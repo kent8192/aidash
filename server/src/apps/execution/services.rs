@@ -18,6 +18,7 @@ pub(crate) mod run_binding_backfill;
 
 pub use super::models::states;
 
+pub(crate) mod acp_control;
 pub(crate) mod external_agent_history;
 pub(crate) mod external_agent_sign_in;
 pub mod management;

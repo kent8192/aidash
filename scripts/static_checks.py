@@ -114,6 +114,38 @@ def check_migrations(root):
     errors += check_tenant_references(root)
     errors += check_migration_sql_comments(root)
     errors += check_migration_sources_are_literal(root)
+    errors += check_migration_retired_extensions(root)
+    return errors
+
+
+RETIRED_POSTGRES_EXTENSION_TOKEN = re.compile(
+    r"\b(?:pg_jsonschema|jsonschema_is_valid|jsonb_matches_schema|json_matches_schema|jsonschema_validation_errors|pgroonga(?:_\w+)?)\b",
+    re.IGNORECASE,
+)
+
+
+def check_migration_retired_extensions(root):
+    """Reject retired custom PostgreSQL extensions in migrations and SQL assets (ADR 0277)."""
+    errors = []
+    migrations = root / "server" / "migrations"
+    for path in sorted(migrations.glob("*/*.rs")):
+        code = _scan_rust_lex(path.read_text())[1]
+        for number, line in enumerate(code.splitlines(), 1):
+            match = RETIRED_POSTGRES_EXTENSION_TOKEN.search(line)
+            if match:
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: retired PostgreSQL extension token "
+                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0277)"
+                )
+    for path in sorted(migrations.glob("*/sql/**/*.sql")):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            stripped = line.split("--", 1)[0]
+            match = RETIRED_POSTGRES_EXTENSION_TOKEN.search(stripped)
+            if match:
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: retired PostgreSQL extension token "
+                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0277)"
+                )
     return errors
 
 
@@ -2986,6 +3018,7 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
+    ("server/src/apps/execution/views/acp_control.rs", "run_outside"): 1,
     ("server/src/apps/tenant_apps/pod_runtime.rs", "run"): 1,
     ("server/src/apps/collections/app_api_script/model.rs", "generate_with_model"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_app_api"): 1,
@@ -4120,7 +4153,7 @@ HELD_BLOB_IO_SITES = {
     "between the writes of one transaction (#2267)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "begin_object", "begin_object_converting"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "put", "begin_object"): 1,
-        ("server/src/apps/execution/repositories/capability_objects.rs", "seal_in", "store_verified_held"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "seal_verified_in", "store_verified_held"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "store_verified_held", "blob_io_beside_siblings"): 1,
         ("server/src/apps/execution/repositories/capability_objects/transfer.rs", "put_held", "store_verified_held"): 1,
         ("server/src/apps/execution/repositories/transfer.rs", "put_staging", "begin_object_converting"): 1,

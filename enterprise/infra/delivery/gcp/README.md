@@ -8,11 +8,16 @@ placeholder before applying. Both examples leave delivery disabled.
 `delivery_configuration` combines public flow inputs with provisioned GCP
 identities in the Terraform output of the same name. It includes the exact
 Cloudflare zone, protected automation branch, main controller branch, Release
-App bot, preview TLS secret, ACME account state secret, fixed production origin,
-node sizing, registry and the identities/buckets required by deployment and
-notification workflows. Secret values, App private keys, email tokens and TLS
-private keys are not inputs to this object or its output. Null preserves a
-standalone bootstrap that does not emit a publishable delivery config.
+App bot, preview TLS secret, fixed-host edge TLS secret (`edge_tls_secret`),
+ACME account state secret, fixed production origin, node sizing, registry and the
+identities/buckets required by deployment and notification workflows. Secret
+values, App private keys, email tokens and TLS private keys are not inputs to
+this object or its output. Null preserves a standalone bootstrap that does not
+emit a publishable delivery config. Terraform creates only the Secret metadata
+for `edge_tls_secret_id` (with `prevent_destroy = true`) and grants the deploy
+identity secret-scoped `roles/secretmanager.secretAccessor`; operators populate
+its `{"certificate_pem": ..., "private_key_pem": ...}` JSON version out-of-band
+before fixed-host rollout (mirroring the preview TLS secret process).
 
 Initial bootstrap creates no backup plan or monitoring resources. After the
 existing production cluster has been observed, the delivery orchestrator must

@@ -3,7 +3,7 @@
 name: ${COMPOSE_PROJECT_NAME:-aidash-dev}
 services:
   postgres:
-    image: aidash-postgres:17-pg-jsonschema-0.3.4
+    image: aidash-postgres:17-pgvector-0.8.7
     # Two Nodes run separate server/worker and framework/store pools.
     # Lock waits over one second reach the log, naming the holder (#1823).
     command:

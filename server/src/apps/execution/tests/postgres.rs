@@ -1268,6 +1268,8 @@ fn federation(
 				deployment: store.deployment.clone(),
 				endpoint: "http://127.0.0.1:18080".into(),
 				database_url: store.pool.connect_options().to_url_lossy().to_string(),
+				database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+				expected_database_role: None,
 				nats_url: "nats://127.0.0.1:1".into(),
 
 				web_dir: "web/dist".into(),
@@ -2939,6 +2941,8 @@ fn authenticated_runtime(
 			deployment: store.deployment.clone(),
 			endpoint: "http://127.0.0.1:18080".into(),
 			database_url: runtime.url.clone(),
+			database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+			expected_database_role: None,
 			nats_url: "nats://127.0.0.1:42270".into(),
 
 			web_dir: "web/dist".into(),

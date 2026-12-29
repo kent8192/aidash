@@ -73,13 +73,15 @@ def new_request(material):
     return openssl('req', '-new', '-key', material / 'tls.key', '-subj', '/')
 
 
-def ready(material, port=None):
+def ready(material, port=None, leader_file=None):
     try:
         if int((material / 'expires_at').read_text()) <= time.time():
             return False
         if port:
             with socket.create_connection(('127.0.0.1', port), timeout=1):
                 pass
+        if leader_file and not Path(leader_file).is_file():
+            return False
         return True
     except (OSError, ValueError):
         return False
@@ -151,8 +153,16 @@ def run(config, child_args):
 if __name__ == '__main__':
     import sys
     if sys.argv[1:2] == ['--ready']:
-        port = int(sys.argv[2]) if len(sys.argv) > 2 else None
-        raise SystemExit(0 if ready(Path(os.environ.get('AIDASH_WORKLOAD_DIR', '/run/aidash/workload')), port) else 1)
+        ready_parser = argparse.ArgumentParser()
+        ready_parser.add_argument('--ready', action='store_true')
+        ready_parser.add_argument('port', nargs='?', type=int)
+        ready_parser.add_argument('--leader-file', default=None)
+        ready_args = ready_parser.parse_args()
+        raise SystemExit(0 if ready(
+            Path(os.environ.get('AIDASH_WORKLOAD_DIR', '/run/aidash/workload')),
+            ready_args.port,
+            ready_args.leader_file,
+        ) else 1)
     parser = argparse.ArgumentParser()
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--settings', type=Path)

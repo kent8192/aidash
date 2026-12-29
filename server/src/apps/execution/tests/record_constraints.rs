@@ -983,16 +983,24 @@ async fn registry_json_shapes_remain_deserializable(
 ) {
 	let (f, url, schema) = fixture.parts();
 	let good = serde_json::to_value(model()).unwrap();
+	for invalid_schema_shape in [json!(7), json!(true), json!("text"), json!([1, 2])] {
+		let mut invalid = good.clone();
+		invalid["schema"] = invalid_schema_shape;
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &invalid).await,
+			"registry_metadata_shape",
+		);
+	}
 	for invalid_schema in [
 		json!({"type":7}),
 		json!({"items":7}),
 		json!({"properties":{"count":{"required":"name"}}}),
 	] {
-		let mut invalid = good.clone();
-		invalid["schema"] = invalid_schema;
-		check_rejected(
-			insert_entry(f.store.pool.fixture_driver(), &invalid).await,
-			"registry_metadata_shape",
+		let mut entry = model();
+		entry.schema = invalid_schema;
+		assert!(
+			aidash_domain::registry::rules::validate_metadata(&entry, true).is_err(),
+			"Rust Registry validation must reject meta-invalid JSON Schema"
 		);
 	}
 	for field in ["capabilities", "tags", "languages"] {

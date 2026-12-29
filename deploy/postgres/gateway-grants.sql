@@ -46,7 +46,8 @@ BEGIN
     SELECT c.oid::regclass AS relation, c.relkind,
            string_agg(a.privilege_type, ', ' ORDER BY a.privilege_type) AS privileges
     FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
-    WHERE c.relnamespace = 'public'::regnamespace AND c.relowner = 'aidash_owner'::regrole
+    WHERE c.relnamespace = 'public'::regnamespace
+      AND (c.relowner = 'aidash_owner'::regrole OR pg_has_role(c.relowner, 'aidash_owner'::regrole, 'MEMBER'))
       AND c.relkind IN ('r','p','S') AND a.grantee = 'aidash_server'::regrole
       AND c.relname NOT IN ('tenants', 'node_names', 'cell_directory_cells', 'cell_node_copies', 'cell_home_revisions', 'deployment_administrator_tokens')
       AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'USAGE')
@@ -128,5 +129,19 @@ BEGIN
     END IF;
     EXECUTE format('GRANT %s ON TABLE public.%I TO %I', g.privileges, g.rel, g.role_name);
   END LOOP;
+  -- Least-privilege access for aidash-runner restricted strictly to schema runner
+  -- (ADR 0278): zero grants on public or tenant tables.
+  IF to_regnamespace('runner') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aidash_runner') THEN
+    REVOKE ALL ON SCHEMA runner FROM PUBLIC;
+    GRANT USAGE ON SCHEMA runner TO aidash_runner;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA runner TO aidash_runner;
+  END IF;
+  -- Allow memory-recovery maintenance Jobs to run require_migrated() before
+  -- verifying the Object Storage revocation ledger (ADR 0276).
+  IF to_regclass('public.reinhardt_migrations') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aidash_memory_recovery') THEN
+    GRANT SELECT ON TABLE public.reinhardt_migrations TO aidash_memory_recovery;
+  END IF;
 END
 $grants$;

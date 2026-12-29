@@ -1354,9 +1354,9 @@ fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
 	out
 }
 
-/// Stow `layer` as the outbox and the Runner would: `Wait` drains an Active
-/// Layer's Pod, the Pod stops, the copy of its upper (`files`) is saved in
-/// the blob store and the volume goes. The Layer ends Stowed.
+/// Stow `layer` as the outbox and the Runner would under ADR 0278: `Wait`
+/// holds the live Pod in `Draining` while the final copy of its upper (`files`)
+/// is saved in the blob store, then the Pod stops and its ephemeral volume goes.
 async fn stow(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -1366,11 +1366,16 @@ async fn stow(
 	use aidash_domain::scratch::lifecycle::Command;
 	let now = Utc::now();
 	let mut rows = lifecycle::load(tx, layer).await.unwrap().unwrap();
+	let mut checkpoint = None;
 	if rows.layer.state == LayerState::Active.as_str() {
-		lifecycle::apply(tx, layer, &Event::Wait, now)
+		let waited = lifecycle::apply(tx, layer, &Event::Wait, now)
 			.await
 			.unwrap()
 			.unwrap();
+		checkpoint = waited.step.commands.iter().find_map(|c| match c {
+			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
+			_ => None,
+		});
 		rows = lifecycle::load(tx, layer).await.unwrap().unwrap();
 	}
 	let pod = rows.pod.clone().unwrap();
@@ -1385,30 +1390,10 @@ async fn stow(
 			kind,
 		})
 	};
-	let gone = Event::Observed(Observation {
-		pod_id: Some(pod.id),
-		task_layer_id: Some(layer),
-		pod_generation: generation(pod.generation),
-		task_generation: generation(rows.layer.task_generation),
-		observed_at: now,
-		kind: ObservationKind::PodGone {
-			uid: pod.uid.clone().unwrap_or_default(),
-			reason: PodEndReason::Stopped,
-		},
-	});
-	let gone = lifecycle::apply(tx, layer, &gone, now)
-		.await
-		.unwrap()
-		.unwrap();
-	let checkpoint = gone
-		.step
-		.commands
-		.iter()
-		.find_map(|c| match c {
-			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
-			_ => None,
-		})
-		.expect("the Stow copy is taken once no sandbox writes");
+	let task_generation = generation(rows.layer.task_generation).unwrap();
+	let checkpoint = checkpoint.unwrap_or(aidash_domain::scratch::lifecycle::CheckpointKey::Final(
+		task_generation,
+	));
 	let copy = store
 		.capabilities
 		.blob_store()
@@ -1420,25 +1405,41 @@ async fn stow(
 		)
 		.await
 		.unwrap();
+	let capture = lifecycle::Capture::of(&rows.layer, task_generation);
 	let uploaded = observe(
-		Some(gone.step.slot.layer.task_generation),
+		Some(task_generation),
 		ObservationKind::SnapshotUploaded {
 			checkpoint,
 			digest: copy.digest.to_string(),
 			bytes: copy.size,
 		},
 	);
-	let mut step = lifecycle::apply(tx, layer, &uploaded, now)
+	let mut applied = lifecycle::apply(tx, layer, &uploaded, now)
 		.await
 		.unwrap()
-		.unwrap()
-		.step;
-	// The outbox records what the copy was made from, or nothing can derive it.
-	let mut rows = lifecycle::load(tx, layer).await.unwrap().unwrap();
-	let capture = lifecycle::Capture::of(&rows.layer, gone.step.slot.layer.task_generation);
-	lifecycle::record_capture(&mut **tx, &mut rows, checkpoint, &capture, copy.size)
+		.unwrap();
+	lifecycle::record_capture(tx, &mut applied.rows, checkpoint, &capture, copy.size)
 		.await
 		.unwrap();
+	let mut step = applied.step;
+	if step.slot.pod.as_ref().is_some_and(|p| p.state.live()) {
+		let gone = Event::Observed(Observation {
+			pod_id: Some(pod.id),
+			task_layer_id: Some(layer),
+			pod_generation: generation(pod.generation),
+			task_generation: Some(step.slot.layer.task_generation),
+			observed_at: now,
+			kind: ObservationKind::PodGone {
+				uid: pod.uid.clone().unwrap_or_default(),
+				reason: PodEndReason::Stopped,
+			},
+		});
+		step = lifecycle::apply(tx, layer, &gone, now)
+			.await
+			.unwrap()
+			.unwrap()
+			.step;
+	}
 	if step.slot.layer.state != LayerState::Stowed {
 		let claim_uid = step.slot.layer.claim_uid.clone();
 		let deleted = observe(

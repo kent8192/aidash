@@ -24,8 +24,9 @@ administrator.
 The harness starts the compiled `manage server` custom command with isolated settings and
 a unique empty PostgreSQL database. It uses the normal Reinhardt bootstrap and
 migrations. Federation routes only prove that the boundary refuses what it cannot
-verify, because a Federation token is signed for its exact request. NATS and PostgreSQL are real services. A local RS256 OIDC issuer is
-the external protocol fixture; it validates the authorization code, redirect
+verify, because a Federation token is signed for its exact request. The internal ACP
+routes likewise only prove that nothing but an Operation token is admitted. NATS and
+PostgreSQL are real services. A local RS256 OIDC issuer is the external protocol fixture; it validates the authorization code, redirect
 URI and S256 PKCE verifier. No application endpoint or repository is mocked.
 
 From the workspace root, after the implementation is ready for verification:
@@ -71,8 +72,8 @@ requests cannot be replaced by a duplicate.
 After an intentional native contract change, save the unfiltered `manage showurls`
 output and the normal `manage openapi` JSON from the same qualified Community
 build. Keep the build/source identity with those artifacts. Public OpenAPI is
-not a complete transport inventory: internal Federation and static HEAD routes
-still come from `showurls`. The catalog adapter only reads these saved files;
+not a complete transport inventory: internal Federation and ACP routes and static HEAD
+routes still come from `showurls`. The catalog adapter only reads these saved files;
 it never launches a command, connects to a service or inspects application source.
 From the workspace root, using your own saved paths:
 

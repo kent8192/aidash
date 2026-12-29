@@ -106,7 +106,7 @@ def main():
     parser.add_argument("--kubeconfig", required=True)
     parser.add_argument("--image", default="aidash:orchestration-local")
     parser.add_argument("--frontend-image", default="aidash-frontend:orchestration-local")
-    parser.add_argument("--postgres-image", default="aidash-postgres:17-pg-jsonschema-0.3.4")
+    parser.add_argument("--postgres-image", default="aidash-postgres:17-pgvector-0.8.7")
     parser.add_argument("--distribution", choices=["kubernetes"], required=True)
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--dashboard", action="store_true")

@@ -3005,6 +3005,8 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 		deployment: fixture.store.deployment.clone(),
 		endpoint: String::new(),
 		database_url: fixture._database.url.clone(),
+		database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+		expected_database_role: None,
 		nats_url: String::new(),
 
 		web_dir: String::new(),

@@ -462,22 +462,31 @@ impl Harness {
 			Command::TakeSnapshot {
 				checkpoint,
 				task_generation,
-			} => match (&self.volume, self.fail_next.take()) {
-				(None, _) => {
-					// The Runner answers `layer_gone`; the server names the
-					// claim it knows.
+			} => match (!self.volume_orphaned(), &self.volume, self.fail_next.take()) {
+				(false, _, _) | (_, None, _) => {
+					// Under ADR 0278, checkpoints stream only from a live Pod.
+					// If the Pod is gone, its Pod-owned ephemeral volume is gone too.
+					if let Some((_, content)) = self.volume.take() {
+						assert!(
+							content == 0
+								|| self.lossy || self.slot.layer.discarded
+								|| self.blob.values().any(|v| *v == content),
+							"ephemeral volume lost at content {content} with copies {:?}",
+							self.blob
+						);
+					}
 					let claim_uid = self.slot.layer.claim_uid.clone();
 					let reaction = self.answer(ObservationKind::VolumeGone { claim_uid });
 					self.queue.push_back(reaction);
 				}
-				(Some(_), Some(counted)) => {
+				(true, Some(_), Some(counted)) => {
 					self.queue.push_back(Reaction::Server(Event::SaveFailed {
 						task_generation,
 						checkpoint,
 						counted,
 					}))
 				}
-				(Some((_, content)), None) => {
+				(true, Some((_, content)), None) => {
 					let digest = format!("v{content}");
 					self.blob.insert(digest.clone(), *content);
 					let reaction = self.answer(ObservationKind::SnapshotUploaded {
@@ -502,7 +511,7 @@ impl Harness {
 					// Property 3. Content 0 is the Space Base: nothing to lose.
 					assert!(
 						content == 0
-							|| self.slot.layer.discarded
+							|| self.lossy || self.slot.layer.discarded
 							|| self.blob.values().any(|v| *v == content),
 						"deleted a volume at content {content} with copies {:?}",
 						self.blob
@@ -547,6 +556,14 @@ impl Harness {
 			| Command::Warn { .. }
 			| Command::ForgetLayer => {}
 		}
+	}
+
+	/// Whether no Pod that owns the volume runs any more. Another Pod of the
+	/// slot, such as a handed-over predecessor, does not keep it (ADR 0278).
+	fn volume_orphaned(&self) -> bool {
+		self.volume
+			.as_ref()
+			.is_some_and(|(claim, _)| !self.pods.iter().any(|pod| pod.alive && pod.claim == *claim))
 	}
 
 	/// What a freshly started Runner reports from its full listing.
@@ -599,6 +616,19 @@ impl Harness {
 				if let Some(pod) = alive {
 					pod.alive = false;
 					let uid = pod.uid.clone();
+					// Deleting the Pod garbage-collects its Pod-owned ephemeral
+					// volume (ADR 0278).
+					if self.volume_orphaned()
+						&& let Some((_, content)) = self.volume.take()
+					{
+						assert!(
+							content == 0
+								|| self.lossy || self.slot.layer.discarded
+								|| self.blob.values().any(|v| *v == content),
+							"Pod stop deleted ephemeral volume at content {content} with copies {:?}",
+							self.blob
+						);
+					}
 					let reaction = self
 						.observation(Some(generation), ObservationKind::PodGone { uid, reason });
 					self.queue.push_back(reaction);
@@ -610,8 +640,25 @@ impl Harness {
 	}
 
 	fn advance(&mut self, seconds: i64) {
+		let had_live_pod = self
+			.slot
+			.pod
+			.as_ref()
+			.is_some_and(|pod| pod.state.live() && pod.lease_expires_at.is_some());
 		self.now += Duration::seconds(seconds);
 		self.server(Event::Tick);
+		// A lease lapse simulates an unpreventable Pod loss under ADR 0278.
+		if had_live_pod
+			&& self
+				.slot
+				.pod
+				.as_ref()
+				.is_some_and(|pod| pod.state == lifecycle::PodState::Lost)
+			&& self.volume.is_some()
+			&& self.slot.layer.state != LayerState::Releasing
+		{
+			self.lossy = true;
+		}
 	}
 
 	/// Properties 2 and the reservation balance, after every step.
@@ -669,6 +716,18 @@ impl Harness {
 				stop_at: self.now + Duration::seconds(*stop_after),
 			}),
 			Transition::HandOver => {
+				// The successor resumes from the newest copy the server recorded
+				// (ADR 0278). An upload whose report has not arrived is not one.
+				let recorded = self
+					.slot
+					.newest_saved()
+					.and_then(|copy| copy.digest.as_ref())
+					.map_or(0, |digest| self.blob[digest]);
+				if let Some((_, content)) = self.volume.take()
+					&& content != recorded
+				{
+					self.lossy = true;
+				}
 				self.tasks += 1;
 				self.server(Event::HandedOver {
 					task_id: Uuid::from_u128(self.tasks),
@@ -708,6 +767,12 @@ impl Harness {
 				if let Some(pod) = self.pods.iter_mut().rev().find(|pod| pod.alive) {
 					pod.alive = false;
 					let (generation, uid) = (pod.generation, pod.uid.clone());
+					if self.volume_orphaned()
+						&& self.volume.take().is_some()
+						&& self.slot.layer.state != LayerState::Releasing
+					{
+						self.lossy = true;
+					}
 					if *reported {
 						let reaction = self.observation(
 							Some(generation),
@@ -722,10 +787,19 @@ impl Harness {
 			}
 			Transition::LoseNode => {
 				let node = self.node;
+				let mut killed = false;
 				for pod in &mut self.pods {
 					if pod.node == node {
+						killed |= pod.alive;
 						pod.alive = false;
 					}
+				}
+				if killed
+					&& self.volume_orphaned()
+					&& self.volume.take().is_some()
+					&& self.slot.layer.state != LayerState::Releasing
+				{
+					self.lossy = true;
 				}
 				self.node += 1;
 				let reaction = self.observation(
@@ -794,11 +868,15 @@ impl Harness {
 				if self.settled() {
 					return;
 				}
-				// The Runner's periodic full listing recovers lost reports.
-				if round % 5 == 4 {
+				// Renew live Pod leases via Runner listing before advancing the clock
+				// so a healthy live Pod held in Draining does not spuriously expire.
+				if self.pods.iter().any(|pod| pod.alive) || round % 5 == 4 {
 					self.listing();
+					while !self.queue.is_empty() {
+						self.deliver(0);
+					}
 				}
-				self.advance(61);
+				self.advance(15);
 			} else {
 				self.deliver(0);
 			}

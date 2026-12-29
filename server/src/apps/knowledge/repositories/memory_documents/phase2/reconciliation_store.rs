@@ -1384,9 +1384,14 @@ impl Reader<'_> {
 				continue;
 			}
 			let mut q = self.episodes();
-			q.and_where(Expr::cust_with_values("body &@ ?", [Expr::value(title)]))
-				.order_by("created_at", Order::Desc)
-				.limit(8);
+			let pattern =
+				crate::apps::knowledge::repositories::memory_lookup::escape_ilike_contains(title);
+			q.and_where(Expr::cust_with_values(
+				r"body ILIKE ? ESCAPE '\'",
+				[Expr::value(pattern)],
+			))
+			.order_by("created_at", Order::Desc)
+			.limit(8);
 			self.find(tx, &q, &mut found).await?;
 		}
 		let mut docs = documents(tx, self.tenant, found.clone()).await?;

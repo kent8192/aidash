@@ -2732,7 +2732,7 @@ impl WorkerAuthority {
 		use aidash_application::egress::Direction;
 		use aidash_domain::tool::preinstalled::{WEB_REQUEST_OPERATION, web_request_effect};
 		use futures_util::TryFutureExt as _;
-		use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+		use tokio::io::AsyncReadExt;
 		if !run.is_local(store.deployment.as_str()) {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::LocalRunOnly,
@@ -2862,15 +2862,22 @@ impl WorkerAuthority {
 				.get(reqwest::header::CONTENT_TYPE)
 				.and_then(|value| value.to_str().ok())
 				.map(str::to_owned);
-			tokio::fs::create_dir_all(&store.capabilities.0.storage).await?;
-			let path = store.capabilities.0.storage.clone();
-			let temp = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))
-				.await
-				.map_err(|error| Error::Internal(error.to_string()))??;
-			let mut body = tokio::fs::File::from_std(temp);
+			// Stream into the shared `WorkerSpool` on remote backends (never
+			// `/var/lib/aidash/capabilities`), growing non-blockingly per chunk
+			// and handing the same spool handle to `seal_from_spool` so no
+			// second reservation or disk copy is taken.
+			let mut body = store
+				.capabilities
+				.open_growing_upload_spool(&tenant, "web_download")
+				.await?;
+			let mut hasher = {
+				use sha2::Digest as _;
+				sha2::Sha256::new()
+			};
 			let mut bytes = 0u64;
 			let mut charged = 0u64;
 			let download: Result<()> = async {
+				use sha2::Digest as _;
 				while let Some(chunk) = response
 					.chunk()
 					.await
@@ -2896,7 +2903,9 @@ impl WorkerAuthority {
 					{
 						return Err(OutsideRefusal::WebStorageExceeded.error().into());
 					}
+					body.grow_for(bytes).await?;
 					body.write_all(&chunk).await?;
+					hasher.update(&chunk);
 				}
 				Ok(())
 			}
@@ -2919,10 +2928,13 @@ impl WorkerAuthority {
 				.read_to_end(&mut preview)
 				.await?;
 			let text = preview_utf8_prefix(preview, bytes > preview_bytes as u64);
-			body.rewind().await?;
-			let mut pending = store
+			let digest = {
+				use sha2::Digest as _;
+				format!("{:x}", hasher.finalize())
+			};
+			let stored = store
 				.capabilities
-				.stage_object(
+				.seal_from_spool(
 					outside,
 					&store.pool,
 					&tenant,
@@ -2932,17 +2944,10 @@ impl WorkerAuthority {
 						size: bytes,
 						grandfather_existing: false,
 					},
+					body,
+					&digest,
 				)
 				.await?;
-			let mut buffer = vec![0; 64 * 1024];
-			loop {
-				let read = body.read(&mut buffer).await?;
-				if read == 0 {
-					break;
-				}
-				pending.write_block(&buffer[..read]).await?;
-			}
-			let stored = pending.seal(outside, None).await?;
 			Ok(WebStage::Stored {
 				status,
 				final_origin,

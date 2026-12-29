@@ -3,7 +3,16 @@
 # See enterprise/LICENSE.
 
 mock_provider "google" {
+  mock_resource "google_compute_network" {
+    defaults = { id = "projects/aidash-production-fixture/global/networks/aidash" }
+  }
   mock_resource "google_cloud_run_v2_service" { defaults = { uri = "https://production-broker.run.app" } }
+  mock_resource "google_sql_database_instance" {
+    defaults = {
+      connection_name    = "aidash-production-fixture:us-central1:aidash-production"
+      private_ip_address = "10.40.2.10"
+    }
+  }
   mock_resource "google_service_account" {
     defaults = {
       name  = "projects/aidash-production-fixture/serviceAccounts/runtime@aidash-production-fixture.iam.gserviceaccount.com"
@@ -48,32 +57,30 @@ run "isolated_regional_production" {
     condition = (
       keys(module.environment) == ["production"] &&
       google_container_cluster.aidash.location == "us-central1" &&
-      google_container_cluster.aidash.node_locations == toset(["us-central1-a"]) &&
+      google_container_cluster.aidash.node_locations == toset(["us-central1-a", "us-central1-b"]) &&
       google_container_cluster.aidash.workload_identity_config[0].workload_pool == "aidash-production-fixture.svc.id.goog" &&
       length(google_service_account.nodes) == 0 &&
       google_container_node_pool.system.node_config[0].service_account == "aidash-gke-nodes@aidash-production-fixture.iam.gserviceaccount.com" &&
       google_container_node_pool.system.node_count == 1 &&
+      google_container_node_pool.system.node_locations == toset(["us-central1-a", "us-central1-b"]) &&
       google_container_node_pool.system.node_config[0].resource_labels.lifecycle == "production" &&
       output.environments.production.hostname == "aidash.run" &&
-      cloudflare_dns_record.environment["production"].name == "aidash.run" &&
-      output.preview_tls_volume_handle == "projects/aidash-production-fixture/zones/us-central1-a/disks/aidash-preview-tls"
+      cloudflare_dns_record.environment["production"].name == "aidash.run"
     )
-    error_message = "Production uses a separate regional control plane, normal persistent nodes, fixed host, and its own retained disk."
+    error_message = "Production uses a separate regional stateless control plane, normal persistent nodes, and a fixed host."
   }
   assert {
     condition = (
-      google_container_cluster.aidash.addons_config[0].stateful_ha_config[0].enabled &&
-      output.cluster.zones == ["us-central1-a", "us-central1-b"] &&
-      length(google_container_node_pool.system_standby) == 1 &&
-      google_container_node_pool.system_standby[0].node_locations == toset(["us-central1-b"]) &&
-      google_container_node_pool.system_standby[0].autoscaling[0].total_min_node_count == 0 &&
-      google_container_node_pool.system_standby[0].autoscaling[0].total_max_node_count == 1 &&
-      module.environment["production"].standby_node_pools["us-central1-b"].location == "us-central1-b" &&
-      module.environment["production"].standby_node_pools["us-central1-b"].min == 0 &&
-      module.environment["production"].standby_node_pools["us-central1-b"].max == 1 &&
-      module.environment["production"].standby_node_pools["us-central1-b"].taint == "production"
+      length(google_container_cluster.aidash.addons_config[0].stateful_ha_config) == 0 &&
+      output.cluster.zones == tolist(["us-central1-a", "us-central1-b"]) &&
+      google_sql_database_instance.aidash.database_version == "POSTGRES_17" &&
+      google_sql_database_instance.aidash.settings[0].availability_type == "REGIONAL" &&
+      google_sql_database_instance.aidash.settings[0].activation_policy == "ALWAYS" &&
+      google_sql_database_instance.aidash.settings[0].backup_configuration[0].point_in_time_recovery_enabled &&
+      !google_sql_database_instance.aidash.settings[0].ip_configuration[0].ipv4_enabled &&
+      output.environments.production.cloudsql.database_name == "aidash_production"
     )
-    error_message = "Production fails over to us-central1-b: Stateful HA, regional disk zones, and standby pools that start at zero nodes (ADR 0067)."
+    error_message = "Production uses Regional HA Cloud SQL PostgreSQL 17 over Private IP and stateless multi-zone GKE nodes without Stateful HA (ADR 0276, ADR 0277)."
   }
 }
 run "production_broker_uses_production_identity" {
@@ -130,7 +137,7 @@ run "production_rejects_stop" {
   }
   expect_failures = [var.environments]
 }
-run "production_rejects_more_nodes_than_the_autoscaler_survives_losing" {
+run "production_scales_beyond_two_nodes_without_stateful_ha" {
   command = plan
   variables {
     environments = { production = {
@@ -143,7 +150,10 @@ run "production_rejects_more_nodes_than_the_autoscaler_survives_losing" {
       nodes       = 3
     } }
   }
-  expect_failures = [var.environments]
+  assert {
+    condition     = output.managed_configuration.production.nodes == 3
+    error_message = "Stateless production is no longer capped at two nodes by ADR 0067 Stateful HA."
+  }
 }
 run "production_rejects_spot" {
   command = plan

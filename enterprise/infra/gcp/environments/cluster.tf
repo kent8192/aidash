@@ -2,16 +2,15 @@
 # SPDX-License-Identifier: BUSL-1.1
 # See enterprise/LICENSE.
 
-// Nonproduction shares one zonal cluster. Production uses a separate regional
-// control plane and keeps its retained disks on regional disks in two zones:
-// its pools run in the first zone, and standby pools in the second scale up
-// from zero only when the first is lost (ADR 0067).
+// Nonproduction shares one zonal cluster; production uses a separate regional
+// control plane. All standing workloads are stateless Deployments (ADR 0276),
+// so neither GKE Stateful HA nor regional persistent disks are provisioned.
 locals {
   zone             = "us-central1-a"
-  standby_zones    = var.deployment_tier == "production" ? ["us-central1-b"] : []
   pod_cidr         = "10.44.0.0/14"
   any_running      = var.deployment_tier == "production" || anytrue([for e in values(var.environments) : e.running])
   cluster_location = var.deployment_tier == "production" ? "us-central1" : local.zone
+  node_locations   = var.deployment_tier == "production" ? ["us-central1-a", "us-central1-b"] : [local.zone]
   cloud_scope      = ["https://www.googleapis.com/auth/cloud-platform"]
   system_labels    = { "aidash.run/pool" = "system" }
 }
@@ -99,9 +98,9 @@ resource "google_service_account_iam_member" "nodes_deploy" {
 resource "google_container_cluster" "aidash" {
   name     = "aidash"
   location = local.cluster_location
-  // Zonal clusters include their primary zone implicitly; only regional
-  // production needs an explicit initial node location.
-  node_locations           = var.deployment_tier == "production" ? [local.zone] : null
+  // Zonal clusters include their primary zone implicitly; regional production
+  // spreads stateless nodes across two zones without Stateful HA.
+  node_locations           = var.deployment_tier == "production" ? local.node_locations : null
   network                  = google_compute_network.aidash.id
   subnetwork               = google_compute_subnetwork.aidash.id
   min_master_version       = "1.37"
@@ -136,9 +135,6 @@ resource "google_container_cluster" "aidash" {
   addons_config {
     gce_persistent_disk_csi_driver_config { enabled = true }
     gke_backup_agent_config { enabled = var.gke_backup_enabled }
-    // Fails production's StatefulSets over to the standby zone, force-attaching
-    // their regional disks there (ADR 0067).
-    stateful_ha_config { enabled = var.deployment_tier == "production" }
   }
   // The transient default pool is deleted after creation; keep it off the
   // Compute default service account.
@@ -157,12 +153,13 @@ resource "google_container_cluster" "aidash" {
   ]
 }
 
-// Untainted cluster add-ons run here only while some Environment runs.
+// Untainted cluster add-ons run here only while some Environment runs: one node
+// in each zone, because no other pool admits kube-dns when a zone is lost.
 resource "google_container_node_pool" "system" {
   name           = "aidash-system"
   location       = google_container_cluster.aidash.location
   cluster        = google_container_cluster.aidash.name
-  node_locations = [local.zone]
+  node_locations = local.node_locations
   node_count     = local.any_running ? 1 : 0
   dynamic "network_config" {
     for_each = length(var.egress_ip_groups) > 0 ? [google_compute_subnetwork.aidash.id] : []
@@ -176,13 +173,7 @@ resource "google_container_node_pool" "system" {
     auto_upgrade = true
   }
   node_config {
-    # GKE's own add-ons already request about 940m CPU, all an e2-medium can
-    # allocate, so konnectivity-agent stayed Pending and `kubectl exec`/logs
-    # failed, crash-looping the Runner's isolation probe. e2-standard-2 leaves
-    # room for every add-on; it uses two E2 vCPUs of the quota.
-    machine_type = "e2-standard-2"
-    # GKE's 100 GB pd-balanced default counts against the regional SSD quota
-    # (250 GB by default) shared with every Environment pool and retained disk.
+    machine_type    = "e2-standard-2"
     disk_type       = "pd-standard"
     disk_size_gb    = 30
     service_account = local.node_service_account_email
@@ -191,55 +182,6 @@ resource "google_container_node_pool" "system" {
     resource_labels = { application = "aidash", lifecycle = var.deployment_tier }
     workload_metadata_config { mode = "GKE_METADATA" }
   }
-}
-
-// Production's system pool in the standby zone, at zero nodes until the first
-// zone is lost and kube-dns and the other add-ons have nowhere else to run.
-resource "google_container_node_pool" "system_standby" {
-  count          = length(local.standby_zones)
-  name           = "aidash-system-standby"
-  location       = google_container_cluster.aidash.location
-  cluster        = google_container_cluster.aidash.name
-  node_locations = [local.standby_zones[count.index]]
-  autoscaling {
-    total_min_node_count = 0
-    total_max_node_count = 1
-  }
-  dynamic "network_config" {
-    for_each = length(var.egress_ip_groups) > 0 ? [google_compute_subnetwork.aidash.id] : []
-    content {
-      subnetwork = network_config.value
-      pod_range  = "pods"
-    }
-  }
-  management {
-    auto_repair  = true
-    auto_upgrade = true
-  }
-  node_config {
-    # Sized like the primary system pool; see its machine type.
-    machine_type = "e2-standard-2"
-    # GKE's 100 GB pd-balanced default counts against the regional SSD quota
-    # (250 GB by default) shared with every Environment pool and retained disk.
-    disk_type       = "pd-standard"
-    disk_size_gb    = 30
-    service_account = local.node_service_account_email
-    oauth_scopes    = local.cloud_scope
-    labels          = local.system_labels
-    resource_labels = { application = "aidash", lifecycle = var.deployment_tier }
-    workload_metadata_config { mode = "GKE_METADATA" }
-  }
-}
-
-// ACME account/certificate storage outlives nonproduction incarnations. Production
-// has its own copy in a separate project/backend; never share it across tiers.
-resource "google_compute_disk" "preview_tls" {
-  name   = "aidash-preview-tls"
-  zone   = local.zone
-  type   = "pd-balanced"
-  size   = 10
-  labels = { application = "aidash", lifecycle = var.deployment_tier, purpose = "preview-tls" }
-  lifecycle { prevent_destroy = true }
 }
 
 output "cluster" {
@@ -249,10 +191,6 @@ output "cluster" {
     project_id    = var.project_id
     workload_pool = google_container_cluster.aidash.workload_identity_config[0].workload_pool
     pod_cidr      = local.pod_cidr
-    // Where regional retained disks replicate: the pools' zone first.
-    zones = concat([local.zone], local.standby_zones)
+    zones         = local.node_locations
   }
-}
-output "preview_tls_volume_handle" {
-  value = "projects/${var.project_id}/zones/${google_compute_disk.preview_tls.zone}/disks/${google_compute_disk.preview_tls.name}"
 }

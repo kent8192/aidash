@@ -35,7 +35,7 @@ CREATE TABLE public.memory_units (
     CONSTRAINT memory_unit_occurrence CHECK ((occurred_start IS NULL AND occurred_end IS NULL) OR (occurred_start IS NOT NULL AND occurred_end IS NOT NULL AND occurred_start <= occurred_end)),
     CONSTRAINT memory_unit_provenance CHECK (jsonb_typeof(entities) = 'array' AND jsonb_typeof(evidence) = 'array' AND jsonb_typeof(links) = 'array' AND (kind NOT IN ('observation', 'mental_model') OR (verification IN ('unverified', 'recorded') AND jsonb_array_length(evidence) > 0)))
 );
-CREATE INDEX memory_units_full_text ON public.memory_units USING pgroonga (text);
+CREATE INDEX memory_units_full_text ON public.memory_units USING gin (text public.gin_trgm_ops);
 CREATE TRIGGER atomic_write_guard BEFORE INSERT OR DELETE OR UPDATE OR TRUNCATE ON public.memory_units FOR EACH STATEMENT EXECUTE FUNCTION public.atomic_write_guard();
 
 CREATE TABLE public.memory_history (

@@ -164,9 +164,6 @@ impl Controller {
 		if base_transfer::expire(&self.root).is_err() {
 			tracing::warn!("Base staging cleanup failed")
 		}
-		if self.sweep_readers().await.is_err() {
-			tracing::warn!("Task Layer reader inventory unavailable")
-		}
 		let Ok(pods) = self.placed_pods().await else {
 			tracing::error!("Task Pod inventory unavailable");
 			return;

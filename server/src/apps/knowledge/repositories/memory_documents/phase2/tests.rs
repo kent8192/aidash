@@ -1243,13 +1243,14 @@ async fn readers_of_the_withdrawal_ledger_do_not_exclude_each_other(
 	.unwrap();
 	other.lock_shared().unwrap();
 	let ledger = pool.memory_recovery().unwrap();
-	ledger.require_serving().unwrap();
-	let read = tokio::task::spawn_blocking(move || ledger.withdrawals(&[gone, kept].into()));
-	let found = tokio::time::timeout(std::time::Duration::from_secs(10), read)
-		.await
-		.expect("another reader must not hold this one up")
-		.unwrap()
-		.unwrap();
+	ledger.require_serving().await.unwrap();
+	let found = tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		ledger.withdrawals(&[gone, kept].into()),
+	)
+	.await
+	.expect("another reader must not hold this one up")
+	.unwrap();
 	assert_eq!(
 		found,
 		BTreeMap::from([(gone, vec![Kind::Deletion]), (kept, vec![])])

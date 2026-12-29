@@ -459,14 +459,6 @@
       "reason": "Stateless broker secret refresh task with no database pool (ADR 0234)."
     },
     {
-      "path": "enterprise/infra/gcp/observer/src/main.rs",
-      "site": "begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "A separate program with one connection of its own and no task root; it opens one read-only snapshot (ADR 0234)."
-    },
-    {
       "path": "server/src/apps/drives/index.rs",
       "site": "run_plan",
       "kind": "raw-spawn",

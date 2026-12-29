@@ -1,7 +1,7 @@
 //! Cached migration loading and on-demand `STRATEGY FILE_COPY` template databases (ADR 0269).
 use crate::postgres::{
-	FixtureDatabase, OWNER, PgroongaRecovery, SERVER, apply_migrations, database_admin_url,
-	flush_pgroonga, prepare_database, validate_database_name, with_login,
+	FixtureDatabase, OWNER, SERVER, apply_migrations, database_admin_url, prepare_database,
+	validate_database_name, with_login,
 };
 use reinhardt::db::backends::{DatabaseConnection, dialect::PostgresBackend};
 use reinhardt::db::migrations::{FilesystemSource, Migration, MigrationSource};
@@ -212,7 +212,7 @@ async fn ensure_template_database_inner(
 		// Create and migrate into a staging database first, then rename atomically so no
 		// concurrent process ever observes a half-migrated template database.
 		let staging = format!("{template}_init_{}", uuid::Uuid::new_v4().simple());
-		let logins = prepare_database(admin_url, &staging, PgroongaRecovery::Off).await;
+		let logins = prepare_database(admin_url, &staging).await;
 		let owner = PgPoolOptions::new()
 			.max_connections(1)
 			.connect(&logins.owner_url)
@@ -223,7 +223,6 @@ async fn ensure_template_database_inner(
 			&cached.migrations,
 		)
 		.await;
-		flush_pgroonga(&owner).await;
 		owner.close().await;
 
 		// Terminate any lingering backend on the staging DB before renaming and releasing it
@@ -267,13 +266,10 @@ async fn ensure_template_database_inner(
 /// Clone a fresh isolated database from an already migrated template using `STRATEGY FILE_COPY`.
 ///
 /// PostgreSQL 15+ defaults to `STRATEGY WAL_LOG`, which does not replicate PGroonga files.
-/// Database-level GUC settings (`pgroonga.enable_crash_safe = off`) are not inherited by
-/// `CREATE DATABASE WITH TEMPLATE` and are applied explicitly after cloning.
 pub async fn clone_from_template(
 	admin_url: &str,
 	template: &str,
 	database: &str,
-	recovery: PgroongaRecovery,
 ) -> FixtureDatabase {
 	validate_database_name(template);
 	validate_database_name(database);
@@ -302,14 +298,6 @@ pub async fn clone_from_template(
 			}
 		}
 	}
-	if recovery == PgroongaRecovery::Off {
-		sqlx::raw_sql(&format!(
-			"ALTER DATABASE {database} SET pgroonga.enable_crash_safe = off"
-		))
-		.execute(&admin)
-		.await
-		.unwrap();
-	}
 	admin.close().await;
 
 	let db_admin_url = database_admin_url(admin_url, database);
@@ -324,10 +312,9 @@ pub async fn provision_cloned_database(
 	admin_url: &str,
 	roots: &[PathBuf],
 	database: &str,
-	recovery: PgroongaRecovery,
 ) -> FixtureDatabase {
 	let template = ensure_template_database_for_roots(admin_url, roots).await;
-	clone_from_template(admin_url, &template, database, recovery).await
+	clone_from_template(admin_url, &template, database).await
 }
 
 #[cfg(test)]

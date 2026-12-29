@@ -111,28 +111,32 @@ fn delivered(tenant: &str, scope: &MemoryScope, recorded: bool) -> SelectStateme
 	q
 }
 
-/// A glossary key is a single query-safe token, namespaced even inside
-/// PGroonga's expansion function. The original literal remains a candidate.
-pub(crate) async fn glossary(
-	tx: &mut Tx,
-	tenant: &str,
-	term: &str,
-) -> Result<(Vec<String>, Option<String>)> {
+/// Escape `\`, `%`, and `_` so a literal term can be matched with `ILIKE ... ESCAPE '\'`.
+pub(crate) fn escape_ilike_contains(term: &str) -> String {
+	let mut escaped = String::with_capacity(term.len() + 2);
+	escaped.push('%');
+	for ch in term.chars() {
+		if matches!(ch, '\\' | '%' | '_') {
+			escaped.push('\\');
+		}
+		escaped.push(ch);
+	}
+	escaped.push('%');
+	escaped
+}
+
+/// A glossary key is a single query-safe digest token; synonym expansion runs
+/// in Rust into bounded `pg_trgm`-backed `ILIKE` predicates (ADR 0277).
+pub(crate) async fn glossary(tx: &mut Tx, tenant: &str, term: &str) -> Result<Vec<String>> {
 	let key = aidash_domain::registry::rules::digest(&json!([tenant, term]))[7..].to_owned();
 	let row = lock_order::late::query_optional(
 		tx,
 		lock_order::LockResource::MemorySynonyms,
 		vec![lock_order::LockKey::All],
 		lock_order::LockMode::Share,
+		// orm-query-exception: `lock_order` adds the FOR SHARE row lock to this query.
 		Query::select()
 			.column(Alias::new("synonyms"))
-			.expr_as(
-				Expr::cust_with_values(
-					"pgroonga_query_expand('memory_synonyms','term','synonyms',?)",
-					[Expr::value(key.clone())],
-				),
-				Alias::new("expanded"),
-			)
 			.from(Alias::new("memory_synonyms"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("term").eq(key))
@@ -140,8 +144,8 @@ pub(crate) async fn glossary(
 	)
 	.await?;
 	match row {
-		Some(r) => Ok((r.try_get("synonyms")?, Some(r.try_get("expanded")?))),
-		None => Ok((vec![], None)),
+		Some(r) => Ok(r.try_get("synonyms")?),
+		None => Ok(vec![]),
 	}
 }
 
@@ -160,7 +164,7 @@ pub(crate) async fn candidates(
 	request: &Lookup,
 	generation: DateTime<Utc>,
 	after: Option<Uuid>,
-	expanded: Option<&str>,
+	patterns: &[String],
 ) -> Result<Vec<Document>> {
 	let mut q = scoped(tenant, scope);
 	q.columns(["id", "revision", "virtual_path"].map(Alias::new))
@@ -194,15 +198,19 @@ pub(crate) async fn candidates(
 				);
 			}
 			if !p.regex {
-				let mut matches = Condition::any().add(Expr::cust_with_values(
-					"body &@ ?",
-					[Expr::value(p.query.as_str())],
-				));
-				if let Some(expanded) = expanded {
+				let mut matches = Condition::any();
+				if patterns.is_empty() {
 					matches = matches.add(Expr::cust_with_values(
-						"body &@~ ?",
-						[Expr::value(expanded)],
+						r"normalize(body, NFKC) ILIKE ? ESCAPE '\'",
+						[Expr::value(escape_ilike_contains(&p.query))],
 					));
+				} else {
+					for pattern in patterns {
+						matches = matches.add(Expr::cust_with_values(
+							r"normalize(body, NFKC) ILIKE ? ESCAPE '\'",
+							[Expr::value(escape_ilike_contains(pattern))],
+						));
+					}
 				}
 				q.cond_where(matches);
 			}
@@ -422,7 +430,7 @@ impl Authority {
 		hold: Hold,
 	) -> Result<Self> {
 		if let Some(recovery) = tx.pool().memory_recovery() {
-			recovery.require_serving()?;
+			recovery.require_serving().await?;
 		}
 		let mut authority = Self::default();
 		let ids: BTreeSet<Uuid> = refs.iter().map(|r| r.source_id).collect();

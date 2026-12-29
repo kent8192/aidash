@@ -1289,14 +1289,13 @@ async fn a_staged_object_outlives_every_sweep_until_it_is_published(
 			let (runtime, pool) = (&store.capabilities, &store.pool);
 			let mut pending = runtime.stage_object(outside, pool, "acme", object).await?;
 			pending.write_block(&bytes[..8]).await?;
-			// Its spool and its intent look like a stopped writer's here.
 			runtime
-				.reconcile_orphan_batch(outside, pool, &mut None)
+				.reap_transfers(outside, pool, None, Duration::from_secs(10))
 				.await?;
 			pending.write_block(&bytes[8..]).await?;
 			let sealed = pending.seal(outside, Some(&hash_of(bytes))).await?;
 			runtime
-				.reconcile_orphan_batch(outside, pool, &mut None)
+				.reap_transfers(outside, pool, None, Duration::from_secs(10))
 				.await?;
 			crate::Result::Ok(sealed)
 		})

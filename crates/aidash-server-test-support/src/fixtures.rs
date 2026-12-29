@@ -1982,11 +1982,7 @@ pub fn execution_database(
 			let logins = environment
 				.bounded_setup(
 					format!("create the fixture database {database}"),
-					postgres::prepare_database(
-						&environment.database_url,
-						&database,
-						postgres::PgroongaRecovery::Off,
-					),
+					postgres::prepare_database(&environment.database_url, &database),
 				)
 				.await;
 			environment
@@ -2016,7 +2012,6 @@ pub fn execution_database(
 						&environment.database_url,
 						&roots,
 						&database,
-						postgres::PgroongaRecovery::Off,
 					),
 				)
 				.await
@@ -2125,6 +2120,8 @@ pub fn runtime_with_scratch_policy(
 					.unwrap(),
 				endpoint: "http://localhost:8080".into(),
 				database_url: database.url.clone(),
+				database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+				expected_database_role: None,
 				nats_url: database.environment.nats_url.clone(),
 
 				web_dir: "web/dist".into(),

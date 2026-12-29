@@ -38,7 +38,12 @@ class RemoteMemory(Cluster):
         self.evidence = {"started_at": now(), "cases": [], "recovery": "Production leases expire naturally; IDs, fences, budgets and retry counters are never changed by the driver."}
 
     def apply(self, value):
-        if value.get("kind") == "Deployment" and value["metadata"]["name"].startswith("tx-"):
+        role = (value.get("metadata", {}).get("labels") or {}).get("app.kubernetes.io/component")
+        if (
+            value.get("kind") == "Deployment"
+            and value["metadata"]["name"].startswith("tx-")
+            and role in {"server", "worker"}
+        ):
             value = copy.deepcopy(value)
             node = int(value["metadata"]["name"].split("-")[1])
             if node not in self.fixture_runtimes:

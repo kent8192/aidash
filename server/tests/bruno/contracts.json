@@ -28220,6 +28220,141 @@
       "query_parameters": [],
       "source": "server/src/apps/registry/views/script_tools.rs",
       "uuid_parameters": []
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "acp-control-auth-callback",
+      "path": "/internal/acp/v1/jobs/{id}/auth/callback",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "acp-control-input-get",
+      "path": "/internal/acp/v1/jobs/{id}/inputs/{file_id}",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["file_id", "id"]
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "acp-control-manifest",
+      "path": "/internal/acp/v1/jobs/{id}/manifest",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "acp-control-profile-get",
+      "path": "/internal/acp/v1/jobs/{id}/profile",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "acp-control-session-get",
+      "path": "/internal/acp/v1/jobs/{id}/session",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "POST",
+      "name": "acp-control-auth-callback-ack",
+      "path": "/internal/acp/v1/jobs/{id}/auth/callback/ack",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "acp-control-auth-challenge",
+      "path": "/internal/acp/v1/jobs/{id}/auth/challenge",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "acp-control-complete",
+      "path": "/internal/acp/v1/jobs/{id}/complete",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "acp-control-history",
+      "path": "/internal/acp/v1/jobs/{id}/history",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "acp-control-output-commit",
+      "path": "/internal/acp/v1/jobs/{id}/outputs/{file_id}/commit",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["file_id", "id"]
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "acp-control-permission",
+      "path": "/internal/acp/v1/jobs/{id}/permissions/{permission_id}",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "PUT",
+      "name": "acp-control-output-put",
+      "path": "/internal/acp/v1/jobs/{id}/outputs/{file_id}",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["file_id", "id"]
+    },
+    {
+      "json": false,
+      "method": "PUT",
+      "name": "acp-control-output-chunk-put",
+      "path": "/internal/acp/v1/jobs/{id}/outputs/{file_id}/chunks/{offset}",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["file_id", "id"]
+    },
+    {
+      "json": false,
+      "method": "PUT",
+      "name": "acp-control-profile-put",
+      "path": "/internal/acp/v1/jobs/{id}/profile",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["id"]
+    },
+    {
+      "json": false,
+      "method": "PUT",
+      "name": "acp-control-session-put",
+      "path": "/internal/acp/v1/jobs/{id}/session",
+      "query_parameters": [],
+      "source": "server/src/apps/execution/views/acp_control.rs",
+      "uuid_parameters": ["id"]
     }
   ]
 }

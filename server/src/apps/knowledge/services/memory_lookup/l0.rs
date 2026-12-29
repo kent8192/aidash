@@ -1,6 +1,8 @@
 //! Run-shape-aware L0 `INDEX.md` injection and live hydration
 //! with per-delivered-entry Read Recheck dependencies (ADR 0241 and ADR 0242).
-use super::{Reader, db, document_lookup_disabled, node_allowed, reads_shared, scope_allowed};
+use super::{
+	Reader, db, document_lookup_disabled, node_allowed, reads_shared, scope_allowed, with_step_memo,
+};
 use crate::apps::identity::{models::AuthorizationThread, services::execution};
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::ports::execution::StartMemory;
@@ -31,10 +33,13 @@ pub(crate) async fn start_l0(
 	run: &Run,
 	task: &Task,
 ) -> Result<Option<StartMemory>> {
-	let mut access =
-		execution::required_access_for_run(outside, store, &run.metadata(), true).await?;
-	let result = start_l0_in(&mut access, run, task).await;
-	access.finish(result).await
+	with_step_memo(async {
+		let mut access =
+			execution::required_access_for_run(outside, store, &run.metadata(), true).await?;
+		let result = start_l0_in(&mut access, run, task).await;
+		access.finish(result).await
+	})
+	.await
 }
 
 pub(crate) async fn start_l0_in(
@@ -70,10 +75,13 @@ pub(crate) async fn hydrate_l0(
 	run: &Run,
 	documents: &[DeliveredDocument],
 ) -> Result<Value> {
-	let mut access =
-		execution::required_access_for_run(outside, store, &run.metadata(), true).await?;
-	let result = hydrate_l0_in(&mut access, run, documents).await;
-	access.finish(result).await
+	with_step_memo(async {
+		let mut access =
+			execution::required_access_for_run(outside, store, &run.metadata(), true).await?;
+		let result = hydrate_l0_in(&mut access, run, documents).await;
+		access.finish(result).await
+	})
+	.await
 }
 
 pub(crate) async fn hydrate_l0_in(
@@ -101,51 +109,55 @@ pub(crate) async fn remote_start_l0(
 	grant: Uuid,
 	snapshot: Option<&BindingSnapshot>,
 ) -> Result<Option<StartMemory>> {
-	if let Some(pin) = snapshot
-		&& !uses_builtin_memory_l0(pin)
-	{
-		return Ok(None);
-	}
-	let tenant = access.identity.tenant.clone();
-	let saved: Option<Value> = crate::database::lock_order::late::scalar_optional(
-		&mut **access.tx,
-		crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
-		vec![crate::database::lock_order::LockKey::Uuid(grant)],
-		crate::database::lock_order::LockMode::Share,
-		Query::select()
-			.column(Alias::new("semantic"))
-			.from(Alias::new("authorization_remote_grants"))
-			.and_where(Expr::col("id").eq(Expr::value(grant)))
-			.to_owned(),
-	)
-	.await?;
-	let Some(saved) = saved else {
-		return Ok(None);
-	};
-	let semantic: RemoteSemanticBinding = serde_json::from_value(saved)?;
-	if semantic.native().is_none() {
-		return Ok(None);
-	}
-	if document_lookup_disabled(&mut **access.tx, &tenant, snapshot).await? {
-		if db::open_start(&mut **access.tx, &tenant, grant)
-			.await?
-			.is_none()
+	with_step_memo(async {
+		if let Some(pin) = snapshot
+			&& !uses_builtin_memory_l0(pin)
 		{
-			db::fix_start(&mut **access.tx, &tenant, grant, &[]).await?;
+			return Ok(None);
 		}
-		return Ok(None);
-	}
-	let mut lease = crate::semantic::service::Lease::Inherited(access);
-	let binding = super::super::remote_memory::tools::binding(store, &mut lease, grant).await?;
-	let bank = binding.write_bank();
-	for action in ["memory.read", "memory.disclose"] {
-		crate::apps::knowledge::repositories::units::authorize(&mut lease, bank, action).await?;
-	}
-	// The grant's private partition is only read on request (ADR 0241).
-	if !reads_shared(&binding) {
-		return Ok(None);
-	}
-	start_grant(access, grant, bank).await.map(Some)
+		let tenant = access.identity.tenant.clone();
+		let saved: Option<Value> = crate::database::lock_order::late::scalar_optional(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+			vec![crate::database::lock_order::LockKey::Uuid(grant)],
+			crate::database::lock_order::LockMode::Share,
+			Query::select()
+				.column(Alias::new("semantic"))
+				.from(Alias::new("authorization_remote_grants"))
+				.and_where(Expr::col("id").eq(Expr::value(grant)))
+				.to_owned(),
+		)
+		.await?;
+		let Some(saved) = saved else {
+			return Ok(None);
+		};
+		let semantic: RemoteSemanticBinding = serde_json::from_value(saved)?;
+		if semantic.native().is_none() {
+			return Ok(None);
+		}
+		if document_lookup_disabled(&mut **access.tx, &tenant, snapshot).await? {
+			if db::open_start(&mut **access.tx, &tenant, grant)
+				.await?
+				.is_none()
+			{
+				db::fix_start(&mut **access.tx, &tenant, grant, &[]).await?;
+			}
+			return Ok(None);
+		}
+		let mut lease = crate::semantic::service::Lease::Inherited(access);
+		let binding = super::super::remote_memory::tools::binding(store, &mut lease, grant).await?;
+		let bank = binding.write_bank();
+		for action in ["memory.read", "memory.disclose"] {
+			crate::apps::knowledge::repositories::units::authorize(&mut lease, bank, action)
+				.await?;
+		}
+		// The grant's private partition is only read on request (ADR 0241).
+		if !reads_shared(&binding) {
+			return Ok(None);
+		}
+		start_grant(access, grant, bank).await.map(Some)
+	})
+	.await
 }
 
 /// What the Run of a grant gets at its start from the shared memory of its Home.
@@ -191,24 +203,28 @@ pub(crate) async fn remote_hydrate_l0(
 	snapshot: Option<&BindingSnapshot>,
 	documents: &[DeliveredDocument],
 ) -> Result<Value> {
-	let tenant = access.identity.tenant.clone();
-	if document_lookup_disabled(&mut **access.tx, &tenant, snapshot).await? {
-		return Ok(json!({"status": "disabled"}));
-	}
-	let mut lease = crate::semantic::service::Lease::Inherited(access);
-	let binding = super::super::remote_memory::tools::binding(store, &mut lease, grant).await?;
-	let bank = binding.write_bank().clone();
-	for action in ["memory.read", "memory.disclose"] {
-		crate::apps::knowledge::repositories::units::authorize(&mut lease, &bank, action).await?;
-	}
-	let shared_authorized = reads_shared(&binding);
-	hydrate_documents(
-		access,
-		Reader::Grant(grant),
-		Some(&bank),
-		!shared_authorized,
-		documents,
-	)
+	with_step_memo(async {
+		let tenant = access.identity.tenant.clone();
+		if document_lookup_disabled(&mut **access.tx, &tenant, snapshot).await? {
+			return Ok(json!({"status": "disabled"}));
+		}
+		let mut lease = crate::semantic::service::Lease::Inherited(access);
+		let binding = super::super::remote_memory::tools::binding(store, &mut lease, grant).await?;
+		let bank = binding.write_bank().clone();
+		for action in ["memory.read", "memory.disclose"] {
+			crate::apps::knowledge::repositories::units::authorize(&mut lease, &bank, action)
+				.await?;
+		}
+		let shared_authorized = reads_shared(&binding);
+		hydrate_documents(
+			access,
+			Reader::Grant(grant),
+			Some(&bank),
+			!shared_authorized,
+			documents,
+		)
+		.await
+	})
 	.await
 }
 

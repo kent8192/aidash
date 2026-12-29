@@ -415,7 +415,7 @@ sys.exit(101)
             self.assertEqual(prebuilt.returncode, 0, prebuilt.stderr)
             self.assertEqual(
                 docker_log.read_text().splitlines(),
-                ["image inspect aidash-orm-test-postgres:17-pg-jsonschema-0.3.4"],
+                ["image inspect aidash-orm-test-postgres:17-pgvector-0.8.7"],
             )
 
             # Verified archive path must precede any prebuilt shortcut.

@@ -15,7 +15,7 @@ pub(super) const REQUIRED: &str = "protection-required";
 const STATE: &str = "publication.cbor";
 const PENDING: &str = "publication-pending.cbor";
 
-fn notify_closed(reason: &'static str) {
+pub(super) fn notify_closed(reason: &'static str) {
 	tracing::error!(
 		event = "memory_recovery_closed",
 		reason,

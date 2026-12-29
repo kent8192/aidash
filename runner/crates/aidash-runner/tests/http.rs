@@ -33,6 +33,7 @@ struct Controller {
 	done: Notify,
 	chunks: std::sync::Mutex<std::collections::HashMap<Uuid, Vec<u8>>>,
 	polls: std::sync::Mutex<Vec<(Option<Uuid>, u64)>>,
+	standby: std::sync::atomic::AtomicBool,
 }
 fn stale() -> Failure {
 	Failure::new(
@@ -436,6 +437,9 @@ impl CapacityControl for Controller {
 }
 #[async_trait::async_trait]
 impl ControlPlane for Controller {
+	fn is_leader(&self) -> bool {
+		!self.standby.load(std::sync::atomic::Ordering::Acquire)
+	}
 	async fn health(&self) -> Reply<RunnerHealth> {
 		Ok(RunnerHealth {
 			protocol: "aidash-runner/1".into(),
@@ -727,6 +731,34 @@ async fn task_layer_routes_take_their_own_requests_only() {
 	let (status, _, refusal) = call(route, "").await;
 	assert_eq!(status, 400);
 	assert!(refusal.contains("invalid_request"), "{refusal}");
+}
+
+/// Active-Standby Runner gating (ADR 0278): standby replicas continue answering
+/// liveness probes (`/v1/health`, `/v3/health`) while rejecting mutating and
+/// control traffic with 503 `runner_unavailable`.
+#[tokio::test]
+async fn standby_runner_allows_health_and_refuses_control_routes_with_503() {
+	let (addr, plane) = start(Auth::Loopback).await;
+	plane
+		.standby
+		.store(true, std::sync::atomic::Ordering::Release);
+	for health in ["GET /v1/health", "GET /v3/health"] {
+		let (status, _) = exchange(addr, health, "").await;
+		assert_eq!(status, 200, "{health}");
+	}
+	let ensure = sent("pod_ensure").to_string();
+	for (route, body) in [
+		("GET /v3/task-pods/observations", ""),
+		("GET /v1/allocations/receipts", ""),
+		(
+			"POST /v3/tasks/00000000-0000-0000-0000-000000000004/pods/ensure",
+			ensure.as_str(),
+		),
+	] {
+		let (status, refusal) = exchange(addr, route, body).await;
+		assert_eq!(status, 503, "{route}: {refusal}");
+		assert!(refusal.contains("runner_unavailable"), "{route}: {refusal}");
+	}
 }
 
 /// One request, and its status and body.

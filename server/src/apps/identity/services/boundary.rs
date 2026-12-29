@@ -27,6 +27,7 @@ enum Requirement {
 	Administered,
 	DeploymentAdministrator,
 	Peer,
+	AcpOperation,
 }
 
 /// Whether a request waits behind an Authority Change before it holds anything
@@ -104,6 +105,16 @@ impl AccessBoundary {
 			entrance: Entrance::Waits,
 		}
 	}
+	/// Internal ACP control endpoint authenticated strictly by a short-lived,
+	/// single-Operation bearer token scoped to the Operation ID in the URL path
+	/// (ADR 0279).
+	pub fn acp_operation() -> Self {
+		Self {
+			requirement: Requirement::AcpOperation,
+			visibility: false,
+			entrance: Entrance::Open,
+		}
+	}
 	pub fn with_visibility(mut self) -> Self {
 		self.visibility = true;
 		self
@@ -140,6 +151,24 @@ impl AccessBoundary {
 					return Err(Error::Invalid("unsupported federation protocol".into()));
 				}
 				admit_peer(outside, runtime, request).await?;
+				return Ok(());
+			}
+			Requirement::AcpOperation => {
+				let token = bearer(&request.headers).ok_or(Error::Unauthorized)?;
+				if !crate::apps::execution::services::acp_control::recognizes(token) {
+					return Err(Error::Unauthorized);
+				}
+				let expected = crate::apps::execution::services::acp_control::path_operation_id(
+					request.uri.path(),
+				)
+				.ok_or(Error::Unauthorized)?;
+				let claims = crate::apps::execution::services::acp_control::verify_token(
+					&runtime.config.transaction_seed_key,
+					token,
+					expected,
+					chrono::Utc::now().timestamp(),
+				)?;
+				request.extensions.insert(claims);
 				return Ok(());
 			}
 			Requirement::Authenticated

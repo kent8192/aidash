@@ -278,7 +278,6 @@ fn access() -> Access {
 		node: None,
 		node_address: None,
 		marketplace_audit: None,
-		core_gc_complete: false,
 		remote_read_cache: Default::default(),
 		unavailable_peers: Default::default(),
 		row_silence: None,

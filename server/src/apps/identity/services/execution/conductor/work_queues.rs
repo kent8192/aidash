@@ -11799,10 +11799,12 @@ mod tests {
 				AcpProfileMode::EphemeralSnapshot,
 				AcpProfileMode::MasterSerialized,
 			],
-			snapshot_strategy: "csi_clone".into(),
+			snapshot_strategy: "external_storage".into(),
 			structured_failures: true,
 			credential_generation: true,
 			gateway_ephemeral_profile: true,
+			direct_control: true,
+			snapshot_harnesses: Vec::new(),
 		};
 		assert_eq!(
 			caps_full.preferred_profile_mode(&json!({"operation": "prompt"}), false),
