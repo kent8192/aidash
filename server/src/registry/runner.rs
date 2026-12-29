@@ -62,7 +62,7 @@ impl Runner {
 	}
 }
 
-pub(super) fn lease(scope: SessionScope) -> PodLease {
+pub(crate) fn lease(scope: SessionScope) -> PodLease {
 	PodLease {
 		scope,
 		pod_id: scope.id(),

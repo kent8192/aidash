@@ -31,6 +31,7 @@ pub async fn run(
 			.run(sweep(outside, &job, parallelism, &stopping))
 			.await;
 		outside.settle().await?;
+		outside.require_disposed("the next pass")?;
 		passes.pause(&mut stopping).await;
 	}
 	Ok(())
@@ -54,6 +55,7 @@ async fn sweep(
 	let mut running = 0;
 	let mut result = Ok(());
 	loop {
+		outside.require_disposed("the next workspace")?;
 		while running < parallelism.get() && accepting(stopping) {
 			let Some(workspace) = pending.next() else {
 				break;

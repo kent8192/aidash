@@ -1,20 +1,27 @@
 //! The harness owns peer coordination and judgment. These adapters provide
 //! the Workspace resources a call can actually read or publish.
-use super::{binding, scratch};
+use super::{binding, pod_tools, scratch};
 use crate::Store;
 use aidash_application::{
 	Error, OutsideTx, Result,
 	external_operations::{Action, OperationReply, send_external},
+	plugins as app_plugins,
 	ports::{WorkspaceRepository, blob_store::FencedBlobs},
 	script_tools::{ScriptCall, ScriptCaller, ScriptOutcome},
 };
 use aidash_domain::{
-	ArtifactVersionRef, ForbiddenReason, RunKind,
+	ArtifactVersionRef, BoardEntryKind, ForbiddenReason, PluginSource, RunKind,
+	agent_plugin::check::Required,
 	agent_result::AgentResult,
 	consent::CallEffect,
+	duties::Definition as DutyDefinition,
 	external_operations::{OperationState, Payload},
+	identity::Principal,
+	ids::DutyId,
+	message::NewMessage,
 	provider::ToolSpec,
-	tool::{ArgumentRefusal, Replay, ToolConfig},
+	task::Actor as DomainActor,
+	tool::{ArgumentRefusal, BuiltinTool, Replay, ToolConfig},
 };
 use aidash_harness::{Invocation, ToolOutcome};
 use aidash_integrations::tools::ToolClients;
@@ -33,6 +40,7 @@ fn spec(name: &str, description: &str, fields: &str) -> ToolSpec {
 			required.push(name)
 		}
 		properties[name] = match kind {
+			"boolean" => json!({"type":"boolean"}),
 			"array" => json!({"type":"array","items":{"type":"object"}}),
 			"strings" => json!({"type":"array","items":{"type":"string"}}),
 			_ => json!({"type":kind}),
@@ -65,11 +73,26 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 			"view?",
 		),
 		spec(
+			"message_search",
+			"Search Task messages by text or board_kind.",
+			"query? board_kind? limit?:integer",
+		),
+		spec(
 			"task_wait",
 			"Wait for a Duty event.",
 			"duty_id external_event_key",
 		),
 		spec("human_request", "Ask the Requester a question.", "question"),
+		spec(
+			"goal_propose",
+			"Propose a Goal revision to the Requester with rationale.",
+			"proposed_text reason",
+		),
+		spec(
+			"connection_request",
+			"Ask the Workspace Owner to configure an external Connection.",
+			"name destinations:strings operations:strings reason",
+		),
 		spec("retire", "Leave this Task.", ""),
 		spec(
 			"agent_discover",
@@ -107,9 +130,34 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 			"query? id? tags?:strings limit?:integer",
 		),
 		spec(
+			"plugin_check",
+			"Validate and trial-test a published Plugin tar/tar.gz Artifact in an isolated sandbox.",
+			"artifact_id version:integer calls?:array",
+		),
+		spec(
+			"duty_list",
+			"List Workspace Duties and their current status.",
+			"",
+		),
+		spec(
+			"duty_create",
+			"Draft a disabled Workspace Duty for a person to review and enable.",
+			"definition:object",
+		),
+		spec(
+			"duty_update",
+			"Update a drafted or disabled Workspace Duty definition for review.",
+			"duty_id definition:object",
+		),
+		spec(
 			"file_save",
 			"Write a private file from text or base64.",
 			"path content? content_base64?",
+		),
+		spec(
+			"apply_patch",
+			"Replace exact text in a private Scratch file.",
+			"path old_text new_text replace_all?:boolean",
 		),
 		spec(
 			"file_search",
@@ -117,9 +165,24 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 			"",
 		),
 		spec(
+			"file_import",
+			"Copy an immutable Workspace File (file_id + version) or Task Artifact (artifact_id + version) into a private Scratch path.",
+			"path file_id? artifact_id? version:integer",
+		),
+		spec(
 			"file_read",
-			"Read a private path, or a file_id or artifact_id and version.",
-			"path? file_id? artifact_id? version?:integer",
+			"Read a private path, or a file_id or artifact_id and version, with optional byte offset and max_bytes.",
+			"path? file_id? artifact_id? version?:integer offset?:integer max_bytes?:integer",
+		),
+		spec(
+			"shell",
+			"Run a shell command inside this Run's isolated gVisor Sandbox Pod.",
+			"command cwd? timeout_seconds?:integer",
+		),
+		spec(
+			"code_interpreter",
+			"Run Python 3 code inside this Run's isolated gVisor Sandbox Pod.",
+			"code cwd? timeout_seconds?:integer",
 		),
 		spec(
 			"artifact_publish",
@@ -149,10 +212,7 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 	];
 	match role {
 		RunKind::GoalJudge => specs.retain(|spec| {
-			matches!(
-				spec.name.as_str(),
-				"file_read" | "file_save" | "memory_lookup"
-			)
+			BuiltinTool::parse(&spec.name).is_some_and(|tool| tool.available_to(RunKind::GoalJudge))
 		}),
 		RunKind::Dreaming => specs.clear(),
 		RunKind::Participant => {}
@@ -172,6 +232,31 @@ fn done(data: Value) -> ToolOutcome {
 	ToolOutcome::Returned(AgentResult::Done { data })
 }
 
+fn map_tool_error(error: Error, recovering: bool) -> Result<ToolOutcome> {
+	let rejected = match error {
+		Error::ToolRefused(reason) if !recovering => AgentResult::rejected(reason.as_ref()),
+		Error::StaleCandidate { current, .. } if !recovering => {
+			use aidash_domain::candidate::CandidateRefusal;
+			AgentResult::rejected(&match current {
+				Some(current) => CandidateRefusal::Stale { current },
+				None => CandidateRefusal::NothingToReplace,
+			})
+		}
+		Error::Domain(aidash_domain::Error::Invalid(words))
+		| Error::Invalid(words)
+		| Error::Unprocessable(words)
+		| Error::Domain(aidash_domain::Error::Conflict(words))
+		| Error::Conflict(words) => AgentResult::rejected(&ArgumentRefusal::NotDecoded { words }),
+		Error::NotFound(_) => AgentResult::rejected(&aidash_domain::forbidden::not_found()),
+		Error::ForbiddenBecause(
+			reason @ (ForbiddenReason::AuthorityChanged | ForbiddenReason::AccountSuspended),
+		) => return Err(Error::ForbiddenBecause(reason)),
+		Error::ForbiddenBecause(reason) => AgentResult::rejected(&reason),
+		other => return Err(other),
+	};
+	Ok(ToolOutcome::Returned(rejected))
+}
+
 pub(super) async fn execute(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -179,13 +264,8 @@ pub(super) async fn execute(
 	recovering: bool,
 ) -> Result<ToolOutcome> {
 	match call(store, outside, invocation, recovering).await {
-		Err(Error::Invalid(words)) => Ok(ToolOutcome::Returned(AgentResult::rejected(
-			&ArgumentRefusal::NotDecoded { words },
-		))),
-		Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => Ok(ToolOutcome::Returned(
-			AgentResult::rejected(&ArgumentRefusal::UnknownTool),
-		)),
-		other => other,
+		Ok(outcome) => Ok(outcome),
+		Err(error) => map_tool_error(error, recovering),
 	}
 }
 
@@ -200,27 +280,34 @@ async fn call(
 	let judge = invocation.investigating.is_some();
 	let mut args = invocation.call.arguments;
 	let tool = invocation.call.name.as_str();
-	let current = store
+	let (current, allowed_for_role) = store
 		.transact(outside, ws, move |state, now| {
 			let run = state.admit(auth, now)?;
-			match (run.role_kind, judge, tool) {
-				(RunKind::GoalJudge, true, "file_read" | "file_save")
-				| (RunKind::Participant, false, _) => Ok(run.clone()),
-				_ => Err(denied()),
-			}
+			let allowed_for_role = match (run.role_kind, judge) {
+				(RunKind::GoalJudge, true) => BuiltinTool::parse(tool)
+					.is_some_and(|builtin| builtin.available_to(RunKind::GoalJudge)),
+				(RunKind::Participant, false) => true,
+				_ => false,
+			};
+			Ok((run.clone(), allowed_for_role))
 		})
 		.await?;
-	if binding::removed(store, outside, &current)
-		.await?
-		.contains(tool)
+	if !allowed_for_role
+		|| binding::removed(store, outside, &current)
+			.await?
+			.contains(tool)
 	{
-		return Err(denied());
+		return Ok(ToolOutcome::Returned(AgentResult::rejected(
+			&ArgumentRefusal::UnknownTool,
+		)));
 	}
 	let data = match tool {
 		"message_read" => {
 			store
 				.transact(outside, ws, |state, now| {
-					state.participant(auth, now)?;
+					if !judge {
+						state.participant(auth, now)?;
+					}
 					let task = state.task(auth.task_id)?;
 					Ok(if args["view"] == "board" {
 						json!(task.board(now))
@@ -230,10 +317,182 @@ async fn call(
 				})
 				.await?
 		}
-		"file_search" => {
+		"message_search" => {
+			let needle = args
+				.get("query")
+				.and_then(Value::as_str)
+				.map(str::to_lowercase);
+			let kind_filter = args
+				.get("board_kind")
+				.filter(|v| !v.is_null())
+				.map(|v| serde_json::from_value::<BoardEntryKind>(v.clone()))
+				.transpose()
+				.map_err(|_| Error::Invalid("Invalid board_kind".into()))?;
+			let limit = args
+				.get("limit")
+				.and_then(Value::as_u64)
+				.unwrap_or(50)
+				.clamp(1, 200) as usize;
+			store
+				.transact(outside, ws, move |state, now| {
+					if !judge {
+						state.participant(auth, now)?;
+					}
+					let task = state.task(auth.task_id)?;
+					let matches: Vec<_> = task
+						.messages
+						.iter()
+						.rev()
+						.filter(|m| {
+							kind_filter.is_none_or(|k| m.board_kind == Some(k))
+								&& needle
+									.as_deref()
+									.is_none_or(|q| m.body.to_lowercase().contains(q))
+						})
+						.take(limit)
+						.collect();
+					Ok(json!({"messages": matches}))
+				})
+				.await?
+		}
+		"goal_propose" => {
+			let proposed_text: String = field(&args, "proposed_text")?;
+			let reason: String = field(&args, "reason")?;
+			let body = format!("Goal revision proposal:\n{proposed_text}\n\nReason: {reason}");
+			store
+				.transact(outside, ws, move |state, now| {
+					let posted = state.post_run(
+						auth,
+						NewMessage {
+							id: uuid::Uuid::new_v4().into(),
+							reply_to: None,
+							board_kind: Some(BoardEntryKind::Question),
+							body,
+							artifact_refs: vec![],
+						},
+						now,
+					)?;
+					Ok(json!(posted))
+				})
+				.await?
+		}
+		"connection_request" => {
+			let name: String = field(&args, "name")?;
+			let destinations: Vec<String> = field(&args, "destinations")?;
+			let operations: Vec<String> = field(&args, "operations")?;
+			let reason: String = field(&args, "reason")?;
+			let body = format!(
+				"Connection request `{name}` for destinations {destinations:?} operations {operations:?}: {reason}"
+			);
+			store
+				.transact(outside, ws, move |state, now| {
+					let posted = state.post_run(
+						auth,
+						NewMessage {
+							id: uuid::Uuid::new_v4().into(),
+							reply_to: None,
+							board_kind: Some(BoardEntryKind::Question),
+							body,
+							artifact_refs: vec![],
+						},
+						now,
+					)?;
+					Ok(json!(posted))
+				})
+				.await?
+		}
+		"duty_list" => {
 			store
 				.transact(outside, ws, |state, now| {
 					state.participant(auth, now)?;
+					Ok(json!(state.duties.duties.values().collect::<Vec<_>>()))
+				})
+				.await?
+		}
+		"duty_create" => {
+			let definition: DutyDefinition = field(&args, "definition")?;
+			store
+				.transact(outside, ws, move |state, now| {
+					let id = state.draft_duty(Principal::Run(auth), definition, now)?;
+					Ok(json!(state.duties.duties.get(&id)))
+				})
+				.await?
+		}
+		"duty_update" => {
+			let duty_id: DutyId = field(&args, "duty_id")?;
+			let definition: DutyDefinition = field(&args, "definition")?;
+			store
+				.transact(outside, ws, move |state, now| {
+					state.participant(auth, now)?;
+					let duty = state
+						.duties
+						.duties
+						.get_mut(&duty_id)
+						.ok_or_else(|| Error::NotFound("Duty".into()))?;
+					if duty.status != aidash_domain::duties::DutyStatus::Draft {
+						return Err(Error::Conflict(
+							"Only a drafted disabled Duty can be updated by a Run".into(),
+						));
+					}
+					duty.definition = definition;
+					duty.updated_at = now;
+					Ok(json!(duty.clone()))
+				})
+				.await?
+		}
+		"plugin_check" => {
+			let artifact_id = field(&args, "artifact_id")?;
+			let version: i32 = field(&args, "version")?;
+			let reference = ArtifactVersionRef {
+				artifact_id,
+				version,
+			};
+			if invocation
+				.investigating
+				.as_ref()
+				.is_some_and(|c| !c.artifact_versions.contains(&reference))
+			{
+				return Err(denied());
+			}
+			let calls = match args.get("calls") {
+				Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+					.map_err(|_| Error::Invalid("Invalid calls".into()))?,
+				_ => Vec::new(),
+			};
+			let by = DomainActor::Run(&current, &auth);
+			let plugin = app_plugins::pin(
+				outside,
+				store,
+				ws,
+				by,
+				PluginSource::Artifact {
+					artifact_id,
+					version,
+				},
+			)
+			.await?;
+			let files =
+				app_plugins::PluginRepository::pinned_files(store, outside, by, &plugin).await?;
+			let loaded =
+				aidash_domain::agent_plugin::load(&files).map_err(aidash_domain::Error::from)?;
+			let required = Required::everything(&loaded, calls);
+			let host = crate::registry::plugin_trial_host(store, &required)?;
+			let report =
+				app_plugins::test(outside, store, &host, ws, by, plugin.id, &required).await?;
+			json!({
+				"plugin_id": plugin.id,
+				"digest": report.digest,
+				"findings": report.findings,
+				"problems": report.problems,
+				"checked_at": report.checked_at,
+			})
+		}
+		"file_search" => {
+			store
+				.transact(outside, ws, |state, now| {
+					if !judge {
+						state.participant(auth, now)?;
+					}
 					let task = state.task(auth.task_id)?;
 					let files = state
 						.files
@@ -246,32 +505,97 @@ async fn call(
 						.artifacts
 						.iter()
 						.filter(|a| !task.withdrawn.contains(&a.reference()))
+						.filter(|a| {
+							invocation
+								.investigating
+								.as_ref()
+								.is_none_or(|c| c.artifact_versions.contains(&a.reference()))
+						})
 						.map(crate::tasks::public)
 						.collect::<Vec<_>>();
 					Ok(json!({"files":files,"artifacts":artifacts}))
 				})
 				.await?
 		}
-		"file_read" => {
+		"file_import" => {
+			let dest_path: String = field(&args, "path")?;
 			let bytes = if args.get("artifact_id").is_some() {
-				let version: ArtifactVersionRef = serde_json::from_value(args)
-					.map_err(|_| Error::Invalid("Expected Artifact version".into()))?;
+				let reference = ArtifactVersionRef {
+					artifact_id: field(&args, "artifact_id")?,
+					version: field(&args, "version")?,
+				};
 				if invocation
 					.investigating
+					.as_ref()
+					.is_some_and(|c| !c.artifact_versions.contains(&reference))
+				{
+					return Err(denied());
+				}
+				crate::tasks::read(store, outside, auth, reference).await?
+			} else if args.get("file_id").is_some() {
+				let id = field(&args, "file_id")?;
+				let version = field(&args, "version")?;
+				let blob = store
+					.transact(outside, ws, |s, n| {
+						let requester = s.task(auth.task_id)?.task.requester_identity_id;
+						Ok(if judge {
+							s.file_version(requester, id, version)?.blob.clone()
+						} else {
+							s.run_file_version(auth, id, version, n)?.blob.clone()
+						})
+					})
+					.await?;
+				let mut bytes = Vec::new();
+				if store
+					.blobs
+					.read_generation(outside, ws, blob.digest, blob.generation, None, &mut bytes)
+					.await? != Some(blob.size)
+					|| *blob.digest.as_bytes() != <[u8; 32]>::from(Sha256::digest(&bytes))
+				{
+					return Err(Error::Conflict("File integrity check failed".into()));
+				}
+				bytes
+			} else {
+				return Err(Error::Invalid(
+					"Provide file_id or artifact_id with version".into(),
+				));
+			};
+			let size = bytes.len();
+			let sha256 = format!("{:x}", Sha256::digest(&bytes));
+			scratch::save(store, outside, auth, &dest_path, bytes).await?;
+			json!({"path": dest_path, "bytes": size, "sha256": sha256})
+		}
+		"file_read" => {
+			let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+			let max_bytes = args
+				.get("max_bytes")
+				.and_then(Value::as_u64)
+				.unwrap_or(262_144)
+				.clamp(1, 1_048_576) as usize;
+			let bytes = if args.get("artifact_id").is_some() {
+				let version = ArtifactVersionRef {
+					artifact_id: field(&args, "artifact_id")?,
+					version: field(&args, "version")?,
+				};
+				if invocation
+					.investigating
+					.as_ref()
 					.is_some_and(|c| !c.artifact_versions.contains(&version))
 				{
 					return Err(denied());
 				}
 				crate::tasks::read(store, outside, auth, version).await?
 			} else if args.get("file_id").is_some() {
-				if judge {
-					return Err(denied());
-				}
 				let id = field(&args, "file_id")?;
 				let version = field(&args, "version")?;
 				let blob = store
 					.transact(outside, ws, |s, n| {
-						Ok(s.run_file_version(auth, id, version, n)?.blob.clone())
+						let requester = s.task(auth.task_id)?.task.requester_identity_id;
+						Ok(if judge {
+							s.file_version(requester, id, version)?.blob.clone()
+						} else {
+							s.run_file_version(auth, id, version, n)?.blob.clone()
+						})
 					})
 					.await?;
 				let mut bytes = Vec::new();
@@ -285,7 +609,13 @@ async fn call(
 				}
 				store
 					.transact(outside, ws, |s, n| {
-						if s.run_file_version(auth, id, version, n)?.blob != blob {
+						let requester = s.task(auth.task_id)?.task.requester_identity_id;
+						let current_blob = if judge {
+							&s.file_version(requester, id, version)?.blob
+						} else {
+							&s.run_file_version(auth, id, version, n)?.blob
+						};
+						if current_blob != &blob {
 							return Err(denied());
 						}
 						Ok(())
@@ -296,10 +626,110 @@ async fn call(
 				let path: String = field(&args, "path")?;
 				scratch::read(store, outside, auth, &path).await?
 			};
+			let total_bytes = bytes.len();
+			let start = offset.min(total_bytes);
+			let raw_end = start.saturating_add(max_bytes).min(total_bytes);
 			match std::str::from_utf8(&bytes) {
-				Ok(text) => json!({"content":text}),
-				Err(_) => json!({"content_base64":STANDARD.encode(bytes)}),
+				Ok(full_text) => {
+					let mut s = start;
+					while s < total_bytes && !full_text.is_char_boundary(s) {
+						s += 1;
+					}
+					let mut e = raw_end;
+					while e > s && !full_text.is_char_boundary(e) {
+						e -= 1;
+					}
+					let next_offset = (e < total_bytes).then_some(e);
+					json!({
+						"content": &full_text[s..e],
+						"total_bytes": total_bytes,
+						"offset": s,
+						"next_offset": next_offset,
+					})
+				}
+				Err(_) => {
+					let next_offset = (raw_end < total_bytes).then_some(raw_end);
+					json!({
+						"content_base64": STANDARD.encode(&bytes[start..raw_end]),
+						"total_bytes": total_bytes,
+						"offset": start,
+						"next_offset": next_offset,
+					})
+				}
 			}
+		}
+		"apply_patch" => {
+			let path: String = field(&args, "path")?;
+			let old_text: String = field(&args, "old_text")?;
+			let new_text: String = field(&args, "new_text")?;
+			let replace_all = args
+				.get("replace_all")
+				.and_then(Value::as_bool)
+				.unwrap_or(false);
+			if old_text.is_empty() {
+				return Err(Error::Invalid("old_text must not be empty".into()));
+			}
+			let current_bytes = scratch::read(store, outside, auth, &path).await?;
+			let current_text = String::from_utf8(current_bytes)
+				.map_err(|_| Error::Invalid("Target file is not UTF-8 text".into()))?;
+			let count = current_text.matches(&old_text).count();
+			if count == 0 {
+				return Err(Error::Invalid("old_text not found in file".into()));
+			}
+			if count > 1 && !replace_all {
+				return Err(Error::Invalid(
+					"old_text matched multiple times; set replace_all=true or provide more context"
+						.into(),
+				));
+			}
+			let updated = if replace_all {
+				current_text.replace(&old_text, &new_text)
+			} else {
+				current_text.replacen(&old_text, &new_text, 1)
+			};
+			let size = updated.len();
+			scratch::save(store, outside, auth, &path, updated.into_bytes()).await?;
+			json!({"path": path, "replacements": if replace_all { count } else { 1 }, "bytes": size})
+		}
+		"shell" => {
+			let command: String = field(&args, "command")?;
+			let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_owned);
+			let timeout_seconds = args
+				.get("timeout_seconds")
+				.and_then(Value::as_u64)
+				.and_then(|v| u32::try_from(v).ok());
+			pod_tools::execute_command(
+				store,
+				outside,
+				auth,
+				judge,
+				invocation.id,
+				command,
+				cwd,
+				timeout_seconds,
+				recovering,
+			)
+			.await?
+		}
+		"code_interpreter" => {
+			let code: String = field(&args, "code")?;
+			let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_owned);
+			let timeout_seconds = args
+				.get("timeout_seconds")
+				.and_then(Value::as_u64)
+				.and_then(|v| u32::try_from(v).ok());
+			pod_tools::execute_python(
+				store,
+				outside,
+				auth,
+				judge,
+				invocation.id,
+				&code,
+				cwd,
+				timeout_seconds,
+				recovering,
+			)
+			.await?
 		}
 		"file_save" | "artifact_publish" => {
 			let object = args
@@ -386,7 +816,30 @@ async fn call(
 			}
 		}
 		"connection_call" => return external(store, outside, auth, args, recovering).await,
-		_ => return Err(Error::Invalid("No such tool".into())),
+		_ if !judge && tool.starts_with("mcp__") => {
+			match pod_tools::call_plugin_mcp_tool(
+				store,
+				outside,
+				&current,
+				invocation.id,
+				tool,
+				args,
+			)
+			.await?
+			{
+				Some(answer) => answer,
+				None => {
+					return Ok(ToolOutcome::Returned(AgentResult::rejected(
+						&ArgumentRefusal::UnknownTool,
+					)));
+				}
+			}
+		}
+		_ => {
+			return Ok(ToolOutcome::Returned(AgentResult::rejected(
+				&ArgumentRefusal::UnknownTool,
+			)));
+		}
 	};
 	Ok(done(data))
 }
@@ -489,4 +942,38 @@ async fn external(
 			"retry_after_ms":retry_after.map(|d|d.as_millis())
 		})),
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::agent_result::AgentStatus;
+
+	#[test]
+	fn tool_conflicts_and_not_found_return_structured_rejections_while_revoked_authority_propagates()
+	 {
+		let ToolOutcome::Returned(conflict) =
+			map_tool_error(Error::Conflict("current record version is 3".into()), false).unwrap()
+		else {
+			panic!("expected returned rejection for conflict");
+		};
+		assert_eq!(conflict.status(), AgentStatus::Rejected);
+
+		let ToolOutcome::Returned(missing) =
+			map_tool_error(Error::NotFound("artifact".into()), false).unwrap()
+		else {
+			panic!("expected returned rejection for not found");
+		};
+		assert_eq!(missing.status(), AgentStatus::Rejected);
+		assert_eq!(missing.repeat_code().map(|c| c.as_str()), Some("not_found"));
+
+		let revoked = map_tool_error(
+			Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged),
+			false,
+		);
+		assert!(matches!(
+			revoked,
+			Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+		));
+	}
 }

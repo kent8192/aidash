@@ -361,6 +361,14 @@ pub(crate) async fn lock_erased<E: Entity, M: Mode>(
 	acquire(tx, ids, None).await
 }
 
+/// Lock entity rows in sorted primary-key order under the active tracker.
+pub(crate) async fn lock_rows<'tx, E: Entity, M: Mode>(
+	tx: &'tx mut dyn TransactionExecutor,
+	ids: SortedIds<Uuid>,
+) -> Result<Vec<LockProof<'tx, E, M>>> {
+	acquire(tx, ids, None).await
+}
+
 /// Lock one entity row inside a transaction and return an owned proof handle.
 pub(crate) async fn lock_one_held<E: Entity, M: Mode>(
 	tx: &mut Transaction,

@@ -33,7 +33,7 @@ use std::sync::{
 };
 use tokio::sync::Mutex;
 
-pub(super) fn host(store: &Store, required: &Required) -> Result<IsolatedPluginTrialHost> {
+pub(crate) fn host(store: &Store, required: &Required) -> Result<IsolatedPluginTrialHost> {
 	let entries = std::env::var("AIDASH_KEYLESS_PRIVATE_ORIGINS").unwrap_or_default();
 	let permitted = aidash_domain::keyless::PermittedOrigins::parse(
 		entries

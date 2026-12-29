@@ -75,7 +75,8 @@ pub(crate) async fn configure(store: &mut Store, outside: &mut OutsideTx) -> Res
 		}
 	});
 	let config = if let Some(path) = env::var_os("AIDASH_PROVIDER_CREDENTIAL_SETTINGS") {
-		let bytes = std::fs::read(path)
+		let bytes = tokio::fs::read(path)
+			.await
 			.map_err(|_| Error::Unavailable("Missing credential settings".into()))?;
 		Some(serde_json::from_slice::<Value>(&bytes)?)
 	} else {

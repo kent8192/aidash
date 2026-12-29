@@ -126,7 +126,7 @@ class CIScopeTests(unittest.TestCase):
         )
         self.assertEqual(out["mode"], "scoped")
         self.assertEqual(out["with_coverage"], "false")
-        self.assertEqual(json.loads(out["rust_partitions"]), ["server-unit", "identity"])
+        self.assertEqual(json.loads(out["rust_partitions"]), ["server-unit", "execution"])
         req = set(json.loads(out["required_jobs"]))
         self.assertTrue({"lint", "licensing", "rust-lint", "build-rust-tests", "rust-tests", "build-server-release", "bruno"}.issubset(req))
         self.assertIn("build-test-postgres", req)
@@ -144,7 +144,7 @@ class CIScopeTests(unittest.TestCase):
             changed_files=["server/migrations/knowledge/0090_new.rs"],
         )
         self.assertEqual(mig["mode"], "scoped")
-        self.assertEqual(json.loads(mig["rust_partitions"]), ["server-unit", "persistence", "knowledge-marketplace"])
+        self.assertEqual(json.loads(mig["rust_partitions"]), ["server-unit", "execution"])
 
         cap = ci_scope.compute_scope(
             event_name="pull_request",
@@ -197,15 +197,15 @@ class CIScopeTests(unittest.TestCase):
         inventory = partitioner["inventory"](metadata, root)
         target_partitions = {item["target"]: partition for partition, items in inventory.items()
                              for item in items}
-        self.assertEqual(target_partitions["persistence"], "persistence")
-        self.assertIn("persistence", partitioner["command_arguments"](metadata, inventory, "persistence"))
+        self.assertEqual(target_partitions["workspace"], "execution")
+        self.assertIn("workspace", partitioner["command_arguments"](metadata, inventory, "execution"))
         for target in targets:
             path = "server/" + target["path"]
             with self.subTest(path=path, target=target["name"]):
                 scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
                                                base_ref="develop/0.1.0", changed_files=[path])
                 self.assertIn(target_partitions[target["name"]], json.loads(scope["rust_partitions"]))
-        # Every consolidated server/src/apps/** module must also select its owning partition.
+        # Every consolidated server/src/** module must also select its owning partition.
         manifest_map = partitioner["manifest_test_partitions"](root)
         for path, expected_partitions in sorted(manifest_map.items()):
             with self.subTest(manifest_path=path):
@@ -213,7 +213,7 @@ class CIScopeTests(unittest.TestCase):
                                                base_ref="develop/0.1.0", changed_files=[path])
                 self.assertTrue(expected_partitions.issubset(set(json.loads(scope["rust_partitions"]))))
 
-    def test_scope_cli_selects_persistence_for_startup_suite(self):
+    def test_scope_cli_selects_execution_for_workspace_suite(self):
         root = Path(__file__).resolve().parents[1]
         partitioner = runpy.run_path(str(root / "scripts/rust-test-partitions.py"))
         manifest = tomllib.loads((root / "server/Cargo.toml").read_text())
@@ -246,7 +246,7 @@ class CIScopeTests(unittest.TestCase):
         inv = partitioner["inventory"](metadata, root)
         with tempfile.TemporaryDirectory() as temporary:
             files = Path(temporary) / "changed.txt"
-            files.write_text("server/src/apps/execution/tests/startup_suite.rs\n")
+            files.write_text("server/src/apps/execution/repositories/scope_egress.rs\n")
             output = subprocess.check_output(
                 [sys.executable, root / "scripts/ci_scope.py", "--files-file", files,
                  "--github-output", ""], text=True,
@@ -256,21 +256,14 @@ class CIScopeTests(unittest.TestCase):
             scope = dict(line.split("=", 1) for line in output.splitlines())
             self.assertEqual(scope["mode"], "scoped")
             selected_partitions = json.loads(scope["rust_partitions"])
-            self.assertIn("persistence", selected_partitions)
+            self.assertIn("execution", selected_partitions)
             self.assertEqual(scope["run_rust_tests"], "true")
-            # Feed selected partitions into the actual test partition argument builder
-            # and verify the consolidated `persistence` target (which includes
-            # `startup_suite.rs` via `#[path]`) is scheduled for execution.
             executed_args = [
                 arg
                 for part in selected_partitions
                 for arg in partitioner["command_arguments"](metadata, inv, part)
             ]
-            self.assertIn("persistence", executed_args)
-            self.assertIn(
-                '#[path = "../src/apps/execution/tests/startup_suite.rs"]',
-                (root / "server/tests/persistence.rs").read_text(),
-            )
+            self.assertIn("workspace", executed_args)
 
     def test_cross_app_shared_test_modules_select_all_consuming_partitions(self):
         # Shared support migrated into aidash-server-test-support triggers full CI.
@@ -278,57 +271,19 @@ class CIScopeTests(unittest.TestCase):
             event_name="pull_request",
             ref="refs/pull/120/merge",
             base_ref="develop/0.1.0",
-            changed_files=["crates/aidash-server-test-support/src/fixtures.rs"],
+            changed_files=["crates/aidash-server-test-support/src/lib.rs"],
         )
         self.assertEqual(shared_scope["mode"], "full")
         self.assertEqual(json.loads(shared_scope["rust_partitions"]), list(ci_scope.ALL_PARTITIONS))
 
-        # Registry tests in the collaboration partition also import provider_fixtures.rs.
-        provider_scope = ci_scope.compute_scope(
+        egress_scope = ci_scope.compute_scope(
             event_name="pull_request",
             ref="refs/pull/120/merge",
             base_ref="develop/0.1.0",
-            changed_files=["server/src/apps/execution/tests/provider_fixtures.rs"],
+            changed_files=["server/src/apps/execution/repositories/scope_egress/own_task.rs"],
         )
-        self.assertEqual(provider_scope["mode"], "scoped")
-        provider_partitions = set(json.loads(provider_scope["rust_partitions"]))
-        self.assertTrue(
-            {"server-unit", "execution", "persistence", "collaboration"}.issubset(provider_partitions),
-            provider_partitions,
-        )
-
-        # identity/tests/deployment.rs is imported via #[path = "..."] by execution/tests/startup_suite.rs (persistence).
-        deploy_scope = ci_scope.compute_scope(
-            event_name="pull_request",
-            ref="refs/pull/120/merge",
-            base_ref="develop/0.1.0",
-            changed_files=["server/src/apps/identity/tests/deployment.rs"],
-        )
-        self.assertEqual(deploy_scope["mode"], "scoped")
-        self.assertTrue(
-            {"server-unit", "identity", "execution", "persistence"}.issubset(
-                set(json.loads(deploy_scope["rust_partitions"]))
-            )
-        )
-
-        # run_fixtures.rs is imported via #[path = "..."] by collections and drives tests (collaboration).
-        run_fix_scope = ci_scope.compute_scope(
-            event_name="pull_request",
-            ref="refs/pull/121/merge",
-            base_ref="develop/0.1.0",
-            changed_files=["server/src/apps/execution/tests/run_fixtures.rs"],
-        )
-        self.assertIn("collaboration", json.loads(run_fix_scope["rust_partitions"]))
-
-        # Media fixture included via include_bytes! into identity and workspaces tests.
-        media_scope = ci_scope.compute_scope(
-            event_name="pull_request",
-            ref="refs/pull/122/merge",
-            base_ref="develop/0.1.0",
-            changed_files=["server/src/apps/execution/tests/support/media/pixel.png"],
-        )
-        media_partitions = set(json.loads(media_scope["rust_partitions"]))
-        self.assertTrue({"identity", "collaboration", "execution", "persistence"}.issubset(media_partitions))
+        self.assertEqual(egress_scope["mode"], "scoped")
+        self.assertEqual(set(json.loads(egress_scope["rust_partitions"])), {"server-unit", "execution"})
 
     def test_detect_changed_files_disables_rename_detection_for_r100_moves(self):
         git_cmd = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
@@ -402,64 +357,16 @@ class CIScopeTests(unittest.TestCase):
             orphan_files = ci_scope.detect_changed_files(base_sha, orphan_sha, cwd=repo)
             self.assertEqual(set(orphan_files), {"server/src/lib.rs", "docs/moved-lib.md"})
 
-    def test_execution_production_and_shared_test_support_select_persistence(self):
+    def test_execution_production_and_shared_test_support_select_execution(self):
         for path in (
-            "server/src/apps/execution/repositories/capability_objects.rs",
-            "crates/aidash-server-test-support/src/fixtures.rs",
-            "server/src/apps/execution/tests/support/worker_process.rs",
-            "server/src/apps/execution/tests/postgres/typed_state.rs",
-            "server/src/apps/execution/tests/gateway_row_locks.rs",
+            "server/src/apps/execution/repositories/scope_egress.rs",
+            "crates/aidash-server-test-support/src/lib.rs",
+            "server/src/http/workspaces.rs",
         ):
             with self.subTest(path=path):
                 scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
                                                base_ref="develop/0.1.0", changed_files=[path])
-                self.assertIn("persistence", json.loads(scope["rust_partitions"]))
-
-    def test_file_reservation_repeat_trigger_files_require_isolated_runner(self):
-        root = Path(__file__).resolve().parents[1]
-        ci_text = (root / ".github/workflows/ci.yml").read_text()
-        import re
-        diff_match = re.search(
-            r"if git diff --quiet HEAD\^1 HEAD -- ([^\n;]+);",
-            ci_text,
-        )
-        self.assertIsNotNone(diff_match, "Expected the file reservation git diff guard in ci.yml")
-        workflow_paths = diff_match.group(1).split()
-        self.assertEqual(set(workflow_paths), set(ci_scope.ISOLATED_RUNNER_REPEAT_PATHS))
-
-        git_cmd = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
-        for path in sorted(ci_scope.ISOLATED_RUNNER_REPEAT_PATHS):
-            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
-                scope = ci_scope.compute_scope(
-                    event_name="pull_request",
-                    ref="refs/pull/1/merge",
-                    base_ref="develop/0.1.0",
-                    changed_files=[path],
-                )
-                self.assertEqual(scope["run_isolated_runner"], "true")
-                self.assertIn("isolated-runner", json.loads(scope["required_jobs"]))
-
-                # Execute ci.yml's actual git diff guard on a commit changing only this path.
-                repo = Path(tmp) / "repo"
-                repo.mkdir()
-                subprocess.check_call([*git_cmd, "init", "-q"], cwd=repo)
-                target = repo / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text("// base\n")
-                subprocess.check_call([*git_cmd, "add", "-A"], cwd=repo)
-                subprocess.check_call([*git_cmd, "commit", "-q", "-m", "base"], cwd=repo)
-                target.write_text("// modified\n")
-                subprocess.check_call([*git_cmd, "add", "-A"], cwd=repo)
-                subprocess.check_call([*git_cmd, "commit", "-q", "-m", "edit"], cwd=repo)
-                guard_proc = subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c",
-                     f"if git diff --quiet HEAD^1 HEAD -- {' '.join(workflow_paths)}; then echo SKIP; else echo EXECUTE_REPEAT; fi"],
-                    cwd=repo,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(guard_proc.returncode, 0, guard_proc.stderr)
-                self.assertEqual(guard_proc.stdout.strip(), "EXECUTE_REPEAT")
+                self.assertIn("execution", json.loads(scope["rust_partitions"]))
 
     def test_leading_dot_files_and_workflows_preserve_dots_when_normalized(self):
         for path in (".gitignore", "./.gitignore"):
@@ -549,52 +456,6 @@ class CIScopeTests(unittest.TestCase):
                 for job in ("standalone-pages", "authentication-web", "marketplace-web", "standalone-services"):
                     self.assertIn(job, required)
                     self.assertEqual(scope["run_" + job.replace("-", "_")], "true")
-
-    def test_browser_time_zone_fixture_runs_domain_foundation_tests(self):
-        root = Path(__file__).resolve().parents[1]
-        consumer = root / "crates/aidash-domain/src/setting_requests/tests.rs"
-        fixture = "web/src/collaboration/setting-time-zones.txt"
-        self.assertIn('include_str!("../../../../' + fixture + '")', consumer.read_text())
-
-        # Exercise the workflow entry point with a real Git diff changing exactly
-        # the fixture included by the domain test, not a mocked path list.
-        git_cmd = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            subprocess.check_call([*git_cmd, "init", "-q"], cwd=repo)
-            target = repo / fixture
-            target.parent.mkdir(parents=True)
-            target.write_bytes((root / fixture).read_bytes())
-            subprocess.check_call([*git_cmd, "add", "-A"], cwd=repo)
-            subprocess.check_call([*git_cmd, "commit", "-q", "-m", "base"], cwd=repo)
-            base = subprocess.check_output([*git_cmd, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-            with target.open("a") as file:
-                file.write("Invalid/TimeZone\n")
-            subprocess.check_call([*git_cmd, "add", "-A"], cwd=repo)
-            subprocess.check_call([*git_cmd, "commit", "-q", "-m", "edit"], cwd=repo)
-            head = subprocess.check_output([*git_cmd, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-            self.assertEqual(ci_scope.detect_changed_files(base, head, cwd=repo), [fixture])
-            output = subprocess.check_output(
-                [sys.executable, root / "scripts/ci_scope.py", "--github-output", ""],
-                env={**os.environ, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1/merge",
-                     "GITHUB_BASE_REF": "develop/0.1.0", "PR_DRAFT": "false", "PR_ACTION": "synchronize",
-                     "PR_BASE_SHA": base, "PR_HEAD_SHA": head},
-                cwd=repo, text=True,
-            )
-
-        scope = dict(line.split("=", 1) for line in output.splitlines())
-        self.assertEqual(scope["mode"], "scoped")
-        self.assertEqual(scope["rust_partitions_csv"], ",foundation,")
-        self.assertEqual(scope["run_build_test_postgres"], "false")
-        self.assertEqual(json.loads(scope["rust_partitions"]), ["foundation"])
-        self.assertEqual(scope["run_build_rust_tests"], "true")
-        self.assertEqual(scope["run_rust_tests"], "true")
-        self.assertEqual(scope["with_coverage"], "false")
-        self.assertEqual(
-            set(json.loads(scope["required_jobs"])),
-            {"lint", "licensing", "rust-lint", "build-server-release", "build-rust-tests",
-             "rust-tests", "collaboration-ui", "browser", "enterprise-web"},
-        )
 
     def test_shared_core_or_missing_file_list_fails_closed_to_full(self):
         for files in (

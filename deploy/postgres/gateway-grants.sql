@@ -27,7 +27,7 @@ BEGIN
     FOR g IN
       SELECT attname, writable FROM pg_attribute
       JOIN (VALUES
-        ('id', false), ('workspace_id', false), ('slug', false), ('kind', false),
+        ('id', false), ('slug', false), ('kind', false),
         ('owner_identity_id', false), ('created_at', false),
         ('label', true), ('dreaming_enabled', true),
         ('monthly_budget_nanocredits', true), ('updated_at', true)

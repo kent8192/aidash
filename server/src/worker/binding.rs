@@ -355,13 +355,18 @@ impl aidash_harness::Runtime for Runtime {
 					Ok((model, instructions, allowed.plugins.clone()))
 				})
 				.await?;
+		let mut plugin_mcp_tools = Vec::new();
 		if run.role_kind == RunKind::Participant {
 			for id in &plugins {
-				let plugin =
-					package(&self.store, outside, run, id.parse().map_err(|_| denied())?).await?;
+				let plugin_id: PluginId = id.parse().map_err(|_| denied())?;
+				let plugin = package(&self.store, outside, run, plugin_id).await?;
 				for skill in plugin.skills {
 					instructions.push_str(&format!("\nPlugin {id}, Skill {}. Read its SKILL.md and assets via skill_asset_read with directory {}.\n{}",skill.name,skill.directory,skill.description));
 				}
+				plugin_mcp_tools.extend(
+					super::pod_tools::list_plugin_mcp_tools(&self.store, outside, run, plugin_id)
+						.await?,
+				);
 			}
 		}
 		let removed = removed(&self.store, outside, run).await?;
@@ -370,6 +375,11 @@ impl aidash_harness::Runtime for Runtime {
 			!removed.contains(&tool.name)
 				&& (tool.name != "skill_asset_read" || !plugins.is_empty())
 		});
+		for mcp_tool in plugin_mcp_tools {
+			if !tools.iter().any(|existing| existing.name == mcp_tool.name) {
+				tools.push(mcp_tool);
+			}
+		}
 		let route = InferenceRoute {
 			model: model.name,
 			connection_id: model.connection_id,

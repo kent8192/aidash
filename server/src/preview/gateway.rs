@@ -12,8 +12,9 @@ impl Gateway {
 		self.store
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
+				let grant = self.grant(tx, ws, host, cookie).await?;
 				let now = crate::lock_workspace(tx, ws).await?;
-				let grant = self.grant(tx, ws, host, cookie, now).await?;
+				grant.verify_active(now)?;
 				let (state, _) = Box::pin(crate::store::load(tx, ws)).await?;
 				let view = grant.viewing(&state, now)?;
 				let mut files = state.preview_files(grant.binding.person)?;
@@ -34,8 +35,9 @@ impl Gateway {
 			.store
 			.pool
 			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+				let grant = self.grant(tx, ws, host, cookie).await?;
 				let now = crate::lock_workspace(tx, ws).await?;
-				let grant = self.grant(tx, ws, host, cookie, now).await?;
+				grant.verify_active(now)?;
 				let (mut state, metadata) = Box::pin(crate::store::load(tx, ws)).await?;
 				let view = grant.viewing(&state, now)?;
 				let mut permit = remote::Permit {
@@ -95,8 +97,9 @@ impl api::Authority for Gateway {
 			self.store
 				.pool
 				.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+					let grant = self.grant(tx, ws, host, ticket).await?;
 					let now = crate::lock_workspace(tx, ws).await?;
-					let grant = self.grant(tx, ws, host, ticket, now).await?;
+					grant.verify_active(now)?;
 					let (state, _) = Box::pin(crate::store::load(tx, ws)).await?;
 					grant.exchange(tx, &state, ticket, now).await
 				})

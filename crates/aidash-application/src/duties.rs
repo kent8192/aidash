@@ -528,12 +528,29 @@ impl WorkspaceState {
 		)?;
 		match &delivery {
 			Delivery::Started(started) => {
-				let task_id =
-					self.insert_task(started.task.clone(), started.goal.clone(), agents, now)?;
-				self.tasks
-					.get_mut(&task_id)
-					.expect("just started")
-					.duty_input = Some(Value::String(started.input.clone()));
+				match self.insert_task(started.task.clone(), started.goal.clone(), agents, now) {
+					Ok(task_id) => {
+						self.tasks
+							.get_mut(&task_id)
+							.expect("just started")
+							.duty_input = Some(Value::String(started.input.clone()));
+					}
+					Err(
+						Error::Domain(aidash_domain::Error::Invalid(reason))
+						| Error::Invalid(reason),
+					) => {
+						if let Some(event_id) = started.task.duty_event_id
+							&& let Some(event) =
+								self.duties.events.iter_mut().find(|e| e.id == event_id)
+						{
+							event.retry(now)?;
+							event.reason = Some(reason);
+							return Ok(Delivery::RetryAt(event.next_attempt_at));
+						}
+						return Err(Error::Invalid(reason));
+					}
+					Err(other) => return Err(other),
+				}
 			}
 			Delivery::Delivered { run_id, input, .. } => {
 				let task = self

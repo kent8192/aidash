@@ -3,30 +3,6 @@
   "description": "ADR 0234 site-scoped task-isolation approved roots and provisional baseline allowlist (PR 4-8 shrink and finalize this table).",
   "entries": [
     {
-      "path": "crates/aidash-application/src/authorization/source/grants.rs",
-      "site": "description_pass",
-      "kind": "tx-owner",
-      "count": 4,
-      "stage": "permanent",
-      "reason": "Ends the lease, or hands it to a caller that holds the token for it again at once (ADR 0234)."
-    },
-    {
-      "path": "crates/aidash-application/src/memory/dreaming.rs",
-      "site": "impl Drop for Batch::drop",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Drains the aborted children after their parent is gone; `DRAINING` holds recovery back until the last one ends (ADR 0224)."
-    },
-    {
-      "path": "crates/aidash-application/src/memory/dreaming.rs",
-      "site": "run_parallel",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Each job is a task of its own, so its transactions are counted apart from the parent, which holds none (ADR 0224)."
-    },
-    {
       "path": "crates/aidash-application/src/outside_tx.rs",
       "site": "impl OutsideTx::test_root",
       "kind": "outside-tx-root",
@@ -59,20 +35,28 @@
       "reason": "The one spawn of every registered task; its DrainSupervisor aborts and joins it (ADR 0234)."
     },
     {
-      "path": "crates/aidash-harness/src/activation.rs",
-      "site": "wait_for_wake",
+      "path": "crates/aidash-harness/src/execution.rs",
+      "site": "impl Worker::supervise",
       "kind": "mux",
       "count": 1,
       "stage": "permanent",
-      "reason": "Pure wait for a wake-up, a deadline or the stop signal between activation passes; no DB tx, provider, or Runner work (ADR 0234)."
+      "reason": "Step execution runs in spawn_isolated_root; supervisor uses outside sequentially on heartbeat ticks or after step.abort_and_join() (ADR 0234)."
     },
     {
-      "path": "crates/aidash-integrations/src/activation.rs",
-      "site": "impl Broker::setup",
+      "path": "crates/aidash-integrations/src/egress.rs",
+      "site": "bridge_response",
+      "kind": "mux",
+      "count": 2,
+      "stage": "permanent",
+      "reason": "Streams response chunks while racing Run-generation revocation cut with no held DB transaction (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress.rs",
+      "site": "bridge_response",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",
-      "reason": "NATS broker connection event watcher task; no DB transaction, provider call, or Runner call (ADR 0234)."
+      "reason": "Spawns upstream response body pump bounded by response lifecycle with no OutsideTx (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
@@ -84,43 +68,11 @@
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
-      "site": "forward_external_agent_gateway",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Pure egress external-agent gateway response bridge task; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "crates/aidash-integrations/src/egress.rs",
-      "site": "forward_app_api",
-      "kind": "mux",
-      "count": 2,
-      "stage": "permanent",
-      "reason": "Pure egress App API upload/downstream streams racing cancellation watch; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "crates/aidash-integrations/src/egress.rs",
-      "site": "forward_app_api",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Pure egress App API response bridge task; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "crates/aidash-integrations/src/egress.rs",
       "site": "forward_service",
       "kind": "mux",
-      "count": 5,
+      "count": 3,
       "stage": "permanent",
       "reason": "Pure egress proxy streams and frame forwarding racing cancellation watch; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "crates/aidash-integrations/src/egress.rs",
-      "site": "forward_service",
-      "kind": "raw-spawn",
-      "count": 2,
-      "stage": "permanent",
-      "reason": "Pure egress proxy monitor and response bridge tasks; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
@@ -171,6 +123,14 @@
       "reason": "Pure egress gateway authority poll watcher task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
+      "path": "crates/aidash-integrations/src/egress.rs",
+      "site": "stopped",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Waits for gateway stop signal or scope revocation watch with no DB transaction (ADR 0234)."
+    },
+    {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "connect_tunnel",
       "kind": "raw-spawn",
@@ -212,11 +172,11 @@
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
-      "site": "impl TunnelManager::acquire_watched_for",
+      "site": "impl TunnelManager::acquire_watched",
       "kind": "mux",
       "count": 1,
       "stage": "permanent",
-      "reason": "Pure in-memory egress admission wait racing Notify, shutdown watch, and space stop; no DB tx, provider, or Runner work (ADR 0234)."
+      "reason": "Races CONNECT tunnel establishment against Run-generation revocation watch with no DB transaction (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
@@ -267,14 +227,6 @@
       "reason": "Pure Kubernetes API reads that share one observation limit; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
-      "path": "crates/aidash-integrations/src/nats/connection.rs",
-      "site": "impl Lifetime::retire",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "NATS connection graceful drain retirement task; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
       "path": "crates/aidash-integrations/src/plugin_sessions.rs",
       "site": "impl McpPluginSessions::expire_when_idle",
       "kind": "raw-spawn",
@@ -315,28 +267,12 @@
       "reason": "Runner test fixture HTTP server accept/connection tasks; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
-      "path": "crates/aidash-integrations/src/runner/space_base_staging.rs",
-      "site": "impl Staging::status",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Runner staging status background watcher task; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
       "path": "crates/aidash-runtime/src/child.rs",
       "site": "run",
       "kind": "mux",
       "count": 1,
       "stage": "permanent",
       "reason": "Pure OS child-process stdin/stdout pipe pump; no DB transaction, provider call, or Runner call (ADR 0234)."
-    },
-    {
-      "path": "crates/aidash-runtime/src/lib.rs",
-      "site": "impl Supervisor::run_with_shutdown",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Top-level process supervisor racing OS shutdown signal and JoinSet exits; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-runtime/src/lib.rs",
@@ -353,6 +289,22 @@
       "count": 1,
       "stage": "permanent",
       "reason": "Top-level process supervisor owns worker JoinSet task; no direct DB tx ownership (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-runtime/src/lib.rs",
+      "site": "impl Supervisor::supervise",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Top-level worker supervisor races child task completion against stop watch before draining (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-runtime/src/lib.rs",
+      "site": "shutdown_signal",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Top-level UNIX SIGTERM/SIGINT signal wait holds no resources or OutsideTx (ADR 0234)."
     },
     {
       "path": "crates/aidash-runtime/src/sandbox/sessions.rs",
@@ -419,436 +371,52 @@
       "reason": "Top-level OS SIGINT/SIGTERM shutdown handler in stateless broker; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
-      "path": "server/src/apps/drives/index.rs",
-      "site": "run_plan",
+      "path": "enterprise/crates/aidash-broker/src/upstream.rs",
+      "site": "impl Upstream::send",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Broker upstream HTTP request races cancellation signal with no open DB transaction (ADR 0234)."
+    },
+    {
+      "path": "enterprise/crates/aidash-broker/src/workspace_secret.rs",
+      "site": "impl WorkspaceSecretBroker::sealed",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",
-      "reason": "Detached after the claim is settled or released: database work only, on its own task, which holds no transaction and ends with the claim (ADR 0233)."
+      "reason": "Runs sealed KMS operation on dedicated task with no shared OutsideTx loan (ADR 0234)."
     },
     {
-      "path": "server/src/apps/execution/activation/services/runtime.rs",
-      "site": "impl Runtime::run",
+      "path": "enterprise/server/src/provider_credentials/provider.rs",
+      "site": "query",
+      "kind": "independent-root",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Spawns an isolated supervised task root for Worker provider credential verification while caller holds lent token (ADR 0234)."
+    },
+    {
+      "path": "server/src/bootstrap.rs",
+      "site": "execute",
       "kind": "mux",
       "count": 1,
       "stage": "permanent",
-      "reason": "The activation driver beside its listener for committed events; the listener only forwards a notification (ADR 0257)."
+      "reason": "Top-level in-process preview and HTTP listener co-hosting holds no OutsideTx (ADR 0234)."
     },
     {
-      "path": "server/src/apps/execution/capabilities/services/operations.rs",
-      "site": "task_layer_checkpoints",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Pure timer/wakeup wait between Task Layer checkpoint passes; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/execution/capabilities/services/operations.rs",
-      "site": "task_pod_leases",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Pure timer/wakeup wait between Task Pod observation passes; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/capability_objects/transfer.rs",
-      "site": "impl Runtime::reap_transfers",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Up to four object deletes of one page; each runs on its own task root and this task holds no transaction."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/capability_objects/transfer.rs",
-      "site": "keep_alive",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Polls the transfer beside the clock of its lease and renews between the polls, on the same task; the transfer holds no transaction (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/egress/attachment.rs",
-      "site": "authorize",
-      "kind": "tx-owner",
-      "count": 2,
-      "stage": "permanent",
-      "reason": "Works in one Cell while the task holds a transaction in another; `begin_in_cell` is the named owner (ADR 0227, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/placement/monitor.rs",
-      "site": "watch_releases",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Pure stop/Notify/sleep wakeup wait between placement observation passes; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/settle.rs",
-      "site": "start",
+      "path": "server/src/bootstrap.rs",
+      "site": "execute",
       "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Database work on a task of its own with its own root; the caller lends it no transaction (ADR 0224, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/settle.rs",
-      "site": "sweep",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Waits for a stop signal or a timer; no branch holds or opens a transaction (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/settle.rs",
-      "site": "wake_interventions",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Database work on a task of its own with its own root; the caller lends it no transaction (ADR 0224, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/execution/services/lifecycle.rs",
-      "site": "impl ProbeServer::start",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Top-level HTTP probe listener task owned by ProbeServer; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/execution/entry.rs",
-      "site": "impl WorkerEntryRepository for Entries::local_lease",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "The lease leaves through a port whose caller, `acquire`, holds the token for it at once (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/execution/entry.rs",
-      "site": "impl WorkerEntryRepository for Entries::receiver_lease",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "The lease leaves through a port whose caller, `acquire`, holds the token for it at once (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/access.rs",
-      "site": "impl Access::commit_read_membership",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Writes an audit row that must survive the rollback of the transaction it reports on; `begin_audit` is the named owner (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/access.rs",
-      "site": "impl Access::scoped_on_under_lease",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Opens a child transaction beside the lease its caller holds via `begin_under_lease` (ADR 0010, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/access.rs",
-      "site": "impl Access::scoped_subject_under_lease",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "A child transaction beside the lease its caller holds; `begin_under_lease` is the named owner (ADR 0010, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/access.rs",
-      "site": "impl Access::under_lease_on",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "A child transaction beside the lease its caller holds; `begin_under_lease` is the named owner (ADR 0010, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/access.rs",
-      "site": "impl AuditFinisher::write_alone",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Writes an audit row that must survive the rollback of the transaction it reports on; `begin_audit` is the named owner (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/access/auxiliary.rs",
-      "site": "commit_batch",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Writes an audit row that must survive the rollback of the transaction it reports on; `begin_audit` is the named owner (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution.rs",
-      "site": "impl DeliveryGuard::begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Ends the entry it takes the lease from, or keeps it as the lease that serves its calls (ADR 0010, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution.rs",
-      "site": "impl Guard::begin",
-      "kind": "tx-owner",
       "count": 4,
       "stage": "permanent",
-      "reason": "Ends the entry it takes the lease from, or keeps it as the lease that serves its calls (ADR 0010, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/lease.rs",
-      "site": "impl WorkerAuthority::retake",
-      "kind": "tx-owner",
-      "count": 2,
-      "stage": "permanent",
-      "reason": "Takes the lease of a step's tool calls again; ToolBatchLease owns it to its end (ADR 0010, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/session_host.rs",
-      "site": "impl SessionHost::session_pod",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Hands the short session-placement access lease to ToolBatchLease, which ends it in authority.finish (ADR 0010, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "binding_waits",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "binding_waits_for_the_card",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "deliver_notice",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "end_run_before_the_sweep",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::await_sign_in",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::begin_sign_in",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::hold_state",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::item_waits",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::seat_operation_hold",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::seat_waits",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::sign_in_ended",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::take_seat_sign_in",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::wait_for_allowance",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::wait_for_api_key",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "impl ExternalAccount::wait_for_sign_in",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "participant_wait",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "raise_pilot_threshold_for_test",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/testing.rs",
-      "site": "run_is_writable",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/identity.rs",
-      "site": "impl SubjectIdentity::lock_on_copy",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Works in one Cell while the task holds a transaction in another via `begin_in_cell` (ADR 0227, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/marketplace/services/management.rs",
-      "site": "record_denial",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Writes an audit row that must survive the rollback of the transaction it reports on; `begin_audit` is the named owner (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/uploads/maintenance.rs",
-      "site": "release",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Waits for a stop signal or a timer; no branch holds or opens a transaction (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/workspaces/sse/services/broker.rs",
-      "site": "impl Service::listen",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Waits for a message, a stop signal or a timer; no branch holds or opens a transaction (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/workspaces/sse/services/broker.rs",
-      "site": "impl Service::run",
-      "kind": "mux",
-      "count": 2,
-      "stage": "permanent",
-      "reason": "Pure NATS subscriber connect/receive/backoff loops racing shutdown watches; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/workspaces/sse/services/connection.rs",
-      "site": "stream",
-      "kind": "mux",
-      "count": 2,
-      "stage": "permanent",
-      "reason": "Pure SSE channel waits racing the close watch; the page reads and frame checks run on their own registered tasks (ADR 0234)."
+      "reason": "Top-level process entrypoint spawns signal handler, probe listener, and supervised extension services (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap.rs",
-      "site": "impl RuntimeTasks::start",
-      "kind": "mux",
-      "count": 2,
-      "stage": "permanent",
-      "reason": "Top-level runtime shutdown watch racing Coordinator shutdown and requested watch; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "server/src/bootstrap.rs",
-      "site": "impl RuntimeTasks::start",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Top-level runtime supervisor task draining workers and services on shutdown (ADR 0234)."
-    },
-    {
-      "path": "server/src/bootstrap/compatibility.rs",
-      "site": "egress_gateway",
+      "site": "stop",
       "kind": "mux",
       "count": 1,
       "stage": "permanent",
-      "reason": "Top-level egress gateway shutdown signal handler; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "server/src/bootstrap/compatibility.rs",
-      "site": "preview_gateway",
-      "kind": "mux",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Top-level preview gateway listener racing OS shutdown signal; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "server/src/bootstrap/compatibility.rs",
-      "site": "serve",
-      "kind": "mux",
-      "count": 2,
-      "stage": "permanent",
-      "reason": "Top-level HTTP listener racing OS shutdown signal and joining shutdown drains; no DB tx, provider, or Runner work (ADR 0234)."
+      "reason": "Top-level UNIX SIGTERM/SIGINT signal wait holds no resources or OutsideTx (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap/migrations.rs",
@@ -875,22 +443,6 @@
       "reason": "Top-level workload mTLS server task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
-      "path": "server/src/bootstrap/workload/attachment.rs",
-      "site": "serve",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Top-level workload attachment proxy per-connection task; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "server/src/bootstrap/workload/attachment.rs",
-      "site": "start",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Top-level workload attachment listener task; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
       "path": "server/src/bootstrap/workload/listener.rs",
       "site": "serve",
       "kind": "mux",
@@ -907,38 +459,6 @@
       "reason": "Top-level workload mTLS listener per-connection handler task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
-      "path": "server/src/config/startup.rs",
-      "site": "impl RunserverHook for AidashRuntime::on_server_start",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Top-level OS shutdown signal handler installed on runserver hook; no DB tx, provider, or Runner work (ADR 0234)."
-    },
-    {
-      "path": "server/src/database/cells.rs",
-      "site": "impl CrossCellPlan::open",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Named Cross-Cell protocol owner opens every Cell but home under one reservation and DisposalHold (ADR 0234)."
-    },
-    {
-      "path": "server/src/database/cells.rs",
-      "site": "impl CrossCellPlan::open_with_home",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Named Cross-Cell protocol owner opens home on the connection its plan reserved (ADR 0234)."
-    },
-    {
-      "path": "server/src/database/cells.rs",
-      "site": "impl Home::atomic",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Named Cross-Cell protocol owner runs home on the connection its plan reserved while the other Cells are open (ADR 0234)."
-    },
-    {
       "path": "server/src/database/contention.rs",
       "site": "sample_holder",
       "kind": "raw-spawn",
@@ -947,44 +467,12 @@
       "reason": "Database work on a task of its own with its own root; the caller lends it no transaction (ADR 0224, ADR 0234)."
     },
     {
-      "path": "server/src/database/authority_change.rs",
-      "site": "impl InFlightLocks::ensure_sentinel",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Spawns one lazy DB-only per-Pool sentinel actor holding session-level shared advisory locks (no open transaction, no provider I/O, closes immediately when held count reaches zero) so Authority Changes and Subnode ends wait for in-flight external calls and Runner writes without keeping any transaction open (ADR 0010, ADR 0121, ADR 0234)."
-    },
-    {
       "path": "server/src/database/disposal.rs",
       "site": "ensure_observer",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",
       "reason": "Spawns one bounded per-endpoint DB-only backend termination observer (no provider I/O, no transaction, batched pg_stat_activity query, attested instance identity) when a DisposalHold entry outlives or skips after_release (ADR 0234)."
-    },
-    {
-      "path": "server/src/database/fixture.rs",
-      "site": "impl AccessFixture for Access::begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/database/fixture.rs",
-      "site": "impl AccessFixture for Access::begin_change",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
-    },
-    {
-      "path": "server/src/database/fixture.rs",
-      "site": "impl AccessFixture for Access::begin_subject",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only; `fixture-openers` keeps production code off it (ADR 0234)."
     },
     {
       "path": "server/src/database/fixture.rs",
@@ -1164,22 +652,6 @@
     },
     {
       "path": "server/src/database/native/ownership.rs",
-      "site": "impl Pool::begin_audit",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "A named owner that opens beside the transaction its task already holds (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/database/native/ownership.rs",
-      "site": "impl Pool::begin_in_cell",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "A named owner that opens beside the transaction its task already holds (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/database/native/ownership.rs",
       "site": "impl Pool::begin_under_lease",
       "kind": "tx-owner",
       "count": 1,
@@ -1193,22 +665,6 @@
       "count": 1,
       "stage": "permanent",
       "reason": "A named owner that opens beside the transaction its task already holds (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/database/native/ownership.rs",
-      "site": "impl Pool::serializable_in_cell",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "A named owner that opens beside the transaction its task already holds (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/database/provider_io.rs",
-      "site": "spawn_isolated_root_under",
-      "kind": "independent-root",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Internal supervised root adapter backing try_isolated_root_scoped, search_isolated_tasks, join_isolated_tasks_ordered, and map_isolated_roots (ADR 0234)."
     },
     {
       "path": "server/src/database/provider_io.rs",
@@ -1244,6 +700,14 @@
     },
     {
       "path": "server/src/database/provider_io.rs",
+      "site": "spawn_isolated_root_under",
+      "kind": "independent-root",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Internal supervised root adapter backing try_isolated_root_scoped, search_isolated_tasks, join_isolated_tasks_ordered, and map_isolated_roots (ADR 0234)."
+    },
+    {
+      "path": "server/src/database/provider_io.rs",
       "site": "spawn_registered_detached",
       "kind": "raw-spawn",
       "count": 1,
@@ -1260,91 +724,51 @@
     },
     {
       "path": "server/src/database/scope.rs",
-      "site": "begin_fixture_deployment",
+      "site": "begin_fixture",
       "kind": "tx-owner",
       "count": 1,
       "stage": "permanent",
-      "reason": "Test support, compiled in debug builds only (ADR 0234)."
+      "reason": "Test fixture scope transaction helper used only under cfg(test)/debug fixtures (ADR 0234)."
     },
     {
       "path": "server/src/database/setup_roles.rs",
-      "site": "impl reinhardt::commands::CapabilityCommand for Command::execute",
+      "site": "provision",
       "kind": "tx-owner",
       "count": 1,
       "stage": "permanent",
-      "reason": "The role setup command on the owner's connection, before the server has a pool (ADR 0234)."
+      "reason": "One-shot setup-roles bootstrap command opens superuser transaction before runtime pool starts (ADR 0234)."
     },
     {
-      "path": "server/src/database/visibility.rs",
-      "site": "read",
-      "kind": "tx-owner",
-      "count": 1,
+      "path": "server/src/http/transport.rs",
+      "site": "serve",
+      "kind": "mux",
+      "count": 2,
       "stage": "permanent",
-      "reason": "Runs in `with_disposal_fence`, which lends the token; it needs the plain connection because the epoch belongs to no Tenant (ADR 0234)."
+      "reason": "Top-level HTTP accept loop and graceful connection drain hold no OutsideTx; each request enters run_root in route (ADR 0234)."
     },
     {
-      "path": "server/src/apps/collections/app_api_script/model.rs",
-      "site": "generate_with_model",
+      "path": "server/src/http/transport.rs",
+      "site": "serve",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",
-      "reason": "The answer is paid for even when the caller hangs up, so asking and charging run on a task root of their own that outlives the request (#1657)."
+      "reason": "Spawns bounded per-connection hyper service into JoinSet drained before serve returns (ADR 0234)."
     },
     {
-      "path": "crates/aidash-integrations/src/preview/app.rs",
-      "site": "keep_pod_in_use",
+      "path": "server/src/registry/gateway.rs",
+      "site": "serve_gateway",
+      "kind": "mux",
+      "count": 2,
+      "stage": "permanent",
+      "reason": "Top-level Egress gateway accept loop and shutdown join hold no OutsideTx (ADR 0234)."
+    },
+    {
+      "path": "server/src/registry/gateway.rs",
+      "site": "serve_gateway",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",
-      "reason": "Periodic App Pod activity lease renewal aborted by `InFlightPodLease::drop`; calls `authority.app_touch`, which opens its own `run_root` (ADR 0234, #1658)."
-    },
-    {
-      "path": "enterprise/server/src/billing/store.rs",
-      "site": "latest_storage_bytes",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Reads billing storage state via `scoped_beside` for ports whose caller may hold a transaction (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "enterprise/server/src/billing/store.rs",
-      "site": "pod_millis_since",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Reads billing pod usage via `scoped_beside` for ports whose caller may hold a transaction (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "enterprise/server/src/billing/store.rs",
-      "site": "subscription",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Reads billing subscription state via `scoped_beside` for ports whose caller may hold a transaction (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/operations/pods.rs",
-      "site": "run_storage_write_hold",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Checks storage write holds via `scoped_beside` for a tool whose own transaction is open (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/knowledge/repositories/contention.rs",
-      "site": "waiter",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Test-only `#[cfg(test)] mod contention;` fixture helper observing `pg_blocking_pids` via `fixture_driver()` (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/knowledge/repositories/paid.rs",
-      "site": "impl DispatchAttempt::record",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Records embedding dispatch state via `atomic_beside` for the single send under a policy lease with no token (ADR 0220, ADR 0234)."
+      "reason": "Spawns bounded per-connection relay into JoinSet drained on gateway shutdown (ADR 0234)."
     }
   ]
 }

@@ -159,24 +159,26 @@ impl ScriptRunner for ScriptSandbox {
 			seconds: self.example_seconds,
 		})?;
 		let limit = Duration::from_secs(u64::from(self.example_seconds.get()) + 60);
-		tokio::time::timeout(limit, async {
-			loop {
-				let value = self
-					.runner
-					.request(outside, "POST", wire::TEST_PATH, Some(&body))
-					.await?;
-				let receipt: ScriptReceipt = serde_json::from_value(value)?;
-				receipt
-					.check(operation_id)
-					.map_err(|reason| Error::Invalid(reason.into()))?;
-				if receipt.status != ScriptStatus::Running {
-					return Ok(receipt);
+		outside
+			.deadline(limit)
+			.run(async {
+				loop {
+					let value = self
+						.runner
+						.request(outside, "POST", wire::TEST_PATH, Some(&body))
+						.await?;
+					let receipt: ScriptReceipt = serde_json::from_value(value)?;
+					receipt
+						.check(operation_id)
+						.map_err(|reason| Error::Invalid(reason.into()))?;
+					if receipt.status != ScriptStatus::Running {
+						return Ok(receipt);
+					}
+					tokio::time::sleep(Duration::from_secs(1)).await;
 				}
-				tokio::time::sleep(Duration::from_secs(1)).await;
-			}
-		})
-		.await
-		.map_err(|_| Error::Conflict("Runner Script example timed out".into()))?
+			})
+			.await
+			.map_err(|_| Error::Conflict("Runner Script example timed out".into()))?
 	}
 
 	async fn start_or_poll(

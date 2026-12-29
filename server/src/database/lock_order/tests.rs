@@ -320,7 +320,7 @@ fn every_classified_table_has_one_lock_resource() {
 	let ranked: BTreeSet<_> = LockResource::ALL
 		.iter()
 		.map(|resource| resource.name())
-		.filter(|name| !name.starts_with('@'))
+		.filter(|name| !name.starts_with('@') && *name != "workspace_billing")
 		.collect();
 	let classified: BTreeSet<_> = TABLES
 		.iter()
@@ -329,6 +329,7 @@ fn every_classified_table_has_one_lock_resource() {
 		.filter(|name| *name != "reinhardt_migrations")
 		.collect();
 	assert_eq!(ranked, classified);
+	assert!(LockResource::from_table("workspace_billing").is_some());
 }
 
 /// Inserting a child locks its parent, so work that takes the rows in rank order

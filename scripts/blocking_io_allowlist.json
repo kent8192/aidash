@@ -3,27 +3,6 @@
   "description": "ADR 0255 site-scoped audited synchronous file I/O inside async code outside task_pods and the harness execution driver. New sites fail; stale or moved entries fail.",
   "entries": [
     {
-      "path": "server/src/apps/knowledge/repositories/recovery/history.rs",
-      "site": "impl FileRecovery::reconstruct",
-      "count": 2,
-      "category": "legacy-followup",
-      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0255 PR 1B."
-    },
-    {
-      "path": "server/src/apps/knowledge/repositories/recovery.rs",
-      "site": "impl FileRecovery::initialize",
-      "count": 3,
-      "category": "legacy-followup",
-      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0255 PR 1B."
-    },
-    {
-      "path": "server/src/bootstrap.rs",
-      "site": "configure_deployment_keys",
-      "count": 1,
-      "category": "startup",
-      "reason": "Process startup canonicalizes the configured initial Deployment Key file once before serving."
-    },
-    {
       "path": "crates/aidash-integrations/src/runner/fixture.rs",
       "site": "impl Fixture::new",
       "count": 2,
@@ -36,13 +15,6 @@
       "count": 3,
       "category": "startup",
       "reason": "Reads the gRPC server's certificate, key and client CA once before it accepts connections."
-    },
-    {
-      "path": "enterprise/auth/src/bin/manage.rs",
-      "site": "mod native::run",
-      "count": 1,
-      "category": "startup",
-      "reason": "The import-legacy management command reads its input file once; the process serves nothing."
     }
   ]
 }

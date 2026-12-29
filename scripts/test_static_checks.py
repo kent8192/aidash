@@ -2205,10 +2205,8 @@ class LockWaitTests(unittest.TestCase):
             tree.write(path, "")
         for path, functions in static_checks.SWEEP_FUNCTIONS.items():
             tree.write(path, "".join(f"async fn {name}() {{\n}}\n" for name in functions))
-        for name in ("locked", "lifecycle", "events", "observations", "outbox", "pool",
-                     "wait_release", "storage/reconcile", "wait_release/placement", "locks", "wipe"):
-            path = f"{static_checks.PODS}/{name}.rs"
-            with self.subTest(module=name):
+        for path in static_checks.SWEEP_FILES:
+            with self.subTest(module=path):
                 tree.write(path, "fn take() { row.select_for_update(); }")
                 [error] = static_checks.check_lock_waits(tree.root)
                 self.assertIn(f"{path}:1:", error)
@@ -2225,24 +2223,18 @@ class LockWaitTests(unittest.TestCase):
         self.assertEqual(check(tree.root), [])
         claims = f"{static_checks.APPS}/workspaces/repositories/claims.rs"
         sweep = f"{static_checks.APPS}/workspaces/repositories/claims/next.rs"
-        shared = f"{static_checks.PODS}/inspection.rs"
-        layers = f"{static_checks.PODS}/locks.rs"
-        tasks = f"{static_checks.APPS}/execution/repositories/store/finalization.rs"
-        tree.write(layers, "q.lock(LockType::Update);")
-        tree.write(tasks, "q.lock(LockType::KeyShare);")
+        worker = "server/src/worker.rs"
+        demand = "server/src/store/demand.rs"
+        tree.write(worker, "q.lock(LockType::Update);")
+        tree.write(demand, "q.lock(LockType::KeyShare);")
         tree.write(claims, "query.select_for_update();")
         tree.write(sweep, "query.select_for_update();")
-        tree.write(shared, "fn edit() {\n row.for_update();\n}\n"
-                   "async fn task_info() {\n row.for_update();\n}\n")
         errors = check(tree.root)
-        self.assertEqual(len(errors), 5, errors)
-        self.assertTrue(any(f"{layers}:1:" in error for error in errors))
-        self.assertTrue(any(f"{tasks}:1:" in error for error in errors))
-        self.assertTrue(any(f"{shared}:5:" in error for error in errors))
+        self.assertEqual(len(errors), 4, errors)
+        self.assertTrue(any(f"{worker}:1:" in error for error in errors))
+        self.assertTrue(any(f"{demand}:1:" in error for error in errors))
         self.assertTrue(any(f"{claims}:1:" in error for error in errors))
         self.assertTrue(any(f"{sweep}:1:" in error for error in errors))
-        tree.write(shared, "")
-        self.assertIn("missing task_info", "\n".join(check(tree.root)))
 
 
 class RunInputAdmissionTests(unittest.TestCase):

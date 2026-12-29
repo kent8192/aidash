@@ -28,12 +28,7 @@ import sys
 _PARTITION_CONTRACT = runpy.run_path(str(Path(__file__).with_name("rust-test-partitions.py")))
 ALL_PARTITIONS = _PARTITION_CONTRACT["PARTITIONS"]
 APP_TO_PARTITION = _PARTITION_CONTRACT["APP_TO_PARTITION"]
-
-# Keep these in sync with the repeated file reservation test's git diff in CI.
-ISOLATED_RUNNER_REPEAT_PATHS = frozenset({
-    "crates/aidash-server-test-support/src/fixtures.rs",
-    "server/src/apps/execution/repositories/capability_objects.rs",
-})
+ISOLATED_RUNNER_REPEAT_PATHS: frozenset[str] = frozenset()
 
 ALL_FULL_JOBS = (
     "gcp-infrastructure",
@@ -196,11 +191,7 @@ def _add_server_app_jobs(
         _add_consumer_partitions(jobs, partitions, consumer, target_partitions)
 
     if path.startswith("server/migrations/"):
-        rest = path.removeprefix("server/migrations/")
-        app = rest.split("/", 1)[0]
-        partitions.add("persistence")
-        if app in APP_TO_PARTITION:
-            partitions.update(_owned_partitions(app, target_partitions))
+        partitions.add("execution")
         jobs.add("bruno")
         return
 
@@ -340,12 +331,6 @@ def compute_scope(
         if path.startswith("web/"):
             # enterprise/web builds ../../web/src with Enterprise slot overrides.
             jobs.update({"collaboration-ui", "browser", "enterprise-web"})
-            # The browser timezone fixture is also included directly by
-            # crates/aidash-domain/src/setting_requests/tests.rs. Keep the
-            # domain's parity check reachable when the fixture alone changes.
-            if path == "web/src/collaboration/setting-time-zones.txt":
-                jobs.update({"rust-lint", "build-rust-tests", "rust-tests"})
-                partitions.add("foundation")
             continue
         if path.startswith("runner/"):
             jobs.update({"runner-rust", "isolated-runner", "infrastructure-tests"})

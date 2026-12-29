@@ -15,7 +15,10 @@ pub(crate) async fn workspace() -> (DatabaseFixture, Store, WorkspaceId, Identit
 	let scope = db.workspace("shared").await;
 	let ws = scope.workspace().unwrap();
 	let pool = db.pool().await;
-	let root = tempfile::tempdir().unwrap();
+	let root = tokio::task::spawn_blocking(tempfile::tempdir)
+		.await
+		.unwrap()
+		.unwrap();
 	let blobs = aidash_integrations::blob_store::LocalBlobStore::new(root.path()).unwrap();
 	let mut store = Store::new(pool, Arc::new(blobs));
 	store.test_root = Some(Arc::new(root));

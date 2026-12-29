@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 mod binding;
 pub use binding::install_credential_broker;
+mod pod_tools;
 mod scratch;
 pub(crate) use scratch::{read as read_private, volume};
 mod tools;
@@ -174,6 +175,7 @@ async fn slot(
 			})
 			.await;
 		outside.settle().await?;
+		outside.require_disposed("the next pass")?;
 		passes.pause(&mut drain).await;
 	}
 	Ok(())

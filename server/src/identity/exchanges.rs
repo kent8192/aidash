@@ -1,7 +1,7 @@
 //! Browser exchanges and sessions share one row. Commit consumption before
 //! redeeming the authorization code, and only open it for the same issuer.
 use super::*;
-use crate::database::lock_order::{LockKey, LockResource, advisory_xact};
+use crate::database::lock_order::{self, LockKey, LockResource, SortedIds, advisory_xact};
 use crate::models::{Identities, OidcExchanges};
 use aidash_application::sign_in::{Binding, Pending, Repository, Revocation, Session};
 use aidash_domain::identity::dashboard::{Account, SignIn, session_revoked};
@@ -56,10 +56,28 @@ fn pending_row(p: Pending) -> OidcExchanges {
 	}
 }
 
+async fn lock_identities(
+	tx: &mut AtomicTransaction,
+	ids: impl IntoIterator<Item = Uuid>,
+) -> Result<()> {
+	lock_order::lock_rows::<lock_order::Identities, lock_order::Update>(tx, SortedIds::new(ids))
+		.await
+		.map(|_| ())
+}
+
+async fn lock_exchanges(
+	tx: &mut AtomicTransaction,
+	ids: impl IntoIterator<Item = Uuid>,
+) -> Result<()> {
+	lock_order::lock_rows::<lock_order::OidcExchanges, lock_order::Update>(tx, SortedIds::new(ids))
+		.await
+		.map(|_| ())
+}
+
 async fn identity(tx: &mut AtomicTransaction, id: Uuid) -> Result<Identities> {
+	lock_identities(tx, [id]).await?;
 	Identities::objects()
 		.filter(Identities::field_id().eq(id))
-		.select_for_update()
 		.all_with_executor(tx)
 		.await?
 		.pop()
@@ -68,13 +86,29 @@ async fn identity(tx: &mut AtomicTransaction, id: Uuid) -> Result<Identities> {
 
 async fn end_sessions(
 	tx: &mut AtomicTransaction,
-	person: Uuid,
+	people: &[Uuid],
 	sid: Option<&str>,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	if people.is_empty() {
+		return Ok(());
+	}
+	let ids = OidcExchanges::objects()
+		.filter(
+			OidcExchanges::field_identity_id()
+				.is_in(people.iter().copied().map(Some).collect::<Vec<_>>()),
+		)
+		.all_with_executor(tx)
+		.await?
+		.into_iter()
+		.map(|row| row.id)
+		.collect::<Vec<_>>();
+	if ids.is_empty() {
+		return Ok(());
+	}
+	lock_exchanges(tx, ids.iter().copied()).await?;
 	for mut row in OidcExchanges::objects()
-		.filter(OidcExchanges::field_identity_id().eq(Some(person)))
-		.select_for_update()
+		.filter(OidcExchanges::field_id().is_in(ids))
 		.all_with_executor(tx)
 		.await?
 	{
@@ -101,7 +135,7 @@ pub(super) async fn logout_all(
 			row.valid_since = Some(now);
 			row.updated_at = now;
 			row.put(tx).await?;
-			end_sessions(tx, person.get(), None, now).await
+			end_sessions(tx, &[person.get()], None, now).await
 		})
 		.await
 }
@@ -137,16 +171,25 @@ impl Repository for Store {
 	) -> app::Result<Option<Pending>> {
 		self.pool
 			.atomic_with(outside, &Global, async |tx| {
-				let Some(mut row) = OidcExchanges::objects()
+				let Some(candidate) = OidcExchanges::objects()
 					.filter(OidcExchanges::field_state_hash().eq(binding.state_hash.to_vec()))
-					.select_for_update()
 					.all_with_executor(tx)
 					.await?
 					.pop()
 				else {
 					return Ok(None);
 				};
-				if row.consumed_at.is_some()
+				lock_exchanges(tx, [candidate.id]).await?;
+				let Some(mut row) = OidcExchanges::objects()
+					.filter(OidcExchanges::field_id().eq(candidate.id))
+					.all_with_executor(tx)
+					.await?
+					.pop()
+				else {
+					return Ok(None);
+				};
+				if row.state_hash != binding.state_hash
+					|| row.consumed_at.is_some()
 					|| row.expires_at <= now
 					|| row.created_at > now
 					|| row.issuer != issuer
@@ -189,13 +232,22 @@ impl Repository for Store {
 					serde_json::to_string(&(&verified.issuer, &verified.subject))?,
 				)
 				.await?;
-				let found = Identities::objects()
+				let candidate = Identities::objects()
 					.filter(Identities::field_issuer().eq(&verified.issuer))
 					.filter(Identities::field_subject().eq(&verified.subject))
-					.select_for_update()
 					.all_with_executor(tx)
 					.await?
 					.pop();
+				let found = if let Some(existing) = candidate {
+					lock_identities(tx, [existing.id]).await?;
+					Identities::objects()
+						.filter(Identities::field_id().eq(existing.id))
+						.all_with_executor(tx)
+						.await?
+						.pop()
+				} else {
+					None
+				};
 				let new = found.is_none();
 				let mut row = found.unwrap_or_else(|| Identities {
 					id: Uuid::now_v7(),
@@ -228,9 +280,9 @@ impl Repository for Store {
 		self.pool
 			.atomic_with(outside, &Global, async |tx| {
 				let person = identity(tx, session.identity_id.get()).await?;
+				lock_exchanges(tx, [session.exchange_id]).await?;
 				let mut row = OidcExchanges::objects()
 					.filter(OidcExchanges::field_id().eq(session.exchange_id))
-					.select_for_update()
 					.all_with_executor(tx)
 					.await?
 					.pop()
@@ -320,9 +372,9 @@ impl Repository for Store {
 						exchange_id,
 						token_hash,
 					} => {
+						lock_exchanges(tx, [exchange_id]).await?;
 						let mut row = OidcExchanges::objects()
 							.filter(OidcExchanges::field_id().eq(exchange_id))
-							.select_for_update()
 							.all_with_executor(tx)
 							.await?
 							.pop()
@@ -339,6 +391,18 @@ impl Repository for Store {
 						{
 							return Err(Error::Unauthorized);
 						}
+						let mut persons =
+							Identities::objects().filter(Identities::field_issuer().eq(issuer));
+						if let Some(sub) = &claims.subject {
+							persons = persons.filter(Identities::field_subject().eq(sub));
+						}
+						let people_ids = persons
+							.all_with_executor(tx)
+							.await?
+							.into_iter()
+							.map(|p| p.id)
+							.collect::<Vec<_>>();
+						lock_identities(tx, people_ids.iter().copied()).await?;
 						// A signed logout is itself a single-use exchange. Reserve its replay
 						// identity in the same unique index and transaction as revocation.
 						let binding = Binding {
@@ -366,12 +430,6 @@ impl Repository for Store {
 						{
 							return Err(Error::Unauthorized);
 						}
-						let mut persons =
-							Identities::objects().filter(Identities::field_issuer().eq(issuer));
-						if let Some(sub) = &claims.subject {
-							persons = persons.filter(Identities::field_subject().eq(sub));
-						}
-						let people = persons.select_for_update().all_with_executor(tx).await?;
 						let mut replay = pending_row(Pending {
 							id: Uuid::now_v7(),
 							binding,
@@ -386,9 +444,7 @@ impl Repository for Store {
 						});
 						replay.consumed_at = Some(now);
 						replay.add(tx).await?;
-						for person in people {
-							end_sessions(tx, person.id, claims.session.as_deref(), now).await?;
-						}
+						end_sessions(tx, &people_ids, claims.session.as_deref(), now).await?;
 						Ok(())
 					}
 				}

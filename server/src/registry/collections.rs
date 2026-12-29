@@ -32,17 +32,67 @@ fn metadata(row: &Collection) -> Result<WorkspaceCollection> {
 	})
 }
 
-async fn live(tx: &mut Tx, ws: WorkspaceId, name: &str) -> Result<WorkspaceCollection> {
-	let row = Collection::objects()
+async fn find_live(tx: &mut Tx, ws: WorkspaceId, name: &str) -> Result<Collection> {
+	Collection::objects()
 		.filter(Collection::field_workspace_id().eq(ws.get()))
 		.filter(Collection::field_slug().eq(name.to_owned()))
-		.select_for_update()
 		.all_with_executor(tx)
 		.await?
 		.into_iter()
 		.find(|r| r.deleted_at.is_none())
+		.ok_or_else(|| absent("Collection"))
+}
+
+async fn live(tx: &mut Tx, ws: WorkspaceId, name: &str) -> Result<WorkspaceCollection> {
+	use crate::database::lock_order::{self, SortedIds};
+	let candidate = find_live(tx, ws, name).await?;
+	lock_order::lock_rows::<lock_order::Collections, lock_order::Update>(
+		tx,
+		SortedIds::new([candidate.id]),
+	)
+	.await?;
+	let row = Collection::objects()
+		.filter(Collection::field_workspace_id().eq(ws.get()))
+		.filter(Collection::field_id().eq(candidate.id))
+		.all_with_executor(tx)
+		.await?
+		.into_iter()
+		.find(|r| r.deleted_at.is_none() && r.slug == name)
 		.ok_or_else(|| absent("Collection"))?;
 	metadata(&row)
+}
+
+async fn live_with_optional_target(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	name: &str,
+	target: Option<&str>,
+) -> Result<(WorkspaceCollection, Option<WorkspaceCollection>)> {
+	use crate::database::lock_order::{self, SortedIds};
+	let Some(target_name) = target else {
+		return Ok((live(tx, ws, name).await?, None));
+	};
+	let first = find_live(tx, ws, name).await?;
+	let second = find_live(tx, ws, target_name).await?;
+	lock_order::lock_rows::<lock_order::Collections, lock_order::Update>(
+		tx,
+		SortedIds::new([first.id, second.id]),
+	)
+	.await?;
+	let locked = Collection::objects()
+		.filter(Collection::field_workspace_id().eq(ws.get()))
+		.filter(Collection::field_id().is_in(vec![first.id, second.id]))
+		.all_with_executor(tx)
+		.await?;
+	let row = locked
+		.iter()
+		.find(|r| r.id == first.id && r.deleted_at.is_none() && r.slug == name)
+		.ok_or_else(|| absent("Collection"))?;
+	let target_row = locked
+		.iter()
+		.find(|r| r.id == second.id && r.deleted_at.is_none() && r.slug == target_name)
+		.ok_or_else(|| absent("Collection"))?;
+	Ok((metadata(row)?, Some(metadata(target_row)?)))
 }
 
 async fn rows(tx: &mut Tx, ws: WorkspaceId, collection: Uuid) -> Result<Vec<Row>> {
@@ -273,7 +323,21 @@ async fn edit_rule(
 ) -> Result<Vec<RuleViolation>> {
 	let now = crate::lock_workspace(tx, ws).await?;
 	let person = Principal::of(by, ws)?.check(tx, ws, now).await?;
-	let id = live(tx, ws, &request.collection).await?.id;
+	let reference_target = if matches!(request.action, RuleSetAction::Add)
+		&& matches!(request.rule_kind, Some(RuleKindInput::Reference))
+	{
+		Some(
+			request
+				.target_collection
+				.as_deref()
+				.ok_or_else(|| invalid("missing target"))?,
+		)
+	} else {
+		None
+	};
+	let (source, locked_target) =
+		live_with_optional_target(tx, ws, &request.collection, reference_target).await?;
+	let id = source.id;
 	let mut existing = rules(tx, ws, id).await?;
 	match request.action {
 		RuleSetAction::Remove => {
@@ -304,12 +368,10 @@ async fn edit_rule(
 						.ok_or_else(|| invalid("missing field type"))?,
 				),
 				RuleKindInput::Reference => {
-					let target = request
-						.target_collection
-						.as_deref()
-						.ok_or_else(|| invalid("missing target"))?;
+					let target = reference_target.ok_or_else(|| invalid("missing target"))?;
+					let target_item = locked_target.ok_or_else(|| absent("Collection"))?;
 					Kind::Reference {
-						target_collection_id: live(tx, ws, target).await?.id,
+						target_collection_id: target_item.id,
 						target_collection_name: Some(target.into()),
 					}
 				}

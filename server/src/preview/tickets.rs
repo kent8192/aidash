@@ -24,31 +24,21 @@ fn digest(value: &str) -> Vec<u8> {
 pub(super) struct Grant {
 	pub binding: Binding,
 	pub row: OidcExchanges,
+	person: Identities,
+	session: OidcExchanges,
 }
 
-async fn credential(
-	tx: &mut Tx,
+fn verify_credential(
+	id: &Identities,
+	row: &OidcExchanges,
 	person: IdentityId,
 	hash: &[u8],
 	now: DateTime<Utc>,
-) -> Result<OidcExchanges> {
-	let id = Identities::objects()
-		.filter(Identities::field_id().eq(person.get()))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await?
-		.pop()
-		.ok_or_else(denied)?;
-	let row = OidcExchanges::objects()
-		.filter(OidcExchanges::field_session_token_hash().eq(Some(hash.to_vec())))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await?
-		.pop()
-		.ok_or_else(denied)?;
+) -> Result<()> {
 	if id.disabled_at.is_some()
 		|| row.issuer != id.issuer
 		|| row.identity_id != Some(person.get())
+		|| row.session_token_hash.as_deref() != Some(hash)
 		|| row.session_ended_at.is_some()
 		|| row.session_expires_at.is_none_or(|expires| expires <= now)
 		|| row
@@ -58,7 +48,44 @@ async fn credential(
 	{
 		return Err(denied());
 	}
-	Ok(row)
+	Ok(())
+}
+
+async fn credential(
+	tx: &mut Tx,
+	person: IdentityId,
+	hash: &[u8],
+) -> Result<(Identities, OidcExchanges)> {
+	use crate::database::lock_order::{self, SortedIds};
+	lock_order::lock_rows::<lock_order::Identities, lock_order::Update>(
+		tx,
+		SortedIds::new([person.get()]),
+	)
+	.await?;
+	let id = Identities::objects()
+		.filter(Identities::field_id().eq(person.get()))
+		.all_with_executor(tx)
+		.await?
+		.pop()
+		.ok_or_else(denied)?;
+	let candidate = OidcExchanges::objects()
+		.filter(OidcExchanges::field_session_token_hash().eq(Some(hash.to_vec())))
+		.all_with_executor(tx)
+		.await?
+		.pop()
+		.ok_or_else(denied)?;
+	lock_order::lock_rows::<lock_order::OidcExchanges, lock_order::Update>(
+		tx,
+		SortedIds::new([candidate.id]),
+	)
+	.await?;
+	let row = OidcExchanges::objects()
+		.filter(OidcExchanges::field_id().eq(candidate.id))
+		.all_with_executor(tx)
+		.await?
+		.pop()
+		.ok_or_else(denied)?;
+	Ok((id, row))
 }
 
 fn idle_limit(native: bool) -> Result<i64> {
@@ -88,8 +115,9 @@ impl Gateway {
 		self.store
 			.pool
 			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+				let (identity, session) = credential(tx, person, &hash).await?;
 				let now = crate::lock_workspace(tx, ws).await?;
-				let session = credential(tx, person, &hash, now).await?;
+				verify_credential(&identity, &session, person, &hash, now)?;
 				let native = session.callback_uri == "urn:aidash:desktop:session";
 				let origin = if native {
 					preview::origin(&session.return_to)?
@@ -175,17 +203,48 @@ impl Gateway {
 		ws: WorkspaceId,
 		host: &str,
 		secret: &str,
-		now: DateTime<Utc>,
 	) -> Result<Grant> {
-		let row = OidcExchanges::objects()
-			.filter(OidcExchanges::field_state_hash().eq(digest(secret)))
+		use crate::database::lock_order::{self, SortedIds};
+		let secret_hash = digest(secret);
+		let candidate = OidcExchanges::objects()
+			.filter(OidcExchanges::field_state_hash().eq(secret_hash.clone()))
 			.filter(OidcExchanges::field_callback_uri().eq(HANDOFF.to_owned()))
-			.select_for_update()
 			.all_with_executor(tx)
 			.await?
 			.pop()
 			.ok_or_else(denied)?;
+		let initial_binding: Binding = serde_json::from_str(&candidate.nonce)?;
+		lock_order::lock_rows::<lock_order::Identities, lock_order::Update>(
+			tx,
+			SortedIds::new([initial_binding.person.get()]),
+		)
+		.await?;
+		lock_order::lock_rows::<lock_order::OidcExchanges, lock_order::Update>(
+			tx,
+			SortedIds::new([candidate.id, initial_binding.credential]),
+		)
+		.await?;
+		let person = Identities::objects()
+			.filter(Identities::field_id().eq(initial_binding.person.get()))
+			.all_with_executor(tx)
+			.await?
+			.pop()
+			.ok_or_else(denied)?;
+		let row = OidcExchanges::objects()
+			.filter(OidcExchanges::field_id().eq(candidate.id))
+			.all_with_executor(tx)
+			.await?
+			.pop()
+			.ok_or_else(denied)?;
+		if row.state_hash != secret_hash || row.callback_uri != HANDOFF {
+			return Err(denied());
+		}
 		let binding: Binding = serde_json::from_str(&row.nonce)?;
+		if binding.person != initial_binding.person
+			|| binding.credential != initial_binding.credential
+		{
+			return Err(denied());
+		}
 		let expected = binding.label.host(&self.domain);
 		if binding.ws != ws
 			|| row.issuer != HANDOFF
@@ -194,22 +253,43 @@ impl Gateway {
 		{
 			return Err(denied());
 		}
-		if row.expires_at <= now {
-			return Err(expired());
-		}
-		let session = credential(tx, binding.person, &row.browser_hash, now).await?;
-		if session.id != binding.credential
-			|| session
-				.session_last_seen_at
-				.is_none_or(|seen| (now - seen).num_seconds() >= binding.idle_seconds)
-		{
-			return Err(denied());
-		}
-		Ok(Grant { binding, row })
+		let session = OidcExchanges::objects()
+			.filter(OidcExchanges::field_id().eq(binding.credential))
+			.all_with_executor(tx)
+			.await?
+			.pop()
+			.ok_or_else(denied)?;
+		Ok(Grant {
+			binding,
+			row,
+			person,
+			session,
+		})
 	}
 }
 
 impl Grant {
+	pub(super) fn verify_active(&self, now: DateTime<Utc>) -> Result<()> {
+		if self.row.expires_at <= now {
+			return Err(expired());
+		}
+		verify_credential(
+			&self.person,
+			&self.session,
+			self.binding.person,
+			&self.row.browser_hash,
+			now,
+		)?;
+		if self.session.id != self.binding.credential
+			|| self
+				.session
+				.session_last_seen_at
+				.is_none_or(|seen| (now - seen).num_seconds() >= self.binding.idle_seconds)
+		{
+			return Err(denied());
+		}
+		Ok(())
+	}
 	fn viewer(&self) -> preview::Viewer {
 		preview::Viewer {
 			workspace_id: self.binding.ws,
@@ -292,10 +372,15 @@ impl Grant {
 		})
 	}
 	pub(super) async fn account(tx: &mut Tx, ws: WorkspaceId, id: Uuid, bytes: u64) -> Result<()> {
+		use crate::database::lock_order::{self, SortedIds};
+		lock_order::lock_rows::<lock_order::OidcExchanges, lock_order::Update>(
+			tx,
+			SortedIds::new([id]),
+		)
+		.await?;
 		let mut row = OidcExchanges::objects()
 			.filter(OidcExchanges::field_id().eq(id))
 			.filter(OidcExchanges::field_callback_uri().eq(HANDOFF.to_owned()))
-			.select_for_update()
 			.all_with_executor(tx)
 			.await?
 			.pop()

@@ -18,7 +18,7 @@ use aidash_domain::{
 };
 use aidash_server::{
 	Store,
-	database::{run_owner, run_root, scope::DatabaseScope},
+	database::{self, scope::DatabaseScope},
 	lock_workspace,
 	models::WorkspaceConnections,
 };
@@ -37,7 +37,7 @@ fn denied() -> Error {
 async fn query<T: Send + 'static>(
 	work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
-	try_spawn_independent(CleanupOwner::None, None, run_owner(work))
+	try_spawn_independent(CleanupOwner::None, None, database::run_owner(work))
 		.map_err(|_| Error::ConnectionStoreUnavailable)?
 		.try_join()
 		.await
@@ -83,7 +83,7 @@ impl Repository for Worker {
 	async fn check_run(&self, auth: RunAuthority) -> Result<()> {
 		let store = self.0.clone();
 		query(async move {
-			run_root(async |outside| {
+			database::run_root(async |outside| {
 				store
 					.transact(outside, auth.workspace_id, |state, now| {
 						state.admit(auth, now)?;
@@ -98,7 +98,7 @@ impl Repository for Worker {
 	async fn get(&self, ws: WorkspaceId, id: Uuid) -> Result<ProviderCredential> {
 		let store = self.0.clone();
 		query(async move {
-			run_root(async |outside| {
+			database::run_root(async |outside| {
 				let row = store
 					.pool
 					.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {

@@ -70,7 +70,7 @@ pub(crate) struct Metadata {
 	tasks: tasks_db::Metadata,
 	resources: resources::Metadata,
 }
-async fn clock(tx: &mut Tx) -> Result<DateTime<Utc>> {
+pub(crate) async fn clock(tx: &mut Tx) -> Result<DateTime<Utc>> {
 	let (sql, args) = Query::select()
 		.expr_as(Expr::cust("clock_timestamp()"), Alias::new("at"))
 		.build(PostgresQueryBuilder);
@@ -81,13 +81,16 @@ async fn clock(tx: &mut Tx) -> Result<DateTime<Utc>> {
 	)
 }
 pub async fn lock_workspace(tx: &mut Tx, ws: WorkspaceId) -> Result<DateTime<Utc>> {
-	Workspaces::objects()
-		.filter(Workspaces::field_id().eq(ws.get()))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await?
-		.first()
-		.ok_or_else(|| Error::NotFound("Workspace".into()))?;
+	use crate::database::lock_order::{self, SortedIds};
+	if lock_order::lock_rows::<lock_order::Workspaces, lock_order::Update>(
+		tx,
+		SortedIds::new([ws.get()]),
+	)
+	.await?
+	.is_empty()
+	{
+		return Err(Error::NotFound("Workspace".into()));
+	}
 	clock(tx).await
 }
 pub(crate) async fn load(tx: &mut Tx, ws: WorkspaceId) -> Result<(WorkspaceState, Metadata)> {
@@ -141,13 +144,19 @@ impl WorkspaceRepository for Store {
 		let (output, revoked) = self
 			.pool
 			.atomic_with(outside, &scope, async move |tx| {
+				use crate::database::lock_order::{self, SortedIds};
 				lock_workspace(tx, workspace).await?;
-				Tasks::objects()
+				let task_ids = Tasks::objects()
 					.filter(Tasks::field_workspace_id().eq(workspace.get()))
-					.order_by(&["id"])
-					.select_for_update()
 					.all_with_executor(tx)
-					.await?;
+					.await?
+					.into_iter()
+					.map(|row| row.id);
+				lock_order::lock_rows::<lock_order::Tasks, lock_order::Update>(
+					tx,
+					SortedIds::new(task_ids),
+				)
+				.await?;
 				let (mut state, metadata) = Box::pin(load(tx, workspace)).await?;
 				let before = state.clone();
 				let now = clock(tx).await?;

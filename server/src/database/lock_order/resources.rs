@@ -37,6 +37,7 @@ resources! {
 	CredentialStoreKeys = 120 => "credential_store_keys",
 	// A Workspace, its members and what it may reach.
 	Workspaces = 200 => "workspaces",
+	WorkspaceBilling = 205 => "workspace_billing",
 	WorkspaceMembers = 210 => "workspace_members",
 	WorkspaceInvitations = 220 => "workspace_invitations",
 	CredentialStoreResources = 230 => "credential_store_resources",

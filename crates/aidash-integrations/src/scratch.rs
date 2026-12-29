@@ -84,18 +84,7 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 
 	async fn lock(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<File> {
 		let path = self.directory(space).with_extension("lock");
-		disk(outside, move || {
-			fs::create_dir_all(path.parent().expect("Run directory has a parent"))?;
-			let lock = File::options()
-				.create(true)
-				.truncate(false)
-				.read(true)
-				.write(true)
-				.open(path)?;
-			lock.lock()?;
-			Ok(lock)
-		})
-		.await
+		disk(outside, move || open_lock(&path)).await
 	}
 
 	async fn fenced<T: Send + 'static>(
@@ -185,57 +174,115 @@ fn archive(root: &Path, id: Uuid) -> PathBuf {
 	root.join("archives").join(id.to_string())
 }
 
+fn open_lock(path: &Path) -> io::Result<File> {
+	fs::create_dir_all(path.parent().expect("Run directory has a parent"))?;
+	let lock = File::options()
+		.create(true)
+		.truncate(false)
+		.read(true)
+		.write(true)
+		.open(path)?;
+	lock.lock()?;
+	Ok(lock)
+}
+
+fn inspect_space(root: &Path, auth: RunAuthority, access: Access) -> io::Result<Volume> {
+	if let Some(volume) = current(root, auth)? {
+		if volume != live(root, auth) {
+			install(root, auth, Some(&volume), None)?;
+			fs::remove_dir_all(volume)?;
+		}
+		return Ok(Volume::Present);
+	}
+	let mut copies = Vec::new();
+	let mut next = access.committed;
+	let mut seen = HashSet::new();
+	while let Some(id) = next {
+		if !seen.insert(id) {
+			break;
+		}
+		let record = match manifest(root, id) {
+			Ok(record) => record,
+			Err(e)
+				if matches!(
+					e.kind(),
+					io::ErrorKind::NotFound
+						| io::ErrorKind::InvalidData
+						| io::ErrorKind::UnexpectedEof
+				) =>
+			{
+				break;
+			}
+			Err(e) => return Err(e),
+		};
+		let copy = record.checkpoint;
+		if copy.space != access.space || copy.id != id {
+			break;
+		}
+		next = record.previous;
+		match tree::measure(&archive(root, id), None) {
+			Ok(digest) => copies.push((copy, digest)),
+			Err(e)
+				if matches!(
+					e.kind(),
+					io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+				) =>
+			{
+				continue;
+			}
+			Err(e) => return Err(e),
+		}
+	}
+	Ok(Volume::Lost(copies))
+}
+
+fn checkpoint_space(
+	root: &Path,
+	auth: RunAuthority,
+	access: Access,
+	through_step: u64,
+) -> io::Result<Archive> {
+	let volume = live(root, auth);
+	if current(root, auth)?.as_ref() != Some(&volume) {
+		return Err(io::Error::other("Scratch volume unavailable"));
+	}
+	let id = Uuid::new_v4();
+	let destination = archive(root, id);
+	fs::create_dir_all(root.join("archives"))?;
+	fs::create_dir(&destination)?;
+	let sha256 = tree::measure(&volume, Some(&destination))?;
+	let manifest = Manifest {
+		checkpoint: ScratchCheckpoint {
+			id,
+			space: access.space,
+			execution_generation: auth.generation,
+			through_step,
+			sha256: sha256.clone(),
+			saved_at: access.now,
+		},
+		previous: access.committed,
+	};
+	fs::create_dir_all(root.join("manifests"))?;
+	fs::write(
+		root.join("manifests").join(id.to_string()),
+		serde_json::to_vec(&manifest)?,
+	)?;
+	Ok(Archive { id, sha256 })
+}
+
+fn purge_space(root: &Path, lock: File) -> io::Result<()> {
+	let _guard = lock;
+	match fs::remove_dir_all(root) {
+		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+		result => result,
+	}
+}
+
 #[async_trait]
 impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 	async fn inspect(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<Volume> {
 		self.fenced(outside, auth, move |root, access| {
-			if let Some(volume) = current(root, auth)? {
-				if volume != live(root, auth) {
-					install(root, auth, Some(&volume), None)?;
-					fs::remove_dir_all(volume)?;
-				}
-				return Ok(Volume::Present);
-			}
-			let mut copies = Vec::new();
-			let mut next = access.committed;
-			let mut seen = HashSet::new();
-			while let Some(id) = next {
-				if !seen.insert(id) {
-					break;
-				}
-				let record = match manifest(root, id) {
-					Ok(record) => record,
-					Err(e)
-						if matches!(
-							e.kind(),
-							io::ErrorKind::NotFound
-								| io::ErrorKind::InvalidData
-								| io::ErrorKind::UnexpectedEof
-						) =>
-					{
-						break;
-					}
-					Err(e) => return Err(e),
-				};
-				let copy = record.checkpoint;
-				if copy.space != access.space || copy.id != id {
-					break;
-				}
-				next = record.previous;
-				match tree::measure(&archive(root, id), None) {
-					Ok(digest) => copies.push((copy, digest)),
-					Err(e)
-						if matches!(
-							e.kind(),
-							io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-						) =>
-					{
-						continue;
-					}
-					Err(e) => return Err(e),
-				}
-			}
-			Ok(Volume::Lost(copies))
+			inspect_space(root, auth, access)
 		})
 		.await
 	}
@@ -280,32 +327,7 @@ impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 		through_step: u64,
 	) -> Result<Archive> {
 		self.fenced(outside, auth, move |root, access| {
-			let volume = live(root, auth);
-			if current(root, auth)?.as_ref() != Some(&volume) {
-				return Err(io::Error::other("Scratch volume unavailable"));
-			}
-			let id = Uuid::new_v4();
-			let destination = archive(root, id);
-			fs::create_dir_all(root.join("archives"))?;
-			fs::create_dir(&destination)?;
-			let sha256 = tree::measure(&volume, Some(&destination))?;
-			let manifest = Manifest {
-				checkpoint: ScratchCheckpoint {
-					id,
-					space: access.space,
-					execution_generation: auth.generation,
-					through_step,
-					sha256: sha256.clone(),
-					saved_at: access.now,
-				},
-				previous: access.committed,
-			};
-			fs::create_dir_all(root.join("manifests"))?;
-			fs::write(
-				root.join("manifests").join(id.to_string()),
-				serde_json::to_vec(&manifest)?,
-			)?;
-			Ok(Archive { id, sha256 })
+			checkpoint_space(root, auth, access, through_step)
 		})
 		.await
 	}
@@ -322,14 +344,7 @@ impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 			})
 			.await?;
 		let root = self.directory(space);
-		disk(outside, move || {
-			let _guard = lock;
-			match fs::remove_dir_all(root) {
-				Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-				result => result,
-			}
-		})
-		.await
+		disk(outside, move || purge_space(&root, lock)).await
 	}
 }
 

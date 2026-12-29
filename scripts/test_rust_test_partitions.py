@@ -65,7 +65,7 @@ sys.exit(101)
             self.assertTrue(custom.exists())
 
             for flags in (["--coverage"], ["--build-archive"], ["--shard", "1"],
-                          ["--partition", "identity"], ["--filter", "--ignored"]):
+                          ["--partition", "execution"], ["--filter", "--ignored"]):
                 with self.subTest(flags=flags):
                     result = subprocess.run([*command, *flags], env=env, capture_output=True)
                     self.assertEqual(result.returncode, 2, result.stderr)
@@ -80,13 +80,8 @@ sys.exit(101)
             ["aidash_server"],
         )
         self.assertEqual(
-            sorted(item["target"] for item in inv["identity"]),
-            ["authority_changes", "identity", "provider_credentials"],
-        )
-        self.assertTrue(
-            {"execution", "execution_pods", "page_reading"}.issubset(
-                item["target"] for item in inv["execution"]
-            )
+            sorted(item["target"] for item in inv["execution"]),
+            ["workspace"],
         )
         server = next(package for package in metadata["packages"] if package["name"] == "aidash-server")
         self.assertCountEqual(
@@ -94,12 +89,6 @@ sys.exit(101)
              for item in inv[partition] if item["kind"] == "test"],
             [target["name"] for target in server["targets"] if target["kind"] == ["test"] and target["test"]],
         )
-        for part, expected in (
-            ("persistence", ["persistence"]),
-            ("collaboration", ["collaboration"]),
-            ("knowledge-marketplace", ["knowledge_marketplace"]),
-        ):
-            self.assertEqual([item["target"] for item in inv[part]], expected)
         foundation_args = PARTITIONS.command_arguments(metadata, inv, "foundation", coverage=True)
         self.assertIn("--exclude", foundation_args)
         self.assertIn("aidash-server", foundation_args)
@@ -108,54 +97,13 @@ sys.exit(101)
     def test_manifest_test_partitions_maps_consolidated_modules_and_cross_app_consumers(self):
         PARTITIONS._reverse_server_app_consumers.cache_clear()
         mapped = PARTITIONS.manifest_test_partitions(ROOT)
-        self.assertEqual(mapped["server/tests/identity.rs"], {"identity"})
-        self.assertEqual(mapped["server/tests/persistence.rs"], {"persistence"})
-        self.assertEqual(
-            mapped["server/src/apps/identity/tests/plan_connections.rs"],
-            {"identity"},
+        self.assertEqual(mapped["server/tests/workspace.rs"], {"execution"})
+        consumers = PARTITIONS.transitive_server_app_consumers(
+            "server/src/api_schema/models.json", ROOT
         )
-        self.assertEqual(
-            mapped["server/src/apps/execution/tests/startup_suite.rs"],
-            {"persistence"},
+        self.assertTrue(
+            consumers or (ROOT / "server/src/api_schema.rs").is_file()
         )
-        self.assertEqual(
-            mapped["server/src/apps/execution/tests/endpoint_suite.rs"],
-            {"execution"},
-        )
-        self.assertEqual(
-            mapped["server/src/apps/identity/tests/provider_credentials.rs"],
-            {"identity"},
-        )
-
-        # Cross-app #[path] consumers resolve from identity -> execution startup_suite -> persistence.
-        cross_consumers = PARTITIONS.transitive_server_app_consumers(
-            "server/src/apps/identity/tests/deployment.rs", ROOT
-        )
-        self.assertIn("server/src/apps/execution/tests/startup_suite.rs", cross_consumers)
-        consumer_partitions = set().union(*(mapped[c] for c in cross_consumers if c in mapped))
-        self.assertIn("persistence", consumer_partitions)
-
-        # Intra-app #[path] consumers resolve database_roles.rs -> startup_suite.rs -> persistence.
-        role_consumers = PARTITIONS.transitive_server_app_consumers(
-            "server/src/apps/execution/tests/database_roles.rs", ROOT
-        )
-        self.assertIn("server/src/apps/execution/tests/startup_suite.rs", role_consumers)
-
-        # Mis-partitioned consolidated module must fail closed.
-        with tempfile.TemporaryDirectory() as temporary:
-            bad_root = Path(temporary)
-            (bad_root / "server/tests").mkdir(parents=True)
-            (bad_root / "server/src/apps/execution/tests").mkdir(parents=True)
-            (bad_root / "server/Cargo.toml").write_text(
-                '[package]\nname = "aidash-server"\nautotests = false\n'
-                '[[test]]\nname = "execution"\npath = "tests/execution.rs"\n'
-            )
-            (bad_root / "server/src/apps/execution/tests/migrations.rs").write_text("// persistence\n")
-            (bad_root / "server/tests/execution.rs").write_text(
-                '#[path = "../src/apps/execution/tests/migrations.rs"]\nmod migrations;\n'
-            )
-            with self.assertRaisesRegex(ValueError, "belongs in persistence, not execution"):
-                PARTITIONS.manifest_test_partitions(bad_root)
 
     def test_restore_rust_partition_verifies_sha_and_checksums_and_guards_fallback(self):
         script = ROOT / "scripts/restore-rust-partition.sh"
@@ -496,7 +444,7 @@ sys.exit(101)
             )
             self.assertEqual(
                 observed_stack(
-                    "--coverage", "--partition", "collaboration", override="67108864"
+                    "--coverage", "--partition", "execution", override="67108864"
                 ),
                 "67108864",
             )
@@ -630,11 +578,11 @@ path = "src/bin/manage.rs"
 [dependencies]
 aidash-domain = { path = "../business" }
 [[test]]
-name = "identity"
-path = "tests/identity.rs"
+name = "workspace"
+path = "tests/workspace.rs"
 [[test]]
 name = "provider_credentials"
-path = "src/apps/identity/tests/provider_credentials.rs"
+path = "src/apps/execution/tests/provider_credentials.rs"
 """,
                 "server/src/bin/aidash.rs": 'fn main() { println!("aidash"); }\n',
                 "server/src/bin/manage.rs": 'fn main() { println!("manage"); }\n',
@@ -645,8 +593,8 @@ mod tests {
     fn unit_smoke() { assert!(super::permitted(7)); }
 }
 """,
-                "server/src/apps/identity/tests/provider_credentials.rs": 'include!("../../../../tests/identity.rs");\n',
-                "server/tests/identity.rs": """fn record(name: &str) {
+                "server/src/apps/execution/tests/provider_credentials.rs": 'include!("../../../../tests/workspace.rs");\n',
+                "server/tests/workspace.rs": """fn record(name: &str) {
     assert!(std::process::Command::new(env!("CARGO_BIN_EXE_aidash"))
         .status().unwrap().success());
     use std::io::Write;
@@ -683,16 +631,6 @@ mod parameterized {
 fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
 """,
             }
-            for target in ("execution", "persistence", "collaboration", "knowledge_marketplace"):
-                source = f"tests/{target}.rs"
-                sources["server/Cargo.toml"] += (
-                    f'\n[[test]]\nname = "{target}"\npath = "{source}"\n'
-                )
-                sources[f"server/{source}"] = (
-                    '#[test]\nfn must_remain_in_its_own_partition() {\n'
-                    '    panic!("an identity partition must not execute unrelated targets");\n'
-                    '}\n'
-                )
             for name, contents in sources.items():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -714,7 +652,7 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
             reports = {}
             for mode in (False, True):
                 report = root / ("workspace.lcov" if mode else "package.lcov")
-                arguments = PARTITIONS.command_arguments(metadata, inventory, "identity", coverage=mode)
+                arguments = PARTITIONS.command_arguments(metadata, inventory, "execution", coverage=mode)
                 completed = subprocess.run(
                     ["cargo", "llvm-cov", "--locked", *arguments, "--lcov", "--output-path", str(report)],
                     cwd=root, env=env, capture_output=True, text=True, timeout=120,
@@ -823,9 +761,9 @@ os.execv(os.environ["AIDASH_REAL_CARGO"], [os.environ["AIDASH_REAL_CARGO"], *sys
             # linked test binaries while keeping shared rlibs and `fresh: true`
             # CARGO_BIN_EXE_* helpers across consecutive streamed partition builds.
             shutil.rmtree(shared)
-            command = [scripts / "test-rust.sh", "--coverage", "--partition", "identity"]
+            command = [scripts / "test-rust.sh", "--coverage", "--partition", "execution"]
             subprocess.run([*command, "--build-archive", "--clean-test-binaries"], cwd=root, env=env, check=True)
-            (root / "rust-tests-identity.tar.gz").unlink()
+            (root / "rust-tests-execution.tar.gz").unlink()
             subprocess.run([*command, "--build-archive", "--clean-test-binaries"], cwd=root, env=env, check=True)
             self.assertTrue(list((shared / "llvm-cov-target" / "debug" / "deps").glob("libaidash_server*.rlib"))
                             or list((shared / "debug" / "deps").glob("libaidash_server*.rlib")))
@@ -834,13 +772,13 @@ os.execv(os.environ["AIDASH_REAL_CARGO"], [os.environ["AIDASH_REAL_CARGO"], *sys
             for attempt, shard in [(1, number) for number in PARTITIONS.SHARDS] + [(2, 1)]:
                 shutil.rmtree(shared)
                 trace = root / f"shared-{attempt}-{shard}.log"
-                report = root / "coverage" / f"rust-identity-{shard}.lcov"
+                report = root / "coverage" / f"rust-execution-{shard}.lcov"
                 if attempt == 2:
-                    (root / "rust-tests-identity.tar.gz").unlink()
+                    (root / "rust-tests-execution.tar.gz").unlink()
                     report.unlink()
                 run_env = {**env, "AIDASH_SHARD_TRACE": str(trace), "GITHUB_RUN_ATTEMPT": str(attempt)}
                 subprocess.run(
-                    [scripts / "test-rust.sh", "--coverage", "--partition", "identity", "--run-archive", "--shard", str(shard)],
+                    [scripts / "test-rust.sh", "--coverage", "--partition", "execution", "--run-archive", "--shard", str(shard)],
                     cwd=root, env=run_env, check=True,
                 )
                 actual_trace = trace.read_text().splitlines()
@@ -851,7 +789,7 @@ os.execv(os.environ["AIDASH_REAL_CARGO"], [os.environ["AIDASH_REAL_CARGO"], *sys
             cases = ["authorization", "authorization_extended", "parameterized::case_1", "parameterized::case_2"]
             self.assertCountEqual(executed[0] + executed[1], [
                 f"{target} 4 {case}"
-                for target in ("identity", "provider_credentials")
+                for target in ("workspace", "provider_credentials")
                 for case in cases
             ])
             self.assertTrue(set(executed[0]).isdisjoint(executed[1]))
@@ -862,8 +800,8 @@ os.execv(os.environ["AIDASH_REAL_CARGO"], [os.environ["AIDASH_REAL_CARGO"], *sys
             env.pop("CARGO_BUILD_BUILD_DIR", None)
             env["AIDASH_ARCHIVE_TARGET_DIR"] = str(plain_shared)
             env["GITHUB_RUN_ATTEMPT"] = "1"
-            (root / "rust-tests-identity.tar.gz").unlink(missing_ok=True)
-            plain_cmd = [scripts / "test-rust.sh", "--partition", "identity"]
+            (root / "rust-tests-execution.tar.gz").unlink(missing_ok=True)
+            plain_cmd = [scripts / "test-rust.sh", "--partition", "execution"]
             subprocess.run([*plain_cmd, "--build-archive", "--clean-test-binaries"], cwd=root, env=env, check=True)
             self.assertTrue(list((plain_shared / "debug" / "deps").glob("libaidash_server*.rlib")))
             for shard in PARTITIONS.SHARDS:

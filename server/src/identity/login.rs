@@ -170,23 +170,38 @@ async fn profile(store: &Store, outside: &mut OutsideTx, req: &Request) -> Resul
 	store
 		.pool
 		.atomic_with(outside, &Global, async |tx| {
+			use crate::database::lock_order::{self, SortedIds};
+			lock_order::lock_rows::<lock_order::Identities, lock_order::Update>(
+				tx,
+				SortedIds::new([id.get()]),
+			)
+			.await?;
 			let person = Identities::objects()
 				.filter(Identities::field_id().eq(id.get()))
-				.select_for_update()
 				.all_with_executor(tx)
 				.await?
 				.pop()
 				.ok_or(Error::Unauthorized)?;
+			let hash = token_hash(&token);
+			let candidate = OidcExchanges::objects()
+				.filter(OidcExchanges::field_session_token_hash().eq(Some(hash.to_vec())))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.ok_or(Error::Unauthorized)?;
+			lock_order::lock_rows::<lock_order::OidcExchanges, lock_order::Update>(
+				tx,
+				SortedIds::new([candidate.id]),
+			)
+			.await?;
 			let mut row = OidcExchanges::objects()
-				.filter(
-					OidcExchanges::field_session_token_hash().eq(Some(token_hash(&token).to_vec())),
-				)
-				.select_for_update()
+				.filter(OidcExchanges::field_id().eq(candidate.id))
 				.all_with_executor(tx)
 				.await?
 				.pop()
 				.ok_or(Error::Unauthorized)?;
-			if row.identity_id != Some(id.get())
+			if row.session_token_hash.as_deref() != Some(hash.as_slice())
+				|| row.identity_id != Some(id.get())
 				|| person.disabled_at.is_some()
 				|| person.issuer != config.provider.issuer
 				|| row.auth_time.is_none_or(|at| {

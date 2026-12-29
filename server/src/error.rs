@@ -212,6 +212,7 @@ impl From<Error> for App {
 			Error::Application(err) => *err,
 			Error::Invalid(reason) => Self::Invalid(reason),
 			Error::NotFound(reason) => Self::NotFound(reason),
+			Error::Unavailable(reason) => Self::Unavailable(reason),
 			Error::Conflict(reason) => Self::Conflict(reason),
 			Error::RecordChanged(version) => {
 				Self::Conflict(format!("current record version is {version}"))
@@ -309,5 +310,20 @@ impl Error {
 		HttpResponse::new(status)
 			.with_body(serde_json::to_vec(&body).expect("error envelope"))
 			.with_header("Content-Type", "application/json")
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn unavailable_round_trips_between_server_and_application_errors() {
+		let round_tripped = App::from(Error::from(App::Unavailable(
+			"Agent has no active model".into(),
+		)));
+		assert!(
+			matches!(round_tripped, App::Unavailable(ref msg) if msg == "Agent has no active model")
+		);
 	}
 }

@@ -156,43 +156,52 @@ async fn start(store: &Store, outside: &mut OutsideTx, c: &Oidc, input: Start) -
 	)
 }
 
-async fn browser(tx: &mut AtomicTransaction, c: &Oidc, binding: &[u8]) -> Result<Exchange> {
-	let now = Utc::now();
-	let active = Exchange::objects()
-		.filter(Exchange::field_session_token_hash().eq(binding.to_vec()))
-		.all_with_executor(tx)
-		.await?
-		.pop()
-		.ok_or(Error::Unauthorized)?;
-	let id = active.identity_id.ok_or(Error::Unauthorized)?;
-	let person = Identities::objects()
-		.filter(Identities::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await?
-		.pop()
-		.ok_or(Error::Unauthorized)?;
-	let active = Exchange::objects()
-		.filter(Exchange::field_id().eq(active.id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await?
-		.pop()
-		.ok_or(Error::Unauthorized)?;
+fn verify_browser(
+	person: &Identities,
+	active: &Exchange,
+	c: &Oidc,
+	binding: &[u8],
+	now: DateTime<Utc>,
+) -> Result<()> {
 	if person.disabled_at.is_some()
 		|| person.issuer != c.provider.issuer
 		|| active.issuer != c.provider.issuer
-		|| active.identity_id != Some(id)
+		|| active.identity_id != Some(person.id)
+		|| active.session_token_hash.as_deref() != Some(binding)
 		|| active.session_ended_at.is_some()
 		|| active.session_expires_at.is_none_or(|at| at <= now)
 		|| active
 			.auth_time
 			.is_none_or(|at| session_revoked(at, person.valid_since))
-		|| !live(c, &active, now, false)?
+		|| !live(c, active, now, false)?
 	{
 		return Err(Error::Unauthorized);
 	}
-	Ok(active)
+	Ok(())
+}
+
+async fn lock_person_and_exchanges(
+	tx: &mut AtomicTransaction,
+	person_id: Uuid,
+	exchange_ids: impl IntoIterator<Item = Uuid>,
+) -> Result<Identities> {
+	use crate::database::lock_order::{self, SortedIds};
+	lock_order::lock_rows::<lock_order::Identities, lock_order::Update>(
+		tx,
+		SortedIds::new([person_id]),
+	)
+	.await?;
+	lock_order::lock_rows::<lock_order::OidcExchanges, lock_order::Update>(
+		tx,
+		SortedIds::new(exchange_ids),
+	)
+	.await?;
+	Identities::objects()
+		.filter(Identities::field_id().eq(person_id))
+		.all_with_executor(tx)
+		.await?
+		.pop()
+		.ok_or(Error::Unauthorized)
 }
 
 fn consent_page(id: Uuid, csrf: &SecretString, uri: &Url) -> Result<Reply> {
@@ -244,34 +253,67 @@ async fn authorize(
 	let result = store
 		.pool
 		.atomic_with(outside, &Global, async |tx| {
-			let mut row = Exchange::objects()
+			let initial = Exchange::objects()
 				.filter(Exchange::field_id().eq(id))
-				.select_for_update()
 				.all_with_executor(tx)
 				.await?
 				.pop()
 				.ok_or(Error::Unauthorized)?;
-			if row.return_to != origin(c)
-				|| row.issuer != c.provider.issuer
-				|| row.expires_at <= Utc::now()
-				|| row.consumed_at.is_some()
+			if initial.return_to != origin(c)
+				|| initial.issuer != c.provider.issuer
+				|| initial.expires_at <= Utc::now()
+				|| initial.consumed_at.is_some()
 			{
 				return Err(Error::Unauthorized);
 			}
-			let mut uri = callback(&row.callback_uri)?;
+			let mut uri = callback(&initial.callback_uri)?;
 			let Ok(session) = cookie(req, "aidash-session") else {
-				if !post && row.browser_hash == [0; 32] {
+				if !post && initial.browser_hash == [0; 32] {
 					return Ok(None);
 				}
 				return Err(Error::Unauthorized);
 			};
 			let binding = token_hash(&session);
-			let active = match browser(tx, c, &binding).await {
-				Err(Error::Unauthorized) if !post && row.browser_hash == [0; 32] => {
+			let candidate = Exchange::objects()
+				.filter(Exchange::field_session_token_hash().eq(binding.to_vec()))
+				.all_with_executor(tx)
+				.await?
+				.pop();
+			let Some((active_id, person_id)) =
+				candidate.and_then(|r| r.identity_id.map(|p| (r.id, p)))
+			else {
+				if !post && initial.browser_hash == [0; 32] {
 					return Ok(None);
 				}
-				other => other?,
+				return Err(Error::Unauthorized);
 			};
+			let person = lock_person_and_exchanges(tx, person_id, [id, active_id]).await?;
+			let mut row = Exchange::objects()
+				.filter(Exchange::field_id().eq(id))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.ok_or(Error::Unauthorized)?;
+			let now = Utc::now();
+			if row.return_to != origin(c)
+				|| row.issuer != c.provider.issuer
+				|| row.expires_at <= now
+				|| row.consumed_at.is_some()
+			{
+				return Err(Error::Unauthorized);
+			}
+			let active = Exchange::objects()
+				.filter(Exchange::field_id().eq(active_id))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.ok_or(Error::Unauthorized)?;
+			if let Err(err) = verify_browser(&person, &active, c, &binding, now) {
+				if matches!(err, Error::Unauthorized) && !post && row.browser_hash == [0; 32] {
+					return Ok(None);
+				}
+				return Err(err);
+			}
 			let csrf = if post {
 				SecretString::from(form.get("csrf").ok_or(Error::Unauthorized)?.as_str())
 			} else {
@@ -356,19 +398,36 @@ async fn exchange(store: &Store, outside: &mut OutsideTx, c: &Oidc, proof: Proof
 	if !valid_secret(proof.code.expose_secret()) || !valid_secret(proof.verifier.expose_secret()) {
 		return Err(Error::Unauthorized);
 	}
+	let code_hash = token_hash(&proof.code);
 	store
 		.pool
 		.atomic_with(outside, &Global, async |tx| {
-			let mut row = Exchange::objects()
-				.filter(Exchange::field_state_hash().eq(token_hash(&proof.code).to_vec()))
-				.select_for_update()
+			let initial = Exchange::objects()
+				.filter(Exchange::field_state_hash().eq(code_hash.to_vec()))
 				.all_with_executor(tx)
 				.await?
 				.pop()
 				.ok_or(Error::Unauthorized)?;
-			if row.return_to != origin(c)
+			let parent_initial = Exchange::objects()
+				.filter(Exchange::field_session_token_hash().eq(initial.browser_hash.clone()))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.ok_or(Error::Unauthorized)?;
+			let person_id = parent_initial.identity_id.ok_or(Error::Unauthorized)?;
+			let person =
+				lock_person_and_exchanges(tx, person_id, [initial.id, parent_initial.id]).await?;
+			let mut row = Exchange::objects()
+				.filter(Exchange::field_id().eq(initial.id))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.ok_or(Error::Unauthorized)?;
+			let now = Utc::now();
+			if row.state_hash != code_hash
+				|| row.return_to != origin(c)
 				|| row.issuer != c.provider.issuer
-				|| row.expires_at <= Utc::now()
+				|| row.expires_at <= now
 				|| row.session_token_hash.is_some()
 				|| row.consumed_at.is_none()
 				|| row.callback_uri != proof.redirect_uri
@@ -378,8 +437,13 @@ async fn exchange(store: &Store, outside: &mut OutsideTx, c: &Oidc, proof: Proof
 			{
 				return Err(Error::Unauthorized);
 			}
-			let parent = browser(tx, c, &row.browser_hash).await?;
-			let now = Utc::now();
+			let parent = Exchange::objects()
+				.filter(Exchange::field_id().eq(parent_initial.id))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.ok_or(Error::Unauthorized)?;
+			verify_browser(&person, &parent, c, &row.browser_hash, now)?;
 			row.identity_id = parent.identity_id;
 			row.auth_time = parent.auth_time;
 			row.provider_session = parent.provider_session;
@@ -423,29 +487,38 @@ async fn renew(
 	let result = store
 		.pool
 		.atomic_with(outside, &Global, async |tx| {
-			let mut record = Exchange::objects()
+			let record_initial = Exchange::objects()
 				.filter(Exchange::field_state_hash().eq(hash.to_vec()))
 				.filter(Exchange::field_callback_uri().eq(TOKEN))
-				.select_for_update()
 				.all_with_executor(tx)
 				.await?
 				.pop()
 				.ok_or(Error::Unauthorized)?;
-			let id = Uuid::parse_str(&record.nonce).map_err(|_| Error::Unauthorized)?;
+			let id = Uuid::parse_str(&record_initial.nonce).map_err(|_| Error::Unauthorized)?;
+			let session_initial = Exchange::objects()
+				.filter(Exchange::field_id().eq(id))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.ok_or(Error::Unauthorized)?;
+			let person_id = session_initial.identity_id.ok_or(Error::Unauthorized)?;
+			let person = lock_person_and_exchanges(tx, person_id, [record_initial.id, id]).await?;
+			let mut record = Exchange::objects()
+				.filter(Exchange::field_id().eq(record_initial.id))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.ok_or(Error::Unauthorized)?;
+			if record.state_hash != hash || record.callback_uri != TOKEN {
+				return Err(Error::Unauthorized);
+			}
 			let mut session = Exchange::objects()
 				.filter(Exchange::field_id().eq(id))
-				.select_for_update()
 				.all_with_executor(tx)
 				.await?
 				.pop()
 				.ok_or(Error::Unauthorized)?;
 			let now = Utc::now();
-			let person = Identities::objects()
-				.filter(Identities::field_id().eq(session.identity_id.ok_or(Error::Unauthorized)?))
-				.all_with_executor(tx)
-				.await?
-				.pop()
-				.ok_or(Error::Unauthorized)?;
 			if session.return_to != origin(c)
 				|| session.issuer != c.provider.issuer
 				|| person.issuer != session.issuer
