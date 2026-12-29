@@ -1,7 +1,7 @@
 //! Cached migration loading and on-demand `STRATEGY FILE_COPY` template databases (ADR 0269).
 use crate::postgres::{
-	FixtureDatabase, OWNER, SERVER, apply_migrations, database_admin_url, prepare_database,
-	validate_database_name, with_login,
+	DEFAULT_PRIVILEGES_SQL, FixtureDatabase, OWNER, POST_MIGRATION_SQL, SERVER, WORKLOAD_ROLES_SQL,
+	apply_migrations, database_admin_url, prepare_database, validate_database_name, with_login,
 };
 use reinhardt::db::backends::{DatabaseConnection, dialect::PostgresBackend};
 use reinhardt::db::migrations::{FilesystemSource, Migration, MigrationSource};
@@ -14,8 +14,6 @@ use std::time::Duration;
 
 /// Prefix of every on-demand template database created by this crate.
 pub const TEMPLATE_PREFIX: &str = "aidash_tpl_";
-
-const GATEWAY_GRANTS_SQL: &str = include_str!("../../../deploy/postgres/gateway-grants.sql");
 
 /// Cached migration graph and deterministic template database name for a root set.
 #[derive(Clone)]
@@ -75,7 +73,7 @@ pub async fn load_cached_migrations(roots: &[PathBuf]) -> CachedMigrations {
 }
 
 /// Compute `aidash_tpl_<12-hex>` from every `.rs` and `.sql` file under `roots`
-/// plus `gateway-grants.sql`.
+/// and the role and privilege definitions inherited by every clone.
 pub fn template_name_for_roots(roots: &[PathBuf]) -> String {
 	let mut files = Vec::new();
 	for (root_index, root) in roots.iter().enumerate() {
@@ -83,7 +81,14 @@ pub fn template_name_for_roots(roots: &[PathBuf]) -> String {
 	}
 	files.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
 	let mut hasher = Sha256::new();
-	hasher.update(GATEWAY_GRANTS_SQL.as_bytes());
+	for sql in [
+		WORKLOAD_ROLES_SQL,
+		DEFAULT_PRIVILEGES_SQL,
+		POST_MIGRATION_SQL,
+	] {
+		hasher.update(sql.as_bytes());
+		hasher.update([0]);
+	}
 	for (root_index, rel, full) in files {
 		hasher.update(root_index.to_le_bytes());
 		hasher.update(rel.as_bytes());
@@ -265,7 +270,7 @@ async fn ensure_template_database_inner(
 
 /// Clone a fresh isolated database from an already migrated template using `STRATEGY FILE_COPY`.
 ///
-/// PostgreSQL 15+ defaults to `STRATEGY WAL_LOG`, which does not replicate PGroonga files.
+/// The clone inherits the template's grants and forced Workspace row policies.
 pub async fn clone_from_template(
 	admin_url: &str,
 	template: &str,
