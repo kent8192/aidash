@@ -718,9 +718,6 @@ struct Inputs {
 	children: Vec<ChildInput>,
 	/// What a Layer without a volume restores once nothing lies over its base.
 	restore: Option<RestoreSource>,
-	/// A Pod that never got ready may have written some of the patch the upper
-	/// lacks to the volume.
-	begun: bool,
 }
 
 /// The Layer's and its Pod's generations and the Space's wipe generation.
@@ -783,7 +780,6 @@ impl Inputs {
 			&& self.inherited.as_ref().map(|v| v.id) == other.inherited.as_ref().map(|v| v.id)
 			&& same_children(&self.children, &other.children)
 			&& self.restore == other.restore
-			&& self.begun == other.begun
 	}
 }
 
@@ -967,8 +963,6 @@ async fn start_locked(
 				} else {
 					None
 				};
-				let begun = layer.has_volume
-					&& BootPatch::of(&layer)?.is_some_and(|patch| !patch.installed);
 				let inputs = Inputs {
 					layer: layer.id,
 					generations: Generations {
@@ -983,7 +977,6 @@ async fn start_locked(
 					inherited,
 					children: child_inputs(tx, &waiting).await?,
 					restore,
-					begun,
 				};
 				let Some(rebased) = rebased.filter(|rebased| rebased.inputs.same(&inputs)) else {
 					return Ok(Step::Rebase(Box::new(inputs)));
@@ -1099,18 +1092,13 @@ async fn rebase(
 			(work, None, special)
 		}
 	};
-	// A patch that takes the place of one a Pod began to write, or of one that
-	// gives back a copy, writes each path of it: nothing else would undo what
-	// is on the volume or in that copy.
+	// A patch that takes the place of one that gives back a copy writes each
+	// path of it: nothing else would undo what is in that copy.
 	let again: BTreeSet<String> = match &inputs.upper {
-		Upper::Kept {
-			uninstalled: Some(patch),
-			..
-		} if inputs.begun => fold::uninstalled_changes(&draft, patch).await?,
 		Upper::Unkept {
 			patch: Some(patch),
-			resuming,
-		} if inputs.begun || resuming.is_some() => fold::patch_changes(&draft, patch).await?,
+			resuming: Some(_),
+		} => fold::patch_changes(&draft, patch).await?,
 		_ => BTreeMap::new(),
 	}
 	.into_keys()

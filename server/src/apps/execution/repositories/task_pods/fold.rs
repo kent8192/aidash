@@ -2358,7 +2358,7 @@ pub(super) async fn patch_changes(
 }
 
 /// [`patch_changes`] of a patch a Pod has not installed.
-pub(super) async fn uninstalled_changes(
+async fn uninstalled_changes(
 	draft: &Draft,
 	patch: &LayerPatch,
 ) -> Result<BTreeMap<String, Option<Digest>>> {
