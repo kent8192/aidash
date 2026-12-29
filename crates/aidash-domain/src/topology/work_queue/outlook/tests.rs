@@ -70,6 +70,7 @@ fn expected(starts: bool, under_way: &[&str], held: &[&str]) -> QueueOutlook {
 		under_way: nodes(under_way),
 		held: nodes(held),
 		behind: ["collector", "writer"].map(WaitNode::team).to_vec(),
+		..Default::default()
 	}
 }
 

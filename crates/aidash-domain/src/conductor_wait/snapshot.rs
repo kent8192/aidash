@@ -32,8 +32,8 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 		}
 	}
 
-	/// Let a wait also rest on the Work Queues of the teams it is for. The
-	/// awaited Tasks are the seats of a team, so no item is ever among them.
+	/// Read the Card's Work Queues beside the awaited Tasks. Those are the seats
+	/// of a team, so no item is ever among them.
 	pub fn with_queues(mut self, queues: Vec<QueueOutlook>) -> Self {
 		self.queues = queues;
 		self
@@ -100,9 +100,10 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 		}
 	}
 
-	/// A queue that goes on without the Conductor backs its wait, whatever other
-	/// items or the seats that wait for the queue stand still. When nothing backs
-	/// the wait, the denial names the items that stand still.
+	/// An awaited queue that goes on without the Conductor backs its wait, whatever
+	/// other items stand still. Any queue that goes on also keeps the seats going
+	/// that only wait for it. When nothing backs the wait, the denial names the
+	/// awaited items that stand still.
 	fn rest_on_queues(&self, gaps: &mut ConductorWaitGaps) {
 		let mut still = Vec::new();
 		for queue in &self.queues {
@@ -110,19 +111,20 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 				.graph
 				.find_unresolvable_for_conductor_wait(&queue.under_way);
 			if queue.starts || items.progress_proven {
-				gaps.progress_proven = true;
-				gaps.missing_progress.retain(|gap| !queue.explains(gap));
+				gaps.progress_proven |= queue.awaited;
+				gaps.missing_progress
+					.retain(|gap| !queue.explains(gap, &self.graph));
 				gaps.missing_join_branches
-					.retain(|gap| !queue.explains(gap));
-				continue;
+					.retain(|gap| !queue.explains(gap, &self.graph));
+			} else if queue.awaited {
+				still.extend(items.missing_progress);
+				still.extend(queue.held.iter().map(|item| UnprovenWait {
+					node: item.clone(),
+					terminal_blocker: item.clone(),
+					path: Vec::new(),
+					gap: ProgressGap::ConductorOnly,
+				}));
 			}
-			still.extend(items.missing_progress);
-			still.extend(queue.held.iter().map(|item| UnprovenWait {
-				node: item.clone(),
-				terminal_blocker: item.clone(),
-				path: Vec::new(),
-				gap: ProgressGap::ConductorOnly,
-			}));
 		}
 		if !gaps.progress_proven {
 			gaps.missing_progress.extend(still);

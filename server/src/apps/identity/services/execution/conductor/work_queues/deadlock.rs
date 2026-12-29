@@ -560,15 +560,25 @@ pub(crate) fn awaited_node(team: &Saved, task: Uuid) -> Option<Option<WaitNode>>
 }
 
 /// How each Work Queue of a Card's running teams goes on while its Conductor
-/// sleeps. A stopped team starts nothing more.
-pub(crate) fn queue_outlooks(teams: &[Saved]) -> Vec<QueueOutlook> {
+/// sleeps in a wait that names `tasks`. A stopped team starts nothing more.
+///
+/// The wait is for the teams whose Tasks it names. A team without members may
+/// have none to name, and reports its own end to the Conductor (ADR 0195), so
+/// a wait for any team is for it too. A wait that names no Task is for every
+/// team, one for a single hand-over for none.
+pub(crate) fn queue_outlooks(teams: &[Saved], tasks: &[Uuid]) -> Vec<QueueOutlook> {
 	let now = chrono::Utc::now();
+	let named = |team: &Saved| tasks.iter().any(|task| awaited_node(team, *task).is_some());
+	let for_a_team = teams.iter().any(named);
 	teams
 		.iter()
 		.filter(|team| team.state.stopped.is_none() && team.state.orphaned_by.is_none())
 		.flat_map(|team| {
-			team.runtime.queues.values().map(move |queue| {
-				QueueOutlook::new(
+			let awaited =
+				tasks.is_empty() || named(team) || (for_a_team && team.runtime.members.is_empty());
+			team.runtime.queues.values().map(move |queue| QueueOutlook {
+				awaited,
+				..QueueOutlook::new(
 					Scope::of(team).subnode,
 					&team.document,
 					&queue.state,
@@ -1266,16 +1276,68 @@ mod tests {
 		assert_eq!(awaited_node(&state, Uuid::new_v4()), None);
 	}
 
+	/// Whether a Conductor's wait that names `tasks` is permitted.
+	fn may_wait(
+		teams: &[Saved],
+		tasks: &[Uuid],
+		run_owners: &BTreeMap<Uuid, ProgressOwner>,
+	) -> bool {
+		let conductor = ConductorSeat::Accepting {
+			run: Uuid::new_v4(),
+		};
+		let ledger = ConductorRequestLedger::new(Uuid::new_v4(), conductor);
+		let awaits = tasks
+			.iter()
+			.filter_map(|task| teams.iter().find_map(|team| awaited_node(team, *task))?)
+			.collect();
+		CardWaitSnapshot::new(&ledger, build_card_liveness_wait_graph(teams, run_owners))
+			.with_queues(queue_outlooks(teams, tasks))
+			.evaluate(ConductorWaitIntent::Abandon {
+				wait: AbandoningWait::TeamWait,
+				awaits,
+			})
+			.is_ok()
+	}
+
 	#[test]
 	fn a_team_that_is_over_has_no_queue_to_wait_for() {
-		let mut state = in_subnode(Uuid::from_u128(0x51));
-		reading_item(&mut state, None, 0);
-		let mut stopped = state.clone();
-		stopped.state.stopped = Some("Stopped".into());
-		let mut orphaned = state.clone();
-		orphaned.state.orphaned_by = Some(Uuid::new_v4());
-		let outlooks = queue_outlooks(&[stopped, state, orphaned]);
+		let mut teams = [0x51, 0x52, 0x53].map(|subnode| {
+			let mut state = in_subnode(Uuid::from_u128(subnode));
+			reading_item(&mut state, None, 0);
+			state
+		});
+		teams[0].state.stopped = Some("Stopped".into());
+		teams[2].state.orphaned_by = Some(Uuid::new_v4());
+		let outlooks = queue_outlooks(&teams, &[]);
 		assert!(matches!(&outlooks[..], [running] if running.starts));
+	}
+
+	#[test]
+	fn a_wait_rests_only_on_queues_whose_end_reaches_the_conductor() {
+		let (idle, other) = (member(None), member(None));
+		let (idle_task, other_task) = (idle.task, other.task);
+		let mut teams = [(0x51, idle), (0x52, other)].map(|(subnode, seat)| {
+			let mut state = in_subnode(Uuid::from_u128(subnode));
+			state.runtime.members.insert("collector".into(), seat);
+			state
+		});
+		// Only the second team has work left, and all of it lies in its queue.
+		reading_item(&mut teams[1], None, 0);
+		let waits = |teams: &[Saved], tasks: &[Uuid]| may_wait(teams, tasks, &BTreeMap::new());
+
+		// Nobody tells the Conductor when the unnamed member of that team ends.
+		assert!(!waits(&teams, &[idle_task]));
+		assert!(waits(&teams, &[idle_task, other_task]));
+		assert!(waits(&teams, &[]));
+		// A team without members reports its own end.
+		teams[1].runtime.members.clear();
+		assert!(waits(&teams, &[idle_task]));
+		// So does one whose last member left the Topology and still drains.
+		let draining = &mut teams[1].runtime.draining_members;
+		draining.insert("collector".into(), member(None));
+		assert!(waits(&teams, &[idle_task]));
+		// A single hand-over is for no team.
+		assert!(!waits(&teams, &[Uuid::new_v4()]));
 	}
 
 	#[test]
@@ -1297,29 +1359,12 @@ mod tests {
 			team_wait: false,
 		});
 		let owners = BTreeMap::from([(reader, ProgressOwner::Runnable), (collector, sleeps)]);
-		let ledger = ConductorRequestLedger::new(
-			Uuid::new_v4(),
-			ConductorSeat::Accepting {
-				run: Uuid::new_v4(),
-			},
-		);
-		let may_wait = |state: Saved| {
-			let awaits = vec![awaited_node(&state, task).unwrap().unwrap()];
-			let graph = build_card_liveness_wait_graph([&state], &owners);
-			CardWaitSnapshot::new(&ledger, graph)
-				.with_queues(queue_outlooks(&[state]))
-				.evaluate(ConductorWaitIntent::Abandon {
-					wait: AbandoningWait::TeamWait,
-					awaits,
-				})
-				.is_ok()
-		};
-		assert!(may_wait(state.clone()));
+		assert!(may_wait(std::slice::from_ref(&state), &[task], &owners));
 		// The last item is over, so nothing wakes the collector any more.
 		let queue = state.runtime.queues.get_mut("pages").unwrap();
 		queue.state.record_success("p1", None, None);
 		queue.executions.clear();
-		assert!(!may_wait(state));
+		assert!(!may_wait(&[state], &[task], &owners));
 	}
 
 	#[test]

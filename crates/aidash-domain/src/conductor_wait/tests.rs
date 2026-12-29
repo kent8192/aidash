@@ -697,6 +697,14 @@ fn awaiting_nothing_is_woken_only_by_the_ceiling() {
 	assert!(snapshot.evaluate(ConductorWaitIntent::Complete).is_ok());
 }
 
+/// A seat whose Run sleeps until its next input or the wait ceiling.
+fn asleep() -> ProgressOwner {
+	ProgressOwner::Resolver(WaitResolverSummary::ActivationWatch {
+		wake_at: at(),
+		team_wait: true,
+	})
+}
+
 /// Item `item_id` of the first Subnode, read by a seat of this owner.
 fn queue_item(graph: &mut WaitGraph, item_id: &str, reader: ProgressOwner) -> WaitNode {
 	let item = WaitNode::QueueItem {
@@ -732,6 +740,7 @@ fn a_wait_rests_on_one_item_that_goes_on_without_the_conductor() {
 			.map(|_| ())
 	};
 	let under_way = |items: &[&WaitNode]| QueueOutlook {
+		awaited: true,
 		under_way: items.iter().copied().cloned().collect(),
 		held: vec![held.clone()],
 		..Default::default()
@@ -771,13 +780,9 @@ fn a_wait_rests_on_one_item_that_goes_on_without_the_conductor() {
 fn a_seat_that_waits_for_a_queue_goes_on_with_the_queue() {
 	let ledger = ledger();
 	let mut graph = WaitGraph::default();
-	let sleeps = ProgressOwner::Resolver(WaitResolverSummary::ActivationWatch {
-		wake_at: at(),
-		team_wait: false,
-	});
 	let seats = ["collector", "feeder", "idle"].map(|name| seat(FIRST, name));
 	for seat in &seats {
-		graph.register_node(seat.clone(), sleeps.clone());
+		graph.register_node(seat.clone(), asleep());
 	}
 	let [collector, feeder, idle] = seats;
 	let reading = queue_item(&mut graph, "p1", ProgressOwner::Runnable);
@@ -787,6 +792,7 @@ fn a_seat_that_waits_for_a_queue_goes_on_with_the_queue() {
 	}
 	let judge = |under_way: &[&WaitNode], awaits: &[&WaitNode]| {
 		let queue = QueueOutlook {
+			awaited: true,
 			under_way: under_way.iter().copied().cloned().collect(),
 			behind: vec![collector.clone()],
 			..Default::default()
@@ -821,6 +827,91 @@ fn a_seat_that_waits_for_a_queue_goes_on_with_the_queue() {
 			(asking.clone(), ConductorOnly),
 		])
 	);
+}
+
+/// A sleeping seat of the first Subnode that joins the piece of its collector.
+fn join_on_collector(graph: &mut WaitGraph, collector_owner: ProgressOwner) -> [WaitNode; 2] {
+	let [join, collector] = ["join", "collector"].map(|name| seat(FIRST, name));
+	graph.register_node(join.clone(), asleep());
+	graph.register_node(collector.clone(), collector_owner);
+	graph.add_edge(
+		join.clone(),
+		collector.clone(),
+		WaitKind::Join,
+		"the collector's piece",
+	);
+	[join, collector]
+}
+
+#[test]
+fn a_moving_queue_does_not_stand_in_for_a_join_branch_that_takes_no_result() {
+	let ledger = ledger();
+	let judge = |branch: ProgressOwner, awaits: &[WaitNode]| {
+		let mut graph = WaitGraph::default();
+		let behind = join_on_collector(&mut graph, branch).to_vec();
+		let queue = QueueOutlook {
+			awaited: true,
+			under_way: vec![queue_item(&mut graph, "p1", ProgressOwner::Runnable)],
+			behind,
+			..Default::default()
+		};
+		CardWaitSnapshot::new(&ledger, graph)
+			.with_queues(vec![queue])
+			.evaluate(abandon(AbandoningWait::TeamWait, awaits))
+			.map(|_| ())
+	};
+	let ended = ProgressOwner::Terminal;
+	let parked = ProgressOwner::Resolver(WaitResolverSummary::PendingConductorDelivery);
+
+	for awaits in [vec![], vec![seat(FIRST, "join")]] {
+		// The next result wakes a branch that sleeps.
+		assert!(judge(asleep(), &awaits).is_ok(), "{awaits:?}");
+		// One whose Run ended takes none. One parked for a reply wakes only for that.
+		for branch in [&ended, &parked] {
+			let denial = judge(branch.clone(), &awaits).expect_err("the branch never arrives");
+			let missing = denial.missing_join_branches().iter();
+			let missing: Vec<_> = missing.map(|wait| &wait.terminal_blocker).collect();
+			assert_eq!(missing, [&seat(FIRST, "collector")]);
+			let stuck = denial.missing_progress().iter().map(|wait| &wait.node);
+			assert!(stuck.eq(&awaits), "{denial:?}");
+		}
+	}
+}
+
+#[test]
+fn a_queue_of_another_team_backs_no_wait_but_keeps_its_own_seats_going() {
+	let ledger = ledger();
+	let mut graph = WaitGraph::default();
+	graph.register_node(seat(SECOND, "busy"), ProgressOwner::Runnable);
+	let behind = join_on_collector(&mut graph, asleep()).to_vec();
+	let reading = queue_item(&mut graph, "p1", ProgressOwner::Runnable);
+	let asking = queue_item(&mut graph, "p2", awaiting_decision());
+	let judge = |awaited, item: &WaitNode, awaits: &[WaitNode]| {
+		let queue = QueueOutlook {
+			awaited,
+			under_way: vec![item.clone()],
+			behind: behind.clone(),
+			..Default::default()
+		};
+		CardWaitSnapshot::new(&ledger, graph.clone())
+			.with_queues(vec![queue])
+			.evaluate(abandon(AbandoningWait::TeamWait, awaits))
+			.map(|_| ())
+	};
+
+	// The awaited team has nothing out, so nothing would wake the Conductor.
+	assert!(judge(true, &reading, &[]).is_ok());
+	let denial = judge(false, &reading, &[]).expect_err("no awaited work is out");
+	assert!(denial.nothing_out(), "{denial:?}");
+	assert_wait_refusal_without_requests(&denial, "plan_wait_no_progress");
+	// The next result still wakes the collector, so no branch is missing.
+	let busy = [seat(SECOND, "busy")];
+	assert!(judge(false, &reading, &busy).is_ok());
+	let denial = judge(false, &asking, &busy).expect_err("the collector sleeps on");
+	assert_eq!(denial.missing_join_branches().len(), 1);
+	// What stands still in a queue nobody waits for is no reason of its own.
+	let denial = judge(false, &asking, &[]).expect_err("no awaited work is out");
+	assert!(denial.missing_progress().is_empty(), "{denial:?}");
 }
 
 #[test]

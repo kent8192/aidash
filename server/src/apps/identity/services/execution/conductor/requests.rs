@@ -1301,13 +1301,9 @@ async fn evaluate(
 	};
 	let teams = card_teams(tx, ledger.card()).await?;
 	let (graph, awaits) = wait_graph(store, tx, &teams, conductor.id, &tasks).await?;
-	let mut snapshot = CardWaitSnapshot::new(ledger, graph);
 	// A wait for a team names its seats only (ADR 0195), so its Work Queues are
-	// read beside them. A wait for a single hand-over is for no team.
-	let in_a_team = |task: &Uuid| teams.iter().any(|team| awaited_node(team, *task).is_some());
-	if named.is_empty() || named.iter().any(in_a_team) {
-		snapshot = snapshot.with_queues(queue_outlooks(&teams));
-	}
+	// read beside them.
+	let snapshot = CardWaitSnapshot::new(ledger, graph).with_queues(queue_outlooks(&teams, named));
 	let intent = match wait {
 		Some(wait) => ConductorWaitIntent::Abandon { wait, awaits },
 		None => ConductorWaitIntent::Complete,

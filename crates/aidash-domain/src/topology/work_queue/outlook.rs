@@ -5,11 +5,12 @@ use super::{
 	execution::{ItemExecution, ItemParticipantStatus, ItemPhase},
 };
 use crate::{
+	run_state::WaitResolverSummary,
 	settlement::QueueAdmissionDecision,
 	topology::{
 		Topology,
 		team::{
-			deadlock::{ProgressGap, UnprovenWait, WaitNode},
+			deadlock::{ProgressGap, ProgressOwner, UnprovenWait, WaitGraph, WaitNode},
 			seats_behind,
 		},
 	},
@@ -21,6 +22,9 @@ use uuid::Uuid;
 /// How one Work Queue of a Card's teams goes on while the Conductor sleeps.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueueOutlook {
+	/// The wait is for this queue's team, so the queue's progress backs it. Any
+	/// other queue only keeps the seats going that wait for it.
+	pub awaited: bool,
 	/// A queue starts its next item itself: now, or once a person, a timer or
 	/// the host lifts what stops it.
 	pub starts: bool,
@@ -114,11 +118,17 @@ impl QueueOutlook {
 	}
 
 	/// Whether `gap` is only a wait for this queue: of a seat that sleeps until
-	/// the next result, or of a feeder that wants all items of its wave.
-	pub fn explains(&self, gap: &UnprovenWait) -> bool {
-		let sleeps = gap.gap == ProgressGap::NoIndependentProof
-			&& self.behind.contains(&gap.terminal_blocker);
-		sleeps
+	/// the next result, or of a feeder that wants all items of its wave. A seat
+	/// whose Run ended takes no result. One parked for a reply wakes only for that.
+	pub fn explains(&self, gap: &UnprovenWait, graph: &WaitGraph) -> bool {
+		let seat = &gap.terminal_blocker;
+		let sleeps = matches!(
+			graph.owner(seat),
+			Some(ProgressOwner::Resolver(
+				WaitResolverSummary::ActivationWatch { .. }
+			))
+		);
+		(sleeps && gap.gap == ProgressGap::NoIndependentProof && self.behind.contains(seat))
 			|| gap.path.iter().any(|edge| {
 				self.under_way.contains(&edge.blocker) || self.held.contains(&edge.blocker)
 			})
