@@ -1,10 +1,11 @@
 use super::*;
+use crate::database::test_database::{DatabaseFixture, database};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[path = "comparison.rs"]
 mod comparison;
-use comparison::{Observed, compare};
+use comparison::{Observed, check, compare};
 
 #[test]
 fn tables_are_listed_once_under_an_app_that_has_migrations() {
@@ -22,10 +23,44 @@ fn tables_are_listed_once_under_an_app_that_has_migrations() {
 	}
 }
 
+/// The global tables are exactly the ones ADR 0281 names. A new table that no
+/// Workspace owns is a decision, not a default.
+#[test]
+fn only_the_named_tables_belong_to_no_workspace() {
+	let global = TABLES
+		.iter()
+		.filter(|table| table.classification == GlobalIdentityOrSystem)
+		.map(|table| table.name)
+		.collect::<BTreeSet<_>>();
+	assert_eq!(
+		global,
+		BTreeSet::from([
+			"identities",
+			"oidc_exchanges",
+			"credential_store_keys",
+			"reinhardt_migrations",
+		])
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn every_table_of_the_migrated_database_is_classified_and_matches_its_policies(
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange
+	let database = database.await;
+	let pool = sqlx::PgPool::connect(&database.owner_url).await.unwrap();
+	// Act + Assert
+	check(&pool, TABLES, "server/src/database/classification.rs").await;
+	pool.close().await;
+}
+
 fn enforced() -> Observed {
 	let template = crate::database::policy::EXPRESSION.to_owned();
 	Observed {
-		tenant_column: true,
+		workspace_column: true,
+		workspace_reference: true,
 		row_security: true,
 		forced: true,
 		policies: 1,
@@ -41,7 +76,8 @@ fn enforced() -> Observed {
 
 fn open() -> Observed {
 	Observed {
-		tenant_column: false,
+		workspace_column: false,
+		workspace_reference: false,
 		row_security: false,
 		forced: false,
 		policies: 0,
@@ -57,8 +93,16 @@ fn observed<const N: usize>(tables: [(&str, Observed); N]) -> BTreeMap<String, O
 }
 
 const LIST: &[Table] = &[
-	table("app", "owned", Classification::TenantOwned),
-	table("app", "wide", Classification::DeploymentWide),
+	Table {
+		app: "app",
+		name: "owned",
+		classification: WorkspaceOwned,
+	},
+	Table {
+		app: "app",
+		name: "wide",
+		classification: GlobalIdentityOrSystem,
+	},
 ];
 
 #[test]
@@ -88,13 +132,14 @@ fn the_comparison_names_a_listed_table_the_database_lacks() {
 
 #[test]
 #[should_panic(expected = "owned: Observed")]
-fn a_tenant_owned_table_without_its_policy_fails() {
+fn a_workspace_owned_table_without_its_policy_fails() {
 	compare(
 		&observed([
 			(
 				"owned",
 				Observed {
-					tenant_column: true,
+					workspace_column: true,
+					workspace_reference: true,
 					..open()
 				},
 			),
@@ -106,8 +151,27 @@ fn a_tenant_owned_table_without_its_policy_fails() {
 }
 
 #[test]
-#[should_panic(expected = "wide is Deployment-wide but has row-level security")]
-fn a_deployment_wide_table_with_a_policy_fails() {
+#[should_panic(expected = "owned does not follow its Workspace's deletion")]
+fn a_workspace_owned_table_that_outlives_its_workspace_fails() {
+	compare(
+		&observed([
+			(
+				"owned",
+				Observed {
+					workspace_reference: false,
+					..enforced()
+				},
+			),
+			("wide", open()),
+		]),
+		LIST,
+		"the list",
+	);
+}
+
+#[test]
+#[should_panic(expected = "wide is global but has row-level security")]
+fn a_global_table_with_a_policy_fails() {
 	compare(
 		&observed([("owned", enforced()), ("wide", enforced())]),
 		LIST,

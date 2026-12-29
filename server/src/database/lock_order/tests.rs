@@ -1,7 +1,11 @@
 use super::*;
-use crate::apps::execution::test_database::{DatabaseFixture, database};
-use crate::database::fixture::PoolFixture as _;
-use aidash_application::tenancy::TEST_FIXTURE;
+use crate::database::{
+	classification::TABLES,
+	fixture::PoolFixture as _,
+	native,
+	scope::TEST_FIXTURE,
+	test_database::{DatabaseFixture, database},
+};
 use rstest::rstest;
 
 #[test]
@@ -34,7 +38,7 @@ fn keys_are_unique_and_sorted() {
 #[should_panic(expected = "database lock order violation")]
 fn debug_violation_panics() {
 	let mut tracker = Tracker::default();
-	let _: Result<()> = tracker.reject(LockResource::Threads);
+	let _: Result<()> = tracker.reject(LockResource::Tasks);
 }
 
 struct First;
@@ -52,8 +56,8 @@ macro_rules! probe {
 		}
 	};
 }
-probe!(First, Threads, "lock_probe_first");
-probe!(Last, Tasks, "lock_probe_last");
+probe!(First, Tasks, "lock_probe_first");
+probe!(Last, TaskRuns, "lock_probe_last");
 
 #[rstest]
 #[tokio::test]
@@ -287,16 +291,6 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 		let answer = not_held_in(tx.as_mut(), first, keys, required).await;
 		assert_eq!(answer.unwrap(), open);
 	}
-	assert!(matches!(
-		execute_table_dml(
-			tx.as_mut(),
-			"lock_probe_unranked",
-			"SELECT 1",
-			reinhardt::query::Values(Vec::new()),
-		)
-		.await,
-		Err(Error::Conflict(_))
-	));
 	let behavior = late(&mut tx, first, &[key(1)]);
 	let refused = tx
 		.lock_scope()
@@ -319,157 +313,135 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 	tx.commit().await.unwrap();
 }
 
-/// The purges find their tables in the classification, so a table without a
-/// resource stops every purge, even one that has no row of it to delete.
+/// A lock on a table without a resource could not be ordered against any other,
+/// and a resource without a table orders nothing.
 #[test]
-fn every_purged_table_has_a_lock_resource() {
-	use crate::database::classification::{TABLES, node};
-	let missing: Vec<_> = TABLES
+fn every_classified_table_has_one_lock_resource() {
+	let ranked: BTreeSet<_> = LockResource::ALL
 		.iter()
-		.filter(|table| table.purged() || table.audit_history() || node::erased(table.name))
-		.map(|table| table.name)
-		.chain(
-			crate::database::classification::UNLINKED
-				.iter()
-				.map(|(table, _)| *table),
-		)
-		.filter(|table| LockResource::from_table(table).is_none())
+		.map(|resource| resource.name())
+		.filter(|name| !name.starts_with('@'))
 		.collect();
-	assert!(missing.is_empty(), "add a LockResource for {missing:?}");
+	let classified: BTreeSet<_> = TABLES
+		.iter()
+		.map(|table| table.name)
+		// Only the migration command writes its own ledger.
+		.filter(|name| *name != "reinhardt_migrations")
+		.collect();
+	assert_eq!(ranked, classified);
+}
+
+/// Inserting a child locks its parent, so work that takes the rows in rank order
+/// must reach the parent first. Tables that refer to each other cannot both come
+/// first, and each exception here names the one that work locks first.
+#[rstest]
+#[tokio::test]
+async fn a_parent_is_ranked_before_its_children(#[future] database: DatabaseFixture) {
+	const LOCKED_BEFORE_ITS_PARENT: [(&str, &str); 6] = [
+		("duties", "task_runs"),
+		("duty_events", "task_runs"),
+		("external_operations", "tool_consents"),
+		("tasks", "completion_candidates"),
+		("tasks", "task_goal_revisions"),
+		("workspaces", "workspace_members"),
+	];
+	let db = database.await;
+	let references: Vec<(String, String)> = native::query_as(
+		"SELECT DISTINCT conrelid::regclass::text AS child, confrelid::regclass::text AS parent \
+		 FROM pg_constraint \
+		 WHERE contype = 'f' AND connamespace = 'public'::regnamespace AND conrelid <> confrelid",
+	)
+	.columns(&["child", "parent"])
+	.fetch_all(&mut *db.begin_fixture().await)
+	.await
+	.unwrap();
+	assert!(references.len() > 50, "{references:?}");
+
+	let rank = |table: &str| LockResource::from_table(table).unwrap().rank();
+	let mut reversed: Vec<_> = references
+		.iter()
+		.filter(|(child, parent)| rank(child) <= rank(parent))
+		.map(|(child, parent)| (child.as_str(), parent.as_str()))
+		.collect();
+	reversed.sort_unstable();
+	assert_eq!(reversed, LOCKED_BEFORE_ITS_PARENT);
 }
 
 #[test]
 fn reviewed_wait_paths_increase_strictly() {
 	use LockResource::*;
-	assert!(matches!(
-		LateGuard::EventKeys.targets(),
-		(
-			&[Tenants, NodeNames, Threads],
-			LockMode::KeyShare,
-			NonBlocking::Nowait
-		)
-	));
-	assert!(matches!(
-		LateGuard::AtomicGate.targets(),
-		(&[AtomicGate], LockMode::Share, NonBlocking::Nowait)
-	));
 	let paths: &[&[LockResource]] = &[
+		// Signing in, which creates a person and their Personal Workspace.
+		&[Identities, Workspaces, WorkspaceMembers],
+		// Accepting an invitation adds the member, then uses the invitation up.
 		&[
-			AuthorizationBundles,
-			AdvisoryNodeCreation,
-			Tenants,
-			Nodes,
-			NodeDeletions,
-			TenantDeletions,
+			Identities,
+			Workspaces,
+			WorkspaceMembers,
+			WorkspaceInvitations,
 		],
+		// Removing a member stops their Duties and their Tasks.
+		&[WorkspaceMembers, Duties, Tasks, TaskRuns],
+		// Replacing a secret, and the connection that uses it.
 		&[
-			CardHeads,
-			Threads,
+			CredentialStoreResources,
+			CredentialStoreVersions,
+			WorkspaceConnections,
+		],
+		// A due Duty or a delivered event starts a Task.
+		&[Duties, DutyEvents, Tasks, TaskGoalRevisions, TaskRuns],
+		// A person changes a Task's goal while its Runs work.
+		&[
+			WorkspaceMembers,
 			Tasks,
-			TaskExecutions,
-			Subnodes,
-			SettleRequests,
-			CardEffects,
-			CardInterventionRequests,
-			CardJudgeRequests,
+			TaskGoalRevisions,
+			TaskRuns,
+			TaskHelpRequests,
+			Messages,
+			RunNotices,
+			CompletionCandidates,
+			JudgmentAttempts,
 		],
-		&[Threads, AuthorizationThreads, Duties],
-		// A delayed event that is created, replaced, cancelled or fired.
+		// A Run claims work, renews the claim with progress and says so.
 		&[
-			Duties,
-			AdvisoryDutyDelayedEvent,
-			DutyDelayedEvents,
-			CoreQuotas,
+			Tasks,
+			TaskRuns,
+			WorkClaims,
+			WorkClaimRenewals,
+			Messages,
+			RunNotices,
+			Artifacts,
 		],
-		// DataChange subscription fence: Record writes take it shared before
-		// watching Duties and Collections; trigger mutations take it exclusively
-		// before locking their Duty and its triggers.
+		// A candidate is submitted, judged and becomes the Task's answer.
 		&[
-			AuthorizationBundles,
-			AdvisoryDataChangeSubscription,
-			Duties,
-			DutyTriggers,
+			Tasks,
+			TaskRuns,
+			Artifacts,
+			CompletionCandidates,
+			JudgmentAttempts,
 		],
+		// An effect outside is checked against its Run, claim and consent.
 		&[
-			AuthorizationBundles,
-			AdvisoryDataChangeSubscription,
-			Duties,
+			DutyAdvanceConsents,
+			TaskRuns,
+			WorkClaims,
+			InferenceAttempts,
+			ExternalOperations,
+			ToolConsents,
+		],
+		&[TaskRuns, InferenceAttempts, EgressGrants],
+		// A Run saves what outlives its Task.
+		&[Tasks, TaskRuns, Artifacts, Plugins, PluginData],
+		&[Tasks, TaskRuns, Artifacts, WorkspaceFiles, MemoryNotes],
+		&[
+			Tasks,
+			TaskRuns,
+			ScriptCalls,
 			Collections,
+			CollectionRules,
 			CollectionRecords,
-		],
-		// A Deployment Administrator's policy write, by host token or session.
-		&[
-			AdvisoryAuthorityChange,
-			AuthorizationBundles,
-			DashboardIdentities,
-			DashboardDeploymentAdministratorGrants,
-			DeploymentAdministratorTokens,
-		],
-		// An administrator's change to a Node, a deletion, an Invitation or a
-		// registration: the policy, its targets, then who asks, then the audit.
-		&[
-			AdvisoryAuthorityChange,
-			AuthorizationBundles,
-			AdvisoryNodeCreation,
-			Tenants,
-			NodeNames,
-			Nodes,
-			NodeRegistrations,
-			NodeDeletions,
-			TenantDeletions,
-			DashboardIdentities,
-			AuthorizationCredentials,
-			DashboardMappings,
-			DashboardSessions,
-			TenantInvitations,
-			AdvisoryAuthorizationDecision,
-		],
-		&[DemoReservations, AdvisoryPlanConnection, PlanConnections],
-		// A change of an OAuth Client or a Tenant Secret, also as the answer to a Setting Request.
-		&[
-			AuthorizationCredentials,
-			DashboardSessions,
-			TenantSecretClaims,
-			TenantSecrets,
-			AdvisoryOauthClient,
-			OauthClients,
-			Threads,
-			HumanRequests,
-		],
-		&[PersonalTenants, AdvisoryInvitation, TenantInvitations],
-		// An admission of a Run, and a worker that opens its Run.
-		&[
-			AuthorizationBundles,
-			AdvisoryDistribution,
-			CardHeads,
-			Threads,
-			AuthorizationThreads,
-			Tasks,
-			TaskExecutions,
-			AdvisoryApprovalPreference,
-			Events,
-		],
-		&[Tenants, DashboardIdentities],
-		&[DashboardDeploymentAdministratorGrants, DashboardSessions],
-		&[TaskExecutions, CoreOperations, AdvisoryPlacementAdmission],
-		&[
-			Threads,
-			MemoryBanks,
-			MemoryRunBindings,
-			MemoryParticipants,
-			SemanticIndexes,
-			AdvisoryAttachmentImage,
-			SemanticEntries,
-			MemoryJournalProofs,
-			MemoryRemoteReadGates,
-			MemoryEngineJobs,
-		],
-		&[
-			Tenants,
-			NodeNames,
-			Threads,
-			RunInboxHeads,
-			AdvisoryEventPublicationSequence,
+			CollectionRecordVersions,
+			CollectionUniqueValues,
 		],
 	];
 	for path in paths {
@@ -479,12 +451,9 @@ fn reviewed_wait_paths_increase_strictly() {
 	}
 }
 
+/// A lock taken out of order is a bug. Work that repeated it as if the database
+/// had been away would never end.
 #[test]
-fn worker_does_not_retry_an_ordering_bug_as_an_outage() {
-	use crate::apps::execution::repositories::worker::classify_failure;
-	use aidash_application::recovery::ExecutionFailure;
-	let error = Error::LockOrderViolation;
-	assert!(
-		matches!(classify_failure(&error),ExecutionFailure::Database(message) if message == error.to_string())
-	);
+fn an_ordering_bug_is_not_an_outage() {
+	assert!(!Error::LockOrderViolation.is_transient_database());
 }

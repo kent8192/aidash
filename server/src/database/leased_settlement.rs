@@ -20,7 +20,7 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Default short settlement retry policy (matching `work_queues/judge.rs`).
+/// Default short settlement retry policy.
 pub(crate) const DEFAULT_POLICY: SettlementPolicy = SettlementPolicy {
 	retry: super::retry::Bounded {
 		max_attempts: 4,
@@ -54,8 +54,8 @@ pub(crate) enum AttemptState {
 	ResponseObtainedReceiptPending,
 	/// Durable receipt committed. Replay the receipt; never re-dispatch.
 	ReceiptCommitted,
-	/// Durable handoff committed (e.g. `card_judge_requests`). The downstream
-	/// consumer owns delivery; never re-dispatch.
+	/// Durable handoff committed. The downstream consumer owns delivery; never
+	/// re-dispatch.
 	HandoffCommitted,
 	/// Business state and attempt are settled or obsolete. Only a genuinely
 	/// new business attempt may start.
@@ -211,7 +211,7 @@ pub(crate) enum ExpiryAction {
 	RetainAndReconcile,
 	/// Replay the committed receipt without calling the external provider.
 	ReplayReceipt,
-	/// Downstream consumer (e.g. Card Writer) owns delivery.
+	/// Downstream consumer owns delivery.
 	AwaitConsumer,
 	/// Previous business attempt settled; a new business attempt may start.
 	StartNewAttempt,
@@ -252,7 +252,7 @@ pub(crate) enum Escalation {
 	/// Provider supports outcome inquiry; reconcile against the same attempt.
 	ReconcileViaInquiry,
 	/// Provider cannot confirm outcome; automatic re-dispatch is forbidden and
-	/// the attempt must escalate to an explicit Intervention (ADR 0226 / 0227).
+	/// the attempt waits until someone settles it.
 	Intervention(RetentionReason),
 }
 
@@ -335,7 +335,7 @@ impl RetentionReason {
 /// Generation-fenced identity of one leased attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AttemptFence {
-	tenant: String,
+	workspace: Uuid,
 	subject_id: Uuid,
 	attempt_key: String,
 	generation: u64,
@@ -343,21 +343,21 @@ pub(crate) struct AttemptFence {
 
 impl AttemptFence {
 	pub(crate) fn new(
-		tenant: impl Into<String>,
+		workspace: Uuid,
 		subject_id: Uuid,
 		attempt_key: impl Into<String>,
 		generation: u64,
 	) -> Self {
 		Self {
-			tenant: tenant.into(),
+			workspace,
 			subject_id,
 			attempt_key: attempt_key.into(),
 			generation,
 		}
 	}
 
-	pub(crate) fn tenant(&self) -> &str {
-		&self.tenant
+	pub(crate) fn workspace(&self) -> Uuid {
+		self.workspace
 	}
 
 	pub(crate) fn subject_id(&self) -> Uuid {
@@ -689,7 +689,7 @@ impl SettlementDeadline {
 		let Some(timeout) = self.remaining_lock_timeout() else {
 			return Err(Error::SweepBusy(stage));
 		};
-		super::authority_change::limit_locks(tx, timeout).await?;
+		super::limits::limit_locks(tx, timeout).await?;
 		Ok(timeout)
 	}
 
@@ -705,14 +705,14 @@ impl SettlementDeadline {
 		if self.remaining_lock_timeout().is_none() {
 			return Err(Error::SweepBusy(stage));
 		}
-		let previous = super::authority_change::current_setting(&mut *tx, "lock_timeout").await?;
+		let previous = super::limits::current_setting(&mut *tx, "lock_timeout").await?;
 		let applied = self.apply_remaining_lock_timeout(stage, &mut *tx).await?;
 		Ok(LockTimeoutGuard { previous, applied })
 	}
 }
 
 /// Starts the time of a settlement attempt that first needs work the short
-/// budget cannot cover, such as an authority check that asks another Node.
+/// budget cannot cover, such as reading a file from object storage.
 /// From [`Self::start`] on, the attempt runs under the deadline, up to and
 /// including the COMMIT of a transaction that the preparation opened.
 #[derive(Clone, Debug)]
@@ -778,7 +778,7 @@ pub(super) async fn within<T>(deadline: SettlementDeadline, work: impl Future<Ou
 /// Give a transaction that outlives its settlement attempt the lock waits of an
 /// ordinary transaction again. Call it before returning the open transaction.
 pub(crate) async fn detach(tx: &mut dyn TransactionExecutor) -> Result<()> {
-	super::authority_change::set_local(tx, "lock_timeout", super::scope::lock_timeout()).await
+	super::limits::set_local(tx, "lock_timeout", super::scope::lock_timeout()).await
 }
 
 /// Restores the enclosing transaction's `lock_timeout` after a successful lock
@@ -806,7 +806,7 @@ impl LockTimeoutGuard {
 	}
 
 	pub(crate) async fn restore(self, tx: &mut dyn TransactionExecutor) -> Result<()> {
-		super::authority_change::set_local(tx, "lock_timeout", self.previous).await
+		super::limits::set_local(tx, "lock_timeout", self.previous).await
 	}
 }
 
@@ -820,8 +820,8 @@ pub(crate) enum CommitOutcome {
 	/// Commit reply was lost (`08007`). Outcome is unknown; never retry blindly
 	/// or release/re-dispatch external work before reconciling durable receipts.
 	UnknownLostReply,
-	/// Rollback could not be confirmed (`event_rollback_unconfirmed`,
-	/// `transaction_rollback_unconfirmed`). Locks may still be held.
+	/// Rollback could not be confirmed (`transaction_rollback_unconfirmed`).
+	/// Locks may still be held.
 	RollbackUnconfirmed,
 	/// Non-transient failure unrelated to lost commit replies.
 	Failed,
@@ -830,9 +830,7 @@ pub(crate) enum CommitOutcome {
 pub(crate) fn classify_commit_outcome(error: &Error) -> CommitOutcome {
 	if error.has_database_code("08007") {
 		CommitOutcome::UnknownLostReply
-	} else if error.has_database_code("event_rollback_unconfirmed")
-		|| error.has_database_code(super::limits::UNCONFIRMED_ROLLBACK_CODE)
-	{
+	} else if error.has_database_code(super::limits::UNCONFIRMED_ROLLBACK_CODE) {
 		CommitOutcome::RollbackUnconfirmed
 	} else if super::retry::is_transient(error) {
 		CommitOutcome::ConfirmedRollback
@@ -1071,10 +1069,10 @@ pub(crate) use settle;
 
 /// Run a short settlement retry pass ([`Settling`]).
 ///
-/// A lost commit reply (`08007`) and an unconfirmed rollback of the event
-/// publication stop immediately as [`SettlementError::AmbiguousCommit`]. A
-/// transaction that lost its connection before COMMIT was sent
-/// (`transaction_rollback_unconfirmed`) may be tried again within the budget.
+/// A lost commit reply (`08007`) stops immediately as
+/// [`SettlementError::AmbiguousCommit`]. A transaction that lost its connection
+/// before COMMIT was sent (`transaction_rollback_unconfirmed`) may be tried again
+/// within the budget, unless what ended it was not temporary.
 pub(crate) async fn retry_settlement<T, Attempt, Fut>(
 	stage: &'static str,
 	policy: SettlementPolicy,
@@ -1154,7 +1152,7 @@ impl SettlingPrepared {
 }
 
 /// [`settle!`] for attempts that first need work the short budget cannot cover,
-/// such as an authority check that asks another Node. Each attempt prepares
+/// such as reading a file from object storage. Each attempt prepares
 /// anew and then starts its [`SettlementClock`].
 macro_rules! settle_prepared {
 	($stage:expr, $policy:expr, |$clock:pat_param| $attempt:expr $(,)?) => {{
@@ -1288,7 +1286,7 @@ pub(crate) enum ReconciliationOutcome {
 		revoked: bool,
 	},
 	/// Automatic re-dispatch is forbidden for an outcome-unknown attempt whose
-	/// provider cannot answer inquiries; escalate to an explicit Intervention.
+	/// provider cannot answer inquiries; it waits until someone settles it.
 	EscalatedIntervention {
 		fence: AttemptFence,
 		reason: RetentionReason,

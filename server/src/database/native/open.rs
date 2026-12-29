@@ -1,6 +1,8 @@
 //! A transaction that keeps its task's token until it ends (ADR 0234).
-use super::{Pool, Result, Transaction, is_unconfirmed_disposal, with_disposal_fence};
-use aidash_application::{OutsideTx, tenancy::TenancyScope};
+use super::{
+	DatabaseScope, Pool, Result, Transaction, is_unconfirmed_disposal, with_disposal_fence,
+};
+use aidash_application::OutsideTx;
 use std::{
 	future::Future,
 	ops::{Deref, DerefMut},
@@ -22,12 +24,6 @@ impl Opening {
 	pub(super) fn lent() -> Self {
 		Self(())
 	}
-
-	/// Leave without a token, for [`fixture`](crate::database::fixture) alone.
-	#[cfg(debug_assertions)]
-	pub(in crate::database) fn fixture() -> Self {
-		Self(())
-	}
 }
 
 /// Work in an open transaction, with the loan of the token that opened it.
@@ -43,7 +39,7 @@ impl Opening {
 /// # async fn nested(
 /// #     pool: &aidash_server::database::native::Pool,
 /// #     outside: &mut aidash_application::OutsideTx,
-/// #     scope: &aidash_application::tenancy::TenancyScope,
+/// #     scope: &aidash_server::database::scope::DatabaseScope,
 /// # ) -> aidash_server::Result<()> {
 /// let first = pool.begin_with(outside, scope).await?;
 /// let second = pool.begin_with(outside, scope).await?;
@@ -167,7 +163,7 @@ impl Pool {
 	pub fn begin_with<'a, 'o: 'a>(
 		&'a self,
 		outside: &'o mut OutsideTx,
-		scope: &'a TenancyScope,
+		scope: &'a DatabaseScope,
 	) -> impl Future<Output = Result<Open<'o, Transaction>>> + use<'a, 'o> {
 		let site = Location::caller();
 		Open::with(outside, async move |_opening| {
@@ -180,7 +176,7 @@ impl Pool {
 	pub fn begin_serializable_with<'a, 'o: 'a>(
 		&'a self,
 		outside: &'o mut OutsideTx,
-		scope: &'a TenancyScope,
+		scope: &'a DatabaseScope,
 	) -> impl Future<Output = Result<Open<'o, Transaction>>> + use<'a, 'o> {
 		let site = Location::caller();
 		Open::with(outside, async move |_opening| {

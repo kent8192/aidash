@@ -52,7 +52,7 @@ impl Budget {
 		let control = (total / 8).max(2);
 		// 15%, rounded up, serves background recovery.
 		let recovery = (total * 15).div_ceil(100);
-		// The rest serves Tenant data, including requests, uploads and worker
+		// The rest serves Workspace data, including requests, uploads and worker
 		// steps, which are admitted against it (ADR 0153).
 		let work = total - control - recovery - OBSERVER;
 		Ok(Self {

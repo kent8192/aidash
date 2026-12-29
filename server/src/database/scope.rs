@@ -1,147 +1,182 @@
-//! Opening a transaction in its tenancy scope (#263).
+//! Opening a transaction in its scope (ADR 0281).
 //!
 //! Right after `BEGIN`, one statement writes the scope into transaction-local
-//! settings that the row-level policy functions (#264) and the activity
-//! observer share:
+//! settings that the row-level policy functions and the activity observer
+//! share:
 //!
-//! - `aidash.scope` is always set: `tenant`, `deployment` or `none`.
-//! - `aidash.tenant` holds the Tenant name in a Tenant scope and is empty
-//!   otherwise.
-//! - `application_name` is `deployment:<label>` in a Deployment Scope.
-//! - A Deployment Scope whose reason only reads also sets
-//!   `transaction_read_only`. Switching a transaction to read-only is allowed
-//!   after its first statement, so this costs no extra round trip.
+//! - `aidash.scope_mode` is `workspace` or `system`. A global transaction leaves
+//!   it empty, which the policy functions refuse like a missing scope.
+//! - `aidash.workspace_id` holds the Workspace's id in a Workspace scope and is
+//!   empty otherwise.
+//! - `application_name` names the work after the connection's own name. A scan is
+//!   named `system:<label>`.
+//! - A scan also sets `transaction_read_only`. Switching a transaction to
+//!   read-only is allowed after its first statement, so this costs no extra
+//!   round trip.
 //!
-//! Application transactions set `aidash.scope` and `aidash.tenant` here. The
-//! owner-only atomic data migrations registry/0050 and execution/0082 set a
-//! Deployment Scope as their first statement; a test limits that exception.
+//! A pooled session has no scope of its own. [`clear`] empties both settings when
+//! a connection opens and whenever it is borrowed again, and the pool resets
+//! every setting when it comes back.
+//!
+//! Only this module writes the two settings, apart from the lookup functions of
+//! the migration `workspaces/0003_workspace_lookups`; a test keeps it so.
 //! `server/migrations/README.md` documents the contract.
 use crate::Result;
-use aidash_application::tenancy::TenancyScope;
+use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
+	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
+use std::fmt;
 use uuid::Uuid;
 
 /// The setting that names the kind of scope.
-pub const SCOPE_SETTING: &str = "aidash.scope";
-/// The setting that names the Tenant of a Tenant scope.
-pub const TENANT_SETTING: &str = "aidash.tenant";
+pub const MODE_SETTING: &str = "aidash.scope_mode";
+/// The setting that names the Workspace of a Workspace scope.
+pub const WORKSPACE_SETTING: &str = "aidash.workspace_id";
 
-/// The value of `aidash.scope` for a scope.
-pub fn scope_value(scope: &TenancyScope) -> &'static str {
-	match scope {
-		TenancyScope::Tenant(_) => "tenant",
-		TenancyScope::Deployment(_) => "deployment",
-		TenancyScope::NoTenant => "none",
+/// Which rows a transaction may reach. It is fixed when the transaction opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DatabaseScope {
+	/// The rows of one Workspace. Every request, Agent tool and Script, and all
+	/// background work that writes, runs in the scope of the Workspace it is for.
+	/// Creating a Workspace runs in the scope of its new id.
+	Workspace(Uuid),
+	/// One declared read across every Workspace.
+	System(SystemScan),
+	/// The global tables alone: identities, sign-in exchanges and the secret
+	/// store's key check. A statement that reaches a Workspace-owned table is
+	/// refused with [`SCOPE_MISSING`](super::policy::SCOPE_MISSING).
+	Global,
+	/// Test fixtures, which seed and inspect the rows of every Workspace. Only
+	/// debug builds have it.
+	#[cfg(debug_assertions)]
+	Fixture,
+}
+
+/// The scope of test fixtures.
+#[cfg(debug_assertions)]
+pub const TEST_FIXTURE: DatabaseScope = DatabaseScope::Fixture;
+
+impl DatabaseScope {
+	/// The scope of one Workspace.
+	pub fn of(workspace: impl Into<Uuid>) -> Self {
+		Self::Workspace(workspace.into())
+	}
+
+	/// The Workspace of a Workspace scope.
+	pub const fn workspace(&self) -> Option<Uuid> {
+		match self {
+			Self::Workspace(workspace) => Some(*workspace),
+			_ => None,
+		}
+	}
+
+	/// Whether PostgreSQL refuses every write of the transaction.
+	pub const fn read_only(&self) -> bool {
+		matches!(self, Self::System(_))
+	}
+
+	/// The value of `aidash.scope_mode`.
+	const fn mode(&self) -> &'static str {
+		match self {
+			Self::Workspace(_) => "workspace",
+			Self::System(_) => "system",
+			Self::Global => "",
+			#[cfg(debug_assertions)]
+			Self::Fixture => "system",
+		}
 	}
 }
 
-pub(crate) fn set_config(name: &str, value: String) -> SimpleExpr {
+/// The reads that have to look across Workspaces, because the scheduler doesn't
+/// know yet which Workspace has work. Each returns ids. The work itself then runs
+/// in the scope of the Workspace a row belongs to, so a scan never writes.
+///
+/// The list is closed on purpose: no request, Agent tool or Script takes one, and
+/// a new entry is a decision to read every Workspace's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SystemScan {
+	/// The demand that the Worker autoscaler asks for (ADR 0284).
+	WorkerDemand,
+	/// Runs and help requests that wait for a Worker.
+	ReadyRuns,
+	/// Runs and Script calls whose Worker stopped renewing its lease.
+	ExpiredLeases,
+	/// Duties whose time has come, and Duty events that no Task has taken yet.
+	DueDuties,
+	/// Ended Tasks whose requester hasn't been told the outcome.
+	UndeliveredOutcomes,
+	/// Model calls that reserved money and never reported what they cost.
+	UnsettledInference,
+	/// Uploads that nobody finished.
+	AbandonedUploads,
+	/// Deleted Collections and records whose retention has passed.
+	DuePurges,
+}
+
+impl SystemScan {
+	/// The name of the scan in `application_name`.
+	pub const fn label(self) -> &'static str {
+		match self {
+			Self::WorkerDemand => "worker-demand",
+			Self::ReadyRuns => "ready-runs",
+			Self::ExpiredLeases => "expired-leases",
+			Self::DueDuties => "due-duties",
+			Self::UndeliveredOutcomes => "undelivered-outcomes",
+			Self::UnsettledInference => "unsettled-inference",
+			Self::AbandonedUploads => "abandoned-uploads",
+			Self::DuePurges => "due-purges",
+		}
+	}
+}
+
+impl fmt::Display for SystemScan {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(self.label())
+	}
+}
+
+fn configure(name: &str, value: String, local: bool) -> SimpleExpr {
 	SimpleExpr::FunctionCall(
 		"set_config".into_iden(),
 		vec![
 			Expr::value(name.to_owned()).into(),
 			Expr::value(value).into(),
-			Expr::value(true).into(),
+			Expr::value(local).into(),
 		],
 	)
 }
 
-/// The Tenant of the transaction's scope, as the value of an `INSERT`'s
-/// `tenant` column. The row-level policy refuses any other value. A Deployment
-/// Scope has no Tenant, so the expression is NULL there and the column's
-/// `NOT NULL` refuses the row: a writer in that scope names its Tenant, or
-/// takes it from a parent row with [`tenant_of`].
-pub(crate) fn tenant() -> Expr {
-	Expr::cust("(SELECT public.aidash_scope_tenant())")
+/// Set a run-time setting for the rest of the transaction.
+pub(crate) fn set_config(name: &str, value: String) -> SimpleExpr {
+	configure(name, value, true)
 }
 
-/// The Tenant of the row of `table` whose `column` is `key`: a child row takes
-/// its parent's.
-pub(crate) fn tenant_of(table: &str, column: &str, key: Uuid) -> SimpleExpr {
-	SimpleExpr::CustomWithExpr(
-		format!("(SELECT tenant FROM {table} WHERE {column} = ?)"),
-		vec![Expr::value(key).into()],
-	)
+/// The Workspace of the transaction's scope, as the value of an `INSERT`'s
+/// `workspace_id` column. The row-level policy refuses any other value.
+pub(crate) fn workspace() -> Expr {
+	Expr::cust("(SELECT public.aidash_scope_workspace())")
 }
 
-/// The Node of a Thread, as the value of an `INSERT`'s `node` column: a
-/// Task, Run, event or generation request belongs to its Thread's Node.
-pub(crate) fn thread_node(thread: Uuid) -> SimpleExpr {
-	SimpleExpr::CustomWithExpr(
-		"(SELECT node FROM threads WHERE id = ?)".to_owned(),
-		vec![Expr::value(thread).into()],
-	)
+/// Leave the session without a scope, whatever its login's defaults say or its
+/// last borrower did. Until a transaction [enters](enter) a scope, every
+/// statement on a Workspace-owned table is refused.
+pub(super) async fn clear(connection: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+	let sql = Query::select()
+		.expr(configure(MODE_SETTING, String::new(), false))
+		.expr(configure(WORKSPACE_SETTING, String::new(), false))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&sql).execute(connection).await?;
+	Ok(())
 }
 
-/// The address of `node` in `deployment`, as the value of a `home_node` column
-/// for work that runs where its Task is.
-pub(crate) fn node_address(deployment: &str, node: SimpleExpr) -> SimpleExpr {
-	SimpleExpr::CustomWithExpr(
-		"(? || '/' || ?)".to_owned(),
-		vec![Expr::value(deployment.to_owned()).into(), node],
-	)
-}
-
-/// A `home` (or `home_node`) column holding the address of any Node of
-/// `deployment`.
-pub(crate) fn in_deployment(column: &str, deployment: &str) -> SimpleExpr {
-	SimpleExpr::CustomWithExpr(
-		format!("(starts_with({column}, ?))"),
-		vec![Expr::value(format!("{deployment}/")).into()],
-	)
-}
-
-/// A Run (or generation request) of table alias `table` whose Home is its own
-/// Node in `deployment`.
-pub(crate) fn local_home(table: &str, deployment: &str) -> SimpleExpr {
-	SimpleExpr::CustomWithExpr(
-		format!("({table}.home_node = ? || '/' || {table}.node)"),
-		vec![Expr::value(deployment.to_owned()).into()],
-	)
-}
-
-/// The Tenant of the row of `table` whose `column` is `key`, for a child row
-/// built in Rust.
-pub(crate) async fn parent_tenant(
-	tx: &mut dyn TransactionExecutor,
-	table: &str,
-	column: &str,
-	key: Uuid,
-) -> Result<String> {
-	let (sql, values) = Query::select()
-		.column(Alias::new("tenant"))
-		.from(Alias::new(table))
-		.and_where(Expr::col(Alias::new(column)).eq(Expr::value(key)))
-		.build(PostgresQueryBuilder);
-	let row = tx
-		.fetch_optional(&sql, convert_values(values))
-		.await?
-		.ok_or_else(|| crate::Error::NotFound(table.into()))?;
-	Ok(row
-		.get::<String>("tenant")
-		.map_err(reinhardt::core::exception::Error::from)?)
-}
-
-/// The Tenant of an event: its Thread's, or the transaction scope's when it
-/// concerns no Thread, such as a Marketplace installation.
-pub(crate) fn event_tenant(thread: Option<Uuid>) -> SimpleExpr {
-	match thread {
-		Some(thread) => tenant_of("threads", "id", thread),
-		None => tenant().into(),
-	}
-}
-
-/// A SQLx pool whose sessions hold the test-fixture Deployment Scope, for test
-/// fixtures that seed or inspect rows of every Tenant with plain SQL. A
-/// transaction opened with a scope still writes its own transaction-local
-/// settings, which take precedence until it ends, so server code on this pool
-/// behaves as on any other. Only debug builds have it, and clippy keeps it out
-/// of server code.
+/// A SQLx pool whose sessions hold the test fixtures' scope, for fixtures that
+/// seed or inspect rows of every Workspace with plain SQL. A transaction opened
+/// with a scope still writes its own transaction-local settings, which take
+/// precedence until it ends, so server code on this pool behaves as on any other.
+/// Only debug builds have it, and clippy keeps it out of server code.
 #[cfg(debug_assertions)]
 pub fn test_fixture_driver(
 	options: sqlx::postgres::PgConnectOptions,
@@ -149,19 +184,7 @@ pub fn test_fixture_driver(
 ) -> sqlx::PgPool {
 	sqlx::postgres::PgPoolOptions::new()
 		.max_connections(max_connections)
-		.after_connect(|connection, _| {
-			Box::pin(async move {
-				sqlx::query(
-					"SELECT set_config($1, 'deployment', false), set_config($2, '', false), \
-					 set_config('application_name', 'deployment:test-fixture', false)",
-				)
-				.bind(SCOPE_SETTING)
-				.bind(TENANT_SETTING)
-				.execute(connection)
-				.await?;
-				Ok(())
-			})
-		})
+		.after_connect(|connection, _| Box::pin(hold_fixture_scope(connection)))
 		.after_release(|connection, _| {
 			Box::pin(async move {
 				use sqlx::Executor as _;
@@ -182,14 +205,7 @@ pub fn test_fixture_driver(
 					}
 					connection.execute("RESET ROLE").await?;
 					connection.execute("RESET ALL").await?;
-					sqlx::query(
-						"SELECT set_config($1, 'deployment', false), set_config($2, '', false), \
-						 set_config('application_name', 'deployment:test-fixture', false)",
-					)
-					.bind(SCOPE_SETTING)
-					.bind(TENANT_SETTING)
-					.execute(&mut *connection)
-					.await?;
+					hold_fixture_scope(&mut *connection).await?;
 					Ok::<_, sqlx::Error>(true)
 				})
 				.await
@@ -208,19 +224,36 @@ pub fn test_fixture_driver(
 		.connect_lazy_with(options)
 }
 
-/// Starts a SQLx transaction that holds the test-fixture Deployment Scope, for
-/// fixtures that write Tenant-owned rows through a pool with no scope of its
-/// own. Only debug builds have it, and clippy keeps it out of server code.
 #[cfg(debug_assertions)]
-pub async fn begin_fixture_deployment(
+async fn hold_fixture_scope(connection: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+	let mode = DatabaseScope::Fixture.mode().to_owned();
+	let sql = Query::select()
+		.expr(configure(MODE_SETTING, mode, false))
+		.expr(configure(WORKSPACE_SETTING, String::new(), false))
+		.expr(configure(
+			"application_name",
+			"system:test-fixture".to_owned(),
+			false,
+		))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&sql).execute(connection).await?;
+	Ok(())
+}
+
+/// Starts a SQLx transaction that holds the test fixtures' scope, for fixtures
+/// that write Workspace-owned rows through a pool with no scope of its own. Only
+/// debug builds have it, and clippy keeps it out of server code.
+#[cfg(debug_assertions)]
+pub async fn begin_fixture(
 	pool: &sqlx::PgPool,
 ) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
 	let mut transaction = pool.begin().await?;
-	sqlx::query("SELECT set_config($1, 'deployment', true), set_config($2, '', true)")
-		.bind(SCOPE_SETTING)
-		.bind(TENANT_SETTING)
-		.execute(&mut *transaction)
-		.await?;
+	let mode = DatabaseScope::Fixture.mode().to_owned();
+	let sql = Query::select()
+		.expr(set_config(MODE_SETTING, mode))
+		.expr(set_config(WORKSPACE_SETTING, String::new()))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&sql).execute(&mut *transaction).await?;
 	Ok(transaction)
 }
 
@@ -235,29 +268,26 @@ pub(super) fn lock_timeout() -> String {
 /// Write `scope` into the transaction's settings. Call it once, before any
 /// other statement of the transaction.
 ///
-/// `application_name` labels the transaction in `pg_stat_activity` outside a
-/// Deployment Scope, after the connection's own name and a `|`. A Deployment
-/// Scope keeps `deployment:<reason>`, which the tenancy policy functions
-/// compare against.
+/// `application_name` labels the transaction in `pg_stat_activity`, after the
+/// connection's own name and a `|`. A scan is labelled with its own name.
 pub(crate) async fn enter(
 	tx: &mut dyn TransactionExecutor,
-	scope: &TenancyScope,
+	scope: &DatabaseScope,
 	application_name: Option<&str>,
 ) -> Result<()> {
-	let tenant = scope
-		.tenant_name()
-		.map(|name| name.as_str().to_owned())
+	let workspace = scope
+		.workspace()
+		.map(|workspace| workspace.to_string())
 		.unwrap_or_default();
 	let mut select = Query::select();
 	select
-		.expr(set_config(SCOPE_SETTING, scope_value(scope).into()))
-		.expr(set_config(TENANT_SETTING, tenant));
-	if let TenancyScope::Deployment(reason) = scope {
-		select.expr(set_config(
-			"application_name",
-			format!("deployment:{}", reason.label()),
-		));
-	} else if let Some(name) = application_name {
+		.expr(set_config(MODE_SETTING, scope.mode().to_owned()))
+		.expr(set_config(WORKSPACE_SETTING, workspace));
+	let name = match scope {
+		DatabaseScope::System(scan) => Some(format!("system:{scan}")),
+		_ => application_name.map(str::to_owned),
+	};
+	if let Some(name) = name {
 		// The connection's own name (a worker's `worker`, a test's schema)
 		// stays in front, so whatever tells backends apart by it still can.
 		select.expr(SimpleExpr::FunctionCall(
@@ -266,7 +296,7 @@ pub(crate) async fn enter(
 				Expr::value("application_name".to_owned()).into(),
 				Expr::cust_with_values(
 					"left(concat_ws('|', nullif(split_part(current_setting('application_name'), '|', 1), ''), ?), 63)",
-					[name.to_owned()],
+					[name],
 				)
 				.into(),
 				Expr::value(true).into(),
@@ -294,6 +324,70 @@ pub(crate) async fn enter(
 	let (sql, values) = select.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
 	Ok(())
+}
+
+/// A Workspace that a person belongs to, with their membership. The columns are
+/// the rows' own values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityWorkspace {
+	pub id: Uuid,
+	pub slug: String,
+	pub label: String,
+	/// `personal` or `shared`.
+	pub kind: String,
+	pub owner_identity_id: Uuid,
+	pub dreaming_enabled: bool,
+	pub monthly_budget_nanocredits: Option<i64>,
+	pub created_at: DateTime<Utc>,
+	pub updated_at: DateTime<Utc>,
+	/// `owner` or `member`.
+	pub role: String,
+	pub joined_at: DateTime<Utc>,
+}
+crate::native_record!(IdentityWorkspace {
+	id,
+	slug,
+	label,
+	kind,
+	owner_identity_id,
+	dreaming_enabled,
+	monthly_budget_nanocredits,
+	created_at,
+	updated_at,
+	role,
+	joined_at,
+});
+
+/// Every Workspace `person` belongs to, their Personal Workspace first. Signing in
+/// and choosing a Workspace ask this before there is a Workspace scope, so it
+/// works in any scope and leaves the caller's as it was. Pass only the identity of
+/// an authenticated session.
+pub async fn identity_workspaces(
+	tx: &mut dyn TransactionExecutor,
+	person: Uuid,
+) -> Result<Vec<IdentityWorkspace>> {
+	super::native::query_as(
+		"SELECT id, slug, label, kind, owner_identity_id, dreaming_enabled, \
+		 monthly_budget_nanocredits, created_at, updated_at, role, joined_at \
+		 FROM public.aidash_identity_workspaces($1)",
+	)
+	.bind(person)
+	.fetch_all(tx)
+	.await
+}
+
+/// The Workspace of the invitation whose token has the SHA-256 digest
+/// `token_hash`. The person who opens an invitation has no Workspace scope yet.
+/// The answer says only where to look: read and check the invitation itself in
+/// that Workspace's scope.
+pub async fn invitation_workspace(
+	tx: &mut dyn TransactionExecutor,
+	token_hash: &[u8],
+) -> Result<Option<Uuid>> {
+	super::native::query_scalar("SELECT public.aidash_invitation_workspace($1) AS workspace_id")
+		.bind(token_hash)
+		.scalar_one(tx)
+		.await
 }
 
 #[cfg(test)]

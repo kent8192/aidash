@@ -7,8 +7,8 @@
 //! transaction passes through it, whichever API issued the statement.
 //! A dropped statement future or unfinished stream leaves the outcome of
 //! the statement unknown. Only a rollback may follow.
-use crate::apps::execution::models::event_records::publication::{Mode, Publication, SETTING};
 use crate::database::lock_order::{self, History, Tracker};
+use crate::database::scope::DatabaseScope;
 use futures_util::StreamExt;
 use reinhardt::core::exception::{DatabaseErrorKind, Error as FrameworkError};
 use reinhardt::db::backends::error::{DatabaseError, PgvectorOperationKind, Result};
@@ -18,6 +18,9 @@ use std::sync::{
 	Arc,
 	atomic::{AtomicBool, Ordering},
 };
+
+/// SQLSTATE `transaction_resolution_unknown`: the COMMIT may have taken effect.
+pub(in crate::database) const COMMIT_UNKNOWN_CODE: &str = "08007";
 
 /// A pending change made outside the executor can follow the lifetime of
 /// its database savepoint, even through erased executor calls. Changes at
@@ -37,18 +40,6 @@ struct Checkpoint {
 	name: String,
 	first_mark: usize,
 	order: History,
-}
-
-#[derive(Default)]
-pub(super) struct Locks {
-	pub(super) distribution: super::distribution::Hold,
-}
-
-impl Drop for Locks {
-	fn drop(&mut self) {
-		// Inherited holds must stop authorizing peers even on cancellation.
-		self.distribution.release();
-	}
 }
 
 /// Records transaction lifetime once, emitting `"dropped"` on implicit rollback
@@ -87,10 +78,8 @@ pub(in crate::database) struct Remembering {
 	// before dropping the connection spawns SQLx's `after_release` hook.
 	disposal: Option<crate::database::disposal::PendingDisposal>,
 	inner: Box<dyn TransactionExecutor>,
-	publication_started: Option<std::time::Instant>,
 	status: Status,
 	pub(super) order: Tracker,
-	pub(super) locks: Locks,
 	pub(super) epoch: u64,
 	checkpoints: Vec<Checkpoint>,
 	marks: Vec<Arc<AtomicBool>>,
@@ -106,7 +95,7 @@ struct Status {
 	application_name: String,
 	/// Where to sample the holder of a refused row: the pool and the scope
 	/// the transaction was opened in.
-	sampler: Option<(super::Pool, aidash_application::tenancy::TenancyScope)>,
+	sampler: Option<(super::Pool, DatabaseScope)>,
 	in_flight: bool,
 	aborted_by: Option<DatabaseError>,
 }
@@ -203,6 +192,32 @@ fn framework(error: crate::Error) -> FrameworkError {
 	}
 }
 
+/// The error of a COMMIT that did not succeed. A SQL rejection, for example by a
+/// deferred constraint, is returned as it is: nothing was committed. Any other
+/// failure, such as a lost reply, leaves the outcome unknown. The changes may be
+/// durable, so the caller must reconcile the operation instead of repeating it.
+fn unanswered_commit(cause: FrameworkError) -> FrameworkError {
+	let rejected = cause
+		.database_error()
+		.and_then(|error| error.code())
+		.is_some_and(|code| {
+			code.len() == 5
+				&& !code.starts_with("08")
+				&& !code.starts_with("57P0")
+				&& code != "40003"
+		});
+	if rejected {
+		return cause;
+	}
+	DatabaseError::new(
+		DatabaseErrorKind::Transaction,
+		"commit unconfirmed; reconcile the original operation",
+	)
+	.with_code(COMMIT_UNKNOWN_CODE)
+	.with_source(cause)
+	.into()
+}
+
 impl Remembering {
 	#[cfg(test)]
 	pub(in crate::database) fn new(inner: Box<dyn TransactionExecutor>) -> Self {
@@ -216,10 +231,8 @@ impl Remembering {
 		Self {
 			disposal,
 			inner,
-			publication_started: None,
 			status: Default::default(),
 			order: Default::default(),
-			locks: Default::default(),
 			epoch: 0,
 			checkpoints: Vec::new(),
 			marks: Vec::new(),
@@ -233,105 +246,42 @@ impl Remembering {
 		&mut self,
 		application_name: String,
 		pool: super::Pool,
-		scope: aidash_application::tenancy::TenancyScope,
+		scope: DatabaseScope,
 	) {
 		self.status.application_name = application_name;
 		self.status.sampler = Some((pool, scope));
 	}
 
-	/// Bind the writer policy to this PostgreSQL transaction before lending
-	/// the executor. PostgreSQL restores the marker and buffered rows together
-	/// on ROLLBACK TO, including nested ORM and erased executor savepoints.
-	pub(in crate::database) async fn stage_events(
-		&mut self,
-		mode: Mode,
-		probe_options: &Arc<sqlx::postgres::PgConnectOptions>,
-		already_identified: bool,
-	) -> Result<()> {
-		use reinhardt::db::orm::execution::convert_values;
-		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
-		if !already_identified && crate::database::disposal::should_track() {
-			// Identify the physical backend instead of a session GUC because
-			// PostgreSQL reverts `set_config(..., false)` on ROLLBACK.
-			let mut select = Query::select();
-			select.expr(crate::database::scope::set_config(
-				SETTING,
-				mode.marker().into(),
-			));
-			crate::database::disposal::select_backend_identity(&mut select);
-			let (sql, values) = select.build(PostgresQueryBuilder);
-			let row = self.inner.fetch_one(&sql, convert_values(values)).await?;
-			let identity = crate::database::disposal::BackendIdentity::from_row(&row)?;
-			self.disposal = crate::database::disposal::take_slot_with_probe(
-				identity,
-				Some(Arc::clone(probe_options)),
-			);
-		} else {
-			let (sql, values) = Query::select()
-				.expr(crate::database::scope::set_config(
-					SETTING,
-					mode.marker().into(),
-				))
-				.build(PostgresQueryBuilder);
-			self.inner.execute(&sql, convert_values(values)).await?;
+	/// Send the COMMIT of a transaction that is ready for it.
+	async fn commit_prepared(mut self: Box<Self>) -> Result<()> {
+		let mut disposal = self.disposal.take();
+		if let Some(d) = disposal.as_mut() {
+			d.register_before_terminal();
 		}
-		self.publication_started = Some(std::time::Instant::now());
-		Ok(())
-	}
-
-	/// The only remaining owner action after successful preparation. Keep the
-	/// same borrowed connection through publication and the terminal reply.
-	async fn publish_and_commit(mut self: Box<Self>) -> Result<()> {
-		let mut publication = Publication::default();
-		let staged = match self.publication_started {
-			Some(started) => publication.flush(self.as_mut(), started).await,
-			// Connectionless savepoint probes have no PostgreSQL session.
-			None => Ok(()),
-		};
-		if let Err(cause) = staged.and_then(|()| crate::database::limits::time_to_commit()) {
-			let mut disposal = self.disposal.take();
-			if let Some(d) = disposal.as_mut() {
-				d.register_before_terminal();
-			}
-			let rollback = self.inner.rollback().await;
-			publication.aborted(&cause, rollback.is_ok());
-			if let Err(error) = rollback {
-				tracing::warn!(%error, "could not roll back event publication");
-				// Do not expose a confirmed-yield marker when cleanup itself
-				// failed. Keep the original cause for diagnostics.
-				return Err(DatabaseError::new(
-					DatabaseErrorKind::Transaction,
-					"event rollback unconfirmed",
-				)
-				.with_code("event_rollback_unconfirmed")
-				.with_source(cause)
-				.into());
+		if let Err(cause) = crate::database::limits::time_to_commit() {
+			// Nothing was sent, so a confirmed rollback leaves the work undone and
+			// its owner may try it again.
+			if let Err(error) = self.inner.rollback().await {
+				tracing::warn!(%error, "rolling back a transaction without time to commit failed");
+				return Err(crate::database::limits::unconfirmed_rollback_with(
+					cause, error,
+				));
 			}
 			if let Some(d) = disposal.as_mut() {
 				d.confirm();
 			}
 			return Err(cause);
 		}
-		let mut disposal = self.disposal.take();
-		if let Some(d) = disposal.as_mut() {
-			d.register_before_terminal();
+		let reply = self.inner.commit().await;
+		if reply
+			.as_ref()
+			.err()
+			.is_none_or(|error| !crate::database::native::is_unconfirmed_disposal_framework(error))
+			&& let Some(d) = disposal.as_mut()
+		{
+			d.confirm();
 		}
-		let result = self.inner.commit().await;
-		match &result {
-			Ok(()) => {
-				if let Some(d) = disposal.as_mut() {
-					d.confirm();
-				}
-			}
-			Err(error) => {
-				if !crate::database::native::is_unconfirmed_disposal_framework(error)
-					&& let Some(d) = disposal.as_mut()
-				{
-					d.confirm();
-				}
-			}
-		}
-		publication.committed(result)
+		reply.map_err(unanswered_commit)
 	}
 
 	pub(super) fn mark(&mut self) -> SavepointMark {
@@ -378,7 +328,7 @@ impl Remembering {
 				recorded: true,
 			},
 		);
-		let committed = self.publish_and_commit().await;
+		let committed = self.commit_prepared().await;
 		let outcome = if committed.is_ok() {
 			"commit"
 		} else {
@@ -395,25 +345,6 @@ impl Remembering {
 		}
 		self.status.interrupted()?;
 		Ok(())
-	}
-
-	// Independent evidence is a prerequisite of the parent's effect. A
-	// savepoint on the parent cannot undo or retry that separate commit.
-	pub(super) async fn require_audit(
-		&mut self,
-		audit: impl Future<Output = crate::Result<()>>,
-	) -> crate::Result<()> {
-		self.ensure_usable()?;
-		self.status.start()?;
-		let result = audit.await;
-		if result.is_ok() {
-			self.status.in_flight = false;
-		} else if let Err(crate::Error::Framework(error)) = &result
-			&& let Some(database) = error.database_error()
-		{
-			self.status.aborted_by = Some(database.clone());
-		}
-		result
 	}
 
 	async fn prepare(&self) -> crate::Result<()> {
@@ -772,7 +703,6 @@ impl TransactionExecutor for Remembering {
 	}
 	async fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
 		self.epoch += 1;
-		self.locks.distribution.release();
 		self.status.start()?;
 		let result = self.inner.rollback_to_savepoint(name).await;
 		self.status.observe(result)?;

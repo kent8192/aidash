@@ -1,9 +1,9 @@
 //! Typed projections executed exclusively by Reinhardt's native database executors.
 //! SQL is compiled by Reinhardt Query at the owning repository. Projection columns
 //! are explicit for tuples; database rows never acquire an invented field order.
+use super::scope::DatabaseScope;
 use crate::{Error, Result};
 use aidash_application::OutsideTx;
-use aidash_application::tenancy::TenancyScope;
 use async_trait::async_trait;
 use reinhardt::db::backends::{DatabaseConnection, QueryValue, TransactionExecutor};
 use reinhardt::db::orm::AtomicTransaction;
@@ -11,22 +11,6 @@ use reinhardt::db::orm::connection::{DatabaseConnectionLease, QueryRow};
 use serde::de::{DeserializeOwned, IntoDeserializer};
 use std::panic::Location;
 use std::{future::Future, marker::PhantomData, sync::Arc};
-
-/// PostgreSQL gives each writing savepoint its own xmin, including after
-/// RELEASE. An older visible row is already committed. For other rows use
-/// the signed XID age difference to recover the full xid8 across wraparound.
-/// Reinhardt Query has no typed expression for these MVCC system functions.
-pub(crate) fn committed_row(alias: Option<&'static str>) -> reinhardt::query::SimpleExpr {
-	let xmin = alias.map_or_else(|| "xmin".to_owned(), |table| format!("{table}.xmin"));
-	reinhardt::query::Expr::cust(format!(
-		"CASE WHEN pg_current_xact_id_if_assigned() IS NULL THEN TRUE
- WHEN age({xmin}) > age(pg_current_xact_id_if_assigned()::xid) THEN TRUE
- ELSE pg_xact_status((pg_current_xact_id_if_assigned()::text::bigint
- + age(pg_current_xact_id_if_assigned()::xid) - age({xmin}))::text::xid8)
- IS NOT DISTINCT FROM 'committed' END"
-	))
-	.into()
-}
 
 /// A pool's connection counts at one moment, for metrics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,13 +27,6 @@ pub struct Pool {
 	backend: Arc<super::limits::Bounded>,
 	driver: sqlx::PgPool,
 	fair: Option<Arc<super::fair_share::FairShare>>,
-	// One permit per connection, shared by every clone. Only a Cross-Cell plan
-	// takes them, so that it never waits for a connection it did not reserve.
-	cross_cell: Arc<tokio::sync::Semaphore>,
-	memory_recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
-	dashboard_policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
-	journal_cache: Arc<crate::cache::JournalCache>,
-	in_flight: Arc<super::authority_change::InFlightLocks>,
 	#[cfg(debug_assertions)]
 	fixture_driver: Arc<std::sync::OnceLock<sqlx::PgPool>>,
 }
@@ -62,36 +39,13 @@ impl Pool {
 	pub(super) fn new(driver: sqlx::PgPool, name: Option<&'static str>, fair: bool) -> Self {
 		let size = driver.options().get_max_connections() as usize;
 		let fair = fair.then(|| Arc::new(super::fair_share::FairShare::new(size)));
-		let in_flight = super::authority_change::InFlightLocks::new(driver.clone());
 		Self {
-			cross_cell: Arc::new(tokio::sync::Semaphore::new(size)),
-			backend: super::limits::pool_backend(
-				driver.clone(),
-				name,
-				fair.clone(),
-				crate::apps::execution::models::event_records::publication::Mode::Commit,
-			),
+			backend: super::limits::pool_backend(driver.clone(), name, fair.clone()),
 			driver,
 			fair,
-			memory_recovery: None,
-			dashboard_policy: None,
-			journal_cache: Arc::new(crate::cache::JournalCache::in_memory_default()),
-			in_flight,
 			#[cfg(debug_assertions)]
 			fixture_driver: Default::default(),
 		}
-	}
-	/// Simulate the D1 writer on an isolated test pool without changing other
-	/// pools, even clones using the same physical PostgreSQL sessions.
-	#[cfg(test)]
-	pub(crate) fn with_legacy_events(mut self) -> Self {
-		self.backend = super::limits::pool_backend(
-			self.driver.clone(),
-			None,
-			self.fair.clone(),
-			crate::apps::execution::models::event_records::publication::Mode::Legacy,
-		);
-		self
 	}
 	#[cfg(test)]
 	pub(super) fn with_deadline(mut self, deadline: std::time::Duration) -> Self {
@@ -99,7 +53,6 @@ impl Pool {
 			self.driver.clone(),
 			None,
 			self.fair.clone(),
-			crate::apps::execution::models::event_records::publication::Mode::Commit,
 			Some(deadline),
 		);
 		self
@@ -108,56 +61,11 @@ impl Pool {
 	pub(super) fn pause_next_begin(&self, pause: super::limits::TestBeginPause) {
 		self.backend.pause_next_begin(pause);
 	}
-	pub(crate) fn with_dashboard_policy(
-		mut self,
-		policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
-	) -> Self {
-		self.dashboard_policy = policy;
-		self
-	}
-	pub(crate) fn dashboard_policy(
-		&self,
-	) -> Option<aidash_application::ports::authorization::dashboard::AccountPolicy> {
-		self.dashboard_policy.clone()
-	}
-
-	pub(crate) fn with_journal_cache(mut self, cache: Arc<crate::cache::JournalCache>) -> Self {
-		self.journal_cache = cache;
-		self
-	}
-
-	pub(crate) fn journal_cache(&self) -> &Arc<crate::cache::JournalCache> {
-		&self.journal_cache
-	}
-
-	pub(crate) fn with_memory_recovery(
-		mut self,
-		recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
-	) -> Self {
-		self.memory_recovery = recovery;
-		self
-	}
-	pub(crate) fn memory_recovery(
-		&self,
-	) -> Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>> {
-		self.memory_recovery.clone()
-	}
-	pub(crate) async fn require_memory_serving(&self) -> Result<()> {
-		match &self.memory_recovery {
-			Some(recovery) => Ok(recovery.require_serving().await?),
-			None => Err(Error::SemanticUnavailable),
-		}
-	}
 	pub fn connection(&self) -> DatabaseConnection {
 		DatabaseConnection::new(self.backend.clone())
 	}
 	pub fn driver(&self) -> &sqlx::PgPool {
 		&self.driver
-	}
-	/// Session-level advisory locks for admitted external calls and Runner
-	/// writes that run without an open database transaction (ADR 0010, ADR 0234).
-	pub fn in_flight(&self) -> &Arc<super::authority_change::InFlightLocks> {
-		&self.in_flight
 	}
 	/// How many connections the pool holds, how many of them are idle, and the
 	/// most it may hold. It reaches no database.
@@ -168,26 +76,18 @@ impl Pool {
 			max: self.driver.options().get_max_connections(),
 		}
 	}
-	/// What a Cross-Cell plan reserves this pool's connections with. Two clones
-	/// of one pool return the same semaphore.
-	pub(in crate::database) fn cross_cell_permits(&self) -> &Arc<tokio::sync::Semaphore> {
-		&self.cross_cell
-	}
 	/// A transaction that a rival of the test holds. It counts for a task of its
 	/// own, so the test may go on to call what needs its task free of transactions.
 	#[cfg(debug_assertions)]
-	pub async fn begin_elsewhere(
-		&self,
-		scope: &aidash_application::tenancy::TenancyScope,
-	) -> Result<Transaction> {
-		let (pool, scope) = (self.clone(), scope.clone());
+	pub async fn begin_elsewhere(&self, scope: &DatabaseScope) -> Result<Transaction> {
+		let (pool, scope) = (self.clone(), *scope);
 		let site = Location::caller();
 		tokio::spawn(async move { pool.open_unlent(&scope, false, site).await })
 			.await
 			.expect("the rival's task")
 	}
 	/// A second SQLx pool on the same database for test fixtures that seed or
-	/// inspect rows of every Tenant directly. See
+	/// inspect rows of every Workspace directly. See
 	/// [`super::scope::test_fixture_driver`].
 	#[cfg(debug_assertions)]
 	#[allow(clippy::disallowed_methods)] // The fixture pool itself is test-only.
@@ -205,15 +105,15 @@ impl Pool {
 	#[inline(never)]
 	pub(crate) fn operation<F: Future, Make: FnOnce() -> F>(
 		&self,
-		scope: &TenancyScope,
+		scope: &DatabaseScope,
 		work: Make,
 	) -> impl Future<Output = F::Output> + use<F, Make> {
 		let fair = self.fair.clone();
-		let tenant = fair.as_ref().and_then(|_| scope.tenant_name().cloned());
+		let workspace = scope.workspace();
 		let work = Box::pin(work());
 		async move {
 			match fair {
-				Some(fair) => fair.operation(tenant, work).await,
+				Some(fair) => fair.operation(workspace, work).await,
 				None => work.await,
 			}
 		}
@@ -229,7 +129,7 @@ impl Pool {
 	pub(crate) fn open<'a>(
 		&'a self,
 		_opening: &'a Opening,
-		scope: &'a TenancyScope,
+		scope: &'a DatabaseScope,
 	) -> impl Future<Output = Result<Transaction>> + use<'a> {
 		self.open_unlent(scope, false, Location::caller())
 	}
@@ -240,7 +140,7 @@ impl Pool {
 	pub(crate) fn read_only_with<'a, T: 'a>(
 		&'a self,
 		outside: &'a mut OutsideTx,
-		scope: &'a TenancyScope,
+		scope: &'a DatabaseScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut ReadOnlyTx) -> Result<T> + 'a,
 	) -> impl Future<Output = Result<T>> + 'a {
 		let site = Location::caller();
@@ -268,7 +168,7 @@ impl Pool {
 	}
 	pub(super) async fn open_read_only_unlent(
 		&self,
-		scope: &TenancyScope,
+		scope: &DatabaseScope,
 		site: &'static Location<'static>,
 	) -> Result<ReadOnlyTx> {
 		super::held::before_open();
@@ -290,12 +190,12 @@ impl Pool {
 			}
 			return Err(error);
 		}
-		executor.name(name, self.clone(), scope.clone());
+		executor.name(name, self.clone(), *scope);
 		Ok(ReadOnlyTx { executor })
 	}
 	pub(super) async fn open_unlent(
 		&self,
-		scope: &TenancyScope,
+		scope: &DatabaseScope,
 		serializable: bool,
 		site: &'static Location<'static>,
 	) -> Result<Transaction> {
@@ -314,11 +214,7 @@ impl Pool {
 		let entered: Result<()> = async {
 			super::scope::enter(executor.as_mut(), scope, Some(&name)).await?;
 			if beside {
-				crate::database::authority_change::limit_locks(
-					executor.as_mut(),
-					ownership::BESIDE_LOCK_LIMIT,
-				)
-				.await?;
+				super::limits::limit_locks(executor.as_mut(), ownership::BESIDE_LOCK_LIMIT).await?;
 			}
 			Ok(())
 		}
@@ -330,19 +226,15 @@ impl Pool {
 			}
 			return Err(error);
 		}
-		executor.name(name, self.clone(), scope.clone());
-		Ok(Transaction::new(
-			executor,
-			self.clone(),
-			Some(scope.clone()),
-		))
+		executor.name(name, self.clone(), *scope);
+		Ok(Transaction::new(executor, self.clone(), Some(*scope)))
 	}
 	/// [`Self::scoped_with`] for callers whose future
 	/// must be `Send` across a higher-ranked callback borrowing outer state.
 	pub fn scoped_boxed<'o, T: Send + 'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		scope: &TenancyScope,
+		scope: &DatabaseScope,
 		work: impl for<'t> FnOnce(
 			&'t mut Transaction,
 			aidash_application::outside_tx::Within<'t, 'o>,
@@ -350,7 +242,7 @@ impl Pool {
 		+ Send
 		+ 'o,
 	) -> futures_util::future::BoxFuture<'o, Result<T>> {
-		let scope = scope.clone();
+		let scope = *scope;
 		let operation =
 			move |opening: Opening| -> futures_util::future::BoxFuture<'o, (Result<T>, bool)> {
 				Box::pin(async move {
@@ -394,7 +286,7 @@ impl Pool {
 	pub fn scoped_with<'a, T: 'a>(
 		&'a self,
 		outside: &'a mut OutsideTx,
-		scope: &'a TenancyScope,
+		scope: &'a DatabaseScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T> + 'a,
 	) -> impl Future<Output = Result<T>> + 'a {
 		let site = Location::caller();
@@ -409,7 +301,7 @@ impl Pool {
 	pub async fn atomic_with<T>(
 		&self,
 		outside: &mut OutsideTx,
-		scope: &TenancyScope,
+		scope: &DatabaseScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
 		with_disposal_fence(outside, "Pool::atomic_with", async |_opening| {
@@ -426,7 +318,7 @@ impl Pool {
 	pub async fn atomic_write_with<T>(
 		&self,
 		outside: &mut OutsideTx,
-		scope: &TenancyScope,
+		scope: &DatabaseScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
 		with_disposal_fence(outside, "Pool::atomic_write_with", async |_opening| {
@@ -444,7 +336,7 @@ impl Pool {
 	pub(crate) fn open_scoped<'a, T: 'a>(
 		&'a self,
 		_opening: &'a Opening,
-		scope: &'a TenancyScope,
+		scope: &'a DatabaseScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T> + 'a,
 	) -> impl Future<Output = Result<T>> + 'a {
 		let run = self.scoped_disposing(scope, Location::caller(), work);
@@ -454,7 +346,7 @@ impl Pool {
 	pub(crate) async fn open_atomic<T>(
 		&self,
 		_opening: &Opening,
-		scope: &TenancyScope,
+		scope: &DatabaseScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
 		self.run_atomic(scope, work).await
@@ -463,7 +355,7 @@ impl Pool {
 	/// connection was confirmed closed. `site` names the transaction.
 	pub(super) fn scoped_disposing<'a, T: 'a>(
 		&'a self,
-		scope: &'a TenancyScope,
+		scope: &'a DatabaseScope,
 		site: &'static Location<'static>,
 		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T> + 'a,
 	) -> impl Future<Output = (Result<T>, bool)> + 'a {
@@ -504,7 +396,7 @@ impl Pool {
 	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
 	pub(super) async fn run_atomic<T>(
 		&self,
-		scope: &TenancyScope,
+		scope: &DatabaseScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
 		let ended = self
@@ -530,7 +422,7 @@ impl Pool {
 	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
 	pub(super) async fn run_atomic_write<T>(
 		&self,
-		scope: &TenancyScope,
+		scope: &DatabaseScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
 		let ended = self
@@ -557,7 +449,7 @@ impl Pool {
 	pub fn in_scope_with<'a>(
 		&'a self,
 		outside: &'a mut OutsideTx,
-		scope: &'a TenancyScope,
+		scope: &'a DatabaseScope,
 	) -> InScope<'a> {
 		// A root with an unconfirmed disposal is refused when the statement
 		// runs, where there is a result to carry the refusal.
@@ -571,7 +463,6 @@ impl Pool {
 		}
 	}
 	pub async fn close(&self) {
-		self.in_flight.close().await;
 		self.driver.close().await;
 		#[cfg(debug_assertions)]
 		if let Some(fixture) = self.fixture_driver.get() {
@@ -589,11 +480,9 @@ impl Pool {
 /// Only the original owner may terminate a local transaction. Authority
 /// adapters temporarily move the same executor out and return it unchanged.
 pub struct Transaction {
-	pub(crate) origins: Option<Arc<crate::authorization::identity::OriginChecks>>,
-	pub(crate) checked_actor: Option<uuid::Uuid>,
 	executor: Option<Box<poison::Remembering>>,
 	pool: Pool,
-	scope: Option<Box<TenancyScope>>,
+	scope: Option<DatabaseScope>,
 	borrowed: Option<Arc<()>>,
 	outstanding: Option<Arc<()>>,
 }
@@ -611,13 +500,11 @@ impl std::ops::DerefMut for Transaction {
 }
 
 impl Transaction {
-	fn new(executor: Box<poison::Remembering>, pool: Pool, scope: Option<TenancyScope>) -> Self {
+	fn new(executor: Box<poison::Remembering>, pool: Pool, scope: Option<DatabaseScope>) -> Self {
 		Self {
-			origins: None,
-			checked_actor: None,
 			executor: Some(executor),
 			pool,
-			scope: scope.map(Box::new),
+			scope,
 			borrowed: None,
 			outstanding: None,
 		}
@@ -649,11 +536,9 @@ impl Transaction {
 		let executor = self.executor.take().expect("active transaction");
 		self.outstanding = Some(token.clone());
 		Self {
-			origins: self.origins.clone(),
-			checked_actor: self.checked_actor,
 			executor: Some(executor),
 			pool: self.pool.clone(),
-			scope: self.scope.clone(),
+			scope: self.scope,
 			borrowed: Some(token),
 			outstanding: None,
 		}
@@ -666,8 +551,8 @@ impl Transaction {
 		));
 		self.executor = lent.executor;
 	}
-	pub(crate) fn scope(&self) -> Option<&TenancyScope> {
-		self.scope.as_deref()
+	pub(crate) fn scope(&self) -> Option<&DatabaseScope> {
+		self.scope.as_ref()
 	}
 	pub(super) fn lock_tracker(&mut self) -> &mut super::lock_order::Tracker {
 		&mut self.active_mut().order
@@ -681,20 +566,10 @@ impl Transaction {
 	pub(crate) fn ensure_usable(&self) -> Result<()> {
 		self.active().ensure_usable()
 	}
-	pub(crate) async fn require_audit(
-		&mut self,
-		audit: impl Future<Output = Result<()>>,
-	) -> Result<()> {
-		self.active_mut().require_audit(audit).await
-	}
+	/// Changes with every rollback to a savepoint, which may release row locks. What
+	/// was read or locked under another epoch has to be read or locked again.
 	pub(crate) fn lock_epoch(&self) -> u64 {
 		self.active().epoch
-	}
-	pub(crate) fn distribution(&self) -> &distribution::Hold {
-		&self.active().locks.distribution
-	}
-	pub(crate) fn inherit_distribution(&mut self, parent: distribution::Hold) {
-		self.active_mut().locks.distribution.inherit(parent);
 	}
 	pub async fn savepoint(&mut self, name: &str) -> reinhardt::db::backends::error::Result<()> {
 		self.active_mut().savepoint(name).await
@@ -1022,10 +897,7 @@ pub(super) fn is_unconfirmed_disposal_framework(
 	framework: &reinhardt::core::exception::Error,
 ) -> bool {
 	framework.database_error().is_some_and(|db| {
-		if matches!(
-			db.code(),
-			Some("event_rollback_unconfirmed" | super::limits::UNCONFIRMED_ROLLBACK_CODE)
-		) {
+		if db.code() == Some(super::limits::UNCONFIRMED_ROLLBACK_CODE) {
 			return true;
 		}
 		if matches!(
@@ -1048,9 +920,7 @@ pub(super) fn is_unconfirmed_disposal_framework(
 }
 
 pub(crate) fn is_unconfirmed_disposal(error: &Error) -> bool {
-	if error.has_database_code("event_rollback_unconfirmed")
-		|| error.has_database_code(super::limits::UNCONFIRMED_ROLLBACK_CODE)
-	{
+	if error.has_database_code(super::limits::UNCONFIRMED_ROLLBACK_CODE) {
 		return true;
 	}
 	match error {
@@ -1059,15 +929,15 @@ pub(crate) fn is_unconfirmed_disposal(error: &Error) -> bool {
 	}
 }
 
-/// One statement in its own transaction opened in a tenancy scope.
+/// One statement in its own transaction opened in a scope.
 pub struct InScope<'a> {
 	pool: &'a Pool,
-	scope: &'a TenancyScope,
+	scope: &'a DatabaseScope,
 	outside: Option<&'a mut OutsideTx>,
 }
 #[cfg(debug_assertions)]
 impl<'a> InScope<'a> {
-	pub(super) fn without_token(pool: &'a Pool, scope: &'a TenancyScope) -> Self {
+	pub(super) fn without_token(pool: &'a Pool, scope: &'a DatabaseScope) -> Self {
 		Self {
 			pool,
 			scope,
@@ -1328,7 +1198,6 @@ impl TransactionExecutor for Transaction {
 	}
 }
 
-pub(crate) mod distribution;
 mod open;
 pub use open::Open;
 pub(crate) use open::{Opening, ended};
@@ -1347,7 +1216,7 @@ fn beside_admission_refused() -> Error {
 }
 
 pub(super) mod ownership;
-pub(crate) use ownership::{beside, borrowed, in_other_cell};
+pub(crate) use ownership::{beside, borrowed};
 pub(super) mod poison;
 pub(crate) use poison::SavepointMark;
 #[cfg(test)]

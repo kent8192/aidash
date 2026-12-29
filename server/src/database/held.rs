@@ -109,7 +109,8 @@ fn holds() -> bool {
 }
 
 /// Before opening a transaction: report a flow that already holds one,
-/// unless an explicit ownership protocol (audit, lease, another Cell) applies.
+/// unless an explicit ownership protocol (a lease, or work declared to run
+/// beside the transaction) applies.
 pub(crate) fn before_open() {
 	if matches!(super::native::ownership::independent(), Ok(false)) && holds() {
 		report("second_transaction");

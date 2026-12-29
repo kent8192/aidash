@@ -1,12 +1,32 @@
 use super::Remembering;
-use crate::apps::execution::test_database::{DatabaseFixture, database};
-use crate::database::fixture::PoolFixture as _;
-use crate::database::native;
-use aidash_application::tenancy::TEST_FIXTURE;
+use crate::database::{
+	fixture::PoolFixture as _,
+	native::{self, Pool},
+	scope::{DatabaseScope, TEST_FIXTURE},
+	test_database::{DatabaseFixture, LABEL, database},
+};
 use reinhardt::db::backends::TransactionExecutor;
 use rstest::rstest;
 
 const DEADLOCK: &str = "DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '40P01'; END $$";
+
+/// Relabel the only Workspace of `scope`.
+async fn relabel(tx: &mut dyn TransactionExecutor, scope: &DatabaseScope) -> crate::Result<()> {
+	let renamed = native::query("UPDATE workspaces SET label = 'changed' WHERE id = $1")
+		.bind(scope.workspace())
+		.execute(tx)
+		.await?;
+	assert_eq!(renamed.rows_affected(), 1);
+	Ok(())
+}
+
+async fn label(pool: &Pool, scope: &DatabaseScope) -> String {
+	native::query_scalar("SELECT label FROM workspaces WHERE id = $1")
+		.bind(scope.workspace())
+		.scalar_one(pool.in_scope(scope))
+		.await
+		.unwrap()
+}
 
 /// A deadlock the caller swallowed must not turn into a terminal `25P02` on the
 /// next statement: the later error is the deadlock, which a step retries.
@@ -170,42 +190,38 @@ async fn orm_commit_reports_the_first_swallowed_database_error(
 
 #[rstest]
 #[tokio::test]
-async fn erased_savepoint_rollback_invalidates_authority_locks(
-	#[future] database: DatabaseFixture,
-) {
+async fn an_erased_savepoint_rollback_starts_a_new_lock_epoch(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let pool = db.pool().await;
 	let mut owner = pool.begin(&TEST_FIXTURE).await.unwrap();
 	let epoch = owner.lock_epoch();
 	owner.savepoint("before_lock").await.unwrap();
-	owner.distribution().take();
 	let borrowed: &mut dyn TransactionExecutor = owner.as_mut();
 	borrowed.rollback_to_savepoint("before_lock").await.unwrap();
 	assert_ne!(epoch, owner.lock_epoch());
-	assert!(!owner.distribution().held());
 	owner.rollback().await.unwrap();
 }
 
 #[rstest]
 #[tokio::test]
 async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: DatabaseFixture) {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::query::{Expr, ExprTrait, Query};
 	let db = database.await;
-	db.tenant("locked").await;
+	let changed = db.workspace("changed").await;
+	let locked = db.workspace("locked").await.workspace().unwrap();
 	let pool = db.pool().await;
 	let lock = Query::select()
-		.column("name")
-		.from("tenants")
-		.and_where(Expr::col("name").eq("locked"))
+		.column("id")
+		.from("workspaces")
+		.and_where(Expr::col("id").eq(Expr::value(locked)))
 		.to_owned();
 	let mut blocker = pool.begin(&TEST_FIXTURE).await.unwrap();
-	crate::database::lock_order::query_all(
+	lock_order::query_all(
 		&mut *blocker,
-		crate::database::lock_order::LockResource::Tenants,
-		vec![crate::database::lock_order::LockKey::Text("locked".into())],
-		crate::database::lock_order::LockMode::Update,
+		LockResource::Workspaces,
+		vec![LockKey::Uuid(locked)],
+		LockMode::Update,
 		None,
 		lock.clone(),
 		None,
@@ -214,25 +230,13 @@ async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: Database
 	.await
 	.unwrap();
 	let mut owner = pool.begin(&TEST_FIXTURE).await.unwrap();
-	let write = Query::update()
-		.table(Alias::new("nodes"))
-		.value("label", "uncommitted")
-		.and_where(Expr::col("tenant").eq("locked"))
-		.to_string(PostgresQueryBuilder);
-	assert_eq!(
-		native::query(&write)
-			.execute(&mut *owner)
-			.await
-			.unwrap()
-			.rows_affected(),
-		1
-	);
+	relabel(&mut *owner, &changed).await.unwrap();
 	{
-		let mut waiting = Box::pin(crate::database::lock_order::query_all(
+		let mut waiting = Box::pin(lock_order::query_all(
 			&mut *owner,
-			crate::database::lock_order::LockResource::Tenants,
-			vec![crate::database::lock_order::LockKey::Text("locked".into())],
-			crate::database::lock_order::LockMode::Update,
+			LockResource::Workspaces,
+			vec![LockKey::Uuid(locked)],
+			LockMode::Update,
 			None,
 			lock,
 			None,
@@ -241,17 +245,10 @@ async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: Database
 		assert!(futures_util::poll!(&mut waiting).is_pending());
 	}
 	blocker.rollback().await.unwrap();
+
 	let result = owner.commit().await;
-	let check = Query::select()
-		.column("label")
-		.from("nodes")
-		.and_where(Expr::col("tenant").eq("locked"))
-		.to_string(PostgresQueryBuilder);
-	let label: String = native::query_scalar(&check)
-		.scalar_one(pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
-	assert_eq!(label, "Default");
+
+	assert_eq!(label(&pool, &changed).await, LABEL);
 	assert!(result.is_err(), "cancellation cannot acknowledge a commit");
 }
 
@@ -308,17 +305,12 @@ async fn losing_the_backend_rolls_back_the_owner(
 	#[case] orm: bool,
 ) {
 	use reinhardt::query::{
-		Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+		Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 	};
 	let db = database.await;
-	let scope = db.tenant("disconnect").await;
+	let scope = db.workspace("disconnect").await;
 	let pool = db.pool().await;
 	let mut killer = pool.begin(&scope).await.unwrap();
-	let write = Query::update()
-		.table("nodes")
-		.value("label", "lost")
-		.and_where(Expr::col("tenant").eq("disconnect"))
-		.to_string(PostgresQueryBuilder);
 	let pid = Query::select()
 		.expr(SimpleExpr::FunctionCall(
 			"pg_backend_pid".into_iden(),
@@ -326,13 +318,7 @@ async fn losing_the_backend_rolls_back_the_owner(
 		))
 		.to_string(PostgresQueryBuilder);
 	let mut interrupt = async |tx: &mut dyn TransactionExecutor| -> crate::Result<()> {
-		assert_eq!(
-			native::query(&write)
-				.execute(&mut *tx)
-				.await?
-				.rows_affected(),
-			1
-		);
+		relabel(&mut *tx, &scope).await?;
 		let victim: i32 = native::query_scalar(&pid).scalar_one(&mut *tx).await?;
 		// Wait for this backend's exit before trying to commit its mutation.
 		let terminate = Query::select()
@@ -355,16 +341,7 @@ async fn losing_the_backend_rolls_back_the_owner(
 	};
 	assert!(result.is_err(), "backend loss cannot acknowledge a commit");
 	killer.rollback().await.unwrap();
-	let read = Query::select()
-		.column("label")
-		.from("nodes")
-		.and_where(Expr::col("tenant").eq("disconnect"))
-		.to_string(PostgresQueryBuilder);
-	let label: String = native::query_scalar(&read)
-		.scalar_one(pool.in_scope(&scope))
-		.await
-		.unwrap();
-	assert_eq!(label, "Default");
+	assert_eq!(label(&pool, &scope).await, LABEL);
 }
 
 #[rstest]
@@ -397,7 +374,7 @@ async fn an_orm_stream_must_finish_before_commit(
 
 #[rstest]
 #[tokio::test]
-async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
+async fn an_independent_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
@@ -407,14 +384,14 @@ async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
 		owners.push(pool.begin(&TEST_FIXTURE).await.unwrap());
 	}
 	{
-		let mut attempt = Box::pin(pool.begin_in_cell(&TEST_FIXTURE));
+		let mut attempt = Box::pin(pool.begin_under_lease(&TEST_FIXTURE));
 		let std::task::Poll::Ready(Err(error)) = futures_util::poll!(&mut attempt) else {
 			panic!("an independent checkout must report saturation immediately");
 		};
 		assert!(error.has_database_code(crate::database::fair_share::POOL_BUSY_CODE));
 	}
 	owners.pop().unwrap().rollback().await.unwrap();
-	crate::database::native::in_other_cell(pool.atomic(&TEST_FIXTURE, async |_tx| {
+	pool.atomic_beside("test", &TEST_FIXTURE, async |_tx| {
 		let error = pool
 			.begin(&TEST_FIXTURE)
 			.await
@@ -422,7 +399,7 @@ async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
 			.expect("nested checkout");
 		assert!(error.has_database_code("nested_transaction"), "{error:?}");
 		Ok(())
-	}))
+	})
 	.await
 	.unwrap();
 	for owner in owners {
@@ -431,13 +408,11 @@ async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
 }
 
 // Lose the reply at the transport boundary only. The real PostgreSQL
-// transaction performs both the publication and the selected terminal action.
+// transaction performs both the write and the selected terminal action.
 mod lost_reply {
 	use super::*;
-	use crate::apps::execution::models::event_records;
 	use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 	use reinhardt::db::backends::{QueryResult, QueryValue, Row, error::Result};
-	use serde_json::json;
 
 	struct LostReply {
 		inner: Box<dyn TransactionExecutor>,
@@ -486,48 +461,30 @@ mod lost_reply {
 	}
 
 	#[rstest]
-	#[case::applied(true, false, true)]
-	#[case::absent(false, false, true)]
-	#[case::cleanup(false, true, true)]
-	#[case::without_events(true, false, false)]
+	#[case::applied(true)]
+	#[case::absent(false)]
 	#[tokio::test]
-	async fn publication_lost_reply_cannot_authorize_a_second_write(
+	async fn a_lost_commit_reply_cannot_authorize_a_second_write(
 		#[future] database: DatabaseFixture,
 		#[case] commit_reached_server: bool,
-		#[case] busy: bool,
-		#[case] publishes: bool,
 	) {
+		// Arrange
 		let db = database.await;
-		let scope = db.tenant("reconcile").await;
-		let store = crate::store::Store::from_pool(
-			db.connection.clone().into_postgres().unwrap(),
-			aidash_domain::nodes::DeploymentId::parse("aidash://lost-publication").unwrap(),
-		)
-		.await
-		.unwrap();
-		let mut holder = db.begin_fixture().await;
-		if busy {
-			event_records::hold_sequence(&mut *holder).await;
-		}
-		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let id = if publishes {
-			store
-				.event(&mut tx, None, "test.receipt", json!({"key":"original"}))
-				.await
-				.unwrap()
-		} else {
-			uuid::Uuid::nil()
-		};
+		let scope = db.workspace("reconcile").await;
+		let pool = db.pool().await;
+		let mut tx = pool.begin(&scope).await.unwrap();
+		relabel(&mut *tx, &scope).await.unwrap();
 		let mut owner = tx.into_owner().unwrap();
 		owner.inner = Box::new(LostReply {
 			inner: owner.inner,
 			commit_reached_server,
 		});
+
+		// Act
 		let error = owner.finish().await.unwrap_err();
-		holder.rollback().await.unwrap();
-		assert!(!event_records::yielded(&error));
-		// The application uses TemporaryDatabase to authorize retry. Keep
-		// the reconciliation requirement across both adapter conversions.
+
+		// Assert: the application uses TemporaryDatabase to authorize a retry.
+		// Keep the reconciliation requirement across both adapter conversions.
 		assert!(!error.is_transient_database(), "{error:?}");
 		let port = aidash_application::Error::from(error);
 		assert!(
@@ -535,35 +492,43 @@ mod lost_reply {
 			"{port:?}"
 		);
 		let error = crate::Error::from(port);
-		if busy {
-			assert!(
-				error.has_database_code("event_rollback_unconfirmed"),
-				"{error:?}"
-			);
-		} else {
-			assert!(error.has_database_code("08007"), "{error:?}");
-			let response = error.http_response();
-			let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-			assert_eq!(body["code"], "commit_outcome_unknown");
-			assert!(!response.headers.contains_key("retry-after"));
-		}
-		let rows = crate::database::test_root(async |outside| {
-			store.events(outside, &scope, 0, None, 10).await
-		})
-		.await
-		.unwrap();
-		if commit_reached_server && publishes {
-			let event = crate::database::test_root(async |outside| {
-				store.committed_event(outside, &scope, id).await
-			})
-			.await
-			.unwrap();
-			assert_eq!(event.data, json!({"key":"original"}));
-			assert_eq!(rows.len(), 1);
-			assert_eq!(rows[0].id, id);
-			assert_eq!(rows[0].sequence, event.sequence);
-		} else {
-			assert!(rows.is_empty());
-		}
+		assert!(error.has_database_code("08007"), "{error:?}");
+		let response = error.http_response();
+		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(body["code"], "commit_outcome_unknown");
+		assert!(!response.headers.contains_key("retry-after"));
+		let stored = label(&pool, &scope).await;
+		assert_eq!(
+			stored,
+			if commit_reached_server {
+				"changed"
+			} else {
+				LABEL
+			}
+		);
+	}
+
+	/// A rollback without an answer may leave the locks held, so its owner must
+	/// not take the next step as if it were gone. The first cause stays readable.
+	#[rstest]
+	#[tokio::test]
+	async fn a_lost_rollback_reply_is_reported_with_its_cause(#[future] database: DatabaseFixture) {
+		let db = database.await;
+		let scope = db.workspace("reconcile").await;
+		let pool = db.pool().await;
+		let mut tx = pool.begin(&scope).await.unwrap();
+		relabel(&mut *tx, &scope).await.unwrap();
+		native::query(DEADLOCK).execute(&mut *tx).await.unwrap_err();
+		let mut owner = tx.into_owner().unwrap();
+		owner.inner = Box::new(LostReply {
+			inner: owner.inner,
+			commit_reached_server: false,
+		});
+
+		let error = owner.finish().await.unwrap_err();
+
+		assert!(native::is_unconfirmed_disposal(&error), "{error:?}");
+		assert!(format!("{error:?}").contains("40P01"), "{error:?}");
+		assert_eq!(label(&pool, &scope).await, LABEL);
 	}
 }

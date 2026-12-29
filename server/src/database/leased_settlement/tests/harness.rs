@@ -6,13 +6,13 @@ use super::super::SettlementDeadline;
 use crate::database::fixture::PoolFixture as _;
 use crate::{
 	Error, Result,
-	apps::execution::test_database::DatabaseFixture,
 	database::{
 		lock_order::{self, LockKey, LockMode, LockResource},
 		native::{self, Pool, Transaction},
+		scope::DatabaseScope,
+		test_database::DatabaseFixture,
 	},
 };
-use aidash_application::tenancy::TenancyScope;
 use reinhardt::{
 	db::{backends::TransactionExecutor, orm::execution::convert_values},
 	query::{
@@ -111,7 +111,7 @@ impl ProbeTable {
 		self.table
 	}
 
-	pub(crate) async fn read_row(&self, pool: &Pool, scope: &TenancyScope, id: Uuid) -> ProbeRow {
+	pub(crate) async fn read_row(&self, pool: &Pool, scope: &DatabaseScope, id: Uuid) -> ProbeRow {
 		let mut tx = pool.begin(scope).await.unwrap();
 		let row = self.read_row_in(&mut *tx, id).await.unwrap();
 		tx.rollback().await.unwrap();
@@ -165,7 +165,7 @@ pub(crate) struct RowLockHolder {
 impl RowLockHolder {
 	pub(crate) async fn hold_row(
 		pool: &Pool,
-		scope: &TenancyScope,
+		scope: &DatabaseScope,
 		resource: LockResource,
 		table: &'static str,
 		key_column: &'static str,
@@ -195,7 +195,7 @@ impl RowLockHolder {
 
 	pub(crate) async fn hold_probe(
 		pool: &Pool,
-		scope: &TenancyScope,
+		scope: &DatabaseScope,
 		table: &ProbeTable,
 		resource: LockResource,
 		id: Uuid,
@@ -280,7 +280,7 @@ pub(crate) struct StagedContentionResult {
 /// same transaction under one shared [`SettlementDeadline`].
 pub(crate) async fn acquire_two_with_deadline<Between, BetweenFut>(
 	pool: &Pool,
-	scope: &TenancyScope,
+	scope: &DatabaseScope,
 	deadline: SettlementDeadline,
 	stage: &'static str,
 	first: LockTarget,

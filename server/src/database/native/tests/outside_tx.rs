@@ -1,8 +1,12 @@
 use super::*;
-use crate::apps::execution::test_database::{DatabaseFixture, database};
-use crate::database::fixture::PoolFixture as _;
-use crate::database::{dispatch_provider, provider_io::open, run_owner, run_root};
-use aidash_application::tenancy::TEST_FIXTURE;
+use crate::database::{
+	dispatch_provider,
+	fixture::PoolFixture as _,
+	provider_io::open,
+	run_owner, run_root,
+	scope::TEST_FIXTURE,
+	test_database::{DatabaseFixture, LABEL, database},
+};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query as Statement,
 	QueryStatementBuilder,
@@ -11,8 +15,8 @@ use reinhardt::query::{
 fn lock_label() -> String {
 	Statement::select()
 		.column("label")
-		.from("nodes")
-		.and_where(Expr::col("tenant").eq("boundary"))
+		.from("workspaces")
+		.and_where(Expr::col("slug").eq("boundary"))
 		.lock(LockType::Update)
 		.lock_behavior(LockBehavior::Nowait)
 		.to_string(PostgresQueryBuilder)
@@ -20,9 +24,9 @@ fn lock_label() -> String {
 
 async fn write(tx: &mut Transaction, label: &str) -> Result<()> {
 	let sql = Statement::update()
-		.table(Alias::new("nodes"))
+		.table(Alias::new("workspaces"))
 		.value("label", label.to_owned())
-		.and_where(Expr::col("tenant").eq("boundary"))
+		.and_where(Expr::col("slug").eq("boundary"))
 		.to_string(PostgresQueryBuilder);
 	assert_eq!(query(&sql).execute(&mut **tx).await?.rows_affected(), 1);
 	Ok(())
@@ -33,7 +37,7 @@ async fn write(tx: &mut Transaction, label: &str) -> Result<()> {
 async fn locks_end_before_provider_dispatch(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let _serial = crate::database::disposal::test_lock().await;
-	db.tenant("boundary").await;
+	db.workspace("boundary").await;
 	let pool = db.pool().await;
 	let observer = db.pool().await;
 	let lock = lock_label();
@@ -75,7 +79,7 @@ async fn locks_end_before_provider_dispatch(#[future] database: DatabaseFixture)
 	}));
 	assert_eq!(
 		tokio::spawn(task).await.unwrap().unwrap(),
-		"Default confirmed"
+		format!("{LABEL} confirmed")
 	);
 }
 
@@ -205,7 +209,7 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 
 	let db = database.await;
 	let _serial = crate::database::disposal::test_lock().await;
-	db.tenant("boundary").await;
+	db.workspace("boundary").await;
 	let direct_pool = db.pool().await;
 	let observer = db.pool().await;
 
@@ -225,7 +229,7 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 				.scalar_one(observer.in_scope(&TEST_FIXTURE))
 				.await
 				.unwrap();
-			assert_eq!(label, "Default");
+			assert_eq!(label, LABEL);
 			let dispatched = dispatch_provider(outside, async || 1_u8).await;
 			assert_eq!(dispatched, 1);
 		})
@@ -380,7 +384,7 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 		})
 		.await
 		.expect("physical rollback and after_release must clear the lock and fence");
-		assert_eq!(label, "Default");
+		assert_eq!(label, LABEL);
 		assert_eq!(crate::database::disposal::in_flight_count(), 0);
 
 		// Once physical disposal completes, a subsequent root on the same owner
@@ -407,7 +411,7 @@ async fn client_deadline_keeps_root_poisoned(
 
 	let db = database.await;
 	let _serial = crate::database::disposal::test_lock().await;
-	db.tenant("boundary").await;
+	db.workspace("boundary").await;
 	let pool = db
 		.pool()
 		.await
@@ -503,7 +507,7 @@ async fn cancelled_atomic_and_in_scope_operations_poison_the_root(
 
 	let db = database.await;
 	let _serial = crate::database::disposal::test_lock().await;
-	db.tenant("boundary").await;
+	db.workspace("boundary").await;
 	let pool = db.pool().await;
 
 	run_owner(async {
@@ -556,8 +560,8 @@ async fn cancelled_atomic_and_in_scope_operations_poison_the_root(
 					locked_rx.await.unwrap();
 					let blocking = Statement::select()
 						.column("label")
-						.from("nodes")
-						.and_where(Expr::col("tenant").eq("boundary"))
+						.from("workspaces")
+						.and_where(Expr::col("slug").eq("boundary"))
 						.lock(LockType::Update)
 						.to_string(PostgresQueryBuilder);
 					let mut op = Box::pin(

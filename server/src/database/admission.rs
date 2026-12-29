@@ -20,6 +20,7 @@ use aidash_application::worker_budget::{
 };
 use std::{sync::Arc, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
 
 /// The share of the Work pool kept for work other than steps, and its floor.
 const HEADROOM_PERCENT: usize = 30;
@@ -35,10 +36,10 @@ pub struct StepPermitGuard {
 }
 
 impl StepPermitGuard {
-	/// Assign the pre-claim working-memory permit to the claimed Tenant for
-	/// fair anti-starvation tracking.
-	pub fn assign_tenant(&mut self, tenant: String) {
-		self.memory.assign_tenant(tenant);
+	/// Assign the pre-claim working-memory permit to the claimed Run's
+	/// Workspace for fair anti-starvation tracking.
+	pub fn assign_workspace(&mut self, workspace: Uuid) {
+		self.memory.assign_tenant(workspace.to_string());
 	}
 
 	/// Borrow bytes from this step's permit for an auxiliary call without
@@ -89,10 +90,11 @@ pub(crate) enum HttpMemoryRefusal {
 /// Reserve up to `http_memory.ceiling_bytes()` (half of the shared budget) for
 /// a large HTTP body or ACP bundle download under one timeout covering both
 /// permits. Always acquires `http_memory` first and `shared_memory` second.
+/// `owner` names whose share the bytes count against, usually a Workspace.
 pub(crate) async fn acquire_http_memory(
 	http_memory: &Arc<WorkingMemoryBudget>,
 	shared_memory: &Arc<WorkingMemoryBudget>,
-	tenant: &str,
+	owner: &str,
 	requested_bytes: u64,
 	wait: std::time::Duration,
 	reason: &'static str,
@@ -101,8 +103,8 @@ pub(crate) async fn acquire_http_memory(
 		.min(http_memory.ceiling_bytes())
 		.min(shared_memory.ceiling_bytes());
 	match tokio::time::timeout(wait, async {
-		let http = http_memory.acquire(tenant, cost, reason).await?;
-		let shared = shared_memory.acquire(tenant, cost, reason).await?;
+		let http = http_memory.acquire(owner, cost, reason).await?;
+		let shared = shared_memory.acquire(owner, cost, reason).await?;
 		Ok::<_, BudgetRefusal>(HttpMemoryPermit {
 			_shared: shared,
 			_http: http,
@@ -223,12 +225,13 @@ impl StepAdmission {
 			.expect("default step memory reservation never exceeds process ceiling")
 	}
 
-	/// Admit a step for a known `tenant` and explicit `memory_bytes` reservation
-	/// (used on initial admission and release-and-readmit escalation).
+	/// Admit a step for a known `owner`, usually a Workspace, and an explicit
+	/// `memory_bytes` reservation (used on initial admission and
+	/// release-and-readmit escalation).
 	/// Fails fast if `memory_bytes` exceeds the process-wide working-memory ceiling.
 	pub async fn admit_for(
 		&self,
-		tenant: &str,
+		owner: &str,
 		memory_bytes: u64,
 	) -> Result<StepPermitGuard, BudgetRefusal> {
 		let started = Instant::now();
@@ -269,7 +272,7 @@ impl StepAdmission {
 			// Zero hold-and-wait: attempt non-blocking memory acquisition while
 			// holding `work_permit`, and drop `work_permit` immediately if memory
 			// is saturated.
-			match self.memory.try_acquire_probe(tenant, memory_bytes, "step") {
+			match self.memory.try_acquire_probe(owner, memory_bytes, "step") {
 				Ok(memory_permit) => {
 					metrics::histogram!(
 						"aidash_step_admission_wait_seconds",
@@ -284,7 +287,7 @@ impl StepAdmission {
 				Err(BudgetRefusal::Exhausted { .. }) => {
 					drop(work_permit);
 					wait_reason = "working_memory";
-					let memory_permit = self.memory.acquire(tenant, memory_bytes, "step").await?;
+					let memory_permit = self.memory.acquire(owner, memory_bytes, "step").await?;
 					match self.permits.clone().try_acquire_many_owned(self.weight) {
 						Ok(work_permit) => {
 							metrics::histogram!(
@@ -521,9 +524,9 @@ mod tests {
 		let mut tasks = Vec::new();
 		for i in 0..12 {
 			let admission = admission.clone();
-			let tenant = format!("t{}", i % 3);
+			let owner = format!("t{}", i % 3);
 			tasks.push(tokio::spawn(async move {
-				let permit = admission.admit_for(&tenant, 4 * 1024 * 1024).await.unwrap();
+				let permit = admission.admit_for(&owner, 4 * 1024 * 1024).await.unwrap();
 				tokio::task::yield_now().await;
 				drop(permit);
 			}));

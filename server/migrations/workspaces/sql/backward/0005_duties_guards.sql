@@ -1,0 +1,1 @@
+DROP TRIGGER duty_advance_consents_keep_their_bounds ON public.duty_advance_consents;

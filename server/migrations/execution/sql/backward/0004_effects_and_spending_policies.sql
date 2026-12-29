@@ -1,0 +1,12 @@
+DROP POLICY workspace_isolation ON public.egress_grants;
+ALTER TABLE public.egress_grants NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.egress_grants DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.tool_consents;
+ALTER TABLE public.tool_consents NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.tool_consents DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.external_operations;
+ALTER TABLE public.external_operations NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.external_operations DISABLE ROW LEVEL SECURITY;
+DROP POLICY workspace_isolation ON public.inference_attempts;
+ALTER TABLE public.inference_attempts NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.inference_attempts DISABLE ROW LEVEL SECURITY;
