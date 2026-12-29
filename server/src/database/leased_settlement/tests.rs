@@ -1235,7 +1235,7 @@ async fn an_obtained_result_is_saved_through_contention_and_a_lost_commit_reply(
 		refusals.fetch_add(1, Ordering::Relaxed);
 		async {
 			Err::<(), _>(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
+				aidash_domain::ForbiddenReason::NotGranted,
 			))
 		}
 	})

@@ -39,7 +39,7 @@ impl StepPermitGuard {
 	/// Assign the pre-claim working-memory permit to the claimed Run's
 	/// Workspace for fair anti-starvation tracking.
 	pub fn assign_workspace(&mut self, workspace: Uuid) {
-		self.memory.assign_tenant(workspace.to_string());
+		self.memory.assign_workspace(workspace.to_string());
 	}
 
 	/// Borrow bytes from this step's permit for an auxiliary call without

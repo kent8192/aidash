@@ -1,0 +1,251 @@
+//! RunScratch owns generation-specific mounts, measured archives and fencing.
+//! File tools only see the live volume, never a checkpoint or its parent.
+use crate::Store;
+use aidash_application::{Error, OutsideTx, Result};
+use aidash_domain::{RunAuthority, ScratchCheckpoint, ScratchSpace};
+use aidash_harness::recovery::{Archive, ScratchStorage, Volume};
+use aidash_integrations::scratch::RunScratch;
+use async_trait::async_trait;
+use cap_std::{
+	ambient_authority,
+	fs::{Dir, OpenOptions},
+};
+use std::{
+	io::{self, Read, Write},
+	path::{Path, PathBuf},
+	sync::Arc,
+};
+use uuid::Uuid;
+
+fn storage(store: &Store) -> RunScratch<Store> {
+	#[cfg(test)]
+	if let Some(root) = &store.test_root {
+		return RunScratch::new(Arc::new(store.clone()), root.path().join("scratch"));
+	}
+	let root = std::env::var_os("AIDASH_SCRATCH_DIR")
+		.map(PathBuf::from)
+		.unwrap_or_else(|| {
+			std::env::var_os("AIDASH_WORKER_SPOOL_DIR")
+				.map(PathBuf::from)
+				.unwrap_or_else(std::env::temp_dir)
+				.join("aidash-workspace-scratch")
+		});
+	RunScratch::new(Arc::new(store.clone()), root)
+}
+
+#[async_trait]
+impl ScratchStorage for Store {
+	async fn inspect(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<Volume> {
+		storage(self).inspect(outside, auth).await
+	}
+	async fn mount(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		copy: Option<&ScratchCheckpoint>,
+	) -> Result<()> {
+		storage(self).mount(outside, auth, copy).await
+	}
+	async fn checkpoint(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		through_step: u64,
+	) -> Result<Archive> {
+		storage(self).checkpoint(outside, auth, through_step).await
+	}
+	async fn purge(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
+		storage(self).purge(outside, space).await
+	}
+}
+
+fn file_error(e: io::Error) -> Error {
+	match e.kind() {
+		io::ErrorKind::NotFound => Error::NotFound("private file".into()),
+		io::ErrorKind::InvalidInput
+		| io::ErrorKind::AlreadyExists
+		| io::ErrorKind::NotADirectory => Error::Invalid("Invalid private file path".into()),
+		_ => Error::Port(Box::new(e)),
+	}
+}
+
+fn target<'a>(root: &Path, path: &'a str, create: bool) -> Result<(Dir, &'a str)> {
+	aidash_domain::registry::rules::validate_path(path)?;
+	if path
+		.split('/')
+		.next()
+		.is_some_and(|name| name.eq_ignore_ascii_case(".aidash"))
+		|| path.split('/').count() > 128
+	{
+		return Err(Error::Invalid(
+			"Reserved or overly deep private path".into(),
+		));
+	}
+	let mut dir = Dir::open_ambient_dir(root, ambient_authority()).map_err(file_error)?;
+	let mut names = path.split('/');
+	let file = names
+		.next_back()
+		.ok_or_else(|| Error::Invalid("Missing private file name".into()))?;
+	for name in names {
+		if create
+			&& let Err(error) = dir.create_dir(name)
+			&& error.kind() != io::ErrorKind::AlreadyExists
+		{
+			return Err(file_error(error));
+		}
+		if !dir.symlink_metadata(name).map_err(file_error)?.is_dir() {
+			return Err(Error::Invalid("Expected a private directory".into()));
+		}
+		#[cfg(unix)]
+		{
+			use cap_std::fs::OpenOptionsExt;
+			let mut options = OpenOptions::new();
+			options
+				.read(true)
+				.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+			dir = Dir::from_std_file(
+				dir.open_with(name, &options)
+					.map_err(file_error)?
+					.into_std(),
+			);
+		}
+		#[cfg(not(unix))]
+		{
+			dir = dir.open_dir(name).map_err(file_error)?;
+		}
+	}
+	Ok((dir, file))
+}
+
+async fn file_io<T: Send + 'static>(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+	path: &str,
+	create: bool,
+	operation: impl FnOnce(Dir, &str) -> Result<T> + Send + 'static,
+) -> Result<T> {
+	let scratch = storage(store);
+	let root = scratch.volume(outside, auth).await?;
+	let path = path.to_owned();
+	let output = outside
+		.exclusive(async || {
+			tokio::task::spawn_blocking(move || {
+				let (dir, name) = target(&root, &path, create)?;
+				operation(dir, name)
+			})
+			.await
+			.map_err(|error| Error::Port(Box::new(error)))?
+		})
+		.await?;
+	scratch.volume(outside, auth).await?;
+	Ok(output)
+}
+
+fn read_regular(dir: Dir, name: &str) -> Result<Vec<u8>> {
+	let mut options = OpenOptions::new();
+	options.read(true);
+	#[cfg(unix)]
+	{
+		use cap_std::fs::OpenOptionsExt;
+		options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+	}
+	let expected = dir.symlink_metadata(name).map_err(file_error)?;
+	if !expected.is_file() {
+		return Err(Error::Invalid("Expected a regular file".into()));
+	}
+	let mut file = dir.open_with(name, &options).map_err(file_error)?;
+	let opened = file.metadata().map_err(file_error)?;
+	if !opened.is_file() {
+		return Err(Error::Invalid("Expected a regular file".into()));
+	}
+	#[cfg(unix)]
+	{
+		use cap_std::fs::MetadataExt;
+		if opened.nlink() != 1 || opened.ino() != expected.ino() || opened.dev() != expected.dev() {
+			return Err(Error::Invalid(
+				"Expected a private file with one link".into(),
+			));
+		}
+	}
+	let mut bytes = Vec::new();
+	file.read_to_end(&mut bytes).map_err(file_error)?;
+	Ok(bytes)
+}
+
+pub(crate) async fn volume(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+) -> Result<PathBuf> {
+	storage(store).volume(outside, auth).await
+}
+
+pub(crate) async fn read(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+	path: &str,
+) -> Result<Vec<u8>> {
+	file_io(store, outside, auth, path, false, read_regular).await
+}
+
+fn write_regular(dir: Dir, name: &str, bytes: &[u8]) -> Result<()> {
+	let pending = format!(".writing-{}", Uuid::new_v4());
+	let mut file = dir
+		.open_with(&pending, OpenOptions::new().create_new(true).write(true))
+		.map_err(file_error)?;
+	let result = (|| {
+		file.write_all(bytes)?;
+		file.sync_all()?;
+		drop(file);
+		dir.rename(&pending, &dir, name)
+	})();
+	if result.is_err() {
+		let _ = dir.remove_file(&pending);
+	}
+	result.map_err(file_error)
+}
+
+pub(super) async fn save(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+	path: &str,
+	bytes: Vec<u8>,
+) -> Result<()> {
+	file_io(store, outside, auth, path, true, move |dir, name| {
+		write_regular(dir, name, &bytes)
+	})
+	.await
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn file_tools_stay_beneath_the_run_volume() {
+		let root = tempfile::tempdir().unwrap();
+		let root = root.path();
+		let (dir, name) = target(root, "sub/path", true).unwrap();
+		write_regular(dir, name, b"content").unwrap();
+		let (dir, name) = target(root, "sub/path", false).unwrap();
+		assert_eq!(read_regular(dir, name).unwrap(), b"content");
+		for path in ["../escape", "/absolute", ".aidash/plugin-data/config"] {
+			assert!(target(root, path, true).is_err());
+		}
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::symlink;
+			symlink("sub", root.join("alias")).unwrap();
+			assert!(target(root, "alias/file", true).is_err());
+			symlink("sub/path", root.join("link")).unwrap();
+			let (dir, name) = target(root, "link", false).unwrap();
+			assert!(read_regular(dir, name).is_err());
+			std::fs::hard_link(root.join("sub/path"), root.join("copy")).unwrap();
+			let (dir, name) = target(root, "copy", false).unwrap();
+			assert!(read_regular(dir, name).is_err());
+		}
+	}
+}

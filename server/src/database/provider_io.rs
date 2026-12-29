@@ -1047,12 +1047,15 @@ mod tests {
 
 	#[tokio::test]
 	async fn isolated_task_propagates_refusal_note_when_scoped() {
-		use aidash_application::authorization::refusal_note::{self, Note};
-		use aidash_domain::tool::RefusalCheck;
+		use aidash_application::task_group::refusal_note::{self, Note};
+		use aidash_domain::ForbiddenReason;
 
 		let note = refusal_note::within(async {
 			let ((), returned) = isolated_task(refusal_note::scoped(async {
-				refusal_note::set(Note::new(RefusalCheck::Policy, Some("inference.run")));
+				refusal_note::set(Note::new(
+					ForbiddenReason::WrongScope,
+					Some("inference.run"),
+				));
 			}))
 			.await;
 			if let Some(note) = returned {
@@ -1064,18 +1067,24 @@ mod tests {
 
 		assert_eq!(
 			note,
-			Some(Note::new(RefusalCheck::Policy, Some("inference.run")))
+			Some(Note::new(
+				ForbiddenReason::WrongScope,
+				Some("inference.run")
+			))
 		);
 	}
 
 	#[tokio::test]
 	async fn isolated_task_scoped_merges_refusal_note() {
-		use aidash_application::authorization::refusal_note::{self, Note};
-		use aidash_domain::tool::RefusalCheck;
+		use aidash_application::task_group::refusal_note::{self, Note};
+		use aidash_domain::ForbiddenReason;
 
 		let note = refusal_note::within(async {
 			let output = isolated_task_scoped(async {
-				refusal_note::set(Note::new(RefusalCheck::Catalog, Some("child.check")));
+				refusal_note::set(Note::new(
+					ForbiddenReason::WrongScope,
+					Some("workspace.read"),
+				));
 				42
 			})
 			.await;
@@ -1087,7 +1096,10 @@ mod tests {
 
 		assert_eq!(
 			note,
-			Some(Note::new(RefusalCheck::Catalog, Some("child.check")))
+			Some(Note::new(
+				ForbiddenReason::WrongScope,
+				Some("workspace.read")
+			))
 		);
 	}
 

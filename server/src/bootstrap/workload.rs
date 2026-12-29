@@ -1,6 +1,6 @@
 //! The HTTPS issuer owns no database connection. Provisioning binds the authenticated
 //! ServiceAccount or Compose start key to the only identity it may request.
-pub(super) mod attachment;
+
 mod certificates;
 mod listener;
 
@@ -338,29 +338,15 @@ pub(crate) async fn prepare_migration(settings: &ProjectSettings) -> Result<Opti
 	}))))
 }
 
-pub(crate) async fn wait_for_database(
-	settings: &ProjectSettings,
-	issuer: &Option<Server>,
-) -> Result<()> {
+pub(crate) async fn wait_for_database(url: &str, issuer: &Option<Server>) -> Result<()> {
+	let roots = super::roots();
 	if issuer.is_none() {
-		return super::require_migrated(settings).await;
+		return super::migrations::ledger_status(url, &roots)
+			.await?
+			.require_current();
 	}
-	let config = crate::config::Config::from_settings(settings)?;
-	let roots = super::build::current().migration_roots(&settings.core.base_dir);
-	let cells = super::compatibility::cell_databases(settings, config.database_url)?;
-	wait_for_ledger(|| async {
-		for (alias, url) in &cells {
-			let status = super::migrations::ledger_status(url, &roots).await?;
-			if !matches!(status, super::migrations::LedgerStatus::Current) {
-				tracing::warn!(database = alias, ?status, "waiting for Cell database");
-				return Ok(status);
-			}
-		}
-		Ok(super::migrations::LedgerStatus::Current)
-	})
-	.await
+	wait_for_ledger(|| super::migrations::ledger_status(url, &roots)).await
 }
-
 async fn wait_for_ledger<F: Future<Output = Result<super::migrations::LedgerStatus>>>(
 	mut inspect: impl FnMut() -> F,
 ) -> Result<()> {
@@ -373,16 +359,6 @@ async fn wait_for_ledger<F: Future<Output = Result<super::migrations::LedgerStat
 		}
 		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	}
-}
-
-pub(crate) async fn issuer_only(settings: &ProjectSettings) -> Result<()> {
-	let config = crate::config::Config::from_settings(settings)?;
-	crate::database::workload::verified_url(&config.database_url)?;
-	let _issuer = start(settings)
-		.await?
-		.ok_or_else(|| invalid("issuer-only requires workload.issuer_file"))?;
-	reinhardt::server::server::shutdown::shutdown_signal().await;
-	Ok(())
 }
 
 #[cfg(test)]

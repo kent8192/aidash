@@ -1,0 +1,199 @@
+//! Relational projection of a locked Workspace's Tasks. The caller holds the
+//! Workspace lock through load, the application change, and save. Only changed
+//! rows are written. The app's order on reload must not depend on heap order.
+use crate::{Error, Result, models::*};
+use aidash_application::coordination::{TaskState, WorkspaceState};
+use aidash_domain::{
+	RunId, Task, TaskId,
+	task::{Goal, GoalText},
+};
+use chrono::{DateTime, Utc};
+use reinhardt::db::orm::AtomicTransaction;
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+mod discussion;
+mod effects;
+mod judgment;
+mod runs;
+
+#[cfg(test)]
+mod tests;
+
+type Tx = AtomicTransaction;
+type Time = DateTime<Utc>;
+
+/// Row identity and timestamps that have no role in the application state.
+#[derive(Default)]
+pub(crate) struct Metadata {
+	run_times: BTreeMap<RunId, (Time, Time)>,
+	help_ids: BTreeMap<TaskId, Vec<Uuid>>,
+	ended: BTreeMap<TaskId, Time>,
+}
+
+fn inconsistent() -> Error {
+	Error::Internal("Inconsistent saved Task state".into())
+}
+
+fn number<T: TryFrom<U>, U>(n: U) -> Result<T> {
+	n.try_into()
+		.map_err(|_| Error::Invalid("Value outside the supported range".into()))
+}
+
+pub(crate) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<Metadata> {
+	let ws = state.workspace.id.get();
+	let mut metadata = Metadata::default();
+	for row in Tasks::rows(tx, ws).await? {
+		let id = TaskId::from(row.id);
+		if let Some(ended) = row.ended_at {
+			metadata.ended.insert(id, ended);
+		}
+		let task = Task {
+			id,
+			workspace_id: row.workspace_id.into(),
+			requester_identity_id: row.requester_identity_id.into(),
+			title: row.title,
+			status: row.status.parse()?,
+			current_goal_revision: row.current_goal_revision.try_into()?,
+			initial_participants: number(row.initial_participants)?,
+			max_concurrency: number(row.max_concurrency)?,
+			budget_limit_nanocredits: row.budget_limit_nanocredits,
+			judge_headroom_nanocredits: row.judge_headroom_nanocredits,
+			max_judgment_attempts: number(row.max_judgment_attempts)?,
+			started_judgment_attempts: number(row.started_judgment_attempts)?,
+			max_all_retired_review_rounds: number(row.max_all_retired_review_rounds)?,
+			all_retired_review_rounds: number(row.all_retired_review_rounds)?,
+			deliverable_candidate_id: row.deliverable_candidate_id.map(Into::into),
+			duty_event_id: row.duty_event_id.map(Into::into),
+			created_at: row.created_at,
+			updated_at: row.updated_at,
+		};
+		state.tasks.insert(
+			id,
+			TaskState {
+				task,
+				goals: Vec::new(),
+				agents: Vec::new(),
+				available: Default::default(),
+				specialists: BTreeMap::new(),
+				runs: BTreeMap::new(),
+				contexts: BTreeMap::new(),
+				inboxes: BTreeMap::new(),
+				budget_waits: BTreeMap::new(),
+				wait_keys: BTreeMap::new(),
+				wait_inputs: BTreeMap::new(),
+				operation_waits: BTreeMap::new(),
+				released_waits: Default::default(),
+				grants: Vec::new(),
+				help: Vec::new(),
+				claims: Vec::new(),
+				renewals: Vec::new(),
+				operations: Vec::new(),
+				consents: Vec::new(),
+				messages: Vec::new(),
+				artifacts: Vec::new(),
+				withdrawn: Default::default(),
+				candidates: Vec::new(),
+				judgments: Vec::new(),
+				duty_input: None,
+				delivered_at: row.outcome_delivered_at,
+			},
+		);
+	}
+	if state.tasks.is_empty() {
+		return Ok(metadata);
+	}
+	let mut goals = TaskGoalRevisions::rows(tx, ws).await?;
+	goals.sort_unstable_by_key(|g| g.goal_revision);
+	for row in goals {
+		state.task_mut(row.task_id.into())?.goals.push(Goal {
+			workspace_id: row.workspace_id.into(),
+			task_id: row.task_id.into(),
+			revision: row.goal_revision.try_into()?,
+			text: GoalText::parse(row.goal)?,
+			agreed_by: row.approved_by.into(),
+			created_at: row.created_at,
+		});
+	}
+	runs::load(tx, state, &mut metadata).await?;
+	discussion::load(tx, state).await?;
+	judgment::load(tx, state).await?;
+	effects::load(tx, state).await?;
+	Ok(metadata)
+}
+
+fn task_row(s: &TaskState, metadata: &Metadata) -> Result<Tasks> {
+	let task = &s.task;
+	Ok(Tasks {
+		id: task.id.get(),
+		workspace_id: task.workspace_id.get(),
+		requester_identity_id: task.requester_identity_id.get(),
+		title: task.title.clone(),
+		status: task.status.to_string(),
+		current_goal_revision: task.current_goal_revision.get(),
+		initial_participants: task.initial_participants.into(),
+		max_concurrency: task.max_concurrency.into(),
+		budget_limit_nanocredits: task.budget_limit_nanocredits,
+		judge_headroom_nanocredits: task.judge_headroom_nanocredits,
+		max_judgment_attempts: number(task.max_judgment_attempts)?,
+		started_judgment_attempts: number(task.started_judgment_attempts)?,
+		max_all_retired_review_rounds: number(task.max_all_retired_review_rounds)?,
+		all_retired_review_rounds: number(task.all_retired_review_rounds)?,
+		deliverable_candidate_id: task.deliverable_candidate_id.map(Into::into),
+		duty_event_id: task.duty_event_id.map(Into::into),
+		created_at: task.created_at,
+		updated_at: task.updated_at,
+		ended_at: (!task.status.is_open()).then(|| {
+			metadata
+				.ended
+				.get(&task.id)
+				.copied()
+				.unwrap_or(task.updated_at)
+		}),
+		outcome_delivered_at: s.delivered_at,
+	})
+}
+
+pub(crate) async fn save(
+	tx: &mut Tx,
+	before: &WorkspaceState,
+	state: &WorkspaceState,
+	metadata: Metadata,
+	now: Time,
+) -> Result<()> {
+	for (id, s) in &state.tasks {
+		let old = before.tasks.get(id);
+		if old.is_none() {
+			// The current Goal FK is deferred. A deliverable, on the other
+			// hand, must already exist when it is named on the Task.
+			let mut row = task_row(s, &metadata)?;
+			if row.deliverable_candidate_id.take().is_some() {
+				row.status = aidash_domain::TaskStatus::Active.to_string();
+				row.ended_at = None;
+				row.outcome_delivered_at = None;
+			}
+			row.add(tx).await?;
+		}
+		for goal in s.goals.iter().skip(old.map_or(0, |t| t.goals.len())) {
+			TaskGoalRevisions {
+				task_id: goal.task_id.get(),
+				workspace_id: goal.workspace_id.get(),
+				goal_revision: goal.revision.get(),
+				goal: goal.text.as_str().into(),
+				approved_by: goal.agreed_by.get(),
+				created_at: goal.created_at,
+			}
+			.add(tx)
+			.await?;
+		}
+		runs::save(tx, old, s, &metadata, now).await?;
+		discussion::save(tx, old, s, now).await?;
+		judgment::save(tx, old, s, now).await?;
+		if old.is_some_and(|prev| prev.task != s.task || prev.delivered_at != s.delivered_at)
+			|| (old.is_none() && s.task.deliverable_candidate_id.is_some())
+		{
+			task_row(s, &metadata)?.put(tx).await?;
+		}
+	}
+	effects::save(tx, before, state, now).await
+}
