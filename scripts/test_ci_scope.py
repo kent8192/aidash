@@ -157,6 +157,22 @@ class CIScopeTests(unittest.TestCase):
         self.assertIn("isolated-runner", json.loads(cap["required_jobs"]))
         self.assertEqual(json.loads(cap["rust_partitions"]), ["server-unit", "execution"])
 
+    def test_workspace_and_execution_changes_run_task_acceptance(self):
+        for app in ("workspaces", "execution"):
+            for filename, expected in (("services/tasks.rs", True), ("tests/tasks.rs", False)):
+                with self.subTest(app=app, filename=filename):
+                    scope = ci_scope.compute_scope(
+                        event_name="pull_request",
+                        ref="refs/pull/1/merge",
+                        base_ref="develop/0.1.0",
+                        changed_files=[f"server/src/apps/{app}/{filename}"],
+                    )
+                    self.assertEqual(scope["mode"], "scoped")
+                    self.assertEqual(scope["run_acceptance"], str(expected).lower())
+                    self.assertEqual("acceptance" in json.loads(scope["required_jobs"]), expected)
+                    if expected:
+                        self.assertEqual(scope["run_build_server_release"], "true")
+
     def test_real_cargo_target_paths_select_their_partition(self):
         root = Path(__file__).resolve().parents[1]
         manifest = tomllib.loads((root / "server/Cargo.toml").read_text())
@@ -258,21 +274,16 @@ class CIScopeTests(unittest.TestCase):
 
     def test_cross_app_shared_test_modules_select_all_consuming_partitions(self):
         # Shared support migrated into aidash-server-test-support triggers full CI.
-        clock_scope = ci_scope.compute_scope(
+        shared_scope = ci_scope.compute_scope(
             event_name="pull_request",
             ref="refs/pull/120/merge",
             base_ref="develop/0.1.0",
-            changed_files=["crates/aidash-server-test-support/src/federation_clock.rs"],
+            changed_files=["crates/aidash-server-test-support/src/fixtures.rs"],
         )
-        self.assertEqual(clock_scope["mode"], "full")
-        self.assertTrue(
-            {"server-unit", "execution", "persistence", "identity", "federation"}.issubset(
-                set(json.loads(clock_scope["rust_partitions"]))
-            )
-        )
+        self.assertEqual(shared_scope["mode"], "full")
+        self.assertEqual(json.loads(shared_scope["rust_partitions"]), list(ci_scope.ALL_PARTITIONS))
 
-        # provider_fixtures.rs is imported via #[path = "..."] by registry (collaboration)
-        # and federation/remote/tests/outbound_discovery.rs (federation).
+        # Registry tests in the collaboration partition also import provider_fixtures.rs.
         provider_scope = ci_scope.compute_scope(
             event_name="pull_request",
             ref="refs/pull/120/merge",
@@ -282,7 +293,7 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(provider_scope["mode"], "scoped")
         provider_partitions = set(json.loads(provider_scope["rust_partitions"]))
         self.assertTrue(
-            {"server-unit", "execution", "persistence", "collaboration", "federation"}.issubset(provider_partitions),
+            {"server-unit", "execution", "persistence", "collaboration"}.issubset(provider_partitions),
             provider_partitions,
         )
 
@@ -404,7 +415,7 @@ class CIScopeTests(unittest.TestCase):
                                                base_ref="develop/0.1.0", changed_files=[path])
                 self.assertIn("persistence", json.loads(scope["rust_partitions"]))
 
-    def test_attachment_race_repeat_trigger_files_require_isolated_runner(self):
+    def test_file_reservation_repeat_trigger_files_require_isolated_runner(self):
         root = Path(__file__).resolve().parents[1]
         ci_text = (root / ".github/workflows/ci.yml").read_text()
         import re
@@ -412,7 +423,7 @@ class CIScopeTests(unittest.TestCase):
             r"if git diff --quiet HEAD\^1 HEAD -- ([^\n;]+);",
             ci_text,
         )
-        self.assertIsNotNone(diff_match, "Expected Repeat concurrent file calls git diff guard in ci.yml")
+        self.assertIsNotNone(diff_match, "Expected the file reservation git diff guard in ci.yml")
         workflow_paths = diff_match.group(1).split()
         self.assertEqual(set(workflow_paths), set(ci_scope.ISOLATED_RUNNER_REPEAT_PATHS))
 

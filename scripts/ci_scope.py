@@ -29,7 +29,7 @@ _PARTITION_CONTRACT = runpy.run_path(str(Path(__file__).with_name("rust-test-par
 ALL_PARTITIONS = _PARTITION_CONTRACT["PARTITIONS"]
 APP_TO_PARTITION = _PARTITION_CONTRACT["APP_TO_PARTITION"]
 
-# Keep these in sync with the repeated file-call regression's git diff in CI.
+# Keep these in sync with the repeated file reservation test's git diff in CI.
 ISOLATED_RUNNER_REPEAT_PATHS = frozenset({
     "crates/aidash-server-test-support/src/fixtures.rs",
     "server/src/apps/execution/repositories/capability_objects.rs",
@@ -221,7 +221,7 @@ def _add_server_app_jobs(
 
     if not is_test_only:
         jobs.add("bruno")
-        if app == "federation":
+        if app in {"workspaces", "execution"}:
             jobs.add("acceptance")
 
 

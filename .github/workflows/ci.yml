@@ -121,25 +121,12 @@ jobs:
       - name: Verify the offline Native cache protocol
         if: steps.release_check.outputs.is_release == 'false'
         run: python3 -m unittest discover -s scripts -p test_native_cache_evaluation.py
-      - name: Check the remote-memory provider fixture
+      - name: Check the offline transaction trial decisions
         if: steps.release_check.outputs.is_release == 'false'
-        run: python3 -m unittest discover -s scripts -p test_memory_provider_fixtures.py
-      - name: Check the transaction trial decisions and Work Queue fixture
-        if: steps.release_check.outputs.is_release == 'false'
-        run: |
-          python3 -m unittest discover -s scripts -p 'test_*transaction_trial*.py'
-          python3 -m unittest discover -s scripts -p test_e2e_work_queue_stop_settle.py
-      - name: Check migrations, crate boundaries, conductor journal rules and file rules without a build or database
+        run: python3 -m unittest discover -s scripts -p 'test_*transaction_trial*.py'
+      - name: Check Workspace isolation, retired subsystems, migrations and crate boundaries
         if: steps.release_check.outputs.is_release == 'false'
         run: python3 scripts/static_checks.py all --jobs 4
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
-        if: steps.scope.outputs.mode == 'full'
-        with:
-          # The version the App Pod image runs.
-          deno-version: 2.9.8
-      - name: Test the shipped apps and run the examples of their Script tools
-        if: steps.scope.outputs.mode == 'full'
-        run: python3 scripts/test_apps.py
   gcp-infrastructure:
     name: GCP infrastructure
     needs: scope
@@ -263,7 +250,7 @@ jobs:
           key: ${{ github.event_name == 'pull_request' && 'pr' || 'shipping' }}
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
-      - name: Build release aidash and manage binaries once for browser, federation, and Bruno jobs
+      - name: Build release aidash and manage binaries once for browser, acceptance, and Bruno jobs
         run: |
           scripts/measure-server-rustc.py scripts/build-ci-server-release.sh
           release=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/release")')
@@ -402,30 +389,27 @@ jobs:
       - run: scripts/free-ci-runner-disk.sh
       - run: scripts/setup-ci-swap.sh
       - run: scripts/install-ci-protoc.sh
-      - name: Repeat concurrent file calls during verification
+      - name: Repeat concurrent reservations of identical files
         if: github.event_name == 'pull_request'
         env:
           RUST_MIN_STACK: "33554432"
           AIDASH_COMMAND_CLEANUP_TEST_TOKEN: aidash-command-cleanup-fixture
         run: |
-          # Recheck the cross-database race when its fixture or blob writer changes.
           if git diff --quiet HEAD^1 HEAD -- crates/aidash-server-test-support/src/fixtures.rs server/src/apps/execution/repositories/capability_objects.rs; then
             exit 0
           fi
           scripts/build-test-postgres.sh
-          export AIDASH_CAPABILITY_PROFILE="$RUNNER_TEMP/attachment-copy-profile.json"
-          jq -n --arg storage "$RUNNER_TEMP/attachment-copy-storage" '{admission:true,storage:$storage}' > "$AIDASH_CAPABILITY_PROFILE"
-          export AIDASH_WORKER_SPOOL_DIR="$RUNNER_TEMP/attachment-copy-spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
+          export AIDASH_CAPABILITY_PROFILE="$RUNNER_TEMP/reservations-profile.json"
+          jq -n --arg storage "$RUNNER_TEMP/reservations-storage" '{admission:true,storage:$storage}' > "$AIDASH_CAPABILITY_PROFILE"
+          export AIDASH_WORKER_SPOOL_DIR="$RUNNER_TEMP/reservations-spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
           mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
+          test_name=core_capabilities::quota_dedup_tests::concurrent_same_digest_reservations_do_not_double_count_retained_capacity
           for attempt in {1..20}; do
-            echo "Concurrent attachment copies, pass $attempt"
-            cargo test --locked --test identity execution_authorization::subnode_end_waits_for_a_call_in_progress -- --test-threads=4
+            echo "Concurrent file reservations, pass $attempt"
+            cargo test --locked -p aidash-server --test execution -- --exact "$test_name" --test-threads=4 \
+              | tee "$RUNNER_TEMP/reservations.log"
+            grep -Fq '1 passed;' "$RUNNER_TEMP/reservations.log"
           done
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
-        # core_capabilities runs the shipped Reports app and its Script tools.
-        with:
-          # The version the App Pod image runs.
-          deno-version: 2.9.8
       - name: Run capability tests against an admitted kind Runner
         if: ${{ !cancelled() }}
         run: scripts/measure-server-rustc.py scripts/test-capability-cluster.sh --core-capabilities
@@ -675,33 +659,6 @@ jobs:
       - name: Clean collaboration staging archive
         if: contains(needs.scope.outputs.rust_partitions_csv, ',collaboration,')
         run: rm -rf ci-partition-collaboration
-
-      - name: Build federation partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',federation,')
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition federation --build-archive --clean-test-binaries
-          mkdir -p ci-partition-federation
-          mv rust-tests-federation.tar.gz ci-partition-federation/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-federation/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-federation/
-            (cd ci-partition-federation && sha256sum rust-tests-federation.tar.gz cargo-llvm-cov > rust-tests-federation.sha256)
-          else
-            (cd ci-partition-federation && sha256sum rust-tests-federation.tar.gz > rust-tests-federation.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',federation,')
-        with:
-          name: rust-tests-federation
-          path: ci-partition-federation/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean federation staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',federation,')
-        run: rm -rf ci-partition-federation
 
       - name: Build knowledge-marketplace partition archive
         if: contains(needs.scope.outputs.rust_partitions_csv, ',knowledge-marketplace,')
@@ -1100,7 +1057,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s scripts -p test_transaction_cluster_acceptance.py
       - run: python3 -m unittest discover -s scripts -p test_oidc_fixture.py
       - run: python3 -m unittest discover -s scripts -p test_core_capability_evidence.py
       - run: python3 -m unittest discover -s scripts -p test_golden_path.py
@@ -1233,7 +1189,7 @@ jobs:
           path: ${{ runner.temp }}/licensing-inventory
           if-no-files-found: error
   acceptance:
-    name: Federation tests
+    name: Worker recovery and Task acceptance
     needs: [scope, build-server-release]
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_acceptance == 'true'
     runs-on: ubuntu-latest
@@ -1255,7 +1211,7 @@ jobs:
           node-version: "24.12.0"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Test scoped and legacy federation, Worker crashes and the Chromium golden path goal
+      - name: Test Worker recovery and the Task goal in Chromium
         env:
           AIDASH_RELEASE_DIR: ${{ github.workspace }}/ci-server-release
         run: scripts/test-acceptance.sh
@@ -1291,7 +1247,7 @@ jobs:
           node-version: "24.12.0"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Test the dashboard in Chromium against freshly set up Nodes
+      - name: Test the Workspace dashboard in Chromium
         env:
           AIDASH_RELEASE_DIR: ${{ github.workspace }}/ci-server-release
         run: scripts/test-acceptance.sh --browser-suite

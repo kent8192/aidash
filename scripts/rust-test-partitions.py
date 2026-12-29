@@ -14,7 +14,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 PARTITIONS = (
     "foundation", "server-unit", "identity", "execution", "persistence",
-    "collaboration", "federation", "knowledge-marketplace",
+    "collaboration", "knowledge-marketplace",
 )
 SERVER_PARTITIONS = tuple(p for p in PARTITIONS if p != "foundation")
 SHARDS = (1, 2)
@@ -31,7 +31,6 @@ APP_TO_PARTITION = {
     "collections": "collaboration",
     "drives": "collaboration",
     "uploads": "collaboration",
-    "federation": "federation",
     "knowledge": "knowledge-marketplace",
     "marketplace": "knowledge-marketplace",
     "operations": "execution",
@@ -45,7 +44,6 @@ CONSOLIDATED_SERVER_TESTS = {
     "execution": "execution",
     "persistence": "persistence",
     "collaboration": "collaboration",
-    "federation": "federation",
     "knowledge_marketplace": "knowledge-marketplace",
 }
 ISOLATED_SERVER_TESTS = {
@@ -54,7 +52,6 @@ ISOLATED_SERVER_TESTS = {
     "execution_pods": "execution",
     "page_reading": "execution",
 }
-EXPLICIT_SERVER_TESTS = {**CONSOLIDATED_SERVER_TESTS, **ISOLATED_SERVER_TESTS}
 
 # Non-test support crates that depend on `aidash-server` and must stay out of
 # `foundation` builds so `foundation` never compiles `aidash-server`.
@@ -72,7 +69,11 @@ _MANIFEST_CONCAT_RE = re.compile(
 
 
 def server_test_partition(source, target):
-    app = source.parts[0]
+    # Standalone integration tests in server/tests share the execution
+    # partition unless they own a dedicated consolidated binary.
+    if source.parent == Path("tests"):
+        return CONSOLIDATED_SERVER_TESTS.get(target, "execution")
+    app = source.relative_to("src/apps").parts[0]
     if app == "execution" and target in PERSISTENCE:
         return "persistence"
     return APP_TO_PARTITION[app]
@@ -97,11 +98,11 @@ def manifest_test_partitions(root=ROOT):
         abs_path = (resolved_root / rel_path).resolve()
         if not abs_path.is_file():
             raise ValueError(f"Declared server test target does not exist: {rel_path}")
-        if name in CONSOLIDATED_SERVER_TESTS:
-            partition = CONSOLIDATED_SERVER_TESTS[name]
-            targets.setdefault(rel_path.as_posix(), set()).add(partition)
+        partition = server_test_partition(Path(target["path"]), name)
+        targets.setdefault(rel_path.as_posix(), set()).add(partition)
+        if rel_path.parent == Path("server/tests"):
             matches = list(_CONSOLIDATED_MOD_RE.finditer(abs_path.read_text(encoding="utf-8")))
-            if not matches:
+            if name in CONSOLIDATED_SERVER_TESTS and not matches:
                 raise ValueError(f"Consolidated server test {rel_path} declares no #[path] modules")
             for match in matches:
                 mod_rel_raw, mod_name = match.group(1), match.group(2)
@@ -109,25 +110,19 @@ def manifest_test_partitions(root=ROOT):
                 if not mod_abs.is_file():
                     raise ValueError(f"Consolidated module {mod_rel_raw} in {rel_path} is missing")
                 mod_rel = mod_abs.relative_to(resolved_root)
-                # Verify every consolidated module lives under server/src/apps/<known-app>/
-                # and matches the partition rule for its app and module name.
-                app_source = mod_rel.relative_to("server/src/apps")
-                if app_source.parts[0] not in APP_TO_PARTITION:
-                    raise ValueError(f"Unknown server app in consolidated module: {mod_rel}")
-                expected_partition = server_test_partition(app_source, mod_name)
-                if expected_partition != partition:
-                    raise ValueError(
-                        f"Consolidated module {mod_rel} ({mod_name}) belongs in {expected_partition}, not {partition}"
-                    )
+                if name in CONSOLIDATED_SERVER_TESTS:
+                    if mod_rel.relative_to("server/src/apps").parts[0] not in APP_TO_PARTITION:
+                        raise ValueError(f"Unknown server app in consolidated module: {mod_rel}")
+                    expected_partition = server_test_partition(mod_rel.relative_to("server"), mod_name)
+                    if expected_partition != partition:
+                        raise ValueError(
+                            f"Consolidated module {mod_rel} ({mod_name}) belongs in {expected_partition}, not {partition}"
+                        )
                 targets.setdefault(mod_rel.as_posix(), set()).add(partition)
-        else:
-            source = rel_path.relative_to("server/src/apps")
-            partition = server_test_partition(source, name)
-            if name in ISOLATED_SERVER_TESTS and ISOLATED_SERVER_TESTS[name] != partition:
-                raise ValueError(
-                    f"Isolated target {name} partition mismatch: {ISOLATED_SERVER_TESTS[name]} != {partition}"
-                )
-            targets.setdefault(rel_path.as_posix(), set()).add(partition)
+        elif name in ISOLATED_SERVER_TESTS and ISOLATED_SERVER_TESTS[name] != partition:
+            raise ValueError(
+                f"Isolated target {name} partition mismatch: {ISOLATED_SERVER_TESTS[name]} != {partition}"
+            )
     if not targets:
         raise ValueError("No explicit server test targets")
     return targets
@@ -210,12 +205,8 @@ def inventory(metadata, root=ROOT):
                 # via CARGO_BIN_EXE_* are still built by Cargo for integration tests.
                 continue
             elif target["kind"] == ["test"]:
-                name = target["name"]
-                if name in EXPLICIT_SERVER_TESTS:
-                    partition = EXPLICIT_SERVER_TESTS[name]
-                else:
-                    source = Path(target["src_path"]).relative_to(Path(root) / "server/src/apps")
-                    partition = server_test_partition(source, name)
+                source = Path(target["src_path"]).relative_to(Path(root) / "server")
+                partition = server_test_partition(source, target["name"])
             else:
                 raise ValueError(f"Unpartitioned target kind: {target['name']} {target['kind']}")
             partitions[partition].append({

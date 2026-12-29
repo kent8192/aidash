@@ -15,7 +15,7 @@ import time
 import uuid
 
 from golden_path import (
-    ROOT, api_request, approve, approve_fixture_external_requests, approve_fixture_tool_calls,
+    ROOT, api_request, approve, approve_fixture_tool_calls,
     capture_pre_interruption_actix, completion_messages, default_node, entity, open_agent_thread,
     reconcile_uncertain_http, researcher_address, tenant_subject, tool_binding, tool_descriptor,
     verify_actix_recovery, wait_for,
@@ -148,6 +148,14 @@ def main():
         forwards.append(proc)
         return f"http://127.0.0.1:{port}"
 
+    def worker_pods():
+        selector = "app.kubernetes.io/instance=ops-a,app.kubernetes.io/component=worker"
+        return json.loads(kube("get", "pods", "-l", selector, "-o", "json"))["items"]
+
+    def wait_for_idle_workers():
+        kube("wait", "--for=jsonpath={.spec.replicas}=0", "deployment/ops-a-aidash-worker", "--timeout=600s")
+        wait_for(lambda: not worker_pods(), timeout=120, label="KEDA scale-to-zero")
+
     def rollout(name):
         kube("rollout", "status", f"deployment/{name}", "--timeout=180s")
 
@@ -169,7 +177,7 @@ def main():
             apply({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": f"aidash-{node}"},
                    "stringData": {"REINHARDT_SECRET_KEY": uuid.uuid4().hex + uuid.uuid4().hex}})
             runtime = fixture_runtime(apply, release + "-fixture")
-            resources = render(release, namespace, namespace_uid, args.image, args.postgres_image, "aidash_a",
+            resources = render(release, namespace, namespace_uid, args.image, args.postgres_image, "aidash_workspace",
                                {"deployment": {"id": f"aidash://{release}"}, "existingSecret": f"aidash-{node}",
                                 "frontend": {"image": {"repository": frontend_repo, "tag": frontend_tag}},
                                 "providerCredentials": {"settings": None},
@@ -183,22 +191,23 @@ def main():
                 kube("patch", "deployment", name, "--type=strategic", "-p", json.dumps({"spec": {"template": {"spec": runtime}}}))
                 rollout(name)
             activation_scopes[node] = activation_scope(migration_jobs[node])
-            wait_for(lambda node=node: "activation transport ready" in kube("logs", f"deployment/ops-{node}-aidash-worker"), timeout=30, label="activation consumer ready")
+            scaler, = (obj for obj in resources if obj["kind"] == "ScaledObject"
+                       and obj["spec"]["scaleTargetRef"]["name"] == f"{release}-aidash-worker")
+            kube("wait", "--for=condition=Ready", "scaledobject/" + scaler["metadata"]["name"], "--timeout=180s")
         rollout("fixture")
         fixture_url = forward("fixture", 8000)
         bases = [forward(f"ops-{node}-aidash", 8080) for node in ["a", "b"]]
         for base in bases:
             wait_for(lambda base=base: api_request(base, "/health"), label="cluster server")
         base_a = bases[0]
-        # Research stays on Node A, as in golden_path.py. Scoped Golden Path
-        # exercises the grant/admission protocol for execution across Nodes.
+
         def issue_credential(tenant, subject):
             # A Deployment Administrator holds no Tenant authority (#484): the host command issues the first credential.
             return json.loads(kube("exec", "deployment/ops-a-aidash-server", "--", "manage", "issue-subject-credential",
                                    "--tenant", tenant, "--subject", subject, "--label", "acceptance_host", "--expires-in-seconds", "3600").strip().splitlines()[-1])
 
         identity = administrator_identity(lambda sql: kube(
-            "exec", "ops-a-postgres-0", "--", "psql", "-U", "aidash", "-d", "aidash_a",
+            "exec", "ops-a-postgres-0", "--", "psql", "-U", "aidash", "-d", "aidash_workspace",
             "-v", "ON_ERROR_STOP=1", "-c", sql))
         admin_token = token_from_output(kube(
             "exec", "deployment/ops-a-aidash-server", "--", "manage", *administrator_command(identity)))
@@ -207,7 +216,6 @@ def main():
         def approve_calls():
             while not approval_stop.wait(2):
                 try:
-                    approve_fixture_external_requests(base_a, token)
                     approve_fixture_tool_calls(base_a, token)
                 except OSError as error:
                     print(f"--- approval poll unavailable: {error!r}", flush=True)
@@ -217,15 +225,17 @@ def main():
 
         approval_thread = threading.Thread(target=approve_calls, daemon=True)
         approval_thread.start()
+        wait_for_idle_workers()
         thread = start_research(base_a, token, node_name)
 
         def interrupt_worker():
-            pods = json.loads(kube("get", "pods", "-l", "app.kubernetes.io/instance=ops-a,app.kubernetes.io/component=worker", "-o", "json"))["items"]
-            assert len(pods) == 1
-            kube("delete", "pod", pods[0]["metadata"]["name"], "--grace-period=0", "--force", "--wait=false")
-            kube("scale", "deployment/ops-a-aidash-worker", "--replicas=3")
+            # KEDA can start several Workers. Interrupt the whole pool to include the holder.
+            pods = [pod for pod in worker_pods() if pod["status"]["phase"] == "Running"]
+            assert pods, "the external effect must have a running Worker"
+            kube("delete", "pod", *(pod["metadata"]["name"] for pod in pods),
+                 "--grace-period=0", "--force", "--wait=false")
             kube("scale", "deployment/ops-a-aidash-server", "--replicas=2")
-            print("Killed Node A worker after effect; scaled workers to three and servers to two", flush=True)
+            print(f"Interrupted {len(pods)} Workers after the effect and scaled the server to two", flush=True)
 
         snapshot, recovered = interrupt_and_recover_actix(
             base_a, thread, token, lambda: api_request(fixture_url, "/status"), interrupt_worker
@@ -245,17 +255,14 @@ def main():
         after = api_request(base_a, f"/api/threads/{thread}", token=token)
         assert {t["id"] for t in after["tasks"]} == {t["id"] for t in snapshot["tasks"]}
         assert {message["id"] for message in completion_messages(after)} == {message["id"] for message in completion_messages(snapshot)}
+        wait_for_idle_workers()
         observation = api_request(base_a, "/api/deployment", token=admin_token)
         assert observation["enabled"] and observation["namespace"] == namespace
-        assert next(d for d in observation["deployments"] if d["role"] == "worker")["ready"] == 3
+        assert next(d for d in observation["deployments"] if d["role"] == "worker")["ready"] == 0
         assert all(p["name"].startswith("ops-a-") for p in observation["pods"])
         if args.dashboard:
             # The Helm public Service selects frontend Pods; its port-forward is already in bases.
             subprocess.run(["node", "web/scripts/inspect-deployment.mjs"], cwd=ROOT, env={**env, "AIDASH_E2E_URL": base_a, "AIDASH_E2E_DEPLOYMENT_ADMINISTRATOR_TOKEN": admin_token}, check=True)
-        kube("scale", "deployment/ops-a-aidash-worker", "--replicas=0")
-        wait_for(lambda: not json.loads(kube("get", "pods", "-l", "app.kubernetes.io/instance=ops-a,app.kubernetes.io/component=worker", "-o", "json"))["items"], timeout=60, label="graceful stop")
-        kube("scale", "deployment/ops-a-aidash-worker", "--replicas=1")
-        rollout("ops-a-aidash-worker")
         assert len(api_request(fixture_url, "/status")["effects"]) == 3
         for node in ["a", "b"]:
             job = migration_jobs[node]

@@ -110,6 +110,15 @@ class WorkflowInvariantsTests(unittest.TestCase):
         expected = ["scope", "desktop", *ci_scope.ALL_FULL_JOBS]
         self.assertEqual(set(success_needs), set(expected))
 
+    def test_full_scope_partitions_have_matching_builds_and_archives(self):
+        scope = ci_scope.compute_scope(event_name="workflow_call", ref="refs/heads/develop/0.1.0")
+        selected = json.loads(scope["rust_partitions"])
+        job = re.search(r"^  build-rust-tests:\n((?:    .*\n|\n)+)", CI_TEXT, re.MULTILINE).group(1)
+        builds = re.findall(r"--partition (\S+) --build-archive", job)
+        archives = re.findall(r"^          name: rust-tests-(\S+)$", job, re.MULTILINE)
+        self.assertCountEqual(builds, selected)
+        self.assertCountEqual(archives, selected)
+
     def test_pr_workflows_schedule_base_edits_and_isolate_metadata_edits(self):
         for name, active_prefix, noop_prefix in (
             ("ci.yml", "ci-pr-{0}", "ci-pr-noop-{0}"),

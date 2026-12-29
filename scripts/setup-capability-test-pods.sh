@@ -14,13 +14,6 @@ helper="docker.io/library/aidash-pod-base@$digest"
 kind load docker-image --name "$cluster" "$image"
 docker exec "$node" ctr -n k8s.io images tag "$image" "$helper"
 
-apps="docker.io/library/aidash-app-pod:$cluster"
-docker buildx build --load --provenance=false --metadata-file "$state/app-pod.json" \
-  -t "$apps" -f runner/app_pod/Dockerfile .
-app_pods="docker.io/library/aidash-app-pod@$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$state/app-pod.json")"
-kind load docker-image --name "$cluster" "$apps"
-docker exec "$node" ctr -n k8s.io images tag "$apps" "$app_pods"
-
 # A loop-backed volume group gives each Scratch Space its own fixed-size filesystem.
 # Loop devices do not survive an engine or VM restart, so a boot unit reattaches
 # the recorded backing files before kubelet starts (#1832).
@@ -80,9 +73,9 @@ kubectl -n aidash-ci-egress expose pod gateway --port=8080
 kubectl -n aidash-ci-egress wait --for=condition=Ready pod/gateway --timeout=120s
 address=$(kubectl -n aidash-ci-egress get svc gateway -o jsonpath='{.spec.clusterIP}')
 kubectl label namespace aidash-sandbox pod-security.kubernetes.io/enforce=privileged --overwrite
-jq -e --arg node "$node" --arg helper "$helper" --arg apps "$app_pods" --arg endpoint "http://$address:8080" \
+jq -e --arg node "$node" --arg helper "$helper" --arg endpoint "http://$address:8080" \
   --argjson absent "${AIDASH_KIND_METADATA_SERVER_ABSENT:-false}" \
   'select(.cache_node == $node and (.node_cache | type == "string" and length > 0))
   | . + {enabled:true,helper_image:$helper,storage_class:"aidash-ci-scratch",proxy_endpoint:$endpoint,
     proxy_namespace:"aidash-ci-egress",proxy_selector:{app:"gateway"},metadata_server_absent:$absent,
-    allow_docker:false,app_pods:{image:$apps}}' "$state/private/execution-pod-cache.json" > "$state/private/execution-pods.json"
+    allow_docker:false}' "$state/private/execution-pod-cache.json" > "$state/private/execution-pods.json"

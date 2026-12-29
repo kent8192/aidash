@@ -94,22 +94,9 @@ def host_issuer_env(manage, env):
     return {"AIDASH_E2E_MANAGE": str(manage), "AIDASH_E2E_HOST_ENV": json.dumps({key: value for key, value in env.items() if os.environ.get(key) != value})}
 
 
-def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", extra_subjects=None,
+def tenant_subject(base, label, subject, issue, agents=(), extra_subjects=None,
                    *, administrator_token, preserve_seeded_subjects=False):
-    """Create a Tenant whose policy lets its subjects do anything, and issue `subject` a credential.
-
-    Only Tenant subjects register definitions and run work (#371). The
-    Deployment Administrator creates the Tenant and writes its policy, but holds
-    no Tenant authority (#484): `issue(tenant, subject)` mints the credential
-    from the host. `agents` name Agents as subjects: `id@version` for one that
-    executes on the Tenant's default Node, or the full subject of one that
-    executes elsewhere. Every Agent subject belongs to this Tenant's local
-    default Node, even when its subject name identifies a remote Agent. The
-    default Node is read with the credential, so Agent subjects join the policy
-    in a second replacement.
-    Fixtures using the Conductor preserve the subjects and their groups and
-    roles installed when the Tenant was created.
-    """
+    """Issue a credential for a local user and register the selected Agents."""
     tenant = api_request(base, "/api/tenants", {"label": label}, token=administrator_token)["name"]
     policy_path = f"/api/authorization/{tenant}"
     initial = api_request(base, policy_path, token=administrator_token)["bundle"] if preserve_seeded_subjects else {}
@@ -124,22 +111,16 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
         }
         api_request(base, policy_path, {"expected_revision": revision, "bundle": bundle}, token=administrator_token)
 
-    # A non-user subject names its owning Node. Before any credential exists the
-    # Deployment Administrator reads it from the deleted-Node view purge uses.
-    owner = None
-    if subject_kind != "user":
-        owner = next(row for row in api_request(base, f"/api/tenants/{tenant}/nodes?include_deleted=true", token=administrator_token)
-                     if row["default"])["name"]
     subjects = {
         **initial.get("subjects", {}),
-        subject: {"kind": subject_kind, "node": owner},
+        subject: {"kind": "user", "node": None},
         **(extra_subjects or {}),
     }
     replace(subjects, 1)
     credential = issue(tenant, subject)
     if agents:
         node, address = default_node(base, tenant, token=credential["token"])
-        subjects.update({(agent if "/agents/" in agent else f"{address}/agents/{agent}"): {"kind": "agent", "node": node} for agent in agents})
+        subjects.update({f"{address}/agents/{agent}": {"kind": "agent", "node": node} for agent in agents})
         replace(subjects, api_request(base, policy_path, token=administrator_token)["revision"])
     return tenant, credential
 
@@ -151,59 +132,8 @@ def approve(base, tenant, token, entries):
     api_request(base, f"/api/authorization/{tenant}/catalog/approvals", {"node": node, "approvals": approvals}, token=token)
 
 
-def deployment_key_id(endpoint):
-    """The key ID the Deployment at `endpoint` publishes at `/.well-known/aidash`."""
-    return api_request(endpoint, "/.well-known/aidash")["key"]["id"]
-
-
-def register_node(base, tenant, source_address, endpoint, administrator, reachable=None):
-    """Let the Tenant's default Node accept `source_address`, reached at `endpoint`.
-
-    Only a Tenant Administrator registers a Node (#484), so `administrator` is
-    a `BrowserSession` acting through the Tenant's Mapping (see
-    `oidc_fixture.tenant_administrator`). The registration pins the key the
-    Deployment at `endpoint` publishes now, and allows atomic transactions. A
-    registration that exists is replaced. `reachable` is where this script can
-    read the key from when `endpoint` is only reachable from inside the cluster.
-    """
-    node = next(node for node in administrator.api(f"/api/tenants/{tenant}/nodes") if node["default"])["name"]
-    path = f"/api/tenants/{tenant}/nodes/{node}/registrations"
-    existing = [row for row in administrator.api(path) if row["source_node"] == source_address]
-    return administrator.api(path, {"source_node": source_address, "endpoint": endpoint, "key_id": deployment_key_id(reachable or endpoint),
-                                    "atomic_transactions": True, "enabled": True, "expected_revision": existing[0]["revision"] if existing else 0})
-
-
-DEFAULT_FEDERATION_TOOLS = ["task_create", "deliverable_note", "thread_message", "thread_read", "thread_observe",
-                            "memory_list", "memory_grep", "memory_read", "memory_amend", "human_request",
-                            "skill_asset_read"]
-
-
-def list_federation_tools(base, tenant, source_address, administrator, tools, hosts=()):
-    """Add `tools` (names or patterns) to both Federation tool lists of the default Node's registration of
-    `source_address` (ADR 0139): the Request this Node sends it and the Allowance it grants it. A scenario
-    calls this on both Nodes, since a remote Run uses only what both lists name. Returns the record."""
-    node = next(node for node in administrator.api(f"/api/tenants/{tenant}/nodes") if node["default"])["name"]
-    path = f"/api/tenants/{tenant}/nodes/{node}/registrations"
-    record = next(row for row in administrator.api(path) if row["source_node"] == source_address)
-    request = record["tool_request"]
-    lists = {"revision": record["revision"],
-             "request": {"tools": sorted(set(request["tools"]) | set(tools)), "hosts": sorted(set(request["hosts"]) | set(hosts))},
-             "allowance": sorted(set(record["tool_allowance"]) | set(tools)),
-             "block": record["tool_block"]}
-    encoded = urllib.parse.quote(source_address, safe="")
-    status, parsed = administrator.call("PUT", f"{path}/{encoded}/tool-lists", lists)
-    if status >= 400:
-        raise RuntimeError(f"{path}/{encoded}/tool-lists answered {status}: {parsed}")
-    return parsed
-
-
 def generate_deployment_key(binary, directory, env, hosted_model_origins=()):
-    """Create a Deployment Key in `directory` and return the settings directory that names it.
-
-    Federation is on unless the settings turn it off; a Deployment federates
-    once its `[deployment.key]` file exists. `hosted_model_origins` declares
-    model servers the Deployment runs itself (ADR 0104).
-    """
+    """Create a Deployment Key and return its settings directory."""
     directory = pathlib.Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "base.toml").write_text(f'[deployment]\nhosted_model_origins = {json.dumps(list(hosted_model_origins))}\n\n'
@@ -246,14 +176,6 @@ def reconcile_uncertain_http(base, run_id, effects, token):
 FIXTURE_TOOLS = ("research-http", "http-runner-tool", "mcp-runner-tool")
 
 
-def fixture_approval(request):
-    """Whether `request` is a pending approval of the owned fixture's exact external call."""
-    return request.get("response") is None and request.get("kind") == "APPROVAL_REQUIRED" and any(
-        (request.get("prompt") or "").startswith(f"Approve this exact external tool action once? Tool: {tool}@")
-        for tool in FIXTURE_TOOLS
-    )
-
-
 def page_items(base, path, token):
     first_path = path
     while True:
@@ -263,10 +185,6 @@ def page_items(base, path, token):
         if cursor is None:
             return
         path = first_path + ("&" if "?" in first_path else "?") + f"cursor={urllib.parse.quote(cursor, safe='')}"
-
-
-def latest_task_run(base, task, token):
-    return next(iter(api_request(base, f"/api/tasks/{task}/executions", token=token)["items"]), None)
 
 
 def task_runs(base, task, token):
@@ -307,21 +225,6 @@ def verify_actix_recovery(base, actix_id, before_run_id, before_actix_key, recon
     events = api_request(base, "/api/events", token=token)["events"]
     assert any(e["kind"] == "execution.recovered" and e["data"].get("run_id") == recovered["id"] for e in events)
     return recovered
-
-
-def approve_fixture_external_requests(base, token):
-    """Approve only the owned fixture's exact external-call continuations of Runs executing for another Node.
-
-    Such a Run asks this Node through a human request; a Run on this Node raises a Tool call
-    approval, which approve_fixture_tool_calls answers.
-
-    An answer that does not arrive is answered again on the next poll; a second
-    answer to an approval that was already answered is refused with 409.
-    """
-    for request in page_items(base, "/api/human-requests", token):
-        if fixture_approval(request):
-            api_request(base, f"/api/human-requests/{request['id']}/answer", {"approved": True}, token=token)
-            print(f"--- approved {request['id']}", flush=True)
 
 
 def approve_fixture_tool_calls(base, token):
@@ -500,9 +403,7 @@ def researcher_address(discovery):
 
 
 class Fixture:
-    def __init__(self, node_a=None, node_b=None):
-        self.node_a = node_a
-        self.node_b = node_b
+    def __init__(self):
         self.effects = {}
         self.requests = collections.Counter()
         self.lock = threading.Lock()
@@ -547,10 +448,8 @@ class Fixture:
                 for framework in ["Axum", "Actix", "Rocket"]:
                     call("task_create", {"title": framework, "description": f"Research {framework} and cite findings", "requirements": {"capability": "web.search", "language": "ja"}})
             elif pending:
+                node = researcher_address(next(value for name, value in tools if name == "agent_discover"))
                 for result in pending:
-                    node = self.node_b if result["title"] == "Actix" else self.node_a
-                    if node is None:
-                        node = researcher_address(next(value for name, value in tools if name == "agent_discover"))
                     call("task_delegate", {"task_id": result["id"], "node_id": node,
                                            "agent": {"id": "researcher", "version": "1.0.0"}})
             elif any(child["status"] != "COMPLETED" for child in children.values()):
@@ -568,8 +467,6 @@ class Fixture:
                 if not calls:
                     assert results.keys() == children.keys(), "Every child Task must have a readable Completion Message"
                     text = "Axum・Actix・Rocketの調査が完了しました。各エージェントの成果物を統合しました。\n\n" + "\n".join(results.values())
-        elif current["identity"]["agent_id"] == "aidash.conductor":
-            text = "The default Node received the request."
         elif not any(name == "research_lookup" for name, _ in tools):
             call("research_lookup", {"topic": task["title"]})
         else:
@@ -650,7 +547,7 @@ WORKER_LOGIN = "aidash_worker"
 
 def provision(database, psql):
     """Create a disposable database with the installed workload roles and extensions."""
-    psql("aidash_a", f"CREATE DATABASE {database} OWNER aidash_owner TEMPLATE template0")
+    psql("aidash_workspace", f"CREATE DATABASE {database} OWNER aidash_owner TEMPLATE template0")
     psql(database, (ROOT / "deploy/postgres/workload-roles.sql").read_text())
     psql(database, "CREATE EXTENSION pg_trgm WITH SCHEMA public; CREATE EXTENSION vector")
 
@@ -750,7 +647,11 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dashboard", action="store_true", help="Submit the golden path goal through Chromium instead of the API")
     mode.add_argument("--browser-suite", action="store_true", help="Run the browser suite, except @golden-path specs, after the setup alone")
-    args = parser.parse_args()
+    run_scenarios(parser.parse_args(), [run_acceptance])
+
+
+def run_scenarios(args, scenarios):
+    """Run each scenario in isolation on one disposable PostgreSQL and NATS pair."""
     from workload_fixture import prepare_services
 
     run_id = uuid.uuid4().hex[:12]
@@ -761,7 +662,7 @@ def main():
             **os.environ, "AIDASH_TEST_PKI": str(workload_root),
             "AIDASH_POSTGRES_PORT": os.environ.get("AIDASH_POSTGRES_PORT", "0"),
             "AIDASH_NATS_PORT": os.environ.get("AIDASH_NATS_PORT", "0"),
-            "AIDASH_FIXTURE_DATABASE": "aidash_a",
+            "AIDASH_FIXTURE_DATABASE": "aidash_workspace",
         }
         compose = ["docker", "compose", "-f", str(ROOT / "tests/fixtures/compose.yaml"),
                    "-p", f"aidash-acceptance-{run_id}"]
@@ -780,7 +681,23 @@ def main():
         try:
             subprocess.run([*compose, "up", "--build", "-d", "--wait", "postgres", "nats"],
                            cwd=ROOT, env=environment, check=True)
-            run_acceptance(args, run_id, psql, workload_root, port("postgres", 5432), port("nats", 4222))
+            ports = port("postgres", 5432), port("nats", 4222)
+
+            def services():
+                ids = subprocess.check_output([*compose, "ps", "-q"], cwd=ROOT, env=environment, text=True).split()
+                assert len(ids) == 2, ids
+                status = subprocess.check_output(
+                    ["docker", "inspect", "--format", "{{.Id}} {{.RestartCount}} {{.State.Running}}", *ids],
+                    text=True,
+                ).splitlines()
+                assert all(row.endswith(" 0 true") for row in status), status
+                return sorted(status)
+
+            initial = services() if len(scenarios) > 1 else None
+            for scenario in scenarios:
+                scenario(args, uuid.uuid4().hex[:12], psql, workload_root, *ports)
+                if initial is not None:
+                    assert services() == initial, "a fixture service was replaced"
         finally:
             subprocess.run([*compose, "down", "--volumes"], cwd=ROOT, env=environment, check=False)
 
@@ -823,10 +740,6 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
             SERVER_LOGIN: issuer_environment(workload_root, directory / "server"),
             WORKER_LOGIN: {"AIDASH_WORKLOAD_DIR": str(workload_root / "worker")},
         }
-    # Each Node uses a disposable PostgreSQL Provider Credential Store.
-    # The private OIDC issuer lets this script log in as a Tenant Administrator:
-    # Node Registrations and Peer Mappings need a browser Mapping, which neither
-    # a Deployment Administrator token nor a Subject Credential can stand in for (#484).
     issuer = IdentityProvider(pathlib.Path(profile_directory.name))
     issuer.__enter__()
     # A session outlives the whole run, however long the browser phase takes.
@@ -839,19 +752,10 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
     provider_credential_keys = {"AIDASH_PROVIDER_CREDENTIAL_SETTINGS": str(provider_credentials),
                                 "AIDASH_PROVIDER_FINGERPRINT_KEY": secrets.token_hex(32),
                                 "AIDASH_PROVIDER_STORE_MASTER_KEY": secrets.token_hex(32)}
-    # The research cluster runs on Node A alone; scoped_golden_path covers
-    # execution across Nodes.
-    fixture = Fixture(node_a, node_a)
+    fixture = Fixture()
     fixture_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), fixture.handler())
     threading.Thread(target=fixture_server.serve_forever, daemon=True).start()
     fixture_url = f"http://127.0.0.1:{fixture_server.server_port}"
-    # Keyless model endpoints on loopback reach only origins the Deployment
-    # permits, so bind the scoped branch's provider socket before launch and
-    # hold it until the provider takes it over; no other process can claim
-    # the permitted port in between.
-    scoped_provider_socket = socket.socket()
-    scoped_provider_socket.bind(("127.0.0.1", 0))
-    scoped_provider_port = scoped_provider_socket.getsockname()[1]
     # The dashboard specs reach their Keyless model and embedding fixtures
     # through these ports, one per spec (web/tests/keyless-ports.ts). Each is
     # held from now on and forwarded to the port its spec publishes.
@@ -862,17 +766,7 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
         held.bind(("127.0.0.1", 0))
         browser_provider_proxies.append(KeylessFixtureProxy(held, pathlib.Path(keyless_upstreams.name) / str(index)))
     browser_provider_ports = [proxy.server_address[1] for proxy in browser_provider_proxies]
-    # Registering a Node of another Deployment at a loopback endpoint needs that
-    # origin permitted too: both Nodes, and the two ports scoped_golden_path
-    # puts its observing proxies on (each held until its proxy takes it over).
-    scoped_proxy_sockets = []
-    for _ in range(2):
-        held = socket.socket()
-        held.bind(("127.0.0.1", 0))
-        scoped_proxy_sockets.append(held)
-    keyless_origins = ",".join([fixture_url, f"http://127.0.0.1:{scoped_provider_port}", base_a, base_b,
-                                *(f"http://127.0.0.1:{socket_.getsockname()[1]}" for socket_ in scoped_proxy_sockets),
-                                *(f"http://127.0.0.1:{port}" for port in browser_provider_ports)])
+    keyless_origins = ",".join([fixture_url, *(f"http://127.0.0.1:{port}" for port in browser_provider_ports)])
     stream_events = []
     nats_proxy = NatsProxy(nats_port)
     # Each Node's Tenant subject credential, by base URL.
@@ -881,18 +775,13 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
     framework_keys = {}
 
     approval_stop = threading.Event()
-    local_approvals = threading.Event()
-    local_approvals.set()
     approval_errors = []
 
     def approve_fixture_calls():
         # Poll the bounded approval inbox while the workflow runs.
         while not approval_stop.wait(2):
-            if not local_approvals.is_set():
-                continue
             for base, token in list(tokens.items()):
                 try:
-                    approve_fixture_external_requests(base, token)
                     approve_fixture_tool_calls(base, token)
                 except OSError as error:
                     # A deliberately unavailable/restarting Node has no approval authority.
@@ -936,7 +825,6 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
         # Browser fixtures create audit/history pages in bursts alongside UI polling.
         env["AIDASH_API_RATE_BURST"] = os.environ.get("AIDASH_API_RATE_BURST", "1000")
         env["AIDASH_CAPABILITY_PROFILE"] = str(profiles[node])
-        # Each Deployment holds its own Deployment Key, which it signs Federation tokens with.
         if keyed:
             env["REINHARDT_SETTINGS_DIR"] = str(key_directories[node])
         env.update(provider_credential_keys)
@@ -963,7 +851,7 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
         for proxy in browser_provider_proxies:
             proxy.start()
         browser_report = logs / "browser-report.json"
-        browser_env = {**os.environ, "PLAYWRIGHT_JSON_OUTPUT_FILE": str(browser_report), "AIDASH_E2E_URL": base_a, "AIDASH_E2E_REMOTE_URL": base_b, "AIDASH_E2E_KEYLESS_PORTS": ",".join(map(str, browser_provider_ports)), "AIDASH_E2E_KEYLESS_UPSTREAMS": keyless_upstreams.name, "AIDASH_E2E_TOKEN": tokens[base_a], "AIDASH_E2E_TENANT": tenant_a, "AIDASH_E2E_SUBJECT": "alice", **host_issuer_env(pathlib.Path(args.binary).resolve().parent / "manage", node_env(node_a, db_a, port_a, SERVER_LOGIN))}
+        browser_env = {**os.environ, "PLAYWRIGHT_JSON_OUTPUT_FILE": str(browser_report), "AIDASH_E2E_URL": base_a, "AIDASH_E2E_KEYLESS_PORTS": ",".join(map(str, browser_provider_ports)), "AIDASH_E2E_KEYLESS_UPSTREAMS": keyless_upstreams.name, "AIDASH_E2E_TOKEN": tokens[base_a], "AIDASH_E2E_TENANT": tenant_a, "AIDASH_E2E_SUBJECT": "alice", **host_issuer_env(pathlib.Path(args.binary).resolve().parent / "manage", node_env(node_a, db_a, port_a, SERVER_LOGIN))}
         browser_env["AIDASH_E2E_DEPLOYMENT_ADMINISTRATOR_TOKEN"] = administrator_tokens[base_a]
         lifecycle_stop = threading.Event()
         lifecycle_errors = []
@@ -1097,12 +985,10 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
         provision(db_a, psql)
         provision(db_b, psql)
         for node, database, port in [(node_a, db_a, port_a), (node_b, db_b, port_b)]:
-            # Work from a Node of another Deployment runs under the strictest
-            # Data Protection Level, which no Tenant Keyless endpoint meets
-            # (ADR 0104), so each Node declares the scoped model server its own.
             key_directories[node] = generate_deployment_key(
-                args.binary, pathlib.Path(profile_directory.name) / f"deployment-key-{port}", node_env(node, database, port, OWNER_LOGIN, keyed=False),
-                hosted_model_origins=[f"http://127.0.0.1:{scoped_provider_port}"])
+                args.binary, pathlib.Path(profile_directory.name) / f"deployment-key-{port}",
+                node_env(node, database, port, OWNER_LOGIN, keyed=False),
+            )
         migrate(node_a, db_a, port_a)
         migrate(node_b, db_b, port_b)
         launch(node_a, db_a, port_a, "server")
@@ -1121,7 +1007,6 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
         tokens.update({base_a: subject_a["token"], base_b: subject_b["token"]})
         tenants = {base_a: tenant_a, base_b: tenant_b}
         _, address_a = default_node(base_a, tenant_a, tokens[base_a])
-        fixture.node_a = fixture.node_b = address_a
 
         def register(base, entries):
             for entry in entries:
@@ -1146,7 +1031,7 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
         assert {a["node_id"] for a in discovered["agents"]} == {address_a}
         threading.Thread(target=sse, daemon=True).start()
         worker_a = launch(node_a, db_a, port_a, "worker")
-        remote_worker = launch(node_b, db_b, port_b, "worker")
+        launch(node_b, db_b, port_b, "worker")
         threading.Thread(target=approve_fixture_calls, daemon=True).start()
         threading.Thread(target=watch_slow_sessions, daemon=True).start()
         if args.browser_suite:
@@ -1165,7 +1050,6 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
             created = start_agent(base_a, "Rustフレームワークの競合調査", "Rust製Webフレームワークについて競合調査して", "coordinator")
         thread = created["id"]
         # The coordinator waits for both sibling Runs before delegating Actix.
-        # Like scoped recovery (#321), this waits for progress, not a latency bound.
         if not fixture.remote_effect_started.wait(300):
             diagnose(base_a, tokens[base_a], tenant_a, thread, db_a, psql)
             raise AssertionError("The Actix research tool was never invoked")
@@ -1233,20 +1117,8 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
             result = wait_for(lambda base=base, plugin_thread=plugin_thread, task_id=plugin_conversation["task"]["id"]: next((t for t in api_request(base, f"/api/threads/{plugin_thread}", token=tokens[base])["tasks"] if t["id"] == task_id and t["status"] == "COMPLETED"), None), label=agent_id)
             assert result["status"] == "COMPLETED"
             plugin_runs.append(agent_id)
-        # This branch is mandatory: legacy recovery alone cannot establish
-        # subject-scoped authority or the remote grant/admission contract.
-        from scoped_golden_path import verify
-        # Scoped scenarios own their exact Home approval poller; completed local
-        # fixtures do not need a second full-state poller during fault injection.
-        local_approvals.clear()
-        scoped = verify(base_a, base_b, node_a, node_b, remote_worker, scoped_provider_socket,
-                        lambda: launch(node_b, db_b, port_b, "worker"),
-                        lambda: {"admissions": int(psql(db_b, queries["remote_admissions"])),
-                                 "bindings": int(psql(db_a, queries["remote_bindings"]))},
-                        scoped_proxy_sockets, issue_a, issue_b, administrator, administrator_tokens)
         report = {"node_a": base_a, "node_b": base_b, "node_ids": [node_a, node_b], "thread_id": thread, "tasks": len(snapshot["tasks"]), "completion_messages": len(completion_messages(snapshot)), "external_effects": len(fixture.effects), "tool_requests": dict(fixture.requests), "provider_calls": dict(fixture.provider_calls), "recovered_run_id": recovered["id"], "sse_events": len(stream_events), "database_a": db_a, "database_b": db_b, "goal_entry": "dashboard" if args.dashboard else "api", "nats_outage_startup_and_recovery": "passed", "events_queued_during_outage": pending_events, "additional_plugins": plugin_runs}
-        report.update(source=source, binary_sha256=binary_sha256, scoped_remote_execution=scoped)
-        local_approvals.set()
+        report.update(source=source, binary_sha256=binary_sha256)
         if args.dashboard:
             report["browser_scenarios"] = browser(["--grep", "@golden-path"])
         assert not approval_errors, approval_errors
@@ -1277,7 +1149,7 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
         for file in files:
             file.close()
         for db in [db_a, db_b]:
-            psql("aidash_a", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+            psql("aidash_workspace", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
         (ROOT / "private/e2e-ready.json").unlink(missing_ok=True)
         issuer.__exit__(None, None, None)
         profile_directory.cleanup()
