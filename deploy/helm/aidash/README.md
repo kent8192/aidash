@@ -609,8 +609,9 @@ grows above 80 % of the request and shrinks from the 10-minute peak, never
 outside the 100m / 256 MiB floor and the capacity. Every Task operation carries
 its Task and Pod generations.
 The Runner observes Pods every 10 seconds. The server advances the generation
-after 30 seconds without a renewal. A Pod idles after five minutes and resumes
-with its existing claim. An active time-limited Background process or Live preview
+after 30 seconds without a renewal. A Pod stops five minutes after its last
+command, once its files are saved, and the next command restores them on a
+fresh Pod. An active time-limited Background process or Live preview
 keeps it running. The warm pool is scoped to a Space and image for 30 minutes
 after Task activity. Set `execution.pods.warmPoolSize` to 0–16 (default 2).
 
