@@ -549,11 +549,12 @@ sys.exit(101)
             self.assertIn("Failed test binaries: first", result.stderr)
 
     def test_workflows_run_every_test_binary_after_one_fails(self):
-        # Selecting one binary with --test or --lib leaves nothing to hide.
+        # Selecting one binary with --test or --lib leaves nothing to hide,
+        # and --no-run only compiles binaries without executing tests.
         for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
             for number, line in enumerate(workflow.read_text().splitlines(), 1):
                 command = line.partition("cargo test ")[2]
-                if not command or {"--test", "--lib"} & set(command.split()):
+                if not command or {"--test", "--lib", "--no-run"} & set(command.split()):
                     continue
                 self.assertIn("--no-fail-fast", command, f"{workflow.name}:{number}")
 
