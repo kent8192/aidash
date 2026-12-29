@@ -991,9 +991,11 @@ async fn an_open_request_refuses_idle_waits_and_the_second_refusal_pauses_the_co
 		}),
 		"{prompts:?}"
 	);
-	// The first refused turn end comes back as Goal feedback naming it.
+	// The first refused turn end comes back as Goal feedback naming it. The
+	// refused wait quotes the same words, so the notice tells them apart.
 	let feedback = format!("Conductor Requests still need a decision: {id}.");
-	assert!(prompts.iter().any(|text| text.contains(&feedback)));
+	let refused_turn_end =
+		|text: &&String| text.contains("conductor_turn_end_refused") && text.contains(&feedback);
 	// The Root's own Intervention, open until a person acts.
 	let kinds = texts(
 		&s,
@@ -1003,13 +1005,7 @@ async fn an_open_request_refuses_idle_waits_and_the_second_refusal_pauses_the_co
 	.await;
 	assert_eq!(kinds, ["conductor_requests_unresolved"]);
 	// No third model call: the pause stops the model, not another refusal.
-	assert_eq!(
-		prompts
-			.iter()
-			.filter(|text| text.contains(&feedback))
-			.count(),
-		1
-	);
+	assert_eq!(prompts.iter().filter(refused_turn_end).count(), 1);
 }
 
 /// 4. Two requests open; adopting one Proposal commits and the Conductor goes

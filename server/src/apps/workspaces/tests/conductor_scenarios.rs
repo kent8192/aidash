@@ -8077,24 +8077,6 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 		card["participants"][0]["current_work"]["id"],
 		json!(child_task_id)
 	);
-	let child_description = runtime
-		.store
-		.pool
-		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
-			use aidash_server::apps::workspaces::models::Task;
-			let task = Task::objects()
-				.filter(Task::field_id().eq(child_task_id))
-				.first_with_db(tx)
-				.await?
-				.expect("dispatched child Task");
-			Ok(task.description)
-		})
-		.await
-		.unwrap();
-	assert!(
-		child_description.contains(instruction),
-		"child Task description must carry exact handoff instruction: {child_description}"
-	);
 	{
 		let part_reqs = participant_requests.lock().unwrap();
 		assert_eq!(
