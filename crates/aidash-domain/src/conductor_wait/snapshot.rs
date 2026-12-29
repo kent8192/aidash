@@ -1,7 +1,13 @@
 use super::{
 	AllowedWait, ConductorWaitDenial, ConductorWaitIntent, ConductorWaitPermit, DeniedWait,
 };
-use crate::{conductor_request::ConductorRequestLedger, topology::team::deadlock::WaitGraph};
+use crate::{
+	conductor_request::ConductorRequestLedger,
+	topology::{
+		team::deadlock::{ConductorWaitGaps, ProgressGap, UnprovenWait, WaitGraph},
+		work_queue::QueueOutlook,
+	},
+};
 
 /// One consistent read of a Card: its Conductor Request ledger and its
 /// Card-wide wait graph, taken in the transaction that will commit the wait.
@@ -9,6 +15,7 @@ use crate::{conductor_request::ConductorRequestLedger, topology::team::deadlock:
 pub struct CardWaitSnapshot<'ledger> {
 	ledger: &'ledger ConductorRequestLedger,
 	graph: WaitGraph,
+	queues: Vec<QueueOutlook>,
 }
 
 impl<'ledger> CardWaitSnapshot<'ledger> {
@@ -18,7 +25,18 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 	/// waits on the Conductor.
 	pub fn new(ledger: &'ledger ConductorRequestLedger, mut graph: WaitGraph) -> Self {
 		graph.add_conductor_requests(ledger);
-		Self { ledger, graph }
+		Self {
+			ledger,
+			graph,
+			queues: Vec::new(),
+		}
+	}
+
+	/// Let a wait also rest on the Work Queues of the teams it is for. The
+	/// awaited Tasks are the seats of a team, so no item is ever among them.
+	pub fn with_queues(mut self, queues: Vec<QueueOutlook>) -> Self {
+		self.queues = queues;
+		self
 	}
 
 	pub fn ledger(&self) -> &'ledger ConductorRequestLedger {
@@ -57,7 +75,10 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 		let targets = awaits.as_deref().unwrap_or_default();
 		let open_requests = self.ledger.conductor_may_wait().err().unwrap_or_default();
 		let cycle = self.graph.check_hypothetical_conductor_wait(targets);
-		let gaps = self.graph.find_unresolvable_for_conductor_wait(targets);
+		let mut gaps = self.graph.find_unresolvable_for_conductor_wait(targets);
+		if awaits.is_some() {
+			self.rest_on_queues(&mut gaps);
+		}
 		let denial = ConductorWaitDenial {
 			card,
 			denied,
@@ -76,6 +97,35 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 			Ok(ConductorWaitPermit::grant(card, allowed))
 		} else {
 			Err(Box::new(denial))
+		}
+	}
+
+	/// A queue that goes on without the Conductor backs its wait, whatever other
+	/// items or the seats that wait for the queue stand still. When nothing backs
+	/// the wait, the denial names the items that stand still.
+	fn rest_on_queues(&self, gaps: &mut ConductorWaitGaps) {
+		let mut still = Vec::new();
+		for queue in &self.queues {
+			let items = self
+				.graph
+				.find_unresolvable_for_conductor_wait(&queue.under_way);
+			if queue.starts || items.progress_proven {
+				gaps.progress_proven = true;
+				gaps.missing_progress.retain(|gap| !queue.explains(gap));
+				gaps.missing_join_branches
+					.retain(|gap| !queue.explains(gap));
+				continue;
+			}
+			still.extend(items.missing_progress);
+			still.extend(queue.held.iter().map(|item| UnprovenWait {
+				node: item.clone(),
+				terminal_blocker: item.clone(),
+				path: Vec::new(),
+				gap: ProgressGap::ConductorOnly,
+			}));
+		}
+		if !gaps.progress_proven {
+			gaps.missing_progress.extend(still);
 		}
 	}
 }
