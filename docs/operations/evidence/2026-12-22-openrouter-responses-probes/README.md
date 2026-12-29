@@ -17,7 +17,7 @@ default to it.
 
 **Two models are exceptions and default to `chat`:** Claude Sonnet 5.6 and
 Gemini 3.1 Flash Lite. A family gets `responses` only for what this evidence
-established, and their Tenant Cache Salt was not (see that section). They may
+established, and their cache salt isolation was not (see that section). They may
 move once a repeat of the `salt` group shows it.
 
 In-history exposure (`additional_tools`, #1487) **failed** on this route.
@@ -81,7 +81,7 @@ From GPT-6.2 on, top-level instructions are therefore billed uncached on every
 step, and the current placement avoids it. GPT-5.6, GPT-6, GPT-6.1, Claude
 Haiku 5.5 and Gemini 3.8 Flash showed no difference.
 
-## Tenant Cache Salt
+## Cache salt isolation
 
 A repeated body read its cache, and the same body under another salt line read
 nothing, on GPT-6 Luna, GPT-6.1 Terra, GPT-6.2 Sol, GPT-6.3 Astra, GPT-5.6
@@ -207,8 +207,8 @@ Chat and GPT-6.1 Terra over Responses. Their cause is not established. The test
 stopped at a miss then; it now allows one per loop. A last run of all eight
 cases on the final code passed.
 
-A Tenant at Zero Data Retention that uses Gemini 3.8 Flash, which has Safety
-Retention routes only, was refused before any inference on both APIs. No log
+A request with Zero Data Retention for Gemini 3.8 Flash, which has only Safety
+Retention routes, was refused before any inference on both APIs. No log
 line held the API key.
 
 ## Refusals by Claude Sonnet 5.6
@@ -222,7 +222,7 @@ no cost. Its rows above come from the calls it accepted.
 - Claude Opus and Fable, GPT-5.6 Sol and Terra, and Gemini models other than
   the three called. They take their family's default without a call of their
   own.
-- The Tenant Cache Salt of Claude Sonnet 5.6 and Gemini 3.1 Flash Lite. They
+- The cache salt isolation of Claude Sonnet 5.6 and Gemini 3.1 Flash Lite. They
   default to `chat`.
 - Audio on GPT-5.6 and GPT-6 models other than Astra. They stay on `chat` when
   they declare audio.

@@ -1,79 +1,102 @@
 # v0.1.0 nonfunctional release requirements
 
-Status: **decision draft**, 2026-09-28. The [Notion nonfunctional page](https://app.notion.com/p/3e172fa877aa809a9223edf57a313dc5) was blank when this draft was prepared. This document defines measurement and evidence contracts, and lists product and operations decisions that must be agreed before it can become a release gate. Source inspection used `8c8b10f05a89e50b3ad99f9dc8444a331c9abd25`; no load, availability, or restore acceptance run is claimed here. Issue #73 tracks approval and evidence. Issue #67 separately controls any change to the mandatory v0.1.0 functional scope.
+This draft defines checks and evidence. Issue #73 tracks the outstanding
+decisions and results. No release candidate passes by meeting a local
+fixture's defaults. Record each run's Git revision, image digests,
+environment, date, responsible person, report location, and outcome.
+Keep failures and omissions visible.
 
-## Deployment and workload boundary (NFR-PROFILE-001)
+## Deployment and workload (NFR-PROFILE-001)
 
-The local Compose and kind installations are development profiles. They use fixture credentials, local volumes and disposable data, and have no availability claim. The release candidate profile is two independently identified Aidash Nodes on Kubernetes, with separate PostgreSQL databases, server and worker roles, persistent JetStream and PostgreSQL-native memory with pgvector/PGroonga and an independently retained Home recovery ledger, protected secrets, and reachable TLS peer endpoints. The [orchestration runbook](../orchestration.md) describes the deployed components. The current `scripts/test-cluster.sh` scenario exercises four tasks, four artifacts and three external effects; that is a functional fixture, not a supported workload size or a throughput benchmark.
+Use fixture credentials and disposable data in Compose and kind. For a
+release claim, record the manifest, resource limits, region, network,
+PostgreSQL and storage settings, model routes, Worker limits, and KEDA
+configuration. Agree on seeded volume, concurrent sessions, Workspaces,
+Tasks, and Runs. Exercise those limits together. Include two independent
+Workspaces and run the [isolation checks](database.md).
 
-Before claiming a supported profile, record the exact deployment manifest and resource limits, replica counts, PostgreSQL/JetStream and external memory-ledger topology, region, network, model/embedding fixtures, image digests and tested revision. Approve concurrent human sessions, active Agents, concurrent runs, and the supported Node count. Test those maxima together rather than extrapolating from HTTP rate or worker-slot defaults. Larger scale and other cloud/topology combinations remain unverified until measured. This boundary does not remove the mandatory A2A, authorization, transaction or six-capability release gates.
+## Latency and throughput (NFR-PERF-001)
 
-The GCP profile uses shared GKE Standard and pinned upstream gVisor on Ubuntu
-Cluster Nodes. Its single-attach ledger, PostgreSQL, NATS and Runner journal
-recover through rescheduling and disk reattachment, with a service pause.
-Cluster Node loss and drain leave unproven in-flight operations uncertain.
-The gated idle seal drains server and worker while retaining the Runner for the
-final activity observation; work admitted after the last idle observation can
-be interrupted even without `force`. Real GKE loss/reattachment and full release
-acceptance remain unverified until their approved drills run.
+Agree on p50, p95, p99, sustained successful requests per second, and
+error limits for each journey. Cover authenticated reads, Task changes,
+Board updates, search, and stream connection and replay. Measure model
+and external tool latency separately. Include admission, queueing,
+database time, and response serialization in service latency.
 
-## Service behavior and performance
+Use fixed data and an agreed warm-up and steady-load duration. Repeat at
+least three times. Record request counts, successes, 4xx and 5xx responses,
+timeouts, latency distributions, and resource saturation. Check every
+agreed limit in each repetition. Keep the [Plugin benchmark](../evaluation/plugin-benchmark.md)
+separate from HTTP load testing.
 
-**NFR-PERF-001 — Latency and throughput.** Agree p50/p95/p99 and minimum sustained successful requests per second separately for authenticated thread reads, task mutations, scoped federation commands, semantic search and SSE connection/replay. Report provider inference and external Tool latency separately; do not hide Aidash admission, policy, database, queue or serialization time. Use fixed seeded data and the approved NFR-PROFILE-001 concurrency; warm up, then run at steady load for an agreed duration at least three times. Report each run's requests, successes, 4xx/5xx, timeouts, latency histogram, resource saturation and traceable revision. A run passes only if **every** metric's agreed limit holds in each repetition. The targets and load driver remain decisions below.
+## Availability (NFR-AVAIL-001)
 
-**NFR-AVAIL-001 — Availability and dependency outages.** Agree a monthly availability target, the probe endpoint and denominator, the allowed error budget and maintenance treatment for each deployment profile. Count an authenticated representative API journey as available only when its required response is correct; `/live` alone is insufficient. Inject PostgreSQL, JetStream, external memory-ledger, identity-provider and selected model-provider outages independently and restore each. PostgreSQL loss must remove readiness and prevent unsafe writes. JetStream loss must leave a durable PostgreSQL outbox and drain it after recovery. Loss, corruption or closure of the external memory ledger must make native memory unavailable without unauthorized or stale fallback. Projection failures require rebuilding from current PostgreSQL authority. OIDC outage behavior follows the [authorization contract](../authorization.md), including the limits of generic OIDC, which reports no account status, and of GCIP Account Status. External inference may fail or pause explicitly; its availability is measured separately from the Aidash API. No outage is counted as passed until durable work and user-visible status are reconciled.
+Set the monthly availability target, error budget, maintenance treatment,
+and probe schedule per deployment. Check a complete authenticated journey.
+A healthy listener alone cannot establish availability.
 
-## Recovery, retention and protection
+Interrupt PostgreSQL, the broker, the identity provider, a model route,
+and storage independently. Check readiness, blocked writes, outstanding
+delivery, and recovery after each interruption. Check that access failures
+cannot disclose stale results. [Exercise KEDA](worker-activation-verification.md)
+and record the delay from actionable demand to the first Worker step.
+Reconcile durable outcomes with what users see.
 
-**NFR-DR-001 — Backup and restore.** The #435 decisions (2026-10-20) support zone loss through regional disks (ADR 0067) and failed updates through a quiesced Pre-update Backup (ADR 0082). Region loss is an accepted risk. The failed-update target is RPO = update start, with no acknowledged write after the seal, and RTO = 2 hours. A Pre-update Backup is restorable only before any writer resumes; later failures are repaired forward. Zone recovery permits a service pause for rescheduling/reattachment and depends on standby-zone capacity; its real-cluster drill remains required. The daily backup is a last resort. Its one-Node RPO 24 hours / RTO 4 hours takes effect only after #433 supplies rewind continuity. The clock begins at the fault; RPO compares the last _verified restorable_ state to the last acknowledged write, and RTO ends only when authorized read, write, execution recovery and semantic search pass. Backups must cover each Node's PostgreSQL data (including tasks, runs, journals, artifacts, policies, source memory, transaction decisions, outbox and cleanup records), JetStream storage or an explicitly validated outbox replay path, PostgreSQL semantic projections or deterministic rebuilding, and each Home's independently retained memory epoch/revision/deletion ledger, deployment configuration and separately protected credentials. Define backup cadence, encryption, off-site copies, immutability, access controls and retention before accepting a target. A database dump alone is not an end-to-end backup.
+## Backup and restore (NFR-DR-001)
 
-Run the [supervised cross-project Pre-update Backup drill](../../enterprise/docs/operations/pre-update-restore-drill.md) once before production activation and quarterly thereafter. Its dedicated project is destroyed after evidence is retained. Secrets are re-provisioned from Secret Manager and the Home ledger is excluded from backup/restoration and retained independently. A successful Backup for GKE Restore alone is not application acceptance. [#562](https://github.com/kent8192/aidash/issues/562) tracks the first run.
+The decisions in #435 cover zone loss with regional disks and failed
+updates with a quiesced pre-update backup. Region loss remains an accepted
+risk. For a failed update, the recovery point is the update start with
+no acknowledged writes after the seal. The recovery time target is two
+hours from the fault. Restore that backup only before any writer resumes.
+After that point, repair forward. A zone loss can interrupt service during
+rescheduling and disk reattachment. Verify standby capacity in a real
+cluster. The daily backup targets of 24 hours of data loss and four hours
+of recovery remain conditional on #433.
 
-The evidence contract remains:
+1. Before production activation and quarterly thereafter, perform the
+   [isolated restore drill](../../enterprise/docs/operations/pre-update-restore-drill.md).
+   Record backup IDs, timestamps, last acknowledged writes, receipt
+   positions, and exact expected Task, Run, and Artifact contents.
+2. Restore the PostgreSQL database, matching object storage, and
+   configuration into an isolated environment. Recover secrets separately.
+   Restore broker state or prove replay from the durable records.
+3. Reconcile current membership, credential revocation, deletion records,
+   and [Workspace Memory](home-ledger-recovery.md) before serving reads.
+   Check allowed and denied access, file digests, search, outstanding
+   deliveries, and [operation receipts](egress.md#reconcile-an-unknown-outcome).
+4. Record the last recovered write, elapsed time, missing and extra
+   records, failed checks, and manual actions. Stop the recovery clock
+   only after authorized reads, writes, execution recovery, and search pass.
 
-1. Record image/revision, topology, backup IDs and timestamps, transaction status, event high-water marks, task/run/artifact IDs, semantic source IDs and a fixture's exact expected contents. Use two independent Node databases. Quiesce new writes and wait for admitted cross-node transactions to finish before taking a coordinated _baseline_ backup; otherwise the two backups have no proven common transaction cut. Preserve the PostgreSQL backup and matching configuration outside the cluster. Record the separate credential-vault version without copying values into evidence.
-2. Restore into a new isolated namespace/cluster with no access to production peers or secrets. Restore both PostgreSQL databases and either matching JetStream storage or an empty broker **only** after verifying the persisted outbox replay path. Preserve each Home's current external memory recovery directory independently; never rewind its epoch/revision/deletion ledger with the database snapshot, replace a missing ledger, or initialize a restored nonempty Home. Full PostgreSQL authority/control rewind remains outside the managed memory-only recovery profile and needs separate continuity validation before native memory can serve. Start compatible migrations/runtime versions and check transaction decisions before reopening work.
-3. Restore credentials through the approved secret manager, then verify authorized and denied API reads, task/run/artifact IDs and contents, transaction status, event replay, pending outbox delivery, and recovery of safe/idempotent work without duplicate external effects. Rebuild missing PostgreSQL semantic projections from current canonical sources under current authority and confirm that deleted/revoked sources stay absent. For managed memory-only recovery, follow [memory recovery](../memory-recovery.md): close the persistent serving gate, restore a valid managed archive against the retained ledger, and reopen only through successful reconciliation. Initialize a recovery directory once only for an empty new-format Home; subsequent bootstrap must use `init-if-missing` to validate and preserve existing state. Unsafe effects require reconciliation rather than automatic replay.
-4. Record last acknowledged and last recovered writes, elapsed time, missing/extra records, failed checks and manual actions. The drill fails if either agreed RPO/RTO is missed or any security, consistency or idempotency check fails. Test a backup newer than the last confirmed cross-node transaction cut separately before allowing online, unquiesced backups to satisfy this requirement.
+## Retention and deletion (NFR-DATA-001)
 
-**Scoped ledger-loss target (#434, accepted 2026-10-23; implemented in #488, live acceptance pending in #562).** With current, unrewound PostgreSQL and GCS safety history intact, loss of the Home ledger disk must not rewind its epoch, revision/digest floors or permanent deletion fences, including conservative floors from failed SQL commits. The target RTO is two hours from the fault through supervised reconstruction, all-bank reconciliation, authorized reads/writes and rejection of deleted or superseded bodies. Schedule body archives for all production banks every six hours, copy them off disk immediately and prune remote copies every fifteen minutes under current bank policies. Keep non-body safety history without expiry while the Home operates. Run the lost-ledger drill before production activation and quarterly afterwards. The [ledger-loss design](home-ledger-recovery.md) and [ADR 0083](../adr/0083-home-recovery-ledger-loss-preserves-the-never-rewind-guarantee.md) define the boundaries and evidence. This scoped target does not approve full-deployment recovery, database rewind (#433), performance or supported-scale targets.
+Set retention periods, legal holds, and deletion deadlines for each data
+class, including logs and backups. Test expiry, withdrawal, failed
+cleanup, retry, and restore. Track recoverable copies in each store.
+Reapply identity erasures after restoring an earlier snapshot. Check that
+withdrawn items disappear from reads before any delayed index rebuild.
+Retain unresolved operations, pending delivery, and required accounting
+records. Workspace deletion must purge the Workspace's secrets.
 
-**NFR-DATA-001 — Retention and deletion.** Approve periods and legal-hold rules separately for thread content/artifacts, execution journals and events, authorization/audit decisions, semantic sources and vectors, recovery snapshots, backup copies and operational logs. Active runs, unresolved transactions, pending outbox entries and outstanding deletion jobs cannot be silently truncated. Deletion must remove authorized source visibility immediately, complete downstream PostgreSQL projection and quoted-body cleanup and backup expiration under the approved schedule, and preserve only explicitly required audit data. Test normal expiry, explicit deletion, restored backups, failed cleanup and retry; record which stores still contain recoverable bytes. Existing semantic tombstones and core working-area cleanup are component behavior, not a global retention policy.
+## Credentials and isolation (NFR-SEC-001)
 
-Display Attributes of External Identities follow the retention basis and Display Erasure in [authorization](../authorization.md#gcip-sign-in). Erasure clears the live database and API views immediately. Earlier values remain in database backups and point-in-time recovery storage until those copies expire under the approved backup schedule. Restoring a copy taken before a Display Erasure restores the erased values and the absence of its trace, so the erasure must be repeated before the restored deployment serves Deployment Administrators.
+Check TLS across trust boundaries, encryption at rest, backup key ownership,
+and least privilege for monitoring and restore identities. Keep secret
+values out of Git, logs, and test evidence. Exercise [credential
+rotation](provider-credential-security-completion.md), Workspace separation,
+and revocation during an active transfer. Repeat after recovering an older
+snapshot.
 
-**NFR-SEC-001 — Data and credential boundary.** Require TLS for public, Federation, database, broker and semantic traffic across trust boundaries; keep `AIDASH_SECRET_*` values in a protected secret manager and out of Registry records, logs, test evidence and Git. Define at-rest encryption and backup-key ownership for the approved profile. Exercise revocation, Peer Mapping changes, tenant isolation, least-privilege backup/metrics access and restore from an old authority snapshot. A restored snapshot may reintroduce earlier permissions; keep the restored deployment isolated until current policy, credentials and Node Registrations are reconciled. The [authorization](../authorization.md) and [HTTP observability](http-observability.md) documents define current mechanisms, not proof that the deployment meets this gate.
+## Alert acceptance (NFR-OBS-001)
 
-## Monitoring and alert acceptance (NFR-OBS-001)
+Compare [HTTP telemetry](http-observability.md) with sanitized logs.
+Include rate limits, timeouts, active streams, demand, Worker retries,
+database saturation, model latency, undelivered outcomes, pending cleanup,
+backup age, and restore failures. Keep identities and raw paths out of
+metric labels.
 
-Scrape the private Prometheus endpoint and correlate request IDs with sanitized logs. Record availability and latency by route/status, 429/503/504 rates, live SSE bodies, worker activity/retries, model header latency, PostgreSQL connection/readiness state, outbox and inbox lag, JetStream delivery, transaction reservations/recovery waits, semantic indexing/cleanup failures, pgvector/PGroonga projection health, external memory-ledger serving gate and pending purge jobs, backup age and failed restore drills. The [HTTP metrics](http-observability.md) cover only part of this list; database/broker/projection/recovery-ledger and backup signals need a documented collector or query. Do not use tenant, subject, run ID, arbitrary path or secret values as metric labels.
-
-For each critical condition, approve threshold, hold time, severity, notification destination, responder and acknowledgment deadline. Inject at least one fault for each dependency and one backup/restore failure. Record the alert firing time, delivery receipt, acknowledgment, linked runbook and resolution signal; an unobserved failure or an alert with no owner fails acceptance. Never infer alert coverage from the mere existence of a metric.
-
-## Decision register
-
-| Decision     | Value required before approval                                                                                                           | Current state                                                                                                                                                            |
-| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Profile size | Nodes, server/worker replicas, concurrent users, active Agents, concurrent runs, seeded data volume and explicit larger-scale exclusions | **Open**; existing two-Node fixture is not a scale result                                                                                                                |
-| Performance  | Per-journey p50/p95/p99, successful throughput, error limits, warm-up and steady-load duration                                           | **Open**; HTTP defaults are protection limits, not SLOs                                                                                                                  |
-| Availability | Monthly target, probe journey, maintenance denominator, dependency ownership and allowed recovery time                                   | **Open**                                                                                                                                                                 |
-| Recovery     | Per-failure RPO/RTO, backup cadence, off-site/encryption requirements, online backup consistency method                                  | **Agreed in #435** for zone loss and failed updates; drill pending, daily one-Node target conditional on #433. #434's scoped ledger-only target is agreed but unverified |
-| Retention    | Period and deletion deadline for every data class, legal holds, backup expiry and exception owner                                        | **Open**                                                                                                                                                                 |
-| Monitoring   | Alert thresholds, routing, response and acknowledgment times, collector ownership                                                        | **Open**                                                                                                                                                                 |
-
-## Evidence register
-
-Every record must name the tested Git revision and image digest, environment, date, person running it, raw report location and result. `8c8b10f` is the source-inspection revision for this draft, **not** a passing test revision. Product owner approves targets and scope; release engineer owns execution evidence; whoever runs the Deployment owns backup, monitoring and restoration evidence. Replace these role owners with named accountable people before release.
-
-| Requirement       | Command or procedure                                                                              | Expected evidence                                                                              | Owner                             | Tested revision / status             |
-| ----------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | --------------------------------- | ------------------------------------ |
-| NFR-PROFILE-001   | `bash scripts/test-cluster.sh kubernetes`; then approved full-load profile                        | Kubernetes reports, manifest and fixture counts; separate supported-scale proof                | Release engineer                  | None; fixture does not prove scale   |
-| NFR-PERF-001      | Approved reproducible load driver against both deployed Nodes, with raw latency/export files      | Every agreed percentile, throughput and error limit passes each repetition                     | Release engineer                  | None; driver and targets pending     |
-| NFR-AVAIL-001     | Approved availability probe plus dependency fault matrix                                          | Correct responses, bounded outage, explicit failure and durable recovery, monthly calculation  | Release engineer                  | None; target and probe pending       |
-| NFR-DR-001        | [Supervised isolated restore drill](../../enterprise/docs/operations/pre-update-restore-drill.md) | Backup IDs, high-water comparison, elapsed RPO/RTO, authorization and replay checks            | Whoever runs the Deployment       | None; drill not run (#562)           |
-| NFR-DR-001 (#434) | Supervised lost-ledger drill in [the recovery design](home-ledger-recovery.md)                    | Complete GCS floor history, unchanged epoch, all-bank results, rejection checks and RTO <= 2 h | Whoever runs the Deployment       | None; drill not run (#562)           |
-| NFR-DATA-001      | Expiry, deletion, failed-cleanup and restore scenarios against approved periods                   | Store-by-store deletion inventory and no unintended resurrection                               | Product owner + Deployment runner | None; periods pending                |
-| NFR-SEC-001       | Deployment secret/TLS inventory and cross-tenant/revocation/old-snapshot tests                    | No exposed secret or stale authority; encrypted backup access proven                           | Security owner                    | None; profile decisions pending      |
-| NFR-OBS-001       | Alert fault injections and delivery/acknowledgment audit                                          | Every critical alert reaches its owner within agreed times                                     | Whoever runs the Deployment       | None; routing and thresholds pending |
-
-No requirement is marked passed by this document. Publish approved targets and named owners to the linked Notion page, then run and attach evidence for the exact release candidate revision. Record any failed or omitted condition as open; do not silently narrow the v0.1.0 functional scope.
+For each alert, agree on a threshold, duration, severity, destination,
+responder, and acknowledgement deadline. Inject faults, including a
+failed backup or restore. Record detection time, delivery, acknowledgement,
+runbook, and resolution. A metric alone cannot establish alert delivery.

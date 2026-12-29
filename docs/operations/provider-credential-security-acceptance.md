@@ -1,9 +1,8 @@
-# Provider credential security acceptance
+# Historical provider credential security acceptance
 
 This record separates implementation review, local regression checks and live
-acceptance for [#135](https://github.com/kent8192/aidash/issues/135). The
-[approved scope](provider-credential-security-completion.md) defines the required
-observations. Passing local fixtures does not establish a provider or IAM result.
+acceptance for [#135](https://github.com/kent8192/aidash/issues/135). For current installations, use the
+[Workspace checks](provider-credential-security-completion.md). Passing local fixtures does not establish a provider or IAM result.
 
 ## Implementation and review
 
@@ -16,11 +15,11 @@ receipt/pin-path review found no additional issues after the missing-pin recover
 guard in `5af597ffd6`.
 
 The fresh development branch was merged normally at `246cb001d6f`, including
-the Tenant tool endpoint restrictions. No rebase or force push was used.
+the tool endpoint restrictions. No rebase or force push was used.
 
 ## Local regression evidence
 
-Observed on 2026-10-24 using Rust 1.96.0 and Node 26.3.1 on macOS. Build artifacts
+Observed on 2026-10-24 using Rust 1.96.0 and Node.js 26.3.1 on macOS. Build artifacts
 and detailed logs are local working artifacts; the final PR records its delivered
 revision and hosted check links separately.
 
@@ -37,8 +36,8 @@ revision and hosted check links separately.
 | Terraform provider-mocked tests                         | 17 bootstrap and 31 environment passed | Validation and formatting also passed; no apply or live IAM proof                                                                                                                  |
 | Community/Enterprise dependency boundaries              | Passed                                 | Production dependency graphs and shared dependency alignment                                                                                                                       |
 | Final consolidated server/database tests                | 566 passed                             | Server library 475; execution authorization 44; Plan journey/recovery 21; Provider Credentials 25; remote grants 1. The later Clippy-only let-chain preserves the tested condition |
-| Community backend Clippy                                | Passed                                 | `--workspace --all-targets --all-features -- -D warnings` at `ac19a07416`; Enterprise thread remains a separate hosted gate                                                        |
-| Actual Community API/dashboard                          | Passed                                 | Final binary export, Orval, TypeScript/Vite, 26 Node unit tests and 51 production-bundle browser tests                                                                             |
+| Community backend Clippy                                | Passed                                 | `--workspace --all-targets --all-features -- -D warnings` at `ac19a07416`; Enterprise Cargo workspace remains a separate hosted gate                                               |
+| Actual Community API/dashboard                          | Passed                                 | Final binary export, Orval, TypeScript/Vite, 26 Node.js unit tests and 51 production-bundle browser tests                                                                          |
 | Enterprise Offering and broker                          | 4 and 38 passed                        | Actual Enterprise startup guards; complete broker suite including correlated secret-free audits                                                                                    |
 | Actual Enterprise API/dashboard                         | Passed                                 | Final binary export, Orval, TypeScript/Vite and 4 production-bundle browser tests; hosted Plan paths absent                                                                        |
 
@@ -133,7 +132,7 @@ pending. The quota refusal does not create an additional scoped deferral.
 | Scope                                            | State                                 | Required evidence                                                                                                                                                                       |
 | ------------------------------------------------ | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | #136/#137 Cloud Store and broker                 | Pending                               | Actual create/manage/read split, prefix isolation, ingress, KMS verification and streamed provider calls                                                                                |
-| #138 GCIP                                        | Pending                               | Tenant-scoped lookup, disabled-user and `validSince` rejection using real identities                                                                                                    |
+| #138 GCIP                                        | Pending                               | Scoped directory lookup, disabled-user and `validSince` rejection using real identities                                                                                                 |
 | #149 metadata isolation                          | Pending                               | Actual deployed workloads and their independent permitted/denied metadata paths                                                                                                         |
 | #151/#152 deploy identity, IAM and alerts        | Pending                               | All ten broker deny permissions and tag lifecycle, authorized controls, correlated test-sink receipts and sandbox teardown                                                              |
 | #157 Self-hosted Store                           | Local database regressions passed     | Ciphertext, Master Key recovery and interrupted Plan grant cleanup passed in the consolidated Provider Credential/Plan Connection suites; no GCP dependency                             |

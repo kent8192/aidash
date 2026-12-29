@@ -26,74 +26,67 @@ model looks like this.
 }
 ```
 
-All workers in one process share its slots across Runs. Each replica has
-its own slots. A batched call waits for one slot and holds it until its
-result is recorded. The server's fixed internal Run ceiling of 64 is above
-every supported process setting.
+The limit applies across all Runs in the process. Each replica has its
+own limit. A batched call holds one place until its result is recorded.
+The limit controls concurrent calls within a response. [Worker Slots](shared-tasks.md#worker-capacity)
+control how many Run steps can execute.
 
-[Step Admission](../operations/database.md#step-admission) counts one
-database connection per concurrent call plus one for the Run's authority
-lease (ADR 0153). At `4` the Work pool must fit at least five connections
-for one step, or startup fails.
-
-In a fleet that still runs workers built before the persisted-state capability
-gate, keep `AIDASH_TOOL_PARALLELISM` at 1 until every worker is upgraded
-([rollout](../operations/worker-activation.md#persisted-state-capabilities)).
+[Step admission](../operations/database.md) counts one database connection
+per concurrent call plus one for the Run's authority lease. At `4` the
+Work pool must fit at least five connections for one step.
 
 ## Eligible calls
 
-A provider must declare a tool concurrency-safe. Read-only effect or replay
-safety alone does not make a tool eligible. The initial set:
+Aidash requires an explicit concurrency guarantee from the tool provider
+and checks the actual contract. A `readOnlyHint` alone is insufficient.
+The resource claims below apply only within a batch. They do not grant a
+[Work Claim](shared-tasks.md#work-claims) on the Task.
 
 | Tool          | Resource claim                                    | Output bound                             |
 | ------------- | ------------------------------------------------- | ---------------------------------------- |
-| `file_read`   | Run file sources, shared                          | `max_bytes`, at most the Node read limit |
-| `file_search` | Run file sources, shared                          | Node search byte limit                   |
+| `file_read`   | Run file sources, shared                          | `max_bytes`, at most the file read limit |
+| `file_search` | Run file sources, shared                          | Search byte limit                        |
 | `skill_list`  | Pinned Skills, shared                             | Page size × Skill metadata               |
 | `skill_load`  | Run file sources and Pinned Skills, **exclusive** | Skill package limits                     |
 
-Run file sources are the files a Run reads by `file_id`: its Reference set,
-Thread Attachments and Node Drive files. A `file_read` of a Scratch Space path
-or a `file_search` with `scope: "scratch"` waits on the Execution Pod and stays
-sequential: the Node's Scratch Space is a shared filesystem that other Tasks
-change concurrently ([ADR 0162](../adr/0162-each-node-has-a-shared-scratch-space.md)).
+Run file sources include reference documents, Message attachments, and
+Workspace files. A `file_read` of a [Scratch Space](scratch-spaces.md)
+path or a `file_search` with `scope: "scratch"` uses the Run's private
+execution environment and stays sequential.
 `file_read` with `representation: "model_input"` stays sequential, because
 selecting model media changes the next request. `skill_load` updates the Run's
 loaded-Skill markers under an exclusive lock on the Run's file sources, so a load never
 shares a batch with another load, a list, or a file read or search.
 
 Registry configuration can only lower this declaration. A descriptor, or a Tool
-or Bundle Binding, may set `"narrow": {"concurrency": "sequential"}`; other
+or Bundle Binding, may set `"narrow": {"concurrency": "sequential"}`. Other
 Binding kinds reject the field. A claim of `shared_read` for a tool whose
 provider is Sequential is rejected.
 
 ## How a batch forms
 
-The batch starts at the first call that has not run yet. It extends in the
-model's order and stops before the first call that:
+Aidash considers calls in model order. It stops adding calls at the
+first of these conditions.
 
-- was not exposed to the request that produced the response, for an Agent
-  with `deferred@1` exposure (an unloaded capability, or one loaded earlier in
-  the same response); the sequential path then records its exposure error;
-- is not concurrency-safe, or whose resource claims or output bound cannot be
-  derived from its arguments;
-- conflicts with a claim already in the batch (exclusive access to the same
-  resource);
-- would exceed the process ceiling, or
-- could not fit the request budget if every earlier call in the batch returned
-  its estimated worst-case result.
+- The model requested a capability outside the original request's exposure
+  set. With `deferred@1`, loading a tool in the same response cannot make
+  it eligible. The sequential call records the exposure error.
+- The tool cannot run concurrently, or its arguments do not establish a
+  resource claim and an output bound.
+- An existing call needs exclusive access to the same resource.
+- Another call would exceed the process limit.
+- The worst-case results of the combined calls exceed the request budget.
 
-Calls are never reordered: a write between two reads ends the batch. A batch
-needs at least two calls; otherwise the call runs alone. Batches form only in
-ordinary execution. They never form during run-message catch-up, while
-selected model media is pending, or before required message reads are done.
+A write between two reads ends the batch. A single eligible call runs
+alone. Batches wait until the Run has processed required Messages and
+pending model media.
 
 The budget check only decides whether calls run together. Each call's content
 bound, plus a fixed 2 KiB result envelope, is measured as if every byte were a
 control character escaped in the request encoding. File metadata, such as a
 long Skill origin, can exceed that envelope. Adopted results are charged at
 their actual size, exactly as when the same calls run one at a time, and the
-next request is compacted to fit as usual. With default Node limits,
+next request is compacted to fit as usual. With the default limits,
 large-window models batch reads, and small windows mostly fall back to
 sequential calls.
 
@@ -109,10 +102,9 @@ sequential calls.
 - After a restart, completed results are reused and unfinished calls run again.
   Every eligible tool is read-only and replay-safe, so the uncertain-effect
   path cannot occur.
-- Current authority is checked for every call before admission. All calls of a
-  batch run under the Run's single authority lease, so a revocation waits until
-  the batch ends. A batch resumed after a restart rechecks authority, and a
-  revoked call records its denial instead of running.
+- Aidash checks access before admission, on resumption, and before adopting
+  a result. Revocation takes effect immediately. A resumed call without
+  access records its denial.
 - Cancelling the Run during a batch drops calls still in flight, and none of the
   batch's results are adopted. Losing the worker lease stops the step, as it
   does for a sequential call.
@@ -124,6 +116,6 @@ sequential calls.
 
 Each batched `file_read` and `file_search` result carries the revision of the
 file source it actually read, where the source has one. Scratch Space files
-have no revision: they are read live. Calls in one batch can observe different
+are read live and have no revision. Calls in one batch can observe different
 revisions, and a batch never claims a consistent snapshot across calls or
 external services.

@@ -1,16 +1,29 @@
-# Worker activation verification
+# Verify Worker activation from zero
 
-The current disposable cluster profile is
-`bash scripts/test-cluster.sh kubernetes`. Process checks remain
-`bash scripts/test-worker-activation.sh`; thread Rust checks are separate.
-Every result must identify its exact source inputs, image digest and run record.
+Use a disposable cluster. Record the Git revision, image digests, rendered
+chart, test inputs, and timestamps. Capture the [demand fields](worker-activation.md),
+replica counts, Run IDs, execution generations, Artifact versions, and
+settlement receipts. Exclude secret values.
 
-The [historical verification register](../history/worker-activation-verification.md)
-and [machine-readable records](../history/worker-activation-results.json) preserve
-the September 28/29 measurements, failed attempts, review repairs and limits.
-These earlier images do not validate the new GKE/chart execution profile, and no
-new latency or full activation acceptance run is claimed here. A focused passing
-test does not close every scenario in the design matrix or establish hosted CI.
+1. Start the server and KEDA. Wait for zero Worker replicas. Confirm the
+   demand endpoint responds while no Worker can publish metrics.
+2. Introduce one condition from the table. Keep the other sources idle.
+   Observe positive demand, Worker startup, and the indicated result.
+3. Let Workers reach zero again. Repeat for each remaining condition.
 
-See [worker activation operations](worker-activation.md) and
-[Kubernetes orchestration](../orchestration.md) for current deployment behavior.
+| Condition                                  | Required result                                                      |
+| ------------------------------------------ | -------------------------------------------------------------------- |
+| Submit a Task                              | Its first eligible Run starts.                                       |
+| A Duty becomes due without another event   | The poll or delivery runs once.                                      |
+| Answer a pending question                  | The waiting Run resumes.                                             |
+| Lose a Pod after acknowledgement           | The server reports demand at lease expiry and the same Run recovers. |
+| Leave only an undelivered terminal outcome | A Worker delivers the outcome once.                                  |
+
+Increase load while a Task is active. Observe scale-out, drain, and
+scale-in. Verify that published results, charges, and completed operations
+survive. Check that the previous generation cannot write or send after
+takeover. Leave only a human wait and verify scale-to-zero and resumption.
+
+The [historical register](../history/worker-activation-verification.md)
+and [recorded results](../history/worker-activation-results.json) cover
+earlier images. Record results for the current release separately.

@@ -31,10 +31,9 @@ Managed GCP Environments supply Cloud explicitly. A Dedicated Deployment uses a
 separate identity and the Enterprise image with `offering: dedicated`; switching
 one retained Deployment between Offerings is unsupported.
 
-The example profile leaves `personal_tenants` and `tenant_creation` unset so the
-selected Offering supplies their defaults: both are enabled for Cloud and
-disabled for Self-hosted/Dedicated. Explicit `[tenancy]` values still override
-those defaults; other Tenancy settings retain their existing values.
+Each identity receives a Personal Workspace at first sign-in. Shared
+Workspaces use invitations. The Offering does not change these access rules.
+See [ADR 0282](../adr/0282-sharing-and-spending-follow-the-workspace.md).
 
 ## Layout
 
@@ -42,7 +41,7 @@ those defaults; other Tenancy settings retain their existing values.
 
 `enterprise/infra/` holds the GCP Environments and delivery Terraform, the environment chart and the Cloud-only scripts. It is not part of the Community build.
 
-`enterprise/` keeps copies of `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, the `[thread.package]` and `[thread.lints]` tables and the profiles. Keep them equal to the Community files, except the `[thread.package]` license, which is `Apache-2.0` for Community and `BUSL-1.1` for Enterprise (ADR 0035), and keep `enterprise/Cargo.lock` on the versions `Cargo.lock` holds for packages both lock (`cargo update --manifest-path enterprise/Cargo.toml -p <package> --precise <version>`).
+`enterprise/` keeps copies of `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, the `[workspace.package]` and `[workspace.lints]` tables and the profiles. Keep them equal to the Community files, except the `[workspace.package]` license, which is `Apache-2.0` for Community and `BUSL-1.1` for Enterprise (ADR 0035), and keep `enterprise/Cargo.lock` on the versions `Cargo.lock` holds for packages both lock (`cargo update --manifest-path enterprise/Cargo.toml -p <package> --precise <version>`).
 
 ## Dashboard
 
@@ -72,7 +71,7 @@ npm run test:gcip --prefix enterprise/web
 
 ## Develop the Enterprise build locally
 
-Build and test the Enterprise thread from the repository root:
+Build and test the Enterprise Cargo workspace from the repository root:
 
 ```sh
 cargo test --locked --manifest-path enterprise/Cargo.toml
@@ -81,7 +80,7 @@ cargo test --locked --manifest-path enterprise/Cargo.toml
 To run the Enterprise server against the services of `compose.yaml`, set `offering = "cloud"` in your local `server/settings/local.toml`. Then start it:
 
 ```sh
-cargo run --locked --manifest-path enterprise/Cargo.toml --bin aidash -- serve
+cargo run --locked --manifest-path enterprise/Cargo.toml --bin aidash -- server
 ```
 
 `compose.yaml` stays Community. To run the Community server again, remove the `offering` line.
