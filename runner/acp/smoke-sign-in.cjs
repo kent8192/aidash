@@ -47,9 +47,27 @@ for (const name of ["account_sign_in", "job_files", "acp_process"]) {
 }
 assert.equal(
   fs.existsSync("/usr/bin/python3"),
-  false,
-  "python3 must not ship in the ACP image",
+  true,
+  "python3 stdlib runtime must ship in the ACP image for Agent Plugins 1.0.0 stdio MCP servers",
 );
+assert.equal(
+  spawnSync("/usr/bin/python3", ["-c", "import json"], { timeout: 5000 })
+    .status,
+  0,
+  "python3 stdlib json import failed inside ACP image",
+);
+for (const pkgTool of [
+  "/usr/bin/pip",
+  "/usr/bin/pip3",
+  "/usr/local/bin/uv",
+  "/usr/local/bin/uvx",
+]) {
+  assert.equal(
+    fs.existsSync(pkgTool),
+    false,
+    `${pkgTool} must not ship in the ACP image`,
+  );
+}
 const sample = Buffer.from("acp-smoke-file");
 const digest = crypto.createHash("sha256").update(sample).digest("hex");
 const staged = spawnSync(

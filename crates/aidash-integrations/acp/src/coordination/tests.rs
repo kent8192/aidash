@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use tokio::{
 	io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf, split},
 	sync::Notify,
@@ -264,6 +266,43 @@ async fn a_malformed_message_is_refused_and_the_stream_goes_on() {
 		json!({"jsonrpc": "2.0", "id": 8, "result": {}})
 	);
 	assert_eq!(client.close().await, "");
+}
+
+/// `acp_contract` on the other side reads the same arguments into the domain's own types.
+#[test]
+fn a_specialist_is_described_with_what_aidash_reads() {
+	let tools = Role::Participant.tools();
+	let tool = tools
+		.into_iter()
+		.find(|tool| tool["name"] == "specialist_create");
+	let schema = &tool.unwrap()["inputSchema"];
+	let properties = |schema: &Value| -> BTreeSet<String> {
+		let properties = schema["properties"].as_object().unwrap();
+		properties.keys().cloned().collect()
+	};
+	assert_eq!(
+		properties(&schema["properties"]["uses"]),
+		["connections", "plugins", "skills"]
+			.map(String::from)
+			.into()
+	);
+	assert!(properties(schema).contains("engine"));
+	assert!(
+		!schema["required"]
+			.as_array()
+			.unwrap()
+			.contains(&json!("engine"))
+	);
+
+	let arguments: Value =
+		serde_json::from_str(include_str!("../../tests/fixtures/specialists.json")).unwrap();
+	let schema = jsonschema::validator_for(schema).unwrap();
+	for accepted in arguments["accepted"].as_array().unwrap() {
+		schema.validate(accepted).unwrap();
+	}
+	for refused in arguments["refused"].as_array().unwrap() {
+		assert!(!schema.is_valid(refused), "{refused}");
+	}
 }
 
 #[test]

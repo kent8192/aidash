@@ -23,7 +23,7 @@ pub async fn structured_output_available(
 			outside,
 			&discovery,
 			provider.base_url(),
-			&Source::Workspace {
+			&Source::Tenant {
 				provider: provider.id().to_owned(),
 			},
 		)

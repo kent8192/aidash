@@ -525,16 +525,49 @@
         "instructions": {
           "type": "string"
         },
+        "engine": {
+          "description": "What it runs on: an engine that one of the Task's Agents already runs on. Leave it out to use your own.",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "internal_model"
+                },
+                "model_id": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "required": ["kind", "model_id"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "external_acp"
+                },
+                "harness": {
+                  "enum": ["claude_code", "codex", "antigravity"]
+                },
+                "model": {
+                  "type": ["string", "null"]
+                },
+                "connection_id": {
+                  "type": ["string", "null"],
+                  "format": "uuid"
+                }
+              },
+              "required": ["kind", "harness"],
+              "additionalProperties": false
+            }
+          ]
+        },
         "uses": {
           "type": "object",
           "description": "What it uses, each at the version the Task's Agents pin.",
           "properties": {
-            "models": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
             "skills": {
               "type": "array",
               "items": {

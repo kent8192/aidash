@@ -5,11 +5,10 @@ use aidash_application::{
 	egress::{ScopeSettings, Transfer},
 	external_operations::{Action, Approval, OperationReply, send_external},
 	provider_access::KeylessAccess,
-	test_support::{MemoryRepository, participants},
+	test_support::{MemoryRepository, connect, participants},
 	workspace_secrets::SecretRoute,
 };
 use aidash_domain::{
-	ConnectionScope,
 	agent_plugin::schema_digest,
 	consent::CallEffect,
 	egress::{ExternalService, ScopeId},
@@ -182,20 +181,9 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 	let now = Utc::now();
 	let (mut state, runs) = participants(1, now);
 	let auth = runs[0];
-	let owner = state.workspace.owner_identity_id;
-	let connection_id = Uuid::new_v4().into();
-	state
-		.add_connection(
-			owner,
-			ConnectionScope {
-				connection_id,
-				workspace_id: auth.workspace_id,
-				destinations: ["127.0.0.1".into()].into(),
-				operations: ["send".into()].into(),
-				revoked_at: None,
-			},
-		)
-		.unwrap();
+	let owner = state.tenant.owner_identity_id;
+	let tenant_id = state.tenant.id;
+	let connection_id = connect(&mut state, "mail", &["127.0.0.1"], &["send"], now);
 	let arguments = json!({"text":"hello","key":"approved"});
 	let op = state
 		.reserve_external(
@@ -225,10 +213,10 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 	let repo = Arc::new(MemoryRepository::new(state));
 	let upstream_repo = repo.clone();
 	let route = matches!(case, "broker" | "wrong_route").then(|| SecretRoute {
-		workspace_id: if case == "wrong_route" {
+		tenant_id: if case == "wrong_route" {
 			Uuid::new_v4().into()
 		} else {
-			auth.workspace_id
+			tenant_id
 		},
 		base: Url::parse(&format!("{origin}/v1/forward")).unwrap(),
 		token: "broker-only".into(),
@@ -245,11 +233,11 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 				if case == "idle" && (!mcp || body["method"] == "tools/call") {
 					// The call has reached its recipient. A revocation while it is
 					// waiting for the first byte must leave the result unknown.
-					use aidash_application::ports::WorkspaceRepository;
+					use aidash_application::ports::TenantRepository;
 					OutsideTx::test_root(async |outside| {
 						upstream_repo
-							.transact(outside, auth.workspace_id, move |state, now| {
-								state.revoke_connection(owner, connection_id, now)
+							.transact_tenant(outside, tenant_id, move |tenant, now| {
+								tenant.revoke_connection(owner, connection_id, now)
 							})
 							.await
 					})
@@ -295,7 +283,7 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 		}
 	};
 	let tools = HttpTools::new(
-		auth.workspace_id,
+		tenant_id,
 		KeylessAccess::permitting(PermittedOrigins::parse([origin]).unwrap()),
 		ToolClients::new().unwrap(),
 	);

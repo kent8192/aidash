@@ -35,9 +35,12 @@ RUN set -eux; \
     install -D -m 0755 /tmp/agy /out/agy
 
 FROM adapters AS job
+# `python3` runs the stdio MCP servers of Agent Plugins on its standard library,
+# of which `python3-minimal` lacks even `json`.
+# There is no pip: a Pod installs no dependency (ADR 0073).
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        ca-certificates git && \
+        ca-certificates git python3 && \
     rm -rf /var/lib/apt/lists/* && \
     install -d -o 10000 -g 10000 -m 0700 /profile /session /work /context
 COPY --from=acp /build/crates/aidash-integrations/acp/target/release/aidash-acp /usr/local/bin/aidash-acp

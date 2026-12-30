@@ -86,13 +86,13 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 	});
 	let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","provider_credential":"openrouter","endpoint":"https://openrouter.ai/api/v1","model_id":"vendor/model","context_window":8192,"provider_max_output_tokens":256,"modalities":["text"],"cost":{},"streaming":false})).unwrap();
 	config.wire_api = wire_api;
-	let workspace_id = uuid::Uuid::new_v4().into();
+	let tenant_id = uuid::Uuid::new_v4().into();
 	let provider = crate::inference::provider(
 		crate::clients().unwrap(),
 		config.clone(),
 		access.clone(),
 		Context {
-			workspace_id,
+			tenant_id,
 			..Default::default()
 		},
 	)
@@ -177,7 +177,7 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 		kept_only,
 		access.clone(),
 		Context {
-			workspace_id,
+			tenant_id,
 			..Default::default()
 		},
 	)
@@ -207,7 +207,7 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 		absent,
 		access,
 		Context {
-			workspace_id,
+			tenant_id,
 			..Default::default()
 		},
 	)

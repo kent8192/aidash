@@ -6,7 +6,7 @@ use crate::{
 	Error, Result,
 	tools::{TOOL_TIMEOUT, ToolClients},
 };
-use aidash_application::ports::tools::{SessionScope, StdioInvocation};
+use aidash_application::ports::tools::{SessionScope, StdioInvocation, TrialPlace};
 use aidash_application::{
 	ports::tools::PluginInputs,
 	workspace_secrets::{CallSecret, SecretRouteSource},
@@ -25,7 +25,7 @@ use aidash_domain::agent_plugin::{
 	ListedTool, PluginName, RemoteServer, ServerName, schema_digest,
 };
 use aidash_domain::tool::outside::{Ended, OutsideRefusal, mcp::McpFailure};
-use aidash_domain::{ForbiddenReason, WorkspaceId};
+use aidash_domain::{ForbiddenReason, RunAuthority, TenantId, WorkspaceId};
 use async_trait::async_trait;
 use reqwest::header::{HeaderName, HeaderValue};
 #[allow(deprecated)] // Both accepted MCP revisions still require sampling.
@@ -190,12 +190,13 @@ pub struct McpPluginSessions {
 	memory: Option<Arc<dyn McpMemoryShortage>>,
 }
 
+/// Whom the sessions serve. The Tenant is the one whose credentials they may carry.
 #[derive(Clone)]
 enum View {
 	Pool,
-	Workspace(WorkspaceId),
-	Bound(SessionScope),
-	Trial(SessionScope, Arc<dyn TrialEnvironment>),
+	Workspace(TenantId, WorkspaceId),
+	Bound(TenantId, SessionScope),
+	Trial(TenantId, SessionScope, Arc<dyn TrialEnvironment>),
 }
 
 const _: () = {
@@ -326,18 +327,15 @@ impl State {
 
 	/// When replica memory is short, a Workspace already holding more than the mean must wait
 	/// for its sessions to close or for memory to recover (ADR 0150).
-	fn admit(&self, workspace: WorkspaceId, memory_short: bool) -> Result<()> {
+	fn admit(&self, place: TrialPlace, memory_short: bool) -> Result<()> {
 		if memory_short {
-			let workspaces: std::collections::HashSet<_> = self
-				.entries
-				.keys()
-				.map(|key| key.scope.workspace_id())
-				.collect();
-			let share = (self.entries.len() / workspaces.len().max(1)).max(1);
+			let places: std::collections::HashSet<_> =
+				self.entries.keys().map(|key| key.scope.place()).collect();
+			let share = (self.entries.len() / places.len().max(1)).max(1);
 			let held = self
 				.entries
 				.keys()
-				.filter(|key| key.scope.workspace_id() == workspace)
+				.filter(|key| key.scope.place() == place)
 				.count();
 			if held > share {
 				return Err(Error::Port(Box::new(McpSessionMemoryShort { share })));
@@ -357,7 +355,7 @@ impl State {
 		if let Some(existing) = self.live(&key) {
 			return Ok(existing);
 		}
-		self.admit(key.scope.workspace_id(), memory_short)?;
+		self.admit(key.scope.place(), memory_short)?;
 		self.entries.insert(
 			key,
 			Entry {
@@ -428,41 +426,50 @@ impl McpPluginSessions {
 	}
 
 	/// A Workspace's short-lived attach listings. Use `bind` for a leased Run.
-	pub fn scoped(&self, workspace: WorkspaceId) -> Self {
+	pub fn scoped(&self, tenant: TenantId, workspace: WorkspaceId) -> Self {
 		Self {
-			view: View::Workspace(workspace),
+			view: View::Workspace(tenant, workspace),
 			..self.clone()
 		}
 	}
 
 	/// A stale close can never cancel the replacement generation's session.
-	pub fn bind(&self, scope: SessionScope) -> Self {
+	pub fn bind(&self, tenant: TenantId, run: RunAuthority) -> Self {
 		Self {
-			view: View::Bound(scope),
+			view: View::Bound(tenant, SessionScope::Run(run)),
 			..self.clone()
 		}
 	}
 
 	pub(crate) fn trial(
 		mut self,
+		tenant: TenantId,
 		scope: SessionScope,
 		environment: Arc<dyn TrialEnvironment>,
 	) -> Self {
-		self.view = View::Trial(scope, environment);
+		self.view = View::Trial(tenant, scope, environment);
 		self
 	}
 
-	fn scope(&self, id: Uuid) -> Result<SessionScope> {
+	fn scope(&self, id: Uuid) -> Result<(TenantId, SessionScope)> {
 		match self.view {
-			View::Bound(scope) | View::Trial(scope, _) if scope.id() == id => Ok(scope),
-			View::Workspace(workspace_id) => Ok(SessionScope::Trial { workspace_id, id }),
+			View::Bound(tenant, scope) | View::Trial(tenant, scope, _) if scope.id() == id => {
+				Ok((tenant, scope))
+			}
+			View::Workspace(tenant, workspace) => Ok((
+				tenant,
+				SessionScope::Trial {
+					place: TrialPlace::Workspace(workspace),
+					id,
+				},
+			)),
 			_ => Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
 		}
 	}
 
 	fn key(&self, run: Uuid, server: &PluginServer, auth: Option<&CallSecret>) -> Result<Key> {
-		let scope = self.scope(run)?;
-		crate::tools::auth::validate_workspace(auth, scope.workspace_id())?;
+		let (tenant, scope) = self.scope(run)?;
+		crate::tools::auth::validate_tenant(auth, tenant)?;
 		Ok(Key::new(scope, server).with_auth(auth))
 	}
 
@@ -493,7 +500,7 @@ impl McpPluginSessions {
 			}
 			state.sweep();
 			state
-				.admit(key.scope.workspace_id(), memory_short)
+				.admit(key.scope.place(), memory_short)
 				.map_err(Fault::Early)?;
 		}
 		let client = self
@@ -622,7 +629,7 @@ impl McpPluginSessions {
 			return after_earlier_rounds(setup, previously_accepted, replay_safe)
 				.map(ToolRound::Complete);
 		}
-		if let View::Trial(trial, environment) = &self.view {
+		if let View::Trial(_, trial, environment) = &self.view {
 			environment
 				.admit_call(
 					outside,
@@ -924,9 +931,11 @@ fn service_failure(error: &ServiceError) -> ListFailure {
 impl PluginSessions for McpPluginSessions {
 	fn for_workspace(&self, workspace: WorkspaceId) -> Option<Arc<dyn PluginSessions>> {
 		match self.view {
-			View::Pool => Some(Arc::new(self.scoped(workspace))),
-			View::Workspace(current) if current == workspace => Some(Arc::new(self.clone())),
-			View::Bound(scope) if scope.workspace_id() == workspace => Some(Arc::new(self.clone())),
+			// The pool does not know whose credentials a Workspace may use: see `scoped`.
+			View::Workspace(_, current) if current == workspace => Some(Arc::new(self.clone())),
+			View::Bound(_, scope) if scope.place() == TrialPlace::Workspace(workspace) => {
+				Some(Arc::new(self.clone()))
+			}
 			_ => None,
 		}
 	}
@@ -1055,7 +1064,9 @@ impl PluginSessions for McpPluginSessions {
 	}
 
 	async fn close(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
-		let Ok(scope) = self.scope(run) else { return };
+		let Ok((_, scope)) = self.scope(run) else {
+			return;
+		};
 		let ended = self.state().take_scope(scope);
 		let mut group = aidash_application::TaskGroup::new();
 		for session in ended {

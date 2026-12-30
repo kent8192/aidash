@@ -1083,7 +1083,8 @@ async fn script_wire_uses_workspace_and_resuming_never_resubmits_an_operation() 
 		example_seconds: NonZeroU32::MIN,
 	};
 	let version = ScriptVersion {
-		workspace_id: auth.workspace_id,
+		tenant_id: Uuid::new_v4().into(),
+		description: "Returns one".into(),
 		id: Uuid::new_v4(),
 		reference: QualifiedRef {
 			id: "example".into(),
@@ -1211,7 +1212,7 @@ async fn stdio_trial_uploads_the_pinned_package_calls_once_and_fences_late_start
 		server: name,
 	};
 	let scope = SessionScope::Trial {
-		workspace_id: lease().scope.workspace_id(),
+		place: lease().scope.place(),
 		id: SPACE,
 	};
 	let calls = Arc::new(AtomicUsize::new(0));

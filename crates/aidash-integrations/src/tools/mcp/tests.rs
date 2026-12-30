@@ -1,5 +1,5 @@
 use super::*;
-use crate::tools::tests::WORKSPACE;
+use crate::tools::tests::TENANT;
 use aidash_application::{mcp_listing::MAX_LISTED_SCHEMA_BYTES, ports::tools::ListFailure};
 use axum::{Router, body::Body, routing::post};
 use serde_json::json;
@@ -192,8 +192,8 @@ async fn auth_refusal_mid_stream_after_a_tool_request_was_accepted_stays_a_norma
 struct UnusedRouteSource;
 #[async_trait::async_trait]
 impl SecretRouteSource for UnusedRouteSource {
-	fn workspace_id(&self) -> aidash_domain::WorkspaceId {
-		WORKSPACE
+	fn tenant_id(&self) -> aidash_domain::TenantId {
+		TENANT
 	}
 	async fn route(&self) -> aidash_application::Result<SecretRoute> {
 		Err(Error::upstream(
@@ -234,7 +234,7 @@ async fn brokered_mcp_refusal_preserves_the_reason_and_correlation() {
 		Arc::new(UnusedRouteSource),
 		"tool".into(),
 		SecretRoute {
-			workspace_id: WORKSPACE,
+			tenant_id: TENANT,
 			base: base.parse().unwrap(),
 			token: "capability".into(),
 		},

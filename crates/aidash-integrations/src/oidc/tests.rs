@@ -1,6 +1,6 @@
 use super::*;
 use aidash_application::{
-	provider_authorization::challenge, sign_in::Binding, workspaces::token_hash,
+	provider_authorization::challenge, sign_in::Binding, tenants::token_hash,
 };
 use axum::{
 	Form, Json, Router,

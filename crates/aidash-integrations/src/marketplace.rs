@@ -1,25 +1,24 @@
 //! Marketplace distribution uses only the configured Deployment endpoint and
 //! Connection. Neither a source URI nor a caller supplies transport credentials.
 use crate::{Error, Result};
+use aidash_application::OutsideTx;
 use aidash_application::upstream::Service;
-use aidash_application::{OutsideTx, plugins::Package};
 use aidash_domain::{
-	ArtifactVersionRef, ForbiddenReason, PluginSource, WorkspaceId,
+	ForbiddenReason, PluginSource, TenantAccess, TenantId,
 	agent_plugin::{self, PluginFile},
 	ids::IdentityId,
 	marketplace::distribution::{Artifact, Recall},
-	task::Actor,
 };
-use async_trait::async_trait;
 use std::path::PathBuf;
 use uuid::Uuid;
 #[derive(Clone)]
 pub struct Connection {
 	pub connection_id: Uuid,
 	pub owner_account_id: Uuid,
-	pub workspace_id: WorkspaceId,
+	/// The Tenant whose shared library it reads.
+	pub tenant_id: TenantId,
 	/// A personal library requires that person's local identity, verified
-	/// against the account by the server. Otherwise use the Workspace library.
+	/// against the account by the server. Otherwise use the Tenant's library.
 	pub personal_owner: Option<IdentityId>,
 	pub secret_file: PathBuf,
 }
@@ -145,15 +144,15 @@ impl Client {
 	pub async fn download(
 		&self,
 		outside: &mut OutsideTx,
-		workspace: WorkspaceId,
-		by: Actor<'_>,
+		by: TenantAccess,
 		source: &PluginSource,
 	) -> Result<Acquisition> {
-		by.within(workspace, chrono::Utc::now())?;
-		if workspace != self.connection.workspace_id || self.connection.personal_owner.is_some_and(|owner| {
-			!matches!(by, Actor::Person(person) if person.is_owner() && person.identity_id() == owner)
-		}) {
-			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		by.within(self.connection.tenant_id)?;
+		if let Some(owner) = self.connection.personal_owner {
+			by.require_owner(self.connection.tenant_id)?;
+			if by.identity_id() != owner {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+			}
 		}
 		source.validate()?;
 		let PluginSource::Marketplace { plugin_id, version } = source else {
@@ -174,7 +173,8 @@ impl Client {
 			plugin_id: Uuid,
 			version: &'a str,
 			#[serde(skip_serializing_if = "Option::is_none")]
-			owner_workspace_id: Option<WorkspaceId>,
+			/// The Marketplace's own name for the id that a shared library was enrolled with.
+			owner_workspace_id: Option<TenantId>,
 		}
 		let secret = self.secret().await?;
 		let response = self
@@ -190,7 +190,7 @@ impl Client {
 					.connection
 					.personal_owner
 					.is_none()
-					.then_some(self.connection.workspace_id),
+					.then_some(self.connection.tenant_id),
 			})
 			.send()
 			.await
@@ -229,37 +229,21 @@ impl Client {
 	}
 }
 
-/// Read a live published version under current Workspace access. No URL or
-/// path submitted by a Plugin is used to locate its source files.
-#[async_trait]
-pub trait ArtifactFiles: Send + Sync {
-	async fn published(
-		&self,
-		outside: &mut OutsideTx,
-		workspace: WorkspaceId,
-		by: Actor<'_>,
-		version: ArtifactVersionRef,
-	) -> Result<(aidash_domain::Artifact, Vec<PluginFile>)>;
-}
-
-/// Implements the source side of `PluginRepository::package`. The repository
-/// retains the pinned files and rechecks the actor before inserting the pin.
+/// Implements `PluginRepository::package`: the public sources. An Artifact is
+/// read under access to its Workspace instead. The repository retains the files
+/// and rechecks the caller before inserting the pin.
 pub struct Sources {
 	pub marketplace: Option<Client>,
-	pub artifacts: std::sync::Arc<dyn ArtifactFiles>,
 }
 
 impl Sources {
 	pub async fn package(
 		&self,
 		outside: &mut OutsideTx,
-		workspace: WorkspaceId,
-		by: Actor<'_>,
+		by: TenantAccess,
 		source: &PluginSource,
-	) -> Result<Package> {
-		by.within(workspace, chrono::Utc::now())?;
+	) -> Result<Vec<PluginFile>> {
 		source.validate()?;
-		let mut artifact = None;
 		let files = match source {
 			PluginSource::Github { url } => {
 				crate::agent_plugin_import::PublicAgentPluginSource
@@ -270,31 +254,16 @@ impl Sources {
 				self.marketplace
 					.as_ref()
 					.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?
-					.download(outside, workspace, by, source)
+					.download(outside, by, source)
 					.await?
 					.files
 			}
-			PluginSource::Artifact {
-				artifact_id,
-				version,
-			} => {
-				let version = ArtifactVersionRef {
-					artifact_id: *artifact_id,
-					version: *version,
-				};
-				let (published, files) = self
-					.artifacts
-					.published(outside, workspace, by, version)
-					.await?;
-				if PluginSource::of_artifact(workspace, &published, &files)? != *source {
-					return Err(Error::Conflict("wrong Plugin Artifact version".into()));
-				}
-				artifact = Some(published);
-				files
+			PluginSource::Artifact { .. } => {
+				return Err(Error::Invalid("an Artifact is not a public package".into()));
 			}
 		};
 		agent_plugin::load(&files).map_err(aidash_domain::Error::from)?;
-		Ok(Package { files, artifact })
+		Ok(files)
 	}
 }
 
