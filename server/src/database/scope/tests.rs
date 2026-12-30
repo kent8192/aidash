@@ -6,7 +6,7 @@ use crate::database::{
 	policy::SCOPE_MISSING,
 	test_database::{self as seed, DatabaseFixture, database, with_login},
 };
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rstest::rstest;
 use std::path::{Path, PathBuf};
 
@@ -734,6 +734,34 @@ async fn an_invitation_and_a_workspace_name_their_tenant(#[future] database: Dat
 	pool.close().await;
 }
 
+/// A model call that began `at`, under a Task of its own that keeps nothing for a judge.
+async fn model_call(
+	tx: &mut Transaction,
+	scope: &DatabaseScope,
+	reserved: i64,
+	settled: Option<i64>,
+	at: DateTime<Utc>,
+) {
+	let task = seed::task(tx, scope, 1).await.unwrap();
+	query(
+		"INSERT INTO inference_attempts \
+		 (id, workspace_id, tenant_id, task_id, run_id, execution_generation, model, \
+		 request_digest, reserved_nanocredits, settled_nanocredits, settled_at, outcome, created_at) \
+		 VALUES ($1, $2, $3, $1, $1, 1, 'model', repeat('0', 64), $4, $5::bigint, \
+		 CASE WHEN $5 IS NOT NULL THEN $6::timestamptz END, \
+		 CASE WHEN $5 IS NULL THEN 'dispatched' ELSE 'completed' END, $6)",
+	)
+	.bind(task)
+	.bind(scope.workspace().unwrap())
+	.bind(scope.tenant().unwrap())
+	.bind(reserved)
+	.bind(settled)
+	.bind(at)
+	.execute(&mut **tx)
+	.await
+	.unwrap();
+}
+
 /// The month of a Tenant is the sum over its Workspaces. A Workspace gets that sum to
 /// check a paid call against, and still no row of its siblings.
 #[rstest]
@@ -762,24 +790,7 @@ async fn a_month_of_spending_covers_the_tenant_and_shows_no_sibling(
 		(lab, 20_000, Some(20_000), end),
 		(globex, 100_000, Some(100_000), start),
 	] {
-		let task = seed::task(&mut tx, &scope, 1).await.unwrap();
-		query(
-			"INSERT INTO inference_attempts \
-			 (id, workspace_id, tenant_id, task_id, run_id, execution_generation, model, \
-			 request_digest, reserved_nanocredits, settled_nanocredits, settled_at, outcome, created_at) \
-			 VALUES ($1, $2, $3, $1, $1, 1, 'model', repeat('0', 64), $4, $5::bigint, \
-			 CASE WHEN $5 IS NOT NULL THEN $6::timestamptz END, \
-			 CASE WHEN $5 IS NULL THEN 'dispatched' ELSE 'completed' END, $6)",
-		)
-		.bind(task)
-		.bind(scope.workspace().unwrap())
-		.bind(scope.tenant().unwrap())
-		.bind(i64::from(reserved))
-		.bind(settled.map(i64::from))
-		.bind(at)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+		model_call(&mut tx, &scope, reserved, settled, at).await;
 	}
 	tx.commit().await.unwrap();
 	let pool = pool_of(&db, login, 2).await;
@@ -847,11 +858,14 @@ async fn an_open_task_keeps_its_judgment_money_from_the_whole_tenant(
 	let db = database.await;
 	let acme = db.workspace("acme").await;
 	let lab = db.workspace_in("acme", "lab").await;
+	let idle = db.workspace_in("acme", "idle").await;
 	let globex = db.workspace("globex").await;
 	let pool = pool_of(&db, "aidash_worker", 1).await;
-	let now = Utc::now();
+	// This month is over. All the Tasks are open after it, and still count.
+	let start = Utc::now() - Duration::days(60);
+	let end = start + Duration::days(30);
 
-	for (lab_budget, tasks, kept) in [
+	for (lab_budget, tasks, calls, kept) in [
 		(
 			None,
 			vec![
@@ -862,26 +876,46 @@ async fn an_open_task_keeps_its_judgment_money_from_the_whole_tenant(
 				(lab, "failed", 50_000),
 				(globex, "active", 600_000),
 			],
+			vec![],
 			321,
 		),
 		// The judges of a Workspace can't spend more than it may. What its Tasks ask for
 		// beyond that stays with its siblings.
-		(Some(100_i64), vec![], 101),
+		(Some(100_i64), vec![], vec![], 101),
+		// What it holds and has paid this month is gone for its judges too, which leaves 15.
+		(
+			Some(100),
+			vec![],
+			vec![
+				(acme, 1_000, None, start),
+				(lab, 60, None, start),
+				(lab, 50, Some(25), start),
+				(lab, 10_000, None, start - Duration::microseconds(1)),
+			],
+			16,
+		),
+		// A call may cost more than it held, and more than the budget.
+		(Some(100), vec![], vec![(lab, 10, Some(90), start)], 1),
+		(None, vec![], vec![], 321),
 		// Too much for one sum. It fills the budget and does not stop the Tenant's calls
 		// with an error.
 		(
 			None,
 			vec![(acme, "active", i64::MAX), (lab, "active", i64::MAX)],
+			vec![],
 			i64::MAX,
 		),
 	] {
 		let mut tx = db.begin_fixture().await;
-		query("UPDATE workspaces SET monthly_budget_nanocredits = $2 WHERE id = $1")
-			.bind(lab.workspace().unwrap())
-			.bind(lab_budget)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
+		// `idle` may spend a lot. It has no Task, so it keeps nothing.
+		for (scope, budget) in [(lab, lab_budget), (idle, Some(7_000_000))] {
+			query("UPDATE workspaces SET monthly_budget_nanocredits = $2 WHERE id = $1")
+				.bind(scope.workspace().unwrap())
+				.bind(budget)
+				.execute(&mut *tx)
+				.await
+				.unwrap();
+		}
 		for (scope, status, headroom) in tasks {
 			let task = seed::task(&mut tx, &scope, 1).await.unwrap();
 			// Named here for the same reason as in `seed::task`.
@@ -897,22 +931,18 @@ async fn an_open_task_keeps_its_judgment_money_from_the_whole_tenant(
 			.await
 			.unwrap();
 		}
+		for (scope, reserved, settled, at) in calls {
+			model_call(&mut tx, &scope, reserved, settled, at).await;
+		}
 		tx.commit().await.unwrap();
 
-		// Act: no call falls into this month, and none of the Tasks began in it.
+		// Act
 		let mut tx = pool.begin(&acme).await.unwrap();
-		let spent = tenant_month_spend(&mut tx, now, now).await.unwrap();
+		let spent = tenant_month_spend(&mut tx, start, end).await.unwrap();
 		tx.rollback().await.unwrap();
 
 		// Assert
-		assert_eq!(
-			spent,
-			TenantSpending {
-				reserved_nanocredits: 0,
-				settled_nanocredits: 0,
-				judge_headroom_nanocredits: kept,
-			}
-		);
+		assert_eq!(spent.judge_headroom_nanocredits, kept);
 	}
 	pool.close().await;
 }
