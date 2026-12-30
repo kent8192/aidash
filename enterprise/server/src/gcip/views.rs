@@ -3,7 +3,7 @@
 // See enterprise/LICENSE.
 
 use super::*;
-use aidash_application::{sign_in::Callback, workspaces::token_hash};
+use aidash_application::{sign_in::Callback, tenants::token_hash};
 use aidash_gcp::gcip::issuer;
 use aidash_server::{
 	database::scope::DatabaseScope::Global,

@@ -4,6 +4,7 @@
 
 //! Google Cloud REST adapters. Signing and Key Material reads use separate identities.
 pub mod connections;
+pub mod run_use;
 pub mod secret_calls;
 pub mod secret_issuer;
 pub mod webhooks;
@@ -11,6 +12,7 @@ use aidash_capability::{
 	KeyMaterialError, KeyMaterialSource, SignError, TokenSigner,
 	connection::version_valid as numeric_version, workspace_secret::SealedSecretSource,
 };
+use aidash_domain::TenantId;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use secrecy::{ExposeSecret, SecretString};
@@ -268,7 +270,7 @@ impl SecretManagerKeyMaterialSource {
 impl KeyMaterialSource for SecretManagerKeyMaterialSource {
 	async fn access(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		secret: &str,
 		version: &str,
 	) -> Result<SecretString, KeyMaterialError> {
@@ -278,7 +280,7 @@ impl KeyMaterialSource for SecretManagerKeyMaterialSource {
 		if id.is_none_or(|id| id.is_nil()) || !numeric_version(version) {
 			return Err(KeyMaterialError::Unavailable);
 		}
-		let secret = crate::secret_manager::scoped_resource(workspace_id, secret)
+		let secret = crate::secret_manager::scoped_resource(tenant_id, secret)
 			.ok_or(KeyMaterialError::Unavailable)?;
 		let token = self
 			.tokens
@@ -331,8 +333,8 @@ impl KeyMaterialSource for SecretManagerKeyMaterialSource {
 		Ok(SecretString::from(text.to_owned()))
 	}
 }
-/// Production Workspace Secret source. The Workspace Secret broker identity alone
-/// receives versions.access on the `-wsec-` prefix, and the payload stays
+/// Production Tenant Secret source. The Tenant Secret broker identity alone
+/// receives versions.access on the `-tsec-` prefix, and the payload stays
 /// sealed until the broker opens it.
 pub struct SecretManagerWorkspaceSecretSource {
 	resource_prefix: String,
@@ -349,7 +351,7 @@ impl SecretManagerWorkspaceSecretSource {
 		if project_number.is_empty()
 			|| !project_number.bytes().all(|b| b.is_ascii_digit())
 			|| !secret_prefix.starts_with("aidash-")
-			|| !secret_prefix.ends_with("-wsec-")
+			|| !secret_prefix.ends_with("-tsec-")
 			|| !secret_prefix
 				.bytes()
 				.all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -366,7 +368,7 @@ impl SecretManagerWorkspaceSecretSource {
 
 	async fn access_version(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		secret: &str,
 		version: &str,
 		allow_latest: bool,
@@ -374,7 +376,7 @@ impl SecretManagerWorkspaceSecretSource {
 		let id = secret
 			.strip_prefix(&self.resource_prefix)
 			.map(|suffix| {
-				if self.resource_prefix.ends_with("-wsec-") {
+				if self.resource_prefix.ends_with("-tsec-") {
 					suffix
 						.strip_prefix(aidash_capability::webhook::SECRET_PREFIX)
 						.unwrap_or(suffix)
@@ -388,7 +390,7 @@ impl SecretManagerWorkspaceSecretSource {
 		{
 			return Err(KeyMaterialError::Unavailable);
 		}
-		let secret = crate::secret_manager::scoped_resource(workspace_id, secret)
+		let secret = crate::secret_manager::scoped_resource(tenant_id, secret)
 			.ok_or(KeyMaterialError::Unavailable)?;
 		let token = self
 			.tokens
@@ -449,11 +451,11 @@ impl SecretManagerWorkspaceSecretSource {
 impl SealedSecretSource for SecretManagerWorkspaceSecretSource {
 	async fn access(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		secret: &str,
 		version: &str,
 	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
-		self.access_version(workspace_id, secret, version, false)
+		self.access_version(tenant_id, secret, version, false)
 			.await
 			.map(|(_, bytes)| bytes)
 	}

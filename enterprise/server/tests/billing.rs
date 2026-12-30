@@ -6,28 +6,38 @@
 mod support;
 use aidash_application::{
 	OutsideTx,
-	coordination::InferenceRoute,
-	ports::WorkspaceRepository,
+	coordination::{InferenceRoute, WorkspaceState},
+	ports::{TenantRepository, WorkspaceRepository},
 	sign_in::Repository,
-	workspaces::{self, WorkspaceDirectory},
+	tenants::{self, NewTenant, NewWorkspace, TenantSettings},
+	test_support::keyless_model,
 };
 use aidash_domain::{
-	WorkspaceId,
+	AgentEngine, RunAuthority, TenantId, WorkspaceId,
 	budgets::{NewReservation, Purpose},
 	identity::dashboard::SignIn,
-	ids::IdentityId,
+	ids::{AttemptId, IdentityId, RunId, TaskId},
 	task::{AgentRef, GoalText, NewTask, TaskLimits, specialist::NewSpecialist},
-	workspace::WorkspaceSlug,
+	tenant::{InvitedRole, TenantRole},
+	workspace::WorkspaceAccessMode,
 };
-use aidash_enterprise_server::{BUILD, billing};
+use aidash_enterprise_server::{
+	BUILD,
+	billing::{self, Status, Subscription, apply_subscription},
+};
 use aidash_server::{
 	Store,
 	database::{scope::DatabaseScope, test_root},
 	http::{Actor, Request},
+	lock_tenant,
 };
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use uuid::Uuid;
+
+/// The Slots of an installation that sets none, which bound a Tenant without a subscription.
+const INSTALLATION_SLOTS: u32 = 1024;
 
 async fn person(store: &Store, outside: &mut OutsideTx) -> IdentityId {
 	let now = Utc::now();
@@ -49,25 +59,27 @@ async fn person(store: &Store, outside: &mut OutsideTx) -> IdentityId {
 		.into()
 }
 
-async fn workspace(store: &Store, outside: &mut OutsideTx, owner: IdentityId) -> WorkspaceId {
-	workspaces::create_shared(
-		outside,
-		store,
-		owner,
-		WorkspaceSlug::parse(Uuid::new_v4().to_string()).unwrap(),
-		"Shared".into(),
-		Utc::now(),
-	)
-	.await
-	.unwrap()
-	.id
+async fn tenant(
+	store: &Store,
+	outside: &mut OutsideTx,
+	owner: IdentityId,
+) -> (TenantId, WorkspaceId) {
+	let new = NewTenant {
+		label: "Shared".into(),
+		slug: None,
+		monthly_budget_nanocredits: None,
+	};
+	let (tenant, first) = tenants::create_shared(outside, store, owner, new, Utc::now())
+		.await
+		.unwrap();
+	(tenant.id, first.id)
 }
 
 async fn report(
 	store: &Store,
 	outside: &mut OutsideTx,
 	person: IdentityId,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	body: Option<Value>,
 ) -> aidash_server::Result<Value> {
 	let actor = Actor {
@@ -79,64 +91,96 @@ async fn report(
 	};
 	let req = Request {
 		method: if body.is_some() { "PATCH" } else { "GET" }.into(),
-		path: format!("/api/workspaces/{ws}/billing"),
+		path: format!("/api/tenants/{tenant}/billing"),
 		headers: Default::default(),
 		query: Default::default(),
 		body: serde_json::to_vec(&body)?.into(),
 	};
-	let reply = billing::handle(store, outside, &actor, ws, &req).await?;
+	let reply = billing::handle(store, outside, &actor, tenant, &req).await?;
 	Ok(serde_json::from_slice(&reply.body)?)
 }
 
+fn subscription(slots: u16, status: Status) -> Subscription {
+	Subscription {
+		plan: "team".into(),
+		slots: slots.try_into().unwrap(),
+		monthly_cap_nanocredits: None,
+		portal_url: None,
+		status,
+	}
+}
+
 #[tokio::test]
-async fn only_the_current_owner_can_change_the_workspace_limit() {
+async fn only_a_current_owner_can_change_the_tenant_limit() {
 	let f = support::database().await;
 	let store = &f.store;
 	test_root(async |outside| {
 		let owner = person(store, outside).await;
 		let member = person(store, outside).await;
-		let ws = workspace(store, outside, owner).await;
-		let other = workspace(store, outside, member).await;
-		let updated = report(store, outside, owner, ws, Some(json!({"slot_limit":2})))
+		let (shared, _) = tenant(store, outside, owner).await;
+		let (other, _) = tenant(store, outside, member).await;
+		let updated = report(store, outside, owner, shared, Some(json!({"slot_limit":2})))
 			.await
 			.unwrap();
-		assert_eq!(updated["effective_slots"], 2);
+		assert_eq!(
+			updated,
+			json!({
+				"plan": "none",
+				"status": "unsubscribed",
+				"slots": 2,
+				"monthly_budget_nanocredits": null,
+				"portal_url": null,
+				"owner_name": null,
+			})
+		);
 		// Use the same query and key in both scopes. Only the database policy differs.
-		for (scope, expected) in [(ws, Some(2)), (other, None)] {
+		for (scope, expected) in [(shared, Some(2)), (other, None)] {
 			store
 				.pool
-				.atomic_with(outside, &DatabaseScope::of(scope), async |tx| {
-					let now = aidash_server::lock_workspace(tx, scope).await?;
-					assert_eq!(billing::effective_slots(tx, ws, now).await?, expected);
+				.atomic_with(outside, &DatabaseScope::Tenant(scope.get()), async |tx| {
+					let now = lock_tenant(tx, scope).await?;
+					assert_eq!(billing::effective_slots(tx, shared, now).await?, expected);
 					Ok(())
 				})
 				.await
 				.unwrap();
 		}
-		assert!(report(store, outside, member, ws, None).await.is_err());
-		assert!(
-			report(store, outside, member, other, None).await.unwrap()["effective_slots"].is_null()
+		assert!(report(store, outside, member, shared, None).await.is_err());
+		assert_eq!(
+			report(store, outside, member, other, None).await.unwrap()["slots"],
+			INSTALLATION_SLOTS
 		);
 
-		let recipient = "member@example.test";
-		let (_, token) = store
-			.transact(outside, ws, |s, now| {
-				s.invite(owner, recipient.into(), true, now)
-			})
-			.await
-			.unwrap();
-		workspaces::join_workspace(outside, store, store, member, recipient, &token, true)
+		let (_, token) = tenants::change_tenant(outside, store, shared, |state, now| {
+			state.invite(
+				owner,
+				InvitedRole::Administrator,
+				&BTreeSet::new(),
+				true,
+				now,
+			)
+		})
+		.await
+		.unwrap();
+		tenants::accept_invitation(outside, store, store, member, &token, true)
 			.await
 			.unwrap();
 		assert_eq!(
-			report(store, outside, member, ws, None).await.unwrap()["effective_slots"],
+			report(store, outside, member, shared, None).await.unwrap()["slots"],
 			2
 		);
+		// An Administrator manages Connections, and never the bill.
 		assert!(
-			report(store, outside, member, ws, Some(json!({"slot_limit":null})))
-				.await
-				.unwrap_err()
-				.is_forbidden()
+			report(
+				store,
+				outside,
+				member,
+				shared,
+				Some(json!({"slot_limit":null}))
+			)
+			.await
+			.unwrap_err()
+			.is_forbidden()
 		);
 		for invalid in [
 			json!({}),
@@ -144,202 +188,311 @@ async fn only_the_current_owner_can_change_the_workspace_limit() {
 			json!({"slot_limit":1,"subscription_slots":10}),
 		] {
 			assert!(
-				report(store, outside, owner, ws, Some(invalid))
+				report(store, outside, owner, shared, Some(invalid))
 					.await
 					.is_err()
 			);
 		}
 		assert_eq!(
-			report(store, outside, owner, ws, None).await.unwrap()["slot_limit"],
+			report(store, outside, owner, shared, None).await.unwrap()["slots"],
 			2
 		);
-		store
-			.transact(outside, ws, |state, now| {
-				state.transfer_ownership(owner, member, now)
-			})
+		tenants::change_tenant(outside, store, shared, |state, now| {
+			state.assign_role(owner, member, TenantRole::Owner, now)?;
+			state.assign_role(member, owner, TenantRole::Administrator, now)
+		})
+		.await
+		.unwrap();
+		assert!(
+			report(
+				store,
+				outside,
+				owner,
+				shared,
+				Some(json!({"slot_limit":null}))
+			)
+			.await
+			.unwrap_err()
+			.is_forbidden()
+		);
+		assert_eq!(
+			report(
+				store,
+				outside,
+				member,
+				shared,
+				Some(json!({"slot_limit":null}))
+			)
+			.await
+			.unwrap()["slots"],
+			INSTALLATION_SLOTS
+		);
+		tenants::delete_tenant(outside, store, store, member, shared)
 			.await
 			.unwrap();
-		assert!(
-			report(store, outside, owner, ws, Some(json!({"slot_limit":null})))
-				.await
-				.unwrap_err()
-				.is_forbidden()
-		);
-		assert!(
-			report(store, outside, member, ws, Some(json!({"slot_limit":null})))
-				.await
-				.unwrap()["effective_slots"]
-				.is_null()
-		);
-		store.delete_owned(outside, ws, member).await.unwrap();
-		assert!(report(store, outside, owner, ws, None).await.is_err());
+		assert!(report(store, outside, owner, shared, None).await.is_err());
 	})
 	.await;
 }
 
 #[tokio::test]
 async fn owners_cannot_override_a_subscription_or_extend_its_grace_period() {
-	use billing::{Status, Subscription, apply_subscription};
 	let f = support::database().await;
 	let store = &f.store;
 	test_root(async |outside| {
 		let owner = person(store, outside).await;
-		let ws = workspace(store, outside, owner).await;
-		let subscription = |status| Subscription {
-			tier: "team".into(),
-			slots: 3.try_into().unwrap(),
-			status,
-		};
-		apply_subscription(store, outside, ws, subscription(Status::Active))
+		let (shared, _) = tenant(store, outside, owner).await;
+		apply_subscription(store, outside, shared, subscription(3, Status::Active))
 			.await
 			.unwrap();
 		for (value, expected) in [(json!(2), 2), (json!(8), 3), (Value::Null, 3)] {
-			let changed = report(store, outside, owner, ws, Some(json!({"slot_limit":value})))
-				.await
-				.unwrap();
-			assert_eq!(changed["effective_slots"], expected);
+			let changed = report(
+				store,
+				outside,
+				owner,
+				shared,
+				Some(json!({"slot_limit":value})),
+			)
+			.await
+			.unwrap();
+			assert_eq!(changed["slots"], expected);
+			assert_eq!(changed["plan"], "team");
 		}
 		let now = Utc::now();
-		for (status, expected) in [
+		for (status, name, expected) in [
 			(
 				Status::PastDue {
 					grace_ends_at: now + Duration::hours(1),
 				},
+				"past_due",
 				3,
 			),
-			(Status::PastDue { grace_ends_at: now }, 0),
-			(Status::Suspended, 0),
-			(Status::Canceled, 0),
+			(Status::PastDue { grace_ends_at: now }, "past_due", 0),
+			(Status::Suspended, "suspended", 0),
+			(Status::Canceled, "canceled", 0),
 		] {
-			apply_subscription(store, outside, ws, subscription(status))
+			apply_subscription(store, outside, shared, subscription(3, status))
 				.await
 				.unwrap();
-			let changed = report(store, outside, owner, ws, Some(json!({"slot_limit":8})))
+			let changed = report(store, outside, owner, shared, Some(json!({"slot_limit":8})))
 				.await
 				.unwrap();
-			assert_eq!(changed["effective_slots"], expected);
-			assert_eq!(changed["subscription_slots"], 3);
+			assert_eq!(changed["slots"], expected);
+			assert_eq!(changed["status"], name);
 		}
 	})
 	.await;
 }
 
 #[tokio::test]
-async fn one_workspace_shares_slots_and_settles_the_original_attempt_once() {
+async fn members_see_the_tighter_budget_and_only_an_owner_gets_the_payment_portal() {
+	let f = support::database().await;
+	let store = &f.store;
+	test_root(async |outside| {
+		let owner = person(store, outside).await;
+		let member = person(store, outside).await;
+		let (shared, _) = tenant(store, outside, owner).await;
+		let (_, token) = tenants::change_tenant(outside, store, shared, |state, now| {
+			state.invite(owner, InvitedRole::Member, &BTreeSet::new(), true, now)
+		})
+		.await
+		.unwrap();
+		tenants::accept_invitation(outside, store, store, member, &token, true)
+			.await
+			.unwrap();
+		let portal = "https://billing.example.test/session";
+		for invalid in [
+			Subscription {
+				portal_url: Some("http://billing.example.test".into()),
+				..subscription(3, Status::Active)
+			},
+			Subscription {
+				monthly_cap_nanocredits: Some(-1),
+				..subscription(3, Status::Active)
+			},
+			Subscription {
+				plan: " ".into(),
+				..subscription(3, Status::Active)
+			},
+		] {
+			assert!(
+				apply_subscription(store, outside, shared, invalid)
+					.await
+					.is_err()
+			);
+		}
+		apply_subscription(
+			store,
+			outside,
+			shared,
+			Subscription {
+				monthly_cap_nanocredits: Some(500),
+				portal_url: Some(portal.into()),
+				..subscription(3, Status::Active)
+			},
+		)
+		.await
+		.unwrap();
+		for (own, expected) in [(None, 500), (Some(900), 500), (Some(200), 200)] {
+			tenants::change_tenant(outside, store, shared, |state, now| {
+				let change = TenantSettings {
+					label: None,
+					monthly_budget_nanocredits: Some(own),
+				};
+				state.change_settings(owner, change, now)
+			})
+			.await
+			.unwrap();
+			for (person, link) in [(owner, json!(portal)), (member, Value::Null)] {
+				let seen = report(store, outside, person, shared, None).await.unwrap();
+				assert_eq!(seen["monthly_budget_nanocredits"], expected);
+				assert_eq!(seen["portal_url"], link);
+			}
+		}
+	})
+	.await;
+}
+
+/// A Task with one Run in `workspace`, for the Agent `writer@1.0`.
+fn start(
+	state: &mut WorkspaceState,
+	requester: IdentityId,
+	now: DateTime<Utc>,
+) -> aidash_application::Result<(TaskId, RunId)> {
+	let task = NewTask {
+		id: Uuid::new_v4().into(),
+		workspace_id: state.workspace.id,
+		requester,
+		title: "Summary".into(),
+		goal: GoalText::parse("Summarize the evidence")?,
+		limits: TaskLimits {
+			initial_participants: 1,
+			judge_headroom_nanocredits: Some(5),
+			..Default::default()
+		},
+		duty_event_id: None,
+	};
+	let id = state.start_task(task, &[writer()], now)?;
+	Ok((id, *state.tasks[&id].runs.keys().next().unwrap()))
+}
+
+fn writer() -> AgentRef {
+	AgentRef {
+		agent_id: "writer".into(),
+		agent_version: "1.0".into(),
+	}
+}
+
+fn reserve(
+	state: &mut WorkspaceState,
+	authority: RunAuthority,
+	attempt_id: AttemptId,
+	estimate_nanocredits: i64,
+	now: DateTime<Utc>,
+) -> aidash_application::Result<()> {
+	let new = NewReservation {
+		attempt_id,
+		tenant_id: state.tenant.id,
+		authority,
+		purpose: Purpose::Participant,
+		request_digest: "e".repeat(64),
+		estimate_nanocredits,
+	};
+	let route = InferenceRoute {
+		model: "chat".into(),
+		connection_id: None,
+	};
+	state.reserve_inference(new, route, now).map(drop)
+}
+
+#[tokio::test]
+async fn two_workspaces_share_the_slots_and_the_plan_of_their_tenant() {
 	let mut f = support::database().await;
 	BUILD.extension.install(&mut f.store).unwrap();
 	let store = &f.store;
 	test_root(async |outside| {
 		let owner = person(store, outside).await;
-		let ws = workspace(store, outside, owner).await;
-		report(store, outside, owner, ws, Some(json!({"slot_limit":1})))
-			.await
-			.unwrap();
-		let (first, other, peer) = store
-			.transact(outside, ws, |state, now| {
-				state.change_settings(
-					owner,
-					workspaces::Settings {
-						monthly_budget_nanocredits: Some(Some(100)),
-						label: None,
-						dreaming_enabled: None,
-					},
-					now,
-				)?;
-				let agent = state.register_agent(
-					owner,
-					NewSpecialist {
-						agent: AgentRef {
-							agent_id: "writer".into(),
-							agent_version: "1.0".into(),
-						},
-						name: "Writer".into(),
-						instructions: "Publish results".into(),
-						uses: Default::default(),
-					},
-					now,
-				)?;
-				let mut start = || {
-					let id = state.start_task(
-						NewTask {
-							id: Uuid::new_v4().into(),
-							workspace_id: ws,
-							requester: owner,
-							title: "Summary".into(),
-							goal: GoalText::parse("Summarize the evidence")?,
-							limits: TaskLimits {
-								initial_participants: 1,
-								judge_headroom_nanocredits: Some(5),
-								..Default::default()
-							},
-							duty_event_id: None,
-						},
-						std::slice::from_ref(&agent),
-						now,
-					)?;
-					Ok::<_, aidash_application::Error>((
-						id,
-						*state.tasks[&id].runs.keys().next().unwrap(),
-					))
+		let (shared, first_ws) = tenant(store, outside, owner).await;
+		let (other_tenant, other_ws) = tenant(store, outside, owner).await;
+		let mut second_ws = None;
+		for id in [shared, other_tenant] {
+			let created = tenants::change_tenant(outside, store, id, |state, now| {
+				let model =
+					state.register_model(owner, "Local".into(), keyless_model(), None, now)?;
+				let definition = NewSpecialist {
+					agent: writer(),
+					name: "Writer".into(),
+					instructions: "Publish results".into(),
+					engine: AgentEngine::InternalModel { model_id: model.id },
+					uses: Default::default(),
 				};
-				let (task, run) = start()?;
-				let (other, peer) = start()?;
-				let first = state.acquire(task, run, "first", Duration::minutes(5), now)?;
-				Ok((first, other, peer))
+				state.register_agent(owner, definition, now)?;
+				let second = NewWorkspace {
+					label: "Second".into(),
+					slug: None,
+					access_mode: WorkspaceAccessMode::Open,
+					dreaming_enabled: None,
+					monthly_budget_nanocredits: None,
+					member_ids: BTreeSet::new(),
+					history_disclosure_accepted: true,
+				};
+				state.create_workspace(owner, second, now)
 			})
 			.await
 			.unwrap();
-		let acquire = |state: &mut aidash_application::coordination::WorkspaceState, now| {
-			state.acquire(other, peer, "second", Duration::minutes(5), now)
+			second_ws.get_or_insert(created.id);
+		}
+		let second_ws = second_ws.unwrap();
+		let plan = |status| Subscription {
+			monthly_cap_nanocredits: Some(100),
+			..subscription(1, status)
 		};
+		for id in [shared, other_tenant] {
+			apply_subscription(store, outside, id, plan(Status::Active))
+				.await
+				.unwrap();
+		}
+		let first = store
+			.transact(outside, first_ws, |state, now| {
+				let (task, run) = start(state, owner, now)?;
+				state.acquire(task, run, "first", Duration::minutes(5), now)
+			})
+			.await
+			.unwrap();
+		let (task, run) = store
+			.transact(outside, second_ws, |state, now| start(state, owner, now))
+			.await
+			.unwrap();
+		let acquire = |state: &mut WorkspaceState, now| {
+			state.acquire(task, run, "second", Duration::minutes(5), now)
+		};
+		// The sibling Workspace holds the only Slot of the Tenant.
 		assert!(matches!(
-			store.transact(outside, ws, acquire).await,
+			store.transact(outside, second_ws, acquire).await,
 			Err(aidash_application::Error::Conflict(_))
 		));
-		let attempt = Uuid::new_v4().into();
+		// Another Tenant has its own.
 		store
-			.transact(outside, ws, |state, now| {
-				let unsent = Uuid::new_v4().into();
-				state.reserve_inference(
-					NewReservation {
-						attempt_id: unsent,
-						authority: first,
-						purpose: Purpose::Work,
-						request_digest: "c".repeat(64),
-						estimate_nanocredits: 15,
-					},
-					InferenceRoute {
-						model: "chat".into(),
-						connection_id: None,
-					},
-					now,
-				)?;
-				assert!(state.release_unsent(unsent, now)?);
-				state.reserve_inference(
-					NewReservation {
-						attempt_id: attempt,
-						authority: first,
-						purpose: Purpose::Work,
-						request_digest: "e".repeat(64),
-						estimate_nanocredits: 80,
-					},
-					InferenceRoute {
-						model: "chat".into(),
-						connection_id: None,
-					},
-					now,
-				)?;
-				state.mark_unknown(attempt)?;
-				Ok(())
+			.transact(outside, other_ws, |state, now| {
+				let (task, run) = start(state, owner, now)?;
+				state.acquire(task, run, "elsewhere", Duration::minutes(5), now)
 			})
 			.await
 			.unwrap();
-		let statement = report(store, outside, owner, ws, None).await.unwrap();
-		assert_eq!(statement["active_slots"], 1);
-		assert_eq!(statement["monthly_budget_nanocredits"], 100);
-		assert_eq!(statement["reserved_nanocredits"], 80);
+
+		let attempt = Uuid::new_v4().into();
 		store
-			.transact(outside, ws, |state, now| {
+			.transact(outside, first_ws, |state, now| {
+				let unsent = Uuid::new_v4().into();
+				reserve(state, first, unsent, 15, now)?;
+				assert!(state.release_unsent(unsent, now)?);
+				reserve(state, first, attempt, 80, now)?;
+				state.mark_unknown(attempt)
+			})
+			.await
+			.unwrap();
+		store
+			.transact(outside, first_ws, |state, now| {
 				state
 					.task_mut(first.task_id)?
 					.runs
@@ -350,53 +503,48 @@ async fn one_workspace_shares_slots_and_settles_the_original_attempt_once() {
 			})
 			.await
 			.unwrap();
-		let next = store.transact(outside, ws, acquire).await.unwrap();
-		let over_budget = store
-			.transact(outside, ws, |state, now| {
-				state.reserve_inference(
-					NewReservation {
-						attempt_id: Uuid::new_v4().into(),
-						authority: next,
-						purpose: Purpose::Work,
-						request_digest: "d".repeat(64),
-						estimate_nanocredits: 11,
-					},
-					InferenceRoute {
-						model: "chat".into(),
-						connection_id: None,
-					},
-					now,
-				)
+		// An expired lease frees the Slot for the sibling.
+		let next = store.transact(outside, second_ws, acquire).await.unwrap();
+		// What the first Workspace may still owe counts against the plan in the second.
+		let over = store
+			.transact(outside, second_ws, |state, now| {
+				reserve(state, next, Uuid::new_v4().into(), 21, now)
 			})
 			.await;
 		assert!(matches!(
-			over_budget,
+			over,
 			Err(aidash_application::Error::BudgetExhausted { .. })
 		));
-		billing::apply_subscription(
-			store,
-			outside,
-			ws,
-			billing::Subscription {
-				tier: "team".into(),
-				slots: 1.try_into().unwrap(),
-				status: billing::Status::Suspended,
-			},
-		)
-		.await
-		.unwrap();
+		store
+			.transact(outside, second_ws, |state, now| {
+				reserve(state, next, Uuid::new_v4().into(), 5, now)
+			})
+			.await
+			.unwrap();
+
+		// A charge reaches its original attempt after the takeover and the end of the plan.
+		apply_subscription(store, outside, shared, plan(Status::Suspended))
+			.await
+			.unwrap();
 		for expected in [true, false] {
 			let changed = store
-				.transact(outside, ws, |state, now| state.settle(attempt, 61, now))
+				.transact(outside, first_ws, |state, now| {
+					state.settle(attempt, 61, now)
+				})
 				.await
 				.unwrap();
 			assert_eq!(changed, expected);
 		}
-		let statement = report(store, outside, owner, ws, None).await.unwrap();
-		assert_eq!(statement["active_slots"], 1);
-		assert_eq!(statement["reserved_nanocredits"], 0);
-		assert_eq!(statement["spent_nanocredits"], 61);
-		assert_eq!(statement["effective_slots"], 0);
+		let usage = store
+			.transact_tenant(outside, shared, |state, now| Ok(state.usage_summary(now)))
+			.await
+			.unwrap();
+		assert_eq!(usage.settled_nanocredits, 61);
+		assert_eq!(usage.reserved_nanocredits, 5);
+		assert_eq!(
+			report(store, outside, owner, shared, None).await.unwrap()["slots"],
+			0
+		);
 	})
 	.await;
 }

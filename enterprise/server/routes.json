@@ -11,12 +11,12 @@
   },
   {
     "method": "GET",
-    "path": "/api/workspaces/{ws}/billing",
+    "path": "/api/tenants/{tenant}/billing",
     "offerings": ["cloud", "dedicated"]
   },
   {
     "method": "PATCH",
-    "path": "/api/workspaces/{ws}/billing",
+    "path": "/api/tenants/{tenant}/billing",
     "offerings": ["cloud", "dedicated"]
   }
 ]

@@ -11,14 +11,14 @@ const KID: &str =
 fn configuration() -> SecretIssuerConfiguration {
 	SecretIssuerConfiguration {
 		issuer: "server".into(),
-		audience: "workspace-secret".into(),
+		audience: "tenant-secret".into(),
 		kid: KID.into(),
 	}
 }
 
 fn request() -> SecretCallGrant {
 	SecretCallGrant {
-		workspace_id: Uuid::from_u128(1).into(),
+		tenant_id: Uuid::from_u128(1).into(),
 		secret: Uuid::from_u128(9),
 		version: "3".into(),
 		destination: Destination {
@@ -28,7 +28,8 @@ fn request() -> SecretCallGrant {
 		methods: vec!["GET".into(), "POST".into()],
 		attach: Attach::Bearer,
 		subject: SecretSubject::Run(aidash_capability::RunSubject {
-			workspace_id: Uuid::from_u128(1),
+			tenant_id: Uuid::from_u128(1).into(),
+			workspace_id: Uuid::from_u128(2),
 			task_id: Uuid::from_u128(3),
 			run_id: Uuid::from_u128(4),
 			execution_generation: 5,
@@ -54,7 +55,7 @@ fn issuers() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
-async fn mints_a_workspace_secret_token_with_its_own_configuration_and_ttl() {
+async fn mints_a_tenant_secret_token_with_its_own_configuration_and_ttl() {
 	// Arrange
 	let signer = Arc::new(InMemorySigner::new(KID.into(), [7; 32]));
 	let issuer = issuer(&signer);
@@ -65,13 +66,13 @@ async fn mints_a_workspace_secret_token_with_its_own_configuration_and_ttl() {
 	let mut keys = PublicKeys::default();
 	keys.insert(KID.into(), signer.public_key());
 	let claims = keys
-		.verify_secret(token.expose_secret(), &issuers(), "workspace-secret", now())
+		.verify_secret(token.expose_secret(), &issuers(), "tenant-secret", now())
 		.unwrap();
 	assert_eq!(claims.iss, "server");
-	assert_eq!(claims.aud, "workspace-secret");
+	assert_eq!(claims.aud, "tenant-secret");
 	assert_eq!(claims.kid, KID);
 	assert_eq!(claims.exp - claims.iat, TOKEN_TTL_SECS);
-	assert_eq!(claims.workspace_id, request.workspace_id.get());
+	assert_eq!(claims.tenant_id, request.tenant_id);
 	assert_eq!(claims.secret_id, request.secret);
 	assert_eq!(claims.version, request.version);
 	assert_eq!(claims.destination, request.destination);
@@ -81,7 +82,7 @@ async fn mints_a_workspace_secret_token_with_its_own_configuration_and_ttl() {
 	assert_eq!(claims.max_response_bytes, request.max_response_bytes);
 	// The provider verifier never accepts the server's token kind.
 	assert_eq!(
-		keys.verify(token.expose_secret(), "server", "workspace-secret", now())
+		keys.verify(token.expose_secret(), "server", "tenant-secret", now())
 			.unwrap_err(),
 		Failure::InvalidSignature
 	);
@@ -103,7 +104,7 @@ fn refuses_a_configuration_that_is_invalid_or_not_the_signers() {
 			..configuration()
 		},
 		SecretIssuerConfiguration {
-			audience: "Workspace-Secret".into(),
+			audience: "Tenant-Secret".into(),
 			..configuration()
 		},
 		SecretIssuerConfiguration {
@@ -129,12 +130,12 @@ async fn refuses_to_mint_claims_the_broker_would_reject() {
 	let mut plain_http = request();
 	plain_http.destination.origin = "http://api.example.com".into();
 	assert!(issuer.mint(&plain_http).await.is_err());
-	let mut foreign_workspace = request();
-	foreign_workspace.subject = SecretSubject::Operation {
+	let mut foreign_tenant = request();
+	foreign_tenant.subject = SecretSubject::Operation {
 		operation: Uuid::from_u128(11),
-		workspace_id: Uuid::from_u128(2),
+		tenant_id: Uuid::from_u128(2).into(),
 	};
-	assert!(issuer.mint(&foreign_workspace).await.is_err());
+	assert!(issuer.mint(&foreign_tenant).await.is_err());
 	let mut stale = request();
 	if let SecretSubject::Run(run) = &mut stale.subject {
 		run.execution_generation = 0;

@@ -13,7 +13,7 @@ use app::{
 	ports::oauth::OAuthDiscovery,
 	provider_authorization::{Exchange, challenge, key_digest, key_label},
 	provider_credentials::ClientBinding,
-	workspaces::token_hash,
+	tenants::token_hash,
 };
 use chrono::Duration;
 use http::HeaderValue;
@@ -60,14 +60,14 @@ fn string(row: &Connection, field: &str) -> Result<String> {
 
 pub(super) fn apply_receipt(
 	row: &mut Connection,
+	stored: &mut Resource,
 	receipt: Receipt,
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	if !aidash_capability::connection::version_valid(&receipt.version) {
 		return Err(missing());
 	}
-	let resource = row.secret_resource.as_ref().ok_or_else(missing)?;
-	row.pinned_version = Some(format!("{resource}/versions/{}", receipt.version));
+	secrets::pin(stored, receipt.version.parse().map_err(|_| missing())?, now);
 	row.access_expires_at = receipt
 		.expires_in
 		.map(|seconds| {
@@ -95,9 +95,9 @@ pub(super) fn apply_receipt(
 }
 
 impl Managed {
-	fn verifier(&self, ws: WorkspaceId, state: &str) -> Result<SecretString> {
+	fn verifier(&self, tenant: TenantId, state: &str) -> Result<SecretString> {
 		Ok(self
-			.digest(ws, b"aidash-connection-pkce-v1\0", state)?
+			.digest(tenant, b"aidash-connection-pkce-v1\0", state)?
 			.into())
 	}
 
@@ -108,8 +108,9 @@ impl Managed {
 		callback: &Url,
 	) -> Result<Url> {
 		self.calls()?;
-		let ws = WorkspaceId::from(row.workspace_id);
-		let [host] = row.allowed_destinations.as_slice() else {
+		let tenant = TenantId::from(row.tenant_id);
+		let destinations = hosts(row)?;
+		let (Some(host), 1) = (destinations.first(), destinations.len()) else {
 			return Err(denied());
 		};
 		let resource = canonical_resource(&format!("https://{host}"))?;
@@ -144,7 +145,7 @@ impl Managed {
 		row.settings["resource"] = json!(resource);
 		row.settings["issuer"] = json!(server.issuer);
 		row.settings["client_id"] = json!(client.client_id);
-		row.secret_resource = Some(self.manager.connection_resource(row.id));
+		row.credential_resource = Some(self.manager.connection_resource(row.id));
 		let mut url = server.authorization_endpoint;
 		url.query_pairs_mut()
 			.append_pair("response_type", "code")
@@ -163,13 +164,15 @@ impl Managed {
 				&json!({"client_secret":secret.expose_secret()}),
 			)?);
 			let key = self.manager.oauth_client_resource(id);
-			self.manager.create_oauth_client(outside, ws, id).await?;
+			self.manager
+				.create_oauth_client(outside, tenant, id)
+				.await?;
 			if let Err(err) = self
 				.manager
-				.add_client_version(outside, ws, &key, binding, &payload)
+				.add_client_version(outside, tenant, &key, binding, &payload)
 				.await
 			{
-				self.manager.delete(outside, ws, &key).await?;
+				self.manager.delete(outside, tenant, &key).await?;
 				return Err(err.into());
 			}
 			row.settings["dynamic_client"] = json!(id);
@@ -179,25 +182,26 @@ impl Managed {
 	pub(super) async fn authorize(
 		&self,
 		outside: &mut OutsideTx,
+		person: IdentityId,
 		mut row: Connection,
 		req: &Request,
 	) -> Result<Reply> {
-		let ws = WorkspaceId::from(row.workspace_id);
+		let tenant = TenantId::from(row.tenant_id);
 		let browser = browser(req)?;
 		let callback = callback_url()?;
 		let state = format!(
-			"{ws}.{}.{}.{}",
+			"{tenant}.{}.{}.{}",
 			row.id,
 			Uuid::new_v4().simple(),
 			Uuid::new_v4().simple()
 		);
-		let verifier = self.verifier(ws, &state)?;
-		let mut url = if let Ok(provider) = Provider::credential(&row.kind) {
+		let verifier = self.verifier(tenant, &state)?;
+		let mut url = if let Ok(provider) = Provider::credential(&row.provider) {
 			let mut url = Url::parse(provider.authorization_url()).map_err(|_| denied())?;
 			url.query_pairs_mut()
 				.append_pair("callback_url", callback.as_str())
 				.append_pair("key_label", &key_label(&row.name));
-			row.secret_resource = Some(self.manager.resource(row.id));
+			row.credential_resource = Some(self.manager.resource(row.id));
 			url
 		} else {
 			self.mcp_authorization(outside, &mut row, &callback).await?
@@ -207,21 +211,22 @@ impl Managed {
 			.append_pair("code_challenge_method", "S256")
 			.append_pair("code_challenge", &challenge(&verifier));
 		row.settings["attempt"] = json!({"state":token_hash(&state.into()),"browser":browser,"redirect":callback.as_str()});
-		let resource = secrets::resource(ws, row.secret_resource.clone().ok_or_else(missing)?);
+		let resource =
+			secrets::resource(tenant, row.credential_resource.clone().ok_or_else(missing)?);
 		let saved = self
 			.store
 			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				owner(tx, ws, row.created_by.into()).await?;
+			.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), async |tx| {
+				administrator(tx, tenant, person).await?;
 				resource.add(tx).await?;
-				row.add(tx).await
+				self.insert(tx, &row).await
 			})
 			.await;
 		if let Err(error) = saved {
 			if let Some(client) = row.settings.get("dynamic_client") {
 				let id = serde_json::from_value(client.clone())?;
 				self.manager
-					.delete(outside, ws, &self.manager.oauth_client_resource(id))
+					.delete(outside, tenant, &self.manager.oauth_client_resource(id))
 					.await?;
 			}
 			return Err(error);
@@ -235,13 +240,14 @@ impl Managed {
 		&self,
 		outside: &mut OutsideTx,
 		row: &mut Connection,
+		stored: &mut Resource,
 		provider: Provider,
 		code: &str,
 		verifier: &SecretString,
 	) -> Result<()> {
-		let ws = row.workspace_id.into();
+		let tenant = row.tenant_id.into();
 		let resource = self.manager.resource(row.id);
-		if row.secret_resource.as_ref() != Some(&resource) {
+		if row.credential_resource.as_ref() != Some(&resource) {
 			return Err(denied());
 		}
 		let client = reqwest::Client::builder()
@@ -256,14 +262,14 @@ impl Managed {
 		if !(8..=4096).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_graphic()) {
 			return Err(missing());
 		}
-		let digest = self.digest(ws, b"aidash-provider-credential-fingerprint-v1\0", raw)?;
+		let digest = self.digest(tenant, b"aidash-provider-credential-fingerprint-v1\0", raw)?;
 		row.settings = json!({"fingerprint":&digest[..16],"last4":&raw[raw.len()-4..],"key_digest":key_digest(&key)});
-		self.manager.create(outside, ws, row.id).await?;
-		row.pinned_version = Some(
-			self.manager
-				.add_version(outside, ws, &resource, &key)
-				.await?,
-		);
+		self.manager.create(outside, tenant, row.id).await?;
+		let pin = self
+			.manager
+			.add_version(outside, tenant, &resource, &key)
+			.await?;
+		secrets::pin(stored, number(&pin, &resource)?, Utc::now());
 		Ok(())
 	}
 
@@ -277,23 +283,23 @@ impl Managed {
 		let callback = callback_url()?;
 		let state = req.query.get("state").ok_or(Error::Unauthorized)?;
 		let mut parts = state.split('.');
-		let ws: WorkspaceId = parts.next().ok_or(Error::Unauthorized)?.parse()?;
+		let tenant: TenantId = parts.next().ok_or(Error::Unauthorized)?.parse()?;
 		let id: ConnectionId = parts.next().ok_or(Error::Unauthorized)?.parse()?;
 		let code = req
 			.query
 			.get("code")
 			.filter(|v| !v.is_empty())
 			.ok_or(Error::Unauthorized)?;
-		let scope = DatabaseScope::of(ws);
-		let verifier = self.verifier(ws, state)?;
-		let mut row = self
+		let scope = DatabaseScope::Tenant(tenant.get());
+		let verifier = self.verifier(tenant, state)?;
+		let (mut row, mut stored) = self
 			.store
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
-				owner(tx, ws, person).await?;
-				let mut row = connection(tx, ws, id).await?;
+				administrator(tx, tenant, person).await?;
+				let mut row = connection(tx, tenant, id).await?;
 				let attempt = &row.settings["attempt"];
-				if row.created_by != person.get()
+				if row.created_by != Some(person.get())
 					|| row.state != "pending"
 					|| row.revoked_at.is_some()
 					|| row.created_at + Duration::minutes(LIFETIME_MINUTES) <= Utc::now()
@@ -314,12 +320,14 @@ impl Managed {
 				row.state = "needs_reconnection".into();
 				row.revision += 1;
 				row.updated_at = Utc::now();
+				let resource = row.credential_resource.clone().ok_or_else(missing)?;
+				let stored = secrets::stored(tx, tenant, &resource).await?;
 				row.put(tx).await?;
-				Ok(row)
+				Ok((row, stored))
 			})
 			.await?;
 		let saved: Result<()> = async {
-			let resource = row.secret_resource.clone().ok_or_else(missing)?;
+			let resource = row.credential_resource.clone().ok_or_else(missing)?;
 			if row.settings["oauth"] == true {
 				if resource != self.manager.connection_resource(row.id) {
 					return Err(denied());
@@ -340,29 +348,32 @@ impl Managed {
 					}),
 					redirect_uri: callback.into(),
 				};
-				self.manager.create_connection(outside, ws, row.id).await?;
+				self.manager
+					.create_connection(outside, tenant, row.id)
+					.await?;
 				let receipt = self
 					.calls()?
 					.oauth
-					.exchange(ws, id, grant, code, &verifier)
+					.exchange(tenant, id, grant, code, &verifier)
 					.await?;
-				apply_receipt(&mut row, receipt, Utc::now())?;
+				apply_receipt(&mut row, &mut stored, receipt, Utc::now())?;
 			} else {
-				let provider = Provider::credential(&row.kind)?;
-				self.issue_provider_key(outside, &mut row, provider, code, &verifier)
+				let provider = Provider::credential(&row.provider)?;
+				self.issue_provider_key(outside, &mut row, &mut stored, provider, code, &verifier)
 					.await?;
 			}
 			self.store
 				.pool
 				.atomic_with(outside, &scope, async |tx| {
-					owner(tx, ws, person).await?;
-					let current = connection(tx, ws, id).await?;
+					administrator(tx, tenant, person).await?;
+					let current = connection(tx, tenant, id).await?;
 					if current.revision != row.revision
 						|| current.revoked_at.is_some()
 						|| current.state != "needs_reconnection"
 					{
 						return Err(conflict());
 					}
+					stored.put(tx).await?;
 					row.state = "active".into();
 					row.revision += 1;
 					row.updated_at = Utc::now();

@@ -1,3 +1,3 @@
-DROP POLICY workspace_isolation ON public.workspace_billing;
-ALTER TABLE public.workspace_billing NO FORCE ROW LEVEL SECURITY;
-ALTER TABLE public.workspace_billing DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.tenant_billing;
+ALTER TABLE public.tenant_billing NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.tenant_billing DISABLE ROW LEVEL SECURITY;

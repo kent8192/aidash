@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-//! The real Workspace Secret broker, the real server-side adapter and the
+//! The real Tenant secret broker, the real server-side adapter and the
 //! real transports, run together over loopback. The broker's upstream origin is
 //! replaced only through the `test-support` feature; the public-address and
 //! sealed-host checks still apply to each token's destination.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database/network boundaries directly.
 
-#[path = "workspace_secret_broker/managed.rs"]
+#[path = "tenant_secret_broker/managed.rs"]
 mod managed;
 #[path = "support/database.rs"]
 mod support;
@@ -36,14 +36,16 @@ use aidash_capability::{
 	},
 };
 use aidash_domain::{
-	RunAuthority, WorkspaceId,
+	ConnectionWorkspaceScope, RunAuthority, TenantAccess, TenantId,
 	external_operations::DispatchPermit,
 	keyless::PermittedOrigins,
 	tool::{Replay, ToolConfig},
 	workspace_secrets::WorkspaceSecret,
 };
 use aidash_gcp::capability::{
-	secret_calls::SecretCallsAdapter, secret_issuer::SecretIssuerConfiguration,
+	run_use::{RunCredential, RunUse},
+	secret_calls::SecretCallsAdapter,
+	secret_issuer::SecretIssuerConfiguration,
 };
 use aidash_integrations::{
 	egress,
@@ -73,9 +75,9 @@ use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const KID: &str = "projects/app/locations/us-central1/keyRings/broker/cryptoKeys/workspace-secret/cryptoKeyVersions/1";
-const AUDIENCE: &str = "env-wsec";
-const VALUE: &str = "canary-workspace-secret-value-never-in-the-sandbox";
+const KID: &str = "projects/app/locations/us-central1/keyRings/broker/cryptoKeys/tenant-secret/cryptoKeyVersions/1";
+const AUDIENCE: &str = "env-tsec";
+const VALUE: &str = "canary-tenant-secret-value-never-in-the-sandbox";
 const HTTP_HOST: &str = "upstream.test";
 const IMAGE_HOST: &str = "images.example.test";
 const IMAGE_ENDPOINT: &str = "https://images.example.test/v1/";
@@ -92,11 +94,17 @@ fn now() -> u64 {
 struct Lease {
 	state: Mutex<WorkspaceState>,
 	run: RunAuthority,
+	/// The Workspaces that the Connections of the secrets are for.
+	workspaces: Mutex<ConnectionWorkspaceScope>,
 }
 
 impl Lease {
+	fn tenant(&self) -> TenantId {
+		self.state.lock().unwrap().tenant.id
+	}
 	fn subject(&self) -> RunSubject {
 		RunSubject {
+			tenant_id: self.tenant(),
 			workspace_id: self.run.workspace_id.get(),
 			task_id: self.run.task_id.get(),
 			run_id: self.run.run_id.get(),
@@ -104,15 +112,11 @@ impl Lease {
 			call: Uuid::new_v4(),
 		}
 	}
-	fn owner(&self) -> aidash_domain::workspace::Access {
+	fn owner(&self) -> TenantAccess {
 		let state = self.state.lock().unwrap();
-		state.access(state.workspace.owner_identity_id).unwrap()
+		TenantAccess::read(&state.tenant, Some(&state.tenant.owner_membership())).unwrap()
 	}
-}
-
-#[async_trait]
-impl aidash_broker::RunAuthority for Lease {
-	async fn current(&self, run: RunSubject) -> bool {
+	fn holds(&self, run: RunSubject) -> bool {
 		let Ok(generation) = run.execution_generation.try_into() else {
 			return false;
 		};
@@ -122,11 +126,21 @@ impl aidash_broker::RunAuthority for Lease {
 			run_id: run.run_id.into(),
 			generation,
 		};
-		self.state
-			.lock()
-			.unwrap()
-			.participant(auth, chrono::Utc::now())
-			.is_ok()
+		let state = self.state.lock().unwrap();
+		run.tenant_id == state.tenant.id && state.participant(auth, chrono::Utc::now()).is_ok()
+	}
+}
+
+#[async_trait]
+impl aidash_broker::RunAuthority for Lease {
+	async fn current(&self, asked: RunUse) -> bool {
+		matches!(asked.credential, RunCredential::Secret(_))
+			&& self
+				.workspaces
+				.lock()
+				.unwrap()
+				.permits(asked.run.workspace_id.into())
+			&& self.holds(asked.run)
 	}
 }
 
@@ -144,7 +158,7 @@ struct Version {
 
 #[derive(Clone)]
 struct FakeStore {
-	workspace_id: WorkspaceId,
+	tenant_id: TenantId,
 	versions: Arc<Mutex<BTreeMap<String, BTreeMap<String, Version>>>>,
 	reads: Arc<AtomicUsize>,
 	store_unavailable: Arc<AtomicBool>,
@@ -184,13 +198,8 @@ impl SecretStore for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("projects/1234/secrets/aidash-test-cred-{id}")
 	}
-	async fn create(
-		&self,
-		_: &mut OutsideTx,
-		workspace_id: WorkspaceId,
-		id: Uuid,
-	) -> Result<(), Error> {
-		assert_eq!(workspace_id, self.workspace_id);
+	async fn create(&self, _: &mut OutsideTx, tenant_id: TenantId, id: Uuid) -> Result<(), Error> {
+		assert_eq!(tenant_id, self.tenant_id);
 		self.versions
 			.lock()
 			.unwrap()
@@ -200,11 +209,11 @@ impl SecretStore for FakeStore {
 	async fn add_version(
 		&self,
 		_: &mut OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String, Error> {
-		assert_eq!(workspace_id, self.workspace_id);
+		assert_eq!(tenant_id, self.tenant_id);
 		let mut versions = self.versions.lock().unwrap();
 		let entry = versions.entry(resource.into()).or_default();
 		let number = entry.len() + 1;
@@ -221,10 +230,10 @@ impl SecretStore for FakeStore {
 	async fn versions(
 		&self,
 		_: &mut OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 	) -> Result<Vec<String>, Error> {
-		assert_eq!(workspace_id, self.workspace_id);
+		assert_eq!(tenant_id, self.tenant_id);
 		Ok(self
 			.versions
 			.lock()
@@ -242,10 +251,10 @@ impl SecretStore for FakeStore {
 	async fn disable(
 		&self,
 		_: &mut OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		version: &str,
 	) -> Result<(), Error> {
-		assert_eq!(workspace_id, self.workspace_id);
+		assert_eq!(tenant_id, self.tenant_id);
 		for versions in self.versions.lock().unwrap().values_mut() {
 			if let Some(entry) = versions.get_mut(version) {
 				entry.enabled = false;
@@ -256,10 +265,10 @@ impl SecretStore for FakeStore {
 	async fn destroy(
 		&self,
 		_: &mut OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		version: &str,
 	) -> Result<(), Error> {
-		assert_eq!(workspace_id, self.workspace_id);
+		assert_eq!(tenant_id, self.tenant_id);
 		for versions in self.versions.lock().unwrap().values_mut() {
 			if let Some(entry) = versions.get_mut(version) {
 				entry.payload.clear();
@@ -271,20 +280,20 @@ impl SecretStore for FakeStore {
 	async fn delete(
 		&self,
 		_: &mut OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 	) -> Result<(), Error> {
-		assert_eq!(workspace_id, self.workspace_id);
+		assert_eq!(tenant_id, self.tenant_id);
 		self.versions.lock().unwrap().remove(resource);
 		Ok(())
 	}
 	async fn create_secret(
 		&self,
 		_: &mut OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		id: Uuid,
 	) -> Result<(), Error> {
-		assert_eq!(workspace_id, self.workspace_id);
+		assert_eq!(tenant_id, self.tenant_id);
 		self.versions
 			.lock()
 			.unwrap()
@@ -292,7 +301,7 @@ impl SecretStore for FakeStore {
 		Ok(())
 	}
 	fn secret_resource(&self, id: Uuid) -> String {
-		format!("projects/1234/secrets/aidash-test-wsec-{id}")
+		format!("projects/1234/secrets/aidash-test-tsec-{id}")
 	}
 	fn seals_secret_hosts(&self) -> bool {
 		true
@@ -300,14 +309,14 @@ impl SecretStore for FakeStore {
 	async fn add_secret_version(
 		&self,
 		_: &mut OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 		hosts: &[String],
 		value: &SecretString,
 	) -> Result<String, Error> {
-		assert_eq!(workspace_id, self.workspace_id);
+		assert_eq!(tenant_id, self.tenant_id);
 		let sealed = sealed::seal(hosts, value.expose_secret())
-			.map_err(|_| Error::Invalid("invalid sealed Workspace Secret payload".into()))?;
+			.map_err(|_| Error::Invalid("invalid sealed Tenant secret payload".into()))?;
 		let mut versions = self.versions.lock().unwrap();
 		let entry = versions.entry(resource.into()).or_default();
 		let number = entry.len() + 1;
@@ -326,11 +335,11 @@ impl SecretStore for FakeStore {
 impl SealedSecretSource for FakeStore {
 	async fn access(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		secret: &str,
 		version: &str,
 	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
-		if workspace_id != self.workspace_id.get() {
+		if tenant_id != self.tenant_id {
 			return Err(KeyMaterialError::Unavailable);
 		}
 		self.reads.fetch_add(1, Ordering::SeqCst);
@@ -351,7 +360,7 @@ impl SealedSecretSource for FakeStore {
 }
 
 // ---------------------------------------------------------------------------
-// An in-memory Workspace Secret metadata repository, matching the application
+// An in-memory Tenant secret metadata repository, matching the application
 // test fixture so no PostgreSQL is needed for the broker path.
 // ---------------------------------------------------------------------------
 
@@ -366,15 +375,10 @@ struct Repo {
 }
 #[async_trait]
 impl Repository for Repo {
-	async fn check_call(
-		&self,
-		workspace_id: WorkspaceId,
-		subject: &SecretSubject,
-	) -> Result<(), Error> {
-		use aidash_broker::RunAuthority as _;
+	async fn check_call(&self, tenant_id: TenantId, subject: &SecretSubject) -> Result<(), Error> {
 		if let SecretSubject::Run(run) = subject
-			&& run.workspace_id == workspace_id.get()
-			&& self.lease.current(*run).await
+			&& run.tenant_id == tenant_id
+			&& self.lease.holds(*run)
 		{
 			return Ok(());
 		}
@@ -384,7 +388,7 @@ impl Repository for Repo {
 	}
 	async fn named(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		name: &str,
 	) -> Result<Option<WorkspaceSecret>, Error> {
 		Ok(self
@@ -394,27 +398,23 @@ impl Repository for Repo {
 			.rows
 			.values()
 			.find(|row| {
-				row.workspace_id == workspace_id
+				row.tenant_id == tenant_id
 					&& row.name == name
 					&& row.state != aidash_domain::workspace_secrets::State::Deleted
 			})
 			.cloned())
 	}
-	async fn by_id(
-		&self,
-		workspace_id: WorkspaceId,
-		id: Uuid,
-	) -> Result<Option<WorkspaceSecret>, Error> {
+	async fn by_id(&self, tenant_id: TenantId, id: Uuid) -> Result<Option<WorkspaceSecret>, Error> {
 		Ok(self
 			.data
 			.lock()
 			.await
 			.rows
 			.get(&id)
-			.filter(|row| row.workspace_id == workspace_id)
+			.filter(|row| row.tenant_id == tenant_id)
 			.cloned())
 	}
-	async fn list(&self, workspace_id: WorkspaceId) -> Result<Vec<WorkspaceSecret>, Error> {
+	async fn list(&self, tenant_id: TenantId) -> Result<Vec<WorkspaceSecret>, Error> {
 		Ok(self
 			.data
 			.lock()
@@ -422,7 +422,7 @@ impl Repository for Repo {
 			.rows
 			.values()
 			.filter(|row| {
-				row.workspace_id == workspace_id
+				row.tenant_id == tenant_id
 					&& row.state != aidash_domain::workspace_secrets::State::Deleted
 			})
 			.cloned()
@@ -430,7 +430,7 @@ impl Repository for Repo {
 	}
 	async fn acquire_claim(
 		&self,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		_lease_seconds: i64,
 	) -> Result<ClaimOutcome, Error> {
 		Ok(ClaimOutcome::Acquired(Claim {
@@ -438,30 +438,30 @@ impl Repository for Repo {
 			generation: 1,
 		}))
 	}
-	async fn release_claim(&self, _workspace_id: WorkspaceId, _claim: Claim) -> Result<(), Error> {
+	async fn release_claim(&self, _tenant_id: TenantId, _claim: Claim) -> Result<(), Error> {
 		Ok(())
 	}
 	async fn named_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		_claim: Claim,
 		name: &str,
 	) -> Result<Option<WorkspaceSecret>, Error> {
-		self.named(workspace_id, name).await
+		self.named(tenant_id, name).await
 	}
 	async fn by_id_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		_claim: Claim,
 		id: Uuid,
 	) -> Result<Option<WorkspaceSecret>, Error> {
-		self.by_id(workspace_id, id).await
+		self.by_id(tenant_id, id).await
 	}
 	async fn insert_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		_claim: Claim,
-		max_per_workspace: usize,
+		max_per_tenant: usize,
 		value: &WorkspaceSecret,
 	) -> Result<(), Error> {
 		let mut data = self.data.lock().await;
@@ -469,19 +469,19 @@ impl Repository for Repo {
 			.rows
 			.values()
 			.filter(|row| {
-				row.workspace_id == workspace_id
+				row.tenant_id == tenant_id
 					&& row.state != aidash_domain::workspace_secrets::State::Deleted
 			})
 			.count();
-		if count >= max_per_workspace {
-			return Err(Error::Conflict("Workspace Secret quota reached".into()));
+		if count >= max_per_tenant {
+			return Err(Error::Conflict("Tenant secret quota reached".into()));
 		}
 		data.rows.insert(value.id, value.clone());
 		Ok(())
 	}
 	async fn save_fenced(
 		&self,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		_claim: Claim,
 		_expected_revision: i64,
 		value: &WorkspaceSecret,
@@ -495,7 +495,7 @@ impl Repository for Repo {
 	}
 	async fn remove_fenced(
 		&self,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		_claim: Claim,
 		id: Uuid,
 	) -> Result<(), Error> {
@@ -504,7 +504,7 @@ impl Repository for Repo {
 	}
 	async fn reconciliation_candidates(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		after: Option<Uuid>,
 		limit: usize,
 	) -> Result<Vec<WorkspaceSecret>, Error> {
@@ -514,19 +514,19 @@ impl Repository for Repo {
 			.await
 			.rows
 			.values()
-			.filter(|row| row.workspace_id == workspace_id && after.is_none_or(|id| row.id > id))
+			.filter(|row| row.tenant_id == tenant_id && after.is_none_or(|id| row.id > id))
 			.take(limit)
 			.cloned()
 			.collect())
 	}
-	async fn all(&self, workspace_id: WorkspaceId) -> Result<Vec<WorkspaceSecret>, Error> {
+	async fn all(&self, tenant_id: TenantId) -> Result<Vec<WorkspaceSecret>, Error> {
 		Ok(self
 			.data
 			.lock()
 			.await
 			.rows
 			.values()
-			.filter(|row| row.workspace_id == workspace_id)
+			.filter(|row| row.tenant_id == tenant_id)
 			.cloned()
 			.collect())
 	}
@@ -693,9 +693,10 @@ impl Harness {
 		let lease = Arc::new(Lease {
 			state: Mutex::new(state),
 			run: participants[0],
+			workspaces: Mutex::new(ConnectionWorkspaceScope::AllWorkspaces),
 		});
 		let store = FakeStore {
-			workspace_id: lease.run.workspace_id,
+			tenant_id: lease.tenant(),
 			versions: Default::default(),
 			reads: Default::default(),
 			store_unavailable: Default::default(),
@@ -707,7 +708,7 @@ impl Harness {
 		let mut broker = WorkspaceSecretBroker::new(
 			WorkspaceSecretConfig {
 				byok_project_number: "1234".into(),
-				secret_prefix: "aidash-test-wsec-".into(),
+				secret_prefix: "aidash-test-tsec-".into(),
 				audience: AUDIENCE.into(),
 				issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
 				webhook_issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
@@ -751,7 +752,7 @@ impl Harness {
 			reader: None,
 			calls: Some(adapter.clone()),
 			fingerprint_key: Some("w7-integration-fingerprint-key-at-least-32-bytes".into()),
-			max_per_workspace: 64,
+			max_per_tenant: 64,
 		});
 		Self {
 			lease,
@@ -771,7 +772,7 @@ impl Harness {
 
 	fn tools(&self, permitted: &[&str]) -> HttpTools {
 		HttpTools::new(
-			self.lease.run.workspace_id,
+			self.lease.tenant(),
 			KeylessAccess::permitting(PermittedOrigins::parse(permitted).unwrap()),
 			ToolClients::new().unwrap(),
 		)
@@ -786,7 +787,7 @@ impl Harness {
 			self.service
 				.put(
 					outside,
-					self.lease.run.workspace_id,
+					self.lease.tenant(),
 					name,
 					Put {
 						expected_revision: 0,
@@ -809,7 +810,8 @@ impl Harness {
 			exp: now() + 60,
 			jti: Uuid::new_v4(),
 			kid: KID.into(),
-			workspace_id: self.lease.run.workspace_id.get(),
+			tenant_id: self.lease.tenant(),
+			workspace_id: Some(self.lease.run.workspace_id.get()),
 			secret_id: secret,
 			version: "1".into(),
 			destination: Destination {
@@ -854,7 +856,7 @@ impl Harness {
 		let secret = self
 			.service
 			.call_secret(
-				self.lease.run.workspace_id,
+				self.lease.tenant(),
 				"search",
 				endpoint,
 				SecretCall {
@@ -948,6 +950,7 @@ async fn an_http_tool_call_carries_the_value_only_between_the_broker_and_upstrea
 		logs[0]["workspace_id"],
 		h.lease.run.workspace_id.to_string()
 	);
+	assert_eq!(logs[0]["tenant_id"], h.lease.tenant().to_string());
 	assert_eq!(logs[0]["secret_id"], metadata.id.to_string());
 	assert_eq!(logs[0]["version"], "1");
 	assert_eq!(logs[0]["host"], HTTP_HOST);
@@ -1206,7 +1209,7 @@ impl egress::ServiceDispatch for Lease {
 		request: &egress::ServiceRequest,
 	) -> Result<DispatchPermit, Error> {
 		use aidash_application::external_operations::{Action, DispatchDecision};
-		use aidash_domain::{ConnectionScope, consent::CallEffect, external_operations::Payload};
+		use aidash_domain::{consent::CallEffect, external_operations::Payload};
 		let destination = match (request.service.as_str(), request.method.as_str()) {
 			("images", "GET") => IMAGE_HOST,
 			("direct", "GET") => "127.0.0.1",
@@ -1214,18 +1217,13 @@ impl egress::ServiceDispatch for Lease {
 		};
 		let mut state = self.state.lock().unwrap();
 		let now = chrono::Utc::now();
-		let owner = state.workspace.owner_identity_id;
-		let connection_id = Uuid::new_v4().into();
-		state.add_connection(
-			owner,
-			ConnectionScope {
-				connection_id,
-				workspace_id: scope.id.workspace_id,
-				destinations: [destination.into()].into(),
-				operations: ["GET".into()].into(),
-				revoked_at: None,
-			},
-		)?;
+		let connection_id = aidash_application::test_support::connect(
+			&mut state,
+			"http",
+			&[destination],
+			&["GET"],
+			now,
+		);
 		let effect = CallEffect::KnownRead;
 		let op = state.reserve_external(
 			self.run,
@@ -1265,7 +1263,7 @@ async fn the_egress_gateway_forwards_a_scratch_space_secret_service_and_not_a_pl
 	let route = match h
 		.service
 		.resolve(
-			h.lease.run.workspace_id,
+			h.lease.tenant(),
 			"image-key",
 			IMAGE_ENDPOINT,
 			Some(SecretCall {
@@ -1368,7 +1366,7 @@ async fn the_egress_gateway_forwards_a_scratch_space_secret_service_and_not_a_pl
 }
 
 // ---------------------------------------------------------------------------
-// A.4 A token is bound to its destination and its Workspace Secret, and token
+// A.4 A token is bound to its destination and its Tenant secret, and token
 // kinds/audiences/issuers are separate.
 // ---------------------------------------------------------------------------
 
@@ -1385,7 +1383,7 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 	};
 	// A token minted for secret A and destination A.
 	let route_a = minted(SecretCallGrant {
-		workspace_id: h.lease.run.workspace_id,
+		tenant_id: h.lease.tenant(),
 		secret: a.id,
 		version: "1".into(),
 		destination: endpoint_destination(HTTP_ENDPOINT).unwrap(),
@@ -1414,7 +1412,7 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 	// A token the real adapter mints with secret A for another destination is
 	// refused by the sealed hosts, even though the signature and claims are valid.
 	let cross_destination = minted(SecretCallGrant {
-		workspace_id: h.lease.run.workspace_id,
+		tenant_id: h.lease.tenant(),
 		secret: a.id,
 		version: "1".into(),
 		destination: endpoint_destination("https://other.test/v1/tools/invoke").unwrap(),
@@ -1438,7 +1436,7 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 	// A token minted for secret B while the call names secret A is refused the
 	// same way.
 	let cross_secret = minted(SecretCallGrant {
-		workspace_id: h.lease.run.workspace_id,
+		tenant_id: h.lease.tenant(),
 		secret: b.id,
 		version: "1".into(),
 		destination: endpoint_destination(HTTP_ENDPOINT).unwrap(),
@@ -1494,6 +1492,7 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 		exp: now() + 60,
 		jti: Uuid::new_v4(),
 		kid: KID.into(),
+		tenant_id: h.lease.tenant(),
 		workspace_id: h.lease.run.workspace_id.get(),
 		provider: "openrouter".into(),
 		credential: Uuid::new_v4(),
@@ -1560,6 +1559,42 @@ async fn takeover_invalidates_a_signed_secret_route_while_its_version_is_cached(
 	assert_eq!(h.store.reads(), 1);
 }
 
+#[tokio::test]
+async fn a_workspace_taken_off_the_connection_loses_a_secret_that_is_cached() {
+	let h = Harness::new().await;
+	let secret = h.put_secret("search", &[HTTP_HOST]).await;
+	let claims = h.claims(secret.id, "https://upstream.test", "/v1/tools/");
+	let token = h.mint(&claims).await;
+	let own = h.lease.run.workspace_id;
+	let sibling = Uuid::new_v4().into();
+	for (workspaces, expected) in [
+		([own].into(), StatusCode::OK),
+		([sibling].into(), StatusCode::FORBIDDEN),
+		([own, sibling].into(), StatusCode::OK),
+	] {
+		*h.lease.workspaces.lock().unwrap() =
+			ConnectionWorkspaceScope::SelectedWorkspaces(workspaces);
+		let response = h
+			.forward(token.expose_secret(), "POST", "/v1/forward/invoke", "{}")
+			.await;
+		assert_eq!(response.status(), expected);
+		response.bytes().await.unwrap();
+	}
+	assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 2);
+	assert_eq!(h.store.reads(), 1);
+
+	// The Tenant of the token and that of its Run must be the same.
+	let mut foreign = h.claims(secret.id, "https://upstream.test", "/v1/tools/");
+	foreign.tenant_id = Uuid::new_v4().into();
+	let token = h.mint(&foreign).await;
+	let refused = h
+		.forward(token.expose_secret(), "POST", "/v1/forward/invoke", "{}")
+		.await;
+	assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+	assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 2);
+	assert_eq!(h.store.reads(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // A.5 Sealed hosts are the authority; changing metadata alone cannot move a
 // value, and a sealing Store refuses a hosts-only change.
@@ -1571,7 +1606,7 @@ async fn sealed_hosts_and_the_sealing_store_refuse_a_hosts_change_without_the_va
 	let metadata = h.put_secret("search", &[HTTP_HOST]).await;
 	// Simulate the metadata row changing its hosts without re-sealing: the
 	// stored payload still names the old host.
-	let resource = format!("projects/1234/secrets/aidash-test-wsec-{}", metadata.id);
+	let resource = format!("projects/1234/secrets/aidash-test-tsec-{}", metadata.id);
 	h.store.put_payload(
 		&resource,
 		"1",
@@ -1603,7 +1638,7 @@ async fn sealed_hosts_and_the_sealing_store_refuse_a_hosts_change_without_the_va
 		h.service
 			.put(
 				outside,
-				h.lease.run.workspace_id,
+				h.lease.tenant(),
 				"search",
 				Put {
 					expected_revision: metadata.revision,
@@ -1635,7 +1670,7 @@ async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error(
 	let metadata = h.put_secret("search", &[HTTP_HOST]).await;
 	// The value's version is gone while the metadata still names it (a revoke
 	// that has not reached the metadata row, or a destroyed version).
-	let resource = format!("projects/1234/secrets/aidash-test-wsec-{}", metadata.id);
+	let resource = format!("projects/1234/secrets/aidash-test-tsec-{}", metadata.id);
 	h.store.disable_version(&resource, "1");
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
 	let tools = h.tools(&["https://upstream.test"]);
@@ -1653,13 +1688,13 @@ async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error(
 	);
 	assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 0);
 
-	// A deleted Workspace Secret is the same repairable refusal before any broker
+	// A deleted Tenant secret is the same repairable refusal before any broker
 	// call is minted.
 	test_root(async |outside| {
 		h.service
 			.delete(
 				outside,
-				h.lease.run.workspace_id,
+				h.lease.tenant(),
 				"search",
 				metadata.revision,
 				h.lease.owner(),
@@ -1671,7 +1706,7 @@ async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error(
 	let error = match h
 		.service
 		.resolve(
-			h.lease.run.workspace_id,
+			h.lease.tenant(),
 			"search",
 			HTTP_ENDPOINT,
 			Some(SecretCall {
@@ -1684,7 +1719,7 @@ async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error(
 		)
 		.await
 	{
-		Ok(_) => panic!("a deleted Workspace Secret must not resolve"),
+		Ok(_) => panic!("a deleted Tenant secret must not resolve"),
 		Err(error) => error,
 	};
 	assert!(
@@ -1714,7 +1749,7 @@ async fn a_broker_outage_is_an_deployment_administrator_fault_and_never_falls_ba
 		.build()
 		.unwrap();
 	let tools = HttpTools::new(
-		h.lease.run.workspace_id,
+		h.lease.tenant(),
 		KeylessAccess::permitting(PermittedOrigins::parse(["https://upstream.test"]).unwrap()),
 		ToolClients::new().unwrap().with_test_client(client),
 	);

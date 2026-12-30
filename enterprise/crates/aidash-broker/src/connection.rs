@@ -1,4 +1,4 @@
-//! OAuth operations in the Workspace Secret role. Only the broker reads tokens;
+//! OAuth operations in the Tenant Secret role. Only the broker reads tokens;
 //! signed callers choose identities, never token or revocation endpoints.
 use crate::workspace_secret::{
 	AuditGuard, BROKER_REJECTED, BROKER_UNAVAILABLE, DESTINATION_REFUSED, RATE_LIMITED,
@@ -18,6 +18,7 @@ use aidash_capability::{
 	},
 	workspace_secret::SecretClaims,
 };
+use aidash_domain::TenantId;
 use aidash_integrations::oauth::McpOAuth;
 use axum::{
 	body::to_bytes,
@@ -39,7 +40,7 @@ use uuid::Uuid;
 #[derive(Clone, Copy)]
 struct Scope<'a> {
 	broker: &'a WorkspaceSecretBroker,
-	workspace_id: Uuid,
+	tenant_id: TenantId,
 }
 
 impl Scope<'_> {
@@ -47,8 +48,8 @@ impl Scope<'_> {
 		let config = &self.broker.config;
 		let prefix = config
 			.secret_prefix
-			.strip_suffix("wsec-")
-			.expect("validated wsec prefix");
+			.strip_suffix("tsec-")
+			.expect("validated tsec prefix");
 		format!(
 			"projects/{}/secrets/{prefix}oauth-{id}",
 			config.byok_project_number
@@ -115,7 +116,7 @@ impl ConnectionBroker {
 	) -> Result<Payload, &'static str> {
 		let bytes = self
 			.source
-			.access(store.workspace_id, &store.resource(id), version)
+			.access(store.tenant_id, &store.resource(id), version)
 			.await
 			.map_err(store_error)?;
 		sealed::open(&bytes).map_err(|_| SECRET_UNAVAILABLE)
@@ -133,7 +134,7 @@ impl ConnectionBroker {
 			if let Some(c) = reference {
 				let (_, bytes) = self
 					.source
-					.latest(store.workspace_id, &store.resource(c.id))
+					.latest(store.tenant_id, &store.resource(c.id))
 					.await
 					.map_err(store_error)?;
 				let payload = sealed::open(&bytes).map_err(|_| SECRET_UNAVAILABLE)?;
@@ -187,7 +188,7 @@ impl ConnectionBroker {
 		let bytes = sealed::seal(payload).map_err(|_| SECRET_UNAVAILABLE)?;
 		let version = self
 			.source
-			.add_version(store.workspace_id, &store.resource(id), &bytes)
+			.add_version(store.tenant_id, &store.resource(id), &bytes)
 			.await
 			.map_err(store_error)?;
 		if !aidash_capability::connection::version_valid(&version) {
@@ -209,7 +210,7 @@ impl ConnectionBroker {
 	) -> Result<Option<Receipt>, &'static str> {
 		let store = Scope {
 			broker,
-			workspace_id: c.workspace_id,
+			tenant_id: c.tenant_id,
 		};
 		match &c.operation {
 			ConnectionOperation::Exchange {
@@ -272,7 +273,7 @@ impl ConnectionBroker {
 			ConnectionOperation::Refresh { version, .. } => {
 				let (latest, bytes) = self
 					.source
-					.latest(store.workspace_id, &store.resource(c.connection_id))
+					.latest(store.tenant_id, &store.resource(c.connection_id))
 					.await
 					.map_err(store_error)?;
 				let payload = sealed::open(&bytes).map_err(|_| SECRET_UNAVAILABLE)?;
@@ -441,7 +442,7 @@ impl ConnectionBroker {
 			.read(
 				Scope {
 					broker,
-					workspace_id: claims.workspace_id,
+					tenant_id: claims.tenant_id,
 				},
 				claims.secret_id,
 				&claims.version,
@@ -507,7 +508,8 @@ pub(crate) async fn operation(broker: Arc<WorkspaceSecretBroker>, request: Reque
 		broker.audit.clone(),
 		started,
 		SecretCallAudit {
-			workspace_id: uuid::Uuid::nil(),
+			tenant_id: Uuid::nil().into(),
+			workspace_id: None,
 			secret_id: Uuid::nil(),
 			version: String::new(),
 			host: String::new(),
@@ -541,6 +543,7 @@ pub(crate) async fn operation(broker: Arc<WorkspaceSecretBroker>, request: Reque
 		Ok(c) => c,
 		Err(_) => return audit.error(StatusCode::UNAUTHORIZED, BROKER_REJECTED, None),
 	};
+	audit.entry.tenant_id = c.tenant_id;
 	audit.entry.workspace_id = c.workspace_id;
 	audit.entry.secret_id = c.connection_id;
 	audit.entry.jti = c.jti;
@@ -564,7 +567,7 @@ pub(crate) async fn operation(broker: Arc<WorkspaceSecretBroker>, request: Reque
 	}
 	if !crate::take_token(
 		&broker.buckets,
-		(c.workspace_id, c.connection_id),
+		(c.tenant_id, c.connection_id),
 		broker.config.requests_per_second,
 		broker.config.burst,
 	) {

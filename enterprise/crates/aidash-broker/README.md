@@ -178,23 +178,23 @@ one media inference makes two concurrent discovery requests and one chat call.
 Runtime and Terraform reject smaller bursts. Cache and rate-limit
 bookkeeping are bounded to 10,000 entries. Cross-instance rates are approximate.
 
-## Workspace Secret role
+## Tenant Secret role
 
-`AIDASH_BROKER_ROLE=workspace-secrets` selects the Workspace Secret role (ADR 0095,
+`AIDASH_BROKER_ROLE=tenant-secrets` selects the Tenant Secret role (ADR 0095,
 ADR 0096). When the variable is absent or empty the binary runs the Key Material
-role described above; any other value fails startup. The Workspace Secret role has
+role described above; any other value fails startup. The Tenant Secret role has
 its own prefix, audience, issuer map and public keys, and uses a separate
 identity from the Key Material role.
 
-It receives `AIDASH_WORKSPACE_SECRET_PREFIX` (the `aidash-<environment>-wsec-`
-namespace), `AIDASH_SECRET_CALL_AUDIENCE` (`<environment>-wsec`),
+It receives `AIDASH_TENANT_SECRET_PREFIX` (the `aidash-<environment>-tsec-`
+namespace), `AIDASH_SECRET_CALL_AUDIENCE` (`<environment>-tsec`),
 `AIDASH_SECRET_CALL_ISSUERS` (a JSON map from `kid` to the one issuer that key
 may speak for), `AIDASH_CAPABILITY_PUBLIC_KEYS`, `AIDASH_BYOK_PROJECT_NUMBER`
 and the shared rate and timeout variables. `AIDASH_WEBHOOK_VERIFY_ISSUERS`
 contains only the server signing keys. A `kid` absent from the issuer map is
 unknown, and a token whose `iss` disagrees with its `kid`'s issuer is refused.
 
-Workers and the server call `{METHOD} /v1/forward{rest}` with the Workspace Secret
+Workers and the server call `{METHOD} /v1/forward{rest}` with the Tenant Secret
 Capability Token in `x-aidash-secret-call`; inbound `Authorization` is always
 stripped. The broker verifies the token, checks the method against the signed
 `methods`, joins `{rest}` under the signed `path_prefix`, and keeps the raw
@@ -203,7 +203,7 @@ segments, a decoded `/`, `\`, `%`, NUL or another control byte, and malformed or
 double encoding are refused, while the original still-encoded path is
 forwarded. It then reads
 `projects/<project-number>/secrets/<prefix><secret>-<workspace>/versions/<version>` through
-the Workspace Secret source, opens the sealed payload, and requires the token's
+the Tenant Secret source, opens the sealed payload, and requires the token's
 destination host (without its port) to be one of the sealed hosts. Reads are
 cached for 60 seconds by `(Workspace, secret, version)`. The destination is decided by
 `aidash_domain::keyless::destination` with no permitted private origins: an IP
@@ -216,7 +216,7 @@ headers, headers named by the response's `Connection`, and `Content-Length` when
 the body is re-streamed. `cache-control: no-store` is the default when upstream
 sends none. The signed `max_response_bytes`, when present, cuts the response
 stream. `mcp-session-id`, `last-event-id`, `content-type` and `accept` pass
-through. The per-secret token bucket is keyed by Workspace and Workspace Secret.
+through. The per-secret token bucket is keyed by Workspace and Tenant Secret.
 
 Connection calls use a separate token bound to the Workspace and Connection.
 The broker resolves the client and grant in that Workspace. A refresh that may
@@ -239,7 +239,7 @@ once a token is verified, `x-aidash-correlation: <jti>`:
 | `broker_rejected`            | 403    | Run generation is stale or its status cannot be verified                            |
 | `secret_destination_refused` | 403    | method, path, sealed host or public-address refusal                                 |
 | `secret_unavailable`         | 404    | version missing, disabled or destroyed, or a payload that is not sealed             |
-| `rate_limited`               | 429    | per-Workspace Secret bucket                                                         |
+| `rate_limited`               | 429    | per-Tenant Secret bucket                                                            |
 | `refresh_uncertain`          | 502    | a Connection refresh may have rotated a grant                                       |
 | `upstream_unreachable`       | 502    | destination connect, TLS or timeout failure                                         |
 | `broker_unavailable`         | 503    | Secret Store or another broker dependency is unavailable (Deployment Administrator) |
@@ -363,12 +363,12 @@ Workers configure `[provider_credentials.broker]` with the module's
 must equal the Store's environment. Managed environments put the non-secret
 Store/broker descriptor in VM metadata. Host bootstrap writes it into a
 read-only mounted settings directory and sets `AIDASH_PROVIDER_CREDENTIAL_SETTINGS`.
-Set `provider_credentials.workspace_secret_broker` to the Workspace Secret
+Set `provider_credentials.tenant_secret_broker` to the Tenant Secret
 broker's endpoint, issuer, audience and key version. Use a separate audience.
 The server, worker and gateway need the same fingerprint key of at least 32
 bytes through `provider_credentials.fingerprint_key` or
 `AIDASH_PROVIDER_FINGERPRINT_KEY`. They derive a separate Run signing key from it.
-They cannot decrypt Workspace credentials. Enablement, key-version changes and disablement wait for active
+They cannot decrypt Tenant credentials. Enablement, key-version changes and disablement wait for active
 work to drain before reloading application settings, without restarting VM power.
 Startup composes `MetadataTokenSource`,
 `KmsTokenSigner` and `CapabilityIssuer` in the worker process. `WorkspaceAccess`
@@ -379,6 +379,13 @@ resolution. BYOK model deadlines above 3600 seconds are rejected at the shared
 Registry registration/import/Marketplace validation boundary and before use.
 BYOK model IDs use catalog path segments with a maximum of 256 bytes, checked
 by the same domain rule at Registry admission and capability minting.
+
+A Capability Token names a Workspace, so the Tenant Configurator, which works in
+none, cannot use a Connection behind a broker. An operator can give it a model:
+`AIDASH_CONFIGURATOR_MODEL` is `{"label": "...", "definition": <model definition>}`
+with a `provider_credential`, and `AIDASH_CONFIGURATOR_MODEL_KEY` is the key for that
+provider. Set both in the server's Secret or neither. The Deployment pays for these
+calls and no Tenant Budget counts them, so put a spending limit on the key itself.
 
 Cloud Run uses internal ingress with its invoker IAM check disabled and default
 egress. Production defaults to 1 minimum instance; other environments use 0.

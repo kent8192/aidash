@@ -2,17 +2,59 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-//! The broker rechecks a signed Run subject before forwarding traffic, even
-//! on a cache hit. The Workspace transaction supplies the authoritative clock.
+//! The broker asks about a signed Run and the credential it wants before it forwards
+//! traffic, even on a cache hit. An Administrator may have taken the Workspace off the
+//! Connection since. The Workspace transaction supplies the authoritative clock.
 
 use aidash_application::{OutsideTx, egress::credentials_match, ports::WorkspaceRepository};
-use aidash_capability::RunSubject;
-use aidash_domain::{ForbiddenReason, RunAuthority};
+use aidash_domain::{ForbiddenReason, RunAuthority, TenantId, ids::ConnectionId};
+use aidash_gcp::capability::run_use::{RunCredential, RunUse};
 use aidash_server::{
 	Error, Result, Store,
+	database::scope::DatabaseScope,
 	http::{Reply, Request},
+	models::TenantConnections,
 };
+use async_trait::async_trait;
 use http::{StatusCode, header::AUTHORIZATION};
+use uuid::Uuid;
+
+/// Which Connections hand out a secret. A Connection with a credential of its own gives the
+/// secret its own ID; one that uses a named secret keeps the ID in its settings.
+#[async_trait]
+pub(super) trait SecretConnections: Send + Sync {
+	async fn using(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		secret: Uuid,
+	) -> Result<Vec<ConnectionId>>;
+}
+
+#[async_trait]
+impl SecretConnections for Store {
+	async fn using(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		secret: Uuid,
+	) -> Result<Vec<ConnectionId>> {
+		let rows = self
+			.pool
+			.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), async |tx| {
+				TenantConnections::rows(tx, tenant.get()).await
+			})
+			.await?;
+		Ok(rows
+			.into_iter()
+			.filter(|row| {
+				row.settings["secret_id"] == serde_json::json!(secret)
+					|| row.id == secret && row.settings.get("secret_id").is_none()
+			})
+			.map(|row| row.id.into())
+			.collect())
+	}
+}
 
 pub async fn run_active(store: &Store, outside: &mut OutsideTx, req: &Request) -> Result<Reply> {
 	let expected =
@@ -21,7 +63,7 @@ pub async fn run_active(store: &Store, outside: &mut OutsideTx, req: &Request) -
 }
 
 async fn check_run(
-	store: &impl WorkspaceRepository,
+	store: &(impl WorkspaceRepository + SecretConnections),
 	outside: &mut OutsideTx,
 	req: &Request,
 	expected: &str,
@@ -38,18 +80,20 @@ async fn check_run(
 		return Err(Error::Unauthorized);
 	}
 	let invalid = || Error::Invalid("invalid broker Run subject".into());
-	let subject: RunSubject = serde_json::from_slice(&req.body).map_err(|_| invalid())?;
-	active(store, outside, subject).await?;
+	let asked: RunUse = serde_json::from_slice(&req.body).map_err(|_| invalid())?;
+	active(store, outside, asked).await?;
 	Ok(Reply::empty(StatusCode::NO_CONTENT))
 }
 
 pub(super) async fn active(
-	store: &impl WorkspaceRepository,
+	store: &(impl WorkspaceRepository + SecretConnections),
 	outside: &mut OutsideTx,
-	subject: RunSubject,
+	asked: RunUse,
 ) -> Result<()> {
 	let invalid = || Error::Invalid("invalid broker Run subject".into());
-	if subject.workspace_id.is_nil()
+	let subject = asked.run;
+	if subject.tenant_id.get().is_nil()
+		|| subject.workspace_id.is_nil()
 		|| subject.task_id.is_nil()
 		|| subject.run_id.is_nil()
 		|| subject.call.is_nil()
@@ -66,8 +110,18 @@ pub(super) async fn active(
 			.try_into()
 			.map_err(|_| invalid())?,
 	};
+	let connections = match asked.credential {
+		RunCredential::Connection(id) => vec![id.into()],
+		RunCredential::Secret(id) => store.using(outside, subject.tenant_id, id).await?,
+	};
 	store
-		.transact(outside, auth.workspace_id, |state, now| {
+		.transact(outside, auth.workspace_id, move |state, now| {
+			if state.tenant.id != subject.tenant_id || state.workspace.tenant_id != state.tenant.id
+			{
+				return Err(aidash_application::Error::ForbiddenBecause(
+					ForbiddenReason::WrongScope,
+				));
+			}
 			let run = state.admit(auth, now)?;
 			if !state
 				.task(auth.task_id)?
@@ -79,6 +133,17 @@ pub(super) async fn active(
 					ForbiddenReason::AuthorityChanged,
 				));
 			}
+			// Any one of them is enough: they hand out the same value.
+			if !connections.iter().any(|id| {
+				state.registry.connection(*id).is_ok_and(|connection| {
+					connection.is_active()
+						&& connection.scope.for_workspace(&state.workspace).is_ok()
+				})
+			}) {
+				return Err(aidash_application::Error::ForbiddenBecause(
+					ForbiddenReason::WrongScope,
+				));
+			}
 			Ok(())
 		})
 		.await?;
@@ -88,18 +153,36 @@ pub(super) async fn active(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_application::test_support::{MemoryRepository, participants};
+	use aidash_application::test_support::{MemoryRepository, connect_model, participants};
+	use aidash_capability::RunSubject;
+	use aidash_domain::ConnectionWorkspaceScope;
 	use aidash_server::database::test_root;
 	use chrono::{Duration, Utc};
 	use http::HeaderValue;
-	use uuid::Uuid;
+	use std::{collections::BTreeSet, sync::Arc};
 
-	fn request(run: RunSubject) -> Request {
+	#[async_trait]
+	impl SecretConnections for MemoryRepository {
+		async fn using(
+			&self,
+			_: &mut OutsideTx,
+			tenant: TenantId,
+			secret: Uuid,
+		) -> Result<Vec<ConnectionId>> {
+			let connections = self.tenant(tenant)?.registry.connections;
+			Ok(connections
+				.into_keys()
+				.filter(|id| id.get() == secret)
+				.collect())
+		}
+	}
+
+	fn request(asked: RunUse) -> Request {
 		let mut req = Request {
 			method: "POST".into(),
 			path: "/internal/broker/run-active".into(),
 			headers: Default::default(),
-			body: serde_json::to_vec(&run).unwrap().into(),
+			body: serde_json::to_vec(&asked).unwrap().into(),
 			query: Default::default(),
 		};
 		req.headers
@@ -111,39 +194,66 @@ mod tests {
 	async fn only_the_authenticated_broker_can_check_a_live_grant() {
 		let now = Utc::now();
 		let (mut state, active) = participants(1, now);
+		let (connection, _) = connect_model(&mut state, now);
 		let auth = active[0];
-		let subject = RunSubject {
+		let run = RunSubject {
+			tenant_id: state.tenant.id,
 			workspace_id: auth.workspace_id.get(),
 			task_id: auth.task_id.get(),
 			run_id: auth.run_id.get(),
 			execution_generation: auth.generation.get(),
 			call: Uuid::new_v4(),
 		};
+		let asked = |run| RunUse {
+			run,
+			credential: RunCredential::Connection(connection.get()),
+		};
+		let subject = asked(run);
 		let repo = MemoryRepository::new(state.clone());
 		test_root(async |outside| {
 			let mut req = request(subject);
 			let answer = check_run(&repo, outside, &req, "fixture").await.unwrap();
 			assert_eq!(answer.status, StatusCode::NO_CONTENT);
 			assert!(answer.body.is_empty());
+			let by_secret = RunUse {
+				credential: RunCredential::Secret(connection.get()),
+				..subject
+			};
+			check_run(&repo, outside, &request(by_secret), "fixture")
+				.await
+				.unwrap();
 			for other in [
-				RunSubject {
+				asked(RunSubject {
+					tenant_id: Uuid::new_v4().into(),
+					..run
+				}),
+				asked(RunSubject {
 					workspace_id: Uuid::new_v4(),
-					..subject
-				},
-				RunSubject {
+					..run
+				}),
+				asked(RunSubject {
 					task_id: Uuid::new_v4(),
-					..subject
-				},
-				RunSubject {
+					..run
+				}),
+				asked(RunSubject {
 					run_id: Uuid::new_v4(),
-					..subject
-				},
-				RunSubject {
-					execution_generation: subject.execution_generation + 1,
-					..subject
-				},
-				RunSubject {
+					..run
+				}),
+				asked(RunSubject {
+					execution_generation: run.execution_generation + 1,
+					..run
+				}),
+				asked(RunSubject {
 					call: Uuid::nil(),
+					..run
+				}),
+				RunUse {
+					credential: RunCredential::Connection(Uuid::new_v4()),
+					..subject
+				},
+				// No Connection of the Tenant uses this secret.
+				RunUse {
+					credential: RunCredential::Secret(Uuid::new_v4()),
 					..subject
 				},
 			] {
@@ -181,5 +291,62 @@ mod tests {
 			));
 		})
 		.await;
+	}
+
+	#[tokio::test]
+	async fn a_live_run_loses_a_credential_that_its_workspace_may_not_use() {
+		let now = Utc::now();
+		let (mut state, active) = participants(1, now);
+		let (id, _) = connect_model(&mut state, now);
+		let auth = active[0];
+		let run = RunSubject {
+			tenant_id: state.tenant.id,
+			workspace_id: auth.workspace_id.get(),
+			task_id: auth.task_id.get(),
+			run_id: auth.run_id.get(),
+			execution_generation: auth.generation.get(),
+			call: Uuid::new_v4(),
+		};
+		let only = |workspace| ConnectionWorkspaceScope::SelectedWorkspaces([workspace].into());
+		let sibling = Uuid::new_v4().into();
+		test_root(async |outside| {
+			for (scope, revoked, permitted) in [
+				(ConnectionWorkspaceScope::AllWorkspaces, None, true),
+				(only(auth.workspace_id), None, true),
+				(only(sibling), None, false),
+				(
+					ConnectionWorkspaceScope::SelectedWorkspaces(BTreeSet::new()),
+					None,
+					false,
+				),
+				(ConnectionWorkspaceScope::AllWorkspaces, Some(now), false),
+			] {
+				let mut state = state.clone();
+				let connection = Arc::make_mut(&mut state.registry)
+					.connections
+					.get_mut(&id)
+					.unwrap();
+				connection.scope.workspace_scope = scope;
+				connection.scope.revoked_at = revoked;
+				let repo = MemoryRepository::new(state);
+				for credential in [
+					RunCredential::Connection(id.get()),
+					RunCredential::Secret(id.get()),
+				] {
+					let answer = active_use(&repo, outside, run, credential).await;
+					assert_eq!(answer.is_ok(), permitted, "{credential:?}");
+				}
+			}
+		})
+		.await;
+	}
+
+	async fn active_use(
+		repo: &MemoryRepository,
+		outside: &mut OutsideTx,
+		run: RunSubject,
+		credential: RunCredential,
+	) -> Result<()> {
+		super::active(repo, outside, RunUse { run, credential }).await
 	}
 }

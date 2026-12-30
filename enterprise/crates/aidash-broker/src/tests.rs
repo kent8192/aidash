@@ -12,10 +12,12 @@ use tower::ServiceExt;
 mod cloud;
 mod secret;
 
+pub(super) const TENANT: TenantId = TenantId::new(uuid::Uuid::from_u128(800));
 pub(super) const WORKSPACE: uuid::Uuid = uuid::Uuid::from_u128(801);
 
 pub(super) fn test_run() -> aidash_capability::RunSubject {
 	aidash_capability::RunSubject {
+		tenant_id: TENANT,
 		workspace_id: WORKSPACE,
 		task_id: uuid::Uuid::from_u128(802),
 		run_id: uuid::Uuid::from_u128(803),
@@ -24,16 +26,19 @@ pub(super) fn test_run() -> aidash_capability::RunSubject {
 	}
 }
 
-pub(super) struct Authority(AtomicUsize);
+/// The generation that holds the lease, and the Workspaces of the Connection's scope.
+pub(super) struct Authority(AtomicUsize, Mutex<Vec<uuid::Uuid>>);
 impl Default for Authority {
 	fn default() -> Self {
-		Self(AtomicUsize::new(1))
+		Self(AtomicUsize::new(1), Mutex::new(vec![WORKSPACE]))
 	}
 }
 #[async_trait]
 impl RunAuthority for Authority {
-	async fn current(&self, run: aidash_capability::RunSubject) -> bool {
-		run.workspace_id == WORKSPACE
+	async fn current(&self, asked: RunUse) -> bool {
+		let run = asked.run;
+		run.tenant_id == TENANT
+			&& self.1.lock().unwrap().contains(&run.workspace_id)
 			&& run.task_id == uuid::Uuid::from_u128(802)
 			&& run.run_id == uuid::Uuid::from_u128(803)
 			&& run.execution_generation == self.0.load(Ordering::SeqCst) as i64
@@ -61,7 +66,7 @@ struct Source {
 impl KeyMaterialSource for Source {
 	async fn access(
 		&self,
-		_: uuid::Uuid,
+		_: TenantId,
 		secret: &str,
 		_: &str,
 	) -> Result<SecretString, KeyMaterialError> {
@@ -334,6 +339,7 @@ impl Fixture {
 			exp: now + 60,
 			jti: uuid::Uuid::new_v4(),
 			kid: self.signer.kid().into(),
+			tenant_id: TENANT,
 			workspace_id: WORKSPACE,
 			provider: "openrouter".into(),
 			credential: uuid::Uuid::from_u128(100),
@@ -1924,6 +1930,7 @@ async fn cache_expiry_and_token_bucket_refill_are_bounded() {
 		exp: 61,
 		jti: uuid::Uuid::new_v4(),
 		kid: signer.kid().into(),
+		tenant_id: TENANT,
 		workspace_id: WORKSPACE,
 		provider: "openrouter".into(),
 		credential: uuid::Uuid::from_u128(100),
@@ -2069,7 +2076,7 @@ async fn strict_zdr_bodies_must_pin_routes_the_current_catalog_admits() {
 			.filter(|path| *path == "/api/v1/endpoints/zdr")
 			.count(),
 		1,
-		"one catalog read serves the Workspace for 30 s"
+		"one catalog read serves the Tenant for 30 s"
 	);
 	assert_eq!(
 		paths

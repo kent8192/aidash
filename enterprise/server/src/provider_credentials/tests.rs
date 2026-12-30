@@ -7,7 +7,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 const KID: &str = "projects/fixture/locations/us-central1/keyRings/capability/cryptoKeys/capability/cryptoKeyVersions/1";
-const SERVER_KID: &str = "projects/fixture/locations/us-central1/keyRings/server/cryptoKeys/workspace-secret/cryptoKeyVersions/1";
+const SERVER_KID: &str = "projects/fixture/locations/us-central1/keyRings/server/cryptoKeys/tenant-secret/cryptoKeyVersions/1";
 
 fn secret_manager() -> Value {
 	json!({"kind":"secret_manager","byok_project_id":"aidash-byok-fixture","environment_id":"test"})
@@ -15,8 +15,8 @@ fn secret_manager() -> Value {
 fn broker(audience: &str) -> Value {
 	json!({"endpoint":"https://broker.run.app/api/v1","issuer":"aidash","audience":audience,"kid":KID})
 }
-fn workspace_broker() -> Value {
-	json!({"endpoint":"https://workspace-secret-broker.run.app","issuer":"aidash-server","audience":"test-wsec","kid":SERVER_KID})
+fn tenant_broker() -> Value {
+	json!({"endpoint":"https://tenant-secret-broker.run.app","issuer":"aidash-server","audience":"test-tsec","kid":SERVER_KID})
 }
 
 #[test]
@@ -70,9 +70,18 @@ fn invalid_store_settings_refuse_to_start(
 }
 
 #[test]
-fn workspace_secret_calls_use_the_servers_key_or_the_workers_existing_key() {
-	let mut config =
-		json!({"store":secret_manager(), "workspace_secret_broker":workspace_broker()});
+fn a_misspelt_broker_refuses_to_start() {
+	let config = json!({"store":secret_manager(), "workspace_secret_broker":tenant_broker()});
+	let error = cloud(&config, false).err().unwrap();
+	assert_eq!(
+		error.to_string(),
+		"unknown provider_credentials setting `workspace_secret_broker`"
+	);
+}
+
+#[test]
+fn tenant_secret_calls_use_the_servers_key_or_the_workers_existing_key() {
+	let mut config = json!({"store":secret_manager(), "tenant_secret_broker":tenant_broker()});
 	let server = cloud(&config, false).unwrap().unwrap();
 	assert!(server.calls.is_some());
 	assert!(server.webhooks.is_some());
@@ -82,15 +91,15 @@ fn workspace_secret_calls_use_the_servers_key_or_the_workers_existing_key() {
 	assert!(worker.calls.is_some());
 	assert!(worker.webhooks.is_none());
 
-	let workspace: Broker = serde_json::from_value(workspace_broker()).unwrap();
+	let tenant: Broker = serde_json::from_value(tenant_broker()).unwrap();
 	let provider: Broker = serde_json::from_value(broker("test")).unwrap();
-	let server = workspace.signing(false, Some(&provider)).unwrap();
-	let worker = workspace.signing(true, Some(&provider)).unwrap();
+	let server = tenant.signing(false, Some(&provider)).unwrap();
+	let worker = tenant.signing(true, Some(&provider)).unwrap();
 	assert_eq!(server.kid, SERVER_KID);
 	assert_eq!(server.issuer, "aidash-server");
 	assert_eq!(worker.kid, KID);
 	assert_eq!(worker.issuer, "aidash");
-	assert_eq!(worker.audience, "test-wsec");
+	assert_eq!(worker.audience, "test-tsec");
 	assert_eq!(server.audience, worker.audience);
 }
 
@@ -98,28 +107,28 @@ fn workspace_secret_calls_use_the_servers_key_or_the_workers_existing_key() {
 #[case::endpoint(
 	"endpoint",
 	"http://broker.run.app",
-	"invalid Workspace Secret broker endpoint URL"
+	"invalid Tenant Secret broker endpoint URL"
 )]
-#[case::unknown_field("extra", "value", "invalid Workspace Secret Broker")]
+#[case::unknown_field("extra", "value", "invalid Tenant Secret Broker")]
 #[case::audience(
 	"audience",
-	"Test-Wsec",
-	"invalid Workspace Secret Capability Token issuer configuration"
+	"Test-Tsec",
+	"invalid Tenant Secret Capability Token issuer configuration"
 )]
 #[case::shared_audience(
 	"audience",
 	"test",
-	"Workspace Secrets require a distinct broker audience"
+	"Tenant Secrets require a distinct broker audience"
 )]
-#[case::key("kid", "not-a-key", "invalid Workspace Secret signing key version")]
-fn invalid_workspace_secret_broker_settings_refuse_to_start(
+#[case::key("kid", "not-a-key", "invalid Tenant Secret signing key version")]
+fn invalid_tenant_secret_broker_settings_refuse_to_start(
 	#[case] field: &str,
 	#[case] value: &str,
 	#[case] refusal: &str,
 ) {
-	let mut workspace = workspace_broker();
-	workspace[field] = value.into();
-	let config = json!({"store":secret_manager(),"workspace_secret_broker":workspace});
+	let mut tenant = tenant_broker();
+	tenant[field] = value.into();
+	let config = json!({"store":secret_manager(),"tenant_secret_broker":tenant});
 	let error = cloud(&config, false).err().unwrap();
 	assert!(error.to_string().starts_with(refusal), "{error}");
 }

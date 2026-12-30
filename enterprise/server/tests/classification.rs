@@ -36,16 +36,9 @@ async fn every_table_is_classified_and_matches_its_policies() {
 }
 
 #[tokio::test]
-async fn enterprise_policy_migrations_run_the_template_and_write_no_workspace_owned_rows() {
+async fn enterprise_policy_migrations_run_the_template_and_write_no_owned_rows() {
 	let migrations =
 		policy_checks::migrations(&Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations")).await;
-	policy_checks::assert_policy_migrations_run_the_rendered_template(
-		&migrations,
-		&policy_checks::workspace_owned(TABLES),
-	);
-	policy_checks::assert_no_migration_writes_workspace_owned_rows(
-		&migrations,
-		&policy_checks::workspace_owned(&every_table()),
-		&[],
-	);
+	policy_checks::assert_policy_migrations_run_the_rendered_template(&migrations, TABLES);
+	policy_checks::assert_no_migration_writes_owned_rows(&migrations, &every_table(), &[]);
 }

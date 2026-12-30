@@ -1,4 +1,4 @@
-//! Verify Duty webhook HMACs inside the Workspace Secret broker's read boundary.
+//! Verify Duty webhook HMACs inside the Tenant Secret broker's read boundary.
 use crate::workspace_secret::{
 	BROKER_REJECTED, BROKER_UNAVAILABLE, RATE_LIMITED, WorkspaceSecretBroker, broker_error,
 };
@@ -42,10 +42,10 @@ pub(crate) async fn verify(
 	}) else {
 		return broker_error(StatusCode::UNAUTHORIZED, BROKER_REJECTED, None);
 	};
-	let audit = |result: &str| tracing::info!(workspace_id = %claims.workspace_id, duty_id = %claims.duty_id, result, "webhook_verify");
+	let audit = |result: &str| tracing::info!(tenant_id = %claims.tenant_id, workspace_id = %claims.workspace_id, duty_id = %claims.duty_id, result, "webhook_verify");
 	if !crate::take_token(
 		&broker.buckets,
-		(claims.workspace_id, claims.duty_id),
+		(claims.tenant_id, claims.duty_id),
 		broker.config.requests_per_second,
 		broker.config.burst,
 	) {
@@ -74,7 +74,7 @@ pub(crate) async fn verify(
 	// Do not use the forwarder's payload cache: rotation disables the old version.
 	let valid = match broker
 		.source
-		.access(claims.workspace_id, &resource, &claims.version)
+		.access(claims.tenant_id, &resource, &claims.version)
 		.await
 	{
 		Ok(secret) => webhook::verify_sealed(&claims, &secret, &body, signature),

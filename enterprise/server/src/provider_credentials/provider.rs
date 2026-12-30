@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-//! Only the Owner's browser flow writes a provider Connection. A worker can
+//! Only an Administrator's browser flow writes a provider Connection. A worker can
 //! recheck a Run and read the single Connection assigned to the model. It
 //! has no authority to enumerate, bind or change credentials or run cleanup.
 use aidash_application::{
@@ -12,15 +12,15 @@ use aidash_application::{
 	task_group::{CleanupOwner, try_spawn_independent},
 };
 use aidash_domain::{
-	ForbiddenReason, RunAuthority, WorkspaceId,
+	ForbiddenReason, RunAuthority, TenantId,
 	provider_credentials::{Binding, KeyOrigin, Provider, ProviderCredential, State},
 	workspace_secrets::endpoint_host,
 };
 use aidash_server::{
 	Store,
 	database::{self, scope::DatabaseScope},
-	lock_workspace,
-	models::WorkspaceConnections,
+	lock_tenant,
+	models::{CredentialStoreResources, TenantConnections},
 };
 use async_trait::async_trait;
 use reinhardt::db::orm::Model;
@@ -46,23 +46,29 @@ async fn query<T: Send + 'static>(
 		.map_err(|_| denied())?
 }
 
-fn projection(row: WorkspaceConnections) -> Result<ProviderCredential> {
-	let provider = Provider::credential(&row.kind)?;
+fn projection(
+	row: TenantConnections,
+	stored: CredentialStoreResources,
+) -> Result<ProviderCredential> {
+	let provider = Provider::credential(&row.provider)?;
 	let host = endpoint_host(provider.base_url())?;
 	if row.state != "active"
 		|| row.revoked_at.is_some()
-		|| row.allowed_destinations != [host]
+		|| row.destinations != serde_json::json!([host])
 		|| row.settings["oauth"] == true
 	{
 		return Err(denied());
 	}
 	Ok(ProviderCredential {
 		id: row.id,
-		workspace_id: row.workspace_id.into(),
+		tenant_id: row.tenant_id.into(),
 		provider,
 		base_url: provider.base_url().into(),
-		secret_resource: row.secret_resource.ok_or_else(denied)?,
-		pinned_version: row.pinned_version,
+		pinned_version: stored
+			.pinned_version
+			.filter(|_| stored.retired_at.is_none())
+			.map(|version| format!("{}/versions/{version}", stored.resource)),
+		secret_resource: stored.resource,
 		fingerprint: row.settings["fingerprint"]
 			.as_str()
 			.ok_or_else(denied)?
@@ -95,54 +101,66 @@ impl Repository for Worker {
 		})
 		.await
 	}
-	async fn get(&self, ws: WorkspaceId, id: Uuid) -> Result<ProviderCredential> {
+	async fn get(&self, tenant: TenantId, id: Uuid) -> Result<ProviderCredential> {
 		let store = self.0.clone();
 		query(async move {
 			database::run_root(async |outside| {
-				let row = store
+				let (row, stored) = store
 					.pool
-					.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-						let now = lock_workspace(tx, ws).await?;
-						WorkspaceConnections::objects()
-							.filter(WorkspaceConnections::field_workspace_id().eq(ws.get()))
-							.filter(WorkspaceConnections::field_id().eq(id))
+					.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), async |tx| {
+						let now = lock_tenant(tx, tenant).await?;
+						let row = TenantConnections::objects()
+							.filter(TenantConnections::field_tenant_id().eq(tenant.get()))
+							.filter(TenantConnections::field_id().eq(id))
 							.all_with_executor(tx)
 							.await?
 							.pop()
 							.filter(|row| row.access_expires_at.is_none_or(|end| end > now))
-							.ok_or_else(|| aidash_server::Error::from(denied()))
+							.ok_or_else(|| aidash_server::Error::from(denied()))?;
+						let resource = row
+							.credential_resource
+							.clone()
+							.ok_or_else(|| aidash_server::Error::from(denied()))?;
+						let stored = CredentialStoreResources::objects()
+							.filter(CredentialStoreResources::field_tenant_id().eq(tenant.get()))
+							.filter(CredentialStoreResources::field_resource().eq(resource))
+							.all_with_executor(tx)
+							.await?
+							.pop()
+							.ok_or_else(|| aidash_server::Error::from(denied()))?;
+						Ok((row, stored))
 					})
 					.await?;
-				projection(row)
+				projection(row, stored)
 			})
 			.await
 		})
 		.await
 	}
-	async fn list(&self, _: WorkspaceId, _: usize, _: usize) -> Result<Vec<ProviderCredential>> {
+	async fn list(&self, _: TenantId, _: usize, _: usize) -> Result<Vec<ProviderCredential>> {
 		Err(denied())
 	}
-	async fn count(&self, _: WorkspaceId) -> Result<usize> {
+	async fn count(&self, _: TenantId) -> Result<usize> {
 		Err(denied())
 	}
-	async fn bindings(&self, _: WorkspaceId) -> Result<Vec<Binding>> {
+	async fn bindings(&self, _: TenantId) -> Result<Vec<Binding>> {
 		Err(denied())
 	}
-	async fn acquire_claim(&self, _: WorkspaceId, _: i64) -> Result<ClaimOutcome> {
+	async fn acquire_claim(&self, _: TenantId, _: i64) -> Result<ClaimOutcome> {
 		Err(denied())
 	}
-	async fn release_claim(&self, _: WorkspaceId, _: Claim) -> Result<()> {
+	async fn release_claim(&self, _: TenantId, _: Claim) -> Result<()> {
 		Err(denied())
 	}
-	async fn get_fenced(&self, _: WorkspaceId, _: Claim, _: Uuid) -> Result<ProviderCredential> {
+	async fn get_fenced(&self, _: TenantId, _: Claim, _: Uuid) -> Result<ProviderCredential> {
 		Err(denied())
 	}
-	async fn bindings_fenced(&self, _: WorkspaceId, _: Claim) -> Result<Vec<Binding>> {
+	async fn bindings_fenced(&self, _: TenantId, _: Claim) -> Result<Vec<Binding>> {
 		Err(denied())
 	}
 	async fn insert_fenced(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: Claim,
 		_: usize,
 		_: &ProviderCredential,
@@ -151,7 +169,7 @@ impl Repository for Worker {
 	}
 	async fn save_fenced(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: Claim,
 		_: i64,
 		_: &ProviderCredential,
@@ -160,19 +178,12 @@ impl Repository for Worker {
 	) -> Result<()> {
 		Err(denied())
 	}
-	async fn bind_fenced(
-		&self,
-		_: WorkspaceId,
-		_: Claim,
-		_: i64,
-		_: &Binding,
-		_: &str,
-	) -> Result<()> {
+	async fn bind_fenced(&self, _: TenantId, _: Claim, _: i64, _: &Binding, _: &str) -> Result<()> {
 		Err(denied())
 	}
 	async fn reconciliation_candidates(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: Option<Uuid>,
 		_: usize,
 	) -> Result<Vec<ProviderCredential>> {

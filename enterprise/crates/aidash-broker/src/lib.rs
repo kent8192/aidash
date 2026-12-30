@@ -7,7 +7,8 @@ use aidash_capability::{
 	Claims, DataProtectionRequirement, Failure, KeyMaterialError, KeyMaterialSource, Operation,
 	PublicKeys,
 };
-use aidash_domain::data_protection::Requirement;
+use aidash_domain::{TenantId, data_protection::Requirement};
+use aidash_gcp::capability::run_use::{RunCredential, RunUse};
 use axum::{
 	Router,
 	body::{Body, Bytes, to_bytes},
@@ -54,7 +55,7 @@ pub struct Config {
 	pub burst: u32,
 	pub inference_deadline: Duration,
 }
-type CredentialVersion = (uuid::Uuid, uuid::Uuid, String);
+type CredentialVersion = (TenantId, uuid::Uuid, String);
 struct Cached {
 	key: SecretString,
 	since: Instant,
@@ -63,7 +64,7 @@ struct Bucket {
 	tokens: f64,
 	since: Instant,
 }
-/// One shared per-key token bucket for the Key Material and Workspace Secret
+/// One shared per-key token bucket for the Key Material and Tenant Secret
 /// roles. Bookkeeping is bounded without keeping per-token state.
 fn take_token<K: Eq + std::hash::Hash>(
 	buckets: &Mutex<HashMap<K, Bucket>>,
@@ -95,6 +96,7 @@ fn take_token<K: Eq + std::hash::Hash>(
 pub struct Audit {
 	pub jti: uuid::Uuid,
 	pub subject: aidash_capability::TokenSubject,
+	pub tenant_id: TenantId,
 	pub workspace_id: uuid::Uuid,
 	pub credential: uuid::Uuid,
 	pub version: String,
@@ -124,18 +126,18 @@ impl AuditSink for CloudLogging {
 			.and_then(|usage| usage.get("cost"))
 			.and_then(Value::as_f64);
 		// Responses reports `input_tokens`, `output_tokens` and `cost` instead.
-		tracing::info!(jti = %a.jti, subject = ?a.subject, workspace_id = %a.workspace_id, credential = %a.credential, version = %a.version, provider = %a.provider, model = %a.model, operation = ?a.operation, status = a.status, latency_ms = a.latency_ms as u64, prompt_tokens = count("prompt_tokens"), completion_tokens = count("completion_tokens"), total_tokens = count("total_tokens"), input_tokens = count("input_tokens"), output_tokens = count("output_tokens"), cost, "provider_call");
+		tracing::info!(jti = %a.jti, subject = ?a.subject, tenant_id = %a.tenant_id, workspace_id = %a.workspace_id, credential = %a.credential, version = %a.version, provider = %a.provider, model = %a.model, operation = ?a.operation, status = a.status, latency_ms = a.latency_ms as u64, prompt_tokens = count("prompt_tokens"), completion_tokens = count("completion_tokens"), total_tokens = count("total_tokens"), input_tokens = count("input_tokens"), output_tokens = count("output_tokens"), cost, "provider_call");
 	}
 }
 impl crate::workspace_secret::SecretCallSink for CloudLogging {
 	fn record(&self, a: &crate::workspace_secret::SecretCallAudit) {
-		// One structured stdout line per forwarded Workspace Secret call. It names
+		// One structured stdout line per forwarded Tenant Secret call. It names
 		// no value, header value or body.
-		tracing::info!(workspace_id = %a.workspace_id, secret_id = %a.secret_id, version = %a.version, host = %a.host, path_sha256 = %a.path_sha256, method = %a.method, status = a.status, bytes_in = a.bytes_in, bytes_out = a.bytes_out, jti = %a.jti, subject = %a.subject, duration_ms = a.duration_ms as u64, "secret_call");
+		tracing::info!(tenant_id = %a.tenant_id, workspace_id = a.workspace_id.map(tracing::field::display), secret_id = %a.secret_id, version = %a.version, host = %a.host, path_sha256 = %a.path_sha256, method = %a.method, status = a.status, bytes_in = a.bytes_in, bytes_out = a.bytes_out, jti = %a.jti, subject = %a.subject, duration_ms = a.duration_ms as u64, "secret_call");
 	}
 }
-/// OpenRouter's ZDR catalog per (API root, Workspace), with when it was read.
-type ZdrCatalogs = HashMap<(String, uuid::Uuid), (Instant, Arc<Vec<Value>>)>;
+/// OpenRouter's ZDR catalog per (API root, Tenant), with when it was read.
+type ZdrCatalogs = HashMap<(String, TenantId), (Instant, Arc<Vec<Value>>)>;
 pub struct Broker {
 	config: Config,
 	keys: PublicKeys,
@@ -144,9 +146,9 @@ pub struct Broker {
 	authority: Arc<dyn RunAuthority>,
 	client: reqwest::Client,
 	cache: Arc<Mutex<HashMap<CredentialVersion, Cached>>>,
-	buckets: Mutex<HashMap<(uuid::Uuid, uuid::Uuid), Bucket>>,
+	buckets: Mutex<HashMap<(TenantId, uuid::Uuid), Bucket>>,
 	catalog: HashMap<String, String>,
-	/// OpenRouter's ZDR catalog per (API root, Workspace), read at most every 30 s.
+	/// OpenRouter's ZDR catalog per (API root, Tenant), read at most every 30 s.
 	zdr_catalogs: Mutex<ZdrCatalogs>,
 }
 impl Broker {
@@ -207,17 +209,17 @@ impl Broker {
 		Router::new().fallback(relay).with_state(self)
 	}
 	/// The `data` array of OpenRouter's `/endpoints/zdr`, read with the
-	/// Workspace's own key. `None` when it cannot be read; the call is refused.
+	/// Tenant's own key. `None` when it cannot be read; the call is refused.
 	async fn zdr_catalog(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		root: &str,
-		workspace_id: uuid::Uuid,
+		tenant_id: TenantId,
 		key: &SecretString,
 		deadline: Instant,
 		lease: Option<Lease>,
 	) -> Option<Arc<Vec<Value>>> {
-		let cache_key = (root.to_owned(), workspace_id);
+		let cache_key = (root.to_owned(), tenant_id);
 		if let Some((at, catalog)) = self
 			.zdr_catalogs
 			.lock()
@@ -263,7 +265,7 @@ impl Broker {
 	fn rate_limit(&self, claims: &Claims) -> bool {
 		take_token(
 			&self.buckets,
-			(claims.workspace_id, claims.credential),
+			(claims.tenant_id, claims.credential),
 			self.config.requests_per_second,
 			self.config.burst,
 		)
@@ -273,11 +275,7 @@ impl Broker {
 			"projects/{}/secrets/{}{}",
 			self.config.byok_project_number, self.config.secret_prefix, claims.credential
 		);
-		let identity = (
-			claims.workspace_id,
-			claims.credential,
-			claims.version.clone(),
-		);
+		let identity = (claims.tenant_id, claims.credential, claims.version.clone());
 		{
 			let mut cache = self.cache.lock().unwrap();
 			cache.retain(|_, c| c.since.elapsed() < CACHE_TTL);
@@ -287,7 +285,7 @@ impl Broker {
 		}
 		let key = self
 			.source
-			.access(claims.workspace_id, &secret, &claims.version)
+			.access(claims.tenant_id, &secret, &claims.version)
 			.await?;
 		let mut cache = self.cache.lock().unwrap();
 		if cache.len() < 10000 {
@@ -559,6 +557,7 @@ fn audit(
 	Audit {
 		jti: claims.jti,
 		subject: claims.sub.clone(),
+		tenant_id: claims.tenant_id,
 		workspace_id: claims.workspace_id,
 		credential: claims.credential,
 		version: claims.version.clone(),
@@ -725,7 +724,13 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		return guard.failure(e);
 	}
 	let lease = match claims.sub {
-		aidash_capability::TokenSubject::Run(run) => Some(Lease::new(&broker.authority, run)),
+		aidash_capability::TokenSubject::Run(run) => Some(Lease::new(
+			&broker.authority,
+			RunUse {
+				run,
+				credential: RunCredential::Connection(claims.credential),
+			},
+		)),
 		aidash_capability::TokenSubject::Maintenance { .. } => None,
 	};
 	if !Lease::current(&lease).await {
@@ -755,7 +760,7 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 				.zdr_catalog(
 					outside,
 					root,
-					claims.workspace_id,
+					claims.tenant_id,
 					&key,
 					deadline,
 					lease.clone(),

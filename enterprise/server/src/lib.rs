@@ -10,7 +10,7 @@ use aidash_domain::offering::Offering;
 use aidash_gcp::capability::{KmsTokenSigner, MetadataTokenSource};
 use aidash_server::{
 	Error, Result, Store,
-	bootstrap::{Build, Extension},
+	bootstrap::{Build, Extension, build::DeploymentModel},
 	database::classification::Table,
 	http::{Actor, Reply, Request},
 };
@@ -22,6 +22,7 @@ use std::{
 
 pub mod billing;
 pub mod classification;
+mod configurator;
 pub mod gcip;
 pub mod provider_credentials;
 
@@ -31,6 +32,7 @@ pub static BUILD: Build = Build {
 };
 
 pub struct Adapters;
+static OFFERING: OnceLock<Offering> = OnceLock::new();
 static GCIP: OnceLock<Option<Arc<gcip::Gcip>>> = OnceLock::new();
 
 fn provider() -> Result<Option<&'static Arc<gcip::Gcip>>> {
@@ -59,10 +61,13 @@ fn offering() -> Result<Offering> {
 }
 
 pub fn main(server: bool) {
-	if let Err(error) = provider().and_then(|_| offering()) {
-		eprintln!("{error}");
-		std::process::exit(1);
-	}
+	match provider().and_then(|_| offering()) {
+		Ok(offering) => OFFERING.get_or_init(|| offering),
+		Err(error) => {
+			eprintln!("{error}");
+			std::process::exit(1);
+		}
+	};
 	aidash_server::bootstrap::management::main(&BUILD, server);
 }
 
@@ -90,7 +95,18 @@ impl Extension for Adapters {
 		aidash_gcp::gcip::is_issuer(issuer)
 	}
 
+	fn offering(&self) -> Offering {
+		// `main` sets it. A caller that skips `main` still gets no right of a self-hosted server.
+		OFFERING.get().copied().unwrap_or(Offering::Cloud)
+	}
+
+	fn configurator_model(&self) -> Result<Option<DeploymentModel>> {
+		configurator::from_env()
+	}
+
 	fn install(&self, store: &mut Store) -> Result<()> {
+		// Wrong settings stop the start, not the first prompt.
+		configurator::from_env()?;
 		store.limits = Some(Arc::new(billing::Limits));
 		provider_credentials::configure(store, env::args().nth(1).as_deref() == Some("worker"))
 	}
@@ -147,14 +163,14 @@ impl Extension for Adapters {
 				None => Ok(None),
 			},
 			("GET" | "PATCH", path) => {
-				let Some(ws) = path
-					.strip_prefix("/api/workspaces/")
+				let Some(tenant) = path
+					.strip_prefix("/api/tenants/")
 					.and_then(|tail| tail.strip_suffix("/billing"))
 				else {
 					return Ok(None);
 				};
 				let actor = aidash_server::identity::authenticate(store, outside, req).await?;
-				billing::handle(store, outside, &actor, ws.parse()?, req)
+				billing::handle(store, outside, &actor, tenant.parse()?, req)
 					.await
 					.map(Some)
 			}

@@ -4,7 +4,7 @@
 
 //! Refresh upstream validity outside locks. Never move a revocation cutoff backwards.
 use super::*;
-use aidash_application::{sign_in::Repository, workspaces::token_hash};
+use aidash_application::{sign_in::Repository, tenants::token_hash};
 use aidash_domain::identity::{
 	authority::{DashboardStatusFailure, dashboard_status},
 	dashboard::AccountState,
