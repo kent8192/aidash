@@ -349,6 +349,12 @@ async fn nothing_can_be_read_of_a_step_once_its_source_is_taken_back() {
 			.await;
 		let (printed, detail) = scene.latest(outside).await;
 		assert_eq!(detail["output_text"], "Chapter one.");
+		// The texts of a Task outlive it, and still go with the File.
+		scene
+			.change(outside, move |state, now| {
+				state.stop_task(task, person, now)
+			})
+			.await;
 		scene
 			.owner
 			.delete(outside, &format!("{files}/{file_id}"))

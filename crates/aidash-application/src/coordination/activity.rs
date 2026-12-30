@@ -16,7 +16,7 @@ use chrono::Duration;
 const RECORDED: &str = "activities";
 /// Where it keeps what the steps showed about how the Run is doing.
 const ALERTS: &str = "alert_tracker";
-/// Where it keeps which shared versions the Run has read or copied.
+/// Where it keeps which shared versions the Run has a copy of.
 const TAKEN_IN: &str = "taken_in";
 
 /// What a step is called that came without words of its own.
@@ -65,16 +65,19 @@ impl CountedCall {
 	}
 }
 
-/// The shared versions that a Run has from this step on.
-fn takes_in(step: &NewActivity) -> BTreeSet<SharedSource> {
+/// The shared versions that a Run has a copy of from this step on.
+///
+/// Our own `file_read` hands its text to the model and leaves no copy. The harness of an External
+/// Agent puts what it reads into a file as well.
+fn copies(step: &NewActivity, harness: HarnessKind) -> BTreeSet<SharedSource> {
 	let tool = step.payload.get("tool_name").and_then(Value::as_str);
-	let is_read = step.kind == RunActivityKind::SourceRead
-		|| matches!(
-			tool.and_then(BuiltinTool::parse),
-			Some(BuiltinTool::FileImport | BuiltinTool::FileRead)
-		);
+	let is_copy = match tool.and_then(BuiltinTool::parse) {
+		Some(BuiltinTool::FileImport) => true,
+		Some(BuiltinTool::FileRead) => harness.is_external(),
+		_ => harness.is_external() && step.kind == RunActivityKind::SourceRead,
+	};
 	let has_failed = matches!(step.status.as_deref(), Some("failed" | "rejected"));
-	if is_read && !has_failed {
+	if is_copy && !has_failed {
 		SharedSource::named_in(&step.payload)
 	} else {
 		BTreeSet::new()
@@ -229,7 +232,7 @@ impl TaskState {
 		let mut tracker = self.alert_tracker(run)?;
 		let before = tracker.clone();
 		let took = tracker.follow(&new, news);
-		let new_sources = takes_in(&new);
+		let new_sources = copies(&new, harness);
 		if !new_sources.is_empty() {
 			let mut sources = self.taken_in(run)?;
 			if !new_sources.is_subset(&sources) {
@@ -246,7 +249,7 @@ impl TaskState {
 		Ok((self.activities.last_mut().expect("the new step"), took))
 	}
 
-	/// The Files and Artifact versions that `run` has read or copied so far.
+	/// The Files and Artifact versions that `run` has a copy of so far.
 	pub fn taken_in(&self, run: RunId) -> Result<BTreeSet<SharedSource>> {
 		Ok(self.kept(run, TAKEN_IN)?.unwrap_or_default())
 	}

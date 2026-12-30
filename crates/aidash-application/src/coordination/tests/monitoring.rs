@@ -320,6 +320,16 @@ fn a_census_tells_how_the_runs_are_doing_and_not_which() {
 	assert_eq!(late.runs[&(RunCondition::Ready, internal)], 2);
 }
 
+fn is_external(ws: &mut WorkspaceState, auth: RunAuthority) {
+	let engine = aidash_domain::AgentEngine::ExternalAcp {
+		harness: aidash_domain::external_agent::Harness::ClaudeCode,
+		model: None,
+		connection_id: None,
+	};
+	let state = ws.task_mut(auth.task_id).unwrap();
+	state.keep(auth.run_id, "engine", &engine).unwrap();
+}
+
 /// Each call counts once, and the wait for a model only where no gateway measured it.
 #[rstest]
 #[case::signed_in_with_a_plan(false, &[Duration::seconds(4)])]
@@ -329,13 +339,7 @@ fn a_harness_is_counted_by_its_calls_and_replies(
 	#[case] expected: &[Duration],
 ) {
 	let (mut ws, runs) = participants(1, NOW);
-	let engine = aidash_domain::AgentEngine::ExternalAcp {
-		harness: aidash_domain::external_agent::Harness::ClaudeCode,
-		model: None,
-		connection_id: None,
-	};
-	let state = ws.task_mut(runs[0].task_id).unwrap();
-	state.keep(runs[0].run_id, "engine", &engine).unwrap();
+	is_external(&mut ws, runs[0]);
 	let at = |seconds| NOW + Duration::seconds(seconds);
 	let turn = calls_model(&mut ws, runs[0], NOW);
 	let started = NewActivity {
@@ -681,6 +685,44 @@ async fn an_output_goes_with_every_copy_that_the_run_had() {
 			.unwrap();
 		let kept = outputs(&ws, reader);
 		assert!(!kept.iter().any(|text| text.contains("report")), "{kept:?}");
+	})
+	.await;
+}
+
+/// Whether a Run that only read a version can print it later without naming it.
+#[rstest]
+#[case::from_a_file_of_its_harness(true, &["before"])]
+#[case::from_nowhere_but_its_model(false, &["before", "after", "much later"])]
+#[tokio::test]
+async fn an_output_stays_when_a_run_never_had_a_copy(
+	#[case] has_harness: bool,
+	#[case] expected: &[&str],
+) {
+	OutsideTx::test_root(async |outside| {
+		let (mut ws, runs) = participants(1, NOW);
+		let auth = runs[0];
+		let requester = ws.tenant.owner_identity_id;
+		let (version, _) = shares(outside, &mut ws, auth).await;
+		if has_harness {
+			is_external(&mut ws, auth);
+		}
+		let prints = |ws: &mut WorkspaceState, text: &str| {
+			does(ws, auth, call("shell", "ls", text, "done"), NOW);
+		};
+		prints(&mut ws, "before");
+		let mut read = call("file_read", "{}", "the report", "done");
+		read.activity.kind = RunActivityKind::SourceRead;
+		let named = json!({"artifact_id": version.artifact_id, "version": version.version});
+		read.activity
+			.payload
+			.extend(named.as_object().unwrap().clone());
+		read.content.sources.insert(SharedSource::Artifact(version));
+		does(&mut ws, auth, read, NOW);
+		prints(&mut ws, "after");
+		ws.withdraw_artifact(auth.task_id, requester, version, NOW)
+			.unwrap();
+		prints(&mut ws, "much later");
+		assert_eq!(outputs(&ws, auth), expected);
 	})
 	.await;
 }
