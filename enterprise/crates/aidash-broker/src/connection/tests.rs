@@ -99,8 +99,8 @@ impl Fixture {
 		let logs = Arc::new(Logs::default());
 		let config = crate::workspace_secret::WorkspaceSecretConfig {
 			byok_project_number: "123".into(),
-			secret_prefix: "aidash-dev-wsec-".into(),
-			audience: "dev-wsec".into(),
+			secret_prefix: "aidash-dev-tsec-".into(),
+			audience: "dev-tsec".into(),
 			issuers: BTreeMap::from([("key".into(), "server".into())]),
 			webhook_issuers: BTreeMap::from([("key".into(), "server".into())]),
 			requests_per_second: 100.,
@@ -136,7 +136,7 @@ impl Fixture {
 			.as_secs();
 		let c = ConnectionClaims {
 			iss: "server".into(),
-			aud: "dev-wsec".into(),
+			aud: "dev-tsec".into(),
 			iat: now,
 			exp: now + 60,
 			jti: Uuid::new_v4(),

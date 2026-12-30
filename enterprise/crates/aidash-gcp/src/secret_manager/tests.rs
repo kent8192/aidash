@@ -205,7 +205,7 @@ async fn workspace_secrets_live_under_their_own_prefix_and_their_versions_are_se
 	};
 	use std::sync::{Arc, Mutex};
 	let id = Uuid::now_v7();
-	let resource = format!("projects/byok-project/secrets/aidash-dev-wsec-{id}");
+	let resource = format!("projects/byok-project/secrets/aidash-dev-tsec-{id}");
 	let calls = Arc::new(Mutex::new(Vec::new()));
 	let history = calls.clone();
 	let remote = format!("{resource}-{TENANT}");
@@ -257,7 +257,7 @@ async fn workspace_secrets_live_under_their_own_prefix_and_their_versions_are_se
 	assert!(store.validate_resource(&store.resource(id)).is_ok());
 	assert!(
 		store
-			.validate_resource(&resource.replace("dev-wsec", "prod-wsec"))
+			.validate_resource(&resource.replace("dev-tsec", "prod-tsec"))
 			.is_err()
 	);
 	OutsideTx::test_root(async |outside| store.create_secret(outside, TENANT, id).await)
@@ -297,9 +297,9 @@ async fn workspace_secrets_live_under_their_own_prefix_and_their_versions_are_se
 	assert!(calls.iter().all(|(_, path, _)| !path.contains(":access")));
 	let created = &calls[0].2;
 	assert_eq!(created["labels"]["environment"], "dev");
-	assert_eq!(created["labels"]["workspace-secret-id"], id.to_string());
+	assert_eq!(created["labels"]["tenant-secret-id"], id.to_string());
 	assert!(calls[0].1.ends_with(&format!(
-		"projects/byok-project/secrets?secretId=aidash-dev-wsec-{id}-{TENANT}"
+		"projects/byok-project/secrets?secretId=aidash-dev-tsec-{id}-{TENANT}"
 	)));
 	let write = calls
 		.iter()
@@ -321,7 +321,7 @@ async fn workspace_secrets_live_under_their_own_prefix_and_their_versions_are_se
 }
 
 #[tokio::test]
-async fn a_workspace_secret_version_cannot_be_written_unsealed() {
+async fn a_tenant_secret_version_cannot_be_written_unsealed() {
 	let store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
 	let resource = store.secret_resource(Uuid::now_v7());
 	let value: SecretString = "canary-value".into();
@@ -344,7 +344,7 @@ async fn a_workspace_secret_version_cannot_be_written_unsealed() {
 			.await)
 		.await
 		.is_err(),
-		"Key Material resources are not Workspace Secrets"
+		"Key Material resources are not Tenant Secrets"
 	);
 }
 
@@ -532,7 +532,7 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 						.verify_webhook(
 							headers[webhook::TOKEN_HEADER].to_str().unwrap(),
 							&BTreeMap::from([("webhook-key".into(), "server".into())]),
-							&webhook::audience("dev-wsec"),
+							&webhook::audience("dev-tsec"),
 							now,
 						)
 						.unwrap();
@@ -561,7 +561,7 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 					assert_eq!(
 						uri.query(),
 						Some(
-							format!("secretId=aidash-dev-wsec-webhook-{duty_id}-{TENANT}").as_str()
+							format!("secretId=aidash-dev-tsec-webhook-{duty_id}-{TENANT}").as_str()
 						)
 					);
 					remote.created += 1;
@@ -618,7 +618,7 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 		&endpoint,
 		SecretIssuerConfiguration {
 			issuer: "server".into(),
-			audience: "dev-wsec".into(),
+			audience: "dev-tsec".into(),
 			kid: "webhook-key".into(),
 		},
 		signer,

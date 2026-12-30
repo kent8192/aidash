@@ -8,7 +8,7 @@
 //! sealed-host checks still apply to each token's destination.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database/network boundaries directly.
 
-#[path = "workspace_secret_broker/managed.rs"]
+#[path = "tenant_secret_broker/managed.rs"]
 mod managed;
 #[path = "support/database.rs"]
 mod support;
@@ -75,9 +75,9 @@ use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const KID: &str = "projects/app/locations/us-central1/keyRings/broker/cryptoKeys/workspace-secret/cryptoKeyVersions/1";
-const AUDIENCE: &str = "env-wsec";
-const VALUE: &str = "canary-workspace-secret-value-never-in-the-sandbox";
+const KID: &str = "projects/app/locations/us-central1/keyRings/broker/cryptoKeys/tenant-secret/cryptoKeyVersions/1";
+const AUDIENCE: &str = "env-tsec";
+const VALUE: &str = "canary-tenant-secret-value-never-in-the-sandbox";
 const HTTP_HOST: &str = "upstream.test";
 const IMAGE_HOST: &str = "images.example.test";
 const IMAGE_ENDPOINT: &str = "https://images.example.test/v1/";
@@ -301,7 +301,7 @@ impl SecretStore for FakeStore {
 		Ok(())
 	}
 	fn secret_resource(&self, id: Uuid) -> String {
-		format!("projects/1234/secrets/aidash-test-wsec-{id}")
+		format!("projects/1234/secrets/aidash-test-tsec-{id}")
 	}
 	fn seals_secret_hosts(&self) -> bool {
 		true
@@ -708,7 +708,7 @@ impl Harness {
 		let mut broker = WorkspaceSecretBroker::new(
 			WorkspaceSecretConfig {
 				byok_project_number: "1234".into(),
-				secret_prefix: "aidash-test-wsec-".into(),
+				secret_prefix: "aidash-test-tsec-".into(),
 				audience: AUDIENCE.into(),
 				issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
 				webhook_issuers: BTreeMap::from([(KID.into(), "aidash-server".into())]),
@@ -1586,7 +1586,13 @@ async fn a_workspace_taken_off_the_connection_loses_a_secret_that_is_cached() {
 	// The Tenant of the token and that of its Run must be the same.
 	let mut foreign = h.claims(secret.id, "https://upstream.test", "/v1/tools/");
 	foreign.tenant_id = Uuid::new_v4().into();
-	assert!(mint_secret(&foreign, h.signer.as_ref()).await.is_err());
+	let token = h.mint(&foreign).await;
+	let refused = h
+		.forward(token.expose_secret(), "POST", "/v1/forward/invoke", "{}")
+		.await;
+	assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+	assert_eq!(h.upstream.calls.load(Ordering::SeqCst), 2);
+	assert_eq!(h.store.reads(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1600,7 +1606,7 @@ async fn sealed_hosts_and_the_sealing_store_refuse_a_hosts_change_without_the_va
 	let metadata = h.put_secret("search", &[HTTP_HOST]).await;
 	// Simulate the metadata row changing its hosts without re-sealing: the
 	// stored payload still names the old host.
-	let resource = format!("projects/1234/secrets/aidash-test-wsec-{}", metadata.id);
+	let resource = format!("projects/1234/secrets/aidash-test-tsec-{}", metadata.id);
 	h.store.put_payload(
 		&resource,
 		"1",
@@ -1664,7 +1670,7 @@ async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error(
 	let metadata = h.put_secret("search", &[HTTP_HOST]).await;
 	// The value's version is gone while the metadata still names it (a revoke
 	// that has not reached the metadata row, or a destroyed version).
-	let resource = format!("projects/1234/secrets/aidash-test-wsec-{}", metadata.id);
+	let resource = format!("projects/1234/secrets/aidash-test-tsec-{}", metadata.id);
 	h.store.disable_version(&resource, "1");
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
 	let tools = h.tools(&["https://upstream.test"]);

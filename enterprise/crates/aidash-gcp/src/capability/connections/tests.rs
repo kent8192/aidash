@@ -32,11 +32,11 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 			let token = headers["x-aidash-secret-call"].to_str().unwrap();
 			let issuers = BTreeMap::from([("key".into(), "server".into())]);
 			let c = keys
-				.verify_connection(token, &issuers, "dev-wsec", now)
+				.verify_connection(token, &issuers, "dev-tsec", now)
 				.unwrap();
 			assert_eq!(c.tenant_id, TENANT);
 			assert!(
-				keys.verify_secret(token, &issuers, "dev-wsec", now)
+				keys.verify_secret(token, &issuers, "dev-tsec", now)
 					.is_err()
 			);
 			seen.lock().unwrap().push(uri.path().to_owned());
@@ -67,7 +67,7 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 		&url,
 		SecretIssuerConfiguration {
 			issuer: "server".into(),
-			audience: "dev-wsec".into(),
+			audience: "dev-tsec".into(),
 			kid: "key".into(),
 		},
 		signer,
@@ -123,7 +123,7 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 		.verify_connection(
 			route.token.expose_secret(),
 			&BTreeMap::from([("key".into(), "server".into())]),
-			"dev-wsec",
+			"dev-tsec",
 			chrono::Utc::now().timestamp() as u64,
 		)
 		.unwrap();
@@ -200,7 +200,7 @@ async fn broker_store_resolves_latest_with_checksum_and_writes_only_oauth_connec
 	let url = format!("http://{}", listener.local_addr().unwrap());
 	let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 	let mut store =
-		SecretManagerConnectionStore::new("123", "aidash-dev-wsec-", Arc::new(Tokens)).unwrap();
+		SecretManagerConnectionStore::new("123", "aidash-dev-tsec-", Arc::new(Tokens)).unwrap();
 	store.source.base = url;
 	let (version, bytes) = store.latest(TENANT, &resource).await.unwrap();
 	assert_eq!(version, "2");
@@ -263,7 +263,7 @@ async fn broker_faults_keep_deployment_administrator_correlation_while_invalid_g
 			&url,
 			SecretIssuerConfiguration {
 				issuer: "server".into(),
-				audience: "dev-wsec".into(),
+				audience: "dev-tsec".into(),
 				kid: "key".into(),
 			},
 			Arc::new(InMemorySigner::new("key".into(), [4; 32])),

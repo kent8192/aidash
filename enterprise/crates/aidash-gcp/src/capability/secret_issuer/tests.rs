@@ -11,7 +11,7 @@ const KID: &str =
 fn configuration() -> SecretIssuerConfiguration {
 	SecretIssuerConfiguration {
 		issuer: "server".into(),
-		audience: "workspace-secret".into(),
+		audience: "tenant-secret".into(),
 		kid: KID.into(),
 	}
 }
@@ -55,7 +55,7 @@ fn issuers() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
-async fn mints_a_workspace_secret_token_with_its_own_configuration_and_ttl() {
+async fn mints_a_tenant_secret_token_with_its_own_configuration_and_ttl() {
 	// Arrange
 	let signer = Arc::new(InMemorySigner::new(KID.into(), [7; 32]));
 	let issuer = issuer(&signer);
@@ -66,10 +66,10 @@ async fn mints_a_workspace_secret_token_with_its_own_configuration_and_ttl() {
 	let mut keys = PublicKeys::default();
 	keys.insert(KID.into(), signer.public_key());
 	let claims = keys
-		.verify_secret(token.expose_secret(), &issuers(), "workspace-secret", now())
+		.verify_secret(token.expose_secret(), &issuers(), "tenant-secret", now())
 		.unwrap();
 	assert_eq!(claims.iss, "server");
-	assert_eq!(claims.aud, "workspace-secret");
+	assert_eq!(claims.aud, "tenant-secret");
 	assert_eq!(claims.kid, KID);
 	assert_eq!(claims.exp - claims.iat, TOKEN_TTL_SECS);
 	assert_eq!(claims.tenant_id, request.tenant_id);
@@ -82,7 +82,7 @@ async fn mints_a_workspace_secret_token_with_its_own_configuration_and_ttl() {
 	assert_eq!(claims.max_response_bytes, request.max_response_bytes);
 	// The provider verifier never accepts the server's token kind.
 	assert_eq!(
-		keys.verify(token.expose_secret(), "server", "workspace-secret", now())
+		keys.verify(token.expose_secret(), "server", "tenant-secret", now())
 			.unwrap_err(),
 		Failure::InvalidSignature
 	);
@@ -104,7 +104,7 @@ fn refuses_a_configuration_that_is_invalid_or_not_the_signers() {
 			..configuration()
 		},
 		SecretIssuerConfiguration {
-			audience: "Workspace-Secret".into(),
+			audience: "Tenant-Secret".into(),
 			..configuration()
 		},
 		SecretIssuerConfiguration {

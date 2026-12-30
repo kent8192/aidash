@@ -80,13 +80,12 @@ impl Broker {
 		})
 	}
 
-	// The worker uses its own signing key with the Workspace broker's audience.
+	// The worker uses its own signing key with the Tenant Secret broker's audience.
 	fn signing(&self, worker: bool, provider: Option<&Self>) -> Result<SecretIssuerConfiguration> {
 		let source = if worker {
 			provider.ok_or_else(|| {
 				Error::Invalid(
-					"the worker needs its Credential Broker key to sign Workspace Secret calls"
-						.into(),
+					"the worker needs its Credential Broker key to sign Tenant Secret calls".into(),
 				)
 			})?
 		} else {
@@ -110,11 +109,19 @@ struct Cloud {
 }
 
 fn cloud(config: &Value, worker: bool) -> Result<Option<Cloud>> {
+	// A misspelt broker would otherwise be no broker.
+	let known = ["fingerprint_key", "store", "broker", "tenant_secret_broker"];
+	let mut keys = config.as_object().into_iter().flat_map(|map| map.keys());
+	if let Some(key) = keys.find(|key| !known.contains(&key.as_str())) {
+		return Err(Error::Invalid(format!(
+			"unknown provider_credentials setting `{key}`"
+		)));
+	}
 	let store = &config["store"];
 	let provider = &config["broker"];
-	let workspace = &config["workspace_secret_broker"];
+	let tenant = &config["tenant_secret_broker"];
 	if store.is_null() || store["kind"] == "postgres" {
-		if !provider.is_null() || !workspace.is_null() {
+		if !provider.is_null() || !tenant.is_null() {
 			return Err(Error::Invalid(
 				"Cloud brokers require a Secret Manager store".into(),
 			));
@@ -133,22 +140,22 @@ fn cloud(config: &Value, worker: bool) -> Result<Option<Cloud>> {
 		.clone()
 		.map(|b| b.provider(&project, &environment))
 		.transpose()?;
-	let workspace: Option<Broker> = serde_json::from_value(workspace.clone())
-		.map_err(|e| Error::Invalid(format!("invalid Workspace Secret Broker: {e}")))?;
+	let tenant: Option<Broker> = serde_json::from_value(tenant.clone())
+		.map_err(|e| Error::Invalid(format!("invalid Tenant Secret Broker: {e}")))?;
 	let mut webhooks = None;
-	let calls = if let Some(workspace) = workspace {
-		let signing = workspace.signing(worker, provider.as_ref())?;
+	let calls = if let Some(tenant) = tenant {
+		let signing = tenant.signing(worker, provider.as_ref())?;
 		if signing.audience == environment {
 			return Err(Error::Invalid(
-				"Workspace Secrets require a distinct broker audience".into(),
+				"Tenant Secrets require a distinct broker audience".into(),
 			));
 		}
-		let secrets = SecretCallsAdapter::new(&workspace.endpoint, signing.clone())?;
-		let oauth = ConnectionCallsAdapter::new(&workspace.endpoint, signing.clone())?;
+		let secrets = SecretCallsAdapter::new(&tenant.endpoint, signing.clone())?;
+		let oauth = ConnectionCallsAdapter::new(&tenant.endpoint, signing.clone())?;
 		if !worker {
 			webhooks = Some(WebhookSecrets::new(
 				SecretManager::new(project, environment)?,
-				&workspace.endpoint,
+				&tenant.endpoint,
 				signing,
 			)?);
 		}

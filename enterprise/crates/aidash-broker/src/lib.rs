@@ -64,7 +64,7 @@ struct Bucket {
 	tokens: f64,
 	since: Instant,
 }
-/// One shared per-key token bucket for the Key Material and Workspace Secret
+/// One shared per-key token bucket for the Key Material and Tenant Secret
 /// roles. Bookkeeping is bounded without keeping per-token state.
 fn take_token<K: Eq + std::hash::Hash>(
 	buckets: &Mutex<HashMap<K, Bucket>>,
@@ -131,7 +131,7 @@ impl AuditSink for CloudLogging {
 }
 impl crate::workspace_secret::SecretCallSink for CloudLogging {
 	fn record(&self, a: &crate::workspace_secret::SecretCallAudit) {
-		// One structured stdout line per forwarded Workspace Secret call. It names
+		// One structured stdout line per forwarded Tenant Secret call. It names
 		// no value, header value or body.
 		tracing::info!(tenant_id = %a.tenant_id, workspace_id = a.workspace_id.map(tracing::field::display), secret_id = %a.secret_id, version = %a.version, host = %a.host, path_sha256 = %a.path_sha256, method = %a.method, status = a.status, bytes_in = a.bytes_in, bytes_out = a.bytes_out, jti = %a.jti, subject = %a.subject, duration_ms = a.duration_ms as u64, "secret_call");
 	}

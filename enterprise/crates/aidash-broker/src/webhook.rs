@@ -1,4 +1,4 @@
-//! Verify Duty webhook HMACs inside the Workspace Secret broker's read boundary.
+//! Verify Duty webhook HMACs inside the Tenant Secret broker's read boundary.
 use crate::workspace_secret::{
 	BROKER_REJECTED, BROKER_UNAVAILABLE, RATE_LIMITED, WorkspaceSecretBroker, broker_error,
 };

@@ -1,4 +1,4 @@
-//! OAuth operations in the Workspace Secret role. Only the broker reads tokens;
+//! OAuth operations in the Tenant Secret role. Only the broker reads tokens;
 //! signed callers choose identities, never token or revocation endpoints.
 use crate::workspace_secret::{
 	AuditGuard, BROKER_REJECTED, BROKER_UNAVAILABLE, DESTINATION_REFUSED, RATE_LIMITED,
@@ -48,8 +48,8 @@ impl Scope<'_> {
 		let config = &self.broker.config;
 		let prefix = config
 			.secret_prefix
-			.strip_suffix("wsec-")
-			.expect("validated wsec prefix");
+			.strip_suffix("tsec-")
+			.expect("validated tsec prefix");
 		format!(
 			"projects/{}/secrets/{prefix}oauth-{id}",
 			config.byok_project_number

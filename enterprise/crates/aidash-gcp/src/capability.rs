@@ -333,8 +333,8 @@ impl KeyMaterialSource for SecretManagerKeyMaterialSource {
 		Ok(SecretString::from(text.to_owned()))
 	}
 }
-/// Production Workspace Secret source. The Workspace Secret broker identity alone
-/// receives versions.access on the `-wsec-` prefix, and the payload stays
+/// Production Tenant Secret source. The Tenant Secret broker identity alone
+/// receives versions.access on the `-tsec-` prefix, and the payload stays
 /// sealed until the broker opens it.
 pub struct SecretManagerWorkspaceSecretSource {
 	resource_prefix: String,
@@ -351,7 +351,7 @@ impl SecretManagerWorkspaceSecretSource {
 		if project_number.is_empty()
 			|| !project_number.bytes().all(|b| b.is_ascii_digit())
 			|| !secret_prefix.starts_with("aidash-")
-			|| !secret_prefix.ends_with("-wsec-")
+			|| !secret_prefix.ends_with("-tsec-")
 			|| !secret_prefix
 				.bytes()
 				.all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -376,7 +376,7 @@ impl SecretManagerWorkspaceSecretSource {
 		let id = secret
 			.strip_prefix(&self.resource_prefix)
 			.map(|suffix| {
-				if self.resource_prefix.ends_with("-wsec-") {
+				if self.resource_prefix.ends_with("-tsec-") {
 					suffix
 						.strip_prefix(aidash_capability::webhook::SECRET_PREFIX)
 						.unwrap_or(suffix)

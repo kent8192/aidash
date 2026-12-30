@@ -40,8 +40,8 @@ pub struct SecretManager {
 	environment: String,
 	/// Provider Key Material (ADR 0002).
 	prefix: String,
-	/// Workspace Secret payloads (ADR 0096), sealed with their hosts.
-	workspace_prefix: String,
+	/// Tenant Secret payloads (ADR 0096), sealed with their hosts.
+	tenant_prefix: String,
 	oauth_prefix: String,
 	api: String,
 	metadata: String,
@@ -100,7 +100,7 @@ impl SecretManager {
 			metadata_client: client(reqwest::Client::builder().no_proxy())?,
 			project,
 			prefix: format!("aidash-{environment}-cred-"),
-			workspace_prefix: format!("aidash-{environment}-wsec-"),
+			tenant_prefix: format!("aidash-{environment}-tsec-"),
 			oauth_prefix: format!("aidash-{environment}-oauth-"),
 			environment,
 			api: "https://secretmanager.googleapis.com/v1".into(),
@@ -111,10 +111,7 @@ impl SecretManager {
 	}
 	fn validate_resource(&self, resource: &str) -> Result<()> {
 		let credential = format!("projects/{}/secrets/{}", self.project, self.prefix);
-		let workspace = format!(
-			"projects/{}/secrets/{}",
-			self.project, self.workspace_prefix
-		);
+		let workspace = format!("projects/{}/secrets/{}", self.project, self.tenant_prefix);
 		let oauth = format!("projects/{}/secrets/{}", self.project, self.oauth_prefix);
 		let duty = resource
 			.strip_prefix(&workspace)
@@ -136,7 +133,7 @@ impl SecretManager {
 	fn is_workspace_resource(&self, resource: &str) -> bool {
 		resource.starts_with(&format!(
 			"projects/{}/secrets/{}",
-			self.project, self.workspace_prefix
+			self.project, self.tenant_prefix
 		))
 	}
 	fn physical_resource(&self, tenant_id: TenantId, resource: &str) -> Result<String> {
@@ -344,7 +341,7 @@ impl SecretManager {
 		format!(
 			"projects/{}/secrets/{}{}{duty_id}",
 			self.project,
-			self.workspace_prefix,
+			self.tenant_prefix,
 			webhook::SECRET_PREFIX
 		)
 	}
@@ -386,7 +383,7 @@ impl Store for SecretManager {
 	fn secret_resource(&self, id: Uuid) -> String {
 		format!(
 			"projects/{}/secrets/{}{id}",
-			self.project, self.workspace_prefix
+			self.project, self.tenant_prefix
 		)
 	}
 	fn supports_oauth_client_secrets(&self) -> bool {
@@ -482,7 +479,7 @@ impl Store for SecretManager {
 	) -> Result<()> {
 		let labels = json!({
 			"environment": self.environment,
-			"workspace-secret-id": id.to_string(),
+			"tenant-secret-id": id.to_string(),
 		});
 		self.create_resource(tenant_id, &self.secret_resource(id), labels)
 			.await
@@ -497,7 +494,7 @@ impl Store for SecretManager {
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String> {
-		// A Workspace Secret version must be sealed with its hosts; only
+		// A Tenant Secret version must be sealed with its hosts; only
 		// `add_secret_version` may write one.
 		if self.is_workspace_resource(resource)
 			|| resource.starts_with(&format!(
@@ -505,7 +502,7 @@ impl Store for SecretManager {
 				self.project, self.oauth_prefix
 			)) {
 			return Err(Error::Invalid(
-				"a Workspace Secret version must carry its hosts".into(),
+				"a Tenant Secret version must carry its hosts".into(),
 			));
 		}
 		self.add_version_bytes(tenant_id, resource, key.expose_secret().as_bytes())
@@ -523,14 +520,14 @@ impl Store for SecretManager {
 			|| resource.starts_with(&format!(
 				"projects/{}/secrets/{}{}",
 				self.project,
-				self.workspace_prefix,
+				self.tenant_prefix,
 				webhook::SECRET_PREFIX
 			)) {
-			return Err(Error::Invalid("invalid Workspace Secret resource".into()));
+			return Err(Error::Invalid("invalid Tenant Secret resource".into()));
 		}
 		self.validate_resource(resource)?;
 		let payload = sealed::seal(hosts, value.expose_secret())
-			.map_err(|_| Error::Invalid("invalid Workspace Secret hosts".into()))?;
+			.map_err(|_| Error::Invalid("invalid Tenant Secret hosts".into()))?;
 		self.add_version_bytes(tenant_id, resource, &payload).await
 	}
 	async fn versions(

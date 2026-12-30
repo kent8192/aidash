@@ -181,19 +181,19 @@ async fn secret_manager_reads_only_pinned_environment_resources_and_redacts_erro
 	assert_eq!(s.api.calls.load(Ordering::SeqCst), before);
 }
 #[tokio::test]
-async fn workspace_secret_source_reads_only_sealed_wsec_resources() {
+async fn workspace_secret_source_reads_only_sealed_tsec_resources() {
 	use aidash_capability::workspace_secret::{SealedSecretSource, sealed};
 	let s = server().await;
 	*s.api.mode.lock().await = "sealed".into();
 	let mut source = SecretManagerWorkspaceSecretSource::new(
 		"1234",
-		"aidash-test-wsec-",
+		"aidash-test-tsec-",
 		Arc::new(Tokens::default()),
 	)
 	.unwrap();
 	source.base = s.base.clone();
 	let secret = format!(
-		"projects/1234/secrets/aidash-test-wsec-{}",
+		"projects/1234/secrets/aidash-test-tsec-{}",
 		uuid::Uuid::from_u128(100)
 	);
 	let bytes = source.access(TENANT, &secret, "1").await.unwrap();
@@ -208,7 +208,7 @@ async fn workspace_secret_source_reads_only_sealed_wsec_resources() {
 	);
 	assert_eq!(opened.hosts(), ["api.example.com"]);
 	let webhook = format!(
-		"projects/1234/secrets/aidash-test-wsec-webhook-{}",
+		"projects/1234/secrets/aidash-test-tsec-webhook-{}",
 		Uuid::new_v4()
 	);
 	assert!(source.access(TENANT, &webhook, "1").await.is_ok());

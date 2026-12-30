@@ -96,7 +96,7 @@ async fn shutdown_signal() {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	tracing_subscriber::fmt().json().with_target(false).init();
 	match std::env::var("AIDASH_BROKER_ROLE") {
-		Ok(role) if role == "workspace-secrets" => workspace_secrets().await,
+		Ok(role) if role == "tenant-secrets" => tenant_secrets().await,
 		Ok(role) if role.is_empty() => key_material().await,
 		Ok(_) => Err("unknown broker role".into()),
 		Err(std::env::VarError::NotPresent) => key_material().await,
@@ -133,15 +133,15 @@ async fn key_material() -> Result<(), Box<dyn std::error::Error>> {
 	)?);
 	serve(broker.router()).await
 }
-/// The Workspace Secret role. It has its own prefix, audience, issuer map and
+/// The Tenant Secret role. It has its own prefix, audience, issuer map and
 /// public keys.
-async fn workspace_secrets() -> Result<(), Box<dyn std::error::Error>> {
+async fn tenant_secrets() -> Result<(), Box<dyn std::error::Error>> {
 	let project = env("AIDASH_BYOK_PROJECT_NUMBER")?;
-	let prefix = env("AIDASH_WORKSPACE_SECRET_PREFIX")?;
+	let prefix = env("AIDASH_TENANT_SECRET_PREFIX")?;
 	let audience = env("AIDASH_SECRET_CALL_AUDIENCE")?;
 	let issuers: BTreeMap<String, String> =
 		serde_json::from_str(&env("AIDASH_SECRET_CALL_ISSUERS")?)
-			.map_err(|_| "invalid Workspace Secret issuer configuration")?;
+			.map_err(|_| "invalid Tenant Secret issuer configuration")?;
 	let keys: BTreeMap<String, String> =
 		serde_json::from_str(&env("AIDASH_CAPABILITY_PUBLIC_KEYS")?)
 			.map_err(|_| "invalid public key configuration")?;

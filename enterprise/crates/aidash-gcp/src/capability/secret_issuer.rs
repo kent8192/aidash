@@ -1,4 +1,4 @@
-//! Each role mints Workspace Secret capabilities with its own KMS key.
+//! Each role mints Tenant Secret capabilities with its own KMS key.
 //! The broker can revoke the server and worker independently (ADR 0095).
 use aidash_application::{Error, Result, workspace_secrets::SecretCallGrant};
 use aidash_capability::{
@@ -32,7 +32,7 @@ impl SecretIssuerConfiguration {
 			|| self.kid.is_empty()
 		{
 			return Err(Error::Invalid(
-				"invalid Workspace Secret Capability Token issuer configuration".into(),
+				"invalid Tenant Secret Capability Token issuer configuration".into(),
 			));
 		}
 		Ok(())
@@ -59,8 +59,7 @@ impl SecretTokenIssuer {
 		configuration.validate()?;
 		if configuration.kid != signer.kid() {
 			return Err(Error::Invalid(
-				"the Workspace Secret Capability Token signer does not match its configuration"
-					.into(),
+				"the Tenant Secret Capability Token signer does not match its configuration".into(),
 			));
 		}
 		Ok(Self {
@@ -72,9 +71,7 @@ impl SecretTokenIssuer {
 	pub async fn mint(&self, request: &SecretCallGrant) -> Result<SecretString> {
 		let now = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
-			.map_err(|_| {
-				Error::Invalid("Workspace Secret Capability Token clock unavailable".into())
-			})?
+			.map_err(|_| Error::Invalid("Tenant Secret Capability Token clock unavailable".into()))?
 			.as_secs();
 		let claims = SecretClaims {
 			iss: self.configuration.issuer.clone(),
@@ -93,23 +90,23 @@ impl SecretTokenIssuer {
 			sub: request.subject.clone(),
 			max_response_bytes: request.max_response_bytes,
 		};
-		claims.validate().map_err(|_| {
-			Error::Invalid("invalid Workspace Secret Capability Token claims".into())
-		})?;
+		claims
+			.validate()
+			.map_err(|_| Error::Invalid("invalid Tenant Secret Capability Token claims".into()))?;
 		let token = aidash_capability::workspace_secret::mint_secret(&claims, self.signer.as_ref())
 			.await
 			.map_err(|_| {
 				Error::upstream(
 					aidash_application::upstream::Service::Cloud,
 					"sign token",
-					"Workspace Secret Capability Token signing unavailable",
+					"Tenant Secret Capability Token signing unavailable",
 				)
 			})?;
 		tracing::info!(
 			jti = %claims.jti,
 			tenant_id = %claims.tenant_id,
 			secret_id = %claims.secret_id,
-			"Workspace Secret Capability Token minted"
+			"Tenant Secret Capability Token minted"
 		);
 		Ok(token)
 	}

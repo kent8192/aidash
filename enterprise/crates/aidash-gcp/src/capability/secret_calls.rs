@@ -1,4 +1,4 @@
-//! Forward Workspace Secret calls through the broker without reading the value.
+//! Forward Tenant Secret calls through the broker without reading the value.
 use super::secret_issuer::{SecretIssuerConfiguration, SecretTokenIssuer};
 use super::{KmsTokenSigner, MetadataTokenSource};
 use aidash_application::workspace_secrets::{SecretCallGrant, SecretCalls, SecretRoute};
@@ -23,12 +23,10 @@ impl SecretCallsAdapter {
 			KmsTokenSigner::new(
 				configuration.kid.clone(),
 				Arc::new(MetadataTokenSource::new().map_err(|_| {
-					Error::Invalid(
-						"Workspace Secret broker metadata configuration unavailable".into(),
-					)
+					Error::Invalid("Tenant Secret broker metadata configuration unavailable".into())
 				})?),
 			)
-			.map_err(|_| Error::Invalid("invalid Workspace Secret signing key version".into()))?,
+			.map_err(|_| Error::Invalid("invalid Tenant Secret signing key version".into()))?,
 		);
 		Self::with_signer(endpoint, configuration, signer)
 	}
@@ -69,7 +67,7 @@ pub(super) fn forward_base(endpoint: &str) -> Result<reqwest::Url> {
 pub(super) fn broker_base(endpoint: &str) -> Result<reqwest::Url> {
 	let endpoint = endpoint.trim_end_matches('/');
 	let url = reqwest::Url::parse(endpoint)
-		.map_err(|_| Error::Invalid("invalid Workspace Secret broker endpoint URL".into()))?;
+		.map_err(|_| Error::Invalid("invalid Tenant Secret broker endpoint URL".into()))?;
 	let loopback = url
 		.host_str()
 		.map(|host| host.trim_start_matches('[').trim_end_matches(']'))
@@ -84,7 +82,7 @@ pub(super) fn broker_base(endpoint: &str) -> Result<reqwest::Url> {
 		|| !matches!(url.path(), "" | "/")
 	{
 		return Err(Error::Invalid(
-			"invalid Workspace Secret broker endpoint URL".into(),
+			"invalid Tenant Secret broker endpoint URL".into(),
 		));
 	}
 	Ok(url)

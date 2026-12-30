@@ -32,19 +32,18 @@ pub struct SecretManagerConnectionStore {
 	source: SecretManagerWorkspaceSecretSource,
 }
 impl SecretManagerConnectionStore {
-	/// Derive the OAuth prefix from the same validated environment as -wsec-.
+	/// Derive the OAuth prefix from the same validated environment as -tsec-.
 	pub fn new(
 		project: &str,
-		workspace_prefix: &str,
+		tenant_prefix: &str,
 		tokens: Arc<dyn AccessTokenSource>,
 	) -> std::result::Result<Self, SignError> {
-		let mut source =
-			SecretManagerWorkspaceSecretSource::new(project, workspace_prefix, tokens)?;
+		let mut source = SecretManagerWorkspaceSecretSource::new(project, tenant_prefix, tokens)?;
 		source.resource_prefix = format!(
 			"{}oauth-",
 			source
 				.resource_prefix
-				.strip_suffix("wsec-")
+				.strip_suffix("tsec-")
 				.ok_or(SignError)?
 		);
 		Ok(Self { source })

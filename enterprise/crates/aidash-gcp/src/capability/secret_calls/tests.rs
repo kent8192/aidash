@@ -12,7 +12,7 @@ const KID: &str =
 fn configuration() -> SecretIssuerConfiguration {
 	SecretIssuerConfiguration {
 		issuer: "aidash-server".into(),
-		audience: "test-wsec".into(),
+		audience: "test-tsec".into(),
 		kid: KID.into(),
 	}
 }
@@ -66,10 +66,10 @@ async fn routes_to_the_forward_path_with_a_token_the_broker_verifies() {
 	keys.insert(KID.into(), signer.public_key());
 	let issuers = BTreeMap::from([(KID.to_owned(), "aidash-server".to_owned())]);
 	let claims = keys
-		.verify_secret(route.token.expose_secret(), &issuers, "test-wsec", now())
+		.verify_secret(route.token.expose_secret(), &issuers, "test-tsec", now())
 		.unwrap();
 	assert_eq!(claims.iss, "aidash-server");
-	assert_eq!(claims.aud, "test-wsec");
+	assert_eq!(claims.aud, "test-tsec");
 	assert_eq!(claims.kid, KID);
 	assert_eq!(claims.tenant_id, grant.tenant_id);
 	assert_eq!(claims.secret_id, grant.secret);

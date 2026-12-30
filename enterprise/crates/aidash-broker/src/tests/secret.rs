@@ -1,4 +1,4 @@
-//! Workspace Secret role acceptance. The public-address check is replaced only
+//! Tenant Secret role acceptance. The public-address check is replaced only
 //! here, through the test-only origin override; production always keeps
 //! `PublicDns` and `public_client`.
 use super::{Authority, TENANT, WORKSPACE, json_body, test_run};
@@ -35,13 +35,13 @@ use std::{
 use tower::ServiceExt;
 use zeroize::Zeroizing;
 
-const SECRET_CANARY: &str = "canary-workspace-secret-value-never-logged";
-const SERVER_KID: &str = "projects/app/locations/us-central1/keyRings/broker/cryptoKeys/workspace-secret/cryptoKeyVersions/1";
+const SECRET_CANARY: &str = "canary-tenant-secret-value-never-logged";
+const SERVER_KID: &str = "projects/app/locations/us-central1/keyRings/broker/cryptoKeys/tenant-secret/cryptoKeyVersions/1";
 const WORKER_KID: &str =
 	"projects/app/locations/us-central1/keyRings/broker/cryptoKeys/capability/cryptoKeyVersions/1";
 const OTHER_KID: &str =
 	"projects/app/locations/us-central1/keyRings/broker/cryptoKeys/other/cryptoKeyVersions/1";
-const AUDIENCE: &str = "env-wsec";
+const AUDIENCE: &str = "env-tsec";
 const HOST: &str = "upstream.test";
 
 #[derive(Default)]
@@ -245,7 +245,7 @@ impl SecretFixture {
 		let logs = Arc::new(SecretLogs::default());
 		let mut config = WorkspaceSecretConfig {
 			byok_project_number: "1234".into(),
-			secret_prefix: "aidash-test-wsec-".into(),
+			secret_prefix: "aidash-test-tsec-".into(),
 			audience: AUDIENCE.into(),
 			issuers: BTreeMap::from([
 				(SERVER_KID.into(), "aidash-server".into()),
@@ -471,7 +471,7 @@ async fn get_and_post_forward_streamed_bodies_and_attach_the_value() {
 	assert_eq!(seen[1].body, b"hello world");
 	drop(seen);
 
-	// The same Workspace Secret and version is read once and then served from the
+	// The same Tenant Secret and version is read once and then served from the
 	// short cache.
 	assert_eq!(f.source.reads.load(Ordering::SeqCst), 1);
 	let entry = audit(&f, 0);
@@ -1282,7 +1282,7 @@ async fn webhook_checks_the_pinned_version_and_never_returns_any_payload() {
 	let f = SecretFixture::new().await;
 	let mut claims = webhook_claims(&f);
 	let resource = format!(
-		"projects/1234/secrets/aidash-test-wsec-webhook-{}",
+		"projects/1234/secrets/aidash-test-tsec-webhook-{}",
 		claims.duty_id
 	);
 	let seal = |value: &str| {
@@ -1359,7 +1359,7 @@ async fn webhook_checks_the_pinned_version_and_never_returns_any_payload() {
 }
 
 #[tokio::test]
-async fn webhook_and_workspace_secret_tokens_cannot_cross_operations() {
+async fn webhook_and_tenant_secret_tokens_cannot_cross_operations() {
 	use aidash_capability::webhook;
 	let f = SecretFixture::new().await;
 	let mut claims = webhook_claims(&f);

@@ -12,13 +12,10 @@ use aidash_application::{
 };
 use aidash_capability::connection::ConnectionOperation;
 use aidash_domain::{
-	ConnectionScope, ForbiddenReason, WorkspaceAccessMode, WorkspaceId,
+	AgentEngine, ConnectionScope, ForbiddenReason, WorkspaceAccessMode, WorkspaceId,
 	identity::dashboard::SignIn,
 	ids::IdentityId,
-	task::{
-		AgentRef, GoalText, NewTask, TaskLimits,
-		specialist::{AgentEngine, NewSpecialist},
-	},
+	task::{AgentRef, GoalText, NewTask, TaskLimits, specialist::NewSpecialist},
 	tenant::InvitedRole,
 };
 use aidash_enterprise_server::provider_credentials::{TenantBroker, TenantCalls};
@@ -612,7 +609,8 @@ async fn an_administrator_manages_connections_and_a_member_only_sees_them() {
 			broker
 				.manage(outside, member, tenant, &list, &create)
 				.await
-				.unwrap_err()
+				.err()
+				.unwrap()
 				.is_forbidden()
 		);
 		assert!(manager.versions.lock().unwrap().is_empty());
@@ -649,7 +647,8 @@ async fn an_administrator_manages_connections_and_a_member_only_sees_them() {
 				broker
 					.manage(outside, member, tenant, path, change)
 					.await
-					.unwrap_err()
+					.err()
+					.unwrap()
 					.is_forbidden()
 			);
 		}
@@ -685,7 +684,8 @@ async fn an_administrator_manages_connections_and_a_member_only_sees_them() {
 			broker
 				.retire(outside, tenant, administrator)
 				.await
-				.unwrap_err()
+				.err()
+				.unwrap()
 				.is_forbidden()
 		);
 		broker.retire(outside, tenant, owner).await.unwrap();
