@@ -230,18 +230,6 @@ pub(super) async fn timeline(
 	Reply::json(view)
 }
 
-/// What the row of a step itself says that it read or wrote.
-fn named_source(step: &RunActivities) -> Option<SharedSource> {
-	let payload = &step.payload;
-	if let Some(id) = payload["file_id"].as_str() {
-		return Some(SharedSource::File(id.parse().ok()?));
-	}
-	Some(SharedSource::Artifact(ArtifactVersionRef {
-		artifact_id: payload["artifact_id"].as_str()?.parse().ok()?,
-		version: payload["version"].as_i64()?.try_into().ok()?,
-	}))
-}
-
 /// What one step took in and gave out, for a person.
 pub(super) async fn activity(
 	store: &Store,
@@ -283,16 +271,21 @@ pub(super) async fn activity(
 			let state_of_task = state.task(task)?;
 			let (step, content, ended_at) =
 				found.ok_or_else(|| Error::NotFound("Run Activity".into()))?;
-			let is_taken_back = |source: &SharedSource| state.is_taken_back(state_of_task, source);
-			let is_withdrawn = content
+			let run = step.run_id.into();
+			let mut is_withdrawn = false;
+			for source in content
 				.iter()
 				.flat_map(|content: &RunActivityContent| &content.sources)
-				.any(|source| is_taken_back(source) != Some(false))
+			{
+				is_withdrawn |= state.is_taken_back(state_of_task, run, *source)? != Some(false);
+			}
+			if let Some(source) = step.payload.as_object().and_then(SharedSource::named_in) {
 				// An Agent can name what never was.
-				|| named_source(&step).is_some_and(|source| is_taken_back(&source) == Some(true));
+				is_withdrawn |= state.is_taken_back(state_of_task, run, source)? == Some(true);
+			}
 			let had_text = step.payload["has_content"] == true;
 			Ok(RunActivityDetail::read(
-				(id, step.run_id.into()),
+				(id, run),
 				content,
 				had_text,
 				is_withdrawn,

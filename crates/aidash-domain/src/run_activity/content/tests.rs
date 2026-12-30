@@ -1,6 +1,7 @@
 use super::*;
 use crate::artifact::ArtifactVersionRef;
 use rstest::rstest;
+use serde_json::json;
 use uuid::Uuid;
 
 const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
@@ -54,6 +55,7 @@ fn a_source_is_read_back_from_what_it_is_written_as() {
 	for (source, text) in [
 		(file(7), format!("file:{id}")),
 		(report(3), format!("artifact:{id}:3")),
+		(SharedSource::TakenIn, "taken_in".into()),
 	] {
 		assert_eq!(source.to_string(), text);
 		assert_eq!(text.parse::<SharedSource>().unwrap(), source);
@@ -68,6 +70,15 @@ fn a_source_is_read_back_from_what_it_is_written_as() {
 	] {
 		assert!(wrong.parse::<SharedSource>().is_err(), "{wrong}");
 	}
+}
+
+#[rstest]
+#[case(json!({"file_id": Uuid::from_u128(7), "version": 3}), Some(file(7)))]
+#[case(json!({"artifact_id": Uuid::from_u128(7), "version": 3}), Some(report(3)))]
+#[case(json!({"artifact_id": Uuid::from_u128(7)}), None)]
+#[case(json!({"file_id": "book", "path": "a"}), None)]
+fn a_step_names_its_source(#[case] payload: Value, #[case] source: Option<SharedSource>) {
+	assert_eq!(SharedSource::named_in(payload.as_object().unwrap()), source);
 }
 
 /// A key has no form that tells it from other text.
@@ -91,6 +102,41 @@ fn what_a_call_took_from_credentials_is_not_kept(
 	assert_eq!(kept.output_text.as_deref(), Some("[REDACTED]"));
 	assert_eq!(kept.diff_text, None);
 	assert_eq!(kept.input_text.as_deref(), input.map(|_| "cat [REDACTED]"));
+}
+
+/// A harness can tell what a call was asked after it told what came out.
+#[test]
+fn an_output_goes_once_its_call_turns_out_to_read_credentials() {
+	let told = |new| {
+		RunActivityContent::of(
+			&step(1),
+			NewContent {
+				tool_call_id: Some("t1".into()),
+				..new
+			},
+		)
+	};
+	let mut call = told(NewContent {
+		output: Some("hunter2".into()),
+		..NewContent::default()
+	});
+	let asked = told(NewContent {
+		input: Some("cat /run/secrets/key".into()),
+		is_update: true,
+		..NewContent::default()
+	});
+	let again = told(NewContent {
+		output: Some("hunter2, again".into()),
+		is_update: true,
+		..NewContent::default()
+	});
+	assert_eq!(call.output_text.as_deref(), Some("hunter2"));
+	for later in [asked, again] {
+		call.absorb(later);
+		assert_eq!(call.input_text.as_deref(), Some("cat [REDACTED]"));
+		assert_eq!(call.output_text.as_deref(), Some("[REDACTED]"));
+		assert_eq!(call.diff_text, None);
+	}
 }
 
 /// No character is cut in two, however many bytes it has.

@@ -33,14 +33,20 @@ static TERMINAL: LazyLock<Regex> =
 	LazyLock::new(|| regex(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"));
 static URL_ACCOUNT: LazyLock<Regex> =
 	LazyLock::new(|| regex(r#"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#"'<>]+@"#));
+/// A character that JSON or a shell writes as an escape, like the end of a line. Its letter is not
+/// part of the word that follows.
+const ESCAPE: &str = r"\\(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|[0-7]{1,3}|[abefnrtv])";
+static ESCAPED: LazyLock<Regex> = LazyLock::new(|| regex(&format!("^{ESCAPE}")));
+
 /// Keys of OpenAI, Anthropic, GitHub, Google, AWS and Slack, and signed web tokens.
 static KEY_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-	regex(concat!(
-		r"(^|[^A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}",
+	const KEYS: &str = concat!(
+		r"sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}",
 		r"|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{20,}|A[KS]IA[A-Z0-9]{16}",
 		r"|xox[a-z]-[A-Za-z0-9-]{10,}",
-		r"|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*)",
-	))
+		r"|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*",
+	);
+	regex(&format!("(^|[^A-Za-z0-9]|{ESCAPE})(?:{KEYS})"))
 });
 /// A key in PEM, also one whose last line is missing.
 static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
@@ -49,7 +55,8 @@ static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
 		r"(?:(?s:.*?)-----END [A-Z0-9 ]*PRIVATE KEY-----|[A-Za-z0-9+/=:,\s\\-]*)",
 	))
 });
-static BEARER: LazyLock<Regex> = LazyLock::new(|| regex(r"\bBearer[ \t]+[A-Za-z0-9._~+/=-]+"));
+static BEARER: LazyLock<Regex> =
+	LazyLock::new(|| regex(&format!(r"(\b|{ESCAPE})Bearer[ \t]+[A-Za-z0-9._~+/=-]+")));
 /// What a secret is called where it gets its value.
 const NAME: &str = "(?:API[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?KEY|PRIVATE[_-]?KEY|SECRET|TOKEN\
 	|PASSWORD|PASSWD|CREDENTIALS?|AUTHORIZATION)";
@@ -78,7 +85,7 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
 /// `--password …`, also as two items of a JSON array. A line of a diff begins with one `-` too.
 static FLAG: LazyLock<Regex> = LazyLock::new(|| {
 	regex(&format!(
-		r#"(?i)((?:(?:^|[\s"'(=])--|[ \t"'(=]-)(?:[a-z0-9]+[_-])*{NAME}(?:[ \t]+|\\*["'][ \t]*,\s*)){}"#,
+		r#"(?i)((?:(?:^|[\s"'(=]|{ESCAPE})--|[ \t"'(=]-)(?:[a-z0-9]+[_-])*{NAME}(?:[ \t]+|\\*["'][ \t]*,\s*)){}"#,
 		value("-")
 	))
 });
@@ -98,7 +105,7 @@ pub fn redact_text(text: &str, harness: HarnessKind) -> String {
 	let text = replaced(&URL_ACCOUNT, text, "${1}[REDACTED]@");
 	let text = replaced(&PRIVATE_KEY, text, REDACTED);
 	let text = replaced(&KEY_TOKEN, text, "${1}[REDACTED]");
-	let text = replaced(&BEARER, text, "Bearer [REDACTED]");
+	let text = replaced(&BEARER, text, "${1}Bearer [REDACTED]");
 	let text = replaced(&ASSIGNMENT, text, hide_value);
 	let text = replaced(&FLAG, text, hide_value);
 	// Last: a secret that goes away can leave a path behind that starts at the root.
@@ -179,10 +186,15 @@ fn without_credential_paths(text: &str, harness: HarnessKind) -> String {
 }
 
 /// Whether a path anywhere in `text` leads to where credentials are mounted.
-pub fn names_credentials(text: &str, harness: HarnessKind) -> bool {
+pub(super) fn text_names_credentials(text: &str, harness: HarnessKind) -> bool {
 	credential_paths(&visible(Cow::Borrowed(text)), harness)
 		.next()
 		.is_some()
+}
+
+/// The same for any text in `value`, names of fields included.
+pub fn names_credentials(value: &Value, harness: HarnessKind) -> bool {
+	any_text(value, &|text| text_names_credentials(text, harness))
 }
 
 /// The paths in `text` that lead to where credentials are mounted. It reads paths that are written
@@ -194,14 +206,20 @@ fn credential_paths(text: &str, harness: HarnessKind) -> impl Iterator<Item = Ra
 		&WORD
 	};
 	words.find_iter(text).filter_map(move |word| {
+		let backslash = word.start().checked_sub(1);
+		let start = backslash
+			.and_then(|at| {
+				ESCAPED
+					.find(text.get(at..)?)
+					.map(|escape| at + escape.end())
+			})
+			.unwrap_or(word.start());
+		let word = start..word.end();
+		let path = text.get(word.clone())?;
 		// A flag may have its path attached, as in `-C/run/secrets`.
-		let first = word.as_str().find(['/', '$'])?;
-		let flag = if word.as_str().starts_with('-') {
-			first
-		} else {
-			0
-		};
-		let path = &word.as_str()[flag..];
+		let first = path.find(['/', '$'])?;
+		let flag = if path.starts_with('-') { first } else { 0 };
+		let path = &path[flag..];
 		let leads = match path.strip_prefix('~') {
 			Some(rest) if rest.starts_with('/') => harness.is_external(),
 			_ if path.contains('$') => leads_to_credentials(
@@ -211,7 +229,7 @@ fn credential_paths(text: &str, harness: HarnessKind) -> impl Iterator<Item = Ra
 			),
 			_ => leads_to_credentials(path),
 		};
-		leads.then(|| word.start() + flag..word.end())
+		leads.then_some(word.start + flag..word.end)
 	})
 }
 

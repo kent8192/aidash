@@ -2,8 +2,12 @@
 use super::*;
 use aidash_domain::{
 	HarnessKind, RunActivityContent,
-	run_activity::{NewActivity, NewContent, SharedSource, ToolKind, first_line, redact_activity},
+	run_activity::{
+		NewActivity, NewContent, RunActivityKind, SharedSource, ToolKind, first_line,
+		redact_activity,
+	},
 	run_alert::{CallNews, RunAlertTracker},
+	tool::BuiltinTool,
 };
 
 use chrono::Duration;
@@ -12,6 +16,8 @@ use chrono::Duration;
 const RECORDED: &str = "activities";
 /// Where it keeps what the steps showed about how the Run is doing.
 const ALERTS: &str = "alert_tracker";
+/// Where it keeps which shared versions the Run has read or copied.
+const TAKEN_IN: &str = "taken_in";
 
 /// What a step is called that came without words of its own.
 const NEUTRAL_LABEL: &str = "tool_step";
@@ -59,6 +65,30 @@ impl CountedCall {
 	}
 }
 
+/// The shared version that a Run has from this step on.
+fn takes_in(step: &NewActivity) -> Option<SharedSource> {
+	let tool = step.payload.get("tool_name").and_then(Value::as_str);
+	let is_read = step.kind == RunActivityKind::SourceRead
+		|| matches!(
+			tool.and_then(BuiltinTool::parse),
+			Some(BuiltinTool::FileImport | BuiltinTool::FileRead)
+		);
+	let has_failed = matches!(step.status.as_deref(), Some("failed" | "rejected"));
+	(is_read && !has_failed)
+		.then(|| SharedSource::named_in(&step.payload))
+		.flatten()
+}
+
+/// Whether the texts of a step can come from any copy that the Run has. Those of a call that
+/// concerns the others are the words of the Agent.
+fn works_on_copies(step: &NewActivity) -> bool {
+	match step.kind {
+		RunActivityKind::CoordinationCall => false,
+		RunActivityKind::SourceRead => SharedSource::named_in(&step.payload).is_none(),
+		_ => true,
+	}
+}
+
 impl WorkspaceState {
 	/// Record a step of a Run, whether or not the Run has ended.
 	///
@@ -80,15 +110,23 @@ impl WorkspaceState {
 			is_shown,
 		} = step;
 		let state = self.task(task)?;
+		if works_on_copies(&activity) && !state.taken_in(run)?.is_empty() {
+			content.sources.insert(SharedSource::TakenIn);
+		}
 		let mut is_gone = false;
-		// An Agent can write any id into a command.
-		content.sources.retain(|source| {
-			let taken_back = self.is_taken_back(state, source);
+		for source in std::mem::take(&mut content.sources) {
+			let taken_back = self.is_taken_back(state, run, source)?;
 			is_gone |= taken_back == Some(true);
-			taken_back.is_some()
-		});
+			// An Agent can write any id into a command.
+			if taken_back.is_some() {
+				content.sources.insert(source);
+			}
+		}
+		let mut had_text = false;
 		if is_gone {
-			(content.input, content.diff, content.output) = (None, None, None);
+			for text in [&mut content.input, &mut content.diff, &mut content.output] {
+				had_text |= text.take().is_some_and(|text| !text.trim().is_empty());
+			}
 		}
 		let counted = news
 			.as_ref()
@@ -121,8 +159,11 @@ impl WorkspaceState {
 		activity.payload.remove("has_content");
 		let (step, took) = state.record(run, harness, activity, news)?;
 		let content = RunActivityContent::of(step, content);
-		step.payload
-			.insert("has_content".into(), content.has_text().into());
+		// People are told that something was here and is withdrawn.
+		step.payload.insert(
+			"has_content".into(),
+			(had_text || content.has_text()).into(),
+		);
 		state.keep_content(content);
 		count_reply(state, took);
 		Ok(())
@@ -140,21 +181,37 @@ impl WorkspaceState {
 		}))
 	}
 
-	/// Whether a person withdrew or deleted `source`. `None` if `task` never had it.
-	pub fn is_taken_back(&self, task: &TaskState, source: &SharedSource) -> Option<bool> {
-		match source {
+	/// Whether a person withdrew or deleted `source`, or any of what `run` took in. `None` if `task`
+	/// never had it.
+	pub fn is_taken_back(
+		&self,
+		task: &TaskState,
+		run: RunId,
+		source: SharedSource,
+	) -> Result<Option<bool>> {
+		Ok(match source {
 			SharedSource::Artifact(version) => task
 				.artifacts
 				.iter()
-				.any(|artifact| artifact.reference() == *version)
-				.then(|| task.withdrawn.contains(version)),
+				.any(|artifact| artifact.reference() == version)
+				.then(|| task.withdrawn.contains(&version)),
 			SharedSource::File(id) => self
 				.files
 				.versions
-				.range((*id, i32::MIN)..=(*id, i32::MAX))
+				.range((id, i32::MIN)..=(id, i32::MAX))
 				.next()
 				.map(|(_, version)| version.file.deleted_at.is_some()),
-		}
+			SharedSource::TakenIn => {
+				for source in task.taken_in(run)? {
+					if source != SharedSource::TakenIn
+						&& self.is_taken_back(task, run, source)? == Some(true)
+					{
+						return Ok(Some(true));
+					}
+				}
+				Some(false)
+			}
+		})
 	}
 }
 
@@ -170,6 +227,12 @@ impl TaskState {
 		let mut tracker = self.alert_tracker(run)?;
 		let before = tracker.clone();
 		let took = tracker.follow(&new, news);
+		if let Some(source) = takes_in(&new) {
+			let mut sources = self.taken_in(run)?;
+			if sources.insert(source) {
+				self.keep(run, TAKEN_IN, &sources)?;
+			}
+		}
 		let recorded = self.row(run, harness, sequence, new)?;
 		self.keep(run, RECORDED, &(sequence + 1))?;
 		if tracker != before {
@@ -179,10 +242,32 @@ impl TaskState {
 		Ok((self.activities.last_mut().expect("the new step"), took))
 	}
 
-	/// Forget the texts that came from `source`.
-	pub(crate) fn forget_texts_of(&mut self, source: SharedSource) {
-		self.activity_contents
-			.retain(|content| !content.sources.contains(&source));
+	/// The Files and Artifact versions that `run` has read or copied so far.
+	pub fn taken_in(&self, run: RunId) -> Result<BTreeSet<SharedSource>> {
+		Ok(self.kept(run, TAKEN_IN)?.unwrap_or_default())
+	}
+
+	/// The Runs that took in any of `sources`.
+	pub fn who_took_in(&self, sources: &[SharedSource]) -> Result<BTreeSet<RunId>> {
+		let mut found = BTreeSet::new();
+		for run in self.runs.keys() {
+			let taken = self.taken_in(*run)?;
+			if sources.iter().any(|source| taken.contains(source)) {
+				found.insert(*run);
+			}
+		}
+		Ok(found)
+	}
+
+	/// Forget the texts that came from `source`, or may have.
+	pub(crate) fn forget_texts_of(&mut self, source: SharedSource) -> Result<()> {
+		let runs = self.who_took_in(&[source])?;
+		self.activity_contents.retain(|content| {
+			let may_hold =
+				content.sources.contains(&SharedSource::TakenIn) && runs.contains(&content.run_id);
+			!may_hold && !content.sources.contains(&source)
+		});
+		Ok(())
 	}
 
 	fn row(
@@ -221,9 +306,11 @@ impl TaskState {
 			return;
 		};
 		call.absorb(content);
-		let (id, has_text) = (call.activity_id, call.has_text());
-		if let Some(step) = self.activities.iter_mut().find(|step| step.id == id) {
-			step.payload.insert("has_content".into(), has_text.into());
+		let id = call.activity_id;
+		if call.has_text()
+			&& let Some(step) = self.activities.iter_mut().find(|step| step.id == id)
+		{
+			step.payload.insert("has_content".into(), true.into());
 		}
 	}
 

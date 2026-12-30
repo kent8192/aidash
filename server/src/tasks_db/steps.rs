@@ -55,6 +55,7 @@ fn content(row: RunActivityContents) -> Result<RunActivityContent> {
 		run_id: row.run_id.into(),
 		tool_call_id: row.tool_call_id,
 		is_update: false,
+		is_confidential: false,
 		sources: row
 			.sources
 			.iter()
@@ -153,12 +154,13 @@ pub(super) async fn save(tx: &mut Tx, old: Option<&TaskState>, s: &TaskState) ->
 	for content in &s.activity_contents {
 		keep(tx, s, content).await?;
 	}
-	let withdrawn = s
+	let withdrawn: Vec<_> = s
 		.withdrawn
 		.iter()
 		.filter(|version| old.is_none_or(|old| !old.withdrawn.contains(version)))
-		.map(|version| SharedSource::Artifact(*version));
-	forget(tx, s.task.workspace_id.get(), withdrawn).await
+		.map(|version| SharedSource::Artifact(*version))
+		.collect();
+	forget(tx, s.task.workspace_id.get(), &withdrawn, [s]).await
 }
 
 /// Forget the texts that came from the Files that people have just deleted, in every Task.
@@ -167,7 +169,7 @@ pub(super) async fn forget_deleted_files(
 	before: &WorkspaceState,
 	state: &WorkspaceState,
 ) -> Result<()> {
-	let deleted = state
+	let deleted: Vec<_> = state
 		.files
 		.versions
 		.iter()
@@ -179,24 +181,37 @@ pub(super) async fn forget_deleted_files(
 					.get(id)
 					.is_none_or(|before| before.file.deleted_at.is_none())
 		})
-		.map(|((id, _), _)| SharedSource::File(*id));
-	forget(tx, state.workspace.id.get(), deleted).await
+		.map(|((id, _), _)| SharedSource::File(*id))
+		.collect();
+	forget(tx, state.workspace.id.get(), &deleted, state.tasks.values()).await
 }
 
+/// Forget what names any of `sources`, and what a Run of `tasks` that has a copy of one made of its
+/// copies.
 async fn forget(
 	tx: &mut Tx,
 	workspace: Uuid,
-	sources: impl Iterator<Item = SharedSource>,
+	sources: &[SharedSource],
+	tasks: impl IntoIterator<Item = &TaskState>,
 ) -> Result<()> {
-	let sources: Vec<_> = sources.collect();
 	if sources.is_empty() {
 		return Ok(());
 	}
 	RunActivityContents::objects()
 		.filter(RunActivityContents::field_workspace_id().eq(workspace))
-		.filter(RunActivityContents::field_sources().array_overlap(&sources))
+		.filter(RunActivityContents::field_sources().array_overlap(sources))
 		.delete_with_conn(tx)
 		.await?;
+	for task in tasks {
+		for run in task.who_took_in(sources)? {
+			RunActivityContents::objects()
+				.filter(RunActivityContents::field_workspace_id().eq(workspace))
+				.filter(RunActivityContents::field_run_id().eq(run.get()))
+				.filter(RunActivityContents::field_sources().array_overlap([SharedSource::TakenIn]))
+				.delete_with_conn(tx)
+				.await?;
+		}
+	}
 	Ok(())
 }
 

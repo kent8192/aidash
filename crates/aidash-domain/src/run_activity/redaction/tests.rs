@@ -84,13 +84,27 @@ const EVERY: [HarnessKind; 4] = [
 	"[\"--token\",\n  \"[REDACTED]\", \"-v\"]"
 )]
 #[case("PASSWORD=-abc", "PASSWORD=[REDACTED]")]
+// JSON and shells write the end of a line as letters.
+#[case(r"cat\n/profile/.codex/auth.json", r"cat\n[REDACTED]")]
+#[case(
+	r"\u000a/run/secrets/key \x0a/run/secrets/key",
+	r"\u000a[REDACTED] \x0a[REDACTED]"
+)]
+#[case(
+	r"\012../../run/secrets/key\t-C/run/secrets",
+	r"\012[REDACTED]\t-C[REDACTED]"
+)]
+#[case(r"a\\n/profile/a", r"a\\n[REDACTED]")]
+#[case(r"key\nsk-ant-api03-abcdefghijklmnop", r"key\n[REDACTED]")]
+#[case(r"got\tBearer abc.def", r"got\tBearer [REDACTED]")]
+#[case(r"a \\\n--password hunter2", r"a \\\n--password [REDACTED]")]
 #[case("TOKEN=\nNEXT=1", "TOKEN=\nNEXT=1")]
 // The path that the key leaves behind would start at the root.
 #[case("sk-abcdefghijklmnopqrst/profile/a", "[REDACTED][REDACTED]")]
 fn a_secret_goes_and_the_rest_stays(#[case] text: &str, #[case] shown: &str) {
 	for harness in EVERY {
 		assert_eq!(redact_text(text, harness), shown);
-		assert!(!names_credentials(shown, harness));
+		assert!(!text_names_credentials(shown, harness));
 		assert_eq!(redact_text(shown, harness), shown, "again");
 	}
 }
@@ -98,6 +112,7 @@ fn a_secret_goes_and_the_rest_stays(#[case] text: &str, #[case] shown: &str) {
 #[rstest]
 #[case("cat ~/.claude/.credentials.json", "cat [REDACTED]")]
 #[case("cat $HOME/.codex/auth.json", "cat [REDACTED]")]
+#[case(r"cat\n~/.codex/a\t$HOME/.codex/b", r"cat\n[REDACTED]\t[REDACTED]")]
 #[case("cat \"${HOME}/.codex/auth.json\"", "cat \"[REDACTED]\"")]
 #[case("tar -C$HOME/.codex -c .", "tar -C[REDACTED] -c .")]
 fn only_an_external_agent_keeps_its_account_at_home(#[case] text: &str, #[case] shown: &str) {
@@ -121,6 +136,7 @@ fn only_an_external_agent_keeps_its_account_at_home(#[case] text: &str, #[case] 
 #[case("npm publish --token-file ci.txt --max-tokens 4096 --password-stdin")]
 #[case("if key.starts_with(\"PRIVATE KEY\") {}")]
 #[case("1 行目\n\t2 行目\r\n")]
+#[case(r"src\nprofile/a and C:\temp\run/secrets")]
 fn what_only_sounds_like_a_secret_is_left_as_it_is(#[case] text: &str) {
 	for harness in EVERY {
 		assert_eq!(redact_text(text, harness), text);

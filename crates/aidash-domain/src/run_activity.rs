@@ -20,6 +20,7 @@ mod source;
 mod tool_kind;
 pub use content::{ContentState, NewContent, RunActivityContent, RunActivityDetail};
 pub use diff::FileDiff;
+use redaction::text_names_credentials;
 pub use redaction::{REDACTED, names_credentials, redact_activity, redact_text, redact_value};
 pub use source::SharedSource;
 pub use tool_kind::ToolKind;
@@ -183,7 +184,7 @@ impl RunActivity {
 			.status
 			.map(|status| one_line(&status))
 			.filter(|status| !status.is_empty());
-		let is_named = |text: &str| names_credentials(text, harness_kind);
+		let is_named = |text: &str| text_names_credentials(text, harness_kind);
 		if is_named(&label)
 			|| status.as_deref().is_some_and(is_named)
 			|| new

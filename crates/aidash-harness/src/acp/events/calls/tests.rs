@@ -93,6 +93,8 @@ fn a_call_with_too_many_sources_keeps_no_text() {
 #[case(command("cat ~/.codex/auth.json"), true)]
 #[case(json!({"sessionUpdate":"tool_call","title":"Read","kind":"read",
 	"locations":[{"path":"/profile/.codex/auth.json"}]}), true)]
+#[case(command("set -e\n/profile/bin/show\t/profile/key"), true)]
+#[case(command("cat /pro\u{1}file/key"), true)]
 #[case(command("cat /work/profile/a"), false)]
 fn what_comes_of_credentials_is_marked(#[case] call: Value, #[case] is_confidential: bool) {
 	for step in told(&[call, gave("hunter2")]) {

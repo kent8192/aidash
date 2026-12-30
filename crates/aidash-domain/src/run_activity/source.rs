@@ -6,6 +6,9 @@ use std::{fmt, str::FromStr};
 
 /// Something that participants share and people can withdraw or delete. It is written as
 /// `artifact:<id>:<version>` or `file:<id>`, which is also what the store looks for.
+///
+/// `taken_in` stands for all that the Run has a copy of. A command reads copies under any name, so
+/// nothing in it tells which of them.
 #[derive(
 	Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize,
 )]
@@ -13,6 +16,20 @@ use std::{fmt, str::FromStr};
 pub enum SharedSource {
 	Artifact(ArtifactVersionRef),
 	File(FileId),
+	TakenIn,
+}
+
+impl SharedSource {
+	/// The one that the facts of a step name.
+	pub fn named_in(payload: &Map<String, Value>) -> Option<Self> {
+		if let Some(id) = payload.get("file_id") {
+			return Some(Self::File(id.as_str()?.parse().ok()?));
+		}
+		Some(Self::Artifact(ArtifactVersionRef {
+			artifact_id: payload.get("artifact_id")?.as_str()?.parse().ok()?,
+			version: payload.get("version")?.as_i64()?.try_into().ok()?,
+		}))
+	}
 }
 
 impl fmt::Display for SharedSource {
@@ -22,6 +39,7 @@ impl fmt::Display for SharedSource {
 				write!(f, "artifact:{}:{}", version.artifact_id, version.version)
 			}
 			Self::File(id) => write!(f, "file:{id}"),
+			Self::TakenIn => f.write_str("taken_in"),
 		}
 	}
 }
@@ -37,6 +55,9 @@ impl FromStr for SharedSource {
 
 	fn from_str(text: &str) -> Result<Self> {
 		let invalid = || Error::Invalid("invalid SharedSource".into());
+		if text == "taken_in" {
+			return Ok(Self::TakenIn);
+		}
 		if let Some(id) = text.strip_prefix("file:") {
 			return Ok(Self::File(id.parse()?));
 		}

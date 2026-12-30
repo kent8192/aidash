@@ -478,7 +478,7 @@ impl WorkspaceState {
 			row.file.delete(by, now)?;
 		}
 		for state in self.tasks.values_mut() {
-			state.forget_texts_of(SharedSource::File(id));
+			state.forget_texts_of(SharedSource::File(id))?;
 		}
 		Ok(())
 	}

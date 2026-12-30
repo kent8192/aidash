@@ -9,6 +9,7 @@ use aidash_domain::{
 	HarnessKind, RunAlert, RunAlertKind, RunCondition, RunKind, RunWaitDetail,
 	consent::CallEffect,
 	external_operations::Payload,
+	ids::FileId,
 	run_activity::{
 		ActivityUsage, NewActivity, NewContent, RunActivityKind, SharedSource, ToolKind,
 	},
@@ -540,45 +541,62 @@ fn what_a_harness_tells_later_goes_to_the_call() {
 	assert_eq!(has_content(&ws), json!(true));
 }
 
+/// An Artifact that `auth` published and a File that its requester uploaded.
+async fn shares(
+	outside: &mut OutsideTx,
+	ws: &mut WorkspaceState,
+	auth: RunAuthority,
+) -> (ArtifactVersionRef, FileId) {
+	let requester = ws.tenant.owner_identity_id;
+	let artifact = NewArtifact {
+		id: Uuid::new_v4().into(),
+		name: "report.txt".into(),
+		sha256: "a".repeat(64),
+		size_bytes: 12,
+		storage_key: "report".into(),
+		media_type: "text/plain".into(),
+		input_version: None,
+		completed_range: None,
+		files_manifest: None,
+	};
+	let version = ws.publish(auth, artifact, None, NOW).unwrap().reference();
+	let upload = NewUpload {
+		file_name: "book.md".into(),
+		media_type: "text/markdown".into(),
+		total_bytes: 3,
+		expires_at: NOW + Duration::hours(1),
+	};
+	let upload = ws.create_upload(requester, upload, NOW).unwrap();
+	let store = std::sync::Arc::new(crate::ports::blob_store::memory::MemoryBlobStore::default());
+	let patch = ws
+		.begin_patch(requester, upload, 0, Duration::minutes(1), NOW)
+		.unwrap()
+		.store(outside, store, Box::pin(&b"abc"[..]))
+		.await
+		.unwrap();
+	ws.finish_patch(&patch, NOW).unwrap();
+	let file = ws
+		.publish_file(requester, upload, "book.md", None, NOW)
+		.unwrap();
+	(version, file.id)
+}
+
+/// The outputs that are kept of the steps of a Task.
+fn outputs(ws: &WorkspaceState, auth: RunAuthority) -> Vec<String> {
+	ws.tasks[&auth.task_id]
+		.activity_contents
+		.iter()
+		.filter_map(|content| content.output_text.clone())
+		.collect()
+}
+
 #[tokio::test]
 async fn nothing_is_kept_of_what_is_withdrawn_or_deleted() {
 	OutsideTx::test_root(async |outside| {
 		let (mut ws, runs) = participants(1, NOW);
 		let auth = runs[0];
 		let requester = ws.tenant.owner_identity_id;
-		let artifact = NewArtifact {
-			id: Uuid::new_v4().into(),
-			name: "report.txt".into(),
-			sha256: "a".repeat(64),
-			size_bytes: 12,
-			storage_key: "report".into(),
-			media_type: "text/plain".into(),
-			input_version: None,
-			completed_range: None,
-			files_manifest: None,
-		};
-		let version = ws.publish(auth, artifact, None, NOW).unwrap().reference();
-		let upload = NewUpload {
-			file_name: "book.md".into(),
-			media_type: "text/markdown".into(),
-			total_bytes: 3,
-			expires_at: NOW + Duration::hours(1),
-		};
-		let upload = ws.create_upload(requester, upload, NOW).unwrap();
-		let store =
-			std::sync::Arc::new(crate::ports::blob_store::memory::MemoryBlobStore::default());
-		let patch = ws
-			.begin_patch(requester, upload, 0, Duration::minutes(1), NOW)
-			.unwrap()
-			.store(outside, store, Box::pin(&b"abc"[..]))
-			.await
-			.unwrap();
-		ws.finish_patch(&patch, NOW).unwrap();
-		let file = ws
-			.publish_file(requester, upload, "book.md", None, NOW)
-			.unwrap()
-			.id;
-
+		let (version, file) = shares(outside, &mut ws, auth).await;
 		let reads = |ws: &mut WorkspaceState| {
 			let report = SharedSource::Artifact(version);
 			let book = SharedSource::File(file);
@@ -594,13 +612,7 @@ async fn nothing_is_kept_of_what_is_withdrawn_or_deleted() {
 				does(ws, auth, step, NOW);
 			}
 		};
-		let kept = |ws: &WorkspaceState| -> Vec<_> {
-			ws.tasks[&auth.task_id]
-				.activity_contents
-				.iter()
-				.filter_map(|content| content.output_text.clone())
-				.collect()
-		};
+		let kept = |ws: &WorkspaceState| outputs(ws, auth);
 		reads(&mut ws);
 		assert_eq!(kept(&ws), ["the report", "the book", "both", "neither"]);
 		ws.withdraw_artifact(auth.task_id, requester, version, NOW)
@@ -614,6 +626,58 @@ async fn nothing_is_kept_of_what_is_withdrawn_or_deleted() {
 			["neither", "neither"],
 			"a late report brings nothing back"
 		);
+		let steps = &ws.tasks[&auth.task_id].activities;
+		assert_eq!(
+			steps[4].payload["has_content"], true,
+			"people read that it was withdrawn"
+		);
+	})
+	.await;
+}
+
+/// A command reads a copy under any name, so nothing but the import tells what it can print.
+#[tokio::test]
+async fn an_output_goes_with_every_copy_that_the_run_had() {
+	OutsideTx::test_root(async |outside| {
+		let (mut ws, runs) = participants(2, NOW);
+		let (reader, other) = (runs[0], runs[1]);
+		let requester = ws.tenant.owner_identity_id;
+		let (version, file) = shares(outside, &mut ws, reader).await;
+		let imports = |ws: &mut WorkspaceState, auth, source: Value, status| {
+			let mut step = call("file_import", "{}", "imported", status);
+			let source = source.as_object().unwrap().clone();
+			step.activity.payload.extend(source);
+			does(ws, auth, step, NOW);
+		};
+		let prints = |ws: &mut WorkspaceState, auth, text: &str, kind| {
+			let mut step = call("shell", "cat *", text, "done");
+			step.activity.kind = kind;
+			does(ws, auth, step, NOW);
+		};
+		let tool = RunActivityKind::ToolCall;
+		let report = json!({"artifact_id": version.artifact_id, "version": version.version});
+		prints(&mut ws, reader, "before", tool);
+		imports(&mut ws, reader, json!({"file_id": file}), "done");
+		imports(&mut ws, other, json!({"file_id": file}), "failed");
+		imports(&mut ws, other, report, "done");
+		prints(&mut ws, reader, "the book", tool);
+		prints(&mut ws, reader, "a word", RunActivityKind::CoordinationCall);
+		prints(&mut ws, other, "the report", tool);
+
+		ws.delete_file(requester, file, NOW).unwrap();
+		prints(&mut ws, reader, "the copy", tool);
+		prints(&mut ws, other, "the report again", tool);
+		let kept = outputs(&ws, reader);
+		assert_eq!(
+			kept.iter()
+				.filter(|text| *text != "imported")
+				.collect::<Vec<_>>(),
+			["before", "a word", "the report", "the report again"]
+		);
+		ws.withdraw_artifact(reader.task_id, requester, version, NOW)
+			.unwrap();
+		let kept = outputs(&ws, reader);
+		assert!(!kept.iter().any(|text| text.contains("report")), "{kept:?}");
 	})
 	.await;
 }

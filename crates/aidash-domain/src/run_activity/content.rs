@@ -81,6 +81,8 @@ pub struct RunActivityContent {
 	pub run_id: RunId,
 	pub tool_call_id: Option<String>,
 	pub is_update: bool,
+	/// What the call gave back is not kept, whenever that becomes known.
+	pub is_confidential: bool,
 	/// It goes as soon as one of them is withdrawn or deleted.
 	pub sources: BTreeSet<SharedSource>,
 	pub input_text: Option<String>,
@@ -98,7 +100,7 @@ impl RunActivityContent {
 			|| new
 				.input
 				.as_deref()
-				.is_some_and(|input| names_credentials(input, step.harness_kind));
+				.is_some_and(|input| text_names_credentials(input, step.harness_kind));
 		let excerpt = |text| Excerpt::new(text, step.harness_kind);
 		let result = |text: Option<String>| {
 			let text = text.filter(|text| !text.trim().is_empty());
@@ -118,6 +120,7 @@ impl RunActivityContent {
 				.tool_call_id
 				.map(|id| redact_text(&id, step.harness_kind)),
 			is_update: new.is_update,
+			is_confidential,
 			sources: new.sources,
 			input_text: input.text,
 			diff_text: diff.text,
@@ -142,8 +145,10 @@ impl RunActivityContent {
 	}
 
 	/// Take in news of the same call. Each text that it brings replaces the former one, because a
-	/// harness repeats what still holds.
+	/// harness repeats what still holds. It can also bring the first word of credentials, which
+	/// counts for what the call gave back before.
 	pub fn absorb(&mut self, mut later: Self) {
+		self.is_confidential |= later.is_confidential;
 		let take = |text: &mut Option<String>, is_truncated: &mut bool, new, new_truncated| {
 			if let Some(new) = new {
 				*text = Some(new);
@@ -169,6 +174,17 @@ impl RunActivityContent {
 			later.output_truncated,
 		);
 		self.sources.append(&mut later.sources);
+		if self.is_confidential {
+			for (text, is_truncated) in [
+				(&mut self.diff_text, &mut self.diff_truncated),
+				(&mut self.output_text, &mut self.output_truncated),
+			] {
+				if let Some(text) = text {
+					*text = REDACTED.into();
+					*is_truncated = false;
+				}
+			}
+		}
 	}
 }
 

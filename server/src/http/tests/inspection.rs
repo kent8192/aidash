@@ -126,12 +126,16 @@ impl Scene {
 	/// How many steps have their texts in storage.
 	async fn kept(&self, outside: &mut OutsideTx) -> usize {
 		let ws = self.id();
-		self.store
+		let rows = self
+			.store
 			.workspace_tx(outside, ws, async |tx| {
-				Ok(RunActivityContents::rows(tx, ws.get()).await?.len())
+				RunActivityContents::rows(tx, ws.get()).await
 			})
 			.await
-			.unwrap()
+			.unwrap();
+		rows.iter()
+			.filter(|row| row.input_text.is_some() || row.output_text.is_some())
+			.count()
 	}
 
 	/// The status that the Run gets with its own credential.
@@ -269,22 +273,6 @@ async fn nothing_can_be_read_of_a_step_once_its_source_is_taken_back() {
 	let people = People::start().await;
 	test_root(async |outside| {
 		let scene = Scene::start(outside, &mut store, &people, 1).await;
-		let upload_id = upload(&scene.owner, outside, &scene.ws, "Chapter one.").await;
-		let new = json!({"upload_id": upload_id, "path": "book/one.txt"});
-		let files = format!("{}/files", scene.ws);
-		let file = scene.owner.post(outside, &files, new).await;
-		let file_id = file["id"].as_str().unwrap();
-		let source = SharedSource::File(file_id.parse().unwrap());
-		scene.does(outside, from_source(source)).await;
-		let (path, detail) = scene.latest(outside).await;
-		assert_eq!(detail["output_text"], "What it says.");
-		scene
-			.owner
-			.delete(outside, &format!("{files}/{file_id}"))
-			.await;
-		gone(&scene.owner.get(outside, &path).await, "withdrawn");
-		assert_eq!(scene.kept(outside).await, 0);
-
 		let metadata = json!({
 			"invocation_id": Uuid::new_v4(), "name": "notes.md", "media_type": "text/markdown",
 		});
@@ -305,13 +293,52 @@ async fn nothing_can_be_read_of_a_step_once_its_source_is_taken_back() {
 			})
 			.await;
 		gone(&scene.owner.get(outside, &path).await, "withdrawn");
-		assert_eq!(scene.kept(outside).await, 0);
-
 		// Whatever is read of it later is not kept in the first place.
 		scene
 			.does(outside, from_source(SharedSource::Artifact(version)))
 			.await;
-		assert_ne!(scene.latest(outside).await.1["state"], "available");
+		gone(&scene.latest(outside).await.1, "withdrawn");
+		assert_eq!(scene.kept(outside).await, 0);
+
+		let upload_id = upload(&scene.owner, outside, &scene.ws, "Chapter one.").await;
+		let new = json!({"upload_id": upload_id, "path": "book/one.txt"});
+		let files = format!("{}/files", scene.ws);
+		let file = scene.owner.post(outside, &files, new).await;
+		let file_id = file["id"].as_str().unwrap();
+		// A copy without its directory in the name can be of either kind.
+		let source = SharedSource::File(file_id.parse().unwrap());
+		let mut step = from_source(source);
+		let artifact_id = file_id.parse::<Uuid>().unwrap().into();
+		step.content
+			.sources
+			.insert(SharedSource::Artifact(ArtifactVersionRef {
+				artifact_id,
+				version: 1,
+			}));
+		scene.does(outside, step).await;
+		let (named, detail) = scene.latest(outside).await;
+		assert_eq!(detail["output_text"], "What it says.");
+		// The next command does not name the copy that it prints.
+		let mut import = call("file_import", "{}", "{}", "done");
+		import
+			.activity
+			.payload
+			.insert("file_id".into(), json!(file_id));
+		import.content.sources.insert(source);
+		scene.does(outside, import).await;
+		scene
+			.does(outside, call("shell", "cat *", "Chapter one.", "done"))
+			.await;
+		let (printed, detail) = scene.latest(outside).await;
+		assert_eq!(detail["output_text"], "Chapter one.");
+		scene
+			.owner
+			.delete(outside, &format!("{files}/{file_id}"))
+			.await;
+		for path in [named, printed] {
+			gone(&scene.owner.get(outside, &path).await, "withdrawn");
+		}
+		assert_eq!(scene.kept(outside).await, 0);
 	})
 	.await;
 }

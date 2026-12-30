@@ -161,7 +161,7 @@ impl WorkspaceState {
 			return Err(missing("Artifact"));
 		}
 		state.withdrawn.insert(version);
-		state.forget_texts_of(SharedSource::Artifact(version));
+		state.forget_texts_of(SharedSource::Artifact(version))?;
 		for candidate in &mut state.candidates {
 			if candidate.artifact_versions.contains(&version)
 				&& matches!(

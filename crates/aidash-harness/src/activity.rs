@@ -9,7 +9,8 @@ use aidash_domain::{
 	message::Author,
 	notice::Notice,
 	run_activity::{
-		ActivityUsage, FileDiff, NewActivity, NewContent, RunActivityKind, SharedSource, first_line,
+		ActivityUsage, FileDiff, NewActivity, NewContent, RunActivityKind, SharedSource,
+		first_line, names_credentials,
 	},
 	run_alert::{CallNews, CallOutcome},
 	tool::BuiltinTool,
@@ -75,7 +76,9 @@ pub(crate) fn tool_call(
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let status = status(call.result);
-	let (mut summary, content) = seen(&call);
+	let (mut summary, mut content) = seen(&call);
+	let harness = state.harness_kind(state.task(auth.task_id)?.run(auth.run_id)?)?;
+	content.is_confidential = names_credentials(call.arguments, harness);
 	peers(state, auth, &call, &mut summary)?;
 	let news = CallNews::Answered(CallOutcome::new(
 		call.name,

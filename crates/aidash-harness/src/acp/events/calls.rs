@@ -95,12 +95,14 @@ impl OpenCall {
 			self.outcome_sha256 = Some(digest(&json!([told["rawOutput"], told["content"]])));
 		}
 		self.exit_code = exit_code(told).or(self.exit_code);
-		let asked = json!([input, told["locations"]]).to_string();
-		self.is_confidential |= names_credentials(&asked, harness);
+		self.is_confidential |= [input, &told["locations"]]
+			.into_iter()
+			.any(|asked| names_credentials(asked, harness));
 		if self.is_ours {
 			// Its row is the one that Aidash wrote.
 			return;
 		}
+		let asked = json!([input, told["locations"]]).to_string();
 		let answered = json!([told["rawOutput"], told["content"]]).to_string();
 		for copy in copies(&asked).chain(copies(&answered)) {
 			if self.sources.len() > MOST_SOURCES {
