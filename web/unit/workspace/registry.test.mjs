@@ -17,19 +17,16 @@ import {
 } from "../../src/registry/model.ts";
 import { matcher } from "../../src/search.ts";
 import { freeName, providers, repairOf } from "../../src/setup/model.ts";
-import { newestTask, startOf } from "../../src/tasks/start-model.ts";
+import { startOf } from "../../src/tasks/start-model.ts";
 import {
   agent,
   connection,
-  minutes,
   model,
   modelConnection,
   plugin,
   profile,
-  run,
   script,
   skill,
-  task,
   uuid,
 } from "../../tests/workspace-data.ts";
 
@@ -159,37 +156,21 @@ const start = (given) =>
   startOf({
     agents: [reader, critic],
     picked: [],
-    newest: undefined,
     supply: full,
     ...given,
   });
 
-test("a Task starts with the Agents of the last one, without asking", () => {
-  const earlier = { runs: [run({ agent_id: critic.id })] };
-  assert.deepEqual(start({ newest: earlier }), {
+test("a Task starts with every Agent unless somebody picks some", () => {
+  assert.deepEqual(start({}), {
     kind: "start",
-    agents: [critic],
+    agents: [reader, critic],
     named: false,
   });
-  assert.deepEqual(start({}).agents, [reader, critic]);
-  // The judge of the last Task was no participant of it.
-  const judged = {
-    runs: [run({ agent_id: critic.id, role_kind: "goal_judge" })],
-  };
-  assert.deepEqual(start({ newest: judged }).agents, [reader, critic]);
-  // Those that are gone leave the choice to everybody who is there.
-  const gone = { runs: [run({ agent_id: uuid(77) })] };
-  assert.deepEqual(start({ newest: gone }).agents, [reader, critic]);
   assert.deepEqual(start({ picked: [reader.id] }), {
     kind: "start",
     agents: [reader],
     named: true,
   });
-  const [first, second] = [-9, -5].map((offset) =>
-    task({ id: uuid(30 - offset), created_at: minutes(offset) }),
-  );
-  assert.equal(newestTask([second, first]), second);
-  assert.equal(newestTask([]), undefined);
 });
 
 test("an Agent that cannot start does not hold a Task up", () => {
@@ -206,8 +187,6 @@ test("an Agent that cannot start does not hold a Task up", () => {
     agents: [reader],
     named: true,
   });
-  const earlier = { runs: [run({ agent_id: critic.id })] };
-  assert.deepEqual(start({ supply: broken, newest: earlier }).agents, [reader]);
   // Who picks it by hand is told what is in its way instead.
   assert.deepEqual(start({ supply: broken, picked: [critic.id] }), {
     kind: "set_up",

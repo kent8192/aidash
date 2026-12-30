@@ -118,7 +118,7 @@ export function NewTaskForm({ cancel }: { cancel?: () => void }) {
   const { tenant, administers } = useTenant();
   const { workspace } = useWorkspace();
   const { draft, setDraft, clear } = useTaskDraft();
-  const { agents, newest, supply, read } = useWorkforce();
+  const { agents, supply, read } = useWorkforce();
   const form = useRef<HTMLFormElement>(null);
   const [detailed, setDetailed] = useState(false);
   const [missing, setMissing] = useState<{ repair: Repair | null }>();
@@ -149,7 +149,7 @@ export function NewTaskForm({ cancel }: { cancel?: () => void }) {
   const start = useMutation({
     mutationFn: async (values: FormData): Promise<Started> => {
       const plan = (workforce: Workforce) =>
-        startOf({ ...workforce, picked: draft.agents, newest });
+        startOf({ ...workforce, picked: draft.agents });
       let workforce = known;
       let next = workforce && plan(workforce);
       if (!workforce || next?.kind !== "start") {
@@ -188,7 +188,7 @@ export function NewTaskForm({ cancel }: { cancel?: () => void }) {
     setMissing(undefined);
     if (form.current) start.mutate(new FormData(form.current));
   };
-  const usual = known && startOf({ ...known, picked: draft.agents, newest });
+  const usual = known && startOf({ ...known, picked: draft.agents });
   return (
     <div className={formClass}>
       <form

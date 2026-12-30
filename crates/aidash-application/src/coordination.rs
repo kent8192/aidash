@@ -165,7 +165,7 @@ impl WorkspaceState {
 			.filter(|s| s.task.id == id && s.task.workspace_id == self.workspace.id)
 			.ok_or_else(|| missing("Task"))
 	}
-	/// Without `agents`, those of the last Task work on it ([`default_agents`]).
+	/// Without `agents`, all that are offered work on it ([`default_agents`]).
 	///
 	/// [`default_agents`]: Self::default_agents
 	pub fn start_task(

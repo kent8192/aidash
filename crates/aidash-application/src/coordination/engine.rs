@@ -167,41 +167,16 @@ impl WorkspaceState {
 		Ok(())
 	}
 
-	/// The Agents for a Task that names none: those of the last Task here, in their newest
-	/// versions, as far as they are still offered. Only a Workspace without any Task takes all
-	/// that are.
+	/// The Agents for a Task that names none: all that are offered, in their newest versions.
 	pub fn default_agents(&self) -> Result<Vec<AgentRef>> {
-		let offered = self.offered_agents();
-		let newest = |id: &str| {
-			offered
-				.iter()
-				.map(|agent| &agent.definition.agent)
-				.find(|pin| pin.agent_id == id)
-		};
-		let last = self
-			.tasks
-			.values()
-			.max_by_key(|state| (state.task.created_at, state.task.id));
-		let agents: Vec<AgentRef> = match last {
-			Some(last) => last
-				.agents
-				.iter()
-				.filter_map(|pin| newest(&pin.agent_id))
-				.cloned()
-				.collect(),
-			None => offered
-				.iter()
-				.map(|agent| agent.definition.agent.clone())
-				.collect(),
-		};
+		let agents: Vec<AgentRef> = self
+			.offered_agents()
+			.into_iter()
+			.map(|agent| agent.definition.agent.clone())
+			.collect();
 		if agents.is_empty() {
 			return Err(Error::Conflict(
-				if last.is_some() {
-					"The Agents of the last Task are no longer offered here. Name the Agents for this one."
-				} else {
-					"The Tenant has no Agent for this Workspace yet."
-				}
-				.into(),
+				"The Tenant has no Agent for this Workspace yet.".into(),
 			));
 		}
 		Ok(agents)

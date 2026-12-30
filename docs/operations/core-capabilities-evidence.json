@@ -425,7 +425,7 @@
   },
   "browser_tests": [
     {
-      "name": "the Agents of the last Task take part again unless one cannot",
+      "name": "every Agent takes part unless it cannot start or others are picked",
       "source": "web/tests/ui/tasks.spec.ts",
       "acceptance": ["AT01", "AT03"]
     },
