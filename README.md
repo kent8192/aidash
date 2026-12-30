@@ -14,8 +14,8 @@ checks the whole Goal against the submitted answer and exact file versions.
    Tasks and Artifacts. Both the Owner and the invitee must acknowledge
    that history before the invitation takes effect.
 2. Use a model available in that Workspace. Only the Owner manages
-   Connections, credentials, membership, and spending limits. A ChatGPT
-   Plan Connection works only in its owner's Personal Workspace.
+   Connections, credentials, and membership. A ChatGPT Plan Connection
+   works only in its owner's Personal Workspace.
 3. Describe the outcome and supply any input files. Work starts immediately.
    Only the Requester can agree to a substantive Goal revision.
 4. Follow the Board. It shows selected Messages with the current Work
@@ -35,7 +35,7 @@ its checkpoint. Publishing a later draft leaves a submitted version intact.
 A person can answer a question or revise the Goal. Accepting part of the
 result cannot complete the Task.
 
-## Share data and control spending
+## Share data and track spending
 
 - [Workspace Memory](docs/features/workspaces.md#memory-and-dreaming)
   treats every note as a suggestion. Agents call `memory_lookup` explicitly.
@@ -55,9 +55,10 @@ result cannot complete the Task.
 - A [Duty](docs/features/duties.md) records each event once. It can resume
   an explicit wait or start an ordinary Task after a model-free filter.
   If the Requester leaves, the Duty stops until someone takes it over.
-- The [Workspace Budget](docs/features/budgets.md) covers all Runs,
-  replacements, judgment, and Dreaming. A Task can impose a lower limit.
-  Each dispatch reserves funds before sending and settles actual usage once.
+- [Spending](docs/features/budgets.md) covers each model call across Runs,
+  replacements, judgment, and Dreaming. Aidash settles the reported cost and
+  tokens once against the original attempt. It sets no spending cap. Set any
+  limit in your provider account.
 
 ## Run locally
 

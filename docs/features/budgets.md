@@ -35,14 +35,19 @@ It counts in the UTC month in which that attempt began.
 
 Each attempt has a `payment` value that says how the call is paid for.
 
-| `payment`     | Meaning                                                                          | How it counts                                                                                                          |
-| ------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `metered`     | The provider charges the key of a Connection for the call.                       | A reported cost adds to `spent_nanocredits`. A finished call without a reported cost adds one to `unknown_cost_calls`. |
-| `included`    | A subscription covers the call, or the model endpoint needs no key.              | The call adds one to `included_calls`. Aidash shows **Included in plan**.                                              |
-| `per_request` | The row is a turn of an External Agent whose model requests have their own rows. | The turn adds no cost, so nothing counts twice.                                                                        |
+| `payment`     | Meaning                                                                          | How it counts                                                                                                                              |
+| ------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `metered`     | The provider charges the key of a Connection for the call.                       | A reported cost adds to `spent_nanocredits`. A call adds one to `unknown_cost_calls` if its receipt reports no cost or its reply was lost. |
+| `included`    | A subscription covers the call, or the model endpoint needs no key.              | The call adds one to `included_calls`. Aidash shows **Included in plan**.                                                                  |
+| `per_request` | The row is a turn of an External Agent whose model requests have their own rows. | The turn adds no cost, so nothing counts twice.                                                                                            |
 
-Aidash shows **Unknown** for a call without a price. When
-`unknown_cost_calls` is above zero, the real cost can be higher than
+Aidash shows **Unknown** for a metered call in either of these cases:
+
+- The receipt arrived but reported no cost.
+- The reply was lost, so the attempt's `state` is `unknown`. The provider may
+  still have charged for the call.
+
+When `unknown_cost_calls` is above zero, the real cost can be higher than
 `spent_nanocredits`. Compare the total with the provider's invoice.
 
 ## Read the totals
