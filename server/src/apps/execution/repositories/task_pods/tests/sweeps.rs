@@ -321,7 +321,10 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 	let busy = Uuid::new_v4();
 	let free = Uuid::new_v4();
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	for id in [busy, free] {
+	// One transaction locks Pods in the order of their IDs (ADR 0256).
+	let mut ids = [busy, free];
+	ids.sort();
+	for id in ids {
 		let row = lifecycle::pod_template(
 			id,
 			"acme",

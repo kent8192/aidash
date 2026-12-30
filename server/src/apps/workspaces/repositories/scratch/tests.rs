@@ -11,6 +11,12 @@ use rstest::rstest;
 
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 
+/// The time as Postgres keeps it. It rounds the nanoseconds that a Linux clock
+/// adds, so a value read back could be a microsecond later.
+fn clock() -> chrono::DateTime<Utc> {
+	chrono::SubsecRound::trunc_subsecs(Utc::now(), 6)
+}
+
 #[rstest]
 #[tokio::test]
 async fn space_and_settings_are_tenant_scoped_and_transactional(
@@ -19,7 +25,7 @@ async fn space_and_settings_are_tenant_scoped_and_transactional(
 	let database = database.await;
 	let tenant_a = database.tenant("scratch-a").await;
 	let tenant_b = database.tenant("scratch-b").await;
-	let now = Utc::now();
+	let now = clock();
 	let mut space = ScratchSpace {
 		is_default: false,
 		id: Uuid::new_v4(),
@@ -573,7 +579,7 @@ async fn thread_run_loses_scratch_authority_when_starter_is_removed(
 	let scope = database.tenant(tenant).await;
 	let node = NodeName::derived(tenant);
 	let thread = Uuid::new_v4();
-	let now = Utc::now();
+	let now = clock();
 	let mut space = ScratchSpace {
 		is_default: false,
 		id: Uuid::new_v4(),
@@ -744,7 +750,7 @@ async fn thread_run_loses_scratch_authority_when_starter_is_removed(
 async fn listing_filters_by_membership_and_loads_members(#[future] database: DatabaseFixture) {
 	let database = database.await;
 	let tenant = database.tenant("scratch-list").await;
-	let now = Utc::now();
+	let now = clock();
 	let mut space = ScratchSpace {
 		is_default: false,
 		id: Uuid::new_v4(),
@@ -1381,7 +1387,7 @@ async fn a_second_first_use_skips_the_heartbeat_instead_of_waiting(
 ) {
 	let database = database.await;
 	let tenant = database.tenant("scratch-a").await;
-	let now = Utc::now();
+	let now = clock();
 	let space = ScratchSpace {
 		is_default: false,
 		id: Uuid::new_v4(),
@@ -1446,7 +1452,7 @@ async fn heartbeat_gateway_and_rollback_preserve_wipe_order(#[future] database: 
 	};
 	let database = database.await;
 	let tenant = database.tenant("scratch-a").await;
-	let now = Utc::now();
+	let now = clock();
 	let mut space = ScratchSpace {
 		is_default: false,
 		id: Uuid::new_v4(),
@@ -1545,7 +1551,7 @@ async fn late_space_reads_refuse_a_writer_and_retry_in_participant_order(
 ) {
 	let database = database.await;
 	let tenant_a = database.tenant("scratch-a").await;
-	let now = Utc::now();
+	let now = clock();
 	let space = ScratchSpace {
 		is_default: false,
 		id: Uuid::from_u128(1),

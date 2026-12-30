@@ -338,6 +338,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		)
 		.await;
 		assert!(copied.commands.contains(&stop), "{:?}", copied.commands);
+		// No Pod may take the Layer while the old one still holds its claim.
 		let place_while_draining = lifecycle::apply(
 			&mut tx,
 			resumed.layer_id,
@@ -346,10 +347,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			},
 			deadline_at,
 		)
-		.await
-		.unwrap()
-		.unwrap();
-		assert!(place_while_draining.step.ignored.is_some());
+		.await;
+		assert!(matches!(place_while_draining, Err(Error::Conflict(_))));
 
 		// Confirmed termination completes the stop and allows generation 3 replacement.
 		let stopped = pod_report(
