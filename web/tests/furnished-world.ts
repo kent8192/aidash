@@ -1,6 +1,7 @@
 /** At least one of everything that a screen can show. */
 import type * as Api from "../src/api/types.ts";
 import { busyTask } from "./busy-task.ts";
+import { measure } from "./watched-task.ts";
 import * as data from "./workspace-data.ts";
 import { newShelf, newWorld, type World } from "./workspace-server.ts";
 
@@ -86,6 +87,7 @@ function configured(world: World): Api.ConfiguratorSessionDetail {
 export function furnishedWorld(): World {
   const world = newWorld();
   const shelf = busyTask(world);
+  measure(shelf);
   const registry = world.registries[sharedTenant];
   Object.assign(world.workspaces.find(({ id }) => id === sharedId) ?? {}, {
     dreaming_enabled: true,

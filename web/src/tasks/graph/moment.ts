@@ -2,8 +2,10 @@ import type {
   CandidateStatus,
   GoalRevision,
   RunPhase,
+  RunWaitDetail,
   RunWaitReason,
 } from "../../api/types.ts";
+import { finerWait } from "../model.ts";
 import type {
   CandidateNode,
   ClaimNode,
@@ -13,17 +15,21 @@ import type {
   RunNode,
   Story,
 } from "./story.ts";
-import { isAction, last, type Turn } from "./turns.ts";
+import { isAction, last, type Step, type Turn } from "./turns.ts";
 
-/** What a Run does at some moment after it joined. */
+/** What a Run does at some moment after it joined, and since when. */
 export type RunMoment =
-  /** Its model works. */
-  | { state: "thinking"; turn: Turn }
+  /** Its model works; in a turn of an Agent, or for one reply. */
+  | { state: "thinking"; kind: Turn["kind"]; since: number }
   /** A tool works for it, in the middle of a turn or after a call. */
-  | { state: "acting"; tool: string }
-  | { state: "waiting"; reason: RunWaitReason }
+  | { state: "acting"; step: Step; since: number }
+  | {
+      state: "waiting";
+      reason: RunWaitReason | RunWaitDetail;
+      since: number;
+    }
   /** It was warned that nothing new came from it. */
-  | { state: "stalled" }
+  | { state: "stalled"; since: number }
   | { state: "between" }
   | { state: "ended"; phase: RunPhase };
 
@@ -33,20 +39,42 @@ const covers = (
 ): boolean => span.from <= at && (span.until === null || at < span.until);
 
 export function runAt(node: RunNode, at: number): RunMoment {
-  const { run, ended, turns, steps, waits } = node;
+  const { run, ended, turns, steps, waits, now } = node;
   if (ended !== null && at >= ended)
     return { state: "ended", phase: run.phase };
   const tool = last(steps, (step) => isAction(step) && covers(step, at));
+  const acting = tool && {
+    state: "acting" as const,
+    step: tool,
+    since: tool.from,
+  };
+  // The server only says what holds the Run up now, not what once did.
+  const detail = now !== null && at >= now ? run.wait_detail : null;
   const turn = turnAt(node, at);
   if (turn)
     // A turn goes on while its tools work, so the tool says more.
-    return tool
-      ? { state: "acting", tool: tool.label }
-      : { state: "thinking", turn };
+    return (
+      acting ?? {
+        state: "thinking",
+        kind: detail === "model_reply" ? "call" : turn.kind,
+        since: turn.from,
+      }
+    );
   // Between turns, a call that needs a person's consent only waits for it.
   const wait = waits.find((entry) => covers(entry, at));
-  if (wait) return { state: "waiting", reason: wait.reason };
-  if (tool) return { state: "acting", tool: tool.label };
+  if (wait)
+    return {
+      state: "waiting",
+      reason: finerWait(wait.reason, detail),
+      since: wait.from,
+    };
+  if (acting) return acting;
+  if (detail) {
+    const since = Math.max(node.born, Date.parse(run.last_progress_at));
+    return detail === "model_reply"
+      ? { state: "thinking", kind: "call", since }
+      : { state: "waiting", reason: detail, since };
+  }
   const warned = run.stall_warned_at && Date.parse(run.stall_warned_at);
   // Until its model was asked again.
   if (
@@ -54,7 +82,7 @@ export function runAt(node: RunNode, at: number): RunMoment {
     at >= warned &&
     !turns.some(({ from }) => from > warned && from <= at)
   )
-    return { state: "stalled" };
+    return { state: "stalled", since: warned };
   return { state: "between" };
 }
 /** Whether its model or a tool works for it right now. */

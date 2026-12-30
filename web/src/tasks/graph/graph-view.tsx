@@ -7,7 +7,6 @@ import {
   useReducer,
   useRef,
   useState,
-  type Dispatch,
   type Ref,
   type SetStateAction,
 } from "react";
@@ -58,7 +57,7 @@ type GraphProps = {
   /** Where the details of a picked node go; `null` without room for them. */
   pane: HTMLElement | null;
   picked: Picked | null;
-  setPicked: Dispatch<SetStateAction<Picked | null>>;
+  setPicked: (picked: SetStateAction<Picked | null>) => void;
 };
 
 /** The Task as a picture that moves: live while it goes on, or replayed. */
@@ -117,7 +116,13 @@ function Graph({
   const [shown, setShown] = useState<ReadonlySet<Layer>>(() => new Set(layers));
   const [ghosts, setGhosts] = useState(false);
   /** Whether details without a place of their own open above the screen. */
-  const [raised, setRaised] = useState(false);
+  const [raised, setRaised] = useState(picked !== null);
+  const [known, setKnown] = useState(picked);
+  if (picked !== known) {
+    setKnown(picked);
+    // The address can lead to a Run as well, even to one that joins later.
+    if (picked && "id" in picked) setRaised(true);
+  }
   const [pointed, setPointed] = useState<(Point & { on: Picked }) | null>(null);
 
   const view = useRef<View>(null);

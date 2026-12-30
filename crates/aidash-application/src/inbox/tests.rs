@@ -47,10 +47,10 @@ impl Work {
 
 	/// The one thing that waits for the Requester and for the administrator, and for nobody else.
 	fn waits(&self) -> InboxItem {
-		let shown = self.state.attention(self.requester).unwrap();
+		let shown = self.state.attention(self.requester, NOW).unwrap();
 		let owner = self.state.tenant.owner_identity_id;
-		assert_eq!(self.state.attention(owner).unwrap(), shown);
-		assert!(self.state.attention(self.peer).unwrap().is_empty());
+		assert_eq!(self.state.attention(owner, NOW).unwrap(), shown);
+		assert!(self.state.attention(self.peer, NOW).unwrap().is_empty());
 		assert_eq!(shown.len(), 1, "{shown:?}");
 		let item = shown.into_iter().next().unwrap();
 		assert_eq!(item.task_id, Some(self.run.task_id));
@@ -60,7 +60,7 @@ impl Work {
 	}
 
 	fn is_settled(&self) -> bool {
-		let shown = self.state.attention(self.requester).unwrap();
+		let shown = self.state.attention(self.requester, NOW).unwrap();
 		shown.is_empty()
 	}
 }
@@ -231,7 +231,7 @@ fn a_duty_needs_attention_until_somebody_answers_for_it() {
 		.unwrap();
 	let seen = |state: &WorkspaceState, person| -> Vec<(InboxItemKind, String)> {
 		state
-			.attention(person)
+			.attention(person, NOW)
 			.unwrap()
 			.into_iter()
 			.map(|item| {

@@ -242,7 +242,8 @@
       { "const": "judge_question" },
       { "const": "limit_reached" },
       { "const": "duty_attention" },
-      { "const": "connection_reconnect" }
+      { "const": "connection_reconnect" },
+      { "const": "run_alert" }
     ]
   },
   "InboxItem": {
@@ -255,6 +256,13 @@
       "workspace_label": { "anyOf": [{ "type": "string" }, { "const": null }] },
       "task_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
       "task_title": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "run_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "alert_kind": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/RunAlertKind" },
+          { "const": null }
+        ]
+      },
       "summary": { "type": "string" },
       "created_at": { "type": "string" }
     },
@@ -266,6 +274,8 @@
       "workspace_label",
       "task_id",
       "task_title",
+      "run_id",
+      "alert_kind",
       "summary",
       "created_at"
     ]
@@ -1073,6 +1083,14 @@
       { "const": "consent" }
     ]
   },
+  "RunWaitDetail": {
+    "anyOf": [
+      { "const": "model_reply" },
+      { "const": "retry_backoff" },
+      { "const": "model_unbound" },
+      { "const": "worker_slot" }
+    ]
+  },
   "TaskRun": {
     "type": "object",
     "properties": {
@@ -1094,6 +1112,12 @@
       "wait_reason": {
         "anyOf": [
           { "$ref": "#/components/schemas/RunWaitReason" },
+          { "const": null }
+        ]
+      },
+      "wait_detail": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/RunWaitDetail" },
           { "const": null }
         ]
       },
@@ -1122,6 +1146,7 @@
       "engine_kind",
       "phase",
       "wait_reason",
+      "wait_detail",
       "execution_generation",
       "lease_holder_worker_id",
       "lease_expires_at",
@@ -1597,6 +1622,39 @@
       "payload"
     ]
   },
+  "RunActivityContentState": {
+    "anyOf": [
+      { "const": "available" },
+      { "const": "empty" },
+      { "const": "expired" },
+      { "const": "withdrawn" }
+    ]
+  },
+  "RunActivityDetail": {
+    "type": "object",
+    "properties": {
+      "activity_id": { "type": "string" },
+      "run_id": { "type": "string" },
+      "state": { "$ref": "#/components/schemas/RunActivityContentState" },
+      "input_text": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "diff_text": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "output_text": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "input_truncated": { "type": "boolean" },
+      "diff_truncated": { "type": "boolean" },
+      "output_truncated": { "type": "boolean" }
+    },
+    "required": [
+      "activity_id",
+      "run_id",
+      "state",
+      "input_text",
+      "diff_text",
+      "output_text",
+      "input_truncated",
+      "diff_truncated",
+      "output_truncated"
+    ]
+  },
   "TaskTimeline": {
     "type": "object",
     "properties": {
@@ -1644,6 +1702,235 @@
       "runs_updated_at": { "type": "string" }
     },
     "required": ["status", "current_goal_revision", "runs_updated_at"]
+  },
+  "RunAlertKind": {
+    "anyOf": [
+      { "const": "model_reply_overdue" },
+      { "const": "waiting_overdue" },
+      { "const": "run_stalled" },
+      { "const": "repeated_call" },
+      { "const": "consecutive_tool_failures" }
+    ]
+  },
+  "RunAlert": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "kind": { "$ref": "#/components/schemas/RunAlertKind" },
+      "task_id": { "type": "string" },
+      "task_title": { "type": "string" },
+      "run_id": { "type": "string" },
+      "role_kind": {
+        "anyOf": [
+          { "const": "participant" },
+          { "const": "goal_judge" },
+          { "const": "dreaming" }
+        ]
+      },
+      "agent_id": { "type": "string" },
+      "agent_version": { "type": "string" },
+      "engine_kind": { "$ref": "#/components/schemas/EngineKind" },
+      "started_at": { "type": "string" },
+      "detected_at": { "type": "string" },
+      "subject": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "streak_count": { "anyOf": [{ "type": "number" }, { "const": null }] },
+      "summary": { "type": "string" },
+      "acknowledged": { "type": "boolean" },
+      "may_act": { "type": "boolean" }
+    },
+    "required": [
+      "id",
+      "kind",
+      "task_id",
+      "task_title",
+      "run_id",
+      "role_kind",
+      "agent_id",
+      "agent_version",
+      "engine_kind",
+      "started_at",
+      "detected_at",
+      "subject",
+      "streak_count",
+      "summary",
+      "acknowledged",
+      "may_act"
+    ]
+  },
+  "AcknowledgeRunAlert": {
+    "type": "object",
+    "properties": { "kind": { "$ref": "#/components/schemas/RunAlertKind" } },
+    "required": ["kind"]
+  },
+  "RunAlertAck": {
+    "type": "object",
+    "properties": {
+      "run_id": { "type": "string" },
+      "kind": { "$ref": "#/components/schemas/RunAlertKind" },
+      "acknowledged_at": { "type": "string" }
+    },
+    "required": ["run_id", "kind", "acknowledged_at"]
+  },
+  "RunRedoResult": {
+    "type": "object",
+    "properties": {
+      "task": { "$ref": "#/components/schemas/TaskDetail" },
+      "stopped_run_id": { "type": "string" },
+      "new_run_id": { "type": "string" }
+    },
+    "required": ["task", "stopped_run_id", "new_run_id"]
+  },
+  "MonitoringRunLink": {
+    "type": "object",
+    "properties": {
+      "task_id": { "type": "string" },
+      "task_title": { "type": "string" },
+      "run_id": { "type": "string" },
+      "agent_id": { "type": "string" }
+    },
+    "required": ["task_id", "task_title", "run_id", "agent_id"]
+  },
+  "MonitoringStateBucket": {
+    "type": "object",
+    "properties": {
+      "bucket_start": { "type": "string" },
+      "bucket_end": { "type": "string" },
+      "ready": { "type": "number" },
+      "running": { "type": "number" },
+      "waiting": { "type": "number" },
+      "stalled": { "type": "number" },
+      "focus_run": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/MonitoringRunLink" },
+          { "const": null }
+        ]
+      }
+    },
+    "required": [
+      "bucket_start",
+      "bucket_end",
+      "ready",
+      "running",
+      "waiting",
+      "stalled",
+      "focus_run"
+    ]
+  },
+  "MonitoringLatencyBucket": {
+    "type": "object",
+    "properties": {
+      "bucket_start": { "type": "string" },
+      "bucket_end": { "type": "string" },
+      "sample_count": { "type": "number" },
+      "p50_ms": { "anyOf": [{ "type": "number" }, { "const": null }] },
+      "p95_ms": { "anyOf": [{ "type": "number" }, { "const": null }] },
+      "slowest_run": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/MonitoringRunLink" },
+          { "const": null }
+        ]
+      }
+    },
+    "required": [
+      "bucket_start",
+      "bucket_end",
+      "sample_count",
+      "p50_ms",
+      "p95_ms",
+      "slowest_run"
+    ]
+  },
+  "MonitoringToolFailure": {
+    "type": "object",
+    "properties": {
+      "tool_name": { "type": "string" },
+      "total_calls": { "type": "number" },
+      "failed_calls": { "type": "number" },
+      "failure_rate": { "type": "number" },
+      "latest_failed_run": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/MonitoringRunLink" },
+          { "const": null }
+        ]
+      }
+    },
+    "required": [
+      "tool_name",
+      "total_calls",
+      "failed_calls",
+      "failure_rate",
+      "latest_failed_run"
+    ]
+  },
+  "MonitoringUsageBucket": {
+    "type": "object",
+    "properties": {
+      "bucket_start": { "type": "string" },
+      "bucket_end": { "type": "string" },
+      "input_tokens": { "type": "number" },
+      "output_tokens": { "type": "number" },
+      "spent_nanocredits": { "type": "number" },
+      "unknown_cost_calls": { "type": "number" },
+      "included_calls": { "type": "number" },
+      "top_run": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/MonitoringRunLink" },
+          { "const": null }
+        ]
+      }
+    },
+    "required": [
+      "bucket_start",
+      "bucket_end",
+      "input_tokens",
+      "output_tokens",
+      "spent_nanocredits",
+      "unknown_cost_calls",
+      "included_calls",
+      "top_run"
+    ]
+  },
+  "WorkspaceMonitoring": {
+    "type": "object",
+    "properties": {
+      "generated_at": { "type": "string" },
+      "window_minutes": { "type": "number" },
+      "bucket_minutes": { "type": "number" },
+      "transitions_recorded_from": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "alerts": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/RunAlert" }
+      },
+      "state_series": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/MonitoringStateBucket" }
+      },
+      "reply_latency_series": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/MonitoringLatencyBucket" }
+      },
+      "tool_failures": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/MonitoringToolFailure" }
+      },
+      "usage_series": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/MonitoringUsageBucket" }
+      }
+    },
+    "required": [
+      "generated_at",
+      "window_minutes",
+      "bucket_minutes",
+      "transitions_recorded_from",
+      "alerts",
+      "state_series",
+      "reply_latency_series",
+      "tool_failures",
+      "usage_series"
+    ]
   },
   "ExactCall": {
     "type": "object",

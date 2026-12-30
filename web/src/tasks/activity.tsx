@@ -1,10 +1,11 @@
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import { ArrowRight } from "lucide-react";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useState, type SetStateAction } from "react";
 import { FilterTabs } from "../components/filter-tabs";
 import { Loading } from "../components/patterns";
 import { shellCopy } from "../shell/copy";
 import { localized, useCopy } from "../ui";
+import { useTask } from "./context";
 import type { Picked } from "./graph/canvas";
 import { RunsView } from "./runs";
 import { useAttention } from "./use-attention";
@@ -40,8 +41,7 @@ export function ActivityView({
   const copy = useCopy(text);
   const [wanted, setWanted] = useState<Shape>("graph");
   const shape = roomy ? wanted : "runs";
-  /** Stays picked while someone goes from one view to the other. */
-  const [picked, setPicked] = useState<Picked | null>(null);
+  const [picked, setPicked] = usePicked();
   return (
     <>
       <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-border px-4 py-2 empty:hidden md:px-6">
@@ -84,6 +84,37 @@ export function ActivityView({
       )}
     </>
   );
+}
+
+/**
+ * What is picked, which stays so while someone goes from one view to the
+ * other. The address names a picked Run, so that a link can open its history.
+ */
+function usePicked() {
+  const { task } = useTask();
+  const { run } = useSearch({ from: "/signed-in/w/$ws/tasks/$task" });
+  const navigate = useNavigate({ from: "/w/$ws/tasks/$task" });
+  const [picked, setPicked] = useState<Picked | null>(null);
+  const [followed, setFollowed] = useState<string | null>(null);
+  const isRun = (id: string) => task.runs.some((entry) => entry.id === id);
+  // A Run that started just now can be missing until the Task is read again.
+  const named = run !== undefined && isRun(run) ? run : null;
+  if (named !== followed) {
+    setFollowed(named);
+    if (named !== null) setPicked({ id: named });
+  }
+  const pick = (next: SetStateAction<Picked | null>) => {
+    const wanted = typeof next === "function" ? next(picked) : next;
+    setPicked(wanted);
+    const shown =
+      wanted && "id" in wanted && isRun(wanted.id) ? wanted.id : undefined;
+    if (shown !== run)
+      void navigate({
+        search: { view: "activity", ...(shown && { run: shown }) },
+        replace: true,
+      });
+  };
+  return [picked, pick] as const;
 }
 
 /** The way back to what a person has to answer, which is not shown here. */

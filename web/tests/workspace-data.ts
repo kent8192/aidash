@@ -229,6 +229,7 @@ export const run = (given: Partial<TaskRun> = {}): TaskRun => ({
   engine_kind: "internal_model",
   phase: "running",
   wait_reason: null,
+  wait_detail: null,
   execution_generation: 1,
   lease_holder_worker_id: "worker-1",
   lease_expires_at: minutes(1),

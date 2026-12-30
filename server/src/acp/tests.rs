@@ -3,14 +3,16 @@
 use super::*;
 use crate::{
 	database::test_root,
-	models::RunActivities,
+	models::{RunActivities, RunActivityContents},
 	testing::{connect, in_tenant, tenant_of, workspace},
 };
 use aidash_application::registry::INFERENCE;
 use aidash_domain::{
 	AgentEngine, RunPhase,
 	budgets::{Charge, Payment},
+	identity::Principal,
 	ids::{IdentityId, TaskId},
+	memory::NoteContent,
 	message::{BoardEntryKind, NewMessage},
 	provider::usage::{ProviderCost, ReportedUsage, UsageOutcome},
 	task::{AgentRef, GoalText, NewTask, TaskLimits, specialist::NewSpecialist},
@@ -23,7 +25,10 @@ use aidash_runner_protocol::job::JobRequest;
 use regex::Regex;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use rstest::rstest;
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	sync::Mutex,
+};
 use tokio::{sync::watch, task::JoinHandle};
 
 const HOST: &str = "api.anthropic.com";
@@ -303,6 +308,19 @@ async fn activities(store: &Store, ws: WorkspaceId) -> Vec<RunActivities> {
 	rows
 }
 
+/// What went into the steps and came out of them.
+async fn texts(store: &Store, ws: WorkspaceId) -> Vec<RunActivityContents> {
+	test_root(async |outside| {
+		store
+			.workspace_tx(outside, ws, async |tx| {
+				RunActivityContents::rows(tx, ws.get()).await
+			})
+			.await
+			.unwrap()
+	})
+	.await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 	let (_db, mut store, ws, person) = workspace().await;
@@ -429,15 +447,23 @@ async fn what_the_harness_really_reports_becomes_activity_once_and_without_its_l
 		[
 			("acp_turn_started", "claude_code", None),
 			("plan_update", "plan", None),
-			// It named a file of the login, so neither its title nor its arguments are kept.
-			("tool_call", "tool_step", Some("pending")),
+			// It named a file of the login.
+			("tool_call", "/usage reads [REDACTED]", Some("pending")),
 			("tool_call", "Export", Some("pending")),
 			("tool_update", "Export", Some("rejected")),
 			("tool_update", "tool", Some("failed")),
 		]
 	);
-	assert_eq!(rows[2].payload, json!({}));
-	let all = json!(rows.iter().map(|row| &row.payload).collect::<Vec<_>>()).to_string();
+	assert_eq!(
+		rows[2].payload,
+		json!({"toolCallId": "usage", "kind": "read", "path": "[REDACTED]", "has_content": true})
+	);
+	let texts = texts(&store, ws).await;
+	let texts = texts
+		.iter()
+		.flat_map(|text| [&text.input_text, &text.diff_text, &text.output_text]);
+	let payloads: Vec<_> = rows.iter().map(|row| &row.payload).collect();
+	let all = json!([payloads, texts.collect::<Vec<_>>()]).to_string();
 	assert!(
 		!all.contains("/profile") && !all.contains("internal thought"),
 		"{all}"
@@ -453,6 +479,107 @@ async fn what_the_harness_really_reports_becomes_activity_once_and_without_its_l
 	assert_eq!(pod.observe(json!([])).await, "stop");
 	let answer = pod.tool(Uuid::new_v4(), "message_read", json!({})).await;
 	assert_eq!(answer["interrupt"], "stop");
+	pod.stop().await;
+	runner.end(&pod);
+	tokio::time::timeout(PATIENCE, worker)
+		.await
+		.expect("the Worker lets go of the Run")
+		.unwrap()
+		.unwrap();
+}
+
+/// A harness tells about a call when it starts and again when it is over. People open one step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_came_out_of_a_call_later_is_kept_with_the_call() {
+	let (_db, mut store, ws, person) = workspace().await;
+	let runner = FakeRunner::start().await;
+	store.runner = Some(runner.runner.clone());
+	let task = visited(&store, ws, person).await;
+	let worker = work(&store, ws);
+	let pod = runner.next(&store, &[]).await;
+
+	let tell = |sequence: u64, mut update: Value| {
+		update["toolCallId"] = json!("tests");
+		json!([{
+			"actor": "external_agent", "source": "live", "sequence": sequence,
+			"observed_at_unix_ms": Utc::now().timestamp_millis(), "session_id": "s1",
+			"method": "session/update", "payload": update,
+		}])
+	};
+	let call = json!({
+		"sessionUpdate": "tool_call", "title": "cargo test", "kind": "execute",
+		"status": "in_progress",
+		"rawInput": {"command": "GITHUB_TOKEN=hunter2 cargo test"},
+	});
+	pod.observe(tell(1, call)).await;
+	let output = json!({
+		"sessionUpdate": "tool_call_update", "status": "completed",
+		"rawOutput": {"stdout": "1 test failed", "exit_code": 101},
+	});
+	pod.observe(tell(2, output.clone())).await;
+	pod.observe(tell(2, output)).await;
+	// Aidash's own row tells what its tools were asked.
+	let note = json!({"body": "The index is out of date.", "board_kind": "finding"});
+	pod.tool(Uuid::new_v4(), "message_post", note).await;
+	// Of what it found in memory, only the number of notes.
+	let secret = NoteContent {
+		title: "Where the vault is".into(),
+		body: "Behind the painting.".into(),
+		tags: BTreeSet::new(),
+	};
+	state(&store, ws, move |state, now| {
+		state.create_note(Principal::Person(person), secret, None, now)
+	})
+	.await;
+	let query = json!({"query": "vault"});
+	let found = pod.tool(Uuid::new_v4(), "memory_lookup", query).await;
+	assert!(
+		found.to_string().contains("Behind the painting."),
+		"{found}"
+	);
+
+	let rows = activities(&store, ws).await;
+	let texts = texts(&store, ws).await;
+	let of = |row: &RunActivities| texts.iter().find(|text| text.activity_id == row.id);
+	let [_, call, update, own, lookup] = &rows[..] else {
+		panic!(
+			"{:?}",
+			rows.iter().map(|row| &row.label).collect::<Vec<_>>()
+		);
+	};
+	assert_eq!(
+		(
+			&*call.activity_kind,
+			&*update.activity_kind,
+			update.status.as_deref()
+		),
+		("tool_call", "tool_update", Some("failed"))
+	);
+	assert_eq!(update.payload["exit_code"], 101);
+	assert_eq!(call.payload["has_content"], true);
+	let text = of(call).expect("the texts of the call");
+	assert_eq!(
+		(text.input_text.as_deref(), text.output_text.as_deref()),
+		(
+			Some("GITHUB_TOKEN=[REDACTED] cargo test"),
+			Some("1 test failed")
+		)
+	);
+	assert!(of(update).is_none(), "the output is kept once");
+	let asked = of(own).unwrap().input_text.as_deref().unwrap();
+	assert!(asked.contains("The index is out of date."), "{asked}");
+	assert_eq!(lookup.payload["tool_name"], "memory_lookup");
+	assert_eq!(lookup.payload["note_count"], 1);
+	assert!(of(lookup).is_none_or(|text| text.output_text.is_none()));
+	let kept = format!("{rows:?}{texts:?}");
+	for told in ["Where the vault is", "Behind the painting."] {
+		assert!(!kept.contains(told), "{kept}");
+	}
+
+	state(&store, ws, move |state, now| {
+		state.stop_task(task, person, now)
+	})
+	.await;
 	pod.stop().await;
 	runner.end(&pod);
 	tokio::time::timeout(PATIENCE, worker)

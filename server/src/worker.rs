@@ -1,6 +1,6 @@
 //! Execution Slots and the durable housekeeping pass share only a Store. Neither
 //! receives an assignment from a queue. A fresh Pod can start either pass first.
-use crate::{Store, database};
+use crate::{Store, database, telemetry};
 use aidash_application::{
 	Error, OutsideTx, Result, coordination::Outcome, ports::WorkspaceRepository,
 };
@@ -216,7 +216,15 @@ async fn slot(
 #[async_trait]
 impl Maintenance for Store {
 	async fn due(&self, outside: &mut OutsideTx) -> Result<Vec<WorkspaceId>> {
-		self.actionable(outside).await
+		let mut due = if telemetry::should_sample_metrics() {
+			let (due, census) = self.survey(outside).await?;
+			telemetry::runs::record_census(&census);
+			due
+		} else {
+			self.actionable(outside).await?
+		};
+		due.extend(self.with_expired_texts(outside).await?);
+		Ok(due)
 	}
 
 	async fn maintain(&self, outside: &mut OutsideTx, ws: WorkspaceId) -> Result<()> {
@@ -244,6 +252,7 @@ impl Maintenance for Store {
 		for id in pending {
 			terminal::deliver(outside, self, self, self, ws, id).await?;
 		}
+		self.forget_expired_texts(outside, ws).await?;
 		crate::resources::advance(self, outside, ws).await
 	}
 }

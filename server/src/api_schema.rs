@@ -86,6 +86,10 @@ const SCOPED: &[(&str, &str)] = &[
 	("/tasks", "get post"),
 	("/tasks/{task_id}", "get"),
 	("/tasks/{task_id}/timeline", "get"),
+	("/tasks/{task_id}/activities/{activity_id}", "get"),
+	("/tasks/{task_id}/runs/{run_id}/stop", "post"),
+	("/tasks/{task_id}/runs/{run_id}/redo", "post"),
+	("/tasks/{task_id}/runs/{run_id}/alerts/acknowledge", "post"),
 	("/tasks/{task_id}/goal", "post"),
 	("/tasks/{task_id}/stop", "post"),
 	("/tasks/{task_id}/messages", "get post"),
@@ -116,6 +120,7 @@ const SCOPED: &[(&str, &str)] = &[
 	("/duties/{id}/advance-consents", "post"),
 	("/duties/{id}/webhook", "post"),
 	("/usage", "get"),
+	("/monitoring", "get"),
 ];
 
 fn operation(path: &str, method: &str) -> Value {
@@ -142,6 +147,9 @@ fn operation(path: &str, method: &str) -> Value {
 	if method == "get" && path.ends_with("/memory/search") {
 		parameters
 			.push(json!({"in":"query","name":"q","required":true,"schema":{"type":"string"}}));
+	}
+	if method == "get" && path.ends_with("/monitoring") {
+		parameters.push(json!({"in":"query","name":"window_minutes","schema":{"type":"integer","minimum":15,"maximum":10080}}));
 	}
 	let tus = path.contains("/uploads");
 	if tus && method != "options" {
@@ -309,6 +317,10 @@ fn response_schema(path: &str, method: &str) -> Value {
 		"/tasks/{task_id}" if get => "TaskDetail",
 		"/tasks/{task_id}" => "Task",
 		"/tasks/{task_id}/timeline" => "TaskTimeline",
+		"/tasks/{task_id}/activities/{activity_id}" => "RunActivityDetail",
+		"/tasks/{task_id}/runs/{run_id}/stop" => "TaskDetail",
+		"/tasks/{task_id}/runs/{run_id}/redo" => "RunRedoResult",
+		"/tasks/{task_id}/runs/{run_id}/alerts/acknowledge" => "RunAlertAck",
 		"/tasks/{task_id}/goal" => "GoalRevision",
 		"/tasks/{task_id}/messages" if get => {
 			return json!({"anyOf":[reference("Message[]"),reference("BoardEntry[]")]});
@@ -338,6 +350,7 @@ fn response_schema(path: &str, method: &str) -> Value {
 		"/duties/{id}/enable" => "EnabledDuty",
 		"/duties/{id}/advance-consents" => "AdvanceConsent",
 		"/usage" => "Usage",
+		"/monitoring" => "WorkspaceMonitoring",
 		"/configurator/status" => "ConfiguratorStatus",
 		"/configurator/sessions" if get => "ConfiguratorSession[]",
 		"/configurator/sessions" => "ConfiguratorSessionDetail",
@@ -378,6 +391,7 @@ fn input_schema(path: &str) -> Value {
 		"/tasks/{task_id}/artifacts" => "NewArtifact",
 		"/tasks" => "NewTask",
 		"/tasks/{task_id}/goal" => "NewGoal",
+		"/tasks/{task_id}/runs/{run_id}/alerts/acknowledge" => "AcknowledgeRunAlert",
 		"/tasks/{task_id}/messages" => "NewMessage",
 		"/tasks/{task_id}/claims" => "NewClaim",
 		"/tasks/{task_id}/claims/{claim_id}/renew" => "ClaimRenewal",

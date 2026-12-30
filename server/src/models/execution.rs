@@ -626,3 +626,62 @@ pub struct RunActivities {
 }
 write_row!(RunActivities, id: field_id);
 workspace_rows!(RunActivities, field_workspace_id);
+
+#[model(app_label = "execution", table_name = "run_activity_contents")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunActivityContents {
+	#[field(primary_key = true)]
+	pub activity_id: Uuid,
+	#[field]
+	pub workspace_id: Uuid,
+	#[field]
+	pub task_id: Uuid,
+	#[field]
+	pub run_id: Uuid,
+	#[field(field_type = "text", null = true)]
+	pub tool_call_id: Option<String>,
+	#[field]
+	pub sources: Vec<String>,
+	#[field(field_type = "text", null = true)]
+	pub input_text: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub diff_text: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub output_text: Option<String>,
+	#[field]
+	pub input_truncated: bool,
+	#[field]
+	pub diff_truncated: bool,
+	#[field]
+	pub output_truncated: bool,
+	/// The call reached for credentials, so nothing that it gives back later is kept either.
+	#[field]
+	pub confidential: bool,
+	#[field]
+	pub created_at: DateTime<Utc>,
+}
+write_row!(RunActivityContents, activity_id: field_activity_id);
+workspace_rows!(RunActivityContents, field_workspace_id);
+
+#[model(app_label = "execution", table_name = "run_phase_transitions")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunPhaseTransitions {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub workspace_id: Uuid,
+	#[field]
+	pub task_id: Uuid,
+	#[field]
+	pub run_id: Uuid,
+	#[field(field_type = "text")]
+	pub phase: String,
+	#[field(field_type = "text", null = true)]
+	pub wait_reason: Option<String>,
+	#[field]
+	pub stalled: bool,
+	#[field]
+	pub recorded_at: DateTime<Utc>,
+}
+write_row!(RunPhaseTransitions, id: field_id);
+workspace_rows!(RunPhaseTransitions, field_workspace_id);

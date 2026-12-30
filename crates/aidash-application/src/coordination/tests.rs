@@ -2,7 +2,7 @@ use super::*;
 use crate::{
 	OutsideTx,
 	ports::WorkspaceRepository,
-	test_support::{MemoryRepository, in_tenant, participants},
+	test_support::{MemoryRepository, connect, in_tenant, participants},
 };
 use aidash_domain::{
 	AgentEngine, BoardEntryKind, CandidateStatus, RunPhase, WaitReason,
@@ -24,6 +24,7 @@ use chrono::Duration;
 use serde_json::json;
 
 mod engines;
+mod monitoring;
 mod spending;
 mod wakeups;
 

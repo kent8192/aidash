@@ -1,7 +1,7 @@
 use super::*;
 use crate::registry::is_host_agent;
 use aidash_domain::{
-	Notice, RunPhase,
+	Notice,
 	notice::{Interrupt, NoticeKind},
 	task::{
 		Leave, MoreRoom, Stall,
@@ -13,7 +13,7 @@ use aidash_domain::{
 use chrono::Duration;
 
 impl WorkspaceState {
-	fn check_access(&self, task: TaskId, run: RunId) -> Result<&TaskRun> {
+	pub(super) fn check_access(&self, task: TaskId, run: RunId) -> Result<&TaskRun> {
 		let state = self.task(task)?;
 		self.access(state.task.requester_identity_id)?;
 		let run = state.run(run)?;
@@ -51,12 +51,7 @@ impl WorkspaceState {
 		let run = self.check_access(task, id)?;
 		let is_over = self.wait_is_over(self.task(task)?, run, now).is_some();
 		let state = self.task_mut(task)?;
-		let busy = state
-			.runs
-			.values()
-			.filter(|r| r.id != id && r.phase == RunPhase::Running && !r.lease_has_expired(now))
-			.count();
-		if busy >= usize::from(state.task.max_concurrency) {
+		if state.busy(id, now) >= usize::from(state.task.max_concurrency) {
 			return Err(Error::Conflict("No free Task Slot".into()));
 		}
 		if is_over {

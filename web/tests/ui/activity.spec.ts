@@ -9,7 +9,9 @@ import {
   artifact,
   consent,
   detail,
+  firstRun,
   judgeRun,
+  member,
   message,
   minutes,
   run,
@@ -19,7 +21,9 @@ import {
   thirdRun,
   uuid,
 } from "../workspace-data.ts";
-import { catchUp, expect, test } from "../workspace-fixture.ts";
+import { steps, watchedTask } from "../watched-task.ts";
+import { catchUp, expect, sentTo, test } from "../workspace-fixture.ts";
+import { signInAs } from "../workspace-server.ts";
 
 const address = `/w/${sharedId}/tasks/${taskId}?view=activity`;
 const graph = (page: Page) =>
@@ -58,8 +62,8 @@ test.describe("the graph of an open Task", () => {
     for (const name of [
       "Compare three papers, Evaluating",
       "You",
-      "Reader 1, Model reasoning",
-      "Critic, Running Read papers/paper-1.pdf",
+      "Reader 1, Awaiting model reply",
+      "Critic, Reading papers/paper-1.pdf",
       /^Goal Judge/,
       /^paper paper-1\.pdf, Active/,
       /^comparison\.md, v2/,
@@ -183,7 +187,7 @@ test.describe("the graph of an open Task", () => {
   }) => {
     await node(page, /^Critic/).press("Enter");
     const pane = details(page);
-    await expect(pane).toContainText("Running Read papers/paper-1.pdf");
+    await expect(pane).toContainText("Reading papers/paper-1.pdf");
     await expect(
       pane.getByRole("region", { name: /^Execution history/ }),
     ).toBeVisible();
@@ -193,20 +197,19 @@ test.describe("the graph of an open Task", () => {
     await expect(pane).toContainText("Paper 3 has no control group.");
     const search = pane
       .getByRole("listitem")
-      .filter({ hasText: "Grep “control group”" });
-    await expect(search).toContainText("papers");
+      .filter({ hasText: "Searched papers for “control group”" });
     // One line first; what it got and gave back is not even there until asked.
     await expect(search).not.toContainText("Arguments & target");
     await expect(search.locator("pre")).toHaveCount(0);
-    await search.getByText("Grep “control group”").click();
+    await search.getByText("Searched papers for “control group”").click();
     await expect(search).toContainText("Arguments & target");
     await expect(search).toContainText('"query": "control group"');
     await expect(search).toContainText('"matches": 3');
-    await search.getByText("Grep “control group”").click();
+    await search.getByText("Searched papers for “control group”").click();
     await expect(search.locator("pre")).toHaveCount(0);
 
     const running = pane.locator('[aria-current="step"]');
-    await expect(running.last()).toContainText("Read papers/paper-1.pdf");
+    await expect(running.last()).toContainText("Reading papers/paper-1.pdf");
     const log = world.shelves[sharedId].activities;
     const last = log.filter(({ run_id }) => run_id === thirdRun).at(-1);
     log.push(
@@ -223,7 +226,7 @@ test.describe("the graph of an open Task", () => {
     );
     await catchUp(page);
     await catchUp(page);
-    await expect(running.last()).toContainText("Bash python check.py");
+    await expect(running.last()).toContainText("Running python check.py");
   });
 
   test("folds its lines and the column with their names", async ({ page }) => {
@@ -357,7 +360,7 @@ test.describe("on a phone", () => {
       .getByRole("button", { name: "Open execution history" })
       .click();
     const thread = page.getByRole("dialog");
-    await expect(thread).toContainText("Running Read papers/paper-1.pdf");
+    await expect(thread).toContainText("Reading papers/paper-1.pdf");
     await page.keyboard.press("Escape");
     await expect(thread).toHaveCount(0);
     // The columns stand below each other, as wide as the screen.
@@ -419,7 +422,7 @@ test("a card opens the execution history of its Run beside the board", async ({
   const open = reader.getByRole("button", { name: "Open execution history" });
   await open.click();
   await expect(history).toContainText("Model reasoning");
-  await expect(history).toContainText("file_read papers/paper-1.pdf");
+  await expect(history).toContainText("Read papers/paper-1.pdf ×2");
   await expect(open).toHaveAttribute("aria-pressed", "true");
   await open.click();
   await expect(history).toHaveCount(0);
@@ -603,4 +606,319 @@ test("tables, JSON and code open here, and nothing in them runs", async ({
       return dialog.getByText("the last one").count();
     })
     .toBe(1);
+});
+
+test.describe("one Run, by its own address", () => {
+  const historyOf = (run: string) => `${address}&run=${run}`;
+  const history = (page: Page) =>
+    details(page).getByRole("region", {
+      name: /^(Execution history|実行履歴)/,
+    });
+  /** The line of one step. */
+  const step = (page: Page, text: string) =>
+    history(page).getByRole("listitem").filter({ hasText: text });
+  const actions = (page: Page, name: string) =>
+    page.getByRole("group", { name: `Actions for ${name}` });
+  const inJapanese = (page: Page) =>
+    page.addInitScript(() => localStorage.setItem("aidash-locale", "ja-JP"));
+  const readTexts = "GET /api/workspaces/:ws/tasks/:task/activities/:activity";
+
+  test("opens beside the graph, and the address follows another choice", async ({
+    page,
+    world,
+  }) => {
+    watchedTask(world);
+    await page.goto(historyOf(thirdRun));
+    await expect(history(page)).toBeVisible();
+    await expect(details(page)).toContainText("Critic");
+    await node(page, /^Reader 1/).press("Enter");
+    await expect(page).toHaveURL(historyOf(firstRun));
+    await page.getByRole("button", { name: "Back to Goal & summary" }).click();
+    await expect(page).toHaveURL(address);
+    // The way back leads to what was open before.
+    await page.goto(historyOf(uuid(999)));
+    await expect(node(page, /^Reader 1/)).toBeVisible();
+    await expect(history(page)).toHaveCount(0);
+  });
+
+  test("says in one sentence what each step did and how it went", async ({
+    page,
+    world,
+  }) => {
+    watchedTask(world);
+    await page.goto(historyOf(thirdRun));
+    for (const [line, look] of [
+      ["Ran the unit tests: failed (exit code 1)", /text-destructive/],
+      ["Edited src/runtime.rs (+2/−1)", /text-foreground/],
+      ["Ran command (not recorded)", /text-foreground/],
+      ["Read papers/paper-9.pdf", /text-muted-foreground/],
+      ["Looked up 3 Memory notes", /text-muted-foreground/],
+    ] as const)
+      await expect(history(page).getByText(line, { exact: true })).toHaveClass(
+        look,
+      );
+    // Whatever was looked for in the Memory is nobody's business.
+    await expect(history(page)).not.toContainText("control groups");
+    await expect(
+      step(page, "Looked up 3 Memory notes").locator("details"),
+    ).toHaveCount(0);
+  });
+
+  test("says the same in Japanese, with what it waits for", async ({
+    page,
+    world,
+  }) => {
+    watchedTask(world);
+    await inJapanese(page);
+    await page.goto(historyOf(thirdRun));
+    for (const line of [
+      "「Run the unit tests」を実行した：失敗（終了コード 1）",
+      "src/runtime.rs を編集した（+2/−1）",
+      "コマンドを実行した（記録なし）",
+      "3件のメモリを参照した",
+      "papers/paper-1.pdf を読み込み中",
+    ])
+      await expect(history(page)).toContainText(line);
+    await page.goto(historyOf(firstRun));
+    await expect(details(page)).toContainText(/モデルの返答待ち 1分\d+秒/);
+    await expect(history(page)).toContainText(
+      "papers/paper-1.pdf を読んだ（2回）",
+    );
+    await page.goto(historyOf(secondRun));
+    await expect(details(page)).toContainText("再試行の待機中");
+  });
+
+  test("tells what holds it up, and for how long already", async ({
+    page,
+    world,
+  }) => {
+    const [reader] = watchedTask(world).tasks[0].runs;
+    await page.goto(historyOf(firstRun));
+    const badge = details(page).getByText(/^Awaiting model reply · /);
+    await expect(badge).toBeVisible();
+    const before = await badge.textContent();
+    await page.clock.runFor(3_000);
+    await expect(badge).not.toHaveText(before!);
+    Object.assign(reader, { phase: "ready", wait_detail: "worker_slot" });
+    world.shelves[sharedId].activities = [];
+    await page.reload();
+    await expect(details(page)).toContainText("Awaiting a free Worker · ");
+  });
+
+  test("a step shows its command, its diff and its output only when asked", async ({
+    page,
+    world,
+  }) => {
+    watchedTask(world);
+    await page.goto(historyOf(thirdRun));
+    const tests = step(page, "Ran the unit tests");
+    await expect(tests).toBeVisible();
+    await expect(tests.locator("pre")).toHaveCount(0);
+    expect(world.reads.get(readTexts)).toBeUndefined();
+    await tests.getByText("Ran the unit tests").click();
+    await expect(tests).toContainText("-p runtime");
+    await expect(tests).toContainText("test keeps_order ... FAILED");
+    await expect(tests).toContainText("Showing first and last 64 KB");
+    expect(world.reads.get(readTexts)).toBe(1);
+
+    const edit = step(page, "Edited src/runtime.rs");
+    await edit.getByText("Edited src/runtime.rs").click();
+    await expect(edit.locator("[data-line=added]")).toHaveText([
+      "+    sort_by_time();",
+      "+    dedup();",
+    ]);
+    await expect(edit.locator("[data-line=removed]")).toHaveText([
+      "-    sort();",
+    ]);
+    await expect(edit).not.toContainText("Showing first and last 64 KB");
+
+    for (const [line, notice] of [
+      [
+        "Ran ls papers",
+        "Detailed input and output were deleted 30 days after the Task ended.",
+      ],
+      [
+        "Read papers/paper-9.pdf",
+        "Content was removed because its source material was withdrawn.",
+      ],
+    ]) {
+      await step(page, line).getByText(line).click();
+      await expect(step(page, line)).toContainText(notice);
+      await expect(step(page, line).locator("pre")).toHaveCount(0);
+    }
+    // To keep them open asks for nothing twice.
+    await catchUp(page);
+    expect(world.reads.get(readTexts)).toBe(4);
+  });
+
+  test("a call that the server tells in two rows opens as one", async ({
+    page,
+    world,
+  }) => {
+    const shelf = watchedTask(world);
+    const [last] = shelf.activities
+      .filter(({ run_id }) => run_id === thirdRun)
+      .slice(-1);
+    const call = { run_id: thirdRun, harness_kind: "claude_code" } as const;
+    shelf.activities.push(
+      activity({
+        ...call,
+        id: uuid(2701),
+        sequence: last.sequence + 1,
+        label: "Terminal",
+        status: "pending",
+        started_at: minutes(-0.3),
+        finished_at: null,
+        payload: { toolCallId: "two", kind: "execute", has_content: true },
+      }),
+      activity({
+        ...call,
+        id: uuid(2702),
+        sequence: last.sequence + 2,
+        activity_kind: "tool_update",
+        label: "Terminal",
+        status: "failed",
+        started_at: minutes(-0.2),
+        payload: {
+          toolCallId: "two",
+          command_preview: "npm test",
+          exit_code: 1,
+          has_content: false,
+        },
+      }),
+    );
+    shelf.stepTexts[uuid(2701)] = {
+      input_text: "npm test",
+      output_text: "1 test failed",
+    };
+    await page.goto(historyOf(thirdRun));
+    const line = step(page, "Ran npm test: failed (exit code 1)");
+    await expect(line).toHaveCount(1);
+    await line.getByText("Ran npm test").click();
+    await expect(line).toContainText("1 test failed");
+  });
+
+  test("a step whose texts cannot be read says so, and comes back", async ({
+    page,
+    world,
+  }) => {
+    watchedTask(world);
+    world.failing.add(readTexts);
+    await page.goto(historyOf(thirdRun));
+    const edit = step(page, "Edited src/runtime.rs");
+    await edit.getByText("Edited src/runtime.rs").click();
+    await expect(edit.getByRole("alert")).toBeVisible();
+    world.failing.clear();
+    await edit.getByRole("button", { name: "Retry" }).click();
+    await expect(edit).toContainText("sort_by_time");
+    // Only what was kept has an address on the server.
+    expect(Object.keys(world.shelves[sharedId].stepTexts)).toContain(
+      steps.edit,
+    );
+  });
+
+  test("a person stops it alone, and the others go on", async ({
+    page,
+    world,
+  }) => {
+    const [task] = watchedTask(world).tasks;
+    await page.goto(historyOf(thirdRun));
+    await actions(page, "Critic")
+      .getByRole("button", { name: "Stop this Run" })
+      .click();
+    const dialog = page.getByRole("dialog", { name: "Stop Critic?" });
+    await expect(dialog).toContainText("Work Claims are released");
+    await expect(dialog).toContainText("Artifacts it published stay");
+    expect(task.runs[2].phase).toBe("running");
+    await dialog.getByRole("button", { name: "Stop this Run" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText("Critic was stopped")).toBeVisible();
+    expect(task.runs.map(({ phase }) => phase)).toEqual([
+      "running",
+      "waiting_for_operation",
+      "stopped",
+      "running",
+    ]);
+    await expect(actions(page, "Critic")).toHaveCount(0);
+  });
+
+  test("a person has it done over by a new Run of the same Agent", async ({
+    page,
+    world,
+  }) => {
+    const [task] = watchedTask(world).tasks;
+    await page.goto(historyOf(thirdRun));
+    await actions(page, "Critic")
+      .getByRole("button", { name: "Redo Run" })
+      .click();
+    const dialog = page.getByRole("dialog", { name: "Redo Critic?" });
+    await expect(dialog).toContainText("doesn't take over the conversation");
+    await dialog.getByRole("button", { name: "Redo Run" }).click();
+    await expect(dialog).toHaveCount(0);
+    const fresh = task.runs.at(-1)!;
+    expect(fresh.agent_id).toBe(task.runs[2].agent_id);
+    // What is open next is the Run that took over.
+    await expect(page).toHaveURL(historyOf(fresh.id));
+    await expect(details(page)).toContainText("Awaiting a free Worker");
+  });
+
+  test("a person asks it something in the conversation of the Task", async ({
+    page,
+    world,
+  }) => {
+    watchedTask(world);
+    await page.goto(historyOf(thirdRun));
+    await actions(page, "Critic")
+      .getByRole("button", { name: "Ask Agent" })
+      .click();
+    const dialog = page.getByRole("dialog", { name: "Ask Critic" });
+    await dialog.getByLabel("Question").fill("Which test fails?");
+    await dialog.getByRole("button", { name: "Send question" }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(
+      sentTo(world, "POST /api/workspaces/:ws/tasks/:task/messages"),
+    ).toEqual([{ body: `@${thirdRun} Which test fails?` }]);
+  });
+
+  test("a link to a Run that joins later opens it once it is there", async ({
+    page,
+    world,
+  }) => {
+    const [task] = watchedTask(world).tasks;
+    // There is a graph, and its details lie above it.
+    await page.setViewportSize({ width: 800, height: 900 });
+    const later = run({ id: uuid(3900), agent_id: task.runs[2].agent_id });
+    await page.goto(historyOf(later.id));
+    await expect(node(page, /^Reader 1/)).toBeVisible();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    task.runs.push(later);
+    task.updated_at = minutes(1);
+    await catchUp(page);
+    await expect(page.getByRole("dialog")).toContainText("Execution history");
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  });
+
+  test("the judge can be stopped and never done over", async ({
+    page,
+    world,
+  }) => {
+    watchedTask(world);
+    await page.goto(historyOf(judgeRun));
+    await expect(actions(page, "Goal Judge").getByRole("button")).toHaveText([
+      "Stop this Run",
+      "Ask Agent",
+    ]);
+  });
+
+  test("nobody acts on a Run without a say in its Task", async ({
+    page,
+    world,
+  }) => {
+    watchedTask(world);
+    signInAs(world, member);
+    await page.goto(historyOf(thirdRun));
+    await expect(history(page)).toBeVisible();
+    await expect(actions(page, "Critic")).toHaveCount(0);
+  });
 });

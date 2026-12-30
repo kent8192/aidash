@@ -282,6 +282,22 @@ export const queries = {
         (poll === "often" ? LIVE_MS : LIST_MS) *
           Math.max(1, Math.ceil((state.data?.activities.length ?? 0) / 2000)),
     }),
+  /** Read when somebody opens the step; it can expire or be withdrawn. */
+  activityDetail: (ws: string, task: string, activity: string) =>
+    queryOptions({
+      queryKey: [...taskKey(ws, task), "activity", activity],
+      queryFn: ({ signal }) =>
+        api.tasks.activityDetail(ws, task, activity, { signal }),
+      staleTime: SLOW_MS,
+    }),
+  /** How the Runs of the Workspace are doing over the last minutes. */
+  monitoring: (ws: string, windowMinutes: number) =>
+    queryOptions({
+      queryKey: [...workspaceKey(ws), "monitoring", windowMinutes],
+      queryFn: ({ signal }) =>
+        api.monitoring.read(ws, windowMinutes, { signal }),
+      refetchInterval: LIST_MS,
+    }),
   /** A published version never changes, so its bytes are read once. */
   artifactContent: (ws: string, artifact: string, version: number) =>
     queryOptions({

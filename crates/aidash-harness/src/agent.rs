@@ -49,6 +49,23 @@ pub(crate) struct Progress {
 	lookups: Vec<(usize, Lookup)>,
 }
 
+/// What a call gave back.
+struct Returned {
+	result: Value,
+	source_bytes: Option<u64>,
+	notes: Option<(usize, bool)>,
+}
+
+impl Returned {
+	fn plain(result: AgentResult) -> Result<Self> {
+		Ok(Self {
+			result: serde_json::to_value(result)?,
+			source_bytes: None,
+			notes: None,
+		})
+	}
+}
+
 pub(crate) enum Action {
 	Infer(Box<TaskRun>),
 	Invoke {
@@ -209,7 +226,7 @@ impl Progress {
 				None => progress.invoke(state, run, call, now),
 			};
 		};
-		progress.answered(state, auth, serde_json::to_value(refusal)?, None, now)?;
+		progress.answered(state, auth, Returned::plain(refusal)?, now)?;
 		progress.advanced(state, auth, now)?;
 		Ok(Action::Progress)
 	}
@@ -247,9 +264,13 @@ impl Progress {
 		now: DateTime<Utc>,
 	) -> Result<Action> {
 		let auth = run.authority();
+		let mut notes = None;
 		let (result, parting) = match effect {
 			Effect::Done(data) => (AgentResult::Done { data }, None),
 			Effect::Lookup(query) => {
+				// The Agent gets the notes with its next model call. Here they are only counted.
+				let found = state.memory_lookup(Principal::Run(auth), &query, now)?;
+				notes = Some((found.notes.len(), found.has_more));
 				self.lookups.push((self.history.len(), query));
 				let data = json!({"message":"Memory is not replayed. Call memory_lookup again for current suggestions."});
 				(AgentResult::Done { data }, None)
@@ -259,7 +280,11 @@ impl Progress {
 				(parting.answer(), Some(parting))
 			}
 		};
-		self.answered(state, auth, serde_json::to_value(result)?, None, now)?;
+		let returned = Returned {
+			notes,
+			..Returned::plain(result)?
+		};
+		self.answered(state, auth, returned, now)?;
 		self.count(state, auth)?;
 		if let Some(parting) = parting {
 			parting.leave(state, auth, now)?;
@@ -280,10 +305,14 @@ impl Progress {
 		&mut self,
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
-		result: Value,
-		source_bytes: Option<u64>,
+		returned: Returned,
 		now: DateTime<Utc>,
 	) -> Result<()> {
+		let Returned {
+			result,
+			source_bytes,
+			notes,
+		} = returned;
 		let call = self
 			.calls
 			.pop_front()
@@ -306,6 +335,7 @@ impl Progress {
 				arguments: &call.arguments,
 				result: &result,
 				source_bytes,
+				notes,
 				started_at,
 			},
 			now,
@@ -331,13 +361,11 @@ impl Progress {
 			return Err(Error::Conflict("tool result is stale".into()));
 		}
 		let (result, source_bytes, parting) = outcome.into_parts();
-		progress.answered(
-			state,
-			auth,
-			serde_json::to_value(result)?,
+		let returned = Returned {
 			source_bytes,
-			now,
-		)?;
+			..Returned::plain(result)?
+		};
+		progress.answered(state, auth, returned, now)?;
 		progress.advanced(state, auth, now)?;
 		match parting {
 			Some(parting) => {
@@ -364,7 +392,12 @@ impl Progress {
 		if progress.answer.take().is_some() {
 			progress.notice(Source::Step, json!({"answer_refused":refusal}));
 		} else {
-			progress.answered(state, auth, refusal, None, now)?;
+			let returned = Returned {
+				result: refusal,
+				source_bytes: None,
+				notes: None,
+			};
+			progress.answered(state, auth, returned, now)?;
 		}
 		progress.advanced(state, auth, now)?;
 		Ok(Action::Progress)

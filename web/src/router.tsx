@@ -209,6 +209,14 @@ const libraryRoute = createRoute({
     "LibraryPage",
   ),
 });
+const monitoringRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: "/monitoring",
+  component: lazyRouteComponent(
+    () => import("./monitoring/monitoring-page"),
+    "MonitoringPage",
+  ),
+});
 const collectionRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: "/library/collections/$slug",
@@ -236,6 +244,7 @@ export const router = createRouter({
         taskRoute,
         dutiesRoute,
         libraryRoute,
+        monitoringRoute,
         collectionRoute,
       ]),
     ]),

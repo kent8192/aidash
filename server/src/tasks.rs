@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 mod approvals;
 mod artifacts;
+mod monitoring;
+mod runs;
 mod timeline;
 pub(crate) use approvals::ReceiptKeys;
 pub(crate) use artifacts::{content, listed, public, publish, read};
@@ -46,6 +48,14 @@ fn semantic(error: Error) -> crate::Error {
 		crate::Error::Json(e) if e.is_data() => crate::Error::Unprocessable(e.to_string()),
 		other => other,
 	}
+}
+
+/// Refuse the credentials that Runs and Scripts work with.
+fn require_person(actor: &Actor) -> Result<()> {
+	if actor.run.is_some() || actor.script.is_some() {
+		return Err(Error::Unauthorized);
+	}
+	Ok(())
 }
 
 pub(crate) async fn handle(
@@ -107,6 +117,14 @@ pub(crate) async fn handle(
 		("GET", ["tasks", id, "timeline"]) => {
 			timeline::timeline(store, outside, actor, ws, id.parse()?).await
 		}
+		("GET", ["tasks", id, "activities", step]) => {
+			timeline::activity(store, outside, actor, ws, id.parse()?, step.parse()?).await
+		}
+		("POST", ["tasks", id, "runs", run, action @ ..]) => {
+			let target = (id.parse()?, run.parse()?);
+			runs::act(store, outside, actor, ws, target, action, req).await
+		}
+		("GET", ["monitoring"]) => monitoring::read(store, outside, actor, ws, req).await,
 		("GET", _) => {
 			let value = store
 				.read_workspace(outside, ws, move |state, now| {

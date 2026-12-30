@@ -8,6 +8,7 @@ import { configuratorRoutes } from "./server/configurator.ts";
 import { dutyRoutes } from "./server/duties.ts";
 import { inboxRoutes } from "./server/inbox.ts";
 import { libraryRoutes } from "./server/library.ts";
+import { monitoringRoutes } from "./server/monitoring.ts";
 import { registryRoutes } from "./server/registry.ts";
 import { taskRoutes } from "./server/tasks.ts";
 import { tenantRoutes } from "./server/tenants.ts";
@@ -22,6 +23,7 @@ const routes: Routes = {
   ...registryRoutes,
   ...configuratorRoutes,
   ...taskRoutes,
+  ...monitoringRoutes,
   ...libraryRoutes,
   ...dutyRoutes,
 

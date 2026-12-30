@@ -3,17 +3,19 @@ import type {
   CandidateStatus,
   Judgment,
   RunPhase,
+  RunWaitDetail,
   RunWaitReason,
   TaskRun,
   TaskStatus,
 } from "../api/types";
 import { localized, useCopy } from "../ui";
+import { waitOf } from "./model";
 
 export type TaskWords = {
   status: Record<TaskStatus, string>;
   phase: Record<RunPhase, string>;
   /** Says more than the phase about a Run that waits. */
-  wait: Record<RunWaitReason, string>;
+  wait: Record<RunWaitReason | RunWaitDetail, string>;
   board: Record<BoardEntryKind, string>;
   candidate: Record<CandidateStatus, string>;
   judgment: Record<Judgment["state"], string>;
@@ -47,6 +49,10 @@ export const taskWords = localized<TaskWords>(
       human_question: "Awaiting your reply",
       external_operation: "Awaiting external response",
       consent: "Awaiting approval",
+      model_reply: "Awaiting model reply",
+      retry_backoff: "Waiting to retry",
+      model_unbound: "Awaiting model setup",
+      worker_slot: "Awaiting a free Worker",
     },
     board: {
       announcement: "Announcement",
@@ -101,6 +107,10 @@ export const taskWords = localized<TaskWords>(
       human_question: "回答待ち",
       external_operation: "外部応答待ち",
       consent: "承認待ち",
+      model_reply: "モデルの返答待ち",
+      retry_backoff: "再試行の待機中",
+      model_unbound: "モデル設定待ち",
+      worker_slot: "空き Worker 待ち",
     },
     board: {
       announcement: "宣言",
@@ -137,9 +147,11 @@ export const taskWords = localized<TaskWords>(
 
 /** What a Run does now, or what exactly it waits for. */
 export function useRunState(): (
-  run: Pick<TaskRun, "phase" | "wait_reason">,
+  run: Pick<TaskRun, "phase" | "wait_reason" | "wait_detail">,
 ) => string {
   const words = useCopy(taskWords);
-  return ({ phase, wait_reason }) =>
-    wait_reason ? words.wait[wait_reason] : words.phase[phase];
+  return (run) => {
+    const wait = waitOf(run);
+    return wait ? words.wait[wait] : words.phase[run.phase];
+  };
 }

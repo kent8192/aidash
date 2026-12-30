@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
 	registry::{AgentDraft, INFERENCE, Payer},
-	test_support::{connect, connect_model},
+	test_support::connect_model,
 };
 use aidash_domain::{
 	HarnessKind, RunKind,
@@ -254,17 +254,31 @@ async fn the_steps_of_a_run_are_numbered_over_all_transactions() {
 	.await;
 }
 
-/// The words of a step can look like the path of a credential. It is recorded without them.
+/// The words of a step can name where a credential is kept. It is recorded without that place.
 #[rstest]
-#[case::label("git diff ../profile/api.rs", None, json!({}))]
-#[case::status("Edit", Some("wrote /profile/api"), json!({}))]
-#[case::payload("Edit", Some("completed"), json!({"path": "../../profile/api.rs"}))]
-#[case::nested("Edit", Some("completed"), json!({"files": [{"/run/secrets/a": 1}]}))]
-#[case::nothing_to_read("\u{7}", None, json!({}))]
+#[case::label("git diff ../profile/api.rs", None, json!({}), "git diff [REDACTED]", json!({}))]
+#[case::status("Edit", Some("wrote /profile/api"), json!({}), "Edit", json!({}))]
+#[case::payload(
+	"Edit",
+	Some("completed"),
+	json!({"path": "../../profile/api.rs", "exit_code": 1}),
+	"Edit",
+	json!({"path": "[REDACTED]", "exit_code": 1})
+)]
+#[case::nested(
+	"Edit",
+	Some("completed"),
+	json!({"files": [{"/run/secrets/a": 1}]}),
+	"Edit",
+	json!({"files": [{"[REDACTED]": 1}]})
+)]
+#[case::nothing_to_read("\u{7}", None, json!({}), "tool_step", json!({}))]
 fn a_step_is_never_lost_over_its_wording(
 	#[case] label: &str,
 	#[case] status: Option<&str>,
 	#[case] payload: serde_json::Value,
+	#[case] shown_label: &str,
+	#[case] shown_payload: serde_json::Value,
 ) {
 	let (mut ws, runs) = participants(1, NOW);
 	let (task, run) = (runs[0].task_id, runs[0].run_id);
@@ -276,12 +290,15 @@ fn a_step_is_never_lost_over_its_wording(
 	ws.record_activity(task, run, new).unwrap();
 	let recorded = &ws.tasks[&task].activities[0];
 	assert_eq!(
-		(recorded.label.as_str(), &recorded.payload),
-		("tool_step", &Map::new())
+		(
+			recorded.label.as_str(),
+			serde_json::Value::Object(recorded.payload.clone())
+		),
+		(shown_label, shown_payload)
 	);
 	assert_eq!(
-		recorded.status.as_deref(),
-		status.filter(|status| *status == "completed")
+		recorded.status,
+		status.map(|status| status.replace("/profile/api", "[REDACTED]"))
 	);
 	assert_eq!(
 		(

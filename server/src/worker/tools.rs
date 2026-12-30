@@ -177,8 +177,8 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		),
 		spec(
 			"shell",
-			"Run a shell command inside this Run's isolated gVisor Sandbox Pod.",
-			"command cwd? timeout_seconds?:integer",
+			"Run a shell command inside this Run's isolated gVisor Sandbox Pod. In description say in one short line why you run it. People read it beside the command.",
+			"command description? cwd? timeout_seconds?:integer",
 		),
 		spec(
 			"code_interpreter",

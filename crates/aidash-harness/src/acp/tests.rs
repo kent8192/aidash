@@ -10,7 +10,7 @@ use aidash_application::{
 	test_support::{MemoryRepository, connect, in_tenant, participants},
 };
 use aidash_domain::{
-	RunActivity, RunPhase, ScratchSpace,
+	RunActivity, RunAlertKind, RunPhase, ScratchSpace,
 	agent_result::AgentResult,
 	budgets::ReservationState,
 	external_agent::Harness,
@@ -884,7 +884,11 @@ async fn records_become_rows_once_and_replayed_history_becomes_none() {
 					Some("rejected")
 				),
 				(RunActivityKind::SourceRead, "file_read", Some("done")),
-				(RunActivityKind::ToolCall, "tool_step", None),
+				(
+					RunActivityKind::ToolCall,
+					"cat [REDACTED]\u{FFFD} [REDACTED]",
+					None
+				),
 				(
 					RunActivityKind::AcpTurnFinished,
 					"claude-opus",
@@ -899,10 +903,206 @@ async fn records_become_rows_once_and_replayed_history_becomes_none() {
 		);
 		assert_eq!(task.activities[5].source_bytes_read, 4096);
 		assert_eq!(task.activities[5].payload["artifact_id"], "a1");
-		assert!(task.activities[6].payload.is_empty());
+		assert_eq!(
+			Value::Object(task.activities[6].payload.clone()),
+			json!({"toolCallId":"t3","has_content":false})
+		);
 		assert_eq!(task.activities[7].payload["context_used"], 1200);
 		let sequences: Vec<_> = task.activities.iter().map(|row| row.sequence).collect();
 		assert_eq!(sequences, (0..8).collect::<Vec<_>>());
+	})
+	.await;
+}
+
+/// Claude Code tells the command, its exit code and its output each in a record of its own, and
+/// names neither a status nor a title in some of them.
+#[tokio::test]
+async fn a_call_told_in_pieces_becomes_one_text_to_open() {
+	let update = |sequence: u64, payload: Value| {
+		json!({"actor":"external_agent","source":"live","sequence":sequence,
+			"observed_at_unix_ms":1_700_000_000_000_i64,"session_id":"s1",
+			"method":"session/update","payload":payload})
+	};
+	let text = |text: &str| json!({"type":"content","content":{"type":"text","text":text}});
+	let edit = |old: &str, new: &str| json!({"type":"diff","path":"/work/a.rs","oldText":old,"newText":new});
+	let file = Uuid::new_v4();
+	let copy = format!("/context/files/{file}_v2_book.md");
+	let told = [
+		json!({"sessionUpdate":"tool_call","toolCallId":"run","name":"Bash","title":"Terminal",
+			"kind":"execute","status":"pending","rawInput":{},"content":[]}),
+		json!({"sessionUpdate":"tool_call_update","toolCallId":"run","name":"Bash","kind":"execute",
+			"title":"make test","content":[text("Run the tests")],
+			"rawInput":{"command":"make test\nTOKEN=hunter2 ./b","description":"Run the tests"}}),
+		json!({"sessionUpdate":"tool_call_update","toolCallId":"run","name":"Bash","exitCode":2}),
+		json!({"sessionUpdate":"tool_call_update","toolCallId":"run","name":"Bash",
+			"status":"completed","rawOutput":"1 failed","content":[text("1 failed")]}),
+		json!({"sessionUpdate":"tool_call","toolCallId":"edit","name":"Edit","title":"Edit a.rs",
+			"kind":"edit","status":"pending","locations":[{"path":"/work/a.rs"}],
+			"rawInput":{"file_path":"/work/a.rs"},"content":[edit("a\n","b\n")]}),
+		json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","name":"Edit",
+			"locations":[{"path":"/work/a.rs","line":7}],"content":[edit("a\n","b\nc\n")]}),
+		json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","name":"Edit","status":"completed"}),
+		json!({"sessionUpdate":"tool_call","toolCallId":"own","title":"aidash_coordination: memory_lookup",
+			"name":"mcp__aidash_coordination__memory_lookup","kind":"other","status":"pending",
+			"rawInput":{"query":"OCR"}}),
+		json!({"sessionUpdate":"tool_call_update","toolCallId":"own","status":"completed",
+			"rawOutput":"Use 300 dpi","content":[text("Use 300 dpi")]}),
+		json!({"sessionUpdate":"tool_call","toolCallId":"read","title":"cat","kind":"execute",
+			"status":"in_progress","rawInput":{"command":["bash","-lc",format!("cat {copy}")],"cwd":"/work"}}),
+		json!({"sessionUpdate":"tool_call_update","toolCallId":"read","content":[text("The")]}),
+		json!({"sessionUpdate":"tool_call_update","toolCallId":"read","status":"completed",
+			"rawOutput":{"stdout":"The book","exit_code":0}}),
+	];
+	let batch: Vec<_> = (1..)
+		.zip(told)
+		.map(|(sequence, payload)| update(sequence, payload))
+		.collect();
+	// The calls go on over two transactions.
+	let later = batch[2..].to_vec();
+	let fx = Fixture::new(vec![Ok(vec![
+		See(batch[..2].to_vec()),
+		See(later),
+		says(""),
+	])]);
+	OutsideTx::test_root(async |outside| {
+		assert_eq!(fx.work(outside).await, RunPhase::Retired);
+		let task = fx.task();
+		let shown = |id: &str| -> Vec<_> {
+			task.activities
+				.iter()
+				.filter(|row| row.payload.get("toolCallId") == Some(&json!(id)))
+				.map(|row| {
+					let mut facts = Value::Object(row.payload.clone());
+					facts.as_object_mut().unwrap().remove("toolCallId");
+					(row.activity_kind, row.status.as_deref(), facts)
+				})
+				.collect()
+		};
+		let kept = |id: &str| {
+			let mut kept = task
+				.activity_contents
+				.iter()
+				.filter(|content| content.tool_call_id.as_deref() == Some(id));
+			let one = kept.next().expect("the call has texts").clone();
+			assert!(kept.next().is_none(), "{id} has one row");
+			let first = task
+				.activities
+				.iter()
+				.find(|row| row.payload.get("toolCallId") == Some(&json!(id)))
+				.unwrap();
+			assert_eq!(one.activity_id, first.id);
+			one
+		};
+
+		use RunActivityKind::{ToolCall, ToolUpdate};
+		assert_eq!(
+			shown("run"),
+			[
+				(
+					ToolCall,
+					Some("pending"),
+					json!({"tool_name":"Bash","kind":"execute","has_content":true})
+				),
+				(
+					ToolUpdate,
+					None,
+					json!({"tool_name":"Bash","kind":"execute","description":"Run the tests",
+						"command_preview":"make test","has_content":true})
+				),
+				(
+					ToolUpdate,
+					None,
+					json!({"tool_name":"Bash","kind":"execute","exit_code":2,"has_content":false})
+				),
+				(
+					ToolUpdate,
+					Some("failed"),
+					json!({"tool_name":"Bash","kind":"execute","has_content":true})
+				),
+			]
+		);
+		let run = kept("run");
+		assert_eq!(
+			run.input_text.as_deref(),
+			Some("make test\nTOKEN=[REDACTED] ./b")
+		);
+		assert_eq!(run.output_text.as_deref(), Some("1 failed"));
+
+		let edits = shown("edit");
+		assert_eq!(edits.len(), 3);
+		assert_eq!(edits[0].2["path"], "/work/a.rs");
+		assert_eq!(edits[1].2["added_lines"], 2);
+		assert_eq!(edits[1].2["removed_lines"], 1);
+		assert_eq!(edits[1].2["locations"][0]["line"], 7);
+		assert_eq!(edits[2].1, Some("completed"));
+		assert!(kept("edit").diff_text.unwrap().contains("+c"));
+
+		let own = shown("own");
+		assert_eq!(own.len(), 2);
+		assert!(
+			own.iter()
+				.all(|row| row.2["tool_name"] == "mcp__aidash_coordination__memory_lookup")
+		);
+		let all = json!(task.activities).to_string() + &format!("{:?}", task.activity_contents);
+		assert!(!all.contains("300 dpi"), "a note stays in the Memory");
+		assert!(!all.contains("hunter2"));
+
+		assert_eq!(shown("read").len(), 2, "mere output makes no row");
+		let read = kept("read");
+		assert_eq!(read.input_text, Some(format!("# cwd: /work\ncat {copy}")));
+		assert_eq!(read.output_text.as_deref(), Some("The book"));
+		// The Workspace has no such file, so nobody can delete it.
+		assert!(read.sources.is_empty());
+	})
+	.await;
+}
+
+/// Three failures in a row call for a person, whichever engine they happen in. The model is not
+/// late while the harness runs a tool.
+#[tokio::test]
+async fn an_external_agent_raises_the_same_alerts() {
+	let report = |sequence: u64, id: &str, status: &str| {
+		json!({"actor":"external_agent","source":"live","sequence":sequence,
+			"observed_at_unix_ms":Value::Null,"session_id":"s1","method":"session/update",
+			"payload":{"sessionUpdate":"tool_call_update","toolCallId":id,"title":id,
+				"kind":"execute","status":status,"rawInput":{"command":id}}})
+	};
+	let kinds = |state: &WorkspaceState, at: DateTime<Utc>| -> Vec<RunAlertKind> {
+		let owner = state.tenant.owner_identity_id;
+		let alerts = state.run_alerts(owner, at).unwrap();
+		alerts.into_iter().map(|alert| alert.kind).collect()
+	};
+	let late = Duration::minutes(6);
+	let fx = Fixture::new(vec![Ok(vec![
+		meanwhile(move |state, _, now| {
+			assert_eq!(kinds(state, now + late), [RunAlertKind::ModelReplyOverdue]);
+			assert!(kinds(state, now).is_empty());
+			Ok(())
+		}),
+		See(vec![
+			report(1, "a", "failed"),
+			report(2, "a", "failed"),
+			report(3, "b", "failed"),
+			report(4, "c", "in_progress"),
+		]),
+		meanwhile(move |state, _, now| {
+			assert!(
+				kinds(state, now + late).is_empty(),
+				"{:?}",
+				kinds(state, now + late)
+			);
+			Ok(())
+		}),
+		See(vec![report(5, "c", "failed")]),
+		meanwhile(move |state, _, now| {
+			assert_eq!(kinds(state, now), [RunAlertKind::ConsecutiveToolFailures]);
+			assert_eq!(kinds(state, now + late).len(), 2);
+			Ok(())
+		}),
+		says(""),
+	])]);
+	OutsideTx::test_root(async |outside| {
+		assert_eq!(fx.work(outside).await, RunPhase::Retired);
 	})
 	.await;
 }

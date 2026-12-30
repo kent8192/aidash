@@ -5,7 +5,7 @@
 //! since acquisition decides again under the locks. Only ids and numbers leave the System scope.
 use super::*;
 use crate::database::scope::SystemScan;
-use aidash_application::ports::WorkerScan;
+use aidash_application::{coordination::RunCensus, ports::WorkerScan};
 use aidash_domain::scaling::{ActionableUnits, SlotFacts, WorkerDemand};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -13,8 +13,21 @@ use uuid::Uuid;
 /// What the autoscaler may ask for in total (ADR 0287).
 const MAX_SLOTS: u64 = 1024;
 
-/// What waits in `ws`, or `None` if it was deleted after the scan found it.
-async fn units(tx: &mut Tx, ws: WorkspaceId) -> app::Result<Option<ActionableUnits>> {
+/// The Workspaces with something to do, those that waited longest first.
+fn in_order(mut work: Vec<(WorkspaceId, ActionableUnits)>) -> Vec<WorkspaceId> {
+	work.sort_by_key(|(_, row)| std::cmp::Reverse(row.oldest_wait));
+	work.into_iter()
+		.filter(|(_, row)| *row != ActionableUnits::NONE)
+		.map(|(ws, _)| ws)
+		.collect()
+}
+
+/// What `look` sees in `ws`, or `None` if it was deleted after the scan found it.
+async fn look_at<T>(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	look: impl Fn(&WorkspaceState, DateTime<Utc>) -> app::Result<T>,
+) -> app::Result<Option<T>> {
 	let mut looks = 1;
 	let state = loop {
 		match Box::pin(load(tx, ws)).await.map_err(app::Error::from) {
@@ -31,17 +44,19 @@ async fn units(tx: &mut Tx, ws: WorkspaceId) -> app::Result<Option<ActionableUni
 		}
 	};
 	let now = clock(tx).await?;
-	Ok(Some(state.actionable_units(now)?))
+	Ok(Some(look(&state, now)?))
 }
 
 impl Store {
-	async fn scan(
+	/// What `look` sees in each Workspace of the deployment.
+	async fn scan<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,
 		scan: SystemScan,
-	) -> app::Result<Vec<(WorkspaceId, ActionableUnits)>> {
+		look: impl Fn(&WorkspaceState, DateTime<Utc>) -> app::Result<T> + Copy + Send,
+	) -> app::Result<Vec<(WorkspaceId, T)>> {
 		let scope = DatabaseScope::System(scan);
-		let units = self
+		let found = self
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
 				// orm-query-exception: DISTINCT scheduler keys across the three sources.
@@ -60,23 +75,36 @@ impl Store {
 				}
 				let mut found = Vec::with_capacity(ids.len());
 				for ws in ids {
-					if let Some(row) = units(tx, ws).await? {
+					if let Some(row) = look_at(tx, ws, look).await? {
 						found.push((ws, row));
 					}
 				}
 				Ok(found)
 			})
 			.await?;
-		Ok(units)
+		Ok(found)
 	}
 	pub async fn actionable(&self, outside: &mut OutsideTx) -> app::Result<Vec<WorkspaceId>> {
-		let mut work = self.scan(outside, SystemScan::ReadyRuns).await?;
-		work.sort_by_key(|(_, row)| std::cmp::Reverse(row.oldest_wait));
-		Ok(work
-			.into_iter()
-			.filter(|(_, row)| *row != ActionableUnits::NONE)
-			.map(|(ws, _)| ws)
-			.collect())
+		let units = |state: &WorkspaceState, now| state.actionable_units(now);
+		Ok(in_order(
+			self.scan(outside, SystemScan::ReadyRuns, units).await?,
+		))
+	}
+	/// The same, with how all Runs are doing. Whoever asks for it reads every Workspace anyway.
+	pub(crate) async fn survey(
+		&self,
+		outside: &mut OutsideTx,
+	) -> app::Result<(Vec<WorkspaceId>, RunCensus)> {
+		let look = |state: &WorkspaceState, now| {
+			Ok((state.actionable_units(now)?, state.run_census(now)?))
+		};
+		let mut census = RunCensus::default();
+		let mut work = Vec::new();
+		for (ws, (units, runs)) in self.scan(outside, SystemScan::ReadyRuns, look).await? {
+			census.add(&runs);
+			work.push((ws, units));
+		}
+		Ok((in_order(work), census))
 	}
 	pub async fn worker_demand(&self, outside: &mut OutsideTx) -> Result<WorkerDemand> {
 		let units = self.demand(outside).await?;
@@ -114,7 +142,9 @@ impl Store {
 impl WorkerScan for Store {
 	async fn demand(&self, outside: &mut OutsideTx) -> app::Result<Vec<ActionableUnits>> {
 		Ok(self
-			.scan(outside, SystemScan::WorkerDemand)
+			.scan(outside, SystemScan::WorkerDemand, |state, now| {
+				state.actionable_units(now)
+			})
 			.await?
 			.into_iter()
 			.map(|(_, u)| u)

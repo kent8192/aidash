@@ -91,6 +91,12 @@ const places: Record<string, Place> = {
     where: inScreen,
     nothing: "No Collections yet",
   },
+  "how the Runs are doing": {
+    read: ofWorkspace("monitoring"),
+    path: work("monitoring"),
+    where: inScreen,
+    nothing: "Nothing looks wrong right now",
+  },
   "one kind of the Registry": {
     read: ofTenant("skills"),
     path: setup("registry?kind=skills"),

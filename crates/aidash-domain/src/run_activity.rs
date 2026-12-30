@@ -13,6 +13,22 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+mod content;
+mod diff;
+mod redaction;
+mod source;
+mod tool_kind;
+pub use content::{ContentState, NewContent, RunActivityContent, RunActivityDetail};
+pub use diff::FileDiff;
+use redaction::text_names_credentials;
+pub use redaction::{REDACTED, names_credentials, redact_activity, redact_text, redact_value};
+pub use source::SharedSource;
+pub use tool_kind::ToolKind;
+
+/// What the `tool_name` of a step begins with if the harness of an External Agent tells about a tool
+/// of Aidash's own server. Aidash carried the call out and has recorded it in another step.
+pub const TOLD_AGAIN: &str = "mcp__aidash_coordination__";
+
 const MAX_HEADLINE_CHARS: usize = 200;
 
 /// Where credentials are mounted: the account an External Agent is signed in to, and what
@@ -168,7 +184,7 @@ impl RunActivity {
 			.status
 			.map(|status| one_line(&status))
 			.filter(|status| !status.is_empty());
-		let is_named = |text: &str| names_credentials(text, harness_kind);
+		let is_named = |text: &str| text_names_credentials(text, harness_kind);
 		if is_named(&label)
 			|| status.as_deref().is_some_and(is_named)
 			|| new
@@ -209,6 +225,14 @@ fn one_line(text: &str) -> String {
 		.replace(char::is_control, "")
 }
 
+/// The first line of `text` that says something, as short as a label.
+pub fn first_line(text: &str) -> Option<String> {
+	text.lines()
+		.map(one_line)
+		.find(|line| !line.is_empty())
+		.map(shortened)
+}
+
 /// A tool's title can be a whole script. People see its first line's worth.
 fn shortened(line: String) -> String {
 	match line.char_indices().nth(MAX_HEADLINE_CHARS) {
@@ -226,51 +250,6 @@ fn any_text(value: &Value, test: &impl Fn(&str) -> bool) -> bool {
 			.any(|(key, value)| test(key) || any_text(value, test)),
 		Value::Null | Value::Bool(_) | Value::Number(_) => false,
 	}
-}
-
-/// Whether a path anywhere in `text` leads to where credentials are mounted. It reads paths that
-/// are written out; a command that puts one together is for the sandbox to refuse.
-fn names_credentials(text: &str, harness: HarnessKind) -> bool {
-	// Nobody sees a control character, so it does not divide a path.
-	let mut text = text.replace(|c: char| c.is_control() && !c.is_whitespace(), "");
-	if harness.is_external() {
-		// The home directory of an External Agent is its signed-in account.
-		text = text
-			.replace("${HOME}", "/profile")
-			.replace("$HOME", "/profile");
-	}
-	text.split(|c: char| !(c.is_alphanumeric() || "/._-~".contains(c)))
-		.any(|word| {
-			// A flag may have its path attached, as in `-C/run/secrets`.
-			let path = if word.starts_with('-') {
-				word.trim_start_matches(|c| c != '/')
-			} else {
-				word
-			};
-			match path.strip_prefix('~') {
-				Some(rest) if rest.starts_with('/') => harness.is_external(),
-				_ => leads_to_credentials(path),
-			}
-		})
-}
-
-/// Whether `path` is in one of [`CREDENTIAL_ROOTS`]. A relative one that climbs out of where it
-/// starts is read from the root, because nothing here tells which directory that is.
-fn leads_to_credentials(path: &str) -> bool {
-	let mut from_root = path.starts_with('/');
-	let mut parts = Vec::new();
-	for part in path.split('/') {
-		match part {
-			"" | "." => {}
-			".." => from_root |= parts.pop().is_none(),
-			part => parts.push(part),
-		}
-	}
-	if !from_root {
-		return false;
-	}
-	let path = format!("/{}/", parts.join("/"));
-	CREDENTIAL_ROOTS.iter().any(|root| path.starts_with(root))
 }
 
 #[cfg(test)]

@@ -1,7 +1,12 @@
 //! What the Runs of a Task did, step by step (ADR 0291). The Graph View draws it, live from the
 //! event stream and later from the whole timeline.
 use super::*;
-use crate::models::{RunActivities, TaskRuns};
+use crate::models::{RunActivities, TaskRuns, Tasks};
+use aidash_domain::{
+	RunActivityContent,
+	ids::ActivityId,
+	run_activity::{RunActivityDetail, SharedSource},
+};
 use reinhardt::db::orm::Model;
 use std::collections::BTreeMap;
 
@@ -75,9 +80,11 @@ pub(crate) async fn steps(
 		.await
 }
 
-/// A Task with its Goals and its Runs, each with the engine that executes it.
-pub(super) fn detail(state: &WorkspaceState, id: TaskId) -> Result<Value> {
+/// A Task with its Goals and its Runs, each with the engine that executes it and with what it waits
+/// for if its phase does not tell. [`date`] adds what only the rows know.
+pub(super) fn detail(state: &WorkspaceState, id: TaskId, now: DateTime<Utc>) -> Result<Value> {
 	let task = state.task(id)?;
+	let waits = state.wait_details(id, now)?;
 	let mut view = serde_json::to_value(&task.task)?;
 	view["runs"] = task
 		.runs
@@ -91,6 +98,7 @@ pub(super) fn detail(state: &WorkspaceState, id: TaskId) -> Result<Value> {
 					.harness_kind(run)
 					.unwrap_or(aidash_domain::HarnessKind::InternalModel)
 			);
+			row["wait_detail"] = json!(waits.get(&run.id));
 			Ok(row)
 		})
 		.collect::<Result<Value>>()?;
@@ -147,6 +155,17 @@ impl Past {
 	}
 }
 
+/// Tell in a [`detail`] when each Run began and changed last.
+pub(super) async fn date(
+	store: &Store,
+	outside: &mut OutsideTx,
+	ws: WorkspaceId,
+	id: TaskId,
+	task: &mut Value,
+) -> crate::Result<()> {
+	Past::read(store, outside, ws, id).await?.date(task)
+}
+
 /// One Task as it is now.
 pub(super) async fn read(
 	store: &Store,
@@ -162,13 +181,15 @@ pub(super) async fn read(
 			if let Some(auth) = run {
 				state.participant(auth, now)?;
 			}
-			detail(state, id)
+			detail(state, id, now)
 		})
 		.await?;
-	Past::read(store, outside, ws, id).await?.date(&mut view)?;
+	date(store, outside, ws, id, &mut view).await?;
 	Reply::json(view)
 }
 
+/// Everything that happened in a Task, for a person. What the other Runs did in detail is not for
+/// a Run.
 pub(super) async fn timeline(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -176,20 +197,18 @@ pub(super) async fn timeline(
 	ws: WorkspaceId,
 	id: TaskId,
 ) -> crate::Result<Reply> {
-	let (person, run) = (actor.person, actor.run);
+	require_person(actor)?;
+	let person = actor.person;
 	let mut view = store
 		.read_workspace(outside, ws, move |state, now| {
 			state.access(person)?;
-			if let Some(auth) = run {
-				state.participant(auth, now)?;
-			}
 			let messages = state.thread(person, id)?;
 			let messages = json!(messages);
 			let task = state.task(id)?;
 			let mut approvals = approvals::list(state, person, &approvals::names(state))?;
 			approvals.retain(|approval| approval["task_id"] == json!(id));
 			Ok(json!({
-				"task": detail(state, id)?,
+				"task": detail(state, id, now)?,
 				"messages": messages,
 				"claims": task.claims,
 				"artifacts": artifacts::listed(task),
@@ -209,6 +228,75 @@ pub(super) async fn timeline(
 	// One entry for each grant that somebody else has had since. `claims` has the latest of each.
 	view["past_claims"] = json!(past.claims);
 	Reply::json(view)
+}
+
+/// What one step took in and gave out, for a person.
+pub(super) async fn activity(
+	store: &Store,
+	outside: &mut OutsideTx,
+	actor: &Actor,
+	ws: WorkspaceId,
+	task: TaskId,
+	id: ActivityId,
+) -> crate::Result<Reply> {
+	require_person(actor)?;
+	let found = store
+		.workspace_tx(outside, ws, async |tx| {
+			let step = RunActivities::objects()
+				.filter(RunActivities::field_workspace_id().eq(ws.get()))
+				.filter(RunActivities::field_task_id().eq(task.get()))
+				.filter(RunActivities::field_id().eq(id.get()))
+				.all_with_executor(tx)
+				.await?
+				.pop();
+			let Some(step) = step else {
+				return Ok(None);
+			};
+			let content = crate::tasks_db::content_of(tx, &step).await?;
+			let ended_at = Tasks::objects()
+				.filter(Tasks::field_workspace_id().eq(ws.get()))
+				.filter(Tasks::field_id().eq(task.get()))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+				.and_then(|row| row.ended_at);
+			Ok(Some((step, content, ended_at)))
+		})
+		.await?;
+	let person = actor.person;
+	// This looks after the texts were read, so whoever takes a source back before that is heard.
+	let detail = store
+		.read_workspace(outside, ws, move |state, now| {
+			state.access(person)?;
+			let state_of_task = state.task(task)?;
+			let (step, content, ended_at) =
+				found.ok_or_else(|| Error::NotFound("Run Activity".into()))?;
+			let run = step.run_id.into();
+			let mut is_withdrawn = false;
+			for source in content
+				.iter()
+				.flat_map(|content: &RunActivityContent| &content.sources)
+			{
+				is_withdrawn |= state.is_taken_back(state_of_task, run, *source)? != Some(false);
+			}
+			let named = step.payload.as_object().map(SharedSource::named_in);
+			for source in named.unwrap_or_default() {
+				// An Agent can name what never was.
+				is_withdrawn |= state.is_taken_back(state_of_task, run, source)? == Some(true);
+			}
+			let had_text = step.payload["has_content"] == true;
+			Ok(RunActivityDetail::read(
+				(id, run),
+				content,
+				had_text,
+				is_withdrawn,
+				ended_at,
+				now,
+			))
+		})
+		.await
+		.map_err(semantic)?;
+	Reply::json(detail)
 }
 
 #[cfg(test)]

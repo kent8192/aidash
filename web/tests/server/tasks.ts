@@ -16,6 +16,7 @@ import {
   type Call,
   type Routes,
 } from "./call.ts";
+import { hasEnded } from "./monitoring.ts";
 import type { Shelf } from "./world.ts";
 
 const task = `${ws}/tasks/:task`;
@@ -90,6 +91,30 @@ function release(call: Call, reply_to_id: string | undefined): void {
   if (!run) return;
   mayDecide(call, task.requester_identity_id, open);
   Object.assign(run, { phase: "ready", wait_reason: null });
+}
+
+/** One Run of an open Task that the person may decide about. */
+function decided(call: Call) {
+  const { task, shelf, ...open } = openTask(call);
+  mayDecide(call, task.requester_identity_id, open);
+  if (!["active", "waiting_for_human"].includes(task.status))
+    refuse(409, "TASK_ENDED");
+  const run = found(task.runs.find(({ id }) => id === call.params.run));
+  return { task, shelf, run };
+}
+/** Ends one Run; what it published stays, what it reserved is free. */
+function endRun(call: Call, { task, shelf, run }: ReturnType<typeof decided>) {
+  if (hasEnded(run)) refuse(409, "The Run has already ended");
+  const at = stamp(call.world);
+  Object.assign(run, {
+    phase: "stopped",
+    wait_reason: null,
+    wait_detail: null,
+  });
+  for (const claim of shelf.claims)
+    if (claim.holder_run_id === run.id) claim.released_at ??= at;
+  task.updated_at = at;
+  return at;
 }
 
 const engineOf = ({ engine }: Api.Agent): Api.EngineKind =>
@@ -318,6 +343,62 @@ export const taskRoutes: Routes = {
       Object.assign(run, { phase: "stopped", wait_reason: null });
     Object.assign(task, { status: "stopped", updated_at: stamp(call.world) });
     return summary(task);
+  },
+  [`POST ${task}/runs/:run/stop`]: (call) => {
+    const open = decided(call);
+    // To ask for it twice changes nothing.
+    if (open.run.phase !== "stopped") endRun(call, open);
+    return open.task;
+  },
+  [`POST ${task}/runs/:run/redo`]: (call): Api.RunRedoResult => {
+    const open = decided(call);
+    const { task, run } = open;
+    if (run.role_kind !== "participant") refuse(422, "PARTICIPANTS_ONLY");
+    const last_progress_at = endRun(call, open);
+    const { agent_id, agent_version, engine_kind, is_task_local_specialist } =
+      run;
+    const fresh = data.run({
+      id: newId(call.world),
+      workspace_id: call.params.ws,
+      task_id: task.id,
+      agent_id,
+      agent_version,
+      engine_kind,
+      is_task_local_specialist,
+      phase: "ready",
+      wait_detail: "worker_slot",
+      lease_holder_worker_id: null,
+      lease_expires_at: null,
+      last_progress_at,
+    });
+    task.runs.push(fresh);
+    return { task, stopped_run_id: run.id, new_run_id: fresh.id };
+  },
+  [`POST ${task}/runs/:run/alerts/acknowledge`]: (call): Api.RunAlertAck => {
+    const { shelf, run } = decided(call);
+    const { kind } = call.body as Api.AcknowledgeRunAlert;
+    for (const alert of shelf.alerts)
+      if (alert.run_id === run.id && alert.kind === kind)
+        alert.acknowledged = true;
+    return { run_id: run.id, kind, acknowledged_at: stamp(call.world) };
+  },
+  [`GET ${task}/activities/:activity`]: (call): Api.RunActivityDetail => {
+    const step = found(
+      activitiesOf(call).find(({ id }) => id === call.params.activity),
+    );
+    const texts = here(call).shelf.stepTexts[step.id];
+    return {
+      activity_id: step.id,
+      run_id: step.run_id,
+      state: texts ? "available" : "empty",
+      input_text: null,
+      diff_text: null,
+      output_text: null,
+      input_truncated: false,
+      diff_truncated: false,
+      output_truncated: false,
+      ...texts,
+    };
   },
   [`GET ${task}/messages`]: (call) => {
     const messages = ofTask("messages")(call);

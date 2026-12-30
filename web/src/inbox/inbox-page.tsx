@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
+  AlertTriangle,
   CalendarClock,
   ChevronRight,
   CircleHelp,
@@ -21,6 +22,7 @@ import {
   ScreenHeader,
 } from "../components/patterns";
 import { formatDateTime, formatRelative } from "../format";
+import { alertKinds } from "../monitoring/copy";
 import { shellCopy } from "../shell/copy";
 import { useTenant } from "../tenants/context";
 import { hasOtherPlaces } from "../tenants/model";
@@ -35,6 +37,7 @@ const icons: Record<InboxItemKind, LucideIcon> = {
   limit_reached: Gauge,
   duty_attention: CalendarClock,
   connection_reconnect: KeyRound,
+  run_alert: AlertTriangle,
 };
 
 /** Everything that waits for this person, whichever Workspace it is in. */
@@ -74,6 +77,7 @@ export function InboxPage() {
 
 function ItemRow({ item }: { item: InboxItem }) {
   const copy = useCopy(inboxCopy);
+  const alerts = useCopy(alertKinds);
   const { locale } = useI18n();
   const { tenants, workspaces } = useTenant();
   const now = useNow(30_000);
@@ -91,6 +95,9 @@ function ItemRow({ item }: { item: InboxItem }) {
         </span>
         <span className="flex min-w-0 gap-2 text-xs text-muted-foreground">
           <span className="shrink-0">{copy.kinds[item.kind]}</span>
+          {item.alert_kind && (
+            <span className="truncate">{alerts[item.alert_kind]}</span>
+          )}
           {place && <span className="truncate text-faint">{place}</span>}
         </span>
       </span>

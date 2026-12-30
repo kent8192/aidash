@@ -18,6 +18,7 @@ import {
   scratchState,
   taskSearch,
   usedLimits,
+  waitOf,
 } from "../../src/tasks/model.ts";
 import {
   agent,
@@ -101,6 +102,11 @@ test("the address of a Task names its view and what the person came for", () => 
     view: "activity",
     card: uuid(700),
   });
+  // Only the Activity has a place for the history of a Run.
+  const opened = { view: "activity", run: firstRun };
+  assert.deepEqual(taskSearch(opened), opened);
+  assert.deepEqual(taskSearch({ run: firstRun }), {});
+  assert.deepEqual(taskSearch({ ...opened, run: 7 }), { view: "activity" });
   // The conversation is what the bare address shows; old views are gone.
   for (const view of ["conversation", "board", "graph", "runs", 1, undefined])
     assert.deepEqual(taskSearch({ view, card: "" }), {}, String(view));
@@ -246,4 +252,17 @@ test("the board puts each Run in one column, the latest progress first", () => {
     waiting: [],
     ended: [],
   });
+});
+
+test("a wait is told as exactly as the server knows it", () => {
+  const wait = (wait_reason, wait_detail = null) =>
+    waitOf({ wait_reason, wait_detail });
+  assert.equal(wait(null), null);
+  assert.equal(wait(null, "worker_slot"), "worker_slot");
+  assert.equal(wait(null, "model_reply"), "model_reply");
+  assert.equal(wait("external_operation"), "external_operation");
+  assert.equal(wait("external_operation", "retry_backoff"), "retry_backoff");
+  // What a person has to settle is never hidden behind something else.
+  for (const reason of ["human_question", "consent", "budget"])
+    assert.equal(wait(reason, "model_reply"), reason);
 });

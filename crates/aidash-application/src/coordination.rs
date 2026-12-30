@@ -3,9 +3,9 @@
 use crate::{Error, Result, registry::Registry};
 use aidash_domain::{
 	Artifact, ArtifactVersionRef, CompletionCandidate, Consent, ExternalOperation, ForbiddenReason,
-	JudgmentAttempt, Message, RunActivity, RunAuthority, RunId, RunInbox, RunKind, Task, TaskId,
-	TaskRun, TaskStatus, Tenant, TenantAccess, TenantMembership, WorkClaim, Workspace,
-	WorkspaceConnection, WorkspaceMembership,
+	JudgmentAttempt, Message, RunActivity, RunActivityContent, RunAuthority, RunId, RunInbox,
+	RunKind, Task, TaskId, TaskRun, TaskStatus, Tenant, TenantAccess, TenantMembership, WorkClaim,
+	Workspace, WorkspaceConnection, WorkspaceMembership,
 	budgets::Reservation,
 	egress::EgressGrant,
 	ids::{AttemptId, ConnectionId, IdentityId, OperationId},
@@ -26,6 +26,7 @@ use std::{
 };
 use uuid::Uuid;
 mod activity;
+mod alerts;
 mod billing;
 mod demand;
 mod discussion;
@@ -33,6 +34,8 @@ mod engine;
 mod execution;
 mod judgment;
 mod waits;
+pub use activity::{CountedCall, CountedReply, ToolStep};
+pub use alerts::RunCensus;
 pub use billing::{InferenceRoute, InferenceUsage, Spending};
 pub use demand::worker_demand;
 pub use engine::RunDefinition;
@@ -64,6 +67,9 @@ pub struct TaskState {
 	pub available: TaskResources,
 	pub specialists: BTreeMap<AgentRef, Specialist>,
 	pub runs: BTreeMap<RunId, TaskRun>,
+	/// When each Run came into the phase that it is in
+	/// ([`note_phase_changes`](WorkspaceState::note_phase_changes)).
+	pub run_phase_changed_at: BTreeMap<RunId, DateTime<Utc>>,
 	pub contexts: BTreeMap<RunId, Value>,
 	pub inboxes: BTreeMap<RunId, RunInbox>,
 	pub wait_keys: BTreeMap<RunId, String>,
@@ -90,6 +96,11 @@ pub struct TaskState {
 	pub dreaming_pending: bool,
 	/// Steps recorded in this transaction. Earlier ones stay in storage.
 	pub activities: Vec<RunActivity>,
+	/// What these steps took in and gave out, and news of earlier ones.
+	pub activity_contents: Vec<RunActivityContent>,
+	/// What came to an end in this transaction, for the metrics of the process.
+	pub counted_calls: Vec<CountedCall>,
+	pub counted_replies: Vec<CountedReply>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -219,6 +230,7 @@ impl WorkspaceState {
 			available,
 			specialists: BTreeMap::new(),
 			runs: BTreeMap::new(),
+			run_phase_changed_at: BTreeMap::new(),
 			contexts: BTreeMap::new(),
 			inboxes: BTreeMap::new(),
 			wait_keys: BTreeMap::new(),
@@ -241,6 +253,9 @@ impl WorkspaceState {
 			delivered_at: None,
 			dreaming_pending: false,
 			activities: Vec::new(),
+			activity_contents: Vec::new(),
+			counted_calls: Vec::new(),
+			counted_replies: Vec::new(),
 		};
 		for agent in first {
 			state.add_run(RunKind::Participant, agent, now);

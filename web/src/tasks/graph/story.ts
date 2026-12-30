@@ -61,6 +61,11 @@ export type RunNode = Base & {
   steps: Step[];
   waits: Wait[];
   tally: Tally;
+  /**
+   * From when on what the server says about it holds: the last thing that is
+   * known. `null` once it left.
+   */
+  now: number | null;
 };
 type Wait = {
   from: number;
@@ -487,6 +492,8 @@ export function tell(records: Records): Story {
     ),
   ];
   const until = Math.max(from, closed ?? from, max(known) ?? from);
+  if (closed === null)
+    for (const node of runs) if (node.ended === null) node.now = until;
   // A lease that ends later may still be renewed.
   for (const { id, grant } of granted)
     if (grant.until <= until)
@@ -724,6 +731,7 @@ function runNodes(
           reason: "human_question",
         })),
       tally: tallyOf(turns, steps),
+      now: null,
     };
   });
 }
