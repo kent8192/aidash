@@ -124,7 +124,7 @@ the GCIP account-status API are deployment prerequisites.
 
 ## Identity and Workspace access
 
-Start with a new database under [ADR 0281](../../docs/adr/0281-start-with-independent-workspaces-and-a-new-database.md).
+Start with a new database under [ADR 0284](../../docs/adr/0284-start-with-independent-workspaces-and-a-new-database.md).
 The Authentication Server owns its schema and never reads a Cloud database.
 Configure GCIP sign-in pools in `gcip_tenants`. The issuer includes the pool
 so two pools can use the same subject independently. The product checks

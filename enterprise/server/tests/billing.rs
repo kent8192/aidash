@@ -6,6 +6,9 @@
 mod support;
 use aidash_application::{
 	OutsideTx,
+	configurator::{
+		AuthorKind, ConfiguratorMessage, ConfiguratorRepository, ConfiguratorSession, Entry, Turn,
+	},
 	coordination::{InferenceRoute, WorkspaceState},
 	ports::{TenantRepository, WorkspaceRepository},
 	sign_in::Repository,
@@ -521,6 +524,49 @@ async fn two_workspaces_share_the_slots_and_the_plan_of_their_tenant() {
 			})
 			.await
 			.unwrap();
+
+		// Configurator turns on a Tenant Connection share the same plan monthly cap.
+		let session = store
+			.open_session(outside, shared, |_, now| {
+				Ok(ConfiguratorSession {
+					id: Uuid::now_v7(),
+					tenant_id: shared,
+					title: String::new(),
+					created_by: owner,
+					selected_engine: None,
+					created_at: now,
+					updated_at: now,
+				})
+			})
+			.await
+			.unwrap();
+		let over_configurator = store
+			.transact_session(outside, shared, session.id, |_, conversation, now| {
+				conversation.messages.push(Entry {
+					message: ConfiguratorMessage {
+						id: Uuid::now_v7(),
+						session_id: session.id,
+						sequence: 0,
+						author_kind: AuthorKind::Configurator,
+						author_id: Some(owner),
+						body: String::new(),
+						tool_calls: Vec::new(),
+						diffs: Vec::new(),
+						action_cards: Vec::new(),
+						created_at: now,
+					},
+					turn: Some(Turn {
+						reserved_nanocredits: 16,
+						..Turn::default()
+					}),
+				});
+				Ok(())
+			})
+			.await;
+		assert!(matches!(
+			over_configurator,
+			Err(aidash_application::Error::BudgetExhausted { .. })
+		));
 
 		// A charge reaches its original attempt after the takeover and the end of the plan.
 		apply_subscription(store, outside, shared, plan(Status::Suspended))

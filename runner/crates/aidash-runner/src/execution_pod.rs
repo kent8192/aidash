@@ -982,7 +982,7 @@ impl Controller {
 	/// stdout, which grows at its end alone, so that a reader can go on from
 	/// where it stopped. A record without it says nothing about the output.
 	pub(crate) async fn show_output(&self, r: &mut Value) -> Reply<()> {
-		if !unproven(r) || r["kind"] != "shell" {
+		if !unproven(r) || r["kind"] != "shell" || r["isolated_tests"] == true {
 			return Ok(());
 		}
 		let (pod, id) = (field(r, "pod")?, field(r, "operation_id")?);
@@ -1096,7 +1096,10 @@ impl Controller {
 				r["status"] = json!("interrupted");
 				r["stop_reason"] = json!("pod_lost");
 			}
-			if let Some(seen) = self.printed()?.remove(field(r, "operation_id")?) {
+			let seen = self.printed()?.remove(field(r, "operation_id")?);
+			if r["isolated_tests"] != true
+				&& let Some(seen) = seen
+			{
 				r["stdout"] = json!(STANDARD.encode(seen));
 				r["truncated"] = json!(true);
 			}

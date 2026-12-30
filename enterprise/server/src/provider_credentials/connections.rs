@@ -66,7 +66,7 @@ fn conflict() -> Error {
 	Error::Conflict("Credential revision changed".into())
 }
 
-/// An Owner or Administrator manages what the Tenant shares (ADR 0286).
+/// An Owner or Administrator manages what the Tenant shares (ADR 0289).
 async fn administrator(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Result<()> {
 	member(tx, tenant, person)
 		.await?

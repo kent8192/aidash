@@ -176,6 +176,18 @@ impl ConfiguratorRepository for Store {
 			let (before, earlier) = (state.clone(), conversation.clone());
 			let output = change(&mut state, &mut conversation, now)?;
 			save(tx, tenant, &earlier, &conversation).await?;
+			let reserved = |c: &Conversation| -> i64 {
+				c.messages
+					.iter()
+					.filter_map(|entry| entry.turn.as_ref().map(|turn| turn.reserved_nanocredits))
+					.sum()
+			};
+			if reserved(&conversation) > reserved(&earlier) {
+				state.spending = tenants::spending(tx, now).await?;
+			}
+			if let Some(limits) = &self.limits {
+				limits.admit_tenant(tx, &before, &state, now).await?;
+			}
 			tenants::save(tx, &before, &state, now).await?;
 			Ok(output)
 		})

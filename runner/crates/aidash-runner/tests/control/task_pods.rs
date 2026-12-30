@@ -1103,6 +1103,43 @@ async fn a_running_command_shows_what_it_printed_so_far() {
 }
 
 #[tokio::test]
+async fn an_isolated_test_never_shows_what_it_printed() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	*cluster.helper_manifest.lock().unwrap() = Some(json!({
+		"protocol_version": "2.1.0",
+		"capabilities": [
+			"bootstrap", "checkpoint", "files", "guest-exec", "mcp_session", "network-canary",
+			"prepare", "probe", "stop", "stop-command", "supervise", "isolated_tests_v1",
+		],
+	}));
+	let server = Server::start(&cluster, root.path()).await;
+	let pod = accepted(&server, &request("pod_ensure")).await;
+	let mut submit = request("command_submit");
+	submit["body"]["code"] = json!({"isolated_tests": "cargo"});
+	accepted(&server, &submit).await;
+	let operation = submit["body"]["operation_id"].as_str().unwrap();
+	let mut result = request("command_result");
+	result["body"]["operation_id"] = json!(operation);
+	cluster
+		.printed
+		.lock()
+		.unwrap()
+		.insert(operation.into(), b"private".to_vec());
+
+	let running = accepted(&server, &result).await;
+	assert_eq!(running["status"], "running");
+	assert_eq!(running["stdout"], Value::Null);
+
+	// Nor once its Pod is lost.
+	cluster.crash(pod["pod"].as_str().unwrap());
+	accepted(&server, &request("pod_stop")).await;
+	let ended = accepted(&server, &result).await;
+	assert_eq!(ended["status"], "interrupted");
+	assert_eq!(ended["stdout"], Value::Null);
+}
+
+#[tokio::test]
 async fn a_command_that_ran_out_of_memory_fails_and_says_so() {
 	for exhausted in [true, false] {
 		let root = tempfile::tempdir().unwrap();

@@ -352,6 +352,32 @@ impl aidash_server::store::WorkspaceLimits for Limits {
 		Ok(())
 	}
 
+	async fn admit_tenant(
+		&self,
+		tx: &mut AtomicTransaction,
+		before: &aidash_application::tenants::TenantState,
+		after: &aidash_application::tenants::TenantState,
+		_now: DateTime<Utc>,
+	) -> aidash_application::Result<()> {
+		if after.spending.reserved_nanocredits <= before.spending.reserved_nanocredits {
+			return Ok(());
+		}
+		let Some(billing) = Billing::load(tx, after.tenant.id).await? else {
+			return Ok(());
+		};
+		if !after
+			.spending
+			.under(billing.monthly_cap_nanocredits)
+			.has_room(Purpose::Participant, 0)
+		{
+			return Err(aidash_application::Error::BudgetExhausted {
+				stop: true,
+				message: "The plan of the Tenant has no money left this month".into(),
+			});
+		}
+		Ok(())
+	}
+
 	fn slots(&self) -> aidash_application::Result<u64> {
 		// A Worker serves many independent Tenants. Applying one
 		// subscription to the Pod would throttle every other Tenant.
