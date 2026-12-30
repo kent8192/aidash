@@ -1,12 +1,17 @@
 //! `acp/` is a workspace of its own and shares no type with the domain. These
 //! tests compare what both sides say.
 use aidash_domain::{
-	Notice, RunKind,
+	AgentEngine, Notice, RunKind,
 	agent_plugin::{self, Component, Finding, Outcome, PluginFile, Reason},
 	external_agent::GATEWAY_HEADER,
 	judgment::verdict::Verdict,
+	task::{
+		AgentRef,
+		specialist::{NewSpecialist, WorkingSet},
+	},
 	tool::builtin::BuiltinTool,
 };
+use serde::Deserialize;
 use serde_json::Value;
 
 const PEER_SKILL: &str =
@@ -65,6 +70,40 @@ fn the_bridge_offers_aidash_s_own_tools_and_a_judge_the_ones_it_may_use() {
 	assert_eq!(judge, expected);
 	// They run what a Workspace Connection or a Workspace Script defines.
 	assert_eq!(others, ["connection_call", "script_invoke"]);
+}
+
+/// The bridge's schema of `specialist_create` is tested with the same arguments.
+#[test]
+fn the_specialists_the_bridge_is_tested_with_are_ones_aidash_can_create() {
+	fn read(arguments: &Value, own: &AgentEngine) -> serde_json::Result<NewSpecialist> {
+		let text = |name: &str| arguments[name].as_str().unwrap().to_owned();
+		Ok(NewSpecialist {
+			agent: AgentRef::deserialize(&arguments["agent"])?,
+			name: text("name"),
+			instructions: text("instructions"),
+			engine: match arguments.get("engine") {
+				Some(engine) => AgentEngine::deserialize(engine)?,
+				None => own.clone(),
+			},
+			uses: WorkingSet::deserialize(&arguments["uses"])?,
+		})
+	}
+	let own = AgentEngine::InternalModel {
+		model_id: uuid::Uuid::from_u128(1),
+	};
+	let arguments: Value =
+		serde_json::from_str(include_str!("../acp/tests/fixtures/specialists.json")).unwrap();
+	let accepted = arguments["accepted"].as_array().unwrap();
+	let created: Vec<_> = accepted
+		.iter()
+		.map(|arguments| read(arguments, &own).unwrap())
+		.collect();
+	assert_eq!(created[0].engine, own);
+	assert_eq!(created[1].uses.connections.len(), 1);
+	assert_ne!(created[2].engine, own);
+	for refused in arguments["refused"].as_array().unwrap() {
+		assert!(read(refused, &own).is_err(), "{refused}");
+	}
 }
 
 #[test]
