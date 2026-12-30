@@ -1,3 +1,4 @@
+/** What starts Tasks by itself, and who answers for it. */
 import type { Locator, Page } from "@playwright/test";
 import {
   advanceConsent,
@@ -9,10 +10,12 @@ import {
   owner,
   script,
   sharedId,
+  sharedTenant,
   taskId,
   uuid,
 } from "../workspace-data.ts";
 import { expect, test } from "../workspace-fixture.ts";
+import { signInAs } from "../workspace-server.ts";
 
 const duties = `/w/${sharedId}/duties`;
 const dialog = (page: Page, name: string | RegExp) =>
@@ -22,8 +25,8 @@ test("a Duty is drafted, checked and only then enabled", async ({
   page,
   world,
 }) => {
-  const shelf = world.shelves[sharedId];
-  shelf.scripts.push(script());
+  const { scripts } = world.registries[sharedTenant];
+  scripts.push(script());
   await page.goto(duties);
   await page.getByRole("button", { name: "New Duty" }).first().click();
   const form = dialog(page, "New Duty");
@@ -40,6 +43,7 @@ test("a Duty is drafted, checked and only then enabled", async ({
   await expect(form.getByRole("button", { name: "Save draft" })).toBeDisabled();
   await input.fill('{ "field": "OCR" }');
   await form.getByLabel("Agents at the start").fill("2");
+  await form.getByLabel("Agents at once, at the most").fill("200");
   await form.getByLabel("Limit for each Task").fill("1.5");
   await form.getByRole("button", { name: "Save draft" }).click();
   await expect(form).toBeHidden();
@@ -53,6 +57,7 @@ test("a Duty is drafted, checked and only then enabled", async ({
     filter_script_tool_id: uuid(1100),
     coalesce_by_key: false,
     initial_participants: 2,
+    max_concurrency: 200,
     budget_limit_nanocredits: 1_500_000_000,
   };
   expect(world.requests).toEqual([
@@ -69,10 +74,10 @@ test("a Duty is drafted, checked and only then enabled", async ({
     "count-papers v1",
     "GitHub",
     "1.50 credits",
-    "None. Nothing limits what this Duty spends in a month.",
+    "None of its own; only the Tenant Budget limits a month.",
   ])
     await expect(enable).toContainText(fact);
-  expect(shelf.duties[0].status).toBe("draft");
+  expect(world.shelves[sharedId].duties[0].status).toBe("draft");
   await enable.getByRole("button", { name: "Enable" }).click();
   // The Requester enables what they read, not whatever the draft holds then.
   await expect.poll(() => world.requests).toHaveLength(2);
@@ -105,8 +110,8 @@ test("a poll runs one version of a Script on one Connection", async ({
   page,
   world,
 }) => {
-  const shelf = world.shelves[sharedId];
-  shelf.scripts.push(
+  const { scripts } = world.registries[sharedTenant];
+  scripts.push(
     script(),
     script({ id: uuid(1101), version: "2", declared_effects: [] }),
   );
@@ -184,18 +189,18 @@ test("what an Agent drafted waits for its Requester", async ({
   world.shelves[sharedId].duties.push(
     duty({ drafted_by_run_id: firstRun, requester_identity_id: member }),
   );
-  // The Owner sees the draft but does not vouch for it in Ren's place.
+  // Aki sees the draft but does not vouch for it in Ren's place.
   await page.goto(duties);
   const row = page.getByRole("article");
   await expect(row).toContainText("An Agent drafted this.");
   await expect(row).toContainText("Requester: Ren");
   await expect(row.getByRole("button", { name: /Enable|Stop/ })).toHaveCount(0);
-  world.session = world.people[member];
+  signInAs(world, member);
   await page.reload();
   await expect(row.getByRole("button", { name: "Enable…" })).toBeVisible();
 });
 
-test("the Owner stops a Member's Duty, which its Requester can enable again", async ({
+test("an administrator stops a Member's Duty, which its Requester can enable again", async ({
   page,
   world,
 }) => {
@@ -213,7 +218,7 @@ test("the Owner stops a Member's Duty, which its Requester can enable again", as
   await row.getByRole("button", { name: "Stop" }).click();
   await expect(row).toContainText("A person stopped it.");
   await expect(row.getByRole("button", { name: /Enable|Take/ })).toHaveCount(0);
-  world.session = world.people[member];
+  signInAs(world, member);
   await page.reload();
   await expect(row.getByRole("button", { name: "Enable…" })).toBeVisible();
 });
@@ -233,7 +238,7 @@ test("a Duty whose Requester left waits until someone takes it over", async ({
   await page.goto(duties);
   const row = page.getByRole("article");
   await expect(row).toContainText("No Requester");
-  await expect(row).toContainText("Its Requester left this Workspace.");
+  await expect(row).toContainText("Its Requester left");
   await expect(row.getByRole("button", { name: "Enable…" })).toHaveCount(0);
   await row.getByRole("button", { name: "Take over…" }).click();
   const takeOver = dialog(page, "Take over “Weekly reading list”");
@@ -303,7 +308,7 @@ test("a consent in advance has every one of its bounds", async ({
   await expect(row).toContainText("issues.comment example/papers#1");
 });
 
-test("only the Owner consents in advance, and an ended consent says so", async ({
+test("only an administrator consents in advance, and an ended consent says so", async ({
   page,
   world,
 }) => {
@@ -314,7 +319,7 @@ test("only the Owner consents in advance, and an ended consent says so", async (
       advance_consents: [advanceConsent({ expires_at: minutes(-1) })],
     }),
   );
-  world.session = world.people[member];
+  signInAs(world, member);
   await page.goto(duties);
   const row = page.getByRole("article");
   await row.getByText("Consents in advance (1)").click();
@@ -334,9 +339,9 @@ test("a Duty shows every part of what its Requester answers for", async ({
     poll_script_tool_id: uuid(1100),
   };
   const clock = { expression: "0 9 * * *", time_zone: "Asia/Tokyo" };
-  const shelf = world.shelves[sharedId];
-  shelf.scripts.push(script());
-  shelf.duties.push(
+  const { scripts } = world.registries[sharedTenant];
+  scripts.push(script());
+  world.shelves[sharedId].duties.push(
     duty({
       definition: {
         ...poll,

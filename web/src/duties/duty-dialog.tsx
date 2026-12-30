@@ -3,7 +3,7 @@ import { useState } from "react";
 import { api } from "../api/client";
 import { queries } from "../api/queries";
 import type { DutyDefinition } from "../api/types";
-import timeZoneList from "../collaboration/setting-time-zones.txt?raw";
+import timeZoneList from "./setting-time-zones.txt?raw";
 import { CreditsField } from "../components/credits-field";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
 import { JsonField } from "../components/json-field";
@@ -21,7 +21,7 @@ import { Textarea } from "../components/ui/textarea";
 import { workingConnections } from "../connections/model";
 import { parseJsonObject } from "../json";
 import { scriptLabel } from "../scripts/model";
-import { DEFAULT_PARTICIPANTS, MAX_PARTICIPANTS } from "../tasks/model";
+import { ScaleFields } from "../tasks/scale-fields";
 import { Field, localized, Modal, useCopy } from "../ui";
 import { useWorkspace } from "../workspaces/context";
 import { dutyWords } from "./copy";
@@ -66,16 +66,18 @@ const text = localized(
     readsHint:
       "The Script looks for events here, so it has to be allowed to call this Connection.",
     noConnections:
-      "No Connection of this Workspace works, so there is nothing to read.",
+      "No Connection works in this Workspace, so there is nothing to read.",
     events: "Events it acts on",
     filterHint:
       "Optional. A Script that returns true for the events that should start a Task.",
     choose: "Choose…",
     noFilter: "No filter",
-    noScripts: "There are no Scripts yet. Write one under Scripts first.",
+    noScripts:
+      "The Tenant Registry has no Scripts yet, so there is none that could look.",
     coalesceHint:
       "Only for updates where the latest value replaces earlier ones. The history keeps every event.",
-    limitHint: "Optional. The Workspace Budget applies in any case.",
+    limitHint:
+      "Optional. The Budgets of the Workspace and the Tenant apply in any case.",
     save: "Save draft",
   },
   {
@@ -114,10 +116,11 @@ const text = localized(
     choose: "選択してください",
     noFilter: "選別しない",
     noScripts:
-      "スクリプトがまだありません。先にスクリプトの画面で作成してください。",
+      "テナントレジストリにスクリプトがまだないため、イベントを探せません。",
     coalesceHint:
       "最新の値だけが意味を持つ更新通知に使います。履歴には、すべてのイベントが残ります。",
-    limitHint: "省略できます。ワークスペースの予算は必ず適用されます。",
+    limitHint:
+      "省略できます。ワークスペースとテナントの予算は必ず適用されます。",
     save: "下書きを保存",
   },
 );
@@ -206,23 +209,8 @@ export function DutyDialog({ close }: { close: () => void }) {
             </div>
           </Group>
         )}
-        <div className={pairClass}>
-          <Field label={words.participants}>
-            <Input
-              name="participants"
-              type="number"
-              required
-              min={1}
-              max={MAX_PARTICIPANTS}
-              defaultValue={DEFAULT_PARTICIPANTS}
-            />
-          </Field>
-          <CreditsField
-            name="limit"
-            label={words.limit}
-            hint={copy.limitHint}
-          />
-        </div>
+        <ScaleFields />
+        <CreditsField name="limit" label={words.limit} hint={copy.limitHint} />
         <FormFooter
           label={copy.save}
           pending={create.isPending}

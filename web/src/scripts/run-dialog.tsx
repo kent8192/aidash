@@ -12,9 +12,11 @@ import {
   Loading,
   Section,
 } from "../components/patterns";
+import { NativeSelect } from "../components/ui/native-select";
 import { parseJson, prettyJson } from "../json";
-import { JsonView, localized, Modal, useCopy } from "../ui";
-import { useWorkspace } from "../workspaces/context";
+import { useTenant } from "../tenants/context";
+import { Field, JsonView, localized, Modal, useCopy } from "../ui";
+import { orderWorkspaces } from "../workspaces/model";
 import { effectsText, scriptWords } from "./copy";
 import { scriptLabel } from "./model";
 
@@ -22,6 +24,8 @@ const text = localized(
   {
     title: (script: string) => `Run ${script}`,
     help: "The Script runs in an isolated environment.",
+    place: "Workspace",
+    placeHint: "It works with the data of this Workspace.",
     input: "Input (JSON)",
     run: "Run",
     running: "Running…",
@@ -30,6 +34,8 @@ const text = localized(
   {
     title: (script) => `${script} を実行`,
     help: "スクリプトは隔離した環境で動きます。",
+    place: "ワークスペース",
+    placeHint: "このワークスペースのデータを扱います。",
     input: "入力（JSON）",
     run: "実行",
     running: "実行しています…",
@@ -47,20 +53,24 @@ export function RunDialog({
 }) {
   const copy = useCopy(text);
   const words = useCopy(scriptWords);
-  const { workspace } = useWorkspace();
+  const { workspace, workspaces } = useTenant();
+  const joined = orderWorkspaces(
+    workspaces.filter(({ is_member }) => is_member),
+  );
+  const [ws, setWs] = useState(
+    (workspace?.is_member ? workspace : joined[0])?.id,
+  );
   const [value, setValue] = useState(
     prettyJson(script.examples[0]?.input ?? {}),
   );
   const [send] = useState(() => idempotentSender());
   const input = parseJson(value);
   const invoke = useMutation({
-    mutationFn: (given: Json) => {
+    mutationFn: ({ place, given }: { place: string; given: Json }) => {
       const body = { version: script.version, input: given };
-      return send(body, (idempotency_key) =>
-        api.scripts.invoke(workspace.id, script.id, {
-          ...body,
-          idempotency_key,
-        }),
+      // The same input in another Workspace is another call.
+      return send({ place, ...body }, (idempotency_key) =>
+        api.scripts.invoke(place, script.id, { ...body, idempotency_key }),
       );
     },
   });
@@ -68,12 +78,29 @@ export function RunDialog({
     <Modal title={copy.title(scriptLabel(script))} close={close} wide>
       <form
         className={formClass}
-        onSubmit={onSubmit(() => input !== undefined && invoke.mutate(input))}
+        onSubmit={onSubmit(() => {
+          if (ws && input !== undefined)
+            invoke.mutate({ place: ws, given: input });
+        })}
       >
         <Hint>{copy.help}</Hint>
         <Facts
           items={[[words.mayDo, effectsText(words, script.declared_effects)]]}
         />
+        {joined.length > 1 && (
+          <Field label={copy.place} hint={copy.placeHint}>
+            <NativeSelect
+              value={ws}
+              onChange={(event) => setWs(event.target.value)}
+            >
+              {joined.map(({ id, label }) => (
+                <option key={id} value={id}>
+                  {label}
+                </option>
+              ))}
+            </NativeSelect>
+          </Field>
+        )}
         <JsonField
           label={copy.input}
           rows={6}
@@ -83,7 +110,7 @@ export function RunDialog({
         <FormFooter
           label={copy.run}
           pending={invoke.isPending}
-          disabled={input === undefined}
+          disabled={!ws || input === undefined}
           error={invoke.error}
           cancel={close}
         />

@@ -36,34 +36,31 @@ export type PlanDisconnection = {
 };
 
 /**
- * The signed-in person's own ChatGPT Plan in their Personal Workspace. Each
+ * The signed-in person's own ChatGPT Plan in their Personal Tenant. Each
  * build owns this adapter, because hosted builds offer no Plan Connection.
  */
 export interface PlanConnectionApi {
-  status(
-    workspace: string,
-    options?: RequestInit,
-  ): Promise<PlanConnectionStatus>;
+  status(tenant: string, options?: RequestInit): Promise<PlanConnectionStatus>;
   start(
-    workspace: string,
+    tenant: string,
     input: { port?: number },
     options?: RequestInit,
   ): Promise<PlanAuthorizationStarted>;
   complete(
-    workspace: string,
+    tenant: string,
     input: { callback_url: string; attempt_id?: string },
     options?: RequestInit,
   ): Promise<PlanAuthorizationCompleted>;
   /** Without a receipt this only checks whether the attempt is pending. */
   received(
-    workspace: string,
+    tenant: string,
     input: { attempt_id: string; receipt?: string },
     options?: RequestInit,
   ): Promise<PlanAuthorizationReceived>;
   disconnect(
-    workspace: string,
+    tenant: string,
     input: { expected_revision: number },
     options?: RequestInit,
   ): Promise<PlanDisconnection>;
-  models(workspace: string, options?: RequestInit): Promise<Model[]>;
+  models(tenant: string, options?: RequestInit): Promise<Model[]>;
 }

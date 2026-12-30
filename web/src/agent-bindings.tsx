@@ -42,11 +42,11 @@ const text = localized<{
       work_claim_renew: "Keep exclusive work by showing progress",
       work_claim_release: "Give up exclusive work",
       help_request: "Ask another Agent to join the Task",
-      agent_discover: "Look up the Workspace's Agents",
+      agent_discover: "Look up the Agents it can work with",
       specialist_create: "Create a Specialist for this Task",
       artifact_publish: "Publish an Artifact to the Task",
       goal_propose: "Propose a revision of the Goal",
-      connection_request: "Ask the Owner for a Connection",
+      connection_request: "Ask an administrator for a Connection",
       memory_lookup: "Look up notes in Memory",
       plugin_check: "Test a Plugin in isolation",
       duty_create: "Draft a Duty",
@@ -68,11 +68,11 @@ const text = localized<{
       work_claim_renew: "進捗を示して担当を続ける",
       work_claim_release: "担当を手放す",
       help_request: "別のエージェントに参加を頼む",
-      agent_discover: "ワークスペースのエージェントを調べる",
+      agent_discover: "協力できるエージェントを調べる",
       specialist_create: "このタスク専用の専門エージェントを作る",
       artifact_publish: "アーティファクトをタスクに公開する",
       goal_propose: "ゴールの改訂を提案する",
-      connection_request: "オーナーに接続を依頼する",
+      connection_request: "管理者に接続を依頼する",
       memory_lookup: "メモリーのノートを調べる",
       plugin_check: "プラグインを隔離して検査する",
       duty_create: "職務の下書きを作る",
@@ -92,8 +92,8 @@ export function removedDefaults(form: FormData): string[] {
   const kept = form.getAll(field);
   return defaults.filter((tool) => !kept.includes(tool));
 }
-/** One box for each default tool, all checked at first. */
-export function DefaultTools() {
+/** One box for each default tool, checked unless the Agent goes without it. */
+export function DefaultTools({ removed = [] }: { removed?: string[] }) {
   const copy = useCopy(text);
   return (
     <fieldset className="grid min-w-0 gap-3">
@@ -101,7 +101,12 @@ export function DefaultTools() {
       <Hint>{copy.help}</Hint>
       <div className="grid gap-x-4 gap-y-2 sm:grid-cols-2">
         {defaults.map((tool) => (
-          <Check key={tool} name={field} value={tool} defaultChecked>
+          <Check
+            key={tool}
+            name={field}
+            value={tool}
+            defaultChecked={!removed.includes(tool)}
+          >
             {copy.tools[tool]}{" "}
             <code className="text-[11px] text-faint">{tool}</code>
           </Check>

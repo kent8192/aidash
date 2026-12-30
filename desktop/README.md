@@ -53,9 +53,9 @@ GCIP second factors need no desktop code. The system browser loads the same
 `mandatory` MFA Requirement shows its TOTP challenge (or the enrollment step for
 a user with no factor) there, before the page returns to the consent step. The desktop
 process only receives the loopback code after the browser finishes, and it never
-sees GCIP tokens or second-factor claims. The web account menu's "Set up
-two-step verification" entry is hidden inside the desktop window; sign in once
-through the browser of a `mandatory` organization, or use the web app, to enroll.
+sees GCIP tokens or second-factor claims. Inside the desktop window the account
+menu says "Two-step verification: set up in the browser" and shows the address of
+the server and the steps to take there.
 
 Configure the self-hosted backend's existing Google client, client secret and registered
 `/auth/callback` URI as described in the root README. No new Google client secret
@@ -111,11 +111,41 @@ For a loopback HTTP profile, logout and removal clear local access without sendi
 a refresh credential; the client-discarded server-side refresh family expires under
 the same idle and absolute limits.
 
+## Servers, invitations and notifications
+
+The account menu holds the servers: it connects to another saved one, connects to
+the open one again, and opens the list that adds and removes them. Before sign-in
+the same list is behind "Change". Looking at the list changes nothing.
+
+The app has no address bar, so "Paste an invitation link" in the account menu
+opens an invitation. A link of another server is named as such and not opened.
+
+When the Inbox gains something, the app shows a notification of the operating
+system with what it is and the title of its Task, and the app's icon carries the
+number of waiting things where the desktop supports one. What already waited when
+the app started is no news. The operating system decides whether notifications
+appear. A refused one changes nothing else, and the Inbox shows the same things.
+The page can only call the fixed `show_waiting` command. It has no permission for
+the notification plugin itself.
+
+Errors of the native side are English texts. The page translates them, and
+`web/desktop-tests/errors.spec.mjs` fails when one has no translation.
+
+## Sign-in to an External Agent
+
+In a Personal Tenant a person can sign in to Claude Code, Codex or Antigravity with
+their own subscription. The app opens the vendor's page in the system browser and
+listens on the loopback port that the page returns to. It passes the callback
+address to the server and keeps no token. When the port is taken, the browser does
+not open or the command fails, the page shows the address to open and a field for
+the address the browser ended on, as the web app does. A Shared Tenant offers no
+such sign-in. Its Connections pay for Agents of every kind.
+
 ## Personal ChatGPT plan authorization
 
 On a Self-hosted Deployment that opts into [Plan Connections](../docs/plan-connections.md),
-the ChatGPT Plan of a Personal Workspace is connected through the system browser
-and a separate temporary `127.0.0.1` listener. A Shared Workspace never uses a
+the ChatGPT Plan of a Personal Tenant is connected through the system browser
+and a separate temporary `127.0.0.1` listener. A Shared Tenant never uses a
 Member's plan. The server holds the pending authorization, PKCE verifier
 and nonce and alone exchanges the returned code. The Desktop client relays
 only the callback URL over its authenticated Aidash session; it never receives
@@ -123,7 +153,7 @@ or stores Plan Tokens.
 
 The listener validates OpenAI's authorization destination and the exact
 loopback callback port/path before opening the browser. It accepts a callback
-once. Switching the Aidash connection, opening another Workspace, logging out or
+once. Switching the Aidash connection, opening another Tenant, logging out or
 cancelling the flow releases it and prevents a late result from attaching
 to a different person. Waiting for OpenAI does not block the native operation
 mutex used by Aidash session refresh.
@@ -149,8 +179,8 @@ Only the bundled main window can invoke the fixed application commands. There
 are no generic HTTP, filesystem, shell, secret-read or opener IPC permissions.
 Native HTTP operations target fixed `/auth` endpoints on the selected profile.
 The external opener accepts the selected server's validated Aidash authorization
-URL or the separately validated OpenAI authorization URL for an active personal
-Plan Connection listener.
+URL, the separately validated OpenAI authorization URL for an active personal
+Plan Connection listener, or the validated page of an External Agent's vendor.
 Remote navigation and new windows are denied. CSP forbids remote scripts,
 frames and forms; remote API data receives no native capabilities.
 
@@ -174,7 +204,10 @@ bash desktop/tests/linux.sh
 `web/desktop-tests` checks the configured desktop CSP with actual HTTP requests
 through the shared transport for both accepted HTTP loopback hosts, as well as
 CSRF, credential destinations, stale answers after a connection or session ends,
-401 refresh and uncertain mutation outcomes. The consent regression starts the production Axum router with a
+401 refresh and uncertain mutation outcomes. It also opens the dashboard with a
+native side in memory (`web/tests/native-side.ts`): servers, invitations,
+notifications and the sign-in to an External Agent. Two more tests compare the
+command allowlists and the error translations with the Rust sources. The consent regression starts the production Axum router with a
 disposable PostgreSQL/NATS fixture and an existing browser session. Real
 Chromium renders and submits the consent page, follows its redirect to each of
 two ephemeral callback ports, and confirms that other loopback ports are blocked.
@@ -232,7 +265,8 @@ Local runs use the real OS store with a separate `dev.aidash.desktop.e2e`
 credential namespace and random profile IDs, then remove their test credentials.
 
 The tests cover startup, unsafe-origin rejection, fixture broker handoff, opening a
-Shared Workspace and its Task, sending a message, every lane of the Board,
+Workspace of a Shared Tenant and its Task, sending a message, every kind of entry on
+the Board, the `show_waiting` command,
 connection changes, cookie omission, denied navigation/opener IPC, and the absence of
 refresh/revoke requests across profile changes and restarts. After a connection
 change they check that the previous server receives no further request and that no

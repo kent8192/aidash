@@ -1,6 +1,7 @@
 /**
- * The JSON of the Workspace API. Fields and enum values are snake_case, times
- * are RFC 3339 strings, and money is in nanocredits (10^9 per credit).
+ * The JSON of the Tenant and Workspace APIs. Fields and enum values are
+ * snake_case, times are RFC 3339 strings, and money is in nanocredits (10^9
+ * per credit).
  */
 export type Json =
   | null
@@ -15,38 +16,148 @@ export type Session = {
   identity_id: string;
   display_name: string | null;
   email: string | null;
+  /** The Personal Tenant that Aidash made at the first sign-in. */
+  default_tenant_id: string;
+  default_workspace_id: string;
 };
 
-// Workspaces ---------------------------------------------------------------
+// Tenants ------------------------------------------------------------------
 
-export type WorkspaceKind = "personal" | "shared";
-export type Workspace = {
+export type TenantKind = "personal" | "shared";
+export type TenantRole = "owner" | "admin" | "member";
+export type TenantSummary = {
   id: string;
   slug: string;
   label: string;
-  kind: WorkspaceKind;
+  kind: TenantKind;
+  /** What the signed-in person is in it. */
+  role: TenantRole;
   owner_identity_id: string;
+  /** What all its Workspaces may spend together; `null` sets no limit. */
+  monthly_budget_nanocredits: number | null;
+  created_at: string;
+  updated_at: string;
+};
+export type TenantUsage = {
+  /** `YYYY-MM`; the Budget starts over each month. */
+  month: string;
+  budget_nanocredits: number | null;
+  reserved_nanocredits: number;
+  settled_nanocredits: number;
+};
+export type TenantDetail = TenantSummary & { usage_summary: TenantUsage };
+export type NewTenant = {
+  label: string;
+  slug?: string;
+  monthly_budget_nanocredits?: number;
+};
+export type CreatedTenant = {
+  tenant: TenantSummary;
+  default_workspace: Workspace;
+};
+export type TenantPatch = {
+  label?: string;
+  monthly_budget_nanocredits?: number | null;
+};
+export type TenantMember = {
+  identity_id: string;
+  role: TenantRole;
+  display_name: string | null;
+  email: string | null;
+  joined_at: string;
+};
+/** Access opens every earlier Task and Artifact, so both people confirm it. */
+export type HistoryDisclosure = { history_disclosure_accepted: true };
+export type NewInvitation = HistoryDisclosure & {
+  role: Exclude<TenantRole, "owner">;
+  /** Restricted Workspaces the person is added to when they accept. */
+  workspace_ids?: string[];
+};
+export type Invitation = { token: string; expires_at: string };
+/** What an invitation is about, for the person who decides whether to join. */
+export type InvitationPreview = {
+  tenant_id: string;
+  tenant_label: string;
+  inviter_name: string | null;
+  role: Exclude<TenantRole, "owner">;
+  /** The Restricted Workspaces that accepting opens as well. */
+  workspace_labels: string[];
+  expires_at: string;
+};
+export type AcceptedInvitation = { tenant_id: string; workspace_id: string };
+
+// Workspaces ---------------------------------------------------------------
+
+/** `restricted` opens a Workspace only to the people added to it. */
+export type WorkspaceAccess = "open" | "restricted";
+export type Workspace = {
+  id: string;
+  tenant_id: string;
+  tenant_kind: TenantKind;
+  slug: string;
+  label: string;
+  access_mode: WorkspaceAccess;
+  /**
+   * Whether this person may read its contents. An administrator also sees the
+   * Restricted Workspaces that they have not joined.
+   */
+  is_member: boolean;
+  my_tenant_role: TenantRole;
   dreaming_enabled: boolean;
   monthly_budget_nanocredits: number | null;
   created_at: string;
   updated_at: string;
 };
-export type WorkspacePatch = Partial<
-  Pick<Workspace, "label" | "dreaming_enabled" | "monthly_budget_nanocredits">
->;
-export type Member = {
-  identity_id: string;
-  role: "owner" | "member";
-  display_name: string | null;
-  email: string | null;
-  joined_at: string;
+export type NewWorkspace = {
+  label: string;
+  slug?: string;
+  access_mode?: WorkspaceAccess;
+  dreaming_enabled?: boolean;
+  monthly_budget_nanocredits?: number | null;
 };
-/** Sharing opens every earlier Task and Artifact, so both people confirm it. */
-export type HistoryDisclosure = { history_disclosure_accepted: true };
-export type Invitation = { token: string; expires_at: string };
+export type WorkspacePatch = Partial<
+  Pick<
+    Workspace,
+    "label" | "access_mode" | "dreaming_enabled" | "monthly_budget_nanocredits"
+  >
+> &
+  /** Opening a Restricted Workspace shows its past to everyone in the Tenant. */
+  Partial<HistoryDisclosure>;
+/** A person who can open one Workspace, with their role in its Tenant. */
+export type Member = TenantMember;
+export type NewMember = HistoryDisclosure & { identity_id: string };
+
+// Inbox --------------------------------------------------------------------
+
+/** What waits for this person, in any Workspace that is open to them. */
+export type InboxItemKind =
+  | "consent"
+  | "judge_question"
+  | "limit_reached"
+  | "budget_exhausted"
+  | "duty_attention"
+  | "connection_reconnect";
+export type InboxItem = {
+  /** The thing that waits, such as the approval, the Duty or the Connection. */
+  id: string;
+  kind: InboxItemKind;
+  tenant_id: string;
+  /** `null` for what belongs to the Tenant, such as a Connection. */
+  workspace_id: string | null;
+  workspace_label: string | null;
+  task_id: string | null;
+  task_title: string | null;
+  summary: string;
+  created_at: string;
+};
+export type InboxResponse = { items: InboxItem[]; total: number };
 
 // Connections and models ---------------------------------------------------
 
+/** The Workspaces whose Runs may use a Connection. */
+export type ConnectionScope =
+  | { kind: "all" }
+  | { kind: "selected"; workspace_ids: string[] };
 export type Connection = {
   id: string;
   /** Scripts call it by this name, which no other live Connection has. */
@@ -56,7 +167,8 @@ export type Connection = {
   account: string | null;
   destinations: string[];
   operations: string[];
-  /** Usable only while active: before that the Owner has to sign in. */
+  workspace_scope: ConnectionScope;
+  /** Usable only while active: before that somebody has to give the secret. */
   state: "pending" | "active" | "needs_reconnection" | "revoked";
   created_at: string;
 };
@@ -65,12 +177,22 @@ export type NewConnection = {
   provider: string;
   destinations: string[];
   operations: string[];
+  workspace_scope: ConnectionScope;
   /** Write-only: no response returns it. */
   credential?: string;
 };
 export type CreatedConnection = Connection & {
-  /** Where the Owner signs in when the provider uses OAuth. */
+  /** Where an administrator signs in when the provider uses OAuth. */
   authorization_url?: string | null;
+};
+export type ConnectionPatch = Partial<
+  Pick<Connection, "name" | "destinations" | "operations" | "workspace_scope">
+>;
+/** Only a person sends it. No response and no Agent ever sees the value. */
+export type ConnectionSecret = {
+  credential: string;
+  /** The hosts the credential may go to, when the person changes them. */
+  destinations?: string[];
 };
 export type Model = {
   id: string;
@@ -79,7 +201,7 @@ export type Model = {
   slug: string;
   label: string;
   provider: string;
-  /** The Connection that pays, or the Owner's ChatGPT Plan. */
+  /** The Connection that pays, or the ChatGPT Plan of a Personal Tenant. */
   source:
     | { kind: "connection"; connection_id: string }
     | { kind: "chatgpt_plan" };
@@ -88,24 +210,72 @@ export type NewModel = Pick<Model, "slug" | "label" | "source">;
 
 // Agents, Skills and Plugins -----------------------------------------------
 
+/** The harness that an External Agent runs in, over ACP. */
+export type AgentHarness = "claude_code" | "codex" | "antigravity";
+/** What does the work of an Agent. Nothing else about the two kinds differs. */
+export type AgentEngine =
+  | { kind: "internal_model"; model_id: string }
+  | {
+      kind: "external_acp";
+      harness: AgentHarness;
+      /** The harness's own name for a model; `null` lets it choose. */
+      model: string | null;
+      /**
+       * The Connection that pays. `null` is the person's own sign-in, which
+       * only a Personal Tenant can use.
+       */
+      connection_id: string | null;
+    };
+/** The engine of a Run, as every view of a Task names it. */
+export type EngineKind =
+  | "internal_model"
+  | "claude_code"
+  | "codex"
+  | "antigravity";
+/** A person's own sign-in to one harness. Only a Personal Tenant has any. */
+export type ExternalAgentProfile = {
+  harness: AgentHarness;
+  state: "pending" | "active" | "needs_reconnection" | "revoked";
+  /** The account it belongs to, once the vendor named one. */
+  account_label: string | null;
+  /** Raised by each sign-in. */
+  credential_generation: number;
+  updated_at: string;
+};
+export type ExternalAgentSignIn = {
+  /** The vendor's page, where the person agrees. */
+  authorization_url: string;
+  expires_at: string;
+};
+/** The page the browser ended on. Its one-time code belongs to one attempt. */
+export type ExternalAgentCallback = { callback_url: string };
+
 export type Agent = {
   id: string;
   version: string;
   name: string;
   description: string;
   instructions: string;
-  model_id: string;
+  engine: AgentEngine;
+  /** Repeats the Model of an internal engine, and is `null` for the others. */
+  model_id: string | null;
   skill_ids: string[];
   plugin_ids: string[];
   removed_default_tools: string[];
   created_at: string;
 };
-export type NewAgent = Omit<Agent, "id" | "version" | "created_at">;
+export type NewAgent = Omit<
+  Agent,
+  "id" | "version" | "model_id" | "created_at"
+>;
+/** A change makes a new version. Runs that started keep the one they have. */
+export type AgentPatch = Partial<NewAgent>;
 export type Skill = {
   id: string;
   version: string;
   name: string;
   description: string;
+  instructions: string;
   created_at: string;
 };
 export type NewSkill = {
@@ -113,6 +283,7 @@ export type NewSkill = {
   description: string;
   instructions: string;
 };
+export type SkillPatch = Partial<NewSkill>;
 
 export type PluginSource =
   | { kind: "marketplace"; plugin_id: string; version: string }
@@ -163,7 +334,7 @@ export type PluginCheck = {
 };
 export type Plugin = {
   id: string;
-  workspace_id: string;
+  tenant_id: string;
   /** The pinned copy. A changed package is another Plugin. */
   package: {
     digest: string;
@@ -185,7 +356,11 @@ export type Plugin = {
   created_at: string;
   updated_at: string;
 };
-export type NewPlugin = { source: PluginSource };
+export type NewPlugin = {
+  source: PluginSource;
+  /** Where an `artifact` source was published. Its bytes are copied over. */
+  workspace_id?: string;
+};
 /** What one Agent's Runs keep in a Plugin that was allowed to keep data. */
 export type PluginData = {
   agent_id: string;
@@ -292,6 +467,12 @@ export type RunPhase =
   | "completed"
   | "stopped"
   | "failed";
+/** Why a Run waits. Without it every wait would look like a slow service. */
+export type RunWaitReason =
+  | "human_question"
+  | "external_operation"
+  | "consent"
+  | "budget";
 export type TaskRun = {
   id: string;
   workspace_id: string;
@@ -300,7 +481,11 @@ export type TaskRun = {
   agent_id: string;
   agent_version: string;
   is_task_local_specialist: boolean;
+  /** Which engine does its work. */
+  engine_kind: EngineKind;
   phase: RunPhase;
+  /** Set exactly while the Run waits. */
+  wait_reason: RunWaitReason | null;
   execution_generation: number;
   lease_holder_worker_id: string | null;
   lease_expires_at: string | null;
@@ -310,15 +495,27 @@ export type TaskRun = {
   scratch_gap_detected: boolean;
 };
 export type TaskDetail = Task & { goals: GoalRevision[]; runs: TaskRun[] };
+/** One saved version of an Agent. */
+export type AgentRef = { agent_id: string; agent_version: string };
 export type NewTask = {
   /** Becomes Goal revision 1; work starts at once. */
   request: string;
   title?: string;
+  /**
+   * Who may take part. Left out, it is the Agents of the Workspace's newest
+   * Task, or any Agent of the Registry before there is a first Task.
+   */
+  agents?: AgentRef[];
+  /** How many Agents start; more join when the work asks for it. */
   initial_participants: number;
+  /** How many Runs may work at the same time, counting the first ones. */
+  max_concurrency: number;
   budget_limit_nanocredits?: number;
   max_judgment_attempts?: number;
   input_file_ids?: string[];
 };
+/** More room wakes the Runs that wait for money. */
+export type TaskPatch = { budget_limit_nanocredits?: number | null };
 export type NewGoal = { text: string; expected_revision: number };
 
 export type BoardEntryKind =
@@ -347,7 +544,8 @@ export type Message = Author & {
 };
 /**
  * What a Message settles while its Task waits for a person. The Requester and
- * the Owner can settle something; from anyone else it is refused.
+ * the Tenant's administrators can settle something; from anyone else it is
+ * refused.
  */
 export type TaskResponse =
   /** Answers the Goal judge, who then examines the submission again. */
@@ -475,6 +673,56 @@ export type Judgment = {
   verdict: Verdict | null;
   started_at: string;
   settled_at: string | null;
+};
+
+// Run Activity -------------------------------------------------------------
+
+export type RunActivityKind =
+  | "dispatch_started"
+  | "dispatch_finished"
+  | "acp_turn_started"
+  | "acp_turn_finished"
+  | "tool_call"
+  | "tool_update"
+  | "plan_update"
+  | "coordination_call"
+  | "notice_delivered"
+  | "source_read";
+/** One thing a Run did. Secrets and sign-in profiles are never in it. */
+export type RunActivityItem = {
+  id: string;
+  run_id: string;
+  /** Counts up inside one Run. */
+  sequence: number;
+  harness_kind: EngineKind;
+  activity_kind: RunActivityKind;
+  label: string;
+  status: string | null;
+  started_at: string;
+  /** `null` while it is still going on. */
+  finished_at: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cost_nanocredits: number | null;
+  /** Bytes of files and Artifacts that reached the model. */
+  source_bytes_read: number;
+  payload: JsonObject;
+};
+/** Everything that happened in one Task, for a view of it over time. */
+export type TaskTimeline = {
+  task: TaskDetail;
+  messages: Message[];
+  claims: WorkClaim[];
+  artifacts: Artifact[];
+  candidates: CompletionCandidate[];
+  judgments: Judgment[];
+  activities: RunActivityItem[];
+};
+/** What `event: state` of the Task's stream carries. */
+export type TaskStreamState = {
+  status: TaskStatus;
+  current_goal_revision: number;
+  runs_updated_at: string;
 };
 
 // Approvals ----------------------------------------------------------------
@@ -664,6 +912,7 @@ export type Script = {
   created_at: string;
 };
 export type NewScript = Omit<Script, "id" | "version" | "created_at">;
+export type ScriptPatch = Partial<NewScript>;
 export type ScriptInvocation = {
   version: string;
   input: Json;
@@ -703,6 +952,8 @@ export type DutyDefinition = {
   /** Keeps only the newest pending value per key; the history stays whole. */
   coalesce_by_key: boolean;
   initial_participants: number;
+  /** How many Runs of one Task may work at the same time. */
+  max_concurrency: number;
   /** For each Task it starts. */
   budget_limit_nanocredits: number | null;
 };
@@ -715,7 +966,7 @@ export type NewAdvanceConsent = {
 };
 export type AdvanceConsent = NewAdvanceConsent & {
   id: string;
-  /** Set when the Owner took it back before its end. */
+  /** Set when an administrator took it back before its end. */
   revoked_at: string | null;
 };
 export type DutyEvent = {
@@ -800,6 +1051,109 @@ export type Usage = {
   workspace: Allowance;
   tasks: TaskUsage[];
   attempts: UsageAttempt[];
+};
+
+// Tenant Configurator -------------------------------------------------------
+
+/** An engine the Configurator itself can run on. */
+export type ConfiguratorEngineOption = {
+  engine: AgentEngine;
+  /** What people call it, such as a Model's name. */
+  label: string;
+};
+export type ConfiguratorStatus = {
+  ready: boolean;
+  /** No engine is usable yet, so the first provider has to be set up. */
+  bootstrap_required: boolean;
+  tenant_kind: TenantKind;
+  available_engines: ConfiguratorEngineOption[];
+  default_engine: ConfiguratorEngineOption | null;
+};
+export type ConfiguratorSession = {
+  id: string;
+  tenant_id: string;
+  title: string;
+  created_by: string;
+  selected_engine: AgentEngine | null;
+  created_at: string;
+  updated_at: string;
+};
+/** One tool that the Configurator ran under the administrator's authority. */
+export type ConfiguratorToolCall = {
+  id: string;
+  name: string;
+  arguments: JsonObject;
+  status: "succeeded" | "failed";
+  /** What the tool answered, or why it refused. */
+  result: Json;
+  started_at: string;
+  finished_at: string;
+};
+export type ConfiguratorDiffField = {
+  /** The field's path inside the item, such as `engine.model`. */
+  field: string;
+  /** `null` for a field that is new, or that went away. */
+  before: string | null;
+  after: string | null;
+};
+/** What one tool call changed about one item. */
+export type ConfiguratorDiff = {
+  tool_call_id: string | null;
+  change: "created" | "updated" | "removed";
+  target_kind:
+    | "model"
+    | "skill"
+    | "agent"
+    | "plugin"
+    | "script"
+    | "connection"
+    | "workspace"
+    | "budget"
+    | "invitation";
+  target_id: string | null;
+  label: string;
+  fields: ConfiguratorDiffField[];
+};
+/** What only a person can do. The Configurator can ask for it, no more. */
+export type ConfiguratorActionCard =
+  | {
+      kind: "secret_input";
+      connection_id: string;
+      name: string;
+      provider: string;
+      suggested_hosts: string[];
+    }
+  | { kind: "issue_webhook_secret"; workspace_id: string; duty_id: string }
+  | {
+      kind: "confirm_purge";
+      target_kind: "tenant" | "workspace";
+      target_id: string;
+      label: string;
+    }
+  | { kind: "bootstrap_connection" };
+export type ConfiguratorMessage = {
+  id: string;
+  session_id: string;
+  sequence: number;
+  author_kind: "person" | "configurator" | "system";
+  author_id: string | null;
+  body: string;
+  tool_calls: ConfiguratorToolCall[];
+  diffs: ConfiguratorDiff[];
+  action_cards: ConfiguratorActionCard[];
+  created_at: string;
+};
+export type ConfiguratorSessionDetail = {
+  session: ConfiguratorSession;
+  messages: ConfiguratorMessage[];
+};
+export type NewConfiguratorSession = {
+  title?: string;
+  selected_engine?: AgentEngine;
+};
+export type NewConfiguratorMessage = {
+  prompt: string;
+  selected_engine?: AgentEngine;
 };
 
 // Live preview --------------------------------------------------------------

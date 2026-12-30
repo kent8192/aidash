@@ -1,55 +1,123 @@
-import type { HistoryDisclosure, Model, Workspace } from "../api/types.ts";
+import type {
+  HistoryDisclosure,
+  TenantSummary,
+  Workspace,
+} from "../api/types.ts";
+import { administers } from "../tenants/model.ts";
 
 /**
- * Only the Owner manages people, Connections, credentials, spending and
- * Dreaming. Every participant works with Tasks, files, Agents and Skills.
+ * Whether the person sees that the Workspace exists but may not read it. Only
+ * an administrator can be in this place, and only joining ends it.
  */
-export function isOwner(workspace: Workspace, identity: string): boolean {
-  return workspace.owner_identity_id === identity;
+export function awaitsJoin(workspace: Workspace): boolean {
+  return !workspace.is_member;
 }
-/** People, ownership and deletion are managed only where others can join. */
-export function managesPeople(workspace: Workspace, identity: string): boolean {
-  return workspace.kind === "shared" && isOwner(workspace, identity);
+/** Its people are picked one by one; an Open one takes the whole Tenant. */
+export function picksPeople(workspace: Workspace): boolean {
+  return (
+    workspace.tenant_kind === "shared" && workspace.access_mode === "restricted"
+  );
 }
-/** A personal Plan pays only in its own person's Personal Workspace. */
-export function offersPlanConnection(
+/**
+ * Whether this person decides about work here: whoever asked for it, or an
+ * Owner or Administrator who can open the Workspace.
+ */
+export function answersFor(
+  requester: string | null | undefined,
   workspace: Workspace,
   identity: string,
 ): boolean {
-  return workspace.kind === "personal" && isOwner(workspace, identity);
+  return (
+    workspace.is_member &&
+    (requester === identity || administers(workspace.my_tenant_role))
+  );
 }
-/** Models a Run here can use; a Shared Workspace never reaches for a Plan. */
-export function usableModels(workspace: Workspace, models: Model[]): Model[] {
-  return workspace.kind === "personal"
-    ? models
-    : models.filter((model) => model.source.kind !== "chatgpt_plan");
+/** A Tenant always keeps a Workspace, so its last one stays. */
+export function mayDelete(
+  workspace: Workspace,
+  workspaces: Workspace[],
+): boolean {
+  return (
+    administers(workspace.my_tenant_role) &&
+    workspaces.some(
+      ({ id, tenant_id }) =>
+        tenant_id === workspace.tenant_id && id !== workspace.id,
+    )
+  );
 }
 
-/** The Personal Workspace first, then Shared ones by name. */
+/** Those open to this person first, each part by name. */
 export function orderWorkspaces(workspaces: Workspace[]): Workspace[] {
   return [...workspaces].sort((left, right) =>
-    left.kind === right.kind
+    left.is_member === right.is_member
       ? left.label.localeCompare(right.label)
-      : left.kind === "personal"
+      : left.is_member
         ? -1
         : 1,
   );
 }
-/** Where a visit starts: the last Workspace while it is open to this person. */
+/**
+ * Where a visit starts: the first of `preferred` that is open to this person,
+ * else any that is.
+ */
 export function startingWorkspace(
   workspaces: Workspace[],
-  remembered: string | null,
+  ...preferred: (string | null)[]
 ): Workspace | null {
-  return (
-    workspaces.find((workspace) => workspace.id === remembered) ??
-    orderWorkspaces(workspaces)[0] ??
-    null
-  );
+  const open = orderWorkspaces(workspaces.filter(({ is_member }) => is_member));
+  for (const id of preferred) {
+    const found = open.find((workspace) => workspace.id === id);
+    if (found) return found;
+  }
+  return open[0] ?? null;
+}
+
+/** Everything open to one person. */
+export type Places = { tenants: TenantSummary[]; workspaces: Workspace[] };
+/** A Tenant, with the Workspace that its work screens show. */
+type Place = {
+  tenant: TenantSummary;
+  /** `null` in a Tenant where the person has joined no Workspace. */
+  workspace: Workspace | null;
+};
+/**
+ * The place an address opens. The Inbox names none, because it covers them
+ * all, so there the place of the last visit stays. `null` says that what the
+ * address names is not open to this person.
+ */
+export function placeOf(
+  { tenants, workspaces }: Places,
+  address: { ws?: string; tenant?: string },
+  remembered: {
+    tenant: string | null;
+    workspace: (tenant: string) => string | null;
+  },
+): Place | null {
+  if (address.ws !== undefined) {
+    const workspace = workspaces.find(({ id }) => id === address.ws);
+    const tenant = tenants.find(({ id }) => id === workspace?.tenant_id);
+    return workspace && tenant ? { tenant, workspace } : null;
+  }
+  const tenant =
+    address.tenant === undefined
+      ? (tenants.find(({ id }) => id === remembered.tenant) ??
+        tenants.find(({ kind }) => kind === "personal") ??
+        tenants[0])
+      : tenants.find(({ id }) => id === address.tenant);
+  if (!tenant) return null;
+  return {
+    tenant,
+    workspace: startingWorkspace(
+      workspaces.filter(({ tenant_id }) => tenant_id === tenant.id),
+      remembered.workspace(tenant.id),
+    ),
+  };
 }
 
 /**
- * What both the inviting Owner and the invited person send. There is nothing
- * to send until they confirm that every earlier Task and Artifact opens up.
+ * What both the person who gives access and the one who takes it send. There
+ * is nothing to send until they confirm that every earlier Task and Artifact
+ * opens up.
  */
 export function historyDisclosure(accepted: boolean): HistoryDisclosure | null {
   return accepted ? { history_disclosure_accepted: true } : null;

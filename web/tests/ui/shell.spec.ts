@@ -1,188 +1,276 @@
+/** The frame around every screen: rail, header, finder, menus and keys. */
 import type { Page } from "@playwright/test";
 import { busyTask } from "../busy-task.ts";
+import { invitationToken, restrictedId } from "../furnished-world.ts";
 import {
-  collection,
-  consent,
-  duty,
-  file,
-  note,
-  operation,
-  personalId,
-  plugin,
-  record,
-  script,
-  sharedId,
-  skill,
   detail,
+  personalId,
+  sharedId,
+  sharedTenant,
+  skill,
+  task,
   taskId,
   uuid,
 } from "../workspace-data.ts";
 import { catchUp, expect, test } from "../workspace-fixture.ts";
-import type { World } from "../workspace-server.ts";
 
-const home = `/w/${sharedId}/tasks`;
-/** The open screen's own heading; the card shown while signing in has one too. */
+const work = `/w/${sharedId}`;
+const setup = `/t/${sharedTenant}`;
+const home = `${work}/tasks`;
+/** The open screen's own heading; the card shown before it has one too. */
 const heading = (page: Page) => page.locator("#main h1");
+const rail = (page: Page) =>
+  page.getByRole("navigation", { name: "Main navigation" });
 
-/** At least one of everything a Workspace can show. */
-function furnish(world: World) {
-  const shelf = busyTask(world);
-  shelf.approvals.push(consent(), operation());
-  shelf.notes.push(note());
-  shelf.files.push(file());
-  shelf.duties.push(duty({ status: "enabled" }));
-  shelf.collections.push(collection());
-  shelf.records.push(record());
-  shelf.scripts.push(script());
-  shelf.skills.push(skill());
-  shelf.plugins.push(plugin());
-}
-const screens = [
-  "tasks",
-  "tasks?new=true",
-  `tasks/${taskId}`,
-  `tasks/${taskId}?view=board`,
-  `tasks/${taskId}?view=artifacts`,
-  `tasks/${taskId}?view=candidates`,
-  `tasks/${taskId}?view=runs`,
-  "approvals",
-  "memory",
-  "files",
-  "duties",
-  "collections",
-  "collections/papers",
-  "scripts",
-  "agents",
-  "plugins",
-  "connections",
-  "usage",
-  "settings",
-];
+test.describe("every address", () => {
+  test.use({ start: "furnished" });
+  const addresses = {
+    "the Inbox": "/inbox",
+    Tasks: `${work}/tasks`,
+    "a new Task": `${work}/tasks?new=true`,
+    "the conversation of a Task": `${work}/tasks/${taskId}`,
+    "the activity of a Task": `${work}/tasks/${taskId}?view=activity`,
+    Duties: `${work}/duties`,
+    Files: `${work}/library`,
+    Memory: `${work}/library?kind=memory`,
+    Collections: `${work}/library?kind=collections`,
+    "one Collection": `${work}/library/collections/papers`,
+    "the whole Registry": `${setup}/registry`,
+    Agents: `${setup}/registry?kind=agents`,
+    Connections: `${setup}/registry?kind=connections&item=${uuid(43)}`,
+    Spending: `${setup}/spending?workspace=${sharedId}`,
+    Settings: `${setup}/settings?workspace=${restrictedId}`,
+    "the Tenant Configurator": `${setup}/registry?configurator=latest`,
+    "a Workspace to join": `/w/${restrictedId}/tasks`,
+    "an invitation": `/invitations/${invitationToken}`,
+    "an address of nothing": `${work}/nowhere`,
+  };
 
-/** What sticks out sideways, apart from tables and code that scroll. */
-const sticksOut = (page: Page) =>
-  page.evaluate(() =>
-    [...document.querySelectorAll<HTMLElement>("body *")]
-      .filter((element) => {
-        const style = getComputedStyle(element);
-        return (
-          element.scrollWidth > element.clientWidth + 1 &&
-          style.clipPath === "none" &&
-          style.overflowX !== "visible" &&
-          style.textOverflow !== "ellipsis" &&
-          !element.matches("pre, input, textarea, select, :has(> table)")
-        );
-      })
-      .map((element) => element.outerHTML.slice(0, 160)),
-  );
-/** Controls that a screen reader would announce without a name. */
-const nameless = async (page: Page) =>
-  (await page.locator("body").ariaSnapshot())
-    .split("\n")
-    .filter((line) =>
-      /^\s*- (button|link|textbox|searchbox|combobox|checkbox|radio|spinbutton|dialog|tab|table|navigation)( \[[^\]]*\])*:?$/.test(
-        line,
-      ),
+  /**
+   * What sticks out sideways, apart from tables and code that scroll, and
+   * from strips that fade out where they go on.
+   */
+  const sticksOut = (page: Page) =>
+    page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>("body *")]
+        .filter((element) => {
+          const style = getComputedStyle(element);
+          return (
+            element.scrollWidth > element.clientWidth + 1 &&
+            style.clipPath === "none" &&
+            style.overflowX !== "visible" &&
+            style.maskImage === "none" &&
+            style.textOverflow !== "ellipsis" &&
+            !element.matches("pre, input, textarea, select, :has(> table)")
+          );
+        })
+        .map((element) => element.outerHTML.slice(0, 160)),
     );
-
-for (const screen of screens)
-  test(`${screen} fits a phone and names its controls in both languages`, async ({
-    page,
-    world,
-  }) => {
-    furnish(world);
-    for (const [locale, width] of [
-      ["en-US", 390],
-      ["ja-JP", 390],
-      ["ja-JP", 1280],
-    ] as const) {
-      await page.setViewportSize({ width, height: 844 });
-      await page.addInitScript(
-        (language) => localStorage.setItem("aidash-locale", language),
-        locale,
+  /** Controls that a screen reader would announce without a name. */
+  const nameless = async (page: Page) =>
+    (await page.locator("body").ariaSnapshot())
+      .split("\n")
+      .filter((line) =>
+        /^\s*- (button|link|textbox|searchbox|combobox|checkbox|radio|slider|spinbutton|dialog|tab|table|navigation)( \[[^\]]*\])*:?$/.test(
+          line,
+        ),
       );
-      await page.goto(`/w/${sharedId}/${screen}`);
-      await expect(heading(page)).toBeVisible();
-      await expect(page.locator("html")).toHaveAttribute("lang", locale);
-      await expect(
-        page.getByText(/^(Loading|読み込み中)/).filter({ visible: true }),
-      ).toHaveCount(0);
-      expect.soft(await sticksOut(page), `${locale} ${width}px`).toEqual([]);
-      expect.soft(await nameless(page), `${locale} ${width}px`).toEqual([]);
-    }
-  });
 
-test("the number keys open the screens, but never while someone types", async ({
+  for (const [name, address] of Object.entries(addresses))
+    test(`${name}: fits a phone and names its controls in both languages`, async ({
+      page,
+    }) => {
+      for (const [locale, width] of [
+        ["en-US", 390],
+        ["ja-JP", 390],
+        ["ja-JP", 1280],
+      ] as const) {
+        await page.setViewportSize({ width, height: 844 });
+        await page.addInitScript(
+          (language) => localStorage.setItem("aidash-locale", language),
+          locale,
+        );
+        await page.goto(address);
+        await expect(page.locator("main h1")).toHaveCount(1);
+        await expect(page.locator("html")).toHaveAttribute("lang", locale);
+        await expect(
+          page.getByText(/^(Loading|読み込み中)/).filter({ visible: true }),
+        ).toHaveCount(0);
+        const where = `${locale} ${width}px`;
+        expect.soft(await sticksOut(page), where).toEqual([]);
+        expect.soft(await nameless(page), where).toEqual([]);
+      }
+    });
+});
+
+test("seven screens in two groups, each with a key, never while someone types", async ({
   page,
 }) => {
   await page.goto(home);
-  const rail = page.getByRole("navigation", { name: "Main navigation" });
-  await expect(rail.getByRole("link")).toHaveCount(7);
-  for (const [index, name] of [
-    "Tasks",
-    "Approvals",
-    "Memory",
-    "Files",
-    "Duties",
-    "Collections",
-    "Scripts",
+  await expect(rail(page).getByRole("link")).toHaveCount(7);
+  await expect(rail(page).getByRole("paragraph")).toHaveText([
+    "Research",
+    "Kestrel Lab",
+  ]);
+  for (const [index, [name, title]] of [
+    ["Inbox", "Inbox · Aidash"],
+    ["Tasks", "Tasks · Research · Aidash"],
+    ["Duties", "Duties · Research · Aidash"],
+    ["Library", "Library · Research · Aidash"],
+    ["Registry", "Registry · Kestrel Lab · Aidash"],
+    ["Spending", "Spending · Kestrel Lab · Aidash"],
+    ["Settings", "Settings · Kestrel Lab · Aidash"],
   ].entries()) {
     await page.keyboard.press(String(index + 1));
     await expect(heading(page)).toHaveText(name);
-    await expect(rail.getByRole("link", { name })).toHaveAttribute(
+    await expect(rail(page).getByRole("link", { name })).toHaveAttribute(
       "aria-current",
       "page",
     );
-    await expect(page).toHaveTitle(`${name} · Research · Aidash`);
+    await expect(page).toHaveTitle(title);
   }
-  await page.keyboard.press("3");
-  await page.getByRole("searchbox").fill("1");
+
+  await page.keyboard.press("4");
+  await page.getByRole("button", { name: "Memory", exact: true }).click();
+  const search = page.getByRole("searchbox");
+  await search.fill("1");
   await page.keyboard.press("1");
-  await expect(page.getByRole("searchbox")).toHaveValue("11");
-  await expect(heading(page)).toHaveText("Memory");
+  await expect(search).toHaveValue("11");
+  await expect(heading(page)).toHaveText("Library");
   await page.getByRole("button", { name: "New note" }).first().click();
   await page.getByRole("dialog").getByRole("button", { name: "Close" }).focus();
   await page.keyboard.press("1");
   await expect(page.getByRole("dialog")).toBeVisible();
-  await expect(page).toHaveURL(/\/memory$/);
+  await expect(page).toHaveURL(/\/library\?kind=memory$/);
 });
 
-test("⌘K finds a Task without the mouse", async ({ page, world }) => {
+test("the rail says its names where there is room, and keeps them elsewhere", async ({
+  page,
+}) => {
+  await page.goto(home);
+  const width = async () => (await rail(page).boundingBox())?.width ?? 0;
+  const label = rail(page).getByText("Spending", { exact: true });
+  await expect(rail(page).getByText("Kestrel Lab")).toBeVisible();
+  expect(await width()).toBeGreaterThan(150);
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await expect(rail(page).getByText("Kestrel Lab")).toBeHidden();
+  expect(await width()).toBeLessThan(60);
+  await rail(page).getByRole("link", { name: "Spending" }).hover();
+  await expect(page.getByRole("tooltip")).toHaveText(/Spending · Kestrel Lab/);
+  await expect(label).toHaveCount(1);
+});
+
+test.describe("one person with one Workspace", () => {
+  test.use({ start: "personal" });
+
+  test("sees no switcher, no kinds and no names of places", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await expect(page).toHaveURL(`/w/${personalId}/tasks`);
+    await expect(page).toHaveTitle("Tasks · Aidash");
+    await expect(rail(page).getByRole("paragraph")).toHaveText([
+      "Work",
+      "Setup",
+    ]);
+    await expect(
+      page.getByRole("button", { name: /^Switch Workspace/ }),
+    ).toHaveCount(0);
+    for (const screen of ["Registry", "Spending", "Settings"]) {
+      await rail(page).getByRole("link", { name: screen }).click();
+      await expect(heading(page)).toHaveText(screen);
+      await expect(page.locator("main").getByRole("heading")).not.toHaveText([
+        /Aki/,
+      ]);
+      await expect(
+        page.locator("main").getByText(/Members|Personal Tenant/),
+      ).toHaveCount(0);
+    }
+    // The way to other people is one entry of the account menu.
+    await page.getByRole("button", { name: "Account settings" }).click();
+    await expect(
+      page.getByRole("button", { name: "Use with other people" }),
+    ).toBeVisible();
+  });
+});
+
+test("⌘K finds Tasks, screens and Registry items everywhere", async ({
+  page,
+  world,
+}) => {
   const shelf = busyTask(world);
   const finished = uuid(21);
   shelf.tasks.push(
     detail({ id: finished, title: "Check the figures", status: "completed" }),
   );
-  await page.goto(`/w/${sharedId}/memory`);
+  world.shelves[personalId].tasks.push({
+    ...task({ id: uuid(23), title: "Plan my holiday" }),
+    workspace_id: personalId,
+    goals: [],
+    runs: [],
+  });
+  world.registries[sharedTenant].skills.push(skill());
+  await page.goto(`${work}/library?kind=memory`);
   await expect(heading(page)).toBeVisible();
   await page.keyboard.press("ControlOrMeta+k");
-  const search = page.getByRole("searchbox", { name: "Find a Task" });
+  const finder = page.getByRole("dialog");
+  const search = finder.getByRole("searchbox", {
+    name: "Find a Task, screen or Agent",
+  });
+  const part = (name: string) => finder.getByRole("group", { name });
   await expect(search).toBeFocused();
+  // Before anything is typed: what is open here, and every screen.
+  await expect(part("Open Tasks").getByRole("link")).toHaveText([
+    "Compare three papers",
+  ]);
+  await expect(part("Screens").getByRole("link")).toHaveCount(9);
   await page.keyboard.press("ArrowDown");
   await expect(
-    page.getByRole("link", { name: "Compare three papers" }),
+    finder.getByRole("link", { name: "Compare three papers" }),
   ).toBeFocused();
   await page.keyboard.press("ArrowDown");
-  await expect(
-    page.getByRole("link", { name: "Check the figures" }),
-  ).toBeFocused();
+  await expect(finder.getByRole("link", { name: "New Task" })).toBeFocused();
   await page.keyboard.press("ArrowUp");
   await page.keyboard.press("ArrowUp");
   await expect(search).toBeFocused();
+
+  // A Task of another Workspace says where it is.
+  await search.fill("holiday");
+  await expect(part("Open Tasks").getByRole("link")).toHaveText([
+    "Plan my holidayAki",
+  ]);
+  // An item of the Registry opens where it stands.
+  await search.fill("cite");
+  await part("Registry")
+    .getByRole("link", { name: /^cite-sources/ })
+    .click();
+  await expect(finder).toBeHidden();
+  await expect(page).toHaveURL(
+    `${setup}/registry?kind=skills&item=${skill().id}`,
+  );
+  await expect(
+    page.getByRole("button", { name: "cite-sources", exact: true }),
+  ).toHaveAttribute("aria-expanded", "true");
+
+  await page.keyboard.press("ControlOrMeta+k");
   await search.fill("figures");
-  await expect(
-    page.getByRole("dialog").getByRole("link", { name: "Compare" }),
-  ).toHaveCount(0);
-  await page.keyboard.press("ArrowDown");
+  await expect(part("Open Tasks")).toHaveCount(0);
+  await expect(part("Finished Tasks").getByRole("link")).toHaveCount(1);
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(new RegExp(`/tasks/${finished}`));
   await expect(page).toHaveTitle("Check the figures · Research · Aidash");
+
+  await page.keyboard.press("ControlOrMeta+k");
+  await search.fill("no such thing");
+  await expect(finder.getByRole("status")).toHaveText(
+    "Nothing matches. Try fewer words.",
+  );
 });
 
 test("the keyboard skips to the content and returns from a dialog", async ({
   page,
 }) => {
-  await page.goto(home);
+  await page.goto(`${work}/duties`);
   await expect(heading(page)).toBeVisible();
   await page.keyboard.press("Tab");
   await expect(
@@ -191,7 +279,7 @@ test("the keyboard skips to the content and returns from a dialog", async ({
   await page.keyboard.press("Enter");
   await expect(page.locator("#main")).toBeFocused();
 
-  await page.goto(`/w/${sharedId}/memory`);
+  await page.goto(`${work}/library?kind=memory`);
   const add = page.getByRole("button", { name: "New note" }).first();
   await add.focus();
   await page.keyboard.press("Enter");
@@ -210,48 +298,53 @@ test("the keyboard skips to the content and returns from a dialog", async ({
 test("theme and language hold after a reload", async ({ page }) => {
   await page.goto(home);
   const root = page.locator("html");
-  const theme = await root.getAttribute("data-theme");
-  const other = theme === "dark" ? "light" : "dark";
-  await page.getByRole("button", { name: `Switch to ${other} theme` }).click();
-  await expect(root).toHaveAttribute("data-theme", other);
   await page.getByRole("button", { name: "Account settings" }).click();
+  const theme = (name: string) => page.getByRole("radio", { name });
+  await theme("Light").check();
+  await expect(root).toHaveAttribute("data-theme", "light");
+  await theme("Dark").check();
+  await expect(root).toHaveAttribute("data-theme", "dark");
+  await theme("Light").check();
   await page.getByTestId("language-selector").selectOption("ja-JP");
   await expect(root).toHaveAttribute("lang", "ja-JP");
   await page.reload();
   await expect(root).toHaveAttribute("lang", "ja-JP");
-  await expect(root).toHaveAttribute("data-theme", other);
+  await expect(root).toHaveAttribute("data-theme", "light");
   await expect(heading(page)).toHaveText("タスク");
 });
 
-test("a phone reaches every screen from its menu", async ({ page, world }) => {
+test("a phone reaches every screen and place from its menu", async ({
+  page,
+  world,
+}) => {
   busyTask(world);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(home);
   await page.getByRole("button", { name: "Menu" }).click();
-  const menu = page.getByRole("dialog");
-  for (const name of [
+  const menu = page.getByRole("dialog", { name: "Menu" });
+  await expect(menu.getByRole("navigation").getByRole("link")).toHaveText([
+    "Inbox",
     "Tasks",
-    "Approvals",
-    "Memory",
-    "Files",
     "Duties",
-    "Collections",
-    "Scripts",
-    "Agents and Skills",
-    "Plugins",
-    "Connections and models",
-    "Budget and usage",
-    "Workspace",
-  ])
-    await expect(
-      menu.getByRole("link", { name, exact: true }).first(),
-    ).toBeVisible();
-  await menu.getByRole("link", { name: "Budget and usage" }).click();
+    "Library",
+    "Registry",
+    "Spending",
+    "Settings",
+  ]);
+  await expect(menu.getByRole("link", { name: "New Task" })).toBeVisible();
+  await expect(
+    menu.getByRole("button", { name: "Log out on this device" }),
+  ).toBeVisible();
+  await menu.getByRole("link", { name: "Spending" }).click();
   await expect(menu).toBeHidden();
-  await expect(heading(page)).toHaveText("Budget and usage");
+  await expect(heading(page)).toHaveText("Spending");
   await page.getByRole("button", { name: "Menu" }).click();
-  await menu.getByRole("link", { name: "Compare three papers" }).click();
-  await expect(page).toHaveURL(new RegExp(`/tasks/${taskId}`));
+  await menu
+    .getByRole("group", { name: "Aki" })
+    .getByRole("link", { name: "Aki" })
+    .click();
+  await expect(page).toHaveURL(`/w/${personalId}/tasks`);
+  await expect(menu).toBeHidden();
 });
 
 test("a lost server is said once, and the screen catches up by itself", async ({
@@ -261,21 +354,21 @@ test("a lost server is said once, and the screen catches up by itself", async ({
   busyTask(world);
   await page.goto(home);
   const status = page.getByRole("banner").getByRole("status");
-  await expect(status).toHaveText("Up to date");
+  const row = (name: string) =>
+    page.locator("#main").getByRole("link", { name });
+  await expect(row("Compare three papers")).toBeVisible();
+  // Nothing says that everything is as it should be.
+  await expect(status).toBeEmpty();
   world.down = true;
   await catchUp(page);
   await expect(status).toHaveText("Reconnecting…");
   // What was there stays readable.
-  await expect(
-    page.locator("#main").getByRole("link", { name: "Compare three papers" }),
-  ).toBeVisible();
+  await expect(row("Compare three papers")).toBeVisible();
   world.shelves[sharedId].tasks[0].title = "Compare four papers";
   world.down = false;
   await catchUp(page);
-  await expect(status).toHaveText("Up to date");
-  await expect(
-    page.locator("#main").getByRole("link", { name: "Compare four papers" }),
-  ).toBeVisible();
+  await expect(status).toBeEmpty();
+  await expect(row("Compare four papers")).toBeVisible();
 });
 
 test("a person at work keeps the session, an open page alone does not", async ({
@@ -286,8 +379,8 @@ test("a person at work keeps the session, an open page alone does not", async ({
   await expect(heading(page)).toHaveText("Tasks");
   await catchUp(page);
   expect(world.activity).toBe(0);
-  await page.keyboard.press("3");
-  await expect(heading(page)).toHaveText("Memory");
+  await page.keyboard.press("5");
+  await expect(heading(page)).toHaveText("Registry");
   await expect.poll(() => world.activity).toBe(1);
   // One report covers the next seconds, however much somebody types.
   await page.getByRole("searchbox").pressSequentially("papers");
@@ -321,8 +414,17 @@ for (const [button, route] of [
 test("an address that leads nowhere says so and offers a way on", async ({
   page,
 }) => {
-  await page.goto(`/w/${personalId}/nowhere`);
-  await expect(heading(page)).toHaveText("Page not found");
+  for (const [address, frame] of [
+    [`/w/${personalId}/nowhere`, 1],
+    // These screens are parts of others now, and nothing pretends otherwise.
+    [`${work}/approvals`, 1],
+    [`${setup}/configurator`, 1],
+    ["/nowhere", 0],
+  ] as const) {
+    await page.goto(address);
+    await expect(page.locator("main h1")).toHaveText("Page not found");
+    await expect(rail(page)).toHaveCount(frame);
+  }
   await page.getByRole("link", { name: "Go to Tasks" }).click();
   await expect(heading(page)).toHaveText("Tasks");
 });

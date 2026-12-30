@@ -20,6 +20,12 @@ export const pairClass = "grid min-w-0 gap-4 sm:grid-cols-2";
 export const inlineFormClass =
   "flex min-w-0 flex-wrap items-end gap-2 max-sm:[&>*]:w-full";
 
+/** Sentences in a row, which only some languages put a space between. */
+export function Sentences({ of }: { of: string[] }) {
+  const { locale } = useI18n();
+  return of.join(locale === "ja-JP" ? "" : " ");
+}
+
 /** Secondary explanatory copy under a field, section or list. Pass `role="status"` when it reflects live state. */
 export function Hint({ className, ...props }: ComponentProps<"p">) {
   return (
@@ -454,12 +460,12 @@ export function Section({
   title: string;
   description?: ReactNode;
   action?: ReactNode;
-  /** Heading level; use 3 inside dialogs whose title is the h2. */
-  level?: 2 | 3;
+  /** Heading level; one more than the heading it stands under. */
+  level?: 2 | 3 | 4;
   className?: string;
   children: ReactNode;
 }) {
-  const Heading = level === 3 ? "h3" : "h2";
+  const Heading = `h${level}` as const;
   return (
     <section
       className={cn(

@@ -93,6 +93,8 @@ test("the judge's open question comes from its last adopted verdict", () => {
   ]);
   assert.deepEqual(openQuestion([held], [asked, discarded]), {
     candidate_id: held.id,
+    judgment_id: asked.id,
+    asked_at: asked.settled_at,
     question: "Which year counts?",
     reason: "The Goal names none.",
   });

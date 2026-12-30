@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { ChevronRight, ListChecks, Plus } from "lucide-react";
+import { ChevronRight, Plus } from "lucide-react";
 import { useState } from "react";
 import { queries } from "../api/queries";
 import type { Task } from "../api/types";
@@ -9,7 +9,6 @@ import { FilterTabs } from "../components/filter-tabs";
 import { Loaded } from "../components/form";
 import {
   Dot,
-  EmptyState,
   MainColumn,
   RowList,
   ScreenHeader,
@@ -19,7 +18,6 @@ import { SearchInput } from "../components/search-input";
 import { Button } from "../components/ui/button";
 import { formatDateTime, formatRelative } from "../format";
 import { usePeople } from "../people";
-import { shellCopy } from "../shell/copy";
 import { localized, useCopy, useI18n } from "../ui";
 import { useNow } from "../use-now";
 import { useWorkspace } from "../workspaces/context";
@@ -31,7 +29,7 @@ import {
   taskTone,
   type TaskFilter,
 } from "./model";
-import { emptyDraft, NewTaskDialog } from "./new-task";
+import { NewTaskDialog, NewTaskForm } from "./new-task";
 
 const text = localized<{
   title: string;
@@ -40,10 +38,11 @@ const text = localized<{
   filters: Record<TaskFilter, string>;
   search: string;
   none: string;
-  empty: string;
-  emptyBody: string;
+  first: string;
+  firstBody: string;
   revision: (revision: number) => string;
   duty: string;
+  decisions: (count: number) => string;
 }>(
   {
     title: "Tasks",
@@ -57,11 +56,13 @@ const text = localized<{
     },
     search: "Find a Task by its title",
     none: "No Task matches.",
-    empty: "No Tasks yet",
-    emptyBody:
+    first: "Start with one Task",
+    firstBody:
       "Describe what you want done. Several Agents take it on together, and you follow them in one conversation.",
     revision: (revision) => `Goal revision ${revision}`,
     duty: "From a Duty",
+    decisions: (count) =>
+      count === 1 ? "1 call waits for you" : `${count} calls wait for you`,
   },
   {
     title: "タスク",
@@ -75,11 +76,12 @@ const text = localized<{
     },
     search: "タイトルで探す",
     none: "一致するタスクがありません。",
-    empty: "タスクはまだありません",
-    emptyBody:
+    first: "最初のタスクを始めましょう",
+    firstBody:
       "してほしいことを書いてください。複数のエージェントが一緒に取り組み、進み具合は 1 つの会話で追えます。",
     revision: (revision) => `ゴール第 ${revision} 版`,
     duty: "職務から開始",
+    decisions: (count) => `判断待ちの外部操作 ${count} 件`,
   },
 );
 
@@ -93,17 +95,22 @@ export function TasksPage() {
   const decisions = decisionsByTask(approvals.data ?? []);
   const [filter, setFilter] = useState<TaskFilter>("open");
   const [query, setQuery] = useState("");
-  const [draft, setDraft] = useState(emptyDraft);
-  const create = () => navigate({ search: { new: true } });
+  const some = tasks.data !== undefined && tasks.data.length > 0;
   return (
     <>
       <ScreenHeader
         title={copy.title}
         actions={
-          <Button type="button" size="sm" onClick={() => void create()}>
-            <Plus aria-hidden />
-            {copy.add}
-          </Button>
+          some && (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => void navigate({ search: { new: true } })}
+            >
+              <Plus aria-hidden />
+              {copy.add}
+            </Button>
+          )
         }
       />
       <MainColumn wide>
@@ -111,18 +118,17 @@ export function TasksPage() {
           {(all) => {
             if (all.length === 0)
               return (
-                <EmptyState
-                  icon={<ListChecks />}
-                  title={copy.empty}
-                  action={
-                    <Button type="button" onClick={() => void create()}>
-                      <Plus aria-hidden />
-                      {copy.add}
-                    </Button>
-                  }
-                >
-                  {copy.emptyBody}
-                </EmptyState>
+                <section className="grid min-w-0 max-w-3xl gap-6 pt-2 md:pt-6">
+                  <div className="grid gap-1.5">
+                    <h2 className="text-lg font-semibold tracking-tight">
+                      {copy.first}
+                    </h2>
+                    <p className="max-w-[68ch] text-[13px] leading-relaxed text-muted-foreground">
+                      {copy.firstBody}
+                    </p>
+                  </div>
+                  <NewTaskForm />
+                </section>
               );
             const shown = filterTasks(all, filter, query, decisions);
             return (
@@ -165,10 +171,9 @@ export function TasksPage() {
           }}
         </Loaded>
       </MainColumn>
-      {creating && (
+      {/* Without any Task the form is on the screen itself. */}
+      {creating && some && (
         <NewTaskDialog
-          draft={draft}
-          setDraft={setDraft}
           close={() => void navigate({ search: {}, replace: true })}
         />
       )}
@@ -178,9 +183,9 @@ export function TasksPage() {
 
 function TaskRow({ task, decisions }: { task: Task; decisions: number }) {
   const copy = useCopy(text);
-  const { pending } = useCopy(shellCopy);
   const words = useCopy(taskWords);
   const { locale } = useI18n();
+  const { workspace } = useWorkspace();
   const { nameOf } = usePeople();
   const now = useNow(30_000);
   return (
@@ -195,11 +200,13 @@ function TaskRow({ task, decisions }: { task: Task; decisions: number }) {
           {task.title}
         </span>
         <span className="flex flex-wrap gap-x-2 text-[11px] text-faint">
-          <span>{nameOf(task.requester_identity_id)}</span>
+          {workspace.tenant_kind === "shared" && (
+            <span>{nameOf(task.requester_identity_id)}</span>
+          )}
           <span>{copy.revision(task.current_goal_revision)}</span>
           {task.duty_event_id && <span>{copy.duty}</span>}
           {isOpen(task) && decisions > 0 && (
-            <span className="text-warning">{pending(decisions)}</span>
+            <span className="text-warning">{copy.decisions(decisions)}</span>
           )}
           <time
             dateTime={task.updated_at}

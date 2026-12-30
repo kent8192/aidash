@@ -11,11 +11,14 @@ import {
 } from "./gcip-sdk";
 import { clearEnrollIntent, hasEnrollIntent } from "./gcip-intent";
 import {
+  EMAIL_UNVERIFIED,
   ENROLLMENT_REQUIRED,
   SECOND_FACTOR_REQUIRED,
   SECOND_FACTOR_UNSUPPORTED,
-} from "./gcip-second-factor";
+} from "./gcip-errors";
+import { federatedWays } from "./gcip-providers";
 import { clearGcipStorage } from "./gcip-storage";
+import { QrCode } from "./qr-code";
 import type { Locale } from "@/ui";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -38,7 +41,10 @@ const copy = {
     resendError:
       "Unable to send the verification email. Enter your password and try again.",
     verified: "Your email is already verified. Sign in to continue.",
-    provider: "Continue with",
+    unverified:
+      "Your email is not verified yet. Open the link we sent you, or enter your password and resend the email.",
+    provider: (name: string) => `Continue with ${name}`,
+    opening: (name: string) => `Opening ${name}…`,
     error: "Sign-in failed. Please try again.",
     loading: "Loading sign-in…",
     notFound:
@@ -48,10 +54,11 @@ const copy = {
       "Enter the 6-digit code from your authenticator app to finish signing in.",
     enrollTitle: "Set up two-step verification",
     enrollHint:
-      "This sign-in requires a second step. Add this key to an authenticator app, then enter the 6-digit code it shows.",
+      "This sign-in requires a second step. Scan the code with an authenticator app, then enter the 6 digits it shows.",
     enrollOptional:
-      "Add this key to an authenticator app, then enter the 6-digit code it shows.",
-    secret: "Setup key",
+      "Scan the code with an authenticator app, then enter the 6 digits it shows.",
+    qr: "QR code for the authenticator app",
+    secret: "Or type this setup key",
     openApp: "Open in authenticator app",
     preparing: "Preparing two-step verification…",
     code: "Verification code",
@@ -83,7 +90,10 @@ const copy = {
     resendError:
       "確認メールを送信できませんでした。パスワードを入力して、もう一度お試しください。",
     verified: "メールアドレスは確認済みです。サインインしてください。",
-    provider: "続ける",
+    unverified:
+      "メールアドレスの確認がまだ済んでいません。届いたメールのリンクを開くか、パスワードを入力して確認メールを再送してください。",
+    provider: (name: string) => `${name} で続ける`,
+    opening: (name: string) => `${name} を開いています…`,
     error: "サインインできませんでした。もう一度お試しください。",
     loading: "サインインを準備中…",
     notFound:
@@ -93,10 +103,11 @@ const copy = {
       "認証アプリに表示される 6 桁のコードを入力して、サインインを完了してください。",
     enrollTitle: "2 段階認証を設定",
     enrollHint:
-      "このサインインには 2 段階認証が必要です。このキーを認証アプリに追加し、表示される 6 桁のコードを入力してください。",
+      "このサインインには 2 段階認証が必要です。QR コードを認証アプリで読み取り、表示される 6 桁のコードを入力してください。",
     enrollOptional:
-      "このキーを認証アプリに追加し、表示される 6 桁のコードを入力してください。",
-    secret: "設定キー",
+      "QR コードを認証アプリで読み取り、表示される 6 桁のコードを入力してください。",
+    qr: "認証アプリ用の QR コード",
+    secret: "読み取れない場合は、この設定キーを入力",
     openApp: "認証アプリで開く",
     preparing: "2 段階認証を準備中…",
     code: "確認コード",
@@ -117,10 +128,18 @@ const copy = {
 } as const;
 type Message =
   | "verification"
+  | "unverified"
   | "verificationFailed"
   | "resendError"
   | "verified"
   | "error";
+/** Only these say that there is an address left to verify. */
+const awaitsVerification: Message[] = [
+  "verification",
+  "verificationFailed",
+  "unverified",
+  "resendError",
+];
 type CodeError =
   | "wrongCode"
   | "expired"
@@ -210,6 +229,21 @@ async function federated(
     return client.redirect(provider, loginHint);
   }
 }
+/** Marks a transaction whose only provider was opened without asking. */
+const OPENED_KEY = "aidash.gcip.opened";
+/**
+ * Whether to go straight to the only provider. It happens once for each
+ * transaction: someone who comes back without signing in gets the button.
+ */
+function mayOpenDirectly(state: string): boolean {
+  try {
+    if (sessionStorage.getItem(OPENED_KEY) === state) return false;
+    sessionStorage.setItem(OPENED_KEY, state);
+    return true;
+  } catch {
+    return false;
+  }
+}
 export default function GcipSignIn({
   locale,
   setLocale,
@@ -246,6 +280,8 @@ export default function GcipSignIn({
   const [email, setEmail] = useState(loginHint);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  /** The only provider, while the page goes there by itself. */
+  const [opening, setOpening] = useState<string>();
   // Store the copy key, not localized text, so the redirect recovery effect
   // never depends on the locale and a language switch re-renders the notice.
   const [message, setMessage] = useState<Message>();
@@ -302,9 +338,22 @@ export default function GcipSignIn({
       let failed = false;
       let held: unknown;
       const client = createClient(loaded, { enroll });
+      const [only, ...others] = federatedWays(loaded.providers);
+      const alone =
+        others.length === 0 && !loaded.providers.includes("password");
       try {
         const token = await client.redirectResult();
         if (token) destination = await exchange(state, token);
+        else if (
+          only &&
+          alone &&
+          !controller.signal.aborted &&
+          mayOpenDirectly(state)
+        ) {
+          setOpening(only.name);
+          // A popup would need a click first; this leaves the page.
+          await client.redirect(only.id, loginHint || undefined);
+        }
       } catch (error) {
         if (stepOf(error)) held = error;
         else failed = true;
@@ -318,6 +367,7 @@ export default function GcipSignIn({
         return;
       }
       if (controller.signal.aborted) return;
+      setOpening(undefined);
       setConfig(loaded);
       if (held) hold(client, held);
       else if (failed) setMessage("error");
@@ -332,7 +382,7 @@ export default function GcipSignIn({
     return () => controller.abort();
     // `hold` and `leave` only touch state and refs that outlive an effect run.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state, enroll]);
+  }, [state, enroll, loginHint]);
   const authenticate = async (
     provider?: string,
     action: "sign-in" | "register" | "resend" = "sign-in",
@@ -364,7 +414,14 @@ export default function GcipSignIn({
       window.location.assign(destination);
     } catch (error) {
       held = client !== undefined && hold(client, error);
-      if (!held) setMessage(action === "resend" ? "resendError" : "error");
+      if (!held)
+        setMessage(
+          codeOf(error) === EMAIL_UNVERIFIED
+            ? "unverified"
+            : action === "resend"
+              ? "resendError"
+              : "error",
+        );
     } finally {
       setPassword("");
       if (!held) await release(client).catch(() => {});
@@ -409,6 +466,7 @@ export default function GcipSignIn({
       setBusy(false);
     }
   };
+  const ways = federatedWays(config?.providers ?? []);
   const field = "grid gap-1.5 text-xs font-medium text-muted-foreground";
   return (
     <AuthCard
@@ -516,6 +574,7 @@ export default function GcipSignIn({
           {step === "enroll" &&
             (enrollment ? (
               <div className="grid gap-1.5 text-xs font-medium text-muted-foreground">
+                <QrCode value={enrollment.uri} label={text.qr} />
                 {text.secret}
                 <code
                   data-testid="totp-secret"
@@ -566,21 +625,19 @@ export default function GcipSignIn({
         </form>
       ) : config ? (
         <div className="grid gap-4">
-          {config.providers.some((id) => id !== "password") && (
+          {ways.length > 0 && (
             <div className="grid gap-1.5">
-              {config.providers
-                .filter((id) => id !== "password")
-                .map((id) => (
-                  <Button
-                    key={id}
-                    variant="outline"
-                    size="lg"
-                    disabled={busy}
-                    onClick={() => void authenticate(id)}
-                  >
-                    {text.provider} {id === "google.com" ? "Google" : id}
-                  </Button>
-                ))}
+              {ways.map(({ id, name }) => (
+                <Button
+                  key={id}
+                  variant="outline"
+                  size="lg"
+                  disabled={busy}
+                  onClick={() => void authenticate(id)}
+                >
+                  {text.provider(name)}
+                </Button>
+              ))}
             </div>
           )}
           {config.providers.includes("password") && (
@@ -626,21 +683,25 @@ export default function GcipSignIn({
                     {text.register}
                   </Button>
                 )}
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={busy || !email || !password}
-                  onClick={() => void authenticate(undefined, "resend")}
-                >
-                  {text.resend}
-                </Button>
+                {message && awaitsVerification.includes(message) && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={busy || !email || !password}
+                    onClick={() => void authenticate(undefined, "resend")}
+                  >
+                    {text.resend}
+                  </Button>
+                )}
               </div>
             </form>
           )}
         </div>
       ) : (
-        !message && <Loading>{text.loading}</Loading>
+        !message && (
+          <Loading>{opening ? text.opening(opening) : text.loading}</Loading>
+        )
       )}
       {codeError && (
         <Notice role="alert" id="totp-error">

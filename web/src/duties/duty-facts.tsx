@@ -75,6 +75,7 @@ export function DutyFacts({
     filter_script_tool_id: filter,
     coalesce_by_key,
     initial_participants,
+    max_concurrency,
     budget_limit_nanocredits: limit,
   } = definition;
   const bringsEvents = trigger.trigger_kind !== "schedule";
@@ -100,6 +101,7 @@ export function DutyFacts({
       </Loaded>,
     ],
     [words.participants, initial_participants, true],
+    [words.concurrency, max_concurrency, true],
     [
       words.limit,
       limit === null

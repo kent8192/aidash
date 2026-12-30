@@ -1,4 +1,5 @@
 import type { WorkspaceFile } from "../api/types.ts";
+import { matcher } from "../search.ts";
 
 /** Where a file goes: its own name, under the folder the person named. */
 export function pathIn(folder: string, name: string): string {
@@ -22,11 +23,8 @@ export function findFiles(
   files: WorkspaceFile[],
   query: string,
 ): WorkspaceFile[] {
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const finds = matcher(query);
   return files
-    .filter((file) => {
-      const path = file.path.toLowerCase();
-      return words.every((word) => path.includes(word));
-    })
+    .filter(({ path }) => finds(path))
     .sort((left, right) => left.path.localeCompare(right.path));
 }

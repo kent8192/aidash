@@ -95,11 +95,18 @@ test("a trial calls only tools of servers the workflow needs", () => {
 });
 
 test("an address names an Artifact by its exact version, or not at all", () => {
-  const search = { task: uuid(20), artifact: uuid(500), version: 2 };
+  const search = {
+    workspace: uuid(11),
+    task: uuid(20),
+    artifact: uuid(500),
+    version: 2,
+  };
   assert.deepEqual(pluginSearch({ ...search, other: "x" }), search);
   assert.deepEqual(pluginSearch({ ...search, version: "2" }), {});
   assert.deepEqual(pluginSearch({ ...search, version: 1.5 }), {});
-  assert.deepEqual(pluginSearch({ task: search.task, version: 2 }), {});
+  // The Registry belongs to the Tenant, so the Workspace has to be named.
+  for (const part of ["workspace", "task", "artifact"])
+    assert.deepEqual(pluginSearch({ ...search, [part]: undefined }), {}, part);
 });
 
 test("a GitHub source names a commit and stays inside its directory", () => {

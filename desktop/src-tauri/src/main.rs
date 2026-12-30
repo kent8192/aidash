@@ -6,6 +6,7 @@ mod credentials;
 #[cfg(feature = "e2e")]
 mod e2e;
 mod external_agent_sign_in;
+mod notices;
 mod plan_connections;
 mod preview;
 mod profiles;
@@ -455,6 +456,7 @@ fn main() {
 			}
 		}))
 		.plugin(tauri_plugin_opener::init())
+		.plugin(tauri_plugin_notification::init())
 		.setup(|app| {
 			#[cfg(feature = "e2e")]
 			let path = e2e::profiles_path()?;
@@ -507,7 +509,8 @@ fn main() {
 			plan_cancel,
 			external_agent_sign_in_wait,
 			external_agent_sign_in_cancel,
-			open_preview_url
+			open_preview_url,
+			notices::show_waiting
 		])
 		.run(tauri::generate_context!())
 		.expect("run Aidash Desktop");

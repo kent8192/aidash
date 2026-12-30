@@ -1,26 +1,25 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
-import { queries } from "../api/queries";
-import type { Model } from "../api/types";
+import { refreshRegistry, registry } from "../api/queries";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
 import { formClass } from "../components/patterns";
 import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
+import { useTenant } from "../tenants/context";
 import { Field, localized, Modal, useCopy } from "../ui";
-import { useWorkspace } from "../workspaces/context";
-import { NAME_MAX, workingConnections } from "./model";
+import { NAME_MAX, newModel, workingConnections } from "./model";
 import { usePlanOffer } from "./use-plan-offer";
 
 const text = localized(
   {
-    title: "Add a model",
+    title: "Add a Model",
     label: "Name",
     slug: "Model ID",
     slugHint: "As the provider writes it, such as openai/gpt-6.3.",
     source: "Paid through",
     choose: "Choose…",
     plan: "Your ChatGPT Plan",
-    add: "Add model",
+    add: "Add Model",
   },
   {
     title: "モデルを追加",
@@ -35,30 +34,50 @@ const text = localized(
 );
 const PLAN = "chatgpt_plan";
 
-/** Makes a model of one Connection available to the Workspace's Agents. */
+/** Which model of a provider, and what people call it. `newModel` reads it. */
+export function ModelFields() {
+  const copy = useCopy(text);
+  return (
+    <>
+      <Field label={copy.slug} hint={copy.slugHint}>
+        <Input
+          name="slug"
+          required
+          autoComplete="off"
+          spellCheck={false}
+          className="font-mono"
+        />
+      </Field>
+      <Field label={copy.label}>
+        <Input name="label" required maxLength={NAME_MAX} autoComplete="off" />
+      </Field>
+    </>
+  );
+}
+
+/** Makes a model of one Connection available to the Tenant's Agents. */
 export function ModelDialog({ close }: { close: () => void }) {
   const copy = useCopy(text);
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
+  const { tenant } = useTenant();
   const plan = usePlanOffer();
-  const connections = useQuery(queries.connections(workspace.id));
+  const connections = useQuery(registry.connections(tenant.id));
   const add = useMutation({
     mutationFn: (form: FormData) => {
       const source = String(form.get("source"));
-      return api.models.create(workspace.id, {
-        label: String(form.get("label")).trim(),
-        slug: String(form.get("slug")).trim(),
-        source: (source === PLAN
-          ? { kind: PLAN }
-          : {
-              kind: "connection",
-              connection_id: source,
-            }) satisfies Model["source"],
-      });
+      return api.models.create(
+        tenant.id,
+        newModel(
+          form,
+          source === PLAN
+            ? { kind: PLAN }
+            : { kind: "connection", connection_id: source },
+        ),
+      );
     },
     onSuccess: async () => {
       close();
-      await client.invalidateQueries(queries.models(workspace.id));
+      await refreshRegistry(client, tenant.id, "models");
     },
   });
   return (
@@ -82,23 +101,7 @@ export function ModelDialog({ close }: { close: () => void }) {
             </Field>
           )}
         </Loaded>
-        <Field label={copy.slug} hint={copy.slugHint}>
-          <Input
-            name="slug"
-            required
-            autoComplete="off"
-            spellCheck={false}
-            className="font-mono"
-          />
-        </Field>
-        <Field label={copy.label}>
-          <Input
-            name="label"
-            required
-            maxLength={NAME_MAX}
-            autoComplete="off"
-          />
-        </Field>
+        <ModelFields />
         <FormFooter
           label={copy.add}
           pending={add.isPending}

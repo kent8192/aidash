@@ -11,7 +11,10 @@ fn main() {
 			"plan_listen",
 			"plan_wait",
 			"plan_cancel",
+			"external_agent_sign_in_wait",
+			"external_agent_sign_in_cancel",
 			"open_preview_url",
+			"show_waiting",
 		]),
 	))
 	.expect("build desktop application");

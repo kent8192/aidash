@@ -17,8 +17,6 @@ type Words = {
   operationName: string;
   target: string;
   arguments: string;
-  digest: string;
-  task: string;
   run: string;
   asked: string;
   sent: string;
@@ -62,8 +60,6 @@ export const approvalWords = localized<Words>(
     operationName: "Operation",
     target: "Target",
     arguments: "Arguments",
-    digest: "Digest of the arguments",
-    task: "Task",
     run: "Run",
     asked: "Asked",
     sent: "Sent",
@@ -105,8 +101,6 @@ export const approvalWords = localized<Words>(
     operationName: "操作",
     target: "対象",
     arguments: "引数",
-    digest: "引数のダイジェスト",
-    task: "タスク",
     run: "Run",
     asked: "依頼日時",
     sent: "送信日時",

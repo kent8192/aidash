@@ -1,9 +1,13 @@
 /** The Workspaces that both native desktop suites open. */
 import { busyTask } from "../../web/tests/busy-task.ts";
-import { sharedId, taskId } from "../../web/tests/workspace-data.ts";
+import {
+  personalTenant,
+  sharedId,
+  taskId,
+} from "../../web/tests/workspace-data.ts";
 import { answer, newWorld } from "../../web/tests/workspace-server.ts";
 
-/** A person's own Workspace, and a shared one with a Task under way. */
+/** One's own Workspace, and one in a Shared Tenant with a Task under way. */
 export function desktopWorld(sharedLabel = "Research") {
   const world = newWorld();
   busyTask(world);
@@ -18,6 +22,7 @@ const workspaceReads = [
   "connections",
   "models",
   "agents",
+  "files",
   "usage",
 ];
 const taskReads = [
@@ -34,7 +39,10 @@ export function desktopScene() {
   const world = desktopWorld();
   const paths = [
     "/api/session",
+    "/api/tenants",
     "/api/workspaces",
+    "/api/inbox",
+    `/api/tenants/${personalTenant}/external-agent-profiles`,
     ...world.workspaces.flatMap(({ id }) =>
       workspaceReads.map((read) => `/api/workspaces/${id}/${read}`),
     ),
