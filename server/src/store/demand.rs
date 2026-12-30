@@ -1,14 +1,135 @@
-//! Only discovery crosses Workspace boundaries. Re-evaluate admission under
-//! each Workspace lock with the same rules the Worker will use on acquisition.
+//! What waits for a Worker, over all Workspaces.
+//!
+//! KEDA and every Worker ask every few seconds, so a scan takes no lock and writes nothing: nobody
+//! who changes a Workspace holds it up. Its answer may be out of date at once. Nothing starts by it,
+//! since acquisition decides again under the locks. Only ids and numbers leave the System scope.
 use super::*;
 use crate::database::scope::SystemScan;
-use aidash_application::ports::WorkerScan;
-use aidash_domain::scaling::{ActionableUnits, SlotFacts, WorkerDemand};
-use std::collections::BTreeSet;
+use aidash_application::{coordination::Spending, ports::WorkerScan};
+use aidash_domain::{
+	TaskStatus,
+	scaling::{ActionableUnits, SlotFacts, WorkerDemand},
+};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// What the autoscaler may ask for in total (ADR 0287).
 const MAX_SLOTS: u64 = 1024;
+/// The Tasks that keep something for their Goal judges.
+const OPEN: [TaskStatus; 2] = [TaskStatus::Active, TaskStatus::WaitingForHuman];
+
+/// What the calls of one month hold and cost.
+#[derive(Default)]
+struct Calls {
+	reserved: i64,
+	settled: i64,
+}
+
+/// What [`tenants::spending`] gives, without its lock on the Tenant. In the System scope that
+/// function has no Tenant to add up, so the sum is made here. The migration `execution/0004` says
+/// why each part counts.
+async fn spending(tx: &mut Tx, tenant: TenantId, month: BudgetMonth) -> Result<Spending> {
+	let (start, end) = (month.starts_at(), month.ends_at());
+	let mut total = Spending::default();
+	for turn in ConfiguratorMessages::objects()
+		.filter(ConfiguratorMessages::field_tenant_id().eq(tenant.get()))
+		.filter(ConfiguratorMessages::field_created_at().gte(start))
+		.filter(ConfiguratorMessages::field_created_at().lt(end))
+		.all_with_executor(tx)
+		.await?
+	{
+		total = total.and(Spending {
+			settled_nanocredits: turn.settled_nanocredits.unwrap_or_default(),
+			reserved_nanocredits: turn.reserved_nanocredits.unwrap_or_default(),
+			judge_headroom_nanocredits: 0,
+		});
+	}
+	let mut calls = BTreeMap::<Uuid, Calls>::new();
+	for call in InferenceAttempts::objects()
+		.filter(InferenceAttempts::field_tenant_id().eq(tenant.get()))
+		.filter(InferenceAttempts::field_created_at().gte(start))
+		.filter(InferenceAttempts::field_created_at().lt(end))
+		.all_with_executor(tx)
+		.await?
+	{
+		let of = calls.entry(call.workspace_id).or_default();
+		match call.settled_nanocredits {
+			Some(cost) => of.settled = of.settled.saturating_add(cost),
+			None => of.reserved = of.reserved.saturating_add(call.reserved_nanocredits),
+		}
+	}
+	let workspaces = Workspaces::objects()
+		.filter(Workspaces::field_tenant_id().eq(tenant.get()))
+		.all_with_executor(tx)
+		.await?;
+	let mut asked = BTreeMap::<Uuid, i64>::new();
+	for task in Tasks::objects()
+		.filter(Tasks::field_workspace_id().is_in(workspaces.iter().map(|row| row.id)))
+		.filter(Tasks::field_status().is_in(OPEN.map(|status| status.to_string())))
+		.all_with_executor(tx)
+		.await?
+	{
+		let of = asked.entry(task.workspace_id).or_default();
+		*of = of.saturating_add(task.judge_headroom_nanocredits);
+	}
+	for workspace in workspaces {
+		let Calls { reserved, settled } = calls.remove(&workspace.id).unwrap_or_default();
+		// The judges of a Workspace cannot spend more than is left of its own Budget.
+		let left = workspace
+			.monthly_budget_nanocredits
+			.map_or(i64::MAX, |limit| {
+				limit
+					.saturating_sub(reserved)
+					.saturating_sub(settled)
+					.max(0)
+			});
+		let asked = asked.remove(&workspace.id).unwrap_or_default();
+		total = total.and(Spending {
+			settled_nanocredits: settled,
+			reserved_nanocredits: reserved,
+			judge_headroom_nanocredits: asked.min(left),
+		});
+	}
+	Ok(total)
+}
+
+/// What waits in `ws`, or `None` if it was deleted after the scan found it.
+async fn units(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	spent: &mut HashMap<(TenantId, BudgetMonth), Spending>,
+) -> app::Result<Option<ActionableUnits>> {
+	let mut looks = 1;
+	let mut state = loop {
+		match Box::pin(load(tx, ws)).await.map_err(app::Error::from) {
+			Ok((state, _)) => break state,
+			Err(app::Error::NotFound(what)) if ["Workspace", "Tenant"].contains(&&*what) => {
+				return Ok(None);
+			}
+			// A commit came between the tables. Every statement sees what is committed by then.
+			Err(error) if looks < UNLOCKED_READS && is_torn(&error) => {
+				tracing::debug!(workspace = %ws, %error, "a commit came between the parts of a scan");
+				looks += 1;
+			}
+			Err(error) => return Err(error),
+		}
+	};
+	let now = clock(tx).await?;
+	// Without a Budget of the Tenant, what its other Workspaces spend stops nothing here.
+	if state.tenant.monthly_budget_nanocredits.is_some() {
+		let key = (state.tenant.id, BudgetMonth::of(now));
+		let sum = match spent.get(&key) {
+			Some(sum) => *sum,
+			None => {
+				let sum = spending(tx, key.0, key.1).await?;
+				spent.insert(key, sum);
+				sum
+			}
+		};
+		state.share_tenant_spending(sum, now);
+	}
+	Ok(Some(state.actionable_units(now)?))
+}
 
 impl Store {
 	async fn scan(
@@ -17,10 +138,10 @@ impl Store {
 		scan: SystemScan,
 	) -> app::Result<Vec<(WorkspaceId, ActionableUnits)>> {
 		let scope = DatabaseScope::System(scan);
-		let ids = self
+		let units = self
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
-				// orm-query-exception: DISTINCT scheduler keys across the three sources. No content leaves System scope.
+				// orm-query-exception: DISTINCT scheduler keys across the three sources.
 				let mut ids = BTreeSet::new();
 				for table in ["tasks", "duties", "uploads"] {
 					let (sql, args) = Query::select()
@@ -34,22 +155,16 @@ impl Store {
 						ids.insert(WorkspaceId::from(row.get::<Uuid>("workspace_id")?));
 					}
 				}
-				Ok(ids)
+				let mut found = Vec::with_capacity(ids.len());
+				let mut spent = HashMap::new();
+				for ws in ids {
+					if let Some(row) = units(tx, ws, &mut spent).await? {
+						found.push((ws, row));
+					}
+				}
+				Ok(found)
 			})
 			.await?;
-		let mut units = Vec::with_capacity(ids.len());
-		for ws in ids {
-			// The same transaction as the one that acquires, so that both see the same Budget.
-			match self
-				.transact(outside, ws, |state, now| state.actionable_units(now))
-				.await
-			{
-				Ok(row) => units.push((ws, row)),
-				// It was deleted after the scan.
-				Err(app::Error::NotFound(what)) if ["Workspace", "Tenant"].contains(&&*what) => {}
-				Err(error) => return Err(error),
-			}
-		}
 		Ok(units)
 	}
 	pub async fn actionable(&self, outside: &mut OutsideTx) -> app::Result<Vec<WorkspaceId>> {

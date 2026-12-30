@@ -343,7 +343,7 @@ async fn shared_bytes(
 		investigate(investigating, &reference)?;
 		let bytes = crate::tasks::read(store, outside, auth, reference).await?;
 		let name = store
-			.transact(outside, ws, move |state, _| {
+			.read_workspace(outside, ws, move |state, _| {
 				let artifacts = &state.task(auth.task_id)?.artifacts;
 				let found = artifacts.iter().find(|a| a.reference() == reference);
 				Ok(found.map(|a| a.name.clone()).unwrap_or_default())
@@ -369,7 +369,7 @@ async fn shared_bytes(
 		Ok((name.to_owned(), version.blob.clone()))
 	};
 	let (name, blob) = store
-		.transact(outside, ws, move |state, now| find(state, now))
+		.read_workspace(outside, ws, move |state, now| find(state, now))
 		.await?;
 	let mut bytes = Vec::new();
 	if store
@@ -383,7 +383,7 @@ async fn shared_bytes(
 	}
 	// The right to it may have ended during the read.
 	let (_, current) = store
-		.transact(outside, ws, move |state, now| find(state, now))
+		.read_workspace(outside, ws, move |state, now| find(state, now))
 		.await?;
 	if current != blob {
 		return Err(denied());
@@ -443,7 +443,7 @@ async fn call(
 	let mut args = invocation.call.arguments;
 	let tool = invocation.call.name.as_str();
 	let (current, is_offered) = store
-		.transact(outside, ws, move |state, now| {
+		.read_workspace(outside, ws, move |state, now| {
 			let run = state.admit(auth, now)?;
 			let allowed_for_role = match (run.role_kind, judge) {
 				(RunKind::GoalJudge, true) => BuiltinTool::parse(tool)
@@ -464,7 +464,7 @@ async fn call(
 	let data = match tool {
 		"message_read" => {
 			store
-				.transact(outside, ws, |state, now| {
+				.read_workspace(outside, ws, |state, now| {
 					if !judge {
 						state.participant(auth, now)?;
 					}
@@ -494,7 +494,7 @@ async fn call(
 				.unwrap_or(50)
 				.clamp(1, 200) as usize;
 			store
-				.transact(outside, ws, move |state, now| {
+				.read_workspace(outside, ws, move |state, now| {
 					if !judge {
 						state.participant(auth, now)?;
 					}
@@ -563,7 +563,7 @@ async fn call(
 		}
 		"duty_list" => {
 			store
-				.transact(outside, ws, |state, now| {
+				.read_workspace(outside, ws, |state, now| {
 					state.participant(auth, now)?;
 					Ok(json!(state.duties.duties.values().collect::<Vec<_>>()))
 				})
@@ -625,7 +625,7 @@ async fn call(
 		}
 		"file_search" => {
 			store
-				.transact(outside, ws, |state, now| {
+				.read_workspace(outside, ws, |state, now| {
 					if !judge {
 						state.participant(auth, now)?;
 					}
@@ -788,7 +788,7 @@ async fn call(
 			let path: String = field(&args, "path")?;
 			let directory: String = field(&args, "directory")?;
 			store
-				.transact(outside, ws, |state, now| {
+				.read_workspace(outside, ws, |state, now| {
 					let run = state.participant(auth, now)?;
 					let uses = state.definition(run)?.agent.uses;
 					if !uses.plugins.contains(&id.to_string()) {
@@ -1038,5 +1038,127 @@ mod tests {
 			revoked,
 			Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 		));
+	}
+
+	/// Regression: a Run that only read something waited for every other Run that saved its step.
+	#[tokio::test]
+	async fn reading_tools_wait_for_nobody_who_writes_in_the_workspace() {
+		use crate::{
+			database::test_root,
+			testing::{hire, rival, workspace},
+		};
+		use aidash_application::{
+			ports::blob_store::StorageGeneration,
+			workspace_files::{Blob, NewUpload},
+		};
+		use aidash_domain::{
+			provider::ToolCall,
+			task::{GoalText, NewTask, TaskLimits},
+		};
+		use uuid::Uuid;
+
+		let (_database, store, ws, person) = workspace().await;
+		let (auth, file, artifact) = test_root(async |outside| {
+			let agent = hire(&store, outside, ws, "reader", "Read the report.").await;
+			let generation = StorageGeneration::new(2).unwrap();
+			let staged = store
+				.blobs
+				.stage_stream(outside, ws, Box::pin(&b"abc"[..]))
+				.await
+				.unwrap();
+			let blob = Blob {
+				digest: staged.digest(),
+				generation,
+				size: 3,
+			};
+			store
+				.blobs
+				.publish_staged(outside, staged, generation)
+				.await
+				.unwrap();
+			let (auth, file) = store
+				.transact(outside, ws, |state, now| {
+					let new = NewUpload {
+						file_name: "book.md".into(),
+						media_type: "text/markdown".into(),
+						total_bytes: 3,
+						expires_at: now + chrono::Duration::hours(1),
+					};
+					let upload = state.create_upload(person, new, now)?;
+					let row = state.files.uploads.get_mut(&upload).unwrap();
+					row.parts = vec![blob.clone()];
+					row.received_bytes = 3;
+					row.completed = Some((blob, now));
+					let file = state.publish_file(person, upload, "book.md", None, now)?;
+					let new = NewTask {
+						id: Uuid::new_v4().into(),
+						workspace_id: ws,
+						requester: person,
+						title: "Read the book".into(),
+						goal: GoalText::parse("Read the book.")?,
+						limits: TaskLimits {
+							initial_participants: 1,
+							..Default::default()
+						},
+						duty_event_id: None,
+					};
+					let task = state.start_task(new, &[agent], now)?;
+					let run = *state.task(task)?.runs.keys().next().unwrap();
+					let lease = chrono::Duration::minutes(5);
+					Ok((state.acquire(task, run, "worker", lease, now)?, file))
+				})
+				.await
+				.unwrap();
+			let data = json!({
+				"invocation_id": Uuid::new_v4(), "name": "notes.md", "media_type": "text/markdown",
+			});
+			let artifact = crate::tasks::publish(&store, outside, auth, data, b"abc".to_vec())
+				.await
+				.unwrap();
+			(auth, file, artifact)
+		})
+		.await;
+		let rival = rival(&store, ws).await;
+
+		test_root(async |outside| {
+			for (name, arguments) in [
+				(
+					"file_read",
+					json!({"file_id": file.id, "version": file.version}),
+				),
+				(
+					"file_read",
+					json!({"artifact_id": artifact.id, "version": artifact.version}),
+				),
+				("file_search", json!({})),
+				("message_read", json!({})),
+				("message_search", json!({})),
+				("duty_list", json!({})),
+			] {
+				let invocation = Invocation {
+					id: Uuid::new_v4(),
+					authority: auth,
+					call: ToolCall {
+						id: "call".into(),
+						name: name.into(),
+						arguments: arguments.clone(),
+					},
+					investigating: None,
+				};
+				let limit = std::time::Duration::from_secs(20);
+				let outcome =
+					tokio::time::timeout(limit, execute(&store, outside, invocation, false))
+						.await
+						.unwrap_or_else(|_| panic!("{name} {arguments} waited for the lock"))
+						.unwrap();
+				let (ToolOutcome::Returned(result) | ToolOutcome::Read { result, .. }) = outcome
+				else {
+					panic!("{name} does not wait");
+				};
+				assert_eq!(result.status(), AgentStatus::Done, "{name}");
+			}
+		})
+		.await;
+		rival.rollback().await.unwrap();
 	}
 }

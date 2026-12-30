@@ -5,7 +5,7 @@ use crate::{
 	api_schema::conformance::{answers, conforms},
 	database::test_root,
 	identity::People,
-	testing::{hire, workspace},
+	testing::{hire, rival, workspace},
 };
 use aidash_domain::{
 	RunAuthority,
@@ -312,7 +312,7 @@ async fn upload(browser: &Browser, outside: &mut OutsideTx, ws: &str, text: &str
 async fn a_file_and_the_whole_story_of_a_task_come_back_as_the_client_reads_them() {
 	let (_db, mut store, _, _) = workspace().await;
 	let people = People::start().await;
-	let (owner, ws, task, message) = test_root(async |outside| {
+	let (owner, ws, task, message, content) = test_root(async |outside| {
 		let [owner] = Browser::some(&mut store, &people, outside, ["owner"]).await;
 		let (_, ws) = owner.tenant(outside).await;
 		let at = |tail: &str| format!("{ws}/{tail}");
@@ -397,14 +397,32 @@ async fn a_file_and_the_whole_story_of_a_task_come_back_as_the_client_reads_them
 		assert_eq!(tasks.as_array().unwrap().len(), 1);
 		let inbox = owner.get(outside, "/api/inbox").await;
 		assert_eq!(inbox, json!({"items": [], "total": 0}));
-		(owner, ws, task_id, message)
+		(owner, ws, task_id, message, content)
+	})
+	.await;
+
+	// None of what follows changes anything, so it waits for nobody who does.
+	let rival = rival(&store, workspace_of(&ws)).await;
+	let soon = std::time::Duration::from_secs(20);
+	test_root(async |outside| {
+		for path in [content, format!("{ws}/approvals")] {
+			let read = owner.send(outside, "GET", &path, Value::Null);
+			let reply = tokio::time::timeout(soon, read)
+				.await
+				.unwrap_or_else(|_| panic!("{path} waited for the lock"))
+				.unwrap();
+			assert_eq!(reply.status, StatusCode::OK, "{path}");
+		}
 	})
 	.await;
 
 	// Both ways to follow it: a list for whoever asks once, and a stream.
 	for path in [format!("{ws}/tasks/{task}/events"), format!("{ws}/events")] {
 		let request = owner.request("GET", &path, Value::Null);
-		let listed = events::respond(owner.store.clone(), request).await.unwrap();
+		let listed = tokio::time::timeout(soon, events::respond(owner.store.clone(), request))
+			.await
+			.unwrap_or_else(|_| panic!("{path} waited for the lock"))
+			.unwrap();
 		let listed = listed.into_body().collect().await.unwrap().to_bytes();
 		let listed: Value = serde_json::from_slice(&listed).unwrap();
 		answers("GET", &path, &listed);
@@ -421,6 +439,7 @@ async fn a_file_and_the_whole_story_of_a_task_come_back_as_the_client_reads_them
 		let first = String::from_utf8(first.into_data().unwrap().to_vec()).unwrap();
 		assert!(first.contains("Mention the author."), "{path}: {first}");
 	}
+	rival.rollback().await.unwrap();
 }
 
 /// What a Run leaves behind: a page that it had twice and gave back, a Message, a Candidate and a paid call.

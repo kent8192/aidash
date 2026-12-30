@@ -332,6 +332,12 @@ spec:
   maxReplicaCount: {{ $scaling.maxReplicaCount | int }}
   pollingInterval: {{ $scaling.pollingInterval | int }}
   cooldownPeriod: {{ $scaling.cooldownPeriod | int }}
+  # Workers at work stay while the server gives no demand. `replicas` must not be 0: KEDA then takes
+  # a failed read for no demand and removes every Worker. A pool at zero stays there either way.
+  fallback:
+    failureThreshold: 3
+    replicas: 1
+    behavior: currentReplicasIfHigher
   triggers:
     - type: metrics-api
       metricType: AverageValue

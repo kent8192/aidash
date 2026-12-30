@@ -2,6 +2,8 @@
 use crate::{
 	Store,
 	database::{
+		lock_order::{self, SortedIds},
+		native::Transaction,
 		scope::DatabaseScope,
 		test_database::{self, DatabaseFixture},
 		test_root,
@@ -54,6 +56,27 @@ pub(crate) async fn workspace() -> (DatabaseFixture, Store, WorkspaceId, Identit
 pub(crate) async fn tenant_of(store: &Store, outside: &mut OutsideTx, ws: WorkspaceId) -> TenantId {
 	let scope: DatabaseScope = store.scope(outside, ws).await.unwrap();
 	scope.tenant().unwrap().into()
+}
+
+/// A change of somebody else in `ws` that has its locks, of the Tenant and of the Workspace, until
+/// it is rolled back.
+#[cfg(test)] // The static checks read this file by itself.
+pub(crate) async fn rival(store: &Store, ws: WorkspaceId) -> Transaction {
+	let scope = test_root(async |outside| store.scope(outside, ws).await.unwrap()).await;
+	let mut rival = store.pool.begin_elsewhere(&scope).await.unwrap();
+	lock_order::lock_rows::<lock_order::Tenants, lock_order::Update>(
+		&mut *rival,
+		SortedIds::new([scope.tenant().unwrap()]),
+	)
+	.await
+	.unwrap();
+	lock_order::lock_rows::<lock_order::Workspaces, lock_order::Update>(
+		&mut *rival,
+		SortedIds::new([ws.get()]),
+	)
+	.await
+	.unwrap();
+	rival
 }
 
 /// Change the Tenant that `ws` belongs to.
