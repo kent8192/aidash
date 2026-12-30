@@ -19,10 +19,10 @@ pub struct Build {
 	pub extension: &'static dyn Extension,
 }
 
-/// A model that the distribution gives to every Tenant Configurator and pays for.
+/// A model that the Deployment gives to every Tenant Configurator and pays for.
 pub struct DeploymentModel {
 	pub model: SystemModel,
-	/// Adds the distribution's own key. A turn is checked before it asks.
+	/// Adds the Deployment's own key. A turn is checked before it asks.
 	pub access: Arc<dyn ProviderAccess>,
 }
 
@@ -48,9 +48,10 @@ pub trait Extension: Sync + Send {
 	fn offering(&self) -> Offering {
 		Offering::SelfHosted
 	}
-	/// None leaves the Configurator to the Models that a Tenant sets up itself.
+	/// None leaves the Configurator to the Models that a Tenant sets up itself. Every distribution
+	/// reads the same settings.
 	fn configurator_model(&self) -> Result<Option<DeploymentModel>> {
-		Ok(None)
+		super::configurator_model::from_env()
 	}
 	fn install(&self, _store: &mut Store) -> Result<()> {
 		Ok(())

@@ -1,9 +1,6 @@
-// SPDX-FileCopyrightText: 2026 kent8192
-// SPDX-License-Identifier: BUSL-1.1
-// See enterprise/LICENSE.
-
 use super::*;
-use aidash_domain::WorkspaceId;
+use crate::bootstrap::Build;
+use aidash_domain::{RunAuthority, WorkspaceId, ids::ExecutionGeneration};
 use rstest::rstest;
 use serde_json::{Value, json};
 
@@ -51,6 +48,15 @@ async fn the_key_goes_to_the_provider_of_the_model_and_nowhere_else() {
 		workspace_id: Some(WorkspaceId::new(Uuid::new_v4())),
 		..Context::default()
 	};
+	let of_a_run = Context {
+		run: Some(RunAuthority {
+			workspace_id: WorkspaceId::new(Uuid::new_v4()),
+			task_id: Uuid::new_v4().into(),
+			run_id: Uuid::new_v4().into(),
+			generation: ExecutionGeneration::try_from(1_i64).unwrap(),
+		}),
+		..Context::default()
+	};
 	let with_a_connection = Context {
 		provider_credential_id: Some(Uuid::new_v4()),
 		..Context::default()
@@ -72,6 +78,7 @@ async fn the_key_goes_to_the_provider_of_the_model_and_nowhere_else() {
 			(&turn, OPENROUTER, &source("chatgpt")),
 			(&turn, OPENROUTER, &Source::Keyless),
 			(&in_a_workspace, OPENROUTER, &own),
+			(&of_a_run, OPENROUTER, &own),
 			(&with_a_connection, OPENROUTER, &own),
 		] {
 			assert!(
@@ -113,4 +120,28 @@ fn wrong_settings_refuse_to_start(
 	let error = read(&settings, key).err().unwrap().to_string();
 	assert!(error.contains(refusal), "{error}");
 	assert!(!error.contains("operator-key"));
+}
+
+/// The settings are those of a process, so this test runs itself again in one of its own.
+#[test]
+fn the_community_build_reads_the_model_of_the_deployment() {
+	const CHILD: &str = "AIDASH_TEST_CONFIGURATOR_MODEL_CHILD";
+	if env::var_os(CHILD).is_some() {
+		let lent = Build::COMMUNITY.extension.configurator_model().unwrap();
+		assert_eq!(lent.unwrap().model.label, "Aidash");
+		return;
+	}
+	let name = "bootstrap::configurator_model::tests::the_community_build_reads_the_model_of_the_deployment";
+	let child = std::process::Command::new(env::current_exe().unwrap())
+		.args(["--exact", name])
+		.env(CHILD, "1")
+		.env(MODEL, settings().to_string())
+		.env(KEY, "operator-key")
+		.output()
+		.unwrap();
+	let told = String::from_utf8_lossy(&child.stdout);
+	assert!(
+		child.status.success() && told.contains("1 passed"),
+		"{told}"
+	);
 }

@@ -358,6 +358,12 @@ pub struct SystemModel {
 	pub definition: ModelConfig,
 }
 
+impl SystemModel {
+	fn engine(&self) -> AgentEngine {
+		AgentEngine::InternalModel { model_id: self.id }
+	}
+}
+
 /// Who pays for the model calls of a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnPayer {
@@ -540,7 +546,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 	fn engines(&self, state: &TenantState) -> Vec<EngineOption> {
 		let registry = &state.registry;
 		let system = self.system.iter().map(|model| EngineOption {
-			engine: AgentEngine::InternalModel { model_id: model.id },
+			engine: model.engine(),
 			label: model.label.clone(),
 		});
 		let mut models: Vec<_> = registry.models.values().collect();
@@ -588,7 +594,15 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 	}
 
 	fn require_engine(&self, state: &TenantState, engine: &AgentEngine) -> Result<()> {
-		if self.engines(state).iter().any(|o| o.engine == *engine) {
+		// The deployment's model answers until whoever pays for `engine` is connected.
+		let is_covered = || {
+			let registry = &state.registry;
+			self.system.is_some()
+				&& registry
+					.check_engine(&state.tenant, state.offering, engine)
+					.is_ok()
+		};
+		if self.engines(state).iter().any(|o| o.engine == *engine) || is_covered() {
 			return Ok(());
 		}
 		Err(Error::Conflict(

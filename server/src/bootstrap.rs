@@ -1,6 +1,7 @@
 //! Both binaries use the same migration, startup and shutdown paths.
 pub mod build;
 pub use build::{Build, Extension};
+mod configurator_model;
 pub mod management;
 pub mod migrations;
 mod workload;
@@ -173,6 +174,8 @@ async fn execute() -> Result<()> {
 	store.receipt_keys = crate::tasks::ReceiptKeys::from_env()?;
 	let extension = build::current().extension;
 	store.sign_in = extension.sign_in()?;
+	// Wrong settings stop the start, not the first prompt.
+	extension.configurator_model()?;
 	extension.install(&mut store)?;
 	database::run_owner(database::run_root(async |outside| {
 		crate::identity::configure(&mut store, outside).await

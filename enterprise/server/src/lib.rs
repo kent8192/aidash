@@ -10,7 +10,7 @@ use aidash_domain::offering::Offering;
 use aidash_gcp::capability::{KmsTokenSigner, MetadataTokenSource};
 use aidash_server::{
 	Error, Result, Store,
-	bootstrap::{Build, Extension, build::DeploymentModel},
+	bootstrap::{Build, Extension},
 	database::classification::Table,
 	http::{Actor, Reply, Request},
 };
@@ -22,7 +22,6 @@ use std::{
 
 pub mod billing;
 pub mod classification;
-mod configurator;
 pub mod gcip;
 pub mod provider_credentials;
 
@@ -100,13 +99,7 @@ impl Extension for Adapters {
 		OFFERING.get().copied().unwrap_or(Offering::Cloud)
 	}
 
-	fn configurator_model(&self) -> Result<Option<DeploymentModel>> {
-		configurator::from_env()
-	}
-
 	fn install(&self, store: &mut Store) -> Result<()> {
-		// Wrong settings stop the start, not the first prompt.
-		configurator::from_env()?;
 		store.limits = Some(Arc::new(billing::Limits));
 		provider_credentials::configure(store, env::args().nth(1).as_deref() == Some("worker"))
 	}

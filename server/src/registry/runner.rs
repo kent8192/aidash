@@ -71,7 +71,12 @@ impl ExternalAgents {
 			.or_else(|| self.gateways.get(&ws.to_string()))
 			.or(self.gateway.as_ref())
 			.map(String::as_str)
-			.ok_or_else(|| app::Error::Unavailable("No Egress gateway is configured".into()))
+			.ok_or_else(|| {
+				app::Error::Unavailable(
+					"External Agents that a Connection pays for need egress.endpoint in the capability profile"
+						.into(),
+				)
+			})
 	}
 }
 
@@ -125,7 +130,8 @@ pub(crate) fn configured_capacity() -> PodCapacity {
 pub(crate) struct Runner {
 	pub http: Arc<RunnerHttp>,
 	pub image: String,
-	external_agents: Option<ExternalAgents>,
+	/// Or why this Deployment runs none.
+	external_agents: std::result::Result<ExternalAgents, &'static str>,
 }
 
 impl Runner {
@@ -135,12 +141,20 @@ impl Runner {
 		Self {
 			http: Arc::new(http),
 			image: "runner".into(),
-			external_agents: Some(ExternalAgents {
+			external_agents: Ok(ExternalAgents {
 				control_url: "https://server.test".into(),
 				gateway: Some("https://gateway.test".into()),
 				gateways: BTreeMap::new(),
 			}),
 		}
+	}
+
+	/// One of a Deployment that runs no External Agents.
+	#[cfg(test)]
+	pub(crate) fn without_external_agents() -> Self {
+		let runner = serde_json::json!({"endpoint": "https://runner.test", "image": "runner"});
+		let profile = serde_json::json!({"admission": true, "runner": runner});
+		Self::of(serde_json::from_value(profile).unwrap()).unwrap()
 	}
 
 	/// The one that runs the jobs of External Agents for `store`.
@@ -162,31 +176,41 @@ impl Runner {
 				.await
 				.map_err(|_| app::Error::Unavailable("Runner profile".into()))?,
 		)?;
-		let Some(settings) = profile.runner.filter(|_| profile.admission) else {
-			return Ok(None);
+		Ok(Self::of(profile))
+	}
+
+	fn of(profile: Profile) -> Option<Self> {
+		let settings = profile.runner.filter(|_| profile.admission)?;
+		let control_url = settings
+			.acp_control_url
+			.map(|url| url.trim().trim_end_matches('/').to_owned())
+			.filter(|url| !url.is_empty());
+		let external_agents = match control_url {
+			_ if !settings.external_agent_jobs => {
+				Err("runner.external_agent_jobs is not enabled in the capability profile")
+			}
+			None => Err("runner.acp_control_url is missing in the capability profile"),
+			Some(control_url) => Ok(ExternalAgents {
+				control_url,
+				gateway: profile.egress.endpoint,
+				gateways: profile.egress.tenant_endpoints,
+			}),
 		};
-		Ok(Some(Self {
+		Some(Self {
 			http: Arc::new(RunnerHttp {
 				endpoint: settings.endpoint,
 				tls: Default::default(),
 			}),
 			image: settings.image,
-			external_agents: settings
-				.acp_control_url
-				.filter(|_| settings.external_agent_jobs)
-				.map(|control_url| ExternalAgents {
-					control_url: control_url.trim_end_matches('/').to_owned(),
-					gateway: profile.egress.endpoint,
-					gateways: profile.egress.tenant_endpoints,
-				}),
-		}))
+			external_agents,
+		})
 	}
 
 	/// What jobs of External Agents need. An error if this Deployment runs none.
 	pub fn external_agents(&self) -> app::Result<&ExternalAgents> {
-		self.external_agents
-			.as_ref()
-			.ok_or_else(|| app::Error::Unavailable("External Agents are not enabled here".into()))
+		self.external_agents.as_ref().map_err(|reason| {
+			app::Error::Unavailable(format!("External Agents are not enabled here: {reason}"))
+		})
 	}
 
 	pub async fn ensure_pod(
@@ -526,6 +550,55 @@ mod tests {
 		);
 		let zeros = br#"{"cpu": 0, "memory_bytes": 0, "working_bytes": 0}"#;
 		assert_eq!(capacity_from_slice(zeros).unwrap(), PodCapacity::default());
+	}
+
+	#[test]
+	fn a_profile_without_external_agents_says_what_is_missing() {
+		let runner = |runner: Value, egress: Value| {
+			let mut profile = serde_json::json!({
+				"admission": true, "egress": egress,
+				"runner": {"endpoint": "https://runner.test", "image": "runner"},
+			});
+			let settings = profile["runner"].as_object_mut().unwrap();
+			settings.extend(runner.as_object().unwrap().clone());
+			Runner::of(serde_json::from_value(profile).unwrap()).unwrap()
+		};
+		let url = "http://backend:8080/";
+		for (settings, missing) in [
+			(serde_json::json!({}), "external_agent_jobs"),
+			(
+				serde_json::json!({"acp_control_url": url}),
+				"external_agent_jobs",
+			),
+			(
+				serde_json::json!({"external_agent_jobs": true}),
+				"acp_control_url",
+			),
+			(
+				serde_json::json!({"external_agent_jobs": true, "acp_control_url": " "}),
+				"acp_control_url",
+			),
+		] {
+			let error = runner(settings, serde_json::json!({}))
+				.external_agents()
+				.err()
+				.unwrap()
+				.to_string();
+			assert!(error.contains(missing), "{error}");
+		}
+		let enabled = serde_json::json!({"external_agent_jobs": true, "acp_control_url": url});
+		// Only a Connection needs the gateway. A person's own account does not.
+		let agents = runner(enabled.clone(), serde_json::json!({}));
+		let agents = agents.external_agents().unwrap();
+		assert_eq!(agents.control_url, "http://backend:8080");
+		let (tenant, ws) = (Uuid::from_u128(1).into(), Uuid::from_u128(2).into());
+		let error = agents.gateway(tenant, ws).unwrap_err().to_string();
+		assert!(error.contains("egress.endpoint"), "{error}");
+		let egress = serde_json::json!({"endpoint": "http://egress"});
+		let agents = runner(enabled, egress);
+		let agents = agents.external_agents().unwrap();
+		assert_eq!(agents.gateway(tenant, ws).unwrap(), "http://egress");
+		assert!(Runner::of(Profile::default()).is_none());
 	}
 
 	#[test]

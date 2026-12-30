@@ -127,7 +127,21 @@ Each Provider Credential records `key_origin`: `authorization`, `pasted` or
 and therefore has no key-settings link: the same key may be stored in several
 Tenants, and a digest would correlate them. Cloud and Dedicated answer `409
 SUPPLIED_KEYS_UNAVAILABLE`. Environment-variable model keys stay removed on
-every Offering.
+every Offering, except for the Tenant Configurator.
+
+## A model for the Tenant Configurator
+
+A Deployment can lend every Tenant Configurator a model on any Offering:
+
+- `AIDASH_CONFIGURATOR_MODEL` is `{"label": "...", "definition": <model definition>}`
+  with a `provider_credential`.
+- `AIDASH_CONFIGURATOR_MODEL_KEY` is the key for that provider.
+
+Set both in the server's Secret or neither. The server refuses to start on wrong
+values. This model comes first in the Configurator and takes over a turn whose own
+engine has lost its Plan, account or Connection before it answered. No Workspace,
+Task or Run can use it. The Deployment pays for these calls and no Tenant Budget
+counts them, so put a spending limit on the key itself.
 
 ## Provider Authorization
 

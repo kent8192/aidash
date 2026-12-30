@@ -22,6 +22,7 @@ use aidash_integrations::{
 use aidash_runner_protocol::job::JobRequest;
 use regex::Regex;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+use rstest::rstest;
 use std::{collections::BTreeMap, sync::Mutex};
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -602,8 +603,28 @@ async fn each_token_opens_only_its_own_door_and_each_model_request_is_paid_once(
 		.unwrap();
 }
 
+#[rstest]
+#[case::claude_code(
+	"claude_code",
+	"https://claude.com/cai/oauth/authorize",
+	"http://localhost:35475/callback"
+)]
+#[case::codex(
+	"codex",
+	"https://auth.openai.com/oauth/authorize",
+	"http://127.0.0.1:1455/auth/callback"
+)]
+#[case::antigravity(
+	"antigravity",
+	"https://accounts.google.com/o/oauth2/v2/auth",
+	"http://localhost:38331/oauth2callback"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_person_signs_in_through_the_pod_and_only_in_their_personal_tenant() {
+async fn a_person_signs_in_through_the_pod_and_only_in_their_personal_tenant(
+	#[case] harness: &'static str,
+	#[case] vendor: &str,
+	#[case] listener: &str,
+) {
 	let (_db, mut store, ws, person) = workspace().await;
 	let runner = FakeRunner::start().await;
 	store.runner = Some(runner.runner.clone());
@@ -613,7 +634,7 @@ async fn a_person_signs_in_through_the_pod_and_only_in_their_personal_tenant() {
 		(tenant, tenant_of(&store, outside, ws).await)
 	})
 	.await;
-	let ask = |tenant: TenantId, method: &str, tail: &'static [&'static str], body: Value| {
+	let ask = |tenant: TenantId, method: &str, tail: Vec<&'static str>, body: Value| {
 		let store = store.clone();
 		let request = crate::http::Request {
 			method: method.into(),
@@ -624,24 +645,34 @@ async fn a_person_signs_in_through_the_pod_and_only_in_their_personal_tenant() {
 		};
 		tokio::spawn(async move {
 			test_root(async |outside| {
-				profiles::handle(&store, outside, person, tenant, tail, &request).await
+				profiles::handle(&store, outside, person, tenant, &tail, &request).await
 			})
 			.await
 		})
 	};
-	let in_shared = ask(shared, "POST", &["codex", "sign-in"], json!({})).await;
+	let in_shared = ask(shared, "POST", vec![harness, "sign-in"], json!({})).await;
 	assert!(in_shared.unwrap().is_err_and(|error| error.is_forbidden()));
 	assert!(runner.jobs.lock().unwrap().is_empty());
 
-	let sign_in = ask(tenant, "POST", &["codex", "sign-in"], json!({}));
+	let sign_in = ask(tenant, "POST", vec![harness, "sign-in"], json!({}));
 	let pod = runner.next(&store, &[]).await;
 	assert_eq!(pod.manifest().await["request"]["operation"], "authenticate");
-	let authorization_url = "https://auth.openai.com/oauth/authorize?response_type=code\
-		&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&state=once";
+	let listener = reqwest::Url::parse(listener).unwrap();
+	let authorization_url = reqwest::Url::parse_with_params(
+		vendor,
+		[
+			("response_type", "code"),
+			("redirect_uri", listener.as_str()),
+			("state", "once"),
+		],
+	)
+	.unwrap()
+	.to_string();
 	let mut challenge = json!({
-		"flow": "loopback_redirect", "harness": "codex",
+		"flow": "loopback_redirect", "harness": harness,
 		"authorization_url": "https://evil.test/oauth/authorize?state=once",
-		"callback_host": "127.0.0.1", "callback_port": 1455, "callback_path": "/auth/callback",
+		"callback_host": listener.host_str(), "callback_port": listener.port(),
+		"callback_path": listener.path(),
 	});
 	let (status, _) = pod.post("auth/challenge", challenge.clone()).await;
 	assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -654,18 +685,18 @@ async fn a_person_signs_in_through_the_pod_and_only_in_their_personal_tenant() {
 	let shown: Value = serde_json::from_slice(&shown.body).unwrap();
 	assert_eq!(shown["authorization_url"], authorization_url);
 
-	let wrong = json!({"callback_url": "http://127.0.0.1:1455/auth/callback?code=c&state=other"});
+	let wrong = json!({"callback_url": format!("{listener}?code=c&state=other")});
 	assert!(
-		ask(tenant, "POST", &["codex", "callback"], wrong)
+		ask(tenant, "POST", vec![harness, "callback"], wrong)
 			.await
 			.unwrap()
 			.is_err()
 	);
-	let address = "http://127.0.0.1:1455/auth/callback?code=c&state=once";
+	let address = format!("{listener}?code=c&state=once");
 	let callback = ask(
 		tenant,
 		"POST",
-		&["codex", "callback"],
+		vec![harness, "callback"],
 		json!({"callback_url": address}),
 	);
 	tokio::time::timeout(PATIENCE, async {
@@ -694,17 +725,47 @@ async fn a_person_signs_in_through_the_pod_and_only_in_their_personal_tenant() {
 	let account = callback.await.unwrap().unwrap();
 	let account: Value = serde_json::from_slice(&account.body).unwrap();
 	assert_eq!(account["state"], "active");
+	assert_eq!(account["harness"], harness);
 	assert_eq!(account["credential_generation"], 2);
 
 	// The attempt is over, and so is what its Pod may do.
 	assert_eq!(pod.get("manifest").await.0, StatusCode::FORBIDDEN);
 	assert!(
-		ask(tenant, "DELETE", &["codex"], json!({}))
+		ask(tenant, "DELETE", vec![harness], json!({}))
 			.await
 			.unwrap()
 			.is_ok()
 	);
-	let left = ask(tenant, "GET", &[], json!({})).await.unwrap().unwrap();
+	let left = ask(tenant, "GET", vec![], json!({}))
+		.await
+		.unwrap()
+		.unwrap();
 	let left: Value = serde_json::from_slice(&left.body).unwrap();
 	assert_eq!(left[0]["state"], "revoked");
+}
+
+/// Waiting does not help here, so the answer names what the operator has to change.
+#[tokio::test]
+async fn a_sign_in_that_the_deployment_cannot_run_says_why() {
+	let (_db, mut store, _, person) = workspace().await;
+	store.runner = Some(Runner::without_external_agents());
+	test_root(async |outside| {
+		let first = app::tenants::first_login(outside, &store, person, Utc::now());
+		let tenant = first.await.unwrap().0.id;
+		let request = crate::http::Request {
+			method: "POST".into(),
+			path: String::new(),
+			headers: Default::default(),
+			body: "{}".into(),
+			query: Default::default(),
+		};
+		let tail = ["claude_code", "sign-in"];
+		let refused = profiles::handle(&store, outside, person, tenant, &tail, &request).await;
+		let response = refused.err().unwrap().http_response();
+		assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+		let told: Value = serde_json::from_slice(&response.body).unwrap();
+		let told = told["error"].as_str().unwrap();
+		assert!(told.contains("runner.external_agent_jobs"), "{told}");
+	})
+	.await;
 }
