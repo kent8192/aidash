@@ -20,11 +20,11 @@ test("hosted bundles omit personal Plan entrypoints and never call Plan endpoint
   ).toBeVisible();
   await expect(main.getByText("ChatGPT Plan")).toHaveCount(0);
   await page.goto(`/t/${personalTenant}/registry`);
-  await main.getByRole("button", { name: "Add", exact: true }).click();
-  await page.getByRole("button", { name: "Add a Model" }).click();
+  await main.getByRole("button", { name: "Add item", exact: true }).click();
+  await page.getByRole("button", { name: "Add Model" }).click();
   const payers = page
-    .getByRole("dialog", { name: "Add a Model" })
-    .getByLabel("Paid through")
+    .getByRole("dialog", { name: "Add Model" })
+    .getByLabel("Billing Connection")
     .getByRole("option");
   await expect(payers.first()).toBeAttached();
   await expect(payers.filter({ hasText: "ChatGPT" })).toHaveCount(0);

@@ -12,32 +12,32 @@ import { billingQuery, troubleOf, type Trouble } from "../billing";
 
 const text = localized(
   {
-    title: "Plan",
-    help: "A Run at work takes one Slot, in whichever Workspace of this Tenant. A Run that waits for a person, a service or more Budget takes none.",
-    plan: "Plan",
-    state: "State",
+    title: "Subscription plan",
+    help: "Each active Run uses one Slot across all Workspaces in this Tenant. Runs waiting on human input, external calls, or Budget do not consume a Slot.",
+    plan: "Current plan",
+    state: "Status",
     active: "Active",
     troubles: {
-      past_due: "Payment overdue",
+      past_due: "Past due",
       suspended: "Suspended",
-      canceled: "Ended",
+      canceled: "Canceled",
     },
-    slots: "Slots",
-    portal: "Manage plan and payment",
+    slots: "Concurrent Slots",
+    portal: "Manage billing & plan",
   },
   {
-    title: "プラン",
-    help: "作業中の Run は、このテナントのどのワークスペースでも、1 つにつきスロットを 1 つ使います。人、外部サービス、予算の追加を待つ Run は使いません。",
-    plan: "プラン",
-    state: "状態",
+    title: "ご契約プラン",
+    help: "稼働中の Run は、このテナント内の全ワークスペースを通じて 1 件につき 1 スロットを消費します。人の判断・外部処理・予算追加を待機中の Run はスロットを消費しません。",
+    plan: "プラン名",
+    state: "ステータス",
     active: "有効",
     troubles: {
       past_due: "支払い遅延",
-      suspended: "一時停止",
-      canceled: "終了",
+      suspended: "停止中",
+      canceled: "解約済み",
     },
-    slots: "スロット",
-    portal: "プランと支払いを管理",
+    slots: "同時実行スロット数",
+    portal: "プラン・お支払い管理",
   },
 );
 const tones: Record<Trouble, StatusTone> = {

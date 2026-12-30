@@ -14,7 +14,7 @@ test("a signed-out person goes to the GCIP page and keeps their place", async ({
   world.session = null;
   await page.goto(memory);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Email address", { exact: true })).toBeVisible();
   expect(new URL(page.url()).pathname).toBe("/sign-in");
   await expect(page.locator('input[name="return_to"]')).toHaveValue(memory);
   // GCIP has no OIDC redirect to start.
@@ -53,7 +53,7 @@ test("nobody can sign in the wrong way while the provider is unknown", async ({
   );
   await page.goto(memory);
   await expect(page.getByRole("alert")).toContainText(
-    "Aidash could not be reached.",
+    "Unable to reach the Aidash server.",
     { timeout: 10_000 },
   );
   await expect(page.getByRole("button", { name: "Sign in" })).toHaveCount(0);
