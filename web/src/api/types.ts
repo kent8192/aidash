@@ -827,6 +827,8 @@ export type MonitoringUsageBucket = {
   input_tokens: number;
   output_tokens: number;
   spent_nanocredits: number;
+  unknown_cost_calls: number;
+  included_calls: number;
   /** The Run that used the most tokens. */
   top_run: MonitoringRunLink | null;
 };

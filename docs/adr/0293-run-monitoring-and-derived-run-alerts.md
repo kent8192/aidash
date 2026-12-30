@@ -39,8 +39,11 @@ before the recording began, and the screen says when it began.
 
 Export the same measurements as aggregate metrics through the OTLP path of
 ADR 0195. Keep their labels to small fixed sets of values. No label
-identifies a Run. The screen reads Aidash's own records, so it also works in
-a Deployment that exports no telemetry.
+identifies a Run. Each active Worker sets the deployment-wide active Run and
+`Run Alert` gauges, so metric queries take the maximum across Workers rather
+than the sum, and gauges do not advance while zero Workers run. The screen
+reads Aidash's own records, so it also works with zero Workers and in a
+Deployment that exports no telemetry.
 
 ### 3. `Run Alert` is derived on read
 

@@ -561,12 +561,23 @@ async fn the_monitoring_screen_shows_how_the_runs_of_a_workspace_are_doing() {
 				.await;
 		}
 		let auth = scene.runs[0];
+		let stalled_run = scene.runs[1];
+		let conn = Uuid::new_v4().into();
+		crate::testing::connect(
+			&store,
+			outside,
+			scene.id(),
+			conn,
+			"openrouter.ai",
+			aidash_application::registry::INFERENCE,
+		)
+		.await;
 		scene
 			.change(outside, move |state, now| {
-				let attempt = Uuid::new_v4().into();
+				let included = Uuid::new_v4().into();
 				let new = NewReservation {
 					tenant_id: state.tenant.id,
-					attempt_id: attempt,
+					attempt_id: included,
 					authority: auth,
 					purpose: Purpose::Participant,
 					request_digest: "e".repeat(64),
@@ -577,16 +588,78 @@ async fn the_monitoring_screen_shows_how_the_runs_of_a_workspace_are_doing() {
 					connection_id: None,
 				};
 				state.reserve_inference(new, route, now - Duration::milliseconds(1500))?;
-				let report = ReportedUsage {
-					input_tokens: Some(500),
-					output_tokens: Some(30),
-					cost: Some(ProviderCost {
-						nanocredits: 70_000,
-						upstream_nanocredits: None,
-					}),
-					..Default::default()
+				state.record_usage(
+					included,
+					ReportedUsage {
+						input_tokens: Some(200),
+						output_tokens: Some(10),
+						cost: None,
+						..Default::default()
+					},
+					now,
+				)?;
+				let month = aidash_domain::budgets::BudgetMonth::of(now);
+				let paid_route = aidash_application::coordination::InferenceRoute {
+					model: "paid".into(),
+					connection_id: Some(conn),
 				};
-				state.record_usage(attempt, report, now)
+				for (actual, row_state, input, output) in [
+					(
+						Some(70_000),
+						aidash_domain::budgets::ReservationState::Completed,
+						Some(300),
+						Some(20),
+					),
+					(
+						None,
+						aidash_domain::budgets::ReservationState::Unknown,
+						None,
+						None,
+					),
+				] {
+					let id: aidash_domain::ids::AttemptId = Uuid::new_v4().into();
+					state.reservations.insert(
+						id,
+						aidash_domain::budgets::Reservation {
+							attempt_id: id,
+							tenant_id: state.tenant.id,
+							workspace_id: auth.workspace_id,
+							task_id: auth.task_id,
+							run_id: auth.run_id,
+							execution_generation: auth.generation,
+							purpose: Purpose::Participant,
+							month,
+							request_digest: if actual.is_some() {
+								"c".repeat(64)
+							} else {
+								"d".repeat(64)
+							},
+							payment: aidash_domain::budgets::Payment::Metered,
+							state: row_state,
+							actual_nanocredits: actual,
+							created_at: now - Duration::seconds(2),
+							settled_at: actual.map(|_| now),
+						},
+					);
+					state.inference_usage.insert(
+						id,
+						aidash_application::coordination::InferenceUsage {
+							route: paid_route.clone(),
+							input_tokens: input,
+							output_tokens: output,
+							cache_read_tokens: None,
+						},
+					);
+				}
+				// Even with zero Workers running `detect_stall`, an overdue Running Run shows as
+				// stalled in both Panel 1 (`alerts`) and Panel 2 (`state_series`).
+				state
+					.task_mut(stalled_run.task_id)?
+					.runs
+					.get_mut(&stalled_run.run_id)
+					.unwrap()
+					.last_progress_at = now - Duration::minutes(20);
+				Ok(true)
 			})
 			.await;
 
@@ -612,23 +685,26 @@ async fn the_monitoring_screen_shows_how_the_runs_of_a_workspace_are_doing() {
 				.rev()
 				.find_map(|part| part[name]["run_id"].as_str().map(str::to_owned))
 		};
-		assert!(sum(&last("state_series"), "running") >= 2);
+		assert!(sum(&last("state_series"), "running") >= 1);
+		assert!(sum(&last("state_series"), "stalled") >= 1);
 		assert!(led_to(&last("state_series"), "focus_run").is_some());
 		let replies = last("reply_latency_series");
-		assert_eq!(sum(&replies, "sample_count"), 1);
+		assert_eq!(sum(&replies, "sample_count"), 2);
 		let slow = replies
 			.iter()
-			.find(|part| part["sample_count"] == 1)
+			.find(|part| part["sample_count"] == 2)
 			.unwrap();
 		assert_eq!(
 			(&slow["p50_ms"], &slow["p95_ms"]),
-			(&json!(1500), &json!(1500))
+			(&json!(1500), &json!(2000))
 		);
 		assert_eq!(led_to(&replies, "slowest_run").as_deref(), Some(&*run));
 		let usage = last("usage_series");
 		assert_eq!(sum(&usage, "input_tokens"), 500);
 		assert_eq!(sum(&usage, "output_tokens"), 30);
 		assert_eq!(sum(&usage, "spent_nanocredits"), 70_000);
+		assert_eq!(sum(&usage, "unknown_cost_calls"), 1);
+		assert_eq!(sum(&usage, "included_calls"), 1);
 		assert_eq!(led_to(&usage, "top_run").as_deref(), Some(&*run));
 		let shell = &seen["tool_failures"][0];
 		assert_eq!(shell["tool_name"], "shell");
@@ -642,7 +718,7 @@ async fn the_monitoring_screen_shows_how_the_runs_of_a_workspace_are_doing() {
 		);
 		assert_eq!(shell["latest_failed_run"]["run_id"], run);
 		assert_eq!(shell["latest_failed_run"]["task_title"], "Read the book");
-		assert_eq!(seen["alerts"].as_array().unwrap().len(), 2);
+		assert_eq!(seen["alerts"].as_array().unwrap().len(), 3);
 		assert_eq!(seen["alerts"][0]["may_act"], true);
 
 		// Everybody in the Workspace sees it, and only some can act.

@@ -1870,6 +1870,8 @@
       "input_tokens": { "type": "number" },
       "output_tokens": { "type": "number" },
       "spent_nanocredits": { "type": "number" },
+      "unknown_cost_calls": { "type": "number" },
+      "included_calls": { "type": "number" },
       "top_run": {
         "anyOf": [
           { "$ref": "#/components/schemas/MonitoringRunLink" },
@@ -1883,6 +1885,8 @@
       "input_tokens",
       "output_tokens",
       "spent_nanocredits",
+      "unknown_cost_calls",
+      "included_calls",
       "top_run"
     ]
   },

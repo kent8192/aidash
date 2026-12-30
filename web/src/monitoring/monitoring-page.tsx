@@ -20,6 +20,7 @@ import {
 import { cn } from "../lib/utils";
 import { shellCopy } from "../shell/copy";
 import { useCopy, useI18n } from "../ui";
+import { costWords } from "../usage/model";
 import { useWorkspace } from "../workspaces/context";
 import { Alerts } from "./alerts";
 import { monitoringCopy } from "./copy";
@@ -218,6 +219,7 @@ const NANOCREDITS = 1_000_000_000;
 /** Tokens and credits differ too much in size to share one scale. */
 function Usage({ buckets }: { buckets: WorkspaceMonitoring["usage_series"] }) {
   const copy = useCopy(monitoringCopy);
+  const words = useCopy(costWords);
   const { locale } = useI18n();
   const count = new Intl.NumberFormat(locale);
   const compact = new Intl.NumberFormat(locale, {
@@ -226,11 +228,32 @@ function Usage({ buckets }: { buckets: WorkspaceMonitoring["usage_series"] }) {
   });
   if (
     !buckets.some(
-      ({ input_tokens, output_tokens, spent_nanocredits }) =>
-        input_tokens + output_tokens + spent_nanocredits > 0,
+      ({
+        input_tokens,
+        output_tokens,
+        spent_nanocredits,
+        unknown_cost_calls,
+        included_calls,
+      }) =>
+        input_tokens +
+          output_tokens +
+          spent_nanocredits +
+          unknown_cost_calls +
+          included_calls >
+        0,
     )
   )
     return <Hint>{copy.noUsage}</Hint>;
+  const included = buckets.reduce((sum, b) => sum + b.included_calls, 0);
+  const unknown = buckets.reduce((sum, b) => sum + b.unknown_cost_calls, 0);
+  const uncounted = (
+    [
+      [words.included, included],
+      [words.unknown, unknown],
+    ] as const
+  )
+    .filter(([, calls]) => calls > 0)
+    .map(([label, calls]) => `${label}: ${words.calls(calls)}`);
   return (
     <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-2">
       <Section level={3} title={copy.tokens}>
@@ -257,20 +280,24 @@ function Usage({ buckets }: { buckets: WorkspaceMonitoring["usage_series"] }) {
         />
       </Section>
       <Section level={3} title={copy.credits} className="lg:border-t-0 lg:pt-0">
-        <TimeChart
-          title={copy.credits}
-          buckets={buckets}
-          shape="bars"
-          format={(value) => formatCredits(value * NANOCREDITS, locale)}
-          runOf={({ top_run }) => top_run}
-          series={[
-            {
-              label: copy.credits,
-              color: "var(--graph-artifact)",
-              value: ({ spent_nanocredits }) => spent_nanocredits / NANOCREDITS,
-            },
-          ]}
-        />
+        <div className="grid min-w-0 gap-2">
+          <TimeChart
+            title={copy.credits}
+            buckets={buckets}
+            shape="bars"
+            format={(value) => formatCredits(value * NANOCREDITS, locale)}
+            runOf={({ top_run }) => top_run}
+            series={[
+              {
+                label: copy.credits,
+                color: "var(--graph-artifact)",
+                value: ({ spent_nanocredits }) =>
+                  spent_nanocredits / NANOCREDITS,
+              },
+            ]}
+          />
+          {uncounted.length > 0 && <Hint>{uncounted.join(" · ")}</Hint>}
+        </div>
       </Section>
     </div>
   );

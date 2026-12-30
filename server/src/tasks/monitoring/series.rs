@@ -1,6 +1,9 @@
 //! What the charts of the `Monitoring` screen show, worked out from rows that were read before.
 use aidash_domain::{
-	RunCondition, TaskId, budgets::Reservation, ids::RunId, run_activity::TOLD_AGAIN,
+	RunCondition, TaskId,
+	budgets::{Charge, Reservation},
+	ids::RunId,
+	run_activity::TOLD_AGAIN,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -96,6 +99,8 @@ pub(super) struct UsageBucket {
 	input_tokens: u64,
 	output_tokens: u64,
 	spent_nanocredits: i64,
+	unknown_cost_calls: u64,
+	included_calls: u64,
 	top_run: Option<RunLink>,
 }
 
@@ -270,36 +275,80 @@ impl Window {
 		settled: &[(Reservation, u64, u64)],
 		runs: &Runs,
 	) -> Vec<UsageBucket> {
-		self.spread(settled.iter(), |(call, ..)| call.settled_at)
-			.into_iter()
-			.enumerate()
-			.map(|(index, calls)| {
-				let mut bucket = UsageBucket {
-					bucket: self.bucket(index),
-					input_tokens: 0,
-					output_tokens: 0,
-					spent_nanocredits: 0,
-					top_run: None,
+		self.spread(settled.iter(), |(call, ..)| {
+			Some(call.settled_at.unwrap_or(call.created_at))
+		})
+		.into_iter()
+		.enumerate()
+		.map(|(index, calls)| {
+			let mut bucket = UsageBucket {
+				bucket: self.bucket(index),
+				input_tokens: 0,
+				output_tokens: 0,
+				spent_nanocredits: 0,
+				unknown_cost_calls: 0,
+				included_calls: 0,
+				top_run: None,
+			};
+			let mut by_run: BTreeMap<RunId, (u64, i64, u64)> = BTreeMap::new();
+			for (call, input, output) in calls {
+				let (spent, uncounted) = match call.charge() {
+					Charge::Known { nanocredits } => (nanocredits, 0),
+					Charge::Unknown => {
+						bucket.unknown_cost_calls = bucket.unknown_cost_calls.saturating_add(1);
+						(0, 1)
+					}
+					Charge::Included => {
+						bucket.included_calls = bucket.included_calls.saturating_add(1);
+						(0, 1)
+					}
+					Charge::Pending => (0, 0),
 				};
-				let mut by_run: BTreeMap<RunId, (u64, i64)> = BTreeMap::new();
-				for (call, input, output) in calls {
-					let spent = call.actual_nanocredits.unwrap_or_default();
-					bucket.input_tokens = bucket.input_tokens.saturating_add(*input);
-					bucket.output_tokens = bucket.output_tokens.saturating_add(*output);
-					bucket.spent_nanocredits = bucket.spent_nanocredits.saturating_add(spent);
-					let run = by_run.entry(call.run_id).or_default();
-					run.0 = run.0.saturating_add(*input).saturating_add(*output);
-					run.1 = run.1.saturating_add(spent);
+				bucket.input_tokens = bucket.input_tokens.saturating_add(*input);
+				bucket.output_tokens = bucket.output_tokens.saturating_add(*output);
+				bucket.spent_nanocredits = bucket.spent_nanocredits.saturating_add(spent);
+				let run = by_run.entry(call.run_id).or_default();
+				run.0 = run.0.saturating_add(*input).saturating_add(*output);
+				run.1 = run.1.saturating_add(spent);
+				run.2 = run.2.saturating_add(uncounted);
+			}
+			bucket.top_run = by_run
+				.iter()
+				.filter(|(_, used)| **used > (0, 0, 0))
+				.max_by_key(|(_, used)| **used)
+				.and_then(|(run, _)| runs.get(run))
+				.cloned();
+			bucket
+		})
+		.collect()
+	}
+}
+
+/// Fill in stalls that follow from `last_progress_at` alone when no Worker has written a row yet.
+pub(super) fn add_derived_stalls(
+	conditions: &mut Vec<Condition>,
+	stalled: &[(RunId, DateTime<Utc>)],
+) {
+	for &(run, stall_at) in stalled {
+		match conditions.iter_mut().rev().find(|c| c.run == run) {
+			Some(last) if last.is == Some(RunCondition::Running) => {
+				if stall_at <= last.since {
+					last.is = Some(RunCondition::Stalled);
+				} else {
+					conditions.push(Condition {
+						run,
+						since: stall_at,
+						is: Some(RunCondition::Stalled),
+					});
 				}
-				bucket.top_run = by_run
-					.iter()
-					.filter(|(_, used)| **used > (0, 0))
-					.max_by_key(|(_, used)| **used)
-					.and_then(|(run, _)| runs.get(run))
-					.cloned();
-				bucket
-			})
-			.collect()
+			}
+			None => conditions.push(Condition {
+				run,
+				since: stall_at,
+				is: Some(RunCondition::Stalled),
+			}),
+			_ => {}
+		}
 	}
 }
 

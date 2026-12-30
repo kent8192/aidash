@@ -48,7 +48,9 @@ struct Now {
 	runs: BTreeMap<RunId, RunLink>,
 	/// The Runs that went on at any time in the window.
 	alive: Vec<RunId>,
-	/// The model calls that were settled in the window, and the tokens of each.
+	/// Active `Running` Runs that crossed the stall threshold without a Worker writing a row yet.
+	stalled: Vec<(RunId, DateTime<Utc>)>,
+	/// The model calls that ended or lost their reply in the window, and the tokens of each.
 	settled: Vec<(Reservation, u64, u64)>,
 	/// The Runs with a call since the window began, whether or not it was answered.
 	calls: BTreeMap<RunId, BTreeSet<Uuid>>,
@@ -64,7 +66,7 @@ impl Now {
 		// This also checks that the person may look at all.
 		let alerts = state.run_alerts(person, at)?;
 		let window = Window::of(minutes, at);
-		let (mut runs, mut alive) = (BTreeMap::new(), Vec::new());
+		let (mut runs, mut alive, mut stalled) = (BTreeMap::new(), Vec::new(), Vec::new());
 		for task in state.tasks.values() {
 			for run in task.runs.values() {
 				let link = RunLink {
@@ -78,6 +80,13 @@ impl Now {
 				if !run.phase.has_ended() || changed.is_some_and(|at| *at >= window.start) {
 					alive.push(run.id);
 				}
+				if run.phase == RunPhase::Running {
+					let stall_at =
+						run.last_progress_at + aidash_domain::task::run::STALL_WARNING_AFTER;
+					if stall_at <= at {
+						stalled.push((run.id, stall_at));
+					}
+				}
 			}
 		}
 		let (mut settled, mut calls) = (Vec::new(), BTreeMap::<_, BTreeSet<_>>::new());
@@ -86,7 +95,8 @@ impl Now {
 				let ids = calls.entry(call.run_id).or_default();
 				ids.insert(call.attempt_id.get());
 			}
-			if call.settled_at.is_some_and(|at| at >= window.start) {
+			let ended_at = call.settled_at.unwrap_or(call.created_at);
+			if call.state != ReservationState::Dispatched && ended_at >= window.start {
 				let usage = state.inference_usage.get(&call.attempt_id);
 				let input = usage.and_then(|usage| usage.input_tokens);
 				let output = usage.and_then(|usage| usage.output_tokens);
@@ -102,6 +112,7 @@ impl Now {
 			alerts,
 			runs,
 			alive,
+			stalled,
 			settled,
 			calls,
 		})
@@ -142,7 +153,7 @@ pub(super) async fn read(
 		.map_or(window.start, |first| first.min(window.start))
 		- ROUNDING;
 	let alive = &now.alive;
-	let (recorded_from, conditions, calls, turns) = store
+	let (recorded_from, mut conditions, calls, turns) = store
 		.workspace_tx(outside, ws, async |tx| {
 			let from = recorded_from(tx, ws).await?;
 			let conditions = conditions(tx, ws, alive, window.start).await?;
@@ -150,6 +161,7 @@ pub(super) async fn read(
 			Ok((from, conditions, calls, turns(tx, ws, asked_since).await?))
 		})
 		.await?;
+	series::add_derived_stalls(&mut conditions, &now.stalled);
 	let whole_turns: BTreeSet<Uuid> = turns.iter().filter_map(|turn| turn.operation).collect();
 	// The gateway already measures each request of a harness that goes through it.
 	let metered: BTreeSet<RunId> = now

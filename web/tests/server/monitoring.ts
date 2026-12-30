@@ -26,6 +26,8 @@ export type Measured = {
     input: number;
     output: number;
     nanocredits: number;
+    unknown?: number;
+    included?: number;
   }[];
 };
 export const nothingMeasured = (): Measured => ({
@@ -166,6 +168,8 @@ function monitoring(call: Call): Api.WorkspaceMonitoring {
         input_tokens: sum(({ input }) => input),
         output_tokens: sum(({ output }) => output),
         spent_nanocredits: sum(({ nanocredits }) => nanocredits),
+        unknown_cost_calls: sum(({ unknown }) => unknown ?? 0),
+        included_calls: sum(({ included }) => included ?? 0),
         top_run: link(most(used, ({ input, output }) => input + output)?.run),
       };
     }),

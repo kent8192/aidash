@@ -118,8 +118,8 @@ fn a_slow_reply_shows_in_the_percentile_and_leads_to_its_run() {
 
 #[test]
 fn usage_adds_up_and_leads_to_whoever_used_most() {
-	let call = |id, minute, spent| Reservation {
-		attempt_id: Uuid::from_u128(minute as u128).into(),
+	let call = |id, minute, payment, state, spent: Option<i64>| Reservation {
+		attempt_id: Uuid::from_u128(minute as u128 + id * 1000).into(),
 		tenant_id: Uuid::from_u128(5).into(),
 		workspace_id: Uuid::from_u128(6).into(),
 		task_id: Uuid::from_u128(9).into(),
@@ -128,25 +128,93 @@ fn usage_adds_up_and_leads_to_whoever_used_most() {
 		purpose: Purpose::Participant,
 		month: BudgetMonth::of(at(0)),
 		request_digest: String::new(),
-		payment: Payment::Metered,
-		state: ReservationState::Completed,
-		actual_nanocredits: Some(spent),
-		created_at: at(0),
-		settled_at: Some(at(minute)),
+		payment,
+		state,
+		actual_nanocredits: spent,
+		created_at: at(minute),
+		settled_at: (state == ReservationState::Completed).then(|| at(minute)),
 	};
 	let settled = [
-		(call(1, 1, 70), 100, 10),
-		(call(2, 2, 20), 90, 5),
-		(call(2, 3, 10), 90, 5),
-		(call(3, 100, 5), 1, 1),
+		(
+			call(
+				1,
+				1,
+				Payment::Metered,
+				ReservationState::Completed,
+				Some(70),
+			),
+			100,
+			10,
+		),
+		(
+			call(
+				2,
+				2,
+				Payment::Metered,
+				ReservationState::Completed,
+				Some(20),
+			),
+			90,
+			5,
+		),
+		(
+			call(
+				2,
+				3,
+				Payment::Metered,
+				ReservationState::Completed,
+				Some(10),
+			),
+			90,
+			5,
+		),
+		(
+			call(1, 4, Payment::Metered, ReservationState::Unknown, None),
+			0,
+			0,
+		),
+		(
+			call(2, 4, Payment::Included, ReservationState::Completed, None),
+			0,
+			0,
+		),
+		(
+			call(
+				3,
+				100,
+				Payment::Metered,
+				ReservationState::Completed,
+				Some(5),
+			),
+			1,
+			1,
+		),
 	];
 	let usage = Window::of(360, at(5)).usage(&settled, &runs());
 	let last = usage.last().unwrap();
 	assert_eq!((last.input_tokens, last.output_tokens), (280, 20));
 	assert_eq!(last.spent_nanocredits, 100);
+	assert_eq!(last.unknown_cost_calls, 1);
+	assert_eq!(last.included_calls, 1);
 	assert_eq!(led_to(&last.top_run), Some(run(2)));
 	assert_eq!(usage[0].input_tokens, 0);
+	assert_eq!(usage[0].unknown_cost_calls, 0);
 	assert!(usage[0].top_run.is_none());
+}
+
+#[test]
+fn derived_stalls_show_in_state_buckets_without_a_worker_row() {
+	let mut conditions = vec![Condition {
+		run: run(1),
+		since: at(-20),
+		is: Some(RunCondition::Running),
+	}];
+	add_derived_stalls(&mut conditions, &[(run(1), at(-5))]);
+	let states = Window::of(360, at(5)).states(&conditions, &runs(), at(5));
+	// 11:40..11:50 was Running for 10m; 11:50..12:00 became Stalled at 11:55; 12:00..12:05 Stalled.
+	assert_eq!((states[33].running, states[33].stalled), (1, 0));
+	assert_eq!((states[34].running, states[34].stalled), (0, 1));
+	assert_eq!((states[35].running, states[35].stalled), (0, 1));
 }
 
 fn call(id: u128, tool: &str, opened: i64, closed: Option<i64>) -> Call {

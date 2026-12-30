@@ -65,6 +65,9 @@ test.describe("with Runs that look stuck", () => {
       /for 2h/,
     );
     await expect(main(page)).toContainText("Updates every 10 seconds");
+    await expect(panel(page, "Tokens & credits")).toContainText(
+      "Included in plan: 2 calls · Unknown: 1 call",
+    );
   });
 
   test("an alert opens the execution history of its Run", async ({ page }) => {

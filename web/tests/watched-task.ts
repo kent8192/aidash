@@ -150,6 +150,7 @@ export function measure(shelf: Shelf): void {
       input,
       output,
       nanocredits: input * 300 + output * 1500,
+      ...(at === 35 ? { unknown: 1, included: 2 } : {}),
     });
     measured.calls.push({
       run,
