@@ -36,18 +36,17 @@ BEGIN
   END IF;
 
   IF to_regclass('public.workspaces') IS NOT NULL THEN
-    -- Classify the Workspace projection once so Workers and Previews cannot
-    -- mutate immutable Workspace identity or ownership columns directly. The list
-    -- names the fields of the server's `Workspace` model, which
-    -- `scripts/static_checks.py gateway-grants` compares; a name without a column is
-    -- skipped.
+    -- Only the server changes a Workspace. A Worker locks the row, which takes the
+    -- right to update one column. The list names the fields of the server's
+    -- `Workspace` model, which `scripts/static_checks.py gateway-grants` compares; a
+    -- name without a column is skipped.
     FOR g IN
       SELECT attname, writable FROM pg_attribute
       JOIN (VALUES
         ('id', false), ('slug', false), ('kind', false),
         ('owner_identity_id', false), ('created_at', false),
-        ('label', true), ('dreaming_enabled', true),
-        ('monthly_budget_nanocredits', true), ('updated_at', true)
+        ('label', false), ('dreaming_enabled', false),
+        ('monthly_budget_nanocredits', false), ('updated_at', true)
       ) AS workspace_columns(col, writable) ON attname = col
       WHERE attrelid = 'public.workspaces'::regclass AND NOT attisdropped
     LOOP
@@ -56,10 +55,9 @@ BEGIN
         EXECUTE format('GRANT UPDATE (%I) ON TABLE public.workspaces TO aidash_worker', g.attname);
       END IF;
     END LOOP;
-    -- RLS references the column `workspace_id`, and `lock_workspace` runs
-    -- `SELECT ... FOR UPDATE`, so the same static check asks for both grants on the
-    -- whole table. A trigger keeps the Tenant, a check keeps the id, and
-    -- INSERT/DELETE stay revoked.
+    -- The same static check asks for both of these grants on the whole table. The
+    -- second gives a Worker no more than the lock, because the trigger
+    -- `workspaces_are_changed_by_the_server` refuses a change by a login without INSERT.
     GRANT SELECT ON TABLE public.workspaces TO aidash_worker, aidash_preview, aidash_egress;
     GRANT UPDATE ON TABLE public.workspaces TO aidash_worker;
   END IF;

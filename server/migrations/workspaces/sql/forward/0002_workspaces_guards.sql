@@ -42,3 +42,12 @@ CREATE TRIGGER workspaces_start_in_their_tenant BEFORE INSERT ON public.workspac
 CREATE TRIGGER workspaces_keep_their_tenant BEFORE UPDATE ON public.workspaces
     FOR EACH ROW WHEN (NEW.tenant_id <> OLD.tenant_id)
     EXECUTE FUNCTION public.aidash_refuse_change('a Workspace keeps its Tenant');
+
+-- PostgreSQL asks whoever locks a row for the right to update it, and a Worker locks
+-- the row of its Workspace. What that row says, such as who may read the Workspace and
+-- what it may spend, is for a login that may also create one (ADR 0282).
+CREATE TRIGGER workspaces_are_changed_by_the_server BEFORE UPDATE ON public.workspaces
+    FOR EACH ROW WHEN (
+        NEW.* IS DISTINCT FROM OLD.* AND NOT has_table_privilege('public.workspaces', 'INSERT')
+    )
+    EXECUTE FUNCTION public.aidash_refuse_change('only the server changes a Workspace');

@@ -236,8 +236,9 @@ async fn external_environment_clones_a_schema_that_binds_every_login() {
 		),
 	];
 	let writes = [
+		// A Worker may lock the row of a Workspace and not change it.
 		(
-			"UPDATE workspaces SET label = 'Mine' RETURNING id".to_owned(),
+			"UPDATE workspaces SET label = label RETURNING id".to_owned(),
 			Ok(vec![own.get()]),
 		),
 		(

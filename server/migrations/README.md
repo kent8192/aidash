@@ -188,7 +188,9 @@ pays for, has a `tenant_id` as well:
 - Guard triggers refuse a change that no caller may make, such as a second verdict,
   a renewed expired Work Claim, or a sent operation that becomes unsent without a
   receipt. Each has its rule in its `WHEN` clause and its reason in its argument,
-  and reports a violated check under its own name.
+  and reports a violated check under its own name. One of them looks at the caller: a
+  login that can't create a Workspace, such as a Worker's, can lock its row and not
+  change it.
 - A CHECK also passes when it evaluates to NULL. An expression over a nullable
   column has to say what NULL means.
 - PostgreSQL uses a GIN index only for operators it can trust ahead of a row

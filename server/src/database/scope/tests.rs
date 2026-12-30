@@ -1,6 +1,7 @@
 use super::*;
 use crate::database::{
 	fixture::PoolFixture as _,
+	lock_order::{Update, Workspaces, lock_one_held},
 	native::{Pool, Transaction, query, query_scalar},
 	policy::SCOPE_MISSING,
 	test_database::{self as seed, DatabaseFixture, database, with_login},
@@ -190,6 +191,47 @@ async fn a_workspace_scope_reaches_only_its_own_rows(
 		refused(moved, POLICY_REFUSED, "moving a row to another Workspace");
 		assert_eq!(names(&pool, &acme, COLLECTIONS).await.unwrap(), ["ours"]);
 		assert_eq!(names(&pool, &other, COLLECTIONS).await.unwrap(), ["theirs"]);
+	}
+	pool.close().await;
+}
+
+/// Only the server decides who may read a Workspace and what it may spend (ADR 0282). A
+/// Worker still locks the row, for which PostgreSQL asks the right to update it.
+#[rstest]
+#[case::server("aidash_server", true)]
+#[case::worker("aidash_worker", false)]
+#[tokio::test]
+async fn a_worker_locks_a_workspace_without_changing_it(
+	#[future] database: DatabaseFixture,
+	#[case] login: &str,
+	#[case] allowed: bool,
+) {
+	// Arrange
+	let db = database.await;
+	let acme = db.workspace("acme").await;
+	let pool = pool_of(&db, login, 1).await;
+
+	for change in [
+		"access_mode = 'restricted'",
+		"monthly_budget_nanocredits = 1",
+		"label = 'Mine'",
+	] {
+		let mut tx = pool.begin(&acme).await.unwrap();
+		// Act
+		let locked = lock_one_held::<Workspaces, Update>(&mut tx, acme.workspace().unwrap())
+			.await
+			.unwrap();
+		let changed = query(&format!("UPDATE workspaces SET {change}"))
+			.execute(&mut *tx)
+			.await;
+		// Assert
+		assert!(locked.is_some());
+		if allowed {
+			assert_eq!(changed.unwrap().rows_affected(), 1, "{change}");
+		} else {
+			refused(changed, CHECK_VIOLATED, change);
+		}
+		tx.rollback().await.unwrap();
 	}
 	pool.close().await;
 }
