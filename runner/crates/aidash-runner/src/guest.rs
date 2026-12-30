@@ -236,7 +236,7 @@ impl Bound {
 			operation_id: operation.into(),
 			scratch_space_id: self.allocation.clone(),
 			run_id: run.into(),
-			code,
+			code: aidash_runner_protocol::CommandCode::Script(code),
 			expected_session_id: None,
 			duty_thread_id: None,
 			cwd: Some(cwd.unwrap_or_else(|| ".".into())),
@@ -412,7 +412,10 @@ impl Bound {
 				}));
 			}
 		}
-		if text(&request.code)?.len() > 65536 {
+		let aidash_runner_protocol::CommandCode::Script(code) = &request.code else {
+			return Err(bad());
+		};
+		if text(code)?.len() > 65536 {
 			return Err(bad());
 		}
 		let timeout = seconds(request.timeout_seconds.unwrap_or(600), 86400)?;
@@ -424,13 +427,13 @@ impl Bound {
 			.as_u64()
 			.unwrap_or(8388608);
 		let limit = (cap.saturating_sub(4096) / 6).clamp(1, 8388608);
-		request.code = format!(
+		request.code = aidash_runner_protocol::CommandCode::Script(format!(
 			"python3 -I -c {} cell {} {timeout} {limit} {} {}",
 			quote(PYTHON),
 			quote(&session.socket_path),
-			quote(&STANDARD.encode(&request.code)),
+			quote(&STANDARD.encode(code)),
 			quote(&STANDARD.encode(request.cwd.as_deref().unwrap_or(".")))
-		);
+		));
 		request.background = false;
 		let start = Start {
 			kind: "python_cell",

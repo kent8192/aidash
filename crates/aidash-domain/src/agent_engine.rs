@@ -1,5 +1,5 @@
 //! What an Agent runs on: a Model of the Tenant Registry, or an External Agent behind its ACP
-//! adapter (ADR 0288).
+//! adapter (ADR 0291).
 //!
 //! Agents on either are equal peers in a Task, and either can judge its Goal. Who pays follows the
 //! Tenant: one person's own subscription serves only their Personal Tenant, whichever engine it is

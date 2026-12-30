@@ -38,4 +38,4 @@ Send `expected_version` on each write. When two Runs save from the same
 version, require one conflict and reread before deciding how to proceed.
 A Scratch checkpoint cannot publish Plugin data.
 
-See [ADR 0286](../adr/0286-connections-and-plugins-use-workspace-access.md).
+See [ADR 0289](../adr/0289-connections-and-plugins-use-workspace-access.md).

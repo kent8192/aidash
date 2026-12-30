@@ -1,4 +1,4 @@
-//! Answers the agent's coordination tools (ADR 0288). The harness starts
+//! Answers the agent's coordination tools (ADR 0291). The harness starts
 //! `aidash-acp mcp-bridge`, which only carries its stdio to the control process
 //! over a Unix socket. The control token, the copies in `/context` and the right
 //! to end the turn stay with the control process.

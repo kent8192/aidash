@@ -51,8 +51,8 @@ cannot authorize another send.
    response to the operation ID. A report of non-delivery, timeout, or
    empty search result leaves the outcome unknown. Other work can continue.
 
-See [ADR 0283](../adr/0283-work-claims-have-bounded-ownership.md) and
-[ADR 0286](../adr/0286-connections-and-plugins-use-workspace-access.md).
+See [ADR 0286](../adr/0286-work-claims-have-bounded-ownership.md) and
+[ADR 0289](../adr/0289-connections-and-plugins-use-workspace-access.md).
 
 ## Pressure and metrics
 

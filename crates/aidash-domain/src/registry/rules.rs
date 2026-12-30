@@ -94,7 +94,7 @@ pub fn overlay_config(target: &mut Value, overrides: &Value) -> Result<()> {
 }
 
 /// Public Registry kinds that may be registered and listed. An Agent is one kind, whatever
-/// [engine](crate::agent_engine::AgentEngine) it runs on (ADR 0288).
+/// [engine](crate::agent_engine::AgentEngine) it runs on (ADR 0291).
 pub const REGISTRY_KINDS: &[&str] = &["agent", "model", "tool", "skill", "bundle"];
 
 pub fn registry_kind(kind: &str) -> bool {

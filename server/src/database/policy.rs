@@ -1,4 +1,4 @@
-//! The row-level policy of every owned table (ADR 0281).
+//! The row-level policy of every owned table (ADR 0284).
 //!
 //! A table belongs to a Tenant or to a Workspace, and each tier has one policy.
 //! Migrations hold the policy statements as literal SQL assets, because the

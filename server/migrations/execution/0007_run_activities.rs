@@ -7,7 +7,7 @@ pub(super) fn migration() -> Migration {
 		.database_only(true)
 		.atomic(true)
 		// What a Run did, in one ledger for the built-in model loop and every external
-		// harness (ADR 0288). `source_bytes_read` counts the source material that reached the
+		// harness (ADR 0291). `source_bytes_read` counts the source material that reached the
 		// model. `payload` never holds a secret value or a credential profile.
 		.add_operation(Operation::CreateTable {
 			name: "run_activities".into(),

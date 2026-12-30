@@ -6,7 +6,7 @@ status: accepted
 
 Supersedes [ADR 0252](deprecated/0252-external-agent-seats-run-directly-over-acp-with-profile-scoped-holds.md)
 and integrates [ADR 0279](0279-trusted-acp-pods-and-externalized-profile-and-session-storage.md)
-with [ADR 0280](0280-agents-share-a-task-and-choose-their-work.md).
+with [ADR 0283](0283-agents-share-a-task-and-choose-their-work.md).
 
 An External Agent (`Claude Code`, `Codex` or `Antigravity`) must feel and
 behave identically to an internal Model Agent when registered, selected for

@@ -1,5 +1,5 @@
 //! The MCP server `aidash_coordination`, through which an External Agent shares
-//! its Task with equal peers (ADR 0288). It speaks newline-delimited JSON-RPC 2.0
+//! its Task with equal peers (ADR 0291). It speaks newline-delimited JSON-RPC 2.0
 //! over one stream and hands every tool call to the caller.
 
 use std::{io, sync::LazyLock};

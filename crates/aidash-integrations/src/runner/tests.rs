@@ -1,7 +1,7 @@
 use super::*;
 use aidash_application::ports::tools::SessionScope;
 use aidash_domain::{ExecutionGeneration, RunAuthority};
-use aidash_runner_protocol::{CommandRequest, McpCallRequest, RunStopReason};
+use aidash_runner_protocol::{CommandCode, CommandRequest, McpCallRequest, RunStopReason};
 use std::num::NonZeroU64;
 use uuid::Uuid;
 
@@ -500,7 +500,7 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 		operation_id: "op".into(),
 		scratch_space_id: SPACE.to_string(),
 		run_id: SPACE.to_string(),
-		code: "sleep 10".into(),
+		code: CommandCode::Script("sleep 10".into()),
 		expected_session_id: None,
 		duty_thread_id: None,
 		cwd: None,

@@ -1,4 +1,4 @@
-//! Run-private volumes and immutable recovery copies (ADR 0285).
+//! Run-private volumes and immutable recovery copies (ADR 0288).
 //!
 //! The storage adapter saves checkpoint manifests beside the archives. It presents only
 //! committed manifests, with digests measured again on read. No checkpoint publishes files.

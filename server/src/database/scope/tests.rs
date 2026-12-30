@@ -195,7 +195,7 @@ async fn a_workspace_scope_reaches_only_its_own_rows(
 	pool.close().await;
 }
 
-/// Only the server decides who may read a Workspace and what it may spend (ADR 0282). A
+/// Only the server decides who may read a Workspace and what it may spend (ADR 0285). A
 /// Worker still locks the row, for which PostgreSQL asks the right to update it.
 #[rstest]
 #[case::server("aidash_server", true)]
@@ -596,7 +596,7 @@ async fn a_person_finds_their_tenants_before_choosing_one(#[future] database: Da
 	pool.close().await;
 }
 
-/// Who sees a Workspace, and who may open it (ADR 0282).
+/// Who sees a Workspace, and who may open it (ADR 0285).
 #[rstest]
 #[tokio::test]
 async fn a_person_sees_the_workspaces_that_their_membership_opens(

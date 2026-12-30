@@ -281,7 +281,7 @@ pub fn validate_database_name(database: &str) {
 	);
 }
 
-/// Create an empty database with the deployment's default privileges (ADR 0281).
+/// Create an empty database with the deployment's default privileges (ADR 0284).
 pub async fn prepare_database(admin_url: &str, database: &str) -> FixtureDatabase {
 	validate_database_name(database);
 	let admin = sqlx::postgres::PgPoolOptions::new()

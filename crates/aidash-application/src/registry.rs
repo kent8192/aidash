@@ -1,5 +1,5 @@
 //! What a Tenant has approved for its Workspaces: Connections, Models, Skills and Agents
-//! (ADR 0282, ADR 0288).
+//! (ADR 0285, ADR 0291).
 //!
 //! Administrators change it in a transaction of the Tenant. A Workspace reads it, and may use of it
 //! what the Connections allow there. Plugins and Script tools have repositories of their own, since

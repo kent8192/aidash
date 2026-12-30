@@ -1,4 +1,4 @@
-//! What a Run is told, and what is enforced whether or not it reads anything (ADR 0287).
+//! What a Run is told, and what is enforced whether or not it reads anything (ADR 0290).
 //!
 //! A stop, lost access and an exhausted Budget take effect at once, in the runtime, at the Egress
 //! gateway and at every commit. Everything else waits for the next turn and is shown there as a

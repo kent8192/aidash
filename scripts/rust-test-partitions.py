@@ -14,7 +14,9 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 PARTITIONS = ("foundation", "server-unit", "execution")
 SERVER_PARTITIONS = tuple(p for p in PARTITIONS if p != "foundation")
-SHARDS = (1, 2)
+# Shards per partition, two unless listed here (ADR 0280). When a partition needs another count,
+# `.github/workflows/rust-partition.yml` must list the same numbers; its unit test compares them.
+SHARD_COUNTS: dict[str, int] = {}
 
 APP_TO_PARTITION = {
     "workspaces": "execution",
@@ -44,6 +46,11 @@ _DIRECT_PATH_RE = re.compile(
 _MANIFEST_CONCAT_RE = re.compile(
     r'\binclude(?:_str|_bytes)?!\s*\(\s*concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*"([^"]+)"\s*\)\s*\)'
 )
+
+
+def shards(partition):
+    """The shard numbers of a partition, starting at 1."""
+    return range(1, SHARD_COUNTS.get(partition, 2) + 1)
 
 
 def server_test_partition(source, target):
@@ -227,9 +234,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--partition", choices=PARTITIONS)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--shard-count", action="store_true", help="print how many shards --partition has")
     parser.add_argument("--coverage", action="store_true")
     parser.add_argument("--server-all", action="store_true")
     args = parser.parse_args()
+    if args.shard_count:
+        if args.partition is None:
+            parser.error("--shard-count needs --partition")
+        print(len(shards(args.partition)))
+        return
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT,
     ))

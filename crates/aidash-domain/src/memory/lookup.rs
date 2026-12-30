@@ -1,4 +1,4 @@
-//! The one way a note reaches an Agent: it asks for it (ADR 0282).
+//! The one way a note reaches an Agent: it asks for it (ADR 0285).
 //!
 //! Nothing prepares notes, titles or a summary of them for a Run that starts or recovers. What a
 //! lookup finds is data: it changes no Goal, grants no access and permits no action.

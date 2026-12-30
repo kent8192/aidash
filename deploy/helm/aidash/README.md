@@ -172,7 +172,7 @@ as the target per Pod. The same value sets `AIDASH_WORKER_SLOTS`.
 Polling and cooldown values are in seconds.
 
 The defaults reach 16 Pods of 64 Slots, 1,024 Slots in all
-([ADR 0284](../../../docs/adr/0284-scale-execution-capacity-independently-of-participation.md)).
+([ADR 0287](../../../docs/adr/0287-scale-execution-capacity-independently-of-participation.md)).
 The chart gives the server that product as `AIDASH_WORKER_MAX_SLOTS`, the most
 `demand_slots` it reports. With autoscaling off, `worker.replicas` takes the
 place of `maxReplicaCount`.
@@ -619,9 +619,10 @@ grows above 80 % of the request and shrinks from the 10-minute peak, never
 outside the 100m / 256 MiB floor and the capacity. Every Task operation carries
 its Task and Pod generations.
 The Runner observes Pods every 10 seconds. The server advances the generation
-after 30 seconds without a renewal. A Pod idles after five minutes and resumes
-with its existing claim. An active time-limited Background process or Live preview
-keeps it running. The warm pool is scoped to a Space and image for 30 minutes
+after 30 seconds without a renewal. The Runner reports how long
+a Pod has run no command, and counts an active time-limited Background process or
+Live preview as use. The server does not act on that number: a Run keeps its Pod
+until its private files are purged. The warm pool is scoped to a Space and image for 30 minutes
 after Task activity. Set `execution.pods.warmPoolSize` to 0–16 (default 2).
 
 A Stint ending enqueues a Task Layer checkpoint in the same database transaction.

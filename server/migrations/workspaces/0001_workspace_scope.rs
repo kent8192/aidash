@@ -1,6 +1,6 @@
 // reinhardt-migration-source: 1
 // The first Aidash migration. It refuses a database that another history used,
-// then defines the scope functions every row policy calls (ADR 0281).
+// then defines the scope functions every row policy calls (ADR 0284).
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {

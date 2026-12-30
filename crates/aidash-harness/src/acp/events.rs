@@ -1,4 +1,4 @@
-//! What a job saw of its harness. It becomes rows of the Run's activity (ADR 0288).
+//! What a job saw of its harness. It becomes rows of the Run's activity (ADR 0291).
 use super::*;
 use crate::coordination;
 use aidash_domain::provider::{strip_nul, strip_nul_text};

@@ -425,33 +425,33 @@
   },
   "browser_tests": [
     {
-      "name": "one request becomes the Goal and starts three equal Agents",
+      "name": "the Agents of the last Task take part again unless one cannot",
       "source": "web/tests/ui/tasks.spec.ts",
       "acceptance": ["AT01", "AT03"]
     },
     {
       "name": "stopping ends every Run and keeps what was published",
-      "source": "web/tests/ui/tasks.spec.ts",
+      "source": "web/tests/ui/conversation.spec.ts",
       "acceptance": ["AT03", "AT20", "AT29"]
     },
     {
       "name": "an exact Artifact version opens, downloads and never changes",
-      "source": "web/tests/ui/tasks.spec.ts",
+      "source": "web/tests/ui/conversation.spec.ts",
       "acceptance": ["AT19", "AT20"]
     },
     {
-      "name": "a Run that lost its private files after a checkpoint says so",
-      "source": "web/tests/ui/tasks.spec.ts",
+      "name": "the list says what each Run does, and what it lost",
+      "source": "web/tests/ui/activity.spec.ts",
       "acceptance": ["AT04", "AT05", "AT08"]
     },
     {
-      "name": "consent covers one exact call, shown in full",
-      "source": "web/tests/ui/approvals.spec.ts",
+      "name": "covers one exact call, shown in full",
+      "source": "web/tests/ui/attention.spec.ts",
       "acceptance": ["AT10", "AT11"]
     },
     {
-      "name": "an unknown outcome takes a record at the service, not a person's word",
-      "source": "web/tests/ui/approvals.spec.ts",
+      "name": "takes a record at the service, not a person's word",
+      "source": "web/tests/ui/attention.spec.ts",
       "acceptance": ["AT06", "AT28"]
     },
     {

@@ -31,9 +31,8 @@ runs `scripts/e2e-coverage-gate.py` on the same LCOV files, and the job fails
 when coverage from E2E tests alone drops below the floor in
 `scripts/e2e-coverage.toml` (Issue #1127).
 
-- **What counts as covered:** only hits from the integration partitions
-  (identity, execution, persistence, collaboration,
-  knowledge/marketplace). These run the server against disposable PostgreSQL and
+- **What counts as covered:** only hits from the integration partition
+  (execution). It runs the server against disposable PostgreSQL and
   fake services. Hits from the foundation and server-unit partitions do not count.
 - **What is measured:** every instrumented line any partition loaded, so code
   that no E2E test links still counts as uncovered.
@@ -48,19 +47,16 @@ directory and run `python3 scripts/e2e-coverage-gate.py <directory>`.
 
 ## Partitioned execution
 
-Fourteen test jobs execute the locked Cargo targets across seven
-partitions: `foundation`, `server-unit` (library tests only; zero-test server
-binaries are not compiled as test harnesses), `identity`, `execution`,
-`persistence`, `collaboration`, and `knowledge-marketplace` (see
+Six test jobs execute the locked Cargo targets across three partitions:
+`foundation`, `server-unit` (library tests only; zero-test server binaries are not
+compiled as test harnesses) and `execution` (see
 [ADR 0269](../adr/0269-rust-tests-use-template-databases-shared-containers-and-partition-binaries.md)).
-Integration tests are consolidated into five partition binaries under
-`server/tests/` plus four process-isolated binaries (`execution_pods`,
-`page_reading`, `provider_credentials`, `authority_changes`) that mutate
-process-global state. `scripts/rust-test-partitions.py` inventories the actual
-Cargo targets; unmapped targets fail the inventory instead of silently losing
-coverage.
-Each partition has two shards. Cargo's target runner lists each test binary,
-sorts its exact test names and selects alternating names for shards 1 and 2.
+The server's integration tests are the one binary `server/tests/workspace.rs`.
+`scripts/rust-test-partitions.py` inventories the actual Cargo targets; unmapped
+targets fail the inventory instead of silently losing coverage.
+Each partition has two shards unless `SHARD_COUNTS` in
+`scripts/rust-test-partitions.py` names another number. Cargo's target runner lists
+each test binary, sorts its exact test names and deals them out to the shards in turn.
 This splits large unit-test and consolidated integration binaries without
 running each test in a separate process. Parameterized cases retain their full
 identities, and default concurrency is `RUST_TEST_THREADS=4`.
@@ -69,7 +65,7 @@ extension-enabled PostgreSQL image, starts one shared PostgreSQL and NATS
 container pair via `aidash-test-env` for non-`foundation` partitions, injects
 their URLs so every test binary clones an on-demand migrated template database
 (`STRATEGY FILE_COPY`), and writes `coverage/rust-NAME-1.lcov`; shard 2 writes
-`-2.lcov`. Omitting `--shard` runs the complete partition.
+`-2.lcov`, and so on. Omitting `--shard` runs the complete partition.
 In CI, `build-test-postgres` builds the disposable image once alongside the
 Rust archive producer (using GHA layer caching via `docker/build-push-action`)
 whenever any partition other than foundation is selected. The database shards
@@ -82,21 +78,25 @@ removes preinstalled toolchains no Rust test uses, and activates runner swap
 with `scripts/setup-ci-swap.sh` (re-verifying active swap and the root disk
 reserve after cache restore and archive downloads).
 
-The uploader waits for all fourteen jobs and checks the exact set of nonempty LCOV
+The uploader waits for all six jobs and checks the exact set of nonempty LCOV
 artifacts. It submits all reports together with `flags: rust`; Codecov combines
 execution counts for shared source files. An absent or failed shard prevents
 the upload. `CI Success` also requires every partition and the upload separately.
 
-In CI, a single `build-rust-tests` job compiles `aidash_server` once (with
-`CARGO_BUILD_JOBS=1`, `mold` linking, and runner swap per ADR 0269 and ADR 0264)
-and streams each selected partition with `--build-archive --clean-test-binaries`,
+In CI, `rust-tests` runs up to three groups in parallel: `foundation`,
+`server-unit`, and `integration` for `execution` (see
+[ADR 0280](../adr/0280-rust-test-archives-build-in-independent-groups.md)). Each
+group has its own build job, and its test shards start as soon as that job ends.
+The two groups that compile `aidash_server` use `mold` linking and runner swap, and
+one Cargo job wherever two server compilers could overlap (ADR 0280, ADR 0264). A build job streams each
+selected partition with `--build-archive --clean-test-binaries`,
 bundling `aidash-test-env` and required `CARGO_BIN_EXE_*` application binaries
-alongside `BUILD_SHA` and `rust-tests-<partition>.sha256`. Full seven-partition runs
+alongside `BUILD_SHA` and `rust-tests-<partition>.sha256`. Full three-partition runs
 (shared-core PRs and `Release CI`) enable `--coverage` (`cargo llvm-cov show-env`),
 bundle `cargo-llvm-cov`, and enforce the E2E-only coverage floor plus Codecov
 upload. PRs running a subset of partitions build plain uninstrumented
-test archives and skip the coverage upload because the E2E floor requires all
-five E2E partitions together. Both shards download that partition's archive from
+test archives and skip the coverage upload because the report needs every
+partition together. Both shards download that partition's archive from
 the same run; `scripts/restore-rust-partition.sh` verifies `BUILD_SHA` and
 streams exact SHA-256 checks (`hashlib.file_digest`) before restoring the
 archive and optional `cargo-llvm-cov` binary. Each shard runs

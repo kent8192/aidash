@@ -1,5 +1,5 @@
 //! An External Agent: a vendor's own harness behind an ACP adapter, as a peer or the Goal judge of
-//! a Shared Task (ADR 0288).
+//! a Shared Task (ADR 0291).
 //!
 //! Each turn is a paid call like one of a Model. What the Agent then does outside follows the same
 //! operations and consents as for everyone else.
@@ -292,7 +292,7 @@ pub enum SignalRecovery {
 	HoldForApiKey,
 	HoldForAllowance,
 	Recheck,
-	/// The prompt may have left. Look for its receipt before anything is sent again (ADR 0283).
+	/// The prompt may have left. Look for its receipt before anything is sent again (ADR 0286).
 	Reconcile,
 	Ended,
 }

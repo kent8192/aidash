@@ -42,8 +42,6 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
-  # Serialize aidash_server builds on 16 GiB hosted runners (ADR 0264, #1865).
-  CARGO_BUILD_JOBS: "1"
   # Retry crates.io downloads and avoid HTTP/2 framing errors on runners (#878).
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_MULTIPLEXING: "false"
@@ -65,14 +63,21 @@ jobs:
       ))
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    env:
+      # The server library is the only large crate here, so its compiler can use every core (ADR 0280).
+      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: scripts/free-ci-runner-disk.sh
       - run: scripts/setup-ci-swap.sh
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - name: Install the native gRPC build prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
@@ -83,12 +88,31 @@ jobs:
           shared-key: production-http
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Prebuild disposable PostgreSQL test image with GHA layer cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/postgres/Dockerfile
+          target: test
+          tags: aidash-orm-test-postgres:17-pgvector-0.8.7
+          load: true
+          cache-from: type=gha,scope=aidash-test-postgres
+          cache-to: type=gha,mode=max,scope=aidash-test-postgres
       - run: rustup show active-toolchain
       - run: npm ci --prefix web
-      - run: scripts/measure-server-rustc.py npm run build --prefix web
+      # The server crate takes over an hour here, so it is compiled once: cargo builds
+      # `manage` along with the test target, and the API export uses that copy.
+      - name: Build the server for the API export and the browser test
+        run: mold -run scripts/measure-server-rustc.py cargo test --locked --no-run -p aidash-server --test workspace
+      - env:
+          AIDASH_MANAGE_BINARY: ${{ github.workspace }}/target/debug/manage
+        run: npm run build --prefix web
       - run: scripts/install-browser.sh
       - run: npm run test:desktop --prefix web
-      - run: scripts/measure-server-rustc.py bash scripts/test-desktop-browser.sh
+      - env:
+          AIDASH_TEST_POSTGRES_PREBUILT: "1"
+        run: mold -run scripts/measure-server-rustc.py bash scripts/test-desktop-browser.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: desktop-web-assets
@@ -115,9 +139,9 @@ jobs:
           node-version: "24.12.0"
           cache: npm
           cache-dependency-path: desktop/package-lock.json
-      - name: Linux GUI and credential store
+      - name: Linux GUI, credential store and mold linker
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev xvfb dbus-x11 gnome-keyring
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev xvfb dbus-x11 gnome-keyring mold
       - name: Isolated macOS test keychain
         if: runner.os == 'macOS'
         run: |
@@ -131,6 +155,11 @@ jobs:
           path: web/dist
       - run: npm ci --prefix desktop
       - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: desktop-native
+          workspaces: "desktop/src-tauri -> target"
+          cache-on-failure: true
       - name: Install Windows native driver
         if: runner.os == 'Windows'
         run: cargo install tauri-driver --version 2.1.0 --locked
@@ -179,9 +208,17 @@ jobs:
           if ($version -notmatch " $($runtime.Split('.')[0])\.") { throw "Driver $version does not match WebView2 $runtime" }
           Add-Content -Path $env:GITHUB_PATH -Value $dir
           Add-Content -Path $env:GITHUB_ENV -Value "AIDASH_E2E_NATIVE_DRIVER=$driver"
-      - name: Check normal build and native unit tests
+      - name: Check normal build and native unit tests (Linux)
+        if: runner.os == 'Linux'
+        run: mold -run cargo test --locked --no-fail-fast --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Check normal build and native unit tests (Windows and macOS)
+        if: runner.os != 'Linux'
         run: cargo test --locked --no-fail-fast --manifest-path desktop/src-tauri/Cargo.toml
-      - name: Build instrumented debug app with shared production assets
+      - name: Build instrumented debug app with shared production assets (Linux)
+        if: runner.os == 'Linux'
+        run: mold -run npm run build:e2e --prefix desktop
+      - name: Build instrumented debug app with shared production assets (Windows and macOS)
+        if: runner.os != 'Linux'
         run: npm run build:e2e --prefix desktop
       - name: Native WebdriverIO acceptance (Linux)
         if: runner.os == 'Linux'

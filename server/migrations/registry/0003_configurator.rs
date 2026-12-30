@@ -7,7 +7,7 @@ pub(super) fn migration() -> Migration {
 		.database_only(true)
 		.atomic(true)
 		// A conversation with the Tenant Configurator. It belongs to the Tenant and never to a
-		// Workspace, so no Workspace shows it (ADR 0289).
+		// Workspace, so no Workspace shows it (ADR 0292).
 		.add_operation(Operation::CreateTable {
 			name: "configurator_sessions".into(),
 			columns: vec![

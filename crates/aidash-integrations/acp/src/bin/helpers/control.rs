@@ -2,7 +2,7 @@
 //! control API and not by the Runner (ADR 0279).
 //!
 //! 1. Fetch the job and bring back the sign-in, the session and `/work`.
-//! 2. Give a prompt's agent the Shared Task Context (ADR 0288).
+//! 2. Give a prompt's agent the Shared Task Context (ADR 0291).
 //! 3. Run the turn. Meanwhile its records stream to Aidash and its tool calls are
 //!    answered.
 //! 4. Save what the next job goes on from, then report the outcome.

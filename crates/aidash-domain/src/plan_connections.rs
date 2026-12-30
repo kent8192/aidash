@@ -3,7 +3,7 @@
 //! appear here; they stay in the Secret Store.
 //!
 //! A plan serves every Workspace of its person's Personal Tenant. A Shared
-//! Tenant whose own Connections fail never falls back to it (ADR 0282).
+//! Tenant whose own Connections fail never falls back to it (ADR 0285).
 use crate::ids::{IdentityId, TenantId};
 use crate::provider_credentials::Provider;
 use crate::tenant::Tenant;

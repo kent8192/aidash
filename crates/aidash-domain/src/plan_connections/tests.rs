@@ -340,7 +340,7 @@ fn revisions_detect_stale_writers() {
 }
 
 /// A plan pays for every Workspace of its person's Personal Tenant. It never pays in a Shared
-/// Tenant, not even for its Owner's own Runs there, nor for anybody else (ADR 0282).
+/// Tenant, not even for its Owner's own Runs there, nor for anybody else (ADR 0285).
 #[test]
 fn a_plan_serves_all_workspaces_of_its_persons_personal_tenant_and_nothing_else() {
 	for (kind, person) in [(TenantKind::Shared, OWNER), (TenantKind::Personal, OTHER)] {

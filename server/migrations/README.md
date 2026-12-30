@@ -1,7 +1,7 @@
 # Aidash migration history
 
-This history creates the database of Tenants and their Workspaces (ADR 0281,
-ADR 0282). It starts from an empty PostgreSQL 17 database and needs no extension.
+This history creates the database of Tenants and their Workspaces (ADR 0284,
+ADR 0285). It starts from an empty PostgreSQL 17 database and needs no extension.
 It neither adopts nor converts a database of an earlier release: those had another
 schema under another history, which remains in Git before this directory was
 replaced.

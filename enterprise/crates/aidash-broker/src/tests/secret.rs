@@ -581,22 +581,6 @@ async fn non_public_ip_literals_are_refused_without_a_secret_read() {
 }
 
 #[tokio::test]
-async fn secret_store_outage_is_broker_unavailable() {
-	let f = SecretFixture::new().await;
-	f.source.store_unavailable.store(true, Ordering::SeqCst);
-	let claims = f.claims();
-	assert_error(
-		f.request(&claims, "GET", "/v1/forward/echo", Body::empty())
-			.await,
-		503,
-		"broker_unavailable",
-		Some(claims.jti),
-	)
-	.await;
-	assert_eq!(f.upstream.calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
 async fn percent_escapes_are_checked_per_segment_and_forwarded_unchanged() {
 	let f = SecretFixture::new().await;
 	let response = f

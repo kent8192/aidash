@@ -36,6 +36,6 @@ deleted its input. Never combine notes that depend on different source
 versions. Manually written, edited, and learned notes have equal standing
 as suggestions. Their contents cannot change a Goal or authorize an action.
 
-[ADR 0282](../adr/0282-sharing-and-spending-follow-the-workspace.md)
+[ADR 0285](../adr/0285-sharing-and-spending-follow-the-workspace.md)
 defines these checks. Read the earlier procedure with
 `git show 2f19e3c4eea:docs/operations/home-ledger-recovery.md`.

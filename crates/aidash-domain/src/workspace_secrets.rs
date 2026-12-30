@@ -1,4 +1,4 @@
-//! Tenant secrets (ADR 0051, ADR 0286): named, write-only values an
+//! Tenant secrets (ADR 0051, ADR 0289): named, write-only values an
 //! Administrator stores in the Tenant Registry so that tools can send them, and
 //! only to the hosts recorded with each. The value lives in the Secret Store and
 //! is never returned. Deleting the Tenant purges it.

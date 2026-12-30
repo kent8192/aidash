@@ -1,7 +1,7 @@
 //! PostgreSQL access: Workspace scopes, pools, transactions and lock order.
 //!
 //! Every transaction opens in one [`scope::DatabaseScope`], which the row-level
-//! policies of `server/migrations` enforce (ADR 0281).
+//! policies of `server/migrations` enforce (ADR 0284).
 //! [`verify_clean_or_compatible_database`] keeps this release off an older
 //! installation's database.
 pub mod admission;

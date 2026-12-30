@@ -1,5 +1,5 @@
 //! Models, Skills and Agents of the Tenant Registry, and what a Workspace may use of them
-//! (ADR 0282, ADR 0288).
+//! (ADR 0285, ADR 0291).
 //!
 //! Provider endpoints and credentials never come from a client.
 use super::*;

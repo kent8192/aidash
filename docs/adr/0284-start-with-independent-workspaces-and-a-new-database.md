@@ -30,7 +30,7 @@ leaves the old installation unchanged.
 Remove cross-deployment delegation, Node trees, hierarchical policy
 evaluation and catalog approval workflows. Simplify administration to a
 two-tier boundary of Tenant (shared Tenant Registry, roles, billing and
-[Tenant Configurator](0289-tenant-configurator-for-the-tenant-registry.md))
+[Tenant Configurator](0292-tenant-configurator-for-the-tenant-registry.md))
 and Workspace (execution, collaboration and Memory). Keep OIDC sign-in,
 SSO, GCIP, billing, usage records, the Marketplace, KMS, secret protection
 and isolated execution. Check Tenant and Workspace access wherever a
@@ -66,7 +66,7 @@ audited membership join.
 
 Keep the versioned Records and Collection Rules of ADR 0247 inside a
 Workspace. Retain standalone Script tools and the filtering and polling
-used by [Duties](0287-duties-deliver-events-to-ordinary-tasks.md). None
+used by [Duties](0290-duties-deliver-events-to-ordinary-tasks.md). None
 of them requires an installed application or its runtime.
 
 Move operations needed by those callers into the Workspace API. Narrow
@@ -74,7 +74,7 @@ the Script SDK to those operations and update its clients together.
 Preserve read-only access to product data, expected-version checks
 for Record updates and deduplication of retries. Keep the isolation
 and limits on script effects from ADRs 0248 and 0266. Apply current
-Workspace access and [Connection rules](0286-connections-and-plugins-use-workspace-access.md)
+Workspace access and [Connection rules](0289-connections-and-plugins-use-workspace-access.md)
 on each call. Remove placement and application-specific contracts.
 
 Exercise a standalone script through the reduced SDK. Create a Record,

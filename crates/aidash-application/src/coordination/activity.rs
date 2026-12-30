@@ -1,4 +1,4 @@
-//! The log of what Runs did. Both engines write it (ADR 0288).
+//! The log of what Runs did. Both engines write it (ADR 0291).
 use super::*;
 use aidash_domain::{HarnessKind, run_activity::NewActivity};
 use serde_json::Map;

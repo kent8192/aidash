@@ -5,8 +5,8 @@ status: accepted
 # Tenant Configurator for the Tenant Registry
 
 Integrates [ADR 0151](0151-the-tenant-configurator-acts-with-its-tenant-administrators-full-authority.md)
-with [ADR 0281](0281-start-with-independent-workspaces-and-a-new-database.md)
-and [ADR 0286](0286-connections-and-plugins-use-workspace-access.md).
+with [ADR 0284](0284-start-with-independent-workspaces-and-a-new-database.md)
+and [ADR 0289](0289-connections-and-plugins-use-workspace-access.md).
 
 `Tenant Owners` and `Tenant Administrators` need a conversational way to
 configure their `Tenant Registry` (Models, Skills, internal and External

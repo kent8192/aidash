@@ -16,6 +16,10 @@ ci_scope = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(ci_scope)
 
 
+def selected_partitions(scope):
+    return [name for group in json.loads(scope["rust_groups"]) for name in group["partitions"]]
+
+
 class CIScopeTests(unittest.TestCase):
     def test_release_and_main_modes_stay_authoritative(self):
         main_out = ci_scope.compute_scope(event_name="push", ref="refs/heads/main")
@@ -96,7 +100,7 @@ class CIScopeTests(unittest.TestCase):
         )
         self.assertEqual(out["mode"], "full")
         self.assertEqual(out["with_coverage"], "true")
-        self.assertEqual(json.loads(out["rust_partitions"]), list(ci_scope.ALL_PARTITIONS))
+        self.assertEqual(selected_partitions(out), list(ci_scope.ALL_PARTITIONS))
         self.assertIn("desktop", json.loads(out["required_jobs"]))
         self.assertIn("build-test-postgres", json.loads(out["required_jobs"]))
         self.assertEqual(out["run_build_test_postgres"], "true")
@@ -114,7 +118,15 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(out["run_rust_tests"], "false")
         self.assertEqual(out["run_build_server_release"], "false")
         # Matrix output must stay non-empty for GitHub Actions expression parsing.
-        self.assertTrue(json.loads(out["rust_partitions"]))
+        self.assertTrue(selected_partitions(out))
+
+    def test_no_partition_waits_for_another_groups_build(self):
+        out = ci_scope.compute_scope(event_name="push", ref="refs/heads/develop/0.1.0")
+        groups = {group["name"]: group["partitions"] for group in json.loads(out["rust_groups"])}
+        self.assertEqual(groups["foundation"], ["foundation"])
+        self.assertEqual(groups["server-unit"], ["server-unit"])
+        self.assertEqual(set(groups), {"foundation", "server-unit", "integration"})
+        self.assertEqual(selected_partitions(out), list(ci_scope.ALL_PARTITIONS))
 
     def test_app_local_pr_scopes_rust_partitions_and_skips_coverage(self):
         out = ci_scope.compute_scope(
@@ -126,9 +138,9 @@ class CIScopeTests(unittest.TestCase):
         )
         self.assertEqual(out["mode"], "scoped")
         self.assertEqual(out["with_coverage"], "false")
-        self.assertEqual(json.loads(out["rust_partitions"]), ["server-unit", "execution"])
+        self.assertEqual(selected_partitions(out), ["server-unit", "execution"])
         req = set(json.loads(out["required_jobs"]))
-        self.assertTrue({"lint", "licensing", "rust-lint", "build-rust-tests", "rust-tests", "build-server-release", "bruno"}.issubset(req))
+        self.assertTrue({"lint", "licensing", "rust-lint", "rust-tests", "build-server-release", "bruno"}.issubset(req))
         self.assertIn("build-test-postgres", req)
         self.assertEqual(out["run_build_test_postgres"], "true")
         self.assertNotIn("rust-coverage", req)
@@ -144,7 +156,7 @@ class CIScopeTests(unittest.TestCase):
             changed_files=["server/migrations/knowledge/0090_new.rs"],
         )
         self.assertEqual(mig["mode"], "scoped")
-        self.assertEqual(json.loads(mig["rust_partitions"]), ["server-unit", "execution"])
+        self.assertEqual(selected_partitions(mig), ["server-unit", "execution"])
 
         cap = ci_scope.compute_scope(
             event_name="pull_request",
@@ -155,7 +167,7 @@ class CIScopeTests(unittest.TestCase):
         )
         self.assertEqual(cap["mode"], "scoped")
         self.assertIn("isolated-runner", json.loads(cap["required_jobs"]))
-        self.assertEqual(json.loads(cap["rust_partitions"]), ["server-unit", "execution"])
+        self.assertEqual(selected_partitions(cap), ["server-unit", "execution"])
 
     def test_workspace_and_execution_changes_run_task_acceptance(self):
         for app in ("workspaces", "execution"):
@@ -204,14 +216,14 @@ class CIScopeTests(unittest.TestCase):
             with self.subTest(path=path, target=target["name"]):
                 scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
                                                base_ref="develop/0.1.0", changed_files=[path])
-                self.assertIn(target_partitions[target["name"]], json.loads(scope["rust_partitions"]))
+                self.assertIn(target_partitions[target["name"]], selected_partitions(scope))
         # Every consolidated server/src/** module must also select its owning partition.
         manifest_map = partitioner["manifest_test_partitions"](root)
         for path, expected_partitions in sorted(manifest_map.items()):
             with self.subTest(manifest_path=path):
                 scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
                                                base_ref="develop/0.1.0", changed_files=[path])
-                self.assertTrue(expected_partitions.issubset(set(json.loads(scope["rust_partitions"]))))
+                self.assertTrue(expected_partitions.issubset(set(selected_partitions(scope))))
 
     def test_scope_cli_selects_execution_for_workspace_suite(self):
         root = Path(__file__).resolve().parents[1]
@@ -255,12 +267,12 @@ class CIScopeTests(unittest.TestCase):
             )
             scope = dict(line.split("=", 1) for line in output.splitlines())
             self.assertEqual(scope["mode"], "scoped")
-            selected_partitions = json.loads(scope["rust_partitions"])
-            self.assertIn("execution", selected_partitions)
+            partitions = selected_partitions(scope)
+            self.assertIn("execution", partitions)
             self.assertEqual(scope["run_rust_tests"], "true")
             executed_args = [
                 arg
-                for part in selected_partitions
+                for part in partitions
                 for arg in partitioner["command_arguments"](metadata, inv, part)
             ]
             self.assertIn("workspace", executed_args)
@@ -274,7 +286,7 @@ class CIScopeTests(unittest.TestCase):
             changed_files=["crates/aidash-server-test-support/src/lib.rs"],
         )
         self.assertEqual(shared_scope["mode"], "full")
-        self.assertEqual(json.loads(shared_scope["rust_partitions"]), list(ci_scope.ALL_PARTITIONS))
+        self.assertEqual(selected_partitions(shared_scope), list(ci_scope.ALL_PARTITIONS))
 
         egress_scope = ci_scope.compute_scope(
             event_name="pull_request",
@@ -283,7 +295,7 @@ class CIScopeTests(unittest.TestCase):
             changed_files=["server/src/apps/execution/repositories/scope_egress/own_task.rs"],
         )
         self.assertEqual(egress_scope["mode"], "scoped")
-        self.assertEqual(set(json.loads(egress_scope["rust_partitions"])), {"server-unit", "execution"})
+        self.assertEqual(set(selected_partitions(egress_scope)), {"server-unit", "execution"})
 
     def test_detect_changed_files_disables_rename_detection_for_r100_moves(self):
         git_cmd = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
@@ -366,7 +378,7 @@ class CIScopeTests(unittest.TestCase):
             with self.subTest(path=path):
                 scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
                                                base_ref="develop/0.1.0", changed_files=[path])
-                self.assertIn("execution", json.loads(scope["rust_partitions"]))
+                self.assertIn("execution", selected_partitions(scope))
 
     def test_leading_dot_files_and_workflows_preserve_dots_when_normalized(self):
         for path in (".gitignore", "./.gitignore"):

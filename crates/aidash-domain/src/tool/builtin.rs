@@ -232,7 +232,7 @@ impl BuiltinTool {
 	///
 	/// A Goal judge examines what was submitted: it reads, and it runs checks in its own Scratch
 	/// Space. With anything that reaches the others or the outside it would become a participant of
-	/// what it judges (ADR 0285). A Dreaming Run's notes are its result, so it calls nothing.
+	/// what it judges (ADR 0288). A Dreaming Run's notes are its result, so it calls nothing.
 	pub const fn available_to(self, kind: RunKind) -> bool {
 		match kind {
 			RunKind::Participant => true,

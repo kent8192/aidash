@@ -1,4 +1,4 @@
-//! Disposable Plugin checks over the same MCP clients as a Run (ADR 0286).
+//! Disposable Plugin checks over the same MCP clients as a Run (ADR 0289).
 //! The application drives loading, Skill validation, listing, calls and the
 //! report. This adapter never saves, enables or publishes anything.
 use crate::{Error, Result, plugin_sessions::McpPluginSessions, tools::ToolClients};

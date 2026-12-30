@@ -61,5 +61,5 @@ under a new execution generation.
   a second dispatch.
 
 Run the [activation checks](worker-activation-verification.md) before release.
-[ADR 0284](../adr/0284-scale-execution-capacity-independently-of-participation.md)
+[ADR 0287](../adr/0287-scale-execution-capacity-independently-of-participation.md)
 defines the demand and recovery requirements.

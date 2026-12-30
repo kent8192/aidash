@@ -1,5 +1,5 @@
 //! The Tenant Configurator: an assistant with which administrators set their Tenant up (ADR 0151,
-//! ADR 0289).
+//! ADR 0292).
 //!
 //! It works in the Tenant and in no Workspace. Its turns are no Tasks, no Run can read them and
 //! Dreaming learns nothing from them. What it changes it changes under the authority of the person

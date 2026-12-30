@@ -45,8 +45,8 @@ Reject late writes from an obsolete generation. Reconcile outstanding
 effects and charges before retrying an operation.
 
 A change in Worker count neither creates Agents nor retires them.
-[Task participation](0280-agents-share-a-task-and-choose-their-work.md)
-and [Work Claims](0283-work-claims-have-bounded-ownership.md) have their
+[Task participation](0283-agents-share-a-task-and-choose-their-work.md)
+and [Work Claims](0286-work-claims-have-bounded-ownership.md) have their
 own lifetimes.
 
 ## Checks

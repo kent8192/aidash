@@ -1,4 +1,4 @@
-//! ADR 0282: one allowance for everyone on a Task, inside those of its Workspace and its Tenant,
+//! ADR 0285: one allowance for everyone on a Task, inside those of its Workspace and its Tenant,
 //! and one settlement for each call.
 use crate::fixtures::*;
 use aidash_domain::budgets::{

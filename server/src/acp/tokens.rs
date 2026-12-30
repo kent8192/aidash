@@ -1,5 +1,5 @@
 //! The proofs that travel between Aidash, the Pod of a job and the Egress gateway. Each kind has a
-//! key of its own, so that none passes for another (ADR 0288).
+//! key of its own, so that none passes for another (ADR 0291).
 use super::*;
 use aidash_capability::acp::{self as run_tokens, AcpOperationClaims, MAX_LIFETIME_SECS};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};

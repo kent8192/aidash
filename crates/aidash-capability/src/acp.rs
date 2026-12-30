@@ -1,4 +1,4 @@
-//! The token that the Pod of one External Agent turn shows to the internal control API (ADR 0288).
+//! The token that the Pod of one External Agent turn shows to the internal control API (ADR 0291).
 //!
 //! The server signs it for one Operation and is the only one to read it, so its own signing key is
 //! enough and no broker takes part. The token proves which Run asks. Whether that Run may still act

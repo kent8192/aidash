@@ -25,12 +25,13 @@ env:
   AIDASH_ARCHIVE_TARGET_DIR: ${{ github.workspace }}/target/ci-archive
 jobs:
   test:
-    name: Rust tests (${{ inputs.partition }}, ${{ matrix.shard }}/2)
+    name: Rust tests (${{ inputs.partition }}, ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
+        # Keep in step with `shards` in scripts/rust-test-partitions.py.
         shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,6 +40,9 @@ jobs:
       - name: Free runner disk for test archives and test databases
         run: scripts/free-ci-runner-disk.sh
       - name: Add runner swap for fallback rebuilds and test spikes
+        env:
+          # The shards compile nothing, and their databases need the disk.
+          AIDASH_CI_SWAP_GIB: "16"
         run: scripts/setup-ci-swap.sh
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:

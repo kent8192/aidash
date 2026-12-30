@@ -13,7 +13,7 @@ The execution service admits Runs, enforces limits and records outcomes.
 A change of participants must preserve the work already delivered, the
 cost already incurred and the outcome of each external action.
 
-[ADR 0281](0281-start-with-independent-workspaces-and-a-new-database.md)
+[ADR 0284](0284-start-with-independent-workspaces-and-a-new-database.md)
 sets the data boundary and compatibility policy.
 
 ## Starting a Task
@@ -50,7 +50,7 @@ search and unread tracking refer to the same records.
 
 A Run may publish an Artifact before it finishes. Publication makes that
 version available to peers. Submission asks the Goal judge to assess it.
-[ADR 0285](0285-publish-selected-results-and-judge-the-submitted-versions.md)
+[ADR 0288](0288-publish-selected-results-and-judge-the-submitted-versions.md)
 defines what peers and the judge can rely on.
 
 ## Participation and completion
@@ -60,7 +60,7 @@ duplicate requests and checks the Task's concurrency limit, remaining
 Budget and available capacity before admitting another Run. An eligible
 request waiting for a Slot counts toward demand even if all Workers have
 stopped. Agents choose their own work. See the
-[Work Claim rules](0283-work-claims-have-bounded-ownership.md).
+[Work Claim rules](0286-work-claims-have-bounded-ownership.md).
 
 After completing a contribution, an Agent can look for more work or
 retire. An Agent with too much context can share its findings and results
@@ -82,14 +82,14 @@ keep the count across restarts and replacements. When the limit is reached,
 ask the Requester how to proceed. Respect existing waits and spending
 limits throughout. Waiting for a person requires no Slot.
 
-A [Duty](0287-duties-deliver-events-to-ordinary-tasks.md) uses the same
+A [Duty](0290-duties-deliver-events-to-ordinary-tasks.md) uses the same
 Task entry point. An External Agent participates or acts as Goal judge
 through the unified `Agent` definition and ACP adapter defined in
-[ADR 0288](0288-unified-agents-and-shared-context-over-acp.md), with the
+[ADR 0291](0291-unified-agents-and-shared-context-over-acp.md), with the
 same rules for publication, access, spending and `Run Activity`
 observability as an internal Model Run. `Dreaming` runs on an internal
 Model from the Tenant Registry.
-[ADR 0286](0286-connections-and-plugins-use-workspace-access.md) defines
+[ADR 0289](0289-connections-and-plugins-use-workspace-access.md) defines
 how a Run uses Tenant Registry Connections and tests a Plugin.
 The Task page exposes a live and chronological seek-bar `Graph View`
 backed by Workspace-scoped `Run Activity`, Messages, Work Claims,
@@ -101,7 +101,7 @@ Kubernetes increases and decreases the available execution Slots as demand
 changes. The lifetime of a Pod does not determine whether a Run has ended.
 A reduction in capacity must preserve completed actions, costs and the
 ability to recover interrupted work without repeating external effects.
-[ADR 0284](0284-scale-execution-capacity-independently-of-participation.md)
+[ADR 0287](0287-scale-execution-capacity-independently-of-participation.md)
 describes demand, idle capacity and wake-up.
 
 ## Order of replacement

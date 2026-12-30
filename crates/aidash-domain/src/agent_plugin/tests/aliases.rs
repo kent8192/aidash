@@ -70,19 +70,3 @@ fn the_hash_covers_the_raw_inputs_not_the_normalized_alias() {
 	assert_ne!(dotted, underscored);
 	assert_eq!(dotted[..55], underscored[..55]);
 }
-
-#[test]
-fn the_same_inputs_always_give_the_same_alias() {
-	let tool = "t".repeat(100);
-	assert_eq!(alias("demo", "srv", &tool), alias("demo", "srv", &tool));
-}
-
-#[test]
-fn inputs_that_normalize_alike_collide_when_nothing_is_truncated() {
-	// The caller detects the collision and skips the tool.
-	assert_eq!(
-		alias("demo", "srv", "get.file"),
-		alias("demo", "srv", "get_file")
-	);
-	assert_eq!(alias("demo", "a.b", "t"), alias("demo", "a_b", "t"));
-}

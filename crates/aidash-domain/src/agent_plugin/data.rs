@@ -1,4 +1,4 @@
-//! What a Plugin keeps between Runs, where an Administrator turned that on (ADR 0286).
+//! What a Plugin keeps between Runs, where an Administrator turned that on (ADR 0289).
 //!
 //! The Plugin is the Tenant's, its data is not: each Workspace has its own, for each Agent. While a
 //! Run works, its data stays in its own Scratch Space. Saving is a step of its own: neither a

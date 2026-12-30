@@ -1,5 +1,5 @@
-//! A Workspace's own settings, who is in it, and what ends there with somebody's access (ADR 0281,
-//! ADR 0282).
+//! A Workspace's own settings, who is in it, and what ends there with somebody's access (ADR 0284,
+//! ADR 0285).
 use crate::{Error, Result, coordination::WorkspaceState};
 use aidash_domain::{
 	TaskId, TenantKind, WorkspaceAccessMode, WorkspaceMembership,

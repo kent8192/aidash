@@ -1,4 +1,4 @@
-//! ADR 0287: what is enforced at once, and what waits for the next turn.
+//! ADR 0290: what is enforced at once, and what waits for the next turn.
 use crate::fixtures::*;
 use aidash_domain::message::{BoardEntryKind, Message, NewMessage, board};
 use aidash_domain::notice::{Delivery, Interrupt, Notice, NoticeKind, RunInbox};

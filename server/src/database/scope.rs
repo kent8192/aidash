@@ -1,4 +1,4 @@
-//! Opening a transaction in its scope (ADR 0281).
+//! Opening a transaction in its scope (ADR 0284).
 //!
 //! Right after `BEGIN`, one statement writes the scope into transaction-local
 //! settings that the row-level policy functions and the activity observer
@@ -121,7 +121,7 @@ impl DatabaseScope {
 /// a new entry is a decision to read every Tenant's rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SystemScan {
-	/// The demand that the Worker autoscaler asks for (ADR 0284).
+	/// The demand that the Worker autoscaler asks for (ADR 0287).
 	WorkerDemand,
 	/// Runs and help requests that wait for a Worker.
 	ReadyRuns,

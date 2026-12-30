@@ -1,5 +1,5 @@
 ---
-status: superseded by ADR 0288
+status: superseded by ADR 0291
 ---
 
 # 0252. External Agent seats run directly over ACP with profile-scoped holds

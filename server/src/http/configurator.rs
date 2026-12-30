@@ -1,4 +1,4 @@
-//! The Tenant Configurator (ADR 0289): the sessions of a Tenant, and a turn as a stream or as one
+//! The Tenant Configurator (ADR 0292): the sessions of a Tenant, and a turn as a stream or as one
 //! answer. A turn has a task of its own, so it goes on when the reader leaves.
 use super::*;
 use crate::{

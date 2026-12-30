@@ -1,4 +1,4 @@
-//! One durable record for each intended external action of a Task (ADR 0283).
+//! One durable record for each intended external action of a Task (ADR 0286).
 //!
 //! The record is found by what was asked for, not by who acts on it: two Agents that answer the
 //! same event find the same one, and so does a successor after a crash. It is written before the
@@ -623,7 +623,7 @@ impl ExternalOperation {
 		Ok(Settlement::First(outcome))
 	}
 
-	/// What the Requester or an Administrator says about this operation, and no other (ADR 0283).
+	/// What the Requester or an Administrator says about this operation, and no other (ADR 0286).
 	pub fn answer(
 		&mut self,
 		by: Access,

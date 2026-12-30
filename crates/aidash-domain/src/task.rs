@@ -1,4 +1,4 @@
-//! The shared Task: one Goal, one outcome and one set of limits for all of its Runs (ADR 0280).
+//! The shared Task: one Goal, one outcome and one set of limits for all of its Runs (ADR 0283).
 //!
 //! Its participants are equal peers. None assigns work to another, and none decides that the Goal
 //! is met. Only an independent judgment completes a Task ([`crate::judgment`]).
@@ -27,7 +27,7 @@ pub const DEFAULT_MAX_JUDGMENT_ATTEMPTS: u32 = 5;
 pub const DEFAULT_MAX_REVIEW_ROUNDS: u32 = 3;
 /// What a Task without its own amount keeps for its Goal judge: half a credit.
 pub const DEFAULT_JUDGE_HEADROOM_NANOCREDITS: i64 = 500_000_000;
-/// The most Runs of one Task that execute at the same time (ADR 0284).
+/// The most Runs of one Task that execute at the same time (ADR 0287).
 pub const MAX_CONCURRENCY: u16 = 1024;
 const MAX_ATTEMPTS: u32 = 100;
 const MAX_TITLE_CHARS: usize = 200;
@@ -148,7 +148,7 @@ fn require_room_for_work(limit: Option<i64>, headroom: i64) -> Result<()> {
 	Ok(())
 }
 
-/// What starts a Task. A Duty event and a direct request use the same entry point (ADR 0287).
+/// What starts a Task. A Duty event and a direct request use the same entry point (ADR 0290).
 #[derive(Debug, Clone)]
 pub struct NewTask {
 	pub id: TaskId,

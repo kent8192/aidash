@@ -3,7 +3,7 @@
 //! A Run keeps its identity when it is paused, moved to another Worker or recovered after a crash.
 //! Replacing an Agent starts a new Run. The Worker that executes it holds a lease, and each lease
 //! raises the execution generation: whatever still carries an older one can neither commit nor
-//! reach the network (ADR 0284).
+//! reach the network (ADR 0287).
 use super::Task;
 use crate::ids::{ExecutionGeneration, RunId, TaskId, WorkspaceId};
 use crate::text::{refusals, text_enum};

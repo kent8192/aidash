@@ -133,7 +133,6 @@ cfg_aliases = "0.2"
 
 [dev-dependencies]
 aidash-test-infra.workspace = true
-aidash-server-test-support.workspace = true
 reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
   "msw",
 ] }
@@ -148,6 +147,11 @@ jsonwebtoken = { version = "11.1", default-features = false, features = [
 reinhardt = { workspace = true, features = ["test", "testcontainers"] }
 rstest = "0.26.1"
 tokio = { version = "1", features = ["test-util"] }
+
+# These fixtures link the server library, which its own unit tests do not need. A build of
+# only those tests sets the cfg and compiles the server once instead of twice (ADR 0280).
+[target.'cfg(not(aidash_library_tests))'.dev-dependencies]
+aidash-server-test-support.workspace = true
 
 [features]
 default = []

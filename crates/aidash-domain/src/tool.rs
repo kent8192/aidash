@@ -127,7 +127,7 @@ impl ToolConfig {
 
 /// The Connection a call goes through: the `named` one, or the only one that covers the call. One
 /// that `workspace` may not use is not there for it. Aidash never picks one account of several
-/// (ADR 0286).
+/// (ADR 0289).
 pub fn connection_for<'a>(
 	workspace: &Workspace,
 	named: Option<ConnectionId>,

@@ -2,7 +2,7 @@
 -- not read its siblings. This returns three sums and nothing else, for the Tenant of
 -- the caller's scope: what the calls of the month hold and cost, and what the Tasks
 -- open now keep for their Goal judges. The turns of the Tenant Configurator count as
--- well (ADR 0289): it works in no Workspace, so only the Tenant pays for them. The
+-- well (ADR 0292): it works in no Workspace, so only the Tenant pays for them. The
 -- function locks the Tenant first, so what is reserved after the call and before the
 -- commit can't be missed by another Workspace.
 CREATE FUNCTION public.aidash_tenant_month_spend(p_month_start timestamptz, p_month_end timestamptz)

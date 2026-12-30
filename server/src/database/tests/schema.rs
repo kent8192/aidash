@@ -1,5 +1,5 @@
 //! What the schema refuses by itself, so that no path through the server can get it
-//! wrong (ADR 0280, ADR 0282, ADR 0288).
+//! wrong (ADR 0283, ADR 0285, ADR 0291).
 use super::test_database::{self as seed, DatabaseFixture, database};
 use crate::database::{native::query_scalar, scope::begin_fixture};
 use uuid::Uuid;

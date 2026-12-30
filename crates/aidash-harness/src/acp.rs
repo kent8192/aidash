@@ -1,4 +1,4 @@
-//! An External Agent's part in a Run, one ACP turn after the other (ADR 0288).
+//! An External Agent's part in a Run, one ACP turn after the other (ADR 0291).
 //!
 //! A turn is one job of the Runner under one operation. Its Worker opens it with a prompt and waits
 //! for the job. Meanwhile the job reports to the API process: every tool call of the shared Task

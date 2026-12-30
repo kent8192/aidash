@@ -3,7 +3,7 @@ CREATE TRIGGER task_goal_revisions_are_immutable BEFORE UPDATE ON public.task_go
     EXECUTE FUNCTION public.aidash_refuse_change(
         'an approved Goal never changes; another Goal is another revision');
 
--- The counters bound paid work for the life of the Task (ADR 0280, ADR 0285).
+-- The counters bound paid work for the life of the Task (ADR 0283, ADR 0288).
 CREATE TRIGGER tasks_counters_only_rise BEFORE UPDATE ON public.tasks
     FOR EACH ROW WHEN (
         NEW.current_goal_revision < OLD.current_goal_revision
@@ -39,7 +39,7 @@ CREATE TRIGGER task_specialists_versions_are_immutable BEFORE UPDATE ON public.t
     EXECUTE FUNCTION public.aidash_refuse_change('an Agent version never changes; a change is a new version');
 
 -- Every write and Egress grant is checked against the generation, so a new holder
--- without a new generation would leave the previous one able to act (ADR 0284).
+-- without a new generation would leave the previous one able to act (ADR 0287).
 CREATE TRIGGER task_runs_leases_advance_the_generation BEFORE UPDATE ON public.task_runs
     FOR EACH ROW WHEN (
         NEW.execution_generation < OLD.execution_generation

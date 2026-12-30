@@ -1,5 +1,5 @@
 //! Network use is fenced by the current Run lease. Accounting follows the Run
-//! across changes of Worker (ADRs 0283 and 0286).
+//! across changes of Worker (ADRs 0286 and 0289).
 use crate::consent::{ExactCall, WorkspaceConnection};
 use crate::ids::{ExecutionGeneration, RunId, WorkspaceId};
 use crate::task::{RunAuthority, TaskRun};

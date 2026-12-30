@@ -1,4 +1,4 @@
-//! A Workspace: the boundary of Tasks, files and Memory inside a Tenant (ADR 0281, ADR 0282).
+//! A Workspace: the boundary of Tasks, files and Memory inside a Tenant (ADR 0284, ADR 0285).
 //!
 //! In a Personal Tenant only its person is in any of them. In a Shared Tenant a Workspace is open
 //! to every Tenant Member, or restricted to those who are in it themselves. Whoever is in a
@@ -35,7 +35,7 @@ pub struct Workspace {
 	pub label: String,
 	pub access_mode: WorkspaceAccessMode,
 	pub created_by: IdentityId,
-	/// Whether finished Tasks are turned into Memory notes (ADR 0282).
+	/// Whether finished Tasks are turned into Memory notes (ADR 0285).
 	pub dreaming_enabled: bool,
 	/// What all Runs of the Workspace may spend in a calendar month, inside the Tenant's own limit;
 	/// `None` sets no lower one.
@@ -272,13 +272,13 @@ impl Access {
 	}
 
 	/// Advance consent and the end of someone else's Duty are an Administrator's who is in the
-	/// Workspace (ADR 0287). Everything else in it is open to everyone who is.
+	/// Workspace (ADR 0290). Everything else in it is open to everyone who is.
 	pub fn require_administrator(self, workspace: WorkspaceId) -> Result<()> {
 		self.within(workspace)?;
 		self.tenant.require_administrator(self.tenant.tenant_id())
 	}
 
-	/// Whether this person may answer for a Task that `requester` asked for (ADR 0286).
+	/// Whether this person may answer for a Task that `requester` asked for (ADR 0289).
 	pub fn require_requester_or_administrator(self, requester: IdentityId) -> Result<()> {
 		if self.role().administrates() || self.identity_id() == requester {
 			Ok(())

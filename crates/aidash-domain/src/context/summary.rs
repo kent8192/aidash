@@ -574,7 +574,7 @@ pub fn absorbable(event: &ContextEvent) -> bool {
 }
 
 /// A successful Memory Lookup proves only that the Run read suggestions.
-/// Copying one into a summary must never turn it into evidence (ADR 0282).
+/// Copying one into a summary must never turn it into evidence (ADR 0285).
 fn can_support_summary(call: &crate::provider::ToolCall) -> bool {
 	call.name != crate::tool::BuiltinTool::MemoryLookup.name()
 }

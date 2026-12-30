@@ -1,4 +1,4 @@
-//! OAuth Connections (ADRs 0100, 0152 and 0286) bind a grant that an Administrator obtained to
+//! OAuth Connections (ADRs 0100, 0152 and 0289) bind a grant that an Administrator obtained to
 //! one protected resource. Every Run of the Tenant that may use the Connection redeems the same
 //! grant, and none falls back to another account. They serve MCP servers, External services and
 //! HTTP tools.

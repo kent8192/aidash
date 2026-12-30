@@ -7,7 +7,7 @@
 //! which accepts the owner but nothing else that bypasses row-level security.
 //!
 //! [`open`] makes every pool. It returns none on a database of another
-//! installation (ADR 0281, [`super::lineage`]) or for a login that
+//! installation (ADR 0284, [`super::lineage`]) or for a login that
 //! [`refuse_bypass`] refuses, and no connection it hands out has a scope of its
 //! own.
 mod budget;
@@ -156,7 +156,7 @@ pub async fn connect_maintenance(url: &str, max_connections: u32) -> Result<Data
 /// A connection starts without a scope, and [`run_before_acquire`] takes away the
 /// one that its login's defaults would bring back each time it is borrowed. So a
 /// statement outside a transaction that [entered](super::scope::enter) a scope is
-/// refused, whoever used the connection before (ADR 0281).
+/// refused, whoever used the connection before (ADR 0284).
 fn pool_options(max_connections: u32, auth: CheckedSessionAuth) -> PgPoolOptions {
 	PgPoolOptions::new()
 		.max_connections(max_connections)

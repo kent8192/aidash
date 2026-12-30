@@ -1,4 +1,4 @@
-//! Durable steps of equal peers and independent Goal judges (ADRs 0280–0287).
+//! Durable steps of equal peers and independent Goal judges (ADRs 0283–0290).
 //!
 //! A Worker takes a Run for a bounded number of steps. The Worker owns no
 //! durable state. A new lease can continue the conversation, resume a tool,
@@ -7,7 +7,7 @@
 //! A Run works on a Model through Aidash's own loop ([`agent`]) or as an
 //! External Agent, one ACP turn after the other ([`acp`]). What it does to the
 //! shared Task ([`coordination`]), what it pays ([`dispatch`]) and what is
-//! recorded of it ([`activity`]) is the same for both (ADR 0288).
+//! recorded of it ([`activity`]) is the same for both (ADR 0291).
 pub mod acp;
 mod activity;
 mod agent;

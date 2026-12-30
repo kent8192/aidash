@@ -43,7 +43,7 @@ pub trait Extension: Sync + Send {
 	fn owns_issuer(&self, _issuer: &str) -> bool {
 		false
 	}
-	/// How this distribution is offered (ADR 0288). It decides who may sign in to an External Agent
+	/// How this distribution is offered (ADR 0291). It decides who may sign in to an External Agent
 	/// with a subscription.
 	fn offering(&self) -> Offering {
 		Offering::SelfHosted

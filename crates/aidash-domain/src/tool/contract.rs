@@ -241,7 +241,7 @@ impl ToolContract {
 			.map_or(kind == RunKind::Participant, |tool| tool.available_to(kind))
 	}
 
-	/// An idempotency declaration never permits a second external dispatch (ADR 0283).
+	/// An idempotency declaration never permits a second external dispatch (ADR 0286).
 	pub fn replay_safe(&self) -> bool {
 		match self.behavior.effect {
 			ToolEffect::ReadOnly => true,

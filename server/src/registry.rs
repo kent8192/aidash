@@ -1,4 +1,4 @@
-//! Workspace collections, and the executable content that the Tenant Registry pins (ADR 0286).
+//! Workspace collections, and the executable content that the Tenant Registry pins (ADR 0289).
 use crate::{
 	Error, Result, Store,
 	database::provider_io::try_isolated_root,

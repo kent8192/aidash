@@ -1,4 +1,4 @@
-//! ADR 0286: a Plugin that an Agent made is tested in its Workspace, copied into the Tenant
+//! ADR 0289: a Plugin that an Agent made is tested in its Workspace, copied into the Tenant
 //! Registry and used by the Agents of every Workspace.
 use crate::fixtures::*;
 use aidash_domain::{

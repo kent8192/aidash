@@ -1,4 +1,4 @@
-//! The Shared Task Context as files in an External Agent's Pod (ADR 0288).
+//! The Shared Task Context as files in an External Agent's Pod (ADR 0291).
 //! `/context` holds the Goal, the indexes, the versions the agent imported and
 //! its Plugins. The control process writes there and the agent reads.
 

@@ -39,7 +39,7 @@ cleanup() {
 trap cleanup EXIT
 while (($#)); do
   case "$1" in
-    --build-archive|--run-archive) archive_mode=${1#--}; shift ;;
+    --build-library|--build-archive|--run-archive) archive_mode=${1#--}; shift ;;
     --clean-test-binaries) clean_test_binaries=true; shift ;;
     --coverage) coverage=true; shift ;;
     --partition) partition="${2:?a partition name is required}"; shift 2 ;;
@@ -51,7 +51,7 @@ while (($#)); do
       test_filter=$2
       shift 2 ;;
     --shard) shard="${2:?a shard number is required}"; shift 2 ;;
-    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-archive|--run-archive] [--clean-test-binaries] [--partition NAME] [--shard 1|2] [--filter NAME]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-library|--build-archive|--run-archive] [--clean-test-binaries] [--partition NAME] [--shard NUMBER] [--filter NAME]' >&2; exit 2 ;;
   esac
 done
 # Preserve local sccache on non-coverage runs; clear RUSTC_WRAPPER only for llvm-cov (ADR 0269).
@@ -64,7 +64,8 @@ if [[ -n "$test_filter" ]] && { [[ "$partition" != server-unit || -n "$archive_m
 fi
 if [[ -n "$archive_mode" ]]; then
   if [[ "$partition" == all ]] ||
-     [[ "$archive_mode" == build-archive && -n "$shard" ]] ||
+     [[ "$archive_mode" != run-archive && -n "$shard" ]] ||
+     [[ "$archive_mode" == build-library && "$partition" == foundation ]] ||
      [[ "$archive_mode" == run-archive && -z "$shard" ]]; then
     echo "Archive builds require a named partition and only runs take a shard" >&2
     exit 2
@@ -103,8 +104,13 @@ if [[ "$partition" != foundation ]]; then
   printf 'Server partition (%s) compiler jobs: %s\n' "$partition" "$CARGO_BUILD_JOBS"
 fi
 if [[ -n "$shard" ]]; then
-  [[ "$shard" == 1 || "$shard" == 2 ]] || { echo 'Rust test shard must be 1 or 2' >&2; exit 2; }
-  export AIDASH_RUST_TEST_SHARD="$shard"
+  [[ "$partition" != all ]] || { echo 'A shard needs a named partition' >&2; exit 2; }
+  shard_count=$(python3 scripts/rust-test-partitions.py --partition "$partition" --shard-count)
+  [[ "$shard" =~ ^[1-9][0-9]*$ && "$shard" -le "$shard_count" ]] || {
+    echo "Rust test shard of $partition must be between 1 and $shard_count" >&2
+    exit 2
+  }
+  export AIDASH_RUST_TEST_SHARD="$shard" AIDASH_RUST_TEST_SHARD_COUNT="$shard_count"
 fi
 if [[ -n "$shard" && -z "$archive_mode" ]]; then
   export AIDASH_RUST_TEST_SHARD_RUNNER="$PWD/scripts/rust-test-shard.py"
@@ -120,6 +126,13 @@ SHARD_RUNNER
   runner_key="CARGO_TARGET_$(printf '%s' "$rust_host" | tr '[:lower:]-' '[:upper:]_')_RUNNER"
   export "$runner_key=$shard_runner"
 fi
+if [[ "$archive_mode" == build-library ]]; then
+  # Compile the server library that every server partition links, through the smallest
+  # test target that needs it. Nothing else of the server's size compiles beside it, so
+  # the caller may give this step every core (ADR 0280).
+  cargo test --locked --no-run -p aidash-server --test workspace
+  exit 0
+fi
 test_args=(--workspace --all-targets)
 if [[ -n "$test_filter" ]]; then
   test_args=(-p aidash-server --lib -- "$test_filter")
@@ -134,6 +147,14 @@ elif [[ "$partition" != all && "$archive_mode" != run-archive ]]; then
   ((${#test_args[@]})) || exit 2
 fi
 if [[ "$archive_mode" == build-archive ]]; then
+  if [[ "$partition" == server-unit ]]; then
+    # Leave out the fixtures that would compile the server a second time (ADR 0280).
+    if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+      export CARGO_ENCODED_RUSTFLAGS+=$'\x1f--cfg\x1faidash_library_tests'
+    else
+      export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg aidash_library_tests"
+    fi
+  fi
   build_flags=()
   "$clean_test_binaries" && build_flags+=(--clean-test-binaries)
   python3 scripts/rust-test-archive.py build "${build_flags[@]}" "$archive" -- "${test_args[@]}"

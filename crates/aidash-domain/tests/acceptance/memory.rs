@@ -1,4 +1,4 @@
-//! ADR 0282: one Memory per Workspace, whose notes are suggestions that leave with their source.
+//! ADR 0285: one Memory per Workspace, whose notes are suggestions that leave with their source.
 use crate::fixtures::*;
 use aidash_domain::budgets::{Allowance, Budgets, TenantBudget, WorkspaceBudget};
 use aidash_domain::ids::NoteId;

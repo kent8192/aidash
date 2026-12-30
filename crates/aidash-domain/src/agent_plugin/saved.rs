@@ -1,5 +1,5 @@
 //! A Plugin copy in the Tenant Registry: whether an Administrator saved and enabled it, and what
-//! the last test of it showed (ADR 0286).
+//! the last test of it showed (ADR 0289).
 //!
 //! An Administrator enables a Plugin. A passed test, a met Goal and a Marketplace entry do not.
 use super::{AgentPluginRef, CheckReport, PluginSource, PromotedArtifact};

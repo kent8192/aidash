@@ -1,4 +1,4 @@
--- A Personal Tenant can never be opened to someone else (ADR 0282).
+-- A Personal Tenant can never be opened to someone else (ADR 0285).
 CREATE TRIGGER tenants_stay_what_they_are BEFORE UPDATE ON public.tenants
     FOR EACH ROW WHEN (
         NEW.kind <> OLD.kind
@@ -45,7 +45,7 @@ CREATE TRIGGER workspaces_keep_their_tenant BEFORE UPDATE ON public.workspaces
 
 -- PostgreSQL asks whoever locks a row for the right to update it, and a Worker locks
 -- the row of its Workspace. What that row says, such as who may read the Workspace and
--- what it may spend, is for a login that may also create one (ADR 0282).
+-- what it may spend, is for a login that may also create one (ADR 0285).
 CREATE TRIGGER workspaces_are_changed_by_the_server BEFORE UPDATE ON public.workspaces
     FOR EACH ROW WHEN (
         NEW.* IS DISTINCT FROM OLD.* AND NOT has_table_privilege('public.workspaces', 'INSERT')

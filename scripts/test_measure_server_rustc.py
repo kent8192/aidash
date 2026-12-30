@@ -4,7 +4,9 @@
 import contextlib
 import importlib.util
 import io
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -67,6 +69,47 @@ class MeasureTest(unittest.TestCase):
     def test_without_proc_the_command_only_runs(self):
         status, output = self.run_command("import time; time.sleep(0.3)", self.proc / "missing")
         self.assertEqual((status, output), (0, ""))
+
+    def compile(self, *arguments, compiler="rustc", wrapper=False, crash=False, **environment):
+        """Run ci-rustc/rustc over a made-up compiler and return its status and what each run received."""
+        directory = self.proc / "bin"
+        directory.mkdir(exist_ok=True)
+        real, log = directory / compiler, directory / "log"
+        real.write_text(
+            f'#!/bin/sh\necho "bootstrap=${{RUSTC_BOOTSTRAP:-}} $*" >> "{log}"\n'
+            f'case "$*" in *-Zthreads*) exit {101 if crash else 0};; *) exit 0;; esac\n'
+        )
+        real.chmod(0o755)
+        log.write_text("")
+        completed = subprocess.run(
+            [measure.CI_RUSTC, *([real] if wrapper else []), *arguments], capture_output=True, text=True,
+            env={"PATH": f"{directory}:{os.environ['PATH']}", **environment},
+        )
+        return completed.returncode, log.read_text().splitlines()
+
+    def test_only_this_repositorys_crates_compile_with_front_end_threads(self):
+        server = ["--crate-name", "aidash_server", "src/lib.rs"]
+        threaded = "bootstrap=1 --crate-name aidash_server src/lib.rs -Zthreads=4"
+        self.assertEqual(self.compile(*server), (0, [threaded]))
+        self.assertEqual(self.compile(*server, compiler="clippy-driver", wrapper=True), (0, [threaded]))
+        self.assertEqual(self.compile("--crate-name", "serde"), (0, ["bootstrap= --crate-name serde"]))
+        self.assertEqual(self.compile("-vV"), (0, ["bootstrap= -vV"]))
+        self.assertEqual(
+            self.compile("--crate-name", "identity", CARGO_PRIMARY_PACKAGE="1"),
+            (0, ["bootstrap=1 --crate-name identity -Zthreads=4"]),
+        )
+
+    def test_a_crashed_compiler_runs_again_with_one_thread(self):
+        self.assertEqual(
+            self.compile("--crate-name", "aidash_server", crash=True),
+            (0, ["bootstrap=1 --crate-name aidash_server -Zthreads=4", "bootstrap= --crate-name aidash_server"]),
+        )
+
+    def test_clippy_reaches_the_compiler_script_through_a_wrapper(self):
+        script = str(measure.CI_RUSTC)
+        every = {"RUSTC": script, "CARGO_PROFILE_DEV_CODEGEN_UNITS": "64"}
+        self.assertEqual(measure.compiler_environment(["cargo", "test"]), every)
+        self.assertEqual(measure.compiler_environment(["cargo", "clippy"]), {**every, "RUSTC_WRAPPER": script})
 
 
 if __name__ == "__main__":

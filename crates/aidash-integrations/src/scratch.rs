@@ -1,4 +1,4 @@
-//! Durable Run-private Scratch Spaces (ADR 0285). Only the directory returned
+//! Durable Run-private Scratch Spaces (ADR 0288). Only the directory returned
 //! by volume() may be mounted in a guest. Its parent and the immutable archive
 //! tree are host-only and must reside on a filesystem supporting advisory locks.
 //!

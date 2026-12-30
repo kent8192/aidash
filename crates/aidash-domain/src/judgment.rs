@@ -1,4 +1,4 @@
-//! Judging one submission against the whole Goal (ADR 0285).
+//! Judging one submission against the whole Goal (ADR 0288).
 //!
 //! The Goal judge is a Run of its own. It may look at everything the submitter could, repairs
 //! nothing and assigns nothing. A judgment is counted when it begins and paid for as it goes; its

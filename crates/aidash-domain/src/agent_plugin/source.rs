@@ -1,5 +1,5 @@
 //! Where a Plugin copy came from. Whatever the source is, it names one copy for good, and the copy
-//! is loaded, checked and pinned in the same way (ADR 0286).
+//! is loaded, checked and pinned in the same way (ADR 0289).
 use super::{AgentPluginRef, PluginFile, load};
 use crate::artifact::{Artifact, ArtifactFile, ArtifactVersionRef};
 use crate::ids::{ArtifactId, TenantId, WorkspaceId};
@@ -106,7 +106,7 @@ impl PluginSource {
 /// An Artifact version that an Administrator takes into the Tenant Registry.
 ///
 /// The Registry keeps a copy of the files under their digest. From then on every Workspace uses the
-/// copy, and nobody reads the Artifact, its Task or its Workspace again (ADR 0286).
+/// copy, and nobody reads the Artifact, its Task or its Workspace again (ADR 0289).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromotedArtifact {
 	tenant_id: TenantId,

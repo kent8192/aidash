@@ -1,5 +1,5 @@
 //! The comparison between a build's classification list and its migrated
-//! database (ADR 0281).
+//! database (ADR 0284).
 //!
 //! This file is test source, not part of the library. Each test crate that
 //! runs the comparison compiles it with `#[path]`: this library's unit tests

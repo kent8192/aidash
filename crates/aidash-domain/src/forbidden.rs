@@ -18,14 +18,14 @@ pub enum ForbiddenReason {
 	/// It belongs to another Tenant, Workspace, Task or Run, or may not be used in this one. An
 	/// Agent reads it as "does not exist".
 	WrongScope,
-	/// Only an Owner of the Tenant may do this (ADR 0282).
+	/// Only an Owner of the Tenant may do this (ADR 0285).
 	OwnerOnly,
-	/// Only an Owner or an Administrator of the Tenant may do this (ADR 0282).
+	/// Only an Owner or an Administrator of the Tenant may do this (ADR 0285).
 	AdministratorOnly,
-	/// Only the Task's Requester agrees to a change of its Goal (ADR 0280).
+	/// Only the Task's Requester agrees to a change of its Goal (ADR 0283).
 	RequesterOnly,
 	/// Only the Task's Requester, or an Owner or Administrator of the Tenant, may answer this
-	/// (ADR 0286).
+	/// (ADR 0289).
 	RequesterOrAdministratorOnly,
 	/// The kind of actor or session may not do this.
 	ActorNotAllowed,

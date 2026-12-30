@@ -20,11 +20,11 @@ Create Scratch Space automatically for the Run. Restore the last verified
 checkpoint only when that same Run resumes. Make any gap since the last
 checkpoint visible. A new Run never mounts the previous Run's files.
 Reclaim the working area on termination. Keep [persistent Plugin
-data](0286-connections-and-plugins-use-workspace-access.md) separate.
+data](0289-connections-and-plugins-use-workspace-access.md) separate.
 
 This supersedes the shared directories and automatic transfer in ADRs
 0111, 0162, 0180 and 0194. Keep the distinction between recovering the
-[same Run](0284-scale-execution-capacity-independently-of-participation.md)
+[same Run](0287-scale-execution-capacity-independently-of-participation.md)
 and starting a replacement.
 
 ## Submitting a result

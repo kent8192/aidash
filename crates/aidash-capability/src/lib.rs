@@ -1,6 +1,6 @@
 //! Portable Capability Token contracts. Private production keys stay in KMS.
 //!
-//! A Tenant owns every credential, and its Workspaces share them (ADR 0286). A token therefore
+//! A Tenant owns every credential, and its Workspaces share them (ADR 0289). A token therefore
 //! names the Tenant whose credential it spends beside the Workspace that spends it.
 use aidash_domain::ids::TenantId;
 use ed25519_dalek::VerifyingKey;
@@ -38,7 +38,7 @@ pub enum Maintenance {
 
 /// The execution that may issue one call. The broker must check this against
 /// the active lease at dispatch. A takeover revokes the previous generation
-/// even when a token has time left (ADR 0283).
+/// even when a token has time left (ADR 0286).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunSubject {
