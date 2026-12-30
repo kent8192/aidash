@@ -80,7 +80,7 @@ const text = localized(
     save: "Save draft",
   },
   {
-    title: "デューティを作成",
+    title: "定期タスクを作成",
     help: "まずは下書きとして保存されます。内容を確認して有効化するまで自動実行されません。",
     name: "タイトル",
     goalHint:

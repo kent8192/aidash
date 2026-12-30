@@ -39,12 +39,12 @@ const text = localized(
     budget: "ワークスペース月間予算",
     noBudget: "個別上限なし（テナント予算のみ適用）",
     changed:
-      "確認中にデューティの定義が更新されました。最新の内容を読み込んでから有効化してください。",
+      "確認中に定期タスクの定義が更新されました。最新の内容を読み込んでから有効化してください。",
     readAgain: "最新の内容を読み込む",
     enable: "有効化する",
     sender: "Webhook 送信元の設定",
     senderHelp:
-      "デューティを有効化しました。送信元サービスでリクエストボディをこのシークレットで署名し（HMAC-SHA256 / hex）、X-Hub-Signature-256: sha256=<signature> ヘッダーを付与してください。",
+      "定期タスクを有効化しました。送信元サービスでリクエストボディをこのシークレットで署名し（HMAC-SHA256 / hex）、X-Hub-Signature-256: sha256=<signature> ヘッダーを付与してください。",
     body: "リクエストボディ形式",
     bodyHelp:
       "イベントごとに固有の external_event_key を指定すると、再送時にも重複起動を防げます。payload がタスクに渡されます。",

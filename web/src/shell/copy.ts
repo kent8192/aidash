@@ -68,7 +68,7 @@ export const shellCopy = localized(
   {
     inbox: "インボックス",
     tasks: "タスク",
-    duties: "デューティ",
+    duties: "定期タスク",
     library: "ライブラリ",
     registry: "レジストリ",
     spending: "利用料金",

@@ -128,7 +128,7 @@ export const tenantCopy = localized(
     nameOfTenant: "テナント名",
     workspaces: "ワークスペース",
     workspacesBody:
-      "タスク、ファイル、メモリ、コレクション、デューティは作成したワークスペース単位で分離されます。",
+      "タスク、ファイル、メモリ、コレクション、定期タスクは作成したワークスペース単位で分離されます。",
     newWorkspace: "新規ワークスペース",
     openWorkspace: "開く",
     openNamed: (workspace) => `${workspace} を開く`,
@@ -179,12 +179,12 @@ export const tenantCopy = localized(
     remove: "除外",
     removeTitle: (name) => `${name} を除外`,
     removeBody:
-      "このテナント内の全ワークスペースへのアクセス権が即座に失効します。このメンバーが依頼したデューティは引き継がれるまで停止します。",
+      "このテナント内の全ワークスペースへのアクセス権が即座に失効します。このメンバーが依頼した定期タスクは引き継がれるまで停止します。",
     removeAction: "テナントから除外",
     leave: "退出",
     leaveTitle: (tenant) => `${tenant} から退出`,
     leaveBody:
-      "全ワークスペースへのアクセス権が即座に失効し、あなたが依頼したデューティは引き継がれるまで停止します。再参加には新しい招待が必要です。",
+      "全ワークスペースへのアクセス権が即座に失効し、あなたが依頼した定期タスクは引き継がれるまで停止します。再参加には新しい招待が必要です。",
     leaveAction: "テナントから退出",
     invite: "メンバーを招待",
     inviteTitle: "テナントへ招待",

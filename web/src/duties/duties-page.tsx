@@ -71,11 +71,11 @@ const text = localized(
     gone: "The requested Duty no longer exists.",
   },
   {
-    title: "デューティ",
+    title: "定期タスク",
     about:
       "スケジュールや外部イベントをトリガーに通常タスクを自動起動します。エージェントが下書きを作成できますが、依頼者が内容を確認し有効化するまで実行されません。",
-    add: "デューティを作成",
-    empty: "デューティがありません",
+    add: "定期タスクを作成",
+    empty: "定期タスクがありません",
     emptyBody: "定期実行やイベント駆動の自動化ワークフローを登録できます。",
     drafted: "エージェントによる下書き",
     requester: (name) => `依頼者: ${name}`,
@@ -101,7 +101,7 @@ const text = localized(
     lapsed: "期限切れ",
     events: (count) => `最近のイベント（${count}）`,
     task: "タスクを開く",
-    gone: "指定されたデューティは削除されています。",
+    gone: "指定された定期タスクは削除されています。",
   },
 );
 

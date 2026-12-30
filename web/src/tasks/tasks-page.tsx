@@ -80,7 +80,7 @@ const text = localized<{
     firstBody:
       "達成したいゴールを入力してください。複数のエージェントが協調して作業を進め、1 つのスレッドで進捗を確認できます。",
     revision: (revision) => `ゴール v${revision}`,
-    duty: "デューティ起動",
+    duty: "定期タスク起動",
     decisions: (count) => `承認待ちの外部操作 ${count} 件`,
   },
 );

@@ -34,7 +34,7 @@ export const inboxCopy = localized<{
       judge_question: "ゴール判定からの確認",
       limit_reached: "実行上限に到達",
       budget_exhausted: "予算の上限に到達",
-      duty_attention: "デューティの要確認",
+      duty_attention: "定期タスクの要確認",
       connection_reconnect: "再サインインが必要",
     },
     empty: "未対応の項目はありません",

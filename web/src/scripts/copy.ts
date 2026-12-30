@@ -42,7 +42,7 @@ export const scriptWords = localized<Words>(
       "aidash:files": "ワークスペースファイルの読み取り",
       "aidash:members": "メンバー一覧の読み取り",
       "aidash:agents": "エージェント情報の読み取り",
-      "aidash:duties": "デューティ情報の読み取り",
+      "aidash:duties": "定期タスク情報の読み取り",
       "aidash:usage": "利用状況の読み取り",
       "scripts:invoke": "他スクリプトツールの呼び出し",
     },
