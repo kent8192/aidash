@@ -163,13 +163,39 @@ export function isWorking(run: Pick<TaskRun, "phase">): boolean {
   return !["retired", "completed", "stopped", "failed"].includes(run.phase);
 }
 
+/** Where a Run stands in its life, in the order that it gets there. */
+export const runColumns = ["ready", "running", "waiting", "ended"] as const;
+export type RunColumn = (typeof runColumns)[number];
+const columnOf: Record<TaskRun["phase"], RunColumn> = {
+  ready: "ready",
+  running: "running",
+  waiting_for_human: "waiting",
+  waiting_for_operation: "waiting",
+  completed: "ended",
+  retired: "ended",
+  stopped: "ended",
+  failed: "ended",
+};
+const newestProgress = (left: TaskRun, right: TaskRun) =>
+  right.last_progress_at.localeCompare(left.last_progress_at);
+/** Every Run in its column, the last one to get on first. */
+export function runBoard(runs: TaskRun[]): Record<RunColumn, TaskRun[]> {
+  const board: Record<RunColumn, TaskRun[]> = {
+    ready: [],
+    running: [],
+    waiting: [],
+    ended: [],
+  };
+  for (const run of [...runs].sort(newestProgress))
+    board[columnOf[run.phase]].push(run);
+  return board;
+}
+
 /** The participants at work, the last one to get on first, and not too many. */
 export function latestWorkers(runs: TaskRun[], most = 8): TaskRun[] {
   return runs
     .filter((run) => run.role_kind === "participant" && isWorking(run))
-    .sort((left, right) =>
-      right.last_progress_at.localeCompare(left.last_progress_at),
-    )
+    .sort(newestProgress)
     .slice(0, most);
 }
 

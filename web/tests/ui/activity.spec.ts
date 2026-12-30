@@ -34,6 +34,11 @@ const seek = (page: Page) =>
   page.getByRole("slider", { name: "Timeline position" });
 const position = async (page: Page) => Number(await seek(page).inputValue());
 const details = (page: Page) => page.getByRole("complementary");
+/** One column of the board, by its title. */
+const column = (page: Page, title: string) =>
+  page
+    .getByRole("region", { name: "Run Kanban board" })
+    .getByRole("region", { name: new RegExp(`^${title}`) });
 const showRuns = (page: Page) =>
   page
     .getByRole("group", { name: "Show as" })
@@ -337,7 +342,7 @@ test("hundreds of Runs stand together by Agent", async ({ page, world }) => {
 
 test.describe("on a phone", () => {
   test.use({ viewport: { width: 390, height: 844 } });
-  test("there is the list and no graph", async ({ page, world }) => {
+  test("there is the board and no graph", async ({ page, world }) => {
     busyTask(world);
     await page.goto(address);
     await expect(
@@ -345,15 +350,26 @@ test.describe("on a phone", () => {
     ).toBeVisible();
     await expect(graph(page)).toHaveCount(0);
     await expect(page.getByRole("group", { name: "Show as" })).toHaveCount(0);
-    // Without a pane beside the list, the thread opens above it.
+    // Without a pane beside the board, the thread opens above it.
     await page
+      .getByRole("article")
+      .filter({ hasText: "Critic" })
       .getByRole("button", { name: "Open execution history" })
-      .nth(2)
       .click();
     const thread = page.getByRole("dialog");
     await expect(thread).toContainText("Running Read papers/paper-1.pdf");
     await page.keyboard.press("Escape");
     await expect(thread).toHaveCount(0);
+    // The columns stand below each other, as wide as the screen.
+    const boxes = await Promise.all(
+      ["Queued", "Active", "Waiting", "Finished"].map((title) =>
+        column(page, title).boundingBox(),
+      ),
+    );
+    for (const [index, box] of boxes.entries()) {
+      expect(box!.width).toBeGreaterThan(300);
+      if (index > 0) expect(box!.y).toBeGreaterThan(boxes[index - 1]!.y);
+    }
   });
 });
 
@@ -368,7 +384,12 @@ test("the list says what each Run does, and what it lost", async ({
     page
       .getByRole("article")
       .filter({ has: page.getByRole("heading", { name, exact: true }) });
-  await page.getByRole("button", { name: "Critic", exact: true }).click();
+  await expect(card("Critic")).not.toContainText("All published Artifacts");
+  await card("Critic").getByText("Run details").click();
+  // To look at the diagnostics does not open the history as well.
+  await expect(
+    details(page).getByRole("region", { name: /^Execution history/ }),
+  ).toHaveCount(0);
   await expect(card("Critic")).toContainText(
     "All published Artifacts are intact.",
   );
@@ -384,22 +405,30 @@ test("the list says what each Run does, and what it lost", async ({
   await expect(card("Goal Judge")).toBeVisible();
 });
 
-test("the list opens the thread of a Run beside it", async ({
+test("a card opens the execution history of its Run beside the board", async ({
   page,
   world,
 }) => {
   busyTask(world);
   await page.goto(address);
   await showRuns(page);
-  const open = page
-    .locator("#main")
-    .getByRole("button", { name: "Open execution history" });
-  await expect(open).toHaveCount(4);
-  await open.first().click();
-  await expect(details(page)).toContainText("Model reasoning");
-  await expect(details(page)).toContainText("file_read papers/paper-1.pdf");
-  await page.getByRole("button", { name: "Critic", exact: true }).click();
-  await expect(details(page)).toContainText("Read papers/paper-3.pdf");
+  const history = details(page).getByRole("region", {
+    name: /^Execution history/,
+  });
+  const reader = page.getByRole("article").filter({ hasText: "Reader 1" });
+  const open = reader.getByRole("button", { name: "Open execution history" });
+  await open.click();
+  await expect(history).toContainText("Model reasoning");
+  await expect(history).toContainText("file_read papers/paper-1.pdf");
+  await expect(open).toHaveAttribute("aria-pressed", "true");
+  await open.click();
+  await expect(history).toHaveCount(0);
+  // Anywhere on the card does, not just its buttons.
+  await page
+    .getByRole("article")
+    .filter({ hasText: "Critic" })
+    .click({ position: { x: 4, y: 4 } });
+  await expect(history).toContainText("Read papers/paper-3.pdf");
   // The same Run stays open in the graph.
   await page
     .getByRole("group", { name: "Show as" })
@@ -428,28 +457,59 @@ test("each engine carries its own mark", async ({ page, world }) => {
     ).toHaveCount(0);
 });
 
-test("a stalled Run carries a warning, and ended ones are listed apart", async ({
+test("every Run stands in the column of where it is in its life", async ({
   page,
   world,
 }) => {
+  const waiting = { wait_reason: "human_question" } as const;
   world.shelves[sharedId].tasks.push(
     detail({
       runs: [
         run({ stall_warned_at: minutes(-5) }),
         run({ id: secondRun, phase: "retired" }),
+        run({ id: thirdRun, phase: "waiting_for_human", ...waiting }),
         run({ id: judgeRun, role_kind: "goal_judge", phase: "completed" }),
       ],
     }),
   );
   await page.goto(address);
   await showRuns(page);
-  // The warning shows before anyone opens the row.
-  await expect(page.getByText("Stalled", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Reader 1", exact: true }).click();
-  await expect(page.getByText(/No recent progress \(flagged/)).toBeVisible();
-  await expect(
-    page.getByRole("heading", { name: "Completed & retired Runs" }),
-  ).toBeVisible();
+  for (const [title, count] of [
+    ["Queued", 0],
+    ["Active", 1],
+    ["Waiting", 1],
+    ["Finished", 2],
+  ] as const) {
+    await expect(
+      column(page, title).getByRole("heading", { level: 3 }),
+    ).toHaveText(new RegExp(`^${title}\\s*${count}$`));
+    await expect(column(page, title).getByRole("article")).toHaveCount(count);
+    await expect(column(page, title).getByText("No Runs")).toHaveCount(
+      count === 0 ? 1 : 0,
+    );
+    // Beside an open pane the board scrolls instead of squashing its cards.
+    const box = await column(page, title).boundingBox();
+    expect(box!.width).toBeGreaterThanOrEqual(240);
+  }
+  // The warning shows before anyone opens the details.
+  const active = column(page, "Active");
+  await expect(active.getByText("Stalled", { exact: true })).toBeVisible();
+  await active.getByText("Run details").click();
+  await expect(active.getByText(/No recent progress \(flagged/)).toBeVisible();
+});
+
+test("a column with hundreds of Runs shows them page by page", async ({
+  page,
+  world,
+}) => {
+  addRuns(busyTask(world), 120);
+  await page.goto(address);
+  await showRuns(page);
+  const active = column(page, "Active");
+  await expect(active.getByRole("heading", { level: 3 })).toContainText("121");
+  await expect(active.getByRole("article")).toHaveCount(50);
+  await active.getByRole("button", { name: "Load 50 more" }).click();
+  await expect(active.getByRole("article")).toHaveCount(100);
 });
 
 test("what waits for a person is one click away", async ({ page, world }) => {
