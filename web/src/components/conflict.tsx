@@ -6,15 +6,15 @@ import { Button } from "./ui/button";
 const text = localized(
   {
     moved:
-      "Someone else saved a change while you were editing. This is what is stored now:",
-    keep: "Go on with my changes",
-    take: "Discard mine and use this",
+      "A newer version was saved while you were editing. Current stored content:",
+    keep: "Keep my edits",
+    take: "Use latest version",
   },
   {
     moved:
-      "編集している間に、ほかの人かエージェントが先に保存しました。現在保存されている内容は次のとおりです。",
-    keep: "自分の変更を残して続ける",
-    take: "自分の変更を捨ててこの内容にする",
+      "編集中に他のユーザーまたはエージェントによって更新されました。最新の保存内容:",
+    keep: "自分の編集を維持して続行",
+    take: "最新の内容を反映する",
   },
 );
 

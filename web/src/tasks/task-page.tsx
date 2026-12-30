@@ -52,19 +52,19 @@ const text = localized<{
 }>(
   {
     views: { conversation: "Conversation", activity: "Activity" },
-    overview: "Goal, outcomes and spending",
+    overview: "Goal, outcomes & budget",
     stop: "Stop Task",
     stopTitle: "Stop this Task?",
     stopBody:
-      "Every Run stops at once and no judgment starts. Published Artifacts and the conversation stay readable, and nothing takes back a call that already went out. A stopped Task cannot go on.",
+      "All active Runs will terminate immediately and no new judgments will start. Published Artifacts and messages remain readable, and already-dispatched external calls aren't undone. Stopped Tasks can't be resumed.",
   },
   {
-    views: { conversation: "会話", activity: "活動" },
-    overview: "ゴール・成果・費用",
+    views: { conversation: "会話", activity: "アクティビティ" },
+    overview: "ゴール・成果物・予算",
     stop: "タスクを停止",
     stopTitle: "このタスクを停止しますか？",
     stopBody:
-      "すべての Run がすぐに止まり、判定も始まらなくなります。公開済みのアーティファクトと会話は読めるまま残ります。すでに送信した外部操作は取り消されません。停止したタスクは再開できません。",
+      "すべての Run が即座に終了し、新規の判定も開始されなくなります。公開済みの成果物と会話履歴は保持されますが、送信済みの外部操作は取り消されません。停止したタスクは再開できません。",
   },
 );
 

@@ -23,7 +23,7 @@ const messages = /\/configurator\/sessions\/[^/]+\/messages$/;
 
 const panel = (page: Page) =>
   page.getByRole("complementary", { name: "Tenant Configurator" });
-const prompt = (page: Page) => page.getByRole("textbox", { name: "Prompt" });
+const prompt = (page: Page) => page.getByRole("textbox", { name: "Message" });
 const row = (page: Page, name: string) =>
   page
     .getByRole("article")
@@ -84,8 +84,8 @@ test("a turn shows what it does while it does it, and the screen beside it chang
 
   await turn.until("tool_start");
   await expect(log).toContainText("I look at what is there.");
-  await expect(log).toContainText(/Save a Skill\s*cite-sources/);
-  await expect(log).toContainText("Running…");
+  await expect(log).toContainText(/Save Skill\s*cite-sources/);
+  await expect(log).toContainText("Executing…");
   // A new prompt can be written meanwhile, but not sent.
   await prompt(page).fill("And another");
   await expect(
@@ -93,14 +93,14 @@ test("a turn shows what it does while it does it, and the screen beside it chang
   ).toBeDisabled();
 
   await turn.until("diff");
-  await expect(log).not.toContainText("Running…");
+  await expect(log).not.toContainText("Executing…");
   const change = log.getByRole("region", {
     name: "Created Skill: cite-sources",
   });
   await expect(change.getByRole("insertion")).toContainText(
     "Name the author and the page.",
   );
-  await expect(row(page, "cite-sources")).toContainText("Changed just now");
+  await expect(row(page, "cite-sources")).toContainText("Updated just now");
 
   await turn.finish();
   await expect(log).toContainText("The Skill cite-sources is ready.");
@@ -128,7 +128,7 @@ test("a server that cannot stream answers at once", async ({ page, world }) => {
   await expect(panel(page).getByRole("log")).toContainText(
     "The Skill cite-sources is ready.",
   );
-  await expect(row(page, "cite-sources")).toContainText("Changed just now");
+  await expect(row(page, "cite-sources")).toContainText("Updated just now");
 });
 
 test("a broken stream says so, and the session brings the rest", async ({
@@ -142,13 +142,13 @@ test("a broken stream says so, and the session brings the rest", async ({
   await page.goto(opened);
   await ask(page, "Add a Skill");
   const log = panel(page).getByRole("log");
-  await expect(log).toContainText("The answer was cut off.");
+  await expect(log).toContainText("Stream interrupted.");
   // The prompt arrived, so it does not come back to be sent twice.
   await expect(prompt(page)).toHaveValue("");
   world.failing.clear();
   await catchUp(page);
   await expect(log).toContainText("The Skill cite-sources is ready.");
-  await expect(log).not.toContainText("The answer was cut off.");
+  await expect(log).not.toContainText("Stream interrupted.");
   expect(sentTo(world, say)).toHaveLength(1);
 });
 
@@ -157,7 +157,7 @@ test("a prompt that went nowhere comes back", async ({ page, world }) => {
   await page.goto(opened);
   await ask(page, "Add a Skill");
   await expect(panel(page).getByRole("alert")).toContainText(
-    "The Configurator did not take the prompt.",
+    "Couldn't process that request.",
   );
   await expect(prompt(page)).toHaveValue("Add a Skill");
 });
@@ -168,7 +168,7 @@ test("a slash lists the commands, and the keyboard picks one", async ({
 }) => {
   await page.goto(opened);
   await prompt(page).fill("/");
-  const list = panel(page).getByRole("listbox", { name: "Commands" });
+  const list = panel(page).getByRole("listbox", { name: "Slash commands" });
   await expect(list.getByRole("option")).toHaveText([
     /^\/model/,
     /^\/skill/,
@@ -190,7 +190,7 @@ test("a slash lists the commands, and the keyboard picks one", async ({
   await prompt(page).fill("/bu");
   await prompt(page).press("Enter");
   await expect(prompt(page)).toHaveValue("/budget ");
-  await expect(panel(page)).toContainText("Give an amount in credits");
+  await expect(panel(page)).toContainText("Provide a monthly credit cap");
   expect(world.requests).toEqual([]);
   await prompt(page).pressSequentially("60 credits");
   await prompt(page).press("Shift+Enter");
@@ -209,7 +209,7 @@ test("the person picks what the Configurator runs on", async ({
   world,
 }) => {
   await page.goto(opened);
-  const engine = panel(page).getByLabel("Engine of the Configurator");
+  const engine = panel(page).getByLabel("Configurator engine");
   world.registries[sharedTenant].connections.push(
     connection({ id: uuid(70_001), name: "claude-key", provider: "anthropic" }),
   );
@@ -266,23 +266,23 @@ test("a credential goes from the person to the server, never through the Configu
   await page.goto(opened);
   await ask(page, "Connect Linear");
   const card = panel(page).getByRole("region", {
-    name: "Credential of linear",
+    name: "Enter credential for linear",
   });
-  await expect(card).toContainText("Only you can do this.");
-  await expect(card.getByLabel("Hosts it may reach")).toHaveValue(
+  await expect(card).toContainText("Direct human action required");
+  await expect(card.getByLabel("Allowed destination hosts")).toHaveValue(
     "api.linear.app",
   );
-  await card.getByLabel("API key or token of linear").fill("lin_secret");
-  await card.getByRole("button", { name: "Store credential" }).click();
-  await expect(card).toContainText("The credential is stored.");
-  await card.getByRole("button", { name: "Go on" }).click();
+  await card.getByLabel("linear API key or token").fill("lin_secret");
+  await card.getByRole("button", { name: "Save credential" }).click();
+  await expect(card).toContainText("Credential saved securely.");
+  await card.getByRole("button", { name: "Continue" }).click();
   await expect(panel(page).getByRole("log")).toContainText("Linear works.");
   expect(
     sentTo(world, "POST /api/tenants/:tenant/connections/:id/secret"),
   ).toEqual([{ credential: "lin_secret", destinations: ["api.linear.app"] }]);
   expect(sentTo(world, say)).toEqual([
     { prompt: "Connect Linear" },
-    { prompt: "The credential of linear is stored. Go on." },
+    { prompt: "Credential for linear is now saved. Please continue." },
   ]);
   expect(JSON.stringify(world.registries[sharedTenant].sessions)).not.toContain(
     "lin_secret",
@@ -317,25 +317,27 @@ test("a webhook's secret is shown once, to its Requester alone", async ({
   await page.goto(opened);
   await ask(page, "Set up the webhook");
   const card = panel(page).getByRole("region", {
-    name: "Signing secret for “New papers”",
+    name: 'Webhook signing secret for "New papers"',
   });
-  await card.getByRole("button", { name: /^Check, enable/ }).click();
-  const enable = page.getByRole("dialog", { name: "Enable “New papers”" });
-  await enable.getByRole("button", { name: "Enable", exact: true }).click();
+  await card.getByRole("button", { name: /^Review, enable/ }).click();
+  const enable = page.getByRole("dialog", { name: 'Enable "New papers"' });
+  await enable
+    .getByRole("button", { name: "Enable Duty", exact: true })
+    .click();
   const secret = page
-    .getByRole("dialog", { name: "Set up the sender" })
-    .getByRole("textbox", { name: "Signing secret" });
+    .getByRole("dialog", { name: "Configure webhook sender" })
+    .getByRole("textbox", { name: "Webhook signing secret" });
   await expect(secret).toHaveValue(/^secret-/);
   // News of the Duty, enabled by now, does not take the secret away.
   await catchUp(page);
   await expect(secret).toHaveValue(/^secret-/);
   await page.keyboard.press("Escape");
   await expect(secret).toBeHidden();
-  await expect(card).toContainText("its secret was already shown");
+  await expect(card).toContainText("its secret was revealed");
 
   signInAs(world, administrator);
   await page.reload();
-  await expect(card).toContainText("Only Aki, who is its Requester");
+  await expect(card).toContainText("Only Aki (the Requester)");
   await expect(card.getByRole("button")).toHaveCount(0);
 });
 
@@ -360,19 +362,19 @@ test.describe("deleting for good", () => {
     await page.goto(opened);
     await ask(page, "Delete the old drafts");
     const card = panel(page).getByRole("region", {
-      name: "Delete the Workspace Peer review",
+      name: 'Delete Workspace "Peer review"',
     });
     await card.getByRole("button", { name: "Delete Workspace…" }).click();
     const confirm = page.getByRole("dialog", { name: "Delete Peer review" });
-    const remove = confirm.getByRole("button", { name: "Delete for good" });
+    const remove = confirm.getByRole("button", { name: "Permanently delete" });
     await expect(remove).toBeDisabled();
     await confirm
-      .getByLabel("Type the Workspace name to confirm")
+      .getByLabel("Enter the Workspace name to confirm deletion")
       .fill("Peer review");
     await remove.click();
     await expect(confirm).toBeHidden();
     await expect(panel(page)).toContainText(
-      "Old drafts is deleted, or not open to you.",
+      '"Old drafts" has already been deleted or is no longer accessible.',
     );
     expect(world.workspaces.map(({ id }) => id)).not.toContain(restrictedId);
   });
@@ -391,16 +393,16 @@ test.describe("a Tenant where nothing can think yet", () => {
     });
     await page.goto(`/w/${personalId}/tasks?configurator=new`);
     const card = panel(page).getByRole("region", {
-      name: "First, choose what thinks",
+      name: "Configure an execution engine first",
     });
     await expect(panel(page)).toContainText(
-      "Nothing can run the Configurator yet.",
+      "No eligible engine is configured to run the Configurator yet.",
     );
     // What was written before stays while the engine is set up.
     await prompt(page).fill("Make me an Agent");
-    await card.getByRole("radio", { name: /^An API key/ }).check();
-    await card.getByLabel(/^API key of/).fill("sk-first");
-    await card.getByRole("button", { name: "Save and go on" }).click();
+    await card.getByRole("radio", { name: /^API key/ }).check();
+    await card.getByLabel(/API key$/).fill("sk-first");
+    await card.getByRole("button", { name: "Save & continue" }).click();
     await expect(card).toHaveCount(0);
     await expect(prompt(page)).toHaveValue("Make me an Agent");
     await prompt(page).press("Enter");
@@ -454,7 +456,7 @@ test("an earlier session can be opened again", async ({ page, world }) => {
   const sessions = panel(page).getByRole("button", { name: /^Sessions:/ });
   await sessions.click();
   await page.getByRole("button", { name: "New session", exact: true }).click();
-  await expect(log).toContainText("What should this Tenant be able to do?");
+  await expect(log).toContainText("Configure your Tenant conversationally");
   await sessions.click();
   await page.getByRole("button", { name: /^First thing/ }).click();
   await expect(log).toContainText("Heard: First thing");

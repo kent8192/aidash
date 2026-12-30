@@ -28,23 +28,23 @@ test("a Duty is drafted, checked and only then enabled", async ({
   const { scripts } = world.registries[sharedTenant];
   scripts.push(script());
   await page.goto(duties);
-  await page.getByRole("button", { name: "New Duty" }).first().click();
-  const form = dialog(page, "New Duty");
+  await page.getByRole("button", { name: "Create Duty" }).first().click();
+  const form = dialog(page, "Create Duty");
   await form.getByLabel("Title").fill("New papers");
   await form.getByLabel("Goal").fill("List what is new.");
   await form
-    .getByLabel("What makes it act", { exact: true })
+    .getByLabel("Trigger type", { exact: true })
     .last()
-    .selectOption("When a service calls a webhook");
-  await form.getByLabel("Filter").selectOption("count-papers v1");
+    .selectOption("Incoming webhook");
+  await form.getByLabel("Event filter").selectOption("count-papers v1");
   const input = form.getByLabel("Input (JSON)");
   await input.fill("[]");
-  await expect(form).toContainText("This is not a JSON object.");
+  await expect(form).toContainText("Must be a valid JSON object ({…}).");
   await expect(form.getByRole("button", { name: "Save draft" })).toBeDisabled();
   await input.fill('{ "field": "OCR" }');
-  await form.getByLabel("Agents at the start").fill("2");
-  await form.getByLabel("Agents at once, at the most").fill("200");
-  await form.getByLabel("Limit for each Task").fill("1.5");
+  await form.getByLabel("Initial Participants").fill("2");
+  await form.getByLabel("Max concurrent Participants").fill("200");
+  await form.getByLabel("Per-Task budget cap").fill("1.5");
   await form.getByRole("button", { name: "Save draft" }).click();
   await expect(form).toBeHidden();
   const definition = {
@@ -65,44 +65,44 @@ test("a Duty is drafted, checked and only then enabled", async ({
   ]);
   const row = page.getByRole("article");
   await expect(row).toContainText("Draft");
-  await row.getByRole("button", { name: "Enable…" }).click();
-  const enable = dialog(page, "Enable “New papers”");
+  await row.getByRole("button", { name: "Review & enable…" }).click();
+  const enable = dialog(page, 'Enable "New papers"');
   for (const fact of [
     "List what is new.",
     '"field": "OCR"',
-    "When a service calls a webhook",
+    "Incoming webhook",
     "count-papers v1",
     "GitHub",
     "1.50 credits",
-    "None of its own; only the Tenant Budget limits a month.",
+    "No Workspace cap (governed by Tenant Budget)",
   ])
     await expect(enable).toContainText(fact);
   expect(world.shelves[sharedId].duties[0].status).toBe("draft");
-  await enable.getByRole("button", { name: "Enable" }).click();
+  await enable.getByRole("button", { name: "Enable Duty" }).click();
   // The Requester enables what they read, not whatever the draft holds then.
   await expect.poll(() => world.requests).toHaveLength(2);
   expect(world.requests[1]).toEqual({
     route: "POST /api/workspaces/:ws/duties/:duty/enable",
     body: definition,
   });
-  const sender = dialog(page, "Set up the sender");
+  const sender = dialog(page, "Configure webhook sender");
   const address = /^https:\/\/aidash\.example\.test\/hooks\//;
   const field = (place: Locator, name: string) =>
     place.getByRole("textbox", { name });
-  await expect(field(sender, "Webhook address")).toHaveValue(address);
-  await expect(field(sender, "Signing secret")).toHaveValue(/^secret-/);
-  const body = await field(sender, "Body of each request").inputValue();
+  await expect(field(sender, "Webhook endpoint")).toHaveValue(address);
+  await expect(field(sender, "Webhook signing secret")).toHaveValue(/^secret-/);
+  const body = await field(sender, "Request payload format").inputValue();
   expect(JSON.parse(body)).toEqual({
     external_event_key: "event-1",
     payload: {},
   });
   await sender.getByRole("button", { name: "Done" }).click();
-  await expect(row).toContainText("Enabled");
-  await row.getByText("What it does").click();
-  await expect(field(row, "Webhook address")).toHaveValue(address);
+  await expect(row).toContainText("Active");
+  await row.getByText("Configuration").click();
+  await expect(field(row, "Webhook endpoint")).toHaveValue(address);
   // Nobody can look the secret up later.
   await page.reload();
-  await expect(row).toContainText("Enabled");
+  await expect(row).toContainText("Active");
   await expect(page.locator("body")).not.toContainText("secret-");
 });
 
@@ -116,19 +116,17 @@ test("a poll runs one version of a Script on one Connection", async ({
     script({ id: uuid(1101), version: "2", declared_effects: [] }),
   );
   await page.goto(duties);
-  await page.getByRole("button", { name: "New Duty" }).first().click();
-  const form = dialog(page, "New Duty");
+  await page.getByRole("button", { name: "Create Duty" }).first().click();
+  const form = dialog(page, "Create Duty");
   await form.getByLabel("Title").fill("New issues");
   await form.getByLabel("Goal").fill("Sort the new issues.");
   await form
-    .getByLabel("What makes it act", { exact: true })
+    .getByLabel("Trigger type", { exact: true })
     .last()
-    .selectOption("When a Script finds something new");
-  await form
-    .getByLabel("Script that looks for events")
-    .selectOption("count-papers v2");
+    .selectOption("Script polling");
+  await form.getByLabel("Polling Script tool").selectOption("count-papers v2");
   const save = form.getByRole("button", { name: "Save draft" });
-  const reads = form.getByLabel("Connection it reads");
+  const reads = form.getByLabel("Polling Connection");
   await save.click();
   // Without a Connection there is nothing to look at.
   await expect(reads).toBeFocused();
@@ -142,11 +140,9 @@ test("a poll runs one version of a Script on one Connection", async ({
     poll_script_tool_id: uuid(1101),
   });
   const row = page.getByRole("article");
-  await expect(row).toContainText(
-    "When count-papers v2 finds something, checked every 1 hour",
-  );
-  await row.getByText("What it does").click();
-  await expect(row).toContainText(/Connection it reads\s*GitHub/);
+  await expect(row).toContainText("Polled by count-papers v2 every 1 hour");
+  await row.getByText("Configuration").click();
+  await expect(row).toContainText(/Polling Connection\s*GitHub/);
 });
 
 test("a draft that changes while it is read is read again first", async ({
@@ -156,26 +152,26 @@ test("a draft that changes while it is read is read again first", async ({
   const draft = duty({ drafted_by_run_id: firstRun });
   world.shelves[sharedId].duties.push(draft);
   await page.goto(duties);
-  await page.getByRole("button", { name: "Enable…" }).click();
-  const enable = dialog(page, "Enable “Weekly reading list”");
-  const button = enable.getByRole("button", { name: "Enable" });
+  await page.getByRole("button", { name: "Review & enable…" }).click();
+  const enable = dialog(page, 'Enable "Weekly reading list"');
+  const button = enable.getByRole("button", { name: "Enable Duty" });
   await expect(enable).toContainText("List the new papers of the week.");
   // The Agent goes on with its draft, and the page has not noticed yet.
   draft.definition = { ...draft.definition, goal: "Mail everyone the list." };
   await button.click();
   await expect(enable.getByRole("status")).toContainText(
-    "This Duty changed while you were reading.",
+    "This Duty was modified while you were reviewing it.",
   );
   await expect(enable).toContainText("List the new papers of the week.");
   await expect(button).toHaveCount(0);
   await expect(enable.getByRole("alert")).toHaveCount(0);
   expect(draft.status).toBe("draft");
-  await enable.getByRole("button", { name: "Read the new version" }).click();
+  await enable.getByRole("button", { name: "Load latest version" }).click();
   await expect(enable).toContainText("Mail everyone the list.");
   await expect(enable).not.toContainText("List the new papers of the week.");
   await button.click();
   await expect(enable).toBeHidden();
-  await expect(page.getByRole("article")).toContainText("Enabled");
+  await expect(page.getByRole("article")).toContainText("Active");
   expect(world.requests.map(({ body }) => body)).toMatchObject([
     { goal: "List the new papers of the week." },
     { goal: "Mail everyone the list." },
@@ -192,12 +188,14 @@ test("what an Agent drafted waits for its Requester", async ({
   // Aki sees the draft but does not vouch for it in Ren's place.
   await page.goto(duties);
   const row = page.getByRole("article");
-  await expect(row).toContainText("An Agent drafted this.");
+  await expect(row).toContainText("Drafted by an Agent");
   await expect(row).toContainText("Requester: Ren");
   await expect(row.getByRole("button", { name: /Enable|Stop/ })).toHaveCount(0);
   signInAs(world, member);
   await page.reload();
-  await expect(row.getByRole("button", { name: "Enable…" })).toBeVisible();
+  await expect(
+    row.getByRole("button", { name: "Review & enable…" }),
+  ).toBeVisible();
 });
 
 test("an administrator stops a Member's Duty, which its Requester can enable again", async ({
@@ -213,14 +211,16 @@ test("an administrator stops a Member's Duty, which its Requester can enable aga
   );
   await page.goto(duties);
   const row = page.getByRole("article");
-  await expect(row).toContainText("At 0 9 * * 1 (Asia/Tokyo)");
-  await expect(row).toContainText("next in 5 days");
-  await row.getByRole("button", { name: "Stop" }).click();
-  await expect(row).toContainText("A person stopped it.");
+  await expect(row).toContainText("Cron 0 9 * * 1 (Asia/Tokyo)");
+  await expect(row).toContainText("next run in 5 days");
+  await row.getByRole("button", { name: "Pause" }).click();
+  await expect(row).toContainText("Manually paused.");
   await expect(row.getByRole("button", { name: /Enable|Take/ })).toHaveCount(0);
   signInAs(world, member);
   await page.reload();
-  await expect(row.getByRole("button", { name: "Enable…" })).toBeVisible();
+  await expect(
+    row.getByRole("button", { name: "Review & enable…" }),
+  ).toBeVisible();
 });
 
 test("a Duty whose Requester left waits until someone takes it over", async ({
@@ -237,26 +237,30 @@ test("a Duty whose Requester left waits until someone takes it over", async ({
   );
   await page.goto(duties);
   const row = page.getByRole("article");
-  await expect(row).toContainText("No Requester");
-  await expect(row).toContainText("Its Requester left");
-  await expect(row.getByRole("button", { name: "Enable…" })).toHaveCount(0);
-  await row.getByRole("button", { name: "Take over…" }).click();
-  const takeOver = dialog(page, "Take over “Weekly reading list”");
+  await expect(row).toContainText("Unassigned requester");
+  await expect(row).toContainText("The original Requester left");
+  await expect(
+    row.getByRole("button", { name: "Review & enable…" }),
+  ).toHaveCount(0);
+  await row.getByRole("button", { name: "Take ownership…" }).click();
+  const takeOver = dialog(page, 'Take ownership of "Weekly reading list"');
   await expect(takeOver).toContainText(
-    "It stays stopped until you check it and enable it.",
+    "The Duty remains paused until you review and enable it.",
   );
-  await takeOver.getByRole("button", { name: "Take over" }).click();
+  await takeOver.getByRole("button", { name: "Take ownership" }).click();
   await expect(row).toContainText("Requester: You");
-  await expect(row).toContainText("Its new Requester has not enabled it yet.");
+  await expect(row).toContainText(
+    "Paused pending review and activation by the new Requester.",
+  );
   expect(shelf.duties[0]).toMatchObject({
     status: "stopped",
     requester_identity_id: owner,
   });
-  await row.getByRole("button", { name: "Enable…" }).click();
+  await row.getByRole("button", { name: "Review & enable…" }).click();
   await dialog(page, /^Enable/)
-    .getByRole("button", { name: "Enable" })
+    .getByRole("button", { name: "Enable Duty" })
     .click();
-  await expect(row).toContainText("Enabled");
+  await expect(row).toContainText("Active");
 });
 
 test("a consent in advance has every one of its bounds", async ({
@@ -266,31 +270,30 @@ test("a consent in advance has every one of its bounds", async ({
   world.shelves[sharedId].duties.push(duty({ status: "enabled" }));
   await page.goto(duties);
   const row = page.getByRole("article");
-  await row.getByText("Consents in advance (0)").click();
-  await row.getByRole("button", { name: "Consent in advance…" }).click();
-  const form = dialog(page, "Consent in advance");
-  await expect(form.getByLabel("Host")).toBeDisabled();
+  await row.getByText("Advance consents (0)").click();
+  await row.getByRole("button", { name: "Add advance consent…" }).click();
+  const form = dialog(page, "Grant advance consent");
+  await expect(form.getByLabel("Destination host")).toBeDisabled();
   await form.getByLabel("Connection").selectOption("GitHub");
   // Only what the Connection allows is on offer; there is no "any".
-  await expect(form.getByLabel("Host").getByRole("option")).toHaveText([
-    "Choose…",
-    "api.github.com",
-  ]);
+  await expect(
+    form.getByLabel("Destination host").getByRole("option"),
+  ).toHaveText(["Select…", "api.github.com"]);
   await expect(form.getByLabel("Operation").getByRole("option")).toHaveText([
-    "Choose…",
+    "Select…",
     "issues.create",
     "issues.comment",
   ]);
-  await form.getByLabel("Host").selectOption("api.github.com");
+  await form.getByLabel("Destination host").selectOption("api.github.com");
   await form.getByLabel("Operation").selectOption("issues.comment");
-  await form.getByLabel("Target").fill("example/*");
-  const allow = form.getByRole("button", { name: "Allow until then" });
+  await form.getByLabel("Exact target").fill("example/*");
+  const allow = form.getByRole("button", { name: "Grant advance consent" });
   await allow.click();
   await expect(form.getByRole("alert")).toContainText(
-    "Name one exact target, without *.",
+    "Specify a single exact target without wildcards (*).",
   );
   expect(world.requests).toEqual([]);
-  await form.getByLabel("Target").fill("example/papers#1");
+  await form.getByLabel("Exact target").fill("example/papers#1");
   await allow.click();
   await expect(form).toBeHidden();
   expect(world.requests).toEqual([
@@ -322,10 +325,10 @@ test("only an administrator consents in advance, and an ended consent says so", 
   signInAs(world, member);
   await page.goto(duties);
   const row = page.getByRole("article");
-  await row.getByText("Consents in advance (1)").click();
-  await expect(row).toContainText("Ended");
+  await row.getByText("Advance consents (1)").click();
+  await expect(row).toContainText("Expired");
   await expect(
-    row.getByRole("button", { name: "Consent in advance…" }),
+    row.getByRole("button", { name: "Add advance consent…" }),
   ).toHaveCount(0);
 });
 
@@ -361,10 +364,10 @@ test("a Duty shows every part of what its Requester answers for", async ({
   await page.goto(duties);
   const [watch, quiet] = [0, 1].map((at) => page.getByRole("article").nth(at));
   await expect(watch).toContainText(
-    "When count-papers v1 finds something, checked at 0 9 * * * (Asia/Tokyo) and at least 2 hours apart",
+    "Polled by count-papers v1 on 0 9 * * * (Asia/Tokyo), minimum 2 hours interval",
   );
-  await quiet.getByText("What it does").click();
-  await expect(quiet).toContainText(/Filter\s*count-papers v1/);
+  await quiet.getByText("Configuration").click();
+  await expect(quiet).toContainText(/Event filter\s*count-papers v1/);
   // A reason without words of its own still shows.
   await expect(quiet).toContainText("The Script was removed.");
 });
@@ -403,12 +406,12 @@ test("the history shows what each event led to", async ({ page, world }) => {
   );
   await page.goto(duties);
   const row = page.getByRole("article");
-  await row.getByText("Recent events (3)").click();
-  await expect(row).toContainText("issue-8Filtered out");
+  await row.getByText("Event log (3)").click();
+  await expect(row).toContainText("issue-8Ignored by filter");
   await expect(row).toContainText(
     "issue-9FailedThe Workspace Budget is used up.",
   );
   await expect(
-    row.getByRole("link", { name: "Started a Task: Open the Task" }),
+    row.getByRole("link", { name: "Task launched: View Task" }),
   ).toHaveAttribute("href", `/w/${sharedId}/tasks/${taskId}`);
 });

@@ -12,23 +12,24 @@ import { usePlanOffer } from "./use-plan-offer";
 
 const text = localized(
   {
-    title: "Add a Model",
-    label: "Name",
+    title: "Add Model",
+    label: "Display name",
     slug: "Model ID",
-    slugHint: "As the provider writes it, such as openai/gpt-6.3.",
-    source: "Paid through",
-    choose: "Choose…",
-    plan: "Your ChatGPT Plan",
+    slugHint:
+      "Exact model identifier used by the provider (e.g. openai/gpt-6.3).",
+    source: "Billing Connection",
+    choose: "Select…",
+    plan: "Personal ChatGPT Plan",
     add: "Add Model",
   },
   {
     title: "モデルを追加",
-    label: "名前",
+    label: "表示名",
     slug: "モデル ID",
-    slugHint: "提供元の表記どおりに書きます。例: openai/gpt-6.3",
-    source: "支払いに使う接続",
-    choose: "選択してください",
-    plan: "あなたの ChatGPT Plan",
+    slugHint: "プロバイダが指定するモデル ID（例: openai/gpt-6.3）。",
+    source: "課金元の接続",
+    choose: "選択してください…",
+    plan: "個人の ChatGPT Plan",
     add: "モデルを追加",
   },
 );

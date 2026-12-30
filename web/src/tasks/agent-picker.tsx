@@ -9,12 +9,12 @@ import { useWorkforce } from "./use-workforce";
 
 const text = localized(
   {
-    agents: "Agents that take part",
-    hint: "Pick none, and the Agents of the last Task here take part again. Pick some, and only they can join, now or later.",
+    agents: "Participating Agents",
+    hint: "Leave unselected to reuse the Agents from your previous Task. Selecting specific Agents restricts participation to only those chosen.",
   },
   {
-    agents: "参加するエージェント",
-    hint: "選ばなければ、ここで前回のタスクに参加したエージェントがまた参加します。選ぶと、最初もあとからも、選んだエージェントだけが参加します。",
+    agents: "参加エージェント",
+    hint: "未選択の場合は前回タスクと同じエージェントが参加します。個別に選択すると、選択したエージェントのみ参加できます。",
   },
 );
 

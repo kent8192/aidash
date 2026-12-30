@@ -8,14 +8,14 @@ import { localized, useCopy } from "../ui";
 
 const text = localized(
   {
-    title: "First, choose what thinks",
-    body: "The Configurator needs an engine to run on. What you set up here also serves the Agents of this Tenant.",
-    works: "The Configurator has an engine. Write what you need below.",
+    title: "Configure an execution engine first",
+    body: "The Configurator needs a Model or External Agent to run. The engine you configure here becomes available to all Agents in this Tenant.",
+    works: "Engine ready. Type your configuration request below.",
   },
   {
-    title: "まず、動かすエンジンを選びます",
-    body: "Configurator を動かすにはエンジンが必要です。ここで設定したものは、このテナントのエージェントも使えます。",
-    works: "Configurator を動かせるようになりました。下に書いてください。",
+    title: "最初に実行エンジンを設定してください",
+    body: "Configurator の実行にはモデルまたは外部エージェントが必要です。ここで設定したエンジンはテナント内のエージェントでも利用できます。",
+    works: "エンジンの準備が完了しました。下の入力欄から設定を指示できます。",
   },
 );
 

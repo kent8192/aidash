@@ -24,10 +24,10 @@ fn entry(profile: &Profile) -> Result<keyring::Entry, String> {
 fn store_error(error: keyring::Error) -> String {
 	match error {
 		keyring::Error::NoStorageAccess(_) => {
-			"Unlock your OS credential store and retry. Saved credentials have been preserved."
+			"Unlock your OS keychain and retry. Existing credentials were kept intact."
 		}
 		_ => {
-			"The OS credential store is unavailable. Unlock it and retry; no plaintext fallback is used."
+			"OS keychain is unavailable. Unlock it and retry (Aidash never falls back to plaintext storage)."
 		}
 	}
 	.into()
@@ -43,28 +43,29 @@ pub async fn read(profile: Profile) -> Result<Option<Credential>, String> {
 	tokio::task::spawn_blocking(move || match entry(&profile)?.get_password() {
 		Ok(value) => {
 			let value = Zeroizing::new(value);
-			serde_json::from_str(&value)
-				.map(Some)
-				.map_err(|_| "Cannot decode the saved credential; it has been preserved".into())
+			serde_json::from_str(&value).map(Some).map_err(|_| {
+				"Couldn't decode stored credential; existing entry was preserved.".into()
+			})
 		}
 		Err(keyring::Error::NoEntry) => Ok(None),
 		Err(error) => Err(store_error(error)),
 	})
 	.await
-	.map_err(|_| "Credential worker failed")?
+	.map_err(|_| "Background credential helper encountered an error.")?
 }
 pub async fn write(profile: Profile, credential: Credential) -> Result<(), String> {
 	if !profile.protects_refresh_credentials() {
-		return Err("Persistent desktop sign-in requires an HTTPS connection".into());
+		return Err("Saving desktop sign-in across restarts requires HTTPS.".into());
 	}
 	tokio::task::spawn_blocking(move || {
 		let value = Zeroizing::new(
-			serde_json::to_string(&credential).map_err(|_| "Cannot encode credential")?,
+			serde_json::to_string(&credential)
+				.map_err(|_| "Failed to serialize credential for storage.")?,
 		);
 		entry(&profile)?.set_password(&value).map_err(store_error)
 	})
 	.await
-	.map_err(|_| "Credential worker failed")?
+	.map_err(|_| "Background credential helper encountered an error.")?
 }
 
 pub async fn delete(profile: Profile) -> Result<(), String> {
@@ -73,7 +74,7 @@ pub async fn delete(profile: Profile) -> Result<(), String> {
 		Err(error) => Err(store_error(error)),
 	})
 	.await
-	.map_err(|_| "Credential worker failed")?
+	.map_err(|_| "Background credential helper encountered an error.")?
 }
 
 pub async fn purge_plaintext(profiles: &[Profile]) -> Result<(), String> {
@@ -110,7 +111,7 @@ mod tests {
 		.unwrap_err();
 		assert_eq!(
 			error,
-			"Persistent desktop sign-in requires an HTTPS connection"
+			"Saving desktop sign-in across restarts requires HTTPS."
 		);
 	}
 }

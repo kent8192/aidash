@@ -20,7 +20,7 @@ const home = `${work}/tasks`;
 /** The open screen's own heading; the card shown before it has one too. */
 const heading = (page: Page) => page.locator("#main h1");
 const rail = (page: Page) =>
-  page.getByRole("navigation", { name: "Main navigation" });
+  page.getByRole("navigation", { name: "Primary navigation" });
 
 test.describe("every address", () => {
   test.use({ start: "furnished" });
@@ -137,7 +137,7 @@ test("seven screens in two groups, each with a key, never while someone types", 
   await page.keyboard.press("1");
   await expect(search).toHaveValue("11");
   await expect(heading(page)).toHaveText("Library");
-  await page.getByRole("button", { name: "New note" }).first().click();
+  await page.getByRole("button", { name: "Create note" }).first().click();
   await page.getByRole("dialog").getByRole("button", { name: "Close" }).focus();
   await page.keyboard.press("1");
   await expect(page.getByRole("dialog")).toBeVisible();
@@ -170,11 +170,11 @@ test.describe("one person with one Workspace", () => {
     await expect(page).toHaveURL(`/w/${personalId}/tasks`);
     await expect(page).toHaveTitle("Tasks · Aidash");
     await expect(rail(page).getByRole("paragraph")).toHaveText([
-      "Work",
-      "Setup",
+      "Workspace",
+      "Admin",
     ]);
     await expect(
-      page.getByRole("button", { name: /^Switch Workspace/ }),
+      page.getByRole("button", { name: /^Change Workspace/ }),
     ).toHaveCount(0);
     for (const screen of ["Registry", "Spending", "Settings"]) {
       await rail(page).getByRole("link", { name: screen }).click();
@@ -187,9 +187,9 @@ test.describe("one person with one Workspace", () => {
       ).toHaveCount(0);
     }
     // The way to other people is one entry of the account menu.
-    await page.getByRole("button", { name: "Account settings" }).click();
+    await page.getByRole("button", { name: "Account" }).click();
     await expect(
-      page.getByRole("button", { name: "Use with other people" }),
+      page.getByRole("button", { name: "Collaborate with a team" }),
     ).toBeVisible();
   });
 });
@@ -215,15 +215,15 @@ test("⌘K finds Tasks, screens and Registry items everywhere", async ({
   await page.keyboard.press("ControlOrMeta+k");
   const finder = page.getByRole("dialog");
   const search = finder.getByRole("searchbox", {
-    name: "Find a Task, screen or Agent",
+    name: "Search Tasks, views, or Agents",
   });
   const part = (name: string) => finder.getByRole("group", { name });
   await expect(search).toBeFocused();
   // Before anything is typed: what is open here, and every screen.
-  await expect(part("Open Tasks").getByRole("link")).toHaveText([
+  await expect(part("Active Tasks").getByRole("link")).toHaveText([
     "Compare three papers",
   ]);
-  await expect(part("Screens").getByRole("link")).toHaveCount(9);
+  await expect(part("Views").getByRole("link")).toHaveCount(9);
   await page.keyboard.press("ArrowDown");
   await expect(
     finder.getByRole("link", { name: "Compare three papers" }),
@@ -236,7 +236,7 @@ test("⌘K finds Tasks, screens and Registry items everywhere", async ({
 
   // A Task of another Workspace says where it is.
   await search.fill("holiday");
-  await expect(part("Open Tasks").getByRole("link")).toHaveText([
+  await expect(part("Active Tasks").getByRole("link")).toHaveText([
     "Plan my holidayAki",
   ]);
   // An item of the Registry opens where it stands.
@@ -254,8 +254,8 @@ test("⌘K finds Tasks, screens and Registry items everywhere", async ({
 
   await page.keyboard.press("ControlOrMeta+k");
   await search.fill("figures");
-  await expect(part("Open Tasks")).toHaveCount(0);
-  await expect(part("Finished Tasks").getByRole("link")).toHaveCount(1);
+  await expect(part("Active Tasks")).toHaveCount(0);
+  await expect(part("Completed Tasks").getByRole("link")).toHaveCount(1);
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(new RegExp(`/tasks/${finished}`));
   await expect(page).toHaveTitle("Check the figures · Research · Aidash");
@@ -263,7 +263,7 @@ test("⌘K finds Tasks, screens and Registry items everywhere", async ({
   await page.keyboard.press("ControlOrMeta+k");
   await search.fill("no such thing");
   await expect(finder.getByRole("status")).toHaveText(
-    "Nothing matches. Try fewer words.",
+    "No matching results. Try broadening your search.",
   );
 });
 
@@ -274,13 +274,13 @@ test("the keyboard skips to the content and returns from a dialog", async ({
   await expect(heading(page)).toBeVisible();
   await page.keyboard.press("Tab");
   await expect(
-    page.getByRole("link", { name: "Skip to content" }),
+    page.getByRole("link", { name: "Skip to main content" }),
   ).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(page.locator("#main")).toBeFocused();
 
   await page.goto(`${work}/library?kind=memory`);
-  const add = page.getByRole("button", { name: "New note" }).first();
+  const add = page.getByRole("button", { name: "Create note" }).first();
   await add.focus();
   await page.keyboard.press("Enter");
   const dialog = page.getByRole("dialog");
@@ -298,7 +298,7 @@ test("the keyboard skips to the content and returns from a dialog", async ({
 test("theme and language hold after a reload", async ({ page }) => {
   await page.goto(home);
   const root = page.locator("html");
-  await page.getByRole("button", { name: "Account settings" }).click();
+  await page.getByRole("button", { name: "Account" }).click();
   const theme = (name: string) => page.getByRole("radio", { name });
   await theme("Light").check();
   await expect(root).toHaveAttribute("data-theme", "light");
@@ -320,8 +320,8 @@ test("a phone reaches every screen and place from its menu", async ({
   busyTask(world);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(home);
-  await page.getByRole("button", { name: "Menu" }).click();
-  const menu = page.getByRole("dialog", { name: "Menu" });
+  await page.getByRole("button", { name: "Open menu" }).click();
+  const menu = page.getByRole("dialog", { name: "Open menu" });
   await expect(menu.getByRole("navigation").getByRole("link")).toHaveText([
     "Inbox",
     "Tasks",
@@ -333,12 +333,12 @@ test("a phone reaches every screen and place from its menu", async ({
   ]);
   await expect(menu.getByRole("link", { name: "New Task" })).toBeVisible();
   await expect(
-    menu.getByRole("button", { name: "Log out on this device" }),
+    menu.getByRole("button", { name: "Sign out of this device" }),
   ).toBeVisible();
   await menu.getByRole("link", { name: "Spending" }).click();
   await expect(menu).toBeHidden();
   await expect(heading(page)).toHaveText("Spending");
-  await page.getByRole("button", { name: "Menu" }).click();
+  await page.getByRole("button", { name: "Open menu" }).click();
   await menu
     .getByRole("group", { name: "Aki" })
     .getByRole("link", { name: "Aki" })
@@ -393,13 +393,13 @@ test("a person at work keeps the session, an open page alone does not", async ({
 });
 
 for (const [button, route] of [
-  ["Log out on this device", "POST /auth/logout"],
-  ["Log out on all devices", "POST /auth/logout-all"],
+  ["Sign out of this device", "POST /auth/logout"],
+  ["Sign out of all devices", "POST /auth/logout-all"],
 ])
   test(`"${button}" leaves nothing on the screen`, async ({ page, world }) => {
     busyTask(world);
     await page.goto(home);
-    await page.getByRole("button", { name: "Account settings" }).click();
+    await page.getByRole("button", { name: "Account" }).click();
     await page.getByRole("button", { name: button }).click();
     await expect(
       page.getByRole("heading", { name: "Sign in to Aidash" }),
@@ -425,6 +425,6 @@ test("an address that leads nowhere says so and offers a way on", async ({
     await expect(page.locator("main h1")).toHaveText("Page not found");
     await expect(rail(page)).toHaveCount(frame);
   }
-  await page.getByRole("link", { name: "Go to Tasks" }).click();
+  await page.getByRole("link", { name: "Back to Tasks" }).click();
   await expect(heading(page)).toHaveText("Tasks");
 });

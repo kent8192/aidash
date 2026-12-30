@@ -5,12 +5,12 @@ import { Textarea } from "./ui/textarea";
 
 const text = localized(
   {
-    notJson: "This is not JSON.",
-    notObject: "This is not a JSON object.",
+    notJson: "Enter valid JSON syntax.",
+    notObject: "Must be a valid JSON object ({…}).",
   },
   {
-    notJson: "JSON として読み取れません。",
-    notObject: "JSON のオブジェクトとして読み取れません。",
+    notJson: "有効な JSON 形式で入力してください。",
+    notObject: "JSON オブジェクト（{…}）形式で入力してください。",
   },
 );
 

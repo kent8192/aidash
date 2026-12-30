@@ -27,48 +27,51 @@ import { ScopeField } from "./scope-field";
 
 const text = localized(
   {
-    title: "Add a Connection",
+    title: "Add Connection",
     edit: (name: string) => `Edit ${name}`,
-    help: "You decide once where this Connection may go, what it may do and which Workspaces use it. Their Tasks work within these limits.",
+    help: "Configure allowed destinations, permitted operations, and Workspace scope. Tasks in those Workspaces operate strictly within these boundaries.",
     editHelp:
-      "A change applies from the next call on. The credential stays as it is.",
-    name: "Name",
-    nameHint: "No spaces, / ? or #. Scripts call it by this name.",
-    provider: "Service",
+      "Updates take effect on the next outbound call. The stored credential remains unchanged.",
+    name: "Connection name",
+    nameHint:
+      "No spaces, /, ?, or #. Scripts reference this Connection by name.",
+    provider: "Provider",
     providerHint:
-      "Such as anthropic, openai, google, openrouter, github or slack.",
-    operations: "Operations it may do",
-    operationsHint: "One per line, as the service names them.",
+      "e.g. anthropic, openai, google, openrouter, github, or slack.",
+    operations: "Permitted operations",
+    operationsHint: "One operation identifier per line.",
     credential: "Credential",
     credentialHint:
-      "An API key or a token. Aidash stores it and never shows it again. Leave it empty when you sign in at the service.",
-    add: "Add Connection",
-    save: "Save Connection",
-    authorize: "Sign in at the service",
+      "API key or access token (write-only; never shown again after saving). Leave blank for OAuth connections.",
+    add: "Create Connection",
+    save: "Save changes",
+    authorize: "Authorize with provider",
     authorizeBody:
-      "The Connection is stored but cannot be used yet. Sign in at the service to finish it.",
+      "Connection created, but OAuth authorization is still required before it can be used.",
     done: "Done",
   },
   {
     title: "接続を追加",
     edit: (name) => `${name} を編集`,
-    help: "通信できる宛先、行える操作、使えるワークスペースをここで決めます。それらのワークスペースのタスクは、この範囲の中で接続を使えます。",
-    editHelp: "変更は次の呼び出しから適用されます。認証情報は変わりません。",
-    name: "名前",
-    nameHint: "空白と / ? # は使えません。スクリプトもこの名前で呼び出します。",
-    provider: "サービス",
+    help: "許可する宛先ホスト・操作・利用範囲のワークスペースを設定します。対象ワークスペースのタスクはこの範囲内で通信します。",
+    editHelp:
+      "変更は次の呼び出しから反映されます。登録済みの認証情報は維持されます。",
+    name: "接続名",
+    nameHint:
+      "空白や / ? # は使用できません。スクリプトからの呼び出し名になります。",
+    provider: "プロバイダ",
     providerHint: "anthropic、openai、google、openrouter、github、slack など",
     operations: "許可する操作",
-    operationsHint: "サービス側の操作名を 1 行に 1 つ書きます。",
+    operationsHint: "サービス側の操作名を 1 行に 1 つ入力してください。",
     credential: "認証情報",
     credentialHint:
-      "API キーかトークンです。保存したあとは画面に表示されません。サービス側でサインインする場合は空のままにします。",
-    add: "接続を追加",
-    save: "接続を保存",
-    authorize: "サービスでサインイン",
+      "API キーまたはトークン（保存後は再表示されません）。OAuth で連携する場合は空欄のままにしてください。",
+    add: "接続を作成",
+    save: "変更を保存",
+    authorize: "プロバイダで認証",
     authorizeBody:
-      "接続を保存しましたが、まだ使えません。サービスでサインインすると完了します。",
-    done: "閉じる",
+      "接続は作成されましたが、利用を開始するには外部サービスでの認証完了が必要です。",
+    done: "完了",
   },
 );
 

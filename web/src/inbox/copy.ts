@@ -10,38 +10,38 @@ export const inboxCopy = localized<{
   arrived: (count: number) => string;
 }>(
   {
-    about: "What only you can answer, from every Workspace you are in.",
+    about: "Action items requiring your input across all Workspaces.",
     kinds: {
-      consent: "Consent to a call",
-      judge_question: "Question from the Goal judge",
-      limit_reached: "Limit reached",
-      budget_exhausted: "Budget used up",
-      duty_attention: "Duty needs you",
-      connection_reconnect: "Sign in again",
+      consent: "External call approval",
+      judge_question: "Goal Judge question",
+      limit_reached: "Task limit reached",
+      budget_exhausted: "Budget depleted",
+      duty_attention: "Duty requires review",
+      connection_reconnect: "Reconnection required",
     },
-    empty: "Nothing waits for you",
+    empty: "You're all caught up",
     emptyBody:
-      "When a Task needs your consent or an answer, it appears here and in the Task itself.",
+      "Approvals, questions, and alerts from your Tasks will show up here as well as inside each Task.",
     rest: (shown, total) =>
-      `The oldest ${shown} of ${total} are shown. The others follow once these are answered.`,
-    arrived: (count) => `${count} new things wait for you`,
+      `Displaying the ${shown} oldest items out of ${total}. Resolve them to surface the rest.`,
+    arrived: (count) => `${count} new items need attention`,
   },
   {
     about:
-      "あなたにしか答えられないものを、参加しているすべてのワークスペースから集めています。",
+      "参加中の全ワークスペースから、あなたの判断が必要な項目を一覧表示します。",
     kinds: {
-      consent: "外部への操作の同意",
-      judge_question: "ゴール判定からの質問",
-      limit_reached: "上限に到達",
-      budget_exhausted: "予算を使い切り",
-      duty_attention: "職務の確認",
-      connection_reconnect: "再接続が必要",
+      consent: "外部操作の承認",
+      judge_question: "ゴール判定からの確認",
+      limit_reached: "実行上限に到達",
+      budget_exhausted: "予算の上限に到達",
+      duty_attention: "デューティの要確認",
+      connection_reconnect: "再サインインが必要",
     },
-    empty: "対応が必要なものはありません",
+    empty: "未対応の項目はありません",
     emptyBody:
-      "タスクに同意や回答が必要になると、ここと、そのタスクの画面に表示されます。",
+      "タスクで承認や回答が必要になると、ここおよび該当タスク画面に通知されます。",
     rest: (shown, total) =>
-      `${total} 件のうち、古いものから ${shown} 件を表示しています。答えると、残りも表示されます。`,
-    arrived: (count) => `新しく対応が必要なもの ${count} 件`,
+      `全 ${total} 件のうち古い順に ${shown} 件を表示しています。対応すると残りが順に表示されます。`,
+    arrived: (count) => `新しい要確認項目が ${count} 件あります`,
   },
 );

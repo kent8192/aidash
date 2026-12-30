@@ -19,14 +19,15 @@ import { catchUp, expect, test } from "../workspace-fixture.ts";
 
 const address = `/w/${sharedId}/tasks/${taskId}?view=activity`;
 const graph = (page: Page) =>
-  page.getByRole("group", { name: "Graph of this Task" });
+  page.getByRole("group", { name: "Task activity graph" });
 const node = (page: Page, name: string | RegExp) =>
   graph(page).getByRole("button", { name });
-const playback = (page: Page) => page.getByRole("group", { name: "Playback" });
+const playback = (page: Page) =>
+  page.getByRole("group", { name: "Timeline controls" });
 const control = (page: Page, name: string) =>
   playback(page).getByRole("button", { name, exact: true });
 const seek = (page: Page) =>
-  page.getByRole("slider", { name: "Time in this Task" });
+  page.getByRole("slider", { name: "Timeline position" });
 const position = async (page: Page) => Number(await seek(page).inputValue());
 const details = (page: Page) => page.getByRole("complementary");
 const showRuns = (page: Page) =>
@@ -46,28 +47,28 @@ test.describe("the graph of an open Task", () => {
     page,
   }) => {
     for (const name of [
-      "Compare three papers, Judging",
+      "Compare three papers, Evaluating",
       "You",
-      "Reader 1, Model working",
-      "Critic, Agent working",
-      /^Goal judge/,
-      /^paper paper-1\.pdf, Held/,
+      "Reader 1, Model generating",
+      "Critic, Agent active",
+      /^Goal Judge/,
+      /^paper paper-1\.pdf, Active/,
       /^comparison\.md, v2/,
-      "Candidate 1, Defects reported",
-      "Candidate 3, Being judged",
+      "Candidate #1, Defects found",
+      "Candidate #3, Under review",
     ])
       await expect(node(page, name)).toBeVisible();
-    const lanes = page.getByRole("group", { name: "What went on when" });
+    const lanes = page.getByRole("group", { name: "Execution timeline" });
     for (const lane of [
       "Reader 1",
       "Critic",
-      "Goal judge",
+      "Goal Judge",
       "paper paper-2.pdf",
     ])
       await expect(
         lanes.getByRole("button", { name: lane, exact: true }),
       ).toBeVisible();
-    await expect(lanes).toContainText("4 of up to 8");
+    await expect(lanes).toContainText("4 / 8 max");
     await expect(lanes).toContainText("293.2K");
   });
 
@@ -91,38 +92,38 @@ test.describe("the graph of an open Task", () => {
     page,
   }) => {
     await seek(page).fill("60");
-    await expect(control(page, "Back to live")).toBeVisible();
+    await expect(control(page, "Return to live")).toBeVisible();
     await expect(node(page, /^Reader 1/)).toBeVisible();
     // The submissions came later, so they are not there yet.
     await expect(node(page, /^Candidate/)).toHaveCount(0);
-    await page.getByRole("button", { name: "Show what comes later" }).click();
-    await expect(node(page, "Candidate 1, Comes later")).toBeVisible();
-    await control(page, "Back to live").click();
+    await page.getByRole("button", { name: "Preview upcoming nodes" }).click();
+    await expect(node(page, "Candidate #1, Upcoming")).toBeVisible();
+    await control(page, "Return to live").click();
     await expect(control(page, "Live")).toHaveAttribute("aria-pressed", "true");
-    await expect(node(page, "Candidate 3, Being judged")).toBeVisible();
+    await expect(node(page, "Candidate #3, Under review")).toBeVisible();
     await expect(
-      page.getByRole("button", { name: "Show what comes later" }),
+      page.getByRole("button", { name: "Preview upcoming nodes" }),
     ).toHaveCount(0);
   });
 
   test("jumps to landmarks, and steps with buttons and keys", async ({
     page,
   }) => {
-    await playback(page).getByRole("button", { name: "Verdict 1" }).click();
-    await expect(details(page)).toContainText("Judgment 1: 1 defect");
-    await expect(control(page, "Back to live")).toBeVisible();
+    await playback(page).getByRole("button", { name: "Judgment #1" }).click();
+    await expect(details(page)).toContainText("Judgment #1: 1 defect");
+    await expect(control(page, "Return to live")).toBeVisible();
     // The line under the picture names the event that is shown.
     const current = page.locator('#main p[aria-live="polite"]');
-    await expect(current).toContainText("Judgment 1: 1 defect");
+    await expect(current).toContainText("Judgment #1: 1 defect");
     await page.keyboard.press("ArrowLeft");
-    await expect(current).not.toContainText("Judgment 1: 1 defect");
+    await expect(current).not.toContainText("Judgment #1: 1 defect");
     await page.keyboard.press("ArrowRight");
-    await expect(current).toContainText("Judgment 1: 1 defect");
+    await expect(current).toContainText("Judgment #1: 1 defect");
     await control(page, "Next event").click();
-    await expect(current).not.toContainText("Judgment 1: 1 defect");
+    await expect(current).not.toContainText("Judgment #1: 1 defect");
     await page.keyboard.press("Escape");
     await expect(
-      details(page).getByRole("region", { name: "Outcomes" }),
+      details(page).getByRole("region", { name: "Deliverables & Artifacts" }),
     ).toBeVisible();
   });
 
@@ -136,8 +137,8 @@ test.describe("the graph of an open Task", () => {
 
   test("hides a kind of thing on request", async ({ page }) => {
     const pill = page
-      .getByRole("group", { name: "Show in the graph" })
-      .getByRole("button", { name: /^Exclusive work/ });
+      .getByRole("group", { name: "Visible graph layers" })
+      .getByRole("button", { name: /^Work Claims/ });
     await pill.click();
     await expect(pill).toHaveAttribute("aria-pressed", "false");
     await expect(node(page, /^paper paper-1/)).toHaveCount(0);
@@ -151,16 +152,14 @@ test.describe("the graph of an open Task", () => {
     await node(page, /^Critic/).press("Enter");
     await expect(details(page)).toContainText("Claude Code");
     await expect(details(page)).toContainText("Read papers/paper-3.pdf");
-    await page
-      .getByRole("button", { name: "Back to Goal and outcomes" })
-      .click();
-    await node(page, "Candidate 1, Defects reported").press("Enter");
+    await page.getByRole("button", { name: "Back to Goal & summary" }).click();
+    await node(page, "Candidate #1, Defects found").press("Enter");
     await expect(details(page)).toContainText(
       "Search comparison.md for paper 1: it is not there.",
     );
     await expect(details(page)).toContainText("Add paper 1 to the comparison.");
     await node(page, /^paper paper-2/).press("Enter");
-    await expect(details(page)).toContainText("Next in line");
+    await expect(details(page)).toContainText("Next waiting");
     await node(page, /^comparison\.md/).press("Enter");
     await details(page)
       .getByRole("button", { name: "comparison.md v1" })
@@ -175,7 +174,7 @@ test.describe("the graph of an open Task", () => {
     const before = await box();
     await page.getByRole("button", { name: "Zoom in" }).click();
     await expect.poll(box).toBeGreaterThan(before * 1.2);
-    await page.getByRole("button", { name: "Show everything" }).click();
+    await page.getByRole("button", { name: "Fit to view" }).click();
     await expect.poll(box).toBeLessThan(before * 1.1);
   });
 });
@@ -184,16 +183,16 @@ test.describe("the graph of a Task that ended", () => {
   test.beforeEach(async ({ page, world }) => {
     endTask(busyTask(world));
     await page.goto(address);
-    await expect(node(page, "Compare three papers, Goal met")).toBeVisible();
+    await expect(node(page, "Compare three papers, Completed")).toBeVisible();
   });
 
   test("replays from the start at the chosen speed", async ({ page }) => {
-    await expect(playback(page)).toContainText("Ended");
+    await expect(playback(page)).toContainText("Task finished");
     await expect(
       playback(page).getByRole("button", { name: /live/i }),
     ).toHaveCount(0);
     await expect(
-      page.getByRole("group", { name: "Speed" }).getByRole("button"),
+      page.getByRole("group", { name: "Playback speed" }).getByRole("button"),
     ).toHaveText(["1x", "5x", "15x", "60x"]);
     const end = await position(page);
     await page.keyboard.press("Space");
@@ -233,10 +232,10 @@ test("hundreds of Runs stand together by Agent", async ({ page, world }) => {
   crowdedTask(world);
   await page.goto(address);
   await expect(node(page, /^Scout/)).toHaveCount(1);
-  await expect(node(page, /^Scout/)).toHaveAccessibleName(/ of \d+ working/);
+  await expect(node(page, /^Scout/)).toHaveAccessibleName(/\/\d+ active/);
   expect(await graph(page).getByRole("button").count()).toBeLessThan(40);
   await node(page, /^Scout/).press("Enter");
-  await expect(details(page)).toContainText("In this group");
+  await expect(details(page)).toContainText("Grouped items");
 });
 
 test.describe("on a phone", () => {
@@ -265,14 +264,18 @@ test("the list says what each Run does, and what it lost", async ({
       .filter({ has: page.getByRole("heading", { name, exact: true }) });
   await page.getByRole("button", { name: "Critic", exact: true }).click();
   await expect(card("Critic")).toContainText(
-    "Everything it published is intact.",
+    "All published Artifacts are intact.",
   );
   // What only an operator needs stays folded.
-  await expect(card("Critic").getByText("Restored with a gap")).toBeHidden();
-  await card("Critic").getByText("Technical details").click();
-  await expect(card("Critic").getByText("Restored with a gap")).toBeVisible();
+  await expect(
+    card("Critic").getByText("Restored with checkpoint gap"),
+  ).toBeHidden();
+  await card("Critic").getByText("Diagnostics").click();
+  await expect(
+    card("Critic").getByText("Restored with checkpoint gap"),
+  ).toBeVisible();
   await expect(card("Reader 1")).toBeVisible();
-  await expect(card("Goal judge")).toBeVisible();
+  await expect(card("Goal Judge")).toBeVisible();
 });
 
 test("a stalled Run carries a warning, and ended ones are listed apart", async ({
@@ -291,13 +294,11 @@ test("a stalled Run carries a warning, and ended ones are listed apart", async (
   await page.goto(address);
   await showRuns(page);
   // The warning shows before anyone opens the row.
-  await expect(
-    page.getByText("No new progress", { exact: true }),
-  ).toBeVisible();
+  await expect(page.getByText("Stalled", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Reader 1", exact: true }).click();
-  await expect(page.getByText(/No new progress; warned/)).toBeVisible();
+  await expect(page.getByText(/No recent progress \(flagged/)).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: "No longer working" }),
+    page.getByRole("heading", { name: "Completed & retired Runs" }),
   ).toBeVisible();
 });
 
@@ -306,10 +307,10 @@ test("what waits for a person is one click away", async ({ page, world }) => {
   await page.goto(address);
   await page
     .locator("#main")
-    .getByRole("button", { name: /^1 thing/ })
+    .getByRole("button", { name: /^1 item/ })
     .click();
   await expect(
-    page.getByRole("region", { name: "Allow or deny a call" }),
+    page.getByRole("region", { name: "Approve or reject call" }),
   ).toBeVisible();
 });
 

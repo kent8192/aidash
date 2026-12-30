@@ -19,7 +19,9 @@ const spending = `/t/${sharedTenant}/spending`;
 const fact = (page: Page, label: string) =>
   page
     .locator("section", {
-      has: page.getByRole("heading", { name: /^(Plan|プラン)$/ }),
+      has: page.getByRole("heading", {
+        name: /^(Subscription plan|ご契約プラン)$/,
+      }),
     })
     .getByRole("term")
     .filter({ hasText: label })
@@ -29,22 +31,22 @@ test("Spending tells the plan of the Tenant and where it is paid", async ({
   page,
 }) => {
   await page.goto(spending);
-  await expect(fact(page, "Plan")).toHaveText("Team");
-  await expect(fact(page, "State")).toHaveText("Active");
-  await expect(fact(page, "Slots")).toHaveText("5");
-  const link = page.getByRole("link", { name: "Manage plan and payment" });
+  await expect(fact(page, "Current plan")).toHaveText("Team");
+  await expect(fact(page, "Status")).toHaveText("Active");
+  await expect(fact(page, "Concurrent Slots")).toHaveText("5");
+  const link = page.getByRole("link", { name: "Manage billing & plan" });
   await expect(link).toHaveAttribute("href", portal);
   await expect(link).toHaveAttribute("rel", /noopener/);
 });
 
-const stopped = "Runs at work can go on, but no Run starts or resumes.";
+const stopped = "Active Runs may finish, but no new Runs can start or resume.";
 for (const [status, said] of [
   [
     "past_due",
-    "Payment for this Tenant is overdue. If it stays unpaid, no Run starts or resumes.",
+    "Tenant payment is past due. New Runs cannot start or resume until payment is settled.",
   ],
-  ["suspended", `The subscription of this Tenant is suspended. ${stopped}`],
-  ["canceled", `The subscription of this Tenant has ended. ${stopped}`],
+  ["suspended", `Tenant subscription is suspended. ${stopped}`],
+  ["canceled", `Tenant subscription has been canceled. ${stopped}`],
 ])
   test(`every screen of a Tenant that is ${status} says so, with the way out`, async ({
     page,
@@ -55,7 +57,7 @@ for (const [status, said] of [
     await page.goto(`/w/${sharedId}/tasks`);
     await expect(banner).toBeVisible();
     await expect(
-      banner.getByRole("link", { name: "Update the payment method" }),
+      banner.getByRole("link", { name: "Update billing method" }),
     ).toHaveAttribute("href", portal);
     for (const place of ["registry", "spending", "settings"]) {
       await page.goto(`/t/${sharedTenant}/${place}`);
@@ -77,7 +79,9 @@ test("someone who cannot pay learns who can", async ({
   hosted.subscribe(sharedTenant, { status: "suspended", portal_url: null });
   await page.goto(`/w/${sharedId}/tasks`);
   const banner = page.getByRole("status").filter({ hasText: "suspended" });
-  await expect(banner).toContainText("Aki can update the payment method.");
+  await expect(banner).toContainText(
+    "Contact Aki to update the billing method.",
+  );
   await expect(banner.getByRole("link")).toHaveCount(0);
 });
 
@@ -90,13 +94,13 @@ test("the plan and the banner follow the language", async ({
   await selectDashboardLanguage(page, "ja-JP");
   await expect(
     page.getByText(
-      "このテナントのサブスクリプションは一時停止中です。作業中の Run は続きますが、Run の開始と再開はできません。",
+      "このテナントのサブスクリプションは停止中です。実行中の Run は継続できますが、新規の開始・再開はできません。",
     ),
   ).toBeVisible();
   await expect(
-    page.getByRole("link", { name: "支払い方法を更新" }),
+    page.getByRole("link", { name: "お支払い方法を更新" }),
   ).toBeVisible();
-  await expect(fact(page, "状態")).toHaveText("一時停止");
+  await expect(fact(page, "ステータス")).toHaveText("停止中");
 });
 
 test("the rest of the screen works while billing cannot be read", async ({
@@ -108,5 +112,7 @@ test("the rest of the screen works while billing cannot be read", async ({
   await expect(page.locator("#main").getByRole("alert")).toBeVisible({
     timeout: 10_000,
   });
-  await expect(page.getByRole("button", { name: "Save Budget" })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Update Budget" }),
+  ).toBeVisible();
 });

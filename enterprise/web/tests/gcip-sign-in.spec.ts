@@ -13,7 +13,9 @@ test("email routing and popup exchange keep GCIP tokens out of browser storage",
     route.fulfill({ contentType: "text/html", body: "<h1>Signed in</h1>" }),
   );
   await page.goto("/sign-in?return_to=%2Fsettings");
-  await page.getByLabel("Email", { exact: true }).fill("person@acme.test");
+  await page
+    .getByLabel("Email address", { exact: true })
+    .fill("person@acme.test");
   const login = page.waitForRequest(
     (request) =>
       new URL(request.url()).pathname === "/auth/login" &&
@@ -96,7 +98,7 @@ test("a popup the user closes does not start a redirect", async ({ page }) => {
   await page
     .getByRole("button", { name: "Continue with Google", exact: true })
     .click();
-  await expect(page.getByRole("status")).toContainText("Sign-in failed");
+  await expect(page.getByRole("status")).toContainText("Couldn't sign you in");
   expect(await calls(page)).not.toContain("redirect:google.com");
 });
 
@@ -114,7 +116,7 @@ test("a failed redirect exchange keeps the form and clears Firebase state", asyn
     ),
   );
   await page.goto("/sign-in?state=browser-bound-state");
-  await expect(page.getByRole("status")).toContainText("Sign-in failed");
+  await expect(page.getByRole("status")).toContainText("Couldn't sign you in");
   await expect(
     page.getByRole("button", { name: "Continue with Google", exact: true }),
   ).toBeEnabled();
@@ -137,7 +139,7 @@ test("an expired transaction on redirect return clears Firebase state", async ({
       (event.target as IDBOpenDBRequest).result.close();
   });
   await page.goto("/sign-in?state=browser-bound-state");
-  await expect(page.getByRole("status")).toContainText("Sign-in failed");
+  await expect(page.getByRole("status")).toContainText("Couldn't sign you in");
   expect(await calls(page)).toEqual([]);
   await expect
     .poll(
@@ -281,13 +283,15 @@ test("password signup waits for email verification and respects per-pool setting
 }) => {
   await mockGcip(page);
   await page.goto("/sign-in?state=browser-bound-state");
-  await page.getByLabel("Email", { exact: true }).fill("person@example.test");
+  await page
+    .getByLabel("Email address", { exact: true })
+    .fill("person@example.test");
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page
     .getByRole("button", { name: "Create account", exact: true })
     .click();
   await expect(page.getByRole("status")).toHaveText(
-    "Check your email to verify your account, then sign in.",
+    "Verify your email using the link we sent, then sign in.",
   );
   await page.getByRole("button", { name: "日本語", exact: true }).click();
   await expect(
@@ -423,14 +427,14 @@ test("verification email failure can recover after the signup client closes", as
     if (new URL(request.url()).pathname === "/auth/gcip/exchange") exchanges++;
   });
   await page.goto("/sign-in?state=browser-bound-state");
-  await page.getByLabel("Email", { exact: true }).fill("person@example.test");
+  await page
+    .getByLabel("Email address", { exact: true })
+    .fill("person@example.test");
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page
     .getByRole("button", { name: "Create account", exact: true })
     .click();
-  await expect(page.getByRole("status")).toContainText(
-    "Your account was created",
-  );
+  await expect(page.getByRole("status")).toContainText("Account created");
   await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
   // Recovery works after reload, without retaining the authenticated signup client.
   await page.reload();
@@ -440,16 +444,18 @@ test("verification email failure can recover after the signup client closes", as
   });
   // Nobody has to wonder about it before the address is known to need it.
   await expect(resend).toHaveCount(0);
-  await page.getByLabel("Email", { exact: true }).fill("person@example.test");
+  await page
+    .getByLabel("Email address", { exact: true })
+    .fill("person@example.test");
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.getByRole("status")).toContainText(
-    "Your email is not verified yet.",
+    "Your email address isn't verified yet.",
   );
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await resend.click();
   await expect(page.getByRole("status")).toContainText(
-    "Unable to send the verification email",
+    "Couldn't deliver the verification email",
   );
   await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
   mailFails = false;
@@ -458,7 +464,7 @@ test("verification email failure can recover after the signup client closes", as
     .getByRole("button", { name: "Resend verification email", exact: true })
     .click();
   await expect(page.getByRole("status")).toHaveText(
-    "Check your email to verify your account, then sign in.",
+    "Verify your email using the link we sent, then sign in.",
   );
   expect(created).toBe(1);
   expect(signedIn).toBe(3);
@@ -475,7 +481,7 @@ test("verification email failure can recover after the signup client closes", as
     .getByRole("button", { name: "Resend verification email", exact: true })
     .click();
   await expect(page.getByRole("status")).toHaveText(
-    "Your email is already verified. Sign in to continue.",
+    "Email already verified. Sign in to continue.",
   );
   expect(mailAttempts).toBe(3);
   expect(exchanges).toBe(0);
@@ -490,7 +496,9 @@ test("email discovery posts the form and hands the email to the state page once"
 }) => {
   await mockGcip(page);
   await page.goto("/sign-in?return_to=%2Fsettings");
-  await page.getByLabel("Email", { exact: true }).fill("  person@acme.test ");
+  await page
+    .getByLabel("Email address", { exact: true })
+    .fill("  person@acme.test ");
   const login = page.waitForRequest(
     (request) =>
       new URL(request.url()).pathname === "/auth/login" &&
@@ -517,7 +525,7 @@ test("email discovery posts the form and hands the email to the state page once"
     await page.evaluate(() => sessionStorage.getItem("aidash.gcip.email")),
   ).toBe("person@acme.test");
   await page.goto("/sign-in?state=browser-bound-state");
-  await expect(page.getByLabel("Email", { exact: true })).toHaveValue(
+  await expect(page.getByLabel("Email address", { exact: true })).toHaveValue(
     "person@acme.test",
   );
   expect(
@@ -541,10 +549,12 @@ test("discovery errors answered directly never store the email handoff", async (
   await page.route("**/auth/login", (route) =>
     route.fulfill({ status: 429, body: "rate limit exceeded" }),
   );
-  await page.getByLabel("Email", { exact: true }).fill("person@acme.test");
+  await page
+    .getByLabel("Email address", { exact: true })
+    .fill("person@acme.test");
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(page.getByRole("status")).toHaveText(
-    "Sign-in failed. Please try again.",
+    "Couldn't sign you in. Please try again.",
   );
   await expect(page).toHaveURL(/\/sign-in\?return_to=%2Fsettings$/);
   expect(
@@ -562,12 +572,12 @@ test("state page prefills the email and passes it as a popup login hint", async 
   await mockGcip(page);
   await page.goto("/sign-in");
   // The stateless page clears stale handoffs on mount; seed after it renders.
-  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Email address", { exact: true })).toBeVisible();
   await page.evaluate(() =>
     sessionStorage.setItem("aidash.gcip.email", "person@acme.test"),
   );
   await page.goto("/sign-in?state=browser-bound-state");
-  await expect(page.getByLabel("Email", { exact: true })).toHaveValue(
+  await expect(page.getByLabel("Email address", { exact: true })).toHaveValue(
     "person@acme.test",
   );
   expect(
@@ -581,7 +591,7 @@ test("state page prefills the email and passes it as a popup login hint", async 
     .getByRole("button", { name: "Continue with Google", exact: true })
     .click();
   await expect(page.getByRole("status")).toHaveText(
-    "Sign-in failed. Please try again.",
+    "Couldn't sign you in. Please try again.",
   );
   expect(await calls(page)).toContain("popup:google.com");
   expect(
@@ -594,7 +604,7 @@ test("a failed auth config load still consumes the email handoff", async ({
 }) => {
   await mockGcip(page);
   await page.goto("/sign-in");
-  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Email address", { exact: true })).toBeVisible();
   await page.evaluate(() =>
     sessionStorage.setItem("aidash.gcip.email", "person@acme.test"),
   );
@@ -612,13 +622,15 @@ test("a failed auth config load still consumes the email handoff", async ({
 test("unknown sign-in entries show one generic message", async ({ page }) => {
   await mockGcip(page);
   await page.goto("/sign-in?return_to=%2Fsettings");
-  await page.getByLabel("Email", { exact: true }).fill("person@unknown.test");
+  await page
+    .getByLabel("Email address", { exact: true })
+    .fill("person@unknown.test");
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(page).toHaveURL(
     /\/sign-in\?error=not_found&return_to=%2Fsettings$/,
   );
   await expect(page.getByRole("alert")).toHaveText(
-    "We couldn't find a sign-in for that entry. Check it, or contact your administrator.",
+    "No sign-in method matched that address. Double-check your input or contact your administrator.",
   );
   // The rejected address does not outlive the failed discovery.
   expect(
@@ -630,7 +642,7 @@ test("unknown sign-in entries show one generic message", async ({ page }) => {
   );
   await page.getByRole("button", { name: "日本語", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText(
-    "サインイン先が見つかりません。入力内容を確認するか、管理者に連絡してください。",
+    "該当するサインイン方法が見つかりません。入力内容を確認するか、管理者へお問い合わせください。",
   );
 });
 
@@ -671,11 +683,11 @@ test("a TOTP challenge after a popup sign-in is answered before the exchange", a
     .getByRole("button", { name: "Continue with Google", exact: true })
     .click();
   await expect(
-    page.getByRole("heading", { name: "Two-step verification" }),
+    page.getByRole("heading", { name: "2-step verification" }),
   ).toBeVisible();
   // The first factor alone must never reach the server.
   expect(exchanges).toEqual([]);
-  const code = page.getByLabel("Verification code");
+  const code = page.getByLabel("6-digit code");
   await expect(code).toHaveAttribute("autocomplete", "one-time-code");
   await expect(code).toHaveAttribute("inputmode", "numeric");
   await expect(
@@ -684,7 +696,7 @@ test("a TOTP challenge after a popup sign-in is answered before the exchange", a
   await code.fill("000000");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText(
-    "That code is not correct. Check the app and try again.",
+    "Invalid verification code. Check your authenticator app and try again.",
   );
   await expect(code).toHaveAttribute("aria-invalid", "true");
   await expect(code).toHaveAttribute("aria-describedby", "totp-error");
@@ -711,10 +723,12 @@ test("a TOTP challenge after a password sign-in uses the same verification", asy
 }) => {
   const exchanges = exchangesOf(page);
   await openSecondFactor(page, "challenge");
-  await page.getByLabel("Email", { exact: true }).fill("person@example.test");
+  await page
+    .getByLabel("Email address", { exact: true })
+    .fill("person@example.test");
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await page.getByLabel("Verification code").fill("123456");
+  await page.getByLabel("6-digit code").fill("123456");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page).toHaveURL(/\/signed-in$/);
   expect(exchanges).toEqual(["browser-bound-state"]);
@@ -727,18 +741,18 @@ test("an expired challenge restarts the sign-in and a throttled one can wait", a
   await page
     .getByRole("button", { name: "Continue with Google", exact: true })
     .click();
-  const code = page.getByLabel("Verification code");
+  const code = page.getByLabel("6-digit code");
   await code.fill("222222");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText(
-    "Too many attempts. Wait a few minutes, then enter a new code.",
+    "Too many failed attempts. Wait a few minutes before entering a new code.",
   );
   // Throttling leaves the pending sign-in in place for a later attempt.
   await expect(code).toBeVisible();
   await code.fill("111111");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText(
-    "This verification expired. Start over to sign in again.",
+    "Verification session expired. Start over to sign in again.",
   );
   await expect(code).toHaveCount(0);
   await expect(
@@ -772,12 +786,12 @@ test("an unexpected verification failure reports a generic error and keeps the f
   await page
     .getByRole("button", { name: "Continue with Google", exact: true })
     .click();
-  await page.getByLabel("Verification code").fill("333333");
+  await page.getByLabel("6-digit code").fill("333333");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText(
-    "Verification failed. Please try again.",
+    "Verification couldn't be completed. Please try again.",
   );
-  await expect(page.getByLabel("Verification code")).toBeVisible();
+  await expect(page.getByLabel("6-digit code")).toBeVisible();
 });
 
 test("a challenge that surfaces after the redirect fallback is answered on return", async ({
@@ -798,10 +812,10 @@ test("a challenge that surfaces after the redirect fallback is answered on retur
     .click();
   // The page reloads from the provider round trip with the challenge pending.
   await expect(
-    page.getByRole("heading", { name: "Two-step verification" }),
+    page.getByRole("heading", { name: "2-step verification" }),
   ).toBeVisible();
   expect(exchanges).toEqual([]);
-  await page.getByLabel("Verification code").fill("123456");
+  await page.getByLabel("6-digit code").fill("123456");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page).toHaveURL(/\/signed-in$/);
   expect(exchanges).toEqual(["browser-bound-state"]);
@@ -821,22 +835,24 @@ test("a pool that requires a second factor enrolls a user without one before the
     .getByRole("button", { name: "Continue with Google", exact: true })
     .click();
   await expect(
-    page.getByRole("heading", { name: "Set up two-step verification" }),
+    page.getByRole("heading", { name: "Configure 2-step verification" }),
   ).toBeVisible();
-  await expect(page.getByText("This sign-in requires")).toBeVisible();
+  await expect(page.getByText("2-step verification is required")).toBeVisible();
   await expect(
-    page.getByRole("img", { name: "QR code for the authenticator app" }),
+    page.getByRole("img", { name: "Authenticator setup QR code" }),
   ).toBeVisible();
   await expect(page.getByTestId("totp-secret")).toHaveText("JBSWY3DPEHPK3PXP");
   await expect(
-    page.getByRole("link", { name: "Open in authenticator app" }),
+    page.getByRole("link", { name: "Open authenticator app" }),
   ).toHaveAttribute("href", /^otpauth:\/\/totp\//);
   expect(exchanges).toEqual([]);
-  await page.getByLabel("Verification code").fill("000000");
+  await page.getByLabel("6-digit code").fill("000000");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("not correct");
+  await expect(page.getByRole("alert")).toContainText(
+    "Invalid verification code",
+  );
   expect(exchanges).toEqual([]);
-  await page.getByLabel("Verification code").fill("123456");
+  await page.getByLabel("6-digit code").fill("123456");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page).toHaveURL(/\/signed-in$/);
   expect(exchanges).toEqual(["browser-bound-state"]);
@@ -867,11 +883,13 @@ test("an optional enrollment started from settings does not claim the pool requi
     .getByRole("button", { name: "Continue with Google", exact: true })
     .click();
   await expect(
-    page.getByRole("heading", { name: "Set up two-step verification" }),
+    page.getByRole("heading", { name: "Configure 2-step verification" }),
   ).toBeVisible();
-  await expect(page.getByText("This sign-in requires")).toHaveCount(0);
+  await expect(page.getByText("2-step verification is required")).toHaveCount(
+    0,
+  );
   expect(await calls(page)).toContain("intent:enroll");
-  await page.getByLabel("Verification code").fill("123456");
+  await page.getByLabel("6-digit code").fill("123456");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page).toHaveURL(/\/signed-in$/);
   // The intent is spent by the completed sign-in.
@@ -899,18 +917,18 @@ test("a settings enrollment for a user who already holds a factor continues afte
     .getByRole("button", { name: "Continue with Google", exact: true })
     .click();
   await expect(
-    page.getByRole("heading", { name: "Two-step verification" }),
+    page.getByRole("heading", { name: "2-step verification" }),
   ).toBeVisible();
-  await page.getByLabel("Verification code").fill("123456");
+  await page.getByLabel("6-digit code").fill("123456");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   // The requested setup follows the answered challenge instead of signing in.
   await expect(
-    page.getByRole("heading", { name: "Set up two-step verification" }),
+    page.getByRole("heading", { name: "Configure 2-step verification" }),
   ).toBeVisible();
   await expect(page.getByTestId("totp-secret")).toHaveText("JBSWY3DPEHPK3PXP");
-  await expect(page.getByLabel("Verification code")).toHaveValue("");
+  await expect(page.getByLabel("6-digit code")).toHaveValue("");
   expect(exchanges).toEqual([]);
-  await page.getByLabel("Verification code").fill("654321");
+  await page.getByLabel("6-digit code").fill("654321");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page).toHaveURL(/\/signed-in$/);
   expect(exchanges).toEqual(["browser-bound-state"]);
@@ -930,7 +948,7 @@ test("an enrollment intent without a transaction is stale and dropped", async ({
     sessionStorage.setItem("aidash.gcip.enroll", String(Date.now())),
   );
   await page.goto("/sign-in");
-  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Email address", { exact: true })).toBeVisible();
   expect(
     await page.evaluate(() => sessionStorage.getItem("aidash.gcip.enroll")),
   ).toBeNull();
@@ -940,11 +958,11 @@ test("second-factor copy follows the selected language", async ({ page }) => {
   await openSecondFactor(page, "challenge");
   await page.getByRole("button", { name: "日本語", exact: true }).click();
   await page
-    .getByRole("button", { name: "Google で続ける", exact: true })
+    .getByRole("button", { name: "Google で続行", exact: true })
     .click();
   await expect(page.getByRole("heading", { name: "2 段階認証" })).toBeVisible();
-  await page.getByLabel("確認コード").fill("000000");
-  await page.getByRole("button", { name: "確認", exact: true }).click();
+  await page.getByLabel("6 桁の確認コード").fill("000000");
+  await page.getByRole("button", { name: "認証する", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText(
     "コードが正しくありません",
   );
@@ -1059,7 +1077,9 @@ async function realSdk(
 }
 const signInWithPassword = async (page: Page) => {
   await page.goto("/sign-in?state=browser-bound-state");
-  await page.getByLabel("Email", { exact: true }).fill("person@example.test");
+  await page
+    .getByLabel("Email address", { exact: true })
+    .fill("person@example.test");
   await page.getByLabel("Password", { exact: true }).fill("fixture-password");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 };
@@ -1069,11 +1089,13 @@ test("the SDK adapter turns GCIP's multi-factor error into a TOTP challenge", as
 }) => {
   const { requests, exchanges } = await realSdk(page, { enrolled: true });
   await signInWithPassword(page);
-  await page.getByLabel("Verification code").fill("654321");
+  await page.getByLabel("6-digit code").fill("654321");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("not correct");
+  await expect(page.getByRole("alert")).toContainText(
+    "Invalid verification code",
+  );
   expect(exchanges).toEqual([]);
-  await page.getByLabel("Verification code").fill("123456");
+  await page.getByLabel("6-digit code").fill("123456");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page).toHaveURL(/\/signed-in$/);
   expect(exchanges).toEqual(["browser-bound-state"]);
@@ -1103,10 +1125,10 @@ test("the SDK adapter enrolls a TOTP factor the pool requires before the exchang
   await signInWithPassword(page);
   await expect(page.getByTestId("totp-secret")).toHaveText("JBSWY3DPEHPK3PXP");
   await expect(
-    page.getByRole("link", { name: "Open in authenticator app" }),
+    page.getByRole("link", { name: "Open authenticator app" }),
   ).toHaveAttribute("href", /^otpauth:\/\/totp\/.*secret=JBSWY3DPEHPK3PXP/);
   expect(exchanges).toEqual([]);
-  await page.getByLabel("Verification code").fill("123456");
+  await page.getByLabel("6-digit code").fill("123456");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page).toHaveURL(/\/signed-in$/);
   expect(exchanges).toEqual(["browser-bound-state"]);
@@ -1129,11 +1151,11 @@ test("the SDK adapter enrolls a new factor after the challenge when settings ask
     sessionStorage.setItem("aidash.gcip.enroll", String(Date.now()));
   });
   await signInWithPassword(page);
-  await page.getByLabel("Verification code").fill("123456");
+  await page.getByLabel("6-digit code").fill("123456");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page.getByTestId("totp-secret")).toHaveText("JBSWY3DPEHPK3PXP");
   expect(exchanges).toEqual([]);
-  await page.getByLabel("Verification code").fill("123456");
+  await page.getByLabel("6-digit code").fill("123456");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
   await expect(page).toHaveURL(/\/signed-in$/);
   expect(exchanges).toEqual(["browser-bound-state"]);

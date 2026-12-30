@@ -36,55 +36,57 @@ const text = localized<{
 }>(
   {
     about:
-      "Sign in with your own subscription, and Agents of this Personal Tenant run on it. A Shared Tenant never uses this sign-in; there, Connections pay.",
+      "Link your personal subscription to run External Agents inside this Personal Tenant. Shared Tenants never use personal profiles and bill exclusively through Registry Connections.",
     signIn: "Sign in",
     signInLabel: (name) => `Sign in to ${name}`,
-    again: "Sign in again",
-    againLabel: (name) => `Sign in to ${name} again`,
+    again: "Reconnect",
+    againLabel: (name) => `Reconnect ${name}`,
     signOut: "Sign out",
     signOutLabel: (name) => `Sign out of ${name}`,
-    since: (time) => `since ${time}`,
-    ended: "Runs that need this sign-in wait until you renew it.",
-    waiting: "Waiting for your answer in the browser…",
-    continue: "Continue in the browser",
+    since: (time) => `connected ${time}`,
+    ended:
+      "Runs depending on this sign-in are paused until you re-authenticate.",
+    waiting: "Waiting for browser authorization…",
+    continue: "Continue in browser",
     steps:
-      "Agree there. The browser then opens a page at localhost, which may show an error. Paste its address here. It works once and is not stored.",
-    callback: "Address of that page",
-    complete: "Finish sign-in",
-    cancel: "Cancel sign-in",
-    left: (time) => `${time} left`,
+      "Approve access in your browser. It will redirect to a localhost URL (an error page is expected) — paste the full URL below. It is single-use and never stored.",
+    callback: "Redirect callback URL",
+    complete: "Complete sign-in",
+    cancel: "Cancel",
+    left: (time) => `${time} remaining`,
     notices: {
-      failed: "The sign-in could not start or finish. Try again.",
+      failed: "Authentication couldn't be completed. Please try again.",
       refused:
-        "This address did not finish the sign-in. Copy the whole address and try again.",
-      expired: "The sign-in ran out of time. Start again.",
+        "That callback URL wasn't accepted. Copy the full address from the browser bar and try again.",
+      expired: "The sign-in session expired. Start a new attempt.",
     },
   },
   {
     about:
-      "あなた自身の契約でサインインすると、この個人用テナントのエージェントがその契約で動きます。共有テナントがこのサインインを使うことはなく、そこでは接続が費用を支払います。",
+      "個人のサブスクリプションでサインインすると、この個人テナント内の外部エージェントで利用できます。共有テナントでは使用されず、レジストリの接続から課金されます。",
     signIn: "サインイン",
     signInLabel: (name) => `${name} にサインイン`,
     again: "再サインイン",
     againLabel: (name) => `${name} に再サインイン`,
     signOut: "サインアウト",
     signOutLabel: (name) => `${name} からサインアウト`,
-    since: (time) => `${time} から`,
-    ended: "このサインインが必要な Run は、更新されるまで待機します。",
-    waiting: "ブラウザーでの操作を待っています…",
-    continue: "ブラウザーで続ける",
+    since: (time) => `連携日時: ${time}`,
+    ended: "このサインインに依存する Run は、再認証するまで一時停止します。",
+    waiting: "ブラウザでの認証を待機中…",
+    continue: "ブラウザで認証を続行",
     steps:
-      "表示されたページで許可してください。そのあと localhost のページが開きます。エラーが表示されていても、そのアドレスをここに貼り付けてください。使えるのは一度だけで、保存されません。",
-    callback: "表示されたページのアドレス",
+      "ブラウザでアクセスを許可すると localhost のページへ遷移します（エラー画面が表示されても問題ありません）。アドレスバーの URL 全体を下に貼り付けてください。1 回限り使用され、保存はされません。",
+    callback: "リダイレクト先 URL",
     complete: "サインインを完了",
-    cancel: "サインインをやめる",
+    cancel: "キャンセル",
     left: (time) => `残り ${time}`,
     notices: {
       failed:
-        "サインインを開始または完了できませんでした。もう一度お試しください。",
+        "サインインの開始または完了に失敗しました。もう一度お試しください。",
       refused:
-        "このアドレスではサインインを完了できませんでした。アドレス全体をコピーして、もう一度お試しください。",
-      expired: "サインインの期限が切れました。もう一度始めてください。",
+        "入力された URL では認証を完了できませんでした。URL 全体をコピーして再度お試しください。",
+      expired:
+        "認証セッションの有効期限が切れました。最初からやり直してください。",
     },
   },
 );

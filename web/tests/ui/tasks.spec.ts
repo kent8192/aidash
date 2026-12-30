@@ -21,12 +21,12 @@ import { emptyRegistry, signInAs } from "../workspace-server.ts";
 const tasks = `/w/${sharedId}/tasks`;
 const newTask = "POST /api/workspaces/:ws/tasks";
 const request = (page: Page) =>
-  page.getByRole("textbox", { name: "What should be done?" });
-const start = (page: Page) => page.getByRole("button", { name: "Start Task" });
+  page.getByRole("textbox", { name: "Describe your Goal" });
+const start = (page: Page) => page.getByRole("button", { name: "Launch Task" });
 const summary = (page: Page) =>
-  page.getByRole("group", { name: "How the Task runs" });
+  page.getByRole("group", { name: "Execution settings" });
 const setup = (page: Page) =>
-  page.getByRole("region", { name: "What pays for the Agents?" });
+  page.getByRole("region", { name: "Configure an Agent engine" });
 /** The Task that was just started is on the screen. */
 const started = (page: Page, title: string) =>
   expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
@@ -41,8 +41,9 @@ test.describe("a Tenant where nothing can work yet", () => {
   test.use({ start: "personal" });
   const home = `/w/${personalId}/tasks`;
   const starter = {
-    description: "Takes requests of any kind.",
-    instructions: "Read the Goal, decide what work it needs, and carry it out.",
+    description: "General-purpose peer Agent.",
+    instructions:
+      "Review the Goal, choose high-impact work, coordinate with peers, and deliver verified results.",
     skill_ids: [],
     plugin_ids: [],
     removed_default_tools: [],
@@ -58,7 +59,7 @@ test.describe("a Tenant where nothing can work yet", () => {
   }) => {
     await page.goto(home);
     await expect(
-      page.getByRole("heading", { name: "Start with one Task" }),
+      page.getByRole("heading", { name: "Launch your first Task" }),
     ).toBeVisible();
     await expect(start(page)).toBeDisabled();
     await request(page).fill("Compare three papers");
@@ -71,19 +72,19 @@ test.describe("a Tenant where nothing can work yet", () => {
 
     await card.getByRole("button", { name: "Sign in to Claude Code" }).click();
     await expect(
-      card.getByRole("link", { name: "Continue in the browser" }),
+      card.getByRole("link", { name: "Continue in browser" }),
     ).toHaveAttribute("href", "https://claude-code.example.test/authorize");
-    const address = card.getByLabel("Address of that page");
+    const address = card.getByLabel("Redirect callback URL");
     // Half an address is refused, and the person can try again.
     await address.fill("http://localhost:1455/callback");
-    await card.getByRole("button", { name: "Finish sign-in" }).click();
+    await card.getByRole("button", { name: "Complete sign-in" }).click();
     await expect(card.getByRole("status")).toContainText(
-      "This address did not finish the sign-in.",
+      "That callback URL wasn't accepted.",
     );
     await expect(address).toHaveValue("");
     const callback_url = "http://localhost:1455/callback?code=abc&state=def";
     await address.fill(callback_url);
-    await card.getByRole("button", { name: "Finish sign-in" }).click();
+    await card.getByRole("button", { name: "Complete sign-in" }).click();
 
     await started(page, "Compare three papers");
     const [made] = world.registries[personalTenant].agents;
@@ -122,14 +123,14 @@ test.describe("a Tenant where nothing can work yet", () => {
     await request(page).fill("Compare three papers");
     await start(page).click();
     const card = setup(page);
-    await card.getByRole("radio", { name: /^An API key/ }).check();
+    await card.getByRole("radio", { name: /^API key/ }).check();
     await expect(
-      card.getByRole("radio", { name: "Anthropic Runs Claude Code" }),
+      card.getByRole("radio", { name: "Anthropic Powers Claude Code" }),
     ).toBeChecked();
-    const key = card.getByLabel("API key of Anthropic");
+    const key = card.getByLabel("Anthropic API key");
     await expect(key).toHaveAttribute("type", "password");
     await key.fill("sk-fixture");
-    await card.getByRole("button", { name: "Save and go on" }).click();
+    await card.getByRole("button", { name: "Save & continue" }).click();
     await started(page, "Compare three papers");
     expect(sentTo(world, "POST /api/tenants/:tenant/connections")).toEqual([
       {
@@ -164,20 +165,20 @@ test.describe("a Tenant where nothing can work yet", () => {
     await request(page).fill("Compare three papers");
     await start(page).click();
     const card = setup(page);
-    await card.getByRole("radio", { name: /^An API key/ }).check();
+    await card.getByRole("radio", { name: /^API key/ }).check();
     await card.getByRole("radio", { name: /^OpenRouter/ }).check();
-    await card.getByLabel("API key of OpenRouter").fill("sk-fixture");
+    await card.getByLabel("OpenRouter API key").fill("sk-fixture");
     await card.getByLabel("Model ID").fill("openai/gpt-6.3");
-    await card.getByLabel("Name", { exact: true }).fill("GPT-6.3");
+    await card.getByLabel("Display name", { exact: true }).fill("GPT-6.3");
     world.failing.add(newModel);
-    await card.getByRole("button", { name: "Save and go on" }).click();
+    await card.getByRole("button", { name: "Save & continue" }).click();
     await expect(card.getByRole("alert")).toBeVisible();
     await expect(card.getByRole("status")).toHaveText(
-      "The Connection OpenRouter is ready. Name a model to run on it.",
+      'Connection "OpenRouter" is active. Specify a model ID to run on it.',
     );
-    await expect(card.getByLabel("API key of OpenRouter")).toHaveCount(0);
+    await expect(card.getByLabel("OpenRouter API key")).toHaveCount(0);
     world.failing.delete(newModel);
-    await card.getByRole("button", { name: "Save and go on" }).click();
+    await card.getByRole("button", { name: "Save & continue" }).click();
     await started(page, "Compare three papers");
     const { agents, models, connections } = world.registries[personalTenant];
     expect(connections).toHaveLength(1);
@@ -196,7 +197,7 @@ test.describe("a Tenant where nothing can work yet", () => {
     await page.goto(home);
     await request(page).fill("Compare three papers");
     await start(page).click();
-    await setup(page).getByRole("button", { name: "Not now" }).click();
+    await setup(page).getByRole("button", { name: "Cancel" }).click();
     await expect(setup(page)).toBeHidden();
     await expect(request(page)).toHaveValue("Compare three papers");
     expect(world.requests).toEqual([]);
@@ -229,12 +230,12 @@ test("a key that stopped working is replaced on the spot", async ({
   const card = setup(page);
   // In a Shared Tenant nobody's own subscription is among the ways to pay.
   await expect(card.getByRole("radio")).toHaveCount(2);
-  await expect(card).toContainText("Nobody's own subscription is used.");
+  await expect(card).toContainText("Personal subscriptions are never used.");
   await expect(
-    card.getByRole("radio", { name: /^A new key for openrouter/ }),
+    card.getByRole("radio", { name: /^Update key for openrouter/ }),
   ).toBeChecked();
-  await card.getByLabel("API key or token of openrouter").fill("sk-new");
-  await card.getByRole("button", { name: "Store credential" }).click();
+  await card.getByLabel("openrouter API key or token").fill("sk-new");
+  await card.getByRole("button", { name: "Save credential" }).click();
   await started(page, "Compare three papers");
   expect(world.requests).toEqual([
     {
@@ -258,13 +259,13 @@ test("a Member learns whom to ask, and keeps what they wrote", async ({
   await start(page).click();
   const card = setup(page);
   await expect(card).toContainText(
-    "An Owner or Administrator can set this up: Aki and Mio.",
+    "Contact a Tenant Owner or Administrator (Aki and Mio) to finish setup.",
   );
   await expect(
-    card.getByRole("textbox", { name: "Message for them" }),
+    card.getByRole("textbox", { name: "Request template" }),
   ).toHaveValue(
     new RegExp(
-      `Could you set up an Agent in Kestrel Lab\\?.*/t/${sharedTenant}/registry\\?kind=connections$`,
+      `configure an API key Connection in Kestrel Lab.*/t/${sharedTenant}/registry\\?kind=connections$`,
     ),
   );
   await expect(card.getByRole("radio")).toHaveCount(0);
@@ -279,7 +280,7 @@ test("the Agents of the last Task take part again unless one cannot", async ({
   busyTask(world);
   await page.goto(`${tasks}?new=true`);
   await expect(summary(page)).toContainText("Reader and Critic");
-  await expect(summary(page)).toContainText("Agents 3, up to 8 at once");
+  await expect(summary(page)).toContainText("3 initial, up to 8 concurrent");
   await request(page).fill("Check the figures");
   await start(page).click();
   await started(page, "Check the figures");
@@ -289,7 +290,7 @@ test("the Agents of the last Task take part again unless one cannot", async ({
     state: "needs_reconnection",
   });
   await page.goto(`${tasks}?new=true`);
-  await expect(summary(page)).toContainText(/^Reader\s*Agents 3/);
+  await expect(summary(page)).toContainText(/^Reader\s*3 initial/);
   await request(page).fill("Collect the sources");
   await start(page).click();
   await started(page, "Collect the sources");
@@ -316,28 +317,28 @@ test("Agents of both kinds, up to 1024 of them, with a limit and files", async (
   await page.goto(`${tasks}?new=true`);
   const form = page.getByRole("dialog", { name: "New Task" });
   await request(page).fill("Compare three papers\nName the best evidence.");
-  await form.getByText("Input files", { exact: true }).click();
+  await form.getByText("Attach files", { exact: true }).click();
   await form.getByRole("searchbox").fill("paper-2");
-  await form.getByRole("button", { name: "Choose the match" }).click();
-  await expect(form.getByText("Input files, 1 chosen")).toBeVisible();
+  await form.getByRole("button", { name: "Select match" }).click();
+  await expect(form.getByText("Input files (1 selected)")).toBeVisible();
 
-  await summary(page).getByRole("button", { name: "Change" }).click();
-  const agents = form.getByRole("group", { name: "Agents that take part" });
+  await summary(page).getByRole("button", { name: "Customize" }).click();
+  const agents = form.getByRole("group", { name: "Participating Agents" });
   await expect(agents.getByRole("checkbox")).toHaveCount(2);
   await expect(agents).toContainText(/Reader\s*GPT-6\.3/);
   await agents.getByLabel(/^Critic/).check();
-  const first = form.getByLabel("Agents at the start");
-  const most = form.getByLabel("Agents at once, at the most");
+  const first = form.getByLabel("Initial Participants");
+  const most = form.getByLabel("Max concurrent Participants");
   await expect(first).toHaveValue("3");
   await expect(most).toHaveValue("8");
   // More at the start than at once makes no sense, so the limit follows.
   await first.fill("40");
   await expect(most).toHaveValue("40");
   await most.fill("1025");
-  await form.getByLabel("Spending limit in credits").fill("4.5");
-  await form.getByText("Title and judgments").click();
-  await form.getByLabel("Title", { exact: true }).fill("Three papers");
-  await form.getByLabel("Goal judgments at most").fill("7");
+  await form.getByLabel("Task budget cap (credits)").fill("4.5");
+  await form.getByText("Title & judgment cap").click();
+  await form.getByLabel("Task title", { exact: true }).fill("Three papers");
+  await form.getByLabel("Max judgment attempts").fill("7");
   await start(page).click();
   await expect(most).toBeFocused();
   expect(world.requests).toEqual([]);
@@ -371,7 +372,7 @@ test("an Agent without a working engine says why it cannot be picked", async ({
     state: "needs_reconnection",
   });
   await page.goto(`${tasks}?new=true`);
-  await summary(page).getByRole("button", { name: "Change" }).click();
+  await summary(page).getByRole("button", { name: "Customize" }).click();
   const critic = page.getByRole("checkbox", { name: /^Critic/ });
   await expect(critic).toBeDisabled();
   await expect(critic).toHaveAccessibleName(/^Critic .+/);
@@ -400,13 +401,13 @@ test("a request survives another screen and a dialog closed by accident", async 
   await request(page).fill("A long request");
   await page.keyboard.press("Escape");
   await expect(request(page)).toBeHidden();
-  const rail = page.getByRole("navigation", { name: "Main navigation" });
+  const rail = page.getByRole("navigation", { name: "Primary navigation" });
   await rail.getByRole("link", { name: "Library" }).click();
   await page.getByRole("link", { name: "New Task" }).click();
   await expect(request(page)).toHaveValue("A long request");
   await page.keyboard.press("Escape");
   // Another Workspace is another place, with nothing of this one in it.
-  await page.getByRole("button", { name: /^Switch Workspace/ }).click();
+  await page.getByRole("button", { name: /^Change Workspace/ }).click();
   await page.getByRole("link", { name: "Aki", exact: true }).click();
   await expect(page).toHaveURL(`/w/${personalId}/tasks`);
   await expect(request(page)).toHaveValue("");
@@ -431,25 +432,25 @@ test("the list separates what is open, waiting and finished", async ({
   shelf.approvals.push(consent());
   await page.goto(tasks);
   const rows = page.locator("#main").getByRole("link");
-  const show = page.getByRole("group", { name: "Show" });
+  const show = page.getByRole("group", { name: "Status filter" });
   await expect(show.getByRole("button")).toHaveText([
-    /^Open\s*2$/,
-    /^Waiting for a person\s*2$/,
-    /^Finished\s*1$/,
+    /^Active\s*2$/,
+    /^Needs input\s*2$/,
+    /^Completed\s*1$/,
     /^All\s*3$/,
   ]);
   // The last one to change comes first.
   await expect(rows).toHaveText([/^Ask Ren/, /^Compare three papers/]);
-  await show.getByRole("button", { name: /^Waiting for a person/ }).click();
-  await expect(rows.first()).toHaveText(/Ren.*From a Duty/);
-  await expect(rows.last()).toContainText("1 call waits for you");
-  await show.getByRole("button", { name: /^Finished/ }).click();
+  await show.getByRole("button", { name: /^Needs input/ }).click();
+  await expect(rows.first()).toHaveText(/Ren.*Triggered by Duty/);
+  await expect(rows.last()).toContainText("1 approval pending");
+  await show.getByRole("button", { name: /^Completed/ }).click();
   await expect(rows).toHaveText([/^Old work/]);
   await show.getByRole("button", { name: /^All/ }).click();
-  await page.getByLabel("Find a Task by its title").fill("compare");
+  await page.getByLabel("Filter Tasks by title").fill("compare");
   await expect(rows).toHaveText([/^Compare three papers/]);
-  await page.getByLabel("Find a Task by its title").fill("nothing like it");
-  await expect(page.getByText("No Task matches.")).toBeVisible();
+  await page.getByLabel("Filter Tasks by title").fill("nothing like it");
+  await expect(page.getByText("No Tasks match your filter.")).toBeVisible();
 });
 
 test("the newest work of many Runs still answers at once", async ({
@@ -466,5 +467,5 @@ test("the newest work of many Runs still answers at once", async ({
     }),
   );
   await page.goto(`${tasks}?new=true`);
-  await expect(summary(page)).toContainText(/^Reader\s*Agents 3/);
+  await expect(summary(page)).toContainText(/^Reader\s*3 initial/);
 });

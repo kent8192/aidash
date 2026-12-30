@@ -29,7 +29,9 @@ test("GCIP browser sign-in returns to the desktop consent page and its loopback 
           }),
     );
     await page.goto(`/sign-in?return_to=${encodeURIComponent(consent)}`);
-    await page.getByLabel("Email", { exact: true }).fill("person@acme.test");
+    await page
+      .getByLabel("Email address", { exact: true })
+      .fill("person@acme.test");
     const login = page.waitForRequest(
       (request) =>
         new URL(request.url()).pathname === "/auth/login" &&

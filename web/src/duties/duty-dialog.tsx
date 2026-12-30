@@ -38,89 +38,86 @@ import {
 
 const text = localized(
   {
-    title: "New Duty",
-    help: "It is saved as a draft. It does nothing until you check it and enable it.",
-    name: "Title",
+    title: "Create Duty",
+    help: "Saved initially as a draft. Review and enable it when ready to start automation.",
+    name: "Duty title",
     goalHint:
-      "Each Task it starts gets this text as its Goal. The event only adds input; it cannot change the Goal.",
-    input: "Input (JSON)",
+      "Used as the immutable Goal for each triggered Task. Event payloads provide input only and cannot alter this Goal.",
+    input: "Static input (JSON)",
     inputHint:
-      "Every Task it starts gets this as input too, such as fixed settings.",
-    trigger: "What makes it act",
-    expression: "Times (cron)",
+      "Optional fixed JSON parameters passed to every Task launched by this Duty.",
+    trigger: "Trigger type",
+    expression: "Cron expression",
     expressionHint:
-      "Minute, hour, day, month and weekday. 0 9 * * 1-5 is 9:00 on weekdays.",
+      "Minute, hour, day, month, weekday (e.g. 0 9 * * 1-5 for weekdays at 09:00).",
     zone: "Time zone",
-    every: "Every",
+    every: "Interval",
     unit: "Unit",
     minutes: "minutes",
     hours: "hours",
     days: "days",
-    topic: "Event name",
-    topicHint: "The exact name the event is sent under.",
+    topic: "Event topic",
+    topicHint: "Exact Workspace event identifier to subscribe to.",
     webhook:
-      "You get the address of the webhook once the Duty is saved, and the secret that signs its requests when you enable it.",
-    script: "Script that looks for events",
+      "The webhook endpoint URL is generated on save; the signing secret is revealed once when you enable the Duty.",
+    script: "Polling Script tool",
     scriptHint:
-      "It gets the last cursor and returns new events with the next cursor.",
+      "Receives the previous cursor and returns new events along with the next cursor.",
     readsHint:
-      "The Script looks for events here, so it has to be allowed to call this Connection.",
+      "Connection polled by the Script. Ensure the Script's permissions allow calling this Connection.",
     noConnections:
-      "No Connection works in this Workspace, so there is nothing to read.",
-    events: "Events it acts on",
+      "No active Connections are available in this Workspace to poll.",
+    events: "Event processing",
     filterHint:
-      "Optional. A Script that returns true for the events that should start a Task.",
-    choose: "Choose…",
-    noFilter: "No filter",
-    noScripts:
-      "The Tenant Registry has no Scripts yet, so there is none that could look.",
+      "Optional Script returning true for events that should trigger a Task.",
+    choose: "Select…",
+    noFilter: "No filter (run all)",
+    noScripts: "No Script tools are registered in the Tenant Registry yet.",
     coalesceHint:
-      "Only for updates where the latest value replaces earlier ones. The history keeps every event.",
+      "Retains only the newest pending update per key while busy. Full event history is still preserved.",
     limitHint:
-      "Optional. The Budgets of the Workspace and the Tenant apply in any case.",
+      "Optional per-Task credit cap. Workspace and Tenant Budgets always apply.",
     save: "Save draft",
   },
   {
-    title: "新しい職務",
-    help: "まず下書きとして保存します。内容を確かめて有効にするまで、何も実行しません。",
+    title: "デューティを作成",
+    help: "まずは下書きとして保存されます。内容を確認して有効化するまで自動実行されません。",
     name: "タイトル",
     goalHint:
-      "始まるタスクのゴールになります。イベントの内容は入力として渡されるだけで、ゴールは変わりません。",
-    input: "入力（JSON）",
+      "起動される各タスクのゴールになります。イベントデータは入力としてのみ渡され、ゴールを変更できません。",
+    input: "固定入力（JSON）",
     inputHint:
-      "固定の設定など、始まるすべてのタスクに入力として渡す値を書けます。",
-    trigger: "きっかけ",
-    expression: "時刻（cron 形式）",
+      "起動するすべてのタスクへ共通で渡す設定値などを JSON で指定できます。",
+    trigger: "トリガー設定",
+    expression: "Cron スケジュール",
     expressionHint:
-      "分・時・日・月・曜日の順に書きます。0 9 * * 1-5 は平日の 9 時です。",
+      "分・時・日・月・曜日で指定します（例: 0 9 * * 1-5 で平日 9:00）。",
     zone: "タイムゾーン",
-    every: "間隔",
+    every: "実行間隔",
     unit: "単位",
     minutes: "分",
     hours: "時間",
     days: "日",
-    topic: "イベント名",
-    topicHint: "送信側が付ける名前と同じものを書きます。",
+    topic: "イベントトピック",
+    topicHint: "購読するワークスペースイベントの正確な名前を入力してください。",
     webhook:
-      "Webhook の URL は保存したときに、リクエストの署名に使う秘密の値は有効にしたときに発行されます。",
-    script: "イベントを探すスクリプト",
+      "Webhook URL は保存時に発行され、署名シークレットは有効化時に 1 回限り表示されます。",
+    script: "監視スクリプトツール",
     scriptHint:
-      "前回のカーソルを受け取り、新しいイベントと次のカーソルを返すスクリプトです。",
+      "前回のカーソルを受け取り、新着イベントと次回カーソルを返すスクリプトを選びます。",
     readsHint:
-      "スクリプトがイベントを探す先です。スクリプトの側でも、この接続の呼び出しを許可しておく必要があります。",
-    noConnections:
-      "このワークスペースには使える接続がないため、読み取る対象がありません。",
-    events: "対象のイベント",
+      "監視対象となる接続です。スクリプト側でもこの接続の呼び出し権限が必要です。",
+    noConnections: "このワークスペースにポーリング可能な接続がありません。",
+    events: "イベント処理ルール",
     filterHint:
-      "省略できます。タスクを始めるイベントに true を返すスクリプトを選びます。",
-    choose: "選択してください",
-    noFilter: "選別しない",
-    noScripts:
-      "テナントレジストリにスクリプトがまだないため、イベントを探せません。",
+      "任意。タスクを起動すべきイベントに対して true を返すスクリプトを指定できます。",
+    choose: "選択してください…",
+    noFilter: "フィルタなし（全件実行）",
+    noScripts: "テナントレジストリにスクリプトツールが登録されていません。",
     coalesceHint:
-      "最新の値だけが意味を持つ更新通知に使います。履歴には、すべてのイベントが残ります。",
+      "混雑時にキーごとの最新イベントのみを配信対象にします。全イベント履歴は保持されます。",
     limitHint:
-      "省略できます。ワークスペースとテナントの予算は必ず適用されます。",
+      "任意。ワークスペースおよびテナントの月間予算は常に適用されます。",
     save: "下書きを保存",
   },
 );

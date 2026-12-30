@@ -36,102 +36,106 @@ type Reply = ((prompt: string) => void) | undefined;
 
 const text = localized(
   {
-    onlyYou: "Only you can do this. The Configurator cannot do it or see it.",
-    goOn: "Go on",
+    onlyYou:
+      "Direct human action required — the Configurator cannot perform or view this.",
+    goOn: "Continue",
 
-    secret: (name: string) => `Credential of ${name}`,
+    secret: (name: string) => `Enter credential for ${name}`,
     secretBody: (provider: string) =>
-      `The Configurator prepared a Connection to ${provider} and suggested where it may go. Check every host: the credential can be sent to each of them.`,
-    secretGone: "This Connection was removed.",
-    secretStored: "The credential is stored.",
-    replace: "Replace credential",
+      `A Connection draft for ${provider} is ready with suggested hosts. Verify every destination before saving — this credential will be attached to requests to those hosts.`,
+    secretGone: "This Connection has been deleted.",
+    secretStored: "Credential saved securely.",
+    replace: "Rotate credential",
     secretReply: (name: string) =>
-      `The credential of ${name} is stored. Go on.`,
+      `Credential for ${name} is now saved. Please continue.`,
 
-    webhook: "Signing secret of a webhook",
-    webhookOf: (duty: string) => `Signing secret for “${duty}”`,
+    webhook: "Webhook signing secret",
+    webhookOf: (duty: string) => `Webhook signing secret for "${duty}"`,
     webhookBody:
-      "Enabling the Duty issues the secret and shows it once, to you alone. Hand it to the service that sends the events.",
-    dutyGone: "This Duty was removed.",
-    workspaceGone: "This Workspace is not open to you any more.",
-    notWebhook: "No webhook starts this Duty, so it needs no secret.",
+      "Enabling this Duty generates a signing secret displayed once to you alone. Configure it in the sender service to verify requests.",
+    dutyGone: "This Duty has been deleted.",
+    workspaceGone: "You no longer have access to this Workspace.",
+    notWebhook:
+      "This Duty doesn't use a webhook trigger, so no signing secret is needed.",
     joinFirst: (workspace: string) =>
-      `The Duty is in ${workspace}, which you have not joined.`,
-    join: "Open the Workspace",
+      `This Duty belongs to "${workspace}", which you haven't joined yet.`,
+    join: "Open Workspace",
     otherRequester: (name: string) =>
-      `Only ${name}, who is its Requester, can enable it and issue the secret.`,
-    noRequester: "It has no Requester. Take it over first.",
-    takeOver: "Take over…",
-    issue: "Check, enable and show the secret…",
+      `Only ${name} (the Requester) can enable this Duty and issue its signing secret.`,
+    noRequester: "This Duty has no active Requester. Take ownership first.",
+    takeOver: "Take ownership…",
+    issue: "Review, enable & reveal secret…",
     enabled:
-      "The Duty is enabled, and its secret was already shown. A new one takes a stop: the old secret then no longer works.",
-    stop: "Stop the Duty",
+      "This Duty is already active and its secret was revealed. To issue a new secret, stop the Duty first (invalidating the current secret).",
+    stop: "Stop Duty",
     webhookReply: (duty: string) =>
-      `“${duty}” is enabled and its signing secret is issued. Go on.`,
+      `"${duty}" is now enabled and its signing secret has been issued. Please continue.`,
 
     purge: {
-      tenant: (name: string) => `Delete the Tenant ${name}`,
-      workspace: (name: string) => `Delete the Workspace ${name}`,
+      tenant: (name: string) => `Delete Tenant "${name}"`,
+      workspace: (name: string) => `Delete Workspace "${name}"`,
     },
     purgeBody: {
       tenant:
-        "All its Workspaces, Tasks, files and its Registry go with it. This cannot be undone.",
+        "Permanently deletes all Workspaces, Tasks, files, and Registry entries. This cannot be undone.",
       workspace:
-        "All its Tasks, files, Memory and Collections go with it. This cannot be undone.",
+        "Permanently deletes all Tasks, files, Memory, and Collections in this Workspace. This cannot be undone.",
     },
-    purged: (name: string) => `${name} is deleted, or not open to you.`,
-    ownerOnly: "Only an Owner of a Shared Tenant can delete it.",
-    lastWorkspace: "A Tenant keeps its last Workspace.",
+    purged: (name: string) =>
+      `"${name}" has already been deleted or is no longer accessible.`,
+    ownerOnly: "Only a Tenant Owner can delete a Shared Tenant.",
+    lastWorkspace: "A Tenant must keep at least one Workspace.",
     purgeAction: { tenant: "Delete Tenant…", workspace: "Delete Workspace…" },
   },
   {
     onlyYou:
-      "あなただけができる操作です。Configurator には実行も閲覧もできません。",
-    goOn: "続ける",
+      "この操作は本人の手動実行が必要です。Configurator は実行・閲覧できません。",
+    goOn: "続行",
 
-    secret: (name) => `${name} の認証情報`,
+    secret: (name) => `${name} の認証情報を登録`,
     secretBody: (provider) =>
-      `Configurator が ${provider} への接続を用意し、通信先を提案しました。認証情報はどのホストにも送られるので、1 つずつ確かめてください。`,
+      `${provider} 向けの接続下書きと推奨ホストを用意しました。認証情報は記載された全ホストへ送信されるため、許可ホストを確認のうえ登録してください。`,
     secretGone: "この接続は削除されました。",
-    secretStored: "認証情報を保存しました。",
-    replace: "認証情報を交換",
-    secretReply: (name) => `${name} の認証情報を保存しました。続けてください。`,
+    secretStored: "認証情報を安全に保存しました。",
+    replace: "認証情報を更新",
+    secretReply: (name) =>
+      `${name} の認証情報を保存しました。設定を続けてください。`,
 
-    webhook: "Webhook の署名用の秘密の値",
-    webhookOf: (duty) => `「${duty}」の署名用の秘密の値`,
+    webhook: "Webhook 署名シークレット",
+    webhookOf: (duty) => `「${duty}」の Webhook 署名シークレット`,
     webhookBody:
-      "職務を有効にすると秘密の値が発行され、あなたにだけ一度表示されます。イベントを送るサービスに設定してください。",
-    dutyGone: "この職務は削除されました。",
-    workspaceGone: "このワークスペースは開けなくなりました。",
+      "デューティを有効化すると署名シークレットが生成され、あなたにのみ 1 回限り表示されます。イベント送信元のサービスへ設定してください。",
+    dutyGone: "このデューティは削除されました。",
+    workspaceGone: "このワークスペースへのアクセス権がありません。",
     notWebhook:
-      "この職務は Webhook では始まらないので、秘密の値は必要ありません。",
+      "このデューティは Webhook トリガーではないため、署名シークレットは不要です。",
     joinFirst: (workspace) =>
-      `職務は ${workspace} にありますが、あなたはまだ参加していません。`,
+      `このデューティは未参加のワークスペース「${workspace}」にあります。`,
     join: "ワークスペースを開く",
     otherRequester: (name) =>
-      `有効にして秘密の値を発行できるのは、依頼者の ${name} だけです。`,
-    noRequester: "依頼者がいません。先に引き継いでください。",
+      `有効化とシークレット発行を行えるのは依頼者の ${name} のみです。`,
+    noRequester: "依頼者が不在です。先に引き継ぎを行ってください。",
     takeOver: "引き継ぐ…",
-    issue: "確かめて有効にし、秘密の値を表示…",
+    issue: "内容を確認して有効化・シークレット発行…",
     enabled:
-      "職務は有効で、秘密の値は表示済みです。新しい値を発行するには一度停止します。停止すると、前の値は使えなくなります。",
-    stop: "職務を停止",
+      "このデューティは有効化済みで、シークレットも発行済みです。再発行するには一度停止してください（既存のシークレットは無効になります）。",
+    stop: "デューティを停止",
     webhookReply: (duty) =>
-      `「${duty}」を有効にし、署名用の秘密の値を発行しました。続けてください。`,
+      `「${duty}」を有効化し、署名シークレットを発行しました。設定を続けてください。`,
 
     purge: {
-      tenant: (name) => `テナント ${name} を削除`,
-      workspace: (name) => `ワークスペース ${name} を削除`,
+      tenant: (name) => `テナント「${name}」を削除`,
+      workspace: (name) => `ワークスペース「${name}」を削除`,
     },
     purgeBody: {
       tenant:
-        "中のワークスペース、タスク、ファイル、レジストリもすべて削除されます。元には戻せません。",
+        "すべてのワークスペース・タスク・ファイル・レジストリが完全に削除されます。元に戻せません。",
       workspace:
-        "中のタスク、ファイル、メモリー、コレクションもすべて削除されます。元には戻せません。",
+        "このワークスペース内の全タスク・ファイル・メモリ・コレクションが完全に削除されます。元に戻せません。",
     },
-    purged: (name) => `${name} は削除されたか、あなたには開けません。`,
-    ownerOnly: "共有テナントを削除できるのはオーナーだけです。",
-    lastWorkspace: "テナントの最後のワークスペースは削除できません。",
+    purged: (name) => `「${name}」はすでに削除されたか、アクセスできません。`,
+    ownerOnly: "共有テナントを削除できるのはテナントオーナーのみです。",
+    lastWorkspace: "テナントには最低 1 つのワークスペースが必要です。",
     purgeAction: {
       tenant: "テナントを削除…",
       workspace: "ワークスペースを削除…",

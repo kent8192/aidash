@@ -24,18 +24,18 @@ const text = localized(
   {
     reply: "Reply",
     replyTo: (author: string) => `Reply to ${author}`,
-    more: (author: string) => `More for the message of ${author}`,
-    useAsGoal: "Use as Goal draft",
+    more: (author: string) => `Message actions for ${author}`,
+    useAsGoal: "Draft Goal revision from message",
     replies: (count: number) => (count === 1 ? "1 reply" : `${count} replies`),
-    newer: (version: number) => `v${version} is out`,
+    newer: (version: number) => `v${version} available`,
   },
   {
     reply: "返信",
     replyTo: (author) => `${author} に返信`,
-    more: (author) => `${author} のメッセージのその他の操作`,
-    useAsGoal: "ゴールの下書きにする",
-    replies: (count) => `返信 ${count} 件`,
-    newer: (version) => `v${version} が公開済み`,
+    more: (author) => `${author} のメッセージ操作`,
+    useAsGoal: "この内容をゴール改訂案に使う",
+    replies: (count) => `${count} 件の返信`,
+    newer: (version) => `最新版 v${version} あり`,
   },
 );
 

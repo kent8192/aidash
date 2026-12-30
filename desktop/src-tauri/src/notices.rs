@@ -44,7 +44,7 @@ pub async fn show_waiting(
 		.title(shown(&title, TITLE_CHARACTERS))
 		.body(shown(&body, BODY_CHARACTERS))
 		.show()
-		.map_err(|_| "Cannot show the notification".into())
+		.map_err(|_| "Unable to display OS notification.".into())
 }
 
 #[cfg(test)]

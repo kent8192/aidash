@@ -18,7 +18,7 @@ import { signInAs } from "../workspace-server.ts";
 const settings = (query = "") => `/t/${sharedTenant}/settings${query}`;
 const dialog = (page: Page, name: string) => page.getByRole("dialog", { name });
 const switcher = (page: Page) =>
-  page.getByRole("button", { name: /^Switch Workspace/ });
+  page.getByRole("button", { name: /^Change Workspace/ });
 /** Opens a Workspace the way a person does. */
 async function moveTo(page: Page, name: RegExp) {
   await switcher(page).click();
@@ -61,7 +61,7 @@ test("a session that ends closes everything it had open", async ({
   await expect(page.getByText("Compare three papers")).toBeVisible();
   world.session = null;
   await catchUp(page);
-  await expect(page.getByText(/Your session ended/)).toBeVisible();
+  await expect(page.getByText(/Your session has expired/)).toBeVisible();
   await expect(page.getByText("Compare three papers")).toHaveCount(0);
 });
 
@@ -91,14 +91,14 @@ test("moving on shows one Workspace's work and none of the other's", async ({
   await expect(page.getByText("Plan my holiday")).toBeVisible();
   await expect(page.getByText("Compare three papers")).toHaveCount(0);
   await page.goto(`/w/${personalId}/tasks?new=true`);
-  await page.getByLabel("What should be done?").fill("Only for me");
+  await page.getByLabel("Describe your Goal").fill("Only for me");
   await page.keyboard.press("Escape");
   await moveTo(page, /^Research/);
   await expect(page.getByText("Compare three papers")).toBeVisible();
   await expect(page.getByText("Plan my holiday")).toHaveCount(0);
   // A draft written in one Workspace stays there too.
   await page.getByRole("link", { name: "New Task" }).first().click();
-  await expect(page.getByLabel("What should be done?")).toHaveValue("");
+  await expect(page.getByLabel("Describe your Goal")).toHaveValue("");
 });
 
 test("someone who is no Member learns nothing about a place", async ({
@@ -109,15 +109,15 @@ test("someone who is no Member learns nothing about a place", async ({
   signInAs(world, member);
   await page.goto(`/w/${personalId}/tasks`);
   await expect(
-    page.getByRole("heading", { name: "This Workspace is not open to you" }),
+    page.getByRole("heading", { name: "Workspace unavailable" }),
   ).toBeVisible();
   await expect(page.getByText("Aki")).toHaveCount(0);
   await page.goto(`/t/${personalTenant}/settings`);
   await expect(
-    page.getByRole("heading", { name: "This Tenant is not open to you" }),
+    page.getByRole("heading", { name: "Tenant unavailable" }),
   ).toBeVisible();
   await expect(page.getByText("Aki")).toHaveCount(0);
-  await page.getByRole("link", { name: "Open another Workspace" }).click();
+  await page.getByRole("link", { name: "Switch Workspace" }).click();
   await expect(page).toHaveURL(/\/w\/[^/]+\/tasks$/);
 });
 
@@ -129,9 +129,9 @@ test.describe("one person alone", () => {
     world,
   }) => {
     await page.goto(`/w/${personalId}/tasks`);
-    await page.getByRole("button", { name: "Account settings" }).last().click();
-    await page.getByRole("button", { name: "Use with other people" }).click();
-    const form = dialog(page, "New Shared Tenant");
+    await page.getByRole("button", { name: "Account" }).last().click();
+    await page.getByRole("button", { name: "Collaborate with a team" }).click();
+    const form = dialog(page, "Create Shared Tenant");
     await form.getByLabel("Name").fill("Reading group");
     await form.getByLabel("Monthly Tenant Budget").fill("25");
     await form.getByRole("button", { name: "Create Tenant" }).click();
@@ -148,10 +148,10 @@ test.describe("one person alone", () => {
       },
     ]);
     // Nobody's subscription pays for others, so it needs a key of its own.
-    await page.getByLabel("What should be done?").fill("Read one book");
-    await page.getByRole("button", { name: "Start Task" }).click();
+    await page.getByLabel("Describe your Goal").fill("Read one book");
+    await page.getByRole("button", { name: "Launch Task" }).click();
     await expect(page.locator("#main")).toContainText(
-      "Nobody's own subscription is used.",
+      "Personal subscriptions are never used.",
     );
   });
 
@@ -162,10 +162,12 @@ test.describe("one person alone", () => {
     await page.goto(`/t/${personalTenant}/settings`);
     await expect(page.getByRole("heading", { name: "Members" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Delete/ })).toHaveCount(0);
-    await page.getByRole("button", { name: "New Workspace" }).click();
-    const form = dialog(page, "New Workspace");
+    await page.getByRole("button", { name: "Create Workspace" }).click();
+    const form = dialog(page, "Create Workspace");
     await expect(form.getByRole("radio")).toHaveCount(0);
-    await expect(form.getByLabel("Learn from finished Tasks")).toBeChecked();
+    await expect(
+      form.getByLabel("Enable Dreaming on completed Tasks"),
+    ).toBeChecked();
     await form.getByLabel("Name").fill("Taxes");
     await form.getByRole("button", { name: "Create Workspace" }).click();
     await expect(switcher(page)).toHaveAccessibleName(/Taxes$/);
@@ -183,9 +185,11 @@ test("a new Workspace of a Shared Tenant can be for a few, and learns nothing by
   world,
 }) => {
   await page.goto(settings());
-  await page.getByRole("button", { name: "New Workspace" }).click();
-  const form = dialog(page, "New Workspace");
-  await expect(form.getByLabel("Learn from finished Tasks")).not.toBeChecked();
+  await page.getByRole("button", { name: "Create Workspace" }).click();
+  const form = dialog(page, "Create Workspace");
+  await expect(
+    form.getByLabel("Enable Dreaming on completed Tasks"),
+  ).not.toBeChecked();
   await form.getByLabel("Name").fill("Payroll");
   await form.getByRole("radio", { name: /^Restricted/ }).check();
   await form.getByLabel("Monthly Workspace Budget").fill("50");
@@ -221,7 +225,7 @@ test.describe("a Restricted Workspace", () => {
     await page.goto(`/w/${restrictedId}/tasks`);
     const main = page.locator("#main");
     await expect(
-      main.getByRole("heading", { name: "You have not joined this Workspace" }),
+      main.getByRole("heading", { name: "Membership required" }),
     ).toBeVisible();
     await expect(page.getByText("Review of Ren")).toHaveCount(0);
     for (const part of ["tasks", "memory", "files"])
@@ -232,7 +236,9 @@ test.describe("a Restricted Workspace", () => {
     const join = main.getByRole("button", { name: "Join Workspace" });
     await expect(join).toBeDisabled();
     await main
-      .getByLabel(/joining opens every Task, Artifact and note/)
+      .getByLabel(
+        /joining grants me read access to all existing Tasks, Artifacts, and Memory notes/,
+      )
       .check();
     await join.click();
     await expect(page.getByText("Review of Ren")).toBeVisible();
@@ -256,7 +262,7 @@ test.describe("a Restricted Workspace", () => {
     await expect(page.getByText("Peer review")).toHaveCount(0);
     await page.goto(`/w/${restrictedId}/tasks`);
     await expect(
-      page.getByRole("heading", { name: "This Workspace is not open to you" }),
+      page.getByRole("heading", { name: "Workspace unavailable" }),
     ).toBeVisible();
     await expect(page.getByText("Peer review")).toHaveCount(0);
   });
@@ -269,23 +275,23 @@ test.describe("a Restricted Workspace", () => {
     const row = page
       .getByRole("article")
       .filter({ has: page.getByRole("button", { name: "Peer review" }) });
-    await row.getByRole("button", { name: "Add someone" }).click();
-    const form = dialog(page, "Add to this Workspace");
+    await row.getByRole("button", { name: "Add member" }).click();
+    const form = dialog(page, "Add Member to Workspace");
     // Oneself joins on a page of its own, and Ren is in it already.
     await expect(
-      form.getByLabel("Person", { exact: true }).getByRole("option"),
-    ).toHaveText(["Choose a Member of the Tenant", "Mio"]);
-    await form.getByLabel("Person", { exact: true }).selectOption("Mio");
-    const add = form.getByRole("button", { name: "Add person" });
+      form.getByLabel("Member", { exact: true }).getByRole("option"),
+    ).toHaveText(["Select a Tenant Member", "Mio"]);
+    await form.getByLabel("Member", { exact: true }).selectOption("Mio");
+    const add = form.getByRole("button", { name: "Add member" });
     await expect(add).toBeDisabled();
-    await form.getByLabel(/^I understand that this person/).check();
+    await form.getByLabel(/^I acknowledge that this person/).check();
     await add.click();
     await expect(form).toBeHidden();
     await row.getByRole("button", { name: "Remove Ren" }).click();
     const confirm = dialog(page, "Remove Ren");
-    await expect(confirm).toContainText("They stay in the Tenant.");
+    await expect(confirm).toContainText("Tenant membership is unaffected.");
     await confirm
-      .getByRole("button", { name: "Remove from the Workspace" })
+      .getByRole("button", { name: "Remove from Workspace" })
       .click();
     await expect(row.getByRole("button", { name: "Remove Ren" })).toHaveCount(
       0,
@@ -303,15 +309,17 @@ test.describe("a Restricted Workspace", () => {
     const address = settings(`?workspace=${restrictedId}`);
     await page.goto(address);
     await expect(
-      page.getByText(/^Only an administrator who has joined this Workspace/),
+      page.getByText(
+        /^Only an Administrator who is already a Member of this Workspace/,
+      ),
     ).toBeVisible();
     await expect(page.getByRole("radio", { name: /^Open/ })).toBeDisabled();
     world.shelves[restrictedId].joined.push(world.session!.identity_id);
     await page.reload();
     await page.getByRole("radio", { name: /^Open/ }).check();
-    const save = page.getByRole("button", { name: "Save access" });
+    const save = page.getByRole("button", { name: "Update access" });
     await expect(save).toBeDisabled();
-    await page.getByLabel(/^I agree that all Members of the Tenant/).check();
+    await page.getByLabel(/^I acknowledge that opening this Workspace/).check();
     await save.click();
     await expect(save).toHaveCount(0);
     expect(world.requests).toEqual([
@@ -336,20 +344,19 @@ test.describe("people", () => {
     );
     world.shelves[restrictedId].joined = [];
     await page.goto(settings());
-    await page.getByRole("button", { name: "Invite someone" }).click();
-    const invite = dialog(page, "Invite to this Tenant");
+    await page.getByRole("button", { name: "Invite member" }).click();
+    const invite = dialog(page, "Invite to Tenant");
     // Nobody is invited as an Owner.
-    await expect(invite.getByLabel("Role").getByRole("option")).toHaveText([
-      "Member",
-      "Administrator",
-    ]);
+    await expect(
+      invite.getByLabel("Assigned role").getByRole("option"),
+    ).toHaveText(["Member", "Administrator"]);
     await invite.getByLabel("Peer review").check();
-    const create = invite.getByRole("button", { name: "Create invitation" });
+    const create = invite.getByRole("button", { name: "Generate invitation" });
     await expect(create).toBeDisabled();
-    await invite.getByLabel(/^I understand that this person/).check();
+    await invite.getByLabel(/^I acknowledge that this person/).check();
     await create.click();
     const link = invite.getByRole("textbox", {
-      name: "Send this link to the person you invite",
+      name: "Share this invitation link",
     });
     await expect(link).toHaveValue(/\/invitations\/invitation-\d+$/);
     const address = new URL(await link.inputValue()).pathname;
@@ -369,9 +376,9 @@ test.describe("people", () => {
     await expect(
       page.getByRole("heading", { name: "Join Kestrel Lab" }),
     ).toBeVisible();
-    await expect(page.locator("body")).toContainText("Aki invited you.");
+    await expect(page.locator("body")).toContainText("Invited by Aki.");
     await expect(page.locator("dd")).toContainText(["Member", "Peer review"]);
-    const join = page.getByRole("button", { name: "Join the Tenant" });
+    const join = page.getByRole("button", { name: "Accept & join" });
     await expect(join).toBeDisabled();
     await page.getByRole("checkbox").check();
     await join.click();
@@ -383,9 +390,7 @@ test.describe("people", () => {
 
     // It works once.
     await page.goto(address);
-    await expect(
-      page.getByText("This invitation no longer works"),
-    ).toBeVisible();
+    await expect(page.getByText("Invitation unavailable")).toBeVisible();
   });
 
   test("an invitation can wait", async ({ page, world }) => {
@@ -402,9 +407,9 @@ test.describe("people", () => {
     world,
   }) => {
     await page.goto(settings());
-    const own = page.getByLabel("Role of Aki");
+    const own = page.getByLabel("Role for Aki");
     await expect(own).toBeDisabled();
-    await page.getByLabel("Role of Mio").selectOption("Owner");
+    await page.getByLabel("Role for Mio").selectOption("Owner");
     // With a second Owner, the first may step down.
     await expect(own).toBeEnabled();
     await own.selectOption("Member");
@@ -413,7 +418,7 @@ test.describe("people", () => {
       page.getByRole("button", { name: "Delete Tenant" }),
     ).toHaveCount(0);
     await expect(
-      page.getByRole("button", { name: "Invite someone" }),
+      page.getByRole("button", { name: "Invite member" }),
     ).toHaveCount(0);
     expect(sentTo(world, "PATCH /api/tenants/:tenant/members/:member")).toEqual(
       [{ role: "owner" }, { role: "member" }],
@@ -435,9 +440,9 @@ test.describe("people", () => {
       ["Delete Tenant", 0],
     ] as const)
       await expect(page.getByRole("button", { name })).toHaveCount(count);
-    await page.getByRole("button", { name: "Invite someone" }).click();
+    await page.getByRole("button", { name: "Invite member" }).click();
     await expect(
-      dialog(page, "Invite to this Tenant").getByRole("option", {
+      dialog(page, "Invite to Tenant").getByRole("option", {
         name: "Administrator",
       }),
     ).toHaveCount(0);
@@ -447,12 +452,12 @@ test.describe("people", () => {
     signInAs(world, member);
     await page.goto(settings());
     await expect(page.getByText("Ren (you)")).toBeVisible();
-    await expect(page.getByLabel("Name of the Tenant")).toHaveCount(0);
-    for (const name of ["Invite someone", "New Workspace", "Remove Mio"])
+    await expect(page.getByLabel("Tenant name")).toHaveCount(0);
+    for (const name of ["Invite member", "Create Workspace", "Remove Mio"])
       await expect(page.getByRole("button", { name })).toHaveCount(0);
     await page.getByRole("button", { name: "Leave Kestrel Lab" }).click();
     await dialog(page, "Leave Kestrel Lab")
-      .getByRole("button", { name: "Leave the Tenant" })
+      .getByRole("button", { name: "Leave Tenant" })
       .click();
     await expect(page).toHaveURL(/\/w\/[^/]+\/tasks$/);
     await expect(page.getByText("Kestrel Lab")).toHaveCount(0);
@@ -470,27 +475,27 @@ test("removing a Member says that their Duties stop, and stops them", async ({
   await page.getByRole("button", { name: "Remove Ren" }).click();
   const confirm = dialog(page, "Remove Ren");
   await expect(confirm).toContainText(
-    "Duties they requested stop until someone takes them over.",
+    "Duties requested by this member will pause until reassigned.",
   );
-  await confirm.getByRole("button", { name: "Remove from the Tenant" }).click();
+  await confirm.getByRole("button", { name: "Remove member" }).click();
   await expect(confirm).toBeHidden();
   await expect(page.getByRole("button", { name: "Remove Ren" })).toHaveCount(0);
   await page.goto(`/w/${sharedId}/duties`);
   await expect(page.getByRole("article")).toContainText("Weekly reading list");
   await expect(
-    page.getByRole("button", { name: /^Take over/ }).first(),
+    page.getByRole("button", { name: /^Take ownership/ }).first(),
   ).toBeVisible();
 });
 
 test("names change where they are set", async ({ page }) => {
   await page.goto(settings(`?workspace=${sharedId}`));
-  await page.getByLabel("Name of the Workspace").fill("Reading");
+  await page.getByLabel("Workspace name").fill("Reading");
   await page
     .getByRole("article")
     .getByRole("button", { name: "Save", exact: true })
     .click();
   await expect(page.getByRole("link", { name: "Open Reading" })).toBeVisible();
-  await page.getByLabel("Name of the Tenant").fill("Heron Lab");
+  await page.getByLabel("Tenant name").fill("Heron Lab");
   await page.getByRole("button", { name: "Save", exact: true }).first().click();
   await expect(page.locator("#main h2").first()).toHaveText("Heron Lab");
 });
@@ -502,8 +507,12 @@ test.describe("the end of a place", () => {
     await page.goto(settings(`?workspace=${sharedId}`));
     await page.getByRole("button", { name: "Delete Workspace" }).click();
     const workspace = dialog(page, "Delete Research");
-    const remove = workspace.getByRole("button", { name: "Delete for good" });
-    const typed = workspace.getByLabel("Type the Workspace name to confirm");
+    const remove = workspace.getByRole("button", {
+      name: "Permanently delete",
+    });
+    const typed = workspace.getByLabel(
+      "Enter the Workspace name to confirm deletion",
+    );
     await typed.fill("research");
     await expect(remove).toBeDisabled();
     await typed.fill("Research");
@@ -514,16 +523,16 @@ test.describe("the end of a place", () => {
     await page.goto(settings());
     // A Tenant keeps its last Workspace.
     await page.getByRole("button", { name: "Peer review" }).click();
-    await expect(page.getByLabel("Name of the Workspace")).toBeVisible();
+    await expect(page.getByLabel("Workspace name")).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Delete Workspace" }),
     ).toHaveCount(0);
     await page.getByRole("button", { name: "Delete Tenant" }).click();
     const tenant = dialog(page, "Delete Kestrel Lab");
     await tenant
-      .getByLabel("Type the Tenant name to confirm")
+      .getByLabel("Enter the Tenant name to confirm deletion")
       .fill("Kestrel Lab");
-    await tenant.getByRole("button", { name: "Delete for good" }).click();
+    await tenant.getByRole("button", { name: "Permanently delete" }).click();
     await expect(page).toHaveURL(/\/w\/[^/]+\/tasks$/);
     expect(world.tenants.map(({ id }) => id)).not.toContain(sharedTenant);
   });

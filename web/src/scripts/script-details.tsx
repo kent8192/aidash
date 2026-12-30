@@ -11,20 +11,20 @@ import { ScriptDialog } from "./script-dialog";
 
 const text = localized(
   {
-    language: "Language",
-    source: "Source and examples",
-    packages: "Packages",
-    removeAction: "Delete Script",
+    language: "Runtime",
+    source: "Source code & test cases",
+    packages: "Dependencies",
+    removeAction: "Delete Script tool",
     removeBody:
-      "Agents can no longer run it, and a Duty that uses it stops. What it did so far stays.",
+      "Agents will no longer be able to invoke it, and any Duty referencing it will pause. Past execution logs remain intact.",
   },
   {
-    language: "言語",
-    source: "ソースと動作例",
-    packages: "パッケージ",
-    removeAction: "スクリプトを削除",
+    language: "ランタイム",
+    source: "ソースコード・テストケース",
+    packages: "依存パッケージ",
+    removeAction: "スクリプトツールを削除",
     removeBody:
-      "エージェントは使えなくなり、このスクリプトを使う職務は停止します。これまでの実行結果は残ります。",
+      "エージェントから呼び出せなくなり、このスクリプトを参照するデューティは停止します。過去の実行履歴は残ります。",
   },
 );
 

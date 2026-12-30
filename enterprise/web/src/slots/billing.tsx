@@ -12,34 +12,35 @@ import { billingQuery, troubleOf } from "../billing";
 const text = localized(
   {
     trouble: {
-      past_due: "Payment for this Tenant is overdue.",
-      suspended: "The subscription of this Tenant is suspended.",
-      canceled: "The subscription of this Tenant has ended.",
+      past_due: "Tenant payment is past due.",
+      suspended: "Tenant subscription is suspended.",
+      canceled: "Tenant subscription has been canceled.",
     },
     effect: {
-      past_due: "If it stays unpaid, no Run starts or resumes.",
-      suspended: "Runs at work can go on, but no Run starts or resumes.",
-      canceled: "Runs at work can go on, but no Run starts or resumes.",
+      past_due: "New Runs cannot start or resume until payment is settled.",
+      suspended: "Active Runs may finish, but no new Runs can start or resume.",
+      canceled: "Active Runs may finish, but no new Runs can start or resume.",
     },
-    update: "Update the payment method",
-    ask: (owner: string) => `${owner} can update the payment method.`,
-    askOwner: "An Owner of the Tenant can update the payment method.",
+    update: "Update billing method",
+    ask: (owner: string) => `Contact ${owner} to update the billing method.`,
+    askOwner: "Contact a Tenant Owner to update the billing method.",
     together: (sentences: string[]) => sentences.join(" "),
   },
   {
     trouble: {
-      past_due: "このテナントの支払いが遅れています。",
-      suspended: "このテナントのサブスクリプションは一時停止中です。",
-      canceled: "このテナントのサブスクリプションは終了しました。",
+      past_due: "このテナントのお支払いが延滞しています。",
+      suspended: "このテナントのサブスクリプションは停止中です。",
+      canceled: "このテナントのサブスクリプションは解約済みです。",
     },
     effect: {
-      past_due: "未払いのままだと、Run の開始と再開ができなくなります。",
-      suspended: "作業中の Run は続きますが、Run の開始と再開はできません。",
-      canceled: "作業中の Run は続きますが、Run の開始と再開はできません。",
+      past_due: "お支払いが完了するまで、新規 Run の開始・再開が停止します。",
+      suspended:
+        "実行中の Run は継続できますが、新規の開始・再開はできません。",
+      canceled: "実行中の Run は継続できますが、新規の開始・再開はできません。",
     },
-    update: "支払い方法を更新",
-    ask: (owner) => `支払い方法を更新できるのは ${owner} です。`,
-    askOwner: "支払い方法を更新できるのは、テナントのオーナーです。",
+    update: "お支払い方法を更新",
+    ask: (owner) => `お支払い方法の更新は ${owner} へご依頼ください。`,
+    askOwner: "お支払い方法の更新はテナントオーナーへご依頼ください。",
     together: (sentences) => sentences.join(""),
   },
 );

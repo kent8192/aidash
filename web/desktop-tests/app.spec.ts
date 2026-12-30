@@ -29,7 +29,7 @@ const test = inBrowser.extend<{ native: Native }>({
 });
 
 const account = (page: Page) =>
-  page.getByRole("button", { name: "Account settings" }).click();
+  page.getByRole("button", { name: "Account" }).click();
 const registry = `/t/${personalTenant}/registry?kind=connections`;
 const signIn = async (page: Page) => {
   await page.goto(registry);
@@ -47,7 +47,7 @@ test("an External Agent signs in through the browser and comes back by itself", 
 }) => {
   native.answers.external_agent_sign_in_wait = () => callback;
   await signIn(page);
-  await expect(page.getByText(/^aki@example.test since/)).toBeVisible();
+  await expect(page.getByText(/^aki@example.test connected/)).toBeVisible();
   expect(nativeCalls(native, "external_agent_sign_in_wait")).toEqual([
     {
       name: "external_agent_sign_in_wait",
@@ -64,7 +64,7 @@ test("an External Agent signs in through the browser and comes back by itself", 
 // Whatever keeps the app from listening, the person can bring the address.
 for (const reason of [
   "PORT_IN_USE",
-  "Cannot open the system browser",
+  "Unable to launch the default web browser.",
   "Command external_agent_sign_in_wait not allowed by ACL",
 ])
   test(`the address is pasted when the app cannot receive it: ${reason}`, async ({
@@ -78,11 +78,11 @@ for (const reason of [
     await signIn(page);
     // This window opens no other page, so it hands over the address.
     await expect(
-      page.getByRole("textbox", { name: "Open this address in your browser" }),
+      page.getByRole("textbox", { name: "Open this URL in your web browser" }),
     ).toHaveValue("https://claude-code.example.test/authorize");
-    await page.getByLabel("Address of that page").fill(callback);
-    await page.getByRole("button", { name: "Finish sign-in" }).click();
-    await expect(page.getByText(/^aki@example.test since/)).toBeVisible();
+    await page.getByLabel("Redirect callback URL").fill(callback);
+    await page.getByRole("button", { name: "Complete sign-in" }).click();
+    await expect(page.getByText(/^aki@example.test connected/)).toBeVisible();
     expect(sentTo(world, posted)).toEqual([{ callback_url: callback }]);
   });
 
@@ -107,7 +107,10 @@ test.describe("with something that waits", () => {
       .poll(() => nativeCalls(native, "show_waiting").at(-1)?.args)
       .toEqual({
         count: 5,
-        notice: { title: "Consent to a call", body: "Compare three papers" },
+        notice: {
+          title: "External call approval",
+          body: "Compare three papers",
+        },
       });
     const told = nativeCalls(native, "show_waiting").length;
     await catchUp(page);
@@ -121,7 +124,7 @@ test.describe("with something that waits", () => {
 
   test("a refused notification disturbs nothing", async ({ page, native }) => {
     native.answers.show_waiting = () => {
-      throw new Error("Cannot show the notification");
+      throw new Error("Unable to display OS notification.");
     };
     await page.goto("/inbox");
     await expect(page.locator("#main").getByRole("link")).toHaveCount(4);
@@ -143,23 +146,23 @@ test("servers live in the account menu, and looking at them changes none", async
   await expect(
     page.getByRole("button", { name: "Connect to Work" }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Add or remove servers…" }).click();
+  await page.getByRole("button", { name: "Manage servers…" }).click();
   const servers = page.getByRole("dialog", { name: "Servers" });
   await expect(servers).toContainText("Connected");
   await servers.getByRole("button", { name: "Close" }).click();
   expect(nativeCalls(native, "select_connection")).toEqual([]);
 
   native.answers.save_connection = () => {
-    throw new Error("Enter a valid Aidash origin URL");
+    throw new Error("Enter a valid Aidash server URL.");
   };
   await page.evaluate(() => (localStorage["aidash-locale"] = "ja-JP"));
   await page.reload();
-  await page.getByRole("button", { name: "アカウント設定" }).click();
-  await page.getByRole("button", { name: "サーバーを追加・削除…" }).click();
-  await page.getByLabel("名前", { exact: true }).fill("Lab");
+  await page.getByRole("button", { name: "アカウント" }).click();
+  await page.getByRole("button", { name: "サーバーを管理…" }).click();
+  await page.getByLabel("表示名", { exact: true }).fill("Lab");
   await page.getByRole("button", { name: "保存して接続" }).click();
   await expect(page.getByRole("dialog").getByRole("alert")).toHaveText(
-    "Aidash サーバーの URL を正しく入力してください。",
+    "有効な Aidash サーバーのオリジン URL を入力してください。",
   );
 });
 
@@ -167,11 +170,11 @@ test("the first start asks for a server", async ({ page, native, baseURL }) => {
   native.settings = { profiles: [], selected: null };
   await page.goto("/");
   await expect(
-    page.getByRole("heading", { name: "Connect to Aidash" }),
+    page.getByRole("heading", { name: "Connect to an Aidash server" }),
   ).toBeVisible();
-  await page.getByLabel("Name", { exact: true }).fill("Lab");
-  await page.getByLabel("URL").fill(baseURL!);
-  await page.getByRole("button", { name: "Save and connect" }).click();
+  await page.getByLabel("Label", { exact: true }).fill("Lab");
+  await page.getByLabel("Server URL").fill(baseURL!);
+  await page.getByRole("button", { name: "Save & connect" }).click();
   await expect(page).toHaveURL(/\/w\/[^/]+\/tasks$/);
   expect(native.settings.selected).toBe("server-0");
 });
@@ -183,16 +186,18 @@ test.describe("with an invitation", () => {
     await page.goto(`/w/${sharedId}/tasks`);
     await account(page);
     await page
-      .getByRole("button", { name: "Paste an invitation link" })
+      .getByRole("button", { name: "Join via invitation link" })
       .click();
-    const field = page.getByRole("textbox", { name: "Invitation link" });
+    const field = page.getByRole("textbox", { name: "Invitation URL" });
     await field.fill("https://elsewhere.example.test/invitations/abc");
     await expect(page.getByRole("dialog").getByRole("status")).toContainText(
       "https://elsewhere.example.test",
     );
     await field.fill(`${baseURL}/invitations/${invitationToken}`);
-    await page.getByRole("button", { name: "Open the invitation" }).click();
+    await page.getByRole("button", { name: "Continue to invitation" }).click();
     await expect(page).toHaveURL(`/invitations/${invitationToken}`);
-    await expect(page.getByRole("button", { name: "Join" })).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Accept & join" }),
+    ).toBeVisible();
   });
 });

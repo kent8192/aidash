@@ -48,18 +48,20 @@ test("every note stands on the same footing, whoever wrote it", async ({
     "OCR trap",
     "Citation style",
   ]);
-  await expect(page.getByText(/no note counts as proven/)).toBeVisible();
   await expect(
-    page.getByText(/Nothing is handed to an Agent at the start/),
+    page.getByText(/carry no authority to alter Goals/),
+  ).toBeVisible();
+  await expect(
+    page.getByText(/never auto-injected at Run start/),
   ).toBeVisible();
   for (const [index, who] of [
-    "Changed by an Agent",
-    "Changed by Dreaming",
-    "Changed by a person",
+    "Edited by Agent",
+    "Extracted by Dreaming",
+    "Edited by member",
   ].entries()) {
     await expect(notes.nth(index)).toContainText(who);
     await expect(
-      notes.nth(index).getByRole("button", { name: /^(Edit|Delete): / }),
+      notes.nth(index).getByRole("button", { name: /^(Edit|Delete) / }),
     ).toHaveCount(2);
     await expect(notes.nth(index).getByRole("button")).toHaveCount(2);
   }
@@ -67,7 +69,7 @@ test("every note stands on the same footing, whoever wrote it", async ({
     /verif|trusted|promot|pinned|certif|priority/i,
   );
   await expect(
-    notes.nth(1).getByRole("link", { name: "Source Task" }),
+    notes.nth(1).getByRole("link", { name: "Origin Task" }),
   ).toHaveAttribute("href", at(`tasks/${taskId}`));
 });
 
@@ -77,11 +79,11 @@ test("a search asks the Workspace's Memory", async ({ page, world }) => {
     note({ id: uuid(801), title: "OCR trap", body: "Page numbers restart." }),
   );
   await page.goto(at("library?kind=memory"));
-  await page.getByLabel("Search notes").fill("restart");
+  await page.getByLabel("Search Memory notes").fill("restart");
   await expect(page.getByRole("article")).toHaveCount(1);
   await expect(page.getByRole("article")).toContainText("OCR trap");
-  await page.getByLabel("Search notes").fill("nothing like it");
-  await expect(page.getByText("No note matches.")).toBeVisible();
+  await page.getByLabel("Search Memory notes").fill("nothing like it");
+  await expect(page.getByText("No notes match your search.")).toBeVisible();
 });
 
 test("a search returns the best matches and says when there are more", async ({
@@ -101,15 +103,15 @@ test("a search returns the best matches and says when there are more", async ({
   await page.goto(at("library?kind=memory"));
   const found = page.getByRole("article");
   await expect(found).toHaveCount(21);
-  await expect(found.first()).toContainText("Changed by Dreaming");
-  const more = page.getByText("More notes match.");
+  await expect(found.first()).toContainText("Extracted by Dreaming");
+  const more = page.getByText("Additional notes matched.");
   await expect(more).toHaveCount(0);
-  await page.getByLabel("Search notes").fill("scan");
+  await page.getByLabel("Search Memory notes").fill("scan");
   await expect(found).toHaveCount(20);
   await expect(more).toBeVisible();
   // A search does not say who wrote a note, and nothing makes it up.
   await expect(found.first()).not.toContainText(/Changed by|Source Task/);
-  await page.getByRole("button", { name: "Edit: Scan 3", exact: true }).click();
+  await page.getByRole("button", { name: "Edit Scan 3", exact: true }).click();
   const edit = dialog(page, "Edit note");
   await edit.getByLabel("Tags").fill("scans");
   await edit.getByRole("button", { name: "Save note" }).click();
@@ -119,21 +121,21 @@ test("a search returns the best matches and says when there are more", async ({
 
 test("people write, change and delete notes", async ({ page, world }) => {
   await page.goto(at("library?kind=memory"));
-  await page.getByRole("button", { name: "New note" }).first().click();
-  const form = dialog(page, "New note");
+  await page.getByRole("button", { name: "Create note" }).first().click();
+  const form = dialog(page, "Create note");
   await form.getByLabel("Title").fill("Archive");
-  await form.getByLabel("Note", { exact: true }).fill("It closes at 17:00.");
+  await form.getByLabel("Content", { exact: true }).fill("It closes at 17:00.");
   await form.getByLabel("Tags").fill("archive, hours, archive");
   await form.getByRole("button", { name: "Save note" }).click();
   await expect(form).toBeHidden();
-  await page.getByRole("button", { name: "Edit: Archive" }).click();
+  await page.getByRole("button", { name: "Edit Archive" }).click();
   const edit = dialog(page, "Edit note");
-  await edit.getByLabel("Note", { exact: true }).fill("It closes at 18:00.");
+  await edit.getByLabel("Content", { exact: true }).fill("It closes at 18:00.");
   await edit.getByRole("button", { name: "Save note" }).click();
   await expect(page.getByText("It closes at 18:00.")).toBeVisible();
-  await page.getByRole("button", { name: "Delete: Archive" }).click();
+  await page.getByRole("button", { name: "Delete Archive" }).click();
   await page.getByRole("button", { name: "Delete note" }).click();
-  await expect(page.getByText("No notes yet")).toBeVisible();
+  await expect(page.getByText("No Memory notes yet")).toBeVisible();
   const draft = { title: "Archive", tags: ["archive", "hours"] };
   expect(world.requests).toEqual([
     {
@@ -158,9 +160,9 @@ test("a note that moved meanwhile is read before it is replaced", async ({
   const kept = note();
   world.shelves[sharedId].notes.push(kept);
   await page.goto(at("library?kind=memory"));
-  await page.getByRole("button", { name: "Edit: Citation style" }).click();
+  await page.getByRole("button", { name: "Edit Citation style" }).click();
   const form = dialog(page, "Edit note");
-  await form.getByLabel("Note", { exact: true }).fill("Use footnotes.");
+  await form.getByLabel("Content", { exact: true }).fill("Use footnotes.");
   Object.assign(kept, { body: "Use author and year.", revision: 2 });
   const save = form.getByRole("button", { name: "Save note" });
   await save.click();
@@ -168,8 +170,8 @@ test("a note that moved meanwhile is read before it is replaced", async ({
   await expect(conflict).toContainText("Use author and year.");
   await expect(save).toBeDisabled();
   expect(kept.body).toBe("Use author and year.");
-  await conflict.getByRole("button", { name: "Go on with my changes" }).click();
-  await expect(form.getByLabel("Note", { exact: true })).toHaveValue(
+  await conflict.getByRole("button", { name: "Keep my edits" }).click();
+  await expect(form.getByLabel("Content", { exact: true })).toHaveValue(
     "Use footnotes.",
   );
   await save.click();
@@ -182,16 +184,16 @@ test("a note that moved meanwhile is read before it is replaced", async ({
 
 test("a Collection holds every save to its Rules", async ({ page, world }) => {
   await page.goto(at("library?kind=collections"));
-  await page.getByRole("button", { name: "New Collection" }).first().click();
-  const form = dialog(page, "New Collection");
+  await page.getByRole("button", { name: "Create Collection" }).first().click();
+  const form = dialog(page, "Create Collection");
   await form.getByLabel("Name").fill("Papers");
-  await form.getByLabel("Address").fill("papers");
-  await form.getByRole("button", { name: "Add a Rule" }).click();
-  await form.getByLabel("Field").fill("title");
-  await form.getByRole("button", { name: "Add a Rule" }).click();
-  await form.getByLabel("Field").nth(1).fill("title");
+  await form.getByLabel("Slug").fill("papers");
+  await form.getByRole("button", { name: "Add rule" }).click();
+  await form.getByLabel("Field path").fill("title");
+  await form.getByRole("button", { name: "Add rule" }).click();
+  await form.getByLabel("Field path").nth(1).fill("title");
   await form
-    .getByRole("combobox", { name: "Rule" })
+    .getByRole("combobox", { name: "Constraint" })
     .nth(1)
     .selectOption("Unique");
   await form.getByRole("button", { name: "Create Collection" }).click();
@@ -205,12 +207,12 @@ test("a Collection holds every save to its Rules", async ({ page, world }) => {
     ],
   });
 
-  await page.getByRole("button", { name: "New Record" }).first().click();
-  const editor = dialog(page, "New Record");
-  const json = editor.getByLabel("Data (JSON)");
+  await page.getByRole("button", { name: "Add Record" }).first().click();
+  const editor = dialog(page, "Add Record");
+  const json = editor.getByLabel("Payload (JSON)");
   const save = editor.getByRole("button", { name: "Save" });
   await json.fill("{ not json");
-  await expect(editor).toContainText("This is not a JSON object.");
+  await expect(editor).toContainText("Must be a valid JSON object ({…}).");
   await expect(save).toBeDisabled();
   await json.fill('{ "year": 2026 }');
   await save.click();
@@ -232,9 +234,9 @@ test("a Record save names its version and only what changed", async ({
   shelf.collections.push(collection());
   shelf.records.push(kept);
   await page.goto(at("library/collections/papers"));
-  await page.getByRole("button", { name: "Open: Paper 1" }).click();
+  await page.getByRole("button", { name: "Inspect: Paper 1" }).click();
   const editor = dialog(page, /^Edit Record/);
-  const json = editor.getByLabel("Data (JSON)");
+  const json = editor.getByLabel("Payload (JSON)");
   const save = editor.getByRole("button", { name: "Save" });
   await expect(save).toBeDisabled();
   await json.fill('{ "title": "Paper 1", "year": 2025 }');
@@ -247,7 +249,7 @@ test("a Record save names its version and only what changed", async ({
   await save.click();
   const conflict = editor.getByRole("alert");
   await expect(conflict).toContainText('"pages": 12');
-  await conflict.getByRole("button", { name: "Go on with my changes" }).click();
+  await conflict.getByRole("button", { name: "Keep my edits" }).click();
   // Both changes survive: theirs is in the stored Record, mine on top of it.
   await expect(json).toHaveValue(/"pages": 12/);
   await expect(json).toHaveValue(/"year": 2025/);
@@ -276,9 +278,9 @@ test("a save whose answer got lost takes effect once", async ({
   const shelf = world.shelves[sharedId];
   shelf.collections.push(collection());
   await page.goto(at("library/collections/papers"));
-  await page.getByRole("button", { name: "New Record" }).first().click();
-  const editor = dialog(page, "New Record");
-  await editor.getByLabel("Data (JSON)").fill('{ "title": "Paper 9" }');
+  await page.getByRole("button", { name: "Add Record" }).first().click();
+  const editor = dialog(page, "Add Record");
+  await editor.getByLabel("Payload (JSON)").fill('{ "title": "Paper 9" }');
   world.loseAnswerTo = "POST /api/workspaces/:ws/collections/:slug/records";
   const save = editor.getByRole("button", { name: "Save" });
   await save.click();
@@ -296,19 +298,19 @@ test("files go up in pieces and become versions of their path", async ({
 }) => {
   world.shelves[sharedId].artifacts.push(artifact());
   await page.goto(at("library"));
-  await expect(page.getByText("No files yet")).toBeVisible();
-  await page.getByLabel("Folder").fill("../outside");
-  await expect(page.getByLabel("Choose files")).toBeDisabled();
-  await page.getByLabel("Folder").fill("papers");
+  await expect(page.getByText("No files uploaded yet")).toBeVisible();
+  await page.getByLabel("Target folder").fill("../outside");
+  await expect(page.getByLabel("Select files")).toBeDisabled();
+  await page.getByLabel("Target folder").fill("papers");
   const send = (body: string) =>
-    page.getByLabel("Choose files").setInputFiles({
+    page.getByLabel("Select files").setInputFiles({
       name: "notes.md",
       mimeType: "text/markdown",
       buffer: Buffer.from(body),
     });
   await send("# First");
-  const uploads = page.getByRole("list", { name: "Uploads" });
-  await expect(uploads).toContainText("Stored");
+  const uploads = page.getByRole("list", { name: "Upload queue" });
+  await expect(uploads).toContainText("Uploaded");
   const row = page.getByRole("row", { name: /papers\/notes\.md/ });
   await expect(row).toContainText("7B");
   await send("# Second one");
@@ -330,7 +332,7 @@ test("files go up in pieces and become versions of their path", async ({
 
 test("an upload that cannot start says why", async ({ page, world }) => {
   await page.goto(at("library"));
-  await expect(page.getByText("No files yet")).toBeVisible();
+  await expect(page.getByText("No files uploaded yet")).toBeVisible();
   // Which paths are taken decides whether a file becomes a new version.
   world.loseAnswerTo = "GET /api/workspaces/:ws/files";
   const files = ["a.md", "b.md"].map((name) => ({
@@ -338,12 +340,14 @@ test("an upload that cannot start says why", async ({ page, world }) => {
     mimeType: "text/markdown",
     buffer: Buffer.from("# Note"),
   }));
-  await page.getByLabel("Choose files").setInputFiles(files);
-  const uploads = page.getByRole("list", { name: "Uploads" });
-  await expect(uploads.getByText("Not stored", { exact: true })).toHaveCount(2);
+  await page.getByLabel("Select files").setInputFiles(files);
+  const uploads = page.getByRole("list", { name: "Upload queue" });
+  await expect(uploads.getByText("Upload failed", { exact: true })).toHaveCount(
+    2,
+  );
   expect(world.requests).toEqual([]);
-  await page.getByLabel("Choose files").setInputFiles(files);
-  await expect(uploads.getByText("Stored", { exact: true })).toHaveCount(2);
+  await page.getByLabel("Select files").setInputFiles(files);
+  await expect(uploads.getByText("Uploaded", { exact: true })).toHaveCount(2);
 });
 
 test("a file opens on the spot and downloads", async ({ page, world }) => {
@@ -351,7 +355,7 @@ test("a file opens on the spot and downloads", async ({ page, world }) => {
   world.shelves[sharedId].files.push(stored);
   world.contents[`${stored.id}@${stored.version}`] = "# Reading notes\n";
   await page.goto(at("library"));
-  const table = page.getByRole("table", { name: "Files in this Workspace" });
+  const table = page.getByRole("table", { name: "Workspace files" });
   await table.getByRole("button", { name: "notes.md", exact: true }).click();
   await expect(
     page.getByRole("dialog").getByRole("heading", { name: "Reading notes" }),
@@ -368,7 +372,7 @@ test("an administrator turns Dreaming on where its notes are", async ({
 }) => {
   await page.goto(at("library?kind=memory"));
   const learn = page.getByRole("checkbox", {
-    name: "Learn from finished Tasks",
+    name: "Enable Dreaming on completed Tasks",
   });
   await expect(learn).not.toBeChecked();
   await learn.click();
@@ -379,7 +383,7 @@ test("an administrator turns Dreaming on where its notes are", async ({
   signInAs(world, member);
   await page.reload();
   await expect(
-    page.getByRole("button", { name: "New note" }).first(),
+    page.getByRole("button", { name: "Create note" }).first(),
   ).toBeVisible();
   await expect(learn.and(page.locator(":enabled"))).toHaveCount(0);
 });
@@ -403,16 +407,16 @@ test("collection_over_100_records_loads_and_searches_all_pages", async ({
     table.getByRole("cell", { name: `Paper #${number}`, exact: true });
   // One row more is the head.
   await expect(table.getByRole("row")).toHaveCount(151);
-  const search = page.getByRole("searchbox", { name: "Find a Record" });
+  const search = page.getByRole("searchbox", { name: "Filter Records" });
   for (const number of [1, 100, 101, 150]) {
     await search.fill(`#${number}`);
     await expect(row(number)).toBeVisible();
   }
 
   // A Record of a later page can be edited like any other.
-  await page.getByRole("button", { name: "Open: Paper #150" }).click();
+  await page.getByRole("button", { name: "Inspect: Paper #150" }).click();
   const editor = dialog(page, /^Edit Record/);
-  await editor.getByLabel("Data (JSON)").fill('{ "title": "Paper #150b" }');
+  await editor.getByLabel("Payload (JSON)").fill('{ "title": "Paper #150b" }');
   await editor.getByRole("button", { name: "Save" }).click();
   await expect(editor).toBeHidden();
   await expect(
@@ -420,9 +424,9 @@ test("collection_over_100_records_loads_and_searches_all_pages", async ({
   ).toBeVisible();
 
   await search.fill("");
-  await page.getByRole("button", { name: "New Record" }).first().click();
-  const added = dialog(page, "New Record");
-  await added.getByLabel("Data (JSON)").fill('{ "title": "Paper #151" }');
+  await page.getByRole("button", { name: "Add Record" }).first().click();
+  const added = dialog(page, "Add Record");
+  await added.getByLabel("Payload (JSON)").fill('{ "title": "Paper #151" }');
   await added.getByRole("button", { name: "Save" }).click();
   await expect(added).toBeHidden();
   await expect(row(151)).toBeVisible();

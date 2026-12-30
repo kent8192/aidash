@@ -7,21 +7,21 @@ import { leftFor, shareOf } from "./model";
 
 const text = localized(
   {
-    left: "Left for work",
-    limit: "Limit",
-    unlimited: "No limit",
-    spent: "Settled",
-    reserved: "Reserved",
-    headroom: "Kept for the Goal judge",
+    left: "Available for work",
+    limit: "Budget cap",
+    unlimited: "Unlimited",
+    spent: "Settled spend",
+    reserved: "In-flight reservation",
+    headroom: "Reserved for Goal Judge",
     credits: (amount: string) => `${amount} credits`,
   },
   {
-    left: "作業に使える残り",
+    left: "作業に利用可能な残額",
     limit: "上限",
     unlimited: "上限なし",
-    spent: "確定済み",
-    reserved: "予約中",
-    headroom: "ゴール判定用の確保分",
+    spent: "確定済み利用額",
+    reserved: "実行中の予約枠",
+    headroom: "ゴール判定用の確保枠",
     credits: (amount) => `${amount} クレジット`,
   },
 );

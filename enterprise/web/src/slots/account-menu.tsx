@@ -14,18 +14,18 @@ import type { AccountEntriesProps } from "@/slots/types";
 
 const text = localized(
   {
-    setUp: "Set up two-step verification",
-    inBrowser: "Two-step verification: set up in the browser",
+    setUp: "Configure 2-step verification",
+    inBrowser: "2-step verification (manage in browser)",
     steps:
-      "Sign in to Aidash there, open the account settings and choose “Set up two-step verification”.",
-    open: "Open Aidash",
+      'Sign in to Aidash in your browser, open Account settings, and select "Configure 2-step verification".',
+    open: "Open Aidash in browser",
   },
   {
     setUp: "2 段階認証を設定",
-    inBrowser: "2 段階認証: ブラウザで設定",
+    inBrowser: "2 段階認証（ブラウザで設定）",
     steps:
-      "ブラウザで Aidash にサインインし、アカウント設定の「2 段階認証を設定」を選んでください。",
-    open: "Aidash を開く",
+      "ブラウザ版 Aidash にサインインし、アカウント設定から「2 段階認証を設定」を選択してください。",
+    open: "ブラウザで Aidash を開く",
   },
 );
 

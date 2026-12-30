@@ -11,12 +11,12 @@ import { ArtifactLinks } from "./message";
 const text = localized(
   {
     older: (count: number) =>
-      count === 1 ? "1 earlier version" : `${count} earlier versions`,
-    all: (count: number) => `Show all ${count}`,
+      count === 1 ? "1 prior version" : `${count} prior versions`,
+    all: (count: number) => `Show all (${count})`,
   },
   {
-    older: (count) => `以前の版 ${count} 件`,
-    all: (count) => `${count} 件すべてを表示`,
+    older: (count) => `過去バージョン（${count} 件）`,
+    all: (count) => `全 ${count} 件を表示`,
   },
 );
 const FIRST = 8;

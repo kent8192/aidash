@@ -25,18 +25,19 @@ import { signInAs } from "../workspace-server.ts";
 
 const address = `/w/${sharedId}/tasks/${taskId}`;
 const say = "POST /api/workspaces/:ws/tasks/:task/messages";
-const log = (page: Page) => page.getByRole("log", { name: "Conversation" });
+const log = (page: Page) =>
+  page.getByRole("log", { name: "Task conversation" });
 const said = (page: Page, text: string) =>
   log(page).getByRole("article").filter({ hasText: text });
 const box = (page: Page) => page.getByRole("textbox", { name: "Message" });
 const send = (page: Page) => page.getByRole("button", { name: /^Send/ });
 const pane = (page: Page) =>
-  page.getByRole("complementary", { name: "Goal, outcomes and spending" });
+  page.getByRole("complementary", { name: "Goal, outcomes & budget" });
 const part = (page: Page, name: string) =>
   pane(page).getByRole("region", { name });
 const showBoard = (page: Page) =>
   page
-    .getByRole("group", { name: "Show" })
+    .getByRole("group", { name: "Filter view" })
     .getByRole("button", { name: /^Board/ })
     .click();
 
@@ -46,13 +47,13 @@ test("people and Agents share one conversation", async ({ page, world }) => {
   // The request heads it as revision 1; nobody approves a plan.
   await expect(log(page).getByRole("article")).toHaveCount(10);
   await expect(log(page).getByRole("article").first()).toContainText(
-    "Request, Goal revision 1",
+    "Initial request (Goal rev 1)",
   );
   // A mention names its Run instead of showing an id.
   await expect(log(page)).toContainText(
     "@Reader 1 did you check the appendix?",
   );
-  await expect(said(page, "Defect found by the Goal judge")).toContainText(
+  await expect(said(page, "Judge defect")).toContainText(
     "The answer leaves out paper 1.",
   );
 
@@ -60,12 +61,12 @@ test("people and Agents share one conversation", async ({ page, world }) => {
   await box(page).press("ControlOrMeta+Enter");
   await expect(said(page, "Please look at the sample sizes")).toHaveCount(1);
   await expect(box(page)).toHaveValue("");
-  const to = page.getByRole("combobox", { name: "To" });
-  await to.selectOption("Critic, by mention");
+  const to = page.getByRole("combobox", { name: "Audience" });
+  await to.selectOption("@Critic (mention)");
   await box(page).fill("Check table 2.");
   await send(page).click();
   await expect(log(page)).toContainText("@Critic Check table 2.");
-  await to.selectOption("Everyone, as a question");
+  await to.selectOption("Everyone (question)");
   await box(page).fill("Which paper is the newest?");
   await send(page).click();
   await expect(said(page, "Which paper is the newest?")).toContainText(
@@ -110,25 +111,25 @@ test("the Board is the same conversation without the small talk", async ({
   await expect(log(page)).not.toContainText("Yes, it repeats table 2.");
   // What is true now stands beside what was said then.
   await expect(said(page, "I read paper 2.")).toContainText(
-    /Reader 2, [34]:\d\d left/,
+    /Reader 2 \([34]:\d\d left\)/,
   );
   await expect(said(page, "Paper 3 has no control group")).toContainText(
-    "v2 is out",
+    "v2 available",
   );
   await expect(said(page, "did you check the appendix?")).toContainText(
     "1 reply",
   );
-  const kind = page.getByRole("combobox", { name: "Kind of entry" });
+  const kind = page.getByRole("combobox", { name: "Entry category" });
   await expect(kind.getByRole("option")).toHaveText([
-    "Every kind",
+    "All categories",
     "Announcement (1)",
-    "Exclusive work (1)",
-    "Progress (1)",
+    "Work Claim (1)",
+    "Progress update (1)",
     "Finding (1)",
     "Handover (1)",
     "Question (1)",
     "Candidate submitted (1)",
-    "Defect found by the Goal judge (1)",
+    "Judge defect (1)",
   ]);
   await kind.selectOption("Handover (1)");
   await expect(log(page).getByRole("article")).toHaveText([
@@ -143,24 +144,26 @@ test("a held piece of work shows its lease, its hard limit and who waits", async
   const shelf = busyTask(world);
   await page.goto(address);
   await showBoard(page);
-  await page.getByText("Exclusive work in progress (2)").click();
+  await page.getByText("Active Work Claims (2)").click();
   const held = page
     .getByRole("listitem")
     .filter({ hasText: "paper paper-2.pdf" });
-  await expect(held).toContainText(/Held by.*Reader 2/);
-  await expect(held).toContainText(/Lease\s*[34]:\d\d left/);
-  await expect(held).toContainText(/30-minute limit\s*2[67]:\d\d left/);
-  await expect(held).toContainText("Critic is next in line Reader 1");
+  await expect(held).toContainText(/Holder.*Reader 2/);
+  await expect(held).toContainText(/Lease window\s*[34]:\d\d left/);
+  await expect(held).toContainText(/30-min hard cap\s*2[67]:\d\d left/);
+  await expect(held).toContainText("Next: Critic Reader 1");
   // Progress cannot carry this one past thirty minutes.
   await expect(
     page.getByRole("listitem").filter({ hasText: "paper paper-1.pdf" }),
-  ).toContainText("Last lease: progress cannot extend it further.");
+  ).toContainText(
+    "Final window — cannot be renewed past the 30-minute hard cap.",
+  );
 
   // Progress renews the lease, and the holder's end hands the work on.
   const [first] = shelf.claims;
   Object.assign(first, { expires_at: minutes(5) });
   await catchUp(page);
-  await expect(held).toContainText(/Lease\s*4:\d\d left/);
+  await expect(held).toContainText(/Lease window\s*4:\d\d left/);
   shelf.claims.splice(
     0,
     1,
@@ -173,10 +176,10 @@ test("a held piece of work shows its lease, its hard limit and who waits", async
     }),
   );
   await catchUp(page);
-  await expect(held).toContainText(/Held by.*Critic/);
-  await expect(held).toContainText("Reader 1 is next in line");
+  await expect(held).toContainText(/Holder.*Critic/);
+  await expect(held).toContainText("Next: Reader 1");
   // Whoever announced it then, the Board says who holds the work now.
-  await expect(said(page, "I read paper 2.")).toContainText("Free to take");
+  await expect(said(page, "I read paper 2.")).toContainText("Available");
 });
 
 test("a lease that runs out frees the work without another request", async ({
@@ -187,10 +190,10 @@ test("a lease that runs out frees the work without another request", async ({
   shelf.claims.splice(0, 2, claim({ expires_at: minutes(1) }));
   await page.goto(address);
   await showBoard(page);
-  await page.getByText("Exclusive work in progress (1)").click();
+  await page.getByText("Active Work Claims (1)").click();
   await page.clock.runFor(61_000);
-  await expect(page.getByText("Exclusive work in progress (0)")).toBeVisible();
-  await expect(page.getByText(/Nobody holds exclusive work now/)).toBeVisible();
+  await expect(page.getByText("Active Work Claims (0)")).toBeVisible();
+  await expect(page.getByText(/No active Work Claims right now/)).toBeVisible();
 });
 
 test("a long conversation opens at its end and keeps the place", async ({
@@ -210,7 +213,7 @@ test("a long conversation opens at its end and keeps the place", async ({
   await expect(log(page).getByRole("article")).toHaveCount(200);
   await expect(said(page, "Note 250.")).toBeInViewport();
   const earlier = page.getByRole("button", {
-    name: "Show 50 earlier messages",
+    name: "Load 50 older messages",
   });
   await earlier.scrollIntoViewIfNeeded();
   await expect(said(page, "Note 51.")).toBeInViewport();
@@ -222,7 +225,7 @@ test("a long conversation opens at its end and keeps the place", async ({
   await catchUp(page);
   await expect(said(page, "Note 251.")).toHaveCount(1);
   await expect(said(page, "Note 51.")).toBeInViewport();
-  await page.getByRole("button", { name: "Jump to the latest" }).click();
+  await page.getByRole("button", { name: "Scroll to latest" }).click();
   await expect(said(page, "Note 251.")).toBeInViewport();
 });
 
@@ -232,18 +235,18 @@ test("only its own Agent replaces the submission being judged", async ({
 }) => {
   const shelf = busyTask(world);
   await page.goto(address);
-  const outcomes = part(page, "Outcomes");
+  const outcomes = part(page, "Deliverables & Artifacts");
   const card = (state: string) =>
     outcomes.getByRole("article").filter({ hasText: state });
   await expect(outcomes).toContainText(
-    "Only Reader 1 can replace this submission while it is judged.",
+    "Only Reader 1 can replace this active candidate during review.",
   );
-  const judged = card("Being judged");
-  await judged.getByText("Submitted answer").click();
+  const judged = card("Under review");
+  await judged.getByText("Proposed answer").click();
   await expect(judged).toContainText("The second paper has the best evidence.");
-  await expect(judged).toContainText(/Judgment 2.*Investigating/);
-  await expect(outcomes).toContainText("Number 1 in line");
-  await expect(card("Waiting for judgment")).toContainText("Reader 2");
+  await expect(judged).toContainText(/Judgment #2.*Evaluating/);
+  await expect(outcomes).toContainText("Queue #1");
+  await expect(card("Queued for review")).toContainText("Reader 2");
   // Nothing here lets a person certify, accept or replace a submission.
   await expect(
     page.getByRole("button", {
@@ -266,11 +269,11 @@ test("only its own Agent replaces the submission being judged", async ({
     }),
   );
   await catchUp(page);
-  await expect(outcomes).toContainText("Number 1 in line");
-  await expect(card("Waiting for judgment")).toContainText("Reader 2");
-  await outcomes.getByText("Earlier submissions (3)").click();
-  await expect(card("Discarded, still counted")).toContainText(
-    "Its Agent replaced it with a newer submission",
+  await expect(outcomes).toContainText("Queue #1");
+  await expect(card("Queued for review")).toContainText("Reader 2");
+  await outcomes.getByText("Previous candidates (3)").click();
+  await expect(card("Discarded (attempt counted)")).toContainText(
+    "Replaced by a newer submission from the same Run",
   );
 });
 
@@ -280,11 +283,11 @@ test("a defect says what is unmet, where, and how to see it", async ({
 }) => {
   busyTask(world);
   await page.goto(address);
-  const outcomes = part(page, "Outcomes");
-  await outcomes.getByText("Earlier submissions (2)").click();
+  const outcomes = part(page, "Deliverables & Artifacts");
+  await outcomes.getByText("Previous candidates (2)").click();
   const defect = outcomes
     .getByRole("listitem")
-    .filter({ hasText: "Unmet condition" });
+    .filter({ hasText: "Unmet requirement" });
   await expect(defect).toContainText("Compare all three papers.");
   await expect(
     defect.getByRole("button", { name: "comparison.md v1" }),
@@ -301,27 +304,27 @@ test("a met Goal adopts the submission, and the Task is over", async ({
 }) => {
   const shelf = busyTask(world);
   await page.goto(address);
-  const outcomes = part(page, "Outcomes");
-  await expect(outcomes).toContainText("Nothing is adopted yet.");
+  const outcomes = part(page, "Deliverables & Artifacts");
+  await expect(outcomes).toContainText("No Deliverable adopted yet.");
   endTask(shelf);
   await catchUp(page);
   const result = outcomes
     .getByRole("article")
-    .filter({ hasText: "Adopted result" });
+    .filter({ hasText: "Accepted Deliverable" });
   await expect(result).toContainText("The second paper has the best evidence.");
   await expect(
     result.getByRole("button", { name: "comparison.md v2" }),
   ).toBeVisible();
-  await result.getByText("Why it was accepted").click();
+  await result.getByText("Judgment rationale").click();
   await expect(result).toContainText("It compares all three papers.");
-  await result.getByRole("button", { name: "Read in full" }).click();
+  await result.getByRole("button", { name: "Expand" }).click();
   await expect(
-    page.getByRole("dialog", { name: "Adopted result" }),
+    page.getByRole("dialog", { name: "Accepted Deliverable" }),
   ).toContainText("The second paper has the best evidence.");
   await page.keyboard.press("Escape");
-  await expect(page.getByText("Goal met").first()).toBeVisible();
+  await expect(page.getByText("Completed").first()).toBeVisible();
   // Nobody reads a message to a finished Task, and nothing restarts it.
-  await expect(page.getByText(/This Task has ended/)).toBeVisible();
+  await expect(page.getByText(/This Task is closed/)).toBeVisible();
   await expect(box(page)).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: /^(Send|Revise Goal|Stop Task|Reply)/ }),
@@ -335,16 +338,20 @@ test("a new Goal takes effect only when the Requester approves it", async ({
   const shelf = busyTask(world);
   await page.goto(address);
   await said(page, "The answer leaves out paper 1.")
-    .getByRole("button", { name: /^More for the message/ })
+    .getByRole("button", { name: /^Message actions for/ })
     .click();
-  await page.getByRole("button", { name: "Use as Goal draft" }).click();
-  const revise = page.getByRole("dialog", { name: "Revise the Goal" });
-  await expect(revise).toContainText("Nothing changes until you approve it.");
-  const text = revise.getByLabel("Goal", { exact: true });
+  await page
+    .getByRole("button", { name: "Draft Goal revision from message" })
+    .click();
+  const revise = page.getByRole("dialog", { name: "Revise Goal" });
+  await expect(revise).toContainText(
+    "Nothing changes until you explicitly approve below.",
+  );
+  const text = revise.getByLabel("Goal statement", { exact: true });
   await expect(text).toHaveValue("The answer leaves out paper 1.");
   expect(world.requests).toEqual([]);
   await text.fill("Compare all three papers, paper 1 included.");
-  await revise.getByRole("button", { name: "Approve as revision 2" }).click();
+  await revise.getByRole("button", { name: "Approve as rev 2" }).click();
   await expect(revise).toBeHidden();
   expect(world.requests).toEqual([
     {
@@ -356,16 +363,16 @@ test("a new Goal takes effect only when the Requester approves it", async ({
     },
   ]);
   const section = part(page, "Goal");
-  await expect(section).toContainText("Revision 2");
-  await section.getByText("Earlier revisions").click();
+  await expect(section).toContainText("Rev 2");
+  await section.getByText("Revision history").click();
   await expect(section).toContainText("name the one with the best evidence");
   // What was submitted for revision 1 is no longer judged.
-  const outcomes = part(page, "Outcomes");
+  const outcomes = part(page, "Deliverables & Artifacts");
   await expect(
-    outcomes.getByText(`Earlier submissions (${shelf.candidates.length})`),
+    outcomes.getByText(`Previous candidates (${shelf.candidates.length})`),
   ).toBeVisible();
   await expect(
-    outcomes.getByText(/Submitted for Goal revision 1, which has been/),
+    outcomes.getByText(/Submitted against Goal rev 1, which was superseded/),
   ).toHaveCount(shelf.candidates.length);
 });
 
@@ -376,15 +383,17 @@ test("a Goal that moved meanwhile has to be read again", async ({
   const shelf = busyTask(world);
   await page.goto(address);
   await page.getByRole("button", { name: "Revise Goal" }).click();
-  const revise = page.getByRole("dialog", { name: "Revise the Goal" });
-  const text = revise.getByLabel("Goal", { exact: true });
-  const approve = revise.getByRole("button", { name: "Approve as revision 2" });
+  const revise = page.getByRole("dialog", { name: "Revise Goal" });
+  const text = revise.getByLabel("Goal statement", { exact: true });
+  const approve = revise.getByRole("button", { name: "Approve as rev 2" });
   await text.fill("My version.");
   const [task] = shelf.tasks;
   task.goals.push(goal({ revision: 2, text: "From another window." }));
   task.current_goal_revision = 2;
   await approve.click();
-  await expect(revise).toContainText("Someone revised the Goal");
+  await expect(revise).toContainText(
+    "The Goal was revised while this dialog was open.",
+  );
   await expect(approve).toBeDisabled();
   await expect(text).toHaveValue("My version.");
 });
@@ -397,14 +406,14 @@ test("another Member follows and talks, but does not steer", async ({
   signInAs(world, member);
   await page.goto(address);
   await expect(part(page, "Goal")).toContainText(
-    "Only the Requester changes the Goal.",
+    "Only the Task Requester can revise the Goal.",
   );
   await expect(
     page.getByRole("button", {
-      name: /^(Revise Goal|Stop Task|More for the message)/,
+      name: /^(Revise Goal|Stop Task|Message actions for)/,
     }),
   ).toHaveCount(0);
-  await expect(page.getByText("Change the limit of this Task")).toHaveCount(0);
+  await expect(page.getByText("Adjust Task budget cap")).toHaveCount(0);
   await box(page).fill("Hello from Ren");
   await send(page).click();
   await expect(said(page, "Hello from Ren")).toHaveCount(1);
@@ -419,12 +428,14 @@ test("stopping ends every Run and keeps what was published", async ({
   await page.getByRole("button", { name: "Stop Task" }).click();
   const confirm = page.getByRole("dialog", { name: "Stop this Task?" });
   await expect(confirm).toContainText(
-    "nothing takes back a call that already went out",
+    "already-dispatched external calls aren't undone",
   );
   await confirm.getByRole("button", { name: "Stop Task" }).click();
-  await expect(page.getByText(/This Task has ended/)).toBeVisible();
-  const outcomes = part(page, "Outcomes");
-  await expect(outcomes).toContainText("ended without an accepted result");
+  await expect(page.getByText(/This Task is closed/)).toBeVisible();
+  const outcomes = part(page, "Deliverables & Artifacts");
+  await expect(outcomes).toContainText(
+    "closed without an accepted Deliverable",
+  );
   await expect(
     outcomes.getByRole("button", { name: "book-skills v1" }),
   ).toBeVisible();
@@ -439,26 +450,26 @@ test("an exact Artifact version opens, downloads and never changes", async ({
 }) => {
   busyTask(world);
   await page.goto(address);
-  const outcomes = part(page, "Outcomes");
+  const outcomes = part(page, "Deliverables & Artifacts");
   await outcomes
     .getByRole("button", { name: "comparison.md v2" })
     .last()
     .click();
   const viewer = page.getByRole("dialog", { name: "comparison.md" });
   await expect(viewer).toContainText("The second paper has the best evidence.");
-  await viewer.getByText("Details").click();
+  await viewer.getByText("Metadata").click();
   await expect(viewer).toContainText(digest("1"));
   const download = page.waitForEvent("download");
   await viewer.getByRole("button", { name: "Download" }).click();
   expect((await download).suggestedFilename()).toBe("comparison.md");
   await page.keyboard.press("Escape");
-  await outcomes.getByText("1 earlier version").click();
+  await outcomes.getByText("1 prior version").click();
   await outcomes.getByRole("button", { name: "comparison.md v1" }).click();
   await expect(viewer).toContainText("A first draft.");
   await page.keyboard.press("Escape");
   // A folder that is a Plugin goes on to the Registry of the Tenant.
   await outcomes.getByRole("button", { name: "book-skills v1" }).click();
-  await page.getByRole("link", { name: "Save as a Plugin" }).click();
+  await page.getByRole("link", { name: "Import as Plugin" }).click();
   await expect(page).toHaveURL(
     new RegExp(`/t/${sharedTenant}/registry\\?.*artifact=${uuid(501)}`),
   );
@@ -478,12 +489,12 @@ test("many Artifacts show their newest first and the rest on demand", async ({
     }),
   );
   await page.goto(address);
-  const versions = part(page, "Outcomes").getByRole("button", {
+  const versions = part(page, "Deliverables & Artifacts").getByRole("button", {
     name: /^page-/,
   });
   await expect(versions).toHaveCount(8);
   await expect(versions.first()).toHaveText(/page-30\.md/);
-  await page.getByRole("button", { name: "Show all 30" }).click();
+  await page.getByRole("button", { name: "Show all (30)" }).click();
   await expect(versions).toHaveCount(30);
 });
 
@@ -493,12 +504,12 @@ test("the Requester changes what one Task may spend", async ({
 }) => {
   const shelf = busyTask(world);
   await page.goto(address);
-  const spending = part(page, "Spending");
-  await expect(spending).toContainText(/Left for work\s*2\.31 credits/);
-  await spending.getByText("Change the limit of this Task").click();
-  await spending.getByLabel("Limit in credits").fill("6");
-  await spending.getByRole("button", { name: "Save limit" }).click();
-  await expect(page.getByText("Saved")).toBeVisible();
+  const spending = part(page, "Budget & spend");
+  await expect(spending).toContainText(/Available for work\s*2\.31 credits/);
+  await spending.getByText("Adjust Task budget cap").click();
+  await spending.getByLabel("Task cap (credits)").fill("6");
+  await spending.getByRole("button", { name: "Update cap" }).click();
+  await expect(page.getByText("Budget cap updated")).toBeVisible();
   expect(world.requests).toEqual([
     {
       route: "PATCH /api/workspaces/:ws/tasks/:task",
@@ -506,9 +517,9 @@ test("the Requester changes what one Task may spend", async ({
     },
   ]);
   expect(shelf.tasks[0].budget_limit_nanocredits).toBe(6_000_000_000);
-  await spending.getByText("Agents and judgments").click();
-  await expect(spending).toContainText(/At most at once\s*8/);
-  await expect(spending).toContainText(/Judgments started\s*2 \/ 5/);
+  await spending.getByText("Runs & limits").click();
+  await expect(spending).toContainText(/Max concurrency\s*8/);
+  await expect(spending).toContainText(/Judgment attempts\s*2 \/ 5/);
 });
 
 test("on a phone the Goal and the outcomes are one button away", async ({
@@ -520,16 +531,16 @@ test("on a phone the Goal and the outcomes are one button away", async ({
   await page.goto(address);
   await expect(log(page)).toBeVisible();
   await expect(pane(page)).toHaveCount(0);
-  await page
-    .getByRole("button", { name: "Goal, outcomes and spending" })
-    .click();
+  await page.getByRole("button", { name: "Goal, outcomes & budget" }).click();
   const sheet = page.getByRole("dialog", {
-    name: "Goal, outcomes and spending",
+    name: "Goal, outcomes & budget",
   });
   await expect(sheet.getByRole("region", { name: "Goal" })).toContainText(
     "Compare the three papers",
   );
-  await expect(sheet.getByRole("region", { name: "Outcomes" })).toBeVisible();
+  await expect(
+    sheet.getByRole("region", { name: "Deliverables & Artifacts" }),
+  ).toBeVisible();
 });
 
 test.describe("one person alone", () => {

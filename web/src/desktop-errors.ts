@@ -7,152 +7,163 @@ import type { Locale } from "./ui.tsx";
  */
 export const japaneseErrors: Record<string, string> = {
   // main.rs
-  "Connection changed; operation cancelled":
-    "接続先が変わったため、操作を取り消しました。",
-  "Cannot open the system browser": "ブラウザーを開けませんでした。",
-  "Sign in to this Deployment to open a File preview":
-    "プレビューを開くには、このサーバーにサインインしてください。",
-  "Enter a connection name of at most 80 characters":
-    "名前は 80 文字以内で入力してください。",
-  "Remove a saved connection before adding another (limit 32)":
-    "保存できるサーバーは 32 件までです。追加する前に、使わないものを削除してください。",
-  "Unknown connection": "このサーバーは保存されていません。",
-  "Invalid authentication response; saved recovery credentials have been preserved":
-    "サーバーの応答を認証に使えませんでした。保存してある認証情報は残っています。",
-  "This Aidash server does not support desktop sign-in. Upgrade the server.":
-    "このサーバーは、デスクトップアプリからのサインインに対応していません。サーバーを更新してください。",
-  "Configure Google sign-in on the Aidash server first.":
-    "先にサーバーで Google によるサインインを設定してください。",
-  "Cannot bind the local sign-in callback":
-    "サインインの結果を受け取る準備ができませんでした。",
-  "Cannot read callback address":
-    "サインインの結果を受け取るアドレスを確認できませんでした。",
-  "Invalid desktop sign-in response":
-    "サーバーの応答をサインインに使えませんでした。",
+  "Server connection changed; request cancelled.":
+    "接続先サーバーが切り替わったため、処理をキャンセルしました。",
+  "Unable to launch the default web browser.":
+    "既定のブラウザを起動できませんでした。",
+  "Sign in to this server before opening a file preview.":
+    "ファイルプレビューを開くには、このサーバーへサインインしてください。",
+  "Server name must be 80 characters or fewer.":
+    "接続名は 80 文字以内で入力してください。",
+  "Maximum of 32 saved servers reached. Remove one before adding another.":
+    "保存できる接続先の上限（32 件）に達しています。不要な接続先を削除してから追加してください。",
+  "Selected server profile was not found.":
+    "指定された接続先が見つかりません。",
+  "Unrecognized authentication response; saved recovery credentials remain intact.":
+    "認証応答を処理できませんでした。保存済みの復旧用認証情報は保持されています。",
+  "This server doesn't support desktop sign-in yet. Upgrade Aidash Server to continue.":
+    "この Aidash サーバーはデスクトップサインインに対応していません。サーバーを最新版に更新してください。",
+  "Enable Google sign-in on the Aidash server before connecting.":
+    "先に Aidash サーバー側で Google サインインを有効化してください。",
+  "Failed to start local sign-in callback listener.":
+    "サインイン用ローカルコールバックの待機に失敗しました。",
+  "Unable to determine local callback address.":
+    "コールバック用アドレスの取得に失敗しました。",
+  "Received a malformed desktop sign-in payload from the server.":
+    "サーバーから不正なデスクトップサインイン応答が返されました。",
 
   // auth.rs
-  "Cannot initialize secure HTTP": "安全な通信を準備できませんでした。",
-  "Your saved Aidash session has expired or was revoked. Sign in again.":
-    "セッションが終了しました。もう一度サインインしてください。",
-  "Desktop refresh credentials require an HTTPS connection":
-    "サインインを保存できるのは、HTTPS のサーバーだけです。",
-  "Cannot reach Aidash. Check the connection and retry.":
-    "Aidash に接続できませんでした。通信を確認して、もう一度お試しください。",
-  "Aidash rejected the authentication request ({})":
-    "サーバーが認証の要求を拒否しました（{}）。",
-  "Incomplete Aidash response; retry the operation":
-    "サーバーの応答が途中で切れました。もう一度お試しください。",
-  "Aidash authentication response is too large":
-    "サーバーの認証の応答が大きすぎます。",
-  "Aidash returned an incompatible authentication response. Upgrade the server.":
-    "サーバーの認証の応答を読み取れませんでした。サーバーを更新してください。",
-  "Invalid sign-in URL": "サインインのアドレスが正しくありません。",
-  "The server sign-in URL does not match this connection. Use the server's configured public origin.":
-    "サインインのアドレスが、接続先と一致しません。サーバーに設定された公開アドレスで接続してください。",
-  "Cannot receive browser sign-in":
-    "ブラウザーからサインインの結果を受け取れませんでした。",
-  "Cannot read browser callback":
-    "ブラウザーから届いたサインインの結果を読み取れませんでした。",
-  "Cannot acknowledge callback": "ブラウザーに応答を返せませんでした。",
-  "Browser sign-in timed out. Please retry.":
-    "サインインの待ち時間が過ぎました。もう一度お試しください。",
-  "Sign-in cancelled by connection change":
-    "接続先が変わったため、サインインを取り消しました。",
+  "Failed to initialize HTTPS transport client.":
+    "HTTPS 通信クライアントの初期化に失敗しました。",
+  "Your Aidash session expired or was revoked. Please sign in again.":
+    "保存済みの Aidash セッションが期限切れまたは失効しました。再度サインインしてください。",
+  "Persisting desktop refresh credentials requires an HTTPS server.":
+    "サインイン状態を保持するには HTTPS 接続が必要です。",
+  "Unable to reach the Aidash server. Check your network and try again.":
+    "Aidash サーバーに到達できません。ネットワーク接続を確認して再試行してください。",
+  "Server rejected authentication ({}).":
+    "サーバーが認証リクエストを拒否しました（{}）。",
+  "Server response ended prematurely. Please retry.":
+    "サーバーからの応答が途中で中断されました。もう一度お試しください。",
+  "Authentication payload exceeded the maximum allowed size.":
+    "サーバーからの認証応答が許容サイズを超えています。",
+  "Server returned an incompatible authentication format. Upgrade Aidash Server.":
+    "サーバーの認証応答形式に互換性がありません。サーバーを更新してください。",
+  "Malformed sign-in URL.": "サインイン URL の形式が正しくありません。",
+  "Sign-in URL doesn't match this server's origin. Connect using the server's configured public URL.":
+    "サインイン URL が接続先と一致しません。サーバーに設定された公開オリジンを使用してください。",
+  "Failed to receive sign-in completion from browser.":
+    "ブラウザからのサインイン完了通知を受信できませんでした。",
+  "Unable to read browser callback parameters.":
+    "ブラウザからのコールバックデータを読み取れませんでした。",
+  "Failed to send confirmation response to browser.":
+    "ブラウザへのコールバック応答に失敗しました。",
+  "Browser sign-in timed out. Please try again.":
+    "ブラウザでのサインインがタイムアウトしました。もう一度お試しください。",
+  "Sign-in cancelled because the active server changed.":
+    "接続先の変更に伴いサインインをキャンセルしました。",
 
   // credentials.rs
-  "Unlock your OS credential store and retry. Saved credentials have been preserved.":
-    "OS のキーチェーンのロックを解除して、もう一度お試しください。保存してある認証情報は残っています。",
-  "The OS credential store is unavailable. Unlock it and retry; no plaintext fallback is used.":
-    "OS のキーチェーンを使えません。ロックを解除して、もう一度お試しください。暗号化せずに保存することはありません。",
-  "Cannot decode the saved credential; it has been preserved":
-    "保存してある認証情報を読み取れませんでした。情報は残っています。",
-  "Credential worker failed": "認証情報を処理できませんでした。",
-  "Persistent desktop sign-in requires an HTTPS connection":
-    "サインインを保存できるのは、HTTPS のサーバーだけです。",
-  "Cannot encode credential": "認証情報を保存できませんでした。",
+  "Unlock your OS keychain and retry. Existing credentials were kept intact.":
+    "OS のキーチェーンをロック解除して再試行してください。保存済みの認証情報は保持されています。",
+  "OS keychain is unavailable. Unlock it and retry (Aidash never falls back to plaintext storage).":
+    "OS のキーチェーンが利用できません。ロック解除後に再試行してください（平文での保存は行いません）。",
+  "Couldn't decode stored credential; existing entry was preserved.":
+    "保存済みの認証情報を復号できませんでした。既存データはそのまま保持されています。",
+  "Background credential helper encountered an error.":
+    "認証情報処理ワーカーでエラーが発生しました。",
+  "Saving desktop sign-in across restarts requires HTTPS.":
+    "永続的なデスクトップサインインには HTTPS 接続が必要です。",
+  "Failed to serialize credential for storage.":
+    "認証情報のシリアライズに失敗しました。",
 
   // profiles.rs
-  "Enter a valid Aidash origin URL":
-    "Aidash サーバーの URL を正しく入力してください。",
-  "HTTP IPv6 origins are unsupported by the desktop WebView. Use http://localhost, http://127.0.0.1, or an HTTPS origin with a valid certificate":
-    "IPv6 のアドレスには HTTP で接続できません。http://localhost か http://127.0.0.1、または有効な証明書がある HTTPS のアドレスを使ってください。",
-  "Use an HTTPS origin (HTTP is allowed only for localhost or 127.0.0.1), without a path or credentials":
-    "HTTPS の URL を、パスや認証情報を付けずに入力してください。HTTP を使えるのは localhost と 127.0.0.1 だけです。",
-  "Cannot read saved connections; the file has been preserved":
-    "保存してあるサーバーの一覧を読み取れませんでした。ファイルは残っています。",
-  "Cannot read saved connections":
-    "保存してあるサーバーの一覧を読み取れませんでした。",
-  "Invalid saved connection; the file has been preserved":
-    "保存してあるサーバーの一覧に、使えないものが含まれています。ファイルは残っています。",
-  "Invalid configuration directory":
-    "設定を保存するフォルダーが正しくありません。",
-  "Cannot create the connections directory":
-    "設定を保存するフォルダーを作成できませんでした。",
-  "Cannot save connections": "サーバーの一覧を保存できませんでした。",
-  "Cannot encode connections": "サーバーの一覧を保存できませんでした。",
-  "Cannot replace the connections file":
-    "サーバーの一覧を保存できませんでした。",
-  "Choose an Aidash connection": "接続するサーバーを選んでください。",
+  "Enter a valid Aidash server URL.":
+    "有効な Aidash サーバーのオリジン URL を入力してください。",
+  "HTTP IPv6 addresses aren't supported in the desktop WebView. Use http://localhost, http://127.0.0.1, or HTTPS.":
+    "デスクトップ WebView では HTTP の IPv6 オリジンを利用できません。http://localhost、http://127.0.0.1、または有効な証明書を持つ HTTPS オリジンを指定してください。",
+  "Use an HTTPS origin without paths or credentials (HTTP is permitted only for localhost or 127.0.0.1).":
+    "パスや認証情報を含まない HTTPS オリジンを入力してください（HTTP は localhost または 127.0.0.1 のみ許可されます）。",
+  "Unable to read saved servers; existing config file was preserved.":
+    "保存済みの接続先設定を読み込めませんでした。設定ファイルはそのまま保持されています。",
+  "Unable to read saved server list.":
+    "保存済みの接続先一覧を読み込めませんでした。",
+  "Saved server configuration is invalid; original file was preserved.":
+    "保存済みの接続先データに不正な項目があります。設定ファイルはそのまま保持されています。",
+  "App configuration directory path is invalid.":
+    "設定ディレクトリのパスが不正です。",
+  "Unable to create directory for saved server profiles.":
+    "接続先設定用ディレクトリを作成できませんでした。",
+  "Failed to write server profile configuration.":
+    "接続先一覧の保存に失敗しました。",
+  "Failed to serialize server profile list.":
+    "接続先一覧のエンコードに失敗しました。",
+  "Failed to update saved server profiles file.":
+    "接続先設定ファイルの更新に失敗しました。",
+  "Select an Aidash server to connect to.":
+    "接続先の Aidash サーバーを選択してください。",
 
   // preview.rs
-  "Aidash rejected the preview availability request ({})":
-    "サーバーがプレビューの確認を拒否しました（{}）。",
-  "Aidash preview availability response is too large":
-    "プレビューについての応答が大きすぎます。",
-  "Aidash returned incompatible preview availability. Upgrade the server.":
-    "プレビューについての応答を読み取れませんでした。サーバーを更新してください。",
-  "This Deployment has no preview domain":
-    "このサーバーには、プレビュー用のドメインが設定されていません。",
-  "Invalid preview URL": "プレビューの URL が正しくありません。",
-  "Preview URLs must use HTTPS": "プレビューの URL は HTTPS だけです。",
-  "Preview URLs must not carry credentials":
-    "プレビューの URL に認証情報を含めることはできません。",
-  "Preview URL has no host": "プレビューの URL にホスト名がありません。",
-  "Preview URL is not on the configured preview domain":
-    "プレビューの URL が、設定されたプレビュー用のドメインのものではありません。",
-  "Preview URL is not a ticket":
-    "プレビューの URL は、このサーバーが発行したものではありません。",
+  "Server rejected preview availability check ({}).":
+    "プレビュー利用可否の確認がサーバーに拒否されました（{}）。",
+  "Preview availability payload exceeded the size limit.":
+    "プレビュー設定の応答データが許容サイズを超えています。",
+  "Server returned an incompatible preview configuration. Upgrade Aidash Server.":
+    "プレビュー設定の応答形式に互換性がありません。サーバーを更新してください。",
+  "This server doesn't have a preview domain configured.":
+    "このサーバーにはプレビュー用ドメインが設定されていません。",
+  "Malformed preview URL.": "プレビュー URL が不正です。",
+  "Preview URLs require HTTPS.":
+    "プレビュー URL は HTTPS である必要があります。",
+  "Preview URLs cannot contain embedded credentials.":
+    "プレビュー URL に認証情報を含めることはできません。",
+  "Preview URL is missing a hostname.":
+    "プレビュー URL にホスト名が含まれていません。",
+  "Preview URL doesn't match this server's configured preview domain.":
+    "プレビュー URL が設定済みのプレビュードメインと一致しません。",
+  "Preview URL doesn't contain a valid ticket.":
+    "プレビュー URL に有効なチケットが含まれていません。",
 
   // plan_connections.rs
-  "Plan authorization cancelled":
-    "ChatGPT プランへのサインインを取り消しました。",
-  "Plan authorization timed out. Please retry.":
-    "ChatGPT プランへのサインインの待ち時間が過ぎました。もう一度お試しください。",
-  "Cannot bind the Plan callback listener":
-    "ChatGPT プランへのサインインの結果を受け取る準備ができませんでした。",
-  "Cannot read Plan callback address":
-    "ChatGPT プランへのサインインの結果を受け取るアドレスを確認できませんでした。",
-  "Cancel an existing Plan authorization before starting another":
-    "ChatGPT プランへのサインインがすでに進行中です。取り消してから、もう一度始めてください。",
-  "Plan authorization already waiting":
-    "ChatGPT プランへのサインインは、すでに結果を待っています。",
-  "Invalid OpenAI Plan authorization URL for this listener":
-    "ChatGPT プランへのサインインのアドレスが正しくありません。",
-  "Cannot receive Plan callback":
-    "ChatGPT プランへのサインインの結果を受け取れませんでした。",
+  "ChatGPT Plan authorization was cancelled.":
+    "ChatGPT Plan の認証をキャンセルしました。",
+  "ChatGPT Plan authorization timed out. Please try again.":
+    "ChatGPT Plan の認証がタイムアウトしました。もう一度お試しください。",
+  "Failed to start local callback listener for ChatGPT Plan.":
+    "ChatGPT Plan 認証用コールバックの待機に失敗しました。",
+  "Unable to determine local callback address for ChatGPT Plan.":
+    "ChatGPT Plan 認証用コールバックアドレスを取得できませんでした。",
+  "A ChatGPT Plan authorization is already in progress. Cancel it before starting a new one.":
+    "別の ChatGPT Plan 認証が進行中です。先にキャンセルしてから再実行してください。",
+  "Already waiting for a ChatGPT Plan authorization callback.":
+    "ChatGPT Plan の認証応答をすでに待機しています。",
+  "OpenAI Plan authorization URL doesn't match this listener.":
+    "このリスナーに対して無効な OpenAI Plan 認証 URL です。",
+  "Failed to receive ChatGPT Plan authorization callback.":
+    "ChatGPT Plan の認証コールバックを受信できませんでした。",
 
   // external_agent_sign_in.rs
-  "External Agent sign-in cancelled":
-    "外部エージェントへのサインインを取り消しました。",
-  "External Agent sign-in timed out. Please retry.":
-    "外部エージェントへのサインインの待ち時間が過ぎました。もう一度お試しください。",
+  "External Agent sign-in was cancelled.":
+    "外部エージェントへのサインインをキャンセルしました。",
+  "External Agent sign-in timed out. Please try again.":
+    "外部エージェントへのサインインがタイムアウトしました。もう一度お試しください。",
   PORT_IN_USE:
-    "サインインの結果を受け取るポートを、ほかのプログラムが使っています。",
-  "Invalid External Agent authorization URL":
-    "外部エージェントへのサインインのアドレスが正しくありません。",
-  "Cannot bind the External Agent callback listener":
-    "外部エージェントへのサインインの結果を受け取る準備ができませんでした。",
-  "Cancel an existing External Agent sign-in before starting another":
-    "外部エージェントへのサインインがすでに進行中です。取り消してから、もう一度始めてください。",
-  "Cannot receive External Agent callback":
-    "外部エージェントへのサインインの結果を受け取れませんでした。",
+    "サインイン用コールバックポートが他のプロセスに使用されています。",
+  "Malformed External Agent authorization URL.":
+    "外部エージェントの認証 URL が不正です。",
+  "Failed to start local callback listener for External Agent sign-in.":
+    "外部エージェント認証用コールバックの待機に失敗しました。",
+  "An External Agent sign-in is already in progress. Cancel it first.":
+    "別の外部エージェントサインインが進行中です。先にキャンセルしてから再実行してください。",
+  "Failed to receive External Agent sign-in callback.":
+    "外部エージェントの認証コールバックを受信できませんでした。",
 
   // notices.rs
-  "Cannot show the notification": "通知を表示できませんでした。",
+  "Unable to display OS notification.": "OS 通知を表示できませんでした。",
 };
 /** The one text that is a code rather than words. */
 const PORT_IN_USE =
-  "Another program uses the port that receives the result of the sign-in.";
+  "The local callback port required for sign-in is already occupied by another process.";
 
 /** Puts an error of the native side into the language of the interface. */
 export function explainNative(message: string, locale: Locale): string {

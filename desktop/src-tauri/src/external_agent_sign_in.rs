@@ -20,8 +20,8 @@ use tokio::{
 use zeroize::Zeroizing;
 
 const LIFETIME: Duration = Duration::from_secs(300);
-const CANCELLED: &str = "External Agent sign-in cancelled";
-const TIMED_OUT: &str = "External Agent sign-in timed out. Please retry.";
+const CANCELLED: &str = "External Agent sign-in was cancelled.";
+const TIMED_OUT: &str = "External Agent sign-in timed out. Please try again.";
 const PORT_IN_USE: &str = "PORT_IN_USE";
 const FORBIDDEN_CALLBACK_KEYS: [&str; 4] = ["access_token", "refresh_token", "id_token", "token"];
 
@@ -89,7 +89,7 @@ struct Authorization {
 
 impl Authorization {
 	fn parse(harness: &str, value: &str) -> Result<Self, String> {
-		let invalid = || "Invalid External Agent authorization URL".to_string();
+		let invalid = || "Malformed External Agent authorization URL.".to_string();
 		let rules = vendor_rules(harness).ok_or_else(invalid)?;
 		if !bounded(value, 8192) {
 			return Err(invalid());
@@ -210,7 +210,8 @@ impl Relay {
 				if error.kind() == ErrorKind::AddrInUse {
 					PORT_IN_USE.to_string()
 				} else {
-					"Cannot bind the External Agent callback listener".to_string()
+					"Failed to start local callback listener for External Agent sign-in."
+						.to_string()
 				}
 			})?;
 		let ipv6 = if authorization.callback_host == "localhost" {
@@ -226,7 +227,7 @@ impl Relay {
 			let mut entries = self.entries.lock().unwrap();
 			if entries.len() >= 4 && !entries.contains_key(id) {
 				return Err(
-					"Cancel an existing External Agent sign-in before starting another".into(),
+					"An External Agent sign-in is already in progress. Cancel it first.".into(),
 				);
 			}
 			if let Some(previous) = entries.insert(id.to_owned(), cancel_tx) {
@@ -311,7 +312,7 @@ async fn accept_any(
 		},
 		None => ipv4.accept().await.map(|(socket, _)| socket),
 	}
-	.map_err(|_| "Cannot receive External Agent callback".to_string())
+	.map_err(|_| "Failed to receive External Agent sign-in callback.".to_string())
 }
 
 async fn receive(

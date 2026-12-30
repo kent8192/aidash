@@ -6,14 +6,14 @@ export const libraryCopy = localized<{
   kinds: Record<LibraryKind, string>;
 }>(
   {
-    show: "What to show",
+    show: "Library section",
     kinds: { files: "Files", memory: "Memory", collections: "Collections" },
   },
   {
-    show: "表示する種類",
+    show: "表示カテゴリ",
     kinds: {
       files: "ファイル",
-      memory: "メモリー",
+      memory: "メモリ",
       collections: "コレクション",
     },
   },

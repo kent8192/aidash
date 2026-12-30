@@ -50,7 +50,7 @@ test.describe("the list", () => {
     const names = page.getByRole("article").getByRole("heading");
     await expect(names.first()).toHaveText("slack");
     await expect(
-      page.getByRole("heading", { name: "Needs attention" }),
+      page.getByRole("heading", { name: "Needs action" }),
     ).toBeVisible();
     await page.getByRole("searchbox").fill("claude code");
     await expect(names).toHaveText(["Critic"]);
@@ -81,7 +81,7 @@ test.describe("the list", () => {
     ).toHaveCount(0);
     await page.getByRole("button", { name: "Run count-papers v1" }).click();
     await dialog(page, "Run count-papers v1")
-      .getByRole("button", { name: "Run", exact: true })
+      .getByRole("button", { name: "Execute", exact: true })
       .click();
     await expect.poll(() => world.requests.length).toBe(1);
   });
@@ -98,16 +98,18 @@ test("an Agent is a peer with a Model, Skills, Plugins and tools", async ({
     plugin({ id: uuid(901), package: { name: "not-enabled-yet" } }),
   ];
   await page.goto(at("agents"));
-  await page.getByRole("button", { name: "New Agent" }).click();
-  const form = dialog(page, "New Agent");
+  await page.getByRole("button", { name: "Create Agent" }).click();
+  const form = dialog(page, "Create Agent");
   await expect(form).not.toContainText("not-enabled-yet");
   await form.getByLabel("Name").fill("Writer");
   await form.getByLabel("Model", { exact: true }).selectOption("GPT-6.3");
-  await form.getByLabel("What it is good at").fill("Finds weak arguments.");
-  await form.getByLabel("Instructions").fill("Read what peers publish first.");
+  await form.getByLabel("Specialty summary").fill("Finds weak arguments.");
+  await form
+    .getByLabel("System instructions")
+    .fill("Read what peers publish first.");
   await form.getByLabel("cite-sources").check();
   await form.getByLabel(/^book-skills/).check();
-  await form.getByText("Default tools").first().click();
+  await form.getByText("Built-in tools").first().click();
   await form.getByRole("checkbox", { name: /plugin_check/ }).uncheck();
   await form.getByRole("button", { name: "Create Agent" }).click();
   await expect(form).toBeHidden();
@@ -131,18 +133,18 @@ test("an External Agent is made like any other, and works on a Task beside it", 
 }) => {
   world.registries[sharedTenant].connections.push(anthropic);
   await page.goto(at("agents"));
-  await page.getByRole("button", { name: "New Agent" }).click();
-  const form = dialog(page, "New Agent");
+  await page.getByRole("button", { name: "Create Agent" }).click();
+  const form = dialog(page, "Create Agent");
   await form.getByLabel("Name").fill("Coder");
   await form.getByRole("radio", { name: /^Claude Code/ }).click();
   // A Shared Tenant pays with a Connection, never with somebody's own sign-in.
-  const payer = form.getByLabel("Paid through");
+  const payer = form.getByLabel("Billing source");
   await expect(payer.getByRole("option", { name: "anthropic" })).toHaveCount(1);
   await expect(form).not.toContainText("your own subscription");
   await payer.selectOption("anthropic");
-  await form.getByLabel("Model (optional)").fill("claude-opus-5-6");
-  await form.getByLabel("What it is good at").fill("Writes programs.");
-  await form.getByLabel("Instructions").fill("Test what you write.");
+  await form.getByLabel("Model identifier (optional)").fill("claude-opus-5-6");
+  await form.getByLabel("Specialty summary").fill("Writes programs.");
+  await form.getByLabel("System instructions").fill("Test what you write.");
   await form.getByRole("button", { name: "Create Agent" }).click();
   await expect(form).toBeHidden();
   await expect(row(page, "Coder")).toContainText("Claude Code");
@@ -157,9 +159,9 @@ test("an External Agent is made like any other, and works on a Task beside it", 
 
   await page.goto(`/w/${sharedId}/tasks?new=true`);
   await page
-    .getByRole("textbox", { name: /What should/ })
+    .getByRole("textbox", { name: /Describe your Goal/ })
     .fill("Write a parser.");
-  await page.getByRole("button", { name: "Start Task" }).click();
+  await page.getByRole("button", { name: "Launch Task" }).click();
   await expect(page).toHaveURL(/\/tasks\/0000/);
   await page.getByRole("tab", { name: "Activity" }).click();
   await page
@@ -178,8 +180,8 @@ test("an Agent can move to another engine", async ({ page, world }) => {
   await reader.getByRole("button", { name: "Edit Reader" }).click();
   const form = page.getByRole("dialog");
   await form.getByRole("radio", { name: /^Claude Code/ }).click();
-  await form.getByLabel("Paid through").selectOption("anthropic");
-  await form.getByRole("button", { name: /^Save/ }).click();
+  await form.getByLabel("Billing source").selectOption("anthropic");
+  await form.getByRole("button", { name: /^Publish/ }).click();
   await expect(form).toBeHidden();
   await expect(reader).toContainText("Claude Code");
   expect(registry.agents[0]).toMatchObject({
@@ -193,11 +195,11 @@ test("a Skill says when to use it, and goes away on request", async ({
   world,
 }) => {
   await page.goto(at("skills"));
-  await page.getByRole("button", { name: "New Skill" }).first().click();
-  const form = dialog(page, "New Skill");
+  await page.getByRole("button", { name: "Create Skill" }).first().click();
+  const form = dialog(page, "Create Skill");
   await form.getByLabel("Name").fill("read-a-table");
-  await form.getByLabel("When to use it").fill("A page holds a table.");
-  await form.getByLabel("Instructions").fill("Read it row by row.");
+  await form.getByLabel("Trigger condition").fill("A page holds a table.");
+  await form.getByLabel("Skill body").fill("Read it row by row.");
   await form.getByRole("button", { name: "Create Skill" }).click();
   await expect(form).toBeHidden();
   const made = await opened(page, "read-a-table");
@@ -224,14 +226,14 @@ test("a Connection names what it may reach, what it may do and where", async ({
   world,
 }) => {
   await page.goto(at("connections"));
-  await page.getByRole("button", { name: "Add a Connection" }).click();
-  const form = dialog(page, "Add a Connection");
-  const name = form.getByLabel("Name", { exact: true });
+  await page.getByRole("button", { name: "Add Connection" }).click();
+  const form = dialog(page, "Add Connection");
+  const name = form.getByLabel("Connection name", { exact: true });
   await name.fill("Paper index");
-  await form.getByLabel("Service").fill("papers");
-  const hosts = form.getByLabel("Hosts it may reach");
-  const add = form.getByRole("button", { name: "Add Connection" });
-  await form.getByLabel("Operations it may do").fill("papers.search");
+  await form.getByLabel("Provider").fill("papers");
+  const hosts = form.getByLabel("Allowed destination hosts");
+  const add = form.getByRole("button", { name: "Create Connection" });
+  await form.getByLabel("Permitted operations").fill("papers.search");
   await hosts.fill("*.papers.example");
   await expect(add).toBeDisabled();
   await hosts.fill("api.papers.example\nfiles.papers.example");
@@ -274,7 +276,7 @@ test("a Connection names what it may reach, what it may do and where", async ({
     .click();
   await page
     .getByRole("dialog")
-    .getByRole("button", { name: "Remove Connection" })
+    .getByRole("button", { name: "Delete Connection" })
     .click();
   await expect(row(page, "paper-index")).toHaveCount(0);
   await expect(row(page, "GitHub")).toBeVisible();
@@ -284,18 +286,20 @@ test("a Connection without a credential signs in at the service", async ({
   page,
 }) => {
   await page.goto(at("connections"));
-  await page.getByRole("button", { name: "Add a Connection" }).click();
-  const form = dialog(page, "Add a Connection");
-  await form.getByLabel("Name", { exact: true }).fill("Tracker");
-  await form.getByLabel("Service").fill("tracker");
-  await form.getByLabel("Hosts it may reach").fill("api.tracker.example");
-  await form.getByLabel("Operations it may do").fill("tickets.create");
-  await form.getByRole("button", { name: "Add Connection" }).click();
+  await page.getByRole("button", { name: "Add Connection" }).click();
+  const form = dialog(page, "Add Connection");
+  await form.getByLabel("Connection name", { exact: true }).fill("Tracker");
+  await form.getByLabel("Provider").fill("tracker");
+  await form
+    .getByLabel("Allowed destination hosts")
+    .fill("api.tracker.example");
+  await form.getByLabel("Permitted operations").fill("tickets.create");
+  await form.getByRole("button", { name: "Create Connection" }).click();
   await expect(
-    page.getByRole("link", { name: "Sign in at the service" }),
+    page.getByRole("link", { name: "Authorize with provider" }),
   ).toHaveAttribute("href", "https://service.example.test/authorize");
   await page.getByRole("button", { name: "Done" }).click();
-  await expect(row(page, "Tracker")).toContainText("Credential needed");
+  await expect(row(page, "Tracker")).toContainText("Awaiting credential");
 });
 
 test("a refused credential is replaced in place", async ({ page, world }) => {
@@ -303,12 +307,12 @@ test("a refused credential is replaced in place", async ({ page, world }) => {
   github.state = "needs_reconnection";
   await page.goto(at());
   const refused = await opened(page, "GitHub");
-  await refused.getByRole("button", { name: /credential: GitHub/ }).click();
+  await refused.getByRole("button", { name: /credential — GitHub/ }).click();
   const form = page.getByRole("dialog");
-  await form.getByLabel(/^API key or token/).fill("key-2");
-  await form.getByRole("button", { name: "Store credential" }).click();
+  await form.getByLabel(/API key or token$/).fill("key-2");
+  await form.getByRole("button", { name: "Save credential" }).click();
   await expect(form).toBeHidden();
-  await expect(page.getByText("Credential refused")).toHaveCount(0);
+  await expect(page.getByText("Credential invalid")).toHaveCount(0);
   expect(
     sentTo(world, "POST /api/tenants/:tenant/connections/:id/secret"),
   ).toEqual([expect.objectContaining({ credential: "key-2" })]);
@@ -320,12 +324,12 @@ test("an administrator adds a Model that a Connection pays for", async ({
   world,
 }) => {
   await page.goto(at("models"));
-  await page.getByRole("button", { name: "Add a Model" }).click();
-  const form = dialog(page, "Add a model");
-  await form.getByLabel("Paid through").selectOption("GitHub");
+  await page.getByRole("button", { name: "Add Model" }).click();
+  const form = dialog(page, "Add Model");
+  await form.getByLabel("Billing Connection").selectOption("GitHub");
   await form.getByLabel("Model ID").fill("openai/gpt-7");
-  await form.getByLabel("Name", { exact: true }).fill("GPT-7");
-  await form.getByRole("button", { name: "Add model" }).click();
+  await form.getByLabel("Display name", { exact: true }).fill("GPT-7");
+  await form.getByRole("button", { name: "Add Model" }).click();
   await expect(form).toBeHidden();
   await expect(row(page, "GPT-7")).toContainText("openai/gpt-7");
   expect(world.requests).toEqual([
@@ -358,12 +362,12 @@ test("a Shared Tenant never offers anybody's own sign-in", async ({
   for (const name of ["ChatGPT Plan", "Claude Code", "Codex", "Antigravity"])
     await expect(row(page, name)).toHaveCount(0);
   await page.goto(at("agents"));
-  await page.getByRole("button", { name: "New Agent" }).click();
+  await page.getByRole("button", { name: "Create Agent" }).click();
   await expect(
-    dialog(page, "New Agent")
+    dialog(page, "Create Agent")
       .getByLabel("Model", { exact: true })
       .getByRole("option"),
-  ).toHaveText(["Choose…", "GPT-6.3"]);
+  ).toHaveText(["Select…", "GPT-6.3"]);
 });
 
 test.describe("in a Personal Tenant", () => {
@@ -385,20 +389,20 @@ test.describe("in a Personal Tenant", () => {
       await page.goto(at("connections", personalTenant));
       const mine = await opened(page, "ChatGPT Plan");
       await expect(mine).toContainText(
-        "They do not switch to other credentials.",
+        "rather than falling back to other credentials.",
       );
-      await mine.getByRole("button", { name: "Connect ChatGPT" }).click();
+      await mine.getByRole("button", { name: "Connect ChatGPT Plan" }).click();
       const consent = context.waitForEvent("page");
-      await mine.getByRole("link", { name: "Continue in the browser" }).click();
+      await mine.getByRole("link", { name: "Continue in browser" }).click();
       await (await consent).close();
-      await mine.getByText("It does not finish by itself").click();
-      const address = mine.getByLabel("Address of that page");
+      await mine.getByText("Complete manually").click();
+      const address = mine.getByLabel("Redirect callback URL");
       await expect(address).toHaveAttribute("type", "password");
       await address.fill("http://127.0.0.1:1455/auth/callback?code=c&state=s");
-      await mine.getByRole("button", { name: "Complete connection" }).click();
-      await expect(mine).toContainText("ChatGPT Plan connected.");
+      await mine.getByRole("button", { name: "Finish connection" }).click();
+      await expect(mine).toContainText("ChatGPT Plan connected successfully.");
       await mine.getByRole("button", { name: "Disconnect" }).click();
-      await expect(mine).toContainText("Disconnected.");
+      await expect(mine).toContainText("ChatGPT Plan disconnected.");
       expect(world.requests.at(-1)).toEqual({
         route: "DELETE /api/tenants/:tenant/plan-connections/chatgpt",
         body: { expected_revision: 1 },
@@ -418,12 +422,12 @@ test.describe("in a Personal Tenant", () => {
       codex.getByRole("button", { name: "Sign out of Codex" }),
     ).toBeVisible();
     await page.goto(at("agents", personalTenant));
-    await page.getByRole("button", { name: "New Agent" }).first().click();
-    const form = dialog(page, "New Agent");
+    await page.getByRole("button", { name: "Create Agent" }).first().click();
+    const form = dialog(page, "Create Agent");
     await form.getByLabel("Name").fill("Coder");
     await form.getByRole("radio", { name: /^Codex/ }).click();
-    await form.getByLabel("What it is good at").fill("Writes programs.");
-    await form.getByLabel("Instructions").fill("Test what you write.");
+    await form.getByLabel("Specialty summary").fill("Writes programs.");
+    await form.getByLabel("System instructions").fill("Test what you write.");
     await form.getByRole("button", { name: "Create Agent" }).click();
     await expect(form).toBeHidden();
     expect(registry.agents.at(-1)).toMatchObject({
@@ -441,7 +445,7 @@ test.describe("in a Personal Tenant", () => {
     ];
     await page.reload();
     await expect(
-      page.getByRole("heading", { name: "Needs attention" }),
+      page.getByRole("heading", { name: "Needs action" }),
     ).toBeVisible();
   });
 });
@@ -451,36 +455,39 @@ test("a Script runs without a model, by the version on screen", async ({
   world,
 }) => {
   await page.goto(at("scripts"));
-  await page.getByRole("button", { name: "New Script" }).first().click();
-  const form = dialog(page, "New Script");
-  await form.getByLabel("Name").fill("count-papers");
-  await form.getByLabel("What it does").fill("Counts the papers of a year.");
-  await expect(form.getByLabel("Source")).toHaveValue(/run_script/);
-  const lost = form.getByLabel("When an answer is lost");
-  await lost.selectOption("Run it again: it changes nothing");
+  await page
+    .getByRole("button", { name: "Create Script tool" })
+    .first()
+    .click();
+  const form = dialog(page, "Create Script tool");
+  await form.getByLabel("Identifier").fill("count-papers");
+  await form.getByLabel("Summary").fill("Counts the papers of a year.");
+  await expect(form.getByLabel("Source code")).toHaveValue(/run_script/);
+  const lost = form.getByLabel("On lost response");
+  await lost.selectOption("Safe to retry (read-only)");
   // A Script that may write cannot say so.
-  await form.getByLabel("Create and change Records").check();
+  await form.getByLabel("Create & update Records").check();
   await expect(lost).toHaveValue("");
   await expect(lost.getByRole("option")).toHaveText([
-    "Choose…",
-    "Run it again: it takes effect once",
-    "Wait until a person decides",
+    "Select…",
+    "Safe to retry (idempotent)",
+    "Pause for human confirmation",
   ]);
-  await lost.selectOption("Run it again: it takes effect once");
-  await form.getByLabel("What it shows").fill("Counts a year");
+  await lost.selectOption("Safe to retry (idempotent)");
+  await form.getByLabel("Case name").fill("Counts a year");
   await form.getByLabel("Input (JSON)").fill('{ "year": 2026 }');
-  await form.getByLabel("Output (JSON)").fill("3");
-  await form.getByRole("button", { name: "Add an example" }).click();
-  const create = form.getByRole("button", { name: "Create Script" });
+  await form.getByLabel("Expected output (JSON)").fill("3");
+  await form.getByRole("button", { name: "Add test case" }).click();
+  const create = form.getByRole("button", { name: "Create Script tool" });
   // A box nobody has typed in yet is unfinished, not wrong.
-  await expect(form).not.toContainText("This is not JSON.");
+  await expect(form).not.toContainText("Enter valid JSON syntax.");
   await expect(create).toBeDisabled();
-  await form.getByLabel("What it shows").nth(1).fill("Needs a year");
+  await form.getByLabel("Case name").nth(1).fill("Needs a year");
   await form
-    .getByLabel("It should")
+    .getByLabel("Expected result")
     .nth(1)
-    .selectOption("Fail with this message");
-  await form.getByLabel("Message").fill("year is missing");
+    .selectOption("Fail with error message");
+  await form.getByLabel("Expected error text").fill("year is missing");
   await create.click();
   await expect(form).toBeHidden();
   expect(world.requests[0]).toEqual({
@@ -501,21 +508,23 @@ test("a Script runs without a model, by the version on screen", async ({
     },
   });
   await expect(await opened(page, "count-papers v1")).toContainText(
-    "Create and change Records",
+    "Create & update Records",
   );
   await page.getByRole("button", { name: "Run count-papers" }).click();
   const run = dialog(page, "Run count-papers");
-  await expect(run).toContainText("Create and change Records");
+  await expect(run).toContainText("Create & update Records");
   // The first example is a call that is known to work.
-  await expect(run.getByLabel("Input (JSON)")).toHaveValue(/"year": 2026/);
-  await run.getByLabel("Input (JSON)").fill('{ "year": ');
-  await expect(run.getByRole("button", { name: "Run" })).toBeDisabled();
-  await run.getByLabel("Input (JSON)").fill('{ "year": 2026 }');
+  await expect(run.getByLabel("Input payload (JSON)")).toHaveValue(
+    /"year": 2026/,
+  );
+  await run.getByLabel("Input payload (JSON)").fill('{ "year": ');
+  await expect(run.getByRole("button", { name: "Execute" })).toBeDisabled();
+  await run.getByLabel("Input payload (JSON)").fill('{ "year": 2026 }');
   world.runScript = (_script, input) => ({ given: input, count: 3 });
   world.loseAnswerTo = "POST /api/workspaces/:ws/scripts/:id/invoke";
-  await run.getByRole("button", { name: "Run" }).click();
+  await run.getByRole("button", { name: "Execute" }).click();
   await expect(run.getByRole("alert")).toBeVisible();
-  await run.getByRole("button", { name: "Run" }).click();
+  await run.getByRole("button", { name: "Execute" }).click();
   await expect(run).toContainText('"count": 3');
   const invocations = world.requests.slice(1);
   expect(invocations).toHaveLength(2);
@@ -525,7 +534,7 @@ test("a Script runs without a model, by the version on screen", async ({
   });
   expect(invocations[1]).toEqual(invocations[0]);
   // Asking again after an answer is a new run.
-  await run.getByRole("button", { name: "Run" }).click();
+  await run.getByRole("button", { name: "Execute" }).click();
   await expect.poll(() => world.requests.length).toBe(4);
   expect(world.requests[3].body).not.toEqual(invocations[0].body);
 });
@@ -539,21 +548,24 @@ test("a Script declares each Connection that it calls", async ({
     connection({ id: uuid(48), name: "old-tracker", state: "revoked" }),
   );
   await page.goto(at("scripts"));
-  await page.getByRole("button", { name: "New Script" }).first().click();
-  const form = dialog(page, "New Script");
-  await form.getByLabel("Name", { exact: true }).fill("new-issues");
-  await form.getByLabel("What it does").fill("Finds new issues.");
+  await page
+    .getByRole("button", { name: "Create Script tool" })
+    .first()
+    .click();
+  const form = dialog(page, "Create Script tool");
+  await form.getByLabel("Identifier", { exact: true }).fill("new-issues");
+  await form.getByLabel("Summary").fill("Finds new issues.");
   // Only a Connection that works, under a name that fits into an address.
   await expect(form.getByLabel(/^Call /)).toHaveCount(3);
   await expect(form.getByLabel(/^Call Paper index/)).toBeDisabled();
   await form.getByLabel("Call GitHub").check();
-  const lost = form.getByLabel("When an answer is lost");
-  await lost.selectOption("Run it again: it changes nothing");
-  await form.getByLabel("Run other Scripts").check();
+  const lost = form.getByLabel("On lost response");
+  await lost.selectOption("Safe to retry (read-only)");
+  await form.getByLabel("Invoke other Script tools").check();
   await expect(lost).toHaveValue("");
-  await form.getByLabel("Run other Scripts").uncheck();
+  await form.getByLabel("Invoke other Script tools").uncheck();
   await expect(lost).toHaveValue("read_only");
-  await form.getByRole("button", { name: "Create Script" }).click();
+  await form.getByRole("button", { name: "Create Script tool" }).click();
   await expect(form).toBeHidden();
   expect(world.requests[0].body).toMatchObject({
     declared_effects: ["external:GitHub"],
@@ -579,16 +591,16 @@ test("a Script shows what it brings along and what it may do", async ({
   );
   await page.goto(at("scripts"));
   const first = await opened(page, "count-papers v1");
-  await expect(first).toContainText("Read Records");
-  await first.getByText("Source and examples").click();
+  await expect(first).toContainText("Read Collection Records");
+  await first.getByText("Source code & test cases").click();
   await expect(first).toContainText("pypdf 6.4.2 (pypi)");
-  const nothing = "Nothing. It works only with its input.";
+  const nothing = "None — operates strictly on input arguments.";
   await expect(await opened(page, "count-papers v2")).toContainText(nothing);
   // Each version is a program of its own, and runs as such.
   await page.getByRole("button", { name: "Run count-papers v2" }).click();
   const run = dialog(page, "Run count-papers v2");
   await expect(run).toContainText(nothing);
-  await run.getByRole("button", { name: "Run" }).click();
+  await run.getByRole("button", { name: "Execute" }).click();
   await expect.poll(() => world.requests).toHaveLength(1);
   expect(world.requests[0].body).toMatchObject({ version: "2" });
 });

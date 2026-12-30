@@ -26,55 +26,56 @@ const text = localized<{
 }>(
   {
     used: {
-      task: (limit) => `The limit of this Task, ${limit} credits, is used up.`,
+      task: (limit) => `Task budget cap (${limit} credits) has been reached.`,
       workspace: (limit) =>
-        `The monthly Budget of this Workspace, ${limit} credits, is used up.`,
+        `Workspace monthly budget (${limit} credits) has been reached.`,
       tenant: (limit) =>
-        `The monthly Budget of the Tenant, ${limit} credits, is used up.`,
+        `Tenant monthly budget (${limit} credits) has been reached.`,
     },
-    someBudget: "A Budget has no room for the next call.",
+    someBudget: "Remaining budget is insufficient for the next model call.",
     parked:
-      "Agents wait where they are and go on by themselves once there is room.",
+      "Runs are paused in place and will resume automatically once budget headroom is added.",
     limits: {
-      task: "New limit of this Task in credits",
-      workspace: "New monthly Budget of the Workspace in credits",
-      tenant: "New monthly Budget of the Tenant in credits",
+      task: "New Task budget cap (credits)",
+      workspace: "New Workspace monthly budget (credits)",
+      tenant: "New Tenant monthly budget (credits)",
     },
-    empty: "Leave it empty for no limit here. The other Budgets still apply.",
-    raise: "Raise limit",
-    raised: "Raised. Waiting Agents go on.",
+    empty: "Leave blank to remove this cap. Higher-level Budgets still apply.",
+    raise: "Increase cap",
+    raised: "Budget increased. Paused Runs will resume automatically.",
     ask: {
       task: (names) =>
-        `The Requester of the Task or an administrator can raise it: ${names}`,
-      workspace: (names) => `An administrator can raise it: ${names}`,
-      tenant: (names) => `An administrator can raise it: ${names}`,
+        `Ask the Task Requester or an Administrator to raise this cap: ${names}`,
+      workspace: (names) =>
+        `Ask a Tenant Administrator to raise this cap: ${names}`,
+      tenant: (names) =>
+        `Ask a Tenant Administrator to raise this cap: ${names}`,
     },
   },
   {
     used: {
-      task: (limit) =>
-        `予算を使い切りました（このタスクの上限 ${limit} クレジット）。`,
+      task: (limit) => `タスク予算の上限（${limit} クレジット）に達しました。`,
       workspace: (limit) =>
-        `予算を使い切りました（ワークスペースの上限 月 ${limit} クレジット）。`,
+        `ワークスペースの月間予算（${limit} クレジット）に達しました。`,
       tenant: (limit) =>
-        `予算を使い切りました（テナントの上限 月 ${limit} クレジット）。`,
+        `テナントの月間予算（${limit} クレジット）に達しました。`,
     },
-    someBudget: "次の呼び出しに必要な予算が残っていません。",
+    someBudget: "次のモデル呼び出しに必要な予算残高が不足しています。",
     parked:
-      "エージェントは作業の途中で待機しています。余裕ができると自動で再開します。",
+      "エージェントは現在の状態で一時停止しており、上限を引き上げると自動で再開します。",
     limits: {
-      task: "このタスクの新しい上限（クレジット）",
-      workspace: "ワークスペースの新しい月間予算（クレジット）",
-      tenant: "テナントの新しい月間予算（クレジット）",
+      task: "新しいタスク予算上限（クレジット）",
+      workspace: "新しいワークスペース月間予算（クレジット）",
+      tenant: "新しいテナント月間予算（クレジット）",
     },
     empty:
-      "空のままにすると、ここでの上限はなくなります。ほかの予算は引き続き適用されます。",
+      "空欄にするとこの上限を解除します。上位の予算制限は引き続き適用されます。",
     raise: "上限を引き上げる",
-    raised: "引き上げました。待機中のエージェントが再開します。",
+    raised: "予算上限を更新しました。待機中のエージェントが再開します。",
     ask: {
-      task: (names) => `引き上げられるのは、依頼者と管理者です（${names}）。`,
-      workspace: (names) => `引き上げられるのは管理者です（${names}）。`,
-      tenant: (names) => `引き上げられるのは管理者です（${names}）。`,
+      task: (names) => `上限の変更は依頼者または管理者（${names}）が行えます。`,
+      workspace: (names) => `上限の変更は管理者（${names}）が行えます。`,
+      tenant: (names) => `上限の変更は管理者（${names}）が行えます。`,
     },
   },
 );
