@@ -35,10 +35,11 @@ async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
 		matches!(memory["exit_code"].as_i64(), Some(17 | 137)),
 		"expected MemoryError or a killed process: {memory}"
 	);
+	// An answer leaves out an output that is empty, as here when the sandbox was killed.
 	assert!(
 		!memory["output"]
 			.as_str()
-			.unwrap()
+			.unwrap_or_default()
 			.contains("memory ceiling failed"),
 		"memory overcommit must fail before the sentinel"
 	);
