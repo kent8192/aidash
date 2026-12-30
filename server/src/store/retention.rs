@@ -59,6 +59,7 @@ impl Store {
 	) -> app::Result<()> {
 		self.workspace_tx(outside, workspace, async |tx| {
 			let now = clock(tx).await?;
+			// orm-query-exception: a subquery of the DELETE below.
 			let tasks = Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("tasks"))
