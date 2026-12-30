@@ -6,32 +6,59 @@ judgment against the same Goal.
 
 ## Language
 
-### Workspaces and people
+### Tenants, Workspaces and people
 
 **Identity** is Aidash's record of a person across sign-ins. One Identity
-can belong to several independent Workspaces.
+can belong to several Tenants.
 
-**Workspace** is the boundary for access, Tasks, files, Memory, Connections
-and spending. Its kind is either `Personal` or `Shared` and stays fixed.
+**Tenant** is the boundary that owns a Tenant Registry and one or more
+Workspaces. Its kind is either `Personal` or `Shared` and stays fixed.
 
-**Personal Workspace** is the private Workspace Aidash creates at first
-sign-in. Its Owner is its only user and cannot invite anyone or transfer it.
+**Personal Tenant** is the private Tenant Aidash creates at first sign-in
+with a default Workspace. Its sole user cannot invite anyone or transfer
+it, and can create multiple Workspaces inside it.
 
-**Shared Workspace** is a Workspace someone creates for collaboration.
-Everyone in it can read all its Tasks and Artifacts, including those from
-before they joined.
+**Shared Tenant** is a Tenant created for collaboration across one or more
+Workspaces.
 
-**Owner** is the one person who manages membership, Connections, credentials,
-spending limits, Dreaming and deletion for a Workspace. The Owner of a Shared
-Workspace can transfer ownership to a Member.
+**Tenant Registry** holds the versioned Models, Skills, Agents, Plugins,
+Script tools, Connections and Tenant secrets available to Workspaces in
+that Tenant.
 
-**Member** is a person who joins a Shared Workspace by invitation. Both
-Members and the Owner can start Tasks, work with files and use Agents and
-Skills.
+**Tenant Configurator** is the built-in conversational administration Agent
+for configuring a Tenant's Registry, Workspaces and settings within the
+authority of the administrator running it. Entering secret values or
+allowed hosts, viewing webhook signing secrets and purging a Tenant or
+Workspace remain direct human actions.
 
-**Invitation** is an offer to join a Shared Workspace. Both the Owner
-sending it and the person accepting it must acknowledge that joining
-exposes the entire Task and Artifact history.
+**Workspace** belongs to one Tenant and is the isolation boundary for
+Tasks, Workspace files, Workspace Memory, Collections, Duties and Plugin
+data. In a Shared Tenant, a Workspace is either `Open` to all Tenant
+Members or `Restricted` to explicitly added Workspace Members. Everyone
+with access to a Workspace can read all its Tasks and Artifacts,
+including those from before they joined.
+
+**Tenant Owner** is a person with full authority over a Tenant, including
+billing, role assignment and deletion. Every Tenant keeps at least one
+Tenant Owner.
+
+**Tenant Administrator** is a person authorized to manage the Tenant
+Registry, run the Tenant Configurator, invite people, create Workspaces
+and set Budgets. Reading a `Restricted` Workspace's Tasks or Memory still
+requires explicitly joining it as a Workspace Member with audited history
+acknowledgement.
+
+**Tenant Member** is a person in a Shared Tenant who can use `Open`
+Workspaces and any `Restricted` Workspaces they are added to, together
+with the Tenant Registry definitions permitted there.
+
+**Workspace Member** is a person granted access to a `Restricted`
+Workspace.
+
+**Invitation** is an offer to join a Shared Tenant, optionally naming
+initial Workspaces. Both the person sending an access grant to a
+Workspace and the person accepting it must acknowledge that joining
+exposes existing Task and Artifact history.
 
 **Requester** is the person asking for work, directly or through a Duty.
 Only the Requester can agree to a change of Goal.
@@ -40,7 +67,8 @@ Only the Requester can agree to a change of Goal.
 
 **Task** is one request with one Goal, one outcome and limits shared by
 all its Runs. Work begins immediately with three Participants by default,
-or any permitted number the Requester chooses, including one.
+or any permitted number up to 1,024 that the Requester chooses, including
+one.
 
 **Goal** is the whole result the Task must achieve. The initial request
 sets revision 1.
@@ -49,8 +77,10 @@ sets revision 1.
 Requester agrees to a substantive change, the new revision invalidates
 pending and queued submissions for earlier revisions.
 
-**Agent** is a versioned definition of instructions, model and available
-capabilities. Several Runs can use the same Agent version at once.
+**Agent** is a versioned definition in the Tenant Registry specifying
+instructions, an execution engine (an internal Model or an External Agent
+over ACP) and bound capabilities. Several Runs can use the same Agent
+version at once.
 
 **Run** (`TaskRun`) is one durable execution of an Agent version with its
 own conversation and Scratch Space. A Run has one role, chosen from
@@ -64,8 +94,10 @@ assign work to one another or declare success.
 already available to the Task. It gains no extra access, Budget or Slot,
 and reuse in another Task requires a person to save its definition.
 
-**External Agent** is a peer participating through the Agent Client
-Protocol (ACP) under the same access, publication and spending rules.
+**External Agent** is an Agent backed by an Agent Client Protocol (ACP)
+adapter (`Claude Code`, `Codex` or `Antigravity`) that participates as an
+equal peer or Goal judge using Agent Plugins 1.0.0 Skills and MCP tools,
+under the same access, publication and spending rules.
 
 **Help request** is a request for another Participant. Aidash combines
 duplicates and checks Task concurrency, remaining Budget and available
@@ -89,6 +121,10 @@ Artifact versions or a Work Claim.
 **Board** is a projection of selected Messages showing current Work Claim
 status and referenced Artifact versions. Conversation and Board share
 the same replies, search results and unread history.
+
+**Graph View** is a live and chronological replay projection of a Task's
+Participants, Goal judgments, Dreaming, Work Claims, Artifacts, Messages
+and execution activity within one Workspace.
 
 **Announcement** is a Board Message describing intended work. Several
 Participants can explore the same question without reserving anything.
@@ -171,15 +207,19 @@ down the remaining Runs.
 
 ### Connections and external actions
 
-**Workspace Connection** is the access an Owner configures to a particular
-account, set of destinations and permitted operations. Using a Connection
-reveals no credentials to the caller.
+**Connection** is the access configured in a Tenant Registry to a
+particular account, set of destinations and permitted operations, open to
+all Workspaces in the Tenant or restricted to selected Workspaces. Using a
+Connection reveals no credentials to the caller.
 
-**ChatGPT Plan Connection** lets a person use their own plan only in their
-Personal Workspace. A Shared Workspace never falls back to a person's plan.
+**Personal subscription OAuth** lets a person use their own subscription
+account (a ChatGPT Plan Connection for internal Models or a personal OAuth
+profile for an External Agent) across the Workspaces of their Personal
+Tenant only. A Shared Tenant uses shared API-key or Gateway Connections
+from its Tenant Registry and never falls back to a person's account.
 
-**Workspace secret** is a write-only credential restricted to named hosts
-in one Workspace. Deleting the Workspace purges its secrets.
+**Tenant secret** is a write-only credential in a Tenant Registry
+restricted to named hosts. Purging the Tenant purges its secrets.
 
 **Egress gateway** mediates outbound traffic, attaches credentials and
 meters usage. Revocation cuts off active connections as well as new calls.
@@ -237,9 +277,10 @@ Withdrawing it immediately hides the note, even in cached results.
 person writes it without a source. Notes from items that can be withdrawn
 separately stay separate.
 
-**Dreaming** is a background Run that extracts and organizes notes after
-a Task ends. It starts enabled in a Personal Workspace and stays off in
-a Shared Workspace until its Owner opts in.
+**Dreaming** is a background Run using an internal Model from the Tenant
+Registry that extracts and organizes notes within one Workspace after a
+Task ends. It starts enabled in Workspaces of a Personal Tenant and stays
+off in Workspaces of a Shared Tenant until a Tenant Administrator opts in.
 
 **Memory edit** is a person's change to or deletion of a note. Dreaming
 rechecks the revision, deletion and source availability before saving,
@@ -253,12 +294,16 @@ Acquiring a package leaves Workspace access and spending limits unchanged.
 **Skill** is a set of instructions and supporting material for a kind of
 work. A Skill can stand alone or belong to a Plugin.
 
-**Plugin** packages Skills and Model Context Protocol (MCP) servers.
-An Agent version pins the Plugin and its dependencies to exact versions.
+**Plugin** is an Agent Plugins 1.0.0 package of Skills and Model Context
+Protocol (MCP) servers. An Agent version pins its Plugins and
+dependencies to exact versions, and External Agents receive Aidash's
+Shared Task coordination tools and bound capabilities in the same Agent
+Plugins 1.0.0 format.
 
 **Plugin source** identifies a Marketplace release, a directory at a
-GitHub commit or a specific Artifact version in this Workspace. All three
-undergo the same package checks.
+GitHub commit or an immutable Artifact version copied into the Tenant
+Registry as a self-contained package snapshot. All three undergo the same
+package checks.
 
 **Isolated Plugin test** loads the pinned package without publishing it
 externally, checks required Skills, connects to local or remote MCP servers
@@ -339,23 +384,34 @@ keeps distinct events in order.
 only the latest pending value per key for delivery while preserving the
 full event history.
 
-**Advance consent** is an Owner's time-limited permission for a recurring
-Duty action on a specific Connection, destination, operation and target.
-Aidash rechecks the grant and current access at execution time.
+**Advance consent** is a Tenant Owner's or Tenant Administrator's
+time-limited permission for a recurring Duty action on a specific
+Connection, destination, operation and target. Aidash rechecks the grant
+and current access at execution time.
 
 **Notice** tells a Run about questions, mentions and unread Board changes
-at the next turn, separately from tool results. Stops, access loss and
-Budget exhaustion take effect immediately even during a call.
+at the next turn or on the next coordination tool response, separately
+from tool results. Stops, access loss and Budget exhaustion take effect
+immediately even during a call.
+
+**Run Activity** is the Workspace-scoped time-series record of each Run's
+model dispatches or ACP turns, tool executions, plan updates, coordination
+calls and source material bytes delivered to the model, excluding secret
+values and credential profiles.
 
 ### Spending and execution
 
-**Workspace Budget** is the monthly spending allowance for work in one
-Workspace. Dreaming draws on it and waits for funds or a permitted
-Connection without reopening the Task.
+**Tenant Budget** is the monthly parent spending allowance and billing
+boundary for all Workspaces in one Tenant.
 
-**Task Budget** is an optional lower spending limit within the Workspace
-Budget. All Participants, replacement Runs and the Goal judge draw on the
-same applicable limits.
+**Workspace Budget** is an optional monthly spending sub-limit for work
+in one Workspace within its Tenant Budget. Dreaming draws on the
+applicable Workspace and Tenant Budgets and waits for funds or a
+permitted Connection without reopening the Task.
+
+**Task Budget** is an optional lower spending limit within the applicable
+Workspace and Tenant Budgets. All Participants, replacement Runs and the
+Goal judge draw on the same applicable limits.
 
 **Cost reservation** sets aside the estimated maximum before a paid
 model dispatch and preserves room for judgment. A late receipt settles

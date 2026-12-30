@@ -4,7 +4,7 @@ status: accepted
 
 # Built-in Memory uses versioned Markdown documents in PostgreSQL navigated without RAG
 
-Decided on 2026-12-19. This supersedes the Hindsight unit, entity-graph, bank-enumeration and `memory_repl` retrieval model in [ADR 0126](0126-every-agent-has-a-built-in-memory-on-its-own-model-admitted-without-a-person.md) and [ADR 0196](0196-built-in-memory-learns-from-versioned-sources-and-shares-facts-within-a-node.md), and aligns with [ADR 0198](0198-cells-of-plain-postgresql.md), [ADR 0188 (exposure)](0188-exposure-changes-are-appended-in-the-conversation-not-in-the-request-head.md), [ADR 0189](0189-check-conducted-read-dependencies-before-handoff.md) and the 2026-12-19 amendment to [ADR 0187](0187-preinstalled-tools-reach-outside-and-only-their-effects-need-approval.md).
+Decided on 2026-12-19. This supersedes the Hindsight unit, entity-graph, bank-enumeration and `memory_repl` retrieval model in [ADR 0126](0126-every-agent-has-a-built-in-memory-on-its-own-model-admitted-without-a-person.md) and [ADR 0196](deprecated/0196-built-in-memory-learns-from-versioned-sources-and-shares-facts-within-a-node.md), and aligns with [ADR 0198](0198-cells-of-plain-postgresql.md), [ADR 0188 (exposure)](0188-exposure-changes-are-appended-in-the-conversation-not-in-the-request-head.md), [ADR 0189](0189-check-conducted-read-dependencies-before-handoff.md) and the 2026-12-19 amendment to [ADR 0187](0187-preinstalled-tools-reach-outside-and-only-their-effects-need-approval.md).
 
 ## Context
 

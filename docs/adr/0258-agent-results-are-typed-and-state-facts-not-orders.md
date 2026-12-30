@@ -41,7 +41,7 @@ A result that waited 5 minutes or more also carries `waited_seconds`.
 
 The five statuses are explained to the model once, in the shared instructions. The shape of each tool's return is not sent to the model.
 
-The Run still decides what to do next from `ToolContinuation` ([ADR 0240](0240-conductor-requests-typed-continuations-and-wait-permits.md)). This result is what the model reads. It is not a second continuation.
+The Run still decides what to do next from `ToolContinuation` ([ADR 0240](deprecated/0240-conductor-requests-typed-continuations-and-wait-permits.md)). This result is what the model reads. It is not a second continuation.
 
 ### Facts, not orders
 

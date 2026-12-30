@@ -4,7 +4,7 @@ status: proposed
 
 # 0276. Stateless Kubernetes workloads and externalized durable state
 
-Decided on 2026-12-26. Supersedes [ADR 0067](0067-production-keeps-its-durable-state-on-regional-disks-in-two-zones-and-fails-over-automatically.md) and amends [ADR 0009](0009-gcp-environments-share-one-gke-cluster-with-pinned-gvisor.md), [ADR 0083](0083-home-recovery-ledger-loss-preserves-the-never-rewind-guarantee.md), [ADR 0193](0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md), and [ADR 0255](0255-keep-blob-io-outside-transactions-and-materialize-checkpoint-trees-asynchronously.md).
+Decided on 2026-12-26. Supersedes [ADR 0067](0067-production-keeps-its-durable-state-on-regional-disks-in-two-zones-and-fails-over-automatically.md) and amends [ADR 0009](0009-gcp-environments-share-one-gke-cluster-with-pinned-gvisor.md), [ADR 0083](0083-home-recovery-ledger-loss-preserves-the-never-rewind-guarantee.md), [ADR 0193](deprecated/0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md), and [ADR 0255](0255-keep-blob-io-outside-transactions-and-materialize-checkpoint-trees-asynchronously.md).
 
 ## Context
 

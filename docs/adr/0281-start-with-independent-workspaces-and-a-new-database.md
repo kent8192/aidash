@@ -2,11 +2,14 @@
 status: accepted
 ---
 
-# Start with independent Workspaces and a new database
+# Start with Tenant-owned Workspaces and a new database
 
-A Workspace is the boundary for access to shared data. Each person gets
-a Personal Workspace automatically and can join Shared Workspaces by
-invitation. No enclosing organization is required.
+Every Workspace belongs to one Tenant (`workspaces.tenant_id NOT NULL`).
+A Tenant owns its Tenant Registry, parent Budget and membership, while
+each Workspace isolates Tasks, Workspace files, Workspace Memory,
+Collections, Duties and persisted Plugin data. First sign-in creates one
+`Personal Tenant` and one default `Workspace`. People collaborate in a
+`Shared Tenant` across one or more `Open` or `Restricted` Workspaces.
 
 ## Compatibility
 
@@ -24,11 +27,14 @@ leaves the old installation unchanged.
 
 ## Scope
 
-Remove cross-deployment delegation, hierarchical policy evaluation and
-catalog approval workflows. Simplify administration and access checks.
-Keep OIDC sign-in, SSO, billing, usage records, the Marketplace, KMS,
-secret protection and isolated execution. Check access wherever a person
-or an Agent can read or change Workspace data.
+Remove cross-deployment delegation, Node trees, hierarchical policy
+evaluation and catalog approval workflows. Simplify administration to a
+two-tier boundary of Tenant (shared Tenant Registry, roles, billing and
+[Tenant Configurator](0289-tenant-configurator-for-the-tenant-registry.md))
+and Workspace (execution, collaboration and Memory). Keep OIDC sign-in,
+SSO, GCIP, billing, usage records, the Marketplace, KMS, secret protection
+and isolated execution. Check Tenant and Workspace access wherever a
+person or an Agent can read or change data.
 
 Retire the installable web application platform, including its built-in
 packages, templates, automatic placement, trials, publishing, dedicated
@@ -36,22 +42,25 @@ hosts and deployment configuration. This supersedes ADRs 0267 and 0268.
 Remove the App API and its clients. Keep independent live previews,
 other Marketplace packages and the product's own web client.
 
-## Workspace isolation
+## Tenant and Workspace isolation
 
-Enforce PostgreSQL row level security on every Workspace-owned table
-from the first migration. Force it for table owners as well. Runtime
-roles must never bypass these policies. Bind the authorized Workspace
-to the current transaction, including for background work. An absent,
-invalid or stale scope grants no access. Reusing a pooled connection
-must not carry a previous transaction's scope into the next one.
+Enforce PostgreSQL row level security on every Tenant-owned table
+(`tenant_isolation`) and every Workspace-owned table
+(`workspace_isolation`) from the first migration. Force both policies for
+table owners as well. Runtime roles must never bypass these policies.
+Bind the authorized Tenant and Workspace to the current transaction,
+including for background work. An absent, invalid or stale scope grants
+no access. Reusing a pooled connection must not carry a previous
+transaction's scope into the next one.
 
 Compare the schema and installed policies against the expected table
-classification. Reject missing policies, missing enforcement or an
-unclassified table. Preserve access checks while replacing their old
-scope. With two Workspaces, try reading and writing by known IDs through
-the API, scripts and background jobs. Verify isolation for streams,
-searches, file downloads and deletion too. Repeat with no scope and on
-a connection returned by the first Workspace.
+classification (`TenantOwned`, `WorkspaceOwned` and
+`GlobalIdentityOrSystem`). Reject missing policies, missing enforcement or
+an unclassified table. Preserve access checks while replacing their old
+scope. Verify isolation across Tenants and across sibling Workspaces in
+the same Shared Tenant, including `Restricted` Workspaces whose Tasks and
+Memory stay hidden from unjoined Tenant Administrators until an explicit,
+audited membership join.
 
 ## Collections and scripts
 
@@ -76,8 +85,10 @@ application. Check that no old endpoint or package is needed.
 
 ## Verification and history
 
-Keep historical decision records at their original paths and numbers.
-Mark obsolete decisions as deprecated. For a decision with surviving
+Move deprecated and superseded decision records into
+`docs/adr/deprecated/` while keeping their original four-digit numbers
+reserved across both `docs/adr/` and `docs/adr/deprecated/`. Keep only
+active decisions in `docs/adr/`. For a decision with surviving
 requirements, identify which parts were superseded. The current glossary
 and product documentation describe only the supported model.
 

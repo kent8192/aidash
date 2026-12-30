@@ -191,7 +191,7 @@ Agreement on the ceiling alone does not start or authorize paid execution.
   names a different draft implementation and is not a current three-version
   measurement.
 - Existing [projection pinning](../adr/0015-projection-version-pinned-per-run.md),
-  [estimator snapshots](../adr/0017-request-estimates-pin-a-calibration-snapshot-per-step.md)
+  [estimator snapshots](../adr/deprecated/0017-request-estimates-pin-a-calibration-snapshot-per-step.md)
   and [unknown usage accounting](../adr/0018-usage-records-keep-unknown-distinct-and-count-cache-once.md)
   remain binding constraints.
 

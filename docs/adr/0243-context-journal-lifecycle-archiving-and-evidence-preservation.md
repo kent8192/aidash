@@ -4,7 +4,7 @@ status: accepted
 
 # Context Journals follow a five-state lifecycle with optional archiving and preserved execution evidence
 
-Decided on 2026-12-19. This defines the retention, archiving, expiration and erasure lifecycle of `run_context_events` (Context Journals) independently of Built-in Memory ([ADR 0241](0241-built-in-memory-uses-versioned-markdown-documents-in-postgresql-navigated-without-rag.md), [ADR 0242](0242-dreaming-separates-personal-node-and-tenant-scopes-and-rebuilds-documents-on-source-revocation.md)), while preserving execution evidence requirements in [ADR 0125](0125-compaction-offloads-to-the-context-journal-and-no-model-decides-what-is-kept.md), [ADR 0138](0138-research-is-no-longer-a-category-and-page-reading-is-an-ordinary-tool.md) (which superseded ADR 0046), [ADR 0197](0197-subnode-journal.md) and [ADR 0211](0211-evidence-for-a-work-queue-item.md).
+Decided on 2026-12-19. This defines the retention, archiving, expiration and erasure lifecycle of `run_context_events` (Context Journals) independently of Built-in Memory ([ADR 0241](0241-built-in-memory-uses-versioned-markdown-documents-in-postgresql-navigated-without-rag.md), [ADR 0242](deprecated/0242-dreaming-separates-personal-node-and-tenant-scopes-and-rebuilds-documents-on-source-revocation.md)), while preserving execution evidence requirements in [ADR 0125](0125-compaction-offloads-to-the-context-journal-and-no-model-decides-what-is-kept.md), [ADR 0138](0138-research-is-no-longer-a-category-and-page-reading-is-an-ordinary-tool.md) (which superseded ADR 0046), [ADR 0197](deprecated/0197-subnode-journal.md) and [ADR 0211](deprecated/0211-evidence-for-a-work-queue-item.md).
 
 ## Context
 

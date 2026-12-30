@@ -1,6 +1,6 @@
 # Drive publication checks what was read and merges by file kind
 
-Decided on 2026-12-02 for #1241. Amends [ADR 0160](0160-deliverables-live-in-node-drives.md).
+Decided on 2026-12-02 for #1241. Amends [ADR 0160](deprecated/0160-deliverables-live-in-node-drives.md).
 
 ## Read dependencies
 
@@ -40,7 +40,7 @@ A merged publication is published only if every conflicting path merged. Its rea
 
 It never includes content the caller may not read. The operation receipt stays idempotent.
 
-Task Layer Fold ([ADR 0180](0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md)) uses the same engine.
+Task Layer Fold ([ADR 0180](deprecated/0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md)) uses the same engine.
 
 ## Considered options
 

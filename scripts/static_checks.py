@@ -210,22 +210,28 @@ def check_migration_sql_comments(root):
     return errors
 
 
-def workspace_owned_tables(root):
+def _classified_tables(root, kind):
     database = root / "server/src/database"
     owned = set()
     for path in [database / "classification.rs", *(database / "classification").rglob("*.rs")]:
         if path.is_file():
             source = _scan_rust_lex(path.read_text())[0]
             owned.update(re.findall(
-                r'\btable\(\s*(?:"\w+",\s*)?"(\w+)",\s*(?:Classification::)?WorkspaceOwned\b', source
+                rf'\btable\(\s*(?:"\w+",\s*)?"(\w+)",\s*(?:Classification::)?{kind}\b', source
             ))
     return owned
 
 
-def check_workspace_references(root):
-    """A classified child table needs a physical reference to its Workspace."""
-    owned = workspace_owned_tables(root) - {"workspaces"}
-    if not owned:
+def workspace_owned_tables(root):
+    return _classified_tables(root, "WorkspaceOwned")
+
+
+def tenant_owned_tables(root):
+    return _classified_tables(root, "TenantOwned")
+
+
+def _check_parent_references(root, child_tables, column, parent_table, label):
+    if not child_tables:
         return []
     rooted = set()
     migrations = root / "server/migrations"
@@ -242,8 +248,8 @@ def check_workspace_references(root):
                 continue
             for key in re.findall(r"Constraint::ForeignKey\s*\{([^}]+)\}", operation):
                 if (
-                    re.search(r'\bcolumns:\s*vec!\[\s*"workspace_id"\.(?:into|to_owned)\(\),?\s*\]', key)
-                    and re.search(r'referenced_table:\s*"workspaces"', key)
+                    re.search(rf'\bcolumns:\s*vec!\[\s*"{column}"\.(?:into|to_owned)\(\),?\s*\]', key)
+                    and re.search(rf'referenced_table:\s*"{parent_table}"', key)
                     and re.search(r'referenced_columns:\s*vec!\[\s*"id"\.(?:into|to_owned)\(\),?\s*\]', key)
                 ):
                     rooted.add(table[1])
@@ -255,11 +261,22 @@ def check_workspace_references(root):
         for statement in statements:
             table = re.match(r"(?:alter|create) table (?:if (?:not )?exists )?(?:public \. )?(\w+) ", statement)
             if table and re.search(
-                r"(?:foreign key \( workspace_id \)|\bworkspace_id uuid(?: not null)?) "
-                r"references (?:public \. )?workspaces \( id \)", statement
+                rf"(?:foreign key \( {column} \)|\b{column} uuid(?: not null)?) "
+                rf"references (?:public \. )?{parent_table} \( id \)", statement
             ):
                 rooted.add(table[1])
-    return [f"{name}: missing workspace foreign key to workspaces(id)" for name in sorted(owned - rooted)]
+    return [f"{name}: missing {label} foreign key to {parent_table}(id)" for name in sorted(child_tables - rooted)]
+
+
+def check_workspace_references(root):
+    """Classified child tables need physical references to their Tenant or Workspace."""
+    ws_owned = workspace_owned_tables(root) - {"workspaces"}
+    errors = _check_parent_references(root, ws_owned, "workspace_id", "workspaces", "workspace")
+    ten_owned = tenant_owned_tables(root)
+    if ten_owned:
+        ten_children = (ten_owned - {"tenants"}) | ({"workspaces"} if "workspaces" in workspace_owned_tables(root) else set())
+        errors.extend(_check_parent_references(root, ten_children, "tenant_id", "tenants", "tenant"))
+    return errors
 
 
 def forward_sql(migrations):
@@ -327,11 +344,13 @@ def workload_role_errors(root):
 
 
 def check_workspace_rls(root):
-    """Match each owned table to its own forward DDL and both runtime roles (ADR 0281)."""
+    """Match each Tenant- or Workspace-owned table to its forward DDL and runtime roles (ADR 0281)."""
     migrations = root / "server/migrations"
-    classified = workspace_owned_tables(root)
-    tables = {}
-    enabled, forced, policies = set(), set(), set()
+    ws_classified = workspace_owned_tables(root)
+    ten_classified = tenant_owned_tables(root)
+    ws_tables = {}
+    ten_tables = {}
+    enabled, forced, ws_policies, ten_policies = set(), set(), set(), set()
     errors = workload_role_errors(root)
     for path in sorted(migrations.rglob("*.rs")):
         source = _scan_rust_lex(path.read_text())[0]
@@ -339,8 +358,15 @@ def check_workspace_rls(root):
             continue
         for operation in source.split("Operation::")[1:]:
             table = re.match(r'CreateTable\s*\{\s*name:\s*"(\w+)"', operation)
-            if table and (table[1] in classified or re.search(r'ColumnDefinition::new\(\s*"workspace_id"', operation)):
-                tables[table[1]] = path
+            if not table:
+                continue
+            name = table[1]
+            has_ws_col = bool(re.search(r'ColumnDefinition::new\(\s*"workspace_id"', operation))
+            has_ten_col = bool(re.search(r'ColumnDefinition::new\(\s*"tenant_id"', operation))
+            if name in ws_classified or (has_ws_col and name not in ten_classified):
+                ws_tables[name] = path
+            elif name in ten_classified or (has_ten_col and name != "workspaces"):
+                ten_tables[name] = path
 
     relation = r"(\w+(?: \. \w+)?)\b"
 
@@ -355,8 +381,12 @@ def check_workspace_rls(root):
                 create = re.match(r"create (?:unlogged )?table (?:if not exists )?" + relation, statement)
                 if create:
                     name = table_name(create[1])
-                    if name in classified or re.search(r"[(,] workspace_id\b", statement):
-                        tables[name] = path
+                    has_ws_col = bool(re.search(r"[(,] workspace_id\b", statement))
+                    has_ten_col = bool(re.search(r"[(,] tenant_id\b", statement))
+                    if name in ws_classified or (has_ws_col and name not in ten_classified):
+                        ws_tables[name] = path
+                    elif name in ten_classified or (has_ten_col and name != "workspaces"):
+                        ten_tables[name] = path
                 alter = re.match(r"alter table (?:if exists )?(?:only )?" + relation
                                  + r" (enable|disable|force|no force) row level security\b", statement)
                 if alter:
@@ -365,18 +395,29 @@ def check_workspace_rls(root):
                         target.add(table_name(alter[1]))
                     else:
                         target.discard(table_name(alter[1]))
-                policy = re.match(r"(create|drop) policy (?:if exists )?workspace_isolation on " + relation, statement)
-                if policy:
-                    if policy[1] == "create":
-                        policies.add(table_name(policy[2]))
+                ws_policy = re.match(r"(create|drop) policy (?:if exists )?workspace_isolation on " + relation, statement)
+                if ws_policy:
+                    if ws_policy[1] == "create":
+                        ws_policies.add(table_name(ws_policy[2]))
                     else:
-                        policies.discard(table_name(policy[2]))
+                        ws_policies.discard(table_name(ws_policy[2]))
+                ten_policy = re.match(r"(create|drop) policy (?:if exists )?tenant_isolation on " + relation, statement)
+                if ten_policy:
+                    if ten_policy[1] == "create":
+                        ten_policies.add(table_name(ten_policy[2]))
+                    else:
+                        ten_policies.discard(table_name(ten_policy[2]))
         except ValueError as error:
             errors.append(f"{path.relative_to(root)}: {error}")
 
-    for name, path in sorted(tables.items()):
+    for name, path in sorted(ws_tables.items()):
         for clause, seen in (("ENABLE ROW LEVEL SECURITY", enabled), ("FORCE ROW LEVEL SECURITY", forced),
-                             ("CREATE POLICY workspace_isolation", policies)):
+                             ("CREATE POLICY workspace_isolation", ws_policies)):
+            if name not in seen:
+                errors.append(f"{path.relative_to(root)}: {name} missing {clause}")
+    for name, path in sorted(ten_tables.items()):
+        for clause, seen in (("ENABLE ROW LEVEL SECURITY", enabled), ("FORCE ROW LEVEL SECURITY", forced),
+                             ("CREATE POLICY tenant_isolation", ten_policies)):
             if name not in seen:
                 errors.append(f"{path.relative_to(root)}: {name} missing {clause}")
     return errors
@@ -525,20 +566,28 @@ LEGACY_DUPLICATE_ADR_FILES = frozenset({
 
 
 def check_adr_numbers(root):
-    """Forbid new duplicate 4-digit ADR numbers across docs/adr/ (ADR 0264)."""
+    """Forbid new duplicate 4-digit ADR numbers across docs/adr/ and docs/adr/deprecated/ (ADR 0264, ADR 0281)."""
     adr_dir = root / "docs" / "adr"
     if not adr_dir.is_dir():
         return []
     by_number = {}
-    for entry in sorted(adr_dir.glob("*.md")):
-        match = re.match(r"^(\d{4})-", entry.name)
-        if match:
-            by_number.setdefault(match.group(1), []).append(entry.name)
+    scan_dirs = [adr_dir]
+    deprecated_dir = adr_dir / "deprecated"
+    if deprecated_dir.is_dir():
+        scan_dirs.append(deprecated_dir)
+    for folder in scan_dirs:
+        for entry in sorted(folder.glob("*.md")):
+            match = re.match(r"^(\d{4})-", entry.name)
+            if match:
+                rel_label = entry.name if folder == adr_dir else f"deprecated/{entry.name}"
+                by_number.setdefault(match.group(1), []).append((entry.name, rel_label))
     errors = []
-    for number, names in sorted(by_number.items()):
-        if len(names) > 1 and not all(name in LEGACY_DUPLICATE_ADR_FILES for name in names):
+    for number, items in sorted(by_number.items()):
+        names = [name for name, _ in items]
+        labels = [label for _, label in items]
+        if len(items) > 1 and not all(name in LEGACY_DUPLICATE_ADR_FILES for name in names):
             errors.append(
-                f"docs/adr/: duplicate ADR number {number} ({', '.join(names)}); "
+                f"docs/adr/: duplicate ADR number {number} ({', '.join(labels)}); "
                 "allocate a unique 4-digit ADR number"
             )
     return errors

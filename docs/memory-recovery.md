@@ -18,7 +18,7 @@ gate. `units/<unit-uuid>.cbor` holds the permanent floors of the retired Memory
 unit API. Nothing advances those floors any more (#1981): the ledger no longer
 covers memory bodies, because Built-in Memory documents, their versions and
 their revocation fences live in PostgreSQL
-([ADR 0242](adr/0242-dreaming-separates-personal-node-and-tenant-scopes-and-rebuilds-documents-on-source-revocation.md)).
+([ADR 0242](adr/deprecated/0242-dreaming-separates-personal-node-and-tenant-scopes-and-rebuilds-documents-on-source-revocation.md)).
 What remains is the epoch and the gate: a missing, corrupt, mismatched or closed
 ledger makes Built-in Memory unavailable, while execution and management stay
 usable.

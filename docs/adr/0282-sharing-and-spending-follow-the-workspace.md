@@ -2,28 +2,36 @@
 status: accepted
 ---
 
-# Sharing and spending follow the Workspace
+# Sharing and spending follow the Tenant and Workspace
 
-A Personal Workspace belongs to one person. It cannot accept invitations
-or be opened to other people. A person who wants to collaborate starts
-or joins a Shared Workspace. Joining one never shares the person's
-private files, memory or ChatGPT plan connection.
+A `Personal Tenant` belongs to one person. It cannot accept invitations
+or be opened to other people, and its sole owner can create multiple
+Workspaces inside it to separate files, Tasks and Memory by project. A
+person who wants to collaborate starts or joins a `Shared Tenant`. Joining
+one never shares the person's `Personal Tenant`, private files, Memory or
+personal subscription OAuth credentials.
 
-In a Shared Workspace, everyone can read all Tasks and Artifacts,
-including those created before they joined. Tell the Owner and the
-invitee about this history before they complete an invitation. Use a
-separate Workspace when the audience changes.
+A `Shared Tenant` has three roles: `Tenant Owner` (at least one, owning
+billing, role assignment and deletion), `Tenant Administrator` (managing
+the Tenant Registry, [Tenant Configurator](0289-tenant-configurator-for-the-tenant-registry.md),
+invitations, Workspaces and Budgets) and `Tenant Member`. Each Workspace
+in a `Shared Tenant` is either `Open` to all Tenant Members or
+`Restricted` to explicitly added `Workspace Members`. Everyone with access
+to a Workspace can read all its Tasks and Artifacts, including those
+created before they joined. Require explicit acknowledgement of this
+history when granting or accepting Workspace access. Reading a
+`Restricted` Workspace's Tasks or Memory requires explicit Workspace
+membership even for a `Tenant Administrator`, recorded in the membership
+audit log.
 
-Both the Owner and Members can create and run Tasks, work with files,
-and use Agents and Skills. Only the Owner manages membership, service
-connections, credentials and spending limits, transfers ownership and
-deletes the Workspace. Using a connection does not expose its credentials.
-
-Every Run on a shared Task draws on the Workspace's connections and
-Budget. This includes replacement Runs, work started by a Duty and
-Goal judgment. A person's ChatGPT plan connection can only serve that
-person's Personal Workspace. Unavailable Workspace credentials never
-cause a silent switch to a Member's account.
+Every Run on a Task draws on the Tenant Registry's permitted Connections
+and the applicable Budgets (`Task <= Workspace <= Tenant`). This includes
+replacement Runs, work started by a Duty and Goal judgment. Personal
+subscription OAuth credentials (ChatGPT Plan Connections for internal
+Models and personal OAuth profiles for [External Agents](0288-unified-agents-and-shared-context-over-acp.md))
+can serve only Workspaces of that person's `Personal Tenant`. A `Shared
+Tenant` uses shared API-key or Gateway Connections from its Tenant
+Registry and never falls back to a member's personal account.
 
 ## Memory
 
@@ -45,12 +53,14 @@ The same rule applies whether a person or an Agent initiates the save.
 
 ### Automatic learning
 
-Enable Dreaming by default in a Personal Workspace. In a Shared Workspace
-it stays off until the Owner enables it. After a Task ends, extract reusable
-knowledge and organize related notes within the same Workspace. Reserve
-and settle model costs against the Workspace Budget. Defer learning when
-funds or a permitted model connection are unavailable. A delay in learning
-cannot reopen a completed Task.
+Enable Dreaming by default in Workspaces of a `Personal Tenant`. In
+Workspaces of a `Shared Tenant` it stays off until a `Tenant Owner` or
+`Tenant Administrator` enables it for that Workspace. After a Task ends,
+extract reusable knowledge using an internal Model from the Tenant
+Registry and organize related notes within the same Workspace. Reserve
+and settle model costs against the applicable Workspace and Tenant
+Budgets. Defer learning when funds or a permitted model Connection are
+unavailable. A delay in learning cannot reopen a completed Task.
 
 People can write, edit and delete notes. Check that the note and its input
 are still current before saving a background result. A late write must not
@@ -85,22 +95,27 @@ grant access or authorize an external action.
 
 ## Spending
 
-The Workspace has a monthly Budget. A Task may have a lower spending
-limit. A Task without its own limit still draws on the Workspace Budget.
-All of its Runs share the allowance. Adding or replacing an Agent
-does not increase it.
+A Tenant has a monthly `Tenant Budget` and owns billing. A Workspace may
+set an optional lower monthly `Workspace Budget`, and a Task may set an
+optional lower `Task Budget`. A Task or Workspace without its own sub-limit
+still draws on the enclosing Budgets. All Runs of a Task share the
+applicable allowances. Adding or replacing an Agent does not increase them.
 
-Reserve the estimated maximum cost before a model dispatch against both
-applicable limits, retaining room for Goal judgment. Settle against actual
-usage under the original attempt, even if a receipt arrives after a Run
-has ended. Only release unused reservations when the outcome is known.
-A Work Claim expiring cannot clear a pending charge. Stop new paid work
-when the applicable limit is reached and release idle Slots. Spending
-the allowance cannot establish success.
+Reserve the estimated maximum cost before a paid model dispatch or metered
+ACP gateway turn against all applicable limits (`Task`, `Workspace` and
+`Tenant`), retaining room for Goal judgment. Settle against actual usage
+under the original attempt, even if a receipt arrives after a Run has
+ended. Only release unused reservations when the outcome is known. A Work
+Claim expiring cannot clear a pending charge. Stop new paid work when any
+applicable limit is reached and release idle Slots. Spending the allowance
+cannot establish success.
 
 ## Examples
 
-- An invited Member can open yesterday's Task and its published files.
-- The same Member cannot open the Owner's Personal Workspace.
+- An invited Member added to an `Open` or `Restricted` Workspace can open
+  yesterday's Task and its published files in that Workspace, while
+  another `Restricted` Workspace in the same Tenant stays unreadable.
+- The same Member cannot open any Workspace in another person's `Personal
+Tenant`.
 - A replacement Agent can continue a Task without obtaining a fresh
-  spending allowance. The Workspace pays for both Runs.
+  spending allowance. The Workspace and Tenant Budgets account for both Runs.

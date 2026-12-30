@@ -4,7 +4,7 @@ status: proposed
 
 # 0278. Ephemeral Task Layer volumes and externalized Runner journal
 
-Decided on 2026-12-26. Amends [ADR 0009](0009-gcp-environments-share-one-gke-cluster-with-pinned-gvisor.md), [ADR 0180](0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md), [ADR 0181](0181-each-running-task-gets-its-own-execution-pod.md), [ADR 0210](0210-task-layer-storage-grows-with-use.md), [ADR 0217](0217-the-server-runs-the-task-layer-state-machines-and-the-runner-only-observes.md), [ADR 0236](0236-isolate-runner-cargo-workspace-and-retain-python-execution-boundary.md), and [ADR 0261](0261-node-guard-owns-release-scoped-state-and-typed-cleanup.md).
+Decided on 2026-12-26. Amends [ADR 0009](0009-gcp-environments-share-one-gke-cluster-with-pinned-gvisor.md), [ADR 0180](deprecated/0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md), [ADR 0181](0181-each-running-task-gets-its-own-execution-pod.md), [ADR 0210](0210-task-layer-storage-grows-with-use.md), [ADR 0217](0217-the-server-runs-the-task-layer-state-machines-and-the-runner-only-observes.md), [ADR 0236](0236-isolate-runner-cargo-workspace-and-retain-python-execution-boundary.md), and [ADR 0261](0261-node-guard-owns-release-scoped-state-and-typed-cleanup.md).
 
 ## Context
 

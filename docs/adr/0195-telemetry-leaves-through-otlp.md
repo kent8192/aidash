@@ -4,7 +4,7 @@ status: accepted
 
 # 0195. Telemetry leaves through OTLP
 
-Decided on 2026-12-09 in the #1428 grilling (decisions 7 to 13). Amends [ADR 0193](0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md) where it relies on the worker `/metrics` listener.
+Decided on 2026-12-09 in the #1428 grilling (decisions 7 to 13). Amends [ADR 0193](deprecated/0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md) where it relies on the worker `/metrics` listener.
 
 The OCR benchmark rig needed hours of code reading to find which Runner call was failing. Each part kept its own clues. The server logged a flattened error string with no route, Task or generation. The Runner logged no requests at all. Nothing tied a server request to the Runner work it caused.
 

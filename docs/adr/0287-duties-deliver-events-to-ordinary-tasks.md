@@ -11,16 +11,20 @@ Requester, grant access or rewrite a Goal.
 
 ## Enabling unattended work
 
-An Agent may draft a Duty. The Requester reviews the purpose, frequency,
-Connections and Budget before enabling it. The Owner can stop it. If
-the Requester leaves, stop until another person explicitly takes over
-and resumes it. Use the [Workspace Budget](0282-sharing-and-spending-follow-the-workspace.md)
-and the usual Task limits.
+An Agent may draft a Duty in a Workspace. The Requester reviews the
+purpose, frequency, permitted Tenant Registry Connections and Budgets
+before enabling it. A `Tenant Owner` or `Tenant Administrator` can stop
+it. If the Requester loses access to the Workspace, stop until another
+member explicitly takes over and resumes it. Use the applicable
+[Workspace and Tenant Budgets](0282-sharing-and-spending-follow-the-workspace.md)
+and the usual Task limits (up to 1,024 concurrent Runs).
 
-Only the Owner can grant advance consent to a recurring external action.
-Specify its Connection, destination, operation, target and expiration.
-Outside that grant, apply [ordinary consent](0286-connections-and-plugins-use-workspace-access.md).
-Recheck the grant and access at execution time.
+Only a `Tenant Owner` or `Tenant Administrator` can grant advance consent
+to a recurring external action for that Workspace. Specify its Connection,
+destination, operation, target and expiration. Outside that grant, apply
+[ordinary consent](0286-connections-and-plugins-use-workspace-access.md).
+Recheck the grant, Connection Workspace allowlist and current access at
+execution time.
 
 ## Delivery
 

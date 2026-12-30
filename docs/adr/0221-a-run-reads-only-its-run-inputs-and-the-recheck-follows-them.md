@@ -3,7 +3,7 @@
 Decided on 2026-12-15 in #1733, which also covers #1729. This amends:
 
 - [ADR 0116](0116-a-repeated-check-adds-no-audit-row-and-what-a-run-has-read-is-rechecked-on-its-own-schedule.md): what the Read Recheck accepts.
-- [ADR 0110](0110-agents-create-subnodes-which-are-run-scoped-groups-not-nodes.md): its amendment of 2026-11-06 on Subnode crossing.
+- [ADR 0110](deprecated/0110-agents-create-subnodes-which-are-run-scoped-groups-not-nodes.md): its amendment of 2026-11-06 on Subnode crossing.
 - [ADR 0125](0125-compaction-offloads-to-the-context-journal-and-no-model-decides-what-is-kept.md): what a summary depends on.
 - [ADR 0189](0189-check-conducted-read-dependencies-before-handoff.md): what a handoff carries.
 

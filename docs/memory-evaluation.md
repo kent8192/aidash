@@ -2,12 +2,12 @@
 
 Built-in Memory stores versioned Markdown documents and reads them with `Memory
 Lookup` ([ADR 0241](adr/0241-built-in-memory-uses-versioned-markdown-documents-in-postgresql-navigated-without-rag.md),
-[ADR 0242](adr/0242-dreaming-separates-personal-node-and-tenant-scopes-and-rebuilds-documents-on-source-revocation.md)).
+[ADR 0242](adr/deprecated/0242-dreaming-separates-personal-node-and-tenant-scopes-and-rebuilds-documents-on-source-revocation.md)).
 The harnesses for Issue #122 measured the Memory unit API of the retired
 Hindsight engine. They were removed with it (#1981): the bilingual extraction
 and recall runner, the Run memory supply runner, the fixed-task memory matrix
 and the `native-memory` cluster profile. Earlier reports stay in
-[`docs/evaluation/`](evaluation/) as records of that engine.
+[`docs/evaluation/`](evaluation) as records of that engine.
 
 ## What is not measured
 

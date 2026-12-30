@@ -22,27 +22,50 @@ and duplicate work from that count. Freeze these thresholds with the
 baseline. Every check below is required to pass:
 
 - Account for 100% of the expected books and physical pages once in the
-  delivered work, with zero omissions.
-- Pass the original evaluator with output quality at or above the
-  measured baseline on the same inputs.
-- Keep total cost, including Goal judgment and retries, at or below the
-  measured baseline within the original limits.
+  delivered work, with zero omissions and zero synthetic uniform-page
+  citation anomalies (such as citing the same page number across unrelated
+  books).
+- Require substantive reading depth and breadth in the Goal and evaluator:
+  at least 30 source-backed claims per book, at least one claim from every
+  chapter, preserved preconditions and numeric thresholds, and recorded
+  model-read source bytes in `Run Activity` distinguishing pages read by a
+  model from pages merely hashed by a script.
+- Pass the original evaluator with output quality at or above the frozen
+  measured baseline thresholds (book claim source-backing rate >= 91.9% and
+  synthesis rules >= 50%) computed directly by the verification script,
+  plus adversarial MCP tool probes (Japanese negative accounting notation
+  such as `△120億円` / `▲`, Japanese domain terms present in the corpus and
+  rejection of gibberish deliverables). Any unmeasured metric must be
+  reported as `unverified` and cannot pass the quality gate.
+- Configure Task `max_concurrency = 1024` (and cluster Worker Slot ceiling
+  `1024`) for the Plugin benchmark so Agents scale dynamically with load
+  from initial participants up to 1,024 concurrent Slots and back down to
+  zero via KEDA.
+- Keep total cost, including Goal judgment and retries, within the
+  calibrated budget ceiling (calibrate full-reading token ceilings on a
+  3-book trial before running all 37 books when baseline ceilings came from
+  an incomplete run).
 - Reflect distinct, useful contributions from at least two non-judge
-  Runs in the final delivered Plugin.
-- Fetch the delivered Plugin from its pinned Artifact, load it in
-  isolation and run its Skills and MCP tools on the intended workflow.
+  Runs traced into the final delivered Plugin contents.
+- Fetch the delivered Plugin from its pinned Artifact, promote/enable it in
+  the Tenant Registry, load it in isolation and run its Skills and MCP
+  tools on the intended workflow.
 - Preserve all committed progress on Pod loss, execute external actions
   without unintended duplicates, settle charges without double billing
-  and verify Kubernetes scale-out, scale-in, scale-to-zero and wake-up.
+  (reconciling reservations, actual usage, retries, late receipts and
+  Goal judge charges from the database rather than constants) and verify
+  Kubernetes scale-out, scale-in, scale-to-zero and wake-up.
 
 Missing evidence or mismatched conditions leave the comparison
 unverified. Keep the original scoring procedure intact.
 
 Preserve the workload and evaluator. Document the minimum driver changes
 needed to submit the same request and read the results through the new
-public interface. Do not supply a solution, division of work or hidden
-test answers to the Agents. Keep credentials and private inputs outside
-the repository.
+public interface. Do not supply a solution, division of work, batch
+assignment, instruction to skip LLM reading ("without calling the LLM
+page-by-page") or hidden test answers to the Agents. Never intervene
+manually in the database or Task conversation during a scored run. Keep
+credentials and private inputs outside the repository.
 
 ## Regression checks before and after replacement
 

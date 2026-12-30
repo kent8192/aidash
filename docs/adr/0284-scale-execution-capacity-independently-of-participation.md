@@ -19,9 +19,13 @@ replica count alongside it.
 
 Count ready and active work without counting the same Run twice. Consider
 queue age, available effective Slots and CPU, memory and database headroom.
-Configured Slots are an upper bound. A Pod waiting to start offers no ready
-Slots. Work waiting for a person, an external service or a Budget increase
-creates no demand until it can proceed.
+Support dynamic scaling from zero up to 1,024 concurrent Slots per Task
+and cluster pool (`slotsPerPod * maxReplicaCount`), and size
+`AIDASH_DATABASE_CONNECTION_BUDGET` for the configured Worker Slot ceiling
+rather than clipping `demand_slots` to the `server` process's own local
+connection pool. Configured Slots are an upper bound. A Pod waiting to
+start offers no ready Slots. Work waiting for a person, an external
+service or a Budget increase creates no demand until it can proceed.
 
 The always-on server reads durable demand from the database and publishes
 the external signal for KEDA. It stays available when there are no Workers.

@@ -385,33 +385,33 @@ current access and erasure rules even to historical content.
 
 ## Amended decisions
 
-| Decision                                                                                       | Amendment                                                                                                                                |
-| ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| [ADR 0161](0161-a-goal-judged-by-a-separate-model-replaces-the-completion-gate.md)             | Keep the Goal judge and remove mechanical command and publish vetoes.                                                                    |
-| [ADR 0209](0209-each-work-queue-item-runs-its-own-internal-topology.md)                        | Use written criteria and ordinary branches. A post-delivery question runs outside the item.                                              |
-| [ADR 0211](0211-evidence-for-a-work-queue-item.md)                                             | Retire Evidence Requirements and Independent Reading. Keep Item Evidence advisory.                                                       |
-| [ADR 0212](0212-verifying-an-answered-ask-after-delivery.md)                                   | Retire mandatory Ask Evidence. Keep independent Recipient Decisions and bound required waits.                                            |
-| [ADR 0232](0232-typed-media-source-ref-for-work-queue-evidence.md)                             | Retain typed media inputs without proof declarations.                                                                                    |
-| [ADR 0238](0238-unified-goal-judgment-state-machine-and-evidence-gated-budgets.md)             | Retire Evidence Wait, narrow Judgment Hold, and carry retry counts with the work.                                                        |
-| [ADR 0239](0239-unified-keyed-asks.md)                                                         | Extend keyed requests to Delivery Follow-ups.                                                                                            |
-| [ADR 0240](0240-conductor-requests-typed-continuations-and-wait-permits.md)                    | Apply delivery, cancellation, and wait rules to those requests.                                                                          |
-| [ADR 0253](0253-task-settlement-typed-failures-and-deliverable-lineage.md)                     | Record producer provenance and corrective links. Bound Pilot retries and verify file delivery.                                           |
-| [ADR 0260](0260-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) | End isolation for new work and require authorized release of existing isolated inputs.                                                   |
-| [ADR 0273](0273-goal-judges-share-context-and-investigate-evidence.md)                         | Retire binding Evidence Requirements, Evidence Wait, and proof-only Judgment Holds while keeping shared context and judge investigation. |
+| Decision                                                                                                  | Amendment                                                                                                                                |
+| --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| [ADR 0161](0161-a-goal-judged-by-a-separate-model-replaces-the-completion-gate.md)                        | Keep the Goal judge and remove mechanical command and publish vetoes.                                                                    |
+| [ADR 0209](deprecated/0209-each-work-queue-item-runs-its-own-internal-topology.md)                        | Use written criteria and ordinary branches. A post-delivery question runs outside the item.                                              |
+| [ADR 0211](deprecated/0211-evidence-for-a-work-queue-item.md)                                             | Retire Evidence Requirements and Independent Reading. Keep Item Evidence advisory.                                                       |
+| [ADR 0212](0212-verifying-an-answered-ask-after-delivery.md)                                              | Retire mandatory Ask Evidence. Keep independent Recipient Decisions and bound required waits.                                            |
+| [ADR 0232](deprecated/0232-typed-media-source-ref-for-work-queue-evidence.md)                             | Retain typed media inputs without proof declarations.                                                                                    |
+| [ADR 0238](0238-unified-goal-judgment-state-machine-and-evidence-gated-budgets.md)                        | Retire Evidence Wait, narrow Judgment Hold, and carry retry counts with the work.                                                        |
+| [ADR 0239](0239-unified-keyed-asks.md)                                                                    | Extend keyed requests to Delivery Follow-ups.                                                                                            |
+| [ADR 0240](deprecated/0240-conductor-requests-typed-continuations-and-wait-permits.md)                    | Apply delivery, cancellation, and wait rules to those requests.                                                                          |
+| [ADR 0253](0253-task-settlement-typed-failures-and-deliverable-lineage.md)                                | Record producer provenance and corrective links. Bound Pilot retries and verify file delivery.                                           |
+| [ADR 0260](deprecated/0260-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) | End isolation for new work and require authorized release of existing isolated inputs.                                                   |
+| [ADR 0273](0273-goal-judges-share-context-and-investigate-evidence.md)                                    | Retire binding Evidence Requirements, Evidence Wait, and proof-only Judgment Holds while keeping shared context and judge investigation. |
 
 ## Preserved invariants
 
-- [ADR 0180](0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md) gives each Task its own Task Layer and Fold scope.
-  [ADR 0194](0194-a-restarted-participant-continues-in-its-old-task-layer.md) keeps a restarted Participant in its existing Layer.
+- [ADR 0180](deprecated/0180-each-task-writes-to-its-own-task-layer-and-folds-on-completion.md) gives each Task its own Task Layer and Fold scope.
+  [ADR 0194](deprecated/0194-a-restarted-participant-continues-in-its-old-task-layer.md) keeps a restarted Participant in its existing Layer.
   A Delivery Follow-up starts a different Task.
 - [ADR 0221](0221-a-run-reads-only-its-run-inputs-and-the-recheck-follows-them.md) limits each Run to authorized Run Inputs and follows
   their provenance on Read Recheck.
-- [ADR 0222](0222-a-card-s-team-state-has-one-writer.md) keeps one Card Writer.
+- [ADR 0222](deprecated/0222-a-card-s-team-state-has-one-writer.md) keeps one Card Writer.
   [ADR 0224](0224-the-server-never-calls-a-model-or-embedding-provider-while-a-database-transaction-is-open.md) keeps model calls outside transactions.
 - [ADR 0231](0231-every-suspended-run-and-wait-carries-a-typed-resolver.md) requires a typed resolver for every wait.
-  [ADR 0233](0233-work-queue-judgments-settle-through-card-writer-and-leased-settlement.md) separates lease ownership from authority to repeat
+  [ADR 0233](deprecated/0233-work-queue-judgments-settle-through-card-writer-and-leased-settlement.md) separates lease ownership from authority to repeat
   an external effect and preserves paid receipts.
-- [ADR 0244](0244-a-work-queue-item-writes-to-its-item-output-folder-and-a-failing-queue-holds.md) keeps the Item Output Folder, Fold, and Breaker Hold.
+- [ADR 0244](deprecated/0244-a-work-queue-item-writes-to-its-item-output-folder-and-a-failing-queue-holds.md) keeps the Item Output Folder, Fold, and Breaker Hold.
 
 ## Considered options
 

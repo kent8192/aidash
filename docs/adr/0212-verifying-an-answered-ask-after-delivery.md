@@ -14,7 +14,7 @@ answers the request.
 
 ## What the recipient can verify
 
-Under [ADR 0209](0209-each-work-queue-item-runs-its-own-internal-topology.md),
+Under [ADR 0209](deprecated/0209-each-work-queue-item-runs-its-own-internal-topology.md),
 the host releases a result after judgment and Fold. Each Work Queue Delivery
 has its own reference, even when a single notice contains several results.
 This lets the recipient request Ask Evidence without discovering internal
@@ -173,7 +173,7 @@ up routine acceptances. Notify it of holds, rejections, hold resolutions
 and corrections. Group changes that arrive together.
 
 The Conductor can inspect progress without waking for each decision,
-including when it follows up on holds. Extend the [Conductor wake rules](0195-a-waiting-conductor-wakes-only-for-its-tasks.md)
+including when it follows up on holds. Extend the [Conductor wake rules](deprecated/0195-a-waiting-conductor-wakes-only-for-its-tasks.md)
 to wake it and notify the submitter when a required acceptance needs a
 plan change. Report the cause, such as a rejection or an ended recipient
 that cannot resume. Let unrelated items proceed.

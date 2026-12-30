@@ -24,10 +24,11 @@ the Requester's agreement and creates a new Goal revision. Discussion
 alone leaves the Goal intact.
 
 Start with three participants by default. The Requester can choose a
-different number, including one. Apply the Task's limits from the start.
+different number from 1 through 1,024, and set `max_concurrency` up to
+1,024 active Runs for the Task. Apply the Task's limits from the start.
 Invite different perspectives on the same Goal. Participants can differ
-in model, Skills and Agent definition. A specialty gives no authority to
-assign work or decide that the Task has succeeded.
+in model, External Agent harness, Skills and Agent definition. A specialty
+gives no authority to assign work or decide that the Task has succeeded.
 
 An Agent can create a Task-local Agent for a particular problem. Use only
 models, Skills and connections already available for that work. Creating
@@ -82,10 +83,17 @@ ask the Requester how to proceed. Respect existing waits and spending
 limits throughout. Waiting for a person requires no Slot.
 
 A [Duty](0287-duties-deliver-events-to-ordinary-tasks.md) uses the same
-Task entry point. An External Agent participates through an ACP adapter
-with the same rules for publication, access and spending as any peer.
+Task entry point. An External Agent participates or acts as Goal judge
+through the unified `Agent` definition and ACP adapter defined in
+[ADR 0288](0288-unified-agents-and-shared-context-over-acp.md), with the
+same rules for publication, access, spending and `Run Activity`
+observability as an internal Model Run. `Dreaming` runs on an internal
+Model from the Tenant Registry.
 [ADR 0286](0286-connections-and-plugins-use-workspace-access.md) defines
-how a Run uses external services and tests a Plugin.
+how a Run uses Tenant Registry Connections and tests a Plugin.
+The Task page exposes a live and chronological seek-bar `Graph View`
+backed by Workspace-scoped `Run Activity`, Messages, Work Claims,
+Artifacts and Goal judgments.
 
 ## Execution capacity
 

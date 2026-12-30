@@ -193,7 +193,7 @@ person's instruction or correction. During message catch-up, result bodies are
 not folded into the human-message summary; their Thread records remain
 available through `workspace_read`. Earlier result references are bounded in
 the request, and older messages can be found through `workspace_observe`
-pagination. See [ADR 0110](adr/0110-agents-create-subnodes-which-are-run-scoped-groups-not-nodes.md).
+pagination. See [ADR 0110](adr/deprecated/0110-agents-create-subnodes-which-are-run-scoped-groups-not-nodes.md).
 
 ### Memory contracts
 

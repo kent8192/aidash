@@ -1801,6 +1801,10 @@ class MigrationTests(unittest.TestCase):
         errors = static_checks.check_adr_numbers(tree.root)
         self.assertEqual(len(errors), 1)
         self.assertIn("duplicate ADR number 0263", errors[0])
+        tree.write("docs/adr/deprecated/0264-old.md", "# Old\n")
+        errors = static_checks.check_adr_numbers(tree.root)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(any("0264" in e and "deprecated/0264-old.md" in e for e in errors), errors)
 
     def test_state_only_migrations_enforce_naming(self):
         tree = self.tree()

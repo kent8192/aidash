@@ -118,7 +118,7 @@ after a Drive lookup, a restart can continue with the saved result without
 repeating the lookup or the model request that asked for it.
 
 Apply the dispatch safeguards of
-[ADR 0233](0233-work-queue-judgments-settle-through-card-writer-and-leased-settlement.md)
+[ADR 0233](deprecated/0233-work-queue-judgments-settle-through-card-writer-and-leased-settlement.md)
 to each turn. Recover an uncertain attempt or use the existing recovery
 path for its scope. Never automatically resend it. Settle usage for each
 attempt independently. Intermediate tool requests are valid progress.
@@ -134,7 +134,7 @@ current access. Keep private reasoning and unrelated history out of feedback.
 
 ## What sharing preserves
 
-[ADR 0211](0211-evidence-for-a-work-queue-item.md) excludes private Run
+[ADR 0211](deprecated/0211-evidence-for-a-work-queue-item.md) excludes private Run
 histories. Amend that boundary only for the authorized portion described
 above and the scoped investigation of Participant records. Omit inaccessible
 optional material. If access prevents assessment

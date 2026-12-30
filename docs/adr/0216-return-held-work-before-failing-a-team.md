@@ -1,6 +1,6 @@
 # Return held work before failing a team
 
-Decided on 2026-12-12 in #1521 and #1524. This amends [ADR 0175](0175-a-team-is-a-topology-document-that-the-host-validates-whole.md) and [ADR 0177](0177-tasks-choose-their-own-topologies-and-declare-dependencies.md). It covers work held by the team's own members and Node seats. A Work Queue item settles its Participants' work inside the item, including its own Host Return ([ADR 0209](0209-each-work-queue-item-runs-its-own-internal-topology.md)).
+Decided on 2026-12-12 in #1521 and #1524. This amends [ADR 0175](deprecated/0175-a-team-is-a-topology-document-that-the-host-validates-whole.md) and [ADR 0177](deprecated/0177-tasks-choose-their-own-topologies-and-declare-dependencies.md). It covers work held by the team's own members and Node seats. A Work Queue item settles its Participants' work inside the item, including its own Host Return ([ADR 0209](deprecated/0209-each-work-queue-item-runs-its-own-internal-topology.md)).
 
 ## Context
 
