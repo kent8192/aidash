@@ -353,10 +353,15 @@ impl ScriptAccess for Commands {
 
 async fn discard(runner: &RunnerHttp, outside: &mut OutsideTx, request: &ScriptRun<'_>) {
 	let scope = scope(request);
-	if let SessionScope::Trial { .. } = scope
-		&& let Err(error) = runner.pod(&lease(scope)).release(outside, None).await
-	{
-		tracing::warn!(%error,operation=%request.operation_id,"Script Pod release failed");
+	if let SessionScope::Trial { .. } = scope {
+		let lease = lease(scope);
+		let _ = runner
+			.pod(&lease)
+			.stop(outside, &scope.id().to_string())
+			.await;
+		if let Err(error) = runner.pod(&lease).release(outside, None).await {
+			tracing::warn!(%error,operation=%request.operation_id,"Script Pod release failed");
+		}
 	}
 }
 

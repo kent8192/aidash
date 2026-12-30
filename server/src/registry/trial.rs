@@ -472,11 +472,32 @@ impl TrialEnvironment for Environment {
 		trial.closed.store(true, Ordering::Release);
 		let mut pod = trial.pod.lock().await;
 		if let (Some(receipt), Some(runner)) = (pod.as_ref(), &trial.runner) {
+			let lease = runner::lease(scope);
 			runner
 				.http
-				.pod(&runner::lease(scope))
-				.release(outside, receipt.claim_uid.clone())
+				.pod(&lease)
+				.stop(outside, &scope.id().to_string())
 				.await?;
+			if let Err(err) = runner
+				.http
+				.pod(&lease)
+				.release(outside, receipt.claim_uid.clone())
+				.await
+			{
+				if aidash_integrations::runner::RunnerRefusal::of(&err).is_some_and(|r| {
+					r.code == aidash_runner_protocol::ExecutionPodErrorCode::PurgeUnconfirmed
+				}) {
+					tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+					let retry_lease = runner::lease(scope);
+					runner
+						.http
+						.pod(&retry_lease)
+						.release(outside, receipt.claim_uid.clone())
+						.await?;
+				} else {
+					return Err(err);
+				}
+			}
 			*pod = None;
 		}
 		Ok(())
