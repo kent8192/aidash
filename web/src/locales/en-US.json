@@ -4,8 +4,6 @@
   "close": "Close",
   "credentialInvalid": "Your token is invalid, expired or revoked. Sign in with a current token.",
   "deploymentForbidsPlanConnections": "This server does not allow ChatGPT Plan connections.",
-  "empty": "Nothing here yet",
-  "emptyHelp": "It fills in as people use Aidash.",
   "filePreviewDownload": "Download file",
   "filePreviewHtmlBody": "HTML opened here could run its scripts with your access, so it is not shown. Download it to open it.",
   "filePreviewMarkdownImageMissing": "Image not shown: the Artifact has no such file.",

@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client";
-import { queries } from "../api/queries";
+import { refreshRegistry } from "../api/queries";
 import type { Plugin, PluginComponent, PluginTrial } from "../api/types";
 import { FormFooter, onSubmit } from "../components/form";
 import { JsonField } from "../components/json-field";
@@ -17,8 +17,8 @@ import {
 import { AddRow, RemoveRow, useRows } from "../components/rows";
 import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
+import { useTenant } from "../tenants/context";
 import { Field, localized, Modal, useCopy } from "../ui";
-import { useWorkspace } from "../workspaces/context";
 import {
   declaredComponents,
   serversOf,
@@ -84,7 +84,7 @@ export function TestDialog({
   const copy = useCopy(text);
   const nameOf = useComponentName();
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
+  const { tenant } = useTenant();
   const declared = declaredComponents(plugin);
   const [needed, setNeeded] = useState(declared);
   const { rows, add, change, remove } = useRows<TrialDraft>(() =>
@@ -98,8 +98,8 @@ export function TestDialog({
   const trial = trialOf(needed, rows);
   const test = useMutation({
     mutationFn: (asked: PluginTrial) =>
-      api.plugins.test(workspace.id, plugin.id, asked),
-    onSettled: () => client.invalidateQueries(queries.plugins(workspace.id)),
+      api.plugins.test(tenant.id, plugin.id, asked),
+    onSettled: () => refreshRegistry(client, tenant.id, "plugins"),
   });
   return (
     <Modal title={copy.title(plugin.package.name)} close={close} wide>

@@ -1,8 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type ChangeEvent } from "react";
 import { api } from "../api/client";
-import { queries } from "../api/queries";
-import type { NewScript, ScriptLanguage, ScriptReplay } from "../api/types";
+import { refreshRegistry, registry } from "../api/queries";
+import type {
+  NewScript,
+  Script,
+  ScriptLanguage,
+  ScriptReplay,
+} from "../api/types";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
 import { JsonField } from "../components/json-field";
 import {
@@ -19,18 +24,20 @@ import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
 import { Textarea } from "../components/ui/textarea";
 import { isServiceName, workingConnections } from "../connections/model";
-import { parseJsonObject } from "../json";
+import { parseJsonObject, prettyJson } from "../json";
+import { useTenant } from "../tenants/context";
 import { Field, localized, Modal, useCopy } from "../ui";
-import { useWorkspace } from "../workspaces/context";
 import { scriptWords } from "./copy";
 import { ExampleFields } from "./example-fields";
 import {
   callEffect,
+  draftOf,
   examplesOf,
   fitsSource,
   languageNames,
   replaysFor,
   scriptEffects,
+  scriptLabel,
   sourceFor,
   starters,
   type ExampleDraft,
@@ -39,6 +46,9 @@ import {
 const text = localized(
   {
     title: "New Script",
+    edit: (script: string) => `Edit ${script}`,
+    versions:
+      "Saving makes a new version once its examples pass. Duties and Runs that started keep the version they have.",
     name: "Name",
     nameHint: "Lowercase letters, digits, underscores and hyphens.",
     language: "Language",
@@ -52,7 +62,7 @@ const text = localized(
     effectsHint: "Any other call is refused.",
     callsHint:
       "A Script calls a Connection at http://services.aidash.internal/<name>/… and Aidash adds its credentials.",
-    noConnections: "No Connection of this Workspace works.",
+    noConnections: "No Connection of this Tenant works.",
     unfitName:
       "Its name does not fit into an address. Add it again under one word.",
     choose: "Choose…",
@@ -63,9 +73,13 @@ const text = localized(
     outputSchema: "Output schema",
     running: "Running the examples…",
     create: "Create Script",
+    save: "Save new version",
   },
   {
     title: "新しいスクリプト",
+    edit: (script) => `${script} を編集`,
+    versions:
+      "動作例がすべて通ると、新しい版として保存されます。有効な職務と、すでに始まった Run は、今の版のまま動きます。",
     name: "名前",
     nameHint: "半角の英小文字、数字、アンダースコア、ハイフンが使えます。",
     language: "言語",
@@ -80,7 +94,7 @@ const text = localized(
     effectsHint: "選んでいない操作は拒否されます。",
     callsHint:
       "接続は http://services.aidash.internal/<名前>/… で呼び出します。認証情報は Aidash が付けます。",
-    noConnections: "このワークスペースには使える接続がありません。",
+    noConnections: "このテナントには使える接続がありません。",
     unfitName:
       "名前がアドレスに使えません。1 語の名前で接続を追加し直してください。",
     choose: "選択してください",
@@ -91,32 +105,55 @@ const text = localized(
     outputSchema: "出力のスキーマ",
     running: "動作例を実行しています…",
     create: "スクリプトを作成",
+    save: "新しい版として保存",
   },
 );
 
 /** A program that people, Agents and Duties run without a model. */
-export function ScriptDialog({ close }: { close: () => void }) {
+export function ScriptDialog({
+  script,
+  close,
+}: {
+  /** The Script to change; without one the dialog makes a new one. */
+  script?: Script;
+  close: () => void;
+}) {
   const copy = useCopy(text);
   const words = useCopy(scriptWords);
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
-  const [language, setLanguage] = useState<ScriptLanguage>("python");
-  const [source, setSource] = useState(starters.python);
-  const [ticked, setTicked] = useState<string[]>([]);
-  const [replay, setReplay] = useState<ScriptReplay>();
-  const [inputSchema, setInputSchema] = useState("{}");
-  const [outputSchema, setOutputSchema] = useState("{}");
-  const drafts = useRows<ExampleDraft>(() => [
-    { name: copy.starterExample, input: "{}", ends: "output", expected: "{}" },
-  ]);
-  const create = useMutation({
-    mutationFn: (script: NewScript) => api.scripts.create(workspace.id, script),
+  const { tenant } = useTenant();
+  const [language, setLanguage] = useState(script?.language ?? "python");
+  const [source, setSource] = useState(script?.source ?? starters.python);
+  const [ticked, setTicked] = useState(script?.declared_effects ?? []);
+  const [replay, setReplay] = useState(script?.replay);
+  const [inputSchema, setInputSchema] = useState(
+    prettyJson(script?.input_schema ?? {}),
+  );
+  const [outputSchema, setOutputSchema] = useState(
+    prettyJson(script?.output_schema ?? {}),
+  );
+  const drafts = useRows<ExampleDraft>(
+    () =>
+      script?.examples.map(draftOf) ?? [
+        {
+          name: copy.starterExample,
+          input: "{}",
+          ends: "output",
+          expected: "{}",
+        },
+      ],
+  );
+  const save = useMutation({
+    mutationFn: (written: NewScript) =>
+      script
+        ? api.scripts.update(tenant.id, script.id, written)
+        : api.scripts.create(tenant.id, written),
     onSuccess: async () => {
       close();
-      await client.invalidateQueries(queries.scripts(workspace.id));
+      await refreshRegistry(client, tenant.id, "scripts");
     },
   });
-  const connections = useQuery(queries.connections(workspace.id));
+  const connections = useQuery(registry.connections(tenant.id));
   const callable = workingConnections(connections.data ?? []).filter(
     ({ name }) => isServiceName(name),
   );
@@ -143,7 +180,7 @@ export function ScriptDialog({ close }: { close: () => void }) {
   const examples = examplesOf(drafts.rows);
   const submit = (form: FormData) => {
     if (!chosen || !input_schema || !output_schema || !examples) return;
-    create.mutate({
+    save.mutate({
       name: String(form.get("name")).trim(),
       description: String(form.get("description")).trim(),
       language,
@@ -156,8 +193,13 @@ export function ScriptDialog({ close }: { close: () => void }) {
     });
   };
   return (
-    <Modal title={copy.title} close={close} wide>
+    <Modal
+      title={script ? copy.edit(scriptLabel(script)) : copy.title}
+      close={close}
+      wide
+    >
       <form className={formClass} onSubmit={onSubmit(submit)}>
+        {script && <Hint>{copy.versions}</Hint>}
         <div className={pairClass}>
           <Field label={copy.name} hint={copy.nameHint}>
             <Input
@@ -169,6 +211,7 @@ export function ScriptDialog({ close }: { close: () => void }) {
               autoComplete="off"
               spellCheck={false}
               className="font-mono"
+              defaultValue={script?.name}
             />
           </Field>
           <Field label={copy.language}>
@@ -189,7 +232,13 @@ export function ScriptDialog({ close }: { close: () => void }) {
           </Field>
         </div>
         <Field label={copy.description} hint={copy.descriptionHint}>
-          <Textarea name="description" required rows={2} maxLength={1024} />
+          <Textarea
+            name="description"
+            required
+            rows={2}
+            maxLength={1024}
+            defaultValue={script?.description}
+          />
         </Field>
         <Field
           label={copy.source}
@@ -287,12 +336,12 @@ export function ScriptDialog({ close }: { close: () => void }) {
             />
           </div>
         </Disclosure>
-        {create.isPending && <Loading>{copy.running}</Loading>}
+        {save.isPending && <Loading>{copy.running}</Loading>}
         <FormFooter
-          label={copy.create}
-          pending={create.isPending}
+          label={script ? copy.save : copy.create}
+          pending={save.isPending}
           disabled={!fits || !input_schema || !output_schema || !examples}
-          error={create.error}
+          error={save.error}
           cancel={close}
         />
       </form>

@@ -5,21 +5,22 @@ import {
   lazyRouteComponent,
   Outlet,
   redirect,
+  retainSearchParams,
   type ErrorComponentProps,
 } from "@tanstack/react-router";
 import { messageOf } from "./api/errors";
 import { Alert, Loading } from "./components/patterns";
 import { Toaster } from "./components/ui/sonner";
 import { ConnectionGate } from "./connection-gate";
-import { pluginSearch } from "./plugins/model";
+import { librarySearch } from "./library/model";
 import { usePreferences } from "./preferences";
+import { registrySearch } from "./registry/model";
 import { SessionGate, SignInPage } from "./session";
-import { shellCopy } from "./shell/copy";
-import { NoticePage } from "./shell/notice-page";
-import { taskViews, type TaskView } from "./tasks/model";
-import { useCopy } from "./ui";
-import { InvitationPage } from "./workspaces/invitation-page";
-import { HomePage, WorkspaceLayout } from "./workspaces/layout";
+import { Frame, TenantArea, WorkspaceArea } from "./shell/frame";
+import { NotFoundPage } from "./shell/notice-page";
+import { HomePage } from "./shell/places";
+import { taskSearch } from "./tasks/model";
+import { InvitationPage } from "./tenants/invitation-page";
 
 function Root() {
   const { theme } = usePreferences();
@@ -30,24 +31,22 @@ function Root() {
     </div>
   );
 }
-function SignedIn() {
-  const { locale } = usePreferences();
+function Arriving() {
   return (
-    <ConnectionGate english={locale === "en-US"}>
+    <ConnectionGate>
       <SessionGate>
         <Outlet />
       </SessionGate>
     </ConnectionGate>
   );
 }
-function NotFound() {
-  const copy = useCopy(shellCopy);
+function SignedIn() {
   return (
-    <NoticePage
-      title={copy.notFound}
-      body={copy.notFoundBody}
-      action={copy.home}
-    />
+    <ConnectionGate>
+      <SessionGate>
+        <Frame />
+      </SessionGate>
+    </ConnectionGate>
   );
 }
 /** One screen's crash leaves the frame around it working. */
@@ -66,32 +65,105 @@ function ScreenPending() {
   );
 }
 
+type Search = Record<string, unknown>;
+/** The value of a search parameter that is a text, and nothing else. */
+const text = (value: unknown) =>
+  typeof value === "string" && value !== "" ? value : undefined;
+/** The Workspace that a screen of the whole Tenant shows more of. */
+const workspaceSearch = (search: Search): { workspace?: string } => {
+  const workspace = text(search.workspace);
+  return workspace ? { workspace } : {};
+};
+
 const rootRoute = createRootRoute({ component: Root });
 const signInRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/sign-in",
   component: SignInPage,
 });
-const signedInRoute = createRoute({
+
+/** On the way in: a place to open is still to be found or to be joined. */
+const arrivingRoute = createRoute({
   getParentRoute: () => rootRoute,
-  id: "signed-in",
-  component: SignedIn,
+  id: "arriving",
+  component: Arriving,
 });
 const homeRoute = createRoute({
-  getParentRoute: () => signedInRoute,
+  getParentRoute: () => arrivingRoute,
   path: "/",
   component: HomePage,
 });
 const invitationRoute = createRoute({
-  getParentRoute: () => signedInRoute,
+  getParentRoute: () => arrivingRoute,
   path: "/invitations/$token",
   component: InvitationPage,
+});
+
+/** Every screen inside the frame, which keeps what is open beside them. */
+const signedInRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  id: "signed-in",
+  /** The Tenant Configurator beside the screen: a session of it, or none. */
+  validateSearch: (search: Search): { configurator?: string } => {
+    const configurator = text(search.configurator);
+    return configurator ? { configurator } : {};
+  },
+  search: { middlewares: [retainSearchParams(["configurator"])] },
+  component: SignedIn,
+});
+const inboxRoute = createRoute({
+  getParentRoute: () => signedInRoute,
+  path: "/inbox",
+  component: lazyRouteComponent(
+    () => import("./inbox/inbox-page"),
+    "InboxPage",
+  ),
+});
+
+const tenantRoute = createRoute({
+  getParentRoute: () => signedInRoute,
+  path: "/t/$tenant",
+  component: TenantArea,
+});
+const tenantIndexRoute = createRoute({
+  getParentRoute: () => tenantRoute,
+  path: "/",
+  beforeLoad: ({ params }) => {
+    throw redirect({ to: "/t/$tenant/registry", params, replace: true });
+  },
+});
+const registryRoute = createRoute({
+  getParentRoute: () => tenantRoute,
+  path: "/registry",
+  validateSearch: registrySearch,
+  component: lazyRouteComponent(
+    () => import("./registry/registry-page"),
+    "RegistryPage",
+  ),
+});
+const spendingRoute = createRoute({
+  getParentRoute: () => tenantRoute,
+  path: "/spending",
+  validateSearch: workspaceSearch,
+  component: lazyRouteComponent(
+    () => import("./usage/spending-page"),
+    "SpendingPage",
+  ),
+});
+const settingsRoute = createRoute({
+  getParentRoute: () => tenantRoute,
+  path: "/settings",
+  validateSearch: workspaceSearch,
+  component: lazyRouteComponent(
+    () => import("./tenants/settings-page"),
+    "SettingsPage",
+  ),
 });
 
 const workspaceRoute = createRoute({
   getParentRoute: () => signedInRoute,
   path: "/w/$ws",
-  component: WorkspaceLayout,
+  component: WorkspaceArea,
 });
 const workspaceIndexRoute = createRoute({
   getParentRoute: () => workspaceRoute,
@@ -103,7 +175,7 @@ const workspaceIndexRoute = createRoute({
 const tasksRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: "/tasks",
-  validateSearch: (search: Record<string, unknown>): { new?: true } =>
+  validateSearch: (search: Search): { new?: true } =>
     search.new === true ? { new: true } : {},
   component: lazyRouteComponent(
     () => import("./tasks/tasks-page"),
@@ -113,137 +185,63 @@ const tasksRoute = createRoute({
 const taskRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: "/tasks/$task",
-  validateSearch: (search: Record<string, unknown>): { view?: TaskView } => {
-    const view = taskViews.find((name) => name === search.view);
-    return view ? { view } : {};
-  },
+  validateSearch: taskSearch,
   component: lazyRouteComponent(() => import("./tasks/task-page"), "TaskPage"),
-});
-const approvalsRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: "/approvals",
-  component: lazyRouteComponent(
-    () => import("./approvals/approvals-page"),
-    "ApprovalsPage",
-  ),
-});
-const memoryRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: "/memory",
-  component: lazyRouteComponent(
-    () => import("./memory/memory-page"),
-    "MemoryPage",
-  ),
-});
-const filesRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: "/files",
-  component: lazyRouteComponent(
-    () => import("./files/files-page"),
-    "FilesPage",
-  ),
 });
 const dutiesRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: "/duties",
+  validateSearch: (search: Search): { duty?: string } => {
+    const duty = text(search.duty);
+    return duty ? { duty } : {};
+  },
   component: lazyRouteComponent(
     () => import("./duties/duties-page"),
     "DutiesPage",
   ),
 });
-const collectionsRoute = createRoute({
+const libraryRoute = createRoute({
   getParentRoute: () => workspaceRoute,
-  path: "/collections",
+  path: "/library",
+  validateSearch: librarySearch,
   component: lazyRouteComponent(
-    () => import("./collections/collections-page"),
-    "CollectionsPage",
+    () => import("./library/library-page"),
+    "LibraryPage",
   ),
 });
 const collectionRoute = createRoute({
   getParentRoute: () => workspaceRoute,
-  path: "/collections/$slug",
+  path: "/library/collections/$slug",
   component: lazyRouteComponent(
     () => import("./collections/collection-page"),
     "CollectionPage",
-  ),
-});
-const scriptsRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: "/scripts",
-  component: lazyRouteComponent(
-    () => import("./scripts/scripts-page"),
-    "ScriptsPage",
-  ),
-});
-const agentsRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: "/agents",
-  component: lazyRouteComponent(
-    () => import("./agents/agents-page"),
-    "AgentsPage",
-  ),
-});
-const pluginsRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: "/plugins",
-  validateSearch: pluginSearch,
-  component: lazyRouteComponent(
-    () => import("./plugins/plugins-page"),
-    "PluginsPage",
-  ),
-});
-const connectionsRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: "/connections",
-  component: lazyRouteComponent(
-    () => import("./connections/connections-page"),
-    "ConnectionsPage",
-  ),
-});
-const usageRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: "/usage",
-  component: lazyRouteComponent(
-    () => import("./usage/usage-page"),
-    "UsagePage",
-  ),
-});
-const settingsRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: "/settings",
-  component: lazyRouteComponent(
-    () => import("./workspaces/settings-page"),
-    "WorkspaceSettingsPage",
   ),
 });
 
 export const router = createRouter({
   routeTree: rootRoute.addChildren([
     signInRoute,
+    arrivingRoute.addChildren([homeRoute, invitationRoute]),
     signedInRoute.addChildren([
-      homeRoute,
-      invitationRoute,
+      inboxRoute,
+      tenantRoute.addChildren([
+        tenantIndexRoute,
+        registryRoute,
+        spendingRoute,
+        settingsRoute,
+      ]),
       workspaceRoute.addChildren([
         workspaceIndexRoute,
         tasksRoute,
         taskRoute,
-        approvalsRoute,
-        memoryRoute,
-        filesRoute,
         dutiesRoute,
-        collectionsRoute,
+        libraryRoute,
         collectionRoute,
-        scriptsRoute,
-        agentsRoute,
-        pluginsRoute,
-        connectionsRoute,
-        usageRoute,
-        settingsRoute,
       ]),
     ]),
   ]),
   defaultErrorComponent: ScreenError,
-  defaultNotFoundComponent: NotFound,
+  defaultNotFoundComponent: NotFoundPage,
   defaultPendingComponent: ScreenPending,
   scrollRestoration: true,
   // The page itself never scrolls; its main landmark does.

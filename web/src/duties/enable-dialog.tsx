@@ -18,7 +18,7 @@ const text = localized(
     title: (duty: string) => `Enable “${duty}”`,
     help: "Check what it does before it runs without you. Each time it acts it starts an ordinary Task in your name.",
     budget: "Monthly Budget of the Workspace",
-    noBudget: "None. Nothing limits what this Duty spends in a month.",
+    noBudget: "None of its own; only the Tenant Budget limits a month.",
     changed:
       "This Duty changed while you were reading. What you read can no longer be enabled.",
     readAgain: "Read the new version",
@@ -37,7 +37,7 @@ const text = localized(
     title: (duty) => `「${duty}」を有効にする`,
     help: "あなたがいない間も動きます。内容を確かめてください。動くたびに、あなたを依頼者とする通常のタスクが始まります。",
     budget: "ワークスペースの月間予算",
-    noBudget: "なし（1 か月の費用に上限がありません）",
+    noBudget: "個別の上限なし（1 か月の上限はテナントの予算だけです）",
     changed:
       "読んでいる間に職務の内容が変わりました。先ほどの内容では有効にできません。",
     readAgain: "新しい内容を読む",

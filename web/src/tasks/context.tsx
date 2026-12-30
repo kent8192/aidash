@@ -1,6 +1,13 @@
 import { createContext, useContext } from "react";
-import type { Artifact, ArtifactRef, TaskDetail } from "../api/types";
+import type {
+  Artifact,
+  ArtifactRef,
+  EngineKind,
+  TaskDetail,
+} from "../api/types";
 
+/** What a Run works with; `provider` tells one internal Model from another. */
+export type RunEngine = { kind: EngineKind; provider?: string };
 type TaskValue = {
   task: TaskDetail;
   /** Whether the Task can still change. */
@@ -8,6 +15,10 @@ type TaskValue = {
   /** Whether the signed-in person asked for it. Only they change its Goal. */
   requester: boolean;
   runName: (id: string) => string;
+  /** What to call an Agent, by its id. */
+  agentName: (id: string) => string;
+  /** `null` for an id that is no Run of this Task. */
+  engineOf: (id: string) => RunEngine | null;
   personName: (id: string) => string;
   /** A Run or a person of the Workspace, or `null` for any other id. */
   mentionName: (id: string) => string | null;

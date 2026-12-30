@@ -1,0 +1,125 @@
+/** Everything that waits for one person, from every place they are in. */
+import type { Page } from "@playwright/test";
+import { busyTask } from "../busy-task.ts";
+import {
+  consent,
+  detail,
+  duty,
+  member,
+  minutes,
+  operation,
+  personalId,
+  sharedId,
+  sharedTenant,
+  taskId,
+  uuid,
+} from "../workspace-data.ts";
+import { catchUp, expect, test } from "../workspace-fixture.ts";
+import { signInAs } from "../workspace-server.ts";
+
+const rows = (page: Page) => page.locator("#main").getByRole("link");
+const inRail = (page: Page) =>
+  page
+    .getByRole("navigation", { name: "Main navigation" })
+    .getByRole("link", { name: /^Inbox/ });
+
+test.describe("with something of every kind", () => {
+  test.use({ start: "furnished" });
+
+  test("shows it oldest first, with its Task, place and age alone", async ({
+    page,
+  }) => {
+    await page.goto("/inbox");
+    await expect(inRail(page)).toHaveAccessibleName(
+      "Inbox: 4 things wait for you",
+    );
+    await expect(rows(page)).toHaveText([
+      /^slackSign in again/,
+      /^Answer mentionsDuty needs youResearch/,
+      /^Compare three papersConsent to a callResearch5 minutes ago$/,
+      /^Compare three papersConsent to a callResearch4 minutes ago$/,
+    ]);
+    // A list is no place to decide: it neither shows a call nor allows it.
+    await expect(page.locator("#main")).not.toContainText("issues.create");
+    await expect(page.locator("#main").getByRole("button")).toHaveCount(0);
+  });
+
+  test("opens the exact thing", async ({ page }) => {
+    for (const [name, address, there] of [
+      [
+        /^slack/,
+        `/t/${sharedTenant}/registry?kind=connections&item=${uuid(43)}`,
+        page.getByRole("button", { name: "slack", expanded: true }),
+      ],
+      [
+        /^Answer mentions/,
+        `/w/${sharedId}/duties?duty=${uuid(1201)}`,
+        page.locator("article[aria-current]", { hasText: "Answer mentions" }),
+      ],
+      [
+        /4 minutes ago$/,
+        `/w/${sharedId}/tasks/${taskId}?card=${uuid(701)}`,
+        page.getByRole("region", { name: "Outcome unknown" }),
+      ],
+    ] as const) {
+      await page.goto("/inbox");
+      await rows(page).filter({ hasText: name }).click();
+      await expect(page).toHaveURL(address);
+      await expect(there).toBeVisible();
+    }
+  });
+
+  test("has news by itself, and forgets what was answered", async ({
+    page,
+    world,
+  }) => {
+    const shelf = world.shelves[sharedId];
+    await page.goto("/inbox");
+    await expect(rows(page)).toHaveCount(4);
+    shelf.approvals.push(consent({ id: uuid(702), created_at: minutes(1) }));
+    await catchUp(page);
+    await expect(rows(page)).toHaveCount(5);
+    await rows(page).last().click();
+    await page.getByRole("button", { name: "Allow this call" }).click();
+    await expect(page.getByText("Allowed this one call.")).toBeVisible();
+    await inRail(page).click();
+    await expect(rows(page)).toHaveCount(4);
+  });
+});
+
+test("a Member finds only what they themselves can answer", async ({
+  page,
+  world,
+}) => {
+  const shelf = busyTask(world);
+  shelf.approvals.push(consent(), operation());
+  world.registries[sharedTenant].connections[0].state = "needs_reconnection";
+  shelf.tasks.push(
+    detail({ id: uuid(21), title: "Ren's own", requester_identity_id: member }),
+  );
+  shelf.approvals.push(consent({ id: uuid(702), task_id: uuid(21) }));
+  signInAs(world, member);
+  await page.goto("/inbox");
+  await expect(rows(page)).toHaveText([/^Ren's own/]);
+  await expect(inRail(page)).toHaveAccessibleName(
+    "Inbox: 1 thing waits for you",
+  );
+});
+
+test.describe("one person with one Workspace", () => {
+  test.use({ start: "personal" });
+
+  test("reads no names of places, and that nothing waits", async ({
+    page,
+    world,
+  }) => {
+    await page.goto("/inbox");
+    await expect(page.getByText("Nothing waits for you")).toBeVisible();
+    await expect(inRail(page)).toHaveAccessibleName("Inbox");
+    world.shelves[personalId].duties.push(duty({ workspace_id: personalId }));
+    await catchUp(page);
+    await expect(rows(page)).toHaveText([
+      /^Weekly reading listDuty needs you\d+ days? ago$/,
+    ]);
+  });
+});

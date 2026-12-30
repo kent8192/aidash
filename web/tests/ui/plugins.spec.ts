@@ -1,3 +1,4 @@
+/** Plugins of a Tenant: brought in, tested, and enabled by a person alone. */
 import type { Page } from "@playwright/test";
 import { busyTask } from "../busy-task.ts";
 import {
@@ -8,27 +9,33 @@ import {
   owner,
   plugin,
   sharedId,
+  sharedTenant,
   taskId,
   uuid,
 } from "../workspace-data.ts";
 import { expect, test } from "../workspace-fixture.ts";
 
-const plugins = `/w/${sharedId}/plugins`;
-const TEST = "POST /api/workspaces/:ws/plugins/:plugin/test";
-const ENABLE = "POST /api/workspaces/:ws/plugins/:plugin/enable";
+const plugins = `/t/${sharedTenant}/registry?kind=plugins`;
+const TEST = "POST /api/tenants/:tenant/plugins/:plugin/test";
+const ENABLE = "POST /api/tenants/:tenant/plugins/:plugin/enable";
 const row = (page: Page, name = "book-skills") =>
   page.getByRole("article").filter({
     has: page.getByRole("heading", { name: new RegExp(`^${name}`) }),
   });
+
+/** Opens the row, which holds everything about the Plugin. */
+const unfold = (page: Page, name = "book-skills") =>
+  row(page, name).getByRole("button", { name, exact: true }).click();
 
 test("a folder that a Task published becomes a Plugin only by a person's decision", async ({
   page,
   world,
 }) => {
   const shelf = busyTask(world);
-  await page.goto(`/w/${sharedId}/tasks/${taskId}?view=artifacts`);
+  const registry = world.registries[sharedTenant];
+  await page.goto(`/w/${sharedId}/tasks/${taskId}`);
   await page.getByRole("button", { name: /book-skills v1/ }).click();
-  await page.getByRole("link", { name: "Bring in as a Plugin" }).click();
+  await page.getByRole("link", { name: "Save as a Plugin" }).click();
   const add = page.getByRole("dialog", { name: "Bring in a Plugin" });
   await expect(
     add.getByRole("button", { name: "Artifact of a Task" }),
@@ -40,9 +47,10 @@ test("a folder that a Task published becomes a Plugin only by a person's decisio
   await add.getByRole("button", { name: "Bring in", exact: true }).click();
   expect(world.requests).toEqual([
     {
-      route: "POST /api/workspaces/:ws/plugins",
+      route: "POST /api/tenants/:tenant/plugins",
       body: {
         source: { kind: "artifact", artifact_id: uuid(501), version: 1 },
+        workspace_id: sharedId,
       },
     },
   ]);
@@ -69,8 +77,9 @@ test("a folder that a Task published becomes a Plugin only by a person's decisio
   await expect(row(page)).toContainText("Test passed");
   shelf.tasks[0].status = "completed";
   await page.goto(plugins);
+  await unfold(page);
   await expect(row(page)).toContainText("Not enabled");
-  expect(shelf.plugins[0].enabled).toBe(false);
+  expect(registry.plugins[0].enabled).toBe(false);
 
   await page
     .getByRole("button", { name: "Save and enable: book-skills" })
@@ -90,15 +99,14 @@ test("a folder that a Task published becomes a Plugin only by a person's decisio
     route: ENABLE,
     body: { keeps_data: false },
   });
-  expect(shelf.plugins[0].saved_by).toBe(owner);
+  expect(registry.plugins[0].saved_by).toBe(owner);
 });
 
 test("a required part that was skipped fails the workflow test", async ({
   page,
   world,
 }) => {
-  const shelf = world.shelves[sharedId];
-  shelf.plugins.push(
+  world.registries[sharedTenant].plugins.push(
     plugin({
       package: {
         servers: {},
@@ -114,6 +122,7 @@ test("a required part that was skipped fails the workflow test", async ({
     }),
   );
   await page.goto(plugins);
+  await unfold(page);
   await page.getByRole("button", { name: "Test: book-skills" }).click();
   const trial = page.getByRole("dialog", { name: "Test book-skills" });
   await expect(trial.getByLabel("Skill scan-pages")).toBeChecked();
@@ -145,8 +154,9 @@ test("a server that answers is not yet a tool that works", async ({
   page,
   world,
 }) => {
-  world.shelves[sharedId].plugins.push(plugin());
+  world.registries[sharedTenant].plugins.push(plugin());
   await page.goto(plugins);
+  await unfold(page);
   await page.getByRole("button", { name: "Test: book-skills" }).click();
   const trial = page.getByRole("dialog", { name: "Test book-skills" });
   await trial.getByRole("button", { name: "Run the test" }).click();
@@ -166,10 +176,11 @@ test("a server left out of the test takes its calls with it", async ({
   page,
   world,
 }) => {
-  world.shelves[sharedId].plugins.push(
+  world.registries[sharedTenant].plugins.push(
     plugin({ package: { servers: { search: {}, notes: {} } } }),
   );
   await page.goto(plugins);
+  await unfold(page);
   await page.getByRole("button", { name: "Test: book-skills" }).click();
   const trial = page.getByRole("dialog", { name: "Test book-skills" });
   const tool = trial.getByLabel("Tool", { exact: true });
@@ -193,7 +204,7 @@ test("a test of another copy says nothing about this one", async ({
   page,
   world,
 }) => {
-  world.shelves[sharedId].plugins.push(
+  world.registries[sharedTenant].plugins.push(
     plugin({
       last_check: {
         digest: digest("0"),
@@ -204,6 +215,7 @@ test("a test of another copy says nothing about this one", async ({
     }),
   );
   await page.goto(plugins);
+  await unfold(page);
   await expect(row(page)).toContainText("Not tested");
   await page
     .getByRole("button", { name: "Save and enable: book-skills" })
@@ -262,10 +274,12 @@ test("saved data is one version for each Agent, and no save is lost", async ({
     files: [{ path: "index.json", size_bytes: 40 }],
     updated_at: minutes(-9),
   };
-  shelf.plugins.push(tool);
-  shelf.agents = [agent({ plugin_ids: [tool.id] })];
+  const registry = world.registries[sharedTenant];
+  registry.plugins.push(tool);
+  registry.agents = [agent({ plugin_ids: [tool.id] })];
   shelf.pluginData.push(saved);
   await page.goto(plugins);
+  await unfold(page);
   await expect(row(page)).toContainText("Kept between Runs");
   await page.getByRole("button", { name: "Manage data: book-skills" }).click();
   const data = page.getByRole("dialog", { name: "Data of book-skills" });

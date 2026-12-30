@@ -38,7 +38,7 @@ const text = localized<{
     title: "Consent in advance",
     help: "Calls of this Duty that match every line below run without asking again until the end date. Any other call still waits for consent.",
     noConnections:
-      "No Connection of this Workspace works, so there is nothing to consent to.",
+      "No Connection works in this Workspace, so there is nothing to consent to.",
     choose: "Choose…",
     targetHint:
       "The one thing it may act on, exactly as the call names it. Patterns are not possible.",
@@ -51,7 +51,7 @@ const text = localized<{
       expires_at: "Ends",
     },
     wrong: {
-      connection_id: "Choose a Connection of this Workspace.",
+      connection_id: "Choose a Connection that this Workspace can use.",
       destination: "Choose a host the Connection may reach.",
       operation: "Choose an operation the Connection may do.",
       target: "Name one exact target, without *.",
@@ -75,7 +75,7 @@ const text = localized<{
       expires_at: "期限",
     },
     wrong: {
-      connection_id: "このワークスペースの接続を選んでください。",
+      connection_id: "このワークスペースで使える接続を選んでください。",
       destination: "接続に許可されているホストを選んでください。",
       operation: "接続に許可されている操作を選んでください。",
       target: "対象を 1 つだけ正確に書いてください。* は使えません。",
@@ -86,7 +86,7 @@ const text = localized<{
 
 const DEFAULT_LENGTH_MS = 30 * 86_400_000;
 
-/** The Owner allows one recurring external action of a Duty until a date. */
+/** Allows one recurring external action of a Duty until a date. */
 export function ConsentDialog({
   duty,
   close,

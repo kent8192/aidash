@@ -7,6 +7,7 @@ import type {
   Task,
   Workspace,
 } from "../api/types.ts";
+import { answersFor } from "../workspaces/model.ts";
 
 /**
  * What a person has to settle: whether a call may be made, which of two calls
@@ -42,15 +43,13 @@ export function closedApprovals(approvals: Approval[]): Approval[] {
     .sort((left, right) => right.created_at.localeCompare(left.created_at));
 }
 
-/** The Requester of the Task answers, or the Owner of the Workspace. */
+/** The Requester of the Task answers, or an administrator of the Tenant. */
 export function mayRespond(
   task: Pick<Task, "requester_identity_id"> | undefined,
   workspace: Workspace,
   identity: string,
 ): boolean {
-  return [task?.requester_identity_id, workspace.owner_identity_id].includes(
-    identity,
-  );
+  return answersFor(task?.requester_identity_id, workspace, identity);
 }
 
 const callFields = [
@@ -94,13 +93,6 @@ export function isUnsettled(approval: Approval): boolean {
     approval.kind === "operation" &&
     approval.state === "dispatched_outcome_unknown"
   );
-}
-/**
- * Whether a person can still answer. Evidence settles an unknown outcome even
- * after the work that depended on it was stopped.
- */
-export function isAnswerable(approval: Approval): boolean {
-  return decisionOf(approval) !== null || isUnsettled(approval);
 }
 /**
  * The only answers about an external operation: evidence the server can check

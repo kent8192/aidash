@@ -1,0 +1,110 @@
+import { formatDuration } from "../../format";
+import { useCopy, useI18n } from "../../ui";
+import { useTask } from "../context";
+import { taskWords } from "../copy";
+import type { Axis } from "./axis";
+import { alone } from "./cast";
+import { graphCopy } from "./copy";
+import type { LaneRow } from "./lanes";
+import { lookOf } from "./look";
+import { claimAt, isPending, presentAt, turnAt } from "./moment";
+import type { Story, StoryNode } from "./story";
+import { last } from "./turns";
+import { workOf as nameOfWork, type Words } from "./words";
+
+/** What a line has to say about one of its moments. */
+export function useLaneTip(story: Story, words: Words, axis: Axis) {
+  const copy = useCopy(graphCopy);
+  const task = useCopy(taskWords);
+  const { locale } = useI18n();
+  const { runName, agentName } = useTask();
+  const stateOf = (node: StoryNode, at: number) => {
+    const figure = alone(node);
+    return node.born > at
+      ? words.later
+      : words.state(figure, lookOf(figure, at, story), at);
+  };
+  return (
+    row: LaneRow,
+    at: number,
+  ): { time: string; title: string; lines: string[] } => {
+    const says = (title: string, ...lines: string[]) => {
+      const fold = axis.folds.find(
+        ({ from, until }) => from < at && at < until,
+      );
+      return {
+        time: words.clock(at),
+        title,
+        lines: [
+          ...lines,
+          fold
+            ? copy.waited(formatDuration(fold.until - fold.from, locale))
+            : "",
+        ].filter(Boolean),
+      };
+    };
+    switch (row.kind) {
+      case "presence": {
+        const { present, thinking } = presentAt(story, at);
+        return says(copy.present, copy.busy(thinking, present));
+      }
+      case "agent": {
+        const { present, thinking } = presentAt(
+          { ...story, runs: row.nodes },
+          at,
+        );
+        return says(agentName(row.agent), copy.busy(thinking, present));
+      }
+      case "people": {
+        const ask = last(
+          row.asks,
+          (node) => node.born <= at && isPending(node, at),
+        );
+        if (!ask) return says(copy.people);
+        return ask.kind === "question"
+          ? says(copy.question, ask.text)
+          : says(copy.consent, ask.approvals[0].call.operation);
+      }
+      case "run": {
+        const turn = turnAt(row.node, at);
+        return says(
+          runName(row.id),
+          stateOf(row.node, at),
+          turn ? words.turn(turn, story.until) : "",
+          turn?.refused ? words.result(turn.status) : "",
+        );
+      }
+      case "claim": {
+        const { state, grant } = claimAt(row.node, at);
+        return says(
+          nameOfWork(row.node.claim),
+          stateOf(row.node, at),
+          state === "held" && row.node.born <= at ? runName(grant.holder) : "",
+        );
+      }
+      case "claims": {
+        const taken = row.nodes.filter(({ born }) => born <= at);
+        const held = taken.filter((node) => claimAt(node, at).state === "held");
+        return says(copy.claims, copy.held(held.length, taken.length));
+      }
+      case "judge": {
+        const judgment = row.judgments.find(
+          ({ started_at, settled_at }) =>
+            Date.parse(started_at) <= at &&
+            (settled_at === null || at <= Date.parse(settled_at)),
+        );
+        const ended = story.events.find(
+          ({ id }) => judgment && id === `judged:${judgment.id}`,
+        );
+        return says(
+          task.judge,
+          ended
+            ? words.title(ended)
+            : judgment
+              ? copy.judging(judgment.number)
+              : "",
+        );
+      }
+    }
+  };
+}

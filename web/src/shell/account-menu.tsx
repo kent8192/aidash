@@ -1,12 +1,29 @@
 import { useId, useState, type ReactNode } from "react";
-import { Languages, LogOut, SunMoon } from "lucide-react";
+import {
+  Languages,
+  Link2,
+  LogOut,
+  RefreshCw,
+  Server,
+  Settings2,
+  SunMoon,
+  UsersRound,
+} from "lucide-react";
 import { AccountEntries } from "@slots/account-menu";
+import { Alert } from "../components/patterns";
 import { NativeSelect } from "../components/ui/native-select";
+import { useServers } from "../desktop-servers";
 import { cn } from "../lib/utils";
 import { usePreferences } from "../preferences";
 import { useSession } from "../session";
+import { useTenant } from "../tenants/context";
+import { tenantCopy } from "../tenants/copy";
+import { CreateTenantDialog } from "../tenants/create-tenant";
 import { useCopy, type Locale } from "../ui";
 import { shellCopy } from "./copy";
+import { InvitationDialog } from "./invitation-dialog";
+import { serverCopy, ServersDialog } from "./server-list";
+import { menuItem } from "./styles";
 
 /** The first letters of up to two words, such as `KS` for "Kana Sato". */
 function initials(name: string): string {
@@ -64,9 +81,65 @@ function Group({
 
 const preferences = ["dark", "light", "system"] as const;
 
-/** Account menu body: who is signed in, language, theme and log-out. */
-export function AccountPanel() {
+/** The server that the desktop app works with, and the way to another one. */
+function ServerGroup({ manage }: { manage: () => void }) {
+  const copy = useCopy(serverCopy);
+  const servers = useServers();
+  if (!servers?.active) return null;
+  const { active, profiles, busy, error, connect } = servers;
+  return (
+    <Group label={copy.server} icon={Server}>
+      <span className="min-w-0">
+        <span className="block truncate">{active.name}</span>
+        <span className="block truncate font-mono text-[11px] text-faint">
+          {active.origin}
+        </span>
+      </span>
+      {error && <Alert>{error}</Alert>}
+      <div className="-mx-2 grid gap-px">
+        <button
+          type="button"
+          disabled={busy}
+          className={menuItem}
+          onClick={() => void connect(active.id)}
+        >
+          <RefreshCw aria-hidden />
+          {copy.reconnect}
+        </button>
+        {profiles
+          .filter(({ id }) => id !== active.id)
+          .map(({ id, name }) => (
+            <button
+              key={id}
+              type="button"
+              disabled={busy}
+              className={menuItem}
+              onClick={() => void connect(id)}
+            >
+              <Server aria-hidden />
+              <span className="min-w-0 truncate">{copy.connectTo(name)}</span>
+            </button>
+          ))}
+        <button type="button" className={menuItem} onClick={manage}>
+          <Settings2 aria-hidden />
+          {copy.manage}
+        </button>
+      </div>
+    </Group>
+  );
+}
+
+/**
+ * Account menu body: who is signed in, the way to other people, language,
+ * theme and log-out.
+ */
+export function AccountPanel({ onNavigate }: { onNavigate: () => void }) {
   const copy = useCopy(shellCopy);
+  const tenantWords = useCopy(tenantCopy);
+  const { tenants } = useTenant();
+  const servers = useServers();
+  const [dialog, setDialog] = useState<"tenant" | "invitation" | "servers">();
+  const close = () => setDialog(undefined);
   const { session, provider, logOut } = useSession();
   const { locale, setLocale, preference, setPreference } = usePreferences();
   const name = usePersonName();
@@ -85,6 +158,29 @@ export function AccountPanel() {
           )}
         </span>
       </div>
+      <div className="grid gap-px border-t border-border py-1.5">
+        <button
+          type="button"
+          className={menuItem}
+          onClick={() => setDialog("tenant")}
+        >
+          <UsersRound aria-hidden />
+          {tenants.some(({ kind }) => kind === "shared")
+            ? tenantWords.create
+            : copy.useWithOthers}
+        </button>
+        {servers && (
+          <button
+            type="button"
+            className={menuItem}
+            onClick={() => setDialog("invitation")}
+          >
+            <Link2 aria-hidden />
+            {copy.pasteInvitation}
+          </button>
+        )}
+      </div>
+      <ServerGroup manage={() => setDialog("servers")} />
       <Group label={copy.language} icon={Languages}>
         <label>
           <span className="sr-only">{copy.language}</span>
@@ -141,6 +237,13 @@ export function AccountPanel() {
           </button>
         ))}
       </div>
+      {dialog === "tenant" && (
+        <CreateTenantDialog close={close} onCreated={onNavigate} />
+      )}
+      {dialog === "invitation" && (
+        <InvitationDialog close={close} opened={onNavigate} />
+      )}
+      {dialog === "servers" && <ServersDialog close={close} />}
     </div>
   );
 }

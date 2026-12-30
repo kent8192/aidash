@@ -1,6 +1,7 @@
 import en from "./locales/en-US.json";
 import ja from "./locales/ja-JP.json";
 import { desktop, desktopAvailable, type ConnectionProfile } from "./desktop";
+import { storedLocale } from "./locale";
 export const AUTHENTICATION_EXPIRED = "aidash:unauthorized";
 let generation = 0;
 let activeConnection: ConnectionProfile | null = null;
@@ -258,7 +259,7 @@ export async function authenticatedFetch(
   const expected = generation;
   const data: unknown = await response.json().catch(() => null);
   current(expected);
-  const messages = localStorage.getItem("aidash-locale") === "en-US" ? en : ja;
+  const messages = storedLocale() === "en-US" ? en : ja;
   if (response.status === 401)
     window.dispatchEvent(new Event(AUTHENTICATION_EXPIRED));
   const message =

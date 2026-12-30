@@ -1,7 +1,7 @@
 /** One Task in the middle of its work, with every kind of Board entry. */
 import type * as Api from "../src/api/types.ts";
 import * as data from "./workspace-data.ts";
-import type { World } from "./workspace-server.ts";
+import type { Shelf, World } from "./workspace-server.ts";
 
 const { firstRun, secondRun, thirdRun, judgeRun, minutes, uuid } = data;
 
@@ -12,25 +12,106 @@ const ref = (id: number, version: number) => ({
   version,
 });
 
-/** Fills the Shared Workspace and returns its shelf for a test to change. */
+/** The Agent of the third Run works in Claude Code; the others in a Model. */
+export const criticId = uuid(51);
+const anthropic = data.connection({
+  id: uuid(42),
+  name: "anthropic",
+  provider: "anthropic",
+  account: null,
+  destinations: ["api.anthropic.com"],
+  operations: ["inference"],
+});
+
+type Spell = {
+  /** Minutes after `NOW`; without an end it still goes on. */
+  from: number;
+  to?: number;
+  input?: number;
+  output?: number;
+  /** Bytes of sources that reached the model with it. */
+  bytes?: number;
+  refused?: boolean;
+  /** What the Run did meanwhile, each as `minute` and `what`. */
+  steps?: [number, string][];
+};
+/** What one Run logged: a pair of rows for each spell, tools in between. */
+function logOf(
+  run_id: string,
+  harness_kind: Api.EngineKind,
+  firstId: number,
+  spells: Spell[],
+): Api.RunActivityItem[] {
+  const external = harness_kind !== "internal_model";
+  const [started, finished] = external
+    ? (["acp_turn_started", "acp_turn_finished"] as const)
+    : (["dispatch_started", "dispatch_finished"] as const);
+  const label = external ? "Claude Code" : "openai/gpt-6.3";
+  const rows: Omit<
+    Parameters<typeof data.activity>[0] & object,
+    "id" | "sequence"
+  >[] = spells.flatMap(
+    ({ from, to, input, output, bytes = 0, refused, steps = [] }) => [
+      {
+        activity_kind: started,
+        label,
+        status: "running",
+        started_at: minutes(from),
+        finished_at: null,
+        source_bytes_read: bytes,
+      },
+      ...steps.map(([at, label]) => ({ label, started_at: minutes(at) })),
+      ...(to === undefined
+        ? []
+        : [
+            {
+              activity_kind: finished,
+              label,
+              status: refused ? "rejected" : "succeeded",
+              started_at: minutes(to),
+              finished_at: minutes(to),
+              input_tokens: input ?? null,
+              output_tokens: output ?? null,
+              cost_nanocredits:
+                input && output ? input * 300 + output * 1500 : null,
+              source_bytes_read: bytes,
+            },
+          ]),
+    ],
+  );
+  return rows.map((row, index) =>
+    data.activity({
+      ...row,
+      id: uuid(firstId + index),
+      run_id,
+      harness_kind,
+      sequence: index + 1,
+    }),
+  );
+}
+
+/** Fills the Workspace of the Shared Tenant and returns its shelf for a test to change. */
 export function busyTask(world: World) {
   const shelf = world.shelves[data.sharedId];
-  const critic = data.agent({ id: uuid(51), name: "Critic" });
-  shelf.agents.push(critic);
+  const registry = world.registries[data.sharedTenant];
+  const critic = data.agent({
+    id: criticId,
+    name: "Critic",
+    engine: {
+      kind: "external_acp",
+      harness: "claude_code",
+      model: null,
+      connection_id: anthropic.id,
+    },
+  });
+  registry.connections.push(anthropic);
+  registry.agents.push(critic);
   const messages: Api.Message[] = [
     data.message({
       id: uuid(100),
       board_kind: "announcement",
       body: "Plan: each of us takes one paper, then we compare the evidence.",
       created_at: minutes(-50),
-    }),
-    data.message({
-      id: uuid(101),
-      from: secondRun,
-      board_kind: "claim",
-      claim_id: claimId,
-      body: "I read paper 2.",
-      created_at: minutes(-3),
     }),
     data.message({
       id: uuid(102),
@@ -68,6 +149,13 @@ export function busyTask(world: World) {
       created_at: minutes(-9),
     }),
     data.message({
+      id: uuid(108),
+      from: judgeRun,
+      board_kind: "judge_defect",
+      body: "The answer leaves out paper 1.",
+      created_at: minutes(-7),
+    }),
+    data.message({
       id: uuid(107),
       board_kind: "candidate_submitted",
       body: "Submitted: the second paper has the best evidence.",
@@ -75,11 +163,12 @@ export function busyTask(world: World) {
       created_at: minutes(-6),
     }),
     data.message({
-      id: uuid(108),
-      from: judgeRun,
-      board_kind: "judge_defect",
-      body: "The answer leaves out paper 1.",
-      created_at: minutes(-7),
+      id: uuid(101),
+      from: secondRun,
+      board_kind: "claim",
+      claim_id: claimId,
+      body: "I read paper 2.",
+      created_at: minutes(-3),
     }),
   ];
   shelf.messages.push(...messages);
@@ -92,6 +181,7 @@ export function busyTask(world: World) {
         data.run({
           id: thirdRun,
           agent_id: critic.id,
+          engine_kind: "claude_code",
           scratch_checkpoint_id: uuid(61),
           scratch_gap_detected: true,
         }),
@@ -195,6 +285,65 @@ export function busyTask(world: World) {
       settled_at: null,
     }),
   );
+  shelf.activities.push(
+    ...logOf(firstRun, "internal_model", 2100, [
+      { from: -59.8, to: -58.6, input: 4_200, output: 380 },
+      { from: -58.4, to: -57.1, input: 5_100, output: 620, bytes: 48_000 },
+      { from: -51.6, to: -50.2, input: 9_800, output: 510 },
+      {
+        from: -27.8,
+        to: -24.2,
+        input: 38_000,
+        output: 2_400,
+        bytes: 480_000,
+        steps: [
+          [-27.2, "file_read papers/paper-1.pdf"],
+          [-25.8, "file_read papers/paper-1.pdf"],
+        ],
+      },
+      { from: -23.4, to: -20.4, input: 41_500, output: 3_100 },
+      { from: -15.6, to: -14.1, input: 44_000, output: 900, refused: true },
+      { from: -9.7, to: -9.1, input: 45_200, output: 140 },
+      { from: -8.8, to: -8.1, input: 46_900, output: 1_700, bytes: 12_000 },
+      { from: -6.8, to: -6.1, input: 48_300, output: 420 },
+      { from: -1.4 },
+    ]),
+    ...logOf(secondRun, "internal_model", 2200, [
+      { from: -59.6, to: -58.1, input: 4_200, output: 410 },
+      { from: -48, to: -45.5, input: 16_700, output: 800, bytes: 210_000 },
+      { from: -18.2, to: -15.4, input: 29_000, output: 1_900, bytes: 350_000 },
+      { from: -13.4, to: -12.2, input: 31_000, output: 260 },
+      { from: -5.9, to: -5.2, input: 33_800, output: 740 },
+      { from: -2.8, to: -1.1, input: 35_100, output: 610, bytes: 90_000 },
+    ]),
+    ...logOf(thirdRun, "claude_code", 2300, [
+      {
+        from: -31,
+        to: -25.2,
+        input: 61_000,
+        output: 5_200,
+        bytes: 620_000,
+        steps: [
+          [-30.4, "Read papers/paper-3.pdf"],
+          [-28.6, "Grep “control group”"],
+          [-26.1, "aidash board_post"],
+        ],
+      },
+      {
+        from: -12.6,
+        to: -10.1,
+        input: 66_000,
+        output: 1_100,
+        steps: [[-11.2, "aidash board_post"]],
+      },
+      { from: -0.8, steps: [[-0.4, "Read papers/paper-1.pdf"]] },
+    ]),
+    ...logOf(judgeRun, "internal_model", 2400, [
+      { from: -8.9, to: -8.1, input: 12_000, output: 700, bytes: 1_200 },
+      { from: -4.9, to: -3.2, input: 13_400, output: 520, bytes: 1_300 },
+      { from: -2.1 },
+    ]),
+  );
   shelf.usage.tasks.push({
     ...data.allowance({
       limit_nanocredits: 4_000_000_000,
@@ -218,4 +367,30 @@ export function busyTask(world: World) {
     }),
   );
   return shelf;
+}
+
+/** The same Task a minute ago, when the Goal judge accepted a submission. */
+export function endTask(shelf: Shelf): void {
+  const [task] = shelf.tasks;
+  const accepted = uuid(302);
+  shelf.judgments[1] = data.judgment({
+    id: uuid(401),
+    candidate_id: accepted,
+    number: 2,
+    dispatches: 4,
+    started_at: minutes(-5),
+    settled_at: minutes(-1),
+    verdict: { verdict: "accepted", reason: "It compares all three papers." },
+  });
+  shelf.candidates[2].status = "accepted";
+  Object.assign(task, {
+    status: "completed",
+    deliverable_candidate_id: accepted,
+    updated_at: minutes(-1),
+  });
+  for (const run of task.runs)
+    run.phase = run.role_kind === "goal_judge" ? "completed" : "stopped";
+  shelf.activities = shelf.activities.filter(
+    ({ started_at }) => started_at <= minutes(-1),
+  );
 }

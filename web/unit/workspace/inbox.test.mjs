@@ -1,0 +1,94 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  destinationOf,
+  keyOf,
+  newItems,
+  orderInbox,
+  titleOf,
+} from "../../src/inbox/model.ts";
+import {
+  minutes,
+  sharedId,
+  sharedTenant,
+  taskId,
+  uuid,
+} from "../../tests/workspace-data.ts";
+
+const item = (given = {}) => ({
+  id: uuid(700),
+  kind: "consent",
+  tenant_id: sharedTenant,
+  workspace_id: sharedId,
+  task_id: taskId,
+  task_title: "Compare three papers",
+  summary: "issues.create",
+  created_at: minutes(-5),
+  ...given,
+});
+
+test("what has waited longest comes first", () => {
+  const [old, recent] = [-50, -5].map((offset) =>
+    item({ created_at: minutes(offset) }),
+  );
+  assert.deepEqual(orderInbox([recent, old]), [old, recent]);
+  assert.equal(titleOf(item()), "Compare three papers");
+  assert.equal(titleOf(item({ task_title: null })), "issues.create");
+});
+
+test("only what comes later is news, and each thing is so once", () => {
+  const first = item();
+  const again = item({ kind: "budget_exhausted" });
+  assert.deepEqual(newItems(null, [first]), []);
+  const known = new Set([first].map(keyOf));
+  assert.deepEqual(newItems(known, [first]), []);
+  // One thing can wait for a second reason.
+  assert.deepEqual(newItems(known, [first, again]), [again]);
+});
+
+test("a row leads to the exact thing that waits", () => {
+  const task = { ws: sharedId, task: taskId };
+  assert.deepEqual(destinationOf(item()), {
+    to: "/w/$ws/tasks/$task",
+    params: task,
+    search: { card: uuid(700) },
+  });
+  const loose = { task_id: null, task_title: null };
+  assert.deepEqual(
+    destinationOf(item({ ...loose, kind: "duty_attention", id: uuid(1200) })),
+    {
+      to: "/w/$ws/duties",
+      params: { ws: sharedId },
+      search: { duty: uuid(1200) },
+    },
+  );
+  assert.deepEqual(
+    destinationOf(item({ ...loose, kind: "budget_exhausted" })),
+    {
+      to: "/t/$tenant/spending",
+      params: { tenant: sharedTenant },
+      search: { workspace: sharedId },
+    },
+  );
+  assert.deepEqual(
+    destinationOf(
+      item({ ...loose, workspace_id: null, kind: "budget_exhausted" }),
+    ).search,
+    {},
+  );
+  assert.deepEqual(
+    destinationOf(
+      item({
+        ...loose,
+        workspace_id: null,
+        kind: "connection_reconnect",
+        id: uuid(40),
+      }),
+    ),
+    {
+      to: "/t/$tenant/registry",
+      params: { tenant: sharedTenant },
+      search: { kind: "connections", item: uuid(40) },
+    },
+  );
+});

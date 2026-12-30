@@ -66,7 +66,7 @@ function receiptOf(
  * Signs a person in to their ChatGPT Plan. `changed` runs whenever the stored
  * connection may be another one than before.
  */
-export function usePlanAuthorization(workspace: string, changed: () => void) {
+export function usePlanAuthorization(tenant: string, changed: () => void) {
   const [flow, setFlow] = useState<PlanFlow>({ step: "idle" });
   const [notice, setNotice] = useState<PlanNotice | null>(null);
   const attempt = useRef<Attempt | null>(null);
@@ -99,7 +99,7 @@ export function usePlanAuthorization(workspace: string, changed: () => void) {
         if (signal.aborted) return cancel();
         signal.addEventListener("abort", cancel, { once: true });
         const started = await planConnectionApi.start(
-          workspace,
+          tenant,
           { port: listener.port },
           { signal },
         );
@@ -110,14 +110,14 @@ export function usePlanAuthorization(workspace: string, changed: () => void) {
         );
         signal.removeEventListener("abort", cancel);
         const result = await planConnectionApi.complete(
-          workspace,
+          tenant,
           { callback_url },
           { signal },
         );
         if (!signal.aborted) completed(result);
         return;
       }
-      const started = await planConnectionApi.start(workspace, {}, { signal });
+      const started = await planConnectionApi.start(tenant, {}, { signal });
       if (signal.aborted) return;
       setFlow({
         step: "authorizing",
@@ -128,7 +128,7 @@ export function usePlanAuthorization(workspace: string, changed: () => void) {
       });
       const watch = watchAuthorization(
         planConnectionApi,
-        workspace,
+        tenant,
         started,
         signal,
         {

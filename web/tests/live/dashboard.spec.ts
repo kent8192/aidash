@@ -3,12 +3,19 @@ import { installBearerDashboard } from "../auth-fixture.ts";
 import { goal, home } from "./goal.ts";
 
 const main = (page: Page) => page.locator("#main");
+const pane = (page: Page) =>
+  page.getByRole("complementary", { name: "Goal, outcomes and spending" });
 const open = async (page: Page, screen: string) => {
   await page
     .getByRole("navigation", { name: "Main navigation" })
     .getByRole("link", { name: screen })
     .click();
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(screen);
+};
+/** Opens one of the three kinds that the Library keeps. */
+const openLibrary = async (page: Page, kind: string) => {
+  await open(page, "Library");
+  await main(page).getByRole("button", { name: kind, exact: true }).click();
 };
 
 test.beforeEach(async ({ page }) => {
@@ -31,14 +38,10 @@ test(
     page.on("pageerror", (error) => errors.push(error.message));
     await page.getByRole("button", { name: /^Finished/ }).click();
     await main(page).getByRole("link", { name: goal.title }).first().click();
-    const overview = page.getByRole("complementary", {
-      name: "Goal, result and spending",
-    });
-    await expect(overview).toContainText(goal.request);
+    await expect(pane(page)).toContainText(goal.request);
     await expect(page.getByText("Goal met").first()).toBeVisible();
-    await page.getByRole("tab", { name: "Artifacts" }).click();
-    await page
-      .getByRole("tabpanel")
+    await pane(page)
+      .getByRole("region", { name: "Outcomes" })
       .getByRole("button", { name: / v\d+/ })
       .first()
       .click();
@@ -47,29 +50,15 @@ test(
     await viewer.getByRole("button", { name: "Download" }).click();
     expect(await (await download).failure()).toBeNull();
     await page.keyboard.press("Escape");
-    for (const screen of [
-      "Approvals",
-      "Memory",
-      "Files",
-      "Duties",
-      "Collections",
-      "Scripts",
-    ])
+    await page.getByRole("tab", { name: "Activity" }).click();
+    await expect(
+      page.getByRole("slider", { name: "Time in this Task" }),
+    ).toBeVisible();
+    for (const screen of ["Inbox", "Duties"]) await open(page, screen);
+    for (const kind of ["Files", "Memory", "Collections"])
+      await openLibrary(page, kind);
+    for (const screen of ["Registry", "Spending", "Settings"])
       await open(page, screen);
-    for (const screen of [
-      "Agents and Skills",
-      "Plugins",
-      "Connections and models",
-      "Budget and usage",
-      "Workspace",
-    ]) {
-      await page.getByRole("button", { name: "Settings", exact: true }).click();
-      await page
-        .getByRole("navigation", { name: "Settings" })
-        .getByRole("link", { name: screen })
-        .click();
-      await expect(page.getByRole("heading", { level: 1 })).toHaveText(screen);
-    }
     await page.screenshot({
       path: "../private/dashboard-overview.png",
       fullPage: true,
@@ -82,7 +71,7 @@ test("a request starts a shared Task at once, and stopping ends it", async ({
   page,
 }) => {
   await page.getByRole("link", { name: "New Task" }).click();
-  const form = page.getByRole("dialog", { name: "New Task" });
+  const form = page.getByRole("form", { name: "New Task" });
   const title = `Browser check ${Date.now()}`;
   await form.getByLabel("What should be done?").fill(title);
   await form.getByRole("button", { name: "Start Task" }).click();
@@ -90,21 +79,20 @@ test("a request starts a shared Task at once, and stopping ends it", async ({
   await expect(page.getByRole("log", { name: "Conversation" })).toContainText(
     "Goal revision 1",
   );
-  await page.getByRole("tab", { name: "Runs" }).click();
-  await expect(page.getByRole("tabpanel").getByRole("article")).toHaveCount(3);
+  await page.getByRole("tab", { name: "Activity" }).click();
+  await page.getByRole("button", { name: "Runs", exact: true }).click();
+  await expect(main(page).getByRole("article")).toHaveCount(3);
   await page.getByRole("button", { name: "Stop Task" }).click();
   await page
     .getByRole("dialog", { name: "Stop this Task?" })
     .getByRole("button", { name: "Stop Task" })
     .click();
-  await expect(page.getByRole("complementary")).toContainText(
-    "ended without an accepted result",
-  );
+  await expect(pane(page)).toContainText("ended without an accepted result");
 });
 
 test("a note is written, found, changed and deleted", async ({ page }) => {
   const title = `Browser note ${Date.now()}`;
-  await open(page, "Memory");
+  await openLibrary(page, "Memory");
   await page.getByRole("button", { name: "New note" }).first().click();
   const form = page.getByRole("dialog");
   const body = form.getByLabel("Note", { exact: true });
@@ -125,7 +113,7 @@ test("a note is written, found, changed and deleted", async ({ page }) => {
 
 test("a Record keeps the version it was saved on", async ({ page }) => {
   const slug = `browser-papers-${Date.now()}`;
-  await open(page, "Collections");
+  await openLibrary(page, "Collections");
   await page.getByRole("button", { name: "New Collection" }).first().click();
   const form = page.getByRole("dialog");
   await form.getByLabel("Name", { exact: true }).fill("Browser papers");
