@@ -170,6 +170,8 @@ The server reads durable demand from PostgreSQL even when no Workers run.
 A positive `demand_slots` wakes the pool. KEDA uses `worker.slotsPerPod`
 as the target per Pod. The same value sets `AIDASH_WORKER_SLOTS`.
 Polling and cooldown values are in seconds.
+If KEDA cannot read the demand, `fallback` keeps the Workers that run. A pool at
+zero stays there until a read succeeds.
 
 The defaults reach 16 Pods of 64 Slots, 1,024 Slots in all
 ([ADR 0287](../../../docs/adr/0287-scale-execution-capacity-independently-of-participation.md)).

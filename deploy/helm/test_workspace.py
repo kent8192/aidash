@@ -70,6 +70,10 @@ class WorkspaceChart(unittest.TestCase):
         spec = scaler['spec']
         self.assertEqual((spec['minReplicaCount'], spec['maxReplicaCount']), (0, 5))
         self.assertEqual((spec['pollingInterval'], spec['cooldownPeriod']), (9, 45))
+        # With `replicas: 0`, KEDA 2.18 scales to zero as soon as one read of the demand fails.
+        self.assertEqual(spec['fallback'], {
+            'failureThreshold': 3, 'replicas': 1, 'behavior': 'currentReplicasIfHigher',
+        })
         trigger, = spec['triggers']
         self.assertEqual(trigger['type'], 'metrics-api')
         self.assertEqual(trigger['metadata'], {

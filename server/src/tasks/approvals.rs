@@ -319,7 +319,7 @@ pub(super) async fn handle(
 	let id = match (req.method.as_str(), path) {
 		("GET", ["approvals"]) => {
 			let rows = store
-				.transact(outside, ws, |state, _| list(state, person, &names(state)))
+				.read_workspace(outside, ws, |state, _| list(state, person, &names(state)))
 				.await?;
 			return Reply::json(rows);
 		}
@@ -338,7 +338,7 @@ pub(super) async fn handle(
 	}) = response
 	{
 		let task = store
-			.transact(outside, ws, |state, _| locate(state, person, &response, id))
+			.read_workspace(outside, ws, |state, _| locate(state, person, &response, id))
 			.await?;
 		attach_receipt(
 			outside,
@@ -355,7 +355,7 @@ pub(super) async fn handle(
 		.await
 		.map_err(semantic)?;
 		let value = store
-			.transact(outside, ws, |state, _| {
+			.read_workspace(outside, ws, |state, _| {
 				operation_view(&names(state), operation(state, person, task, operation_id)?)
 			})
 			.await?;
