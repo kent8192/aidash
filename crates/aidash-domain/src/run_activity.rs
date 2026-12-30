@@ -16,10 +16,17 @@ use serde_json::{Map, Value};
 mod content;
 mod diff;
 mod redaction;
+mod source;
+mod tool_kind;
 pub use content::{ContentState, NewContent, RunActivityContent, RunActivityDetail};
 pub use diff::FileDiff;
-use redaction::names_credentials;
-pub use redaction::{REDACTED, redact_activity, redact_text, redact_value};
+pub use redaction::{REDACTED, names_credentials, redact_activity, redact_text, redact_value};
+pub use source::SharedSource;
+pub use tool_kind::ToolKind;
+
+/// What the `tool_name` of a step begins with if the harness of an External Agent tells about a tool
+/// of Aidash's own server. Aidash carried the call out and has recorded it in another step.
+pub const TOLD_AGAIN: &str = "mcp__aidash_coordination__";
 
 const MAX_HEADLINE_CHARS: usize = 200;
 

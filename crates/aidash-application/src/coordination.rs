@@ -34,7 +34,8 @@ mod engine;
 mod execution;
 mod judgment;
 mod waits;
-pub use activity::ToolStep;
+pub use activity::{CountedCall, CountedReply, ToolStep};
+pub use alerts::RunCensus;
 pub use billing::{InferenceRoute, InferenceUsage, Spending};
 pub use demand::worker_demand;
 pub use engine::RunDefinition;
@@ -101,6 +102,9 @@ pub struct TaskState {
 	pub activities: Vec<RunActivity>,
 	/// What these steps took in and gave out, and news of earlier ones.
 	pub activity_contents: Vec<RunActivityContent>,
+	/// What came to an end in this transaction, for the metrics of the process.
+	pub counted_calls: Vec<CountedCall>,
+	pub counted_replies: Vec<CountedReply>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -256,6 +260,8 @@ impl WorkspaceState {
 			dreaming_pending: false,
 			activities: Vec::new(),
 			activity_contents: Vec::new(),
+			counted_calls: Vec::new(),
+			counted_replies: Vec::new(),
 		};
 		for agent in first {
 			state.add_run(RunKind::Participant, agent, now);

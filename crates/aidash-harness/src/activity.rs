@@ -8,12 +8,15 @@ use aidash_domain::{
 	ids::{ClaimId, MessageId},
 	message::Author,
 	notice::Notice,
-	run_activity::{ActivityUsage, FileDiff, NewActivity, NewContent, RunActivityKind, first_line},
+	run_activity::{
+		ActivityUsage, FileDiff, NewActivity, NewContent, RunActivityKind, SharedSource, first_line,
+	},
 	run_alert::{CallNews, CallOutcome},
 	tool::BuiltinTool,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 
 /// The arguments that people read beside the name of a tool, as they came.
 const PLAIN: [&str; 6] = [
@@ -158,8 +161,11 @@ fn seen(call: &Answered<'_>) -> (Summary, NewContent) {
 		summary.copy("artifact_id", version.0);
 		summary.copy("version", version.1);
 	}
-	content.artifact = artifact(version.0, version.1);
-	content.file_id = argument("file_id").and_then(|id| id.parse().ok());
+	content
+		.sources
+		.extend(artifact(version.0, version.1).map(SharedSource::Artifact));
+	references(arguments, &mut content.sources);
+	references(data, &mut content.sources);
 
 	if tool == Some(BuiltinTool::MemoryLookup) {
 		// A note is kept in the Memory and nowhere else, so only its count is recorded.
@@ -296,6 +302,27 @@ pub(crate) fn artifact(id: &Value, version: &Value) -> Option<ArtifactVersionRef
 		artifact_id: id.as_str()?.parse().ok()?,
 		version: version.as_i64()?.try_into().ok()?,
 	})
+}
+
+/// Every File and Artifact version that is named in `value`, however deep.
+fn references(value: &Value, found: &mut BTreeSet<SharedSource>) {
+	match value {
+		Value::Object(fields) => {
+			let file = value["file_id"].as_str().and_then(|id| id.parse().ok());
+			found.extend(file.map(SharedSource::File));
+			let version = artifact(&value["artifact_id"], &value["version"]);
+			found.extend(version.map(SharedSource::Artifact));
+			for field in fields.values() {
+				references(field, found);
+			}
+		}
+		Value::Array(items) => {
+			for item in items {
+				references(item, found);
+			}
+		}
+		Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+	}
 }
 
 /// JSON as people read it, unless there is nothing in it.

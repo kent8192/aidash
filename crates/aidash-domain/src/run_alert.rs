@@ -6,7 +6,7 @@
 use crate::digest::raw_hex_sha256;
 use crate::ids::{RunId, TaskId};
 use crate::run_activity::{NewActivity, RunActivityKind};
-use crate::task::RunKind;
+use crate::task::{RunKind, RunPhase};
 use crate::text::text_enum;
 use crate::{Error, HarnessKind};
 use chrono::{DateTime, Duration, Utc};
@@ -47,6 +47,28 @@ text_enum! {
 		ModelUnbound => "model_unbound",
 		/// The Task has room for it, and no Worker has.
 		WorkerSlot => "worker_slot",
+	}
+
+	/// How a Run that goes on is doing.
+	pub enum RunCondition {
+		Ready => "ready",
+		Running => "running",
+		Waiting => "waiting",
+		/// It executes and makes no progress.
+		Stalled => "stalled",
+	}
+}
+
+impl RunCondition {
+	/// `None` once the Run has ended.
+	pub fn of(phase: RunPhase, is_stalled: bool) -> Option<Self> {
+		match phase {
+			RunPhase::Ready => Some(Self::Ready),
+			RunPhase::Running if is_stalled => Some(Self::Stalled),
+			RunPhase::Running => Some(Self::Running),
+			RunPhase::WaitingForHuman | RunPhase::WaitingForOperation => Some(Self::Waiting),
+			RunPhase::Retired | RunPhase::Completed | RunPhase::Stopped | RunPhase::Failed => None,
+		}
 	}
 }
 
@@ -242,8 +264,8 @@ pub struct RunAlertTracker {
 }
 
 impl RunAlertTracker {
-	/// Take in a step at the time it was over.
-	pub fn follow(&mut self, step: &NewActivity, news: Option<CallNews>) {
+	/// Take in a step at the time it was over. Returns what [`hear`](Self::hear) does.
+	pub fn follow(&mut self, step: &NewActivity, news: Option<CallNews>) -> Option<Duration> {
 		let at = step.finished_at.unwrap_or(step.started_at);
 		match step.kind {
 			RunActivityKind::AcpTurnStarted => {
@@ -265,12 +287,19 @@ impl RunAlertTracker {
 			}
 			_ => {}
 		}
-		if let Some(news) = news {
-			self.hear(news, at);
-		}
+		self.hear(news?, at)
 	}
 
-	pub fn hear(&mut self, news: CallNews, at: DateTime<Utc>) {
+	/// Take in news of a call. If it ends a time in which the harness did nothing but wait for its
+	/// model, returns how long that was. The first wait of a turn holds the start of the harness as
+	/// well, so it does not count.
+	pub fn hear(&mut self, news: CallNews, at: DateTime<Utc>) -> Option<Duration> {
+		let is_of_harness = !matches!(news, CallNews::Answered(_));
+		let turn = self.open_acp_turn_since.as_ref().map(|turn| turn.since);
+		let replied = self
+			.idle_since
+			.filter(|since| is_of_harness && Some(*since) != turn)
+			.map(|since| (at - since).max(Duration::zero()));
 		match news {
 			CallNews::Opened { id } => {
 				self.open_tool_calls.insert(id);
@@ -287,6 +316,7 @@ impl RunAlertTracker {
 			}
 			CallNews::Answered(outcome) => self.count(outcome, at),
 		}
+		replied
 	}
 
 	fn count(&mut self, call: CallOutcome, at: DateTime<Utc>) {
@@ -308,6 +338,10 @@ impl RunAlertTracker {
 	/// harness does in it.
 	pub fn open_turn(&self) -> Option<Uuid> {
 		self.open_acp_turn_since.as_ref()?.operation_id
+	}
+
+	pub fn turn_since(&self) -> Option<DateTime<Utc>> {
+		Some(self.open_acp_turn_since.as_ref()?.since)
 	}
 
 	/// Since when the harness has done nothing but wait for its model.

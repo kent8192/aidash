@@ -1,4 +1,5 @@
 use super::*;
+use crate::artifact::ArtifactVersionRef;
 use rstest::rstest;
 use uuid::Uuid;
 
@@ -33,6 +34,63 @@ fn output(text: String) -> RunActivityContent {
 			..NewContent::default()
 		},
 	)
+}
+
+fn file(id: u128) -> SharedSource {
+	SharedSource::File(Uuid::from_u128(id).into())
+}
+
+fn report(version: i32) -> SharedSource {
+	SharedSource::Artifact(ArtifactVersionRef {
+		artifact_id: Uuid::from_u128(7).into(),
+		version,
+	})
+}
+
+/// The store looks for a source by what it is written as.
+#[test]
+fn a_source_is_read_back_from_what_it_is_written_as() {
+	let id = Uuid::from_u128(7);
+	for (source, text) in [
+		(file(7), format!("file:{id}")),
+		(report(3), format!("artifact:{id}:3")),
+	] {
+		assert_eq!(source.to_string(), text);
+		assert_eq!(text.parse::<SharedSource>().unwrap(), source);
+		assert_eq!(serde_json::to_value(source).unwrap(), text);
+	}
+	for wrong in [
+		"",
+		"file:",
+		"artifact:7",
+		"note:7",
+		&format!("artifact:{id}"),
+	] {
+		assert!(wrong.parse::<SharedSource>().is_err(), "{wrong}");
+	}
+}
+
+/// A key has no form that tells it from other text.
+#[rstest]
+#[case(Some("cat /run/secrets/key"), false)]
+#[case(Some("cat ~/.codex/auth.json"), false)]
+#[case(None, true)]
+fn what_a_call_took_from_credentials_is_not_kept(
+	#[case] input: Option<&str>,
+	#[case] is_confidential: bool,
+) {
+	let kept = RunActivityContent::of(
+		&step(1),
+		NewContent {
+			input: input.map(Into::into),
+			output: Some("hunter2".into()),
+			is_confidential,
+			..NewContent::default()
+		},
+	);
+	assert_eq!(kept.output_text.as_deref(), Some("[REDACTED]"));
+	assert_eq!(kept.diff_text, None);
+	assert_eq!(kept.input_text.as_deref(), input.map(|_| "cat [REDACTED]"));
 }
 
 /// No character is cut in two, however many bytes it has.
@@ -86,6 +144,7 @@ fn news_of_a_call_replaces_only_what_it_brings() {
 		NewContent {
 			input: Some("make all".into()),
 			output: Some("running".into()),
+			sources: [file(8)].into(),
 			..NewContent::default()
 		},
 	);
@@ -93,7 +152,7 @@ fn news_of_a_call_replaces_only_what_it_brings() {
 		2,
 		NewContent {
 			output: Some("ok".into()),
-			file_id: Some(Uuid::from_u128(9).into()),
+			sources: [file(9), report(1)].into(),
 			is_update: true,
 			..NewContent::default()
 		},
@@ -104,7 +163,7 @@ fn news_of_a_call_replaces_only_what_it_brings() {
 	assert_eq!(call.activity_id, step(1).id);
 	assert_eq!(call.input_text.as_deref(), Some("make all"));
 	assert_eq!(call.output_text.as_deref(), Some("ok"));
-	assert_eq!(call.file_id, Some(Uuid::from_u128(9).into()));
+	assert_eq!(call.sources, [file(8), file(9), report(1)].into());
 
 	let elsewhere = RunActivityContent {
 		run_id: Uuid::from_u128(5).into(),
@@ -121,17 +180,35 @@ fn news_of_a_call_replaces_only_what_it_brings() {
 
 #[test]
 fn why_a_text_cannot_be_read_is_told_in_order() {
-	let read = |text: Option<&str>, is_withdrawn, ended: Option<Duration>| {
+	let read_step = |text: Option<&str>, had_text, is_withdrawn, ended: Option<Duration>| {
 		let detail = RunActivityDetail::read(
 			(step(1).id, step(1).run_id),
 			text.map(|text| output(text.into())),
+			had_text,
 			is_withdrawn,
 			ended.map(|ago| NOW - ago),
 			NOW,
 		);
 		(detail.state, detail.output_text)
 	};
+	let read = |text: Option<&str>, is_withdrawn, ended| {
+		read_step(
+			text,
+			text.is_some_and(|text| !text.is_empty()),
+			is_withdrawn,
+			ended,
+		)
+	};
+	// Its texts went when somebody took back what they came from.
+	assert_eq!(
+		read_step(None, true, false, None),
+		(ContentState::Withdrawn, None)
+	);
 	let month = Duration::days(30);
+	assert_eq!(
+		read_step(None, true, false, Some(month)),
+		(ContentState::Expired, None)
+	);
 	let recently = month - Duration::seconds(1);
 	let available = (ContentState::Available, Some("ok".to_owned()));
 	assert_eq!(read(Some("ok"), false, None), available);

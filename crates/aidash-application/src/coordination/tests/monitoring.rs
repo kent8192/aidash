@@ -6,10 +6,12 @@ use crate::{
 	workspace_files::NewUpload,
 };
 use aidash_domain::{
-	HarnessKind, RunAlert, RunAlertKind, RunKind, RunWaitDetail,
+	HarnessKind, RunAlert, RunAlertKind, RunCondition, RunKind, RunWaitDetail,
 	consent::CallEffect,
 	external_operations::Payload,
-	run_activity::{ActivityUsage, NewActivity, NewContent, RunActivityKind},
+	run_activity::{
+		ActivityUsage, NewActivity, NewContent, RunActivityKind, SharedSource, ToolKind,
+	},
 	run_alert::{CallNews, CallOutcome},
 	task::run::STALL_WARNING_AFTER,
 };
@@ -292,6 +294,96 @@ fn a_streak_is_in_the_inbox_until_it_is_acknowledged() {
 	assert!(told(&ws, at(12)).is_empty(), "nobody can help it any more");
 }
 
+/// Every gauge of the process sums these up over all Workspaces.
+#[test]
+fn a_census_tells_how_the_runs_are_doing_and_not_which() {
+	let (mut ws, runs) = participants(3, NOW);
+	ws.leave(runs[1], Leave::Yield, NOW).unwrap();
+	ws.leave(runs[2], Leave::Done, NOW).unwrap();
+	let internal = HarnessKind::InternalModel;
+	let census = |ws: &WorkspaceState, now| ws.run_census(now).unwrap();
+	assert_eq!(
+		census(&ws, NOW),
+		RunCensus {
+			runs: BTreeMap::from([
+				((RunCondition::Running, internal), 1),
+				((RunCondition::Ready, internal), 1),
+			]),
+			alerts: BTreeMap::new(),
+		}
+	);
+	let mut late = census(&ws, NOW + STALL_WARNING_AFTER);
+	assert_eq!(late.runs[&(RunCondition::Stalled, internal)], 1);
+	assert_eq!(late.alerts[&RunAlertKind::RunStalled], 1);
+	late.add(&census(&ws, NOW));
+	assert_eq!(late.runs[&(RunCondition::Ready, internal)], 2);
+}
+
+/// Each call counts once, and the wait for a model only where no gateway measured it.
+#[rstest]
+#[case::signed_in_with_a_plan(false, &[Duration::seconds(4)])]
+#[case::through_the_gateway(true, &[])]
+fn a_harness_is_counted_by_its_calls_and_replies(
+	#[case] is_metered: bool,
+	#[case] expected: &[Duration],
+) {
+	let (mut ws, runs) = participants(1, NOW);
+	let engine = aidash_domain::AgentEngine::ExternalAcp {
+		harness: aidash_domain::external_agent::Harness::ClaudeCode,
+		model: None,
+		connection_id: None,
+	};
+	let state = ws.task_mut(runs[0].task_id).unwrap();
+	state.keep(runs[0].run_id, "engine", &engine).unwrap();
+	let at = |seconds| NOW + Duration::seconds(seconds);
+	let turn = calls_model(&mut ws, runs[0], NOW);
+	let started = NewActivity {
+		kind: RunActivityKind::AcpTurnStarted,
+		payload: Map::from_iter([("operation_id".into(), json!(turn))]),
+		..call("claude_code", "", "", "").activity
+	};
+	ws.record_activity(runs[0].task_id, runs[0].run_id, started)
+		.unwrap();
+	assert!(ws.is_whole_turn(&ws.reservations[&turn]).unwrap());
+	if is_metered {
+		let request = calls_model(&mut ws, runs[0], at(1));
+		assert!(!ws.is_whole_turn(&ws.reservations[&request]).unwrap());
+	}
+	let mut tell = |id: &str, status: &str, second| {
+		let mut step = call("Bash", "ls", "", status);
+		step.activity
+			.payload
+			.insert("kind".into(), json!("execute"));
+		let id = id.to_owned();
+		step.news = Some(if status == "in_progress" {
+			CallNews::Opened { id }
+		} else {
+			let failed = status == "failed";
+			let outcome = CallOutcome::new("Bash", &json!("ls"), &json!(""), failed);
+			CallNews::Closed {
+				id,
+				outcome: Some(outcome),
+			}
+		});
+		does(&mut ws, runs[0], step, at(second));
+	};
+	tell("a", "in_progress", 30);
+	tell("a", "failed", 31);
+	tell("b", "in_progress", 35);
+	tell("b", "completed", 40);
+
+	let harness = HarnessKind::ClaudeCode;
+	let state = &ws.tasks[&runs[0].task_id];
+	let counted = |failed| CountedCall {
+		harness,
+		kind: ToolKind::Execute,
+		failed,
+	};
+	assert_eq!(state.counted_calls, [counted(true), counted(false)]);
+	let took: Vec<_> = state.counted_replies.iter().map(|r| r.took).collect();
+	assert_eq!(took, expected);
+}
+
 #[test]
 fn a_stopped_run_leaves_its_work_to_the_others() {
 	let (mut ws, runs) = participants(2, NOW);
@@ -488,12 +580,19 @@ async fn nothing_is_kept_of_what_is_withdrawn_or_deleted() {
 			.id;
 
 		let reads = |ws: &mut WorkspaceState| {
-			let mut one = call("artifact_read", "{}", "the report", "done");
-			one.content.artifact = Some(version);
-			does(ws, auth, one, NOW);
-			let mut other = call("file_read", "{}", "the book", "done");
-			other.content.file_id = Some(file);
-			does(ws, auth, other, NOW);
+			let report = SharedSource::Artifact(version);
+			let book = SharedSource::File(file);
+			let unknown = SharedSource::File(Uuid::new_v4().into());
+			for (text, sources) in [
+				("the report", vec![report]),
+				("the book", vec![book, unknown]),
+				("both", vec![report, book]),
+				("neither", vec![unknown]),
+			] {
+				let mut step = call("shell", "{}", text, "done");
+				step.content.sources = sources.into_iter().collect();
+				does(ws, auth, step, NOW);
+			}
 		};
 		let kept = |ws: &WorkspaceState| -> Vec<_> {
 			ws.tasks[&auth.task_id]
@@ -503,14 +602,18 @@ async fn nothing_is_kept_of_what_is_withdrawn_or_deleted() {
 				.collect()
 		};
 		reads(&mut ws);
-		assert_eq!(kept(&ws), ["the report", "the book"]);
+		assert_eq!(kept(&ws), ["the report", "the book", "both", "neither"]);
 		ws.withdraw_artifact(auth.task_id, requester, version, NOW)
 			.unwrap();
-		assert_eq!(kept(&ws), ["the book"]);
+		assert_eq!(kept(&ws), ["the book", "neither"]);
 		ws.delete_file(requester, file, NOW).unwrap();
-		assert!(kept(&ws).is_empty());
+		assert_eq!(kept(&ws), ["neither"]);
 		reads(&mut ws);
-		assert!(kept(&ws).is_empty(), "a late report brings nothing back");
+		assert_eq!(
+			kept(&ws),
+			["neither", "neither"],
+			"a late report brings nothing back"
+		);
 	})
 	.await;
 }

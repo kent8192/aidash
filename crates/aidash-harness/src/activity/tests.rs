@@ -107,7 +107,7 @@ fn a_saved_file_shows_what_was_written(
 	);
 	assert_eq!(summary["added_lines"].as_u64(), added);
 	assert!(content.diff.unwrap().contains(shown));
-	assert_eq!(content.file_id, Some(file.into()));
+	assert_eq!(content.sources, [SharedSource::File(file.into())].into());
 	let input = content.input.unwrap();
 	assert!(input.contains("notes/a.md") && !input.contains("content"));
 }
@@ -125,7 +125,7 @@ fn a_step_names_the_artifact_version_whose_bytes_it_holds() {
 		json!({"name": "report.md", "content": "# Report"}),
 		json!({"status": "done", "data": {"id": artifact, "version": 2}}),
 	);
-	assert_eq!(content.artifact, Some(version));
+	assert_eq!(content.sources, [SharedSource::Artifact(version)].into());
 	assert_eq!(
 		(&summary["artifact_id"], &summary["version"]),
 		(&json!(artifact), &json!(2))
@@ -137,7 +137,7 @@ fn a_step_names_the_artifact_version_whose_bytes_it_holds() {
 		json!({"artifact_id": artifact, "version": 2}),
 		json!({"status": "done", "data": {"content": "# Report"}}),
 	);
-	assert_eq!(content.artifact, Some(version));
+	assert_eq!(content.sources, [SharedSource::Artifact(version)].into());
 	assert_eq!(content.output.as_deref(), Some("# Report"));
 }
 
@@ -175,4 +175,32 @@ fn a_summary_stays_short() {
 	assert_eq!(payload["query"], "first");
 	assert!(payload.get("locations").is_none());
 	assert!(json!(payload).to_string().len() <= MAX_SUMMARY_BYTES);
+}
+
+/// One answer can hold the text of several Files and Artifacts.
+#[test]
+fn a_call_remembers_every_source_it_names() {
+	let (file, other, artifact) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let (_, _, content) = told(
+		"file_search",
+		json!({"query": "a", "file_id": file}),
+		json!({"status": "done", "data": {"hits": [
+			{"file_id": other, "text": "one"},
+			{"artifact_id": artifact, "version": 2, "text": "two"},
+			{"artifact_id": artifact, "text": "of no version"},
+		]}}),
+	);
+	let version = ArtifactVersionRef {
+		artifact_id: artifact.into(),
+		version: 2,
+	};
+	assert_eq!(
+		content.sources,
+		[
+			SharedSource::File(file.into()),
+			SharedSource::File(other.into()),
+			SharedSource::Artifact(version),
+		]
+		.into()
+	);
 }

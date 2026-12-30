@@ -1027,12 +1027,12 @@ async fn a_call_told_in_pieces_becomes_one_text_to_open() {
 				(
 					ToolUpdate,
 					None,
-					json!({"tool_name":"Bash","exit_code":2,"has_content":false})
+					json!({"tool_name":"Bash","kind":"execute","exit_code":2,"has_content":false})
 				),
 				(
 					ToolUpdate,
 					Some("failed"),
-					json!({"tool_name":"Bash","has_content":true})
+					json!({"tool_name":"Bash","kind":"execute","has_content":true})
 				),
 			]
 		);
@@ -1052,7 +1052,12 @@ async fn a_call_told_in_pieces_becomes_one_text_to_open() {
 		assert_eq!(edits[2].1, Some("completed"));
 		assert!(kept("edit").diff_text.unwrap().contains("+c"));
 
-		assert_eq!(shown("own").len(), 2);
+		let own = shown("own");
+		assert_eq!(own.len(), 2);
+		assert!(
+			own.iter()
+				.all(|row| row.2["tool_name"] == "mcp__aidash_coordination__memory_lookup")
+		);
 		let all = json!(task.activities).to_string() + &format!("{:?}", task.activity_contents);
 		assert!(!all.contains("300 dpi"), "a note stays in the Memory");
 		assert!(!all.contains("hunter2"));
@@ -1061,7 +1066,8 @@ async fn a_call_told_in_pieces_becomes_one_text_to_open() {
 		let read = kept("read");
 		assert_eq!(read.input_text, Some(format!("# cwd: /work\ncat {copy}")));
 		assert_eq!(read.output_text.as_deref(), Some("The book"));
-		assert_eq!(read.file_id, Some(file.into()));
+		// The Workspace has no such file, so nobody can delete it.
+		assert!(read.sources.is_empty());
 	})
 	.await;
 }

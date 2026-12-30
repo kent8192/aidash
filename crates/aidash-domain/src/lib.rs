@@ -127,7 +127,7 @@ pub use judgment::JudgmentAttempt;
 pub use message::{BoardEntry, BoardEntryKind, Message};
 pub use notice::{Notice, RunInbox};
 pub use run_activity::{HarnessKind, RunActivity, RunActivityContent, RunActivityKind};
-pub use run_alert::{RunAlert, RunAlertKind, RunAlertTracker, RunWaitDetail};
+pub use run_alert::{RunAlert, RunAlertKind, RunAlertTracker, RunCondition, RunWaitDetail};
 pub use scratch::{ScratchCheckpoint, ScratchSpace};
 pub use task::{RunAuthority, RunKind, RunPhase, Task, TaskRun, TaskStatus, WaitReason};
 pub use tenant::{

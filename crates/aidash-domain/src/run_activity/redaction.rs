@@ -33,19 +33,53 @@ static TERMINAL: LazyLock<Regex> =
 	LazyLock::new(|| regex(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"));
 static URL_ACCOUNT: LazyLock<Regex> =
 	LazyLock::new(|| regex(r#"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#"'<>]+@"#));
+/// Keys of OpenAI, Anthropic, GitHub, Google, AWS and Slack, and signed web tokens.
 static KEY_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-	regex(
-		r"(^|[^A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{20,})",
-	)
+	regex(concat!(
+		r"(^|[^A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}",
+		r"|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{20,}|A[KS]IA[A-Z0-9]{16}",
+		r"|xox[a-z]-[A-Za-z0-9-]{10,}",
+		r"|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*)",
+	))
+});
+/// A key in PEM, also one whose last line is missing.
+static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+	regex(concat!(
+		r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+		r"(?:(?s:.*?)-----END [A-Z0-9 ]*PRIVATE KEY-----|[A-Za-z0-9+/=:,\s\\-]*)",
+	))
 });
 static BEARER: LazyLock<Regex> = LazyLock::new(|| regex(r"\bBearer[ \t]+[A-Za-z0-9._~+/=-]+"));
-/// `API_KEY=…`, `"password": "…"` and `Authorization: Basic …`, also inside a quoted JSON text.
-static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-	regex(concat!(
-		r#"(?i)((?:API[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?KEY|PRIVATE[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS?|AUTHORIZATION)"#,
-		r#"\\*["']?[ \t]*(?::=|=|:)[ \t]*)"#,
+/// What a secret is called where it gets its value.
+const NAME: &str = "(?:API[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?KEY|PRIVATE[_-]?KEY|SECRET|TOKEN\
+	|PASSWORD|PASSWD|CREDENTIALS?|AUTHORIZATION)";
+
+/// Its value: in quotes, also those of a quoted JSON text, or up to what ends a word. A quote that
+/// is never closed holds the rest of its line, unless it closes what began before the name. A word
+/// does not begin with any of `never_first`.
+fn value(never_first: &str) -> String {
+	[
 		r#"(\\+"[^"\r\n]*"|"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'"#,
-		r#"|\\*["']?(?:(?:Bearer|Basic|Token|Digest)[ \t]+)?[^\s"'&,;:=>\\][^\s"'&,;\\]*)"#,
+		r#"|\\*"[^\s"\\,;&|)\]}][^"\r\n]*|'[^\s'\\,;&|)\]}][^'\r\n]*"#,
+		r#"|(?:(?:Bearer|Basic|Token|Digest)[ \t]+)?[^\s"'&,;:=>\\"#,
+		never_first,
+		r#"][^\s"'&,;\\]*)"#,
+	]
+	.concat()
+}
+
+/// `API_KEY=…`, `"password": "…"` and `Authorization: Basic …`.
+static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+	regex(&format!(
+		r#"(?i)({NAME}\\*["']?[ \t]*(?::=|=|:)[ \t]*){}"#,
+		value("")
+	))
+});
+/// `--password …`, also as two items of a JSON array. A line of a diff begins with one `-` too.
+static FLAG: LazyLock<Regex> = LazyLock::new(|| {
+	regex(&format!(
+		r#"(?i)((?:(?:^|[\s"'(=])--|[ \t"'(=]-)(?:[a-z0-9]+[_-])*{NAME}(?:[ \t]+|\\*["'][ \t]*,\s*)){}"#,
+		value("-")
 	))
 });
 /// The longest run of characters that a path is written with.
@@ -62,9 +96,11 @@ pub fn redact_text(text: &str, harness: HarnessKind) -> String {
 	let text = replaced(&TERMINAL, Cow::Borrowed(text), "");
 	let text = visible(text);
 	let text = replaced(&URL_ACCOUNT, text, "${1}[REDACTED]@");
+	let text = replaced(&PRIVATE_KEY, text, REDACTED);
 	let text = replaced(&KEY_TOKEN, text, "${1}[REDACTED]");
 	let text = replaced(&BEARER, text, "Bearer [REDACTED]");
 	let text = replaced(&ASSIGNMENT, text, hide_value);
+	let text = replaced(&FLAG, text, hide_value);
 	// Last: a secret that goes away can leave a path behind that starts at the root.
 	without_credential_paths(&text, harness)
 }
@@ -143,7 +179,7 @@ fn without_credential_paths(text: &str, harness: HarnessKind) -> String {
 }
 
 /// Whether a path anywhere in `text` leads to where credentials are mounted.
-pub(super) fn names_credentials(text: &str, harness: HarnessKind) -> bool {
+pub fn names_credentials(text: &str, harness: HarnessKind) -> bool {
 	credential_paths(&visible(Cow::Borrowed(text)), harness)
 		.next()
 		.is_some()

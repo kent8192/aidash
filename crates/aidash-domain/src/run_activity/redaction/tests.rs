@@ -57,7 +57,33 @@ const EVERY: [HarnessKind; 4] = [
 	r#"{\"token\":\"[REDACTED]\",\"n\":1}"#
 )]
 #[case("DB_CREDENTIAL: abc; next", "DB_CREDENTIAL: [REDACTED]; next")]
-#[case("PASSWORD=\"never closed", "PASSWORD=\"[REDACTED] closed")]
+#[case("PASSWORD=\"never closed\nls", "PASSWORD=\"[REDACTED]\nls")]
+#[case("PASSWORD='never closed", "PASSWORD='[REDACTED]")]
+#[case(r#"{\"token\":\"never closed"#, r#"{\"token\":\"[REDACTED]"#)]
+#[case(
+	"echo eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl | wc",
+	"echo [REDACTED] | wc"
+)]
+#[case(
+	"a\n-----BEGIN RSA PRIVATE KEY-----\nMIIE+/=\nabc\n-----END RSA PRIVATE KEY-----\nb",
+	"a\n[REDACTED]\nb"
+)]
+#[case("\"-----BEGIN PRIVATE KEY-----\\nMIIEvQ\\n\" b", "\"[REDACTED]\" b")]
+#[case("aws AKIAIOSFODNN7EXAMPLE", "aws [REDACTED]")]
+#[case("slack xoxb-123456789012-abcdef", "slack [REDACTED]")]
+#[case(
+	"mysql --db-password hunter2 --token 'a b' -secret \"c\" -h db",
+	"mysql --db-password [REDACTED] --token '[REDACTED]' -secret \"[REDACTED]\" -h db"
+)]
+#[case(
+	"run --password --token abc --verbose",
+	"run --password --token [REDACTED] --verbose"
+)]
+#[case(
+	"[\"--token\",\n  \"abc\", \"-v\"]",
+	"[\"--token\",\n  \"[REDACTED]\", \"-v\"]"
+)]
+#[case("PASSWORD=-abc", "PASSWORD=[REDACTED]")]
 #[case("TOKEN=\nNEXT=1", "TOKEN=\nNEXT=1")]
 // The path that the key leaves behind would start at the root.
 #[case("sk-abcdefghijklmnopqrst/profile/a", "[REDACTED][REDACTED]")]
@@ -90,6 +116,10 @@ fn only_an_external_agent_keeps_its_account_at_home(#[case] text: &str, #[case] 
 #[case("max_tokens: 4096, task-abcdefghijklmnopqrst")]
 #[case("fn next(token: &str) { if token == other {} Token::new() }")]
 #[case("type T = { token: string; password: null }")]
+#[case("grep \"password:\" config.yml; echo 'token=' | wc")]
+#[case("--- a\n+++ b\n-token ring\n-secret garden")]
+#[case("npm publish --token-file ci.txt --max-tokens 4096 --password-stdin")]
+#[case("if key.starts_with(\"PRIVATE KEY\") {}")]
 #[case("1 行目\n\t2 行目\r\n")]
 fn what_only_sounds_like_a_secret_is_left_as_it_is(#[case] text: &str) {
 	for harness in EVERY {

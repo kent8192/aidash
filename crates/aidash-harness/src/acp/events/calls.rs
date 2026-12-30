@@ -1,22 +1,26 @@
 //! The tools that a harness runs by itself. It tells about one call in several records, and each
 //! adapter puts the same facts elsewhere.
 use super::*;
-use crate::activity::{Summary, artifact, has_failed, pretty};
+use crate::activity::{Summary, has_failed, pretty};
 use aidash_domain::{
-	ArtifactVersionRef,
+	ArtifactVersionRef, HarnessKind,
 	ids::FileId,
-	run_activity::{FileDiff, NewContent},
+	run_activity::{FileDiff, NewContent, SharedSource, TOLD_AGAIN, names_credentials},
 	run_alert::{CallNews, CallOutcome, digest},
 };
+use std::collections::BTreeSet;
 
 /// The MCP server of Aidash's own tools, in the names that harnesses give them.
 const COORDINATION: &str = "aidash_coordination";
-/// Where an External Agent finds the copies of Files and Artifacts it imported.
-const FILES: &str = "/context/files/";
-const ARTIFACTS: &str = "/context/artifacts/";
+/// The directories with the copies of Files and Artifacts that an External Agent imported.
+const FILES: &str = "files/";
+const ARTIFACTS: &str = "artifacts/";
 /// So many calls of a turn are remembered, those that still run before any other.
 const MOST_CALLS: usize = 128;
 const MOST_LOCATIONS: usize = 8;
+/// So many copies are remembered of one call. Of a call that names more no text is kept, because
+/// nothing would tell that one of them was deleted.
+const MOST_SOURCES: usize = 64;
 
 /// The facts of a call that say nothing new once the call is known.
 const KNOWN: [&str; 3] = ["toolCallId", "tool_name", "kind"];
@@ -26,10 +30,16 @@ const KNOWN: [&str; 3] = ["toolCallId", "tool_name", "kind"];
 #[serde(default)]
 pub(in crate::acp) struct OpenCall {
 	id: String,
-	tool: String,
+	tool: Option<String>,
+	/// What the harness says it does, one of a few words.
+	kind: Option<String>,
 	/// Aidash carried it out and records it itself.
 	is_ours: bool,
 	is_command: bool,
+	/// It reached for the account of the Agent or for another credential.
+	is_confidential: bool,
+	/// Every shared version that any of its records named.
+	sources: BTreeSet<SharedSource>,
 	arguments_sha256: Option<String>,
 	outcome_sha256: Option<String>,
 	exit_code: Option<i64>,
@@ -37,7 +47,7 @@ pub(in crate::acp) struct OpenCall {
 }
 
 impl OpenCall {
-	fn learn(&mut self, told: &Value) {
+	fn learn(&mut self, told: &Value, harness: HarnessKind) {
 		let input = &told["rawInput"];
 		let text = |value: &Value| {
 			value
@@ -45,19 +55,37 @@ impl OpenCall {
 				.filter(|text| !text.is_empty())
 				.map(str::to_owned)
 		};
-		self.is_ours |= input["server"] == COORDINATION
-			|| [&told["name"], &told["title"]]
-				.iter()
-				.any(|name| is_ours(name));
-		if let Some(name) = text(&told["name"]).or_else(|| text(&input["tool"])) {
-			self.tool = name;
-		} else if self.tool.is_empty() {
-			self.tool = text(&told["kind"]).unwrap_or_else(|| "tool".into());
-		}
-		self.is_command |= !self.is_ours
-			&& (told["kind"] == "execute"
+		self.kind = text(&told["kind"]).or(self.kind.take());
+		let name = text(&told["name"]);
+		// The title of a command is the command, so an Agent can write our name there.
+		let own = if command(input).is_some() {
+			self.is_ours = false;
+			None
+		} else if let Some(name) = &name {
+			let own = own_tool(name);
+			self.is_ours = own.is_some();
+			own
+		} else if let Some(server) = input["server"].as_str() {
+			self.is_ours = server == COORDINATION;
+			input["tool"].as_str().filter(|_| self.is_ours)
+		} else if self.tool.is_none() && self.kind.as_deref() != Some("execute") {
+			let own = told["title"].as_str().and_then(own_tool);
+			self.is_ours |= own.is_some();
+			own
+		} else {
+			None
+		};
+		self.tool = own
+			.map(|tool| format!("{TOLD_AGAIN}{tool}"))
+			.or(name)
+			.or_else(|| text(&input["tool"]))
+			.or(self.tool.take());
+		self.is_command = !self.is_ours
+			&& (command(input).is_some()
+				|| self.is_command
+				|| self.kind.as_deref() == Some("execute")
 				|| matches!(
-					told["name"].as_str(),
+					self.tool.as_deref(),
 					Some("Bash" | "shell" | "exec_command" | "run_command")
 				));
 		if pretty(input).is_some() {
@@ -67,11 +95,27 @@ impl OpenCall {
 			self.outcome_sha256 = Some(digest(&json!([told["rawOutput"], told["content"]])));
 		}
 		self.exit_code = exit_code(told).or(self.exit_code);
+		let asked = json!([input, told["locations"]]).to_string();
+		self.is_confidential |= names_credentials(&asked, harness);
+		if self.is_ours {
+			// Its row is the one that Aidash wrote.
+			return;
+		}
+		let answered = json!([told["rawOutput"], told["content"]]).to_string();
+		for copy in copies(&asked).chain(copies(&answered)) {
+			if self.sources.len() > MOST_SOURCES {
+				break;
+			}
+			self.sources.extend(copy.sources());
+		}
 	}
 
 	fn outcome(&self, status: Option<&str>) -> Option<CallOutcome> {
 		(!self.is_ours).then(|| CallOutcome {
-			tool: self.tool.clone(),
+			tool: [&self.tool, &self.kind]
+				.into_iter()
+				.find_map(Clone::clone)
+				.unwrap_or_else(|| "tool".into()),
 			arguments_sha256: self.arguments_sha256.clone().unwrap_or_default(),
 			outcome_sha256: digest(&json!([status, self.outcome_sha256, self.exit_code])),
 			failed: status.is_some_and(has_failed),
@@ -79,20 +123,24 @@ impl OpenCall {
 	}
 }
 
-/// Whether `name` is what a harness calls a tool of Aidash's own server.
-fn is_ours(name: &Value) -> bool {
-	let Some(name) = name.as_str() else {
-		return false;
-	};
+/// The tool of Aidash's own server that a harness calls `name`.
+fn own_tool(name: &str) -> Option<&str> {
 	let name = name.strip_prefix("Run ").unwrap_or(name);
 	let name = name.trim_start_matches("mcp").trim_start_matches('_');
-	name.strip_prefix(COORDINATION)
-		.is_some_and(|rest| rest.starts_with(['_', ':', '.', '/']))
+	let rest = name.strip_prefix(COORDINATION)?;
+	// `mcp__aidash_coordination_2__retire` is a tool of another server.
+	let is_ours = rest.starts_with([':', '.', '/'])
+		|| rest.starts_with("__")
+		|| (rest.starts_with('_') && !rest.contains("__"));
+	let tool = rest.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+	let end = tool.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+	is_ours.then(|| &tool[..end.unwrap_or(tool.len())])
 }
 
 /// Take in what one record tells about a call. `step` is its row without any fact of the call.
 pub(super) fn take_in(
 	calls: &mut Vec<OpenCall>,
+	harness: HarnessKind,
 	told: &Value,
 	mut step: NewActivity,
 ) -> Option<Taken> {
@@ -108,7 +156,7 @@ pub(super) fn take_in(
 		Some(index) => &mut calls[index],
 		None => &mut unknown,
 	};
-	call.learn(told);
+	call.learn(told, harness);
 
 	let is_named = step.status.is_some() || !told["title"].is_null();
 	let was_over = call.is_over;
@@ -174,9 +222,9 @@ fn remember(calls: &mut Vec<OpenCall>, call: OpenCall) {
 /// The facts of a call that one record tells, and its texts.
 fn seen(call: &OpenCall, told: &Value) -> (Summary, NewContent) {
 	let input = &told["rawInput"];
-	let mut summary = Summary::new(told["name"].as_str().or(input["tool"].as_str()));
+	let mut summary = Summary::new(call.tool.as_deref());
 	summary.copy("toolCallId", &told["toolCallId"]);
-	summary.copy("kind", &told["kind"]);
+	summary.line("kind", call.kind.as_deref());
 	let locations = locations(&told["locations"]);
 	let path = ["file_path", "path", "Path", "AbsolutePath", "notebook_path"]
 		.iter()
@@ -195,25 +243,27 @@ fn seen(call: &OpenCall, told: &Value) -> (Summary, NewContent) {
 	if let Some(code) = exit_code(told) {
 		summary.set("exit_code", json!(code));
 	}
-	if told["kind"] == "search" {
+	if call.kind.as_deref() == Some("search") {
 		let query = input["query"].as_str().or(input["pattern"].as_str());
 		summary.line("query", query);
 	}
 
 	let mut content = NewContent {
 		tool_call_id: told["toolCallId"].as_str().map(Into::into),
+		sources: call.sources.clone(),
+		is_confidential: call.is_confidential,
 		..NewContent::default()
 	};
-	let (version, file) = imported(&json!([input, locations]).to_string());
-	if let Some(version) = version {
-		summary.set("artifact_id", json!(version.artifact_id));
-		summary.set("version", json!(version.version));
-	} else if let Some((file, version)) = file {
-		summary.set("file_id", json!(file));
-		summary.set("version", json!(version));
+	let named = json!([input, locations]).to_string();
+	if let Some(copy) = copies(&named).find(|copy| copy.file.is_some() != copy.artifact.is_some()) {
+		if let Some(file) = copy.file {
+			summary.set("file_id", json!(file));
+		}
+		if let Some(version) = copy.artifact {
+			summary.set("artifact_id", json!(version.artifact_id));
+		}
+		summary.set("version", json!(copy.version));
 	}
-	content.artifact = version;
-	content.file_id = file.map(|(file, _)| file);
 	if !locations.is_empty() {
 		summary.set("locations", json!(locations));
 	}
@@ -232,7 +282,7 @@ fn seen(call: &OpenCall, told: &Value) -> (Summary, NewContent) {
 	}
 	// What Aidash's own tools were asked and gave back is kept with the row that Aidash wrote. Here
 	// it could be the text of a Memory note.
-	if !call.is_ours {
+	if !call.is_ours && call.sources.len() <= MOST_SOURCES {
 		content.input = command
 			.map(|command| match input["cwd"].as_str() {
 				Some(cwd) => format!("# cwd: {cwd}\n{command}"),
@@ -325,18 +375,41 @@ fn locations(told: &Value) -> Vec<Value> {
 		.collect()
 }
 
-/// The first shared version whose copy `text` names. The name of a copy begins with
-/// `<id>_v<version>`.
-fn imported(text: &str) -> (Option<ArtifactVersionRef>, Option<(FileId, i64)>) {
-	let named = |directory: &str| {
-		let name = text.split(directory).nth(1)?;
-		let (id, rest) = name.split_once("_v")?;
-		let digits = rest.find(|c: char| !c.is_ascii_digit());
-		let version: i64 = rest[..digits.unwrap_or(rest.len())].parse().ok()?;
-		Some((id, version))
-	};
-	(
-		named(ARTIFACTS).and_then(|(id, version)| artifact(&json!(id), &json!(version))),
-		named(FILES).and_then(|(id, version)| Some((id.parse().ok()?, version))),
-	)
+/// The copy of a shared version. Its name begins with `<id>_v<version>`.
+struct NamedCopy {
+	version: i32,
+	/// Where the directory is not told, it can be the copy of either.
+	file: Option<FileId>,
+	artifact: Option<ArtifactVersionRef>,
 }
+
+impl NamedCopy {
+	fn sources(self) -> impl Iterator<Item = SharedSource> {
+		let file = self.file.map(SharedSource::File);
+		file.into_iter()
+			.chain(self.artifact.map(SharedSource::Artifact))
+	}
+}
+
+/// The copies that `text` names.
+fn copies(text: &str) -> impl Iterator<Item = NamedCopy> {
+	text.match_indices("_v").filter_map(|(end, mark)| {
+		let start = end.checked_sub(uuid::fmt::Hyphenated::LENGTH)?;
+		let id: Uuid = text.get(start..end)?.parse().ok()?;
+		let rest = &text[end + mark.len()..];
+		let digits = rest.find(|c: char| !c.is_ascii_digit());
+		let version = rest[..digits.unwrap_or(rest.len())].parse().ok()?;
+		let directory = &text[..start];
+		Some(NamedCopy {
+			version,
+			file: (!directory.ends_with(ARTIFACTS)).then(|| id.into()),
+			artifact: (!directory.ends_with(FILES)).then(|| ArtifactVersionRef {
+				artifact_id: id.into(),
+				version,
+			}),
+		})
+	})
+}
+
+#[cfg(test)]
+mod tests;

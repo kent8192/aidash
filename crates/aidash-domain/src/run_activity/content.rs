@@ -1,9 +1,8 @@
 //! What a step took in and gave out. It is long, so it is kept apart from the step and for a
 //! limited time only.
 use super::*;
-use crate::artifact::ArtifactVersionRef;
-use crate::ids::FileId;
 use chrono::Duration;
+use std::collections::BTreeSet;
 
 /// How many bytes of one text are kept.
 const MAX_BYTES: usize = 65_536;
@@ -58,10 +57,11 @@ pub struct NewContent {
 	pub input: Option<String>,
 	pub diff: Option<String>,
 	pub output: Option<String>,
-	/// The Artifact version whose bytes are in it.
-	pub artifact: Option<ArtifactVersionRef>,
-	/// The file of the Workspace whose bytes are in it.
-	pub file_id: Option<FileId>,
+	/// The Artifact versions and Files whose bytes can be in it.
+	pub sources: BTreeSet<SharedSource>,
+	/// Whether the call reached for credentials. Nothing tells which part of what it gave back is
+	/// one, so none of it is kept.
+	pub is_confidential: bool,
 	/// The id under which the harness of an External Agent will tell more about the same call.
 	pub tool_call_id: Option<String>,
 	/// Whether this is such news of an earlier call.
@@ -81,8 +81,8 @@ pub struct RunActivityContent {
 	pub run_id: RunId,
 	pub tool_call_id: Option<String>,
 	pub is_update: bool,
-	pub artifact: Option<ArtifactVersionRef>,
-	pub file_id: Option<FileId>,
+	/// It goes as soon as one of them is withdrawn or deleted.
+	pub sources: BTreeSet<SharedSource>,
 	pub input_text: Option<String>,
 	pub diff_text: Option<String>,
 	pub output_text: Option<String>,
@@ -94,8 +94,21 @@ pub struct RunActivityContent {
 
 impl RunActivityContent {
 	pub fn of(step: &RunActivity, new: NewContent) -> Self {
+		let is_confidential = new.is_confidential
+			|| new
+				.input
+				.as_deref()
+				.is_some_and(|input| names_credentials(input, step.harness_kind));
 		let excerpt = |text| Excerpt::new(text, step.harness_kind);
-		let (input, diff, output) = (excerpt(new.input), excerpt(new.diff), excerpt(new.output));
+		let result = |text: Option<String>| {
+			let text = text.filter(|text| !text.trim().is_empty());
+			excerpt(if is_confidential {
+				text.map(|_| REDACTED.into())
+			} else {
+				text
+			})
+		};
+		let (input, diff, output) = (excerpt(new.input), result(new.diff), result(new.output));
 		Self {
 			activity_id: step.id,
 			workspace_id: step.workspace_id,
@@ -105,8 +118,7 @@ impl RunActivityContent {
 				.tool_call_id
 				.map(|id| redact_text(&id, step.harness_kind)),
 			is_update: new.is_update,
-			artifact: new.artifact,
-			file_id: new.file_id,
+			sources: new.sources,
 			input_text: input.text,
 			diff_text: diff.text,
 			output_text: output.text,
@@ -131,7 +143,7 @@ impl RunActivityContent {
 
 	/// Take in news of the same call. Each text that it brings replaces the former one, because a
 	/// harness repeats what still holds.
-	pub fn absorb(&mut self, later: Self) {
+	pub fn absorb(&mut self, mut later: Self) {
 		let take = |text: &mut Option<String>, is_truncated: &mut bool, new, new_truncated| {
 			if let Some(new) = new {
 				*text = Some(new);
@@ -156,8 +168,7 @@ impl RunActivityContent {
 			later.output_text,
 			later.output_truncated,
 		);
-		self.artifact = later.artifact.or(self.artifact);
-		self.file_id = later.file_id.or(self.file_id);
+		self.sources.append(&mut later.sources);
 	}
 }
 
@@ -194,9 +205,12 @@ impl RunActivityDetail {
 		Duration::days(30)
 	}
 
+	/// `had_text` is what the step itself tells. If there is none any more, somebody took back
+	/// what it came from.
 	pub fn read(
 		(activity_id, run_id): (ActivityId, RunId),
 		content: Option<RunActivityContent>,
+		had_text: bool,
 		is_withdrawn: bool,
 		task_ended_at: Option<DateTime<Utc>>,
 		now: DateTime<Utc>,
@@ -208,6 +222,8 @@ impl RunActivityDetail {
 			ContentState::Expired
 		} else if content.is_some() {
 			ContentState::Available
+		} else if had_text {
+			ContentState::Withdrawn
 		} else {
 			ContentState::Empty
 		};

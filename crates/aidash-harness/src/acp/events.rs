@@ -77,6 +77,7 @@ fn take_in(open: &mut Open, record: Record, now: DateTime<Utc>) -> Option<Taken>
 		.and_then(DateTime::from_timestamp_millis)
 		.unwrap_or(now);
 	let payload = &record.payload;
+	let harness = open.agent.harness.into();
 	let text = |key: &str| payload[key].as_str().map(str::to_owned);
 	let row = |kind, label: String, status, payload| NewActivity {
 		kind,
@@ -118,11 +119,12 @@ fn take_in(open: &mut Open, record: Record, now: DateTime<Utc>) -> Option<Taken>
 				Some("rejected".into()),
 				Map::new(),
 			);
-			calls::take_in(&mut open.calls, call, update)
+			calls::take_in(&mut open.calls, harness, call, update)
 		}
 		"session/update" => match payload["sessionUpdate"].as_str()? {
 			"tool_call" => calls::take_in(
 				&mut open.calls,
+				harness,
 				payload,
 				row(
 					RunActivityKind::ToolCall,
@@ -133,6 +135,7 @@ fn take_in(open: &mut Open, record: Record, now: DateTime<Utc>) -> Option<Taken>
 			),
 			"tool_call_update" => calls::take_in(
 				&mut open.calls,
+				harness,
 				payload,
 				row(
 					RunActivityKind::ToolUpdate,

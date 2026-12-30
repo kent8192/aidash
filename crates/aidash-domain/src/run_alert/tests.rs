@@ -121,17 +121,20 @@ fn a_harness_waits_for_its_model_while_no_tool_of_its_own_runs() {
 	tracker.follow(&turn(RunActivityKind::AcpTurnStarted, 0), None);
 	assert_eq!(tracker.open_turn(), Some(Uuid::from_u128(7)));
 	assert_eq!(tracker.idle_since(), Some(at(0)));
-	tracker.hear(opened("a"), at(1));
-	tracker.hear(opened("b"), at(2));
+	// The harness itself had to start first.
+	assert_eq!(tracker.hear(opened("a"), at(1)), None);
+	assert_eq!(tracker.hear(opened("b"), at(2)), None);
 	assert_eq!(tracker.idle_since(), None);
 	tracker.hear(closed("a"), at(3));
 	assert_eq!(tracker.idle_since(), None);
 	tracker.hear(closed("b"), at(4));
 	assert_eq!(tracker.idle_since(), Some(at(4)));
-	tracker.follow(&turn(RunActivityKind::AcpTurnFinished, 5), None);
+	assert_eq!(tracker.hear(opened("d"), at(6)), Some(Duration::minutes(2)));
+	assert_eq!(tracker.hear(closed("d"), at(7)), None);
+	tracker.follow(&turn(RunActivityKind::AcpTurnFinished, 8), None);
 	assert_eq!((tracker.open_turn(), tracker.idle_since()), (None, None));
 	// News that comes after the turn opens nothing again.
-	tracker.hear(closed("c"), at(6));
+	assert_eq!(tracker.hear(closed("c"), at(9)), None);
 	assert_eq!(tracker.idle_since(), None);
 }
 

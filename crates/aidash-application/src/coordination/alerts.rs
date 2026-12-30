@@ -3,7 +3,8 @@
 //! Alerts follow from the saved state alone, so they show even if no Worker runs.
 use super::*;
 use aidash_domain::{
-	HarnessKind, RunAlert, RunAlertKind, RunAlertTracker, RunPhase, RunWaitDetail, WaitReason,
+	HarnessKind, RunAlert, RunAlertKind, RunAlertTracker, RunCondition, RunPhase, RunWaitDetail,
+	WaitReason,
 	budgets::ReservationState,
 	external_operations::OperationState,
 	run_alert::{RunTrouble, require_redoable},
@@ -14,7 +15,53 @@ use aidash_domain::{
 /// whole turn of an External Agent.
 type ModelCalls = BTreeMap<RunId, DateTime<Utc>>;
 
+/// How many Runs go on, and how many alerts they have.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunCensus {
+	pub runs: BTreeMap<(RunCondition, HarnessKind), u64>,
+	pub alerts: BTreeMap<RunAlertKind, u64>,
+}
+
+impl RunCensus {
+	pub fn add(&mut self, other: &Self) {
+		for (key, count) in &other.runs {
+			*self.runs.entry(*key).or_default() += count;
+		}
+		for (kind, count) in &other.alerts {
+			*self.alerts.entry(*kind).or_default() += count;
+		}
+	}
+}
+
 impl WorkspaceState {
+	pub fn run_census(&self, now: DateTime<Utc>) -> Result<RunCensus> {
+		let mut census = RunCensus::default();
+		let calls = self.model_calls()?;
+		for state in self.tasks.values() {
+			for run in state.runs.values().filter(|run| !run.phase.has_ended()) {
+				let tracker = state.alert_tracker(run.id)?;
+				for trouble in self.troubles(state, run, &tracker, &calls, now) {
+					*census.alerts.entry(trouble.kind).or_default() += 1;
+				}
+				let is_stalled = stall(run, now).is_some();
+				if let Some(condition) = RunCondition::of(run.phase, is_stalled) {
+					let harness = self.harness_kind(run).unwrap_or(HarnessKind::InternalModel);
+					*census.runs.entry((condition, harness)).or_default() += 1;
+				}
+			}
+		}
+		Ok(census)
+	}
+
+	/// Whether `call` only stands for a whole turn of an External Agent.
+	pub fn is_whole_turn(&self, call: &Reservation) -> Result<bool> {
+		let Some(state) = self.tasks.get(&call.task_id) else {
+			return Ok(false);
+		};
+		let tracker = state.alert_tracker(call.run_id)?;
+		Ok(tracker.open_turn() == Some(call.attempt_id.get()))
+	}
+
 	/// What goes wrong in the Runs of this Workspace now, the latest first. Everybody in the
 	/// Workspace may see it.
 	pub fn run_alerts(&self, viewer: IdentityId, now: DateTime<Utc>) -> Result<Vec<RunAlert>> {
@@ -79,20 +126,10 @@ impl WorkspaceState {
 					now,
 				)
 			});
-		let due = run.last_progress_at + STALL_WARNING_AFTER;
-		let stalled = (run.phase == RunPhase::Running
-			&& (run.stall_warned_at.is_some() || now >= due))
-			.then(|| RunTrouble {
-				kind: RunAlertKind::RunStalled,
-				started_at: run.last_progress_at,
-				detected_at: run.stall_warned_at.map_or(due, |warned| warned.min(due)),
-				subject: None,
-				streak_count: None,
-			});
 		overdue_reply
 			.into_iter()
 			.chain(overdue_wait)
-			.chain(stalled)
+			.chain(stall(run, now))
 			.chain(tracker.streaks())
 			.collect()
 	}
@@ -258,6 +295,20 @@ impl WorkspaceState {
 			}
 		}
 	}
+}
+
+/// Seen here even if no Worker is left that would warn the Run.
+fn stall(run: &TaskRun, now: DateTime<Utc>) -> Option<RunTrouble> {
+	let due = run.last_progress_at + STALL_WARNING_AFTER;
+	let is_stalled =
+		run.phase == RunPhase::Running && (run.stall_warned_at.is_some() || now >= due);
+	is_stalled.then(|| RunTrouble {
+		kind: RunAlertKind::RunStalled,
+		started_at: run.last_progress_at,
+		detected_at: run.stall_warned_at.map_or(due, |warned| warned.min(due)),
+		subject: None,
+		streak_count: None,
+	})
 }
 
 impl TaskState {
