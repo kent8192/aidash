@@ -320,11 +320,7 @@ pub(super) async fn execute_command(
 		.await?
 		.ok_or_else(|| Error::Unavailable("Runner disabled".into()))?;
 	let lease = live_lease(store, outside, auth, judge).await?;
-	runner
-		.http
-		.pod(&lease)
-		.ensure(outside, &runner.image, 4, None)
-		.await?;
+	runner.ensure_pod(store, outside, &lease, 4).await?;
 	let op_id = operation_id.to_string();
 	let run = auth.run_id.get().to_string();
 	let (known, mut result) = if recovering {
@@ -460,9 +456,7 @@ impl PluginAccess for RunPluginAccess {
 		}
 		if matches!(action, PluginAction::Start(_)) {
 			self.runner
-				.http
-				.pod(&lease)
-				.ensure(outside, &self.runner.image, 4, None)
+				.ensure_pod(&self.store, outside, &lease, 4)
 				.await?;
 		}
 		Ok((lease, None))

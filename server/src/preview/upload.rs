@@ -105,11 +105,7 @@ pub(super) async fn dispatch(
 	request: &PreviewStartRequest,
 ) -> app::Result<PreviewTarget> {
 	let lease = admitted(store, outside, auth, operation).await?;
-	runner
-		.http
-		.pod(&lease)
-		.ensure(outside, &runner.image, 1, None)
-		.await?;
+	runner.ensure_pod(store, outside, &lease, 1).await?;
 	let root = crate::worker::volume(store, outside, auth).await?;
 	let names = outside
 		.exclusive(async || tokio::task::spawn_blocking(move || paths(&root)).await)

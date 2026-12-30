@@ -78,6 +78,10 @@ fn executor(
 	runtime: Arc<Runtime>,
 	drain: watch::Receiver<bool>,
 ) -> Result<Arc<Worker<Store>>> {
+	let steps_per_slot = std::env::var("AIDASH_WORKER_STEPS_PER_SLOT")
+		.ok()
+		.and_then(|s| s.parse().ok())
+		.unwrap_or_else(|| NonZeroU16::new(64).unwrap());
 	Ok(Arc::new(Worker::new(
 		Arc::new(store.clone()),
 		runtime,
@@ -85,7 +89,7 @@ fn executor(
 		Settings {
 			worker_id: Uuid::new_v4().to_string(),
 			lease: Duration::from_secs(30),
-			steps_per_slot: NonZeroU16::new(8).unwrap(),
+			steps_per_slot,
 		},
 		drain,
 	)?))

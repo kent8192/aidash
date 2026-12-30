@@ -55,6 +55,7 @@ impl ScratchStorage for Store {
 		storage(self).checkpoint(outside, auth, through_step).await
 	}
 	async fn purge(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
+		crate::registry::retire_run_pods(self, outside, space).await;
 		storage(self).purge(outside, space).await
 	}
 }

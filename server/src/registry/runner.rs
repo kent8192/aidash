@@ -3,10 +3,10 @@
 use super::*;
 use aidash_domain::scratch::execution_pod::PodCapacity;
 use aidash_integrations::{
-	runner::{PodLease, RunnerHttp},
+	runner::{PodLease, RunnerHttp, RunnerRefusal},
 	sandbox::{ScriptAccess, ScriptAction, ScriptSandbox},
 };
-use aidash_runner_protocol::EgressCredential;
+use aidash_runner_protocol::{EgressCredential, ExecutionPodErrorCode, PodReceipt};
 use app::{
 	ports::tools::SessionScope,
 	script_tools::{
@@ -113,20 +113,137 @@ impl Runner {
 			image: settings.image,
 		}))
 	}
+
+	pub async fn ensure_pod(
+		&self,
+		store: &Store,
+		outside: &mut OutsideTx,
+		lease: &PodLease,
+		slots: u32,
+	) -> app::Result<PodReceipt> {
+		match self
+			.http
+			.pod(lease)
+			.ensure(outside, &self.image, slots, None)
+			.await
+		{
+			Ok(receipt) => Ok(receipt),
+			Err(err) => {
+				let SessionScope::Run(auth) = lease.scope else {
+					return Err(err);
+				};
+				let current = auth.generation.get() as u64;
+				if current <= 1
+					|| !RunnerRefusal::of(&err)
+						.is_some_and(|r| r.code == ExecutionPodErrorCode::StaleGeneration)
+				{
+					return Err(err);
+				}
+				let run_str = auth.run_id.to_string();
+				for prev in (1..current).rev() {
+					let Some(prev_gen) = NonZeroU64::new(prev) else {
+						continue;
+					};
+					let expires_at = active_run_lease_expiry(store, outside, auth).await?;
+					let old_lease = lease_for_generation(lease.scope, prev_gen, expires_at);
+					self.http.pod(&old_lease).stop(outside, &run_str).await?;
+					let _ = self.http.pod(&old_lease).release(outside, None).await;
+				}
+				let expires_at = active_run_lease_expiry(store, outside, auth).await?;
+				let refreshed = lease_at(lease.scope, expires_at);
+				self.http
+					.pod(&refreshed)
+					.ensure(outside, &self.image, slots, None)
+					.await
+			}
+		}
+	}
 }
 
-pub(crate) fn lease_at(scope: SessionScope, expires_at: DateTime<Utc>) -> PodLease {
+async fn active_run_lease_expiry(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+) -> app::Result<DateTime<Utc>> {
+	store
+		.transact(outside, auth.workspace_id, move |state, now| {
+			let run = state.admit(auth, now)?;
+			Ok(run
+				.lease_expires_at
+				.filter(|end| *end > now)
+				.unwrap_or_else(|| now + chrono::Duration::minutes(1)))
+		})
+		.await
+}
+
+pub(crate) fn lease_for_generation(
+	scope: SessionScope,
+	pod_generation: NonZeroU64,
+	expires_at: DateTime<Utc>,
+) -> PodLease {
 	PodLease {
 		scope,
 		pod_id: scope.id(),
-		pod_generation: NonZeroU64::MIN,
+		pod_generation,
 		capacity: configured_capacity(),
 		expires_at,
 	}
 }
 
+pub(crate) fn lease_at(scope: SessionScope, expires_at: DateTime<Utc>) -> PodLease {
+	let pod_generation = match scope {
+		SessionScope::Run(auth) => {
+			NonZeroU64::new(auth.generation.get() as u64).unwrap_or(NonZeroU64::MIN)
+		}
+		SessionScope::Trial { .. } => NonZeroU64::MIN,
+	};
+	lease_for_generation(scope, pod_generation, expires_at)
+}
+
 pub(crate) fn lease(scope: SessionScope) -> PodLease {
 	lease_at(scope, Utc::now() + chrono::Duration::minutes(1))
+}
+
+pub(crate) async fn retire_run_pods(
+	store: &Store,
+	outside: &mut OutsideTx,
+	space: aidash_domain::ScratchSpace,
+) {
+	let Ok(Some(runner)) = Runner::configured().await else {
+		return;
+	};
+	let Ok(Some(max_gen)) = store
+		.transact(outside, space.workspace_id, move |state, _| {
+			Ok(state
+				.task(space.task_id)
+				.ok()
+				.and_then(|t| t.runs.get(&space.run_id))
+				.map(|r| r.execution_generation))
+		})
+		.await
+	else {
+		return;
+	};
+	if max_gen.get() <= 0 {
+		return;
+	}
+	let auth = RunAuthority {
+		workspace_id: space.workspace_id,
+		task_id: space.task_id,
+		run_id: space.run_id,
+		generation: max_gen,
+	};
+	let scope = SessionScope::Run(auth);
+	let run_str = space.run_id.to_string();
+	for prev in (1..=(max_gen.get() as u64)).rev() {
+		let Some(prev_gen) = NonZeroU64::new(prev) else {
+			continue;
+		};
+		let old_lease =
+			lease_for_generation(scope, prev_gen, Utc::now() + chrono::Duration::seconds(30));
+		let _ = runner.http.pod(&old_lease).stop(outside, &run_str).await;
+		let _ = runner.http.pod(&old_lease).release(outside, None).await;
+	}
 }
 
 struct Commands {
@@ -219,9 +336,7 @@ impl ScriptAccess for Commands {
 		let mut credential = None;
 		if action == ScriptAction::Start {
 			self.runner
-				.http
-				.pod(&lease)
-				.ensure(outside, &self.runner.image, 1, None)
+				.ensure_pod(&self.store, outside, &lease, 1)
 				.await?;
 			lease = self.recheck(outside, request, action).await?;
 			if !request.version.config.declared_effects.is_empty() {
@@ -332,5 +447,28 @@ mod tests {
 		);
 		let zeros = br#"{"cpu": 0, "memory_bytes": 0, "working_bytes": 0}"#;
 		assert_eq!(capacity_from_slice(zeros).unwrap(), PodCapacity::default());
+	}
+
+	#[test]
+	fn pod_lease_tracks_run_execution_generation_across_slot_rollovers() {
+		let ws = WorkspaceId::from(Uuid::from_u128(1));
+		let task = aidash_domain::ids::TaskId::from(Uuid::from_u128(2));
+		let run = aidash_domain::ids::RunId::from(Uuid::from_u128(3));
+		let auth = RunAuthority {
+			workspace_id: ws,
+			task_id: task,
+			run_id: run,
+			generation: aidash_domain::ids::ExecutionGeneration::try_from(7_i64).unwrap(),
+		};
+		let run_lease = lease_at(SessionScope::Run(auth), Utc::now());
+		assert_eq!(run_lease.pod_generation.get(), 7);
+		let trial_lease = lease_at(
+			SessionScope::Trial {
+				workspace_id: ws,
+				id: Uuid::from_u128(4),
+			},
+			Utc::now(),
+		);
+		assert_eq!(trial_lease.pod_generation.get(), 1);
 	}
 }
