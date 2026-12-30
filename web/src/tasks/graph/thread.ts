@@ -1,5 +1,4 @@
-import type { Json, JsonObject } from "../../api/types.ts";
-import { isJsonObject, parseJson } from "../../json.ts";
+import { lookKey } from "./step-facts.ts";
 import type { RunNode, Story, StoryEvent } from "./story.ts";
 import type { Step, Turn } from "./turns.ts";
 
@@ -11,7 +10,8 @@ export type ThreadEntry = {
   until: number | null;
 } & (
   | { of: "turn"; turn: Turn }
-  | { of: "step"; step: Step }
+  /** `times` counts the same look at the same thing, one after another. */
+  | { of: "step"; step: Step; times: number }
   /** What it wrote to the others or to a person. */
   | { of: "message"; event: StoryEvent }
   /** What it did to something shared that no step tells about. */
@@ -55,7 +55,7 @@ export function threadOf(
     const tool = doneBy[event.verb];
     return tool && !isTold(event, tool) ? [{ of: "event", ...entry }] : [];
   });
-  return [
+  const entries = [
     ...turns.map(
       (turn): ThreadEntry => ({
         of: "turn",
@@ -72,75 +72,42 @@ export function threadOf(
         from: step.from,
         until: step.until,
         step,
+        times: 1,
       }),
     ),
     ...said,
   ]
     .filter(({ from }) => from <= at)
     .sort((left, right) => left.from - right.from);
+  return withoutRepeats(entries, at);
 }
 
-/** Ids of the protocol, which tell people nothing. */
-const calls = new Set(["tool_call_id", "toolCallId"]);
-const results = new Set(["result", "output", "response", "error"]);
-/** What a step was about, the most telling first. */
-const targets = [
-  "tool",
-  "name",
-  "command",
-  "path",
-  "file",
-  "query",
-  "resource_key",
-  "range",
-  "arguments",
-  "locations",
-  "entries",
-];
-
-/** What a tool got and what it gave back, as far as anyone recorded it. */
-export function payloadOf({ label, payload }: Step): {
-  target: string;
-  input: JsonObject | null;
-  output: JsonObject | null;
-} {
-  const pick = (test: (key: string) => boolean) => {
-    const found = Object.entries(payload).filter(
-      ([key]) => !calls.has(key) && test(key),
-    );
-    return found.length > 0 ? Object.fromEntries(found) : null;
-  };
-  const input = pick((key) => !results.has(key));
-  const words = input ? wordsOf(input) : [];
-  return {
-    // The label often names the tool or its file already.
-    target: [...new Set(words)]
-      .filter((word) => !label.includes(word))
-      .join(" · "),
-    input,
-    output: pick((key) => results.has(key)),
-  };
-}
-
-function wordsOf(value: Json | undefined): string[] {
-  if (typeof value === "string") {
-    const inside = parseJson(value);
-    if (isJsonObject(inside)) return wordsOf(inside);
-    return value.trim() ? [value.trim().replace(/\s+/g, " ")] : [];
+/**
+ * Looking at the same thing again tells nothing new, so it is counted in the
+ * line of the first look. A model call between two looks does not part them;
+ * anything that the Run did or said does.
+ */
+function withoutRepeats(entries: ThreadEntry[], at: number): ThreadEntry[] {
+  const shown: ThreadEntry[] = [];
+  let first: Extract<ThreadEntry, { of: "step" }> | null = null;
+  let seen: string | null = null;
+  for (const entry of entries) {
+    if (entry.of !== "step") {
+      if (entry.of !== "turn") first = null;
+      shown.push(entry);
+      continue;
+    }
+    const { step, until } = entry;
+    const key = until !== null && until <= at ? lookKey(step) : null;
+    if (first && key !== null && key === seen) {
+      first.times += 1;
+      first.until = until;
+      first.step = { ...step, bytes: first.step.bytes + step.bytes };
+      continue;
+    }
+    first = { ...entry };
+    seen = key;
+    shown.push(first);
   }
-  if (typeof value === "number") return [String(value)];
-  if (Array.isArray(value)) {
-    // Of a plan, what is being worked on.
-    const current = value.filter(
-      (entry) => isJsonObject(entry) && entry.status === "in_progress",
-    );
-    return (current.length > 0 ? current : value).slice(0, 3).flatMap(wordsOf);
-  }
-  if (!isJsonObject(value)) return [];
-  if (typeof value.from === "number" && typeof value.through === "number")
-    return [
-      [value.unit, `${value.from}–${value.through}`].filter(Boolean).join(" "),
-    ];
-  if (typeof value.content === "string") return wordsOf(value.content);
-  return targets.flatMap((key) => wordsOf(value[key]));
+  return shown;
 }

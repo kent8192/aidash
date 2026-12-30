@@ -13,7 +13,7 @@ import {
 import { alone } from "../../src/tasks/graph/cast.ts";
 import { signOf } from "../../src/tasks/graph/marks.ts";
 import { isStop, TASK, tell } from "../../src/tasks/graph/story.ts";
-import { payloadOf, threadOf } from "../../src/tasks/graph/thread.ts";
+import { threadOf } from "../../src/tasks/graph/thread.ts";
 import {
   addUsed,
   readActivity,
@@ -293,6 +293,7 @@ test("a Run's question is a node while a person has to answer it", () => {
   assert.deepEqual(runAt(asker, at(-22)), {
     state: "waiting",
     reason: "human_question",
+    since: at(-25),
   });
   assert.equal(runAt(asker, at(-19)).state, "between");
 
@@ -482,7 +483,10 @@ test("a tool that runs inside a turn is what the Run does", () => {
   );
   const [node] = story.runs;
   assert.equal(runAt(node, at(-29)).state, "thinking");
-  assert.deepEqual(runAt(node, at(-27)), { state: "acting", tool: "Grep" });
+  const acting = runAt(node, at(-27));
+  assert.equal(acting.state, "acting");
+  assert.equal(acting.step.label, "Grep");
+  assert.equal(acting.since, at(-28));
   assert.equal(runAt(node, at(-25)).state, "thinking");
   assert.equal(badgeOf(lookOf(alone(node), at(-27), story)), "tool");
   assert.equal(badgeOf(lookOf(alone(node), at(-29), story)), null);
@@ -554,38 +558,33 @@ test("a thread tells what a Run thought, did and said, in order", () => {
   assert.equal(threadOf(node, story, at(0)).at(-1).until, null);
 });
 
-test("a payload says what a tool was about, without ids of the protocol", () => {
-  const read = (label, payload) => payloadOf({ label, payload });
-  assert.deepEqual(read("Read a.md", { toolCallId: "1" }), {
-    target: "",
-    input: null,
-    output: null,
+test("a live Run waits for exactly what the server says", () => {
+  const live = (given, activities = []) =>
+    tell(records({ task: { runs: [run(given)] }, activities })).runs[0];
+  const blocked = {
+    phase: "waiting_for_operation",
+    wait_reason: "external_operation",
+  };
+  for (const [given, reason] of [
+    [{ phase: "ready", wait_detail: "worker_slot" }, "worker_slot"],
+    [{ ...blocked, wait_detail: "retry_backoff" }, "retry_backoff"],
+    [{ ...blocked, wait_detail: "model_unbound" }, "model_unbound"],
+    [blocked, "external_operation"],
+  ]) {
+    const moment = runAt(live(given), at(1));
+    assert.deepEqual([moment.state, moment.reason], ["waiting", reason]);
+  }
+  // Its model works for a Run that waits for nothing but the reply, and an
+  // open call knows since when.
+  const asked = { wait_detail: "model_reply" };
+  assert.deepEqual(runAt(live(asked, [row("dispatch_started", -3)]), at(1)), {
+    state: "thinking",
+    kind: "call",
+    since: at(-3),
   });
-  const grep = read("Grep", {
-    tool_call_id: "1",
-    arguments: '{"query":"control group","path":"papers"}',
-    result: { matches: 3 },
-  });
-  assert.equal(grep.target, "papers · control group");
-  assert.deepEqual(Object.keys(grep.input), ["arguments"]);
-  assert.deepEqual(grep.output, { result: { matches: 3 } });
-  assert.equal(read("Read a.md", { path: "a.md" }).target, "");
-  assert.equal(
-    read("source_read", {
-      path: "b.pdf",
-      range: { unit: "page", from: 1, through: 4 },
-    }).target,
-    "b.pdf · page 1–4",
-  );
-  assert.equal(
-    read("Plan", {
-      entries: [
-        { content: "Read", status: "completed" },
-        { content: "Compare", status: "in_progress" },
-      ],
-    }).target,
-    "Compare",
-  );
+  assert.equal(runAt(live(asked), at(1)).state, "thinking");
+  // What the server says now is no history.
+  assert.equal(runAt(live(asked), at(-20)).state, "between");
 });
 
 test("a state is never told by its colour alone", () => {

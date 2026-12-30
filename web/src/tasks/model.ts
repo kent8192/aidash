@@ -1,8 +1,12 @@
+import { linkOptions } from "@tanstack/react-router";
 import type {
   Agent,
   CompletionCandidate,
   GoalRevision,
+  MonitoringRunLink,
   NewTask,
+  RunWaitDetail,
+  RunWaitReason,
   Task,
   TaskDetail,
   TaskRun,
@@ -31,13 +35,28 @@ type TaskSearch = {
   view?: Exclude<TaskView, "conversation">;
   /** What the person came to settle, by the id that the Inbox gives it. */
   card?: string;
+  /** The Run whose execution history is open beside the Activity. */
+  run?: string;
 };
 export function taskSearch(search: Record<string, unknown>): TaskSearch {
-  const { view, card } = search;
+  const { view, card, run } = search;
+  const named = (value: unknown) => typeof value === "string" && value !== "";
   return {
     ...(view === "activity" && { view }),
-    ...(typeof card === "string" && card !== "" && { card }),
+    ...(named(card) && { card: String(card) }),
+    ...(view === "activity" && named(run) && { run: String(run) }),
   };
+}
+/** The Task with the execution history of one Run open beside its Activity. */
+export function historyOf(
+  ws: string,
+  { task_id, run_id }: Pick<MonitoringRunLink, "task_id" | "run_id">,
+) {
+  return linkOptions({
+    to: "/w/$ws/tasks/$task",
+    params: { ws, task: task_id },
+    search: { view: "activity", run: run_id },
+  });
 }
 /** Marks every answer to something that the Task waits for. */
 export const answerKey = (task: string) => ["answer", task] as const;
@@ -127,6 +146,26 @@ export function currentGoal(task: TaskDetail): GoalRevision | null {
     task.goals.find((goal) => goal.revision === task.current_goal_revision) ??
     null
   );
+}
+/**
+ * What holds a Run up, as exactly as the server knows. A question, a consent
+ * and the Budget say enough by themselves.
+ */
+export function finerWait(
+  reason: RunWaitReason,
+  detail: RunWaitDetail | null,
+): RunWaitReason | RunWaitDetail {
+  return reason === "external_operation" && detail ? detail : reason;
+}
+/** The same for a Run as it stands now; `null` while nothing holds it up. */
+export function waitOf({
+  wait_reason,
+  wait_detail,
+}: Pick<TaskRun, "wait_reason" | "wait_detail">):
+  | RunWaitReason
+  | RunWaitDetail
+  | null {
+  return wait_reason ? finerWait(wait_reason, wait_detail) : wait_detail;
 }
 /** The accepted candidate the Task adopted; nothing else is its result. */
 export function deliverableOf(

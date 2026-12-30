@@ -4,6 +4,7 @@ import {
   creditsInput,
   formatBytes,
   formatCountdown,
+  formatDuration,
   formatCredits,
   formatGap,
   formatMonth,
@@ -56,4 +57,16 @@ test("a countdown stops at zero and sizes use the nearest unit", () => {
   assert.equal(formatBytes(999, "en-US"), "999B");
   assert.equal(formatBytes(1500, "en-US"), "1.5kB");
   assert.equal(formatBytes(480_000, "en-US"), "480kB");
+});
+
+test("a duration keeps its two largest units, in the words of the language", () => {
+  for (const [milliseconds, english, japanese] of [
+    [400, "0.4s", "0.4秒"],
+    [12_000, "12s", "12秒"],
+    [200_000, "3m 20s", "3分20秒"],
+    [8_460_000, "2h 21m", "2時間21分"],
+  ]) {
+    assert.equal(formatDuration(milliseconds, "en-US"), english);
+    assert.equal(formatDuration(milliseconds, "ja-JP"), japanese);
+  }
 });

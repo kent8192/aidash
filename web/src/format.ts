@@ -79,22 +79,36 @@ export function formatCountdown(milliseconds: number): string {
   const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
+/** A number of hours, minutes or seconds, such as `12s` or `12秒`. */
+export function formatTime(
+  value: number,
+  unit: "hour" | "minute" | "second",
+  locale: Locale,
+): string {
+  return new Intl.NumberFormat(locale, {
+    style: "unit",
+    unit,
+    // The narrow form of Japanese is written in Latin letters.
+    unitDisplay: locale === "ja-JP" ? "short" : "narrow",
+    maximumFractionDigits: 1,
+  })
+    .format(value)
+    .replace(/\s/g, "");
+}
 /** How long something took, such as `0.4s`, `12s` or `3m 20s`. */
 export function formatDuration(milliseconds: number, locale: Locale): string {
   const part = (value: number, unit: "hour" | "minute" | "second") =>
-    new Intl.NumberFormat(locale, {
-      style: "unit",
-      unit,
-      unitDisplay: "narrow",
-      maximumFractionDigits: 1,
-    }).format(value);
+    formatTime(value, unit, locale);
+  const gap = locale === "ja-JP" ? "" : " ";
   if (milliseconds < 9_950) return part(milliseconds / 1000, "second");
   const seconds = Math.round(milliseconds / 1000);
   const minutes = Math.floor(seconds / 60);
   if (minutes === 0) return part(seconds, "second");
   return minutes < 60
-    ? `${part(minutes, "minute")} ${part(seconds % 60, "second")}`
-    : `${part(Math.floor(minutes / 60), "hour")} ${part(minutes % 60, "minute")}`;
+    ? part(minutes, "minute") + gap + part(seconds % 60, "second")
+    : part(Math.floor(minutes / 60), "hour") +
+        gap +
+        part(minutes % 60, "minute");
 }
 export function formatBytes(bytes: number, locale: Locale): string {
   const steps = ["byte", "kilobyte", "megabyte", "gigabyte"] as const;

@@ -18,6 +18,7 @@ export const inboxCopy = localized<{
       budget_exhausted: "Budget depleted",
       duty_attention: "Duty requires review",
       connection_reconnect: "Reconnection required",
+      run_alert: "Run alert",
     },
     empty: "You're all caught up",
     emptyBody:
@@ -36,6 +37,7 @@ export const inboxCopy = localized<{
       budget_exhausted: "予算の上限に到達",
       duty_attention: "定期タスクの要確認",
       connection_reconnect: "再サインインが必要",
+      run_alert: "警告",
     },
     empty: "未対応の項目はありません",
     emptyBody:

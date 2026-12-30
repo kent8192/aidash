@@ -1,15 +1,25 @@
+import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
+import { queries } from "../../api/queries";
 import type { ArtifactRef, RunPhase } from "../../api/types";
-import { formatBytes, formatCountdown, formatDuration } from "../../format";
+import {
+  formatBytes,
+  formatCountdown,
+  formatDuration,
+  shortId,
+} from "../../format";
 import { useCopy, useI18n, type Locale } from "../../ui";
+import { useWorkspace } from "../../workspaces/context";
 import { useTask } from "../context";
 import { taskWords, type TaskWords } from "../copy";
 import type { Figure } from "./cast";
 import { graphCopy, type GraphCopy } from "./copy";
 import type { Look } from "./look";
 import type { RunMoment } from "./moment";
+import { sentenceOf, type Names, type Sentence } from "./sentences";
+import { factsOf } from "./step-facts";
 import { TASK, type Story, type StoryEvent } from "./story";
-import { wentWell, type Turn } from "./turns";
+import { wentWell, type Step, type Turn } from "./turns";
 
 /** What the picture says, in the person's language. */
 export type Words = {
@@ -34,6 +44,8 @@ export type Words = {
   elapsed: (at: number) => string;
   /** How long a call took and what it used, as far as `at` knows. */
   turn: (turn: Turn, at: number) => string;
+  /** What a step did, to what, and how it went. */
+  step: (step: Step, how?: { active?: boolean; times?: number }) => Sentence;
   /** How something ended, unless it simply went well. */
   result: (status: string | null) => string;
   /** Which revision of the Goal is in force; nothing while there is only one. */
@@ -46,6 +58,17 @@ export function useWords(story: Story): Words {
   const task = useCopy(taskWords);
   const { locale } = useI18n();
   const { runName, personName, agentName } = useTask();
+  const { workspace } = useWorkspace();
+  const files = useQuery({
+    ...queries.files(workspace.id),
+    // Most Tasks tell of every file by its path.
+    enabled: story.runs.some(({ steps }) =>
+      steps.some((step) => {
+        const { file, path } = factsOf(step);
+        return file !== null && path === null;
+      }),
+    ),
+  }).data;
   return useMemo(
     () =>
       wordsOf(story, {
@@ -53,8 +76,9 @@ export function useWords(story: Story): Words {
         task,
         locale,
         names: { runName, personName, agentName },
+        fileName: (id) => files?.find((file) => file.id === id)?.path ?? null,
       }),
-    [story, copy, task, locale, runName, personName, agentName],
+    [story, copy, task, locale, runName, personName, agentName, files],
   );
 }
 
@@ -65,6 +89,7 @@ function wordsOf(
     task,
     locale,
     names: { runName, personName, agentName },
+    fileName,
   }: {
     copy: GraphCopy;
     task: TaskWords;
@@ -73,6 +98,7 @@ function wordsOf(
       "runName" | "personName" | "agentName",
       (id: string) => string
     >;
+    fileName: Names["file"];
   },
 ): Words {
   // Counts such as 12.4K, which fit beside a node.
@@ -116,6 +142,22 @@ function wordsOf(
   const artifactName = ({ artifact_id }: Pick<ArtifactRef, "artifact_id">) =>
     nameOf(artifact_id);
 
+  const known: Names = {
+    artifact: (id) => {
+      const node = story.node.get(id);
+      return node?.kind === "artifact" ? node.name : null;
+    },
+    run: (id) => (story.node.get(id)?.kind === "run" ? runName(id) : null),
+    // An Agent that nobody knows any more has only a piece of its id.
+    agent: (id) => {
+      const name = agentName(id);
+      return name === shortId(id) ? null : name;
+    },
+    file: fileName,
+  };
+  const step: Words["step"] = (entry, how) =>
+    sentenceOf(entry, { locale, names: known, ...how });
+
   const stateOf: Words["state"] = ({ members, crowd }, look, at) => {
     const [node] = members;
     switch (look.kind) {
@@ -157,9 +199,9 @@ function wordsOf(
   const momentOf = (moment: RunMoment): string => {
     switch (moment.state) {
       case "thinking":
-        return moment.turn.kind === "turn" ? copy.agent : copy.model;
+        return moment.kind === "turn" ? copy.agent : task.wait.model_reply;
       case "acting":
-        return copy.acting(moment.tool);
+        return step(moment.step, { active: true }).text;
       case "waiting":
         return task.wait[moment.reason];
       case "stalled":
@@ -174,6 +216,7 @@ function wordsOf(
 
   return {
     later: copy.later,
+    step,
     times: copy.times,
     tokens,
     clock: (at) => clock.format(at),

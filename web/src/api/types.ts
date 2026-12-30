@@ -136,7 +136,8 @@ export type InboxItemKind =
   | "limit_reached"
   | "budget_exhausted"
   | "duty_attention"
-  | "connection_reconnect";
+  | "connection_reconnect"
+  | "run_alert";
 export type InboxItem = {
   /** The thing that waits, such as the approval, the Duty or the Connection. */
   id: string;
@@ -147,6 +148,9 @@ export type InboxItem = {
   workspace_label: string | null;
   task_id: string | null;
   task_title: string | null;
+  /** The Run that a Run Alert is about; `null` for every other kind. */
+  run_id: string | null;
+  alert_kind: RunAlertKind | null;
   summary: string;
   created_at: string;
 };
@@ -473,6 +477,12 @@ export type RunWaitReason =
   | "external_operation"
   | "consent"
   | "budget";
+/** What a Run waits for right now, more exactly than its phase says. */
+export type RunWaitDetail =
+  | "model_reply"
+  | "retry_backoff"
+  | "model_unbound"
+  | "worker_slot";
 export type TaskRun = {
   id: string;
   workspace_id: string;
@@ -486,6 +496,8 @@ export type TaskRun = {
   phase: RunPhase;
   /** Set exactly while the Run waits. */
   wait_reason: RunWaitReason | null;
+  /** Refines why a `ready`, `running` or `waiting_for_operation` Run is waiting right now. */
+  wait_detail: RunWaitDetail | null;
   execution_generation: number;
   lease_holder_worker_id: string | null;
   lease_expires_at: string | null;
@@ -708,6 +720,26 @@ export type RunActivityItem = {
   source_bytes_read: number;
   payload: JsonObject;
 };
+export type RunActivityContentState =
+  | "available"
+  | "empty"
+  | "expired"
+  | "withdrawn";
+/** What went into one step and came out of it, with secrets taken out. */
+export type RunActivityDetail = {
+  activity_id: string;
+  run_id: string;
+  state: RunActivityContentState;
+  /** The command or the arguments; at most 64 KiB, the head and the tail. */
+  input_text: string | null;
+  /** A unified diff or a patch; at most 64 KiB, the head and the tail. */
+  diff_text: string | null;
+  /** What the tool answered; at most 64 KiB, the head and the tail. */
+  output_text: string | null;
+  input_truncated: boolean;
+  diff_truncated: boolean;
+  output_truncated: boolean;
+};
 /** Everything that happened in one Task, for a view of it over time. */
 export type TaskTimeline = {
   task: TaskDetail;
@@ -723,6 +755,105 @@ export type TaskStreamState = {
   status: TaskStatus;
   current_goal_revision: number;
   runs_updated_at: string;
+};
+
+// Monitoring ---------------------------------------------------------------
+
+export type RunAlertKind =
+  | "model_reply_overdue"
+  | "waiting_overdue"
+  | "run_stalled"
+  | "repeated_call"
+  | "consecutive_tool_failures";
+/** A Run that looks stuck, worked out from what it did. */
+export type RunAlert = {
+  /** Always the same for one Run and one kind, in the Inbox and here. */
+  id: string;
+  kind: RunAlertKind;
+  task_id: string;
+  task_title: string;
+  run_id: string;
+  role_kind: "participant" | "goal_judge" | "dreaming";
+  agent_id: string;
+  agent_version: string;
+  engine_kind: EngineKind;
+  /** When the wait, the silence or the streak began. */
+  started_at: string;
+  /** When it crossed the threshold. */
+  detected_at: string;
+  /** The tool or the wait it is about, such as `shell` or `worker_slot`. */
+  subject: string | null;
+  /** How many calls in a row, once there are three. */
+  streak_count: number | null;
+  summary: string;
+  acknowledged: boolean;
+  /** Whether this person may stop, redo and acknowledge in this Task. */
+  may_act: boolean;
+};
+export type AcknowledgeRunAlert = { kind: RunAlertKind };
+export type RunAlertAck = {
+  run_id: string;
+  kind: RunAlertKind;
+  acknowledged_at: string;
+};
+/** The same Agent started over in a new Run. */
+export type RunRedoResult = {
+  task: TaskDetail;
+  stopped_run_id: string;
+  new_run_id: string;
+};
+/** The Run that a mark of a chart opens. */
+export type MonitoringRunLink = {
+  task_id: string;
+  task_title: string;
+  run_id: string;
+  agent_id: string;
+};
+export type MonitoringStateBucket = {
+  bucket_start: string;
+  bucket_end: string;
+  ready: number;
+  running: number;
+  waiting: number;
+  stalled: number;
+  focus_run: MonitoringRunLink | null;
+};
+export type MonitoringLatencyBucket = {
+  bucket_start: string;
+  bucket_end: string;
+  sample_count: number;
+  p50_ms: number | null;
+  p95_ms: number | null;
+  slowest_run: MonitoringRunLink | null;
+};
+export type MonitoringToolFailure = {
+  tool_name: string;
+  total_calls: number;
+  failed_calls: number;
+  /** From 0 to 1. */
+  failure_rate: number;
+  latest_failed_run: MonitoringRunLink | null;
+};
+export type MonitoringUsageBucket = {
+  bucket_start: string;
+  bucket_end: string;
+  input_tokens: number;
+  output_tokens: number;
+  spent_nanocredits: number;
+  /** The Run that used the most tokens. */
+  top_run: MonitoringRunLink | null;
+};
+export type WorkspaceMonitoring = {
+  generated_at: string;
+  window_minutes: number;
+  bucket_minutes: number;
+  /** When the changes of state began to be recorded; `null` before the first. */
+  transitions_recorded_from: string | null;
+  alerts: RunAlert[];
+  state_series: MonitoringStateBucket[];
+  reply_latency_series: MonitoringLatencyBucket[];
+  tool_failures: MonitoringToolFailure[];
+  usage_series: MonitoringUsageBucket[];
 };
 
 // Approvals ----------------------------------------------------------------
