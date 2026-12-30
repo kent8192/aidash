@@ -22,6 +22,8 @@ use crate::{PermissionBroker, PermissionDecision, PermissionQuery};
 /// How long before the job's own deadline a request stops waiting, so the
 /// rejection still reaches the harness inside the job.
 const RESERVE: Duration = Duration::from_secs(30);
+/// How many paths a person is shown for one request.
+const MAX_LOCATIONS: usize = 16;
 
 pub struct StdioPermissions<W> {
 	output: Mutex<W>,
@@ -101,7 +103,8 @@ impl<W: Write + Send + 'static> StdioPermissions<W> {
 			.expect("pending permissions")
 			.insert(id.clone(), sender);
 		let frame = json!({"permission_request": {
-			"id": id, "kind": query.kind, "title": query.title, "locations": query.locations,
+			"id": id, "kind": query.kind, "title": query.title,
+			"locations": query.locations.iter().take(MAX_LOCATIONS).collect::<Vec<_>>(),
 			"wait_seconds": wait.as_secs(),
 		}});
 		// One write of the whole line, so a record of the history stream cannot
@@ -164,6 +167,8 @@ mod tests {
 			kind: Some("execute".into()),
 			title: Some("cargo build".into()),
 			locations: vec!["/work/Cargo.toml".into()],
+			input: Some(json!({"command": "cargo build", "token": "private input"})),
+			..PermissionQuery::default()
 		}
 	}
 
@@ -181,6 +186,7 @@ mod tests {
 		loop {
 			let written = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
 			if let Some(line) = written.lines().next() {
+				assert!(!line.contains("private input"));
 				let frame: serde_json::Value = serde_json::from_str(line).unwrap();
 				assert_eq!(frame["permission_request"]["kind"], "execute");
 				assert_eq!(frame["permission_request"]["title"], "cargo build");

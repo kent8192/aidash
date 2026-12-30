@@ -1,18 +1,19 @@
 //! ACP v1 over caller-owned streams. The caller owns isolation and process lifetime.
 
 use std::{
-	collections::{BTreeMap, HashSet},
-	fmt, io,
-	net::Ipv6Addr,
+	collections::HashSet,
+	io, iter,
 	path::PathBuf,
 	sync::{
-		Arc, Mutex, OnceLock,
+		Arc, Mutex,
 		atomic::{AtomicBool, Ordering},
 	},
 	time::Duration,
 };
 
-pub use agent_client_protocol::v1::schema::StopReason;
+pub use agent_client_protocol::v1::schema::{
+	EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio, StopReason,
+};
 use agent_client_protocol::{
 	Agent, Client, ErrorCode, Lines, is_connection_terminated, is_incoming_transport_closed,
 	on_receive_notification, on_receive_request,
@@ -43,60 +44,38 @@ pub use tokio_util::sync::CancellationToken;
 
 const MAX_INCOMING_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-/// What an External Agent harness asks permission for. Nothing secret: the
-/// raw tool input is not carried.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct PermissionQuery {
-	/// The ACP tool kind (`read`, `edit`, `execute`, ...), if the harness sent one.
-	pub kind: Option<String>,
-	pub title: Option<String>,
-	pub locations: Vec<String>,
-}
+/// How long a cancelled agent may take to end its turn.
+const CANCEL_GRACE: Duration = Duration::from_secs(10);
+/// How often an agent is told to go on after its harness ended the turn at a
+/// rejection. Each time costs a request to the model.
+const MAX_ADVICE: usize = 10;
 
-impl PermissionQuery {
-	/// Read the kind, title and locations from a tool call as it went on the wire.
-	fn of(tool_call: &serde_json::Value) -> Self {
-		Self {
-			kind: tool_call["kind"].as_str().map(str::to_owned),
-			title: tool_call["title"].as_str().map(str::to_owned),
-			locations: tool_call["locations"]
-				.as_array()
-				.into_iter()
-				.flatten()
-				.filter_map(|location| location["path"].as_str().map(str::to_owned))
-				.take(16)
-				.collect(),
-		}
-	}
-}
-
-/// The only two answers. `AllowOnce` is given only by an allow decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionDecision {
-	AllowOnce,
-	RejectOnce,
-}
-
-/// Decides a permission request of the root session. An implementation that
-/// cannot decide (timeout, stopped job, broken channel) answers `RejectOnce`.
-pub trait PermissionBroker: Send + Sync + 'static {
-	fn decide(
-		&self,
-		query: PermissionQuery,
-	) -> std::pin::Pin<Box<dyn std::future::Future<Output = PermissionDecision> + Send + '_>>;
-}
-
+#[cfg(feature = "process")]
+pub mod beneath;
 #[cfg(any(feature = "history", feature = "process"))]
 mod capture;
+#[cfg(feature = "process")]
+pub mod coordination;
+mod gateway;
+#[cfg(feature = "process")]
+mod harness;
 #[cfg(feature = "history")]
 pub mod history;
+mod permissions;
 #[cfg(feature = "process")]
 pub mod process;
 mod records;
 #[cfg(feature = "process")]
+pub mod shared_context;
+#[cfg(feature = "process")]
 pub mod stdio_permissions;
-pub use records::{ExternalAgentRecord, RecordSource};
-use records::{RecordSequence, payload_without_meta, update_payload};
+pub use gateway::{GatewayConfig, TOKEN_HEADER};
+use permissions::ToolCalls;
+pub use permissions::{
+	PermissionBroker, PermissionDecision, PermissionQuery, SandboxMounts, SandboxPermissionBroker,
+};
+pub use records::{ExternalAgentRecord, RecordSource, Recorder};
+use records::{payload_without_meta, update_payload};
 
 /// Text carried by these events belongs in an access-controlled Task record.
 pub enum TurnEvent {
@@ -118,23 +97,39 @@ pub enum TurnEvent {
 }
 
 struct Observations<F> {
-	session: OnceLock<SessionId>,
 	children: Mutex<HashSet<SessionId>>,
 	replay: AtomicBool,
-	sequence: RecordSequence,
+	records: Recorder,
+	tool_calls: ToolCalls,
+	/// Whether the agent has said nothing since its last rejected tool call.
+	at_rejection: AtomicBool,
 	observe: F,
 }
 
-impl<F> Observations<F> {
-	fn owns_update(&self, notification: &SessionNotification, root: bool) -> bool {
-		let mut children = self.children.lock().expect("ACP session observations");
-		if !root && !children.contains(&notification.session_id) {
-			return false;
-		}
-		if let SessionUpdate::SubagentUpdate(child) = &notification.update {
-			children.insert(child.session_id.clone());
-		}
-		true
+impl<F: Fn(TurnEvent)> Observations<F> {
+	fn is_root(&self, session: &SessionId) -> bool {
+		self.records.session() == Some(session)
+	}
+
+	/// Whether `session` is the root session or a subagent's session it announced.
+	fn owns(&self, session: &SessionId) -> bool {
+		self.is_root(session)
+			|| self
+				.children
+				.lock()
+				.expect("ACP session observations")
+				.contains(session)
+	}
+
+	fn record(
+		&self,
+		session: &SessionId,
+		source: RecordSource,
+		method: &'static str,
+		payload: serde_json::Value,
+	) {
+		let record = self.records.next(session, source, method, payload);
+		(self.observe)(TurnEvent::ExternalAgent(record));
 	}
 }
 
@@ -143,12 +138,11 @@ macro_rules! record_terminal {
 		let observations = Arc::clone(&$observations);
 		$builder.on_receive_request(
 			async move |$request: $kind, responder, _| {
-				if observations.session.get() != Some(&$request.session_id) {
+				if !observations.is_root(&$request.session_id) {
 					return responder.respond_with_error(agent_client_protocol::Error::invalid_params());
 				}
 				responder.respond_with_error(agent_client_protocol::Error::method_not_found())?;
-				observations.sequence.emit(
-					&observations.observe,
+				observations.record(
 					&$request.session_id,
 					RecordSource::Live,
 					$method,
@@ -196,125 +190,6 @@ pub enum AuthenticationFlow {
 	Terminal,
 }
 
-/// Internal HTTP gateway configuration for Enterprise Claude Code jobs.
-#[derive(Clone, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GatewayConfig {
-	pub base_url: String,
-	pub headers: BTreeMap<String, String>,
-}
-
-impl fmt::Debug for GatewayConfig {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let redacted: BTreeMap<&str, &str> = self
-			.headers
-			.keys()
-			.map(|key| (key.as_str(), "<redacted>"))
-			.collect();
-		formatter
-			.debug_struct("GatewayConfig")
-			.field("base_url", &self.base_url)
-			.field("headers", &redacted)
-			.finish()
-	}
-}
-
-impl GatewayConfig {
-	/// Validate URL and header constraints and return the host for `NO_PROXY`.
-	pub fn validate(&self) -> Result<String, &'static str> {
-		if self.base_url.is_empty()
-			|| self.base_url.len() > 2048
-			|| self
-				.base_url
-				.chars()
-				.any(|ch| ch.is_control() || ch.is_whitespace())
-		{
-			return Err("invalid gateway base_url");
-		}
-		let rest = self
-			.base_url
-			.strip_prefix("http://")
-			.or_else(|| self.base_url.strip_prefix("https://"))
-			.ok_or("gateway base_url must use http:// or https://")?;
-		let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-		let authority = &rest[..authority_end];
-		let suffix = &rest[authority_end..];
-		if authority.is_empty() || authority.contains('@') || suffix.starts_with(['?', '#']) {
-			return Err("invalid gateway base_url authority");
-		}
-		let host = if let Some(after_open) = authority.strip_prefix('[') {
-			let close = after_open
-				.find(']')
-				.ok_or("invalid IPv6 host in gateway base_url")?;
-			let ipv6 = &after_open[..close];
-			ipv6.parse::<Ipv6Addr>()
-				.map_err(|_| "invalid IPv6 host in gateway base_url")?;
-			let tail = &after_open[close + 1..];
-			if !tail.is_empty() {
-				let port_str = tail
-					.strip_prefix(':')
-					.ok_or("invalid port in gateway base_url")?;
-				let port: u16 = port_str
-					.parse()
-					.map_err(|_| "invalid port in gateway base_url")?;
-				if port == 0 {
-					return Err("invalid port in gateway base_url");
-				}
-			}
-			ipv6.to_owned()
-		} else {
-			let (host_part, port_part) = match authority.rsplit_once(':') {
-				Some((h, p)) => (h, Some(p)),
-				None => (authority, None),
-			};
-			if host_part.is_empty()
-				|| host_part.contains(':')
-				|| !host_part
-					.bytes()
-					.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-			{
-				return Err("invalid host in gateway base_url");
-			}
-			if let Some(port_str) = port_part {
-				let port: u16 = port_str
-					.parse()
-					.map_err(|_| "invalid port in gateway base_url")?;
-				if port == 0 {
-					return Err("invalid port in gateway base_url");
-				}
-			}
-			host_part.to_owned()
-		};
-		if self.headers.is_empty() || self.headers.len() > 8 {
-			return Err("gateway headers must contain 1..=8 entries");
-		}
-		for (name, value) in &self.headers {
-			if name.is_empty() || name.len() > 128 || !is_valid_header_name(name) {
-				return Err("invalid gateway header name");
-			}
-			if value.len() > 4096 || value.chars().any(char::is_control) {
-				return Err("invalid gateway header value");
-			}
-		}
-		Ok(host)
-	}
-}
-
-fn is_valid_header_name(name: &str) -> bool {
-	name.bytes().all(|b| {
-		b.is_ascii_alphanumeric()
-			|| matches!(
-				b,
-				b'!' | b'#'
-					| b'$' | b'%' | b'&'
-					| b'\'' | b'*' | b'+'
-					| b'-' | b'.' | b'^'
-					| b'_' | b'`' | b'|'
-					| b'~'
-			)
-	})
-}
-
 pub enum Request {
 	/// Report the methods advertised at initialization without opening a session.
 	InspectAuthentication,
@@ -350,6 +225,8 @@ pub enum TurnError {
 	ModelUnavailable,
 	#[error("the ACP agent did not confirm the requested model")]
 	ModelUnconfirmed,
+	#[error("the ACP agent did not enter the mode in which it asks for permission")]
+	PermissionModeUnavailable,
 	#[error("the person must sign in to the ACP agent")]
 	AuthenticationRequired,
 	#[error("the ACP agent reported an exhausted subscription allowance")]
@@ -386,6 +263,7 @@ const HOST_REASONS: &[&str] = &[
 	"history_unsupported",
 	"model_unavailable",
 	"model_unconfirmed",
+	"permission_mode_unavailable",
 	"authentication_unavailable",
 	"interactive_authentication_required",
 	"cancelled",
@@ -405,6 +283,7 @@ impl TurnError {
 			Self::HistoryUnsupported => "history_unsupported",
 			Self::ModelUnavailable => "model_unavailable",
 			Self::ModelUnconfirmed => "model_unconfirmed",
+			Self::PermissionModeUnavailable => "permission_mode_unavailable",
 			Self::AuthenticationRequired => "authentication_required",
 			Self::AllowanceExhausted { .. } => "allowance_exhausted",
 			Self::RateLimited { .. } => "rate_limited",
@@ -522,6 +401,32 @@ impl From<agent_client_protocol::Error> for TurnError {
 	}
 }
 
+/// An MCP server the agent does not get, and why.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SkippedServer {
+	pub server: String,
+	pub reason: &'static str,
+}
+
+/// What the host provides for one exchange beyond the request.
+#[derive(Default)]
+pub struct Provisions {
+	/// The agent's working directory.
+	pub cwd: PathBuf,
+	/// Model access through Aidash's gateway instead of a signed-in account.
+	pub gateway: Option<GatewayConfig>,
+	/// Answers permission requests. Without a broker every one is rejected.
+	pub permissions: Option<Arc<dyn PermissionBroker>>,
+	/// The mode in which this harness asks before it acts.
+	pub mode: Option<&'static str>,
+	/// MCP servers the agent connects to in a new and in a restored session.
+	pub mcp_servers: Vec<McpServer>,
+	/// Servers the host left out. The turn records each one.
+	pub skipped_servers: Vec<SkippedServer>,
+	/// Numbers the records. A clone lets the host add its own.
+	pub records: Recorder,
+}
+
 /// Exchanges one prompt or restores its history over a fresh connection.
 /// The caller determines whether the requested work was delivered.
 pub async fn exchange(
@@ -533,12 +438,15 @@ pub async fn exchange(
 	cancel: CancellationToken,
 	observe: impl Fn(TurnEvent) + Send + Sync + 'static,
 ) -> Result<Outcome, TurnError> {
-	exchange_with_gateway(
+	let provisions = Provisions {
+		cwd,
+		..Provisions::default()
+	};
+	exchange_with(
 		agent_stdin,
 		agent_stdout,
-		cwd,
 		request,
-		None,
+		provisions,
 		timeout,
 		cancel,
 		observe,
@@ -546,44 +454,12 @@ pub async fn exchange(
 	.await
 }
 
-/// Exchanges one prompt or restores its history, authenticating via an internal
-/// gateway when provided. Every permission request is rejected.
-#[allow(clippy::too_many_arguments)]
-pub async fn exchange_with_gateway(
+/// As [`exchange`], with the host's gateway, permission broker and MCP servers.
+pub async fn exchange_with(
 	agent_stdin: impl AsyncWrite + Send + Unpin + 'static,
 	agent_stdout: impl AsyncRead + Send + Unpin + 'static,
-	cwd: PathBuf,
 	request: Request,
-	gateway: Option<GatewayConfig>,
-	timeout: Duration,
-	cancel: CancellationToken,
-	observe: impl Fn(TurnEvent) + Send + Sync + 'static,
-) -> Result<Outcome, TurnError> {
-	exchange_with_permissions(
-		agent_stdin,
-		agent_stdout,
-		cwd,
-		request,
-		gateway,
-		None,
-		timeout,
-		cancel,
-		observe,
-	)
-	.await
-}
-
-/// As [`exchange_with_gateway`], answering the root session's permission
-/// requests through `permissions` when given. Without a broker, or when the
-/// broker does not allow, the request is rejected.
-#[allow(clippy::too_many_arguments)]
-pub async fn exchange_with_permissions(
-	agent_stdin: impl AsyncWrite + Send + Unpin + 'static,
-	agent_stdout: impl AsyncRead + Send + Unpin + 'static,
-	cwd: PathBuf,
-	request: Request,
-	gateway: Option<GatewayConfig>,
-	permissions: Option<Arc<dyn PermissionBroker>>,
+	provisions: Provisions,
 	timeout: Duration,
 	cancel: CancellationToken,
 	observe: impl Fn(TurnEvent) + Send + Sync + 'static,
@@ -601,15 +477,18 @@ pub async fn exchange_with_permissions(
 		io::Error::other,
 	);
 	let observations = Arc::new(Observations {
-		session: OnceLock::new(),
 		children: Mutex::default(),
 		replay: AtomicBool::new(false),
-		sequence: RecordSequence::default(),
+		records: provisions.records.clone(),
+		tool_calls: ToolCalls::default(),
+		at_rejection: AtomicBool::new(false),
 		observe,
 	});
 	let updates = Arc::clone(&observations);
 	let permissions_seen = Arc::clone(&observations);
-	let broker = permissions;
+	let broker = provisions.permissions.clone();
+	let advice = broker.as_ref().and_then(|broker| broker.advice());
+	let mut advice = iter::repeat_n(advice, MAX_ADVICE).flatten();
 	// A follow-up prompt may restore its session through `session/load`. The
 	// earlier exchanges already hold that history, so only a history-only
 	// recovery records what the agent replays; otherwise the replay would use up
@@ -620,9 +499,12 @@ pub async fn exchange_with_permissions(
 		.v1()
 		.on_receive_notification(
 			async move |notification: SessionNotification, _| {
-				let root = updates.session.get() == Some(&notification.session_id);
-				if !updates.owns_update(&notification, root) {
+				if !updates.owns(&notification.session_id) {
 					return Ok(());
+				}
+				if let SessionUpdate::SubagentUpdate(child) = &notification.update {
+					let mut children = updates.children.lock().expect("ACP session observations");
+					children.insert(child.session_id.clone());
 				}
 				let replayed = updates.replay.load(Ordering::Relaxed);
 				let source = if replayed {
@@ -633,8 +515,8 @@ pub async fn exchange_with_permissions(
 				if (records_replay || !replayed)
 					&& let Some(payload) = update_payload(&notification.update, replayed)
 				{
-					updates.sequence.emit(
-						&updates.observe,
+					updates.tool_calls.note(&notification.session_id, &payload);
+					updates.record(
 						&notification.session_id,
 						if replayed {
 							RecordSource::Replayed
@@ -645,7 +527,12 @@ pub async fn exchange_with_permissions(
 						payload,
 					);
 				}
-				if root && let Some(update) = observation(notification.update, source) {
+				if updates.is_root(&notification.session_id)
+					&& let Some(update) = observation(notification.update, source)
+				{
+					if matches!(update, Observation::Message(_)) {
+						updates.at_rejection.store(false, Ordering::Relaxed);
+					}
 					(updates.observe)(TurnEvent::Update { source, update });
 				}
 				Ok(())
@@ -654,13 +541,16 @@ pub async fn exchange_with_permissions(
 		)
 		.on_receive_request(
 			async move |request: RequestPermissionRequest, responder, _| {
-				if permissions_seen.session.get() != Some(&request.session_id) {
+				if !permissions_seen.owns(&request.session_id) {
 					return responder
 						.respond_with_error(agent_client_protocol::Error::invalid_params());
 				}
 				let decision = match (&broker, payload_without_meta(&request.tool_call)) {
 					(Some(broker), Some(tool_call)) => {
-						broker.decide(PermissionQuery::of(&tool_call)).await
+						let calls = &permissions_seen.tool_calls;
+						broker
+							.decide(calls.query(&request.session_id, &tool_call))
+							.await
 					}
 					_ => PermissionDecision::RejectOnce,
 				};
@@ -674,6 +564,9 @@ pub async fn exchange_with_permissions(
 							.find(|option| option.kind == PermissionOptionKind::AllowOnce)
 					})
 					.flatten();
+				if allowed.is_none() {
+					permissions_seen.at_rejection.store(true, Ordering::Relaxed);
+				}
 				let outcome = allowed
 					.or_else(|| {
 						request
@@ -693,8 +586,7 @@ pub async fn exchange_with_permissions(
 					"response": &response,
 				});
 				responder.respond(response)?;
-				permissions_seen.sequence.emit(
-					&permissions_seen.observe,
+				permissions_seen.record(
 					&request.session_id,
 					RecordSource::Live,
 					"session/request_permission",
@@ -742,21 +634,13 @@ pub async fn exchange_with_permissions(
 		|request| { json!({"terminalId": request.terminal_id}) }
 	);
 	let turn = builder.connect_with(Lines::new(outgoing, incoming), async move |connection| {
-		let setup = setup(
-			&connection,
-			cwd,
-			request,
-			gateway,
-			&observations.session,
-			&observations.replay,
-			&observations.observe,
-		);
+		let setup = setup(&connection, request, provisions, &observations);
 		let prepared = tokio::select! {
 			biased;
 			_ = cancel.cancelled() => return Ok(Err(TurnError::CancelledBeforePrompt)),
 			result = setup => result,
 		};
-		let (id, text) = match prepared {
+		let (id, mut text) = match prepared {
 			Ok(Prepared::Prompt(id, text)) => (id, text),
 			Ok(Prepared::Complete(outcome)) => return Ok(Ok(outcome)),
 			Err(error) => return Ok(Err(error)),
@@ -764,94 +648,18 @@ pub async fn exchange_with_permissions(
 		if cancel.is_cancelled() {
 			return Ok(Err(TurnError::CancelledBeforePrompt));
 		}
-		let prompt = vec![ContentBlock::Text(TextContent::new(text))];
-		let payload = json!({"phase": "queued", "prompt": &prompt});
-		let response = connection
-			.send_request(PromptRequest::new(id.clone(), prompt))
-			.block_task();
-		observations.sequence.emit(
-			&observations.observe,
-			&id,
-			RecordSource::Client,
-			"session/prompt",
-			payload,
-		);
-		tokio::pin!(response);
-		(observations.observe)(TurnEvent::PromptQueued);
-		let response = tokio::select! {
-			biased;
-			response = &mut response => response,
-			_ = cancel.cancelled() => {
-				connection.send_notification(CancelNotification::new(id.clone()))?;
-				(observations.observe)(TurnEvent::CancellationRequested);
-				response.await
-			},
-		};
-		let response = match response {
-			Ok(response) => response,
-			Err(error) => {
-				let error = TurnError::from(error);
-				match &error {
-					TurnError::AllowanceExhausted { resets_at_unix } => {
-						observations.sequence.emit(
-							&observations.observe,
-							&id,
-							RecordSource::Live,
-							"session/prompt",
-							json!({"phase": "response", "error": "allowance_exhausted", "resetsAtUnix": resets_at_unix}),
-						);
-					}
-					TurnError::RateLimited { retry_after_secs } => {
-						observations.sequence.emit(
-							&observations.observe,
-							&id,
-							RecordSource::Live,
-							"session/prompt",
-							json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": retry_after_secs}),
-						);
-					}
-					TurnError::ApiKeyRejected => {
-						observations.sequence.emit(
-							&observations.observe,
-							&id,
-							RecordSource::Live,
-							"session/prompt",
-							json!({"phase": "response", "error": "api_key_rejected"}),
-						);
-					}
-					TurnError::AdapterReason {
-						reason,
-						resets_at_unix,
-						retry_after_secs,
-					} => {
-						let mut payload = json!({"phase": "response", "error": reason});
-						if let Some(resets) = resets_at_unix {
-							payload["resetsAtUnix"] = json!(resets);
-						}
-						if let Some(retry) = retry_after_secs {
-							payload["retryAfterSecs"] = json!(retry);
-						}
-						observations.sequence.emit(
-							&observations.observe,
-							&id,
-							RecordSource::Live,
-							"session/prompt",
-							payload,
-						);
-					}
-					_ => {}
-				}
-				return Ok(Err(error));
+		loop {
+			let ended = prompt(&connection, &id, text, &cancel, &observations).await;
+			// Codex and Antigravity end the turn when a tool call is rejected, and
+			// wait to hear what to do instead.
+			let at_rejection = matches!(ended, Ok(StopReason::Cancelled | StopReason::EndTurn))
+				&& !cancel.is_cancelled()
+				&& observations.at_rejection.swap(false, Ordering::Relaxed);
+			match advice.next().filter(|_| at_rejection) {
+				Some(advice) => text = advice,
+				None => return Ok(ended.map(Outcome::Prompt)),
 			}
-		};
-		observations.sequence.emit(
-			&observations.observe,
-			&id,
-			RecordSource::Live,
-			"session/prompt",
-			json!({"phase": "response", "stopReason": response.stop_reason}),
-		);
-		Ok(Ok(Outcome::Prompt(response.stop_reason)))
+		}
 	});
 
 	tokio::time::timeout(timeout, turn)
@@ -860,20 +668,93 @@ pub async fn exchange_with_permissions(
 		.map_err(TurnError::from)?
 }
 
+/// Send one prompt and wait for the agent to end its turn.
+async fn prompt<F: Fn(TurnEvent) + Sync>(
+	connection: &ConnectionTo<Agent>,
+	id: &SessionId,
+	text: String,
+	cancel: &CancellationToken,
+	observations: &Observations<F>,
+) -> Result<StopReason, TurnError> {
+	let prompt = vec![ContentBlock::Text(TextContent::new(text))];
+	let payload = json!({"phase": "queued", "prompt": &prompt});
+	let response = connection
+		.send_request(PromptRequest::new(id.clone(), prompt))
+		.block_task();
+	observations.record(id, RecordSource::Client, "session/prompt", payload);
+	tokio::pin!(response);
+	(observations.observe)(TurnEvent::PromptQueued);
+	let response = tokio::select! {
+		biased;
+		response = &mut response => response,
+		_ = cancel.cancelled() => {
+			connection.send_notification(CancelNotification::new(id.clone()))?;
+			(observations.observe)(TurnEvent::CancellationRequested);
+			tokio::time::timeout(CANCEL_GRACE, response)
+				.await
+				.map_err(|_| TurnError::TimedOut)?
+		},
+	};
+	let answered = |payload| {
+		observations.record(id, RecordSource::Live, "session/prompt", payload);
+	};
+	let response = match response {
+		Ok(response) => response,
+		Err(error) => {
+			let error = TurnError::from(error);
+			match &error {
+				TurnError::AllowanceExhausted { resets_at_unix } => answered(
+					json!({"phase": "response", "error": "allowance_exhausted", "resetsAtUnix": resets_at_unix}),
+				),
+				TurnError::RateLimited { retry_after_secs } => answered(
+					json!({"phase": "response", "error": "rate_limited", "retryAfterSecs": retry_after_secs}),
+				),
+				TurnError::ApiKeyRejected => {
+					answered(json!({"phase": "response", "error": "api_key_rejected"}));
+				}
+				TurnError::AdapterReason {
+					reason,
+					resets_at_unix,
+					retry_after_secs,
+				} => {
+					let mut payload = json!({"phase": "response", "error": reason});
+					if let Some(resets) = resets_at_unix {
+						payload["resetsAtUnix"] = json!(resets);
+					}
+					if let Some(retry) = retry_after_secs {
+						payload["retryAfterSecs"] = json!(retry);
+					}
+					answered(payload);
+				}
+				_ => {}
+			}
+			return Err(error);
+		}
+	};
+	answered(json!({"phase": "response", "stopReason": response.stop_reason}));
+	Ok(response.stop_reason)
+}
+
 enum Prepared {
 	Prompt(SessionId, String),
 	Complete(Outcome),
 }
 
-async fn setup(
+async fn setup<F: Fn(TurnEvent) + Sync>(
 	connection: &ConnectionTo<Agent>,
-	cwd: PathBuf,
 	request: Request,
-	gateway: Option<GatewayConfig>,
-	session: &OnceLock<SessionId>,
-	replay: &AtomicBool,
-	observe: &(impl Fn(TurnEvent) + Sync),
+	provisions: Provisions,
+	observations: &Observations<F>,
 ) -> Result<Prepared, TurnError> {
+	let Provisions {
+		cwd,
+		gateway,
+		mode,
+		mcp_servers,
+		mut skipped_servers,
+		..
+	} = provisions;
+	let observe = &observations.observe;
 	let client_info = Implementation::new("aidash", env!("CARGO_PKG_VERSION")).title("Aidash");
 	let mut auth_capabilities = AuthCapabilities::new().terminal(matches!(
 		request,
@@ -959,67 +840,106 @@ async fn setup(
 		Request::RecoverHistory { session } => (Some(session), None),
 	};
 	if let Some(gateway) = gateway {
-		let mut gateway_meta = serde_json::Map::new();
-		gateway_meta.insert(
-			"baseUrl".into(),
-			serde_json::Value::String(gateway.base_url),
-		);
-		let headers = gateway
-			.headers
-			.into_iter()
-			.map(|(k, v)| (k, serde_json::Value::String(v)))
-			.collect();
-		gateway_meta.insert("headers".into(), serde_json::Value::Object(headers));
-		let mut meta = serde_json::Map::new();
-		meta.insert("gateway".into(), serde_json::Value::Object(gateway_meta));
 		connection
-			.send_request(AuthenticateRequest::new("gateway").meta(meta))
+			.send_request(AuthenticateRequest::new("gateway").meta(gateway.into_meta()))
 			.block_task()
 			.await?;
 	}
-	let (id, options) = if let Some(id) = existing {
-		session.get_or_init(|| id.clone());
-		let options = restore(
-			connection,
-			&initialized.agent_capabilities,
-			id.clone(),
+	let offered = &initialized.agent_capabilities;
+	// Antigravity connects to HTTP servers without announcing that it can, so
+	// only SSE depends on the announcement.
+	let (mcp_servers, unsupported): (Vec<_>, Vec<_>) = mcp_servers
+		.into_iter()
+		.partition(|server| !matches!(server, McpServer::Sse(_)) || offered.mcp_capabilities.sse);
+	for server in unsupported {
+		if let McpServer::Sse(server) = server {
+			skipped_servers.push(SkippedServer {
+				server: server.name,
+				reason: "sse_unsupported",
+			});
+		}
+	}
+	let (id, mut options) = if let Some(id) = existing {
+		observations.records.open(&id);
+		let restoring = Restoration {
+			id: id.clone(),
 			cwd,
-			prompt.is_none(),
-			replay,
-		)
-		.await?;
+			mcp_servers,
+			history_only: prompt.is_none(),
+		};
+		let options = restore(connection, offered, restoring, &observations.replay).await?;
 		observe(TurnEvent::SessionRestored(id.clone()));
 		(id, options)
 	} else {
 		let opened = connection
-			.send_request(NewSessionRequest::new(cwd))
+			.send_request(NewSessionRequest::new(cwd).mcp_servers(mcp_servers))
 			.block_task()
 			.await?;
 		let id = opened.session_id;
-		session.get_or_init(|| id.clone());
+		observations.records.open(&id);
 		observe(TurnEvent::SessionStarted(id.clone()));
 		(id, opened.config_options.unwrap_or_default())
 	};
+	for skipped in skipped_servers {
+		observations.record(
+			&id,
+			RecordSource::Client,
+			"mcp_server_skipped",
+			json!(skipped),
+		);
+	}
 	let Some((text, model)) = prompt else {
 		return Ok(Prepared::Complete(Outcome::HistoryReplayed));
 	};
-	if let Some(model) = choose_model(connection, &id, &options, model).await? {
+	if let Some(model) = &model {
+		match MODEL.choose(connection, &id, &mut options, model).await? {
+			Choice::Confirmed => {}
+			Choice::Unconfirmed => return Err(TurnError::ModelUnconfirmed),
+			Choice::Unavailable => return Err(TurnError::ModelUnavailable),
+		}
+	}
+	if let Some(mode) = mode
+		&& MODE
+			.choose(connection, &id, &mut options, &mode.into())
+			.await? != Choice::Confirmed
+	{
+		return Err(TurnError::PermissionModeUnavailable);
+	}
+	if let Some((_, model)) = MODEL.find(&options) {
+		let model = model.current_value.clone();
+		observations.record(
+			&id,
+			RecordSource::Live,
+			"model_reported",
+			json!({"model": &model}),
+		);
 		observe(TurnEvent::ModelReported(model));
 	}
 	Ok(Prepared::Prompt(id, text))
 }
 
+struct Restoration {
+	id: SessionId,
+	cwd: PathBuf,
+	mcp_servers: Vec<McpServer>,
+	history_only: bool,
+}
+
 async fn restore(
 	connection: &ConnectionTo<Agent>,
 	capabilities: &AgentCapabilities,
-	id: SessionId,
-	cwd: PathBuf,
-	history_only: bool,
+	session: Restoration,
 	replay: &AtomicBool,
 ) -> Result<Vec<SessionConfigOption>, TurnError> {
+	let Restoration {
+		id,
+		cwd,
+		mcp_servers,
+		history_only,
+	} = session;
 	if !history_only && capabilities.session_capabilities.resume.is_some() {
 		let response = connection
-			.send_request(ResumeSessionRequest::new(id, cwd))
+			.send_request(ResumeSessionRequest::new(id, cwd).mcp_servers(mcp_servers))
 			.block_task()
 			.await?;
 		return Ok(response.config_options.unwrap_or_default());
@@ -1033,67 +953,96 @@ async fn restore(
 	}
 	replay.store(true, Ordering::Relaxed);
 	let response = connection
-		.send_request(LoadSessionRequest::new(id, cwd))
+		.send_request(LoadSessionRequest::new(id, cwd).mcp_servers(mcp_servers))
 		.block_task()
 		.await?;
 	replay.store(false, Ordering::Relaxed);
 	Ok(response.config_options.unwrap_or_default())
 }
 
-fn model_selector(
-	options: &[SessionConfigOption],
-) -> Option<(&SessionConfigId, &SessionConfigSelect)> {
-	options.iter().find_map(|option| {
-		let is_model = option.category == Some(SessionConfigOptionCategory::Model)
-			|| option.category.is_none() && option.id.0.as_ref() == "model";
-		match &option.kind {
-			SessionConfigKind::Select(select) if is_model => Some((&option.id, select)),
-			_ => None,
-		}
-	})
+/// One of the session's select options, known by its category or, where the
+/// agent sends none, by its id.
+struct Selector {
+	category: SessionConfigOptionCategory,
+	id: &'static str,
 }
 
-async fn choose_model(
-	connection: &ConnectionTo<Agent>,
-	id: &SessionId,
-	options: &[SessionConfigOption],
-	wanted: Option<SessionConfigValueId>,
-) -> Result<Option<SessionConfigValueId>, TurnError> {
-	let selector = model_selector(options);
-	let Some(wanted) = wanted else {
-		return Ok(selector.map(|(_, select)| select.current_value.clone()));
-	};
-	let (config_id, select) = selector.ok_or(TurnError::ModelUnavailable)?;
-	if select.current_value == wanted {
-		return Ok(Some(wanted));
+const MODEL: Selector = Selector {
+	category: SessionConfigOptionCategory::Model,
+	id: "model",
+};
+const MODE: Selector = Selector {
+	category: SessionConfigOptionCategory::Mode,
+	id: "mode",
+};
+
+#[derive(PartialEq, Eq)]
+enum Choice {
+	Confirmed,
+	Unconfirmed,
+	Unavailable,
+}
+
+impl Selector {
+	fn find<'a>(
+		&self,
+		options: &'a [SessionConfigOption],
+	) -> Option<(&'a SessionConfigId, &'a SessionConfigSelect)> {
+		options.iter().find_map(|option| {
+			let matches = match &option.category {
+				Some(category) => *category == self.category,
+				None => option.id.0.as_ref() == self.id,
+			};
+			match &option.kind {
+				SessionConfigKind::Select(select) if matches => Some((&option.id, select)),
+				_ => None,
+			}
+		})
 	}
-	let available = match &select.options {
-		SessionConfigSelectOptions::Ungrouped(options) => {
-			options.iter().any(|option| option.value == wanted)
+
+	/// Select `wanted`. `options` becomes what the agent then reports.
+	async fn choose(
+		&self,
+		connection: &ConnectionTo<Agent>,
+		session: &SessionId,
+		options: &mut Vec<SessionConfigOption>,
+		wanted: &SessionConfigValueId,
+	) -> Result<Choice, TurnError> {
+		let Some((id, select)) = self.find(options) else {
+			return Ok(Choice::Unavailable);
+		};
+		if select.current_value == *wanted {
+			return Ok(Choice::Confirmed);
 		}
-		SessionConfigSelectOptions::Grouped(groups) => groups
-			.iter()
-			.flat_map(|group| &group.options)
-			.any(|option| option.value == wanted),
-		_ => false,
-	};
-	if !available {
-		return Err(TurnError::ModelUnavailable);
+		let available = match &select.options {
+			SessionConfigSelectOptions::Ungrouped(options) => {
+				options.iter().any(|option| option.value == *wanted)
+			}
+			SessionConfigSelectOptions::Grouped(groups) => groups
+				.iter()
+				.flat_map(|group| &group.options)
+				.any(|option| option.value == *wanted),
+			_ => false,
+		};
+		if !available {
+			return Ok(Choice::Unavailable);
+		}
+		let request =
+			SetSessionConfigOptionRequest::new(session.clone(), id.clone(), wanted.clone());
+		*options = connection
+			.send_request(request)
+			.block_task()
+			.await?
+			.config_options;
+		let confirmed = self
+			.find(options)
+			.is_some_and(|(_, select)| select.current_value == *wanted);
+		Ok(if confirmed {
+			Choice::Confirmed
+		} else {
+			Choice::Unconfirmed
+		})
 	}
-	let response = connection
-		.send_request(SetSessionConfigOptionRequest::new(
-			id.clone(),
-			config_id.clone(),
-			wanted.clone(),
-		))
-		.block_task()
-		.await?;
-	if !model_selector(&response.config_options)
-		.is_some_and(|(_, select)| select.current_value == wanted)
-	{
-		return Err(TurnError::ModelUnconfirmed);
-	}
-	Ok(Some(wanted))
 }
 
 fn observation(update: SessionUpdate, source: UpdateSource) -> Option<Observation> {

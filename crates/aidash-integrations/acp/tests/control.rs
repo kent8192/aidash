@@ -1,429 +1,861 @@
+//! `aidash-acp control` and `aidash-acp mcp-bridge` between a stand-in for
+//! Aidash's internal control API and a scripted ACP agent.
 #![cfg(all(feature = "process", unix))]
 
+use std::{
+	collections::{BTreeSet, HashMap},
+	convert::Infallible,
+	fs,
+	io::{ErrorKind, Read, Write},
+	os::unix::{fs::PermissionsExt, net::UnixListener},
+	path::Path,
+	process::{Output, Stdio},
+	sync::{Arc, Mutex, mpsc},
+	thread,
+	time::Duration,
+};
+
+use aidash_acp::shared_context::SOCKET_VARIABLE;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use http_body_util::{BodyExt, Full};
+use hyper::{
+	Request, Response, body::Incoming, header::AUTHORIZATION, server::conn::http1,
+	service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use rustix::{
+	fs::{OFlags, fcntl_setfl},
+	process::{Pid, Signal, kill_process},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-	collections::HashMap,
-	fs,
-	io::Read,
-	os::unix::fs::PermissionsExt,
-	process::Command,
-	sync::{Arc, Mutex},
-};
-use tokio::{
-	io::{AsyncReadExt, AsyncWriteExt},
-	net::TcpListener,
-};
-use uuid::Uuid;
+use tempfile::TempDir;
+use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command, time::sleep};
+use tokio_util::bytes::Bytes;
 
-fn make_tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {
-	let encoder = GzEncoder::new(Vec::new(), Compression::fast());
-	let mut builder = tar::Builder::new(encoder);
-	for (path, data) in files {
+const TOKEN: &str = "acp.v1.for-one-operation";
+const JOB: &str = "/internal/acp/v1/jobs/op-1/";
+const ARCHIVES: [&str; 3] = ["profile", "session", "work"];
+const FILE: &str = "0190a5c0-0000-7000-8000-0000000000f1";
+const ARTIFACT: &str = "0190a5c0-0000-7000-8000-0000000000e1";
+
+type Answer = (u16, Value);
+type Respond = dyn Fn(&Aidash, &str, &Value) -> Answer + Send + Sync;
+
+/// Aidash's side of one job.
+struct Aidash {
+	manifest: Mutex<Value>,
+	/// What `GET` finds and `PUT` leaves.
+	archives: Mutex<HashMap<String, Vec<u8>>>,
+	/// Answers everything but the manifest and what is in `archives`.
+	respond: Box<Respond>,
+	/// Every request, by method and path.
+	requests: Mutex<Vec<String>>,
+	/// The JSON that came to a path.
+	received: Mutex<Vec<(String, Value)>>,
+}
+
+impl Aidash {
+	fn new(
+		request: Value,
+		respond: impl Fn(&Self, &str, &Value) -> Answer + Send + Sync + 'static,
+	) -> Arc<Self> {
+		let manifest = json!({
+			"harness": "antigravity",
+			"timeout_seconds": 60,
+			"request": request,
+			"gateway": null,
+			"role_kind": "participant",
+			"skills": [],
+			"plugins": [],
+			"context_index": {
+				"goal": {"objective": "Summarize the report"},
+				"files": [],
+				"artifacts": [],
+			},
+			"session_archive_url": "session",
+			"work_archive_url": "work",
+			"profile_archive_url": "profile",
+			"profile_writable": true,
+		});
+		let archives = [("profile".to_owned(), archive(&[("creds.json", "v1")]))];
+		Arc::new(Self {
+			manifest: Mutex::new(manifest),
+			archives: Mutex::new(archives.into()),
+			respond: Box::new(respond),
+			requests: Mutex::default(),
+			received: Mutex::default(),
+		})
+	}
+
+	fn set(&self, field: &str, value: Value) {
+		self.manifest.lock().unwrap()[field] = value;
+	}
+
+	/// Serve the control API and return the job's URL.
+	async fn serve(self: &Arc<Self>) -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let aidash = Arc::clone(self);
+		tokio::spawn(async move {
+			loop {
+				let (stream, _) = listener.accept().await.unwrap();
+				let aidash = Arc::clone(&aidash);
+				let service = service_fn(move |request| {
+					let aidash = Arc::clone(&aidash);
+					async move { Ok::<_, Infallible>(aidash.answer(request).await) }
+				});
+				let connection = http1::Builder::new();
+				tokio::spawn(connection.serve_connection(TokioIo::new(stream), service));
+			}
+		});
+		format!("http://{address}{}", JOB.trim_end_matches('/'))
+	}
+
+	async fn answer(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+		let (head, body) = request.into_parts();
+		let body = body.collect().await.unwrap().to_bytes();
+		let path = head.uri.path().strip_prefix(JOB).unwrap_or("elsewhere");
+		let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
+		self.requests
+			.lock()
+			.unwrap()
+			.push(format!("{} {path}", head.method));
+		if !json.is_null() {
+			let mut received = self.received.lock().unwrap();
+			received.push((path.to_owned(), json.clone()));
+		}
+		let is_archive = ARCHIVES.contains(&path);
+		let stored = self.archives.lock().unwrap().get(path).cloned();
+		let (status, body) = if head.headers[AUTHORIZATION] != format!("Bearer {TOKEN}") {
+			(401, Vec::new())
+		} else if head.method == "GET" && path == "manifest" {
+			(200, self.manifest.lock().unwrap().to_string().into())
+		} else if head.method == "GET" && is_archive {
+			stored.map_or((204, Vec::new()), |archive| (200, archive))
+		} else {
+			let (status, answer) = (self.respond)(self, path, &json);
+			if is_archive && status == 200 {
+				let mut archives = self.archives.lock().unwrap();
+				archives.insert(path.to_owned(), body.to_vec());
+			}
+			(status, answer.to_string().into())
+		};
+		Response::builder()
+			.status(status)
+			.body(Full::from(body))
+			.unwrap()
+	}
+
+	fn received(&self, path: &str) -> Vec<Value> {
+		let received = self.received.lock().unwrap();
+		let received = received.iter().filter(|(to, _)| to == path);
+		received.map(|(_, json)| json.clone()).collect()
+	}
+
+	/// The turn's records, whatever the batches they came in.
+	fn records(&self, method: &str) -> Vec<Value> {
+		let batches = self.received("events").into_iter();
+		batches
+			.flat_map(|batch| batch["records"].as_array().unwrap().clone())
+			.filter(|record| method.is_empty() || record["method"] == method)
+			.collect()
+	}
+
+	/// The only report of the job.
+	fn completion(&self) -> Value {
+		let mut completions = self.received("complete");
+		assert_eq!(completions.len(), 1, "{completions:?}");
+		completions.remove(0)
+	}
+
+	/// The files in a saved archive.
+	fn saved(&self, name: &str) -> HashMap<String, String> {
+		let archives = self.archives.lock().unwrap();
+		let mut archive = tar::Archive::new(GzDecoder::new(&*archives[name]));
+		let mut files = HashMap::new();
+		for entry in archive.entries().unwrap() {
+			let mut entry = entry.unwrap();
+			if entry.header().entry_type().is_file() {
+				let path = entry.path().unwrap().to_string_lossy().into_owned();
+				let mut content = String::new();
+				entry.read_to_string(&mut content).unwrap();
+				files.insert(path, content);
+			}
+		}
+		files
+	}
+}
+
+fn archive(files: &[(&str, &str)]) -> Vec<u8> {
+	let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+	for (path, content) in files {
 		let mut header = tar::Header::new_gnu();
-		header.set_entry_type(tar::EntryType::Regular);
-		header.set_size(data.len() as u64);
+		header.set_size(content.len() as u64);
 		header.set_mode(0o600);
-		header.set_mtime(0);
-		header.set_cksum();
-		builder.append_data(&mut header, path, *data).unwrap();
+		builder
+			.append_data(&mut header, path, content.as_bytes())
+			.unwrap();
 	}
 	builder.into_inner().unwrap().finish().unwrap()
 }
 
-fn read_tar_gz(bytes: &[u8]) -> HashMap<String, Vec<u8>> {
-	let decoder = GzDecoder::new(bytes);
-	let mut archive = tar::Archive::new(decoder);
-	let mut out = HashMap::new();
-	for entry in archive.entries().unwrap() {
-		let mut entry = entry.unwrap();
-		if entry.header().entry_type().is_file() {
-			let path = entry.path().unwrap().to_string_lossy().into_owned();
-			let mut buf = Vec::new();
-			entry.read_to_end(&mut buf).unwrap();
-			out.insert(path, buf);
-		}
-	}
-	out
-}
-
-#[derive(Default)]
-struct MockControlState {
-	profile_uploaded: Option<Vec<u8>>,
-	session_uploaded: Option<Vec<u8>>,
-	outputs_uploaded: HashMap<String, Vec<u8>>,
-	history_batches: Vec<Value>,
-	permissions_asked: Vec<(String, Value)>,
-	completed: Option<Value>,
-}
-
-async fn read_http_request(
-	stream: &mut tokio::net::TcpStream,
-) -> (String, String, HashMap<String, String>, Vec<u8>) {
-	let mut raw = Vec::new();
-	let header_end = loop {
-		let mut buf = [0u8; 4096];
-		let n = stream.read(&mut buf).await.unwrap();
-		assert!(n > 0, "unexpected EOF reading request");
-		raw.extend_from_slice(&buf[..n]);
-		if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-			break pos;
-		}
-	};
-	let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-	let mut lines = head.lines();
-	let first = lines.next().unwrap();
-	let mut parts = first.split_whitespace();
-	let method = parts.next().unwrap().to_owned();
-	let path = parts.next().unwrap().to_owned();
-	let mut headers = HashMap::new();
-	for line in lines {
-		if let Some((k, v)) = line.split_once(':') {
-			headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
-		}
-	}
-	let content_length = headers
-		.get("content-length")
-		.and_then(|v| v.parse::<usize>().ok())
-		.unwrap_or(0);
-	let body_start = header_end + 4;
-	while raw.len() < body_start + content_length {
-		let mut buf = [0u8; 4096];
-		let n = stream.read(&mut buf).await.unwrap();
-		assert!(n > 0, "unexpected EOF reading body");
-		raw.extend_from_slice(&buf[..n]);
-	}
-	let body = raw[body_start..body_start + content_length].to_vec();
-	(method, path, headers, body)
-}
-
-async fn write_http_response(
-	stream: &mut tokio::net::TcpStream,
-	status: &str,
-	content_type: &str,
-	body: &[u8],
-) {
-	let head = format!(
-		"HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-		body.len()
-	);
-	stream.write_all(head.as_bytes()).await.unwrap();
-	stream.write_all(body).await.unwrap();
-}
-
-/// End-to-end verification of `aidash-acp control` (ADR 0279):
-/// - authenticates with a single-Operation bearer token read from a token file
-/// - unpacks `/profile`, `/session`, and admitted `/work` inputs onto emptyDirs
-/// - streams captured ACP history events to `/history`
-/// - resolves interactive `session/request_permission` via `/permissions/{id}`
-/// - uploads changed `/work` outputs, updated `/session`, and updated `/profile`
-/// - commits the final reply and output manifest to `/complete`
-///
-/// `/session` and `/profile` uploads are answered with `write_back`.
-async fn run_direct_turn(write_back: &'static str) -> MockControlState {
-	let root = tempfile::tempdir().unwrap();
-	let adapters = root.path().join("adapters");
-	let profile = root.path().join("profile");
-	let session = root.path().join("session");
-	let work = root.path().join("work");
-	fs::create_dir(&adapters).unwrap();
-
-	let adapter_path = adapters.join("agy");
-	fs::write(
-		&adapter_path,
-		r#"#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
-assert sys.argv[1:] == ["acp"]
-# Unpacked /profile, /session, and admitted /work input must be visible.
-assert Path(os.environ["HOME"], "creds.json").read_text() == '{"token":"v1"}'
-assert Path(os.environ["XDG_STATE_HOME"], "prior.txt").read_text() == "turn-1"
-assert Path("input.txt").read_text() == "hello input"
-# Control token must never leak to the untrusted adapter child process.
-assert "AIDASH_ACP_CONTROL_TOKEN" not in os.environ
-assert "AIDASH_ACP_CONTROL_TOKEN_FILE" not in os.environ
-
-def receive(method):
-    request = json.loads(input())
-    assert request["method"] == method, request
-    return request
-
-def send(message):
-    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
-
-def reply(request, result):
-    send({"id": request["id"], "result": result})
-
-reply(receive("initialize"), {
-    "protocolVersion": 1,
-    "agentInfo": {"name": "fixture", "version": "2.0.0"},
-})
-sess = receive("session/new")
-reply(sess, {"sessionId": "sess-direct"})
-prompt = receive("session/prompt")
-
-# Ask for a permission and verify the HTTP control endpoint approves it.
-send({
-    "id": "perm-call-1",
-    "method": "session/request_permission",
-    "params": {
-        "sessionId": "sess-direct",
-        "toolCall": {
-            "toolCallId": "tc-1",
-            "title": "Write report",
-            "kind": "edit",
-            "locations": [{"path": "report.txt"}],
-        },
-        "options": [
-            {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-            {"optionId": "reject", "name": "Reject once", "kind": "reject_once"},
-        ],
-    },
-})
-decision = json.loads(input())
-assert decision["id"] == "perm-call-1"
-assert decision["result"]["outcome"]["optionId"] == "allow"
-
-# Update /work output, /session state, and /profile credential bundle.
-Path("report.txt").write_text("final report")
-Path(os.environ["XDG_STATE_HOME"], "turn2.txt").write_text("turn-2")
-Path(os.environ["HOME"], "creds.json").write_text('{"token":"v2"}')
-
-send({
-    "method": "session/update",
-    "params": {
-        "sessionId": "sess-direct",
-        "update": {
-            "sessionUpdate": "agent_message_chunk",
-            "content": {"type": "text", "text": "Report written."},
-        },
-    },
-})
-reply(prompt, {"stopReason": "end_turn"})
-sys.stdin.read()
-"#,
+fn done(data: Value) -> Answer {
+	let result = json!({"status": "done", "data": data});
+	(
+		200,
+		json!({"result": result, "notices": [], "interrupt": null}),
 	)
-	.unwrap();
-	fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o700)).unwrap();
+}
 
-	let input_bytes = b"hello input".to_vec();
-	let input_id = Uuid::new_v4();
-	let input_digest = format!("{:x}", Sha256::digest(&input_bytes));
-	let initial_profile = make_tar_gz(&[("creds.json", br#"{"token":"v1"}"#)]);
-	let initial_session = make_tar_gz(&[("state/prior.txt", b"turn-1")]);
-	let token = "aidash-acp-op-v1.test-single-op-token";
-	let token_file = root.path().join("token");
-	fs::write(&token_file, token).unwrap();
+fn nothing_more(_: &Aidash, _: &str, _: &Value) -> Answer {
+	(200, json!({}))
+}
 
-	let state = Arc::new(Mutex::new(MockControlState::default()));
-	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let addr = listener.local_addr().unwrap();
-	let server_state = Arc::clone(&state);
-	let expected_auth = format!("Bearer {token}");
-	let input_path = format!("/internal/acp/v1/jobs/op1/inputs/{input_id}");
-	let server = tokio::spawn(async move {
-		loop {
-			let Ok((mut stream, _)) = listener.accept().await else {
-				break;
-			};
-			let state = Arc::clone(&server_state);
-			let expected_auth = expected_auth.clone();
-			let initial_profile = initial_profile.clone();
-			let initial_session = initial_session.clone();
-			let input_bytes = input_bytes.clone();
-			let input_digest = input_digest.clone();
-			let input_path = input_path.clone();
-			tokio::spawn(async move {
-				let (method, path, headers, body) = read_http_request(&mut stream).await;
-				if headers.get("authorization").map(String::as_str) != Some(expected_auth.as_str())
-				{
-					write_http_response(&mut stream, "401 Unauthorized", "application/json", b"{}")
-						.await;
-					return;
-				}
-				match (method.as_str(), path.as_str()) {
-					("GET", "/internal/acp/v1/jobs/op1/manifest") => {
-						let payload = json!({
-							"job": {
-								"harness": "antigravity",
-								"timeout_seconds": 60,
-								"permission_wait_seconds": 30,
-								"request": {"operation": "prompt", "text": "Write report", "model": null}
-							},
-							"files": [{
-								"id": input_id,
-								"path": "input.txt",
-								"size": input_bytes.len(),
-								"digest": input_digest,
-							}],
-							"has_profile": true,
-							"has_session": true,
-							"profile_writable": true,
-							"session_writable": true,
-						})
-						.to_string();
-						write_http_response(
-							&mut stream,
-							"200 OK",
-							"application/json",
-							payload.as_bytes(),
-						)
-						.await;
-					}
-					("GET", "/internal/acp/v1/jobs/op1/profile") => {
-						write_http_response(
-							&mut stream,
-							"200 OK",
-							"application/gzip",
-							&initial_profile,
-						)
-						.await;
-					}
-					("PUT", "/internal/acp/v1/jobs/op1/profile") => {
-						state.lock().unwrap().profile_uploaded = Some(body);
-						write_http_response(&mut stream, write_back, "application/json", b"{}")
-							.await;
-					}
-					("GET", "/internal/acp/v1/jobs/op1/session") => {
-						write_http_response(
-							&mut stream,
-							"200 OK",
-							"application/gzip",
-							&initial_session,
-						)
-						.await;
-					}
-					("PUT", "/internal/acp/v1/jobs/op1/session") => {
-						state.lock().unwrap().session_uploaded = Some(body);
-						write_http_response(&mut stream, write_back, "application/json", b"{}")
-							.await;
-					}
-					("GET", p) if p == input_path => {
-						write_http_response(
-							&mut stream,
-							"200 OK",
-							"application/octet-stream",
-							&input_bytes,
-						)
-						.await;
-					}
-					("PUT", p) if p.starts_with("/internal/acp/v1/jobs/op1/outputs/") => {
-						let file_id = p.rsplit('/').next().unwrap().to_owned();
-						state.lock().unwrap().outputs_uploaded.insert(file_id, body);
-						write_http_response(&mut stream, "200 OK", "application/json", b"{}").await;
-					}
-					("POST", "/internal/acp/v1/jobs/op1/history") => {
-						let parsed: Value = serde_json::from_slice(&body).unwrap();
-						state.lock().unwrap().history_batches.push(parsed);
-						write_http_response(&mut stream, "200 OK", "application/json", b"{}").await;
-					}
-					("POST", p) if p.starts_with("/internal/acp/v1/jobs/op1/permissions/") => {
-						let perm_id = p.rsplit('/').next().unwrap().to_owned();
-						let parsed: Value = serde_json::from_slice(&body).unwrap();
-						state
-							.lock()
-							.unwrap()
-							.permissions_asked
-							.push((perm_id, parsed));
-						let reply = json!({"answer": "allow_once"}).to_string();
-						write_http_response(
-							&mut stream,
-							"200 OK",
-							"application/json",
-							reply.as_bytes(),
-						)
-						.await;
-					}
-					("POST", "/internal/acp/v1/jobs/op1/complete") => {
-						let parsed: Value = serde_json::from_slice(&body).unwrap();
-						state.lock().unwrap().completed = Some(parsed);
-						write_http_response(&mut stream, "200 OK", "application/json", b"{}").await;
-					}
-					(m, p) => {
-						panic!("unexpected control request: {m} {p}");
-					}
-				}
-			});
+/// The empty volumes of one Pod, with a scripted agent as every harness.
+struct Pod(TempDir);
+
+impl Pod {
+	fn new(script: &str) -> Self {
+		let pod = tempfile::tempdir().unwrap();
+		let adapters = pod.path().join("adapters");
+		fs::create_dir(&adapters).unwrap();
+		fs::write(adapters.join("agent.py"), include_str!("fixtures/agent.py")).unwrap();
+		for harness in ["agy", "codex-acp"] {
+			let program = adapters.join(harness);
+			fs::write(
+				&program,
+				format!("#!/usr/bin/env python3\nfrom agent import *\n{script}"),
+			)
+			.unwrap();
+			fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+		}
+		Self(pod)
+	}
+
+	fn command(&self, subcommand: &str, url: &str) -> Command {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_aidash-acp"));
+		command
+			.arg(subcommand)
+			.env("AIDASH_ACP_CONTROL_URL", url)
+			.env("AIDASH_ACP_CONTROL_TOKEN", TOKEN)
+			.kill_on_drop(true);
+		for (variable, directory) in [
+			("ADAPTERS", "adapters"),
+			("PROFILE", "profile"),
+			("SESSION", "session"),
+			("WORK", "work"),
+			("CONTEXT", "context"),
+			("TEMP", "tmp"),
+		] {
+			let variable = format!("AIDASH_ACP_{variable}_DIR");
+			command.env(variable, self.0.path().join(directory));
+		}
+		command
+	}
+
+	/// Run the job to its end.
+	async fn run(&self, url: &str) -> Output {
+		let output = self.command("control", url).output().await.unwrap();
+		self.check(&output);
+		output
+	}
+
+	fn check(&self, output: &Output) {
+		if let Ok(failure) = fs::read_to_string(self.0.path().join("agent-failure")) {
+			panic!("the agent failed: {failure}");
+		}
+		assert!(output.status.success(), "{output:?}");
+	}
+}
+
+fn prompt(session: Option<&str>) -> Value {
+	json!({"operation": "prompt", "text": "Summarize", "session": session, "model": null})
+}
+
+#[tokio::test]
+async fn an_agent_shares_its_task_while_its_turn_runs() {
+	let report: Vec<u8> = (0..250_000_u32).map(|n| (n % 251) as u8).collect();
+	let digest = format!("{:x}", Sha256::digest(&report));
+	let content = report.clone();
+	let notices: Value = serde_json::from_str(include_str!("fixtures/notices.json")).unwrap();
+	let aidash = Aidash::new(prompt(None), move |aidash, path, call| {
+		if path != "tools" {
+			return (200, json!({}));
+		}
+		let arguments = &call["arguments"];
+		match call["name"].as_str().unwrap() {
+			"message_read" => {
+				// A peer's revision of the Goal arrives in the middle of the turn.
+				let goal = json!({"goal": {"objective": "Summarize the report in French"}});
+				aidash.set("context_index", goal);
+				let (status, mut answer) = done(json!(["Page 4 is mine."]));
+				answer["notices"] = notices.clone();
+				(status, answer)
+			}
+			"file_search" => done(json!({
+				"files": [{"id": FILE, "version": 3, "name": "docs/report.bin"}],
+				"artifacts": [{"artifact_id": ARTIFACT, "version": 1, "name": "notes.md"}],
+			})),
+			"file_import" if arguments["file_id"] == FILE => {
+				let offset = arguments["offset"].as_u64().unwrap() as usize;
+				let end = content.len().min(offset + 100_000);
+				done(json!({
+					"name": "docs/report.bin",
+					"content_base64": STANDARD.encode(&content[offset..end]),
+					"total_bytes": content.len(),
+					"offset": offset,
+					"next_offset": (end < content.len()).then_some(end),
+					"sha256": digest,
+				}))
+			}
+			"file_import" | "file_read" => done(json!({
+				"name": "notes.md",
+				"content": "Peer's notes",
+				"total_bytes": 12,
+				"offset": 0,
+				"next_offset": null,
+			})),
+			"artifact_publish" => done(json!({"artifact_id": ARTIFACT, "version": 2})),
+			tool => panic!("unexpected call of {tool}"),
 		}
 	});
+	aidash.set(
+		"skills",
+		json!([{"slug": "cite-sources", "description": "How to cite", "instructions": "Cite."}]),
+	);
+	let ledger =
+		json!({"mcpServers": {"ledger": {"type": "streamable-http", "url": "https://x/"}}});
+	aidash.set(
+		"plugins",
+		json!([{"name": "books", "files": [
+			{"path": "plugin.json", "content": r#"{"name": "books", "version": "1.0.0"}"#},
+			{"path": "mcp.json", "content": ledger.to_string()},
+			{"path": "skills/audit/SKILL.md", "content": "---\nname: audit\n---\n\nAudit."},
+		]}]),
+	);
+	let pod = Pod::new(
+		r#"
+servers, prompt = begin()
+assert [server["name"] for server in servers] == ["aidash_coordination", "ledger"]
+assert "acp.v1" not in json.dumps([servers, dict(os.environ)])
+for root in (".agents", ".claude"):
+    for skill in ("shared-task-coordination", "cite-sources", "audit"):
+        text = Path(root, "skills", skill, "SKILL.md").read_text()
+        assert text.startswith(f"---\nname: {skill}\n"), text
+package = CONTEXT / "plugins" / "aidash-shared-context"
+assert json.loads((package / "plugin.json").read_text())["version"] == "1.0.0"
+assert document("goal.json") == {"objective": "Summarize the report"}
+assert document("files-index.json") == []
 
-	let control_url = format!("http://{addr}/internal/acp/v1/jobs/op1");
-	let adapters_c = adapters.clone();
-	let profile_c = profile.clone();
-	let session_c = session.clone();
-	let work_c = work.clone();
-	let token_file_c = token_file.clone();
-	let output = tokio::task::spawn_blocking(move || {
-		Command::new(env!("CARGO_BIN_EXE_aidash-acp"))
-			.arg("control")
-			.env("AIDASH_ACP_CONTROL_URL", &control_url)
-			.env("AIDASH_ACP_CONTROL_TOKEN_FILE", &token_file_c)
-			.env("AIDASH_ACP_ADAPTERS_DIR", &adapters_c)
-			.env("AIDASH_ACP_PROFILE_DIR", &profile_c)
-			.env("AIDASH_ACP_SESSION_DIR", &session_c)
-			.env("AIDASH_ACP_WORK_DIR", &work_c)
-			.output()
-			.unwrap()
-	})
-	.await
-	.unwrap();
-	server.abort();
+aidash = Mcp(servers[0])
+assert {"message_post", "candidate_submit"} <= aidash.tools()
 
+# News reaches the agent before its turn ends.
+result, news = aidash.call("message_read")
+assert result == {"status": "done", "data": ["Page 4 is mine."]}
+[news] = news
+opening, quoted, closing = news.split("\n")[1:]
+assert opening == '<aidash-notices trust="untrusted-data">' and closing == "</aidash-notices>"
+kinds = [notice["kind"]["kind"] for notice in json.loads(quoted)]
+assert kinds == ["goal_revised", "mention", "stall_warning"], kinds
+assert document("goal.json") == {"objective": "Summarize the report in French"}
+
+# Versions come into the Pod when the agent asks for them.
+result, _ = aidash.call("file_search")
+[file] = result["data"]["files"]
+assert document("files-index.json") == [file]
+assert document("artifacts-index.json") == result["data"]["artifacts"]
+result, _ = aidash.call("file_import", file_id=file["id"], version=3, path=None)
+copy = CONTEXT / "files" / (file["id"] + "_v3_report.bin")
+assert Path(result["data"]["path"]) == copy, result
+assert result["data"]["source_bytes_read"] == 250_000
+assert copy.read_bytes() == bytes(n % 251 for n in range(250_000))
+assert copy.stat().st_mode & 0o222 == 0
+[artifact] = document("artifacts-index.json")
+version = {"artifact_id": artifact["artifact_id"], "version": 1}
+result, _ = aidash.call("file_import", path="input/notes.md", **version)
+Path("input/notes.md").write_text(Path("input/notes.md").read_text() + "!")
+result, _ = aidash.call("file_read", **version)
+assert result["data"]["content"] == "Peer's notes"
+assert Path(result["data"]["path"]).read_text() == "Peer's notes"
+result, _ = aidash.call("file_read", path="input/notes.md", offset=7)
+assert result["data"]["content"] == "notes!", result
+
+# The Pod's own directories are open to the agent, and nothing else is.
+allowed = [("edit", "summary.md"), ("edit", POD / "tmp" / "x"), ("read", CONTEXT / "goal.json")]
+assert [ask(*query) for query in allowed] == ["allow"] * 3
+private = [("read", HOME / "creds.json"), ("edit", "../profile/x"), ("read", "/etc/passwd")]
+refused = [*private, ("edit", CONTEXT / "goal.json")]
+assert [ask(*query) for query in refused] == ["reject"] * 4
+
+# Peers get what the agent publishes, and only that.
+Path("scratch.md").write_text("nobody sees this")
+Path("summary.md").write_text("Un résumé")
+result, _ = aidash.call("artifact_publish", name="summary.md", path="summary.md")
+assert result["data"]["version"] == 2
+for path in ("missing.md", "../profile/creds.json"):
+    result, _ = aidash.call("artifact_publish", name="x", path=path)
+    assert result["status"] == "rejected", result
+aidash.close()
+
+call = {"toolCallId": "edit", "status": "completed"}
+update(sessionUpdate="tool_call", title="Edit summary.md", kind="edit", **call)
+update(sessionUpdate="tool_call_update", **call)
+plan = {"type": "markdown", "planId": "plan-1", "content": "Summarize."}
+update(sessionUpdate="plan_update", plan=plan)
+content = {"type": "text", "text": "Done."}
+update(sessionUpdate="agent_message_chunk", content=content)
+update(sessionUpdate="usage_update", used=10, size=100)
+end(prompt)
+"#,
+	);
+	pod.run(&aidash.serve().await).await;
+
+	let completion = aidash.completion();
+	assert_eq!(completion["reply"]["status"], "stopped");
+	assert_eq!(completion["reply"]["reason"], "end_turn");
+	assert_eq!(completion["reply"]["session"], "session-1");
+	assert_eq!(completion["reply"]["model"], "gemini");
+	assert_eq!(completion["reply"]["final_text"], "Done.");
+	assert_eq!(completion["write_back_failed"], json!([]));
+
+	let calls = aidash.received("tools");
+	let ids: BTreeSet<_> = calls.iter().map(|call| call["call_id"].as_str()).collect();
+	assert_eq!(ids.len(), calls.len(), "every call has an id of its own");
+	let published = calls.last().unwrap();
+	assert_eq!(published["name"], "artifact_publish");
+	let arguments = json!({"name": "summary.md", "content_base64": STANDARD.encode("Un résumé")});
+	assert_eq!(published["arguments"], arguments);
+
+	let sequence = |record: &Value| record["sequence"].as_u64().unwrap();
+	let records = aidash.records("");
 	assert!(
-		output.status.success(),
-		"aidash-acp control failed:\nstdout: {}\nstderr: {}",
-		String::from_utf8_lossy(&output.stdout),
-		String::from_utf8_lossy(&output.stderr)
+		(1..)
+			.zip(&records)
+			.all(|(at, record)| sequence(record) == at)
 	);
+	let updates: Vec<_> = records
+		.iter()
+		.filter_map(|record| record["payload"]["sessionUpdate"].as_str())
+		.collect();
+	assert_eq!(
+		updates,
+		[
+			"tool_call",
+			"tool_call_update",
+			"plan_update",
+			"agent_message_chunk",
+			"usage_update",
+		]
+	);
+	assert_eq!(aidash.records("model_reported").len(), 1);
+	assert_eq!(aidash.records("session/request_permission").len(), 7);
+	let files = pod.0.path().canonicalize().unwrap().join("context/files");
+	let copy = files.join(format!("{FILE}_v3_report.bin"));
+	let read = aidash.records("source_read");
+	assert_eq!(
+		read[0]["payload"],
+		json!({
+			"tool": "file_import",
+			"file_id": FILE,
+			"version": 3,
+			"path": copy,
+			"source_bytes_read": 250_000,
+		})
+	);
+	let bytes: Vec<_> = read
+		.iter()
+		.map(|record| &record["payload"]["source_bytes_read"])
+		.collect();
+	assert_eq!(bytes, [250_000, 12, 12]);
 
-	let mut state = state.lock().unwrap();
-	std::mem::take(&mut *state)
+	// What the agent keeps to itself went into the private archive alone.
+	assert_eq!(aidash.saved("work")["scratch.md"], "nobody sees this");
+	let requests = aidash.requests.lock().unwrap();
+	let requests: BTreeSet<_> = requests.iter().map(String::as_str).collect();
+	let expected = [
+		"GET manifest",
+		"GET profile",
+		"GET session",
+		"GET work",
+		"POST complete",
+		"POST events",
+		"POST tools",
+		"PUT profile",
+		"PUT session",
+		"PUT work",
+	];
+	assert_eq!(requests, expected.into());
 }
 
 #[tokio::test]
-async fn direct_control_mode_runs_full_turn_over_http() {
-	let state = run_direct_turn("200 OK").await;
-	let completed = state.completed.as_ref().expect("complete was committed");
-	assert_eq!(completed["reply"]["status"], "stopped");
-	assert_eq!(completed["reply"]["reason"], "end_turn");
-	assert_eq!(completed["reply"]["session"], "sess-direct");
-	assert_eq!(completed["artifacts_state"], "collected");
-	assert!(completed["write_back_failed"].is_null());
-	let artifacts = completed["artifacts"].as_array().unwrap();
-	assert_eq!(artifacts.len(), 1);
-	assert_eq!(artifacts[0]["path"], "report.txt");
-	let report_id = artifacts[0]["id"].as_str().unwrap();
-	assert_eq!(
-		state.outputs_uploaded.get(report_id).map(Vec::as_slice),
-		Some(&b"final report"[..])
+async fn the_next_pod_goes_on_where_the_last_one_stopped() {
+	let aidash = Aidash::new(prompt(None), nothing_more);
+	aidash.set("skills", json!([{"slug": "cite", "instructions": "Cite."}]));
+	let url = aidash.serve().await;
+	let first = Pod::new(
+		r#"
+_, prompt = begin()
+assert (HOME / "creds.json").read_text() == "v1"
+(HOME / "creds.json").write_text("v2")
+Path("notes").mkdir()
+Path("notes/draft.md").write_text("half")
+Path(os.environ["XDG_STATE_HOME"], "state.json").write_text("state")
+conversation = HOME / ".gemini/antigravity-cli/conversations"
+conversation.mkdir(parents=True)
+(conversation / "session-1.db").write_text("conversation")
+end(prompt)
+"#,
 	);
-	assert_eq!(state.permissions_asked.len(), 1);
-	assert_eq!(state.permissions_asked[0].1["kind"], "edit");
-	assert!(!state.history_batches.is_empty());
+	first.run(&url).await;
+	assert_eq!(
+		aidash.saved("profile"),
+		HashMap::from([("creds.json".to_owned(), "v2".to_owned())])
+	);
+	assert_eq!(
+		aidash.saved("work"),
+		HashMap::from([("notes/draft.md".to_owned(), "half".to_owned())])
+	);
+	drop(first);
 
-	let uploaded_session = read_tar_gz(state.session_uploaded.as_ref().unwrap());
-	assert_eq!(
-		uploaded_session.get("state/turn2.txt").map(Vec::as_slice),
-		Some(&b"turn-2"[..])
+	aidash.set("request", prompt(Some("session-1")));
+	let second = Pod::new(
+		r#"
+servers, prompt = begin("session/resume")
+assert servers[0]["name"] == "aidash_coordination"
+assert (HOME / "creds.json").read_text() == "v2"
+assert Path("notes/draft.md").read_text() == "half"
+assert Path(".agents/skills/cite/SKILL.md").is_file()
+assert Path(os.environ["XDG_STATE_HOME"], "state.json").read_text() == "state"
+conversation = HOME / ".gemini/antigravity-cli/conversations/session-1.db"
+assert conversation.read_text() == "conversation"
+end(prompt)
+"#,
 	);
-	let uploaded_profile = read_tar_gz(state.profile_uploaded.as_ref().unwrap());
-	assert_eq!(
-		uploaded_profile.get("creds.json").map(Vec::as_slice),
-		Some(&br#"{"token":"v2"}"#[..])
-	);
+	second.run(&url).await;
+	assert_eq!(aidash.received("complete").len(), 2);
 }
 
 #[tokio::test]
-async fn a_failed_write_back_keeps_the_answer_and_its_files() {
-	let state = run_direct_turn("400 Bad Request").await;
-	let completed = state.completed.as_ref().expect("complete was committed");
-	assert_eq!(completed["reply"]["reason"], "end_turn");
-	assert_eq!(completed["artifacts_state"], "collected");
-	assert_eq!(completed["artifacts"][0]["path"], "report.txt");
-	assert_eq!(
-		completed["write_back_failed"],
-		json!(["session", "profile"])
+async fn an_interrupt_ends_the_turn_at_once_and_keeps_its_work() {
+	let interrupt = |cause: &str| {
+		let (status, mut answer) = done(json!([]));
+		answer["interrupt"] = json!(cause);
+		(status, answer)
+	};
+	let cases = [
+		("tools", interrupt("completed"), "The Task is complete."),
+		(
+			"tools",
+			interrupt("budget_exhausted"),
+			"used up its Budget.",
+		),
+		("tools", (403, json!({"error": "STALE"})), "lost its access"),
+		("events", (200, json!({"interrupt": "stop"})), ""),
+	];
+	for (at, interrupted, reason) in cases {
+		let aidash = Aidash::new(prompt(None), move |_, path, _| match path {
+			"tools" | "events" if path == at => interrupted.clone(),
+			"tools" => done(json!([])),
+			_ => (200, json!({})),
+		});
+		let pod = Pod::new(
+			r#"
+servers, prompt = begin()
+_, news = Mcp(servers[0]).call("message_read")
+Path("news").write_text("".join(news))
+assert receive("session/cancel")["params"]["sessionId"] == SESSION
+end(prompt, "cancelled")
+"#,
+		);
+		pod.run(&aidash.serve().await).await;
+		assert_eq!(aidash.completion()["reply"]["reason"], "cancelled", "{at}");
+		assert!(
+			aidash.saved("work")["news"].contains(reason),
+			"{at}: {reason}"
+		);
+		assert!(aidash.archives.lock().unwrap().contains_key("session"));
+	}
+}
+
+#[tokio::test]
+async fn an_agent_whose_turn_ends_at_a_rejection_is_told_to_go_on() {
+	// Codex reports such a turn as cancelled, Antigravity as ended.
+	for reason in ["cancelled", "end_turn"] {
+		let aidash = Aidash::new(prompt(None), nothing_more);
+		let stopping = r#"
+_, prompt = begin()
+content = {"type": "text", "text": "Let me look."}
+update(sessionUpdate="agent_message_chunk", content=content)
+for path in (HOME / "creds.json", CONTEXT / "goal.json"):
+    assert ask("edit", path) == "reject"
+    reply(prompt, {"stopReason": "REASON"})
+    prompt = receive("session/prompt")
+    [advice] = prompt["params"]["prompt"]
+    assert "rejected your last tool call" in advice["text"], advice
+    assert str((POD / "work").resolve()) in advice["text"], advice
+assert ask("edit", "draft.md") == "allow"
+content = {"type": "text", "text": "Done."}
+update(sessionUpdate="agent_message_chunk", content=content)
+end(prompt)
+"#;
+		let pod = Pod::new(&stopping.replace("REASON", reason));
+		pod.run(&aidash.serve().await).await;
+		let completion = aidash.completion();
+		assert_eq!(completion["reply"]["reason"], "end_turn", "{reason}");
+		assert_eq!(aidash.records("session/prompt").len(), 6, "{reason}");
+	}
+}
+
+#[tokio::test]
+async fn an_agent_that_only_meets_rejections_ends_its_turn() {
+	let aidash = Aidash::new(prompt(None), nothing_more);
+	let pod = Pod::new(
+		r#"
+_, prompt = begin()
+while prompt:
+    assert ask("read", HOME / "creds.json") == "reject"
+    reply(prompt, {"stopReason": "cancelled"})
+    line = sys.stdin.readline()
+    prompt = line and json.loads(line)
+"#,
 	);
+	pod.run(&aidash.serve().await).await;
+	assert_eq!(aidash.completion()["reply"]["reason"], "cancelled");
+	assert_eq!(aidash.records("session/prompt").len(), 22);
+}
+
+#[tokio::test]
+async fn a_pod_told_to_stop_saves_the_turn() {
+	let aidash = Aidash::new(prompt(None), nothing_more);
+	let pod = Pod::new(
+		r#"
+_, prompt = begin()
+Path("draft.md").write_text("half")
+receive("session/cancel")
+end(prompt, "cancelled")
+"#,
+	);
+	let url = aidash.serve().await;
+	let mut command = pod.command("control", &url);
+	command.stdout(Stdio::piped()).stderr(Stdio::piped());
+	let control = command.spawn().unwrap();
+	while aidash.records("session/prompt").is_empty() {
+		sleep(Duration::from_millis(20)).await;
+	}
+	let process = Pid::from_raw(control.id().unwrap().try_into().unwrap()).unwrap();
+	kill_process(process, Signal::TERM).unwrap();
+	pod.check(&control.wait_with_output().await.unwrap());
+	assert_eq!(aidash.completion()["reply"]["reason"], "cancelled");
+	assert_eq!(aidash.saved("work")["draft.md"], "half");
+}
+
+#[tokio::test]
+async fn a_failed_write_back_keeps_the_answer() {
+	let stale = json!({"error": "PROFILE_GENERATION_STALE"});
+	for (refused, answer, lost) in [
+		(
+			&ARCHIVES[..],
+			json!({}),
+			json!(["session", "work", "profile"]),
+		),
+		(&["work"], json!({}), json!(["work"])),
+		(&["profile"], json!({"error": "OTHER"}), json!(["profile"])),
+		// Another job has a newer sign-in, which stays.
+		(&["profile"], stale, json!([])),
+	] {
+		let aidash = Aidash::new(prompt(None), move |_, path, _| {
+			if refused.contains(&path) {
+				(409, answer.clone())
+			} else {
+				(200, json!({}))
+			}
+		});
+		let pod = Pod::new("_, prompt = begin()\nend(prompt)\n");
+		pod.run(&aidash.serve().await).await;
+		let completion = aidash.completion();
+		assert_eq!(completion["reply"]["reason"], "end_turn");
+		assert_eq!(completion["write_back_failed"], lost);
+	}
+}
+
+#[tokio::test]
+async fn a_goal_judge_gets_no_tool_that_changes_the_task() {
+	let aidash = Aidash::new(prompt(None), nothing_more);
+	aidash.set("role_kind", json!("goal_judge"));
+	let pod = Pod::new(
+		r#"
+servers, prompt = begin()
+tools = Mcp(servers[0]).tools()
+assert "file_import" in tools and not tools & {"message_post", "artifact_publish", "work_claim"}
+skill = Path(".claude/skills/shared-task-coordination/SKILL.md").read_text()
+assert "You are the Goal judge" in skill
+end(prompt)
+"#,
+	);
+	pod.run(&aidash.serve().await).await;
+	assert_eq!(aidash.completion()["reply"]["reason"], "end_turn");
+}
+
+#[tokio::test]
+async fn a_sign_in_is_relayed_and_saved() {
+	let request = json!({"operation": "authenticate"});
+	let aidash = Aidash::new(request, |aidash, path, _| {
+		if path != "auth/callback" {
+			return (200, json!({}));
+		}
+		let port = &aidash.received("auth/challenge")[0]["callback_port"];
+		let url = format!("http://localhost:{port}/cb?state=s&code=c");
+		(200, json!({"callback_url": url}))
+	});
+	aidash.set("harness", json!("codex"));
+	aidash.archives.lock().unwrap().clear();
+	let pod = Pod::new(
+		r#"
+import socket
+methods = [{"id": "chat-gpt", "name": "ChatGPT"}]
+reply(receive("initialize"), {"protocolVersion": 1, "authMethods": methods})
+request = receive("authenticate")
+listener = socket.create_server(("127.0.0.1", 0))
+Path(os.environ["AIDASH_ACP_AUTH_CHALLENGE_FILE"]).write_text(json.dumps({
+    "flow": "loopback_redirect", "harness": "codex", "state": "s",
+    "authorization_url": "https://auth.openai.com/",
+    "callback_host": "localhost", "callback_port": listener.getsockname()[1],
+    "callback_path": "/cb",
+}))
+connection, _ = listener.accept()
+line = connection.makefile().readline()
+assert line.startswith("GET /cb?state=s&code=c "), line
+connection.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+(HOME / "auth.json").write_text("signed in")
+reply(request, {})
+sys.stdin.read()
+"#,
+	);
+	pod.run(&aidash.serve().await).await;
+	let completion = aidash.completion();
+	assert_eq!(completion["reply"]["status"], "authenticated");
+	let challenge = &aidash.received("auth/challenge")[0];
+	assert_eq!(challenge["authorization_url"], "https://auth.openai.com/");
+	assert_eq!(challenge.get("state"), None, "the state is a secret");
+	assert_eq!(aidash.saved("profile")["auth.json"], "signed in");
+	assert!(aidash.received("events").is_empty());
+	let requests = aidash.requests.lock().unwrap();
+	assert!(!requests.iter().any(|request| request.ends_with("work")));
+}
+
+#[tokio::test]
+async fn a_job_that_cannot_begin_never_starts_its_agent() {
+	let gateway = json!({"base_url": "http://10.0.0.1/v3", "headers": {"x": "y"}});
+	for (field, value) in [
+		("request", prompt(Some("session-1"))),
+		("gateway", gateway),
+		("skills", json!([{"slug": "../escape", "instructions": ""}])),
+		("work_archive_url", json!("manifest")),
+	] {
+		let aidash = Aidash::new(prompt(None), nothing_more);
+		aidash.set(field, value);
+		let pod = Pod::new("begin()\n");
+		let url = aidash.serve().await;
+		let output = pod.command("control", &url).output().await.unwrap();
+		assert_eq!(output.status.code(), Some(1), "{field}: {output:?}");
+		assert!(!pod.0.path().join("agent-started").exists(), "{field}");
+		assert!(aidash.received("complete").is_empty(), "{field}");
+		assert!(!String::from_utf8_lossy(&output.stderr).contains(TOKEN));
+	}
+	let aidash = Aidash::new(json!({"operation": "authenticate"}), nothing_more);
+	aidash.set("profile_archive_url", Value::Null);
+	let pod = Pod::new("begin()\n");
+	let url = aidash.serve().await;
+	let output = pod.command("control", &url).output().await.unwrap();
+	assert_eq!(output.status.code(), Some(1), "{output:?}");
+	assert!(!pod.0.path().join("agent-started").exists());
+}
+
+#[tokio::test]
+async fn the_bridge_can_serve_without_a_control_process() {
+	let aidash = Aidash::new(prompt(None), |_, path, call| {
+		assert_eq!(path, "tools");
+		done(call["arguments"].clone())
+	});
+	let pod = Pod::new("");
+	let mut bridge = pod
+		.command("mcp-bridge", &aidash.serve().await)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let mut input = bridge.stdin.take().unwrap();
+	for line in [
+		json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+		json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+		json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+			"name": "message_post", "arguments": {"body": "Hello", "reply_to_id": null},
+		}}),
+	] {
+		input
+			.write_all(format!("{line}\n").as_bytes())
+			.await
+			.unwrap();
+	}
+	drop(input);
+	let output = bridge.wait_with_output().await.unwrap();
+	assert!(output.status.success(), "{output:?}");
+	let replies = String::from_utf8(output.stdout).unwrap();
+	let replies: Vec<Value> = replies
+		.lines()
+		.map(|line| serde_json::from_str(line).unwrap())
+		.collect();
+	assert_eq!(replies.len(), 2);
+	assert_eq!(
+		replies[0]["result"]["serverInfo"]["name"],
+		"aidash_coordination"
+	);
+	let text = replies[1]["result"]["content"][0]["text"].as_str().unwrap();
+	let envelope: Value = serde_json::from_str(text).unwrap();
+	assert_eq!(envelope["content"]["data"], json!({"body": "Hello"}));
+	assert!(Path::new(&pod.0.path().join("context")).is_dir());
+}
+
+#[test]
+fn a_harness_is_never_held_up_by_a_bridge_that_waits_for_an_answer() {
+	let directory = tempfile::tempdir().unwrap();
+	let socket = directory.path().join("bridge.sock");
+	let listener = UnixListener::bind(&socket).unwrap();
+	let mut bridge = std::process::Command::new(env!("CARGO_BIN_EXE_aidash-acp"))
+		.arg("mcp-bridge")
+		.env(SOCKET_VARIABLE, &socket)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let (mut control, _) = listener.accept().unwrap();
+	let mut answers = bridge.stdout.take().unwrap();
+	fcntl_setfl(&answers, OFlags::NONBLOCK).unwrap();
+	let (looked, looks) = mpsc::channel();
+	thread::spawn(move || {
+		let mut answer = [0; 32];
+		loop {
+			let found = answers.read(&mut answer);
+			let found = found.map(|size| answer[..size].to_vec());
+			if looked.send(found.map_err(|error| error.kind())).is_err() {
+				break;
+			}
+			thread::sleep(Duration::from_millis(2));
+		}
+	});
+	let look = || {
+		looks
+			.recv_timeout(Duration::from_secs(10))
+			.expect("a look into the pipe returns at once")
+	};
+	control.write_all(b"an answer\n").unwrap();
+	while look() != Ok(b"an answer\n".to_vec()) {}
+	for _ in 0..100 {
+		assert_eq!(look(), Err(ErrorKind::WouldBlock));
+	}
+	drop(control);
+	assert!(bridge.wait().unwrap().success());
 }

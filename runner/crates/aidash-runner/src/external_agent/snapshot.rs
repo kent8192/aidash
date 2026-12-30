@@ -3,18 +3,22 @@
 //! ACP Pods mount zero PersistentVolumeClaims, CSI VolumeSnapshot clones, or
 //! snapshotter Pods. Encrypted `/profile` credential bundles and `/session`
 //! archives live in external storage (`BlobStore` / Secret Store), and every
-//! ACP Pod mounts four bounded Pod-local `emptyDir` volumes.
-use super::{Jobs, io, name, unavailable};
+//! ACP Pod mounts five bounded Pod-local `emptyDir` volumes.
+use super::{Jobs, TERMINATION_GRACE_SECONDS, io, name, unavailable};
 use crate::Reply;
 use aidash_runner_protocol::job::{Call, JobRequest, ProfileMode, SnapshotStrategy};
 use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::ObjectMeta};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
+use tokio::time::Instant;
 
 /// Marks ACP Job Pods for orphan cleanup on startup.
 pub(super) const LABEL: &str = "aidash-external-agent-job";
 pub(super) const OPERATION: &str = "aidash/operation";
+
+/// The kubelet reports the end of a Pod a little after its grace period.
+const STOP_WAIT: Duration = Duration::from_secs(TERMINATION_GRACE_SECONDS + 10);
 
 /// Held while a `MasterSerialized` job occupies a profile queue. Dropping it
 /// lets the next queued job for the same profile start.
@@ -113,6 +117,13 @@ fn orphan(metadata: &ObjectMeta, active: &HashSet<String>) -> bool {
 		&& annotation(metadata, OPERATION).is_some_and(|id| !active.contains(id))
 }
 
+fn ended(pod: &Pod) -> bool {
+	pod.status
+		.as_ref()
+		.and_then(|status| status.phase.as_deref())
+		.is_some_and(|phase| matches!(phase, "Succeeded" | "Failed"))
+}
+
 impl Jobs {
 	pub(super) fn choose_mode(&self, request: &JobRequest) -> Reply<ProfileMode> {
 		let settings = Settings::parse(&self.controller.config["external_agent_jobs"])?;
@@ -121,8 +132,19 @@ impl Jobs {
 
 	/// Retire the ACP Pod (recording its billing allocation receipt and removing
 	/// the `aidash.dev/allocation-receipt` finalizer). No PVCs exist to delete.
+	///
+	/// A Pod that still runs saves its turn within its grace period. This waits for
+	/// that, because the next job of a serialized profile goes on from it.
 	pub(super) async fn retire(&self, record: &Value) -> Reply<()> {
-		self.retire_pod(record, &name(record)?).await
+		let name = name(record)?;
+		let deadline = Instant::now() + STOP_WAIT;
+		while let Some(pod) = self.owned(record, &name).await? {
+			self.controller.dispose(&pod, true).await.map_err(io)?;
+			if ended(&pod) || Instant::now() >= deadline {
+				break;
+			}
+		}
+		Ok(())
 	}
 
 	/// Delete orphaned ACP Job Pods from jobs this Runner no longer tracks.
@@ -139,7 +161,116 @@ impl Jobs {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::{
+		Controller, allocation,
+		kube_transport::{Exec, Execution, KubeTransport, Watch},
+	};
+	use k8s_openapi::api::core::v1::PodStatus;
 	use serde_json::json;
+	use std::sync::{Arc, Mutex};
+
+	fn status(phase: &str, state: Value) -> PodStatus {
+		serde_json::from_value(json!({
+			"phase": phase,
+			"startTime": "2026-12-01T00:00:00Z",
+			"containerStatuses": [{
+				"name": "acp",
+				"ready": false,
+				"restartCount": 0,
+				"image": "runner",
+				"imageID": "runner",
+				"state": state,
+			}],
+		}))
+		.unwrap()
+	}
+
+	/// One Pod that goes on for `saving` after it was told to stop.
+	struct Saving {
+		pod: Mutex<Option<Pod>>,
+		told: Mutex<Option<Instant>>,
+		saving: Duration,
+	}
+
+	#[async_trait::async_trait]
+	impl KubeTransport for Saving {
+		async fn get(&self, _: &str) -> anyhow::Result<Option<Pod>> {
+			let mut pod = self.pod.lock().unwrap();
+			let told = *self.told.lock().unwrap();
+			if let Some(pod) = pod.as_mut()
+				&& told.is_some_and(|told| told.elapsed() >= self.saving)
+			{
+				let end = json!({"exitCode": 0, "finishedAt": "2026-12-01T00:00:45Z"});
+				pod.status = Some(status("Succeeded", json!({"terminated": end})));
+			}
+			Ok(pod.clone())
+		}
+		async fn delete(&self, _: &str, _: &str, _: Duration) -> anyhow::Result<()> {
+			self.told.lock().unwrap().get_or_insert_with(Instant::now);
+			let mut pod = self.pod.lock().unwrap();
+			pod.as_mut().unwrap().metadata.deletion_timestamp =
+				serde_json::from_value(json!("2026-12-01T00:00:00Z"))?;
+			anyhow::bail!("the Pod still exists")
+		}
+		/// The Runner has the receipt and lets the Pod go.
+		async fn patch(&self, _: &str, _: Value) -> anyhow::Result<Pod> {
+			Ok(self.pod.lock().unwrap().take().unwrap())
+		}
+		async fn create(&self, _: &Pod) -> anyhow::Result<Pod> {
+			unimplemented!()
+		}
+		async fn list(&self, _: &str) -> anyhow::Result<Vec<Pod>> {
+			unimplemented!()
+		}
+		async fn resize(&self, _: &str, _: Value) -> anyhow::Result<Pod> {
+			unimplemented!()
+		}
+		fn watch(&self, _: &str) -> Watch {
+			unimplemented!()
+		}
+		async fn exec(&self, _: Exec) -> Execution {
+			unimplemented!()
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_pod_is_waited_for_while_it_saves_its_turn() {
+		for (saving, waited) in [(45, 45..60), (3600, 70..90)] {
+			let saving = Duration::from_secs(saving);
+			let operation = uuid::Uuid::new_v4();
+			let record = json!({"operation_id": operation, "digest": "a".repeat(64)});
+			let mut pod: Pod = serde_json::from_value(json!({
+				"metadata": {
+					"name": name(&record).unwrap(),
+					"uid": uuid::Uuid::new_v4(),
+					"resourceVersion": "1",
+				},
+				"spec": {"nodeName": "node", "containers": [{"name": "acp"}]},
+				"status": status("Running", json!({"running": {}})),
+			}))
+			.unwrap();
+			allocation::Origin {
+				tenant: "acme".into(),
+				digest: "a".repeat(64),
+			}
+			.mark(operation, &mut pod);
+			let cluster = Arc::new(Saving {
+				pod: Mutex::new(Some(pod)),
+				told: Mutex::default(),
+				saving,
+			});
+			let root = tempfile::tempdir().unwrap();
+			let controller = Controller::new(cluster.clone(), root.path().to_path_buf(), json!({}));
+
+			let begun = Instant::now();
+			controller.jobs().retire(&record).await.unwrap();
+
+			let waited_for = begun.elapsed().as_secs();
+			assert!(waited.contains(&waited_for), "{saving:?}: {waited_for} s");
+			let gone = cluster.pod.lock().unwrap().is_none();
+			assert_eq!(gone, waited_for >= saving.as_secs());
+		}
+	}
 
 	fn request(call: Value, gateway: bool, mode: Option<&str>) -> JobRequest {
 		let mut value = json!({

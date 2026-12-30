@@ -2906,6 +2906,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn host_and_external_service_memory_refusals_are_returned_and_counted() {
+		use super::super::Clients;
 		use hyper_util::rt::TokioIo;
 
 		let scope = settings_allowing_any_host();
@@ -2932,8 +2933,7 @@ mod tests {
 					let response = if service {
 						super::super::forward_service(
 							request,
-							reqwest::Client::new(),
-							reqwest::Client::new(),
+							Clients::new(super::super::IDLE, |builder| builder).unwrap(),
 							scopes,
 							manager,
 							settings,

@@ -2,7 +2,7 @@
 //! bytes of a streaming upload. Neither a proxy token nor an HTTP header can
 //! mint a DispatchPermit.
 use super::*;
-use aidash_domain::{RunAuthority, external_operations::DispatchPermit, ids::OperationId};
+use aidash_domain::external_operations::DispatchPermit;
 use serde::{Deserialize, Serialize};
 
 /// What the proxy can verify before reading a body. The query and headers
@@ -186,31 +186,4 @@ pub(super) fn authorize_upload(
 		return None;
 	}
 	Some(args.upload)
-}
-
-/// The Workspace Connection of the authenticated ACP operation. The
-/// gateway keeps the original generation for the lifetime of the stream.
-pub struct ExternalAgentGatewayAdmission {
-	pub authority: RunAuthority,
-	pub destination: aidash_domain::keyless::Destination,
-	pub expires_at: chrono::DateTime<chrono::Utc>,
-	pub credential: Option<secrecy::SecretString>,
-	pub attach: aidash_capability::workspace_secret::Attach,
-	pub route: Option<aidash_application::workspace_secrets::SecretRoute>,
-}
-
-#[async_trait::async_trait]
-pub trait ExternalAgentAuthority: Send + Sync {
-	async fn admit_external_agent_gateway(
-		&self,
-		operation_id: OperationId,
-		token: &str,
-		method: &str,
-		path: &str,
-	) -> crate::Result<ExternalAgentGatewayAdmission>;
-	async fn external_agent_gateway_active(
-		&self,
-		operation_id: OperationId,
-		authority: &RunAuthority,
-	) -> crate::Result<()>;
 }

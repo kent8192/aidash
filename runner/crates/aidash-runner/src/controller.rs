@@ -1526,7 +1526,7 @@ mod tests {
 				.await
 		});
 		tokio::time::timeout(Duration::from_secs(2), async {
-			while calls.load(Ordering::Acquire) < 5 {
+			while calls.load(Ordering::Acquire) < 5 || !controller.is_serving_active() {
 				tokio::time::sleep(Duration::from_millis(10)).await;
 			}
 		})

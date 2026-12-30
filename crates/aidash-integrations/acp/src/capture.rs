@@ -29,10 +29,18 @@ impl CapturedHistory {
 		progress: impl FnOnce(TurnEvent),
 		accepted: impl FnOnce(&ExternalAgentRecord),
 	) {
-		let TurnEvent::ExternalAgent(record) = event else {
-			progress(event);
-			return;
-		};
+		match event {
+			TurnEvent::ExternalAgent(record) => self.capture(record, accepted),
+			event => progress(event),
+		}
+	}
+
+	/// Keep one record, or none from the first that does not fit.
+	pub(crate) fn capture(
+		&self,
+		record: ExternalAgentRecord,
+		accepted: impl FnOnce(&ExternalAgentRecord),
+	) {
 		let mut capture = self.state.lock().expect("ACP history capture");
 		if capture.too_large {
 			return;

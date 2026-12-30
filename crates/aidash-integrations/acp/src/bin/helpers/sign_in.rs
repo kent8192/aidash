@@ -13,7 +13,13 @@ use std::{
 	process::Stdio,
 	time::Duration,
 };
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{
+	io::AsyncWriteExt,
+	process::Command,
+	time::{sleep, timeout},
+};
+
+use super::client::{ControlClient, Patience};
 
 #[derive(Deserialize)]
 pub(crate) struct Challenge {
@@ -141,6 +147,45 @@ pub(crate) async fn deliver(p: &Public, mut request: String) -> Result<(), reqwe
 		request = next;
 	}
 	Ok(())
+}
+
+/// Publish the vendor's challenge to Aidash and hand the person's callback to the
+/// harness that waits for it.
+pub(crate) async fn relay(control: &ControlClient, dir: &Path) {
+	const PAUSE: Duration = Duration::from_millis(250);
+
+	#[derive(Deserialize)]
+	struct Callback {
+		callback_url: Option<String>,
+	}
+
+	let send = async |path: &str, json: Value| {
+		let patience = Patience::once(Duration::from_secs(30));
+		control.post(path, json.to_string(), patience).await.is_ok()
+	};
+	let challenge = loop {
+		if let Some(challenge) = load(dir)
+			&& send("auth/challenge", json!(challenge.public)).await
+		{
+			break challenge;
+		}
+		sleep(PAUSE).await;
+	};
+	loop {
+		let patience = Patience::once(Duration::from_secs(20));
+		if let Ok(Some(callback)) = control.get::<Callback>("auth/callback", patience).await
+			&& let Some(url) = callback.callback_url
+			&& let Some(request) = validate(&challenge, &url)
+			&& let Ok(Ok(())) =
+				timeout(Duration::from_secs(12), deliver(&challenge.public, request)).await
+		{
+			break;
+		}
+		sleep(PAUSE).await;
+	}
+	while !send("auth/callback/ack", json!({"delivered": true})).await {
+		sleep(PAUSE).await;
+	}
 }
 
 fn input() -> Option<Value> {

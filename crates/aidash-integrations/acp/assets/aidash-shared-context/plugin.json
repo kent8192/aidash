@@ -1,0 +1,8 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "aidash-shared-context",
+  "version": "1.0.0",
+  "description": "Work on one Aidash Task with equal peers through its Shared Task Context.",
+  "author": { "name": "Aidash" },
+  "license": "Apache-2.0"
+}
