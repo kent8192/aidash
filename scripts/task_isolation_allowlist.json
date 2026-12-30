@@ -36,7 +36,7 @@
     },
     {
       "path": "crates/aidash-harness/src/execution.rs",
-      "site": "impl Worker::supervise",
+      "site": "impl Worker::hold_lease",
       "kind": "mux",
       "count": 1,
       "stage": "permanent",
