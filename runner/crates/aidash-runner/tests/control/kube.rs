@@ -1,6 +1,7 @@
 use aidash_runner::kube_transport::*;
 use anyhow::Result;
 use axum::body::Bytes;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use k8s_openapi::{
 	DeepMerge,
 	api::{
@@ -136,6 +137,8 @@ pub struct Cluster {
 	pub fail_helper_manifest: Arc<AtomicBool>,
 	/// Replace the Pod UID when `aidash-pod-helper manifest` runs.
 	pub replace_on_helper_manifest: Arc<Mutex<Option<String>>>,
+	/// What a supervised command has printed to its stdout, by its operation ID.
+	pub printed: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
 	/// How long each command run by `exec` may take, in the order they ran.
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
@@ -395,6 +398,20 @@ impl Cluster {
 	pub fn crash(&self, name: &str) {
 		let mut pods = self.pods.lock().unwrap();
 		pods.get_mut(name).unwrap().status.as_mut().unwrap().phase = Some("Failed".into());
+	}
+	/// The memory limit killed the whole sandbox of the Pod.
+	pub fn exhaust_memory(&self, name: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		let pod = pods.get_mut(name).unwrap();
+		let status = pod.status.as_mut().unwrap();
+		status.phase = Some("Failed".into());
+		status.container_statuses.as_mut().unwrap()[0].state = Some(
+			serde_json::from_value(
+				json!({"terminated":{"exitCode":137,"reason":"OOMKilled","finishedAt":"2026-12-01T00:00:07Z"}}),
+			)
+			.unwrap(),
+		);
+		revise(&mut pod.metadata);
 	}
 	/// The Pod's sandbox runs, but its helper has not answered yet.
 	pub fn starting(&self, name: &str) {
@@ -1307,6 +1324,14 @@ impl KubeTransport for Cluster {
 				// The helper found no saved result.
 				Value::Null
 			}
+		} else if let [_, op, id, stream, offset, limit] = r.command.as_slice()
+			&& op == "output"
+			&& stream == "stdout"
+			&& let Some(printed) = self.printed.lock().unwrap().get(id)
+		{
+			let from = offset.parse::<usize>().unwrap();
+			let next = (from + limit.parse::<usize>().unwrap()).min(printed.len());
+			json!({"data":STANDARD.encode(&printed[from..next]),"next_offset":next,"size":printed.len(),"eof":next==printed.len()})
 		} else if cmd.contains("lines=[json.loads") {
 			let hold = self.hold_journal.lock().unwrap().clone();
 			if let Some(hold) = hold {
