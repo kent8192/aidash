@@ -6,6 +6,7 @@ import {
   candidateAt,
   claimAt,
   goalAt,
+  isBusyAt,
   isPending,
   runAt,
   taskAt,
@@ -105,7 +106,7 @@ function isDelivered({ task, node }: Story, artifact: string): boolean {
 export function isBusy(node: StoryNode, at: number): boolean {
   switch (node.kind) {
     case "run":
-      return runAt(node, at).state === "thinking";
+      return isBusyAt(node, at);
     case "claim":
       return claimAt(node, at).state === "held";
     case "candidate":
@@ -145,11 +146,12 @@ export function stateOf(look: Look): string {
   }
 }
 
-export type Badge = "check" | "cross" | "pause" | "alert" | "question";
+export type Badge = "check" | "cross" | "pause" | "alert" | "question" | "tool";
 /** The sign on the rim, so that no state is told by its colour alone. */
 export function badgeOf(look: Look): Badge | null {
   switch (look.kind) {
     case "run":
+      if (look.moment.state === "acting") return "tool";
       if (look.moment.state === "waiting") return "pause";
       if (look.moment.state === "stalled") return "alert";
       return look.moment.state === "ended" && look.moment.phase === "failed"

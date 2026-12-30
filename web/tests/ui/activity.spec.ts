@@ -1,8 +1,11 @@
 /** What the Runs of a Task do: a graph, live or replayed, and a list. */
 import type { Page } from "@playwright/test";
-import { busyTask, endTask } from "../busy-task.ts";
+import { addRuns, busyTask, endTask } from "../busy-task.ts";
+import { glyphs } from "../../src/tasks/graph/marks.ts";
+import { SIMPLE_ICON_PATHS } from "../../src/vendor-logos.ts";
 import { crowdedTask } from "../crowded-task.ts";
 import {
+  activity,
   artifact,
   consent,
   detail,
@@ -13,6 +16,7 @@ import {
   secondRun,
   sharedId,
   taskId,
+  thirdRun,
   uuid,
 } from "../workspace-data.ts";
 import { catchUp, expect, test } from "../workspace-fixture.ts";
@@ -49,8 +53,8 @@ test.describe("the graph of an open Task", () => {
     for (const name of [
       "Compare three papers, Evaluating",
       "You",
-      "Reader 1, Model generating",
-      "Critic, Agent active",
+      "Reader 1, Model reasoning",
+      "Critic, Running Read papers/paper-1.pdf",
       /^Goal Judge/,
       /^paper paper-1\.pdf, Active/,
       /^comparison\.md, v2/,
@@ -168,6 +172,70 @@ test.describe("the graph of an open Task", () => {
     await expect(page.getByRole("dialog")).toContainText("A first draft.");
   });
 
+  test("tells what a Run thinks and does while it goes on", async ({
+    page,
+    world,
+  }) => {
+    await node(page, /^Critic/).press("Enter");
+    const pane = details(page);
+    await expect(pane).toContainText("Running Read papers/paper-1.pdf");
+    await expect(pane).toContainText("Agent turn");
+    await expect(pane).toContainText("Tool used");
+    // What it wrote stands between what it did.
+    await expect(pane).toContainText("Paper 3 has no control group.");
+    const search = pane
+      .getByRole("listitem")
+      .filter({ hasText: "Grep “control group”" });
+    await expect(search).toContainText("papers");
+    await search.getByText("Arguments & target").click();
+    await expect(search).toContainText('"query": "control group"');
+    await search.getByText("Result", { exact: true }).click();
+    await expect(search).toContainText('"matches": 3');
+
+    const running = pane.locator('[aria-current="step"]');
+    await expect(running.last()).toContainText("Read papers/paper-1.pdf");
+    const log = world.shelves[sharedId].activities;
+    const last = log.filter(({ run_id }) => run_id === thirdRun).at(-1);
+    log.push(
+      activity({
+        id: uuid(2399),
+        run_id: thirdRun,
+        harness_kind: "claude_code",
+        sequence: last!.sequence + 1,
+        label: "Bash python check.py",
+        status: "in_progress",
+        started_at: minutes(0),
+        finished_at: null,
+      }),
+    );
+    await catchUp(page);
+    await catchUp(page);
+    await expect(running.last()).toContainText("Bash python check.py");
+  });
+
+  test("folds its lines and the column with their names", async ({ page }) => {
+    const lanes = page.getByRole("group", { name: "Execution timeline" });
+    for (const [group, line] of [
+      [/^Agents \(/, "Critic"],
+      [/^Work Claims \(/, "paper paper-2.pdf"],
+    ] as const) {
+      const head = lanes.getByRole("button", { name: group });
+      const lane = lanes.getByRole("button", { name: line, exact: true });
+      await expect(head).toHaveAttribute("aria-expanded", "true");
+      await head.click();
+      await expect(lane).toHaveCount(0);
+      await head.click();
+      await expect(lane).toBeVisible();
+    }
+    const critic = lanes.getByRole("button", { name: "Critic", exact: true });
+    const width = async () => (await critic.boundingBox())?.width ?? 0;
+    expect(await width()).toBeGreaterThan(80);
+    await page.getByRole("button", { name: "Collapse lane list" }).click();
+    await expect.poll(width).toBeLessThan(40);
+    await page.getByRole("button", { name: "Show lane list" }).click();
+    await expect.poll(width).toBeGreaterThan(80);
+  });
+
   test("can be zoomed and moved without losing anything", async ({ page }) => {
     const box = async () => (await node(page, "You").boundingBox())?.width ?? 0;
     await page.waitForTimeout(800);
@@ -228,6 +296,27 @@ test.describe("the graph of a Task that ended", () => {
   });
 });
 
+test("a dozen Runs and more each have a square of their own", async ({
+  page,
+  world,
+}) => {
+  addRuns(busyTask(world), 16);
+  await page.goto(address);
+  await expect(node(page, /^Reader \d+/)).toHaveCount(15);
+  await expect(node(page, /^Critic/)).toHaveCount(1);
+  // Many circles close to each other are hard to look at.
+  await expect(graph(page).locator("circle")).toHaveCount(0);
+
+  const lanes = page.getByRole("group", { name: "Execution timeline" });
+  const runs = lanes.getByRole("button", { name: /^Reader \d+$/ });
+  await expect(runs).toHaveCount(0);
+  const agents = lanes.getByRole("button", { name: /^Agents \(/ });
+  await expect(agents).toHaveAttribute("aria-expanded", "false");
+  await agents.click();
+  await expect(agents).toHaveAttribute("aria-expanded", "true");
+  await expect(runs).toHaveCount(15);
+});
+
 test("hundreds of Runs stand together by Agent", async ({ page, world }) => {
   crowdedTask(world);
   await page.goto(address);
@@ -248,6 +337,15 @@ test.describe("on a phone", () => {
     ).toBeVisible();
     await expect(graph(page)).toHaveCount(0);
     await expect(page.getByRole("group", { name: "Show as" })).toHaveCount(0);
+    // Without a pane beside the list, the thread opens above it.
+    await page
+      .getByRole("button", { name: "Open action thread" })
+      .nth(2)
+      .click();
+    const thread = page.getByRole("dialog");
+    await expect(thread).toContainText("Running Read papers/paper-1.pdf");
+    await page.keyboard.press("Escape");
+    await expect(thread).toHaveCount(0);
   });
 });
 
@@ -276,6 +374,50 @@ test("the list says what each Run does, and what it lost", async ({
   ).toBeVisible();
   await expect(card("Reader 1")).toBeVisible();
   await expect(card("Goal Judge")).toBeVisible();
+});
+
+test("the list opens the thread of a Run beside it", async ({
+  page,
+  world,
+}) => {
+  busyTask(world);
+  await page.goto(address);
+  await showRuns(page);
+  const open = page
+    .locator("#main")
+    .getByRole("button", { name: "Open action thread" });
+  await expect(open).toHaveCount(4);
+  await open.first().click();
+  await expect(details(page)).toContainText("Model reasoning");
+  await expect(details(page)).toContainText("file_read papers/paper-1.pdf");
+  await page.getByRole("button", { name: "Critic", exact: true }).click();
+  await expect(details(page)).toContainText("Read papers/paper-3.pdf");
+  // The same Run stays open in the graph.
+  await page
+    .getByRole("group", { name: "Show as" })
+    .getByRole("button", { name: "Graph" })
+    .click();
+  await expect(node(page, /^Critic/)).toBeVisible();
+  await expect(details(page)).toContainText("Read papers/paper-3.pdf");
+});
+
+test("each engine carries its own mark", async ({ page, world }) => {
+  const shelf = busyTask(world);
+  shelf.tasks[0].runs[1].engine_kind = "codex";
+  await page.goto(address);
+  const paths = (name: RegExp) =>
+    node(page, name)
+      .locator("path")
+      .evaluateAll((all) => all.map((path) => path.getAttribute("d")));
+  await expect(node(page, /^Critic/)).toBeVisible();
+  expect(await paths(/^Critic/)).toContain(SIMPLE_ICON_PATHS.anthropic);
+  expect(await paths(/^Reader 2/)).toContain(SIMPLE_ICON_PATHS.openai);
+  expect(await paths(/^Reader 1/)).toContain(glyphs.robot);
+  // No letter stands in for a mark.
+  for (const name of [/^Reader 1/, /^Reader 2/, /^Critic/])
+    await expect(
+      node(page, name).locator("text", { hasText: /^[A-Z]$/ }),
+    ).toHaveCount(0);
 });
 
 test("a stalled Run carries a warning, and ended ones are listed apart", async ({
@@ -326,4 +468,57 @@ test("a graph that cannot be read says so, and comes back", async ({
   world.failing.clear();
   await page.locator("#main").getByRole("button", { name: "Retry" }).click();
   await expect(node(page, /^Reader 1/)).toBeVisible();
+});
+
+test("tables, JSON and code open here, and nothing in them runs", async ({
+  page,
+  world,
+}) => {
+  const shelf = busyTask(world);
+  const files = [
+    ["sizes.tsv", "text/tab-separated-values", "paper\tsize, all\none\t40\n"],
+    ["result.json", "application/json", '{"best":2,"why":["evidence"]}'],
+    ["check.py", "text/x-python", 'print("<img src=x onerror=alert(1)>")\n'],
+    ["notes.txt", "text/plain", "one\ntwo\nthree\n"],
+  ] as const;
+  for (const [index, [name, media_type, content]] of files.entries()) {
+    const id = uuid(520 + index);
+    shelf.artifacts.push(
+      artifact({ id, name, media_type, created_at: minutes(-2) }),
+    );
+    world.contents[`${id}@1`] = content;
+  }
+  await page.goto(address);
+  const dialog = page.getByRole("dialog");
+  const open = async (name: string) => {
+    await details(page)
+      .getByRole("button", { name: new RegExp(`^${name}`) })
+      .first()
+      .click();
+    await expect(dialog).toBeVisible();
+  };
+  const close = async () => {
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+  };
+
+  await open("sizes.tsv");
+  // Only a tab separates cells, so the comma stays where it is.
+  await expect(dialog.getByText("size, all", { exact: true })).toBeVisible();
+  await close();
+
+  await open("result.json");
+  await expect(dialog).toContainText('  "best": 2,');
+  await dialog.getByRole("button", { name: "Raw", exact: true }).click();
+  await expect(dialog).toContainText('{"best":2,"why":["evidence"]}');
+  await close();
+
+  await open("check.py");
+  await expect(dialog).toContainText('print("<img src=x onerror=alert(1)>")');
+  await expect(dialog.locator("img")).toHaveCount(0);
+  await close();
+
+  await open("notes.txt");
+  await expect(dialog).toContainText("3 lines");
+  await expect(dialog.getByRole("button", { name: "Copy text" })).toBeVisible();
 });

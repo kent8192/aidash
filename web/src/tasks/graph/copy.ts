@@ -39,9 +39,16 @@ export type GraphCopy = {
   tokensHead: string;
   readHead: string;
   free: string;
-  bars: Record<"active" | "done" | "refused" | "waiting", string>;
+  bars: Record<"active" | "tool" | "done" | "refused" | "waiting", string>;
   barsLabel: string;
   waited: (time: string) => string;
+  // Groups of lanes, and the column with their names
+  agentsGroup: (active: number, total: number) => string;
+  claimsGroup: (held: number, total: number) => string;
+  expandGroup: string;
+  collapseGroup: string;
+  expandSidebar: string;
+  collapseSidebar: string;
   /** What the usual outcomes other than success are called. */
   results: Record<string, string>;
   // How things look at one moment
@@ -182,13 +189,20 @@ export const graphCopy = localized<GraphCopy>(
     readHead: "Data read",
     free: "Unclaimed",
     bars: {
-      active: "Model active",
+      active: "Active",
+      tool: "Running tool",
       done: "Completed",
       refused: "Rejected / failed",
       waiting: "Waiting",
     },
     barsLabel: "Timeline legend",
     waited: (time) => `Idle for ${time}`,
+    agentsGroup: (active, total) => `Agents (${active}/${total})`,
+    claimsGroup: (held, total) => `Work Claims (${held}/${total})`,
+    expandGroup: "Expand rows",
+    collapseGroup: "Collapse rows",
+    expandSidebar: "Show lane list",
+    collapseSidebar: "Collapse lane list",
     results: {
       rejected: "Rejected",
       failed: "Failed",
@@ -205,9 +219,9 @@ export const graphCopy = localized<GraphCopy>(
       failed: "Failed",
     },
     revision: (revision) => `Rev ${revision}`,
-    model: "Model generating",
-    agent: "Agent active",
-    acting: (tool) => `Calling ${tool}`,
+    model: "Model reasoning",
+    agent: "Active",
+    acting: (tool) => `Running ${tool}`,
     stalled: "No recent progress",
     between: "Between turns",
     claim: { held: "Active", released: "Released", lapsed: "Expired" },
@@ -359,13 +373,20 @@ export const graphCopy = localized<GraphCopy>(
     readHead: "読み込み量",
     free: "空き",
     bars: {
-      active: "モデル推論中",
+      active: "行動中",
+      tool: "ツール実行中",
       done: "完了",
       refused: "却下・エラー",
       waiting: "待機中",
     },
     barsLabel: "凡例",
     waited: (time) => `${time} 待機`,
+    agentsGroup: (active, total) => `エージェント一覧（${active}/${total}）`,
+    claimsGroup: (held, total) => `作業ロック（${held}/${total}）`,
+    expandGroup: "一覧を展開",
+    collapseGroup: "一覧を折りたたむ",
+    expandSidebar: "左ペインを表示",
+    collapseSidebar: "左ペインを折りたたむ",
     results: {
       rejected: "却下",
       failed: "失敗",
@@ -382,9 +403,9 @@ export const graphCopy = localized<GraphCopy>(
       failed: "失敗",
     },
     revision: (revision) => `v${revision}`,
-    model: "モデル生成中",
-    agent: "エージェント実行中",
-    acting: (tool) => `${tool} を呼び出し中`,
+    model: "モデル推論中",
+    agent: "行動中",
+    acting: (tool) => `ツール実行中: ${tool}`,
     stalled: "進捗停滞中",
     between: "ターン待機中",
     claim: { held: "ロック中", released: "解放済み", lapsed: "期限切れ" },

@@ -9,7 +9,10 @@ export type FilePreviewKind =
   | "svg"
   | "markdown"
   | "csv"
+  | "tsv"
   | "xlsx"
+  | "json"
+  | "text"
   | "pdf"
   | "html"
   | "unsupported";
@@ -34,6 +37,28 @@ const csvMediaTypes = new Set([
   "application/x-csv",
 ]);
 
+const jsonMediaTypes = new Set(["application/json", "application/ld+json"]);
+
+/**
+ * Plain text and what is written in it. These say little about the file, so a
+ * known extension counts first.
+ */
+const textMediaTypes = new Set([
+  "text/plain",
+  "application/x-ndjson",
+  "application/yaml",
+  "text/yaml",
+  "application/toml",
+  "text/xml",
+  "application/xml",
+]);
+
+const textExtensions = [
+  ...["txt", "log", "jsonl", "yaml", "yml", "toml", "xml"],
+  ...["py", "ts", "tsx", "js", "mjs", "cjs", "rs", "go", "sh", "sql", "css"],
+  ...["ini", "cfg"],
+];
+
 const htmlMediaTypes = new Set(["text/html", "application/xhtml+xml"]);
 
 const xlsxMediaType =
@@ -57,10 +82,13 @@ const extensionKinds: Record<string, FilePreviewKind> = {
   md: "markdown",
   markdown: "markdown",
   csv: "csv",
+  tsv: "tsv",
   xlsx: "xlsx",
+  json: "json",
   htm: "html",
   html: "html",
   pdf: "pdf",
+  ...Object.fromEntries(textExtensions.map((name) => [name, "text" as const])),
 };
 
 export function normalizeMediaType(mediaType: string): string {
@@ -90,6 +118,8 @@ function kindForMediaType(mediaType: string): FilePreviewKind | null {
   if (mediaType.startsWith("video/")) return "video";
   if (markdownMediaTypes.has(mediaType)) return "markdown";
   if (csvMediaTypes.has(mediaType)) return "csv";
+  if (mediaType === "text/tab-separated-values") return "tsv";
+  if (jsonMediaTypes.has(mediaType)) return "json";
   if (mediaType === xlsxMediaType) return "xlsx";
   return null;
 }
@@ -105,10 +135,15 @@ export function classifyFilePreview(
   mediaType: string,
 ): FilePreviewKind {
   const normalized = normalizeMediaType(mediaType);
+  // Browsers take TypeScript for an MPEG transport stream, which none can play.
+  if (normalized === "video/mp2t" && fileExtension(fileName) === "ts")
+    return "text";
   const byMediaType = kindForMediaType(normalized);
   if (byMediaType) return byMediaType;
   if (videoMediaType(fileName, mediaType)) return "video";
   const byExtension = extensionKinds[fileExtension(fileName)];
   if (byExtension) return byExtension;
+  if (textMediaTypes.has(normalized) || /\.env\.example$/i.test(fileName))
+    return "text";
   return "unsupported";
 }

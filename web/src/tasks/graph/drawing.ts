@@ -1,8 +1,8 @@
-import { arc, type Selection } from "d3";
+import type { Selection } from "d3";
 import { LEASE_MS } from "../claims-model";
 import type { RunEngine } from "../context";
 import type { Figure } from "./cast";
-import { type Box, type Layout, type Place } from "./layout";
+import { HUB_CORNER, type Box, type Layout, type Place } from "./layout";
 import type { Look } from "./look";
 import { arrows, glyphs, shapes, signOf } from "./marks";
 import { layers, TASK } from "./story";
@@ -19,17 +19,6 @@ type Drawn = { figure: Figure; place: Place; box: Box };
 export function drawDefinitions(
   defs: Selection<SVGDefsElement, unknown, null, undefined>,
 ): void {
-  const glow = defs.append("radialGradient").attr("id", "task-graph-glow");
-  for (const [offset, opacity] of [
-    [0.3, 0.55],
-    [0.62, 0.16],
-    [1, 0],
-  ])
-    glow
-      .append("stop")
-      .attr("class", "glow-stop")
-      .attr("offset", offset)
-      .attr("stop-opacity", opacity);
   for (const layer of layers)
     defs
       .append("marker")
@@ -45,7 +34,12 @@ export function drawDefinitions(
 }
 
 /** The Agents whose Runs have no room for names. */
-export function drawBack(back: One, { sectors }: Layout, words: Words): void {
+export function drawBack(
+  back: One,
+  { sectors }: Layout,
+  words: Words,
+  measure: Measure,
+): void {
   back
     .selectAll("text")
     .data(sectors)
@@ -53,7 +47,9 @@ export function drawBack(back: One, { sectors }: Layout, words: Words): void {
     .attr("class", "sector")
     .attr("x", ({ at }) => at.x)
     .attr("y", ({ at, side }) => at.y + (side === "above" ? 0 : 8))
-    .text(({ agent }) => words.agentOf(agent));
+    .text(({ agent, room }) =>
+      cut(words.agentOf(agent), room, 11, 400, measure),
+    );
 }
 
 /** What a single figure is, in the words of the stylesheet. */
@@ -78,12 +74,20 @@ export function drawFigure(
   group.selectAll("*").remove();
   const add = (name: string, className: string) =>
     group.append(name).attr("class", className);
+  /** A square around the middle. */
+  const square = (className: string, size: number, corner: number) =>
+    add("rect", className)
+      .attr("x", -size / 2)
+      .attr("y", -size / 2)
+      .attr("width", size)
+      .attr("height", size)
+      .attr("rx", corner);
   const part = figure.crowd ? "crowd" : partOf(figure);
   const [node] = figure.members;
 
   if (node.kind === "run" && !figure.crowd) {
-    add("circle", "halo").attr("r", 38);
-    add("circle", "ping").attr("r", 16);
+    square("halo", 42, 11);
+    square("ping", 30, 6);
   }
   switch (part) {
     case "crowd": {
@@ -104,37 +108,31 @@ export function drawFigure(
       break;
     }
     case "task":
-      add("circle", "shape").attr("r", 38);
-      add("path", "gauge-track").attr("d", ring(1));
-      add("path", "gauge");
+      square("shape", box.w, HUB_CORNER);
+      add("path", "gauge-track").attr("d", frame);
+      // Its length counts as 1, so that a dash is a share of the way around.
+      add("path", "gauge").attr("d", frame).attr("pathLength", 1);
       add("text", "status");
       add("text", "goal").attr("y", 14);
       break;
     case "person":
-      add("rect", "shape")
-        .attr("x", -16)
-        .attr("y", -16)
-        .attr("width", 32)
-        .attr("height", 32)
-        .attr("rx", 9);
+      square("shape", 32, 9);
       add("path", "glyph solid").attr("d", glyphs.person);
       break;
     case "run":
     case "judge": {
       if (part === "judge") add("path", "shape").attr("d", shapes.shield);
-      else add("circle", "shape").attr("r", 15);
+      else square("shape", 28, 5);
       const sign = signOf(engine);
       if (sign.kind === "logo")
         add("path", "glyph solid")
           .attr("transform", "translate(-7,-7) scale(0.583)")
           .attr("d", sign.path);
-      else if (sign.kind === "letter")
-        add("text", "letter").attr("y", 4.5).text(sign.letter);
-      else add("path", "glyph").attr("d", glyphs.chip);
+      else add("path", "glyph").attr("d", glyphs.robot);
       break;
     }
     case "dreaming":
-      add("circle", "shape").attr("r", 15);
+      square("shape", 28, 5);
       add("path", "glyph solid").attr("d", glyphs.moon);
       break;
     case "claim":
@@ -173,12 +171,18 @@ export function drawFigure(
     .attr("y", -box.h / 2 - 5)
     .attr("width", box.w + 10)
     .attr("height", box.h + 10)
-    .attr("rx", part === "task" ? box.w / 2 + 5 : 10);
+    .attr("rx", part === "task" ? HUB_CORNER + 5 : 10);
   const badge = add("g", "badge").attr(
     "transform",
     part === "artifact" ? "translate(10,-12)" : "translate(12,-12)",
   );
-  badge.append("circle").attr("r", 7);
+  badge
+    .append("rect")
+    .attr("x", -7)
+    .attr("y", -7)
+    .attr("width", 14)
+    .attr("height", 14)
+    .attr("rx", 3.5);
   badge.append("path");
   add("text", "name");
   add("text", "note");
@@ -272,14 +276,16 @@ export function drawLease(
     );
 }
 
-const gauge = arc<number>()
-  .innerRadius(41)
-  .outerRadius(43.5)
-  .startAngle(0)
-  .endAngle((part) => 2 * Math.PI * part)
-  .cornerRadius(1.25);
-const ring = (part: number) => gauge(part);
-/** The Task itself: its state, and how many of its Runs work right now. */
+/** The way around the Task, clockwise from the middle of its upper side. */
+const frame = (() => {
+  const half = 42.5;
+  const corner = HUB_CORNER + 4.5;
+  const side = half - corner;
+  const turn = (x: number, y: number) =>
+    `a${corner} ${corner} 0 0 1 ${x * corner} ${y * corner}`;
+  return `M0 ${-half}h${side}${turn(1, 1)}v${2 * side}${turn(-1, 1)}h${-2 * side}${turn(-1, -1)}v${-2 * side}${turn(1, -1)}Z`;
+})();
+/** The Task itself: its state, and which share of its Runs is at work. */
 export function drawHub(
   group: One,
   [status, goal]: readonly [status: string, goal: string],
@@ -290,7 +296,10 @@ export function drawHub(
     .attr("y", goal ? 0 : 4.5)
     .text(status);
   group.select(".goal").text(goal);
-  group.select(".gauge").attr("d", busy > 0 ? ring(busy) : null);
+  group
+    .select(".gauge")
+    .attr("stroke-dasharray", `${busy} 1`)
+    .attr("display", busy > 0 ? null : "none");
 }
 
 // Room for words -----------------------------------------------------------

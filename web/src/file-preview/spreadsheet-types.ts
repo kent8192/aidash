@@ -19,7 +19,7 @@ export interface SpreadsheetSheet {
   merges: SpreadsheetMerge[];
 }
 
-export type SpreadsheetKind = "csv" | "xlsx";
+export type SpreadsheetKind = "csv" | "tsv" | "xlsx";
 
 export interface SpreadsheetWorkbook {
   kind: SpreadsheetKind;

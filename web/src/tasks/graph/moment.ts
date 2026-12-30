@@ -13,13 +13,13 @@ import type {
   RunNode,
   Story,
 } from "./story.ts";
-import { last, type Turn } from "./turns.ts";
+import { isAction, last, type Turn } from "./turns.ts";
 
 /** What a Run does at some moment after it joined. */
 export type RunMoment =
   /** Its model works. */
   | { state: "thinking"; turn: Turn }
-  /** A tool works for it. */
+  /** A tool works for it, in the middle of a turn or after a call. */
   | { state: "acting"; tool: string }
   | { state: "waiting"; reason: RunWaitReason }
   /** It was warned that nothing new came from it. */
@@ -36,14 +36,16 @@ export function runAt(node: RunNode, at: number): RunMoment {
   const { run, ended, turns, steps, waits } = node;
   if (ended !== null && at >= ended)
     return { state: "ended", phase: run.phase };
+  const tool = last(steps, (step) => isAction(step) && covers(step, at));
   const turn = turnAt(node, at);
-  if (turn) return { state: "thinking", turn };
+  if (turn)
+    // A turn goes on while its tools work, so the tool says more.
+    return tool
+      ? { state: "acting", tool: tool.label }
+      : { state: "thinking", turn };
+  // Between turns, a call that needs a person's consent only waits for it.
   const wait = waits.find((entry) => covers(entry, at));
   if (wait) return { state: "waiting", reason: wait.reason };
-  const tool = last(
-    steps,
-    (step) => step.kind === "tool_call" && covers(step, at),
-  );
   if (tool) return { state: "acting", tool: tool.label };
   const warned = run.stall_warned_at && Date.parse(run.stall_warned_at);
   // Until its model was asked again.
@@ -54,6 +56,11 @@ export function runAt(node: RunNode, at: number): RunMoment {
   )
     return { state: "stalled" };
   return { state: "between" };
+}
+/** Whether its model or a tool works for it right now. */
+export function isBusyAt(node: RunNode, at: number): boolean {
+  const { state } = runAt(node, at);
+  return state === "thinking" || state === "acting";
 }
 /** The call or turn in which the model works; the innermost one of several. */
 export function turnAt({ turns }: RunNode, at: number): Turn | undefined {
@@ -95,6 +102,14 @@ export function isPending(
   return settled === null || at < settled;
 }
 
+/** Those of some nodes that had entered the story by then. */
+export function joinedBy<Node extends { born: number }>(
+  nodes: readonly Node[],
+  at: number,
+): Node[] {
+  return nodes.filter(({ born }) => born <= at);
+}
+
 /** What the Task as a whole is doing, in one word. */
 export type TaskMoment =
   | "working"
@@ -105,19 +120,19 @@ export type TaskMoment =
   | "stopped"
   | "failed";
 type Totals = {
-  /** Runs that take part, and those whose model works right now. */
+  /** Runs that take part, and those whose model or tool works right now. */
   present: number;
-  thinking: number;
+  busy: number;
 };
-export function presentAt({ runs }: Story, at: number): Totals {
+export function presentAt({ runs }: Pick<Story, "runs">, at: number): Totals {
   let present = 0;
-  let thinking = 0;
+  let busy = 0;
   for (const node of runs) {
     if (node.born > at || (node.ended !== null && node.ended <= at)) continue;
     present += 1;
-    if (turnAt(node, at)) thinking += 1;
+    if (isBusyAt(node, at)) busy += 1;
   }
-  return { present, thinking };
+  return { present, busy };
 }
 export function taskAt(story: Story, at: number): TaskMoment {
   const { task, closed, nodes } = story;
@@ -137,7 +152,7 @@ export function taskAt(story: Story, at: number): TaskMoment {
     if (node.kind === "question" || node.kind === "consent")
       waiting ||= isPending(node, at);
   }
-  if (presentAt(story, at).thinking > 0) return "working";
+  if (presentAt(story, at).busy > 0) return "working";
   return waiting ? "waiting" : "quiet";
 }
 

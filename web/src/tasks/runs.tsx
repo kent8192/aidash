@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { Activity } from "lucide-react";
 import { useMemo, useState } from "react";
 import { EngineMark, useEngineName } from "../agents/engine-mark";
 import { queries } from "../api/queries";
@@ -23,6 +24,7 @@ import { useWorkspace } from "../workspaces/context";
 import { heldClaims } from "./claims-model";
 import { useTask } from "./context";
 import { useRunState } from "./copy";
+import { detailsCopy } from "./graph/details-copy";
 import { isWorking, runTone, scratchState, type ScratchState } from "./model";
 
 const text = localized<{
@@ -105,8 +107,16 @@ const text = localized<{
   },
 );
 
+type Threads = {
+  /** Whether a thread has a place beside the list. */
+  beside: boolean;
+  /** The Run whose thread is shown. */
+  thread: string | null;
+  showThread: (run: string | null) => void;
+};
+
 /** Who works on the Task, who did, and how each of them is doing. */
-export function RunsView() {
+export function RunsView(threads: Threads) {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { task, open } = useTask();
@@ -130,12 +140,12 @@ export function RunsView() {
     <div className="grid max-w-4xl grid-cols-[minmax(0,1fr)] gap-6">
       {working.length > 0 && (
         <Section title={copy.working} description={copy.workingHelp}>
-          <RunList runs={working} held={held} now={now} />
+          <RunList runs={working} held={held} now={now} {...threads} />
         </Section>
       )}
       {ended.length > 0 && (
         <Section title={copy.ended}>
-          <RunList runs={ended} held={held} now={now} />
+          <RunList runs={ended} held={held} now={now} {...threads} />
         </Section>
       )}
       <CallHistory />
@@ -149,7 +159,8 @@ function RunList({
   runs,
   held,
   now,
-}: {
+  ...threads
+}: Threads & {
   runs: TaskRun[];
   held: ReadonlyMap<string, WorkClaim[]>;
   now: number;
@@ -168,7 +179,13 @@ function RunList({
             claims={held.get(run.id) ?? []}
             now={now}
             open={run.id === opened}
-            toggle={() => setOpened(run.id === opened ? undefined : run.id)}
+            toggle={() => {
+              const opens = run.id !== opened;
+              setOpened(opens ? run.id : undefined);
+              // Without a place beside, it would cover what was just opened.
+              if (opens && threads.beside) threads.showThread(run.id);
+            }}
+            {...threads}
           />
         ))}
       </RowList>
@@ -193,7 +210,9 @@ function RunRow({
   now,
   open,
   toggle,
-}: {
+  thread,
+  showThread,
+}: Threads & {
   run: TaskRun;
   claims: WorkClaim[];
   now: number;
@@ -201,10 +220,11 @@ function RunRow({
   toggle: () => void;
 }) {
   const copy = useCopy(text);
+  const { openThread } = useCopy(detailsCopy);
   const { locale } = useI18n();
   const stateOf = useRunState();
   const engineName = useEngineName();
-  const { runName, engineOf } = useTask();
+  const { runName } = useTask();
   const working = isWorking(run);
   const work = claims
     .map((claim) => `${claim.resource_kind} ${claim.resource_key}`)
@@ -212,13 +232,7 @@ function RunRow({
   return (
     <FoldRow
       name={runName(run.id)}
-      mark={
-        <EngineMark
-          kind={run.engine_kind}
-          provider={engineOf(run.id)?.provider}
-          className="size-4 shrink-0"
-        />
-      }
+      mark={<EngineMark kind={run.engine_kind} />}
       aside={
         working
           ? formatRelative(run.last_progress_at, now, locale)
@@ -238,6 +252,20 @@ function RunRow({
           : run.is_task_local_specialist
             ? copy.specialist
             : undefined
+      }
+      end={
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-pressed={thread === run.id}
+          title={openThread}
+          className="aria-pressed:bg-raised aria-pressed:text-foreground"
+          onClick={() => showThread(thread === run.id ? null : run.id)}
+        >
+          <Activity aria-hidden />
+          <span className="max-lg:sr-only">{openThread}</span>
+        </Button>
       }
       open={open}
       toggle={toggle}

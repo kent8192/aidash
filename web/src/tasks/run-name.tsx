@@ -16,11 +16,7 @@ export function RunName({ id, className }: { id: string; className?: string }) {
     >
       {engine && (
         <span title={engineName(engine.kind)} className="shrink-0">
-          <EngineMark
-            kind={engine.kind}
-            provider={engine.provider}
-            className="size-3.5"
-          />
+          <EngineMark kind={engine.kind} className="size-3.5" />
         </span>
       )}
       <span className="min-w-0 truncate">{runName(id)}</span>

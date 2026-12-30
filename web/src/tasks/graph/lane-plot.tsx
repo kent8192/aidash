@@ -3,7 +3,14 @@ import { memo, type ReactNode } from "react";
 import type { Judgment } from "../../api/types";
 import { cn } from "../../lib/utils";
 import type { Axis } from "./axis";
-import { barsOf, densityOf, ticksOf, workOf, type LaneRow } from "./lanes";
+import {
+  barsOf,
+  densityOf,
+  ticksOf,
+  toolSpansOf,
+  workOf,
+  type LaneRow,
+} from "./lanes";
 import type { Badge } from "./look";
 import { badges } from "./marks";
 import type { Layer, RunNode, Story } from "./story";
@@ -11,10 +18,11 @@ import type { Layer, RunNode, Story } from "./story";
 export const heights: Record<LaneRow["kind"], number> = {
   presence: 34,
   people: 20,
+  runs: 30,
+  agent: 26,
   run: 20,
-  agent: 30,
+  claims: 30,
   claim: 18,
-  claims: 26,
   judge: 22,
 };
 
@@ -57,6 +65,7 @@ function plotOf(
   switch (row.kind) {
     case "presence":
       return <RunCounts runs={story.runs} {...{ axis, until, height }} />;
+    case "runs":
     case "agent":
       return <RunCounts runs={row.nodes} {...{ axis, until, height }} />;
     case "people":
@@ -134,7 +143,7 @@ const outline = (levels: number[], most: number, height: number) =>
     .y1((level) => height - 1 - (level / most) * (height - 5))
     .curve(curveStepAfter)(levels) ?? undefined;
 
-/** How many Runs took part, and in how many of them the model worked. */
+/** How many Runs took part, how many of them worked, and with tools. */
 function RunCounts({
   runs,
   axis,
@@ -157,11 +166,25 @@ function RunCounts({
         d={outline(densityOf(runs.flatMap(workOf), axis, until), most, height)}
         className="fill-brand-mark/55"
       />
+      <path
+        d={outline(
+          densityOf(runs.flatMap(toolSpansOf), axis, until),
+          most,
+          height,
+        )}
+        className="fill-(--graph-tool)"
+      />
     </>
   );
 }
 
-/** One line for a Run: when it took part, worked, waited or was refused. */
+/** How a tool shows on the line of its Run: lower than the turn around it. */
+export const TOOL_BAR = 5;
+
+/**
+ * One line for a Run: when it took part, worked, used a tool, waited or was
+ * refused.
+ */
 function RunBars({
   runs,
   axis,
@@ -172,7 +195,8 @@ function RunBars({
     spans: { from: number; until: number | null }[],
     y: number,
     size: number,
-  ) => barsOf(spans, axis, until, { y: height - y, height: size });
+    least?: number,
+  ) => barsOf(spans, axis, until, { y: height - y, height: size, least });
   return (
     <>
       <path
@@ -194,6 +218,11 @@ function RunBars({
       <path
         d={bars(runs.flatMap(workOf), 10, 7)}
         className="fill-brand-mark/50"
+      />
+      <path
+        // Most tools take no time that could be seen.
+        d={bars(runs.flatMap(toolSpansOf), 3 + TOOL_BAR, TOOL_BAR, 3)}
+        className="tool-bar fill-(--graph-tool)"
       />
       <path
         d={bars(
@@ -277,8 +306,12 @@ function Judgments({
           />
           {look.badge && room && (
             <g transform={`translate(${x},7)`}>
-              <circle
-                r={6}
+              <rect
+                x={-6}
+                y={-6}
+                width={12}
+                height={12}
+                rx={3}
                 strokeWidth={1.5}
                 className={cn(look.sign, "stroke-background")}
               />

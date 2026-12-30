@@ -7,7 +7,7 @@ import { alone } from "./cast";
 import { graphCopy } from "./copy";
 import type { LaneRow } from "./lanes";
 import { lookOf } from "./look";
-import { claimAt, isPending, presentAt, turnAt } from "./moment";
+import { claimAt, isPending, joinedBy, presentAt, turnAt } from "./moment";
 import type { Story, StoryNode } from "./story";
 import { last } from "./turns";
 import { workOf as nameOfWork, type Words } from "./words";
@@ -45,15 +45,18 @@ export function useLaneTip(story: Story, words: Words, axis: Axis) {
     };
     switch (row.kind) {
       case "presence": {
-        const { present, thinking } = presentAt(story, at);
-        return says(copy.present, copy.busy(thinking, present));
+        const { present, busy } = presentAt(story, at);
+        return says(copy.present, copy.busy(busy, present));
       }
+      case "runs":
       case "agent": {
-        const { present, thinking } = presentAt(
-          { ...story, runs: row.nodes },
-          at,
+        const { present, busy } = presentAt({ runs: row.nodes }, at);
+        return says(
+          row.kind === "agent"
+            ? agentName(row.agent)
+            : copy.agentsGroup(present, joinedBy(row.nodes, at).length),
+          copy.busy(busy, present),
         );
-        return says(agentName(row.agent), copy.busy(thinking, present));
       }
       case "people": {
         const ask = last(
@@ -83,7 +86,7 @@ export function useLaneTip(story: Story, words: Words, axis: Axis) {
         );
       }
       case "claims": {
-        const taken = row.nodes.filter(({ born }) => born <= at);
+        const taken = joinedBy(row.nodes, at);
         const held = taken.filter((node) => claimAt(node, at).state === "held");
         return says(copy.claims, copy.held(held.length, taken.length));
       }

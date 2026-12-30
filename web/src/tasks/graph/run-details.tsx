@@ -1,0 +1,508 @@
+import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
+import {
+  Bell,
+  Cpu,
+  FileText,
+  ListTodo,
+  MessageSquare,
+  Network,
+  Wrench,
+  type LucideIcon,
+} from "lucide-react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEngineName } from "../../agents/engine-mark";
+import { queries } from "../../api/queries";
+import { Loaded } from "../../components/form";
+import {
+  Disclosure,
+  Facts,
+  Hint,
+  InspectorSection,
+  Pre,
+  StateBadge,
+} from "../../components/patterns";
+import { Button } from "../../components/ui/button";
+import { MarkdownText } from "../../file-preview/markdown-preview";
+import { formatBytes, formatDuration } from "../../format";
+import { prettyJson } from "../../json";
+import { cn } from "../../lib/utils";
+import { useCopy, useI18n } from "../../ui";
+import { useWorkspace } from "../../workspaces/context";
+import { refOf } from "../artifacts-model";
+import { taskWords } from "../copy";
+import { ArtifactLinks, MessageBody } from "../message";
+import { TechnicalDetails } from "../runs";
+import { alone } from "./cast";
+import { detailsCopy } from "./details-copy";
+import { NodeLink, useUsedFacts, type DetailsProps } from "./details-parts";
+import "./graph.css";
+import { lookOf, toneOf } from "./look";
+import { claimAt } from "./moment";
+import type { ClaimNode, RunNode } from "./story";
+import { payloadOf, threadOf, type ThreadEntry } from "./thread";
+import { last, usedAt } from "./turns";
+import { workOf } from "./words";
+
+type RunProps = DetailsProps & { node: RunNode };
+
+/** What a Run does right now, all that it did before, and what it holds. */
+export function RunDetails(props: RunProps) {
+  const { node, story, words, at, pick } = props;
+  const copy = useCopy(detailsCopy);
+  const task = useCopy(taskWords);
+  const { locale } = useI18n();
+  const engineName = useEngineName();
+  const usedFacts = useUsedFacts();
+  const { run, waits, tally } = node;
+  const thread = threadOf(node, story, at);
+  const held = story.nodes.filter(
+    (other): other is ClaimNode =>
+      other.kind === "claim" &&
+      other.born <= at &&
+      claimAt(other, at).state === "held" &&
+      claimAt(other, at).grant.holder === run.id,
+  );
+  const published = story.events.flatMap((event) =>
+    event.verb === "published" && event.from === run.id && event.at <= at
+      ? [{ ...refOf(event.artifact), name: event.artifact.name }]
+      : [],
+  );
+  const waited = waits.filter(({ from }) => from <= at);
+  return (
+    <>
+      <NowBar {...props} thread={thread} />
+      <InspectorSection title={copy.did} count={thread.length}>
+        {thread.length === 0 ? (
+          <Hint>{copy.nothing}</Hint>
+        ) : (
+          <Thread {...props} entries={thread} />
+        )}
+      </InspectorSection>
+      {held.length > 0 && (
+        <InspectorSection title={copy.holds}>
+          <ul className="grid gap-1 text-xs">
+            {held.map((claim) => (
+              <li key={claim.id} className="min-w-0">
+                <NodeLink id={claim.id} pick={pick}>
+                  {workOf(claim.claim)}
+                </NodeLink>
+              </li>
+            ))}
+          </ul>
+        </InspectorSection>
+      )}
+      {waited.length > 0 && (
+        <InspectorSection title={copy.waited}>
+          <ul className="grid gap-1 text-xs">
+            {waited.map(({ from, until, reason }) => (
+              <li key={from} className="flex min-w-0 gap-2">
+                <time className="shrink-0 font-mono text-[11px] leading-[18px] text-faint">
+                  {words.clock(from)}
+                </time>
+                <span className="min-w-0 flex-1">{task.wait[reason]}</span>
+                <span className="shrink-0 text-faint">
+                  {formatDuration(Math.min(until ?? at, at) - from, locale)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </InspectorSection>
+      )}
+      {published.length > 0 && (
+        <InspectorSection title={copy.published}>
+          <ArtifactLinks refs={published} />
+        </InspectorSection>
+      )}
+      {run.role_kind === "dreaming" && <DreamingNotes story={story} />}
+      <InspectorSection title={copy.engine}>
+        <Facts
+          items={[
+            [copy.engine, engineName(run.engine_kind)],
+            ...usedFacts(usedAt(tally, at)),
+          ]}
+        />
+      </InspectorSection>
+      <div className="border-b border-border px-4 py-3">
+        <TechnicalDetails run={run} />
+      </div>
+    </>
+  );
+}
+
+const isGoingOn = ({ from, until }: ThreadEntry, at: number): boolean =>
+  from <= at && (until === null || at < until);
+
+/** A square that beats while something goes on. */
+function Pulse() {
+  return (
+    <span
+      aria-hidden
+      className="size-2 shrink-0 rounded-[2px] bg-current motion-safe:animate-pulse"
+    />
+  );
+}
+
+/** What the Run does at this moment, for how long, and what it used so far. */
+function NowBar({
+  node,
+  story,
+  words,
+  at,
+  live,
+  thread,
+}: RunProps & { thread: ThreadEntry[] }) {
+  const copy = useCopy(detailsCopy);
+  const { locale } = useI18n();
+  const engineName = useEngineName();
+  const counts = new Intl.NumberFormat(locale, {
+    notation: "compact",
+    maximumFractionDigits: 1,
+  });
+  const figure = alone(node);
+  const look = lookOf(figure, at, story);
+  const current = last(thread, (entry) => isGoingOn(entry, at));
+  const { input, output, bytes } = usedAt(node.tally, at);
+  const working = node.ended === null || at < node.ended;
+  return (
+    <div className="grid gap-1.5 border-b border-border px-4 py-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+        <StateBadge
+          tone={toneOf(look)}
+          className="h-auto min-w-0 whitespace-normal py-0.5 [overflow-wrap:anywhere]"
+        >
+          {words.state(figure, look, at)}
+        </StateBadge>
+        {current && (
+          <span className="font-mono text-[11px] text-faint tabular">
+            {formatDuration(at - current.from, locale)}
+          </span>
+        )}
+        {live && working && (
+          <span className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-brand">
+            <Pulse />
+            {copy.threadLive}
+          </span>
+        )}
+      </div>
+      <p className="flex flex-wrap gap-x-2.5 text-[11px] text-faint">
+        <span>{engineName(node.run.engine_kind)}</span>
+        {input + output > 0 && (
+          <span>
+            {copy.tokenPair(counts.format(input), counts.format(output))}
+          </span>
+        )}
+        {bytes > 0 && <span>{formatBytes(bytes, locale)}</span>}
+      </p>
+    </div>
+  );
+}
+
+const PAGE = 100;
+/** Nearer to the end than this, someone reads along. */
+const NEAR_END = 32;
+
+/** Grows at its end, and stays there for whoever reads along. */
+function Thread({
+  entries,
+  ...props
+}: DetailsProps & { entries: ThreadEntry[] }) {
+  const copy = useCopy(detailsCopy);
+  const [most, setMost] = useState(PAGE);
+  const box = useRef<HTMLDivElement>(null);
+  const follows = useRef(true);
+  const hidden = Math.max(0, entries.length - most);
+  const newest = entries[entries.length - 1];
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (element && follows.current) element.scrollTop = element.scrollHeight;
+  }, [entries.length, newest.id, newest.until]);
+  return (
+    <div
+      ref={box}
+      onScroll={({
+        currentTarget: { scrollHeight, scrollTop, clientHeight },
+      }) => {
+        follows.current = scrollHeight - scrollTop - clientHeight < NEAR_END;
+      }}
+      className="-mx-4 max-h-[62vh] min-w-0 overflow-y-auto overscroll-contain px-4"
+    >
+      {hidden > 0 && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => setMost(most + PAGE)}
+        >
+          {copy.more(Math.min(hidden, PAGE))}
+        </Button>
+      )}
+      <ol className="grid min-w-0 grid-cols-[minmax(0,1fr)]">
+        {entries.slice(hidden).map((entry) => (
+          <Entry key={entry.id} entry={entry} {...props} />
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+type Kind = {
+  icon: LucideIcon;
+  tint: string;
+  name:
+    | "kindInference"
+    | "kindExternalTurn"
+    | "kindTool"
+    | "kindCoordination"
+    | "kindRead"
+    | "kindPlan"
+    | "kindNotice"
+    | "kindMessage";
+};
+const message: Kind = {
+  icon: MessageSquare,
+  tint: "text-graph-board",
+  name: "kindMessage",
+};
+const coordination: Kind = {
+  icon: Network,
+  tint: "text-graph-claim",
+  name: "kindCoordination",
+};
+const kinds: Record<
+  | Extract<ThreadEntry, { of: "turn" }>["turn"]["kind"]
+  | Extract<ThreadEntry, { of: "step" }>["step"]["kind"],
+  Kind
+> = {
+  call: { icon: Cpu, tint: "text-brand", name: "kindInference" },
+  turn: { icon: Cpu, tint: "text-brand", name: "kindExternalTurn" },
+  tool_call: { icon: Wrench, tint: "text-(--graph-tool)", name: "kindTool" },
+  coordination_call: coordination,
+  source_read: {
+    icon: FileText,
+    tint: "text-graph-artifact",
+    name: "kindRead",
+  },
+  plan_update: {
+    icon: ListTodo,
+    tint: "text-muted-foreground",
+    name: "kindPlan",
+  },
+  notice_delivered: { icon: Bell, tint: "text-warning", name: "kindNotice" },
+};
+function kindOf(entry: ThreadEntry): Kind {
+  switch (entry.of) {
+    case "turn":
+      return kinds[entry.turn.kind];
+    case "step":
+      return kinds[entry.step.kind];
+    case "message":
+      return message;
+    case "event":
+      return coordination;
+  }
+}
+
+function Entry({ entry, ...props }: DetailsProps & { entry: ThreadEntry }) {
+  const { words, at } = props;
+  const copy = useCopy(detailsCopy);
+  const { icon: Icon, tint, name } = kindOf(entry);
+  const active = isGoingOn(entry, at);
+  return (
+    <li
+      aria-current={active ? "step" : undefined}
+      className={cn(
+        "grid min-w-0 grid-cols-[20px_minmax(0,1fr)] gap-x-2.5 border-t border-border py-2.5 text-xs first:border-t-0",
+        active && "-mx-2 rounded-md border-transparent bg-raised px-2",
+      )}
+    >
+      <span
+        className={cn(
+          "grid size-5 place-items-center rounded border border-current",
+          tint,
+        )}
+      >
+        <Icon aria-hidden className="size-3" />
+      </span>
+      <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-1">
+        <div className="flex min-h-5 min-w-0 items-center gap-2">
+          <span className="font-medium">{copy[name]}</span>
+          {active && (
+            <span className={tint}>
+              <Pulse />
+            </span>
+          )}
+          <time className="ml-auto shrink-0 font-mono text-[11px] text-faint tabular">
+            {words.clock(entry.from)}
+          </time>
+        </div>
+        <EntryBody entry={entry} active={active} {...props} />
+      </div>
+    </li>
+  );
+}
+
+/** A few quiet facts below what happened. */
+function Took({
+  children,
+  result,
+  refused,
+}: {
+  children: (string | false)[];
+  result: string;
+  refused: boolean;
+}) {
+  return (
+    <p className="flex flex-wrap gap-x-2.5 text-[11px] text-faint empty:hidden">
+      {children.filter(Boolean).map((part) => (
+        <span key={String(part)}>{part}</span>
+      ))}
+      {result && (
+        <span className={cn(refused && "text-destructive")}>{result}</span>
+      )}
+    </p>
+  );
+}
+
+function EntryBody({
+  entry,
+  active,
+  story,
+  words,
+  at,
+}: DetailsProps & { entry: ThreadEntry; active: boolean }): ReactNode {
+  const copy = useCopy(detailsCopy);
+  const { locale } = useI18n();
+  const lasted = formatDuration(
+    Math.min(entry.until ?? at, at) - entry.from,
+    locale,
+  );
+  switch (entry.of) {
+    case "turn": {
+      const { label, input, output, bytes, status, refused } = entry.turn;
+      const count = (value: number | null) =>
+        value === null ? "–" : new Intl.NumberFormat(locale).format(value);
+      return (
+        <>
+          <p className="text-muted-foreground [overflow-wrap:anywhere]">
+            {active && `${copy.inFlightInference} · `}
+            {label}
+          </p>
+          <Took
+            result={active ? "" : words.result(status)}
+            refused={refused && !active}
+          >
+            {[
+              lasted,
+              !active &&
+                (input !== null || output !== null) &&
+                copy.tokenPair(count(input), count(output)),
+              bytes > 0 && `${copy.read}: ${formatBytes(bytes, locale)}`,
+            ]}
+          </Took>
+        </>
+      );
+    }
+    case "step": {
+      const { step } = entry;
+      const { target, input, output } = payloadOf(step);
+      const source = story.node.get(String(step.payload.artifact_id));
+      const about = [source?.kind === "artifact" && source.name, target]
+        .filter(Boolean)
+        .join(" · ");
+      return (
+        <>
+          <p className="[overflow-wrap:anywhere]">
+            {active ? copy.inFlightTool(step.label) : step.label}
+          </p>
+          {about && (
+            <p className="line-clamp-3 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+              {about}
+            </p>
+          )}
+          <Took
+            result={active ? "" : words.result(step.status)}
+            refused={false}
+          >
+            {[
+              (active || entry.until !== entry.from) && lasted,
+              step.bytes > 0 && formatBytes(step.bytes, locale),
+            ]}
+          </Took>
+          {input && (
+            <Disclosure summary={copy.toolInput}>
+              <Pre>{prettyJson(input)}</Pre>
+            </Disclosure>
+          )}
+          {output && !active && (
+            <Disclosure summary={copy.toolOutput}>
+              <Pre>{prettyJson(output)}</Pre>
+            </Disclosure>
+          )}
+        </>
+      );
+    }
+    case "message": {
+      const { event } = entry;
+      if (event.verb === "posted")
+        return (
+          <>
+            <MessageBody message={event.message} />
+            <ArtifactLinks refs={event.message.artifact_refs} />
+          </>
+        );
+      const question = story.node.get(event.to);
+      return (
+        question?.kind === "question" && <MarkdownText source={question.text} />
+      );
+    }
+    case "event":
+      return (
+        <p className="[overflow-wrap:anywhere]">{words.title(entry.event)}</p>
+      );
+  }
+}
+
+/** What Dreaming kept of this Task for the Workspace. */
+function DreamingNotes({ story }: { story: DetailsProps["story"] }) {
+  const copy = useCopy(detailsCopy);
+  const { workspace } = useWorkspace();
+  const notes = useQuery(queries.notes(workspace.id, ""));
+  const own = new Set([
+    story.task.id,
+    ...story.nodes.map(({ id }) => id),
+    ...story.events.flatMap((event) =>
+      event.verb === "posted" ? [event.message.id] : [],
+    ),
+  ]);
+  return (
+    <InspectorSection title={copy.notes}>
+      <Loaded query={notes}>
+        {({ notes: all }) => {
+          const kept = all.filter(({ source }) => source && own.has(source.id));
+          return kept.length === 0 ? (
+            <Hint>{copy.noNotes}</Hint>
+          ) : (
+            <ul className="grid gap-2.5">
+              {kept.map((note) => (
+                <li key={note.id} className="grid min-w-0 gap-0.5 text-xs">
+                  <Link
+                    to="/w/$ws/library"
+                    params={{ ws: workspace.id }}
+                    search={{ kind: "memory" }}
+                    className="font-medium underline decoration-border-strong underline-offset-4 hover:text-brand [overflow-wrap:anywhere]"
+                  >
+                    {note.title}
+                  </Link>
+                  <p className="line-clamp-4 whitespace-pre-wrap text-muted-foreground [overflow-wrap:anywhere]">
+                    {note.body}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          );
+        }}
+      </Loaded>
+    </InspectorSection>
+  );
+}

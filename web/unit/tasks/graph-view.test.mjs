@@ -19,6 +19,7 @@ import {
   densityOf,
   rowsOf,
   ticksOf,
+  toolSpansOf,
   workOf,
 } from "../../src/tasks/graph/lanes.ts";
 import {
@@ -29,9 +30,9 @@ import {
   speeds,
 } from "../../src/tasks/graph/playback.ts";
 import { TASK, tell } from "../../src/tasks/graph/story.ts";
-import { busyTask } from "../../tests/busy-task.ts";
+import { addRuns, busyTask } from "../../tests/busy-task.ts";
 import { crowdedTask } from "../../tests/crowded-task.ts";
-import { claim, run, uuid } from "../../tests/workspace-data.ts";
+import { artifact, claim, uuid } from "../../tests/workspace-data.ts";
 import { newWorld } from "../../tests/workspace-server.ts";
 
 const storyOf = (shelf) => tell({ ...shelf, task: shelf.tasks[0] });
@@ -44,6 +45,21 @@ const mixed = (() => {
     shelf.claims.push(claim({ id: uuid(210 + index), resource_kind }));
   return storyOf(shelf);
 })();
+
+/** Many Runs of one Agent, alone or with all that they made and hold. */
+const withRuns = (count, more = 0) => {
+  const shelf = busyTask(newWorld());
+  addRuns(shelf, count);
+  for (let index = 0; index < more; index += 1) {
+    shelf.claims.push(
+      claim({ id: uuid(700 + index), resource_key: `page-${index}` }),
+    );
+    shelf.artifacts.push(
+      artifact({ id: uuid(800 + index), name: `page-${index}.md` }),
+    );
+  }
+  return storyOf(shelf);
+};
 
 const crowdsOf = ({ figures }) =>
   figures.flatMap(({ crowd, members }) =>
@@ -86,20 +102,16 @@ test("alike nodes of a big Task become clusters that keep each of them", () => {
   assert.equal(figureOf.get(TASK).crowd, null);
 });
 
-test("more than a handful of Runs never stand side by side", () => {
-  const withRuns = (count) => {
-    const shelf = busyTask(newWorld());
-    const { runs } = shelf.tasks[0];
-    const participants = runs.filter(
-      ({ role_kind }) => role_kind === "participant",
-    ).length;
-    for (let index = participants; index < count; index += 1)
-      runs.push(run({ id: uuid(20_000 + index) }));
-    return crowdsOf(castOf(storyOf(shelf))).filter(([of]) => of === "run");
-  };
-  assert.deepEqual(withRuns(RUNS_APART), []);
+test("dozens of Runs each stand on their own", () => {
+  const crowdedRuns = (count, more) =>
+    crowdsOf(castOf(withRuns(count, more))).filter(([of]) => of === "run");
+  for (const count of [12, 16, 48, RUNS_APART]) {
+    assert.deepEqual(crowdedRuns(count), [], String(count));
+    // What else there is may gather, but not the Runs.
+    assert.deepEqual(crowdedRuns(count, 30), [], String(count));
+  }
   // The third Run belongs to another Agent and stays on its own.
-  assert.deepEqual(withRuns(RUNS_APART + 1), [["run", RUNS_APART]]);
+  assert.deepEqual(crowdedRuns(RUNS_APART + 1), [["run", RUNS_APART]]);
 });
 
 test("claims of many kinds share one cluster, so that there is room", () => {
@@ -126,7 +138,12 @@ test("nothing covers anything else, and nothing leaves the picture", () => {
     { width: 740, height: 420 },
     { width: 1500, height: 780 },
   ];
-  for (const [name, story] of Object.entries({ busy, crowded, mixed }))
+  const stories = { busy, crowded, mixed };
+  for (const count of [12, 16, 24, 32, 48, RUNS_APART]) {
+    stories[`${count} Runs`] = withRuns(count);
+    stories[`${count} Runs and more`] = withRuns(count, 8);
+  }
+  for (const [name, story] of Object.entries(stories))
     for (const size of sizes)
       for (const long of [60, 230]) {
         const cast = castOf(story);
@@ -352,29 +369,87 @@ test("a night of waiting takes little of the axis", () => {
 });
 
 test("each Run has a line of its own until there are too many", () => {
-  const kinds = (story) => {
+  const kinds = (story, folds) => {
     const count = {};
-    for (const { kind } of rowsOf(story)) count[kind] = (count[kind] ?? 0) + 1;
+    for (const { kind } of rowsOf(story, new Map(folds)))
+      count[kind] = (count[kind] ?? 0) + 1;
     return count;
   };
   assert.deepEqual(kinds(busy), {
     presence: 1,
     people: 1,
+    runs: 1,
     run: 3,
+    claims: 1,
     claim: 2,
     judge: 1,
   });
+  // Too many to begin with, yet each of them is one click away.
   assert.deepEqual(kinds(crowded), {
     presence: 1,
     people: 1,
+    runs: 1,
+    claims: 1,
+    judge: 1,
+  });
+  assert.deepEqual(kinds(crowded, [["runs", true]]), {
+    presence: 1,
+    people: 1,
+    runs: 1,
     agent: 4,
     claims: 1,
     judge: 1,
   });
-  const listed = rowsOf(crowded)
+  const listed = rowsOf(crowded, new Map([["runs", true]]))
     .filter(({ kind }) => kind === "agent")
     .flatMap(({ nodes }) => nodes);
   assert.equal(listed.length, 243);
+});
+
+test("a person opens and closes the Agents and the claims", () => {
+  const rows = (story, folds) => rowsOf(story, new Map(folds));
+  const count = (list, kind) => list.filter((row) => row.kind === kind).length;
+  assert.equal(count(rows(busy, [["runs", false]]), "run"), 0);
+  assert.equal(count(rows(busy, [["claims", false]]), "claim"), 0);
+
+  // More than eight Runs, and more than four claims, begin closed.
+  const many = withRuns(9, 3);
+  assert.equal(count(rows(many), "run"), 0);
+  assert.equal(count(rows(many), "claim"), 0);
+  const open = rows(many, [
+    ["runs", true],
+    ["claims", true],
+  ]);
+  // An Agent with one Run needs no line of its own.
+  assert.equal(count(open, "agent"), 1);
+  assert.equal(count(open, "run"), 9);
+  assert.equal(count(open, "claim"), 5);
+  const agent = open.find(({ kind }) => kind === "agent");
+  const closed = rows(many, [
+    ["runs", true],
+    [agent.id, false],
+  ]);
+  assert.equal(count(closed, "run"), 9 - agent.nodes.length);
+});
+
+test("only what a Run did is a tool on its line", () => {
+  const step = (kind, from, until) => ({ kind, from, until });
+  assert.deepEqual(
+    toolSpansOf({
+      steps: [
+        step("tool_call", 0, 10),
+        step("coordination_call", 5, 12),
+        step("notice_delivered", 14, 16),
+        step("source_read", 20, 30),
+        step("plan_update", 40, null),
+      ],
+    }),
+    [
+      { from: 0, until: 12 },
+      { from: 20, until: 30 },
+      { from: 40, until: null },
+    ],
+  );
 });
 
 test("bars and counts cover exactly the time that was worked", () => {

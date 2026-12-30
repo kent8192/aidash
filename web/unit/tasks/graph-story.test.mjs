@@ -11,7 +11,9 @@ import {
   taskAt,
 } from "../../src/tasks/graph/moment.ts";
 import { alone } from "../../src/tasks/graph/cast.ts";
+import { signOf } from "../../src/tasks/graph/marks.ts";
 import { isStop, TASK, tell } from "../../src/tasks/graph/story.ts";
+import { payloadOf, threadOf } from "../../src/tasks/graph/thread.ts";
 import {
   addUsed,
   readActivity,
@@ -41,6 +43,7 @@ import {
   uuid,
 } from "../../tests/workspace-data.ts";
 import { newWorld } from "../../tests/workspace-server.ts";
+import { SIMPLE_ICON_PATHS } from "../../src/vendor-logos.ts";
 
 const at = (offset) => Date.parse(minutes(offset));
 
@@ -463,8 +466,126 @@ test("a Run thinks, acts, waits, stalls and leaves", () => {
     "between",
     "ended",
   ]);
-  assert.deepEqual(presentAt(story, at(-29)), { present: 1, thinking: 1 });
-  assert.deepEqual(presentAt(story, at(-4)), { present: 0, thinking: 0 });
+  assert.deepEqual(presentAt(story, at(-29)), { present: 1, busy: 1 });
+  assert.deepEqual(presentAt(story, at(-4)), { present: 0, busy: 0 });
+});
+
+test("a tool that runs inside a turn is what the Run does", () => {
+  const story = tell(
+    records({
+      activities: [
+        row("acp_turn_started", -30),
+        row("tool_call", -28, { label: "Grep", finished_at: minutes(-26) }),
+        done("acp_turn_finished", -20),
+      ],
+    }),
+  );
+  const [node] = story.runs;
+  assert.equal(runAt(node, at(-29)).state, "thinking");
+  assert.deepEqual(runAt(node, at(-27)), { state: "acting", tool: "Grep" });
+  assert.equal(runAt(node, at(-25)).state, "thinking");
+  assert.equal(badgeOf(lookOf(alone(node), at(-27), story)), "tool");
+  assert.equal(badgeOf(lookOf(alone(node), at(-29), story)), null);
+  assert.deepEqual(presentAt(story, at(-27)), { present: 1, busy: 1 });
+});
+
+test("an Agent carries the mark of its maker, a Model one a robot", () => {
+  assert.deepEqual(signOf(null), { kind: "robot" });
+  assert.deepEqual(signOf({ kind: "internal_model" }), { kind: "robot" });
+  for (const [kind, provider] of [
+    ["claude_code", "anthropic"],
+    ["codex", "openai"],
+    ["antigravity", "google"],
+  ])
+    assert.deepEqual(
+      signOf({ kind }),
+      { kind: "logo", path: SIMPLE_ICON_PATHS[provider] },
+      kind,
+    );
+  for (const provider of ["anthropic", "openai", "google", "openrouter"])
+    assert.match(SIMPLE_ICON_PATHS[provider], /^M[\d.\s,a-z-]+$/i, provider);
+});
+
+test("a thread tells what a Run thought, did and said, in order", () => {
+  const story = tell(
+    records({
+      activities: [
+        row("acp_turn_started", -30),
+        done("tool_call", -29, { label: "Grep" }),
+        done("coordination_call", -28, { label: "work_claim" }),
+        done("acp_turn_finished", -26),
+        row("acp_turn_started", -10),
+      ],
+      claims: [
+        claim({ holder_run_id: firstRun, initial_granted_at: minutes(-28) }),
+      ],
+      messages: [
+        message({ from: firstRun, created_at: minutes(-27) }),
+        message({
+          id: uuid(140),
+          from: secondRun,
+          created_at: minutes(-27.5),
+        }),
+      ],
+      artifacts: [
+        artifact({ author_run_id: firstRun, created_at: minutes(-20) }),
+      ],
+    }),
+  );
+  const [node] = story.runs;
+  const told = (offset) =>
+    threadOf(node, story, at(offset)).map((entry) =>
+      entry.of === "step"
+        ? entry.step.label
+        : "event" in entry
+          ? entry.event.verb
+          : entry.of,
+    );
+  // The claim is told once, by the call that made it.
+  assert.deepEqual(told(0), [
+    "turn",
+    "Grep",
+    "work_claim",
+    "posted",
+    "published",
+    "turn",
+  ]);
+  assert.deepEqual(told(-28.5), ["turn", "Grep"]);
+  assert.equal(threadOf(node, story, at(0)).at(-1).until, null);
+});
+
+test("a payload says what a tool was about, without ids of the protocol", () => {
+  const read = (label, payload) => payloadOf({ label, payload });
+  assert.deepEqual(read("Read a.md", { toolCallId: "1" }), {
+    target: "",
+    input: null,
+    output: null,
+  });
+  const grep = read("Grep", {
+    tool_call_id: "1",
+    arguments: '{"query":"control group","path":"papers"}',
+    result: { matches: 3 },
+  });
+  assert.equal(grep.target, "papers · control group");
+  assert.deepEqual(Object.keys(grep.input), ["arguments"]);
+  assert.deepEqual(grep.output, { result: { matches: 3 } });
+  assert.equal(read("Read a.md", { path: "a.md" }).target, "");
+  assert.equal(
+    read("source_read", {
+      path: "b.pdf",
+      range: { unit: "page", from: 1, through: 4 },
+    }).target,
+    "b.pdf · page 1–4",
+  );
+  assert.equal(
+    read("Plan", {
+      entries: [
+        { content: "Read", status: "completed" },
+        { content: "Compare", status: "in_progress" },
+      ],
+    }).target,
+    "Compare",
+  );
 });
 
 test("a state is never told by its colour alone", () => {
