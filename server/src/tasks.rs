@@ -9,7 +9,7 @@ use aidash_application::{
 	work_claims::ClaimProgress,
 };
 use aidash_domain::{
-	ArtifactVersionRef, BoardEntryKind, RunAuthority, TaskId, WorkspaceId,
+	ArtifactVersionRef, BoardEntryKind, ForbiddenReason, RunAuthority, TaskId, WorkspaceId,
 	budgets::{Allowance, BudgetMonth},
 	candidate::{GapAnswer, Submission, Submitted},
 	external_operations::ClaimHold,
@@ -17,7 +17,7 @@ use aidash_domain::{
 		CandidateId, ClaimGeneration, ClaimId, FileId, GoalRevision, IdentityId, MessageId, RunId,
 	},
 	message::{Author, NewMessage},
-	task::{AgentRef, GoalText, MoreRoom, NewTask, TaskLimits},
+	task::{AgentRef, DEFAULT_JUDGE_HEADROOM_NANOCREDITS, GoalText, MoreRoom, NewTask, TaskLimits},
 	work_claims::ClaimedResource,
 };
 use chrono::{DateTime, Utc};
@@ -28,8 +28,10 @@ use uuid::Uuid;
 
 mod approvals;
 mod artifacts;
+mod timeline;
 pub(crate) use approvals::ReceiptKeys;
-pub(crate) use artifacts::{content, public, publish, read};
+pub(crate) use artifacts::{content, listed, public, publish, read};
+pub(crate) use timeline::steps;
 
 #[cfg(test)]
 mod tests;
@@ -99,6 +101,10 @@ pub(crate) async fn handle(
 			}
 			approvals::handle(store, outside, actor.person, ws, path, req).await
 		}
+		("GET", ["tasks", id]) => timeline::read(store, outside, actor, ws, id.parse()?).await,
+		("GET", ["tasks", id, "timeline"]) => {
+			timeline::timeline(store, outside, actor, ws, id.parse()?).await
+		}
 		_ => {
 			let body = req.json()?;
 			let value = store
@@ -121,12 +127,6 @@ pub(crate) async fn handle(
 							let id = id.parse()?;
 							let task = state.task(id)?;
 							match tail {
-								[] => {
-									let mut view = serde_json::to_value(&task.task)?;
-									view["runs"] = json!(task.runs.values().collect::<Vec<_>>());
-									view["goals"] = json!(task.goals);
-									Ok(view)
-								}
 								["messages"] => match req.query.get("view").map(String::as_str) {
 									Some("board") => {
 										Ok(json!(state.board(actor.person, id, now)?))
@@ -139,15 +139,17 @@ pub(crate) async fn handle(
 								["claims"] => Ok(json!(task.claims)),
 								["candidates"] => Ok(json!(task.candidates)),
 								["judgments"] => Ok(json!(task.judgments)),
-								["artifacts"] => Ok(json!(
-									task.artifacts
-										.iter()
-										.filter(|a| !task.withdrawn.contains(&a.reference()))
-										.map(artifacts::public)
-										.collect::<Vec<_>>()
-								)),
+								["artifacts"] => Ok(json!(artifacts::listed(task))),
 								_ => Err(Error::NotFound("Task route".into())),
 							}
+						}
+						("PATCH", ["tasks", id]) if actor.run.is_none() => {
+							let id = id.parse()?;
+							let patch: Patch = serde_json::from_value(body)?;
+							if let Some(limit) = patch.budget_limit_nanocredits {
+								state.change_task_budget(id, actor.person, limit, now)?;
+							}
+							Ok(json!(state.task(id)?.task))
 						}
 						("POST", ["tasks", id, tail @ ..]) => {
 							let id = id.parse()?;
@@ -160,7 +162,7 @@ pub(crate) async fn handle(
 								None => write_person(state, actor.person, id, tail, body, now),
 							}
 						}
-						("POST", ["tasks"]) => Err(Error::Unauthorized),
+						("POST", ["tasks"]) | ("PATCH", ["tasks", _]) => Err(Error::Unauthorized),
 						_ => Err(Error::NotFound("Task route".into())),
 					}
 				})
@@ -187,25 +189,48 @@ struct Start {
 	limits: TaskLimits,
 }
 
-/// Direct requests and Duties pin one current version per Agent.
-/// Task::first_participants cycles them when fewer are available.
-pub(crate) fn default_agents(state: &WorkspaceState, count: u16) -> Vec<AgentRef> {
-	let mut saved: Vec<_> = state.agents.values().collect();
-	saved.sort_unstable_by_key(|a| std::cmp::Reverse((a.created_at, a.id)));
-	let mut seen = std::collections::BTreeSet::new();
-	saved
-		.into_iter()
-		.map(|a| &a.definition.agent)
-		.filter(|a| seen.insert(a.agent_id.clone()))
-		.take(usize::from(count))
-		.cloned()
-		.collect()
+/// Only what is named changes. A present null removes the limit.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Patch {
+	#[serde(default, deserialize_with = "crate::http::present")]
+	budget_limit_nanocredits: Option<Option<i64>>,
+}
+
+/// What is kept for the Goal judge counts against the Tenant's Budget for as long as the Task is
+/// open. Without a limit of the Workspace, only an administrator may keep more than usual.
+fn settle_headroom(
+	state: &WorkspaceState,
+	person: IdentityId,
+	limits: &mut TaskLimits,
+) -> Result<()> {
+	if state.workspace.monthly_budget_nanocredits.is_some()
+		|| state.access(person)?.role().administrates()
+	{
+		return Ok(());
+	}
+	match limits.judge_headroom_nanocredits {
+		Some(kept) if kept > DEFAULT_JUDGE_HEADROOM_NANOCREDITS => {
+			Err(Error::ForbiddenBecause(ForbiddenReason::AdministratorOnly))
+		}
+		Some(_) => Ok(()),
+		// It is a tenth of the Task's limit, which anybody may set as high as they like.
+		None => {
+			if limits
+				.budget_limit_nanocredits
+				.is_some_and(|limit| limit / 10 > DEFAULT_JUDGE_HEADROOM_NANOCREDITS)
+			{
+				limits.judge_headroom_nanocredits = Some(DEFAULT_JUDGE_HEADROOM_NANOCREDITS);
+			}
+			Ok(())
+		}
+	}
 }
 
 fn start(
 	state: &mut WorkspaceState,
 	person: IdentityId,
-	request: Start,
+	mut request: Start,
 	now: DateTime<Utc>,
 ) -> Result<Value> {
 	let title = request.title.unwrap_or_else(|| {
@@ -219,9 +244,8 @@ fn start(
 			.take(200)
 			.collect()
 	});
-	let agents = request
-		.agents
-		.unwrap_or_else(|| default_agents(state, request.limits.initial_participants));
+	settle_headroom(state, person, &mut request.limits)?;
+	let agents = request.agents.map_or_else(|| state.default_agents(), Ok)?;
 	let mut files = Vec::new();
 	for id in request.input_file_ids {
 		let latest = state
@@ -365,7 +389,7 @@ fn waiting_for_reply(
 	let task = state.task(id)?;
 	if state
 		.access(person)?
-		.require_requester_or_owner(task.task.requester_identity_id)
+		.require_requester_or_administrator(task.task.requester_identity_id)
 		.is_err()
 	{
 		return Ok(None);
@@ -574,5 +598,5 @@ fn usage(state: &WorkspaceState, now: DateTime<Utc>) -> Value {
 			})
 		})
 		.collect();
-	json!({"month":month,"workspace":allowance(state.allowance(now)),"tasks":tasks,"attempts":attempts})
+	json!({"month":month,"workspace":allowance(state.spending(now).under(state.workspace.monthly_budget_nanocredits)),"tasks":tasks,"attempts":attempts})
 }

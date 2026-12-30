@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useSearch } from "@tanstack/react-router";
 import { CalendarClock, Plus } from "lucide-react";
 import { useState } from "react";
 import { api } from "../api/client";
@@ -22,9 +22,11 @@ import {
 } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { formatDateTime, formatRelative, nameIn } from "../format";
+import { cn } from "../lib/utils";
 import { usePeople } from "../people";
 import { localized, useCopy, useI18n } from "../ui";
 import { useNow } from "../use-now";
+import { useReveal } from "../use-reveal";
 import { useWorkspace } from "../workspaces/context";
 import { ConsentDialog } from "./consent-dialog";
 import { dutyWords } from "./copy";
@@ -37,58 +39,69 @@ const text = localized(
   {
     title: "Duties",
     about:
-      "A Duty starts ordinary Tasks at set times or when something happens. An Agent may draft one, but it runs only after its Requester has checked and enabled it.",
-    add: "New Duty",
-    empty: "No Duties yet",
-    emptyBody: "Set one up for work that comes back or follows an event.",
-    drafted: "An Agent drafted this.",
+      "Duties automatically launch Tasks on a schedule or in response to events. Agents may draft Duties, but nothing executes until the Requester reviews and enables it.",
+    add: "Create Duty",
+    empty: "No Duties configured",
+    emptyBody:
+      "Create a Duty to automate recurring schedules or event-driven workflows.",
+    drafted: "Drafted by an Agent",
     requester: (name: string) => `Requester: ${name}`,
-    noRequester: "No Requester",
-    next: (when: string) => `next ${when}`,
-    enable: "Enable…",
-    stop: "Stop",
-    takeOver: "Take over…",
-    takeOverTitle: (duty: string) => `Take over “${duty}”`,
+    noRequester: "Unassigned requester",
+    next: (when: string) => `next run ${when}`,
+    enable: "Review & enable…",
+    stop: "Pause",
+    takeOver: "Take ownership…",
+    takeOverTitle: (duty: string) => `Take ownership of "${duty}"`,
     takeOverBody:
-      "You become its Requester, so the Tasks it starts run in your name. It stays stopped until you check it and enable it.",
-    takeOverAction: "Take over",
-    details: "What it does",
-    consents: (count: number) => `Consents in advance (${count})`,
-    consentsHelp:
-      "Only the Owner gives them. Each covers one operation on one target until its end.",
-    addConsent: "Consent in advance…",
-    ends: (when: string) => `ends ${when}`,
-    lapsed: "Ended",
-    events: (count: number) => `Recent events (${count})`,
-    task: "Open the Task",
+      "You will become the Requester and future Tasks will run under your authority. The Duty remains paused until you review and enable it.",
+    takeOverAction: "Take ownership",
+    details: "Configuration",
+    consents: (count: number) => `Advance consents (${count})`,
+    consentsHelp: {
+      personal:
+        "Each grant pre-authorizes one exact operation and target until expiration.",
+      shared:
+        "Managed by Tenant Owners and Administrators. Each grant pre-authorizes one exact operation and target until expiration.",
+    },
+    addConsent: "Add advance consent…",
+    ends: (when: string) => `expires ${when}`,
+    lapsed: "Expired",
+    events: (count: number) => `Event log (${count})`,
+    task: "View Task",
+    gone: "The requested Duty no longer exists.",
   },
   {
-    title: "職務",
+    title: "デューティ",
     about:
-      "職務は、決まった時刻や出来事をきっかけに、通常のタスクを始めます。エージェントが下書きすることもありますが、依頼者が確かめて有効にするまで動きません。",
-    add: "新しい職務",
-    empty: "職務はまだありません",
-    emptyBody: "繰り返す作業や、出来事に合わせて始めたい作業を登録できます。",
-    drafted: "エージェントが下書きしました。",
+      "スケジュールや外部イベントをトリガーに通常タスクを自動起動します。エージェントが下書きを作成できますが、依頼者が内容を確認し有効化するまで実行されません。",
+    add: "デューティを作成",
+    empty: "デューティがありません",
+    emptyBody: "定期実行やイベント駆動の自動化ワークフローを登録できます。",
+    drafted: "エージェントによる下書き",
     requester: (name) => `依頼者: ${name}`,
-    noRequester: "依頼者なし",
-    next: (when) => `次回 ${when}`,
-    enable: "有効にする…",
+    noRequester: "依頼者未設定",
+    next: (when) => `次回予定: ${when}`,
+    enable: "確認して有効化…",
     stop: "停止",
     takeOver: "引き継ぐ…",
     takeOverTitle: (duty) => `「${duty}」を引き継ぐ`,
     takeOverBody:
-      "あなたが依頼者になり、始まるタスクはあなたの依頼として動きます。内容を確かめて有効にするまでは、停止したままです。",
+      "あなたが依頼者となり、起動されるタスクはあなたの権限で実行されます。確認して有効化するまで停止状態が維持されます。",
     takeOverAction: "引き継ぐ",
-    details: "内容",
-    consents: (count) => `事前の同意（${count}）`,
-    consentsHelp:
-      "オーナーだけが設定できます。1 件につき、1 つの対象への 1 つの操作を期限まで許可します。",
-    addConsent: "事前に同意する…",
-    ends: (when) => `期限 ${when}`,
-    lapsed: "終了",
+    details: "設定詳細",
+    consents: (count) => `事前承認（${count}）`,
+    consentsHelp: {
+      personal:
+        "1 件につき、指定した単一の対象・操作を有効期限まで自動承認します。",
+      shared:
+        "テナントオーナーおよび管理者のみ設定できます。1 件につき、単一の対象・操作を有効期限まで自動承認します。",
+    },
+    addConsent: "事前承認を追加…",
+    ends: (when) => `期限: ${when}`,
+    lapsed: "期限切れ",
     events: (count) => `最近のイベント（${count}）`,
     task: "タスクを開く",
+    gone: "指定されたデューティは削除されています。",
   },
 );
 
@@ -97,6 +110,7 @@ type Opened = { duty: Duty; dialog: "enable" | "takeOver" | "consent" };
 export function DutiesPage() {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
+  const { duty: named } = useSearch({ from: "/signed-in/w/$ws/duties" });
   const duties = useQuery(queries.duties(workspace.id));
   const [creating, setCreating] = useState(false);
   const [opened, setOpened] = useState<Opened>();
@@ -112,6 +126,9 @@ export function DutiesPage() {
       <ScreenHeader title={copy.title} actions={add} />
       <MainColumn>
         <Hint>{copy.about}</Hint>
+        {named && duties.data?.every(({ id }) => id !== named) && (
+          <Notice role="status">{copy.gone}</Notice>
+        )}
         <Loaded query={duties}>
           {(all) =>
             all.length === 0 ? (
@@ -128,6 +145,7 @@ export function DutiesPage() {
                   <DutyRow
                     key={duty.id}
                     duty={duty}
+                    named={duty.id === named}
                     open={(dialog) => setOpened({ duty, dialog })}
                   />
                 ))}
@@ -152,9 +170,12 @@ export function DutiesPage() {
 
 function DutyRow({
   duty,
+  named,
   open,
 }: {
   duty: Duty;
+  /** Whether the person came for this one. */
+  named: boolean;
   open: (dialog: Opened["dialog"]) => void;
 }) {
   const copy = useCopy(text);
@@ -165,14 +186,23 @@ function DutyRow({
   const people = usePeople();
   const triggerText = useTriggerText();
   const { workspace, identity } = useWorkspace();
+  const shared = workspace.tenant_kind === "shared";
   const may = dutyActions(duty, workspace, identity);
   const stop = useMutation({
     mutationFn: () => api.duties.stop(workspace.id, duty.id),
     onSuccess: () => client.invalidateQueries(queries.duties(workspace.id)),
   });
   const next = duty.status === "enabled" && duty.next_due_at;
+  const row = useReveal<HTMLElement>(named);
   return (
-    <article className="grid min-w-0 gap-2 py-3">
+    <article
+      ref={row}
+      aria-current={named || undefined}
+      className={cn(
+        "grid min-w-0 scroll-my-4 gap-2 py-3",
+        named && "-mx-3 rounded-md bg-brand-soft px-3",
+      )}
+    >
       <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
         <div className="grid min-w-0 flex-1 basis-64 gap-1">
           <h2 className="flex flex-wrap items-center gap-2 text-[13px] font-semibold [overflow-wrap:anywhere]">
@@ -193,10 +223,15 @@ function DutyRow({
             )}
           </p>
           <p className="text-[11px] text-faint">
-            {duty.requester_identity_id === null
-              ? copy.noRequester
-              : copy.requester(people.nameOf(duty.requester_identity_id))}
-            {duty.drafted_by_run_id && ` · ${copy.drafted}`}
+            {[
+              shared &&
+                (duty.requester_identity_id === null
+                  ? copy.noRequester
+                  : copy.requester(people.nameOf(duty.requester_identity_id))),
+              duty.drafted_by_run_id && copy.drafted,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -236,7 +271,7 @@ function DutyRow({
         </Notice>
       )}
       {stop.isError && <Alert>{messageOf(stop.error)}</Alert>}
-      <Disclosure summary={copy.details}>
+      <Disclosure summary={copy.details} open={named || undefined}>
         <Pre>{duty.definition.goal}</Pre>
         <DutyFacts definition={duty.definition} />
         {duty.webhook_url && (
@@ -245,7 +280,7 @@ function DutyRow({
       </Disclosure>
       {(may.consentInAdvance || duty.advance_consents.length > 0) && (
         <Disclosure summary={copy.consents(duty.advance_consents.length)}>
-          <Hint>{copy.consentsHelp}</Hint>
+          <Hint>{copy.consentsHelp[workspace.tenant_kind]}</Hint>
           {duty.advance_consents.length > 0 && (
             <RowList>
               {duty.advance_consents.map((consent) => (
@@ -351,7 +386,14 @@ function EventRow({ event }: { event: DutyEvent }) {
   );
 }
 
-function TakeOverDialog({ duty, close }: { duty: Duty; close: () => void }) {
+/** Makes this person the Requester of a Duty that lost its own. */
+export function TakeOverDialog({
+  duty,
+  close,
+}: {
+  duty: Duty;
+  close: () => void;
+}) {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();

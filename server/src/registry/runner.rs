@@ -8,7 +8,7 @@ use aidash_integrations::{
 };
 use aidash_runner_protocol::{EgressCredential, ExecutionPodErrorCode, PodReceipt};
 use app::{
-	ports::tools::SessionScope,
+	ports::tools::{SessionScope, TrialPlace},
 	script_tools::{
 		ScriptCaller, ScriptFailure, ScriptReceipt, ScriptRun, ScriptRunner, ScriptStatus,
 		ScriptVersion,
@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+	collections::BTreeMap,
 	num::{NonZeroU32, NonZeroU64},
 	sync::{Arc, OnceLock},
 };
@@ -32,12 +33,46 @@ struct Profile {
 	storage_bytes: Option<u64>,
 	working_bytes: Option<u64>,
 	runner: Option<Settings>,
+	#[serde(default)]
+	egress: Egress,
 }
 
 #[derive(Deserialize)]
 struct Settings {
 	endpoint: String,
 	image: String,
+	#[serde(default)]
+	external_agent_jobs: bool,
+	acp_control_url: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct Egress {
+	endpoint: Option<String>,
+	#[serde(default)]
+	tenant_endpoints: BTreeMap<String, String>,
+}
+
+/// How the Pods of External Agents reach Aidash and the model gateway.
+#[derive(Clone)]
+pub(crate) struct ExternalAgents {
+	/// The origin of the server's internal routes.
+	pub control_url: String,
+	gateway: Option<String>,
+	gateways: BTreeMap<String, String>,
+}
+
+impl ExternalAgents {
+	/// The origin of the gateway that serves a Workspace. A Tenant can have an IP address of its
+	/// own.
+	pub fn gateway(&self, tenant: TenantId, ws: WorkspaceId) -> app::Result<&str> {
+		self.gateways
+			.get(&tenant.to_string())
+			.or_else(|| self.gateways.get(&ws.to_string()))
+			.or(self.gateway.as_ref())
+			.map(String::as_str)
+			.ok_or_else(|| app::Error::Unavailable("No Egress gateway is configured".into()))
+	}
 }
 
 fn capacity_from_profile(profile: &Profile) -> PodCapacity {
@@ -90,9 +125,34 @@ pub(crate) fn configured_capacity() -> PodCapacity {
 pub(crate) struct Runner {
 	pub http: Arc<RunnerHttp>,
 	pub image: String,
+	external_agents: Option<ExternalAgents>,
 }
 
 impl Runner {
+	/// One that a test answers for.
+	#[cfg(test)]
+	pub(crate) fn at(http: RunnerHttp) -> Self {
+		Self {
+			http: Arc::new(http),
+			image: "runner".into(),
+			external_agents: Some(ExternalAgents {
+				control_url: "https://server.test".into(),
+				gateway: Some("https://gateway.test".into()),
+				gateways: BTreeMap::new(),
+			}),
+		}
+	}
+
+	/// The one that runs the jobs of External Agents for `store`.
+	pub async fn for_agents(store: &Store) -> app::Result<Option<Self>> {
+		#[cfg(test)]
+		if let Some(runner) = &store.runner {
+			return Ok(Some(runner.clone()));
+		}
+		let _ = store;
+		Self::configured().await
+	}
+
 	pub async fn configured() -> app::Result<Option<Self>> {
 		let Some(path) = std::env::var_os("AIDASH_CAPABILITY_PROFILE") else {
 			return Ok(None);
@@ -111,7 +171,22 @@ impl Runner {
 				tls: Default::default(),
 			}),
 			image: settings.image,
+			external_agents: settings
+				.acp_control_url
+				.filter(|_| settings.external_agent_jobs)
+				.map(|control_url| ExternalAgents {
+					control_url: control_url.trim_end_matches('/').to_owned(),
+					gateway: profile.egress.endpoint,
+					gateways: profile.egress.tenant_endpoints,
+				}),
 		}))
+	}
+
+	/// What jobs of External Agents need. An error if this Deployment runs none.
+	pub fn external_agents(&self) -> app::Result<&ExternalAgents> {
+		self.external_agents
+			.as_ref()
+			.ok_or_else(|| app::Error::Unavailable("External Agents are not enabled here".into()))
 	}
 
 	pub async fn ensure_pod(
@@ -269,7 +344,7 @@ fn scope(request: &ScriptRun<'_>) -> SessionScope {
 	match request.call.caller {
 		ScriptCaller::Run(authority) => SessionScope::Run(authority),
 		ScriptCaller::Duty(_) | ScriptCaller::Person(_) => SessionScope::Trial {
-			workspace_id: request.call.workspace_id,
+			place: TrialPlace::Workspace(request.call.workspace_id),
 			id: request.operation_id,
 		},
 	}
@@ -286,8 +361,7 @@ impl Commands {
 		let digest = request.call.request_sha256()?;
 		let mut lease = lease(scope(request));
 		self.store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+			.workspace_tx(outside, ws, async |tx| {
 				let now = crate::lock_workspace(tx, ws).await?;
 				let row = scripts::find_call(tx, request.call, &digest)
 					.await?
@@ -302,7 +376,7 @@ impl Commands {
 						return Err(denied());
 					}
 					let tool = scripts::enabled(tx, request.call, now).await?;
-					let saved = scripts::unpack(&tool)?.0;
+					let saved = script_version(&tool)?;
 					if request.version.config != saved.config
 						|| request.version.artifacts != saved.artifacts
 					{
@@ -469,7 +543,7 @@ mod tests {
 		assert_eq!(run_lease.pod_generation.get(), 7);
 		let trial_lease = lease_at(
 			SessionScope::Trial {
-				workspace_id: ws,
+				place: TrialPlace::Workspace(ws),
 				id: Uuid::from_u128(4),
 			},
 			Utc::now(),

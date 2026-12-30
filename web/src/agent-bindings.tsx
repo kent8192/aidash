@@ -33,55 +33,55 @@ const text = localized<{
   tools: Record<DefaultTool, string>;
 }>(
   {
-    legend: "Default tools",
-    help: "An Agent has all of these unless you clear one.",
+    legend: "Built-in tools",
+    help: "Enabled by default unless unchecked.",
     tools: {
-      message_search: "Search the Task's conversation",
-      task_wait: "Wait for the event of a Duty",
-      work_claim: "Claim exclusive work",
-      work_claim_renew: "Keep exclusive work by showing progress",
-      work_claim_release: "Give up exclusive work",
-      help_request: "Ask another Agent to join the Task",
-      agent_discover: "Look up the Workspace's Agents",
-      specialist_create: "Create a Specialist for this Task",
-      artifact_publish: "Publish an Artifact to the Task",
-      goal_propose: "Propose a revision of the Goal",
-      connection_request: "Ask the Owner for a Connection",
-      memory_lookup: "Look up notes in Memory",
-      plugin_check: "Test a Plugin in isolation",
-      duty_create: "Draft a Duty",
-      duty_list: "Look up Duties",
-      duty_update: "Change a Duty",
-      file_search: "Search files and Artifacts",
-      file_import: "Copy a file to its Scratch Space",
-      file_read: "Read a file",
-      skill_asset_read: "Read the files of a Skill",
+      message_search: "Search Task messages",
+      task_wait: "Wait for a Duty event",
+      work_claim: "Acquire a Work Claim",
+      work_claim_renew: "Renew a Work Claim with progress",
+      work_claim_release: "Release a Work Claim",
+      help_request: "Request another Participant",
+      agent_discover: "List available peer Agents",
+      specialist_create: "Spawn a Task-local Agent",
+      artifact_publish: "Publish an Artifact",
+      goal_propose: "Propose a Goal revision",
+      connection_request: "Request a Connection from admins",
+      memory_lookup: "Query Workspace Memory",
+      plugin_check: "Run an isolated Plugin test",
+      duty_create: "Draft a new Duty",
+      duty_list: "List Workspace Duties",
+      duty_update: "Update a Duty definition",
+      file_search: "Search Workspace files & Artifacts",
+      file_import: "Import a file into Scratch Space",
+      file_read: "Read file contents",
+      skill_asset_read: "Read Skill reference assets",
     },
   },
   {
-    legend: "既定のツール",
-    help: "チェックを外したもの以外は、すべてエージェントが使えます。",
+    legend: "標準ツール",
+    help: "チェックを外したツール以外はすべてエージェントに付与されます。",
     tools: {
-      message_search: "タスクの会話を検索する",
-      task_wait: "職務のイベントを待つ",
-      work_claim: "作業の担当を宣言する",
-      work_claim_renew: "進捗を示して担当を続ける",
-      work_claim_release: "担当を手放す",
-      help_request: "別のエージェントに参加を頼む",
-      agent_discover: "ワークスペースのエージェントを調べる",
-      specialist_create: "このタスク専用の専門エージェントを作る",
-      artifact_publish: "アーティファクトをタスクに公開する",
-      goal_propose: "ゴールの改訂を提案する",
-      connection_request: "オーナーに接続を依頼する",
-      memory_lookup: "メモリーのノートを調べる",
-      plugin_check: "プラグインを隔離して検査する",
-      duty_create: "職務の下書きを作る",
-      duty_list: "職務を調べる",
-      duty_update: "職務を変更する",
-      file_search: "ファイルとアーティファクトを検索する",
-      file_import: "ファイルを作業領域にコピーする",
-      file_read: "ファイルを読む",
-      skill_asset_read: "スキルに付属するファイルを読む",
+      message_search: "タスク内のメッセージを検索",
+      task_wait: "デューティイベントの到着を待機",
+      work_claim: "作業ロック（Work Claim）を取得",
+      work_claim_renew: "進捗を示して作業ロックを延長",
+      work_claim_release: "作業ロックを解放",
+      help_request: "追加の参加者をリクエスト",
+      agent_discover: "利用可能なエージェントを検索",
+      specialist_create: "タスク専用エージェントを作成",
+      artifact_publish: "成果物をタスクへ公開",
+      goal_propose: "ゴール改訂を提案",
+      connection_request: "管理者へ接続の追加を依頼",
+      memory_lookup: "ワークスペースメモリを検索",
+      plugin_check: "プラグインの隔離テストを実行",
+      duty_create: "デューティの下書きを作成",
+      duty_list: "デューティ一覧を取得",
+      duty_update: "デューティ定義を更新",
+      file_search: "ファイル・成果物を検索",
+      file_import: "ファイルを作業領域へ取り込み",
+      file_read: "ファイル内容を読み取り",
+      skill_asset_read: "スキルの付属アセットを読み取り",
     },
   },
 );
@@ -92,8 +92,8 @@ export function removedDefaults(form: FormData): string[] {
   const kept = form.getAll(field);
   return defaults.filter((tool) => !kept.includes(tool));
 }
-/** One box for each default tool, all checked at first. */
-export function DefaultTools() {
+/** One box for each default tool, checked unless the Agent goes without it. */
+export function DefaultTools({ removed = [] }: { removed?: string[] }) {
   const copy = useCopy(text);
   return (
     <fieldset className="grid min-w-0 gap-3">
@@ -101,7 +101,12 @@ export function DefaultTools() {
       <Hint>{copy.help}</Hint>
       <div className="grid gap-x-4 gap-y-2 sm:grid-cols-2">
         {defaults.map((tool) => (
-          <Check key={tool} name={field} value={tool} defaultChecked>
+          <Check
+            key={tool}
+            name={field}
+            value={tool}
+            defaultChecked={!removed.includes(tool)}
+          >
             {copy.tools[tool]}{" "}
             <code className="text-[11px] text-faint">{tool}</code>
           </Check>

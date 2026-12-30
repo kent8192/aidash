@@ -12,24 +12,24 @@ import { currentGoal } from "./model";
 
 const text = localized(
   {
-    title: "Revise the Goal",
-    help: "The new Goal takes effect when you approve it here. Submissions made for the current one are no longer judged, and judgments already started still count.",
+    title: "Revise Goal",
+    help: "Approving publishes a new Goal revision. Pending and queued candidates for earlier revisions are invalidated, though started judgment attempts still count.",
     proposed:
-      "This text comes from the conversation. Nothing changes until you approve it.",
-    goal: "Goal",
-    approve: (revision: number) => `Approve as revision ${revision}`,
+      "Pre-filled from a conversation message. Nothing changes until you explicitly approve below.",
+    goal: "Goal statement",
+    approve: (revision: number) => `Approve as rev ${revision}`,
     moved:
-      "Someone revised the Goal while this was open. Read the newest revision, then decide again.",
+      "The Goal was revised while this dialog was open. Review the newest revision before saving.",
   },
   {
-    title: "ゴールの改訂",
-    help: "ここで承認すると、新しいゴールが有効になります。今のゴールに対する提出物は判定されなくなり、すでに始まった判定も回数に数えます。",
+    title: "ゴールを改訂",
+    help: "承認すると新しいゴールバージョンが確定します。旧バージョン向けの待機中・判定中の完了候補は無効化されます（開始済みの判定回数は消費されます）。",
     proposed:
-      "会話から取り込んだ文章です。あなたが承認するまで、ゴールは変わりません。",
-    goal: "ゴール",
-    approve: (revision) => `第 ${revision} 版として承認`,
+      "会話メッセージから引用したドラフトです。承認するまでゴールは変更されません。",
+    goal: "ゴール本文",
+    approve: (revision) => `v${revision} として承認`,
     moved:
-      "この画面を開いている間にゴールが改訂されました。最新の版を読んでから、もう一度判断してください。",
+      "編集中に別の操作でゴールが改訂されました。最新バージョンを確認してから再度実行してください。",
   },
 );
 

@@ -12,30 +12,36 @@ import type {
   Collection,
   CollectionRecord,
   CompletionCandidate,
+  ConfiguratorSession,
   Connection,
   ConsentApproval,
   Duty,
   DutyDefinition,
   ExactCall,
+  ExternalAgentProfile,
   GoalRevision,
   Judgment,
-  Member,
   MemoryNote,
   Message,
   Model,
   OperationApproval,
   Plugin,
+  RunActivityItem,
   Script,
   Session,
   Skill,
   Task,
   TaskDetail,
   TaskRun,
+  TenantMember,
+  TenantRole,
+  TenantSummary,
   UsageAttempt,
   WorkClaim,
   Workspace,
   WorkspaceFile,
 } from "../src/api/types.ts";
+import type { TenantRow, WorkspaceRow } from "./server/world.ts";
 
 /** Stable ids that still look like the server's. */
 export const uuid = (number: number) =>
@@ -46,8 +52,14 @@ export const NOW = Date.parse("2026-12-30T03:00:00Z");
 export const minutes = (offset: number) =>
   new Date(NOW + offset * 60_000).toISOString();
 
+/** Aki owns both Tenants, Mio administers the Shared one, Ren works in it. */
 export const owner = uuid(1);
 export const member = uuid(2);
+export const administrator = uuid(3);
+/** The Personal Tenant of Aki, and "Kestrel Lab". */
+export const personalTenant = uuid(5);
+export const sharedTenant = uuid(6);
+/** Their first Workspaces. */
 export const personalId = uuid(10);
 export const sharedId = uuid(11);
 export const taskId = uuid(20);
@@ -63,21 +75,49 @@ export const session = (given: Partial<Session> = {}): Session => ({
   identity_id: owner,
   display_name: "Aki",
   email: "aki@example.test",
+  default_tenant_id: personalTenant,
+  default_workspace_id: personalId,
   ...given,
 });
-export const workspace = (given: Partial<Workspace> = {}): Workspace => ({
-  id: sharedId,
-  slug: "research",
-  label: "Research",
+export const tenant = (given: Partial<TenantRow> = {}): TenantRow => ({
+  id: sharedTenant,
+  slug: "kestrel-lab",
+  label: "Kestrel Lab",
   kind: "shared",
   owner_identity_id: owner,
+  monthly_budget_nanocredits: null,
+  created_at: minutes(-9000),
+  updated_at: minutes(-9000),
+  ...given,
+});
+export const workspace = (given: Partial<WorkspaceRow> = {}): WorkspaceRow => ({
+  id: sharedId,
+  tenant_id: sharedTenant,
+  slug: "research",
+  label: "Research",
+  access_mode: "open",
   dreaming_enabled: false,
   monthly_budget_nanocredits: null,
   created_at: minutes(-9000),
   updated_at: minutes(-9000),
   ...given,
 });
-export const person = (given: Partial<Member> = {}): Member => ({
+/** Both as someone in that role reads them. */
+export const tenantAs = (
+  role: TenantRole,
+  given: Partial<TenantSummary> = {},
+): TenantSummary => ({ ...tenant(), role, ...given });
+export const workspaceAs = (
+  my_tenant_role: TenantRole,
+  given: Partial<Workspace> = {},
+): Workspace => ({
+  ...workspace(),
+  tenant_kind: "shared",
+  is_member: true,
+  my_tenant_role,
+  ...given,
+});
+export const person = (given: Partial<TenantMember> = {}): TenantMember => ({
   identity_id: owner,
   role: "owner",
   display_name: "Aki",
@@ -92,26 +132,52 @@ export const connection = (given: Partial<Connection> = {}): Connection => ({
   account: "aki",
   destinations: ["api.github.com"],
   operations: ["issues.create", "issues.comment"],
+  workspace_scope: { kind: "all" },
   state: "active",
   created_at: minutes(-8000),
   ...given,
 });
+/** The Connection that pays for the Model of every new world. */
+export const modelConnection = (given: Partial<Connection> = {}): Connection =>
+  connection({
+    id: uuid(41),
+    name: "openrouter",
+    provider: "openrouter",
+    account: null,
+    destinations: ["openrouter.ai"],
+    operations: ["inference"],
+    ...given,
+  });
 export const model = (given: Partial<Model> = {}): Model => ({
   id: uuid(45),
   version: "1",
   slug: "openai/gpt-6.3",
   label: "GPT-6.3",
   provider: "openrouter",
-  source: { kind: "connection", connection_id: connectionId },
+  source: { kind: "connection", connection_id: uuid(41) },
   ...given,
 });
-export const agent = (given: Partial<Agent> = {}): Agent => ({
+export const profile = (
+  given: Partial<ExternalAgentProfile> = {},
+): ExternalAgentProfile => ({
+  harness: "claude_code",
+  state: "active",
+  account_label: "aki@example.test",
+  credential_generation: 1,
+  updated_at: minutes(-7000),
+  ...given,
+});
+export const agent = ({
+  engine = { kind: "internal_model", model_id: uuid(45) },
+  ...given
+}: Partial<Omit<Agent, "model_id">> = {}): Agent => ({
   id: agentId,
   version: "1",
   name: "Reader",
   description: "Reads sources and writes down what they say.",
   instructions: "Read before you write.",
-  model_id: uuid(45),
+  engine,
+  model_id: engine.kind === "internal_model" ? engine.model_id : null,
   skill_ids: [],
   plugin_ids: [],
   removed_default_tools: [],
@@ -123,6 +189,7 @@ export const skill = (given: Partial<Skill> = {}): Skill => ({
   version: "1",
   name: "cite-sources",
   description: "How to cite a source.",
+  instructions: "Name the author, the year and the page.",
   created_at: minutes(-7000),
   ...given,
 });
@@ -163,7 +230,9 @@ export const run = (given: Partial<TaskRun> = {}): TaskRun => ({
   agent_id: agentId,
   agent_version: "1",
   is_task_local_specialist: false,
+  engine_kind: "internal_model",
   phase: "running",
+  wait_reason: null,
   execution_generation: 1,
   lease_holder_worker_id: "worker-1",
   lease_expires_at: minutes(1),
@@ -227,6 +296,29 @@ export const claim = (given: Partial<WorkClaim> = {}): WorkClaim => ({
   waiting_run_ids: [],
   ...given,
 });
+/** One step of a Run, over at once unless a test says otherwise. */
+export const activity = (
+  given: Partial<RunActivityItem> = {},
+): RunActivityItem => {
+  const started_at = given.started_at ?? minutes(-30);
+  return {
+    id: uuid(2000),
+    run_id: firstRun,
+    sequence: 1,
+    harness_kind: "internal_model",
+    activity_kind: "tool_call",
+    label: "Read a file",
+    status: "succeeded",
+    started_at,
+    finished_at: started_at,
+    input_tokens: null,
+    output_tokens: null,
+    cost_nanocredits: null,
+    source_bytes_read: 0,
+    payload: {},
+    ...given,
+  };
+};
 export const candidate = (
   given: Partial<CompletionCandidate> = {},
 ): CompletionCandidate => ({
@@ -353,7 +445,7 @@ export const plugin = ({
   package?: Partial<Plugin["package"]>;
 } = {}): Plugin => ({
   id: uuid(900),
-  workspace_id: sharedId,
+  tenant_id: sharedTenant,
   package: {
     digest: digest("e"),
     name: "book-skills",
@@ -445,6 +537,7 @@ export const duty = ({
     filter_script_tool_id: null,
     coalesce_by_key: false,
     initial_participants: 3,
+    max_concurrency: 8,
     budget_limit_nanocredits: null,
     ...definition,
   },
@@ -454,7 +547,10 @@ export const duty = ({
   next_due_at: null,
   enabled_at: null,
   stopped_at: null,
-  webhook_url: null,
+  webhook_url:
+    definition?.trigger?.trigger_kind === "webhook"
+      ? "https://aidash.example.test/hooks/papers"
+      : null,
   advance_consents: [],
   recent_events: [],
   created_at: minutes(-3000),
@@ -478,5 +574,18 @@ export const attempt = (given: Partial<UsageAttempt> = {}): UsageAttempt => ({
   actual_nanocredits: 12_000_000,
   created_at: minutes(-15),
   settled_at: minutes(-14),
+  ...given,
+});
+/** A session with the Tenant Configurator before anything was said in it. */
+export const configuratorSession = (
+  given: Partial<ConfiguratorSession> = {},
+): ConfiguratorSession => ({
+  id: uuid(1400),
+  tenant_id: sharedTenant,
+  title: "Set up the lab",
+  created_by: owner,
+  selected_engine: null,
+  created_at: minutes(-120),
+  updated_at: minutes(-120),
   ...given,
 });

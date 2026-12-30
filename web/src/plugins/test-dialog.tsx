@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client";
-import { queries } from "../api/queries";
+import { refreshRegistry } from "../api/queries";
 import type { Plugin, PluginComponent, PluginTrial } from "../api/types";
 import { FormFooter, onSubmit } from "../components/form";
 import { JsonField } from "../components/json-field";
@@ -17,8 +17,8 @@ import {
 import { AddRow, RemoveRow, useRows } from "../components/rows";
 import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
+import { useTenant } from "../tenants/context";
 import { Field, localized, Modal, useCopy } from "../ui";
-import { useWorkspace } from "../workspaces/context";
 import {
   declaredComponents,
   serversOf,
@@ -29,42 +29,42 @@ import { CheckReport, useComponentName } from "./report";
 
 const text = localized(
   {
-    title: (name: string) => `Test ${name}`,
-    help: "Aidash loads this exact copy in an isolated environment and tries what you select. Nothing is published, and a passing test does not enable the Plugin.",
-    needed: "What the workflow needs",
+    title: (name: string) => `Isolated test: ${name}`,
+    help: "Loads this pinned snapshot in a sandbox and exercises the selected components. Nothing is published externally, and passing does not enable the Plugin.",
+    needed: "Required components",
     neededHelp:
-      "A selected part that is skipped, missing or does not work fails the test, even when the rest loads.",
-    calls: "Tool calls to try",
+      "If any checked component is missing, skipped, or errors out, the entire check fails.",
+    calls: "Sample tool invocations",
     callsHelp:
-      "Give at least one call for each server. That a server answers does not show that its tools work.",
-    server: "Server",
-    tool: "Tool",
+      "Provide at least one call per checked MCP server to prove its tools execute properly.",
+    server: "MCP server",
+    tool: "Tool name",
     arguments: "Arguments (JSON)",
-    addCall: "Add a call",
+    addCall: "Add tool call",
     removeCall: (number: number) => `Remove call ${number}`,
-    run: "Run the test",
-    running: "Testing in isolation. This can take a few minutes.",
-    result: "Result",
+    run: "Run isolated test",
+    running: "Running isolated verification… this may take a few minutes.",
+    result: "Test report",
     passed: "Passed",
-    failed: "Did not pass",
+    failed: "Failed",
   },
   {
-    title: (name) => `${name} を検査`,
-    help: "この固定版を隔離した環境で読み込み、選んだ部品を実際に動かします。外部には何も公開されず、合格しても自動では有効になりません。",
-    needed: "必要な部品",
+    title: (name) => `隔離テスト: ${name}`,
+    help: "この固定スナップショットを隔離環境で読み込み、選択したコンポーネントを検証します。外部公開はされず、合格しても自動で有効にはなりません。",
+    needed: "検証対象のコンポーネント",
     neededHelp:
-      "選んだ部品が読み飛ばされたり、見つからなかったり、動かなかったりすると不合格です。ほかの部分を読み込めても変わりません。",
-    calls: "試すツールの呼び出し",
+      "チェックした項目が 1 つでも欠落・スキップ・失敗した場合は不合格となります。",
+    calls: "テスト呼び出しするツール",
     callsHelp:
-      "サーバーごとに 1 回以上の呼び出しを書いてください。サーバーが応答しただけでは、ツールが動くとは確かめられません。",
-    server: "サーバー",
-    tool: "ツール",
+      "各 MCP サーバーについて 1 回以上のツール呼び出しを指定し、実動作を確認してください。",
+    server: "MCP サーバー",
+    tool: "ツール名",
     arguments: "引数（JSON）",
     addCall: "呼び出しを追加",
     removeCall: (number) => `呼び出し ${number} を削除`,
-    run: "検査を実行",
-    running: "隔離した環境で検査しています。数分かかることがあります。",
-    result: "結果",
+    run: "隔離テストを実行",
+    running: "隔離環境でテストを実行中です（数分かかる場合があります）…",
+    result: "テスト結果",
     passed: "合格",
     failed: "不合格",
   },
@@ -84,7 +84,7 @@ export function TestDialog({
   const copy = useCopy(text);
   const nameOf = useComponentName();
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
+  const { tenant } = useTenant();
   const declared = declaredComponents(plugin);
   const [needed, setNeeded] = useState(declared);
   const { rows, add, change, remove } = useRows<TrialDraft>(() =>
@@ -98,8 +98,8 @@ export function TestDialog({
   const trial = trialOf(needed, rows);
   const test = useMutation({
     mutationFn: (asked: PluginTrial) =>
-      api.plugins.test(workspace.id, plugin.id, asked),
-    onSettled: () => client.invalidateQueries(queries.plugins(workspace.id)),
+      api.plugins.test(tenant.id, plugin.id, asked),
+    onSettled: () => refreshRegistry(client, tenant.id, "plugins"),
   });
   return (
     <Modal title={copy.title(plugin.package.name)} close={close} wide>

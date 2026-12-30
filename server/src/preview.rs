@@ -16,7 +16,6 @@ use aidash_application::{
 	coordination::WorkspaceState,
 	ports::WorkspaceRepository,
 	preview::{self as api, Target},
-	workspaces::WorkspaceDirectory,
 };
 use aidash_domain::{
 	ArtifactVersionRef, ForbiddenReason, RunAuthority, RunId, WorkspaceId,
@@ -165,15 +164,15 @@ pub(crate) async fn handle(
 		("POST", ["api", "previews", "live-tickets"]) => {
 			let id = serde_json::from_value(req.json()?["live_preview_id"].clone())?;
 			let mut found = None;
-			for (workspace, _) in store.identity_workspaces(outside, by.person).await? {
+			for workspace in store.open_workspaces(outside, by.person).await? {
 				if store
-					.transact(outside, workspace.id, |state, now| {
+					.transact(outside, workspace, |state, now| {
 						state.access(by.person)?;
 						Ok(live::by_id(state, id, now)?.is_some())
 					})
 					.await?
 				{
-					found = Some(workspace.id);
+					found = Some(workspace);
 					break;
 				}
 			}

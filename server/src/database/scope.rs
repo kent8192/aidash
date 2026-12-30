@@ -35,6 +35,7 @@ use std::fmt;
 use uuid::Uuid;
 
 mod lookups;
+pub(crate) use lookups::sum_month;
 pub use lookups::{
 	IdentityTenant, TenantSpending, TenantWorkspace, identity_tenants, invitation_tenant,
 	tenant_month_spend, tenant_workspaces, workspace_tenant,

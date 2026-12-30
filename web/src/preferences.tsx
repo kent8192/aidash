@@ -6,6 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { storedLocale, storeLocale } from "./locale";
 import { useTheme } from "./theme";
 import { LocaleContext, type Locale } from "./ui";
 
@@ -21,13 +22,11 @@ export function usePreferences(): Preferences {
 }
 /** Language and theme of this browser; they hold before and after sign-in. */
 export function PreferencesProvider({ children }: { children: ReactNode }) {
-  const [locale, setLocale] = useState<Locale>(() =>
-    localStorage.getItem("aidash-locale") === "en-US" ? "en-US" : "ja-JP",
-  );
+  const [locale, setLocale] = useState<Locale>(storedLocale);
   const { preference, theme, setPreference } = useTheme();
   useEffect(() => {
     document.documentElement.lang = locale;
-    localStorage.setItem("aidash-locale", locale);
+    storeLocale(locale);
   }, [locale]);
   const value = useMemo(
     () => ({ locale, setLocale, preference, theme, setPreference }),

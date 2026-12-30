@@ -1,19 +1,24 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  attentionOf,
   currentGoal,
+  DEFAULT_CONCURRENCY,
   DEFAULT_PARTICIPANTS,
   deliverableOf,
   filterTasks,
   isWorking,
+  latestWorkers,
+  MAX_PARTICIPANTS,
   mayDecide,
   mayReviseGoal,
   newTask,
   runNames,
   scratchState,
+  taskSearch,
+  usedLimits,
 } from "../../src/tasks/model.ts";
 import {
+  agent,
   candidate,
   detail,
   firstRun,
@@ -26,7 +31,7 @@ import {
   task,
   thirdRun,
   uuid,
-  workspace,
+  workspaceAs,
 } from "../../tests/workspace-data.ts";
 
 const form = (values) => {
@@ -35,43 +40,70 @@ const form = (values) => {
   return data;
 };
 
-test("a new Task asks for three peers and leaves out what was left empty", () => {
+const nothing = { input_file_ids: [], agents: [] };
+
+test("a request alone starts three peers that can become eight", () => {
   assert.equal(DEFAULT_PARTICIPANTS, 3);
-  const plain = {
-    request: "  Compare the papers. ",
-    title: " ",
-    participants: "3",
-    limit: "",
-    judgment_attempts: "5",
-  };
-  assert.deepEqual(newTask(form(plain), []), {
-    request: "Compare the papers.",
-    initial_participants: 3,
-    max_judgment_attempts: 5,
-  });
+  assert.equal(DEFAULT_CONCURRENCY, 8);
+  assert.equal(MAX_PARTICIPANTS, 1024);
+  // The inline composer sends the text; the server picks the Agents.
   assert.deepEqual(
-    newTask(form({ ...plain, title: "Papers", limit: "2.5" }), [uuid(600)]),
+    newTask(form({ request: "  Compare the papers. " }), nothing),
     {
       request: "Compare the papers.",
-      title: "Papers",
       initial_participants: 3,
+      max_concurrency: 8,
       max_judgment_attempts: 5,
-      budget_limit_nanocredits: 2_500_000_000,
-      input_file_ids: [uuid(600)],
     },
   );
 });
 
-test("only the Requester revises the Goal; the Owner may decide on the Task", () => {
+test("a Task takes its scale, limits, files and Agents from the form", () => {
+  const filled = form({
+    request: "Compare the papers.",
+    title: " Papers ",
+    participants: "300",
+    concurrency: "1024",
+    judgment_attempts: "9",
+    limit: "2.5",
+  });
+  const picked = {
+    input_file_ids: [uuid(600)],
+    agents: [agent({ version: "4" })],
+  };
+  assert.deepEqual(newTask(filled, picked), {
+    request: "Compare the papers.",
+    title: "Papers",
+    initial_participants: 300,
+    max_concurrency: 1024,
+    max_judgment_attempts: 9,
+    agents: [{ agent_id: agent().id, agent_version: "4" }],
+    budget_limit_nanocredits: 2_500_000_000,
+    input_file_ids: [uuid(600)],
+  });
+});
+
+test("only the Requester revises the Goal; administrators decide as well", () => {
   const theirs = task({ requester_identity_id: member });
   assert.equal(mayReviseGoal(theirs, member), true);
   assert.equal(mayReviseGoal(theirs, owner), false);
-  assert.equal(mayDecide(theirs, workspace(), member), true);
-  assert.equal(mayDecide(theirs, workspace(), owner), true);
-  assert.equal(mayDecide(theirs, workspace(), uuid(3)), false);
+  assert.equal(mayDecide(theirs, workspaceAs("member"), member), true);
+  assert.equal(mayDecide(theirs, workspaceAs("member"), uuid(4)), false);
+  assert.equal(mayDecide(theirs, workspaceAs("owner"), owner), true);
+  assert.equal(mayDecide(theirs, workspaceAs("admin"), uuid(3)), true);
   const done = task({ status: "completed" });
   assert.equal(mayReviseGoal(done, owner), false);
-  assert.equal(mayDecide(done, workspace(), owner), false);
+  assert.equal(mayDecide(done, workspaceAs("owner"), owner), false);
+});
+
+test("the address of a Task names its view and what the person came for", () => {
+  assert.deepEqual(taskSearch({ view: "activity", card: uuid(700) }), {
+    view: "activity",
+    card: uuid(700),
+  });
+  // The conversation is what the bare address shows; old views are gone.
+  for (const view of ["conversation", "board", "graph", "runs", 1, undefined])
+    assert.deepEqual(taskSearch({ view, card: "" }), {}, String(view));
 });
 
 test("the current Goal and the Deliverable are the ones the Task names", () => {
@@ -133,47 +165,31 @@ test("Runs of one Agent are told apart by a number", () => {
   assert.deepEqual([...names.values()], ["Reader 1", "Reader 2", "Critic"]);
 });
 
-test("a waiting Task says what it waits for", () => {
-  const nothing = { approvals: 0, question: null };
-  const question = {
-    candidate_id: uuid(300),
-    question: "Which year?",
-    reason: "The Goal names none.",
-  };
-  const paused = { kind: "paused", judgments: false, reviews: false };
-  const waiting = task({ status: "waiting_for_human" });
-  assert.deepEqual(attentionOf(task(), nothing), []);
-  assert.deepEqual(attentionOf(waiting, nothing), [paused]);
-  // Before the verdicts are read, nobody knows what it waits for.
+test("the participants at work are listed by who got on last, up to a limit", () => {
+  const at = (id, offset, given) =>
+    run({ id: uuid(id), last_progress_at: minutes(offset), ...given });
+  const runs = [
+    at(61, -9),
+    at(62, -1),
+    at(63, 0, { phase: "retired" }),
+    at(64, 0, { role_kind: "goal_judge" }),
+    at(65, -4, { phase: "waiting_for_human" }),
+  ];
+  const ids = (most) => latestWorkers(runs, most).map(({ id }) => id);
+  assert.deepEqual(ids(), [uuid(62), uuid(65), uuid(61)]);
+  assert.deepEqual(ids(2), [uuid(62), uuid(65)]);
+});
+
+test("a limit is used up when nothing of it is left", () => {
+  assert.deepEqual(usedLimits(task()), { judgments: false, reviews: false });
   assert.deepEqual(
-    attentionOf(waiting, { approvals: 0, question: undefined }),
-    [],
-  );
-  // Consent can be due while the peers still work on something else, and so
-  // can an answer while the judge takes up another submission.
-  assert.deepEqual(attentionOf(task(), { approvals: 2, question }), [
-    { kind: "approvals", count: 2 },
-    { kind: "judge_question", ...question },
-  ]);
-  assert.deepEqual(attentionOf(waiting, { approvals: 0, question }), [
-    { kind: "judge_question", ...question },
-  ]);
-  assert.deepEqual(
-    attentionOf(
-      {
-        ...waiting,
-        started_judgment_attempts: 5,
-        all_retired_review_rounds: 3,
-      },
-      { approvals: 0, question },
+    usedLimits(
+      task({ started_judgment_attempts: 5, all_retired_review_rounds: 2 }),
     ),
-    [
-      { kind: "judge_question", ...question },
-      { ...paused, judgments: true, reviews: true },
-    ],
+    { judgments: true, reviews: false },
   );
-  assert.deepEqual(
-    attentionOf(task({ status: "stopped" }), { approvals: 1, question }),
-    [],
+  assert.equal(
+    usedLimits(task({ all_retired_review_rounds: 3 })).reviews,
+    true,
   );
 });

@@ -59,6 +59,15 @@ impl Publication {
 	}
 }
 
+/// The Artifacts of a Task that nobody withdrew.
+pub(crate) fn listed(task: &aidash_application::coordination::TaskState) -> Vec<Value> {
+	task.artifacts
+		.iter()
+		.filter(|artifact| !task.withdrawn.contains(&artifact.reference()))
+		.map(public)
+		.collect()
+}
+
 pub(crate) fn public(artifact: &Artifact) -> Value {
 	json!({
 		"id":artifact.id, "workspace_id":artifact.workspace_id, "task_id":artifact.task_id,

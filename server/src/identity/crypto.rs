@@ -1,7 +1,7 @@
 //! Domain-separated AEAD for Key Material and the persistent key check.
 use super::*;
 use crate::models::{CredentialStoreKeys, CredentialStoreVersions};
-use aidash_integrations::provider_credentials::{ALGORITHM, CredentialKey, SealedVersion};
+use aidash_integrations::provider_credentials::{CredentialKey, SealedVersion};
 use app::provider_credentials::{self as keys, KeyCheck, KeyCheckRepository};
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -50,7 +50,7 @@ impl Config {
 			.ok_or(app::Error::ConnectionStoreUnavailable)
 	}
 
-	pub(super) fn fingerprint(&self, ws: WorkspaceId, value: &SecretString) -> Result<String> {
+	pub(super) fn fingerprint(&self, owner: TenantId, value: &SecretString) -> Result<String> {
 		use hmac::{Hmac, Mac};
 		let key = self
 			.keys
@@ -60,11 +60,11 @@ impl Config {
 			.fingerprint_key
 			.as_ref()
 			.map_or(key.fingerprint.as_slice(), |k| k.expose_secret().as_bytes());
-		let mut workspace = Hmac::<Sha256>::new_from_slice(root).expect("HMAC key");
-		workspace.update(b"aidash-workspace-secret-fingerprint-v1\0");
-		workspace.update(ws.get().as_bytes());
+		let mut tenant = Hmac::<Sha256>::new_from_slice(root).expect("HMAC key");
+		tenant.update(b"aidash-workspace-secret-fingerprint-v1\0");
+		tenant.update(owner.get().as_bytes());
 		let mut mac =
-			Hmac::<Sha256>::new_from_slice(&workspace.finalize().into_bytes()).expect("HMAC key");
+			Hmac::<Sha256>::new_from_slice(&tenant.finalize().into_bytes()).expect("HMAC key");
 		mac.update(value.expose_secret().as_bytes());
 		Ok(mac.finalize().into_bytes()[..8]
 			.iter()
@@ -171,7 +171,7 @@ pub(super) async fn register(store: &Store, outside: &mut OutsideTx) -> Result<(
 
 pub(crate) fn seal(
 	store: &Store,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	resource: &str,
 	version: i64,
 	value: &SecretString,
@@ -181,19 +181,17 @@ pub(crate) fn seal(
 		.keys
 		.first()
 		.ok_or(app::Error::ConnectionStoreUnavailable)?;
-	let SealedVersion { nonce, ciphertext } =
-		key.credential.seal_version(ws, resource, version, value)?;
+	let SealedVersion { nonce, ciphertext } = key
+		.credential
+		.seal_version(tenant, resource, version, value)?;
 	Ok(CredentialStoreVersions {
+		tenant_id: tenant.get(),
 		resource: resource.into(),
-		workspace_id: ws.get(),
 		version,
 		key_id: key.credential.id().into(),
-		algorithm: ALGORITHM.into(),
 		nonce: nonce.to_vec(),
 		ciphertext,
-		state: "enabled".into(),
 		created_at: Utc::now(),
-		disabled_at: None,
 	})
 }
 
@@ -204,9 +202,6 @@ pub(crate) fn open(store: &Store, row: &CredentialStoreVersions) -> Result<Secre
 		.iter()
 		.find(|k| k.credential.id() == row.key_id)
 		.ok_or(app::Error::ConnectionStoreUnavailable)?;
-	if row.algorithm != ALGORITHM || row.state != "enabled" || row.disabled_at.is_some() {
-		return Err(app::Error::ConnectionStoreUnavailable.into());
-	}
 	let sealed = SealedVersion {
 		nonce: row
 			.nonce
@@ -217,5 +212,5 @@ pub(crate) fn open(store: &Store, row: &CredentialStoreVersions) -> Result<Secre
 	};
 	Ok(key
 		.credential
-		.open_version(row.workspace_id.into(), &row.resource, row.version, &sealed)?)
+		.open_version(row.tenant_id.into(), &row.resource, row.version, &sealed)?)
 }

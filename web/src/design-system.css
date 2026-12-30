@@ -58,6 +58,11 @@
   --ring: #b5e655;
   --edge: #5d6573;
   --edge-strong: #9aa3b0;
+  /* Told apart by eyes with and without colour blindness; measure any change. */
+  --graph-board: #40a4f9;
+  --graph-claim: #8064cc;
+  --graph-artifact: #179a8e;
+  --graph-judgment: #d674c2;
   --grid-dot: rgb(231 233 236 / 0.075);
   --overlay-shadow: 0 24px 60px rgb(0 0 0 / 0.55), 0 2px 6px rgb(0 0 0 / 0.3);
   --scrim: rgb(5 6 8 / 0.6);
@@ -103,6 +108,10 @@
   --ring: #6a9c12;
   --edge: #9099a6;
   --edge-strong: #3f4855;
+  --graph-board: #1e579f;
+  --graph-claim: #7e70ec;
+  --graph-artifact: #0d97a8;
+  --graph-judgment: #8e296e;
   --grid-dot: rgb(18 22 27 / 0.09);
   --overlay-shadow:
     0 16px 40px rgb(28 38 56 / 0.14), 0 2px 6px rgb(28 38 56 / 0.06);
@@ -150,6 +159,10 @@
   --color-ring: var(--ring);
   --color-edge: var(--edge);
   --color-edge-strong: var(--edge-strong);
+  --color-graph-board: var(--graph-board);
+  --color-graph-claim: var(--graph-claim);
+  --color-graph-artifact: var(--graph-artifact);
+  --color-graph-judgment: var(--graph-judgment);
   --color-scrim: var(--scrim);
   --radius-sm: 4px;
   --radius-md: 6px;

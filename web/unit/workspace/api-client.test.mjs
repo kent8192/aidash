@@ -7,10 +7,13 @@ import { bundleForTest } from "../bundle-for-test.mjs";
 /** The API and its queries on a transport that only writes down requests. */
 const {
   api,
-  forgetWorkspace,
+  keepOnly,
   path,
   queries,
   QueryClient,
+  QueryObserver,
+  refreshRegistry,
+  registry,
   requests,
   respond,
   retryRead,
@@ -24,8 +27,10 @@ const {
     resolveDir: fileURLToPath(new URL("../../src", import.meta.url)),
     contents: `
       export {api, path} from "./api/client";
-      export {forgetWorkspace, queries, retryRead} from "./api/queries";
-      export {QueryClient} from "@tanstack/react-query";
+      export {
+        keepOnly, queries, refreshRegistry, registry, retryRead
+      } from "./api/queries";
+      export {QueryClient, QueryObserver} from "@tanstack/react-query";
       export {requests, respond} from "./transport";
     `,
   },
@@ -40,7 +45,8 @@ const {
         build.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
           contents: `
             export const requests = [];
-            let answer = async () => ({ models: [] });
+            const nothing = Object.assign([], { models: [] });
+            let answer = async () => nothing;
             export const respond = (next) => { answer = next; };
             export const apiFetch = (url, options = {}) => {
               requests.push({ url, ...options });
@@ -70,7 +76,10 @@ const submission = {
 const consent = { kind: "consent", decision: "approve", call: call() };
 const note = { title: "Style", body: "Numbers", tags: [] };
 const trial = { components: [{ skill: "read-a-book" }], calls: [] };
-const source = { kind: "artifact", artifact_id: "a1", version: 2 };
+const promoted = {
+  source: { kind: "artifact", artifact_id: "a1", version: 2 },
+  workspace_id: "w",
+};
 const data = { files: [], expected_version: 3 };
 const record = { data: { title: "Paper" }, idempotency_key: "k" };
 const edit = {
@@ -79,184 +88,236 @@ const edit = {
   idempotency_key: "k",
 };
 const invocation = { version: "1", input: null, idempotency_key: "k" };
-const plan = "/api/workspaces/w/plan-connections/chatgpt";
-const task = "/api/workspaces/w/tasks/t";
+const prompt = {
+  prompt: "/agent a critic",
+  selected_engine: { kind: "internal_model", model_id: "m" },
+};
+const callback = { callback_url: "http://localhost:1455/callback?code=x" };
+const t = "/api/tenants/t";
+const w = "/api/workspaces/w";
+const plan = `${t}/plan-connections/chatgpt`;
+const profile = `${t}/external-agent-profiles/codex`;
+const sessions = `${t}/configurator/sessions`;
+const task = `${w}/tasks/x`;
+const records = `${w}/collections/papers/records`;
 
 /** Every call with what it must send, in the order of the API contract. */
 const calls = [
   ["session.get", [], "GET /api/session"],
-  ["workspaces.list", [], "GET /api/workspaces"],
-  ["workspaces.create", [{ label: "R" }], "POST /api/workspaces"],
-  ["workspaces.get", ["w"], "GET /api/workspaces/w"],
+  ["inbox.get", [], "GET /api/inbox"],
+  ["tenants.list", [], "GET /api/tenants"],
+  ["tenants.create", [{ label: "Lab" }], "POST /api/tenants"],
+  ["tenants.get", ["t"], `GET ${t}`],
+  ["tenants.update", ["t", { label: "Lab" }], `PATCH ${t}`],
+  ["tenants.remove", ["t"], `DELETE ${t}`],
+  ["tenantMembers.list", ["t"], `GET ${t}/members`],
   [
-    "workspaces.update",
-    ["w", { dreaming_enabled: true }],
-    "PATCH /api/workspaces/w",
+    "tenantMembers.setRole",
+    ["t", "i", { role: "admin" }],
+    `PATCH ${t}/members/i`,
   ],
-  ["workspaces.remove", ["w"], "DELETE /api/workspaces/w"],
+  ["tenantMembers.remove", ["t", "i"], `DELETE ${t}/members/i`],
   [
-    "workspaces.transferOwnership",
-    ["w", { new_owner_identity_id: "i" }],
-    "POST /api/workspaces/w/transfer-ownership",
+    "invitations.create",
+    ["t", { role: "member", workspace_ids: ["w"], ...accepted }],
+    `POST ${t}/invitations`,
   ],
-  ["members.list", ["w"], "GET /api/workspaces/w/members"],
+  ["invitations.get", ["token"], "GET /api/invitations/token"],
   [
-    "members.invite",
-    ["w", { email: "ito@example.test", ...accepted }],
-    "POST /api/workspaces/w/invitations",
+    "invitations.accept",
+    ["token", accepted],
+    "POST /api/invitations/token/accept",
   ],
-  ["members.accept", ["token", accepted], "POST /api/invitations/token/accept"],
-  ["members.remove", ["w", "i"], "DELETE /api/workspaces/w/members/i"],
-  ["connections.list", ["w"], "GET /api/workspaces/w/connections"],
+  ["connections.list", ["t"], `GET ${t}/connections`],
+  ["connections.create", ["t", { name: "GitHub" }], `POST ${t}/connections`],
   [
-    "connections.create",
-    ["w", { name: "GitHub" }],
-    "POST /api/workspaces/w/connections",
+    "connections.update",
+    ["t", "c", { name: "GitHub" }],
+    `PATCH ${t}/connections/c`,
   ],
-  ["connections.remove", ["w", "c"], "DELETE /api/workspaces/w/connections/c"],
-  ["plan.status", ["w"], `GET ${plan}`],
+  ["connections.remove", ["t", "c"], `DELETE ${t}/connections/c`],
+  [
+    "connections.setSecret",
+    ["t", "c", { credential: "example-value", destinations: ["a.test"] }],
+    `POST ${t}/connections/c/secret`,
+  ],
+  ["plan.status", ["t"], `GET ${plan}`],
   [
     "plan.authorize",
-    ["w", { port: 1455 }],
+    ["t", { port: 1455 }],
     `PUT ${plan}`,
     { step: "authorize", port: 1455 },
   ],
   [
     "plan.complete",
-    ["w", { callback_url: "http://localhost:1455/auth/callback" }],
+    ["t", callback],
     `PUT ${plan}`,
-    { step: "complete", callback_url: "http://localhost:1455/auth/callback" },
+    { step: "complete", ...callback },
   ],
   [
     "plan.receive",
-    ["w", { attempt_id: "a" }],
+    ["t", { attempt_id: "a" }],
     `PUT ${plan}`,
     { step: "receive", attempt_id: "a" },
   ],
-  ["plan.disconnect", ["w", { expected_revision: 2 }], `DELETE ${plan}`],
-  ["models.list", ["w"], "GET /api/workspaces/w/models"],
-  ["models.create", ["w", { slug: "m" }], "POST /api/workspaces/w/models"],
-  ["agents.list", ["w"], "GET /api/workspaces/w/agents"],
-  ["agents.create", ["w", { name: "A" }], "POST /api/workspaces/w/agents"],
-  ["skills.list", ["w"], "GET /api/workspaces/w/skills"],
-  ["skills.create", ["w", { name: "s" }], "POST /api/workspaces/w/skills"],
-  ["plugins.list", ["w"], "GET /api/workspaces/w/plugins"],
-  ["plugins.create", ["w", { source }], "POST /api/workspaces/w/plugins"],
-  ["plugins.test", ["w", "p", trial], "POST /api/workspaces/w/plugins/p/test"],
+  ["plan.disconnect", ["t", { expected_revision: 2 }], `DELETE ${plan}`],
+  ["profiles.list", ["t"], `GET ${t}/external-agent-profiles`],
+  ["profiles.signIn", ["t", "codex"], `POST ${profile}/sign-in`],
+  ["profiles.callback", ["t", "codex", callback], `POST ${profile}/callback`],
+  ["profiles.remove", ["t", "codex"], `DELETE ${profile}`],
+  ["models.list", ["t"], `GET ${t}/models`],
+  ["models.create", ["t", { slug: "m" }], `POST ${t}/models`],
+  ["models.remove", ["t", "m"], `DELETE ${t}/models/m`],
+  ["skills.list", ["t"], `GET ${t}/skills`],
+  ["skills.create", ["t", { name: "s" }], `POST ${t}/skills`],
+  ["skills.update", ["t", "s", { name: "s" }], `PATCH ${t}/skills/s`],
+  ["skills.remove", ["t", "s"], `DELETE ${t}/skills/s`],
+  ["agents.list", ["t"], `GET ${t}/agents`],
+  ["agents.create", ["t", { name: "A" }], `POST ${t}/agents`],
+  ["agents.update", ["t", "a", { name: "A" }], `PATCH ${t}/agents/a`],
+  ["agents.remove", ["t", "a"], `DELETE ${t}/agents/a`],
+  ["plugins.list", ["t"], `GET ${t}/plugins`],
+  ["plugins.create", ["t", promoted], `POST ${t}/plugins`],
+  ["plugins.test", ["t", "p", trial], `POST ${t}/plugins/p/test`],
   [
     "plugins.enable",
-    ["w", "p", { keeps_data: false }],
-    "POST /api/workspaces/w/plugins/p/enable",
+    ["t", "p", { keeps_data: false }],
+    `POST ${t}/plugins/p/enable`,
   ],
-  ["plugins.data", ["w", "a", "p"], "GET /api/workspaces/w/plugin-data/a/p"],
+  ["plugins.disable", ["t", "p"], `POST ${t}/plugins/p/disable`],
+  ["plugins.data", ["w", "a", "p"], `GET ${w}/plugin-data/a/p`],
+  ["plugins.saveData", ["w", "a", "p", data], `PUT ${w}/plugin-data/a/p`],
+  ["scripts.list", ["t"], `GET ${t}/scripts`],
+  ["scripts.create", ["t", { name: "s" }], `POST ${t}/scripts`],
+  ["scripts.update", ["t", "s", { name: "s" }], `PATCH ${t}/scripts/s`],
+  ["scripts.remove", ["t", "s"], `DELETE ${t}/scripts/s`],
+  ["scripts.invoke", ["w", "s", invocation], `POST ${w}/scripts/s/invoke`],
+  ["configurator.status", ["t"], `GET ${t}/configurator/status`],
+  ["configurator.sessions", ["t"], `GET ${sessions}`],
+  ["configurator.start", ["t", { title: "Lab" }], `POST ${sessions}`],
+  ["configurator.session", ["t", "s"], `GET ${sessions}/s`],
   [
-    "plugins.saveData",
-    ["w", "a", "p", data],
-    "PUT /api/workspaces/w/plugin-data/a/p",
+    "configurator.say",
+    ["t", "s", prompt],
+    `POST ${sessions}/s/messages`,
+    prompt,
+    { Accept: "text/event-stream" },
   ],
-  ["files.list", ["w"], "GET /api/workspaces/w/files"],
+  ["workspaces.list", [], "GET /api/workspaces"],
+  ["workspaces.ofTenant", ["t"], `GET ${t}/workspaces`],
+  ["workspaces.create", ["t", { label: "R" }], `POST ${t}/workspaces`],
+  ["workspaces.get", ["w"], `GET ${w}`],
+  ["workspaces.update", ["w", { dreaming_enabled: true }], `PATCH ${w}`],
+  ["workspaces.remove", ["w"], `DELETE ${w}`],
+  ["workspaces.join", ["w", accepted], `POST ${w}/join`],
+  ["members.list", ["w"], `GET ${w}/members`],
   [
-    "files.create",
-    ["w", { upload_id: "u", path: "a.md" }],
-    "POST /api/workspaces/w/files",
+    "members.add",
+    ["w", { identity_id: "i", ...accepted }],
+    `POST ${w}/members`,
   ],
-  ["artifacts.list", ["w", "t"], `GET ${task}/artifacts`],
+  ["members.remove", ["w", "i"], `DELETE ${w}/members/i`],
+  ["available.connections", ["w"], `GET ${w}/connections`],
+  ["available.models", ["w"], `GET ${w}/models`],
+  ["available.skills", ["w"], `GET ${w}/skills`],
+  ["available.agents", ["w"], `GET ${w}/agents`],
+  ["available.plugins", ["w"], `GET ${w}/plugins`],
+  ["available.scripts", ["w"], `GET ${w}/scripts`],
+  ["files.list", ["w"], `GET ${w}/files`],
+  ["files.create", ["w", { upload_id: "u", path: "a.md" }], `POST ${w}/files`],
+  ["files.content", ["w", "f", 2], `GET ${w}/files/f/versions/2/content`],
+  ["artifacts.list", ["w", "x"], `GET ${task}/artifacts`],
   [
     "artifacts.publish",
-    ["w", "t", { upload_id: "u", name: "a.md" }],
+    ["w", "x", { upload_id: "u", name: "a.md" }],
     `POST ${task}/artifacts`,
   ],
   [
     "artifacts.content",
     ["w", "a", 2],
-    "GET /api/workspaces/w/artifacts/a/versions/2/content",
+    `GET ${w}/artifacts/a/versions/2/content`,
   ],
-  ["tasks.list", ["w"], "GET /api/workspaces/w/tasks"],
+  ["tasks.list", ["w"], `GET ${w}/tasks`],
   [
     "tasks.create",
     ["w", { request: "Compare.", initial_participants: 3 }],
-    "POST /api/workspaces/w/tasks",
+    `POST ${w}/tasks`,
   ],
-  ["tasks.get", ["w", "t"], `GET ${task}`],
-  ["tasks.reviseGoal", ["w", "t", goal], `POST ${task}/goal`],
-  ["tasks.stop", ["w", "t"], `POST ${task}/stop`],
-  ["messages.list", ["w", "t"], `GET ${task}/messages`],
-  ["messages.board", ["w", "t"], `GET ${task}/messages?view=board`],
-  ["messages.create", ["w", "t", { body: "Hi" }], `POST ${task}/messages`],
-  ["claims.list", ["w", "t"], `GET ${task}/claims`],
-  ["claims.acquire", ["w", "t", claim], `POST ${task}/claims`],
-  ["claims.renew", ["w", "t", "c", renewal], `POST ${task}/claims/c/renew`],
+  ["tasks.get", ["w", "x"], `GET ${task}`],
+  [
+    "tasks.update",
+    ["w", "x", { budget_limit_nanocredits: null }],
+    `PATCH ${task}`,
+  ],
+  ["tasks.reviseGoal", ["w", "x", goal], `POST ${task}/goal`],
+  ["tasks.stop", ["w", "x"], `POST ${task}/stop`],
+  ["tasks.timeline", ["w", "x"], `GET ${task}/timeline`],
+  [
+    "tasks.events",
+    ["w", "x", "4/9/ab"],
+    `GET ${task}/events`,
+    undefined,
+    { Accept: "text/event-stream", "Last-Event-ID": "4/9/ab" },
+  ],
+  ["messages.list", ["w", "x"], `GET ${task}/messages`],
+  ["messages.board", ["w", "x"], `GET ${task}/messages?view=board`],
+  ["messages.create", ["w", "x", { body: "Hi" }], `POST ${task}/messages`],
+  ["claims.list", ["w", "x"], `GET ${task}/claims`],
+  ["claims.acquire", ["w", "x", claim], `POST ${task}/claims`],
+  ["claims.renew", ["w", "x", "c", renewal], `POST ${task}/claims/c/renew`],
   [
     "claims.release",
-    ["w", "t", "c", { claim_generation: 1 }],
+    ["w", "x", "c", { claim_generation: 1 }],
     `POST ${task}/claims/c/release`,
   ],
-  ["candidates.list", ["w", "t"], `GET ${task}/candidates`],
-  ["candidates.submit", ["w", "t", submission], `POST ${task}/candidates`],
-  ["candidates.judgments", ["w", "t"], `GET ${task}/judgments`],
-  ["approvals.list", ["w"], "GET /api/workspaces/w/approvals"],
-  [
-    "approvals.respond",
-    ["w", "x", consent],
-    "POST /api/workspaces/w/approvals/x/respond",
-  ],
+  ["candidates.list", ["w", "x"], `GET ${task}/candidates`],
+  ["candidates.submit", ["w", "x", submission], `POST ${task}/candidates`],
+  ["candidates.judgments", ["w", "x"], `GET ${task}/judgments`],
+  ["approvals.list", ["w"], `GET ${w}/approvals`],
+  ["approvals.respond", ["w", "y", consent], `POST ${w}/approvals/y/respond`],
   [
     "memory.search",
     ["w", "cats & dogs"],
-    "GET /api/workspaces/w/memory/search?q=cats%20%26%20dogs",
+    `GET ${w}/memory/search?q=cats%20%26%20dogs`,
   ],
-  ["memory.list", ["w"], "GET /api/workspaces/w/memory/notes"],
-  ["memory.create", ["w", note], "POST /api/workspaces/w/memory/notes"],
+  ["memory.list", ["w"], `GET ${w}/memory/notes`],
+  ["memory.create", ["w", note], `POST ${w}/memory/notes`],
   [
     "memory.update",
     ["w", "n", { ...note, expected_revision: 2 }],
-    "PATCH /api/workspaces/w/memory/notes/n",
+    `PATCH ${w}/memory/notes/n`,
   ],
-  ["memory.remove", ["w", "n"], "DELETE /api/workspaces/w/memory/notes/n"],
-  ["collections.list", ["w"], "GET /api/workspaces/w/collections"],
+  ["memory.remove", ["w", "n"], `DELETE ${w}/memory/notes/n`],
+  ["collections.list", ["w"], `GET ${w}/collections`],
+  ["collections.create", ["w", { slug: "papers" }], `POST ${w}/collections`],
+  ["collections.records", ["w", "papers"], `GET ${records}`],
   [
-    "collections.create",
-    ["w", { slug: "papers" }],
-    "POST /api/workspaces/w/collections",
-  ],
-  [
-    "collections.records",
+    "collections.allRecords",
     ["w", "papers"],
-    "GET /api/workspaces/w/collections/papers/records",
+    `GET ${records}?limit=500&offset=0`,
   ],
   [
     "collections.createRecord",
     ["w", "papers", record],
-    "POST /api/workspaces/w/collections/papers/records",
+    `POST ${records}`,
     { ...record, expected_version: 0 },
   ],
   [
     "collections.updateRecord",
     ["w", "papers", "r", edit],
-    "PATCH /api/workspaces/w/collections/papers/records/r",
+    `PATCH ${records}/r`,
   ],
-  ["scripts.list", ["w"], "GET /api/workspaces/w/scripts"],
-  ["scripts.create", ["w", { name: "s" }], "POST /api/workspaces/w/scripts"],
-  [
-    "scripts.invoke",
-    ["w", "s", invocation],
-    "POST /api/workspaces/w/scripts/s/invoke",
-  ],
-  ["duties.list", ["w"], "GET /api/workspaces/w/duties"],
-  ["duties.create", ["w", { title: "D" }], "POST /api/workspaces/w/duties"],
-  [
-    "duties.enable",
-    ["w", "d", { title: "D" }],
-    "POST /api/workspaces/w/duties/d/enable",
-  ],
-  ["duties.stop", ["w", "d"], "POST /api/workspaces/w/duties/d/stop"],
-  ["duties.takeOver", ["w", "d"], "POST /api/workspaces/w/duties/d/takeover"],
+  ["duties.list", ["w"], `GET ${w}/duties`],
+  ["duties.create", ["w", { title: "D" }], `POST ${w}/duties`],
+  ["duties.enable", ["w", "d", { title: "D" }], `POST ${w}/duties/d/enable`],
+  ["duties.stop", ["w", "d"], `POST ${w}/duties/d/stop`],
+  ["duties.takeOver", ["w", "d"], `POST ${w}/duties/d/takeover`],
   [
     "duties.consentInAdvance",
     ["w", "d", { target: "example/papers#1" }],
-    "POST /api/workspaces/w/duties/d/advance-consents",
+    `POST ${w}/duties/d/advance-consents`,
   ],
-  ["usage.get", ["w"], "GET /api/workspaces/w/usage"],
+  ["usage.get", ["w"], `GET ${w}/usage`],
   // The Preview gateway serves these; the Workspace contract names none.
   ["livePreview.availability", [], "GET /api/previews/availability"],
   ["livePreview.status", ["r"], "GET /api/executions/r/live-preview"],
@@ -279,7 +340,7 @@ test("each call sends one request, exactly as the contract lists it", async () =
     calls.map(([name]) => name),
     names(api),
   );
-  for (const [name, args, route, body = args.at(-1)] of calls) {
+  for (const [name, args, route, body = args.at(-1), headers] of calls) {
     const [group, method] = name.split(".");
     const [verb] = route.split(" ");
     const { signal } = new AbortController();
@@ -294,11 +355,27 @@ test("each call sends one request, exactly as the contract lists it", async () =
     const expected = !read && typeof body === "object" ? body : undefined;
     assert.deepEqual(sent.body && JSON.parse(sent.body), expected, name);
     assert.deepEqual(
-      sent.headers,
-      expected && { "Content-Type": "application/json" },
+      sent.headers ?? {},
+      { ...headers, ...(expected && { "Content-Type": "application/json" }) },
       name,
     );
   }
+});
+
+test("a stream starts from the beginning when nothing of it was seen", async () => {
+  requests.length = 0;
+  await api.tasks.events("w", "x", null);
+  assert.deepEqual(requests[0].headers, { Accept: "text/event-stream" });
+});
+
+test("one page of a Collection can be asked for by itself", async () => {
+  requests.length = 0;
+  await api.collections.records("w", "papers", { limit: 20, offset: 140 });
+  await api.collections.records("w", "papers", { offset: 0 });
+  assert.deepEqual(
+    requests.map(({ url }) => url),
+    [`${records}?limit=20&offset=140`, `${records}?offset=0`],
+  );
 });
 
 test("a value stays inside its own part of the address", () => {
@@ -333,24 +410,76 @@ test("a read is tried again after a failure, not after a refusal", () => {
     assert.equal(retryRead(0, refused(status)), false, String(status));
 });
 
-test("leaving a Workspace drops what was read there, and only that", async () => {
+test("another place drops what was read in the last one, and only that", async () => {
   const client = new QueryClient();
-  const [left, kept] = ["left", "kept"].map((ws) => queries.tasks(ws).queryKey);
-  client.setQueryData(left, ["private"]);
-  client.setQueryData(kept, ["mine"]);
+  const keep = [
+    queries.tenants(),
+    queries.workspaces(),
+    queries.tenant("t"),
+    queries.tasks("w"),
+  ];
+  const drop = [
+    queries.tenant("left"),
+    registry.agents("left"),
+    queries.tasks("left"),
+    queries.artifactContent("left", "a", 1),
+  ];
+  for (const { queryKey } of [...keep, ...drop])
+    client.setQueryData(queryKey, ["private"]);
   let finish;
   respond(() => new Promise((resolve) => (finish = resolve)));
   requests.length = 0;
   const files = queries.files("left");
-  const late = client.fetchQuery(files);
-  const ended = assert.rejects(late);
-  forgetWorkspace(client, "left");
+  const ended = assert.rejects(client.fetchQuery(files));
+
+  keepOnly(client, { tenant: "t", workspace: "w" });
   await ended;
   assert.equal(requests[0].signal.aborted, true);
   finish(["too late"]);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(client.getQueryData(left), undefined);
-  assert.equal(client.getQueryData(files.queryKey), undefined);
-  assert.deepEqual(client.getQueryData(kept), ["mine"]);
+  for (const { queryKey } of [...drop, files])
+    assert.equal(client.getQueryData(queryKey), undefined, String(queryKey));
+  for (const { queryKey } of keep)
+    assert.deepEqual(
+      client.getQueryData(queryKey),
+      ["private"],
+      String(queryKey),
+    );
+  client.clear();
+});
+
+test("what a part of the screen still shows stays until it goes", () => {
+  const client = new QueryClient();
+  const usage = queries.usage("other");
+  client.setQueryData(usage.queryKey, ["shown"]);
+  const close = new QueryObserver(client, {
+    ...usage,
+    staleTime: Infinity,
+    refetchInterval: false,
+  }).subscribe(() => {});
+  const place = { tenant: "t", workspace: null };
+  keepOnly(client, place);
+  assert.deepEqual(client.getQueryData(usage.queryKey), ["shown"]);
+  close();
+  keepOnly(client, place);
+  assert.equal(client.getQueryData(usage.queryKey), undefined);
+  client.clear();
+});
+
+test("a change to the Registry is read again wherever it is used", async () => {
+  const client = new QueryClient();
+  const changed = [registry.agents("t"), queries.agents("w")];
+  const same = [
+    registry.agents("other"),
+    registry.models("t"),
+    queries.models("w"),
+    queries.tasks("w"),
+  ];
+  for (const { queryKey } of [...changed, ...same])
+    client.setQueryData(queryKey, []);
+  await refreshRegistry(client, "t", "agents");
+  const stale = ({ queryKey }) => client.getQueryState(queryKey).isInvalidated;
+  assert.deepEqual(changed.map(stale), [true, true]);
+  assert.deepEqual(same.map(stale), [false, false, false, false]);
   client.clear();
 });

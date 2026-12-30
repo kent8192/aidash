@@ -82,8 +82,8 @@
           "source": "server/src/worker/scratch.rs"
         },
         {
-          "name": "coordination::tests::workspace_versions_pin_skill_content_and_plan_models_stay_personal",
-          "source": "crates/aidash-application/src/coordination/tests.rs"
+          "name": "registry::tests::a_new_version_leaves_the_earlier_ones_as_they_were",
+          "source": "crates/aidash-application/src/registry/tests.rs"
         }
       ]
     },
@@ -225,8 +225,8 @@
       "description": "Skill discovery supplies bounded metadata; loading supplies the selected manifest and on-demand files. Loading instructions never executes bundled scripts.",
       "tests": [
         {
-          "name": "coordination::tests::workspace_versions_pin_skill_content_and_plan_models_stay_personal",
-          "source": "crates/aidash-application/src/coordination/tests.rs"
+          "name": "registry::tests::a_new_version_leaves_the_earlier_ones_as_they_were",
+          "source": "crates/aidash-application/src/registry/tests.rs"
         },
         {
           "name": "registry::tests::a_check_does_not_enable_the_package_and_only_one_data_writer_advances_a_version",
@@ -370,7 +370,7 @@
       "description": "A dedicated integration can perform an authorized authenticated fixture operation without returning its credential to the model, sandbox, output or journal.",
       "tests": [
         {
-          "name": "identity::tests::workspace_secrets_are_host_bound_write_only_and_purged_with_their_workspace",
+          "name": "identity::tests::tenant_secrets_are_host_bound_write_only_and_purged_with_their_tenant",
           "source": "server/src/identity/tests.rs"
         },
         {

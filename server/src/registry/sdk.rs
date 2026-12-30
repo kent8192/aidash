@@ -1,7 +1,7 @@
 //! Script API credentials identify one running command. The effect list comes
 //! from the pinned version in the database, never from a request or token.
 use super::*;
-use crate::models::{Duties, ScriptCalls, ScriptTools, Tasks, WorkspaceConnections};
+use crate::models::{Duties, ScriptCalls, Tasks, TenantConnections, TenantScriptTools};
 use aidash_runner_protocol::EgressCredential;
 use app::script_tools::ScriptCall;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -90,7 +90,7 @@ async fn live_command(
 	ws: WorkspaceId,
 	operation: Uuid,
 	now: DateTime<Utc>,
-) -> Result<(ScriptCalls, ScriptTools)> {
+) -> Result<(ScriptCalls, TenantScriptTools)> {
 	let row = ScriptCalls::objects()
 		.filter(ScriptCalls::field_workspace_id().eq(ws.get()))
 		.filter(ScriptCalls::field_id().eq(operation))
@@ -103,9 +103,9 @@ async fn live_command(
 				&& now < r.started_at + chrono::Duration::seconds(600)
 		})
 		.ok_or_else(denied)?;
-	let version = ScriptTools::objects()
-		.filter(ScriptTools::field_workspace_id().eq(ws.get()))
-		.filter(ScriptTools::field_id().eq(row.script_tool_id))
+	let version = TenantScriptTools::objects()
+		.filter(TenantScriptTools::field_tenant_id().eq(row.tenant_id))
+		.filter(TenantScriptTools::field_id().eq(row.script_tool_id))
 		.all_with_executor(tx)
 		.await?
 		.pop()
@@ -123,33 +123,53 @@ fn authority(row: &ScriptCalls, ws: WorkspaceId) -> Result<RunAuthority> {
 	Ok(run)
 }
 
+fn effects(tool: &TenantScriptTools) -> Result<Vec<String>> {
+	Ok(super::script_version(tool)?
+		.config
+		.declared_effects
+		.iter()
+		.map(ToString::to_string)
+		.collect())
+}
+
 /// Pin the account as well as the Connection name. A replacement with
 /// the same name must never inherit an already running command.
 pub(super) async fn connections(
 	tx: &mut Tx,
-	tool: &ScriptTools,
+	tool: &TenantScriptTools,
+	ws: WorkspaceId,
 	now: DateTime<Utc>,
 ) -> Result<BTreeSet<(Uuid, i64)>> {
-	let names = tool
-		.effects
+	let names = effects(tool)?
 		.iter()
 		.filter_map(|effect| effect.strip_prefix("external:").map(str::to_owned))
 		.collect::<Vec<_>>();
 	if names.is_empty() {
 		return Ok(BTreeSet::new());
 	}
-	Ok(WorkspaceConnections::objects()
-		.filter(WorkspaceConnections::field_workspace_id().eq(tool.workspace_id))
-		.filter(WorkspaceConnections::field_name().is_in(names))
-		.filter(WorkspaceConnections::field_revoked_at().is_null())
+	TenantConnections::objects()
+		.filter(TenantConnections::field_tenant_id().eq(tool.tenant_id))
+		.filter(TenantConnections::field_name().is_in(names))
+		.filter(TenantConnections::field_revoked_at().is_null())
 		.all_with_executor(tx)
 		.await?
 		.into_iter()
 		.filter(|row| {
 			row.state == "active" && row.access_expires_at.is_none_or(|expires| expires > now)
 		})
-		.map(|row| (row.id, row.revision))
-		.collect())
+		.filter_map(|row| {
+			let pin = (row.id, row.revision);
+			match crate::store::registry::connection(row) {
+				// A Connection serves only the Workspaces that an administrator chose.
+				Ok(connection) => connection
+					.scope
+					.workspace_scope
+					.permits(ws)
+					.then_some(Ok(pin)),
+				Err(error) => Some(Err(error)),
+			}
+		})
+		.collect()
 }
 
 /// Only a Script executing for a live Run has an Egress grant. The
@@ -172,14 +192,13 @@ pub(crate) async fn script_scope(
 		.ok_or(app::Error::Unauthorized)?;
 	let operation = verify(store, ws, &format!("script.v1.{payload}"))?;
 	store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+		.workspace_tx(outside, ws, async |tx| {
 			let now = crate::lock_workspace(tx, ws).await?;
 			let (row, tool) = live_command(tx, ws, operation, now).await?;
 			let auth = authority(&row, ws)?;
 			let pins: BTreeSet<(Uuid, i64)> =
 				serde_json::from_value(row.logs[0]["connections"].clone()).map_err(|_| denied())?;
-			let active = connections(tx, &tool, now).await?;
+			let active = connections(tx, &tool, ws, now).await?;
 			let allowed = pins
 				.intersection(&active)
 				.map(|(id, _)| id.to_string())
@@ -203,7 +222,7 @@ pub(super) async fn active(
 	now: DateTime<Utc>,
 ) -> Result<(IdentityId, Option<RunAuthority>, Uuid)> {
 	let (row, tool) = live_command(tx, ws, operation, now).await?;
-	if !tool.effects.iter().any(|e| e == effect) {
+	if !effects(&tool)?.iter().any(|e| e == effect) {
 		return Err(denied());
 	}
 	let (person, auth) = match (row.caller_identity_id, row.run_id, row.duty_id) {
@@ -252,8 +271,7 @@ pub(crate) async fn sdk_identity(
 	let operation = verify(store, ws, credential)?;
 	let effect = effect(method, tail)?;
 	store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+		.workspace_tx(outside, ws, async |tx| {
 			let now = crate::lock_workspace(tx, ws).await?;
 			active(tx, ws, operation, effect, now).await
 		})

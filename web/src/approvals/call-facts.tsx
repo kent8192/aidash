@@ -1,53 +1,22 @@
-import { useQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
-import { queries } from "../api/queries";
 import type { Approval, OperationReceipt } from "../api/types";
 import { Facts, RowList, type Fact } from "../components/patterns";
-import { formatDateTime, shortId } from "../format";
+import { formatDateTime } from "../format";
 import { usePeople } from "../people";
+import { RunName } from "../tasks/run-name";
 import { useCopy, useI18n } from "../ui";
-import { useWorkspace } from "../workspaces/context";
 import { approvalWords } from "./copy";
 
 /** Everything that identifies the call, except its arguments. */
 export function CallFacts({ approval }: { approval: Approval }) {
   const words = useCopy(approvalWords);
   const { locale } = useI18n();
-  const { workspace } = useWorkspace();
-  const task = useQuery(queries.tasks(workspace.id)).data?.find(
-    (entry) => entry.id === approval.task_id,
-  );
   const { call } = approval;
   const facts: Fact[] = [
-    [words.connection, approval.connection_name],
-    [words.destination, call.destination, true],
     [words.operationName, call.operation, true],
     [words.target, call.target, true],
-    [words.digest, call.arguments_sha256, true],
-    [
-      words.task,
-      <Link
-        key="task"
-        to="/w/$ws/tasks/$task"
-        params={{ ws: workspace.id, task: approval.task_id }}
-        className="text-brand underline underline-offset-2"
-      >
-        {task?.title ?? shortId(approval.task_id)}
-      </Link>,
-    ],
-    [
-      words.run,
-      <Link
-        key="run"
-        to="/w/$ws/tasks/$task"
-        params={{ ws: workspace.id, task: approval.task_id }}
-        search={{ view: "runs" }}
-        className="underline underline-offset-2"
-      >
-        {shortId(approval.run_id)}
-      </Link>,
-      true,
-    ],
+    [words.destination, call.destination, true],
+    [words.connection, approval.connection_name],
+    [words.run, <RunName key="run" id={approval.run_id} />],
     [words.asked, formatDateTime(approval.created_at, locale), true],
   ];
   if (approval.kind === "operation" && approval.dispatched_at)

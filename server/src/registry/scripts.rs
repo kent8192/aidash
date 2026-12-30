@@ -2,12 +2,9 @@
 //! transaction; only the first Worker starts the command. A replacement polls
 //! that operation and never gets permission for a new one.
 use super::*;
-use crate::models::{Duties, ScriptCalls, ScriptTools};
+use crate::models::{Duties, ScriptCalls, TenantScriptTools};
 use aidash_domain::{
-	digest::raw_hex_sha256,
-	registry::bindings::QualifiedRef,
-	tool::script::{ScriptDependency, ScriptToolConfig},
-	workspace::Access,
+	digest::raw_hex_sha256, registry::bindings::QualifiedRef, tool::script::ScriptToolConfig,
 };
 use app::script_tools::{
 	self, ScriptAdmission, ScriptArtifact, ScriptCall, ScriptCaller, ScriptOutcome, ScriptPackages,
@@ -22,60 +19,78 @@ use std::num::NonZeroU32;
 
 const CALL_SECONDS: NonZeroU32 = NonZeroU32::new(600).unwrap();
 
-/// A dependency's bytes and hash belong to the immutable version. Never
-/// consult a package registry during an invocation or on recovery.
+/// Everything of a version but its source, which has a column of its own. A dependency's bytes and
+/// hash belong to the immutable version. Never consult a package registry during an invocation or
+/// on recovery.
 #[derive(Serialize, Deserialize)]
-struct Pins {
-	dependencies: Vec<ScriptDependency>,
+struct Definition {
+	config: Value,
 	artifacts: Vec<ScriptArtifact>,
-	image: Option<String>,
-	description: String,
 }
 
-pub(super) fn unpack(row: &ScriptTools) -> Result<(ScriptVersion, String)> {
-	let [pins]: [Pins; 1] = serde_json::from_value(row.dependencies.clone())?;
-	let config = ScriptToolConfig {
-		language: row.language.parse()?,
-		source: row.source.clone(),
-		dependencies: pins.dependencies,
-		declared_effects: row
-			.effects
-			.iter()
-			.map(|e| e.parse())
-			.collect::<aidash_domain::Result<_>>()?,
-		replay: row.replay.parse()?,
-		input_schema: row.input_schema.clone(),
-		output_schema: row.output_schema.clone(),
-		examples: serde_json::from_value(row.tests.clone())?,
-		image: pins.image,
-	};
+pub(crate) fn script_version(row: &TenantScriptTools) -> Result<ScriptVersion> {
+	let Definition {
+		mut config,
+		artifacts,
+	} = serde_json::from_value(row.definition.clone())?;
+	config["source"] = json!(row.source_code);
+	let config: ScriptToolConfig = serde_json::from_value(config)?;
 	if row.sha256 != raw_hex_sha256(config.source.as_bytes()) {
 		return Err(Error::Conflict("Script integrity check failed".into()));
 	}
-	Ok((
-		ScriptVersion {
-			id: row.id,
-			workspace_id: row.workspace_id.into(),
-			reference: QualifiedRef {
-				id: row.name.clone(),
-				version: row.version.clone(),
-			},
-			config,
-			artifacts: pins.artifacts,
+	Ok(ScriptVersion {
+		tenant_id: row.tenant_id.into(),
+		id: row.id,
+		reference: QualifiedRef {
+			id: row.name.clone(),
+			version: row.version.clone(),
 		},
-		pins.description,
-	))
+		description: row.description.clone(),
+		config,
+		artifacts,
+	})
 }
 
-fn view(row: &ScriptTools) -> Result<Value> {
-	let (version, description) = unpack(row)?;
-	let mut body = serde_json::to_value(&version.config)?;
+fn pack(
+	by: TenantAccess,
+	version: &ScriptVersion,
+	now: DateTime<Utc>,
+) -> Result<TenantScriptTools> {
+	let mut config = serde_json::to_value(&version.config)?;
+	if let Some(fields) = config.as_object_mut() {
+		fields.remove("source");
+	}
+	Ok(TenantScriptTools {
+		id: version.id,
+		tenant_id: version.tenant_id.get(),
+		name: version.reference.id.clone(),
+		version: version.reference.version.clone(),
+		description: version.description.clone(),
+		definition: serde_json::to_value(Definition {
+			config,
+			artifacts: version.artifacts.clone(),
+		})?,
+		source_code: version.config.source.clone(),
+		sha256: raw_hex_sha256(version.config.source.as_bytes()),
+		enabled: true,
+		created_by: by.identity_id().get(),
+		created_at: now,
+	})
+}
+
+fn view(row: &TenantScriptTools) -> Result<Value> {
+	let mut body = serde_json::to_value(&script_version(row)?.config)?;
 	body["id"] = json!(row.id);
 	body["version"] = json!(row.version);
 	body["name"] = json!(row.name);
-	body["description"] = json!(description);
+	body["description"] = json!(row.description);
 	body["created_at"] = json!(row.created_at);
 	Ok(body)
+}
+
+fn views(mut rows: Vec<TenantScriptTools>) -> Result<Value> {
+	rows.sort_by_key(|row| (row.created_at, row.id));
+	Ok(Value::Array(rows.iter().map(view).collect::<Result<_>>()?))
 }
 
 pub(super) async fn check_caller(tx: &mut Tx, call: &ScriptCall, now: DateTime<Utc>) -> Result<()> {
@@ -105,11 +120,12 @@ pub(super) async fn enabled(
 	tx: &mut Tx,
 	call: &ScriptCall,
 	now: DateTime<Utc>,
-) -> Result<ScriptTools> {
+) -> Result<TenantScriptTools> {
 	check_caller(tx, call, now).await?;
-	ScriptTools::objects()
-		.filter(ScriptTools::field_workspace_id().eq(call.workspace_id.get()))
-		.filter(ScriptTools::field_id().eq(call.script_tool_id))
+	let tenant = tenants::workspace_tenant(tx, call.workspace_id).await?;
+	TenantScriptTools::objects()
+		.filter(TenantScriptTools::field_tenant_id().eq(tenant.get()))
+		.filter(TenantScriptTools::field_id().eq(call.script_tool_id))
 		.all_with_executor(tx)
 		.await?
 		.into_iter()
@@ -202,7 +218,7 @@ async fn admit(
 	};
 	let logs = match call.caller {
 		ScriptCaller::Run(authority) => {
-			let connections = sdk::connections(tx, &tool, now).await?;
+			let connections = sdk::connections(tx, &tool, call.workspace_id, now).await?;
 			json!([{"authority":authority,"connections":connections}])
 		}
 		ScriptCaller::Duty(id) => {
@@ -220,6 +236,7 @@ async fn admit(
 	ScriptCalls {
 		id: operation_id,
 		workspace_id: call.workspace_id.get(),
+		tenant_id: tool.tenant_id,
 		script_tool_id: call.script_tool_id,
 		caller_identity_id,
 		run_id,
@@ -244,96 +261,66 @@ async fn admit(
 	}))
 }
 
-async fn save_version(
-	store: &Store,
-	by: Access,
-	version: &ScriptVersion,
-	description: &str,
-) -> app::Result<()> {
-	let ws = version.workspace_id;
-	by.within(ws)?;
-	version.reference.validate()?;
-	let config = &version.config;
-	config.validate()?;
-	let pins = Pins {
-		dependencies: config.dependencies.clone(),
-		artifacts: version.artifacts.clone(),
-		image: config.image.clone(),
-		description: description.into(),
-	};
-	let mut row = ScriptTools {
-		id: version.id,
-		workspace_id: ws.get(),
-		name: version.reference.id.clone(),
-		version: version.reference.version.clone(),
-		language: config.language.to_string(),
-		source: config.source.clone(),
-		sha256: raw_hex_sha256(config.source.as_bytes()),
-		input_schema: config.input_schema.clone(),
-		output_schema: config.output_schema.clone(),
-		effects: config
-			.declared_effects
-			.iter()
-			.map(ToString::to_string)
-			.collect(),
-		replay: config.replay.to_string(),
-		dependencies: json!([pins]),
-		tests: json!(config.examples),
-		enabled: true,
-		saved_by: Some(by.identity_id().get()),
-		created_at: Utc::now(),
-		updated_at: Utc::now(),
-	};
-	independent(store, ws, move |tx, now| {
-		Box::pin(async move {
-			Principal::Person(by.identity_id())
-				.check(tx, ws, now)
-				.await?;
-			if ScriptTools::rows(tx, ws.get())
-				.await?
-				.iter()
-				.any(|r| r.name == row.name && r.version == row.version)
-			{
-				return Err(Error::Conflict("Script version already exists".into()));
-			}
-			row.created_at = now;
-			row.updated_at = now;
-			row.add(tx).await?;
-			Ok(())
-		})
-	})
-	.await
-}
-
 #[async_trait]
 impl ScriptRepository for Store {
-	async fn save(&self, by: Access, version: &ScriptVersion) -> app::Result<()> {
-		save_version(self, by, version, "").await
-	}
-	async fn list(&self, by: Access) -> app::Result<Vec<QualifiedRef>> {
-		let ws = by.workspace_id();
-		independent(self, ws, move |tx, now| {
+	async fn save(&self, by: TenantAccess, version: &ScriptVersion) -> app::Result<()> {
+		by.require_administrator(version.tenant_id)?;
+		let row = pack(by, version, Utc::now())?;
+		let store = self.clone();
+		try_isolated_root(move |outside| {
 			Box::pin(async move {
-				Principal::Person(by.identity_id())
-					.check(tx, ws, now)
-					.await?;
-				Ok(ScriptTools::rows(tx, ws.get())
-					.await?
-					.into_iter()
-					.filter(|r| r.enabled)
-					.map(|r| QualifiedRef {
-						id: r.name,
-						version: r.version,
-					})
-					.collect())
+				administrate(&store, outside, by, async move |tx, now| {
+					if TenantScriptTools::rows(tx, row.tenant_id)
+						.await?
+						.iter()
+						.any(|r| r.name == row.name && r.version == row.version)
+					{
+						return Err(Error::Conflict("Script version already exists".into()));
+					}
+					TenantScriptTools {
+						created_at: now,
+						..row
+					}
+					.add(tx)
+					.await
+				})
+				.await
 			})
 		})
 		.await
+		.map_err(|_| app::Error::Unavailable("Worker draining".into()))?
 	}
-	async fn version(&self, call: &ScriptCall) -> app::Result<ScriptVersion> {
+	async fn list(&self, by: TenantAccess) -> app::Result<Vec<ScriptVersion>> {
+		let store = self.clone();
+		try_isolated_root(move |outside| {
+			Box::pin(async move {
+				Reader::Tenant(by)
+					.read(&store, outside, async |tx, tenant| {
+						TenantScriptTools::rows(tx, tenant.get())
+							.await?
+							.iter()
+							.filter(|row| row.enabled)
+							.map(|row| {
+								let mut version = script_version(row)?;
+								version.artifacts.clear();
+								Ok(version)
+							})
+							.collect()
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| app::Error::Unavailable("Worker draining".into()))?
+	}
+	async fn version(&self, call: &ScriptCall) -> app::Result<(TenantId, ScriptVersion)> {
 		let call = call.clone();
 		independent(self, call.workspace_id, move |tx, now| {
-			Box::pin(async move { Ok(unpack(&enabled(tx, &call, now).await?)?.0) })
+			Box::pin(async move {
+				let version = script_version(&enabled(tx, &call, now).await?)?;
+				let tenant = tenants::workspace_tenant(tx, call.workspace_id).await?;
+				Ok((tenant, version))
+			})
 		})
 		.await
 	}
@@ -413,37 +400,6 @@ impl ScriptRepository for Store {
 	}
 }
 
-/// Bind the HTTP description to this registration without changing the
-/// execution contract or injecting it into the Script's source.
-struct Registration<'a> {
-	store: &'a Store,
-	description: String,
-}
-
-#[async_trait]
-impl ScriptRepository for Registration<'_> {
-	async fn save(&self, by: Access, version: &ScriptVersion) -> app::Result<()> {
-		save_version(self.store, by, version, &self.description).await
-	}
-	async fn list(&self, by: Access) -> app::Result<Vec<QualifiedRef>> {
-		ScriptRepository::list(self.store, by).await
-	}
-	async fn version(&self, call: &ScriptCall) -> app::Result<ScriptVersion> {
-		self.store.version(call).await
-	}
-	async fn reserve(&self, call: &ScriptCall, digest: &str) -> app::Result<ScriptAdmission> {
-		self.store.reserve(call, digest).await
-	}
-	async fn settle(
-		&self,
-		call: &ScriptCall,
-		operation: Uuid,
-		result: ScriptOutcome,
-	) -> app::Result<ScriptOutcome> {
-		self.store.settle(call, operation, result).await
-	}
-}
-
 async fn dependencies(
 	outside: &mut OutsideTx,
 	config: &ScriptToolConfig,
@@ -482,6 +438,160 @@ async fn dependencies(
 	Ok(artifacts)
 }
 
+/// The next whole version of `name`, which nobody has used yet.
+fn next_version(rows: &[TenantScriptTools], name: &str) -> Result<String> {
+	let major = rows
+		.iter()
+		.filter(|row| row.name == name)
+		.filter_map(|row| semver::Version::parse(&row.version).ok())
+		.map(|version| version.major)
+		.max()
+		.unwrap_or_default()
+		.checked_add(1)
+		.ok_or_else(|| invalid("Script versions exhausted"))?;
+	Ok(format!("{major}.0.0"))
+}
+
+/// Test and pin a version. `body` holds the whole configuration beside `name` and `description`.
+async fn register(
+	store: &Store,
+	outside: &mut OutsideTx,
+	by: TenantAccess,
+	mut body: Value,
+) -> Result<Value> {
+	let tenant = by.tenant_id();
+	let object = body
+		.as_object_mut()
+		.ok_or_else(|| invalid("expected a Script"))?;
+	let name: String = serde_json::from_value(
+		object
+			.remove("name")
+			.ok_or_else(|| invalid("missing Script name"))?,
+	)?;
+	let description: String =
+		serde_json::from_value(object.remove("description").unwrap_or(json!("")))?;
+	let version = match object.remove("version") {
+		Some(version) => serde_json::from_value(version)?,
+		None => next_version(&all(store, outside, by).await?, &name)?,
+	};
+	let reference = QualifiedRef { id: name, version };
+	reference.validate()?;
+	let config: ScriptToolConfig = serde_json::from_value(body)?;
+	config.validate()?;
+	let version = ScriptVersion {
+		tenant_id: tenant,
+		id: Uuid::now_v7(),
+		reference,
+		description,
+		artifacts: dependencies(outside, &config).await?,
+		config,
+	};
+	script_tools::register(outside, store, store, by, &version).await?;
+	view(&find(store, outside, by, version.id).await?)
+}
+
+async fn all(
+	store: &Store,
+	outside: &mut OutsideTx,
+	by: TenantAccess,
+) -> Result<Vec<TenantScriptTools>> {
+	Ok(Reader::Tenant(by)
+		.read(store, outside, async |tx, tenant| {
+			TenantScriptTools::rows(tx, tenant.get()).await
+		})
+		.await?)
+}
+
+async fn find(
+	store: &Store,
+	outside: &mut OutsideTx,
+	by: TenantAccess,
+	id: Uuid,
+) -> Result<TenantScriptTools> {
+	all(store, outside, by)
+		.await?
+		.into_iter()
+		.find(|row| row.id == id && row.enabled)
+		.ok_or_else(|| absent("Script"))
+}
+
+/// No new call can start any version of this name. The rows stay for the calls that name them.
+async fn retire(
+	store: &Store,
+	outside: &mut OutsideTx,
+	by: TenantAccess,
+	name: &str,
+) -> Result<()> {
+	Ok(administrate(store, outside, by, async |tx, _| {
+		for mut row in TenantScriptTools::rows(tx, by.tenant_id().get()).await? {
+			if row.name == name && row.enabled {
+				row.enabled = false;
+				row.put(tx).await?;
+			}
+		}
+		Ok(())
+	})
+	.await?)
+}
+
+/// What the Registry offers under each name: its latest version. A Duty keeps the one it names.
+fn latest(rows: &[TenantScriptTools]) -> std::collections::BTreeSet<Uuid> {
+	let mut names = std::collections::BTreeMap::new();
+	for row in rows.iter().filter(|row| row.enabled) {
+		let newest = names.entry(row.name.as_str()).or_insert(row);
+		if (newest.created_at, newest.id) < (row.created_at, row.id) {
+			*newest = row;
+		}
+	}
+	names.into_values().map(|row| row.id).collect()
+}
+
+pub(super) async fn registry(
+	store: &Store,
+	outside: &mut OutsideTx,
+	by: TenantAccess,
+	path: &[&str],
+	req: &Request,
+) -> Result<Reply> {
+	match (req.method.as_str(), path) {
+		("GET", ["scripts"]) => {
+			let mut rows = all(store, outside, by).await?;
+			let offered = latest(&rows);
+			rows.retain(|row| offered.contains(&row.id));
+			Reply::json(views(rows)?)
+		}
+		("POST", ["scripts"]) => Reply::json(register(store, outside, by, req.json()?).await?),
+		("PATCH", ["scripts", script]) => {
+			let old = find(store, outside, by, id(script)?).await?;
+			let mut body = view(&old)?;
+			let patch: serde_json::Map<String, Value> = serde_json::from_value(req.json()?)?;
+			let fields = body
+				.as_object_mut()
+				.ok_or_else(|| Error::Internal("Expected a Script".into()))?;
+			for name in ["id", "version", "created_at"] {
+				fields.remove(name);
+				if patch.contains_key(name) {
+					return Err(invalid("The version of a Script is assigned"));
+				}
+			}
+			fields.extend(patch);
+			// A pinned version never changes, so the edit is the next one and takes its place in the
+			// list. Whatever names the old version goes on with it, unless the name went away.
+			let new = register(store, outside, by, body).await?;
+			if new["name"] != old.name {
+				retire(store, outside, by, &old.name).await?;
+			}
+			Reply::json(new)
+		}
+		("DELETE", ["scripts", script]) => {
+			let row = find(store, outside, by, id(script)?).await?;
+			retire(store, outside, by, &row.name).await?;
+			Ok(Reply::empty(http::StatusCode::NO_CONTENT))
+		}
+		_ => Err(absent("route")),
+	}
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invocation {
@@ -500,88 +610,30 @@ pub(super) async fn route(
 	req: &Request,
 ) -> Result<Value> {
 	let actor = Principal::of(by, ws)?;
-	let mut rows = store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+	let (rows, pinned) = store
+		.workspace_tx(outside, ws, async |tx| {
 			let now = crate::lock_workspace(tx, ws).await?;
 			actor.check(tx, ws, now).await?;
 			if let Some(parent) = parent {
 				super::sdk::active(tx, ws, parent, "scripts:invoke", now).await?;
 			}
-			let mut versions = ScriptTools::rows(tx, ws.get()).await?;
-			if req.method == "GET" && path == ["scripts"] {
-				let pinned = Duties::rows(tx, ws.get())
-					.await?
-					.into_iter()
-					.flat_map(|d| [d.filter_script_tool_id, d.poll_script_tool_id])
-					.flatten()
-					.collect::<std::collections::BTreeSet<_>>();
-				versions.retain(|r| r.enabled || pinned.contains(&r.id));
-			}
-			Ok(versions)
+			let tenant = tenants::workspace_tenant(tx, ws).await?;
+			let pinned = Duties::rows(tx, ws.get())
+				.await?
+				.into_iter()
+				.flat_map(|duty| [duty.filter_script_tool_id, duty.poll_script_tool_id])
+				.flatten()
+				.collect::<std::collections::BTreeSet<_>>();
+			Ok((TenantScriptTools::rows(tx, tenant.get()).await?, pinned))
 		})
 		.await?;
 	match (req.method.as_str(), path) {
 		("GET", ["scripts"]) => {
-			rows.sort_by_key(|r| (r.created_at, r.id));
-			Ok(Value::Array(rows.iter().map(view).collect::<Result<_>>()?))
-		}
-		("POST", ["scripts"]) if parent.is_none() => {
-			let Actor::Person(person) = by else {
-				return Err(denied());
-			};
-			let mut body = req.json()?;
-			let object = body
-				.as_object_mut()
-				.ok_or_else(|| invalid("expected a Script"))?;
-			let name: String = serde_json::from_value(
-				object
-					.remove("name")
-					.ok_or_else(|| invalid("missing Script name"))?,
-			)?;
-			let description: String =
-				serde_json::from_value(object.remove("description").unwrap_or(json!("")))?;
-			let version = match object.remove("version") {
-				Some(version) => serde_json::from_value(version)?,
-				None => {
-					let major = rows
-						.iter()
-						.filter(|r| r.name == name)
-						.filter_map(|r| semver::Version::parse(&r.version).ok())
-						.map(|v| v.major)
-						.max()
-						.unwrap_or_default()
-						.checked_add(1)
-						.ok_or_else(|| invalid("Script versions exhausted"))?;
-					format!("{major}.0.0")
-				}
-			};
-			let reference = QualifiedRef { id: name, version };
-			reference.validate()?;
-			let config: ScriptToolConfig = serde_json::from_value(body)?;
-			config.validate()?;
-			let version = ScriptVersion {
-				workspace_id: ws,
-				id: Uuid::now_v7(),
-				reference,
-				artifacts: dependencies(outside, &config).await?,
-				config,
-			};
-			let registration = Registration { store, description };
-			script_tools::register(outside, &registration, store, person, &version).await?;
-			store
-				.pool
-				.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-					let now = crate::lock_workspace(tx, ws).await?;
-					actor.check(tx, ws, now).await?;
-					let row = ScriptTools::rows(tx, ws.get())
-						.await?
-						.into_iter()
-						.find(|row| row.id == version.id)
-						.ok_or_else(|| absent("Script"))?;
-					view(&row)
-				})
-				.await
+			// A Duty here may still name a version that the Registry no longer offers.
+			let offered = latest(&rows);
+			let mut rows = rows;
+			rows.retain(|row| offered.contains(&row.id) || pinned.contains(&row.id));
+			views(rows)
 		}
 		("POST", ["scripts", script, "invoke"]) => {
 			let id = id(script)?;

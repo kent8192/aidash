@@ -299,14 +299,16 @@ pub(super) async fn management(
 	run: RunId,
 	stop: bool,
 ) -> Result<Reply> {
-	for (ws, _) in store.identity_workspaces(outside, person).await? {
+	for ws in store.open_workspaces(outside, person).await? {
 		let result = store
-			.transact(outside, ws.id, |state, now| {
+			.transact(outside, ws, |state, now| {
 				let access = state.access(person)?;
 				let Some(task) = state.tasks.values().find(|t| t.runs.contains_key(&run)) else {
 					return Ok(None);
 				};
-				let may_stop = access.is_owner() || task.task.requester_identity_id == person;
+				let may_stop = access
+					.require_requester_or_administrator(task.task.requester_identity_id)
+					.is_ok();
 				if stop && !may_stop {
 					return Err(denied().into());
 				}

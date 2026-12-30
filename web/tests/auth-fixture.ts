@@ -5,9 +5,7 @@ export async function selectDashboardLanguage(
   page: Page,
   locale: "ja-JP" | "en-US",
 ) {
-  await page
-    .getByRole("button", { name: /^(Account settings|アカウント設定)$/ })
-    .click();
+  await page.getByRole("button", { name: /^(Account|アカウント)$/ }).click();
   await page.getByTestId("language-selector").selectOption(locale);
   await page.keyboard.press("Escape");
 }

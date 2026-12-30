@@ -11,11 +11,14 @@ import {
 } from "./gcip-sdk";
 import { clearEnrollIntent, hasEnrollIntent } from "./gcip-intent";
 import {
+  EMAIL_UNVERIFIED,
   ENROLLMENT_REQUIRED,
   SECOND_FACTOR_REQUIRED,
   SECOND_FACTOR_UNSUPPORTED,
-} from "./gcip-second-factor";
+} from "./gcip-errors";
+import { federatedWays } from "./gcip-providers";
 import { clearGcipStorage } from "./gcip-storage";
+import { QrCode } from "./qr-code";
 import type { Locale } from "@/ui";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,100 +30,118 @@ const copy = {
   "en-US": {
     title: "Sign in to Aidash",
     next: "Continue",
-    email: "Email",
+    email: "Email address",
     password: "Password",
     signIn: "Sign in",
     register: "Create account",
-    verification: "Check your email to verify your account, then sign in.",
+    verification: "Verify your email using the link we sent, then sign in.",
     verificationFailed:
-      "Your account was created, but we couldn't send the verification email. Enter your password and resend it.",
+      "Account created, but the verification email couldn't be delivered. Enter your password to resend it.",
     resend: "Resend verification email",
     resendError:
-      "Unable to send the verification email. Enter your password and try again.",
-    verified: "Your email is already verified. Sign in to continue.",
-    provider: "Continue with",
-    error: "Sign-in failed. Please try again.",
-    loading: "Loading sign-in…",
+      "Couldn't deliver the verification email. Enter your password and try again.",
+    verified: "Email already verified. Sign in to continue.",
+    unverified:
+      "Your email address isn't verified yet. Open the link in your inbox, or enter your password to request a new one.",
+    provider: (name: string) => `Continue with ${name}`,
+    opening: (name: string) => `Connecting to ${name}…`,
+    error: "Couldn't sign you in. Please try again.",
+    loading: "Preparing sign-in…",
     notFound:
-      "We couldn't find a sign-in for that entry. Check it, or contact your administrator.",
-    challengeTitle: "Two-step verification",
+      "No sign-in method matched that address. Double-check your input or contact your administrator.",
+    challengeTitle: "2-step verification",
     challengeHint:
-      "Enter the 6-digit code from your authenticator app to finish signing in.",
-    enrollTitle: "Set up two-step verification",
+      "Enter the 6-digit code from your authenticator app to complete sign-in.",
+    enrollTitle: "Configure 2-step verification",
     enrollHint:
-      "This sign-in requires a second step. Add this key to an authenticator app, then enter the 6-digit code it shows.",
+      "2-step verification is required for this account. Scan the QR code with an authenticator app and enter the 6-digit code.",
     enrollOptional:
-      "Add this key to an authenticator app, then enter the 6-digit code it shows.",
-    secret: "Setup key",
-    openApp: "Open in authenticator app",
-    preparing: "Preparing two-step verification…",
-    code: "Verification code",
+      "Scan the QR code with an authenticator app and enter the 6-digit code below.",
+    qr: "Authenticator setup QR code",
+    secret: "Manual setup key",
+    openApp: "Open authenticator app",
+    preparing: "Setting up 2-step verification…",
+    code: "6-digit code",
     verify: "Verify",
     cancel: "Cancel",
     startOver: "Start over",
-    wrongCode: "That code is not correct. Check the app and try again.",
-    expired: "This verification expired. Start over to sign in again.",
+    wrongCode:
+      "Invalid verification code. Check your authenticator app and try again.",
+    expired: "Verification session expired. Start over to sign in again.",
     tooManyAttempts:
-      "Too many attempts. Wait a few minutes, then enter a new code.",
+      "Too many failed attempts. Wait a few minutes before entering a new code.",
     unsupportedFactor:
-      "Your account has a second step this page can't complete. Contact your administrator.",
+      "Your account uses a second factor not supported on this page. Contact your administrator.",
     notEnabled:
-      "Two-step verification isn't enabled for this sign-in. Contact your administrator.",
-    codeFailed: "Verification failed. Please try again.",
+      "2-step verification isn't enabled for this sign-in provider. Contact your administrator.",
+    codeFailed: "Verification couldn't be completed. Please try again.",
   },
   "ja-JP": {
     title: "Aidash にサインイン",
-    next: "続ける",
+    next: "次へ",
     email: "メールアドレス",
     password: "パスワード",
     signIn: "サインイン",
-    register: "アカウントを作成",
+    register: "アカウント作成",
     verification:
-      "確認メールからアカウントを確認してから、サインインしてください。",
+      "送信した確認メール内のリンクから認証を完了し、再度サインインしてください。",
     verificationFailed:
-      "アカウントは作成されましたが、確認メールを送信できませんでした。パスワードを入力して再送してください。",
-    resend: "確認メールを再送",
+      "アカウントは作成されましたが、確認メールの送信に失敗しました。パスワードを入力して再送信してください。",
+    resend: "確認メールを再送信",
     resendError:
-      "確認メールを送信できませんでした。パスワードを入力して、もう一度お試しください。",
-    verified: "メールアドレスは確認済みです。サインインしてください。",
-    provider: "続ける",
-    error: "サインインできませんでした。もう一度お試しください。",
-    loading: "サインインを準備中…",
+      "確認メールを送信できませんでした。パスワードを入力して再試行してください。",
+    verified: "メールアドレスは認証済みです。そのままサインインしてください。",
+    unverified:
+      "メールアドレスの認証が未完了です。受信したメールのリンクを開くか、パスワードを入力して確認メールを再送信してください。",
+    provider: (name: string) => `${name} で続行`,
+    opening: (name: string) => `${name} へ接続中…`,
+    error: "サインインに失敗しました。もう一度お試しください。",
+    loading: "サインイン画面を読み込み中…",
     notFound:
-      "サインイン先が見つかりません。入力内容を確認するか、管理者に連絡してください。",
+      "該当するサインイン方法が見つかりません。入力内容を確認するか、管理者へお問い合わせください。",
     challengeTitle: "2 段階認証",
     challengeHint:
-      "認証アプリに表示される 6 桁のコードを入力して、サインインを完了してください。",
+      "認証アプリに表示された 6 桁のコードを入力してサインインを完了してください。",
     enrollTitle: "2 段階認証を設定",
     enrollHint:
-      "このサインインには 2 段階認証が必要です。このキーを認証アプリに追加し、表示される 6 桁のコードを入力してください。",
+      "このアカウントでは 2 段階認証が必須です。認証アプリで QR コードを読み取り、6 桁のコードを入力してください。",
     enrollOptional:
-      "このキーを認証アプリに追加し、表示される 6 桁のコードを入力してください。",
-    secret: "設定キー",
+      "認証アプリで QR コードを読み取り、表示された 6 桁のコードを入力してください。",
+    qr: "認証アプリ登録用 QR コード",
+    secret: "手動入力用セットアップキー",
     openApp: "認証アプリで開く",
     preparing: "2 段階認証を準備中…",
-    code: "確認コード",
-    verify: "確認",
+    code: "6 桁の確認コード",
+    verify: "認証する",
     cancel: "キャンセル",
     startOver: "最初からやり直す",
     wrongCode:
-      "コードが正しくありません。アプリを確認して、もう一度お試しください。",
-    expired: "確認の有効期限が切れました。最初からサインインし直してください。",
+      "確認コードが正しくありません。認証アプリの表示を確認して再入力してください。",
+    expired:
+      "認証セッションの有効期限が切れました。最初からサインインし直してください。",
     tooManyAttempts:
-      "試行回数が多すぎます。数分待ってから、新しいコードを入力してください。",
+      "試行回数が上限を超えました。数分待ってから新しいコードを入力してください。",
     unsupportedFactor:
-      "このアカウントには、このページで完了できない認証手段があります。管理者に連絡してください。",
+      "この画面では対応していない 2 段階認証方式が設定されています。管理者へお問い合わせください。",
     notEnabled:
-      "このサインインでは 2 段階認証が有効になっていません。管理者に連絡してください。",
-    codeFailed: "確認できませんでした。もう一度お試しください。",
+      "このサインイン方式では 2 段階認証が無効になっています。管理者へお問い合わせください。",
+    codeFailed: "認証処理に失敗しました。もう一度お試しください。",
   },
 } as const;
 type Message =
   | "verification"
+  | "unverified"
   | "verificationFailed"
   | "resendError"
   | "verified"
   | "error";
+/** Only these say that there is an address left to verify. */
+const awaitsVerification: Message[] = [
+  "verification",
+  "verificationFailed",
+  "unverified",
+  "resendError",
+];
 type CodeError =
   | "wrongCode"
   | "expired"
@@ -210,6 +231,21 @@ async function federated(
     return client.redirect(provider, loginHint);
   }
 }
+/** Marks a transaction whose only provider was opened without asking. */
+const OPENED_KEY = "aidash.gcip.opened";
+/**
+ * Whether to go straight to the only provider. It happens once for each
+ * transaction: someone who comes back without signing in gets the button.
+ */
+function mayOpenDirectly(state: string): boolean {
+  try {
+    if (sessionStorage.getItem(OPENED_KEY) === state) return false;
+    sessionStorage.setItem(OPENED_KEY, state);
+    return true;
+  } catch {
+    return false;
+  }
+}
 export default function GcipSignIn({
   locale,
   setLocale,
@@ -246,6 +282,8 @@ export default function GcipSignIn({
   const [email, setEmail] = useState(loginHint);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  /** The only provider, while the page goes there by itself. */
+  const [opening, setOpening] = useState<string>();
   // Store the copy key, not localized text, so the redirect recovery effect
   // never depends on the locale and a language switch re-renders the notice.
   const [message, setMessage] = useState<Message>();
@@ -302,9 +340,22 @@ export default function GcipSignIn({
       let failed = false;
       let held: unknown;
       const client = createClient(loaded, { enroll });
+      const [only, ...others] = federatedWays(loaded.providers);
+      const alone =
+        others.length === 0 && !loaded.providers.includes("password");
       try {
         const token = await client.redirectResult();
         if (token) destination = await exchange(state, token);
+        else if (
+          only &&
+          alone &&
+          !controller.signal.aborted &&
+          mayOpenDirectly(state)
+        ) {
+          setOpening(only.name);
+          // A popup would need a click first; this leaves the page.
+          await client.redirect(only.id, loginHint || undefined);
+        }
       } catch (error) {
         if (stepOf(error)) held = error;
         else failed = true;
@@ -318,6 +369,7 @@ export default function GcipSignIn({
         return;
       }
       if (controller.signal.aborted) return;
+      setOpening(undefined);
       setConfig(loaded);
       if (held) hold(client, held);
       else if (failed) setMessage("error");
@@ -332,7 +384,7 @@ export default function GcipSignIn({
     return () => controller.abort();
     // `hold` and `leave` only touch state and refs that outlive an effect run.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state, enroll]);
+  }, [state, enroll, loginHint]);
   const authenticate = async (
     provider?: string,
     action: "sign-in" | "register" | "resend" = "sign-in",
@@ -364,7 +416,14 @@ export default function GcipSignIn({
       window.location.assign(destination);
     } catch (error) {
       held = client !== undefined && hold(client, error);
-      if (!held) setMessage(action === "resend" ? "resendError" : "error");
+      if (!held)
+        setMessage(
+          codeOf(error) === EMAIL_UNVERIFIED
+            ? "unverified"
+            : action === "resend"
+              ? "resendError"
+              : "error",
+        );
     } finally {
       setPassword("");
       if (!held) await release(client).catch(() => {});
@@ -409,6 +468,7 @@ export default function GcipSignIn({
       setBusy(false);
     }
   };
+  const ways = federatedWays(config?.providers ?? []);
   const field = "grid gap-1.5 text-xs font-medium text-muted-foreground";
   return (
     <AuthCard
@@ -516,6 +576,7 @@ export default function GcipSignIn({
           {step === "enroll" &&
             (enrollment ? (
               <div className="grid gap-1.5 text-xs font-medium text-muted-foreground">
+                <QrCode value={enrollment.uri} label={text.qr} />
                 {text.secret}
                 <code
                   data-testid="totp-secret"
@@ -566,21 +627,19 @@ export default function GcipSignIn({
         </form>
       ) : config ? (
         <div className="grid gap-4">
-          {config.providers.some((id) => id !== "password") && (
+          {ways.length > 0 && (
             <div className="grid gap-1.5">
-              {config.providers
-                .filter((id) => id !== "password")
-                .map((id) => (
-                  <Button
-                    key={id}
-                    variant="outline"
-                    size="lg"
-                    disabled={busy}
-                    onClick={() => void authenticate(id)}
-                  >
-                    {text.provider} {id === "google.com" ? "Google" : id}
-                  </Button>
-                ))}
+              {ways.map(({ id, name }) => (
+                <Button
+                  key={id}
+                  variant="outline"
+                  size="lg"
+                  disabled={busy}
+                  onClick={() => void authenticate(id)}
+                >
+                  {text.provider(name)}
+                </Button>
+              ))}
             </div>
           )}
           {config.providers.includes("password") && (
@@ -626,21 +685,25 @@ export default function GcipSignIn({
                     {text.register}
                   </Button>
                 )}
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={busy || !email || !password}
-                  onClick={() => void authenticate(undefined, "resend")}
-                >
-                  {text.resend}
-                </Button>
+                {message && awaitsVerification.includes(message) && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={busy || !email || !password}
+                    onClick={() => void authenticate(undefined, "resend")}
+                  >
+                    {text.resend}
+                  </Button>
+                )}
               </div>
             </form>
           )}
         </div>
       ) : (
-        !message && <Loading>{text.loading}</Loading>
+        !message && (
+          <Loading>{opening ? text.opening(opening) : text.loading}</Loading>
+        )
       )}
       {codeError && (
         <Notice role="alert" id="totp-error">

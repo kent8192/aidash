@@ -1,12 +1,26 @@
 pub(super) mod mcp;
 use super::*;
-use crate::models::{
-	CredentialStoreResources as Resource, CredentialStoreVersions as Version,
-	WorkspaceConnections as Connection, WorkspaceMembers, Workspaces,
+use crate::{
+	models::{
+		CredentialStoreResources as Resource, CredentialStoreVersions as Version,
+		TenantConnections as Connection,
+	},
+	store::tenants,
 };
-use aidash_domain::{ConnectionScope, ForbiddenReason, Workspace, workspace_secrets as secrets};
+use aidash_domain::{
+	ConnectionScope, ConnectionWorkspaceScope, ForbiddenReason, Tenant, TenantAccess, TenantId,
+	workspace_secrets as secrets,
+};
 use aidash_integrations::oauth::McpOAuth;
-use app::{coordination::WorkspaceState, ports::WorkspaceRepository, workspace_secrets::Metadata};
+use app::{
+	registry::{ConnectionState, TenantConnection},
+	tenants::TenantState,
+	workspace_secrets::Metadata,
+};
+use std::collections::BTreeSet;
+
+/// The resources whose versions are in the database itself.
+pub(crate) const LOCAL_CREDENTIAL: &str = "aidash-store/";
 
 fn missing() -> Error {
 	Error::NotFound(secrets::UNAVAILABLE.into())
@@ -15,147 +29,48 @@ pub(super) fn denied() -> Error {
 	app::Error::ForbiddenBecause(ForbiddenReason::WrongScope).into()
 }
 
+/// The Tenant whose row this transaction has locked, if `person` is in it and, for a change, also
+/// administrates it.
 pub(super) async fn access(
 	tx: &mut AtomicTransaction,
-	ws: WorkspaceId,
+	id: TenantId,
 	person: IdentityId,
-	owner: bool,
-) -> Result<Workspace> {
-	crate::lock_workspace(tx, ws).await?;
-	let row = Workspaces::rows(tx, ws.get())
-		.await?
-		.pop()
-		.ok_or_else(denied)?;
-	let member = WorkspaceMembers::objects()
-		.filter(WorkspaceMembers::field_workspace_id().eq(ws.get()))
-		.filter(WorkspaceMembers::field_identity_id().eq(person.get()))
-		.all_with_executor(tx)
-		.await?
-		.pop()
-		.ok_or_else(denied)?;
-	if owner && (row.owner_identity_id != person.get() || member.role != "owner") {
-		return Err(denied());
+	administrates: bool,
+) -> Result<Tenant> {
+	let tenant = tenants::read_tenant(tx, id).await?;
+	let members = tenants::read_members(tx, id).await?;
+	let access = TenantAccess::read(&tenant, members.get(&person))?;
+	if administrates {
+		access.require_administrator(id)?;
 	}
-	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
+	Ok(tenant)
 }
 
-fn scope(row: &Connection) -> ConnectionScope {
-	ConnectionScope {
-		connection_id: row.id.into(),
-		workspace_id: row.workspace_id.into(),
-		destinations: row.allowed_destinations.iter().cloned().collect(),
-		operations: row.allowed_operations.iter().cloned().collect(),
-		revoked_at: row.revoked_at,
-	}
-}
-
-pub(crate) async fn load(tx: &mut AtomicTransaction, state: &mut WorkspaceState) -> Result<()> {
-	state.connections = Connection::rows(tx, state.workspace.id.get())
-		.await?
-		.iter()
-		.filter(|c| matches!(c.state.as_str(), "active" | "revoked"))
-		.map(scope)
-		.collect();
-	Ok(())
-}
-
-fn new_connection(scope: &ConnectionScope, owner: IdentityId, now: DateTime<Utc>) -> Connection {
-	let id = scope.connection_id.get();
-	Connection {
-		id,
-		workspace_id: scope.workspace_id.get(),
-		name: id.to_string(),
-		kind: "http".into(),
-		account: None,
-		allowed_destinations: scope.destinations.iter().cloned().collect(),
-		allowed_operations: scope.operations.iter().cloned().collect(),
-		secret_resource: None,
-		pinned_version: None,
-		settings: json!({}),
-		state: "active".into(),
-		revision: 1,
-		access_expires_at: None,
-		refresh_expires_at: None,
-		refresh_state: "idle".into(),
-		refresh_generation: 1,
-		refresh_owner: None,
-		refresh_lease_until: None,
-		refresh_base_revision: None,
-		refresh_intent_version: None,
-		created_by: owner.get(),
-		created_at: now,
-		updated_at: now,
-		revoked_at: None,
-	}
-}
-
-pub(crate) async fn save(
+pub(crate) async fn purge(
 	tx: &mut AtomicTransaction,
-	before: &WorkspaceState,
-	state: &WorkspaceState,
-) -> Result<()> {
-	if state.connections == before.connections {
-		return Ok(());
-	}
-	let ws = state.workspace.id;
-	let stored = Connection::rows(tx, ws.get()).await?;
-	for connection in &state.connections {
-		if connection.workspace_id != ws {
-			return Err(denied());
-		}
-		let Some(previous) = stored
-			.iter()
-			.find(|r| r.id == connection.connection_id.get())
-		else {
-			new_connection(connection, state.workspace.owner_identity_id, Utc::now())
-				.add(tx)
-				.await?;
-			continue;
-		};
-		if scope(previous) == *connection {
-			continue;
-		}
-		let mut row = previous.clone();
-		let revoked = connection.revoked_at.ok_or_else(denied)?;
-		row.revoked_at = Some(revoked);
-		row.updated_at = revoked;
-		row.state = "revoked".into();
-		row.revision += 1;
-		row.pinned_version = None;
-		let resource = row.secret_resource.take();
-		row.put(tx).await?;
-		if let Some(resource) = resource {
-			purge(tx, ws, &resource).await?;
-		}
-	}
-	Ok(())
-}
-
-pub(super) async fn purge(
-	tx: &mut AtomicTransaction,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	resource: &str,
 ) -> Result<()> {
 	Resource::objects()
-		.filter(Resource::field_workspace_id().eq(ws.get()))
+		.filter(Resource::field_tenant_id().eq(tenant.get()))
 		.filter(Resource::field_resource().eq(resource))
 		.delete_with_conn(tx)
 		.await?;
 	Ok(())
 }
 
-pub(crate) fn resource(ws: WorkspaceId, key: String) -> Resource {
+pub(crate) fn resource(tenant: TenantId, key: String) -> Resource {
 	let now = Utc::now();
 	Resource {
+		tenant_id: tenant.get(),
 		resource: key,
-		workspace_id: ws.get(),
-		next_version: 1,
+		current_version: None,
+		pinned_version: None,
 		secret_id: None,
 		name: None,
 		hosts: None,
 		fingerprint: None,
 		last4: None,
-		pinned_version: None,
 		revision: 1,
 		created_at: now,
 		updated_at: now,
@@ -163,50 +78,93 @@ pub(crate) fn resource(ws: WorkspaceId, key: String) -> Resource {
 	}
 }
 
+pub(crate) async fn find_resource(
+	tx: &mut AtomicTransaction,
+	tenant: TenantId,
+	key: &str,
+) -> Result<Option<Resource>> {
+	Ok(Resource::objects()
+		.filter(Resource::field_tenant_id().eq(tenant.get()))
+		.filter(Resource::field_resource().eq(key))
+		.all_with_executor(tx)
+		.await?
+		.pop())
+}
+
+/// Seal the next version of `row`, which is in the database already or is added here. The number
+/// belongs to what the seal authenticates, so none is used twice.
+pub(crate) async fn add_version(
+	store: &Store,
+	tx: &mut AtomicTransaction,
+	row: &mut Resource,
+	value: &SecretString,
+) -> Result<i64> {
+	let version = row
+		.current_version
+		.unwrap_or(0)
+		.checked_add(1)
+		.ok_or_else(|| Error::Conflict("Secret versions exhausted".into()))?;
+	let sealed = seal(store, row.tenant_id.into(), &row.resource, version, value)?;
+	row.current_version = Some(version);
+	row.updated_at = Utc::now();
+	if find_resource(tx, row.tenant_id.into(), &row.resource)
+		.await?
+		.is_some()
+	{
+		row.revision += 1;
+		row.put(tx).await?;
+	} else {
+		row.add(tx).await?;
+	}
+	sealed.add(tx).await?;
+	Ok(version)
+}
+
+/// Replace the value of `row` and pin the new one.
 pub(crate) async fn write(
 	store: &Store,
 	tx: &mut AtomicTransaction,
 	mut row: Resource,
 	value: &SecretString,
 ) -> Result<Resource> {
-	let version = row.next_version;
-	let ws = row.workspace_id.into();
-	let encrypted = seal(store, ws, &row.resource, version, value)?;
-	row.next_version = version
-		.checked_add(1)
-		.ok_or_else(|| Error::Conflict("Secret versions exhausted".into()))?;
-	row.pinned_version = Some(format!("{}/versions/{version}", row.resource));
-	if version == 1 {
-		row.add(tx).await?
-	} else {
-		row.revision += 1;
-		row.updated_at = Utc::now();
-		row.put(tx).await?;
-		Version::objects()
-			.filter(Version::field_workspace_id().eq(row.workspace_id))
-			.filter(Version::field_resource().eq(&row.resource))
-			.delete_with_conn(tx)
-			.await?;
-	}
-	encrypted.add(tx).await?;
+	let version = add_version(store, tx, &mut row, value).await?;
+	row.pinned_version = Some(version);
+	row.put(tx).await?;
+	Version::objects()
+		.filter(Version::field_tenant_id().eq(row.tenant_id))
+		.filter(Version::field_resource().eq(&row.resource))
+		.filter(Version::field_version().ne(version))
+		.delete_with_conn(tx)
+		.await?;
 	Ok(row)
 }
 
+/// The version of `key` that is pinned, which no other version replaces.
 pub(crate) async fn read(
 	store: &Store,
 	tx: &mut AtomicTransaction,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	key: &str,
-	pin: Option<&str>,
 ) -> Result<SecretString> {
-	let number = pin
-		.and_then(|v| v.strip_prefix(&format!("{key}/versions/")))
-		.and_then(|n| n.parse::<i64>().ok())
+	let version = find_resource(tx, tenant, key)
+		.await?
+		.filter(|row| row.retired_at.is_none())
+		.and_then(|row| row.pinned_version)
 		.ok_or_else(missing)?;
+	read_version(store, tx, tenant, key, version).await
+}
+
+pub(crate) async fn read_version(
+	store: &Store,
+	tx: &mut AtomicTransaction,
+	tenant: TenantId,
+	key: &str,
+	version: i64,
+) -> Result<SecretString> {
 	let row = Version::objects()
-		.filter(Version::field_workspace_id().eq(ws.get()))
+		.filter(Version::field_tenant_id().eq(tenant.get()))
 		.filter(Version::field_resource().eq(key))
-		.filter(Version::field_version().eq(number))
+		.filter(Version::field_version().eq(version))
 		.all_with_executor(tx)
 		.await?
 		.pop()
@@ -241,12 +199,12 @@ fn unbind(sealed: SecretString, hosts: &[String]) -> Result<SecretString> {
 
 async fn named(
 	tx: &mut AtomicTransaction,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	name: &str,
 ) -> Result<Option<Resource>> {
 	secrets::validate_name(name)?;
 	Ok(Resource::objects()
-		.filter(Resource::field_workspace_id().eq(ws.get()))
+		.filter(Resource::field_tenant_id().eq(tenant.get()))
 		.filter(Resource::field_name().eq(Some(name.to_owned())))
 		.all_with_executor(tx)
 		.await?
@@ -257,28 +215,25 @@ async fn named(
 pub(super) async fn resolve(
 	store: &Store,
 	tx: &mut AtomicTransaction,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	name: &str,
 	url: &str,
 ) -> Result<SecretString> {
-	let row = named(tx, ws, name).await?.ok_or_else(missing)?;
+	let row = named(tx, tenant, name).await?.ok_or_else(missing)?;
 	let hosts = row.hosts.as_deref().ok_or_else(missing)?;
 	if !secrets::permits(hosts, url)? {
 		return Err(missing());
 	}
-	unbind(
-		read(store, tx, ws, &row.resource, row.pinned_version.as_deref()).await?,
-		hosts,
-	)
+	unbind(read(store, tx, tenant, &row.resource).await?, hosts)
 }
 
 async fn find_connection(
 	tx: &mut AtomicTransaction,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	id: ConnectionId,
 ) -> Result<Connection> {
 	Connection::objects()
-		.filter(Connection::field_workspace_id().eq(ws.get()))
+		.filter(Connection::field_tenant_id().eq(tenant.get()))
 		.filter(Connection::field_id().eq(id.get()))
 		.all_with_executor(tx)
 		.await?
@@ -286,31 +241,36 @@ async fn find_connection(
 		.ok_or_else(missing)
 }
 
+fn credential_key(id: ConnectionId) -> String {
+	format!("{LOCAL_CREDENTIAL}connections/{id}")
+}
+
+fn hosts(row: &Connection) -> Result<Vec<String>> {
+	Ok(serde_json::from_value(row.destinations.clone())?)
+}
+
 /// Resolve for an already authorized dispatch. No HTTP response exposes this projection.
 pub(crate) async fn credential(
 	store: &Store,
 	outside: &mut OutsideTx,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	id: ConnectionId,
 	destination: &str,
 ) -> app::Result<(String, SecretString)> {
 	let result = store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			let now = crate::lock_workspace(tx, ws).await?;
-			let row = find_connection(tx, ws, id).await?;
+		.in_tenant(outside, tenant, async |tx| {
+			let row = find_connection(tx, tenant, id).await?;
+			let destinations = hosts(&row)?;
 			if row.revoked_at.is_some()
 				|| row.state != "active"
-				|| !row
-					.allowed_destinations
-					.iter()
-					.any(|host| host == destination)
+				|| !destinations.iter().any(|host| host == destination)
 			{
 				return Err(missing());
 			}
 			if store.connection_broker.is_some() {
 				return Ok(mcp::Resolution::Broker);
 			}
+			let now = crate::store::clock(tx).await?;
 			if row.settings["oauth"] == true {
 				return mcp::reserve(store, tx, row, now).await;
 			}
@@ -318,16 +278,13 @@ pub(crate) async fn credential(
 				return Err(missing());
 			}
 			let value = if let Some(name) = row.settings.get("secret").and_then(Value::as_str) {
-				resolve(store, tx, ws, name, &format!("https://{destination}/")).await?
+				resolve(store, tx, tenant, name, &format!("https://{destination}/")).await?
 			} else {
-				let key = row.secret_resource.as_deref().ok_or_else(missing)?;
-				if key != format!("aidash-store/connections/{id}") {
+				let key = row.credential_resource.as_deref().ok_or_else(missing)?;
+				if key != credential_key(id) {
 					return Err(missing());
 				}
-				unbind(
-					read(store, tx, ws, key, row.pinned_version.as_deref()).await?,
-					&row.allowed_destinations,
-				)?
+				unbind(read(store, tx, tenant, key).await?, &destinations)?
 			};
 			Ok(mcp::Resolution::Access(value))
 		})
@@ -345,22 +302,33 @@ pub(crate) async fn credential(
 	Ok((destination.to_owned(), value))
 }
 
-fn summary(row: &Connection) -> Value {
-	json!({"id":row.id,"name":row.name,"provider":row.kind,"account":row.account,"destinations":row.allowed_destinations,
-        "operations":row.allowed_operations,"state":row.state,"created_at":row.created_at})
+/// What people and Agents may know of a Connection.
+pub(crate) fn summary(connection: &TenantConnection) -> Value {
+	json!({
+		"id": connection.id(),
+		"name": connection.name,
+		"provider": connection.provider,
+		"account": connection.account,
+		"destinations": connection.scope.destinations,
+		"operations": connection.scope.operations,
+		"workspace_scope": connection.scope.workspace_scope,
+		"state": connection.state,
+		"created_at": connection.created_at,
+	})
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct New {
 	name: String,
-	#[serde(alias = "kind")]
 	provider: String,
 	account: Option<String>,
-	#[serde(alias = "allowed_destinations")]
-	destinations: Vec<String>,
-	#[serde(alias = "allowed_operations")]
-	operations: Vec<String>,
+	#[serde(default)]
+	destinations: Option<Vec<String>>,
+	#[serde(default)]
+	operations: Option<BTreeSet<String>>,
+	#[serde(default)]
+	workspace_scope: ConnectionWorkspaceScope,
 	credential: Option<SecretString>,
 	secret: Option<String>,
 }
@@ -386,72 +354,252 @@ pub fn destination(text: &str) -> Result<String> {
 	})
 }
 
-fn prepare(ws: &Workspace, body: &New) -> Result<Connection> {
-	if body.name.is_empty()
-		|| body.name.len() > 80
-		|| body.name.contains(['/', '?', '#'])
-		|| body.name.chars().any(char::is_whitespace)
-		|| body.provider.trim().is_empty()
-		|| body.credential.is_some() && body.secret.is_some()
-	{
-		return Err(Error::Invalid("Invalid Connection".into()));
+fn destinations(hosts: &[String]) -> Result<BTreeSet<String>> {
+	hosts.iter().map(|host| destination(host)).collect()
+}
+
+/// Save what `change` does to the Tenant, and read the row of the Connection that it names.
+async fn changed(
+	tx: &mut AtomicTransaction,
+	tenant: TenantId,
+	change: impl FnOnce(&mut TenantState, DateTime<Utc>) -> Result<ConnectionId> + Send,
+) -> Result<(TenantState, Connection)> {
+	let (mut state, now) = tenants::load(tx, tenant).await?;
+	let before = state.clone();
+	let id = change(&mut state, now)?;
+	tenants::save(tx, &before, &state, now).await?;
+	let row = find_connection(tx, tenant, id).await?;
+	Ok((state, row))
+}
+
+/// Scripts name a Connection in a URL, so only one live Connection has the name.
+fn check_name(state: &TenantState, name: &str) -> Result<()> {
+	if name.contains(['/', '?', '#']) || name.chars().any(char::is_whitespace) {
+		return Err(Error::Invalid("Invalid Connection name".into()));
 	}
-	let requested = ConnectionScope {
-		workspace_id: ws.id,
-		connection_id: Uuid::now_v7().into(),
-		destinations: body
-			.destinations
-			.iter()
-			.map(|d| destination(d))
-			.collect::<Result<_>>()?,
-		operations: body.operations.iter().cloned().collect(),
-		revoked_at: None,
+	if state
+		.registry
+		.connections
+		.values()
+		.any(|other| other.name == name && other.scope.revoked_at.is_none())
+	{
+		return Err(Error::Conflict(
+			"another Connection has this name already".into(),
+		));
+	}
+	Ok(())
+}
+
+/// The Connection of `body` in its first state. Known providers have a host and an operation of
+/// their own.
+fn prepare(
+	state: &mut TenantState,
+	person: IdentityId,
+	body: &New,
+	connection_state: ConnectionState,
+	now: DateTime<Utc>,
+) -> Result<TenantConnection> {
+	check_name(state, &body.name)?;
+	if body.credential.is_some() && body.secret.is_some() {
+		return Err(Error::Invalid(
+			"A Connection has either a key of its own or a named Secret".into(),
+		));
+	}
+	let provider = body.provider.trim().to_ascii_lowercase();
+	let known = app::registry::inference_host(&provider);
+	let connection = TenantConnection {
+		scope: ConnectionScope {
+			connection_id: Uuid::now_v7().into(),
+			tenant_id: state.tenant.id,
+			workspace_scope: body.workspace_scope.clone(),
+			destinations: match &body.destinations {
+				Some(hosts) => destinations(hosts)?,
+				None => known.map(str::to_owned).into_iter().collect(),
+			},
+			operations: match &body.operations {
+				Some(operations) => operations.clone(),
+				None => known
+					.map(|_| app::registry::INFERENCE.to_owned())
+					.into_iter()
+					.collect(),
+			},
+			revoked_at: None,
+		},
+		name: body.name.clone(),
+		provider,
+		account: body.account.clone(),
+		state: connection_state,
+		created_by: Some(person),
+		created_at: now,
+		updated_at: now,
 	};
-	WorkspaceState::new(ws.clone()).add_connection(ws.owner_identity_id, requested.clone())?;
-	let mut row = new_connection(&requested, ws.owner_identity_id, Utc::now());
-	row.name = body.name.clone();
-	row.kind = body.provider.clone();
-	row.account = body.account.clone();
-	Ok(row)
+	state.add_connection(person, connection.clone())?;
+	Ok(connection)
+}
+
+/// Seal `value` for the hosts of `row`, and let the Connection use it from now on.
+async fn keep(
+	store: &Store,
+	tx: &mut AtomicTransaction,
+	mut row: Connection,
+	value: &SecretString,
+) -> Result<()> {
+	let tenant = row.tenant_id.into();
+	let key = credential_key(row.id.into());
+	let sealed = bound(&hosts(&row)?, value)?;
+	let stored = find_resource(tx, tenant, &key)
+		.await?
+		.unwrap_or_else(|| resource(tenant, key));
+	row.credential_resource = Some(write(store, tx, stored, &sealed).await?.resource);
+	// The key replaces a sign-in or a named Secret that paid before.
+	row.settings = json!({});
+	row.access_expires_at = None;
+	row.refresh_expires_at = None;
+	mcp::clear(&mut row);
+	row.put(tx).await
 }
 
 async fn create(
 	store: &Store,
-	tx: &mut AtomicTransaction,
-	ws: &Workspace,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	person: IdentityId,
 	body: New,
 ) -> Result<Reply> {
-	let mut row = prepare(ws, &body)?;
-	if let Some(value) = body.credential {
-		let sealed = bound(&row.allowed_destinations, &value)?;
-		let key = resource(ws.id, format!("aidash-store/connections/{}", row.id));
-		let stored = write(store, tx, key, &sealed).await?;
-		row.secret_resource = Some(stored.resource);
-		row.pinned_version = stored.pinned_version;
+	let created = store
+		.in_tenant(outside, tenant, async |tx| {
+			let (state, mut row) = changed(tx, tenant, |state, now| {
+				Ok(prepare(state, person, &body, ConnectionState::Active, now)?.id())
+			})
+			.await?;
+			let id = ConnectionId::from(row.id);
+			if let Some(value) = &body.credential {
+				keep(store, tx, row, value).await?;
+			} else if let Some(secret) = &body.secret {
+				let stored = named(tx, tenant, secret).await?.ok_or_else(missing)?;
+				for host in hosts(&row)? {
+					app::workspace_secrets::admit(
+						secret,
+						&format!("https://{host}/"),
+						stored.hosts.as_deref(),
+					)?;
+				}
+				row.settings = json!({ "secret": secret });
+				row.put(tx).await?;
+			}
+			Ok(summary(state.registry.connection(id)?))
+		})
+		.await?;
+	Reply::json(created)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Patch {
+	name: Option<String>,
+	destinations: Option<Vec<String>>,
+	operations: Option<BTreeSet<String>>,
+	workspace_scope: Option<ConnectionWorkspaceScope>,
+}
+
+/// Change what a Connection is for. Its key was given for the hosts it has, so other hosts leave it
+/// without one until a person gives it again.
+async fn update(
+	store: &Store,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	person: IdentityId,
+	id: ConnectionId,
+	patch: Patch,
+) -> Result<Reply> {
+	let changed = store
+		.in_tenant(outside, tenant, async |tx| {
+			let (state, _) = changed(tx, tenant, |state, now| {
+				// Adding it again asks every rule about it that a new one has to follow.
+				let mut connection = state
+					.registry
+					.connections
+					.remove(&id)
+					.filter(|connection| connection.scope.revoked_at.is_none())
+					.ok_or_else(missing)?;
+				if let Some(name) = patch.name {
+					connection.name = name;
+				}
+				check_name(state, &connection.name)?;
+				if let Some(hosts) = &patch.destinations {
+					let hosts = destinations(hosts)?;
+					if hosts != connection.scope.destinations {
+						connection.scope.destinations = hosts;
+						connection.state = ConnectionState::Pending;
+					}
+				}
+				if let Some(operations) = patch.operations {
+					connection.scope.operations = operations;
+				}
+				if let Some(workspaces) = patch.workspace_scope {
+					connection.scope.workspace_scope = workspaces;
+				}
+				connection.updated_at = now;
+				state.add_connection(person, connection)?;
+				Ok(id)
+			})
+			.await?;
+			Ok(summary(state.registry.connection(id)?))
+		})
+		.await?;
+	// A Workspace that lost it stops what waits for it.
+	store.settle_tenant(outside, tenant).await?;
+	Reply::json(changed)
+}
+
+/// Only a person sends a key. No reply, no Agent and no activity ever has it.
+async fn give_key(
+	store: &Store,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	person: IdentityId,
+	id: ConnectionId,
+	req: &Request,
+) -> Result<Reply> {
+	#[derive(Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct Key {
+		credential: SecretString,
+		destinations: Option<Vec<String>>,
 	}
-	if let Some(secret) = body.secret {
-		let stored = named(tx, ws.id, &secret).await?.ok_or_else(missing)?;
-		for host in &row.allowed_destinations {
-			app::workspace_secrets::admit(
-				&secret,
-				&format!("https://{host}/"),
-				stored.hosts.as_deref(),
-			)?;
-		}
-		row.settings = json!({"secret":secret});
-	}
-	row.add(tx).await?;
-	let mut reply = Reply::json(summary(&row))?;
-	reply
-		.headers
-		.insert("cache-control", HeaderValue::from_static("no-store"));
-	Ok(reply)
+	let key: Key = serde_json::from_slice(&req.body)?;
+	let hosts = key.destinations.as_deref().map(destinations).transpose()?;
+	let connected = store
+		.in_tenant(outside, tenant, async |tx| {
+			let (state, row) = changed(tx, tenant, |state, now| {
+				// A port is not part of a host name, so the hosts are set beside the rule.
+				state.connect(person, id, None, now)?;
+				if let Some(hosts) = hosts {
+					if hosts.is_empty() {
+						return Err(Error::Invalid("A Connection needs a destination".into()));
+					}
+					state
+						.registry
+						.connections
+						.get_mut(&id)
+						.ok_or_else(missing)?
+						.scope
+						.destinations = hosts;
+				}
+				Ok(id)
+			})
+			.await?;
+			keep(store, tx, row, &key.credential).await?;
+			Ok(summary(state.registry.connection(id)?))
+		})
+		.await?;
+	Reply::json(connected)
 }
 
 fn metadata(row: Resource) -> Result<Metadata> {
 	Ok(Metadata {
 		id: row.secret_id.ok_or_else(missing)?,
-		workspace_id: row.workspace_id.into(),
+		tenant_id: row.tenant_id.into(),
 		name: row.name.ok_or_else(missing)?,
 		hosts: row.hosts.ok_or_else(missing)?,
 		fingerprint: row.fingerprint.ok_or_else(missing)?,
@@ -465,7 +613,7 @@ fn metadata(row: Resource) -> Result<Metadata> {
 async fn manage_secret(
 	store: &Store,
 	tx: &mut AtomicTransaction,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	name: &str,
 	req: &Request,
 ) -> Result<Reply> {
@@ -477,23 +625,23 @@ async fn manage_secret(
 		hosts: Option<Vec<String>>,
 	}
 	let input: Change = serde_json::from_slice(&req.body)?;
-	let stored = named(tx, ws, name).await?;
+	let stored = named(tx, tenant, name).await?;
 	if stored.as_ref().map_or(0, |r| r.revision) != input.expected_revision {
 		return Err(Error::Conflict("Secret revision changed".into()));
 	}
 	if req.method == "DELETE" {
-		purge(tx, ws, &stored.ok_or_else(missing)?.resource).await?;
+		purge(tx, tenant, &stored.ok_or_else(missing)?.resource).await?;
 		return Ok(Reply::empty(StatusCode::NO_CONTENT));
 	}
 	let mut row = stored.unwrap_or_else(|| {
 		let id = Uuid::now_v7();
-		let mut row = resource(ws, format!("aidash-store/workspace-secrets/{id}"));
+		let mut row = resource(tenant, format!("aidash-store/workspace-secrets/{id}"));
 		row.secret_id = Some(id);
 		row.name = Some(name.into());
 		row
 	});
 	// Rebinding a write-only secret without the original value would allow
-	// a later Workspace owner to retrieve a former owner's credential.
+	// a later administrator to retrieve a former one's credential.
 	let value = input.value.ok_or_else(|| {
 		Error::Invalid(
 			"Supply the value when setting a Workspace Secret or changing its hosts".into(),
@@ -502,7 +650,7 @@ async fn manage_secret(
 	let hosts = secrets::normalize_hosts(&input.hosts.or(row.hosts.take()).unwrap_or_default())?;
 	let payload = bound(&hosts, &value)?;
 	row.hosts = Some(hosts);
-	row.fingerprint = Some(store.identity.fingerprint(ws, &value)?);
+	row.fingerprint = Some(store.identity.fingerprint(tenant, &value)?);
 	let clear = value.expose_secret();
 	row.last4 = Some(if clear.len() <= 4 {
 		"****".into()
@@ -512,103 +660,120 @@ async fn manage_secret(
 	Reply::json(metadata(write(store, tx, row, &payload).await?)?)
 }
 
+/// The Tenant routes of Connections, named Secrets and the ChatGPT plan.
 pub(crate) async fn handle(
 	store: &Store,
 	outside: &mut OutsideTx,
 	actor: &Actor,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	path: &[&str],
 	req: &Request,
 ) -> Result<Reply> {
 	if actor.run.is_some() || actor.script.is_some() {
 		return Err(denied());
 	}
-	let person = actor.person;
+	let mut reply = route(store, outside, actor.person, tenant, path, req).await?;
+	reply
+		.headers
+		.insert("cache-control", HeaderValue::from_static("no-store"));
+	Ok(reply)
+}
+
+async fn route(
+	store: &Store,
+	outside: &mut OutsideTx,
+	person: IdentityId,
+	tenant: TenantId,
+	path: &[&str],
+	req: &Request,
+) -> Result<Reply> {
 	let method = req.method.as_str();
+	let reads = (method, path) == ("GET", &["connections"][..]);
 	if let Some(broker) = &store.connection_broker
 		&& matches!(path, ["connections" | "secrets", ..])
+		&& !reads
 	{
 		store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				access(
-					tx,
-					ws,
-					person,
-					(method, path) != ("GET", &["connections"][..]),
-				)
-				.await?;
-				Ok(())
+			.in_tenant(outside, tenant, async |tx| {
+				access(tx, tenant, person, true).await
 			})
 			.await?;
-		let mut reply = broker.manage(outside, person, ws, path, req).await?;
-		reply
-			.headers
-			.insert("cache-control", HeaderValue::from_static("no-store"));
+		let reply = broker.manage(outside, person, tenant, path, req).await?;
+		if method != "GET" {
+			store.settle_tenant(outside, tenant).await?;
+		}
 		return Ok(reply);
 	}
-	if let ("DELETE", ["connections", id]) = (method, path) {
-		mcp::disconnect(store, outside, ws, person, id.parse()?).await?;
-		return Ok(Reply::empty(StatusCode::NO_CONTENT));
-	}
-	if method == "POST" && path == ["connections"] {
-		let body: New = serde_json::from_slice(&req.body)?;
-		if body.credential.is_none() && body.secret.is_none() {
-			let row = store
-				.pool
-				.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-					prepare(&access(tx, ws, person, true).await?, &body)
-				})
-				.await?;
-			return mcp::begin(store, outside, row, req, &McpOAuth::new()?).await;
+	match (method, path) {
+		("DELETE", ["connections", id]) => {
+			mcp::disconnect(store, outside, tenant, person, id.parse()?).await?;
+			Ok(Reply::empty(StatusCode::NO_CONTENT))
 		}
-		return store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				let workspace = access(tx, ws, person, true).await?;
-				create(store, tx, &workspace, body).await
-			})
-			.await;
-	}
-	if path == ["plan-connections", "chatgpt"] {
-		return plan::handle(store, outside, ws, person, req).await;
-	}
-	store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			access(
-				tx,
-				ws,
-				person,
-				(method, path) != ("GET", &["connections"][..]),
-			)
-			.await?;
-			let mut reply = match (method, path) {
-				("GET", ["connections"]) => Reply::json(
-					Connection::rows(tx, ws.get())
-						.await?
-						.iter()
-						.filter(|c| c.revoked_at.is_none())
-						.map(summary)
-						.collect::<Vec<_>>(),
-				)?,
-				("GET", ["secrets"]) => Reply::json(
-					Resource::rows(tx, ws.get())
-						.await?
-						.into_iter()
-						.filter(|r| r.secret_id.is_some() && r.retired_at.is_none())
-						.map(metadata)
-						.collect::<Result<Vec<_>>>()?,
-				)?,
-				("PUT" | "DELETE", ["secrets", name]) => {
-					manage_secret(store, tx, ws, name, req).await?
+		("PATCH", ["connections", id]) => {
+			let patch = serde_json::from_slice(&req.body)?;
+			update(store, outside, tenant, person, id.parse()?, patch).await
+		}
+		("POST", ["connections", id, "secret"]) => {
+			give_key(store, outside, tenant, person, id.parse()?, req).await
+		}
+		("POST", ["connections"]) => {
+			let body: New = serde_json::from_slice(&req.body)?;
+			if body.credential.is_some() || body.secret.is_some() {
+				create(store, outside, tenant, person, body).await
+			} else if app::registry::inference_host(body.provider.trim()).is_some() {
+				// A model provider takes a key, which a person gives separately.
+				let created = store
+					.in_tenant(outside, tenant, async |tx| {
+						let (state, row) = changed(tx, tenant, |state, now| {
+							Ok(prepare(state, person, &body, ConnectionState::Pending, now)?.id())
+						})
+						.await?;
+						Ok(summary(state.registry.connection(row.id.into())?))
+					})
+					.await?;
+				Reply::json(created)
+			} else {
+				mcp::begin(
+					store,
+					outside,
+					tenant,
+					person,
+					&body,
+					req,
+					&McpOAuth::new()?,
+				)
+				.await
+			}
+		}
+		(_, ["plan-connections", "chatgpt"]) => {
+			plan::handle(store, outside, tenant, person, req).await
+		}
+		_ => Ok(store
+			.in_tenant(outside, tenant, async |tx| {
+				access(tx, tenant, person, !reads).await?;
+				match (method, path) {
+					("GET", ["connections"]) => Reply::json(
+						Connection::rows(tx, tenant.get())
+							.await?
+							.into_iter()
+							.filter(|row| row.revoked_at.is_none())
+							.map(|row| Ok(summary(&crate::store::registry::connection(row)?)))
+							.collect::<Result<Vec<_>>>()?,
+					),
+					("GET", ["secrets"]) => Reply::json(
+						Resource::rows(tx, tenant.get())
+							.await?
+							.into_iter()
+							.filter(|r| r.secret_id.is_some() && r.retired_at.is_none())
+							.map(metadata)
+							.collect::<Result<Vec<_>>>()?,
+					),
+					("PUT" | "DELETE", ["secrets", name]) => {
+						manage_secret(store, tx, tenant, name, req).await
+					}
+					_ => Err(Error::NotFound("Connection route".into())),
 				}
-				_ => return Err(Error::NotFound("Connection route".into())),
-			};
-			reply
-				.headers
-				.insert("cache-control", HeaderValue::from_static("no-store"));
-			Ok(reply)
-		})
-		.await
+			})
+			.await?),
+	}
 }

@@ -118,6 +118,29 @@ pub struct TaskRuns {
 write_row!(TaskRuns, id: field_id);
 workspace_rows!(TaskRuns, field_workspace_id);
 
+#[model(app_label = "execution", table_name = "task_specialists")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskSpecialists {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub workspace_id: Uuid,
+	#[field]
+	pub task_id: Uuid,
+	#[field(field_type = "text")]
+	pub agent_id: String,
+	#[field(field_type = "text")]
+	pub agent_version: String,
+	#[field]
+	pub definition: serde_json::Value,
+	#[field]
+	pub created_by_run_id: Uuid,
+	#[field]
+	pub created_at: DateTime<Utc>,
+}
+write_row!(TaskSpecialists, id: field_id);
+workspace_rows!(TaskSpecialists, field_workspace_id);
+
 #[model(app_label = "execution", table_name = "task_help_requests")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskHelpRequests {
@@ -374,6 +397,8 @@ pub struct InferenceAttempts {
 	#[field]
 	pub workspace_id: Uuid,
 	#[field]
+	pub tenant_id: Uuid,
+	#[field]
 	pub task_id: Uuid,
 	#[field]
 	pub run_id: Uuid,
@@ -414,6 +439,8 @@ pub struct ExternalOperations {
 	pub id: Uuid,
 	#[field]
 	pub workspace_id: Uuid,
+	#[field]
+	pub tenant_id: Uuid,
 	#[field]
 	pub task_id: Uuid,
 	#[field(field_type = "text")]
@@ -476,6 +503,8 @@ pub struct ToolConsents {
 	#[field]
 	pub workspace_id: Uuid,
 	#[field]
+	pub tenant_id: Uuid,
+	#[field]
 	pub task_id: Uuid,
 	#[field]
 	pub operation_id: Uuid,
@@ -530,6 +559,8 @@ pub struct ScriptCalls {
 	#[field]
 	pub workspace_id: Uuid,
 	#[field]
+	pub tenant_id: Uuid,
+	#[field]
 	pub script_tool_id: Uuid,
 	#[field(null = true)]
 	pub run_id: Option<Uuid>,
@@ -560,3 +591,42 @@ pub struct ScriptCalls {
 }
 write_row!(ScriptCalls, id: field_id);
 workspace_rows!(ScriptCalls, field_workspace_id);
+
+#[model(app_label = "execution", table_name = "run_activities")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunActivities {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub workspace_id: Uuid,
+	#[field]
+	pub task_id: Uuid,
+	#[field]
+	pub run_id: Uuid,
+	#[field]
+	pub sequence: i64,
+	#[field(field_type = "text")]
+	pub harness_kind: String,
+	#[field(field_type = "text")]
+	pub activity_kind: String,
+	#[field(field_type = "text")]
+	pub label: String,
+	#[field(field_type = "text", null = true)]
+	pub status: Option<String>,
+	#[field]
+	pub started_at: DateTime<Utc>,
+	#[field(null = true)]
+	pub finished_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub input_tokens: Option<i64>,
+	#[field(null = true)]
+	pub output_tokens: Option<i64>,
+	#[field(null = true)]
+	pub cost_nanocredits: Option<i64>,
+	#[field]
+	pub source_bytes_read: i64,
+	#[field]
+	pub payload: serde_json::Value,
+}
+write_row!(RunActivities, id: field_id);
+workspace_rows!(RunActivities, field_workspace_id);

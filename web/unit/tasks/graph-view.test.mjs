@@ -1,0 +1,434 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { axisOf, quietUntil, stretchesOf } from "../../src/tasks/graph/axis.ts";
+import {
+  castOf,
+  CROWD,
+  lastOn,
+  RUNS_APART,
+} from "../../src/tasks/graph/cast.ts";
+import {
+  areaOf,
+  boxOf,
+  layoutOf,
+  meet,
+  wayOf,
+} from "../../src/tasks/graph/layout.ts";
+import {
+  barsOf,
+  densityOf,
+  rowsOf,
+  ticksOf,
+  workOf,
+} from "../../src/tasks/graph/lanes.ts";
+import {
+  fittingSpeed,
+  momentOf,
+  opening,
+  playbackAfter,
+  speeds,
+} from "../../src/tasks/graph/playback.ts";
+import { TASK, tell } from "../../src/tasks/graph/story.ts";
+import { busyTask } from "../../tests/busy-task.ts";
+import { crowdedTask } from "../../tests/crowded-task.ts";
+import { claim, run, uuid } from "../../tests/workspace-data.ts";
+import { newWorld } from "../../tests/workspace-server.ts";
+
+const storyOf = (shelf) => tell({ ...shelf, task: shelf.tasks[0] });
+const busy = storyOf(busyTask(newWorld()));
+const crowded = storyOf(crowdedTask(newWorld()));
+/** What takes part in the most ways at once: a full Task with more claims. */
+const mixed = (() => {
+  const shelf = crowdedTask(newWorld(), 1000);
+  for (const [index, resource_kind] of ["chapter", "table"].entries())
+    shelf.claims.push(claim({ id: uuid(210 + index), resource_kind }));
+  return storyOf(shelf);
+})();
+
+const crowdsOf = ({ figures }) =>
+  figures.flatMap(({ crowd, members }) =>
+    crowd ? [[crowd.of, members.length]] : [],
+  );
+
+test("a small Task is drawn as it is", () => {
+  const { figures, links, figureOf } = castOf(busy);
+  assert.ok(busy.nodes.length <= CROWD);
+  assert.deepEqual(
+    figures.map(({ id }) => id),
+    busy.nodes.map(({ id }) => id),
+  );
+  assert.deepEqual(crowdsOf({ figures }), []);
+  for (const { from, to } of links) {
+    assert.notEqual(from, to);
+    assert.ok(figureOf.has(from) && figureOf.has(to));
+  }
+});
+
+test("alike nodes of a big Task become clusters that keep each of them", () => {
+  assert.ok(crowded.nodes.length > 300);
+  const { figures, figureOf } = castOf(crowded);
+  assert.ok(figures.length <= CROWD, String(figures.length));
+  // Everything that takes part is still in the picture, exactly once.
+  const members = figures.flatMap((figure) => figure.members);
+  assert.equal(members.length, crowded.nodes.length);
+  assert.equal(new Set(members).size, members.length);
+  for (const node of crowded.nodes)
+    assert.ok(figureOf.get(node.id).members.includes(node));
+
+  const crowds = crowdsOf({ figures });
+  const count = (kind) => crowds.filter(([of]) => of === kind).length;
+  // One for each Agent, and one for each kind of thing that they claim.
+  assert.equal(count("run"), 4);
+  assert.equal(count("claim"), 2);
+  assert.equal(count("artifact"), 1);
+  // What the newest submission is about stays by itself.
+  assert.equal(figureOf.get(uuid(500)).crowd, null);
+  assert.equal(figureOf.get(TASK).crowd, null);
+});
+
+test("more than a handful of Runs never stand side by side", () => {
+  const withRuns = (count) => {
+    const shelf = busyTask(newWorld());
+    const { runs } = shelf.tasks[0];
+    const participants = runs.filter(
+      ({ role_kind }) => role_kind === "participant",
+    ).length;
+    for (let index = participants; index < count; index += 1)
+      runs.push(run({ id: uuid(20_000 + index) }));
+    return crowdsOf(castOf(storyOf(shelf))).filter(([of]) => of === "run");
+  };
+  assert.deepEqual(withRuns(RUNS_APART), []);
+  // The third Run belongs to another Agent and stays on its own.
+  assert.deepEqual(withRuns(RUNS_APART + 1), [["run", RUNS_APART]]);
+});
+
+test("claims of many kinds share one cluster, so that there is room", () => {
+  const claims = castOf(mixed).figures.filter(
+    ({ members: [node] }) => node.kind === "claim",
+  );
+  assert.equal(claims.length, 1);
+  assert.deepEqual(claims[0].crowd, { of: "claim", resource: null });
+});
+
+test("a link knows the last thing that passed along it", () => {
+  const { links } = castOf(crowded);
+  const link = links.find(({ events }) => events.length > 5);
+  const [first, second] = link.events;
+  assert.equal(lastOn(link, first.at - 1), undefined);
+  assert.equal(lastOn(link, first.at)?.at, first.at);
+  assert.equal(lastOn(link, second.at - 0.5)?.id, first.id);
+  assert.equal(lastOn(link, Infinity), link.events.at(-1));
+});
+
+test("nothing covers anything else, and nothing leaves the picture", () => {
+  const sizes = [
+    { width: 1000, height: 480 },
+    { width: 740, height: 420 },
+    { width: 1500, height: 780 },
+  ];
+  for (const [name, story] of Object.entries({ busy, crowded, mixed }))
+    for (const size of sizes)
+      for (const long of [60, 230]) {
+        const cast = castOf(story);
+        const nameWidth = () => long;
+        const { places, width, height } = layoutOf(cast, size, nameWidth);
+        const told = `${name} ${size.width}×${size.height}, names of ${long}`;
+        const areas = cast.figures.map((figure) => {
+          const place = places.get(figure.id);
+          assert.ok(place, `${told}: ${figure.id} has no place`);
+          const box = boxOf(figure, height, long);
+          return { id: figure.id, ...areaOf(place, box, long) };
+        });
+        for (const [index, one] of areas.entries()) {
+          assert.ok(
+            one.x0 >= 0 && one.y0 >= 0 && one.x1 <= width && one.y1 <= height,
+            `${told}: ${one.id} leaves the picture`,
+          );
+          for (const other of areas.slice(index + 1))
+            assert.ok(
+              !meet(one, other),
+              `${told}: ${one.id} covers ${other.id}`,
+            );
+        }
+      }
+});
+
+test("a figure keeps its place while others join", () => {
+  const until = (offset) => {
+    const shelf = busyTask(newWorld());
+    const cast = castOf(storyOf(shelf));
+    const later = shelf.candidates.slice(0, offset);
+    return layoutOf(
+      castOf(storyOf({ ...shelf, candidates: later })),
+      { width: 1000, height: 480 },
+      () => 80,
+    ).places.get(cast.figures[0].id);
+  };
+  assert.deepEqual(until(1), until(4));
+});
+
+test("a link goes around the Task, never through it", () => {
+  const box = { w: 30, h: 30, round: true, hub: false };
+  const hub = { x: 400, y: 240, w: 76, h: 76, round: true, hub: true };
+  const ends = [
+    [
+      { x: 200, y: 240 },
+      { x: 600, y: 240 },
+    ],
+    [
+      { x: 390, y: 60 },
+      { x: 410, y: 420 },
+    ],
+  ];
+  for (const [a, z] of ends)
+    for (const slot of [0, 1, 2]) {
+      const way = wayOf(slot, { ...a, ...box }, { ...z, ...box }, hub);
+      for (const { x, y } of way)
+        assert.ok(Math.hypot(x - hub.x, y - hub.y) > hub.w / 2, `${x} ${y}`);
+      // It begins and ends beside the figures that it links.
+      assert.ok(Math.hypot(way[0].x - a.x, way[0].y - a.y) < 30);
+      const end = way.at(-1);
+      assert.ok(Math.hypot(end.x - z.x, end.y - z.y) < 30);
+    }
+});
+
+const SECOND = 1000;
+const MINUTE = 60 * SECOND;
+const reel = (given = {}) => ({
+  from: 0,
+  until: 60 * MINUTE,
+  open: true,
+  quietUntil: () => null,
+  ...given,
+});
+const replay = (at, given = {}) => ({
+  mode: "replay",
+  speed: 1,
+  at,
+  playing: true,
+  ...given,
+});
+
+test("an open Task is followed live; one that ended waits to be played", () => {
+  assert.deepEqual(speeds, [1, 5, 15, 60]);
+  assert.deepEqual(opening(reel()), { mode: "live", speed: 60 });
+  const ended = reel({ open: false });
+  assert.deepEqual(opening(ended), {
+    mode: "replay",
+    speed: 60,
+    at: ended.until,
+    playing: false,
+  });
+  // As slow as it can be while the whole Task takes two minutes at most.
+  assert.deepEqual(
+    [2, 3, 10, 30, 31, 60 * 24].map((length) => fittingSpeed(length * MINUTE)),
+    [1, 5, 5, 15, 60, 60],
+  );
+});
+
+test("the bar, the button and Live lead into the replay and out of it", () => {
+  const live = { mode: "live", speed: 5 };
+  const after = (state, action, given) =>
+    playbackAfter(state, action, reel(given));
+  const moved = after(live, { do: "seek", at: 5 * MINUTE });
+  assert.deepEqual(moved, {
+    mode: "replay",
+    speed: 5,
+    at: 5 * MINUTE,
+    playing: false,
+  });
+  assert.equal(momentOf(live, reel()), 60 * MINUTE);
+  // Dragging a running replay goes on from there; a landmark stands still.
+  const running = replay(MINUTE);
+  assert.equal(after(running, { do: "seek", at: 9 }).playing, true);
+  assert.equal(after(running, { do: "halt", at: 9 }).playing, false);
+  assert.equal(after(running, { do: "seek", at: -5 }).at, 0);
+  assert.equal(after(running, { do: "seek", at: 1e12 }).at, 60 * MINUTE);
+
+  const halted = after(live, { do: "toggle" });
+  assert.deepEqual(
+    [halted.mode, halted.at, halted.playing],
+    ["replay", 60 * MINUTE, false],
+  );
+  assert.equal(after(moved, { do: "toggle" }).playing, true);
+  assert.equal(after(running, { do: "toggle" }).playing, false);
+  // Playing from the end starts over.
+  const ended = replay(60 * MINUTE, { playing: false });
+  assert.deepEqual(after(ended, { do: "toggle" }, { open: false }), replay(0));
+
+  assert.deepEqual(after(running, { do: "speed", speed: 60 }), {
+    ...running,
+    speed: 60,
+  });
+  assert.deepEqual(after(running, { do: "live" }), { mode: "live", speed: 1 });
+  assert.deepEqual(
+    after(running, { do: "live" }, { open: false }),
+    replay(60 * MINUTE, { playing: false }),
+  );
+});
+
+test("time passes at the chosen speed, and arrives at the present", () => {
+  const tick = (state, elapsed, given) =>
+    playbackAfter(state, { do: "tick", elapsed }, reel(given));
+  assert.equal(tick(replay(0), 16).at, 16);
+  assert.equal(tick(replay(0, { speed: 60 }), 16).at, 960);
+  // A tab that was hidden for an hour does not jump ahead.
+  assert.equal(tick(replay(0), 60 * MINUTE).at, 100);
+  const still = replay(5, { playing: false });
+  assert.equal(tick(still, 16), still);
+  const live = { mode: "live", speed: 1 };
+  assert.equal(tick(live, 16), live);
+
+  const last = replay(60 * MINUTE - 5);
+  assert.deepEqual(tick(last, 16), { mode: "live", speed: 1 });
+  assert.deepEqual(
+    tick(last, 16, { open: false }),
+    replay(60 * MINUTE, { playing: false }),
+  );
+});
+
+test("a long silence is skipped up to just before the next event", () => {
+  const next = 30 * MINUTE;
+  const quiet = { quietUntil: () => next };
+  const tick = (speed) =>
+    playbackAfter(
+      replay(0, { speed }),
+      { do: "tick", elapsed: 16 },
+      reel(quiet),
+    ).at;
+  assert.equal(tick(1), next - 800);
+  assert.equal(tick(60), next - 60 * 800);
+  // At this speed it takes less than three seconds to get there.
+  const soon = playbackAfter(
+    replay(0, { speed: 60 }),
+    { do: "tick", elapsed: 16 },
+    reel({ quietUntil: () => 2 * MINUTE }),
+  );
+  assert.equal(soon.at, 960);
+});
+
+test("the axis knows a place for each moment, and a moment for each place", () => {
+  const stretches = stretchesOf(busy);
+  const axis = axisOf(stretches, busy.from, busy.until, 900);
+  assert.equal(axis.x(busy.from), 0);
+  assert.ok(Math.abs(axis.x(busy.until) - 900) < 1e-6);
+  let before = -1;
+  for (let step = 0; step <= 200; step += 1) {
+    const at = busy.from + ((busy.until - busy.from) * step) / 200;
+    const x = axis.x(at);
+    assert.ok(x > before, `${step}`);
+    assert.ok(Math.abs(axis.at(x) - at) < 1, `${step}`);
+    before = x;
+  }
+  assert.equal(axis.x(busy.from - MINUTE), 0);
+  // The longest time, such as "11:00:15 AM", is 70 pixels wide.
+  const ends = axis.marks.map(({ x, anchor }) =>
+    anchor === "start" ? [x, x + 70] : [x - 35, x + 35],
+  );
+  assert.ok(ends.length > 5);
+  for (const [index, [left]] of ends.entries())
+    assert.ok(left >= (index === 0 ? 0 : ends[index - 1][1]), `${index}`);
+  assert.ok(ends.at(-1)[1] <= 900);
+});
+
+test("a night of waiting takes little of the axis", () => {
+  const HOUR = 60 * MINUTE;
+  const stretches = [
+    { from: 0, until: 10 * MINUTE },
+    { from: 10 * HOUR, until: 10 * HOUR + 10 * MINUTE },
+  ];
+  const end = 10 * HOUR + 10 * MINUTE;
+  const axis = axisOf(stretches, 0, end, 1000);
+  assert.deepEqual(axis.folds, [{ from: 10 * MINUTE, until: 10 * HOUR }]);
+  const [work, resumed] = [axis.x(10 * MINUTE), axis.x(10 * HOUR)];
+  assert.ok(resumed - work < 80, `${resumed - work}`);
+  // Both parts of the work are as long as each other.
+  assert.ok(Math.abs(work - (1000 - resumed)) < 1);
+  assert.ok(axis.marks.some(({ at }) => at === 10 * HOUR));
+
+  assert.equal(quietUntil(stretches, 5 * MINUTE, end), null);
+  assert.equal(quietUntil(stretches, HOUR, end), 10 * HOUR);
+  assert.equal(quietUntil(stretches, end + 1, end + 5), end + 5);
+});
+
+test("each Run has a line of its own until there are too many", () => {
+  const kinds = (story) => {
+    const count = {};
+    for (const { kind } of rowsOf(story)) count[kind] = (count[kind] ?? 0) + 1;
+    return count;
+  };
+  assert.deepEqual(kinds(busy), {
+    presence: 1,
+    people: 1,
+    run: 3,
+    claim: 2,
+    judge: 1,
+  });
+  assert.deepEqual(kinds(crowded), {
+    presence: 1,
+    people: 1,
+    agent: 4,
+    claims: 1,
+    judge: 1,
+  });
+  const listed = rowsOf(crowded)
+    .filter(({ kind }) => kind === "agent")
+    .flatMap(({ nodes }) => nodes);
+  assert.equal(listed.length, 243);
+});
+
+test("bars and counts cover exactly the time that was worked", () => {
+  const axis = axisOf([{ from: 0, until: 100 }], 0, 100, 100);
+  const node = (...turns) => ({
+    turns: turns.map(([from, until]) => ({ from, until })),
+  });
+  // The calls inside a turn are part of it.
+  assert.deepEqual(workOf(node([0, 40], [10, 20], [30, null])), [
+    { from: 0, until: null },
+  ]);
+  assert.deepEqual(workOf(node([0, 10], [20, 30])), [
+    { from: 0, until: 10 },
+    { from: 20, until: 30 },
+  ]);
+  const bars = (...spans) =>
+    barsOf(
+      spans.map(([from, until]) => ({ from, until })),
+      axis,
+      100,
+      { y: 2, height: 6 },
+    );
+  assert.equal(bars([10, 20], [50, null]), "M10 2H20v6H10ZM50 2H100v6H50Z");
+  assert.equal(bars([10, 20], [20, 30]), "M10 2H30v6H10Z");
+  assert.equal(bars(), "");
+
+  const density = densityOf(
+    [
+      { from: 0, until: null },
+      { from: 10.5, until: 12 },
+      { from: 40, until: 60 },
+    ],
+    axis,
+    100,
+  );
+  assert.equal(density.length, 100);
+  assert.deepEqual(
+    [0, 10, 11, 12, 40, 59, 60, 99].map((index) => density[index]),
+    [1, 1.5, 2, 1, 2, 2, 1, 1],
+  );
+});
+
+test("marks keep their distance, and what matters most keeps its mark", () => {
+  const axis = axisOf([{ from: 0, until: 100 }], 0, 100, 100);
+  const events = [
+    { at: 10, layer: "board" },
+    { at: 11, layer: "board" },
+    { at: 11, layer: "judgment" },
+    { at: 50, layer: "board" },
+    { at: 58, layer: "runs" },
+  ];
+  const paths = ticksOf(events, axis, 5);
+  const marks = (layer) => paths.get(layer).match(/M/g).length;
+  assert.deepEqual([...paths.keys()], ["judgment", "board"]);
+  assert.equal(marks("judgment"), 1);
+  assert.equal(marks("board"), 1);
+});

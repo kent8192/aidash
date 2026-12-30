@@ -9,7 +9,7 @@ const LIFETIME_MS = 15 * 60_000;
 
 export function watchAuthorization(
   api: Pick<PlanConnectionApi, "complete" | "received">,
-  workspace: string,
+  tenant: string,
   started: PlanAuthorizationStarted,
   signal: AbortSignal,
   ui: {
@@ -62,17 +62,12 @@ export function watchAuthorization(
     try {
       const result = callback
         ? await api.complete(
-            workspace,
+            tenant,
             { callback_url: callback, attempt_id },
             options,
           )
-        : (
-            await api.received(
-              workspace,
-              { attempt_id, receipt: proof },
-              options,
-            )
-          ).completed;
+        : (await api.received(tenant, { attempt_id, receipt: proof }, options))
+            .completed;
       if (!active()) return;
       if (result) {
         stop();

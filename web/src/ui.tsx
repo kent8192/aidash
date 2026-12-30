@@ -40,17 +40,6 @@ export function JsonView({ value }: { value: unknown }) {
     </pre>
   );
 }
-export function Empty() {
-  const { t } = useI18n();
-  return (
-    <div className="flex flex-col items-start gap-1 rounded-lg border border-dashed border-border-strong px-4 py-6">
-      <h3 className="text-[13px] font-medium text-foreground">{t("empty")}</h3>
-      <p className="max-w-[60ch] text-xs text-muted-foreground">
-        {t("emptyHelp")}
-      </p>
-    </div>
-  );
-}
 export function Field({
   label,
   hint,
@@ -121,24 +110,5 @@ export function Modal({
         </div>
       </DialogContent>
     </Dialog>
-  );
-}
-export function Panel({
-  title,
-  action,
-  children,
-}: {
-  title: string;
-  action?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <section className="grid min-w-0 gap-3 border-t border-border pt-4 first:border-t-0 first:pt-0">
-      <div className="flex min-h-8 items-center justify-between gap-3">
-        <h2 className="text-[13px] font-semibold text-foreground">{title}</h2>
-        {action}
-      </div>
-      {children}
-    </section>
   );
 }

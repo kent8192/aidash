@@ -15,31 +15,32 @@ import { SLUG_PATTERN } from "./model";
 
 const text = localized(
   {
-    title: "New Collection",
-    label: "Name",
-    slug: "Address",
+    title: "Create Collection",
+    label: "Display name",
+    slug: "Slug",
     slugHint:
-      "Scripts and Agents use it. Lowercase letters, digits, _ and -, starting with a letter. It cannot change later.",
-    rules: "Rules",
-    rulesHint: "Every save has to keep them, whoever makes it.",
-    field: "Field",
-    rule: "Rule",
-    target: "Collection",
-    addRule: "Add a Rule",
-    removeRule: (number: number) => `Remove Rule ${number}`,
+      "Identifier for Scripts and Agents (lowercase letters, digits, _ or -, starting with a letter). Cannot be changed later.",
+    rules: "Validation rules",
+    rulesHint: "Enforced on every write across users, Agents, and Scripts.",
+    field: "Field path",
+    rule: "Constraint",
+    target: "Target Collection",
+    addRule: "Add rule",
+    removeRule: (number: number) => `Delete rule ${number}`,
     create: "Create Collection",
   },
   {
-    title: "新しいコレクション",
-    label: "名前",
-    slug: "識別名",
+    title: "コレクションを作成",
+    label: "表示名",
+    slug: "スラッグ",
     slugHint:
-      "スクリプトとエージェントが使う名前です。英小文字で始め、英小文字・数字・_・- が使えます。あとから変更できません。",
-    rules: "ルール",
-    rulesHint: "誰が保存するときも、このルールを満たす必要があります。",
-    field: "フィールド",
-    rule: "ルール",
-    target: "コレクション",
+      "スクリプトやエージェントから参照する識別子です（英小文字始まり、英小文字・数字・_・-）。作成後は変更できません。",
+    rules: "バリデーションルール",
+    rulesHint:
+      "人・エージェント・スクリプトのすべての書き込みに対して強制されます。",
+    field: "フィールドパス",
+    rule: "制約",
+    target: "参照先コレクション",
     addRule: "ルールを追加",
     removeRule: (number) => `ルール ${number} を削除`,
     create: "コレクションを作成",
@@ -87,7 +88,7 @@ export function CollectionDialog({ close }: { close: () => void }) {
     onSuccess: async ({ slug }) => {
       await client.invalidateQueries(queries.collections(workspace.id));
       await navigate({
-        to: "/w/$ws/collections/$slug",
+        to: "/w/$ws/library/collections/$slug",
         params: { ws: workspace.id, slug },
       });
     },

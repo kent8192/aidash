@@ -1,7 +1,7 @@
 use super::*;
 use aidash_application::coordination::{InferenceRoute, InferenceUsage};
 use aidash_domain::{
-	Consent, ExactCall, ExternalOperation,
+	Consent, ExactCall, ExternalOperation, TenantId,
 	budgets::{BudgetMonth, Purpose, Reservation},
 	external_operations::{ClaimHold, CoveredBy, OperationKey, Payload},
 	ids::AttemptId,
@@ -20,13 +20,14 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 				.run(row.run_id.into())?
 				.role_kind,
 		);
-		if row.is_judge != (purpose == Purpose::Judgment) {
+		if row.is_judge != (purpose == Purpose::GoalJudge) {
 			return Err(inconsistent());
 		}
 		state.reservations.insert(
 			id,
 			Reservation {
 				attempt_id: id,
+				tenant_id: row.tenant_id.into(),
 				workspace_id: row.workspace_id.into(),
 				task_id: row.task_id.into(),
 				run_id: row.run_id.into(),
@@ -135,7 +136,7 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 	Ok(())
 }
 
-fn operation_row(op: &ExternalOperation) -> Result<ExternalOperations> {
+fn operation_row(tenant: TenantId, op: &ExternalOperation) -> Result<ExternalOperations> {
 	let (consent_id, advance_consent_id) = match op.consent {
 		Some(CoveredBy::Consent(id)) => (Some(id.get()), None),
 		Some(CoveredBy::AdvanceConsent(id)) => (None, Some(id.get())),
@@ -144,6 +145,7 @@ fn operation_row(op: &ExternalOperation) -> Result<ExternalOperations> {
 	Ok(ExternalOperations {
 		id: op.id.get(),
 		workspace_id: op.key.workspace_id.get(),
+		tenant_id: tenant.get(),
 		task_id: op.key.task_id.get(),
 		initiating_event_key: op.key.initiating_event_key.clone(),
 		connection_id: op.key.connection_id.get(),
@@ -176,10 +178,11 @@ fn operation_row(op: &ExternalOperation) -> Result<ExternalOperations> {
 	})
 }
 
-fn consent_row(consent: &Consent, now: Time) -> ToolConsents {
+fn consent_row(tenant: TenantId, consent: &Consent, now: Time) -> ToolConsents {
 	ToolConsents {
 		id: consent.id.get(),
 		workspace_id: consent.workspace_id.get(),
+		tenant_id: tenant.get(),
 		task_id: consent.task_id.get(),
 		operation_id: consent.operation_id.get(),
 		run_id: consent.requested_by_run_id.get(),
@@ -198,6 +201,7 @@ fn consent_row(consent: &Consent, now: Time) -> ToolConsents {
 
 async fn save_operations(
 	tx: &mut Tx,
+	tenant: TenantId,
 	old: Option<&TaskState>,
 	s: &TaskState,
 	now: Time,
@@ -210,7 +214,7 @@ async fn save_operations(
 		if prior == Some(op) {
 			continue;
 		}
-		let row = operation_row(op)?;
+		let row = operation_row(tenant, op)?;
 		if prior.is_some() {
 			links.push(row);
 		} else if row.consent_id.is_some() {
@@ -228,7 +232,7 @@ async fn save_operations(
 		if prior == Some(consent) {
 			continue;
 		}
-		let row = consent_row(consent, now);
+		let row = consent_row(tenant, consent, now);
 		if prior.is_none() {
 			row.add(tx).await?;
 		} else {
@@ -262,10 +266,11 @@ pub(super) async fn save(
 		let row = InferenceAttempts {
 			id: id.get(),
 			workspace_id: reservation.workspace_id.get(),
+			tenant_id: reservation.tenant_id.get(),
 			task_id: reservation.task_id.get(),
 			run_id: reservation.run_id.get(),
 			execution_generation: reservation.execution_generation.get(),
-			is_judge: reservation.purpose == Purpose::Judgment,
+			is_judge: reservation.purpose == Purpose::GoalJudge,
 			model: usage.route.model.clone(),
 			connection_id: usage.route.connection_id.map(Into::into),
 			request_digest: reservation.request_digest.clone(),
@@ -285,7 +290,7 @@ pub(super) async fn save(
 		}
 	}
 	for (id, s) in &state.tasks {
-		save_operations(tx, before.tasks.get(id), s, now).await?;
+		save_operations(tx, state.workspace.tenant_id, before.tasks.get(id), s, now).await?;
 	}
 	Ok(())
 }

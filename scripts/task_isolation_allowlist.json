@@ -36,7 +36,7 @@
     },
     {
       "path": "crates/aidash-harness/src/execution.rs",
-      "site": "impl Worker::supervise",
+      "site": "impl Worker::hold_lease",
       "kind": "mux",
       "count": 1,
       "stage": "permanent",
@@ -395,6 +395,30 @@
       "reason": "Spawns an isolated supervised task root for Worker provider credential verification while caller holds lent token (ADR 0234)."
     },
     {
+      "path": "server/src/acp.rs",
+      "site": "detached",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Runs try_isolated_root ACP control request to completion across client disconnects; DrainSupervisor owns the root (ADR 0234)."
+    },
+    {
+      "path": "server/src/acp/archives.rs",
+      "site": "stream",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pumps BlobStore archive into bounded duplex response stream under try_isolated_root with no shared OutsideTx (ADR 0234)."
+    },
+    {
+      "path": "server/src/acp/jobs.rs",
+      "site": "impl Drop for Waiting::drop",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Cancels abandoned Runner External Agent job on Drop via bounded try_isolated_root retries (ADR 0234)."
+    },
+    {
       "path": "server/src/bootstrap.rs",
       "site": "execute",
       "kind": "mux",
@@ -739,6 +763,30 @@
       "reason": "One-shot setup-roles bootstrap command opens superuser transaction before runtime pool starts (ADR 0234)."
     },
     {
+      "path": "server/src/http/configurator.rs",
+      "site": "respond",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Waits briefly for initial Configurator SSE event or immediate refusal before streaming frames; holds no OutsideTx (ADR 0234)."
+    },
+    {
+      "path": "server/src/http/configurator.rs",
+      "site": "respond",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Drives progressive SSE Configurator turn supervised via try_isolated_root so closing the stream does not abort the turn (ADR 0234)."
+    },
+    {
+      "path": "server/src/http/configurator.rs",
+      "site": "say",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Executes Configurator turn inside try_isolated_root registered with DrainSupervisor (ADR 0234)."
+    },
+    {
       "path": "server/src/http/transport.rs",
       "site": "serve",
       "kind": "mux",
@@ -766,9 +814,9 @@
       "path": "server/src/registry/gateway.rs",
       "site": "serve_gateway",
       "kind": "raw-spawn",
-      "count": 1,
+      "count": 2,
       "stage": "permanent",
-      "reason": "Spawns bounded per-connection relay into JoinSet drained on gateway shutdown (ADR 0234)."
+      "reason": "Spawns bounded per-connection relay and full-queue refusal tasks into JoinSet drained on gateway shutdown (ADR 0234)."
     }
   ]
 }

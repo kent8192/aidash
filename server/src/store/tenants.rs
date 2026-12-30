@@ -1,0 +1,445 @@
+//! One Tenant under its own lock: people, invitations, the names of its Workspaces and the
+//! Registry. What belongs to a Workspace is written in the scope of that Workspace.
+use super::*;
+use crate::database::{postgres_timestamp, scope};
+use aidash_application::{
+	coordination::Spending,
+	ports::TenantRepository,
+	tenants::{InvitationRecord, TenantState},
+};
+use aidash_domain::{
+	Tenant, TenantAccess, TenantId, TenantInvitation, TenantMembership, WorkspaceMembership,
+	budgets::BudgetMonth,
+	ids::IdentityId,
+	workspace::{Access, HistoryDisclosure},
+};
+use serde_json::{from_value, to_value};
+use std::collections::BTreeMap;
+
+pub(super) fn tenant_row(tenant: &Tenant) -> Tenants {
+	Tenants {
+		id: tenant.id.get(),
+		tenant_id: tenant.id.get(),
+		slug: tenant.slug.as_str().into(),
+		label: tenant.label.clone(),
+		kind: tenant.kind.to_string(),
+		owner_identity_id: tenant.owner_identity_id.get(),
+		monthly_budget_nanocredits: tenant.monthly_budget_nanocredits,
+		created_at: tenant.created_at,
+		updated_at: tenant.updated_at,
+	}
+}
+
+pub(super) fn tenant_member_row(member: &TenantMembership) -> TenantMembers {
+	TenantMembers {
+		tenant_id: member.tenant_id.get(),
+		identity_id: member.identity_id.get(),
+		role: member.role.to_string(),
+		joined_at: postgres_timestamp(member.joined_at),
+	}
+}
+
+pub(super) fn workspace_row(workspace: &Workspace) -> Workspaces {
+	Workspaces {
+		id: workspace.id.get(),
+		workspace_id: workspace.id.get(),
+		tenant_id: workspace.tenant_id.get(),
+		slug: workspace.slug.as_str().into(),
+		label: workspace.label.clone(),
+		access_mode: workspace.access_mode.to_string(),
+		created_by: workspace.created_by.get(),
+		dreaming_enabled: workspace.dreaming_enabled,
+		monthly_budget_nanocredits: workspace.monthly_budget_nanocredits,
+		created_at: workspace.created_at,
+		updated_at: workspace.updated_at,
+	}
+}
+
+pub(super) fn workspace_member_row(
+	tenant: TenantId,
+	member: &WorkspaceMembership,
+) -> WorkspaceMembers {
+	WorkspaceMembers {
+		workspace_id: member.workspace_id.get(),
+		tenant_id: tenant.get(),
+		identity_id: member.identity_id.get(),
+		added_by: member.added_by.get(),
+		history_disclosure_accepted: member.history_disclosure_accepted,
+		admin_self_join: member.admin_self_join,
+		joined_at: postgres_timestamp(member.joined_at),
+	}
+}
+
+pub(crate) async fn read_tenant(tx: &mut Tx, id: TenantId) -> Result<Tenant> {
+	let row = Tenants::rows(tx, id.get())
+		.await?
+		.pop()
+		.ok_or_else(|| Error::NotFound("Tenant".into()))?;
+	Ok(from_value(to_value(row)?)?)
+}
+
+/// The Tenant of the Workspace whose scope this is.
+pub(crate) async fn workspace_tenant(tx: &mut Tx, id: WorkspaceId) -> Result<TenantId> {
+	Workspaces::rows(tx, id.get())
+		.await?
+		.pop()
+		.map(|row| row.tenant_id.into())
+		.ok_or_else(|| Error::NotFound("Workspace".into()))
+}
+
+pub(crate) async fn read_members(
+	tx: &mut Tx,
+	id: TenantId,
+) -> Result<BTreeMap<IdentityId, TenantMembership>> {
+	TenantMembers::rows(tx, id.get())
+		.await?
+		.into_iter()
+		.map(|row| {
+			Ok((
+				row.identity_id.into(),
+				TenantMembership {
+					tenant_id: row.tenant_id.into(),
+					identity_id: row.identity_id.into(),
+					role: row.role.parse()?,
+					joined_at: row.joined_at,
+				},
+			))
+		})
+		.collect()
+}
+
+/// What `person` may do in the Tenant of the scope right now.
+pub(crate) async fn tenant_access(
+	tx: &mut Tx,
+	tenant: TenantId,
+	person: IdentityId,
+) -> Result<TenantAccess> {
+	let members = read_members(tx, tenant).await?;
+	Ok(TenantAccess::read(
+		&read_tenant(tx, tenant).await?,
+		members.get(&person),
+	)?)
+}
+
+/// What `person` may do in the Workspace of the scope right now. Whoever is in the Tenant is in
+/// its Open Workspaces without a row there.
+pub(crate) async fn access(tx: &mut Tx, id: WorkspaceId, person: IdentityId) -> Result<Access> {
+	let workspace = read_workspace(tx, id).await?;
+	let tenant = tenant_access(tx, workspace.tenant_id, person).await?;
+	let member = WorkspaceMembers::rows(tx, id.get())
+		.await?
+		.into_iter()
+		.find(|row| row.identity_id == person.get())
+		.map(workspace_member);
+	Ok(Access::read(&workspace, tenant, member.as_ref())?)
+}
+
+pub(crate) async fn read_workspace(tx: &mut Tx, id: WorkspaceId) -> Result<Workspace> {
+	let row = Workspaces::rows(tx, id.get())
+		.await?
+		.pop()
+		.ok_or_else(|| Error::NotFound("Workspace".into()))?;
+	Ok(from_value(to_value(row)?)?)
+}
+
+pub(super) fn workspace_member(row: WorkspaceMembers) -> WorkspaceMembership {
+	WorkspaceMembership {
+		workspace_id: row.workspace_id.into(),
+		identity_id: row.identity_id.into(),
+		added_by: row.added_by.into(),
+		history_disclosure_accepted: row.history_disclosure_accepted,
+		admin_self_join: row.admin_self_join,
+		joined_at: row.joined_at,
+	}
+}
+
+/// The Workspaces of the scope's Tenant as `person` sees them, with whether each is open to them.
+pub(super) async fn read_workspaces(
+	tx: &mut Tx,
+	person: IdentityId,
+) -> Result<Vec<(Workspace, bool)>> {
+	scope::tenant_workspaces(tx, person.get())
+		.await?
+		.into_iter()
+		.map(|row| {
+			let workspace = Workspace {
+				id: row.id.into(),
+				tenant_id: row.tenant_id.into(),
+				slug: row.slug.try_into()?,
+				label: row.label,
+				access_mode: row.access_mode.parse()?,
+				created_by: row.created_by.into(),
+				dreaming_enabled: row.dreaming_enabled,
+				monthly_budget_nanocredits: row.monthly_budget_nanocredits,
+				created_at: row.created_at,
+				updated_at: row.updated_at,
+			};
+			Ok((workspace, row.is_member))
+		})
+		.collect()
+}
+
+async fn read_invitations(
+	tx: &mut Tx,
+	id: TenantId,
+) -> Result<BTreeMap<aidash_domain::ids::InvitationId, InvitationRecord>> {
+	TenantInvitations::rows(tx, id.get())
+		.await?
+		.into_iter()
+		.map(|row| {
+			let invited_by = row.invited_by.into();
+			let invitation = TenantInvitation {
+				id: row.id.into(),
+				tenant_id: row.tenant_id.into(),
+				role: row.role.parse()?,
+				workspace_ids: from_value(row.workspace_ids)?,
+				invited_by,
+				inviter_disclosure: HistoryDisclosure::recorded(invited_by, row.created_at),
+				created_at: row.created_at,
+				expires_at: row.expires_at,
+				accepted: row
+					.accepted_by
+					.zip(row.accepted_at)
+					.map(|(by, at)| HistoryDisclosure::recorded(by.into(), at)),
+				revoked_at: row.revoked_at,
+			};
+			let token_hash = row
+				.token_hash
+				.try_into()
+				.map_err(|_| Error::Internal("invalid invitation digest".into()))?;
+			Ok((
+				invitation.id,
+				InvitationRecord {
+					invitation,
+					token_hash,
+				},
+			))
+		})
+		.collect()
+}
+
+fn invitation_row(record: &InvitationRecord) -> Result<TenantInvitations> {
+	let invitation = &record.invitation;
+	Ok(TenantInvitations {
+		id: invitation.id.get(),
+		tenant_id: invitation.tenant_id.get(),
+		token_hash: record.token_hash.to_vec(),
+		role: invitation.role.to_string(),
+		workspace_ids: to_value(&invitation.workspace_ids)?,
+		invited_by: invitation.invited_by.get(),
+		history_disclosure_accepted: true,
+		expires_at: postgres_timestamp(invitation.expires_at),
+		accepted_by: invitation.accepted.map(|by| by.accepted_by().get()),
+		accepted_at: invitation
+			.accepted
+			.map(|by| postgres_timestamp(by.accepted_at())),
+		revoked_at: invitation.revoked_at.map(postgres_timestamp),
+		created_at: postgres_timestamp(invitation.created_at),
+	})
+}
+
+/// What the whole Tenant counts in the month of `now`. Its row has to be locked.
+pub(super) async fn spending(tx: &mut Tx, now: DateTime<Utc>) -> Result<Spending> {
+	let month = BudgetMonth::of(now);
+	let sum = scope::sum_month(tx, month.starts_at(), month.ends_at()).await?;
+	Ok(Spending {
+		settled_nanocredits: sum.settled_nanocredits,
+		reserved_nanocredits: sum.reserved_nanocredits,
+		judge_headroom_nanocredits: sum.judge_headroom_nanocredits,
+	})
+}
+
+/// Take the first lock of every transaction that may spend or change something of a Tenant.
+pub async fn lock_tenant(tx: &mut Tx, id: TenantId) -> Result<DateTime<Utc>> {
+	use crate::database::lock_order::{self, SortedIds};
+	if lock_order::lock_rows::<lock_order::Tenants, lock_order::Update>(
+		tx,
+		SortedIds::new([id.get()]),
+	)
+	.await?
+	.is_empty()
+	{
+		return Err(Error::NotFound("Tenant".into()));
+	}
+	clock(tx).await
+}
+
+/// The state of a Tenant whose row this transaction has locked, and the time after that.
+pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, DateTime<Utc>)> {
+	let now = clock(tx).await?;
+	let tenant = read_tenant(tx, id).await?;
+	let owner = tenant.owner_identity_id;
+	let state = TenantState {
+		members: read_members(tx, id).await?,
+		invitations: read_invitations(tx, id).await?,
+		// An Owner sees every Workspace, those that they have not joined as well.
+		workspaces: read_workspaces(tx, owner)
+			.await?
+			.into_iter()
+			.map(|(workspace, _)| (workspace.id, workspace))
+			.collect(),
+		joined: Vec::new(),
+		registry: registry::load(tx, &tenant).await?,
+		offering: offering(),
+		spending: spending(tx, now).await?,
+		tenant,
+	};
+	Ok((state, now))
+}
+
+fn same_invitation(a: &InvitationRecord, b: &InvitationRecord) -> bool {
+	a.invitation == b.invitation && a.token_hash == b.token_hash
+}
+
+/// Write what the change left. It ends in the scope of a Workspace if it wrote there, so nothing of
+/// the Tenant can be read after it.
+pub(crate) async fn save(
+	tx: &mut Tx,
+	before: &TenantState,
+	state: &TenantState,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let tenant = state.tenant.id;
+	if tenant != before.tenant.id || state.tenant.kind != before.tenant.kind {
+		return Err(Error::Internal("The identity of a Tenant changed".into()));
+	}
+	let removed: Vec<_> = before
+		.members
+		.values()
+		.filter(|member| !state.members.contains_key(&member.identity_id))
+		.collect();
+	if !removed.is_empty() {
+		// Their Duties name them, in every Workspace. The rows of the membership cannot go before.
+		for workspace in before.workspaces.keys() {
+			enter_workspace(tx, tenant, *workspace).await?;
+			lock_workspace(tx, *workspace).await?;
+			for member in &removed {
+				resources::remove_requester(tx, *workspace, member.identity_id, now).await?;
+			}
+		}
+		// `enter` is meant for the beginning of a transaction. One that changes a Tenant and some
+		// of its Workspaces together has to move between their scopes, always within this Tenant.
+		scope::enter(tx, &DatabaseScope::Tenant(tenant.get()), None).await?;
+	}
+	if state.tenant != before.tenant {
+		tenant_row(&state.tenant).put(tx).await?;
+	}
+	for (person, member) in &state.members {
+		match before.members.get(person) {
+			None => tenant_member_row(member).add(tx).await?,
+			Some(old) if old != member => tenant_member_row(member).put(tx).await?,
+			_ => {}
+		}
+	}
+	for member in removed {
+		tenant_member_row(member).remove(tx).await?;
+	}
+	for (id, record) in &state.invitations {
+		match before.invitations.get(id) {
+			None => invitation_row(record)?.add(tx).await?,
+			Some(old) if !same_invitation(old, record) => invitation_row(record)?.put(tx).await?,
+			_ => {}
+		}
+	}
+	registry::save(tx, tenant, &before.registry, &state.registry).await?;
+	for (id, workspace) in &state.workspaces {
+		if before.workspaces.contains_key(id) {
+			continue;
+		}
+		enter_workspace(tx, tenant, *id).await?;
+		workspace_row(workspace).add(tx).await?;
+	}
+	for member in &state.joined {
+		enter_workspace(tx, tenant, member.workspace_id).await?;
+		let is_in = WorkspaceMembers::rows(tx, member.workspace_id.get())
+			.await?
+			.iter()
+			.any(|row| row.identity_id == member.identity_id.get());
+		// Whoever is in already stays as they came in.
+		if !is_in {
+			workspace_member_row(tenant, member).add(tx).await?;
+		}
+	}
+	Ok(())
+}
+
+pub(super) async fn enter_workspace(
+	tx: &mut Tx,
+	tenant: TenantId,
+	workspace: WorkspaceId,
+) -> Result<()> {
+	let scope = DatabaseScope::Workspace {
+		tenant_id: tenant.get(),
+		workspace_id: workspace.get(),
+	};
+	scope::enter(tx, &scope, None).await
+}
+
+impl Store {
+	/// Run `work` under the lock of one Tenant and in its scope.
+	pub(crate) async fn in_tenant<T>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		work: impl for<'t> AsyncFnOnce(&'t mut Tx) -> Result<T>,
+	) -> app::Result<T> {
+		Ok(self
+			.pool
+			.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), async |tx| {
+				lock_tenant(tx, tenant).await?;
+				work(tx).await
+			})
+			.await?)
+	}
+
+	/// Bring every Workspace of a Tenant in line with it, after a change of the Tenant took
+	/// something away. One that fails is brought in line by its next transaction that does this:
+	/// nothing it should have lost works in the meantime.
+	pub(crate) async fn settle_tenant(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+	) -> app::Result<()> {
+		let workspaces = self
+			.in_tenant(outside, tenant, async |tx| {
+				let owner = read_tenant(tx, tenant).await?.owner_identity_id;
+				read_workspaces(tx, owner).await
+			})
+			.await?;
+		for (workspace, _) in workspaces {
+			match self
+				.transact(outside, workspace.id, |state, now| {
+					state.apply_tenant_changes(now)
+				})
+				.await
+			{
+				// Somebody deleted it meanwhile.
+				Err(app::Error::NotFound(_)) => {}
+				other => other?,
+			}
+		}
+		Ok(())
+	}
+}
+
+#[async_trait::async_trait]
+impl TenantRepository for Store {
+	async fn transact_tenant<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		change: impl for<'a> FnOnce(&'a mut TenantState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> app::Result<T> {
+		self.in_tenant(outside, tenant, async |tx| {
+			let (mut state, now) = load(tx, tenant).await?;
+			let before = state.clone();
+			let output = change(&mut state, now)?;
+			if let Some(limits) = &self.limits {
+				limits.admit_tenant(tx, &before, &state, now).await?;
+			}
+			save(tx, &before, &state, now).await?;
+			Ok(output)
+		})
+		.await
+	}
+}

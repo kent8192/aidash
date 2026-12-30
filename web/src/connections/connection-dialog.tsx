@@ -1,110 +1,149 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client";
-import { queries } from "../api/queries";
-import type { CreatedConnection } from "../api/types";
+import { refreshRegistry } from "../api/queries";
+import type {
+  Connection,
+  ConnectionScope,
+  CreatedConnection,
+} from "../api/types";
 import { FormFooter, onSubmit } from "../components/form";
 import { formClass, Hint, Notice, pairClass } from "../components/patterns";
+import { OutsidePage } from "../components/outside-page";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
+import { useTenant } from "../tenants/context";
 import { Field, localized, Modal, useCopy } from "../ui";
-import { useWorkspace } from "../workspaces/context";
+import { HostsField } from "./hosts-field";
 import {
-  isDestination,
+  connectionLimits,
   NAME_MAX,
   newConnection,
-  parseList,
+  scopeOf,
   SERVICE_NAME,
 } from "./model";
+import { ScopeField } from "./scope-field";
 
 const text = localized(
   {
-    title: "Add a Connection",
-    help: "You decide once where this Connection may go and what it may do. Every Task of this Workspace can use it within these limits.",
-    name: "Name",
-    nameHint: "No spaces, / ? or #. Scripts call it by this name.",
-    provider: "Service",
-    providerHint: "Such as openrouter, github or slack.",
-    destinations: "Hosts it may reach",
-    destinationsHint: "One per line, such as api.github.com.",
-    destinationInvalid: (host: string) =>
-      `“${host}” is not a host name. Leave out https:// and the path.`,
-    operations: "Operations it may do",
-    operationsHint: "One per line, as the service names them.",
+    title: "Add Connection",
+    edit: (name: string) => `Edit ${name}`,
+    help: "Configure allowed destinations, permitted operations, and Workspace scope. Tasks in those Workspaces operate strictly within these boundaries.",
+    editHelp:
+      "Updates take effect on the next outbound call. The stored credential remains unchanged.",
+    name: "Connection name",
+    nameHint:
+      "No spaces, /, ?, or #. Scripts reference this Connection by name.",
+    provider: "Provider",
+    providerHint:
+      "e.g. anthropic, openai, google, openrouter, github, or slack.",
+    operations: "Permitted operations",
+    operationsHint: "One operation identifier per line.",
     credential: "Credential",
     credentialHint:
-      "An API key or a token. Aidash stores it and never shows it again. Leave it empty when you sign in at the service.",
-    add: "Add Connection",
-    authorize: "Sign in at the service",
+      "API key or access token (write-only; never shown again after saving). Leave blank for OAuth connections.",
+    add: "Create Connection",
+    save: "Save changes",
+    authorize: "Authorize with provider",
     authorizeBody:
-      "The Connection is stored but cannot be used yet. Sign in at the service to finish it.",
+      "Connection created, but OAuth authorization is still required before it can be used.",
     done: "Done",
   },
   {
     title: "接続を追加",
-    help: "この接続で通信できる宛先と、行える操作をここで決めます。このワークスペースのどのタスクも、この範囲の中で接続を使えます。",
-    name: "名前",
-    nameHint: "空白と / ? # は使えません。スクリプトもこの名前で呼び出します。",
-    provider: "サービス",
-    providerHint: "openrouter、github、slack など",
-    destinations: "通信を許可するホスト",
-    destinationsHint: "1 行に 1 つ書きます。例: api.github.com",
-    destinationInvalid: (host) =>
-      `「${host}」はホスト名ではありません。https:// やパスは付けないでください。`,
+    edit: (name) => `${name} を編集`,
+    help: "許可する宛先ホスト・操作・利用範囲のワークスペースを設定します。対象ワークスペースのタスクはこの範囲内で通信します。",
+    editHelp:
+      "変更は次の呼び出しから反映されます。登録済みの認証情報は維持されます。",
+    name: "接続名",
+    nameHint:
+      "空白や / ? # は使用できません。スクリプトからの呼び出し名になります。",
+    provider: "プロバイダ",
+    providerHint: "anthropic、openai、google、openrouter、github、slack など",
     operations: "許可する操作",
-    operationsHint: "サービス側の操作名を 1 行に 1 つ書きます。",
+    operationsHint: "サービス側の操作名を 1 行に 1 つ入力してください。",
     credential: "認証情報",
     credentialHint:
-      "API キーかトークンです。保存したあとは画面に表示されません。サービス側でサインインする場合は空のままにします。",
-    add: "接続を追加",
-    authorize: "サービスでサインイン",
+      "API キーまたはトークン（保存後は再表示されません）。OAuth で連携する場合は空欄のままにしてください。",
+    add: "接続を作成",
+    save: "変更を保存",
+    authorize: "プロバイダで認証",
     authorizeBody:
-      "接続を保存しましたが、まだ使えません。サービスでサインインすると完了します。",
-    done: "閉じる",
+      "接続は作成されましたが、利用を開始するには外部サービスでの認証完了が必要です。",
+    done: "完了",
   },
 );
 
-/** The Owner's one-time choice of where a credential may go and what it does. */
-export function ConnectionDialog({ close }: { close: () => void }) {
+/**
+ * An administrator's choice of where a credential may go, what it does and
+ * which Workspaces it serves.
+ */
+export function ConnectionDialog({
+  connection,
+  close,
+}: {
+  /** The Connection to change; without one the dialog adds a new one. */
+  connection?: Connection;
+  close: () => void;
+}) {
   const copy = useCopy(text);
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
-  const [destinations, setDestinations] = useState("");
+  const { tenant } = useTenant();
+  const [validHosts, setValidHosts] = useState(true);
   const [waiting, setWaiting] = useState<string>();
-  const wrong = parseList(destinations).find((host) => !isDestination(host));
-  const add = useMutation({
-    mutationFn: (form: FormData): Promise<CreatedConnection> =>
-      api.connections.create(workspace.id, newConnection(form)),
+  const save = useMutation({
+    mutationFn: ({
+      form,
+      scope,
+    }: {
+      form: FormData;
+      scope: ConnectionScope;
+    }): Promise<CreatedConnection> =>
+      connection
+        ? api.connections.update(
+            tenant.id,
+            connection.id,
+            connectionLimits(form, scope),
+          )
+        : api.connections.create(tenant.id, newConnection(form, scope)),
+    // The cache would keep the credential for minutes after the form is gone.
+    gcTime: 0,
     onSuccess: async ({ authorization_url }) => {
       if (authorization_url) setWaiting(authorization_url);
       else close();
-      await client.invalidateQueries(queries.connections(workspace.id));
+      await refreshRegistry(client, tenant.id, "connections", "models");
     },
   });
   if (waiting)
     return (
       <Modal title={copy.authorize} close={close}>
         <Notice role="status">{copy.authorizeBody}</Notice>
-        <div className="flex flex-wrap justify-end gap-2">
-          <Button type="button" variant="ghost" onClick={close}>
-            {copy.done}
-          </Button>
-          <Button asChild>
-            <a href={waiting} target="_blank" rel="noopener noreferrer">
-              {copy.authorize}
-            </a>
-          </Button>
-        </div>
+        <OutsidePage url={waiting}>{copy.authorize}</OutsidePage>
+        <Button
+          type="button"
+          variant="ghost"
+          className="justify-self-end"
+          onClick={close}
+        >
+          {copy.done}
+        </Button>
       </Modal>
     );
   return (
-    <Modal title={copy.title} close={close}>
+    <Modal
+      title={connection ? copy.edit(connection.name) : copy.title}
+      close={close}
+      wide
+    >
       <form
         className={formClass}
-        onSubmit={onSubmit((form) => add.mutate(form))}
+        onSubmit={onSubmit((form) => {
+          const scope = scopeOf(form);
+          if (scope) save.mutate({ form, scope });
+        })}
       >
-        <Hint>{copy.help}</Hint>
+        <Hint>{connection ? copy.editHelp : copy.help}</Hint>
         <div className={pairClass}>
           <Field label={copy.name} hint={copy.nameHint}>
             <Input
@@ -114,36 +153,28 @@ export function ConnectionDialog({ close }: { close: () => void }) {
               pattern={SERVICE_NAME}
               title={copy.nameHint}
               autoComplete="off"
+              defaultValue={connection?.name}
             />
           </Field>
-          <Field label={copy.provider} hint={copy.providerHint}>
-            <Input name="provider" required autoComplete="off" />
+          <Field
+            label={copy.provider}
+            hint={connection ? undefined : copy.providerHint}
+          >
+            <Input
+              name="provider"
+              required
+              autoComplete="off"
+              defaultValue={connection?.provider}
+              // Another service is another Connection.
+              disabled={connection !== undefined}
+            />
           </Field>
         </div>
         <div className={pairClass}>
-          <Field
-            label={copy.destinations}
-            hint={
-              wrong ? (
-                <span className="text-destructive">
-                  {copy.destinationInvalid(wrong)}
-                </span>
-              ) : (
-                copy.destinationsHint
-              )
-            }
-          >
-            <Textarea
-              name="destinations"
-              required
-              rows={3}
-              value={destinations}
-              aria-invalid={wrong !== undefined}
-              spellCheck={false}
-              className="font-mono"
-              onChange={(event) => setDestinations(event.target.value)}
-            />
-          </Field>
+          <HostsField
+            initial={connection?.destinations}
+            onValid={setValidHosts}
+          />
           <Field label={copy.operations} hint={copy.operationsHint}>
             <Textarea
               name="operations"
@@ -151,22 +182,26 @@ export function ConnectionDialog({ close }: { close: () => void }) {
               rows={3}
               spellCheck={false}
               className="font-mono"
+              defaultValue={connection?.operations.join("\n")}
             />
           </Field>
         </div>
-        <Field label={copy.credential} hint={copy.credentialHint}>
-          <Input
-            name="credential"
-            type="password"
-            autoComplete="off"
-            spellCheck={false}
-          />
-        </Field>
+        <ScopeField initial={connection?.workspace_scope} />
+        {!connection && (
+          <Field label={copy.credential} hint={copy.credentialHint}>
+            <Input
+              name="credential"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </Field>
+        )}
         <FormFooter
-          label={copy.add}
-          pending={add.isPending}
-          disabled={wrong !== undefined}
-          error={add.error}
+          label={connection ? copy.save : copy.add}
+          pending={save.isPending}
+          disabled={!validHosts}
+          error={save.error}
           cancel={close}
         />
       </form>

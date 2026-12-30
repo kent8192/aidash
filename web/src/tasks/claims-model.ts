@@ -5,7 +5,7 @@ export const LEASE_MS = 5 * 60_000;
 export const HARD_CAP_MS = 30 * 60_000;
 
 /** What a claim and its entry on the Board both say about its times. */
-export type Lease = Pick<WorkClaim, "expires_at" | "hard_cap_at"> &
+type Lease = Pick<WorkClaim, "expires_at" | "hard_cap_at"> &
   Partial<Pick<WorkClaim, "released_at">>;
 type ClaimClock = {
   /** False from the instant of expiry: anyone may take the work then. */

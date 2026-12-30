@@ -3,11 +3,13 @@ use chrono::{DateTime, Utc};
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 
-#[model(app_label = "workspaces", table_name = "workspaces")]
+#[model(app_label = "workspaces", table_name = "tenants")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Workspaces {
+pub struct Tenants {
 	#[field(primary_key = true)]
 	pub id: Uuid,
+	#[field]
+	pub tenant_id: Uuid,
 	#[field(field_type = "text")]
 	pub slug: String,
 	#[field(field_type = "text")]
@@ -16,6 +18,79 @@ pub struct Workspaces {
 	pub kind: String,
 	#[field]
 	pub owner_identity_id: Uuid,
+	#[field(null = true)]
+	pub monthly_budget_nanocredits: Option<i64>,
+	#[field]
+	pub created_at: DateTime<Utc>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}
+write_row!(Tenants, id: field_id);
+tenant_rows!(Tenants, field_id);
+
+#[model(app_label = "workspaces", table_name = "tenant_members")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TenantMembers {
+	#[field(primary_key = true)]
+	pub tenant_id: Uuid,
+	#[field(primary_key = true)]
+	pub identity_id: Uuid,
+	#[field(field_type = "text")]
+	pub role: String,
+	#[field]
+	pub joined_at: DateTime<Utc>,
+}
+write_row!(TenantMembers, tenant_id: field_tenant_id, identity_id: field_identity_id);
+tenant_rows!(TenantMembers, field_tenant_id);
+
+#[model(app_label = "workspaces", table_name = "tenant_invitations")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TenantInvitations {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub tenant_id: Uuid,
+	#[field]
+	pub token_hash: Vec<u8>,
+	#[field(field_type = "text")]
+	pub role: String,
+	#[field]
+	pub workspace_ids: serde_json::Value,
+	#[field]
+	pub invited_by: Uuid,
+	#[field]
+	pub history_disclosure_accepted: bool,
+	#[field]
+	pub expires_at: DateTime<Utc>,
+	#[field(null = true)]
+	pub accepted_by: Option<Uuid>,
+	#[field(null = true)]
+	pub accepted_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub revoked_at: Option<DateTime<Utc>>,
+	#[field]
+	pub created_at: DateTime<Utc>,
+}
+write_row!(TenantInvitations, id: field_id);
+tenant_rows!(TenantInvitations, field_tenant_id);
+
+#[model(app_label = "workspaces", table_name = "workspaces")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Workspaces {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub workspace_id: Uuid,
+	#[field]
+	pub tenant_id: Uuid,
+	#[field(field_type = "text")]
+	pub slug: String,
+	#[field(field_type = "text")]
+	pub label: String,
+	#[field(field_type = "text")]
+	pub access_mode: String,
+	#[field]
+	pub created_by: Uuid,
 	#[field]
 	pub dreaming_enabled: bool,
 	#[field(null = true)]
@@ -33,54 +108,21 @@ workspace_rows!(Workspaces, field_id);
 pub struct WorkspaceMembers {
 	#[field(primary_key = true)]
 	pub workspace_id: Uuid,
+	#[field]
+	pub tenant_id: Uuid,
 	#[field(primary_key = true)]
 	pub identity_id: Uuid,
-	#[field(field_type = "text")]
-	pub workspace_kind: String,
-	#[field(field_type = "text")]
-	pub role: String,
 	#[field]
-	pub created_at: DateTime<Utc>,
+	pub added_by: Uuid,
 	#[field]
-	pub updated_at: DateTime<Utc>,
+	pub history_disclosure_accepted: bool,
+	#[field]
+	pub admin_self_join: bool,
+	#[field]
+	pub joined_at: DateTime<Utc>,
 }
 write_row!(WorkspaceMembers, workspace_id: field_workspace_id, identity_id: field_identity_id);
 workspace_rows!(WorkspaceMembers, field_workspace_id);
-
-#[model(app_label = "workspaces", table_name = "workspace_invitations")]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorkspaceInvitations {
-	#[field(primary_key = true)]
-	pub id: Uuid,
-	#[field]
-	pub workspace_id: Uuid,
-	#[field(field_type = "text")]
-	pub workspace_kind: String,
-	#[field]
-	pub invited_by: Uuid,
-	#[field(field_type = "text")]
-	pub invitee_email_or_subject: String,
-	#[field]
-	pub token_hash: Vec<u8>,
-	#[field]
-	pub owner_history_disclosure_accepted: bool,
-	#[field]
-	pub invitee_history_disclosure_accepted: bool,
-	#[field(null = true)]
-	pub accepted_by: Option<Uuid>,
-	#[field(null = true)]
-	pub accepted_at: Option<DateTime<Utc>>,
-	#[field]
-	pub expires_at: DateTime<Utc>,
-	#[field(null = true)]
-	pub revoked_at: Option<DateTime<Utc>>,
-	#[field]
-	pub created_at: DateTime<Utc>,
-	#[field]
-	pub updated_at: DateTime<Utc>,
-}
-write_row!(WorkspaceInvitations, id: field_id);
-workspace_rows!(WorkspaceInvitations, field_workspace_id);
 
 #[model(app_label = "workspaces", table_name = "uploads")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -157,6 +199,8 @@ pub struct Duties {
 	pub id: Uuid,
 	#[field]
 	pub workspace_id: Uuid,
+	#[field]
+	pub tenant_id: Uuid,
 	#[field(null = true)]
 	pub requester_identity_id: Option<Uuid>,
 	#[field(field_type = "text")]
@@ -210,6 +254,8 @@ pub struct DutyAdvanceConsents {
 	pub id: Uuid,
 	#[field]
 	pub workspace_id: Uuid,
+	#[field]
+	pub tenant_id: Uuid,
 	#[field]
 	pub duty_id: Uuid,
 	#[field]

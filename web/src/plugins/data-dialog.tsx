@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client";
 import { statusOf } from "../api/errors";
-import { queries } from "../api/queries";
+import { queries, refreshRegistry, registry } from "../api/queries";
 import type { Agent, Plugin } from "../api/types";
 import { ConfirmDialog, Loaded } from "../components/form";
 import {
@@ -11,52 +11,58 @@ import {
   Facts,
   Hint,
   Notice,
+  pairClass,
   Section,
 } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { NativeSelect } from "../components/ui/native-select";
 import { formatBytes, formatDateTime } from "../format";
+import { useTenant } from "../tenants/context";
 import { Field, localized, Modal, useCopy, useI18n } from "../ui";
-import { useWorkspace } from "../workspaces/context";
+import { orderWorkspaces } from "../workspaces/model";
 
 const text = localized(
   {
-    title: (name: string) => `Data of ${name}`,
-    keep: "Keep its data between Runs",
+    title: (name: string) => `Plugin storage: ${name}`,
+    keep: "Persist Plugin data across Runs",
     keepHelp:
-      "The saved version belongs to this Workspace, one Agent and this Plugin. When two Runs started from the same version, the later save is refused and that Run is told. The first save stays as it is.",
-    saved: "Saved version",
+      "Maintains one versioned snapshot per Workspace, Agent, and Plugin. Concurrent saves against a stale version fail with a conflict so earlier writes are never silently overwritten.",
+    saved: "Stored snapshot",
+    workspace: "Workspace",
+    noWorkspace: "You aren't a member of any Workspace in this Tenant.",
     agent: "Agent",
-    noAgent: "No Agent uses this Plugin yet.",
-    none: "This Agent has saved nothing yet.",
+    noAgent: "No Agents currently bind this Plugin.",
+    none: "No persisted data saved for this Agent yet.",
     version: "Version",
-    updated: "Saved",
-    files: "Files",
-    clear: "Delete saved data",
-    clearTitle: "Delete what this Agent saved?",
+    updated: "Last saved",
+    files: "Stored files",
+    clear: "Clear stored data",
+    clearTitle: "Clear this Agent's stored Plugin data?",
     clearBody:
-      "The next Run of this Agent starts without this data. Aidash deletes only the version you are looking at.",
+      "The next Run will start with empty Plugin storage. Only the currently displayed version will be cleared.",
     moved: (version: number) =>
-      `A Run saved version ${version} while you were looking, so nothing was deleted. Check it before you decide again.`,
+      `A Run saved v${version} while you were viewing this dialog, so deletion was aborted. Review the latest snapshot before retrying.`,
   },
   {
-    title: (name) => `${name} のデータ`,
-    keep: "Run が終わったあともデータを残す",
+    title: (name) => `保存データの管理: ${name}`,
+    keep: "Run 間でプラグインデータを永続化する",
     keepHelp:
-      "保存版は、このワークスペース・エージェント・プラグインの組ごとに 1 つです。2 つの Run が同じ版から始めた場合、後から保存しようとした Run には競合が伝わり、先に保存された内容はそのまま残ります。",
-    saved: "保存版",
+      "ワークスペース・エージェント・プラグインの組み合わせごとにバージョン付きで保存します。古いバージョンへの同時保存は競合エラーとなり、先行データを上書きしません。",
+    saved: "保存済みスナップショット",
+    workspace: "ワークスペース",
+    noWorkspace: "このテナント内に参加済みのワークスペースがありません。",
     agent: "エージェント",
-    noAgent: "このプラグインを使うエージェントはまだありません。",
-    none: "このエージェントは、まだ何も保存していません。",
-    version: "版",
-    updated: "保存日時",
-    files: "ファイル",
-    clear: "保存データを削除",
-    clearTitle: "このエージェントの保存データを削除しますか？",
+    noAgent: "このプラグインを利用しているエージェントはまだありません。",
+    none: "このエージェントの保存データはまだありません。",
+    version: "バージョン",
+    updated: "最終保存日時",
+    files: "保存ファイル一覧",
+    clear: "保存データを消去",
+    clearTitle: "このエージェントの保存データを消去しますか？",
     clearBody:
-      "このエージェントの次の Run は、データのない状態から始まります。削除されるのは、いま表示している版だけです。",
+      "次回の Run は空のストレージから開始されます。現在表示中のバージョンのみが消去対象です。",
     moved: (version) =>
-      `確認している間に Run が第 ${version} 版を保存したため、何も削除していません。内容を確かめてから、もう一度判断してください。`,
+      `確認中に別の Run が v${version} を保存したため、消去を中止しました。最新の内容を確認してから再実行してください。`,
   },
 );
 
@@ -70,19 +76,19 @@ export function PluginDataDialog({
 }) {
   const copy = useCopy(text);
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
-  const agents = useQuery(queries.agents(workspace.id));
+  const { tenant, administers } = useTenant();
+  const agents = useQuery(registry.agents(tenant.id));
   const keep = useMutation({
     mutationFn: (keeps_data: boolean) =>
-      api.plugins.enable(workspace.id, plugin.id, { keeps_data }),
-    onSettled: () => client.invalidateQueries(queries.plugins(workspace.id)),
+      api.plugins.enable(tenant.id, plugin.id, { keeps_data }),
+    onSettled: () => refreshRegistry(client, tenant.id, "plugins"),
   });
   return (
     <Modal title={copy.title(plugin.package.name)} close={close}>
       <div className="grid gap-1.5">
         <Check
           checked={plugin.keeps_data}
-          disabled={keep.isPending}
+          disabled={!administers || keep.isPending}
           onChange={(event) => keep.mutate(event.target.checked)}
         >
           {copy.keep}
@@ -106,7 +112,7 @@ export function PluginDataDialog({
   );
 }
 
-/** The saved version of each Agent that uses the Plugin, one at a time. */
+/** What one Agent saved in one Workspace, one of each at a time. */
 function SavedVersions({
   plugin,
   agents,
@@ -115,39 +121,71 @@ function SavedVersions({
   agents: Agent[];
 }) {
   const copy = useCopy(text);
+  const { workspaces, workspace } = useTenant();
+  const joined = orderWorkspaces(
+    workspaces.filter(({ is_member }) => is_member),
+  );
+  const [ws, setWs] = useState(workspace?.id);
   const [chosen, setChosen] = useState(agents[0]?.id);
   if (chosen === undefined) return <Hint>{copy.noAgent}</Hint>;
+  if (ws === undefined) return <Hint>{copy.noWorkspace}</Hint>;
   return (
     <>
-      <Field label={copy.agent}>
-        <NativeSelect
-          value={chosen}
-          onChange={(event) => setChosen(event.target.value)}
-        >
-          {agents.map((agent) => (
-            <option key={agent.id} value={agent.id}>
-              {agent.name}
-            </option>
-          ))}
-        </NativeSelect>
-      </Field>
-      <SavedData key={chosen} plugin={plugin} agent={chosen} />
+      <div className={pairClass}>
+        <Field label={copy.workspace}>
+          <NativeSelect
+            value={ws}
+            onChange={(event) => setWs(event.target.value)}
+          >
+            {joined.map(({ id, label }) => (
+              <option key={id} value={id}>
+                {label}
+              </option>
+            ))}
+          </NativeSelect>
+        </Field>
+        <Field label={copy.agent}>
+          <NativeSelect
+            value={chosen}
+            onChange={(event) => setChosen(event.target.value)}
+          >
+            {agents.map((agent) => (
+              <option key={agent.id} value={agent.id}>
+                {agent.name}
+              </option>
+            ))}
+          </NativeSelect>
+        </Field>
+      </div>
+      <SavedData
+        key={`${ws}:${chosen}`}
+        ws={ws}
+        plugin={plugin}
+        agent={chosen}
+      />
     </>
   );
 }
 
-function SavedData({ plugin, agent }: { plugin: string; agent: string }) {
+function SavedData({
+  ws,
+  plugin,
+  agent,
+}: {
+  ws: string;
+  plugin: string;
+  agent: string;
+}) {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
-  const query = queries.pluginData(workspace.id, agent, plugin);
+  const query = queries.pluginData(ws, agent, plugin);
   const saved = useQuery(query);
   /** The version the person asked to delete; a newer one is not theirs. */
   const [clearing, setClearing] = useState<number>();
   const clear = useMutation({
     mutationFn: (expected_version: number) =>
-      api.plugins.saveData(workspace.id, agent, plugin, {
+      api.plugins.saveData(ws, agent, plugin, {
         files: [],
         expected_version,
       }),

@@ -2,147 +2,154 @@ import { localized } from "../ui";
 
 export const workspaceCopy = localized(
   {
-    create: "New Shared Workspace",
-    createBody:
-      "Members of a Shared Workspace read every Task and Artifact in it, whenever they joined. Work that should stay private belongs in your Personal Workspace.",
-    name: "Name",
+    create: "Create Workspace",
+    createIn: (tenant: string) =>
+      `Created inside ${tenant}, sharing its Registry and Tenant Budget. Tasks, files, and Memory remain isolated from other Workspaces.`,
+    name: "Workspace name",
+    access: "Access level",
+    open: "Open",
+    openBody:
+      "All current and future Tenant Members can access this Workspace and view all its Tasks and Artifacts.",
+    restricted: "Restricted",
+    restrictedBody:
+      "Accessible only to explicitly added Members. Administrators can see the Workspace exists but must join with an audit record before reading content.",
+    budget: "Monthly Workspace Budget",
+    budgetHint:
+      "Optional cap in credits. Leave blank to rely solely on the Tenant Budget.",
     createAction: "Create Workspace",
-    title: "Workspace",
-    personalKind: "Personal Workspace",
-    sharedKind: "Shared Workspace",
-    ownerOnly: "Only the Owner can change these settings.",
-    general: "General",
+    nameOfWorkspace: "Workspace name",
     save: "Save",
     saved: "Saved",
-    dreaming: "Dreaming",
+    accessSave: "Update access",
+    accessWidens:
+      "I acknowledge that opening this Workspace exposes all prior Tasks and Artifacts to every Tenant Member.",
+    accessNarrows:
+      "Tenant Members not explicitly listed will lose access immediately, and Duties they requested will pause.",
+    accessNeedsJoin:
+      "Only an Administrator who is already a Member of this Workspace can switch it to Open, since doing so exposes all existing content.",
     dreamingBody:
-      "After a Task ends, Aidash extracts reusable notes into Memory. The notes are suggestions, and extracting them is paid from this Workspace's Budget.",
-    dreamingOn: "Learn from finished Tasks",
-    dreamingPersonal: "On by default in a Personal Workspace.",
+      "Dreaming automatically distills reusable Memory notes after Tasks complete. Notes act as suggestions and draw from Workspace and Tenant Budgets.",
+    dreamingOn: "Enable Dreaming on completed Tasks",
+    dreamingPersonal: "Enabled by default in Personal Tenants.",
     dreamingShared:
-      "Off until you turn it on. Notes can then draw on every Member's Tasks here.",
-    members: "Members",
-    membersBody:
-      "Everyone here reads every Task and Artifact. Only the Owner manages Members, Connections, Budget and Dreaming.",
-    membersPersonal:
-      "Nobody else can join a Personal Workspace. Create a Shared Workspace to work with others.",
-    owner: "Owner",
-    member: "Member",
+      "Disabled until an Administrator opts in. Once enabled, Dreaming may process any Member's Tasks in this Workspace.",
+    dreamingAdminsOnly:
+      "Only Tenant Owners and Administrators can modify this setting.",
+    people: "Members",
+    peopleRestricted:
+      "Only the Members listed below can view Tasks and Artifacts here. Add any Member from the Tenant.",
     you: "you",
-    joined: "Joined",
+    joined: "Added",
     remove: "Remove",
     removeTitle: (name: string) => `Remove ${name}`,
     removeBody:
-      "They lose access to every Task, file and Artifact here at once. Duties they requested stop until someone takes them over.",
-    removeAction: "Remove Member",
-    invite: "Invite someone",
-    inviteTitle: "Invite to this Workspace",
-    email: "Email address",
-    inviteDisclosure:
-      "I understand that this person will read every Task and Artifact already in this Workspace, including work from before they join.",
-    inviteHint:
-      "To share only future work, create a separate Shared Workspace instead.",
-    inviteAction: "Create invitation",
-    inviteReady: "Send this link to the person you invited",
-    inviteOnce:
-      "It works until the date below. They confirm the same disclosure before they join.",
-    inviteExpires: "Expires",
-    done: "Done",
-    transfer: "Transfer ownership",
-    transferBody:
-      "The new Owner manages Members, Connections, Budget and Dreaming. You stay as a Member.",
-    transferTo: "New Owner",
-    transferChoose: "Choose a Member",
-    transferNobody: "Invite someone before you transfer ownership.",
-    transferAction: "Transfer ownership",
+      "Access to Tasks, files, and Artifacts in this Workspace will end immediately, and their Duties here will pause until reassigned. Tenant membership is unaffected.",
+    removeAction: "Remove from Workspace",
+    leave: "Leave",
+    leaveTitle: (name: string) => `Leave ${name}`,
+    leaveBody:
+      "You will immediately lose access to Tasks, files, and Artifacts here, and Duties you requested will pause until reassigned. You remain in the Tenant.",
+    leaveAction: "Leave Workspace",
+    add: "Add member",
+    addTitle: "Add Member to Workspace",
+    addWho: "Member",
+    addChoose: "Select a Tenant Member",
+    addNobody:
+      "All Tenant Members are already in this Workspace. Invite new Members to the Tenant first.",
+    addDisclosure:
+      "I acknowledge that this person will be able to read all existing Tasks and Artifacts in this Workspace, including prior history.",
+    addAction: "Add member",
     delete: "Delete Workspace",
     deleteBody:
-      "Deletes every Task, Artifact, file, note, Collection and credential in this Workspace. It cannot be undone.",
+      "Permanently deletes all Tasks, Artifacts, files, Memory notes, Collections, and Duties in this Workspace. The Tenant and Registry remain intact. This cannot be undone.",
     deleteTitle: (name: string) => `Delete ${name}`,
-    deleteType: "Type the Workspace name to confirm",
-    deleteAction: "Delete for good",
-    inviteTitleAccept: "Join a Shared Workspace",
-    acceptBody:
-      "You were invited to a Shared Workspace. Its Members read each other's work there.",
-    acceptDisclosure:
-      "I understand that every Member reads all Tasks and Artifacts in this Workspace, including work published before they joined, and that this applies to my work there too.",
-    acceptPlan:
-      "Your ChatGPT Plan and your Personal Workspace are never used or opened there.",
-    acceptAction: "Join Workspace",
-    acceptGone:
-      "This invitation has expired or was already used. Ask the Owner for a new one.",
-    acceptLater: "Not now",
+    deleteType: "Enter the Workspace name to confirm deletion",
+    deleteAction: "Permanently delete",
+
+    joinTitle: "Membership required",
+    joinBody:
+      "This is a Restricted Workspace. As a Tenant Administrator you can see its metadata and Budget, but joining is required before viewing Tasks, files, or Memory. Joining adds you to the Member list and records an audit entry.",
+    joinDisclosure:
+      "I acknowledge that joining grants me read access to all existing Tasks, Artifacts, and Memory notes in this Workspace, and that this action is logged.",
+    joinAction: "Join Workspace",
+    joinCreated: "Created",
+    joinBudget: "Monthly Budget",
+    joinNoBudget: "No Workspace cap",
+    credits: (amount: string) => `${amount} credits`,
   },
   {
-    create: "共有ワークスペースを作成",
-    createBody:
-      "共有ワークスペースのメンバーは、参加した時期にかかわらず、中のタスクとアーティファクトをすべて読めます。非公開にしたい作業は個人用ワークスペースで行ってください。",
-    name: "名前",
+    create: "新規ワークスペース",
+    createIn: (tenant) =>
+      `${tenant} 内に作成され、テナントのレジストリと予算を共有します。タスク・ファイル・メモリは他のワークスペースから隔離されます。`,
+    name: "ワークスペース名",
+    access: "公開範囲",
+    open: "公開",
+    openBody:
+      "今後参加する人を含め、テナントの全メンバーがタスクと成果物を閲覧・利用できます。",
+    restricted: "限定公開",
+    restrictedBody:
+      "明示的に追加されたメンバーのみ閲覧できます。管理者は存在を確認できますが、中身を見るには監査記録付きで参加する必要があります。",
+    budget: "ワークスペース月間予算",
+    budgetHint:
+      "任意（単位: クレジット）。空欄の場合はテナント予算のみが上限となります。",
     createAction: "ワークスペースを作成",
-    title: "ワークスペース",
-    personalKind: "個人用ワークスペース",
-    sharedKind: "共有ワークスペース",
-    ownerOnly: "この設定を変更できるのはオーナーだけです。",
-    general: "一般",
+    nameOfWorkspace: "ワークスペース名",
     save: "保存",
     saved: "保存しました",
-    dreaming: "Dreaming",
+    accessSave: "公開範囲を更新",
+    accessWidens:
+      "公開に切り替えると、過去のタスクと成果物がテナントの全メンバーに閲覧可能になることを了承します。",
+    accessNarrows:
+      "メンバー一覧に含まれない人は即座にアクセスできなくなり、その人が依頼したデューティも停止します。",
+    accessNeedsJoin:
+      "全コンテンツが公開されるため、公開へ変更できるのはこのワークスペースに参加済みの管理者のみです。",
     dreamingBody:
-      "タスクが終わったあと、再利用できる知識をメモリーのノートとして抽出します。ノートは提案として扱われ、抽出の費用はこのワークスペースの予算から支払われます。",
-    dreamingOn: "終了したタスクから学習する",
-    dreamingPersonal: "個人用ワークスペースでは最初から有効です。",
+      "Dreaming はタスク完了後に再利用可能な知見をメモリノートとして抽出します。ノートは参考提案として扱われ、抽出コストはワークスペースおよびテナント予算から消費されます。",
+    dreamingOn: "完了タスクからの Dreaming を有効化",
+    dreamingPersonal: "個人テナントでは既定で有効です。",
     dreamingShared:
-      "オーナーが有効にするまで動きません。有効にすると、メンバー全員のタスクが学習の対象になります。",
-    members: "メンバー",
-    membersBody:
-      "メンバーは全員、中のタスクとアーティファクトをすべて読めます。メンバー、接続、予算、Dreaming を管理できるのはオーナーだけです。",
-    membersPersonal:
-      "個人用ワークスペースには誰も招待できません。ほかの人と作業するには共有ワークスペースを作成してください。",
-    owner: "オーナー",
-    member: "メンバー",
-    you: "あなた",
-    joined: "参加日",
-    remove: "外す",
-    removeTitle: (name) => `${name} を外す`,
+      "管理者が有効化するまで無効です。有効にすると、このワークスペース内の全メンバーのタスクが抽出対象になります。",
+    dreamingAdminsOnly: "この設定はテナントオーナーと管理者のみ変更できます。",
+    people: "メンバー",
+    peopleRestricted:
+      "ここに記載されたメンバーのみがタスクと成果物を閲覧できます。テナント内の任意のメンバーを追加できます。",
+    you: "自分",
+    joined: "追加日時",
+    remove: "除外",
+    removeTitle: (name) => `${name} を除外`,
     removeBody:
-      "この人は、中のタスク、ファイル、アーティファクトをすぐに開けなくなります。この人が依頼した職務は、誰かが引き継ぐまで停止します。",
-    removeAction: "メンバーから外す",
-    invite: "招待する",
-    inviteTitle: "このワークスペースに招待",
-    email: "メールアドレス",
-    inviteDisclosure:
-      "この人が、参加前の作業も含めて、このワークスペースのタスクとアーティファクトをすべて読めるようになることを理解しました。",
-    inviteHint:
-      "これからの作業だけを共有したい場合は、別の共有ワークスペースを作成してください。",
-    inviteAction: "招待を作成",
-    inviteReady: "このリンクを招待した人に送ってください",
-    inviteOnce:
-      "下の期限まで使えます。相手も参加前に、同じ公開範囲を確認します。",
-    inviteExpires: "期限",
-    done: "閉じる",
-    transfer: "所有権の移譲",
-    transferBody:
-      "新しいオーナーがメンバー、接続、予算、Dreaming を管理します。あなたはメンバーとして残ります。",
-    transferTo: "新しいオーナー",
-    transferChoose: "メンバーを選択",
-    transferNobody: "所有権を移すには、先に誰かを招待してください。",
-    transferAction: "所有権を移譲",
-    delete: "ワークスペースの削除",
+      "このワークスペース内のタスク・ファイル・成果物へのアクセスが即座に失効し、依頼済みのデューティは引き継がれるまで停止します。テナント自体には所属したまま残ります。",
+    removeAction: "ワークスペースから除外",
+    leave: "退出",
+    leaveTitle: (name) => `${name} から退出`,
+    leaveBody:
+      "このワークスペース内のタスク・ファイル・成果物へのアクセスが即座に失効し、あなたが依頼したデューティは引き継がれるまで停止します。テナント自体には所属したまま残ります。",
+    leaveAction: "ワークスペースから退出",
+    add: "メンバーを追加",
+    addTitle: "ワークスペースへ追加",
+    addWho: "対象メンバー",
+    addChoose: "テナントメンバーを選択",
+    addNobody:
+      "テナント内の全メンバーが参加済みです。先にテナントへ新しいメンバーを招待してください。",
+    addDisclosure:
+      "追加するユーザーが、過去の履歴を含めこのワークスペース内の全タスクと成果物を閲覧できることを了承します。",
+    addAction: "メンバーを追加",
+    delete: "ワークスペースを削除",
     deleteBody:
-      "このワークスペースのタスク、アーティファクト、ファイル、ノート、コレクション、認証情報をすべて削除します。元に戻せません。",
+      "このワークスペース内の全タスク・成果物・ファイル・メモリノート・コレクション・デューティを完全に削除します。テナントとレジストリは影響を受けません。この操作は取り消せません。",
     deleteTitle: (name) => `${name} を削除`,
-    deleteType: "確認のためワークスペースの名前を入力してください",
-    deleteAction: "完全に削除",
-    inviteTitleAccept: "共有ワークスペースに参加",
-    acceptBody:
-      "共有ワークスペースに招待されています。メンバーは互いの作業を読むことができます。",
-    acceptDisclosure:
-      "メンバー全員が、参加前に公開されたものも含めて、このワークスペースのタスクとアーティファクトをすべて読めること、そしてここでの自分の作業も同じように読まれることを理解しました。",
-    acceptPlan:
-      "あなたの ChatGPT Plan や個人用ワークスペースが、そこで使われたり開かれたりすることはありません。",
-    acceptAction: "参加する",
-    acceptGone:
-      "この招待は期限切れか、すでに使われています。オーナーに新しい招待を依頼してください。",
-    acceptLater: "今は参加しない",
+    deleteType: "削除を確定するにはワークスペース名を入力してください",
+    deleteAction: "完全に削除する",
+
+    joinTitle: "ワークスペースへの参加が必要です",
+    joinBody:
+      "ここは限定公開ワークスペースです。テナント管理者として基本情報と予算は確認できますが、タスク・ファイル・メモリを閲覧するには参加が必要です。参加するとメンバー一覧に表示され、監査ログに記録されます。",
+    joinDisclosure:
+      "参加することで過去の履歴を含め全タスク・成果物・メモリノートが閲覧可能になること、および参加操作が監査ログに記録されることを了承します。",
+    joinAction: "同意して参加",
+    joinCreated: "作成日時",
+    joinBudget: "月間予算",
+    joinNoBudget: "個別上限なし",
+    credits: (amount) => `${amount} クレジット`,
   },
 );

@@ -5,7 +5,7 @@ use aidash_domain::identity::Principal;
 use aidash_integrations::oidc;
 use app::{
 	sign_in::{Callback, Service},
-	workspaces::token_hash,
+	tenants::token_hash,
 };
 use http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
 
@@ -431,9 +431,15 @@ pub(crate) async fn auth(store: &Store, outside: &mut OutsideTx, req: &Request) 
 		}
 		("GET", "/api/session") => {
 			let who = profile(store, outside, req).await?;
-			Reply::json(
-				json!({"identity_id":who.id,"display_name":who.display_name,"email":who.verified_email}),
-			)?
+			let (tenant, workspace) =
+				app::tenants::first_login(outside, store, who.id.into(), Utc::now()).await?;
+			Reply::json(json!({
+				"identity_id": who.id,
+				"display_name": who.display_name,
+				"email": who.verified_email,
+				"default_tenant_id": tenant.id,
+				"default_workspace_id": workspace.id,
+			}))?
 		}
 		("POST", "/auth/logout" | "/auth/logout-all") => {
 			let who = profile(store, outside, req).await?;

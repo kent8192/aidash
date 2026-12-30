@@ -1,5 +1,8 @@
 use super::*;
-use crate::{database::test_root, testing::workspace};
+use crate::{
+	database::test_root,
+	testing::{connect, hire, in_tenant, tenant_of, workspace},
+};
 use aidash_application::{
 	duties::PollSettlement,
 	memory::Dreaming,
@@ -10,7 +13,7 @@ use aidash_application::{
 	workspaces::Settings,
 };
 use aidash_domain::{
-	ConnectionScope, NoteContent,
+	NoteContent,
 	consent::CallEffect,
 	duties::{Definition, EventOutcome},
 	memory::{
@@ -19,27 +22,11 @@ use aidash_domain::{
 		lookup::Lookup,
 	},
 	registry::bindings::QualifiedRef,
-	task::{AgentRef, GoalText, NewTask, specialist::NewSpecialist},
+	task::{GoalText, NewTask},
 };
 use chrono::Duration;
 use http::StatusCode;
 use serde_json::json;
-
-fn register(state: &mut WorkspaceState, now: Time) -> aidash_application::Result<AgentRef> {
-	state.register_agent(
-		state.workspace.owner_identity_id,
-		NewSpecialist {
-			agent: AgentRef {
-				agent_id: "analyst".into(),
-				agent_version: "1.0.0".into(),
-			},
-			name: "Analyst".into(),
-			instructions: "Analyze reports".into(),
-			uses: Default::default(),
-		},
-		now,
-	)
-}
 
 fn request(method: &str, body: &[u8]) -> Request {
 	Request {
@@ -186,9 +173,9 @@ async fn sections_stay_editable_after_synthesis_and_after_clearing() {
 	let (_fixture, store, ws, owner) = workspace().await;
 	let by = Principal::Person(owner);
 	test_root(async |outside| {
+		let agent = hire(&store, outside, ws, "analyst", "Analyze reports").await;
 		let (auth, first, second) = store
 			.transact(outside, ws, |state, now| {
-				let agent = register(state, now)?;
 				let task = state.start_task(
 					NewTask {
 						id: Uuid::new_v4().into(),
@@ -211,8 +198,7 @@ async fn sections_stay_editable_after_synthesis_and_after_clearing() {
 					},
 					now,
 				)?;
-				let Dreaming::Started(run) = state.start_dreaming(task, agent, true, 1, now)?
-				else {
+				let Dreaming::Started(run) = state.start_dreaming(task, now)? else {
 					panic!("Expected learning")
 				};
 				let auth = state.acquire(task, run, "learner", Duration::minutes(5), now)?;
@@ -368,25 +354,12 @@ async fn malformed_watcher_output_settles_once_and_the_next_poll_can_start_work(
 	}))
 	.unwrap();
 	test_root(async |outside| {
-		let access = store
-			.transact(outside, ws, |state, now| {
-				register(state, now)?;
-				state.add_connection(
-					owner,
-					ConnectionScope {
-						connection_id: connection,
-						workspace_id: ws,
-						destinations: ["example.org".into()].into(),
-						operations: ["read".into()].into(),
-						revoked_at: None,
-					},
-				)?;
-				state.access(owner)
-			})
-			.await
-			.unwrap();
+		hire(&store, outside, ws, "analyst", "Analyze reports").await;
+		connect(&store, outside, ws, connection, "example.org", "read").await;
+		let access = in_tenant(&store, outside, ws, |state, _| state.access(owner)).await;
 		let version = ScriptVersion {
-			workspace_id: ws,
+			tenant_id: access.tenant_id(),
+			description: "List new builds".into(),
 			id: script,
 			reference: QualifiedRef {
 				id: "poll".into(),
@@ -506,7 +479,7 @@ async fn malformed_watcher_output_settles_once_and_the_next_poll_can_start_work(
 
 #[tokio::test]
 async fn webhook_enable_reveals_once_and_receipt_binds_body_and_signing_version() {
-	use aidash_application::duties::{ManagedWebhookSecrets, Webhooks};
+	use aidash_application::duties::{DutyWebhook, ManagedWebhookSecrets, Webhooks};
 	use hmac::{Hmac, Mac};
 	use serde_json::Value;
 	use std::sync::Arc;
@@ -525,6 +498,7 @@ async fn webhook_enable_reveals_once_and_receipt_binds_body_and_signing_version(
 		"trigger":{"trigger_kind":"webhook","trigger_config":{}}
 	}))
 	.unwrap();
+	let reviewed = || duties::Reviewed::read(json!(definition)).unwrap();
 	test_root(async |outside| {
 		let actor = member(owner);
 		let review = request("POST", &serde_json::to_vec(&definition).unwrap());
@@ -532,7 +506,9 @@ async fn webhook_enable_reveals_once_and_receipt_binds_body_and_signing_version(
 			.await
 			.unwrap();
 		let draft: Value = serde_json::from_slice(&draft.body).unwrap();
-		assert_eq!(draft["definition"], json!(definition));
+		let mut shown = json!(definition);
+		shown["max_concurrency"] = json!(definition.limits().max_concurrency);
+		assert_eq!(draft["definition"], shown);
 		let raw = draft["id"].as_str().unwrap();
 		let id = raw.parse().unwrap();
 		let path = ["duties", raw, "enable"];
@@ -554,7 +530,7 @@ async fn webhook_enable_reveals_once_and_receipt_binds_body_and_signing_version(
 		assert_eq!(reply.headers["cache-control"], "no-store");
 		let enabled: Value = serde_json::from_slice(&reply.body).unwrap();
 		let secret = enabled["webhook_secret"].as_str().unwrap();
-		let repeated = webhook::enable(&store, outside, owner, ws, id, definition.clone())
+		let repeated = webhook::enable(&store, outside, owner, ws, id, reviewed())
 			.await
 			.unwrap();
 		let repeated: Value = serde_json::from_slice(&repeated.body).unwrap();
@@ -601,7 +577,7 @@ async fn webhook_enable_reveals_once_and_receipt_binds_body_and_signing_version(
 			.await
 			.unwrap();
 		assert_eq!(store.worker_demand(outside).await.unwrap().due_duties, 0);
-		let renewed = webhook::enable(&managed, outside, owner, ws, id, definition)
+		let renewed = webhook::enable(&managed, outside, owner, ws, id, reviewed())
 			.await
 			.unwrap();
 		let renewed: Value = serde_json::from_slice(&renewed.body).unwrap();
@@ -621,6 +597,11 @@ async fn webhook_enable_reveals_once_and_receipt_binds_body_and_signing_version(
 		);
 		webhook(&managed, outside, ws, id, &req).await.unwrap();
 		let keys = signing::Keys(store.clone());
+		let hook = DutyWebhook {
+			tenant_id: tenant_of(&store, outside, ws).await,
+			workspace_id: ws,
+			duty_id: id,
+		};
 		let webhooks = Webhooks {
 			repository: &store,
 			secrets: &keys,
@@ -634,30 +615,30 @@ async fn webhook_enable_reveals_once_and_receipt_binds_body_and_signing_version(
 		mac.update(&req.body);
 		let signature = format!("sha256={:x}", mac.finalize().into_bytes());
 		assert!(
-			keys.verify(ws, id, "3", &req.body, Some(&signature))
+			keys.verify(hook, "3", &req.body, Some(&signature))
 				.await
 				.unwrap()
 		);
 		let staged = keys
-			.add_version(outside, ws, id, &"staged".into())
+			.add_version(outside, hook, &"staged".into())
 			.await
 			.unwrap();
-		keys.destroy(outside, ws, id, &staged).await.unwrap();
-		assert!(keys.destroy(outside, ws, id, "3").await.is_err());
-		keys.disable(outside, ws, id, "3").await.unwrap();
+		keys.destroy(outside, hook, &staged).await.unwrap();
+		assert!(keys.destroy(outside, hook, "3").await.is_err());
+		keys.disable(outside, hook, "3").await.unwrap();
 		assert!(
 			!keys
-				.verify(ws, id, "3", &req.body, Some(&signature))
+				.verify(hook, "3", &req.body, Some(&signature))
 				.await
 				.unwrap()
 		);
-		keys.delete(outside, ws, id).await.unwrap();
+		keys.delete(outside, hook).await.unwrap();
 	})
 	.await;
 }
 
 #[tokio::test]
-async fn a_busy_duty_keeps_distinct_events_and_coalesces_only_the_configured_key() {
+async fn a_busy_duty_keeps_distinct_events_and_its_tasks_have_the_reviewed_concurrency() {
 	use aidash_domain::duties::EventInput;
 	let (_fixture, store, ws, owner) = workspace().await;
 	let definition: Definition = serde_json::from_value(json!({
@@ -667,16 +648,44 @@ async fn a_busy_duty_keeps_distinct_events_and_coalesces_only_the_configured_key
 	}))
 	.unwrap();
 	test_root(async |outside| {
-		let id = store
-			.transact(outside, ws, |state, now| {
-				let first = register(state, now - Duration::minutes(1))?;
-				let mut next = state.agents[&first].definition.clone();
-				next.agent.agent_version = "2.0.0".into();
-				state.register_agent(owner, next, now)?;
-				let id = state.draft_duty(Principal::Person(owner), definition.clone(), now)?;
-				state.enable_duty(owner, id, &definition, now)?;
-				Ok(id)
-			})
+		let first = hire(&store, outside, ws, "analyst", "Analyze reports").await;
+		in_tenant(&store, outside, ws, |state, now| {
+			let mut next = state.registry.agents[&first].definition.clone();
+			next.agent.agent_version = "2.0.0".into();
+			state.register_agent(owner, next, now)
+		})
+		.await;
+		let actor = member(owner);
+		let post = |body: &serde_json::Value| request("POST", &serde_json::to_vec(body).unwrap());
+		let mut narrow = json!(definition);
+		narrow["max_concurrency"] = json!(1);
+		assert!(matches!(
+			handle(&store, outside, &actor, ws, &["duties"], &post(&narrow)).await,
+			Err(Error::Unprocessable(_))
+		));
+		let mut review = json!(definition);
+		review["max_concurrency"] = json!(5);
+		let draft = handle(&store, outside, &actor, ws, &["duties"], &post(&review))
+			.await
+			.unwrap();
+		let draft: serde_json::Value = serde_json::from_slice(&draft.body).unwrap();
+		assert_eq!(draft["definition"]["max_concurrency"], 5);
+		let id: aidash_domain::ids::DutyId = draft["id"].as_str().unwrap().parse().unwrap();
+		let raw = id.to_string();
+		let path = ["duties", &raw, "enable"];
+		assert!(matches!(
+			handle(
+				&store,
+				outside,
+				&actor,
+				ws,
+				&path,
+				&post(&json!(definition))
+			)
+			.await,
+			Err(Error::Conflict(_))
+		));
+		handle(&store, outside, &actor, ws, &path, &post(&review))
 			.await
 			.unwrap();
 		for (key, file) in [("a1", "a"), ("b1", "b"), ("c1", "c"), ("b2", "b")] {
@@ -715,6 +724,7 @@ async fn a_busy_duty_keeps_distinct_events_and_coalesces_only_the_configured_key
 					assert_eq!(active.agents.len(), 1);
 					assert_eq!(active.agents[0].agent_version, "2.0.0");
 					let current = &active.task;
+					assert_eq!(current.max_concurrency, 5);
 					assert!(open.next().is_none());
 					let event = pending
 						.iter()

@@ -1,168 +1,297 @@
-import { useQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { useIsMutating, useQuery } from "@tanstack/react-query";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from "react";
+import { toast } from "sonner";
 import { queries } from "../api/queries";
-import { decisionsByTask } from "../approvals/model";
-import { Notice } from "../components/patterns";
+import type { Approval } from "../api/types";
+import { approvalWords } from "../approvals/copy";
+import { Decision } from "../approvals/decision";
+import { decisionOf } from "../approvals/model";
+import { Alert, Dot, Hint, Notice } from "../components/patterns";
 import { Button } from "../components/ui/button";
-import { localized, useCopy } from "../ui";
+import { formatDateTime, formatRelative } from "../format";
+import { localized, useCopy, useI18n } from "../ui";
+import { useNow } from "../use-now";
 import { useWorkspace } from "../workspaces/context";
-import { openQuestion, type JudgeQuestion } from "./candidates-model";
+import { ContinueAnswer, JudgeAnswer, RunAnswer } from "./answers";
+import { cardNamed, type Card } from "./attention-model";
+import { BudgetAnswer } from "./budget-answer";
 import { useTask } from "./context";
-import { attentionOf, mayDecide } from "./model";
-import { AnswerDialog, ContinueDialog } from "./respond-dialogs";
+import { answerKey } from "./model";
+import { useAttention } from "./use-attention";
 
 const text = localized(
   {
-    approvals: (count: number) =>
-      count === 1
-        ? "One external call of this Task waits for a decision."
-        : `${count} external calls of this Task wait for a decision.`,
-    openApprovals: "Open approvals",
-    judge: "The Goal judge needs an answer",
-    judgeHelp:
-      "The Requester or the Owner answers here; a message in the conversation does not count as the answer. The answer settles the question, not the Goal: the judge still decides whether it is met.",
-    answer: "Answer",
-    revise: "Revise Goal",
-    judgments: (count: number) =>
-      `This Task has used all ${count} of its judgments. No result can be accepted until more are allowed.`,
-    reviews:
-      "Every Agent left the Task, and the ones that looked again found nothing more to do. Fresh Agents start only when more rounds are allowed.",
-    waiting:
-      "This Task waits for its Requester. Read the latest question in the conversation.",
-    othersDecide: "Only the Requester or the Owner can continue it.",
-    continue: "Continue Task",
+    label: "Action required",
+    kinds: {
+      judge_question: "Goal Judge needs your input",
+      run_question: (name: string) => `Question from ${name}`,
+      limit: "Task limit reached",
+      paused: "Task paused for input",
+      budget: "Budget limit reached",
+    },
+    more: (count: number) => `+${count} more`,
+    next: "Next",
+    gone: "This item was resolved while open.",
+    withdrawn: "It was withdrawn; no action is needed.",
+    close: "Dismiss",
+    settledBefore: "The item you navigated to has already been resolved.",
+    unread: "Unable to load pending action items.",
   },
   {
-    approvals: (count) =>
-      `このタスクの外部操作 ${count} 件が判断を待っています。`,
-    openApprovals: "承認を開く",
-    judge: "ゴール判定者からの質問",
-    judgeHelp:
-      "依頼者かワークスペースのオーナーが、ここから回答します。会話に書いただけでは回答になりません。回答で決まるのは質問の答えだけで、ゴールを満たしたかどうかは引き続き判定者が判断します。",
-    answer: "回答する",
-    revise: "ゴールを改訂",
-    judgments: (count) =>
-      `判定の上限 ${count} 回を使い切りました。回数を増やすまで、結果は採用できません。`,
-    reviews:
-      "すべてのエージェントがタスクを離れ、見直しでも追加の作業は見つかりませんでした。新しいエージェントが作業を始めるのは、見直しの回数を増やしたときだけです。",
-    waiting:
-      "このタスクは依頼者の返答を待っています。会話の最新の質問を確認してください。",
-    othersDecide: "続けられるのは、依頼者かワークスペースのオーナーだけです。",
-    continue: "タスクを続ける",
+    label: "対応が必要な項目",
+    kinds: {
+      judge_question: "ゴール判定からの確認",
+      run_question: (name) => `${name} からの質問`,
+      limit: "実行上限に到達",
+      paused: "入力待ちで一時停止中",
+      budget: "予算の上限に到達",
+    },
+    more: (count) => `ほか ${count} 件`,
+    next: "次へ",
+    gone: "表示中にこの項目は解決されました。",
+    withdrawn: "取り下げられたため、対応は不要です。",
+    close: "閉じる",
+    settledBefore: "指定された項目はすでに対応済みです。",
+    unread: "要対応項目の読み込みに失敗しました。",
   },
 );
 
-/** What this Task waits for a person to do, above all of its views. */
-export function AttentionList() {
+/** How long the server may take to wake what an answer released. */
+const RELEASE_MS = 15_000;
+/** Too short to notice, and longer than the gap in a double click. */
+const SETTLE_MS = 500;
+
+/**
+ * What the Task waits for, one thing at a time, right above the message box.
+ * `named` is what the person came for, by the id that the Inbox gave it.
+ */
+export function AttentionCards({ named }: { named?: string }) {
   const copy = useCopy(text);
-  const { workspace, identity } = useWorkspace();
-  const { task, open, requester, reviseGoal } = useTask();
-  const [answering, setAnswering] = useState<JudgeQuestion>();
-  const [continuing, setContinuing] = useState(false);
-  const approvals = useQuery(queries.approvals(workspace.id)).data ?? [];
-  // A question can stay open while the judge takes up another submission.
-  const candidates = useQuery({
-    ...queries.candidates(workspace.id, task.id, open),
-    enabled: open,
-  });
-  const judgments = useQuery({
-    ...queries.judgments(workspace.id, task.id, open),
-    enabled: open,
-  });
-  const reasons = attentionOf(task, {
-    approvals: decisionsByTask(approvals).get(task.id) ?? 0,
-    question:
-      candidates.isPending || judgments.isPending
-        ? undefined
-        : openQuestion(candidates.data ?? [], judgments.data ?? []),
-  });
-  const decides = mayDecide(task, workspace, identity);
+  const { task } = useTask();
+  const now = useNow(5_000);
+  const { cards: all, complete, retry } = useAttention();
+  const answering = useIsMutating({ mutationKey: answerKey(task.id) }) > 0;
+  const box = useRef<HTMLDivElement>(null);
+  const [held, setHeld] = useState<Card>();
+  /** Whether the person did anything with the card they have in front. */
+  const [touched, setTouched] = useState(false);
+  const [reached, setReached] = useState<string>();
+  const [answered, setAnswered] = useState<{ key: string; at: number }>();
+  const hold = (card: Card | undefined) => {
+    setHeld(card);
+    setTouched(false);
+  };
+
+  if (answered && !all.some(({ key }) => key === answered.key))
+    setAnswered(undefined);
+  // What was answered stays away while the Runs behind it wake up.
+  const cards = all.filter(
+    ({ key }) => key !== answered?.key || now - answered.at > RELEASE_MS,
+  );
+  const wanted = named === reached ? undefined : cardNamed(cards, named);
+  if (wanted) setReached(named);
+  const front = wanted ?? held;
+  const live = cards.find(({ key }) => key === front?.key);
+  // A card that someone settles meanwhile must not make room for another one
+  // right under the pointer, or take a half-written answer with it.
+  const gone = !live && touched && held !== undefined;
+  const shown = live ?? (gone ? held : cards[0]);
+  if (shown?.key !== held?.key) hold(shown);
+
+  const finish = (done?: string) => {
+    if (done) toast.success(done);
+    if (shown) setAnswered({ key: shown.key, at: Date.now() });
+    hold(undefined);
+    box.current?.focus();
+  };
+  const next = () => {
+    const at = cards.findIndex(({ key }) => key === shown?.key);
+    hold(cards[(at + 1) % cards.length]);
+  };
+  const others = cards.length - (live ? 1 : 0);
+  const missed =
+    named !== undefined && named !== reached && complete && !wanted;
   return (
-    <>
-      {reasons.length > 0 && (
-        <div className="grid gap-2 border-b border-border px-4 py-3 md:px-6">
-          {reasons.map((reason) => {
-            switch (reason.kind) {
-              case "approvals":
-                return (
-                  <Notice key={reason.kind} tone="warning" role="status">
-                    {copy.approvals(reason.count)}{" "}
-                    <Link
-                      to="/w/$ws/approvals"
-                      params={{ ws: workspace.id }}
-                      className="font-medium underline underline-offset-2"
+    <div
+      ref={box}
+      tabIndex={-1}
+      className="max-h-[min(30rem,55dvh)] shrink-0 overflow-y-auto border-t border-border bg-surface px-4 outline-none empty:hidden md:px-6"
+    >
+      {(retry || missed || shown) && (
+        <div className="grid min-w-0 gap-3 py-3">
+          {retry && <Alert retry={retry}>{copy.unread}</Alert>}
+          {missed && <Hint role="status">{copy.settledBefore}</Hint>}
+          {shown && (
+            <CardFrame
+              key={shown.key}
+              card={shown}
+              touch={() => setTouched(true)}
+              others={
+                others > 0 && (
+                  <span className="ml-auto flex items-center gap-1.5">
+                    <span className="text-xs text-faint">
+                      {copy.more(others)}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={next}
                     >
-                      {copy.openApprovals}
-                    </Link>
-                  </Notice>
-                );
-              case "judge_question":
-                return (
-                  <Notice key={reason.kind} tone="warning" role="status">
-                    <p className="font-semibold">{copy.judge}</p>
-                    <p className="mt-1 whitespace-pre-wrap text-[13px] text-foreground">
-                      {reason.question}
-                    </p>
-                    <p className="mt-1 whitespace-pre-wrap">{reason.reason}</p>
-                    <p className="mt-1">{copy.judgeHelp}</p>
-                    {decides && (
-                      <div className="mt-2 flex flex-wrap gap-2">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => setAnswering(reason)}
-                        >
-                          {copy.answer}
-                        </Button>
-                        {requester && (
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => reviseGoal()}
-                          >
-                            {copy.revise}
-                          </Button>
-                        )}
-                      </div>
-                    )}
-                  </Notice>
-                );
-              case "paused":
-                return (
-                  <Notice key={reason.kind} tone="warning" role="status">
-                    {reason.judgments && (
-                      <p>{copy.judgments(task.max_judgment_attempts)}</p>
-                    )}
-                    {reason.reviews && <p>{copy.reviews}</p>}
-                    {!reason.judgments && !reason.reviews && (
-                      <p>{copy.waiting}</p>
-                    )}
-                    {decides ? (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="mt-2"
-                        onClick={() => setContinuing(true)}
-                      >
-                        {copy.continue}
-                      </Button>
-                    ) : (
-                      <p>{copy.othersDecide}</p>
-                    )}
-                  </Notice>
-                );
-            }
-          })}
+                      {copy.next}
+                    </Button>
+                  </span>
+                )
+              }
+              gone={gone && !answering}
+              close={() => finish()}
+            >
+              <Answer card={shown} finish={finish} />
+            </CardFrame>
+          )}
         </div>
       )}
-      {answering && (
-        <AnswerDialog asked={answering} close={() => setAnswering(undefined)} />
+    </div>
+  );
+}
+
+function Answer({
+  card,
+  finish,
+}: {
+  card: Card;
+  finish: (done?: string) => void;
+}): ReactElement {
+  switch (card.kind) {
+    case "decision":
+      return <Decision approval={card.approval} finish={finish} />;
+    case "judge_question":
+      return <JudgeAnswer asked={card.asked} finish={finish} />;
+    case "run_question":
+      return <RunAnswer asked={card.asked} finish={finish} />;
+    case "paused":
+      return <ContinueAnswer used={card.used} finish={finish} />;
+    case "budget":
+      return <BudgetAnswer finish={finish} />;
+  }
+}
+
+function useTitle(card: Card): string {
+  const copy = useCopy(text);
+  const words = useCopy(approvalWords);
+  const { runName } = useTask();
+  switch (card.kind) {
+    case "decision":
+      return words.decision[decisionOf(card.approval) ?? "outcome"];
+    case "judge_question":
+      return copy.kinds.judge_question;
+    case "run_question":
+      return copy.kinds.run_question(
+        card.asked.author_kind === "run" ? runName(card.asked.author_id) : "",
+      );
+    case "paused":
+      return card.used.judgments || card.used.reviews
+        ? copy.kinds.limit
+        : copy.kinds.paused;
+    case "budget":
+      return copy.kinds.budget;
+  }
+}
+
+function CardFrame({
+  card,
+  others,
+  gone,
+  touch,
+  close,
+  children,
+}: {
+  card: Card;
+  others: ReactNode;
+  /** Whether it was settled while the person had it open. */
+  gone: boolean;
+  touch: () => void;
+  close: () => void;
+  children: ReactNode;
+}) {
+  const copy = useCopy(text);
+  const { locale } = useI18n();
+  const now = useNow(30_000);
+  const title = useTitle(card);
+  // A click that was meant for what stood here a moment ago does nothing.
+  const [settled, setSettled] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(true), SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  return (
+    <section aria-label={title} className="grid min-w-0 gap-3">
+      <header className="flex min-h-7 flex-wrap items-center gap-x-2.5 gap-y-1">
+        <Dot tone="warning" />
+        <h2 role="status" className="text-[13px] font-semibold">
+          {title}
+        </h2>
+        <time
+          dateTime={card.since}
+          title={formatDateTime(card.since, locale)}
+          className="text-[11px] text-faint"
+        >
+          {formatRelative(card.since, now, locale)}
+        </time>
+        {others}
+      </header>
+      {gone && (
+        <Notice role="status" tone="warning">
+          <p>
+            {copy.gone}
+            {card.kind === "decision" && <Became approval={card.approval} />}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="mt-2"
+            onClick={close}
+          >
+            {copy.close}
+          </Button>
+        </Notice>
       )}
-      {continuing && <ContinueDialog close={() => setContinuing(false)} />}
+      <fieldset
+        aria-label={copy.label}
+        disabled={!settled || gone}
+        onPointerDown={touch}
+        onFocus={touch}
+        className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3"
+      >
+        {children}
+      </fieldset>
+    </section>
+  );
+}
+
+/** What someone else decided about a call. */
+function Became({ approval }: { approval: Approval }) {
+  const copy = useCopy(text);
+  const words = useCopy(approvalWords);
+  const { workspace } = useWorkspace();
+  const now = useQuery(queries.approvals(workspace.id)).data?.find(
+    ({ id }) => id === approval.id,
+  );
+  return (
+    <>
+      {" "}
+      {!now
+        ? copy.withdrawn
+        : now.kind === "consent"
+          ? words.consent[now.status]
+          : words.operation[now.state]}
     </>
   );
 }

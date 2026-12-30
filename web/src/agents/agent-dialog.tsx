@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { useState } from "react";
 import { DefaultTools, removedDefaults } from "../agent-bindings";
 import { api } from "../api/client";
-import { queries } from "../api/queries";
+import { refreshRegistry, registry } from "../api/queries";
+import type { Agent, AgentEngine } from "../api/types";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
 import {
   Check,
@@ -10,143 +11,115 @@ import {
   formClass,
   Group,
   Hint,
-  Notice,
-  pairClass,
 } from "../components/patterns";
 import { Input } from "../components/ui/input";
-import { NativeSelect } from "../components/ui/native-select";
 import { Textarea } from "../components/ui/textarea";
-import { Field, localized, Modal, useCopy } from "../ui";
-import { useWorkspace } from "../workspaces/context";
-import { usableModels } from "../workspaces/model";
+import { useTenant } from "../tenants/context";
+import { usesPersonalSignIn } from "../tenants/model";
+import { Field, Modal, useCopy } from "../ui";
+import { agentCopy } from "./copy";
+import { engineOf } from "./engine";
+import { engineDraft, EngineFields } from "./engine-fields";
 
-const text = localized(
-  {
-    title: "New Agent",
-    name: "Name",
-    model: "Model",
-    choose: "Choose…",
-    noModel: "Add a model before you create an Agent.",
-    toModels: "Open Connections and models",
-    description: "What it is good at",
-    descriptionHint:
-      "Other Agents read this when they look for help. It gives no authority over them.",
-    instructions: "Instructions",
-    instructionsHint:
-      "How it should work. It chooses its own part of each Task, so describe skill and style, not a fixed job.",
-    skills: "Skills",
-    noSkills: "This Workspace has no Skills yet.",
-    plugins: "Plugins",
-    noPlugins: "No Plugin is enabled in this Workspace.",
-    tools: "Default tools",
-    create: "Create Agent",
-  },
-  {
-    title: "新しいエージェント",
-    name: "名前",
-    model: "モデル",
-    choose: "選択してください",
-    noModel: "エージェントを作る前に、モデルを追加してください。",
-    toModels: "接続とモデルを開く",
-    description: "得意なこと",
-    descriptionHint:
-      "ほかのエージェントが協力相手を探すときに読みます。相手に指示する権限は生まれません。",
-    instructions: "指示",
-    instructionsHint:
-      "作業の進め方を書きます。各タスクで何を受け持つかは自分で決めるので、固定の担当ではなく、技能や進め方を書いてください。",
-    skills: "スキル",
-    noSkills: "このワークスペースにはまだスキルがありません。",
-    plugins: "プラグイン",
-    noPlugins: "このワークスペースで有効なプラグインはありません。",
-    tools: "既定のツール",
-    create: "エージェントを作成",
-  },
-);
-
-/** One more peer that Tasks of the Workspace can bring in. */
-export function AgentDialog({ close }: { close: () => void }) {
-  const copy = useCopy(text);
+/**
+ * One more peer for the Workspaces of a Tenant, or the next version of one.
+ * An Agent on an internal Model and one on an External Agent are made alike.
+ */
+export function AgentDialog({
+  agent,
+  close,
+}: {
+  /** The Agent to change; without one the dialog makes a new one. */
+  agent?: Agent;
+  close: () => void;
+}) {
+  const copy = useCopy(agentCopy);
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
-  const models = useQuery(queries.models(workspace.id));
-  const usable = usableModels(workspace, models.data ?? []);
-  const skills = useQuery(queries.skills(workspace.id));
-  const plugins = useQuery(queries.plugins(workspace.id));
-  const create = useMutation({
-    mutationFn: (form: FormData) => {
+  const { tenant } = useTenant();
+  const skills = useQuery(registry.skills(tenant.id));
+  const plugins = useQuery(registry.plugins(tenant.id));
+  const [draft, setDraft] = useState(() => engineDraft(agent?.engine));
+  const engine = engineOf(draft.kind, draft);
+  // Its own sign-in pays for nothing outside a Personal Tenant.
+  const unpaid =
+    engine?.kind === "external_acp" &&
+    engine.connection_id === null &&
+    !usesPersonalSignIn(tenant.kind);
+  const save = useMutation({
+    mutationFn: ({ form, on }: { form: FormData; on: AgentEngine }) => {
       const value = (name: string) => String(form.get(name)).trim();
-      return api.agents.create(workspace.id, {
+      const body = {
         name: value("name"),
         description: value("description"),
         instructions: value("instructions"),
-        model_id: value("model"),
+        engine: on,
         skill_ids: form.getAll("skills").map(String),
         plugin_ids: form.getAll("plugins").map(String),
         removed_default_tools: removedDefaults(form),
-      });
+      };
+      return agent
+        ? api.agents.update(tenant.id, agent.id, body)
+        : api.agents.create(tenant.id, body);
     },
     onSuccess: async () => {
       close();
-      await client.invalidateQueries(queries.agents(workspace.id));
+      await refreshRegistry(client, tenant.id, "agents");
     },
   });
   return (
-    <Modal title={copy.title} close={close} wide>
+    <Modal
+      title={agent ? copy.editTitle(agent.name) : copy.newAgent}
+      close={close}
+      wide
+    >
       <form
         className={formClass}
-        onSubmit={onSubmit((form) => create.mutate(form))}
+        onSubmit={onSubmit((form) => {
+          if (engine) save.mutate({ form, on: engine });
+        })}
       >
-        {models.data && usable.length === 0 && (
-          <Notice tone="warning">
-            {copy.noModel}{" "}
-            <Link
-              to="/w/$ws/connections"
-              params={{ ws: workspace.id }}
-              className="underline underline-offset-2"
-            >
-              {copy.toModels}
-            </Link>
-          </Notice>
-        )}
-        <div className={pairClass}>
-          <Field label={copy.name}>
-            <Input name="name" required maxLength={80} autoComplete="off" />
-          </Field>
-          <Loaded query={models}>
-            {() => (
-              <Field label={copy.model}>
-                <NativeSelect name="model" required defaultValue="">
-                  <option value="">{copy.choose}</option>
-                  {usable.map((model) => (
-                    <option key={model.id} value={model.id}>
-                      {model.label}
-                    </option>
-                  ))}
-                </NativeSelect>
-              </Field>
-            )}
-          </Loaded>
-        </div>
+        {agent && <Hint>{copy.versions}</Hint>}
+        <Field label={copy.name}>
+          <Input
+            name="name"
+            required
+            maxLength={80}
+            autoComplete="off"
+            defaultValue={agent?.name}
+          />
+        </Field>
+        <EngineFields draft={draft} setDraft={setDraft} />
         <Field label={copy.description} hint={copy.descriptionHint}>
           <Input
             name="description"
             required
             maxLength={500}
             autoComplete="off"
+            defaultValue={agent?.description}
           />
         </Field>
         <Field label={copy.instructions} hint={copy.instructionsHint}>
-          <Textarea name="instructions" required rows={7} />
+          <Textarea
+            name="instructions"
+            required
+            rows={7}
+            defaultValue={agent?.instructions}
+          />
         </Field>
         <Group legend={copy.skills}>
           <Loaded query={skills}>
             {(all) =>
               all.length === 0 ? (
-                <Hint>{copy.noSkills}</Hint>
+                <Hint>{copy.noSkillsHere}</Hint>
               ) : (
                 <div className="grid gap-2 sm:grid-cols-2">
                   {all.map((skill) => (
-                    <Check key={skill.id} name="skills" value={skill.id}>
+                    <Check
+                      key={skill.id}
+                      name="skills"
+                      value={skill.id}
+                      defaultChecked={agent?.skill_ids.includes(skill.id)}
+                    >
                       {skill.name}
                     </Check>
                   ))}
@@ -158,12 +131,19 @@ export function AgentDialog({ close }: { close: () => void }) {
         <Group legend={copy.plugins}>
           <Loaded query={plugins}>
             {(all) => {
-              const enabled = all.filter((plugin) => plugin.enabled);
-              if (enabled.length === 0) return <Hint>{copy.noPlugins}</Hint>;
+              const shown = all.filter(
+                ({ id, enabled }) => enabled || agent?.plugin_ids.includes(id),
+              );
+              if (shown.length === 0) return <Hint>{copy.noPlugins}</Hint>;
               return (
                 <div className="grid gap-2 sm:grid-cols-2">
-                  {enabled.map((plugin) => (
-                    <Check key={plugin.id} name="plugins" value={plugin.id}>
+                  {shown.map((plugin) => (
+                    <Check
+                      key={plugin.id}
+                      name="plugins"
+                      value={plugin.id}
+                      defaultChecked={agent?.plugin_ids.includes(plugin.id)}
+                    >
                       {plugin.package.name}{" "}
                       <span className="font-mono text-[11px] text-faint">
                         {plugin.package.version}
@@ -176,13 +156,13 @@ export function AgentDialog({ close }: { close: () => void }) {
           </Loaded>
         </Group>
         <Disclosure summary={copy.tools}>
-          <DefaultTools />
+          <DefaultTools removed={agent?.removed_default_tools} />
         </Disclosure>
         <FormFooter
-          label={copy.create}
-          pending={create.isPending}
-          disabled={usable.length === 0}
-          error={create.error}
+          label={agent ? copy.save : copy.create}
+          pending={save.isPending}
+          disabled={!engine || unpaid || skills.isPending || plugins.isPending}
+          error={save.error}
           cancel={close}
         />
       </form>

@@ -7,27 +7,34 @@ import { leftFor, shareOf } from "./model";
 
 const text = localized(
   {
-    left: "Left for work",
-    limit: "Limit",
-    unlimited: "No limit",
-    spent: "Settled",
-    reserved: "Reserved",
-    headroom: "Kept for the Goal judge",
+    left: "Available for work",
+    limit: "Budget cap",
+    unlimited: "Unlimited",
+    spent: "Settled spend",
+    reserved: "In-flight reservation",
+    headroom: "Reserved for Goal Judge",
     credits: (amount: string) => `${amount} credits`,
   },
   {
-    left: "作業に使える残り",
+    left: "作業に利用可能な残額",
     limit: "上限",
     unlimited: "上限なし",
-    spent: "確定済み",
-    reserved: "予約中",
-    headroom: "ゴール判定用の確保分",
+    spent: "確定済み利用額",
+    reserved: "実行中の予約枠",
+    headroom: "ゴール判定用の確保枠",
     credits: (amount) => `${amount} クレジット`,
   },
 );
 
 /** One limit, what counts against it and what is left for new work. */
-export function AllowanceView({ allowance }: { allowance: Allowance }) {
+export function AllowanceView({
+  allowance,
+  judged = true,
+}: {
+  allowance: Allowance;
+  /** Whether part of the limit is kept back for the Goal judge. */
+  judged?: boolean;
+}) {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const amount = (nanocredits: number) =>
@@ -38,8 +45,13 @@ export function AllowanceView({ allowance }: { allowance: Allowance }) {
     [copy.limit, limit === null ? copy.unlimited : amount(limit), true],
     [copy.spent, amount(allowance.spent_nanocredits), true],
     [copy.reserved, amount(allowance.reserved_nanocredits), true],
-    [copy.headroom, amount(allowance.judge_headroom_nanocredits), true],
   ];
+  if (judged)
+    facts.push([
+      copy.headroom,
+      amount(allowance.judge_headroom_nanocredits),
+      true,
+    ]);
   return (
     <div className="grid min-w-0 gap-3">
       {limit !== null && left !== null && (

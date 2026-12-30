@@ -1,27 +1,41 @@
-import { FileText, Reply, Target } from "lucide-react";
-import { memo, type ReactNode } from "react";
-import type { ArtifactRef, Message } from "../api/types";
+import { Ellipsis, FileText, Reply, Target } from "lucide-react";
+import { memo, useState, type ReactNode } from "react";
+import type { ArtifactRef, BoardEntry, Message } from "../api/types";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "../components/ui/popover";
 import { MarkdownText } from "../file-preview/markdown-preview";
 import { formatDateTime, shortId } from "../format";
 import { cn } from "../lib/utils";
+import { menuItem } from "../shell/styles";
 import { localized, useCopy, useI18n } from "../ui";
-import { boardTone } from "./board-model";
+import { boardTone, hasNewerVersion } from "./board-model";
+import { ClaimNow } from "./claims";
 import { useTask } from "./context";
 import { showMentions } from "./conversation-model";
 import { taskWords } from "./copy";
+import { RunName } from "./run-name";
 
 const text = localized(
   {
     reply: "Reply",
     replyTo: (author: string) => `Reply to ${author}`,
-    useAsGoal: "Use as Goal draft",
+    more: (author: string) => `Message actions for ${author}`,
+    useAsGoal: "Draft Goal revision from message",
+    replies: (count: number) => (count === 1 ? "1 reply" : `${count} replies`),
+    newer: (version: number) => `v${version} available`,
   },
   {
     reply: "返信",
     replyTo: (author) => `${author} に返信`,
-    useAsGoal: "ゴールの下書きにする",
+    more: (author) => `${author} のメッセージ操作`,
+    useAsGoal: "この内容をゴール改訂案に使う",
+    replies: (count) => `${count} 件の返信`,
+    newer: (version) => `最新版 v${version} あり`,
   },
 );
 
@@ -100,7 +114,7 @@ export function MessageBody({ message }: { message: Message }) {
 }
 
 /** Who said what kind of thing when, above a Message or a Board entry. */
-export function MessageMeta({
+function MessageMeta({
   message,
   showKind = true,
   children,
@@ -115,7 +129,11 @@ export function MessageMeta({
   return (
     <header className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
       <span className="min-w-0 truncate text-[13px] font-semibold text-foreground">
-        {authorName(message)}
+        {message.author_kind === "run" ? (
+          <RunName id={message.author_id} />
+        ) : (
+          authorName(message)
+        )}
       </span>
       {showKind && message.board_kind && (
         <Badge tone={boardTone[message.board_kind]}>
@@ -133,36 +151,64 @@ export function MessageMeta({
   );
 }
 
+/** What few people need for a Message, out of the way of the rest. */
+function MoreActions({ message }: { message: Message }) {
+  const copy = useCopy(text);
+  const { reviseGoal } = useTask();
+  const authorName = useAuthorName();
+  const [open, setOpen] = useState(false);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-7"
+          aria-label={copy.more(authorName(message))}
+        >
+          <Ellipsis aria-hidden />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-60 p-1">
+        <button
+          type="button"
+          className={menuItem}
+          onClick={() => {
+            setOpen(false);
+            reviseGoal(message.body);
+          }}
+        >
+          <Target aria-hidden />
+          {copy.useAsGoal}
+        </button>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 /** One Message of the conversation. */
 export const MessageItem = memo(function MessageItem({
   message,
   answered,
+  entry,
   reply,
 }: {
   message: Message;
   /** The Message it replies to. */
   answered?: Message;
+  /** What is true now about what it names, while the Board is in view. */
+  entry?: BoardEntry;
   reply: (message: Message) => void;
 }) {
   const copy = useCopy(text);
-  const { open, requester, reviseGoal, mentionName } = useTask();
+  const { open, requester, mentionName } = useTask();
   const authorName = useAuthorName();
   return (
     <article className="grid min-w-0 gap-2 border-b border-border px-4 py-3.5 last:border-b-0 md:px-6">
       <MessageMeta message={message}>
         {open && (
           <span className="ml-auto flex gap-1">
-            {requester && message.author_kind !== "system" && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => reviseGoal(message.body)}
-              >
-                <Target aria-hidden />
-                <span className="max-sm:sr-only">{copy.useAsGoal}</span>
-              </Button>
-            )}
             <Button
               type="button"
               variant="ghost"
@@ -173,6 +219,9 @@ export const MessageItem = memo(function MessageItem({
               <Reply aria-hidden />
               <span className="max-sm:sr-only">{copy.reply}</span>
             </Button>
+            {requester && message.author_kind !== "system" && (
+              <MoreActions message={message} />
+            )}
           </span>
         )}
       </MessageMeta>
@@ -181,8 +230,21 @@ export const MessageItem = memo(function MessageItem({
           {authorName(answered)}: {showMentions(answered.body, mentionName)}
         </p>
       )}
+      {entry?.claim && <ClaimNow claim={entry.claim} />}
       <MessageBody message={message} />
-      <ArtifactLinks refs={message.artifact_refs} />
+      <ArtifactLinks
+        refs={
+          entry?.artifacts.map((artifact) => ({
+            ...artifact,
+            note: hasNewerVersion(artifact)
+              ? copy.newer(artifact.newest_version)
+              : undefined,
+          })) ?? message.artifact_refs
+        }
+      />
+      {entry && entry.replies > 0 && (
+        <p className="text-[11px] text-faint">{copy.replies(entry.replies)}</p>
+      )}
     </article>
   );
 });

@@ -90,6 +90,8 @@ export function judgmentsOf(
 /** What the judge needs a person to settle about one submission. */
 export type JudgeQuestion = {
   candidate_id: string;
+  judgment_id: string;
+  asked_at: string;
   question: string;
   reason: string;
 };
@@ -99,13 +101,17 @@ export function openQuestion(
 ): JudgeQuestion | null {
   for (const candidate of candidates) {
     if (candidate.status !== "needs_human_decision") continue;
-    for (const { state, verdict } of judgmentsOf(candidate, judgments))
+    for (const judgment of judgmentsOf(candidate, judgments)) {
+      const { state, verdict } = judgment;
       if (state === "adopted" && verdict?.verdict === "needs_human_decision")
         return {
           candidate_id: candidate.id,
+          judgment_id: judgment.id,
+          asked_at: judgment.settled_at ?? judgment.started_at,
           question: verdict.question,
           reason: verdict.reason,
         };
+    }
   }
   return null;
 }

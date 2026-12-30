@@ -1,65 +1,76 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client";
-import { queries } from "../api/queries";
-import type { Artifact, Plugin, PluginSource } from "../api/types";
+import { queries, refreshRegistry } from "../api/queries";
+import type { Artifact, NewPlugin, Plugin, PluginSource } from "../api/types";
 import { FilterTabs } from "../components/filter-tabs";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
 import { formClass, Hint, pairClass } from "../components/patterns";
 import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
-import { Field, localized, Modal, useCopy } from "../ui";
-import { useWorkspace } from "../workspaces/context";
 import { groupArtifacts } from "../tasks/artifacts-model";
+import { useTenant } from "../tenants/context";
+import { Field, localized, Modal, useCopy } from "../ui";
+import { orderWorkspaces } from "../workspaces/model";
 import { isPinnedGithubUrl, type PluginSearch } from "./model";
 
 const text = localized(
   {
-    title: "Bring in a Plugin",
-    help: "Every source names one exact copy. Bringing it in only lets you test it; no Agent can use it until a person saves and enables it.",
-    from: "Source",
+    title: "Import Plugin",
+    help: "Every source pins an immutable snapshot. Importing only allows isolated testing — Agents cannot load it until you explicitly save and enable it.",
+    from: "Package source",
     kinds: {
       github: "GitHub",
       marketplace: "Marketplace",
-      artifact: "Artifact of a Task",
+      artifact: "Task Artifact",
     },
-    url: "Directory at one commit",
+    url: "Commit-pinned directory URL",
     urlHint:
-      "https://github.com/OWNER/REPOSITORY/tree/COMMIT/PATH, with the full 40-digit commit. A branch or tag could change later.",
-    urlInvalid: "Name a directory at a full commit, not at a branch or tag.",
-    entry: "Marketplace ID",
+      "https://github.com/OWNER/REPOSITORY/tree/COMMIT/PATH using a full 40-character SHA. Mutable branches and tags aren't allowed.",
+    urlInvalid:
+      "Specify a directory pinned to a full 40-character commit SHA, not a branch or tag.",
+    entry: "Marketplace package ID",
     version: "Version",
-    versionHint: "An exact version such as 1.4.0.",
-    task: "Task",
-    artifact: "Artifact",
-    artifactHint: "Only folders appear: a Plugin is a folder of files.",
-    choose: "Choose…",
-    noFolders: "This Task has not published a folder.",
-    add: "Bring in",
+    versionHint: "Exact semantic version (e.g. 1.4.0).",
+    promotes:
+      "Files are snapshotted into the Tenant Registry. Subsequent Artifact versions won't affect this copy, and all Workspaces in the Tenant can use it once enabled.",
+    workspace: "Workspace",
+    noWorkspace: "You aren't a member of any Workspace in this Tenant.",
+    task: "Source Task",
+    artifact: "Artifact folder",
+    artifactHint:
+      "Only folder Artifacts are listed because Plugins are packaged as directories.",
+    choose: "Select…",
+    noFolders: "No folder Artifacts have been published in this Task.",
+    add: "Import snapshot",
   },
   {
     title: "プラグインを取り込む",
-    help: "どの取り込み元でも、内容の変わらない 1 つの版を指定します。取り込んだだけでは検査しかできず、人が保存して有効にするまでエージェントは使えません。",
-    from: "取り込み元",
+    help: "いずれの取得元でも不変のスナップショットを固定します。取り込んだ直後は隔離テストのみ可能で、明示的に保存・有効化するまでエージェントは利用できません。",
+    from: "取得元",
     kinds: {
       github: "GitHub",
-      marketplace: "マーケットプレイス",
-      artifact: "タスクのアーティファクト",
+      marketplace: "Marketplace",
+      artifact: "タスクの成果物",
     },
-    url: "コミットを指定したフォルダー",
+    url: "コミット固定ディレクトリ URL",
     urlHint:
-      "https://github.com/OWNER/REPOSITORY/tree/COMMIT/PATH の形で、40 桁のコミットを指定します。ブランチやタグは、あとから内容が変わるため使えません。",
+      "40 桁のフルコミット SHA を含む https://github.com/OWNER/REPOSITORY/tree/COMMIT/PATH 形式で指定します（ブランチやタグは不可）。",
     urlInvalid:
-      "ブランチやタグではなく、40 桁のコミットのフォルダーを指定してください。",
-    entry: "マーケットプレイスの ID",
-    version: "版",
-    versionHint: "1.4.0 のような正確な版を指定します。",
-    task: "タスク",
-    artifact: "アーティファクト",
+      "ブランチやタグではなく、40 桁のコミット SHA で固定されたディレクトリ URL を指定してください。",
+    entry: "Marketplace パッケージ ID",
+    version: "バージョン",
+    versionHint: "厳密なバージョンを指定してください（例: 1.4.0）。",
+    promotes:
+      "ファイル群はテナントレジストリにスナップショット保存されます。元成果物が更新されても影響を受けず、有効化後はテナント内の全ワークスペースで利用できます。",
+    workspace: "ワークスペース",
+    noWorkspace: "このテナント内に参加済みのワークスペースがありません。",
+    task: "対象タスク",
+    artifact: "フォルダ成果物",
     artifactHint:
-      "プラグインはファイルをまとめたフォルダーなので、フォルダーだけを表示しています。",
-    choose: "選択してください",
-    noFolders: "このタスクは、フォルダーをまだ公開していません。",
+      "プラグインはディレクトリ形式のため、フォルダ型の成果物のみ表示しています。",
+    choose: "選択してください…",
+    noFolders: "このタスクにはフォルダ型の成果物がまだありません。",
     add: "取り込む",
   },
 );
@@ -80,10 +91,11 @@ export function AddPluginDialog({
 }) {
   const copy = useCopy(text);
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
+  const { tenant, workspace } = useTenant();
   const [kind, setKind] = useState<Kind>(from.artifact ? "artifact" : "github");
   const [url, setUrl] = useState("");
   const [entry, setEntry] = useState({ id: "", version: "" });
+  const [ws, setWs] = useState(from.workspace ?? workspace?.id ?? "");
   const [task, setTask] = useState(from.task ?? "");
   const [artifact, setArtifact] = useState(from.artifact ?? "");
   const [version, setVersion] = useState(from.version ?? 0);
@@ -106,18 +118,23 @@ export function AddPluginDialog({
   };
   const source = sources[kind];
   const add = useMutation({
-    mutationFn: (chosen: PluginSource) =>
-      api.plugins.create(workspace.id, { source: chosen }),
+    mutationFn: (plugin: NewPlugin) => api.plugins.create(tenant.id, plugin),
     onSuccess: async (plugin) => {
       added(plugin);
-      await client.invalidateQueries(queries.plugins(workspace.id));
+      await refreshRegistry(client, tenant.id, "plugins");
     },
   });
   return (
     <Modal title={copy.title} close={close}>
       <form
         className={formClass}
-        onSubmit={onSubmit(() => source && add.mutate(source))}
+        onSubmit={onSubmit(() => {
+          if (source)
+            add.mutate({
+              source,
+              ...(source.kind === "artifact" && { workspace_id: ws }),
+            });
+        })}
       >
         <Hint>{copy.help}</Hint>
         <FilterTabs
@@ -181,9 +198,16 @@ export function AddPluginDialog({
         )}
         {kind === "artifact" && (
           <ArtifactFields
+            ws={ws}
             task={task}
             artifact={artifact}
             version={version}
+            chooseWorkspace={(id) => {
+              setWs(id);
+              setTask("");
+              setArtifact("");
+              setVersion(0);
+            }}
             chooseTask={(id) => {
               setTask(id);
               setArtifact("");
@@ -215,19 +239,45 @@ type ChosenVersion = {
   chooseVersion: (version: number) => void;
 };
 function ArtifactFields({
+  ws,
   task,
+  chooseWorkspace,
   chooseTask,
   ...chosen
-}: ChosenVersion & { task: string; chooseTask: (id: string) => void }) {
+}: ChosenVersion & {
+  ws: string;
+  task: string;
+  chooseWorkspace: (id: string) => void;
+  chooseTask: (id: string) => void;
+}) {
   const copy = useCopy(text);
-  const { workspace } = useWorkspace();
-  const tasks = useQuery(queries.tasks(workspace.id));
+  const { workspaces } = useTenant();
+  // What is not open to this person cannot be read, or copied, either.
+  const joined = orderWorkspaces(
+    workspaces.filter(({ is_member }) => is_member),
+  );
+  const tasks = useQuery({ ...queries.tasks(ws), enabled: ws !== "" });
   const artifacts = useQuery({
-    ...queries.artifacts(workspace.id, task, false),
-    enabled: task !== "",
+    ...queries.artifacts(ws, task, false),
+    enabled: ws !== "" && task !== "",
   });
+  if (joined.length === 0) return <Hint>{copy.noWorkspace}</Hint>;
   return (
     <>
+      <Hint>{copy.promotes}</Hint>
+      <Field label={copy.workspace}>
+        <NativeSelect
+          required
+          value={ws}
+          onChange={(event) => chooseWorkspace(event.target.value)}
+        >
+          {joined.map(({ id, label }) => (
+            <option key={id} value={id}>
+              {label}
+            </option>
+          ))}
+        </NativeSelect>
+      </Field>
       <Loaded query={tasks}>
         {(all) => (
           <Field label={copy.task}>

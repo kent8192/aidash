@@ -1,17 +1,18 @@
 //! The harness owns peer coordination and judgment. These adapters provide
 //! the Workspace resources a call can actually read or publish.
-use super::{binding, pod_tools, scratch};
+use super::{binding::plugin_package, pod_tools, scratch};
 use crate::Store;
 use aidash_application::{
 	Error, OutsideTx, Result,
+	coordination::WorkspaceState,
 	external_operations::{Action, OperationReply, send_external},
-	plugins as app_plugins,
+	plugins::check_artifact,
 	ports::{WorkspaceRepository, blob_store::FencedBlobs},
 	script_tools::{ScriptCall, ScriptCaller, ScriptOutcome},
 };
 use aidash_domain::{
-	ArtifactVersionRef, BoardEntryKind, ForbiddenReason, PluginSource, RunKind,
-	agent_plugin::check::Required,
+	ArtifactVersionRef, BoardEntryKind, CompletionCandidate, ForbiddenReason, RunAuthority,
+	RunKind,
 	agent_result::AgentResult,
 	consent::CallEffect,
 	duties::Definition as DutyDefinition,
@@ -20,12 +21,12 @@ use aidash_domain::{
 	ids::DutyId,
 	message::NewMessage,
 	provider::ToolSpec,
-	task::Actor as DomainActor,
 	tool::{ArgumentRefusal, BuiltinTool, Replay, ToolConfig},
 };
 use aidash_harness::{Invocation, ToolOutcome};
 use aidash_integrations::tools::ToolClients;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -90,7 +91,7 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		),
 		spec(
 			"connection_request",
-			"Ask the Workspace Owner to configure an external Connection.",
+			"Ask an Administrator of the Tenant to configure an external Connection.",
 			"name destinations:strings operations:strings reason",
 		),
 		spec("retire", "Leave this Task.", ""),
@@ -101,8 +102,8 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		),
 		spec(
 			"specialist_create",
-			"Define a Task specialist. Use agent_id and agent_version inside agent.",
-			"agent:object name instructions uses:object",
+			"Define a Task specialist. Use agent_id and agent_version inside agent. Without an engine it works on yours.",
+			"agent:object name instructions engine?:object uses:object",
 		),
 		spec(
 			"help_request",
@@ -232,6 +233,164 @@ fn done(data: Value) -> ToolOutcome {
 	ToolOutcome::Returned(AgentResult::Done { data })
 }
 
+/// `data` holds a part of a File or an Artifact.
+fn read(data: Value) -> ToolOutcome {
+	let end = data["next_offset"]
+		.as_u64()
+		.or(data["total_bytes"].as_u64());
+	let source_bytes = end
+		.unwrap_or_default()
+		.saturating_sub(data["offset"].as_u64().unwrap_or_default());
+	ToolOutcome::Read {
+		result: AgentResult::Done { data },
+		source_bytes,
+	}
+}
+
+/// How much one call reads: what it gets unless it asks, and the most it can ask for.
+const READ_BYTES: (u64, u64) = (256 * 1024, 1024 * 1024);
+const IMPORT_BYTES: (u64, u64) = (4 * 1024 * 1024, 4 * 1024 * 1024);
+
+/// The part that `args` ask for. Text is never cut within a character.
+fn page(bytes: &[u8], args: &Value, (default, limit): (u64, u64)) -> Value {
+	let total = bytes.len();
+	let offset = args["offset"].as_u64().unwrap_or(0);
+	let start = usize::try_from(offset).unwrap_or(total).min(total);
+	let asked = args["max_bytes"]
+		.as_u64()
+		.unwrap_or(default)
+		.clamp(4, limit);
+	let end = start.saturating_add(asked as usize).min(total);
+	let mut data = json!({"total_bytes": total});
+	let (start, end) = match std::str::from_utf8(bytes) {
+		Ok(text) => {
+			let (start, end) = (
+				text.ceil_char_boundary(start),
+				text.floor_char_boundary(end),
+			);
+			data["content"] = json!(&text[start..end]);
+			(start, end)
+		}
+		Err(_) => {
+			data["content_base64"] = json!(STANDARD.encode(&bytes[start..end]));
+			(start, end)
+		}
+	};
+	data["offset"] = json!(start);
+	data["next_offset"] = json!((end < total).then_some(end));
+	data
+}
+
+/// Refuse a judge everything that is no part of the work it judges.
+fn investigate(
+	investigating: Option<&CompletionCandidate>,
+	reference: &ArtifactVersionRef,
+) -> Result<()> {
+	if investigating.is_some_and(|c| !c.artifact_versions.contains(reference)) {
+		return Err(denied());
+	}
+	Ok(())
+}
+
+/// The Files of the Workspace and the Artifacts of the Task that this Run can read.
+pub(crate) fn shared_files(
+	state: &WorkspaceState,
+	auth: RunAuthority,
+	investigating: Option<&CompletionCandidate>,
+	now: DateTime<Utc>,
+) -> Result<Value> {
+	state.admit(auth, now)?;
+	let task = state.task(auth.task_id)?;
+	let files: Vec<_> = state
+		.files
+		.versions
+		.values()
+		.filter(|v| v.file.deleted_at.is_none())
+		.map(|v| &v.file)
+		.collect();
+	let artifacts: Vec<_> = task
+		.artifacts
+		.iter()
+		.filter(|a| {
+			!task.withdrawn.contains(&a.reference())
+				&& investigate(investigating, &a.reference()).is_ok()
+		})
+		.map(crate::tasks::public)
+		.collect();
+	Ok(json!({"files": files, "artifacts": artifacts}))
+}
+
+struct Shared {
+	name: String,
+	bytes: Vec<u8>,
+}
+
+/// The whole File or Artifact that `args` name, if they name one.
+async fn shared_bytes(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+	investigating: Option<&CompletionCandidate>,
+	args: &Value,
+) -> Result<Option<Shared>> {
+	let is_given = |key: &str| args.get(key).is_some_and(|value| !value.is_null());
+	let ws = auth.workspace_id;
+	if is_given("artifact_id") {
+		let reference = ArtifactVersionRef {
+			artifact_id: field(args, "artifact_id")?,
+			version: field(args, "version")?,
+		};
+		investigate(investigating, &reference)?;
+		let bytes = crate::tasks::read(store, outside, auth, reference).await?;
+		let name = store
+			.transact(outside, ws, move |state, _| {
+				let artifacts = &state.task(auth.task_id)?.artifacts;
+				let found = artifacts.iter().find(|a| a.reference() == reference);
+				Ok(found.map(|a| a.name.clone()).unwrap_or_default())
+			})
+			.await?;
+		return Ok(Some(Shared { name, bytes }));
+	}
+	if !is_given("file_id") {
+		return Ok(None);
+	}
+	let id = field(args, "file_id")?;
+	let version = field(args, "version")?;
+	let judge = investigating.is_some();
+	let find = move |state: &WorkspaceState, now| {
+		let version = if judge {
+			let requester = state.task(auth.task_id)?.task.requester_identity_id;
+			state.file_version(requester, id, version)?
+		} else {
+			state.run_file_version(auth, id, version, now)?
+		};
+		let path = &version.file.path;
+		let name = path.rsplit('/').next().unwrap_or(path);
+		Ok((name.to_owned(), version.blob.clone()))
+	};
+	let (name, blob) = store
+		.transact(outside, ws, move |state, now| find(state, now))
+		.await?;
+	let mut bytes = Vec::new();
+	if store
+		.blobs
+		.read_generation(outside, ws, blob.digest, blob.generation, None, &mut bytes)
+		.await?
+		!= Some(blob.size)
+		|| *blob.digest.as_bytes() != <[u8; 32]>::from(Sha256::digest(&bytes))
+	{
+		return Err(Error::Conflict("File integrity check failed".into()));
+	}
+	// The right to it may have ended during the read.
+	let (_, current) = store
+		.transact(outside, ws, move |state, now| find(state, now))
+		.await?;
+	if current != blob {
+		return Err(denied());
+	}
+	Ok(Some(Shared { name, bytes }))
+}
+
 fn map_tool_error(error: Error, recovering: bool) -> Result<ToolOutcome> {
 	let rejected = match error {
 		Error::ToolRefused(reason) if !recovering => AgentResult::rejected(reason.as_ref()),
@@ -283,7 +442,7 @@ async fn call(
 	let judge = invocation.investigating.is_some();
 	let mut args = invocation.call.arguments;
 	let tool = invocation.call.name.as_str();
-	let (current, allowed_for_role) = store
+	let (current, is_offered) = store
 		.transact(outside, ws, move |state, now| {
 			let run = state.admit(auth, now)?;
 			let allowed_for_role = match (run.role_kind, judge) {
@@ -292,14 +451,12 @@ async fn call(
 				(RunKind::Participant, false) => true,
 				_ => false,
 			};
-			Ok((run.clone(), allowed_for_role))
+			let is_offered =
+				allowed_for_role && !state.definition(run)?.removed_default_tools.contains(tool);
+			Ok((run.clone(), is_offered))
 		})
 		.await?;
-	if !allowed_for_role
-		|| binding::removed(store, outside, &current)
-			.await?
-			.contains(tool)
-	{
+	if !is_offered {
 		return Ok(ToolOutcome::Returned(AgentResult::rejected(
 			&ArgumentRefusal::UnknownTool,
 		)));
@@ -450,40 +607,16 @@ async fn call(
 				artifact_id,
 				version,
 			};
-			if invocation
-				.investigating
-				.as_ref()
-				.is_some_and(|c| !c.artifact_versions.contains(&reference))
-			{
-				return Err(denied());
-			}
+			investigate(invocation.investigating.as_ref(), &reference)?;
 			let calls = match args.get("calls") {
 				Some(v) if !v.is_null() => serde_json::from_value(v.clone())
 					.map_err(|_| Error::Invalid("Invalid calls".into()))?,
 				_ => Vec::new(),
 			};
-			let by = DomainActor::Run(&current, &auth);
-			let plugin = app_plugins::pin(
-				outside,
-				store,
-				ws,
-				by,
-				PluginSource::Artifact {
-					artifact_id,
-					version,
-				},
-			)
-			.await?;
-			let files =
-				app_plugins::PluginRepository::pinned_files(store, outside, by, &plugin).await?;
-			let loaded =
-				aidash_domain::agent_plugin::load(&files).map_err(aidash_domain::Error::from)?;
-			let required = Required::everything(&loaded, calls);
-			let host = crate::registry::plugin_trial_host(store, &required)?;
+			let host = crate::registry::plugin_trial_host(store)?;
 			let report =
-				app_plugins::test(outside, store, &host, ws, by, plugin.id, &required).await?;
+				check_artifact(outside, store, &host, &current, &auth, reference, calls).await?;
 			json!({
-				"plugin_id": plugin.id,
 				"digest": report.digest,
 				"findings": report.findings,
 				"problems": report.problems,
@@ -496,170 +629,50 @@ async fn call(
 					if !judge {
 						state.participant(auth, now)?;
 					}
-					let task = state.task(auth.task_id)?;
-					let files = state
-						.files
-						.versions
-						.values()
-						.filter(|v| v.file.deleted_at.is_none())
-						.map(|v| &v.file)
-						.collect::<Vec<_>>();
-					let artifacts = task
-						.artifacts
-						.iter()
-						.filter(|a| !task.withdrawn.contains(&a.reference()))
-						.filter(|a| {
-							invocation
-								.investigating
-								.as_ref()
-								.is_none_or(|c| c.artifact_versions.contains(&a.reference()))
-						})
-						.map(crate::tasks::public)
-						.collect::<Vec<_>>();
-					Ok(json!({"files":files,"artifacts":artifacts}))
+					shared_files(state, auth, invocation.investigating.as_ref(), now)
 				})
 				.await?
 		}
 		"file_import" => {
-			let dest_path: String = field(&args, "path")?;
-			let bytes = if args.get("artifact_id").is_some() {
-				let reference = ArtifactVersionRef {
-					artifact_id: field(&args, "artifact_id")?,
-					version: field(&args, "version")?,
-				};
-				if invocation
-					.investigating
-					.as_ref()
-					.is_some_and(|c| !c.artifact_versions.contains(&reference))
-				{
-					return Err(denied());
-				}
-				crate::tasks::read(store, outside, auth, reference).await?
-			} else if args.get("file_id").is_some() {
-				let id = field(&args, "file_id")?;
-				let version = field(&args, "version")?;
-				let blob = store
-					.transact(outside, ws, |s, n| {
-						let requester = s.task(auth.task_id)?.task.requester_identity_id;
-						Ok(if judge {
-							s.file_version(requester, id, version)?.blob.clone()
-						} else {
-							s.run_file_version(auth, id, version, n)?.blob.clone()
-						})
-					})
-					.await?;
-				let mut bytes = Vec::new();
-				if store
-					.blobs
-					.read_generation(outside, ws, blob.digest, blob.generation, None, &mut bytes)
-					.await? != Some(blob.size)
-					|| *blob.digest.as_bytes() != <[u8; 32]>::from(Sha256::digest(&bytes))
-				{
-					return Err(Error::Conflict("File integrity check failed".into()));
-				}
-				bytes
-			} else {
-				return Err(Error::Invalid(
-					"Provide file_id or artifact_id with version".into(),
-				));
-			};
-			let size = bytes.len();
-			let sha256 = format!("{:x}", Sha256::digest(&bytes));
-			scratch::save(store, outside, auth, &dest_path, bytes).await?;
-			json!({"path": dest_path, "bytes": size, "sha256": sha256})
+			let shared = shared_bytes(
+				store,
+				outside,
+				auth,
+				invocation.investigating.as_ref(),
+				&args,
+			)
+			.await?
+			.ok_or_else(|| Error::Invalid("Provide file_id or artifact_id with version".into()))?;
+			let sha256 = format!("{:x}", Sha256::digest(&shared.bytes));
+			if args.get("path").is_none_or(Value::is_null) {
+				// An External Agent keeps the copy in its own Pod.
+				let mut data = page(&shared.bytes, &args, IMPORT_BYTES);
+				data["name"] = json!(shared.name);
+				data["sha256"] = json!(sha256);
+				return Ok(read(data));
+			}
+			let path: String = field(&args, "path")?;
+			let size = shared.bytes.len();
+			scratch::save(store, outside, auth, &path, shared.bytes).await?;
+			json!({"path": path, "bytes": size, "sha256": sha256})
 		}
 		"file_read" => {
-			let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-			let max_bytes = args
-				.get("max_bytes")
-				.and_then(Value::as_u64)
-				.unwrap_or(262_144)
-				.clamp(1, 1_048_576) as usize;
-			let bytes = if args.get("artifact_id").is_some() {
-				let version = ArtifactVersionRef {
-					artifact_id: field(&args, "artifact_id")?,
-					version: field(&args, "version")?,
-				};
-				if invocation
-					.investigating
-					.as_ref()
-					.is_some_and(|c| !c.artifact_versions.contains(&version))
-				{
-					return Err(denied());
-				}
-				crate::tasks::read(store, outside, auth, version).await?
-			} else if args.get("file_id").is_some() {
-				let id = field(&args, "file_id")?;
-				let version = field(&args, "version")?;
-				let blob = store
-					.transact(outside, ws, |s, n| {
-						let requester = s.task(auth.task_id)?.task.requester_identity_id;
-						Ok(if judge {
-							s.file_version(requester, id, version)?.blob.clone()
-						} else {
-							s.run_file_version(auth, id, version, n)?.blob.clone()
-						})
-					})
-					.await?;
-				let mut bytes = Vec::new();
-				if store
-					.blobs
-					.read_generation(outside, ws, blob.digest, blob.generation, None, &mut bytes)
-					.await? != Some(blob.size)
-					|| *blob.digest.as_bytes() != <[u8; 32]>::from(Sha256::digest(&bytes))
-				{
-					return Err(Error::Conflict("File integrity check failed".into()));
-				}
-				store
-					.transact(outside, ws, |s, n| {
-						let requester = s.task(auth.task_id)?.task.requester_identity_id;
-						let current_blob = if judge {
-							&s.file_version(requester, id, version)?.blob
-						} else {
-							&s.run_file_version(auth, id, version, n)?.blob
-						};
-						if current_blob != &blob {
-							return Err(denied());
-						}
-						Ok(())
-					})
-					.await?;
-				bytes
-			} else {
-				let path: String = field(&args, "path")?;
-				scratch::read(store, outside, auth, &path).await?
-			};
-			let total_bytes = bytes.len();
-			let start = offset.min(total_bytes);
-			let raw_end = start.saturating_add(max_bytes).min(total_bytes);
-			match std::str::from_utf8(&bytes) {
-				Ok(full_text) => {
-					let mut s = start;
-					while s < total_bytes && !full_text.is_char_boundary(s) {
-						s += 1;
-					}
-					let mut e = raw_end;
-					while e > s && !full_text.is_char_boundary(e) {
-						e -= 1;
-					}
-					let next_offset = (e < total_bytes).then_some(e);
-					json!({
-						"content": &full_text[s..e],
-						"total_bytes": total_bytes,
-						"offset": s,
-						"next_offset": next_offset,
-					})
-				}
-				Err(_) => {
-					let next_offset = (raw_end < total_bytes).then_some(raw_end);
-					json!({
-						"content_base64": STANDARD.encode(&bytes[start..raw_end]),
-						"total_bytes": total_bytes,
-						"offset": start,
-						"next_offset": next_offset,
-					})
-				}
+			let shared = shared_bytes(
+				store,
+				outside,
+				auth,
+				invocation.investigating.as_ref(),
+				&args,
+			)
+			.await?;
+			if let Some(shared) = shared {
+				let mut data = page(&shared.bytes, &args, READ_BYTES);
+				data["name"] = json!(shared.name);
+				return Ok(read(data));
 			}
+			let path: String = field(&args, "path")?;
+			let bytes = scratch::read(store, outside, auth, &path).await?;
+			page(&bytes, &args, READ_BYTES)
 		}
 		"apply_patch" => {
 			let path: String = field(&args, "path")?;
@@ -777,17 +790,14 @@ async fn call(
 			store
 				.transact(outside, ws, |state, now| {
 					let run = state.participant(auth, now)?;
-					if !binding::agent(state, run)?
-						.1
-						.plugins
-						.contains(&id.to_string())
-					{
+					let uses = state.definition(run)?.agent.uses;
+					if !uses.plugins.contains(&id.to_string()) {
 						return Err(denied());
 					}
 					Ok(())
 				})
 				.await?;
-			let plugin = binding::package(store, outside, &current, id).await?;
+			let (plugin, _) = plugin_package(store, outside, &current, id).await?;
 			let skill = plugin
 				.skills
 				.into_iter()
@@ -854,7 +864,7 @@ async fn call(
 async fn external(
 	store: &Store,
 	outside: &mut OutsideTx,
-	auth: aidash_domain::RunAuthority,
+	auth: RunAuthority,
 	args: Value,
 	recovering: bool,
 ) -> Result<ToolOutcome> {
@@ -891,13 +901,13 @@ async fn external(
 		claim: field(&args, "claim")?,
 		attempt_id: None,
 	};
-	let op = store
+	let (tenant, op) = store
 		.transact(outside, auth.workspace_id, move |state, now| {
 			let run = state.participant(auth, now)?;
-			if !binding::agent(state, run)?.1.connections.contains(&id) {
+			if !state.definition(run)?.agent.uses.connections.contains(&id) {
 				return Err(denied());
 			}
-			state.reserve_external(auth, action, now)
+			Ok((state.tenant.id, state.reserve_external(auth, action, now)?))
 		})
 		.await?;
 	if op.state != OperationState::Reserved || op.dispatcher_run_id != auth.run_id {
@@ -914,10 +924,11 @@ async fn external(
 	}
 	let transport = crate::egress::transport(
 		store,
+		tenant,
 		auth,
 		op.call(),
 		configuration,
-		binding::origins()?,
+		super::origins()?,
 		ToolClients::new()?,
 	)?;
 	let reply = send_external(
@@ -955,6 +966,38 @@ async fn external(
 mod tests {
 	use super::*;
 	use aidash_domain::agent_result::AgentStatus;
+
+	#[test]
+	fn pages_join_up_to_the_whole_file_and_never_split_a_character() {
+		for bytes in ["aéあ🦀z".repeat(5).into_bytes(), vec![0xff; 21]] {
+			let mut whole = Vec::new();
+			let mut args = json!({"max_bytes": 4});
+			loop {
+				let part = page(&bytes, &args, READ_BYTES);
+				match part["content"].as_str() {
+					Some(text) => whole.extend_from_slice(text.as_bytes()),
+					None => whole.extend(
+						STANDARD
+							.decode(part["content_base64"].as_str().unwrap())
+							.unwrap(),
+					),
+				}
+				let ToolOutcome::Read { source_bytes, .. } = read(part.clone()) else {
+					panic!("a page is a read");
+				};
+				assert!((1..=4).contains(&source_bytes));
+				let Some(next) = part["next_offset"].as_u64() else {
+					break;
+				};
+				args["offset"] = json!(next);
+			}
+			assert_eq!(whole, bytes);
+		}
+		assert_eq!(
+			page(b"short", &json!({"offset": 99}), READ_BYTES)["content"],
+			""
+		);
+	}
 
 	#[test]
 	fn tool_conflicts_and_not_found_return_structured_rejections_while_revoked_authority_propagates()

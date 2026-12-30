@@ -18,7 +18,7 @@ import {
   NOW,
   owner,
   uuid,
-  workspace,
+  workspaceAs,
 } from "../../tests/workspace-data.ts";
 
 const form = (values) => {
@@ -38,6 +38,7 @@ const common = {
   poll_script: uuid(1100),
   poll_connection: uuid(41),
   participants: "2",
+  concurrency: "64",
   limit: "1.5",
 };
 
@@ -76,6 +77,7 @@ test("a trigger takes only the fields it needs", () => {
       filter_script_tool_id: null,
       coalesce_by_key: false,
       initial_participants: 2,
+      max_concurrency: 64,
       budget_limit_nanocredits: 1_500_000_000,
     });
   }
@@ -102,22 +104,26 @@ test("a filter, a limit and coalescing are set only when chosen", () => {
   assert.equal(chosen.budget_limit_nanocredits, null);
 });
 
-test("the Requester enables a Duty and the Owner can stop it", () => {
-  const theirs = { requester_identity_id: member };
-  const actions = (given, identity) =>
-    dutyActions(duty({ ...theirs, ...given }), workspace(), identity);
-  assert.deepEqual(actions({ status: "draft" }, member), {
+test("the Requester enables a Duty and administrators can stop it", () => {
+  const theirs = (status) => duty({ requester_identity_id: member, status });
+  const forMember = (status, identity = member) =>
+    dutyActions(theirs(status), workspaceAs("member"), identity);
+  assert.deepEqual(forMember("draft"), {
     enable: true,
     stop: false,
     takeOver: false,
     consentInAdvance: false,
   });
-  // The Owner cannot start it in the Requester's name.
-  assert.equal(actions({ status: "draft" }, owner).enable, false);
-  assert.equal(actions({ status: "enabled" }, owner).stop, true);
-  assert.equal(actions({ status: "enabled" }, member).stop, true);
-  assert.equal(actions({ status: "enabled" }, uuid(3)).stop, false);
-  assert.equal(actions({ status: "stopped" }, member).enable, true);
+  assert.equal(forMember("stopped").enable, true);
+  assert.equal(forMember("enabled").stop, true);
+  assert.equal(forMember("enabled", uuid(4)).stop, false);
+  for (const role of ["owner", "admin"]) {
+    const actions = (status) =>
+      dutyActions(theirs(status), workspaceAs(role), owner);
+    // Nobody starts it in the Requester's name.
+    assert.equal(actions("draft").enable, false, role);
+    assert.equal(actions("enabled").stop, true, role);
+  }
 });
 
 test("after its Requester left, a Duty waits for someone to take it over", () => {
@@ -126,22 +132,23 @@ test("after its Requester left, a Duty waits for someone to take it over", () =>
     status: "stopped",
     stop_reason: "requester_left",
   });
-  for (const identity of [owner, member]) {
-    const actions = dutyActions(left, workspace(), identity);
-    assert.equal(actions.takeOver, true);
-    assert.equal(actions.enable, false);
+  for (const role of ["owner", "admin", "member"]) {
+    const actions = dutyActions(left, workspaceAs(role), member);
+    assert.equal(actions.takeOver, true, role);
+    assert.equal(actions.enable, false, role);
   }
-  const mine = { ...left, requester_identity_id: owner };
-  const actions = dutyActions(mine, workspace(), owner);
+  const mine = { ...left, requester_identity_id: member };
+  const actions = dutyActions(mine, workspaceAs("member"), member);
   assert.equal(actions.takeOver, false);
   assert.equal(actions.enable, true);
 });
 
-test("only the Owner consents in advance, and only within bounds", () => {
-  const consents = (identity) =>
-    dutyActions(duty(), workspace(), identity).consentInAdvance;
-  assert.equal(consents(owner), true);
-  assert.equal(consents(member), false);
+test("only administrators consent in advance, and only within bounds", () => {
+  const consents = (role) =>
+    dutyActions(duty(), workspaceAs(role), owner).consentInAdvance;
+  assert.equal(consents("owner"), true);
+  assert.equal(consents("admin"), true);
+  assert.equal(consents("member"), false);
 
   const bounded = advanceConsent();
   const unbounded = (given, over = connection()) =>

@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
-	database::test_root,
+	database::{scope::DatabaseScope, test_root},
 	models::{CredentialStoreResources, CredentialStoreVersions, Identities, OidcExchanges},
+	testing::tenant_of,
 };
-use aidash_application::workspaces::WorkspaceDirectory;
+use aidash_application::tenants::TenantDirectory;
 use base64::Engine as _;
 mod desktop;
 mod events;
@@ -94,6 +95,48 @@ async fn begin(
 	}
 }
 
+/// Signs people in to a Store the way a browser does.
+pub(crate) struct People(Provider);
+
+impl People {
+	pub(crate) async fn start() -> Self {
+		Self(Provider::start().await)
+	}
+
+	/// The person, and the headers of every later request of their browser.
+	pub(crate) async fn sign_in(
+		&self,
+		store: &mut Store,
+		outside: &mut OutsideTx,
+		subject: &str,
+	) -> (IdentityId, http::HeaderMap) {
+		let claims = json!({
+			"sub": subject,
+			"email": format!("{subject}@example.test"),
+			"email_verified": true,
+			"name": subject,
+		});
+		let login = begin(store, outside, &self.0, Answer::Token(claims)).await;
+		let signed = auth(store, outside, &login.callback).await.unwrap();
+		let session = cookie(&signed, "aidash-session=");
+		let csrf = cookie(&signed, "aidash-csrf=");
+		let mut headers = http::HeaderMap::new();
+		let mut set = |name: &'static str, value: &str| {
+			headers.insert(name, HeaderValue::from_str(value).unwrap());
+		};
+		set("origin", ORIGIN);
+		set("cookie", &format!("{session}; {csrf}"));
+		set("x-aidash-csrf", csrf.split_once('=').unwrap().1);
+		let profile = Request {
+			headers: headers.clone(),
+			..request("GET", "/api/session", json!({}), "")
+		};
+		let profile = body(&auth(store, outside, &profile).await.unwrap());
+		let person = serde_json::from_value(profile["identity_id"].clone()).unwrap();
+		(person, headers)
+	}
+}
+
 #[tokio::test]
 async fn a_token_the_provider_signed_for_this_login_starts_a_session() {
 	let (_db, mut store, _, _) = crate::testing::workspace().await;
@@ -176,9 +219,13 @@ async fn a_token_the_provider_signed_for_this_login_starts_a_session() {
 			})
 			.await
 			.unwrap();
-		let workspaces = store.identity_workspaces(outside, id).await.unwrap();
-		assert_eq!(workspaces.len(), 1);
-		assert_eq!(workspaces[0].0.kind, aidash_domain::WorkspaceKind::Personal);
+		let tenants = store.identity_tenants(outside, id).await.unwrap();
+		assert_eq!(tenants.len(), 1);
+		assert_eq!(tenants[0].0.kind, aidash_domain::TenantKind::Personal);
+		assert_eq!(profile["default_tenant_id"], json!(tenants[0].0.id));
+		let first = store.open_workspaces(outside, id).await.unwrap();
+		assert_eq!(first.len(), 1);
+		assert_eq!(profile["default_workspace_id"], json!(first[0]));
 		assert!(matches!(
 			auth(&store, outside, &login.callback).await,
 			Err(Error::Unauthorized)
@@ -202,7 +249,7 @@ async fn a_token_the_provider_signed_for_this_login_starts_a_session() {
 			auth(&store, outside, &lookup).await,
 			Err(Error::Unauthorized)
 		));
-		// A browser redirect returns to the same identity and Personal Workspace.
+		// A browser redirect returns to the same identity and Personal Tenant.
 		let mut repeat = begin(
 			&mut store,
 			outside,
@@ -223,10 +270,7 @@ async fn a_token_the_provider_signed_for_this_login_starts_a_session() {
 		let profile = body(&auth(&store, outside, &lookup).await.unwrap());
 		assert_eq!(profile["identity_id"], json!(id));
 		assert!(profile["email"].is_null());
-		assert_eq!(
-			store.identity_workspaces(outside, id).await.unwrap(),
-			workspaces
-		);
+		assert_eq!(store.identity_tenants(outside, id).await.unwrap(), tenants);
 	})
 	.await;
 }
@@ -278,9 +322,9 @@ async fn a_token_that_is_not_this_providers_for_this_login_signs_nobody_in() {
 }
 
 #[tokio::test]
-async fn workspace_secrets_are_host_bound_write_only_and_purged_with_their_workspace() {
+async fn tenant_secrets_are_host_bound_write_only_and_purged_with_their_tenant() {
 	let (db, store, ws, person) = crate::testing::workspace().await;
-	let other: WorkspaceId = db.workspace("other").await.workspace().unwrap().into();
+	let other: TenantId = db.workspace("other").await.tenant().unwrap().into();
 	let actor = Actor {
 		person,
 		subject: "owner".into(),
@@ -300,11 +344,12 @@ async fn workspace_secrets_are_host_bound_write_only_and_purged_with_their_works
 		)
 	};
 	test_root(async |outside| {
+		let tenant = tenant_of(&store, outside, ws).await;
 		let mut wrong = store.clone();
 		wrong.identity.keys = Arc::new(vec![crypto::Key::parse(&"22".repeat(32).into()).unwrap()]);
 		assert!(crypto::register(&wrong, outside).await.is_err());
 		let path = ["secrets", name];
-		let response = handle(&store, outside, &actor, ws, &path, &make(0_i64, canary))
+		let response = handle(&store, outside, &actor, tenant, &path, &make(0_i64, canary))
 			.await
 			.unwrap();
 		let created = body(&response);
@@ -316,26 +361,27 @@ async fn workspace_secrets_are_host_bound_write_only_and_purged_with_their_works
 		);
 		assert!(!created.to_string().contains(canary));
 		let check = store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+			.in_tenant(outside, tenant, async |tx| {
 				assert_eq!(
-					connections::resolve(&store, tx, ws, name, url)
+					connections::resolve(&store, tx, tenant, name, url)
 						.await?
 						.expose_secret(),
 					canary
 				);
 				assert!(
-					connections::resolve(&store, tx, ws, name, "https://other.example.test/")
+					connections::resolve(&store, tx, tenant, name, "https://other.example.test/")
 						.await
 						.unwrap_err()
 						.to_string()
 						.contains("secret_unavailable")
 				);
 				assert!(
-					!serde_json::to_string(&CredentialStoreResources::rows(tx, ws.get()).await?)?
-						.contains(canary)
+					!serde_json::to_string(
+						&CredentialStoreResources::rows(tx, tenant.get()).await?
+					)?
+					.contains(canary)
 				);
-				let mut version = CredentialStoreVersions::rows(tx, ws.get())
+				let mut version = CredentialStoreVersions::rows(tx, tenant.get())
 					.await?
 					.pop()
 					.unwrap();
@@ -345,15 +391,14 @@ async fn workspace_secrets_are_host_bound_write_only_and_purged_with_their_works
 						.windows(canary.len())
 						.any(|w| w == canary.as_bytes())
 				);
-				version.workspace_id = other.get();
+				version.tenant_id = other.get();
 				assert!(open(&store, &version).is_err());
 				Ok(())
 			})
 			.await;
 		check.unwrap();
 		store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(other), async |tx| {
+			.in_tenant(outside, other, async |tx| {
 				assert!(
 					connections::resolve(&store, tx, other, name, url)
 						.await
@@ -372,7 +417,7 @@ async fn workspace_secrets_are_host_bound_write_only_and_purged_with_their_works
 			"",
 		);
 		assert!(
-			handle(&store, outside, &actor, ws, &path, &retarget)
+			handle(&store, outside, &actor, tenant, &path, &retarget)
 				.await
 				.is_err()
 		);
@@ -381,7 +426,7 @@ async fn workspace_secrets_are_host_bound_write_only_and_purged_with_their_works
 				&store,
 				outside,
 				&actor,
-				ws,
+				tenant,
 				&path,
 				&request(
 					"PUT",
@@ -395,34 +440,35 @@ async fn workspace_secrets_are_host_bound_write_only_and_purged_with_their_works
 		);
 		assert_ne!(updated["fingerprint"], created["fingerprint"]);
 		store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+			.in_tenant(outside, tenant, async |tx| {
 				assert_eq!(
-					connections::resolve(&store, tx, ws, name, url)
+					connections::resolve(&store, tx, tenant, name, url)
 						.await?
 						.expose_secret(),
 					"replacement-key-296"
 				);
-				let versions = CredentialStoreVersions::rows(tx, ws.get()).await?;
+				let versions = CredentialStoreVersions::rows(tx, tenant.get()).await?;
 				assert_eq!(versions.len(), 1);
 				assert_eq!(versions[0].version, 2);
 				assert!(
-					!serde_json::to_string(&CredentialStoreResources::rows(tx, ws.get()).await?)?
-						.contains("replacement-key-296")
+					!serde_json::to_string(
+						&CredentialStoreResources::rows(tx, tenant.get()).await?
+					)?
+					.contains("replacement-key-296")
 				);
 				Ok(())
 			})
 			.await
 			.unwrap();
 		let delete = request("DELETE", "", json!({"expected_revision":2}), "");
-		handle(&store, outside, &actor, ws, &path, &delete)
+		handle(&store, outside, &actor, tenant, &path, &delete)
 			.await
 			.unwrap();
 		let list = handle(
 			&store,
 			outside,
 			&actor,
-			ws,
+			tenant,
 			&["secrets"],
 			&request("GET", "", json!({}), ""),
 		)
@@ -430,17 +476,16 @@ async fn workspace_secrets_are_host_bound_write_only_and_purged_with_their_works
 		.unwrap();
 		assert_eq!(body(&list), json!([]));
 		store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+			.in_tenant(outside, tenant, async |tx| {
 				assert!(
-					connections::resolve(&store, tx, ws, name, url)
+					connections::resolve(&store, tx, tenant, name, url)
 						.await
 						.unwrap_err()
 						.to_string()
 						.contains("secret_unavailable")
 				);
 				assert!(
-					CredentialStoreVersions::rows(tx, ws.get())
+					CredentialStoreVersions::rows(tx, tenant.get())
 						.await?
 						.is_empty()
 				);
@@ -452,23 +497,23 @@ async fn workspace_secrets_are_host_bound_write_only_and_purged_with_their_works
 			&store,
 			outside,
 			&actor,
-			ws,
+			tenant,
 			&path,
 			&make(0, "second-secret-296"),
 		)
 		.await
 		.unwrap();
-		store.delete_owned(outside, ws, person).await.unwrap();
+		store.delete_tenant(outside, tenant, person).await.unwrap();
 		store
 			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+			.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), async |tx| {
 				assert!(
-					CredentialStoreResources::rows(tx, ws.get())
+					CredentialStoreResources::rows(tx, tenant.get())
 						.await?
 						.is_empty()
 				);
 				assert!(
-					CredentialStoreVersions::rows(tx, ws.get())
+					CredentialStoreVersions::rows(tx, tenant.get())
 						.await?
 						.is_empty()
 				);
@@ -481,13 +526,14 @@ async fn workspace_secrets_are_host_bound_write_only_and_purged_with_their_works
 }
 
 #[tokio::test]
-async fn a_personal_plan_callback_is_one_use_and_unavailable_to_shared_workspaces() {
+async fn a_personal_plan_callback_is_one_use_and_unavailable_to_shared_tenants() {
 	let (_db, store, shared, person) = crate::testing::workspace().await;
 	test_root(async |outside| {
-		let ws = app::workspaces::first_login(outside, &store, person, Utc::now())
+		let shared = tenant_of(&store, outside, shared).await;
+		let (personal, _) = app::tenants::first_login(outside, &store, person, Utc::now())
 			.await
-			.unwrap()
-			.id;
+			.unwrap();
+		let tenant = personal.id;
 		let authorize = request("PUT", "", json!({"step":"authorize","port":18920}), "");
 		assert!(matches!(
 			plan::handle(&store, outside, shared, person, &authorize).await,
@@ -495,7 +541,7 @@ async fn a_personal_plan_callback_is_one_use_and_unavailable_to_shared_workspace
 		));
 
 		let started = body(
-			&plan::handle(&store, outside, ws, person, &authorize)
+			&plan::handle(&store, outside, tenant, person, &authorize)
 				.await
 				.unwrap(),
 		);
@@ -515,27 +561,26 @@ async fn a_personal_plan_callback_is_one_use_and_unavailable_to_shared_workspace
 			)
 		};
 		assert!(
-			plan::handle(&store, outside, ws, person, &callback("unrelated"))
+			plan::handle(&store, outside, tenant, person, &callback("unrelated"))
 				.await
 				.is_err()
 		);
 		let valid = callback(&params["state"]);
 		let completed = body(
-			&plan::handle(&store, outside, ws, person, &valid)
+			&plan::handle(&store, outside, tenant, person, &valid)
 				.await
 				.unwrap(),
 		);
 		assert_eq!(completed, json!({"outcome":"denied","connection":null}));
 		assert!(
-			plan::handle(&store, outside, ws, person, &valid)
+			plan::handle(&store, outside, tenant, person, &valid)
 				.await
 				.is_err()
 		);
 		store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+			.in_tenant(outside, tenant, async |tx| {
 				assert!(
-					CredentialStoreVersions::rows(tx, ws.get())
+					CredentialStoreVersions::rows(tx, tenant.get())
 						.await?
 						.is_empty()
 				);
@@ -578,11 +623,12 @@ async fn connection_resolution_checks_each_requested_host_and_stops_on_revocatio
 		"",
 	);
 	test_root(async |outside| {
+		let tenant = tenant_of(&store, outside, ws).await;
 		assert!(matches!(
-			handle(&store, outside, &other, ws, &["connections"], &create).await,
+			handle(&store, outside, &other, tenant, &["connections"], &create).await,
 			Err(Error::ForbiddenBecause(_))
 		));
-		let response = handle(&store, outside, &owner, ws, &["connections"], &create)
+		let response = handle(&store, outside, &owner, tenant, &["connections"], &create)
 			.await
 			.unwrap();
 		let record = body(&response);
@@ -590,12 +636,12 @@ async fn connection_resolution_checks_each_requested_host_and_stops_on_revocatio
 		assert!(record.get("credential").is_none());
 		let id: ConnectionId = serde_json::from_value(record["id"].clone()).unwrap();
 		for host in ["one.example.test", "two.example.test"] {
-			let (bound, secret) = credential(&store, outside, ws, id, host).await.unwrap();
+			let (bound, secret) = credential(&store, outside, tenant, id, host).await.unwrap();
 			assert_eq!(bound, host);
 			assert_eq!(secret.expose_secret(), value);
 		}
 		assert!(
-			credential(&store, outside, ws, id, "three.example.test")
+			credential(&store, outside, tenant, id, "three.example.test")
 				.await
 				.is_err()
 		);
@@ -621,30 +667,29 @@ async fn connection_resolution_checks_each_requested_host_and_stops_on_revocatio
 		gateway.connection_broker = Some(Arc::new(TestBroker::default()));
 		configure_store(&mut gateway, Some(&settings), Some(signing)).unwrap();
 		assert_eq!(key, gateway.identity.signing_key().unwrap());
-		let sealed = seal(&store, ws, "test", 1, &value.into()).unwrap();
+		let sealed = seal(&store, tenant, "test", 1, &value.into()).unwrap();
 		assert!(open(&brokered, &sealed).is_err());
-		assert!(seal(&gateway, ws, "test", 1, &value.into()).is_err());
+		assert!(seal(&gateway, tenant, "test", 1, &value.into()).is_err());
 		assert!(matches!(
-			credential(&brokered, outside, ws, id, "one.example.test").await,
+			credential(&brokered, outside, tenant, id, "one.example.test").await,
 			Err(app::Error::ConnectionStoreUnavailable)
 		));
-		for path in [["secrets"], ["connections"]] {
-			assert!(matches!(
-				handle(
-					&brokered,
-					outside,
-					&owner,
-					ws,
-					&path,
-					&request("GET", "", json!({}), "")
-				)
-				.await,
-				Err(Error::Unavailable(_))
-			));
-		}
-		assert!(brokered.delete_owned(outside, ws, person).await.is_err());
+		// The broker owns the secrets. What Connections there are is told without it.
+		let read = request("GET", "", json!({}), "");
+		let secrets = handle(&brokered, outside, &owner, tenant, &["secrets"], &read).await;
+		assert!(matches!(secrets, Err(Error::Unavailable(_))));
+		let connections = handle(&brokered, outside, &owner, tenant, &["connections"], &read)
+			.await
+			.unwrap();
+		assert!(!body(&connections).as_array().unwrap().is_empty());
 		assert!(
-			credential(&store, outside, ws, id, "one.example.test")
+			brokered
+				.delete_tenant(outside, tenant, person)
+				.await
+				.is_err()
+		);
+		assert!(
+			credential(&store, outside, tenant, id, "one.example.test")
 				.await
 				.is_ok()
 		);
@@ -652,32 +697,31 @@ async fn connection_resolution_checks_each_requested_host_and_stops_on_revocatio
 		let name = id.to_string();
 		let path = ["connections", &name];
 		assert!(
-			handle(&store, outside, &other, ws, &path, &delete)
+			handle(&store, outside, &other, tenant, &path, &delete)
 				.await
 				.is_err()
 		);
 		assert_eq!(
-			handle(&store, outside, &owner, ws, &path, &delete)
+			handle(&store, outside, &owner, tenant, &path, &delete)
 				.await
 				.unwrap()
 				.status,
 			StatusCode::NO_CONTENT
 		);
 		assert!(
-			credential(&store, outside, ws, id, "one.example.test")
+			credential(&store, outside, tenant, id, "one.example.test")
 				.await
 				.is_err()
 		);
 		store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+			.in_tenant(outside, tenant, async |tx| {
 				assert!(
-					CredentialStoreResources::rows(tx, ws.get())
+					CredentialStoreResources::rows(tx, tenant.get())
 						.await?
 						.is_empty()
 				);
 				assert!(
-					CredentialStoreVersions::rows(tx, ws.get())
+					CredentialStoreVersions::rows(tx, tenant.get())
 						.await?
 						.is_empty()
 				);
@@ -737,14 +781,14 @@ async fn provider_logout_redeems_one_signed_receipt_and_ends_only_the_named_sess
 #[derive(Default)]
 pub(crate) struct TestBroker {
 	route: Option<SecretRoute>,
-	pub(crate) calls: std::sync::Mutex<Vec<(WorkspaceId, ConnectionId, SecretCall)>>,
+	pub(crate) calls: std::sync::Mutex<Vec<(TenantId, ConnectionId, SecretCall)>>,
 }
 
 impl TestBroker {
-	pub(crate) fn install(store: &mut Store, workspace_id: WorkspaceId, base: &str) -> Arc<Self> {
+	pub(crate) fn install(store: &mut Store, tenant_id: TenantId, base: &str) -> Arc<Self> {
 		let broker = Arc::new(Self {
 			route: Some(SecretRoute {
-				workspace_id,
+				tenant_id,
 				base: Url::parse(base).unwrap(),
 				token: "managed-call-capability".into(),
 			}),
@@ -761,7 +805,7 @@ impl ConnectionBroker for TestBroker {
 		&self,
 		_: &mut OutsideTx,
 		_: IdentityId,
-		_: WorkspaceId,
+		_: TenantId,
 		_: &[&str],
 		_: &Request,
 	) -> Result<Reply> {
@@ -773,7 +817,7 @@ impl ConnectionBroker for TestBroker {
 	async fn credential(
 		&self,
 		_: &mut OutsideTx,
-		_: WorkspaceId,
+		_: TenantId,
 		_: ConnectionId,
 		_: &str,
 	) -> app::Result<SecretString> {
@@ -782,19 +826,16 @@ impl ConnectionBroker for TestBroker {
 	async fn forward(
 		&self,
 		_: &mut OutsideTx,
-		workspace: WorkspaceId,
+		tenant: TenantId,
 		connection: ConnectionId,
 		call: SecretCall,
 	) -> app::Result<SecretRoute> {
-		self.calls
-			.lock()
-			.unwrap()
-			.push((workspace, connection, call));
+		self.calls.lock().unwrap().push((tenant, connection, call));
 		self.route
 			.clone()
 			.ok_or(app::Error::BrokerUnavailable { correlation: None })
 	}
-	async fn retire(&self, _: &mut OutsideTx, _: WorkspaceId, _: IdentityId) -> Result<()> {
+	async fn retire(&self, _: &mut OutsideTx, _: TenantId, _: IdentityId) -> Result<()> {
 		Err(Error::Unavailable("offline".into()))
 	}
 }

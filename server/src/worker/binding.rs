@@ -1,42 +1,28 @@
-//! Bind each attempt to a Workspace model and the active Run before resolving
-//! any credential. Never put a key in an Agent's instructions or history.
+//! Bind each attempt to the engine its Run may use now, before resolving any credential. Never put
+//! a key in an Agent's instructions or history.
 use super::{Runtime, tools};
 use crate::Store;
-use crate::{database::scope::DatabaseScope, models::WorkspaceAgents};
 use aidash_application::{
 	Error, OutsideTx, Result,
 	coordination::{InferenceRoute, WorkspaceState},
-	plugins::PluginRepository,
+	plugins::{Caller, PluginRepository},
 	ports::{NoProgress, WorkspaceRepository},
-	provider_access::{Access, Context, KeylessAccess, ProviderAccess, Source, WorkspaceAccess},
+	provider_access::{Access, Context, CredentialAccess, KeylessAccess, ProviderAccess, Source},
+	registry::{Payer, Subscription, TenantModel, estimate},
 };
 use aidash_domain::{
-	ForbiddenReason, RunKind, TaskRun,
+	AgentEngine, ForbiddenReason, RunKind, TaskRun,
+	agent_plugin::{self, AgentPluginRef, LoadedPlugin, PluginFile},
 	ids::{AttemptId, PluginId},
 	keyless::PermittedOrigins,
-	model::ModelConfig,
 	provider::InputFormat,
-	task::specialist::WorkingSet,
+	task::Actor,
 };
 use aidash_harness::{Binding, Invocation, ToolOutcome};
 use async_trait::async_trait;
-use reinhardt::db::orm::Model;
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
-pub(super) fn estimate(model: &ModelConfig) -> i64 {
-	model
-		.cost
-		.get("estimate_nanocredits")
-		.and_then(|v| v.as_i64())
-		.filter(|n| *n > 0)
-		.unwrap_or(if model.provider_credential.is_some() {
-			1_000_000_000
-		} else {
-			0
-		})
-}
-
-pub(super) fn origins() -> Result<KeylessAccess> {
+pub(crate) fn origins() -> Result<KeylessAccess> {
 	let entries = std::env::var("AIDASH_KEYLESS_PRIVATE_ORIGINS").unwrap_or_default();
 	Ok(KeylessAccess::permitting(PermittedOrigins::parse(
 		entries.split(',').map(str::trim).filter(|s| !s.is_empty()),
@@ -47,87 +33,50 @@ fn denied() -> Error {
 	Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged)
 }
 
-pub(super) fn agent<'a>(
-	state: &'a WorkspaceState,
-	run: &TaskRun,
-) -> Result<(&'a str, &'a WorkingSet)> {
-	let task = state.task(run.task_id)?;
-	if run.role_kind == RunKind::GoalJudge {
-		return Ok(("", &task.available));
-	}
-	let pin = run.agent();
-	if let Some(agent) = task.specialists.get(&pin) {
-		return Ok((&agent.instructions, &agent.uses));
-	}
-	let agent = &state.agents.get(&pin).ok_or_else(denied)?.definition;
-	Ok((&agent.instructions, &agent.uses))
-}
-
-/// Agent versions are immutable. The shared domain working set covers resource
-/// pins, while the server stores the tool exclusions on the same saved version.
-/// Filter before the harness persists its bound names, including peer builtins.
-pub(super) async fn removed(
-	store: &Store,
-	outside: &mut OutsideTx,
-	run: &TaskRun,
-) -> Result<BTreeSet<String>> {
-	if run.role_kind != RunKind::Participant || run.is_task_local_specialist {
-		return Ok(BTreeSet::new());
-	}
-	store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(run.workspace_id), async |tx| {
-			let row = WorkspaceAgents::objects()
-				.filter(WorkspaceAgents::field_workspace_id().eq(run.workspace_id.get()))
-				.filter(WorkspaceAgents::field_agent_id().eq(run.agent_id.clone()))
-				.filter(WorkspaceAgents::field_agent_version().eq(run.agent_version.clone()))
-				.all_with_executor(tx)
-				.await?
-				.into_iter()
-				.find(|a| a.task_id.is_none())
-				.ok_or_else(|| crate::Error::from(denied()))?;
-			Ok(match row.definition.get("removed_default_tools") {
-				Some(names) => serde_json::from_value(names.clone())?,
-				None => BTreeSet::new(),
-			})
-		})
-		.await
-		.map_err(Into::into)
+/// The Model that Aidash calls itself for `run`. One that left the Registry can come back, so the
+/// Run waits for it.
+fn model<'a>(state: &'a WorkspaceState, run: &TaskRun) -> Result<&'a TenantModel> {
+	let AgentEngine::InternalModel { model_id } = state.engine(run)? else {
+		return Err(Error::Invalid(
+			"An External Agent makes its own model calls".into(),
+		));
+	};
+	let unbound = || Error::ProviderUnbound {
+		provider: state
+			.registry
+			.models
+			.get(&model_id)
+			.map_or_else(|| model_id.to_string(), |model| model.name.clone()),
+	};
+	state.registry.model(model_id).map_err(|_| unbound())
 }
 
 /// Resolve only the immutable copy the Agent selected. Listing a package,
 /// or successfully testing it, does not make it usable by a participant.
-pub(super) async fn package(
+pub(crate) async fn plugin_package(
 	store: &Store,
 	outside: &mut OutsideTx,
 	run: &TaskRun,
 	id: PluginId,
-) -> Result<aidash_domain::agent_plugin::LoadedPlugin> {
-	use aidash_domain::{
-		agent_plugin::{self, AgentPluginRef},
-		task::Actor,
-	};
+) -> Result<(LoadedPlugin, Vec<PluginFile>)> {
 	let auth = run.authority();
-	let by = Actor::Run(run, &auth);
-	let plugin = PluginRepository::get(store, run.workspace_id, by, id).await?;
-	if plugin.id != id
-		|| plugin.workspace_id != run.workspace_id
-		|| !plugin.enabled
-		|| plugin.saved_by.is_none()
-	{
-		return Err(denied());
+	let by = Caller::Workspace(run.workspace_id, Actor::Run(run, &auth));
+	// The Registry shows a caller nothing but what belongs to the Tenant of the Workspace.
+	let plugin = PluginRepository::get(store, by, id).await?;
+	if plugin.id != id || !plugin.enabled || plugin.saved_by.is_none() {
+		return Err(Error::NotFound("Plugin".into()));
 	}
 	let files = store.pinned_files(outside, by, &plugin).await?;
 	let loaded = agent_plugin::load(&files).map_err(aidash_domain::Error::from)?;
 	if AgentPluginRef::of(&loaded, &plugin.package.source) != plugin.package {
 		return Err(denied());
 	}
-	Ok(loaded)
+	Ok((loaded, files))
 }
 
 /// A distribution supplies its KMS-backed signer and metadata repository at startup.
 /// The broker path has no local key material reader and cannot fall back to one.
-static BROKER: std::sync::OnceLock<WorkspaceAccess> = std::sync::OnceLock::new();
+pub(crate) static BROKER: std::sync::OnceLock<CredentialAccess> = std::sync::OnceLock::new();
 
 pub fn install_credential_broker(
 	endpoint: String,
@@ -145,7 +94,7 @@ pub fn install_credential_broker(
 		signer,
 	)?;
 	BROKER
-		.set(WorkspaceAccess {
+		.set(CredentialAccess {
 			keyless: origins()?,
 			repository,
 			reader: None,
@@ -171,14 +120,15 @@ impl ProviderAccess for AccessPolicy {
 	) -> Result<()> {
 		let auth = context.run.ok_or_else(denied)?;
 		let attempt = AttemptId::from(aidash_integrations::inference::run_subject(context)?.call);
-		if context.workspace_id != auth.workspace_id {
+		if context.workspace_id != Some(auth.workspace_id) {
 			return Err(denied());
 		}
 		self.store
 			.transact(outside, auth.workspace_id, |state, now| {
 				let run = state.admit(auth, now)?;
 				let reservation = state.reservations.get(&attempt).ok_or_else(denied)?;
-				if reservation.task_id != auth.task_id
+				if state.tenant.id != context.tenant_id
+					|| reservation.task_id != auth.task_id
 					|| reservation.run_id != auth.run_id
 					|| reservation.execution_generation != auth.generation
 					|| reservation.state != aidash_domain::budgets::ReservationState::Dispatched
@@ -189,45 +139,34 @@ impl ProviderAccess for AccessPolicy {
 				{
 					return Err(denied());
 				}
-				let (_, allowed) = agent(state, run)?;
-				let model = state
-					.models
-					.get(&self.route.model)
-					.filter(|m| {
-						m.enabled
-							&& allowed.models.contains(&m.name)
-							&& m.connection_id == self.route.connection_id
-							&& m.definition.endpoint == endpoint
-					})
-					.ok_or_else(denied)?;
-				match source {
-					Source::Keyless
-						if model.connection_id.is_none()
-							&& model.definition.plan_connection.is_none() =>
+				let payer = state.payer(run)?;
+				let model = model(state, run)?;
+				if model.name != self.route.model
+					|| model.connection_id != self.route.connection_id
+					|| model.definition.endpoint != endpoint
+				{
+					return Err(denied());
+				}
+				let host = reqwest::Url::parse(endpoint).map_err(|_| denied())?;
+				match (source, payer) {
+					(Source::Keyless, Payer::Nobody) => Ok(()),
+					(
+						Source::Tenant { provider },
+						Payer::Connection {
+							connection,
+							destination,
+						},
+					) if model.definition.provider_credential.as_ref() == Some(provider)
+						&& context.provider_credential_id == Some(connection.id().get())
+						&& host.host_str() == Some(destination.as_str()) =>
 					{
-						Ok(())
-					}
-					Source::Workspace { provider }
-						if model.definition.provider_credential.as_ref() == Some(provider) =>
-					{
-						let id = model.connection_id.ok_or_else(denied)?;
-						let host = reqwest::Url::parse(endpoint).map_err(|_| denied())?;
-						if context.provider_credential_id != Some(id.get())
-							|| !state.connections.iter().any(|c| {
-								c.connection_id == id
-									&& c.revoked_at.is_none() && c
-									.destinations
-									.contains(host.host_str().unwrap_or_default())
-							}) {
-							return Err(denied());
-						}
 						Ok(())
 					}
 					_ => Err(denied()),
 				}
 			})
 			.await?;
-		if matches!(source, Source::Workspace { .. })
+		if matches!(source, Source::Tenant { .. })
 			&& let Some(broker) = BROKER.get()
 		{
 			broker.check(outside, context, endpoint, source).await?;
@@ -255,7 +194,7 @@ impl ProviderAccess for AccessPolicy {
 					.await;
 			}
 			Source::Plan { .. } => return Err(denied()),
-			Source::Workspace { .. } => {
+			Source::Tenant { .. } => {
 				if let Some(broker) = BROKER.get() {
 					return broker.resolve(outside, context, endpoint, source).await;
 				}
@@ -269,7 +208,7 @@ impl ProviderAccess for AccessPolicy {
 		let (host, bearer) = crate::identity::credential(
 			&self.store,
 			outside,
-			context.workspace_id,
+			context.tenant_id,
 			self.route.connection_id.ok_or_else(denied)?,
 			destination,
 		)
@@ -310,58 +249,67 @@ impl aidash_harness::Runtime for Runtime {
 		attempt: AttemptId,
 	) -> Result<Binding> {
 		let auth = run.authority();
-		let (model, mut instructions, plugins) =
-			self.store
-				.transact(outside, auth.workspace_id, move |state, now| {
-					let current = state.admit(auth, now)?;
-					let (text, allowed) = agent(state, current)?;
-					let mut instructions = text.to_string();
-					if current.role_kind == RunKind::Participant {
-						for name in &allowed.skills {
-							let skill = state
-								.skills
-								.get(name)
-								.filter(|s| s.enabled)
-								.ok_or_else(denied)?;
-							instructions
-								.push_str(&format!("\nSkill {name}\n{}", skill.definition.config));
-						}
-						for connection in state.connections.iter().filter(|c| {
-							c.revoked_at.is_none() && allowed.connections.contains(&c.connection_id)
-						}) {
-							instructions.push_str(&format!(
-								"\nConnection {} hosts {:?} operations {:?}",
-								connection.connection_id,
-								connection.destinations,
-								connection.operations
-							));
-						}
-					}
-					let model = allowed
-						.models
+		let (tenant, model, plan, definition, mut instructions) = self
+			.store
+			.transact(outside, auth.workspace_id, move |state, now| {
+				let run = state.admit(auth, now)?;
+				let plan = matches!(
+					state.payer(run)?,
+					Payer::Subscription(Subscription::ChatgptPlan)
+				);
+				let model = model(state, run)?.clone();
+				let definition = state.definition(run)?;
+				let mut instructions = definition.agent.instructions.clone();
+				if run.role_kind == RunKind::Participant {
+					let uses = &definition.agent.uses;
+					// What was turned off meanwhile is not offered any more.
+					for (name, skill) in uses
+						.skills
 						.iter()
-						.find_map(|name| {
-							state.models.get(name).filter(|m| {
-								m.enabled
-									&& m.connection_id.is_none_or(|id| {
-										state.connections.iter().any(|c| {
-											c.connection_id == id && c.revoked_at.is_none()
-										})
-									})
-							})
-						})
-						.cloned()
-						.ok_or_else(|| Error::Unavailable("Agent has no active model".into()))?;
-					Ok((model, instructions, allowed.plugins.clone()))
-				})
-				.await?;
+						.filter_map(|name| state.registry.skills.get_key_value(name))
+						.filter(|(_, skill)| skill.enabled)
+					{
+						instructions
+							.push_str(&format!("\nSkill {name}\n{}", skill.definition.config));
+					}
+					for connection in uses
+						.connections
+						.iter()
+						.filter_map(|id| state.registry.connections.get(id))
+						.filter(|connection| {
+							connection.is_active()
+								&& connection.scope.for_workspace(&state.workspace).is_ok()
+						}) {
+						instructions.push_str(&format!(
+							"\nConnection {} ({}) hosts {:?} operations {:?}",
+							connection.id(),
+							connection.name,
+							connection.scope.destinations,
+							connection.scope.operations
+						));
+					}
+				}
+				Ok((state.tenant.id, model, plan, definition, instructions))
+			})
+			.await?;
+		let mut plugins = Vec::new();
 		let mut plugin_mcp_tools = Vec::new();
 		if run.role_kind == RunKind::Participant {
-			for id in &plugins {
+			for id in &definition.agent.uses.plugins {
 				let plugin_id: PluginId = id.parse().map_err(|_| denied())?;
-				let plugin = package(&self.store, outside, run, plugin_id).await?;
+				let (plugin, _) = match plugin_package(&self.store, outside, run, plugin_id).await {
+					Ok(package) => package,
+					// An Administrator turned it off, or removed it.
+					Err(Error::NotFound(_)) => continue,
+					Err(error) => return Err(error),
+				};
+				plugins.push(plugin_id);
 				for skill in plugin.skills {
-					instructions.push_str(&format!("\nPlugin {id}, Skill {}. Read its SKILL.md and assets via skill_asset_read with directory {}.\n{}",skill.name,skill.directory,skill.description));
+					instructions.push_str(&format!(
+						"\nPlugin {id}, Skill {}. Read its SKILL.md and assets via \
+						 skill_asset_read with directory {}.\n{}",
+						skill.name, skill.directory, skill.description
+					));
 				}
 				plugin_mcp_tools.extend(
 					super::pod_tools::list_plugin_mcp_tools(&self.store, outside, run, plugin_id)
@@ -369,10 +317,9 @@ impl aidash_harness::Runtime for Runtime {
 				);
 			}
 		}
-		let removed = removed(&self.store, outside, run).await?;
 		let mut tools = tools::catalog(run.role_kind);
 		tools.retain(|tool| {
-			!removed.contains(&tool.name)
+			!definition.removed_default_tools.contains(&tool.name)
 				&& (tool.name != "skill_asset_read" || !plugins.is_empty())
 		});
 		for mcp_tool in plugin_mcp_tools {
@@ -385,13 +332,14 @@ impl aidash_harness::Runtime for Runtime {
 			connection_id: model.connection_id,
 		};
 		let context = aidash_integrations::inference::run_context(
+			tenant,
 			auth,
 			attempt,
 			model.connection_id.map(|id| id.get()),
 			Default::default(),
 			&model.definition.model_id,
 		)?;
-		let provider = if model.definition.uses_plan_connection() {
+		let provider = if plan {
 			let access = crate::identity::plan_access(&self.store, outside, auth).await?;
 			let scope = access.scope;
 			aidash_integrations::inference::plan_provider(
@@ -436,5 +384,12 @@ impl aidash_harness::Runtime for Runtime {
 		invocation: Invocation,
 	) -> Result<ToolOutcome> {
 		tools::execute(&self.store, outside, invocation, true).await
+	}
+	async fn take_turn(
+		&self,
+		outside: &mut OutsideTx,
+		turn: aidash_harness::acp::Turn,
+	) -> Result<()> {
+		crate::acp::take_turn(&self.store, outside, turn).await
 	}
 }

@@ -8,7 +8,7 @@ use aidash_application::{OutsideTx, coordination::WorkspaceState, ports::Workspa
 use aidash_domain::{
 	WorkspaceId,
 	identity::Principal,
-	ids::{ConsentId, IdentityId, NoteId},
+	ids::{ConsentId, DutyId, IdentityId, NoteId},
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::AtomicTransaction;
@@ -24,6 +24,7 @@ mod signing;
 mod tests;
 mod webhook;
 
+pub(crate) use duties::{remove_requester, started_limits};
 pub(crate) use scheduler::advance;
 pub(crate) use webhook::webhook;
 
@@ -35,6 +36,8 @@ pub(crate) struct Metadata {
 	note_created: BTreeMap<NoteId, Time>,
 	consent_created: BTreeMap<ConsentId, Time>,
 	expected_digests: BTreeMap<Uuid, String>,
+	/// Where the Requester of a Duty set how many Runs of one Task may work at once.
+	duty_concurrency: BTreeMap<DutyId, u16>,
 }
 
 pub(crate) async fn load(
@@ -108,6 +111,26 @@ fn semantic(error: Error) -> Error {
 	}
 }
 
+/// Whoever asks is in the Workspace. A Script reads the lists and no more.
+fn admit(
+	state: &WorkspaceState,
+	actor: &Actor,
+	path: &[&str],
+	req: &Request,
+	now: Time,
+) -> aidash_application::Result<()> {
+	state.access(actor.person)?;
+	if let Some(auth) = actor.run {
+		state.participant(auth, now)?;
+	}
+	if actor.script.is_some() && !(req.method == "GET" && matches!(path, ["files"] | ["duties"])) {
+		return Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
+	}
+	Ok(())
+}
+
 pub(crate) async fn handle(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -120,43 +143,46 @@ pub(crate) async fn handle(
 		["uploads", ..] => Ok(files::upload(store, outside, person(actor)?, ws, path, req)
 			.await
 			.unwrap_or_else(files::failure)),
+		["files", file, "versions", version, "content"] if req.method == "GET" => {
+			let version = version
+				.parse()
+				.map_err(|_| Error::Invalid("Invalid file version".into()))?;
+			files::download(store, outside, person(actor)?, ws, file.parse()?, version).await
+		}
 		["duties", id, "enable"] if req.method == "POST" => webhook::enable(
 			store,
 			outside,
 			person(actor)?,
 			ws,
 			id.parse()?,
-			serde_json::from_value(req.json()?).map_err(|e| Error::Unprocessable(e.to_string()))?,
+			duties::Reviewed::read(req.json()?).map_err(semantic)?,
 		)
 		.await
 		.map_err(semantic),
+		["duties", ..] => Reply::json(
+			duties::respond(store, outside, actor, ws, path, req)
+				.await
+				.map_err(semantic)?,
+		),
 		_ => {
 			let by = actor
 				.run
 				.map_or(Principal::Person(actor.person), Principal::Run);
 			let result = store
 				.transact(outside, ws, |state, now| {
-					state.access(actor.person)?;
-					if let Some(auth) = actor.run {
-						state.participant(auth, now)?;
-					}
-					if actor.script.is_some()
-						&& !(req.method == "GET" && matches!(path, ["files"] | ["duties"]))
-					{
-						return Err(aidash_application::Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotGranted,
-						));
-					}
+					admit(state, actor, path, req, now)?;
 					match path {
 						["files", ..] => files::handle(state, actor, path, req, now),
 						["memory", ..] => memory::handle(state, actor, by, path, req, now),
-						["duties", ..] => duties::handle(state, actor, by, path, req, now),
 						_ => Err(Error::NotFound("Workspace resource".into())),
 					}
 					.map_err(Into::into)
 				})
 				.await
 				.map_err(|error| semantic(error.into()))?;
+			if result.is_null() {
+				return Ok(Reply::empty(http::StatusCode::NO_CONTENT));
+			}
 			Reply::json(result)
 		}
 	}

@@ -15,32 +15,32 @@ import { noteDraft, parseTags, TAG_MAX, TAGS_MAX, TITLE_MAX } from "./model";
 
 const text = localized(
   {
-    add: "New note",
+    add: "Create note",
     edit: "Edit note",
     title: "Title",
-    body: "Note",
+    body: "Content",
     bodyHint:
-      "State one thing worth remembering, and when it applies. Never write credentials here.",
+      "Record one concrete takeaway and when it applies. Never include secrets or credentials.",
     tags: "Tags",
-    tagsHint: "Optional, separated by commas.",
-    tagsInvalid: `At most ${TAGS_MAX} tags of ${TAG_MAX} characters each.`,
+    tagsHint: "Optional, comma-separated.",
+    tagsInvalid: `Up to ${TAGS_MAX} tags, maximum ${TAG_MAX} characters each.`,
     save: "Save note",
     deleted:
-      "This note was deleted while you were editing. Your text is still here to copy.",
+      "This note was deleted while you were editing. Your draft remains visible so you can copy it.",
   },
   {
-    add: "新しいノート",
+    add: "ノートを作成",
     edit: "ノートを編集",
     title: "タイトル",
-    body: "内容",
+    body: "本文",
     bodyHint:
-      "覚えておきたいことを 1 つと、それがどんなときに役立つかを書いてください。認証情報は書かないでください。",
+      "再利用したい要点と適用条件を簡潔に記載してください。認証情報やシークレットは書かないでください。",
     tags: "タグ",
-    tagsHint: "省略できます。カンマで区切ります。",
-    tagsInvalid: `タグは ${TAGS_MAX} 個まで、1 つ ${TAG_MAX} 文字までです。`,
-    save: "ノートを保存",
+    tagsHint: "任意（カンマ区切り）。",
+    tagsInvalid: `タグは最大 ${TAGS_MAX} 個、各 ${TAG_MAX} 文字以内にしてください。`,
+    save: "保存",
     deleted:
-      "編集している間に、このノートは削除されました。入力した文章は残っているので、必要ならコピーしてください。",
+      "編集中にこのノートは削除されました。入力中の内容は残っているため、必要に応じてコピーしてください。",
   },
 );
 

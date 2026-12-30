@@ -229,7 +229,7 @@ async fn a_worker_locks_a_workspace_without_changing_it(
 		if allowed {
 			assert_eq!(changed.unwrap().rows_affected(), 1, "{change}");
 		} else {
-			refused(changed, CHECK_VIOLATED, change);
+			refused(changed, POLICY_REFUSED, change);
 		}
 		tx.rollback().await.unwrap();
 	}
@@ -943,6 +943,78 @@ async fn an_open_task_keeps_its_judgment_money_from_the_whole_tenant(
 
 		// Assert
 		assert_eq!(spent.judge_headroom_nanocredits, kept);
+	}
+	pool.close().await;
+}
+
+/// The turns of the Tenant Configurator belong to no Workspace. They count even if the Tenant has
+/// none, and once however many it has.
+#[rstest]
+#[tokio::test]
+async fn a_month_of_spending_covers_the_turns_of_the_configurator(
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange
+	let db = database.await;
+	let start = Utc::now() - Duration::hours(1);
+	let end = start + Duration::days(1);
+	let mut tx = db.begin_fixture().await;
+	let owner = seed::identity(&mut tx, "configurator").await;
+	let empty = seed::tenant(&mut tx, "empty", "shared", owner).await;
+	tx.commit().await.unwrap();
+	let acme = db.workspace("acme").await;
+	db.workspace_in("acme", "lab").await;
+	let mut tx = db.begin_fixture().await;
+	for tenant in [empty, acme.tenant().unwrap()] {
+		let session = Uuid::new_v4();
+		query(
+			"INSERT INTO configurator_sessions (id, tenant_id, title, created_by) \
+			 VALUES ($1, $2, 'Setup', $3)",
+		)
+		.bind(session)
+		.bind(tenant)
+		.bind(owner)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		for (sequence, reserved, settled, at) in [
+			(0_i64, 7_i64, 0_i64, start),
+			(1, 0, 30, start),
+			(2, 500, 500, start - Duration::microseconds(1)),
+			(3, 500, 500, end),
+		] {
+			query(
+				"INSERT INTO configurator_messages (id, tenant_id, session_id, sequence, \
+				 author_kind, body, reserved_nanocredits, settled_nanocredits, input_tokens, \
+				 output_tokens, created_at) \
+				 VALUES ($1, $2, $3, $4, 'configurator', '', $5, $6, 0, 0, $7)",
+			)
+			.bind(Uuid::new_v4())
+			.bind(tenant)
+			.bind(session)
+			.bind(sequence)
+			.bind(reserved)
+			.bind(settled)
+			.bind(at)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		}
+	}
+	model_call(&mut tx, &acme, 1, Some(200), start).await;
+	tx.commit().await.unwrap();
+	let pool = pool_of(&db, "aidash_server", 1).await;
+
+	// Act + Assert
+	for (scope, settled) in [(DatabaseScope::Tenant(empty), 30), (acme, 230)] {
+		let mut tx = pool.begin(&scope).await.unwrap();
+		let spent = tenant_month_spend(&mut tx, start, end).await.unwrap();
+		tx.rollback().await.unwrap();
+		assert_eq!(
+			(spent.reserved_nanocredits, spent.settled_nanocredits),
+			(7, settled),
+			"{scope:?}"
+		);
 	}
 	pool.close().await;
 }

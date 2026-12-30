@@ -29,10 +29,11 @@ import {
   type UserCredential,
 } from "firebase/auth";
 import {
+  EMAIL_UNVERIFIED,
   ENROLLMENT_REQUIRED,
   SECOND_FACTOR_REQUIRED,
   SECOND_FACTOR_UNSUPPORTED,
-} from "./gcip-second-factor";
+} from "./gcip-errors";
 
 export type GcipClientConfig = {
   project_id: string;
@@ -66,6 +67,10 @@ export interface GcipClient {
   redirect(id: string, loginHint?: string): Promise<never>;
   /** Null without network I/O unless this tab started a redirect. */
   redirectResult(): Promise<string | null>;
+  /**
+   * Also rejects with EMAIL_UNVERIFIED, because the server refuses the token of
+   * a password account whose address nobody confirmed.
+   */
   password(email: string, password: string): Promise<string>;
   /**
    * Answers a pending SECOND_FACTOR_REQUIRED challenge with a TOTP code. With
@@ -174,7 +179,12 @@ export function createClient(
       return settle(getRedirectResult(auth, browserPopupRedirectResolver));
     },
     password(email: string, password: string) {
-      return settled(signInWithEmailAndPassword(auth, email, password));
+      return settled(
+        signInWithEmailAndPassword(auth, email, password).then((result) => {
+          if (!result.user.emailVerified) throw coded(EMAIL_UNVERIFIED);
+          return result;
+        }),
+      );
     },
     async resolveSecondFactor(code: string) {
       const hint = challenge?.hints.find(

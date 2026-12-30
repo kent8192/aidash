@@ -9,8 +9,8 @@ export const planConnectionApi: PlanConnectionApi = {
   complete: api.plan.complete,
   received: api.plan.receive,
   disconnect: api.plan.disconnect,
-  models: async (workspace, options) =>
-    (await api.models.list(workspace, options)).filter(
+  models: async (tenant, options) =>
+    (await api.models.list(tenant, options)).filter(
       (model) => model.source.kind === "chatgpt_plan",
     ),
 };

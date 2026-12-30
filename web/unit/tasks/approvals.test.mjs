@@ -5,7 +5,7 @@ import {
   closedApprovals,
   consentResponse,
   decisionOf,
-  isAnswerable,
+  decisionsByTask,
   isUnsettled,
   mayRespond,
   openApprovals,
@@ -22,7 +22,7 @@ import {
   owner,
   task,
   uuid,
-  workspace,
+  workspaceAs,
 } from "../../tests/workspace-data.ts";
 
 test("consent covers one exact call, so any change voids the answer", () => {
@@ -50,18 +50,21 @@ test("consent covers one exact call, so any change voids the answer", () => {
 
 test("consent that was given, refused or voided asks nothing again", () => {
   assert.equal(decisionOf(consent()), "consent");
-  for (const status of ["approved", "denied", "invalidated"]) {
+  for (const status of ["approved", "denied", "invalidated"])
     assert.equal(decisionOf(consent({ status })), null);
-    assert.equal(isAnswerable(consent({ status })), false);
-  }
 });
 
-test("the Requester or the Owner answers, and nobody else", () => {
+test("the Requester or an administrator in the Workspace answers", () => {
   const theirs = task({ requester_identity_id: member });
-  assert.equal(mayRespond(theirs, workspace(), member), true);
-  assert.equal(mayRespond(theirs, workspace(), owner), true);
-  assert.equal(mayRespond(theirs, workspace(), uuid(3)), false);
-  assert.equal(mayRespond(undefined, workspace(), member), false);
+  assert.equal(mayRespond(theirs, workspaceAs("member"), member), true);
+  assert.equal(mayRespond(theirs, workspaceAs("member"), uuid(4)), false);
+  assert.equal(mayRespond(undefined, workspaceAs("member"), member), false);
+  for (const role of ["owner", "admin"]) {
+    assert.equal(mayRespond(theirs, workspaceAs(role), owner), true, role);
+    // Knowing that a Restricted Workspace exists is not being in it.
+    const outside = workspaceAs(role, { is_member: false });
+    assert.equal(mayRespond(theirs, outside, owner), false, role);
+  }
 });
 
 test("a call whose outcome is unknown takes evidence or a stop, no resend", () => {
@@ -90,14 +93,14 @@ test("a call whose outcome is unknown takes evidence or a stop, no resend", () =
 test("evidence still settles an outcome whose dependent work was stopped", () => {
   const stopped = operation({ dependent_work_stopped_at: minutes(-1) });
   assert.equal(decisionOf(stopped), null);
-  assert.equal(isAnswerable(stopped), true);
+  assert.equal(isUnsettled(stopped), true);
   for (const state of [
     "succeeded",
     "failed_after_send",
     "definitely_not_sent",
     "stopped",
   ])
-    assert.equal(isAnswerable(operation({ state })), false, state);
+    assert.equal(isUnsettled(operation({ state })), false, state);
 });
 
 test("two different calls for one action wait until a person picks one", () => {
@@ -135,4 +138,12 @@ test("what waits longest comes first; what is settled, newest first", () => {
   const all = [done, newer, last, older];
   assert.deepEqual(openApprovals(all), [older, newer]);
   assert.deepEqual(closedApprovals(all), [last, done]);
+  const elsewhere = consent({ task_id: uuid(21) });
+  assert.deepEqual(
+    [...decisionsByTask([...all, elsewhere])],
+    [
+      [older.task_id, 2],
+      [uuid(21), 1],
+    ],
+  );
 });

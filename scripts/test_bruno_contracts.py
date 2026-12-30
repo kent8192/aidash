@@ -1,6 +1,7 @@
 """Regression checks for completeness and privacy of real-API evidence."""
 
 import json
+import sys
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
@@ -11,6 +12,10 @@ import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
+
+# `python3 -m unittest scripts/test_bruno_contracts.py` does not look here by itself.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from bruno_catalog import object_without_duplicates, pack, unpack
 from bruno_contracts import inventory
 from workload_fixture import prepare_services, issuer_environment
@@ -340,6 +345,8 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         import shutil
         import bruno_contracts as renderer
 
+        if not (renderer.COLLECTION / "journeys").is_dir():
+            self.skipTest("the repository has no Bruno collection to render")
         with tempfile.TemporaryDirectory() as tmp:
             collection = Path(tmp)
             shutil.copytree(renderer.COLLECTION / "journeys", collection / "journeys")

@@ -2,8 +2,7 @@
 //! that pin, enable time and Requester immediately before recording an event.
 use super::signing::Keys;
 use super::*;
-use crate::database::scope::DatabaseScope;
-use aidash_application::duties::Webhooks;
+use aidash_application::duties::{DutyWebhook, Webhooks};
 use aidash_domain::{
 	Duty,
 	duties::{Definition, DutyStatus, Intake, Trigger},
@@ -17,9 +16,11 @@ struct Activation<'a> {
 	ws: WorkspaceId,
 	id: DutyId,
 	review: &'a Definition,
+	max_concurrency: u16,
 }
 
 struct Snapshot {
+	webhook: DutyWebhook,
 	duty: Duty,
 	previous: Option<String>,
 }
@@ -54,10 +55,14 @@ impl Activation<'_> {
 				"Duty changed during webhook activation".into(),
 			));
 		}
+		if duties::concurrency(duty, &meta.resources) != self.max_concurrency {
+			let changed = aidash_domain::duties::DutyRefusal::ReviewChanged;
+			return Err(aidash_domain::Error::from(changed).into());
+		}
 		state
 			.enable_duty(self.person, id, self.review, now)
 			.map_err(reference)?;
-		scheduler::check_scripts(tx, self.ws, self.review).await?;
+		scheduler::check_scripts(tx, &state, self.review).await?;
 		if matches!(self.review.trigger, Trigger::Poll(_)) {
 			scheduler::poll_read(&state, &state.duties.duties[&id])?;
 		}
@@ -71,6 +76,11 @@ impl Activation<'_> {
 			} else if store.webhook_secrets.is_some() {
 				// No changes are saved until the external version is ready.
 				return Ok(Decision::Stage(Box::new(Snapshot {
+					webhook: DutyWebhook {
+						tenant_id: before.tenant.id,
+						workspace_id: self.ws,
+						duty_id: id,
+					},
 					duty: duty.clone(),
 					previous: previous.cloned(),
 				})));
@@ -81,8 +91,8 @@ impl Activation<'_> {
 		} else {
 			None
 		};
+		let mut value = duties::view(&state, &meta.resources, id)?;
 		Box::pin(crate::store::save(tx, &before, &state, meta, now)).await?;
-		let mut value = duties::view(&state, id)?;
 		if let Some(secret) = secret {
 			value["webhook_secret"] = json!(secret.expose_secret());
 		}
@@ -100,20 +110,17 @@ pub(super) async fn enable(
 	person: IdentityId,
 	ws: WorkspaceId,
 	id: DutyId,
-	review: Definition,
+	review: duties::Reviewed,
 ) -> Result<Reply> {
 	let action = Activation {
 		person,
 		ws,
 		id,
-		review: &review,
+		review: &review.definition,
+		max_concurrency: review.max_concurrency,
 	};
-	let scope = DatabaseScope::of(ws);
 	let snapshot = match store
-		.pool
-		.atomic_with(outside, &scope, async |tx| {
-			action.apply(tx, store, None).await
-		})
+		.workspace_tx(outside, ws, async |tx| action.apply(tx, store, None).await)
 		.await?
 	{
 		Decision::Done(reply) => return Ok(reply),
@@ -124,7 +131,9 @@ pub(super) async fn enable(
 		.as_deref()
 		.ok_or_else(|| Error::Unavailable("Webhook signing service unavailable".into()))?;
 	let secret = signing::generate()?;
-	let version = managed.add_version(outside, ws, id, &secret).await?;
+	let version = managed
+		.add_version(outside, snapshot.webhook, &secret)
+		.await?;
 	if !aidash_capability::connection::version_valid(&version)
 		|| snapshot.previous.as_ref() == Some(&version)
 	{
@@ -133,8 +142,7 @@ pub(super) async fn enable(
 		));
 	}
 	let published = store
-		.pool
-		.atomic_with(outside, &scope, async |tx| {
+		.workspace_tx(outside, ws, async |tx| {
 			action
 				.apply(tx, store, Some((&snapshot, &version, &secret)))
 				.await
@@ -143,7 +151,12 @@ pub(super) async fn enable(
 	match published {
 		Ok(Decision::Done(reply)) => {
 			managed
-				.retire_older(outside, ws, id, &version, snapshot.previous.as_deref())
+				.retire_older(
+					outside,
+					snapshot.webhook,
+					&version,
+					snapshot.previous.as_deref(),
+				)
 				.await?;
 			Ok(reply)
 		}
@@ -159,7 +172,7 @@ pub(super) async fn enable(
 					| Error::Invalid(_)
 					| Error::Unprocessable(_)
 			) {
-				managed.destroy(outside, ws, id, &version).await?;
+				managed.destroy(outside, snapshot.webhook, &version).await?;
 			}
 			Err(error)
 		}

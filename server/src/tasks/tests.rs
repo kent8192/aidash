@@ -1,12 +1,13 @@
 use super::*;
-use crate::{database::test_root, testing::workspace};
+use crate::{
+	database::test_root,
+	testing::{connect, hire, workspace},
+};
 use aidash_application::external_operations::{Action, DispatchDecision};
 use aidash_domain::{
-	ConnectionScope,
 	consent::CallEffect,
 	external_operations::{OperationState, Payload},
 	ids::{ConnectionId, OperationId},
-	task::specialist::NewSpecialist,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Duration;
@@ -66,24 +67,7 @@ impl Api<'_> {
 	}
 
 	async fn start(&self, outside: &mut OutsideTx) -> Vec<RunAuthority> {
-		self.store
-			.transact(outside, self.ws, |s, now| {
-				s.register_agent(
-					self.person,
-					NewSpecialist {
-						agent: AgentRef {
-							agent_id: "peer".into(),
-							agent_version: "1.0.0".into(),
-						},
-						name: "Peer".into(),
-						instructions: "Write a report.".into(),
-						uses: Default::default(),
-					},
-					now,
-				)
-			})
-			.await
-			.unwrap();
+		hire(self.store, outside, self.ws, "peer", "Write a report.").await;
 		let task = self
 			.json(
 				outside,
@@ -159,18 +143,9 @@ async fn receipts(
 		claim: None,
 		attempt_id: None,
 	};
+	connect(store, outside, ws, connection, "mail.example", "send").await;
 	store
 		.transact(outside, ws, |s, now| {
-			s.add_connection(
-				person,
-				ConnectionScope {
-					connection_id: connection,
-					workspace_id: ws,
-					destinations: ["mail.example".into()].into(),
-					operations: ["send".into()].into(),
-					revoked_at: None,
-				},
-			)?;
 			for target in ["editor", "publisher", "archive"] {
 				s.reserve_external(auth, action(target, "report"), now)?;
 			}
@@ -645,7 +620,11 @@ async fn human_reply(api: &Api<'_>, outside: &mut OutsideTx, run: RunAuthority) 
 		.await;
 	api.store
 		.transact(outside, api.ws, |s, now| {
-			s.leave(run, aidash_domain::task::Leave::ForHuman, now)?;
+			s.leave(
+				run,
+				aidash_domain::task::Leave::Wait(aidash_domain::task::WaitReason::HumanQuestion),
+				now,
+			)?;
 			s.task_mut(run.task_id)?
 				.wait_keys
 				.insert(run.run_id, question["id"].as_str().unwrap().to_owned());

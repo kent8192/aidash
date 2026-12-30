@@ -1,4 +1,5 @@
 import type {
+  Agent,
   CompletionCandidate,
   GoalRevision,
   NewTask,
@@ -10,26 +11,36 @@ import type {
 } from "../api/types.ts";
 import { parseCredits } from "../format.ts";
 import type { StatusTone } from "../ui.tsx";
-import type { JudgeQuestion } from "./candidates-model.ts";
+import { answersFor } from "../workspaces/model.ts";
 
 export const DEFAULT_PARTICIPANTS = 3;
+/** How far a Task scales out while nobody says otherwise. */
+export const DEFAULT_CONCURRENCY = 8;
 /** Runs of one Task that may work at the same time, at the most. */
-export const MAX_PARTICIPANTS = 64;
+export const MAX_PARTICIPANTS = 1024;
 export const DEFAULT_JUDGMENT_ATTEMPTS = 5;
 export const MAX_JUDGMENT_ATTEMPTS = 100;
 export const DEFAULT_REVIEW_ROUNDS = 3;
 export const TITLE_MAX = 200;
 export const MESSAGE_MAX = 32_000;
 
-/** The conversation comes first; the rest are other views of the Task. */
-export const taskViews = [
-  "conversation",
-  "board",
-  "candidates",
-  "artifacts",
-  "runs",
-] as const;
+/** What is said in the Task, and what its Runs do. */
+export const taskViews = ["conversation", "activity"] as const;
 export type TaskView = (typeof taskViews)[number];
+type TaskSearch = {
+  view?: Exclude<TaskView, "conversation">;
+  /** What the person came to settle, by the id that the Inbox gives it. */
+  card?: string;
+};
+export function taskSearch(search: Record<string, unknown>): TaskSearch {
+  const { view, card } = search;
+  return {
+    ...(view === "activity" && { view }),
+    ...(typeof card === "string" && card !== "" && { card }),
+  };
+}
+/** Marks every answer to something that the Task waits for. */
+export const answerKey = (task: string) => ["answer", task] as const;
 
 export const taskTone: Record<TaskStatus, StatusTone> = {
   active: "brand",
@@ -68,16 +79,30 @@ export function filterTasks(
     .sort((left, right) => right.updated_at.localeCompare(left.updated_at));
 }
 
-/** The form's values as a request; what was left empty is left out. */
-export function newTask(form: FormData, input_file_ids: string[]): NewTask {
+/** The form's values as a request; what it does not say gets its default. */
+export function newTask(
+  form: FormData,
+  picked: {
+    input_file_ids: string[];
+    agents: Pick<Agent, "id" | "version">[];
+  },
+): NewTask {
   const value = (name: string) => String(form.get(name) ?? "").trim();
   const title = value("title");
   const limit = parseCredits(value("limit"));
+  const { input_file_ids } = picked;
+  const agents = picked.agents.map(({ id, version }) => ({
+    agent_id: id,
+    agent_version: version,
+  }));
   return {
     request: value("request"),
-    initial_participants: Number(value("participants")),
-    max_judgment_attempts: Number(value("judgment_attempts")),
+    initial_participants: Number(value("participants")) || DEFAULT_PARTICIPANTS,
+    max_concurrency: Number(value("concurrency")) || DEFAULT_CONCURRENCY,
+    max_judgment_attempts:
+      Number(value("judgment_attempts")) || DEFAULT_JUDGMENT_ATTEMPTS,
     ...(title && { title }),
+    ...(agents.length > 0 && { agents }),
     ...(limit !== null && { budget_limit_nanocredits: limit }),
     ...(input_file_ids.length > 0 && { input_file_ids }),
   };
@@ -87,15 +112,14 @@ export function newTask(form: FormData, input_file_ids: string[]): NewTask {
 export function mayReviseGoal(task: Task, identity: string): boolean {
   return isOpen(task) && task.requester_identity_id === identity;
 }
-/** The Requester and the Owner stop a Task, or say how a waiting one goes on. */
+/** Whether this person may stop a Task, or say how a waiting one goes on. */
 export function mayDecide(
   task: Task,
   workspace: Workspace,
   identity: string,
 ): boolean {
   return (
-    isOpen(task) &&
-    [task.requester_identity_id, workspace.owner_identity_id].includes(identity)
+    isOpen(task) && answersFor(task.requester_identity_id, workspace, identity)
   );
 }
 export function currentGoal(task: TaskDetail): GoalRevision | null {
@@ -139,6 +163,16 @@ export function isWorking(run: Pick<TaskRun, "phase">): boolean {
   return !["retired", "completed", "stopped", "failed"].includes(run.phase);
 }
 
+/** The participants at work, the last one to get on first, and not too many. */
+export function latestWorkers(runs: TaskRun[], most = 8): TaskRun[] {
+  return runs
+    .filter((run) => run.role_kind === "participant" && isWorking(run))
+    .sort((left, right) =>
+      right.last_progress_at.localeCompare(left.last_progress_at),
+    )
+    .slice(0, most);
+}
+
 /** Numbers the Runs that would otherwise share a name: `Agent 1`, `Agent 2`. */
 export function runNames(
   runs: TaskRun[],
@@ -158,12 +192,6 @@ export function runNames(
   );
 }
 
-/** Why a Task waits for a person, the most specific reasons first. */
-type Attention =
-  | { kind: "approvals"; count: number }
-  | ({ kind: "judge_question" } & JudgeQuestion)
-  /** The Task as a whole waits, perhaps because it used up a limit. */
-  | ({ kind: "paused" } & UsedLimits);
 export type UsedLimits = {
   /** No judgment can start any more, so no submission can finish the Task. */
   judgments: boolean;
@@ -176,24 +204,4 @@ export function usedLimits(task: Task): UsedLimits {
     reviews:
       task.all_retired_review_rounds >= task.max_all_retired_review_rounds,
   };
-}
-export function attentionOf(
-  task: Task,
-  waits: {
-    approvals: number;
-    /** `undefined` until the judge's verdicts are read. */
-    question: JudgeQuestion | null | undefined;
-  },
-): Attention[] {
-  if (!isOpen(task)) return [];
-  const reasons: Attention[] = [];
-  if (waits.approvals)
-    reasons.push({ kind: "approvals", count: waits.approvals });
-  if (waits.question)
-    reasons.push({ kind: "judge_question", ...waits.question });
-  if (task.status !== "waiting_for_human") return reasons;
-  const used = usedLimits(task);
-  if (used.judgments || used.reviews || waits.question === null)
-    reasons.push({ kind: "paused", ...used });
-  return reasons;
 }

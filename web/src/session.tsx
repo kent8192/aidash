@@ -24,6 +24,7 @@ import { Button } from "./components/ui/button";
 import { desktopAvailable } from "./desktop";
 import { usePreferences } from "./preferences";
 import { AuthCard } from "./shell/auth-card";
+import { ServerNote } from "./shell/server-list";
 import {
   AUTHENTICATION_EXPIRED,
   endRequests,
@@ -38,21 +39,22 @@ const copy = localized(
   {
     title: "Sign in to Aidash",
     intro:
-      "Your first sign-in creates a Personal Workspace that only you can open.",
+      "First-time sign-in automatically provisions your private Personal Tenant and Workspace.",
     signIn: "Sign in",
-    signingIn: "Opening sign-in…",
-    expired: "Your session ended. Sign in again to continue.",
-    unavailable: "Aidash could not be reached.",
+    signingIn: "Redirecting to sign-in…",
+    expired: "Your session has expired. Sign in again to continue.",
+    unavailable: "Unable to reach the Aidash server.",
     otherLanguage: "日本語",
   },
   {
     title: "Aidash にサインイン",
     intro:
-      "初めてサインインすると、自分だけが開ける個人用ワークスペースが作られます。",
+      "初回サインイン時に、あなた専用の個人テナントとワークスペースが自動作成されます。",
     signIn: "サインイン",
-    signingIn: "サインインを開いています…",
-    expired: "セッションが終了しました。もう一度サインインしてください。",
-    unavailable: "Aidash に接続できませんでした。",
+    signingIn: "サインイン画面へ移動中…",
+    expired:
+      "セッションの有効期限が切れました。続行するには再度サインインしてください。",
+    unavailable: "Aidash サーバーに接続できません。",
     otherLanguage: "English",
   },
 );
@@ -99,6 +101,7 @@ function Asking({ query }: { query: UseQueryResult }) {
       ) : (
         <Loading />
       )}
+      <ServerNote />
     </AuthCard>
   );
 }
@@ -225,6 +228,7 @@ function SignInCard({
       >
         {busy ? text.signingIn : (method?.label[locale] ?? text.signIn)}
       </Button>
+      <ServerNote />
     </AuthCard>
   );
 }
