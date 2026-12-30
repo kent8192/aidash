@@ -113,7 +113,7 @@ fn script_participants_returning(scenario: &Scenario, return_remote: bool) {
 			.as_array()
 			.is_some_and(|tools| !tools.is_empty());
 		if !is_participant {
-			if !has_tools {
+			if goal_judge_request(request) || !has_tools {
 				if request
 					.to_string()
 					.contains("Decide whether the new message continues")
@@ -1060,9 +1060,10 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 		if is_participant {
 			return Some(say("Still analyzing without returning."));
 		}
-		if request["tools"]
-			.as_array()
-			.is_none_or(|tools| tools.is_empty())
+		if goal_judge_request(request)
+			|| request["tools"]
+				.as_array()
+				.is_none_or(|tools| tools.is_empty())
 		{
 			return Some(say(
 				r#"{"verdict":"met","reason":"All planned work completed."}"#,

@@ -59,6 +59,9 @@ pub struct SpaceBaseBlob {
 #[model(app_label = "execution", table_name = "execution_task_layers")]
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TaskLayer {
+	/// Private investigation layers can only be discarded.
+	#[field(null = true)]
+	pub judgment_source: Option<Uuid>,
 	#[field(primary_key = true)]
 	pub id: Uuid,
 	#[field(field_type = "text")]

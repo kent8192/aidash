@@ -965,6 +965,74 @@ async fn an_unrepresentable_member_refuses_the_child_outside_a_transaction(
 	assert_eq!(blobs.writes(), 0);
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn judgment_layer_inherits_only_the_named_checkpoint_and_cannot_fold(
+	#[future] database: DatabaseFixture,
+) {
+	use super::super::super::{PlacementMode, allocate, inherit, judgment::Pin};
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (_, layer, tree) = ready_parent(&rig, &archive(b"synthetic")).await;
+	let source = rig.rows(layer).await.layer;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let checkpoint = inherit::choose(&mut tx, None, &source)
+		.await
+		.unwrap()
+		.unwrap();
+	tx.commit().await.unwrap();
+	let pin = Pin::new(&source, Some(checkpoint.id));
+	let mut superseded = source.clone();
+	superseded.task_generation += 1;
+	assert!(!pin.matches(&superseded));
+	let owner = Uuid::new_v4();
+	let mut attempts = inherit::Attempts::default();
+	let placed = loop {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let attempt = match allocate(
+			&rig.store,
+			&mut tx,
+			"acme",
+			rig.space,
+			owner,
+			&mut roomy(&rig),
+			PlacementMode::Investigation { source: pin },
+			attempts.prepared(),
+		)
+		.await
+		.unwrap()
+		{
+			Err(PlacementWait::Prepare(preparation)) if attempts.may_prepare() => {
+				tx.rollback().await.unwrap();
+				inherit::Attempt::Prepare(preparation)
+			}
+			result => {
+				tx.commit().await.unwrap();
+				inherit::Attempt::Done(result)
+			}
+		};
+		if let std::ops::ControlFlow::Break(outcome) = crate::database::test_root(async |outside| {
+			attempts.settle(outside, &rig.store, Ok(attempt)).await
+		})
+		.await
+		{
+			break outcome.unwrap().unwrap();
+		}
+	};
+	assert_ne!(placed.layer_id, source.id);
+	assert_ne!(placed.fence.task_id, source.task_id);
+	let copy = rig.rows(placed.layer_id).await.layer;
+	assert_eq!(copy.judgment_source, Some(source.id));
+	assert_eq!(copy.base_version_id, tree.effective_work.id);
+	let now = lifecycle::clock(Utc::now());
+	rig.step(copy.id, Event::TaskEnded { stop_at: now }, now)
+		.await;
+	let ended = rig.rows(copy.id).await.layer;
+	assert!(ended.discarded && ended.task_ended);
+	assert!(ended.result_version_id.is_none());
+	assert!(pin.matches(&rig.rows(layer).await.layer));
+}
+
 /// A Work Queue item whose source Layer has a live Pod before its `claim_uid`
 /// is recorded waits instead of materializing an empty logical Item Layer.
 /// Once `EnsurePod` records the volume's claim, placement requests and pins a

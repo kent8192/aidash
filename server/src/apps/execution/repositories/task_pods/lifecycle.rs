@@ -969,6 +969,20 @@ pub(crate) async fn apply_rows(
 		heartbeat::recheck(tx, pod, Some(&mut rows.layer), now).await?;
 	}
 	let slot = slot_of(&rows)?;
+	// Disposable judgment volumes must never enter the Fold pipeline.
+	let event = if rows.layer.judgment_source.is_some()
+		&& !rows.layer.task_ended
+		&& (matches!(event, Event::TaskEnded { .. })
+			|| (matches!(event, Event::Tick)
+				&& rows
+					.pod
+					.as_ref()
+					.is_none_or(|p| p.lease_expires_at.is_none_or(|at| at <= now))))
+	{
+		&Event::ThreadDeleted
+	} else {
+		event
+	};
 	let step = lifecycle::next(&slot, event, now).map_err(refused)?;
 	if let Some(why) = step.ignored {
 		count_ignored(

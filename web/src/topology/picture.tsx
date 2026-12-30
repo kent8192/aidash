@@ -1,3 +1,4 @@
+import { JudgmentDetails } from "../judgment-activity";
 import { FoldPolicy } from "./fold-policy";
 import type { ReactNode } from "react";
 import { useState } from "react";
@@ -501,6 +502,7 @@ function WorkQueueItemDetails({
                     · {t("wqRequestId")}: {entry.request_id}
                   </span>
                 )}
+                <JudgmentDetails activity={entry.judgment_run} />
                 {entry.reason && (
                   <span className="text-muted-foreground">
                     · {entry.reason}

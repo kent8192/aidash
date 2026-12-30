@@ -306,7 +306,7 @@
     "GenerationSpec": "cda93030a8d9cd42f2e33b1553d534f90dba0273dc92f968fdf4bf712cc92f1e",
     "GenerationUsage": "142350c79e4f47e733e60ddaabc4ecfa50837a89e71484e2a314ee49102e61e7",
     "GoalJudgeFailureCode": "111cc7273cbf34cfb3f20b1f965069ecdedde5b88fe193a29b25e92e44e7bb8a",
-    "GoalJudgeModel": "75ab1432891b29e01399c54dae4e327e609eee7539f6db0ebf065c3ed8eeb7f5",
+    "GoalJudgeModel": "18b215dc8ed3336f68cff807ccb2d6af87462ba0f42acc708696fc0fd0aaf52a",
     "GoalNotice": "aea7f5e9c0a8c63afbfb79d9af45ddbdfcfd292d9b5c040bebccbeb51a333c63",
     "GoalRevision": "bdd237a0cc28c15f863eb57bd9bd2aa4fcc709b0399ac74f680cb70b6cf45ec9",
     "GrantListResponse": "e36eabe59e6004a855cad6cd865bde13d2871300e125ac59da96baf7979a01bc",
@@ -335,7 +335,7 @@
     "IncidentEvent": "884b1225deaaefac5f1be5784c697ff7db68fcedfaad7bd1646d05018ed118a4",
     "InputRequest": "8ebecd2c4c8937fe969fd2c77f75c5c542b508ff2a2a93e839747a4ff603649a",
     "Inspection": "d69fa0b9d8e4bc8edd2f78f7ccbbe4f07e56cafdf43cfcc64d1f8be3bfc9a040",
-    "InspectionContext": "706c1e1bcbc7973972af3ddfc35420ff78bcc77a4085351d1f01ade0a5b70a66",
+    "InspectionContext": "56887131c093b8e1aad5947973352c157e1718a3e6f0b1dadd4e3a5484c9c4e1",
     "InterventionHold": "6bb88ececc87a898b1e5ee8e166095d20b924465a04af84fe18d1dc317a41da6",
     "InterventionKind": "1aa3996b4a41802c2f5553975dbba05a5eb1d85da759e64f73dad2b3a10c30ed",
     "InterventionProtection": "6581b6a5ff874c9583b4e669151bc159adb0537cf304e2ca3421b1fde6436ebe",
@@ -353,7 +353,11 @@
     "JournalState": "f64202eadd8c693f0827b504252868d0000019a5c7ece718a4bb56120e00a894",
     "JudgingProgress": "de54513714fe2d0701d7104c0a345371f1a2fa73deba37a7ee160c59581f1678",
     "Judgment": "d65a10bfe190334cfbc04cd4cc6176d0c815117fb8c51c15acfedc390e95d87a",
+    "JudgmentActivity": "c73b27f3cdd2f093deb2e7aba94c8657dbfdd4d7f3e00d4b3f03e5338c6762ff",
+    "JudgmentLimits": "18c1f40fe29e6e3e204abee0331e9d2a96721b1717dcc1eb138f79e4b19f003c",
     "JudgmentRef": "1aaa32de85e1049e795f2e46089a2a6e318dafa9af5f4c593a1fec35b9ba2436",
+    "JudgmentSettings": "b6fcd842c309fb5919699ebc804dbd5cfe8e56e671d9691c4b46da875966aec7",
+    "JudgmentToolActivity": "5fbc70204f5313ecbd39558b4c51d0d7a076e576df5654fc7555d9677e0c1175",
     "Kanban": "676896ccc5220032734182ed15e1cd0d4c0d77deea942fda6613b7509c310ee7",
     "KanbanCard": "c035280911c8c30d9bb0686e2a79ec487b89ac368404303e528b4119163ce557",
     "KanbanColumn": "a04e2871af457f12b6e00abc566aa7976553918f2ee76aafeabce64aa35b91c1",
@@ -532,7 +536,7 @@
     "PublishedAppDto": "ee1343be484b9f312fe3bf3de17ba4c4b837cb73ed8f2006a04440a84140c2dd",
     "PurgeProgress": "2d641f5d65b79d06c9c9ea8b8fb2e1a82afcdb51f4e1cb22bff473954a851353",
     "QualifiedRef": "1932e34edd9c08f547a7435a089cc6f454cd4f8b3e00dfaa94dd4caae23d608b",
-    "QueueEvent": "3d50cdc31b7d63eba88662be82e5ca8b8791dd8a44f0439fbf2501f32a79a154",
+    "QueueEvent": "0f90f2a2b1be8e6717abd474afa61cab636ba274097f0cffaaeddfc6b95957c5",
     "QueueItemInput": "8857413d11b3763deb3dadc82613ec3d04ec4e8dcc6a7990a22d33fb1803e4da",
     "QueueItemInputValue": "19a22eeed0d1e86b15f26b2ab8f5740eda16bc6472bd25b69021a1cf138a9658",
     "QueueItemSpec": "da92fb8a59de3143bdf218d58efc612ef18708259917b6de260b03c16123eecd",
@@ -1945,6 +1949,30 @@
         }
       },
       "required": ["id", "public_key_pem"],
+      "type": "object"
+    },
+    "0f90f2a2b1be8e6717abd474afa61cab636ba274097f0cffaaeddfc6b95957c5": {
+      "properties": {
+        "from": { "type": ["string", "null"] },
+        "judgment_run": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/JudgmentActivity" },
+            { "type": "null" }
+          ]
+        },
+        "operation": { "type": "string" },
+        "reason": { "type": ["string", "null"] },
+        "request_id": { "type": ["string", "null"] },
+        "round": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "seq": { "format": "uint64", "minimum": 0, "type": "integer" },
+        "thread": { "type": ["string", "null"] },
+        "to": { "type": ["string", "null"] }
+      },
+      "required": ["seq", "operation"],
       "type": "object"
     },
     "0f9683f32ecd7c202bb7a5f20db9a11db4054842fd3760e3843522abe7e287e1": {
@@ -3549,6 +3577,54 @@
     "187937ddb05b9edac870017f1c4e3c93bc3c80c61b3feb2883c9febfa5df95d8": {
       "enum": ["repair_budget_exhausted", "unverifiable_deadline_exceeded"],
       "type": "string"
+    },
+    "18b215dc8ed3336f68cff807ccb2d6af87462ba0f42acc708696fc0fd0aaf52a": {
+      "additionalProperties": false,
+      "properties": {
+        "goal_judge_models": {
+          "default": [],
+          "description": "Ordered Goal judge models (up to 3), checked in order for a distinct Model Family (ADR 0270).",
+          "items": { "$ref": "#/components/schemas/EntityRef" },
+          "type": "array"
+        },
+        "investigation": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/JudgmentSettings" },
+            { "type": "null" }
+          ]
+        },
+        "model": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/EntityRef" },
+            { "type": "null" }
+          ],
+          "description": "Backward-compatible first Goal judge model (`goal_judge_models.first()`)."
+        },
+        "require_distinct_judge_family": {
+          "default": false,
+          "description": "When true, hold Goal judgment instead of falling back to a same-family judge (ADR 0270).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "model",
+        "goal_judge_models",
+        "require_distinct_judge_family"
+      ],
+      "type": "object"
+    },
+    "18c1f40fe29e6e3e204abee0331e9d2a96721b1717dcc1eb138f79e4b19f003c": {
+      "additionalProperties": false,
+      "properties": {
+        "active_seconds": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dispatches": { "format": "uint32", "minimum": 0, "type": "integer" }
+      },
+      "required": ["dispatches", "active_seconds"],
+      "type": "object"
     },
     "18da947027248704c8ade456aa7a84c70d309f5a4b8bb29e70e5626fab246fd0": {
       "additionalProperties": false,
@@ -6257,24 +6333,6 @@
       "required": ["goal", "edited_by", "edited_at"],
       "type": "object"
     },
-    "3d50cdc31b7d63eba88662be82e5ca8b8791dd8a44f0439fbf2501f32a79a154": {
-      "properties": {
-        "from": { "type": ["string", "null"] },
-        "operation": { "type": "string" },
-        "reason": { "type": ["string", "null"] },
-        "request_id": { "type": ["string", "null"] },
-        "round": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "seq": { "format": "uint64", "minimum": 0, "type": "integer" },
-        "thread": { "type": ["string", "null"] },
-        "to": { "type": ["string", "null"] }
-      },
-      "required": ["seq", "operation"],
-      "type": "object"
-    },
     "3dcfcbc43e912c9a5e4423fa7b9d424cf1eaab47a47a80e62f6ce2729a9c41bb": {
       "additionalProperties": false,
       "properties": {
@@ -8074,6 +8132,96 @@
       ],
       "type": "string"
     },
+    "56887131c093b8e1aad5947973352c157e1718a3e6f0b1dadd4e3a5484c9c4e1": {
+      "description": "Public inspection omits source content, detail routes, selection manifests\nand delivery receipts; these execution records require source authority.",
+      "properties": {
+        "binding_snapshot": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/BindingSnapshot" },
+            { "type": "null" }
+          ]
+        },
+        "compactions": { "format": "uint32", "minimum": 0, "type": "integer" },
+        "execution_summary": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ExecutionSummary" },
+            { "type": "null" }
+          ]
+        },
+        "exposure": { "$ref": "#/components/schemas/ExposureState" },
+        "goal_judging": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/JudgingProgress" },
+            { "type": "null" }
+          ],
+          "description": "The most recent Goal verdict and the current no-progress count."
+        },
+        "history": {
+          "items": { "$ref": "#/components/schemas/HistoryEntry" },
+          "type": "array"
+        },
+        "journal": { "$ref": "#/components/schemas/JournalCursor" },
+        "judgment_run": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/JudgmentActivity" },
+            { "type": "null" }
+          ]
+        },
+        "media_inferred_seq": { "format": "int64", "type": "integer" },
+        "message_inference_coverage": {
+          "additionalProperties": {
+            "$ref": "#/components/schemas/MessageReadCoverage"
+          },
+          "type": "object"
+        },
+        "message_read_coverage": {
+          "additionalProperties": {
+            "$ref": "#/components/schemas/MessageReadCoverage"
+          },
+          "type": "object"
+        },
+        "plugin_tools": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/PluginTools" },
+            { "type": "null" }
+          ],
+          "description": "The plugin tools the Run pinned, with everything left out."
+        },
+        "role_prompt": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Pinned" },
+            { "type": "null" }
+          ]
+        },
+        "run_message_summary": { "type": "string" },
+        "run_message_summary_seq": { "format": "int64", "type": "integer" },
+        "standing_instructions": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/StandingInstructions" },
+            { "type": "null" }
+          ],
+          "description": "The Tenant and Node Instructions the Run pinned at claim (#1010)."
+        },
+        "usage": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ContextUsage" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "required": [
+        "run_message_summary",
+        "run_message_summary_seq",
+        "media_inferred_seq",
+        "history",
+        "journal",
+        "usage",
+        "compactions",
+        "message_read_coverage",
+        "message_inference_coverage"
+      ],
+      "type": "object"
+    },
     "56ba09e573b5a2f6ef6640fb4abf39932085d444c664b3327a097dcd9ece6c4d": {
       "properties": {
         "actor": { "type": "string" },
@@ -8587,6 +8735,17 @@
         "points": { "$ref": "#/components/schemas/SemanticCleanupCounts" }
       },
       "required": ["points", "collections"],
+      "type": "object"
+    },
+    "5fbc70204f5313ecbd39558b4c51d0d7a076e576df5654fc7555d9677e0c1175": {
+      "properties": {
+        "denied": { "type": "boolean" },
+        "operation": { "type": "string" },
+        "source_run": { "format": "uuid", "type": ["string", "null"] },
+        "target": { "format": "uuid", "type": ["string", "null"] },
+        "turn": { "format": "uint32", "minimum": 0, "type": "integer" }
+      },
+      "required": ["turn", "operation", "source_run", "target", "denied"],
       "type": "object"
     },
     "60c71bc993cf61a0151a23d6135aea87d0a73e45808d45a6b8d0ce44f20cdf4e": {
@@ -10343,90 +10502,6 @@
       ],
       "type": "object"
     },
-    "706c1e1bcbc7973972af3ddfc35420ff78bcc77a4085351d1f01ade0a5b70a66": {
-      "description": "Public inspection omits source content, detail routes, selection manifests\nand delivery receipts; these execution records require source authority.",
-      "properties": {
-        "binding_snapshot": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/BindingSnapshot" },
-            { "type": "null" }
-          ]
-        },
-        "compactions": { "format": "uint32", "minimum": 0, "type": "integer" },
-        "execution_summary": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ExecutionSummary" },
-            { "type": "null" }
-          ]
-        },
-        "exposure": { "$ref": "#/components/schemas/ExposureState" },
-        "goal_judging": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/JudgingProgress" },
-            { "type": "null" }
-          ],
-          "description": "The most recent Goal verdict and the current no-progress count."
-        },
-        "history": {
-          "items": { "$ref": "#/components/schemas/HistoryEntry" },
-          "type": "array"
-        },
-        "journal": { "$ref": "#/components/schemas/JournalCursor" },
-        "media_inferred_seq": { "format": "int64", "type": "integer" },
-        "message_inference_coverage": {
-          "additionalProperties": {
-            "$ref": "#/components/schemas/MessageReadCoverage"
-          },
-          "type": "object"
-        },
-        "message_read_coverage": {
-          "additionalProperties": {
-            "$ref": "#/components/schemas/MessageReadCoverage"
-          },
-          "type": "object"
-        },
-        "plugin_tools": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/PluginTools" },
-            { "type": "null" }
-          ],
-          "description": "The plugin tools the Run pinned, with everything left out."
-        },
-        "role_prompt": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Pinned" },
-            { "type": "null" }
-          ]
-        },
-        "run_message_summary": { "type": "string" },
-        "run_message_summary_seq": { "format": "int64", "type": "integer" },
-        "standing_instructions": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/StandingInstructions" },
-            { "type": "null" }
-          ],
-          "description": "The Tenant and Node Instructions the Run pinned at claim (#1010)."
-        },
-        "usage": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ContextUsage" },
-            { "type": "null" }
-          ]
-        }
-      },
-      "required": [
-        "run_message_summary",
-        "run_message_summary_seq",
-        "media_inferred_seq",
-        "history",
-        "journal",
-        "usage",
-        "compactions",
-        "message_read_coverage",
-        "message_inference_coverage"
-      ],
-      "type": "object"
-    },
     "70782d12ab0d996b733b9db9d97c5ca0046062c7549dd911a5c4c5c9d50f6422": {
       "additionalProperties": false,
       "description": "What a stored verdict was judged for: one attempt at one Goal revision\n(ADR 0253).",
@@ -10832,35 +10907,6 @@
         "next_cursor": { "type": ["string", "null"] }
       },
       "required": ["items", "next_cursor"],
-      "type": "object"
-    },
-    "75ab1432891b29e01399c54dae4e327e609eee7539f6db0ebf065c3ed8eeb7f5": {
-      "additionalProperties": false,
-      "properties": {
-        "goal_judge_models": {
-          "default": [],
-          "description": "Ordered Goal judge models (up to 3), checked in order for a distinct Model Family (ADR 0270).",
-          "items": { "$ref": "#/components/schemas/EntityRef" },
-          "type": "array"
-        },
-        "model": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/EntityRef" },
-            { "type": "null" }
-          ],
-          "description": "Backward-compatible first Goal judge model (`goal_judge_models.first()`)."
-        },
-        "require_distinct_judge_family": {
-          "default": false,
-          "description": "When true, hold Goal judgment instead of falling back to a same-family judge (ADR 0270).",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "model",
-        "goal_judge_models",
-        "require_distinct_judge_family"
-      ],
       "type": "object"
     },
     "75da14f30ee38a13c0ea1a677a718faa6910845cc4e686735d92f69f0d8f3399": {
@@ -16068,6 +16114,33 @@
       "required": ["operation_id", "kind", "status"],
       "type": "object"
     },
+    "b6fcd842c309fb5919699ebc804dbd5cfe8e56e671d9691c4b46da875966aec7": {
+      "additionalProperties": false,
+      "properties": {
+        "ceilings": { "$ref": "#/components/schemas/JudgmentLimits" },
+        "defaults": { "$ref": "#/components/schemas/JudgmentLimits" },
+        "queues": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JudgmentLimits"
+            },
+            "type": "object"
+          },
+          "default": {},
+          "description": "Root Task ID, then the name in that Task's Topology.",
+          "type": "object"
+        },
+        "tasks": {
+          "additionalProperties": {
+            "$ref": "#/components/schemas/JudgmentLimits"
+          },
+          "default": {},
+          "type": "object"
+        }
+      },
+      "required": ["defaults", "ceilings", "tasks", "queues"],
+      "type": "object"
+    },
     "b7b3d22d62bd95cd384a1cbb7012dbc0224651a550768932114cc8050d4b61a7": {
       "additionalProperties": false,
       "description": "Authorization context enforced by `server`/`aidash-application` before\ncalling [`build_rollup`]. Keeping viewer, placement, and policy revision\nexplicit prevents silently merging rows across authorization scopes.",
@@ -17002,6 +17075,37 @@
         }
       },
       "required": ["limit", "revision"],
+      "type": "object"
+    },
+    "c73b27f3cdd2f093deb2e7aba94c8657dbfdd4d7f3e00d4b3f03e5338c6762ff": {
+      "properties": {
+        "active_ms": { "format": "uint64", "minimum": 0, "type": "integer" },
+        "costs": {
+          "items": { "format": "int64", "type": ["integer", "null"] },
+          "type": "array"
+        },
+        "dispatches": { "format": "uint32", "minimum": 0, "type": "integer" },
+        "id": { "format": "uuid", "type": "string" },
+        "incomplete": { "type": "boolean" },
+        "judgment": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Judgment" },
+            { "type": "null" }
+          ]
+        },
+        "tools": {
+          "items": { "$ref": "#/components/schemas/JudgmentToolActivity" },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "dispatches",
+        "active_ms",
+        "costs",
+        "tools",
+        "incomplete"
+      ],
       "type": "object"
     },
     "c744170e65b8ccde3757cda262452fe64192afec59ed1bd65d1cdb083005a340": {

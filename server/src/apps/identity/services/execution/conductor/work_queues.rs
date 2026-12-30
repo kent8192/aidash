@@ -587,6 +587,7 @@ pub(super) fn push_progress_event(
 		_ => reason,
 	};
 	prog.history.push(QueueEvent {
+		judgment_run: None,
 		seq: prog.next_seq,
 		operation,
 		from,
@@ -608,6 +609,7 @@ pub(super) fn record_progress_output(
 		prog.output_sources.insert(name.into(), origin);
 	} else {
 		prog.output_sources.remove(name);
+		prog.final_submissions.remove(name);
 	}
 	prog.participant_outputs.insert(name.into(), text);
 }
@@ -670,6 +672,7 @@ pub(super) fn replace_progress_participant(
 	requeue_seat_files(prog, name);
 	prog.participant_outputs.remove(name);
 	prog.output_sources.remove(name);
+	prog.final_submissions.remove(name);
 	prog.readings.retain(|r| r.participant != name);
 }
 
@@ -2487,6 +2490,7 @@ async fn dispatch_queue_batch_at(
 					queue: queue_name.into(),
 					item: item_id.clone(),
 					task: item_task_id,
+					investigate: true,
 					budget_refused: false,
 					thread: Some(subnode.thread_id),
 				},
@@ -3676,6 +3680,7 @@ pub(crate) async fn cancel_item_participants_before_fold_in_tx(
 fn reset_attempt_progress(prog: &mut ItemExecutionProgress, corrected: bool) {
 	prog.participant_outputs.clear();
 	prog.output_sources.clear();
+	prog.final_submissions.clear();
 	prog.routed_replies.clear();
 	prog.correction_links.clear();
 	prog.readings.clear();
@@ -5584,6 +5589,7 @@ async fn participate_in_item_inner(
 						);
 						if notices.iter().any(|n| n.recipient.is_none()) {
 							prog.last_exit_participant = Some(who.to_owned());
+							prog.record_submission(who);
 						}
 						for notice in &notices {
 							if notice.recipient.is_some() {
@@ -5803,16 +5809,19 @@ async fn participate_in_item_inner(
 							if !forward.is_empty() {
 								prog.held_outside.stage_outputs(forward);
 								prog.last_exit_participant = Some(who.to_owned());
+								prog.record_submission(who);
 							}
 						} else if !outside.is_empty() {
 							// Downstream Collector, persistent member, or forward cross-queue pass stays staged
 							// inside `held_outside` until Item Goal Judgment and Fold succeed.
 							prog.held_outside.stage_outputs(outside.clone());
 							prog.last_exit_participant = Some(who.to_owned());
+							prog.record_submission(who);
 						} else if pass_res.returned_links.is_some()
 							|| pinned_doc.exit_points.iter().any(|e| e == who)
 						{
 							prog.last_exit_participant = Some(who.to_owned());
+							prog.record_submission(who);
 						}
 
 						for notice in &pass_res.notices {
@@ -8515,7 +8524,9 @@ async fn settle_in_tx_inner(
 														}
 													}
 												}
-												if let Some((back_q, back_entries)) = back_target {
+												let mut submitted = pass_res.returned_links.is_some()
+                                                    || pinned_doc.exit_points.contains(&participant_name);
+                                                if let Some((back_q, back_entries)) = back_target {
 													// Forward pieces of the same Pass wait for
 													// the Goal judgment and Fold.
 													let mut forward = outside;
@@ -8535,9 +8546,11 @@ async fn settle_in_tx_inner(
 															),
 														});
 													if !forward.is_empty() {
+                                                    submitted = true;
 														prog.held_outside.stage_outputs(forward);
 													}
 												} else if !outside.is_empty() {
+                                                    submitted = true;
 													prog.held_outside.stage_outputs(outside);
 												}
 												prog.last_exit_participant =
@@ -8548,7 +8561,8 @@ async fn settle_in_tx_inner(
 													&participant_name,
 													completion.text.clone(),
 												);
-												push_progress_event(
+												if submitted { prog.record_submission(&participant_name); }
+                                                push_progress_event(
 													prog,
 													"host_return",
 													Some(participant_name.clone()),
@@ -8602,7 +8616,8 @@ async fn settle_in_tx_inner(
 													&participant_name,
 													completion.text.clone(),
 												);
-												push_progress_event(
+												prog.record_submission(&participant_name);
+                                                push_progress_event(
 													prog,
 													"host_return",
 													Some(participant_name.clone()),

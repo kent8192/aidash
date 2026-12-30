@@ -307,6 +307,8 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 			.unwrap();
 		assert_eq!(page["encoding"], "utf8");
 		assert_eq!(page["content"], content);
+		assert_eq!(page["version"], version);
+		assert_eq!(page["bytes"], content.len());
 		assert_eq!(page["offset"], effective);
 		assert_eq!(page["next_offset"], json!(next));
 		if let Some(next) = page["next_offset"].as_u64() {

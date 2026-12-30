@@ -407,8 +407,11 @@ impl FakeRunner {
 		);
 		self.route("/v1/chat/completions", |state, body| {
 			state.model_requests.push(body.clone());
+			let is_judge = body["messages"][0]["content"]
+				.to_string()
+				.contains("You judge whether a task's Goal has been met");
 			let message = if state.participant_scripts.is_empty()
-				|| body["tools"].as_array().is_none_or(Vec::is_empty)
+				|| is_judge || body["tools"].as_array().is_none_or(Vec::is_empty)
 				|| body["tools"].to_string().contains("goal_propose")
 			{
 				state.script.pop_front()

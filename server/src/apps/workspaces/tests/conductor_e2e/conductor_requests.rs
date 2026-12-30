@@ -133,13 +133,13 @@ fn install(scenario: &Scenario, script: Shared) {
 		let (text, _) = extract_messages(body);
 		// Notes quoted inside JSON tool results read as the model reads them.
 		let text = unquoted(&text);
+		if goal_judge_request(body) {
+			script.lock().unwrap().judge_prompts.push(text);
+			return Some(say(MET_JSON));
+		}
 		if tools.is_empty() {
 			if text.contains("\"previous_item_ids\":") {
 				return execution_summary_reply(body, "The items are summarised.");
-			}
-			if text.contains("You judge whether") {
-				script.lock().unwrap().judge_prompts.push(text);
-				return Some(say(MET_JSON));
 			}
 			return None;
 		}

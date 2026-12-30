@@ -128,10 +128,12 @@ pub fn command_request(operation: &PodOperation, context: &PodContext) -> Result
 		operation_id: operation.id.to_string(),
 		scratch_space_id: context.scratch_space_id().to_owned(),
 		run_id: operation.run_id.to_string(),
-		code: operation.input["command"]
-			.as_str()
-			.ok_or_else(|| Error::Invalid("Pod operation has no command".into()))?
-			.to_owned(),
+		code: aidash_runner_protocol::CommandCode::Script(
+			operation.input["command"]
+				.as_str()
+				.ok_or_else(|| Error::Invalid("Pod operation has no command".into()))?
+				.to_owned(),
+		),
 		expected_session_id: serde_json::from_value(
 			operation.input["expected_session_id"].clone(),
 		)?,

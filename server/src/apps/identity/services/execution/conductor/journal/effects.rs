@@ -1094,6 +1094,7 @@ mod tests {
 					queue: "pages".into(),
 					item: "p1".into(),
 					task: item_task.id,
+					investigate: false,
 					budget_refused: false,
 					thread: None,
 				},

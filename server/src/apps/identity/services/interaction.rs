@@ -608,6 +608,25 @@ async fn answer_request(
 			.ok_or(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotVisible,
 			))?;
+		// The key is assigned by the host. Even a delegated subject with
+		// human.answer may not extend its own investigation.
+		if request.kind == "APPROVAL_REQUIRED" {
+			use reinhardt::db::orm::Model as _;
+			let record = HumanRequestRecord::objects()
+				.filter(HumanRequestRecord::field_id().eq(id))
+				.all_with_executor(access.tx.as_mut())
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop()
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
+			if record.request_key.starts_with("judgment:")
+				&& record.request_key.contains(":extend:")
+			{
+				access.require_user()?;
+			}
+		}
 		// Addressed questions are published on the shared Card by its Conductor or a
 		// linked member. A reply grants no access to the originating member's Run.
 		if let Some(recipient) = HumanRequestRecord::recipient(access.tx.as_mut(), id).await? {

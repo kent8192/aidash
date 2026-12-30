@@ -20,11 +20,12 @@ pub(super) async fn subscribe(home: &Pool, tenant: &str) -> Result<()> {
 	tx.commit().await
 }
 
-const TENANT_SETTING_COLUMNS: [&str; 5] = [
+const TENANT_SETTING_COLUMNS: [&str; 6] = [
 	"label",
 	"credential_max_seconds",
 	"conductor_model",
 	"goal_judge_model",
+	"judgment_settings",
 	"default_time_zone",
 ];
 
@@ -47,6 +48,7 @@ pub(crate) struct TenantSettings {
 	credential_max_seconds: Option<i64>,
 	conductor_model: Option<serde_json::Value>,
 	goal_judge_model: Option<serde_json::Value>,
+	judgment_settings: Option<serde_json::Value>,
 	default_time_zone: Option<String>,
 }
 
@@ -427,6 +429,7 @@ async fn read_tenant_settings(
 		credential_max_seconds: row.try_get("credential_max_seconds")?,
 		conductor_model: row.try_get("conductor_model")?,
 		goal_judge_model: row.try_get("goal_judge_model")?,
+		judgment_settings: row.try_get("judgment_settings")?,
 		default_time_zone: row.try_get("default_time_zone")?,
 	})
 }
@@ -472,6 +475,10 @@ pub(super) async fn apply_tenant_settings(
 					.value_expr(
 						Alias::new("goal_judge_model"),
 						Expr::value(expected.goal_judge_model.clone()),
+					)
+					.value_expr(
+						Alias::new("judgment_settings"),
+						Expr::value(expected.judgment_settings.clone()),
 					)
 					.value_expr(
 						Alias::new("default_time_zone"),

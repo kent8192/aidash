@@ -1,5 +1,6 @@
 //! Provider admission and Stint accounting for auxiliary requests in a Run.
 use super::*;
+use aidash_domain::goal::investigation::Outcome as InvestigationOutcome;
 use aidash_domain::{
 	harness_contract::HarnessContract,
 	model_call::{Dispatch, Outcome, Purpose},
@@ -43,14 +44,14 @@ impl Executor<'_> {
 			harness_contract,
 			prompt_cache,
 			retry_key,
-			mut judgment,
+			judgment,
 		} = call;
 		let provider = self.environment.provider(config.clone())?;
 		let scope = match &request.cache_scope {
 			Some(scope) => Some(scope.clone()),
 			None => self.environment.cache_scope(outside, run).await.ok(),
 		};
-		let dispatch = Dispatch::new(purpose, &request)?.with_retry_key(&retry_key);
+		let investigating = purpose == Purpose::GoalJudge && run.context.investigation.is_some();
 		let mut previous = None;
 		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 		let mut request = request;
@@ -58,6 +59,23 @@ impl Executor<'_> {
 			if let Some(guard) = guard {
 				guard.inference(outside).await?;
 			}
+			if investigating {
+				self.environment
+					.recheck_judgment(outside, run, reference)
+					.await?;
+				let state = run.context.investigation.as_deref().unwrap();
+				if state.exhausted() {
+					return Ok((None, None));
+				}
+				let (d, t) = state.remaining();
+				if let aidash_domain::provider::ModelContext::Native(n) = &mut request.context {
+					let mut data: Value = serde_json::from_str(&n.volatile)?;
+					data["investigation"]["remaining_dispatches"] = json!(d);
+					data["investigation"]["remaining_active_ms"] = json!(t);
+					n.volatile = data.to_string();
+				}
+			}
+			let dispatch = Dispatch::new(purpose, &request)?.with_retry_key(&retry_key);
 			let attempt = Uuid::new_v4();
 			let reservation = match guard {
 				Some(guard) => guard.admit_inference(outside, attempt, &request).await?,
@@ -77,10 +95,20 @@ impl Executor<'_> {
 				}
 				return Err(error);
 			}
-			// Only the first physical request wins a lease- and revision-fenced
-			// checkpoint. A credential retry follows an explicit refusal.
-			if let Some(pending) = judgment.take() {
-				previous = run.context.goal_judging.pending.replace(Box::new(pending));
+			// Every physical dispatch, including a credential retry, needs its own slot.
+			if let Some(pending) = judgment.as_ref() {
+				if investigating {
+					run.context
+						.investigation
+						.as_deref_mut()
+						.unwrap()
+						.reserve(attempt, reference.clone())?;
+				}
+				previous = run
+					.context
+					.goal_judging
+					.pending
+					.replace(Box::new(pending.clone()));
 				if let Err(error) = store.checkpoint_goal(run, token).await {
 					if let Some(reservation) = reservation {
 						reservation.abort(outside).await?;
@@ -121,6 +149,9 @@ impl Executor<'_> {
 				}
 				visibility.resume(outside).await?;
 				if purpose == Purpose::GoalJudge {
+					if let Some(s) = run.context.investigation.as_deref_mut() {
+						s.settle(attempt, InvestigationOutcome::NotSent, 0, None, vec![])?;
+					}
 					run.context.goal_judging.pending = previous;
 					store.checkpoint_goal(run, token).await?;
 				}
@@ -172,6 +203,12 @@ impl Executor<'_> {
 			let infer_request = request.clone();
 			let mut infer_retry = std::mem::take(&mut plan_retry);
 			let (recheck, refusal) = InferenceRecheck::start(outside, guard, None).await?;
+			let active_limit = investigating.then(|| {
+				std::time::Duration::from_millis(
+					run.context.investigation.as_ref().unwrap().remaining().1,
+				)
+			});
+			let started = std::time::Instant::now();
 			let mut group: aidash_application::TaskGroup<AuxiliaryRace> =
 				aidash_application::TaskGroup::new();
 			if let Err(error) =
@@ -202,13 +239,20 @@ impl Executor<'_> {
 								step_times.during(async move {
 									// An auxiliary call has no turn in which the model could
 									// correct broken arguments (#1193).
-									let result = timings::model(infer_provider.infer_attempt(
+									let deadline = active_limit.map(|limit| child.deadline(limit));
+									let inference = timings::model(infer_provider.infer_attempt(
 										child,
 										infer_request,
 										infer_progress.as_ref(),
 										&mut infer_retry,
-									))
-									.await
+									));
+									let result = match deadline {
+										Some(limit) => limit
+											.run(inference)
+											.await
+											.unwrap_or(Err(Error::SemanticUnavailable)),
+										None => inference.await,
+									}
 									.and_then(
 										aidash_application::model_calls::require_parsed_arguments,
 									);
@@ -229,6 +273,7 @@ impl Executor<'_> {
 				recheck.finish().await?;
 				return Err(Error::TransactionPending);
 			};
+			let active_ms = started.elapsed().as_millis() as u64;
 			winner.apply_refusal_note();
 			// A check that already started still decides, whoever won the race.
 			let mut checked = recheck.finish().await;
@@ -248,6 +293,27 @@ impl Executor<'_> {
 					visibility.resume(outside).await?;
 					return Err(error);
 				}
+			}
+			if investigating {
+				let state = run.context.investigation.as_deref_mut().unwrap();
+				let (outcome, calls) = match &result {
+					Ok(response) if !response.tool_calls.is_empty() => {
+						(InvestigationOutcome::Tools, response.tool_calls.clone())
+					}
+					Ok(response)
+						if aidash_domain::goal::Judgment::parse(&response.text).is_ok() =>
+					{
+						(InvestigationOutcome::Verdict, vec![])
+					}
+					Ok(_) => (InvestigationOutcome::Malformed, vec![]),
+					Err(e) if e.provider_dispatch_blocked() => {
+						(InvestigationOutcome::NotSent, vec![])
+					}
+					Err(_) => (InvestigationOutcome::Failed, vec![]),
+				};
+				let cost = settled_usage(&result)
+					.and_then(|r| r.reported.cost.map(|cost| cost.nanocredits));
+				state.settle(attempt, outcome, active_ms, cost, calls)?;
 			}
 			let Some(again) = plan_retry.take() else {
 				break (result, attempt, progress, reservation, checked);
@@ -273,6 +339,10 @@ impl Executor<'_> {
 			if let Some(guard) = guard {
 				guard.resume(outside).await?;
 			}
+			if investigating {
+				run.context.goal_judging.pending = previous.take();
+				store.checkpoint_goal(run, token).await?;
+			}
 			request = again;
 		};
 		let parsed = result
@@ -280,7 +350,8 @@ impl Executor<'_> {
 			.ok()
 			.filter(|response| response.tool_calls.is_empty())
 			.and_then(|response| parse(&response.text));
-		let outcome = if result.is_ok() && parsed.is_none() {
+		let has_tools = investigating && result.as_ref().is_ok_and(|r| !r.tool_calls.is_empty());
+		let outcome = if result.is_ok() && parsed.is_none() && !has_tools {
 			Outcome::Failed
 		} else {
 			aidash_application::model_calls::outcome(&result)
@@ -317,6 +388,17 @@ impl Executor<'_> {
 		if purpose == Purpose::GoalJudge && refused {
 			run.context.goal_judging.pending = previous;
 			store.checkpoint_goal(run, token).await?;
+		}
+		if investigating && result.is_err() {
+			store.checkpoint_goal(run, token).await?;
+			if run
+				.context
+				.investigation
+				.as_ref()
+				.is_some_and(|s| s.exhausted())
+			{
+				return Ok((None, None));
+			}
 		}
 		let response = result.map_err(Error::settled)?;
 		Ok((parsed, response.reported.cost.map(|cost| cost.nanocredits)))

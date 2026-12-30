@@ -1677,6 +1677,58 @@ pub trait ExecutionEnvironment: Send + Sync {
 			..Default::default()
 		})
 	}
+	fn has_judgment_runner(&self) -> bool {
+		false
+	}
+	async fn judgment_settings(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+	) -> Result<aidash_domain::goal::investigation::Settings> {
+		Ok(Default::default())
+	}
+	/// Implementations must check intrinsic tool authority and current
+	/// disclosure permissions in the transaction reading the source records.
+	async fn judge_journal(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_query: &investigation::Journal,
+		_model: &aidash_domain::registry::EntityRef,
+	) -> Result<Option<Vec<aidash_domain::context::HistoryEntry>>> {
+		Ok(None)
+	}
+	async fn judge_check(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_suite: investigation::Suite,
+		_operation: Uuid,
+		_remaining_ms: u64,
+	) -> Result<Option<(Value, u64)>> {
+		Ok(None)
+	}
+	async fn recheck_judgment(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &Run,
+		_model: &aidash_domain::registry::EntityRef,
+	) -> Result<()> {
+		if run.context.revoked_summary_dependencies.is_some() {
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
+		}
+		Ok(())
+	}
+	async fn judge_file(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_file: &investigation::File,
+	) -> Result<Option<(Uuid, Value)>> {
+		Ok(None)
+	}
 	async fn goal_judge_config(
 		&self,
 		_outside: &mut crate::OutsideTx,
@@ -1993,6 +2045,7 @@ pub mod media;
 pub mod cancellation;
 
 pub mod completion;
+pub mod investigation;
 
 pub mod admission;
 

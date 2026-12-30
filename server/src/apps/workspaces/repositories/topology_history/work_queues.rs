@@ -1362,6 +1362,11 @@ async fn filter_current_queues_inner(
 			{
 				hidden = true;
 			}
+			if !hidden {
+				for event in &mut item.history {
+					cache.filter_judgment(access, inferred_card, event).await?;
+				}
+			}
 			if hidden {
 				item.summary = None;
 				item.error = None;
@@ -1448,6 +1453,35 @@ pub(super) struct ReplayCache {
 }
 
 impl ReplayCache {
+	async fn filter_judgment(
+		&mut self,
+		access: &mut Access,
+		card: Option<Uuid>,
+		event: &mut QueueEvent,
+	) -> Result<()> {
+		let Some(report) = event.judgment_run.as_ref() else {
+			return Ok(());
+		};
+		let Some(card) = card else {
+			event.judgment_run = None;
+			return Ok(());
+		};
+		for tool in &report.tools {
+			if let Some(id) = tool.source_run
+				&& !self.run_visible(access, card, id).await?
+			{
+				event.judgment_run = None;
+				break;
+			}
+			if let Some(id) = tool.target
+				&& !crate::apps::drives::repository::source_visible(access, id).await?
+			{
+				event.judgment_run = None;
+				break;
+			}
+		}
+		Ok(())
+	}
 	fn disclose(&mut self, status: &RowVisibility) -> bool {
 		self.unconfirmed |= matches!(status, RowVisibility::Unconfirmed(_));
 		*status == RowVisibility::Visible
@@ -2451,6 +2485,9 @@ pub(super) async fn reconstruct_at(
 								}
 							}
 						}
+						cache
+							.filter_judgment(access, Some(card), &mut rec_ev.event)
+							.await?;
 						history.push(rec_ev.event);
 					}
 					if !reason_denied && !deliveries.is_empty() {
@@ -2596,6 +2633,7 @@ mod tests {
 			deliveries: vec![],
 			follow_ups: vec![],
 			history: vec![QueueEvent {
+				judgment_run: None,
 				seq: 1,
 				operation: "enqueue".into(),
 				from: Some("feeder".into()),
@@ -2687,6 +2725,7 @@ mod tests {
 		let mut next_entry1 = entry1.clone();
 		next_entry1.status = QueueItemStatus::Completed;
 		next_entry1.history.push(QueueEvent {
+			judgment_run: None,
 			seq: 2,
 			operation: "ask".into(),
 			from: Some("reader".into()),
@@ -2821,6 +2860,7 @@ mod tests {
 		let mut entry = sample_entry("p1", QueueItemStatus::Failed);
 		entry.error = Some(wrapped.clone());
 		entry.history.push(QueueEvent {
+			judgment_run: None,
 			seq: 2,
 			operation: "host_return".into(),
 			from: Some("reviewer".into()),
@@ -3022,6 +3062,7 @@ mod tests {
 		entry.status = QueueItemStatus::Pending;
 		entry.wait_reason = Some("Waiting for access decision".into());
 		entry.history.push(QueueEvent {
+			judgment_run: None,
 			seq: 2,
 			operation: "evidence_checked".into(),
 			from: None,
@@ -3032,6 +3073,7 @@ mod tests {
 			reason: Some("1/2 verified; 1 unavailable".into()),
 		});
 		entry.history.push(QueueEvent {
+			judgment_run: None,
 			seq: 3,
 			operation: "judgment_hold".into(),
 			from: None,
@@ -3078,6 +3120,7 @@ mod tests {
 		entry.status = QueueItemStatus::Running;
 		entry.wait_reason = Some("Waiting for Goal Judge".into());
 		entry.history.push(QueueEvent {
+			judgment_run: None,
 			seq: 4,
 			operation: "judgment_resumed".into(),
 			from: None,
@@ -3088,6 +3131,7 @@ mod tests {
 			reason: Some("Required access restored".into()),
 		});
 		entry.history.push(QueueEvent {
+			judgment_run: None,
 			seq: 5,
 			operation: "evidence_checked".into(),
 			from: None,
@@ -3139,6 +3183,7 @@ mod tests {
 		}];
 		let leaked_history = classify_history(
 			&[QueueEvent {
+				judgment_run: None,
 				seq: 1,
 				operation: "judgment_hold".into(),
 				from: None,

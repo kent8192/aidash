@@ -245,6 +245,7 @@ fn texts(exec: &mut ItemExecutionProgress) -> (Vec<&mut String>, Vec<&mut Notice
 		files: _,
 		delivered_files: _,
 		output_sources: _,
+		final_submissions: _,
 		participant_start: _,
 		correction_links: _,
 		open_requests: _,

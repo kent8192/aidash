@@ -46,6 +46,41 @@ const HELPER_OPERATIONS: [&str; 11] = [
 	"supervise",
 ];
 
+fn command_code(req: &CommandRequest, kind: &str) -> Reply<(String, bool)> {
+	match &req.code {
+		aidash_runner_protocol::CommandCode::Script(code) => Ok((code.clone(), false)),
+		aidash_runner_protocol::CommandCode::Tests { isolated_tests }
+			if kind == "shell"
+				&& !req.background
+				&& !req.notify_on_exit
+				&& req.proxy_credential.is_none()
+				&& req.duty_thread_id.is_none()
+				&& req.expected_session_id.is_none()
+				&& req.cwd.is_none()
+				&& matches!(req.timeout_seconds, Some(1..=300)) =>
+		{
+			Ok((isolated_tests.command().to_owned(), true))
+		}
+		_ => Err(bad()),
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn investigation_rejects_proxy_sessions_and_background_execution() {
+	let mut command:CommandRequest = serde_json::from_value(json!({"code":{"isolated_tests":"cargo"},"run_id":"fixture","operation_id":"test","scratch_space_id":"s","timeout_seconds":30})).unwrap();
+	assert_eq!(
+		command_code(&command, "shell").unwrap(),
+		("cargo test --offline --locked".to_owned(), true)
+	);
+	assert!(command_code(&command, "python_cell").is_err());
+	command.background = true;
+	assert!(command_code(&command, "shell").is_err());
+	command.background = false;
+	command.proxy_credential = Some(aidash_runner_protocol::EgressCredential("synthetic".into()));
+	assert!(command_code(&command, "shell").is_err());
+}
+
 fn compatible_helper(helper: &HelperManifest) -> bool {
 	helper.protocol_version.is_supported()
 		&& HELPER_OPERATIONS
@@ -858,6 +893,16 @@ impl Controller {
 			field(r, "pod")?.to_owned(),
 			field(r, "operation_id")?.to_owned(),
 		);
+		if r["isolated_tests"] == true {
+			// Never persist or forward streams, error text or a surviving process.
+			if !receipt["left_running"].is_null() {
+				return Err(fail("runner_protocol_mismatch"));
+			}
+			for field in ["status", "exit_code", "active_ms"] {
+				r[field] = receipt[field].clone();
+			}
+			return Ok(());
+		}
 		if let Some(left) = receipt["left_running"].as_str()
 			&& left != format!("{id}.left")
 		{
@@ -1218,13 +1263,14 @@ impl Controller {
 			return Ok(prior);
 		}
 		self.require_admission()?;
+		let (code, isolated) = command_code(&req, kind)?;
 		let cwd = req.cwd.as_deref().unwrap_or(".");
 		let timeout = req.timeout_seconds.unwrap_or(600);
 		if req.run_id.is_empty()
 			|| req.run_id.len() > 256
 			|| req.run_id.contains('\0')
-			|| req.code.contains('\0')
-			|| req.code.len() > if kind == "shell" { 65536 } else { 131072 }
+			|| code.contains('\0')
+			|| code.len() > if kind == "shell" { 65536 } else { 131072 }
 			|| cwd.starts_with('/')
 			|| cwd.contains('\0')
 			|| cwd.split('/').any(|p| p == "..")
@@ -1305,7 +1351,18 @@ impl Controller {
 		}
 		let proof = token();
 		let docker = state["docker_enabled"] == true;
-		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":req.code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":now(),"running_at":now(),"time_limited":req.background&&kind=="shell","notify_on_exit":req.notify_on_exit,"persistent_stop":true,"command_slots":slots});
+		if isolated
+			&& (docker
+				|| !state["admitted_helper"]["capabilities"]
+					.as_array()
+					.is_some_and(|caps| caps.iter().any(|c| c == "isolated_tests_v1")))
+		{
+			return Err(fail("runner_protocol_mismatch"));
+		}
+		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":now(),"running_at":now(),"time_limited":req.background&&kind=="shell","notify_on_exit":req.notify_on_exit,"persistent_stop":true,"command_slots":slots});
+		if isolated {
+			r["isolated_tests"] = json!(true);
+		}
 		if let Some(thread) = req.duty_thread_id {
 			r["duty_thread_id"] = json!(thread);
 		}
@@ -1340,7 +1397,9 @@ impl Controller {
 		let mut command = vec![
 			HELPER.into(),
 			"supervise".into(),
-			if docker {
+			if isolated {
+				"investigation".into()
+			} else if docker {
 				"docker".into()
 			} else {
 				"normal".into()
@@ -1351,7 +1410,7 @@ impl Controller {
 			cwd.into(),
 			deadline,
 			uid,
-			req.code,
+			code,
 			self.output_limit(&r["kind"]).to_string(),
 			"proof-stdin".into(),
 		];

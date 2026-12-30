@@ -94,6 +94,8 @@ pub(super) struct RouterPlan {
 	/// Turn-indexed fallback scripts for queue seats whose `item_id` is host-generated (e.g. `pass-<uuid>`).
 	pub(super) dynamic_item_seats: BTreeMap<String, Vec<Value>>,
 	pub(super) item_judges: BTreeMap<String, VecDeque<Value>>,
+	/// A single lookup on the first judge turn for each selected item.
+	inspect_participant: BTreeMap<String, String>,
 	pub(super) item_judge_calls: BTreeMap<String, u32>,
 	pub(super) item_judge_inputs: BTreeMap<String, Value>,
 	pub(super) queue_members: BTreeSet<String>,
@@ -221,13 +223,35 @@ pub(super) fn install_router(scenario: &Scenario, plan: SharedPlan) {
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut plan = plan.lock().unwrap();
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
+		if goal_judge_request(body) {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*plan.item_judge_calls.entry(item_id.clone()).or_default() += 1;
 				plan.item_judge_inputs.insert(
 					item_id.clone(),
 					serde_json::from_str(&last_user_text).unwrap(),
 				);
+				if let Some(name) = plan.inspect_participant.remove(&item_id) {
+					assert!(tools.iter().any(|tool| tool == "journal_read"));
+					let packet = &plan.item_judge_inputs[&item_id];
+					let shared = packet["transcript"]["shared"].as_array().unwrap();
+					assert_eq!(shared.len(), 1);
+					assert_eq!(shared[0]["participant"], "reader");
+					assert_eq!(packet["investigation"]["turn"], 0);
+					let source = packet["investigation"]["sources"]
+						.as_array()
+						.unwrap()
+						.iter()
+						.find(|s| s["participant"] == name.as_str())
+						.unwrap();
+					let through = source["journal_head"].as_u64().unwrap();
+					assert!(through > 0);
+					return Some(call(
+						"journal_read",
+						json!({
+							"run":source["run"],"from":through.saturating_sub(127).max(1),"through":through
+						}),
+					));
+				}
 				let scripted = plan
 					.item_judges
 					.get_mut(&item_id)
@@ -589,8 +613,11 @@ pub(super) async fn item_runs_and_tasks(
 // ---------------------------------------------------------------------------
 
 #[rstest::rstest]
+#[case::direct(false)]
+#[case::inspect_consulted_reviewer(true)]
 #[tokio::test]
 async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collector_without_ghost_items(
+	#[case] investigate: bool,
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
@@ -716,7 +743,11 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	);
 
 	// Exercise the repository's replay-key check on a real parse retry.
-	// Only page 1 needs a second inference attempt.
+	// Only page 1 needs a parse retry. Page 2 may request a Journal lookup.
+	if investigate {
+		plan.inspect_participant
+			.insert("page-2".into(), "reviewer".into());
+	}
 	plan.item_judges.insert(
 		"page-1".into(),
 		VecDeque::from([say("Not a JSON judgment"), say(MET_JSON)]),
@@ -959,7 +990,30 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	);
 	let guard = shared.lock().unwrap();
 	assert_eq!(guard.item_judge_calls.get("page-1").copied(), Some(2));
-	assert_eq!(guard.item_judge_calls.get("page-2").copied(), Some(1));
+	assert_eq!(
+		guard.item_judge_calls.get("page-2").copied(),
+		Some(1 + u32::from(investigate))
+	);
+	if investigate {
+		let packet = &guard.item_judge_inputs["page-2"];
+		let progress = &packet["investigation"];
+		assert_eq!(progress["turn"], 1);
+		let reviewer = progress["sources"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|s| s["participant"] == "reviewer")
+			.unwrap();
+		let observations = progress["observations"].as_array().unwrap();
+		assert_eq!(observations.len(), 1);
+		assert_eq!(observations[0]["operation"], "journal_read");
+		assert_eq!(observations[0]["source_run"], reviewer["run"]);
+		assert!(
+			observations[0]["result"]["entries"]
+				.as_array()
+				.is_some_and(|entries| !entries.is_empty())
+		);
+	}
 	for (id, sibling) in [
 		("page-1", "Page-2 review approved"),
 		("page-2", "Page-1 review approved"),
@@ -2609,7 +2663,7 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	let (lock_sender, locked) = tokio::sync::oneshot::channel();
 	let mut lock_once = interrupt.then_some(lock_sender);
 	scenario_a.before_reply(move |body| {
-		if (!revoke_once && lock_once.is_none()) || !tool_names(body).is_empty() {
+		if (!revoke_once && lock_once.is_none()) || !goal_judge_request(body) {
 			return None;
 		}
 		let (_, text) = extract_messages(body);
@@ -4314,9 +4368,9 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 
 	match case {
 		JudgeOutcomeCase::ProviderThrottle => {
-			assert!(
-				judge_error.starts_with("Provider throttled the request (HTTP 429):"),
-				"expected ProviderThrottle in JudgeFailed error, got {judge_error}"
+			assert_eq!(
+				judge_error, "The judge provider could not complete the assessment.",
+				"expected sanitized ProviderThrottle failure in JudgeFailed error"
 			);
 			assert_eq!(
 				provider_calls, 1,
@@ -4329,9 +4383,9 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			);
 		}
 		JudgeOutcomeCase::ProviderRejected503 => {
-			assert!(
-				judge_error.starts_with("OpenRouter returned 503:"),
-				"expected ProviderRejected(503) in JudgeFailed error, got {judge_error}"
+			assert_eq!(
+				judge_error, "The judge provider could not complete the assessment.",
+				"expected sanitized ProviderRejected(503) failure in JudgeFailed error"
 			);
 			assert_eq!(provider_calls, 1, "must not run index=1 retry on 503");
 			assert_eq!(

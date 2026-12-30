@@ -1054,6 +1054,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 				| "credential_max_seconds"
 				| "conductor_model"
 				| "goal_judge_model"
+				| "judgment_settings"
 				| "default_time_zone" => (true, true),
 				_ => panic!("classify tenants.{column} in gateway-grants.sql and this test"),
 			};

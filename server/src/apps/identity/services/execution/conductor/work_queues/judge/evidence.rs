@@ -252,6 +252,7 @@ pub(super) async fn prefetch(
 	// A Participant without a Run to read leaves the others readable.
 	// `assemble` counts it as omitted.
 	let mut runs = BTreeMap::new();
+
 	for (name, p) in &c.exec.participants {
 		let Some(source) = p.source() else {
 			continue;
@@ -363,6 +364,8 @@ pub(super) async fn assemble(
 	files: &storage::FetchedFiles,
 ) -> Result<Snapshot> {
 	let exec = &c.exec;
+	let mut shared = Vec::new();
+	let exits = c.final_submitters();
 	let mut runs = BTreeMap::new();
 	let mut records = Vec::new();
 	let mut order = Vec::new();
@@ -406,6 +409,16 @@ pub(super) async fn assemble(
 		{
 			omitted_optional += 1;
 			continue;
+		}
+		if exec.investigate {
+			super::investigation::verify(access, &f.store, &run).await?;
+			if exits.contains(name) {
+				let context = aidash_domain::provider::ModelContext::Native(
+					aidash_domain::projection::native::native_context(&run.context, &json!({})),
+				);
+				shared.push(json!({"participant":name,"run":run.id,"attempt":source.attempt,
+                    "context":aidash_application::ports::execution::investigation::conversation(&context)}));
+			}
 		}
 		let commands: Vec<_> = exec
 			.evidence_requirements()
@@ -802,7 +815,37 @@ pub(super) async fn assemble(
 		let revision = goals::detail(&mut **access.tx, &task).await?.revision();
 		data["goal_scope"] = super::item_goal_scope(queue, spec, goal, revision)?;
 	}
-	let fingerprint = digest(&json!([by_content(&data), packet.digest]));
+	if exec.investigate {
+		data["transcript"]["shared"] = Value::Array(shared);
+		data["journal_sources"] = Value::Array(
+			runs.iter()
+				.map(|(name, run)| {
+					let mut source = aidash_application::ports::execution::investigation::source(
+						run,
+						f.store.capabilities.0.runner.is_some(),
+					);
+					source["participant"] = json!(name);
+					source
+				})
+				.collect(),
+		);
+	}
+	// Preserve legacy Pod-to-Layer equivalence only for pre-adoption items.
+	// New assessments bind exact source versions and the topology privately.
+	let identity = if exec.investigate {
+		json!([
+			&data,
+			exec.pinned(),
+			exec.output_sources,
+			exec.participants
+				.iter()
+				.map(|(name, p)| (name, p.source()))
+				.collect::<BTreeMap<_, _>>()
+		])
+	} else {
+		by_content(&data)
+	};
+	let fingerprint = digest(&json!([identity, packet.digest]));
 	let history = json!({"metadata":metadata,"fingerprint":fingerprint});
 	Ok(Snapshot {
 		data,

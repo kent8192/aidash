@@ -138,7 +138,13 @@ impl TenantAdministrations {
 	) -> Result<super::super::serializers::execution_settings::GoalJudgeModel> {
 		use super::super::repositories::goal_judge;
 		use super::super::serializers::execution_settings::GoalJudgeModel;
-		let policy_update = update.map(GoalJudgeModel::into_policy).transpose()?;
+		let (policy_update, investigation_update) = match update {
+			Some(update) => {
+				let investigation = update.investigation.clone();
+				(Some(update.into_policy()?), investigation)
+			}
+			None => (None, None),
+		};
 		let home = self.home_for(outside, &actor, &tenant).await?;
 		let administrator = home.administrator(outside, actor, origin, &tenant).await?;
 		let result = home
@@ -153,6 +159,9 @@ impl TenantAdministrations {
 					if !home.runtime.store.cells.is_directory() {
 						crate::database::cells::Cells::require_local_tenant_home(tx, &tenant)
 							.await?;
+					}
+					if let Some(settings) = &investigation_update {
+						goal_judge::set_settings(tx, &tenant, settings).await?;
 					}
 					goal_judge::set(tx, &tenant, &policy).await?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
@@ -183,7 +192,8 @@ impl TenantAdministrations {
 					)
 					.await?;
 				}
-				Ok(GoalJudgeModel::from_policy(policy))
+				Ok(GoalJudgeModel::from_policy(policy)
+					.with_investigation(goal_judge::settings(tx, &tenant).await?))
 			})
 			.await;
 		home.finish(&administrator, result).await

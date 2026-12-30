@@ -1,5 +1,17 @@
 # Aidash native migration history
 
+For #2607 (ADR 0273), `identity/0208_judgment_settings` (after
+`identity/0207_read_recheck_indexes`) adds the nullable JSONB column
+`tenants.judgment_settings` for Goal Judge investigation defaults, Tenant
+ceilings, and per-Task/per-queue overrides, plus the conditional
+`cell_notice_judgment_settings` trigger so Cell cache invalidation fires on
+updates. Adding the PostgreSQL conditional trigger uses raw SQL because
+Reinhardt migrations cannot express `WHEN (OLD IS DISTINCT FROM NEW)` triggers;
+reversal drops the trigger and column. `execution/0350_judgment_layers` (after
+`execution/0349_first_pod_refusals`) adds the nullable UUID column
+`execution_task_layers.judgment_source` to bind isolated Judge test Layers to
+their source Layer without folding back; it uses only typed Reinhardt operations.
+
 For ADR 0278, `execution/0347_runner_journal_schema` (after
 `execution/0346_card_effects_card_relation`) creates the dedicated `runner`
 schema, revokes public schema access, and creates `runner.leader_leases`,

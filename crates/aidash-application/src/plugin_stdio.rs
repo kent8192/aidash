@@ -1113,7 +1113,7 @@ async fn command(
 				operation_id: operation_id.clone(),
 				scratch_space_id: pod.settings.scratch_space_id.clone(),
 				run_id: run.to_string(),
-				code,
+				code: aidash_runner_protocol::CommandCode::Script(code),
 				expected_session_id: None,
 				duty_thread_id: None,
 				cwd: None,

@@ -2,6 +2,8 @@
 
 use super::*;
 use aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT;
+use aidash_application::ports::execution::investigation as investigate;
+use aidash_domain::goal::investigation::{Extension, Investigation, Observation, Policy};
 use aidash_domain::provider::cache::HistoryWindow;
 use aidash_domain::{
 	goal::{
@@ -58,6 +60,7 @@ impl Executor<'_> {
 	pub(super) async fn restart_after_goal_edit(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		clear_completion_draft(&mut run.context);
 		run.context.goal_judging = Default::default();
+		run.context.investigation = None;
 		run.step += 1;
 		run.state = RunState::Thinking(ThinkingState::default());
 		self.environment
@@ -163,6 +166,34 @@ impl Executor<'_> {
 		{
 			return self.restart_after_evidence_change(run, token).await;
 		}
+		let investigating = run.context.judgment_policy == Policy::Investigate;
+		// Home uses the portable Goal validity digest. A recovery on this
+		// executor must also prove that the evidence shared with the judge
+		// is still the one that belonged to this working response.
+		let pin = investigating.then(|| {
+			let identity = Uuid::new_v5(&run.id, format!("judgment:{epoch}").as_bytes());
+			let fingerprint = aidash_domain::registry::rules::digest(&json!([
+				key.canonical_digest(),
+				run.task_id,
+				goal,
+				run.context.goal_transcript,
+				run.context.binding_snapshot,
+				run.context.source_deliveries,
+				run.context.accepted_page_images,
+				run.context.execution_summary,
+				run.context.message_inference_coverage
+			]));
+			(identity, fingerprint)
+		});
+		if let Some((identity, fingerprint)) = &pin
+			&& run
+				.context
+				.investigation
+				.as_ref()
+				.is_some_and(|saved| saved.id == *identity && &saved.fingerprint != fingerprint)
+		{
+			return self.restart_after_evidence_change(run, token).await;
+		}
 		let guard = self.environment.authority();
 		let store = self.environment.store();
 		let mut last_error = None;
@@ -180,7 +211,101 @@ impl Executor<'_> {
 			}
 		}
 		if record.is_none() && last_error.is_none() {
+			if let Some((identity, fingerprint)) = pin
+				&& run
+					.context
+					.investigation
+					.as_ref()
+					.is_none_or(|s| s.id != identity)
+			{
+				let settings = self.environment.judgment_settings(outside, run).await?;
+				run.context.investigation = Some(Box::new(Investigation::new(
+					identity,
+					fingerprint,
+					settings.limits(run.task_id, None),
+				)));
+			}
 			while attempt_index < DEFAULT_MAX_PARSE_ATTEMPTS {
+				if investigating {
+					match self.investigate_tools(outside, run, token).await {
+						Err(Error::ForbiddenBecause(_)) => {
+							record = Some(VerdictRecord {
+								run_id: run.id,
+								response_epoch: epoch,
+								goal: goal.clone(),
+								judgment: Judgment {
+									verdict: Verdict::ObservationGap,
+									reason: "Essential evidence is no longer authorized.".into(),
+									unmet_criterion: None,
+									correction: None,
+								},
+								model: None,
+								same_family_judge: false,
+								cost_nanocredits: None,
+								judged_at: chrono::Utc::now(),
+								input_digest: Some(digest.clone()),
+								identity: None,
+							});
+							break;
+						}
+						checked => checked?,
+					}
+					let state = run.context.investigation.as_ref().unwrap();
+					if state.exhausted() || state.incomplete {
+						let ceiling = self
+							.environment
+							.judgment_settings(outside, run)
+							.await?
+							.ceilings;
+						if let Some(increment) = state.extension(ceiling) {
+							if let Some(g) = guard {
+								g.action(outside, "human.request", "run", run.id).await?
+							}
+							let prompt = state.prompt(increment);
+							let request = home
+								.human_request(
+									outside,
+									run,
+									"APPROVAL_REQUIRED",
+									&prompt,
+									&format!(
+										"judgment:{}:extend:{}",
+										state.id,
+										state.answered.len()
+									),
+								)
+								.await?;
+							run.context.investigation.as_deref_mut().unwrap().pending =
+								Some(Extension {
+									request: request.id,
+									increment,
+								});
+							run.state = RunState::Waiting(Box::new(
+								aidash_domain::run_state::WaitingState::Human {
+									request_id: request.id,
+									answer_by: None,
+									resume: run.state.clone().resume()?,
+								},
+							));
+							store
+								.save_run(
+									run,
+									token,
+									aidash_domain::run_state::RunEventKind::GoalWaiting,
+								)
+								.await?;
+							return Ok(None);
+						}
+						run.context.investigation.as_deref_mut().unwrap().incomplete = true;
+						last_error = Some(Error::Invalid(
+							"Verification incomplete. No investigation allowance remains.".into(),
+						));
+						break;
+					}
+					if let Some(g) = guard {
+						g.recheck_inference().await?
+					}
+				}
 				let pending = PendingJudgment {
 					key: key.clone(),
 					attempt_index,
@@ -192,6 +317,30 @@ impl Executor<'_> {
 					)
 					.await
 				{
+					Err(Error::ForbiddenBecause(_)) if investigating => {
+						record = Some(VerdictRecord {
+							run_id: run.id,
+							response_epoch: epoch,
+							goal: goal.clone(),
+							judgment: Judgment {
+								verdict: Verdict::ObservationGap,
+								reason: "Essential evidence is no longer authorized.".into(),
+								unmet_criterion: None,
+								correction: None,
+							},
+							model: None,
+							same_family_judge: false,
+							cost_nanocredits: None,
+							judged_at: chrono::Utc::now(),
+							input_digest: Some(digest.clone()),
+							identity: None,
+						});
+						break;
+					}
+					Err(Error::ContextOverflow) if investigating => {
+						hold_reason = Some("The required evidence could not fit the judge window.");
+						break;
+					}
 					// The provider answered this attempt with an error. Like a reply
 					// that cannot be parsed, it is a failed call: one retry, then the
 					// requester (ADR 0161).
@@ -199,16 +348,44 @@ impl Executor<'_> {
 						failed_attempt = Some(error);
 						JudgeCallOutcome::Refused
 					}
-					called => called?,
+					other => other?,
 				};
-				match called {
+				let verdict_reply = match called {
 					JudgeCallOutcome::Verdict {
 						judgment,
 						model,
 						same_family_judge,
 						cost_nanocredits,
-					} => {
-						let outcome = if let Some(judgment) = judgment {
+					} => Some((judgment, model, same_family_judge, cost_nanocredits)),
+					JudgeCallOutcome::Refused => None,
+					JudgeCallOutcome::Hold(reason) => {
+						hold_reason = Some(reason);
+						break;
+					}
+				};
+				let progress = investigating
+					&& verdict_reply.is_some()
+					&& run.context.investigation.as_ref().is_some_and(|s| {
+						!s.calls.is_empty()
+							|| (s.exhausted()
+								&& s.attempts.last().is_some_and(|a| {
+									matches!(
+										a.outcome,
+										aidash_domain::goal::investigation::Outcome::Failed
+											| aidash_domain::goal::investigation::Outcome::NotSent
+									)
+								}))
+					});
+				if progress {
+					run.context.goal_judging.pending = None;
+				} else {
+					let outcome = match verdict_reply {
+						Some((Some(judgment), model, same_family_judge, cost_nanocredits)) => {
+							let judgment = if let Some(state) = run.context.investigation.as_ref() {
+								investigate::feedback(judgment, state)
+							} else {
+								judgment
+							};
 							let paid = VerdictRecord {
 								run_id: run.id,
 								response_epoch: epoch,
@@ -223,40 +400,26 @@ impl Executor<'_> {
 							};
 							record = Some(paid.clone());
 							JudgmentOutcome::Recorded(Box::new(paid))
-						} else {
+						}
+						Some((None, _, _, _)) => {
 							failed_attempt = Some(Error::Invalid(
 								"The Goal judge returned invalid JSON".into(),
 							));
 							JudgmentOutcome::Malformed
-						};
-						run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
-							key: key.clone(),
-							attempt_index,
-							outcome,
-						}));
-						// Never contact Home with a paid result until another worker can recover it.
-						store.checkpoint_goal(run, token).await?;
-						if goal_changed(outside, home, &goal, revision).await? {
-							self.restart_after_goal_edit(run, token).await?;
-							return Ok(None);
 						}
-					}
-					JudgeCallOutcome::Refused => {
-						run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
-							key: key.clone(),
-							attempt_index,
-							outcome: JudgmentOutcome::Malformed,
-						}));
-						store.checkpoint_goal(run, token).await?;
-						if goal_changed(outside, home, &goal, revision).await? {
-							self.restart_after_goal_edit(run, token).await?;
-							return Ok(None);
-						}
-					}
-					JudgeCallOutcome::Hold(reason) => {
-						hold_reason = Some(reason);
-						break;
-					}
+						None => JudgmentOutcome::Malformed,
+					};
+					run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
+						key: key.clone(),
+						attempt_index,
+						outcome,
+					}));
+				}
+				// Never contact Home with a paid result until another worker can recover it.
+				store.checkpoint_goal(run, token).await?;
+				if goal_changed(outside, home, &goal, revision).await? {
+					self.restart_after_goal_edit(run, token).await?;
+					return Ok(None);
 				}
 				let fresh = self
 					.environment
@@ -268,9 +431,13 @@ impl Executor<'_> {
 				if record.is_some() {
 					break;
 				}
-				attempt_index += 1;
+				if progress {
+					attempt_index = 0;
+				} else {
+					attempt_index += 1;
+				}
 			}
-			if record.is_none() && hold_reason.is_none() {
+			if record.is_none() && last_error.is_none() && hold_reason.is_none() {
 				// A Run resumed after its last attempt no longer knows why it failed.
 				last_error = Some(failed_attempt.unwrap_or_else(|| {
 					Error::Invalid("Its earlier attempts returned no valid verdict.".into())
@@ -280,6 +447,37 @@ impl Executor<'_> {
 		if goal_changed(outside, home, &goal, revision).await? {
 			self.restart_after_goal_edit(run, token).await?;
 			return Ok(None);
+		}
+		if investigating && let Some(model) = record.as_ref().and_then(|paid| paid.model.as_ref()) {
+			let checked = async {
+				if let Some(g) = guard {
+					g.recheck_inference().await?;
+				}
+				self.environment.recheck_judgment(outside, run, model).await
+			}
+			.await;
+			match checked {
+				Err(Error::ForbiddenBecause(_)) => {
+					record = Some(VerdictRecord {
+						run_id: run.id,
+						response_epoch: epoch,
+						goal: goal.clone(),
+						judgment: Judgment {
+							verdict: Verdict::ObservationGap,
+							reason: "Essential evidence is no longer authorized.".into(),
+							unmet_criterion: None,
+							correction: None,
+						},
+						model: None,
+						same_family_judge: false,
+						cost_nanocredits: None,
+						judged_at: chrono::Utc::now(),
+						input_digest: Some(digest.clone()),
+						identity: None,
+					});
+				}
+				other => other?,
+			}
 		}
 		let mut candidate;
 		let prompt = if let Some(record) = record {
@@ -484,6 +682,7 @@ impl Executor<'_> {
 	) -> Result<Option<Option<Judgment>>> {
 		// Keep the correction budget for this Goal. Only the current draft is stale.
 		discard_completion(&mut run.context);
+		run.context.investigation = None;
 		run.context.goal_judging.pending = None;
 		run.step += 1;
 		run.state = RunState::Thinking(ThinkingState::default());
@@ -496,6 +695,89 @@ impl Executor<'_> {
 			)
 			.await?;
 		Ok(None)
+	}
+
+	async fn investigate_tools(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &mut Run,
+		token: Uuid,
+	) -> Result<()> {
+		while let Some((state, ordinal, call)) = run
+			.context
+			.investigation
+			.as_deref()
+			.and_then(|s| s.next().map(|(i, c)| (s, i, c)))
+		{
+			if let Some(g) = self.environment.authority() {
+				g.recheck_inference().await?;
+				g.action(outside, "run.read", "run", run.id).await?;
+			}
+			let attempt = state
+				.attempts
+				.last()
+				.ok_or_else(|| Error::Conflict("Missing Judgment tool dispatch".into()))?;
+			self.environment
+				.recheck_judgment(outside, run, &attempt.model)
+				.await?;
+			let turn = state.turn;
+			let mut active = 0;
+			let mut observation = investigate::refused(turn, ordinal);
+			match investigate::Query::parse(call).filter(|q| q.run() == run.id) {
+				Some(investigate::Query::Journal(j)) if j.through <= run.context.journal.head => {
+					if let Some(entries) = self
+						.environment
+						.judge_journal(outside, run, &j, &attempt.model)
+						.await?
+					{
+						observation = investigate::journal(turn, ordinal, run, &j, &entries);
+					}
+				}
+				Some(investigate::Query::Check(check)) => {
+					let operation = Uuid::new_v5(
+						&state.id,
+						format!("tests:{}:{turn}:{ordinal}", run.id).as_bytes(),
+					);
+					if let Some((result, duration)) = self
+						.environment
+						.judge_check(outside, run, check.suite, operation, state.remaining().1)
+						.await?
+					{
+						observation = Observation {
+							turn,
+							ordinal,
+							operation: "rerun_tests".into(),
+							source_run: Some(run.id),
+							target: None,
+							result,
+						};
+						active = duration;
+					}
+				}
+				Some(investigate::Query::File(f)) => {
+					if let Some((target, result)) =
+						self.environment.judge_file(outside, run, &f).await?
+					{
+						observation = Observation {
+							turn,
+							ordinal,
+							operation: "file_read".into(),
+							source_run: Some(run.id),
+							target: Some(target),
+							result,
+						};
+					}
+				}
+				_ => {}
+			}
+			run.context
+				.investigation
+				.as_deref_mut()
+				.unwrap()
+				.observe(observation, active)?;
+			self.environment.store().checkpoint_goal(run, token).await?;
+		}
+		Ok(())
 	}
 
 	async fn judge_model(
@@ -575,8 +857,36 @@ impl Executor<'_> {
 		} else {
 			None
 		};
-		let (request, window) =
-			build_judge_request(goal, transcript, answer, &config, evidence, cache.as_ref())?;
+		let quoted;
+		let transcript = if run.context.investigation.is_some() {
+			quoted = investigate::conversation(transcript);
+			&quoted
+		} else {
+			transcript.as_ref()
+		};
+		let (mut request, mut window) = build_assessment(
+			goal,
+			transcript,
+			answer,
+			&config,
+			evidence,
+			cache.as_ref(),
+			run.context.investigation.is_some(),
+		)?;
+		if let Some(state) = &run.context.investigation {
+			let omitted = investigate::equip(
+				&mut request,
+				state,
+				json!([investigate::source(
+					run,
+					self.environment.has_judgment_runner()
+				)]),
+				config.context_window,
+			)?;
+			if let Some(HistoryWindow::Goal { messages, .. }) = &mut window {
+				*messages = omitted;
+			}
+		}
 		let (judgment, cost_nanocredits) = self
 			.infer_auxiliary(
 				outside,
@@ -591,11 +901,17 @@ impl Executor<'_> {
 					purpose: Purpose::GoalJudge,
 					harness_contract: agent.harness_contract,
 					prompt_cache: agent.prompt_cache,
-					retry_key: format!(
-						"{}:{}",
-						pending.key.canonical_digest(),
-						pending.attempt_index
-					),
+					retry_key: match run.context.investigation.as_ref() {
+						Some(s) => format!(
+							"judgment:{}:turn:{}:parse:{}",
+							s.id, s.turn, pending.attempt_index
+						),
+						None => format!(
+							"{}:{}",
+							pending.key.canonical_digest(),
+							pending.attempt_index
+						),
+					},
 					judgment: Some(pending),
 				},
 				|text| Judgment::parse(text).ok(),
@@ -727,13 +1043,7 @@ pub(super) fn judge_request(
 		.map(|(request, _)| request)
 }
 
-/// The judge's request. A long Run's transcript may not fit the judge model's window, so the
-/// oldest history messages are left out first, then the Run-stable attachments; the judge
-/// receives as many recent turns as fit, sees the answer, and is told how many
-/// messages were left out. Captured command output is shortened if it still
-/// prevents the request from fitting, while retaining the command and exit code.
-///
-/// Candidate windows borrow the transcript. Only the selected window needs a clone (ADR 0246).
+#[cfg(test)]
 pub(super) fn build_judge_request(
 	goal: &str,
 	transcript: &ModelContext,
@@ -741,6 +1051,25 @@ pub(super) fn build_judge_request(
 	config: &ModelConfig,
 	evidence: &Evidence,
 	cache: Option<&JudgeCache>,
+) -> Result<(ModelRequest, Option<HistoryWindow>)> {
+	build_assessment(goal, transcript, answer, config, evidence, cache, false)
+}
+
+/// The judge's request. A long Run's transcript may not fit the judge model's window, so the
+/// oldest history messages are left out first, then the Run-stable attachments; the judge
+/// receives as many recent turns as fit, sees the answer, and is told how many
+/// messages were left out. Captured command output is shortened if it still
+/// prevents the request from fitting, while retaining the command and exit code.
+///
+/// Candidate windows borrow the transcript. Only the selected window needs a clone (ADR 0246).
+fn build_assessment(
+	goal: &str,
+	transcript: &ModelContext,
+	answer: &str,
+	config: &ModelConfig,
+	evidence: &Evidence,
+	cache: Option<&JudgeCache>,
+	investigating: bool,
 ) -> Result<(ModelRequest, Option<HistoryWindow>)> {
 	let deliverable = evidence.deliverable_block()?;
 	let commands = evidence.command_block();
@@ -907,6 +1236,12 @@ pub(super) fn build_judge_request(
 		}
 	};
 
+	// Let the investigation fit its entire copy together with the tools and
+	// receipts. The legacy cutoff could drop a human instruction or a summary
+	// before the judge got a chance to offload recoverable results.
+	if investigating {
+		return Ok(build_owned(0, true, &judge_commands(&commands, usize::MAX)));
+	}
 	let full_commands = judge_commands(&commands, usize::MAX);
 	let longest_output = commands
 		.iter()

@@ -399,6 +399,9 @@ pub enum Change {
 	},
 	/// One eligible item, replayed against the queue at this position (ADR 0215).
 	ItemDispatched {
+		/// Missing on historic events. Replaying a dispatch must preserve its policy.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		investigate: bool,
 		queue: String,
 		item: String,
 		task: Uuid,
@@ -1054,6 +1057,8 @@ pub struct ItemExecutionProgress {
 	#[serde(default)]
 	pub output_sources: BTreeMap<String, execution::ItemSource>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub final_submissions: BTreeMap<String, execution::ItemSource>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub routed_replies: BTreeMap<String, execution::RoutedReply>,
 	#[serde(default)]
 	pub participant_start: BTreeMap<String, u64>,
@@ -1084,6 +1089,13 @@ pub struct ItemExecutionProgress {
 }
 
 impl ItemExecutionProgress {
+	pub fn record_submission(&mut self, name: &str) {
+		if let Some(source) = self.output_sources.get(name) {
+			self.final_submissions
+				.insert(name.to_owned(), source.clone());
+		}
+	}
+
 	pub fn from_execution(exec: &execution::ItemExecution) -> Self {
 		Self {
 			deliveries: exec.deliveries.clone(),
@@ -1100,6 +1112,7 @@ impl ItemExecutionProgress {
 			initial_work: exec.initial_work.clone(),
 			participant_outputs: exec.participant_outputs.clone(),
 			output_sources: exec.output_sources.clone(),
+			final_submissions: exec.final_submissions.clone(),
 			routed_replies: exec.routed_replies.clone(),
 			participant_start: exec.participant_start.clone(),
 			correction_links: exec.correction_links.clone(),
@@ -1132,6 +1145,7 @@ impl ItemExecutionProgress {
 		exec.participant_outputs
 			.clone_from(&self.participant_outputs);
 		exec.output_sources.clone_from(&self.output_sources);
+		exec.final_submissions.clone_from(&self.final_submissions);
 		exec.routed_replies.clone_from(&self.routed_replies);
 		exec.participant_start.clone_from(&self.participant_start);
 		exec.correction_links.clone_from(&self.correction_links);

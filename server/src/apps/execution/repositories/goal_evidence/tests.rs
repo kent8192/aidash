@@ -1143,3 +1143,84 @@ async fn item_record_leaves_out_only_what_its_reader_may_not_see(
 		assert_eq!(without_commands.omitted, 1);
 	}
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn judge_input_pin_is_specific_to_the_reading_run_version_and_digest(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let env = TestEnv::new(&db).await;
+	let thread = env
+		.store
+		.create_thread(&env.scope, "alice", "Input pins")
+		.await
+		.unwrap();
+	let publisher = env.create_run(thread.id, "Publisher", "author").await;
+	let reader = env.create_run(thread.id, "Reader", "reader").await;
+	let replacement = env.create_run(thread.id, "Replacement", "reader").await;
+	env.create_area(&publisher, "alice").await;
+	env.create_area(&reader, "alice").await;
+	env.bind_run(&replacement, "alice").await;
+	let path = "input.txt";
+	let text = "界合成".as_bytes();
+	let id = env
+		.insert_drive_file(&publisher, "alice", 1, path, text)
+		.await;
+	// The same entry is also visible at v2. Only v1 is in the Run's Read set.
+	env.insert_drive_file(&publisher, "alice", 2, "other.txt", b"other")
+		.await;
+	let node = env.node.as_str();
+	let access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let drives::tools::Step::Ready(metadata) = drives::tools::step(
+		&env.store,
+		access,
+		&reader,
+		"file_read",
+		json!({"drive":{"node":node,"path":path,"version":1},"representation":"metadata"}),
+		None,
+	)
+	.await
+	.unwrap() else {
+		panic!("metadata requires no external fetch")
+	};
+	let digest = metadata["digest"].as_str().unwrap();
+	let mut file = JudgeFile {
+		run: reader.id,
+		node: Some(node.into()),
+		version: 1,
+		expected_digest: Some(digest.into()),
+		path: path.into(),
+		offset: 0,
+		max_bytes: 256,
+	};
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	assert_eq!(
+		input_target(&mut access, &env.store, &reader, &file, node, digest)
+			.await
+			.unwrap(),
+		Some((id, digest.into(), text.len() as u64))
+	);
+	assert!(
+		input_target(&mut access, &env.store, &reader, &file, node, "different")
+			.await
+			.unwrap()
+			.is_none()
+	);
+	file.version = 2;
+	assert!(
+		input_target(&mut access, &env.store, &reader, &file, node, digest)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	file.version = 1;
+	file.run = replacement.id;
+	assert!(
+		input_target(&mut access, &env.store, &replacement, &file, node, digest)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	access.finish(Ok(())).await.unwrap();
+}

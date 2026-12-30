@@ -40,6 +40,9 @@ pub enum HoldCause {
 	},
 	JudgeFailureLimitReached,
 	NoDistinctJudgeFamily,
+	/// Investigation dispatch or active-time allowance exhausted while awaiting
+	/// explicit human extension approval or ending verification incomplete (ADR 0273).
+	InvestigationAllowanceExhausted,
 }
 
 /// Aggregate that owns recovery for a Judgment Hold (no bare string resolvers).

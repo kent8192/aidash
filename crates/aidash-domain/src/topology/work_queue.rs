@@ -799,6 +799,8 @@ pub struct QueueParticipant {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueueEvent {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judgment_run: Option<crate::goal::investigation::JudgmentActivity>,
 	pub seq: u64,
 	pub operation: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

@@ -279,7 +279,7 @@ pub(crate) fn recheck_run_tool<'a>(
 /// `operation`. A Run is offered its pinned Bindings and the coordination tools
 /// built into a Subnode. The latter have no Registry entry to ask. A saved Agent
 /// may pin a tool under its former name.
-async fn invoke_run_tool(reader: &mut Access, run: &Run, operation: &str) -> Result<()> {
+pub(crate) async fn invoke_run_tool(reader: &mut Access, run: &Run, operation: &str) -> Result<()> {
 	let Some(snapshot) = &run.context.binding_snapshot else {
 		return Ok(());
 	};

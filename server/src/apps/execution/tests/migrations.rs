@@ -128,6 +128,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0204_relay_runs"),
 	("identity", "0205_declared_model_state"),
 	("identity", "0206_node_name_row_lock"),
+	("identity", "0207_read_recheck_indexes"),
+	("identity", "0208_judgment_settings"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -391,6 +393,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0345_declared_model_state"),
 	("execution", "0346_card_effects_card_relation"),
 	("execution", "0347_runner_journal_schema"),
+	("execution", "0348_drive_reads_by_run"),
+	("execution", "0349_first_pod_refusals"),
+	("execution", "0350_judgment_layers"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each

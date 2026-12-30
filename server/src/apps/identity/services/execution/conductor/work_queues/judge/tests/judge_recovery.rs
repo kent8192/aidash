@@ -502,11 +502,14 @@ async fn lost_outcome_notices(
 		.count()
 }
 
+#[derive(Debug)]
 struct RequestRow {
 	is_paid: bool,
 	applied: bool,
 	failed: bool,
 	routed: bool,
+	#[allow(dead_code)]
+	last_error: Option<String>,
 	attempts: i32,
 }
 
@@ -516,7 +519,7 @@ async fn only_request(
 	item_task: Uuid,
 ) -> Option<RequestRow> {
 	let mut tx = store.pool.begin(scope).await.unwrap();
-	let rows: Vec<(bool, bool, bool, bool, i32)> = native::query_as(
+	let rows: Vec<(bool, bool, bool, bool, Option<String>, i32)> = native::query_as(
 		&Query::select()
 			.column(Alias::new("is_paid"))
 			.expr_as(Expr::col("applied_at").is_not_null(), Alias::new("applied"))
@@ -525,12 +528,20 @@ async fn only_request(
 				Expr::col("intervention_routed_at").is_not_null(),
 				Alias::new("routed"),
 			)
+			.column(Alias::new("last_error"))
 			.column(Alias::new("attempts"))
 			.from(Alias::new("card_judge_requests"))
 			.and_where(Expr::col("item_task_id").eq(Expr::value(item_task)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.columns(&["is_paid", "applied", "failed", "routed", "attempts"])
+	.columns(&[
+		"is_paid",
+		"applied",
+		"failed",
+		"routed",
+		"last_error",
+		"attempts",
+	])
 	.fetch_all(&mut *tx)
 	.await
 	.unwrap();
@@ -538,13 +549,16 @@ async fn only_request(
 	assert!(rows.len() <= 1);
 	rows.into_iter()
 		.next()
-		.map(|(is_paid, applied, failed, routed, attempts)| RequestRow {
-			is_paid,
-			applied,
-			failed,
-			routed,
-			attempts,
-		})
+		.map(
+			|(is_paid, applied, failed, routed, last_error, attempts)| RequestRow {
+				is_paid,
+				applied,
+				failed,
+				routed,
+				last_error,
+				attempts,
+			},
+		)
 }
 
 async fn first_execution(
@@ -694,7 +708,7 @@ async fn a_stale_paid_judgment_frees_its_item_for_a_new_generation(
 	let used = only_request(&fed.store, &scope, candidate.item_task_id)
 		.await
 		.unwrap();
-	assert!(used.is_paid && used.applied && !used.failed);
+	assert!(used.is_paid && used.applied && !used.failed, "{used:?}");
 
 	// The spent generation refuses a different judgment instead of losing it,
 	// and the item's next local judgment does not collide with it.
@@ -3141,6 +3155,7 @@ async fn seed_sibling_card_ready_for_judgment(
 				queue: "pages".into(),
 				item: "p1".into(),
 				task: t1.id,
+				investigate: false,
 				budget_refused: false,
 				thread: None,
 			},
@@ -4606,7 +4621,7 @@ async fn a_paid_verdict_waits_for_the_files_it_rests_on(#[future] database: Data
 	let used = only_request(&fed.store, &scope, candidate.item_task_id)
 		.await
 		.unwrap();
-	assert!(used.is_paid && used.applied && !used.failed);
+	assert!(used.is_paid && used.applied && !used.failed, "{used:?}");
 	let exec = first_execution(&fed.store, &scope, card).await;
 	assert!(exec.judge_until.is_none());
 	assert_ne!(
@@ -4690,9 +4705,357 @@ async fn an_item_is_judged_once_its_files_are_saved(#[future] database: Database
 	evaluate().await;
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
 	let used = only_request(&fed.store, &scope, first).await.unwrap();
-	assert!(used.is_paid && used.applied && !used.failed);
+	assert!(used.is_paid && used.applied && !used.failed, "{used:?}");
 	evaluate().await;
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1, "judged once");
+}
+
+struct InvestigatingJudge(AtomicUsize, bool, bool);
+
+#[async_trait::async_trait]
+impl aidash_application::ports::ModelProvider for InvestigatingJudge {
+	async fn infer(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		request: ModelRequest,
+		_: &dyn aidash_application::ports::InferenceProgressSink,
+	) -> aidash_application::Result<aidash_domain::provider::ModelResponse> {
+		let n = self.0.fetch_add(1, Ordering::SeqCst);
+		assert!(request.tools.iter().any(|t| t.name == "journal_read"));
+		assert!(!request.tools.iter().any(|t| t.name == "file_write"));
+		let ModelContext::Native(context) = request.context else {
+			panic!("expected quoted native context")
+		};
+		let packet: Value = serde_json::from_str(&context.volatile).unwrap();
+		let progress = &packet["investigation"];
+		assert_eq!(
+			progress["remaining_dispatches"],
+			if self.2 {
+				2 - n
+			} else if self.1 {
+				1
+			} else {
+				40 - n
+			}
+		);
+		let mut reply = model_text_response(r#"{"verdict":"met","reason":"criteria_satisfied"}"#);
+		if n == 0 {
+			assert_eq!(progress["sources"][0]["participant"], "reader");
+			assert!(
+				!context.volatile.contains("synthetic reader observation"),
+				"intermediate readers do not supply initial context"
+			);
+			reply.tool_calls.push(aidash_domain::provider::ToolCall {
+				id: "inspect".into(),
+				name: "journal_read".into(),
+				arguments: json!({"run":progress["sources"][0]["run"],
+                    "from":progress["sources"][0]["journal_head"],
+                    "through":progress["sources"][0]["journal_head"]}),
+			});
+			if self.2 {
+				let mut next = reply.tool_calls[0].clone();
+				reply.tool_calls[0].arguments["run"] = json!(Uuid::nil());
+				next.id = "remaining".into();
+				reply.tool_calls.push(next);
+			}
+		} else {
+			assert_eq!(n, 1);
+			assert_eq!(progress["turn"], 1);
+			let lookup = &progress["observations"][usize::from(self.2)];
+			assert_eq!(lookup["operation"], "journal_read");
+			assert_eq!(
+				lookup["result"]["entries"][0]["data"]["claim"],
+				"synthetic reader observation"
+			);
+			assert!(!context.volatile.contains("synthetic private reasoning"));
+		}
+		reply.reported.cost = Some(aidash_domain::provider::usage::ProviderCost {
+			nanocredits: 17,
+			upstream_nanocredits: None,
+		});
+		Ok(reply)
+	}
+}
+
+#[rstest::rstest]
+#[case::within_allowance(None, false)]
+#[case::human_approves(Some(true), false)]
+#[case::human_refuses(Some(false), false)]
+#[case::half_done_approved(Some(true), true)]
+#[case::half_done_refused(Some(false), true)]
+#[tokio::test]
+async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
+	#[future] database: DatabaseFixture,
+	#[case] approval: Option<bool>,
+	#[case] timed: bool,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		second_task,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair_with_policy(&database, Some("Verify the synthetic result."), true).await;
+	let person = access.identity.clone();
+	if approval.is_some() {
+		let mut settings = aidash_domain::goal::investigation::Settings::default();
+		settings.defaults.dispatches = if timed { 2 } else { 1 };
+		settings.ceilings.dispatches = 2;
+		if timed {
+			settings.defaults.active_seconds = 10;
+			settings.ceilings.active_seconds = 20;
+		}
+		goal_judge::set_settings(&mut **access.tx, "acme", &settings)
+			.await
+			.unwrap();
+	}
+	insert_conductor_stint(access.tx.native_mut(), creator).await;
+	access.finish(Ok(())).await.unwrap();
+	let candidate =
+		bind_live_reader_participant(&fed, &scope, card, creator, first, &mut saved).await;
+	assert!(candidate.exec.investigate);
+	let source = candidate.exec.participants["reader"].source().unwrap();
+	let mut reader = test_root(async |outside| fed.store.run(outside, &scope, source.run).await)
+		.await
+		.unwrap();
+
+	reader
+		.context
+		.push(aidash_domain::context::ContextEvent::Assistant {
+			epoch: 1,
+			text: "synthetic reader observation".into(),
+			calls: vec![],
+			reasoning: Some(aidash_domain::provider::reasoning::Reasoning::ChatDetails {
+				details: vec![json!({"text":"synthetic private reasoning"})],
+			}),
+			provider_activity: vec![],
+		});
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(reader.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("context"), json!(reader.context))
+				.and_where(Expr::col("id").eq(Expr::value(reader.id)));
+		},
+	)
+	.await
+	.unwrap();
+	crate::apps::execution::repositories::context_journal::append(
+		&mut tx,
+		reader.id,
+		&reader.context,
+		false,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	cancel_task_for_test(&fed.store, &scope, second_task).await;
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
+	let stub = Arc::new(InvestigatingJudge(
+		AtomicUsize::new(0),
+		approval.is_some(),
+		timed,
+	));
+	rooted(async |outside| {
+		let snapshot = evidence::collect(outside, &fed, &scope, &candidate, false).await?;
+		let initial = investigation::resume(outside, &fed, &scope, &candidate, &snapshot)
+			.await?
+			.unwrap();
+		let step = judge_step(
+			outside,
+			&fed,
+			&scope,
+			&candidate,
+			&snapshot,
+			false,
+			&|_| Ok(stub.clone()),
+			0,
+			Some(initial),
+		)
+		.await?;
+		assert!(step.is_none());
+		if timed {
+			// Simulate a worker loss immediately after the first tool consumed the last millisecond.
+			fed.store
+				.control_pool
+				.atomic_with(outside, &scope, async |tx| {
+					let prior = candidate.checkpoint(tx).await?.unwrap();
+					let mut half = prior.clone();
+					let mut first =
+						aidash_application::ports::execution::investigation::refused(0, 0);
+					first.result["refused"] = json!("checkpointed once");
+					let remaining = half.state.remaining().1;
+					half.state.observe(first, remaining)?;
+					candidate.write_checkpoint(tx, Some(&prior), &half).await
+				})
+				.await?;
+		}
+		let saved = investigation::resume(outside, &fed, &scope, &candidate, &snapshot).await?;
+		assert_eq!(saved.is_none(), approval.is_some());
+		Ok::<_, Error>(())
+	})
+	.await
+	.unwrap();
+	assert!(only_request(&fed.store, &scope, first).await.is_none());
+	let restarted = Federation::fixture(fed.store.clone());
+	let read_checkpoint = async || {
+		let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+		let saved = candidate.checkpoint(&mut *tx).await.unwrap().unwrap();
+		tx.rollback().await.unwrap();
+		saved.state
+	};
+	let before = read_checkpoint().await;
+	assert_eq!(
+		before.observations.len(),
+		usize::from(approval.is_none() || timed)
+	);
+	assert_eq!(before.turn, u32::from(approval.is_none()));
+	assert_eq!(before.spent, 1);
+	let evaluate = async || {
+		rooted(async |outside| {
+			drive_settlement_with_provider(outside, &restarted, &scope, card, false, None, &|_| {
+				Ok(stub.clone())
+			})
+			.await
+		})
+		.await
+		.unwrap();
+	};
+	if let Some(approved) = approval {
+		let exec = first_execution(&fed.store, &scope, card).await;
+		assert_eq!(exec.phase, ItemPhase::JudgmentHold);
+		assert_eq!(
+			exec.judgment_hold_cause,
+			Some(HoldCause::InvestigationAllowanceExhausted)
+		);
+		let id = before.pending.as_ref().unwrap().request;
+		let auth = crate::authorization::Authorization {
+			pool: fed.store.pool.clone(),
+		};
+		let node = crate::tenant_roots::default_node(&fed.store, "acme").await;
+		let agent = aidash_domain::qualified_agent(&node, "worker", "1.0.0");
+		let token = test_root(async |outside| {
+			auth.issue_credential(outside, "acme", &agent, 3600, "deployment_administrator")
+				.await
+		})
+		.await
+		.unwrap()
+		.token;
+		let crate::authorization::identity::Actor::Subject(machine) =
+			test_root(async |outside| auth.authenticate(outside, &token).await)
+				.await
+				.unwrap()
+		else {
+			panic!("expected agent credential")
+		};
+		let invalid = rooted(async |outside| {
+			crate::authorization::interaction::answer(
+				outside,
+				&restarted,
+				&machine,
+				id,
+				json!({"approved":true}),
+			)
+			.await
+		})
+		.await;
+		assert!(matches!(
+			invalid,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed
+			))
+		));
+		evaluate().await;
+		assert_eq!(stub.0.load(Ordering::SeqCst), 1, "waiting for a person");
+		assert_eq!(before, read_checkpoint().await);
+		let answer = rooted(async |outside| {
+			crate::authorization::interaction::answer(
+				outside,
+				&restarted,
+				&person,
+				id,
+				json!({"approved": approved}),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(answer.answered_by.as_deref(), Some("alice"));
+		assert!(answer.prompt.contains(if timed {
+			"1 of 2 dispatches and 10000 of 10000"
+		} else {
+			"1 of 1 dispatches"
+		}));
+		evaluate().await;
+		let after = read_checkpoint().await;
+		assert_eq!(after.id, before.id);
+		assert!(after.answered.contains(&id));
+		assert!(after.pending.is_none());
+		assert!(after.observations.starts_with(&before.observations));
+		if !approved {
+			evaluate().await;
+			assert_eq!(read_checkpoint().await.observations, before.observations);
+			assert!(after.incomplete);
+			assert_eq!(after.spent, 1);
+			assert_eq!(stub.0.load(Ordering::SeqCst), 1);
+			assert!(only_request(&fed.store, &scope, first).await.is_none());
+			return;
+		}
+		assert_eq!(after.allowance.dispatches, 2);
+	}
+	for _ in 0..2 {
+		evaluate().await;
+	}
+	assert_eq!(stub.0.load(Ordering::SeqCst), 2);
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	let attempts = durable_judge_attempts(&mut *tx, &candidate, creator)
+		.await
+		.unwrap();
+	assert_eq!(attempts.len(), 2);
+	assert_ne!(attempts[0].attempt_id, attempts[1].attempt_id);
+	let saved = candidate.checkpoint(&mut *tx).await.unwrap().unwrap();
+	assert_eq!(saved.state.activity().costs, vec![Some(17), Some(17)]);
+	assert_eq!(saved.state.observations.len(), 1 + usize::from(timed));
+	assert_eq!(saved.state.turn, 1);
+	let observed = saved.state.observations.last().unwrap();
+	assert_eq!(observed.source_run, Some(reader.id));
+	assert_eq!(observed.operation, "journal_read");
+	assert!(
+		!json!(saved.state.activity())
+			.to_string()
+			.contains("synthetic reader observation")
+	);
+	assert!(
+		!saved
+			.state
+			.report()
+			.to_string()
+			.contains("synthetic reader observation")
+	);
+	assert!(saved.state.calls.is_empty());
+	if timed {
+		assert_eq!(
+			saved.state.observations[0].result["refused"],
+			"checkpointed once"
+		);
+		assert_eq!(saved.state.observations[1].ordinal, 1);
+	}
+	tx.rollback().await.unwrap();
+	let request = only_request(&fed.store, &scope, first).await.unwrap();
+	assert!(request.is_paid && request.applied && !request.failed);
 }
 
 /// The Message of a Participant reaches its item alone, so the creator's Run

@@ -278,6 +278,10 @@ struct State {
 	explicit_cache_model_id: Option<&'static str>,
 	plan_connection: bool,
 	goal_replies: Mutex<VecDeque<String>>,
+	judgment_limits: aidash_domain::goal::investigation::Settings,
+	judge_reads: Mutex<Vec<Uuid>>,
+	judge_checks: Mutex<Vec<Uuid>>,
+	deny_judge_read: AtomicBool,
 	/// How the next Goal judge requests fail after they were sent.
 	goal_failures: Mutex<VecDeque<Error>>,
 	edits_during_judgment: Mutex<Vec<String>>,
@@ -2271,6 +2275,70 @@ impl ExecutionEnvironment for Backend {
 		self.0.provider_configs.lock().unwrap().push(model);
 		Ok(Arc::new(self.clone()))
 	}
+	fn has_judgment_runner(&self) -> bool {
+		true
+	}
+	async fn judgment_settings(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<aidash_domain::goal::investigation::Settings> {
+		Ok(self.0.judgment_limits.clone())
+	}
+	async fn judge_journal(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		query: &aidash_application::ports::execution::investigation::Journal,
+		model: &EntityRef,
+	) -> Result<Option<Vec<aidash_domain::context::HistoryEntry>>> {
+		self.recheck_judgment(outside, run, model).await?;
+		self.store()
+			.context_journal(outside, run.id, query.from, query.through)
+			.await
+			.map(Some)
+	}
+	async fn judge_check(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: aidash_application::ports::execution::investigation::Suite,
+		operation: Uuid,
+		remaining: u64,
+	) -> Result<Option<(Value, u64)>> {
+		self.0.judge_checks.lock().unwrap().push(operation);
+		Ok(Some((json!({"exit_code":1}), remaining)))
+	}
+	async fn judge_file(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		run: &Run,
+		file: &aidash_application::ports::execution::investigation::File,
+	) -> Result<Option<(Uuid, Value)>> {
+		if file.run != run.id || file.version != 2 || file.path != "result.json" {
+			return Ok(None);
+		}
+		self.0.judge_reads.lock().unwrap().push(run.id);
+		Ok(Some((
+			Uuid::from_u128(22),
+			json!({"version":2,"content":{"nested":{"value":"synthetic-source"}}}),
+		)))
+	}
+	async fn recheck_judgment(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		run: &Run,
+		_: &aidash_domain::registry::EntityRef,
+	) -> Result<()> {
+		if self.0.deny_judge_read.load(Ordering::SeqCst)
+			|| run.context.revoked_summary_dependencies.is_some()
+		{
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
+		}
+		Ok(())
+	}
 	async fn goal_evidence(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
@@ -2438,7 +2506,10 @@ impl ModelProvider for Backend {
 		}
 		if request.instructions
 			== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
-		{
+			|| request.instructions
+				== aidash_application::ports::execution::investigation::guide(
+					aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT,
+				) {
 			self.apply_goal_edits(&self.0.edits_during_judgment);
 			if let Some(failure) = self.0.goal_failures.lock().unwrap().pop_front() {
 				self.0.requests.lock().unwrap().push(request);
@@ -2452,7 +2523,9 @@ impl ModelProvider for Backend {
 				.pop_front()
 				.expect("Goal judge reply");
 			self.0.requests.lock().unwrap().push(request);
+			let tool_calls = serde_json::from_str::<Vec<ToolCall>>(&text).unwrap_or_default();
 			return Ok(ModelResponse {
+				tool_calls,
 				text,
 				usage_complete: true,
 				reported: ReportedUsage {
@@ -2818,6 +2891,10 @@ fn fixture() -> Fixture {
 		explicit_cache_model_id: None,
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
+		judgment_limits: Default::default(),
+		judge_reads: Default::default(),
+		judge_checks: Default::default(),
+		deny_judge_read: Default::default(),
 		goal_failures: Mutex::new(VecDeque::new()),
 		edits_during_judgment: Mutex::new(Vec::new()),
 		edits_after_record: Mutex::new(Vec::new()),
@@ -13026,7 +13103,9 @@ async fn standalone_goal_judge_and_compaction_summary_always_use_5m_ttl(mut cano
 	assert_eq!(requests.len(), 1);
 	assert_eq!(
 		requests[0].instructions,
-		aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
+		aidash_application::ports::execution::investigation::guide(
+			aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
+		)
 	);
 	assert!(requests[0].cache_breakpoints);
 	assert_eq!(requests[0].cache_ttl, Some(ResolvedCacheTtl::FiveMinutes));

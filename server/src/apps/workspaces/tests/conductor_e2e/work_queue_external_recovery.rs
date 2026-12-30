@@ -78,9 +78,12 @@ fn summary_reply(body: &Value) -> Option<Value> {
 		// then withholds task tools until it has a cumulative summary. These
 		// fixtures only deliver team results on that path.
 		// A Goal judge sees prior catch-up instructions in the transcript,
-		// but its own request has no tools and must return a verdict.
+		// but its own request is a separate assessment.
 		let tools = tool_names(body);
-		if tools.is_empty() || tools.iter().any(|name| name == "goal_propose") {
+		if goal_judge_request(body)
+			|| tools.is_empty()
+			|| tools.iter().any(|name| name == "goal_propose")
+		{
 			return None;
 		}
 		return user_text_leaves(body)
@@ -521,7 +524,7 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
 
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
+		if goal_judge_request(body) {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*st.item_judge_calls.entry(item_id).or_default() += 1;
 			}
@@ -1059,7 +1062,7 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
 
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
+		if goal_judge_request(body) {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*st.item_judge_calls.entry(item_id).or_default() += 1;
 			}
@@ -1425,7 +1428,7 @@ fn install_outside_expert(
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
 
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
+		if goal_judge_request(body) {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*st.item_judge_calls.entry(item_id).or_default() += 1;
 			}

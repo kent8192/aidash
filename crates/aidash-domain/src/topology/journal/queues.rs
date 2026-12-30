@@ -428,6 +428,7 @@ impl State {
 				}
 			}
 			ItemDispatched {
+				investigate,
 				item,
 				task,
 				budget_refused,
@@ -492,7 +493,16 @@ impl State {
 					exec.judge_until = None;
 					exec.last_error = None;
 				}
+				// Adoption is per item. A new Item Task for an already started
+				// item can change its source Runs but cannot upgrade its policy.
+				let first_dispatch = !q.attempts.contains_key(item);
 				start_attempt(q, item, pin, self.evidence_cutover.is_some());
+				if first_dispatch {
+					q.executions
+						.get_mut(item)
+						.ok_or(Refusal::UnknownItem)?
+						.investigate = *investigate;
+				}
 				q.last_evaluated_at.get_or_insert(now);
 			}
 			Readmitted {

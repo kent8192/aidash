@@ -407,10 +407,10 @@ impl Bound {
 			operation_id: operation.to_string(),
 			scratch_space_id: self.space.clone(),
 			run_id: run.run_id.to_string(),
-			code: format!(
+			code: aidash_runner_protocol::CommandCode::Script(format!(
 				"exec python3 -I -B {LAUNCHER} {folder} {} file",
 				payload.digest
-			),
+			)),
 			expected_session_id: None,
 			duty_thread_id: None,
 			cwd: None,

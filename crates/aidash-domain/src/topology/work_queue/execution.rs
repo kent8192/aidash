@@ -334,6 +334,8 @@ impl PreservedOrigins {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub investigate: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub evidence_gates_retired: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub predecessor: Option<String>,
@@ -393,6 +395,9 @@ pub struct ItemExecution {
 	pub participant_outputs: BTreeMap<String, String>,
 	#[serde(default)]
 	pub output_sources: BTreeMap<String, ItemSource>,
+	/// Only a forward exit submission shares the submitter's conversation.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub final_submissions: BTreeMap<String, ItemSource>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub routed_replies: BTreeMap<String, RoutedReply>,
 	#[serde(default)]
@@ -619,6 +624,7 @@ impl ItemExecution {
 
 	pub fn new(item_id: impl Into<String>, entries: BTreeSet<String>) -> Self {
 		Self {
+			investigate: false,
 			evidence_gates_retired: false,
 			predecessor: None,
 			acceptance_wait: None,
@@ -641,6 +647,7 @@ impl ItemExecution {
 			participants: BTreeMap::new(),
 			participant_outputs: BTreeMap::new(),
 			output_sources: Default::default(),
+			final_submissions: Default::default(),
 			routed_replies: Default::default(),
 			participant_start: Default::default(),
 			correction_links: Default::default(),
@@ -674,6 +681,7 @@ impl ItemExecution {
 			self.output_sources.insert(name.into(), origin);
 		} else {
 			self.output_sources.remove(name);
+			self.final_submissions.remove(name);
 		}
 		self.participant_outputs.insert(name.into(), text);
 	}
@@ -993,6 +1001,7 @@ impl ItemExecution {
 	pub fn retry(&mut self) {
 		let previous =
 			std::mem::replace(self, Self::new(self.item_id.clone(), self.entries.clone()));
+		self.investigate = previous.investigate;
 		self.judge_not_yet_attempts = previous.judge_not_yet_attempts;
 		self.predecessor = previous.predecessor;
 		self.evidence_gates_retired = previous.evidence_gates_retired;
@@ -1033,6 +1042,7 @@ impl ItemExecution {
 		}
 		self.participant_outputs.remove(name);
 		self.output_sources.remove(name);
+		self.final_submissions.remove(name);
 	}
 
 	pub fn replace_participant(&mut self, name: &str) {
@@ -1060,6 +1070,7 @@ impl ItemExecution {
 			_ => reason,
 		};
 		self.history.push(QueueEvent {
+			judgment_run: None,
 			seq: self.next_seq,
 			operation,
 			from,

@@ -481,7 +481,9 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 		operation_id: "op".into(),
 		scratch_space_id: SPACE.to_string(),
 		run_id: "run-a".into(),
-		code: "sleep 10".into(),
+		code: aidash_application::ports::capabilities::execution_pod::CommandCode::Script(
+			"sleep 10".into(),
+		),
 		expected_session_id: None,
 		duty_thread_id: None,
 		cwd: None,

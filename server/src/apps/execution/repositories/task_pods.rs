@@ -416,6 +416,7 @@ pub(crate) fn wake_checkpoint_work() {
 
 #[derive(Clone, Copy)]
 enum PlacementMode {
+	Investigation { source: judgment::Pin },
 	Maintenance,
 	Tool { capacity: Option<cluster::Reading> },
 }
@@ -513,7 +514,9 @@ async fn allocate(
 		.with_storage(
 			match mode {
 				PlacementMode::Tool { capacity } => capacity.map(|reading| reading.profile),
-				PlacementMode::Maintenance => cluster::profile(store),
+				PlacementMode::Maintenance | PlacementMode::Investigation { .. } => {
+					cluster::profile(store)
+				}
 			},
 			store
 				.in_process
@@ -587,6 +590,13 @@ async fn place_locked(
 		None => None,
 	};
 	if let Some(found) = &rows {
+		let expected = match mode {
+			PlacementMode::Investigation { source } => Some(source.layer),
+			_ => None,
+		};
+		if found.layer.judgment_source != expected {
+			return Err(Error::Conflict("Wrong Task Layer owner".into()));
+		}
 		match LayerState::parse(&found.layer.state) {
 			Some(LayerState::Active | LayerState::Stowed) if !found.layer.task_ended => {}
 			Some(LayerState::Released) | None => {
@@ -688,7 +698,7 @@ async fn place_locked(
 			&& recorded_reservation(p) == Some(settings.task_reservation)
 			&& p.lease_expires_at.is_some_and(|d| d > now)
 	});
-	let pooled = if rows.is_none() {
+	let pooled = if rows.is_none() && !matches!(mode, PlacementMode::Investigation { .. }) {
 		pooled_candidate
 	} else {
 		None
@@ -800,7 +810,11 @@ async fn place_locked(
 				))));
 			};
 			let (space_ancestor, version, inherited, retry_notice) =
-				match fold::child_base(locked, tenant, space, task, version).await? {
+				match if let PlacementMode::Investigation { source } = mode {
+					fold::judgment_base(locked, tenant, space, task, source).await?
+				} else {
+					fold::child_base(locked, tenant, space, task, version).await?
+				} {
 					Ok(base) => base,
 					Err(PlacementWait::Prepare(preparation)) => {
 						return Ok(Err(PlacementWait::Prepare(
@@ -839,6 +853,9 @@ async fn place_locked(
 				size.storage_bytes as i64,
 			);
 			let sizing = sizing.ok_or(Error::Internal("a new Task Layer has no sizing".into()))?;
+			if let PlacementMode::Investigation { source } = mode {
+				l.judgment_source = Some(source.layer);
+			}
 			l.storage_ceiling_bytes = Some(sizing.ceiling as i64);
 			l.history_key = sizing.history_key;
 			if let Some(first) = &first {
@@ -1379,6 +1396,7 @@ pub(crate) mod fold;
 mod heartbeat;
 pub(crate) mod inherit;
 pub(crate) mod inspection;
+pub(crate) mod judgment;
 pub(crate) mod lifecycle;
 mod locks;
 pub(crate) mod materialize;
@@ -1699,6 +1717,7 @@ fn new_layer(
 		.tenant(tenant.to_owned())
 		.scratch_space_id(space)
 		.task_id(task)
+        .judgment_source(None)
 		.task_generation(1)
 		.base_version(version.id)
 		.inherited_version_id(inherited.map(|v| v.id))

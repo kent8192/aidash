@@ -2395,6 +2395,8 @@ fn historical_holds_recheck_the_target_and_retain_the_paid_attempt() {
 	for cause in [
 		HoldCause::ContextOverflow,
 		HoldCause::JudgeFailureLimitReached,
+		HoldCause::NoDistinctJudgeFamily,
+		HoldCause::InvestigationAllowanceExhausted,
 		HoldCause::SettlementAmbiguous { attempt_index: 2 },
 		HoldCause::SettlementAmbiguousRevoked { attempt_index: 2 },
 	] {

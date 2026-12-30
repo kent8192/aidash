@@ -126,6 +126,12 @@ fn message_text_content(content: &Value) -> String {
 		.join("\n")
 }
 
+/// A judge can have investigation tools and can quote other model requests.
+fn goal_judge_request(request: &Value) -> bool {
+	message_text_content(&request["messages"][0]["content"])
+		.contains("You judge whether a task's Goal has been met")
+}
+
 fn collect_string_leaves(value: &Value, out: &mut Vec<String>) {
 	match value {
 		Value::String(s) => {

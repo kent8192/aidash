@@ -1111,3 +1111,425 @@ async fn shell_observation(
 
 #[cfg(test)]
 mod tests;
+
+use aidash_application::ports::execution::investigation::File as JudgeFile;
+
+/// A source lookup must match both an observed input version and a real
+/// Drive entry in this Run's Read set. Neither a guessed digest nor a sibling
+/// Participant's observation authorizes another version.
+async fn input_target(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	file: &JudgeFile,
+	node: &str,
+	digest: &str,
+) -> Result<Option<(Uuid, String, u64)>> {
+	let Ok(node) = store.deployment.parse_tool_node(node) else {
+		return Ok(None);
+	};
+	let (drive, grant) = drives::repository::drive(access, &node, false).await?;
+	let path = file.path.trim_matches('/');
+	if file.version > drive.head || !grant.authority().reads(drive.closed, path) {
+		return Ok(None);
+	}
+	let entry = |column: &str| (Alias::new("drive_entries"), Alias::new(column));
+	let read = |column: &str| (Alias::new("drive_run_reads"), Alias::new(column));
+	let pin = |column: &str| (Alias::new("drive_read_dependencies"), Alias::new(column));
+	let sql = Query::select()
+		.columns([entry("id"), entry("size")])
+		.from("drive_entries")
+		.inner_join(
+			"drive_run_reads",
+			Condition::all()
+				.add(Expr::col(read("entry_id")).equals(entry("id")))
+				.add(Expr::col(read("tenant")).equals(entry("tenant"))),
+		)
+		.inner_join(
+			"drive_read_dependencies",
+			Condition::all()
+				.add(Expr::col(pin("tenant")).equals(entry("tenant")))
+				.add(Expr::col(pin("drive_id")).equals(entry("drive_id")))
+				.add(Expr::col(pin("run_id")).equals(read("run_id")))
+				.add(Expr::col(pin("path")).equals(entry("path"))),
+		)
+		.and_where(Expr::col(entry("tenant")).eq(grant.tenant))
+		.and_where(Expr::col(entry("drive_id")).eq(Expr::value(drive.id)))
+		.and_where(Expr::col(entry("path")).eq(path.to_owned()))
+		.and_where(Expr::col(entry("digest")).eq(digest.to_owned()))
+		.and_where(Expr::col(read("run_id")).eq(Expr::value(run.id)))
+		.and_where(Expr::col(pin("version")).eq(file.version))
+		.and_where(Expr::col(pin("prefix")).eq(false))
+		.and_where(Expr::col(entry("added_in_version")).lte(file.version))
+		.cond_where(
+			Condition::any()
+				.add(Expr::col(entry("removed_in_version")).is_null())
+				.add(Expr::col(entry("removed_in_version")).gt(file.version)),
+		)
+		.limit(2)
+		.to_string(PostgresQueryBuilder);
+	let entries = crate::database::native::query(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let [row] = entries.as_slice() else {
+		return Ok(None);
+	};
+	Ok(Some((
+		row.try_get("id")?,
+		digest.to_owned(),
+		u64::try_from(row.try_get::<i64>("size")?).map_err(|_| Error::ContextOverflow)?,
+	)))
+}
+
+/// Resolve an exact publication under the judge and producing Run separately.
+/// Never invoke the worker tool: it would record a read by the submitter.
+async fn judge_target(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	file: &JudgeFile,
+) -> Result<Option<(Uuid, String, u64)>> {
+	if run.id != file.run
+		|| !run.is_local(store.deployment.as_str())
+		|| !access.run_visible(run.metadata()).await?
+	{
+		return Ok(None);
+	}
+	let Some(snapshot) = run.context.binding_snapshot.as_deref() else {
+		return Ok(None);
+	};
+	if !snapshot
+		.bindings
+		.iter()
+		.any(aidash_application::ports::execution::investigation::is_drive_reader)
+	{
+		return Ok(None);
+	}
+	crate::authorization::execution::invoke_run_tool(access, run, "file_read").await?;
+	crate::authorization::execution::recheck_run_tool(access, store, run, "file_read").await?;
+	if let (Some(node), Some(digest)) = (&file.node, &file.expected_digest) {
+		let target = input_target(access, store, run, file, node, digest).await?;
+		if let Some((entry, _, _)) = &target {
+			verify_judge_target(access, store, run, *entry).await?;
+		}
+		return Ok(target);
+	}
+	let entries = Alias::new("drive_entries");
+	let versions = Alias::new("drive_versions");
+	let sql = Query::select()
+		.columns(["id", "digest", "size"].map(|n| (entries.clone(), Alias::new(n))))
+		.from(entries.clone())
+		.inner_join(
+			versions.clone(),
+			Condition::all()
+				.add(
+					Expr::col((entries.clone(), Alias::new("tenant")))
+						.equals((versions.clone(), Alias::new("tenant"))),
+				)
+				.add(
+					Expr::col((entries.clone(), Alias::new("drive_id")))
+						.equals((versions.clone(), Alias::new("drive_id"))),
+				)
+				.add(
+					Expr::col((entries.clone(), Alias::new("added_in_version")))
+						.equals((versions.clone(), Alias::new("version"))),
+				),
+		)
+		.and_where(
+			Expr::col((entries.clone(), Alias::new("tenant"))).eq(access.identity.tenant.clone()),
+		)
+		.and_where(
+			Expr::col((entries.clone(), Alias::new("path")))
+				.eq(file.path.trim_matches('/').to_owned()),
+		)
+		.and_where(Expr::col((versions.clone(), Alias::new("version"))).eq(file.version))
+		.and_where(
+			Expr::col((versions.clone(), Alias::new("task_id"))).eq(Expr::value(run.task_id)),
+		)
+		.and_where(Expr::col((versions, Alias::new("run_id"))).eq(Expr::value(run.id)))
+		.limit(2)
+		.to_string(PostgresQueryBuilder);
+	let rows = crate::database::native::query(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let [row] = rows.as_slice() else {
+		return Ok(None);
+	};
+	let id = row.try_get("id")?;
+	verify_judge_target(access, store, run, id).await?;
+	Ok(Some((
+		id,
+		row.try_get("digest")?,
+		u64::try_from(row.try_get::<i64>("size")?).map_err(|_| Error::ContextOverflow)?,
+	)))
+}
+
+/// A summary may cover messages that are no longer present in native history.
+/// Revalidate the accumulated dependencies as well as the transitive Run reads.
+pub(crate) async fn recheck_conversation(access: &mut Access, run: &Run) -> Result<()> {
+	let current = access.recheck_run_reads(run.id).await?;
+	let mut messages = BTreeSet::new();
+	for context in [&current.context, &run.context] {
+		if context.revoked_summary_dependencies.is_some() {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
+		}
+		if let Some(summary) = &context.execution_summary {
+			messages.extend(summary.dependencies.message_ids.iter().copied());
+		}
+		messages.extend(context.message_inference_coverage.keys().copied());
+	}
+	if !messages.is_empty()
+		&& (!run.is_local(&access.node_id)
+			|| !aidash_application::authorization::records::messages_readable(
+				&mut crate::bootstrap::run_visibility_scope(access),
+				run.thread_id,
+				messages,
+			)
+			.await?)
+	{
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		));
+	}
+	Ok(())
+}
+
+async fn recheck_judgment_under_access(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	model: &aidash_domain::registry::EntityRef,
+) -> Result<()> {
+	recheck_conversation(access, run).await?;
+	crate::authorization::catalog::entry(access, model, "model.infer").await?;
+	if let Some(state) = run.context.investigation.as_ref() {
+		for o in &state.observations {
+			if o.source_run.is_some_and(|id| id != run.id) {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
+			}
+			recheck_observation(access, store, run, o).await?;
+		}
+	}
+	Ok(())
+}
+
+pub(crate) async fn recheck_judgment(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &Run,
+	remote: Option<&WorkerAuthority>,
+	model: &aidash_domain::registry::EntityRef,
+) -> Result<()> {
+	if let Some(remote) = remote {
+		let mut call = remote.call(outside).await?;
+		let checked = match call.access_mut() {
+			Ok(access) => recheck_judgment_under_access(access, store, run, model).await,
+			Err(error) => Err(error),
+		};
+		return call.end(checked).await;
+	}
+	let mut access = required_access_for_run(outside, store, &run.metadata(), true).await?;
+	let checked = recheck_judgment_under_access(&mut access, store, run, model).await;
+	access.finish(checked).await
+}
+
+/// Journal retrieval is intrinsic even when no registry descriptor
+/// is pinned. Check the actual deployment's journal facility as well as
+/// descriptor grants, once per principal, before loading any original data.
+async fn authorize_journal(access: &mut Access, store: &Store, run: &Run) -> Result<()> {
+	async fn check(access: &mut Access, run: &Run, operation: &str) -> Result<()> {
+		recheck_conversation(access, run).await?;
+		crate::authorization::execution::invoke_run_tool(access, run, operation).await?;
+		if operation != "journal_read" {
+			crate::authorization::execution::invoke_run_tool(access, run, "journal_read").await?;
+		}
+		let resource = access.resource(
+			"tool",
+			format!("builtin:{operation}"),
+			serde_json::json!({}),
+		);
+		access.require(&resource, "tool.invoke").await?;
+		Ok(())
+	}
+	let operation = if store.capabilities.0.runner.is_some() {
+		"journal_query"
+	} else {
+		"journal_read"
+	};
+	check(access, run, operation).await?;
+	let mut retire = BTreeSet::new();
+	let mut reader = crate::authorization::execution::conductor::work_queues::borrow_run(
+		access,
+		&mut retire,
+		store,
+		run,
+	)
+	.await?
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::ReadRecheckFailed,
+	))?;
+	let checked = check(&mut reader, run, operation).await;
+	reader.finish_borrow().await?;
+	checked
+}
+
+pub(crate) async fn judge_journal(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	query: &aidash_application::ports::execution::investigation::Journal,
+) -> Result<Option<Vec<aidash_domain::context::HistoryEntry>>> {
+	if query.run != run.id
+		|| query.from == 0
+		|| query.through < query.from
+		|| query.through - query.from >= 128
+		|| query.through > run.context.journal.head
+	{
+		return Ok(None);
+	}
+	authorize_journal(access, store, run).await?;
+	let entries =
+		Store::context_journal_in(&mut **access.tx, run.id, query.from, query.through).await?;
+	Ok(Some(entries))
+}
+
+pub(crate) async fn recheck_observation(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	o: &aidash_domain::goal::investigation::Observation,
+) -> Result<()> {
+	match o.operation.as_str() {
+		"rerun_tests" => super::task_pods::judgment::recheck(access, store, run, &o.result).await,
+		"file_read" => {
+			// The original publication or observed input must still resolve
+			// to this exact entry. Visibility of a different version is insufficient.
+			let denied =
+				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed);
+			let file: JudgeFile =
+				serde_json::from_value(o.result["lookup"].clone()).map_err(|_| denied())?;
+			let (id, digest, size) = judge_target(access, store, run, &file)
+				.await?
+				.ok_or_else(denied)?;
+			if Some(id) != o.target
+				|| o.result["version"] != file.version
+				|| o.result["digest"] != digest
+				|| o.result["size"] != size
+			{
+				return Err(denied());
+			}
+			Ok(())
+		}
+		"journal_read" => authorize_journal(access, store, run).await,
+		"refused" => Ok(()),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		)),
+	}
+}
+
+pub(crate) async fn verify_judge_target(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	id: Uuid,
+) -> Result<()> {
+	let denied = || Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed);
+	if !drives::repository::source_visible(access, id).await? {
+		return Err(denied());
+	}
+	let mut retire = BTreeSet::new();
+	let mut participant = crate::authorization::execution::conductor::work_queues::borrow_run(
+		access,
+		&mut retire,
+		store,
+		run,
+	)
+	.await?
+	.ok_or_else(denied)?;
+	let visible = drives::repository::source_visible(&mut participant, id).await;
+	participant.finish_borrow().await?;
+	if !visible? {
+		return Err(denied());
+	}
+	Ok(())
+}
+
+pub(crate) async fn judge_file(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	judge: &Run,
+	run: &Run,
+	file: &JudgeFile,
+) -> Result<Option<(Uuid, Value)>> {
+	async fn plan(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		judge: &Run,
+		run: &Run,
+		file: &JudgeFile,
+	) -> Result<Option<(Uuid, String, u64)>> {
+		let metadata = judge.metadata();
+		crate::authorization::execution::with_run_access(
+			outside,
+			store,
+			&metadata,
+			true,
+			async |access| judge_target(access, store, run, file).await,
+		)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		))
+	}
+	let Some((id, digest, size)) = plan(outside, store, judge, run, file).await? else {
+		return Ok(None);
+	};
+	if file.offset > size {
+		return Ok(None);
+	}
+	let tenant = store.run_tenancy(outside, run.id).await?;
+	let tenant = tenant.tenant_name().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::WrongScope,
+	))?;
+	let mut blob = super::stored_files::StoredBlob::new(tenant.as_str(), &digest, size);
+	let start = file.offset.saturating_sub(3);
+	let end = file
+		.offset
+		.saturating_add(u64::from(file.max_bytes) + 3)
+		.min(size);
+	let Some(bytes) = blob.read(store, outside, start..end).await? else {
+		return Ok(None);
+	};
+	if plan(outside, store, judge, run, file).await? != Some((id, digest.clone(), size)) {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		));
+	}
+	let (offset, text) = if file.offset == size {
+		(size, "")
+	} else {
+		let Ok((adjustment, text)) = drives::tools::drive_text_range(
+			&bytes,
+			(file.offset - start) as usize,
+			file.max_bytes as usize,
+			end == size,
+		) else {
+			return Ok(None);
+		};
+		(start + adjustment as u64, text)
+	};
+	let next = offset + text.len() as u64;
+	Ok(Some((
+		id,
+		serde_json::json!({
+			"observer":"judge","input":file.node.is_some(),"version":file.version,"lookup":file,
+			"digest":digest,"offset":offset,"size":size,"bytes":text.len(),
+			"next_offset":(next<size).then_some(next),"content":text
+		}),
+	)))
+}

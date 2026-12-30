@@ -1317,6 +1317,7 @@ fn only_current_routed_answers_follow_the_result_across_restart() {
 			(method, "reviewer", "reader"),
 		] {
 			history.push(QueueEvent {
+				judgment_run: None,
 				seq: history.len() as u64 + 1,
 				operation: operation.into(),
 				from: Some(from.into()),
@@ -1846,4 +1847,18 @@ fn aidash_queue_seat_retains_given_per_author_and_ordinary_final_pass_keeps_earl
 			.count(),
 		0
 	);
+}
+
+#[test]
+fn item_retry_keeps_its_original_judgment_policy_and_forgets_prior_submissions() {
+	use work_queue::execution::ItemExecution;
+	for investigate in [false, true] {
+		let mut exec = ItemExecution::new("page", BTreeSet::from(["reader".into()]));
+		exec.investigate = investigate;
+		exec.participant_outputs
+			.insert("reader".into(), "superseded".into());
+		exec.retry();
+		assert_eq!(exec.investigate, investigate);
+		assert!(exec.participant_outputs.is_empty());
+	}
 }

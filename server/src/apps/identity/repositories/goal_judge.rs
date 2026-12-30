@@ -79,3 +79,46 @@ pub(crate) async fn set(
 	.await?;
 	Ok(())
 }
+
+use aidash_domain::goal::investigation::Settings;
+
+pub(crate) async fn settings(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Settings> {
+	// orm-query-exception: Worker column grants exclude the full Tenant ORM projection.
+	let value: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("judgment_settings"))
+			.from(Alias::new("tenants"))
+			.and_where(Expr::col("name").eq(tenant))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(tx)
+	.await?;
+	let settings: Settings = value
+		.map(serde_json::from_value)
+		.transpose()?
+		.unwrap_or_default();
+	settings.validate()?;
+	Ok(settings)
+}
+
+pub(crate) async fn set_settings(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	settings: &Settings,
+) -> Result<()> {
+	settings.validate()?;
+	// orm-query-exception: Update a single JSONB column under the administrator's existing transaction and column grants.
+	native::query(
+		&Query::update()
+			.table(Alias::new("tenants"))
+			.value_expr(
+				Alias::new("judgment_settings"),
+				Expr::value(serde_json::to_value(settings)?),
+			)
+			.and_where(Expr::col("name").eq(tenant))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	Ok(())
+}

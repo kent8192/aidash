@@ -9,8 +9,8 @@
 
 use super::super::conductor_requests::{quoted_fields, unquoted};
 use super::super::{
-	RunPhase, Scenario, call, common, extract_delivery_refs, say, tool_results_for,
-	user_text_leaves,
+	RunPhase, Scenario, call, common, extract_delivery_refs, goal_judge_request, say,
+	tool_results_for, user_text_leaves,
 };
 use super::{
 	MET_JSON, PAGES_QUEUE, answer_human, extract_messages, item_id_from_text, item_record,
@@ -264,7 +264,7 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
 
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
+		if goal_judge_request(body) {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*st.item_judge_calls.entry(item_id).or_default() += 1;
 			}
@@ -1081,7 +1081,7 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
 
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
+		if goal_judge_request(body) {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*st.item_judge_calls.entry(item_id).or_default() += 1;
 			}

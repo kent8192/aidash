@@ -1956,6 +1956,52 @@ pub(super) async fn request_copy_if_needed(
 	}))
 }
 
+/// Require the reviewed Layer's exact image. There is no Space Base fallback.
+pub(super) async fn judgment_base(
+	locked: &mut Locked<'_>,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	pin: judgment::Pin,
+) -> Result<ChildBase> {
+	let layer = locked_source(locked.tx(), space, pin.task, Some(pin.layer))
+		.await?
+		.ok_or(Error::TransactionPending)?;
+	if !pin.matches(&layer) {
+		return Err(Error::TransactionPending);
+	}
+	if layer.has_volume || layer.restore.is_some() {
+		let selected = inherit::choose(locked.tx(), None, &layer).await?;
+		if selected.as_ref().map(|r| r.id) != pin.checkpoint || selected.is_none() {
+			return Err(Error::TransactionPending);
+		}
+		return match inherit::from_layer(locked, tenant, space, task, &layer, None).await? {
+			inherit::Inherited::Adopted {
+				work,
+				inherited,
+				space_ancestor,
+			} => Ok(Ok((
+				captured_ancestor(&layer, space_ancestor),
+				work,
+				Some(inherited),
+				None,
+			))),
+			inherit::Inherited::Wait(wait) => Ok(Err(wait)),
+			inherit::Inherited::Unsaved => Err(Error::TransactionPending),
+		};
+	}
+	let work = match inherit::recovered(locked, tenant, space, &layer).await? {
+		Ok(Some(work)) => work,
+		Ok(None) => return Err(Error::TransactionPending),
+		Err(wait) => return Ok(Err(wait)),
+	};
+	let inherited = match layer.inherited_version_id {
+		Some(id) => Some(stint::version(locked.tx(), id).await?),
+		None => None,
+	};
+	Ok(Ok((SpaceAncestor::of(&layer), work, inherited, None)))
+}
+
 fn retried(base: RetryBase) -> Option<PodNotice> {
 	Some(PodNotice::RetryBase { base })
 }

@@ -31,7 +31,12 @@ async fn members_read_tenant_limits_and_only_an_authorized_mapping_can_change_th
 		("credential-maximum", json!({"seconds":7200})),
 		(
 			"goal-judge-model",
-			json!({"model":model,"goal_judge_models":[model],"require_distinct_judge_family":false}),
+			json!({"model":model,"goal_judge_models":[model],"require_distinct_judge_family":false,"investigation":{
+				"defaults":{"dispatches":32,"active_seconds":600},
+				"ceilings":{"dispatches":45,"active_seconds":1200},
+				"tasks":{"00000000-0000-0000-0000-000000000001":{"dispatches":42,"active_seconds":800}},
+				"queues":{"00000000-0000-0000-0000-000000000002":{"pages":{"dispatches":44,"active_seconds":1000}}}
+			}}),
 		),
 	] {
 		let path = format!("/api/tenants/{}/{route}", t.tenant);
@@ -78,6 +83,38 @@ async fn members_read_tenant_limits_and_only_an_authorized_mapping_can_change_th
 				.unwrap()
 				.validate(value)
 				.unwrap();
+		}
+		if route == "goal-judge-model" {
+			assert_eq!(
+				before["investigation"]["defaults"],
+				json!({"dispatches":40,"active_seconds":900})
+			);
+			assert_eq!(
+				before["investigation"]["ceilings"],
+				before["investigation"]["defaults"]
+			);
+			let mut over = update.clone();
+			over["model"] = Value::Null;
+			over["goal_judge_models"] = json!([]);
+			over["investigation"]["queues"]["00000000-0000-0000-0000-000000000002"]["pages"]["dispatches"] =
+				json!(46);
+			let (status, denied) =
+				t.d.as_person(&t.alice, "PUT", &path, Some(&t.alice_context), over)
+					.await;
+			assert_eq!(status, 400, "{denied}");
+			assert_eq!(get().await, (200, update.clone()));
+			// An older client changing only the model must preserve existing limits.
+			let (status, same) =
+				t.d.as_person(
+					&t.alice,
+					"PUT",
+					&path,
+					Some(&t.alice_context),
+					json!({"model":model}),
+				)
+				.await;
+			assert_eq!(status, 200, "{same}");
+			assert_eq!(same, update);
 		}
 		assert_eq!(saved, update);
 		assert_eq!(get().await, (200, update));

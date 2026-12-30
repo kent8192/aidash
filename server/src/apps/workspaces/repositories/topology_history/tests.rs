@@ -318,6 +318,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 					wait_reason: None,
 				}],
 				history: vec![QueueEvent {
+					judgment_run: None,
 					seq: 1,
 					operation: "enqueue".into(),
 					from: Some("feeder".into()),
@@ -437,6 +438,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 				],
 				history: vec![
 					QueueEvent {
+						judgment_run: None,
 						seq: 1,
 						operation: "enqueue".into(),
 						from: Some("feeder".into()),
@@ -447,6 +449,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 						reason: None,
 					},
 					QueueEvent {
+						judgment_run: None,
 						seq: 2,
 						operation: "ask".into(),
 						from: Some("reader".into()),
@@ -1129,6 +1132,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 			deliveries: vec![],
 			follow_ups: vec![],
 			history: vec![QueueEvent {
+				judgment_run: None,
 				seq: 1,
 				operation: "enqueue".into(),
 				from: Some("feeder".into()),
@@ -1445,6 +1449,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 				],
 				history: vec![
 					QueueEvent {
+						judgment_run: None,
 						seq: 1,
 						operation: "ask".into(),
 						from: Some("reader".into()),
@@ -1455,6 +1460,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 						reason: Some("SECRET_ASK_TEXT".into()),
 					},
 					QueueEvent {
+						judgment_run: None,
 						seq: 2,
 						operation: "host_return".into(),
 						from: Some("reader".into()),
@@ -1491,6 +1497,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 					wait_reason: Some("Waiting".into()),
 				}],
 				history: vec![QueueEvent {
+					judgment_run: None,
 					seq: 1,
 					operation: "fail".into(),
 					from: Some("reviewer".into()),
@@ -2089,6 +2096,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 			deliveries: vec![d_trans.clone(), d_col_undecided.clone()],
 			follow_ups: vec![],
 			history: vec![QueueEvent {
+				judgment_run: None,
 				seq: 1,
 				operation: "deliver".into(),
 				from: Some("reviewer".into()),

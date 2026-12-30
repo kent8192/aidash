@@ -6302,6 +6302,18 @@ impl<'a> Executor<'a> {
                             handover::close_at_deadline(outside,home.as_ref(), id).await?
                         } else { answer_at_deadline(outside,home.as_ref(), id).await? };
 					}
+					let extension = run.context.investigation.as_ref()
+						.and_then(|state| state.pending.as_ref())
+						.is_some_and(|e| e.request == id);
+					if extension && h.response.is_some() {
+						let ceiling = self
+							.environment
+							.judgment_settings(outside, run)
+							.await?
+							.ceilings;
+						let approved = aidash_application::ports::execution::investigation::extension_approved(&h, run.id);
+						run.context.investigation.as_deref_mut().unwrap().answer(id, approved, ceiling);
+					}
 					let response = h.response.ok_or_else(||Error::Conflict("human request has not been answered".into()))?;
 					let progress = &mut run.context.goal_judging;
 					if progress.pending_goal_request == Some(id) {
@@ -6356,7 +6368,7 @@ impl<'a> Executor<'a> {
 					}
                     let connection_answered = self.connection_answer(outside, run, &mut waiting, id, &response, guard, visibility).await?;
 					// MCP form data is disclosed to its server, not to the model.
-					if !connection_answered && h.kind != "MCP_ELICITATION"
+					if !extension && !connection_answered && h.kind != "MCP_ELICITATION"
 						&& !matches!(waiting, WaitingState::Reconciliation { .. })
 					{
 						// A Browser Handover's prompt holds the screen's routing token, which

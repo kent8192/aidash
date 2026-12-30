@@ -191,9 +191,9 @@ impl FetchedFiles {
 }
 
 #[derive(Debug, Clone)]
-struct JournalRecord {
-	seq: u64,
-	event: ContextEvent,
+pub(super) struct JournalRecord {
+	pub(super) seq: u64,
+	pub(super) event: ContextEvent,
 	created_at: Option<DateTime<Utc>>,
 }
 
@@ -776,7 +776,7 @@ fn classify_manifest_error(error: &ExecutionPodError) -> StorageProbe {
 	}
 }
 
-async fn load_journal_entries(
+pub(super) async fn load_journal_entries(
 	access: &mut Access,
 	run: &Run,
 ) -> Result<Option<Vec<JournalRecord>>> {

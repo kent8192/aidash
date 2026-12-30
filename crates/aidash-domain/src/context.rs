@@ -130,6 +130,12 @@ pub struct JournalCursor {
 #[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Context {
+	#[schemars(skip)]
+	pub judgment_policy: crate::goal::investigation::Policy,
+	/// Private execution checkpoint. Inspection uses the content-free report.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(skip)]
+	pub investigation: Option<Box<crate::goal::investigation::Investigation>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub source_observation: Option<sources::SourceObservation>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -292,6 +298,10 @@ pub struct Context {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredContext {
+	#[serde(default)]
+	judgment_policy: Option<crate::goal::investigation::Policy>,
+	#[serde(default)]
+	investigation: Option<Box<crate::goal::investigation::Investigation>>,
 	#[serde(default)]
 	source_observation: Option<sources::SourceObservation>,
 	#[serde(default)]
@@ -531,6 +541,10 @@ impl<'de> Deserialize<'de> for Context {
 			message_read_coverage: stored.message_read_coverage,
 			message_inference_coverage: stored.message_inference_coverage,
 			exposure: stored.exposure,
+			judgment_policy: stored
+				.judgment_policy
+				.unwrap_or(crate::goal::investigation::Policy::Legacy),
+			investigation: stored.investigation,
 			goal_judging: stored.goal_judging,
 			task_outcome: stored.task_outcome,
 			publish_failures: stored.publish_failures,
@@ -855,6 +869,8 @@ impl Context {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct InspectionContext<'a> {
 	#[serde(skip_serializing_if = "Option::is_none")]
+	pub judgment_run: Option<crate::goal::investigation::JudgmentActivity>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub binding_snapshot: Option<&'a crate::registry::bindings::BindingSnapshot>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub execution_summary: Option<&'a summary::ExecutionSummary>,
@@ -884,6 +900,26 @@ pub struct InspectionContext<'a> {
 impl Context {
 	pub fn inspection(&self) -> InspectionContext<'_> {
 		InspectionContext {
+			judgment_run: self.investigation.as_deref().map(|i| {
+				let mut activity = i.activity();
+				if self.goal_judging.pending.is_none()
+					&& i.attempts
+						.last()
+						.is_some_and(|a| a.outcome == crate::goal::investigation::Outcome::Verdict)
+				{
+					activity.judgment = self
+						.goal_judging
+						.last
+						.as_ref()
+						.filter(|record| record.model.is_some())
+						.map(|record| record.judgment.clone());
+				}
+				// Inspection is Run-scoped. Drive references need separate source authority.
+				for tool in &mut activity.tools {
+					tool.target = None;
+				}
+				activity
+			}),
 			binding_snapshot: self.binding_snapshot.as_deref(),
 			execution_summary: self.execution_summary.as_deref(),
 			run_message_summary: &self.run_message_summary,

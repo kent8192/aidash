@@ -8,6 +8,10 @@ default, and the guest root on it holds the commands the test runs.
         -v $HELPER:/helper:ro -v $TOOLS:/sandbox-tools:ro -v $PWD/pod.py:/pod.py:ro \
         python:3.13-slim python3 -B /pod.py
 
+For judgment, set -e AIDASH_DOCKER_ENABLED=false. Pass investigation-refused
+to pod.py with the default capabilities, or investigation with --cap-add SYS_ADMIN
+(the Execution Pod capability for the guest's private mount namespace).
+
 `test_private_files` mounts, as the Pod may. It runs with
 `--cap-add SYS_ADMIN --security-opt apparmor=unconfined -e AIDASH_TEST_MOUNTS=1`.
 """
@@ -171,6 +175,59 @@ def test_files():
     assert result['error']['code'] == 'scratch_disk_full'
     assert dest.read_bytes() == b'new\nabc\n'
     print('files: parity, EXDEV, ENOSPC, confinement, patch replay passed')
+
+
+def test_investigation(isolated):
+    """Run the supported unittest command against a disposable image."""
+    work = root / 'work'
+    cache = root / 'var/cache/aidash-packages'
+    for folder in [work, cache, root / 'bin', root / 'etc', root / 'tmp']:
+        folder.mkdir(parents=True)
+    (cache / 'source').write_text('synthetic original')
+    (root.parent / 'environment.json').write_text('{"PATH":"/usr/local/bin:/bin"}')
+    shutil.copy('/bin/sh', root / 'bin/sh')
+    if Path('/etc/ld.so.cache').exists():
+        shutil.copy('/etc/ld.so.cache', root / 'etc/ld.so.cache')
+    for path in ['/lib', '/lib64', '/usr/local/lib']:
+        if Path(path).is_dir():
+            shutil.copytree(path, root / path[1:], symlinks=True,
+                            ignore=shutil.ignore_patterns('__pycache__', 'site-packages'))
+    (root / 'usr/local/bin').mkdir()
+    shutil.copy(sys.executable, root / 'usr/local/bin/python3')
+    (work / 'test_isolated.py').write_text("""
+import errno
+import socket
+import sys
+import unittest
+from pathlib import Path
+
+class TestPod(unittest.TestCase):
+    def test_synthetic(self):
+        print('synthetic stdout', flush=True)
+        print('synthetic stderr', file=sys.stderr, flush=True)
+        cache = Path('/var/cache/aidash-packages')
+        self.assertFalse((cache / 'source').exists())
+        (cache / 'private').write_text('discard this')
+        with self.assertRaises(PermissionError) as blocked:
+            socket.socket()
+        self.assertEqual(blocked.exception.errno, errno.EPERM)
+        Path('ran').write_text('done')
+""")
+    op, result = operation('python3 -I -m unittest discover', '10', mode='investigation')
+    record = receipt(op)
+    assert result.stdout == result.stderr == b'', result
+    assert record['status'] == 'completed' and record['active_ms'] > 0, record
+    assert record['exit_code'] == (0 if isolated else 125), record
+    assert (work / 'ran').exists() == isolated
+    assert (cache / 'source').read_text() == 'synthetic original'
+    assert not (cache / 'private').exists()
+    assert not any(k in record for k in ('saved_output', 'stdout', 'stderr', 'left_running'))
+    for folder in ('operations', 'operation-output'):
+        for artifact in (state / folder).rglob('*'):
+            if artifact.is_file():
+                assert b'synthetic' not in artifact.read_bytes(), artifact
+    print('investigation: isolated unittest passed' if isolated else
+          'investigation: unsupported mount isolation refused before guest execution')
 
 
 def test_supervise():
@@ -354,6 +411,9 @@ for line in sys.stdin:
 
 if __name__ == '__main__':
     assert call('manifest')['protocol_version'].startswith('2.')
+    if sys.argv[1:] in (['investigation'], ['investigation-refused']):
+        test_investigation(sys.argv[1] == 'investigation')
+        sys.exit(0)
     test_files()
     test_supervise()
     test_private_files()

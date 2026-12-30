@@ -176,6 +176,42 @@ export function parseTaskPodForm(
   return { ok: true, taskPod };
 }
 
+import type { JudgmentLimits, JudgmentSettings } from "./generated/models";
+
+export function judgmentSettings(form: FormData): JudgmentSettings | null {
+  const limits = (prefix: string, index = 0): JudgmentLimits => ({
+    dispatches: Number(form.getAll(prefix + "_dispatches")[index]),
+    active_seconds: Number(form.getAll(prefix + "_active_seconds")[index]),
+  });
+  const defaults = limits("defaults");
+  const ceilings = limits("ceilings");
+  const valid = (value: JudgmentLimits) =>
+    [value.dispatches, value.active_seconds].every(
+      (n) => Number.isSafeInteger(n) && n > 0 && n <= 4294967295,
+    ) &&
+    value.dispatches <= ceilings.dispatches &&
+    value.active_seconds <= ceilings.active_seconds;
+  if (!valid(defaults) || !valid(ceilings)) return null;
+  const tasks: Record<string, JudgmentLimits> = {};
+  const queues: Record<string, Record<string, JudgmentLimits>> = {};
+  const names = form.getAll("scope_queue");
+  for (const [index, task] of form.getAll("scope_task").entries()) {
+    const id = String(task).trim().toLowerCase();
+    const name = String(names[index] ?? "").trim();
+    const value = limits("scope", index);
+    if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(id) || !valid(value))
+      return null;
+    if (name) {
+      if (Object.hasOwn(queues[id] ?? {}, name)) return null;
+      queues[id] = { ...queues[id], [name]: value };
+    } else {
+      if (tasks[id]) return null;
+      tasks[id] = value;
+    }
+  }
+  return { defaults, ceilings, tasks, queues };
+}
+
 export const MAX_GOAL_JUDGE_MODELS = 3;
 
 export interface GoalJudgeModelEntry {

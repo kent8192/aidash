@@ -15,6 +15,8 @@ pub struct Tenant {
 	pub conductor_model: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field(null = true)]
 	pub goal_judge_model: Option<reinhardt::db::orm::Json<serde_json::Value>>,
+	#[field(null = true)]
+	pub judgment_settings: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	/// The Tenant label; absent only after purge or for Tenants that predate it.
 	#[field(field_type = "text", null = true)]
 	pub label: Option<String>,

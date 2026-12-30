@@ -591,6 +591,7 @@ pub(crate) fn reply(status: &str) -> CommandResult {
 		output_tail: None,
 		session_replaced: None,
 		stop_pending: None,
+		active_ms: None,
 	}
 }
 
@@ -750,7 +751,10 @@ async fn a_prepared_command_starts_the_pod_and_carries_the_run_credential() {
 	let request = runtime.requests.lock().unwrap()[0].clone();
 	assert_eq!(request.operation_id, Uuid::from_u128(7).to_string());
 	assert_eq!(request.run_id, Uuid::from_u128(9).to_string());
-	assert_eq!(request.code, "echo hi");
+	assert_eq!(
+		request.code,
+		aidash_runner_protocol::CommandCode::Script("echo hi".into())
+	);
 	assert_eq!(request.timeout_seconds, Some(60));
 	assert!(!request.background);
 	assert_eq!(

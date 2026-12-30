@@ -277,9 +277,10 @@ fn script_participants_then(
 		.collect();
 	let mut default: VecDeque<Value> = default.into();
 	scenario.respond_with(move |request| {
-		// The judge and other tool-free calls, and the Conductor itself, stay on
+		// The judge, tool-free calls and the Conductor itself stay on
 		// the FIFO script.
-		if request["tools"].as_array().is_none_or(Vec::is_empty)
+		if goal_judge_request(request)
+			|| request["tools"].as_array().is_none_or(Vec::is_empty)
 			|| request["tools"].to_string().contains("goal_propose")
 		{
 			return None;
@@ -4131,7 +4132,8 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 	};
 	let mut from_a = VecDeque::from([note("Start with this."), note(&long)]);
 	scenario.respond_with(move |request| {
-		if request["tools"].as_array().is_none_or(Vec::is_empty)
+		if goal_judge_request(request)
+			|| request["tools"].as_array().is_none_or(Vec::is_empty)
 			|| request["tools"].to_string().contains("goal_propose")
 		{
 			return None;

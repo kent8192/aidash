@@ -1558,6 +1558,10 @@ async fn ensure_settings(
 	if let Some(reservation) = placement.reservation {
 		settings.task_reservation = reservation;
 	}
+	if current.layer.judgment_source.is_some() {
+		settings.docker_enabled = false;
+		settings.command_slots = 1;
+	}
 	settings.use_task_placement(placement);
 	Ok(settings)
 }

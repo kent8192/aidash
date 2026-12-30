@@ -507,6 +507,7 @@ async fn finish_restart(tx: &mut dyn TransactionExecutor, mut run: Run) -> Resul
 		.ok_or_else(|| Error::Conflict("Completion attempt limit reached".into()))?;
 	run.context.goal_transcript = None;
 	run.context.goal_judging = Default::default();
+	run.context.investigation = None;
 	run.state = RunState::Thinking(ThinkingState::default());
 	// The Run goes on with the edited goal: it neither waits nor has ended (#1848).
 	run.causes.current_wait = None;

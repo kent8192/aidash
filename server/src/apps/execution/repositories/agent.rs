@@ -2722,6 +2722,131 @@ impl ExecutionEnvironment for Environment<'_> {
 		}
 		Ok(evidence)
 	}
+	fn has_judgment_runner(&self) -> bool {
+		self.federation.store.capabilities.0.runner.is_some()
+	}
+	async fn judgment_settings(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<aidash_domain::goal::investigation::Settings> {
+		let store = self.federation.store.clone();
+		let scope = store.run_tenancy(outside, run.id).await?;
+		let tenant = scope
+			.tenant_name()
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			))?
+			.as_str()
+			.to_owned();
+		store
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				crate::apps::identity::repositories::goal_judge::settings(tx, &tenant).await
+			})
+			.await
+			.map_err(Into::into)
+	}
+
+	async fn judge_journal(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		query: &investigation::Journal,
+		model: &aidash_domain::registry::EntityRef,
+	) -> Result<Option<Vec<aidash_domain::context::HistoryEntry>>> {
+		let held = match &self.authority {
+			Some(a) => a.release_if_held().await?,
+			None => false,
+		};
+		let store = &self.federation.store;
+		let result = crate::authorization::execution::with_run_access(
+			outside,
+			store,
+			&run.metadata(),
+			true,
+			async |access| {
+				crate::authorization::catalog::entry(access, model, "model.infer").await?;
+				super::goal_evidence::judge_journal(access, store, run, query).await
+			},
+		)
+		.await;
+		if held && let Some(a) = &self.authority {
+			a.rejoin(outside).await?
+		}
+		result.map_err(aidash_application::Error::from)?.ok_or(
+			aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			),
+		)
+	}
+	async fn judge_check(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		suite: investigation::Suite,
+		operation: Uuid,
+		remaining_ms: u64,
+	) -> Result<Option<(Value, u64)>> {
+		let held = match &self.authority {
+			Some(a) => a.release_if_held().await?,
+			None => false,
+		};
+		let result = super::task_pods::judgment::check(
+			outside,
+			&self.federation.store,
+			run,
+			run,
+			suite,
+			operation,
+			remaining_ms,
+		)
+		.await;
+		if held && let Some(a) = &self.authority {
+			a.rejoin(outside).await?
+		}
+		result.map_err(Into::into)
+	}
+	async fn recheck_judgment(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		model: &aidash_domain::registry::EntityRef,
+	) -> Result<()> {
+		let held = match &self.authority {
+			Some(a) => a.release_if_held().await?,
+			None => false,
+		};
+		let result = super::goal_evidence::recheck_judgment(
+			outside,
+			&self.federation.store,
+			run,
+			self.receiver_authority().as_ref(),
+			model,
+		)
+		.await;
+		if held && let Some(a) = &self.authority {
+			a.rejoin(outside).await?
+		}
+		result.map_err(Into::into)
+	}
+	async fn judge_file(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		file: &aidash_application::ports::execution::investigation::File,
+	) -> Result<Option<(Uuid, Value)>> {
+		let held = match &self.authority {
+			Some(a) => a.release_if_held().await?,
+			None => false,
+		};
+		let result =
+			super::goal_evidence::judge_file(outside, &self.federation.store, run, run, file).await;
+		if held && let Some(a) = &self.authority {
+			a.rejoin(outside).await?
+		}
+		result.map_err(Into::into)
+	}
 	async fn goal_judge_config(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
