@@ -276,8 +276,7 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			federation: f.clone(),
 			recovery: crate::bootstrap::recovery_store(&f.store),
 			_active: crate::http::ActiveExecution::begin(),
-			visibility: crate::database::visibility::VisibilityEpoch::begin_for(
-				outside,
+			visibility: crate::database::visibility::VisibilityEpoch::begin_beside(
 				&f.store,
 				"agent_recheck",
 			)

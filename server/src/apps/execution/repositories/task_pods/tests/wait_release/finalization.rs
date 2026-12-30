@@ -557,8 +557,14 @@ async fn delayed_mount_yields_to_retirement_and_rejects_the_old_fence(
 	let rig = Rig::new(&db).await;
 	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let binding = rig.place_task(task.id).await.unwrap();
-	let mount = || {
-		test_root(async |outside| stint::mounted(outside, &rig.store, "acme", &binding, None).await)
+	// The mount runs on a task of its own, beside the transaction that ends the Task.
+	let mount = async || {
+		let (store, binding) = (rig.store.clone(), binding.clone());
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move { stint::mounted(outside, &store, "acme", &binding, None).await })
+		})
+		.await
+		.unwrap()
 	};
 	let mut ending = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	rig.store

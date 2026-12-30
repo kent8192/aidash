@@ -9900,14 +9900,12 @@ mod save_step_contention {
 						.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 						.and_where(Expr::col("owner").eq(Expr::value(worker)))
 						.to_string(PostgresQueryBuilder);
-					assert_eq!(
-						sqlx::query(&expire)
-							.execute(&owner)
-							.await
-							.unwrap()
-							.rows_affected(),
-						1
-					);
+					let mut tx = crate::database::scope::begin_fixture_deployment(&owner)
+						.await
+						.unwrap();
+					let expired = sqlx::query(&expire).execute(&mut *tx).await.unwrap();
+					assert_eq!(expired.rows_affected(), 1);
+					tx.commit().await.unwrap();
 				}
 			}
 			let result = save.await;

@@ -106,18 +106,40 @@ async fn with_viewer_run_access<T>(
 		return Err(Error::NotFound("run unavailable".into()));
 	}
 	with_access(outside, f, actor, async |access| {
-		let run = access
-			.run_for_interaction(id)
-			.await
-			.map_err(|error| match error {
-				Error::ForbiddenBecause(_) | Error::NotFound(_) => {
-					Error::NotFound("run unavailable".into())
-				}
-				error => error,
-			})?;
+		let run = viewer_run(access, id).await?;
 		work(access, run).await
 	})
 	.await
+}
+
+/// [`with_viewer_run_access`] for work that changes the Run's Live preview. The
+/// check of the Run may lock its Memory participant, which the order of ADR 0256
+/// puts after the preview's row, so the row is locked first.
+async fn with_viewer_preview_access<T>(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	actor: Actor,
+	(id, preview): (Uuid, Uuid),
+	work: impl for<'a> AsyncFnOnce(&'a mut Access, Run) -> Result<T>,
+) -> Result<T> {
+	with_access(outside, f, actor, async |access| {
+		crate::apps::execution::repositories::live_previews::lock(access, preview).await?;
+		let run = viewer_run(access, id).await?;
+		work(access, run).await
+	})
+	.await
+}
+
+async fn viewer_run(access: &mut Access, id: Uuid) -> Result<Run> {
+	access
+		.run_for_interaction(id)
+		.await
+		.map_err(|error| match error {
+			Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+				Error::NotFound("run unavailable".into())
+			}
+			error => error,
+		})
 }
 
 pub(crate) async fn areas(
@@ -1391,23 +1413,25 @@ pub(crate) async fn live_preview_stop(
 	if status.state.is_stopped() {
 		return Ok(LivePreviewStatus::of(Some(status), false));
 	}
-	let stopped = with_viewer_run_access(outside, &f, actor.clone(), id, async |access, run| {
-		previews::request_stop(
-			&f.store,
-			access,
-			&run,
-			domain.clone(),
-			status.id,
-			StopReason::Stopped,
-		)
-		.await
-	})
-	.await?;
+	let held = (id, status.id);
+	let stopped =
+		with_viewer_preview_access(outside, &f, actor.clone(), held, async |access, run| {
+			previews::request_stop(
+				&f.store,
+				access,
+				&run,
+				domain.clone(),
+				status.id,
+				StopReason::Stopped,
+			)
+			.await
+		})
+		.await?;
 	if previews::terminate(outside, &f.store, &stopped)
 		.await
 		.unwrap_or(false)
 	{
-		with_viewer_run_access(outside, &f, actor, id, async |access, run| {
+		with_viewer_preview_access(outside, &f, actor, held, async |access, run| {
 			previews::settle(&f.store, access, &run, domain, stopped.id).await
 		})
 		.await?;

@@ -577,13 +577,35 @@ async fn try_renew(
 	.await
 }
 
+/// Run `work` on a root of its own. The caller's root refuses all further work
+/// once one of its database sessions ended without a confirmed cleanup, while the
+/// extraction this worker holds must still be renewed and saved (#2016).
+async fn on_new_root<T: Send + 'static>(
+	work: impl for<'a> FnOnce(
+		&'a mut aidash_application::OutsideTx,
+	) -> std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> Result<T> {
+	crate::database::provider_io::try_isolated_root(work)
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))
+}
+
 /// Renew `claimed`'s claim. `false` once the row no longer waits for it.
 async fn renew_claim(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	claimed: &mut Claimed,
 ) -> Result<bool> {
-	match try_renew(outside, store, claimed).await {
+	let action = if outside.is_usable() {
+		try_renew(outside, store, claimed).await
+	} else {
+		let (store, held) = (store.clone(), claimed.clone());
+		on_new_root(move |outside| Box::pin(async move { try_renew(outside, &store, &held).await }))
+			.await?
+	};
+	match action {
 		RenewAction::Continue(Some(until)) => {
 			claimed.claimed_until = until;
 			Ok(true)
@@ -1035,15 +1057,28 @@ async fn finish_claimed(
 	// waits for it: only a worker that stopped leaves its claim to lapse as a
 	// failed extraction (#2016). The claim is renewed meanwhile, so nobody else
 	// repeats an extraction that is only waiting to be saved.
+	let prepared = std::sync::Arc::new(prepared);
 	let deferred = std::time::Instant::now();
 	let mut reported = None::<std::time::Instant>;
 	let mut pause = STORE_PAUSE;
 	loop {
+		let saved = if outside.is_usable() {
+			save_settlement(outside, store, tenant, claimed, &prepared).await?
+		} else {
+			let (store, tenant) = (store.clone(), tenant.clone());
+			let (held, prepared) = (claimed.clone(), std::sync::Arc::clone(&prepared));
+			on_new_root(move |outside| {
+				Box::pin(async move {
+					save_settlement(outside, &store, &tenant, &held, &prepared).await
+				})
+			})
+			.await??
+		};
 		let StorageOutcome::DeferredRetainLease {
 			error,
 			outcome,
 			reason,
-		} = save_settlement(outside, store, tenant, claimed, &prepared).await?
+		} = saved
 		else {
 			return Ok(true);
 		};
@@ -1171,6 +1206,48 @@ mod claim_tests {
 			assert!(
 				(Duration::from_secs(2)..=Duration::from_secs(10)).contains(&started.elapsed())
 			);
+		})
+		.await;
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn a_result_is_saved_after_the_root_was_retired(#[future] database: DatabaseFixture) {
+		let database = database.await;
+		let store = store(&database).await;
+		// No row waits for this claim, which only the database can say.
+		let mut claimed = Claimed {
+			tenant: "acme".into(),
+			agent_id: "reader".into(),
+			agent_version: "1.0.0".into(),
+			document_index: 0,
+			original: DocumentOriginal {
+				digest: "a".repeat(64),
+				size: 12,
+			},
+			media_type: TEXT.into(),
+			waits: 0,
+			claim_id: Uuid::now_v7(),
+			claimed_until: chrono::Utc::now(),
+		};
+		let tenant = TenancyScope::tenant("acme").unwrap();
+		test_root(async |outside| {
+			outside
+				.exclusive_disposing("lost rollback", async || ((), false))
+				.await;
+			assert!(!outside.is_usable());
+			assert!(!renew_claim(outside, &store, &mut claimed).await.unwrap());
+			let extracted = Attempt::Extracted {
+				text: "one".into(),
+				details: ExtractionDetails::default(),
+			};
+			let settled = tokio::time::timeout(
+				Duration::from_secs(30),
+				finish_claimed(outside, &store, &mut claimed, &tenant, extracted),
+			)
+			.await
+			.expect("the save must reach the database on a new root");
+			assert!(settled.unwrap());
 		})
 		.await;
 	}

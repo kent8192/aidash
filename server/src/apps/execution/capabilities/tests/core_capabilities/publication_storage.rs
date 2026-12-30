@@ -68,10 +68,6 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		digest: aidash_domain::capabilities::Digest,
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
-		if self.read.swap(false, std::sync::atomic::Ordering::SeqCst) {
-			self.entered.notify_one();
-			self.resume.notified().await;
-		}
 		self.inner.get(tenant, digest, range).await
 	}
 	async fn exists(
@@ -141,6 +137,10 @@ impl aidash_application::ports::blob_store::BlobStore for PausedBlobStore {
 		generation: aidash_application::ports::blob_store::StorageGeneration,
 		range: Option<std::ops::Range<u64>>,
 	) -> aidash_application::Result<Option<aidash_application::ports::blob_store::BlobReader>> {
+		if self.read.swap(false, std::sync::atomic::Ordering::SeqCst) {
+			self.entered.notify_one();
+			self.resume.notified().await;
+		}
 		self.inner
 			.get_at(io, tenant, digest, generation, range)
 			.await

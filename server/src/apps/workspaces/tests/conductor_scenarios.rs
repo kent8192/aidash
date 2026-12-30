@@ -234,6 +234,23 @@ fn catch_up_reply(request: &Value, summary: &str) -> Option<Value> {
 /// reply, in any turn. Large notices arrive as references; a reply that skips
 /// them is refused and the Run thinks again forever.
 fn required_read(request: &Value) -> Option<Value> {
+	next_read(request, |entry| {
+		(entry["requires_thread_read"] == true).then_some(&entry["record"]["id"])
+	})
+}
+
+/// Reads the next message given as a reference, also one that is data: the
+/// harness wraps that one and leaves the read to the Agent.
+fn referenced_read(request: &Value) -> Option<Value> {
+	next_read(request, |entry| {
+		[entry, &entry["content"]]
+			.into_iter()
+			.find(|entry| entry["content"].is_null() && entry["record"]["id"].is_string())
+			.map(|entry| &entry["record"]["id"])
+	})
+}
+
+fn next_read(request: &Value, wanted: impl Fn(&Value) -> Option<&Value>) -> Option<Value> {
 	let offers_read = request["tools"].as_array().is_some_and(|tools| {
 		tools
 			.iter()
@@ -248,8 +265,7 @@ fn required_read(request: &Value) -> Option<Value> {
 		.as_array()
 		.into_iter()
 		.flatten()
-		.filter(|entry| entry["requires_thread_read"] == true)
-		.map(|entry| &entry["record"]["id"])
+		.filter_map(wanted)
 		.chain(
 			snapshot["deferred_run_message_reads"]
 				.as_array()
@@ -3092,12 +3108,14 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
 		]);
 		if hidden_home_child {
+			// Read before the join: its two sides share one task, and the worker's
+			// step holds that task's only root.
+			let parent =
+				test_root(async |outside| a.store.task(outside, &TEST_FIXTURE, child).await)
+					.await
+					.unwrap();
 			let create = async {
 				completion_fault.entered.notified().await;
-				let parent =
-					test_root(async |outside| a.store.task(outside, &TEST_FIXTURE, child).await)
-						.await
-						.unwrap();
 				let (status, created) = common::post(
 					&aa,
 					&scenario.token,
@@ -3217,14 +3235,50 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			.await;
 			assert_eq!(status, 200, "{result}");
 			let grant = note["question"]["grant"].as_str().unwrap();
-			let (status, result) = common::post(
+			// The review reaches the asking Participant like every question of the Node.
+			// Another person cannot answer in its place.
+			let (status, refused) = common::post(
 				&aa,
 				&scenario.token,
 				&format!("/api/tasks/{child}/remote-grants/{grant}/human-requests/answer"),
 				json!({"id":intervention,"response":{"answer":"Continue"}}),
 			)
 			.await;
-			assert_eq!(status, 200, "{result}");
+			assert_eq!(status, 403, "{refused}");
+			let mut token = note["question"].clone();
+			token["request"] = json!(intervention);
+			let asked = test_root(async |outside| {
+				a.store.run_inputs(outside, &TEST_FIXTURE, asker_id).await
+			})
+			.await
+			.unwrap()
+			.into_iter()
+			.filter_map(|input| conductor_requests::quoted_fields(&input.content, "node_question"))
+			.any(|note| note["question"] == token);
+			assert!(asked, "the review is in the asking Participant's inbox");
+			scenario.responses.lock().unwrap().push_back(call(
+				"work_return",
+				json!({"content":"Continue","question":token}),
+			));
+			let mut continued = false;
+			for _ in 0..20 {
+				let journal: Value = sqlx::query_scalar(
+					"SELECT human_requests FROM authorization_remote_execution WHERE task_id=$1",
+				)
+				.bind(child)
+				.fetch_one(a.store.pool.fixture_driver())
+				.await
+				.unwrap();
+				continued = journal.as_array().unwrap().iter().any(|record| {
+					record["request"]["id"] == json!(intervention)
+						&& record["request"]["response"]["answer"] == "Continue"
+				});
+				if continued {
+					break;
+				}
+				assert!(asker.worker_once().await.unwrap());
+			}
+			assert!(continued, "the asking Participant answered the review");
 			if expire_grant {
 				// The admission is already active. Home can accept the answer,
 				// but cannot describe the grant once that answer ends the Task.
@@ -3323,7 +3377,9 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 					sends.len() >= 3,
 					"the committed Home receipt must be replayed"
 				);
-				assert_ne!(sends[0]["key"], sends[1]["key"]);
+				// The Home committed nothing for the refused end, so the reviewed answer
+				// ends the same attempt: only a resume starts another one.
+				assert_eq!(sends[0]["key"], json!(key));
 				assert_eq!(sends[1]["key"], json!(key));
 				assert!(sends[2..].iter().all(|retry| retry == &sends[1]));
 			}
@@ -8913,7 +8969,7 @@ async fn register_shell_worker(scenario: &Scenario) {
 	)
 	.await;
 	assert_eq!(status, 200, "{approved}");
-	worker.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})).collect::<Vec<_>>());
+	worker.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{},"exposure":"eager"})).collect::<Vec<_>>());
 	let entry = json!(worker);
 	let (status, registered) = common::post(
 		&scenario.app,

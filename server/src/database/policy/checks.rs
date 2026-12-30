@@ -118,8 +118,9 @@ pub fn assert_policy_migrations_run_the_rendered_template(
 				.flat_map(|migration| &migration.operations)
 				.any(|operation| match operation {
 					Operation::DropTable { name } => name.as_str() == table,
-					Operation::RunSQL { sql, .. } =>
-						sql.trim() == format!("DROP TABLE public.{table};"),
+					Operation::RunSQL { sql, .. } => sql
+						.lines()
+						.any(|line| line == format!("DROP TABLE public.{table};")),
 					_ => false,
 				}),
 			"retired table has no migration removal: {table}"

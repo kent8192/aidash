@@ -2138,6 +2138,9 @@ pub(crate) async fn require_app_writable_storage(
 		.map_err(Into::into)
 }
 
+/// Whether `task` ran a Stint or a command, so a fresh Task could repeat work
+/// (ADR 0210). A missing volume says nothing about it: every Pod takes its
+/// volume along when it ends, even one that never started (ADR 0278).
 async fn work_begun(
 	tx: &mut crate::database::native::Transaction,
 	task: Uuid,
@@ -2151,7 +2154,6 @@ async fn work_begun(
 				Condition::any()
 					.add(Expr::col("last_stint_id").is_not_null())
 					.add(Expr::col("retained_version_id").is_not_null())
-					.add(Expr::col("has_volume").eq(Expr::value(false)))
 					.add(Expr::col("result_version_id").is_not_null()),
 			)
 			.limit(1)

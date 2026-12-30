@@ -654,6 +654,10 @@ fn a_running_command_shows_only_stdout_and_keeps_its_first_start() {
 	operation.result = result;
 	let (_, later) = observe(&operation, &running, 20.0);
 	assert_eq!(later["started_at"], 10.0);
+	// The Runner could not read the output this time.
+	running.stdout = None;
+	let (_, unread) = observe(&operation, &running, 30.0);
+	assert_eq!(unread["preview_bytes"], operation.result["preview_bytes"]);
 }
 
 #[test]

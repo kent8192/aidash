@@ -1058,7 +1058,12 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 		.bind(restricted_src)
 		.bind(TENANT)
 		.bind(restricted_src.to_string())
-		.bind(json!({"third_party_restricted": true}))
+		.bind(json!({
+			"third_party_restricted": true,
+			"thread_id": thread_tainted,
+			// Alice may open the Thread it came from, so her Run stays visible.
+			"restricted_threads": [thread_tainted],
+		}))
 		.execute(f.driver())
 		.await
 		.unwrap();
@@ -1558,8 +1563,9 @@ async fn promotion_refuses_personal_memory_source_after_thread_read_revocation(
 	.await
 	.unwrap();
 
-	// Alice cannot read `other`'s restricted Thread, so preview & promote refuse
-	// with MemoryDocumentSourceUnavailable even without any withdrawal fence.
+	// Alice cannot read `other`'s restricted Thread. A Run that rests on it is not
+	// visible to her, so preview and promote refuse without saying why, even
+	// without any withdrawal fence.
 	let blocked = test_root(async |outside| {
 		preview(
 			outside,
@@ -1574,15 +1580,15 @@ async fn promotion_refuses_personal_memory_source_after_thread_read_revocation(
 		.await
 	})
 	.await
-	.unwrap();
-	assert!(!blocked.promotable);
+	.unwrap_err();
 	assert!(
-		blocked
-			.blocked_reasons
-			.contains(&PromotionBlockReason::MemoryDocumentSourceUnavailable),
-		"expected MemoryDocumentSourceUnavailable, got {:?}",
-		blocked.blocked_reasons
+		matches!(
+			blocked,
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+		),
+		"{blocked:?}"
 	);
+
 	assert!(
 		test_root(async |outside| {
 			promote(

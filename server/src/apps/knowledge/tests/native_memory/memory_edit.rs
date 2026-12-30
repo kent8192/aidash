@@ -5,7 +5,7 @@ use aidash_server::{
 	authorization::{
 		execution::Step,
 		interaction,
-		models::{AuthorizationRunRead, TenantExecutionSettings},
+		models::{AuthorizationRunInput, AuthorizationRunRead, TenantExecutionSettings},
 		states::AuthorizationRunReadResourceKind,
 	},
 	database::native,
@@ -450,6 +450,18 @@ async fn memory_amend_confirmation_and_source_boundary(
 						resource_id: message.id,
 					},
 				)
+				.await?;
+			// A read counts only if its Run received the content (ADR 0221).
+			let input = AuthorizationRunInput::build()
+				.run_id(run.id)
+				.resource_kind(AuthorizationRunReadResourceKind::Message)
+				.resource_id(message.id)
+				.tenant("acme")
+				.thread_id(limited.id)
+				.walk("producer")
+				.finish();
+			AuthorizationRunInput::objects()
+				.create_with_conn(tx, &input)
 				.await?;
 			Ok(())
 		})

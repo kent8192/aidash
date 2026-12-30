@@ -274,12 +274,13 @@ resources! {
 	AdvisoryUploadQuota = 2065 => "@upload_quota core-upload-quota:{tenant}",
 	AdvisoryTransfer = 2070 => "@transfer storage-id",
 	AdvisoryConversion = 2080 => "@conversion core-transfer-conversion:{tenant}",
-	// A page is claimed before the document whose cache it joins is locked.
-	AdvisoryExtractionPage = 2085 => "@extraction page-images:{id}:{key}",
-	AdvisoryExtraction = 2090 => "@extraction page-images:{id}",
 	AdvisoryUpload = 2100 => "@upload core-upload-assembly:{tenant}",
 	CoreExecutionScopes = 2110 => "core_execution_scopes",
 	CoreOperations = 2120 => "core_operations",
+	// A file read locks its Working Area first. A page is claimed before the
+	// document whose cache it joins is locked.
+	AdvisoryExtractionPage = 2122 => "@extraction page-images:{id}:{key}",
+	AdvisoryExtraction = 2124 => "@extraction page-images:{id}",
 	AdvisoryPlacementAdmission = 2130 => "@placement_admission aidash:placement:{tenant}:{scratch_space}",
 	AdvisoryScratchSpace = 2140 => "@scratch_space task-pods:{tenant}:{space}",
 	ScratchSpaces = 2150 => "scratch_spaces",

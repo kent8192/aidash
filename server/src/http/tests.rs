@@ -2,6 +2,7 @@ use super::{
 	MAX_RATE_BUCKETS, PRUNE_INTERVAL, Protection, ProxyNetwork, Settings, mark_sensitive_headers,
 	private_response,
 };
+use futures_util::StreamExt as _;
 use http::{HeaderValue, header};
 use reinhardt::server::{RequestAdmission, RequestHead};
 use reinhardt::{Request, Response};
@@ -613,7 +614,7 @@ async fn large_acp_put_rejects_unauthenticated_and_unconfigured_requests_without
 				HeaderValue::from_str(&value).unwrap(),
 			);
 		}
-		let response = RequestAdmission::admit(
+		let mut response = RequestAdmission::admit(
 			&protection,
 			RequestHead {
 				method: &Method::PUT,
@@ -634,7 +635,12 @@ async fn large_acp_put_rejects_unauthenticated_and_unconfigured_requests_without
 				.and_then(|v| v.to_str().ok()),
 			Some("application/json")
 		);
-		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+		let mut stream = response.take_stream_body().unwrap();
+		let mut body = Vec::new();
+		while let Some(chunk) = stream.next().await {
+			body.extend_from_slice(&chunk.unwrap());
+		}
+		let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
 		assert_eq!(body, serde_json::json!({ "error": expected_error }));
 		assert_eq!(http_budget.snapshot().used_bytes, 0);
 		assert_eq!(budget.snapshot().used_bytes, 0);

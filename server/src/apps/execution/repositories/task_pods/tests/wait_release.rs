@@ -1336,11 +1336,56 @@ fn pending_operation_state() -> Value {
 	encode(&state, &Default::default()).unwrap()
 }
 
+/// A waiting holder with a live Pod keeps its volume while the Space has room,
+/// and gives it back through a saved copy once the storage runs short.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_waiting_holder_keeps_its_volume_until_storage_pressure_requests_a_checkpoint(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let holder = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let requester = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	rig.insert_run(holder.id, "reader", "WAITING", None).await;
+	let placed = rig.place_task(holder.id).await.unwrap();
+	rig.start_pod(&placed).await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let reserved = pod_row(&mut tx, placed.fence.pod_id).await.storage_bytes;
+	assert!(reserved > 0);
+	tx.commit().await.unwrap();
+
+	let mut settings = ExecutionPodSettings {
+		cpu: 2,
+		memory_bytes: 4 << 30,
+		capacity_bytes: 200 << 30,
+		..rig.settings.clone()
+	};
+	assert!(!release(&rig, requester.id, &settings).await.released_any);
+	assert!(active(&rig, holder.id).await);
+	settings.capacity_bytes = reserved as u64;
+	assert!(release(&rig, requester.id, &settings).await.released_any);
+	rig.assert_stowing(holder.id).await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let rows = lifecycle::load(&mut tx, placed.layer_id)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(rows.checkpoints.last().unwrap().state, "pending");
+	assert_eq!(rows.pod.unwrap().storage_bytes, reserved);
+	tx.commit().await.unwrap();
+	assert!(rig.place_task(requester.id).await.is_none());
+	verify_stow(&rig, &placed, requester.id, reserved).await;
+}
+
+/// A Pod that ended before it reported its volume leaves the reservation behind.
+/// It goes only when storage is short, and there is no copy to take: no command
+/// ran in it.
 #[rstest::rstest]
 #[case::cluster(PodEndReason::Lost, "lost", true)]
 #[case::space(PodEndReason::Stopped, "stopped", false)]
 #[tokio::test]
-async fn idle_volume_survives_pod_exit_until_storage_pressure_requests_a_checkpoint(
+async fn the_reservation_of_a_pod_that_never_started_goes_under_storage_pressure(
 	#[future] database: DatabaseFixture,
 	#[case] reason: PodEndReason,
 	#[case] state: &str,
@@ -1352,7 +1397,6 @@ async fn idle_volume_survives_pod_exit_until_storage_pressure_requests_a_checkpo
 	let requester = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	rig.insert_run(holder.id, "reader", "WAITING", None).await;
 	let placed = rig.place_task(holder.id).await.unwrap();
-	rig.start_pod(&placed).await;
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let report = pod_report(
 		&placed,
@@ -1442,18 +1486,28 @@ async fn idle_volume_survives_pod_exit_until_storage_pressure_requests_a_checkpo
 		.await
 		.unwrap()
 		.unwrap();
-	assert_eq!(rows.layer.state, "saving");
+	assert_eq!(rows.layer.state, "releasing");
 	assert_eq!(rows.layer.purpose.as_deref(), Some("stow"));
-	assert_eq!(rows.checkpoints.last().unwrap().state, "pending");
+	assert!(rows.checkpoints.is_empty());
 	assert_eq!(rows.pod.unwrap().storage_bytes, pod.storage_bytes);
 	tx.commit().await.unwrap();
 	assert!(rig.place_task(requester.id).await.is_none());
-	verify_terminal_stow(&rig, &placed, requester.id, pod.storage_bytes).await;
+
+	test_root(async |outside| {
+		super::super::outbox::run_layer_now(outside, &rig.store, placed.layer_id).await
+	})
+	.await
+	.unwrap();
+	let stowed = rig.layer(holder.id).await;
+	assert_eq!(stowed.state, "stowed");
+	assert!(!stowed.has_volume);
+	assert_eq!(stowed.restore, None);
+	assert!(rig.place_task(requester.id).await.is_some());
 }
 
-/// Exercise the checkpoint and volume-gone answers on separate outbox passes,
-/// then read the archive named by the holder's next EnsurePod command.
-async fn verify_terminal_stow(rig: &Rig, placed: &TaskPlacement, requester: Uuid, reserved: i64) {
+/// Exercise the checkpoint, Pod-gone and volume-gone answers on separate outbox
+/// passes, then read the archive named by the holder's next EnsurePod command.
+async fn verify_stow(rig: &Rig, placed: &TaskPlacement, requester: Uuid, reserved: i64) {
 	use super::super::{outbox, snapshot};
 	use crate::apps::execution::models::task_pods::TaskLayerCommand;
 	use aidash_domain::scratch::lifecycle::Command;
@@ -1478,6 +1532,15 @@ async fn verify_terminal_stow(rig: &Rig, placed: &TaskPlacement, requester: Uuid
 	assert_eq!(saved.pod.unwrap().storage_bytes, reserved);
 	tx.commit().await.unwrap();
 	assert!(rig.place_task(requester).await.is_none());
+
+	// The copy is safe, so the Pod stops, and its volume goes after it.
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert_eq!(pod_row(&mut tx, placed.fence.pod_id).await.state, "stopped");
+	tx.commit().await.unwrap();
+	assert!(rig.layer(holder).await.has_volume);
 
 	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
 		.await
