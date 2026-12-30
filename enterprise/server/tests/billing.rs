@@ -13,14 +13,11 @@ use aidash_application::{
 	test_support::keyless_model,
 };
 use aidash_domain::{
-	RunAuthority, TenantId, WorkspaceId,
+	AgentEngine, RunAuthority, TenantId, WorkspaceId,
 	budgets::{NewReservation, Purpose},
 	identity::dashboard::SignIn,
 	ids::{AttemptId, IdentityId, RunId, TaskId},
-	task::{
-		AgentRef, GoalText, NewTask, TaskLimits,
-		specialist::{AgentEngine, NewSpecialist},
-	},
+	task::{AgentRef, GoalText, NewTask, TaskLimits, specialist::NewSpecialist},
 	tenant::{InvitedRole, TenantRole},
 	workspace::WorkspaceAccessMode,
 };

@@ -20,7 +20,7 @@ impl Managed {
 		outside: &mut OutsideTx,
 		row: &Connection,
 	) -> Result<Option<Error>> {
-		let tenant = row.tenant_id.into();
+		let tenant = TenantId::new(row.tenant_id);
 		let mut failure = None;
 		if let Some(resource) = row.credential_resource.as_deref() {
 			if row.settings["oauth"] == true {
@@ -109,7 +109,7 @@ impl Managed {
 		person: IdentityId,
 		row: &Connection,
 	) -> Result<Option<Error>> {
-		let tenant = row.tenant_id.into();
+		let tenant = TenantId::new(row.tenant_id);
 		let scope = DatabaseScope::Tenant(tenant.get());
 		let failure = self.purge_grant(outside, row).await?;
 		self.store
