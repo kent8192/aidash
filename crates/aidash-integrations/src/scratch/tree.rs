@@ -5,8 +5,8 @@ use cap_std::{ambient_authority, fs::Dir};
 use sha2::{Digest, Sha256};
 use std::{
 	fs::{self, File},
-	io::{self, Read, Write},
-	path::Path,
+	io::{self, BufRead, Read, Write},
+	path::{Component, Path, PathBuf},
 };
 
 pub(super) fn measure(source: &Path, destination: Option<&Path>) -> io::Result<String> {
@@ -105,4 +105,104 @@ fn invalid_file() -> io::Error {
 		io::ErrorKind::InvalidData,
 		"Scratch archive requires plain files",
 	)
+}
+
+/// Serialize a host-only copy in name order. Each entry is the length of its
+/// path, the path and `d`, or `f` with the mode, size and content of a file.
+pub(super) fn pack(root: &Path, parent: &Path, output: &mut impl Write) -> io::Result<()> {
+	let mut names = fs::read_dir(root.join(parent))?
+		.map(|entry| entry.map(|e| e.file_name()))
+		.collect::<io::Result<Vec<_>>>()?;
+	names.sort_unstable();
+	for name in names {
+		let relative = parent.join(name);
+		let source = root.join(&relative);
+		let bytes = relative.as_os_str().as_encoded_bytes();
+		output.write_all(&(bytes.len() as u64).to_be_bytes())?;
+		output.write_all(bytes)?;
+		let metadata = fs::symlink_metadata(&source)?;
+		if metadata.is_dir() {
+			output.write_all(b"d")?;
+			pack(root, &relative, output)?;
+		} else if metadata.is_file() {
+			output.write_all(b"f")?;
+			output.write_all(&mode(&metadata).to_be_bytes())?;
+			output.write_all(&metadata.len().to_be_bytes())?;
+			if io::copy(&mut File::open(source)?, output)? != metadata.len() {
+				return Err(invalid_file());
+			}
+		} else {
+			return Err(invalid_file());
+		}
+	}
+	Ok(())
+}
+
+/// Write the entries of [`pack`] beneath `root`, a fresh empty directory.
+pub(super) fn unpack(input: &mut impl BufRead, root: &Path) -> io::Result<()> {
+	while !input.fill_buf()?.is_empty() {
+		let length = u64::from_be_bytes(array(input)?);
+		let mut path = Vec::new();
+		input.take(length).read_to_end(&mut path)?;
+		let path = decode(path)?;
+		if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+			return Err(invalid_file());
+		}
+		let target = root.join(path);
+		match array(input)? {
+			[b'd'] => fs::create_dir(target)?,
+			[b'f'] => {
+				let mode = u32::from_be_bytes(array(input)?);
+				let size = u64::from_be_bytes(array(input)?);
+				let mut file = File::create_new(target)?;
+				if io::copy(&mut input.take(size), &mut file)? != size {
+					return Err(invalid_file());
+				}
+				set_mode(&file, mode)?;
+			}
+			_ => return Err(invalid_file()),
+		}
+	}
+	Ok(())
+}
+
+fn array<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
+	let mut bytes = [0; N];
+	input.read_exact(&mut bytes)?;
+	Ok(bytes)
+}
+
+#[cfg(unix)]
+fn decode(path: Vec<u8>) -> io::Result<PathBuf> {
+	use std::os::unix::ffi::OsStringExt;
+	Ok(std::ffi::OsString::from_vec(path).into())
+}
+
+#[cfg(not(unix))]
+fn decode(path: Vec<u8>) -> io::Result<PathBuf> {
+	String::from_utf8(path)
+		.map(PathBuf::from)
+		.map_err(|_| invalid_file())
+}
+
+#[cfg(unix)]
+fn mode(metadata: &fs::Metadata) -> u32 {
+	use std::os::unix::fs::PermissionsExt;
+	metadata.permissions().mode() & 0o777
+}
+
+#[cfg(not(unix))]
+fn mode(_: &fs::Metadata) -> u32 {
+	0
+}
+
+#[cfg(unix)]
+fn set_mode(file: &File, mode: u32) -> io::Result<()> {
+	use std::os::unix::fs::PermissionsExt;
+	file.set_permissions(fs::Permissions::from_mode(mode & 0o777))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_: &File, _: u32) -> io::Result<()> {
+	Ok(())
 }

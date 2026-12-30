@@ -1,12 +1,21 @@
 //! Durable Run-private Scratch Spaces (ADR 0285). Only the directory returned
 //! by volume() may be mounted in a guest. Its parent and the immutable archive
 //! tree are host-only and must reside on a filesystem supporting advisory locks.
+//!
+//! On a stateless Worker Pod that filesystem dies with the Pod. Attach a
+//! [`BlobStore`] there: it then holds every checkpoint, and the local root is
+//! only the working copy of the current lease.
+mod blobs;
 mod tree;
 
-use aidash_application::{Error, OutsideTx, Result, ports::WorkspaceRepository};
+use aidash_application::{
+	Error, OutsideTx, Result,
+	ports::{WorkspaceRepository, blob_store::BlobStore},
+};
 use aidash_domain::{ExecutionGeneration, RunAuthority, ScratchCheckpoint, ScratchSpace};
 use aidash_harness::recovery::{Archive, ScratchStorage, Volume};
 use async_trait::async_trait;
+use blobs::Package;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,6 +30,7 @@ use uuid::Uuid;
 pub struct RunScratch<R> {
 	repository: Arc<R>,
 	root: PathBuf,
+	blobs: Option<Arc<dyn BlobStore>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,7 +69,14 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 		Self {
 			repository,
 			root: root.into(),
+			blobs: None,
 		}
+	}
+
+	/// Keep the checkpoints in `blobs` too, for a lease on another Worker Pod.
+	pub fn with_blob_store(mut self, blobs: Arc<dyn BlobStore>) -> Self {
+		self.blobs = Some(blobs);
+		self
 	}
 
 	fn directory(&self, space: ScratchSpace) -> PathBuf {
@@ -108,24 +125,39 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 		Ok(value)
 	}
 
+	/// What this Worker's disk holds, and the checkpoint the Run committed.
+	async fn local(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+	) -> Result<(Volume, Option<Uuid>)> {
+		let shared = self.blobs.is_some();
+		self.fenced(outside, auth, move |root, access| {
+			let committed = access.committed;
+			Ok((inspect_space(root, auth, access, shared)?, committed))
+		})
+		.await
+	}
+
 	/// Bind this directory alone to the Run's Pod. A lease takeover gets a
 	/// fresh directory, so writes via a stale mount cannot reach the new one.
 	pub async fn volume(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<PathBuf> {
 		self.fenced(outside, auth, move |root, _| {
 			current(root, auth)?
-				.filter(|p| *p == live(root, auth))
+				.filter(|generation| *generation == auth.generation)
+				.map(|generation| live(root, generation))
 				.ok_or_else(|| io::Error::other("Scratch volume unavailable"))
 		})
 		.await
 	}
 }
 
-fn live(root: &Path, auth: RunAuthority) -> PathBuf {
-	root.join("live").join(auth.generation.get().to_string())
+fn live(root: &Path, generation: ExecutionGeneration) -> PathBuf {
+	root.join("live").join(generation.get().to_string())
 }
 
 // Never discover an older lease's leftover volume by scanning the filesystem.
-fn current(root: &Path, auth: RunAuthority) -> io::Result<Option<PathBuf>> {
+fn current(root: &Path, auth: RunAuthority) -> io::Result<Option<ExecutionGeneration>> {
 	let generation: ExecutionGeneration = match fs::read(root.join("current")) {
 		Ok(bytes) => serde_json::from_slice(&bytes)?,
 		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -134,8 +166,7 @@ fn current(root: &Path, auth: RunAuthority) -> io::Result<Option<PathBuf>> {
 	if generation > auth.generation || generation == ExecutionGeneration::FIRST {
 		return Err(io::Error::other("invalid Scratch generation"));
 	}
-	let path = root.join("live").join(generation.get().to_string());
-	Ok(path.try_exists()?.then_some(path))
+	Ok(live(root, generation).try_exists()?.then_some(generation))
 }
 
 fn install(
@@ -144,7 +175,7 @@ fn install(
 	source: Option<&Path>,
 	expected: Option<&str>,
 ) -> io::Result<()> {
-	let destination = live(root, auth);
+	let destination = live(root, auth.generation);
 	fs::create_dir_all(root.join("live"))?;
 	let pending = root.join(format!("mount-{}", Uuid::new_v4()));
 	fs::create_dir(&pending)?;
@@ -165,8 +196,12 @@ fn install(
 	fs::rename(marker, root.join("current"))
 }
 
+fn manifest_path(root: &Path, id: Uuid) -> PathBuf {
+	root.join("manifests").join(id.to_string())
+}
+
 fn manifest(root: &Path, id: Uuid) -> io::Result<Manifest> {
-	let bytes = fs::read(root.join("manifests").join(id.to_string()))?;
+	let bytes = fs::read(manifest_path(root, id))?;
 	serde_json::from_slice(&bytes).map_err(Into::into)
 }
 
@@ -186,13 +221,26 @@ fn open_lock(path: &Path) -> io::Result<File> {
 	Ok(lock)
 }
 
-fn inspect_space(root: &Path, auth: RunAuthority, access: Access) -> io::Result<Volume> {
-	if let Some(volume) = current(root, auth)? {
-		if volume != live(root, auth) {
+fn inspect_space(
+	root: &Path,
+	auth: RunAuthority,
+	access: Access,
+	shared: bool,
+) -> io::Result<Volume> {
+	if let Some(generation) = current(root, auth)? {
+		if generation == auth.generation {
+			return Ok(Volume::Present);
+		}
+		let volume = live(root, generation);
+		// Of several Pods, only the one with the previous lease has the latest
+		// files. An older volume would hide the work done elsewhere since.
+		if !shared || generation.get() + 1 == auth.generation.get() {
 			install(root, auth, Some(&volume), None)?;
 			fs::remove_dir_all(volume)?;
+			return Ok(Volume::Present);
 		}
-		return Ok(Volume::Present);
+		fs::remove_file(root.join("current"))?;
+		fs::remove_dir_all(volume)?;
 	}
 	let mut copies = Vec::new();
 	let mut next = access.committed;
@@ -241,11 +289,11 @@ fn checkpoint_space(
 	auth: RunAuthority,
 	access: Access,
 	through_step: u64,
-) -> io::Result<Archive> {
-	let volume = live(root, auth);
-	if current(root, auth)?.as_ref() != Some(&volume) {
+) -> io::Result<Manifest> {
+	if current(root, auth)? != Some(auth.generation) {
 		return Err(io::Error::other("Scratch volume unavailable"));
 	}
+	let volume = live(root, auth.generation);
 	let id = Uuid::new_v4();
 	let destination = archive(root, id);
 	fs::create_dir_all(root.join("archives"))?;
@@ -257,17 +305,14 @@ fn checkpoint_space(
 			space: access.space,
 			execution_generation: auth.generation,
 			through_step,
-			sha256: sha256.clone(),
+			sha256,
 			saved_at: access.now,
 		},
 		previous: access.committed,
 	};
 	fs::create_dir_all(root.join("manifests"))?;
-	fs::write(
-		root.join("manifests").join(id.to_string()),
-		serde_json::to_vec(&manifest)?,
-	)?;
-	Ok(Archive { id, sha256 })
+	fs::write(manifest_path(root, id), serde_json::to_vec(&manifest)?)?;
+	Ok(manifest)
 }
 
 fn purge_space(root: &Path, lock: File) -> io::Result<()> {
@@ -281,10 +326,19 @@ fn purge_space(root: &Path, lock: File) -> io::Result<()> {
 #[async_trait]
 impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 	async fn inspect(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<Volume> {
-		self.fenced(outside, auth, move |root, access| {
-			inspect_space(root, auth, access)
-		})
-		.await
+		let (volume, committed) = self.local(outside, auth).await?;
+		let (Some(blobs), Volume::Lost(copies)) = (&self.blobs, &volume) else {
+			return Ok(volume);
+		};
+		let intact = copies
+			.iter()
+			.find(|(copy, measured)| copy.sha256 == *measured)
+			.map(|(copy, _)| copy.id);
+		if intact == committed {
+			return Ok(volume);
+		}
+		self.fetch(outside, auth, &**blobs, intact).await?;
+		Ok(self.local(outside, auth).await?.0)
 	}
 
 	async fn mount(
@@ -293,6 +347,16 @@ impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 		auth: RunAuthority,
 		copy: Option<&ScratchCheckpoint>,
 	) -> Result<()> {
+		if let (Some(blobs), Some(copy)) = (&self.blobs, copy) {
+			let (root, id) = (self.directory(copy.space), copy.id);
+			let saved = disk(outside, move || {
+				Ok(manifest_path(&root, id).try_exists()? && archive(&root, id).try_exists()?)
+			})
+			.await?;
+			if !saved {
+				self.fetch(outside, auth, &**blobs, None).await?;
+			}
+		}
 		let copy = copy.cloned();
 		self.fenced(outside, auth, move |root, access| {
 			if copy.as_ref().map(|c| c.id) != access.committed || current(root, auth)?.is_some() {
@@ -326,25 +390,39 @@ impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 		auth: RunAuthority,
 		through_step: u64,
 	) -> Result<Archive> {
-		self.fenced(outside, auth, move |root, access| {
-			checkpoint_space(root, auth, access, through_step)
-		})
-		.await
+		let upload = self.blobs.is_some();
+		let (saved, package) = self
+			.fenced(outside, auth, move |root, access| {
+				let manifest = checkpoint_space(root, auth, access, through_step)?;
+				let package = upload.then(|| Package::of(root, &manifest)).transpose()?;
+				let ScratchCheckpoint { id, sha256, .. } = manifest.checkpoint;
+				Ok((Archive { id, sha256 }, package))
+			})
+			.await?;
+		if let (Some(blobs), Some(package)) = (&self.blobs, package) {
+			self.publish(outside, auth, &**blobs, package).await?;
+		}
+		Ok(saved)
 	}
 
 	async fn purge(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
 		let lock = self.lock(outside, space).await?;
-		self.repository
+		let stored = self
+			.repository
 			.transact(outside, space.workspace_id, move |state, _| {
 				let run = state.task(space.task_id)?.run(space.run_id)?;
 				if run.scratch_to_delete() != Some(space) {
 					return Err(denied());
 				}
-				Ok(())
+				blobs::catalogue(state, space)
 			})
 			.await?;
 		let root = self.directory(space);
-		disk(outside, move || purge_space(&root, lock)).await
+		disk(outside, move || purge_space(&root, lock)).await?;
+		if let Some(blobs) = &self.blobs {
+			self.forget(outside, space, &**blobs, stored).await?;
+		}
+		Ok(())
 	}
 }
 
