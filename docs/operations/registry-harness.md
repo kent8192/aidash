@@ -9,8 +9,8 @@
    same Message ID, replies, attachments, and unread state. Check current
    Work Claims and published Artifact versions alongside the Messages.
 4. Check the next turn after a tool result. A mention or question should
-   appear separately from the result. Confirm stops, loss of membership,
-   and spending limits take effect even when the Run reads no Notice.
+   appear separately from the result. Confirm that stops and loss of
+   membership take effect even when the Run reads no Notice.
 5. Inspect automatic context on startup and recovery. Exclude Workspace
    Memory titles, bodies, and summaries. An explicit `memory_lookup`
    rechecks access and source availability. See [Memory recovery](home-ledger-recovery.md).

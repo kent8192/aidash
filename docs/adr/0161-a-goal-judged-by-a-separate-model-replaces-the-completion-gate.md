@@ -6,6 +6,8 @@
 
 Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). The Goal judge considers command and publication results without a mechanical veto.
 
+Amended by [the 2026-12-30 amendment to ADR 0143](0143-the-only-brakes-on-agents-are-authority-consent-budgets-and-peoples-approvals.md#amendment-2026-12-30). A Goal judge's calls are recorded as spending, and no money Budget limits or stops them.
+
 ## Context
 
 The Completion Gate runs deterministic Checks against a registered Working Area.

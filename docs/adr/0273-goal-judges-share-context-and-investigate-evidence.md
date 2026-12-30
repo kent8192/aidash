@@ -6,6 +6,8 @@ status: accepted
 
 Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Evidence Requirements, Evidence Wait and proof-only Judgment Holds end. Missing observations or unprovable facts escalate to the Conductor or requester instead of looping or blocking on mandatory proof checks.
 
+Amended by [the 2026-12-30 amendment to ADR 0143](0143-the-only-brakes-on-agents-are-authority-consent-budgets-and-peoples-approvals.md#amendment-2026-12-30). No money Budget limits a judgment. The amendment does not change the dispatch and time allowances below.
+
 [Issue #2607](https://github.com/kent8192/aidash/issues/2607) tracks adoption.
 This decision amends ADRs 0161 and 0211 for newly started work.
 

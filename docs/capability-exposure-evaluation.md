@@ -31,10 +31,9 @@ separate fail-closed guard, documented in
 [the native cache runbook](evaluation/native-cache-runbook.md).
 
 [#122](https://github.com/kent8192/aidash/issues/122) requires an opt-in real
-hard spend ceiling before live-model evaluation. Aidash's recorded-spend
-Budget can overshoot when a call is already in flight, and unpriced calls
-cannot reach the limit; a polling timeout or a denied synthetic tool call is
-not a hard model-spend ceiling either. Re-enabling live execution therefore
+hard spend ceiling before live-model evaluation. Aidash records spending and
+sets no money limit. A polling timeout or a denied synthetic tool call is not
+a hard model-spend ceiling either. Re-enabling live execution therefore
 requires a verified provider-side or equivalent independently enforced
 ceiling, isolated authorized credentials and Tenant, matched limits across
 both variants, and confirmed cancellation. No such mechanism is asserted by

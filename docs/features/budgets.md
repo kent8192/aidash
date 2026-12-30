@@ -1,27 +1,66 @@
-# Budgets
+# Spending and token usage
 
-The Owner sets a monthly spending limit for the [Workspace](workspaces.md).
-A Task can have a lower limit. A Task without its own limit still uses the
-Workspace Budget. The same rules apply to work started by a [Duty](duties.md).
+Aidash records what each model call used and shows the totals. It sets no
+money limit on a Tenant, a [Workspace](workspaces.md), a
+[Task](shared-tasks.md), or a [Duty](duties.md). It reserves no money before
+a call, and no Run waits for money.
 
-All Runs on the Task share its allowance. Adding a specialist, replacing a
-participant, or recovering a Run leaves the remaining balance unchanged.
-The Workspace also pays for the independent [Goal Judge](goals.md) and
-for Dreaming. A Shared Workspace cannot draw on a Member's personal account.
+## Set a spending limit
 
-## Reservations and charges
+Set the limit in the provider account that issued the API key. Every
+Workspace that can use the key's [Connection](connections-and-plugins.md)
+spends from that account. A personal subscription follows the limits of its
+plan.
 
-Before sending a model request, Aidash reserves the estimated maximum cost
-against every applicable limit. It keeps enough room for Goal judgment.
-If a limit prevents the request, paid work waits and releases idle Slots.
-Reaching a limit never completes the Task.
+Inside Aidash, the limits on concurrent Runs, judgment attempts, review
+rounds, and Slots bound the work. You can stop a Task at any time.
 
-Aidash settles the actual usage once against the original attempt. A late
-receipt still counts after a Run ends or a Worker loses its lease. Unused
-funds become available only when the outcome is known. Expiry of a
-[Work Claim](shared-tasks.md#work-claims) cannot cancel a pending charge.
+## What counts
 
-For example, if one Run sends a request and a second Run takes over the
-work, the reservation stays with the first attempt. The charge appears
-once when the receipt arrives. Read Workspace usage with
-`GET /api/workspaces/{ws}/usage`.
+Aidash writes down an Inference attempt before each model call leaves. The
+attempt belongs to the Run that made the call. Calls by replacement
+participants, the [Goal Judge](goals.md), and Dreaming all count. Dreaming
+counts for the Workspace and the Tenant, and not for the completed Task.
+
+The provider's receipt settles the reported cost and token usage once
+against the original attempt. A repeated receipt changes nothing. A late
+receipt still counts after the Run ends, a Worker loses its lease, or a
+[Work Claim](shared-tasks.md#work-claims) expires.
+
+For example, one Run sends a request and a second Run takes over the work.
+When the receipt arrives, the charge appears once, under the first attempt.
+It counts in the UTC month in which that attempt began.
+
+## Known, included, and unknown costs
+
+Each attempt has a `payment` value that says how the call is paid for.
+
+| `payment`     | Meaning                                                                          | How it counts                                                                                                          |
+| ------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `metered`     | The provider charges the key of a Connection for the call.                       | A reported cost adds to `spent_nanocredits`. A finished call without a reported cost adds one to `unknown_cost_calls`. |
+| `included`    | A subscription covers the call, or the model endpoint needs no key.              | The call adds one to `included_calls`. Aidash shows **Included in plan**.                                              |
+| `per_request` | The row is a turn of an External Agent whose model requests have their own rows. | The turn adds no cost, so nothing counts twice.                                                                        |
+
+Aidash shows **Unknown** for a call without a price. When
+`unknown_cost_calls` is above zero, the real cost can be higher than
+`spent_nanocredits`. Compare the total with the provider's invoice.
+
+## Read the totals
+
+`GET /api/workspaces/{ws}/usage` returns the current month for the
+Workspace, a total for each Task, and this month's attempts. A Task total
+covers the whole Task, even if it began in an earlier month.
+`GET /api/tenants/{id}` returns the current month for the whole Tenant in
+`usage_summary`.
+
+Every total has the same fields. One credit is 1,000,000,000 nanocredits.
+
+```json
+{
+  "spent_nanocredits": 1250000000,
+  "unknown_cost_calls": 1,
+  "included_calls": 12,
+  "input_tokens": 482000,
+  "output_tokens": 36500
+}
+```

@@ -2,8 +2,8 @@
 
 Use a Personal Workspace for private work. Create a Shared Workspace when
 you want other people to read and use the results. All participants in a
-[Task](shared-tasks.md) use that Workspace's files, service Connections,
-Memory, and [Budget](budgets.md).
+[Task](shared-tasks.md) use that Workspace's files, service Connections, and
+Memory. Their model calls count toward its [spending](budgets.md).
 
 ## Who can see the work
 
@@ -19,8 +19,8 @@ should see only future work, create a separate Workspace.
 
 Both the Owner and Members can start Tasks, work with files, and use Agents
 and Skills. Only the Owner manages membership, Connections, credentials,
-spending limits, and Dreaming. The Owner can transfer ownership or delete
-the Workspace. Using a Connection does not reveal its credentials or make
+and Dreaming. The Owner can transfer ownership or delete the Workspace.
+Using a Connection does not reveal its credentials or make
 any Member's personal account available.
 
 ## Data isolation
@@ -53,8 +53,8 @@ enable it by default. In a Shared Workspace the Owner must opt in. Dreaming
 excludes private working files and credentials. It keeps sources that can
 be withdrawn separately in separate notes. Before saving, it checks the
 source, note revision, and deletion state so a delayed summary cannot undo
-an edit or restore a deleted note. If funds or a model Connection are
-unavailable, learning waits and the Task stays closed.
+an edit or restore a deleted note. If no permitted model Connection is
+available, learning waits and the Task stays closed.
 
 ## Collections and Scripts
 

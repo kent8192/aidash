@@ -6,11 +6,12 @@ The input cannot replace the Requester, change the Goal, or grant access.
 
 ## Activation
 
-An Agent can draft a Duty. The Requester reviews its purpose, frequency,
-Connections, and [Budget](budgets.md) before enabling it. The Owner can
-stop it. If the Requester leaves the Workspace, activity stops until
-someone explicitly takes over and resumes the Duty. A pending event cannot
-use the departed Requester's access.
+An Agent can draft a Duty. The Requester reviews its purpose, frequency, and
+Connections before enabling it. A Duty has no money limit. Its Tasks count
+toward the Workspace's [spending](budgets.md). The Owner can stop it. If the
+Requester leaves the Workspace, activity stops until someone explicitly
+takes over and resumes the Duty. A pending event cannot use the departed
+Requester's access.
 
 The Workspace API uses `/api/workspaces/{ws}/duties` to list or create
 Duties. Append `/{id}/enable`, `/{id}/stop`, or `/{id}/takeover` to that
