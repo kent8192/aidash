@@ -1,6 +1,6 @@
 use super::*;
-use crate::test_support::participants;
-use aidash_domain::duties::scripts::Watcher;
+use crate::test_support::{add_person, connect, in_tenant, participants};
+use aidash_domain::{TenantRole, duties::scripts::Watcher};
 use chrono::Duration;
 
 fn definition() -> Definition {
@@ -19,19 +19,8 @@ fn event(key: &str) -> EventInput {
 }
 
 fn connection(state: &mut WorkspaceState) -> ExactCall {
-	let id = Uuid::new_v4().into();
-	state
-		.add_connection(
-			state.workspace.owner_identity_id,
-			ConnectionScope {
-				connection_id: id,
-				workspace_id: state.workspace.id,
-				destinations: ["example.org".into()].into(),
-				operations: ["read".into(), "send".into()].into(),
-				revoked_at: None,
-			},
-		)
-		.unwrap();
+	let now = DateTime::UNIX_EPOCH;
+	let id = connect(state, "mail", &["example.org"], &["read", "send"], now);
 	ExactCall::new(id, "example.org", "read", "inbox", &json!({})).unwrap()
 }
 
@@ -40,7 +29,7 @@ fn explicit_wait_precedes_filter_and_does_not_consume_an_earlier_event() {
 	let now = DateTime::UNIX_EPOCH;
 	let (mut state, leases) = participants(1, now);
 	let auth = leases[0];
-	let owner = state.workspace.owner_identity_id;
+	let owner = state.tenant.owner_identity_id;
 	let def = Definition {
 		filter_script_tool_id: Some(Uuid::new_v4()),
 		..definition()
@@ -96,7 +85,7 @@ fn busy_queue_preserves_history_and_only_combines_matching_keys_on_request() {
 	let now = DateTime::UNIX_EPOCH;
 	for coalesce_by_key in [false, true] {
 		let (mut state, leases) = participants(1, now);
-		let owner = state.workspace.owner_identity_id;
+		let owner = state.tenant.owner_identity_id;
 		let def = Definition {
 			coalesce_by_key,
 			..definition()
@@ -162,13 +151,9 @@ fn busy_queue_preserves_history_and_only_combines_matching_keys_on_request() {
 fn requester_departure_stops_work_until_a_new_review_and_invalidates_the_grant() {
 	let now = DateTime::UNIX_EPOCH;
 	let (mut state, leases) = participants(1, now);
-	let owner = state.workspace.owner_identity_id;
+	let owner = state.tenant.owner_identity_id;
 	let agents = state.tasks[&leases[0].task_id].agents.clone();
-	let member = Uuid::new_v4().into();
-	let (_, token) = state.invite(owner, "colleague".into(), true, now).unwrap();
-	state
-		.accept_invitation(member, "colleague", &token, true, now)
-		.unwrap();
+	let member = add_person(&mut state, TenantRole::Member, now);
 	let call = connection(&mut state);
 	let def = definition();
 	let id = state
@@ -189,7 +174,10 @@ fn requester_departure_stops_work_until_a_new_review_and_invalidates_the_grant()
 	);
 	state.grant_advance_consent(owner, id, grant, now).unwrap();
 	state.record_event(id, event("pending"), None, now).unwrap();
-	state.remove_member(owner, member, now).unwrap();
+	in_tenant(&mut state, now, |tenant| {
+		tenant.remove_member(owner, member, now)
+	})
+	.unwrap();
 	assert_eq!(state.duties.advance_consents[0].revoked_at, Some(now));
 	assert_eq!(state.duties.due(&state.tasks, now), 0);
 	assert!(state.deliver_duty(id, &agents, None, now).is_err());
@@ -207,7 +195,7 @@ fn malformed_watcher_output_settles_once_and_the_next_poll_can_start_work() {
 	let now = DateTime::UNIX_EPOCH;
 	let (mut state, leases) = participants(1, now);
 	let call = connection(&mut state);
-	let owner = state.workspace.owner_identity_id;
+	let owner = state.tenant.owner_identity_id;
 	let agents = state.tasks[&leases[0].task_id].agents.clone();
 	let def = Definition {
 		trigger: Trigger::Poll(Watcher {

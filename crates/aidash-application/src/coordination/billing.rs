@@ -1,8 +1,13 @@
-//! The adapter serializes reservations on the Workspace, not just on a Run.
+//! The adapter serializes reservations on the Tenant, not just on a Run.
 use super::*;
-use aidash_domain::budgets::{Allowance, BudgetMonth, NewReservation, Purpose, Reserved, Room};
-
-use aidash_domain::{ids::ConnectionId, provider::usage::ReportedUsage};
+use crate::registry::Payer;
+use aidash_domain::{
+	budgets::{
+		Allowance, BudgetMonth, Budgets, NewReservation, Purpose, ReservationState, Reserved,
+		TaskBudget, TenantBudget, WorkspaceBudget,
+	},
+	provider::usage::ReportedUsage,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InferenceRoute {
@@ -20,16 +25,68 @@ pub struct InferenceUsage {
 	pub cache_read_tokens: Option<u64>,
 }
 
-fn account<'a>(mut allowance: Allowance, rows: impl Iterator<Item = &'a Reservation>) -> Allowance {
-	for row in rows {
-		let (spent, reserved) = row.counts();
-		allowance.spent_nanocredits = allowance.spent_nanocredits.saturating_add(spent);
-		allowance.reserved_nanocredits = allowance.reserved_nanocredits.saturating_add(reserved);
-	}
-	allowance
+/// What counts against a Budget: of one month for a Workspace or a whole Tenant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spending {
+	pub settled_nanocredits: i64,
+	pub reserved_nanocredits: i64,
+	/// What the open Tasks keep for their Goal judges.
+	pub judge_headroom_nanocredits: i64,
 }
+
+impl Spending {
+	fn of<'a>(
+		rows: impl Iterator<Item = &'a Reservation>,
+		judge_headroom_nanocredits: i64,
+	) -> Self {
+		rows.fold(
+			Self {
+				judge_headroom_nanocredits,
+				..Self::default()
+			},
+			|sum, row| {
+				let (settled_nanocredits, reserved_nanocredits) = row.counts();
+				sum.and(Self {
+					settled_nanocredits,
+					reserved_nanocredits,
+					judge_headroom_nanocredits: 0,
+				})
+			},
+		)
+	}
+
+	pub fn and(self, other: Self) -> Self {
+		self.with(other, i64::saturating_add)
+	}
+
+	fn without(self, part: Self) -> Self {
+		self.with(part, |all, part| all.saturating_sub(part).max(0))
+	}
+
+	fn with(self, other: Self, combine: fn(i64, i64) -> i64) -> Self {
+		Self {
+			settled_nanocredits: combine(self.settled_nanocredits, other.settled_nanocredits),
+			reserved_nanocredits: combine(self.reserved_nanocredits, other.reserved_nanocredits),
+			judge_headroom_nanocredits: combine(
+				self.judge_headroom_nanocredits,
+				other.judge_headroom_nanocredits,
+			),
+		}
+	}
+
+	pub fn under(self, limit_nanocredits: Option<i64>) -> Allowance {
+		Allowance {
+			limit_nanocredits,
+			spent_nanocredits: self.settled_nanocredits,
+			reserved_nanocredits: self.reserved_nanocredits,
+			judge_headroom_nanocredits: self.judge_headroom_nanocredits,
+		}
+	}
+}
+
 impl WorkspaceState {
-	pub fn allowance(&self, now: DateTime<Utc>) -> Allowance {
+	/// What this Workspace counts this month.
+	pub fn spending(&self, now: DateTime<Utc>) -> Spending {
 		let month = BudgetMonth::of(now);
 		let headroom = self
 			.tasks
@@ -37,32 +94,62 @@ impl WorkspaceState {
 			.filter(|s| s.task.status.is_open())
 			.map(|s| s.task.judge_headroom_nanocredits)
 			.fold(0i64, i64::saturating_add);
-		account(
-			Allowance {
-				limit_nanocredits: self.workspace.monthly_budget_nanocredits,
-				judge_headroom_nanocredits: headroom,
-				..Allowance::UNLIMITED
-			},
+		Spending::of(
 			self.reservations.values().filter(|r| r.month == month),
+			headroom,
 		)
 	}
+	/// What of this the Tenant counts. A Task may keep any amount for its judges, but they cannot
+	/// spend more than is left of the Workspace's own Budget.
+	pub fn tenant_share(&self, now: DateTime<Utc>) -> Spending {
+		let own = self.spending(now);
+		let left = self.workspace.monthly_budget_nanocredits.map(|limit| {
+			limit
+				.saturating_sub(own.settled_nanocredits)
+				.saturating_sub(own.reserved_nanocredits)
+				.max(0)
+		});
+		Spending {
+			judge_headroom_nanocredits: left.map_or(own.judge_headroom_nanocredits, |left| {
+				own.judge_headroom_nanocredits.min(left)
+			}),
+			..own
+		}
+	}
+	/// Take in what the whole Tenant counts this month, with the part of this Workspace as it is
+	/// stored. What changes here from now on is added to the rest.
+	pub fn share_tenant_spending(&mut self, tenant: Spending, now: DateTime<Utc>) {
+		self.elsewhere = tenant.without(self.tenant_share(now));
+	}
 	pub fn task_allowance(&self, task: &Task) -> Allowance {
-		account(
-			Allowance {
-				limit_nanocredits: task.budget_limit_nanocredits,
-				judge_headroom_nanocredits: task.judge_headroom_nanocredits,
-				..Allowance::UNLIMITED
-			},
+		Spending::of(
 			self.reservations
 				.values()
 				.filter(|r| r.task_id == task.id && r.purpose != Purpose::Dreaming),
+			task.judge_headroom_nanocredits,
 		)
+		.under(task.budget_limit_nanocredits)
 	}
-	pub(super) fn room(&self, id: TaskId, now: DateTime<Utc>) -> Result<Room> {
-		Ok(Room::left(
-			&self.allowance(now),
-			&self.task_allowance(&self.task(id)?.task),
-		))
+	/// The Budgets around every call of this month, before that of a Task.
+	pub fn month_budgets(&self, now: DateTime<Utc>) -> Budgets {
+		Budgets {
+			tenant: TenantBudget(
+				self.tenant_share(now)
+					.and(self.elsewhere)
+					.under(self.tenant.monthly_budget_nanocredits),
+			),
+			workspace: Some(WorkspaceBudget(
+				self.spending(now)
+					.under(self.workspace.monthly_budget_nanocredits),
+			)),
+			task: None,
+		}
+	}
+	pub fn budgets(&self, task: &Task, now: DateTime<Utc>) -> Budgets {
+		Budgets {
+			task: Some(TaskBudget(self.task_allowance(task))),
+			..self.month_budgets(now)
+		}
 	}
 	/// Only Fresh authorizes sending. The original Run and month retain the charge
 	/// across lease changes, Task termination and transport recovery.
@@ -76,12 +163,20 @@ impl WorkspaceState {
 			return Err(Error::Invalid("Missing inference model".into()));
 		}
 		let id = new.attempt_id;
-		if let Some(saved) = self.inference_usage.get(&id) {
-			if saved.route != route {
+		match self.inference_usage.get(&id) {
+			Some(saved) if saved.route != route => {
 				return Err(Error::Conflict("Inference route changed".into()));
 			}
-		} else if let Some(id) = route.connection_id {
-			self.require_connection(id)?;
+			Some(_) => {}
+			None => {
+				let payer = match self.payer(self.admit(new.authority, now)?)? {
+					Payer::Connection { connection, .. } => Some(connection.id()),
+					Payer::Subscription(_) | Payer::Nobody => None,
+				};
+				if payer != route.connection_id {
+					return Err(denied());
+				}
+			}
 		}
 		let result = self.reserve(new, now)?;
 		if matches!(result, Reserved::Fresh(_)) {
@@ -104,7 +199,6 @@ impl WorkspaceState {
 		report: ReportedUsage,
 		now: DateTime<Utc>,
 	) -> Result<bool> {
-		use aidash_domain::budgets::ReservationState;
 		let attempt = self.attempt_mut(id)?;
 		if attempt.state == ReservationState::Completed {
 			return Ok(false);
@@ -133,26 +227,22 @@ impl WorkspaceState {
 	pub(crate) fn reserve(&mut self, new: NewReservation, now: DateTime<Utc>) -> Result<Reserved> {
 		let auth = new.authority;
 		let run = self.admit(auth, now)?;
-		if new.purpose != Purpose::from(run.role_kind) {
+		if new.purpose != Purpose::from(run.role_kind) || new.tenant_id != self.tenant.id {
 			return Err(denied());
 		}
 		let existing = self.reservations.get(&new.attempt_id);
-		let workspace = self.allowance(now);
-		let task = (new.purpose != Purpose::Dreaming)
-			.then(|| self.task_allowance(&self.tasks[&auth.task_id].task));
-		let cost = new.estimate_nanocredits;
+		let budgets = self.budgets(&self.tasks[&auth.task_id].task, now);
 		if existing.is_none()
-			&& (!workspace.has_room(new.purpose, cost)
-				|| task.is_some_and(|t| !t.has_room(new.purpose, cost)))
+			&& let Err(refusal) = budgets.admit(new.purpose, new.estimate_nanocredits)
 		{
 			return Err(Error::BudgetExhausted {
 				stop: false,
-				message: "Insufficient allowance for this dispatch".into(),
+				message: refusal.to_string(),
 			});
 		}
-		let reserved = Reservation::take(existing, new, &workspace, task.as_ref(), now)?;
+		let reserved = Reservation::take(existing, new, &budgets, now)?;
 		if let Reserved::Fresh(row) = &reserved {
-			if row.purpose == Purpose::Judgment {
+			if row.purpose == Purpose::GoalJudge {
 				let s = self.task_mut(auth.task_id)?;
 				let attempt = s
 					.judgments
@@ -174,7 +264,6 @@ impl WorkspaceState {
 	/// A dispatch that outlived its execution may have reached the provider.
 	/// Keep its reservation until the provider reports the actual charge.
 	pub fn reconcile_stale_dispatches(&mut self, now: DateTime<Utc>) -> Result<Vec<AttemptId>> {
-		use aidash_domain::budgets::ReservationState;
 		let mut outstanding = Vec::new();
 		for row in self.reservations.values() {
 			if row.workspace_id != self.workspace.id {
@@ -183,11 +272,7 @@ impl WorkspaceState {
 			if row.state != ReservationState::Dispatched {
 				continue;
 			}
-			let run = self.task(row.task_id)?.run(row.run_id)?;
-			if run.phase != aidash_domain::RunPhase::Running
-				|| run.lease_has_expired(now)
-				|| run.execution_generation != row.execution_generation
-			{
+			if !still_calls(self.task(row.task_id)?.run(row.run_id)?, row, now) {
 				outstanding.push(row.attempt_id);
 			}
 		}
@@ -225,4 +310,11 @@ impl WorkspaceState {
 		}
 		Ok(())
 	}
+}
+
+/// Whether the execution of `run` that made the call of `row` still holds its lease.
+pub(super) fn still_calls(run: &TaskRun, row: &Reservation, now: DateTime<Utc>) -> bool {
+	run.phase == aidash_domain::RunPhase::Running
+		&& !run.lease_has_expired(now)
+		&& run.execution_generation == row.execution_generation
 }

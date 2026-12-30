@@ -13,6 +13,8 @@ use std::time::Duration;
 use test_support::{FakeSessions, Listed, listed_tool};
 use tokio::time::Instant;
 
+const TENANT: TenantId = TenantId::new(Uuid::from_u128(1));
+
 fn servers(names: &[&str]) -> serde_json::Value {
 	names
 		.iter()
@@ -70,6 +72,7 @@ async fn pin_for_run(
 				&sessions,
 				authority(snapshot, run),
 				snapshot,
+				TENANT,
 				&saved(snapshot),
 			)
 			.await
@@ -373,7 +376,7 @@ async fn consent_relists_only_the_missing_server_and_preserves_the_other_pins() 
 				&dyn_sessions,
 				authority(&snapshot, run),
 				&snapshot,
-				&saved(&snapshot),
+				(TENANT, &saved(&snapshot)),
 				&pinned,
 				resource,
 			)
@@ -580,14 +583,14 @@ fn authority(snapshot: &BindingSnapshot, run: Uuid) -> RunAuthority {
 	}
 }
 
-fn saved(snapshot: &BindingSnapshot) -> Vec<WorkspacePlugin> {
+fn saved(snapshot: &BindingSnapshot) -> Vec<TenantPlugin> {
 	agent_bindings(snapshot)
 		.unwrap()
 		.agent_plugins
 		.into_iter()
-		.map(|package| WorkspacePlugin {
+		.map(|package| TenantPlugin {
 			id: Uuid::new_v4().into(),
-			workspace_id: snapshot.workspace_id,
+			tenant_id: TENANT,
 			package,
 			saved_by: Some(Uuid::new_v4().into()),
 			enabled: true,
@@ -609,14 +612,14 @@ async fn a_snapshot_alone_never_enables_a_plugin() {
 	plugins[0].enabled = false;
 	crate::OutsideTx::test_root(async |outside| {
 		assert!(
-			super::pin_for_run(outside, &host, by, &snapshot, &plugins)
+			super::pin_for_run(outside, &host, by, &snapshot, TENANT, &plugins)
 				.await
 				.is_err()
 		);
 		plugins[0].enabled = true;
-		plugins[0].workspace_id = Uuid::new_v4().into();
+		plugins[0].tenant_id = Uuid::new_v4().into();
 		assert!(
-			super::pin_for_run(outside, &host, by, &snapshot, &plugins)
+			super::pin_for_run(outside, &host, by, &snapshot, TENANT, &plugins)
 				.await
 				.is_err()
 		);

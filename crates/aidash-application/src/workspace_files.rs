@@ -90,6 +90,16 @@ impl Upload {
 			|(blob, _)| blob.storage_key(),
 		)
 	}
+
+	/// Whether [`reap_uploads`](WorkspaceState::reap_uploads) has something to drop here: the
+	/// pieces of a completed upload, or all of an abandoned one. No writer outlives the expiry.
+	pub(crate) fn cleanup_due(&self, now: DateTime<Utc>) -> bool {
+		if self.completed.is_some() {
+			!self.parts.is_empty()
+		} else {
+			self.expires_at <= now
+		}
+	}
 }
 
 pub struct NewUpload {
@@ -363,16 +373,15 @@ impl WorkspaceState {
 	pub fn reap_uploads(&mut self, now: DateTime<Utc>) -> Vec<Blob> {
 		let mut unused = Vec::new();
 		self.files.uploads.retain(|_, row| {
-			if row.workspace_id != self.workspace.id {
+			if row.workspace_id != self.workspace.id || !row.cleanup_due(now) {
 				return true;
 			}
 			if let Some((assembled, _)) = &row.completed {
 				unused.extend(row.parts.drain(..).filter(|part| part != assembled));
-			} else if row.expires_at <= now && row.writer.is_none_or(|(_, until)| until <= now) {
-				unused.append(&mut row.parts);
-				return false;
+				return true;
 			}
-			true
+			unused.append(&mut row.parts);
+			false
 		});
 		unused
 	}

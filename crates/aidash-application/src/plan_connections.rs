@@ -23,7 +23,7 @@ use aidash_domain::plan_connections::{
 	self as domain, Callback, CallbackResult, Failure, Pin, PlanConnection, PlanModel, Scope, State,
 };
 use aidash_domain::provider_credentials::Provider;
-use aidash_domain::{WorkspaceId, ids::IdentityId};
+use aidash_domain::{TenantId, ids::IdentityId};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use secrecy::{ExposeSecret, SecretString};
@@ -283,8 +283,9 @@ pub trait Authorization: Send + Sync {
 /// HTTP call.
 #[async_trait]
 pub trait Repository: Send + Sync {
-	/// Check the current Run lease, pinned personal account and Workspace ownership
-	/// together, before a provider call can spend this Plan.
+	/// Check the current Run lease, pinned personal account and that the Run's
+	/// Workspace belongs to the owner's Personal Tenant together, before a
+	/// provider call can spend this Plan.
 	async fn check_run(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -535,10 +536,10 @@ pub enum Outcome {
 #[schemars(rename = "PlanConnectionMetadata")]
 pub struct Metadata {
 	pub id: Uuid,
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
 	pub owner_identity_id: IdentityId,
 	pub provider: Provider,
-	/// Effective state of the Personal Workspace connection.
+	/// Effective state of the Personal Tenant's connection.
 	pub state: State,
 	pub connected_at: DateTime<Utc>,
 	pub refreshed_at: Option<DateTime<Utc>>,
@@ -550,7 +551,7 @@ impl From<&PlanConnection> for Metadata {
 	fn from(value: &PlanConnection) -> Self {
 		Self {
 			id: value.id,
-			workspace_id: value.workspace_id,
+			tenant_id: value.tenant_id,
 			owner_identity_id: value.owner_identity_id,
 			provider: value.provider,
 			state: value.state,
@@ -584,7 +585,7 @@ struct Stored {
 /// receipt from attaching to a reconnect or another identity's grant.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RefreshIntent {
-	workspace_id: WorkspaceId,
+	tenant_id: TenantId,
 	owner_identity_id: IdentityId,
 	connection: Uuid,
 	revision: i64,
@@ -593,7 +594,7 @@ struct RefreshIntent {
 impl RefreshIntent {
 	fn for_row(row: &PlanConnection) -> Self {
 		Self {
-			workspace_id: row.workspace_id,
+			tenant_id: row.tenant_id,
 			owner_identity_id: row.owner_identity_id,
 			connection: row.id,
 			revision: row.revision,
@@ -762,12 +763,12 @@ pub struct Service {
 }
 
 impl Service {
-	/// Check adapter output too. Never use another Workspace's pin, even on
+	/// Check adapter output too. Never use another Tenant's pin, even on
 	/// a cleanup or recovery path that otherwise only checks the revision.
 	async fn snapshot(&self, outside: &mut crate::OutsideTx, owner: &Scope) -> Result<Snapshot> {
 		let snapshot = self.repository.read_snapshot(outside, owner).await?;
 		if snapshot.row.as_ref().is_some_and(|row| {
-			row.workspace_id != owner.workspace_id()
+			row.tenant_id != owner.tenant_id()
 				|| row.owner_identity_id != owner.owner_identity_id()
 				|| row.provider != Provider::Chatgpt
 		}) {
@@ -784,7 +785,7 @@ impl Service {
 	) -> Result<Tokens> {
 		let secret = self
 			.reader
-			.read(outside, row.workspace_id, &row.secret_resource, version)
+			.read(outside, row.tenant_id, &row.secret_resource, version)
 			.await?;
 		Tokens::open(&secret)
 	}
@@ -831,7 +832,7 @@ impl Service {
 		}
 	}
 
-	/// Only the Personal Workspace Owner can start or renew this connection.
+	/// Only the Personal Tenant Owner can start or renew this connection.
 	pub async fn check(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -984,11 +985,11 @@ impl Service {
 		let id = Uuid::now_v7();
 		let resource = self.store.plan_resource(id);
 		self.store
-			.create_plan(outside, owner.workspace_id(), id)
+			.create_plan(outside, owner.tenant_id(), id)
 			.await?;
 		let row = PlanConnection {
 			id,
-			workspace_id: owner.workspace_id(),
+			tenant_id: owner.tenant_id(),
 			owner_identity_id: owner.owner_identity_id(),
 			provider: Provider::Chatgpt,
 			client_id: client.to_owned(),
@@ -1017,7 +1018,7 @@ impl Service {
 			Ok(created) => {
 				if !created {
 					// Another registration won the owner row; remove our unused resource.
-					self.delete_resource(outside, row.workspace_id, &resource)
+					self.delete_resource(outside, row.tenant_id, &resource)
 						.await;
 				}
 				Ok(created)
@@ -1027,7 +1028,7 @@ impl Service {
 			Err(error) => match self.repository.settled_row(outside, owner).await {
 				Ok(Some(stored)) if stored.id == id => Ok(true),
 				Ok(_) => {
-					self.delete_resource(outside, row.workspace_id, &resource)
+					self.delete_resource(outside, row.tenant_id, &resource)
 						.await;
 					Err(error)
 				}
@@ -1090,7 +1091,7 @@ impl Service {
 		if !first || row.revision != 1 {
 			let versions = self
 				.store
-				.versions(outside, row.workspace_id, &row.secret_resource)
+				.versions(outside, row.tenant_id, &row.secret_resource)
 				.await?;
 			let unresolved_claim = match &snapshot.claim {
 				// The rotated pair is stored, so its grant is known and a later
@@ -1139,7 +1140,7 @@ impl Service {
 			.store
 			.add_version(
 				outside,
-				owner.workspace_id(),
+				owner.tenant_id(),
 				&row.secret_resource,
 				&Tokens::seal(issued),
 			)
@@ -1183,8 +1184,7 @@ impl Service {
 								.is_none_or(|stored| stored.revision <= row.revision)
 						}) =>
 				{
-					self.destroy_quietly(outside, row.workspace_id, &version)
-						.await;
+					self.destroy_quietly(outside, row.tenant_id, &version).await;
 					return Err(Unwritten::Refused(error));
 				}
 				// The version is or was pinned, for all this call knows. A later
@@ -1193,8 +1193,7 @@ impl Service {
 			}
 		}
 		for version in stale {
-			self.destroy_quietly(outside, row.workspace_id, &version)
-				.await;
+			self.destroy_quietly(outside, row.tenant_id, &version).await;
 		}
 		Ok(if first {
 			Outcome::Connected
@@ -1216,7 +1215,7 @@ impl Service {
 	) -> Vec<String> {
 		let Ok(versions) = self
 			.store
-			.versions(outside, row.workspace_id, &row.secret_resource)
+			.versions(outside, row.tenant_id, &row.secret_resource)
 			.await
 		else {
 			return Vec::new();
@@ -1225,7 +1224,7 @@ impl Service {
 		for version in versions {
 			let Ok(value) = self
 				.reader
-				.read(outside, row.workspace_id, &row.secret_resource, &version)
+				.read(outside, row.tenant_id, &row.secret_resource, &version)
 				.await
 			else {
 				continue;
@@ -1312,7 +1311,7 @@ impl Service {
 		Ok(Disconnection { revoked })
 	}
 
-	/// Revoke and erase the Personal Workspace's plan before deleting it.
+	/// Revoke and erase the Personal Tenant's plan before deleting it.
 	pub async fn retire(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -1349,7 +1348,7 @@ impl Service {
 		event: &'static str,
 		actor: &str,
 	) -> Result<bool> {
-		if ending.row.workspace_id != owner.workspace_id()
+		if ending.row.tenant_id != owner.tenant_id()
 			|| ending.row.owner_identity_id != owner.owner_identity_id()
 			|| ending.row.provider != Provider::Chatgpt
 			|| ending.row.id != ending.claim.connection
@@ -1416,7 +1415,7 @@ impl Service {
 		let expected_revision = row.revision;
 		let versions = self
 			.store
-			.versions(outside, row.workspace_id, &row.secret_resource)
+			.versions(outside, row.tenant_id, &row.secret_resource)
 			.await?;
 		self.retain_uncertainty(outside, &row, &versions).await?;
 		if pinned_lost && row.state != State::NeedsReconnection {
@@ -1448,7 +1447,7 @@ impl Service {
 		for version in versions {
 			if let Ok(value) = self
 				.reader
-				.read(outside, row.workspace_id, &row.secret_resource, version)
+				.read(outside, row.tenant_id, &row.secret_resource, version)
 				.await && matches!(StoredVersion::open(&value), Ok(StoredVersion::RevocationPending { revocation_unconfirmed }) if revocation_unconfirmed == row.id)
 			{
 				return Ok(());
@@ -1473,7 +1472,7 @@ impl Service {
 		for version in versions {
 			if let Ok(value) = self
 				.reader
-				.read(outside, row.workspace_id, &row.secret_resource, version)
+				.read(outside, row.tenant_id, &row.secret_resource, version)
 				.await && matches!(StoredVersion::open(&value), Ok(StoredVersion::Tokens(Stored { rotation: Some(rotation), .. })) if rotation.intent_version == intent)
 			{
 				return true;
@@ -1491,7 +1490,7 @@ impl Service {
 		self.store
 			.add_version(
 				outside,
-				row.workspace_id,
+				row.tenant_id,
 				&row.secret_resource,
 				&StoredVersion::RevocationPending {
 					revocation_unconfirmed: row.id,
@@ -1845,7 +1844,7 @@ impl Service {
 		let mut replacements = Vec::new();
 		let versions = self
 			.store
-			.versions(outside, row.workspace_id, &row.secret_resource)
+			.versions(outside, row.tenant_id, &row.secret_resource)
 			.await?;
 		let pinned_exists = row
 			.pinned_version
@@ -1857,7 +1856,7 @@ impl Service {
 			}
 			let value = match self
 				.reader
-				.read(outside, row.workspace_id, &row.secret_resource, &version)
+				.read(outside, row.tenant_id, &row.secret_resource, &version)
 				.await
 			{
 				Ok(value) => value,
@@ -1867,7 +1866,7 @@ impl Service {
 					// but keep failures for versions that still exist.
 					if !self
 						.store
-						.versions(outside, row.workspace_id, &row.secret_resource)
+						.versions(outside, row.tenant_id, &row.secret_resource)
 						.await?
 						.contains(&version)
 					{
@@ -2034,7 +2033,7 @@ impl Service {
 			.store
 			.add_version(
 				outside,
-				row.workspace_id,
+				row.tenant_id,
 				&row.secret_resource,
 				&StoredVersion::Intent {
 					refresh_intent: intent.clone(),
@@ -2060,7 +2059,7 @@ impl Service {
 			.await?
 		{
 			// Claim was lost before dispatch committed; the provider was never called.
-			self.destroy_quietly(outside, row.workspace_id, &intent_version)
+			self.destroy_quietly(outside, row.tenant_id, &intent_version)
 				.await;
 			return Err(plan_unavailable());
 		}
@@ -2109,7 +2108,7 @@ impl Service {
 				// The provider confirmed it did not rotate. A lost cleanup is
 				// conservatively treated like an interrupted request on restart.
 				self.store
-					.destroy(outside, row.workspace_id, &intent_version)
+					.destroy(outside, row.tenant_id, &intent_version)
 					.await?;
 				let _ = self
 					.repository
@@ -2189,7 +2188,7 @@ impl Service {
 			.store
 			.add_version(
 				outside,
-				row.workspace_id,
+				row.tenant_id,
 				&row.secret_resource,
 				&receipt.value().seal(),
 			)
@@ -2228,8 +2227,7 @@ impl Service {
 			CommitRefreshOutcome::Committed => {
 				let _ = version.committed();
 				for version in stale {
-					self.destroy_quietly(outside, row.workspace_id, &version)
-						.await;
+					self.destroy_quietly(outside, row.tenant_id, &version).await;
 				}
 				Ok(issued.access_token)
 			}
@@ -2457,11 +2455,7 @@ impl Service {
 		// retries if cleanup fails.
 		versions.sort_by_key(|version| Some(version) == pinned.as_ref());
 		for version in versions {
-			gone(
-				self.store
-					.destroy(outside, row.workspace_id, &version)
-					.await,
-			)?;
+			gone(self.store.destroy(outside, row.tenant_id, &version).await)?;
 		}
 		let _ = self
 			.repository
@@ -2503,7 +2497,7 @@ impl Service {
 		}
 		gone(
 			self.store
-				.delete_emptied(outside, row.workspace_id, &row.secret_resource)
+				.delete_emptied(outside, row.tenant_id, &row.secret_resource)
 				.await,
 		)?;
 		Ok(revoked)
@@ -2522,7 +2516,7 @@ impl Service {
 		let row = &ending.row;
 		let versions = match self
 			.store
-			.versions(outside, row.workspace_id, &row.secret_resource)
+			.versions(outside, row.tenant_id, &row.secret_resource)
 			.await
 		{
 			Err(Error::NotFound(_)) => Vec::new(),
@@ -2554,7 +2548,7 @@ impl Service {
 		for version in versions {
 			let stored = match self
 				.reader
-				.read(outside, row.workspace_id, &row.secret_resource, version)
+				.read(outside, row.tenant_id, &row.secret_resource, version)
 				.await
 			{
 				Ok(value) => StoredVersion::open(&value),
@@ -2633,11 +2627,7 @@ impl Service {
 			self.repository
 				.extend_ending(outside, owner, ending.claim)
 				.await?;
-			gone(
-				self.store
-					.destroy(outside, row.workspace_id, &version)
-					.await,
-			)?;
+			gone(self.store.destroy(outside, row.tenant_id, &version).await)?;
 		}
 		Ok(())
 	}
@@ -2645,12 +2635,12 @@ impl Service {
 	async fn destroy_quietly(
 		&self,
 		outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		version: &str,
 	) {
 		if self
 			.store
-			.destroy(outside, workspace_id, version)
+			.destroy(outside, tenant_id, version)
 			.await
 			.is_err()
 		{
@@ -2661,12 +2651,12 @@ impl Service {
 	async fn delete_resource(
 		&self,
 		outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 	) {
 		if self
 			.store
-			.delete(outside, workspace_id, resource)
+			.delete(outside, tenant_id, resource)
 			.await
 			.is_err()
 		{

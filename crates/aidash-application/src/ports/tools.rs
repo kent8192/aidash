@@ -2,7 +2,7 @@
 use crate::Result;
 use crate::workspace_secrets::CallSecret;
 use aidash_domain::{
-	RunAuthority, WorkspaceId,
+	RunAuthority, TenantId, WorkspaceId,
 	agent_plugin::{ListedTool, PluginName, RemoteServer, ServerName, StdioServer},
 	tool::ToolConfig,
 };
@@ -14,7 +14,7 @@ use uuid::Uuid;
 #[async_trait]
 pub trait ToolTransport: Send + Sync {
 	/// Only for known reads. Mutations go through the exact-call operation port.
-	/// `secret` is the Workspace's OAuth Connection, or the named Workspace Secret already checked
+	/// `secret` is the Tenant's OAuth Connection, or the named Workspace Secret already checked
 	/// against the endpoint's host. A self-hosted transport sends the value as
 	/// the bearer credential; a brokered one sends the call to the broker and
 	/// never reads a value.
@@ -89,7 +89,7 @@ impl McpSessionMemoryShort {
 
 /// Bound by the host to one Workspace and execution generation, or a disposable test.
 /// A Run's MCP sessions with the remote servers of its Agent Plugins. `auth` carries the
-/// Workspace's Connection; a cached session reads a fresh bearer per request.
+/// Tenant's Connection; a cached session reads a fresh bearer per request.
 /// Implementations keep one
 /// session per Run and server, reopen it when it is missing, and never fail a Run for its absence.
 ///
@@ -227,7 +227,15 @@ pub trait PluginInputs: Send + Sync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionScope {
 	Run(RunAuthority),
-	Trial { workspace_id: WorkspaceId, id: Uuid },
+	Trial { place: TrialPlace, id: Uuid },
+}
+
+/// Where a disposable trial belongs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrialPlace {
+	/// A package in the Registry. No Workspace has a part in it.
+	Tenant(TenantId),
+	Workspace(WorkspaceId),
 }
 
 impl SessionScope {
@@ -237,10 +245,10 @@ impl SessionScope {
 			Self::Trial { id, .. } => id,
 		}
 	}
-	pub fn workspace_id(self) -> WorkspaceId {
+	pub fn place(self) -> TrialPlace {
 		match self {
-			Self::Run(authority) => authority.workspace_id,
-			Self::Trial { workspace_id, .. } => workspace_id,
+			Self::Run(authority) => TrialPlace::Workspace(authority.workspace_id),
+			Self::Trial { place, .. } => place,
 		}
 	}
 }

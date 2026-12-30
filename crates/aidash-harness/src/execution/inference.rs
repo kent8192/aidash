@@ -1,23 +1,12 @@
 //! Reserve before dispatch. Settle under the original attempt even when a
 //! different generation owns the Run by the time the response arrives.
 use super::*;
+use crate::dispatch;
 use aidash_application::model_calls::{self, PlanRetry};
-use aidash_domain::{
-	RunKind, TaskRun, ids::AttemptId, judgment::JudgmentRefusal, provider::usage::UsageOutcome,
-	refusal::WorkRefusal, tool::ReceiptRefusal,
-};
+use aidash_domain::{RunKind, TaskRun, ids::AttemptId, provider::usage::UsageOutcome};
 use uuid::Uuid;
 
 impl<R: WorkspaceRepository + 'static> Worker<R> {
-	async fn unavailable(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<Action> {
-		self.repository
-			.transact(outside, auth.workspace_id, move |state, now| {
-				state.wait_operation(auth, format!("model:{}", auth.run_id), now)?;
-				Ok(Action::Released)
-			})
-			.await
-	}
-
 	pub(super) async fn infer(
 		&self,
 		outside: &mut OutsideTx,
@@ -28,16 +17,17 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		loop {
 			let id: AttemptId = Uuid::new_v4().into();
 			let binding = match self.runtime.bind(outside, &run, id).await {
-				Err(Error::ProviderUnbound { .. } | Error::Unavailable(_)) => {
-					return self.unavailable(outside, auth).await;
+				Ok(binding) => binding,
+				Err(error) => {
+					self.hold(outside, auth, error, None).await?;
+					return Ok(Action::Released);
 				}
-				other => other?,
 			};
 			if let Err(error) = binding.provider.admit(outside, &mut retry).await {
-				if error.provider_dispatch_blocked() || run.role_kind == RunKind::Dreaming {
-					return self.unavailable(outside, auth).await;
-				}
-				return Err(error);
+				// Learning can always wait, whatever keeps the provider from answering.
+				let retry = (run.role_kind == RunKind::Dreaming).then_some(RETRY);
+				self.hold(outside, auth, error, retry).await?;
+				return Ok(Action::Released);
 			}
 			let request = self
 				.repository
@@ -55,14 +45,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 						.await?;
 					return Ok(Action::Released);
 				}
-				Err(Error::ToolRefused(reason))
-					if matches!(
-						reason.as_ref(),
-						ReceiptRefusal::Work(WorkRefusal::Judgment(
-							JudgmentRefusal::AllowanceUsed { .. }
-						))
-					) =>
-				{
+				Err(error) if dispatch::is_out_of_calls(&error) => {
 					self.repository
 						.transact(outside, auth.workspace_id, move |state, now| {
 							state.leave(auth, Leave::Failed, now)
@@ -70,7 +53,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 						.await?;
 					return Ok(Action::Released);
 				}
-				other => other?,
+				Err(error) => {
+					// The Model may have been turned off since the binding was read.
+					self.hold(outside, auth, error, None).await?;
+					return Ok(Action::Released);
+				}
+				Ok(request) => request,
 			};
 
 			let response = binding
@@ -84,15 +72,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				.repository
 				.transact(outside, auth.workspace_id, move |state, now| {
 					let rejected = matches!(usage, UsageOutcome::Rejected { .. });
-					match usage {
-						UsageOutcome::Rejected { .. } => {
-							state.release_unsent(id, now)?;
-						}
-						UsageOutcome::Completed(reported) => {
-							state.record_usage(id, reported, now)?;
-						}
-						UsageOutcome::Unknown => state.mark_unknown(id)?,
-					}
+					dispatch::settle(state, id, usage, now)?;
 					// A stale response has paid its own bill. Returning the fencing
 					// error inside Ok commits that receipt without accepting work.
 					if let Err(error) = state.admit(auth, now) {
@@ -114,8 +94,15 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 							state.leave(auth, Leave::Failed, now)?;
 							Ok(Ok(Some(Action::Released)))
 						}
-						Err(_) => {
-							state.wait_operation(auth, format!("model:{}", auth.run_id), now)?;
+						Err(error) => {
+							Progress::retry(state, auth, id)?;
+							if error.input_rejection().is_some() {
+								// The same conversation would be refused again.
+								state.leave(auth, Leave::Failed, now)?;
+							} else if !state.wait_model_unbound(auth, now)? {
+								let delay = passes_in(&error, now).unwrap_or(RETRY);
+								state.wait_model_retry(auth, delay, now)?;
+							}
 							Ok(Ok(Some(Action::Released)))
 						}
 					}

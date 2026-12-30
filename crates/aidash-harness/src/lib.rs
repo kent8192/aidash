@@ -3,7 +3,17 @@
 //! A Worker takes a Run for a bounded number of steps. The Worker owns no
 //! durable state. A new lease can continue the conversation, resume a tool,
 //! reconcile an outstanding charge or deliver a Task's terminal outcome.
+//!
+//! A Run works on a Model through Aidash's own loop ([`agent`]) or as an
+//! External Agent, one ACP turn after the other ([`acp`]). What it does to the
+//! shared Task ([`coordination`]), what it pays ([`dispatch`]) and what is
+//! recorded of it ([`activity`]) is the same for both (ADR 0288).
+pub mod acp;
+mod activity;
 mod agent;
+mod brief;
+mod coordination;
+mod dispatch;
 pub mod execution;
 pub mod recovery;
 pub use execution::{Settings, Worker};
@@ -19,6 +29,7 @@ use aidash_domain::{
 	provider::{InputFormat, ToolCall, ToolSpec},
 };
 use async_trait::async_trait;
+use coordination::Parting;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -50,8 +61,29 @@ pub struct Invocation {
 /// A waiting tool returns a receipt. Its eventual answer arrives separately.
 pub enum ToolOutcome {
 	Returned(AgentResult),
+	/// The answer gives `source_bytes` of the Workspace's files or Artifacts to the model.
+	Read {
+		result: AgentResult,
+		source_bytes: u64,
+	},
 	WaitingForOperation(OperationId),
 	WaitingForEvent(String),
+}
+
+impl ToolOutcome {
+	/// The answer, the bytes it read from the Workspace, and what the Run now waits for.
+	fn into_parts(self) -> (AgentResult, Option<u64>, Option<Parting>) {
+		let parting = match self {
+			Self::Returned(result) => return (result, None, None),
+			Self::Read {
+				result,
+				source_bytes,
+			} => return (result, Some(source_bytes), None),
+			Self::WaitingForOperation(id) => Parting::Operation { id },
+			Self::WaitingForEvent(key) => Parting::Key { key },
+		};
+		(parting.answer(), None, Some(parting))
+	}
 }
 
 /// The adapter rechecks the Workspace, Run generation, Connection and claim
@@ -80,6 +112,14 @@ pub trait Runtime: Send + Sync {
 		outside: &mut OutsideTx,
 		invocation: Invocation,
 	) -> Result<ToolOutcome>;
+
+	/// Have an External Agent take one turn, and return once its job has ended. A job that this
+	/// operation already has is found again and never started twice.
+	///
+	/// What came of it arrives through [`acp::complete`] alone. `Ok` without such a report means
+	/// that the turn is lost. `Err` promises that no job started, so the prompt never left: when in
+	/// doubt, look for the job by its operation first. Dropping the future ends the job.
+	async fn take_turn(&self, outside: &mut OutsideTx, turn: acp::Turn) -> Result<()>;
 }
 
 #[cfg(test)]

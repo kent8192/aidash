@@ -1,6 +1,7 @@
-//! Workspace Secret lifecycle (ADR 0051). A value is written to the Secret Store
-//! and never returned; metadata carries only a Fingerprint, the last four
-//! characters and the hosts the value may be sent to.
+//! Workspace Secret lifecycle (ADR 0051). The secrets belong to the Tenant, whose
+//! administrators manage them for all of its Workspaces. A value is written to the
+//! Secret Store and never returned; metadata carries only a Fingerprint, the last
+//! four characters and the hosts the value may be sent to.
 use crate::{
 	Error, Result,
 	provider_access::KeyMaterialReader,
@@ -8,7 +9,7 @@ use crate::{
 };
 use aidash_capability::workspace_secret::{Attach, Destination, SecretSubject};
 use aidash_domain::workspace_secrets::{self, State, UNAVAILABLE, WorkspaceSecret};
-use aidash_domain::{ForbiddenReason, WorkspaceId, workspace::Access};
+use aidash_domain::{ForbiddenReason, TenantAccess, TenantId};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, Mac};
@@ -24,7 +25,7 @@ use uuid::Uuid;
 
 pub mod readiness;
 
-/// Durable per-Workspace fencing token for Workspace Secret mutations and
+/// Durable per-Tenant fencing token for Workspace Secret mutations and
 /// reconciliation so no DB transaction or advisory lock ever spans Secret
 /// Store I/O (ADR 0234).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,45 +43,40 @@ pub enum ClaimOutcome {
 #[async_trait]
 pub trait Repository: Send + Sync {
 	/// Recheck admission, current membership and any Run generation on each use.
-	async fn check_call(&self, workspace_id: WorkspaceId, subject: &SecretSubject) -> Result<()>;
+	async fn check_call(&self, tenant_id: TenantId, subject: &SecretSubject) -> Result<()>;
 
 	/// The Workspace Secret of that name that is not deleted.
-	async fn named(&self, workspace_id: WorkspaceId, name: &str)
-	-> Result<Option<WorkspaceSecret>>;
+	async fn named(&self, tenant_id: TenantId, name: &str) -> Result<Option<WorkspaceSecret>>;
 	/// A Workspace Secret in any state, for lifecycle work.
-	async fn by_id(&self, workspace_id: WorkspaceId, id: Uuid) -> Result<Option<WorkspaceSecret>>;
-	async fn list(&self, workspace_id: WorkspaceId) -> Result<Vec<WorkspaceSecret>>;
-	async fn acquire_claim(
-		&self,
-		workspace_id: WorkspaceId,
-		lease_seconds: i64,
-	) -> Result<ClaimOutcome>;
-	async fn release_claim(&self, workspace_id: WorkspaceId, claim: Claim) -> Result<()>;
+	async fn by_id(&self, tenant_id: TenantId, id: Uuid) -> Result<Option<WorkspaceSecret>>;
+	async fn list(&self, tenant_id: TenantId) -> Result<Vec<WorkspaceSecret>>;
+	async fn acquire_claim(&self, tenant_id: TenantId, lease_seconds: i64) -> Result<ClaimOutcome>;
+	async fn release_claim(&self, tenant_id: TenantId, claim: Claim) -> Result<()>;
 	async fn named_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		claim: Claim,
 		name: &str,
 	) -> Result<Option<WorkspaceSecret>>;
 	async fn by_id_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		claim: Claim,
 		id: Uuid,
 	) -> Result<Option<WorkspaceSecret>>;
-	/// Inserts `value` atomically under `claim` after checking `max_per_workspace`.
+	/// Inserts `value` atomically under `claim` after checking `max_per_tenant`.
 	async fn insert_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		claim: Claim,
-		max_per_workspace: usize,
+		max_per_tenant: usize,
 		value: &WorkspaceSecret,
 	) -> Result<()>;
 	/// Check the revision and ownership again as part of the write.
 	#[allow(clippy::too_many_arguments)]
 	async fn save_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		claim: Claim,
 		expected_revision: i64,
 		value: &WorkspaceSecret,
@@ -88,17 +84,17 @@ pub trait Repository: Send + Sync {
 		actor: &str,
 	) -> Result<()>;
 	/// Removes the row of a Workspace Secret whose Secret Store contents are gone.
-	async fn remove_fenced(&self, workspace_id: WorkspaceId, claim: Claim, id: Uuid) -> Result<()>;
+	async fn remove_fenced(&self, tenant_id: TenantId, claim: Claim, id: Uuid) -> Result<()>;
 	/// A bounded UUID keyset page of rows whose Secret Store contents may need
 	/// cleanup: pending rows and deleted rows that still carry a pin.
 	async fn reconciliation_candidates(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		after: Option<Uuid>,
 		limit: usize,
 	) -> Result<Vec<WorkspaceSecret>>;
-	/// Every Workspace Secret of a Workspace, whatever its state, for its purge.
-	async fn all(&self, workspace_id: WorkspaceId) -> Result<Vec<WorkspaceSecret>>;
+	/// Every Workspace Secret of a Tenant, whatever its state, for its purge.
+	async fn all(&self, tenant_id: TenantId) -> Result<Vec<WorkspaceSecret>>;
 }
 
 const CLAIM_LEASE_SECONDS: i64 = 60;
@@ -109,7 +105,7 @@ const CLAIM_WAIT_MS: u64 = 25;
 /// the Workspace Secret id and its pinned version from the current metadata.
 #[derive(Clone)]
 pub struct SecretCallGrant {
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
 	pub secret: Uuid,
 	/// The numeric version of the pinned Secret Store resource, as the broker
 	/// reads `versions/{version}`.
@@ -126,7 +122,7 @@ pub struct SecretCallGrant {
 /// Token (ADR 0095).
 #[derive(Clone)]
 pub struct SecretRoute {
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
 	pub base: Url,
 	pub token: SecretString,
 }
@@ -159,7 +155,7 @@ pub struct CachedRoute {
 	pub secret: SecretIdentity,
 }
 
-type RouteEntries = HashMap<(WorkspaceId, Uuid, String), (CachedRoute, Instant)>;
+type RouteEntries = HashMap<(TenantId, Uuid, String), (CachedRoute, Instant)>;
 
 /// Short-lived broker routes keyed by operation and External service. One
 /// gateway serves many requests at once, so lookups and inserts are safe
@@ -171,28 +167,17 @@ pub struct RouteCache {
 impl RouteCache {
 	/// The route for this operation and service, unless it is 50 seconds old
 	/// or more. Expired entries are dropped as they are seen.
-	pub fn get(
-		&self,
-		workspace_id: WorkspaceId,
-		operation: Uuid,
-		service: &str,
-	) -> Option<CachedRoute> {
+	pub fn get(&self, tenant_id: TenantId, operation: Uuid, service: &str) -> Option<CachedRoute> {
 		let mut entries = self
 			.entries
 			.lock()
 			.expect("Workspace Secret route cache lock");
 		entries.retain(|_, (_, since)| since.elapsed() < ROUTE_TTL);
 		entries
-			.get(&(workspace_id, operation, service.to_owned()))
+			.get(&(tenant_id, operation, service.to_owned()))
 			.map(|(route, _)| route.clone())
 	}
-	pub fn insert(
-		&self,
-		workspace_id: WorkspaceId,
-		operation: Uuid,
-		service: &str,
-		route: CachedRoute,
-	) {
+	pub fn insert(&self, tenant_id: TenantId, operation: Uuid, service: &str, route: CachedRoute) {
 		let mut entries = self
 			.entries
 			.lock()
@@ -201,7 +186,7 @@ impl RouteCache {
 		// A gateway is long-lived; keep one operation's routes from growing it.
 		if entries.len() < 10_000 {
 			entries.insert(
-				(workspace_id, operation, service.to_owned()),
+				(tenant_id, operation, service.to_owned()),
 				(route, Instant::now()),
 			);
 		}
@@ -309,7 +294,7 @@ pub struct SecretRecord {
 	pub host: String,
 }
 
-/// One call's credential: a Workspace Connection or a named Workspace Secret.
+/// One call's credential: a Connection or a named Workspace Secret.
 /// A brokered credential can mint a new token for
 /// the next request of a long-lived MCP session; a self-hosted one carries the
 /// value read for this call alone.
@@ -347,7 +332,7 @@ impl CallSecret {
 	}
 }
 
-/// Metadata of the Workspace's OAuth Connection used by an invocation. Never a token.
+/// Metadata of the OAuth Connection used by an invocation. Never a token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionRecord {
 	pub id: Uuid,
@@ -358,7 +343,7 @@ pub struct ConnectionRecord {
 /// A long-lived MCP session obtains the current bearer before each request.
 #[async_trait]
 pub trait BearerSource: Send + Sync {
-	fn workspace_id(&self) -> WorkspaceId;
+	fn tenant_id(&self) -> TenantId;
 	async fn bearer(&self) -> Result<SecretString>;
 	/// A server refused the bearer; the next request must force a refresh.
 	async fn invalidate(&self);
@@ -369,7 +354,7 @@ pub trait BearerSource: Send + Sync {
 /// or calling the tool endpoint directly.
 #[async_trait]
 pub trait SecretRouteSource: Send + Sync {
-	fn workspace_id(&self) -> WorkspaceId;
+	fn tenant_id(&self) -> TenantId;
 	async fn route(&self) -> Result<SecretRoute>;
 	/// A connection bearer was refused; make the next route refresh.
 	async fn invalidate(&self) {}
@@ -387,7 +372,7 @@ pub struct Service {
 	pub calls: Option<Arc<dyn SecretCalls>>,
 	/// Provisioning a value computes its fingerprint. A broker-only gateway resolves existing pins.
 	pub fingerprint_key: Option<SecretString>,
-	pub max_per_workspace: usize,
+	pub max_per_tenant: usize,
 }
 
 /// What a caller may learn about a Workspace Secret.
@@ -395,7 +380,7 @@ pub struct Service {
 #[schemars(rename = "WorkspaceSecretMetadata")]
 pub struct Metadata {
 	pub id: Uuid,
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
 	pub name: String,
 	pub hosts: Vec<String>,
 	pub fingerprint: String,
@@ -408,7 +393,7 @@ impl From<WorkspaceSecret> for Metadata {
 	fn from(v: WorkspaceSecret) -> Self {
 		Self {
 			id: v.id,
-			workspace_id: v.workspace_id,
+			tenant_id: v.tenant_id,
 			name: v.name,
 			hosts: v.hosts,
 			fingerprint: v.fingerprint,
@@ -429,7 +414,7 @@ pub struct Put {
 
 /// A validated new name and value in one ownership namespace.
 struct NewSecret<'a> {
-	workspace_id: WorkspaceId,
+	tenant_id: TenantId,
 	name: &'a str,
 	value: SecretString,
 	hosts: Vec<String>,
@@ -481,7 +466,7 @@ fn numeric_version(version: &str) -> Result<String> {
 
 /// Registration, installation and test profiles refuse any definition that
 /// would send a Workspace Secret to a host it does not record. `hosts` is what
-/// the Workspace's active Workspace Secret `name` records, `None` if there is none.
+/// the Tenant's active Workspace Secret `name` records, `None` if there is none.
 pub fn admit(name: &str, endpoint: &str, hosts: Option<&[String]>) -> Result<()> {
 	let hosts =
 		hosts.ok_or_else(|| Error::Invalid(format!("Workspace Secret {name} does not exist")))?;
@@ -494,26 +479,27 @@ pub fn admit(name: &str, endpoint: &str, hosts: Option<&[String]>) -> Result<()>
 }
 
 impl SecretCall {
-	pub fn check_workspace(&self, workspace_id: WorkspaceId) -> Result<()> {
+	pub fn check_tenant(&self, tenant_id: TenantId) -> Result<()> {
 		let valid = match &self.subject {
 			SecretSubject::Run(run) => {
-				run.workspace_id == workspace_id.get()
+				run.tenant_id == tenant_id
 					&& run.execution_generation > 0
+					&& !run.workspace_id.is_nil()
 					&& !run.task_id.is_nil()
 					&& !run.run_id.is_nil()
 					&& !run.call.is_nil()
 			}
 			SecretSubject::Operation {
-				workspace_id: scope,
+				tenant_id: scope,
 				operation,
-			} => *scope == workspace_id.get() && !operation.is_nil(),
+			} => *scope == tenant_id && !operation.is_nil(),
 			SecretSubject::Workbench {
-				workspace_id: scope,
+				tenant_id: scope,
 				call,
-			} => *scope == workspace_id.get() && !call.is_nil(),
+			} => *scope == tenant_id && !call.is_nil(),
 		};
 		if !valid
-			|| workspace_id.get().is_nil()
+			|| tenant_id.get().is_nil()
 			|| !workspace_secrets::header_valid(self.attach.header())
 		{
 			return Err(unavailable());
@@ -524,20 +510,16 @@ impl SecretCall {
 impl Service {
 	async fn named(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		name: &str,
 		claim: Option<Claim>,
 	) -> Result<Option<WorkspaceSecret>> {
 		let row = match claim {
-			Some(claim) => {
-				self.repository
-					.named_fenced(workspace_id, claim, name)
-					.await?
-			}
-			None => self.repository.named(workspace_id, name).await?,
+			Some(claim) => self.repository.named_fenced(tenant_id, claim, name).await?,
+			None => self.repository.named(tenant_id, name).await?,
 		};
 		if row.as_ref().is_some_and(|row| {
-			row.workspace_id != workspace_id || row.name != name || row.state == State::Deleted
+			row.tenant_id != tenant_id || row.name != name || row.state == State::Deleted
 		}) {
 			return Err(unavailable());
 		}
@@ -545,14 +527,14 @@ impl Service {
 	}
 	async fn with_claim<T>(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		work: impl AsyncFnOnce(Claim) -> Result<T>,
 	) -> Result<T> {
 		let mut acquired = None;
 		for _ in 0..CLAIM_WAIT_ATTEMPTS {
 			match self
 				.repository
-				.acquire_claim(workspace_id, CLAIM_LEASE_SECONDS)
+				.acquire_claim(tenant_id, CLAIM_LEASE_SECONDS)
 				.await?
 			{
 				ClaimOutcome::Acquired(claim) => {
@@ -568,29 +550,25 @@ impl Service {
 			Error::Conflict("Workspace Secret update is already in progress".into())
 		})?;
 		let result = work(claim).await;
-		if let Err(error) = self.repository.release_claim(workspace_id, claim).await {
+		if let Err(error) = self.repository.release_claim(tenant_id, claim).await {
 			tracing::warn!(%error, "Workspace Secret claim could not be released");
 		}
 		result
 	}
-	fn fingerprint(
-		&self,
-		workspace_id: WorkspaceId,
-		value: &SecretString,
-	) -> Result<(String, String)> {
+	fn fingerprint(&self, tenant_id: TenantId, value: &SecretString) -> Result<(String, String)> {
 		let key = self
 			.fingerprint_key
 			.as_ref()
 			.ok_or_else(|| Error::Internal("no fingerprint key is configured".into()))?;
-		// Independent Workspace keys, and a domain separator of their own, so a
+		// Independent Tenant keys, and a domain separator of their own, so a
 		// Workspace Secret never shares a Fingerprint with Key Material.
-		let mut workspace_key = Hmac::<Sha256>::new_from_slice(key.expose_secret().as_bytes())
+		let mut tenant_key = Hmac::<Sha256>::new_from_slice(key.expose_secret().as_bytes())
 			.expect("HMAC accepts arbitrary keys");
-		workspace_key.update(b"aidash-workspace-secret-fingerprint-v1\0");
-		workspace_key.update(workspace_id.get().as_bytes());
-		let workspace_key = workspace_key.finalize().into_bytes();
+		tenant_key.update(b"aidash-workspace-secret-fingerprint-v1\0");
+		tenant_key.update(tenant_id.get().as_bytes());
+		let tenant_key = tenant_key.finalize().into_bytes();
 		let mut digest =
-			Hmac::<Sha256>::new_from_slice(&workspace_key).expect("HMAC accepts derived key");
+			Hmac::<Sha256>::new_from_slice(&tenant_key).expect("HMAC accepts derived key");
 		digest.update(value.expose_secret().as_bytes());
 		let bytes = digest.finalize().into_bytes();
 		let fingerprint = bytes[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -606,40 +584,36 @@ impl Service {
 		Ok((fingerprint, last4))
 	}
 
-	pub async fn list(&self, workspace_id: WorkspaceId) -> Result<Vec<Metadata>> {
-		let rows = self.repository.list(workspace_id).await?;
+	pub async fn list(&self, tenant_id: TenantId) -> Result<Vec<Metadata>> {
+		let rows = self.repository.list(tenant_id).await?;
 		Ok(rows
 			.into_iter()
-			.filter(|row| row.state != State::Deleted && row.workspace_id == workspace_id)
+			.filter(|row| row.state != State::Deleted && row.tenant_id == tenant_id)
 			.map(Metadata::from)
 			.collect())
 	}
 
 	/// The active Workspace Secrets, for readiness facts. A pending or
 	/// deleted name is not usable, so it is left out.
-	pub async fn active(&self, workspace_id: WorkspaceId) -> Result<Vec<Metadata>> {
-		let rows = self.repository.list(workspace_id).await?;
+	pub async fn active(&self, tenant_id: TenantId) -> Result<Vec<Metadata>> {
+		let rows = self.repository.list(tenant_id).await?;
 		Ok(rows
 			.into_iter()
-			.filter(|row| row.state == State::Active && row.workspace_id == workspace_id)
+			.filter(|row| row.state == State::Active && row.tenant_id == tenant_id)
 			.map(Metadata::from)
 			.collect())
 	}
-	pub async fn get(&self, workspace_id: WorkspaceId, name: &str) -> Result<Metadata> {
+	pub async fn get(&self, tenant_id: TenantId, name: &str) -> Result<Metadata> {
 		workspace_secrets::validate_name(name)?;
-		let row = self.named(workspace_id, name, None).await?;
+		let row = self.named(tenant_id, name, None).await?;
 		row.map(Into::into)
 			.ok_or_else(|| Error::NotFound("Workspace Secret".into()))
 	}
 
 	/// The hosts of an active Workspace Secret, for admission of the definitions
 	/// that name it. `None` when it does not exist.
-	pub async fn hosts(
-		&self,
-		workspace_id: WorkspaceId,
-		name: &str,
-	) -> Result<Option<Vec<String>>> {
-		let row = self.named(workspace_id, name, None).await?;
+	pub async fn hosts(&self, tenant_id: TenantId, name: &str) -> Result<Option<Vec<String>>> {
+		let row = self.named(tenant_id, name, None).await?;
 		Ok(row.filter(|r| r.state == State::Active).map(|r| r.hosts))
 	}
 
@@ -648,12 +622,12 @@ impl Service {
 	pub async fn put(
 		&self,
 		outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		name: &str,
 		input: Put,
-		by: Access,
+		by: TenantAccess,
 	) -> Result<Metadata> {
-		by.require_owner(workspace_id)?;
+		by.require_administrator(tenant_id)?;
 		let actor = &by.identity_id().to_string();
 		workspace_secrets::validate_name(name)?;
 		if let Some(value) = &input.value {
@@ -664,8 +638,8 @@ impl Service {
 			.as_deref()
 			.map(workspace_secrets::normalize_hosts)
 			.transpose()?;
-		self.with_claim(workspace_id, async |claim| {
-			match self.named(workspace_id, name, Some(claim)).await? {
+		self.with_claim(tenant_id, async |claim| {
+			match self.named(tenant_id, name, Some(claim)).await? {
 				None => {
 					if input.expected_revision != 0 {
 						return Err(Error::Conflict("stale Workspace Secret revision".into()));
@@ -678,7 +652,7 @@ impl Service {
 					self.create(
 						outside,
 						NewSecret {
-							workspace_id,
+							tenant_id,
 							name,
 							value,
 							hosts,
@@ -709,13 +683,13 @@ impl Service {
 					if let Some(value) = &input.value {
 						// A sealed Store also records the hosts, so a new value sent
 						// without hosts keeps the current ones.
-						let (fingerprint, last4) = self.fingerprint(workspace_id, value)?;
+						let (fingerprint, last4) = self.fingerprint(tenant_id, value)?;
 						let sealed_hosts = hosts.as_deref().unwrap_or(&row.hosts);
 						let version = self
 							.store
 							.add_secret_version(
 								outside,
-								workspace_id,
+								tenant_id,
 								&row.secret_resource,
 								sealed_hosts,
 								value,
@@ -735,7 +709,7 @@ impl Service {
 					if let Err(error) = self
 						.repository
 						.save_fenced(
-							workspace_id,
+							tenant_id,
 							claim,
 							expected_revision,
 							&row,
@@ -751,13 +725,7 @@ impl Service {
 					}
 					// The pin is durable; an old version that cannot be disabled now
 					// is retried by reconciliation.
-					if added
-						&& self
-							.store
-							.disable(outside, workspace_id, &old)
-							.await
-							.is_err()
-					{
+					if added && self.store.disable(outside, tenant_id, &old).await.is_err() {
 						tracing::warn!("Workspace Secret replaced; old version cleanup is pending");
 					}
 					Ok(row.into())
@@ -775,17 +743,17 @@ impl Service {
 		actor: &str,
 	) -> Result<Metadata> {
 		let NewSecret {
-			workspace_id,
+			tenant_id,
 			name,
 			value,
 			hosts,
 		} = input;
 		let id = Uuid::now_v7();
-		let (fingerprint, last4) = self.fingerprint(workspace_id, &value)?;
+		let (fingerprint, last4) = self.fingerprint(tenant_id, &value)?;
 		let now = Utc::now();
 		let mut row = WorkspaceSecret {
 			id,
-			workspace_id,
+			tenant_id,
 			name: name.into(),
 			hosts,
 
@@ -799,24 +767,18 @@ impl Service {
 			revision: 1,
 		};
 		self.repository
-			.insert_fenced(workspace_id, claim, self.max_per_workspace, &row)
+			.insert_fenced(tenant_id, claim, self.max_per_tenant, &row)
 			.await?;
-		self.store.create_secret(outside, workspace_id, id).await?;
+		self.store.create_secret(outside, tenant_id, id).await?;
 		let version = self
 			.store
-			.add_secret_version(
-				outside,
-				workspace_id,
-				&row.secret_resource,
-				&row.hosts,
-				&value,
-			)
+			.add_secret_version(outside, tenant_id, &row.secret_resource, &row.hosts, &value)
 			.await?;
-		let pending = self.named(workspace_id, name, Some(claim)).await?;
+		let pending = self.named(tenant_id, name, Some(claim)).await?;
 		if pending.is_none_or(|p| p.id != id || p.state != State::Pending) {
 			// Reconciliation may win while the Secret Store write is in flight.
 			self.store
-				.delete(outside, workspace_id, &row.secret_resource)
+				.delete(outside, tenant_id, &row.secret_resource)
 				.await?;
 			return Err(Error::Conflict("Workspace Secret creation expired".into()));
 		}
@@ -825,14 +787,7 @@ impl Service {
 		row.revision += 1;
 		if let Err(error) = self
 			.repository
-			.save_fenced(
-				workspace_id,
-				claim,
-				1,
-				&row,
-				"workspace_secret.created",
-				actor,
-			)
+			.save_fenced(tenant_id, claim, 1, &row, "workspace_secret.created", actor)
 			.await
 		{
 			self.settle_failed_write(outside, claim, &row).await;
@@ -866,18 +821,18 @@ impl Service {
 	pub async fn delete(
 		&self,
 		outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		name: &str,
 		expected_revision: i64,
-		by: Access,
+		by: TenantAccess,
 	) -> Result<Metadata> {
-		by.require_owner(workspace_id)?;
+		by.require_administrator(tenant_id)?;
 		let actor = &by.identity_id().to_string();
 		workspace_secrets::validate_name(name)?;
 		let row = self
-			.with_claim(workspace_id, async |claim| {
+			.with_claim(tenant_id, async |claim| {
 				let mut row = self
-					.named(workspace_id, name, Some(claim))
+					.named(tenant_id, name, Some(claim))
 					.await?
 					.ok_or_else(|| Error::NotFound("Workspace Secret".into()))?;
 				row.check_revision(expected_revision)?;
@@ -893,7 +848,7 @@ impl Service {
 				row.revision += 1;
 				self.repository
 					.save_fenced(
-						workspace_id,
+						tenant_id,
 						claim,
 						expected_revision,
 						&row,
@@ -918,11 +873,11 @@ impl Service {
 	/// host. Missing, deleted, or no longer host-matching is `secret_unavailable`.
 	async fn active_row(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		name: &str,
 		endpoint: &str,
 	) -> Result<WorkspaceSecret> {
-		let row = self.named(workspace_id, name, None).await?;
+		let row = self.named(tenant_id, name, None).await?;
 		let Some(row) = row.filter(|r| r.state == State::Active) else {
 			return Err(unavailable());
 		};
@@ -943,27 +898,27 @@ impl Service {
 	#[cfg(any(test, feature = "test-support"))]
 	pub async fn resolve(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		name: &str,
 		endpoint: &str,
 		call: Option<SecretCall>,
 	) -> Result<Resolved> {
-		let row = self.active_row(workspace_id, name, endpoint).await?;
-		self.resolve_row(workspace_id, &row, call).await
+		let row = self.active_row(tenant_id, name, endpoint).await?;
+		self.resolve_row(tenant_id, &row, call).await
 	}
 
 	/// The route and the Workspace Secret identity the resolution
 	/// used, so a transport records its record without reading the value.
 	pub async fn resolve_with_secret(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		name: &str,
 		endpoint: &str,
 		call: SecretCall,
 	) -> Result<Resolution> {
-		let row = self.active_row(workspace_id, name, endpoint).await?;
+		let row = self.active_row(tenant_id, name, endpoint).await?;
 		let pinned = row.require_active()?.to_owned();
-		let resolved = self.resolve_row(workspace_id, &row, Some(call)).await?;
+		let resolved = self.resolve_row(tenant_id, &row, Some(call)).await?;
 		let version = match &resolved {
 			Resolved::Brokered(_) => numeric_version(&pinned)?,
 			// A self-hosted record names the same numeric pin the broker
@@ -985,18 +940,16 @@ impl Service {
 	/// host.
 	async fn resolve_row(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		row: &WorkspaceSecret,
 		call: Option<SecretCall>,
 	) -> Result<Resolved> {
-		if row.workspace_id != workspace_id {
+		if row.tenant_id != tenant_id {
 			return Err(unavailable());
 		}
 		if let Some(call) = &call {
-			call.check_workspace(workspace_id)?;
-			self.repository
-				.check_call(workspace_id, &call.subject)
-				.await?;
+			call.check_tenant(tenant_id)?;
+			self.repository.check_call(tenant_id, &call.subject).await?;
 		}
 		let pinned = row.require_active()?.to_owned();
 		if let Some(calls) = &self.calls {
@@ -1010,7 +963,7 @@ impl Service {
 			}
 			let route = calls
 				.route(SecretCallGrant {
-					workspace_id,
+					tenant_id,
 					secret: row.id,
 					version: numeric_version(&pinned)?,
 					destination: call.destination,
@@ -1020,7 +973,7 @@ impl Service {
 					max_response_bytes: call.max_response_bytes,
 				})
 				.await?;
-			if route.workspace_id != workspace_id {
+			if route.tenant_id != tenant_id {
 				return Err(unavailable());
 			}
 			return Ok(Resolved::Brokered(route));
@@ -1030,7 +983,7 @@ impl Service {
 			.as_ref()
 			.ok_or_else(|| Error::Unavailable("Secret Store is not readable".into()))?;
 		match reader
-			.read_isolated(workspace_id, &row.secret_resource, &pinned)
+			.read_isolated(tenant_id, &row.secret_resource, &pinned)
 			.await
 		{
 			Ok(value) => Ok(Resolved::Value(value)),
@@ -1046,11 +999,11 @@ impl Service {
 	#[cfg(any(test, feature = "test-support"))]
 	pub async fn resolve_value(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		name: &str,
 		endpoint: &str,
 	) -> Result<SecretString> {
-		match self.resolve(workspace_id, name, endpoint, None).await? {
+		match self.resolve(tenant_id, name, endpoint, None).await? {
 			Resolved::Value(value) => Ok(value),
 			Resolved::Brokered(_) => Err(Error::Invalid(
 				"this call path cannot use the Workspace Secret broker".into(),
@@ -1066,12 +1019,12 @@ impl Service {
 	/// session; it never reads the value and never falls back to a direct call.
 	pub async fn call_secret(
 		self: &Arc<Self>,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		name: &str,
 		endpoint: &str,
 		call: SecretCall,
 	) -> Result<CallSecret> {
-		let row = self.active_row(workspace_id, name, endpoint).await?;
+		let row = self.active_row(tenant_id, name, endpoint).await?;
 		self.call_secret_row(&row, endpoint, call).await
 	}
 
@@ -1098,14 +1051,14 @@ impl Service {
 		};
 		let attach = call.attach.clone();
 		match self
-			.resolve_row(row.workspace_id, row, Some(call.clone()))
+			.resolve_row(row.tenant_id, row, Some(call.clone()))
 			.await?
 		{
 			Resolved::Brokered(first) => Ok(CallSecret::Brokered {
 				record,
 				source: Arc::new(RefreshSource {
 					service: Arc::downgrade(self),
-					workspace_id: row.workspace_id,
+					tenant_id: row.tenant_id,
 					secret: row.id,
 					endpoint: endpoint.into(),
 					call,
@@ -1122,24 +1075,24 @@ impl Service {
 		}
 	}
 
-	/// Destroys every Workspace Secret of a Workspace and its Secret Store contents,
-	/// for Workspace Deletion's purge.
-	pub async fn purge_workspace(
+	/// Destroys every Workspace Secret of a Tenant and its Secret Store contents,
+	/// for Tenant Deletion's purge.
+	pub async fn purge_tenant(
 		&self,
 		outside: &mut crate::OutsideTx,
-		by: Access,
+		by: TenantAccess,
 	) -> Result<usize> {
-		let workspace_id = by.workspace_id();
-		by.require_owner(workspace_id)?;
+		let tenant_id = by.tenant_id();
+		by.require_owner(tenant_id)?;
 		let mut purged = 0;
-		for row in self.repository.all(workspace_id).await? {
-			if row.workspace_id != workspace_id {
+		for row in self.repository.all(tenant_id).await? {
+			if row.tenant_id != tenant_id {
 				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
-			self.with_claim(workspace_id, async |claim| {
+			self.with_claim(tenant_id, async |claim| {
 				self.destroy_contents(outside, &row).await?;
 				self.repository
-					.remove_fenced(workspace_id, claim, row.id)
+					.remove_fenced(tenant_id, claim, row.id)
 					.await
 			})
 			.await?;
@@ -1155,24 +1108,22 @@ impl Service {
 	) -> Result<()> {
 		for version in self
 			.store
-			.versions(outside, row.workspace_id, &row.secret_resource)
+			.versions(outside, row.tenant_id, &row.secret_resource)
 			.await?
 		{
-			self.store
-				.destroy(outside, row.workspace_id, &version)
-				.await?;
+			self.store.destroy(outside, row.tenant_id, &version).await?;
 		}
 		self.store
-			.delete(outside, row.workspace_id, &row.secret_resource)
+			.delete(outside, row.tenant_id, &row.secret_resource)
 			.await
 	}
 
 	pub async fn reconcile(
 		&self,
 		outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 	) -> Result<usize> {
-		let result = self.reconcile_page(outside, workspace_id, None).await?;
+		let result = self.reconcile_page(outside, tenant_id, None).await?;
 		if result.failed != 0 {
 			return Err(Error::upstream(
 				crate::upstream::Service::SecretStore,
@@ -1187,12 +1138,12 @@ impl Service {
 	pub async fn reconcile_page(
 		&self,
 		outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		after: Option<Uuid>,
 	) -> Result<Reconciliation> {
 		let candidates = self
 			.repository
-			.reconciliation_candidates(workspace_id, after, RECONCILIATION_BATCH_SIZE)
+			.reconciliation_candidates(tenant_id, after, RECONCILIATION_BATCH_SIZE)
 			.await?;
 		let next = if candidates.len() == RECONCILIATION_BATCH_SIZE {
 			candidates.last().map(|row| row.id)
@@ -1205,7 +1156,7 @@ impl Service {
 			next,
 		};
 		for candidate in candidates {
-			if candidate.workspace_id != workspace_id {
+			if candidate.tenant_id != tenant_id {
 				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
 			match self.reconcile_candidate(outside, candidate).await {
@@ -1223,7 +1174,7 @@ impl Service {
 	) -> Result<bool> {
 		let ClaimOutcome::Acquired(claim) = self
 			.repository
-			.acquire_claim(candidate.workspace_id, CLAIM_LEASE_SECONDS)
+			.acquire_claim(candidate.tenant_id, CLAIM_LEASE_SECONDS)
 			.await?
 		else {
 			return Ok(false);
@@ -1233,7 +1184,7 @@ impl Service {
 			.await;
 		let _ = self
 			.repository
-			.release_claim(candidate.workspace_id, claim)
+			.release_claim(candidate.tenant_id, claim)
 			.await;
 		result
 	}
@@ -1248,12 +1199,12 @@ impl Service {
 	) -> Result<bool> {
 		let Some(mut row) = self
 			.repository
-			.by_id_fenced(candidate.workspace_id, claim, candidate.id)
+			.by_id_fenced(candidate.tenant_id, claim, candidate.id)
 			.await?
 		else {
 			return Ok(false);
 		};
-		if row.workspace_id != candidate.workspace_id || row.id != candidate.id {
+		if row.tenant_id != candidate.tenant_id || row.id != candidate.id {
 			return Err(unavailable());
 		}
 		let expected_revision = row.revision;
@@ -1262,13 +1213,13 @@ impl Service {
 			State::Pending if abandoned || row.created_at <= Utc::now() - PENDING_EXPIRY => {
 				// Deleting is idempotent across crashes before and after the write.
 				self.store
-					.delete(outside, row.workspace_id, &row.secret_resource)
+					.delete(outside, row.tenant_id, &row.secret_resource)
 					.await?;
 				row.state = State::Deleted;
 				row.revision += 1;
 				self.repository
 					.save_fenced(
-						candidate.workspace_id,
+						candidate.tenant_id,
 						claim,
 						expected_revision,
 						&row,
@@ -1281,19 +1232,19 @@ impl Service {
 			State::Active => {
 				let versions = self
 					.store
-					.versions(outside, row.workspace_id, &row.secret_resource)
+					.versions(outside, row.tenant_id, &row.secret_resource)
 					.await?;
 				// Listed first, then confirmed: see `settle_versions`.
 				self.repository
-					.by_id_fenced(row.workspace_id, claim, row.id)
+					.by_id_fenced(row.tenant_id, claim, row.id)
 					.await?
-					.filter(|r| r.id == row.id && r.workspace_id == row.workspace_id)
+					.filter(|r| r.id == row.id && r.tenant_id == row.tenant_id)
 					.ok_or_else(|| Error::NotFound("Workspace Secret".into()))?
 					.check_revision(row.revision)?;
 				settle_versions(
 					outside,
 					self.store.as_ref(),
-					row.workspace_id,
+					row.tenant_id,
 					versions,
 					row.require_active()?,
 					candidate.pinned_version.as_deref().filter(|_| abandoned),
@@ -1305,7 +1256,7 @@ impl Service {
 				row.pinned_version = None;
 				self.repository
 					.save_fenced(
-						candidate.workspace_id,
+						candidate.tenant_id,
 						claim,
 						expected_revision,
 						&row,
@@ -1325,7 +1276,7 @@ impl Service {
 /// weak Service so a finished request does not pin the Secret Store.
 struct RefreshSource {
 	service: std::sync::Weak<Service>,
-	workspace_id: WorkspaceId,
+	tenant_id: TenantId,
 	secret: Uuid,
 	endpoint: String,
 	call: SecretCall,
@@ -1338,8 +1289,8 @@ struct RefreshSource {
 
 #[async_trait]
 impl SecretRouteSource for RefreshSource {
-	fn workspace_id(&self) -> WorkspaceId {
-		self.workspace_id
+	fn tenant_id(&self) -> TenantId {
+		self.tenant_id
 	}
 	async fn route(&self) -> Result<SecretRoute> {
 		let service = self.service.upgrade().ok_or_else(|| {
@@ -1348,10 +1299,10 @@ impl SecretRouteSource for RefreshSource {
 		// Keep the selected id across refreshes: never reuse a replacement created after deletion.
 		let row = service
 			.repository
-			.by_id(self.workspace_id, self.secret)
+			.by_id(self.tenant_id, self.secret)
 			.await?;
 		let row = row
-			.filter(|row| row.workspace_id == self.workspace_id && row.state == State::Active)
+			.filter(|row| row.tenant_id == self.tenant_id && row.state == State::Active)
 			.ok_or_else(unavailable)?;
 		if !workspace_secrets::permits(&row.hosts, &self.endpoint).unwrap_or(false)
 			|| row.id != self.recorded.id
@@ -1363,12 +1314,12 @@ impl SecretRouteSource for RefreshSource {
 		if let Some(route) = first {
 			service
 				.repository
-				.check_call(self.workspace_id, &self.call.subject)
+				.check_call(self.tenant_id, &self.call.subject)
 				.await?;
 			return Ok(route);
 		}
 		match service
-			.resolve_row(self.workspace_id, &row, Some(self.call.clone()))
+			.resolve_row(self.tenant_id, &row, Some(self.call.clone()))
 			.await?
 		{
 			Resolved::Brokered(route) => Ok(route),

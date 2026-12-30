@@ -7,7 +7,7 @@ use uuid::Uuid;
 fn secret(name: &str, hosts: &[&str]) -> Metadata {
 	Metadata {
 		id: Uuid::now_v7(),
-		workspace_id: Uuid::new_v4().into(),
+		tenant_id: Uuid::new_v4().into(),
 		name: name.into(),
 		hosts: hosts.iter().map(|host| host.to_string()).collect(),
 		fingerprint: "f".repeat(16),

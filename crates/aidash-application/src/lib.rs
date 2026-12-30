@@ -1,10 +1,11 @@
-//! Workspace use cases and the external services they require.
+//! Use cases of Tenants and their Workspaces, and the external services they require.
 pub mod collections;
+pub mod configurator;
 pub mod coordination;
-pub mod definitions;
 pub mod duties;
 pub mod egress;
 pub mod external_operations;
+pub mod inbox;
 pub mod mcp_listing;
 pub mod memory;
 pub mod model_calls;
@@ -21,11 +22,13 @@ pub mod provider_authorization;
 pub mod provider_credentials;
 pub mod provider_tools;
 pub mod recovery;
+pub mod registry;
 pub mod repeats;
 pub mod route_refusal;
 pub mod script_tools;
 pub mod sign_in;
 pub mod task_group;
+pub mod tenants;
 pub mod upstream;
 pub mod work_claims;
 pub mod worker_budget;

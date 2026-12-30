@@ -1,12 +1,11 @@
-//! Workspace Script tools. All code, including examples, runs on the isolated Runner.
+//! Script tools of the Tenant Registry. All code, including examples, runs on the isolated Runner.
 //! The application owns retry classification and durable admission.
 use crate::{Error, OutsideTx, Result};
 use aidash_domain::{
-	ForbiddenReason, RunAuthority, WorkspaceId,
+	ForbiddenReason, RunAuthority, TenantAccess, TenantId, WorkspaceId,
 	ids::{DutyId, IdentityId},
 	registry::{bindings::QualifiedRef, rules::digest},
 	tool::script::{DeclaredEffect, ScriptToolConfig},
-	workspace::Access,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -203,10 +202,13 @@ pub trait ScriptPackages: Send + Sync {
 }
 
 /// One exact registered Script version with its verified dependency files.
+#[derive(Debug, Clone)]
 pub struct ScriptVersion {
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
 	pub id: Uuid,
 	pub reference: QualifiedRef,
+	/// What it is for, in the words of whoever registered it.
+	pub description: String,
 	pub config: ScriptToolConfig,
 	pub artifacts: Vec<ScriptArtifact>,
 }
@@ -257,10 +259,10 @@ impl ScriptVersion {
 		Ok(())
 	}
 
-	/// The gateway must additionally recheck the active command, current
-	/// Workspace authority and any applicable Connection and exact consent.
-	pub fn require_effect(&self, workspace: WorkspaceId, effect: &DeclaredEffect) -> Result<()> {
-		if self.workspace_id != workspace {
+	/// `tenant` is the one of the calling Workspace. The gateway must additionally recheck the
+	/// active command, current Workspace authority and any applicable Connection and exact consent.
+	pub fn require_effect(&self, tenant: TenantId, effect: &DeclaredEffect) -> Result<()> {
+		if self.tenant_id != tenant {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if !self.config.declared_effects.contains(effect) {
@@ -279,14 +281,17 @@ pub enum ScriptAdmission {
 	Settled(ScriptOutcome),
 }
 
-/// Implement each method in its own short, Workspace-scoped transaction.
+/// Implement each method in its own short transaction: `save` and `list` in the scope of the
+/// Tenant, the others in that of the calling Workspace.
 #[async_trait]
 pub trait ScriptRepository: Send + Sync {
-	async fn save(&self, by: Access, version: &ScriptVersion) -> Result<()>;
-	async fn list(&self, by: Access) -> Result<Vec<QualifiedRef>>;
+	async fn save(&self, by: TenantAccess, version: &ScriptVersion) -> Result<()>;
+	/// Every enabled version, without the files of its dependencies.
+	async fn list(&self, by: TenantAccess) -> Result<Vec<ScriptVersion>>;
 	/// Recheck the caller's membership, execution authority or active Duty and
-	/// the enabled script version before serving it.
-	async fn version(&self, call: &ScriptCall) -> Result<ScriptVersion>;
+	/// the enabled script version before serving it from the Registry of the
+	/// Workspace's own Tenant, which comes with it.
+	async fn version(&self, call: &ScriptCall) -> Result<(TenantId, ScriptVersion)>;
 	/// Reserve exactly one script_calls row for (Workspace, script, key).
 	/// Serialize racing repeats, reject different digests and return an ended
 	/// result unchanged. A recovered operation retains its original ID.
@@ -327,10 +332,10 @@ pub async fn register(
 	outside: &mut OutsideTx,
 	repo: &dyn ScriptRepository,
 	runner: &dyn ScriptRunner,
-	by: Access,
+	by: TenantAccess,
 	version: &ScriptVersion,
 ) -> Result<()> {
-	by.within(version.workspace_id)?;
+	by.require_administrator(version.tenant_id)?;
 	version.validate()?;
 	for example in &version.config.examples {
 		let operation = Uuid::now_v7();
@@ -397,8 +402,8 @@ pub async fn invoke(
 	call: &ScriptCall,
 ) -> Result<ScriptOutcome> {
 	let request_sha256 = call.request_sha256()?;
-	let version = store.version(call).await?;
-	if version.workspace_id != call.workspace_id || version.id != call.script_tool_id {
+	let (tenant, version) = store.version(call).await?;
+	if version.tenant_id != tenant || version.id != call.script_tool_id {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	version.validate()?;

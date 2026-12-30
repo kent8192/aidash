@@ -1,4 +1,5 @@
 use super::*;
+use crate::registry::{GOAL_JUDGE, host_agent};
 use aidash_domain::{
 	CandidateId, CandidateStatus, RunPhase,
 	budgets::Room,
@@ -8,6 +9,9 @@ use aidash_domain::{
 	message::NewMessage,
 	task::{GoalChange, GoalText, MoreRoom, help::HelpStatus},
 };
+
+/// Where a judge's context keeps the answer to the question it asked.
+const CLARIFICATION: &str = "clarification";
 
 impl WorkspaceState {
 	pub fn revise_goal(
@@ -118,14 +122,8 @@ impl WorkspaceState {
 						&& matches!(a.verdict, Some(Verdict::NeedsHuman { .. }))
 				})
 				.ok_or_else(|| missing("Judgment question"))?;
-			let context = state
-				.contexts
-				.entry(judge.judge_run_id)
-				.or_insert_with(|| serde_json::json!({}));
-			context
-				.as_object_mut()
-				.ok_or_else(|| Error::Invalid("Invalid judgment context".into()))?
-				.insert("clarification".into(), serde_json::to_value(&answer)?);
+			let run = judge.judge_run_id;
+			state.keep(run, CLARIFICATION, &answer)?;
 			if state.task.status == TaskStatus::WaitingForHuman {
 				state.task.go_on(by, MoreRoom::default(), now)?;
 			}
@@ -157,7 +155,7 @@ impl WorkspaceState {
 	) -> Result<()> {
 		let by = self.access(person)?;
 		let state = self.task_mut(id)?;
-		by.require_requester_or_owner(state.task.requester_identity_id)?;
+		by.require_requester_or_administrator(state.task.requester_identity_id)?;
 		if !state.artifacts.iter().any(|a| a.reference() == version) {
 			return Err(missing("Artifact"));
 		}
@@ -235,7 +233,7 @@ impl WorkspaceState {
 			.wind_down();
 		state.cleanup(judge, now);
 		match &applied {
-			Applied::Completed => state.end_all(now),
+			Applied::Completed => self.end_task(id, now)?,
 			Applied::Defects { defects, .. } => {
 				for defect in defects {
 					state.announce(Message::of_defect(
@@ -272,15 +270,10 @@ impl TaskState {
 				&& a.state == AttemptState::Adopted
 		}) {
 			if let Some(Verdict::NeedsHuman { question, .. }) = &attempt.verdict
-				&& let Some(answer) = self
-					.contexts
-					.get(&attempt.judge_run_id)
-					.and_then(|v| v.get("clarification"))
+				&& let Some(answer) = self.kept(attempt.judge_run_id, CLARIFICATION)?
+				&& !matches!(answer, GapAnswer::AcceptsAsIs(_))
 			{
-				let answer = serde_json::from_value(answer.clone())?;
-				if !matches!(answer, GapAnswer::AcceptsAsIs(_)) {
-					answers.push((question.clone(), answer));
-				}
+				answers.push((question.clone(), answer));
 			}
 		}
 		Ok(answers)
@@ -350,10 +343,7 @@ impl TaskState {
 			id,
 			&self.task,
 			RunKind::GoalJudge,
-			AgentRef {
-				agent_id: "goal-judge".into(),
-				agent_version: "1.0.0".into(),
-			},
+			host_agent(GOAL_JUDGE),
 			now,
 		);
 		self.insert_run(judge);

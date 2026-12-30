@@ -6,7 +6,7 @@ use crate::{
 	script_tools::ScriptCall,
 };
 use aidash_domain::{
-	AdvanceConsent, ConnectionScope, Duty, ExactCall, RunAuthority, RunPhase, TaskId,
+	AdvanceConsent, Duty, ExactCall, RunAuthority, RunPhase, TaskId,
 	consent::{AdvanceGrant, CallEffect},
 	duties::{
 		Definition, Delivery, DeliveryChecks, DutyEvent, DutyStatus, EventInput, EventOutcome,
@@ -15,7 +15,7 @@ use aidash_domain::{
 		scripts::{Filter, FilterResult, PollOutput},
 	},
 	identity::Principal,
-	ids::{ConnectionId, ConsentId, DutyId, IdentityId},
+	ids::{ConsentId, DutyId, IdentityId},
 	task::AgentRef,
 	workspace::Access,
 };
@@ -139,17 +139,6 @@ impl WorkspaceState {
 		Ok(by)
 	}
 
-	fn duty_connection(&self, id: ConnectionId) -> Result<&ConnectionScope> {
-		self.connections
-			.iter()
-			.find(|c| {
-				c.connection_id == id
-					&& c.workspace_id == self.workspace.id
-					&& c.revoked_at.is_none()
-			})
-			.ok_or_else(|| Error::NotFound("Connection".into()))
-	}
-
 	pub fn draft_duty(
 		&mut self,
 		by: Principal,
@@ -188,7 +177,7 @@ impl WorkspaceState {
 	) -> Result<()> {
 		let by = self.access(person)?;
 		if let Some(connection) = review.connection_id {
-			self.duty_connection(connection)?;
+			self.connection(connection)?;
 		}
 		self.duties.duty_mut(id)?.enable(by, review, now)?;
 		Ok(())
@@ -213,13 +202,13 @@ impl WorkspaceState {
 
 	pub fn grant_advance_consent(
 		&mut self,
-		owner: IdentityId,
+		administrator: IdentityId,
 		id: DutyId,
 		grant: AdvanceGrant,
 		now: DateTime<Utc>,
 	) -> Result<ConsentId> {
-		let by = self.access(owner)?;
-		by.require_owner(self.workspace.id)?;
+		let by = self.access(administrator)?;
+		by.require_administrator(self.workspace.id)?;
 		let duty = self
 			.duties
 			.duties
@@ -235,7 +224,7 @@ impl WorkspaceState {
 			key,
 			id,
 			by,
-			self.duty_connection(grant.connection_id)?,
+			self.connection(grant.connection_id)?,
 			grant,
 			now,
 		)?;
@@ -245,11 +234,11 @@ impl WorkspaceState {
 
 	pub fn revoke_advance_consent(
 		&mut self,
-		owner: IdentityId,
+		administrator: IdentityId,
 		id: ConsentId,
 		now: DateTime<Utc>,
 	) -> Result<()> {
-		let by = self.access(owner)?;
+		let by = self.access(administrator)?;
 		self.duties
 			.advance_consents
 			.iter_mut()
@@ -356,7 +345,7 @@ impl WorkspaceState {
 		let cursor = self.duties.cursors.get(&id).cloned().unwrap_or_default();
 		let poll = duty.poll(
 			requester,
-			self.duty_connection(read.connection_id)?,
+			self.connection(read.connection_id)?,
 			&read,
 			effect,
 			cursor,
@@ -393,7 +382,8 @@ impl WorkspaceState {
 		if duty.next_due_at != Some(poll.due) || duty.enabled_at != poll.enabled_at {
 			return Ok(PollSettlement::Stale);
 		}
-		self.duty_connection(poll.read.connection_id)?
+		self.connection(poll.read.connection_id)?
+			.scope()
 			.covers(&poll.read)
 			.map_err(aidash_domain::Error::from)?;
 		let outcome = match PollOutput::parse(output) {
@@ -468,6 +458,8 @@ impl WorkspaceState {
 	/// With no decision, a configured filter returns Delivery::Filter. Invoke
 	/// its pinned Script outside the transaction then submit Filter::result.
 	/// The domain checks the event, attempts and reviewed version again.
+	///
+	/// Without `agents`, a new Task starts with [`default_agents`](Self::default_agents).
 	pub fn deliver_duty(
 		&mut self,
 		id: DutyId,
@@ -478,7 +470,7 @@ impl WorkspaceState {
 		let requester = self.duty_requester(id)?;
 		let duty = &self.duties.duties[&id];
 		if let Some(connection) = duty.definition.connection_id {
-			self.duty_connection(connection)?;
+			self.connection(connection)?;
 		}
 		let busy = self.duties.busy(id, &self.tasks);
 		let prefix = format!("duty:{id}:");
@@ -535,21 +527,20 @@ impl WorkspaceState {
 							.expect("just started")
 							.duty_input = Some(Value::String(started.input.clone()));
 					}
-					Err(
-						Error::Domain(aidash_domain::Error::Invalid(reason))
-						| Error::Invalid(reason),
-					) => {
-						if let Some(event_id) = started.task.duty_event_id
-							&& let Some(event) =
-								self.duties.events.iter_mut().find(|e| e.id == event_id)
-						{
-							event.retry(now)?;
-							event.reason = Some(reason);
-							return Ok(Delivery::RetryAt(event.next_attempt_at));
-						}
-						return Err(Error::Invalid(reason));
+					// Nothing was kept of the attempt. The Duty shows why until one succeeds.
+					Err(refusal) => {
+						let event = self
+							.duties
+							.events
+							.iter_mut()
+							.find(|e| Some(e.id) == started.task.duty_event_id);
+						let Some(event) = event else {
+							return Err(refusal);
+						};
+						event.retry(now)?;
+						event.reason = Some(refusal.words());
+						return Ok(Delivery::RetryAt(event.next_attempt_at));
 					}
-					Err(other) => return Err(other),
 				}
 			}
 			Delivery::Delivered { run_id, input, .. } => {
@@ -570,7 +561,7 @@ impl WorkspaceState {
 }
 
 mod webhooks;
-pub use webhooks::{ManagedWebhookSecrets, Webhooks};
+pub use webhooks::{DutyWebhook, ManagedWebhookSecrets, Webhooks};
 mod worker;
 pub use worker::DutyWorker;
 

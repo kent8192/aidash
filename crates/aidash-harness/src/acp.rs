@@ -1,0 +1,446 @@
+//! An External Agent's part in a Run, one ACP turn after the other (ADR 0288).
+//!
+//! A turn is one job of the Runner under one operation. Its Worker opens it with a prompt and waits
+//! for the job. Meanwhile the job reports to the API process: every tool call of the shared Task
+//! ([`call_tool`]), what it saw ([`observe`]), each request of its model ([`admit_request`]) and at
+//! last how the turn ended ([`complete`]). Both processes know a turn only by the state kept here,
+//! so either one can close it, and a report that comes twice changes nothing.
+//!
+//! What a turn was told is kept until the Agent's session is known to have it. A turn that got lost
+//! is told again.
+mod ending;
+mod events;
+mod gateway;
+mod prompt;
+mod tools;
+
+pub use ending::{Completion, Outcome, Report, complete};
+pub(crate) use ending::{returned, settle};
+pub use events::{Record, observe};
+pub use gateway::{Grant, admit_request, settle_request};
+pub use tools::{Answer, Call, call_tool};
+
+use crate::{activity, brief, coordination::Parting, dispatch};
+use aidash_application::{
+	Error, OutsideTx, Result,
+	coordination::{InferenceRoute, WorkspaceState},
+	ports::WorkspaceRepository,
+	registry::{INFERENCE, Payer},
+};
+use aidash_domain::{
+	AgentEngine, ExecutionGeneration, ForbiddenReason, RunAuthority, RunKind, TaskRun, TaskStatus,
+	WaitReason,
+	budgets::{NewReservation, Reserved},
+	digest::raw_hex_sha256,
+	external_agent::{ExternalAgentAuthMode, ExternalAgentSnapshot, GatewayCall, TurnChecks},
+	ids::{AttemptId, GoalRevision, OperationId},
+	projection::native::{Envelope, NativeMessage, Source},
+	registry::EntityRef,
+	run_activity::{ActivityUsage, NewActivity, RunActivityKind},
+	task::{Leave, specialist::WorkingSet},
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+/// Where a Run's context keeps the exchange with its External Agent.
+const CONTEXT: &str = "acp";
+
+/// What one job needs to take a turn. The manifest is made from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turn {
+	pub operation: OperationId,
+	pub authority: RunAuthority,
+	pub role: RunKind,
+	/// Its guidance is the Agent's instructions, which the prompt of a new session has already.
+	pub agent: ExternalAgentSnapshot,
+	pub auth_mode: ExternalAgentAuthMode,
+	pub uses: WorkingSet,
+	/// The session to go on with, restored from the archive that this operation saved.
+	pub session: Option<(String, OperationId)>,
+	/// The operation whose archive of `/work` is the newest.
+	pub work: Option<OperationId>,
+	pub prompt: String,
+}
+
+/// What ends a turn at once, as a job is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cut {
+	Stop,
+	/// The Goal is reached.
+	Completed,
+	BudgetExhausted,
+	AccessLost,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Exchange {
+	session: Option<Session>,
+	work: Option<OperationId>,
+	/// What the next prompt tells.
+	parts: Vec<NativeMessage>,
+	/// The question whose answer the Run waits for.
+	question: Option<Envelope>,
+	open: Option<Open>,
+	/// A turn that has ended and that nobody has acted on yet.
+	ended: Option<Ended>,
+	/// How many turns in a row broke off without a reason that passes.
+	broken: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Session {
+	id: String,
+	engine: AgentEngine,
+	/// The Goal it was told.
+	goal: GoalRevision,
+	saved_by: OperationId,
+}
+
+/// The turn whose job runs.
+#[derive(Serialize, Deserialize)]
+struct Open {
+	operation: OperationId,
+	generation: ExecutionGeneration,
+	started_at: DateTime<Utc>,
+	role: RunKind,
+	agent: ExternalAgentSnapshot,
+	auth_mode: ExternalAgentAuthMode,
+	uses: WorkingSet,
+	goal: GoalRevision,
+	prompt: String,
+	/// Everything it was told, Notices beside tool results included.
+	parts: Vec<NativeMessage>,
+	/// The last record of the job that was taken in.
+	seen: Option<u64>,
+	/// The model that the harness says it uses.
+	model: Option<String>,
+	/// How many tokens of its context window the session fills, and of how many.
+	context: Option<(u64, u64)>,
+	receipts: Vec<tools::Receipt>,
+	parting: Option<Parting>,
+	/// Since when another execution of the Run waits for its report.
+	orphaned_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Ended {
+	generation: ExecutionGeneration,
+	/// `None` for a turn that nobody reported on.
+	outcome: Option<Outcome>,
+	/// What the Agent said last.
+	words: String,
+	parting: Option<Parting>,
+}
+
+impl Exchange {
+	fn load(state: &WorkspaceState, auth: RunAuthority) -> Result<Self> {
+		let saved = state.task(auth.task_id)?.kept(auth.run_id, CONTEXT)?;
+		Ok(saved.unwrap_or_default())
+	}
+
+	fn save(&self, state: &mut WorkspaceState, auth: RunAuthority) -> Result<()> {
+		state
+			.task_mut(auth.task_id)?
+			.keep(auth.run_id, CONTEXT, self)
+	}
+
+	/// The open turn, if it is this operation's.
+	fn turn_mut(&mut self, operation: OperationId) -> Option<&mut Open> {
+		self.open
+			.as_mut()
+			.filter(|open| open.operation == operation)
+	}
+
+	fn turn_of(&self, auth: RunAuthority, open: &Open) -> Turn {
+		Turn {
+			operation: open.operation,
+			authority: auth,
+			role: open.role,
+			agent: open.agent.clone(),
+			auth_mode: open.auth_mode,
+			uses: open.uses.clone(),
+			session: self
+				.session
+				.as_ref()
+				.map(|session| (session.id.clone(), session.saved_by)),
+			work: self.work,
+			prompt: open.prompt.clone(),
+		}
+	}
+}
+
+impl Open {
+	fn model_name(&self) -> String {
+		self.model
+			.clone()
+			.unwrap_or_else(|| route_model(&self.agent))
+	}
+}
+
+/// What a turn of `agent` is listed under before the harness has named a model.
+fn route_model(agent: &ExternalAgentSnapshot) -> String {
+	agent
+		.model
+		.clone()
+		.unwrap_or_else(|| agent.harness.to_string())
+}
+
+/// Read the turn again that a job of `operation` takes. Only the current execution gets it.
+pub fn turn(
+	state: &WorkspaceState,
+	auth: RunAuthority,
+	operation: OperationId,
+	now: DateTime<Utc>,
+) -> Result<Turn> {
+	state.admit(auth, now)?;
+	let exchange = Exchange::load(state, auth)?;
+	exchange
+		.open
+		.as_ref()
+		.filter(|open| open.operation == operation && open.generation == auth.generation)
+		.map(|open| exchange.turn_of(auth, open))
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+}
+
+/// Begin the next turn. `None` if the Run was let go of instead.
+pub(crate) async fn open(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+) -> Result<Option<Turn>> {
+	let opened = repo
+		.transact(outside, auth.workspace_id, move |state, now| {
+			begin(state, auth, now)
+		})
+		.await;
+	let error = match opened {
+		Err(error) => error,
+		opened => return opened,
+	};
+	let is_out_of_calls = dispatch::is_out_of_calls(&error);
+	if !is_out_of_calls && !matches!(error, Error::BudgetExhausted { .. }) {
+		return Err(error);
+	}
+	repo.transact(outside, auth.workspace_id, move |state, now| {
+		if is_out_of_calls {
+			state.leave(auth, Leave::Failed, now)
+		} else {
+			state.wait_budget(auth, 1, now)
+		}
+	})
+	.await?;
+	Ok(None)
+}
+
+fn begin(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	now: DateTime<Utc>,
+) -> Result<Option<Turn>> {
+	let run = state.admit(auth, now)?.clone();
+	if state.wait_model_unbound(auth, now)? {
+		return Ok(None);
+	}
+	let task = state.task(auth.task_id)?.task.clone();
+	let purpose = run.role_kind.into();
+	state
+		.budgets(&task, now)
+		.admit(purpose, 1)
+		.map_err(|refusal| Error::BudgetExhausted {
+			stop: false,
+			message: refusal.to_string(),
+		})?;
+	let definition = state.definition(&run)?.agent;
+	let Some(agent) = snapshot(&run, &definition.engine, definition.instructions) else {
+		// Its engine is a Model by now, which the next lease finds.
+		state.leave(auth, Leave::Yield, now)?;
+		return Ok(None);
+	};
+	let auth_mode = admit(state, &run, &agent, auth, now)?;
+
+	let mut exchange = Exchange::load(state, auth)?;
+	if exchange.open.is_some() || exchange.ended.is_some() {
+		return Err(Error::Conflict("previous turn has not settled".into()));
+	}
+	if exchange
+		.session
+		.as_ref()
+		.is_some_and(|session| session.engine != definition.engine)
+	{
+		exchange.session = None;
+	}
+	let mut parts = std::mem::take(&mut exchange.parts);
+	let input = state
+		.task_mut(auth.task_id)?
+		.wait_inputs
+		.remove(&auth.run_id);
+	if let Some(input) = input {
+		parts.push(brief::resolved(exchange.question.take(), input));
+	}
+	if let Some(news) = state.turn(auth, now)? {
+		activity::notices(state, auth, &news.notices, now)?;
+		parts.push(brief::data(Source::TurnNotice, serde_json::to_value(news)?));
+	}
+	let goal = task.current_goal_revision;
+	let told = exchange.session.as_ref().map(|session| session.goal);
+	let prompt = prompt::Prompt {
+		opens_session: exchange.session.is_none(),
+		instructions: agent.guidance.as_deref().unwrap_or_default(),
+		role: run.role_kind,
+		task: (told != Some(goal))
+			.then(|| brief::input(state, auth, run.role_kind))
+			.transpose()?,
+		parts: &parts,
+	}
+	.text(auth);
+
+	let operation = OperationId::from(Uuid::now_v7());
+	let route = InferenceRoute {
+		model: route_model(&agent),
+		connection_id: agent.connection_id,
+	};
+	let label = route.model.clone();
+	// The turn itself costs nothing. The gateway reserves each request of its model.
+	let reservation = NewReservation {
+		attempt_id: attempt(operation),
+		tenant_id: state.tenant.id,
+		authority: auth,
+		purpose,
+		request_digest: raw_hex_sha256(prompt.as_bytes()),
+		estimate_nanocredits: 0,
+	};
+	if !matches!(
+		state.reserve_inference(reservation, route, now)?,
+		Reserved::Fresh(_)
+	) {
+		return Err(Error::Conflict("turn was already opened".into()));
+	}
+	state.record_activity(
+		auth.task_id,
+		auth.run_id,
+		NewActivity {
+			kind: RunActivityKind::AcpTurnStarted,
+			label,
+			status: None,
+			started_at: now,
+			finished_at: None,
+			usage: ActivityUsage::default(),
+			payload: Map::from_iter([("operation_id".to_owned(), json!(operation))]),
+		},
+	)?;
+	let open = Open {
+		operation,
+		generation: auth.generation,
+		started_at: now,
+		role: run.role_kind,
+		agent,
+		auth_mode,
+		uses: definition.uses,
+		goal,
+		prompt,
+		parts,
+		seen: None,
+		model: None,
+		context: None,
+		receipts: Vec::new(),
+		parting: None,
+		orphaned_at: None,
+	};
+	let turn = exchange.turn_of(auth, &open);
+	exchange.open = Some(open);
+	exchange.save(state, auth)?;
+	Ok(Some(turn))
+}
+
+/// The reservation of a turn has the id of its operation.
+fn attempt(operation: OperationId) -> AttemptId {
+	operation.get().into()
+}
+
+fn snapshot(
+	run: &TaskRun,
+	engine: &AgentEngine,
+	instructions: String,
+) -> Option<ExternalAgentSnapshot> {
+	match engine {
+		AgentEngine::InternalModel { .. } => None,
+		AgentEngine::ExternalAcp {
+			harness,
+			model,
+			connection_id,
+		} => Some(ExternalAgentSnapshot {
+			entry: EntityRef {
+				id: run.agent_id.clone(),
+				version: run.agent_version.clone(),
+			},
+			harness: *harness,
+			model: model.clone(),
+			connection_id: *connection_id,
+			guidance: (!instructions.is_empty()).then_some(instructions),
+		}),
+	}
+}
+
+/// Whether `agent` may call its model now. Its Connection has to permit the use of a model at the
+/// host that gets the key.
+fn admit(
+	state: &WorkspaceState,
+	run: &TaskRun,
+	agent: &ExternalAgentSnapshot,
+	auth: RunAuthority,
+	now: DateTime<Utc>,
+) -> Result<ExternalAgentAuthMode> {
+	let payer = state.payer(run)?;
+	let gateway = match &payer {
+		Payer::Connection {
+			connection,
+			destination,
+		} => Some(GatewayCall {
+			connection: state.connection(connection.id())?,
+			destination,
+			operation: INFERENCE,
+		}),
+		Payer::Subscription(_) | Payer::Nobody => None,
+	};
+	Ok(agent.admit_turn(
+		TurnChecks {
+			tenant: &state.tenant,
+			workspace: &state.workspace,
+			offering: state.offering,
+			gateway,
+			task: &state.task(auth.task_id)?.task,
+			run,
+			authority: &auth,
+		},
+		now,
+	)?)
+}
+
+/// Why the execution of `auth` may not go on, if it may not.
+fn cut(state: &WorkspaceState, auth: RunAuthority, now: DateTime<Utc>) -> Result<Option<Cut>> {
+	if state.admit(auth, now).is_ok() {
+		return Ok(None);
+	}
+	let task = state.task(auth.task_id)?;
+	Ok(Some(if task.task.status == TaskStatus::Completed {
+		Cut::Completed
+	} else if task.run(auth.run_id)?.wait_reason == Some(WaitReason::Budget) {
+		Cut::BudgetExhausted
+	} else if state.access(task.task.requester_identity_id).is_err() {
+		Cut::AccessLost
+	} else {
+		Cut::Stop
+	}))
+}
+
+/// A note of the host for the next prompt.
+fn note(content: Value) -> NativeMessage {
+	brief::data(Source::PodNotice, content)
+}
+
+#[cfg(test)]
+mod tests;

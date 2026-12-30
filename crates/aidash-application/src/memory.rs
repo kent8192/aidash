@@ -1,8 +1,13 @@
 //! Notes never enter an initial or recovered prompt. Lookups resolve the current
 //! rows and the precise source versions in the same Workspace transaction.
-use crate::{Error, Result, coordination::WorkspaceState};
+use crate::{
+	Error, Result,
+	coordination::{TaskState, WorkspaceState},
+	registry::{DREAMING, host_agent},
+};
 use aidash_domain::{
 	Note, NoteContent, RunAuthority, RunId, RunKind, TaskId,
+	budgets::Budgets,
 	identity::Principal,
 	ids::{IdentityId, NoteId},
 	memory::{
@@ -11,7 +16,7 @@ use aidash_domain::{
 		extraction::Extraction,
 		lookup::{self, Found, Hit, Lookup},
 	},
-	task::{Actor, AgentRef},
+	task::Actor,
 };
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
@@ -206,46 +211,49 @@ impl WorkspaceState {
 		)?)
 	}
 
-	/// Admission checks do not reserve a Slot. The paid step takes the normal
-	/// inference reservation with Purpose::Dreaming just before dispatch.
-	pub fn start_dreaming(
-		&mut self,
-		task_id: TaskId,
-		agent: AgentRef,
-		model_available: bool,
-		estimate_nanocredits: i64,
-		now: DateTime<Utc>,
-	) -> Result<Dreaming> {
-		if estimate_nanocredits < 0 {
-			return Err(Error::Invalid("negative Dreaming estimate".into()));
-		}
-		let allowance = self.allowance(now);
-		let state = self.task(task_id)?;
-		self.access(state.task.requester_identity_id)?;
-		if let Some(run) = state
-			.runs
-			.values()
-			.find(|r| r.role_kind == RunKind::Dreaming)
-		{
-			return Ok(Dreaming::AlreadyScheduled(run.id));
-		}
-		match dreaming::after_task(
+	/// Whether to learn from an ended Task with the Models and the money there are now.
+	pub(crate) fn learning(&self, state: &TaskState, month: &Budgets) -> Learning {
+		let estimate = self.dreaming_estimate(state);
+		dreaming::after_task(
 			&self.workspace,
 			&state.task,
-			model_available,
-			&allowance,
-			estimate_nanocredits,
-		) {
-			Learning::Start => {
-				let state = self.tasks.get_mut(&task_id).expect("just read");
-				Ok(Dreaming::Started(state.add_run(
-					RunKind::Dreaming,
-					agent,
-					now,
-				)))
+			estimate.is_some(),
+			month,
+			estimate.unwrap_or_default(),
+		)
+	}
+
+	/// Admission checks do not reserve a Slot. The paid step takes the normal
+	/// inference reservation with Purpose::Dreaming just before dispatch. What has to be put off
+	/// stays pending on the Task and starts with [`acquire_next`](Self::acquire_next).
+	pub fn start_dreaming(&mut self, task_id: TaskId, now: DateTime<Utc>) -> Result<Dreaming> {
+		let state = self.task(task_id)?;
+		self.access(state.task.requester_identity_id)?;
+		let scheduled = state.dreaming_run();
+		let learning = self.learning(state, &self.month_budgets(now));
+		let state = self.task_mut(task_id)?;
+		let outcome = match (scheduled, learning) {
+			(Some(run), _) => Dreaming::AlreadyScheduled(run),
+			(None, Learning::Start) => {
+				Dreaming::Started(state.add_run(RunKind::Dreaming, host_agent(DREAMING), now))
 			}
-			Learning::Defer(reason) => Ok(Dreaming::Deferred(reason)),
-			Learning::No => Ok(Dreaming::DisabledOrOpen),
+			(None, Learning::Defer(reason)) => Dreaming::Deferred(reason),
+			(None, Learning::No) => Dreaming::DisabledOrOpen,
+		};
+		state.dreaming_pending = matches!(outcome, Dreaming::Deferred(_));
+		Ok(outcome)
+	}
+
+	/// Forget what was still to be learned, because the Workspace no longer wants it.
+	pub(crate) fn stop_dreaming(&mut self, now: DateTime<Utc>) {
+		for state in self.tasks.values_mut() {
+			state.dreaming_pending = false;
+			let learns = state
+				.dreaming_run()
+				.is_some_and(|run| !state.runs[&run].phase.has_ended());
+			if learns {
+				state.end_all(now);
+			}
 		}
 	}
 
@@ -367,6 +375,16 @@ impl WorkspaceState {
 		self.memory
 			.extend(rows.into_iter().map(|note| (note.id, note)));
 		Ok(())
+	}
+}
+
+impl TaskState {
+	/// The Run that learns, or has learned, from the Task.
+	pub(crate) fn dreaming_run(&self) -> Option<RunId> {
+		self.runs
+			.values()
+			.find(|run| run.role_kind == RunKind::Dreaming)
+			.map(|run| run.id)
 	}
 }
 

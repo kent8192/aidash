@@ -1,12 +1,12 @@
 //! Browser-bound sign-in. An issuer and subject identify a person globally.
-//! A session grants no Workspace authority. Each request still needs membership.
+//! A session grants no authority in a Tenant. Each request still needs membership.
 use crate::{
 	Error, OutsideTx, Result,
 	provider_authorization::{challenge, random_secret},
-	workspaces::{WorkspaceDirectory, first_login, token_hash},
+	tenants::{TenantDirectory, first_login, token_hash},
 };
 use aidash_domain::{
-	Workspace,
+	Tenant, Workspace,
 	identity::{
 		Principal,
 		authority::{DashboardStatusFailure, dashboard_status},
@@ -139,7 +139,9 @@ pub trait Repository: Send + Sync {
 
 pub struct SignedIn {
 	pub identity_id: IdentityId,
-	pub personal: Workspace,
+	/// The person's own Tenant and its oldest Workspace.
+	pub personal: Tenant,
+	pub workspace: Workspace,
 	pub return_to: String,
 	pub token: SecretString,
 	pub csrf: SecretString,
@@ -147,7 +149,7 @@ pub struct SignedIn {
 
 pub struct Service<'a> {
 	pub repository: &'a dyn Repository,
-	pub directory: &'a dyn WorkspaceDirectory,
+	pub directory: &'a dyn TenantDirectory,
 	pub verifier: &'a dyn Verifier,
 	/// Both values are deployment configuration, never callback parameters.
 	pub issuer: &'a str,
@@ -288,7 +290,7 @@ impl Service<'_> {
 			return Err(Error::Unauthorized);
 		}
 		let identity_id = self.current(&account, sign_in.auth_time, now)?;
-		let personal = first_login(outside, self.directory, identity_id, now).await?;
+		let (personal, workspace) = first_login(outside, self.directory, identity_id, now).await?;
 		let token = SecretString::from(random_secret());
 		let csrf = SecretString::from(random_secret());
 		self.repository
@@ -312,6 +314,7 @@ impl Service<'_> {
 		Ok(SignedIn {
 			identity_id,
 			personal,
+			workspace,
 			return_to: pending.return_to,
 			token,
 			csrf,
@@ -380,7 +383,7 @@ impl Service<'_> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_domain::{WorkspaceId, workspace::Membership};
+	use crate::test_support::MemoryRepository;
 	use secrecy::ExposeSecret;
 	use std::sync::Mutex;
 
@@ -389,57 +392,6 @@ mod tests {
 		pending: Mutex<Option<Pending>>,
 		account: Mutex<Option<Account>>,
 		session: Mutex<Option<Session>>,
-		personal: Mutex<Option<Workspace>>,
-	}
-
-	#[async_trait]
-	impl WorkspaceDirectory for Fixture {
-		async fn identity_workspaces(
-			&self,
-			_: &mut OutsideTx,
-			person: IdentityId,
-		) -> Result<Vec<(Workspace, Membership)>> {
-			Ok(self
-				.personal
-				.lock()
-				.unwrap()
-				.iter()
-				.filter(|w| w.owner_identity_id == person)
-				.map(|w| (w.clone(), w.owner_membership()))
-				.collect())
-		}
-		async fn invitation_workspace(
-			&self,
-			_: &mut OutsideTx,
-			_: [u8; 32],
-		) -> Result<Option<WorkspaceId>> {
-			Ok(None)
-		}
-		async fn create(
-			&self,
-			_: &mut OutsideTx,
-			workspace: Workspace,
-			member: Membership,
-		) -> Result<Workspace> {
-			assert_eq!(member, workspace.owner_membership());
-			let mut existing = self.personal.lock().unwrap();
-			assert!(existing.is_none());
-			*existing = Some(workspace.clone());
-			Ok(workspace)
-		}
-		async fn delete_owned(
-			&self,
-			_: &mut OutsideTx,
-			id: WorkspaceId,
-			owner: IdentityId,
-		) -> Result<()> {
-			self.personal
-				.lock()
-				.unwrap()
-				.take_if(|w| w.id == id && w.owner_identity_id == owner)
-				.map(drop)
-				.ok_or(Error::Unauthorized)
-		}
 	}
 
 	#[async_trait]
@@ -563,10 +515,14 @@ mod tests {
 		}
 	}
 
-	fn service<'a>(store: &'a Fixture, url: &'a Url) -> Service<'a> {
+	fn service<'a>(
+		store: &'a Fixture,
+		directory: &'a MemoryRepository,
+		url: &'a Url,
+	) -> Service<'a> {
 		Service {
 			repository: store,
-			directory: store,
+			directory,
 			verifier: store,
 			issuer: "status",
 			callback_uri: url,
@@ -575,12 +531,12 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn only_the_bound_browser_signs_in_once_and_returns_to_its_personal_workspace() {
+	async fn only_the_bound_browser_signs_in_once_and_returns_to_its_personal_tenant() {
 		OutsideTx::test_root(async |outside| {
-			let store = Fixture::default();
-			let url = Url::parse("https://aidash.example/auth/oidc/callback").unwrap();
-			let service = service(&store, &url);
 			let now = Utc::now();
+			let (store, directory) = (Fixture::default(), MemoryRepository::empty(now));
+			let url = Url::parse("https://aidash.example/auth/oidc/callback").unwrap();
+			let service = service(&store, &directory, &url);
 			let proof = SecretString::from("ok");
 			let origin = "https://aidash.example";
 			assert!(
@@ -655,6 +611,8 @@ mod tests {
 				.await
 				.unwrap();
 			assert_eq!(again.personal.id, signed.personal.id);
+			assert_eq!(again.workspace.id, signed.workspace.id);
+			assert_eq!(signed.workspace.tenant_id, signed.personal.id);
 			assert_ne!(token_hash(&signed.token), token_hash(&again.token));
 		})
 		.await;
@@ -663,10 +621,10 @@ mod tests {
 	#[tokio::test]
 	async fn expiration_issuer_mismatch_and_revocation_never_grant_access() {
 		OutsideTx::test_root(async |outside| {
-			let store = Fixture::default();
-			let url = Url::parse("https://aidash.example/auth/oidc/callback").unwrap();
-			let service = service(&store, &url);
 			let now = Utc::now();
+			let (store, directory) = (Fixture::default(), MemoryRepository::empty(now));
+			let url = Url::parse("https://aidash.example/auth/oidc/callback").unwrap();
+			let service = service(&store, &directory, &url);
 			for (proof, at) in [("other", now), ("ok", now + Duration::minutes(10))] {
 				let start = service.start(outside, "/", now).await.unwrap();
 				let callback = Callback {
@@ -679,7 +637,7 @@ mod tests {
 					service.callback(outside, callback, at).await,
 					Err(Error::Unauthorized)
 				));
-				assert!(store.personal.lock().unwrap().is_none());
+				assert!(store.account.lock().unwrap().is_none());
 			}
 			let start = service.start(outside, "/", now).await.unwrap();
 			let callback = Callback {

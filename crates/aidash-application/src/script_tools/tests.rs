@@ -175,8 +175,7 @@ fn a_call_survives_takeover_but_different_inputs_or_a_different_caller_do_not_ma
 	assert!(call.request_sha256().is_err());
 }
 
-#[test]
-fn a_version_refuses_a_damaged_dependency_and_undeclared_effects() {
+fn version() -> ScriptVersion {
 	let digest = aidash_domain::digest::raw_hex_sha256(b"abc");
 	let config = serde_json::from_value(json!({
 	 "language":"python","source":"print(1)","replay":"read_only",
@@ -186,13 +185,14 @@ fn a_version_refuses_a_damaged_dependency_and_undeclared_effects() {
 	 "dependencies":[{"ecosystem":"pypi","name":"helper","version":"1.0.0","sha256":digest}]
 	}))
 	.unwrap();
-	let mut version = ScriptVersion {
-		workspace_id: Uuid::new_v4().into(),
+	ScriptVersion {
+		tenant_id: Uuid::new_v4().into(),
 		id: Uuid::new_v4(),
 		reference: QualifiedRef {
 			id: "example".into(),
 			version: "1.0.0".into(),
 		},
+		description: "Answers one".into(),
 		config,
 		artifacts: vec![ScriptArtifact {
 			ecosystem: "pypi".into(),
@@ -203,14 +203,19 @@ fn a_version_refuses_a_damaged_dependency_and_undeclared_effects() {
 			digest,
 			data: "YWJj".into(),
 		}],
-	};
+	}
+}
+
+#[test]
+fn a_version_refuses_a_damaged_dependency_and_undeclared_effects() {
+	let mut version = version();
 	version.validate().unwrap();
 	version
-		.require_effect(version.workspace_id, &DeclaredEffect::RecordsRead)
+		.require_effect(version.tenant_id, &DeclaredEffect::RecordsRead)
 		.unwrap();
 	assert!(
 		version
-			.require_effect(version.workspace_id, &DeclaredEffect::RecordsWrite)
+			.require_effect(version.tenant_id, &DeclaredEffect::RecordsWrite)
 			.is_err()
 	);
 	assert!(
@@ -220,4 +225,98 @@ fn a_version_refuses_a_damaged_dependency_and_undeclared_effects() {
 	);
 	version.artifacts[0].data = "QUJD".into();
 	assert!(version.validate().is_err());
+}
+
+#[derive(Default)]
+struct Registry {
+	saved: Mutex<u32>,
+	answers: Mutex<VecDeque<ScriptReceipt>>,
+}
+
+#[async_trait]
+impl ScriptRepository for Registry {
+	async fn save(&self, _: TenantAccess, _: &ScriptVersion) -> Result<()> {
+		*self.saved.lock().unwrap() += 1;
+		Ok(())
+	}
+	async fn list(&self, _: TenantAccess) -> Result<Vec<ScriptVersion>> {
+		unreachable!("registration lists nothing")
+	}
+	async fn version(&self, _: &ScriptCall) -> Result<(TenantId, ScriptVersion)> {
+		Ok((Uuid::nil().into(), version()))
+	}
+	async fn reserve(&self, _: &ScriptCall, _: &str) -> Result<ScriptAdmission> {
+		unreachable!("a refused call reserves nothing")
+	}
+	async fn settle(&self, _: &ScriptCall, _: Uuid, _: ScriptOutcome) -> Result<ScriptOutcome> {
+		unreachable!("a refused call settles nothing")
+	}
+}
+
+#[async_trait]
+impl ScriptRunner for Registry {
+	async fn example(
+		&self,
+		_: &mut OutsideTx,
+		operation_id: Uuid,
+		_: &ScriptVersion,
+		_: &Value,
+	) -> Result<ScriptReceipt> {
+		let receipt = self.answers.lock().unwrap().pop_front();
+		Ok(ScriptReceipt {
+			operation_id,
+			..receipt.expect("no more examples")
+		})
+	}
+	async fn start_or_poll(&self, _: &mut OutsideTx, _: &ScriptRun<'_>) -> Answer {
+		unreachable!("a refused call starts nothing")
+	}
+	async fn stop(&self, _: &mut OutsideTx, _: &ScriptRun<'_>) -> Result<ScriptReceipt> {
+		unreachable!("a refused call starts nothing")
+	}
+}
+
+#[tokio::test]
+async fn an_administrator_saves_a_script_only_after_its_examples_passed() {
+	use crate::test_support::tenant_owner;
+	let version = version();
+	let owner = tenant_owner(version.tenant_id);
+	let answered = |total: i64| ScriptReceipt {
+		output: Some(json!(total)),
+		..receipt(ScriptStatus::Completed)
+	};
+	OutsideTx::test_root(async |outside| {
+		for (by, answers, saved) in [
+			(owner, vec![answered(2)], 0),
+			(tenant_owner(Uuid::new_v4().into()), vec![], 0),
+			(owner, vec![answered(1)], 1),
+		] {
+			let registry = Registry::default();
+			registry.answers.lock().unwrap().extend(answers);
+			let registered = register(outside, &registry, &registry, by, &version).await;
+			assert_eq!(registered.is_ok(), saved == 1);
+			assert_eq!(*registry.saved.lock().unwrap(), saved);
+			assert!(registry.answers.lock().unwrap().is_empty());
+		}
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn a_script_of_another_tenant_never_starts() {
+	let registry = Registry::default();
+	let call = ScriptCall::duty(
+		Uuid::new_v4().into(),
+		Uuid::new_v4().into(),
+		Uuid::new_v4(),
+		"step".into(),
+		json!({}),
+	);
+	let refused =
+		OutsideTx::test_root(async |outside| invoke(outside, &registry, &registry, &call).await)
+			.await;
+	assert!(matches!(
+		refused,
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
 }

@@ -1,0 +1,446 @@
+//! How a turn ends and what the Run does next.
+use super::*;
+use crate::{
+	coordination,
+	execution::{RETRY, UNBOUND_RETRY},
+};
+use aidash_domain::{
+	external_agent::DispatchProof,
+	notice::{Interrupt, NoticeKind},
+	provider::{strip_nul_text, usage::ReportedUsage},
+};
+use chrono::Duration;
+
+/// How long another execution waits for the report of a turn that its Worker left. The Pod saves its
+/// archives for up to a minute after it is told to stop.
+const REPORT_GRACE: Duration = Duration::seconds(90);
+/// So many turns in a row may break off before the Run fails.
+const MOST_BROKEN: u32 = 5;
+
+/// What a job says at its end.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Completion {
+	pub reply: Report,
+	/// The archives that could not be saved, of `session`, `work` and `profile`.
+	#[serde(default)]
+	pub write_back_failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Report {
+	#[serde(flatten)]
+	pub outcome: Outcome,
+	#[serde(default)]
+	pub session: Option<String>,
+	#[serde(default)]
+	pub model: Option<String>,
+	/// Absent if nobody knows.
+	#[serde(default)]
+	pub prompt_queued: Option<bool>,
+	/// What the Agent said after its last tool call.
+	#[serde(default)]
+	pub final_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Outcome {
+	Stopped {
+		reason: String,
+	},
+	Failed {
+		reason: String,
+		#[serde(default)]
+		resets_at_unix: Option<i64>,
+		#[serde(default)]
+		retry_after_secs: Option<u64>,
+	},
+	/// A job that took no turn.
+	#[serde(other)]
+	Other,
+}
+
+enum End {
+	Reported(Completion),
+	/// Its job never started.
+	Unsent,
+	/// Its job ended without a word.
+	Lost,
+}
+
+/// Take in how a turn ended and let the Run go on from there. A report that comes twice, or after
+/// the Run was taken from its Worker, only completes the record.
+pub async fn complete(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+	operation: OperationId,
+	completion: Completion,
+) -> Result<()> {
+	let goes_on = repo
+		.transact(outside, auth.workspace_id, move |state, now| {
+			close(state, auth, operation, End::Reported(completion), now)?;
+			Ok(state.admit(auth, now).is_ok())
+		})
+		.await?;
+	if goes_on {
+		settle(outside, repo, auth).await?;
+	}
+	Ok(())
+}
+
+/// The turn's job is over. Usually its report has closed the turn before.
+pub(crate) async fn returned(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+	operation: OperationId,
+	was_sent: bool,
+) -> Result<()> {
+	let end = if was_sent { End::Lost } else { End::Unsent };
+	repo.transact(outside, auth.workspace_id, move |state, now| {
+		close(state, auth, operation, end, now)
+	})
+	.await
+}
+
+fn close(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	operation: OperationId,
+	end: End,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let mut exchange = Exchange::load(state, auth)?;
+	let Some(mut open) = exchange.open.take_if(|open| open.operation == operation) else {
+		return Ok(());
+	};
+	let is_unsent = matches!(end, End::Unsent);
+	let completion = match end {
+		End::Reported(completion) => Some(completion),
+		End::Unsent | End::Lost => None,
+	};
+	let proof = if is_unsent {
+		DispatchProof::ProvenUnqueued
+	} else {
+		DispatchProof::from_observation(completion.as_ref().and_then(|c| c.reply.prompt_queued))
+	};
+	let never_left = proof == DispatchProof::ProvenUnqueued;
+	if !(never_left && state.release_unsent(attempt(operation), now)?) {
+		// Nothing is reserved for the turn itself, so this settles it at nothing.
+		state.record_usage(attempt(operation), ReportedUsage::default(), now)?;
+	}
+
+	let is_saved = |archive: &str| {
+		completion
+			.as_ref()
+			.is_some_and(|c| !c.write_back_failed.iter().any(|failed| failed == archive))
+	};
+	let (saves_session, saves_work) = (is_saved("session"), is_saved("work"));
+	let (mut outcome, mut session, mut words) = (None, None, String::new());
+	if let Some(Completion { reply, .. }) = completion {
+		open.model = reply.model.or(open.model);
+		session = reply.session;
+		words = reply.final_text.unwrap_or_default();
+		strip_nul_text(&mut words);
+		outcome = Some(reply.outcome);
+	}
+	if failed_for(outcome.as_ref()) == Some("restoration_unsupported") {
+		exchange.session = None;
+	}
+	// The next turn goes on from what is saved, so what is saved decides what has been told.
+	let knows_it = proof == DispatchProof::Queued && saves_session && session.is_some();
+	if let Some(id) = session.filter(|_| knows_it) {
+		exchange.session = Some(Session {
+			id,
+			engine: open.agent.engine(),
+			goal: open.goal,
+			saved_by: operation,
+		});
+	} else {
+		open.parts.append(&mut exchange.parts);
+		exchange.parts = std::mem::take(&mut open.parts);
+	}
+	if saves_work {
+		exchange.work = Some(operation);
+	}
+	let is_whole = knows_it && saves_work;
+	if !(never_left || is_whole) {
+		exchange.parts.push(note(json!({
+			"previous_turn_broke_off": true,
+			"session_saved": knows_it,
+			"work_saved": saves_work,
+			"message": "What the previous turn did with its tools has happened. Read the Board before you repeat anything. Files changed in /work since the last saved copy may be missing.",
+		})));
+	}
+	record(state, auth, &open, outcome.as_ref(), is_unsent, now)?;
+	if !is_unsent {
+		exchange.ended = Some(Ended {
+			generation: open.generation,
+			outcome,
+			words,
+			parting: open.parting,
+		});
+	}
+	exchange.save(state, auth)
+}
+
+fn failed_for(outcome: Option<&Outcome>) -> Option<&str> {
+	match outcome {
+		Some(Outcome::Failed { reason, .. }) => Some(reason),
+		_ => None,
+	}
+}
+
+fn record(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	open: &Open,
+	outcome: Option<&Outcome>,
+	is_unsent: bool,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	// A Run whose engine was replaced meanwhile takes no ACP turns any more.
+	let run = state.task(auth.task_id)?.run(auth.run_id)?;
+	if !state.harness_kind(run)?.is_external() {
+		return Ok(());
+	}
+	let status = match outcome {
+		Some(Outcome::Stopped { reason }) => match reason.as_str() {
+			"end_turn" => "completed".into(),
+			"cancelled" | "refusal" => reason.clone(),
+			reason => format!("stopped: {reason}"),
+		},
+		Some(Outcome::Failed { reason, .. }) => format!("failed: {reason}"),
+		Some(Outcome::Other) => "failed: no turn".into(),
+		None if is_unsent => "failed: not sent".into(),
+		None => "failed: lost".into(),
+	};
+	let mut payload = Map::from_iter([("operation_id".to_owned(), json!(open.operation))]);
+	if let Some((used, size)) = open.context {
+		payload.insert("context_used".into(), json!(used));
+		payload.insert("context_size".into(), json!(size));
+	}
+	state.record_activity(
+		auth.task_id,
+		auth.run_id,
+		NewActivity {
+			kind: RunActivityKind::AcpTurnFinished,
+			label: open.model_name(),
+			status: Some(status),
+			started_at: open.started_at,
+			finished_at: Some(now),
+			usage: ActivityUsage::default(),
+			payload,
+		},
+	)
+}
+
+/// Act on the last turn. Returns whether the Run takes another one now.
+pub(crate) async fn settle(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+) -> Result<bool> {
+	let decided = repo
+		.transact(outside, auth.workspace_id, move |state, now| {
+			decide(state, auth, now)
+		})
+		.await;
+	match decided {
+		Err(error) => {
+			repo.transact(outside, auth.workspace_id, move |state, now| {
+				refuse(state, auth, error, now)
+			})
+			.await
+		}
+		decided => decided,
+	}
+}
+
+fn decide(state: &mut WorkspaceState, auth: RunAuthority, now: DateTime<Utc>) -> Result<bool> {
+	if coordination::let_go(state, auth)? {
+		return Ok(false);
+	}
+	state.admit(auth, now)?;
+	let mut exchange = Exchange::load(state, auth)?;
+	if let Some(open) = &mut exchange.open {
+		if open.generation == auth.generation {
+			// A report that was sent twice, while the Worker is a turn further.
+			return Ok(true);
+		}
+		let since = *open.orphaned_at.get_or_insert(now);
+		let operation = open.operation;
+		let left = since + REPORT_GRACE - now;
+		if left > Duration::zero() {
+			exchange.save(state, auth)?;
+			state.wait_model_retry(auth, left, now)?;
+			return Ok(false);
+		}
+		close(state, auth, operation, End::Lost, now)?;
+		exchange = Exchange::load(state, auth)?;
+	}
+	let Some(ended) = exchange.ended.take() else {
+		return Ok(true);
+	};
+	if let Some(parting) = ended.parting {
+		exchange.broken = 0;
+		exchange.question = parting.question();
+		exchange.save(state, auth)?;
+		parting.leave(state, auth, now)?;
+		return Ok(false);
+	}
+	let is_of_this_execution = ended.generation == auth.generation;
+	let next = match ended.outcome {
+		Some(Outcome::Stopped { reason }) if reason == "end_turn" => {
+			exchange.broken = 0;
+			if has_news(state, auth)? {
+				Next::Again
+			} else {
+				exchange.save(state, auth)?;
+				if finish(state, auth, &ended.words, now)? {
+					return Ok(false);
+				}
+				let content = json!({"error":coordination::NO_VERDICT});
+				exchange.parts.push(brief::data(Source::Step, content));
+				Next::Again
+			}
+		}
+		// The execution that it failed in is over, and so is what held that one up.
+		_ if !is_of_this_execution => Next::Again,
+		outcome => Next::after(outcome.as_ref()),
+	};
+	if next == Next::Broken {
+		exchange.broken += 1;
+	} else {
+		exchange.broken = 0;
+	}
+	let is_beyond_repair = next == Next::Fail || exchange.broken >= MOST_BROKEN;
+	exchange.save(state, auth)?;
+	if is_beyond_repair {
+		state.leave(auth, Leave::Failed, now)?;
+		return Ok(false);
+	}
+	match next {
+		Next::Again => return Ok(true),
+		Next::Retry(delay) => state.wait_model_retry(auth, delay, now)?,
+		Next::Allowance(resets_at) => state.wait_allowance(auth, resets_at, now)?,
+		Next::Unbound => {
+			if !state.wait_model_unbound(auth, now)? {
+				state.wait_model_retry(auth, UNBOUND_RETRY, now)?;
+			}
+		}
+		Next::Broken | Next::Fail => state.wait_model_retry(auth, RETRY, now)?,
+	}
+	Ok(false)
+}
+
+/// Whether something arrived that the Agent has to answer before it is done.
+fn has_news(state: &WorkspaceState, auth: RunAuthority) -> Result<bool> {
+	let inbox = state.task(auth.task_id)?.inboxes.get(&auth.run_id);
+	Ok(inbox.is_some_and(|inbox| {
+		inbox.unread.iter().any(|notice| {
+			matches!(
+				notice.kind,
+				NoticeKind::Mention { .. }
+					| NoticeKind::Question { .. }
+					| NoticeKind::GoalRevised { .. }
+			)
+		})
+	}))
+}
+
+/// The Agent ended its turn and nothing is open. `false` if a judge has not judged.
+fn finish(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	words: &str,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	match state.admit(auth, now)?.role_kind {
+		RunKind::GoalJudge => coordination::judge(state, auth, words, now),
+		RunKind::Participant | RunKind::Dreaming => {
+			coordination::depart(state, auth, words, now)?;
+			Ok(true)
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+	Again,
+	Retry(Duration),
+	Allowance(DateTime<Utc>),
+	/// Whoever pays has to be connected first.
+	Unbound,
+	Broken,
+	Fail,
+}
+
+impl Next {
+	fn after(outcome: Option<&Outcome>) -> Self {
+		let (reason, resets_at, retry_after) = match outcome {
+			Some(Outcome::Stopped { reason }) => (reason, None, None),
+			Some(Outcome::Failed {
+				reason,
+				resets_at_unix,
+				retry_after_secs,
+			}) => (reason, *resets_at_unix, *retry_after_secs),
+			Some(Outcome::Other) | None => return Self::Broken,
+		};
+		match reason.as_str() {
+			// Without its session it begins a new one.
+			"max_tokens" | "max_turn_requests" | "timed_out" | "restoration_unsupported" => {
+				Self::Again
+			}
+			"refusal" | "permission_mode_unavailable" | "unsupported_protocol" => Self::Fail,
+			"authentication_required"
+			| "authentication_unavailable"
+			| "interactive_authentication_required"
+			| "api_key_required"
+			| "api_key_rejected"
+			| "model_unavailable"
+			| "model_unconfirmed" => Self::Unbound,
+			"allowance_exhausted" | "rate_limited" | "service_unavailable" => {
+				if let Some(at) = resets_at.and_then(|at| DateTime::from_timestamp(at, 0)) {
+					return Self::Allowance(at);
+				}
+				let delay = retry_after.map(|secs| {
+					let secs = i64::try_from(secs).unwrap_or(i64::MAX);
+					Duration::try_seconds(secs).unwrap_or(Duration::MAX)
+				});
+				Self::Retry(delay.unwrap_or(RETRY))
+			}
+			_ => Self::Broken,
+		}
+	}
+}
+
+/// What the last turn left could not be committed. The Agent learns why.
+fn refuse(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	error: Error,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	state.admit(auth, now)?;
+	if matches!(error, Error::BudgetExhausted { .. }) {
+		// The end of the turn is acted on once there is money again.
+		state.interrupt(auth, Interrupt::BudgetExhausted, now)?;
+		return Ok(false);
+	}
+	let refusal = coordination::refused(error)?;
+	let mut exchange = Exchange::load(state, auth)?;
+	if exchange.ended.take().is_none() {
+		return Err(Error::Conflict("no turn to act on".into()));
+	}
+	let content = json!({"answer_refused":refusal});
+	exchange.parts.push(brief::data(Source::Step, content));
+	exchange.broken += 1;
+	let is_beyond_repair = exchange.broken >= MOST_BROKEN;
+	exchange.save(state, auth)?;
+	if is_beyond_repair {
+		state.leave(auth, Leave::Failed, now)?;
+	}
+	Ok(!is_beyond_repair)
+}

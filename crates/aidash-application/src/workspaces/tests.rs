@@ -1,224 +1,211 @@
 use super::*;
-use crate::test_support::{MemoryRepository, participants};
-use std::sync::Mutex;
+use crate::{
+	OutsideTx,
+	tenants::{NewWorkspace, TenantDirectory},
+	test_support::{MemoryRepository, add_person, in_tenant, participants},
+};
+use aidash_domain::{
+	ForbiddenReason, TaskStatus, TenantRole,
+	duties::{Definition, DutyStatus},
+	identity::Principal,
+	task::{GoalText, NewTask, TaskLimits},
+};
+use rstest::rstest;
+use serde_json::json;
+use uuid::Uuid;
 
-#[derive(Default)]
-struct Directory(Mutex<Vec<WorkspaceState>>);
+const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
 
-#[async_trait]
-impl WorkspaceDirectory for Directory {
-	async fn identity_workspaces(
-		&self,
-		_: &mut OutsideTx,
-		person: IdentityId,
-	) -> Result<Vec<(Workspace, Membership)>> {
-		Ok(self
-			.0
-			.lock()
-			.unwrap()
-			.iter()
-			.filter_map(|s| {
-				s.members
-					.get(&person)
-					.map(|m| (s.workspace.clone(), m.clone()))
-			})
-			.collect())
-	}
-
-	async fn invitation_workspace(
-		&self,
-		_: &mut OutsideTx,
-		hash: [u8; 32],
-	) -> Result<Option<WorkspaceId>> {
-		Ok(self
-			.0
-			.lock()
-			.unwrap()
-			.iter()
-			.find(|s| s.invitations.values().any(|v| v.token_hash == hash))
-			.map(|s| s.workspace.id))
-	}
-
-	async fn create(
-		&self,
-		_: &mut OutsideTx,
-		workspace: Workspace,
-		owner: Membership,
-	) -> Result<Workspace> {
-		assert_eq!(owner, workspace.owner_membership());
-		self.0
-			.lock()
-			.unwrap()
-			.push(WorkspaceState::new(workspace.clone()));
-		Ok(workspace)
-	}
-
-	async fn delete_owned(
-		&self,
-		_: &mut OutsideTx,
-		id: WorkspaceId,
-		owner: IdentityId,
-	) -> Result<()> {
-		let mut rows = self.0.lock().unwrap();
-		let index = rows.iter().position(|s| s.workspace.id == id).unwrap();
-		assert_eq!(rows[index].workspace.owner_identity_id, owner);
-		rows.remove(index);
-		Ok(())
+fn mode(access_mode: WorkspaceAccessMode) -> Settings {
+	Settings {
+		access_mode: Some(access_mode),
+		..Settings::default()
 	}
 }
 
+/// A Task and an enabled Duty of `person`.
+fn give_work(
+	state: &mut WorkspaceState,
+	person: IdentityId,
+) -> (TaskId, aidash_domain::ids::DutyId) {
+	let task = NewTask {
+		id: Uuid::new_v4().into(),
+		workspace_id: state.workspace.id,
+		requester: person,
+		title: "Read the report".into(),
+		goal: GoalText::parse("List the missing pages").unwrap(),
+		limits: TaskLimits::default(),
+		duty_event_id: None,
+	};
+	let task = state.start_task(task, &[], NOW).unwrap();
+	let definition: Definition = serde_json::from_value(json!({
+		"title": "Mail", "goal": "Read new mail",
+		"trigger": {"trigger_kind": "webhook", "trigger_config": {}}
+	}))
+	.unwrap();
+	let duty = state
+		.draft_duty(Principal::Person(person), definition.clone(), NOW)
+		.unwrap();
+	state.enable_duty(person, duty, &definition, NOW).unwrap();
+	(task, duty)
+}
+
+/// An administrator knows of every Workspace of the Tenant, and reads none that they are not in.
 #[tokio::test]
-async fn login_keeps_a_private_workspace_beside_shared_memberships() {
+async fn an_administrator_outside_a_restricted_workspace_sets_it_up_and_joins_to_read_it() {
 	OutsideTx::test_root(async |outside| {
-		let now = DateTime::UNIX_EPOCH;
-		let store = Directory::default();
-		let alice = Uuid::new_v4().into();
-		let bob = Uuid::new_v4().into();
-		let team = create_shared(
-			outside,
-			&store,
-			alice,
-			WorkspaceSlug::parse("team").unwrap(),
-			"Team".into(),
-			now,
-		)
+		let (mut open, _) = participants(1, NOW);
+		let owner = open.tenant.owner_identity_id;
+		let administrator = add_person(&mut open, TenantRole::Administrator, NOW);
+		let member = add_person(&mut open, TenantRole::Member, NOW);
+		let tenant = open.tenant.id;
+		let store = MemoryRepository::new(open);
+		let payroll = crate::tenants::change_tenant(outside, &store, tenant, |state, now| {
+			let new = NewWorkspace {
+				label: "Payroll".into(),
+				slug: None,
+				access_mode: WorkspaceAccessMode::Restricted,
+				dreaming_enabled: None,
+				monthly_budget_nanocredits: None,
+				member_ids: BTreeSet::new(),
+				history_disclosure_accepted: true,
+			};
+			Ok(state.create_workspace(owner, new, now)?.id)
+		})
 		.await
 		.unwrap();
-		let home = first_login(outside, &store, alice, now).await.unwrap();
-		assert!(home.dreaming_enabled && !team.dreaming_enabled);
-		assert!(
-			WorkspaceState::new(home.clone())
-				.invite(alice, "bob".into(), true, now)
-				.is_err()
-		);
-		assert_eq!(
-			first_login(outside, &store, alice, now).await.unwrap().id,
-			home.id
-		);
-		assert_ne!(
-			first_login(outside, &store, bob, now).await.unwrap().id,
-			home.id
-		);
-		assert!(
-			delete_workspace(outside, &store, bob, team.id)
+
+		for (person, expected) in [
+			(owner, vec![("Example", true), ("Payroll", true)]),
+			(administrator, vec![("Example", true), ("Payroll", false)]),
+			(member, vec![("Example", true)]),
+		] {
+			let known = store
+				.tenant_workspaces(outside, tenant, person)
 				.await
-				.is_err()
+				.unwrap();
+			let mut known: Vec<_> = known
+				.iter()
+				.map(|(workspace, is_in)| (workspace.label.as_str(), *is_in))
+				.collect();
+			known.sort_unstable();
+			assert_eq!(known, expected);
+		}
+
+		let mut state = store.workspace(payroll).unwrap();
+		let limit = Settings {
+			monthly_budget_nanocredits: Some(Some(5)),
+			..Settings::default()
+		};
+		state.change_settings(administrator, limit, NOW).unwrap();
+		for (person, reason) in [
+			(administrator, ForbiddenReason::NotGranted),
+			(member, ForbiddenReason::NotVisible),
+		] {
+			let refusal = state.access(person).unwrap_err();
+			assert!(
+				matches!(refusal, Error::ForbiddenBecause(because) if because == reason),
+				"{refusal:?}"
+			);
+		}
+		assert!(
+			state
+				.change_settings(administrator, mode(WorkspaceAccessMode::Open), NOW)
+				.is_err(),
+			"opening it would show it to somebody who has not joined"
 		);
-		delete_workspace(outside, &store, alice, team.id)
-			.await
+
+		assert!(state.join(member, true, NOW).is_err());
+		assert!(state.join(administrator, false, NOW).is_err());
+		let joined = state.join(administrator, true, NOW).unwrap();
+		assert!(joined.admin_self_join && joined.history_disclosure_accepted);
+		assert!(state.access(administrator).is_ok());
+		state
+			.change_settings(administrator, mode(WorkspaceAccessMode::Open), NOW)
 			.unwrap();
-		assert_eq!(
-			store
-				.identity_workspaces(outside, alice)
-				.await
-				.unwrap()
-				.len(),
-			1
-		);
+		assert!(state.access(member).is_ok());
 	})
 	.await;
 }
 
 #[test]
-fn disclosure_binds_both_people_and_transfer_revokes_pending_invitations() {
-	let now = DateTime::UNIX_EPOCH;
-	let (mut state, _) = participants(1, now);
-	let owner = state.workspace.owner_identity_id;
-	let member = Uuid::new_v4().into();
-	assert!(state.invite(owner, "member".into(), false, now).is_err());
-	let (_, token) = state.invite(owner, "member".into(), true, now).unwrap();
+fn whoever_closes_a_workspace_stays_in_it_and_the_work_of_the_others_ends() {
+	let (mut state, runs) = participants(1, NOW);
+	let owner = state.tenant.owner_identity_id;
+	let member = add_person(&mut state, TenantRole::Member, NOW);
+	let (task, duty) = give_work(&mut state, member);
+
 	assert!(
 		state
-			.accept_invitation(member, "member", &token, false, now)
+			.change_settings(member, mode(WorkspaceAccessMode::Restricted), NOW)
 			.is_err()
 	);
-	assert!(
-		state
-			.accept_invitation(member, "other", &token, true, now)
-			.is_err()
-	);
-	assert!(state.access(member).is_err());
 	state
-		.accept_invitation(member, "member", &token, true, now)
+		.change_settings(owner, mode(WorkspaceAccessMode::Restricted), NOW)
 		.unwrap();
-	assert!(!state.access(member).unwrap().is_owner());
-	assert!(
-		state
-			.change_settings(
-				member,
-				Settings {
-					dreaming_enabled: Some(true),
-					..Default::default()
-				},
-				now
-			)
-			.is_err()
-	);
-	let (_, still_pending) = state.invite(owner, "next".into(), true, now).unwrap();
-	state.transfer_ownership(owner, member, now).unwrap();
-	assert!(state.access(member).unwrap().is_owner());
-	assert!(!state.access(owner).unwrap().is_owner());
-	state.transfer_ownership(member, owner, now).unwrap();
-	assert!(
-		state
-			.accept_invitation(Uuid::new_v4().into(), "next", &still_pending, true, now)
-			.is_err()
-	);
-	state.remove_member(owner, member, now).unwrap();
-	assert!(
-		state
-			.accept_invitation(member, "member", &token, true, now)
-			.is_err()
+	assert!(state.members[&owner].admin_self_join);
+	assert!(state.access(member).is_err());
+	assert_eq!(state.tasks[&task].task.status, TaskStatus::Failed);
+	let left = &state.duties.duties[&duty];
+	assert_eq!(left.status, DutyStatus::Stopped);
+	assert_eq!(left.requester_identity_id, None);
+	assert_eq!(
+		state.tasks[&runs[0].task_id].task.status,
+		TaskStatus::Active
 	);
 }
 
-#[tokio::test]
-async fn an_invitation_lookup_cannot_override_expiry_or_a_prior_acceptance() {
-	OutsideTx::test_root(async |outside| {
-		let now = DateTime::UNIX_EPOCH;
-		let (mut state, _) = participants(1, now);
-		let owner = state.workspace.owner_identity_id;
-		let member = Uuid::new_v4().into();
-		let (id, token) = state.invite(owner, "member".into(), true, now).unwrap();
-		let expiry = state.invitations[&id].invitation.expires_at;
-		let directory = Directory(Mutex::new(vec![state.clone()]));
-		let repository = MemoryRepository::new(state.clone());
-		let joined = join_workspace(
-			outside,
-			&directory,
-			&repository,
-			member,
-			"member",
-			&token,
-			true,
-		)
-		.await
+/// Somebody is let into a Restricted Workspace, and out of it, by an administrator.
+#[rstest]
+#[case::by_an_administrator(false)]
+#[case::by_themselves(true)]
+fn a_member_who_is_taken_out_ends_with_their_work_here(#[case] leaves: bool) {
+	let (mut state, _) = participants(1, NOW);
+	let owner = state.tenant.owner_identity_id;
+	let member = add_person(&mut state, TenantRole::Member, NOW);
+	let peer = add_person(&mut state, TenantRole::Member, NOW);
+	state
+		.change_settings(owner, mode(WorkspaceAccessMode::Restricted), NOW)
 		.unwrap();
-		assert_eq!(joined, state.workspace.id);
-		assert!(repository.snapshot().access(member).is_ok());
-		assert!(
-			join_workspace(
-				outside,
-				&directory,
-				&repository,
-				Uuid::new_v4().into(),
-				"member",
-				&token,
-				true
-			)
-			.await
-			.is_err()
-		);
-		let expired = MemoryRepository::new(state);
-		expired.set_time(expiry);
-		assert!(
-			join_workspace(
-				outside, &directory, &expired, member, "member", &token, true
-			)
-			.await
-			.is_err()
-		);
-		assert!(expired.snapshot().access(member).is_err());
+	assert!(state.add_member(peer, member, true, NOW).is_err());
+	assert!(state.add_member(owner, member, false, NOW).is_err());
+	assert!(
+		state
+			.add_member(owner, Uuid::new_v4().into(), true, NOW)
+			.is_err(),
+		"somebody from outside the Tenant"
+	);
+	let added = state.add_member(owner, member, true, NOW).unwrap();
+	assert_eq!((added.added_by, added.admin_self_join), (owner, false));
+	state.add_member(owner, peer, true, NOW).unwrap();
+
+	let (task, duty) = give_work(&mut state, member);
+	assert!(state.remove_member(peer, member, NOW).is_err());
+	let by = if leaves { member } else { owner };
+	state.remove_member(by, member, NOW).unwrap();
+	assert!(state.access(member).is_err());
+	assert!(state.tenant_access(member).is_ok());
+	assert_eq!(state.tasks[&task].task.status, TaskStatus::Failed);
+	assert_eq!(state.duties.duties[&duty].status, DutyStatus::Stopped);
+}
+
+#[test]
+fn settling_a_workspace_after_its_tenant_changed_can_be_repeated() {
+	let (mut state, _) = participants(1, NOW);
+	let owner = state.tenant.owner_identity_id;
+	let member = add_person(&mut state, TenantRole::Member, NOW);
+	let (task, duty) = give_work(&mut state, member);
+	in_tenant(&mut state, NOW, |tenant| {
+		tenant.remove_member(owner, member, NOW)
 	})
-	.await;
+	.unwrap();
+	let ended = (
+		state.tasks[&task].task.clone(),
+		state.duties.duties[&duty].clone(),
+	);
+	state
+		.apply_tenant_changes(NOW + chrono::Duration::hours(1))
+		.unwrap();
+	assert_eq!(state.tasks[&task].task, ended.0);
+	assert_eq!(state.duties.duties[&duty], ended.1);
 }

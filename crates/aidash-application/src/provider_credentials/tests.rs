@@ -1,25 +1,27 @@
 use super::testing::{KeyMaterialWritePort as _, NoExchange};
 use super::*;
-const ALPHA: WorkspaceId = WorkspaceId::new(Uuid::from_u128(1));
-const BETA: WorkspaceId = WorkspaceId::new(Uuid::from_u128(2));
-fn owner(workspace_id: WorkspaceId) -> Access {
-	let workspace = aidash_domain::Workspace::new(
-		workspace_id,
-		aidash_domain::WorkspaceKind::Shared,
-		Uuid::from_u128(100).into(),
-		aidash_domain::workspace::WorkspaceSlug::parse("example").unwrap(),
-		"Example",
-		Utc::now(),
-	)
-	.unwrap();
-	Access::read(&workspace, Some(&workspace.owner_membership())).unwrap()
-}
-fn authority(workspace_id: WorkspaceId) -> aidash_domain::RunAuthority {
+use crate::test_support::tenant_owner as owner;
+const ALPHA: TenantId = TenantId::new(Uuid::from_u128(1));
+const BETA: TenantId = TenantId::new(Uuid::from_u128(2));
+/// A Run of the Tenant's Workspace. Both share one number, so that a test names one id.
+fn authority(tenant_id: TenantId) -> aidash_domain::RunAuthority {
 	aidash_domain::RunAuthority {
-		workspace_id,
+		workspace_id: tenant_id.get().into(),
 		task_id: Uuid::new_v4().into(),
 		run_id: Uuid::new_v4().into(),
 		generation: 1.try_into().unwrap(),
+	}
+}
+
+/// Of a Run in `tenant_id` that was admitted with `credential`.
+fn context_of(tenant_id: TenantId, credential: Uuid) -> crate::provider_access::Context {
+	let run = authority(tenant_id);
+	crate::provider_access::Context {
+		tenant_id,
+		workspace_id: Some(run.workspace_id),
+		run: Some(run),
+		provider_credential_id: Some(credential),
+		..Default::default()
 	}
 }
 
@@ -50,19 +52,19 @@ impl Repository for Repo {
 		}
 		Ok(())
 	}
-	async fn get(&self, workspace_id: WorkspaceId, id: Uuid) -> Result<ProviderCredential> {
+	async fn get(&self, tenant_id: TenantId, id: Uuid) -> Result<ProviderCredential> {
 		self.0
 			.lock()
 			.await
 			.rows
 			.get(&id)
-			.filter(|r| r.workspace_id == workspace_id)
+			.filter(|r| r.tenant_id == tenant_id)
 			.cloned()
 			.ok_or_else(|| Error::NotFound("Provider Credential".into()))
 	}
 	async fn list(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		offset: usize,
 		limit: usize,
 	) -> Result<Vec<ProviderCredential>> {
@@ -72,36 +74,36 @@ impl Repository for Repo {
 			.await
 			.rows
 			.values()
-			.filter(|r| r.workspace_id == workspace_id)
+			.filter(|r| r.tenant_id == tenant_id)
 			.skip(offset)
 			.take(limit)
 			.cloned()
 			.collect())
 	}
-	async fn count(&self, workspace_id: WorkspaceId) -> Result<usize> {
+	async fn count(&self, tenant_id: TenantId) -> Result<usize> {
 		Ok(self
 			.0
 			.lock()
 			.await
 			.rows
 			.values()
-			.filter(|r| r.workspace_id == workspace_id && r.state != State::Deleted)
+			.filter(|r| r.tenant_id == tenant_id && r.state != State::Deleted)
 			.count())
 	}
-	async fn bindings(&self, workspace_id: WorkspaceId) -> Result<Vec<Binding>> {
+	async fn bindings(&self, tenant_id: TenantId) -> Result<Vec<Binding>> {
 		Ok(self
 			.0
 			.lock()
 			.await
 			.bindings
 			.values()
-			.filter(|b| b.workspace_id == workspace_id)
+			.filter(|b| b.tenant_id == tenant_id)
 			.cloned()
 			.collect())
 	}
 	async fn acquire_claim(
 		&self,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		_lease_seconds: i64,
 	) -> Result<ClaimOutcome> {
 		if self.0.lock().await.claim_busy {
@@ -112,41 +114,37 @@ impl Repository for Repo {
 			generation: 1,
 		}))
 	}
-	async fn release_claim(&self, _workspace_id: WorkspaceId, _claim: Claim) -> Result<()> {
+	async fn release_claim(&self, _tenant_id: TenantId, _claim: Claim) -> Result<()> {
 		Ok(())
 	}
 	async fn get_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		_claim: Claim,
 		id: Uuid,
 	) -> Result<ProviderCredential> {
 		if self.0.lock().await.claim_lost {
 			return Err(Error::Conflict("claim lost".into()));
 		}
-		self.get(workspace_id, id).await
+		self.get(tenant_id, id).await
 	}
-	async fn bindings_fenced(
-		&self,
-		workspace_id: WorkspaceId,
-		_claim: Claim,
-	) -> Result<Vec<Binding>> {
-		self.bindings(workspace_id).await
+	async fn bindings_fenced(&self, tenant_id: TenantId, _claim: Claim) -> Result<Vec<Binding>> {
+		self.bindings(tenant_id).await
 	}
 	async fn insert_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		_claim: Claim,
-		max_per_workspace: usize,
+		max_per_tenant: usize,
 		row: &ProviderCredential,
 	) -> Result<()> {
 		let mut data = self.0.lock().await;
 		let count = data
 			.rows
 			.values()
-			.filter(|r| r.workspace_id == workspace_id && r.state != State::Deleted)
+			.filter(|r| r.tenant_id == tenant_id && r.state != State::Deleted)
 			.count();
-		if count >= max_per_workspace {
+		if count >= max_per_tenant {
 			return Err(Error::Conflict("Provider Credential quota reached".into()));
 		}
 		assert!(!data.rows.contains_key(&row.id));
@@ -155,14 +153,14 @@ impl Repository for Repo {
 	}
 	async fn save_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		_claim: Claim,
 		expected_revision: i64,
 		row: &ProviderCredential,
 		event: &str,
 		_actor: &str,
 	) -> Result<()> {
-		assert_eq!(row.workspace_id, workspace_id);
+		assert_eq!(row.tenant_id, tenant_id);
 		let mut data = self.0.lock().await;
 		if data.commit_failure || self.1.load(std::sync::atomic::Ordering::SeqCst) {
 			return Err(Error::Internal("database commit failed".into()));
@@ -170,7 +168,7 @@ impl Repository for Repo {
 		let existing = data
 			.rows
 			.get(&row.id)
-			.filter(|r| r.workspace_id == workspace_id)
+			.filter(|r| r.tenant_id == tenant_id)
 			.ok_or_else(|| Error::NotFound("Provider Credential".into()))?;
 		if existing.revision != expected_revision {
 			return Err(Error::Conflict("stale Provider Credential revision".into()));
@@ -184,29 +182,30 @@ impl Repository for Repo {
 	}
 	async fn bind_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		_claim: Claim,
 		expected_revision: i64,
 		b: &Binding,
 		_actor: &str,
 	) -> Result<()> {
-		assert_eq!(b.workspace_id, workspace_id);
+		assert_eq!(b.tenant_id, tenant_id);
 		let mut data = self.0.lock().await;
-		let current = data.bindings.values().find(|existing| {
-			existing.workspace_id == workspace_id && existing.provider == b.provider
-		});
+		let current = data
+			.bindings
+			.values()
+			.find(|existing| existing.tenant_id == tenant_id && existing.provider == b.provider);
 		if current.map_or(0, |existing| existing.revision) != expected_revision {
 			return Err(Error::Conflict(
 				"stale Provider Credential Binding revision".into(),
 			));
 		}
 		data.bindings
-			.insert(format!("{}:{}", b.workspace_id, b.provider.id()), b.clone());
+			.insert(format!("{}:{}", b.tenant_id, b.provider.id()), b.clone());
 		Ok(())
 	}
 	async fn reconciliation_candidates(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		after: Option<Uuid>,
 		limit: usize,
 	) -> Result<Vec<ProviderCredential>> {
@@ -217,7 +216,7 @@ impl Repository for Repo {
 			.rows
 			.values()
 			.filter(|row| {
-				row.workspace_id == workspace_id
+				row.tenant_id == tenant_id
 					&& (row.state != State::Deleted || row.pinned_version.is_some())
 					&& after.is_none_or(|id| row.id > id)
 			})
@@ -248,7 +247,7 @@ impl Store for FakeStore {
 	async fn create(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		id: Uuid,
 	) -> Result<()> {
 		self.state
@@ -260,7 +259,7 @@ impl Store for FakeStore {
 	async fn add_version(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String> {
@@ -273,7 +272,7 @@ impl Store for FakeStore {
 	async fn versions(
 		&self,
 		outside: &mut crate::OutsideTx,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		resource: &str,
 	) -> Result<Vec<String>> {
 		self.version_lists.lock().await.push(resource.into());
@@ -300,7 +299,7 @@ impl Store for FakeStore {
 	async fn disable(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		version: &str,
 	) -> Result<()> {
 		if let Some(error) = self.disable_failure.lock().await.as_ref() {
@@ -322,7 +321,7 @@ impl Store for FakeStore {
 	async fn destroy(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		version: &str,
 	) -> Result<()> {
 		if self.destroy_failure.lock().await.as_deref() == Some(version) {
@@ -345,7 +344,7 @@ impl Store for FakeStore {
 	async fn delete(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		resource: &str,
 	) -> Result<()> {
 		if *self.delete_failure.lock().await {
@@ -384,16 +383,16 @@ fn service() -> (Service, Repo, FakeStore) {
 			validator: Arc::new(Validator),
 			exchange: Arc::new(NoExchange),
 			fingerprint_key: "test-fingerprint-root-key".into(),
-			max_per_workspace: 2,
+			max_per_tenant: 2,
 			supplied_keys: false,
 		},
 		repo,
 		store,
 	)
 }
-async fn create(s: &Service, workspace_id: WorkspaceId) -> Validated {
+async fn create(s: &Service, tenant_id: TenantId) -> Validated {
 	s.create(
-		workspace_id,
+		tenant_id,
 		Uuid::now_v7(),
 		Provider::Openrouter,
 		"valid-provider-key-1234".into(),
@@ -469,7 +468,7 @@ async fn invalid_key_is_never_stored_and_metadata_never_serializes_secret_refere
 	assert!(!json.contains("valid-provider-key"));
 }
 #[tokio::test]
-async fn workspace_fingerprints_and_quota_are_isolated_and_bindings_require_active_local_rows() {
+async fn tenant_fingerprints_and_quota_are_isolated_and_bindings_require_active_local_rows() {
 	let (s, _, _) = service();
 	let a = create(&s, ALPHA).await;
 	let b = create(&s, BETA).await;
@@ -580,34 +579,26 @@ async fn pending_reconciliation_uses_rows_and_cleans_only_expired_pending_resour
 }
 
 #[tokio::test]
-async fn access_uses_the_admitted_workspace_credential_and_never_falls_back_to_environment() {
-	use crate::provider_access::{Context, KeylessAccess, Source, WorkspaceAccess};
+async fn access_uses_the_admitted_tenant_credential_and_never_falls_back_to_environment() {
+	use crate::provider_access::{CredentialAccess, KeylessAccess, Source};
 	let (s, repo, _) = service();
 	let a = create(&s, ALPHA).await;
 	let b = create(&s, BETA).await;
-	let access = WorkspaceAccess {
+	let access = CredentialAccess {
 		keyless: KeylessAccess::default(),
 		repository: Arc::new(repo),
 		reader: None,
 		issuer: None,
 	};
-	let source = Source::Workspace {
+	let source = Source::Tenant {
 		provider: "openrouter".into(),
 	};
-	let mut context = Context {
-		data_protection: Default::default(),
-		workspace_id: BETA,
-		run: Some(authority(BETA)),
-		maintenance: None,
-		provider_credential_id: Some(a.provider_credential.id),
-		inference: None,
-	};
+	let mut context = context_of(BETA, a.provider_credential.id);
 	assert!(matches!(
 		run_resolve(&access, &context, Provider::Openrouter.base_url(), &source).await,
 		Err(Error::NotFound(_))
 	));
-	context.workspace_id = ALPHA;
-	context.run = Some(authority(ALPHA));
+	context = context_of(ALPHA, a.provider_credential.id);
 	let error = run_resolve(&access, &context, Provider::Openrouter.base_url(), &source)
 		.await
 		.unwrap_err();
@@ -644,9 +635,7 @@ async fn access_uses_the_admitted_workspace_credential_and_never_falls_back_to_e
 			.to_string()
 			.contains("not active")
 	);
-	context.workspace_id = BETA;
-	context.run = Some(authority(BETA));
-	context.provider_credential_id = Some(b.provider_credential.id);
+	context = context_of(BETA, b.provider_credential.id);
 	s.rotate(
 		BETA,
 		b.provider_credential.id,
@@ -750,15 +739,15 @@ impl crate::provider_access::KeyMaterialReader for FakeStore {
 	async fn read(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString> {
-		self.read_isolated(workspace_id, resource, version).await
+		self.read_isolated(tenant_id, resource, version).await
 	}
 	async fn read_isolated(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString> {
@@ -772,23 +761,17 @@ impl crate::provider_access::KeyMaterialReader for FakeStore {
 }
 #[tokio::test]
 async fn reader_resolves_current_pin_after_metadata_checks() {
-	use crate::provider_access::{Context, KeylessAccess, Source, WorkspaceAccess};
+	use crate::provider_access::{CredentialAccess, KeylessAccess, Source};
 	let (s, repo, store) = service();
 	let row = create(&s, ALPHA).await.provider_credential;
-	let access = WorkspaceAccess {
+	let access = CredentialAccess {
 		keyless: KeylessAccess::default(),
 		repository: Arc::new(repo),
 		reader: Some(Arc::new(store)),
 		issuer: None,
 	};
-	let mut context = Context {
-		data_protection: Default::default(),
-		workspace_id: ALPHA,
-		run: Some(authority(ALPHA)),
-		provider_credential_id: Some(row.id),
-		..Default::default()
-	};
-	let source = Source::Workspace {
+	let mut context = context_of(ALPHA, row.id);
+	let source = Source::Tenant {
 		provider: "openrouter".into(),
 	};
 	let endpoint = Provider::Openrouter.base_url();
@@ -799,7 +782,7 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 			aidash_domain::ForbiddenReason::AuthorityChanged
 		))
 	));
-	context.run = Some(authority(ALPHA));
+	context = context_of(ALPHA, row.id);
 	assert_eq!(
 		run_resolve(&access, &context, endpoint, &source)
 			.await
@@ -830,15 +813,13 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 			.await
 			.is_err()
 	);
-	context.workspace_id = BETA;
-	context.run = Some(authority(BETA));
+	context = context_of(BETA, row.id);
 	assert!(
 		run_resolve(&access, &context, endpoint, &source)
 			.await
 			.is_err()
 	);
-	context.workspace_id = ALPHA;
-	context.run = Some(authority(ALPHA));
+	context = context_of(ALPHA, row.id);
 	crate::OutsideTx::test_root(async |outside| {
 		s.revoke(outside, ALPHA, row.id, 3, owner(ALPHA)).await
 	})
@@ -1020,7 +1001,7 @@ async fn committed_rotation_returns_metadata_and_reconciles_failed_old_version_c
 #[tokio::test]
 async fn reconciliation_pages_bound_work_and_reach_later_credentials_after_failures() {
 	let (mut s, repo, store) = service();
-	s.max_per_workspace = 100;
+	s.max_per_tenant = 100;
 	let mut rows = Vec::new();
 	for _ in 0..32 {
 		rows.push(create(&s, ALPHA).await.provider_credential.id);
@@ -1033,7 +1014,7 @@ async fn reconciliation_pages_bound_work_and_reach_later_credentials_after_failu
 		store
 			.add_version(
 				outside,
-				first.workspace_id,
+				first.tenant_id,
 				&first.secret_resource,
 				&"uncommitted-version-key".into(),
 			)
@@ -1079,7 +1060,7 @@ async fn reconciliation_pages_bound_work_and_reach_later_credentials_after_failu
 
 #[tokio::test]
 async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_is_recoverable() {
-	use crate::provider_access::{Context, KeylessAccess, Source, WorkspaceAccess};
+	use crate::provider_access::{CredentialAccess, KeylessAccess, Source};
 	let (s, repo, store) = service();
 	let first = create(&s, ALPHA).await.provider_credential;
 	let original = repo.0.lock().await.rows[&first.id].clone();
@@ -1087,7 +1068,7 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 		store
 			.add_version(
 				outside,
-				original.workspace_id,
+				original.tenant_id,
 				&original.secret_resource,
 				&"unpinned-key-5678".into(),
 			)
@@ -1131,7 +1112,7 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 			.unwrap()
 			.contains("cleanup-error-canary")
 	);
-	let access = WorkspaceAccess {
+	let access = CredentialAccess {
 		keyless: KeylessAccess::default(),
 		repository: Arc::new(repo.clone()),
 		reader: Some(Arc::new(store.clone())),
@@ -1139,16 +1120,9 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 	};
 	let error = run_resolve(
 		&access,
-		&Context {
-			data_protection: Default::default(),
-			workspace_id: ALPHA,
-			run: Some(authority(ALPHA)),
-			provider_credential_id: Some(first.id),
-			maintenance: None,
-			inference: None,
-		},
+		&context_of(ALPHA, first.id),
 		Provider::Openrouter.base_url(),
-		&Source::Workspace {
+		&Source::Tenant {
 			provider: "openrouter".into(),
 		},
 	)
@@ -1222,7 +1196,7 @@ async fn deleted_intent_recovers_partial_destruction_secret_deletion_and_final_c
 			store
 				.add_version(
 					outside,
-					original.workspace_id,
+					original.tenant_id,
 					&original.secret_resource,
 					&"extra-key-5678".into(),
 				)
@@ -1303,7 +1277,7 @@ async fn deleted_intent_recovers_partial_destruction_secret_deletion_and_final_c
 			validator: Arc::new(Validator),
 			exchange: Arc::new(NoExchange),
 			fingerprint_key: "test-fingerprint-root-key".into(),
-			max_per_workspace: 2,
+			max_per_tenant: 2,
 			supplied_keys: false,
 		};
 		let page = crate::OutsideTx::test_root(async |outside| {
@@ -1541,7 +1515,7 @@ async fn refusals_that_the_write_would_make_happen_before_a_key_is_issued() {
 	create(&s, ALPHA).await;
 	let existing = create(&s, ALPHA).await.provider_credential;
 	let verifier = SecretString::from("fixture-verifier");
-	// Quota reached (max_per_workspace = 2).
+	// Quota reached (max_per_tenant = 2).
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| s
 			.authorize(
@@ -1583,12 +1557,12 @@ async fn refusals_that_the_write_would_make_happen_before_a_key_is_issued() {
 }
 
 #[tokio::test]
-async fn purge_ends_every_credential_of_one_workspace_bound_or_not_and_resumes_after_a_failure() {
+async fn purge_ends_every_credential_of_one_tenant_bound_or_not_and_resumes_after_a_failure() {
 	// Arrange: a bound credential, a revoked one and a pending one in alpha, one in beta.
 	let (s, repo, store) = service();
 	let (mut alpha, mut beta) = (None, None);
-	for (workspace_id, slot) in [(ALPHA, &mut alpha), (BETA, &mut beta)] {
-		*slot = Some(create(&s, workspace_id).await.provider_credential.id);
+	for (tenant_id, slot) in [(ALPHA, &mut alpha), (BETA, &mut beta)] {
+		*slot = Some(create(&s, tenant_id).await.provider_credential.id);
 	}
 	let (alpha, beta) = (alpha.unwrap(), beta.unwrap());
 	s.bind(ALPHA, Provider::Openrouter, alpha, 0, owner(ALPHA))
@@ -1614,17 +1588,15 @@ async fn purge_ends_every_credential_of_one_workspace_bound_or_not_and_resumes_a
 	*store.delete_failure.lock().await = true;
 	assert!(
 		crate::OutsideTx::test_root(async |outside| s
-			.purge_workspace(outside, ALPHA, owner(ALPHA))
+			.purge_tenant(outside, ALPHA, owner(ALPHA))
 			.await)
 		.await
 		.is_err()
 	);
 	*store.delete_failure.lock().await = false;
-	crate::OutsideTx::test_root(async |outside| {
-		s.purge_workspace(outside, ALPHA, owner(ALPHA)).await
-	})
-	.await
-	.unwrap();
+	crate::OutsideTx::test_root(async |outside| s.purge_tenant(outside, ALPHA, owner(ALPHA)).await)
+		.await
+		.unwrap();
 	// Assert: every alpha credential is deleted with no secret left, beta's is untouched.
 	let data = repo.0.lock().await;
 	for id in [alpha, revoked, pending] {
@@ -1651,7 +1623,7 @@ async fn a_purge_fails_while_another_worker_holds_the_claim_of_a_deleted_credent
 	// Act and assert: the purge does not report success over the stored key.
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| s
-			.purge_workspace(outside, ALPHA, owner(ALPHA))
+			.purge_tenant(outside, ALPHA, owner(ALPHA))
 			.await)
 		.await,
 		Err(Error::Conflict(_))
@@ -1659,11 +1631,9 @@ async fn a_purge_fails_while_another_worker_holds_the_claim_of_a_deleted_credent
 	assert!(store.state.lock().await.contains_key(&store.resource(id)));
 	// The next purge finishes the work.
 	repo.0.lock().await.claim_busy = false;
-	crate::OutsideTx::test_root(async |outside| {
-		s.purge_workspace(outside, ALPHA, owner(ALPHA)).await
-	})
-	.await
-	.unwrap();
+	crate::OutsideTx::test_root(async |outside| s.purge_tenant(outside, ALPHA, owner(ALPHA)).await)
+		.await
+		.unwrap();
 	assert!(repo.0.lock().await.rows[&id].pinned_version.is_none());
 	assert!(!store.state.lock().await.contains_key(&store.resource(id)));
 }
@@ -1787,7 +1757,7 @@ async fn a_cleanup_whose_claim_expired_keeps_the_rotated_key() {
 }
 
 #[test]
-fn secret_store_aad_binds_utf8_workspace_resource_and_big_endian_version() {
+fn secret_store_aad_binds_utf8_tenant_resource_and_big_endian_version() {
 	assert_eq!(version_aad(ALPHA, "blob", 42),
         b"aidash-provider-credential-store/v1\0\0\0\0\0\0\0\x2400000000-0000-0000-0000-000000000001\0\0\0\0\0\0\0\x04blob\0\0\0\0\0\0\0\x08\0\0\0\0\0\0\0\x2a");
 	assert_eq!(
