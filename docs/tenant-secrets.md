@@ -312,12 +312,11 @@ minute, the pattern of a scan, the gateway logs a warning, counts it in
 `aidash_egress_many_hosts_total` and records a `many_hosts` operator event, once
 a minute at most. No consumer delivers these events yet.
 
-The gateway prices actual sent and received bytes at the Deployment rates and
-posts the cost to the Budget of the Run named by the credential. A Hard Limit
-pauses that Run and records `execution.budget_exhausted` for a person to review.
-The existing Soft Limit service queues mail for its recipients. Per-Run hourly
-sent bytes and similar-size Host connections are available for two weeks of
-observation. These observations only emit metrics and logs. See
+The gateway prices actual sent and received bytes at the Deployment rates
+and records the cost for the Run named by the credential. No money limit
+pauses that Run. Per-Run hourly sent bytes and similar-size Host connections
+are available for two weeks of observation. These observations only emit
+metrics and logs. See
 [retained usage facts](operations/usage-facts.md#egress-gateway-traffic).
 
 During a file descriptor shortage, a new Host connection or External service

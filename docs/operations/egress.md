@@ -37,8 +37,8 @@ Only the holder of the dispatch right can send. Resolve conflicting
 arguments before dispatch. A deliberate repeat needs a new request.
 
 If a mutating call loses its reply, keep `DispatchedOutcomeUnknown` and
-its cost reservation. A Work Claim expiring or a new Worker taking over
-cannot authorize another send.
+leave its charge unsettled. A Work Claim expiring or a new Worker taking
+over cannot authorize another send.
 
 1. Read the original operation and its receipts. If permitted, query the
    service for the outcome.

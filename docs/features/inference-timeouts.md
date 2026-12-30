@@ -51,11 +51,12 @@ the pending request, including a stalled response-body read, and follows the
 existing durable cancellation path without retrying inference. It does not
 interrupt unrelated tool execution or durable transitions.
 
-This setting does not extend a provider, gateway, or reverse proxy's independent
-deadline. A request that reaches Aidash's configured deadline can still fail and
-follow the existing retry policy. Closing a local HTTP request does not guarantee
-that an upstream provider stops processing or waives charges. [Reservations](budgets.md)
-remain open until Aidash can reconcile the outcome.
+This setting does not extend a provider, gateway, or reverse proxy's
+independent deadline. A request that reaches Aidash's configured deadline
+can still fail and follow the existing retry policy. Closing a local HTTP
+request does not guarantee that an upstream provider stops processing or
+waives charges. The [Inference attempt](budgets.md#what-counts) stays open
+for a late receipt.
 
 ## Streamed responses
 

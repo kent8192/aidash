@@ -5,7 +5,7 @@ status: accepted
 # Start with Tenant-owned Workspaces and a new database
 
 Every Workspace belongs to one Tenant (`workspaces.tenant_id NOT NULL`).
-A Tenant owns its Tenant Registry, parent Budget and membership, while
+A Tenant owns its Tenant Registry, billing and membership, while
 each Workspace isolates Tasks, Workspace files, Workspace Memory,
 Collections, Duties and persisted Plugin data. First sign-in creates one
 `Personal Tenant` and one default `Workspace`. People collaborate in a

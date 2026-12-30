@@ -1,5 +1,7 @@
 # Script tools and the Script SDK
 
+Amended by [the 2026-12-30 amendment to ADR 0143](0143-the-only-brakes-on-agents-are-authority-consent-budgets-and-peoples-approvals.md#amendment-2026-12-30). No money Budget bounds the model and Agent calls of a Script tool.
+
 Decided on 2026-12-13 and revised on 2026-12-19 in the grilling on systems a Tenant builds for itself (umbrella Issue #1654; #1657 decisions 1 to 35). A Watcher or Router can already run a script without calling a model (#1011), and the Tenant Configurator can turn a tested script into a tool or Skill (#1155), but nothing inside an Execution Pod could call Aidash back, and reusing one tested calculation across Agents, Duties and apps meant copying code. This decision adds **Script tools** as a transport of the existing Registry `tool` kind and ships the **Script SDK** (`aidash`) as a thin client over the static App API (#1655, #1866).
 
 ## Decisions
