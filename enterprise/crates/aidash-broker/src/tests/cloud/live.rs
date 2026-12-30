@@ -34,7 +34,12 @@ fn key() -> String {
 struct EnvironmentKey;
 #[async_trait]
 impl KeyMaterialSource for EnvironmentKey {
-	async fn access(&self, _: Uuid, _: &str, _: &str) -> Result<SecretString, KeyMaterialError> {
+	async fn access(
+		&self,
+		_: TenantId,
+		_: &str,
+		_: &str,
+	) -> Result<SecretString, KeyMaterialError> {
 		Ok(key().into())
 	}
 }
@@ -171,7 +176,7 @@ async fn a_tool_loop_passes_the_broker_and_reuses_its_cache_over_both_apis(
 									}],
 									max_output_tokens: Some(2000),
 									cache_scope: Some(CacheScope {
-										workspace_id: cloud.context.workspace_id,
+										workspace_id: active_run().workspace_id,
 										key_version: 1,
 									}),
 									cache_breakpoints: explicit,

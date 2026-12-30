@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::{Authority, WORKSPACE, test_run};
+use crate::tests::{Authority, TENANT, WORKSPACE, test_run};
 use aidash_capability::{
 	InMemorySigner, PublicKeys,
 	connection::mint_connection,
@@ -19,11 +19,11 @@ struct Store(Mutex<BTreeMap<(String, String), Vec<u8>>>);
 impl ConnectionStore for Store {
 	async fn access(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		r: &str,
 		v: &str,
 	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
-		assert_eq!(workspace_id, WORKSPACE);
+		assert_eq!(tenant_id, TENANT);
 		self.0
 			.lock()
 			.unwrap()
@@ -34,10 +34,10 @@ impl ConnectionStore for Store {
 	}
 	async fn latest(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		r: &str,
 	) -> Result<(String, Zeroizing<Vec<u8>>), KeyMaterialError> {
-		assert_eq!(workspace_id, WORKSPACE);
+		assert_eq!(tenant_id, TENANT);
 		self.0
 			.lock()
 			.unwrap()
@@ -49,11 +49,11 @@ impl ConnectionStore for Store {
 	}
 	async fn add_version(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		r: &str,
 		p: &[u8],
 	) -> Result<String, KeyMaterialError> {
-		assert_eq!(workspace_id, WORKSPACE);
+		assert_eq!(tenant_id, TENANT);
 		let mut data = self.0.lock().unwrap();
 		let n = data.keys().filter(|(k, _)| k == r).count() + 1;
 		let v = n.to_string();
@@ -65,7 +65,7 @@ impl ConnectionStore for Store {
 impl SealedSecretSource for Store {
 	async fn access(
 		&self,
-		_: Uuid,
+		_: TenantId,
 		_: &str,
 		_: &str,
 	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError> {
@@ -141,7 +141,9 @@ impl Fixture {
 			exp: now + 60,
 			jti: Uuid::new_v4(),
 			kid: "key".into(),
-			workspace_id: WORKSPACE,
+			tenant_id: TENANT,
+			workspace_id: matches!(operation, ConnectionOperation::Forward { .. })
+				.then_some(WORKSPACE),
 			connection_id: self.connection,
 			operation,
 		};
@@ -163,7 +165,7 @@ impl Fixture {
 	fn sub(&self) -> SecretSubject {
 		SecretSubject::Operation {
 			operation: Uuid::new_v4(),
-			workspace_id: WORKSPACE,
+			tenant_id: TENANT,
 		}
 	}
 	fn exchange(&self, issuer: &str) -> ConnectionOperation {

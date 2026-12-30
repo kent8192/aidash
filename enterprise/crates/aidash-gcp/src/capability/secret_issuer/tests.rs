@@ -18,7 +18,7 @@ fn configuration() -> SecretIssuerConfiguration {
 
 fn request() -> SecretCallGrant {
 	SecretCallGrant {
-		workspace_id: Uuid::from_u128(1).into(),
+		tenant_id: Uuid::from_u128(1).into(),
 		secret: Uuid::from_u128(9),
 		version: "3".into(),
 		destination: Destination {
@@ -28,7 +28,8 @@ fn request() -> SecretCallGrant {
 		methods: vec!["GET".into(), "POST".into()],
 		attach: Attach::Bearer,
 		subject: SecretSubject::Run(aidash_capability::RunSubject {
-			workspace_id: Uuid::from_u128(1),
+			tenant_id: Uuid::from_u128(1).into(),
+			workspace_id: Uuid::from_u128(2),
 			task_id: Uuid::from_u128(3),
 			run_id: Uuid::from_u128(4),
 			execution_generation: 5,
@@ -71,7 +72,7 @@ async fn mints_a_workspace_secret_token_with_its_own_configuration_and_ttl() {
 	assert_eq!(claims.aud, "workspace-secret");
 	assert_eq!(claims.kid, KID);
 	assert_eq!(claims.exp - claims.iat, TOKEN_TTL_SECS);
-	assert_eq!(claims.workspace_id, request.workspace_id.get());
+	assert_eq!(claims.tenant_id, request.tenant_id);
 	assert_eq!(claims.secret_id, request.secret);
 	assert_eq!(claims.version, request.version);
 	assert_eq!(claims.destination, request.destination);
@@ -129,12 +130,12 @@ async fn refuses_to_mint_claims_the_broker_would_reject() {
 	let mut plain_http = request();
 	plain_http.destination.origin = "http://api.example.com".into();
 	assert!(issuer.mint(&plain_http).await.is_err());
-	let mut foreign_workspace = request();
-	foreign_workspace.subject = SecretSubject::Operation {
+	let mut foreign_tenant = request();
+	foreign_tenant.subject = SecretSubject::Operation {
 		operation: Uuid::from_u128(11),
-		workspace_id: Uuid::from_u128(2),
+		tenant_id: Uuid::from_u128(2).into(),
 	};
-	assert!(issuer.mint(&foreign_workspace).await.is_err());
+	assert!(issuer.mint(&foreign_tenant).await.is_err());
 	let mut stale = request();
 	if let SecretSubject::Run(run) = &mut stale.subject {
 		run.execution_generation = 0;

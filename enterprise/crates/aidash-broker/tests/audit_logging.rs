@@ -83,7 +83,7 @@ impl ProviderAccess for AccessFixture {
 		source: &Source,
 	) -> Result<Access> {
 		assert_eq!(endpoint, Provider::Openrouter.base_url());
-		assert!(matches!(source, Source::Workspace { provider } if provider == "openrouter"));
+		assert!(matches!(source, Source::Tenant { provider } if provider == "openrouter"));
 		self.issuer.mint(outside, context, &self.credential).await
 	}
 	async fn check(
@@ -150,6 +150,7 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 	});
 	let id = Uuid::now_v7();
 	let resource = format!("projects/byok/secrets/aidash-environment-cred-{id}");
+	let tenant_id = Uuid::now_v7().into();
 	let workspace_id = Uuid::now_v7().into();
 	let access = AccessFixture {
 		issuer: CapabilityIssuer::new(
@@ -162,7 +163,7 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 		.unwrap(),
 		credential: ProviderCredential {
 			id,
-			workspace_id,
+			tenant_id,
 			provider: Provider::Openrouter,
 			base_url: Provider::Openrouter.base_url().into(),
 			pinned_version: Some(format!("{resource}/versions/1")),
@@ -178,8 +179,9 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 			revision: 1,
 		},
 	};
-	// A new Workspace's level: one token for the call, with no ZDR list to read.
+	// A new Tenant's level: one token for the call, with no ZDR list to read.
 	let context = run_context(
+		tenant_id,
 		aidash_domain::RunAuthority {
 			workspace_id,
 			task_id: Uuid::now_v7().into(),
@@ -263,6 +265,7 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 	let mut audit = Audit {
 		jti: claim.jti,
 		subject: claim.sub.clone(),
+		tenant_id: claim.tenant_id,
 		workspace_id: claim.workspace_id,
 		credential: claim.credential,
 		version: claim.version.clone(),

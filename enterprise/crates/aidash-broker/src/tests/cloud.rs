@@ -7,12 +7,11 @@ use super::*;
 use aidash_application::{
 	ports::NoProgress,
 	provider_access::{
-		Context, Inference, KeylessAccess, MaintenancePurpose, Operation as CallOperation,
-		ProviderAccess, Source as AccessSource, WorkspaceAccess,
+		Context, CredentialAccess, Inference, KeylessAccess, MaintenancePurpose,
+		Operation as CallOperation, ProviderAccess, Source as AccessSource,
 	},
 	provider_credentials::{Claim, ClaimOutcome, Repository},
 };
-use aidash_domain::WorkspaceId;
 use aidash_domain::provider_credentials::{
 	Binding, Provider, ProviderCredential, State as CredentialState,
 };
@@ -45,7 +44,7 @@ impl Repository for Repo {
 
 	async fn get(
 		&self,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		id: Uuid,
 	) -> aidash_application::Result<ProviderCredential> {
 		self.begins.fetch_add(1, Ordering::SeqCst);
@@ -56,36 +55,29 @@ impl Repository for Repo {
 			.cloned()
 			.ok_or_else(|| aidash_application::Error::NotFound("Provider Credential".into()))
 	}
-	async fn bindings(
-		&self,
-		_workspace_id: WorkspaceId,
-	) -> aidash_application::Result<Vec<Binding>> {
+	async fn bindings(&self, _tenant_id: TenantId) -> aidash_application::Result<Vec<Binding>> {
 		Ok(self.bindings.lock().unwrap().clone())
 	}
 	async fn list(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: usize,
 		_: usize,
 	) -> aidash_application::Result<Vec<ProviderCredential>> {
 		unreachable!()
 	}
-	async fn count(&self, _: WorkspaceId) -> aidash_application::Result<usize> {
+	async fn count(&self, _: TenantId) -> aidash_application::Result<usize> {
 		unreachable!()
 	}
-	async fn acquire_claim(
-		&self,
-		_: WorkspaceId,
-		_: i64,
-	) -> aidash_application::Result<ClaimOutcome> {
+	async fn acquire_claim(&self, _: TenantId, _: i64) -> aidash_application::Result<ClaimOutcome> {
 		unreachable!()
 	}
-	async fn release_claim(&self, _: WorkspaceId, _: Claim) -> aidash_application::Result<()> {
+	async fn release_claim(&self, _: TenantId, _: Claim) -> aidash_application::Result<()> {
 		unreachable!()
 	}
 	async fn get_fenced(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: Claim,
 		_: Uuid,
 	) -> aidash_application::Result<ProviderCredential> {
@@ -93,14 +85,14 @@ impl Repository for Repo {
 	}
 	async fn bindings_fenced(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: Claim,
 	) -> aidash_application::Result<Vec<Binding>> {
 		unreachable!()
 	}
 	async fn insert_fenced(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: Claim,
 		_: usize,
 		_: &ProviderCredential,
@@ -109,7 +101,7 @@ impl Repository for Repo {
 	}
 	async fn save_fenced(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: Claim,
 		_: i64,
 		_: &ProviderCredential,
@@ -120,7 +112,7 @@ impl Repository for Repo {
 	}
 	async fn bind_fenced(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: Claim,
 		_: i64,
 		_: &Binding,
@@ -130,7 +122,7 @@ impl Repository for Repo {
 	}
 	async fn reconciliation_candidates(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_after: Option<Uuid>,
 		_limit: usize,
 	) -> aidash_application::Result<Vec<ProviderCredential>> {
@@ -168,7 +160,7 @@ impl TokenSigner for Signer {
 }
 struct Cloud {
 	fixture: Fixture,
-	access: Arc<WorkspaceAccess>,
+	access: Arc<CredentialAccess>,
 	repo: Repo,
 	signer: Arc<Signer>,
 	context: Context,
@@ -190,11 +182,11 @@ fn active_run() -> aidash_domain::RunAuthority {
 	}
 }
 
-fn row(id: Uuid, workspace_id: Uuid, version: &str) -> ProviderCredential {
+fn row(id: Uuid, tenant_id: TenantId, version: &str) -> ProviderCredential {
 	let resource = format!("projects/byok/secrets/aidash-environment-cred-{id}");
 	ProviderCredential {
 		id,
-		workspace_id: workspace_id.into(),
+		tenant_id,
 		provider: Provider::Openrouter,
 		base_url: Provider::Openrouter.base_url().into(),
 		secret_resource: resource.clone(),
@@ -297,10 +289,7 @@ impl Cloud {
 		});
 		let repo = Repo::default();
 		let id = Uuid::now_v7();
-		repo.rows
-			.lock()
-			.unwrap()
-			.insert(id, row(id, WORKSPACE, "1"));
+		repo.rows.lock().unwrap().insert(id, row(id, TENANT, "1"));
 		let issuer = CapabilityIssuer::new(
 			endpoint,
 			"worker".into(),
@@ -319,13 +308,14 @@ impl Cloud {
 			.ascii_serialization()])
 			.unwrap(),
 		);
-		let access = Arc::new(WorkspaceAccess {
+		let access = Arc::new(CredentialAccess {
 			keyless,
 			repository: Arc::new(repo.clone()),
 			reader: None,
 			issuer: Some(Arc::new(issuer)),
 		});
 		let context = run_context(
+			TENANT,
 			active_run(),
 			Uuid::now_v7().into(),
 			Some(id),
@@ -397,7 +387,7 @@ impl Cloud {
 					outside,
 					context,
 					Provider::Openrouter.base_url(),
-					&AccessSource::Workspace {
+					&AccessSource::Tenant {
 						provider: "openrouter".into(),
 					},
 				)
@@ -760,7 +750,7 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 						outside,
 						&c.scoped(CallOperation::Chat),
 						Provider::Openrouter.base_url(),
-						&AccessSource::Workspace {
+						&AccessSource::Tenant {
 							provider: "openrouter".into(),
 						},
 					)
@@ -1236,7 +1226,7 @@ async fn cloud_responses_deliver_signed_breakpoints_and_audio() {
 #[tokio::test]
 async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_binding() {
 	let c = Cloud::new(false).await;
-	let source = AccessSource::Workspace {
+	let source = AccessSource::Tenant {
 		provider: "openrouter".into(),
 	};
 	let context = c.scoped(CallOperation::Chat);
@@ -1245,7 +1235,7 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 	for change in 0..9 {
 		let mut record = original.clone();
 		match change {
-			0 => record.workspace_id = Uuid::now_v7().into(),
+			0 => record.tenant_id = Uuid::now_v7().into(),
 			1 => record.state = CredentialState::Pending,
 			2 => record.state = CredentialState::Revoked,
 			3 => record.state = CredentialState::Deleted,
@@ -1280,9 +1270,9 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 		.rows
 		.lock()
 		.unwrap()
-		.insert(other, row(other, WORKSPACE, "3"));
+		.insert(other, row(other, TENANT, "3"));
 	*c.repo.bindings.lock().unwrap() = vec![Binding {
-		workspace_id: WORKSPACE.into(),
+		tenant_id: TENANT,
 		provider: Provider::Openrouter,
 		provider_credential_id: Some(other),
 		revision: 1,
@@ -1301,11 +1291,7 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 		c.signer.claims.lock().unwrap().last().unwrap().credential,
 		id
 	);
-	c.repo
-		.rows
-		.lock()
-		.unwrap()
-		.insert(id, row(id, WORKSPACE, "2"));
+	c.repo.rows.lock().unwrap().insert(id, row(id, TENANT, "2"));
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
 		async |outside| {
@@ -1384,7 +1370,7 @@ async fn reference_maintenance_mints_only_the_embedding_operation() {
 	let c = Cloud::new(false).await;
 	let id = c.context.provider_credential_id.unwrap();
 	*c.repo.bindings.lock().unwrap() = vec![Binding {
-		workspace_id: WORKSPACE.into(),
+		tenant_id: TENANT,
 		provider: Provider::Openrouter,
 		provider_credential_id: Some(id),
 		revision: 1,
@@ -1400,7 +1386,7 @@ async fn reference_maintenance_mints_only_the_embedding_operation() {
 					outside,
 					&context,
 					Provider::Openrouter.base_url(),
-					&AccessSource::Workspace {
+					&AccessSource::Tenant {
 						provider: "openrouter".into(),
 					},
 				)
@@ -1422,7 +1408,7 @@ async fn script_tool_inference_mints_its_own_subject_and_keeps_admitted_credenti
 	let c = Cloud::new(false).await;
 	let id = c.context.provider_credential_id.unwrap();
 	*c.repo.bindings.lock().unwrap() = vec![Binding {
-		workspace_id: WORKSPACE.into(),
+		tenant_id: TENANT,
 		provider: Provider::Openrouter,
 		provider_credential_id: Some(id),
 		revision: 1,
@@ -1480,7 +1466,7 @@ async fn runless_memory_inference_mints_exact_purposes_and_rebinds_per_call() {
 	let c = Cloud::new(false).await;
 	let id = c.context.provider_credential_id.unwrap();
 	*c.repo.bindings.lock().unwrap() = vec![Binding {
-		workspace_id: WORKSPACE.into(),
+		tenant_id: TENANT,
 		provider: Provider::Openrouter,
 		provider_credential_id: Some(id),
 		revision: 1,
@@ -1506,7 +1492,7 @@ async fn runless_memory_inference_mints_exact_purposes_and_rebinds_per_call() {
 		.rows
 		.lock()
 		.unwrap()
-		.insert(replacement, row(replacement, WORKSPACE, "2"));
+		.insert(replacement, row(replacement, TENANT, "2"));
 	c.repo.bindings.lock().unwrap()[0].provider_credential_id = Some(replacement);
 	let mut context = c.scoped(CallOperation::Embeddings);
 	context.run = None;

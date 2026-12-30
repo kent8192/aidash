@@ -51,7 +51,7 @@ impl SecretCalls for SecretCallsAdapter {
 	async fn route(&self, grant: SecretCallGrant) -> Result<SecretRoute> {
 		let token = self.issuer.mint(&grant).await?;
 		Ok(SecretRoute {
-			workspace_id: grant.workspace_id,
+			tenant_id: grant.tenant_id,
 			base: self.base.clone(),
 			token,
 		})

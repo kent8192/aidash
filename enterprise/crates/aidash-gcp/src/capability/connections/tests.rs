@@ -10,7 +10,7 @@ use axum::{
 };
 use std::{collections::BTreeMap, sync::Mutex};
 
-const WORKSPACE: WorkspaceId = WorkspaceId::new(Uuid::from_u128(123));
+const TENANT: TenantId = TenantId::new(Uuid::from_u128(123));
 
 #[tokio::test]
 async fn application_adapter_sends_connection_tokens_and_returns_only_receipts() {
@@ -34,7 +34,7 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 			let c = keys
 				.verify_connection(token, &issuers, "dev-wsec", now)
 				.unwrap();
-			assert_eq!(c.workspace_id, WORKSPACE.get());
+			assert_eq!(c.tenant_id, TENANT);
 			assert!(
 				keys.verify_secret(token, &issuers, "dev-wsec", now)
 					.is_err()
@@ -76,7 +76,7 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 	let id = ConnectionId::new(Uuid::now_v7());
 	let receipt = adapter
 		.exchange(
-			WORKSPACE,
+			TENANT,
 			id,
 			ExchangeGrant {
 				configured: false,
@@ -92,14 +92,11 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 		.await
 		.unwrap();
 	assert_eq!(receipt.version, "5");
-	assert_eq!(
-		adapter.refresh(WORKSPACE, id, "5").await.unwrap().version,
-		"5"
-	);
-	adapter.revoke(WORKSPACE, id, "5").await.unwrap();
+	assert_eq!(adapter.refresh(TENANT, id, "5").await.unwrap().version, "5");
+	adapter.revoke(TENANT, id, "5").await.unwrap();
 	let route = adapter
 		.route(
-			WORKSPACE,
+			TENANT,
 			id,
 			"5",
 			SecretCall {
@@ -110,7 +107,8 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 				methods: vec!["POST".into()],
 				attach: Attach::Bearer,
 				subject: SecretSubject::Run(aidash_capability::RunSubject {
-					workspace_id: WORKSPACE.get(),
+					tenant_id: TENANT,
+					workspace_id: Uuid::new_v4(),
 					task_id: Uuid::new_v4(),
 					run_id: Uuid::new_v4(),
 					execution_generation: 3,
@@ -129,12 +127,12 @@ async fn application_adapter_sends_connection_tokens_and_returns_only_receipts()
 			chrono::Utc::now().timestamp() as u64,
 		)
 		.unwrap();
-	assert_eq!(claims.workspace_id, WORKSPACE.get());
+	assert_eq!(claims.tenant_id, TENANT);
 	assert_eq!(claims.connection_id, id.get());
 	assert!(
 		matches!(claims.operation, ConnectionOperation::Forward { sub: SecretSubject::Run(subject), .. } if subject.execution_generation == 3)
 	);
-	assert_eq!(route.workspace_id, WORKSPACE);
+	assert_eq!(route.tenant_id, TENANT);
 	assert_eq!(route.base.as_str(), format!("{url}/v1/forward"));
 	assert_eq!(paths.lock().unwrap().len(), 3);
 	server.abort();
@@ -165,7 +163,7 @@ async fn broker_store_resolves_latest_with_checksum_and_writes_only_oauth_connec
 		previous: Some("1".into()),
 	})
 	.unwrap();
-	let remote = format!("{resource}-{WORKSPACE}");
+	let remote = format!("{resource}-{TENANT}");
 	let data = payload.to_vec();
 	let calls = Arc::new(Mutex::new(Vec::new()));
 	let seen = calls.clone();
@@ -204,25 +202,20 @@ async fn broker_store_resolves_latest_with_checksum_and_writes_only_oauth_connec
 	let mut store =
 		SecretManagerConnectionStore::new("123", "aidash-dev-wsec-", Arc::new(Tokens)).unwrap();
 	store.source.base = url;
-	let (version, bytes) = store.latest(WORKSPACE.get(), &resource).await.unwrap();
+	let (version, bytes) = store.latest(TENANT, &resource).await.unwrap();
 	assert_eq!(version, "2");
 	assert_eq!(&*bytes, &*payload);
 	assert_eq!(
 		store
-			.add_version(WORKSPACE.get(), &resource, &payload)
+			.add_version(TENANT, &resource, &payload)
 			.await
 			.unwrap(),
 		"3"
 	);
+	assert!(store.access(TENANT, &resource, "latest").await.is_err());
 	assert!(
 		store
-			.access(WORKSPACE.get(), &resource, "latest")
-			.await
-			.is_err()
-	);
-	assert!(
-		store
-			.latest(WORKSPACE.get(), &resource.replace("-oauth-", "-cred-"))
+			.latest(TENANT, &resource.replace("-oauth-", "-cred-"))
 			.await
 			.is_err()
 	);
@@ -233,17 +226,12 @@ async fn broker_store_resolves_latest_with_checksum_and_writes_only_oauth_connec
 		client_secret: "canary".into(),
 	})
 	.unwrap();
-	assert!(
-		store
-			.add_version(WORKSPACE.get(), &resource, &client)
-			.await
-			.is_err()
-	);
+	assert!(store.add_version(TENANT, &resource, &client).await.is_err());
 	assert_eq!(
 		*calls.lock().unwrap(),
 		[
-			format!("/{resource}-{WORKSPACE}/versions/latest:access"),
-			format!("/{resource}-{WORKSPACE}:addVersion")
+			format!("/{resource}-{TENANT}/versions/latest:access"),
+			format!("/{resource}-{TENANT}:addVersion")
 		]
 	);
 	server.abort();
@@ -282,7 +270,7 @@ async fn broker_faults_keep_deployment_administrator_correlation_while_invalid_g
 		)
 		.unwrap();
 		let failure = adapter
-			.refresh(WORKSPACE, Uuid::now_v7().into(), "1")
+			.refresh(TENANT, Uuid::now_v7().into(), "1")
 			.await
 			.err()
 			.unwrap();

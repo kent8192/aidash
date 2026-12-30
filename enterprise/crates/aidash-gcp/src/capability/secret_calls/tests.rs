@@ -19,7 +19,7 @@ fn configuration() -> SecretIssuerConfiguration {
 
 fn grant() -> SecretCallGrant {
 	SecretCallGrant {
-		workspace_id: Uuid::from_u128(1).into(),
+		tenant_id: Uuid::from_u128(1).into(),
 		secret: Uuid::from_u128(9),
 		version: "3".into(),
 		destination: Destination {
@@ -31,7 +31,8 @@ fn grant() -> SecretCallGrant {
 			name: "x-api-key".into(),
 		},
 		subject: SecretSubject::Run(aidash_capability::RunSubject {
-			workspace_id: Uuid::from_u128(1),
+			tenant_id: Uuid::from_u128(1).into(),
+			workspace_id: Uuid::from_u128(2),
 			task_id: Uuid::from_u128(3),
 			run_id: Uuid::from_u128(4),
 			execution_generation: 5,
@@ -59,7 +60,7 @@ async fn routes_to_the_forward_path_with_a_token_the_broker_verifies() {
 	// Act
 	let route = calls.route(grant.clone()).await.unwrap();
 	// Assert
-	assert_eq!(route.workspace_id, grant.workspace_id);
+	assert_eq!(route.tenant_id, grant.tenant_id);
 	assert_eq!(route.base.as_str(), "https://broker.run.app/v1/forward");
 	let mut keys = PublicKeys::default();
 	keys.insert(KID.into(), signer.public_key());
@@ -70,7 +71,7 @@ async fn routes_to_the_forward_path_with_a_token_the_broker_verifies() {
 	assert_eq!(claims.iss, "aidash-server");
 	assert_eq!(claims.aud, "test-wsec");
 	assert_eq!(claims.kid, KID);
-	assert_eq!(claims.workspace_id, grant.workspace_id.get());
+	assert_eq!(claims.tenant_id, grant.tenant_id);
 	assert_eq!(claims.secret_id, grant.secret);
 	assert_eq!(claims.version, grant.version);
 	assert_eq!(claims.destination, grant.destination);

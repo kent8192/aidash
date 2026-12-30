@@ -5,10 +5,12 @@ use super::{
 };
 use crate::secret_manager::SecretManager;
 use aidash_application::{
-	Error, Result, duties::ManagedWebhookSecrets, provider_credentials::Store,
+	Error, Result,
+	duties::{DutyWebhook, ManagedWebhookSecrets},
+	provider_credentials::Store,
 };
 use aidash_capability::{TOKEN_TTL_SECS, TokenSigner, webhook};
-use aidash_domain::{WorkspaceId, duties::events::MAX_EVENT_BYTES, ids::DutyId};
+use aidash_domain::duties::events::MAX_EVENT_BYTES;
 use secrecy::{ExposeSecret, SecretString};
 use std::{
 	sync::Arc,
@@ -76,34 +78,30 @@ fn unavailable() -> Error {
 
 #[async_trait::async_trait]
 impl ManagedWebhookSecrets for WebhookSecrets {
-	fn resource(&self, duty_id: DutyId) -> String {
-		self.store.webhook_resource(duty_id)
+	fn resource(&self, webhook: DutyWebhook) -> String {
+		self.store.webhook_resource(webhook.duty_id)
 	}
 
 	async fn add_version(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
-		workspace_id: WorkspaceId,
-		duty_id: DutyId,
+		webhook: DutyWebhook,
 		secret: &SecretString,
 	) -> Result<String> {
-		self.store
-			.add_webhook_version(workspace_id, duty_id, secret)
-			.await
+		self.store.add_webhook_version(webhook, secret).await
 	}
 
 	async fn disable(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		workspace_id: WorkspaceId,
-		duty_id: DutyId,
+		webhook: DutyWebhook,
 		version: &str,
 	) -> Result<()> {
-		let resource = self.store.webhook_resource(duty_id);
+		let resource = self.store.webhook_resource(webhook.duty_id);
 		self.store
 			.disable(
 				outside,
-				workspace_id,
+				webhook.tenant_id,
 				&format!("{resource}/versions/{version}"),
 			)
 			.await
@@ -112,15 +110,14 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 	async fn destroy(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		workspace_id: WorkspaceId,
-		duty_id: DutyId,
+		webhook: DutyWebhook,
 		version: &str,
 	) -> Result<()> {
-		let resource = self.store.webhook_resource(duty_id);
+		let resource = self.store.webhook_resource(webhook.duty_id);
 		self.store
 			.destroy(
 				outside,
-				workspace_id,
+				webhook.tenant_id,
 				&format!("{resource}/versions/{version}"),
 			)
 			.await
@@ -129,8 +126,7 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 	async fn retire_older(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		workspace_id: WorkspaceId,
-		duty_id: DutyId,
+		webhook: DutyWebhook,
 		version: &str,
 		previous: Option<&str>,
 	) -> Result<()> {
@@ -141,13 +137,12 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 			return Err(Error::Invalid("invalid webhook version order".into()));
 		}
 		if let Some(previous) = previous {
-			self.disable(outside, workspace_id, duty_id, previous)
-				.await?;
+			self.disable(outside, webhook, previous).await?;
 		}
-		let resource = self.store.webhook_resource(duty_id);
+		let resource = self.store.webhook_resource(webhook.duty_id);
 		for version in self
 			.store
-			.versions(outside, workspace_id, &resource)
+			.versions(outside, webhook.tenant_id, &resource)
 			.await?
 		{
 			let number = version.rsplit('/').next();
@@ -156,7 +151,9 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 					.and_then(|id| id.parse::<u64>().ok())
 					.is_some_and(|id| id < pinned)
 			{
-				self.store.disable(outside, workspace_id, &version).await?;
+				self.store
+					.disable(outside, webhook.tenant_id, &version)
+					.await?;
 			}
 		}
 		Ok(())
@@ -164,8 +161,7 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 
 	async fn verify(
 		&self,
-		workspace_id: WorkspaceId,
-		duty_id: DutyId,
+		webhook: DutyWebhook,
 		version: &str,
 		body: &[u8],
 		signature: Option<&str>,
@@ -175,8 +171,9 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 				"an event body may be at most {MAX_EVENT_BYTES} bytes"
 			)));
 		}
-		if workspace_id.get().is_nil()
-			|| duty_id.get().is_nil()
+		if webhook.tenant_id.get().is_nil()
+			|| webhook.workspace_id.get().is_nil()
+			|| webhook.duty_id.get().is_nil()
 			|| !aidash_capability::connection::version_valid(version)
 		{
 			return Err(Error::Invalid("invalid webhook verification scope".into()));
@@ -192,8 +189,9 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 			exp: now + TOKEN_TTL_SECS,
 			jti: Uuid::new_v4(),
 			kid: self.configuration.kid.clone(),
-			workspace_id: workspace_id.get(),
-			duty_id: duty_id.get(),
+			tenant_id: webhook.tenant_id,
+			workspace_id: webhook.workspace_id.get(),
+			duty_id: webhook.duty_id.get(),
 			version: version.to_owned(),
 		};
 		let token = webhook::mint(&claims, self.signer.as_ref())
@@ -224,11 +222,14 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 	async fn delete(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		workspace_id: WorkspaceId,
-		duty_id: DutyId,
+		webhook: DutyWebhook,
 	) -> Result<()> {
 		self.store
-			.delete(outside, workspace_id, &self.store.webhook_resource(duty_id))
+			.delete(
+				outside,
+				webhook.tenant_id,
+				&self.store.webhook_resource(webhook.duty_id),
+			)
 			.await
 	}
 }

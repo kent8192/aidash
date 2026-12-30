@@ -1,7 +1,10 @@
 //! Each role mints Workspace Secret capabilities with its own KMS key.
 //! The broker can revoke the server and worker independently (ADR 0095).
 use aidash_application::{Error, Result, workspace_secrets::SecretCallGrant};
-use aidash_capability::{TOKEN_TTL_SECS, TokenSigner, workspace_secret::SecretClaims};
+use aidash_capability::{
+	TOKEN_TTL_SECS, TokenSigner,
+	workspace_secret::{SecretClaims, SecretSubject},
+};
 use secrecy::SecretString;
 use std::{
 	sync::Arc,
@@ -33,6 +36,14 @@ impl SecretIssuerConfiguration {
 			));
 		}
 		Ok(())
+	}
+}
+
+/// The Workspace that a call is for: that of its Run. Anything else acts for the Tenant.
+pub(super) fn calling_workspace(subject: &SecretSubject) -> Option<Uuid> {
+	match subject {
+		SecretSubject::Run(run) => Some(run.workspace_id),
+		SecretSubject::Operation { .. } | SecretSubject::Workbench { .. } => None,
 	}
 }
 
@@ -72,7 +83,8 @@ impl SecretTokenIssuer {
 			exp: now + TOKEN_TTL_SECS,
 			jti: Uuid::new_v4(),
 			kid: self.configuration.kid.clone(),
-			workspace_id: request.workspace_id.get(),
+			tenant_id: request.tenant_id,
+			workspace_id: calling_workspace(&request.subject),
 			secret_id: request.secret,
 			version: request.version.clone(),
 			destination: request.destination.clone(),
@@ -95,7 +107,7 @@ impl SecretTokenIssuer {
 			})?;
 		tracing::info!(
 			jti = %claims.jti,
-			workspace_id = %claims.workspace_id,
+			tenant_id = %claims.tenant_id,
 			secret_id = %claims.secret_id,
 			"Workspace Secret Capability Token minted"
 		);

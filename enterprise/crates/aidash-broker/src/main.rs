@@ -7,10 +7,10 @@ use aidash_broker::{
 	Broker, CloudLogging, Config, RunAuthority,
 	workspace_secret::{WorkspaceSecretBroker, WorkspaceSecretConfig},
 };
-use aidash_capability::{PublicKeys, RunSubject};
+use aidash_capability::PublicKeys;
 use aidash_gcp::capability::{
 	MetadataTokenSource, SecretManagerKeyMaterialSource, SecretManagerWorkspaceSecretSource,
-	connections::SecretManagerConnectionStore,
+	connections::SecretManagerConnectionStore, run_use::RunUse,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -66,11 +66,11 @@ impl ServerAuthority {
 
 #[async_trait::async_trait]
 impl RunAuthority for ServerAuthority {
-	async fn current(&self, run: RunSubject) -> bool {
+	async fn current(&self, asked: RunUse) -> bool {
 		self.client
 			.post(self.endpoint.clone())
 			.bearer_auth(self.token.expose_secret())
-			.json(&run)
+			.json(&asked)
 			.send()
 			.await
 			.is_ok_and(|r| r.status() == reqwest::StatusCode::NO_CONTENT)
@@ -211,6 +211,8 @@ async fn serve(router: axum::Router) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(all(test, unix))]
 mod tests {
 	use super::*;
+	use aidash_capability::RunSubject;
+	use aidash_gcp::capability::run_use::RunCredential;
 	use tokio::io::{AsyncBufReadExt, BufReader};
 
 	#[tokio::test]
@@ -222,11 +224,16 @@ mod tests {
 		};
 		use uuid::Uuid;
 		let run = RunSubject {
+			tenant_id: Uuid::new_v4().into(),
 			workspace_id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),
 			run_id: Uuid::new_v4(),
 			execution_generation: 3,
 			call: Uuid::new_v4(),
+		};
+		let asked = RunUse {
+			run,
+			credential: RunCredential::Connection(Uuid::new_v4()),
 		};
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let endpoint = format!(
@@ -236,10 +243,10 @@ mod tests {
 		let server = Router::new().route(
 			"/internal/broker/run-active",
 			post(
-				move |headers: HeaderMap, Json(sent): Json<RunSubject>| async move {
+				move |headers: HeaderMap, Json(sent): Json<RunUse>| async move {
 					if headers["authorization"] != "Bearer fixture" {
 						StatusCode::UNAUTHORIZED
-					} else if sent == run {
+					} else if sent == asked {
 						StatusCode::NO_CONTENT
 					} else {
 						StatusCode::OK
@@ -257,22 +264,29 @@ mod tests {
 			.is_err()
 		);
 		let authority = ServerAuthority::new(&endpoint, "fixture".into()).unwrap();
-		assert!(authority.current(run).await);
-		assert!(
-			!authority
-				.current(RunSubject {
+		assert!(authority.current(asked).await);
+		for changed in [
+			RunUse {
+				run: RunSubject {
 					execution_generation: 2,
 					..run
-				})
-				.await
-		);
+				},
+				..asked
+			},
+			RunUse {
+				credential: RunCredential::Connection(Uuid::new_v4()),
+				..asked
+			},
+		] {
+			assert!(!authority.current(changed).await);
+		}
 		let other = ServerAuthority::new(&endpoint, "other".into()).unwrap();
-		assert!(!other.current(run).await);
+		assert!(!other.current(asked).await);
 		handle.abort();
 		let _ = handle.await;
 		// Use a new client so a pooled socket cannot outlive the listener.
 		let offline = ServerAuthority::new(&endpoint, "fixture".into()).unwrap();
-		assert!(!offline.current(run).await);
+		assert!(!offline.current(asked).await);
 	}
 
 	#[tokio::test]

@@ -12,7 +12,8 @@ use axum::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const WORKSPACE: Uuid = Uuid::from_u128(17);
+const TENANT: TenantId = TenantId::new(Uuid::from_u128(17));
+const WORKSPACE: Uuid = Uuid::from_u128(18);
 const KID: &str =
 	"projects/app/locations/us-central1/keyRings/broker/cryptoKeys/capability/cryptoKeyVersions/1";
 const CANARY: &str = "canary-material-should-never-be-in-errors";
@@ -78,7 +79,7 @@ async fn handle(State(api): State<Arc<Api>>, request: Request) -> Response {
 			"signatureCrc32c":if mode=="checksum" {"0".into()} else {crc32c::crc32c(&signature).to_string()},"verifiedDataCrc32c":mode!="verified"})).into_response();
 	}
 	let name = path.trim_start_matches("/v1/").trim_end_matches(":access");
-	assert!(name.ends_with(&format!("-{WORKSPACE}/versions/1")));
+	assert!(name.ends_with(&format!("-{TENANT}/versions/1")));
 	let bytes = if mode == "sealed" {
 		aidash_capability::workspace_secret::sealed::seal(&["api.example.com".into()], CANARY)
 			.unwrap()
@@ -152,7 +153,7 @@ async fn secret_manager_reads_only_pinned_environment_resources_and_redacts_erro
 	);
 	assert_eq!(
 		source
-			.access(WORKSPACE, &secret, "1")
+			.access(TENANT, &secret, "1")
 			.await
 			.unwrap()
 			.expose_secret(),
@@ -160,17 +161,22 @@ async fn secret_manager_reads_only_pinned_environment_resources_and_redacts_erro
 	);
 	for mode in ["name", "checksum", "denied", "oversize"] {
 		*s.api.mode.lock().await = mode.into();
-		let error = source.access(WORKSPACE, &secret, "1").await.unwrap_err();
+		let error = source.access(TENANT, &secret, "1").await.unwrap_err();
 		assert!(!error.to_string().contains(CANARY));
 	}
 	let before = s.api.calls.load(Ordering::SeqCst);
-	assert!(source.access(Uuid::nil(), &secret, "1").await.is_err());
+	assert!(
+		source
+			.access(Uuid::nil().into(), &secret, "1")
+			.await
+			.is_err()
+	);
 	for (resource, version) in [
 		(secret.replace("test", "other"), "1"),
 		(secret.clone(), "latest"),
 		(format!("{secret}/../../escape"), "1"),
 	] {
-		assert!(source.access(WORKSPACE, &resource, version).await.is_err());
+		assert!(source.access(TENANT, &resource, version).await.is_err());
 	}
 	assert_eq!(s.api.calls.load(Ordering::SeqCst), before);
 }
@@ -190,7 +196,7 @@ async fn workspace_secret_source_reads_only_sealed_wsec_resources() {
 		"projects/1234/secrets/aidash-test-wsec-{}",
 		uuid::Uuid::from_u128(100)
 	);
-	let bytes = source.access(WORKSPACE, &secret, "1").await.unwrap();
+	let bytes = source.access(TENANT, &secret, "1").await.unwrap();
 	let opened = sealed::open(&bytes).unwrap();
 	let destination = aidash_capability::workspace_secret::Destination {
 		origin: "https://api.example.com".into(),
@@ -205,20 +211,25 @@ async fn workspace_secret_source_reads_only_sealed_wsec_resources() {
 		"projects/1234/secrets/aidash-test-wsec-webhook-{}",
 		Uuid::new_v4()
 	);
-	assert!(source.access(WORKSPACE, &webhook, "1").await.is_ok());
+	assert!(source.access(TENANT, &webhook, "1").await.is_ok());
 	for mode in ["name", "checksum", "denied", "disabled", "outage"] {
 		*s.api.mode.lock().await = mode.into();
-		let error = source.access(WORKSPACE, &secret, "1").await.unwrap_err();
+		let error = source.access(TENANT, &secret, "1").await.unwrap_err();
 		assert!(!error.to_string().contains(CANARY));
 	}
 	let before = s.api.calls.load(Ordering::SeqCst);
-	assert!(source.access(Uuid::nil(), &secret, "1").await.is_err());
+	assert!(
+		source
+			.access(Uuid::nil().into(), &secret, "1")
+			.await
+			.is_err()
+	);
 	for (resource, version) in [
 		(secret.replace("test", "other"), "1"),
 		(secret.clone(), "latest"),
 		(format!("{secret}/../../escape"), "1"),
 	] {
-		assert!(source.access(WORKSPACE, &resource, version).await.is_err());
+		assert!(source.access(TENANT, &resource, version).await.is_err());
 	}
 	assert_eq!(s.api.calls.load(Ordering::SeqCst), before);
 }
@@ -238,7 +249,7 @@ async fn disabled_secret_versions_are_permanent_while_store_outages_are_retryabl
 	);
 	for (mode, unavailable) in [("disabled", true), ("outage", false)] {
 		*s.api.mode.lock().await = mode.into();
-		let error = source.access(WORKSPACE, &secret, "1").await.unwrap_err();
+		let error = source.access(TENANT, &secret, "1").await.unwrap_err();
 		assert_eq!(matches!(error, KeyMaterialError::Unavailable), unavailable);
 		assert!(!error.to_string().contains(CANARY));
 	}
@@ -338,7 +349,7 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 	let resource = format!("projects/app/secrets/aidash-test-cred-{id}");
 	let credential = ProviderCredential {
 		id,
-		workspace_id: WORKSPACE.into(),
+		tenant_id: TENANT,
 		provider: Provider::Openrouter,
 		base_url: Provider::Openrouter.base_url().into(),
 		secret_resource: resource.clone(),
@@ -354,7 +365,8 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 		revision: 1,
 	};
 	let context = Context {
-		workspace_id: WORKSPACE.into(),
+		tenant_id: TENANT,
+		workspace_id: Some(WORKSPACE.into()),
 		run: Some(aidash_domain::RunAuthority {
 			workspace_id: WORKSPACE.into(),
 			task_id: Uuid::from_u128(6).into(),
@@ -419,6 +431,7 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 	assert_eq!(
 		claims.sub,
 		aidash_capability::TokenSubject::Run(aidash_capability::RunSubject {
+			tenant_id: TENANT,
 			workspace_id: WORKSPACE,
 			task_id: Uuid::from_u128(6),
 			run_id: Uuid::from_u128(7),
