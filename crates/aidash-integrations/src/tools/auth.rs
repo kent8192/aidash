@@ -179,18 +179,18 @@ pub(crate) fn source_error(error: Error, endpoint: &str) -> Error {
 	}
 }
 
-pub(crate) fn validate_workspace(
+pub(crate) fn validate_tenant(
 	auth: Option<&CallSecret>,
-	workspace_id: aidash_domain::WorkspaceId,
+	tenant_id: aidash_domain::TenantId,
 ) -> aidash_application::Result<()> {
-	let source_workspace = match auth {
+	let source_tenant = match auth {
 		Some(
 			CallSecret::Brokered { source, .. } | CallSecret::BrokeredConnection { source, .. },
-		) => source.workspace_id(),
-		Some(CallSecret::Connection { source, .. }) => source.workspace_id(),
+		) => source.tenant_id(),
+		Some(CallSecret::Connection { source, .. }) => source.tenant_id(),
 		Some(CallSecret::Value { .. }) | None => return Ok(()),
 	};
-	if source_workspace != workspace_id {
+	if source_tenant != tenant_id {
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::WrongScope,
 		));

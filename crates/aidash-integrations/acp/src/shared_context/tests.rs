@@ -279,6 +279,9 @@ fn a_server_that_cannot_run_is_skipped_and_the_rest_of_its_plugin_stays() {
 		"escape": {"type": "stdio", "command": "sh", "cwd": "./../.."},
 		"floating": {"type": "stdio", "command": "npx", "args": ["some-server"]},
 		"missing": {"type": "stdio", "command": "./bin/absent"},
+		"node": {"type": "stdio", "command": "npm", "args": ["exec", "some-server"]},
+		"python": {"type": "stdio", "command": "uvx", "args": ["some-server"]},
+		"runner": {"type": "stdio", "command": "uv", "args": ["run", "server.py"]},
 		"typo": {"type": "stdio", "command": "sh", "arguments": []},
 	}));
 	let broken = vec![
@@ -297,6 +300,9 @@ fn a_server_that_cannot_run_is_skipped_and_the_rest_of_its_plugin_stays() {
 			("escape", "invalid_declaration"),
 			("floating", "dependencies_not_pinned"),
 			("missing", "command_not_found"),
+			("node", "dependencies_not_pinned"),
+			("python", "dependencies_not_pinned"),
+			("runner", "dependencies_not_pinned"),
 			("typo", "invalid_declaration"),
 			("broken", "invalid_declaration"),
 		]

@@ -45,19 +45,8 @@ async fn only_authorized_exact_artifacts_reach_import(
 	#[case] accepted: bool,
 ) {
 	let mut value = artifact(manifest_version);
-	let workspace = aidash_domain::Workspace::new(
-		Uuid::new_v4().into(),
-		aidash_domain::WorkspaceKind::Shared,
-		Uuid::new_v4().into(),
-		aidash_domain::workspace::WorkspaceSlug::parse("test").unwrap(),
-		"Test",
-		chrono::Utc::now(),
-	)
-	.unwrap();
-	let person =
-		aidash_domain::workspace::Access::read(&workspace, Some(&workspace.owner_membership()))
-			.unwrap();
-	let workspace_id = workspace.id;
+	let tenant_id = Uuid::new_v4().into();
+	let by = aidash_application::test_support::tenant_owner(tenant_id);
 	if bad_digest {
 		value.digest = format!("sha256:{}", "0".repeat(64));
 	}
@@ -74,7 +63,7 @@ async fn only_authorized_exact_artifacts_reach_import(
 				let value = value.clone();
 				async move {
 					assert_eq!(headers["authorization"], "Bearer connection-secret");
-					assert_eq!(body["owner_workspace_id"], workspace_id.to_string());
+					assert_eq!(body["owner_workspace_id"], tenant_id.to_string());
 					assert_eq!(body["plugin_id"], Uuid::from_u128(1).to_string());
 					assert_eq!(body["version"], "1.0.0");
 					assert_eq!(
@@ -96,7 +85,7 @@ async fn only_authorized_exact_artifacts_reach_import(
 		Connection {
 			connection_id: uuid::Uuid::from_u128(9),
 			owner_account_id: uuid::Uuid::from_u128(10),
-			workspace_id,
+			tenant_id,
 			personal_owner: None,
 			secret_file: secret.path().to_owned(),
 		},
@@ -106,12 +95,16 @@ async fn only_authorized_exact_artifacts_reach_import(
 		plugin_id: Uuid::from_u128(1),
 		version: "1.0.0".into(),
 	};
-	let result = OutsideTx::test_root(async |outside| {
-		client
-			.download(outside, workspace_id, Actor::Person(person), &source)
-			.await
-	})
-	.await;
+	let result =
+		OutsideTx::test_root(async |outside| client.download(outside, by, &source).await).await;
 	assert_eq!(result.is_ok(), accepted, "{result:?}");
+	let elsewhere = aidash_application::test_support::tenant_owner(Uuid::new_v4().into());
+	let refused =
+		OutsideTx::test_root(async |outside| client.download(outside, elsewhere, &source).await)
+			.await;
+	assert!(
+		matches!(refused, Err(Error::ForbiddenBecause(_))),
+		"{refused:?}"
+	);
 	task.abort();
 }

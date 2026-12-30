@@ -1523,10 +1523,6 @@ async fn forward_service(
 		&& admission.definition.oauth_connection.is_some())
 		|| (admission.credential.is_some() && admission.route.is_some())
 		|| (!uses_secret && (admission.credential.is_some() || admission.route.is_some()))
-		|| admission
-			.route
-			.as_ref()
-			.is_some_and(|route| route.workspace_id != scope.id.workspace_id)
 		|| matches!(
 			admission.destination,
 			aidash_domain::keyless::Destination::Forbidden

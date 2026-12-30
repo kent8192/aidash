@@ -1,7 +1,11 @@
 use super::*;
 use aidash_domain::projection::native::NativeContext;
+pub(crate) const TENANT: aidash_domain::TenantId =
+	aidash_domain::TenantId::new(uuid::Uuid::from_u128(9));
+
 pub(crate) fn run_context(workspace_id: aidash_domain::WorkspaceId, model: &str) -> Context {
 	super::run_context(
+		TENANT,
 		aidash_domain::RunAuthority {
 			workspace_id,
 			task_id: uuid::Uuid::new_v4().into(),
@@ -2037,7 +2041,7 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 			_: &str,
 			source: &Source,
 		) -> Result<Access> {
-			assert!(matches!(source,Source::Workspace { provider } if provider == "openrouter"));
+			assert!(matches!(source,Source::Tenant { provider } if provider == "openrouter"));
 			self.contexts
 				.lock()
 				.unwrap()

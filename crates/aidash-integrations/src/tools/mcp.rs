@@ -209,7 +209,7 @@ impl Brokered {
 		Ok(route)
 	}
 	fn checked(&self, route: SecretRoute) -> Result<SecretRoute, McpError> {
-		if route.workspace_id != self.source.workspace_id() {
+		if route.tenant_id != self.source.tenant_id() {
 			return Err(McpError::App(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::WrongScope,
 			)));

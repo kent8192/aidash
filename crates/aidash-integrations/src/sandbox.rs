@@ -2,7 +2,7 @@
 use crate::runner::{PodLease, RunnerHttp, RunnerRefusal};
 use aidash_application::{
 	Error, OutsideTx, Result,
-	ports::tools::SessionScope,
+	ports::tools::{SessionScope, TrialPlace},
 	script_tools::{ScriptCaller, ScriptFailure, ScriptRun, ScriptRunner, ScriptVersion},
 };
 use aidash_domain::{ForbiddenReason, tool::script::ScriptLanguage};
@@ -80,13 +80,12 @@ impl ScriptSandbox {
 		let scope = match call.caller {
 			ScriptCaller::Run(auth) => SessionScope::Run(auth),
 			ScriptCaller::Person(_) | ScriptCaller::Duty(_) => SessionScope::Trial {
-				workspace_id: call.workspace_id,
+				place: TrialPlace::Workspace(call.workspace_id),
 				id: request.operation_id,
 			},
 		};
 		if request.operation_id.is_nil()
-			|| call.workspace_id != scope.workspace_id()
-			|| request.version.workspace_id != call.workspace_id
+			|| scope.place() != TrialPlace::Workspace(call.workspace_id)
 			|| request.version.id != call.script_tool_id
 		{
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
@@ -152,7 +151,7 @@ impl ScriptRunner for ScriptSandbox {
 		let body = serde_json::to_value(wire::ScriptTest {
 			profile: wire::ScriptTestProfile::ScriptExample,
 			operation_id,
-			usage_tenant: version.workspace_id.to_string(),
+			usage_tenant: version.tenant_id.to_string(),
 			program: program(version),
 			input: input.clone(),
 			mock_models: Default::default(),

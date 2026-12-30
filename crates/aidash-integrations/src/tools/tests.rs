@@ -7,7 +7,9 @@ use aidash_domain::agent_result::OUTSIDE_BODY;
 use aidash_domain::tool::outside::{Ended, OutsideRefusal};
 use secrecy::SecretString;
 use std::sync::Arc;
-pub(super) const WORKSPACE: WorkspaceId = WorkspaceId::new(uuid::Uuid::from_u128(1));
+pub(super) const TENANT: TenantId = TenantId::new(uuid::Uuid::from_u128(1));
+const WORKSPACE: aidash_domain::WorkspaceId =
+	aidash_domain::WorkspaceId::new(uuid::Uuid::from_u128(2));
 fn object_schema() -> String {
 	aidash_domain::agent_plugin::schema_digest(&json!({"type":"object"}))
 }
@@ -532,7 +534,7 @@ mod destinations {
 
 	fn tools(permitted: &[&str]) -> HttpTools {
 		HttpTools::new(
-			WORKSPACE,
+			TENANT,
 			KeylessAccess::permitting(PermittedOrigins::parse(permitted).unwrap()),
 			ToolClients::new().unwrap(),
 		)
@@ -664,7 +666,7 @@ mod destinations {
 			.build()
 			.unwrap();
 		let tools = HttpTools::new(
-			WORKSPACE,
+			TENANT,
 			KeylessAccess::default(),
 			ToolClients {
 				mcp_permitted: permitted.clone(),
@@ -696,7 +698,7 @@ mod destinations {
 			KeylessAccess::default(),
 			tools.clients.clone(),
 		)
-		.scoped(WORKSPACE);
+		.scoped(TENANT, WORKSPACE);
 		let listed =
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 				|_| {},
@@ -909,7 +911,7 @@ async fn a_change_cannot_use_the_unjournaled_read_transport() {
 	use aidash_domain::tool::Replay;
 	let (endpoint, server) = authorization_echo().await;
 	let tools = HttpTools::new(
-		WORKSPACE,
+		TENANT,
 		permitting([endpoint.as_str()]),
 		ToolClients::new().unwrap(),
 	);
@@ -946,7 +948,7 @@ async fn a_change_cannot_use_the_unjournaled_read_transport() {
 async fn an_http_tool_sends_its_workspace_secret_as_the_bearer_credential_and_nothing_otherwise() {
 	let (endpoint, server) = authorization_echo().await;
 	let tools = HttpTools::new(
-		WORKSPACE,
+		TENANT,
 		permitting([endpoint.as_str()]),
 		ToolClients::new().unwrap(),
 	);
@@ -996,7 +998,7 @@ async fn an_http_tool_sends_its_workspace_secret_as_the_bearer_credential_and_no
 async fn an_http_tool_names_aidash_as_its_user_agent() {
 	let (endpoint, server) = authorization_echo().await;
 	let tools = HttpTools::new(
-		WORKSPACE,
+		TENANT,
 		permitting([endpoint.as_str()]),
 		ToolClients::new().unwrap(),
 	);
@@ -1057,7 +1059,7 @@ async fn an_mcp_tool_authenticates_its_handshake_and_call_with_the_workspace_sec
 		}
 	}))).await;
 	let tools = HttpTools::new(
-		WORKSPACE,
+		TENANT,
 		permitting([endpoint.as_str()]),
 		ToolClients::new().unwrap(),
 	);
@@ -1381,13 +1383,13 @@ mod brokered {
 	}
 	#[async_trait]
 	impl SecretRouteSource for FixedRoute {
-		fn workspace_id(&self) -> aidash_domain::WorkspaceId {
-			WORKSPACE
+		fn tenant_id(&self) -> aidash_domain::TenantId {
+			TENANT
 		}
 		async fn route(&self) -> aidash_application::Result<SecretRoute> {
 			self.calls.fetch_add(1, Ordering::Relaxed);
 			Ok(SecretRoute {
-				workspace_id: WORKSPACE,
+				tenant_id: TENANT,
 				base: reqwest::Url::parse(&self.base).unwrap(),
 				token: SecretString::from(self.token.to_owned()),
 			})
@@ -1461,7 +1463,7 @@ mod brokered {
 		let (base, server) = echo_broker(StatusCode::OK, None).await;
 		let endpoint = "http://127.0.0.1:9/api/v1/echo".to_owned();
 		let tools = HttpTools::new(
-			WORKSPACE,
+			TENANT,
 			permitting([endpoint.as_str()]),
 			ToolClients::new().unwrap(),
 		);
@@ -1513,7 +1515,7 @@ mod brokered {
 				format!("{base}/echo")
 			};
 			let tools = HttpTools::new(
-				WORKSPACE,
+				TENANT,
 				permitting([endpoint.as_str()]),
 				ToolClients::new().unwrap(),
 			);
@@ -1561,7 +1563,7 @@ mod brokered {
 			let (base, server) = echo_broker(status, Some(code)).await;
 			let endpoint = "http://127.0.0.1:9/api/echo".to_owned();
 			let tools = HttpTools::new(
-				WORKSPACE,
+				TENANT,
 				permitting([endpoint.as_str()]),
 				ToolClients::new().unwrap(),
 			);
@@ -1624,7 +1626,7 @@ mod brokered {
 		drop(listener);
 		let endpoint = "http://127.0.0.1:9/api/echo".to_owned();
 		let tools = HttpTools::new(
-			WORKSPACE,
+			TENANT,
 			permitting([endpoint.as_str()]),
 			ToolClients::new().unwrap(),
 		);
@@ -1723,7 +1725,7 @@ mod brokered {
 		let (base, server) = serve(router).await;
 		let endpoint = "http://127.0.0.1:9/api/mcp".to_owned();
 		let tools = HttpTools::new(
-			WORKSPACE,
+			TENANT,
 			permitting([endpoint.as_str()]),
 			ToolClients::new().unwrap(),
 		);
@@ -1765,7 +1767,7 @@ mod brokered {
 			echo_broker(StatusCode::SERVICE_UNAVAILABLE, Some("broker_unavailable")).await;
 		let endpoint = "http://127.0.0.1:9/api/mcp".to_owned();
 		let tools = HttpTools::new(
-			WORKSPACE,
+			TENANT,
 			permitting([endpoint.as_str()]),
 			ToolClients::new().unwrap(),
 		);
@@ -1808,7 +1810,7 @@ mod brokered {
 			calls: calls.clone(),
 		});
 		let first = SecretRoute {
-			workspace_id: WORKSPACE,
+			tenant_id: TENANT,
 			base: reqwest::Url::parse("http://127.0.0.1:9/v1/forward").unwrap(),
 			token: SecretString::from("first-token".to_owned()),
 		};

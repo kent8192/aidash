@@ -62,10 +62,7 @@ fn refused() -> TransportReport {
 impl WorkspaceTools {
 	async fn admit(&self, permit: DispatchPermit) -> Result<Box<Admission>, TransportReport> {
 		let auth = permit.authority();
-		if auth.workspace_id != self.tools.workspace_id
-			|| permit.call() != &self.expected
-			|| self.configuration.validate().is_err()
-		{
+		if permit.call() != &self.expected || self.configuration.validate().is_err() {
 			return Err(refused());
 		}
 		let scope = self
@@ -128,7 +125,7 @@ impl WorkspaceTools {
 		}
 		let attached = service.secret.is_some() || service.oauth_connection.is_some();
 		match (&admission.credential, &admission.route) {
-			(None, Some(route)) if attached && route.workspace_id == self.tools.workspace_id => {
+			(None, Some(route)) if attached && route.tenant_id == self.tools.tenant_id => {
 				let url = egress::broker_url(route, &url, &base).ok()?;
 				Some(
 					self.tools

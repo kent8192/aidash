@@ -1,12 +1,12 @@
 //! Model access of External Agents (ADR 0288). A harness sends its model requests to
 //! `/v3/external-agent-gateway/{provider}/{operation}/…` with the token of its one
-//! operation. The gateway puts the Workspace's API key in the token's place, settles
+//! operation. The gateway puts the Tenant's API key in the token's place, settles
 //! what the request used, and cuts the answer once the Run may no longer act.
 
 use super::*;
 use aidash_capability::workspace_secret::Attach;
 use aidash_domain::{
-	ExecutionGeneration, RunAuthority,
+	ExecutionGeneration, RunAuthority, TenantId,
 	external_agent::{CLAUDE_API_ORIGIN, GATEWAY_HEADER, GATEWAY_PATH_PREFIX, Harness},
 	ids::{AttemptId, OperationId},
 	keyless::Destination,
@@ -191,6 +191,8 @@ pub enum ModelCall {
 /// long as the answer streams.
 pub struct ExternalAgentGatewayAdmission {
 	pub authority: RunAuthority,
+	/// Whose key pays, which is the Tenant of the Run's Workspace.
+	pub tenant_id: TenantId,
 	pub destination: Destination,
 	pub expires_at: chrono::DateTime<chrono::Utc>,
 	pub credential: Option<secrecy::SecretString>,
@@ -414,7 +416,7 @@ pub(super) async fn outgoing(
 		|| admission
 			.route
 			.as_ref()
-			.is_some_and(|route| route.workspace_id != *workspace)
+			.is_some_and(|route| route.tenant_id != admission.tenant_id)
 	{
 		return Err(FORBIDDEN);
 	}

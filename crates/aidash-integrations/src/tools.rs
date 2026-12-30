@@ -7,7 +7,7 @@ use aidash_application::{
 };
 use aidash_domain::agent_result::{CHANGE_MAY_HAVE_STARTED, outside_body};
 use aidash_domain::tool::outside::{Ended, OutsideRefusal};
-use aidash_domain::{WorkspaceId, keyless::Destination, tool::ToolConfig};
+use aidash_domain::{TenantId, keyless::Destination, tool::ToolConfig};
 use async_trait::async_trait;
 use rmcp::{
 	RoleClient, ServiceExt,
@@ -57,7 +57,7 @@ fn brokered_send_error(error: reqwest::Error) -> Error {
 
 pub(crate) const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const TOOL_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// The clients of Workspace tool endpoints. Neither follows redirects or uses a
+/// The clients of tool endpoints. Neither follows redirects or uses a
 /// system proxy: a proxy resolves names itself, which would bypass the
 /// address check of `public`.
 #[derive(Clone)]
@@ -166,19 +166,20 @@ fn tool_destination(origins: &KeylessAccess, endpoint: &str) -> Result<Destinati
 	Ok(destination)
 }
 
-/// A Workspace chooses a tool's endpoint, so the Keyless endpoint rule decides
+/// A Tenant chooses a tool's endpoint, so the Keyless endpoint rule decides
 /// where each call may connect (ADR 0036).
 #[derive(Clone)]
 pub struct HttpTools {
-	workspace_id: WorkspaceId,
+	/// Whose credentials a call may carry.
+	tenant_id: TenantId,
 	origins: KeylessAccess,
 	clients: ToolClients,
 	preinstalled: bool,
 }
 impl HttpTools {
-	pub fn new(workspace_id: WorkspaceId, origins: KeylessAccess, clients: ToolClients) -> Self {
+	pub fn new(tenant_id: TenantId, origins: KeylessAccess, clients: ToolClients) -> Self {
 		Self {
-			workspace_id,
+			tenant_id,
 			origins,
 			clients,
 			preinstalled: false,
@@ -216,7 +217,7 @@ impl ToolTransport for HttpTools {
 			ToolConfig::Http { endpoint, .. } | ToolConfig::Mcp { endpoint, .. } => endpoint,
 			ToolConfig::Script(_) => return Err(refused(OutsideRefusal::TransportUnconfigured)),
 		};
-		if auth::validate_workspace(secret, self.workspace_id).is_err()
+		if auth::validate_tenant(secret, self.tenant_id).is_err()
 			|| auth::validate(secret, endpoint).is_err()
 		{
 			return Ok(tool_policy_refusal());
@@ -238,12 +239,12 @@ impl ToolTransport for HttpTools {
 					| CallSecret::BrokeredConnection { source, rest, .. },
 				) = secret
 				{
-					// The broker is Deployment configuration, not the Workspace's
+					// The broker is Deployment configuration, not the Tenant's
 					// choice, so it may be an in-cluster private address.
 					// A broker-owned `connection_required` (the grant ended at refresh) is
 					// typed here, never inferred from a body.
 					let route = source.route().await.map_err(failed)?;
-					if route.workspace_id != self.workspace_id {
+					if route.tenant_id != self.tenant_id {
 						return Ok(tool_policy_refusal());
 					}
 					let url = broker::forward_url(&route.base, rest)?;
@@ -950,7 +951,7 @@ async fn mcp_session(
 /// prefills the registration form. It never makes an operation read-only
 /// (ADR 0078), so nothing at run time reads it.
 ///
-/// The Workspace chooses `endpoint` before any approval, so it is reached like a
+/// The Tenant chooses `endpoint` before any approval, so it is reached like a
 /// Keyless endpoint (ADR 0036): public addresses only, or an origin the
 /// Deployment permits, without redirects. A refused address is `Forbidden`.
 pub async fn mcp_read_only_hint(
