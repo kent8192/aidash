@@ -1,0 +1,516 @@
+//! Which Runs a person should look at, what the person can do about one, and what is kept of the
+//! calls of its tools.
+use super::*;
+use crate::{
+	external_operations::Action, inbox::InboxItemKind, test_support::add_person,
+	workspace_files::NewUpload,
+};
+use aidash_domain::{
+	HarnessKind, RunAlert, RunAlertKind, RunKind, RunWaitDetail,
+	consent::CallEffect,
+	external_operations::Payload,
+	run_activity::{ActivityUsage, NewActivity, NewContent, RunActivityKind},
+	run_alert::{CallNews, CallOutcome},
+	task::run::STALL_WARNING_AFTER,
+};
+use rstest::rstest;
+use serde_json::Map;
+
+const OVERDUE: Duration = Duration::minutes(5);
+
+fn alerts(ws: &WorkspaceState, now: DateTime<Utc>) -> Vec<RunAlert> {
+	ws.run_alerts(ws.tenant.owner_identity_id, now).unwrap()
+}
+
+/// The kind and the subject of each alert.
+fn told(ws: &WorkspaceState, now: DateTime<Utc>) -> Vec<(RunAlertKind, Option<String>)> {
+	let alerts = alerts(ws, now);
+	alerts.into_iter().map(|a| (a.kind, a.subject)).collect()
+}
+
+fn calls_model(ws: &mut WorkspaceState, auth: RunAuthority, now: DateTime<Utc>) -> AttemptId {
+	let new = charge(ws, auth, Purpose::Participant, 0);
+	let id = new.attempt_id;
+	let route = InferenceRoute {
+		model: "primary".into(),
+		connection_id: None,
+	};
+	ws.reserve_inference(new, route, now).unwrap();
+	id
+}
+
+fn asks_to_send(ws: &mut WorkspaceState, auth: RunAuthority) -> aidash_domain::ids::OperationId {
+	let connection_id = connect(ws, "mail", &["mail.example"], &["send"], NOW);
+	let action = Action {
+		request: None,
+		connection_id,
+		operation: "send".into(),
+		target: "finance".into(),
+		payload: Payload {
+			destination: "mail.example".into(),
+			arguments: json!({"text": "hello"}),
+		},
+		effect: CallEffect::Changes,
+		claim: None,
+		attempt_id: None,
+	};
+	ws.reserve_external(auth, action, NOW).unwrap().id
+}
+
+fn call(tool: &str, input: &str, output: &str, status: &str) -> ToolStep {
+	let failed = status == "failed";
+	ToolStep {
+		activity: NewActivity {
+			kind: RunActivityKind::ToolCall,
+			label: tool.into(),
+			status: Some(status.into()),
+			started_at: NOW,
+			finished_at: Some(NOW),
+			usage: ActivityUsage::default(),
+			payload: Map::from_iter([("tool_name".into(), json!(tool))]),
+		},
+		content: NewContent {
+			input: Some(input.into()),
+			output: Some(output.into()),
+			..NewContent::default()
+		},
+		news: Some(CallNews::Answered(CallOutcome::new(
+			tool,
+			&json!(input),
+			&json!(output),
+			failed,
+		))),
+		is_shown: true,
+	}
+}
+
+fn does(ws: &mut WorkspaceState, auth: RunAuthority, mut step: ToolStep, at: DateTime<Utc>) {
+	step.activity.started_at = at;
+	step.activity.finished_at = Some(at);
+	ws.record_tool_step(auth.task_id, auth.run_id, step)
+		.unwrap();
+}
+
+#[test]
+fn a_model_is_overdue_until_it_answers() {
+	let (mut ws, runs) = participants(1, NOW);
+	let (task, run) = (runs[0].task_id, runs[0].run_id);
+	let asked = NOW + Duration::minutes(1);
+	let attempt = calls_model(&mut ws, runs[0], asked);
+	let due = asked + OVERDUE;
+	let detail = |ws: &WorkspaceState| ws.wait_details(task, asked).unwrap().get(&run).copied();
+	assert_eq!(detail(&ws), Some(RunWaitDetail::ModelReply));
+	assert!(told(&ws, due - Duration::seconds(1)).is_empty());
+
+	let alert = alerts(&ws, due).pop().unwrap();
+	assert_eq!(
+		(alert.kind, alert.started_at, alert.detected_at),
+		(RunAlertKind::ModelReplyOverdue, asked, due)
+	);
+	assert_eq!((alert.task_id, alert.run_id), (task, run));
+	assert_eq!(alert.task_title, "Read the report");
+	assert_eq!(alert.agent_id, "reader");
+	assert_eq!(alert.engine_kind, HarnessKind::InternalModel);
+	assert_eq!(alert.id, RunAlertKind::ModelReplyOverdue.id(run));
+
+	ws.settle(attempt, 0, due).unwrap();
+	assert!(told(&ws, due).is_empty());
+	assert_eq!(detail(&ws), None);
+}
+
+/// A person, money, a time that is set and a full Task all have their own place to show.
+#[rstest]
+#[case::question(|ws: &mut WorkspaceState, auth: RunAuthority| ws.leave(auth, Leave::Wait(WaitReason::HumanQuestion), NOW), None, None)]
+#[case::consent(|ws: &mut WorkspaceState, auth: RunAuthority| ws.leave(auth, Leave::Wait(WaitReason::Consent), NOW), None, None)]
+#[case::consent_for_a_call(
+	|ws: &mut WorkspaceState, auth: RunAuthority| {
+		let operation = asks_to_send(ws, auth);
+		ws.wait_external(auth, operation, NOW)
+	},
+	None,
+	None
+)]
+#[case::money(|ws: &mut WorkspaceState, auth: RunAuthority| ws.wait_budget(auth, 1, NOW), None, None)]
+#[case::retry(
+	|ws: &mut WorkspaceState, auth: RunAuthority| ws.wait_model_retry(auth, Duration::minutes(1), NOW),
+	None,
+	Some(RunWaitDetail::RetryBackoff)
+)]
+#[case::no_model(
+	|ws: &mut WorkspaceState, auth: RunAuthority| ws.wait_operation(auth, format!("model_unbound:{}", auth.run_id), NOW),
+	Some((RunAlertKind::WaitingOverdue, Some("model_unbound"))),
+	Some(RunWaitDetail::ModelUnbound)
+)]
+#[case::receipt(
+	|ws: &mut WorkspaceState, auth: RunAuthority| ws.wait_operation(auth, "receipt".into(), NOW),
+	Some((RunAlertKind::WaitingOverdue, Some("external_operation"))),
+	None
+)]
+#[case::slot(
+	|ws: &mut WorkspaceState, auth: RunAuthority| ws.leave(auth, Leave::Yield, NOW),
+	Some((RunAlertKind::WaitingOverdue, Some("worker_slot"))),
+	Some(RunWaitDetail::WorkerSlot)
+)]
+#[case::reply(
+	|ws: &mut WorkspaceState, auth: RunAuthority| {
+		let attempt = calls_model(ws, auth, NOW);
+		ws.mark_unknown(attempt)?;
+		ws.wait_operation(auth, format!("inference:{attempt}"), NOW)
+	},
+	Some((RunAlertKind::ModelReplyOverdue, None)),
+	Some(RunWaitDetail::ModelReply)
+)]
+fn a_wait_is_overdue_if_nothing_else_tells_of_it(
+	#[case] wait: fn(&mut WorkspaceState, RunAuthority) -> Result<()>,
+	#[case] expected: Option<(RunAlertKind, Option<&str>)>,
+	#[case] detail: Option<RunWaitDetail>,
+) {
+	let (mut ws, runs) = participants(1, NOW);
+	let before = ws.clone();
+	wait(&mut ws, runs[0]).unwrap();
+	ws.note_phase_changes(&before, NOW);
+	assert!(told(&ws, NOW + OVERDUE - Duration::seconds(1)).is_empty());
+	let expected = expected.map(|(kind, subject)| (kind, subject.map(str::to_owned)));
+	let due = NOW + OVERDUE;
+	assert_eq!(told(&ws, due), Vec::from_iter(expected));
+	let details = ws.wait_details(runs[0].task_id, due).unwrap();
+	assert_eq!(details.get(&runs[0].run_id).copied(), detail);
+}
+
+/// A Run waits for a Worker only if its Task would let it execute.
+#[test]
+fn a_run_behind_the_others_of_its_task_is_not_overdue() {
+	let (mut ws, runs) = participants(2, NOW);
+	let task = runs[0].task_id;
+	ws.task_mut(task).unwrap().task.max_concurrency = 1;
+	ws.leave(runs[0], Leave::Yield, NOW).unwrap();
+	let due = NOW + OVERDUE;
+	assert!(told(&ws, due).is_empty());
+	assert!(ws.wait_details(task, due).unwrap().is_empty());
+
+	let gone = NOW + Duration::hours(1);
+	assert_eq!(
+		told(&ws, gone)
+			.into_iter()
+			.filter(|(kind, _)| *kind == RunAlertKind::WaitingOverdue)
+			.count(),
+		1,
+		"the lease of the other one has expired"
+	);
+	ws.leave(runs[1], Leave::Yield, NOW).unwrap();
+	assert_eq!(told(&ws, due).len(), 2);
+}
+
+#[test]
+fn a_run_without_progress_is_stalled_until_it_moves() {
+	let (mut ws, runs) = participants(1, NOW);
+	let due = NOW + STALL_WARNING_AFTER;
+	assert!(told(&ws, due - Duration::seconds(1)).is_empty());
+	let alert = alerts(&ws, due).pop().unwrap();
+	assert_eq!(
+		(alert.kind, alert.started_at, alert.detected_at),
+		(RunAlertKind::RunStalled, NOW, due)
+	);
+	ws.detect_stall(runs[0].task_id, runs[0].run_id, due)
+		.unwrap();
+	let later = due + Duration::minutes(1);
+	assert_eq!(alerts(&ws, later).pop().unwrap().detected_at, due);
+	let state = ws.task_mut(runs[0].task_id).unwrap();
+	let run = state.runs.get_mut(&runs[0].run_id).unwrap();
+	run.progressed(&runs[0], later).unwrap();
+	assert!(told(&ws, later).is_empty());
+}
+
+/// It goes to those who can act on it, and to them only until they have seen it.
+#[test]
+fn a_streak_is_in_the_inbox_until_it_is_acknowledged() {
+	let (mut ws, runs) = participants(1, NOW);
+	let (task, run) = (runs[0].task_id, runs[0].run_id);
+	let requester = ws.tenant.owner_identity_id;
+	let peer = add_person(&mut ws, aidash_domain::TenantRole::Member, NOW);
+	let at = |seconds| NOW + Duration::seconds(seconds);
+	let same = || call("shell", "cat a", "gone", "failed");
+	does(&mut ws, runs[0], same(), at(1));
+	does(&mut ws, runs[0], same(), at(2));
+	assert!(told(&ws, at(2)).is_empty());
+	does(&mut ws, runs[0], same(), at(3));
+
+	let seen = ws.run_alerts(peer, at(4)).unwrap();
+	let kinds: BTreeSet<_> = seen.iter().map(|alert| alert.kind).collect();
+	assert_eq!(
+		kinds,
+		BTreeSet::from([
+			RunAlertKind::RepeatedCall,
+			RunAlertKind::ConsecutiveToolFailures
+		])
+	);
+	for alert in &seen {
+		assert_eq!(alert.subject.as_deref(), Some("shell"));
+		assert_eq!(alert.streak_count, Some(3));
+		assert_eq!((alert.started_at, alert.detected_at), (at(1), at(3)));
+		assert!(!alert.may_act && !alert.acknowledged);
+	}
+	assert!(ws.attention(peer, at(4)).unwrap().is_empty());
+	let waiting = |ws: &WorkspaceState, now| -> Vec<_> {
+		let items = ws.attention(requester, now).unwrap();
+		items
+			.into_iter()
+			.map(|item| {
+				assert_eq!(item.kind, InboxItemKind::RunAlert);
+				assert_eq!((item.task_id, item.run_id), (Some(task), Some(run)));
+				assert!(item.summary.contains("3 times") || item.summary.contains("3 tool calls"));
+				item.alert_kind.unwrap()
+			})
+			.collect()
+	};
+	assert_eq!(waiting(&ws, at(4)).len(), 2);
+
+	let kind = RunAlertKind::RepeatedCall;
+	let refusal = ws.acknowledge_run_alert(task, run, kind, peer, at(5));
+	assert!(refusal.unwrap_err().is_forbidden());
+	let seen_at = ws
+		.acknowledge_run_alert(task, run, kind, requester, at(5))
+		.unwrap();
+	assert_eq!(seen_at, at(5));
+	assert_eq!(waiting(&ws, at(6)), [RunAlertKind::ConsecutiveToolFailures]);
+	let still = alerts(&ws, at(6));
+	assert!(still.iter().find(|a| a.kind == kind).unwrap().acknowledged);
+	assert!(still.iter().all(|alert| alert.may_act));
+
+	does(&mut ws, runs[0], call("shell", "ls", "a", "done"), at(7));
+	assert!(told(&ws, at(7)).is_empty(), "the Run goes on");
+	for second in 8..11 {
+		does(
+			&mut ws,
+			runs[0],
+			call("shell", "ls b", "", "done"),
+			at(second),
+		);
+	}
+	assert_eq!(waiting(&ws, at(11)), [kind], "it began anew");
+	ws.leave(runs[0], Leave::Done, at(12)).unwrap();
+	assert!(told(&ws, at(12)).is_empty(), "nobody can help it any more");
+}
+
+#[test]
+fn a_stopped_run_leaves_its_work_to_the_others() {
+	let (mut ws, runs) = participants(2, NOW);
+	let (task, run) = (runs[0].task_id, runs[0].run_id);
+	let requester = ws.tenant.owner_identity_id;
+	let peer = add_person(&mut ws, aidash_domain::TenantRole::Member, NOW);
+	assert!(ws.stop_run(task, run, peer, NOW).is_err());
+	assert!(ws.admit(runs[0], NOW).is_ok());
+
+	ws.stop_run(task, run, requester, NOW).unwrap();
+	assert_eq!(ws.tasks[&task].runs[&run].phase, RunPhase::Stopped);
+	assert!(ws.admit(runs[0], NOW).is_err());
+	assert!(ws.admit(runs[1], NOW).is_ok());
+	assert!(ws.tasks[&task].task.status.is_open());
+	ws.stop_run(task, run, requester, NOW).unwrap();
+
+	ws.leave(runs[1], Leave::Retire, NOW).unwrap();
+	assert!(matches!(
+		ws.stop_run(task, runs[1].run_id, requester, NOW),
+		Err(Error::Conflict(words)) if words.contains("already ended")
+	));
+	let nobody = Uuid::new_v4().into();
+	assert!(matches!(
+		ws.stop_run(task, nobody, requester, NOW),
+		Err(Error::NotFound(_))
+	));
+}
+
+#[test]
+fn a_participant_starts_over_as_a_new_run_of_the_same_agent() {
+	let (mut ws, runs) = participants(1, NOW);
+	let (task, former) = (runs[0].task_id, runs[0].run_id);
+	let requester = ws.tenant.owner_identity_id;
+	ws.task_mut(task)
+		.unwrap()
+		.keep(former, "engine", &"what it knew")
+		.unwrap();
+	let next = ws.redo_run(task, former, requester, NOW).unwrap();
+	let state = &ws.tasks[&task];
+	assert_ne!(next, former);
+	assert_eq!(state.runs[&former].phase, RunPhase::Stopped);
+	let run = &state.runs[&next];
+	assert_eq!(run.phase, RunPhase::Ready);
+	assert_eq!(run.role_kind, RunKind::Participant);
+	assert_eq!(run.agent(), state.runs[&former].agent());
+	assert_eq!(state.kept::<String>(next, "engine").unwrap(), None);
+	assert!(
+		state.task.status.is_open(),
+		"the Task does not end for want of a participant in between"
+	);
+	let auth = ws
+		.acquire(task, next, "worker", Duration::hours(1), NOW)
+		.unwrap();
+	assert!(matches!(
+		ws.redo_run(task, former, requester, NOW),
+		Err(Error::Domain(aidash_domain::Error::Conflict(words))) if words.contains("already ended")
+	));
+
+	ws.submit(auth, submit("draft"), NOW).unwrap();
+	let judge = judge(&mut ws, task).run_id;
+	assert!(matches!(
+		ws.redo_run(task, judge, requester, NOW),
+		Err(Error::Domain(aidash_domain::Error::Invalid(words))) if words.contains("Participant")
+	));
+	ws.stop_task(task, requester, NOW).unwrap();
+	let refusal = ws.redo_run(task, next, requester, NOW).unwrap_err();
+	assert!(matches!(refusal, Error::ToolRefused(_)), "the Task is over");
+}
+
+#[test]
+fn a_step_keeps_its_words_and_loses_only_the_secret() {
+	let (mut ws, runs) = participants(1, NOW);
+	let mut step = call(
+		"shell",
+		"curl -H 'Authorization: Bearer abc.def' https://a.example",
+		"API_KEY=hunter2 is wrong",
+		"failed",
+	);
+	let command = json!("deploy --token sk-abcdefghijklmnop1234 --env test");
+	step.activity
+		.payload
+		.insert("command_preview".into(), command);
+	does(&mut ws, runs[0], step, NOW);
+	let state = &ws.tasks[&runs[0].task_id];
+	let shown = &state.activities[0];
+	assert_eq!(shown.label, "shell");
+	assert_eq!(shown.status.as_deref(), Some("failed"));
+	assert_eq!(
+		Value::Object(shown.payload.clone()),
+		json!({
+			"tool_name": "shell",
+			"command_preview": "deploy --token [REDACTED] --env test",
+			"has_content": true,
+		})
+	);
+	let kept = &state.activity_contents[0];
+	assert_eq!(kept.activity_id, shown.id);
+	assert_eq!(
+		kept.output_text.as_deref(),
+		Some("API_KEY=[REDACTED] is wrong")
+	);
+	let input = kept.input_text.as_deref().unwrap();
+	assert!(input.contains("https://a.example") && !input.contains("abc.def"));
+}
+
+/// The harness of an External Agent tells about one call in several records.
+#[test]
+fn what_a_harness_tells_later_goes_to_the_call() {
+	let (mut ws, runs) = participants(1, NOW);
+	let news = |update: bool, shown: bool, content: NewContent| {
+		let mut step = call("Edit", "", "", "in_progress");
+		if update {
+			step.activity.kind = RunActivityKind::ToolUpdate;
+		}
+		step.content = NewContent {
+			tool_call_id: Some("one".into()),
+			is_update: update,
+			..content
+		};
+		step.news = None;
+		step.is_shown = shown;
+		step
+	};
+	let text = |text: &str| Some(text.to_owned());
+	does(
+		&mut ws,
+		runs[0],
+		news(false, true, NewContent::default()),
+		NOW,
+	);
+	let has_content = |ws: &WorkspaceState| {
+		ws.tasks[&runs[0].task_id].activities[0].payload["has_content"].clone()
+	};
+	assert_eq!(has_content(&ws), json!(false));
+	let input = NewContent {
+		input: text("a.rs"),
+		..NewContent::default()
+	};
+	does(&mut ws, runs[0], news(true, true, input), NOW);
+	let output = NewContent {
+		output: text("done"),
+		..NewContent::default()
+	};
+	does(&mut ws, runs[0], news(true, false, output), NOW);
+
+	let state = &ws.tasks[&runs[0].task_id];
+	assert_eq!(state.activities.len(), 2, "the last one brings only output");
+	let [kept] = &state.activity_contents[..] else {
+		panic!("one call has one row: {:?}", state.activity_contents);
+	};
+	assert_eq!(kept.activity_id, state.activities[0].id);
+	assert_eq!(kept.input_text.as_deref(), Some("a.rs"));
+	assert_eq!(kept.output_text.as_deref(), Some("done"));
+	assert_eq!(has_content(&ws), json!(true));
+}
+
+#[tokio::test]
+async fn nothing_is_kept_of_what_is_withdrawn_or_deleted() {
+	OutsideTx::test_root(async |outside| {
+		let (mut ws, runs) = participants(1, NOW);
+		let auth = runs[0];
+		let requester = ws.tenant.owner_identity_id;
+		let artifact = NewArtifact {
+			id: Uuid::new_v4().into(),
+			name: "report.txt".into(),
+			sha256: "a".repeat(64),
+			size_bytes: 12,
+			storage_key: "report".into(),
+			media_type: "text/plain".into(),
+			input_version: None,
+			completed_range: None,
+			files_manifest: None,
+		};
+		let version = ws.publish(auth, artifact, None, NOW).unwrap().reference();
+		let upload = NewUpload {
+			file_name: "book.md".into(),
+			media_type: "text/markdown".into(),
+			total_bytes: 3,
+			expires_at: NOW + Duration::hours(1),
+		};
+		let upload = ws.create_upload(requester, upload, NOW).unwrap();
+		let store =
+			std::sync::Arc::new(crate::ports::blob_store::memory::MemoryBlobStore::default());
+		let patch = ws
+			.begin_patch(requester, upload, 0, Duration::minutes(1), NOW)
+			.unwrap()
+			.store(outside, store, Box::pin(&b"abc"[..]))
+			.await
+			.unwrap();
+		ws.finish_patch(&patch, NOW).unwrap();
+		let file = ws
+			.publish_file(requester, upload, "book.md", None, NOW)
+			.unwrap()
+			.id;
+
+		let reads = |ws: &mut WorkspaceState| {
+			let mut one = call("artifact_read", "{}", "the report", "done");
+			one.content.artifact = Some(version);
+			does(ws, auth, one, NOW);
+			let mut other = call("file_read", "{}", "the book", "done");
+			other.content.file_id = Some(file);
+			does(ws, auth, other, NOW);
+		};
+		let kept = |ws: &WorkspaceState| -> Vec<_> {
+			ws.tasks[&auth.task_id]
+				.activity_contents
+				.iter()
+				.filter_map(|content| content.output_text.clone())
+				.collect()
+		};
+		reads(&mut ws);
+		assert_eq!(kept(&ws), ["the report", "the book"]);
+		ws.withdraw_artifact(auth.task_id, requester, version, NOW)
+			.unwrap();
+		assert_eq!(kept(&ws), ["the book"]);
+		ws.delete_file(requester, file, NOW).unwrap();
+		assert!(kept(&ws).is_empty());
+		reads(&mut ws);
+		assert!(kept(&ws).is_empty(), "a late report brings nothing back");
+	})
+	.await;
+}

@@ -160,6 +160,9 @@ impl WorkspaceState {
 			return Err(missing("Artifact"));
 		}
 		state.withdrawn.insert(version);
+		state
+			.activity_contents
+			.retain(|content| content.artifact != Some(version));
 		for candidate in &mut state.candidates {
 			if candidate.artifact_versions.contains(&version)
 				&& matches!(

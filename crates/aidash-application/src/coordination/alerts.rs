@@ -1,0 +1,329 @@
+//! Which Runs need a person's look, and what the person can do about one of them (ADR 0293).
+//!
+//! Alerts follow from the saved state alone, so they show even if no Worker runs.
+use super::*;
+use aidash_domain::{
+	HarnessKind, RunAlert, RunAlertKind, RunAlertTracker, RunPhase, RunWaitDetail, WaitReason,
+	budgets::ReservationState,
+	external_operations::OperationState,
+	run_alert::{RunTrouble, require_redoable},
+	task::run::STALL_WARNING_AFTER,
+};
+
+/// Since when each Run has a model call out, leaving aside the reservations that only stand for a
+/// whole turn of an External Agent.
+type ModelCalls = BTreeMap<RunId, DateTime<Utc>>;
+
+impl WorkspaceState {
+	/// What goes wrong in the Runs of this Workspace now, the latest first. Everybody in the
+	/// Workspace may see it.
+	pub fn run_alerts(&self, viewer: IdentityId, now: DateTime<Utc>) -> Result<Vec<RunAlert>> {
+		let by = self.access(viewer)?;
+		let calls = self.model_calls()?;
+		let mut alerts = Vec::new();
+		for state in self.tasks.values() {
+			let task = &state.task;
+			let may_act = task.status.is_open()
+				&& by
+					.require_requester_or_administrator(task.requester_identity_id)
+					.is_ok();
+			for run in state.runs.values().filter(|run| !run.phase.has_ended()) {
+				let tracker = state.alert_tracker(run.id)?;
+				for trouble in self.troubles(state, run, &tracker, &calls, now) {
+					alerts.push(RunAlert {
+						id: trouble.kind.id(run.id),
+						kind: trouble.kind,
+						task_id: task.id,
+						task_title: task.title.clone(),
+						run_id: run.id,
+						role_kind: run.role_kind,
+						agent_id: run.agent_id.clone(),
+						agent_version: run.agent_version.clone(),
+						engine_kind: self.harness_kind(run).unwrap_or(HarnessKind::InternalModel),
+						started_at: trouble.started_at,
+						detected_at: trouble.detected_at,
+						summary: trouble.summary(),
+						acknowledged: tracker.is_acknowledged(&trouble),
+						subject: trouble.subject,
+						streak_count: trouble.streak_count,
+						may_act,
+					});
+				}
+			}
+		}
+		alerts.sort_by_key(|alert| (std::cmp::Reverse(alert.detected_at), alert.id));
+		Ok(alerts)
+	}
+
+	fn troubles(
+		&self,
+		state: &TaskState,
+		run: &TaskRun,
+		tracker: &RunAlertTracker,
+		calls: &ModelCalls,
+		now: DateTime<Utc>,
+	) -> Vec<RunTrouble> {
+		let reply = state.awaits_model(run, tracker, calls);
+		let overdue_reply = reply.and_then(|since| {
+			RunTrouble::overdue(RunAlertKind::ModelReplyOverdue, None, since, now)
+		});
+		let overdue_wait = reply
+			.is_none()
+			.then(|| self.other_wait(state, run, now))
+			.flatten()
+			.and_then(|subject| {
+				RunTrouble::overdue(
+					RunAlertKind::WaitingOverdue,
+					Some(subject),
+					state.phase_since(run),
+					now,
+				)
+			});
+		let due = run.last_progress_at + STALL_WARNING_AFTER;
+		let stalled = (run.phase == RunPhase::Running
+			&& (run.stall_warned_at.is_some() || now >= due))
+			.then(|| RunTrouble {
+				kind: RunAlertKind::RunStalled,
+				started_at: run.last_progress_at,
+				detected_at: run.stall_warned_at.map_or(due, |warned| warned.min(due)),
+				subject: None,
+				streak_count: None,
+			});
+		overdue_reply
+			.into_iter()
+			.chain(overdue_wait)
+			.chain(stalled)
+			.chain(tracker.streaks())
+			.collect()
+	}
+
+	/// What `run` waits for, if that is neither a person, nor money, nor a time that is set, nor
+	/// room in its own Task.
+	fn other_wait(
+		&self,
+		state: &TaskState,
+		run: &TaskRun,
+		now: DateTime<Utc>,
+	) -> Option<&'static str> {
+		match run.phase {
+			RunPhase::Ready => (state.has_room(run.id, now)
+				&& self.check_access(state.task.id, run.id).is_ok()
+				&& self.check_budget(run, now).is_ok())
+			.then_some(RunWaitDetail::WorkerSlot.as_str()),
+			RunPhase::WaitingForOperation => {
+				let is_excluded = matches!(
+					run.wait_reason,
+					Some(WaitReason::HumanQuestion | WaitReason::Consent | WaitReason::Budget)
+				) || state.budget_waits.contains_key(&run.id)
+					|| state.retry_waits.contains_key(&run.id)
+					|| state.operation_needs_a_person(run.id);
+				(!is_excluded).then(|| {
+					if state.is_unbound(run.id) {
+						RunWaitDetail::ModelUnbound.as_str()
+					} else {
+						"external_operation"
+					}
+				})
+			}
+			_ => None,
+		}
+	}
+
+	fn model_calls(&self) -> Result<ModelCalls> {
+		let mut turns = BTreeSet::new();
+		for state in self.tasks.values() {
+			for run in state.runs.values().filter(|run| !run.phase.has_ended()) {
+				turns.extend(state.alert_tracker(run.id)?.open_turn());
+			}
+		}
+		let mut calls = ModelCalls::new();
+		for row in self.reservations.values() {
+			if row.state == ReservationState::Dispatched && !turns.contains(&row.attempt_id.get()) {
+				let since = calls.entry(row.run_id).or_insert(row.created_at);
+				*since = (*since).min(row.created_at);
+			}
+		}
+		Ok(calls)
+	}
+
+	/// What each live Run of a Task waits for right now, where its phase does not tell.
+	pub fn wait_details(
+		&self,
+		task: TaskId,
+		now: DateTime<Utc>,
+	) -> Result<BTreeMap<RunId, RunWaitDetail>> {
+		let state = self.task(task)?;
+		let calls = self.model_calls()?;
+		let mut details = BTreeMap::new();
+		for run in state.runs.values().filter(|run| !run.phase.has_ended()) {
+			let tracker = state.alert_tracker(run.id)?;
+			let waits = run.phase == RunPhase::WaitingForOperation;
+			let detail = if state.awaits_model(run, &tracker, &calls).is_some() {
+				RunWaitDetail::ModelReply
+			} else if waits && state.retry_waits.contains_key(&run.id) {
+				RunWaitDetail::RetryBackoff
+			} else if waits && state.is_unbound(run.id) {
+				RunWaitDetail::ModelUnbound
+			} else if run.phase == RunPhase::Ready && state.has_room(run.id, now) {
+				RunWaitDetail::WorkerSlot
+			} else {
+				continue;
+			};
+			details.insert(run.id, detail);
+		}
+		Ok(details)
+	}
+
+	/// The Requester or an administrator decides about a Run of an open Task.
+	fn check_control(&self, task: TaskId, run: RunId, person: IdentityId) -> Result<()> {
+		let by = self.access(person)?;
+		let state = self.task(task)?;
+		by.require_requester_or_administrator(state.task.requester_identity_id)?;
+		state
+			.task
+			.require_open()
+			.map_err(aidash_domain::Error::from)?;
+		state.run(run)?;
+		Ok(())
+	}
+
+	/// Stop one Run. What it published stays, and the Task goes on without it.
+	pub fn stop_run(
+		&mut self,
+		task: TaskId,
+		run: RunId,
+		person: IdentityId,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		self.check_control(task, run, person)?;
+		match self.task(task)?.run(run)?.phase {
+			RunPhase::Stopped => return Ok(()),
+			phase if phase.has_ended() => {
+				return Err(Error::Conflict("The Run has already ended".into()));
+			}
+			_ => {}
+		}
+		self.task_mut(task)?.end_run(run, now)?;
+		self.advance(task, now)
+	}
+
+	/// Stop a participant and let the same Agent start over, with an empty Scratch Space and
+	/// without the former conversation. Returns the new Run.
+	pub fn redo_run(
+		&mut self,
+		task: TaskId,
+		run: RunId,
+		person: IdentityId,
+		now: DateTime<Utc>,
+	) -> Result<RunId> {
+		self.check_control(task, run, person)?;
+		let state = self.task_mut(task)?;
+		let former = state.run(run)?;
+		require_redoable(former)?;
+		let agent = former.agent();
+		state.end_run(run, now)?;
+		// The Task is not looked at in between: it would end its work, or ask how to go on, for
+		// want of a participant.
+		Ok(state.add_run(RunKind::Participant, agent, now))
+	}
+
+	/// The person has seen the trouble that `run` is in. It stays out of the inbox until it begins
+	/// anew.
+	pub fn acknowledge_run_alert(
+		&mut self,
+		task: TaskId,
+		run: RunId,
+		kind: RunAlertKind,
+		person: IdentityId,
+		now: DateTime<Utc>,
+	) -> Result<DateTime<Utc>> {
+		self.check_control(task, run, person)?;
+		let state = self.task_mut(task)?;
+		let mut tracker = state.alert_tracker(run)?;
+		tracker.acknowledge(kind, now);
+		state.keep_alert_tracker(run, &tracker)?;
+		Ok(now)
+	}
+
+	/// Note when each Run came into its phase. The repository calls it for every change, because a
+	/// phase changes in many places.
+	pub fn note_phase_changes(&mut self, before: &Self, now: DateTime<Utc>) {
+		for (id, state) in &mut self.tasks {
+			let before = before.tasks.get(id);
+			for run in state.runs.values() {
+				let phase = before.and_then(|b| Some(b.runs.get(&run.id)?.phase));
+				if phase != Some(run.phase) {
+					state.run_phase_changed_at.insert(run.id, now);
+				}
+			}
+		}
+	}
+}
+
+impl TaskState {
+	fn end_run(&mut self, id: RunId, now: DateTime<Utc>) -> Result<()> {
+		self.runs.get_mut(&id).ok_or_else(|| missing("Run"))?.stop();
+		self.cleanup(id, now);
+		Ok(())
+	}
+
+	fn phase_since(&self, run: &TaskRun) -> DateTime<Utc> {
+		self.run_phase_changed_at
+			.get(&run.id)
+			.copied()
+			.unwrap_or(run.last_progress_at)
+	}
+
+	/// Since when `run` waits for nothing but its model.
+	fn awaits_model(
+		&self,
+		run: &TaskRun,
+		tracker: &RunAlertTracker,
+		calls: &ModelCalls,
+	) -> Option<DateTime<Utc>> {
+		let is_named = self
+			.wait_keys
+			.get(&run.id)
+			.is_some_and(|key| key.starts_with("inference:"));
+		let idle = tracker
+			.idle_since()
+			.filter(|_| run.phase == RunPhase::Running)
+			// Whatever the harness told since then came from its model.
+			.map(|since| since.max(run.last_progress_at));
+		calls
+			.get(&run.id)
+			.copied()
+			.into_iter()
+			.chain(is_named.then(|| self.phase_since(run)))
+			.chain(idle)
+			.min()
+	}
+
+	/// Whether the Task lets one more Run execute beside those that do.
+	fn has_room(&self, id: RunId, now: DateTime<Utc>) -> bool {
+		self.busy(id, now) < usize::from(self.task.max_concurrency)
+	}
+
+	/// How many other Runs hold a Slot.
+	pub(super) fn busy(&self, id: RunId, now: DateTime<Utc>) -> usize {
+		self.runs
+			.values()
+			.filter(|r| r.id != id && r.phase == RunPhase::Running && !r.lease_has_expired(now))
+			.count()
+	}
+
+	/// Whether the operation that `run` waits for is itself in somebody's inbox.
+	fn operation_needs_a_person(&self, run: RunId) -> bool {
+		let Some(id) = self.operation_waits.get(&run) else {
+			return false;
+		};
+		self.operations
+			.iter()
+			.find(|op| op.id == *id)
+			.is_some_and(|op| match op.state {
+				OperationState::ConsentPending | OperationState::PayloadConflict => true,
+				OperationState::DispatchedOutcomeUnknown => !op.is_stopped(),
+				_ => false,
+			})
+	}
+}

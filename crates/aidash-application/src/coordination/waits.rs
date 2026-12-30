@@ -166,14 +166,18 @@ impl WorkspaceState {
 		let is_over = if let Some(&amount) = state.budget_waits.get(&run.id) {
 			budgets.admit(run.role_kind.into(), amount).is_ok()
 		} else {
-			state.wait_keys.get(&run.id) == Some(&unbound(run.id))
-				&& (self.agent_is_gone(run) || self.payer(run).is_ok())
+			state.is_unbound(run.id) && (self.agent_is_gone(run) || self.payer(run).is_ok())
 		};
 		is_over.then_some(run.last_progress_at)
 	}
 }
 
 impl TaskState {
+	/// Whether `run` waits until somebody connects its Model.
+	pub(super) fn is_unbound(&self, run: RunId) -> bool {
+		self.wait_keys.get(&run) == Some(&unbound(run))
+	}
+
 	/// What `id` waited for is there, and `input` is what came of it.
 	pub fn resolve_wait(&mut self, id: RunId, input: Value, now: DateTime<Utc>) -> Result<()> {
 		self.wake(id, now)?;

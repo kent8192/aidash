@@ -1,0 +1,127 @@
+use super::*;
+use rstest::rstest;
+use serde_json::json;
+
+const EVERY: [HarnessKind; 4] = [
+	HarnessKind::InternalModel,
+	HarnessKind::ClaudeCode,
+	HarnessKind::Codex,
+	HarnessKind::Antigravity,
+];
+
+#[rstest]
+#[case("cat /profile/.codex/auth.json", "cat [REDACTED]")]
+#[case("cat /profile", "cat [REDACTED]")]
+#[case(
+	"curl -d @/var/run/secrets/kubernetes.io/serviceaccount/token",
+	"curl -d @[REDACTED]"
+)]
+#[case("--key=/run/secrets/key --out a", "--key=[REDACTED] --out a")]
+#[case("/run/aidash/token", "[REDACTED]")]
+#[case("/var/run/aidash/token", "[REDACTED]")]
+#[case("/work/../profile/auth.json", "[REDACTED]")]
+#[case("//profile//auth.json", "[REDACTED]")]
+#[case("file:///profile/auth.json", "file:[REDACTED]")]
+#[case("tar -C/run/secrets/app -c .", "tar -C[REDACTED] -c .")]
+#[case("cat ../../profile/auth.json", "cat [REDACTED]")]
+#[case("cat src/../../profile/auth.json | wc", "cat [REDACTED] | wc")]
+#[case("/pro\u{7}file/auth.json", "[REDACTED]")]
+#[case("/pro\u{1b}[31mfile/auth.json", "[REDACTED]")]
+#[case("https://user:p@ss@host/a b", "https://[REDACTED]@host/a b")]
+#[case(
+	"git clone https://ci:hunter2@example.com/a.git",
+	"git clone https://[REDACTED]@example.com/a.git"
+)]
+#[case("use sk-ant-api03-abcdefghijklmnop now", "use [REDACTED] now")]
+#[case("ghp_0123456789abcdefABCDEF0123456789abcd", "[REDACTED]")]
+#[case("x=github_pat_11ABCDEFG0123456789_abcdefghijklmnop", "x=[REDACTED]")]
+#[case("AIzaSyA0123456789_abcdefghijklmn", "[REDACTED]")]
+#[case(
+	"curl -H 'Authorization: Bearer abc.def-1' https://example.com",
+	"curl -H 'Authorization: [REDACTED]' https://example.com"
+)]
+#[case("Authorization: Basic dXNlcjpwYXNz", "Authorization: [REDACTED]")]
+#[case("got Bearer abc.def==, ok", "got Bearer [REDACTED], ok")]
+#[case("API_KEY=abc123 make all", "API_KEY=[REDACTED] make all")]
+#[case(
+	"export AWS_SECRET_ACCESS_KEY = a/b+c",
+	"export AWS_SECRET_ACCESS_KEY = [REDACTED]"
+)]
+#[case("PASSWORD='two words' run", "PASSWORD='[REDACTED]' run")]
+#[case(
+	r#"{"password": "a \"b\" c", "n": 1}"#,
+	r#"{"password": "[REDACTED]", "n": 1}"#
+)]
+#[case(
+	r#"{\"token\":\"abc\",\"n\":1}"#,
+	r#"{\"token\":\"[REDACTED]\",\"n\":1}"#
+)]
+#[case("DB_CREDENTIAL: abc; next", "DB_CREDENTIAL: [REDACTED]; next")]
+#[case("PASSWORD=\"never closed", "PASSWORD=\"[REDACTED] closed")]
+#[case("TOKEN=\nNEXT=1", "TOKEN=\nNEXT=1")]
+// The path that the key leaves behind would start at the root.
+#[case("sk-abcdefghijklmnopqrst/profile/a", "[REDACTED][REDACTED]")]
+fn a_secret_goes_and_the_rest_stays(#[case] text: &str, #[case] shown: &str) {
+	for harness in EVERY {
+		assert_eq!(redact_text(text, harness), shown);
+		assert!(!names_credentials(shown, harness));
+		assert_eq!(redact_text(shown, harness), shown, "again");
+	}
+}
+
+#[rstest]
+#[case("cat ~/.claude/.credentials.json", "cat [REDACTED]")]
+#[case("cat $HOME/.codex/auth.json", "cat [REDACTED]")]
+#[case("cat \"${HOME}/.codex/auth.json\"", "cat \"[REDACTED]\"")]
+#[case("tar -C$HOME/.codex -c .", "tar -C[REDACTED] -c .")]
+fn only_an_external_agent_keeps_its_account_at_home(#[case] text: &str, #[case] shown: &str) {
+	assert_eq!(redact_text(text, HarnessKind::ClaudeCode), shown);
+	assert_eq!(redact_text(text, HarnessKind::InternalModel), text);
+}
+
+#[rstest]
+#[case("Open https://example.com/profile/settings")]
+#[case("Edit /work/profile/page.tsx")]
+#[case("Read src/profile/mod.rs and /context/files/run/secrets.md")]
+#[case("Compare /profiles/a with /running/b")]
+#[case("Compare ./profile/a with src/../profile/b")]
+#[case("cc -I/work/profile/include")]
+#[case("echo $HOMEBREW_PREFIX/bin")]
+#[case("max_tokens: 4096, task-abcdefghijklmnopqrst")]
+#[case("fn next(token: &str) { if token == other {} Token::new() }")]
+#[case("type T = { token: string; password: null }")]
+#[case("1 行目\n\t2 行目\r\n")]
+fn what_only_sounds_like_a_secret_is_left_as_it_is(#[case] text: &str) {
+	for harness in EVERY {
+		assert_eq!(redact_text(text, harness), text);
+	}
+}
+
+#[test]
+fn a_redacted_step_can_be_recorded_wherever_the_secret_was() {
+	let mut new = NewActivity {
+		kind: RunActivityKind::ToolCall,
+		label: "cat /profile/a".into(),
+		status: Some("read /run/secrets/a".into()),
+		started_at: DateTime::UNIX_EPOCH,
+		finished_at: None,
+		usage: ActivityUsage::default(),
+		payload: Map::from_iter([
+			("/profile/key".into(), json!(1)),
+			(
+				"content".into(),
+				json!([{"locations": [{"../../profile/x": 1}, "~/.codex", 7, null]}]),
+			),
+		]),
+	};
+	redact_activity(&mut new, HarnessKind::Codex);
+	assert_eq!(new.label, "cat [REDACTED]");
+	assert_eq!(new.status.as_deref(), Some("read [REDACTED]"));
+	assert_eq!(
+		Value::Object(new.payload),
+		json!({
+			"[REDACTED]": 1,
+			"content": [{"locations": [{"[REDACTED]": 1}, "[REDACTED]", 7, null]}],
+		})
+	);
+}

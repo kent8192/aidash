@@ -476,6 +476,11 @@ impl WorkspaceState {
 		for row in self.files.versions.values_mut().filter(|v| v.file.id == id) {
 			row.file.delete(by, now)?;
 		}
+		for state in self.tasks.values_mut() {
+			state
+				.activity_contents
+				.retain(|content| content.file_id != Some(id));
+		}
 		Ok(())
 	}
 }

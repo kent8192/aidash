@@ -2,7 +2,7 @@ use super::*;
 use crate::{
 	OutsideTx,
 	ports::WorkspaceRepository,
-	test_support::{MemoryRepository, in_tenant, participants},
+	test_support::{MemoryRepository, connect, in_tenant, participants},
 };
 use aidash_domain::{
 	AgentEngine, BoardEntryKind, CandidateStatus, RunPhase, WaitReason,
@@ -25,6 +25,7 @@ use serde_json::json;
 
 mod budgets;
 mod engines;
+mod monitoring;
 mod wakeups;
 
 const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;

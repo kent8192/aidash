@@ -190,7 +190,9 @@ impl WorkspaceRepository for MemoryRepository {
 					Arc::clone(&next.tenant_members),
 					Arc::clone(&next.registry),
 				);
+				let before = next.clone();
 				let result = change(&mut next, rows.now)?;
+				next.note_phase_changes(&before, rows.now);
 				if next.workspace.id != workspace {
 					return Err(Error::Conflict("Workspace identity changed".into()));
 				}
