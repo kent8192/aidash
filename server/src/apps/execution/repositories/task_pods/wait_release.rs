@@ -578,7 +578,12 @@ async fn stow_holder(
 	}
 	let freed_bytes = pod.storage_bytes.max(0) as u64;
 	let applied = lifecycle::apply_rows(locked.tx(), rows, &Event::Wait, Utc::now()).await?;
-	if applied.step.slot.layer.state != LayerState::Saving {
+	// A Pod that ended before it reported a volume leaves nothing to save, so
+	// its Layer goes straight on to `Releasing`.
+	if !matches!(
+		applied.step.slot.layer.state,
+		LayerState::Saving | LayerState::Releasing
+	) {
 		return Ok(ReleaseStep::Skipped);
 	}
 	locked.commit().await?;
