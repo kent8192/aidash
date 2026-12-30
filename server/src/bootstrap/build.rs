@@ -4,7 +4,10 @@ use crate::{
 	database::classification::Table,
 	http::{Actor, Reply, Request},
 };
-use aidash_application::{OutsideTx, sign_in::Verifier};
+use aidash_application::{
+	OutsideTx, configurator::SystemModel, provider_access::ProviderAccess, sign_in::Verifier,
+};
+use aidash_domain::offering::Offering;
 use reinhardt::conf::settings::builder::SettingsBuilder;
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::sync::watch;
@@ -14,6 +17,13 @@ pub type Service = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 pub struct Build {
 	pub migrations: &'static [&'static str],
 	pub extension: &'static dyn Extension,
+}
+
+/// A model that the distribution gives to every Tenant Configurator and pays for.
+pub struct DeploymentModel {
+	pub model: SystemModel,
+	/// Adds the distribution's own key. A turn is checked before it asks.
+	pub access: Arc<dyn ProviderAccess>,
 }
 
 #[async_trait::async_trait]
@@ -32,6 +42,15 @@ pub trait Extension: Sync + Send {
 	}
 	fn owns_issuer(&self, _issuer: &str) -> bool {
 		false
+	}
+	/// How this distribution is offered (ADR 0288). It decides who may sign in to an External Agent
+	/// with a subscription.
+	fn offering(&self) -> Offering {
+		Offering::SelfHosted
+	}
+	/// None leaves the Configurator to the Models that a Tenant sets up itself.
+	fn configurator_model(&self) -> Result<Option<DeploymentModel>> {
+		Ok(None)
 	}
 	fn install(&self, _store: &mut Store) -> Result<()> {
 		Ok(())

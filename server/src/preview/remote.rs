@@ -145,40 +145,37 @@ pub(super) async fn read(
 ) -> Result<api::Page> {
 	let ws = permit.ws;
 	let (key, digest, size, media_type) = store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			match permit.pin {
-				Pin::File { file_id, version } => {
-					let file = WorkspaceFiles::objects()
-						.filter(WorkspaceFiles::field_workspace_id().eq(ws.get()))
-						.filter(WorkspaceFiles::field_id().eq(file_id.get()))
-						.filter(WorkspaceFiles::field_version().eq(version))
-						.filter(WorkspaceFiles::field_deleted_at().is_null())
-						.all_with_executor(tx)
-						.await?
-						.pop()
-						.ok_or_else(denied)?;
-					Ok((
-						file.storage_key,
-						file.sha256,
-						file.size_bytes,
-						file.media_type,
-					))
-				}
-				Pin::Artifact(reference) => {
-					let row = Artifacts::objects()
-						.filter(Artifacts::field_workspace_id().eq(ws.get()))
-						.filter(Artifacts::field_id().eq(reference.artifact_id.get()))
-						.filter(Artifacts::field_version().eq(reference.version))
-						.filter(Artifacts::field_withdrawn_at().is_null())
-						.all_with_executor(tx)
-						.await?
-						.pop()
-						.ok_or_else(denied)?;
-					Ok((row.storage_key, row.sha256, row.size_bytes, row.media_type))
-				}
-				Pin::Live(_) => Err(denied()),
+		.workspace_tx(outside, ws, async |tx| match permit.pin {
+			Pin::File { file_id, version } => {
+				let file = WorkspaceFiles::objects()
+					.filter(WorkspaceFiles::field_workspace_id().eq(ws.get()))
+					.filter(WorkspaceFiles::field_id().eq(file_id.get()))
+					.filter(WorkspaceFiles::field_version().eq(version))
+					.filter(WorkspaceFiles::field_deleted_at().is_null())
+					.all_with_executor(tx)
+					.await?
+					.pop()
+					.ok_or_else(denied)?;
+				Ok((
+					file.storage_key,
+					file.sha256,
+					file.size_bytes,
+					file.media_type,
+				))
 			}
+			Pin::Artifact(reference) => {
+				let row = Artifacts::objects()
+					.filter(Artifacts::field_workspace_id().eq(ws.get()))
+					.filter(Artifacts::field_id().eq(reference.artifact_id.get()))
+					.filter(Artifacts::field_version().eq(reference.version))
+					.filter(Artifacts::field_withdrawn_at().is_null())
+					.all_with_executor(tx)
+					.await?
+					.pop()
+					.ok_or_else(denied)?;
+				Ok((row.storage_key, row.sha256, row.size_bytes, row.media_type))
+			}
+			Pin::Live(_) => Err(denied()),
 		})
 		.await?;
 	if !(0..=api::MAX_PAGE_BYTES as i64).contains(&size) {
@@ -246,8 +243,7 @@ impl Authority for Remote {
 		let ws = permit.ws;
 		let upstream = database::run_owner(database::run_root(async |outside| {
 			self.store
-				.pool
-				.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+				.workspace_tx(outside, ws, async |tx| {
 					let run = permit.run.ok_or_else(denied)?;
 					let row = TaskRuns::objects()
 						.filter(TaskRuns::field_workspace_id().eq(ws.get()))

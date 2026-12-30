@@ -2,6 +2,7 @@
 #![recursion_limit = "512"]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 extern crate self as aidash_server;
+mod acp;
 pub mod bootstrap;
 pub mod config;
 // The W1D transaction infrastructure also provides capabilities to other builds.
@@ -24,4 +25,4 @@ pub mod telemetry;
 mod testing;
 pub mod worker;
 pub use error::{Error, Result};
-pub use store::{Store, lock_workspace};
+pub use store::{Store, lock_workspace, tenants::lock_tenant};

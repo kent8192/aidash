@@ -17,7 +17,7 @@ use std::{
 	time::Duration,
 };
 use tokio::{
-	io::copy_bidirectional,
+	io::{AsyncWriteExt, copy_bidirectional},
 	net::{TcpListener, TcpStream},
 	sync::watch,
 };
@@ -191,6 +191,16 @@ async fn relay(
 	}
 }
 
+/// Every one of 1,024 Slots can hold several connections at once.
+const MAX_CONNECTIONS: usize = 4096;
+
+/// Say that the gateway is full. A socket that just closes looks like a broken network.
+async fn refuse(mut socket: TcpStream) {
+	const FULL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 2\r\n\
+		content-length: 0\r\nconnection: close\r\n\r\n";
+	let _ = tokio::time::timeout(WAIT, socket.write_all(FULL)).await;
+}
+
 pub(crate) async fn serve_gateway(
 	store: Store,
 	listener: TcpListener,
@@ -212,8 +222,11 @@ pub(crate) async fn serve_gateway(
 			Some(_)=connections.join_next()=>{},
 			incoming=listener.accept()=>{
 				let (socket,_)=incoming?;
-				if connections.len()<1024{
+				if connections.len()<MAX_CONNECTIONS{
 					connections.spawn(relay(store.clone(),socket,adapter,settings.clone()));
+				}else{
+					tracing::warn!(MAX_CONNECTIONS,"Egress gateway is full");
+					connections.spawn(refuse(socket));
 				}
 			}
 		}

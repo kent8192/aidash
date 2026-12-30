@@ -1,5 +1,8 @@
 use super::*;
-use crate::{database::test_root, testing::workspace};
+use crate::{
+	database::test_root,
+	testing::{hire_with, in_tenant, tenant_of, workspace},
+};
 use aidash_domain::registry::bindings::QualifiedRef;
 use app::script_tools::{
 	ScriptAdmission, ScriptCall, ScriptCaller, ScriptOutcome, ScriptReceipt, ScriptRepository,
@@ -20,14 +23,12 @@ async fn script(
 	effects: &[&str],
 ) -> (ScriptCall, String, Uuid) {
 	let access = test_root(async |outside| {
-		store
-			.transact(outside, ws, |state, _| state.access(person))
-			.await
+		in_tenant(store, outside, ws, |state, _| state.access(person)).await
 	})
-	.await
-	.unwrap();
+	.await;
 	let version = ScriptVersion {
-		workspace_id: ws,
+		tenant_id: access.tenant_id(),
+		description: "Read the records".into(),
 		id: Uuid::now_v7(),
 		reference: QualifiedRef {
 			id: "probe".into(),
@@ -108,8 +109,7 @@ async fn a_repeat_waits_for_an_earlier_repeat_of_the_same_request() {
 	// observe only that command. A second repeat must wait for it.
 	test_root(async |outside| {
 		store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+			.workspace_tx(outside, ws, async |tx| {
 				let mut row = scripts::find_call(tx, &request, &hash).await?.unwrap();
 				row.started_at -= chrono::Duration::hours(1);
 				row.put(tx).await
@@ -175,10 +175,11 @@ async fn sdk_credentials_expire_with_the_call_and_never_grant_undeclared_effects
 			.await
 			.unwrap();
 		let by = Actor::Person(access);
-		let mut next = store.version(&request).await.unwrap();
+		let registrar = in_tenant(&store, outside, ws, |state, _| state.access(owner)).await;
+		let (_, mut next) = store.version(&request).await.unwrap();
 		next.id = Uuid::now_v7();
 		next.reference.version = "2.0.0".into();
-		store.save(access, &next).await.unwrap();
+		store.save(registrar, &next).await.unwrap();
 		let versions = scripts::route(
 			&store,
 			outside,
@@ -190,7 +191,13 @@ async fn sdk_credentials_expire_with_the_call_and_never_grant_undeclared_effects
 		)
 		.await
 		.unwrap();
-		assert_eq!(versions.as_array().unwrap().len(), 2);
+		let versions = versions.as_array().unwrap();
+		assert_eq!(
+			versions.len(),
+			1,
+			"an old version is not offered next to the new one"
+		);
+		assert_eq!(versions[0]["version"], "2.0.0");
 		let script_id = request.script_tool_id.to_string();
 		let path = ["scripts", &script_id, "invoke"];
 		let invoke = |version: &str| {
@@ -325,7 +332,7 @@ async fn a_check_does_not_enable_the_package_and_only_one_data_writer_advances_a
 		PluginSource,
 		agent_plugin::{self, PluginFile, check::Required},
 	};
-	use app::plugins::{self as pins, DataKey, PluginRepository};
+	use app::plugins::{self as pins, DataKey, Needs, PluginRepository};
 	let (_fixture, store, ws, owner) = workspace().await;
 	test_root(async |outside| {
 		let access = store
@@ -333,6 +340,8 @@ async fn a_check_does_not_enable_the_package_and_only_one_data_writer_advances_a
 			.await
 			.unwrap();
 		let by = Actor::Person(access);
+		let registrar = in_tenant(&store, outside, ws, |state, _| state.access(owner)).await;
+		let registry = By::Tenant(registrar);
 		let files = vec![
 			PluginFile {
 				path: "plugin.json".into(),
@@ -351,48 +360,48 @@ async fn a_check_does_not_enable_the_package_and_only_one_data_writer_advances_a
 				bytes: b"no frontmatter".to_vec(),
 			},
 		];
-		let loaded = agent_plugin::load(&files).unwrap();
 		let artifact = Box::pin(publish(&store, outside, ws, owner, &files)).await;
 		let source = PluginSource::Artifact {
 			artifact_id: artifact.id,
 			version: artifact.version,
 		};
-		let current = pins::pin(outside, &store, ws, by, source.clone())
+		let current = pins::pin(outside, &store, registrar, source.clone(), Some(access))
 			.await
 			.unwrap();
 		assert_eq!(current.package.source, source);
 		assert_eq!(
-			store.pinned_files(outside, by, &current).await.unwrap(),
+			store
+				.pinned_files(outside, registry, &current)
+				.await
+				.unwrap(),
 			files
 		);
 		assert!(
 			pins::pin(
 				outside,
 				&store,
-				ws,
-				by,
+				registrar,
 				PluginSource::Artifact {
 					artifact_id: artifact.id,
 					version: artifact.version + 1
-				}
+				},
+				Some(access)
 			)
 			.await
 			.is_err()
 		);
-		let required = Required::everything(&loaded, vec![]);
 		let report = pins::test(
 			outside,
 			&store,
-			&trial::host(&store, &required).unwrap(),
-			ws,
-			by,
+			&trial::host(&store).unwrap(),
+			registrar,
 			current.id,
-			&required,
+			Needs::Everything(vec![]),
 		)
 		.await
 		.unwrap();
 		assert!(!report.passed());
-		let again = PluginRepository::get(&store, ws, by, current.id)
+		let again = PluginRepository::get(&store, registry, current.id)
 			.await
 			.unwrap();
 		assert_eq!(again.last_check, Some(report));
@@ -404,16 +413,15 @@ async fn a_check_does_not_enable_the_package_and_only_one_data_writer_advances_a
 		let passed = pins::test(
 			outside,
 			&store,
-			&trial::host(&store, &required).unwrap(),
-			ws,
-			by,
+			&trial::host(&store).unwrap(),
+			registrar,
 			current.id,
-			&required,
+			Needs::Exactly(required),
 		)
 		.await
 		.unwrap();
 		assert!(passed.passed(), "{:?}", passed.problems);
-		let tested = PluginRepository::get(&store, ws, by, current.id)
+		let tested = PluginRepository::get(&store, registry, current.id)
 			.await
 			.unwrap();
 		assert_eq!(tested.last_check, Some(passed));
@@ -423,22 +431,24 @@ async fn a_check_does_not_enable_the_package_and_only_one_data_writer_advances_a
 			plugin_id: current.id,
 			agent_id: "alpha",
 		};
-		pins::save_and_enable(&store, access, current.id, false)
+		pins::save_and_enable(&store, registrar, current.id, Some(false))
 			.await
 			.unwrap();
 		assert!(pins::save_data(&store, by, key, 0, &files).await.is_err());
-		pins::save_and_enable(&store, access, current.id, true)
+		pins::save_and_enable(&store, registrar, current.id, Some(true))
 			.await
 			.unwrap();
 		let (a, b) = tokio::join!(
 			pins::save_data(&store, by, key, 0, &files),
 			pins::save_data(&store, by, key, 0, &[])
 		);
-		let expected = match (a, b) {
-			(Ok(1), Err(app::Error::Conflict(_))) => files.clone(),
-			(Err(app::Error::Conflict(_)), Ok(1)) => vec![],
+		let (expected, lost) = match (a, b) {
+			(Ok(1), Err(lost)) => (files.clone(), lost),
+			(Err(lost), Ok(1)) => (vec![], lost),
 			other => panic!("one compare-and-save must win: {other:?}"),
 		};
+		let answer = Error::from(lost).http_response();
+		assert_eq!(answer.status, http::StatusCode::CONFLICT);
 		let actual = pins::load_data(&store, by, key).await.unwrap();
 		assert_eq!(actual.version, 1);
 		assert_eq!(actual.files, expected);
@@ -508,22 +518,18 @@ async fn participant(
 	owner: IdentityId,
 	uses: aidash_domain::task::specialist::WorkingSet,
 ) -> RunAuthority {
-	use aidash_domain::task::{AgentRef, GoalText, NewTask, specialist::NewSpecialist};
+	use aidash_domain::task::{GoalText, NewTask};
+	let agent = hire_with(
+		store,
+		outside,
+		ws,
+		"alpha",
+		"Prepare a Plugin package",
+		uses,
+	)
+	.await;
 	store
 		.transact(outside, ws, |state, now| {
-			let agent = state.register_agent(
-				owner,
-				NewSpecialist {
-					agent: AgentRef {
-						agent_id: "alpha".into(),
-						agent_version: "1.0.0".into(),
-					},
-					name: "Alpha".into(),
-					instructions: "Prepare a Plugin package".into(),
-					uses,
-				},
-				now,
-			)?;
 			let task = state.start_task(
 				NewTask {
 					id: Uuid::new_v4().into(),
@@ -700,12 +706,13 @@ async fn a_run_script_cannot_switch_accounts_or_acquire_an_undeclared_service() 
 		script: None,
 	};
 	test_root(async |outside| {
+        let tenant=tenant_of(&store,outside,ws).await;
         let token=sdk::proxy_credential(&store,&request,id).unwrap();
         assert!(script_scope(&store,outside,&token.0).await.is_err());
         store.settle(&request,id,receipt(id)).await.unwrap();
         let create=async |outside:&mut OutsideTx,name:&str|->Uuid{
             let body=input("POST",json!({"name":name,"provider":"http","destinations":["work.test"],"operations":["GET"],"credential":"private"}));
-            let response=crate::identity::handle(&store,outside,&owner,ws,&["connections"],&body).await.unwrap();
+            let response=crate::identity::handle(&store,outside,&owner,tenant,&["connections"],&body).await.unwrap();
             serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["id"].as_str().unwrap().parse().unwrap()
         };
         let reports=create(outside,"reports").await;
@@ -718,7 +725,7 @@ async fn a_run_script_cannot_switch_accounts_or_acquire_an_undeclared_service() 
         let ScriptAdmission::Execute{operation_id,..}=store.reserve(&request,&request.request_sha256().unwrap()).await.unwrap() else { panic!("expected one Script operation") };
         let token=sdk::proxy_credential(&store,&request,operation_id).unwrap();
         assert_eq!(script_scope(&store,outside,&token.0).await.unwrap(),(auth,[reports.to_string()].into()));
-        crate::identity::handle(&store,outside,&owner,ws,&["connections",&reports.to_string()],&input("DELETE",json!({}))).await.unwrap();
+        crate::identity::handle(&store,outside,&owner,tenant,&["connections",&reports.to_string()],&input("DELETE",json!({}))).await.unwrap();
         assert!(script_scope(&store,outside,&token.0).await.is_err());
         assert_ne!(reports,create(outside,"reports").await);
         assert!(script_scope(&store,outside,&token.0).await.is_err());
@@ -727,31 +734,36 @@ async fn a_run_script_cannot_switch_accounts_or_acquire_an_undeclared_service() 
 
 #[tokio::test]
 async fn remote_trial_binds_the_port_exact_arguments_and_disposal_to_one_session() {
-	use aidash_domain::agent_plugin::{self, McpServer, PluginFile, PluginSource, check::Required};
+	use aidash_domain::agent_plugin::{
+		self, McpServer, PluginFile, PluginSource, check::TrialCall,
+	};
 	use app::{
-		ports::tools::{PluginServer, SessionScope, StdioInvocation},
+		ports::tools::{PluginServer, SessionScope, StdioInvocation, TrialPlace},
 		workspace_secrets::CallSecret,
 	};
 	use secrecy::ExposeSecret;
 	let (_fixture, store, ws, person) = workspace().await;
 	test_root(async |outside| {
         let owner=Caller{person,subject:String::new(),email:None,run:None,script:None};
+        let tenant=tenant_of(&store,outside,ws).await;
         let create=input("POST",json!({"name":"catalog","provider":"mcp","destinations":["docs.example.org:8443"],"operations":["tools/list","lookup"],"credential":"trial-documentation-key"}));
-        crate::identity::handle(&store,outside,&owner,ws,&["connections"],&create).await.unwrap();
+        crate::identity::handle(&store,outside,&owner,tenant,&["connections"],&create).await.unwrap();
         let files=[
             PluginFile{path:"plugin.json".into(),bytes:json!({"$schema":agent_plugin::PLUGIN_SCHEMA,"name":"docs"}).to_string().into_bytes()},
             PluginFile{path:"mcp.json".into(),bytes:json!({"$schema":agent_plugin::MCP_SCHEMA,"mcpServers":{"docs":{"type":"streamable-http","url":"https://docs.example.org:8443/mcp"}}}).to_string().into_bytes()},
         ];
-        let by=Actor::Person(store.transact(outside,ws,|state,_|state.access(person)).await.unwrap());
+        let access=store.transact(outside,ws,|state,_|state.access(person)).await.unwrap();
+        let registrar=in_tenant(&store,outside,ws,|state,_|state.access(person)).await;
+        let by=By::Workspace(ws,Actor::Person(access));
         let artifact=Box::pin(publish(&store,outside,ws,person,&files)).await;
         let source=PluginSource::Artifact{artifact_id:artifact.id,version:artifact.version};
-        let plugin=app::plugins::pin(outside,&store,ws,by,source).await.unwrap();
-        let scope=SessionScope::Trial{workspace_id:ws,id:Uuid::new_v4()};
-        let required:Required=serde_json::from_value(json!({"components":[],"calls":[{"server":"docs","tool":"lookup","arguments":{"id":3}}]})).unwrap();
-        let server=PluginServer{plugin:plugin.package.name.clone(),server:required.calls[0].server.clone(),digest:plugin.package.digest.clone()};
+        let plugin=app::plugins::pin(outside,&store,registrar,source,Some(access)).await.unwrap();
+        let scope=SessionScope::Trial{place:TrialPlace::Workspace(ws),id:Uuid::new_v4()};
+        let calls:Vec<TrialCall>=serde_json::from_value(json!([{"server":"docs","tool":"lookup","arguments":{"id":3}}])).unwrap();
+        let server=PluginServer{plugin:plugin.package.name.clone(),server:calls[0].server.clone(),digest:plugin.package.digest.clone()};
         let McpServer::Remote(config)=&plugin.package.servers[&server.server] else {panic!("expected a remote server")};
-        let host=trial::host(&store,&required).unwrap().environment;
-        let _isolated=host.isolate(outside,by,scope,&plugin,&files).await.unwrap();
+        let host=trial::host(&store).unwrap().environment;
+        let _isolated=host.isolate(outside,by,scope,&plugin.package,&files,&calls).await.unwrap();
         let mut changed=config.clone();
         changed.url.set_port(Some(8444)).unwrap();
         assert!(host.connection(outside,scope,&server,&changed).await.is_err());
@@ -760,7 +772,7 @@ async fn remote_trial_binds_the_port_exact_arguments_and_disposal_to_one_session
         assert_eq!(record.host,"docs.example.org");
         assert_eq!(record.resource,config.url.as_str());
         assert_eq!(source.bearer().await.unwrap().expose_secret(),"trial-documentation-key");
-        let call=StdioInvocation{tool:"lookup",schema_digest:"probe",arguments:&required.calls[0].arguments,operation_key:"trial-only"};
+        let call=StdioInvocation{tool:"lookup",schema_digest:"probe",arguments:&calls[0].arguments,operation_key:"trial-only"};
         let altered=StdioInvocation{arguments:&json!({"id":4}),..call};
         assert!(host.admit_call(outside,scope,&server,config,Some(&auth),altered).await.is_err());
         host.admit_call(outside,scope,&server,config,Some(&auth),call).await.unwrap();
@@ -769,25 +781,25 @@ async fn remote_trial_binds_the_port_exact_arguments_and_disposal_to_one_session
         assert!(source.bearer().await.is_err());
 
         let mut managed = store.clone();
-        let broker = crate::identity::TestBroker::install(&mut managed, ws, "https://broker.example.org/v1/forward");
-        let host = trial::host(&managed, &required).unwrap().environment;
-        let scope = SessionScope::Trial { workspace_id: ws, id: Uuid::new_v4() };
-        let _managed = host.isolate(outside,by,scope,&plugin,&files).await.unwrap();
+        let broker = crate::identity::TestBroker::install(&mut managed, tenant, "https://broker.example.org/v1/forward");
+        let host = trial::host(&managed).unwrap().environment;
+        let scope = SessionScope::Trial { place: TrialPlace::Tenant(tenant), id: Uuid::new_v4() };
+        let _managed = host.isolate(outside,By::Tenant(registrar),scope,&plugin.package,&files,&calls).await.unwrap();
         let managed_auth = host.connection(outside,scope,&server,config).await.unwrap().unwrap();
         let CallSecret::BrokeredConnection { record: managed_record, source: managed_source, rest } = &managed_auth else { panic!("expected brokered connection") };
         assert_eq!(managed_record, record);
         assert_eq!(rest, "mcp");
         let route = managed_source.route().await.unwrap();
-        assert_eq!(route.workspace_id, ws);
+        assert_eq!(route.tenant_id, tenant);
         assert_eq!(route.token.expose_secret(), "managed-call-capability");
         {
-            let calls = broker.calls.lock().unwrap();
-            let [(workspace, connection, grant)] = calls.as_slice() else { panic!("expected one broker call") };
-            assert_eq!((*workspace,connection.get()),(ws,record.id));
+            let forwarded = broker.calls.lock().unwrap();
+            let [(owner, connection, grant)] = forwarded.as_slice() else { panic!("expected one broker call") };
+            assert_eq!((*owner,connection.get()),(tenant,record.id));
             assert_eq!(grant.destination.origin, "https://docs.example.org:8443");
             assert_eq!(grant.destination.path_prefix, "/");
             assert_eq!(grant.methods, ["GET", "POST", "DELETE"]);
-            assert_eq!(grant.subject, aidash_capability::workspace_secret::SecretSubject::Workbench { workspace_id: ws.get(), call: scope.id() });
+            assert_eq!(grant.subject, aidash_capability::workspace_secret::SecretSubject::Workbench { tenant_id: tenant, call: scope.id() });
         }
         assert!(host.admit_call(outside,scope,&server,config,Some(&auth),call).await.is_err());
         host.admit_call(outside,scope,&server,config,Some(&managed_auth),call).await.unwrap();

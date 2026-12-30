@@ -159,6 +159,7 @@ fn operation_view(names: &Names, op: &ExternalOperation) -> Result<Value> {
 		"created_at":op.created_at,"kind":"operation","state":op.state,"conflicting":conflicting,
 		"receipts":op.receipts,"dependent_work_stopped_at":op.dependent_work_stopped_at,
 		"dispatched_at":op.dispatched_at,
+		"decided_at":op.dependent_work_stopped_at.or(op.settled_at),
 	}))
 }
 
@@ -173,7 +174,20 @@ fn missing() -> Error {
 	Error::NotFound("Approval".into())
 }
 
-fn list(state: &WorkspaceState, person: IdentityId, names: &Names) -> Result<Vec<Value>> {
+pub(super) fn names(state: &WorkspaceState) -> Names {
+	state
+		.registry
+		.connections
+		.iter()
+		.map(|(id, connection)| (*id, connection.name.clone()))
+		.collect()
+}
+
+pub(super) fn list(
+	state: &WorkspaceState,
+	person: IdentityId,
+	names: &Names,
+) -> Result<Vec<Value>> {
 	let access = state.access(person)?;
 	let mut rows = state
 		.approvals(person)?
@@ -182,7 +196,7 @@ fn list(state: &WorkspaceState, person: IdentityId, names: &Names) -> Result<Vec
 		.collect::<Result<Vec<_>>>()?;
 	for task in state.tasks.values() {
 		if access
-			.require_requester_or_owner(task.task.requester_identity_id)
+			.require_requester_or_administrator(task.task.requester_identity_id)
 			.is_err()
 		{
 			continue;
@@ -228,7 +242,7 @@ fn locate(
 	let unmatched = || Error::Unprocessable("The response does not match this approval".into());
 	for task in state.tasks.values() {
 		if access
-			.require_requester_or_owner(task.task.requester_identity_id)
+			.require_requester_or_administrator(task.task.requester_identity_id)
 			.is_err()
 		{
 			continue;
@@ -287,7 +301,7 @@ fn operation(
 	let row = state.task(task)?;
 	state
 		.access(person)?
-		.require_requester_or_owner(row.task.requester_identity_id)?;
+		.require_requester_or_administrator(row.task.requester_identity_id)?;
 	row.operations
 		.iter()
 		.find(|o| o.id == id)
@@ -302,31 +316,10 @@ pub(super) async fn handle(
 	path: &[&str],
 	req: &Request,
 ) -> crate::Result<Reply> {
-	use crate::{
-		database::scope::DatabaseScope,
-		models::{WorkspaceConnections, WorkspaceMembers},
-	};
-	let names: Names = store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			if !WorkspaceMembers::rows(tx, ws.get())
-				.await?
-				.iter()
-				.any(|m| m.identity_id == person.get())
-			{
-				return Err(missing().into());
-			}
-			Ok(WorkspaceConnections::rows(tx, ws.get())
-				.await?
-				.into_iter()
-				.map(|c| (c.id.into(), c.name))
-				.collect())
-		})
-		.await?;
 	let id = match (req.method.as_str(), path) {
 		("GET", ["approvals"]) => {
 			let rows = store
-				.transact(outside, ws, |state, _| list(state, person, &names))
+				.transact(outside, ws, |state, _| list(state, person, &names(state)))
 				.await?;
 			return Reply::json(rows);
 		}
@@ -363,7 +356,7 @@ pub(super) async fn handle(
 		.map_err(semantic)?;
 		let value = store
 			.transact(outside, ws, |state, _| {
-				operation_view(&names, operation(state, person, task, operation_id)?)
+				operation_view(&names(state), operation(state, person, task, operation_id)?)
 			})
 			.await?;
 		return Reply::json(value);
@@ -390,7 +383,7 @@ pub(super) async fn handle(
 						.find(|c| c.id == consent_id)
 						.ok_or_else(missing)?;
 					let op = operation(state, person, task, consent.operation_id)?;
-					return Ok(consent_view(&names, consent, &op.arguments_json));
+					return Ok(consent_view(&names(state), consent, &op.arguments_json));
 				}
 				Response::Operation(Resolution::PickCall { operation_id, call }) => {
 					state.pick_payload(person, task, operation_id, &call, now)?;
@@ -408,7 +401,7 @@ pub(super) async fn handle(
 				}
 				Response::Operation(Resolution::AttachReceipt { .. }) => return Err(missing()),
 			};
-			operation_view(&names, operation(state, person, task, operation_id)?)
+			operation_view(&names(state), operation(state, person, task, operation_id)?)
 		})
 		.await
 		.map_err(semantic)?;

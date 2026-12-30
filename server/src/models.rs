@@ -1,4 +1,4 @@
-//! Transaction-bound records. W1D owns the physical constraints, indexes and policies.
+//! Transaction-bound records. The migrations own constraints, indexes and policies.
 use crate::Result;
 use reinhardt::db::orm::{AtomicTransaction, Model};
 use uuid::Uuid;
@@ -21,6 +21,18 @@ macro_rules! write_row {
             }
         }
     }
+}
+macro_rules! tenant_rows {
+	($row:ident, $scope:ident) => {
+		impl $row {
+			pub async fn rows(tx: &mut AtomicTransaction, tenant: Uuid) -> Result<Vec<Self>> {
+				Ok(Self::objects()
+					.filter(Self::$scope().eq(tenant))
+					.all_with_executor(tx)
+					.await?)
+			}
+		}
+	};
 }
 macro_rules! workspace_rows {
 	($row:ident, $scope:ident) => {

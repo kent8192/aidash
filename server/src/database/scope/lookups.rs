@@ -171,12 +171,22 @@ pub async fn tenant_month_spend(
 	{
 		return Err(Error::NotFound("Tenant".into()));
 	}
+	sum_month(&mut **tx, start, end).await
+}
+
+/// The sums of [`tenant_month_spend`], for a transaction that has just locked the
+/// Tenant's row itself.
+pub(crate) async fn sum_month(
+	tx: &mut dyn TransactionExecutor,
+	start: DateTime<Utc>,
+	end: DateTime<Utc>,
+) -> Result<TenantSpending> {
 	query_as(
 		"SELECT reserved_nanocredits, settled_nanocredits, judge_headroom_nanocredits \
 		 FROM public.aidash_tenant_month_spend($1, $2)",
 	)
 	.bind(start)
 	.bind(end)
-	.fetch_one(&mut **tx)
+	.fetch_one(tx)
 	.await
 }

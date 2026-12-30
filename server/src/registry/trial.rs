@@ -1,31 +1,25 @@
 //! Each test has its own operation, pinned package and disposable storage.
 //! A trial never mounts an Agent's saved Plugin data or enables the package.
 use super::*;
-use crate::models::{Plugins, WorkspaceConnections};
+use crate::models::TenantConnections;
 use aidash_capability::workspace_secret::{Attach, SecretSubject};
-use aidash_domain::{
-	WorkspacePlugin,
-	agent_plugin::{
-		AgentPluginRef, McpServer, PluginFile, RemoteServer,
-		check::{Required, TrialCall},
-	},
-	ids::PluginId,
+use aidash_domain::agent_plugin::{
+	AgentPluginRef, McpServer, PluginFile, RemoteServer, check::TrialCall,
 };
 use aidash_integrations::{
-	plugin_trial::{IsolatedPluginTrialHost, TrialEnvironment},
+	plugin_trial::{IsolatedPluginTrialHost, Isolation, TrialEnvironment},
 	runner::{PluginAccess, PluginAction, PodLease, RunnerHttp, StdioHost},
 	tools::ToolClients,
 };
 use aidash_runner_protocol::{EgressCredential, PodReceipt};
 use app::{
-	ports::tools::{PluginServer, SessionScope, StdioInvocation, StdioPluginHost},
+	ports::tools::{PluginServer, SessionScope, StdioInvocation, TrialPlace},
 	workspace_secrets::{
 		BearerSource, CallSecret, ConnectionRecord, Resolved, SecretCall, SecretRoute,
 		SecretRouteSource, endpoint_destination, forward_rest,
 	},
 };
 use async_trait::async_trait;
-use reinhardt::db::orm::Model;
 use secrecy::SecretString;
 use std::sync::{
 	Arc,
@@ -33,7 +27,7 @@ use std::sync::{
 };
 use tokio::sync::Mutex;
 
-pub(crate) fn host(store: &Store, required: &Required) -> Result<IsolatedPluginTrialHost> {
+pub(crate) fn host(store: &Store) -> Result<IsolatedPluginTrialHost> {
 	let entries = std::env::var("AIDASH_KEYLESS_PRIVATE_ORIGINS").unwrap_or_default();
 	let permitted = aidash_domain::keyless::PermittedOrigins::parse(
 		entries
@@ -46,7 +40,6 @@ pub(crate) fn host(store: &Store, required: &Required) -> Result<IsolatedPluginT
 		clients: ToolClients::new()?,
 		environment: Arc::new(Environment {
 			store: store.clone(),
-			requested: required.calls.clone(),
 			trial: Mutex::default(),
 		}),
 	})
@@ -54,15 +47,14 @@ pub(crate) fn host(store: &Store, required: &Required) -> Result<IsolatedPluginT
 
 struct Environment {
 	store: Store,
-	requested: Vec<TrialCall>,
 	trial: Mutex<Option<Arc<Trial>>>,
 }
 
 struct Trial {
 	store: Store,
 	scope: SessionScope,
-	actor: Principal,
-	id: PluginId,
+	reader: Reader,
+	tenant: TenantId,
 	package: AgentPluginRef,
 	expires: DateTime<Utc>,
 	closed: AtomicBool,
@@ -86,28 +78,18 @@ impl Trial {
 		{
 			return Err(denied().into());
 		}
-		let ws = scope.workspace_id();
-		self.store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				let now = crate::lock_workspace(tx, ws).await?;
-				self.actor.check(tx, ws, now).await?;
-				if now >= self.expires
-					|| !Plugins::objects()
-						.filter(Plugins::field_workspace_id().eq(ws.get()))
-						.filter(Plugins::field_id().eq(self.id.get()))
-						.all_with_executor(tx)
-						.await?
-						.iter()
-						.any(|p| {
-							p.name == server.plugin.as_str() && p.package_sha256 == server.digest
-						}) {
-					return Err(denied());
-				}
-				Ok(())
-			})
-			.await
-			.map_err(Into::into)
+		self.authorized(outside).await
+	}
+
+	/// Whoever asked for the trial has to be allowed to until it ends.
+	async fn authorized(&self, outside: &mut OutsideTx) -> app::Result<()> {
+		if Utc::now() >= self.expires {
+			return Err(denied().into());
+		}
+		match self.reader {
+			Reader::Tenant(by) => administrate(&self.store, outside, by, async |_, _| Ok(())).await,
+			reader => reader.read(&self.store, outside, async |_, _| Ok(())).await,
+		}
 	}
 
 	async fn consume(&self, server: &PluginServer, call: StdioInvocation<'_>) -> app::Result<()> {
@@ -127,42 +109,44 @@ impl Trial {
 		outside: &mut OutsideTx,
 		server: &PluginServer,
 		config: &RemoteServer,
-	) -> app::Result<(String, String, WorkspaceConnections)> {
+	) -> app::Result<(String, String, TenantConnections)> {
 		if !matches!(self.package.servers.get(&server.server),Some(McpServer::Remote(saved)) if saved == config)
 		{
 			return Err(denied().into());
 		}
 		self.check(outside, self.scope, server).await?;
-		let ws = self.scope.workspace_id();
 		let host = aidash_domain::workspace_secrets::endpoint_host(config.url.as_str())?;
 		let target = config
 			.url
 			.port()
 			.map_or_else(|| host.clone(), |port| format!("{host}:{port}"));
+		let place = self.scope.place();
+		let managed = self.store.connection_broker.is_some();
 		let row = self
-			.store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				let now = crate::lock_workspace(tx, ws).await?;
-				self.actor.check(tx, ws, now).await?;
-				let mut rows = WorkspaceConnections::rows(tx, ws.get())
-					.await?
-					.into_iter()
-					.filter(|row| {
-						row.state == "active"
-							&& row.revoked_at.is_none()
-							&& (row.access_expires_at.is_none_or(|t| t > now)
-								|| self.store.connection_broker.is_some()
-									&& row.settings["oauth"] == true
-									&& row.settings["refresh"] == true)
-							&& row.allowed_destinations.contains(&target)
-							&& row.allowed_operations.iter().any(|op| op == "tools/list")
-					});
-				let current = rows.next().ok_or_else(denied)?;
-				if rows.next().is_some() {
-					return Err(denied());
+			.reader
+			.read(&self.store, outside, async |tx, tenant| {
+				let now = crate::store::clock(tx).await?;
+				let mut found = None;
+				for row in TenantConnections::rows(tx, tenant.get()).await? {
+					let connection = crate::store::registry::connection(row.clone())?;
+					let scope = &connection.scope;
+					let usable = row.state == "active"
+						&& row.revoked_at.is_none()
+						&& (row.access_expires_at.is_none_or(|t| t > now)
+							|| managed
+								&& row.settings["oauth"] == true
+								&& row.settings["refresh"] == true)
+						&& scope.destinations.contains(&target)
+						&& scope.operations.contains("tools/list")
+						&& match place {
+							TrialPlace::Tenant(_) => true,
+							TrialPlace::Workspace(ws) => scope.workspace_scope.permits(ws),
+						};
+					if usable && found.replace(row).is_some() {
+						return Err(denied());
+					}
 				}
-				Ok(current)
+				found.ok_or_else(denied)
 			})
 			.await?;
 		// The allowlist checks the host with port. CallSecret checks a
@@ -170,8 +154,8 @@ impl Trial {
 		Ok((host, target, row))
 	}
 
-	fn bound(&self, row: &WorkspaceConnections) -> bool {
-		row.secret_resource.is_some() || row.settings.get("secret").is_some()
+	fn bound(&self, row: &TenantConnections) -> bool {
+		row.credential_resource.is_some() || row.settings.get("secret").is_some()
 	}
 }
 
@@ -201,13 +185,13 @@ impl Credential {
 		try_isolated_root(move |outside| {
 			Box::pin(async move {
 				let (_, destination, row) = trial.remote(outside, &server, &config).await?;
-				let ws = trial.scope.workspace_id();
+				let tenant = trial.tenant;
 				let managed = trial.store.connection_broker.is_some();
 				// A brokered OAuth refresh advances the pin on this same
 				// Connection. Every request rechecks the live destination.
 				let refreshed = oauth.is_some_and(|(resource, generation)| {
 					row.settings["oauth"] == true
-						&& row.secret_resource.as_ref() == Some(&resource)
+						&& row.credential_resource.as_ref() == Some(&resource)
 						&& row.refresh_generation > generation
 						&& row.revision > revision
 				});
@@ -219,12 +203,14 @@ impl Credential {
 				}
 				if managed {
 					let id = trial.scope.id();
-					let subject = match trial.actor {
-						Principal::Person(_) => SecretSubject::Workbench {
-							workspace_id: ws.get(),
+					let subject = match trial.reader {
+						Reader::Workspace(_, Principal::Run(auth)) => {
+							crate::identity::run_subject(tenant, auth, id)
+						}
+						_ => SecretSubject::Workbench {
+							tenant_id: tenant,
 							call: id,
 						},
-						Principal::Run(auth) => crate::identity::run_subject(auth, id),
 					};
 					let call = SecretCall {
 						destination: endpoint_destination(config.url.as_str())?,
@@ -236,7 +222,7 @@ impl Credential {
 					return crate::identity::forward(
 						&trial.store,
 						outside,
-						ws,
+						tenant,
 						connection.into(),
 						call,
 					)
@@ -246,7 +232,7 @@ impl Credential {
 				let (host, value) = crate::identity::credential(
 					&trial.store,
 					outside,
-					trial.scope.workspace_id(),
+					tenant,
 					connection.into(),
 					&destination,
 				)
@@ -264,8 +250,8 @@ impl Credential {
 
 #[async_trait]
 impl BearerSource for Credential {
-	fn workspace_id(&self) -> WorkspaceId {
-		self.trial.scope.workspace_id()
+	fn tenant_id(&self) -> TenantId {
+		self.trial.tenant
 	}
 
 	async fn bearer(&self) -> app::Result<SecretString> {
@@ -282,8 +268,8 @@ impl BearerSource for Credential {
 
 #[async_trait]
 impl SecretRouteSource for Credential {
-	fn workspace_id(&self) -> WorkspaceId {
-		self.trial.scope.workspace_id()
+	fn tenant_id(&self) -> TenantId {
+		self.trial.tenant
 	}
 
 	async fn route(&self) -> app::Result<SecretRoute> {
@@ -349,19 +335,21 @@ impl Environment {
 impl TrialEnvironment for Environment {
 	async fn isolate(
 		&self,
-		_outside: &mut OutsideTx,
-		by: Actor<'_>,
+		outside: &mut OutsideTx,
+		by: By<'_>,
 		scope: SessionScope,
-		plugin: &WorkspacePlugin,
+		package: &AgentPluginRef,
 		files: &[PluginFile],
-	) -> app::Result<Arc<dyn StdioPluginHost>> {
-		let actor = Principal::of(by, scope.workspace_id())?;
+		calls: &[TrialCall],
+	) -> app::Result<Isolation> {
+		let reader = Reader::of(by)?;
 		let mut slot = self.trial.lock().await;
-		if slot.is_some()
-			|| !matches!(scope,SessionScope::Trial{workspace_id,..} if workspace_id==plugin.workspace_id)
-		{
+		if slot.is_some() {
 			return Err(denied().into());
 		}
+		let tenant = reader
+			.read(&self.store, outside, async |_, tenant| Ok(tenant))
+			.await?;
 		let runner = Runner::configured().await?;
 		// Skill-only and remote checks do not require an execution backend.
 		// PluginAccess refuses every stdio request before I/O when disabled.
@@ -374,18 +362,22 @@ impl TrialEnvironment for Environment {
 		let trial = Arc::new(Trial {
 			store: self.store.clone(),
 			scope,
-			actor,
-			id: plugin.id,
-			package: plugin.package.clone(),
+			reader,
+			tenant,
+			package: package.clone(),
 			runner,
 			pod: Mutex::default(),
-			pending: Mutex::new(self.requested.clone()),
+			pending: Mutex::new(calls.to_vec()),
 			expires: Utc::now() + chrono::Duration::minutes(10),
 			closed: AtomicBool::new(false),
 		});
+		trial.authorized(outside).await?;
 		let host = StdioHost::new(scope, files.to_vec(), http, trial.clone())?;
 		*slot = Some(trial);
-		Ok(Arc::new(host))
+		Ok(Isolation {
+			tenant_id: tenant,
+			host: Arc::new(host),
+		})
 	}
 
 	async fn connection(
@@ -409,7 +401,7 @@ impl TrialEnvironment for Environment {
 		};
 		let source = Arc::new(Credential {
 			oauth: row
-				.secret_resource
+				.credential_resource
 				.filter(|_| {
 					trial.store.connection_broker.is_some() && row.settings["oauth"] == true
 				})
@@ -445,8 +437,9 @@ impl TrialEnvironment for Environment {
 		let (host, _, row) = trial.remote(outside, server, config).await?;
 		// Only the person requesting this exact trial can consent to an
 		// external call. A Run cannot use a trial to bypass Task approval.
-		if !matches!(trial.actor, Principal::Person(_))
-			|| !row.allowed_operations.iter().any(|op| op == call.tool)
+		let operations: Vec<String> = serde_json::from_value(row.operations.clone())?;
+		if matches!(trial.reader, Reader::Workspace(_, Principal::Run(_)))
+			|| !operations.iter().any(|op| op == call.tool)
 		{
 			return Err(denied().into());
 		}

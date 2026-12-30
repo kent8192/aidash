@@ -1,12 +1,12 @@
-//! MCP discovery and the browser grant. Only the original Owner session may
-//! consume a pending grant. No network call spans the Workspace lock.
+//! MCP discovery and the browser grant. Only the original administrator's session may
+//! consume a pending grant. No network call spans the Tenant lock.
 use super::*;
 use aidash_domain::oauth_connections::{admissible_scopes, canonical_resource};
 use aidash_integrations::oauth::McpOAuth;
 use app::{
 	plan_connections::RefreshFailure,
 	ports::oauth::{AuthorizationServer, ClientCredentials, OAuthDiscovery, OAuthTokens, Tokens},
-	workspaces::token_hash,
+	tenants::token_hash,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
@@ -86,43 +86,30 @@ impl Grant {
 		tx: &mut AtomicTransaction,
 		row: &mut Connection,
 	) -> Result<()> {
-		let ws = row.workspace_id.into();
-		let key = format!("aidash-store/connections/{}", row.id);
-		let resource = match &row.secret_resource {
-			None => resource(ws, key),
-			Some(previous) if previous == &key => Resource::objects()
-				.filter(Resource::field_workspace_id().eq(row.workspace_id))
-				.filter(Resource::field_resource().eq(&key))
-				.all_with_executor(tx)
-				.await?
-				.pop()
-				.filter(|r| r.pinned_version == row.pinned_version && r.retired_at.is_none())
-				.ok_or_else(missing)?,
-			_ => return Err(missing()),
+		let tenant = row.tenant_id.into();
+		let key = credential_key(row.id.into());
+		if row.credential_resource.as_ref().is_some_and(|k| k != &key) {
+			return Err(missing());
+		}
+		let stored = match find_resource(tx, tenant, &key).await? {
+			Some(stored) if stored.retired_at.is_some() => return Err(missing()),
+			Some(stored) => stored,
+			None => resource(tenant, key),
 		};
 		let sealed = SecretString::from(serde_json::to_string(self)?);
-		let version = write(store, tx, resource, &sealed).await?;
-		row.secret_resource = Some(version.resource);
-		row.pinned_version = version.pinned_version;
+		row.credential_resource = Some(write(store, tx, stored, &sealed).await?.resource);
 		Ok(())
 	}
 
 	async fn read(store: &Store, tx: &mut AtomicTransaction, row: &Connection) -> Result<Self> {
-		let key = format!("aidash-store/connections/{}", row.id);
-		if row.secret_resource.as_ref() != Some(&key)
+		let key = credential_key(row.id.into());
+		if row.credential_resource.as_ref() != Some(&key)
 			|| row.settings["oauth"] != true
 			|| row.revoked_at.is_some()
 		{
 			return Err(missing());
 		}
-		let sealed = read(
-			store,
-			tx,
-			row.workspace_id.into(),
-			&key,
-			row.pinned_version.as_deref(),
-		)
-		.await?;
+		let sealed = read(store, tx, row.tenant_id.into(), &key).await?;
 		let grant: Self = serde_json::from_str(sealed.expose_secret()).map_err(|_| missing())?;
 		if grant.resource != indicator(row)? {
 			return Err(missing());
@@ -195,7 +182,11 @@ impl Grant {
 }
 
 fn indicator(row: &Connection) -> Result<String> {
-	let [host] = row.allowed_destinations.as_slice() else {
+	single_host(&hosts(row)?)
+}
+
+fn single_host(hosts: &[String]) -> Result<String> {
+	let [host] = hosts else {
 		return Err(Error::Invalid(
 			"A single OAuth grant can authorize only one destination".into(),
 		));
@@ -206,13 +197,22 @@ fn indicator(row: &Connection) -> Result<String> {
 pub(super) async fn begin(
 	store: &Store,
 	outside: &mut OutsideTx,
-	mut row: Connection,
+	tenant: TenantId,
+	person: IdentityId,
+	body: &New,
 	request: &Request,
 	provider: &dyn OAuthDiscovery,
 ) -> Result<Reply> {
-	let ws = row.workspace_id.into();
 	let browser = login::cookie(request, "aidash-session")?;
-	let resource = indicator(&row)?;
+	// Ask every rule before the first request leaves.
+	let connection = store
+		.in_tenant(outside, tenant, async |tx| {
+			let (mut state, now) = tenants::load(tx, tenant).await?;
+			prepare(&mut state, person, body, ConnectionState::Pending, now)
+		})
+		.await?;
+	let destinations: Vec<_> = connection.scope.destinations.iter().cloned().collect();
+	let resource = single_host(&destinations)?;
 	let redirect = redirect(store)?;
 	let (server, client) = outside
 		.exclusive(async || {
@@ -244,7 +244,11 @@ pub(super) async fn begin(
 			Ok((server, client))
 		})
 		.await?;
-	let state = SecretString::from(format!("{ws}.{}.{}", row.id, token()?.expose_secret()));
+	let state = SecretString::from(format!(
+		"{tenant}.{}.{}",
+		connection.id(),
+		token()?.expose_secret()
+	));
 	let verifier = token()?;
 	let mut url = server.authorization_endpoint;
 	url.query_pairs_mut()
@@ -276,23 +280,23 @@ pub(super) async fn begin(
 			expires: Utc::now() + Duration::minutes(app::oauth_connections::LIFETIME_MINUTES),
 		}),
 	};
-	store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			access(tx, ws, row.created_by.into(), true).await?;
+	let id = connection.id();
+	let mut created = store
+		.in_tenant(outside, tenant, async |tx| {
+			let (state, mut row) = changed(tx, tenant, |state, _| {
+				check_name(state, &connection.name)?;
+				state.add_connection(person, connection)?;
+				Ok(id)
+			})
+			.await?;
 			row.settings = json!({"oauth":true});
-			row.state = "pending".into();
 			pending.persist(store, tx, &mut row).await?;
-			row.add(tx).await?;
-			let mut response = summary(&row);
-			response["authorization_url"] = json!(url.as_str());
-			let mut reply = Reply::json(response)?;
-			reply
-				.headers
-				.insert("cache-control", HeaderValue::from_static("no-store"));
-			Ok(reply)
+			row.put(tx).await?;
+			Ok(summary(state.registry.connection(id)?))
 		})
-		.await
+		.await?;
+	created["authorization_url"] = json!(url.as_str());
+	Reply::json(created)
 }
 
 pub(in crate::identity) async fn callback(
@@ -305,7 +309,7 @@ pub(in crate::identity) async fn callback(
 	let browser = login::cookie(req, "aidash-session")?;
 	let state = req.query.get("state").ok_or(Error::Unauthorized)?;
 	let mut parts = state.split('.');
-	let ws: WorkspaceId = parts.next().ok_or(Error::Unauthorized)?.parse()?;
+	let tenant: TenantId = parts.next().ok_or(Error::Unauthorized)?.parse()?;
 	let id: ConnectionId = parts.next().ok_or(Error::Unauthorized)?.parse()?;
 	let code = req
 		.query
@@ -314,11 +318,10 @@ pub(in crate::identity) async fn callback(
 		.ok_or(Error::Unauthorized)?;
 	let redirect = redirect(store)?;
 	let (grant, verifier, revision) = store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			access(tx, ws, person, true).await?;
-			let mut row = find_connection(tx, ws, id).await?;
-			if row.created_by != person.get() || row.state != "pending" {
+		.in_tenant(outside, tenant, async |tx| {
+			access(tx, tenant, person, true).await?;
+			let mut row = find_connection(tx, tenant, id).await?;
+			if row.created_by != Some(person.get()) || row.state != "pending" {
 				return Err(Error::Unauthorized);
 			}
 			let mut grant = Grant::read(store, tx, &row).await?;
@@ -355,11 +358,10 @@ pub(in crate::identity) async fn callback(
 				.await
 		})
 		.await?;
-	store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			access(tx, ws, person, true).await?;
-			let mut row = find_connection(tx, ws, id).await?;
+	Ok(store
+		.in_tenant(outside, tenant, async |tx| {
+			access(tx, tenant, person, true).await?;
+			let mut row = find_connection(tx, tenant, id).await?;
 			if row.revision != revision || row.state != "needs_reconnection" {
 				return Err(missing());
 			}
@@ -368,7 +370,7 @@ pub(in crate::identity) async fn callback(
 				.await?;
 			Ok(())
 		})
-		.await
+		.await?)
 }
 
 pub(super) enum Resolution {
@@ -379,18 +381,28 @@ pub(super) enum Resolution {
 }
 
 pub(super) struct Rotation {
-	ws: WorkspaceId,
+	tenant: TenantId,
 	connection: ConnectionId,
 	owner: Uuid,
 	grant: Grant,
 }
 
-fn clear(row: &mut Connection) {
+pub(super) fn clear(row: &mut Connection) {
 	row.refresh_owner = None;
 	row.refresh_lease_until = None;
 	row.refresh_base_revision = None;
 	row.refresh_intent_version = None;
 	row.refresh_state = "idle".into();
+}
+
+/// The version of its grant that a Connection uses now.
+async fn pinned(tx: &mut AtomicTransaction, row: &Connection) -> Result<Option<i64>> {
+	Ok(match row.credential_resource.as_deref() {
+		Some(key) => find_resource(tx, row.tenant_id.into(), key)
+			.await?
+			.and_then(|stored| stored.pinned_version),
+		None => None,
+	})
 }
 
 pub(super) async fn reserve(
@@ -425,10 +437,10 @@ pub(super) async fn reserve(
 	row.refresh_generation += 1;
 	row.refresh_base_revision = Some(row.revision);
 	row.refresh_lease_until = Some(now + Duration::seconds(60));
-	row.refresh_intent_version = row.pinned_version.clone();
+	row.refresh_intent_version = pinned(tx, &row).await?;
 	row.put(tx).await?;
 	Ok(Resolution::Refresh(Box::new(Rotation {
-		ws: row.workspace_id.into(),
+		tenant: row.tenant_id.into(),
 		connection: row.id.into(),
 		owner,
 		grant,
@@ -443,7 +455,7 @@ impl Rotation {
 		provider: &dyn OAuthTokens,
 	) -> Result<SecretString> {
 		let Self {
-			ws,
+			tenant,
 			connection,
 			owner,
 			mut grant,
@@ -461,15 +473,14 @@ impl Rotation {
 		// A dropped worker leaves a durable "dispatched" intent. Expiry
 		// transitions that grant to uncertain, never to another dispatch.
 		store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				let now = crate::lock_workspace(tx, ws).await?;
-				let mut row = find_connection(tx, ws, connection).await?;
+			.in_tenant(outside, tenant, async |tx| {
+				let now = crate::store::clock(tx).await?;
+				let mut row = find_connection(tx, tenant, connection).await?;
 				if row.refresh_owner != Some(owner)
 					|| row.refresh_state != "dispatched"
 					|| row.refresh_lease_until.is_none_or(|t| t <= now)
 					|| row.refresh_base_revision != Some(row.revision)
-					|| row.refresh_intent_version != row.pinned_version
+					|| row.refresh_intent_version != pinned(tx, &row).await?
 					|| row.state != "active"
 				{
 					return Err(missing());
@@ -506,15 +517,15 @@ impl Rotation {
 pub(super) async fn disconnect(
 	store: &Store,
 	outside: &mut OutsideTx,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	person: IdentityId,
 	id: ConnectionId,
 ) -> Result<()> {
-	let (matched_scope, remote) = store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			access(tx, ws, person, true).await?;
-			let row = find_connection(tx, ws, id).await?;
+	let remote = store
+		.in_tenant(outside, tenant, async |tx| {
+			let (mut state, now) = tenants::load(tx, tenant).await?;
+			let before = state.clone();
+			let row = find_connection(tx, tenant, id).await?;
 			let remote = if row.settings["oauth"] == true && row.state == "active" {
 				// Local revocation remains possible even after a provider outage
 				// or loss of a decryption key.
@@ -522,19 +533,12 @@ pub(super) async fn disconnect(
 			} else {
 				None
 			};
-			Ok((scope(&row), remote))
+			state.revoke_connection(person, id, now)?;
+			tenants::save(tx, &before, &state, now).await?;
+			Ok(remote)
 		})
 		.await?;
-	store
-		.transact(outside, ws, |s, now| {
-			// Pending grants cannot authorize operations, so they are absent
-			// from the live admission projection. Include one only to revoke it.
-			if !s.connections.iter().any(|r| r.connection_id == id) {
-				s.connections.push(matched_scope);
-			}
-			s.revoke_connection(person, id, now)
-		})
-		.await?;
+	store.settle_tenant(outside, tenant).await?;
 	if let Some(grant) = remote {
 		let _ = grant.revoke(outside).await;
 	}

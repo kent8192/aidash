@@ -1,10 +1,16 @@
-//! Transactions serialize on the Workspace spending row before locking Tasks.
-mod definitions;
+//! Transactions serialize on the Tenant's spending row, then on the Workspace, before they lock
+//! Tasks.
+mod configurator;
 mod demand;
 mod directory;
+pub(crate) mod registry;
+pub(crate) mod tenants;
 use crate::{
 	Error, Result,
-	database::{native::Pool, scope::DatabaseScope},
+	database::{
+		native::Pool,
+		scope::{self, DatabaseScope},
+	},
 	identity,
 	models::*,
 	resources, tasks_db,
@@ -13,15 +19,19 @@ use aidash_application::{
 	self as app, OutsideTx,
 	coordination::WorkspaceState,
 	ports::{WorkspaceRepository, blob_store::BlobStore},
+	tenants::TenantState,
 };
-use aidash_domain::{Workspace, WorkspaceId};
+use aidash_domain::{TenantId, Workspace, WorkspaceId, budgets::BudgetMonth, offering::Offering};
 use chrono::{DateTime, Utc};
 use reinhardt::db::{
 	backends::TransactionExecutor,
 	orm::{AtomicTransaction as Tx, Model, execution::convert_values},
 };
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
-use std::sync::Arc;
+use std::{
+	collections::HashMap,
+	sync::{Arc, Mutex, PoisonError},
+};
 /// The distribution can restrict changes or reduce available execution capacity.
 #[async_trait::async_trait]
 pub trait WorkspaceLimits: Send + Sync {
@@ -32,12 +42,28 @@ pub trait WorkspaceLimits: Send + Sync {
 		after: &WorkspaceState,
 		now: DateTime<Utc>,
 	) -> app::Result<()>;
+	/// The same for a change of the Tenant itself, such as another Workspace or a new Budget.
+	async fn admit_tenant(
+		&self,
+		_tx: &mut Tx,
+		_before: &TenantState,
+		_after: &TenantState,
+		_now: DateTime<Utc>,
+	) -> app::Result<()> {
+		Ok(())
+	}
 	fn slots(&self) -> app::Result<u64>;
 }
 #[derive(Clone)]
 pub struct Store {
 	#[cfg(test)]
 	pub(crate) test_root: Option<Arc<tempfile::TempDir>>,
+	/// Where a Model without a key may be, in place of what the environment permits.
+	#[cfg(test)]
+	pub(crate) keyless: Option<aidash_application::provider_access::KeylessAccess>,
+	/// The Runner of the External Agents, in place of the one that the environment names.
+	#[cfg(test)]
+	pub(crate) runner: Option<crate::registry::Runner>,
 	pub pool: Pool,
 	pub connection_broker: Option<Arc<dyn crate::identity::ConnectionBroker>>,
 	pub webhook_secrets: Option<Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>,
@@ -47,12 +73,24 @@ pub struct Store {
 	pub blobs: Arc<dyn BlobStore>,
 	pub(crate) identity: identity::Config,
 	pub(crate) receipt_keys: crate::tasks::ReceiptKeys,
+	/// A Workspace never moves to another Tenant, so an answer stays true.
+	tenants: Arc<Mutex<HashMap<WorkspaceId, TenantId>>>,
 }
+/// How this deployment is offered decides who may sign in to an External Agent.
+pub(crate) fn offering() -> Offering {
+	crate::bootstrap::build::current().extension.offering()
+}
+/// Enough for all Workspaces that one process works for at a time.
+const KNOWN_TENANTS: usize = 10_000;
 impl Store {
 	pub fn new(pool: Pool, blobs: Arc<dyn BlobStore>) -> Self {
 		Self {
 			#[cfg(test)]
 			test_root: None,
+			#[cfg(test)]
+			keyless: None,
+			#[cfg(test)]
+			runner: None,
 			webhook_secrets: None,
 			limits: None,
 			connection_broker: None,
@@ -62,13 +100,60 @@ impl Store {
 			blobs,
 			identity: Default::default(),
 			receipt_keys: Default::default(),
+			tenants: Default::default(),
 		}
+	}
+	/// The scope of a Workspace, for a caller that was given only its id. It says nothing about who
+	/// may enter.
+	pub async fn scope(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+	) -> Result<DatabaseScope> {
+		let known = self
+			.tenants
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.get(&workspace)
+			.copied();
+		let tenant = match known {
+			Some(tenant) => tenant,
+			None => {
+				let tenant = self
+					.pool
+					.atomic_with(outside, &DatabaseScope::Global, async |tx| {
+						scope::workspace_tenant(tx, workspace.get()).await
+					})
+					.await?
+					.map(TenantId::from)
+					.ok_or_else(|| Error::NotFound("Workspace".into()))?;
+				let mut tenants = self.tenants.lock().unwrap_or_else(PoisonError::into_inner);
+				if tenants.len() >= KNOWN_TENANTS {
+					tenants.clear();
+				}
+				tenants.insert(workspace, tenant);
+				tenant
+			}
+		};
+		Ok(DatabaseScope::Workspace {
+			tenant_id: tenant.get(),
+			workspace_id: workspace.get(),
+		})
+	}
+	/// Run `work` in the scope of one Workspace. It takes no lock by itself.
+	pub(crate) async fn workspace_tx<T>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		work: impl for<'t> AsyncFnOnce(&'t mut Tx) -> Result<T>,
+	) -> Result<T> {
+		let scope = self.scope(outside, workspace).await?;
+		self.pool.atomic_with(outside, &scope, work).await
 	}
 }
 pub(crate) struct Metadata {
-	pub(crate) agent: Option<(uuid::Uuid, serde_json::Value)>,
 	tasks: tasks_db::Metadata,
-	resources: resources::Metadata,
+	pub(crate) resources: resources::Metadata,
 }
 pub(crate) async fn clock(tx: &mut Tx) -> Result<DateTime<Utc>> {
 	let (sql, args) = Query::select()
@@ -94,43 +179,55 @@ pub async fn lock_workspace(tx: &mut Tx, ws: WorkspaceId) -> Result<DateTime<Utc
 	clock(tx).await
 }
 pub(crate) async fn load(tx: &mut Tx, ws: WorkspaceId) -> Result<(WorkspaceState, Metadata)> {
-	let row = Workspaces::rows(tx, ws.get())
-		.await?
-		.pop()
-		.ok_or_else(|| Error::NotFound("Workspace".into()))?;
-	let workspace: Workspace = serde_json::from_value(serde_json::to_value(row)?)?;
-	let mut state = WorkspaceState::new(workspace);
-	directory::load(tx, &mut state).await?;
-	identity::load(tx, &mut state).await?;
-	definitions::load(tx, &mut state).await?;
+	let workspace = tenants::read_workspace(tx, ws).await?;
+	let tenant = tenants::read_tenant(tx, workspace.tenant_id).await?;
+	let mut state = WorkspaceState::new(tenant, workspace);
+	state.tenant_members = Arc::new(tenants::read_members(tx, state.tenant.id).await?);
+	state.registry = Arc::new(registry::load(tx, &state.tenant).await?);
+	state.offering = offering();
+	for row in WorkspaceMembers::rows(tx, ws.get()).await? {
+		let member = tenants::workspace_member(row);
+		state.members.insert(member.identity_id, member);
+	}
 	let tasks = Box::pin(tasks_db::load(tx, &mut state)).await?;
 	let mut resources = resources::Metadata::default();
 	Box::pin(resources::load(tx, &mut state, &mut resources)).await?;
-	Ok((
-		state,
-		Metadata {
-			tasks,
-			resources,
-			agent: None,
-		},
-	))
+	Ok((state, Metadata { tasks, resources }))
 }
+/// The Tenant, its people and its Registry are read here and never written.
 pub(crate) async fn save(
 	tx: &mut Tx,
 	before: &WorkspaceState,
 	state: &WorkspaceState,
-	metadata: Metadata,
+	mut metadata: Metadata,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	if before.workspace.id != state.workspace.id || before.workspace.kind != state.workspace.kind {
+	let tenant = before.workspace.tenant_id;
+	if before.workspace.id != state.workspace.id || tenant != state.workspace.tenant_id {
 		return Err(Error::Invalid("Workspace identity is immutable".into()));
 	}
-	directory::save(tx, before, state, now).await?;
-	identity::save(tx, before, state).await?;
-	definitions::save(tx, before, state, metadata.agent).await?;
+	if state.workspace != before.workspace {
+		tenants::workspace_row(&state.workspace).put(tx).await?;
+	}
+	for (person, member) in &state.members {
+		if !before.members.contains_key(person) {
+			tenants::workspace_member_row(tenant, member)
+				.add(tx)
+				.await?;
+		}
+	}
 	Box::pin(resources::save(tx, before, state, &metadata.resources, now)).await?;
+	metadata.tasks.concurrency = resources::started_limits(before, state, &metadata.resources);
 	Box::pin(tasks_db::save(tx, before, state, metadata.tasks, now)).await?;
-	directory::remove_members(tx, before, state).await
+	for (person, member) in &before.members {
+		// Whoever left the Tenant has lost the row with that.
+		if !state.members.contains_key(person) {
+			tenants::workspace_member_row(tenant, member)
+				.remove(tx)
+				.await?;
+		}
+	}
+	Ok(())
 }
 #[async_trait::async_trait]
 impl WorkspaceRepository for Store {
@@ -140,11 +237,19 @@ impl WorkspaceRepository for Store {
 		workspace: WorkspaceId,
 		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
-		let scope = DatabaseScope::of(workspace);
+		let scope = self.scope(outside, workspace).await?;
+		let tenant = scope
+			.tenant()
+			.map(TenantId::from)
+			.ok_or_else(|| Error::Internal("A Workspace scope without a Tenant".into()))?;
 		let (output, revoked) = self
 			.pool
 			.atomic_with(outside, &scope, async move |tx| {
 				use crate::database::lock_order::{self, SortedIds};
+				tenants::lock_tenant(tx, tenant).await?;
+				// What the siblings count, read before this Workspace takes a lock of its own.
+				let asked_at = clock(tx).await?;
+				let mut spending = tenants::spending(tx, asked_at).await?;
 				lock_workspace(tx, workspace).await?;
 				let task_ids = Tasks::objects()
 					.filter(Tasks::field_workspace_id().eq(workspace.get()))
@@ -158,8 +263,12 @@ impl WorkspaceRepository for Store {
 				)
 				.await?;
 				let (mut state, metadata) = Box::pin(load(tx, workspace)).await?;
-				let before = state.clone();
 				let now = clock(tx).await?;
+				if BudgetMonth::of(now) != BudgetMonth::of(asked_at) {
+					spending = tenants::spending(tx, now).await?;
+				}
+				state.share_tenant_spending(spending, now);
+				let before = state.clone();
 				let output = change(&mut state, now)?;
 				if let Some(limits) = &self.limits {
 					limits.admit(tx, &before, &state, now).await?;

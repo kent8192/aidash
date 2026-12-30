@@ -1,96 +1,386 @@
-//! Pins chosen by a person. Connection credentials and provider endpoints
-//! never come from a client-supplied model configuration.
+//! Models, Skills and Agents of the Tenant Registry, and what a Workspace may use of them
+//! (ADR 0282, ADR 0288).
+//!
+//! Provider endpoints and credentials never come from a client.
 use super::*;
-use crate::{
-	models::{Plugins, WorkspaceAgents},
-	store,
-};
 use aidash_application::{
-	coordination::WorkspaceState,
-	definitions::{SavedAgent, WorkspaceModel, WorkspaceSkill},
+	Error as AppError, Result as AppResult,
+	ports::TenantRepository,
+	registry::{AgentDraft, ModelDraft, SkillDraft, TenantAgent, TenantModel, TenantSkill},
+	tenants::TenantState,
 };
 use aidash_domain::{
-	ids::ConnectionId,
-	task::{AgentRef, specialist::NewSpecialist},
+	AgentEngine, ForbiddenReason, TenantId,
+	ids::PluginId,
+	registry::{Entry, Localized},
+	task::{
+		AgentRef,
+		specialist::{NewSpecialist, WorkingSet},
+	},
 };
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-fn model(m: &WorkspaceModel) -> Value {
-	let source = match m.connection_id {
-		Some(id) => json!({"kind":"connection","connection_id":id}),
-		None => json!({"kind":"chatgpt_plan"}),
-	};
-	json!({"id":m.id,"version":"1","slug":m.definition.model_id,"label":m.name,"provider":m.definition.provider,"source":source})
+fn model(m: &TenantModel) -> Value {
+	json!({
+		"id": m.id,
+		"version": "1",
+		"slug": m.definition.model_id,
+		"label": m.name,
+		"provider": m.definition.provider,
+		"source": m.source(),
+	})
 }
-fn skill(s: &WorkspaceSkill) -> Value {
-	json!({"id":s.id,"version":s.definition.version,"name":s.definition.name.values().next(),
-        "description":s.definition.description.values().next(),"created_at":s.created_at})
+
+fn skill(s: &TenantSkill) -> Value {
+	json!({
+		"id": s.id,
+		"version": s.definition.version,
+		"name": s.definition.name.values().next(),
+		"description": s.definition.description.values().next(),
+		"instructions": s.definition.config["instructions"],
+		"created_at": s.created_at,
+	})
 }
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Agent {
-	name: String,
-	#[serde(default)]
-	description: String,
-	instructions: String,
-	model_id: Uuid,
-	#[serde(default)]
-	skill_ids: Vec<Uuid>,
-	#[serde(default)]
-	plugin_ids: Vec<Uuid>,
-	#[serde(default)]
-	removed_default_tools: Vec<String>,
-}
-fn agent(state: &WorkspaceState, a: &SavedAgent, meta: Option<&Value>) -> Value {
+
+fn agent(a: &TenantAgent, skills: &BTreeMap<String, TenantSkill>) -> Value {
 	let d = &a.definition;
-	let model = d
-		.uses
-		.models
-		.iter()
-		.next()
-		.and_then(|k| state.models.get(k));
-	let skills = d
+	let model_id = match &d.engine {
+		AgentEngine::InternalModel { model_id } => Some(model_id),
+		AgentEngine::ExternalAcp { .. } => None,
+	};
+	let skill_ids: Vec<_> = d
 		.uses
 		.skills
 		.iter()
-		.filter_map(|k| state.skills.get(k).map(|s| s.id))
-		.collect::<Vec<_>>();
-	let mut data = json!({"id":d.agent.agent_id,"version":d.agent.agent_version,"name":d.name,
-        "description":"","instructions":d.instructions,"model_id":model.map(|m|m.id),"skill_ids":skills,
-        "plugin_ids":d.uses.plugins,"removed_default_tools":[],"created_at":a.created_at});
-	if let Some(extra) = meta {
-		for key in ["description", "removed_default_tools"] {
-			if let Some(value) = extra.get(key) {
-				data[key] = value.clone()
-			}
+		.filter_map(|key| skills.get(key).map(|skill| skill.id))
+		.collect();
+	json!({
+		"id": d.agent.agent_id,
+		"version": d.agent.agent_version,
+		"name": d.name,
+		"description": a.description,
+		"instructions": d.instructions,
+		"engine": d.engine,
+		"model_id": model_id,
+		"skill_ids": skill_ids,
+		"plugin_ids": d.uses.plugins,
+		"removed_default_tools": a.removed_default_tools,
+		"created_at": a.created_at,
+	})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillPatch {
+	name: Option<String>,
+	description: Option<String>,
+	instructions: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentPatch {
+	name: Option<String>,
+	description: Option<String>,
+	instructions: Option<String>,
+	engine: Option<AgentEngine>,
+	skill_ids: Option<Vec<Uuid>>,
+	plugin_ids: Option<Vec<PluginId>>,
+	removed_default_tools: Option<BTreeSet<String>>,
+}
+
+/// A definition that names something the Tenant does not have, or that a Shared Tenant cannot pay
+/// for, is one that its author can correct.
+fn wrong_definition(error: AppError) -> AppError {
+	match error {
+		AppError::NotFound(what) => AppError::Unprocessable(format!("{what} is not available")),
+		AppError::ForbiddenBecause(ForbiddenReason::WrongScope)
+		| AppError::Domain(aidash_domain::Error::ForbiddenBecause(ForbiddenReason::WrongScope)) => {
+			AppError::Unprocessable(
+				"The definition needs a Connection of this Tenant that allows inference".into(),
+			)
 		}
+		AppError::Invalid(reason) | AppError::Domain(aidash_domain::Error::Invalid(reason)) => {
+			AppError::Unprocessable(reason)
+		}
+		other => other,
 	}
-	data
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Source {
-	Connection { connection_id: ConnectionId },
-	ChatgptPlan,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NewModel {
-	slug: String,
-	label: String,
-	source: Source,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NewSkill {
-	name: String,
-	description: String,
-	instructions: String,
+/// The next version of a Skill, under the same id even if it gets another name.
+fn change_skill(
+	state: &mut TenantState,
+	person: IdentityId,
+	id: Uuid,
+	patch: SkillPatch,
+	now: DateTime<Utc>,
+) -> AppResult<Value> {
+	let former = state
+		.registry
+		.skills
+		.values()
+		.find(|skill| skill.id == id && skill.enabled)
+		.map(|skill| skill.definition.clone())
+		.ok_or_else(|| AppError::NotFound("Skill".into()))?;
+	let mut version = state
+		.registry
+		.skills
+		.values()
+		.filter(|skill| skill.definition.id == former.id)
+		.filter_map(|skill| semver::Version::parse(&skill.definition.version).ok())
+		.max()
+		.ok_or_else(|| AppError::Conflict("the Skill's version cannot be raised".into()))?;
+	version.minor += 1;
+	version.patch = 0;
+	let localized = |text: String| Localized::from([("en".to_owned(), text)]);
+	let mut next = Entry {
+		version: version.to_string(),
+		..former
+	};
+	if let Some(name) = patch.name {
+		next.name = localized(name.trim().to_owned());
+	}
+	if let Some(description) = patch.description {
+		next.description = localized(description);
+	}
+	if let Some(instructions) = patch.instructions {
+		next.config["instructions"] = json!(instructions);
+	}
+	state
+		.save_skill(person, next, now)
+		.map(|saved| skill(&saved))
+		.map_err(wrong_definition)
 }
 
+/// The next version of an Agent. Tasks go on with the one that they pinned.
+fn change_agent(
+	state: &mut TenantState,
+	person: IdentityId,
+	id: &str,
+	patch: AgentPatch,
+	now: DateTime<Utc>,
+) -> AppResult<AgentRef> {
+	let former = state
+		.registry
+		.current_agents()
+		.into_iter()
+		.find(|agent| agent.definition.agent.agent_id == id)
+		.cloned()
+		.ok_or_else(|| AppError::NotFound("Agent".into()))?;
+	let mut number = former
+		.definition
+		.agent
+		.agent_version
+		.parse::<u64>()
+		.map_or(2, |version| version + 1);
+	let mut pin = former.definition.agent.clone();
+	loop {
+		pin.agent_version = number.to_string();
+		if !state.registry.agents.contains_key(&pin) {
+			break;
+		}
+		number += 1;
+	}
+	let change = |state: &mut TenantState| {
+		let mut uses: WorkingSet = former.definition.uses.clone();
+		if let Some(skills) = patch.skill_ids {
+			uses.skills = skills
+				.into_iter()
+				.map(|id| {
+					state
+						.registry
+						.skills
+						.iter()
+						.find(|(_, skill)| skill.id == id && skill.enabled)
+						.map(|(key, _)| key.clone())
+						.ok_or_else(|| AppError::NotFound(format!("Skill {id}")))
+				})
+				.collect::<AppResult<_>>()?;
+		}
+		if let Some(plugins) = patch.plugin_ids {
+			uses.plugins = plugins.iter().map(PluginId::to_string).collect();
+		}
+		let engine = match patch.engine {
+			Some(engine) => {
+				let pays = |engine: &AgentEngine| match engine {
+					AgentEngine::InternalModel { model_id } => state
+						.registry
+						.models
+						.get(model_id)
+						.and_then(|model| model.connection_id),
+					AgentEngine::ExternalAcp { connection_id, .. } => *connection_id,
+				};
+				// The Connection of the former engine came with it, and leaves with it.
+				if let Some(former) = pays(&former.definition.engine) {
+					uses.connections.remove(&former);
+				}
+				uses.connections.extend(pays(&engine));
+				engine
+			}
+			None => former.definition.engine.clone(),
+		};
+		state.register_agent(
+			person,
+			NewSpecialist {
+				agent: pin,
+				name: patch
+					.name
+					.map_or_else(|| former.definition.name.clone(), |n| n.trim().to_owned()),
+				instructions: patch
+					.instructions
+					.unwrap_or_else(|| former.definition.instructions.clone()),
+				engine,
+				uses,
+			},
+			now,
+		)
+	};
+	let pin = change(state).map_err(wrong_definition)?;
+	let saved = state
+		.registry
+		.agents
+		.get_mut(&pin)
+		.ok_or_else(|| AppError::Internal("Missing saved Agent".into()))?;
+	saved.description = patch.description.unwrap_or(former.description);
+	saved.removed_default_tools = patch
+		.removed_default_tools
+		.unwrap_or(former.removed_default_tools);
+	Ok(pin)
+}
+
+enum Change {
+	Models,
+	Skills,
+	Agents,
+	NewModel(ModelDraft),
+	NewSkill(SkillDraft),
+	NewAgent(AgentDraft),
+	Skill(Uuid, SkillPatch),
+	Agent(String, AgentPatch),
+	NoModel(Uuid),
+	NoSkill(Uuid),
+	NoAgent(String),
+}
+
+/// `models`, `skills` and `agents` of `/api/tenants/{tenant}`. Everyone in the Tenant reads them.
 pub(super) async fn handle(
+	store: &Store,
+	outside: &mut OutsideTx,
+	person: IdentityId,
+	tenant: TenantId,
+	path: &[&str],
+	req: &Request,
+) -> Result<Reply> {
+	let body = || -> Result<Value> { Ok(serde_json::from_slice(&req.body)?) };
+	fn typed<T: serde::de::DeserializeOwned>(body: Value) -> Result<T> {
+		serde_json::from_value(body).map_err(|error| Error::Unprocessable(error.to_string()))
+	}
+	let id = |text: &str| Uuid::parse_str(text).map_err(|_| Error::Invalid("invalid id".into()));
+	let change = match (req.method.as_str(), path) {
+		("GET", ["models"]) => Change::Models,
+		("GET", ["skills"]) => Change::Skills,
+		("GET", ["agents"]) => Change::Agents,
+		("POST", ["models"]) => Change::NewModel(typed(body()?)?),
+		("POST", ["skills"]) => Change::NewSkill(typed(body()?)?),
+		("POST", ["agents"]) => Change::NewAgent(typed(body()?)?),
+		("PATCH", ["skills", skill]) => Change::Skill(id(skill)?, typed(body()?)?),
+		("PATCH", ["agents", agent]) => Change::Agent((*agent).to_owned(), typed(body()?)?),
+		("DELETE", ["models", model]) => Change::NoModel(id(model)?),
+		("DELETE", ["skills", skill]) => Change::NoSkill(id(skill)?),
+		("DELETE", ["agents", agent]) => Change::NoAgent((*agent).to_owned()),
+		_ => return Err(absent()),
+	};
+	let value = store
+		.transact_tenant(outside, tenant, move |state, now| {
+			let by = state.access(person)?;
+			if !matches!(change, Change::Models | Change::Skills | Change::Agents) {
+				by.require_administrator(tenant)?;
+			}
+			let saved = |state: &TenantState, pin: &AgentRef| {
+				agent(&state.registry.agents[pin], &state.registry.skills)
+			};
+			Ok(match change {
+				Change::Models => {
+					let models = state.registry.models.values().filter(|m| m.enabled);
+					json!({"models": models.map(model).collect::<Vec<_>>()})
+				}
+				Change::Skills => {
+					let skills = state.registry.current_skills();
+					json!(skills.into_iter().map(skill).collect::<Vec<_>>())
+				}
+				Change::Agents => {
+					let agents = state.registry.current_agents();
+					json!(
+						agents
+							.into_iter()
+							.map(|a| agent(a, &state.registry.skills))
+							.collect::<Vec<_>>()
+					)
+				}
+				Change::NewModel(draft) => model(
+					&state
+						.save_model(person, &draft, now)
+						.map_err(wrong_definition)?,
+				),
+				Change::NewSkill(draft) => skill(
+					&state
+						.write_skill(person, draft, now)
+						.map_err(wrong_definition)?,
+				),
+				Change::NewAgent(draft) => {
+					let pin = state
+						.save_agent(person, draft, now)
+						.map_err(wrong_definition)?;
+					saved(state, &pin)
+				}
+				Change::Skill(id, patch) => change_skill(state, person, id, patch, now)?,
+				Change::Agent(id, patch) => {
+					let pin = change_agent(state, person, &id, patch, now)?;
+					saved(state, &pin)
+				}
+				Change::NoModel(id) => {
+					state.disable_model(person, id)?;
+					Value::Null
+				}
+				Change::NoSkill(id) => {
+					// An earlier version would come back if it stayed.
+					let named = state
+						.registry
+						.skills
+						.values()
+						.find(|skill| skill.id == id)
+						.map(|skill| skill.definition.id.clone())
+						.ok_or_else(|| AppError::NotFound("Skill".into()))?;
+					let versions: Vec<_> = state
+						.registry
+						.skills
+						.values()
+						.filter(|skill| skill.definition.id == named && skill.enabled)
+						.map(|skill| skill.id)
+						.collect();
+					for version in versions {
+						state.disable_skill(person, version)?;
+					}
+					Value::Null
+				}
+				Change::NoAgent(id) => {
+					state.remove_agent(person, &id)?;
+					Value::Null
+				}
+			})
+		})
+		.await?;
+	if value.is_null() {
+		return Ok(Reply::empty(StatusCode::NO_CONTENT));
+	}
+	Reply::json(value)
+}
+
+/// What the Runs of one Workspace may use, for whoever starts a Task there.
+pub(super) async fn mirror(
 	store: &Store,
 	outside: &mut OutsideTx,
 	by: &Actor,
@@ -98,77 +388,51 @@ pub(super) async fn handle(
 	path: &[&str],
 	req: &Request,
 ) -> Result<Reply> {
-	let body = req.json()?;
-	let person = by.person;
-	store.pool.atomic_with(outside,&database::scope::DatabaseScope::of(ws),async move |tx|{
-        let now=crate::lock_workspace(tx,ws).await?;
-        let (mut state,mut meta)=Box::pin(store::load(tx,ws)).await?;
-        state.access(person)?;
-        if let Some(auth)=by.run{state.participant(auth,now)?;}
-        let before=state.clone();
-
-        let value=match (req.method.as_str(),path){
-            ("GET",["models"])=>json!({"models":state.models.values().map(model).collect::<Vec<_>>()}),
-            ("GET",["skills"])=>json!(state.skills.values().map(skill).collect::<Vec<_>>()),
-            ("GET",["agents"])=>{
-                let rows=WorkspaceAgents::rows(tx,ws.get()).await?;
-                json!(state.agents.values().map(|a|agent(&state,a,rows.iter().find(|r|r.id==a.id).map(|r|&r.definition))).collect::<Vec<_>>())
-            }
-            ("POST",["models"])=>{
-                let input:NewModel=serde_json::from_value(body)?;
-                let mut config=json!({"model_id":input.slug,"modalities":["text"],"context_window":128000,"provider_max_output_tokens":16384,"cost":{}});
-                let id=match input.source {
-                    Source::ChatgptPlan=>{
-                        config["provider"]=json!("chatgpt");
-                        config["plan_connection"]=json!("chatgpt");
-                        config["endpoint"]=json!(aidash_domain::provider_credentials::Provider::Chatgpt.base_url());
-                        None
-                    }
-                    Source::Connection{connection_id}=>{
-                        let c=state.connections.iter().find(|c|c.connection_id==connection_id&&c.revoked_at.is_none()).ok_or_else(|| Error::Unprocessable("invalid reference".into()))?;
-                        if !c.destinations.contains("openrouter.ai"){return Err(denied())}
-                        config["provider"]=json!("openrouter");
-                        config["provider_credential"]=json!("openrouter");
-                        config["endpoint"]=json!("https://openrouter.ai/api/v1");
-                        Some(connection_id)
-                    }
-                };
-                model(&state.register_model(person,input.label,serde_json::from_value(config)?,id,now)?)
-            }
-            ("POST",["skills"])=>{
-                let s:NewSkill=serde_json::from_value(body)?;
-                let d=serde_json::from_value(json!({"id":Uuid::new_v4(),"version":"1.0.0","kind":"skill","name":{"en":s.name},
-                    "description":{"en":s.description},"config":{"instructions":s.instructions}}))?;
-                skill(&state.save_skill(person,d,now)?)
-            }
-            ("POST",["agents"])=>{
-                let a:Agent=serde_json::from_value(body)?;
-                let selected=state.models.values().find(|m|m.id==a.model_id && m.enabled).ok_or_else(|| Error::Unprocessable("invalid reference".into()))?;
-                let mut uses=aidash_domain::task::specialist::WorkingSet::default();
-                uses.models.insert(selected.name.clone());
-                uses.connections.extend(selected.connection_id);
-                for id in a.skill_ids{
-                    let (key,_)=state.skills.iter().find(|(_,s)|s.id==id && s.enabled).ok_or_else(|| Error::Unprocessable("invalid reference".into()))?;
-                    uses.skills.insert(key.clone());
-                }
-                let plugins=Plugins::rows(tx,ws.get()).await?;
-                for id in a.plugin_ids{
-                    if !plugins.iter().any(|p|p.id==id&&p.enabled){return Err(Error::Unprocessable("Plugin is missing or disabled".into()))}
-                    uses.plugins.insert(id.to_string());
-                }
-                let agent_id=Uuid::new_v4().to_string();
-                let pin=state.register_agent(person,NewSpecialist{agent:AgentRef{agent_id,agent_version:"1".into()},name:a.name,instructions:a.instructions,uses},now)?;
-                let extra=json!({"description":a.description,"removed_default_tools":a.removed_default_tools});
-                let row=&state.agents[&pin];
-                let data=agent(&state,row,Some(&extra));
-                meta.agent=Some((row.id,extra));
-                data
-            }
-            _=>return Err(absent()),
-        };
-        if req.method=="POST" {
-            Box::pin(store::save(tx,&before,&state,meta,now)).await?;
-        }
-        Reply::json(value)
-    }).await
+	let what = match (req.method.as_str(), path) {
+		("GET", [what]) => (*what).to_owned(),
+		_ => return Err(absent()),
+	};
+	let (person, run) = (by.person, by.run);
+	let value = store
+		.transact(outside, ws, move |state, now| {
+			state.access(person)?;
+			if let Some(run) = run {
+				state.participant(run, now)?;
+			}
+			let registry = &state.registry;
+			Ok(match what.as_str() {
+				"connections" => json!(tenants::connections(
+					registry.connections.values(),
+					&state.workspace
+				)),
+				"models" => {
+					let here = |m: &&TenantModel| {
+						m.enabled
+							&& m.connection_id.is_none_or(|id| {
+								registry
+									.connection(id)
+									.is_ok_and(|c| c.scope.for_workspace(&state.workspace).is_ok())
+							})
+					};
+					let models = registry.models.values().filter(here);
+					json!({"models": models.map(model).collect::<Vec<_>>()})
+				}
+				"skills" => {
+					let skills = registry.current_skills();
+					json!(skills.into_iter().map(skill).collect::<Vec<_>>())
+				}
+				"agents" => {
+					let agents = state.offered_agents();
+					json!(
+						agents
+							.into_iter()
+							.map(|a| agent(a, &registry.skills))
+							.collect::<Vec<_>>()
+					)
+				}
+				_ => return Err(AppError::NotFound("Workspace route".into())),
+			})
+		})
+		.await?;
+	Reply::json(value)
 }

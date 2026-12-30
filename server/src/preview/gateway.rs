@@ -6,7 +6,7 @@ impl Gateway {
 	async fn page(&self, outside: &mut OutsideTx, host: &str, cookie: &str) -> Result<api::Page> {
 		let permit = self.permit(outside, host, cookie, false).await?;
 		let ws = permit.ws;
-		let scope = DatabaseScope::of(ws);
+		let scope = self.store.scope(outside, ws).await?;
 		let bytes = remote::read(&self.store, outside, &permit).await?.bytes;
 		// I/O can race removal of the viewer or withdrawal of the version.
 		self.store
@@ -33,8 +33,7 @@ impl Gateway {
 		let ws = self.workspace(outside, cookie).await?;
 		let (proxy, stopped) = self
 			.store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+			.workspace_tx(outside, ws, async |tx| {
 				let grant = self.grant(tx, ws, host, cookie).await?;
 				let now = crate::lock_workspace(tx, ws).await?;
 				grant.verify_active(now)?;
@@ -95,8 +94,7 @@ impl api::Authority for Gateway {
 		Ok(database::run_owner(database::run_root(async |outside| {
 			let ws = self.workspace(outside, ticket).await?;
 			self.store
-				.pool
-				.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+				.workspace_tx(outside, ws, async |tx| {
 					let grant = self.grant(tx, ws, host, ticket).await?;
 					let now = crate::lock_workspace(tx, ws).await?;
 					grant.verify_active(now)?;
@@ -141,8 +139,7 @@ impl api::Authority for Gateway {
 	async fn served(&self, ws: WorkspaceId, session: Uuid, bytes: u64) -> app::Result<()> {
 		Ok(database::run_owner(database::run_root(async |outside| {
 			self.store
-				.pool
-				.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+				.workspace_tx(outside, ws, async |tx| {
 					tickets::Grant::account(tx, ws, session, bytes).await
 				})
 				.await

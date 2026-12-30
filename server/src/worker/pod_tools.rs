@@ -1,10 +1,9 @@
 //! gVisor ExecutionPod command, Python, and enabled Plugin stdio MCP adapters for a leased Run.
-use super::{binding, scratch};
+use super::{binding::plugin_package, scratch};
 use crate::Store;
 use aidash_application::{
 	Error, OutsideTx, Result,
 	plugin_stdio::StdioSessions,
-	plugins::PluginRepository,
 	ports::{
 		WorkspaceRepository,
 		tools::{PluginServer, SessionScope, StdioPluginHost, StdioPluginSessions},
@@ -12,7 +11,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	ForbiddenReason, RunAuthority, RunKind, TaskRun,
-	agent_plugin::{LoadedPlugin, McpServer, PluginFile, schema_digest},
+	agent_plugin::{McpServer, PluginFile, schema_digest},
 	ids::PluginId,
 	provider::ToolSpec,
 };
@@ -42,6 +41,8 @@ fn denied() -> Error {
 	Error::ForbiddenBecause(ForbiddenReason::WrongScope)
 }
 
+/// Size and SHA-256 by path.
+type Inventory = BTreeMap<String, (u64, String)>;
 type LocalFiles = Vec<(String, Vec<u8>, String)>;
 
 fn walk_local_dir(root: &Path, current: &Path, out: &mut LocalFiles) -> Result<()> {
@@ -120,50 +121,87 @@ async fn live_lease(
 		.await
 }
 
+/// Every file in the Pod's Scratch Space. The Runner answers in pages, and only the whole list can
+/// tell that a file is gone.
+async fn remote_files(
+	store: &Store,
+	outside: &mut OutsideTx,
+	runner: &crate::registry::Runner,
+	auth: RunAuthority,
+	judge: bool,
+) -> Result<Inventory> {
+	let mut files = Inventory::new();
+	let mut after = None;
+	loop {
+		let lease = live_lease(store, outside, auth, judge).await?;
+		let page = runner
+			.http
+			.pod(&lease)
+			.file_manifest(
+				outside,
+				&FileManifestRequest {
+					scratch_space_id: auth.run_id.to_string(),
+					root: ".".into(),
+					ignore_files: vec![],
+					exclude: vec![".aidash/**".into()],
+					include: vec![],
+					max_files: None,
+					after: after.clone(),
+					missing_ok: true,
+				},
+			)
+			.await?;
+		let last = page.files.last().map(|file| file.path.clone());
+		for file in page.files {
+			let path = file.path.trim_start_matches("./").to_owned();
+			files.insert(path, (file.size, file.sha256));
+		}
+		if !page.truncated {
+			return Ok(files);
+		}
+		if last.is_none() || last == after {
+			return Err(Error::Conflict("Incomplete file list of the Pod".into()));
+		}
+		after = last;
+	}
+}
+
+/// Whether the Runner lists `path`, so that a file missing from its list is gone.
+fn is_listed(path: &str) -> bool {
+	let mut parts = path.split('/');
+	!path.is_empty()
+		&& !parts
+			.clone()
+			.next()
+			.is_some_and(|part| part.eq_ignore_ascii_case(".aidash"))
+		&& !parts.any(|part| part == ".git")
+}
+
+async fn local_files(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+) -> Result<LocalFiles> {
+	let root = scratch::volume(store, outside, auth).await?;
+	outside
+		.exclusive(async || {
+			tokio::task::spawn_blocking(move || collect_local_files(&root))
+				.await
+				.map_err(|err| Error::Port(Box::new(err)))?
+		})
+		.await
+}
+
 async fn sync_to_pod(
 	store: &Store,
 	outside: &mut OutsideTx,
 	runner: &crate::registry::Runner,
 	auth: RunAuthority,
 	judge: bool,
-) -> Result<BTreeMap<String, (u64, String)>> {
-	let root = scratch::volume(store, outside, auth).await?;
-	let local = outside
-		.exclusive(async || {
-			tokio::task::spawn_blocking(move || collect_local_files(&root))
-				.await
-				.map_err(|err| Error::Port(Box::new(err)))?
-		})
-		.await?;
-	let lease = live_lease(store, outside, auth, judge).await?;
-	let run = auth.run_id.get().to_string();
-	let remote = runner
-		.http
-		.pod(&lease)
-		.file_manifest(
-			outside,
-			&FileManifestRequest {
-				scratch_space_id: run.clone(),
-				root: ".".into(),
-				ignore_files: vec![],
-				exclude: vec![".aidash/**".into()],
-				include: vec![],
-				max_files: None,
-				after: None,
-				missing_ok: true,
-			},
-		)
-		.await?;
-	let mut known: BTreeMap<String, (u64, String)> = remote
-		.files
-		.into_iter()
-		.map(|f| {
-			(
-				f.path.trim_start_matches("./").to_owned(),
-				(f.size, f.sha256),
-			)
-		})
-		.collect();
+) -> Result<Inventory> {
+	let local = local_files(store, outside, auth).await?;
+	let run = auth.run_id.to_string();
+	let mut known = remote_files(store, outside, runner, auth, judge).await?;
 	for (path, bytes, sha256) in local {
 		let size = bytes.len() as u64;
 		if known.get(&path) == Some(&(size, sha256.clone())) {
@@ -209,37 +247,31 @@ async fn sync_from_pod(
 	runner: &crate::registry::Runner,
 	auth: RunAuthority,
 	judge: bool,
-	known: &BTreeMap<String, (u64, String)>,
+	known: &Inventory,
 ) -> Result<()> {
-	let lease = live_lease(store, outside, auth, judge).await?;
-	let run = auth.run_id.get().to_string();
-	let remote = runner
-		.http
-		.pod(&lease)
-		.file_manifest(
-			outside,
-			&FileManifestRequest {
-				scratch_space_id: run.clone(),
-				root: ".".into(),
-				ignore_files: vec![],
-				exclude: vec![".aidash/**".into()],
-				include: vec![],
-				max_files: None,
-				after: None,
-				missing_ok: true,
-			},
-		)
-		.await?;
-	for file in remote.files {
-		let path = file.path.trim_start_matches("./").to_owned();
-		if path.is_empty()
-			|| path.starts_with(".aidash")
-			|| file.size > MAX_SYNC_FILE_BYTES
-			|| known.get(&path) == Some(&(file.size, file.sha256.clone()))
+	let run = auth.run_id.to_string();
+	let remote = remote_files(store, outside, runner, auth, judge).await?;
+	// Before anything is saved, because a directory may have taken the place of a file. A file that
+	// grew too large to copy goes too: its former content must not come back into the Pod.
+	let stale = known
+		.keys()
+		.filter(|path| {
+			is_listed(path)
+				&& remote
+					.get(*path)
+					.is_none_or(|(size, _)| *size > MAX_SYNC_FILE_BYTES)
+		})
+		.cloned()
+		.collect();
+	scratch::remove(store, outside, auth, stale).await?;
+	for (path, (size, sha256)) in remote {
+		if !is_listed(&path)
+			|| size > MAX_SYNC_FILE_BYTES
+			|| known.get(&path) == Some(&(size, sha256))
 		{
 			continue;
 		}
-		let mut bytes = Vec::with_capacity(file.size as usize);
+		let mut bytes = Vec::with_capacity(size as usize);
 		let mut offset = 0u64;
 		loop {
 			let lease = live_lease(store, outside, auth, judge).await?;
@@ -326,7 +358,16 @@ pub(super) async fn execute_command(
 	let (known, mut result) = if recovering {
 		let lease = live_lease(store, outside, auth, judge).await?;
 		match runner.http.pod(&lease).result(outside, &op_id).await {
-			Ok(existing) => (BTreeMap::new(), existing),
+			// The command got every local file before it started, so one that the Pod has no more was
+			// deleted by it.
+			Ok(existing) => {
+				let known = local_files(store, outside, auth)
+					.await?
+					.into_iter()
+					.map(|(path, bytes, sha256)| (path, (bytes.len() as u64, sha256)))
+					.collect();
+				(known, existing)
+			}
 			Err(_) => {
 				let known = sync_to_pod(store, outside, &runner, auth, judge).await?;
 				let lease = live_lease(store, outside, auth, judge).await?;
@@ -450,7 +491,7 @@ impl PluginAccess for RunPluginAccess {
 			.store
 			.transact(outside, auth.workspace_id, move |state, now| {
 				let run = state.participant(auth, now)?.clone();
-				if !binding::agent(state, &run)?.1.plugins.contains(&id_str) {
+				if !state.definition(&run)?.agent.uses.plugins.contains(&id_str) {
 					return Err(denied());
 				}
 				let expires_at = run
@@ -460,7 +501,7 @@ impl PluginAccess for RunPluginAccess {
 				Ok((run, crate::registry::pod_lease_at(scope, expires_at)))
 			})
 			.await?;
-		let loaded = binding::package(&self.store, outside, &run_row, self.plugin_id).await?;
+		let (loaded, _) = plugin_package(&self.store, outside, &run_row, self.plugin_id).await?;
 		if loaded.manifest.name != server.plugin
 			|| loaded.digest != server.digest
 			|| !loaded.servers.contains_key(&server.server)
@@ -498,32 +539,6 @@ pub(super) fn mcp_tool_name(server: &str, tool: &str) -> String {
 		let hash = format!("{:x}", Sha256::digest(candidate.as_bytes()));
 		format!("{}_{}", &candidate[..55], &hash[..8])
 	}
-}
-
-async fn plugin_files(
-	store: &Store,
-	outside: &mut OutsideTx,
-	run: &TaskRun,
-	id: PluginId,
-) -> Result<(LoadedPlugin, Vec<PluginFile>)> {
-	let auth = run.authority();
-	let by = aidash_domain::task::Actor::Run(run, &auth);
-	let plugin = PluginRepository::get(store, run.workspace_id, by, id).await?;
-	if plugin.id != id
-		|| plugin.workspace_id != run.workspace_id
-		|| !plugin.enabled
-		|| plugin.saved_by.is_none()
-	{
-		return Err(denied());
-	}
-	let files = store.pinned_files(outside, by, &plugin).await?;
-	let loaded = aidash_domain::agent_plugin::load(&files).map_err(aidash_domain::Error::from)?;
-	if aidash_domain::agent_plugin::AgentPluginRef::of(&loaded, &plugin.package.source)
-		!= plugin.package
-	{
-		return Err(denied());
-	}
-	Ok((loaded, files))
 }
 
 async fn sessions_for(
@@ -574,7 +589,7 @@ pub(super) async fn list_plugin_mcp_tools(
 	run: &TaskRun,
 	plugin_id: PluginId,
 ) -> Result<Vec<ToolSpec>> {
-	let (loaded, files) = plugin_files(store, outside, run, plugin_id).await?;
+	let (loaded, files) = plugin_package(store, outside, run, plugin_id).await?;
 	let has_stdio = loaded
 		.servers
 		.values()
@@ -629,12 +644,17 @@ pub(super) async fn call_plugin_mcp_tool(
 	let plugin_ids = store
 		.transact(outside, auth.workspace_id, move |state, now| {
 			let current = state.participant(auth, now)?;
-			Ok(binding::agent(state, current)?.1.plugins.clone())
+			Ok(state.definition(current)?.agent.uses.plugins)
 		})
 		.await?;
 	for raw_id in plugin_ids {
 		let plugin_id: PluginId = raw_id.parse().map_err(|_| denied())?;
-		let (loaded, files) = plugin_files(store, outside, run, plugin_id).await?;
+		let (loaded, files) = match plugin_package(store, outside, run, plugin_id).await {
+			Ok(package) => package,
+			// An Administrator turned it off, or removed it.
+			Err(Error::NotFound(_)) => continue,
+			Err(error) => return Err(error),
+		};
 		let Some(sessions) = sessions_for(store, auth, plugin_id, files).await? else {
 			continue;
 		};
@@ -728,5 +748,145 @@ mod tests {
 			pod_ensure_target(Some(expected_gen1), &gen2, &PluginAction::Check),
 			Some(expected_gen2)
 		);
+	}
+
+	/// The Scratch Space of one Pod, which lists two files at a time.
+	#[derive(Default)]
+	struct Pod(Mutex<BTreeMap<String, Vec<u8>>>);
+
+	impl Pod {
+		const PAGE: usize = 2;
+
+		fn answer(&self, action: &str, ask: &Value) -> Value {
+			let mut files = self.0.lock().unwrap();
+			match action {
+				"manifest" => {
+					let after = ask["after"].as_str().unwrap_or_default();
+					let mut left = files.iter().filter(|(path, _)| path.as_str() > after);
+					let page: Vec<_> = left
+						.by_ref()
+						.take(Self::PAGE)
+						.map(|(path, bytes)| {
+							let sha256 = format!("{:x}", Sha256::digest(bytes));
+							json!({"path": path, "size": bytes.len(), "sha256": sha256})
+						})
+						.collect();
+					json!({"files": page, "skipped_symlinks": [], "truncated": left.next().is_some()})
+				}
+				"write" => {
+					let bytes = STANDARD.decode(ask["data"].as_str().unwrap()).unwrap();
+					let size = bytes.len();
+					assert_eq!((&ask["offset"], &ask["final"]), (&json!(0), &json!(true)));
+					files.insert(ask["path"].as_str().unwrap().into(), bytes);
+					json!({"size": size})
+				}
+				"read" => {
+					let bytes = &files[ask["path"].as_str().unwrap()];
+					let size = bytes.len();
+					json!({"data": STANDARD.encode(bytes), "size": size, "next_offset": size, "eof": true})
+				}
+				other => panic!("unexpected {other}"),
+			}
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn pod_command_file_deletion_and_rename_remove_stale_local_scratch_files_across_paged_manifests()
+	 {
+		use crate::{database::test_root, testing::hire};
+		use aidash_domain::task::{GoalText, NewTask, TaskLimits};
+		use aidash_harness::recovery::ScratchStorage;
+		use aidash_integrations::runner::{RunnerHttp, fixture::Fixture};
+		use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+		let (_db, store, ws, person) = crate::testing::workspace().await;
+		let pod = Arc::new(Pod::default());
+		let upstream = MockServiceWorker::new();
+		for action in ["manifest", "read", "write"] {
+			let pod = pod.clone();
+			let route = regex::Regex::new(&format!("/files/{action}$")).unwrap();
+			upstream.handle(rest::post(route).respond_with(move |request| {
+				let mut ask: Value = request.body_json().unwrap();
+				if let Some(inner) = ask.get_mut("request") {
+					ask = inner.take();
+				}
+				MockResponse::json(pod.answer(action, &ask))
+			}));
+		}
+		upstream.start().await;
+		let front = Fixture::new(&upstream.url()).await;
+		let runner = crate::registry::Runner::at(RunnerHttp {
+			endpoint: front.endpoint.clone(),
+			tls: front.tls(),
+		});
+		test_root(async |outside| {
+			let agent = hire(&store, outside, ws, "writer", "Tidy the files.").await;
+			let auth = store
+				.transact(outside, ws, |state, now| {
+					let new = NewTask {
+						id: Uuid::new_v4().into(),
+						workspace_id: ws,
+						requester: person,
+						title: "Tidy".into(),
+						goal: GoalText::parse("Tidy the files.")?,
+						limits: TaskLimits {
+							initial_participants: 1,
+							..Default::default()
+						},
+						duty_event_id: None,
+					};
+					let task = state.start_task(new, &[agent], now)?;
+					let run = *state.task(task)?.runs.keys().next().unwrap();
+					state.acquire(task, run, "worker", chrono::Duration::minutes(5), now)
+				})
+				.await
+				.unwrap();
+			store.mount(outside, auth, None).await.unwrap();
+			let before = [
+				("a.txt", "a"),
+				("b/old.txt", "moves"),
+				("c.txt", "c"),
+				("d.txt", "goes"),
+				("z.txt", "last page"),
+			];
+			for (path, text) in before {
+				scratch::save(&store, outside, auth, path, text.into())
+					.await
+					.unwrap();
+			}
+			let known = sync_to_pod(&store, outside, &runner, auth, false)
+				.await
+				.unwrap();
+			assert_eq!(known.len(), before.len());
+			{
+				let mut files = pod.0.lock().unwrap();
+				assert_eq!(files.len(), before.len());
+				// rm d.txt; mv b/old.txt new.txt; echo changed > z.txt
+				files.remove("d.txt").unwrap();
+				let moved = files.remove("b/old.txt").unwrap();
+				files.insert("new.txt".into(), moved);
+				files.insert("z.txt".into(), b"changed".to_vec());
+			}
+			sync_from_pod(&store, outside, &runner, auth, false, &known)
+				.await
+				.unwrap();
+			let left: Vec<_> = local_files(&store, outside, auth)
+				.await
+				.unwrap()
+				.into_iter()
+				.map(|(path, bytes, _)| (path, String::from_utf8(bytes).unwrap()))
+				.collect();
+			let expected = [
+				("a.txt", "a"),
+				("c.txt", "c"),
+				("new.txt", "moves"),
+				("z.txt", "changed"),
+			]
+			.map(|(path, text)| (path.to_owned(), text.to_owned()));
+			assert_eq!(left, expected);
+			let root = scratch::volume(&store, outside, auth).await.unwrap();
+			assert!(!root.join("b").exists(), "the emptied directory goes too");
+		})
+		.await;
 	}
 }

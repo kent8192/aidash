@@ -1,5 +1,6 @@
 use super::*;
-use aidash_application::ports::WorkspaceRepository;
+use crate::testing::in_tenant;
+use aidash_domain::tenant::InvitedRole;
 use std::time::Duration as Wait;
 use tokio::{net::TcpListener, sync::watch, time::timeout};
 
@@ -50,18 +51,15 @@ async fn other_workspaces_read_no_events_or_event_streams_and_revocation_ends_li
 		);
 	}
 	test_root(async |outside| {
-		let token = store
-			.transact(outside, ws, |state, now| {
-				Ok(state.invite(owner, "stream-user".into(), true, now)?.1)
-			})
-			.await
-			.unwrap();
-		store
-			.transact(outside, ws, |state, now| {
-				state.accept_invitation(person, "stream-user", &token, true, now)
-			})
-			.await
-			.unwrap();
+		let token = in_tenant(&store, outside, ws, |state, now| {
+			let (_, token) = state.invite(owner, InvitedRole::Member, &[ws].into(), true, now)?;
+			Ok(token)
+		})
+		.await;
+		in_tenant(&store, outside, ws, |state, now| {
+			state.accept_invitation(person, &token, true, now)
+		})
+		.await;
 	})
 	.await;
 	assert_eq!(
@@ -78,12 +76,10 @@ async fn other_workspaces_read_no_events_or_event_streams_and_revocation_ends_li
 	assert_eq!(opened.status(), http::StatusCode::OK);
 	assert_eq!(opened.headers()["content-type"], "text/event-stream");
 	test_root(async |outside| {
-		store
-			.transact(outside, ws, |state, now| {
-				state.remove_member(owner, person, now)
-			})
-			.await
-			.unwrap();
+		in_tenant(&store, outside, ws, |state, now| {
+			state.remove_member(owner, person, now)
+		})
+		.await;
 	})
 	.await;
 	let end = timeout(Wait::from_secs(5), opened.text())
@@ -102,7 +98,7 @@ async fn other_workspaces_read_no_events_or_event_streams_and_revocation_ends_li
 }
 
 #[tokio::test]
-async fn a_browser_can_pin_a_skill_and_model_and_start_a_task_in_its_personal_workspace() {
+async fn a_browser_can_save_a_skill_a_model_and_an_agent_and_start_a_task_in_its_personal_tenant() {
 	let (_db, mut store, _, _) = crate::testing::workspace().await;
 	let provider = Provider::start().await;
 	let (session, csrf) = test_root(async |outside| {
@@ -125,7 +121,7 @@ async fn a_browser_can_pin_a_skill_and_model_and_start_a_task_in_its_personal_wo
 	})
 	.await;
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let root = format!("http://{}/api/workspaces", listener.local_addr().unwrap());
+	let root = format!("http://{}/api", listener.local_addr().unwrap());
 	let (stop, rx) = watch::channel(false);
 	let serving = tokio::spawn(crate::http::serve(store.clone(), listener, rx, false));
 	let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -145,37 +141,43 @@ async fn a_browser_can_pin_a_skill_and_model_and_start_a_task_in_its_personal_wo
 		data
 	};
 	use reqwest::Method;
-	let all = call(Method::GET, "", json!({})).await;
+	let all = call(Method::GET, "/workspaces", json!({})).await;
 	let id = all[0]["id"].as_str().unwrap();
-	assert_eq!(all[0]["kind"], "personal");
+	assert_eq!(all[0]["tenant_kind"], "personal");
+	let tenant = all[0]["tenant_id"].as_str().unwrap();
 	let skill = call(
 		Method::POST,
-		&format!("/{id}/skills"),
+		&format!("/tenants/{tenant}/skills"),
 		json!({"name":"Evidence","description":"Sources","instructions":"Cite the source"}),
 	)
 	.await;
 	let model = call(
 		Method::POST,
-		&format!("/{id}/models"),
+		&format!("/tenants/{tenant}/models"),
 		json!({"slug":"gpt-fixture","label":"Plan","source":{"kind":"chatgpt_plan"}}),
 	)
 	.await;
-	let models = call(Method::GET, &format!("/{id}/models"), json!({})).await;
+	let models = call(Method::GET, &format!("/tenants/{tenant}/models"), json!({})).await;
 	assert_eq!(models, json!({"models":[model]}));
-	let agent=call(Method::POST,&format!("/{id}/agents"),json!({
-        "name":"Reader","description":"Read documents","instructions":"Read carefully","model_id":model["id"],
+	let agent=call(Method::POST,&format!("/tenants/{tenant}/agents"),json!({
+        "name":"Reader","description":"Read documents","instructions":"Read carefully","engine":{"kind":"internal_model","model_id":model["id"]},
         "skill_ids":[skill["id"]],"plugin_ids":[],"removed_default_tools":[]
     })).await;
-	let agents = call(Method::GET, &format!("/{id}/agents"), json!({})).await;
+	let agents = call(Method::GET, &format!("/tenants/{tenant}/agents"), json!({})).await;
 	assert_eq!(agents, json!([agent]));
 	let task = call(
 		Method::POST,
-		&format!("/{id}/tasks"),
-		json!({"request":"Read the documents","initial_participants":2}),
+		&format!("/workspaces/{id}/tasks"),
+		json!({"request":"Read the documents","initial_participants":2,"max_concurrency":2}),
 	)
 	.await;
 	let task_id = task["id"].as_str().unwrap();
-	let detail = call(Method::GET, &format!("/{id}/tasks/{task_id}"), json!({})).await;
+	let detail = call(
+		Method::GET,
+		&format!("/workspaces/{id}/tasks/{task_id}"),
+		json!({}),
+	)
+	.await;
 	assert_eq!(detail["goals"].as_array().unwrap().len(), 1);
 	assert_eq!(detail["runs"].as_array().unwrap().len(), 2);
 	stop.send_replace(true);

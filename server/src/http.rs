@@ -54,13 +54,18 @@ impl Reply {
 	}
 }
 
+mod configurator;
 mod definitions;
 mod events;
+mod tenants;
 mod transport;
 mod workspaces;
 use crate::{database, identity, registry, resources, tasks};
 use aidash_application::{OutsideTx, ports::WorkspaceRepository};
+use futures_util::future::BoxFuture;
 use serde_json::json;
+pub(crate) use tenants::present;
+pub(crate) use transport::ResponseBody;
 pub use transport::serve;
 
 fn absent() -> Error {
@@ -124,6 +129,14 @@ async fn actor(
 	})
 }
 
+/// The parts of the API do not share one type of future. Each proves on its own that it can move
+/// between threads, which keeps the compiler from proving it again wherever `dispatch` is used.
+fn erased<'a>(
+	answer: impl Future<Output = Result<Reply>> + Send + 'a,
+) -> BoxFuture<'a, Result<Reply>> {
+	Box::pin(answer)
+}
+
 pub(crate) async fn dispatch(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -156,17 +169,37 @@ pub(crate) async fn dispatch(
 			Reply::json(store.worker_demand(outside).await?)
 		}
 		(_, ["auth", "gcip", ..]) => Err(absent()),
-		(_, ["auth", ..] | ["api", "session"]) => identity::auth(store, outside, req).await,
+		(_, ["auth", ..] | ["api", "session"]) => erased(identity::auth(store, outside, req)).await,
 		(_, ["api", "previews", ..] | ["api", "executions", _, "live-preview", ..]) => {
 			let by = identity::authenticate(store, outside, req).await?;
-			crate::preview::handle(store, outside, &by, &path, req).await
+			erased(crate::preview::handle(store, outside, &by, &path, req)).await
 		}
-		(_, ["api", "workspaces"] | ["api", "invitations", _, "accept"]) => {
+		(_, ["api", "tenants", tail @ ..]) => {
 			let by = identity::authenticate(store, outside, req).await?;
-			workspaces::directory(store, outside, &by, &path, req).await
+			erased(tenants::handle(store, outside, &by, tail, req)).await
+		}
+		(_, ["api", "invitations", tail @ ..]) => {
+			let by = identity::authenticate(store, outside, req).await?;
+			erased(tenants::invitation(store, outside, by.person, tail, req)).await
+		}
+		("GET", ["api", "inbox"]) => {
+			let by = identity::authenticate(store, outside, req).await?;
+			let inbox = aidash_application::inbox::inbox(outside, store, store, by.person).await?;
+			Reply::json(inbox)
+		}
+		("GET", ["api", "workspaces"]) => {
+			let by = identity::authenticate(store, outside, req).await?;
+			Reply::json(tenants::every_view(store, outside, by.person).await?)
 		}
 		("POST", ["api", "workspaces", ws, "duties", id, "webhook"]) => {
-			resources::webhook(store, outside, ws.parse()?, id.parse()?, req).await
+			erased(resources::webhook(
+				store,
+				outside,
+				ws.parse()?,
+				id.parse()?,
+				req,
+			))
+			.await
 		}
 		(_, ["api", "workspaces", ws, tail @ ..]) => {
 			let ws = ws.parse()?;
@@ -174,39 +207,41 @@ pub(crate) async fn dispatch(
 			if (by.run.is_some() || by.script.is_some())
 				&& !matches!(
 					(method, tail),
-					("POST", ["duties"] | ["plugins"] | ["plugins", _, "test"])
-						| ("GET", ["plugins"])
-						| ("GET", ["members" | "agents" | "duties" | "files" | "usage"])
+					("POST", ["duties"])
 						| (
-							_,
-							[
-								"tasks"
-									| "artifacts" | "collections"
-									| "scripts" | "plugin-data" | "memory",
-								..
-							]
-						)
+							"GET",
+							["members"
+								| "models" | "skills" | "agents"
+								| "plugins" | "connections"
+								| "duties" | "files" | "usage"]
+						) | (
+						_,
+						[
+							"tasks"
+								| "artifacts" | "collections"
+								| "scripts" | "plugin-data"
+								| "memory",
+							..
+						]
+					)
 				) {
 				return Err(denied());
 			}
 			match tail.first().copied() {
-				Some("connections" | "plan-connections" | "secrets") => {
-					Box::pin(identity::handle(store, outside, &by, ws, tail, req)).await
-				}
 				Some("tasks" | "artifacts" | "approvals" | "usage") => {
-					Box::pin(tasks::handle(store, outside, &by, ws, tail, req)).await
+					erased(tasks::handle(store, outside, &by, ws, tail, req)).await
 				}
 				Some("plugins" | "plugin-data" | "collections" | "scripts") => {
-					Box::pin(registry::handle(store, outside, &by, ws, tail, req)).await
+					erased(registry::handle(store, outside, &by, ws, tail, req)).await
 				}
 				Some("duties" | "memory" | "files" | "uploads") => {
-					Box::pin(resources::handle(store, outside, &by, ws, tail, req)).await
+					erased(resources::handle(store, outside, &by, ws, tail, req)).await
 				}
-				Some("models" | "agents" | "skills") => {
-					definitions::handle(store, outside, &by, ws, tail, req).await
+				Some("models" | "agents" | "skills" | "connections") => {
+					erased(definitions::mirror(store, outside, &by, ws, tail, req)).await
 				}
-				None | Some("members" | "invitations" | "transfer-ownership") => {
-					workspaces::handle(store, outside, &by, ws, tail, req).await
+				None | Some("members" | "join") => {
+					erased(workspaces::handle(store, outside, &by, ws, tail, req)).await
 				}
 				_ => Err(absent()),
 			}
@@ -214,3 +249,6 @@ pub(crate) async fn dispatch(
 		_ => Err(absent()),
 	}
 }
+
+#[cfg(test)]
+mod tests;

@@ -126,27 +126,27 @@ async fn mcp_grants_bind_one_owner_browser_and_fence_a_single_rotation() {
 		idle: Duration::minutes(30),
 	}));
 	test_root(async |outside| {
-		let row = store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				let workspace = access(tx, ws, person, true).await?;
-				prepare(
-					&workspace,
-					&serde_json::from_value(json!({
-						"name":"search","provider":"mcp","destinations":[HOST],"operations":["GET"]
-					}))?,
-				)
-			})
-			.await
-			.unwrap();
-		let id = row.id.into();
-		let reply = begin(&store, outside, row, &request(BROWSER), &Mock)
-			.await
-			.unwrap();
+		let tenant = crate::testing::tenant_of(&store, outside, ws).await;
+		let new = serde_json::from_value(json!({
+			"name":"search","provider":"mcp","destinations":[HOST],"operations":["GET"]
+		}))
+		.unwrap();
+		let reply = begin(
+			&store,
+			outside,
+			tenant,
+			person,
+			&new,
+			&request(BROWSER),
+			&Mock,
+		)
+		.await
+		.unwrap();
 		let body: Value = serde_json::from_slice(&reply.body).unwrap();
 		assert_eq!(body["state"], "pending");
+		let id = serde_json::from_value(body["id"].clone()).unwrap();
 		assert!(!body.to_string().contains("confidential-client"));
-		assert!(credential(&store, outside, ws, id, HOST).await.is_err());
+		assert!(credential(&store, outside, tenant, id, HOST).await.is_err());
 		let url = Url::parse(body["authorization_url"].as_str().unwrap()).unwrap();
 		let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
 		let provider = Authorized(query["code_challenge"].clone());
@@ -177,7 +177,7 @@ async fn mcp_grants_bind_one_owner_browser_and_fence_a_single_rotation() {
 				.is_err()
 		);
 		assert_eq!(
-			credential(&store, outside, ws, id, HOST)
+			credential(&store, outside, tenant, id, HOST)
 				.await
 				.unwrap()
 				.1
@@ -185,15 +185,14 @@ async fn mcp_grants_bind_one_owner_browser_and_fence_a_single_rotation() {
 			"first"
 		);
 		assert!(
-			credential(&store, outside, ws, id, "other.example.test")
+			credential(&store, outside, tenant, id, "other.example.test")
 				.await
 				.is_err()
 		);
 		let rotation = store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				let now = crate::lock_workspace(tx, ws).await?;
-				let mut row = find_connection(tx, ws, id).await?;
+			.in_tenant(outside, tenant, async |tx| {
+				let now = crate::store::clock(tx).await?;
+				let mut row = find_connection(tx, tenant, id).await?;
 				row.access_expires_at = Some(now);
 				row.put(tx).await?;
 				reserve(&store, tx, row, now).await
@@ -203,7 +202,7 @@ async fn mcp_grants_bind_one_owner_browser_and_fence_a_single_rotation() {
 		let Resolution::Refresh(rotation) = rotation else {
 			panic!("expired bearer did not reserve a refresh")
 		};
-		assert!(credential(&store, outside, ws, id, HOST).await.is_err());
+		assert!(credential(&store, outside, tenant, id, HOST).await.is_err());
 		assert_eq!(
 			rotation
 				.perform(&store, outside, &provider)
@@ -213,15 +212,17 @@ async fn mcp_grants_bind_one_owner_browser_and_fence_a_single_rotation() {
 			"second"
 		);
 		assert_eq!(
-			credential(&store, outside, ws, id, HOST)
+			credential(&store, outside, tenant, id, HOST)
 				.await
 				.unwrap()
 				.1
 				.expose_secret(),
 			"second"
 		);
-		disconnect(&store, outside, ws, person, id).await.unwrap();
-		assert!(credential(&store, outside, ws, id, HOST).await.is_err());
+		disconnect(&store, outside, tenant, person, id)
+			.await
+			.unwrap();
+		assert!(credential(&store, outside, tenant, id, HOST).await.is_err());
 	})
 	.await;
 }

@@ -43,10 +43,11 @@ BEGIN
     FOR g IN
       SELECT attname, writable FROM pg_attribute
       JOIN (VALUES
-        ('id', false), ('slug', false), ('kind', false),
-        ('owner_identity_id', false), ('created_at', false),
-        ('label', false), ('dreaming_enabled', false),
-        ('monthly_budget_nanocredits', false), ('updated_at', true)
+        ('id', false), ('workspace_id', false), ('tenant_id', false),
+        ('slug', false), ('label', false), ('access_mode', false),
+        ('created_by', false), ('dreaming_enabled', false),
+        ('monthly_budget_nanocredits', false), ('created_at', false),
+        ('updated_at', true)
       ) AS workspace_columns(col, writable) ON attname = col
       WHERE attrelid = 'public.workspaces'::regclass AND NOT attisdropped
     LOOP
@@ -55,11 +56,9 @@ BEGIN
         EXECUTE format('GRANT UPDATE (%I) ON TABLE public.workspaces TO aidash_worker', g.attname);
       END IF;
     END LOOP;
-    -- The same static check asks for both of these grants on the whole table. The
-    -- second gives a Worker no more than the lock, because the trigger
-    -- `workspaces_are_changed_by_the_server` refuses a change by a login without INSERT.
+    -- The same static check asks for this grant on the whole table, and refuses one to
+    -- update more than the column above.
     GRANT SELECT ON TABLE public.workspaces TO aidash_worker, aidash_preview, aidash_egress;
-    GRANT UPDATE ON TABLE public.workspaces TO aidash_worker;
   END IF;
 
   -- The questions that come before a scope (`workspaces/0003`, `execution/0004`). Each

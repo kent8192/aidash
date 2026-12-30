@@ -22,12 +22,14 @@ use uuid::Uuid;
 
 mod binding;
 pub use binding::install_credential_broker;
+pub(crate) use binding::{BROKER, origins, plugin_package};
 mod pod_tools;
 mod scratch;
 pub(crate) use scratch::{read as read_private, volume};
 mod tools;
+pub(crate) use tools::shared_files;
 
-struct Runtime {
+pub(crate) struct Runtime {
 	store: Store,
 	clients: aidash_integrations::keyless::Clients,
 	keyless: aidash_application::provider_access::KeylessAccess,
@@ -40,6 +42,19 @@ impl Runtime {
 	fn occupied(&self) -> u64 {
 		u64::from(self.capacity.get()).saturating_sub(self.slots.available_permits() as u64)
 	}
+}
+
+/// For the tools that an External Agent calls through this process, which executes no Run itself.
+pub(crate) fn host(store: &Store) -> Result<Runtime> {
+	let (_stopped, drain) = watch::channel(false);
+	Ok(Runtime {
+		store: store.clone(),
+		clients: aidash_integrations::clients()?,
+		keyless: origins()?,
+		slots: Semaphore::new(0),
+		capacity: NonZeroU16::MIN,
+		drain,
+	})
 }
 
 fn permitted_slots(configured: NonZeroU16, limit: u64) -> Result<NonZeroU16> {
@@ -95,6 +110,19 @@ fn executor(
 	)?))
 }
 
+/// One Worker with one Slot, as [`run`] starts it.
+#[cfg(test)]
+pub(crate) fn single(
+	store: &Store,
+	drain: tokio::sync::watch::Receiver<bool>,
+) -> Result<Arc<Worker<Store>>> {
+	let runtime = Runtime {
+		slots: Semaphore::new(1),
+		..host(store)?
+	};
+	executor(store, Arc::new(runtime), drain)
+}
+
 fn workers(store: Store, count: NonZeroU16) -> Result<Supervisor> {
 	let mut supervisor = Supervisor::new(Duration::from_secs(60));
 	let slots = Semaphore::new(usize::from(count.get()));
@@ -102,7 +130,7 @@ fn workers(store: Store, count: NonZeroU16) -> Result<Supervisor> {
 	let runtime = Arc::new(Runtime {
 		store: store.clone(),
 		clients: aidash_integrations::clients()?,
-		keyless: binding::origins()?,
+		keyless: origins()?,
 		slots,
 		capacity: count,
 		drain: drain.clone(),
@@ -257,31 +285,6 @@ impl terminal::OutcomeSink for Store {
 					created_at: now,
 				});
 			}
-			let agent = task.agents.first().cloned();
-			if state.workspace.dreaming_enabled
-				&& state.access(outcome.task.requester_identity_id).is_ok()
-				&& let Some(agent) = agent
-				&& let Some(model) = state.agents.get(&agent).and_then(|a| {
-					a.definition
-						.uses
-						.models
-						.iter()
-						.find_map(|name| state.models.get(name).filter(|m| m.enabled))
-				}) {
-				let available = model.connection_id.is_none_or(|id| {
-					state
-						.connections
-						.iter()
-						.any(|c| c.connection_id == id && c.revoked_at.is_none())
-				});
-				state.start_dreaming(
-					id,
-					agent,
-					available,
-					binding::estimate(&model.definition),
-					now,
-				)?;
-			}
 			Ok(())
 		})
 		.await
@@ -292,7 +295,7 @@ impl terminal::OutcomeSink for Store {
 mod tests {
 	use super::*;
 	use crate::database::test_root;
-	use aidash_domain::task::{AgentRef, GoalText, NewTask, TaskLimits, specialist::NewSpecialist};
+	use aidash_domain::task::{GoalText, NewTask, TaskLimits};
 
 	#[test]
 	fn configured_slots_respect_the_process_limit() {
@@ -306,21 +309,10 @@ mod tests {
 	async fn a_cold_worker_delivers_a_terminal_task_once_and_drains() {
 		let (_database, store, ws, person) = crate::testing::workspace().await;
 		let id = test_root(async |outside| {
+			let agent =
+				crate::testing::hire(&store, outside, ws, "delivery", "Deliver the answer.").await;
 			let id = store
 				.transact(outside, ws, |state, now| {
-					let agent = state.register_agent(
-						person,
-						NewSpecialist {
-							agent: AgentRef {
-								agent_id: "delivery".into(),
-								agent_version: "1".into(),
-							},
-							name: "Peer".into(),
-							instructions: "Deliver the answer.".into(),
-							uses: Default::default(),
-						},
-						now,
-					)?;
 					state.start_task(
 						NewTask {
 							id: Uuid::new_v4().into(),
@@ -397,8 +389,8 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn a_real_keyless_attempt_uses_the_admitted_run_and_yields_on_a_question() {
-		use aidash_application::provider_access::KeylessAccess;
-		use aidash_domain::{keyless::PermittedOrigins, task::specialist::WorkingSet};
+		use aidash_application::{provider_access::KeylessAccess, registry::AgentDraft};
+		use aidash_domain::{AgentEngine, keyless::PermittedOrigins};
 		use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 		use serde_json::json;
 		let (_db, store, ws, person) = crate::testing::workspace().await;
@@ -430,46 +422,28 @@ mod tests {
 		});
 		let worker = executor(&store, runtime, drain).unwrap();
 		test_root(async |outside| {
-			let agent = store
-				.pool
-				.atomic_with(
-					outside,
-					&database::scope::DatabaseScope::of(ws),
-					async |tx| {
-						let now = crate::lock_workspace(tx, ws).await?;
-						let (mut state, mut metadata) =
-							Box::pin(crate::store::load(tx, ws)).await?;
-						let before = state.clone();
-						let model = serde_json::from_value(json!({
-							"provider":"openai_compatible", "model_id":"sample",
-							"endpoint":endpoint, "context_window":65536, "provider_max_output_tokens":1024,
-							"modalities":["text"], "cost":{}, "streaming":false
-						}))?;
-						state.register_model(person, "test".into(), model, None, now)?;
-						let agent = state.register_agent(
-							person,
-							NewSpecialist {
-								agent: AgentRef {
-									agent_id: "ask".into(),
-									agent_version: "1".into(),
-								},
-								name: "Peer".into(),
-								instructions: "Clarify the request.".into(),
-								uses: WorkingSet {
-									models: ["test".into()].into(),
-									..Default::default()
-								},
-							},
-							now,
-						)?;
-						let extra = json!({"description":"","removed_default_tools":["file_save","retire"]});
-						metadata.agent = Some((state.agents[&agent].id, extra));
-						Box::pin(crate::store::save(tx, &before, &state, metadata, now)).await?;
-						Ok(agent)
+			let agent = crate::testing::in_tenant(&store, outside, ws, |state, now| {
+				let model = serde_json::from_value(json!({
+					"provider":"openai_compatible", "model_id":"sample",
+					"endpoint":endpoint, "context_window":65536, "provider_max_output_tokens":1024,
+					"modalities":["text"], "cost":{}, "streaming":false
+				}))?;
+				let model = state.register_model(person, "test".into(), model, None, now)?;
+				state.save_agent(
+					person,
+					AgentDraft {
+						name: "Peer".into(),
+						description: "Asks when a request is not clear.".into(),
+						instructions: "Clarify the request.".into(),
+						engine: AgentEngine::InternalModel { model_id: model.id },
+						skill_ids: Vec::new(),
+						plugin_ids: Vec::new(),
+						removed_default_tools: ["file_save".into(), "retire".into()].into(),
 					},
+					now,
 				)
-				.await
-				.unwrap();
+			})
+			.await;
 			let task = store
 				.transact(outside, ws, |state, now| {
 					state.start_task(

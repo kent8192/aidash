@@ -1,13 +1,25 @@
 //! Run the HTTP server alone. Every sample is taken after a committed change
 //! to PostgreSQL, without a scheduler or Worker publishing a metric.
-use crate::{Store, database::test_root, http, testing::workspace};
-use aidash_application::{OutsideTx, ports::WorkspaceRepository};
+use crate::{
+	Store,
+	database::test_root,
+	http,
+	testing::{hire, workspace},
+};
+use aidash_application::{
+	OutsideTx,
+	ports::{
+		WorkspaceRepository,
+		blob_store::{FencedBlobs, StorageGeneration},
+	},
+	workspace_files::{Blob, NewUpload},
+};
 use aidash_domain::{
 	WorkspaceId,
 	duties::{Definition, Schedule, Trigger},
 	identity::Principal,
 	ids::IdentityId,
-	task::{AgentRef, GoalText, Leave, NewTask, TaskLimits, specialist::NewSpecialist},
+	task::{GoalText, Leave, NewTask, TaskLimits, WaitReason},
 };
 use aidash_harness::execution::terminal;
 use chrono::Duration;
@@ -121,21 +133,9 @@ async fn run_lifecycle(
 	person: IdentityId,
 	probe: &Probe,
 ) {
+	let agent = hire(store, outside, ws, "reporter", "Summarize the report.").await;
 	let (task, run) = store
 		.transact(outside, ws, |state, now| {
-			let agent = state.register_agent(
-				person,
-				NewSpecialist {
-					agent: AgentRef {
-						agent_id: "reporter".into(),
-						agent_version: "1".into(),
-					},
-					name: "Reporter".into(),
-					instructions: "Summarize the report.".into(),
-					uses: Default::default(),
-				},
-				now,
-			)?;
 			let id = state.start_task(
 				NewTask {
 					id: Uuid::new_v4().into(),
@@ -160,7 +160,7 @@ async fn run_lifecycle(
 	store
 		.transact(outside, ws, |state, now| {
 			let first = state.acquire(task, run, "reader", Duration::minutes(2), now)?;
-			state.leave(first, Leave::ForHuman, now)
+			state.leave(first, Leave::Wait(WaitReason::HumanQuestion), now)
 		})
 		.await
 		.unwrap();
@@ -205,4 +205,117 @@ async fn run_lifecycle(
 			.unwrap()
 	);
 	probe.expect(None).await;
+}
+
+#[tokio::test]
+async fn an_abandoned_upload_in_an_otherwise_idle_workspace_wakes_demand_and_is_reaped() {
+	let (_database, store, ws, person) = workspace().await;
+	test_root(async |outside| {
+		let generation = StorageGeneration::new(2).unwrap();
+		let staged = store
+			.blobs
+			.stage_stream(outside, ws, Box::pin(&b"abc"[..]))
+			.await
+			.unwrap();
+		let digest = staged.digest();
+		store
+			.blobs
+			.publish_staged(outside, staged, generation)
+			.await
+			.unwrap();
+		let upload = store
+			.transact(outside, ws, |state, now| {
+				let new = NewUpload {
+					file_name: "book.md".into(),
+					media_type: "text/markdown".into(),
+					total_bytes: 6,
+					expires_at: now + Duration::hours(1),
+				};
+				let id = state.create_upload(person, new, now)?;
+				let row = state.files.uploads.get_mut(&id).unwrap();
+				row.parts = vec![Blob {
+					digest,
+					generation,
+					size: 3,
+				}];
+				row.received_bytes = 3;
+				Ok(id)
+			})
+			.await
+			.unwrap();
+		assert_eq!(store.worker_demand(outside).await.unwrap().demand_slots, 0);
+		assert!(store.actionable(outside).await.unwrap().is_empty());
+
+		store
+			.transact(outside, ws, |state, now| {
+				let row = state.files.uploads.get_mut(&upload).unwrap();
+				row.expires_at = now - Duration::seconds(1);
+				Ok(())
+			})
+			.await
+			.unwrap();
+		let woken = store.worker_demand(outside).await.unwrap();
+		assert_eq!((woken.demand_slots, woken.expired_leases), (1, 1));
+		assert_eq!(store.actionable(outside).await.unwrap(), [ws]);
+
+		crate::resources::advance(&store, outside, ws)
+			.await
+			.unwrap();
+		assert_eq!(store.worker_demand(outside).await.unwrap().demand_slots, 0);
+		let is_kept = store
+			.transact(outside, ws, |state, _| Ok(!state.files.uploads.is_empty()))
+			.await
+			.unwrap();
+		assert!(!is_kept);
+		let left = store
+			.blobs
+			.read_generation(
+				outside,
+				ws,
+				digest,
+				generation,
+				None,
+				&mut tokio::io::sink(),
+			)
+			.await
+			.unwrap();
+		assert!(left.is_none(), "its bytes go with it");
+	})
+	.await;
+}
+
+/// The connections and Slots of the one process that answers KEDA once kept the whole deployment
+/// at a few Workers.
+#[tokio::test]
+async fn demand_reaches_1024_slots_and_stops_there() {
+	let (_database, store, ws, person) = workspace().await;
+	test_root(async |outside| {
+		let agent = hire(&store, outside, ws, "reporter", "Summarize the report.").await;
+		for (runs, ready, slots) in [(600, 600, 600), (600, 1_200, 1_024)] {
+			let agent = agent.clone();
+			store
+				.transact(outside, ws, |state, now| {
+					let new = NewTask {
+						id: Uuid::new_v4().into(),
+						workspace_id: ws,
+						requester: person,
+						title: "Read reports".into(),
+						goal: GoalText::parse("Find the main results.")?,
+						limits: TaskLimits {
+							initial_participants: runs,
+							max_concurrency: runs,
+							..Default::default()
+						},
+						duty_event_id: None,
+					};
+					state.start_task(new, &[agent], now)
+				})
+				.await
+				.unwrap();
+			let demand = store.worker_demand(outside).await.unwrap();
+			assert_eq!((demand.ready_runs, demand.demand_slots), (ready, slots));
+		}
+		assert!(store.pool.usage().max < 1_024);
+	})
+	.await;
 }
