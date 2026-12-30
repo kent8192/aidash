@@ -3361,7 +3361,9 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 					sends.len() >= 3,
 					"the committed Home receipt must be replayed"
 				);
-				assert_ne!(sends[0]["key"], sends[1]["key"]);
+				// The Home committed nothing for the refused end, so the reviewed answer
+				// ends the same attempt: only a resume starts another one.
+				assert_eq!(sends[0]["key"], json!(key));
 				assert_eq!(sends[1]["key"], json!(key));
 				assert!(sends[2..].iter().all(|retry| retry == &sends[1]));
 			}
