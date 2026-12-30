@@ -331,6 +331,8 @@ mod destinations {
 		}
 		server.abort();
 		let _ = server.await;
+		// The first client may still hold a connection that the server is closing.
+		let transport = tools(&[&base]);
 		let error =
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 				|_| {},
