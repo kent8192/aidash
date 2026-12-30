@@ -73,12 +73,23 @@ fn a_source_is_read_back_from_what_it_is_written_as() {
 }
 
 #[rstest]
-#[case(json!({"file_id": Uuid::from_u128(7), "version": 3}), Some(file(7)))]
-#[case(json!({"artifact_id": Uuid::from_u128(7), "version": 3}), Some(report(3)))]
-#[case(json!({"artifact_id": Uuid::from_u128(7)}), None)]
-#[case(json!({"file_id": "book", "path": "a"}), None)]
-fn a_step_names_its_source(#[case] payload: Value, #[case] source: Option<SharedSource>) {
-	assert_eq!(SharedSource::named_in(payload.as_object().unwrap()), source);
+#[case(json!({"file_id": Uuid::from_u128(7), "version": 3}), vec![file(7)])]
+#[case(json!({"artifact_id": Uuid::from_u128(7), "version": 3}), vec![report(3)])]
+#[case(json!({"artifact_id": Uuid::from_u128(7)}), vec![])]
+#[case(json!({"file_id": "book", "path": "a"}), vec![])]
+#[case(
+	json!({"file_id": Uuid::from_u128(8), "artifact_id": Uuid::from_u128(7), "version": 3}),
+	vec![file(8), report(3)]
+)]
+#[case(
+	json!({"file_id": "book", "artifact_id": Uuid::from_u128(7), "version": 3}),
+	vec![report(3)]
+)]
+fn a_step_names_its_sources(#[case] payload: Value, #[case] sources: Vec<SharedSource>) {
+	assert_eq!(
+		SharedSource::named_in(payload.as_object().unwrap()),
+		sources.into_iter().collect()
+	);
 }
 
 /// A key has no form that tells it from other text.

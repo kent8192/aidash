@@ -217,6 +217,24 @@ async fn people_read_what_went_into_a_step_and_came_out_without_its_secrets() {
 		assert!(output.starts_with("API_KEY=[REDACTED]") && output.ends_with("the end"));
 		assert_eq!(scene.member.get(outside, &path).await, detail);
 
+		// What a call reads is known from its first record alone, and its output can come much later.
+		let of_call = |mut step: ToolStep| {
+			step.content.tool_call_id = Some("t1".into());
+			step
+		};
+		let mut asks = of_call(call("Bash", "cat /run/secrets/key", "", "in_progress"));
+		asks.content.output = None;
+		scene.does(outside, asks).await;
+		let (reads, _) = scene.latest(outside).await;
+		let mut answers = of_call(call("Bash", "", "hunter2", "done"));
+		answers.activity.kind = RunActivityKind::ToolUpdate;
+		answers.content.input = None;
+		answers.content.is_update = true;
+		scene.does(outside, answers).await;
+		let detail = scene.owner.get(outside, &reads).await;
+		assert_eq!(detail["input_text"], "cat [REDACTED]");
+		assert_eq!(detail["output_text"], "[REDACTED]");
+
 		let refused = scene
 			.stranger
 			.refused(outside, "GET", &path, Value::Null)

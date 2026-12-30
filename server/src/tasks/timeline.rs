@@ -279,7 +279,8 @@ pub(super) async fn activity(
 			{
 				is_withdrawn |= state.is_taken_back(state_of_task, run, *source)? != Some(false);
 			}
-			if let Some(source) = step.payload.as_object().and_then(SharedSource::named_in) {
+			let named = step.payload.as_object().map(SharedSource::named_in);
+			for source in named.unwrap_or_default() {
 				// An Agent can name what never was.
 				is_withdrawn |= state.is_taken_back(state_of_task, run, source)? == Some(true);
 			}

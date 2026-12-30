@@ -655,7 +655,10 @@ async fn an_output_goes_with_every_copy_that_the_run_had() {
 			does(ws, auth, step, NOW);
 		};
 		let tool = RunActivityKind::ToolCall;
-		let report = json!({"artifact_id": version.artifact_id, "version": version.version});
+		// A call that names both gets the Artifact.
+		let report = json!({
+			"file_id": "none", "artifact_id": version.artifact_id, "version": version.version,
+		});
 		prints(&mut ws, reader, "before", tool);
 		imports(&mut ws, reader, json!({"file_id": file}), "done");
 		imports(&mut ws, other, json!({"file_id": file}), "failed");

@@ -2,7 +2,7 @@
 use super::*;
 use crate::artifact::ArtifactVersionRef;
 use crate::ids::FileId;
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeSet, fmt, str::FromStr};
 
 /// Something that participants share and people can withdraw or delete. It is written as
 /// `artifact:<id>:<version>` or `file:<id>`, which is also what the store looks for.
@@ -20,15 +20,22 @@ pub enum SharedSource {
 }
 
 impl SharedSource {
-	/// The one that the facts of a step name.
-	pub fn named_in(payload: &Map<String, Value>) -> Option<Self> {
-		if let Some(id) = payload.get("file_id") {
-			return Some(Self::File(id.as_str()?.parse().ok()?));
-		}
-		Some(Self::Artifact(ArtifactVersionRef {
-			artifact_id: payload.get("artifact_id")?.as_str()?.parse().ok()?,
-			version: payload.get("version")?.as_i64()?.try_into().ok()?,
-		}))
+	/// Those that the facts of a step name. A call can name a File and an Artifact and gets only
+	/// one of them, so both count.
+	pub fn named_in(payload: &Map<String, Value>) -> BTreeSet<Self> {
+		let id = |key| payload.get(key).and_then(Value::as_str);
+		let file = id("file_id").and_then(|id| id.parse().ok());
+		let version = payload.get("version").and_then(Value::as_i64);
+		let artifact = id("artifact_id").and_then(|id| {
+			Some(ArtifactVersionRef {
+				artifact_id: id.parse().ok()?,
+				version: version?.try_into().ok()?,
+			})
+		});
+		let file = file.map(Self::File);
+		file.into_iter()
+			.chain(artifact.map(Self::Artifact))
+			.collect()
 	}
 }
 

@@ -65,8 +65,8 @@ impl CountedCall {
 	}
 }
 
-/// The shared version that a Run has from this step on.
-fn takes_in(step: &NewActivity) -> Option<SharedSource> {
+/// The shared versions that a Run has from this step on.
+fn takes_in(step: &NewActivity) -> BTreeSet<SharedSource> {
 	let tool = step.payload.get("tool_name").and_then(Value::as_str);
 	let is_read = step.kind == RunActivityKind::SourceRead
 		|| matches!(
@@ -74,9 +74,11 @@ fn takes_in(step: &NewActivity) -> Option<SharedSource> {
 			Some(BuiltinTool::FileImport | BuiltinTool::FileRead)
 		);
 	let has_failed = matches!(step.status.as_deref(), Some("failed" | "rejected"));
-	(is_read && !has_failed)
-		.then(|| SharedSource::named_in(&step.payload))
-		.flatten()
+	if is_read && !has_failed {
+		SharedSource::named_in(&step.payload)
+	} else {
+		BTreeSet::new()
+	}
 }
 
 /// Whether the texts of a step can come from any copy that the Run has. Those of a call that
@@ -84,7 +86,7 @@ fn takes_in(step: &NewActivity) -> Option<SharedSource> {
 fn works_on_copies(step: &NewActivity) -> bool {
 	match step.kind {
 		RunActivityKind::CoordinationCall => false,
-		RunActivityKind::SourceRead => SharedSource::named_in(&step.payload).is_none(),
+		RunActivityKind::SourceRead => SharedSource::named_in(&step.payload).is_empty(),
 		_ => true,
 	}
 }
@@ -227,9 +229,11 @@ impl TaskState {
 		let mut tracker = self.alert_tracker(run)?;
 		let before = tracker.clone();
 		let took = tracker.follow(&new, news);
-		if let Some(source) = takes_in(&new) {
+		let new_sources = takes_in(&new);
+		if !new_sources.is_empty() {
 			let mut sources = self.taken_in(run)?;
-			if sources.insert(source) {
+			if !new_sources.is_subset(&sources) {
+				sources.extend(new_sources);
 				self.keep(run, TAKEN_IN, &sources)?;
 			}
 		}

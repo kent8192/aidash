@@ -43,6 +43,7 @@ fn content_row(content: &RunActivityContent) -> RunActivityContents {
 		input_truncated: content.input_truncated,
 		diff_truncated: content.diff_truncated,
 		output_truncated: content.output_truncated,
+		confidential: content.is_confidential,
 		created_at: crate::database::postgres_timestamp(content.created_at),
 	}
 }
@@ -55,7 +56,7 @@ fn content(row: RunActivityContents) -> Result<RunActivityContent> {
 		run_id: row.run_id.into(),
 		tool_call_id: row.tool_call_id,
 		is_update: false,
-		is_confidential: false,
+		is_confidential: row.confidential,
 		sources: row
 			.sources
 			.iter()

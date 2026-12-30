@@ -36,6 +36,9 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("output_truncated", FieldType::Boolean)
 					.with_not_null(true)
 					.with_default(Some("false".to_owned())),
+				ColumnDefinition::new("confidential", FieldType::Boolean)
+					.with_not_null(true)
+					.with_default(Some("false".to_owned())),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz)
 					.with_not_null(true)
 					.with_default(Some("now()".to_owned())),

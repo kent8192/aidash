@@ -658,6 +658,9 @@ pub struct RunActivityContents {
 	pub diff_truncated: bool,
 	#[field]
 	pub output_truncated: bool,
+	/// The call reached for credentials, so nothing that it gives back later is kept either.
+	#[field]
+	pub confidential: bool,
 	#[field]
 	pub created_at: DateTime<Utc>,
 }
