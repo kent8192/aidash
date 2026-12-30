@@ -124,6 +124,10 @@ impl TaskLayerControl for Controller {
 			deleted: true,
 		})
 	}
+	async fn retire(&self, task: Uuid, request: TaskRequest<RetirePods>) -> Reply<PodsRetired> {
+		placed(task, &request)?;
+		Ok(PodsRetired { stopped: vec![1] })
+	}
 	async fn quiesce(&self, task: Uuid, request: TaskRequest<Quiesce>) -> Reply<Quiescent> {
 		placed(task, &request)?;
 		Ok(Quiescent { quiescent: true })
@@ -657,6 +661,7 @@ async fn task_layer_routes_take_their_own_requests_only() {
 		("pod_ensure", trace),
 		("pod_stop", r#"{"stopped":true}"#),
 		("pod_delete", r#"{"deleted":true}"#),
+		("pod_retire", r#"{"stopped":[1]}"#),
 		("layer_quiesce", r#"{"quiescent":true}"#),
 		("layer_checkpoint_final", trace),
 		("layer_checkpoint_stint", trace),

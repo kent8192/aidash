@@ -263,24 +263,31 @@ impl Controller {
 		}
 		Ok(())
 	}
+	/// The generations of this Pod row that left a journal here.
+	pub(super) fn journaled_generations(&self, p: &V) -> Reply<Vec<u64>> {
+		let prefix = format!("task-{}-", id(&p["pod_id"])?);
+		let folder = match fs::read_dir(self.task_folder(p)?) {
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+			folder => folder.map_err(|_| unavailable())?,
+		};
+		let mut generations = Vec::new();
+		for entry in folder {
+			let name = entry.map_err(|_| unavailable())?.file_name();
+			let held = name.to_str().and_then(|name| name.strip_prefix(&prefix));
+			generations.extend(held.and_then(|held| held.parse::<u64>().ok()));
+		}
+		Ok(generations)
+	}
 	/// Whether a later generation of this Pod row left a journal here, or a later
 	/// Task generation ran in this one.
 	pub(super) fn newer_journal(&self, p: &V) -> Reply<bool> {
 		let generation = positive(&p["pod_generation"])?;
-		let prefix = format!("task-{}-", id(&p["pod_id"])?);
-		let folder = match fs::read_dir(self.task_folder(p)?) {
-			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-			folder => folder.map_err(|_| unavailable())?,
-		};
-		for entry in folder {
-			let name = entry.map_err(|_| unavailable())?.file_name();
-			let held = name.to_str().and_then(|name| name.strip_prefix(&prefix));
-			if held
-				.and_then(|held| held.parse::<u64>().ok())
-				.is_some_and(|held| held > generation)
-			{
-				return Ok(true);
-			}
+		if self
+			.journaled_generations(p)?
+			.iter()
+			.any(|&held| held > generation)
+		{
+			return Ok(true);
 		}
 		// A Warm Pod names no Task, but a request for the Pod alone has no such key.
 		let Some(task) = p.get("task_generation") else {

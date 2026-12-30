@@ -80,6 +80,7 @@ fn server_requests() {
 			"layer/prune-chunk" => round_trip::<TaskRequest<PruneChunk>>,
 			"layer/prune" => round_trip::<TaskRequest<Prune>>,
 			"pods/stop" | "pods/delete" => round_trip::<TaskRequest<PodLifecycle>>,
+			"pods/retire" => round_trip::<TaskRequest<RetirePods>>,
 			"/v3/task-pods/expand" => round_trip::<ExpandRequest>,
 			"/v3/task-pool/reconcile" => round_trip::<PoolRequest>,
 			"/v1/allocations/{id}/ack" => round_trip::<AllocationAck>,
@@ -154,6 +155,7 @@ fn runner_responses() {
 			"layer/release" => round_trip::<Released>,
 			"layer/prune-chunk" | "layer/prune" => round_trip::<bool>,
 			"pods/stop" | "pods/delete" => round_trip::<PodEnded>,
+			"pods/retire" => round_trip::<PodsRetired>,
 			"/v3/legacy-spaces/purge" => round_trip::<Deleted>,
 			"/v2/journal-eval/sessions" => round_trip::<JournalSession>,
 			path if path.ends_with("/query") || path == "/v2/document-jobs" => {

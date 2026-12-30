@@ -246,6 +246,12 @@
     "wire": "{\"gone\":true}"
   },
   {
+    "scenario": "pod_retire",
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/retire",
+    "status": 200,
+    "wire": "{\"stopped\":[]}"
+  },
+  {
     "scenario": "layer_release",
     "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/layer/release",
     "status": 200,

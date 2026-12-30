@@ -449,7 +449,12 @@ async fn a_file_and_the_whole_story_of_a_task_come_back_as_the_client_reads_them
 	let rival = rival(&store, workspace_of(&ws)).await;
 	let soon = std::time::Duration::from_secs(20);
 	test_root(async |outside| {
-		for path in [content, format!("{ws}/approvals")] {
+		let mirrored = ["agents", "connections", "models", "skills"];
+		let mirrored = mirrored.map(|what| format!("{ws}/{what}"));
+		for path in [content, format!("{ws}/approvals")]
+			.into_iter()
+			.chain(mirrored)
+		{
 			let read = owner.send(outside, "GET", &path, Value::Null);
 			let reply = tokio::time::timeout(soon, read)
 				.await

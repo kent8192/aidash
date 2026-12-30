@@ -394,7 +394,7 @@ pub(super) async fn mirror(
 	};
 	let (person, run) = (by.person, by.run);
 	let value = store
-		.transact(outside, ws, move |state, now| {
+		.read_workspace(outside, ws, move |state, now| {
 			state.access(person)?;
 			if let Some(run) = run {
 				state.participant(run, now)?;
