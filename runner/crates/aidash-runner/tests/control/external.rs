@@ -1,5 +1,6 @@
 //! Trusted ACP Pod lifecycle tests under ADR 0279:
-//! - four bounded Pod-local `emptyDir` volumes (`/profile`, `/session`, `/work`, `/tmp`), zero PVCs
+//! - five bounded Pod-local `emptyDir` volumes (`/profile`, `/session`, `/work`, `/context`,
+//!   `/tmp`), zero PVCs
 //! - gVisor `runsc`, `automountServiceAccountToken: false`, restricted `NetworkPolicy`
 //! - direct `aidash-acp control` entrypoint with zero `kubectl exec` driving
 //! - `aidash.dev/allocation-receipt` finalizer and durable billing receipt delivery
@@ -80,7 +81,7 @@ fn named<'a>(created: &'a [Value], name: &str) -> &'a Value {
 }
 
 #[tokio::test]
-async fn trusted_acp_pod_uses_four_empty_dirs_direct_control_and_zero_pvcs_or_exec() {
+async fn trusted_acp_pod_uses_five_empty_dirs_direct_control_and_zero_pvcs_or_exec() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
@@ -143,7 +144,7 @@ async fn trusted_acp_pod_uses_four_empty_dirs_direct_control_and_zero_pvcs_or_ex
 	assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
 
 	let volumes = spec["volumes"].as_array().unwrap();
-	assert_eq!(volumes.len(), 4);
+	assert_eq!(volumes.len(), 5);
 	let mut sizes: Vec<(&str, &str)> = volumes
 		.iter()
 		.map(|v| {
@@ -158,6 +159,7 @@ async fn trusted_acp_pod_uses_four_empty_dirs_direct_control_and_zero_pvcs_or_ex
 	assert_eq!(
 		sizes,
 		[
+			("context", "640Mi"),
 			("profile", "512Mi"),
 			("session", "512Mi"),
 			("temp", "256Mi"),
@@ -166,8 +168,17 @@ async fn trusted_acp_pod_uses_four_empty_dirs_direct_control_and_zero_pvcs_or_ex
 	);
 	assert_eq!(
 		container["resources"]["limits"]["ephemeral-storage"],
-		"2304Mi"
+		"2944Mi"
 	);
+	let mounts = container["volumeMounts"].as_array().unwrap();
+	let mut paths: Vec<&str> = mounts
+		.iter()
+		.map(|mount| mount["mountPath"].as_str().unwrap())
+		.collect();
+	paths.sort();
+	assert_eq!(paths, ["/context", "/profile", "/session", "/tmp", "/work"]);
+	// `aidash-acp control` ends the turn and saves it after SIGTERM.
+	assert_eq!(spec["terminationGracePeriodSeconds"], 60);
 
 	// NetworkPolicy allows vendor proxy + internal ACP control endpoint.
 	let policies = cluster.policies.lock().unwrap().clone();
@@ -207,6 +218,36 @@ async fn trusted_acp_pod_uses_four_empty_dirs_direct_control_and_zero_pvcs_or_ex
 }
 
 #[tokio::test]
+async fn every_harness_runs_through_the_gateway_without_waiting_for_its_profile() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	cluster.hold_acp.store(true, Ordering::SeqCst);
+	let server = Server::start(&cluster, root.path()).await;
+	for harness in ["claude_code", "codex", "antigravity"] {
+		let jobs = [prompt(None), prompt(None)];
+		for (mut job, _) in jobs.clone() {
+			job["job"]["harness"] = json!(harness);
+			job["job"]["gateway"] = json!({
+				"base_url": "http://egress.aidash.svc:8950/v3/external-agent-gateway",
+				"headers": {"x-aidash-external-agent-gateway": "gateway-token"},
+			});
+			let accepted = server.call(JOBS, Some(&job)).await;
+			assert_eq!(accepted["status"], "accepted", "{harness}: {accepted}");
+			assert_eq!(accepted["effective_profile_mode"], "ephemeral_snapshot");
+		}
+		let pods = jobs.each_ref().map(|(_, id)| format!("acp-job-{id}"));
+		until(|| pods.iter().all(|pod| cluster.pod(pod).is_some())).await;
+		for pod in &pods {
+			cluster.finish_acp(pod, 0);
+		}
+		for (_, id) in &jobs {
+			assert_eq!(settled(&server, id).await["status"], "completed");
+		}
+	}
+	assert_clean(root.path(), "gateway-token");
+}
+
+#[tokio::test]
 async fn a_job_outside_the_contract_is_refused() {
 	let root = tempfile::tempdir().unwrap();
 	let server = Server::start(&Cluster::default(), root.path()).await;
@@ -219,7 +260,16 @@ async fn a_job_outside_the_contract_is_refused() {
 		("/job", "timeout_seconds", json!(0)),
 		("/job", "timeout_seconds", json!(3601)),
 		("/job", "permission_wait_seconds", json!(0)),
-		("/job", "gateway", gateway),
+		(
+			"/job",
+			"gateway",
+			json!({"base_url":"ftp://gateway.example.test/api","headers":{"a":"b"}}),
+		),
+		(
+			"/job",
+			"gateway",
+			json!({"base_url":"https://gateway.example.test/api","headers":{}}),
+		),
 		("/job", "future", json!(true)),
 		(
 			"",
@@ -239,7 +289,11 @@ async fn a_job_outside_the_contract_is_refused() {
 	}
 	let mut silent = job.clone();
 	silent["job"]["request"] = json!({"operation":"authenticate"});
-	for (field, value) in [("files", file), ("permission_wait_seconds", json!(5))] {
+	for (field, value) in [
+		("files", file),
+		("permission_wait_seconds", json!(5)),
+		("gateway", gateway),
+	] {
 		let mut wrong = silent.clone();
 		let part = if field == "files" { "" } else { "/job" };
 		wrong.pointer_mut(part).unwrap()[field] = value;

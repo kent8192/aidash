@@ -1,10 +1,10 @@
 //! Trusted ACP Pod lifecycle management (ADR 0279).
 //!
 //! The Runner creates, watches, force-stops, and records billing finalizer
-//! receipts for gVisor-isolated ACP Pods. Every ACP Pod mounts four bounded
-//! Pod-local `emptyDir` volumes (`/profile`, `/session`, `/work`, `/tmp`) and
-//! runs `aidash-acp control` directly against Aidash's internal ACP control API
-//! using a short-lived, single-Operation bearer token. No PVCs, CSI
+//! receipts for gVisor-isolated ACP Pods. Every ACP Pod mounts five bounded
+//! Pod-local `emptyDir` volumes (`/profile`, `/session`, `/work`, `/context`,
+//! `/tmp`) and runs `aidash-acp control` directly against Aidash's internal ACP
+//! control API using a short-lived, single-Operation bearer token. No PVCs, CSI
 //! VolumeSnapshots, snapshotter Pods, or `kubectl exec` control streams are
 //! used.
 
@@ -50,6 +50,9 @@ struct Jobs {
 }
 
 const ACP: &str = "/usr/local/bin/aidash-acp";
+/// How long a Pod that is told to stop may take to end its turn, send its last
+/// records and save `/session` and `/work`.
+const TERMINATION_GRACE_SECONDS: u64 = 60;
 fn missing() -> crate::Failure {
 	absent("unknown External Agent job")
 }
@@ -227,11 +230,10 @@ fn validate(request: &JobRequest, config: &Value) -> Reply<()> {
 		.chain(extra.filter_map(|entry| entry["origin"].as_str()))
 		.collect::<Vec<_>>();
 	let known = |origin: &&str| url.starts_with(&format!("{}/", origin.trim_end_matches('/')));
-	if job.harness != "claude_code"
-		|| !matches!(
-			job.request,
-			Call::Prompt { .. } | Call::RecoverHistory { .. }
-		) || !matches!(uri.scheme_str(), Some("https" | "http"))
+	if !matches!(
+		job.request,
+		Call::Prompt { .. } | Call::RecoverHistory { .. }
+	) || !matches!(uri.scheme_str(), Some("https" | "http"))
 		|| uri.host().is_none()
 		|| uri.authority().is_none_or(|a| a.as_str().contains('@'))
 		|| uri.port_u16() == Some(0)
@@ -756,13 +758,6 @@ impl Jobs {
 		Ok(pod)
 	}
 
-	async fn retire_pod(&self, r: &Value, pod_name: &str) -> Reply<()> {
-		if let Some(p) = self.owned(r, pod_name).await? {
-			self.controller.dispose(&p, true).await.map_err(io)?;
-		}
-		Ok(())
-	}
-
 	async fn apply_network_policy(&self, control: Option<&AcpControl>) -> Reply<()> {
 		let c = &self.controller.config["external_agent_jobs"];
 		let proxy = endpoint(&c["proxy_ip"], &c["proxy_port"])?;
@@ -845,13 +840,16 @@ impl Jobs {
 			env.push(json!({"name": "AIDASH_ACP_CONTROL_TOKEN", "value": ctrl.token}));
 		}
 
-		// Four bounded Pod-local emptyDir mounts only; zero PVCs (ADR 0279).
+		// Five bounded Pod-local emptyDir mounts only; zero PVCs (ADR 0279).
 		// `/profile` holds up to 128 MiB of profile files plus up to 256 MiB
-		// of restored HOME-based session trees and runtime writes.
+		// of restored HOME-based session trees and runtime writes. `/context`
+		// holds up to 512 MiB of imported files plus the staged Skills and
+		// Agent Plugins (ADR 0288).
 		let volumes = json!([
 			{"name": "profile", "emptyDir": {"sizeLimit": "512Mi"}},
 			{"name": "session", "emptyDir": {"sizeLimit": "512Mi"}},
 			{"name": "work", "emptyDir": {"sizeLimit": "1Gi"}},
+			{"name": "context", "emptyDir": {"sizeLimit": "640Mi"}},
 			{"name": "temp", "emptyDir": {"sizeLimit": "256Mi"}},
 		]);
 		let container = json!({
@@ -862,7 +860,7 @@ impl Jobs {
 			"env": env,
 			"resources": {
 				"requests": {"cpu": "250m", "memory": "256Mi"},
-				"limits": {"cpu": "2", "memory": "2Gi", "ephemeral-storage": "2304Mi"},
+				"limits": {"cpu": "2", "memory": "2Gi", "ephemeral-storage": "2944Mi"},
 			},
 			"securityContext": {
 				"runAsNonRoot": true,
@@ -877,6 +875,7 @@ impl Jobs {
 				{"name": "profile", "mountPath": "/profile"},
 				{"name": "session", "mountPath": "/session"},
 				{"name": "work", "mountPath": "/work"},
+				{"name": "context", "mountPath": "/context"},
 				{"name": "temp", "mountPath": "/tmp"},
 			],
 		});
@@ -902,7 +901,7 @@ impl Jobs {
 				"runtimeClassName": runtime_class,
 				"restartPolicy": "Never",
 				"activeDeadlineSeconds": deadline,
-				"terminationGracePeriodSeconds": 5,
+				"terminationGracePeriodSeconds": TERMINATION_GRACE_SECONDS,
 				"automountServiceAccountToken": false,
 				"enableServiceLinks": false,
 				"shareProcessNamespace": false,
