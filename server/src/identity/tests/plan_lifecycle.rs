@@ -66,10 +66,10 @@ impl Authorization for ProviderGrant {
 async fn personal_plan_refresh_rotates_its_pin_and_disconnect_erases_the_grant() {
 	let (_db, store, _, person) = crate::testing::workspace().await;
 	test_root(async |outside| {
-		let workspace = app::workspaces::first_login(outside, &store, person, Utc::now())
+		let (tenant, _) = app::tenants::first_login(outside, &store, person, Utc::now())
 			.await
 			.unwrap();
-		let scope = Scope::of(&workspace, person).unwrap();
+		let scope = Scope::of(&tenant, person).unwrap();
 		let provider = Arc::new(ProviderGrant::default());
 		let mut service = plan::service(&store).unwrap();
 		service.authorization = provider.clone();
@@ -149,7 +149,7 @@ async fn personal_plan_refresh_rotates_its_pin_and_disconnect_erases_the_grant()
 		assert!(
 			service
 				.store
-				.versions(outside, workspace.id, &first.secret_resource)
+				.versions(outside, tenant.id, &first.secret_resource)
 				.await
 				.unwrap()
 				.is_empty()
@@ -157,7 +157,7 @@ async fn personal_plan_refresh_rotates_its_pin_and_disconnect_erases_the_grant()
 		assert!(
 			service
 				.store
-				.add_version(outside, workspace.id, &first.secret_resource, &verifier)
+				.add_version(outside, tenant.id, &first.secret_resource, &verifier)
 				.await
 				.is_err()
 		);

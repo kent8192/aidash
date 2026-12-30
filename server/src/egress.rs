@@ -9,7 +9,7 @@ use aidash_application::{
 	ports::WorkspaceRepository,
 };
 use aidash_domain::{
-	ForbiddenReason, RunAuthority, TaskId,
+	ForbiddenReason, RunAuthority, TaskId, TenantId,
 	consent::CallEffect,
 	egress::ScopeId,
 	external_operations::{DispatchPermit, OperationState},
@@ -164,16 +164,18 @@ impl ServiceDispatch for DurableScopes {
 	}
 }
 
-fn gateway(store: Store) -> (Arc<DurableScopes>, GatewaySettings) {
+async fn gateway(store: Store) -> Result<(Arc<DurableScopes>, GatewaySettings)> {
+	let agents = crate::acp::authority(store.clone()).await?;
 	let revocations = store.revocations.clone();
 	let scopes = Arc::new(DurableScopes { store, tools: None });
 	let settings = GatewaySettings {
 		services: Some(scopes.clone()),
+		agents: Some(agents),
 		revocations,
 		group: std::env::var("AIDASH_EGRESS_IP_GROUP").ok(),
 		..Default::default()
 	};
-	(scopes, settings)
+	Ok((scopes, settings))
 }
 
 pub async fn serve(
@@ -181,7 +183,7 @@ pub async fn serve(
 	listener: TcpListener,
 	stopping: watch::Receiver<bool>,
 ) -> crate::Result<()> {
-	let (scopes, settings) = gateway(store.clone());
+	let (scopes, settings) = gateway(store.clone()).await?;
 	crate::registry::serve_gateway(store, listener, stopping, scopes, settings).await
 }
 
@@ -220,6 +222,7 @@ impl ScopeAuthority for ToolScope {
 
 pub(crate) fn transport(
 	store: &Store,
+	tenant: TenantId,
 	auth: RunAuthority,
 	expected: aidash_domain::ExactCall,
 	configuration: aidash_domain::tool::ToolConfig,
@@ -234,7 +237,7 @@ pub(crate) fn transport(
 		},
 		token: credential.clone(),
 	});
-	let tools = aidash_integrations::tools::HttpTools::new(auth.workspace_id, origins, clients);
+	let tools = aidash_integrations::tools::HttpTools::new(tenant, origins, clients);
 	Ok(aidash_integrations::tools::WorkspaceTools {
 		tools,
 		authority,

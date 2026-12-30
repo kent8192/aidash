@@ -2957,6 +2957,7 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
 OUTSIDE_TX_RUN_ROOT_SITES = {
     ("enterprise/server/src/provider_credentials/provider.rs", "check_run"): 1,
     ("enterprise/server/src/provider_credentials/provider.rs", "get"): 1,
+    ("server/src/acp.rs", "route"): 4,
     ("server/src/apps/execution/repositories/scope_egress.rs", "account"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_connection"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_external"): 1,
@@ -2966,7 +2967,8 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/bootstrap.rs", "execute"): 1,
     ("server/src/database/contention.rs", "sample_holder"): 1,
     ("server/src/database/provider_io.rs", "test_root"): 1,
-    ("server/src/http/events.rs", "history"): 1,
+    ("server/src/http/configurator.rs", "respond"): 1,
+    ("server/src/http/events.rs", "news"): 1,
     ("server/src/http/transport.rs", "route"): 1,
     ("server/src/preview/gateway.rs", "exchange"): 1,
     ("server/src/preview/gateway.rs", "live"): 1,
@@ -7198,17 +7200,29 @@ def check_gateway_grants(root):
         errors.append(f"{grants}: duplicate Workspace column classification")
     for name in sorted(set(fields.values()) ^ set(columns)):
         errors.append(f"{grants}: Workspace projection and column policy disagree on {name}")
-    if not re.search(
-        r"GRANT\s+SELECT\s+ON\s+TABLE\s+public\.workspaces\s+TO\s+aidash_worker\b",
-        sql,
-        re.I,
-    ) or not re.search(
-        r"GRANT\s+UPDATE\s+ON\s+TABLE\s+public\.workspaces\s+TO\s+aidash_worker\b",
-        sql,
-        re.I,
-    ):
+    worker = r"ON\s+TABLE\s+public\.workspaces\s+TO\s[^;]*\baidash_worker\b"
+    reads = re.search(rf"GRANT\s+SELECT\s+{worker}", sql, re.I)
+    updates_all = re.search(rf"GRANT\s[^;(]*\b(?:UPDATE|ALL)\b[^;(]*{worker}", sql, re.I)
+    if "updated_at" not in fields.values():
+        # Without a column of its own for the lock, a Worker needs the whole table.
+        if not reads or not updates_all:
+            errors.append(
+                f"{grants}: aidash_worker requires table-level SELECT and UPDATE on public.workspaces for RLS generated workspace_id and SELECT FOR UPDATE locks"
+            )
+        return errors
+    if not reads:
         errors.append(
-            f"{grants}: aidash_worker requires table-level SELECT and UPDATE on public.workspaces for RLS generated workspace_id and SELECT FOR UPDATE locks"
+            f"{grants}: aidash_worker requires table-level SELECT on public.workspaces for the generated workspace_id"
+        )
+    writable = re.findall(r"\(\s*'([a-z0-9_]+)'\s*,\s*true\s*\)", policy[1], re.I)
+    locks = re.search(rf"GRANT\s+UPDATE\s*\(\s*%I\s*\)\s+{worker}", sql, re.I)
+    if writable != ["updated_at"] or not locks:
+        errors.append(
+            f"{grants}: aidash_worker requires UPDATE on public.workspaces.updated_at alone, for SELECT FOR UPDATE locks"
+        )
+    if updates_all:
+        errors.append(
+            f"{grants}: aidash_worker must not update every column of public.workspaces; only the server changes one"
         )
     return errors
 

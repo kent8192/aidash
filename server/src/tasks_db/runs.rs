@@ -1,31 +1,32 @@
 use super::*;
 use aidash_domain::{
-	RunInbox, RunPhase, TaskRun,
+	RunActivity, RunInbox, RunPhase, TaskRun, WorkClaim,
 	egress::EgressGrant,
 	ids::{MessageId, OperationId},
 	task::{
 		AgentRef,
 		help::{HelpRequest, HelpStatus},
-		specialist::{Specialist, WorkingSet},
+		specialist::{Specialist, TaskResources},
 	},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, from_value, to_value};
+use serde_json::{Value, from_value, json, to_value};
 use sha2::{Digest, Sha256};
 
-/// Pinned definitions and Duty input are common across the Runs.
+/// What the Task's Agents may use, the Duty input and the open lesson are common across the Runs.
 /// Store them once with the first Run, apart from the private harness payload.
 #[derive(Serialize, Deserialize)]
 struct Participation {
 	agents: Vec<AgentRef>,
-	available: WorkingSet,
-	specialists: Vec<Specialist>,
+	available: TaskResources,
 	#[serde(
 		default,
 		deserialize_with = "present",
 		skip_serializing_if = "Option::is_none"
 	)]
 	duty_input: Option<Value>,
+	#[serde(default)]
+	dreaming_pending: bool,
 }
 
 // An event with JSON input null is a delivery too.
@@ -41,25 +42,39 @@ struct Context {
 	harness: Option<Value>,
 	board_seen: Option<(Time, MessageId)>,
 	budget_wait: Option<i64>,
+	retry_wait: Option<Time>,
 	operation_wait: Option<OperationId>,
 	#[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
 	wait_input: Option<Value>,
+	/// Exclusive work that this Run held before somebody else got it.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	past_claims: Vec<WorkClaim>,
+}
+
+/// What the row of a Run remembers of the exclusive work that it held.
+pub(crate) fn past_claims(row: &TaskRuns) -> Result<Vec<WorkClaim>> {
+	match row.context_state.get("past_claims") {
+		Some(claims) => Ok(from_value(claims.clone())?),
+		None => Ok(Vec::new()),
+	}
 }
 
 impl Context {
-	fn from_task(s: &TaskState, id: RunId) -> Self {
+	fn from_task(s: &TaskState, id: RunId, past_claims: Vec<WorkClaim>) -> Self {
 		Self {
 			participation: (s.runs.keys().next() == Some(&id)).then(|| Participation {
 				agents: s.agents.clone(),
 				available: s.available.clone(),
-				specialists: s.specialists.values().cloned().collect(),
 				duty_input: s.duty_input.clone(),
+				dreaming_pending: s.dreaming_pending,
 			}),
 			harness: s.contexts.get(&id).cloned(),
 			board_seen: s.inboxes.get(&id).and_then(|i| i.board_seen),
 			budget_wait: s.budget_waits.get(&id).copied(),
+			retry_wait: s.retry_waits.get(&id).copied(),
 			operation_wait: s.operation_waits.get(&id).copied(),
 			wait_input: s.wait_inputs.get(&id).cloned(),
+			past_claims,
 		}
 	}
 
@@ -67,18 +82,17 @@ impl Context {
 		if let Some(p) = self.participation {
 			s.agents = p.agents;
 			s.available = p.available;
-			s.specialists = p
-				.specialists
-				.into_iter()
-				.map(|spec| (spec.agent.clone(), spec))
-				.collect();
 			s.duty_input = p.duty_input;
+			s.dreaming_pending = p.dreaming_pending;
 		}
 		if let Some(context) = self.harness {
 			s.contexts.insert(id, context);
 		}
 		if let Some(amount) = self.budget_wait {
 			s.budget_waits.insert(id, amount);
+		}
+		if let Some(at) = self.retry_wait {
+			s.retry_waits.insert(id, at);
 		}
 		if let Some(operation) = self.operation_wait {
 			s.operation_waits.insert(id, operation);
@@ -99,6 +113,27 @@ pub(super) async fn load(
 ) -> Result<()> {
 	let ws = state.workspace.id.get();
 	let mut owners = BTreeMap::new();
+	for row in TaskSpecialists::rows(tx, ws).await? {
+		let mut definition = row.definition;
+		let specialist = Specialist {
+			workspace_id: row.workspace_id.into(),
+			task_id: row.task_id.into(),
+			agent: AgentRef {
+				agent_id: row.agent_id,
+				agent_version: row.agent_version,
+			},
+			name: from_value(definition["name"].take())?,
+			instructions: from_value(definition["instructions"].take())?,
+			engine: from_value(definition["engine"].take())?,
+			uses: from_value(definition["uses"].take())?,
+			created_by_run_id: row.created_by_run_id.into(),
+			created_at: row.created_at,
+		};
+		state
+			.task_mut(specialist.task_id)?
+			.specialists
+			.insert(specialist.agent.clone(), specialist);
+	}
 	for row in TaskRuns::rows(tx, ws).await? {
 		let run = TaskRun {
 			id: row.id.into(),
@@ -109,6 +144,13 @@ pub(super) async fn load(
 			agent_version: row.agent_version,
 			is_task_local_specialist: row.is_task_local_specialist,
 			phase: row.phase.parse()?,
+			// A resumed Run keeps the word in its row until it goes on. It no longer waits.
+			wait_reason: row
+				.wait_reason
+				.as_deref()
+				.filter(|reason| *reason != RELEASED)
+				.map(str::parse)
+				.transpose()?,
 			execution_generation: row.execution_generation.try_into()?,
 			lease_holder_worker_id: row.lease_holder_worker_id,
 			lease_expires_at: row.lease_expires_at,
@@ -129,7 +171,12 @@ pub(super) async fn load(
 		if run.phase == RunPhase::Ready && row.wait_reason.is_some() {
 			s.released_waits.insert(id);
 		}
-		from_value::<Context>(row.context_state)?.restore(s, id);
+		let mut context: Context = from_value(row.context_state)?;
+		let past = std::mem::take(&mut context.past_claims);
+		if !past.is_empty() {
+			metadata.past_claims.insert(id, past);
+		}
+		context.restore(s, id);
 		s.runs.insert(id, run);
 	}
 	for row in EgressGrants::rows(tx, ws).await? {
@@ -168,18 +215,14 @@ pub(super) async fn load(
 	Ok(())
 }
 
+/// What `wait_reason` holds for a Run whose wait is over and that no Worker has taken yet.
+const RELEASED: &str = "released";
+
 fn wait_reason(s: &TaskState, run: &TaskRun) -> Option<String> {
-	match run.phase {
-		RunPhase::Ready if s.released_waits.contains(&run.id) => Some("released"),
-		RunPhase::WaitingForHuman => Some("human"),
-		RunPhase::WaitingForOperation if s.budget_waits.contains_key(&run.id) => Some("budget"),
-		RunPhase::WaitingForOperation if s.operation_waits.contains_key(&run.id) => {
-			Some("external_operation")
-		}
-		RunPhase::WaitingForOperation => Some("event"),
-		_ => None,
+	if run.phase == RunPhase::Ready && s.released_waits.contains(&run.id) {
+		return Some(RELEASED.into());
 	}
-	.map(String::from)
+	run.wait_reason.map(|reason| reason.to_string())
 }
 
 fn grant_row(grant: &EgressGrant) -> EgressGrants {
@@ -197,22 +240,45 @@ fn same_context(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
 		&& prev.inboxes.get(&id).and_then(|i| i.board_seen)
 			== s.inboxes.get(&id).and_then(|i| i.board_seen)
 		&& prev.budget_waits.get(&id) == s.budget_waits.get(&id)
+		&& prev.retry_waits.get(&id) == s.retry_waits.get(&id)
 		&& prev.operation_waits.get(&id) == s.operation_waits.get(&id)
 		&& prev.wait_inputs.get(&id) == s.wait_inputs.get(&id)
 		&& prev.wait_keys.get(&id) == s.wait_keys.get(&id)
 		&& prev.released_waits.contains(&id) == s.released_waits.contains(&id)
 		&& ((prev.runs.keys().next() != Some(&id) && s.runs.keys().next() != Some(&id))
 			|| (prev.runs.keys().next() == s.runs.keys().next()
-				&& prev.specialists == s.specialists
+				&& prev.dreaming_pending == s.dreaming_pending
 				&& prev.agents == s.agents
 				&& prev.available == s.available
 				&& prev.duty_input == s.duty_input))
+}
+
+fn activity_row(step: &RunActivity) -> Result<RunActivities> {
+	Ok(RunActivities {
+		id: step.id.get(),
+		workspace_id: step.workspace_id.get(),
+		task_id: step.task_id.get(),
+		run_id: step.run_id.get(),
+		sequence: number(step.sequence)?,
+		harness_kind: step.harness_kind.to_string(),
+		activity_kind: step.activity_kind.to_string(),
+		label: step.label.clone(),
+		status: step.status.clone(),
+		started_at: crate::database::postgres_timestamp(step.started_at),
+		finished_at: step.finished_at.map(crate::database::postgres_timestamp),
+		input_tokens: step.input_tokens.map(number).transpose()?,
+		output_tokens: step.output_tokens.map(number).transpose()?,
+		cost_nanocredits: step.cost_nanocredits,
+		source_bytes_read: number(step.source_bytes_read)?,
+		payload: to_value(&step.payload)?,
+	})
 }
 
 pub(super) async fn save(
 	tx: &mut Tx,
 	old: Option<&TaskState>,
 	s: &TaskState,
+	superseded: &[WorkClaim],
 	metadata: &Metadata,
 	now: Time,
 ) -> Result<()> {
@@ -229,6 +295,7 @@ pub(super) async fn save(
 		if let Some(prev) = old
 			&& prior == Some(run)
 			&& same_context(prev, s, id)
+			&& superseded.iter().all(|claim| claim.holder_run_id != id)
 		{
 			continue;
 		}
@@ -256,7 +323,11 @@ pub(super) async fn save(
 			stall_warned_at: run.stall_warned_at,
 			scratch_checkpoint_id: run.scratch_checkpoint_id,
 			scratch_gap_detected: run.scratch_gap_detected,
-			context_state: to_value(Context::from_task(s, id))?,
+			context_state: to_value(Context::from_task(
+				s,
+				id,
+				metadata.past_claims.get(&id).cloned().unwrap_or_default(),
+			))?,
 			created_at,
 			updated_at: now,
 		};
@@ -265,6 +336,32 @@ pub(super) async fn save(
 		} else {
 			row.put(tx).await?;
 		}
+	}
+	for (agent, specialist) in &s.specialists {
+		// A definition that a Run made for this Task never changes.
+		if old.is_some_and(|prev| prev.specialists.contains_key(agent)) {
+			continue;
+		}
+		TaskSpecialists {
+			id: Uuid::now_v7(),
+			workspace_id: specialist.workspace_id.get(),
+			task_id: specialist.task_id.get(),
+			agent_id: agent.agent_id.clone(),
+			agent_version: agent.agent_version.clone(),
+			definition: json!({
+				"name": specialist.name,
+				"instructions": specialist.instructions,
+				"engine": specialist.engine,
+				"uses": specialist.uses,
+			}),
+			created_by_run_id: specialist.created_by_run_id.get(),
+			created_at: specialist.created_at,
+		}
+		.add(tx)
+		.await?;
+	}
+	for step in &s.activities {
+		activity_row(step)?.add(tx).await?;
 	}
 	// A lease both acquired and returned inside one transaction was never
 	// observable by the gateway. Only an active new grant may be admitted.

@@ -4,7 +4,7 @@
 use crate::{Error, Result, models::*};
 use aidash_application::coordination::{TaskState, WorkspaceState};
 use aidash_domain::{
-	RunId, Task, TaskId,
+	RunId, Task, TaskId, WorkClaim,
 	task::{Goal, GoalText},
 };
 use chrono::{DateTime, Utc};
@@ -16,6 +16,7 @@ mod discussion;
 mod effects;
 mod judgment;
 mod runs;
+pub(crate) use runs::past_claims;
 
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,9 @@ pub(crate) struct Metadata {
 	run_times: BTreeMap<RunId, (Time, Time)>,
 	help_ids: BTreeMap<TaskId, Vec<Uuid>>,
 	ended: BTreeMap<TaskId, Time>,
+	past_claims: BTreeMap<RunId, Vec<WorkClaim>>,
+	/// The limits of new Tasks whose Duty has one of its own.
+	pub(crate) concurrency: BTreeMap<TaskId, u16>,
 }
 
 fn inconsistent() -> Error {
@@ -82,6 +86,7 @@ pub(crate) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<Meta
 				budget_waits: BTreeMap::new(),
 				wait_keys: BTreeMap::new(),
 				wait_inputs: BTreeMap::new(),
+				retry_waits: BTreeMap::new(),
 				operation_waits: BTreeMap::new(),
 				released_waits: Default::default(),
 				grants: Vec::new(),
@@ -97,6 +102,8 @@ pub(crate) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<Meta
 				judgments: Vec::new(),
 				duty_input: None,
 				delivered_at: row.outcome_delivered_at,
+				dreaming_pending: false,
+				activities: Vec::new(),
 			},
 		);
 	}
@@ -132,7 +139,12 @@ fn task_row(s: &TaskState, metadata: &Metadata) -> Result<Tasks> {
 		status: task.status.to_string(),
 		current_goal_revision: task.current_goal_revision.get(),
 		initial_participants: task.initial_participants.into(),
-		max_concurrency: task.max_concurrency.into(),
+		max_concurrency: metadata
+			.concurrency
+			.get(&task.id)
+			.copied()
+			.unwrap_or(task.max_concurrency)
+			.into(),
 		budget_limit_nanocredits: task.budget_limit_nanocredits,
 		judge_headroom_nanocredits: task.judge_headroom_nanocredits,
 		max_judgment_attempts: number(task.max_judgment_attempts)?,
@@ -154,11 +166,24 @@ fn task_row(s: &TaskState, metadata: &Metadata) -> Result<Tasks> {
 	})
 }
 
+/// The grants that another one replaced. A claim has one row, which only tells the latest.
+fn superseded(old: Option<&TaskState>, s: &TaskState) -> Vec<WorkClaim> {
+	old.map_or(&[][..], |old| &old.claims)
+		.iter()
+		.zip(&s.claims)
+		.filter(|(prior, claim)| prior.claim_generation != claim.claim_generation)
+		.map(|(prior, _)| WorkClaim {
+			waiting_run_ids: Vec::new(),
+			..prior.clone()
+		})
+		.collect()
+}
+
 pub(crate) async fn save(
 	tx: &mut Tx,
 	before: &WorkspaceState,
 	state: &WorkspaceState,
-	metadata: Metadata,
+	mut metadata: Metadata,
 	now: Time,
 ) -> Result<()> {
 	for (id, s) in &state.tasks {
@@ -186,7 +211,15 @@ pub(crate) async fn save(
 			.add(tx)
 			.await?;
 		}
-		runs::save(tx, old, s, &metadata, now).await?;
+		let superseded = superseded(old, s);
+		for claim in &superseded {
+			metadata
+				.past_claims
+				.entry(claim.holder_run_id)
+				.or_default()
+				.push(claim.clone());
+		}
+		runs::save(tx, old, s, &superseded, &metadata, now).await?;
 		discussion::save(tx, old, s, now).await?;
 		judgment::save(tx, old, s, now).await?;
 		if old.is_some_and(|prev| prev.task != s.task || prev.delivered_at != s.delivered_at)

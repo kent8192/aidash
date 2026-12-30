@@ -1,18 +1,16 @@
 use super::*;
-use crate::{
-	database::scope::DatabaseScope,
-	models::{Uploads, WorkspaceFiles},
-};
+use crate::models::{Uploads, WorkspaceFiles};
 use aidash_application::{
 	ports::blob_store::{FencedBlobs, StorageGeneration},
 	workspace_files::{Blob, FileVersion, NewUpload, Upload},
 };
-use aidash_domain::{capabilities::Digest, workspace_files::WorkspaceFile};
+use aidash_domain::{capabilities::Digest, ids::FileId, workspace_files::WorkspaceFile};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Duration;
 use http::{HeaderValue, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 const MISMATCH: &str = "Upload SHA-256 mismatch";
 
@@ -236,6 +234,60 @@ pub(super) fn handle(
 	}
 }
 
+/// The bytes of one version, as they were published. They are for saving: whatever type the file
+/// claims, a browser must not run it with the rights of this origin.
+pub(super) async fn download(
+	store: &Store,
+	outside: &mut OutsideTx,
+	person: IdentityId,
+	ws: WorkspaceId,
+	id: FileId,
+	version: i32,
+) -> Result<Reply> {
+	let find = move |state: &mut WorkspaceState, _| {
+		let found = state.file_version(person, id, version)?;
+		Ok((found.file.content.media_type.clone(), found.blob.clone()))
+	};
+	let (media_type, blob) = store.transact(outside, ws, find).await?;
+	let mut bytes = Vec::new();
+	let length = store
+		.blobs
+		.read_generation(outside, ws, blob.digest, blob.generation, None, &mut bytes)
+		.await?
+		.ok_or_else(|| Error::NotFound("File content".into()))?;
+	if length != blob.size || Digest::from_bytes(Sha256::digest(&bytes).into()) != blob.digest {
+		return Err(Error::Conflict(
+			"File content does not match its published version".into(),
+		));
+	}
+	// The right to it may have ended during the read, or the file may be gone.
+	store.transact(outside, ws, find).await?;
+	let mut reply = Reply::empty(StatusCode::OK);
+	reply.body = bytes.into();
+	let octets = HeaderValue::from_static("application/octet-stream");
+	for (name, value) in [
+		(
+			"content-type",
+			HeaderValue::from_str(&media_type).unwrap_or(octets),
+		),
+		(
+			"content-disposition",
+			HeaderValue::from_static("attachment"),
+		),
+		(
+			"x-content-type-options",
+			HeaderValue::from_static("nosniff"),
+		),
+		(
+			"cache-control",
+			HeaderValue::from_static("private, no-store"),
+		),
+	] {
+		reply.headers.insert(name, value);
+	}
+	Ok(reply)
+}
+
 const TUS_VERSION: &str = "1.0.0";
 const MAX_PART: usize = 16 * 1024 * 1024;
 
@@ -319,8 +371,7 @@ async fn create(
 		.cloned()
 		.unwrap_or_else(|| "application/octet-stream".into());
 	let (id, expires) = store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+		.workspace_tx(outside, ws, async |tx| {
 			let now = crate::lock_workspace(tx, ws).await?;
 			let (mut state, _) = Box::pin(crate::store::load(tx, ws)).await?;
 			let mut meta = Metadata::default();

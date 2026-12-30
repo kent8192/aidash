@@ -1,8 +1,10 @@
 -- A paid dispatch counts against the budget of the whole Tenant, but a Workspace may
 -- not read its siblings. This returns three sums and nothing else, for the Tenant of
 -- the caller's scope: what the calls of the month hold and cost, and what the Tasks
--- open now keep for their Goal judges. It locks the Tenant first, so what is reserved
--- after the call and before the commit can't be missed by another Workspace.
+-- open now keep for their Goal judges. The turns of the Tenant Configurator count as
+-- well (ADR 0289): it works in no Workspace, so only the Tenant pays for them. The
+-- function locks the Tenant first, so what is reserved after the call and before the
+-- commit can't be missed by another Workspace.
 CREATE FUNCTION public.aidash_tenant_month_spend(p_month_start timestamptz, p_month_end timestamptz)
 RETURNS TABLE (
     reserved_nanocredits bigint,
@@ -25,8 +27,8 @@ BEGIN
     PERFORM FROM public.tenants t WHERE t.id = tenant FOR UPDATE;
     PERFORM set_config('aidash.scope_mode', 'system', true);
     RETURN QUERY
-        SELECT coalesce(sum(calls.reserved), 0)::bigint,
-               coalesce(sum(calls.settled), 0)::bigint,
+        SELECT (coalesce(sum(calls.reserved), 0) + max(turns.reserved))::bigint,
+               (coalesce(sum(calls.settled), 0) + max(turns.settled))::bigint,
                -- A Task may ask for any amount. Its Workspace counts for no more than is left of
                -- its own budget, because its judges can't spend more either. The rest stays with
                -- its siblings. Without a budget nothing bounds it: `least` skips the NULL. A sum
@@ -36,7 +38,13 @@ BEGIN
                    judges.asked,
                    w.monthly_budget_nanocredits - coalesce(calls.reserved, 0) - coalesce(calls.settled, 0)
                ), 0)), 0), 9223372036854775807)::bigint
-        FROM public.workspaces w
+        FROM (
+            SELECT coalesce(sum(m.reserved_nanocredits), 0) AS reserved,
+                   coalesce(sum(m.settled_nanocredits), 0) AS settled
+            FROM public.configurator_messages m
+            WHERE m.tenant_id = tenant AND m.created_at >= p_month_start AND m.created_at < p_month_end
+        ) AS turns
+        LEFT JOIN public.workspaces w ON w.tenant_id = tenant
         LEFT JOIN (
             SELECT a.workspace_id,
                    sum(a.reserved_nanocredits) FILTER (WHERE a.settled_nanocredits IS NULL) AS reserved,
@@ -49,8 +57,7 @@ BEGIN
             SELECT coalesce(sum(t.judge_headroom_nanocredits), 0) AS asked
             FROM public.tasks t
             WHERE t.workspace_id = w.id AND t.status IN ('active', 'waiting_for_human')
-        ) AS judges
-        WHERE w.tenant_id = tenant;
+        ) AS judges;
     PERFORM set_config('aidash.scope_mode', caller, true);
 END
 $spend$;

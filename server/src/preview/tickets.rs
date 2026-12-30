@@ -113,8 +113,7 @@ impl Gateway {
 	) -> Result<api::Issued> {
 		let hash = digest(token);
 		self.store
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+			.workspace_tx(outside, ws, async |tx| {
 				let (identity, session) = credential(tx, person, &hash).await?;
 				let now = crate::lock_workspace(tx, ws).await?;
 				verify_credential(&identity, &session, person, &hash, now)?;

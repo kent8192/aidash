@@ -773,13 +773,12 @@ impl CollectionRepository for Store {
 		by: Actor<'_>,
 		item: &WorkspaceCollection,
 	) -> app::Result<()> {
-		self.pool
-			.atomic_with(outside, &DatabaseScope::of(item.workspace_id), async |tx| {
-				create(tx, by, item, vec![]).await?;
-				Ok(())
-			})
-			.await
-			.map_err(Into::into)
+		self.workspace_tx(outside, item.workspace_id, async |tx| {
+			create(tx, by, item, vec![]).await?;
+			Ok(())
+		})
+		.await
+		.map_err(Into::into)
 	}
 	async fn list(
 		&self,
@@ -787,19 +786,18 @@ impl CollectionRepository for Store {
 		ws: WorkspaceId,
 		by: Actor<'_>,
 	) -> app::Result<Vec<WorkspaceCollection>> {
-		self.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				let now = crate::lock_workspace(tx, ws).await?;
-				Principal::of(by, ws)?.check(tx, ws, now).await?;
-				Collection::rows(tx, ws.get())
-					.await?
-					.iter()
-					.filter(|c| c.deleted_at.is_none())
-					.map(metadata)
-					.collect()
-			})
-			.await
-			.map_err(Into::into)
+		self.workspace_tx(outside, ws, async |tx| {
+			let now = crate::lock_workspace(tx, ws).await?;
+			Principal::of(by, ws)?.check(tx, ws, now).await?;
+			Collection::rows(tx, ws.get())
+				.await?
+				.iter()
+				.filter(|c| c.deleted_at.is_none())
+				.map(metadata)
+				.collect()
+		})
+		.await
+		.map_err(Into::into)
 	}
 	async fn rules(
 		&self,
@@ -808,10 +806,7 @@ impl CollectionRepository for Store {
 		by: Actor<'_>,
 		request: &CollectionRuleSetInput,
 	) -> app::Result<Vec<RuleViolation>> {
-		self.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				edit_rule(tx, ws, by, request).await
-			})
+		self.workspace_tx(outside, ws, async |tx| edit_rule(tx, ws, by, request).await)
 			.await
 			.map_err(Into::into)
 	}
@@ -822,14 +817,13 @@ impl CollectionRepository for Store {
 		by: Actor<'_>,
 		request: &RecordQueryInput,
 	) -> app::Result<Value> {
-		self.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				let now = crate::lock_workspace(tx, ws).await?;
-				Principal::of(by, ws)?.check(tx, ws, now).await?;
-				query::records(tx, ws, request).await
-			})
-			.await
-			.map_err(Into::into)
+		self.workspace_tx(outside, ws, async |tx| {
+			let now = crate::lock_workspace(tx, ws).await?;
+			Principal::of(by, ws)?.check(tx, ws, now).await?;
+			query::records(tx, ws, request).await
+		})
+		.await
+		.map_err(Into::into)
 	}
 	async fn write(
 		&self,
@@ -839,12 +833,11 @@ impl CollectionRepository for Store {
 		key: &str,
 		input: &RecordWriteInput,
 	) -> app::Result<Vec<RecordChange>> {
-		self.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				write(tx, ws, by, None, key, input).await
-			})
-			.await
-			.map_err(Into::into)
+		self.workspace_tx(outside, ws, async |tx| {
+			write(tx, ws, by, None, key, input).await
+		})
+		.await
+		.map_err(Into::into)
 	}
 }
 
@@ -886,8 +879,7 @@ pub(super) async fn route(
 ) -> Result<Value> {
 	let method = req.method.as_str();
 	store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
+		.workspace_tx(outside, ws, async |tx| {
 			if method == "GET" {
 				let now = crate::lock_workspace(tx, ws).await?;
 				Principal::of(by, ws)?.check(tx, ws, now).await?;

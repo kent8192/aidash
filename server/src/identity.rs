@@ -1,17 +1,17 @@
-//! Workspace authentication, credentials and owner-managed connections.
+//! Sign-in, credentials and the Connections of a Tenant.
 mod connections;
-mod crypto;
+pub(crate) mod crypto;
 mod exchanges;
 mod login;
 mod plan;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::TestBroker;
+pub(crate) use tests::{People, TestBroker};
 
 use crate::{
 	Error, Result, Store,
-	database::scope::DatabaseScope::{self, Global},
+	database::scope::DatabaseScope::Global,
 	http::{Actor, Reply, Request},
 };
 use aidash_application::{
@@ -20,7 +20,7 @@ use aidash_application::{
 };
 use aidash_capability::{RunSubject, workspace_secret::SecretSubject};
 use aidash_domain::{
-	WorkspaceId,
+	TenantId,
 	ids::{ConnectionId, IdentityId},
 };
 use async_trait::async_trait;
@@ -36,13 +36,14 @@ use uuid::Uuid;
 
 pub use connections::destination as connection_destination;
 pub(crate) use connections::{
-	credential, handle, load, read as read_secret, resource as secret_resource, save,
-	write as write_secret,
+	LOCAL_CREDENTIAL, add_version as add_secret_version, credential, find_resource as find_secret,
+	handle, purge as purge_credential, read as read_secret, read_version as read_secret_version,
+	resource as secret_resource, summary as connection_summary, write as write_secret,
 };
 pub(crate) use crypto::{open, seal};
 pub(crate) use login::auth;
 pub use login::authenticate;
-pub(crate) use plan::{plan_access, retire_plan};
+pub(crate) use plan::{configurator_plan, plan_access, retire_plan};
 
 #[derive(Clone, Default)]
 pub(crate) struct Config {
@@ -149,21 +150,21 @@ pub(crate) async fn configure_test(store: &mut Store, outside: &mut OutsideTx) -
 }
 
 /// A distribution may own the entire connection and named-secret lifecycle.
-/// The broker maintains the non-secret WorkspaceConnection projection in the
-/// Workspace database. It must recheck the Owner on writes, including during
+/// The broker maintains the non-secret Connections of the Tenant in the
+/// database. It must recheck the administrator on writes, including during
 /// a callback or retirement. No broker operation falls through to local keys.
 #[async_trait]
 pub trait ConnectionBroker: Send + Sync {
-	/// Authenticated Workspace HTTP operation on connections or secrets.
+	/// Authenticated Tenant HTTP operation on connections or secrets.
 	async fn manage(
 		&self,
 		outside: &mut OutsideTx,
 		person: IdentityId,
-		workspace: WorkspaceId,
+		tenant: TenantId,
 		path: &[&str],
 		request: &Request,
 	) -> Result<Reply>;
-	/// Bind the callback to the original grant, Workspace and browser.
+	/// Bind the callback to the original grant, Tenant and browser.
 	async fn callback(
 		&self,
 		outside: &mut OutsideTx,
@@ -174,7 +175,7 @@ pub trait ConnectionBroker: Send + Sync {
 	async fn credential(
 		&self,
 		outside: &mut OutsideTx,
-		workspace: WorkspaceId,
+		tenant: TenantId,
 		connection: ConnectionId,
 		destination: &str,
 	) -> app::Result<SecretString>;
@@ -182,7 +183,7 @@ pub trait ConnectionBroker: Send + Sync {
 	async fn forward(
 		&self,
 		outside: &mut OutsideTx,
-		workspace: WorkspaceId,
+		tenant: TenantId,
 		connection: ConnectionId,
 		call: SecretCall,
 	) -> app::Result<SecretRoute>;
@@ -190,13 +191,18 @@ pub trait ConnectionBroker: Send + Sync {
 	async fn retire(
 		&self,
 		outside: &mut OutsideTx,
-		workspace: WorkspaceId,
+		tenant: TenantId,
 		owner: IdentityId,
 	) -> Result<()>;
 }
 
-pub(crate) fn run_subject(auth: aidash_domain::RunAuthority, call: Uuid) -> SecretSubject {
+pub(crate) fn run_subject(
+	tenant_id: TenantId,
+	auth: aidash_domain::RunAuthority,
+	call: Uuid,
+) -> SecretSubject {
 	SecretSubject::Run(RunSubject {
+		tenant_id,
 		workspace_id: auth.workspace_id.get(),
 		task_id: auth.task_id.get(),
 		run_id: auth.run_id.get(),
@@ -208,17 +214,17 @@ pub(crate) fn run_subject(auth: aidash_domain::RunAuthority, call: Uuid) -> Secr
 pub(crate) async fn forward(
 	store: &Store,
 	outside: &mut OutsideTx,
-	workspace: WorkspaceId,
+	tenant: TenantId,
 	connection: ConnectionId,
 	call: SecretCall,
 ) -> app::Result<SecretRoute> {
-	call.check_workspace(workspace)?;
+	call.check_tenant(tenant)?;
 	let broker = store
 		.connection_broker
 		.as_ref()
 		.ok_or(app::Error::ConnectionStoreUnavailable)?;
-	let route = broker.forward(outside, workspace, connection, call).await?;
-	if route.workspace_id != workspace || route.token.expose_secret().is_empty() {
+	let route = broker.forward(outside, tenant, connection, call).await?;
+	if route.tenant_id != tenant || route.token.expose_secret().is_empty() {
 		return Err(app::Error::ConnectionStoreUnavailable);
 	}
 	Ok(route)
@@ -227,11 +233,11 @@ pub(crate) async fn forward(
 pub(crate) async fn retire_connections(
 	store: &Store,
 	outside: &mut OutsideTx,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	owner: IdentityId,
 ) -> Result<()> {
 	if let Some(broker) = &store.connection_broker {
-		broker.retire(outside, ws, owner).await?;
+		broker.retire(outside, tenant, owner).await?;
 	}
 	Ok(())
 }

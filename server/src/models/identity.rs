@@ -105,12 +105,14 @@ impl CredentialStoreKeys {
 #[model(app_label = "identity", table_name = "credential_store_resources")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CredentialStoreResources {
+	#[field(primary_key = true)]
+	pub tenant_id: Uuid,
 	#[field(primary_key = true, field_type = "text")]
 	pub resource: String,
-	#[field]
-	pub workspace_id: Uuid,
-	#[field]
-	pub next_version: i64,
+	#[field(null = true)]
+	pub current_version: Option<i64>,
+	#[field(null = true)]
+	pub pinned_version: Option<i64>,
 	#[field(null = true)]
 	pub secret_id: Option<Uuid>,
 	#[field(field_type = "text", null = true)]
@@ -121,8 +123,6 @@ pub struct CredentialStoreResources {
 	pub fingerprint: Option<String>,
 	#[field(field_type = "text", null = true)]
 	pub last4: Option<String>,
-	#[field(field_type = "text", null = true)]
-	pub pinned_version: Option<String>,
 	#[field]
 	pub revision: i64,
 	#[field]
@@ -132,35 +132,29 @@ pub struct CredentialStoreResources {
 	#[field(null = true)]
 	pub retired_at: Option<DateTime<Utc>>,
 }
-write_row!(CredentialStoreResources, resource: field_resource);
-workspace_rows!(CredentialStoreResources, field_workspace_id);
+write_row!(CredentialStoreResources, tenant_id: field_tenant_id, resource: field_resource);
+tenant_rows!(CredentialStoreResources, field_tenant_id);
 
 #[model(app_label = "identity", table_name = "credential_store_versions")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CredentialStoreVersions {
+	#[field(primary_key = true)]
+	pub tenant_id: Uuid,
 	#[field(primary_key = true, field_type = "text")]
 	pub resource: String,
 	#[field(primary_key = true)]
 	pub version: i64,
-	#[field]
-	pub workspace_id: Uuid,
 	#[field(field_type = "text")]
 	pub key_id: String,
-	#[field(field_type = "text")]
-	pub algorithm: String,
 	#[field]
 	pub nonce: Vec<u8>,
 	#[field]
 	pub ciphertext: Vec<u8>,
-	#[field(field_type = "text")]
-	pub state: String,
 	#[field]
 	pub created_at: DateTime<Utc>,
-	#[field(null = true)]
-	pub disabled_at: Option<DateTime<Utc>>,
 }
-write_row!(CredentialStoreVersions, resource: field_resource, version: field_version);
-workspace_rows!(CredentialStoreVersions, field_workspace_id);
+write_row!(CredentialStoreVersions, tenant_id: field_tenant_id, resource: field_resource, version: field_version);
+tenant_rows!(CredentialStoreVersions, field_tenant_id);
 
 #[model(app_label = "identity", table_name = "plan_connections")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -168,80 +162,87 @@ pub struct PlanConnections {
 	#[field(primary_key = true)]
 	pub id: Uuid,
 	#[field]
-	pub workspace_id: Uuid,
-	#[field(field_type = "text")]
-	pub workspace_kind: String,
+	pub tenant_id: Uuid,
 	#[field]
 	pub owner_identity_id: Uuid,
 	#[field(field_type = "text")]
 	pub provider: String,
-	#[field(field_type = "text")]
-	pub account: String,
-	#[field(field_type = "text")]
-	pub client_id: String,
+	#[field(field_type = "text", null = true)]
+	pub account_subject: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub account_email: Option<String>,
 	#[field(field_type = "text")]
 	pub state: String,
-	#[field(field_type = "text")]
-	pub secret_resource: String,
-	#[field(field_type = "text", null = true)]
-	pub pinned_version: Option<String>,
-	#[field]
-	pub access_expires_at: DateTime<Utc>,
-	#[field]
-	pub refresh_expires_at: DateTime<Utc>,
-	#[field(null = true)]
-	pub earliest_refresh_at: Option<DateTime<Utc>>,
-	#[field(null = true)]
-	pub refreshed_at: Option<DateTime<Utc>>,
-	#[field]
-	pub connected_at: DateTime<Utc>,
 	#[field]
 	pub revision: i64,
-	#[field(field_type = "text")]
-	pub refresh_state: String,
 	#[field]
-	pub refresh_generation: i64,
+	pub claim_state: serde_json::Value,
 	#[field(null = true)]
-	pub refresh_owner: Option<Uuid>,
-	#[field(null = true)]
-	pub refresh_lease_until: Option<DateTime<Utc>>,
-	#[field(null = true)]
-	pub refresh_base_revision: Option<i64>,
-	#[field(field_type = "text", null = true)]
-	pub refresh_intent_version: Option<String>,
+	pub access_expires_at: Option<DateTime<Utc>>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
 	pub updated_at: DateTime<Utc>,
 }
 write_row!(PlanConnections, id: field_id);
-workspace_rows!(PlanConnections, field_workspace_id);
+tenant_rows!(PlanConnections, field_tenant_id);
 
-#[model(app_label = "identity", table_name = "workspace_connections")]
+#[model(app_label = "identity", table_name = "external_agent_profiles")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorkspaceConnections {
+pub struct ExternalAgentProfiles {
 	#[field(primary_key = true)]
 	pub id: Uuid,
 	#[field]
-	pub workspace_id: Uuid,
+	pub tenant_id: Uuid,
+	#[field]
+	pub owner_identity_id: Uuid,
+	#[field(field_type = "text")]
+	pub harness: String,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field]
+	pub credential_generation: i64,
+	#[field(field_type = "text", null = true)]
+	pub bundle_blob_key: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub bundle_sha256: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub account_label: Option<String>,
+	#[field]
+	pub hold_state: serde_json::Value,
+	#[field]
+	pub created_at: DateTime<Utc>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}
+write_row!(ExternalAgentProfiles, id: field_id);
+tenant_rows!(ExternalAgentProfiles, field_tenant_id);
+
+#[model(app_label = "identity", table_name = "tenant_connections")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TenantConnections {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field]
+	pub tenant_id: Uuid,
 	#[field(field_type = "text")]
 	pub name: String,
 	#[field(field_type = "text")]
-	pub kind: String,
+	pub provider: String,
 	#[field(field_type = "text", null = true)]
 	pub account: Option<String>,
 	#[field]
-	pub allowed_destinations: Vec<String>,
+	pub destinations: serde_json::Value,
 	#[field]
-	pub allowed_operations: Vec<String>,
-	#[field(field_type = "text", null = true)]
-	pub secret_resource: Option<String>,
-	#[field(field_type = "text", null = true)]
-	pub pinned_version: Option<String>,
+	pub operations: serde_json::Value,
 	#[field]
-	pub settings: serde_json::Value,
+	pub workspace_scope: serde_json::Value,
 	#[field(field_type = "text")]
 	pub state: String,
+	#[field(field_type = "text", null = true)]
+	pub credential_resource: Option<String>,
+	#[field]
+	pub settings: serde_json::Value,
 	#[field]
 	pub revision: i64,
 	#[field(null = true)]
@@ -258,16 +259,16 @@ pub struct WorkspaceConnections {
 	pub refresh_lease_until: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	pub refresh_base_revision: Option<i64>,
-	#[field(field_type = "text", null = true)]
-	pub refresh_intent_version: Option<String>,
-	#[field]
-	pub created_by: Uuid,
+	#[field(null = true)]
+	pub refresh_intent_version: Option<i64>,
+	#[field(null = true)]
+	pub revoked_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub created_by: Option<Uuid>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
 	pub updated_at: DateTime<Utc>,
-	#[field(null = true)]
-	pub revoked_at: Option<DateTime<Utc>>,
 }
-write_row!(WorkspaceConnections, id: field_id);
-workspace_rows!(WorkspaceConnections, field_workspace_id);
+write_row!(TenantConnections, id: field_id);
+tenant_rows!(TenantConnections, field_tenant_id);

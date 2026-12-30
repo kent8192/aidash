@@ -1,0 +1,360 @@
+//! External Agents behind ACP (ADR 0288): the internal API that the Pod of a job talks to, the
+//! accounts that people sign in to, and the money side of the model gateway.
+//!
+//! A Pod holds one token for one operation. What it may do is read from the Run, or from the
+//! sign-in, on every call.
+use crate::{
+	Store,
+	database::{self, provider_io::try_isolated_root},
+	http::ResponseBody,
+	registry::Runner,
+	store::tenants,
+};
+use aidash_application::{
+	self as app, OutsideTx, coordination::WorkspaceState, ports::WorkspaceRepository,
+};
+use aidash_domain::{
+	RunAuthority, TenantId, WorkspaceId,
+	external_agent::{ExternalAgentAuthMode, Harness},
+	ids::{AttemptId, OperationId},
+};
+use bytes::{Bytes, BytesMut};
+use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
+use http::{
+	HeaderValue, StatusCode,
+	header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER},
+	request::Parts,
+};
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use hyper::body::{Body, Frame};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+	io,
+	pin::Pin,
+	sync::Arc,
+	task::{Context, Poll, ready},
+	time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use uuid::Uuid;
+
+mod archives;
+mod gateway;
+mod jobs;
+mod manifest;
+pub(crate) mod profiles;
+#[cfg(test)]
+mod tests;
+mod tokens;
+
+pub(crate) use archives::purge;
+pub(crate) use gateway::authority;
+pub(crate) use jobs::take_turn;
+
+/// A digest in what this module keeps as JSON, written as it is everywhere else.
+mod digest_text {
+	use aidash_domain::capabilities::Digest;
+	use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+	pub(super) fn serialize<S: Serializer>(digest: &Digest, to: S) -> Result<S::Ok, S::Error> {
+		to.collect_str(digest)
+	}
+
+	pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Digest, D::Error> {
+		String::deserialize(from)?.parse().map_err(D::Error::custom)
+	}
+}
+
+/// Where the routes of this module begin.
+pub(crate) const ROUTES: &str = "/internal/acp/v1/";
+/// A tool call can carry a file of 64 MiB in Base64.
+const TOOL_BYTES: usize = 90 << 20;
+const RECORD_BYTES: usize = 5 << 20;
+const SMALL_BYTES: usize = 1 << 20;
+/// How long one archive may take to arrive.
+const UPLOAD_TIME: Duration = Duration::from_secs(600);
+const BODY_TIME: Duration = Duration::from_secs(90);
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The body of a request, as the network or a test gives it.
+pub(crate) trait Upload:
+	Body<Data = Bytes, Error: Into<BoxError>> + Send + Unpin + 'static
+{
+}
+impl<T> Upload for T where T: Body<Data = Bytes, Error: Into<BoxError>> + Send + Unpin + 'static {}
+
+/// Reads a body as a file that has at most `left` more bytes.
+struct BodyReader<B> {
+	body: B,
+	chunk: Bytes,
+	left: u64,
+}
+
+impl<B> BodyReader<B> {
+	fn new(body: B, limit: u64) -> Self {
+		Self {
+			body,
+			chunk: Bytes::new(),
+			left: limit,
+		}
+	}
+}
+
+impl<B: Upload> AsyncRead for BodyReader<B> {
+	fn poll_read(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buffer: &mut ReadBuf<'_>,
+	) -> Poll<io::Result<()>> {
+		while self.chunk.is_empty() {
+			let Some(frame) = ready!(Pin::new(&mut self.body).poll_frame(cx)) else {
+				return Poll::Ready(Ok(()));
+			};
+			let Ok(chunk) = frame.map_err(io::Error::other)?.into_data() else {
+				continue;
+			};
+			self.left = self
+				.left
+				.checked_sub(chunk.len() as u64)
+				.ok_or_else(|| io::Error::other("The archive is too large"))?;
+			self.chunk = chunk;
+		}
+		let count = self.chunk.len().min(buffer.remaining());
+		buffer.put_slice(&self.chunk.split_to(count));
+		Poll::Ready(Ok(()))
+	}
+}
+
+fn unreadable(error: impl std::fmt::Display) -> app::Error {
+	app::Error::Invalid(format!("The archive did not arrive: {error}"))
+}
+
+fn no_route() -> crate::Error {
+	crate::Error::NotFound("External Agent route".into())
+}
+
+fn reply(status: StatusCode, value: &Value) -> ResponseBody {
+	let mut response =
+		http::Response::new(Full::new(Bytes::from(value.to_string())).boxed_unsync());
+	*response.status_mut() = status;
+	response
+		.headers_mut()
+		.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+	response
+}
+
+fn nothing() -> ResponseBody {
+	let mut response = http::Response::new(Full::new(Bytes::new()).boxed_unsync());
+	*response.status_mut() = StatusCode::NO_CONTENT;
+	response
+}
+
+/// The Pod repeats what failed on this side, and gives up on what was refused.
+fn refusal(error: crate::Error) -> ResponseBody {
+	if !matches!(error, crate::Error::Unauthorized) && !error.is_forbidden() {
+		tracing::warn!(%error, "An External Agent request failed");
+	}
+	let answer = error.http_response();
+	let mut response = http::Response::new(Full::new(answer.body).boxed_unsync());
+	*response.status_mut() = answer.status;
+	*response.headers_mut() = answer.headers;
+	if answer.status.is_server_error() {
+		response
+			.headers_mut()
+			.insert(RETRY_AFTER, HeaderValue::from_static("2"));
+	}
+	response
+}
+
+/// Finish `work` even if the client goes away meanwhile: it repeats the request and finds the
+/// result.
+async fn detached<T: Send + 'static>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> BoxFuture<'a, app::Result<T>> + Send + 'static,
+) -> app::Result<T> {
+	tokio::spawn(try_isolated_root(work))
+		.await
+		.map_err(|error| app::Error::Internal(error.to_string()))?
+		.map_err(|_| app::Error::Unavailable("The server is stopping".into()))?
+}
+
+async fn collect(body: impl Upload, limit: usize) -> app::Result<Bytes> {
+	let invalid = || app::Error::Invalid("invalid or oversized request body".into());
+	Ok(
+		tokio::time::timeout(BODY_TIME, Limited::new(body, limit).collect())
+			.await
+			.map_err(|_| app::Error::Unavailable("The request took too long".into()))?
+			.map_err(|_| invalid())?
+			.to_bytes(),
+	)
+}
+
+async fn read_json<T: DeserializeOwned>(body: impl Upload, limit: usize) -> app::Result<T> {
+	Ok(serde_json::from_slice(&collect(body, limit).await?)?)
+}
+
+/// Answer one request of a Pod or of the gateway. The body is still on its way.
+pub(crate) async fn respond(store: Store, head: &Parts, body: impl Upload) -> ResponseBody {
+	Box::pin(route(store, head, body))
+		.await
+		.unwrap_or_else(refusal)
+}
+
+async fn route(store: Store, head: &Parts, body: impl Upload) -> crate::Result<ResponseBody> {
+	let path = head.uri.path();
+	let parts: Vec<_> = path
+		.strip_prefix(ROUTES)
+		.ok_or_else(no_route)?
+		.split('/')
+		.collect();
+	let [kind, operation, tail @ ..] = parts.as_slice() else {
+		return Err(no_route());
+	};
+	let operation: OperationId = operation.parse().map_err(|_| no_route())?;
+	let method = head.method.as_str();
+	if *kind == "gateway" {
+		return gateway::serve(store, head, operation, tail, body).await;
+	}
+	let token = head
+		.headers
+		.get("authorization")
+		.and_then(|value| value.to_str().ok())
+		.and_then(|value| value.strip_prefix("Bearer "))
+		.ok_or(crate::Error::Unauthorized)?;
+	match *kind {
+		"jobs" => {
+			let claims = tokens::verify_run(&store, tokens::Purpose::Control, token, operation)?;
+			let turn = Turn {
+				store,
+				tenant: claims.tenant_id,
+				auth: claims.authority(),
+				operation,
+			};
+			Box::pin(turn.route(method, tail, body)).await
+		}
+		"auth-jobs" => {
+			let claims = tokens::verify_sign_in(&store, token, operation)?;
+			Box::pin(profiles::serve(store, claims, method, tail, body)).await
+		}
+		_ => Err(no_route()),
+	}
+}
+
+/// The turn that a control token is for.
+struct Turn {
+	store: Store,
+	tenant: TenantId,
+	auth: RunAuthority,
+	operation: OperationId,
+}
+
+impl Turn {
+	async fn route(
+		self,
+		method: &str,
+		tail: &[&str],
+		body: impl Upload,
+	) -> crate::Result<ResponseBody> {
+		let Self {
+			store,
+			tenant,
+			auth,
+			operation,
+		} = self;
+		match (method, tail) {
+			("GET", ["manifest"]) => {
+				let manifest = database::run_owner(database::run_root(async |outside| {
+					manifest::of(&store, outside, tenant, auth, operation).await
+				}))
+				.await?;
+				Ok(reply(StatusCode::OK, &manifest))
+			}
+			("GET", ["archives", "profile"]) => {
+				let bundle = database::run_owner(database::run_root(async |outside| {
+					profiles::lend(&store, outside, tenant, auth, operation).await
+				}))
+				.await?;
+				Ok(bundle.map_or_else(nothing, archive))
+			}
+			("PUT", ["archives", "profile"]) => {
+				let bundle = profiles::receive(body).await?;
+				detached(move |outside| {
+					Box::pin(async move {
+						profiles::take_back(&store, outside, tenant, auth, operation, bundle).await
+					})
+				})
+				.await?;
+				Ok(nothing())
+			}
+			("GET", ["archives", kind]) => {
+				let kind = archives::Kind::parse(kind).ok_or_else(no_route)?;
+				let archive = database::run_owner(database::run_root(async |outside| {
+					archives::restore(&store, outside, auth, operation, kind).await
+				}))
+				.await?;
+				Ok(archive.unwrap_or_else(nothing))
+			}
+			("PUT", ["archives", kind]) => {
+				let kind = archives::Kind::parse(kind).ok_or_else(no_route)?;
+				let saved = database::run_owner(database::run_root(async |outside| {
+					archives::save(&store, outside, auth, operation, kind, body).await
+				}));
+				tokio::time::timeout(UPLOAD_TIME, saved)
+					.await
+					.map_err(|_| app::Error::Unavailable("The archive took too long".into()))??;
+				Ok(nothing())
+			}
+			("POST", ["tools"]) => {
+				let call: aidash_harness::acp::Call = read_json(body, TOOL_BYTES).await?;
+				let answer = detached(move |outside| {
+					Box::pin(async move {
+						let runtime = crate::worker::host(&store)?;
+						aidash_harness::acp::call_tool(
+							outside, &store, &runtime, auth, operation, call,
+						)
+						.await
+					})
+				})
+				.await?;
+				Ok(reply(StatusCode::OK, &json!(answer)))
+			}
+			("POST", ["events"]) => {
+				#[derive(Deserialize)]
+				struct Events {
+					records: Vec<aidash_harness::acp::Record>,
+				}
+				let Events { records } = read_json(body, RECORD_BYTES).await?;
+				let interrupt = detached(move |outside| {
+					Box::pin(async move {
+						aidash_harness::acp::observe(outside, &store, auth, operation, records)
+							.await
+					})
+				})
+				.await?;
+				Ok(reply(StatusCode::OK, &json!({ "interrupt": interrupt })))
+			}
+			("POST", ["complete"]) => {
+				let completion = read_json(body, TOOL_BYTES).await?;
+				detached(move |outside| {
+					Box::pin(async move {
+						jobs::complete(&store, outside, tenant, auth, operation, completion).await
+					})
+				})
+				.await?;
+				Ok(nothing())
+			}
+			_ => Err(no_route()),
+		}
+	}
+}
+
+/// A whole archive that is in memory already.
+fn archive(bytes: Vec<u8>) -> ResponseBody {
+	let mut response = http::Response::new(Full::new(Bytes::from(bytes)).boxed_unsync());
+	response
+		.headers_mut()
+		.insert(CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
+	response
+}

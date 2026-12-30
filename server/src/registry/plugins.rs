@@ -1,23 +1,22 @@
 //! Pinned package bytes and per-Agent data are independent. Testing updates
 //! only a report. Enabling and keeping data require a person's explicit edit.
 use super::*;
-use crate::models::{Artifacts, PluginData as Data, Plugins};
+use crate::models::{PluginData as Data, TenantPlugins as Plugins};
 use aidash_domain::{
-	Artifact, ArtifactVersionRef, PluginData, PluginSource, WorkspacePlugin,
+	Artifact, ArtifactVersionRef, PluginData, PluginSource, TenantPlugin,
 	agent_plugin::{self, AgentPluginRef, CheckReport, PluginFile, check::Required},
 	ids::PluginId,
-	workspace::Access,
 };
-use aidash_integrations::marketplace::{self, ArtifactFiles};
-use app::plugins::{self, DataKey, Package, PluginRepository};
+use aidash_integrations::marketplace;
+use app::plugins::{self, DataKey, Needs, PluginRepository, StoredData};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reinhardt::db::orm::Model;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{io::Read, path::PathBuf, sync::Arc};
+use std::{io::Read, path::PathBuf};
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
 	path: String,
@@ -38,21 +37,21 @@ fn decode(files: Vec<File>) -> Result<Vec<PluginFile>> {
 		.collect()
 }
 
-fn unpack(row: &Plugins) -> Result<WorkspacePlugin> {
+fn unpack(row: &Plugins) -> Result<TenantPlugin> {
 	let package: AgentPluginRef = serde_json::from_value(row.manifest["package"].clone())?;
-	if package.digest != row.package_sha256 || package.source.to_string() != row.source_ref {
+	if package.digest != row.digest || json!(package.source) != row.source {
 		return Err(Error::Conflict("Plugin digest or source changed".into()));
 	}
 	package.validate()?;
-	Ok(WorkspacePlugin {
+	Ok(TenantPlugin {
 		id: row.id.into(),
-		workspace_id: row.workspace_id.into(),
+		tenant_id: row.tenant_id.into(),
 		package,
 		saved_by: row.saved_by.map(Into::into),
 		enabled: row.enabled,
 		keeps_data: row.keeps_data,
 		last_check: row
-			.validation_report
+			.check_report
 			.clone()
 			.map(serde_json::from_value)
 			.transpose()?,
@@ -61,7 +60,7 @@ fn unpack(row: &Plugins) -> Result<WorkspacePlugin> {
 	})
 }
 
-fn validate(plugin: &WorkspacePlugin, files: &[PluginFile]) -> Result<()> {
+fn validate(plugin: &TenantPlugin, files: &[PluginFile]) -> Result<()> {
 	let loaded = agent_plugin::load(files).map_err(aidash_domain::Error::from)?;
 	if AgentPluginRef::of(&loaded, &plugin.package.source) != plugin.package {
 		return Err(Error::Conflict("Plugin package changed".into()));
@@ -69,9 +68,9 @@ fn validate(plugin: &WorkspacePlugin, files: &[PluginFile]) -> Result<()> {
 	Ok(())
 }
 
-async fn pinned(tx: &mut Tx, ws: WorkspaceId, id: PluginId) -> Result<Plugins> {
+async fn pinned(tx: &mut Tx, tenant: TenantId, id: PluginId) -> Result<Plugins> {
 	Plugins::objects()
-		.filter(Plugins::field_workspace_id().eq(ws.get()))
+		.filter(Plugins::field_tenant_id().eq(tenant.get()))
 		.filter(Plugins::field_id().eq(id.get()))
 		.all_with_executor(tx)
 		.await?
@@ -79,24 +78,21 @@ async fn pinned(tx: &mut Tx, ws: WorkspaceId, id: PluginId) -> Result<Plugins> {
 		.ok_or_else(|| absent("Plugin"))
 }
 
-async fn current_data(
+/// The Plugin, the Workspace and what the Agent's Runs keep there, while `actor` may use it.
+async fn stored(
 	tx: &mut Tx,
 	actor: Principal,
 	key: DataKey<'_>,
 	now: DateTime<Utc>,
-) -> Result<Option<PluginData>> {
+) -> Result<StoredData> {
 	let ws = key.workspace_id;
 	let owner = actor.check(tx, ws, now).await?;
-	let plugin = pinned(tx, ws, key.plugin_id).await?;
-	if !plugin.enabled
-		|| !plugin.keeps_data
-		|| plugin.saved_by.is_none()
-		|| key.agent_id.is_empty()
-		|| matches!(actor, Principal::Run(_)) && owner != key.agent_id
-	{
+	let workspace = tenants::read_workspace(tx, ws).await?;
+	let plugin = unpack(&pinned(tx, workspace.tenant_id, key.plugin_id).await?)?;
+	if key.agent_id.is_empty() || matches!(actor, Principal::Run(_)) && owner != key.agent_id {
 		return Err(denied());
 	}
-	Ok(Data::objects()
+	let data = Data::objects()
 		.filter(Data::field_workspace_id().eq(ws.get()))
 		.filter(Data::field_plugin_id().eq(key.plugin_id.get()))
 		.filter(Data::field_agent_id().eq(key.agent_id.to_owned()))
@@ -111,7 +107,12 @@ async fn current_data(
 			payload: r.payload,
 			payload_sha256: r.payload_sha256,
 			updated_at: r.updated_at,
-		}))
+		});
+	Ok(StoredData {
+		workspace,
+		plugin,
+		data,
+	})
 }
 
 #[derive(Deserialize)]
@@ -119,26 +120,26 @@ struct Distribution {
 	endpoint: String,
 	connection_id: Uuid,
 	owner_account_id: Uuid,
-	workspace_id: WorkspaceId,
+	tenant_id: TenantId,
 	personal_owner: Option<IdentityId>,
 	secret_file: PathBuf,
 }
 
-async fn marketplace(workspace: WorkspaceId) -> app::Result<marketplace::Client> {
+async fn marketplace(tenant: TenantId) -> app::Result<marketplace::Client> {
 	let unavailable = || app::Error::Unavailable("Marketplace is not connected".into());
 	let settings = std::env::var_os("AIDASH_MARKETPLACE_SETTINGS").ok_or_else(unavailable)?;
 	let bytes = tokio::fs::read(settings).await.map_err(|_| unavailable())?;
 	let rows: Vec<Distribution> = serde_json::from_slice(&bytes)?;
 	let row = rows
 		.into_iter()
-		.find(|r| r.workspace_id == workspace)
+		.find(|r| r.tenant_id == tenant)
 		.ok_or_else(unavailable)?;
 	marketplace::Client::new(
 		&row.endpoint,
 		marketplace::Connection {
 			connection_id: row.connection_id,
 			owner_account_id: row.owner_account_id,
-			workspace_id: workspace,
+			tenant_id: tenant,
 			personal_owner: row.personal_owner,
 			secret_file: row.secret_file,
 		},
@@ -183,9 +184,52 @@ fn archive(bytes: &[u8]) -> Result<Vec<PluginFile>> {
 	Ok(files)
 }
 
+/// Do `work` in a task of its own, for the ports that have no OutsideTx to lend.
+async fn alone<T: Send + 'static>(
+	store: &Store,
+	work: impl for<'a> FnOnce(Store, &'a mut OutsideTx) -> BoxFuture<'a, app::Result<T>>
+	+ Send
+	+ 'static,
+) -> app::Result<T> {
+	let store = store.clone();
+	try_isolated_root(move |outside| work(store, outside))
+		.await
+		.map_err(|_| app::Error::Unavailable("Worker draining".into()))?
+}
+
+/// The bytes that are kept for a pinned copy. They belong to the Registry, so that the Workspace an
+/// Artifact came from can go.
+fn pack(files: &[PluginFile]) -> Result<Vec<u8>> {
+	let files: Vec<_> = files
+		.iter()
+		.map(|file| File {
+			path: file.path.clone(),
+			content_base64: STANDARD.encode(&file.bytes),
+		})
+		.collect();
+	Ok(serde_json::to_vec(&files)?)
+}
+
 #[async_trait]
-impl ArtifactFiles for Store {
-	async fn published(
+impl PluginRepository for Store {
+	async fn package(
+		&self,
+		outside: &mut OutsideTx,
+		by: TenantAccess,
+		source: &PluginSource,
+	) -> app::Result<Vec<PluginFile>> {
+		administrate(self, outside, by, async |_, _| Ok(())).await?;
+		let marketplace = if matches!(source, PluginSource::Marketplace { .. }) {
+			Some(marketplace(by.tenant_id()).await?)
+		} else {
+			None
+		};
+		marketplace::Sources { marketplace }
+			.package(outside, by, source)
+			.await
+	}
+
+	async fn artifact(
 		&self,
 		outside: &mut OutsideTx,
 		workspace: WorkspaceId,
@@ -218,143 +262,95 @@ impl ArtifactFiles for Store {
 		PluginSource::of_artifact(workspace, &artifact, &files)?;
 		Ok((artifact, files))
 	}
-}
-
-#[async_trait]
-impl PluginRepository for Store {
-	async fn package(
-		&self,
-		outside: &mut OutsideTx,
-		ws: WorkspaceId,
-		by: Actor<'_>,
-		source: &PluginSource,
-	) -> app::Result<Package> {
-		let actor = Principal::of(by, ws)?;
-		self.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				let now = crate::lock_workspace(tx, ws).await?;
-				actor.check(tx, ws, now).await?;
-				Ok(())
-			})
-			.await?;
-		let marketplace = if matches!(source, PluginSource::Marketplace { .. }) {
-			Some(marketplace(ws).await?)
-		} else {
-			None
-		};
-		marketplace::Sources {
-			marketplace,
-			artifacts: Arc::new(self.clone()),
-		}
-		.package(outside, ws, by, source)
-		.await
-	}
 
 	async fn insert(
 		&self,
 		outside: &mut OutsideTx,
-		by: Actor<'_>,
-		plugin: &WorkspacePlugin,
+		by: TenantAccess,
+		plugin: &TenantPlugin,
 		files: &[PluginFile],
-	) -> app::Result<WorkspacePlugin> {
-		let ws = plugin.workspace_id;
-		let actor = Principal::of(by, ws)?;
+	) -> app::Result<TenantPlugin> {
+		by.within(plugin.tenant_id)?;
 		validate(plugin, files)?;
-		let package = &plugin.package;
-		let (kind, artifact_id, artifact_version) = match &package.source {
-			PluginSource::Marketplace { .. } => ("marketplace", None, None),
-			PluginSource::Github { .. } => ("github", None, None),
-			PluginSource::Artifact {
-				artifact_id,
-				version,
-			} => ("artifact", Some(artifact_id.get()), Some(*version)),
-		};
-		let files = files
-			.iter()
-			.map(|f| json!({"path":f.path,"content_base64":STANDARD.encode(&f.bytes)}))
-			.collect::<Vec<_>>();
-		let manifest = json!({"package":package,"files":files});
-		self.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				let now = crate::lock_workspace(tx, ws).await?;
-				actor.check(tx, ws, now).await?;
-				if let (Some(id), Some(version)) = (artifact_id, artifact_version)
-					&& !Artifacts::objects()
-						.filter(Artifacts::field_workspace_id().eq(ws.get()))
-						.filter(Artifacts::field_id().eq(id))
-						.filter(Artifacts::field_version().eq(version))
-						.all_with_executor(tx)
-						.await?
-						.iter()
-						.any(|a| a.withdrawn_at.is_none())
-				{
-					return Err(absent("Artifact version"));
-				}
-				if let Some(row) = Plugins::objects()
-					.filter(Plugins::field_workspace_id().eq(ws.get()))
-					.filter(Plugins::field_package_sha256().eq(package.digest.clone()))
-					.all_with_executor(tx)
-					.await?
-					.pop()
-				{
-					let current = unpack(&row)?;
-					if current.package != *package {
-						return Err(Error::Conflict("Plugin source changed".into()));
-					}
-					return Ok(current);
-				}
-				let row = Plugins {
-					id: plugin.id.get(),
-					workspace_id: ws.get(),
-					name: package.name.as_str().into(),
-					version: package.version.clone(),
-					source_kind: kind.into(),
-					source_ref: package.source.to_string(),
-					artifact_id,
-					artifact_version,
-					package_sha256: package.digest.clone(),
-					manifest,
-					validation_report: None,
-					validated_at: None,
-					enabled: false,
-					keeps_data: false,
-					saved_by: None,
-					created_at: now,
-					updated_at: now,
-				};
-				row.add(tx).await?;
-				unpack(&row)
+		let bytes = pack(files)?;
+		let kept = outside
+			.exclusive(async || {
+				self.blobs
+					.put_stream(
+						crate::store::registry::files_of(plugin.tenant_id),
+						Box::pin(std::io::Cursor::new(bytes)),
+					)
+					.await
 			})
-			.await
-			.map_err(Into::into)
+			.await?;
+		let package = &plugin.package;
+		administrate(self, outside, by, async |tx, now| {
+			if let Some(row) = Plugins::objects()
+				.filter(Plugins::field_tenant_id().eq(plugin.tenant_id.get()))
+				.filter(Plugins::field_digest().eq(package.digest.clone()))
+				.all_with_executor(tx)
+				.await?
+				.pop()
+			{
+				let current = unpack(&row)?;
+				if current.package != *package {
+					return Err(Error::Conflict("Plugin source changed".into()));
+				}
+				return Ok(current);
+			}
+			let row = Plugins {
+				id: plugin.id.get(),
+				tenant_id: plugin.tenant_id.get(),
+				name: package.name.as_str().into(),
+				// The manifest says whether it has one. The column only takes a word.
+				version: package
+					.version
+					.clone()
+					.unwrap_or_else(|| "unversioned".into()),
+				source: json!(package.source),
+				digest: package.digest.clone(),
+				package_blob_key: Some(kept.digest.to_string()),
+				manifest: json!({"package":package}),
+				check_report: None,
+				enabled: false,
+				keeps_data: false,
+				saved_by: None,
+				created_at: now,
+				updated_at: now,
+			};
+			row.add(tx).await?;
+			unpack(&row)
+		})
+		.await
 	}
 
-	async fn get(
-		&self,
-		ws: WorkspaceId,
-		by: Actor<'_>,
-		id: PluginId,
-	) -> app::Result<WorkspacePlugin> {
-		let actor = Principal::of(by, ws)?;
-		independent(self, ws, move |tx, now| {
+	async fn get(&self, by: By<'_>, id: PluginId) -> app::Result<TenantPlugin> {
+		let reader = Reader::of(by)?;
+		alone(self, move |store, outside| {
 			Box::pin(async move {
-				actor.check(tx, ws, now).await?;
-				unpack(&pinned(tx, ws, id).await?)
+				reader
+					.read(&store, outside, async |tx, tenant| {
+						unpack(&pinned(tx, tenant, id).await?)
+					})
+					.await
 			})
 		})
 		.await
 	}
 
-	async fn list(&self, ws: WorkspaceId, by: Actor<'_>) -> app::Result<Vec<WorkspacePlugin>> {
-		let actor = Principal::of(by, ws)?;
-		independent(self, ws, move |tx, now| {
+	async fn list(&self, by: By<'_>) -> app::Result<Vec<TenantPlugin>> {
+		let reader = Reader::of(by)?;
+		alone(self, move |store, outside| {
 			Box::pin(async move {
-				actor.check(tx, ws, now).await?;
-				Plugins::rows(tx, ws.get())
-					.await?
-					.iter()
-					.map(unpack)
-					.collect()
+				reader
+					.read(&store, outside, async |tx, tenant| {
+						Plugins::rows(tx, tenant.get())
+							.await?
+							.iter()
+							.map(unpack)
+							.collect()
+					})
+					.await
 			})
 		})
 		.await
@@ -363,105 +359,116 @@ impl PluginRepository for Store {
 	async fn pinned_files(
 		&self,
 		outside: &mut OutsideTx,
-		by: Actor<'_>,
-		plugin: &WorkspacePlugin,
+		by: By<'_>,
+		plugin: &TenantPlugin,
 	) -> app::Result<Vec<PluginFile>> {
-		let ws = plugin.workspace_id;
-		let actor = Principal::of(by, ws)?;
-		let row = self
-			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				let now = crate::lock_workspace(tx, ws).await?;
-				actor.check(tx, ws, now).await?;
-				pinned(tx, ws, plugin.id).await
+		let row = Reader::of(by)?
+			.read(self, outside, async |tx, tenant| {
+				if tenant != plugin.tenant_id {
+					return Err(denied());
+				}
+				pinned(tx, tenant, plugin.id).await
 			})
 			.await?;
 		if unpack(&row)?.package != plugin.package {
 			return Err(denied().into());
 		}
-		let files = decode(serde_json::from_value(row.manifest["files"].clone())?)?;
+		let damaged = || app::Error::Conflict("Plugin package is damaged".into());
+		let key: aidash_domain::capabilities::Digest = row
+			.package_blob_key
+			.as_deref()
+			.and_then(|key| key.parse().ok())
+			.ok_or_else(damaged)?;
+		let bytes = outside
+			.exclusive(async || {
+				let mut kept = self
+					.blobs
+					.get(
+						crate::store::registry::files_of(plugin.tenant_id),
+						key,
+						None,
+					)
+					.await?
+					.ok_or_else(damaged)?;
+				let mut bytes = Vec::new();
+				tokio::io::AsyncReadExt::read_to_end(&mut kept, &mut bytes)
+					.await
+					.map_err(|_| damaged())?;
+				Ok::<_, app::Error>(bytes)
+			})
+			.await?;
+		let files = decode(serde_json::from_slice(&bytes)?)?;
 		validate(plugin, &files)?;
 		Ok(files)
 	}
 
 	async fn record_check(
 		&self,
-		by: Actor<'_>,
-		plugin: &WorkspacePlugin,
+		by: TenantAccess,
+		plugin: &TenantPlugin,
 		report: &CheckReport,
 	) -> app::Result<()> {
-		let ws = plugin.workspace_id;
-		let actor = Principal::of(by, ws)?;
+		by.within(plugin.tenant_id)?;
 		let (id, report) = (plugin.id, report.clone());
-		independent(self, ws, move |tx, now| {
+		alone(self, move |store, outside| {
 			Box::pin(async move {
-				actor.check(tx, ws, now).await?;
-				let mut row = pinned(tx, ws, id).await?;
-				if row.package_sha256 != report.digest {
-					return Err(denied());
-				}
-				if row
-					.validated_at
-					.is_none_or(|date| date <= report.checked_at)
-				{
-					row.validation_report = Some(json!(report));
-					row.validated_at = Some(crate::database::postgres_timestamp(report.checked_at));
-					row.updated_at = now;
-					row.put(tx).await?;
-				}
-				Ok(())
-			})
-		})
-		.await
-	}
-
-	async fn settings(&self, by: Access, plugin: &WorkspacePlugin) -> app::Result<()> {
-		let ws = plugin.workspace_id;
-		by.within(ws)?;
-		let plugin = plugin.clone();
-		independent(self, ws, move |tx, now| {
-			Box::pin(async move {
-				Principal::Person(by.identity_id())
-					.check(tx, ws, now)
-					.await?;
-				let mut row = pinned(tx, ws, plugin.id).await?;
-				if unpack(&row)?.package != plugin.package {
-					return Err(denied());
-				}
-				if plugin.enabled {
-					row.saved_by.get_or_insert(by.identity_id().get());
-				}
-				row.enabled = plugin.enabled;
-				row.keeps_data = plugin.keeps_data;
-				row.updated_at = now;
-				row.put(tx).await
-			})
-		})
-		.await
-	}
-
-	async fn data(
-		&self,
-		by: Actor<'_>,
-		plugin: &WorkspacePlugin,
-		agent_id: &str,
-	) -> app::Result<Option<PluginData>> {
-		let ws = plugin.workspace_id;
-		let actor = Principal::of(by, ws)?;
-		let (agent_id, plugin_id) = (agent_id.to_owned(), plugin.id);
-		independent(self, ws, move |tx, now| {
-			Box::pin(async move {
-				current_data(
-					tx,
-					actor,
-					DataKey {
-						workspace_id: ws,
-						plugin_id,
-						agent_id: &agent_id,
-					},
-					now,
-				)
+				administrate(&store, outside, by, async |tx, now| {
+					let mut row = pinned(tx, by.tenant_id(), id).await?;
+					if row.digest != report.digest {
+						return Err(denied());
+					}
+					if unpack(&row)?
+						.last_check
+						.is_none_or(|last| last.checked_at <= report.checked_at)
+					{
+						row.check_report = Some(json!(report));
+						row.updated_at = now;
+						row.put(tx).await?;
+					}
+					Ok(())
+				})
 				.await
+			})
+		})
+		.await
+	}
+
+	async fn settings(&self, by: TenantAccess, plugin: &TenantPlugin) -> app::Result<()> {
+		by.within(plugin.tenant_id)?;
+		let plugin = plugin.clone();
+		alone(self, move |store, outside| {
+			Box::pin(async move {
+				administrate(&store, outside, by, async |tx, now| {
+					let mut row = pinned(tx, by.tenant_id(), plugin.id).await?;
+					if unpack(&row)?.package != plugin.package {
+						return Err(denied());
+					}
+					if plugin.enabled {
+						row.saved_by.get_or_insert(by.identity_id().get());
+					}
+					row.enabled = plugin.enabled;
+					row.keeps_data = plugin.keeps_data;
+					row.updated_at = now;
+					row.put(tx).await
+				})
+				.await
+			})
+		})
+		.await
+	}
+
+	async fn data(&self, by: Actor<'_>, key: DataKey<'_>) -> app::Result<StoredData> {
+		let ws = key.workspace_id;
+		let actor = Principal::of(by, ws)?;
+		let (agent_id, plugin_id) = (key.agent_id.to_owned(), key.plugin_id);
+		independent(self, ws, move |tx, now| {
+			Box::pin(async move {
+				let key = DataKey {
+					workspace_id: ws,
+					plugin_id,
+					agent_id: &agent_id,
+				};
+				stored(tx, actor, key, now).await
 			})
 		})
 		.await
@@ -486,9 +493,11 @@ impl PluginRepository for Store {
 					plugin_id: next.plugin_id,
 					agent_id: &next.agent_id,
 				};
-				let current = current_data(tx, actor, key, now)
-					.await?
-					.map_or(0, |d| d.version);
+				let StoredData { plugin, data, .. } = stored(tx, actor, key, now).await?;
+				if !plugin.enabled || !plugin.keeps_data || plugin.saved_by.is_none() {
+					return Err(denied());
+				}
+				let current = data.map_or(0, |data| data.version);
 				if expected != current {
 					return Err(Error::Conflict(format!(
 						"current Plugin data version is {current}"
@@ -496,6 +505,7 @@ impl PluginRepository for Store {
 				}
 				let row = Data {
 					workspace_id: ws.get(),
+					tenant_id: plugin.tenant_id.get(),
 					agent_id: next.agent_id,
 					plugin_id: next.plugin_id.get(),
 					version: next.version,
@@ -518,6 +528,8 @@ impl PluginRepository for Store {
 #[serde(deny_unknown_fields)]
 struct New {
 	source: PluginSource,
+	/// Where the Artifact is that becomes a Plugin.
+	workspace_id: Option<WorkspaceId>,
 }
 
 #[derive(Deserialize)]
@@ -533,39 +545,80 @@ struct Write {
 	files: Vec<File>,
 }
 
-pub(super) async fn route(
+/// The oldest first.
+fn offered(mut plugins: Vec<TenantPlugin>) -> Vec<TenantPlugin> {
+	plugins.sort_by_key(|plugin| (plugin.created_at, plugin.id));
+	plugins
+}
+
+pub(super) async fn registry(
 	store: &Store,
 	outside: &mut OutsideTx,
+	by: TenantAccess,
+	path: &[&str],
+	req: &Request,
+) -> Result<Reply> {
+	let caller = By::Tenant(by);
+	match (req.method.as_str(), path) {
+		("GET", ["plugins"]) => Reply::json(offered(PluginRepository::list(store, caller).await?)),
+		("POST", ["plugins"]) => {
+			let body: New = serde_json::from_value(req.json()?)?;
+			let from = match (&body.source, body.workspace_id) {
+				(PluginSource::Artifact { .. }, Some(workspace)) => {
+					if store.scope(outside, workspace).await?.tenant() != Some(by.tenant_id().get())
+					{
+						return Err(absent("Workspace"));
+					}
+					let access = store
+						.workspace_tx(outside, workspace, async |tx| {
+							tenants::access(tx, workspace, by.identity_id()).await
+						})
+						.await?;
+					Some(access)
+				}
+				(PluginSource::Artifact { .. }, None) => {
+					return Err(invalid("An Artifact needs the Workspace that it is in"));
+				}
+				_ => None,
+			};
+			Reply::json(plugins::pin(outside, store, by, body.source, from).await?)
+		}
+		("POST", ["plugins", plugin, "enable"]) => {
+			let body: Enable = serde_json::from_value(req.json()?)?;
+			let id = id(plugin)?.into();
+			plugins::save_and_enable(store, by, id, Some(body.keeps_data)).await?;
+			Reply::json(PluginRepository::get(store, caller, id).await?)
+		}
+		("POST", ["plugins", plugin, "disable"]) => {
+			let id = id(plugin)?.into();
+			plugins::disable(store, by, id).await?;
+			// A Run may not go on with what an administrator just turned off.
+			store.settle_tenant(outside, by.tenant_id()).await?;
+			Reply::json(PluginRepository::get(store, caller, id).await?)
+		}
+		("POST", ["plugins", plugin, "test"]) => {
+			let required: Required = serde_json::from_value(req.json()?)?;
+			let host = super::trial::host(store)?;
+			let id = id(plugin)?.into();
+			let needs = Needs::Exactly(required);
+			Reply::json(plugins::test(outside, store, &host, by, id, needs).await?)
+		}
+		_ => Err(absent("route")),
+	}
+}
+
+pub(super) async fn route(
+	store: &Store,
 	ws: WorkspaceId,
 	by: Actor<'_>,
 	path: &[&str],
 	req: &Request,
 ) -> Result<Value> {
 	match (req.method.as_str(), path) {
-		("GET", ["plugins"]) => Ok(json!(PluginRepository::list(store, ws, by).await?)),
-		("POST", ["plugins"]) => {
-			let body: New = serde_json::from_value(req.json()?)?;
-			Ok(json!(
-				plugins::pin(outside, store, ws, by, body.source).await?
-			))
-		}
-		("POST", ["plugins", plugin, "enable"]) => {
-			let Actor::Person(person) = by else {
-				return Err(denied());
-			};
-			let body: Enable = serde_json::from_value(req.json()?)?;
-			let plugin_id = id(plugin)?.into();
-			plugins::save_and_enable(store, person, plugin_id, body.keeps_data).await?;
-			Ok(json!(
-				PluginRepository::get(store, ws, by, plugin_id).await?
-			))
-		}
-		("POST", ["plugins", plugin, "test"]) => {
-			let required: Required = serde_json::from_value(req.json()?)?;
-			let host = super::trial::host(store, &required)?;
-			Ok(json!(
-				plugins::test(outside, store, &host, ws, by, id(plugin)?.into(), &required).await?
-			))
+		("GET", ["plugins"]) => {
+			let mut plugins = PluginRepository::list(store, By::Workspace(ws, by)).await?;
+			plugins.retain(|plugin| plugin.enabled);
+			Ok(json!(offered(plugins)))
 		}
 		(method @ ("GET" | "PUT"), ["plugin-data", agent_id, plugin]) => {
 			let key = DataKey {
@@ -584,8 +637,7 @@ pub(super) async fn route(
 				)
 				.await?;
 			}
-			let pin = PluginRepository::get(store, ws, by, key.plugin_id).await?;
-			let current = store.data(by, &pin, agent_id).await?;
+			let current = store.data(by, key).await?.data;
 			let updated_at = current.as_ref().map(|d| d.updated_at);
 			let version = current.as_ref().map_or(0, |d| d.version);
 			let files = match current {

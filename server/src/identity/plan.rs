@@ -1,10 +1,10 @@
 //! The desktop listener and browser paste use the same, one-use PKCE attempt.
-//! Reserve, inspect and consume it under the Workspace lock. Only then may an
+//! Reserve, inspect and consume it under the lock of the Personal Tenant. Only then may an
 //! exchange contact the provider. No adapter lock survives an HTTP request.
 use super::*;
-use crate::models::Workspaces;
+use crate::store::tenants;
 use aidash_domain::{
-	Workspace,
+	Tenant,
 	plan_connections::{self as domain, Scope},
 };
 use aidash_integrations::chatgpt::ChatgptAuthorization;
@@ -31,10 +31,10 @@ pub(super) fn service(store: &Store) -> Result<plans::Service> {
 pub(crate) async fn retire_plan(
 	store: &Store,
 	outside: &mut OutsideTx,
-	workspace: &Workspace,
+	tenant: &Tenant,
 	owner: IdentityId,
 ) -> Result<()> {
-	let scope = Scope::of(workspace, owner).map_err(|_| connections::denied())?;
+	let scope = Scope::of(tenant, owner).map_err(|_| connections::denied())?;
 	Box::pin(service(store)?.retire(outside, &scope, &owner.to_string())).await?;
 	Ok(())
 }
@@ -49,17 +49,13 @@ pub(crate) async fn plan_access(
 ) -> app::Result<app::provider_access::PlanAccess> {
 	use app::{ports::WorkspaceRepository, provider_access::PlanAccess};
 	let ws = authority.workspace_id;
-	let workspace: Workspace = store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			let row = Workspaces::rows(tx, ws.get())
-				.await?
-				.pop()
-				.ok_or_else(connections::denied)?;
-			Ok(serde_json::from_value(serde_json::to_value(row)?)?)
+	let tenant = store
+		.workspace_tx(outside, ws, async |tx| {
+			let id = tenants::workspace_tenant(tx, ws).await?;
+			tenants::read_tenant(tx, id).await
 		})
 		.await?;
-	let scope = Scope::of(&workspace, workspace.owner_identity_id).map_err(app::Error::Plan)?;
+	let scope = Scope::of(&tenant, tenant.owner_identity_id)?;
 	let absent = || app::Error::Plan(domain::Failure::NotConnected);
 	let row = store
 		.read_snapshot(outside, &scope)
@@ -73,7 +69,7 @@ pub(crate) async fn plan_access(
 		.transact(outside, ws, |state, now| {
 			state.admit(authority, now)?;
 			let requester = state.task(authority.task_id)?.task.requester_identity_id;
-			if Scope::of(&state.workspace, requester).map_err(app::Error::Plan)? != scope {
+			if Scope::of(&state.tenant, requester)? != scope {
 				return Err(absent());
 			}
 			let context = state
@@ -98,23 +94,52 @@ pub(crate) async fn plan_access(
 		service: Arc::new(service(store)?),
 		scope,
 		pin,
-		authority,
+		authority: Some(authority),
 	})
 }
 
-fn attempt_key(ws: WorkspaceId) -> String {
-	format!("aidash-store/plan-attempts/{ws}")
+/// The plan as the Tenant Configurator uses it, for the one person whose Tenant this is.
+pub(crate) async fn configurator_plan(
+	store: &Store,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	person: IdentityId,
+) -> app::Result<app::provider_access::PlanAccess> {
+	let tenant = store
+		.in_tenant(outside, tenant, async |tx| {
+			connections::access(tx, tenant, person, true).await
+		})
+		.await?;
+	let scope = Scope::of(&tenant, person)?;
+	let absent = || app::Error::Plan(domain::Failure::NotConnected);
+	let row = store
+		.read_snapshot(outside, &scope)
+		.await?
+		.row
+		.ok_or_else(absent)?;
+	row.require_usable(scope, Utc::now())
+		.map_err(app::Error::Plan)?;
+	Ok(app::provider_access::PlanAccess {
+		service: Arc::new(service(store)?),
+		pin: row.pin(),
+		scope,
+		authority: None,
+	})
+}
+
+fn attempt_key(tenant: TenantId) -> String {
+	format!("{LOCAL_CREDENTIAL}plan-attempts/{tenant}")
 }
 
 /// Keep the next version counter even after consumption. A future
-/// authorization uses fresh associated data for this Workspace.
-async fn cancel_attempt(tx: &mut AtomicTransaction, ws: WorkspaceId) -> Result<()> {
-	let key = attempt_key(ws);
-	if let Some(mut row) = journal::find(tx, ws, &key).await?
+/// authorization uses fresh associated data for this Tenant.
+async fn cancel_attempt(tx: &mut AtomicTransaction, tenant: TenantId) -> Result<()> {
+	let key = attempt_key(tenant);
+	if let Some(mut row) = find_secret(tx, tenant, &key).await?
 		&& row.pinned_version.take().is_some()
 	{
 		crate::models::CredentialStoreVersions::objects()
-			.filter(crate::models::CredentialStoreVersions::field_workspace_id().eq(ws.get()))
+			.filter(crate::models::CredentialStoreVersions::field_tenant_id().eq(tenant.get()))
 			.filter(crate::models::CredentialStoreVersions::field_resource().eq(key))
 			.delete_with_conn(tx)
 			.await?;
@@ -166,7 +191,7 @@ async fn start(
 	scope: Scope,
 	port: Option<u16>,
 ) -> Result<Reply> {
-	let ws = scope.workspace_id();
+	let tenant = scope.tenant_id();
 	let owner = scope.owner_identity_id();
 	let saved_client = service(store)?.check(outside, &scope).await?;
 	let challenge = plans::begin(
@@ -175,14 +200,13 @@ async fn start(
 		port.unwrap_or(domain::PASTE_PORT),
 		saved_client.as_deref(),
 	)?;
-	store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			connections::access(tx, ws, owner, true).await?;
-			let key = attempt_key(ws);
-			let row = journal::find(tx, ws, &key)
+	Ok(store
+		.in_tenant(outside, tenant, async |tx| {
+			connections::access(tx, tenant, owner, true).await?;
+			let key = attempt_key(tenant);
+			let row = find_secret(tx, tenant, &key)
 				.await?
-				.unwrap_or_else(|| secret_resource(ws, key));
+				.unwrap_or_else(|| secret_resource(tenant, key));
 			let attempt_id = Uuid::now_v7();
 			let expires_at = Utc::now() + Duration::minutes(plans::LIFETIME_MINUTES);
 			let sealed = SecretString::from(
@@ -207,7 +231,7 @@ async fn start(
 				"listening": false,
 			}))
 		})
-		.await
+		.await?)
 }
 
 async fn finish(
@@ -217,18 +241,17 @@ async fn finish(
 	attempt: Option<Uuid>,
 	url: Option<SecretString>,
 ) -> Result<Reply> {
-	let ws = scope.workspace_id();
+	let tenant = scope.tenant_id();
 	let owner = scope.owner_identity_id();
 	let consumed = store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			connections::access(tx, ws, owner, true).await?;
-			let key = attempt_key(ws);
-			let row = journal::find(tx, ws, &key)
+		.in_tenant(outside, tenant, async |tx| {
+			connections::access(tx, tenant, owner, true).await?;
+			let key = attempt_key(tenant);
+			find_secret(tx, tenant, &key)
 				.await?
 				.filter(|r| r.pinned_version.is_some())
 				.ok_or_else(ended)?;
-			let secret = read_secret(store, tx, ws, &key, row.pinned_version.as_deref()).await?;
+			let secret = read_secret(store, tx, tenant, &key).await?;
 			let held: Held = serde_json::from_str(secret.expose_secret())?;
 			if held.owner != owner
 				|| held.expires_at <= Utc::now()
@@ -241,7 +264,7 @@ async fn finish(
 			if callback.state != held.state.expose_secret() {
 				return Err(ended());
 			}
-			cancel_attempt(tx, ws).await?;
+			cancel_attempt(tx, tenant).await?;
 			Ok(Some((held, callback)))
 		})
 		.await?;
@@ -282,17 +305,16 @@ enum Step {
 pub(super) async fn handle(
 	store: &Store,
 	outside: &mut OutsideTx,
-	ws: WorkspaceId,
+	tenant: TenantId,
 	person: IdentityId,
 	req: &Request,
 ) -> Result<Reply> {
-	let workspace = store
-		.pool
-		.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-			connections::access(tx, ws, person, true).await
+	let owned = store
+		.in_tenant(outside, tenant, async |tx| {
+			connections::access(tx, tenant, person, true).await
 		})
 		.await?;
-	let scope = Scope::of(&workspace, person).map_err(|_| connections::denied())?;
+	let scope = Scope::of(&owned, person).map_err(|_| connections::denied())?;
 	let enabled = !store.identity.keys.is_empty();
 	let mut reply = match req.method.as_str() {
 		"GET" => {

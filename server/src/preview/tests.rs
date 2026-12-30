@@ -220,7 +220,7 @@ async fn a_live_origin_is_fenced_by_the_run_generation_and_never_exposes_the_pod
 	use crate::models::TaskRuns;
 	use aidash_domain::{
 		preview::live::{Limits, LivePreview, StopReason},
-		task::{AgentRef, GoalText, NewTask, TaskLimits, specialist::NewSpecialist},
+		task::{GoalText, NewTask, TaskLimits},
 	};
 	let (fixture, store, ws, person) = workspace().await;
 	let login = database::test_database::with_login(&fixture.url, "aidash_preview");
@@ -228,21 +228,9 @@ async fn a_live_origin_is_fenced_by_the_run_generation_and_never_exposes_the_pod
 	let id = Uuid::new_v4();
 	let port = live::pod_port().unwrap();
 	test_root(async |outside| {
+		let agent = crate::testing::hire(&store, outside, ws, "preview", "Make a report.").await;
 		let auth = store
 			.transact(outside, ws, |state, now| {
-				let agent = state.register_agent(
-					person,
-					NewSpecialist {
-						agent: AgentRef {
-							agent_id: "preview".into(),
-							agent_version: "1.0.0".into(),
-						},
-						name: "Designer".into(),
-						instructions: "Make a report.".into(),
-						uses: Default::default(),
-					},
-					now,
-				)?;
 				let task = state.start_task(
 					NewTask {
 						id: Uuid::new_v4().into(),
@@ -275,7 +263,7 @@ async fn a_live_origin_is_fenced_by_the_run_generation_and_never_exposes_the_pod
 		assert_eq!(status["live_preview"]["state"], "running");
 		assert_eq!(status["live_preview"]["id"], json!(id));
 		assert!(!status.to_string().contains("10.0.0.9"));
-		let scope = DatabaseScope::of(ws);
+		let scope = store.scope(outside, ws).await.unwrap();
 		let row = replica
 			.atomic_with(outside, &scope, async |tx| {
 				Ok(TaskRuns::rows(tx, ws.get()).await?.pop().unwrap())

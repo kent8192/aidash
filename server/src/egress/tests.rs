@@ -16,10 +16,7 @@ use aidash_domain::{
 	external_operations::Payload,
 	ids::{ConnectionId, IdentityId},
 	keyless::PermittedOrigins,
-	task::{
-		AgentRef, GoalText, NewTask, TaskLimits,
-		specialist::{NewSpecialist, WorkingSet},
-	},
+	task::{GoalText, NewTask, TaskLimits, specialist::WorkingSet},
 	tool::{Replay, ToolConfig},
 };
 use aidash_integrations::{
@@ -75,30 +72,28 @@ impl Rig {
 				.into(),
 				query: Default::default(),
 			};
-			let response =
-				crate::identity::handle(&store, outside, &actor, ws, &["connections"], &request)
-					.await
-					.unwrap();
+			let tenant = crate::testing::tenant_of(&store, outside, ws).await;
+			let response = crate::identity::handle(
+				&store,
+				outside,
+				&actor,
+				tenant,
+				&["connections"],
+				&request,
+			)
+			.await
+			.unwrap();
 			let body: Value = serde_json::from_slice(&response.body).unwrap();
 			let connection: ConnectionId = serde_json::from_value(body["id"].clone()).unwrap();
+			let uses = WorkingSet {
+				connections: [connection].into(),
+				..Default::default()
+			};
+			let agent =
+				crate::testing::hire_with(&store, outside, ws, "peer", "Check the upstream.", uses)
+					.await;
 			let auth = store
 				.transact(outside, ws, |state, now| {
-					let agent = state.register_agent(
-						person,
-						NewSpecialist {
-							agent: AgentRef {
-								agent_id: "peer".into(),
-								agent_version: "1.0.0".into(),
-							},
-							name: "Peer".into(),
-							instructions: "Check the upstream.".into(),
-							uses: WorkingSet {
-								connections: [connection].into(),
-								..Default::default()
-							},
-						},
-						now,
-					)?;
 					state.start_task(
 						NewTask {
 							id: Uuid::new_v4().into(),
@@ -240,7 +235,7 @@ impl Rig {
 			roots: vec![pki.ca.clone()],
 		};
 		let (stop, rx) = watch::channel(false);
-		let (scopes, settings) = gateway(self.store.clone());
+		let (scopes, settings) = gateway(self.store.clone()).await.unwrap();
 		let task = tokio::spawn(egress::serve_with_test_upstreams(
 			listener, scopes, settings, rx, routes,
 		));
@@ -411,9 +406,13 @@ async fn an_external_service_request_carries_its_secret_only_upstream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_egress_forwards_the_admitted_generation_and_never_uses_a_local_key() {
 	let mut rig = Rig::start().await;
+	let tenant = test_root(async |outside| {
+		crate::testing::tenant_of(&rig.store, outside, rig.auth.workspace_id).await
+	})
+	.await;
 	let broker = crate::identity::TestBroker::install(
 		&mut rig.store,
-		rig.auth.workspace_id,
+		tenant,
 		&format!("https://{TLS_HOST}/v1/forward"),
 	);
 	let gateway = rig.gateway().await;
@@ -431,13 +430,10 @@ async fn managed_egress_forwards_the_admitted_generation_and_never_uses_a_local_
 	assert!(!sent[0].contains(SECRET) && !sent[0].contains(CLIENT));
 	{
 		let calls = broker.calls.lock().unwrap();
-		let [(workspace, connection, call)] = calls.as_slice() else {
+		let [(owner, connection, call)] = calls.as_slice() else {
 			panic!("expected one forwarded call")
 		};
-		assert_eq!(
-			(*workspace, *connection),
-			(rig.auth.workspace_id, rig.connection)
-		);
+		assert_eq!((*owner, *connection), (tenant, rig.connection));
 		assert_eq!(call.destination.origin, format!("https://{SERVICE_HOST}"));
 		assert_eq!(call.destination.path_prefix, "/");
 		assert_eq!(call.methods, ["POST"]);
@@ -687,6 +683,10 @@ async fn outcomes(mcp: bool, expected: &[(&str, OperationState)]) {
 	} else {
 		ToolConfig::Http { endpoint, replay }
 	};
+	let tenant = test_root(async |outside| {
+		crate::testing::tenant_of(&rig.store, outside, rig.auth.workspace_id).await
+	})
+	.await;
 	for &(mode, want) in expected {
 		let op = rig
 			.reserve(
@@ -697,6 +697,7 @@ async fn outcomes(mcp: bool, expected: &[(&str, OperationState)]) {
 			.await;
 		let transport = transport(
 			&rig.store,
+			tenant,
 			rig.auth,
 			op.call(),
 			config.clone(),

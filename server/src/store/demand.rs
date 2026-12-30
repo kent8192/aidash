@@ -7,6 +7,9 @@ use aidash_domain::scaling::{ActionableUnits, SlotFacts, WorkerDemand};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+/// What the autoscaler may ask for in total (ADR 0284).
+const MAX_SLOTS: u64 = 1024;
+
 impl Store {
 	async fn scan(
 		&self,
@@ -17,9 +20,9 @@ impl Store {
 		let ids = self
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
-				// orm-query-exception: DISTINCT scheduler keys across both sources. No content leaves System scope.
+				// orm-query-exception: DISTINCT scheduler keys across the three sources. No content leaves System scope.
 				let mut ids = BTreeSet::new();
-				for table in ["tasks", "duties"] {
+				for table in ["tasks", "duties", "uploads"] {
 					let (sql, args) = Query::select()
 						.distinct()
 						.column(Alias::new("workspace_id"))
@@ -36,19 +39,15 @@ impl Store {
 			.await?;
 		let mut units = Vec::with_capacity(ids.len());
 		for ws in ids {
-			let row = self
-				.pool
-				.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-					match lock_workspace(tx, ws).await {
-						Err(Error::NotFound(_)) => return Ok(None),
-						result => result?,
-					};
-					let (state, _) = Box::pin(load(tx, ws)).await?;
-					Ok(Some(state.actionable_units(clock(tx).await?)?))
-				})
-				.await?;
-			if let Some(row) = row {
-				units.push((ws, row));
+			// The same transaction as the one that acquires, so that both see the same Budget.
+			match self
+				.transact(outside, ws, |state, now| state.actionable_units(now))
+				.await
+			{
+				Ok(row) => units.push((ws, row)),
+				// It was deleted after the scan.
+				Err(app::Error::NotFound(what)) if ["Workspace", "Tenant"].contains(&&*what) => {}
+				Err(error) => return Err(error),
 			}
 		}
 		Ok(units)
@@ -76,10 +75,9 @@ impl Store {
 		};
 		let most = read("AIDASH_WORKER_CPU_SLOTS", u64::MAX)?
 			.min(read("AIDASH_WORKER_MEMORY_SLOTS", u64::MAX)?)
-			.min(read(
-				"AIDASH_DATABASE_CONNECTION_BUDGET",
-				u64::from(self.pool.usage().max),
-			)?);
+			// Of the whole deployment. The connections of this process say nothing about how many
+			// Workers there may be, since each brings its own.
+			.min(read("AIDASH_WORKER_MAX_SLOTS", MAX_SLOTS)?);
 		let most = if let Some(limits) = &self.limits {
 			most.min(limits.slots()?)
 		} else {

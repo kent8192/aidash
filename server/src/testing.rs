@@ -2,14 +2,30 @@
 use crate::{
 	Store,
 	database::{
+		scope::DatabaseScope,
 		test_database::{self, DatabaseFixture},
 		test_root,
 	},
-	models::Workspaces,
 };
-use aidash_domain::{WorkspaceId, ids::IdentityId};
+use aidash_application::{
+	self as app, OutsideTx,
+	ports::TenantRepository,
+	registry::{ConnectionState, TenantConnection},
+	tenants::TenantState,
+	test_support::keyless_model,
+};
+use aidash_domain::{
+	AgentEngine, ConnectionScope, TenantId, WorkspaceId,
+	ids::{ConnectionId, IdentityId},
+	task::{
+		AgentRef,
+		specialist::{NewSpecialist, WorkingSet},
+	},
+};
+use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
+/// The Open Workspace `shared` of a Shared Tenant with one Owner.
 pub(crate) async fn workspace() -> (DatabaseFixture, Store, WorkspaceId, IdentityId) {
 	let db = test_database::database().await;
 	let scope = db.workspace("shared").await;
@@ -26,18 +42,110 @@ pub(crate) async fn workspace() -> (DatabaseFixture, Store, WorkspaceId, Identit
 		crate::identity::configure_test(&mut store, outside)
 			.await
 			.unwrap();
-		store
-			.pool
-			.atomic_with(outside, &scope, async |tx| {
-				Ok(Workspaces::rows(tx, ws)
-					.await?
-					.pop()
-					.unwrap()
-					.owner_identity_id)
-			})
-			.await
-			.unwrap()
+		in_tenant(&store, outside, ws.into(), |state, _| {
+			Ok(state.tenant.owner_identity_id)
+		})
+		.await
 	})
 	.await;
-	(db, store, ws.into(), person.into())
+	(db, store, ws.into(), person)
+}
+
+pub(crate) async fn tenant_of(store: &Store, outside: &mut OutsideTx, ws: WorkspaceId) -> TenantId {
+	let scope: DatabaseScope = store.scope(outside, ws).await.unwrap();
+	scope.tenant().unwrap().into()
+}
+
+/// Change the Tenant that `ws` belongs to.
+pub(crate) async fn in_tenant<T: Send + 'static>(
+	store: &Store,
+	outside: &mut OutsideTx,
+	ws: WorkspaceId,
+	change: impl FnOnce(&mut TenantState, DateTime<Utc>) -> app::Result<T> + Send,
+) -> T {
+	let tenant = tenant_of(store, outside, ws).await;
+	store
+		.transact_tenant(outside, tenant, change)
+		.await
+		.unwrap()
+}
+
+/// Version 1.0.0 of an Agent on the Model `Local`, which asks for no key.
+pub(crate) async fn hire(
+	store: &Store,
+	outside: &mut OutsideTx,
+	ws: WorkspaceId,
+	id: &str,
+	instructions: &str,
+) -> AgentRef {
+	hire_with(store, outside, ws, id, instructions, Default::default()).await
+}
+
+/// The same with Skills, Plugins and Connections of its own.
+pub(crate) async fn hire_with(
+	store: &Store,
+	outside: &mut OutsideTx,
+	ws: WorkspaceId,
+	id: &str,
+	instructions: &str,
+	uses: WorkingSet,
+) -> AgentRef {
+	in_tenant(store, outside, ws, |state, now| {
+		let owner = state.tenant.owner_identity_id;
+		let model = match state.registry.model_named("Local") {
+			Some(model) => model.id,
+			None => {
+				state
+					.register_model(owner, "Local".into(), keyless_model(), None, now)?
+					.id
+			}
+		};
+		let agent = NewSpecialist {
+			agent: AgentRef {
+				agent_id: id.into(),
+				agent_version: "1.0.0".into(),
+			},
+			name: id.into(),
+			instructions: instructions.into(),
+			engine: AgentEngine::InternalModel { model_id: model },
+			uses,
+		};
+		state.register_agent(owner, agent, now)
+	})
+	.await
+}
+
+/// A Connection for all Workspaces, which has its key. The key itself is not stored.
+pub(crate) async fn connect(
+	store: &Store,
+	outside: &mut OutsideTx,
+	ws: WorkspaceId,
+	connection_id: ConnectionId,
+	host: &str,
+	operation: &str,
+) {
+	in_tenant(store, outside, ws, |state, now| {
+		let owner = state.tenant.owner_identity_id;
+		state.add_connection(
+			owner,
+			TenantConnection {
+				scope: ConnectionScope {
+					connection_id,
+					tenant_id: state.tenant.id,
+					workspace_scope: Default::default(),
+					destinations: [host.into()].into(),
+					operations: [operation.into()].into(),
+					revoked_at: None,
+				},
+				name: format!("service {}", state.registry.connections.len() + 1),
+				provider: "service".into(),
+				account: None,
+				state: ConnectionState::Active,
+				created_by: Some(owner),
+				created_at: now,
+				updated_at: now,
+			},
+		)
+	})
+	.await;
 }

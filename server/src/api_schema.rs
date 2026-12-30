@@ -1,6 +1,8 @@
 //! HTTP operations exported by both the management CLI and the server.
 use serde_json::{Value, json};
 
+const TENANTS: &str = "/api/tenants/{tenant}";
+const WORKSPACES: &str = "/api/workspaces/{ws}";
 const ROOT: &[(&str, &str)] = &[
 	("/health", "get"),
 	("/api/scaling/worker-demand", "get"),
@@ -24,35 +26,66 @@ const ROOT: &[(&str, &str)] = &[
 	("/auth/desktop/exchange", "post"),
 	("/auth/desktop/refresh", "post"),
 	("/auth/desktop/revoke", "post"),
-	("/api/workspaces", "get post"),
+	("/api/inbox", "get"),
+	("/api/invitations/{token}", "get"),
 	("/api/invitations/{token}/accept", "post"),
+	("/api/tenants", "get post"),
+	("/api/workspaces", "get"),
 ];
-const SCOPED: &[(&str, &str)] = &[
+const TENANT: &[(&str, &str)] = &[
 	("", "get patch delete"),
-	("/transfer-ownership", "post"),
 	("/members", "get"),
-	("/members/{identity_id}", "delete"),
+	("/members/{identity_id}", "patch delete"),
 	("/invitations", "post"),
+	("/workspaces", "get post"),
 	("/connections", "get post"),
-	("/connections/{id}", "delete"),
+	("/connections/{id}", "patch delete"),
+	("/connections/{id}/secret", "post"),
 	("/plan-connections/chatgpt", "get put delete"),
+	("/external-agent-profiles", "get"),
+	("/external-agent-profiles/{harness}", "delete"),
+	("/external-agent-profiles/{harness}/sign-in", "post"),
+	("/external-agent-profiles/{harness}/callback", "post"),
 	("/secrets", "get"),
 	("/secrets/{name}", "put delete"),
 	("/models", "get post"),
-	("/agents", "get post"),
+	("/models/{id}", "delete"),
 	("/skills", "get post"),
+	("/skills/{id}", "patch delete"),
+	("/agents", "get post"),
+	("/agents/{agent_id}", "patch delete"),
 	("/plugins", "get post"),
 	("/plugins/{id}/test", "post"),
 	("/plugins/{id}/enable", "post"),
+	("/plugins/{id}/disable", "post"),
+	("/scripts", "get post"),
+	("/scripts/{id}", "patch delete"),
+	("/configurator/status", "get"),
+	("/configurator/sessions", "get post"),
+	("/configurator/sessions/{session_id}", "get"),
+	("/configurator/sessions/{session_id}/messages", "post"),
+];
+const SCOPED: &[(&str, &str)] = &[
+	("", "get patch delete"),
+	("/members", "get post"),
+	("/join", "post"),
+	("/members/{identity_id}", "delete"),
+	("/connections", "get"),
+	("/models", "get"),
+	("/agents", "get"),
+	("/skills", "get"),
+	("/plugins", "get"),
 	("/plugin-data/{agent_id}/{plugin_id}", "get put"),
 	("/uploads", "options post"),
 	("/uploads/{id}", "head patch delete"),
 	("/files", "get post"),
 	("/files/{id}", "delete"),
+	("/files/{file_id}/versions/{ver}/content", "get"),
 	("/tasks/{task_id}/artifacts", "get post"),
 	("/artifacts/{artifact_id}/versions/{ver}/content", "get"),
 	("/tasks", "get post"),
-	("/tasks/{task_id}", "get"),
+	("/tasks/{task_id}", "get patch"),
+	("/tasks/{task_id}/timeline", "get"),
 	("/tasks/{task_id}/goal", "post"),
 	("/tasks/{task_id}/stop", "post"),
 	("/tasks/{task_id}/messages", "get post"),
@@ -74,7 +107,7 @@ const SCOPED: &[(&str, &str)] = &[
 	("/collections", "get post"),
 	("/collections/{slug}/records", "get post"),
 	("/collections/{slug}/records/{id}", "patch"),
-	("/scripts", "get post"),
+	("/scripts", "get"),
 	("/scripts/{id}/invoke", "post"),
 	("/duties", "get post"),
 	("/duties/{id}/enable", "post"),
@@ -97,6 +130,7 @@ fn operation(path: &str, method: &str) -> Value {
 		let key = segment.trim_matches(['{', '}']);
 		let schema = match key {
 			"ver" => json!({"type":"integer","minimum":1}),
+			"harness" => reference("AgentHarness"),
 			"token" | "slug" | "name" | "agent_id" | "id" => json!({"type":"string"}),
 			_ => json!({"type":"string","format":"uuid"}),
 		};
@@ -119,7 +153,7 @@ fn operation(path: &str, method: &str) -> Value {
 		}
 	}
 	let mut spec = json!({"operationId":format!("{method}_{name}"),"parameters":parameters,
-        "responses":{"400":{"description":"Invalid request"},"401":{"description":"Sign in required"},"403":{"description":"Insufficient Workspace access"},"404":{"description":"Resource not found"},"409":{"description":"Concurrent change or stale generation","content":{"application/json":{"schema":{"type":"object","properties":{"current_version":{"type":"integer"},"error":{"type":"string"}}}}}},"422":{"description":"Invalid state or reference"}}});
+        "responses":{"400":{"description":"Invalid request"},"401":{"description":"Sign in required"},"403":{"description":"Insufficient access"},"404":{"description":"Resource not found"},"409":{"description":"Concurrent change or stale generation","content":{"application/json":{"schema":{"type":"object","properties":{"current_version":{"type":"integer"},"error":{"type":"string"}}}}}},"422":{"description":"Invalid state or reference"}}});
 	let media = if path.ends_with("/stream") {
 		"text/event-stream"
 	} else if path.ends_with("/content") {
@@ -129,12 +163,6 @@ fn operation(path: &str, method: &str) -> Value {
 	};
 	let result = match (path, method) {
 		("/api/scaling/worker-demand", _) => json!({"$ref":"#/components/schemas/WorkerDemand"}),
-		("/api/workspaces", "get") => {
-			json!({"type":"array","items":{"$ref":"#/components/schemas/Workspace"}})
-		}
-		("/api/workspaces" | "/api/workspaces/{ws}", "get" | "patch" | "post") => {
-			json!({"$ref":"#/components/schemas/Workspace"})
-		}
 		_ if media != "application/json" => json!({"type":"string","format":"binary"}),
 		_ => response_schema(path, method),
 	};
@@ -160,6 +188,13 @@ fn operation(path: &str, method: &str) -> Value {
 	} else {
 		spec["responses"]["200"] =
 			json!({"description":"Success","content":{(media):{"schema":result}}});
+		// These answer with a stream if the client accepts one.
+		if path.contains("/configurator/") && method == "post" && path.ends_with("/messages")
+			|| path.ends_with("/events")
+		{
+			spec["responses"]["200"]["content"]["text/event-stream"] =
+				json!({"schema":{"type":"string"}});
+		}
 	}
 	if matches!(method, "put" | "patch" | "post")
 		|| (method == "delete" && path.ends_with("/chatgpt"))
@@ -169,13 +204,6 @@ fn operation(path: &str, method: &str) -> Value {
 		if tus && method == "patch" {
 			media = "application/offset+octet-stream";
 			schema = json!({"type":"string","format":"binary"});
-		}
-		if path.ends_with("/invitations") || path.ends_with("/accept") {
-			schema = json!({"type":"object","properties":{"history_disclosure_accepted":{"type":"boolean","enum":[true]}},"required":["history_disclosure_accepted"]});
-			if path.ends_with("/invitations") {
-				schema["properties"]["email"] = json!({"type":"string"});
-				schema["required"] = json!(["history_disclosure_accepted", "email"]);
-			}
 		}
 		if path.contains("/records") {
 			let key = if method == "post" { "data" } else { "patch" };
@@ -206,7 +234,7 @@ pub fn document() -> Value {
         "components":{"securitySchemes":{"session":{"type":"apiKey","in":"cookie","name":"aidash-session"},"bearer":{"type":"http","scheme":"bearer"}},
             "schemas":schemas},
         "security":[{"session":[]},{"bearer":[]}]});
-	for (prefix, entries) in [("", ROOT), ("/api/workspaces/{ws}", SCOPED)] {
+	for (prefix, entries) in [("", ROOT), (TENANTS, TENANT), (WORKSPACES, SCOPED)] {
 		for &(suffix, methods) in entries {
 			let path = format!("{prefix}{suffix}");
 			for method in methods.split_whitespace() {
@@ -222,18 +250,39 @@ fn reference(name: &str) -> Value {
 	}
 	json!({"$ref":format!("#/components/schemas/{name}")})
 }
+/// The path below its Tenant or Workspace. What both have in common has one shape.
+fn below(path: &str) -> &str {
+	[TENANTS, WORKSPACES]
+		.iter()
+		.find_map(|prefix| path.strip_prefix(prefix).filter(|rest| !rest.is_empty()))
+		.unwrap_or(path)
+}
 fn response_schema(path: &str, method: &str) -> Value {
-	let path = path.strip_prefix("/api/workspaces/{ws}").unwrap_or(path);
+	let path = below(path);
 	let get = method == "get";
 	let name = match path {
 		"/api/session" => "Session",
 		"/api/previews/availability" => "PreviewAvailability",
 		"/api/executions/{run}/live-preview" => "LivePreviewStatus",
-		"/api/invitations/{token}/accept" | "/transfer-ownership" => "Workspace",
-		"/members" => "Member[]",
+		"/api/inbox" => "InboxResponse",
+		"/api/invitations/{token}" => "InvitationPreview",
+		"/api/invitations/{token}/accept" => "AcceptedInvitation",
+		"/api/tenants" if get => "TenantSummary[]",
+		"/api/tenants" => "CreatedTenant",
+		TENANTS if get => "TenantDetail",
+		TENANTS => "TenantSummary",
+		"/api/workspaces" => "Workspace[]",
+		"/workspaces" if get => "Workspace[]",
+		"/workspaces" | "/join" | WORKSPACES => "Workspace",
+		"/members" if get => "Member[]",
+		"/members" | "/members/{identity_id}" => "Member",
 		"/invitations" => "Invitation",
 		"/connections" if get => "Connection[]",
 		"/connections" => "CreatedConnection",
+		"/connections/{id}" | "/connections/{id}/secret" => "Connection",
+		"/external-agent-profiles" => "ExternalAgentProfile[]",
+		"/external-agent-profiles/{harness}/sign-in" => "ExternalAgentSignIn",
+		"/external-agent-profiles/{harness}/callback" => "ExternalAgentProfile",
 		"/plan-connections/chatgpt" if get => "PlanConnectionStatus",
 		"/plan-connections/chatgpt" if method == "delete" => "PlanDisconnection",
 		"/plan-connections/chatgpt" => {
@@ -244,11 +293,11 @@ fn response_schema(path: &str, method: &str) -> Value {
 		}
 		"/models" => "Model",
 		"/agents" if get => "Agent[]",
-		"/agents" => "Agent",
+		"/agents" | "/agents/{agent_id}" => "Agent",
 		"/skills" if get => "Skill[]",
-		"/skills" => "Skill",
+		"/skills" | "/skills/{id}" => "Skill",
 		"/plugins" if get => "Plugin[]",
-		"/plugins" | "/plugins/{id}/enable" => "Plugin",
+		"/plugins" | "/plugins/{id}/enable" | "/plugins/{id}/disable" => "Plugin",
 		"/plugins/{id}/test" => "PluginCheck",
 		"/plugin-data/{agent_id}/{plugin_id}" => "PluginData",
 		"/files" if get => "WorkspaceFile[]",
@@ -257,7 +306,9 @@ fn response_schema(path: &str, method: &str) -> Value {
 		"/tasks/{task_id}/artifacts" => "Artifact",
 		"/tasks" if get => "Task[]",
 		"/tasks" | "/tasks/{task_id}/stop" => "Task",
-		"/tasks/{task_id}" => "TaskDetail",
+		"/tasks/{task_id}" if get => "TaskDetail",
+		"/tasks/{task_id}" => "Task",
+		"/tasks/{task_id}/timeline" => "TaskTimeline",
 		"/tasks/{task_id}/goal" => "GoalRevision",
 		"/tasks/{task_id}/messages" if get => {
 			return json!({"anyOf":[reference("Message[]"),reference("BoardEntry[]")]});
@@ -278,7 +329,7 @@ fn response_schema(path: &str, method: &str) -> Value {
 		"/collections/{slug}/records" if get => "CollectionRecord[]",
 		"/collections/{slug}/records" | "/collections/{slug}/records/{id}" => "CollectionRecord",
 		"/scripts" if get => "Script[]",
-		"/scripts" => "Script",
+		"/scripts" | "/scripts/{id}" => "Script",
 		"/scripts/{id}/invoke" => {
 			return json!({"type":"object","required":["output"],"properties":{"output":{}}});
 		}
@@ -287,31 +338,46 @@ fn response_schema(path: &str, method: &str) -> Value {
 		"/duties/{id}/enable" => "EnabledDuty",
 		"/duties/{id}/advance-consents" => "AdvanceConsent",
 		"/usage" => "Usage",
+		"/configurator/status" => "ConfiguratorStatus",
+		"/configurator/sessions" if get => "ConfiguratorSession[]",
+		"/configurator/sessions" => "ConfiguratorSessionDetail",
+		"/configurator/sessions/{session_id}" | "/configurator/sessions/{session_id}/messages" => {
+			"ConfiguratorSessionDetail"
+		}
 		"/events" | "/tasks/{task_id}/events" => "Message[]",
 		_ => return json!({"type":"object"}),
 	};
 	reference(name)
 }
 fn input_schema(path: &str) -> Value {
-	let path = path.strip_prefix("/api/workspaces/{ws}").unwrap_or(path);
+	let path = below(path);
 	let name = match path {
-		"/api/workspaces" => {
-			return json!({"type":"object","required":["label"],"properties":{"label":{"type":"string"},"slug":{"type":"string"}}});
-		}
-		"" => "WorkspacePatch",
-		"/transfer-ownership" => {
-			return json!({"type":"object","required":["new_owner_identity_id"],"properties":{"new_owner_identity_id":{"type":"string","format":"uuid"}}});
+		"/api/invitations/{token}/accept" | "/join" => "HistoryDisclosure",
+		"/api/tenants" => "NewTenant",
+		TENANTS => "TenantPatch",
+		WORKSPACES => "WorkspacePatch",
+		"/workspaces" => "NewWorkspace",
+		"/invitations" => "NewInvitation",
+		"/members" => "NewMember",
+		"/members/{identity_id}" => {
+			return json!({"type":"object","required":["role"],"properties":{"role":reference("TenantRole")}});
 		}
 		"/connections" => "NewConnection",
+		"/connections/{id}" => "ConnectionPatch",
+		"/connections/{id}/secret" => "ConnectionSecret",
+		"/external-agent-profiles/{harness}/callback" => "ExternalAgentCallback",
 		"/models" => "NewModel",
 		"/agents" => "NewAgent",
+		"/agents/{agent_id}" => "AgentPatch",
 		"/skills" => "NewSkill",
+		"/skills/{id}" => "SkillPatch",
 		"/plugins" => "NewPlugin",
 		"/plugins/{id}/test" => "PluginTrial",
 		"/plugin-data/{agent_id}/{plugin_id}" => "NewPluginData",
 		"/files" => "NewWorkspaceFile",
 		"/tasks/{task_id}/artifacts" => "NewArtifact",
 		"/tasks" => "NewTask",
+		"/tasks/{task_id}" => "TaskPatch",
 		"/tasks/{task_id}/goal" => "NewGoal",
 		"/tasks/{task_id}/messages" => "NewMessage",
 		"/tasks/{task_id}/claims" => "NewClaim",
@@ -325,10 +391,16 @@ fn input_schema(path: &str) -> Value {
 		"/memory/notes/{id}" => "MemoryNotePatch",
 		"/collections" => "NewCollection",
 		"/scripts" => "NewScript",
+		"/scripts/{id}" => "ScriptPatch",
 		"/scripts/{id}/invoke" => "ScriptInvocation",
 		"/duties" | "/duties/{id}/enable" => "DutyDefinition",
 		"/duties/{id}/advance-consents" => "NewAdvanceConsent",
+		"/configurator/sessions" => "NewConfiguratorSession",
+		"/configurator/sessions/{session_id}/messages" => "NewConfiguratorMessage",
 		_ => return json!({"type":"object"}),
 	};
 	reference(name)
 }
+
+#[cfg(test)]
+pub(crate) mod conformance;

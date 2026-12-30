@@ -1,7 +1,7 @@
 //! A due trigger can wake a Worker with no Task Runs. Commit intake first,
 //! then let the application match waits or run a model-free filter.
 use super::*;
-use crate::models::{ScriptTools, WorkspaceConnections};
+use crate::models::TenantScriptTools;
 use aidash_application::{self as app, duties::DutyWorker};
 use aidash_domain::{
 	Duty, ExactCall,
@@ -14,7 +14,7 @@ use serde_json::json;
 
 pub(super) async fn check_scripts(
 	tx: &mut Tx,
-	ws: WorkspaceId,
+	state: &WorkspaceState,
 	definition: &Definition,
 ) -> Result<()> {
 	let filter = definition.filter_script_tool_id;
@@ -22,29 +22,29 @@ pub(super) async fn check_scripts(
 	if filter.is_none() && poll.is_none() {
 		return Ok(());
 	}
-	let scripts = ScriptTools::rows(tx, ws.get()).await?;
+	let scripts = TenantScriptTools::rows(tx, state.tenant.id.get()).await?;
 	for id in [filter, poll].into_iter().flatten() {
 		let script = scripts
 			.iter()
 			.find(|s| s.id == id && s.enabled)
 			.ok_or_else(|| Error::Unprocessable("Unknown Duty Script".into()))?;
-		if script.replay != "read_only" {
+		let script = crate::registry::script_version(script)?;
+		if !script.config.replay.is_read_only() {
 			return Err(Error::Invalid(
 				"A Duty filter or poll must be a read-only Script".into(),
 			));
 		}
-		for effect in &script.effects {
-			match effect.parse::<DeclaredEffect>()? {
+		for effect in &script.config.declared_effects {
+			match effect {
 				DeclaredEffect::RecordsRead | DeclaredEffect::Aidash(_) => {}
 				DeclaredEffect::ExternalService(name) if poll == Some(id) && filter != Some(id) => {
-					let permitted = WorkspaceConnections::rows(tx, ws.get())
-						.await?
-						.into_iter()
-						.any(|c| {
-							Some(c.id) == definition.connection_id.map(Into::into)
-								&& c.name == name && c.state == "active"
-								&& c.revoked_at.is_none()
-						});
+					let permitted = definition.connection_id.is_some_and(|id| {
+						state.connection(id).is_ok()
+							&& state
+								.registry
+								.connection(id)
+								.is_ok_and(|c| c.is_active() && c.name == name.as_str())
+					});
 					if !permitted {
 						return Err(Error::Invalid(
 							"The poll must use its reviewed Connection".into(),
@@ -60,11 +60,9 @@ pub(super) async fn check_scripts(
 
 pub(super) fn poll_read(state: &WorkspaceState, duty: &Duty) -> app::Result<ExactCall> {
 	let def = &duty.definition;
-	let scope = state
-		.connections
-		.iter()
-		.find(|s| Some(s.connection_id) == def.connection_id && s.revoked_at.is_none())
-		.ok_or_else(|| app::Error::NotFound("Active poll Connection".into()))?;
+	let absent = || app::Error::NotFound("Active poll Connection".into());
+	let allowed = state.connection(def.connection_id.ok_or_else(absent)?)?;
+	let scope = allowed.scope();
 	let invalid =
 		|| app::Error::Invalid("A Watcher needs an allowed read destination and operation".into());
 	let target = def.poll_script_tool_id.ok_or_else(invalid)?;
@@ -101,7 +99,7 @@ async fn tick(
 				.get(&id)
 				.ok_or_else(|| app::Error::NotFound("Duty".into()))?;
 			let mut poll = None;
-			let agents = crate::tasks::default_agents(state, duty.definition.initial_participants);
+			let agents = state.default_agents()?;
 			if duty.next_due_at.is_some_and(|t| t <= now) {
 				match duty.definition.trigger {
 					Trigger::Schedule(_) => {

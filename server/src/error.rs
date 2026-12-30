@@ -115,6 +115,7 @@ impl Error {
 	}
 }
 use aidash_application::Error as App;
+use aidash_domain::{agent_plugin::PluginRefusal, refusal::WorkRefusal, tool::ReceiptRefusal};
 use reinhardt::core::exception::{DatabaseErrorKind, Error as FrameworkError};
 use reinhardt::{Response as HttpResponse, StatusCode};
 use serde_json::json;
@@ -249,6 +250,15 @@ impl Error {
 			Self::ForbiddenBecause(_) => (S::FORBIDDEN, json!({"error":"forbidden"})),
 			Self::Application(e) if e.is_forbidden() => {
 				(S::FORBIDDEN, json!({"error":"forbidden"}))
+			}
+			// The writer reads the saved data again, as after any other lost race.
+			Self::Application(e)
+				if let App::ToolRefused(refusal) = e.as_ref()
+					&& let ReceiptRefusal::Work(WorkRefusal::Plugin(
+						PluginRefusal::DataMoved { .. },
+					)) = refusal.as_ref() =>
+			{
+				(S::CONFLICT, json!({"error":e.to_string()}))
 			}
 			Self::Application(e)
 				if matches!(

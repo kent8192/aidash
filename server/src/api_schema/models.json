@@ -5,22 +5,31 @@
     "properties": {
       "identity_id": { "type": "string" },
       "display_name": { "anyOf": [{ "type": "string" }, { "const": null }] },
-      "email": { "anyOf": [{ "type": "string" }, { "const": null }] }
+      "email": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "default_tenant_id": { "type": "string" },
+      "default_workspace_id": { "type": "string" }
     },
-    "required": ["identity_id", "display_name", "email"]
+    "required": [
+      "identity_id",
+      "display_name",
+      "email",
+      "default_tenant_id",
+      "default_workspace_id"
+    ]
   },
-  "WorkspaceKind": {
-    "anyOf": [{ "const": "personal" }, { "const": "shared" }]
+  "TenantKind": { "anyOf": [{ "const": "personal" }, { "const": "shared" }] },
+  "TenantRole": {
+    "anyOf": [{ "const": "owner" }, { "const": "admin" }, { "const": "member" }]
   },
-  "Workspace": {
+  "TenantSummary": {
     "type": "object",
     "properties": {
       "id": { "type": "string" },
       "slug": { "type": "string" },
       "label": { "type": "string" },
-      "kind": { "$ref": "#/components/schemas/WorkspaceKind" },
+      "kind": { "$ref": "#/components/schemas/TenantKind" },
+      "role": { "$ref": "#/components/schemas/TenantRole" },
       "owner_identity_id": { "type": "string" },
-      "dreaming_enabled": { "type": "boolean" },
       "monthly_budget_nanocredits": {
         "anyOf": [{ "type": "number" }, { "const": null }]
       },
@@ -32,28 +41,73 @@
       "slug",
       "label",
       "kind",
+      "role",
       "owner_identity_id",
-      "dreaming_enabled",
       "monthly_budget_nanocredits",
       "created_at",
       "updated_at"
     ]
   },
-  "WorkspacePatch": {
+  "TenantUsage": {
+    "type": "object",
+    "properties": {
+      "month": { "type": "string" },
+      "budget_nanocredits": {
+        "anyOf": [{ "type": "number" }, { "const": null }]
+      },
+      "reserved_nanocredits": { "type": "number" },
+      "settled_nanocredits": { "type": "number" }
+    },
+    "required": [
+      "month",
+      "budget_nanocredits",
+      "reserved_nanocredits",
+      "settled_nanocredits"
+    ]
+  },
+  "TenantDetail": {
+    "allOf": [
+      { "$ref": "#/components/schemas/TenantSummary" },
+      {
+        "type": "object",
+        "properties": {
+          "usage_summary": { "$ref": "#/components/schemas/TenantUsage" }
+        },
+        "required": ["usage_summary"]
+      }
+    ]
+  },
+  "NewTenant": {
     "type": "object",
     "properties": {
       "label": { "type": "string" },
-      "dreaming_enabled": { "type": "boolean" },
+      "slug": { "type": "string" },
+      "monthly_budget_nanocredits": { "type": "number" }
+    },
+    "required": ["label"]
+  },
+  "CreatedTenant": {
+    "type": "object",
+    "properties": {
+      "tenant": { "$ref": "#/components/schemas/TenantSummary" },
+      "default_workspace": { "$ref": "#/components/schemas/Workspace" }
+    },
+    "required": ["tenant", "default_workspace"]
+  },
+  "TenantPatch": {
+    "type": "object",
+    "properties": {
+      "label": { "type": "string" },
       "monthly_budget_nanocredits": {
         "anyOf": [{ "type": "number" }, { "const": null }]
       }
     }
   },
-  "Member": {
+  "TenantMember": {
     "type": "object",
     "properties": {
       "identity_id": { "type": "string" },
-      "role": { "anyOf": [{ "const": "owner" }, { "const": "member" }] },
+      "role": { "$ref": "#/components/schemas/TenantRole" },
       "display_name": { "anyOf": [{ "type": "string" }, { "const": null }] },
       "email": { "anyOf": [{ "type": "string" }, { "const": null }] },
       "joined_at": { "type": "string" }
@@ -65,6 +119,19 @@
     "properties": { "history_disclosure_accepted": { "const": true } },
     "required": ["history_disclosure_accepted"]
   },
+  "NewInvitation": {
+    "allOf": [
+      { "$ref": "#/components/schemas/HistoryDisclosure" },
+      {
+        "type": "object",
+        "properties": {
+          "role": { "enum": ["admin", "member"] },
+          "workspace_ids": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["role"]
+      }
+    ]
+  },
   "Invitation": {
     "type": "object",
     "properties": {
@@ -72,6 +139,175 @@
       "expires_at": { "type": "string" }
     },
     "required": ["token", "expires_at"]
+  },
+  "InvitationPreview": {
+    "type": "object",
+    "properties": {
+      "tenant_id": { "type": "string" },
+      "tenant_label": { "type": "string" },
+      "inviter_name": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "role": { "enum": ["admin", "member"] },
+      "workspace_labels": { "type": "array", "items": { "type": "string" } },
+      "expires_at": { "type": "string" }
+    },
+    "required": [
+      "tenant_id",
+      "tenant_label",
+      "inviter_name",
+      "role",
+      "workspace_labels",
+      "expires_at"
+    ]
+  },
+  "AcceptedInvitation": {
+    "type": "object",
+    "properties": {
+      "tenant_id": { "type": "string" },
+      "workspace_id": { "type": "string" }
+    },
+    "required": ["tenant_id", "workspace_id"]
+  },
+  "WorkspaceAccess": {
+    "anyOf": [{ "const": "open" }, { "const": "restricted" }]
+  },
+  "Workspace": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "tenant_id": { "type": "string" },
+      "tenant_kind": { "$ref": "#/components/schemas/TenantKind" },
+      "slug": { "type": "string" },
+      "label": { "type": "string" },
+      "access_mode": { "$ref": "#/components/schemas/WorkspaceAccess" },
+      "is_member": { "type": "boolean" },
+      "my_tenant_role": { "$ref": "#/components/schemas/TenantRole" },
+      "dreaming_enabled": { "type": "boolean" },
+      "monthly_budget_nanocredits": {
+        "anyOf": [{ "type": "number" }, { "const": null }]
+      },
+      "created_at": { "type": "string" },
+      "updated_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "tenant_id",
+      "tenant_kind",
+      "slug",
+      "label",
+      "access_mode",
+      "is_member",
+      "my_tenant_role",
+      "dreaming_enabled",
+      "monthly_budget_nanocredits",
+      "created_at",
+      "updated_at"
+    ]
+  },
+  "NewWorkspace": {
+    "type": "object",
+    "properties": {
+      "label": { "type": "string" },
+      "slug": { "type": "string" },
+      "access_mode": { "$ref": "#/components/schemas/WorkspaceAccess" },
+      "dreaming_enabled": { "type": "boolean" },
+      "monthly_budget_nanocredits": {
+        "anyOf": [{ "type": "number" }, { "const": null }]
+      }
+    },
+    "required": ["label"]
+  },
+  "WorkspacePatch": {
+    "allOf": [
+      {
+        "type": "object",
+        "properties": {
+          "label": { "type": "string" },
+          "access_mode": { "$ref": "#/components/schemas/WorkspaceAccess" },
+          "dreaming_enabled": { "type": "boolean" },
+          "monthly_budget_nanocredits": {
+            "anyOf": [{ "type": "number" }, { "const": null }]
+          }
+        }
+      },
+      {
+        "type": "object",
+        "properties": { "history_disclosure_accepted": { "const": true } }
+      }
+    ]
+  },
+  "Member": { "$ref": "#/components/schemas/TenantMember" },
+  "NewMember": {
+    "allOf": [
+      { "$ref": "#/components/schemas/HistoryDisclosure" },
+      {
+        "type": "object",
+        "properties": { "identity_id": { "type": "string" } },
+        "required": ["identity_id"]
+      }
+    ]
+  },
+  "InboxItemKind": {
+    "anyOf": [
+      { "const": "consent" },
+      { "const": "judge_question" },
+      { "const": "limit_reached" },
+      { "const": "budget_exhausted" },
+      { "const": "duty_attention" },
+      { "const": "connection_reconnect" }
+    ]
+  },
+  "InboxItem": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "kind": { "$ref": "#/components/schemas/InboxItemKind" },
+      "tenant_id": { "type": "string" },
+      "workspace_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "workspace_label": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "task_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "task_title": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "summary": { "type": "string" },
+      "created_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "kind",
+      "tenant_id",
+      "workspace_id",
+      "workspace_label",
+      "task_id",
+      "task_title",
+      "summary",
+      "created_at"
+    ]
+  },
+  "InboxResponse": {
+    "type": "object",
+    "properties": {
+      "items": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/InboxItem" }
+      },
+      "total": { "type": "number" }
+    },
+    "required": ["items", "total"]
+  },
+  "ConnectionScope": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": { "kind": { "const": "all" } },
+        "required": ["kind"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "selected" },
+          "workspace_ids": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["kind", "workspace_ids"]
+      }
+    ]
   },
   "Connection": {
     "type": "object",
@@ -82,6 +318,7 @@
       "account": { "anyOf": [{ "type": "string" }, { "const": null }] },
       "destinations": { "type": "array", "items": { "type": "string" } },
       "operations": { "type": "array", "items": { "type": "string" } },
+      "workspace_scope": { "$ref": "#/components/schemas/ConnectionScope" },
       "state": {
         "anyOf": [
           { "const": "pending" },
@@ -99,6 +336,7 @@
       "account",
       "destinations",
       "operations",
+      "workspace_scope",
       "state",
       "created_at"
     ]
@@ -110,9 +348,16 @@
       "provider": { "type": "string" },
       "destinations": { "type": "array", "items": { "type": "string" } },
       "operations": { "type": "array", "items": { "type": "string" } },
+      "workspace_scope": { "$ref": "#/components/schemas/ConnectionScope" },
       "credential": { "type": "string" }
     },
-    "required": ["name", "provider", "destinations", "operations"]
+    "required": [
+      "name",
+      "provider",
+      "destinations",
+      "operations",
+      "workspace_scope"
+    ]
   },
   "CreatedConnection": {
     "allOf": [
@@ -126,6 +371,23 @@
         }
       }
     ]
+  },
+  "ConnectionPatch": {
+    "type": "object",
+    "properties": {
+      "name": { "type": "string" },
+      "destinations": { "type": "array", "items": { "type": "string" } },
+      "operations": { "type": "array", "items": { "type": "string" } },
+      "workspace_scope": { "$ref": "#/components/schemas/ConnectionScope" }
+    }
+  },
+  "ConnectionSecret": {
+    "type": "object",
+    "properties": {
+      "credential": { "type": "string" },
+      "destinations": { "type": "array", "items": { "type": "string" } }
+    },
+    "required": ["credential"]
   },
   "Model": {
     "type": "object",
@@ -180,6 +442,82 @@
     },
     "required": ["label", "slug", "source"]
   },
+  "AgentHarness": {
+    "anyOf": [
+      { "const": "claude_code" },
+      { "const": "codex" },
+      { "const": "antigravity" }
+    ]
+  },
+  "AgentEngine": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "internal_model" },
+          "model_id": { "type": "string" }
+        },
+        "required": ["kind", "model_id"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "external_acp" },
+          "harness": { "$ref": "#/components/schemas/AgentHarness" },
+          "model": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "connection_id": {
+            "anyOf": [{ "type": "string" }, { "const": null }]
+          }
+        },
+        "required": ["kind", "harness", "model", "connection_id"]
+      }
+    ]
+  },
+  "EngineKind": {
+    "anyOf": [
+      { "const": "internal_model" },
+      { "const": "claude_code" },
+      { "const": "codex" },
+      { "const": "antigravity" }
+    ]
+  },
+  "ExternalAgentProfile": {
+    "type": "object",
+    "properties": {
+      "harness": { "$ref": "#/components/schemas/AgentHarness" },
+      "state": {
+        "anyOf": [
+          { "const": "pending" },
+          { "const": "active" },
+          { "const": "needs_reconnection" },
+          { "const": "revoked" }
+        ]
+      },
+      "account_label": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "credential_generation": { "type": "number" },
+      "updated_at": { "type": "string" }
+    },
+    "required": [
+      "harness",
+      "state",
+      "account_label",
+      "credential_generation",
+      "updated_at"
+    ]
+  },
+  "ExternalAgentSignIn": {
+    "type": "object",
+    "properties": {
+      "authorization_url": { "type": "string" },
+      "expires_at": { "type": "string" }
+    },
+    "required": ["authorization_url", "expires_at"]
+  },
+  "ExternalAgentCallback": {
+    "type": "object",
+    "properties": { "callback_url": { "type": "string" } },
+    "required": ["callback_url"]
+  },
   "Agent": {
     "type": "object",
     "properties": {
@@ -188,7 +526,8 @@
       "name": { "type": "string" },
       "description": { "type": "string" },
       "instructions": { "type": "string" },
-      "model_id": { "type": "string" },
+      "engine": { "$ref": "#/components/schemas/AgentEngine" },
+      "model_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
       "skill_ids": { "type": "array", "items": { "type": "string" } },
       "plugin_ids": { "type": "array", "items": { "type": "string" } },
       "removed_default_tools": {
@@ -203,6 +542,7 @@
       "name",
       "description",
       "instructions",
+      "engine",
       "model_id",
       "skill_ids",
       "plugin_ids",
@@ -216,7 +556,7 @@
       "name": { "type": "string" },
       "description": { "type": "string" },
       "instructions": { "type": "string" },
-      "model_id": { "type": "string" },
+      "engine": { "$ref": "#/components/schemas/AgentEngine" },
       "skill_ids": { "type": "array", "items": { "type": "string" } },
       "plugin_ids": { "type": "array", "items": { "type": "string" } },
       "removed_default_tools": {
@@ -228,11 +568,26 @@
       "name",
       "description",
       "instructions",
-      "model_id",
+      "engine",
       "skill_ids",
       "plugin_ids",
       "removed_default_tools"
     ]
+  },
+  "AgentPatch": {
+    "type": "object",
+    "properties": {
+      "name": { "type": "string" },
+      "description": { "type": "string" },
+      "instructions": { "type": "string" },
+      "engine": { "$ref": "#/components/schemas/AgentEngine" },
+      "skill_ids": { "type": "array", "items": { "type": "string" } },
+      "plugin_ids": { "type": "array", "items": { "type": "string" } },
+      "removed_default_tools": {
+        "type": "array",
+        "items": { "type": "string" }
+      }
+    }
   },
   "Skill": {
     "type": "object",
@@ -241,9 +596,17 @@
       "version": { "type": "string" },
       "name": { "type": "string" },
       "description": { "type": "string" },
+      "instructions": { "type": "string" },
       "created_at": { "type": "string" }
     },
-    "required": ["id", "version", "name", "description", "created_at"]
+    "required": [
+      "id",
+      "version",
+      "name",
+      "description",
+      "instructions",
+      "created_at"
+    ]
   },
   "NewSkill": {
     "type": "object",
@@ -253,6 +616,14 @@
       "instructions": { "type": "string" }
     },
     "required": ["name", "description", "instructions"]
+  },
+  "SkillPatch": {
+    "type": "object",
+    "properties": {
+      "name": { "type": "string" },
+      "description": { "type": "string" },
+      "instructions": { "type": "string" }
+    }
   },
   "PluginSource": {
     "anyOf": [
@@ -420,7 +791,7 @@
     "type": "object",
     "properties": {
       "id": { "type": "string" },
-      "workspace_id": { "type": "string" },
+      "tenant_id": { "type": "string" },
       "package": {
         "type": "object",
         "properties": {
@@ -459,7 +830,7 @@
     },
     "required": [
       "id",
-      "workspace_id",
+      "tenant_id",
       "package",
       "saved_by",
       "enabled",
@@ -471,7 +842,10 @@
   },
   "NewPlugin": {
     "type": "object",
-    "properties": { "source": { "$ref": "#/components/schemas/PluginSource" } },
+    "properties": {
+      "source": { "$ref": "#/components/schemas/PluginSource" },
+      "workspace_id": { "type": "string" }
+    },
     "required": ["source"]
   },
   "PluginData": {
@@ -709,6 +1083,14 @@
       { "const": "failed" }
     ]
   },
+  "RunWaitReason": {
+    "anyOf": [
+      { "const": "human_question" },
+      { "const": "external_operation" },
+      { "const": "consent" },
+      { "const": "budget" }
+    ]
+  },
   "TaskRun": {
     "type": "object",
     "properties": {
@@ -725,7 +1107,14 @@
       "agent_id": { "type": "string" },
       "agent_version": { "type": "string" },
       "is_task_local_specialist": { "type": "boolean" },
+      "engine_kind": { "$ref": "#/components/schemas/EngineKind" },
       "phase": { "$ref": "#/components/schemas/RunPhase" },
+      "wait_reason": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/RunWaitReason" },
+          { "const": null }
+        ]
+      },
       "execution_generation": { "type": "number" },
       "lease_holder_worker_id": {
         "anyOf": [{ "type": "string" }, { "const": null }]
@@ -748,7 +1137,9 @@
       "agent_id",
       "agent_version",
       "is_task_local_specialist",
+      "engine_kind",
       "phase",
+      "wait_reason",
       "execution_generation",
       "lease_holder_worker_id",
       "lease_expires_at",
@@ -777,17 +1168,38 @@
       }
     ]
   },
+  "AgentRef": {
+    "type": "object",
+    "properties": {
+      "agent_id": { "type": "string" },
+      "agent_version": { "type": "string" }
+    },
+    "required": ["agent_id", "agent_version"]
+  },
   "NewTask": {
     "type": "object",
     "properties": {
       "request": { "type": "string" },
       "title": { "type": "string" },
+      "agents": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentRef" }
+      },
       "initial_participants": { "type": "number" },
+      "max_concurrency": { "type": "number" },
       "budget_limit_nanocredits": { "type": "number" },
       "max_judgment_attempts": { "type": "number" },
       "input_file_ids": { "type": "array", "items": { "type": "string" } }
     },
-    "required": ["request", "initial_participants"]
+    "required": ["request", "initial_participants", "max_concurrency"]
+  },
+  "TaskPatch": {
+    "type": "object",
+    "properties": {
+      "budget_limit_nanocredits": {
+        "anyOf": [{ "type": "number" }, { "const": null }]
+      }
+    }
   },
   "NewGoal": {
     "type": "object",
@@ -1160,6 +1572,105 @@
       "started_at",
       "settled_at"
     ]
+  },
+  "RunActivityKind": {
+    "anyOf": [
+      { "const": "dispatch_started" },
+      { "const": "dispatch_finished" },
+      { "const": "acp_turn_started" },
+      { "const": "acp_turn_finished" },
+      { "const": "tool_call" },
+      { "const": "tool_update" },
+      { "const": "plan_update" },
+      { "const": "coordination_call" },
+      { "const": "notice_delivered" },
+      { "const": "source_read" }
+    ]
+  },
+  "RunActivityItem": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "run_id": { "type": "string" },
+      "sequence": { "type": "number" },
+      "harness_kind": { "$ref": "#/components/schemas/EngineKind" },
+      "activity_kind": { "$ref": "#/components/schemas/RunActivityKind" },
+      "label": { "type": "string" },
+      "status": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "started_at": { "type": "string" },
+      "finished_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "input_tokens": { "anyOf": [{ "type": "number" }, { "const": null }] },
+      "output_tokens": { "anyOf": [{ "type": "number" }, { "const": null }] },
+      "cost_nanocredits": {
+        "anyOf": [{ "type": "number" }, { "const": null }]
+      },
+      "source_bytes_read": { "type": "number" },
+      "payload": { "$ref": "#/components/schemas/JsonObject" }
+    },
+    "required": [
+      "id",
+      "run_id",
+      "sequence",
+      "harness_kind",
+      "activity_kind",
+      "label",
+      "status",
+      "started_at",
+      "finished_at",
+      "input_tokens",
+      "output_tokens",
+      "cost_nanocredits",
+      "source_bytes_read",
+      "payload"
+    ]
+  },
+  "TaskTimeline": {
+    "type": "object",
+    "properties": {
+      "task": { "$ref": "#/components/schemas/TaskDetail" },
+      "messages": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/Message" }
+      },
+      "claims": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/WorkClaim" }
+      },
+      "artifacts": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/Artifact" }
+      },
+      "candidates": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/CompletionCandidate" }
+      },
+      "judgments": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/Judgment" }
+      },
+      "activities": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/RunActivityItem" }
+      }
+    },
+    "required": [
+      "task",
+      "messages",
+      "claims",
+      "artifacts",
+      "candidates",
+      "judgments",
+      "activities"
+    ]
+  },
+  "TaskStreamState": {
+    "type": "object",
+    "properties": {
+      "status": { "$ref": "#/components/schemas/TaskStatus" },
+      "current_goal_revision": { "type": "number" },
+      "runs_updated_at": { "type": "string" }
+    },
+    "required": ["status", "current_goal_revision", "runs_updated_at"]
   },
   "ExactCall": {
     "type": "object",
@@ -1651,8 +2162,8 @@
   "NewScript": {
     "type": "object",
     "properties": {
-      "source": { "type": "string" },
       "name": { "type": "string" },
+      "source": { "type": "string" },
       "description": { "type": "string" },
       "language": { "$ref": "#/components/schemas/ScriptLanguage" },
       "dependencies": {
@@ -1677,8 +2188,8 @@
       }
     },
     "required": [
-      "source",
       "name",
+      "source",
       "description",
       "language",
       "replay",
@@ -1686,6 +2197,35 @@
       "output_schema",
       "examples"
     ]
+  },
+  "ScriptPatch": {
+    "type": "object",
+    "properties": {
+      "name": { "type": "string" },
+      "source": { "type": "string" },
+      "description": { "type": "string" },
+      "language": { "$ref": "#/components/schemas/ScriptLanguage" },
+      "dependencies": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "ecosystem": { "type": "string" },
+            "name": { "type": "string" },
+            "version": { "type": "string" }
+          },
+          "required": ["ecosystem", "name", "version"]
+        }
+      },
+      "declared_effects": { "type": "array", "items": { "type": "string" } },
+      "replay": { "$ref": "#/components/schemas/ScriptReplay" },
+      "input_schema": { "$ref": "#/components/schemas/JsonObject" },
+      "output_schema": { "$ref": "#/components/schemas/JsonObject" },
+      "examples": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ScriptExample" }
+      }
+    }
   },
   "ScriptInvocation": {
     "type": "object",
@@ -1788,6 +2328,7 @@
       },
       "coalesce_by_key": { "type": "boolean" },
       "initial_participants": { "type": "number" },
+      "max_concurrency": { "type": "number" },
       "budget_limit_nanocredits": {
         "anyOf": [{ "type": "number" }, { "const": null }]
       }
@@ -1802,6 +2343,7 @@
       "filter_script_tool_id",
       "coalesce_by_key",
       "initial_participants",
+      "max_concurrency",
       "budget_limit_nanocredits"
     ]
   },
@@ -2022,6 +2564,250 @@
       }
     },
     "required": ["month", "workspace", "tasks", "attempts"]
+  },
+  "ConfiguratorEngineOption": {
+    "type": "object",
+    "properties": {
+      "engine": { "$ref": "#/components/schemas/AgentEngine" },
+      "label": { "type": "string" }
+    },
+    "required": ["engine", "label"]
+  },
+  "ConfiguratorStatus": {
+    "type": "object",
+    "properties": {
+      "ready": { "type": "boolean" },
+      "bootstrap_required": { "type": "boolean" },
+      "tenant_kind": { "$ref": "#/components/schemas/TenantKind" },
+      "available_engines": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ConfiguratorEngineOption" }
+      },
+      "default_engine": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/ConfiguratorEngineOption" },
+          { "const": null }
+        ]
+      }
+    },
+    "required": [
+      "ready",
+      "bootstrap_required",
+      "tenant_kind",
+      "available_engines",
+      "default_engine"
+    ]
+  },
+  "ConfiguratorSession": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "tenant_id": { "type": "string" },
+      "title": { "type": "string" },
+      "created_by": { "type": "string" },
+      "selected_engine": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/AgentEngine" },
+          { "const": null }
+        ]
+      },
+      "created_at": { "type": "string" },
+      "updated_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "tenant_id",
+      "title",
+      "created_by",
+      "selected_engine",
+      "created_at",
+      "updated_at"
+    ]
+  },
+  "ConfiguratorToolCall": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "name": { "type": "string" },
+      "arguments": { "$ref": "#/components/schemas/JsonObject" },
+      "status": { "anyOf": [{ "const": "succeeded" }, { "const": "failed" }] },
+      "result": {},
+      "started_at": { "type": "string" },
+      "finished_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "name",
+      "arguments",
+      "status",
+      "result",
+      "started_at",
+      "finished_at"
+    ]
+  },
+  "ConfiguratorDiffField": {
+    "type": "object",
+    "properties": {
+      "field": { "type": "string" },
+      "before": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "after": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": ["field", "before", "after"]
+  },
+  "ConfiguratorDiff": {
+    "type": "object",
+    "properties": {
+      "tool_call_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "change": {
+        "anyOf": [
+          { "const": "created" },
+          { "const": "updated" },
+          { "const": "removed" }
+        ]
+      },
+      "target_kind": {
+        "anyOf": [
+          { "const": "model" },
+          { "const": "skill" },
+          { "const": "agent" },
+          { "const": "plugin" },
+          { "const": "script" },
+          { "const": "connection" },
+          { "const": "workspace" },
+          { "const": "budget" },
+          { "const": "invitation" }
+        ]
+      },
+      "target_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "label": { "type": "string" },
+      "fields": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ConfiguratorDiffField" }
+      }
+    },
+    "required": [
+      "tool_call_id",
+      "change",
+      "target_kind",
+      "target_id",
+      "label",
+      "fields"
+    ]
+  },
+  "ConfiguratorActionCard": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "secret_input" },
+          "connection_id": { "type": "string" },
+          "name": { "type": "string" },
+          "provider": { "type": "string" },
+          "suggested_hosts": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": [
+          "kind",
+          "connection_id",
+          "name",
+          "provider",
+          "suggested_hosts"
+        ]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "issue_webhook_secret" },
+          "workspace_id": { "type": "string" },
+          "duty_id": { "type": "string" }
+        },
+        "required": ["kind", "workspace_id", "duty_id"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "confirm_purge" },
+          "target_kind": {
+            "anyOf": [{ "const": "tenant" }, { "const": "workspace" }]
+          },
+          "target_id": { "type": "string" },
+          "label": { "type": "string" }
+        },
+        "required": ["kind", "target_kind", "target_id", "label"]
+      },
+      {
+        "type": "object",
+        "properties": { "kind": { "const": "bootstrap_connection" } },
+        "required": ["kind"]
+      }
+    ]
+  },
+  "ConfiguratorMessage": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "session_id": { "type": "string" },
+      "sequence": { "type": "number" },
+      "author_kind": {
+        "anyOf": [
+          { "const": "person" },
+          { "const": "configurator" },
+          { "const": "system" }
+        ]
+      },
+      "author_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "body": { "type": "string" },
+      "tool_calls": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ConfiguratorToolCall" }
+      },
+      "diffs": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ConfiguratorDiff" }
+      },
+      "action_cards": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ConfiguratorActionCard" }
+      },
+      "created_at": { "type": "string" }
+    },
+    "required": [
+      "id",
+      "session_id",
+      "sequence",
+      "author_kind",
+      "author_id",
+      "body",
+      "tool_calls",
+      "diffs",
+      "action_cards",
+      "created_at"
+    ]
+  },
+  "ConfiguratorSessionDetail": {
+    "type": "object",
+    "properties": {
+      "session": { "$ref": "#/components/schemas/ConfiguratorSession" },
+      "messages": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ConfiguratorMessage" }
+      }
+    },
+    "required": ["session", "messages"]
+  },
+  "NewConfiguratorSession": {
+    "type": "object",
+    "properties": {
+      "title": { "type": "string" },
+      "selected_engine": { "$ref": "#/components/schemas/AgentEngine" }
+    }
+  },
+  "NewConfiguratorMessage": {
+    "type": "object",
+    "properties": {
+      "prompt": { "type": "string" },
+      "selected_engine": { "$ref": "#/components/schemas/AgentEngine" }
+    },
+    "required": ["prompt"]
   },
   "LivePreview": {
     "type": "object",

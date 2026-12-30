@@ -5,9 +5,9 @@ use hyper_util::rt::TokioIo;
 use std::{convert::Infallible, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
 
-pub(super) type Body = UnsyncBoxBody<Bytes, Infallible>;
-pub(super) type ResponseBody = Response<Body>;
-fn response(reply: Reply) -> ResponseBody {
+pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
+pub(crate) type ResponseBody = Response<Body>;
+pub(super) fn response(reply: Reply) -> ResponseBody {
 	let mut out = Response::new(Full::new(reply.body).boxed_unsync());
 	*out.status_mut() = reply.status;
 	*out.headers_mut() = reply.headers;
@@ -32,6 +32,9 @@ async fn route(
 		return Ok(response(Reply::json(json!({"status":"ok"}))?));
 	}
 	let path = head.uri.path().to_owned();
+	if path.starts_with(crate::acp::ROUTES) {
+		return Ok(crate::acp::respond(store, &head, body).await);
+	}
 	let query = reqwest::Url::parse(&format!(
 		"http://localhost{}",
 		head.uri.path_and_query().map_or("/", |s| s.as_str())
@@ -61,6 +64,9 @@ async fn route(
 		&& (req.path.ends_with("/events") || req.path.ends_with("/events/stream"))
 	{
 		return events::respond(store, req).await;
+	}
+	if configurator::streams(&req) {
+		return configurator::respond(store, req).await;
 	}
 	let reply = database::run_owner(database::run_root(async |outside| {
 		Box::pin(dispatch(&store, outside, &req)).await

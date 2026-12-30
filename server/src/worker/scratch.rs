@@ -20,7 +20,8 @@ use uuid::Uuid;
 fn storage(store: &Store) -> RunScratch<Store> {
 	#[cfg(test)]
 	if let Some(root) = &store.test_root {
-		return RunScratch::new(Arc::new(store.clone()), root.path().join("scratch"));
+		return RunScratch::new(Arc::new(store.clone()), root.path().join("scratch"))
+			.with_blob_store(store.blobs.clone());
 	}
 	let root = std::env::var_os("AIDASH_SCRATCH_DIR")
 		.map(PathBuf::from)
@@ -30,7 +31,7 @@ fn storage(store: &Store) -> RunScratch<Store> {
 				.unwrap_or_else(std::env::temp_dir)
 				.join("aidash-workspace-scratch")
 		});
-	RunScratch::new(Arc::new(store.clone()), root)
+	RunScratch::new(Arc::new(store.clone()), root).with_blob_store(store.blobs.clone())
 }
 
 #[async_trait]
@@ -56,6 +57,7 @@ impl ScratchStorage for Store {
 	}
 	async fn purge(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
 		crate::registry::retire_run_pods(self, outside, space).await;
+		crate::acp::purge(self, outside, space).await?;
 		storage(self).purge(outside, space).await
 	}
 }
@@ -221,9 +223,78 @@ pub(super) async fn save(
 	.await
 }
 
+/// Remove one file, and every directory that it leaves empty. One that is gone already is fine.
+fn remove_regular(root: &Path, path: &str) -> Result<()> {
+	let removed = target(root, path, false).and_then(|(dir, name)| {
+		if !dir.symlink_metadata(name).map_err(file_error)?.is_dir() {
+			dir.remove_file(name).map_err(file_error)?;
+		}
+		Ok(())
+	});
+	match removed {
+		Ok(()) | Err(Error::NotFound(_) | Error::Invalid(_)) => {}
+		Err(error) => return Err(error),
+	}
+	let mut path = path;
+	while let Some((parent, _)) = path.rsplit_once('/') {
+		// The first directory with something in it stays, and all above it.
+		if target(root, parent, false)
+			.and_then(|(dir, name)| dir.remove_dir(name).map_err(file_error))
+			.is_err()
+		{
+			break;
+		}
+		path = parent;
+	}
+	Ok(())
+}
+
+pub(super) async fn remove(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+	paths: Vec<String>,
+) -> Result<()> {
+	if paths.is_empty() {
+		return Ok(());
+	}
+	let scratch = storage(store);
+	let root = scratch.volume(outside, auth).await?;
+	outside
+		.exclusive(async || {
+			tokio::task::spawn_blocking(move || {
+				paths
+					.iter()
+					.try_for_each(|path| remove_regular(&root, path))
+			})
+			.await
+			.map_err(|error| Error::Port(Box::new(error)))?
+		})
+		.await?;
+	scratch.volume(outside, auth).await?;
+	Ok(())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn removing_a_file_takes_the_directories_it_leaves_empty() {
+		let root = tempfile::tempdir().unwrap();
+		let root = root.path();
+		for path in ["a/b/one", "a/two"] {
+			let (dir, name) = target(root, path, true).unwrap();
+			write_regular(dir, name, b"content").unwrap();
+		}
+		remove_regular(root, "a/b/one").unwrap();
+		remove_regular(root, "a/b/one").unwrap();
+		assert!(!root.join("a/b").exists() && root.join("a/two").exists());
+		remove_regular(root, "a").unwrap();
+		assert!(root.join("a/two").exists());
+		remove_regular(root, "a/two").unwrap();
+		assert!(!root.join("a").exists() && root.exists());
+	}
 
 	#[test]
 	fn file_tools_stay_beneath_the_run_volume() {

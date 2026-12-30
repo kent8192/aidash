@@ -1,26 +1,36 @@
 //! Exercise separate committed transactions, including reopening the
 //! operation and its reservation under a replacement execution generation.
-use crate::{Store, database::test_root, testing::workspace};
+use crate::{
+	Store,
+	database::test_root,
+	testing::{connect, hire, in_tenant, tenant_of, workspace},
+};
 use aidash_application::{
 	OutsideTx,
 	coordination::{InferenceRoute, WorkspaceState},
 	external_operations::{Action, DispatchDecision},
 	ports::WorkspaceRepository,
+	registry::{ConnectionState, INFERENCE, ModelDraft, ModelSource},
+	workspaces::Settings,
 };
 use aidash_domain::{
-	ConnectionScope, RunAuthority, WorkspaceId,
+	RunAuthority, RunKind, RunPhase, WorkspaceId,
 	budgets::{BudgetRefusal, NewReservation, Purpose, ReservationState, Reserved},
 	consent::CallEffect,
 	external_operations::{
 		Answer, Answered, OperationState, Payload, Receipt, ReceiptCheck, ReceiptOutcome,
 		ReceiptSource, Settlement, VerifiedReceipt,
 	},
+	ids::ConnectionId,
 	provider::usage::{ProviderCost, ReportedUsage},
 	refusal::WorkRefusal,
-	task::{AgentRef, GoalText, NewTask, TaskLimits, specialist::NewSpecialist},
+	scaling::ActionableUnits,
+	task::{GoalText, Leave, NewTask, TaskLimits, WaitReason},
 	tool::ReceiptRefusal,
 };
+use aidash_harness::execution::terminal;
 use chrono::{DateTime, Duration, Utc};
+use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -34,21 +44,9 @@ async fn change<T: Send + 'static>(
 }
 
 async fn start(db: &Store, outside: &mut OutsideTx, ws: WorkspaceId) -> RunAuthority {
+	let agent = hire(db, outside, ws, "reader", "Read the receipt.").await;
 	change(db, outside, ws, |s, now| {
-		let requester = s.workspace.owner_identity_id;
-		let agent = s.register_agent(
-			requester,
-			NewSpecialist {
-				agent: AgentRef {
-					agent_id: "reader".into(),
-					agent_version: "1.0.0".into(),
-				},
-				name: "Reader".into(),
-				instructions: "Read the receipt.".into(),
-				uses: Default::default(),
-			},
-			now,
-		)?;
+		let requester = s.tenant.owner_identity_id;
 		let new = NewTask {
 			id: Uuid::new_v4().into(),
 			workspace_id: ws,
@@ -93,11 +91,12 @@ async fn take_over(db: &Store, outside: &mut OutsideTx, first: RunAuthority) -> 
 	next
 }
 
-fn reserve(authority: RunAuthority) -> NewReservation {
+async fn reserve(db: &Store, outside: &mut OutsideTx, authority: RunAuthority) -> NewReservation {
 	NewReservation {
+		tenant_id: tenant_of(db, outside, authority.workspace_id).await,
 		attempt_id: Uuid::new_v4().into(),
 		authority,
-		purpose: Purpose::Work,
+		purpose: Purpose::Participant,
 		request_digest: "e".repeat(64),
 		estimate_nanocredits: 100_000,
 	}
@@ -128,13 +127,14 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner() {
 	let (_fixture, db, ws, _) = workspace().await;
 	test_root(async |outside| {
 		let first = start(&db, outside, ws).await;
-		let initial = reserve(first);
+		let initial = reserve(&db, outside, first).await;
 		let original = initial.attempt_id;
 		change(&db, outside, ws, |s, now| {
 			s.reserve_inference(initial, route("first"), now)
 		})
 		.await;
-		let retry = reserve(take_over(&db, outside, first).await);
+		let replacement = take_over(&db, outside, first).await;
+		let retry = reserve(&db, outside, replacement).await;
 		let second = retry.attempt_id;
 		change(&db, outside, ws, |s, now| {
 			assert_eq!(s.reconcile_stale_dispatches(now)?, [original]);
@@ -157,7 +157,7 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner() {
 			assert_eq!(s.inference_usage[&original].route, route("first"));
 			assert_eq!(s.inference_usage[&original].input_tokens, Some(5));
 			assert_eq!(s.reservations[&second].state, ReservationState::Dispatched);
-			assert_eq!(s.allowance(now).reserved_nanocredits, 100_000);
+			assert_eq!(s.spending(now).reserved_nanocredits, 100_000);
 			assert!(s.record_usage(second, report(30_000, 10), now)?);
 			Ok(())
 		})
@@ -165,8 +165,8 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner() {
 		change(&db, outside, ws, |s, now| {
 			assert_eq!(s.inference_usage[&second].route, route("alternate"));
 			assert_eq!(s.inference_usage[&second].input_tokens, Some(10));
-			assert_eq!(s.allowance(now).spent_nanocredits, 100_000);
-			assert_eq!(s.allowance(now).reserved_nanocredits, 0);
+			assert_eq!(s.spending(now).settled_nanocredits, 100_000);
+			assert_eq!(s.spending(now).reserved_nanocredits, 0);
 			Ok(())
 		})
 		.await;
@@ -179,7 +179,9 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown() {
 	let (_fixture, db, ws, _) = workspace().await;
 	test_root(async |outside| {
 		let first = start(&db, outside, ws).await;
-		let [done, pending, unsent] = std::array::from_fn(|_| reserve(first));
+		let done = reserve(&db, outside, first).await;
+		let pending = reserve(&db, outside, first).await;
+		let unsent = reserve(&db, outside, first).await;
 		let [a, b, c] = [done.attempt_id, pending.attempt_id, unsent.attempt_id];
 		change(&db, outside, ws, |s, now| {
 			for new in [done, pending, unsent] {
@@ -206,8 +208,8 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown() {
 			assert!(s.reconcile_stale_dispatches(now)?.is_empty());
 			assert_eq!(s.reservations[&b].state, ReservationState::Unknown);
 			assert_eq!(s.reservations[&c].state, ReservationState::Rejected);
-			assert_eq!(s.allowance(now).spent_nanocredits, 55);
-			assert_eq!(s.allowance(now).reserved_nanocredits, 100_000);
+			assert_eq!(s.spending(now).settled_nanocredits, 55);
+			assert_eq!(s.spending(now).reserved_nanocredits, 100_000);
 			let usage = &s.inference_usage[&a];
 			assert_eq!(
 				(
@@ -228,7 +230,8 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown() {
 async fn a_charged_attempt_is_recovered_and_never_charged_twice() {
 	let (_fixture, db, ws, _) = workspace().await;
 	test_root(async |outside| {
-		let new = reserve(start(&db, outside, ws).await);
+		let first = start(&db, outside, ws).await;
+		let new = reserve(&db, outside, first).await;
 		let first = new.attempt_id;
 		let reserve_once =
 			|s: &mut WorkspaceState, now| s.reserve_inference(new.clone(), route("primary"), now);
@@ -255,7 +258,7 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice() {
 			ReceiptRefusal::Work(WorkRefusal::Budget(BudgetRefusal::OtherRequest))
 		));
 		change(&db, outside, ws, |s, now| {
-			assert_eq!(s.allowance(now).reserved_nanocredits, 100_000);
+			assert_eq!(s.spending(now).reserved_nanocredits, 100_000);
 			assert!(s.record_usage(first, report(19, 8), now)?);
 			Ok(())
 		})
@@ -266,8 +269,8 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice() {
 		);
 		change(&db, outside, ws, |s, now| {
 			assert_eq!(s.reservations.len(), 1);
-			assert_eq!(s.allowance(now).spent_nanocredits, 19);
-			assert_eq!(s.allowance(now).reserved_nanocredits, 0);
+			assert_eq!(s.spending(now).settled_nanocredits, 19);
+			assert_eq!(s.spending(now).reserved_nanocredits, 0);
 			Ok(())
 		})
 		.await;
@@ -280,7 +283,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation() {
 	let (_fixture, db, ws, owner) = workspace().await;
 	test_root(async |outside| {
 		let first = start(&db, outside, ws).await;
-		let new = reserve(first);
+		let new = reserve(&db, outside, first).await;
 		let attempt = new.attempt_id;
 		let action = Action {
 			connection_id: Uuid::new_v4().into(),
@@ -295,17 +298,16 @@ async fn lease_fencing_and_uncertain_effect_reconciliation() {
 			claim: None,
 			attempt_id: Some(attempt),
 		};
+		connect(
+			&db,
+			outside,
+			ws,
+			action.connection_id,
+			"mail.example",
+			"send",
+		)
+		.await;
 		let op = change(&db, outside, ws, |s, now| {
-			s.add_connection(
-				owner,
-				ConnectionScope {
-					connection_id: action.connection_id,
-					workspace_id: ws,
-					destinations: ["mail.example".into()].into(),
-					operations: ["send".into()].into(),
-					revoked_at: None,
-				},
-			)?;
 			s.reserve_inference(new, route("primary"), now)?;
 			s.reserve_external(first, action.clone(), now)
 		})
@@ -357,7 +359,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation() {
 			let operation = &s.task(first.task_id)?.operations[0];
 			assert_eq!(operation.state, OperationState::DispatchedOutcomeUnknown);
 			assert_eq!(operation.reports.len(), 1);
-			assert_eq!(s.allowance(now).reserved_nanocredits, 100_000);
+			assert_eq!(s.spending(now).reserved_nanocredits, 100_000);
 			let receipt = VerifiedReceipt::new(
 				permit.dispatch(),
 				Receipt {
@@ -384,7 +386,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation() {
 			assert_eq!(operations[0].attempt_id, Some(attempt));
 			assert_eq!(operations[0].receipts[0].reference, "message-123");
 			assert_eq!(operations[0].reports.len(), 1);
-			assert_eq!(s.allowance(now).spent_nanocredits, 65);
+			assert_eq!(s.spending(now).settled_nanocredits, 65);
 			assert!(
 				s.dispatch_external(replacement, op.id, action.effect, now)
 					.is_err()
@@ -536,7 +538,7 @@ async fn submitted_version_survives_author_retirement_and_judge_replacement() {
 
 #[tokio::test]
 async fn a_released_wait_preserves_input_and_presents_the_question_once() {
-	use aidash_domain::{BoardEntryKind, message::NewMessage, task::Leave};
+	use aidash_domain::{BoardEntryKind, message::NewMessage};
 	let (_fixture, db, ws, person) = workspace().await;
 	test_root(async |outside| {
 		let first = start(&db, outside, ws).await;
@@ -546,7 +548,7 @@ async fn a_released_wait_preserves_input_and_presents_the_question_once() {
 			let saved = s.task_mut(task)?;
 			saved.duty_input = Some(files.clone());
 			saved.contexts.insert(run, json!({"offset":19}));
-			s.leave(first, Leave::ForHuman, now)?;
+			s.leave(first, Leave::Wait(WaitReason::HumanQuestion), now)?;
 			s.post_person(
 				person,
 				task,
@@ -589,6 +591,178 @@ async fn a_released_wait_preserves_input_and_presents_the_question_once() {
 			Ok(())
 		})
 		.await;
+	})
+	.await;
+}
+
+const LEASE: Duration = Duration::minutes(2);
+
+/// How many Slots `ws` asks for, read back from the database.
+async fn wanted(db: &Store, outside: &mut OutsideTx, ws: WorkspaceId) -> ActionableUnits {
+	change(db, outside, ws, |s, now| s.actionable_units(now)).await
+}
+
+async fn next(db: &Store, outside: &mut OutsideTx, ws: WorkspaceId) -> Option<RunAuthority> {
+	change(db, outside, ws, |s, now| s.acquire_next("next", LEASE, now)).await
+}
+
+#[tokio::test]
+async fn a_throttled_model_call_wakes_and_resumes_after_retry_deadline() {
+	let (_fixture, db, ws, _) = workspace().await;
+	test_root(async |outside| {
+		let first = start(&db, outside, ws).await;
+		let (task, run) = (first.task_id, first.run_id);
+		let due = change(&db, outside, ws, |s, now| {
+			s.wait_model_retry(first, Duration::seconds(40), now)?;
+			Ok(s.task(task)?.retry_waits[&run])
+		})
+		.await;
+		let waiting = change(&db, outside, ws, |s, _| {
+			let state = s.task(task)?;
+			Ok((
+				state.retry_waits.get(&run).copied(),
+				state.runs[&run].clone(),
+			))
+		})
+		.await;
+		assert_eq!(
+			waiting.0,
+			Some(due),
+			"another process reads the same deadline"
+		);
+		assert_eq!(waiting.1.phase, RunPhase::WaitingForOperation);
+		assert_eq!(waiting.1.wait_reason, Some(WaitReason::ExternalOperation));
+		assert_eq!(wanted(&db, outside, ws).await, ActionableUnits::NONE);
+		assert!(next(&db, outside, ws).await.is_none());
+
+		// Only the recorded deadline moves, because the clock is the database's.
+		change(&db, outside, ws, |s, now| {
+			s.task_mut(task)?
+				.retry_waits
+				.insert(run, now - Duration::seconds(1));
+			Ok(())
+		})
+		.await;
+		assert_eq!(wanted(&db, outside, ws).await.released_waits, 1);
+		let resumed = next(&db, outside, ws).await.unwrap();
+		assert_eq!((resumed.task_id, resumed.run_id), (task, run));
+		assert!(resumed.generation > first.generation);
+		change(&db, outside, ws, |s, _| {
+			let state = s.task(task)?;
+			assert!(state.retry_waits.is_empty() && state.wait_keys.is_empty());
+			Ok(())
+		})
+		.await;
+		assert_eq!(wanted(&db, outside, ws).await.active_runs, 1);
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn an_unbound_model_wait_stays_idle_until_a_model_is_enabled() {
+	let (_fixture, db, ws, owner) = workspace().await;
+	test_root(async |outside| {
+		let first = start(&db, outside, ws).await;
+		let local = in_tenant(&db, outside, ws, |t, _| {
+			let model = t.registry.model_named("Local").unwrap().id;
+			t.disable_model(owner, model)?;
+			Ok(model)
+		})
+		.await;
+		let is_waiting = change(&db, outside, ws, |s, now| s.wait_model_unbound(first, now)).await;
+		assert!(is_waiting);
+		for _ in 0..2 {
+			assert_eq!(wanted(&db, outside, ws).await, ActionableUnits::NONE);
+			assert!(next(&db, outside, ws).await.is_none());
+		}
+		in_tenant(&db, outside, ws, |t, _| {
+			t.registry.models.get_mut(&local).unwrap().enabled = true;
+			Ok(())
+		})
+		.await;
+		assert_eq!(wanted(&db, outside, ws).await.released_waits, 1);
+		let resumed = next(&db, outside, ws).await.unwrap();
+		assert_eq!(resumed.run_id, first.run_id);
+	})
+	.await;
+}
+
+#[rstest]
+#[case::budget(true)]
+#[case::model(false)]
+#[tokio::test]
+async fn deferred_dreaming_survives_outcome_delivery_and_starts_once_budget_or_model_recovers(
+	#[case] lacks_money: bool,
+) {
+	let (_fixture, db, ws, owner) = workspace().await;
+	test_root(async |outside| {
+		let first = start(&db, outside, ws).await;
+		let task = first.task_id;
+		let connection = ConnectionId::from(Uuid::new_v4());
+		connect(&db, outside, ws, connection, "openrouter.ai", INFERENCE).await;
+		in_tenant(&db, outside, ws, |t, now| {
+			let free = t.registry.model_named("Local").unwrap().id;
+			t.disable_model(owner, free)?;
+			let draft = ModelDraft {
+				slug: "example/model".into(),
+				label: "Paid".into(),
+				source: ModelSource::Connection {
+					connection_id: connection,
+				},
+			};
+			t.save_model(owner, &draft, now)?;
+			if !lacks_money {
+				t.connection_refused(connection, now)?;
+			}
+			Ok(())
+		})
+		.await;
+		let budget = |limit: Option<i64>| Settings {
+			dreaming_enabled: Some(true),
+			monthly_budget_nanocredits: Some(limit),
+			..Default::default()
+		};
+		change(&db, outside, ws, |s, now| {
+			s.change_settings(owner, budget(lacks_money.then_some(1)), now)?;
+			s.stop_task(task, owner, now)
+		})
+		.await;
+		assert_eq!(wanted(&db, outside, ws).await.undelivered_outcomes, 1);
+		assert!(
+			terminal::deliver(outside, &db, &db, &db, ws, task)
+				.await
+				.unwrap()
+		);
+
+		for _ in 0..2 {
+			let is_pending =
+				change(&db, outside, ws, |s, _| Ok(s.task(task)?.dreaming_pending)).await;
+			assert!(is_pending);
+			assert_eq!(wanted(&db, outside, ws).await, ActionableUnits::NONE);
+			assert!(next(&db, outside, ws).await.is_none());
+		}
+
+		change(&db, outside, ws, |s, now| {
+			s.change_settings(owner, budget(None), now)
+		})
+		.await;
+		in_tenant(&db, outside, ws, |t, _| {
+			let connection = t.registry.connections.get_mut(&connection).unwrap();
+			connection.state = ConnectionState::Active;
+			Ok(())
+		})
+		.await;
+		assert_eq!(wanted(&db, outside, ws).await.ready_runs, 1);
+		let learner = next(&db, outside, ws).await.unwrap();
+		change(&db, outside, ws, |s, now| {
+			let state = s.task(task)?;
+			assert!(!state.dreaming_pending);
+			assert_eq!(state.run(learner.run_id)?.role_kind, RunKind::Dreaming);
+			s.leave(learner, Leave::Done, now)
+		})
+		.await;
+		assert_eq!(wanted(&db, outside, ws).await, ActionableUnits::NONE);
+		assert!(next(&db, outside, ws).await.is_none(), "it learns once");
 	})
 	.await;
 }
