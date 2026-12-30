@@ -8,7 +8,13 @@ import type {
   CreatedConnection,
 } from "../api/types";
 import { FormFooter, onSubmit } from "../components/form";
-import { formClass, Hint, Notice, pairClass } from "../components/patterns";
+import {
+  formClass,
+  Hint,
+  Notice,
+  pairClass,
+  Sentences,
+} from "../components/patterns";
 import { OutsidePage } from "../components/outside-page";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -20,6 +26,7 @@ import {
   connectionLimits,
   NAME_MAX,
   newConnection,
+  providerLimitNote,
   scopeOf,
   SERVICE_NAME,
 } from "./model";
@@ -88,6 +95,7 @@ export function ConnectionDialog({
   close: () => void;
 }) {
   const copy = useCopy(text);
+  const limitNote = useCopy(providerLimitNote);
   const client = useQueryClient();
   const { tenant } = useTenant();
   const [validHosts, setValidHosts] = useState(true);
@@ -188,7 +196,10 @@ export function ConnectionDialog({
         </div>
         <ScopeField initial={connection?.workspace_scope} />
         {!connection && (
-          <Field label={copy.credential} hint={copy.credentialHint}>
+          <Field
+            label={copy.credential}
+            hint={<Sentences of={[copy.credentialHint, limitNote]} />}
+          >
             <Input
               name="credential"
               type="password"

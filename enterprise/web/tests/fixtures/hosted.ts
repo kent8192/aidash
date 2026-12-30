@@ -26,7 +26,6 @@ export const test = dashboard.extend<{
           plan: "Team",
           status: "active",
           slots: 5,
-          monthly_budget_nanocredits: null,
           portal_url: portal,
           owner_name: "Aki",
           ...given,

@@ -63,17 +63,6 @@ function waitsInTask(shelf: Shelf, task: Api.TaskDetail): Found[] {
         created_at: asked.created_at,
       });
   }
-  const parked = task.runs.filter(
-    ({ wait_reason }) => wait_reason === "budget",
-  );
-  if (parked.length > 0)
-    waits.push({
-      ...about,
-      id: task.id,
-      kind: "budget_exhausted",
-      summary: `${parked.length} Runs wait for more Budget`,
-      created_at: parked[0].last_progress_at,
-    });
   if (
     task.status === "waiting_for_human" &&
     (task.started_judgment_attempts >= task.max_judgment_attempts ||

@@ -86,7 +86,6 @@ import type {
   SkillPatch,
   Task,
   TaskDetail,
-  TaskPatch,
   TaskTimeline,
   TenantDetail,
   TenantMember,
@@ -535,8 +534,6 @@ export const api = {
       send<Task>("POST", path`/api/workspaces/${ws}/tasks`, body),
     get: (ws: string, task: string, options?: Options) =>
       get<TaskDetail>(path`/api/workspaces/${ws}/tasks/${task}`, options),
-    update: (ws: string, task: string, body: TaskPatch) =>
-      send<Task>("PATCH", path`/api/workspaces/${ws}/tasks/${task}`, body),
     reviseGoal: (ws: string, task: string, body: NewGoal) =>
       send<GoalRevision>(
         "POST",

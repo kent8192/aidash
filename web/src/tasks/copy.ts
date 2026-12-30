@@ -47,7 +47,6 @@ export const taskWords = localized<TaskWords>(
       human_question: "Awaiting your reply",
       external_operation: "Awaiting external call",
       consent: "Awaiting approval",
-      budget: "Paused (budget cap)",
     },
     board: {
       announcement: "Announcement",
@@ -102,7 +101,6 @@ export const taskWords = localized<TaskWords>(
       human_question: "回答待ち",
       external_operation: "外部処理待ち",
       consent: "承認待ち",
-      budget: "予算上限で一時停止",
     },
     board: {
       announcement: "宣言",

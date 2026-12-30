@@ -6,13 +6,11 @@ import {
   administers,
   assignsRoles,
   hasOtherPlaces,
-  isAboveParent,
   isLastOwner,
   isOnePlace,
   managesPeople,
   mayRemove,
   orderTenants,
-  tenantAllowance,
   usableModels,
 } from "../../src/tenants/model.ts";
 import {
@@ -104,27 +102,6 @@ test("one's own Tenant comes first, then the Shared ones by name", () => {
     alpha,
     beta,
   ]);
-});
-
-test("a limit above the one around it can never be reached", () => {
-  assert.equal(isAboveParent(6, 5), true);
-  assert.equal(isAboveParent(5, 5), false);
-  assert.equal(isAboveParent(6, null), false);
-  assert.equal(isAboveParent(null, 5), false);
-  assert.deepEqual(
-    tenantAllowance({
-      month: "2026-12",
-      budget_nanocredits: 9,
-      settled_nanocredits: 4,
-      reserved_nanocredits: 1,
-    }),
-    {
-      limit_nanocredits: 9,
-      spent_nanocredits: 4,
-      reserved_nanocredits: 1,
-      judge_headroom_nanocredits: 0,
-    },
-  );
 });
 
 test("a pasted invitation is read, or says which server it is for", () => {

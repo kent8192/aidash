@@ -128,6 +128,9 @@ test.describe("a Tenant where nothing can work yet", () => {
       card.getByRole("radio", { name: "Anthropic Powers Claude Code" }),
     ).toBeChecked();
     const key = card.getByLabel("Anthropic API key");
+    await expect(key).toHaveAccessibleDescription(
+      /Set any spending limit in your provider account\.$/,
+    );
     await expect(key).toHaveAttribute("type", "password");
     await key.fill("sk-fixture");
     await card.getByRole("button", { name: "Save & continue" }).click();
@@ -378,7 +381,6 @@ test("Agents of both kinds, up to 1024 of them, with a limit and files", async (
   await first.fill("40");
   await expect(most).toHaveValue("40");
   await most.fill("1025");
-  await form.getByLabel("Task budget cap (credits)").fill("4.5");
   await form.getByText("Title & judgment cap").click();
   await form.getByLabel("Task title", { exact: true }).fill("Three papers");
   await form.getByLabel("Max judgment attempts").fill("7");
@@ -397,7 +399,6 @@ test("Agents of both kinds, up to 1024 of them, with a limit and files", async (
         initial_participants: 40,
         max_concurrency: 1024,
         max_judgment_attempts: 7,
-        budget_limit_nanocredits: 4_500_000_000,
         input_file_ids: [uuid(601)],
         agents: [{ agent_id: criticId, agent_version: "1" }],
       },

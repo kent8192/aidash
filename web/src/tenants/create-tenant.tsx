@@ -3,11 +3,9 @@ import { useNavigate } from "@tanstack/react-router";
 import { api } from "../api/client";
 import { queries } from "../api/queries";
 import type { NewTenant } from "../api/types";
-import { CreditsField } from "../components/credits-field";
 import { FormFooter, onSubmit } from "../components/form";
 import { formClass, Hint } from "../components/patterns";
 import { Input } from "../components/ui/input";
-import { parseCredits } from "../format";
 import { Field, Modal, useCopy } from "../ui";
 import { tenantCopy } from "./copy";
 
@@ -43,23 +41,14 @@ export function CreateTenantDialog({
     <Modal title={copy.create} close={close}>
       <form
         className={formClass}
-        onSubmit={onSubmit((form) => {
-          const budget = parseCredits(String(form.get("budget")));
-          create.mutate({
-            label: String(form.get("label")).trim(),
-            ...(budget !== null && { monthly_budget_nanocredits: budget }),
-          });
-        })}
+        onSubmit={onSubmit((form) =>
+          create.mutate({ label: String(form.get("label")).trim() }),
+        )}
       >
         <Hint>{copy.createBody}</Hint>
         <Field label={copy.name}>
           <Input name="label" required maxLength={80} autoComplete="off" />
         </Field>
-        <CreditsField
-          name="budget"
-          label={copy.budget}
-          hint={copy.creditsHint}
-        />
         <FormFooter
           label={copy.createAction}
           pending={create.isPending}

@@ -1,27 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  creditsInput,
   formatBytes,
+  formatCount,
   formatCountdown,
   formatCredits,
   formatGap,
   formatMonth,
   formatRelative,
   nameIn,
-  parseCredits,
 } from "../../src/format.ts";
 import { minutes, NOW } from "../../tests/workspace-data.ts";
-
-test("credits go in and out of a form without rounding away", () => {
-  assert.equal(parseCredits("2.5"), 2_500_000_000);
-  assert.equal(parseCredits(" "), null);
-  assert.equal(creditsInput(parseCredits("0.000000001")), "1e-9");
-  assert.equal(parseCredits("1e-9"), 1);
-  assert.equal(creditsInput(null), "");
-  for (const value of ["-1", "abc", "99999999999"])
-    assert.throws(() => parseCredits(value), RangeError, value);
-});
 
 test("only a list that arrived can tell that a name is gone", () => {
   const label = (entry) => entry.label;
@@ -36,6 +25,7 @@ test("small charges stay apart, large ones stay short", () => {
   assert.equal(formatCredits(0, "en-US"), "0.00");
   assert.equal(formatCredits(12_300_000, "en-US"), "0.0123");
   assert.equal(formatCredits(1_234_567_890_000, "en-US"), "1,234.57");
+  assert.equal(formatCount(1_234_567, "en-US"), "1,234,567");
 });
 
 test("times read as people say them, in both languages", () => {

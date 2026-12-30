@@ -52,7 +52,7 @@ const text = localized<{
 }>(
   {
     views: { conversation: "Conversation", activity: "Activity" },
-    overview: "Goal, outcomes & budget",
+    overview: "Goal, outcomes & usage",
     stop: "Stop Task",
     stopTitle: "Stop this Task?",
     stopBody:
@@ -60,7 +60,7 @@ const text = localized<{
   },
   {
     views: { conversation: "会話", activity: "アクティビティ" },
-    overview: "ゴール・成果物・予算",
+    overview: "ゴール・成果物・利用状況",
     stop: "タスクを停止",
     stopTitle: "このタスクを停止しますか？",
     stopBody:

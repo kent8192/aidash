@@ -1,17 +1,15 @@
 import type {
-  Allowance,
   Model,
   TenantKind,
   TenantMember,
   TenantRole,
   TenantSummary,
-  TenantUsage,
   Workspace,
 } from "../api/types.ts";
 
 /**
- * Owners and Administrators keep the Registry, the Budgets, the people and the
- * Workspaces of a Tenant. Every Member works with what they set up.
+ * Owners and Administrators keep the Registry, the people and the Workspaces
+ * of a Tenant. Every Member works with what they set up.
  */
 export function administers(role: TenantRole): boolean {
   return role !== "member";
@@ -63,8 +61,8 @@ export function usesPersonalSignIn(kind: TenantKind): boolean {
 }
 /**
  * Whether the Tenant is a single place: one person with one Workspace. What
- * tells Workspaces apart, such as the limit of each, would only repeat there
- * what is said of the Tenant.
+ * tells Workspaces apart, such as what each one spent, would only repeat
+ * there what is said of the Tenant.
  */
 export function isOnePlace(kind: TenantKind, workspaces: Workspace[]): boolean {
   return kind === "personal" && workspaces.length < 2;
@@ -99,21 +97,4 @@ export function orderTenants(tenants: TenantSummary[]): TenantSummary[] {
         ? -1
         : 1,
   );
-}
-
-/** The month of a Tenant, counted like the month of a Workspace. */
-export function tenantAllowance(usage: TenantUsage): Allowance {
-  return {
-    limit_nanocredits: usage.budget_nanocredits,
-    spent_nanocredits: usage.settled_nanocredits,
-    reserved_nanocredits: usage.reserved_nanocredits,
-    judge_headroom_nanocredits: 0,
-  };
-}
-/** A limit that can never be reached, because the one around it is lower. */
-export function isAboveParent(
-  limit: number | null,
-  parent: number | null,
-): boolean {
-  return limit !== null && parent !== null && limit > parent;
 }

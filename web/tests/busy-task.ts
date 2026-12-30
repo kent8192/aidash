@@ -345,12 +345,7 @@ export function busyTask(world: World) {
     ]),
   );
   shelf.usage.tasks.push({
-    ...data.allowance({
-      limit_nanocredits: 4_000_000_000,
-      spent_nanocredits: 1_250_000_000,
-      reserved_nanocredits: 40_000_000,
-      judge_headroom_nanocredits: 400_000_000,
-    }),
+    ...data.spending({ spent_nanocredits: 1_250_000_000 }),
     task_id: at.task_id,
     title: data.task().title,
   });

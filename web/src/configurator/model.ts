@@ -2,16 +2,13 @@ import type { RegistryKind } from "../api/queries.ts";
 import type {
   AgentEngine,
   ConfiguratorDiff,
-  ConfiguratorDiffField,
   ConfiguratorEngineOption,
   ConfiguratorMessage,
   ConfiguratorSession,
   ConfiguratorStatus,
   Json,
 } from "../api/types.ts";
-import { formatCredits } from "../format.ts";
 import { isJsonObject } from "../json.ts";
-import type { Locale } from "../ui.tsx";
 import type { ShownCall, ShownMessage } from "./turn.ts";
 
 export const PROMPT_MAX = 16_000;
@@ -25,7 +22,6 @@ const commands = [
   "script",
   "connection",
   "workspace",
-  "budget",
 ] as const;
 export type Command = (typeof commands)[number];
 
@@ -158,7 +154,6 @@ export function registryKindOf(
     case "connection":
       return "connections";
     case "workspace":
-    case "budget":
     case "invitation":
       return null;
   }
@@ -243,24 +238,6 @@ export function diffLines(
     else shown.push({ kind: "skipped", count: 1 });
   });
   return shown;
-}
-
-const NANOCREDITS = "_nanocredits";
-/** A changed field as people read it: amounts are credits. */
-export function readableField(
-  change: ConfiguratorDiffField,
-  locale: Locale,
-): ConfiguratorDiffField {
-  if (!change.field.endsWith(NANOCREDITS)) return change;
-  const credits = (value: string | null) =>
-    value !== null && /^\d+$/.test(value)
-      ? formatCredits(Number(value), locale)
-      : value;
-  return {
-    field: change.field.slice(0, -NANOCREDITS.length),
-    before: credits(change.before),
-    after: credits(change.after),
-  };
 }
 
 export type CodeToken = {

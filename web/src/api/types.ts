@@ -33,32 +33,34 @@ export type TenantSummary = {
   /** What the signed-in person is in it. */
   role: TenantRole;
   owner_identity_id: string;
-  /** What all its Workspaces may spend together; `null` sets no limit. */
-  monthly_budget_nanocredits: number | null;
   created_at: string;
   updated_at: string;
 };
-export type TenantUsage = {
-  /** `YYYY-MM`; the Budget starts over each month. */
+/** What calls cost together. Only calls that are paid for by use cost credits. */
+export type Spending = {
+  /** The sum of the costs that are known. */
+  spent_nanocredits: number;
+  /** Calls that are over without anybody knowing what they cost. */
+  unknown_cost_calls: number;
+  /** Calls that a subscription covers, or whose endpoint asks for no key. */
+  included_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+};
+export type TenantUsage = Spending & {
+  /** `YYYY-MM` */
   month: string;
-  budget_nanocredits: number | null;
-  reserved_nanocredits: number;
-  settled_nanocredits: number;
 };
 export type TenantDetail = TenantSummary & { usage_summary: TenantUsage };
 export type NewTenant = {
   label: string;
   slug?: string;
-  monthly_budget_nanocredits?: number;
 };
 export type CreatedTenant = {
   tenant: TenantSummary;
   default_workspace: Workspace;
 };
-export type TenantPatch = {
-  label?: string;
-  monthly_budget_nanocredits?: number | null;
-};
+export type TenantPatch = { label?: string };
 export type TenantMember = {
   identity_id: string;
   role: TenantRole;
@@ -104,7 +106,6 @@ export type Workspace = {
   is_member: boolean;
   my_tenant_role: TenantRole;
   dreaming_enabled: boolean;
-  monthly_budget_nanocredits: number | null;
   created_at: string;
   updated_at: string;
 };
@@ -113,13 +114,9 @@ export type NewWorkspace = {
   slug?: string;
   access_mode?: WorkspaceAccess;
   dreaming_enabled?: boolean;
-  monthly_budget_nanocredits?: number | null;
 };
 export type WorkspacePatch = Partial<
-  Pick<
-    Workspace,
-    "label" | "access_mode" | "dreaming_enabled" | "monthly_budget_nanocredits"
-  >
+  Pick<Workspace, "label" | "access_mode" | "dreaming_enabled">
 > &
   /** Opening a Restricted Workspace shows its past to everyone in the Tenant. */
   Partial<HistoryDisclosure>;
@@ -134,7 +131,6 @@ export type InboxItemKind =
   | "consent"
   | "judge_question"
   | "limit_reached"
-  | "budget_exhausted"
   | "duty_attention"
   | "connection_reconnect";
 export type InboxItem = {
@@ -440,8 +436,6 @@ export type Task = {
   current_goal_revision: number;
   initial_participants: number;
   max_concurrency: number;
-  budget_limit_nanocredits: number | null;
-  judge_headroom_nanocredits: number;
   max_judgment_attempts: number;
   started_judgment_attempts: number;
   max_all_retired_review_rounds: number;
@@ -468,11 +462,7 @@ export type RunPhase =
   | "stopped"
   | "failed";
 /** Why a Run waits. Without it every wait would look like a slow service. */
-export type RunWaitReason =
-  | "human_question"
-  | "external_operation"
-  | "consent"
-  | "budget";
+export type RunWaitReason = "human_question" | "external_operation" | "consent";
 export type TaskRun = {
   id: string;
   workspace_id: string;
@@ -510,12 +500,9 @@ export type NewTask = {
   initial_participants: number;
   /** How many Runs may work at the same time, counting the first ones. */
   max_concurrency: number;
-  budget_limit_nanocredits?: number;
   max_judgment_attempts?: number;
   input_file_ids?: string[];
 };
-/** More room wakes the Runs that wait for money. */
-export type TaskPatch = { budget_limit_nanocredits?: number | null };
 export type NewGoal = { text: string; expected_revision: number };
 
 export type BoardEntryKind =
@@ -954,8 +941,6 @@ export type DutyDefinition = {
   initial_participants: number;
   /** How many Runs of one Task may work at the same time. */
   max_concurrency: number;
-  /** For each Task it starts. */
-  budget_limit_nanocredits: number | null;
 };
 export type NewAdvanceConsent = {
   connection_id: string;
@@ -1016,39 +1001,39 @@ export type EnabledDuty = Duty & {
 
 // Usage --------------------------------------------------------------------
 
-/** The money of one model call, from before it leaves to its receipt. */
+/**
+ * How a call is paid for: by use, by a subscription, or, for a turn of an
+ * External Agent, by requests that each have an attempt of their own.
+ */
+export type UsagePayment = "metered" | "included" | "per_request";
+/** One model call, from before it leaves to its receipt. */
 export type UsageAttempt = {
   attempt_id: string;
   task_id: string;
   run_id: string;
   purpose: "work" | "judgment" | "dreaming";
-  /** The most the call can cost. */
-  reserved_nanocredits: number;
-  state: /** The call may have left, so its reservation stays taken. */
+  payment: UsagePayment;
+  state: /** The call may have left. */
   | "dispatched"
-    /** Its answer was lost. The reservation stays until evidence settles it. */
+    /** Its answer was lost. A late receipt can still settle it. */
     | "unknown"
     | "completed"
     /** The call is known not to have left. */
     | "rejected";
+  /** `null` in a completed call says that nobody told a price. */
   actual_nanocredits: number | null;
   created_at: string;
   settled_at: string | null;
+  model: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
 };
-/** One limit and what counts against it. */
-export type Allowance = {
-  /** `null` sets no limit. */
-  limit_nanocredits: number | null;
-  spent_nanocredits: number;
-  reserved_nanocredits: number;
-  /** What is kept back so that Goals can still be judged. */
-  judge_headroom_nanocredits: number;
-};
-export type TaskUsage = Allowance & { task_id: string; title: string };
+export type TaskUsage = Spending & { task_id: string; title: string };
 export type Usage = {
-  /** `YYYY-MM`; the Workspace's Budget starts over each month. */
+  /** `YYYY-MM` */
   month: string;
-  workspace: Allowance;
+  workspace: Spending;
   tasks: TaskUsage[];
   attempts: UsageAttempt[];
 };
@@ -1108,7 +1093,6 @@ export type ConfiguratorDiff = {
     | "script"
     | "connection"
     | "workspace"
-    | "budget"
     | "invitation";
   target_id: string | null;
   label: string;

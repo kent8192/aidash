@@ -244,11 +244,6 @@ const calls = [
     `POST ${w}/tasks`,
   ],
   ["tasks.get", ["w", "x"], `GET ${task}`],
-  [
-    "tasks.update",
-    ["w", "x", { budget_limit_nanocredits: null }],
-    `PATCH ${task}`,
-  ],
   ["tasks.reviseGoal", ["w", "x", goal], `POST ${task}/goal`],
   ["tasks.stop", ["w", "x"], `POST ${task}/stop`],
   ["tasks.timeline", ["w", "x"], `GET ${task}/timeline`],

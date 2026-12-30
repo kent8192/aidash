@@ -6,9 +6,14 @@ import type {
   NewConnection,
   NewModel,
 } from "../api/types.ts";
-import type { StatusTone } from "../ui.tsx";
+import type { Locale, StatusTone } from "../ui.tsx";
 
 export const NAME_MAX = 80;
+/** Beside every field for a provider's key: Aidash itself stops no spending. */
+export const providerLimitNote: Record<Locale, string> = {
+  "en-US": "Set any spending limit in your provider account.",
+  "ja-JP": "利用上限はプロバイダ側で設定してください。",
+};
 /**
  * One part of an address: a Script calls a Connection at
  * `http://services.aidash.internal/<name>/`.
