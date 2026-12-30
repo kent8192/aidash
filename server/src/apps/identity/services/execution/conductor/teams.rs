@@ -1075,7 +1075,18 @@ async fn conduct_inner(
 		{
 			m.allowance = t.allowance();
 			m.external_agent = t.external_snapshot(&id, (revision + 1) as u64);
-			if !restarted.is_empty() {
+			// A seat whose Run has ended takes no input. It keeps its place until
+			// the team is applied again, and its end never blocks a revision.
+			let ended = match m.run {
+				Some(member_run) => {
+					let receiver =
+						RunInput::read_run(&mut **management.access.tx, member_run).await?;
+					receiver.phase().is_terminal()
+						|| receiver.control == aidash_domain::RunControl::Cancelled
+				}
+				None => false,
+			};
+			if ended || !restarted.is_empty() {
 				members.insert(id, m);
 				continue;
 			}

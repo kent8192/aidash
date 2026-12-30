@@ -239,6 +239,19 @@ async fn read_wait_events(
 }
 
 impl RunStore {
+	/// Save the Run within the step and adopt what was saved. The step's Home
+	/// settles under the saved revision.
+	async fn checkpoint(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
+		*run = Store::save_run(&self.store, &self.scope, run, token, event).await?;
+		self.checkpointed
+			.store(run.revision, std::sync::atomic::Ordering::Release);
+		Ok(())
+	}
 	/// [`beside_step`] with this Run's Store and scope. No method of the store's
 	/// port opens a transaction on the step's own token (`step-lease`).
 	async fn beside<T: Send + 'static>(
@@ -473,93 +486,69 @@ impl ExecutionStore for RunStore {
 		Ok(events)
 	}
 	async fn observe_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::SourcesObserved,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn degrade_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::SemanticDegraded,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn recover_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::SemanticRecovered,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn pin_skill_rendering(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::SkillRenderingPinned,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn pin_plugin_tools(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::PluginToolsPinned,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	/// Keep the worker lease and adopt the saved revision before continuing judgment.
 	async fn checkpoint_goal(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::GoalCheckpoint,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::MemoryRecallPinned,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn checkpoint_mcp(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
+		self.checkpoint(
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::McpCheckpoint,
 		)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn finish_sampling(
 		&self,
@@ -2375,6 +2364,12 @@ impl<'a> Environment<'a> {
 			.receipt_due
 			.swap(false, std::sync::atomic::Ordering::Relaxed)
 	}
+	/// The step's authority of a Run executing for another Home.
+	fn receiver_authority(&self) -> Option<crate::authorization::execution::WorkerAuthority> {
+		self.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.receiver_authority())
+	}
 	fn native_home(&self) -> Home {
 		Home::new(self.federation.clone(), self.step_run.clone())
 			.with_authority(
@@ -2382,12 +2377,34 @@ impl<'a> Environment<'a> {
 					.as_ref()
 					.and_then(|authority| authority.guard.local_authority()),
 			)
-			.with_receiver_authority(
-				self.authority
-					.as_ref()
-					.and_then(|authority| authority.guard.receiver_authority()),
-			)
+			.with_receiver_authority(self.receiver_authority())
+			.with_checkpointed(self.run_store.checkpointed.clone())
 	}
+}
+
+/// The Goal judge models that the Tenant of `access` admits, and its family rule.
+async fn tenant_goal_judge_config(
+	access: &mut crate::authorization::access::Access,
+) -> crate::Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
+	use crate::apps::identity::repositories::goal_judge;
+	let tenant = access.identity.tenant.clone();
+	let policy = goal_judge::read_policy(&mut **access.tx, &tenant).await?;
+	let mut models = Vec::with_capacity(policy.models.len());
+	for reference in &policy.models {
+		// Enforce current Node catalog approval and `model.infer`
+		// authority before a candidate can receive a transcript.
+		match crate::authorization::catalog::entry(access, reference, "model.infer").await {
+			Ok(entry) => models.push(entry),
+			Err(crate::Error::NotFound(_) | crate::Error::ForbiddenBecause(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(
+		aidash_application::ports::execution::TenantGoalJudgeConfig {
+			models,
+			require_distinct_judge_family: policy.require_distinct_judge_family,
+		},
+	)
 }
 
 #[async_trait]
@@ -2684,6 +2701,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			&self.federation.store,
 			&self.run_store.scope,
 			run,
+			self.receiver_authority().as_ref(),
 			goal,
 		)
 		.await;
@@ -2709,50 +2727,32 @@ impl ExecutionEnvironment for Environment<'_> {
 		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
-		use crate::apps::identity::repositories::goal_judge;
 		let metadata = run.metadata();
 		let store = self.federation.store.clone();
+		let remote = self.receiver_authority();
 		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				let config = crate::authorization::execution::with_run_access(
+				// The executing Tenant decides for a remote Run too (ADR 0270). Such a
+				// Run has no grant of this Node's own, only its step's authority.
+				if let Some(remote) = remote {
+					let mut call = remote.call(outside).await?;
+					let config = match call.access_mut() {
+						Ok(access) => tenant_goal_judge_config(access).await,
+						Err(error) => Err(error),
+					};
+					return call.end(config).await;
+				}
+				crate::authorization::execution::with_run_access(
 					outside,
 					&store,
 					&metadata,
 					true,
-					async |access| {
-						let tenant = access.identity.tenant.clone();
-						let policy = goal_judge::read_policy(&mut **access.tx, &tenant).await?;
-						let mut models = Vec::with_capacity(policy.models.len());
-						for reference in &policy.models {
-							// Enforce current Node catalog approval and `model.infer`
-							// authority before a candidate can receive a transcript.
-							match crate::authorization::catalog::entry(
-								access,
-								reference,
-								"model.infer",
-							)
-							.await
-							{
-								Ok(entry) => models.push(entry),
-								Err(
-									crate::Error::NotFound(_) | crate::Error::ForbiddenBecause(_),
-								) => {}
-								Err(error) => return Err(error),
-							}
-						}
-						Ok(
-							aidash_application::ports::execution::TenantGoalJudgeConfig {
-								models,
-								require_distinct_judge_family: policy.require_distinct_judge_family,
-							},
-						)
-					},
+					async |access| tenant_goal_judge_config(access).await,
 				)
 				.await?
 				.ok_or_else(|| {
 					crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
-				})?;
-				Ok::<_, crate::Error>(config)
+				})
 			})
 		})
 		.await

@@ -1357,8 +1357,9 @@ async fn a_refusal_only_a_person_can_fix_pauses_the_run(#[case] code: &str, #[fu
 		current.context.events().collect::<Vec<_>>()
 	);
 	assert!(started.elapsed() >= Duration::from_secs(62));
-	// The first attempt and the five short retries each reached the Runner.
-	assert_eq!(p.runner.calls("/v2/pods/ensure") - ensured, 6);
+	// The Task Layer has no volume yet, so only the server's outbox asks the
+	// Runner for the Pod. It keeps asking while the Run retries (#2824).
+	assert!(p.runner.calls("/v2/pods/ensure") - ensured >= 2);
 	// A resume starts a new set of short retries.
 	assert!(current.recovery.retry.is_none(), "{:?}", current.recovery);
 	let detail = format!("{:?}", current.causes);

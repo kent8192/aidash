@@ -8502,7 +8502,56 @@ def check_graphql_serial_resolvers(root):
     return errors
 
 
+def check_browser_evidence_mapping(root):
+    """Every browser journey in core-capabilities-evidence.json must match a Playwright test title."""
+    rel_path = "docs/operations/core-capabilities-evidence.json"
+    path = root / rel_path
+    if not path.exists():
+        return [f"{rel_path}: missing core capabilities evidence mapping"]
+    try:
+        mapping = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"{rel_path}: invalid JSON ({exc})"]
+    entries = mapping.get("browser_tests")
+    if not isinstance(entries, list) or not entries:
+        return [f"{rel_path}: expected non-empty browser_tests list"]
+    errors = []
+    source_cache = {}
+    for entry in entries:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        source = entry.get("source") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name or not isinstance(source, str) or not source:
+            errors.append(f"{rel_path}: malformed browser_tests entry {entry!r}")
+            continue
+        source_path = root / source
+        if source not in source_cache:
+            if not source_path.is_file():
+                source_cache[source] = None
+            else:
+                source_cache[source] = source_path.read_text()
+        content = source_cache[source]
+        if content is None:
+            errors.append(f"{rel_path}: browser_tests source {source!r} does not exist")
+            continue
+        double_lit = json.dumps(name)
+        single_lit = "'" + name.replace("\\", "\\\\").replace("'", "\\'") + "'"
+        pattern = re.compile(
+            r"\btest(?:\.[A-Za-z_]+)?\(\s*(?:"
+            + re.escape(double_lit)
+            + r"|"
+            + re.escape(single_lit)
+            + r")\s*,"
+        )
+        if not pattern.search(content):
+            errors.append(
+                f"{rel_path}: browser_tests entry {name!r} has no matching Playwright `test(...)` "
+                f"in {source}; update the mapping when renaming or removing a browser journey"
+            )
+    return errors
+
+
 CHECKS = {
+    "browser-evidence": check_browser_evidence_mapping,
     "gateway-grants": check_gateway_grants,
     "run-lifecycle-writes": check_run_lifecycle_writes,
     "tier2-protocols": check_tier2_protocols,

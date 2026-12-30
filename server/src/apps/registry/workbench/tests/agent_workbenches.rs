@@ -110,6 +110,7 @@ async fn simulated_test_never_invokes_the_registered_external_tool(
 	assert_eq!(status, 200, "test limits: {saved}");
 	let mut entry = agent();
 	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"fixture-tool","version":"1.0.0"},"alias":"plugin_0","narrow":{},"exposure":"eager"}]);
+	entry["config"]["exposure"] = json!({"version":"deferred@1"});
 	let (status, draft) =
 		common::post(&app, token, "/api/workbench/drafts", json!({"entry":entry})).await;
 	assert_eq!(status, 200, "draft: {draft}");

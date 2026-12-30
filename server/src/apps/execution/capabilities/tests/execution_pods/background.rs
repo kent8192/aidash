@@ -165,7 +165,7 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	assert!(
 		logs[1]
 			.to_string()
-			.contains("Background process unavailable"),
+			.contains("No Background process of this Run has that ID."),
 		"{}",
 		logs[1]
 	);
@@ -177,7 +177,7 @@ async fn a_run_lists_reads_and_stops_only_its_own_background_processes(#[future]
 	assert!(
 		stops[0]
 			.to_string()
-			.contains("Background process unavailable"),
+			.contains("No Background process of this Run has that ID."),
 		"{}",
 		stops[0]
 	);

@@ -186,8 +186,27 @@ pub(crate) async fn fetch_targets(
 	Ok(targets)
 }
 
+/// The committed events that bring `candidate` up to `target`. The first one is
+/// the event the candidate ends with. `None` when they are at the same event.
+fn delta_range(
+	target: &SubnodeTarget,
+	candidate: &CachedSubnodeJournal,
+) -> Result<Option<(i64, i64)>> {
+	let sequence = |value: u64| {
+		i64::try_from(value).map_err(|_| Error::Internal("Journal sequence exhausted".into()))
+	};
+	if candidate.sequence >= target.committed_sequence {
+		return Ok(None);
+	}
+	Ok(Some((
+		sequence(candidate.sequence)?,
+		sequence(target.committed_sequence)?,
+	)))
+}
+
+/// Bring a cached Journal up to its target with the `rows` of [`delta_range`].
 async fn try_delta_replay(
-	tx: &mut dyn TransactionExecutor,
+	rows: Vec<JournalEvent>,
 	stream: &Stream,
 	target: &SubnodeTarget,
 	candidate: CachedSubnodeJournal,
@@ -202,11 +221,6 @@ async fn try_delta_replay(
 		cache.record_anomaly();
 		return Ok(None);
 	}
-	let min_seq = i64::try_from(candidate.sequence)
-		.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
-	let max_seq = i64::try_from(target_seq)
-		.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
-	let rows = stream.committed_range(tx, min_seq, max_seq).await?;
 	let decoded = stream.decode_with_management(rows)?;
 	let Some((anchor_event, _)) = decoded.first() else {
 		cache.record_anomaly();
@@ -318,8 +332,8 @@ async fn full_reconstruct_committed(
 	Ok((state, management_subnode))
 }
 
-/// Validate all heads in one statement. Group cold misses by tenant so
-/// adding participants does not add full Journal queries.
+/// Validate all heads in one statement. Group cached Journals that are behind,
+/// and cold misses, by tenant so adding participants does not add Journal queries.
 pub(super) async fn load_batch(
 	tx: &mut dyn TransactionExecutor,
 	subnodes: &[Uuid],
@@ -332,10 +346,12 @@ pub(super) async fn load_batch(
 	}
 	let mut result = BTreeMap::new();
 	let mut misses = BTreeMap::<String, BTreeSet<Uuid>>::new();
+	let mut found = BTreeMap::new();
+	let mut behind = BTreeMap::new();
+	let mut ranges = BTreeMap::<&str, BTreeMap<Uuid, (i64, i64)>>::new();
 	for (&id, target) in &targets {
-		let stream = target.stream();
-		let committed = if target.committed_sequence == 0 {
-			Some(Default::default())
+		if target.committed_sequence == 0 {
+			found.insert(id, Default::default());
 		} else if let Some(hit) = cache
 			.get_exact_journal(
 				&target.identity,
@@ -344,14 +360,33 @@ pub(super) async fn load_batch(
 			)
 			.await
 		{
-			Some((hit.state, hit.management_subnode))
+			found.insert(id, (hit.state, hit.management_subnode));
 		} else if let Some(candidate) = cache
 			.get_delta_candidate(&target.identity, target.committed_sequence)
 			.await
 		{
-			try_delta_replay(tx, &stream, target, candidate, cache).await?
-		} else {
-			None
+			if let Some(range) = delta_range(target, &candidate)? {
+				ranges
+					.entry(&target.identity.tenant)
+					.or_default()
+					.insert(id, range);
+			}
+			behind.insert(id, candidate);
+		}
+	}
+	let mut deltas = BTreeMap::new();
+	for (tenant, ranges) in ranges {
+		deltas.extend(Stream::committed_ranges(tx, tenant, &ranges).await?);
+	}
+	for (&id, target) in &targets {
+		let stream = target.stream();
+		let committed = match (found.remove(&id), behind.remove(&id)) {
+			(Some(found), _) => Some(found),
+			(None, Some(candidate)) => {
+				let rows = deltas.remove(&id).unwrap_or_default();
+				try_delta_replay(rows, &stream, target, candidate, cache).await?
+			}
+			(None, None) => None,
 		};
 		let Some(committed) = committed else {
 			misses.entry(stream.tenant).or_default().insert(id);

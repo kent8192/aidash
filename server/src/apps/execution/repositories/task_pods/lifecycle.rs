@@ -1143,6 +1143,21 @@ async fn carry_out(
 	Ok(rows)
 }
 
+/// Whether the outbox still holds this command of the Layer.
+async fn is_queued(
+	tx: &mut dyn TransactionExecutor,
+	layer: Uuid,
+	command: &Command,
+) -> Result<bool> {
+	let command = serde_json::to_value(command)?;
+	let queued = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?;
+	Ok(queued.iter().any(|row| row.command.0 == command))
+}
+
 /// Record a command for the outbox.
 async fn queue(
 	tx: &mut dyn TransactionExecutor,
@@ -1153,6 +1168,13 @@ async fn queue(
 	command: &Command,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	// Every poll reports a Pod that is still idle.
+	if matches!(command, Command::IdleStop { .. })
+		&& let Some(layer) = layer
+		&& is_queued(&mut *tx, layer.id, command).await?
+	{
+		return Ok(());
+	}
 	// Bind a volume deletion to the slot that emitted it before persisting
 	// it. A retry must never take its generation from a new Layer owner.
 	let mut payload = serde_json::to_value(command)?;
@@ -1174,6 +1196,7 @@ async fn queue(
 		.checkpoint_id(None)
 		.claim_token(None)
 		.claim_expires_at(None)
+		.refusal(None)
 		.finish();
 	TaskLayerCommand::objects()
 		.insert_with_executor(&mut *tx, &row)
@@ -1328,6 +1351,7 @@ async fn queue_materialize(
 		.checkpoint_id(Some(checkpoint))
 		.claim_token(None)
 		.claim_expires_at(None)
+		.refusal(None)
 		.finish();
 	TaskLayerCommand::objects()
 		.insert_with_executor(&mut *tx, &row)

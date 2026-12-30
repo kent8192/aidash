@@ -321,6 +321,7 @@ async fn idle_pulls_keep_the_transport_ready_until_an_outage(
 		.with_writer(logs.clone())
 		.without_time()
 		.finish();
+	crate::test_tracing::install();
 	let _guard = tracing::subscriber::set_default(subscriber);
 	let supervisor = tokio::spawn(publisher_slot(runtime.clone(), stopping.clone()));
 	broker.changed().await.unwrap();

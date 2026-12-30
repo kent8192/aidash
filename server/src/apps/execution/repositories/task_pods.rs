@@ -1132,6 +1132,18 @@ impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
 			.map_err(Into::into)
 	}
 
+	async fn first_start_refusal(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		placement: &TaskPlacement,
+	) -> aidash_application::Result<
+		Option<aidash_application::ports::capabilities::execution_pod::RunnerRefusal>,
+	> {
+		outbox::first_start_refusal(outside, self, placement)
+			.await
+			.map_err(Into::into)
+	}
+
 	async fn placements(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -1246,19 +1258,6 @@ async fn lookup(
 	Ok(placements)
 }
 
-/// The Layer is Active: its volume exists and the Task may use it.
-pub(super) async fn active_layer(tx: &mut dyn TransactionExecutor, layer: Uuid) -> Result<bool> {
-	Ok(TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(layer))
-		.filter(TaskLayer::field_state().eq(LayerState::Active.as_str().to_owned()))
-		.limit(1)
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-		.is_some())
-}
-
 pub(super) async fn pinned_placement(
 	tx: &mut dyn TransactionExecutor,
 	pod: &TaskPod,
@@ -1293,11 +1292,39 @@ pub(super) async fn pinned_layer(
 	Ok((layer, binding))
 }
 
+/// The placement the Task may use now: its Layer is Active.
 pub(crate) async fn existing(
 	tx: &mut dyn TransactionExecutor,
 	space: Uuid,
 	task: Uuid,
 ) -> Result<TaskPlacement> {
+	let (layer, placement) = assigned(tx, space, task).await?;
+	if layer.state != LayerState::Active.as_str() {
+		return Err(Error::NotFound("Task Pod".into()));
+	}
+	Ok(placement)
+}
+
+/// The placement that still answers for the commands `task` started. An ended
+/// Task's Layer is being saved while its Pod runs to its stop time (ADR 0181),
+/// so the Layer needs its volume here, not the Active state.
+pub(crate) async fn answering(
+	tx: &mut dyn TransactionExecutor,
+	space: Uuid,
+	task: Uuid,
+) -> Result<TaskPlacement> {
+	let (layer, placement) = assigned(tx, space, task).await?;
+	if !layer.has_volume {
+		return Err(Error::NotFound("Task Pod".into()));
+	}
+	Ok(placement)
+}
+
+async fn assigned(
+	tx: &mut dyn TransactionExecutor,
+	space: Uuid,
+	task: Uuid,
+) -> Result<(TaskLayer, TaskPlacement)> {
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.filter(TaskPod::field_task_id().eq(Some(task)))
@@ -1306,11 +1333,7 @@ pub(crate) async fn existing(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
-	let placement = pinned_placement(tx, &pod).await?;
-	if !active_layer(tx, placement.layer_id).await? {
-		return Err(Error::NotFound("Task Pod".into()));
-	}
-	Ok(placement)
+	pinned_layer(tx, &pod).await
 }
 
 /// The placement of `task`'s Task Layer while the Layer still holds its

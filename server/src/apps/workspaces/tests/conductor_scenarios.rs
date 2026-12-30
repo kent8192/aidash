@@ -830,7 +830,7 @@ impl Scenario {
 		// A fresh installation leaves out the oldest releases; only an upgraded
 		// Registry still holds the rows such a Run pinned. Built-in Memory's own
 		// definitions never have rows.
-		let declared: Vec<Entry> = aidash_application::registry::system::pinned_declarations(
+		let mut declared: Vec<Entry> = aidash_application::registry::system::pinned_declarations(
 			&aidash_server::bootstrap::registry_validation_for(store),
 			store.deployment.as_str(),
 		)
@@ -844,6 +844,21 @@ impl Scenario {
 			.is_none()
 		})
 		.collect();
+		// A step compares the snapshot with this row, so the older pin goes in both.
+		if let Some(pin) = goal_version {
+			let entry = declared
+				.iter_mut()
+				.find(|entry| entry.id == agent.id && entry.version == version)
+				.expect("the pinned Conductor is declared");
+			let goal = entry.config["bindings"]
+				.as_array_mut()
+				.unwrap()
+				.iter_mut()
+				.find(|binding| binding["target"]["id"] == "aidash.goal_propose")
+				.unwrap();
+			goal["target"]["version"] = json!(pin);
+			entry.normalize_agent(store.deployment.as_str()).unwrap();
+		}
 		// Such rows predate the config constraint, which PostgreSQL never checked
 		// against them (`NOT VALID`). The table owner drops it to plant them. Raw
 		// DDL because Reinhardt Query has no constraint-drop statement.
@@ -865,17 +880,7 @@ impl Scenario {
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
-		let mut entry = lookup.definition(&agent.id, version).await.unwrap();
-		if let Some(pin) = goal_version {
-			let goal = entry.config["bindings"]
-				.as_array_mut()
-				.unwrap()
-				.iter_mut()
-				.find(|binding| binding["target"]["id"] == "aidash.goal_propose")
-				.unwrap();
-			goal["target"]["version"] = json!(pin);
-			entry.normalize_agent(store.deployment.as_str()).unwrap();
-		}
+		let entry = lookup.definition(&agent.id, version).await.unwrap();
 		let snapshot = resolve_with_model(
 			&mut LookupCatalog {
 				definitions: &mut lookup,
@@ -3407,9 +3412,15 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.await
 				.expect("the receiving worker must finish its federated step");
 		}
+		let last = test_root(async |outside| b.store.run(outside, &TEST_FIXTURE, run_id).await)
+			.await
+			.unwrap();
 		assert!(
 			returned,
-			"the asking member receives the Node's final result"
+			"the asking member receives the Node's final result: {:?}, {:?}, retry {:?}",
+			last.phase(),
+			last.causes,
+			last.state,
 		);
 		assert!(
 			receiver_requests.lock().unwrap().iter().any(|request| {
@@ -4489,17 +4500,12 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			"work_handoff",
 			json!({"instruction": "Summarize the assigned chapter."}),
 		),
-		call(
-			"human_request",
-			json!({"kind":"QUESTION","prompt":"Ready to close the chapter queue?"}),
-		),
-		say("Both chapters summarized."),
 	];
+	const READY: &str = "Ready to close the chapter queue?";
 	let mut conductor = script.into_iter();
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	// Match the chapter and the collector independently. Each item has its
 	// own Goal judge, and either chapter may reach the boundary first.
-	let mut collected = 0;
 	scenario.respond_with(move |request| {
 		let messages = request["messages"].to_string();
 		if messages.contains("You judge whether a task") {
@@ -4512,14 +4518,24 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			return Some(say("Summarize both chapters and collect each result."));
 		}
 		if tools.contains("goal_propose") {
-			return conductor.next();
+			// A return that arrives while the Conductor answers discards that
+			// answer, so the question is asked until the history records it.
+			return conductor.next().or_else(|| {
+				Some(if messages.contains(READY) {
+					say("Both chapters summarized.")
+				} else {
+					call("human_request", json!({"kind":"QUESTION","prompt":READY}))
+				})
+			});
 		}
 		if tools.contains("work_return") {
-			collected += 1;
-			return Some(call(
-				"work_return",
-				json!({"content":format!("Collected summary {collected}.")}),
-			));
+			// Two chapters that end together reach the boundary in one Run, and
+			// one return then answers for both, so it names what it received.
+			let collected: String = (1..=2)
+				.filter(|chapter| messages.contains(&format!("Chapter {chapter} summary.")))
+				.map(|chapter| format!("Collected chapter {chapter}. "))
+				.collect();
+			return Some(call("work_return", json!({"content":collected.trim_end()})));
 		}
 		for chapter in 1..=2 {
 			if messages.contains(&format!("Item ID: ch-{chapter}")) {
@@ -4691,8 +4707,9 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	.await;
 	assert_eq!(status, 200, "{cleared}");
 
-	// The first chapter can wake the Conductor before the second return.
-	// Keep the Card open until both returns reach its input ledger.
+	// The first chapter can wake the Conductor before the second returns.
+	// Keep the Card open until both chapters reach its input ledger.
+	let chapters = ["Collected chapter 1.", "Collected chapter 2."];
 	let waiting = scenario
 		.advance_until(|run| {
 			matches!(&run.state,
@@ -4708,7 +4725,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..50 {
-		if test_root(async |outside| {
+		let inputs = test_root(async |outside| {
 			scenario
 				.runtime
 				.store
@@ -4716,9 +4733,10 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 				.await
 		})
 		.await
-		.unwrap()
-		.iter()
-		.any(|input| input.content.contains("Collected summary 2."))
+		.unwrap();
+		if chapters
+			.iter()
+			.all(|chapter| inputs.iter().any(|input| input.content.contains(chapter)))
 		{
 			break;
 		}
@@ -4733,7 +4751,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	})
 	.await
 	.unwrap();
-	for summary in ["Collected summary 1.", "Collected summary 2."] {
+	for summary in chapters {
 		assert!(
 			inputs.iter().any(|input| input.content.contains(summary)),
 			"{summary}"

@@ -1603,11 +1603,17 @@ async fn completion_and_intake_race_on_the_cards_head(
 	let ledger = ledger(&s).await;
 	let request = ledger.requests().next().unwrap();
 	let id = request.id().to_string();
+	// The request reached the Conductor while the completion was in flight, so
+	// that answer was discarded and the next turn decided the request first.
+	let prompts = conductor_prompts(&shared);
+	let told = prompts
+		.iter()
+		.position(|text| notices(text).iter().any(|notice| notice.id == id))
+		.expect("the Conductor hears the request before it completes");
 	assert!(
-		conductor_prompts(&shared)
-			.iter()
-			.any(|text| text.contains(&format!("Conductor Requests still need a decision: {id}."))),
-		"the completion in flight was refused"
+		(2..prompts.len() - 1).contains(&told),
+		"told in turn {told} of {}: after the completion in flight, before the final one",
+		prompts.len()
 	);
 	assert!(matches!(
 		request.outcome(),
@@ -3481,11 +3487,30 @@ async fn a_return_that_leaves_held_work_goes_on_at_once(
 	let [helper] = helpers.as_slice() else {
 		panic!("one Run answered both Asks: {}", helpers.len());
 	};
+	// The first return left an Ask held, so the helper went on at once.
 	let returned = receipts(helper, "work_return");
-	assert_eq!(returned.len(), 2, "{returned:?}");
+	assert_eq!(returned.len(), 1, "{returned:?}");
 	assert_eq!(returned[0]["team_wait"], false, "{returned:?}");
 	assert!(returned[0].get("wait_seconds").is_none(), "{returned:?}");
-	assert_eq!(returned[1]["team_wait"], true, "{returned:?}");
+	// The second return left nothing, so the helper sleeps on that call. Its
+	// receipt reaches the context only when the next work wakes the helper.
+	assert!(helper.recovery.team_wait, "{:?}", helper.state);
+	let RunState::Waiting(wait) = &helper.state else {
+		panic!("the helper waits: {:?}", helper.state);
+	};
+	let WaitingState::TaskWait {
+		resume: aidash_domain::run_state::ResumeState::ToolCall(parked),
+		..
+	} = wait.as_ref()
+	else {
+		panic!("the helper waits for work: {wait:?}");
+	};
+	assert_eq!(
+		parked.response.tool_calls[parked.cursor].name, "work_return",
+		"{parked:?}"
+	);
+	let prompts = prompts(&shared, "h");
+	assert_eq!(prompts.len(), 3, "no other turn ran between the returns");
 }
 
 /// Record the assigned pages as images an accepted request showed `run`: the

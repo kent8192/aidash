@@ -1059,6 +1059,15 @@ async fn tick_with(outside: &mut OutsideTx, store: &Store) -> Result<()> {
 	Ok(())
 }
 
+impl Plan {
+	/// The Run control that a publication needs unchanged. An exchange is already
+	/// committed and its bytes are Thread Attachments, so the end of the team
+	/// leaves its copy to be published (ADR 0191).
+	fn fenced_revision(&self) -> Option<i64> {
+		self.exchange.is_none().then_some(self.control_revision)
+	}
+}
+
 /// A control change while a transactional publication was staging invalidates
 /// its original Run authority.
 async fn check_run_fence(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<()> {
@@ -1067,7 +1076,7 @@ async fn check_run_fence(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<
 		&job.tenant,
 		job.run_id,
 		job.task_id,
-		job.plan.control_revision,
+		job.plan.fenced_revision(),
 	)
 	.await
 }
@@ -1083,7 +1092,7 @@ async fn hold_publishing_run(tx: &mut dyn TransactionExecutor, job: &Job) -> Res
 		&job.tenant,
 		job.run_id,
 		job.task_id,
-		job.plan.control_revision,
+		job.plan.fenced_revision(),
 	)
 	.await
 }
@@ -1093,7 +1102,7 @@ async fn check_run_fence_fields(
 	tenant: &str,
 	run_id: Uuid,
 	task_id: Uuid,
-	control_revision: i64,
+	control_revision: Option<i64>,
 ) -> Result<()> {
 	lock_run_fence(
 		tx,
@@ -1112,18 +1121,21 @@ async fn lock_run_fence(
 	tenant: &str,
 	run_id: Uuid,
 	task_id: Uuid,
-	control_revision: i64,
+	control_revision: Option<i64>,
 ) -> Result<()> {
-	let query = Query::select()
+	let mut query = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("task_executions"))
 		.and_where(db::col("tenant").eq(Expr::value(tenant)))
 		.and_where(db::col("id").eq(Expr::value(run_id)))
 		.and_where(db::col("task_id").eq(Expr::value(task_id)))
-		.and_where(db::col("control").eq(Expr::value("ACTIVE")))
-		.and_where(db::col("control_revision").eq(Expr::value(control_revision)))
-		.and_where(db::col("phase").is_not_in(["FAILED", "CANCELLED"]))
 		.to_owned();
+	if let Some(revision) = control_revision {
+		query
+			.and_where(db::col("control").eq(Expr::value("ACTIVE")))
+			.and_where(db::col("control_revision").eq(Expr::value(revision)))
+			.and_where(db::col("phase").is_not_in(["FAILED", "CANCELLED"]));
+	}
 	if crate::database::lock_order::query_optional(
 		tx,
 		crate::database::lock_order::LockResource::TaskExecutions,
@@ -1139,6 +1151,9 @@ async fn lock_run_fence(
 		return Err(Error::Conflict(
 			"Drive publication Run authority changed".into(),
 		));
+	}
+	if control_revision.is_none() {
+		return Ok(());
 	}
 	crate::apps::execution::repositories::node_cancellations::require_run_open(tx, run_id).await
 }

@@ -273,6 +273,7 @@ async fn team_stop_ends_the_team_and_a_stopped_team_takes_no_new_work(
 	let (scenario, child) = handed_over(
 		&fixture,
 		vec![
+			call("capability_load", json!({"alias":"team_stop"})),
 			call(
 				"team_stop",
 				json!({"reason":"The requester changed the plan."}),
@@ -289,6 +290,9 @@ async fn team_stop_ends_the_team_and_a_stopped_team_takes_no_new_work(
 		],
 	)
 	.await;
+	// The message arrives while the Conductor waits, so a turn that only catches
+	// up on it may come first. That turn must not use up a scripted call.
+	scenario.respond_with(|body| super::catch_up_reply(body, "Stop the team."));
 	scenario.followup("Please stop the team.").await;
 	// The first hand-over's own result is delivered with its wake, not before.
 	let refused = |r: &Run, name: &str| {
@@ -964,6 +968,9 @@ async fn the_goal_judge_does_not_run_while_a_queue_only_plan_task_runs(
 	// The queue's item Runs share the provider: they park on a question, and
 	// only the Conductor's own requests (and the judge's) read the script.
 	scenario.respond_with(|body| {
+		if let Some(reply) = super::catch_up_reply(body, "Report how far the chapters are.") {
+			return Some(reply);
+		}
 		let conductor = body["tools"].to_string().contains("task_plan_apply")
 			|| body.to_string().contains("aidash_deliverable_record");
 		(!conductor).then(|| {
@@ -973,6 +980,10 @@ async fn the_goal_judge_does_not_run_while_a_queue_only_plan_task_runs(
 			)
 		})
 	});
+	// Applying the plan parks the Conductor on its Tasks. The requester's
+	// question wakes it, and it ends that turn with text while they still run.
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	scenario.followup("How far are the chapters?").await;
 	let run = scenario
 		.advance_until(|r| {
 			scenario.responses.lock().unwrap().is_empty() && r.phase() == RunPhase::Waiting
