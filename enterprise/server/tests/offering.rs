@@ -53,6 +53,8 @@ fn the_cloud_and_dedicated_offerings_pass_the_build_check() {
 		let stderr = String::from_utf8_lossy(&output.stderr);
 		assert!(output.status.success(), "{offering}: {stderr}");
 		let spec: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-		assert!(spec["paths"]["/api/workspaces"].is_object());
+		for path in ["/api/workspaces", "/api/tenants/{tenant}/billing"] {
+			assert!(spec["paths"][path].is_object(), "{offering}: {path}");
+		}
 	}
 }

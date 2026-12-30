@@ -15,12 +15,12 @@ struct Change {
 	hosts: Option<Vec<String>>,
 }
 
-pub(super) fn resource(ws: WorkspaceId, name: String) -> Resource {
+pub(super) fn resource(tenant: TenantId, name: String) -> Resource {
 	let now = Utc::now();
 	Resource {
 		resource: name,
-		workspace_id: ws.get(),
-		next_version: 1,
+		tenant_id: tenant.get(),
+		current_version: None,
 		secret_id: None,
 		name: None,
 		hosts: None,
@@ -34,26 +34,45 @@ pub(super) fn resource(ws: WorkspaceId, name: String) -> Resource {
 	}
 }
 
-pub(super) async fn named(tx: &mut Tx, ws: WorkspaceId, name: &str) -> Result<Option<Resource>> {
-	Ok(lookup(tx, ws, name)
+/// Secret Manager gives out the numbers, and never the same one twice.
+pub(super) fn pin(stored: &mut Resource, version: i64, now: DateTime<Utc>) {
+	stored.current_version = Some(stored.current_version.unwrap_or(0).max(version));
+	stored.pinned_version = Some(version);
+	stored.updated_at = now;
+}
+
+pub(super) async fn stored(tx: &mut Tx, tenant: TenantId, resource: &str) -> Result<Resource> {
+	Resource::objects()
+		.filter(Resource::field_tenant_id().eq(tenant.get()))
+		.filter(Resource::field_resource().eq(resource))
+		.all_with_executor(tx)
+		.await?
+		.pop()
+		.ok_or_else(missing)
+}
+
+pub(super) async fn named(tx: &mut Tx, tenant: TenantId, name: &str) -> Result<Option<Resource>> {
+	Ok(lookup(tx, tenant, name)
 		.await?
 		.filter(|row| row.retired_at.is_none()))
 }
 
-async fn lookup(tx: &mut Tx, ws: WorkspaceId, name: &str) -> Result<Option<Resource>> {
+// A retired secret keeps its name until it is erased, beside a live one that took the name.
+async fn lookup(tx: &mut Tx, tenant: TenantId, name: &str) -> Result<Option<Resource>> {
 	domain::validate_name(name)?;
 	Ok(Resource::objects()
-		.filter(Resource::field_workspace_id().eq(ws.get()))
+		.filter(Resource::field_tenant_id().eq(tenant.get()))
 		.filter(Resource::field_name().eq(Some(name.to_owned())))
 		.all_with_executor(tx)
 		.await?
 		.into_iter()
-		.find(|row| row.secret_id.is_some()))
+		.filter(|row| row.secret_id.is_some())
+		.min_by_key(|row| row.retired_at.is_some()))
 }
 
-pub(super) async fn remove(tx: &mut Tx, ws: WorkspaceId, key: &str) -> Result<()> {
+pub(super) async fn remove(tx: &mut Tx, tenant: TenantId, key: &str) -> Result<()> {
 	Resource::objects()
-		.filter(Resource::field_workspace_id().eq(ws.get()))
+		.filter(Resource::field_tenant_id().eq(tenant.get()))
 		.filter(Resource::field_resource().eq(key))
 		.delete_with_conn(tx)
 		.await?;
@@ -63,7 +82,7 @@ pub(super) async fn remove(tx: &mut Tx, ws: WorkspaceId, key: &str) -> Result<()
 fn metadata(row: Resource) -> Result<Metadata> {
 	Ok(Metadata {
 		id: row.secret_id.ok_or_else(missing)?,
-		workspace_id: row.workspace_id.into(),
+		tenant_id: row.tenant_id.into(),
 		name: row.name.ok_or_else(missing)?,
 		hosts: row.hosts.ok_or_else(missing)?,
 		fingerprint: row.fingerprint.ok_or_else(missing)?,
@@ -90,18 +109,18 @@ fn validate(value: &SecretString) -> Result<()> {
 
 impl Managed {
 	// The fingerprint and the one-use OAuth verifier use different keys in
-	// different Workspaces even when their inputs are identical.
-	pub(super) fn digest(&self, ws: WorkspaceId, context: &[u8], value: &str) -> Result<String> {
+	// different Tenants even when their inputs are identical.
+	pub(super) fn digest(&self, tenant: TenantId, context: &[u8], value: &str) -> Result<String> {
 		let key = self
 			.key
 			.as_ref()
 			.ok_or(app::Error::ConnectionStoreUnavailable)?;
-		let mut workspace =
+		let mut derived =
 			Hmac::<Sha256>::new_from_slice(key.expose_secret().as_bytes()).expect("HMAC key");
-		workspace.update(context);
-		workspace.update(ws.get().as_bytes());
-		let mut mac = Hmac::<Sha256>::new_from_slice(&workspace.finalize().into_bytes())
-			.expect("derived key");
+		derived.update(context);
+		derived.update(tenant.get().as_bytes());
+		let mut mac =
+			Hmac::<Sha256>::new_from_slice(&derived.finalize().into_bytes()).expect("derived key");
 		mac.update(value.as_bytes());
 		Ok(mac
 			.finalize()
@@ -114,15 +133,15 @@ impl Managed {
 	pub(super) async fn list_secrets(
 		&self,
 		outside: &mut OutsideTx,
-		ws: WorkspaceId,
+		tenant: TenantId,
 		person: IdentityId,
 	) -> Result<Reply> {
 		self.store
 			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				owner(tx, ws, person).await?;
+			.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), async |tx| {
+				administrator(tx, tenant, person).await?;
 				Reply::json(
-					Resource::rows(tx, ws.get())
+					Resource::rows(tx, tenant.get())
 						.await?
 						.into_iter()
 						.filter(|r| r.secret_id.is_some() && r.retired_at.is_none())
@@ -133,51 +152,97 @@ impl Managed {
 			.await
 	}
 
+	/// Store the credential that a person gave for this one Connection. `expected` is the
+	/// revision of the stored row, and `None` is for a Connection that is new.
 	pub(super) async fn store_inline(
 		&self,
 		outside: &mut OutsideTx,
+		person: IdentityId,
 		row: &mut Connection,
+		expected: Option<i64>,
 		value: &SecretString,
 	) -> Result<()> {
+		self.calls()?;
 		validate(value)?;
-		let ws = row.workspace_id.into();
-		let mut stored = resource(ws, self.manager.secret_resource(row.id));
-		let hosts = row
-			.allowed_destinations
+		let tenant = row.tenant_id.into();
+		let scope = DatabaseScope::Tenant(row.tenant_id);
+		let name = self.manager.secret_resource(row.id);
+		let replaced = match &row.credential_resource {
+			None => None,
+			Some(_) => Some(
+				self.store
+					.pool
+					.atomic_with(outside, &scope, async |tx| {
+						administrator(tx, tenant, person).await?;
+						stored(tx, tenant, &name).await
+					})
+					.await?,
+			),
+		};
+		let is_new = replaced.is_none();
+		let old = replaced.as_ref().and_then(|row| row.pinned_version);
+		let mut saved = replaced.unwrap_or_else(|| resource(tenant, name.clone()));
+		let recorded = hosts(row)?
 			.iter()
 			.map(|destination| domain::endpoint_host(&format!("https://{destination}/")))
 			.collect::<aidash_domain::Result<Vec<_>>>()?;
-		let hosts = domain::normalize_hosts(&hosts)?;
-		self.manager.create_secret(outside, ws, row.id).await?;
+		let recorded = domain::normalize_hosts(&recorded)?;
+		if is_new {
+			self.manager.create_secret(outside, tenant, row.id).await?;
+		}
+		let mut added = None;
 		let result = async {
-			stored.pinned_version = Some(
-				self.manager
-					.add_secret_version(outside, ws, &stored.resource, &hosts, value)
-					.await?,
-			);
-			row.secret_resource = Some(stored.resource.clone());
-			row.pinned_version = stored.pinned_version.clone();
+			let version = self
+				.manager
+				.add_secret_version(outside, tenant, &name, &recorded, value)
+				.await?;
+			let number = number(&version, &name)?;
+			added = Some(version);
+			pin(&mut saved, number, Utc::now());
+			row.credential_resource = Some(name.clone());
 			row.state = "active".into();
+			row.updated_at = Utc::now();
 			self.store
 				.pool
-				.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-					owner(tx, ws, row.created_by.into()).await?;
-					stored.add(tx).await?;
-					row.add(tx).await
+				.atomic_with(outside, &scope, async |tx| {
+					administrator(tx, tenant, person).await?;
+					if is_new {
+						saved.add(tx).await?;
+					} else {
+						saved.put(tx).await?;
+					}
+					let Some(expected) = expected else {
+						return self.insert(tx, row).await;
+					};
+					let current = connection(tx, tenant, row.id.into()).await?;
+					if current.revision != expected || current.revoked_at.is_some() {
+						return Err(conflict());
+					}
+					row.revision = expected + 1;
+					row.put(tx).await
 				})
 				.await
 		}
 		.await;
-		if result.is_err() {
-			self.manager.delete(outside, ws, &stored.resource).await?;
+		if let Err(error) = result {
+			if is_new {
+				cleanup::gone(self.manager.delete(outside, tenant, &name).await)?;
+			} else if let Some(version) = added {
+				cleanup::gone(self.manager.destroy(outside, tenant, &version).await)?;
+			}
+			return Err(error);
 		}
-		result
+		if let Some(old) = old {
+			let old = pin_name(&name, old);
+			cleanup::gone(self.manager.destroy(outside, tenant, &old).await)?;
+		}
+		Ok(())
 	}
 
 	pub(super) async fn erase_secret(
 		&self,
 		outside: &mut OutsideTx,
-		ws: WorkspaceId,
+		tenant: TenantId,
 		person: IdentityId,
 		row: &Resource,
 	) -> Result<()> {
@@ -189,12 +254,12 @@ impl Managed {
 		{
 			return Err(denied());
 		}
-		cleanup::gone(self.manager.delete(outside, ws, &row.resource).await)?;
+		cleanup::gone(self.manager.delete(outside, tenant, &row.resource).await)?;
 		self.store
 			.pool
-			.atomic_with(outside, &DatabaseScope::of(ws), async |tx| {
-				owner(tx, ws, person).await?;
-				remove(tx, ws, &row.resource).await
+			.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), async |tx| {
+				administrator(tx, tenant, person).await?;
+				remove(tx, tenant, &row.resource).await
 			})
 			.await
 	}
@@ -202,19 +267,19 @@ impl Managed {
 	pub(super) async fn change_secret(
 		&self,
 		outside: &mut OutsideTx,
-		ws: WorkspaceId,
+		tenant: TenantId,
 		person: IdentityId,
 		name: &str,
 		req: &Request,
 	) -> Result<Reply> {
 		let change: Change = serde_json::from_slice(&req.body)?;
-		let scope = DatabaseScope::of(ws);
+		let scope = DatabaseScope::Tenant(tenant.get());
 		let previous = self
 			.store
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
-				owner(tx, ws, person).await?;
-				let mut existing = lookup(tx, ws, name).await?;
+				administrator(tx, tenant, person).await?;
+				let mut existing = lookup(tx, tenant, name).await?;
 				if existing.as_ref().map_or(0, |r| r.revision) != change.expected_revision
 					|| req.method != "DELETE"
 						&& existing.as_ref().is_some_and(|r| r.retired_at.is_some())
@@ -231,13 +296,13 @@ impl Managed {
 			.await?;
 		if req.method == "DELETE" {
 			let row = previous.ok_or_else(missing)?;
-			self.erase_secret(outside, ws, person, &row).await?;
+			self.erase_secret(outside, tenant, person, &row).await?;
 			return Ok(Reply::empty(StatusCode::NO_CONTENT));
 		}
 		self.calls()?;
 		let value = change.value.ok_or_else(|| {
 			Error::Invalid(
-				"Supply the value when setting a Workspace Secret or changing its hosts".into(),
+				"Supply the value when setting a Tenant secret or changing its hosts".into(),
 			)
 		})?;
 		validate(&value)?;
@@ -248,7 +313,7 @@ impl Managed {
 				.unwrap_or_default(),
 		)?;
 		let raw = value.expose_secret();
-		let fingerprint = self.digest(ws, b"aidash-workspace-secret-fingerprint-v1\0", raw)?;
+		let fingerprint = self.digest(tenant, b"aidash-tenant-secret-fingerprint-v1\0", raw)?;
 		let is_new = previous.is_none();
 		let mut row = match previous {
 			Some(mut row) => {
@@ -257,10 +322,10 @@ impl Managed {
 			}
 			None => {
 				let id = Uuid::now_v7();
-				let mut row = resource(ws, self.manager.secret_resource(id));
+				let mut row = resource(tenant, self.manager.secret_resource(id));
 				row.name = Some(name.to_owned());
 				row.secret_id = Some(id);
-				self.manager.create_secret(outside, ws, id).await?;
+				self.manager.create_secret(outside, tenant, id).await?;
 				row
 			}
 		};
@@ -268,35 +333,35 @@ impl Managed {
 		if row.resource != self.manager.secret_resource(id) {
 			return Err(missing());
 		}
-		let old = row.pinned_version.take();
+		let old = row.pinned_version;
+		let resource_name = row.resource.clone();
 		let pin = self
 			.manager
-			.add_secret_version(outside, ws, &row.resource, &hosts, &value)
+			.add_secret_version(outside, tenant, &row.resource, &hosts, &value)
 			.await;
 		let pin = match pin {
 			Ok(pin) => pin,
 			Err(error) => {
 				if is_new {
-					cleanup::gone(self.manager.delete(outside, ws, &row.resource).await)?;
+					cleanup::gone(self.manager.delete(outside, tenant, &row.resource).await)?;
 				}
 				return Err(error.into());
 			}
 		};
-		row.pinned_version = Some(pin.clone());
+		self::pin(&mut row, number(&pin, &resource_name)?, Utc::now());
 		row.fingerprint = Some(fingerprint[..16].to_owned());
 		row.last4 = Some(if raw.len() <= 4 {
 			"****".into()
 		} else {
 			raw[raw.len() - 4..].into()
 		});
-		row.updated_at = Utc::now();
 		row.hosts = Some(hosts);
 		let saved = self
 			.store
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
-				owner(tx, ws, person).await?;
-				let current = named(tx, ws, name).await?;
+				administrator(tx, tenant, person).await?;
+				let current = named(tx, tenant, name).await?;
 				if current.as_ref().map_or(0, |r| r.revision) != change.expected_revision
 					|| current.is_some_and(|r| r.secret_id != Some(id))
 				{
@@ -311,14 +376,16 @@ impl Managed {
 			.await;
 		if let Err(error) = saved {
 			if is_new {
-				cleanup::gone(self.manager.delete(outside, ws, &row.resource).await)?;
+				cleanup::gone(self.manager.delete(outside, tenant, &row.resource).await)?;
 			} else {
-				self.manager.destroy(outside, ws, &pin).await?;
+				self.manager.destroy(outside, tenant, &pin).await?;
 			}
 			return Err(error);
 		}
 		if let Some(old) = old {
-			self.manager.destroy(outside, ws, &old).await?;
+			self.manager
+				.destroy(outside, tenant, &pin_name(&resource_name, old))
+				.await?;
 		}
 		Reply::json(metadata(row)?)
 	}

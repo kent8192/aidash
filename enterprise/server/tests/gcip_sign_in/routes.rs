@@ -103,7 +103,7 @@ async fn browser_bound_routes_are_reachable_on_the_enterprise_server() {
 		StatusCode::UNAUTHORIZED
 	);
 	let unauthenticated = client
-		.get(format!("{base}/api/workspaces/{}/billing", Uuid::new_v4()))
+		.get(format!("{base}/api/tenants/{}/billing", Uuid::new_v4()))
 		.send()
 		.await
 		.unwrap();
@@ -133,7 +133,7 @@ async fn browser_bound_routes_are_reachable_on_the_enterprise_server() {
 	let csrf = cookie(&signed, "aidash-csrf=");
 	let csrf = csrf.strip_prefix("aidash-csrf=").unwrap();
 	let list = client
-		.get(format!("{base}/api/workspaces"))
+		.get(format!("{base}/api/tenants"))
 		.header(COOKIE, &session)
 		.send()
 		.await
@@ -143,13 +143,10 @@ async fn browser_bound_routes_are_reachable_on_the_enterprise_server() {
 		.json::<Value>()
 		.await
 		.unwrap();
-	let workspace = format!("{base}/api/workspaces/{}", list[0]["id"].as_str().unwrap());
+	let tenant = format!("{base}/api/tenants/{}", list[0]["id"].as_str().unwrap());
 	for (url, body) in [
-		(
-			workspace.clone(),
-			json!({"monthly_budget_nanocredits": 400}),
-		),
-		(format!("{workspace}/billing"), json!({"slot_limit": 2})),
+		(tenant.clone(), json!({"monthly_budget_nanocredits": 400})),
+		(format!("{tenant}/billing"), json!({"slot_limit": 2})),
 	] {
 		let change = || {
 			client
@@ -174,11 +171,11 @@ async fn browser_bound_routes_are_reachable_on_the_enterprise_server() {
 			.unwrap();
 		assert_eq!(result["monthly_budget_nanocredits"], 400);
 		if url.ends_with("/billing") {
-			assert_eq!(result["effective_slots"], 2);
+			assert_eq!(result["slots"], 2);
 		}
 	}
 	let saved = client
-		.get(format!("{workspace}/billing"))
+		.get(format!("{tenant}/billing"))
 		.header(COOKIE, &session)
 		.send()
 		.await
@@ -189,6 +186,6 @@ async fn browser_bound_routes_are_reachable_on_the_enterprise_server() {
 		.await
 		.unwrap();
 	assert_eq!(saved["monthly_budget_nanocredits"], 400);
-	assert_eq!(saved["effective_slots"], 2);
+	assert_eq!(saved["slots"], 2);
 	child.kill().await.unwrap();
 }

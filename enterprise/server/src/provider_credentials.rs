@@ -20,7 +20,7 @@ use aidash_gcp::{
 use aidash_integrations::inference::CapabilityIssuer;
 use aidash_server::{Error, Result, Store};
 pub use authority::run_active;
-pub use connections::{Calls as WorkspaceCalls, Managed as WorkspaceBroker};
+pub use connections::{Calls as TenantCalls, Managed as TenantBroker};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::Value;
@@ -215,7 +215,7 @@ pub fn configure(store: &mut Store, worker: bool) -> Result<()> {
 	if let Some(webhooks) = cloud.webhooks {
 		store.webhook_secrets = Some(Arc::new(webhooks));
 	}
-	store.connection_broker = Some(Arc::new(WorkspaceBroker::new(
+	store.connection_broker = Some(Arc::new(TenantBroker::new(
 		store,
 		Arc::new(cloud.manager),
 		cloud.calls,

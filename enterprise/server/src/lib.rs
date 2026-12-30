@@ -147,14 +147,14 @@ impl Extension for Adapters {
 				None => Ok(None),
 			},
 			("GET" | "PATCH", path) => {
-				let Some(ws) = path
-					.strip_prefix("/api/workspaces/")
+				let Some(tenant) = path
+					.strip_prefix("/api/tenants/")
 					.and_then(|tail| tail.strip_suffix("/billing"))
 				else {
 					return Ok(None);
 				};
 				let actor = aidash_server::identity::authenticate(store, outside, req).await?;
-				billing::handle(store, outside, &actor, ws.parse()?, req)
+				billing::handle(store, outside, &actor, tenant.parse()?, req)
 					.await
 					.map(Some)
 			}

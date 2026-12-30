@@ -3,7 +3,6 @@
 // See enterprise/LICENSE.
 
 use super::*;
-use app::ports::WorkspaceRepository;
 
 pub(super) fn gone(result: app::Result<()>) -> Result<()> {
 	match result {
@@ -21,43 +20,43 @@ impl Managed {
 		outside: &mut OutsideTx,
 		row: &Connection,
 	) -> Result<Option<Error>> {
-		let ws = row.workspace_id.into();
+		let tenant = row.tenant_id.into();
 		let mut failure = None;
-		if let Some(resource) = row.secret_resource.as_deref() {
+		if let Some(resource) = row.credential_resource.as_deref() {
 			if row.settings["oauth"] == true {
 				if resource != self.manager.connection_resource(row.id) {
 					return Err(denied());
 				}
-				let versions = match self.manager.versions(outside, ws, resource).await {
+				let versions = match self.manager.versions(outside, tenant, resource).await {
 					Err(app::Error::NotFound(_)) => Vec::new(),
 					versions => versions?,
 				};
 				for pin in versions {
-					let number = version(Some(&pin), resource)?;
+					let version = number(&pin, resource)?.to_string();
 					let revoked = match self.calls() {
-						Ok(calls) => calls.oauth.revoke(ws, row.id.into(), number).await,
+						Ok(calls) => calls.oauth.revoke(tenant, row.id.into(), &version).await,
 						Err(err) => Err(err),
 					};
 					if let Err(err) = revoked {
 						failure.get_or_insert(err.into());
 					}
-					gone(self.manager.destroy(outside, ws, &pin).await)?;
+					gone(self.manager.destroy(outside, tenant, &pin).await)?;
 				}
-				gone(self.manager.delete_emptied(outside, ws, resource).await)?;
+				gone(self.manager.delete_emptied(outside, tenant, resource).await)?;
 			} else {
 				if resource != self.manager.secret_resource(row.id)
 					&& resource != self.manager.resource(row.id)
 				{
 					return Err(denied());
 				}
-				gone(self.manager.delete(outside, ws, resource).await)?;
+				gone(self.manager.delete(outside, tenant, resource).await)?;
 			}
 		}
 		if let Some(client) = row.settings.get("dynamic_client") {
 			let id = serde_json::from_value(client.clone())?;
 			gone(
 				self.manager
-					.delete(outside, ws, &self.manager.oauth_client_resource(id))
+					.delete(outside, tenant, &self.manager.oauth_client_resource(id))
 					.await,
 			)?;
 		}
@@ -67,19 +66,19 @@ impl Managed {
 	pub(super) async fn disconnect(
 		&self,
 		outside: &mut OutsideTx,
-		ws: WorkspaceId,
+		tenant: TenantId,
 		person: IdentityId,
 		id: ConnectionId,
 	) -> Result<Option<Error>> {
-		let scope = DatabaseScope::of(ws);
+		let scope = DatabaseScope::Tenant(tenant.get());
 		// Preserve the resource and pin until remote cleanup succeeds. A retry
 		// repeats the shared transition, including for a pending authorization.
 		let row = self
 			.store
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
-				owner(tx, ws, person).await?;
-				let mut row = connection(tx, ws, id).await?;
+				administrator(tx, tenant, person).await?;
+				let mut row = connection(tx, tenant, id).await?;
 				if row.revoked_at.is_none() {
 					let now = Utc::now();
 					row.revoked_at = Some(now);
@@ -96,11 +95,11 @@ impl Managed {
 				Ok(row)
 			})
 			.await?;
-		self.store
-			.transact(outside, ws, |state, now| {
-				state.revoke_connection(person, id, now)
-			})
-			.await?;
+		// Runs that wait for the Connection in any Workspace of the Tenant stop waiting.
+		app::tenants::change_tenant(outside, &self.store, tenant, |state, now| {
+			state.revoke_connection(person, id, now)
+		})
+		.await?;
 		self.finish_cleanup(outside, person, &row).await
 	}
 
@@ -110,30 +109,29 @@ impl Managed {
 		person: IdentityId,
 		row: &Connection,
 	) -> Result<Option<Error>> {
-		let ws = row.workspace_id.into();
-		let scope = DatabaseScope::of(ws);
+		let tenant = row.tenant_id.into();
+		let scope = DatabaseScope::Tenant(tenant.get());
 		let failure = self.purge_grant(outside, row).await?;
 		self.store
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
-				owner(tx, ws, person).await?;
-				let mut current = connection(tx, ws, row.id.into()).await?;
+				administrator(tx, tenant, person).await?;
+				let mut current = connection(tx, tenant, row.id.into()).await?;
 				if current.revoked_at.is_none()
 					&& (current.state != "needs_reconnection"
-						|| current.created_by != person.get()
-						|| current.secret_resource != row.secret_resource)
+						|| current.created_by != Some(person.get())
+						|| current.credential_resource != row.credential_resource)
 				{
 					return Err(conflict());
 				}
 				current.refresh_state = "idle".into();
-				current.secret_resource = None;
-				current.pinned_version = None;
+				current.credential_resource = None;
 				current.settings = json!({});
 				current.access_expires_at = None;
 				current.refresh_expires_at = None;
 				current.put(tx).await?;
-				if let Some(resource) = row.secret_resource.as_deref() {
-					secrets::remove(tx, ws, resource).await?;
+				if let Some(resource) = row.credential_resource.as_deref() {
+					secrets::remove(tx, tenant, resource).await?;
 				}
 				Ok(())
 			})

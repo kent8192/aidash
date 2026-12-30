@@ -10,9 +10,11 @@ mod support;
 
 use aidash_application::{
 	OutsideTx,
-	workspaces::{WorkspaceDirectory, token_hash},
+	tenants::{TenantDirectory, token_hash},
 };
-use aidash_domain::{WorkspaceKind, identity::dashboard::AccountState};
+use aidash_domain::{
+	TenantId, WorkspaceId, identity::dashboard::AccountState, ids::IdentityId, tenant::TenantKind,
+};
 use aidash_enterprise_server::gcip::Gcip;
 use aidash_gcp::gcip::{AccountStatus, Services, TokenVerifier};
 use aidash_integrations::jwks::SigningKeys;
@@ -201,6 +203,28 @@ impl Browser<'_> {
 	}
 }
 
+/// All that a first sign-in makes: one Personal Tenant with one Workspace, both of this person.
+async fn personal_tenant(
+	store: &Store,
+	outside: &mut OutsideTx,
+	person: IdentityId,
+) -> (TenantId, WorkspaceId) {
+	let tenants = store.identity_tenants(outside, person).await.unwrap();
+	assert_eq!(tenants.len(), 1);
+	let (tenant, member) = &tenants[0];
+	assert_eq!(tenant.kind, TenantKind::Personal);
+	assert_eq!(tenant.owner_identity_id, person);
+	assert_eq!(member.identity_id, person);
+	let workspaces = store
+		.tenant_workspaces(outside, tenant.id, person)
+		.await
+		.unwrap();
+	assert_eq!(workspaces.len(), 1);
+	assert_eq!(workspaces[0].0.tenant_id, tenant.id);
+	assert!(workspaces[0].1, "the Workspace is open to its person");
+	(tenant.id, workspaces[0].0.id)
+}
+
 #[tokio::test]
 async fn browser_bound_exchange_rejects_bad_origin_browser_pool_auth_time_expiry_and_replay() {
 	let fixture = support::database().await;
@@ -279,13 +303,7 @@ async fn browser_bound_exchange_rejects_bad_origin_browser_pool_auth_time_expiry
 			.authenticate(store, outside, &request("GET", "/api/workspaces", &session))
 			.await
 			.unwrap();
-		let workspaces = store
-			.identity_workspaces(outside, who.person)
-			.await
-			.unwrap();
-		assert_eq!(workspaces.len(), 1);
-		assert_eq!(workspaces[0].0.kind, WorkspaceKind::Personal);
-		assert_eq!(workspaces[0].0.owner_identity_id, who.person);
+		personal_tenant(store, outside, who.person).await;
 		let (state, login) = browser.begin(outside, "acme.example").await;
 		store
 			.pool
@@ -381,15 +399,12 @@ async fn domain_routes_to_the_configured_pool_and_never_grants_membership() {
 				.authenticate(store, outside, &request("GET", "/api/workspaces", &session))
 				.await
 				.unwrap();
-			let entries = store
-				.identity_workspaces(outside, identity.person)
-				.await
-				.unwrap();
-			assert_eq!(entries.len(), 1);
-			ids.push((identity.person, entries[0].0.id));
+			let (tenant, workspace) = personal_tenant(store, outside, identity.person).await;
+			ids.push((identity.person, tenant, workspace));
 		}
 		assert_ne!(ids[0].0, ids[1].0);
 		assert_ne!(ids[0].1, ids[1].1);
+		assert_ne!(ids[0].2, ids[1].2);
 		status.outage.store(true, Ordering::SeqCst);
 		let (state, login) = browser.begin(outside, "acme.example").await;
 		let forbidden =
