@@ -35,7 +35,7 @@ const inDialog = (name: string | RegExp) => (page: Page) =>
 const inScreen = (page: Page) => page.locator("#main");
 /** The pane beside a Task. */
 const beside = (page: Page) =>
-  page.getByRole("complementary", { name: "Goal, outcomes & budget" });
+  page.getByRole("complementary", { name: "Goal, outcomes & usage" });
 const pollingDuty = async (page: Page) => {
   await press("Create Duty")(page);
   await page

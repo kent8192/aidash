@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-	budgets::{Allowance, Budgets, NewReservation, Purpose, Reserved, TenantBudget},
+	budgets::{NewReservation, Payment, Purpose, Reserved},
 	consent::{ConnectionScope, ConnectionWorkspaceScope, ConsentRefusal},
 	refusal::WorkRefusal,
 	task::{AgentRef, GoalText, NewTask, RunKind, TaskLimits},
@@ -327,7 +327,7 @@ fn external_agent_signal_all_variants_round_trip() {
 	}
 }
 
-/// The money of one prompt that `turn` is about to send.
+/// The attempt of one prompt that `turn` is about to send.
 fn reservation(turn: &Turn) -> Reservation {
 	let new = NewReservation {
 		attempt_id: Uuid::from_u128(6).into(),
@@ -335,14 +335,9 @@ fn reservation(turn: &Turn) -> Reservation {
 		authority: turn.authority,
 		purpose: Purpose::Participant,
 		request_digest: "prompt".into(),
-		estimate_nanocredits: 5,
+		payment: Payment::Included,
 	};
-	let budgets = Budgets {
-		tenant: TenantBudget(Allowance::UNLIMITED),
-		workspace: None,
-		task: None,
-	};
-	match Reservation::take(None, new, &budgets, NOW).unwrap() {
+	match Reservation::take(None, new, NOW).unwrap() {
 		Reserved::Fresh(reservation) => reservation,
 		Reserved::Recovered(state) => panic!("{state}"),
 	}
@@ -380,7 +375,7 @@ fn only_a_prompt_that_is_known_not_to_have_left_is_held_or_tried_again(
 	let mut released = sent_under.clone();
 	released.release_unsent(NOW);
 	let mut settled = lost.clone();
-	settled.settle(3, NOW).unwrap();
+	settled.settle(Some(3), NOW).unwrap();
 	for proof in every_proof {
 		let signal = signal(proof);
 		assert_eq!(signal.recovery(&lost), Ok(SignalRecovery::Reconcile));

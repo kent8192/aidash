@@ -14,7 +14,7 @@ provides Workspace secrets to the tools.
 
 ## Parameters and spending
 
-An Agent Binding pins the tool version, parameters, and spending caps.
+An Agent Binding pins the tool version, parameters, and call limits.
 For example, the `provider_tool` restriction for web search can specify
 three calls and up to five results per call.
 
@@ -59,7 +59,7 @@ The Context Journal records activity and annotations, including URLs,
 snippets, and Fusion results. A preview can show at most 64 KiB. The
 original entry remains complete. The Inference Attempt's Usage Record
 includes reported tool counts and OpenRouter's total cost. Aidash counts
-each charge once against the applicable [Budgets](budgets.md).
+each charge once in the Workspace's [spending](budgets.md).
 
 ## OpenRouter references
 
@@ -89,8 +89,9 @@ adapter does not receive their complete paired server transcript for faithful
 replay. No Messages transport is added.
 
 These tools run on the provider's infrastructure. Before using them, check
-the Connection scope, permitted data, and spending limits. A provider
-subagent does not join the [Task](shared-tasks.md) as a participant.
+the Connection scope, permitted data, and the spending limit in the provider
+account. A provider subagent does not join the [Task](shared-tasks.md) as a
+participant.
 
 Advisor and subagent require a pinned child model and completion budget (maximum
 8192 tokens, including reasoning). Advisor pins `stream: false` and an explicit

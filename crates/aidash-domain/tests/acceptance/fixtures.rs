@@ -2,7 +2,6 @@
 //! checks do often.
 use aidash_domain::Error;
 use aidash_domain::artifact::{Artifact, CompletedRange, NewArtifact};
-use aidash_domain::budgets::{Allowance, Budgets, TenantBudget};
 use aidash_domain::candidate::Submission;
 use aidash_domain::ids::*;
 use aidash_domain::refusal::WorkRefusal;
@@ -19,12 +18,6 @@ use uuid::Uuid;
 pub const OWNER: IdentityId = IdentityId::new(Uuid::from_u128(0xA1));
 pub const REQUESTER: IdentityId = IdentityId::new(Uuid::from_u128(0xA2));
 pub const LEASE: Duration = Duration::minutes(2);
-/// Budgets that stop nothing.
-pub const UNLIMITED: Budgets = Budgets {
-	tenant: TenantBudget(Allowance::UNLIMITED),
-	workspace: None,
-	task: None,
-};
 
 /// `minutes` after the start of every check.
 pub fn at(minutes: i64) -> DateTime<Utc> {

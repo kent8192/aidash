@@ -41,7 +41,6 @@ struct Context {
 	#[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
 	harness: Option<Value>,
 	board_seen: Option<(Time, MessageId)>,
-	budget_wait: Option<i64>,
 	retry_wait: Option<Time>,
 	operation_wait: Option<OperationId>,
 	#[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -70,7 +69,6 @@ impl Context {
 			}),
 			harness: s.contexts.get(&id).cloned(),
 			board_seen: s.inboxes.get(&id).and_then(|i| i.board_seen),
-			budget_wait: s.budget_waits.get(&id).copied(),
 			retry_wait: s.retry_waits.get(&id).copied(),
 			operation_wait: s.operation_waits.get(&id).copied(),
 			wait_input: s.wait_inputs.get(&id).cloned(),
@@ -87,9 +85,6 @@ impl Context {
 		}
 		if let Some(context) = self.harness {
 			s.contexts.insert(id, context);
-		}
-		if let Some(amount) = self.budget_wait {
-			s.budget_waits.insert(id, amount);
 		}
 		if let Some(at) = self.retry_wait {
 			s.retry_waits.insert(id, at);
@@ -240,7 +235,6 @@ fn same_context(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
 	prev.contexts.get(&id) == s.contexts.get(&id)
 		&& prev.inboxes.get(&id).and_then(|i| i.board_seen)
 			== s.inboxes.get(&id).and_then(|i| i.board_seen)
-		&& prev.budget_waits.get(&id) == s.budget_waits.get(&id)
 		&& prev.retry_waits.get(&id) == s.retry_waits.get(&id)
 		&& prev.operation_waits.get(&id) == s.operation_waits.get(&id)
 		&& prev.wait_inputs.get(&id) == s.wait_inputs.get(&id)

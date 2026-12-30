@@ -4,7 +4,6 @@ use crate::{
 	registry::INFERENCE,
 	tenants::{NewWorkspace, change_tenant},
 	test_support::{MemoryRepository, add_person, connect, in_tenant, participants},
-	workspaces::Settings,
 };
 use aidash_domain::{
 	RunAuthority, TenantKind, TenantMembership, TenantRole, WorkspaceAccessMode,
@@ -218,38 +217,6 @@ fn a_task_at_its_limits_waits_until_somebody_raises_them() {
 }
 
 #[test]
-fn a_task_without_money_waits_until_its_budget_is_raised() {
-	let mut work = Work::new();
-	let task = work.run.task_id;
-	let held = work.state.tasks[&task].task.judge_headroom_nanocredits;
-	work.state
-		.change_task_budget(task, work.requester, Some(held + 6), NOW)
-		.unwrap();
-	work.state.wait_budget(work.run, 7, NOW).unwrap();
-	let item = work.waits();
-	assert_eq!(item.kind, InboxItemKind::BudgetExhausted);
-	assert!(item.summary.contains("Task"), "{}", item.summary);
-
-	let limit = |amount| Settings {
-		monthly_budget_nanocredits: Some(Some(amount)),
-		..Settings::default()
-	};
-	let owner = work.state.tenant.owner_identity_id;
-	work.state.change_settings(owner, limit(0), NOW).unwrap();
-	assert!(
-		work.waits().summary.contains("Workspace"),
-		"the outermost Budget without room is named"
-	);
-	work.state
-		.change_settings(owner, limit(i64::MAX), NOW)
-		.unwrap();
-	work.state
-		.change_task_budget(task, work.requester, Some(held + 7), NOW)
-		.unwrap();
-	assert!(work.is_settled());
-}
-
-#[test]
 fn a_duty_needs_attention_until_somebody_answers_for_it() {
 	let mut work = Work::new();
 	let owner = work.state.tenant.owner_identity_id;
@@ -337,7 +304,6 @@ async fn the_inbox_spans_every_tenant_and_workspace_that_is_open_to_a_person() {
 			crate::tenants::NewTenant {
 				label: "Second".into(),
 				slug: None,
-				monthly_budget_nanocredits: None,
 			},
 			NOW,
 		)
@@ -380,7 +346,6 @@ async fn the_inbox_spans_every_tenant_and_workspace_that_is_open_to_a_person() {
 					slug: None,
 					access_mode: WorkspaceAccessMode::Restricted,
 					dreaming_enabled: None,
-					monthly_budget_nanocredits: None,
 					member_ids: BTreeSet::new(),
 					history_disclosure_accepted: true,
 				};

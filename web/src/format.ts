@@ -11,16 +11,8 @@ export function formatCredits(nanocredits: number, locale: Locale): string {
     maximumFractionDigits: digits,
   }).format(credits);
 }
-/** Nanocredits of a form value; `null` when it is empty. */
-export function parseCredits(value: string): number | null {
-  if (!value.trim()) return null;
-  const nanocredits = Math.round(Number(value) * NANOCREDITS);
-  if (!Number.isSafeInteger(nanocredits) || nanocredits < 0)
-    throw new RangeError("Enter an amount of credits, zero or more");
-  return nanocredits;
-}
-export function creditsInput(nanocredits: number | null): string {
-  return nanocredits === null ? "" : String(nanocredits / NANOCREDITS);
+export function formatCount(count: number, locale: Locale): string {
+  return new Intl.NumberFormat(locale).format(count);
 }
 export function formatDateTime(value: string, locale: Locale): string {
   return new Date(value).toLocaleString(locale, {

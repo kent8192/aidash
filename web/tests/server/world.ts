@@ -35,7 +35,6 @@ export type Billing = {
   plan: string;
   status: string;
   slots: number;
-  monthly_budget_nanocredits: number | null;
   portal_url: string | null;
   owner_name: string | null;
 };
@@ -185,7 +184,7 @@ export function newShelf(given: Partial<Shelf> = {}): Shelf {
     duties: [],
     usage: {
       month: "2026-12",
-      workspace: data.allowance(),
+      workspace: data.spending(),
       tasks: [],
       attempts: [],
     },

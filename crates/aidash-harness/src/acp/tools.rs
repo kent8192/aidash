@@ -9,7 +9,6 @@ use crate::{
 use aidash_domain::{
 	agent_result::AgentResult,
 	identity::Principal,
-	notice::Interrupt,
 	provider::{ToolCall, strip_nul},
 	task::run::RunRefusal,
 	tool::{AdmissionRefusal, ArgumentRefusal, BuiltinTool, ToolEffect},
@@ -384,7 +383,7 @@ fn record(
 	)
 }
 
-/// The call was rolled back. Without money the Run waits, and otherwise the Agent reads why.
+/// The call was rolled back. The Agent reads why.
 async fn refuse(
 	outside: &mut OutsideTx,
 	repo: &impl WorkspaceRepository,
@@ -394,15 +393,7 @@ async fn refuse(
 	error: Error,
 ) -> Result<Answer> {
 	repo.transact(outside, auth.workspace_id, |state, now| {
-		let result = if let Error::BudgetExhausted { message, .. } = &error {
-			let words = message.clone();
-			state.interrupt(auth, Interrupt::BudgetExhausted, now)?;
-			serde_json::to_value(AgentResult::rejected(&ArgumentRefusal::NotDecoded {
-				words,
-			}))?
-		} else {
-			coordination::refused(error)?
-		};
+		let result = coordination::refused(error)?;
 		answer(state, auth, operation, call, result, None, now)
 	})
 	.await

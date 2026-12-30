@@ -1,5 +1,4 @@
-//! Transactions serialize on the Tenant's spending row, then on the Workspace, before they lock
-//! Tasks.
+//! Transactions serialize on the Tenant's row, then on the Workspace, before they lock Tasks.
 mod configurator;
 mod demand;
 mod directory;
@@ -21,9 +20,8 @@ use aidash_application::{
 	self as app, OutsideTx,
 	coordination::WorkspaceState,
 	ports::{WorkspaceRepository, blob_store::BlobStore},
-	tenants::TenantState,
 };
-use aidash_domain::{TenantId, Workspace, WorkspaceId, budgets::BudgetMonth, offering::Offering};
+use aidash_domain::{TenantId, Workspace, WorkspaceId, offering::Offering};
 use chrono::{DateTime, Utc};
 use reinhardt::db::{
 	backends::TransactionExecutor,
@@ -44,16 +42,6 @@ pub trait WorkspaceLimits: Send + Sync {
 		after: &WorkspaceState,
 		now: DateTime<Utc>,
 	) -> app::Result<()>;
-	/// The same for a change of the Tenant itself, such as another Workspace or a new Budget.
-	async fn admit_tenant(
-		&self,
-		_tx: &mut Tx,
-		_before: &TenantState,
-		_after: &TenantState,
-		_now: DateTime<Utc>,
-	) -> app::Result<()> {
-		Ok(())
-	}
 	fn slots(&self) -> app::Result<u64>;
 }
 #[derive(Clone)]
@@ -160,10 +148,6 @@ impl Store {
 	/// The tables are read one after the other. A commit in between can leave a row without the
 	/// one it belongs to, which `load` refuses. Then this looks again, and in the end under the
 	/// locks of [`WorkspaceRepository::transact`].
-	///
-	/// What the sibling Workspaces spend is not known here, because the sum of it locks the Tenant.
-	/// The Budgets that `read` sees hold only what this Workspace spends, so nothing may be
-	/// reserved by them.
 	pub(crate) async fn read_workspace<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,
@@ -296,9 +280,6 @@ impl WorkspaceRepository for Store {
 			.atomic_with(outside, &scope, async move |tx| {
 				use crate::database::lock_order::{self, SortedIds};
 				tenants::lock_tenant(tx, tenant).await?;
-				// What the siblings count, read before this Workspace takes a lock of its own.
-				let asked_at = clock(tx).await?;
-				let mut spending = tenants::spending(tx, asked_at).await?;
 				lock_workspace(tx, workspace).await?;
 				let task_ids = Tasks::objects()
 					.filter(Tasks::field_workspace_id().eq(workspace.get()))
@@ -313,10 +294,6 @@ impl WorkspaceRepository for Store {
 				.await?;
 				let (mut state, metadata) = Box::pin(load(tx, workspace)).await?;
 				let now = clock(tx).await?;
-				if BudgetMonth::of(now) != BudgetMonth::of(asked_at) {
-					spending = tenants::spending(tx, now).await?;
-				}
-				state.share_tenant_spending(spending, now);
 				let before = state.clone();
 				let output = change(&mut state, now)?;
 				state.note_phase_changes(&before, now);

@@ -1,6 +1,6 @@
 //! The model requests of External Agents, which the Egress gateway forwards with the key of a
-//! Connection. The gateway may read a Connection but no Budget, so the server admits and settles
-//! each request for it.
+//! Connection. The gateway may read a Connection but no shared work, so the server admits and
+//! settles each request for it.
 use super::*;
 use aidash_domain::{
 	ForbiddenReason,
@@ -101,9 +101,6 @@ enum Told {
 	Done,
 	Unauthorized,
 	Forbidden,
-	BudgetExhausted {
-		message: String,
-	},
 }
 
 /// What the gateway sends about `outcome`.
@@ -116,7 +113,6 @@ pub(super) fn settled(outcome: &UsageOutcome) -> Value {
 fn told(result: app::Result<Told>) -> app::Result<Told> {
 	match result {
 		Err(app::Error::Unauthorized) => Ok(Told::Unauthorized),
-		Err(app::Error::BudgetExhausted { message, .. }) => Ok(Told::BudgetExhausted { message }),
 		// A rule of the shared work, such as that its Task or Run has ended.
 		Err(app::Error::ToolRefused(_)) => Ok(Told::Forbidden),
 		Err(error) if error.is_forbidden() => Ok(Told::Forbidden),
@@ -176,8 +172,8 @@ async fn answer(
 				&& usage.cost.is_none()
 			{
 				let prices = outside.exclusive(async || prices().await).await;
-				usage.cost = Some(ProviderCost {
-					nanocredits: cost(usage, &prices).unwrap_or(app::registry::UNPRICED),
+				usage.cost = cost(usage, &prices).map(|nanocredits| ProviderCost {
+					nanocredits,
 					upstream_nanocredits: None,
 				});
 			}
@@ -349,10 +345,6 @@ impl Authority {
 		match told {
 			Told::Unauthorized => Err(app::Error::Unauthorized),
 			Told::Forbidden => Err(app::Error::ForbiddenBecause(ForbiddenReason::NotGranted)),
-			Told::BudgetExhausted { message } => Err(app::Error::BudgetExhausted {
-				stop: false,
-				message,
-			}),
 			told => Ok(told),
 		}
 	}
@@ -530,7 +522,7 @@ mod tests {
 		let of = |model| cost(&usage(model, 1_000, 100), &prices);
 		assert_eq!(of("claude-sonnet-4-5-20250929"), Some(4_500_000));
 		assert_eq!(of("anthropic/claude-sonnet-4.5"), Some(4_500_000));
-		// Whoever sets no price is charged what was reserved.
+		// Nobody knows what this one costs.
 		assert_eq!(of("claude-unknown"), None);
 	}
 

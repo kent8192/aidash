@@ -12,7 +12,6 @@ RETURNS TABLE (
     label text,
     kind text,
     owner_identity_id uuid,
-    monthly_budget_nanocredits bigint,
     created_at timestamptz,
     updated_at timestamptz,
     role text,
@@ -27,7 +26,7 @@ DECLARE
 BEGIN
     PERFORM set_config('aidash.scope_mode', 'system', true);
     RETURN QUERY
-        SELECT t.id, t.slug, t.label, t.kind, t.owner_identity_id, t.monthly_budget_nanocredits,
+        SELECT t.id, t.slug, t.label, t.kind, t.owner_identity_id,
                t.created_at, t.updated_at, m.role, m.joined_at
         FROM public.tenant_members m
         JOIN public.tenants t ON t.id = m.tenant_id
@@ -49,7 +48,6 @@ RETURNS TABLE (
     access_mode text,
     created_by uuid,
     dreaming_enabled boolean,
-    monthly_budget_nanocredits bigint,
     created_at timestamptz,
     updated_at timestamptz,
     is_member boolean
@@ -70,7 +68,7 @@ BEGIN
     PERFORM set_config('aidash.scope_mode', 'system', true);
     RETURN QUERY
         SELECT w.id, w.tenant_id, w.slug, w.label, w.access_mode, w.created_by, w.dreaming_enabled,
-               w.monthly_budget_nanocredits, w.created_at, w.updated_at, readable.is_member
+               w.created_at, w.updated_at, readable.is_member
         FROM public.tenant_members m
         JOIN public.tenants t ON t.id = m.tenant_id
         JOIN public.workspaces w ON w.tenant_id = m.tenant_id

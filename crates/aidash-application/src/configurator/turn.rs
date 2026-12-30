@@ -1,8 +1,8 @@
 //! One turn, from a prompt to its answer.
 //!
 //! Each model call and each tool that reaches further than the Tenant is written down before it
-//! begins. A turn whose process dies leaves a session that tells how far it came, and a reservation
-//! for what somebody may still have to pay.
+//! begins. A turn whose process dies leaves a session that tells how far it came, with a call whose
+//! cost is unknown where somebody may still have to pay for one.
 use super::{
 	ActionCard, AgentPrompt, AuthorKind, Configurator, ConfiguratorDiff, ConfiguratorEvent,
 	ConfiguratorMessage, ConfiguratorProgressSink, ConfiguratorRepository, ConfiguratorToolCall,
@@ -14,14 +14,15 @@ use super::{
 };
 use crate::{
 	Error, OutsideTx, Result,
+	coordination::Spending,
 	model_calls::{self, PlanRetry},
 	ports::{InferenceProgressSink, TenantRepository, WorkspaceRepository},
-	registry::{Payer, UNPRICED, estimate},
+	registry::Payer,
 	tenants::{TenantState, settle_workspaces},
 };
 use aidash_domain::{
 	AgentEngine, TenantId,
-	budgets::{Budgets, Purpose},
+	budgets::Charge,
 	external_agent::Harness,
 	ids::IdentityId,
 	model::ModelConfig,
@@ -45,7 +46,7 @@ const NOT_OVER: &str = "The turn ended before this call was over. It may still h
 
 const INSTRUCTIONS: &str = "\
 You are the Tenant Configurator of Aidash. You help an administrator to set up their Tenant: its \
-Connections, Models, Skills, Agents, Plugins, Scripts, Workspaces, Budgets and people.
+Connections, Models, Skills, Agents, Plugins, Scripts, Workspaces and people.
 
 Do what the person asks for with your tools. Then say in a few plain sentences what changed and \
 what is left for them to do, in the language they write in. Look up ids with `registry_list`, never \
@@ -79,7 +80,21 @@ struct Asked {
 struct Seat {
 	harness: Runner,
 	payer: TurnPayer,
-	estimate_nanocredits: i64,
+}
+
+impl Seat {
+	/// What is known of the cost of a call that nobody told a price for.
+	fn unpriced(&self) -> Charge {
+		match self.payer {
+			TurnPayer::Connection { .. } => Charge::Unknown,
+			_ => Charge::Included,
+		}
+	}
+
+	/// What a call counts for from before it leaves until [`Answer::settle`].
+	fn begun(&self) -> Spending {
+		Spending::of_call(self.unpriced(), None, None)
+	}
 }
 
 enum Runner {
@@ -110,7 +125,6 @@ impl<R> Configurator<'_, R> {
 			return Ok(Seat {
 				harness: Runner::Model(Box::new(system.definition.clone())),
 				payer: TurnPayer::Deployment,
-				estimate_nanocredits: 0,
 			});
 		}
 		let registry = &state.registry;
@@ -129,7 +143,6 @@ impl<R> Configurator<'_, R> {
 			AgentEngine::InternalModel { model_id } => {
 				let definition = registry.model(*model_id)?.definition.clone();
 				Seat {
-					estimate_nanocredits: estimate(&definition),
 					harness: Runner::Model(Box::new(definition)),
 					payer,
 				}
@@ -138,10 +151,6 @@ impl<R> Configurator<'_, R> {
 				harness: Runner::Agent {
 					harness: *harness,
 					model: model.clone(),
-				},
-				estimate_nanocredits: match payer {
-					TurnPayer::Connection { .. } => UNPRICED,
-					_ => 0,
 				},
 				payer,
 			},
@@ -584,7 +593,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		let mut history = spoken(&asked.said);
 		let mut retry = PlanRetry::default();
 		for _ in 0..MAX_STEPS {
-			let seat = self.reserve(outside, &asked.engine).await?;
+			let seat = self.begin(outside, &asked.engine).await?;
 			let Some(reply) = self
 				.infer(outside, &seat, asked, history.clone(), &mut retry)
 				.await?
@@ -618,30 +627,18 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		))
 	}
 
-	/// Take the money for one call from the Tenant's Budget.
-	async fn reserve(&self, outside: &mut OutsideTx, engine: &AgentEngine) -> Result<Seat> {
+	/// Write down that a call begins, by whoever answers next as the Registry says now.
+	async fn begin(&self, outside: &mut OutsideTx, engine: &AgentEngine) -> Result<Seat> {
 		self.go_on(outside, |state, entry, _| {
 			let seat = self.configurator.seat(state, engine)?;
-			let budgets = Budgets {
-				tenant: state.budget(),
-				workspace: None,
-				task: None,
-			};
-			budgets
-				.admit(Purpose::Participant, seat.estimate_nanocredits)
-				.map_err(|refusal| Error::BudgetExhausted {
-					stop: true,
-					message: refusal.to_string(),
-				})?;
-			if let Some(turn) = &mut entry.turn {
-				turn.reserved_nanocredits += seat.estimate_nanocredits;
-			}
+			let turn = entry.turn.get_or_insert_default();
+			turn.spending = turn.spending.and(seat.begun());
 			Ok(seat)
 		})
 		.await
 	}
 
-	/// Settle what [`Self::reserve`] took, and keep the text that was paid for.
+	/// Write down what the call of [`Self::begin`] cost, and keep the text that was paid for.
 	async fn settle(
 		&self,
 		outside: &mut OutsideTx,
@@ -649,29 +646,26 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		usage: UsageOutcome,
 		text: &str,
 	) -> Result<()> {
-		let estimate = seat.estimate_nanocredits;
-		let is_free = seat.payer == TurnPayer::Deployment;
+		let begun = seat.begun();
+		let call = match usage {
+			UsageOutcome::Rejected { .. } => Spending::default(),
+			// The provider may still send a bill.
+			UsageOutcome::Unknown => begun,
+			UsageOutcome::Completed(report) => {
+				let charge = match report.cost {
+					// What the operator pays for is included for the Tenant.
+					Some(cost) if seat.payer != TurnPayer::Deployment => Charge::Known {
+						nanocredits: cost.nanocredits,
+					},
+					_ => seat.unpriced(),
+				};
+				Spending::of_call(charge, report.input_tokens, report.output_tokens)
+			}
+		};
 		self.record(outside, |entry, _| {
 			entry.add_text(text);
 			let turn = entry.turn.get_or_insert_default();
-			let cost = match usage {
-				UsageOutcome::Rejected { .. } => Some(0),
-				// The provider may still send a bill.
-				UsageOutcome::Unknown => None,
-				UsageOutcome::Completed(report) => {
-					turn.input_tokens += report.input_tokens.unwrap_or_default();
-					turn.output_tokens += report.output_tokens.unwrap_or_default();
-					if is_free {
-						Some(0)
-					} else {
-						report.cost.map(|cost| cost.nanocredits)
-					}
-				}
-			};
-			if let Some(cost) = cost {
-				turn.reserved_nanocredits -= estimate;
-				turn.settled_nanocredits = turn.settled_nanocredits.saturating_add(cost);
-			}
+			turn.spending = turn.spending.without(begun).and(call);
 		})
 		.await
 	}
@@ -760,7 +754,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 			.configurator
 			.agents
 			.ok_or_else(|| Error::Unavailable("No External Agent can run here.".into()))?;
-		let seat = self.reserve(outside, &asked.engine).await?;
+		let seat = self.begin(outside, &asked.engine).await?;
 		let Runner::Agent { harness, model } = &seat.harness else {
 			return Err(Error::Internal("the engine changed within a turn".into()));
 		};

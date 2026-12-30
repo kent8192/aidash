@@ -87,15 +87,12 @@ fn an_owner_does_all_that_an_administrator_does(
 		because(shared.rename(by, "Ours", NOW)),
 		an_administrators_work
 	);
-	assert_eq!(
-		because(shared.set_monthly_budget(by, Some(5), NOW)),
-		an_administrators_work
-	);
-	assert_eq!(
-		shared.monthly_budget_nanocredits,
-		an_administrators_work.is_none().then_some(5)
-	);
-	assert!(shared.set_monthly_budget(by, Some(-1), NOW).is_err());
+	let named = if an_administrators_work.is_none() {
+		"Ours"
+	} else {
+		"Example"
+	};
+	assert_eq!(shared.label, named);
 }
 
 #[test]

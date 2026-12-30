@@ -1,4 +1,4 @@
-//! A Tenant: its people, its Workspaces, its Budget and its Registry (ADR 0284, ADR 0285).
+//! A Tenant: its people, its Workspaces, what they spend and its Registry (ADR 0284, ADR 0285).
 //!
 //! What a change takes from somebody is gone at once, because every request and every Run reads its
 //! standing again. What was still going on under it in a Workspace is ended there
@@ -13,7 +13,7 @@ use aidash_domain::{
 	ForbiddenReason, Tenant, TenantAccess, TenantId, TenantInvitation, TenantKind,
 	TenantMembership, TenantRole, TenantSlug, Workspace, WorkspaceAccessMode, WorkspaceId,
 	WorkspaceMembership, WorkspaceSlug,
-	budgets::{BudgetMonth, TenantBudget},
+	budgets::BudgetMonth,
 	ids::{IdentityId, InvitationId},
 	offering::Offering,
 	tenant::InvitedRole,
@@ -107,7 +107,7 @@ pub struct TenantState {
 	pub joined: Vec<WorkspaceMembership>,
 	pub registry: Registry,
 	pub offering: Offering,
-	/// What all Workspaces and the Tenant Configurator count this month.
+	/// What all Workspaces and the Tenant Configurator spent this month.
 	pub spending: Spending,
 }
 
@@ -115,15 +115,12 @@ pub struct TenantState {
 #[derive(Debug, Clone, Default)]
 pub struct TenantSettings {
 	pub label: Option<String>,
-	/// A present null removes the limit.
-	pub monthly_budget_nanocredits: Option<Option<i64>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct NewTenant {
 	pub label: String,
 	pub slug: Option<TenantSlug>,
-	pub monthly_budget_nanocredits: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +131,6 @@ pub struct NewWorkspace {
 	pub access_mode: WorkspaceAccessMode,
 	/// `None` leaves it as the kind of the Tenant sets it.
 	pub dreaming_enabled: Option<bool>,
-	pub monthly_budget_nanocredits: Option<i64>,
 	/// Who can read a Restricted Workspace beside whoever creates it.
 	pub member_ids: BTreeSet<IdentityId>,
 	/// That everyone in it will read all of it. There is nothing in it yet, so clients need not ask.
@@ -156,9 +152,8 @@ pub struct InvitationPreview {
 pub struct UsageSummary {
 	/// Reads `YYYY-MM`.
 	pub month: String,
-	pub budget_nanocredits: Option<i64>,
-	pub reserved_nanocredits: i64,
-	pub settled_nanocredits: i64,
+	#[serde(flatten)]
+	pub spending: Spending,
 }
 
 fn no_invitation() -> Error {
@@ -196,16 +191,10 @@ impl TenantState {
 			.ok_or_else(|| Error::NotFound("Workspace".into()))
 	}
 
-	pub fn budget(&self) -> TenantBudget {
-		TenantBudget(self.spending.under(self.tenant.monthly_budget_nanocredits))
-	}
-
 	pub fn usage_summary(&self, now: DateTime<Utc>) -> UsageSummary {
 		UsageSummary {
 			month: BudgetMonth::of(now).to_string(),
-			budget_nanocredits: self.tenant.monthly_budget_nanocredits,
-			reserved_nanocredits: self.spending.reserved_nanocredits,
-			settled_nanocredits: self.spending.settled_nanocredits,
+			spending: self.spending,
 		}
 	}
 
@@ -219,9 +208,6 @@ impl TenantState {
 		let mut updated = self.tenant.clone();
 		if let Some(label) = change.label {
 			updated.rename(by, label, now)?;
-		}
-		if let Some(limit) = change.monthly_budget_nanocredits {
-			updated.set_monthly_budget(by, limit, now)?;
 		}
 		self.tenant = updated;
 		Ok(())
@@ -244,7 +230,6 @@ impl TenantState {
 			None => self.free_slug(&new.label)?,
 		};
 		let mut workspace = Workspace::new(Uuid::new_v4().into(), by, slug, new.label, now)?;
-		workspace.set_monthly_budget(by, new.monthly_budget_nanocredits, now)?;
 		if let Some(enabled) = new.dreaming_enabled {
 			workspace.set_dreaming(by, enabled, now)?;
 		}
@@ -495,9 +480,8 @@ fn found(
 			&id.simple().to_string()[..8]
 		))?,
 	};
-	let mut tenant = Tenant::new(id.into(), kind, owner, slug, new.label, now)?;
+	let tenant = Tenant::new(id.into(), kind, owner, slug, new.label, now)?;
 	let by = TenantAccess::read(&tenant, Some(&tenant.owner_membership()))?;
-	tenant.set_monthly_budget(by, new.monthly_budget_nanocredits, now)?;
 	let first = Workspace::new(
 		Uuid::new_v4().into(),
 		by,
@@ -535,7 +519,6 @@ pub async fn first_login(
 	let new = NewTenant {
 		label: "Personal".into(),
 		slug: None,
-		monthly_budget_nanocredits: None,
 	};
 	let (tenant, first) = found(TenantKind::Personal, person, new, now)?;
 	let owner = tenant.owner_membership();

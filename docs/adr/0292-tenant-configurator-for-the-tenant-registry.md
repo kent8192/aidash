@@ -10,9 +10,9 @@ and [ADR 0289](0289-connections-and-plugins-use-workspace-access.md).
 
 `Tenant Owners` and `Tenant Administrators` need a conversational way to
 configure their `Tenant Registry` (Models, Skills, internal and External
-Agents, Agent Plugins 1.0.0, Script tools and Connections), create
-Workspaces and adjust Budgets without exposing administrative discussions
-to non-admin Workspace members or polluting Workspace `Dreaming` Memory.
+Agents, Agent Plugins 1.0.0, Script tools and Connections) and create
+Workspaces without exposing administrative discussions to non-admin
+Workspace members or polluting Workspace `Dreaming` Memory.
 
 ## Decisions
 
@@ -50,8 +50,8 @@ to non-admin Workspace members or polluting Workspace `Dreaming` Memory.
    - Present a single-stream conversational CLI-like interface modeled on
      Claude Code, with collapsible tool-call execution blocks, inline diffs
      of created or updated Registry definitions, slash commands (`/model`,
-     `/skill`, `/agent`, `/plugin`, `/script`, `/connection`, `/workspace`,
-     `/budget`) and inline action cards for human-only gates.
+     `/skill`, `/agent`, `/plugin`, `/script`, `/connection`,
+     `/workspace`) and inline action cards for human-only gates.
 
 3. **Three preserved safety brakes (ADR 0151).**
    - **Secret material and hosts.** The Configurator can draft a Connection

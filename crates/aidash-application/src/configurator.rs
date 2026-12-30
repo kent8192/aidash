@@ -235,17 +235,14 @@ pub struct Entry {
 	pub turn: Option<Turn>,
 }
 
-/// The making of one answer, and what its model calls count against the Tenant's Budget.
+/// The making of one answer, and what its model calls cost.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
 	/// `None` while it goes on.
 	pub ended_at: Option<DateTime<Utc>>,
 	/// What people call the engine, if one had a part in it.
 	pub engine: Option<String>,
-	pub reserved_nanocredits: i64,
-	pub settled_nanocredits: i64,
-	pub input_tokens: u64,
-	pub output_tokens: u64,
+	pub spending: Spending,
 }
 
 impl Entry {
@@ -273,18 +270,14 @@ impl Entry {
 }
 
 impl Conversation {
-	/// What the turns that began this month count.
+	/// What the turns that began this month cost.
 	pub fn spending(&self, now: DateTime<Utc>) -> Spending {
 		let month = BudgetMonth::of(now);
 		self.messages
 			.iter()
 			.filter(|entry| BudgetMonth::of(entry.message.created_at) == month)
 			.filter_map(|entry| entry.turn.as_ref())
-			.map(|turn| Spending {
-				settled_nanocredits: turn.settled_nanocredits,
-				reserved_nanocredits: turn.reserved_nanocredits,
-				judge_headroom_nanocredits: 0,
-			})
+			.map(|turn| turn.spending)
 			.fold(Spending::default(), Spending::and)
 	}
 

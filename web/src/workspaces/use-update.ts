@@ -17,8 +17,6 @@ export function useWorkspaceUpdate(workspace: Workspace) {
       client.setQueryData(queries.workspaces().queryKey, (known) =>
         known?.map((entry) => (entry.id === updated.id ? updated : entry)),
       );
-      // A new Budget also changes what is left of it.
-      void client.invalidateQueries(queries.usage(workspace.id));
       toast.success(copy.saved);
     },
   });

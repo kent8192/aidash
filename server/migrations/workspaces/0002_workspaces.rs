@@ -28,8 +28,6 @@ pub(super) fn migration() -> Migration {
 						"'owner'::text",
 						GeneratedStorage::Stored,
 					))),
-				ColumnDefinition::new("monthly_budget_nanocredits", FieldType::BigInteger)
-					.with_not_null(false),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz)
 					.with_not_null(true)
 					.with_default(Some("now()".to_owned())),
@@ -71,10 +69,6 @@ pub(super) fn migration() -> Migration {
 					name: "tenants_slug_check".into(),
 					expression: "slug ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' AND label <> ''"
 						.into(),
-				},
-				Constraint::Check {
-					name: "tenants_budget_check".into(),
-					expression: "monthly_budget_nanocredits >= 0".into(),
 				},
 			],
 			without_rowid: None,
@@ -300,8 +294,6 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("access_mode", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("created_by", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("dreaming_enabled", FieldType::Boolean).with_not_null(true),
-				ColumnDefinition::new("monthly_budget_nanocredits", FieldType::BigInteger)
-					.with_not_null(false),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz)
 					.with_not_null(true)
 					.with_default(Some("now()".to_owned())),
@@ -348,10 +340,6 @@ pub(super) fn migration() -> Migration {
 					name: "workspaces_slug_check".into(),
 					expression: "slug ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' AND label <> ''"
 						.into(),
-				},
-				Constraint::Check {
-					name: "workspaces_budget_check".into(),
-					expression: "monthly_budget_nanocredits >= 0".into(),
 				},
 			],
 			without_rowid: None,

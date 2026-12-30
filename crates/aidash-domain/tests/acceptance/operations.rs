@@ -1,7 +1,7 @@
 //! ADR 0286: one record for each external action, and nobody's word against a receipt.
 use crate::connections::{HOST, call, connection_scope, usable};
 use crate::fixtures::*;
-use aidash_domain::budgets::{NewReservation, Purpose, Reservation, Reserved};
+use aidash_domain::budgets::{Charge, NewReservation, Payment, Purpose, Reservation, Reserved};
 use aidash_domain::consent::{CallEffect, Consent, ConsentRefusal, WorkspaceConnection};
 use aidash_domain::external_operations::{
 	Answer, Answered, Cover, DispatchChecks, ExternalOperation, InitiatingEvent, Joined,
@@ -248,9 +248,8 @@ fn external_op_lost_reply_human_nondelivery_no_resend_late_receipt_q55() {
 			authority: first_authority,
 			purpose: Purpose::Participant,
 			request_digest: operation.arguments_sha256.clone(),
-			estimate_nanocredits: 100,
+			payment: Payment::Metered,
 		},
-		&UNLIMITED,
 		at(0),
 	)
 	.unwrap() else {
@@ -289,7 +288,7 @@ fn external_op_lost_reply_human_nondelivery_no_resend_late_receipt_q55() {
 		.is_err()
 	);
 	assert!(operation.rearm(&second, &second_authority, at(1)).is_err());
-	assert_eq!(charge.counts(), (0, 100), "the money stays reserved");
+	assert_eq!(charge.charge(), Charge::Pending, "nobody settles it yet");
 
 	// Independent work goes on; only what needs this outcome waits.
 	assert!(operation.holds_up_dependents());
@@ -306,9 +305,9 @@ fn external_op_lost_reply_human_nondelivery_no_resend_late_receipt_q55() {
 		operation.settle(late, at(60)).unwrap(),
 		Settlement::First(ReceiptOutcome::Succeeded)
 	);
-	assert!(charge.settle(70, at(60)).unwrap());
-	assert!(!charge.settle(70, at(61)).unwrap());
-	assert_eq!(charge.counts(), (70, 0));
+	assert!(charge.settle(Some(70), at(60)).unwrap());
+	assert!(!charge.settle(Some(70), at(61)).unwrap());
+	assert_eq!(charge.charge(), Charge::Known { nanocredits: 70 });
 	assert_eq!(operation.state, OperationState::Succeeded);
 }
 

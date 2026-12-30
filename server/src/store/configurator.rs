@@ -6,6 +6,7 @@ use aidash_application::{
 		ConfiguratorMessage, ConfiguratorRepository, ConfiguratorSession, Conversation, Entry,
 		Person, Turn,
 	},
+	coordination::Spending,
 	tenants::TenantState,
 };
 use aidash_domain::{TenantAccess, TenantId, ids::IdentityId};
@@ -28,17 +29,18 @@ fn session_row(session: &ConfiguratorSession) -> Result<ConfiguratorSessions> {
 }
 
 fn entry(row: ConfiguratorMessages) -> Result<Entry> {
-	let turn = match (row.reserved_nanocredits, row.settled_nanocredits) {
-		(Some(reserved_nanocredits), Some(settled_nanocredits)) => Some(Turn {
-			ended_at: row.ended_at,
-			engine: row.engine,
-			reserved_nanocredits,
-			settled_nanocredits,
-			input_tokens: number(row.input_tokens.unwrap_or_default())?,
-			output_tokens: number(row.output_tokens.unwrap_or_default())?,
-		}),
-		_ => None,
-	};
+	// The table has all of these or none.
+	let turn = row.spent_nanocredits.map(|spent_nanocredits| Turn {
+		ended_at: row.ended_at,
+		engine: row.engine,
+		spending: Spending {
+			spent_nanocredits,
+			unknown_cost_calls: row.unknown_cost_calls.unwrap_or_default(),
+			included_calls: row.included_calls.unwrap_or_default(),
+			input_tokens: row.input_tokens.unwrap_or_default(),
+			output_tokens: row.output_tokens.unwrap_or_default(),
+		},
+	});
 	Ok(Entry {
 		message: ConfiguratorMessage {
 			id: row.id,
@@ -59,6 +61,7 @@ fn entry(row: ConfiguratorMessages) -> Result<Entry> {
 fn message_row(tenant: TenantId, entry: &Entry) -> Result<ConfiguratorMessages> {
 	let Entry { message, turn } = entry;
 	let turn = turn.as_ref();
+	let spending = turn.map(|turn| turn.spending);
 	Ok(ConfiguratorMessages {
 		id: message.id,
 		tenant_id: tenant.get(),
@@ -72,10 +75,11 @@ fn message_row(tenant: TenantId, entry: &Entry) -> Result<ConfiguratorMessages> 
 		action_cards: to_value(&message.action_cards)?,
 		ended_at: turn.and_then(|turn| turn.ended_at),
 		engine: turn.and_then(|turn| turn.engine.clone()),
-		reserved_nanocredits: turn.map(|turn| turn.reserved_nanocredits),
-		settled_nanocredits: turn.map(|turn| turn.settled_nanocredits),
-		input_tokens: turn.map(|turn| number(turn.input_tokens)).transpose()?,
-		output_tokens: turn.map(|turn| number(turn.output_tokens)).transpose()?,
+		spent_nanocredits: spending.map(|sum| sum.spent_nanocredits),
+		unknown_cost_calls: spending.map(|sum| sum.unknown_cost_calls),
+		included_calls: spending.map(|sum| sum.included_calls),
+		input_tokens: spending.map(|sum| sum.input_tokens),
+		output_tokens: spending.map(|sum| sum.output_tokens),
 		created_at: message.created_at,
 	})
 }
@@ -176,18 +180,6 @@ impl ConfiguratorRepository for Store {
 			let (before, earlier) = (state.clone(), conversation.clone());
 			let output = change(&mut state, &mut conversation, now)?;
 			save(tx, tenant, &earlier, &conversation).await?;
-			let reserved = |c: &Conversation| -> i64 {
-				c.messages
-					.iter()
-					.filter_map(|entry| entry.turn.as_ref().map(|turn| turn.reserved_nanocredits))
-					.sum()
-			};
-			if reserved(&conversation) > reserved(&earlier) {
-				state.spending = tenants::spending(tx, now).await?;
-			}
-			if let Some(limits) = &self.limits {
-				limits.admit_tenant(tx, &before, &state, now).await?;
-			}
 			tenants::save(tx, &before, &state, now).await?;
 			Ok(output)
 		})

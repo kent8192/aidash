@@ -38,8 +38,8 @@ the single-Operation `/internal/acp/v1` control channel), alongside any
 pinned Tenant Registry `Skills` and enabled `Agent Plugins 1.0.0` bound to
 that Agent version.
 
-- **Real-time Notice synchronization.** Task stops, Task completion, access
-  loss and Budget exhaustion immediately deliver an ACP `CancelNotification`
+- **Real-time Notice synchronization.** Task stops, Task completion and
+  access loss immediately deliver an ACP `CancelNotification`
   and revoke the execution generation's Egress access. Non-interrupting
   `RunInbox` Notices (Goal revisions, direct questions and mentions, peer
   Work Claim or Artifact updates, Judge defect reports and stall warnings)
@@ -86,8 +86,13 @@ Match `aidash-harness` isolation rules without exception:
   permitted only in a `Personal Tenant`. In a `Shared Tenant`, all Runs
   (internal Model and External ACP alike, across `Claude Code`, `Codex`
   and `Antigravity`) authenticate exclusively through shared API-key or
-  Gateway `Connections` in the Tenant Registry and meter against the
-  applicable `Task`, `Workspace` and `Tenant` Budgets.
+  Gateway `Connections` in the Tenant Registry.
+- **One `Inference attempt` per metered request.** Before the gateway
+  forwards a metered request of an External Agent, write down its attempt,
+  then settle the reported cost and tokens against it once. The ACP turn
+  around these requests adds no cost of its own, so nothing counts twice.
+  Aidash reserves no money for a request
+  ([ADR 0285](0285-sharing-and-spending-follow-the-workspace.md#spending)).
 
 ### 4. Unified `Run Activity` observability
 

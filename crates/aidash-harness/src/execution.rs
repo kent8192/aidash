@@ -344,14 +344,6 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				Ok(Action::Infer(_) | Action::Invoke { .. }) => {
 					return Err(Error::Internal("unfinished step".into()));
 				}
-				Err(Error::BudgetExhausted { .. }) => {
-					return self
-						.repository
-						.transact(outside, auth.workspace_id, move |state, now| {
-							state.interrupt(auth, Interrupt::BudgetExhausted, now)
-						})
-						.await;
-				}
 				Err(error) => return Err(error),
 			}
 		}

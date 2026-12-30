@@ -110,7 +110,7 @@ async fn news(
 	database::run_owner(database::run_root(async |outside| {
 		let by = identity::authenticate(store, outside, req).await?;
 		let (messages, rows, state) = store
-			.transact(outside, ws, move |state, _| {
+			.read_workspace(outside, ws, move |state, _| {
 				state.access(by.person)?;
 				let mut messages: Vec<Message> = match task {
 					Some(id) => state.task(id)?.messages.clone(),
@@ -157,7 +157,6 @@ async fn news(
 					judgments,
 					shown.artifacts.len(),
 					shown.withdrawn.len(),
-					shown.task.budget_limit_nanocredits,
 				])
 				.to_string();
 				Ok((messages, rows(shown)?, Some(State { event, seen_as })))

@@ -4,11 +4,10 @@ use crate::{
 	Binding, Invocation, Runtime, Settings, ToolOutcome, Worker, coordination, tests::Storage,
 };
 use aidash_application::{
-	coordination::worker_demand,
+	coordination::{Spending, worker_demand},
 	ports::WorkerScan,
 	recovery::ProviderThrottle,
 	test_support::{MemoryRepository, connect, in_tenant, participants},
-	workspaces,
 };
 use aidash_domain::{
 	RunActivity, RunAlertKind, RunPhase, ScratchSpace,
@@ -17,7 +16,6 @@ use aidash_domain::{
 	external_agent::Harness,
 	ids::{ConnectionId, IdentityId},
 	message::{Author, BoardEntryKind, NewMessage},
-	notice::Interrupt,
 	provider::usage::{ProviderCost, ProviderIdentity, ReportedUsage, UsageOutcome},
 	scaling::SlotFacts,
 	task::{AgentRef, GoalText, NewTask, TaskLimits, specialist::NewSpecialist},
@@ -450,7 +448,11 @@ async fn a_participant_that_ends_its_turn_shares_its_last_words_once_and_retires
 			]
 		);
 		let state = fx.repo.snapshot();
-		assert_eq!(state.spending(fx.now).reserved_nanocredits, 0);
+		assert_eq!(
+			state.spending(fx.now),
+			Default::default(),
+			"the turn itself counts for nothing beside the requests of its model"
+		);
 		assert!(
 			state
 				.reservations
@@ -619,40 +621,23 @@ async fn an_external_judge_only_reads_and_is_asked_again_until_it_returns_a_verd
 	.await;
 }
 
-#[rstest]
-#[case::a_stop(
-	|state: &mut WorkspaceState, auth: RunAuthority, now| {
-		state.stop_task(auth.task_id, state.tenant.owner_identity_id, now)
-	},
-	Cut::Stop,
-	RunPhase::Stopped
-)]
-#[case::no_money(
-	|state: &mut WorkspaceState, auth, now| {
-		state.interrupt(auth, Interrupt::BudgetExhausted, now)
-	},
-	Cut::BudgetExhausted,
-	RunPhase::WaitingForOperation
-)]
 #[tokio::test]
-async fn what_ends_a_run_ends_the_turn_at_its_next_call_or_record(
-	#[case] change: fn(&mut WorkspaceState, RunAuthority, DateTime<Utc>) -> Result<()>,
-	#[case] cut: Cut,
-	#[case] phase: RunPhase,
-) {
+async fn what_ends_a_run_ends_the_turn_at_its_next_call_or_record() {
 	let post = json!({"body":"Too late"});
 	let seen = json!({"sequence":1,"source":"live","observed_at_unix_ms":0,"method":"source_read",
 		"payload":{"tool":"file_read","file_id":"f","source_bytes_read":9}});
 	let fx = Fixture::new(vec![Ok(vec![
-		meanwhile(change),
+		meanwhile(|state, auth, now| {
+			state.stop_task(auth.task_id, state.tenant.owner_identity_id, now)
+		}),
 		Do("message_post", post),
 		See(vec![seen]),
 		reply(json!({"status":"stopped","reason":"cancelled"}), ""),
 	])]);
 	OutsideTx::test_root(async |outside| {
-		assert_eq!(fx.work(outside).await, phase);
-		assert_eq!(fx.answer(0).interrupt, Some(cut));
-		assert_eq!(*fx.pod.cuts.lock().unwrap(), [Some(cut)]);
+		assert_eq!(fx.work(outside).await, RunPhase::Stopped);
+		assert_eq!(fx.answer(0).interrupt, Some(Cut::Stop));
+		assert_eq!(*fx.pod.cuts.lock().unwrap(), [Some(Cut::Stop)]);
 		assert!(fx.task().messages.is_empty());
 		assert_eq!(fx.rows(RunActivityKind::SourceRead)[0].source_bytes_read, 9);
 		let ended = &fx.rows(RunActivityKind::AcpTurnFinished)[0];
@@ -1327,7 +1312,7 @@ fn answered(tokens: u64, nanocredits: i64) -> UsageOutcome {
 }
 
 #[tokio::test]
-async fn each_model_request_is_reserved_against_the_budgets_and_settled_once() {
+async fn each_model_request_is_written_down_and_settled_once() {
 	let fx = Fixture::new(vec![Ok(vec![
 		Ask(answered(900, 40)),
 		Ask(UsageOutcome::Unknown),
@@ -1345,11 +1330,16 @@ async fn each_model_request_is_reserved_against_the_budgets_and_settled_once() {
 		}
 		let state = fx.repo.snapshot();
 		let spending = state.spending(fx.now);
-		assert_eq!(spending.settled_nanocredits, 40);
 		assert_eq!(
-			spending.reserved_nanocredits,
-			aidash_application::registry::UNPRICED,
-			"what nobody knows stays reserved"
+			spending,
+			Spending {
+				spent_nanocredits: 40,
+				unknown_cost_calls: 1,
+				included_calls: 0,
+				input_tokens: 900,
+				output_tokens: 5,
+			},
+			"the turn around them adds nothing"
 		);
 		assert_eq!(fx.rows(RunActivityKind::DispatchStarted).len(), 3);
 		let finished = fx.rows(RunActivityKind::DispatchFinished);
@@ -1372,42 +1362,6 @@ async fn each_model_request_is_reserved_against_the_budgets_and_settled_once() {
 			]
 		);
 		assert_eq!(finished[0].label, "claude-opus-5-6");
-	})
-	.await;
-}
-
-#[tokio::test]
-async fn a_request_without_room_parks_the_run_until_a_whole_request_fits_the_raised_budget() {
-	let fx = Fixture::new(vec![
-		Ok(vec![
-			Ask(answered(1, 1)),
-			reply(json!({"status":"stopped","reason":"cancelled"}), ""),
-		]),
-		Ok(vec![says("Done.")]),
-	]);
-	let unpriced = aidash_application::registry::UNPRICED;
-	OutsideTx::test_root(async |outside| {
-		let (task, owner) = (fx.space.task_id, fx.owner);
-		let raise = async |outside: &mut OutsideTx, room: i64| {
-			fx.change(outside, move |state, now| {
-				let headroom = state.tasks[&task].task.judge_headroom_nanocredits;
-				state.change_task_budget(task, owner, Some(headroom + room), now)
-			})
-			.await;
-		};
-		raise(outside, unpriced - 1).await;
-		assert_eq!(fx.work(outside).await, RunPhase::WaitingForOperation);
-		let run = &fx.task().runs[&fx.space.run_id];
-		assert_eq!(run.wait_reason, Some(WaitReason::Budget));
-		assert!(matches!(
-			fx.pod.grants.lock().unwrap()[0],
-			Err(Error::BudgetExhausted { .. })
-		));
-		assert_eq!(fx.demand(outside).await, 0);
-		raise(outside, unpriced).await;
-		assert_eq!(fx.demand(outside).await, 1);
-		assert_eq!(fx.work(outside).await, RunPhase::Retired);
-		assert!(fx.turns()[1].prompt.contains("budget_available"));
 	})
 	.await;
 }
@@ -1450,38 +1404,6 @@ async fn the_gateway_serves_only_the_open_turn_of_a_connection_that_still_permit
 		.await
 		.unwrap();
 		assert!(ask(outside, auth, turn.operation).await.is_err());
-	})
-	.await;
-}
-
-#[tokio::test]
-async fn an_end_that_cannot_be_paid_for_is_acted_on_once_there_is_money() {
-	let fx = Fixture::new(vec![Ok(vec![
-		meanwhile(|state, _, now| {
-			let owner = state.tenant.owner_identity_id;
-			let settings = workspaces::Settings {
-				monthly_budget_nanocredits: Some(Some(0)),
-				..Default::default()
-			};
-			state.change_settings(owner, settings, now)
-		}),
-		says("Page 3 differs."),
-	])]);
-	OutsideTx::test_root(async |outside| {
-		assert_eq!(fx.work(outside).await, RunPhase::WaitingForOperation);
-		assert!(fx.task().messages.is_empty());
-		let owner = fx.owner;
-		fx.change(outside, move |state, now| {
-			let settings = workspaces::Settings {
-				monthly_budget_nanocredits: Some(None),
-				..Default::default()
-			};
-			state.change_settings(owner, settings, now)
-		})
-		.await;
-		assert_eq!(fx.work(outside).await, RunPhase::Retired);
-		assert_eq!(fx.turns().len(), 1, "it had said everything before");
-		assert_eq!(fx.task().messages[0].body, "Page 3 differs.");
 	})
 	.await;
 }

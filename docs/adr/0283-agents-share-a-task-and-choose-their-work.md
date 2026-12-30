@@ -5,9 +5,8 @@ status: accepted
 # Agents share a Task and choose their work
 
 A Task has one Goal and one outcome. Each Agent finds unfinished work,
-announces what it is taking on and shares what it learns. An Agent can
-leave while the Task, its budget and the results remain available to the
-other participants.
+announces what it is taking on and shares what it learns. An Agent can leave
+while the Task and the results remain available to the other participants.
 
 The execution service admits Runs, enforces limits and records outcomes.
 A change of participants must preserve the work already delivered, the
@@ -31,10 +30,10 @@ in model, External Agent harness, Skills and Agent definition. A specialty
 gives no authority to assign work or decide that the Task has succeeded.
 
 An Agent can create a Task-local Agent for a particular problem. Use only
-models, Skills and connections already available for that work. Creating
-a specialist grants no new access, spending allowance or Slot. Apply the
-same admission checks as for other help. Once the Task ends, only a
-definition explicitly saved by a person is available for future Tasks.
+models, Skills and connections already available for that work. Creating a
+specialist grants no new access or Slot. Apply the same admission checks as
+for other help. Once the Task ends, only a definition explicitly saved by a
+person is available for future Tasks.
 
 ## Shared work
 
@@ -56,10 +55,10 @@ defines what peers and the judge can rely on.
 ## Participation and completion
 
 An Agent can ask for help when it discovers more work. The host coalesces
-duplicate requests and checks the Task's concurrency limit, remaining
-Budget and available capacity before admitting another Run. An eligible
-request waiting for a Slot counts toward demand even if all Workers have
-stopped. Agents choose their own work. See the
+duplicate requests and checks the Task's concurrency limit and available
+capacity before admitting another Run. An eligible request waiting for a
+Slot counts toward demand even if all Workers have stopped. Agents choose
+their own work. See the
 [Work Claim rules](0286-work-claims-have-bounded-ownership.md).
 
 After completing a contribution, an Agent can look for more work or
@@ -77,16 +76,16 @@ establishes success.
 
 If everyone retires, let any pending judgment finish. If the Goal remains
 unmet and work is possible, admit fresh Runs to review the Board and
-published Artifacts for missed work. Bound these attempts per Task and
-keep the count across restarts and replacements. When the limit is reached,
-ask the Requester how to proceed. Respect existing waits and spending
-limits throughout. Waiting for a person requires no Slot.
+published Artifacts for missed work. Bound these attempts per Task and keep
+the count across restarts and replacements. When the limit is reached, ask
+the Requester how to proceed. Respect existing waits throughout. Waiting for
+a person requires no Slot.
 
 A [Duty](0290-duties-deliver-events-to-ordinary-tasks.md) uses the same
 Task entry point. An External Agent participates or acts as Goal judge
 through the unified `Agent` definition and ACP adapter defined in
 [ADR 0291](0291-unified-agents-and-shared-context-over-acp.md), with the
-same rules for publication, access, spending and `Run Activity`
+same rules for publication, access, usage accounting and `Run Activity`
 observability as an internal Model Run. `Dreaming` runs on an internal
 Model from the Tenant Registry.
 [ADR 0289](0289-connections-and-plugins-use-workspace-access.md) defines

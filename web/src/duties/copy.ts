@@ -27,9 +27,6 @@ type Words = {
   noConnections: string;
   participants: string;
   concurrency: string;
-  limit: string;
-  noLimit: string;
-  credits: (amount: string) => string;
   coalesce: string;
   everyEvent: string;
   latestPerKey: string;
@@ -79,9 +76,6 @@ export const dutyWords = localized<Words>(
     noConnections: "None",
     participants: "Initial Participants",
     concurrency: "Max concurrent Participants",
-    limit: "Per-Task budget cap",
-    noLimit: "No separate cap (governed by Workspace and Tenant Budgets)",
-    credits: (amount) => `${amount} credits`,
     coalesce: "Queue handling",
     everyEvent: "Process every event in order",
     latestPerKey: "Coalesce to latest event per key",
@@ -129,9 +123,6 @@ export const dutyWords = localized<Words>(
     noConnections: "なし",
     participants: "開始時の参加者数",
     concurrency: "最大同時実行数",
-    limit: "タスクあたりの予算上限",
-    noLimit: "個別設定なし（ワークスペース・テナント予算に従う）",
-    credits: (amount) => `${amount} クレジット`,
     coalesce: "混雑時のイベント処理",
     everyEvent: "全イベントを順に実行",
     latestPerKey: "キーごとに最新イベントのみ保持",

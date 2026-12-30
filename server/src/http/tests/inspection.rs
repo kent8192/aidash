@@ -9,6 +9,7 @@ use aidash_domain::{
 };
 use aidash_runtime::maintenance::Maintenance;
 use chrono::Duration;
+use rstest::rstest;
 use secrecy::ExposeSecret;
 use serde_json::Map;
 
@@ -569,7 +570,7 @@ async fn the_monitoring_screen_shows_how_the_runs_of_a_workspace_are_doing() {
 					authority: auth,
 					purpose: Purpose::Participant,
 					request_digest: "e".repeat(64),
-					estimate_nanocredits: 100_000,
+					payment: aidash_domain::budgets::Payment::Included,
 				};
 				let route = aidash_application::coordination::InferenceRoute {
 					model: "local".into(),

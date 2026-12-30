@@ -145,7 +145,7 @@ async fn browser_bound_routes_are_reachable_on_the_enterprise_server() {
 		.unwrap();
 	let tenant = format!("{base}/api/tenants/{}", list[0]["id"].as_str().unwrap());
 	for (url, body) in [
-		(tenant.clone(), json!({"monthly_budget_nanocredits": 400})),
+		(tenant.clone(), json!({"label": "Night shift"})),
 		(format!("{tenant}/billing"), json!({"slot_limit": 2})),
 	] {
 		let change = || {
@@ -169,9 +169,10 @@ async fn browser_bound_routes_are_reachable_on_the_enterprise_server() {
 			.json::<Value>()
 			.await
 			.unwrap();
-		assert_eq!(result["monthly_budget_nanocredits"], 400);
 		if url.ends_with("/billing") {
 			assert_eq!(result["slots"], 2);
+		} else {
+			assert_eq!(result["label"], "Night shift");
 		}
 	}
 	let saved = client
@@ -185,7 +186,6 @@ async fn browser_bound_routes_are_reachable_on_the_enterprise_server() {
 		.json::<Value>()
 		.await
 		.unwrap();
-	assert_eq!(saved["monthly_budget_nanocredits"], 400);
 	assert_eq!(saved["slots"], 2);
 	child.kill().await.unwrap();
 }

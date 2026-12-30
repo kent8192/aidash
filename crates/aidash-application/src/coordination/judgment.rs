@@ -2,7 +2,6 @@ use super::*;
 use crate::registry::{GOAL_JUDGE, host_agent};
 use aidash_domain::{
 	CandidateId, CandidateStatus, RunPhase,
-	budgets::Room,
 	candidate::{self, AfterAnswer, GapAnswer, Submission, Submitted},
 	ids::GoalRevision,
 	judgment::{Applied, AttemptState, Verdict},
@@ -316,7 +315,7 @@ impl TaskState {
 		}
 	}
 
-	pub(super) fn schedule_judge(&mut self, room: Room, now: DateTime<Utc>) -> Result<()> {
+	pub(super) fn schedule_judge(&mut self, now: DateTime<Utc>) -> Result<()> {
 		if self.judgments.iter().any(JudgmentAttempt::is_open) {
 			return Ok(());
 		}
@@ -329,9 +328,6 @@ impl TaskState {
 		let Some(active) = candidate::active(&self.task, &self.candidates) else {
 			return Ok(());
 		};
-		if !room.for_judge {
-			return Ok(());
-		}
 		let id = Uuid::new_v4().into();
 		let attempt = JudgmentAttempt::begin(
 			Uuid::new_v4().into(),

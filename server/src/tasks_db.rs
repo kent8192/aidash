@@ -63,8 +63,6 @@ pub(crate) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<Meta
 			current_goal_revision: row.current_goal_revision.try_into()?,
 			initial_participants: number(row.initial_participants)?,
 			max_concurrency: number(row.max_concurrency)?,
-			budget_limit_nanocredits: row.budget_limit_nanocredits,
-			judge_headroom_nanocredits: row.judge_headroom_nanocredits,
 			max_judgment_attempts: number(row.max_judgment_attempts)?,
 			started_judgment_attempts: number(row.started_judgment_attempts)?,
 			max_all_retired_review_rounds: number(row.max_all_retired_review_rounds)?,
@@ -85,7 +83,6 @@ pub(crate) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<Meta
 				runs: BTreeMap::new(),
 				contexts: BTreeMap::new(),
 				inboxes: BTreeMap::new(),
-				budget_waits: BTreeMap::new(),
 				wait_keys: BTreeMap::new(),
 				wait_inputs: BTreeMap::new(),
 				retry_waits: BTreeMap::new(),
@@ -151,8 +148,6 @@ fn task_row(s: &TaskState, metadata: &Metadata) -> Result<Tasks> {
 			.copied()
 			.unwrap_or(task.max_concurrency)
 			.into(),
-		budget_limit_nanocredits: task.budget_limit_nanocredits,
-		judge_headroom_nanocredits: task.judge_headroom_nanocredits,
 		max_judgment_attempts: number(task.max_judgment_attempts)?,
 		started_judgment_attempts: number(task.started_judgment_attempts)?,
 		max_all_retired_review_rounds: number(task.max_all_retired_review_rounds)?,

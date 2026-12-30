@@ -2,7 +2,6 @@
 use crate::fixtures::*;
 use aidash_domain::Error;
 use aidash_domain::agent_engine::AgentEngine;
-use aidash_domain::budgets::Room;
 use aidash_domain::digest::raw_hex_sha256;
 use aidash_domain::external_agent::Harness;
 use aidash_domain::message::BoardEntryKind;
@@ -15,19 +14,10 @@ use aidash_domain::task::specialist::{
 };
 use aidash_domain::task::{
 	Actor, GoalChange, GoalProposal, GoalText, Leave, MAX_CONCURRENCY, RunKind, RunPhase, Stall,
-	Task, TaskLimits, TaskRefusal, TaskRun, TaskStatus, WaitReason,
+	Task, TaskLimits, TaskRun, TaskStatus, WaitReason,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
-
-const ROOM: Room = Room {
-	for_participants: true,
-	for_judge: true,
-};
-const NO_ROOM: Room = Room {
-	for_participants: false,
-	for_judge: true,
-};
 
 /// Two contribute, one leaves, and the other finishes with the exact result already shared.
 #[test]
@@ -119,42 +109,6 @@ fn a_task_has_room_for_its_first_participants_and_at_most_1024_runs(
 	assert_eq!(limits.validate().is_ok(), valid);
 }
 
-/// As at the start, more has to be left for work than what is kept for the judge.
-#[test]
-fn an_open_tasks_budget_changes_as_long_as_it_leaves_room_for_work() {
-	let limits = TaskLimits {
-		budget_limit_nanocredits: Some(1_000),
-		judge_headroom_nanocredits: Some(300),
-		..TaskLimits::default()
-	};
-	let (mut task, _) = task_with(limits);
-	let before = task.clone();
-	for too_low in [Some(300), Some(0), Some(-1)] {
-		let at_the_start = TaskLimits {
-			budget_limit_nanocredits: too_low,
-			..limits
-		};
-		assert_eq!(
-			task.update_budget_limit(too_low, at(1)).unwrap_err(),
-			at_the_start.validate().unwrap_err()
-		);
-	}
-	assert_eq!(task, before);
-
-	for limit in [Some(301), Some(5_000), None] {
-		task.update_budget_limit(limit, at(2)).unwrap();
-		assert_eq!(task.budget_limit_nanocredits, limit);
-	}
-	assert_eq!(
-		(task.judge_headroom_nanocredits, task.updated_at),
-		(300, at(2))
-	);
-
-	task.stop(requester(), at(3)).unwrap();
-	let too_late = task.update_budget_limit(Some(9_000), at(4)).unwrap_err();
-	assert_eq!(refusal(too_late), TaskRefusal::Closed.into());
-}
-
 #[test]
 fn only_the_requesters_consent_changes_the_goal() {
 	let (mut task, goal) = task_with(TaskLimits::default());
@@ -199,7 +153,7 @@ fn a_clarification_that_leaves_the_goal_alone_makes_no_revision() {
 	assert_eq!(task.current_goal_revision, goal.revision);
 }
 
-/// Waiting for money never looks like waiting for an outside service.
+/// Waiting for a consent never looks like waiting for an outside service.
 #[rstest]
 #[case::question(
 	WaitReason::HumanQuestion,
@@ -210,7 +164,6 @@ fn a_clarification_that_leaves_the_goal_alone_makes_no_revision() {
 	json!(["waiting_for_operation", "external_operation"])
 )]
 #[case::consent(WaitReason::Consent, json!(["waiting_for_operation", "consent"]))]
-#[case::money(WaitReason::Budget, json!(["waiting_for_operation", "budget"]))]
 fn a_waiting_run_gives_its_slot_back_says_why_and_resumes_as_itself(
 	#[case] reason: WaitReason,
 	#[case] shown_as: Value,
@@ -238,8 +191,8 @@ fn a_waiting_run_gives_its_slot_back_says_why_and_resumes_as_itself(
 fn a_run_that_no_longer_waits_has_no_reason_to() {
 	let task = task();
 	let (mut waiting, authority) = working(&task, 1, at(0));
-	let for_money = Leave::Wait(WaitReason::Budget);
-	waiting.leave(&authority, for_money, at(1)).unwrap();
+	let for_consent = Leave::Wait(WaitReason::Consent);
+	waiting.leave(&authority, for_consent, at(1)).unwrap();
 	for end in [TaskRun::stop, TaskRun::wind_down] {
 		let mut ended = waiting.clone();
 		end(&mut ended);
@@ -346,27 +299,26 @@ fn the_same_need_brings_one_helper_whoever_asks_and_however_often() {
 		Coalesced::New(_)
 	));
 
-	let joined = open[0].admit(&task, 2, ROOM, 1, id(9), at(1)).unwrap();
+	let joined = open[0].admit(&task, 2, 1, id(9), at(1)).unwrap();
 	assert!(matches!(joined, Admission::Joined(run) if run.id == id(9)));
 	assert_eq!(
-		open[0].admit(&task, 2, ROOM, 1, id(10), at(1)).unwrap(),
+		open[0].admit(&task, 2, 1, id(10), at(1)).unwrap(),
 		Admission::Already(id(9))
 	);
 }
 
 #[test]
-fn help_needs_room_in_the_task_money_and_a_slot() {
+fn help_needs_room_in_the_task_and_a_slot() {
 	let task = task();
 	let mut request = help(&task, 1, "Check the tables");
-	let mut admit = |at_work, room, slots| request.admit(&task, at_work, room, slots, id(9), at(1));
+	let mut admit = |at_work, slots| request.admit(&task, at_work, slots, id(9), at(1));
 	assert!(matches!(
-		admit(task.max_concurrency, ROOM, 5),
+		admit(task.max_concurrency, 5),
 		Err(Error::ToolRefused(_))
 	));
-	assert!(matches!(admit(1, NO_ROOM, 5), Err(Error::ToolRefused(_))));
 	// It stays eligible and counts as demand until a Slot is free.
-	assert_eq!(admit(1, ROOM, 0).unwrap(), Admission::WaitsForSlot);
-	assert!(matches!(admit(1, ROOM, 1).unwrap(), Admission::Joined(_)));
+	assert_eq!(admit(1, 0).unwrap(), Admission::WaitsForSlot);
+	assert!(matches!(admit(1, 1).unwrap(), Admission::Joined(_)));
 }
 
 #[test]
@@ -376,7 +328,7 @@ fn peers_join_until_1024_runs_are_at_work() {
 		..TaskLimits::default()
 	});
 	let mut request = help(&task, 1, "Check the tables");
-	let mut admit = |at_work| request.admit(&task, at_work, ROOM, 1, id(9), at(1));
+	let mut admit = |at_work| request.admit(&task, at_work, 1, id(9), at(1));
 	assert_eq!(
 		refusal(admit(1024).unwrap_err()),
 		HelpRefusal::AtConcurrencyLimit { limit: 1024 }.into()
@@ -396,12 +348,12 @@ fn everyone_leaving_brings_bounded_reviews_and_then_a_question_never_success() {
 	for round in 0..3 {
 		let (mut run, authority) = working(&task, 100 + round, at(0));
 		assert_eq!(
-			next_after_leaving(&task, &[run.clone()], &[], false, ROOM),
+			next_after_leaving(&task, &[run.clone()], &[], false),
 			Next::Nothing
 		);
 		retire(&mut run, &authority, at(0));
 		runs.push(run);
-		let next = next_after_leaving(&task, &runs, &[], false, ROOM);
+		let next = next_after_leaving(&task, &runs, &[], false);
 		if round < 2 {
 			assert_eq!(next, Next::Review { runs: 1 });
 			// The count lives in the Task, so no restart or replacement resets it.
@@ -413,16 +365,6 @@ fn everyone_leaving_brings_bounded_reviews_and_then_a_question_never_success() {
 		}
 	}
 	assert_eq!(task.status, TaskStatus::Active);
-	assert_eq!(
-		next_after_leaving(
-			&task_with(TaskLimits::default()).0,
-			&runs,
-			&[],
-			false,
-			NO_ROOM
-		),
-		Next::AwaitBudget
-	);
 }
 
 #[test]

@@ -3,16 +3,15 @@
 ## Workspace and Task spending
 
 Read `GET /api/workspaces/{ws}/usage` for Workspace usage. The monthly
-Workspace Budget covers all Runs, including replacements, Duty work, and
-Goal judgment. A Task can set a lower limit. Before dispatch, reserve the
-estimated maximum against both applicable limits and retain headroom for
-judgment. Settle actual usage against the original attempt. Release unused
-funds only after the outcome is known. A Work Claim expiring does not
-release a reservation.
+total covers all Runs, including replacements, Duty work, Goal judgment, and
+Dreaming. Aidash sets no money limit and reserves no money before dispatch.
+Set a spending limit in the provider account that issued the API key.
 
-Dreaming uses the same Workspace Budget. Defer it if funds or a permitted
-model Connection are unavailable. The completed Task stays closed.
-An exhausted limit cannot complete a Task.
+Aidash settles the reported cost and tokens once against the original
+Inference attempt. A Work Claim expiring does not close an attempt that
+waits for its receipt. Known costs, calls included in a plan, and calls with
+an unknown price appear separately. See
+[spending and token usage](../features/budgets.md) for the fields.
 
 ## Allocation and storage receipts
 
@@ -85,9 +84,9 @@ remain metered until physical purge under the Offering's rules, subject to the
 whole-Workspace deletion exemption above. This establishes no universal pause,
 hard provider spending cap or automatic refund.
 
-If a Connection expires or a limit blocks work, keep delivered results
+If a Connection expires or a provider limit blocks work, keep delivered results
 available to authorized readers. Report the failure without revealing
-secret values. Recheck access and spending limits before resuming.
+secret values. Recheck access and the provider account before resuming.
 [Reconcile unknown outcomes](egress.md#reconcile-an-unknown-outcome)
 before any retry. Track failed and interrupted attempts alongside completed
 attempts. See [Stripe sandbox acceptance](stripe-billing.md) for payment
@@ -120,10 +119,9 @@ Set `egress_sent_nanocredits_per_gib` and
 billionths of a US dollar. The defaults are 200,000,000 and 60,000,000
 nanocredits ($0.20 and $0.06). The gateway records forwarded bytes and their
 cost per Workspace and UTC day in `egress_usage_daily`. Replay uses the same
-cumulative checkpoints as the gateway, and unused Host reservations contribute
-zero cost. Attribute traffic to its originating Run, Task, and Workspace.
-A limit stops new paid work. Keep receipts for reconciliation after a Run
-ends.
+cumulative checkpoints as the gateway, and unused Host reservations
+contribute zero cost. Attribute traffic to its originating Run, Task, and
+Workspace. Keep receipts for reconciliation after a Run ends.
 
 For the two-week observation, retain the `egress_run_hour_sample` and
 `egress_similar_sent_transfer` log events and the associated Prometheus

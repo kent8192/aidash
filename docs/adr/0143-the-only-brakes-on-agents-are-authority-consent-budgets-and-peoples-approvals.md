@@ -49,3 +49,28 @@ ADR 0146: every other limit, on threads, connections, counts, pages or waits, na
 ## Amendment (2026-12-19, #1657)
 
 [ADR 0266](0266-script-tools-and-the-script-sdk.md): a registered Script tool declaring `agent:<name|policy>` may run or start an approved Registry Agent or a **Generated Agent** through a Generation Policy using `aidash.agent.run` or `aidash.agent.start`. The Generation Policy's bounds and no-approval mark apply unchanged: a policy requiring human approval refuses the script's request, and no second bypass around per-agent approval is introduced. Child Runs are recorded under the Script tool call without adding a Topology Participant, with no new depth or concurrency cap; cycles are refused and Budgets bound cost and JSON Schema retries.
+
+## Amendment (2026-12-30)
+
+Money Budgets are retired. This amendment replaces brake 3 above and the money Budget rules in the 2026-11-19 amendment. It also replaces every statement in another ADR that a money Budget, Soft Limit, Hard Limit or cost reservation bounds or stops work. The original text stays as the record of the earlier decision.
+
+What ends:
+
+- Money Budgets at every scope, including those of a Tenant, Workspace, Task and Duty. The monthly spending cap of an Enterprise plan ends too.
+- Soft Limits, Hard Limits and their notices.
+- The reservation of an estimated cost before a model call, and the amount held back for the Goal judge.
+- The wait for more Budget, its inbox item and the Tenant Configurator's `/budget` command.
+
+No other money limit takes their place in Aidash. For a shared API key, set the limit in the provider account that is billed. A personal subscription stops at the limits of its plan.
+
+These limits still bound the work:
+
+- The requester's authority, the other side's consent and approvals made by people, which are brakes 1, 2 and 4.
+- The cap on concurrent Runs per Task.
+- The caps on judgment attempts and review rounds per Task.
+- The cap on Slots, including the Slots of an Enterprise plan.
+- A person's stop, which takes effect during a call.
+
+Accounting stays. Aidash writes down each model call before it leaves and settles the reported cost and token usage once against that original attempt. It reports known costs, calls included in a plan and calls with an unknown price separately. [ADR 0285](0285-sharing-and-spending-follow-the-workspace.md#spending) defines these rules.
+
+As a consequence, work on a shared API key with no limit at the provider can spend any amount until one of the limits above or a person stops it. The screen that registers an API key tells the person to set the limit in the provider account.

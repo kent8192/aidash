@@ -89,11 +89,7 @@ export function furnishedWorld(): World {
   const shelf = busyTask(world);
   measure(shelf);
   const registry = world.registries[sharedTenant];
-  Object.assign(world.tenants.find(({ id }) => id === sharedTenant) ?? {}, {
-    monthly_budget_nanocredits: 40_000_000_000,
-  });
   Object.assign(world.workspaces.find(({ id }) => id === sharedId) ?? {}, {
-    monthly_budget_nanocredits: 10_000_000_000,
     dreaming_enabled: true,
   });
   world.workspaces.push(
@@ -143,7 +139,7 @@ export function furnishedWorld(): World {
       {
         task_id: taskId,
         title: "Compare three papers",
-        ...data.allowance({ limit_nanocredits: 4_000_000_000 }),
+        ...data.spending(),
       },
     ],
     attempts: [

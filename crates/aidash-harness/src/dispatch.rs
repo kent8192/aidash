@@ -1,6 +1,6 @@
 //! A paid call of a model, by Aidash's own loop or by an External Agent through the gateway.
 //!
-//! It is reserved before it leaves and settled under the same attempt, whoever holds the Run by
+//! It is written down before it leaves and settled under the same attempt, whoever holds the Run by
 //! then. Both ends are recorded.
 use aidash_application::{
 	Error, Result,
@@ -35,7 +35,7 @@ pub(crate) fn begin(
 		state.reserve_inference(new, route, now)?,
 		Reserved::Fresh(_)
 	) {
-		return Err(Error::Conflict("inference was already reserved".into()));
+		return Err(Error::Conflict("inference was already begun".into()));
 	}
 	state.record_activity(
 		auth.task_id,

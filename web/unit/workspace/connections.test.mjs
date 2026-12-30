@@ -7,10 +7,18 @@ import {
   newConnection,
   newModel,
   parseList,
+  providerLimitNote,
   scopeOf,
   workingConnections,
 } from "../../src/connections/model.ts";
 import { connection, uuid } from "../../tests/workspace-data.ts";
+
+test("a key's field says where a spending limit is set, in both languages", () => {
+  assert.deepEqual(providerLimitNote, {
+    "en-US": "Set any spending limit in your provider account.",
+    "ja-JP": "利用上限はプロバイダ側で設定してください。",
+  });
+});
 
 test("a destination is one host, never a wildcard, scheme or path", () => {
   for (const host of [

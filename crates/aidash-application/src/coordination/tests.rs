@@ -7,12 +7,12 @@ use crate::{
 use aidash_domain::{
 	AgentEngine, BoardEntryKind, CandidateStatus, RunPhase, WaitReason,
 	artifact::NewArtifact,
-	budgets::{NewReservation, Purpose, ReservationState, Reserved},
+	budgets::{Charge, NewReservation, Payment, Purpose, ReservationState, Reserved},
 	candidate::{AfterAnswer, GapAnswer, Submission, Submitted},
 	ids::GoalRevision,
 	judgment::{Applied, AttemptState, Verdict},
 	message::NewMessage,
-	notice::NoticeKind,
+	notice::{Interrupt, NoticeKind},
 	scaling::{SlotFacts, WorkerDemand},
 	task::{
 		GoalText, Leave, Stall, TaskLimits,
@@ -23,9 +23,9 @@ use aidash_domain::{
 use chrono::Duration;
 use serde_json::json;
 
-mod budgets;
 mod engines;
 mod monitoring;
+mod spending;
 mod wakeups;
 
 const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
@@ -49,19 +49,14 @@ fn accepted() -> Verdict {
 		reason: "Checked all pages.".into(),
 	}
 }
-fn charge(
-	ws: &WorkspaceState,
-	authority: RunAuthority,
-	purpose: Purpose,
-	amount: i64,
-) -> NewReservation {
+fn charge(ws: &WorkspaceState, authority: RunAuthority, purpose: Purpose) -> NewReservation {
 	NewReservation {
 		attempt_id: Uuid::new_v4().into(),
 		tenant_id: ws.tenant.id,
 		authority,
 		purpose,
 		request_digest: "b".repeat(64),
-		estimate_nanocredits: amount,
+		payment: Payment::Metered,
 	}
 }
 /// What KEDA reads if this is the only Workspace and no Worker is up.
@@ -105,7 +100,10 @@ fn a_peer_finishes_with_the_retired_authors_exact_version() {
 		files_manifest: None,
 	};
 	let first = ws.publish(author, report(1), None, NOW).unwrap();
-	let paid = charge(&ws, author, Purpose::Participant, 10);
+	let paid = NewReservation {
+		payment: Payment::Included,
+		..charge(&ws, author, Purpose::Participant)
+	};
 	let route = InferenceRoute {
 		model: "primary".into(),
 		connection_id: None,
@@ -151,14 +149,13 @@ fn a_peer_finishes_with_the_retired_authors_exact_version() {
 		vec![paid.attempt_id]
 	);
 	assert!(ws.reconcile_stale_dispatches(NOW).unwrap().is_empty());
-	assert_eq!(ws.spending(NOW).reserved_nanocredits, 10);
-	let report = ReportedUsage {
+	assert_eq!(
+		ws.reservations[&paid.attempt_id].state,
+		ReservationState::Unknown
+	);
+	let late = |n| ReportedUsage {
 		input_tokens: Some(13),
 		cache_read_tokens: Some(8),
-		..Default::default()
-	};
-	assert!(!ws.record_usage(paid.attempt_id, report, NOW).unwrap());
-	let late = |n| ReportedUsage {
 		output_tokens: Some(n),
 		cost: Some(ProviderCost {
 			nanocredits: 7,
@@ -178,7 +175,7 @@ fn a_peer_finishes_with_the_retired_authors_exact_version() {
 		),
 		(Some(13), Some(8), Some(4))
 	);
-	assert_eq!(ws.spending(NOW).settled_nanocredits, 7);
+	assert_eq!(ws.spending(NOW).spent_nanocredits, 7);
 	assert_eq!(ws.reservations[&paid.attempt_id].run_id, author.run_id);
 }
 
@@ -278,16 +275,16 @@ fn human_partial_acceptance_and_a_retry_cannot_bypass_the_judge_limit() {
 	let id = new.id;
 	ws.submit(worker, new, NOW).unwrap();
 	let auth = judge(&mut ws, task);
-	let call = charge(&ws, auth, Purpose::GoalJudge, 8);
+	let call = charge(&ws, auth, Purpose::GoalJudge);
 	ws.reserve(call.clone(), NOW).unwrap();
 	ws.release_unsent(call.attempt_id, NOW).unwrap();
-	let second = charge(&ws, auth, Purpose::GoalJudge, 8);
+	let second = charge(&ws, auth, Purpose::GoalJudge);
 	ws.reserve(second.clone(), NOW).unwrap();
 	assert!(matches!(
 		ws.reserve(second.clone(), NOW).unwrap(),
 		Reserved::Recovered(ReservationState::Dispatched)
 	));
-	ws.settle(second.attempt_id, 6, NOW).unwrap();
+	ws.settle(second.attempt_id, Some(6), NOW).unwrap();
 	let question = Verdict::NeedsHuman {
 		question: "Which edition?".into(),
 		reason: "Only one edition is accessible.".into(),
@@ -328,14 +325,12 @@ fn human_partial_acceptance_and_a_retry_cannot_bypass_the_judge_limit() {
 }
 
 #[test]
-fn help_coalesces_and_a_specialist_shares_access_and_judgment_headroom() {
+fn help_coalesces_and_a_specialist_shares_access_and_room_for_runs() {
 	let (mut ws, runs) = participants(2, NOW);
 	let (a, b) = (runs[0], runs[1]);
 	let id = a.task_id;
 	let engine = ws.engine(&ws.tasks[&id].runs[&a.run_id]).unwrap();
 	let t = ws.task_mut(id).unwrap();
-	t.task.budget_limit_nanocredits = Some(30);
-	t.task.judge_headroom_nanocredits = 10;
 	t.task.max_concurrency = 3;
 	let agent = AgentRef {
 		agent_id: "reader-specialist".into(),
@@ -378,16 +373,16 @@ fn help_coalesces_and_a_specialist_shares_access_and_judgment_headroom() {
 	ws.submit(a, submit("draft"), NOW).unwrap();
 	ws.leave(a, Leave::Retire, NOW).unwrap();
 	let judge = judge(&mut ws, id);
-	let work = charge(&ws, specialist, Purpose::Participant, 20);
-	ws.reserve(work, NOW).unwrap();
-	let more = charge(&ws, b, Purpose::Participant, 1);
-	assert!(matches!(
-		ws.reserve(more, NOW),
-		Err(Error::BudgetExhausted { .. })
-	));
-	let judgment = charge(&ws, judge, Purpose::GoalJudge, 10);
-	ws.reserve(judgment, NOW).unwrap();
-	assert_eq!(ws.spending(NOW).reserved_nanocredits, 30);
+	for (auth, purpose) in [
+		(specialist, Purpose::Participant),
+		(b, Purpose::Participant),
+		(judge, Purpose::GoalJudge),
+	] {
+		let call = charge(&ws, auth, purpose);
+		ws.reserve(call, NOW).unwrap();
+	}
+	let posing = charge(&ws, specialist, Purpose::GoalJudge);
+	assert!(ws.reserve(posing, NOW).is_err(), "a role is not a choice");
 }
 
 #[test]
@@ -544,32 +539,6 @@ fn each_wake_reason_is_visible_at_zero_workers_without_counting_a_run_twice() {
 }
 
 #[test]
-fn waiting_for_the_estimate_creates_demand_only_when_it_fits() {
-	let (mut ws, runs) = participants(1, NOW);
-	let a = runs[0];
-	let by = ws.tenant.owner_identity_id;
-	let limit = |amount| crate::workspaces::Settings {
-		monthly_budget_nanocredits: Some(Some(amount)),
-		..Default::default()
-	};
-	let held = ws.tasks[&a.task_id].task.judge_headroom_nanocredits;
-	ws.change_settings(by, limit(held + 6), NOW).unwrap();
-	ws.wait_budget(a, 7, NOW).unwrap();
-	assert_eq!(ws.actionable_units(NOW).unwrap().released_waits, 0);
-	let take = |s: &mut WorkspaceState| {
-		s.acquire(a.task_id, a.run_id, "resuming", Duration::minutes(1), NOW)
-	};
-	assert!(matches!(take(&mut ws), Err(Error::BudgetExhausted { .. })));
-	ws.change_settings(by, limit(held + 7), NOW).unwrap();
-	assert_eq!(ws.actionable_units(NOW).unwrap().released_waits, 1);
-	let next = take(&mut ws).unwrap();
-	assert_eq!(next.run_id, a.run_id);
-	assert!(next.generation > a.generation);
-	assert_eq!(ws.actionable_units(NOW).unwrap().released_waits, 0);
-	assert!(ws.admit(a, NOW).is_err());
-}
-
-#[test]
 fn a_task_cannot_pin_another_tasks_local_specialist_before_a_person_saves_it() {
 	let (mut ws, runs) = participants(1, NOW);
 	let person = ws.tenant.owner_identity_id;
@@ -611,26 +580,20 @@ fn a_task_cannot_pin_another_tasks_local_specialist_before_a_person_saves_it() {
 	);
 }
 
+/// Whoever stops the last Run does not bring the next one, so the next look at the Task does.
 #[test]
-fn a_new_month_releases_a_deferred_review_without_double_counting() {
+fn a_task_that_lost_its_last_run_to_an_interrupt_is_reviewed_once() {
 	let (mut ws, runs) = participants(1, NOW);
 	let auth = runs[0];
-	let held = ws.tasks[&auth.task_id].task.judge_headroom_nanocredits;
-	ws.workspace.monthly_budget_nanocredits = Some(held + 1);
-	let debit = charge(&ws, auth, Purpose::Participant, 1);
-	ws.reserve(debit.clone(), NOW).unwrap();
-	ws.settle(debit.attempt_id, 1, NOW).unwrap();
-	ws.leave(auth, Leave::Retire, NOW).unwrap();
-	assert_eq!(ws.actionable_units(NOW).unwrap().released_waits, 0);
-	let then = NOW + Duration::days(31);
-	assert_eq!(ws.actionable_units(then).unwrap().released_waits, 1);
+	ws.interrupt(auth, Interrupt::AccessLost, NOW).unwrap();
+	assert_eq!(ws.actionable_units(NOW).unwrap().released_waits, 1);
 	let review = ws
-		.acquire_next("next", Duration::minutes(1), then)
+		.acquire_next("next", Duration::minutes(1), NOW)
 		.unwrap()
 		.unwrap();
 	assert_ne!(review.run_id, auth.run_id);
 	assert_eq!(ws.tasks[&auth.task_id].task.all_retired_review_rounds, 1);
-	let units = ws.actionable_units(then).unwrap();
+	let units = ws.actionable_units(NOW).unwrap();
 	assert_eq!(
 		(units.released_waits, units.active_runs, units.ready_runs),
 		(0, 1, 0)

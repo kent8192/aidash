@@ -4,7 +4,7 @@ use crate::{
 	Store,
 	database::test_root,
 	http,
-	testing::{hire, workspace},
+	testing::{hire, rival, workspace},
 };
 use aidash_application::{
 	OutsideTx,
@@ -18,8 +18,8 @@ use aidash_domain::{
 	WorkspaceId,
 	duties::{Definition, Schedule, Trigger},
 	identity::Principal,
-	ids::IdentityId,
-	task::{GoalText, Leave, NewTask, TaskLimits, WaitReason},
+	ids::{IdentityId, TaskId},
+	task::{AgentRef, GoalText, Leave, NewTask, TaskLimits, WaitReason},
 };
 use aidash_harness::execution::terminal;
 use chrono::Duration;
@@ -110,7 +110,6 @@ async fn scheduled_duty(
 				filter_script_tool_id: None,
 				coalesce_by_key: false,
 				initial_participants: 1,
-				budget_limit_nanocredits: None,
 			};
 			let id = state.draft_duty(Principal::Person(person), definition.clone(), earlier)?;
 			state.enable_duty(person, id, &definition, earlier)?;
@@ -318,4 +317,63 @@ async fn demand_reaches_1024_slots_and_stops_there() {
 		assert!(store.pool.usage().max < 1_024);
 	})
 	.await;
+}
+
+async fn begin(
+	store: &Store,
+	outside: &mut OutsideTx,
+	ws: WorkspaceId,
+	requester: IdentityId,
+	agent: &AgentRef,
+	runs: u16,
+) -> TaskId {
+	let agent = agent.clone();
+	store
+		.transact(outside, ws, |state, now| {
+			let new = NewTask {
+				id: Uuid::new_v4().into(),
+				workspace_id: ws,
+				requester,
+				title: "Read reports".into(),
+				goal: GoalText::parse("Find the main results.")?,
+				limits: TaskLimits {
+					initial_participants: runs,
+					max_concurrency: runs,
+					..Default::default()
+				},
+				duty_event_id: None,
+			};
+			state.start_task(new, &[agent], now)
+		})
+		.await
+		.unwrap()
+}
+
+/// Regression: every poll of KEDA and every pass of a Worker waited for whoever changed something
+/// in the Tenant. KEDA gave up, and the Workers it could not count were taken away.
+#[tokio::test]
+async fn worker_demand_and_actionable_do_not_block_on_a_locked_tenant() {
+	let (_database, store, ws, person) = workspace().await;
+	test_root(async |outside| {
+		let agent = hire(&store, outside, ws, "reporter", "Summarize the report.").await;
+		begin(&store, outside, ws, person, &agent, 2).await;
+	})
+	.await;
+	let rival = rival(&store, ws).await;
+
+	test_root(async |outside| {
+		let limit = std::time::Duration::from_secs(2);
+		let demand = tokio::time::timeout(limit, store.worker_demand(outside))
+			.await
+			.expect("the demand waited for the lock")
+			.unwrap();
+		assert_eq!((demand.ready_runs, demand.demand_slots), (2, 2));
+		let work = tokio::time::timeout(limit, store.actionable(outside))
+			.await
+			.expect("the Worker waited for the lock")
+			.unwrap();
+		assert_eq!(work, [ws]);
+	})
+	.await;
+	rival.rollback().await.unwrap();
 }

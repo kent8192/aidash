@@ -10,9 +10,8 @@ use crate::{
 	tenants::{TenantDirectory, TenantState},
 };
 use aidash_domain::{
-	BoardEntryKind, CandidateStatus, Duty, ExactCall, RunAlertKind, RunId, RunPhase, Task, TaskId,
+	BoardEntryKind, CandidateStatus, Duty, ExactCall, RunAlertKind, RunId, Task, TaskId,
 	TaskStatus, TenantId, WaitReason, WorkspaceId,
-	budgets::Purpose,
 	duties::{DutyStatus, EventOutcome},
 	ids::IdentityId,
 	judgment::{AttemptState, Verdict},
@@ -39,8 +38,6 @@ pub enum InboxItemKind {
 	JudgeQuestion,
 	/// A Task has used up its judgments or reviews.
 	LimitReached,
-	/// A Budget has no room for the next call of a Task.
-	BudgetExhausted,
 	/// A Duty has to be reviewed, taken over or repaired.
 	DutyAttention,
 	/// A Connection needs its key or its sign-in again.
@@ -189,9 +186,6 @@ impl WorkspaceState {
 			if is_limited {
 				add(InboxItemKind::LimitReached, state.pause_notice());
 			}
-			if let Some(waiting) = self.lack_of_money(state, now) {
-				add(InboxItemKind::BudgetExhausted, waiting);
-			}
 		}
 		for alert in self.run_alerts(person, now)? {
 			if alert.may_act && !alert.acknowledged {
@@ -233,37 +227,6 @@ impl WorkspaceState {
 			summary,
 			created_at,
 		}
-	}
-
-	/// The refusal that keeps a Run of the Task, or its next review, from starting.
-	fn lack_of_money(&self, state: &TaskState, now: DateTime<Utc>) -> Option<Waiting> {
-		let task = &state.task;
-		if task.status != TaskStatus::Active {
-			return None;
-		}
-		let mut left: Vec<_> = state
-			.runs
-			.values()
-			.filter(|run| !run.phase.has_ended())
-			.collect();
-		left.sort_by_key(|run| (run.last_progress_at, run.id));
-		let (since, refusal) = if left.is_empty() {
-			let refusal = self
-				.budgets(task, now)
-				.admit(Purpose::Participant, 1)
-				.err()?;
-			(task.updated_at, refusal.to_string())
-		} else {
-			left.into_iter()
-				.filter(|run| {
-					run.phase == RunPhase::Ready || state.budget_waits.contains_key(&run.id)
-				})
-				.find_map(|run| {
-					let refusal = self.check_budget(run, now).err()?;
-					Some((run.last_progress_at, refusal.words()))
-				})?
-		};
-		Some((task.id.get(), refusal, since))
 	}
 
 	/// Why a Duty does not work, if `by` is somebody who can do something about it.

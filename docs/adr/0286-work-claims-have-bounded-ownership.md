@@ -59,7 +59,7 @@ Ownership is separate from the ability to execute a Run. A Pod can
 disappear while a Run is still recoverable. Resume with the same claim
 only if it is still valid. Expiration allows reassignment without granting
 a new right to send an external operation. Preserve the original operation
-record, applicable approvals and cost reservations until the outcome has
+record, applicable approvals and any unsettled charge until the outcome has
 been reconciled.
 
 ## One record for each external action
@@ -98,7 +98,7 @@ Local file recovery in ADR 0258 remains a separate case.
    work or supply a verifiable receipt. A human report of non-delivery,
    a timeout, an absent search result or an idempotency declaration
    cannot mark the call unsent or authorize a resend. Keep the outcome
-   unknown, the receipt history intact and the reservation open until
+   unknown, the receipt history intact and the operation open until
    reconciled. Only dependent work waits. Unrelated work can continue.
 
 ## Checks

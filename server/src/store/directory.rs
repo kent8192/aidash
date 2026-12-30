@@ -13,7 +13,6 @@ fn decode(row: scope::IdentityTenant, person: IdentityId) -> Result<(Tenant, Ten
 			label: row.label,
 			kind: row.kind.parse()?,
 			owner_identity_id: row.owner_identity_id.into(),
-			monthly_budget_nanocredits: row.monthly_budget_nanocredits,
 			created_at: row.created_at,
 			updated_at: row.updated_at,
 		},

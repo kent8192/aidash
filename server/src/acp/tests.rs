@@ -6,10 +6,10 @@ use crate::{
 	models::{RunActivities, RunActivityContents},
 	testing::{connect, in_tenant, tenant_of, workspace},
 };
-use aidash_application::registry::{INFERENCE, UNPRICED};
+use aidash_application::registry::INFERENCE;
 use aidash_domain::{
 	AgentEngine, RunPhase,
-	budgets::ReservationState,
+	budgets::{Charge, Payment},
 	identity::Principal,
 	ids::{IdentityId, TaskId},
 	memory::NoteContent,
@@ -643,7 +643,7 @@ async fn each_token_opens_only_its_own_door_and_each_model_request_is_paid_once(
 	let spent = async || {
 		state(&store, ws, |state, now| {
 			let spending = state.spending(now);
-			Ok((spending.reserved_nanocredits, spending.settled_nanocredits))
+			Ok((spending.spent_nanocredits, spending.unknown_cost_calls))
 		})
 		.await
 	};
@@ -657,7 +657,12 @@ async fn each_token_opens_only_its_own_door_and_each_model_request_is_paid_once(
 	);
 	let admitted = ask(admission(&model_token, Some(attempt))).await;
 	assert_eq!(admitted["answer"], "admitted");
-	assert_eq!(spent().await, (UNPRICED, 0));
+	let written = state(&store, ws, move |state, _| {
+		let row = &state.reservations[&attempt];
+		Ok((row.payment, row.charge()))
+	});
+	assert_eq!(written.await, (Payment::Metered, Charge::Pending));
+	assert_eq!(spent().await, (0, 0), "nobody knows yet what it costs");
 
 	let outcome = UsageOutcome::Completed(ReportedUsage {
 		input_tokens: Some(1_200),
@@ -676,15 +681,15 @@ async fn each_token_opens_only_its_own_door_and_each_model_request_is_paid_once(
 	});
 	for _ in 0..2 {
 		assert_eq!(ask(settle.clone()).await["answer"], "done");
-		assert_eq!(spent().await, (0, 4_200_000));
+		assert_eq!(spent().await, (4_200_000, 0));
 	}
-	// Without the key of the Connection nothing leaves, and what was reserved is free again.
+	// Without the key of the Connection nothing leaves, so it costs nothing.
 	let unsent = ModelCall::Inference(Uuid::new_v4().into());
 	let refusal = gateway::local(store.clone())
 		.admit_external_agent_gateway(pod.operation, ModelApi::Anthropic, &model_token, unsent)
 		.await;
 	assert!(matches!(refusal, Err(app::Error::Invalid(why)) if why == "secret_unavailable"));
-	assert_eq!(spent().await, (0, 4_200_000));
+	assert_eq!(spent().await, (4_200_000, 0));
 	let of_nobody = json!({
 		"ask": "settle", "authority": admitted["authority"], "attempt": Uuid::new_v4(),
 		"outcome": {"state": "unknown"},
@@ -692,8 +697,10 @@ async fn each_token_opens_only_its_own_door_and_each_model_request_is_paid_once(
 	assert_eq!(ask(of_nobody).await["answer"], "forbidden");
 	state(&store, ws, move |state, _| {
 		assert_eq!(
-			state.reservations[&attempt].state,
-			ReservationState::Completed
+			state.reservations[&attempt].charge(),
+			Charge::Known {
+				nanocredits: 4_200_000
+			}
 		);
 		assert_eq!(state.inference_usage[&attempt].input_tokens, Some(1_200));
 		Ok(())

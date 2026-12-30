@@ -32,7 +32,10 @@ fn told(ws: &WorkspaceState, now: DateTime<Utc>) -> Vec<(RunAlertKind, Option<St
 }
 
 fn calls_model(ws: &mut WorkspaceState, auth: RunAuthority, now: DateTime<Utc>) -> AttemptId {
-	let new = charge(ws, auth, Purpose::Participant, 0);
+	let new = NewReservation {
+		payment: aidash_domain::budgets::Payment::Included,
+		..charge(ws, auth, Purpose::Participant)
+	};
 	let id = new.attempt_id;
 	let route = InferenceRoute {
 		model: "primary".into(),
@@ -116,12 +119,12 @@ fn a_model_is_overdue_until_it_answers() {
 	assert_eq!(alert.engine_kind, HarnessKind::InternalModel);
 	assert_eq!(alert.id, RunAlertKind::ModelReplyOverdue.id(run));
 
-	ws.settle(attempt, 0, due).unwrap();
+	ws.settle(attempt, Some(0), due).unwrap();
 	assert!(told(&ws, due).is_empty());
 	assert_eq!(detail(&ws), None);
 }
 
-/// A person, money, a time that is set and a full Task all have their own place to show.
+/// A person, a time that is set and a full Task all have their own place to show.
 #[rstest]
 #[case::question(|ws: &mut WorkspaceState, auth: RunAuthority| ws.leave(auth, Leave::Wait(WaitReason::HumanQuestion), NOW), None, None)]
 #[case::consent(|ws: &mut WorkspaceState, auth: RunAuthority| ws.leave(auth, Leave::Wait(WaitReason::Consent), NOW), None, None)]
@@ -133,7 +136,6 @@ fn a_model_is_overdue_until_it_answers() {
 	None,
 	None
 )]
-#[case::money(|ws: &mut WorkspaceState, auth: RunAuthority| ws.wait_budget(auth, 1, NOW), None, None)]
 #[case::retry(
 	|ws: &mut WorkspaceState, auth: RunAuthority| ws.wait_model_retry(auth, Duration::minutes(1), NOW),
 	None,

@@ -217,9 +217,11 @@ pub struct ConfiguratorMessages {
 	#[field(field_type = "text", null = true)]
 	pub engine: Option<String>,
 	#[field(null = true)]
-	pub reserved_nanocredits: Option<i64>,
+	pub spent_nanocredits: Option<i64>,
 	#[field(null = true)]
-	pub settled_nanocredits: Option<i64>,
+	pub unknown_cost_calls: Option<i64>,
+	#[field(null = true)]
+	pub included_calls: Option<i64>,
 	#[field(null = true)]
 	pub input_tokens: Option<i64>,
 	#[field(null = true)]

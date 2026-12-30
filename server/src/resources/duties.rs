@@ -27,7 +27,6 @@ fn duty(row: Duties) -> Result<Duty> {
 				.initial_participants
 				.try_into()
 				.map_err(|_| Error::Internal("Invalid Duty participant count".into()))?,
-			budget_limit_nanocredits: row.budget_limit_nanocredits,
 		},
 		status: row.status.parse()?,
 		stop_reason: row.stop_reason,
@@ -198,7 +197,6 @@ fn duty_row(state: &WorkspaceState, meta: &Metadata, duty: &Duty) -> Duties {
 		filter_script_tool_id: def.filter_script_tool_id,
 		coalesce_by_key: def.coalesce_by_key,
 		initial_participants: def.initial_participants.into(),
-		budget_limit_nanocredits: def.budget_limit_nanocredits,
 		status: duty.status.to_string(),
 		stop_reason: duty.stop_reason.clone(),
 		next_due_at: duty.next_due_at,

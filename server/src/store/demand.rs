@@ -1,5 +1,8 @@
-//! Only discovery crosses Workspace boundaries. Re-evaluate admission under
-//! each Workspace lock with the same rules the Worker will use on acquisition.
+//! What waits for a Worker, over all Workspaces.
+//!
+//! KEDA and every Worker ask every few seconds, so a scan takes no lock and writes nothing: nobody
+//! who changes a Workspace holds it up. Its answer may be out of date at once. Nothing starts by it,
+//! since acquisition decides again under the locks. Only ids and numbers leave the System scope.
 use super::*;
 use crate::database::scope::SystemScan;
 use aidash_application::{coordination::RunCensus, ports::WorkerScan};
@@ -19,6 +22,31 @@ fn in_order(mut work: Vec<(WorkspaceId, ActionableUnits)>) -> Vec<WorkspaceId> {
 		.collect()
 }
 
+/// What `look` sees in `ws`, or `None` if it was deleted after the scan found it.
+async fn look_at<T>(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	look: impl Fn(&WorkspaceState, DateTime<Utc>) -> app::Result<T>,
+) -> app::Result<Option<T>> {
+	let mut looks = 1;
+	let state = loop {
+		match Box::pin(load(tx, ws)).await.map_err(app::Error::from) {
+			Ok((state, _)) => break state,
+			Err(app::Error::NotFound(what)) if ["Workspace", "Tenant"].contains(&&*what) => {
+				return Ok(None);
+			}
+			// A commit came between the tables. Every statement sees what is committed by then.
+			Err(error) if looks < UNLOCKED_READS && is_torn(&error) => {
+				tracing::debug!(workspace = %ws, %error, "a commit came between the parts of a scan");
+				looks += 1;
+			}
+			Err(error) => return Err(error),
+		}
+	};
+	let now = clock(tx).await?;
+	Ok(Some(look(&state, now)?))
+}
+
 impl Store {
 	/// What `look` sees in each Workspace of the deployment.
 	async fn scan<T: Send + 'static>(
@@ -28,10 +56,10 @@ impl Store {
 		look: impl Fn(&WorkspaceState, DateTime<Utc>) -> app::Result<T> + Copy + Send,
 	) -> app::Result<Vec<(WorkspaceId, T)>> {
 		let scope = DatabaseScope::System(scan);
-		let ids = self
+		let found = self
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
-				// orm-query-exception: DISTINCT scheduler keys across the three sources. No content leaves System scope.
+				// orm-query-exception: DISTINCT scheduler keys across the three sources.
 				let mut ids = BTreeSet::new();
 				for table in ["tasks", "duties", "uploads"] {
 					let (sql, args) = Query::select()
@@ -45,22 +73,15 @@ impl Store {
 						ids.insert(WorkspaceId::from(row.get::<Uuid>("workspace_id")?));
 					}
 				}
-				Ok(ids)
+				let mut found = Vec::with_capacity(ids.len());
+				for ws in ids {
+					if let Some(row) = look_at(tx, ws, look).await? {
+						found.push((ws, row));
+					}
+				}
+				Ok(found)
 			})
 			.await?;
-		let mut found = Vec::with_capacity(ids.len());
-		for ws in ids {
-			// The same transaction as the one that acquires, so that both see the same Budget.
-			match self
-				.transact(outside, ws, move |state, now| look(state, now))
-				.await
-			{
-				Ok(row) => found.push((ws, row)),
-				// It was deleted after the scan.
-				Err(app::Error::NotFound(what)) if ["Workspace", "Tenant"].contains(&&*what) => {}
-				Err(error) => return Err(error),
-			}
-		}
 		Ok(found)
 	}
 	pub async fn actionable(&self, outside: &mut OutsideTx) -> app::Result<Vec<WorkspaceId>> {

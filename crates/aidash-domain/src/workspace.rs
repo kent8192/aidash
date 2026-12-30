@@ -37,9 +37,6 @@ pub struct Workspace {
 	pub created_by: IdentityId,
 	/// Whether finished Tasks are turned into Memory notes (ADR 0285).
 	pub dreaming_enabled: bool,
-	/// What all Runs of the Workspace may spend in a calendar month, inside the Tenant's own limit;
-	/// `None` sets no lower one.
-	pub monthly_budget_nanocredits: Option<i64>,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 }
@@ -64,7 +61,6 @@ impl Workspace {
 			created_by: by.identity_id(),
 			// People of a Shared Tenant learn from each other only once an Administrator says so.
 			dreaming_enabled: by.kind() == TenantKind::Personal,
-			monthly_budget_nanocredits: None,
 			created_at: now,
 			updated_at: now,
 		})
@@ -110,18 +106,6 @@ impl Workspace {
 	) -> Result<()> {
 		by.require_administrator(self.tenant_id)?;
 		self.dreaming_enabled = enabled;
-		self.updated_at = now;
-		Ok(())
-	}
-
-	pub fn set_monthly_budget(
-		&mut self,
-		by: TenantAccess,
-		nanocredits: Option<i64>,
-		now: DateTime<Utc>,
-	) -> Result<()> {
-		by.require_administrator(self.tenant_id)?;
-		self.monthly_budget_nanocredits = crate::budgets::limit(nanocredits)?;
 		self.updated_at = now;
 		Ok(())
 	}

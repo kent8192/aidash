@@ -33,7 +33,7 @@ pub enum Schedule {
 
 impl Schedule {
 	/// Checks the trigger. There is no minimum gap between fire times
-	/// (#1012): a Budget, not a count, bounds what a Duty spends.
+	/// (#1012), and no amount stops a Duty (ADR 0285).
 	pub fn validate(&self, now: DateTime<Utc>) -> Result<()> {
 		match self {
 			Self::Interval { every_seconds } => {

@@ -16,7 +16,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// PATCH distinguishes an absent property from a present null, which only a limit can take.
+/// PATCH leaves an absent property as it is. A present null is not the same, and refused.
 pub(crate) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 	d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -148,7 +148,6 @@ pub(super) async fn view(
 struct Create {
 	label: String,
 	slug: Option<TenantSlug>,
-	monthly_budget_nanocredits: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -156,8 +155,6 @@ struct Create {
 struct Patch {
 	#[serde(default, deserialize_with = "present")]
 	label: Option<String>,
-	#[serde(default, deserialize_with = "present")]
-	monthly_budget_nanocredits: Option<Option<i64>>,
 }
 
 #[derive(Deserialize)]
@@ -183,7 +180,6 @@ struct Open {
 	#[serde(default = "open")]
 	access_mode: WorkspaceAccessMode,
 	dreaming_enabled: Option<bool>,
-	monthly_budget_nanocredits: Option<i64>,
 	/// Nothing is in a new Workspace yet, so its maker has nothing to accept.
 	#[serde(default = "yes")]
 	history_disclosure_accepted: bool,
@@ -231,7 +227,6 @@ pub(super) async fn handle(
 			let new = NewTenant {
 				label: new.label,
 				slug: new.slug,
-				monthly_budget_nanocredits: new.monthly_budget_nanocredits,
 			};
 			let (tenant, first) =
 				service::create_shared(outside, store, person, new, Utc::now()).await?;
@@ -257,11 +252,7 @@ pub(super) async fn handle(
 		}
 		("PATCH", []) => {
 			let patch: Patch = serde_json::from_slice(&req.body)?;
-			let settings = TenantSettings {
-				label: patch.label,
-				monthly_budget_nanocredits: patch.monthly_budget_nanocredits,
-			};
-			// More room lets the Runs go on that waited for it, which the next scan notices.
+			let settings = TenantSettings { label: patch.label };
 			store
 				.transact_tenant(outside, id, move |state, now| {
 					state.change_settings(person, settings, now)
@@ -324,7 +315,6 @@ pub(super) async fn handle(
 				slug: new.slug,
 				access_mode: new.access_mode,
 				dreaming_enabled: new.dreaming_enabled,
-				monthly_budget_nanocredits: new.monthly_budget_nanocredits,
 				member_ids: BTreeSet::new(),
 				history_disclosure_accepted: new.history_disclosure_accepted,
 			};

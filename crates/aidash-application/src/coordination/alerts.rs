@@ -134,8 +134,8 @@ impl WorkspaceState {
 			.collect()
 	}
 
-	/// What `run` waits for, if that is neither a person, nor money, nor a time that is set, nor
-	/// room in its own Task.
+	/// What `run` waits for, if that is neither a person, nor a time that is set, nor room in its
+	/// own Task.
 	fn other_wait(
 		&self,
 		state: &TaskState,
@@ -144,15 +144,13 @@ impl WorkspaceState {
 	) -> Option<&'static str> {
 		match run.phase {
 			RunPhase::Ready => (state.has_room(run.id, now)
-				&& self.check_access(state.task.id, run.id).is_ok()
-				&& self.check_budget(run, now).is_ok())
+				&& self.check_access(state.task.id, run.id).is_ok())
 			.then_some(RunWaitDetail::WorkerSlot.as_str()),
 			RunPhase::WaitingForOperation => {
 				let is_excluded = matches!(
 					run.wait_reason,
-					Some(WaitReason::HumanQuestion | WaitReason::Consent | WaitReason::Budget)
-				) || state.budget_waits.contains_key(&run.id)
-					|| state.retry_waits.contains_key(&run.id)
+					Some(WaitReason::HumanQuestion | WaitReason::Consent)
+				) || state.retry_waits.contains_key(&run.id)
 					|| state.operation_needs_a_person(run.id);
 				(!is_excluded).then(|| {
 					if state.is_unbound(run.id) {

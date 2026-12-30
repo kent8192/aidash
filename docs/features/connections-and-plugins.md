@@ -47,7 +47,7 @@ the first request was never sent and current access and consent still hold.
 If the outcome remains unknown, a person can attach a verifiable receipt
 to that operation or stop dependent work. A report that the notification
 never arrived, a timeout, or an empty search cannot authorize a resend.
-The reservation stays open until reconciliation. Unrelated work continues.
+The operation stays open until reconciliation. Unrelated work continues.
 
 ## Testing and enabling a Plugin
 

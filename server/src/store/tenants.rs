@@ -3,7 +3,6 @@
 use super::*;
 use crate::database::{postgres_timestamp, scope};
 use aidash_application::{
-	coordination::Spending,
 	ports::TenantRepository,
 	tenants::{InvitationRecord, TenantState},
 };
@@ -24,7 +23,6 @@ pub(super) fn tenant_row(tenant: &Tenant) -> Tenants {
 		label: tenant.label.clone(),
 		kind: tenant.kind.to_string(),
 		owner_identity_id: tenant.owner_identity_id.get(),
-		monthly_budget_nanocredits: tenant.monthly_budget_nanocredits,
 		created_at: tenant.created_at,
 		updated_at: tenant.updated_at,
 	}
@@ -49,7 +47,6 @@ pub(super) fn workspace_row(workspace: &Workspace) -> Workspaces {
 		access_mode: workspace.access_mode.to_string(),
 		created_by: workspace.created_by.get(),
 		dreaming_enabled: workspace.dreaming_enabled,
-		monthly_budget_nanocredits: workspace.monthly_budget_nanocredits,
 		created_at: workspace.created_at,
 		updated_at: workspace.updated_at,
 	}
@@ -170,7 +167,6 @@ pub(super) async fn read_workspaces(
 				access_mode: row.access_mode.parse()?,
 				created_by: row.created_by.into(),
 				dreaming_enabled: row.dreaming_enabled,
-				monthly_budget_nanocredits: row.monthly_budget_nanocredits,
 				created_at: row.created_at,
 				updated_at: row.updated_at,
 			};
@@ -238,18 +234,7 @@ fn invitation_row(record: &InvitationRecord) -> Result<TenantInvitations> {
 	})
 }
 
-/// What the whole Tenant counts in the month of `now`. Its row has to be locked.
-pub(super) async fn spending(tx: &mut Tx, now: DateTime<Utc>) -> Result<Spending> {
-	let month = BudgetMonth::of(now);
-	let sum = scope::sum_month(tx, month.starts_at(), month.ends_at()).await?;
-	Ok(Spending {
-		settled_nanocredits: sum.settled_nanocredits,
-		reserved_nanocredits: sum.reserved_nanocredits,
-		judge_headroom_nanocredits: sum.judge_headroom_nanocredits,
-	})
-}
-
-/// Take the first lock of every transaction that may spend or change something of a Tenant.
+/// Take the first lock of every transaction that changes something of a Tenant or its Workspaces.
 pub async fn lock_tenant(tx: &mut Tx, id: TenantId) -> Result<DateTime<Utc>> {
 	use crate::database::lock_order::{self, SortedIds};
 	if lock_order::lock_rows::<lock_order::Tenants, lock_order::Update>(
@@ -267,6 +252,7 @@ pub async fn lock_tenant(tx: &mut Tx, id: TenantId) -> Result<DateTime<Utc>> {
 /// The state of a Tenant whose row this transaction has locked, and the time after that.
 pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, DateTime<Utc>)> {
 	let now = clock(tx).await?;
+	let month = BudgetMonth::of(now);
 	let tenant = read_tenant(tx, id).await?;
 	let owner = tenant.owner_identity_id;
 	let state = TenantState {
@@ -281,7 +267,7 @@ pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, Date
 		joined: Vec::new(),
 		registry: registry::load(tx, &tenant).await?,
 		offering: offering(),
-		spending: spending(tx, now).await?,
+		spending: scope::tenant_month_spend(tx, month.starts_at(), month.ends_at()).await?,
 		tenant,
 	};
 	Ok((state, now))
@@ -434,9 +420,6 @@ impl TenantRepository for Store {
 			let (mut state, now) = load(tx, tenant).await?;
 			let before = state.clone();
 			let output = change(&mut state, now)?;
-			if let Some(limits) = &self.limits {
-				limits.admit_tenant(tx, &before, &state, now).await?;
-			}
 			save(tx, &before, &state, now).await?;
 			Ok(output)
 		})

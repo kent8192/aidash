@@ -40,7 +40,7 @@ test("what has waited longest comes first", () => {
 
 test("only what comes later is news, and each thing is so once", () => {
   const first = item();
-  const again = item({ kind: "budget_exhausted" });
+  const again = item({ kind: "limit_reached" });
   assert.deepEqual(newItems(null, [first]), []);
   const known = new Set([first].map(keyOf));
   assert.deepEqual(newItems(known, [first]), []);
@@ -74,20 +74,6 @@ test("a row leads to the exact thing that waits", () => {
       params: { ws: sharedId },
       search: { duty: uuid(1200) },
     },
-  );
-  assert.deepEqual(
-    destinationOf(item({ ...loose, kind: "budget_exhausted" })),
-    {
-      to: "/t/$tenant/spending",
-      params: { tenant: sharedTenant },
-      search: { workspace: sharedId },
-    },
-  );
-  assert.deepEqual(
-    destinationOf(
-      item({ ...loose, workspace_id: null, kind: "budget_exhausted" }),
-    ).search,
-    {},
   );
   assert.deepEqual(
     destinationOf(

@@ -29,8 +29,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	AgentEngine, ExecutionGeneration, ForbiddenReason, RunAuthority, RunKind, TaskRun, TaskStatus,
-	WaitReason,
-	budgets::{NewReservation, Reserved},
+	budgets::{NewReservation, Payment, Reserved},
 	digest::raw_hex_sha256,
 	external_agent::{ExternalAgentAuthMode, ExternalAgentSnapshot, GatewayCall, TurnChecks},
 	ids::{AttemptId, GoalRevision, OperationId},
@@ -71,7 +70,6 @@ pub enum Cut {
 	Stop,
 	/// The Goal is reached.
 	Completed,
-	BudgetExhausted,
 	AccessLost,
 }
 
@@ -224,16 +222,11 @@ pub(crate) async fn open(
 		Err(error) => error,
 		opened => return opened,
 	};
-	let is_out_of_calls = dispatch::is_out_of_calls(&error);
-	if !is_out_of_calls && !matches!(error, Error::BudgetExhausted { .. }) {
+	if !dispatch::is_out_of_calls(&error) {
 		return Err(error);
 	}
 	repo.transact(outside, auth.workspace_id, move |state, now| {
-		if is_out_of_calls {
-			state.leave(auth, Leave::Failed, now)
-		} else {
-			state.wait_budget(auth, 1, now)
-		}
+		state.leave(auth, Leave::Failed, now)
 	})
 	.await?;
 	Ok(None)
@@ -250,13 +243,6 @@ fn begin(
 	}
 	let task = state.task(auth.task_id)?.task.clone();
 	let purpose = run.role_kind.into();
-	state
-		.budgets(&task, now)
-		.admit(purpose, 1)
-		.map_err(|refusal| Error::BudgetExhausted {
-			stop: false,
-			message: refusal.to_string(),
-		})?;
 	let definition = state.definition(&run)?.agent;
 	let Some(agent) = snapshot(&run, &definition.engine, definition.instructions) else {
 		// Its engine is a Model by now, which the next lease finds.
@@ -307,14 +293,17 @@ fn begin(
 		connection_id: agent.connection_id,
 	};
 	let label = route.model.clone();
-	// The turn itself costs nothing. The gateway reserves each request of its model.
+	// With a Connection, the gateway writes down each request of its model.
 	let reservation = NewReservation {
 		attempt_id: attempt(operation),
 		tenant_id: state.tenant.id,
 		authority: auth,
 		purpose,
 		request_digest: raw_hex_sha256(prompt.as_bytes()),
-		estimate_nanocredits: 0,
+		payment: match route.payment() {
+			Payment::Metered => Payment::PerRequest,
+			other => other,
+		},
 	};
 	if !matches!(
 		state.reserve_inference(reservation, route, now)?,
@@ -432,8 +421,6 @@ fn cut(state: &WorkspaceState, auth: RunAuthority, now: DateTime<Utc>) -> Result
 	let task = state.task(auth.task_id)?;
 	Ok(Some(if task.task.status == TaskStatus::Completed {
 		Cut::Completed
-	} else if task.run(auth.run_id)?.wait_reason == Some(WaitReason::Budget) {
-		Cut::BudgetExhausted
 	} else if state.access(task.task.requester_identity_id).is_err() {
 		Cut::AccessLost
 	} else {

@@ -47,8 +47,6 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("initial_participants", FieldType::Integer)
 					.with_not_null(true)
 					.with_default(Some("3".to_owned())),
-				ColumnDefinition::new("budget_limit_nanocredits", FieldType::BigInteger)
-					.with_not_null(false),
 				ColumnDefinition::new("status", FieldType::Text)
 					.with_not_null(true)
 					.with_default(Some("'draft'::text".to_owned())),
@@ -152,8 +150,7 @@ pub(super) fn migration() -> Migration {
 				Constraint::Check {
 					name: "duties_content_check".into(),
 					expression: "title <> '' AND goal <> '' AND jsonb_typeof(input) = 'object' \
-						AND initial_participants BETWEEN 1 AND 1024 \
-						AND (budget_limit_nanocredits IS NULL OR budget_limit_nanocredits >= 0)"
+						AND initial_participants BETWEEN 1 AND 1024"
 						.into(),
 				},
 			],

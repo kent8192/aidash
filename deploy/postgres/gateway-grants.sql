@@ -27,8 +27,8 @@ BEGIN
     GRANT SELECT ON TABLE public.credential_store_keys TO aidash_worker, aidash_egress;
   END IF;
 
-  -- A Worker locks the Tenant's row while a model call reserves its budget. That takes
-  -- the right to update one column, so a Worker can't change the budget itself.
+  -- A Worker locks the Tenant's row before it changes a Workspace. That takes the right
+  -- to update one column, so a Worker can't change anything else of the Tenant.
   IF to_regclass('public.tenants') IS NOT NULL THEN
     GRANT SELECT ON TABLE public.tenants, public.tenant_members, public.workspace_members
       TO aidash_worker, aidash_preview;
@@ -46,8 +46,7 @@ BEGIN
         ('id', false), ('workspace_id', false), ('tenant_id', false),
         ('slug', false), ('label', false), ('access_mode', false),
         ('created_by', false), ('dreaming_enabled', false),
-        ('monthly_budget_nanocredits', false), ('created_at', false),
-        ('updated_at', true)
+        ('created_at', false), ('updated_at', true)
       ) AS workspace_columns(col, writable) ON attname = col
       WHERE attrelid = 'public.workspaces'::regclass AND NOT attisdropped
     LOOP
@@ -69,7 +68,7 @@ BEGIN
     ('aidash_identity_tenants(uuid)', 'aidash_server'),
     ('aidash_tenant_workspaces(uuid)', 'aidash_server'),
     ('aidash_invitation_tenant(bytea)', 'aidash_server'),
-    ('aidash_tenant_month_spend(timestamptz, timestamptz)', 'aidash_server, aidash_worker')
+    ('aidash_tenant_month_spend(timestamptz, timestamptz)', 'aidash_server')
   ) AS lookup(signature, roles) WHERE to_regprocedure('public.' || signature) IS NOT NULL
   LOOP
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.%s TO %s', g.signature, g.roles);

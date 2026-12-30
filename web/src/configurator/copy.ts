@@ -67,7 +67,7 @@ export const configuratorCopy = localized<{
     latest: "Scroll to latest",
     welcome: "Configure your Tenant conversationally",
     welcomeBody:
-      "Describe the setup you want in plain language. The Configurator updates your Registry, Workspaces, and Budgets within your permissions and shows every diff inline.",
+      "Describe the setup you want in plain language. The Configurator updates your Registry and Workspaces within your permissions and shows every diff inline.",
     privacy: {
       personal: "Dreaming never reads Configurator sessions.",
       shared: "Tenant Members and Dreaming cannot read Configurator sessions.",
@@ -78,12 +78,12 @@ export const configuratorCopy = localized<{
       personal: [
         "Set up a Claude Code Agent specialized in pull request reviews",
         "Add a GitHub Connection restricted to a single Workspace",
-        "Create a Workspace for tax prep with a 50-credit monthly cap",
+        "Create a Workspace for tax prep",
       ],
       shared: [
         "Set up a Claude Code Agent specialized in pull request reviews",
         "Add a GitHub Connection restricted to a single Workspace",
-        "Create a Restricted Workspace for payroll with a 50-credit monthly cap",
+        "Create a Restricted Workspace for payroll",
       ],
     },
     configurator: "Configurator",
@@ -108,7 +108,6 @@ export const configuratorCopy = localized<{
       script: "Author and test a Script tool",
       connection: "Draft a new external Connection",
       workspace: "Create or update a Workspace",
-      budget: "Configure the monthly Tenant Budget",
     },
     commandGuide: {
       model: "Specify the model ID and the billing Connection.",
@@ -119,12 +118,10 @@ export const configuratorCopy = localized<{
       script: "Define expected inputs, outputs, and one sample payload.",
       connection:
         "Specify the target service, allowed operations, and Workspace scope.",
-      budget: "Provide a monthly credit cap or ask for current spend.",
     },
     workspaceGuide: {
-      personal: "Provide a name and an optional monthly Budget.",
-      shared:
-        "Provide a name, access level (Open or Restricted), and an optional Budget.",
+      personal: "Provide a name.",
+      shared: "Provide a name and an access level (Open or Restricted).",
     },
 
     tools: {
@@ -138,7 +135,6 @@ export const configuratorCopy = localized<{
       plugin_set_enabled: "Toggle Plugin status",
       workspace_create: "Create Workspace",
       workspace_update: "Update Workspace",
-      tenant_budget_set: "Update Tenant Budget",
       tenant_invite_prepare: "Draft invitation",
       request_human_gate: "Request direct confirmation",
     },
@@ -163,7 +159,6 @@ export const configuratorCopy = localized<{
       script: "Script tool",
       connection: "Connection",
       workspace: "Workspace",
-      budget: "Budget",
       invitation: "invitation",
     },
     open: (name) => `Open ${name}`,
@@ -190,7 +185,7 @@ export const configuratorCopy = localized<{
     latest: "最新メッセージへ移動",
     welcome: "対話形式でテナント環境をセットアップ",
     welcomeBody:
-      "必要な設定を自然言語で伝えてください。あなたの権限の範囲内でレジストリ・ワークスペース・予算を更新し、すべての変更差分をここに表示します。",
+      "必要な設定を自然言語で伝えてください。あなたの権限の範囲内でレジストリとワークスペースを更新し、すべての変更差分をここに表示します。",
     privacy: {
       personal: "Dreaming はこのセッション内容を読み取りません。",
       shared: "一般メンバーおよび Dreaming はこのセッションを閲覧できません。",
@@ -201,12 +196,12 @@ export const configuratorCopy = localized<{
       personal: [
         "Claude Code でプルリクエストをレビューするエージェントを作成して",
         "特定のワークスペース専用の GitHub 接続を追加して",
-        "確定申告用ワークスペースを月 50 クレジット上限で作成して",
+        "確定申告用のワークスペースを作成して",
       ],
       shared: [
         "Claude Code でプルリクエストをレビューするエージェントを作成して",
         "特定のワークスペース専用の GitHub 接続を追加して",
-        "給与管理用の限定公開ワークスペースを月 50 クレジット上限で作成して",
+        "給与管理用の限定公開ワークスペースを作成して",
       ],
     },
     configurator: "Configurator",
@@ -231,7 +226,6 @@ export const configuratorCopy = localized<{
       script: "スクリプトツールを作成してテスト",
       connection: "外部サービス接続の下書きを作成",
       workspace: "ワークスペースを作成・更新",
-      budget: "テナントの月間予算を設定",
     },
     commandGuide: {
       model: "モデル ID と課金元となる接続を指定してください。",
@@ -242,13 +236,10 @@ export const configuratorCopy = localized<{
       script: "入出力の仕様とサンプルデータを 1 件指定してください。",
       connection:
         "対象サービス・許可する操作・利用範囲のワークスペースを指定してください。",
-      budget:
-        "月間クレジット上限を指定するか、現在の利用額を照会してください。",
     },
     workspaceGuide: {
-      personal: "ワークスペース名と、必要に応じた月間予算を指定してください。",
-      shared:
-        "ワークスペース名・公開範囲（公開/限定公開）・必要に応じた予算を指定してください。",
+      personal: "ワークスペース名を指定してください。",
+      shared: "ワークスペース名と公開範囲（公開/限定公開）を指定してください。",
     },
 
     tools: {
@@ -262,7 +253,6 @@ export const configuratorCopy = localized<{
       plugin_set_enabled: "プラグインの有効状態を切替",
       workspace_create: "ワークスペースを作成",
       workspace_update: "ワークスペースを更新",
-      tenant_budget_set: "テナント予算を設定",
       tenant_invite_prepare: "招待リンクを準備",
       request_human_gate: "手動操作をリクエスト",
     },
@@ -287,7 +277,6 @@ export const configuratorCopy = localized<{
       script: "スクリプトツール",
       connection: "接続",
       workspace: "ワークスペース",
-      budget: "予算",
       invitation: "招待",
     },
     open: (name) => `${name} を開く`,

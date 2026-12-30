@@ -4,13 +4,12 @@ import { useMemo, useState } from "react";
 import type { ConfiguratorDiff, ConfiguratorDiffField } from "../api/types";
 import { cn } from "../lib/utils";
 import { useTenant } from "../tenants/context";
-import { useCopy, useI18n } from "../ui";
+import { useCopy } from "../ui";
 import { configuratorCopy } from "./copy";
 import {
   codeTokens,
   diffLines,
   isCode,
-  readableField,
   registryKindOf,
   type CodeToken,
   type DiffLine,
@@ -28,7 +27,6 @@ const markColor = {
 /** What one tool call changed about one item, field by field. */
 export function ChangeView({ change }: { change: ConfiguratorDiff }) {
   const copy = useCopy(configuratorCopy);
-  const { locale } = useI18n();
   const title = copy.changes[change.change](copy.kinds[change.target_kind]);
   return (
     <section
@@ -53,7 +51,7 @@ export function ChangeView({ change }: { change: ConfiguratorDiff }) {
           {change.fields.map((entry) => (
             <FieldView
               key={entry.field}
-              change={readableField(entry, locale)}
+              change={entry}
               code={isCode(change, entry.field)}
             />
           ))}
@@ -85,9 +83,7 @@ function ItemLink({
     return (
       <Link to="/t/$tenant/registry" search={{ kind, item }} {...shared} />
     );
-  return target_kind === "budget" ? (
-    <Link to="/t/$tenant/spending" {...shared} />
-  ) : (
+  return (
     <Link
       to="/t/$tenant/settings"
       search={target_kind === "workspace" ? { workspace: item } : {}}

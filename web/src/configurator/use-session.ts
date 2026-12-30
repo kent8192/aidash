@@ -72,10 +72,6 @@ function showChange(
   if (kind) void refreshRegistry(client, tenant, kind);
   else if (target_kind === "workspace")
     void client.invalidateQueries(queries.workspaces());
-  else if (target_kind === "budget") {
-    void client.invalidateQueries(queries.tenants());
-    void client.invalidateQueries(queries.tenant(tenant));
-  }
 }
 
 /**

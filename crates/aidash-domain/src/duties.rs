@@ -114,7 +114,6 @@ pub struct Definition {
 	pub coalesce_by_key: bool,
 	#[serde(default = "initial_participants")]
 	pub initial_participants: u16,
-	pub budget_limit_nanocredits: Option<i64>,
 }
 
 fn initial_participants() -> u16 {
@@ -127,7 +126,6 @@ impl Definition {
 		TaskLimits {
 			initial_participants: self.initial_participants,
 			max_concurrency: defaults.max_concurrency.max(self.initial_participants),
-			budget_limit_nanocredits: self.budget_limit_nanocredits,
 			..defaults
 		}
 	}
@@ -270,7 +268,7 @@ impl Duty {
 		Ok(())
 	}
 
-	/// Compare the entire review before enabling, including the Budget and Connections.
+	/// Compare the entire review before enabling, including the Connections.
 	pub fn enable(&mut self, by: Access, reviewed: &Definition, now: DateTime<Utc>) -> Result<()> {
 		self.require_requester(by)?;
 		if &self.definition != reviewed {

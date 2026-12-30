@@ -1,5 +1,5 @@
 use super::*;
-use aidash_domain::budgets::{BudgetMonth, Purpose, ReservationState};
+use aidash_domain::budgets::{BudgetMonth, Payment, Purpose, ReservationState};
 use rstest::rstest;
 
 /// 2026-12-30 12:00 UTC.
@@ -128,7 +128,7 @@ fn usage_adds_up_and_leads_to_whoever_used_most() {
 		purpose: Purpose::Participant,
 		month: BudgetMonth::of(at(0)),
 		request_digest: String::new(),
-		reserved_nanocredits: 0,
+		payment: Payment::Metered,
 		state: ReservationState::Completed,
 		actual_nanocredits: Some(spent),
 		created_at: at(0),

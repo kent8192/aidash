@@ -1,10 +1,7 @@
 //! ADR 0285: one Memory per Workspace, whose notes are suggestions that leave with their source.
 use crate::fixtures::*;
-use aidash_domain::budgets::{Allowance, Budgets, TenantBudget, WorkspaceBudget};
 use aidash_domain::ids::NoteId;
-use aidash_domain::memory::dreaming::{
-	Combination, Deferral, Learning, ReadNote, after_task, combine,
-};
+use aidash_domain::memory::dreaming::{Combination, Learning, ReadNote, after_task, combine};
 use aidash_domain::memory::lookup::{Found, Hit, Lookup, find};
 use aidash_domain::memory::{
 	LiveSources, NewNote, Note, NoteContent, NoteRefusal, NoteWriter, SourceItem, SourceKind,
@@ -100,8 +97,7 @@ fn memory_personal_vs_shared_defaults_and_no_cross_workspace_leak() {
 		..task()
 	};
 	let mut team_task = task();
-	let after =
-		|workspace: &Workspace, task: &Task| after_task(workspace, task, true, &UNLIMITED, 1);
+	let after = |workspace: &Workspace, task: &Task| after_task(workspace, task, true);
 	assert_eq!(after(&personal, &own_task), Learning::No, "it still runs");
 	own_task.status = TaskStatus::Completed;
 	team_task.status = TaskStatus::Completed;
@@ -377,43 +373,16 @@ fn memory_immediate_source_withdrawal_and_late_write_fence() {
 	);
 }
 
-/// Exhaust the Workspace's or the Tenant's Budget before learning starts. Nothing is dispatched,
-/// the outcome of the Task stays, and learning can still happen next month.
+/// Nothing is dispatched without a Model, the outcome of the Task stays, and learning can still
+/// happen once there is one.
 #[test]
-fn learning_waits_for_money_or_a_model_and_the_task_stays_as_it_is() {
+fn learning_waits_for_a_model_and_the_task_stays_as_it_is() {
 	let workspace = learning_workspace();
 	let mut task = task_with(TaskLimits::default()).0;
 	task.status = TaskStatus::Completed;
 	let before = task.clone();
-	let spent = |spent| Allowance {
-		limit_nanocredits: Some(100),
-		spent_nanocredits: spent,
-		reserved_nanocredits: 0,
-		judge_headroom_nanocredits: 10,
-	};
-	let learn = |model, by_tenant, by_workspace| {
-		let budgets = Budgets {
-			tenant: TenantBudget(spent(by_tenant)),
-			workspace: Some(WorkspaceBudget(spent(by_workspace))),
-			task: None,
-		};
-		after_task(&workspace, &task, model, &budgets, 5)
-	};
-	for (by_tenant, by_workspace) in [
-		(0, 100),
-		(100, 0),
-		// What is kept for Goal judges stays with them.
-		(0, 86),
-		(86, 0),
-	] {
-		assert_eq!(
-			learn(true, by_tenant, by_workspace),
-			Learning::Defer(Deferral::Budget),
-			"{by_tenant} {by_workspace}"
-		);
-	}
-	assert_eq!(learn(false, 0, 0), Learning::Defer(Deferral::Model));
-	assert_eq!(learn(true, 85, 85), Learning::Start);
+	assert_eq!(after_task(&workspace, &task, false), Learning::WaitForModel);
+	assert_eq!(after_task(&workspace, &task, true), Learning::Start);
 	assert_eq!(task, before);
 }
 

@@ -92,7 +92,7 @@ fn calls_model(state: &mut WorkspaceState, authority: RunAuthority) -> AttemptId
 		authority,
 		purpose: Purpose::Participant,
 		request_digest: "b".repeat(64),
-		estimate_nanocredits: 0,
+		payment: aidash_domain::budgets::Payment::Included,
 	};
 	let route = InferenceRoute {
 		model: "primary".into(),

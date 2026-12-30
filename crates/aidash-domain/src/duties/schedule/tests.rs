@@ -111,8 +111,7 @@ fn bad_cron_expressions_are_refused(#[case] expression: &str) {
 	assert!(matches!(result, Err(Error::Invalid(_))), "{expression}");
 }
 
-/// There is no minimum gap between fire times (#1012): a Budget, not a
-/// count, bounds what a Duty spends.
+/// There is no minimum gap between fire times (#1012).
 #[rstest]
 #[case(cron("* * * * *", "UTC"))]
 #[case(cron("0,1 9 * * *", "UTC"))]

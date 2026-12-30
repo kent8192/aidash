@@ -15,8 +15,6 @@ pub struct Settings {
 	pub label: Option<String>,
 	pub access_mode: Option<WorkspaceAccessMode>,
 	pub dreaming_enabled: Option<bool>,
-	/// A present null removes the limit.
-	pub monthly_budget_nanocredits: Option<Option<i64>>,
 }
 
 impl WorkspaceState {
@@ -43,21 +41,12 @@ impl WorkspaceState {
 			}
 			updated.set_access_mode(by, self.members.get(&person), mode, now)?;
 		}
-		if let Some(limit) = change.monthly_budget_nanocredits {
-			updated.set_monthly_budget(by, limit, now)?;
-		}
 		if let Some(enabled) = change.dreaming_enabled {
 			updated.set_dreaming(by, enabled, now)?;
 		}
 		self.workspace = updated;
 		if !self.workspace.dreaming_enabled {
 			self.stop_dreaming(now);
-		}
-		if change.monthly_budget_nanocredits.is_some() {
-			for id in self.tasks.keys().copied().collect::<Vec<_>>() {
-				self.end_finished_waits(id, now)?;
-				self.advance(id, now)?;
-			}
 		}
 		self.apply_tenant_changes(now)
 	}

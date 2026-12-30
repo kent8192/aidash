@@ -26,9 +26,8 @@ availability.
 ## Resume Dreaming
 
 Check the Owner's setting. Dreaming starts enabled in a Personal Workspace
-and disabled in a Shared Workspace. Require a permitted model Connection
-and a reservation against the Workspace Budget. If either is unavailable,
-defer the work. Keep the completed Task closed.
+and disabled in a Shared Workspace. Require a permitted model Connection. If
+none is available, defer the work. Keep the completed Task closed.
 
 Before committing each result, check the prior revision, deletion state,
 and source availability. Discard a delayed result if a person edited or

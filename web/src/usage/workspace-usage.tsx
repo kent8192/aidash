@@ -11,7 +11,6 @@ import {
   Section,
   StateBadge,
 } from "../components/patterns";
-import { ShareBar } from "../components/share-bar";
 import { Button } from "../components/ui/button";
 import {
   Table,
@@ -21,13 +20,13 @@ import {
   TableHeader,
   TableRow,
 } from "../components/ui/table";
-import { formatCredits, formatDateTime, shortId } from "../format";
+import { formatCount, formatDateTime, shortId } from "../format";
 import { useTenant } from "../tenants/context";
 import { isOnePlace } from "../tenants/model";
 import { localized, useCopy, useI18n } from "../ui";
 import { useWorkspace } from "../workspaces/context";
-import { AllowanceView } from "./allowance";
-import { attemptTone, orderAttempts, shareOf } from "./model";
+import { attemptCost, attemptTone, orderAttempts, spendingLine } from "./model";
+import { SpendingFacts } from "./spending-facts";
 
 const text = localized<{
   month: (workspace: string) => string;
@@ -35,8 +34,7 @@ const text = localized<{
   tasks: string;
   tasksHelp: string;
   noTasks: string;
-  taskSummary: (spent: string, limit: string | null) => string;
-  details: string;
+  taskTokens: (input: string, output: string) => string;
   attempts: string;
   attemptsHelp: string;
   noAttempts: string;
@@ -44,7 +42,7 @@ const text = localized<{
   task: string;
   purpose: string;
   purposes: Record<UsageAttempt["purpose"], string>;
-  most: string;
+  tokens: string;
   cost: string;
   state: string;
   states: Record<UsageAttempt["state"], string>;
@@ -53,19 +51,15 @@ const text = localized<{
   {
     month: (workspace) => `Monthly spend: ${workspace}`,
     monthHelp:
-      "Includes all model calls in this Workspace regardless of requester. The Tenant Budget still applies across all Workspaces combined.",
+      "Includes all model calls in this Workspace regardless of requester.",
     tasks: "Spend by Task",
     tasksHelp:
-      "A portion of each Budget is reserved for the Goal Judge so completed work can always be verified.",
-    noTasks: "No Task usage recorded this month.",
-    taskSummary: (spent, limit) =>
-      limit === null
-        ? `${spent} credits (no cap)`
-        : `${spent} / ${limit} credits`,
-    details: "Reservation & headroom breakdown",
+      "What each Task has used since it started. Dreaming counts only toward the Workspace.",
+    noTasks: "No Task usage recorded yet.",
+    taskTokens: (input, output) => `Tokens: ${input} in / ${output} out`,
     attempts: "Model dispatch log",
     attemptsHelp:
-      "Maximum estimated cost is reserved before dispatch and reconciled when actual usage arrives. Unsettled dispatches appear first.",
+      "Every call is logged before dispatch and settled when actual usage arrives. Unsettled dispatches appear first. An External Agent's turn shows no cost of its own because each of its requests is logged separately.",
     noAttempts: "No model dispatches recorded this month.",
     when: "Timestamp",
     task: "Task",
@@ -75,11 +69,11 @@ const text = localized<{
       judgment: "Goal Judge",
       dreaming: "Dreaming",
     },
-    most: "Reserved",
-    cost: "Settled",
+    tokens: "Tokens (in / out)",
+    cost: "Cost",
     state: "Status",
     states: {
-      dispatched: "Reserved",
+      dispatched: "In flight",
       unknown: "Outcome unconfirmed",
       completed: "Settled",
       rejected: "Not dispatched",
@@ -89,19 +83,15 @@ const text = localized<{
   {
     month: (workspace) => `今月の利用状況: ${workspace}`,
     monthHelp:
-      "依頼者にかかわらず、このワークスペース内の全モデル呼び出しが集計されます。全ワークスペース合算のテナント予算も別途適用されます。",
+      "依頼者にかかわらず、このワークスペース内の全モデル呼び出しが集計されます。",
     tasks: "タスク別内訳",
     tasksHelp:
-      "完了後の検証を確実に行うため、予算の一部はゴール判定用に確保されます。",
-    noTasks: "今月、利用が発生したタスクはまだありません。",
-    taskSummary: (spent, limit) =>
-      limit === null
-        ? `${spent} クレジット（上限なし）`
-        : `${spent} / ${limit} クレジット`,
-    details: "予約枠と判定用確保分の詳細",
+      "各タスクの開始からの累計です。Dreaming の利用はワークスペースにのみ集計されます。",
+    noTasks: "利用が発生したタスクはまだありません。",
+    taskTokens: (input, output) => `トークン: 入力 ${input} / 出力 ${output}`,
     attempts: "モデル呼び出し履歴",
     attemptsHelp:
-      "実行前に最大見積額を予約し、完了後に実消費額で精算します。未精算の呼び出しが先頭に表示されます。",
+      "呼び出しは送信前に記録され、実際の利用量が届くと精算されます。未精算の呼び出しが先頭に表示されます。外部エージェントのターンは、個々のリクエストが別に記録されるため費用を表示しません。",
     noAttempts: "今月のモデル呼び出しはまだありません。",
     when: "日時",
     task: "タスク",
@@ -111,11 +101,11 @@ const text = localized<{
       judgment: "ゴール判定",
       dreaming: "Dreaming",
     },
-    most: "予約額",
-    cost: "確定額",
+    tokens: "トークン（入力 / 出力）",
+    cost: "費用",
     state: "ステータス",
     states: {
-      dispatched: "予約中",
+      dispatched: "実行中",
       unknown: "結果未確認",
       completed: "精算済み",
       rejected: "未送信",
@@ -131,9 +121,7 @@ export function WorkspaceUsage() {
   const { workspace } = useWorkspace();
   const usage = useQuery(queries.usage(workspace.id));
   // The only Workspace of a person spends what the Tenant does.
-  const repeats =
-    isOnePlace(tenant.kind, workspaces) &&
-    workspace.monthly_budget_nanocredits === null;
+  const repeats = isOnePlace(tenant.kind, workspaces);
   return (
     <Loaded query={usage}>
       {(month) => (
@@ -143,7 +131,7 @@ export function WorkspaceUsage() {
               title={copy.month(workspace.label)}
               description={copy.monthHelp}
             >
-              <AllowanceView allowance={month.workspace} />
+              <SpendingFacts spending={month.workspace} />
             </Section>
           )}
           <TaskSection tasks={month.tasks} />
@@ -175,7 +163,6 @@ function TaskRow({ task }: { task: TaskUsage }) {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { workspace } = useWorkspace();
-  const limit = task.limit_nanocredits;
   return (
     <div className="grid gap-1.5 py-2.5">
       <p className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
@@ -187,26 +174,15 @@ function TaskRow({ task }: { task: TaskUsage }) {
           {task.title}
         </Link>
         <span className="font-mono text-xs text-muted-foreground tabular">
-          {copy.taskSummary(
-            formatCredits(task.spent_nanocredits, locale),
-            limit === null ? null : formatCredits(limit, locale),
-          )}
+          {spendingLine(task, locale)}
         </span>
       </p>
-      {limit !== null && (
-        <ShareBar
-          parts={[
-            { share: shareOf(task.spent_nanocredits, limit), tone: "brand" },
-            {
-              share: shareOf(task.reserved_nanocredits, limit),
-              tone: "warning",
-            },
-          ]}
-        />
-      )}
-      <Disclosure summary={copy.details}>
-        <AllowanceView allowance={task} />
-      </Disclosure>
+      <p className="text-[11px] text-faint tabular">
+        {copy.taskTokens(
+          formatCount(task.input_tokens, locale),
+          formatCount(task.output_tokens, locale),
+        )}
+      </p>
     </div>
   );
 }
@@ -220,6 +196,8 @@ function AttemptLedger({ usage }: { usage: Usage }) {
   const { workspace } = useWorkspace();
   const [shown, setShown] = useState(PAGE);
   const attempts = orderAttempts(usage.attempts);
+  const tokens = (count: number | null) =>
+    count === null ? "—" : formatCount(count, locale);
   const titles = new Map(usage.tasks.map((task) => [task.task_id, task.title]));
   return (
     <Disclosure
@@ -236,7 +214,7 @@ function AttemptLedger({ usage }: { usage: Usage }) {
               <TableHead>{copy.when}</TableHead>
               <TableHead>{copy.task}</TableHead>
               <TableHead>{copy.purpose}</TableHead>
-              <TableHead className="text-right">{copy.most}</TableHead>
+              <TableHead className="text-right">{copy.tokens}</TableHead>
               <TableHead className="text-right">{copy.cost}</TableHead>
               <TableHead>{copy.state}</TableHead>
             </TableRow>
@@ -261,13 +239,12 @@ function AttemptLedger({ usage }: { usage: Usage }) {
                 <TableCell className="whitespace-nowrap">
                   {copy.purposes[attempt.purpose]}
                 </TableCell>
-                <TableCell className="text-right font-mono text-xs">
-                  {formatCredits(attempt.reserved_nanocredits, locale)}
+                <TableCell className="whitespace-nowrap text-right text-xs tabular">
+                  {tokens(attempt.input_tokens)} /{" "}
+                  {tokens(attempt.output_tokens)}
                 </TableCell>
-                <TableCell className="text-right font-mono text-xs">
-                  {attempt.actual_nanocredits === null
-                    ? "—"
-                    : formatCredits(attempt.actual_nanocredits, locale)}
+                <TableCell className="whitespace-nowrap text-right text-xs tabular">
+                  {attemptCost(attempt, locale)}
                 </TableCell>
                 <TableCell>
                   <StateBadge tone={attemptTone[attempt.state]}>

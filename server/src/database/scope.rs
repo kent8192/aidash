@@ -35,10 +35,9 @@ use std::fmt;
 use uuid::Uuid;
 
 mod lookups;
-pub(crate) use lookups::sum_month;
 pub use lookups::{
-	IdentityTenant, TenantSpending, TenantWorkspace, identity_tenants, invitation_tenant,
-	tenant_month_spend, tenant_workspaces, workspace_tenant,
+	IdentityTenant, TenantWorkspace, identity_tenants, invitation_tenant, tenant_month_spend,
+	tenant_workspaces, workspace_tenant,
 };
 
 /// The setting that names the kind of scope.
@@ -296,7 +295,7 @@ pub(super) fn lock_timeout() -> String {
 ///
 /// The row policies take both ids of a Workspace scope on trust, one for each
 /// tier. So a Workspace of another Tenant is refused here, before any work could
-/// use one Tenant's credentials and budget on the other's rows. An id that names no
+/// use one Tenant's credentials on the other's rows. An id that names no
 /// Workspace passes, because that is how one is created.
 ///
 /// `application_name` labels the transaction in `pg_stat_activity`, after the

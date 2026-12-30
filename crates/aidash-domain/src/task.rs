@@ -25,8 +25,6 @@ pub const DEFAULT_INITIAL_PARTICIPANTS: u16 = 3;
 pub const DEFAULT_MAX_CONCURRENCY: u16 = 8;
 pub const DEFAULT_MAX_JUDGMENT_ATTEMPTS: u32 = 5;
 pub const DEFAULT_MAX_REVIEW_ROUNDS: u32 = 3;
-/// What a Task without its own amount keeps for its Goal judge: half a credit.
-pub const DEFAULT_JUDGE_HEADROOM_NANOCREDITS: i64 = 500_000_000;
 /// The most Runs of one Task that execute at the same time (ADR 0287).
 pub const MAX_CONCURRENCY: u16 = 1024;
 const MAX_ATTEMPTS: u32 = 100;
@@ -82,12 +80,6 @@ pub struct TaskLimits {
 	/// How many of its Runs may execute at the same time, with peers that join later: from
 	/// `initial_participants` to [`MAX_CONCURRENCY`].
 	pub max_concurrency: u16,
-	/// What the Task may spend inside the limits of its Workspace and Tenant; `None` sets no lower
-	/// one.
-	pub budget_limit_nanocredits: Option<i64>,
-	/// The part of the allowance only the Goal judge may use. `None` takes a tenth of the Task's
-	/// limit, or [`DEFAULT_JUDGE_HEADROOM_NANOCREDITS`] without one.
-	pub judge_headroom_nanocredits: Option<i64>,
 	/// How many judgments may start, with those whose verdict is discarded.
 	pub max_judgment_attempts: u32,
 	/// How many times fresh Runs look for missed work after everyone has left.
@@ -99,8 +91,6 @@ impl Default for TaskLimits {
 		Self {
 			initial_participants: DEFAULT_INITIAL_PARTICIPANTS,
 			max_concurrency: DEFAULT_MAX_CONCURRENCY,
-			budget_limit_nanocredits: None,
-			judge_headroom_nanocredits: None,
 			max_judgment_attempts: DEFAULT_MAX_JUDGMENT_ATTEMPTS,
 			max_all_retired_review_rounds: DEFAULT_MAX_REVIEW_ROUNDS,
 		}
@@ -108,13 +98,6 @@ impl Default for TaskLimits {
 }
 
 impl TaskLimits {
-	fn headroom(&self) -> i64 {
-		self.judge_headroom_nanocredits.unwrap_or_else(|| {
-			self.budget_limit_nanocredits
-				.map_or(DEFAULT_JUDGE_HEADROOM_NANOCREDITS, |limit| limit / 10)
-		})
-	}
-
 	pub fn validate(&self) -> Result<()> {
 		let refuse = |why: &str| Err(Error::Invalid(why.into()));
 		if self.initial_participants == 0 {
@@ -130,22 +113,8 @@ impl TaskLimits {
 		{
 			return refuse("a Task has 1 to 100 judgment attempts and at most 100 reviews");
 		}
-		let headroom = self.headroom();
-		if headroom < 0 {
-			return refuse("the Goal judge's headroom cannot be negative");
-		}
-		require_room_for_work(self.budget_limit_nanocredits, headroom)
+		Ok(())
 	}
-}
-
-/// With no room beside the judge's headroom, only the judge could ever spend.
-fn require_room_for_work(limit: Option<i64>, headroom: i64) -> Result<()> {
-	if limit.is_some_and(|limit| limit <= headroom) {
-		return Err(Error::Invalid(
-			"the Task's Budget must exceed the headroom kept for its Goal judge".into(),
-		));
-	}
-	Ok(())
 }
 
 /// What starts a Task. A Duty event and a direct request use the same entry point (ADR 0290).
@@ -172,8 +141,6 @@ pub struct Task {
 	pub current_goal_revision: GoalRevision,
 	pub initial_participants: u16,
 	pub max_concurrency: u16,
-	pub budget_limit_nanocredits: Option<i64>,
-	pub judge_headroom_nanocredits: i64,
 	pub max_judgment_attempts: u32,
 	/// Counts every judgment that began, with those whose verdict was discarded. Never lowered.
 	pub started_judgment_attempts: u32,
@@ -217,8 +184,6 @@ impl Task {
 			current_goal_revision: GoalRevision::FIRST,
 			initial_participants: new.limits.initial_participants,
 			max_concurrency: new.limits.max_concurrency,
-			budget_limit_nanocredits: new.limits.budget_limit_nanocredits,
-			judge_headroom_nanocredits: new.limits.headroom(),
 			max_judgment_attempts: new.limits.max_judgment_attempts,
 			started_judgment_attempts: 0,
 			max_all_retired_review_rounds: new.limits.max_all_retired_review_rounds,
@@ -293,23 +258,6 @@ impl Task {
 		self.max_judgment_attempts = judgments;
 		self.max_all_retired_review_rounds = reviews;
 		self.set(TaskStatus::Active, now);
-		Ok(())
-	}
-
-	/// Change what the open Task may spend, so that Runs that wait for money can go on. What it
-	/// keeps for its Goal judge stays the same.
-	///
-	/// It does not ask who wants the change: the caller has checked that the person may answer for
-	/// the Task ([`Access::require_requester_or_administrator`]).
-	pub fn update_budget_limit(
-		&mut self,
-		budget_limit_nanocredits: Option<i64>,
-		now: DateTime<Utc>,
-	) -> Result<()> {
-		self.require_open()?;
-		require_room_for_work(budget_limit_nanocredits, self.judge_headroom_nanocredits)?;
-		self.budget_limit_nanocredits = budget_limit_nanocredits;
-		self.updated_at = now;
 		Ok(())
 	}
 

@@ -3,7 +3,7 @@
 //! A participant's engine is part of its pinned definition. The two roles that Aidash plays itself
 //! have none, so they take one that the Task's own Agents run on.
 use super::*;
-use crate::registry::{Payer, TenantAgent, estimate};
+use crate::registry::{Payer, TenantAgent};
 use aidash_domain::{AgentEngine, HarnessKind, task::specialist::NewSpecialist};
 
 /// Where a Run's context keeps the engine it was last executed on.
@@ -113,14 +113,13 @@ impl WorkspaceState {
 			.find(works)
 	}
 
-	/// The most a model call can cost that learns from `state`, if a Model can be reached for it.
-	pub(crate) fn dreaming_estimate(&self, state: &TaskState) -> Option<i64> {
-		match self.host_engine(state, RunKind::Dreaming, None)? {
-			AgentEngine::InternalModel { model_id } => {
-				Some(estimate(&self.registry.models.get(&model_id)?.definition))
-			}
-			AgentEngine::ExternalAcp { .. } => None,
-		}
+	/// Whether a Model can be reached to learn from `state`.
+	pub(crate) fn can_learn_from(&self, state: &TaskState) -> bool {
+		matches!(
+			self.host_engine(state, RunKind::Dreaming, None),
+			Some(AgentEngine::InternalModel { model_id })
+				if self.registry.models.contains_key(&model_id)
+		)
 	}
 
 	pub(super) fn keep_engine(&mut self, auth: RunAuthority) -> Result<()> {

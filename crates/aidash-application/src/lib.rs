@@ -171,11 +171,6 @@ pub enum Error {
 		"PROVIDER_UNAVAILABLE: the Workspace has no Provider Credential bound for provider {provider}, so this Run cannot use it; this is not an access problem and retrying will not help"
 	)]
 	ProviderUnbound { provider: String },
-	/// A Budget that covers the Run is at its Hard Limit (#1012). `stop`
-	/// pauses the Run for a person; otherwise it sleeps until the Budget has
-	/// room again.
-	#[error("{message}")]
-	BudgetExhausted { stop: bool, message: String },
 	#[error("external identity status is unavailable")]
 	IdentityStatusUnavailable,
 	#[error("external identity disabled")]

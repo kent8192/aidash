@@ -60,7 +60,6 @@ holds:
    not count:
    - a question to a person
    - a consent or another decision a person makes about an operation
-   - a wait for Budget
    - a retry timer
    - a model reply, which the first condition covers
    - a `Ready` Run held back by the Task's own `max_concurrency`
@@ -87,7 +86,7 @@ the actions.
 - **Stop this Run.** End that Run alone and release its Work Claims. Its
   published Artifacts stay. If it was the last active `Participant`, the
   Task continues as after any departure, with a pending judgment, a Review
-  round, a wait for Budget or a question to the Requester.
+  round or a question to the Requester.
 - **Redo.** Stop a `Participant` Run and start a fresh `Participant` Run of
   the same Agent version. The new Run receives neither the conversation nor
   the Scratch Space of the old one. Stopping and starting is one step, so
@@ -137,7 +136,7 @@ after its stall warning, Aidash retires it and reclaims its Slot.
 1. Stop every Worker while one Run has a model call without a reply and
    another Run is `Ready`. After 5 minutes, verify one Inbox item for each
    and the same alerts on the `Monitoring` screen.
-2. Keep Runs waiting for a question, a consent, Budget, a retry timer and
+2. Keep Runs waiting for a question, a consent, a retry timer and
    the Task's `max_concurrency` for more than 5 minutes. Verify that none of
    them raises an alert.
 3. Repeat an identical tool call with the same result 3 times, and let 3

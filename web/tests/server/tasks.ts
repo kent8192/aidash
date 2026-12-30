@@ -1,7 +1,6 @@
 /** Tasks, everything their Runs leave behind, and what waits for people. */
 import type * as Api from "../../src/api/types.ts";
 import * as data from "../workspace-data.ts";
-import { wakeParked } from "./budgets.ts";
 import {
   found,
   here,
@@ -316,13 +315,6 @@ export const taskRoutes: Routes = {
     return summary(made);
   },
   [`GET ${task}`]: (call) => openTask(call).task,
-  [`PATCH ${task}`]: (call) => {
-    const { task, tenant, ...open } = openTask(call);
-    mayDecide(call, task.requester_identity_id, { ...open, tenant });
-    Object.assign(task, call.body, { updated_at: stamp(call.world) });
-    wakeParked(call.world, tenant.id);
-    return summary(task);
-  },
   [`POST ${task}/goal`]: (call) => {
     const { shelf, task } = openTask(call);
     const { text, expected_revision } = call.body as Api.NewGoal;

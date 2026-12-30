@@ -407,8 +407,7 @@ fn reviewed_wait_paths_increase_strictly() {
 			TenantPlugins,
 			ConfiguratorMessages,
 		],
-		// A model call is counted against the budget of the Tenant, then the
-		// Workspace's, then the Task's.
+		// A model call is written down under the locks of every change of a Workspace.
 		&[Tenants, Workspaces, Tasks, TaskRuns, InferenceAttempts],
 		// A due Duty or a delivered event starts a Task.
 		&[Duties, DutyEvents, Tasks, TaskGoalRevisions, TaskRuns],

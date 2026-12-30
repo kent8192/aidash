@@ -6,15 +6,16 @@ use crate::{
 };
 use aidash_application::{
 	Error,
-	coordination::Outcome,
+	coordination::{Outcome, WorkspaceState},
 	model_calls::PlanRetry,
 	ports::{NoProgress, WorkspaceRepository},
-	test_support::{MemoryRepository, participants},
+	test_support::{MemoryRepository, connect_model, in_tenant, participants},
 };
 use aidash_domain::{
 	NoteContent, RunKind, RunPhase, ScratchCheckpoint, ScratchSpace, TaskStatus,
-	budgets::ReservationState,
+	budgets::{Charge, ReservationState},
 	identity::Principal,
+	ids::ConnectionId,
 	notice::Interrupt,
 	projection::native::{NativeMessage, Source},
 	provider::{
@@ -23,7 +24,7 @@ use aidash_domain::{
 	},
 	task::Leave,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::{
 	collections::VecDeque,
@@ -94,6 +95,8 @@ impl ModelProvider for Transport {
 #[derive(Default)]
 struct Environment {
 	model: Arc<Transport>,
+	/// What pays for the model calls. Without it they need no key.
+	connection: Option<ConnectionId>,
 	invoked: Mutex<Vec<Invocation>>,
 	reconciled: Mutex<Vec<Invocation>>,
 }
@@ -125,12 +128,11 @@ impl Runtime for Environment {
 		Ok(Binding {
 			route: aidash_application::coordination::InferenceRoute {
 				model: "reader".into(),
-				connection_id: None,
+				connection_id: self.connection,
 			},
 			instructions: "Inspect missing pages.".into(),
 			input_format: InputFormat::Chat,
 			max_output_tokens: None,
-			estimate_nanocredits: 10,
 			tools,
 			provider: self.model.clone(),
 			progress: Arc::new(NoProgress),
@@ -219,8 +221,34 @@ struct Fixture {
 impl Fixture {
 	fn new(steps: u16) -> Self {
 		let now = Utc::now();
+		let (state, leased) = participants(1, now);
+		Self::of(state, leased[0], None, steps, now)
+	}
+
+	/// The same, but a Connection pays for each call of the Run's Model.
+	fn metered(steps: u16) -> Self {
+		let now = Utc::now();
 		let (mut state, leased) = participants(1, now);
-		let auth = leased[0];
+		let (connection, paid) = connect_model(&mut state, now);
+		in_tenant(&mut state, now, |tenant| {
+			let definition = tenant.registry.models[&paid].definition.clone();
+			for model in tenant.registry.models.values_mut() {
+				model.connection_id = Some(connection);
+				model.definition = definition.clone();
+			}
+			Ok(())
+		})
+		.unwrap();
+		Self::of(state, leased[0], Some(connection), steps, now)
+	}
+
+	fn of(
+		mut state: WorkspaceState,
+		auth: RunAuthority,
+		connection: Option<ConnectionId>,
+		steps: u16,
+		now: DateTime<Utc>,
+	) -> Self {
 		state.leave(auth, Leave::Yield, now).unwrap();
 		let space = ScratchSpace {
 			workspace_id: auth.workspace_id,
@@ -228,7 +256,10 @@ impl Fixture {
 			run_id: auth.run_id,
 		};
 		let repo = Arc::new(MemoryRepository::new(state));
-		let runtime = Arc::new(Environment::default());
+		let runtime = Arc::new(Environment {
+			connection,
+			..Default::default()
+		});
 		let storage = Arc::new(Storage::default());
 		let (drain, rx) = watch::channel(false);
 		let worker = Arc::new(
@@ -317,11 +348,8 @@ async fn a_judge_can_investigate_but_cannot_replace_and_delivery_retries_the_sam
 		assert_eq!(task.task.started_judgment_attempts, 1);
 		assert_eq!(task.judgments[0].dispatches, 3);
 		assert_eq!(task.candidates.len(), 1);
-		assert_eq!(final_state.task_allowance(&task.task).spent_nanocredits, 21);
-		assert_eq!(
-			final_state.task_allowance(&task.task).reserved_nanocredits,
-			0
-		);
+		let spent = final_state.task_spending(task.task.id);
+		assert_eq!((spent.spent_nanocredits, spent.unknown_cost_calls), (21, 0));
 		{
 			let calls = fx.runtime.invoked.lock().unwrap();
 			assert_eq!(calls.len(), 1);
@@ -508,19 +536,19 @@ async fn an_interrupt_cuts_an_inflight_dispatch_and_keeps_its_original_reservati
 		assert_eq!(phase.unwrap(), Some(RunPhase::Stopped));
 		let snapshot = fx.repo.snapshot();
 		let reservation = snapshot.reservations.values().next().unwrap();
-		assert_eq!(reservation.counts(), (0, 10));
+		assert_eq!(reservation.charge(), Charge::Pending);
 		assert_eq!(reservation.run_id, fx.space.run_id);
 		fx.repo
 			.transact(outside, fx.space.workspace_id, |state, now| {
-				assert!(state.settle(reservation.attempt_id, 4, now)?);
-				assert!(!state.settle(reservation.attempt_id, 4, now)?);
+				assert!(state.settle(reservation.attempt_id, Some(4), now)?);
+				assert!(!state.settle(reservation.attempt_id, Some(4), now)?);
 				Ok(())
 			})
 			.await
 			.unwrap();
 		assert_eq!(
-			fx.repo.snapshot().reservations[&reservation.attempt_id].counts(),
-			(4, 0)
+			fx.repo.snapshot().reservations[&reservation.attempt_id].charge(),
+			Charge::Known { nanocredits: 4 }
 		);
 	})
 	.await
@@ -590,7 +618,6 @@ async fn a_dropped_model_stream_is_asked_again_and_its_reservation_settles_late(
 		let pending = fx.repo.snapshot();
 		let lost = pending.reservations.values().next().unwrap();
 		assert_eq!(lost.state, ReservationState::Unknown);
-		assert_eq!(lost.counts(), (0, 10));
 		assert_eq!(model.prompts.lock().unwrap().len(), 1);
 		let demand = async |outside: &mut OutsideTx, after: i64| {
 			fx.repo.set_time(begun + chrono::Duration::seconds(after));
@@ -635,7 +662,39 @@ async fn a_paid_answer_that_cannot_be_used_is_not_bought_again() {
 		);
 		let state = fx.repo.snapshot();
 		assert_eq!(state.reservations.len(), 1);
-		assert_eq!(state.reservations.values().next().unwrap().counts(), (7, 0));
+		let paid = state.reservations.values().next().unwrap();
+		assert_eq!(paid.charge(), Charge::Known { nanocredits: 7 });
+		assert_eq!(model.prompts.lock().unwrap().len(), 1);
+	})
+	.await
+}
+
+/// A receipt without a cost still says that the provider answered, so the Run must not ask again.
+#[tokio::test]
+async fn an_answer_of_unknown_cost_that_cannot_be_used_is_not_bought_again() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::metered(4);
+		let model = &fx.runtime.model;
+		let failure = aidash_domain::context::recovery::Failure::Refused;
+		let answered = ModelResponse {
+			usage_complete: true,
+			..Default::default()
+		};
+		assert_eq!(answered.reported.cost, None);
+		model
+			.replies
+			.lock()
+			.unwrap()
+			.push_back(Err(Error::TerminalResponse(failure, Box::new(answered))));
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Failed)
+		);
+		let state = fx.repo.snapshot();
+		assert_eq!(state.reservations.len(), 1);
+		let attempt = state.reservations.values().next().unwrap();
+		assert_eq!(attempt.state, ReservationState::Completed);
+		assert_eq!(attempt.charge(), Charge::Unknown);
 		assert_eq!(model.prompts.lock().unwrap().len(), 1);
 	})
 	.await
@@ -700,19 +759,23 @@ async fn a_takeover_asks_again_after_a_model_call_that_died_with_its_worker() {
 
 /// A receipt for the lost call counts once beside the call that replaced it.
 async fn settles_late(fx: &Fixture, outside: &mut OutsideTx, lost: AttemptId) {
-	assert_eq!(fx.repo.snapshot().reservations[&lost].counts(), (0, 10));
+	let open = fx.repo.snapshot().reservations[&lost].clone();
+	assert_eq!(
+		(open.state, open.settled_at),
+		(ReservationState::Unknown, None)
+	);
 	fx.repo
 		.transact(outside, fx.space.workspace_id, move |state, now| {
 			assert!(!state.release_unsent(lost, now)?);
-			assert!(state.settle(lost, 4, now)?);
-			assert!(!state.settle(lost, 4, now)?);
+			assert!(state.settle(lost, Some(4), now)?);
+			assert!(!state.settle(lost, Some(4), now)?);
 			Ok(())
 		})
 		.await
 		.unwrap();
 	let state = fx.repo.snapshot();
 	let task = &state.tasks[&fx.space.task_id];
-	assert_eq!(state.task_allowance(&task.task).spent_nanocredits, 11);
+	assert_eq!(state.task_spending(task.task.id).spent_nanocredits, 11);
 	assert_eq!(state.reservations.len(), 2);
 	assert!(
 		state
@@ -757,11 +820,11 @@ async fn dreaming_learns_from_a_closed_task_and_charges_only_the_workspace() {
 		let task = &snapshot.tasks[&id].task;
 		assert_eq!(task.status, TaskStatus::Stopped);
 		assert_eq!(snapshot.memory.len(), 1);
-		assert_eq!(snapshot.task_allowance(task).spent_nanocredits, 0);
+		assert_eq!(snapshot.task_spending(task.id).spent_nanocredits, 0);
 		assert_eq!(
 			snapshot
 				.spending(snapshot.workspace.created_at)
-				.settled_nanocredits,
+				.spent_nanocredits,
 			7
 		);
 		let prompts = model.prompts.lock().unwrap();
@@ -895,68 +958,6 @@ async fn a_specialist_joins_once_and_a_bad_lookup_does_not_replay_the_claim() {
 	.await
 }
 
-#[tokio::test]
-async fn a_parked_inference_wakes_only_after_its_estimate_fits_and_reuses_its_run() {
-	use aidash_application::{
-		coordination::worker_demand, ports::WorkerScan, workspaces::Settings as Change,
-	};
-	use aidash_domain::scaling::SlotFacts;
-	OutsideTx::test_root(async |outside| {
-		let fx = Fixture::new(2);
-		let workspace = fx.space.workspace_id;
-		let room = async |outside: &mut OutsideTx, amount| {
-			fx.repo
-				.transact(outside, workspace, move |state, now| {
-					let limit = state.tasks[&fx.space.task_id]
-						.task
-						.judge_headroom_nanocredits
-						+ amount;
-					state.change_settings(
-						state.tenant.owner_identity_id,
-						Change {
-							monthly_budget_nanocredits: Some(Some(limit)),
-							..Default::default()
-						},
-						now,
-					)
-				})
-				.await
-				.unwrap()
-		};
-		let slots = SlotFacts {
-			effective_ready: 0,
-			most: 2,
-		};
-		room(outside, 9).await;
-		assert_eq!(
-			fx.run(outside, fx.space).await.unwrap(),
-			Some(RunPhase::WaitingForOperation)
-		);
-		assert!(fx.runtime.model.prompts.lock().unwrap().is_empty());
-		assert_eq!(
-			worker_demand(fx.repo.demand(outside).await.unwrap(), slots).demand_slots,
-			0
-		);
-		room(outside, 10).await;
-		assert_eq!(
-			worker_demand(fx.repo.demand(outside).await.unwrap(), slots).released_waits,
-			1
-		);
-		fx.runtime.model.reply(vec![], "Done");
-		let (_stop, rx) = watch::channel(None);
-		let (auth, phase) = fx
-			.worker
-			.execute_next(outside, workspace, rx)
-			.await
-			.unwrap()
-			.unwrap();
-		assert_eq!(auth.run_id, fx.space.run_id);
-		assert_eq!(phase, RunPhase::Retired);
-		assert_eq!(fx.repo.snapshot().reservations.len(), 1);
-	})
-	.await
-}
-
 /// Regression: a refused call parked its Run under a key that nothing ever resolved.
 #[tokio::test]
 async fn a_throttled_model_call_wakes_and_resumes_after_retry_deadline() {
@@ -1002,8 +1003,8 @@ async fn a_throttled_model_call_wakes_and_resumes_after_retry_deadline() {
 			.expect("the Run is due");
 		assert_eq!((auth.run_id, phase), (fx.space.run_id, RunPhase::Retired));
 		let state = fx.repo.snapshot();
-		assert_eq!(state.spending(begun).settled_nanocredits, 7);
-		assert_eq!(state.spending(begun).reserved_nanocredits, 0);
+		let spent = state.spending(begun);
+		assert_eq!((spent.spent_nanocredits, spent.unknown_cost_calls), (7, 0));
 	})
 	.await
 }

@@ -7,7 +7,10 @@ use crate::{
 };
 use aidash_application::{
 	OutsideTx,
-	coordination::{InferenceRoute, WorkspaceState},
+	configurator::{
+		AuthorKind, ConfiguratorMessage, ConfiguratorRepository, ConfiguratorSession, Entry, Turn,
+	},
+	coordination::{InferenceRoute, InferenceUsage, Spending, WorkspaceState},
 	external_operations::{Action, DispatchDecision},
 	ports::WorkspaceRepository,
 	registry::{ConnectionState, INFERENCE, ModelDraft, ModelSource},
@@ -15,7 +18,10 @@ use aidash_application::{
 };
 use aidash_domain::{
 	RunAuthority, RunKind, RunPhase, WorkspaceId,
-	budgets::{BudgetRefusal, NewReservation, Purpose, ReservationState, Reserved},
+	budgets::{
+		AttemptRefusal, BudgetMonth, Charge, NewReservation, Payment, Purpose, Reservation,
+		ReservationState, Reserved,
+	},
 	consent::CallEffect,
 	external_operations::{
 		Answer, Answered, OperationState, Payload, Receipt, ReceiptCheck, ReceiptOutcome,
@@ -30,7 +36,6 @@ use aidash_domain::{
 };
 use aidash_harness::execution::terminal;
 use chrono::{DateTime, Duration, Utc};
-use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -98,7 +103,7 @@ async fn reserve(db: &Store, outside: &mut OutsideTx, authority: RunAuthority) -
 		authority,
 		purpose: Purpose::Participant,
 		request_digest: "e".repeat(64),
-		estimate_nanocredits: 100_000,
+		payment: Payment::Included,
 	}
 }
 
@@ -157,7 +162,7 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner() {
 			assert_eq!(s.inference_usage[&original].route, route("first"));
 			assert_eq!(s.inference_usage[&original].input_tokens, Some(5));
 			assert_eq!(s.reservations[&second].state, ReservationState::Dispatched);
-			assert_eq!(s.spending(now).reserved_nanocredits, 100_000);
+			assert_eq!(s.reservations[&second].charge(), Charge::Pending);
 			assert!(s.record_usage(second, report(30_000, 10), now)?);
 			Ok(())
 		})
@@ -165,8 +170,15 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner() {
 		change(&db, outside, ws, |s, now| {
 			assert_eq!(s.inference_usage[&second].route, route("alternate"));
 			assert_eq!(s.inference_usage[&second].input_tokens, Some(10));
-			assert_eq!(s.spending(now).settled_nanocredits, 100_000);
-			assert_eq!(s.spending(now).reserved_nanocredits, 0);
+			assert_eq!(
+				s.spending(now),
+				Spending {
+					spent_nanocredits: 100_000,
+					input_tokens: 15,
+					output_tokens: 6,
+					..Default::default()
+				}
+			);
 			Ok(())
 		})
 		.await;
@@ -208,8 +220,9 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown() {
 			assert!(s.reconcile_stale_dispatches(now)?.is_empty());
 			assert_eq!(s.reservations[&b].state, ReservationState::Unknown);
 			assert_eq!(s.reservations[&c].state, ReservationState::Rejected);
-			assert_eq!(s.spending(now).settled_nanocredits, 55);
-			assert_eq!(s.spending(now).reserved_nanocredits, 100_000);
+			assert_eq!(s.reservations[&b].charge(), Charge::Included);
+			let sum = s.spending(now);
+			assert_eq!((sum.spent_nanocredits, sum.included_calls), (55, 1));
 			let usage = &s.inference_usage[&a];
 			assert_eq!(
 				(
@@ -222,6 +235,157 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown() {
 			Ok(())
 		})
 		.await;
+	})
+	.await;
+}
+
+/// The Tenant's sum is made in the database and the Workspace's in memory, by the same rules.
+#[tokio::test]
+async fn every_kind_of_call_reads_back_and_counts_the_same_for_its_tenant() {
+	let (_fixture, db, ws, owner) = workspace().await;
+	test_root(async |outside| {
+		let first = start(&db, outside, ws).await;
+		let connection = ConnectionId::from(Uuid::new_v4());
+		connect(&db, outside, ws, connection, "openrouter.ai", INFERENCE).await;
+		let tenant_id = tenant_of(&db, outside, ws).await;
+		let written = change(&db, outside, ws, |s, now| {
+			for purpose in Purpose::ALL {
+				let mut run_id = first.run_id;
+				if *purpose != Purpose::Participant {
+					// A Run of that kind, which is over.
+					let task = s.task_mut(first.task_id)?;
+					let mut run = task.runs[&first.run_id].clone();
+					run_id = Uuid::now_v7().into();
+					run.id = run_id;
+					run.role_kind = match purpose {
+						Purpose::GoalJudge => RunKind::GoalJudge,
+						_ => RunKind::Dreaming,
+					};
+					run.phase = RunPhase::Stopped;
+					run.lease_holder_worker_id = None;
+					run.lease_expires_at = None;
+					task.runs.insert(run_id, run);
+				}
+				for payment in Payment::ALL {
+					for (state, actual_nanocredits) in [
+						(ReservationState::Dispatched, None),
+						(ReservationState::Unknown, None),
+						(ReservationState::Rejected, Some(0)),
+						(ReservationState::Completed, Some(7)),
+						(ReservationState::Completed, None),
+					] {
+						let id = Uuid::new_v4().into();
+						let row = Reservation {
+							attempt_id: id,
+							tenant_id,
+							workspace_id: ws,
+							task_id: first.task_id,
+							run_id,
+							execution_generation: first.generation,
+							purpose: *purpose,
+							month: BudgetMonth::of(now),
+							request_digest: "e".repeat(64),
+							payment: *payment,
+							state,
+							actual_nanocredits,
+							created_at: now,
+							settled_at: matches!(
+								state,
+								ReservationState::Rejected | ReservationState::Completed
+							)
+							.then_some(now),
+						};
+						let usage = InferenceUsage {
+							route: InferenceRoute {
+								model: "chat".into(),
+								connection_id: (*payment == Payment::Metered).then_some(connection),
+							},
+							input_tokens: Some(10),
+							output_tokens: actual_nanocredits.map(|_| 1),
+							cache_read_tokens: None,
+						};
+						s.reservations.insert(id, row);
+						s.inference_usage.insert(id, usage);
+					}
+				}
+			}
+			Ok(s.reservations.clone())
+		})
+		.await;
+		assert_eq!(written.len(), 45);
+		let (read, of_calls) = change(&db, outside, ws, |s, now| {
+			Ok((s.reservations.clone(), s.spending(now)))
+		})
+		.await;
+		assert_eq!(read, written);
+		// For each purpose: one paid call of each payment, and an unknown and an unpriced one,
+		// which cost something unless they are included or have attempts of their own.
+		let expected = Spending {
+			spent_nanocredits: 63,
+			unknown_cost_calls: 6,
+			included_calls: 6,
+			input_tokens: 450,
+			output_tokens: 18,
+		};
+		assert_eq!(of_calls, expected);
+
+		let asked = Spending {
+			spent_nanocredits: 100,
+			unknown_cost_calls: 20,
+			included_calls: 3,
+			input_tokens: 4,
+			output_tokens: 5,
+		};
+		let turn = Turn {
+			engine: Some("Paid".into()),
+			spending: asked,
+			..Default::default()
+		};
+		let session = db
+			.open_session(outside, tenant_id, |_, now| {
+				Ok(ConfiguratorSession {
+					id: Uuid::now_v7(),
+					tenant_id,
+					title: String::new(),
+					created_by: owner,
+					selected_engine: None,
+					created_at: now,
+					updated_at: now,
+				})
+			})
+			.await
+			.unwrap()
+			.id;
+		let said = turn.clone();
+		db.transact_session(outside, tenant_id, session, move |_, conversation, now| {
+			conversation.messages.push(Entry {
+				message: ConfiguratorMessage {
+					id: Uuid::now_v7(),
+					session_id: session,
+					sequence: 0,
+					author_kind: AuthorKind::Configurator,
+					author_id: Some(owner),
+					body: String::new(),
+					tool_calls: Vec::new(),
+					diffs: Vec::new(),
+					action_cards: Vec::new(),
+					created_at: now,
+				},
+				turn: Some(said),
+			});
+			Ok(())
+		})
+		.await
+		.unwrap();
+		let (read, usage) = db
+			.transact_session(outside, tenant_id, session, |tenant, conversation, now| {
+				let turn = conversation.messages[0].turn.clone();
+				Ok((turn, tenant.usage_summary(now)))
+			})
+			.await
+			.unwrap();
+		assert_eq!(read, Some(turn));
+		assert_eq!(usage.spending, of_calls.and(asked));
 	})
 	.await;
 }
@@ -255,10 +419,10 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice() {
 		};
 		assert!(matches!(
 			*refusal,
-			ReceiptRefusal::Work(WorkRefusal::Budget(BudgetRefusal::OtherRequest))
+			ReceiptRefusal::Work(WorkRefusal::Attempt(AttemptRefusal::OtherRequest))
 		));
 		change(&db, outside, ws, |s, now| {
-			assert_eq!(s.spending(now).reserved_nanocredits, 100_000);
+			assert_eq!(s.reservations[&first].charge(), Charge::Pending);
 			assert!(s.record_usage(first, report(19, 8), now)?);
 			Ok(())
 		})
@@ -269,8 +433,7 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice() {
 		);
 		change(&db, outside, ws, |s, now| {
 			assert_eq!(s.reservations.len(), 1);
-			assert_eq!(s.spending(now).settled_nanocredits, 19);
-			assert_eq!(s.spending(now).reserved_nanocredits, 0);
+			assert_eq!(s.spending(now).spent_nanocredits, 19);
 			Ok(())
 		})
 		.await;
@@ -359,7 +522,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation() {
 			let operation = &s.task(first.task_id)?.operations[0];
 			assert_eq!(operation.state, OperationState::DispatchedOutcomeUnknown);
 			assert_eq!(operation.reports.len(), 1);
-			assert_eq!(s.spending(now).reserved_nanocredits, 100_000);
+			assert_eq!(s.reservations[&attempt].charge(), Charge::Pending);
 			let receipt = VerifiedReceipt::new(
 				permit.dispatch(),
 				Receipt {
@@ -375,7 +538,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation() {
 				s.settle_external(first.task_id, op.id, receipt, now)?,
 				Settlement::First(ReceiptOutcome::Succeeded)
 			);
-			assert!(s.settle(attempt, 65, now)?);
+			assert!(s.settle(attempt, Some(65), now)?);
 			Ok(())
 		})
 		.await;
@@ -386,7 +549,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation() {
 			assert_eq!(operations[0].attempt_id, Some(attempt));
 			assert_eq!(operations[0].receipts[0].reference, "message-123");
 			assert_eq!(operations[0].reports.len(), 1);
-			assert_eq!(s.spending(now).settled_nanocredits, 65);
+			assert_eq!(s.spending(now).spent_nanocredits, 65);
 			assert!(
 				s.dispatch_external(replacement, op.id, action.effect, now)
 					.is_err()
@@ -687,13 +850,8 @@ async fn an_unbound_model_wait_stays_idle_until_a_model_is_enabled() {
 	.await;
 }
 
-#[rstest]
-#[case::budget(true)]
-#[case::model(false)]
 #[tokio::test]
-async fn deferred_dreaming_survives_outcome_delivery_and_starts_once_budget_or_model_recovers(
-	#[case] lacks_money: bool,
-) {
+async fn deferred_dreaming_survives_outcome_delivery_and_starts_once_a_model_recovers() {
 	let (_fixture, db, ws, owner) = workspace().await;
 	test_root(async |outside| {
 		let first = start(&db, outside, ws).await;
@@ -711,19 +869,15 @@ async fn deferred_dreaming_survives_outcome_delivery_and_starts_once_budget_or_m
 				},
 			};
 			t.save_model(owner, &draft, now)?;
-			if !lacks_money {
-				t.connection_refused(connection, now)?;
-			}
-			Ok(())
+			t.connection_refused(connection, now)
 		})
 		.await;
-		let budget = |limit: Option<i64>| Settings {
+		let learn = Settings {
 			dreaming_enabled: Some(true),
-			monthly_budget_nanocredits: Some(limit),
 			..Default::default()
 		};
 		change(&db, outside, ws, |s, now| {
-			s.change_settings(owner, budget(lacks_money.then_some(1)), now)?;
+			s.change_settings(owner, learn, now)?;
 			s.stop_task(task, owner, now)
 		})
 		.await;
@@ -742,10 +896,6 @@ async fn deferred_dreaming_survives_outcome_delivery_and_starts_once_budget_or_m
 			assert!(next(&db, outside, ws).await.is_none());
 		}
 
-		change(&db, outside, ws, |s, now| {
-			s.change_settings(owner, budget(None), now)
-		})
-		.await;
 		in_tenant(&db, outside, ws, |t, _| {
 			let connection = t.registry.connections.get_mut(&connection).unwrap();
 			connection.state = ConnectionState::Active;
