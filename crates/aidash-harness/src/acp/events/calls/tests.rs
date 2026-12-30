@@ -3,6 +3,10 @@ use rstest::rstest;
 
 /// Tell `records` about one call and see what is kept after each.
 fn told(records: &[Value]) -> Vec<ToolStep> {
+	told_by(HarnessKind::Codex, records)
+}
+
+fn told_by(harness: HarnessKind, records: &[Value]) -> Vec<ToolStep> {
 	let mut calls = Vec::new();
 	let steps = records.iter().map(|record| {
 		let is_new = record["sessionUpdate"] == "tool_call";
@@ -21,7 +25,7 @@ fn told(records: &[Value]) -> Vec<ToolStep> {
 			usage: ActivityUsage::default(),
 			payload: Map::new(),
 		};
-		let Some(Taken::Tool(step)) = take_in(&mut calls, HarnessKind::Codex, &record, row) else {
+		let Some(Taken::Tool(step)) = take_in(&mut calls, harness, &record, row) else {
 			panic!("{record} is news");
 		};
 		*step
@@ -36,6 +40,53 @@ fn command(line: &str) -> Value {
 
 fn gave(output: &str) -> Value {
 	json!({"sessionUpdate":"tool_call_update","status":"completed","rawOutput":{"stdout":output}})
+}
+
+/// Each harness has its own names for the command, its directory and its exit code.
+#[rstest]
+#[case::claude_code(
+	HarnessKind::ClaudeCode,
+	json!({"name":"Bash","rawInput":{"command":"make test"}}),
+	json!({"exitCode":2,"rawOutput":"1 failed"}),
+	"make test"
+)]
+#[case::codex(
+	HarnessKind::Codex,
+	json!({"name":"exec_command","rawInput":{"command":["bash","-lc","make test"],"cwd":"/work"}}),
+	json!({"rawOutput":{"formatted_output":"1 failed","exit_code":2}}),
+	"# cwd: /work\nmake test"
+)]
+#[case::antigravity(
+	HarnessKind::Antigravity,
+	json!({"name":"run_command",
+		"rawInput":{"CommandLine":"make test","Cwd":"/work","WaitMsBeforeAsync":2000}}),
+	json!({"rawOutput":{"stdout":"1 failed","exitCode":2}}),
+	"# cwd: /work\nmake test"
+)]
+fn a_failed_command_reads_the_same_from_every_harness(
+	#[case] harness: HarnessKind,
+	#[case] mut asked: Value,
+	#[case] mut ended: Value,
+	#[case] input: &str,
+) {
+	for (record, kind, status) in [
+		(&mut asked, "tool_call", "in_progress"),
+		(&mut ended, "tool_call_update", "completed"),
+	] {
+		record["sessionUpdate"] = json!(kind);
+		record["status"] = json!(status);
+		record["title"] = json!("make test");
+		record["kind"] = json!("execute");
+	}
+	let [asked, ended] = &told_by(harness, &[asked.clone(), ended.clone()])[..] else {
+		unreachable!()
+	};
+	assert_eq!(asked.activity.payload["command_preview"], "make test");
+	assert_eq!(asked.activity.payload["kind"], "execute");
+	assert_eq!(asked.content.input.as_deref(), Some(input));
+	assert_eq!(ended.activity.payload["exit_code"], 2);
+	assert_eq!(ended.activity.status.as_deref(), Some("failed"));
+	assert_eq!(ended.content.output.as_deref(), Some("1 failed"));
 }
 
 /// Only the first record names what the output of the last one is made of.

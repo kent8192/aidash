@@ -286,10 +286,12 @@ fn seen(call: &OpenCall, told: &Value) -> (Summary, NewContent) {
 	// it could be the text of a Memory note.
 	if !call.is_ours && call.sources.len() <= MOST_SOURCES {
 		content.input = command
-			.map(|command| match input["cwd"].as_str() {
-				Some(cwd) => format!("# cwd: {cwd}\n{command}"),
-				None => command,
-			})
+			.map(
+				|command| match input["cwd"].as_str().or(input["Cwd"].as_str()) {
+					Some(cwd) => format!("# cwd: {cwd}\n{command}"),
+					None => command,
+				},
+			)
 			.or_else(|| pretty(input));
 		content.diff = diff.map(|diff| diff.text);
 		content.output = output(told);
