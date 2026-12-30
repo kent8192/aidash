@@ -125,19 +125,20 @@ pub fn refused(status: StatusCode, code: &'static str) -> Response<StreamBody> {
 }
 
 #[derive(Clone)]
-pub struct Forwarder {
-	permitted: reqwest::Client,
-	public: reqwest::Client,
-}
+pub struct Forwarder(Clients);
 impl Forwarder {
+	/// Sends requests to External services.
 	pub fn new() -> crate::Result<Self> {
-		let (permitted, public) = upstream_clients(|client| client)?;
-		Ok(Self { permitted, public })
+		Clients::new(IDLE, |client| client).map(Self)
+	}
+	/// Sends the model requests of External Agents, whose answers can take
+	/// minutes to begin.
+	pub fn for_models() -> crate::Result<Self> {
+		Clients::new(agents::SILENCE, |client| client).map(Self)
 	}
 	#[cfg(feature = "test-support")]
 	pub fn with_test_upstreams(upstreams: &super::TestUpstreams) -> crate::Result<Self> {
-		let (permitted, public) = upstreams.clients()?;
-		Ok(Self { permitted, public })
+		Ok(Self(upstreams.upstreams()?.services))
 	}
 	pub async fn send(
 		&self,
@@ -147,12 +148,8 @@ impl Forwarder {
 		if !aidash_domain::workspace_secrets::header_valid(call.attach.header()) {
 			return refused(StatusCode::FORBIDDEN, "secret_destination_refused");
 		}
-		let client = match call.destination {
-			aidash_domain::keyless::Destination::Permitted => &self.permitted,
-			aidash_domain::keyless::Destination::PublicOnly => &self.public,
-			aidash_domain::keyless::Destination::Forbidden => {
-				return refused(StatusCode::FORBIDDEN, "secret_destination_refused");
-			}
+		let Some(client) = self.0.reaching(call.destination) else {
+			return refused(StatusCode::FORBIDDEN, "secret_destination_refused");
 		};
 		// Include uploads and streamed responses in the original admission's
 		// lifetime even when the gateway loses its connection to the server.

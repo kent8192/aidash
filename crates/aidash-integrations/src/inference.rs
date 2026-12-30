@@ -24,7 +24,7 @@ pub mod cache_salt;
 pub use cache_salt::{CacheSaltKey, CacheSaltKeys};
 mod issuer;
 pub use issuer::CapabilityIssuer;
-mod provider_activity;
+pub(crate) mod provider_activity;
 pub mod responses;
 pub(crate) mod streaming_body;
 pub use streaming_body::{MediaOpener, OpenedMedia};
@@ -1524,26 +1524,28 @@ pub fn parse_openai(body: &[u8]) -> Result<ModelResponse> {
 /// Retain bounded, explicit response fields only. In particular, a provider
 /// name is not an endpoint tag, and no requested value fills a missing field.
 fn provider_identity(value: &Value) -> Option<ProviderIdentity> {
-	let field = |name: &str| {
-		value
-			.get(name)
-			.and_then(Value::as_str)
-			.filter(|text| {
-				!text.trim().is_empty()
-					&& text.len() <= PROVIDER_IDENTITY_FIELD_BYTES
-					&& !text.chars().any(char::is_control)
-			})
-			.map(str::to_owned)
-	};
 	let identity = ProviderIdentity {
-		reported_model: field("model"),
-		reported_provider: field("provider"),
+		reported_model: identity_field(value, "model"),
+		reported_provider: identity_field(value, "provider"),
 		// OpenRouter's ordinary completion schema does not report an exact
 		// endpoint tag. Preserve one only if explicitly supplied upstream.
-		reported_route: field("provider_route"),
-		provider_request_id: field("id"),
+		reported_route: identity_field(value, "provider_route"),
+		provider_request_id: identity_field(value, "id"),
 	};
 	(identity != ProviderIdentity::default()).then_some(identity)
+}
+
+/// One such field, if it is bounded text.
+pub(crate) fn identity_field(value: &Value, name: &str) -> Option<String> {
+	value
+		.get(name)
+		.and_then(Value::as_str)
+		.filter(|text| {
+			!text.trim().is_empty()
+				&& text.len() <= PROVIDER_IDENTITY_FIELD_BYTES
+				&& !text.chars().any(char::is_control)
+		})
+		.map(str::to_owned)
 }
 
 fn field(v: &Value, key: &str) -> Result<String> {

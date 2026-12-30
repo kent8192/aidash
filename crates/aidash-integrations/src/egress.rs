@@ -4,6 +4,7 @@ use aidash_application::egress::{
 	Admission, Direction, EgressScopes, ExternalAdmission, Meter, RequestTimes, ScopeSettings,
 	ServiceRefusal,
 };
+use aidash_domain::provider::usage::UsageOutcome;
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
@@ -22,14 +23,14 @@ use std::{
 use tokio::{net::TcpListener, sync::watch};
 use url::Url;
 
+mod agents;
 pub mod attachment;
 mod dispatch;
 mod revocations;
+use agents::KeyHolder;
+pub use agents::{ExternalAgentAuthority, ExternalAgentGatewayAdmission, ModelApi, ModelCall};
 use dispatch::live_scope;
-pub use dispatch::{
-	ExternalAgentAuthority, ExternalAgentGatewayAdmission, ServiceArguments, ServiceDispatch,
-	ServiceRequest, UploadChunk,
-};
+pub use dispatch::{ServiceArguments, ServiceDispatch, ServiceRequest, UploadChunk};
 use revocations::Revocation;
 pub use revocations::Revocations;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -241,7 +242,7 @@ pub(crate) async fn record_settling(
 				method = %label.method,
 				status,
 				%cause,
-				"Egress request record abandoned; it keeps status 0"
+				"Egress request record abandoned; its outcome stays unknown"
 			);
 			return;
 		}
@@ -1021,8 +1022,8 @@ pub async fn serve_with_scopes(
 	settings: GatewaySettings,
 	stopping: watch::Receiver<bool>,
 ) -> crate::Result<()> {
-	let (client, public) = upstream_clients(|builder| builder)?;
-	serve_with_clients(listener, scopes, settings, stopping, client, public).await
+	let upstreams = Upstreams::new(|builder| builder)?;
+	serve_with_upstreams(listener, scopes, settings, stopping, upstreams).await
 }
 
 /// A test listener whose permitted-origin client trusts the local fixture CA.
@@ -1034,28 +1035,76 @@ pub async fn serve_with_test_client(
 	stopping: watch::Receiver<bool>,
 	client: reqwest::Client,
 ) -> crate::Result<()> {
-	let public = crate::keyless::public_client(IDLE, IDLE)?;
-	serve_with_clients(listener, scopes, settings, stopping, client, public).await
+	let clients = Clients {
+		permitted: client,
+		public: crate::keyless::public_client(IDLE, IDLE)?,
+	};
+	let upstreams = Upstreams {
+		services: clients.clone(),
+		models: clients,
+	};
+	serve_with_upstreams(listener, scopes, settings, stopping, upstreams).await
 }
 
-/// The gateway's two upstream clients: one for brokered and permitted
-/// destinations, and one that reaches only public addresses.
-fn upstream_clients(
-	configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
-) -> crate::Result<(reqwest::Client, reqwest::Client)> {
-	let builder = || {
-		reqwest::Client::builder()
-			.redirect(reqwest::redirect::Policy::none())
-			.retry(reqwest::retry::never())
-			.no_proxy()
-			.connect_timeout(IDLE)
-			.read_timeout(IDLE)
-	};
-	let client = configure(builder()).build().map_err(crate::http_error)?;
-	let public = configure(builder().dns_resolver(Arc::new(crate::keyless::PublicDns)))
-		.build()
-		.map_err(crate::http_error)?;
-	Ok((client, public))
+/// The gateway's upstream clients.
+#[derive(Clone)]
+struct Upstreams {
+	services: Clients,
+	/// For the model requests of External Agents.
+	models: Clients,
+}
+
+impl Upstreams {
+	fn new(
+		configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+	) -> crate::Result<Self> {
+		Ok(Self {
+			services: Clients::new(IDLE, &configure)?,
+			models: Clients::new(agents::SILENCE, &configure)?,
+		})
+	}
+}
+
+#[derive(Clone)]
+struct Clients {
+	/// Reaches brokered and permitted destinations.
+	permitted: reqwest::Client,
+	/// Reaches only public addresses.
+	public: reqwest::Client,
+}
+
+impl Clients {
+	/// `silence` is how long a destination may send nothing.
+	fn new(
+		silence: Duration,
+		configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+	) -> crate::Result<Self> {
+		let builder = || {
+			reqwest::Client::builder()
+				.redirect(reqwest::redirect::Policy::none())
+				.retry(reqwest::retry::never())
+				.no_proxy()
+				.connect_timeout(IDLE)
+				.read_timeout(silence)
+		};
+		let permitted = configure(builder()).build().map_err(crate::http_error)?;
+		let public = configure(builder().dns_resolver(Arc::new(crate::keyless::PublicDns)))
+			.build()
+			.map_err(crate::http_error)?;
+		Ok(Self { permitted, public })
+	}
+
+	/// The client for `destination`, or `None` when nothing may be sent there.
+	fn reaching(
+		&self,
+		destination: aidash_domain::keyless::Destination,
+	) -> Option<&reqwest::Client> {
+		match destination {
+			aidash_domain::keyless::Destination::PublicOnly => Some(&self.public),
+			aidash_domain::keyless::Destination::Permitted => Some(&self.permitted),
+			aidash_domain::keyless::Destination::Forbidden => None,
+		}
+	}
 }
 
 /// Loopback stand-ins for the hosts a test gateway reaches.
@@ -1075,13 +1124,13 @@ pub struct TestUpstreams {
 
 #[cfg(feature = "test-support")]
 impl TestUpstreams {
-	fn clients(&self) -> crate::Result<(reqwest::Client, reqwest::Client)> {
+	fn upstreams(&self) -> crate::Result<Upstreams> {
 		let roots = self
 			.roots
 			.iter()
 			.map(|der| reqwest::Certificate::from_der(der).map_err(crate::http_error))
 			.collect::<crate::Result<Vec<_>>>()?;
-		upstream_clients(|mut builder| {
+		Upstreams::new(|mut builder| {
 			builder = builder.tls_certs_merge(roots.clone());
 			for (host, address) in &self.hosts {
 				builder = builder.resolve(host, *address);
@@ -1103,34 +1152,27 @@ pub async fn serve_with_test_upstreams(
 	stopping: watch::Receiver<bool>,
 	upstreams: TestUpstreams,
 ) -> crate::Result<()> {
-	let (client, public) = upstreams.clients()?;
+	let clients = upstreams.upstreams()?;
 	let routes = upstreams
 		.hosts
 		.into_iter()
 		.map(|(host, address)| (host.to_ascii_lowercase(), address))
 		.collect();
 	let tunnels = proxy::TunnelManager::new(stopping.clone()).with_routes(routes);
-	serve_with_manager(
-		listener, scopes, settings, stopping, client, public, tunnels,
-	)
-	.await
+	serve_with_manager(listener, scopes, settings, stopping, clients, tunnels).await
 }
 
 /// The serving loop, with the upstream clients supplied. Tests give it clients
 /// that reach a local stand-in for the package registries.
-async fn serve_with_clients(
+async fn serve_with_upstreams(
 	listener: TcpListener,
 	scopes: Arc<dyn EgressScopes>,
 	settings: GatewaySettings,
 	stopping: watch::Receiver<bool>,
-	client: reqwest::Client,
-	public: reqwest::Client,
+	upstreams: Upstreams,
 ) -> crate::Result<()> {
 	let tunnels = proxy::TunnelManager::new(stopping.clone());
-	serve_with_manager(
-		listener, scopes, settings, stopping, client, public, tunnels,
-	)
-	.await
+	serve_with_manager(listener, scopes, settings, stopping, upstreams, tunnels).await
 }
 
 async fn serve_with_manager(
@@ -1138,8 +1180,7 @@ async fn serve_with_manager(
 	scopes: Arc<dyn EgressScopes>,
 	settings: GatewaySettings,
 	mut stopping: watch::Receiver<bool>,
-	client: reqwest::Client,
-	public: reqwest::Client,
+	upstreams: Upstreams,
 	mut tunnels: proxy::TunnelManager,
 ) -> crate::Result<()> {
 	tunnels.revocations = settings.revocations.clone();
@@ -1191,7 +1232,7 @@ async fn serve_with_manager(
 			Some(_) = connections.join_next(), if !connections.is_empty() => {},
 			accepted = listener.accept() => {
 				let Some((socket, _)) = failures.settle(accepted, &mut stopping).await else { continue; };
-				let client = client.clone(); let public = public.clone(); let scopes = scopes.clone(); let tunnels = tunnels.clone(); let settings = settings.clone();
+				let upstreams = upstreams.clone(); let scopes = scopes.clone(); let tunnels = tunnels.clone(); let settings = settings.clone();
 				connections.spawn(async move {
 					let connection_lease = Arc::new(std::sync::Mutex::new(None));
 					let unread = UnreadBody::default();
@@ -1199,19 +1240,19 @@ async fn serve_with_manager(
 					let lingering_tunnel = connection_lease.clone();
 					let service = service_fn(move |request| {
 						noting.note(&request);
-						let client=client.clone(); let public=public.clone(); let scopes=scopes.clone(); let settings=settings.clone(); let tunnels=tunnels.clone(); let connection_lease=connection_lease.clone();
+						let Upstreams { services, models } = upstreams.clone(); let scopes=scopes.clone(); let settings=settings.clone(); let tunnels=tunnels.clone(); let connection_lease=connection_lease.clone();
 						async move {
 							let response = if request.method() == hyper::Method::CONNECT || request.uri().scheme().is_some() {
 								let connect = request.method() == hyper::Method::CONNECT;
 								// An External service request never becomes a Host connection: it
 								// is not counted, allowlisted or resolved as one (#738).
 								let mut response = if is_services_host(&request) {
-									if connect { refuse(StatusCode::BAD_REQUEST, "external_service_requires_http") } else { forward_service(request, client, public, scopes, tunnels, settings, connection_lease).await }
+									if connect { refuse(StatusCode::BAD_REQUEST, "external_service_requires_http") } else { forward_service(request, services, scopes, tunnels, settings, connection_lease).await }
 								} else { proxy::forward(request, scopes, tunnels, &settings, connection_lease, proxy::public_addresses).await };
 								if !connect || response.status() != StatusCode::OK { response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close")); }
 								response
 							} else if request.uri().path().starts_with(aidash_domain::external_agent::GATEWAY_PATH_PREFIX) {
-								let mut response = forward_external_agent_gateway(request, client, public, settings).await;
+								let mut response = forward_external_agent_gateway(request, models, settings).await;
 								response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close"));
 								response
 							} else { refuse(StatusCode::NOT_FOUND, "egress_route_not_found") };
@@ -1311,8 +1352,7 @@ fn service_refused(refusal: &ServiceRefusal) -> Response<Body> {
 /// its Workspace Secret on the way.
 async fn forward_service(
 	request: Request<hyper::body::Incoming>,
-	client: reqwest::Client,
-	public: reqwest::Client,
+	clients: Clients,
 	scopes: Arc<dyn EgressScopes>,
 	manager: Arc<proxy::TunnelManager>,
 	settings: Arc<GatewaySettings>,
@@ -1522,7 +1562,11 @@ async fn forward_service(
 	};
 	let hop = if let Some(attacher) = attacher {
 		match attacher
-			.hop(&client, &service_url, &admission.definition.base_url)
+			.hop(
+				&clients.permitted,
+				&service_url,
+				&admission.definition.base_url,
+			)
 			.await
 		{
 			Ok(hop) => Some(hop),
@@ -1544,20 +1588,16 @@ async fn forward_service(
 	// itself and applies the public-address rule there.
 	let selected = if let Some(hop) = &hop {
 		&hop.client
+	} else if let Some(client) = clients.reaching(admission.destination) {
+		client
 	} else {
-		match admission.destination {
-			aidash_domain::keyless::Destination::PublicOnly => &public,
-			aidash_domain::keyless::Destination::Permitted => &client,
-			aidash_domain::keyless::Destination::Forbidden => {
-				return completion
-					.fail(
-						StatusCode::FORBIDDEN,
-						"destination_forbidden",
-						"egress_forbidden",
-					)
-					.await;
-			}
-		}
+		return completion
+			.fail(
+				StatusCode::FORBIDDEN,
+				"destination_forbidden",
+				"egress_forbidden",
+			)
+			.await;
 	};
 	let mut upstream = selected
 		.request(request.method().clone(), upstream_url)
@@ -1888,24 +1928,6 @@ fn bridge_response(
 	result
 }
 
-pub fn external_agent_target(rest: &str, query: Option<&str>) -> Result<Url, BoxError> {
-	if rest.is_empty()
-		|| rest.contains('\\')
-		|| rest.chars().any(char::is_control)
-		|| rest.split('/').any(|segment| segment == "..")
-	{
-		return Err(io_error("invalid_egress_route"));
-	}
-	let base = Url::parse(aidash_domain::external_agent::CLAUDE_API_ORIGIN)?;
-	let mut url = base.join(rest.trim_start_matches('/'))?;
-	if url.origin() != base.origin() || !url.username().is_empty() || url.password().is_some() {
-		return Err(io_error("invalid_egress_route"));
-	}
-	url.set_query(query);
-	url.set_fragment(None);
-	Ok(url)
-}
-
 /// Asks `check` every few seconds while a stream is open and reports the first
 /// refusal, or an authority that stays unreachable.
 fn spawn_monitor<F>(
@@ -1948,200 +1970,68 @@ where
 	)
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-impl Drop for AbortOnDrop {
-	fn drop(&mut self) {
-		self.0.abort();
-	}
-}
-
-/// Forwards `/v3/external-agent-gateway/{operation_id}/{*rest}` from an isolated
-/// Claude Code ACP Pod to `https://api.anthropic.com/{rest}` (directly or via the
-/// Workspace Secret Broker with a fresh capability token).
+/// Forwards what a harness asks below [`GATEWAY_PATH_PREFIX`] to its model API.
+///
+/// [`GATEWAY_PATH_PREFIX`]: aidash_domain::external_agent::GATEWAY_PATH_PREFIX
 async fn forward_external_agent_gateway(
 	request: Request<hyper::body::Incoming>,
-	client: reqwest::Client,
-	public: reqwest::Client,
+	clients: Clients,
 	settings: Arc<GatewaySettings>,
 ) -> Response<Body> {
-	use aidash_domain::external_agent::{CLAUDE_API_ORIGIN, GATEWAY_HEADER, GATEWAY_PATH_PREFIX};
-	let tail = request
-		.uri()
-		.path()
-		.strip_prefix(GATEWAY_PATH_PREFIX)
-		.unwrap_or("");
-	let Some((op_raw, rest)) = tail.split_once('/') else {
-		return refuse(StatusCode::NOT_FOUND, "egress_route_not_found");
+	let (head, body) = request.into_parts();
+	let refused = |refusal: Refusal| refuse(refusal.status, refusal.code);
+	let admitting = tokio::time::Instant::now();
+	let call = match agents::admit(&head, &settings).await {
+		Ok(call) => call,
+		Err(refusal) => return refused(refusal),
 	};
-	let Ok(operation_id) = uuid::Uuid::parse_str(op_raw) else {
-		return refuse(StatusCode::NOT_FOUND, "egress_route_not_found");
-	};
-	let query = request.uri().query().map(str::to_owned);
-	let service_url = match external_agent_target(rest, query.as_deref()) {
-		Ok(url) => url,
-		Err(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_egress_route"),
-	};
-	let Some(token) = request
-		.headers()
-		.get(GATEWAY_HEADER)
-		.and_then(|value| value.to_str().ok())
-		.map(str::trim)
-		.filter(|value| !value.is_empty() && value.len() <= 2048)
-		.map(str::to_owned)
-	else {
-		return refuse(StatusCode::UNAUTHORIZED, "gateway_token_required");
-	};
-	let Some(scopes) = settings.agents.clone() else {
-		return refuse(StatusCode::FORBIDDEN, "gateway_forbidden");
-	};
-	let operation_id = operation_id.into();
-	let admission = match scopes
-		.admit_external_agent_gateway(operation_id, &token, request.method().as_str(), rest)
-		.await
-	{
-		Ok(admission) => admission,
-		Err(aidash_application::Error::Unauthorized) => {
-			return refuse(StatusCode::UNAUTHORIZED, "gateway_token_invalid");
-		}
-		Err(aidash_application::Error::ForbiddenBecause(_)) => {
-			return refuse(StatusCode::FORBIDDEN, "gateway_forbidden");
-		}
-		Err(aidash_application::Error::Invalid(message)) if message == "secret_unavailable" => {
-			return refuse(StatusCode::FAILED_DEPENDENCY, "secret_unavailable");
-		}
-		Err(
-			aidash_application::Error::Invalid(_)
-			| aidash_application::Error::Upstream(_)
-			| aidash_application::Error::Internal(_)
-			| aidash_application::Error::Unavailable(_),
-		) => {
-			return refuse(StatusCode::SERVICE_UNAVAILABLE, "broker_unavailable");
-		}
-		Err(error) => {
-			let cause = without(
-				without(error.to_string(), &token, "[token]"),
-				rest,
-				"[path]",
-			);
-			tracing::error!(
-				%operation_id,
-				method = %request.method(),
-				%cause,
-				"External agent gateway admission failed"
-			);
-			return refuse(
-				StatusCode::SERVICE_UNAVAILABLE,
-				aidash_domain::egress::UNAVAILABLE,
-			);
-		}
-	};
-	let authority = admission.authority;
-	if authority.generation == aidash_domain::ExecutionGeneration::FIRST
-		|| !aidash_domain::workspace_secrets::header_valid(admission.attach.header())
-		|| (admission.route.is_some() && admission.credential.is_some())
-		|| admission
-			.route
-			.as_ref()
-			.is_some_and(|route| route.workspace_id != authority.workspace_id)
-		|| matches!(
-			admission.destination,
-			aidash_domain::keyless::Destination::Forbidden
-		) {
-		return refuse(StatusCode::FORBIDDEN, "gateway_forbidden");
-	}
-	if !settings.accepts(&authority.workspace_id) {
-		return refuse(StatusCode::FORBIDDEN, "egress_wrong_ip_group");
-	}
-	let remaining = (admission.expires_at - chrono::Utc::now())
-		.to_std()
-		.unwrap_or_default();
-	if remaining.is_zero() {
-		return refuse(StatusCode::FORBIDDEN, "operation_expired");
-	}
-	let deadline = tokio::time::Instant::now() + remaining;
-	let attacher = match &admission.route {
-		Some(route) => Some(attachment::Attacher::Broker(route)),
-		None if admission.credential.is_none() => Some(attachment::Attacher::Server {
-			address: &settings.attacher,
-			path: format!("agents/{operation_id}/{rest}"),
-			proof: &token,
-		}),
-		None => None,
-	};
-	let hop = if let Some(attacher) = attacher {
-		match attacher.hop(&client, &service_url, CLAUDE_API_ORIGIN).await {
-			Ok(hop) => Some(hop),
-			Err(refusal) => return refusal.response(),
-		}
-	} else {
-		None
-	};
-	let brokered = hop.is_some();
-	let server_hop = hop.as_ref().is_some_and(|hop| hop.server);
-	let upstream_url = hop.as_ref().map_or(service_url, |hop| hop.target.clone());
-	let selected = if let Some(hop) = &hop {
-		&hop.client
-	} else {
-		match admission.destination {
-			aidash_domain::keyless::Destination::PublicOnly => &public,
-			aidash_domain::keyless::Destination::Permitted => &client,
-			aidash_domain::keyless::Destination::Forbidden => {
-				return refuse(StatusCode::FORBIDDEN, "destination_forbidden");
-			}
-		}
-	};
-	let attach_header = admission.attach.header();
-	let mut upstream = selected
-		.request(request.method().clone(), upstream_url)
-		.headers(attachment::filtered(request.headers(), attach_header));
-	if let Some(hop) = hop {
-		upstream = upstream.header(SECRET_CALL, hop.proof);
-	} else if let Some(secret) = &admission.credential {
-		upstream = match &admission.attach {
-			aidash_capability::workspace_secret::Attach::Bearer => {
-				upstream.bearer_auth(secret.expose_secret())
-			}
-			aidash_capability::workspace_secret::Attach::Header { name } => {
-				let Ok(mut value) = hyper::header::HeaderValue::from_str(secret.expose_secret())
-				else {
-					return refuse(StatusCode::FAILED_DEPENDENCY, "secret_unavailable");
-				};
-				value.set_sensitive(true);
-				upstream.header(name, value)
-			}
-		};
-	} else {
-		return refuse(StatusCode::FAILED_DEPENDENCY, "secret_unavailable");
-	}
-	let label = Label {
-		service: "external_agent_gateway".to_owned(),
-		method: request.method().to_string(),
-	};
+	let admission_ms = millis(admitting.elapsed());
+	let (usage, run) = (call.usage.clone(), call.admission.authority);
 	let revocation = settings.revocations.subscribe((
 		aidash_domain::egress::ScopeId {
-			workspace_id: authority.workspace_id,
-			run_id: authority.run_id,
+			workspace_id: run.workspace_id,
+			run_id: run.run_id,
 		},
-		authority.generation,
+		run.generation,
 	));
-	if scopes
-		.external_agent_gateway_active(operation_id, &authority)
-		.await
-		.is_err()
-	{
-		return refuse(StatusCode::FORBIDDEN, "gateway_forbidden");
-	}
-	let (monitor, mut active_rx) = spawn_monitor(revocation, move || {
-		let scopes = scopes.clone();
-		async move {
-			scopes
-				.external_agent_gateway_active(operation_id, &authority)
-				.await
-		}
+	let watched = usage.clone();
+	let (monitor, mut active) = spawn_monitor(revocation, move || {
+		let usage = watched.clone();
+		async move { usage.check_active().await }
 	});
-	let monitor_guard = AbortOnDrop(monitor);
-	let head = request.method() == hyper::Method::HEAD;
-	let mut incoming = request.into_body().into_data_stream();
+	let remaining = (call.admission.expires_at - chrono::Utc::now())
+		.to_std()
+		.unwrap_or_default();
+	let deadline = tokio::time::Instant::now() + remaining;
+	let label = Label {
+		service: usage.service(),
+		method: head.method.to_string(),
+	};
+	// Settles the usage when it is dropped, so on every way the request can end.
+	let mut completion = Completion {
+		debits: Arc::new(Debits::new(usage.clone(), label)),
+		started: Instant::now(),
+		deadline,
+		status: 502,
+		expected: None,
+		finished: false,
+		admission_ms,
+		settle_ms: 0,
+		monitor,
+	};
+	let label = completion.debits.label.clone();
+	if remaining.is_zero() {
+		return refused(Refusal::EXPIRED);
+	}
+	let (upstream, holder) = match agents::outgoing(&head, &call, &clients, &settings).await {
+		Ok(outgoing) => outgoing,
+		Err(refusal) => return refused(refusal),
+	};
+	// Finding who adds the key may have outlived the grant.
+	if usage.check_active().await.is_err() {
+		return refused(agents::FORBIDDEN);
+	}
+	let mut incoming = body.into_data_stream();
 	let upload = async_stream::try_stream! {
 		loop {
 			let frame = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, incoming.next()))
@@ -2153,10 +2043,12 @@ async fn forward_external_agent_gateway(
 		}
 	}
 	.map_err(|error: BoxError| error);
+	// From here on the provider may have the request, and may charge for it.
+	usage.set(UsageOutcome::Unknown);
 	// allow-same-task-mux: pure egress external-agent gateway upload send racing cancellation watch; no DB tx, provider, or Runner work
 	let response = match tokio::select! {
 		biased;
-		refusal = stopped(&mut active_rx) => return refusal.response(),
+		refusal = stopped(&mut active) => return refusal.response(),
 		response = tokio::time::timeout_at(
 			deadline,
 			upstream.body(reqwest::Body::wrap_stream(upload)).send(),
@@ -2164,15 +2056,18 @@ async fn forward_external_agent_gateway(
 	} {
 		Ok(Ok(response)) => response,
 		Ok(Err(error)) => {
+			if error.is_connect() {
+				usage.set(UsageOutcome::not_dispatched());
+			}
 			upstream_failed(&label, &upstream_cause(error));
-			if server_hop {
+			if holder == KeyHolder::Server {
 				return failure(StatusCode::SERVICE_UNAVAILABLE, "broker_unavailable");
 			}
 			return failure(StatusCode::BAD_GATEWAY, "EGRESS_UNAVAILABLE");
 		}
-		Err(_) => return refuse(StatusCode::FORBIDDEN, "operation_expired"),
+		Err(_) => return refused(Refusal::EXPIRED),
 	};
-	if brokered
+	if holder != KeyHolder::Gateway
 		&& let Some(code) = response
 			.headers()
 			.get(BROKER_ERROR)
@@ -2181,13 +2076,17 @@ async fn forward_external_agent_gateway(
 		let (status, code) = broker_failure(code);
 		if broker_reports_failure(code) {
 			upstream_failed(&label, code);
+		} else {
+			usage.set(UsageOutcome::not_dispatched());
 		}
 		return failure(status, code);
 	}
-	let mut headers = attachment::filtered(response.headers(), attach_header);
+	let mut headers = attachment::filtered(response.headers(), call.admission.attach.header());
 	headers.insert("cache-control", "no-store".parse().unwrap());
 	let status = response.status();
-	if head || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
+	completion.status = status.as_u16();
+	usage.answered(status, &headers);
+	if matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
 		let mut result = Response::new(
 			Full::new(Bytes::new())
 				.map_err(|never| match never {})
@@ -2198,38 +2097,36 @@ async fn forward_external_agent_gateway(
 		return result;
 	}
 	let mut downstream = response.bytes_stream();
-	let bridge_active = active_rx.clone();
+	let bridge_active = active.clone();
 	let output = async_stream::try_stream! {
-		let _monitor = monitor_guard;
+		let _completion = completion;
 		loop {
 			// allow-same-task-mux: pure egress external-agent gateway downstream read racing cancellation watch; no DB tx, provider, or Runner work
-			let checked = tokio::select! {
+			let next = tokio::select! {
 				biased;
-				refusal = stopped(&mut active_rx) => Err(refusal),
-				next = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, downstream.next())) => Ok(next),
-			};
-			let next = match checked {
-				Ok(next) => next,
-				Err(refusal) => {
-					Err(io_error(refusal.code))?;
-					unreachable!()
+				refusal = stopped(&mut active) => Err(refusal.code),
+				next = tokio::time::timeout_at(deadline, tokio::time::timeout(agents::SILENCE, downstream.next())) => {
+					next.map_err(|_| "operation_expired").and_then(|next| next.map_err(|_| "egress_timeout"))
 				}
 			};
-			let next = match next {
-				Ok(Ok(next)) => next,
-				_ => {
-					upstream_failed(&label, "timed out");
-					Err(io_error("egress_timeout"))?;
-					unreachable!()
+			match next {
+				Ok(Some(Ok(bytes))) => {
+					usage.read(Some(&bytes));
+					yield Frame::data(bytes);
 				}
-			};
-			let Some(bytes) = next else { break; };
-			match bytes {
-				Ok(bytes) => yield Frame::data(bytes),
-				Err(error) => {
+				Ok(None) => {
+					usage.read(None);
+					break;
+				}
+				Ok(Some(Err(error))) => {
 					upstream_failed(&label, &upstream_cause(error));
 					Err(io_error("upstream_interrupted"))?;
-					unreachable!()
+				}
+				Err(code) => {
+					if code == "egress_timeout" {
+						upstream_failed(&label, "timed out");
+					}
+					Err(io_error(code))?;
 				}
 			}
 		}
