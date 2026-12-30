@@ -52,7 +52,7 @@ pub(crate) async fn restore(
 		return Ok(());
 	};
 	let (mut run, last_step, now) = repo
-		.transact(outside, auth.workspace_id, move |state, now| {
+		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			Ok((
 				state.admit(auth, now)?.clone(),
 				Progress::load(state, auth)?.steps,
@@ -107,7 +107,7 @@ pub async fn reclaim(
 	task: TaskId,
 ) -> Result<()> {
 	let spaces = repo
-		.transact(outside, workspace, move |state, _| {
+		.read_workspace(outside, workspace, move |state, _| {
 			Ok(state
 				.task(task)?
 				.runs

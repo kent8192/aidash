@@ -120,28 +120,22 @@ fn target<'a>(root: &Path, path: &'a str, create: bool) -> Result<(Dir, &'a str)
 	Ok((dir, file))
 }
 
-async fn file_io<T: Send + 'static>(
+/// Work on the files of the Run. Its authority is checked before and after, however many there are.
+async fn in_volume<T: Send + 'static>(
 	store: &Store,
 	outside: &mut OutsideTx,
 	auth: RunAuthority,
-	path: &str,
-	create: bool,
-	operation: impl FnOnce(Dir, &str) -> Result<T> + Send + 'static,
+	work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-	let scratch = storage(store);
-	let root = scratch.volume(outside, auth).await?;
-	let path = path.to_owned();
+	let root = volume(store, outside, auth).await?;
 	let output = outside
 		.exclusive(async || {
-			tokio::task::spawn_blocking(move || {
-				let (dir, name) = target(&root, &path, create)?;
-				operation(dir, name)
-			})
-			.await
-			.map_err(|error| Error::Port(Box::new(error)))?
+			tokio::task::spawn_blocking(move || work(&root))
+				.await
+				.map_err(|error| Error::Port(Box::new(error)))?
 		})
 		.await?;
-	scratch.volume(outside, auth).await?;
+	volume(store, outside, auth).await?;
 	Ok(output)
 }
 
@@ -181,6 +175,10 @@ pub(crate) async fn volume(
 	outside: &mut OutsideTx,
 	auth: RunAuthority,
 ) -> Result<PathBuf> {
+	#[cfg(test)]
+	store
+		.volume_checks
+		.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	storage(store).volume(outside, auth).await
 }
 
@@ -190,7 +188,12 @@ pub(crate) async fn read(
 	auth: RunAuthority,
 	path: &str,
 ) -> Result<Vec<u8>> {
-	file_io(store, outside, auth, path, false, read_regular).await
+	let path = path.to_owned();
+	in_volume(store, outside, auth, move |root| {
+		let (dir, name) = target(root, &path, false)?;
+		read_regular(dir, name)
+	})
+	.await
 }
 
 fn write_regular(dir: Dir, name: &str, bytes: &[u8]) -> Result<()> {
@@ -217,8 +220,25 @@ pub(super) async fn save(
 	path: &str,
 	bytes: Vec<u8>,
 ) -> Result<()> {
-	file_io(store, outside, auth, path, true, move |dir, name| {
-		write_regular(dir, name, &bytes)
+	save_all(store, outside, auth, vec![(path.to_owned(), bytes)]).await
+}
+
+/// Save every file in turn. Each appears as a whole or not at all, and the first that is refused ends
+/// it.
+pub(super) async fn save_all(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+	files: Vec<(String, Vec<u8>)>,
+) -> Result<()> {
+	if files.is_empty() {
+		return Ok(());
+	}
+	in_volume(store, outside, auth, move |root| {
+		files.iter().try_for_each(|(path, bytes)| {
+			let (dir, name) = target(root, path, true)?;
+			write_regular(dir, name, bytes)
+		})
 	})
 	.await
 }
@@ -258,21 +278,10 @@ pub(super) async fn remove(
 	if paths.is_empty() {
 		return Ok(());
 	}
-	let scratch = storage(store);
-	let root = scratch.volume(outside, auth).await?;
-	outside
-		.exclusive(async || {
-			tokio::task::spawn_blocking(move || {
-				paths
-					.iter()
-					.try_for_each(|path| remove_regular(&root, path))
-			})
-			.await
-			.map_err(|error| Error::Port(Box::new(error)))?
-		})
-		.await?;
-	scratch.volume(outside, auth).await?;
-	Ok(())
+	in_volume(store, outside, auth, move |root| {
+		paths.iter().try_for_each(|path| remove_regular(root, path))
+	})
+	.await
 }
 
 #[cfg(test)]

@@ -88,7 +88,7 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 
 	async fn access(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<Access> {
 		self.repository
-			.transact(outside, auth.workspace_id, move |state, now| {
+			.read_workspace(outside, auth.workspace_id, move |state, now| {
 				let run = state.admit(auth, now)?;
 				Ok(Access {
 					space: run.scratch_space(&auth, now)?,
@@ -409,7 +409,7 @@ impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 		let lock = self.lock(outside, space).await?;
 		let stored = self
 			.repository
-			.transact(outside, space.workspace_id, move |state, _| {
+			.read_workspace(outside, space.workspace_id, move |state, _| {
 				let run = state.task(space.task_id)?.run(space.run_id)?;
 				if run.scratch_to_delete() != Some(space) {
 					return Err(denied());
