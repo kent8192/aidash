@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client";
 import { statusOf } from "../api/errors";
-import { queries } from "../api/queries";
+import { queries, refreshRegistry, registry } from "../api/queries";
 import type { Agent, Plugin } from "../api/types";
 import { ConfirmDialog, Loaded } from "../components/form";
 import {
@@ -11,21 +11,25 @@ import {
   Facts,
   Hint,
   Notice,
+  pairClass,
   Section,
 } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { NativeSelect } from "../components/ui/native-select";
 import { formatBytes, formatDateTime } from "../format";
+import { useTenant } from "../tenants/context";
 import { Field, localized, Modal, useCopy, useI18n } from "../ui";
-import { useWorkspace } from "../workspaces/context";
+import { orderWorkspaces } from "../workspaces/model";
 
 const text = localized(
   {
     title: (name: string) => `Data of ${name}`,
     keep: "Keep its data between Runs",
     keepHelp:
-      "The saved version belongs to this Workspace, one Agent and this Plugin. When two Runs started from the same version, the later save is refused and that Run is told. The first save stays as it is.",
+      "Each saved version belongs to one Workspace, one Agent and this Plugin. When two Runs started from the same version, the later save is refused and that Run is told. The first save stays as it is.",
     saved: "Saved version",
+    workspace: "Workspace",
+    noWorkspace: "You have not joined a Workspace of this Tenant.",
     agent: "Agent",
     noAgent: "No Agent uses this Plugin yet.",
     none: "This Agent has saved nothing yet.",
@@ -43,8 +47,10 @@ const text = localized(
     title: (name) => `${name} のデータ`,
     keep: "Run が終わったあともデータを残す",
     keepHelp:
-      "保存版は、このワークスペース・エージェント・プラグインの組ごとに 1 つです。2 つの Run が同じ版から始めた場合、後から保存しようとした Run には競合が伝わり、先に保存された内容はそのまま残ります。",
+      "保存版は、ワークスペース・エージェント・プラグインの組ごとに 1 つです。2 つの Run が同じ版から始めた場合、後から保存しようとした Run には競合が伝わり、先に保存された内容はそのまま残ります。",
     saved: "保存版",
+    workspace: "ワークスペース",
+    noWorkspace: "このテナントで参加しているワークスペースがありません。",
     agent: "エージェント",
     noAgent: "このプラグインを使うエージェントはまだありません。",
     none: "このエージェントは、まだ何も保存していません。",
@@ -70,19 +76,19 @@ export function PluginDataDialog({
 }) {
   const copy = useCopy(text);
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
-  const agents = useQuery(queries.agents(workspace.id));
+  const { tenant, administers } = useTenant();
+  const agents = useQuery(registry.agents(tenant.id));
   const keep = useMutation({
     mutationFn: (keeps_data: boolean) =>
-      api.plugins.enable(workspace.id, plugin.id, { keeps_data }),
-    onSettled: () => client.invalidateQueries(queries.plugins(workspace.id)),
+      api.plugins.enable(tenant.id, plugin.id, { keeps_data }),
+    onSettled: () => refreshRegistry(client, tenant.id, "plugins"),
   });
   return (
     <Modal title={copy.title(plugin.package.name)} close={close}>
       <div className="grid gap-1.5">
         <Check
           checked={plugin.keeps_data}
-          disabled={keep.isPending}
+          disabled={!administers || keep.isPending}
           onChange={(event) => keep.mutate(event.target.checked)}
         >
           {copy.keep}
@@ -106,7 +112,7 @@ export function PluginDataDialog({
   );
 }
 
-/** The saved version of each Agent that uses the Plugin, one at a time. */
+/** What one Agent saved in one Workspace, one of each at a time. */
 function SavedVersions({
   plugin,
   agents,
@@ -115,39 +121,71 @@ function SavedVersions({
   agents: Agent[];
 }) {
   const copy = useCopy(text);
+  const { workspaces, workspace } = useTenant();
+  const joined = orderWorkspaces(
+    workspaces.filter(({ is_member }) => is_member),
+  );
+  const [ws, setWs] = useState(workspace?.id);
   const [chosen, setChosen] = useState(agents[0]?.id);
   if (chosen === undefined) return <Hint>{copy.noAgent}</Hint>;
+  if (ws === undefined) return <Hint>{copy.noWorkspace}</Hint>;
   return (
     <>
-      <Field label={copy.agent}>
-        <NativeSelect
-          value={chosen}
-          onChange={(event) => setChosen(event.target.value)}
-        >
-          {agents.map((agent) => (
-            <option key={agent.id} value={agent.id}>
-              {agent.name}
-            </option>
-          ))}
-        </NativeSelect>
-      </Field>
-      <SavedData key={chosen} plugin={plugin} agent={chosen} />
+      <div className={pairClass}>
+        <Field label={copy.workspace}>
+          <NativeSelect
+            value={ws}
+            onChange={(event) => setWs(event.target.value)}
+          >
+            {joined.map(({ id, label }) => (
+              <option key={id} value={id}>
+                {label}
+              </option>
+            ))}
+          </NativeSelect>
+        </Field>
+        <Field label={copy.agent}>
+          <NativeSelect
+            value={chosen}
+            onChange={(event) => setChosen(event.target.value)}
+          >
+            {agents.map((agent) => (
+              <option key={agent.id} value={agent.id}>
+                {agent.name}
+              </option>
+            ))}
+          </NativeSelect>
+        </Field>
+      </div>
+      <SavedData
+        key={`${ws}:${chosen}`}
+        ws={ws}
+        plugin={plugin}
+        agent={chosen}
+      />
     </>
   );
 }
 
-function SavedData({ plugin, agent }: { plugin: string; agent: string }) {
+function SavedData({
+  ws,
+  plugin,
+  agent,
+}: {
+  ws: string;
+  plugin: string;
+  agent: string;
+}) {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
-  const query = queries.pluginData(workspace.id, agent, plugin);
+  const query = queries.pluginData(ws, agent, plugin);
   const saved = useQuery(query);
   /** The version the person asked to delete; a newer one is not theirs. */
   const [clearing, setClearing] = useState<number>();
   const clear = useMutation({
     mutationFn: (expected_version: number) =>
-      api.plugins.saveData(workspace.id, agent, plugin, {
+      api.plugins.saveData(ws, agent, plugin, {
         files: [],
         expected_version,
       }),

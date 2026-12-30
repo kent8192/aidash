@@ -1,0 +1,348 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
+import {
+  useEffect,
+  useEffectEvent,
+  useId,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { harnesses, harnessNames } from "../agents/engine";
+import { EngineMark } from "../agents/engine-mark";
+import { api } from "../api/client";
+import { queries, refreshRegistry, registry } from "../api/queries";
+import type {
+  AgentHarness,
+  Connection,
+  ExternalAgentProfile,
+} from "../api/types";
+import { Choice } from "../components/choice";
+import { FormFooter, Loaded, onSubmit } from "../components/form";
+import { Hint, Notice } from "../components/patterns";
+import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
+import { AgentSignIn } from "../connections/agent-sign-in";
+import { signInCopy } from "../connections/copy";
+import { newModel, workingConnections } from "../connections/model";
+import { ModelFields } from "../connections/model-dialog";
+import { ProviderMark } from "../connections/provider-mark";
+import { SecretForm } from "../connections/secret-form";
+import { useTenant } from "../tenants/context";
+import { usesPersonalSignIn } from "../tenants/model";
+import { Field, localized, useCopy } from "../ui";
+import { freeName, providers, type ProviderId, type Repair } from "./model";
+
+const text = localized(
+  {
+    way: "Paid through",
+    runs: (engine: string) => `Runs ${engine}`,
+    internal: "internal Models",
+    key: "An API key",
+    keyBody: "Billed by the provider you choose",
+    renew: (connection: string) => `A new key for ${connection}`,
+    renewBody: "The stored one no longer works",
+    shared:
+      "In a Shared Tenant, the API keys and gateways of its Registry pay for internal Models and External Agents alike. Nobody's own subscription is used.",
+    signedIn: (name: string) => `You are signed in to ${name}.`,
+    go: (name: string) => `Go on with ${name}`,
+    provider: "Provider",
+    apiKey: (provider: string) => `API key of ${provider}`,
+    keyHelp: (host: string) =>
+      `It goes straight to the server, which stores it and sends it only to ${host}. No Agent and no log ever sees it.`,
+    kept: (connection: string) =>
+      `The Connection ${connection} is ready. Name a model to run on it.`,
+    save: "Save and go on",
+    other: "A gateway or another provider?",
+    toRegistry: "Add it in the Registry",
+  },
+  {
+    way: "支払い方法",
+    runs: (engine) => `${engine} を動かします`,
+    internal: "内部モデル",
+    key: "API キー",
+    keyBody: "選んだ提供元から請求されます",
+    renew: (connection) => `${connection} の新しいキー`,
+    renewBody: "保存済みのキーは使えなくなっています",
+    shared:
+      "共有テナントでは、内部モデルも外部エージェントも、レジストリの API キーとゲートウェイで支払います。個人の契約は使われません。",
+    signedIn: (name) => `${name} にサインイン済みです。`,
+    go: (name) => `${name} で続ける`,
+    provider: "提供元",
+    apiKey: (provider) => `${provider} の API キー`,
+    keyHelp: (host) =>
+      `サーバーへ直接送られて保管され、${host} にだけ送信されます。エージェントやログに渡ることはありません。`,
+    kept: (connection) =>
+      `接続 ${connection} は使えます。動かすモデルを指定してください。`,
+    save: "保存して続ける",
+    other: "ゲートウェイや、ほかの提供元を使う場合は",
+    toRegistry: "レジストリで追加",
+  },
+);
+
+type Way = AgentHarness | "renew" | "key";
+
+/**
+ * Gets the first engine of a Tenant to work, right where one is missing. A
+ * Shared Tenant takes no person's own sign-in, so only a key is left there.
+ */
+export function EngineSetup({
+  repair = null,
+  ready,
+}: {
+  /** What only has to be renewed, which is less work than a new engine. */
+  repair?: Repair | null;
+  /** Runs once there is an engine to go on with. */
+  ready: () => void;
+}) {
+  const copy = useCopy(text);
+  const words = useCopy(signInCopy);
+  const { tenant } = useTenant();
+  const id = useId();
+  const personal = usesPersonalSignIn(tenant.kind);
+  const broken = repair?.kind === "credential" ? repair.connection : null;
+  const ways: Way[] = [
+    ...(broken ? (["renew"] as const) : []),
+    ...(personal ? harnesses : []),
+    "key",
+  ];
+  const [way, setWay] = useState(
+    repair?.kind === "sign_in" ? repair.harness : ways[0],
+  );
+  const option = (
+    value: Way,
+    title: string,
+    body: string,
+    mark?: ReactNode,
+  ) => (
+    <Choice
+      key={value}
+      name={`${id}-way`}
+      value={value}
+      chosen={way}
+      mark={mark}
+      title={title}
+      onChoose={setWay}
+    >
+      {body}
+    </Choice>
+  );
+  return (
+    <div className="grid min-w-0 gap-4">
+      {!personal && <Notice>{copy.shared}</Notice>}
+      {ways.length > 1 && (
+        <fieldset className="grid gap-2 sm:grid-cols-2">
+          <legend className="mb-1.5 text-xs font-medium text-muted-foreground">
+            {copy.way}
+          </legend>
+          {ways.map((value) => {
+            switch (value) {
+              case "renew":
+                return (
+                  broken &&
+                  option(value, copy.renew(broken.name), copy.renewBody)
+                );
+              case "key":
+                return option(value, copy.key, copy.keyBody);
+              default:
+                return option(
+                  value,
+                  words.pays[value],
+                  copy.runs(harnessNames[value]),
+                  <EngineMark kind={value} className="size-3.5" />,
+                );
+            }
+          })}
+        </fieldset>
+      )}
+      {way === "key" ? (
+        <KeyForm ready={ready} />
+      ) : way === "renew" ? (
+        broken && (
+          <SecretForm
+            connection={{
+              id: broken.id,
+              provider: broken.provider,
+              hosts: broken.destinations,
+            }}
+            saved={ready}
+          />
+        )
+      ) : (
+        <OwnSignIn key={way} harness={way} ready={ready} />
+      )}
+    </div>
+  );
+}
+
+function OwnSignIn({
+  harness,
+  ready,
+}: {
+  harness: AgentHarness;
+  ready: () => void;
+}) {
+  const { tenant } = useTenant();
+  const profiles = useQuery(queries.profiles(tenant.id));
+  return (
+    <Loaded query={profiles}>
+      {(all) => (
+        <SignInStep
+          harness={harness}
+          profile={all.find((entry) => entry.harness === harness) ?? null}
+          ready={ready}
+        />
+      )}
+    </Loaded>
+  );
+}
+
+/** Goes on by itself after a new sign-in, and asks before it takes an old one. */
+function SignInStep({
+  harness,
+  profile,
+  ready,
+}: {
+  harness: AgentHarness;
+  profile: ExternalAgentProfile | null;
+  ready: () => void;
+}) {
+  const copy = useCopy(text);
+  const name = harnessNames[harness];
+  const active = profile?.state === "active";
+  const [hadOne] = useState(active);
+  const signedIn = useEffectEvent(ready);
+  const wasActive = useRef(active);
+  useEffect(() => {
+    if (active && !wasActive.current) signedIn();
+    wasActive.current = active;
+  }, [active]);
+  if (active)
+    return (
+      <div className="flex flex-wrap items-center gap-3">
+        <Hint role="status">{copy.signedIn(name)}</Hint>
+        {hadOne && (
+          <Button type="button" size="sm" onClick={ready}>
+            {copy.go(name)}
+          </Button>
+        )}
+      </div>
+    );
+  return <AgentSignIn harness={harness} profile={profile} />;
+}
+
+function KeyForm({ ready }: { ready: () => void }) {
+  const copy = useCopy(text);
+  const client = useQueryClient();
+  const { tenant } = useTenant();
+  const id = useId();
+  const [chosen, setChosen] = useState<ProviderId>(providers[0].id);
+  const provider =
+    providers.find((entry) => entry.id === chosen) ?? providers[0];
+  const connections = useQuery(registry.connections(tenant.id));
+  const internal = provider.pays === "internal_model";
+  // An internal Model takes two steps. A Connection whose Model was refused
+  // stays, so the next attempt only names another Model.
+  const [made, setMade] = useState<Connection>();
+  const kept = internal
+    ? (made ??
+      workingConnections(connections.data ?? []).find(
+        (connection) => connection.provider.toLowerCase() === provider.id,
+      ))
+    : undefined;
+  const save = useMutation({
+    mutationFn: async (form: FormData) => {
+      const connection =
+        kept ??
+        (await api.connections.create(tenant.id, {
+          name: freeName(provider.name, connections.data ?? []),
+          provider: provider.id,
+          destinations: [provider.host],
+          operations: ["inference"],
+          workspace_scope: { kind: "all" },
+          credential: String(form.get("credential")).trim(),
+        }));
+      if (!internal) return;
+      setMade(connection);
+      await api.models.create(
+        tenant.id,
+        newModel(form, { kind: "connection", connection_id: connection.id }),
+      );
+    },
+    // The cache would keep the key for minutes after the form is gone.
+    gcTime: 0,
+    onSuccess: ready,
+    onSettled: () =>
+      refreshRegistry(client, tenant.id, "connections", "models"),
+  });
+  return (
+    <div className="grid min-w-0 gap-3">
+      <fieldset className="grid gap-2 sm:grid-cols-2">
+        <legend className="mb-1.5 text-xs font-medium text-muted-foreground">
+          {copy.provider}
+        </legend>
+        {providers.map((entry) => (
+          <Choice
+            key={entry.id}
+            name={`${id}-provider`}
+            value={entry.id}
+            chosen={chosen}
+            mark={<ProviderMark provider={entry.id} className="size-3.5" />}
+            title={entry.name}
+            onChoose={(value) => {
+              setChosen(value);
+              save.reset();
+            }}
+          >
+            {copy.runs(
+              entry.pays === "internal_model"
+                ? copy.internal
+                : harnessNames[entry.pays],
+            )}
+          </Choice>
+        ))}
+      </fieldset>
+      <form
+        // Another provider's key does not fit.
+        key={provider.id}
+        className="grid min-w-0 gap-3"
+        onSubmit={onSubmit((form) => save.mutate(form))}
+      >
+        {kept ? (
+          <Hint role="status">{copy.kept(kept.name)}</Hint>
+        ) : (
+          <Field
+            label={copy.apiKey(provider.name)}
+            hint={copy.keyHelp(provider.host)}
+          >
+            <Input
+              name="credential"
+              type="password"
+              required
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </Field>
+        )}
+        {internal && <ModelFields />}
+        <FormFooter
+          label={copy.save}
+          pending={save.isPending}
+          disabled={!connections.data}
+          error={save.error}
+        />
+      </form>
+      <Hint>
+        {copy.other}{" "}
+        <Link
+          to="/t/$tenant/registry"
+          params={{ tenant: tenant.id }}
+          search={{ kind: "connections" }}
+          className="text-brand underline underline-offset-2"
+        >
+          {copy.toRegistry}
+        </Link>
+      </Hint>
+    </div>
+  );
+}

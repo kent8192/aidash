@@ -4,7 +4,7 @@ import type {
   ScriptLanguage,
   ScriptReplay,
 } from "../api/types.ts";
-import { parseJson } from "../json.ts";
+import { parseJson, prettyJson } from "../json.ts";
 
 export const SCRIPT_MAX_BYTES = 64 * 1024;
 
@@ -87,6 +87,19 @@ export type ExampleDraft = {
   /** JSON for an output, plain words for an error. */
   expected: string;
 };
+/** The fields of an example that a Script already has. */
+export function draftOf(example: ScriptExample): ExampleDraft {
+  const { name } = example;
+  const input = prettyJson(example.input);
+  return "expected_error" in example
+    ? { name, input, ends: "error", expected: example.expected_error }
+    : {
+        name,
+        input,
+        ends: "output",
+        expected: prettyJson(example.expected_output),
+      };
+}
 function exampleOf(draft: ExampleDraft): ScriptExample | undefined {
   const name = draft.name.trim();
   const input = parseJson(draft.input);

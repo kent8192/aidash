@@ -1,52 +1,41 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hasNewerVersion, projectBoard } from "../../src/tasks/board-model.ts";
+import {
+  countKinds,
+  hasNewerVersion,
+  shownMessages,
+} from "../../src/tasks/board-model.ts";
 import {
   composeMessage,
   showMentions,
   unpostedRequest,
 } from "../../src/tasks/conversation-model.ts";
 import {
-  boardEntry,
   detail,
   firstRun,
   goal,
   message,
-  minutes,
   uuid,
 } from "../../tests/workspace-data.ts";
 
-test("the Board shows the conversation's entries in lanes, newest first", () => {
-  const older = boardEntry("finding", { id: uuid(101) });
-  const newer = boardEntry("finding", {
-    id: uuid(102),
-    created_at: minutes(-2),
-  });
-  const plan = boardEntry("announcement", { id: uuid(103) });
-  const lanes = new Map(
-    projectBoard([older, plan, newer]).map(({ kind, entries }) => [
-      kind,
-      entries,
-    ]),
-  );
-  assert.deepEqual(lanes.get("finding"), [newer, older]);
-  assert.deepEqual(lanes.get("announcement"), [plan]);
-  // Every kind keeps its place, so an empty lane says nothing was posted.
-  assert.deepEqual(
-    [...lanes.keys()],
-    [
-      "announcement",
-      "claim",
-      "progress",
-      "finding",
-      "handover",
-      "question",
-      "candidate_submitted",
-      "judge_defect",
-      "goal_revised",
-    ],
-  );
-  assert.equal([...lanes.values()].flat().length, 3);
+test("the Board is a part of the conversation, in the same order", () => {
+  const said = message();
+  const defect = message({ id: uuid(101), board_kind: "judge_defect" });
+  const plan = message({ id: uuid(102), board_kind: "announcement" });
+  const found = message({ id: uuid(103), board_kind: "finding" });
+  const more = message({ id: uuid(104), board_kind: "finding" });
+  const all = [said, defect, plan, found, more];
+  assert.deepEqual(shownMessages(all, "all"), all);
+  assert.deepEqual(shownMessages(all, "board"), [defect, plan, found, more]);
+  assert.deepEqual(shownMessages(all, "finding"), [found, more]);
+  assert.deepEqual(shownMessages(all, "question"), []);
+  // Kinds nobody used offer nothing to look at; the others keep one order.
+  assert.deepEqual(countKinds(all), [
+    { kind: "announcement", count: 1 },
+    { kind: "finding", count: 2 },
+    { kind: "judge_defect", count: 1 },
+  ]);
+  assert.deepEqual(countKinds([said]), []);
 });
 
 test("a newer Artifact version is a hint; the entry keeps its own", () => {

@@ -3,13 +3,17 @@ import type {
   CandidateStatus,
   Judgment,
   RunPhase,
+  RunWaitReason,
+  TaskRun,
   TaskStatus,
 } from "../api/types";
-import { localized } from "../ui";
+import { localized, useCopy } from "../ui";
 
-type Words = {
+export type TaskWords = {
   status: Record<TaskStatus, string>;
   phase: Record<RunPhase, string>;
+  /** Says more than the phase about a Run that waits. */
+  wait: Record<RunWaitReason, string>;
   board: Record<BoardEntryKind, string>;
   candidate: Record<CandidateStatus, string>;
   judgment: Record<Judgment["state"], string>;
@@ -20,7 +24,7 @@ type Words = {
 };
 
 /** Words the Task's views share for its states and the people and Runs in it. */
-export const taskWords = localized<Words>(
+export const taskWords = localized<TaskWords>(
   {
     status: {
       active: "Working",
@@ -38,6 +42,12 @@ export const taskWords = localized<Words>(
       completed: "Done",
       stopped: "Stopped",
       failed: "Failed",
+    },
+    wait: {
+      human_question: "Waiting for an answer",
+      external_operation: "Waiting for an outside service",
+      consent: "Waiting for consent",
+      budget: "Budget used up",
     },
     board: {
       announcement: "Announcement",
@@ -88,6 +98,12 @@ export const taskWords = localized<Words>(
       stopped: "停止",
       failed: "失敗",
     },
+    wait: {
+      human_question: "回答待ち",
+      external_operation: "外部サービスの結果待ち",
+      consent: "同意待ち",
+      budget: "予算切れで待機中",
+    },
     board: {
       announcement: "告知",
       claim: "担当の宣言",
@@ -120,3 +136,12 @@ export const taskWords = localized<Words>(
     aidash: "Aidash",
   },
 );
+
+/** What a Run does now, or what exactly it waits for. */
+export function useRunState(): (
+  run: Pick<TaskRun, "phase" | "wait_reason">,
+) => string {
+  const words = useCopy(taskWords);
+  return ({ phase, wait_reason }) =>
+    wait_reason ? words.wait[wait_reason] : words.phase[phase];
+}

@@ -70,16 +70,19 @@ export function trialOf(
 
 /** An Artifact version of a Task to bring in, as an address can name it. */
 export type PluginSearch = {
+  workspace?: string;
   task?: string;
   artifact?: string;
   version?: number;
 };
 export function pluginSearch(search: Record<string, unknown>): PluginSearch {
-  const { task, artifact, version } = search;
-  return typeof task === "string" &&
+  const { workspace, task, artifact, version } = search;
+  return typeof workspace === "string" &&
+    typeof task === "string" &&
     typeof artifact === "string" &&
+    typeof version === "number" &&
     Number.isInteger(version)
-    ? { task, artifact, version: version as number }
+    ? { workspace, task, artifact, version }
     : {};
 }
 

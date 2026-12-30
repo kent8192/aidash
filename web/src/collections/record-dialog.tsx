@@ -88,7 +88,7 @@ export function RecordDialog({
       if (!base || !(lostToNewerVersion(error) || statusOf(error) === 404))
         return;
       // Past the cache, which can still hold the version that lost.
-      const records = await api.collections.records(
+      const records = await api.collections.allRecords(
         workspace.id,
         collection.slug,
       );

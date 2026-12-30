@@ -87,7 +87,7 @@ export function CollectionDialog({ close }: { close: () => void }) {
     onSuccess: async ({ slug }) => {
       await client.invalidateQueries(queries.collections(workspace.id));
       await navigate({
-        to: "/w/$ws/collections/$slug",
+        to: "/w/$ws/library/collections/$slug",
         params: { ws: workspace.id, slug },
       });
     },

@@ -25,7 +25,7 @@ export const scriptWords = localized<Words>(
       "scripts:invoke": "Run other Scripts",
     },
     calls: (connection) => `Call ${connection}`,
-    mayDo: "What it may do in this Workspace",
+    mayDo: "What it may do in the Workspace that runs it",
     nothing: "Nothing. It works only with its input.",
     lost: "When an answer is lost",
     replay: {
@@ -47,7 +47,7 @@ export const scriptWords = localized<Words>(
       "scripts:invoke": "ほかのスクリプトを実行する",
     },
     calls: (connection) => `${connection} を呼び出す`,
-    mayDo: "このワークスペースで許可する操作",
+    mayDo: "実行するワークスペースで許可する操作",
     nothing: "なし（入力だけを使います）",
     lost: "応答が失われたとき",
     replay: {

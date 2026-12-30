@@ -9,9 +9,15 @@ import { Input } from "./ui/input";
 /** A read as its loading line, its error with a retry, or its data. */
 export function Loaded<T>({
   query,
+  waiting = <Loading />,
+  describe = (reason) => reason,
   children,
 }: {
   query: UseQueryResult<T>;
+  /** What stands here until the first answer. */
+  waiting?: ReactNode;
+  /** Puts the error into words that say which read it was. */
+  describe?: (reason: string) => string;
   children: (data: T) => ReactNode;
 }) {
   const { data, error, errorUpdateCount } = query;
@@ -30,10 +36,10 @@ export function Loaded<T>({
           void query.refetch();
         }}
       >
-        {messageOf(failure)}
+        {describe(messageOf(failure))}
       </Alert>
     );
-  return <Loading />;
+  return waiting;
 }
 
 /** The end of a form: what went wrong, then cancel and submit. */
@@ -44,6 +50,7 @@ export function FormFooter({
   disabled = false,
   destructive = false,
   cancel,
+  children,
 }: {
   error?: unknown;
   label: string;
@@ -51,6 +58,8 @@ export function FormFooter({
   disabled?: boolean;
   destructive?: boolean;
   cancel?: () => void;
+  /** Another way out, beside the button that submits. */
+  children?: ReactNode;
 }) {
   const { t } = useI18n();
   return (
@@ -62,6 +71,7 @@ export function FormFooter({
             {t("cancel")}
           </Button>
         )}
+        {children}
         <Button
           type="submit"
           variant={destructive ? "destructive" : "default"}
@@ -74,11 +84,17 @@ export function FormFooter({
   );
 }
 
-/** Submits without leaving the page. */
-export function onSubmit(run: (form: FormData) => void) {
+/**
+ * Submits without leaving the page. In React an event of a dialog also reaches
+ * the form that opened it, and that form must not be sent along with it.
+ */
+export function onSubmit(
+  run: (values: FormData, form: HTMLFormElement) => void,
+) {
   return (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    run(new FormData(event.currentTarget));
+    event.stopPropagation();
+    run(new FormData(event.currentTarget), event.currentTarget);
   };
 }
 

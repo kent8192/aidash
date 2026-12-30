@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useParams } from "@tanstack/react-router";
+import { Link, useParams } from "@tanstack/react-router";
 import { Plus } from "lucide-react";
 import { useState } from "react";
 import { queries } from "../api/queries";
@@ -32,8 +32,8 @@ import { cellText, findRecords, recordFields } from "./model";
 import { RecordDialog } from "./record-dialog";
 
 const COLUMNS = 6;
-/** Rows drawn at once; a search narrows down to the others. */
-const SHOWN = 200;
+/** Rows drawn at first, and with each further step. */
+const STEP = 200;
 
 const text = localized(
   {
@@ -50,7 +50,8 @@ const text = localized(
     updated: "Changed",
     by: "Changed by",
     open: "Open",
-    more: (count: number) => `${count} more. Search to see them.`,
+    more: (count: number) => `Show ${count} more`,
+    shown: (count: number, total: number) => `${count} of ${total} Records`,
   },
   {
     title: "コレクション",
@@ -66,14 +67,15 @@ const text = localized(
     updated: "更新日時",
     by: "更新者",
     open: "開く",
-    more: (count) => `ほかに ${count} 件あります。検索すると表示できます。`,
+    more: (count) => `さらに ${count} 件を表示`,
+    shown: (count, total) => `${total} 件中 ${count} 件`,
   },
 );
 
 export function CollectionPage() {
   const copy = useCopy(text);
   const { ws, slug } = useParams({
-    from: "/signed-in/w/$ws/collections/$slug",
+    from: "/signed-in/w/$ws/library/collections/$slug",
   });
   const collections = useQuery(queries.collections(ws));
   return (
@@ -100,6 +102,7 @@ function Records({ collection }: { collection: Collection }) {
   const { workspace } = useWorkspace();
   const records = useQuery(queries.records(workspace.id, collection.slug));
   const [query, setQuery] = useState("");
+  const [room, setRoom] = useState(STEP);
   const [editing, setEditing] = useState<CollectionRecord | "new">();
   const add = (
     <Button type="button" size="sm" onClick={() => setEditing("new")}>
@@ -110,7 +113,17 @@ function Records({ collection }: { collection: Collection }) {
   return (
     <>
       <ScreenHeader
-        title={copy.title}
+        title={
+          <Link
+            to="/w/$ws/library"
+            params={{ ws: workspace.id }}
+            search={{ kind: "collections" }}
+            activeProps={{ "aria-current": undefined }}
+            className="underline-offset-4 hover:underline"
+          >
+            {copy.title}
+          </Link>
+        }
         section={collection.label}
         meta={collection.slug}
         actions={add}
@@ -138,7 +151,10 @@ function Records({ collection }: { collection: Collection }) {
                   label={copy.search}
                   value={query}
                   className="max-w-sm"
-                  onChange={(event) => setQuery(event.target.value)}
+                  onChange={(event) => {
+                    setQuery(event.target.value);
+                    setRoom(STEP);
+                  }}
                 />
                 {found.length === 0 ? (
                   <Hint>{copy.none}</Hint>
@@ -150,12 +166,22 @@ function Records({ collection }: { collection: Collection }) {
                       all.map((record) => record.data),
                       COLUMNS,
                     )}
-                    records={found.slice(0, SHOWN)}
+                    records={found.slice(0, room)}
                     open={setEditing}
                   />
                 )}
-                {found.length > SHOWN && (
-                  <Hint>{copy.more(found.length - SHOWN)}</Hint>
+                {found.length > room && (
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setRoom(room + STEP)}
+                    >
+                      {copy.more(Math.min(STEP, found.length - room))}
+                    </Button>
+                    <Hint>{copy.shown(room, found.length)}</Hint>
+                  </div>
                 )}
               </div>
             );

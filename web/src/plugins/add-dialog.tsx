@@ -1,16 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client";
-import { queries } from "../api/queries";
-import type { Artifact, Plugin, PluginSource } from "../api/types";
+import { queries, refreshRegistry } from "../api/queries";
+import type { Artifact, NewPlugin, Plugin, PluginSource } from "../api/types";
 import { FilterTabs } from "../components/filter-tabs";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
 import { formClass, Hint, pairClass } from "../components/patterns";
 import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
-import { Field, localized, Modal, useCopy } from "../ui";
-import { useWorkspace } from "../workspaces/context";
 import { groupArtifacts } from "../tasks/artifacts-model";
+import { useTenant } from "../tenants/context";
+import { Field, localized, Modal, useCopy } from "../ui";
+import { orderWorkspaces } from "../workspaces/model";
 import { isPinnedGithubUrl, type PluginSearch } from "./model";
 
 const text = localized(
@@ -30,6 +31,10 @@ const text = localized(
     entry: "Marketplace ID",
     version: "Version",
     versionHint: "An exact version such as 1.4.0.",
+    promotes:
+      "Its files are copied into the Tenant Registry and sealed there. Later versions of the Artifact change nothing, and every Workspace of the Tenant can use the Plugin.",
+    workspace: "Workspace",
+    noWorkspace: "You have not joined a Workspace of this Tenant.",
     task: "Task",
     artifact: "Artifact",
     artifactHint: "Only folders appear: a Plugin is a folder of files.",
@@ -54,6 +59,10 @@ const text = localized(
     entry: "マーケットプレイスの ID",
     version: "版",
     versionHint: "1.4.0 のような正確な版を指定します。",
+    promotes:
+      "ファイルはテナントレジストリにコピーされ、そこで固定されます。あとからアーティファクトの新しい版が出ても変わりません。取り込んだプラグインは、テナントのどのワークスペースでも使えます。",
+    workspace: "ワークスペース",
+    noWorkspace: "このテナントで参加しているワークスペースがありません。",
     task: "タスク",
     artifact: "アーティファクト",
     artifactHint:
@@ -80,10 +89,11 @@ export function AddPluginDialog({
 }) {
   const copy = useCopy(text);
   const client = useQueryClient();
-  const { workspace } = useWorkspace();
+  const { tenant, workspace } = useTenant();
   const [kind, setKind] = useState<Kind>(from.artifact ? "artifact" : "github");
   const [url, setUrl] = useState("");
   const [entry, setEntry] = useState({ id: "", version: "" });
+  const [ws, setWs] = useState(from.workspace ?? workspace?.id ?? "");
   const [task, setTask] = useState(from.task ?? "");
   const [artifact, setArtifact] = useState(from.artifact ?? "");
   const [version, setVersion] = useState(from.version ?? 0);
@@ -106,18 +116,23 @@ export function AddPluginDialog({
   };
   const source = sources[kind];
   const add = useMutation({
-    mutationFn: (chosen: PluginSource) =>
-      api.plugins.create(workspace.id, { source: chosen }),
+    mutationFn: (plugin: NewPlugin) => api.plugins.create(tenant.id, plugin),
     onSuccess: async (plugin) => {
       added(plugin);
-      await client.invalidateQueries(queries.plugins(workspace.id));
+      await refreshRegistry(client, tenant.id, "plugins");
     },
   });
   return (
     <Modal title={copy.title} close={close}>
       <form
         className={formClass}
-        onSubmit={onSubmit(() => source && add.mutate(source))}
+        onSubmit={onSubmit(() => {
+          if (source)
+            add.mutate({
+              source,
+              ...(source.kind === "artifact" && { workspace_id: ws }),
+            });
+        })}
       >
         <Hint>{copy.help}</Hint>
         <FilterTabs
@@ -181,9 +196,16 @@ export function AddPluginDialog({
         )}
         {kind === "artifact" && (
           <ArtifactFields
+            ws={ws}
             task={task}
             artifact={artifact}
             version={version}
+            chooseWorkspace={(id) => {
+              setWs(id);
+              setTask("");
+              setArtifact("");
+              setVersion(0);
+            }}
             chooseTask={(id) => {
               setTask(id);
               setArtifact("");
@@ -215,19 +237,45 @@ type ChosenVersion = {
   chooseVersion: (version: number) => void;
 };
 function ArtifactFields({
+  ws,
   task,
+  chooseWorkspace,
   chooseTask,
   ...chosen
-}: ChosenVersion & { task: string; chooseTask: (id: string) => void }) {
+}: ChosenVersion & {
+  ws: string;
+  task: string;
+  chooseWorkspace: (id: string) => void;
+  chooseTask: (id: string) => void;
+}) {
   const copy = useCopy(text);
-  const { workspace } = useWorkspace();
-  const tasks = useQuery(queries.tasks(workspace.id));
+  const { workspaces } = useTenant();
+  // What is not open to this person cannot be read, or copied, either.
+  const joined = orderWorkspaces(
+    workspaces.filter(({ is_member }) => is_member),
+  );
+  const tasks = useQuery({ ...queries.tasks(ws), enabled: ws !== "" });
   const artifacts = useQuery({
-    ...queries.artifacts(workspace.id, task, false),
-    enabled: task !== "",
+    ...queries.artifacts(ws, task, false),
+    enabled: ws !== "" && task !== "",
   });
+  if (joined.length === 0) return <Hint>{copy.noWorkspace}</Hint>;
   return (
     <>
+      <Hint>{copy.promotes}</Hint>
+      <Field label={copy.workspace}>
+        <NativeSelect
+          required
+          value={ws}
+          onChange={(event) => chooseWorkspace(event.target.value)}
+        >
+          {joined.map(({ id, label }) => (
+            <option key={id} value={id}>
+              {label}
+            </option>
+          ))}
+        </NativeSelect>
+      </Field>
       <Loaded query={tasks}>
         {(all) => (
           <Field label={copy.task}>

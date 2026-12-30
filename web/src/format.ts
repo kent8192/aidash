@@ -79,6 +79,23 @@ export function formatCountdown(milliseconds: number): string {
   const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
+/** How long something took, such as `0.4s`, `12s` or `3m 20s`. */
+export function formatDuration(milliseconds: number, locale: Locale): string {
+  const part = (value: number, unit: "hour" | "minute" | "second") =>
+    new Intl.NumberFormat(locale, {
+      style: "unit",
+      unit,
+      unitDisplay: "narrow",
+      maximumFractionDigits: 1,
+    }).format(value);
+  if (milliseconds < 9_950) return part(milliseconds / 1000, "second");
+  const seconds = Math.round(milliseconds / 1000);
+  const minutes = Math.floor(seconds / 60);
+  if (minutes === 0) return part(seconds, "second");
+  return minutes < 60
+    ? `${part(minutes, "minute")} ${part(seconds % 60, "second")}`
+    : `${part(Math.floor(minutes / 60), "hour")} ${part(minutes % 60, "minute")}`;
+}
 export function formatBytes(bytes: number, locale: Locale): string {
   const steps = ["byte", "kilobyte", "megabyte", "gigabyte"] as const;
   let value = bytes;
@@ -93,6 +110,17 @@ export function formatBytes(bytes: number, locale: Locale): string {
     unitDisplay: "narrow",
     maximumFractionDigits: value < 10 && step > 0 ? 1 : 0,
   }).format(value);
+}
+const NAMES_SHOWN = 3;
+/** Names the way a sentence lists them; `more` counts what is left out. */
+export function formatNames(
+  names: readonly string[],
+  locale: Locale,
+  more: (count: number) => string,
+): string {
+  const left = names.length - NAMES_SHOWN;
+  const shown = left > 0 ? [...names.slice(0, NAMES_SHOWN), more(left)] : names;
+  return new Intl.ListFormat(locale, { type: "conjunction" }).format(shown);
 }
 /** The first block of a UUID, enough to tell apart the ids on one screen. */
 export function shortId(id: string): string {

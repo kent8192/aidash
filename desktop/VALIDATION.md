@@ -1,21 +1,22 @@
 # Desktop validation — 2026-12-30
 
-Implementation checkout: `feat/workspace-coordination-w1-web`, based on
-`b7e8b507fc9671cf24ba94c3eacbea5b8c7a8ae0`. These are local results for the
-working tree, not hosted CI or release evidence.
+Implementation checkout: `feat/workspace-coordination-p2-web`, based on
+`a07b644c0a3b`. These are local results for the working tree, not hosted CI or
+release evidence.
 
-The client now shows Workspaces and shared Tasks. No server offered their API
-yet, so these runs used the server in memory of `web/tests/workspace-server.ts`.
+The client now shows Tenants with several Workspaces, one Registry for each
+Tenant, and the Configurator. No server offered their API yet, so these runs used
+the server in memory of `web/tests/workspace-server.ts`.
 
 ## Verified
 
 | Check                                        | Result                                   |
 | -------------------------------------------- | ---------------------------------------- |
 | Shared production Web build                  | Passed                                   |
-| Web unit tests                               | 109 passed                               |
-| Web UI regression suite                      | 129 passed                               |
-| Desktop transport browser suite              | 7 passed                                 |
-| Native Rust tests on macOS                   | 48 passed                                |
+| Web unit tests                               | 217 passed                               |
+| Web UI regression suite                      | 213 passed                               |
+| Desktop browser suite (transport and app)    | 18 passed                                |
+| Native Rust tests on macOS                   | 54 passed                                |
 | Native Clippy and Rust formatting            | Passed with warnings denied              |
 | ESLint and Prettier                          | Passed for `web` and `desktop`           |
 | macOS native suite (WebdriverIO)             | 6 passed across three distinct processes |
@@ -41,6 +42,8 @@ the following.
   was sent, and each restarted process asked for an interactive login again.
 - Logout of the current device remained in effect after a restart.
 - Remote WebView navigation was denied and generic opener IPC was rejected.
+- On macOS only: the window may set the count of waiting items, and calling the
+  notification plugin directly was rejected.
 
 The runs write their evidence to the ignored `desktop/artifacts/` directory:
 `native-results.json`, `linux-webkitgtk-board.png`, `driver.log` and
@@ -80,7 +83,11 @@ or hosted CI results for the review-fix commits.
 
 ## Not verified / release work
 
-- The screens against a real server. Its Workspace API was still being built.
+- The screens against a real server. Its Tenant API was still being built.
+- A notification of the operating system on the screen. The native run set the
+  count only; the browser suite checks when a notification is sent and its text.
+- Signing in to Claude Code, Codex or Antigravity with a real account. The browser
+  suite covers the relay and pasting the address against a native side in memory.
 - Live Google login against the user's deployed OAuth configuration. The native
   tests use an external-browser broker fixture; real broker PKCE, consent,
   single-use exchange, refresh replay/recovery and revocation use backend tests.

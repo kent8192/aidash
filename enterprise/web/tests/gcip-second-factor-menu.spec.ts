@@ -3,6 +3,7 @@
 // See enterprise/LICENSE.
 
 import type { Page } from "@playwright/test";
+import { insideDesktop } from "../../../web/tests/native-side";
 import { sharedId } from "../../../web/tests/workspace-data";
 import { expect, test } from "./fixtures/hosted";
 
@@ -43,4 +44,26 @@ test("the setup entry is offered only to GCIP sessions", async ({
   hosted.provider = "oidc";
   await openAccount(page);
   await expect(setup(page)).toHaveCount(0);
+});
+
+test("the desktop app sends the person to their browser for it", async ({
+  page,
+  baseURL,
+}) => {
+  await insideDesktop(page, baseURL!);
+  await openAccount(page);
+  await expect(setup(page)).toHaveCount(0);
+  const entry = page.getByRole("button", {
+    name: "Two-step verification: set up in the browser",
+  });
+  await expect(entry).toHaveAttribute("aria-expanded", "false");
+  await entry.click();
+  // The window opens no other page, so it hands over the address.
+  await expect(
+    page.getByRole("textbox", { name: "Open this address in your browser" }),
+  ).toHaveValue(baseURL!);
+  await page.getByTestId("language-selector").selectOption("ja-JP");
+  await expect(
+    page.getByRole("button", { name: "2 段階認証: ブラウザで設定" }),
+  ).toBeVisible();
 });

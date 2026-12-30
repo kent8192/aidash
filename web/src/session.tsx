@@ -24,6 +24,7 @@ import { Button } from "./components/ui/button";
 import { desktopAvailable } from "./desktop";
 import { usePreferences } from "./preferences";
 import { AuthCard } from "./shell/auth-card";
+import { ServerNote } from "./shell/server-list";
 import {
   AUTHENTICATION_EXPIRED,
   endRequests,
@@ -38,7 +39,7 @@ const copy = localized(
   {
     title: "Sign in to Aidash",
     intro:
-      "Your first sign-in creates a Personal Workspace that only you can open.",
+      "Your first sign-in creates a place of your own that only you can open.",
     signIn: "Sign in",
     signingIn: "Opening sign-in…",
     expired: "Your session ended. Sign in again to continue.",
@@ -47,8 +48,7 @@ const copy = localized(
   },
   {
     title: "Aidash にサインイン",
-    intro:
-      "初めてサインインすると、自分だけが開ける個人用ワークスペースが作られます。",
+    intro: "初めてサインインすると、自分だけの作業場所が作られます。",
     signIn: "サインイン",
     signingIn: "サインインを開いています…",
     expired: "セッションが終了しました。もう一度サインインしてください。",
@@ -99,6 +99,7 @@ function Asking({ query }: { query: UseQueryResult }) {
       ) : (
         <Loading />
       )}
+      <ServerNote />
     </AuthCard>
   );
 }
@@ -225,6 +226,7 @@ function SignInCard({
       >
         {busy ? text.signingIn : (method?.label[locale] ?? text.signIn)}
       </Button>
+      <ServerNote />
     </AuthCard>
   );
 }

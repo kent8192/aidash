@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useSearch } from "@tanstack/react-router";
 import { CalendarClock, Plus } from "lucide-react";
 import { useState } from "react";
 import { api } from "../api/client";
@@ -22,9 +22,11 @@ import {
 } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { formatDateTime, formatRelative, nameIn } from "../format";
+import { cn } from "../lib/utils";
 import { usePeople } from "../people";
 import { localized, useCopy, useI18n } from "../ui";
 import { useNow } from "../use-now";
+import { useReveal } from "../use-reveal";
 import { useWorkspace } from "../workspaces/context";
 import { ConsentDialog } from "./consent-dialog";
 import { dutyWords } from "./copy";
@@ -54,13 +56,17 @@ const text = localized(
     takeOverAction: "Take over",
     details: "What it does",
     consents: (count: number) => `Consents in advance (${count})`,
-    consentsHelp:
-      "Only the Owner gives them. Each covers one operation on one target until its end.",
+    consentsHelp: {
+      personal: "Each covers one operation on one target until its end.",
+      shared:
+        "Only the Tenant's Owners and Administrators give them. Each covers one operation on one target until its end.",
+    },
     addConsent: "Consent in advance…",
     ends: (when: string) => `ends ${when}`,
     lapsed: "Ended",
     events: (count: number) => `Recent events (${count})`,
     task: "Open the Task",
+    gone: "The Duty that you came for no longer exists.",
   },
   {
     title: "職務",
@@ -82,13 +88,17 @@ const text = localized(
     takeOverAction: "引き継ぐ",
     details: "内容",
     consents: (count) => `事前の同意（${count}）`,
-    consentsHelp:
-      "オーナーだけが設定できます。1 件につき、1 つの対象への 1 つの操作を期限まで許可します。",
+    consentsHelp: {
+      personal: "1 件につき、1 つの対象への 1 つの操作を期限まで許可します。",
+      shared:
+        "テナントのオーナーと管理者だけが設定できます。1 件につき、1 つの対象への 1 つの操作を期限まで許可します。",
+    },
     addConsent: "事前に同意する…",
     ends: (when) => `期限 ${when}`,
     lapsed: "終了",
     events: (count) => `最近のイベント（${count}）`,
     task: "タスクを開く",
+    gone: "お探しの職務は、もうありません。",
   },
 );
 
@@ -97,6 +107,7 @@ type Opened = { duty: Duty; dialog: "enable" | "takeOver" | "consent" };
 export function DutiesPage() {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
+  const { duty: named } = useSearch({ from: "/signed-in/w/$ws/duties" });
   const duties = useQuery(queries.duties(workspace.id));
   const [creating, setCreating] = useState(false);
   const [opened, setOpened] = useState<Opened>();
@@ -112,6 +123,9 @@ export function DutiesPage() {
       <ScreenHeader title={copy.title} actions={add} />
       <MainColumn>
         <Hint>{copy.about}</Hint>
+        {named && duties.data?.every(({ id }) => id !== named) && (
+          <Notice role="status">{copy.gone}</Notice>
+        )}
         <Loaded query={duties}>
           {(all) =>
             all.length === 0 ? (
@@ -128,6 +142,7 @@ export function DutiesPage() {
                   <DutyRow
                     key={duty.id}
                     duty={duty}
+                    named={duty.id === named}
                     open={(dialog) => setOpened({ duty, dialog })}
                   />
                 ))}
@@ -152,9 +167,12 @@ export function DutiesPage() {
 
 function DutyRow({
   duty,
+  named,
   open,
 }: {
   duty: Duty;
+  /** Whether the person came for this one. */
+  named: boolean;
   open: (dialog: Opened["dialog"]) => void;
 }) {
   const copy = useCopy(text);
@@ -165,14 +183,23 @@ function DutyRow({
   const people = usePeople();
   const triggerText = useTriggerText();
   const { workspace, identity } = useWorkspace();
+  const shared = workspace.tenant_kind === "shared";
   const may = dutyActions(duty, workspace, identity);
   const stop = useMutation({
     mutationFn: () => api.duties.stop(workspace.id, duty.id),
     onSuccess: () => client.invalidateQueries(queries.duties(workspace.id)),
   });
   const next = duty.status === "enabled" && duty.next_due_at;
+  const row = useReveal<HTMLElement>(named);
   return (
-    <article className="grid min-w-0 gap-2 py-3">
+    <article
+      ref={row}
+      aria-current={named || undefined}
+      className={cn(
+        "grid min-w-0 scroll-my-4 gap-2 py-3",
+        named && "-mx-3 rounded-md bg-brand-soft px-3",
+      )}
+    >
       <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
         <div className="grid min-w-0 flex-1 basis-64 gap-1">
           <h2 className="flex flex-wrap items-center gap-2 text-[13px] font-semibold [overflow-wrap:anywhere]">
@@ -193,10 +220,15 @@ function DutyRow({
             )}
           </p>
           <p className="text-[11px] text-faint">
-            {duty.requester_identity_id === null
-              ? copy.noRequester
-              : copy.requester(people.nameOf(duty.requester_identity_id))}
-            {duty.drafted_by_run_id && ` · ${copy.drafted}`}
+            {[
+              shared &&
+                (duty.requester_identity_id === null
+                  ? copy.noRequester
+                  : copy.requester(people.nameOf(duty.requester_identity_id))),
+              duty.drafted_by_run_id && copy.drafted,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -236,7 +268,7 @@ function DutyRow({
         </Notice>
       )}
       {stop.isError && <Alert>{messageOf(stop.error)}</Alert>}
-      <Disclosure summary={copy.details}>
+      <Disclosure summary={copy.details} open={named || undefined}>
         <Pre>{duty.definition.goal}</Pre>
         <DutyFacts definition={duty.definition} />
         {duty.webhook_url && (
@@ -245,7 +277,7 @@ function DutyRow({
       </Disclosure>
       {(may.consentInAdvance || duty.advance_consents.length > 0) && (
         <Disclosure summary={copy.consents(duty.advance_consents.length)}>
-          <Hint>{copy.consentsHelp}</Hint>
+          <Hint>{copy.consentsHelp[workspace.tenant_kind]}</Hint>
           {duty.advance_consents.length > 0 && (
             <RowList>
               {duty.advance_consents.map((consent) => (
@@ -351,7 +383,14 @@ function EventRow({ event }: { event: DutyEvent }) {
   );
 }
 
-function TakeOverDialog({ duty, close }: { duty: Duty; close: () => void }) {
+/** Makes this person the Requester of a Duty that lost its own. */
+export function TakeOverDialog({
+  duty,
+  close,
+}: {
+  duty: Duty;
+  close: () => void;
+}) {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();

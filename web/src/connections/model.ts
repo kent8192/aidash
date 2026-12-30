@@ -1,4 +1,11 @@
-import type { Connection, NewConnection } from "../api/types.ts";
+import type {
+  Connection,
+  ConnectionPatch,
+  ConnectionScope,
+  Model,
+  NewConnection,
+  NewModel,
+} from "../api/types.ts";
 import type { StatusTone } from "../ui.tsx";
 
 export const NAME_MAX = 80;
@@ -41,15 +48,41 @@ export function isDestination(value: string): boolean {
   );
 }
 
+/** Which Workspaces the form lets in, or `null` while it names none of them. */
+export function scopeOf(form: FormData): ConnectionScope | null {
+  if (form.get("scope") !== "selected") return { kind: "all" };
+  const workspace_ids = form.getAll("workspace").map(String);
+  return workspace_ids.length > 0 ? { kind: "selected", workspace_ids } : null;
+}
+type Limits = Required<ConnectionPatch>;
+/** What an administrator decides about a Connection besides its credential. */
+export function connectionLimits(
+  form: FormData,
+  workspace_scope: ConnectionScope,
+): Limits {
+  const value = (name: string) => String(form.get(name) ?? "").trim();
+  return {
+    name: value("name"),
+    destinations: parseList(value("destinations")),
+    operations: parseList(value("operations")),
+    workspace_scope,
+  };
+}
 /** The form's values as a request; the credential is left out when empty. */
-export function newConnection(form: FormData): NewConnection {
+export function newConnection(
+  form: FormData,
+  workspace_scope: ConnectionScope,
+): NewConnection {
   const value = (name: string) => String(form.get(name) ?? "").trim();
   const credential = value("credential");
   return {
-    name: value("name"),
+    ...connectionLimits(form, workspace_scope),
     provider: value("provider"),
-    destinations: parseList(value("destinations")),
-    operations: parseList(value("operations")),
     ...(credential && { credential }),
   };
+}
+/** The model that the form names, paid through `source`. */
+export function newModel(form: FormData, source: Model["source"]): NewModel {
+  const value = (name: string) => String(form.get(name) ?? "").trim();
+  return { label: value("label"), slug: value("slug"), source };
 }

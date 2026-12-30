@@ -26,6 +26,7 @@ type Words = {
   connections: string;
   noConnections: string;
   participants: string;
+  concurrency: string;
   limit: string;
   noLimit: string;
   credits: (amount: string) => string;
@@ -77,8 +78,9 @@ export const dutyWords = localized<Words>(
     connections: "Connections its Tasks can use",
     noConnections: "None",
     participants: "Agents at the start",
+    concurrency: "Agents at once, at the most",
     limit: "Limit for each Task",
-    noLimit: "None; only the Workspace Budget applies",
+    noLimit: "None; only the Budgets of the Workspace and the Tenant apply",
     credits: (amount) => `${amount} credits`,
     coalesce: "While it is busy",
     everyEvent: "Keep every event, in order",
@@ -127,8 +129,9 @@ export const dutyWords = localized<Words>(
     connections: "タスクが使える接続",
     noConnections: "なし",
     participants: "最初に参加するエージェントの数",
+    concurrency: "同時に作業するエージェントの上限",
     limit: "タスクごとの上限",
-    noLimit: "なし（ワークスペースの予算だけが適用されます）",
+    noLimit: "なし（ワークスペースとテナントの予算だけが適用されます）",
     credits: (amount) => `${amount} クレジット`,
     coalesce: "処理が追いつかないとき",
     everyEvent: "すべてのイベントを順番に残す",

@@ -31,11 +31,13 @@ try {
     await route.fulfill({ response });
   });
   await page.goto(home);
+  // A Workspace without a Task shows the form itself, others in a dialog.
   await page.getByRole("link", { name: "新しいタスク" }).click();
-  const form = page.getByRole("dialog", { name: "新しいタスク" });
+  const form = page.getByRole("form", { name: "新しいタスク" });
   await form.getByLabel("何をしてほしいですか？").fill(goal.request);
-  await form.getByText("詳細設定").click();
-  await form.getByLabel("タイトル").fill(goal.title);
+  await form.getByRole("button", { name: "変更" }).click();
+  await form.getByText("タイトルと判定").click();
+  await form.getByLabel("タイトル", { exact: true }).fill(goal.title);
   await form.getByRole("button", { name: "タスクを開始" }).click();
   await page
     .getByRole("heading", { name: goal.title, level: 1 })

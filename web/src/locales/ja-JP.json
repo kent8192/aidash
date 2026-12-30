@@ -4,8 +4,6 @@
   "close": "閉じる",
   "credentialInvalid": "トークンが無効、期限切れ、または失効しています。有効なトークンで再接続してください。",
   "deploymentForbidsPlanConnections": "このサーバーでは ChatGPT Plan を接続できません。",
-  "empty": "まだデータがありません",
-  "emptyHelp": "使い始めると、ここに表示されます。",
   "filePreviewDownload": "ファイルをダウンロード",
   "filePreviewHtmlBody": "HTML をここで開くと、中のスクリプトがあなたの権限で動くおそれがあるため表示しません。ダウンロードして開いてください。",
   "filePreviewMarkdownImageMissing": "画像を表示できません。このアーティファクトに該当するファイルがありません。",

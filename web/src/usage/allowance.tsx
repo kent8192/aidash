@@ -27,7 +27,14 @@ const text = localized(
 );
 
 /** One limit, what counts against it and what is left for new work. */
-export function AllowanceView({ allowance }: { allowance: Allowance }) {
+export function AllowanceView({
+  allowance,
+  judged = true,
+}: {
+  allowance: Allowance;
+  /** Whether part of the limit is kept back for the Goal judge. */
+  judged?: boolean;
+}) {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const amount = (nanocredits: number) =>
@@ -38,8 +45,13 @@ export function AllowanceView({ allowance }: { allowance: Allowance }) {
     [copy.limit, limit === null ? copy.unlimited : amount(limit), true],
     [copy.spent, amount(allowance.spent_nanocredits), true],
     [copy.reserved, amount(allowance.reserved_nanocredits), true],
-    [copy.headroom, amount(allowance.judge_headroom_nanocredits), true],
   ];
+  if (judged)
+    facts.push([
+      copy.headroom,
+      amount(allowance.judge_headroom_nanocredits),
+      true,
+    ]);
   return (
     <div className="grid min-w-0 gap-3">
       {limit !== null && left !== null && (

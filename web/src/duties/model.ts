@@ -9,7 +9,9 @@ import type {
   Workspace,
 } from "../api/types.ts";
 import { parseCredits } from "../format.ts";
+import { administers } from "../tenants/model.ts";
 import type { StatusTone } from "../ui.tsx";
+import { answersFor } from "../workspaces/model.ts";
 
 export const TITLE_MAX = 200;
 export const GOAL_MAX = 16_000;
@@ -62,6 +64,7 @@ export function newDuty(form: FormData, input: JsonObject): DutyDefinition {
     filter_script_tool_id: value("filter_script") || null,
     coalesce_by_key: form.has("coalesce_by_key"),
     initial_participants: Number(value("participants")),
+    max_concurrency: Number(value("concurrency")),
     budget_limit_nanocredits: parseCredits(value("limit")),
   };
 }
@@ -78,27 +81,26 @@ type DutyActions = {
   consentInAdvance: boolean;
 };
 /**
- * Who can act on a Duty now. The Requester enables it, the Owner can stop it,
- * and once its Requester left somebody has to take it over before anyone can
- * enable it again. Only the Owner consents to an action in advance.
+ * Who can act on a Duty now. The Requester enables it, administrators can stop
+ * it, and once its Requester left somebody has to take it over before anyone
+ * can enable it again. Only administrators consent to an action in advance.
  */
 export function dutyActions(
   duty: Duty,
   workspace: Workspace,
   identity: string,
 ): DutyActions {
-  const requester = duty.requester_identity_id === identity;
-  const owner = workspace.owner_identity_id === identity;
+  const requester = duty.requester_identity_id;
   const enabled = duty.status === "enabled";
   return {
-    enable: requester && !enabled,
-    stop: (requester || owner) && enabled,
-    takeOver: duty.requester_identity_id === null,
-    consentInAdvance: owner,
+    enable: requester === identity && !enabled,
+    stop: answersFor(requester, workspace, identity) && enabled,
+    takeOver: requester === null,
+    consentInAdvance: administers(workspace.my_tenant_role),
   };
 }
 
-/** Whether a consent no longer covers anything: its end came, or the Owner's. */
+/** Whether a consent no longer covers anything: its end came, or was brought. */
 export function isLapsed(consent: AdvanceConsent, now: number): boolean {
   return consent.revoked_at !== null || Date.parse(consent.expires_at) <= now;
 }

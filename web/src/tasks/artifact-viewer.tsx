@@ -24,7 +24,6 @@ import { useTask } from "./context";
 const text = localized(
   {
     artifact: "Artifact",
-    version: "Version",
     download: "Download",
     details: "Details",
     author: "Published by",
@@ -35,12 +34,11 @@ const text = localized(
     input: "Input version",
     range: "Covers",
     files: (count: number) => (count === 1 ? "1 file" : `${count} files`),
-    plugin: "Bring in as a Plugin",
+    plugin: "Save as a Plugin",
     missing: "The Artifacts of this Task do not include this version.",
   },
   {
     artifact: "アーティファクト",
-    version: "版",
     download: "ダウンロード",
     details: "詳細",
     author: "公開者",
@@ -51,7 +49,7 @@ const text = localized(
     input: "入力の版",
     range: "対象範囲",
     files: (count) => `ファイル ${count} 件`,
-    plugin: "プラグインとして取り込む",
+    plugin: "プラグインとして登録",
     missing: "このタスクのアーティファクトに、この版はありません。",
   },
 );
@@ -66,7 +64,7 @@ export function ArtifactViewer({
 }) {
   const copy = useCopy(text);
   const { t } = useI18n();
-  const { workspace } = useWorkspace();
+  const { workspace, administers } = useWorkspace();
   const { task, open } = useTask();
   const published = useQuery(queries.artifacts(workspace.id, task.id, open));
   const artifact = published.data?.find((entry) => isVersion(entry, ref));
@@ -87,12 +85,14 @@ export function ArtifactViewer({
           <span className="mr-auto font-mono text-xs text-faint">
             v{ref.version}
           </span>
-          {artifact?.files_manifest && (
+          {artifact?.files_manifest && administers && (
             <Button asChild variant="outline" size="sm">
               <Link
-                to="/w/$ws/plugins"
-                params={{ ws: workspace.id }}
+                to="/t/$tenant/registry"
+                params={{ tenant: workspace.tenant_id }}
                 search={{
+                  kind: "plugins",
+                  workspace: workspace.id,
                   task: artifact.task_id,
                   artifact: artifact.id,
                   version: artifact.version,

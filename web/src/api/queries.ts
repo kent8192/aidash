@@ -1,26 +1,64 @@
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { planConnectionApi } from "@slots/plan-connections";
+import { desktopAvailable } from "../desktop";
 import { orderNotes, type ShownNote } from "../memory/model";
 import { isOpen } from "../tasks/model";
-import { api } from "./client";
+import { api, PAGE_SIZE } from "./client";
 import { statusOf } from "./errors";
 import type { Session } from "./types";
 
-/** How often open screens ask again; the event stream carries Messages only. */
+/** How often open screens ask again; only Graph View follows the stream. */
 const LIVE_MS = 3_000;
 const LIST_MS = 10_000;
 const SLOW_MS = 60_000;
 
+/** Everything read about one Tenant itself sits under this key. */
+export const tenantKey = (tenant: string) => ["tenant", tenant] as const;
 /** Everything read inside one Workspace sits under this key. */
 export const workspaceKey = (ws: string) => ["workspace", ws] as const;
-/** Ends the reads of a Workspace the person left and drops their results. */
-export function forgetWorkspace(client: QueryClient, ws: string): void {
-  client.removeQueries({ queryKey: workspaceKey(ws) });
+/**
+ * Drops what was read in every other Tenant and Workspace: nothing of one
+ * place lingers once another one is open. A read that a part of the screen
+ * still shows, such as one Workspace's spending, stays until that part goes.
+ */
+export function keepOnly(
+  client: QueryClient,
+  open: { tenant: string; workspace: string | null },
+): void {
+  client.removeQueries({
+    type: "inactive",
+    predicate: ({ queryKey: [scope, id] }) =>
+      (scope === "tenant" && id !== open.tenant) ||
+      (scope === "workspace" && id !== open.workspace),
+  });
 }
 /** Asking again cannot turn a refusal into an answer. */
 export function retryRead(failures: number, error: Error): boolean {
   const status = statusOf(error);
   return failures < 1 && (status === null || status >= 500);
+}
+
+export type RegistryKind =
+  | "connections"
+  | "models"
+  | "skills"
+  | "agents"
+  | "plugins"
+  | "scripts";
+/**
+ * Reads the changed parts of a Registry again, also where a Workspace shows
+ * what it can use of them.
+ */
+export function refreshRegistry(
+  client: QueryClient,
+  tenant: string,
+  ...kinds: RegistryKind[]
+): Promise<void> {
+  return client.invalidateQueries({
+    predicate: ({ queryKey: [scope, id, kind] }) =>
+      kinds.some((changed) => changed === kind) &&
+      (scope === "workspace" || (scope === "tenant" && id === tenant)),
+  });
 }
 
 /** The Task itself and everything read about it. */
@@ -42,55 +80,124 @@ export const queries = {
       },
       staleTime: ({ state }) => (state.data ? SLOW_MS : 0),
     }),
+  /** What waits for this person, wherever they are. */
+  inbox: () =>
+    queryOptions({
+      queryKey: ["inbox"],
+      queryFn: ({ signal }) => api.inbox.get({ signal }),
+      refetchInterval: LIST_MS,
+      // The desktop app tells the person also while its window is hidden.
+      refetchIntervalInBackground: desktopAvailable(),
+    }),
+  invitation: (token: string) =>
+    queryOptions({
+      queryKey: ["invitation", token],
+      queryFn: ({ signal }) => api.invitations.get(token, { signal }),
+    }),
+  tenants: () =>
+    queryOptions({
+      queryKey: ["tenants"],
+      queryFn: ({ signal }) => api.tenants.list({ signal }),
+      refetchInterval: SLOW_MS,
+    }),
+  /** Every Workspace of every Tenant, also those that are not joined yet. */
   workspaces: () =>
     queryOptions({
       queryKey: ["workspaces"],
       queryFn: ({ signal }) => api.workspaces.list({ signal }),
       refetchInterval: SLOW_MS,
     }),
+  /** The Tenant with what it spent this month. */
+  tenant: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "detail"],
+      queryFn: ({ signal }) => api.tenants.get(tenant, { signal }),
+      refetchInterval: LIST_MS,
+    }),
+  tenantMembers: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "members"],
+      queryFn: ({ signal }) => api.tenantMembers.list(tenant, { signal }),
+      staleTime: LIST_MS,
+    }),
+  /** The person's own ChatGPT Plan; only a Personal Tenant has one. */
+  plan: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "plan"],
+      queryFn: ({ signal }) => planConnectionApi.status(tenant, { signal }),
+      refetchInterval: SLOW_MS,
+    }),
+  /** Their own sign-ins to External Agents; only a Personal Tenant has any. */
+  profiles: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "profiles"],
+      queryFn: ({ signal }) => api.profiles.list(tenant, { signal }),
+      refetchInterval: ({ state }) =>
+        state.data?.some((profile) => profile.state === "pending")
+          ? LIVE_MS
+          : SLOW_MS,
+    }),
+  configuratorStatus: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "configurator", "status"],
+      queryFn: ({ signal }) => api.configurator.status(tenant, { signal }),
+      staleTime: LIST_MS,
+    }),
+  configuratorSessions: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "configurator", "sessions"],
+      queryFn: ({ signal }) => api.configurator.sessions(tenant, { signal }),
+      staleTime: LIST_MS,
+    }),
+  configuratorSession: (tenant: string, session: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "configurator", "session", session],
+      queryFn: ({ signal }) =>
+        api.configurator.session(tenant, session, { signal }),
+      staleTime: LIST_MS,
+    }),
+  /** Who can open the Workspace. */
   members: (ws: string) =>
     queryOptions({
       queryKey: [...workspaceKey(ws), "members"],
       queryFn: ({ signal }) => api.members.list(ws, { signal }),
       staleTime: LIST_MS,
     }),
+  /** This and the next five: what Runs of the Workspace can use. */
   connections: (ws: string) =>
     queryOptions({
       queryKey: [...workspaceKey(ws), "connections"],
-      queryFn: ({ signal }) => api.connections.list(ws, { signal }),
+      queryFn: ({ signal }) => api.available.connections(ws, { signal }),
       staleTime: LIST_MS,
-    }),
-  /** The person's own ChatGPT Plan; only a Personal Workspace has one. */
-  plan: (ws: string) =>
-    queryOptions({
-      queryKey: [...workspaceKey(ws), "plan"],
-      queryFn: ({ signal }) => planConnectionApi.status(ws, { signal }),
-      refetchInterval: SLOW_MS,
     }),
   models: (ws: string) =>
     queryOptions({
       queryKey: [...workspaceKey(ws), "models"],
-      queryFn: ({ signal }) => api.models.list(ws, { signal }),
+      queryFn: ({ signal }) => api.available.models(ws, { signal }),
       staleTime: LIST_MS,
     }),
   agents: (ws: string) =>
     queryOptions({
       queryKey: [...workspaceKey(ws), "agents"],
-      queryFn: ({ signal }) => api.agents.list(ws, { signal }),
+      queryFn: ({ signal }) => api.available.agents(ws, { signal }),
       staleTime: LIST_MS,
     }),
   skills: (ws: string) =>
     queryOptions({
       queryKey: [...workspaceKey(ws), "skills"],
-      queryFn: ({ signal }) => api.skills.list(ws, { signal }),
+      queryFn: ({ signal }) => api.available.skills(ws, { signal }),
       staleTime: LIST_MS,
     }),
   plugins: (ws: string) =>
     queryOptions({
       queryKey: [...workspaceKey(ws), "plugins"],
-      queryFn: ({ signal }) => api.plugins.list(ws, { signal }),
-      // Agents bring packages in and test them too.
-      refetchInterval: LIST_MS,
+      queryFn: ({ signal }) => api.available.plugins(ws, { signal }),
+      staleTime: LIST_MS,
+    }),
+  scripts: (ws: string) =>
+    queryOptions({
+      queryKey: [...workspaceKey(ws), "scripts"],
+      queryFn: ({ signal }) => api.available.scripts(ws, { signal }),
     }),
   pluginData: (ws: string, agent: string, plugin: string) =>
     queryOptions({
@@ -101,6 +208,15 @@ export const queries = {
     queryOptions({
       queryKey: [...workspaceKey(ws), "files"],
       queryFn: ({ signal }) => api.files.list(ws, { signal }),
+    }),
+  /** An upload to the same path is another version, so this one stays. */
+  fileContent: (ws: string, file: string, version: number) =>
+    queryOptions({
+      queryKey: [...workspaceKey(ws), "file", file, version],
+      queryFn: async ({ signal }) =>
+        (await api.files.content(ws, file, version, { signal })).arrayBuffer(),
+      staleTime: Infinity,
+      gcTime: SLOW_MS,
     }),
   tasks: (ws: string) =>
     queryOptions({
@@ -153,6 +269,19 @@ export const queries = {
       queryFn: ({ signal }) => api.artifacts.list(ws, task, { signal }),
       refetchInterval: live && LIVE_MS,
     }),
+  /**
+   * The Task over time. While its stream tells what happens, it is read just
+   * to be sure; a long one is read less often, because it is all there is.
+   */
+  timeline: (ws: string, task: string, poll: "often" | "slowly" | false) =>
+    queryOptions({
+      queryKey: [...taskKey(ws, task), "timeline"],
+      queryFn: ({ signal }) => api.tasks.timeline(ws, task, { signal }),
+      refetchInterval: ({ state }) =>
+        poll &&
+        (poll === "often" ? LIVE_MS : LIST_MS) *
+          Math.max(1, Math.ceil((state.data?.activities.length ?? 0) / 2000)),
+    }),
   /** A published version never changes, so its bytes are read once. */
   artifactContent: (ws: string, artifact: string, version: number) =>
     queryOptions({
@@ -169,8 +298,11 @@ export const queries = {
       queryKey: [...workspaceKey(ws), "live-preview", run],
       queryFn: ({ signal }) => api.livePreview.status(run, { signal }),
       retry: false,
-      // 404 says that this Run is not open to this person any more.
-      refetchInterval: ({ state }) => statusOf(state.error) !== 404 && LIVE_MS,
+      // 404 says that this Run is not open to this person any more. Most Runs
+      // never start a preview, so a Run without one is asked less often.
+      refetchInterval: ({ state }) =>
+        statusOf(state.error) !== 404 &&
+        (state.data?.live_preview ? LIVE_MS : LIST_MS),
     }),
   previewAvailability: () =>
     queryOptions({
@@ -206,13 +338,10 @@ export const queries = {
   records: (ws: string, slug: string) =>
     queryOptions({
       queryKey: [...workspaceKey(ws), "records", slug],
-      queryFn: ({ signal }) => api.collections.records(ws, slug, { signal }),
-      refetchInterval: LIST_MS,
-    }),
-  scripts: (ws: string) =>
-    queryOptions({
-      queryKey: [...workspaceKey(ws), "scripts"],
-      queryFn: ({ signal }) => api.scripts.list(ws, { signal }),
+      queryFn: ({ signal }) => api.collections.allRecords(ws, slug, { signal }),
+      // The same number of requests, however many pages the Collection has.
+      refetchInterval: ({ state }) =>
+        LIST_MS * Math.max(1, Math.ceil((state.data?.length ?? 0) / PAGE_SIZE)),
     }),
   duties: (ws: string) =>
     queryOptions({
@@ -225,5 +354,46 @@ export const queries = {
       queryKey: [...workspaceKey(ws), "usage"],
       queryFn: ({ signal }) => api.usage.get(ws, { signal }),
       refetchInterval: LIST_MS,
+    }),
+};
+
+/** The Tenant Registry itself, which its administrators change. */
+export const registry = {
+  connections: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "connections"],
+      queryFn: ({ signal }) => api.connections.list(tenant, { signal }),
+      staleTime: LIST_MS,
+    }),
+  models: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "models"],
+      queryFn: ({ signal }) => api.models.list(tenant, { signal }),
+      staleTime: LIST_MS,
+    }),
+  skills: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "skills"],
+      queryFn: ({ signal }) => api.skills.list(tenant, { signal }),
+      staleTime: LIST_MS,
+    }),
+  agents: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "agents"],
+      queryFn: ({ signal }) => api.agents.list(tenant, { signal }),
+      staleTime: LIST_MS,
+    }),
+  plugins: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "plugins"],
+      queryFn: ({ signal }) => api.plugins.list(tenant, { signal }),
+      // Agents bring packages in and test them too.
+      refetchInterval: LIST_MS,
+    }),
+  scripts: (tenant: string) =>
+    queryOptions({
+      queryKey: [...tenantKey(tenant), "scripts"],
+      queryFn: ({ signal }) => api.scripts.list(tenant, { signal }),
+      staleTime: LIST_MS,
     }),
 };

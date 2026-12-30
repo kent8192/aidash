@@ -5,7 +5,7 @@
 import { sharedId } from "../../../web/tests/workspace-data";
 import { expect, test } from "./fixtures/hosted";
 
-const memory = `/w/${sharedId}/memory`;
+const memory = `/w/${sharedId}/library?kind=memory`;
 
 test("a signed-out person goes to the GCIP page and keeps their place", async ({
   page,
@@ -21,22 +21,26 @@ test("a signed-out person goes to the GCIP page and keeps their place", async ({
   expect(world.requests).toEqual([]);
 });
 
-test("a hosted build in front of an OIDC provider starts its redirect", async ({
-  page,
-  world,
-  hosted,
-}) => {
-  world.session = null;
-  hosted.provider = "oidc";
-  await page.route("https://id.example.test/**", (route) =>
-    route.fulfill({ contentType: "text/html", body: "<h1>Provider</h1>" }),
-  );
-  await page.goto(memory);
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Provider" })).toBeVisible();
-  expect(world.requests).toEqual([
-    { route: "POST /auth/oidc/start", body: { return_to: memory } },
-  ]);
+test.describe("an OIDC provider", () => {
+  test.use({ leavesFor: "id.example.test" });
+
+  test("a hosted build in front of it starts its redirect", async ({
+    page,
+    world,
+    hosted,
+  }) => {
+    world.session = null;
+    hosted.provider = "oidc";
+    await page.route("https://id.example.test/**", (route) =>
+      route.fulfill({ contentType: "text/html", body: "<h1>Provider</h1>" }),
+    );
+    await page.goto(memory);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Provider" })).toBeVisible();
+    expect(world.requests).toEqual([
+      { route: "POST /auth/oidc/start", body: { return_to: memory } },
+    ]);
+  });
 });
 
 test("nobody can sign in the wrong way while the provider is unknown", async ({

@@ -255,24 +255,48 @@ class Browser:
         (ARTIFACTS / name).write_bytes(base64.b64decode(image))
 
 
-def select(browser, id):
-    browser.js(
-        'const s=document.querySelector("select[aria-label=Connection]"); s.value=arguments[0];s.dispatchEvent(new Event("change",{bubbles:true}));',
-        id,
+def click(browser, selector):
+    wait(
+        lambda: browser.js(
+            "const e=document.querySelector(arguments[0]); if(e && !e.disabled){e.click(); return true} return false",
+            selector,
+        ),
+        selector,
     )
+
+
+def connect(browser, name):
+    """Servers are chosen in the account menu, and beside the sign-in before it."""
+    server = f'button[aria-label="Connect to {name}"]'
+    ways = (
+        'button[aria-label="Account settings"], button[aria-label="Change the server"]'
+    )
+    way = wait(
+        lambda: browser.js(
+            "return document.querySelector(arguments[0])?.ariaLabel ?? (document.querySelector(arguments[1]) && 'here')",
+            ways,
+            server,
+        ),
+        "a way to the servers",
+    )
+    if way != "here":
+        click(browser, ways)
+    if way == "Account settings":
+        browser.button("Add or remove servers…")
+    click(browser, server)
 
 
 def sign_in(browser):
     browser.button("Sign in")
     wait(
         lambda: browser.js(
-            """return !!document.querySelector('a[aria-label="Tasks"]')"""
+            """return !!document.querySelector('nav a[href$="/tasks"]')"""
         ),
         "signed-in dashboard",
     )
 
 
-LANES = (
+KINDS = (
     "Exclusive work",
     "Announcement",
     "Finding",
@@ -285,27 +309,26 @@ LANES = (
 
 
 def open_board(browser):
-    """Opens the shared Task's Board and returns the headings of its lanes."""
+    """Opens the shared Task's Board and returns the kinds of its entries."""
     browser.open('button[aria-label^="Switch Workspace"]', "")
     browser.open("a", "Research")
     browser.open("a", "Compare three papers")
+    board = '[aria-label="Show"] button:last-child'
+    click(browser, board)
     wait(
         lambda: browser.js(
-            """const t=[...document.querySelectorAll('[role="tab"]')].find(t=>t.textContent==="Board");
-            if(t) t.dispatchEvent(new MouseEvent("mousedown",{bubbles:true}));
-            return t?.dataset.state==="active" """
+            "return document.querySelector(arguments[0]).ariaPressed === 'true'", board
         ),
-        "Board tab",
+        "the Board to be shown",
     )
 
-    def lanes():
-        headings = browser.js(
-            """return [...document.querySelectorAll('[role="tabpanel"][data-state="active"] h2')].map(h=>h.textContent)"""
+    def kinds():
+        board = browser.js(
+            """return document.querySelector('[role="log"]').innerText"""
         )
-        shown = all(any(h.startswith(lane) for h in headings) for lane in LANES)
-        return headings if shown else None
+        return list(KINDS) if all(kind in board for kind in KINDS) else None
 
-    return wait(lanes, "Board lanes")
+    return wait(kinds, "every kind of entry on the Board")
 
 
 def run():
@@ -320,22 +343,12 @@ def run():
         browser.wait_for("Connect to Aidash")
         # Invoke the restricted profile command; all subsequent lifecycle UI uses
         # the production adapter and native runtime, without mocked IPC.
-        first = browser.invoke(
-            "save_connection", name="First", origin="http://127.0.0.1:19081"
-        )
+        browser.invoke("save_connection", name="First", origin="http://127.0.0.1:19081")
         browser.js("location.reload()")
-        wait(
-            lambda: browser.js(
-                'return document.querySelectorAll("select[aria-label=Connection] option").length'
-            )
-            == 2,
-            "saved connection",
-        )
-        select(browser, first["id"])
+        connect(browser, "First")
         print("First profile selected", flush=True)
         sign_in(browser)
-        lanes = open_board(browser)
-        time.sleep(0.5)  # The tab and its panel fade in.
+        kinds = open_board(browser)
         browser.screenshot("linux-webkitgtk-board.png")
         print("Shared Task and Board verified", flush=True)
         # Loopback HTTP sessions are intentionally not restored across a process
@@ -350,30 +363,23 @@ def run():
             one.revocations,
         )
         assert one.refresh_requests == one.revoke_requests == 0
-        second = browser.invoke(
+        browser.invoke(
             "save_connection", name="Second", origin="http://127.0.0.1:19082"
         )
         browser.js("location.reload()")
-        wait(
-            lambda: browser.js(
-                'return document.querySelectorAll("select[aria-label=Connection] option").length'
-            )
-            == 3,
-            "second profile",
-        )
+        connect(browser, "Second")
         print("Second profile ready", flush=True)
-        select(browser, second["id"])
         browser.wait_for("Sign in to Aidash")
         left = len(one.requests)
         sign_in(browser)
         open_board(browser)
-        board = next(path for path in SCENE if path.endswith("?view=board"))
+        polled = "/api/inbox"
         wait(
-            lambda: [r["path"] for r in two.requests].count(board) >= 3,
-            "second server's Board refresh",
+            lambda: [r["path"] for r in two.requests].count(polled) >= 3,
+            "second server's Inbox refresh",
         )
         assert len(one.requests) == left, "the server left behind was still asked"
-        select(browser, first["id"])
+        connect(browser, "First")
         browser.wait_for("Sign in to Aidash")
         sign_in(browser)
         assert one.logins == 2, "switching HTTP connections must require login"
@@ -412,7 +418,7 @@ def run():
             "connection_switch": True,
             "current_device_logout_persists": True,
             "previous_server_left_alone": True,
-            "board_lanes": lanes,
+            "board_kinds": kinds,
             "remote_navigation_blocked": True,
             "generic_native_opener_denied": True,
             "google_live": False,

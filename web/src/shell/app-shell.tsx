@@ -2,32 +2,23 @@ import { useQuery } from "@tanstack/react-query";
 import {
   Link,
   useNavigate,
-  useParams,
   useRouterState,
+  useSearch,
 } from "@tanstack/react-router";
+import { Menu, MessageSquareCode, Plus, Search } from "lucide-react";
 import {
-  Bot,
-  Brain,
-  CalendarClock,
-  ChevronRight,
-  Coins,
-  Database,
-  FileText,
-  ListChecks,
-  Menu,
-  Moon,
-  Plug,
-  Plus,
-  Puzzle,
-  Settings2,
-  ShieldCheck,
-  SquareTerminal,
-  Sun,
-  Users,
-} from "lucide-react";
-import { useEffect, useEffectEvent, useState, type ReactNode } from "react";
+  Fragment,
+  lazy,
+  Suspense,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from "react";
+import { statusOf } from "../api/errors";
 import { queries } from "../api/queries";
-import { openApprovals } from "../approvals/model";
 import aidashIcon from "../assets/brand/aidash-app-icon.svg?no-inline";
 import { Button } from "../components/ui/button";
 import { Kbd } from "../components/ui/kbd";
@@ -47,35 +38,26 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "../components/ui/tooltip";
+import { useInboxNotices } from "../inbox/use-notices";
 import { cn } from "../lib/utils";
-import { usePreferences } from "../preferences";
+import { useTenant } from "../tenants/context";
 import { useCopy } from "../ui";
-import { useWorkspace } from "../workspaces/context";
 import { AccountAvatar, AccountPanel, usePersonName } from "./account-menu";
 import { shellCopy } from "./copy";
-import { menuItem, railButton, railCurrent } from "./styles";
-import { TaskList, TaskSwitcher } from "./task-switcher";
-import { WorkspaceList, WorkspaceSwitcher } from "./workspace-switcher";
+import { Finder } from "./finder";
+import { PlaceList, PlaceSwitcher } from "./place-switcher";
+import { screenOf, type Screen } from "./screens";
+import { menuItem, railCurrent, railItem } from "./styles";
+import { TitleContext } from "./title";
+import { useScreens } from "./use-screens";
 
-/** The screens of the rail; the number keys 1 to 7 open them in this order. */
-const destinations = [
-  { to: "/w/$ws/tasks", label: "tasks", icon: ListChecks },
-  { to: "/w/$ws/approvals", label: "approvals", icon: ShieldCheck },
-  { to: "/w/$ws/memory", label: "memory", icon: Brain },
-  { to: "/w/$ws/files", label: "files", icon: FileText },
-  { to: "/w/$ws/duties", label: "duties", icon: CalendarClock },
-  { to: "/w/$ws/collections", label: "collections", icon: Database },
-  { to: "/w/$ws/scripts", label: "scripts", icon: SquareTerminal },
-] as const;
-const settings = [
-  { to: "/w/$ws/agents", label: "agents", icon: Bot },
-  { to: "/w/$ws/plugins", label: "plugins", icon: Puzzle },
-  { to: "/w/$ws/connections", label: "connections", icon: Plug },
-  { to: "/w/$ws/usage", label: "usage", icon: Coins },
-  { to: "/w/$ws/settings", label: "workspace", icon: Users },
-] as const;
+const ConfiguratorPanel = lazy(() =>
+  import("../configurator/panel").then((module) => ({
+    default: module.ConfiguratorPanel,
+  })),
+);
 
-function DecisionCount({ count }: { count: number }) {
+function WaitingCount({ count }: { count: number }) {
   return (
     <span
       aria-hidden
@@ -85,12 +67,24 @@ function DecisionCount({ count }: { count: number }) {
     </span>
   );
 }
-function RailTip({ label, hint }: { label: string; hint?: string }) {
+/** Says a label that has no room beside its icon. */
+function RailTip({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: ReactElement;
+}) {
   return (
-    <TooltipContent side="right">
-      {label}
-      {hint && <Kbd>{hint}</Kbd>}
-    </TooltipContent>
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent side="right" className="xl:hidden">
+        {label}
+        {hint && <Kbd>{hint}</Kbd>}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 /** Keeps focus inside a flyout without ringing its first control. */
@@ -99,48 +93,54 @@ function focusPanel(event: Event) {
   (event.currentTarget as HTMLElement).focus();
 }
 
-/** Application frame: icon rail, context bar, phone menu and main landmark. */
+/** Application frame: rail, header, phone menu and the main landmark. */
 export function AppShell({ children }: { children: ReactNode }) {
   const copy = useCopy(shellCopy);
-  const { workspace } = useWorkspace();
-  const { theme, setPreference } = usePreferences();
+  const { tenant, workspace, administers } = useTenant();
+  const { groups, screens, several } = useScreens();
   const name = usePersonName();
   const navigate = useNavigate();
-  const ws = workspace.id;
-  const params = { ws };
-  const openTask = useParams({ strict: false }).task;
-  const section = useRouterState({
-    select: ({ location }) => location.pathname.split("/")[3] ?? "tasks",
+  const { configurator } = useSearch({ from: "/signed-in" });
+  const pathname = useRouterState({
+    select: ({ location }) => location.pathname,
   });
-  const [menu, setMenu] = useState<
-    "tasks" | "settings" | "account" | "phone"
-  >();
+  const prompt = useRef<HTMLTextAreaElement>(null);
+  const [menu, setMenu] = useState<"find" | "account" | "phone">();
   const close = () => setMenu(undefined);
   const flyout = (value: NonNullable<typeof menu>) => ({
     open: menu === value,
     onOpenChange: (open: boolean) => setMenu(open ? value : undefined),
   });
-  const tasks = useQuery(queries.tasks(ws));
-  const approvals = useQuery(queries.approvals(ws));
-  const waiting = approvals.data ? openApprovals(approvals.data).length : 0;
-  const task = tasks.data?.find((entry) => entry.id === openTask);
-  const screen = [...destinations, ...settings].find((entry) =>
-    entry.to.endsWith(`/${section}`),
-  );
+  const inbox = useQuery(queries.inbox());
+  const waiting = inbox.data?.total ?? 0;
+  useInboxNotices(inbox.data);
+  // A refusal is an answer. Only a server that gives none is out of reach.
+  const offline =
+    inbox.fetchStatus === "paused" ||
+    (inbox.isError && (statusOf(inbox.error) ?? 500) >= 500);
 
-  const place = task?.title ?? (screen && copy[screen.label]);
+  const screen = screenOf(pathname);
+  const [title, setTitle] = useState<string | null>(null);
+  const place = title ?? (screen && copy[screen]);
+  const owner = several
+    ? pathname.startsWith("/w/")
+      ? workspace?.label
+      : pathname.startsWith("/t/") && tenant.label
+    : null;
   useEffect(() => {
-    document.title = [place, workspace.label, "Aidash"]
-      .filter(Boolean)
-      .join(" · ");
-  }, [place, workspace.label]);
+    document.title = [place, owner, "Aidash"].filter(Boolean).join(" · ");
+  }, [place, owner]);
 
+  const configure = (session: string | undefined) =>
+    navigate({
+      to: ".",
+      search: (known) => ({ ...known, configurator: session }),
+      replace: true,
+    });
   const onKey = useEffectEvent((event: KeyboardEvent) => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
-      setMenu(
-        window.matchMedia("(min-width: 768px)").matches ? "tasks" : "phone",
-      );
+      setMenu("find");
       return;
     }
     if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
@@ -150,8 +150,14 @@ export function AppShell({ children }: { children: ReactNode }) {
       document.querySelector("[role=dialog]")
     )
       return;
-    const destination = destinations[Number(event.key) - 1];
-    if (destination) void navigate({ to: destination.to, params });
+    if (event.key === "c" && administers) {
+      event.preventDefault();
+      if (configurator === undefined) void configure("latest");
+      else prompt.current?.focus();
+      return;
+    }
+    const opened = screens[Number(event.key) - 1];
+    if (opened) void navigate({ ...opened });
   });
   useEffect(() => {
     const listener = (event: KeyboardEvent) => onKey(event);
@@ -159,24 +165,10 @@ export function AppShell({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", listener);
   }, []);
 
-  const menuLinks = (
-    entries: readonly (typeof destinations | typeof settings)[number][],
-  ) =>
-    entries.map(({ to, label, icon: Icon }) => (
-      <Link
-        key={to}
-        to={to}
-        params={params}
-        onClick={close}
-        className={menuItem}
-      >
-        <Icon aria-hidden />
-        <span className="flex-1">{copy[label]}</span>
-        {label === "approvals" && waiting > 0 && (
-          <DecisionCount count={waiting} />
-        )}
-      </Link>
-    ));
+  const labelOf = ({ name }: Screen) =>
+    name === "inbox" && waiting > 0
+      ? `${copy.inbox}: ${copy.waiting(waiting)}`
+      : undefined;
   return (
     <div className="flex min-h-0 w-full flex-1 overflow-hidden bg-background text-foreground">
       <a
@@ -185,207 +177,217 @@ export function AppShell({ children }: { children: ReactNode }) {
       >
         {copy.skip}
       </a>
-      <div className="relative z-40 hidden w-14 shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-border bg-rail pb-3.5 pt-2.5 md:flex">
+      <div className="relative z-40 hidden w-14 shrink-0 flex-col items-center gap-1 overflow-y-auto overflow-x-hidden border-r border-border bg-rail px-2 pb-3 pt-2.5 md:flex xl:w-[200px] xl:items-stretch">
         <Link
-          to="/w/$ws/tasks"
-          params={params}
+          to="/"
           activeProps={{ "aria-current": undefined }}
-          className="mb-2 grid size-8 shrink-0 place-items-center rounded-md"
+          className="mb-2 flex h-8 shrink-0 items-center gap-2 rounded-md xl:px-1"
         >
           <img
             src={aidashIcon}
             alt="Aidash"
-            width={32}
-            height={32}
-            className="size-8 rounded-md"
+            width={28}
+            height={28}
+            className="size-7 rounded-md"
           />
+          <span
+            aria-hidden
+            className="text-[13px] font-semibold tracking-tight max-xl:hidden"
+          >
+            Aidash
+          </span>
         </Link>
-        <Tooltip>
-          <TooltipTrigger asChild>
+        {workspace && (
+          <RailTip label={copy.newTask}>
             <Link
               to="/w/$ws/tasks"
-              params={params}
+              params={{ ws: workspace.id }}
               search={{ new: true }}
-              aria-label={copy.newTask}
               activeProps={{ "aria-current": undefined }}
               className={cn(
-                railButton,
-                "border border-border-strong text-foreground",
+                railItem,
+                "mb-1 border border-border-strong text-foreground",
               )}
             >
               <Plus aria-hidden strokeWidth={1.75} />
+              <span className="max-xl:sr-only">{copy.newTask}</span>
             </Link>
-          </TooltipTrigger>
-          <RailTip label={copy.newTask} />
-        </Tooltip>
-        <span aria-hidden className="my-1.5 h-px w-5 shrink-0 bg-border" />
-        <nav aria-label={copy.primaryNavigation} className="contents">
-          {destinations.map(({ to, label, icon: Icon }, index) => (
-            <Tooltip key={to}>
-              <TooltipTrigger asChild>
-                <Link
-                  to={to}
-                  params={params}
-                  aria-label={
-                    label === "approvals" && waiting > 0
-                      ? `${copy[label]}: ${copy.pending(waiting)}`
-                      : copy[label]
-                  }
-                  className={railButton}
-                  activeProps={{ className: railCurrent }}
-                >
-                  <Icon aria-hidden strokeWidth={1.75} />
-                  {label === "approvals" && waiting > 0 && (
-                    <span className="absolute right-0.5 top-0.5">
-                      <DecisionCount count={waiting} />
-                    </span>
-                  )}
-                </Link>
-              </TooltipTrigger>
-              <RailTip label={copy[label]} hint={String(index + 1)} />
-            </Tooltip>
+          </RailTip>
+        )}
+        <nav
+          aria-label={copy.primaryNavigation}
+          className="flex flex-col items-center gap-1 xl:items-stretch xl:gap-0.5"
+        >
+          {groups.map((group, at) => (
+            <Fragment key={at}>
+              {group.name !== null && (
+                <>
+                  <span
+                    aria-hidden
+                    className="my-1.5 h-px w-5 shrink-0 bg-border xl:hidden"
+                  />
+                  <p
+                    title={group.name}
+                    className="truncate px-2 pb-1 pt-4 text-[11px] text-faint max-xl:hidden"
+                  >
+                    {group.name}
+                  </p>
+                </>
+              )}
+              {group.screens.map((entry) => {
+                const { name, icon: Icon, ...link } = entry;
+                return (
+                  <RailTip
+                    key={name}
+                    label={
+                      several && group.name
+                        ? `${copy[name]} · ${group.name}`
+                        : copy[name]
+                    }
+                    hint={String(screens.indexOf(entry) + 1)}
+                  >
+                    <Link
+                      {...link}
+                      aria-label={labelOf(entry)}
+                      className={railItem}
+                      activeProps={{ className: railCurrent }}
+                    >
+                      <Icon aria-hidden strokeWidth={1.75} />
+                      <span className="max-xl:sr-only xl:flex-1">
+                        {copy[name]}
+                      </span>
+                      {name === "inbox" && waiting > 0 && (
+                        <span className="max-xl:absolute max-xl:right-0.5 max-xl:top-0.5">
+                          <WaitingCount count={waiting} />
+                        </span>
+                      )}
+                    </Link>
+                  </RailTip>
+                );
+              })}
+            </Fragment>
           ))}
         </nav>
-        <div className="mt-auto flex flex-col items-center gap-1">
-          <Popover {...flyout("settings")}>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <PopoverTrigger
-                  aria-label={copy.settings}
-                  className={cn(
-                    railButton,
-                    settings.some((entry) => entry === screen) && railCurrent,
-                  )}
-                >
-                  <Settings2 aria-hidden strokeWidth={1.75} />
-                </PopoverTrigger>
-              </TooltipTrigger>
-              <RailTip label={copy.settings} />
-            </Tooltip>
-            <PopoverContent
-              side="right"
-              align="end"
-              sideOffset={14}
-              onOpenAutoFocus={focusPanel}
-              className="w-64 p-1.5"
-            >
-              <p className="truncate px-2 pb-2 pt-1.5 text-[13px] font-semibold">
-                {workspace.label}
-              </p>
-              <nav aria-label={copy.settings} className="grid gap-px">
-                {menuLinks(settings)}
-              </nav>
-            </PopoverContent>
-          </Popover>
-          <Popover {...flyout("account")}>
-            <PopoverTrigger
-              aria-label={copy.account}
-              className="mt-2 rounded-md transition-opacity duration-150 hover:opacity-85"
-            >
-              <AccountAvatar name={name} />
-            </PopoverTrigger>
-            <PopoverContent
-              side="right"
-              align="end"
-              sideOffset={14}
-              onOpenAutoFocus={focusPanel}
-              className="w-[300px] p-1.5"
-            >
-              <AccountPanel />
-            </PopoverContent>
-          </Popover>
-        </div>
+        <Popover {...flyout("account")}>
+          <PopoverTrigger
+            aria-label={copy.account}
+            className="mt-auto flex shrink-0 items-center gap-2 rounded-md text-left text-xs transition-colors duration-150 hover:bg-surface aria-expanded:bg-surface xl:p-1"
+          >
+            <AccountAvatar name={name} />
+            <span className="min-w-0 truncate max-xl:hidden">{name}</span>
+          </PopoverTrigger>
+          <PopoverContent
+            side="right"
+            align="end"
+            sideOffset={14}
+            onOpenAutoFocus={focusPanel}
+            className="max-h-[calc(100dvh-2rem)] w-[300px] overflow-y-auto p-1.5"
+          >
+            <AccountPanel onNavigate={close} />
+          </PopoverContent>
+        </Popover>
       </div>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="relative z-30 flex h-11 shrink-0 items-center gap-2 border-b border-border bg-background pl-1.5 pr-2 md:gap-4 md:pl-2 md:pr-3">
+        <header className="relative z-30 flex h-11 shrink-0 items-center gap-2 border-b border-border bg-background pl-1.5 pr-2 md:gap-3 md:pl-3 md:pr-3">
           <Button
             variant="ghost"
             size="icon"
-            className="md:hidden"
-            aria-label={copy.menu}
+            className="relative md:hidden"
+            aria-label={
+              waiting > 0 ? `${copy.menu}: ${copy.waiting(waiting)}` : copy.menu
+            }
             aria-expanded={menu === "phone"}
             onClick={() => setMenu("phone")}
           >
             <Menu aria-hidden className="size-4" />
-          </Button>
-          <nav
-            aria-label={copy.location}
-            className="flex min-w-0 items-center gap-1 text-xs"
-          >
-            <WorkspaceSwitcher />
-            <ChevronRight
-              aria-hidden
-              className="hidden size-3.5 shrink-0 text-faint md:block"
-            />
-            {screen && (
-              <span className="hidden whitespace-nowrap px-1.5 font-medium md:inline">
-                {copy[screen.label]}
-              </span>
-            )}
-            <span className="hidden min-w-0 md:inline-flex">
-              <TaskSwitcher
-                task={task}
-                open={menu === "tasks"}
-                setOpen={(open) => setMenu(open ? "tasks" : undefined)}
-              />
-            </span>
-          </nav>
-          <div className="ml-auto flex shrink-0 items-center gap-1.5 md:gap-3">
-            <span
-              role="status"
-              className={cn(
-                "inline-flex items-center gap-1.5 whitespace-nowrap px-1 text-xs",
-                tasks.isError ? "text-warning" : "text-brand",
-              )}
-            >
-              <span
-                aria-hidden
-                className={cn(
-                  "size-1.5 rounded-full",
-                  tasks.isError
-                    ? "bg-warning"
-                    : "animate-pulse bg-brand-mark motion-reduce:animate-none",
-                )}
-              />
-              <span className="max-md:sr-only">
-                {tasks.isError ? copy.reconnecting : copy.live}
-              </span>
-            </span>
             {waiting > 0 && (
-              <Button asChild variant="outline" size="sm">
-                <Link
-                  to="/w/$ws/approvals"
-                  params={params}
-                  aria-label={copy.pending(waiting)}
-                >
-                  <ShieldCheck aria-hidden className="text-warning" />
-                  <span className="font-mono tabular">{waiting}</span>
-                </Link>
-              </Button>
+              <span className="absolute -right-0.5 -top-0.5">
+                <WaitingCount count={waiting} />
+              </span>
             )}
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-7"
-              aria-label={theme === "dark" ? copy.toLight : copy.toDark}
-              onClick={() => setPreference(theme === "dark" ? "light" : "dark")}
-            >
-              {theme === "dark" ? (
-                <Sun aria-hidden className="size-[15px]" />
-              ) : (
-                <Moon aria-hidden className="size-[15px]" />
+          </Button>
+          {several && <PlaceSwitcher />}
+          <Button
+            variant="outline"
+            size="sm"
+            aria-label={copy.find}
+            aria-keyshortcuts="Meta+K Control+K"
+            aria-expanded={menu === "find"}
+            className="min-w-0 font-normal text-muted-foreground md:w-64 md:justify-start"
+            onClick={() => setMenu("find")}
+          >
+            <Search aria-hidden />
+            <span className="min-w-0 flex-1 truncate text-left max-md:hidden">
+              {copy.find}
+            </span>
+            <Kbd className="max-md:hidden">⌘K</Kbd>
+          </Button>
+          <div className="ml-auto flex shrink-0 items-center gap-2 md:gap-3">
+            <span role="status" className="text-xs text-warning">
+              {offline && (
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <span
+                    aria-hidden
+                    className="size-1.5 rounded-full bg-warning"
+                  />
+                  {copy.reconnecting}
+                </span>
               )}
-            </Button>
+            </span>
+            {administers && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    aria-label={copy.configurator}
+                    aria-keyshortcuts="C"
+                    aria-expanded={configurator !== undefined}
+                    className="aria-expanded:bg-raised"
+                    onClick={() =>
+                      void configure(
+                        configurator === undefined ? "latest" : undefined,
+                      )
+                    }
+                  >
+                    <MessageSquareCode aria-hidden className="text-brand" />
+                    <span className="max-lg:hidden">Configurator</span>
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {copy.configurator}
+                  <Kbd>C</Kbd>
+                </TooltipContent>
+              </Tooltip>
+            )}
           </div>
         </header>
-        <main
-          id="main"
-          tabIndex={-1}
-          className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto outline-none"
-        >
-          {children}
-        </main>
+        <div className="flex min-h-0 min-w-0 flex-1">
+          <TitleContext value={setTitle}>
+            <main
+              id="main"
+              tabIndex={-1}
+              // Screens lay themselves out by the room they have here, which a
+              // panel beside them takes away.
+              className="@container/main relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto outline-none"
+            >
+              {children}
+            </main>
+          </TitleContext>
+          {configurator !== undefined && administers && (
+            <Suspense>
+              <ConfiguratorPanel
+                key={tenant.id}
+                input={prompt}
+                wanted={configurator}
+                open={(session) => void configure(session)}
+                close={() => void configure(undefined)}
+              />
+            </Suspense>
+          )}
+        </div>
       </div>
+      <Finder {...flyout("find")} />
       <Sheet {...flyout("phone")}>
         <SheetContent
           side="left"
@@ -403,35 +405,56 @@ export function AppShell({ children }: { children: ReactNode }) {
             />
             <SheetTitle>{copy.menu}</SheetTitle>
           </SheetHeader>
-          <Button asChild className="justify-start">
-            <Link
-              to="/w/$ws/tasks"
-              params={params}
-              search={{ new: true }}
-              onClick={close}
-            >
-              <Plus aria-hidden />
-              {copy.newTask}
-            </Link>
-          </Button>
+          {workspace && (
+            <Button asChild className="justify-start">
+              <Link
+                to="/w/$ws/tasks"
+                params={{ ws: workspace.id }}
+                search={{ new: true }}
+                onClick={close}
+              >
+                <Plus aria-hidden />
+                {copy.newTask}
+              </Link>
+            </Button>
+          )}
           <nav aria-label={copy.primaryNavigation} className="grid gap-px">
-            {menuLinks(destinations)}
+            {groups.map((group, at) => (
+              <Fragment key={at}>
+                {group.name !== null && (
+                  <p className="truncate px-2 pb-1 pt-3 text-[11px] text-faint">
+                    {group.name}
+                  </p>
+                )}
+                {group.screens.map((entry) => {
+                  const { name, icon: Icon, ...link } = entry;
+                  return (
+                    <Link
+                      key={name}
+                      {...link}
+                      aria-label={labelOf(entry)}
+                      onClick={close}
+                      className={menuItem}
+                    >
+                      <Icon aria-hidden />
+                      <span className="flex-1">{copy[name]}</span>
+                      {name === "inbox" && waiting > 0 && (
+                        <WaitingCount count={waiting} />
+                      )}
+                    </Link>
+                  );
+                })}
+              </Fragment>
+            ))}
           </nav>
-          <div className="border-t border-border pt-2">
-            <TaskList current={openTask} onNavigate={close} />
-          </div>
-          <div className="grid gap-1 border-t border-border pt-2">
-            <p className="px-2 text-[11px] text-faint">{copy.settings}</p>
-            <nav aria-label={copy.settings} className="grid gap-px">
-              {menuLinks(settings)}
-            </nav>
-          </div>
-          <div className="grid gap-1 border-t border-border pt-2">
-            <p className="px-2 text-[11px] text-faint">{copy.workspace}</p>
-            <WorkspaceList onNavigate={close} />
-          </div>
+          {several && (
+            <div className="grid gap-1 border-t border-border pt-2">
+              <p className="px-2 text-[11px] text-faint">{copy.place}</p>
+              <PlaceList onNavigate={close} />
+            </div>
+          )}
           <div className="border-t border-border pt-1">
-            <AccountPanel />
+            <AccountPanel onNavigate={close} />
           </div>
         </SheetContent>
       </Sheet>
