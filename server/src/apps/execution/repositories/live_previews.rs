@@ -291,6 +291,11 @@ pub(crate) async fn status(
 		.map_err(Into::into)
 }
 
+/// Lock the row of a Live preview for the rest of the caller's transaction.
+pub(crate) async fn lock(access: &mut Access, id: Uuid) -> NativeResult<()> {
+	load_locked(&mut **access.tx, id).await.map(drop)
+}
+
 /// Begin a stop in the caller's transaction.
 pub(crate) async fn request_stop(
 	store: &Store,

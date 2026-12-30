@@ -3569,40 +3569,41 @@ mod tests {
 		let payload1 = vec![b'p'; 80];
 		let payload2 = vec![b'q'; 80];
 
+		// A new profile has generation 1, and a sign-in moves it to the next.
 		let gen1 = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op1, 0, 1, true, &payload1, now,
+				outside, &store, &seed, &profile, &owner, op1, 1, 2, true, &payload1, now,
 			)
 			.await
 		})
 		.await
 		.unwrap();
-		assert_eq!(gen1, 1);
+		assert_eq!(gen1, 2);
 		assert_eq!(used_bytes(&store, tenant).await, 96);
 
 		// Replacing an 80-byte profile when only 4 bytes remain must convert the
 		// old ciphertext quota atomically instead of charging 192 bytes.
 		let gen2 = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op2, 1, 1, false, &payload2, now,
+				outside, &store, &seed, &profile, &owner, op2, 2, 2, false, &payload2, now,
 			)
 			.await
 		})
 		.await
 		.unwrap();
-		assert_eq!(gen2, 1);
+		assert_eq!(gen2, 2);
 		assert_eq!(used_bytes(&store, tenant).await, 96);
 
 		// Retry with another same-sized payload stays idempotent at 96 bytes.
 		let gen3 = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op2, 1, 1, false, &payload2, now,
+				outside, &store, &seed, &profile, &owner, op2, 2, 2, false, &payload2, now,
 			)
 			.await
 		})
 		.await
 		.unwrap();
-		assert_eq!(gen3, 1);
+		assert_eq!(gen3, 2);
 		assert_eq!(used_bytes(&store, tenant).await, 96);
 
 		// Acquire a checkout lease owned by op_owner; another op must be refused
@@ -3629,7 +3630,7 @@ mod tests {
 		.unwrap();
 		let stale_err = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op_stale, 1, 1, false, &payload1, now,
+				outside, &store, &seed, &profile, &owner, op_stale, 2, 2, false, &payload1, now,
 			)
 			.await
 		})
@@ -3674,7 +3675,7 @@ mod tests {
 		.unwrap();
 		let shared_err = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op_owner, 1, 2, true, &payload1, now,
+				outside, &store, &seed, &profile, &owner, op_owner, 2, 3, true, &payload1, now,
 			)
 			.await
 		})
@@ -3963,8 +3964,8 @@ mod tests {
 				&profile,
 				&owner,
 				Uuid::new_v4(),
-				0,
 				1,
+				2,
 				true,
 				b"oauth-subscription-secret",
 				now,
@@ -4053,7 +4054,7 @@ mod tests {
 		let now = Utc::now();
 		let login_op = Uuid::new_v4();
 
-		// Sign-in bump from 0 -> 1 saves a bundle encrypted with generation 1.
+		// A new profile has generation 1. A sign-in moves it to 2 and seals with that.
 		let gen1 = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
 				outside,
@@ -4062,8 +4063,8 @@ mod tests {
 				&profile,
 				&owner,
 				login_op,
-				0,
 				1,
+				2,
 				true,
 				b"login-v1",
 				now,
@@ -4072,10 +4073,10 @@ mod tests {
 		})
 		.await
 		.unwrap();
-		assert_eq!(gen1, 1);
+		assert_eq!(gen1, 2);
 		let used_after_login = used_bytes(&store, tenant).await;
 
-		// Repeating the same sign-in operation_id with expected_generation=0
+		// Repeating the same sign-in operation_id with expected_generation=1
 		// succeeds idempotently without overwriting or leaking quota.
 		let retried = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
@@ -4085,8 +4086,8 @@ mod tests {
 				&profile,
 				&owner,
 				login_op,
-				0,
 				1,
+				2,
 				true,
 				b"login-v1",
 				now,
@@ -4095,10 +4096,10 @@ mod tests {
 		})
 		.await
 		.unwrap();
-		assert_eq!(retried, 1);
+		assert_eq!(retried, 2);
 		assert_eq!(used_bytes(&store, tenant).await, used_after_login);
 
-		// A newer sign-in bumps generation 1 -> 2.
+		// A newer sign-in bumps generation 2 -> 3.
 		let login2_op = Uuid::new_v4();
 		let gen2 = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
@@ -4108,8 +4109,8 @@ mod tests {
 				&profile,
 				&owner,
 				login2_op,
-				1,
 				2,
+				3,
 				true,
 				b"login-v2",
 				now,
@@ -4118,11 +4119,11 @@ mod tests {
 		})
 		.await
 		.unwrap();
-		assert_eq!(gen2, 2);
+		assert_eq!(gen2, 3);
 		let used_after_login2 = used_bytes(&store, tenant).await;
 
-		// A stale prompt write-back sealed at generation 1 must be refused
-		// with PROFILE_GENERATION_STALE and leave the generation-2 bundle
+		// A stale prompt write-back sealed at generation 2 must be refused
+		// with PROFILE_GENERATION_STALE and leave the generation-3 bundle
 		// decryptable and quota unchanged.
 		let stale_err = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
@@ -4132,8 +4133,8 @@ mod tests {
 				&profile,
 				&owner,
 				Uuid::new_v4(),
-				1,
-				1,
+				2,
+				2,
 				false,
 				b"stale-prompt-creds",
 				now,
@@ -4159,8 +4160,8 @@ mod tests {
 		.await
 		.unwrap()
 		.unwrap();
-		assert_eq!(loaded.0, 2);
-		assert_eq!(loaded.1.generation, 2);
+		assert_eq!(loaded.0, 3);
+		assert_eq!(loaded.1.generation, 3);
 		let decrypted = crate::database::test_root(async |outside| {
 			get_encrypted_blob(outside, &store, &seed, tenant, "profile", &owner, &loaded.1).await
 		})

@@ -165,7 +165,9 @@ async fn handover_nodes(
 	#[with("handover-b",_environment.clone(),true)]
 	second: BoxFuture<'static, Node>,
 ) -> HandoverNodes {
-	let (a, b) = tokio::join!(first, second);
+	// One after the other: starting a Node opens a root, and this task may hold one.
+	let a = first.await;
+	let b = second.await;
 	HandoverNodes {
 		nodes: [a, b],
 		_environment: _environment.await,

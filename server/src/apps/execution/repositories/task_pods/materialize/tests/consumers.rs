@@ -29,7 +29,7 @@ use aidash_domain::{
 	deliverable::Completion,
 	scratch::{
 		fold::FoldResult,
-		lifecycle::{CheckpointState, SAVE_ATTEMPTS},
+		lifecycle::{CheckpointState, SAVE_ATTEMPTS, layer::save_backoff},
 		space_base::SpaceBaseManifest,
 	},
 };
@@ -1448,15 +1448,23 @@ async fn a_fold_whose_files_are_gone_is_refused_and_told_to_the_parent(
 			.map(|copy| copy.key)
 			.find(|key| matches!(key, CheckpointKey::Final(_)))
 			.expect("the final copy is taken from the live Draining Pod");
-		for _ in 0..SAVE_ATTEMPTS {
+		for attempt in 1..=SAVE_ATTEMPTS {
 			let failed = Event::SaveFailed {
 				task_generation: generation,
 				checkpoint: copy,
 				counted: true,
 			};
 			rig.step(layer, failed, now).await;
-			// Past the longest wait between two attempts.
-			now += chrono::Duration::minutes(20);
+			if attempt == SAVE_ATTEMPTS {
+				break;
+			}
+			// The Pod keeps its lease while the next attempt waits.
+			let retry = now + save_backoff(attempt);
+			while now < retry {
+				now = retry.min(now + chrono::Duration::seconds(20));
+				rig.step(layer, observed(&placed, started("claim-1"), now), now)
+					.await;
+			}
 			rig.step(layer, Event::Tick, now).await;
 		}
 		assert_eq!(rig.slot(layer).await.layer.state, LayerState::Unsaved);
@@ -1893,8 +1901,8 @@ async fn an_older_retry_does_not_hide_a_newer_copy(#[future] database: DatabaseF
 }
 
 /// A Task whose Pod was ensured before `PodStarted` recorded `claim_uid` must
-/// stay `fold_pending` instead of settling empty, then fold its final copy once
-/// the claim and stop observations arrive.
+/// stay `fold_pending` instead of settling empty. The Pod still runs until its
+/// stop time, and the final copy that the Fold reads is taken then.
 #[rstest::rstest]
 #[tokio::test]
 async fn an_ensured_volume_without_a_claim_waits_for_observation_before_folding(
@@ -1914,8 +1922,8 @@ async fn an_ensured_volume_without_a_claim_waits_for_observation_before_folding(
 	tx.commit().await.unwrap();
 
 	let (message_id, _) = complete(&rig.store, &rig, task).await;
-	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
-		.await;
+	let stop_at = now + chrono::Duration::seconds(10);
+	rig.step(layer, Event::TaskEnded { stop_at }, now).await;
 	rig.step(layer, Event::Tick, now).await;
 	test_root(async |outside| events::folds(outside, &rig.store).await)
 		.await
@@ -1928,22 +1936,9 @@ async fn an_ensured_volume_without_a_claim_waits_for_observation_before_folding(
 
 	rig.step(layer, observed(&placed, started("claim-ensured"), now), now)
 		.await;
-	let gone = rig
-		.step(
-			layer,
-			observed(
-				&placed,
-				ObservationKind::PodGone {
-					uid: "uid-1".into(),
-					reason: PodEndReason::Stopped,
-				},
-				now,
-			),
-			now,
-		)
-		.await;
-	assert_eq!(gone.step.slot.layer.state, LayerState::Saving);
-	let key = gone
+	let stopping = rig.step(layer, Event::Tick, stop_at).await;
+	assert_eq!(stopping.step.slot.layer.state, LayerState::Saving);
+	let key = stopping
 		.step
 		.commands
 		.iter()
@@ -1951,8 +1946,8 @@ async fn an_ensured_volume_without_a_claim_waits_for_observation_before_folding(
 			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
 			_ => None,
 		})
-		.expect("the final copy is requested once the ensured Pod stops");
-	let generation = gone.step.slot.layer.task_generation;
+		.expect("the final copy is requested at the stop time");
+	let generation = stopping.step.slot.layer.task_generation;
 	let bytes = every_kind(&rig);
 	let digest = store_archive(&rig, &bytes).await;
 	let saved = rig

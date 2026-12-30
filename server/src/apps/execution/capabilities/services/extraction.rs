@@ -599,6 +599,10 @@ mod tests {
 
 	// A cache hit must not carry an image reservation inline.
 	const _: () = assert!(std::mem::size_of::<Drawing>() < 64);
+	// A page of a file in a Working Area is claimed under that Area's lock.
+	const _: () = assert!(
+		(LockResource::CoreExecutionScopes as u16) < LockResource::AdvisoryExtractionPage as u16
+	);
 
 	#[rstest::rstest]
 	#[tokio::test]

@@ -2005,6 +2005,10 @@ async fn a_taint_under_a_second_root_shows_in_both_views(#[future] database: Dat
 	.unwrap()
 	.unwrap();
 	set_task_status(&mut tx, first.task_id, TaskStatus::Completed).await;
+	// The board shows the newest Root, and one transaction gives all its rows the
+	// same time.
+	tx.commit().await.unwrap();
+	let mut tx = env.begin().await;
 	let second = seed_child_task(
 		&env,
 		&mut tx,

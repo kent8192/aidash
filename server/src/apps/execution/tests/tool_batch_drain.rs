@@ -598,7 +598,7 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 						Box::pin(disposal::run_owner(async move {
 							let guard = Guard::begin(outside, &f_parent, &leased).await.unwrap();
 							let mut visibility_epoch =
-								VisibilityEpoch::begin_for(outside, &f_parent.store, "step")
+								VisibilityEpoch::begin_beside(&f_parent.store, "step")
 									.await
 									.unwrap();
 							let expected = ExpectedVisibilityEpoch(visibility_epoch.commit_epoch());

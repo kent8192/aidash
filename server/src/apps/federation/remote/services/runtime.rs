@@ -2288,7 +2288,22 @@ impl Home {
 				key,
 				completion,
 				abandon,
-				async |outside| self.command(outside, "run_message_complete", data).await,
+				async |outside| {
+					if self.receiver.is_some() {
+						return self.command(outside, "run_message_complete", data).await;
+					}
+					// A replay has no step whose task owns the lease on the Card. This task
+					// holds it, so the command opens its transactions beside it.
+					let home = self.clone();
+					crate::apps::execution::repositories::agent::output_beside_step(
+						move |outside| {
+							Box::pin(async move {
+								home.command(outside, "run_message_complete", data).await
+							})
+						},
+					)
+					.await?
+				},
 			)
 			.await
 		} else {

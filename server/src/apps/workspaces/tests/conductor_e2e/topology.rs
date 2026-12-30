@@ -4095,7 +4095,8 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
-	const HEAD: &str = "LONG-REPORT-HEAD";
+	// The Thread summary previews the first 512 characters of every message.
+	const BODY: &str = "LONG-REPORT-BODY";
 	let team = board_team(&["a", "b", "c"], "Review the report.");
 	let scenario = Scenario::open(
 		&fixture,
@@ -4108,12 +4109,20 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 		],
 	)
 	.await;
-	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
-	// Every Participant uses the Card's model, so this is `b`'s room too.
-	let room = test_root(async |outside| scenario.runtime.run_message_limit(outside, &root).await)
-		.await
-		.unwrap();
-	let long = format!("{HEAD} {}", "x".repeat(room));
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	// Its own tools and instructions leave `b` more room than the Conductor has.
+	let seat = seat_run(&scenario, "b").await.expect("the Run of b");
+	let room = test_root(async |outside| {
+		let run = scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, seat)
+			.await?;
+		scenario.runtime.run_message_limit(outside, &run).await
+	})
+	.await
+	.unwrap();
+	let long = format!("{} {BODY} {}", "x".repeat(600), "x".repeat(room));
 	let note = |content: &str| {
 		call(
 			"write_note",
@@ -4127,7 +4136,8 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 		{
 			return None;
 		}
-		if let Some(read) = required_read(request) {
+		// A note is data: the host names its record and leaves the read to `b`.
+		if let Some(read) = referenced_read(request) {
 			return Some(read);
 		}
 		if run_message_catch_up(request) {
@@ -4151,7 +4161,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 	let read_back = || {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let text = request["messages"].to_string();
-			participant_id(&text).as_deref() == Some("b") && text.contains(HEAD) && {
+			participant_id(&text).as_deref() == Some("b") && text.contains(BODY) && {
 				let context = common::captured_context(request);
 				assert!(
 					context["history"]
@@ -4160,7 +4170,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 						.iter()
 						.any(|event| event["call"]["name"] == "thread_read"),
 					"the note was given inline: {}",
-					text.split(HEAD)
+					text.split(BODY)
 						.next()
 						.map(|before| &before
 							[before.floor_char_boundary(before.len().saturating_sub(600))..])
@@ -4193,7 +4203,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 				.await
 				.unwrap()
 				.into_iter()
-				.filter(|input| input.content == long),
+				.filter(|input| input.content.contains(BODY)),
 		);
 	}
 	assert_eq!(delivered.len(), 1, "delivered once");

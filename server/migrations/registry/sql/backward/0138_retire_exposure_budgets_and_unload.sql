@@ -1,10 +1,11 @@
 -- Restores the pre-0138 Agent validator once no post-0138 deferred@1
 -- admissions remain (ADR 0272). Pre-0138 binaries expect `aidash.capability_unload`
 -- and `1.0.0` exposure pins in `BindingSnapshot::validate()`.
+SET LOCAL aidash.scope = 'deployment';
+
 DO $$
 DECLARE original text; restored text;
 BEGIN
- SET LOCAL aidash.scope = 'deployment';
  LOCK TABLE public.registry IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS (
   SELECT 1 FROM public.registry

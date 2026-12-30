@@ -1309,9 +1309,13 @@ impl WorkerAuthority {
 		let Some(step) = step else {
 			return result;
 		};
-		step.retake(outside, &mut call)
-			.await
-			.map_err(super::authority_gone_after_effect)?;
+		if let Err(error) = step.retake(outside, &mut call).await {
+			// The Home's answer decides how this step ends. Its grant may end with
+			// the Task, and a refusal here would pause a Run whose end the Home may
+			// have committed. The next step replays that end under the admission.
+			tracing::warn!(%error, run = %run.id, "ending the step without the Run's authority");
+			return result.and(Err(Error::TransactionPending));
+		}
 		result
 	}
 

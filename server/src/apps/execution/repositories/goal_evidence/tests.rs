@@ -994,8 +994,32 @@ async fn item_record_leaves_out_only_what_its_reader_may_not_see(
 		.unwrap();
 	let run = env.create_run(thread.id, "Private files", "reader").await;
 
-	// Case 1: bob, who is no administrator, may not see alice's private Drive
-	// file. He still sees what the Run attached to its Message.
+	// Case 1: bob may read the Thread but not alice's private Drive file. He
+	// still sees what the Run attached to its Message.
+	env.replace_policy(json!({
+		"tenant": "acme",
+		"subjects": {
+			"alice": {"kind": "user"},
+			"bob": {"kind": "user"}
+		},
+		"policies": [
+			{
+				"id": "allow-work",
+				"effect": "allow",
+				"subjects": {"ids": ["alice"]},
+				"actions": ["*"],
+				"resources": {"kinds": ["*"]}
+			},
+			{
+				"id": "bob-reads-threads",
+				"effect": "allow",
+				"subjects": {"ids": ["bob"]},
+				"actions": ["node.use", "thread.read", "message.read"],
+				"resources": {"kinds": ["*"]}
+			}
+		]
+	}))
+	.await;
 	env.insert_drive_file(&run, "alice", 1, "private/alice/secret.txt", b"secret")
 		.await;
 	let sender = run.executor_subject(env.store.deployment.as_str());

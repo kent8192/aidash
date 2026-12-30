@@ -493,7 +493,7 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 		))
 		.await
 		.unwrap(),
-		Value::Null
+		aidash_domain::agent_result::outside_body(Value::Null)
 	);
 	assert_eq!(
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
