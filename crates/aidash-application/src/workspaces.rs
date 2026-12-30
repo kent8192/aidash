@@ -3,6 +3,7 @@
 use crate::{Error, Result, coordination::WorkspaceState};
 use aidash_domain::{
 	TaskId, TenantKind, WorkspaceAccessMode, WorkspaceMembership,
+	egress::AllowedHosts,
 	ids::{ConnectionId, ConsentId, IdentityId},
 	workspace::HistoryDisclosure,
 };
@@ -15,6 +16,7 @@ pub struct Settings {
 	pub label: Option<String>,
 	pub access_mode: Option<WorkspaceAccessMode>,
 	pub dreaming_enabled: Option<bool>,
+	pub network: Option<AllowedHosts>,
 }
 
 impl WorkspaceState {
@@ -43,6 +45,9 @@ impl WorkspaceState {
 		}
 		if let Some(enabled) = change.dreaming_enabled {
 			updated.set_dreaming(by, enabled, now)?;
+		}
+		if let Some(network) = change.network {
+			updated.set_network(by, network, now)?;
 		}
 		self.workspace = updated;
 		if !self.workspace.dreaming_enabled {

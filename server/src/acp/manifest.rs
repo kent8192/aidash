@@ -85,12 +85,17 @@ pub(super) async fn of(
 	}
 
 	let is_subscription = turn.auth_mode == ExternalAgentAuthMode::SubscriptionOAuth;
+	let runner = Runner::for_agents(store)
+		.await?
+		.ok_or_else(|| app::Error::Unavailable("Runner disabled".into()))?;
+	let proxy = if turn.role == RunKind::Participant {
+		gateway::proxy(store, &runner, tenant, auth)?
+	} else {
+		None
+	};
 	let gateway = if is_subscription {
 		Value::Null
 	} else {
-		let runner = Runner::for_agents(store)
-			.await?
-			.ok_or_else(|| app::Error::Unavailable("Runner disabled".into()))?;
 		let (base_url, token) = gateway::address(store, &runner, tenant, &turn)?;
 		let header = aidash_domain::external_agent::GATEWAY_HEADER;
 		json!({"base_url": base_url, "headers": {header: token.expose_secret()}})
@@ -105,6 +110,7 @@ pub(super) async fn of(
 			"model": turn.agent.model,
 		},
 		"gateway": gateway,
+		"proxy": proxy.as_ref().map(ExposeSecret::expose_secret),
 		"role_kind": turn.role,
 		"skills": skills,
 		"plugins": plugins,

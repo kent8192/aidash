@@ -102,11 +102,57 @@ fn scratch_scope_host_allowlist_respects_dns_label_boundaries() {
 	};
 	assert!(!all.permits("other.example", false));
 	assert!(all.permits("other.example", true));
+	assert!(all.permits("pypi.org", false), "the operator's own list");
+	assert_eq!(all, AllowedHosts::default());
+	assert!(!AllowedHosts::none().permits("pypi.org", true));
 }
 
 #[test]
-fn official_package_hosts_are_reachable_by_default_without_opening_other_hosts() {
-	let hosts = AllowedHosts::default();
+fn a_host_list_is_stored_in_one_spelling() {
+	let listed = |hosts: &[&str]| {
+		AllowedHosts {
+			hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+			allow_all: false,
+		}
+		.normalized()
+	};
+	assert_eq!(
+		listed(&[" API.Example.com ", "*.example.com", "api.example.com"])
+			.unwrap()
+			.hosts,
+		["api.example.com", "*.example.com"]
+	);
+	assert_eq!(listed(&[]).unwrap(), AllowedHosts::none());
+	let long = "a".repeat(64);
+	for wrong in [
+		"",
+		"*",
+		"*.",
+		"a.*.com",
+		"https://example.com",
+		"example.com/path",
+		"example.com:443",
+		"example..com",
+		"example.com.",
+		"-a.example",
+		"a b.example",
+		"a\n.example",
+		"例え.jp",
+		&long,
+	] {
+		assert!(listed(&["example.com", wrong]).is_err(), "{wrong:?}");
+	}
+	let many = |count: usize| AllowedHosts {
+		hosts: (0..count).map(|n| format!("h{n}.example")).collect(),
+		allow_all: false,
+	};
+	assert!(many(MAX_ALLOWED_HOSTS).normalized().is_ok());
+	assert!(many(MAX_ALLOWED_HOSTS + 1).normalized().is_err());
+}
+
+#[test]
+fn the_package_sources_open_no_other_hosts() {
+	let hosts = AllowedHosts::package_sources();
 	for host in [
 		"registry.npmjs.org",
 		"PYPI.ORG",

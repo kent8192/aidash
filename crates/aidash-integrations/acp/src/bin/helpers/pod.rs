@@ -41,7 +41,7 @@ impl Directories {
 }
 
 /// The Deployment's CONNECT proxy to the vendors.
-pub(crate) fn proxy() -> Result<Option<SocketAddr>, &'static str> {
+pub(crate) fn proxy() -> Result<Option<String>, &'static str> {
 	env::var_os("AIDASH_ACP_HTTPS_PROXY")
 		.map(|value| {
 			value
@@ -49,6 +49,7 @@ pub(crate) fn proxy() -> Result<Option<SocketAddr>, &'static str> {
 				.and_then(|value| value.strip_prefix("http://"))
 				.and_then(|address| address.parse::<SocketAddr>().ok())
 				.filter(|address| address.port() != 0)
+				.map(|address| format!("http://{address}"))
 				.ok_or("invalid ACP HTTPS proxy")
 		})
 		.transpose()

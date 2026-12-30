@@ -410,6 +410,7 @@ async fn two_workspaces_share_the_slots_of_their_tenant_and_a_late_receipt_still
 					slug: None,
 					access_mode: WorkspaceAccessMode::Open,
 					dreaming_enabled: None,
+					network: None,
 					member_ids: BTreeSet::new(),
 					history_disclosure_accepted: true,
 				};

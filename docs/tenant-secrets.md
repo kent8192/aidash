@@ -287,7 +287,10 @@ go through the proxy. The Pod's network policy must enforce the
 same boundary regardless of these environment variables. The scope credential
 is not a Tenant Secret, and Tenant Secret values never enter the Pod.
 
-A new Scratch Space may reach, by default, the official package sources of
+A Scratch Space reaches every public host by default, or what its Workspace's
+network policy allows
+([Operate the Egress gateway](operations/egress.md#choose-which-public-hosts-a-workspace-reaches)).
+Where the operator does not permit all hosts, the default is the official package sources of
 JavaScript (npm, yarn, JSR), Python (PyPI, uv's Python builds, conda-forge),
 Rust, Go, Java (Maven Central, Gradle), Ruby, PHP, .NET, Dart, Elixir and R,
 GitHub, Debian, Ubuntu (including arm64 ports), Alpine and the public container
@@ -298,7 +301,7 @@ built-in `fetch`, which corepack uses, ignores them otherwise.
 For CONNECT, the gateway tunnels TLS without inspecting it. For plain HTTP it
 forwards absolute-form requests. It checks the scope's host allowlist and rejects
 non-public resolved addresses even when all hosts are enabled. All-host access
-also requires the operator's Offering setting. New Scratch Spaces have no daily traffic allowance. Operators cap the
+also requires the operator's permission, which `AIDASH_EGRESS_ALLOW_ALL=false` withdraws. New Scratch Spaces have no daily traffic allowance. Operators cap the
 optional sent and received allowances through Deployment settings. Each
 configured allowance counts separately per Space and UTC day. Host connections
 reserve against the allowance in batches and return unused bytes. External

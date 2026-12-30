@@ -12,7 +12,7 @@ use aidash_domain::{
 	ids::IdentityId,
 	workspace::{Access, HistoryDisclosure},
 };
-use serde_json::{from_value, to_value};
+use serde_json::{from_value, json, to_value};
 use std::collections::BTreeMap;
 
 pub(super) fn tenant_row(tenant: &Tenant) -> Tenants {
@@ -47,6 +47,7 @@ pub(super) fn workspace_row(workspace: &Workspace) -> Workspaces {
 		access_mode: workspace.access_mode.to_string(),
 		created_by: workspace.created_by.get(),
 		dreaming_enabled: workspace.dreaming_enabled,
+		network: json!(workspace.network),
 		created_at: workspace.created_at,
 		updated_at: workspace.updated_at,
 	}
@@ -167,6 +168,7 @@ pub(super) async fn read_workspaces(
 				access_mode: row.access_mode.parse()?,
 				created_by: row.created_by.into(),
 				dreaming_enabled: row.dreaming_enabled,
+				network: from_value(row.network)?,
 				created_at: row.created_at,
 				updated_at: row.updated_at,
 			};

@@ -1,6 +1,6 @@
 //! Egress accounting shares the Run's private durable context. Admission and
 //! high-water updates are serialized by the same Workspace lock as takeovers.
-use super::{Store, authenticate, database, denied, scope, task_of};
+use super::{Store, database, denied, resolve, scope, task_of};
 use aidash_application::{
 	Error, Result,
 	coordination::WorkspaceState,
@@ -114,7 +114,7 @@ async fn account<T: Send + 'static>(
 }
 
 impl DurableScopes {
-	async fn settings(
+	pub(super) async fn settings(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		credential: &str,
@@ -126,11 +126,11 @@ impl DurableScopes {
 			settings.services = Some(services);
 			// Script credentials can reach declared services through consented
 			// operations. They confer no opaque CONNECT tunnel access.
+			settings.allowed_hosts.allow_all = false;
 			settings.allowed_hosts.hosts.clear();
 			Ok((auth, settings))
 		} else {
-			let auth = authenticate(&self.store, outside, credential).await?;
-			Ok((auth, scope(auth)))
+			resolve(&self.store, outside, credential).await
 		}
 	}
 

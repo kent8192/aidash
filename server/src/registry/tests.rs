@@ -725,6 +725,10 @@ async fn a_run_script_cannot_switch_accounts_or_acquire_an_undeclared_service() 
         let ScriptAdmission::Execute{operation_id,..}=store.reserve(&request,&request.request_sha256().unwrap()).await.unwrap() else { panic!("expected one Script operation") };
         let token=sdk::proxy_credential(&store,&request,operation_id).unwrap();
         assert_eq!(script_scope(&store,outside,&token.0).await.unwrap(),(auth,[reports.to_string()].into()));
+        // The Workspace lets its Runs reach every host. A Script has only its declared services.
+        let run=crate::egress::issue(&store,auth).unwrap();
+        assert!(crate::egress::reached(&store,outside,secrecy::ExposeSecret::expose_secret(&run)).await.unwrap().allow_all);
+        assert_eq!(crate::egress::reached(&store,outside,&token.0).await.unwrap(),aidash_domain::egress::AllowedHosts::none());
         crate::identity::handle(&store,outside,&owner,tenant,&["connections",&reports.to_string()],&input("DELETE",json!({}))).await.unwrap();
         assert!(script_scope(&store,outside,&token.0).await.is_err());
         assert_ne!(reports,create(outside,"reports").await);

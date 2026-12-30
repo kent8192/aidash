@@ -151,6 +151,7 @@ pub(super) fn workspace(row: &Workspace) -> Value {
 		"label": row.label,
 		"access_mode": row.access_mode,
 		"dreaming_enabled": row.dreaming_enabled,
+		"network": row.network,
 	})
 }
 

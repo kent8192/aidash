@@ -3,6 +3,7 @@
 //! In a Personal Tenant only its person is in any of them. In a Shared Tenant a Workspace is open
 //! to every Tenant Member, or restricted to those who are in it themselves. Whoever is in a
 //! Workspace reads all of it, from before they joined as well.
+use crate::egress::AllowedHosts;
 use crate::ids::{IdentityId, TenantId, WorkspaceId};
 use crate::tenant::{TenantAccess, TenantKind, TenantMembership, TenantRole};
 use crate::text::{self, slugs, text_enum};
@@ -37,6 +38,9 @@ pub struct Workspace {
 	pub created_by: IdentityId,
 	/// Whether finished Tasks are turned into Memory notes (ADR 0285).
 	pub dreaming_enabled: bool,
+	/// Where sandboxed tools and External Agents can connect to.
+	#[serde(default)]
+	pub network: AllowedHosts,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 }
@@ -61,6 +65,7 @@ impl Workspace {
 			created_by: by.identity_id(),
 			// People of a Shared Tenant learn from each other only once an Administrator says so.
 			dreaming_enabled: by.kind() == TenantKind::Personal,
+			network: AllowedHosts::default(),
 			created_at: now,
 			updated_at: now,
 		})
@@ -106,6 +111,19 @@ impl Workspace {
 	) -> Result<()> {
 		by.require_administrator(self.tenant_id)?;
 		self.dreaming_enabled = enabled;
+		self.updated_at = now;
+		Ok(())
+	}
+
+	/// Say which hosts what runs here can connect to. Runs under way follow it as well.
+	pub fn set_network(
+		&mut self,
+		by: TenantAccess,
+		network: AllowedHosts,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		by.require_administrator(self.tenant_id)?;
+		self.network = network.normalized()?;
 		self.updated_at = now;
 		Ok(())
 	}

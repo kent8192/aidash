@@ -80,9 +80,12 @@ fn no_tool_has_a_place_for_a_secret_and_none_deletes_anything() {
 						for word in ["secret", "key", "token", "password", "credential", "header"] {
 							assert!(!name.contains(word), "{tool} takes {name}");
 						}
+						// What a Workspace connects to takes no secret there.
+						let is_network = tool.starts_with("workspace_") && name == "hosts";
 						assert!(
 							tool == "connection_draft"
-								|| !name.contains("host") && !name.contains("destination"),
+								|| is_network || !name.contains("host")
+								&& !name.contains("destination"),
 							"{tool} takes {name}"
 						);
 					}
@@ -193,6 +196,7 @@ async fn what_only_a_person_may_do_comes_back_as_a_card_and_is_not_done() {
 		slug: None,
 		access_mode: WorkspaceAccessMode::Open,
 		dreaming_enabled: None,
+		network: None,
 		member_ids: BTreeSet::new(),
 		history_disclosure_accepted: true,
 	};
@@ -1269,6 +1273,34 @@ async fn workspaces_change_only_where_a_call_says_so() {
 		let forgetful = json!({"slug": "hr", "dreaming_enabled": false});
 		succeeded(&world.tool(outside, "workspace_update", forgetful).await);
 		assert!(!now().workspace.dreaming_enabled);
+
+		let hosts =
+			|allow_all: bool, hosts: &[&str]| json!({"allow_all": allow_all, "hosts": hosts});
+		let network = || json!(now().workspace.network);
+		assert_eq!(network(), hosts(true, &[]));
+		for (asked, kept) in [
+			(
+				hosts(false, &["*.Example.com"]),
+				hosts(false, &["*.example.com"]),
+			),
+			(hosts(false, &[]), hosts(false, &[])),
+			(hosts(true, &[]), hosts(true, &[])),
+		] {
+			let change = json!({"slug": "hr", "network": asked});
+			let answer = world.tool(outside, "workspace_update", change).await;
+			succeeded(&answer);
+			assert_eq!(network(), kept);
+		}
+		let wrong = json!({"slug": "hr", "network": hosts(false, &["https://example.com"])});
+		failed(&world.tool(outside, "workspace_update", wrong).await);
+		assert_eq!(network(), hosts(true, &[]));
+		let quiet = json!({"label": "Quiet", "network": hosts(false, &[])});
+		succeeded(&world.tool(outside, "workspace_create", quiet).await);
+		let all = world.tenant().workspaces;
+		assert!(
+			all.values()
+				.any(|row| json!(row.network) == hosts(false, &[]))
+		);
 
 		// Whoever comes in reads everything. A person has to agree to that.
 		let mut added = json!({"slug": "hr", "member_ids": [person]});

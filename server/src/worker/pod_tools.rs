@@ -359,6 +359,25 @@ pub(super) async fn execute_command(
 	runner.ensure_pod(store, outside, &lease, 4).await?;
 	let op_id = operation_id.to_string();
 	let run = auth.run_id.get().to_string();
+	// A Goal judge checks what the others made and has no network.
+	let proxy_credential = if judge {
+		None
+	} else {
+		crate::egress::pod_credential(store, outside, auth).await?
+	};
+	let request = CommandRequest {
+		operation_id: op_id.clone(),
+		scratch_space_id: run.clone(),
+		run_id: run,
+		code: CommandCode::Script(code),
+		expected_session_id: None,
+		cwd,
+		duty_thread_id: None,
+		timeout_seconds: Some(timeout_seconds.unwrap_or(120).clamp(1, 300)),
+		background: false,
+		notify_on_exit: false,
+		proxy_credential,
+	};
 	let (known, mut result) = if recovering {
 		let lease = live_lease(store, outside, auth, judge).await?;
 		match runner.http.pod(&lease).result(outside, &op_id).await {
@@ -375,52 +394,14 @@ pub(super) async fn execute_command(
 			Err(_) => {
 				let known = sync_to_pod(store, outside, &runner, auth, judge).await?;
 				let lease = live_lease(store, outside, auth, judge).await?;
-				let started = runner
-					.http
-					.pod(&lease)
-					.execute(
-						outside,
-						&CommandRequest {
-							operation_id: op_id.clone(),
-							scratch_space_id: run.clone(),
-							run_id: run.clone(),
-							code: CommandCode::Script(code),
-							expected_session_id: None,
-							cwd,
-							duty_thread_id: None,
-							timeout_seconds: Some(timeout_seconds.unwrap_or(120).clamp(1, 300)),
-							background: false,
-							notify_on_exit: false,
-							proxy_credential: None,
-						},
-					)
-					.await?;
+				let started = runner.http.pod(&lease).execute(outside, &request).await?;
 				(known, started)
 			}
 		}
 	} else {
 		let known = sync_to_pod(store, outside, &runner, auth, judge).await?;
 		let lease = live_lease(store, outside, auth, judge).await?;
-		let started = runner
-			.http
-			.pod(&lease)
-			.execute(
-				outside,
-				&CommandRequest {
-					operation_id: op_id.clone(),
-					scratch_space_id: run.clone(),
-					run_id: run.clone(),
-					code: CommandCode::Script(code),
-					expected_session_id: None,
-					cwd,
-					duty_thread_id: None,
-					timeout_seconds: Some(timeout_seconds.unwrap_or(120).clamp(1, 300)),
-					background: false,
-					notify_on_exit: false,
-					proxy_credential: None,
-				},
-			)
-			.await?;
+		let started = runner.http.pod(&lease).execute(outside, &request).await?;
 		(known, started)
 	};
 	while matches!(

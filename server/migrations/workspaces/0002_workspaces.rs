@@ -294,6 +294,11 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("access_mode", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("created_by", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("dreaming_enabled", FieldType::Boolean).with_not_null(true),
+				ColumnDefinition::new("network", FieldType::Jsonb)
+					.with_not_null(true)
+					.with_default(Some(
+						"'{\"allow_all\": true, \"hosts\": []}'::jsonb".to_owned(),
+					)),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz)
 					.with_not_null(true)
 					.with_default(Some("now()".to_owned())),

@@ -68,6 +68,8 @@ pub struct TenantWorkspace {
 	pub access_mode: String,
 	pub created_by: Uuid,
 	pub dreaming_enabled: bool,
+	/// Where what runs there can connect to.
+	pub network: serde_json::Value,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 	/// Whether the person may open it. An Owner or Administrator also sees the
@@ -82,6 +84,7 @@ crate::native_record!(TenantWorkspace {
 	access_mode,
 	created_by,
 	dreaming_enabled,
+	network,
 	created_at,
 	updated_at,
 	is_member,
@@ -95,7 +98,7 @@ pub async fn tenant_workspaces(
 ) -> Result<Vec<TenantWorkspace>> {
 	query_as(
 		"SELECT id, tenant_id, slug, label, access_mode, created_by, dreaming_enabled, \
-		 created_at, updated_at, is_member \
+		 network, created_at, updated_at, is_member \
 		 FROM public.aidash_tenant_workspaces($1)",
 	)
 	.bind(person)

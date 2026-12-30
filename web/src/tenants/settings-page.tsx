@@ -26,6 +26,7 @@ import {
   orderWorkspaces,
   picksPeople,
 } from "../workspaces/model";
+import { NetworkForm } from "../workspaces/network-form";
 import { NameForm, WorkspaceSettings } from "../workspaces/settings";
 import { useTenant } from "./context";
 import { tenantCopy } from "./copy";
@@ -133,6 +134,7 @@ function WorkspacesSection({
       ) : alone && only ? (
         <WorkspaceProvider workspace={only}>
           <NameForm key={only.label} />
+          {administers && <NetworkForm key={JSON.stringify(only.network)} />}
         </WorkspaceProvider>
       ) : (
         <RowList>

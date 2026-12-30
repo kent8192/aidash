@@ -92,6 +92,11 @@ export type AcceptedInvitation = { tenant_id: string; workspace_id: string };
 
 /** `restricted` opens a Workspace only to the people added to it. */
 export type WorkspaceAccess = "open" | "restricted";
+/**
+ * The public hosts that sandboxed tools and agents reach. Without `allow_all`,
+ * only `hosts`: names, or `*.example.com` for everything below one.
+ */
+export type AllowedHosts = { hosts: string[]; allow_all: boolean };
 export type Workspace = {
   id: string;
   tenant_id: string;
@@ -106,6 +111,7 @@ export type Workspace = {
   is_member: boolean;
   my_tenant_role: TenantRole;
   dreaming_enabled: boolean;
+  network: AllowedHosts;
   created_at: string;
   updated_at: string;
 };
@@ -114,9 +120,10 @@ export type NewWorkspace = {
   slug?: string;
   access_mode?: WorkspaceAccess;
   dreaming_enabled?: boolean;
+  network?: AllowedHosts;
 };
 export type WorkspacePatch = Partial<
-  Pick<Workspace, "label" | "access_mode" | "dreaming_enabled">
+  Pick<Workspace, "label" | "access_mode" | "dreaming_enabled" | "network">
 > &
   /** Opening a Restricted Workspace shows its past to everyone in the Tenant. */
   Partial<HistoryDisclosure>;

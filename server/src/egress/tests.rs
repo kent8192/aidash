@@ -342,6 +342,116 @@ async fn a_revoked_run_cuts_its_open_tunnel_within_the_check_interval() {
 	gateway.stop().await;
 }
 
+#[test]
+fn an_operator_who_says_anything_but_yes_keeps_the_host_lists() {
+	assert!(operator_allows_all(None));
+	for (value, allows) in [
+		("true", true),
+		("TRUE", true),
+		("1", true),
+		("false", false),
+		("0", false),
+		("", false),
+		("ture", false),
+	] {
+		assert_eq!(operator_allows_all(Some(value.as_ref())), allows, "{value}");
+	}
+	assert!(has_gateway(
+		&json!({"egress": {"endpoint": "http://192.0.2.1:8950"}})
+	));
+	assert!(!has_gateway(&json!({"runner": {}})));
+	assert!(!has_gateway(&json!({"egress": {"endpoint": ""}})));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_decides_which_public_hosts_its_runs_reach() {
+	let mut rig = Rig::start().await;
+	let ws = rig.auth.workspace_id;
+	let tenant = test_root(async |outside| {
+		let tenant = crate::testing::tenant_of(&rig.store, outside, ws).await;
+		// A process in a Pod can read its credential. It opens the gateway and nothing else.
+		let credential = issue_for_pod(&rig.store, tenant, rig.auth).unwrap();
+		assert!(
+			credential.expose_secret().len() <= 512,
+			"the Runner takes no more"
+		);
+		for (token, opens) in [(&rig.credential, true), (&credential, false)] {
+			let bearer = format!("Bearer {}", token.expose_secret());
+			let request = Request {
+				method: "GET".into(),
+				path: format!("/api/workspaces/{ws}/members"),
+				headers: [(http::header::AUTHORIZATION, bearer.parse().unwrap())]
+					.into_iter()
+					.collect(),
+				body: Default::default(),
+				query: Default::default(),
+			};
+			let answer = crate::http::dispatch(&rig.store, outside, &request).await;
+			assert_eq!(answer.is_ok(), opens);
+		}
+		tenant
+	})
+	.await;
+	rig.credential = issue_for_pod(&rig.store, tenant, rig.auth).unwrap();
+	let gateway = rig.gateway().await;
+	let set = async |hosts: &[&str], allow_all| {
+		let network = AllowedHosts {
+			hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+			allow_all,
+		};
+		let change = aidash_application::workspaces::Settings {
+			network: Some(network),
+			..Default::default()
+		};
+		test_root(async |outside| {
+			rig.store
+				.transact(outside, ws, |state, now| {
+					state.change_settings(rig.person, change, now)
+				})
+				.await
+		})
+		.await
+		.unwrap();
+	};
+	let reaches = async |host: &str| {
+		let page = gateway.client.get(format!("https://{host}/")).send().await;
+		page.is_ok_and(|page| page.status() == 200)
+	};
+
+	assert!(
+		reaches(TLS_HOST).await && reaches(SERVICE_HOST).await,
+		"by default"
+	);
+	for private in ["127.0.0.1", "169.254.169.254", "10.0.0.1"] {
+		let page = gateway.client.get(format!("http://{private}/"));
+		let page = page.send().await.unwrap();
+		assert_eq!(page.status(), 403);
+		let reason = page.text().await.unwrap();
+		assert!(
+			reason.contains("egress_destination_forbidden"),
+			"{private}: {reason}"
+		);
+	}
+	let mut open = gateway
+		.client
+		.get(format!("https://{SERVICE_HOST}/slow"))
+		.send()
+		.await
+		.unwrap();
+	set(&[TLS_HOST], false).await;
+	assert!(reaches(TLS_HOST).await && !reaches(SERVICE_HOST).await);
+	timeout(Duration::from_secs(12), async {
+		while let Ok(Some(_)) = open.chunk().await {}
+	})
+	.await
+	.expect("an open connection ends once its host is taken from the list");
+	set(&[], false).await;
+	assert!(!reaches(TLS_HOST).await && !reaches(SERVICE_HOST).await);
+	set(&[], true).await;
+	assert!(reaches(SERVICE_HOST).await);
+	gateway.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_external_service_request_carries_its_secret_only_upstream() {
 	let rig = Rig::start().await;

@@ -794,6 +794,12 @@ class ChartsTest(unittest.TestCase):
         gateway = select(objects, 'Deployment', '-egress')['spec']
         self.assertEqual(gateway['selector']['matchLabels'], service['selector'])
         self.assertEqual(gateway['template']['spec']['containers'][0]['args'], ['aidash', 'egress-gateway'])
+        allows = lambda deployment: [entry['value'] for entry in deployment['spec']['template']['spec']['containers'][0]['env']
+                                     if entry['name'] == 'AIDASH_EGRESS_ALLOW_ALL']
+        self.assertEqual(allows(select(objects, 'Deployment', '-egress')), ['true'])
+        listed = dict(execution, egress=dict(execution['egress'], allowAllHosts=False))
+        listed = render(self.aidash, dict(values, execution=listed), 'app', namespace='tenant-app')
+        self.assertEqual(allows(select(listed, 'Deployment', '-egress')), ['false'])
         self.assertNotIn('envFrom', gateway['template']['spec']['containers'][0])
         resources = gateway['template']['spec']['containers'][0]['resources']
         self.assertEqual((resources['requests']['memory'], resources['limits']['memory']), ('2Gi', '2Gi'))
