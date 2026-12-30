@@ -751,6 +751,53 @@ test.describe("one Run, by its own address", () => {
     expect(world.reads.get(readTexts)).toBe(4);
   });
 
+  test("a call that the server tells in two rows opens as one", async ({
+    page,
+    world,
+  }) => {
+    const shelf = watchedTask(world);
+    const [last] = shelf.activities
+      .filter(({ run_id }) => run_id === thirdRun)
+      .slice(-1);
+    const call = { run_id: thirdRun, harness_kind: "claude_code" } as const;
+    shelf.activities.push(
+      activity({
+        ...call,
+        id: uuid(2701),
+        sequence: last.sequence + 1,
+        label: "Terminal",
+        status: "pending",
+        started_at: minutes(-0.3),
+        finished_at: null,
+        payload: { toolCallId: "two", kind: "execute", has_content: true },
+      }),
+      activity({
+        ...call,
+        id: uuid(2702),
+        sequence: last.sequence + 2,
+        activity_kind: "tool_update",
+        label: "Terminal",
+        status: "failed",
+        started_at: minutes(-0.2),
+        payload: {
+          toolCallId: "two",
+          command_preview: "npm test",
+          exit_code: 1,
+          has_content: false,
+        },
+      }),
+    );
+    shelf.stepTexts[uuid(2701)] = {
+      input_text: "npm test",
+      output_text: "1 test failed",
+    };
+    await page.goto(historyOf(thirdRun));
+    const line = step(page, "Ran npm test: failed (exit code 1)");
+    await expect(line).toHaveCount(1);
+    await line.getByText("Ran npm test").click();
+    await expect(line).toContainText("1 test failed");
+  });
+
   test("a step whose texts cannot be read says so, and comes back", async ({
     page,
     world,
@@ -831,6 +878,25 @@ test.describe("one Run, by its own address", () => {
     expect(
       sentTo(world, "POST /api/workspaces/:ws/tasks/:task/messages"),
     ).toEqual([{ body: `@${thirdRun} Which test fails?` }]);
+  });
+
+  test("a link to a Run that joins later opens it once it is there", async ({
+    page,
+    world,
+  }) => {
+    const [task] = watchedTask(world).tasks;
+    // There is a graph, and its details lie above it.
+    await page.setViewportSize({ width: 800, height: 900 });
+    const later = run({ id: uuid(3900), agent_id: task.runs[2].agent_id });
+    await page.goto(historyOf(later.id));
+    await expect(node(page, /^Reader 1/)).toBeVisible();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    task.runs.push(later);
+    task.updated_at = minutes(1);
+    await catchUp(page);
+    await expect(page.getByRole("dialog")).toContainText("Execution history");
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
   });
 
   test("the judge can be stopped and never done over", async ({

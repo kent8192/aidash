@@ -61,6 +61,12 @@ test("a command is told by its purpose, or else by its first line", () => {
     "cargo test を実行した",
   ]);
   assert.equal(say(stepOf("shell", command), "en-US").weight, "main");
+  // Its first word can be the name of a tool that it does not use.
+  for (const payload of [{ kind: "execute" }, { tool_name: "Bash" }])
+    assert.deepEqual(both(stepOf("grep -n order src", payload)), [
+      "Ran grep -n order src",
+      "grep -n order src を実行した",
+    ]);
 });
 
 test("a command that failed says so, with its exit code", () => {
@@ -267,6 +273,69 @@ test("a step that goes on says what it does now", () => {
     "python check.py を実行中",
   ]);
   assert.equal(say(command, "en-US", { active: true }).failed, false);
+});
+
+/** One call of an External Agent, told in rows that each know only a part. */
+const callOf = (...rows) =>
+  readActivity(
+    rows.map(([activity_kind, status, payload], index) =>
+      activity({
+        id: uuid(3100 + index),
+        sequence: index + 1,
+        harness_kind: "claude_code",
+        activity_kind,
+        label: "Terminal",
+        status,
+        started_at: minutes(-30 + index),
+        finished_at: status === "pending" ? null : minutes(-30 + index),
+        payload: { toolCallId: "call-1", ...payload },
+      }),
+    ),
+    null,
+  ).steps;
+
+test("a call that is told in several rows is one step with all its facts", () => {
+  const [command, ...others] = callOf(
+    ["tool_call", "pending", { kind: "execute", has_content: true }],
+    [
+      "tool_update",
+      "failed",
+      { command_preview: "npm test", exit_code: 1, has_content: false },
+    ],
+  );
+  assert.equal(others.length, 0);
+  assert.deepEqual(both(command), [
+    "Ran npm test: failed (exit code 1)",
+    "npm test を実行した：失敗（終了コード 1）",
+  ]);
+  // The texts of the whole call are kept under the row that began it.
+  assert.equal(opensUp(command), true);
+  assert.equal(command.id, uuid(3100));
+
+  const [edited] = callOf(
+    [
+      "tool_call",
+      "pending",
+      { kind: "edit", path: "src/a.rs", has_content: false },
+    ],
+    [
+      "tool_update",
+      "completed",
+      { added_lines: 4, removed_lines: 0, has_content: true },
+    ],
+  );
+  assert.equal(say(edited, "en-US").text, "Edited src/a.rs (+4/−0)");
+  assert.equal(opensUp(edited), true);
+});
+
+test("a call whose beginning is not known is told all the same", () => {
+  const [step, ...others] = callOf([
+    "tool_update",
+    "rejected",
+    { kind: "execute", command_preview: "rm -rf /" },
+  ]);
+  assert.equal(others.length, 0);
+  assert.equal(say(step, "en-US").text, "Ran rm -rf /: rejected");
 });
 
 const threadWith = (rows, messages = []) => {

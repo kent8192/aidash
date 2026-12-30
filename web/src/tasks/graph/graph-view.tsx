@@ -117,6 +117,12 @@ function Graph({
   const [ghosts, setGhosts] = useState(false);
   /** Whether details without a place of their own open above the screen. */
   const [raised, setRaised] = useState(picked !== null);
+  const [known, setKnown] = useState(picked);
+  if (picked !== known) {
+    setKnown(picked);
+    // The address can lead to a Run as well, even to one that joins later.
+    if (picked && "id" in picked) setRaised(true);
+  }
   const [pointed, setPointed] = useState<(Point & { on: Picked }) | null>(null);
 
   const view = useRef<View>(null);

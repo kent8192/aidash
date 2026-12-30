@@ -142,7 +142,9 @@ function read(step: Step): StepFacts {
     const value = given[key];
     return typeof value === "number" ? value : null;
   };
-  const { tool, server, subject } = callOf(step.label, text("tool_name"));
+  const named = text("tool_name");
+  const { tool, server, subject } = callOf(step.label, named);
+  const action = server ? "other" : actionOf(step, tool, named !== null);
   const paths = (Array.isArray(given.locations) ? given.locations : []).flatMap(
     (place) =>
       isJsonObject(place) && typeof place.path === "string" ? [place.path] : [],
@@ -151,10 +153,10 @@ function read(step: Step): StepFacts {
   const kind = text("resource_kind");
   const key = text("resource_key");
   return {
-    action: server ? "other" : actionOf(step, tool),
+    action,
     tool,
     server,
-    subject,
+    subject: isMisread(step.label, action) ? step.label.trim() : subject,
     purpose: text("description"),
     command: text("command_preview", "command"),
     path: text("path") ?? paths[0] ?? null,
@@ -177,14 +179,28 @@ function read(step: Step): StepFacts {
   };
 }
 
-function actionOf({ kind, payload }: Step, tool: string): Action {
+/**
+ * A tool's own name says it best, then its kind. The first word of a title
+ * comes last, because the title of a command can begin with `grep`.
+ */
+function actionOf(
+  { kind, payload }: Step,
+  tool: string,
+  isNamed: boolean,
+): Action {
   if (kind === "plan_update") return "plan";
   if (kind === "notice_delivered") return "notice";
   const name = tool.toLowerCase();
-  if (isTool(name)) return tools[name];
-  if (kind === "source_read") return "read";
+  if (isNamed && isTool(name)) return tools[name];
   const said = typeof payload.kind === "string" ? payload.kind : "";
-  return Object.hasOwn(actionOfKind, said) ? actionOfKind[said] : "other";
+  if (Object.hasOwn(actionOfKind, said)) return actionOfKind[said];
+  if (isTool(name)) return tools[name];
+  return kind === "source_read" ? "read" : "other";
+}
+/** Whether a title begins with a tool that it is not about. */
+function isMisread(label: string, action: Action): boolean {
+  const word = label.trim().split(/\s/, 1)[0].toLowerCase();
+  return action !== "other" && isTool(word) && tools[word] !== action;
 }
 const isTool = (name: string): name is keyof typeof tools =>
   Object.hasOwn(tools, name);

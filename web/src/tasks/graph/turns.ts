@@ -124,6 +124,22 @@ export function readActivity(
     going.delete(kind);
   };
 
+  const start = (kind: Step["kind"], row: RunActivityItem) => {
+    const step: Step = {
+      id: row.id,
+      kind,
+      from: Date.parse(row.started_at),
+      until: row.finished_at ? Date.parse(row.finished_at) : null,
+      label: row.label,
+      status: row.status,
+      bytes: row.source_bytes_read,
+      payload: row.payload,
+    };
+    steps.push(step);
+    const call = callOf(row);
+    if (call) tools.set(call, step);
+  };
+
   for (const row of [...rows].sort((a, b) => a.sequence - b.sequence)) {
     switch (row.activity_kind) {
       case "dispatch_started":
@@ -139,16 +155,29 @@ export function readActivity(
         finish("turn", row);
         break;
       case "tool_update": {
-        const step =
-          tools.get(callOf(row) ?? "") ??
-          last(
-            steps,
-            ({ kind, label }) => kind === "tool_call" && label === row.label,
-          );
-        if (!step) break;
+        const call = callOf(row);
+        const step = call
+          ? tools.get(call)
+          : last(
+              steps,
+              ({ kind, label }) => kind === "tool_call" && label === row.label,
+            );
+        if (!step) {
+          // Its beginning got lost, which is no reason to hide the call.
+          start("tool_call", row);
+          break;
+        }
         step.status = row.status ?? step.status;
         step.bytes += row.source_bytes_read;
-        step.payload = { ...step.payload, ...row.payload };
+        // Each row only knows whether it brought texts itself. They are all
+        // kept under the row that began the call.
+        const has_content =
+          step.payload.has_content === true || row.payload.has_content === true;
+        step.payload = {
+          ...step.payload,
+          ...row.payload,
+          ...(has_content && { has_content }),
+        };
         if (row.finished_at) step.until = Date.parse(row.finished_at);
         break;
       }
@@ -156,22 +185,9 @@ export function readActivity(
       case "plan_update":
       case "coordination_call":
       case "notice_delivered":
-      case "source_read": {
-        const step: Step = {
-          id: row.id,
-          kind: row.activity_kind,
-          from: Date.parse(row.started_at),
-          until: row.finished_at ? Date.parse(row.finished_at) : null,
-          label: row.label,
-          status: row.status,
-          bytes: row.source_bytes_read,
-          payload: row.payload,
-        };
-        steps.push(step);
-        const call = callOf(row);
-        if (call) tools.set(call, step);
+      case "source_read":
+        start(row.activity_kind, row);
         break;
-      }
       default:
         row.activity_kind satisfies never;
     }
