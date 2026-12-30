@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+	agent::Progress,
 	execution::terminal::{self, OutcomeSink},
 	recovery::{Archive, ScratchStorage, Volume},
 };
@@ -12,6 +13,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	NoteContent, RunKind, RunPhase, ScratchCheckpoint, ScratchSpace, TaskStatus,
+	budgets::ReservationState,
 	identity::Principal,
 	notice::Interrupt,
 	projection::native::{NativeMessage, Source},
@@ -567,8 +569,11 @@ async fn a_preexisting_stop_prevents_the_first_dispatch() {
 	.await
 }
 
+/// Regression: the Run waited for a receipt that no provider ever sends.
 #[tokio::test]
-async fn an_uncertain_dispatch_waits_for_a_receipt_before_resuming_the_same_run() {
+async fn a_dropped_model_stream_is_asked_again_and_its_reservation_settles_late() {
+	use aidash_application::{coordination::worker_demand, ports::WorkerScan};
+	use aidash_domain::scaling::SlotFacts;
 	OutsideTx::test_root(async |outside| {
 		let fx = Fixture::new(4);
 		let model = &fx.runtime.model;
@@ -577,38 +582,145 @@ async fn an_uncertain_dispatch_waits_for_a_receipt_before_resuming_the_same_run(
 			.lock()
 			.unwrap()
 			.push_back(Err(Error::Unavailable("connection dropped".into())));
+		let begun = fx.repo.snapshot().workspace.created_at;
 		assert_eq!(
 			fx.run(outside, fx.space).await.unwrap(),
 			Some(RunPhase::WaitingForOperation)
 		);
 		let pending = fx.repo.snapshot();
-		let reservation = pending.reservations.values().next().unwrap();
-		assert_eq!(reservation.counts(), (0, 10));
+		let lost = pending.reservations.values().next().unwrap();
+		assert_eq!(lost.state, ReservationState::Unknown);
+		assert_eq!(lost.counts(), (0, 10));
 		assert_eq!(model.prompts.lock().unwrap().len(), 1);
-		fx.repo
+		let demand = async |outside: &mut OutsideTx, after: i64| {
+			fx.repo.set_time(begun + chrono::Duration::seconds(after));
+			let slots = SlotFacts {
+				effective_ready: 0,
+				most: 2,
+			};
+			worker_demand(fx.repo.demand(outside).await.unwrap(), slots).released_waits
+		};
+		assert_eq!(demand(outside, 29).await, 0);
+		assert_eq!(demand(outside, 30).await, 1);
+		model.reply(vec![call("retire", json!({}))], "");
+		let (_stop, rx) = watch::channel(None);
+		let (auth, phase) = fx
+			.worker
+			.execute_next(outside, fx.space.workspace_id, rx)
+			.await
+			.unwrap()
+			.expect("the Run is due");
+		assert_eq!((auth.run_id, phase), (fx.space.run_id, RunPhase::Retired));
+		settles_late(&fx, outside, lost.attempt_id).await;
+	})
+	.await
+}
+
+/// The provider answered and charged, so asking the same again would only pay twice.
+#[tokio::test]
+async fn a_paid_answer_that_cannot_be_used_is_not_bought_again() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(4);
+		let model = &fx.runtime.model;
+		model.reply(vec![], "cut off");
+		{
+			let mut replies = model.replies.lock().unwrap();
+			let paid = replies.pop_front().unwrap().unwrap();
+			let failure = aidash_domain::context::recovery::Failure::Refused;
+			replies.push_back(Err(Error::TerminalResponse(failure, Box::new(paid))));
+		}
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Failed)
+		);
+		let state = fx.repo.snapshot();
+		assert_eq!(state.reservations.len(), 1);
+		assert_eq!(state.reservations.values().next().unwrap().counts(), (7, 0));
+		assert_eq!(model.prompts.lock().unwrap().len(), 1);
+	})
+	.await
+}
+
+/// Regression: a Worker that took over found the call of a dead one and waited for it forever.
+#[tokio::test]
+async fn a_takeover_asks_again_after_a_model_call_that_died_with_its_worker() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(4);
+		let model = &fx.runtime.model;
+		let run = fx.repo.snapshot().tasks[&fx.space.task_id].runs[&fx.space.run_id].clone();
+		let lost = AttemptId::from(Uuid::new_v4());
+		let binding = fx.runtime.bind(outside, &run, lost).await.unwrap();
+		let dead = fx
+			.repo
 			.transact(outside, fx.space.workspace_id, |state, now| {
-				assert!(state.settle(reservation.attempt_id, 4, now)?);
-				Ok(())
+				let auth = state.acquire(
+					fx.space.task_id,
+					fx.space.run_id,
+					"dead",
+					chrono::Duration::seconds(30),
+					now,
+				)?;
+				Progress::prepare(state, auth, &binding, lost, now)?;
+				Ok(auth)
 			})
 			.await
 			.unwrap();
+		assert_eq!(
+			fx.repo.snapshot().reservations[&lost].state,
+			ReservationState::Dispatched
+		);
+		fx.repo.set_time(Utc::now() + chrono::Duration::minutes(1));
 		model.reply(vec![call("retire", json!({}))], "");
 		assert_eq!(
 			fx.run(outside, fx.space).await.unwrap(),
 			Some(RunPhase::Retired)
 		);
-		let final_state = fx.repo.snapshot();
-		let task = &final_state.tasks[&fx.space.task_id].task;
-		assert_eq!(final_state.task_allowance(task).spent_nanocredits, 11);
-		assert_eq!(final_state.reservations.len(), 2);
+		let state = fx.repo.snapshot();
+		assert_eq!(state.reservations[&lost].state, ReservationState::Unknown);
 		assert!(
-			final_state
+			state
 				.reservations
 				.values()
-				.all(|r| r.run_id == fx.space.run_id)
+				.any(|r| r.execution_generation > dead.generation)
 		);
+		{
+			let prompts = model.prompts.lock().unwrap();
+			assert_eq!(prompts.len(), 1);
+			let ModelContext::Native(context) = &prompts[0].context else {
+				panic!("unexpected harness")
+			};
+			let history = serde_json::to_string(&context.history).unwrap();
+			assert!(history.contains("inference_settled_without_response"));
+			assert!(history.contains(&lost.to_string()));
+		}
+		settles_late(&fx, outside, lost).await;
 	})
 	.await
+}
+
+/// A receipt for the lost call counts once beside the call that replaced it.
+async fn settles_late(fx: &Fixture, outside: &mut OutsideTx, lost: AttemptId) {
+	assert_eq!(fx.repo.snapshot().reservations[&lost].counts(), (0, 10));
+	fx.repo
+		.transact(outside, fx.space.workspace_id, move |state, now| {
+			assert!(!state.release_unsent(lost, now)?);
+			assert!(state.settle(lost, 4, now)?);
+			assert!(!state.settle(lost, 4, now)?);
+			Ok(())
+		})
+		.await
+		.unwrap();
+	let state = fx.repo.snapshot();
+	let task = &state.tasks[&fx.space.task_id];
+	assert_eq!(state.task_allowance(&task.task).spent_nanocredits, 11);
+	assert_eq!(state.reservations.len(), 2);
+	assert!(
+		state
+			.reservations
+			.values()
+			.all(|r| r.run_id == fx.space.run_id && r.state == ReservationState::Completed)
+	);
+	assert_eq!(task.runs[&fx.space.run_id].phase, RunPhase::Retired);
 }
 
 #[tokio::test]

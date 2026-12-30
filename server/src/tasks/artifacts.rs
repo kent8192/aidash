@@ -320,7 +320,7 @@ async fn fetch(
 	reader: Reader<'_>,
 	reference: ArtifactVersionRef,
 ) -> Result<(Artifact, Vec<u8>)> {
-	let authorize = |state: &mut WorkspaceState, now| {
+	let authorize = |state: &WorkspaceState, now| {
 		let run = match reader {
 			Reader::Http(actor) => {
 				state.access(actor.person)?;
@@ -330,11 +330,11 @@ async fn fetch(
 		};
 		visible(state, run, reference, now)
 	};
-	let artifact = store.transact(outside, ws, authorize).await?;
+	let artifact = store.read_workspace(outside, ws, authorize).await?;
 	let bytes = content(store, outside, &artifact).await?;
 	// A withdrawal, membership loss or lease takeover during object I/O
 	// must prevent these bytes from reaching the caller.
-	store.transact(outside, ws, authorize).await?;
+	store.read_workspace(outside, ws, authorize).await?;
 	Ok((artifact, bytes))
 }
 
