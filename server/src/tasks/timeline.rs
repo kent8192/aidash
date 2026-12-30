@@ -157,7 +157,7 @@ pub(super) async fn read(
 ) -> crate::Result<Reply> {
 	let (person, run) = (actor.person, actor.run);
 	let mut view = store
-		.transact(outside, ws, move |state, now| {
+		.read_workspace(outside, ws, move |state, now| {
 			state.access(person)?;
 			if let Some(auth) = run {
 				state.participant(auth, now)?;
@@ -178,7 +178,7 @@ pub(super) async fn timeline(
 ) -> crate::Result<Reply> {
 	let (person, run) = (actor.person, actor.run);
 	let mut view = store
-		.transact(outside, ws, move |state, now| {
+		.read_workspace(outside, ws, move |state, now| {
 			state.access(person)?;
 			if let Some(auth) = run {
 				state.participant(auth, now)?;

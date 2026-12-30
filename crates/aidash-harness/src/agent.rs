@@ -10,7 +10,7 @@ use aidash_application::{Error, Result, coordination::WorkspaceState};
 use aidash_domain::{
 	RunAuthority, RunKind, TaskRun,
 	agent_result::AgentResult,
-	budgets::{NewReservation, ReservationState},
+	budgets::NewReservation,
 	identity::Principal,
 	ids::AttemptId,
 	memory::{SourceItem, extraction::Extraction, lookup::Lookup},
@@ -102,15 +102,19 @@ impl Progress {
 	}
 
 	/// Starting a fresh lease does not replay an earlier Memory Lookup.
+	///
+	/// A model call whose answer never arrived is not waited for: no provider reports it later, and
+	/// a completion changes nothing outside, so the next step simply asks again. Its reservation
+	/// stays outstanding until a receipt settles it.
 	pub fn recover(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
-		now: DateTime<Utc>,
+		_: DateTime<Utc>,
 	) -> Result<Option<u64>> {
 		let mut progress = Self::load(state, auth)?;
 		progress.lookups.clear();
 		if let Some(attempt) = progress.inference {
-			let record = state
+			state
 				.reservations
 				.get(&attempt)
 				.filter(|r| {
@@ -119,14 +123,8 @@ impl Progress {
 						&& r.run_id == auth.run_id
 				})
 				.ok_or_else(|| Error::Conflict("missing inference reservation".into()))?;
-			if matches!(
-				record.state,
-				ReservationState::Dispatched | ReservationState::Unknown
-			) {
-				state.mark_unknown(attempt)?;
-				state.wait_operation(auth, format!("inference:{attempt}"), now)?;
-				return Ok(None);
-			}
+			// This leaves one that is settled already as it is.
+			state.mark_unknown(attempt)?;
 			progress.inference = None;
 			progress.notice(
 				Source::Step,

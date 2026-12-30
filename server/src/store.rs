@@ -80,6 +80,8 @@ pub struct Store {
 pub(crate) fn offering() -> Offering {
 	crate::bootstrap::build::current().extension.offering()
 }
+/// How often a read looks again without a lock before it waits for one.
+const UNLOCKED_READS: usize = 3;
 /// Enough for all Workspaces that one process works for at a time.
 const KNOWN_TENANTS: usize = 10_000;
 impl Store {
@@ -149,6 +151,51 @@ impl Store {
 	) -> Result<T> {
 		let scope = self.scope(outside, workspace).await?;
 		self.pool.atomic_with(outside, &scope, work).await
+	}
+	/// Look at a Workspace without a lock and without writing anything, so nobody who reads waits
+	/// for the Runs at work.
+	///
+	/// The tables are read one after the other. A commit in between can leave a row without the
+	/// one it belongs to, which `load` refuses. Then this looks again, and in the end under the
+	/// locks of [`WorkspaceRepository::transact`].
+	///
+	/// What the sibling Workspaces spend is not known here, because the sum of it locks the Tenant.
+	/// The Budgets that `read` sees hold only what this Workspace spends, so nothing may be
+	/// reserved by them.
+	pub(crate) async fn read_workspace<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		read: impl FnOnce(&WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> app::Result<T> {
+		for _ in 0..UNLOCKED_READS {
+			let seen = self
+				.workspace_tx(outside, workspace, async |tx| {
+					let (state, _) = Box::pin(load(tx, workspace)).await?;
+					Ok((state, clock(tx).await?))
+				})
+				.await
+				.map_err(app::Error::from);
+			match seen {
+				Ok((state, now)) => return read(&state, now),
+				Err(error) if is_torn(&error) => {
+					tracing::debug!(%workspace, %error, "a commit came between the parts of a read");
+				}
+				Err(error) => return Err(error),
+			}
+		}
+		self.transact(outside, workspace, |state, now| read(state, now))
+			.await
+	}
+}
+/// Whether `load` may have failed only because the rows changed while it read them.
+fn is_torn(error: &app::Error) -> bool {
+	match error {
+		app::Error::NotFound(_) => true,
+		app::Error::Port(source) => {
+			matches!(source.downcast_ref(), Some(Error::Internal(_)))
+		}
+		_ => false,
 	}
 }
 pub(crate) struct Metadata {

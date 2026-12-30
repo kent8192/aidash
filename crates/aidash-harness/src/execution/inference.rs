@@ -3,7 +3,9 @@
 use super::*;
 use crate::dispatch;
 use aidash_application::model_calls::{self, PlanRetry};
-use aidash_domain::{RunKind, TaskRun, ids::AttemptId, provider::usage::UsageOutcome};
+use aidash_domain::{
+	RunKind, TaskRun, budgets::ReservationState, ids::AttemptId, provider::usage::UsageOutcome,
+};
 use uuid::Uuid;
 
 impl<R: WorkspaceRepository + 'static> Worker<R> {
@@ -78,17 +80,16 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 							Progress::retry(state, auth, id)?;
 							Ok(Ok(None))
 						}
-						Err(_) if !rejected => {
-							if Progress::recover(state, auth, now)?.is_none() {
-								return Ok(Ok(Some(Action::Released)));
-							}
-							state.leave(auth, Leave::Failed, now)?;
-							Ok(Ok(Some(Action::Released)))
-						}
 						Err(error) => {
+							// Nothing answers a lost call later, so the Run asks again
+							// while the reservation of this one stays outstanding.
 							Progress::retry(state, auth, id)?;
-							if error.input_rejection().is_some() {
-								// The same conversation would be refused again.
+							let is_paid = state.reservations.get(&id).is_some_and(|reservation| {
+								reservation.state == ReservationState::Completed
+							});
+							if is_paid || error.input_rejection().is_some() {
+								// The same conversation would be refused again, or
+								// paid for again without an answer.
 								state.leave(auth, Leave::Failed, now)?;
 							} else if !state.wait_model_unbound(auth, now)? {
 								let delay = passes_in(&error, now).unwrap_or(RETRY);

@@ -105,43 +105,23 @@ pub(crate) async fn handle(
 		("GET", ["tasks", id, "timeline"]) => {
 			timeline::timeline(store, outside, actor, ws, id.parse()?).await
 		}
+		("GET", _) => {
+			let value = store
+				.read_workspace(outside, ws, move |state, now| {
+					show(state, actor, path, req, now)
+				})
+				.await
+				.map_err(semantic)?;
+			Reply::json(value)
+		}
 		_ => {
 			let body = req.json()?;
 			let value = store
 				.transact(outside, ws, move |state, now| {
-					state.access(actor.person)?;
-					if let Some(auth) = actor.run {
-						state.participant(auth, now)?;
-					}
+					admit(state, actor, now)?;
 					match (method, path) {
-						("GET", ["tasks"]) => {
-							let mut tasks: Vec<_> = state.tasks.values().map(|s| &s.task).collect();
-							tasks.sort_unstable_by_key(|t| std::cmp::Reverse((t.created_at, t.id)));
-							Ok(json!(tasks))
-						}
 						("POST", ["tasks"]) if actor.run.is_none() => {
 							start(state, actor.person, serde_json::from_value(body)?, now)
-						}
-						("GET", ["usage"]) => Ok(usage(state, now)),
-						("GET", ["tasks", id, tail @ ..]) => {
-							let id = id.parse()?;
-							let task = state.task(id)?;
-							match tail {
-								["messages"] => match req.query.get("view").map(String::as_str) {
-									Some("board") => {
-										Ok(json!(state.board(actor.person, id, now)?))
-									}
-									None | Some("thread") => {
-										Ok(json!(state.thread(actor.person, id)?))
-									}
-									_ => Err(Error::Invalid("Unknown Message view".into())),
-								},
-								["claims"] => Ok(json!(task.claims)),
-								["candidates"] => Ok(json!(task.candidates)),
-								["judgments"] => Ok(json!(task.judgments)),
-								["artifacts"] => Ok(json!(artifacts::listed(task))),
-								_ => Err(Error::NotFound("Task route".into())),
-							}
 						}
 						("PATCH", ["tasks", id]) if actor.run.is_none() => {
 							let id = id.parse()?;
@@ -174,6 +154,49 @@ pub(crate) async fn handle(
 				Reply::json(value)
 			}
 		}
+	}
+}
+
+fn admit(state: &WorkspaceState, actor: &Actor, now: DateTime<Utc>) -> Result<()> {
+	state.access(actor.person)?;
+	if let Some(auth) = actor.run {
+		state.participant(auth, now)?;
+	}
+	Ok(())
+}
+
+fn show(
+	state: &WorkspaceState,
+	actor: &Actor,
+	path: &[&str],
+	req: &Request,
+	now: DateTime<Utc>,
+) -> Result<Value> {
+	admit(state, actor, now)?;
+	match path {
+		["tasks"] => {
+			let mut tasks: Vec<_> = state.tasks.values().map(|s| &s.task).collect();
+			tasks.sort_unstable_by_key(|t| std::cmp::Reverse((t.created_at, t.id)));
+			Ok(json!(tasks))
+		}
+		["usage"] => Ok(usage(state, now)),
+		["tasks", id, tail @ ..] => {
+			let id = id.parse()?;
+			let task = state.task(id)?;
+			match tail {
+				["messages"] => match req.query.get("view").map(String::as_str) {
+					Some("board") => Ok(json!(state.board(actor.person, id, now)?)),
+					None | Some("thread") => Ok(json!(state.thread(actor.person, id)?)),
+					_ => Err(Error::Invalid("Unknown Message view".into())),
+				},
+				["claims"] => Ok(json!(task.claims)),
+				["candidates"] => Ok(json!(task.candidates)),
+				["judgments"] => Ok(json!(task.judgments)),
+				["artifacts"] => Ok(json!(artifacts::listed(task))),
+				_ => Err(Error::NotFound("Task route".into())),
+			}
+		}
+		_ => Err(Error::NotFound("Task route".into())),
 	}
 }
 
