@@ -66,6 +66,7 @@ pub async fn send<'a, F>(
 where
 	F: Future<Output = Result<()>>,
 {
+	outside.require_disposed("web_request::send")?;
 	outside.assert_current_task("web_request::send");
 	let mut method = Method::from_bytes(method.as_bytes())
 		.map_err(|_| refused(OutsideRefusal::WebMethodInvalid))?;

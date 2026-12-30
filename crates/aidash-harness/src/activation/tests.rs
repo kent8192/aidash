@@ -12,11 +12,14 @@ use tokio::{sync::Notify, task::JoinSet};
 use uuid::Uuid;
 
 struct State {
+	positions: Mutex<Vec<Option<StreamPosition>>>,
 	run: Mutex<Option<Run>>,
 	recoveries: AtomicUsize,
 	visibility: AtomicUsize,
 	pulls: AtomicUsize,
 	peak_pulls: AtomicUsize,
+	fetch_error: Notify,
+	disconnected: AtomicBool,
 	entered: Notify,
 	release: Notify,
 	connecting: Notify,
@@ -29,6 +32,7 @@ struct Repository(Arc<State>);
 fn repository() -> Repository {
 	let now = "2026-10-04T00:00:00Z".parse().unwrap();
 	Repository(Arc::new(State {
+		positions: Mutex::default(),
 		run: Mutex::new(Some(Run {
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id: Uuid::new_v4(),
@@ -56,6 +60,8 @@ fn repository() -> Repository {
 		visibility: AtomicUsize::new(0),
 		pulls: AtomicUsize::new(0),
 		peak_pulls: AtomicUsize::new(0),
+		fetch_error: Notify::new(),
+		disconnected: AtomicBool::new(false),
 		entered: Notify::new(),
 		release: Notify::new(),
 		connecting: Notify::new(),
@@ -91,7 +97,10 @@ impl ActivationRepository for Repository {
 	fn lease_seconds(&self) -> i32 {
 		30
 	}
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>> {
+	async fn visibility(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn VisibilityScope>> {
 		self.0.visibility.fetch_add(1, Ordering::AcqRel);
 		Ok(Box::new(Visibility(self.0.clone())))
 	}
@@ -140,9 +149,10 @@ impl ActivationRepository for Repository {
 		&self,
 		_: &mut aidash_application::OutsideTx,
 		_: Uuid,
-		_: Option<StreamPosition>,
+		position: Option<StreamPosition>,
 	) -> Result<Vec<Obligation>> {
-		Err(unexpected())
+		self.0.positions.lock().unwrap().push(position);
+		Ok(Vec::new())
 	}
 	async fn published(
 		&self,
@@ -185,6 +195,7 @@ fn driver(repository: &Repository) -> Arc<Runtime> {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	)
@@ -251,9 +262,15 @@ impl Drop for Pull {
 }
 struct Transport(Arc<State>);
 #[async_trait]
+impl ActivationConnector for Transport {
+	async fn connect(&self) -> Result<Arc<dyn ActivationTransport>> {
+		Ok(Arc::new(Transport(self.0.clone())))
+	}
+}
+#[async_trait]
 impl ActivationTransport for Transport {
 	fn disconnected(&self) -> bool {
-		false
+		self.0.disconnected.load(Ordering::Acquire)
 	}
 	fn connected(&self) -> bool {
 		true
@@ -268,8 +285,71 @@ impl ActivationTransport for Transport {
 		let active = self.0.pulls.fetch_add(1, Ordering::AcqRel) + 1;
 		self.0.peak_pulls.fetch_max(active, Ordering::AcqRel);
 		let _pull = Pull(self.0.clone());
-		std::future::pending().await
+		self.0.fetch_error.notified().await;
+		Err(activation::unavailable())
 	}
+}
+
+#[rstest]
+#[case::fetch_error(false)]
+#[case::disconnect(true)]
+#[tokio::test(start_paused = true)]
+async fn idle_pulls_keep_the_transport_ready_until_an_outage(
+	repository: Repository,
+	#[case] disconnect: bool,
+) {
+	*repository.0.run.lock().unwrap() = None;
+	let mut runtime = driver(&repository);
+	let driver = Arc::get_mut(&mut runtime).unwrap();
+	driver.settings.recovery = Duration::from_secs(60);
+	driver.connector = Arc::new(Transport(repository.0.clone()));
+	let (stop, stopping) = watch::channel(false);
+	let mut broker = runtime.broker.subscribe();
+	#[derive(Default)]
+	struct Logs(Mutex<Vec<u8>>);
+	impl std::io::Write for &Logs {
+		fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+			self.0.lock().unwrap().extend_from_slice(bytes);
+			Ok(bytes.len())
+		}
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+	let logs = Arc::new(Logs::default());
+	let subscriber = tracing_subscriber::fmt()
+		.with_writer(logs.clone())
+		.without_time()
+		.finish();
+	crate::test_tracing::install();
+	let _guard = tracing::subscriber::set_default(subscriber);
+	let supervisor = tokio::spawn(publisher_slot(runtime.clone(), stopping.clone()));
+	broker.changed().await.unwrap();
+	// The supervisor has seen delivery progress on this connection.
+	runtime.progress.store(true, Ordering::Release);
+	let worker = tokio::spawn(worker_slot(runtime, Arc::new(repository.clone()), stopping));
+	tokio::time::sleep(Duration::from_millis(950)).await;
+	let idle = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+	assert!(idle.contains("event_driven"), "{idle}");
+	assert!(!idle.contains("activation broker unavailable"), "{idle}");
+	assert!(!idle.contains("fallback"), "{idle}");
+	assert_eq!(repository.0.recoveries.load(Ordering::Acquire), 1);
+	assert_eq!(repository.0.pulls.load(Ordering::Acquire), 1);
+
+	if disconnect {
+		repository.0.disconnected.store(true, Ordering::Release);
+	} else {
+		repository.0.fetch_error.notify_one();
+	}
+	tokio::time::timeout(Duration::from_millis(500), broker.changed())
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(broker.borrow().is_none());
+	assert!(String::from_utf8_lossy(&logs.0.lock().unwrap()).contains("fallback"));
+	stop.send_replace(true);
+	worker.await.unwrap().unwrap();
+	supervisor.await.unwrap();
 }
 
 #[rstest]
@@ -397,18 +477,26 @@ fn a_delivery_that_went_through_ends_the_contention() {
 }
 
 #[rstest]
-fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
+#[tokio::test]
+async fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
 	let runtime = driver(&repository);
-	let transport =
-		|| -> Arc<dyn ActivationTransport> { Arc::new(Transport(repository.0.clone())) };
-	let first = transport();
-	let replacement = transport();
+	let transport = |first| -> Arc<dyn ActivationTransport> {
+		Arc::new(RotatingTransport {
+			first,
+			read: AtomicBool::new(false),
+			fail_status: false,
+		})
+	};
+	let first = transport(true);
+	let replacement = transport(false);
 	runtime.install(first.clone());
 	assert!(runtime.first_failure(&first));
 	assert!(!runtime.first_failure(&first));
 	runtime.install(replacement.clone());
 	assert!(!runtime.first_failure(&first));
 	assert!(!runtime.failed.load(Ordering::Acquire));
+	let current = runtime.broker.borrow().clone().unwrap();
+	assert_eq!(current.status().await.unwrap().position.first_sequence, 1);
 	assert!(runtime.first_failure(&replacement));
 }
 
@@ -453,6 +541,7 @@ async fn idle_worker_slots_share_one_recovery_scan_per_cadence(repository: Repos
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -495,22 +584,11 @@ async fn idle_worker_slots_share_one_recovery_scan_per_cadence(repository: Repos
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn slow_idle_scan_waits_a_full_cadence_after_completion() {
+async fn slow_idle_scan_waits_a_full_cadence_after_completion(mut repository: Repository) {
 	// Arrange: an empty scan that lasts as long as the fallback cadence (1s).
-	let mut state = State {
-		run: Mutex::new(None),
-		recoveries: AtomicUsize::new(0),
-		visibility: AtomicUsize::new(0),
-		pulls: AtomicUsize::new(0),
-		peak_pulls: AtomicUsize::new(0),
-		entered: Notify::new(),
-		release: Notify::new(),
-		connecting: Notify::new(),
-		first_scan: None,
-		recover_delay: Duration::from_secs(1),
-	};
-	let _ = &mut state;
-	let repository = Repository(Arc::new(state));
+	let state = Arc::get_mut(&mut repository.0).unwrap();
+	*state.run.get_mut().unwrap() = None;
+	state.recover_delay = Duration::from_secs(1);
 	let runtime = Runtime::new(
 		Arc::new(repository.clone()),
 		Arc::new(Connector(repository.0.clone())),
@@ -520,6 +598,7 @@ async fn slow_idle_scan_waits_a_full_cadence_after_completion() {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -723,6 +802,9 @@ impl SchedulingScope for WakeClaimScope {
 	) -> Result<Option<aidash_domain::run_state::RawRun>> {
 		Ok(Some(self.0.raw_run()))
 	}
+	async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		Ok(false)
 	}
@@ -851,7 +933,10 @@ impl ActivationRepository for WakeRepo {
 	fn lease_seconds(&self) -> i32 {
 		30
 	}
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>> {
+	async fn visibility(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn VisibilityScope>> {
 		Ok(Box::new(WakeVisibility(self.0.clone())))
 	}
 	async fn claim_envelope(
@@ -1043,6 +1128,7 @@ async fn bounded_idle_sleep_respects_deadlines_caps_and_anti_spin_floor() {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -1121,6 +1207,7 @@ async fn notify_recovery_prevents_lost_wakeup_mid_scan_and_while_sleeping() {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -1167,6 +1254,7 @@ async fn nats_targeted_claim_is_independent_of_60s_recovery_sleep_and_releases_a
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -1225,6 +1313,7 @@ async fn safety_net_audit_runs_every_60s_and_advances_recovered_run() {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	);
@@ -1266,6 +1355,7 @@ fn idle_runtime(state: &Arc<WakeState>) -> Arc<Runtime> {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		},
 		true,
 	)
@@ -1364,4 +1454,128 @@ async fn the_time_a_scan_took_is_not_added_to_a_known_deadline() {
 
 	stop.send_replace(true);
 	worker.await.unwrap().unwrap();
+}
+
+struct Rotation {
+	block_replacement: bool,
+	connections: AtomicUsize,
+	fail_status: bool,
+}
+
+#[async_trait]
+impl ActivationConnector for Rotation {
+	async fn connect(&self) -> Result<Arc<dyn ActivationTransport>> {
+		let first = self.connections.fetch_add(1, Ordering::AcqRel) == 0;
+		if !first && self.block_replacement {
+			std::future::pending::<()>().await;
+		}
+		Ok(Arc::new(RotatingTransport {
+			first,
+			read: AtomicBool::new(false),
+			fail_status: self.fail_status,
+		}))
+	}
+}
+
+struct RotatingTransport {
+	first: bool,
+	read: AtomicBool,
+	fail_status: bool,
+}
+
+#[async_trait]
+impl ActivationTransport for RotatingTransport {
+	fn rotation_due(&self) -> bool {
+		self.first && self.read.load(Ordering::Acquire)
+	}
+	fn disconnected(&self) -> bool {
+		false
+	}
+	fn connected(&self) -> bool {
+		true
+	}
+	async fn publish(&self, _: &Envelope, _: i64) -> Result<Publish> {
+		Err(unexpected())
+	}
+	async fn status(&self) -> Result<StreamStatus> {
+		self.read.store(true, Ordering::Release);
+		if !self.first && self.fail_status {
+			return Err(activation::unavailable());
+		}
+		Ok(StreamStatus {
+			position: StreamPosition {
+				created: if self.first {
+					"2026-10-04T00:00:00Z"
+				} else {
+					"2026-10-05T00:00:00Z"
+				}
+				.parse()
+				.unwrap(),
+				first_sequence: if self.first { 80 } else { 1 },
+			},
+			messages: 0,
+			bytes: 0,
+			oldest: None,
+			consumer_pending: None,
+		})
+	}
+	async fn fetch(&self) -> Result<Option<Box<dyn ActivationDelivery>>> {
+		Err(unexpected())
+	}
+}
+
+async fn publisher_slot(runtime: Arc<Runtime>, stopping: watch::Receiver<bool>) {
+	let drains = Arc::new(aidash_application::task_group::RunDrains::new());
+	let slot = drains.service_slot("activation");
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(runtime.run(child, stopping))
+			})
+			.await
+			.unwrap()
+			.unwrap();
+		},
+	))
+	.await;
+}
+
+#[rstest]
+#[case::recreated(false, false, Some(1))]
+#[case::no_position(true, false, None)]
+#[case::stalled_replacement(false, true, None)]
+#[tokio::test(start_paused = true)]
+async fn rotation_refreshes_position_and_never_blocks_shutdown(
+	repository: Repository,
+	#[case] fail_status: bool,
+	#[case] block_replacement: bool,
+	#[case] expected: Option<u64>,
+) {
+	let mut runtime = driver(&repository);
+	let rotation = Arc::new(Rotation {
+		block_replacement,
+		connections: AtomicUsize::new(0),
+		fail_status,
+	});
+	Arc::get_mut(&mut runtime).unwrap().connector = rotation.clone();
+	let (stop, stopping) = watch::channel(false);
+	let publisher = publisher_slot(runtime, stopping);
+	let observe = async {
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		stop.send_replace(true);
+	};
+	tokio::time::timeout(Duration::from_secs(2), async {
+		tokio::join!(publisher, observe);
+	})
+	.await
+	.expect("shutdown must cancel a stalled certificate replacement");
+	assert_eq!(rotation.connections.load(Ordering::Acquire), 2);
+	let positions = repository.0.positions.lock().unwrap();
+	assert_eq!(positions[0].map(|p| p.first_sequence), Some(80));
+	if block_replacement {
+		assert_eq!(positions.len(), 1);
+	} else {
+		assert_eq!(positions[1].map(|p| p.first_sequence), expected);
+	}
 }

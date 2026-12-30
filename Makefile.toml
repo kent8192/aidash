@@ -73,7 +73,6 @@ dependencies = [
   "k8s-build-backend",
   "k8s-build-frontend",
   "k8s-load",
-  "k8s-apply-infra",
   "k8s-helm",
   "k8s-restart-server",
   "k8s-restart-worker",
@@ -129,7 +128,7 @@ args = [
   "-f",
   "deploy/postgres/Dockerfile",
   "-t",
-  "aidash-postgres:17-pg-jsonschema-0.3.4",
+  "aidash-postgres:17-pgvector-0.8.7",
   ".",
 ]
 
@@ -162,24 +161,11 @@ args = [
   "load",
   "docker-image",
   "aidash-nats:2.12.15",
-  "aidash-postgres:17-pg-jsonschema-0.3.4",
+  "aidash-postgres:17-pgvector-0.8.7",
   "aidash:local",
   "aidash-frontend:local",
   "--name",
   "aidash-local",
-]
-
-[tasks.k8s-apply-infra]
-private = true
-command = "kubectl"
-args = [
-  "--kubeconfig",
-  "private/local-k8s/kubeconfig",
-  "-n",
-  "aidash-local",
-  "apply",
-  "-f",
-  "deploy/local-k8s/infra.yaml",
 ]
 
 [tasks.k8s-helm]
@@ -200,12 +186,6 @@ args = [
   "deployment.id=aidash://node-a",
   "--set-string",
   "existingSecret=aidash-local-app",
-  "--set-string",
-  "memoryRecovery.existingClaim=aidash-memory-recovery",
-  "--set-string",
-  "memoryRecovery.directory=/var/lib/aidash/memory-recovery/home",
-  "--set-string",
-  "memoryRecovery.subPath=home",
   "--set-string",
   "image.repository=aidash",
   "--set-string",

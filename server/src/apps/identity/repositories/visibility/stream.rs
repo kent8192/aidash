@@ -1,6 +1,9 @@
 //! Unlocked idle snapshots and locked stream pages preserve the original SQL.
 use super::{Reads, projection::event_scope};
-use crate::{Result as NativeResult, apps::identity::services::thread::Threads};
+use crate::{
+	Result as NativeResult,
+	apps::identity::services::thread::{StreamCheck, Threads},
+};
 use aidash_application::{
 	Result,
 	ports::authorization::{
@@ -18,6 +21,7 @@ use serde_json::Value;
 use uuid::Uuid;
 pub(crate) struct Authority<'a> {
 	pub(crate) threads: &'a Threads,
+	pub(crate) check: StreamCheck,
 }
 #[async_trait]
 impl StreamAuthorityStore for Authority<'_> {
@@ -45,11 +49,15 @@ impl StreamAuthorityStore for Authority<'_> {
 	fn now(&self) -> chrono::DateTime<chrono::Utc> {
 		chrono::Utc::now()
 	}
-	async fn current(&self, thread: Option<Uuid>) -> Result<Option<AuthorityRecord>> {
+	async fn current(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Option<Uuid>,
+	) -> Result<Option<AuthorityRecord>> {
 		let result: NativeResult<Option<AuthorityRecord>> = async {
 			self.threads
 				.identity
-				.check_binding(&self.threads.store.pool)
+				.check_binding(outside, &self.threads.store.pool)
 				.await?;
 			struct Current {
 				revision: i64,
@@ -191,7 +199,7 @@ impl StreamAuthorityStore for Authority<'_> {
 						self.threads
 							.store
 							.pool
-							.in_scope(&self.threads.identity.tenancy()?),
+							.in_scope_with(outside, &self.threads.identity.tenancy()?),
 					)
 					.await?;
 			if let Some(current) = &current {
@@ -199,18 +207,25 @@ impl StreamAuthorityStore for Authority<'_> {
 					revision: current.revision,
 					bundle: serde_json::from_value(current.document.clone())?,
 				};
-				self.threads
-					.store
-					.pool
-					.atomic(&self.threads.identity.tenancy()?, async |tx| {
-						crate::authorization::identity::require_live_subject(
-							tx,
-							&snapshot,
-							&self.threads.identity.subject,
-						)
-						.await
-					})
-					.await?;
+				// Even a transaction with no Nodes checks the Visibility Epoch.
+				// Keep the transaction on validation errors to preserve error ordering.
+				let subject = &self.threads.identity.subject;
+				let skip = self.check == StreamCheck::Idle
+					&& !crate::database::visibility::required()
+					&& crate::authorization::identity::subject_nodes(&snapshot, subject)
+						.is_ok_and(|nodes| nodes.is_empty());
+				if !skip {
+					self.threads
+						.store
+						.pool
+						.atomic_with(outside, &self.threads.identity.tenancy()?, async |tx| {
+							crate::authorization::identity::require_live_subject(
+								tx, &snapshot, subject,
+							)
+							.await
+						})
+						.await?;
+				}
 			}
 			if let Some(current) = &current
 				&& current.mapping_id.is_some()
@@ -351,5 +366,82 @@ impl StreamSession for Reads<'_> {
 		}
 		.await;
 		result.map_err(Into::into)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{StreamCheck, Threads};
+	use crate::{
+		apps::{
+			execution::{
+				models::event_records::publication::SETTING,
+				test_database::{DatabaseFixture, database},
+			},
+			workspaces::repositories::topology::test_fixtures::FixtureEnv,
+		},
+		database::{test_root, visibility::VisibilityEpoch},
+		egress_tests::statements::recorded,
+	};
+	use aidash_application::task_group::{ExpectedVisibilityEpoch, scope_expected_epoch};
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn idle_user_stream_skips_only_the_epoch_free_node_transaction(
+		#[future] database: DatabaseFixture,
+	) {
+		// Arrange a Tenant-wide User with a live credential and no Node.
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "acme").await;
+		let threads = Threads {
+			store: env.store,
+			identity: env.alice,
+		};
+		let transactions = async |check| {
+			let (result, sql) = recorded(test_root(async |outside| {
+				threads.stream_authority(outside, None, check).await
+			}))
+			.await;
+			result.unwrap();
+			// Each transaction checks for pending events once before commit.
+			sql.iter()
+				.filter(|s| s.contains("current_setting(") && s.contains(SETTING))
+				.count()
+		};
+
+		// Act
+		let open = transactions(StreamCheck::Open).await;
+		let idle = transactions(StreamCheck::Idle).await;
+		let epoch = crate::database::test_root(async |outside| {
+			VisibilityEpoch::begin_for(outside, &threads.store, "sse").await
+		})
+		.await
+		.unwrap()
+		.commit_epoch();
+		let (checked, stale) = scope_expected_epoch(
+			ExpectedVisibilityEpoch(epoch),
+			transactions(StreamCheck::Idle),
+		)
+		.await;
+
+		// Assert both the Binding and credential still get fresh snapshots.
+		assert_eq!(idle, 2);
+		assert_eq!(open, idle + 1);
+		assert!(!stale);
+		assert_eq!(checked, open);
+		test_root(async |outside| {
+			env.authorization
+				.revoke_credential(outside, &env.tenant, threads.identity.credential_id)
+				.await
+		})
+		.await
+		.unwrap();
+		assert!(matches!(
+			test_root(async |outside| threads
+				.stream_authority(outside, None, StreamCheck::Idle)
+				.await)
+			.await,
+			Err(crate::Error::Unauthorized)
+		));
 	}
 }

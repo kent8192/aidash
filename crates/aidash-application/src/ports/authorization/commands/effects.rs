@@ -17,12 +17,39 @@ pub struct WriteContext<'a> {
 	pub key: &'a str,
 	pub admission: Uuid,
 }
+
+/// Whether a delegated or assigned Task Model is an explicit override or an
+/// inherited fallback that applies only when the locked Task has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskModelSelection {
+	/// Explicitly chosen by the caller; replaces any existing selection on an OPEN Task.
+	Explicit(aidash_domain::TaskModel),
+	/// Inherited fallback; fills the Task only when its locked `task_model` is still `None`.
+	Inherited(aidash_domain::TaskModel),
+}
+
+impl TaskModelSelection {
+	pub fn model(&self) -> &aidash_domain::TaskModel {
+		match self {
+			Self::Explicit(model) | Self::Inherited(model) => model,
+		}
+	}
+
+	pub fn is_inherited(&self) -> bool {
+		matches!(self, Self::Inherited(_))
+	}
+
+	pub fn resolve<'a>(
+		&'a self,
+		current: Option<&'a aidash_domain::TaskModel>,
+	) -> &'a aidash_domain::TaskModel {
+		match self {
+			Self::Explicit(model) => model,
+			Self::Inherited(model) => current.unwrap_or(model),
+		}
+	}
+}
 pub enum Effect<'a> {
-	Connection {
-		owner: &'a crate::oauth_connections::Owner,
-		call: &'a aidash_domain::identity::commands::connections::ConnectionCall,
-		list: bool,
-	},
 	HumanRequest {
 		kind: &'a str,
 		prompt: &'a str,
@@ -45,6 +72,7 @@ pub enum Effect<'a> {
 	},
 	GoalVerdict {
 		verdict: &'a aidash_domain::goal::VerdictRecord,
+		revision: aidash_domain::goal::scope::GoalRevision,
 	},
 	Complete {
 		completion: &'a Completion,
@@ -63,7 +91,7 @@ pub enum Effect<'a> {
 		task: &'a NewTask,
 	},
 	Delegate {
-		task_model: Option<aidash_domain::TaskModel>,
+		task_model: Option<TaskModelSelection>,
 		child: Uuid,
 		agent: &'a EntityRef,
 	},
@@ -134,6 +162,10 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
 	async fn thread(&mut self, id: Uuid) -> Result<Resource>;
+	async fn judgment_target(
+		&mut self,
+		task: Uuid,
+	) -> Result<(Option<String>, aidash_domain::goal::scope::GoalRevision)>;
 
 	async fn snapshot(&mut self, thread: Uuid) -> Result<Value>;
 	/// `exclude_run` leaves that Run's own events out of the view (#942).

@@ -25,9 +25,16 @@ variable "cluster" {
     workload_pool  = string
     node_locations = optional(list(string))
     subnetwork     = optional(string)
-    // Zones whose pool stays at zero nodes until the first zone is lost.
-    standby_zones = optional(list(string), [])
   })
+}
+variable "cloudsql" {
+  description = "Cloud SQL for PostgreSQL 17 instance hosting this environment's logical database and IAM users (ADR 0277)."
+  type = object({
+    instance_name   = string
+    connection_name = string
+    private_ip      = optional(string)
+  })
+  default = null
 }
 variable "environment" {
   type = object({

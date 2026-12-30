@@ -15,7 +15,6 @@ import { classifyFilePreview } from "../src/file-preview/preview-kind.ts";
 import { SpreadsheetPreviewError } from "../src/file-preview/spreadsheet-types.ts";
 import { parseXlsx } from "../src/file-preview/xlsx.ts";
 import { resolveRelativeFilePath } from "../src/file-preview/relative-path.ts";
-import { previewTicketErrorKey } from "../src/capabilities/preview-errors.ts";
 import { remotePreviewUrl } from "../src/capabilities/remote-preview-url.ts";
 
 test("a remote File preview opens only H's vouched one-time ticket", () => {
@@ -69,6 +68,11 @@ test("the dispatcher chooses a renderer from the media type and extension", () =
     ],
     ["page.html", "text/html", "preview-domain"],
     ["paper.pdf", "application/pdf", "preview-domain"],
+    ["report.html", "application/pdf", "preview-domain"],
+    ["report.pdf", "text/html", "preview-domain"],
+    ["report.PDF", "application/octet-stream", "preview-domain"],
+    ["index.html", "application/octet-stream", "preview-domain"],
+    ["file.bin", "application/octet-stream", "unsupported"],
     ["page.htm", "text/plain", "preview-domain"],
     ["notes.txt", "text/plain", "unsupported"],
     ["archive.zip", "", "unsupported"],
@@ -302,61 +306,4 @@ test("Markdown image paths resolve inside the file root", () => {
     null,
   );
   assert.equal(resolveRelativeFilePath("docs/readme.md", "img\\a.png"), null);
-});
-
-test("preview ticket failures map to actionable states", () => {
-  assert.equal(
-    previewTicketErrorKey({ status: 403, message: "denied" }),
-    "filePreviewNoAccessNow",
-  );
-  assert.equal(
-    previewTicketErrorKey({ status: 404, message: "gone" }),
-    "filePreviewVersionReleased",
-  );
-  assert.equal(
-    previewTicketErrorKey({ status: 413, message: "too large" }),
-    "filePreviewVersionTooLarge",
-  );
-  assert.equal(
-    previewTicketErrorKey({ status: 503, message: "later" }),
-    "filePreviewPreviewUnavailable",
-  );
-  assert.equal(
-    previewTicketErrorKey({
-      status: 409,
-      message: "FILE_VERSION_TOO_LARGE",
-    }),
-    "filePreviewVersionTooLarge",
-  );
-  assert.equal(
-    previewTicketErrorKey(new Error("network")),
-    "filePreviewTicketError",
-  );
-});
-
-test("fallback chooses PDF or HTML from the declared type or filename", async () => {
-  const { filePreviewFallback } = await import(
-    "../src/capabilities/file-preview-fallback.ts"
-  );
-  assert.equal(
-    filePreviewFallback("report.html", "application/pdf", false),
-    "pdf",
-  );
-  assert.equal(filePreviewFallback("report.pdf", "text/html", false), "html");
-  assert.equal(
-    filePreviewFallback("report.pdf", "application/pdf", true),
-    null,
-  );
-  assert.equal(
-    filePreviewFallback("report.PDF", "application/octet-stream", false),
-    "pdf",
-  );
-  assert.equal(
-    filePreviewFallback("index.html", "application/octet-stream", false),
-    "html",
-  );
-  assert.equal(
-    filePreviewFallback("file.bin", "application/octet-stream", false),
-    null,
-  );
 });

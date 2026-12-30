@@ -3,10 +3,10 @@
 //! part of its consent surface changed before its approval carries (ADR 0033,
 //! ADR 0103, ADR 0128).
 #![allow(clippy::disallowed_methods)] // Fixtures read rows outside a tenancy scope.
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod support;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as support;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 
 use aidash_server::apps::registry::models::Definition;
 use reinhardt::db::orm::Model;
@@ -99,12 +99,14 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 	let app = endpoint.await;
 	let registrar = tenant_subject(&app, "registrar").await;
 	let tenant = aidash_domain::tenancy::TenantName::new("endpoint").unwrap();
-	let seeded = app
-		.runtime
-		.registry
-		.list(&tenant, &Default::default())
-		.await
-		.unwrap();
+	let seeded = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.list(outside, &tenant, &Default::default())
+			.await
+	})
+	.await
+	.unwrap();
 
 	// Act + Assert: metadata is checked before any kind-specific rule.
 	let mut unsupported = definition("widget", "domain-widget", "1.0.0", json!({}));
@@ -195,18 +197,7 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 			"duplicate Binding target",
 		),
 		(
-			agent_config(
-				Some({
-					let mut binding = tool_binding("aidash.workspace_read", "1.1.0");
-					binding["exposure"] = json!("eager");
-					binding
-				}),
-				json!([]),
-			),
-			"Binding exposure requires the deferred@1 policy",
-		),
-		(
-			agent_config(Some(skill_binding()), json!(["skill_read"])),
+			agent_config(Some(skill_binding()), json!(["skill_asset_read"])),
 			"bound Skills require Skill support tools",
 		),
 		(
@@ -323,7 +314,7 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 	refused(
 		&registrar,
 		&definition("agent", "domain-agent-invalid", "1.0.0", budgets),
-		"deferred exposure budgets are out of range",
+		"metadata_bytes",
 	)
 	.await;
 
@@ -662,11 +653,13 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 
 	// Assert: every refusal above left the Registry and its events untouched.
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.registry
-			.list(&tenant, &Default::default())
-			.await
-			.unwrap(),
+			.list(outside, &tenant, &Default::default())
+			.await)
+		.await
+		.unwrap(),
 		seeded
 	);
 	let definitions = Definition::objects()
@@ -733,12 +726,14 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 		assert_eq!(created["kind"], entry["kind"]);
 	}
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.registry
-			.list(&tenant, &Default::default())
-			.await
-			.unwrap()
-			.len(),
+			.list(outside, &tenant, &Default::default())
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		seeded.len() + 6
 	);
 }

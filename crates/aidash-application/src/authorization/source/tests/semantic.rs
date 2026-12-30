@@ -204,7 +204,7 @@ async fn explicit_home_participant_uses_the_executors_builtin_memory_only() {
 		result.native().unwrap().participant.bank.participant,
 		Some(participant)
 	);
-	assert_eq!(scope.reads, vec!["index", "entry", "native", "lineage"]);
+	assert_eq!(scope.reads, vec!["native", "index", "entry", "lineage"]);
 }
 
 #[tokio::test]

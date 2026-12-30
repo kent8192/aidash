@@ -1,11 +1,13 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::upstream_fixtures;
 use futures_util::FutureExt;
 use http::Method;
 use upstream_fixtures::reply;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 async fn administrator_bearer(app: &common::TestApplication) -> String {
 	let f = app
@@ -547,6 +549,26 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 		"/api/dashboard/registrations/{}/approve",
 		fresh["id"].as_str().unwrap()
 	);
+	// A missing group leaves the registration pending for a corrected approval.
+	let (status, refusal) = call(
+		&app,
+		"POST",
+		&path,
+		false,
+		false,
+		None,
+		true,
+		json!({"tenant":"acme","subject":"new-user","groups":["absent"]}),
+	)
+	.await;
+	assert_eq!(status, 400, "{refusal}");
+	let message = refusal.to_string();
+	assert!(
+		message.contains("Tenant acme has no group absent in its policy"),
+		"{message}"
+	);
+	assert!(message.contains("then approve again"), "{message}");
+	assert!(message.contains("docs/authorization.md"), "{message}");
 	let (status, mapping) = call(
 		&app,
 		"POST",
@@ -850,11 +872,8 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 			json!({"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Browser management fixture","bindings":[],"remove_default":[]}),
 		),
 	] {
-		agent = Some(federation
-			.registry
-			.register(acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Browser management fixture"},"schema":{},"config":config})).unwrap())
-			.await
-			.unwrap());
+		agent = Some(crate::common::register_entry(&federation
+			.registry, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Browser management fixture"},"schema":{},"config":config})).unwrap()).await);
 	}
 	let run = common::local_run(&federation.store, &acme, &task, &agent.unwrap()).await;
 	let run_management = format!("/api/executions/{}/management", run.id);
@@ -875,12 +894,13 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 		"restoring the route must retain CSRF enforcement"
 	);
 	assert_eq!(
-		federation
+		test_root(async |outside| federation
 			.store
-			.inspect_run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.control,
+			.inspect_run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.control,
 		aidash_server::domain::RunControl::Active
 	);
 	// The ordinary control route refuses the browser administrator outright.
@@ -923,12 +943,13 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 		assert_eq!(body["outcome"], "accepted");
 		assert_eq!(body["operation_id"], key);
 		assert_eq!(
-			federation
+			test_root(async |outside| federation
 				.store
-				.inspect_run(&TEST_FIXTURE, run.id)
-				.await
-				.unwrap()
-				.control,
+				.inspect_run(outside, &TEST_FIXTURE, run.id)
+				.await)
+			.await
+			.unwrap()
+			.control,
 			expected
 		);
 	}
@@ -1505,10 +1526,13 @@ async fn common_authority_stops_new_operations_without_coupling_durable_credenti
 		.execute(fixture.federation.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	let credential = Authorization {
-		pool: fixture.federation.store.pool.clone(),
-	}
-	.issue_credential(tenant, subject, 3600, "deployment_administrator")
+	let credential = test_root(async |outside| {
+		Authorization {
+			pool: fixture.federation.store.pool.clone(),
+		}
+		.issue_credential(outside, tenant, subject, 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap();
 	let update = Query::update()
@@ -2030,7 +2054,11 @@ async fn google_session_never_adopts_an_existing_personal_tenant(
 			.unwrap();
 		assert_eq!(rows, 0, "{table}");
 	}
-	let after = authorization.snapshot(&tenant).await.unwrap();
+	let after = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, &tenant).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(after.revision, before.revision);
 	assert_eq!(
 		serde_json::to_value(after.bundle).unwrap(),
@@ -2102,7 +2130,11 @@ async fn google_session_does_not_restore_revoked_personal_authority(
 			);
 		}
 		"subject" => {
-			let mut policy = authorization.snapshot(tenant).await.unwrap();
+			let mut policy = aidash_server::database::test_root(async |outside| {
+				authorization.snapshot(outside, tenant).await
+			})
+			.await
+			.unwrap();
 			policy.bundle.subjects.get_mut("owner").unwrap().enabled = false;
 			authorization
 				.replace(
@@ -2135,7 +2167,11 @@ async fn google_session_does_not_restore_revoked_personal_authority(
 		}
 		_ => unreachable!(),
 	}
-	let policy_before = authorization.snapshot(tenant).await.unwrap();
+	let policy_before = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, tenant).await
+	})
+	.await
+	.unwrap();
 	// Act: repeated session requests must not create fresh authority around revocation.
 	for _ in 0..2 {
 		let (status, resumed) = call(
@@ -2203,7 +2239,11 @@ async fn google_session_does_not_restore_revoked_personal_authority(
 			.unwrap();
 		assert_eq!(rows, 1, "{table}");
 	}
-	let policy_after = authorization.snapshot(tenant).await.unwrap();
+	let policy_after = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, tenant).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(policy_after.revision, policy_before.revision);
 	assert_eq!(
 		serde_json::to_value(policy_after.bundle).unwrap(),

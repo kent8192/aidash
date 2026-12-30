@@ -7,11 +7,13 @@ use super::{
 		phase2::{self, fences},
 		version,
 	},
+	memory_edit,
 };
 use crate::{
 	Error, Result,
 	apps::{
-		identity::models::{AuthorizationExecution, AuthorizationRunOutput},
+		drives::models::{DriveEntriesRow, DriveRunReadsRow, DriveVersionsRow},
+		identity::models::{AuthorizationExecution, AuthorizationRunOutput, AuthorizationRunRead},
 		knowledge::models::memory_documents::{
 			MemoryDocument, MemoryDocumentVersion, MemoryRevocationFence, MemorySharingGrant,
 			MemorySource,
@@ -43,8 +45,8 @@ use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::{associations::ForeignKeyField, orm::Model},
 	query::{
-		Alias, BinOper, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, types::PgBinOper,
+		Alias, BinOper, ColumnRef, Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query,
+		QueryStatementBuilder, SimpleExpr, types::PgBinOper,
 	},
 };
 use serde_json::{Value, json};
@@ -420,6 +422,7 @@ async fn check_provenance_source(
 	actor_subject: &str,
 	target_scope: &MemoryScope,
 	prov: &ProvenanceRef,
+	lost_sources: &BTreeSet<Uuid>,
 ) -> Result<(bool, bool, bool)> {
 	// Returns (has_restricted, has_unavailable, exceeds_target_scope).
 	let row = lock_order::late::query_optional(
@@ -446,7 +449,8 @@ async fn check_provenance_source(
 	let meta: Value = row.try_get("metadata")?;
 	let restricted =
 		meta["third_party_restricted"] == true || meta["origin"]["third_party_restricted"] == true;
-	let mut unavailable = do_not_relearn || status == "revoked";
+	let mut unavailable =
+		do_not_relearn || status == "revoked" || lost_sources.contains(&prov.source_id);
 	let mut exceeds = false;
 	if let Some(grant_id) = prov.grant_id {
 		let grant = lock_order::late::query_optional(
@@ -483,10 +487,14 @@ async fn check_provenance_source(
 				}
 			}
 		}
+	} else if scope_kind == "personal" {
+		// The requester's own publishable memory may be promoted. What someone
+		// else wrote, or a Run learned from a restricted input, may not.
+		exceeds = !memory_edit::may_travel(tx, tenant, actor_subject, *prov, target_scope).await?;
 	} else {
 		// Ungranted inherited sources must stay within their own origin scope
-		// ceiling: e.g. Personal or Node-A memory cannot be promoted into a
-		// broader Tenant or different Node-B scope without an explicit grant.
+		// ceiling: e.g. Node-A memory cannot be promoted into a broader Tenant
+		// or different Node-B scope without an explicit grant.
 		let origin_node = meta["origin"]["scope"]["node"]
 			.as_str()
 			.or_else(|| meta["node"].as_str());
@@ -537,6 +545,138 @@ async fn table_exists(tx: &mut Tx, table: &str) -> Result<bool> {
 	.is_some())
 }
 
+/// Collect all `memory_sources` IDs reachable from `root_run_id` without
+/// taking row locks, so callers can evaluate live Thread access (rank 1560)
+/// before `inspect_run_dependencies` locks `memory_documents` / `memory_sources`
+/// (ADR 0256).
+pub(crate) async fn collect_run_source_ids(
+	tx: &mut Tx,
+	tenant: &str,
+	root_run_id: Uuid,
+	canonical_source_id: Uuid,
+) -> Result<BTreeSet<Uuid>> {
+	let mut source_ids = BTreeSet::from([canonical_source_id]);
+	let mut queue = VecDeque::from([root_run_id]);
+	let mut visited = BTreeSet::from([root_run_id]);
+	let has_doc_reads = table_exists(tx, "memory_document_reads").await?;
+	let has_remote_doc_reads = table_exists(tx, "memory_remote_document_reads").await?;
+
+	while let Some(cur_run_id) = queue.pop_front() {
+		let Some(_) = load_run(tx, tenant, cur_run_id).await? else {
+			continue;
+		};
+		// orm-query-exception: JSONB path extraction on metadata.origin.origin_run_id
+		let run_sources = native::query(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from("memory_sources")
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(
+					Expr::col("metadata")
+						.binary(
+							BinOper::PgOperator(PgBinOper::JsonGetPathAsText),
+							Expr::value("{origin,origin_run_id}"),
+						)
+						.eq(cur_run_id.to_string()),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **tx)
+		.await?;
+		for src in run_sources {
+			source_ids.insert(src.try_get("id")?);
+		}
+
+		let auth_reads = AuthorizationRunRead::for_run(&mut **tx, cur_run_id).await?;
+		for (read_thread, resource_kind, resource_id) in auth_reads {
+			let mut producers = AuthorizationRunOutput::producers(
+				&mut **tx,
+				read_thread,
+				&resource_kind,
+				resource_id,
+			)
+			.await?;
+			match resource_kind.as_str() {
+				"run" => producers.push(resource_id),
+				"task" => producers.extend(
+					AuthorizationExecution::source_run_for_task(&mut **tx, resource_id).await?,
+				),
+				_ => {}
+			}
+			for producer in producers {
+				if visited.insert(producer) && visited.len() <= MAX_RUN_WALK {
+					queue.push_back(producer);
+				}
+			}
+		}
+
+		let drive_reads = DriveRunReadsRow::objects()
+			.filter(DriveRunReadsRow::field_tenant().eq(tenant))
+			.filter(DriveRunReadsRow::field_run_id().eq(cur_run_id))
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(FrameworkError::from)?;
+		for row in drive_reads {
+			let Some(entry) = DriveEntriesRow::objects()
+				.filter(DriveEntriesRow::field_tenant().eq(tenant))
+				.filter(DriveEntriesRow::field_id().eq(row.entry_id))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(FrameworkError::from)?
+				.into_iter()
+				.next()
+			else {
+				continue;
+			};
+			let producer_run = DriveVersionsRow::objects()
+				.filter(DriveVersionsRow::field_tenant().eq(tenant))
+				.filter(DriveVersionsRow::field_drive_id().eq(entry.drive_id))
+				.filter(DriveVersionsRow::field_version().eq(entry.added_in_version))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(FrameworkError::from)?
+				.into_iter()
+				.next()
+				.and_then(|v| v.run_id);
+			if let Some(producer) = producer_run
+				&& visited.insert(producer)
+				&& visited.len() <= MAX_RUN_WALK
+			{
+				queue.push_back(producer);
+			}
+		}
+
+		for (enabled, table, key) in [
+			(has_doc_reads, "memory_document_reads", "run_id"),
+			(
+				has_remote_doc_reads,
+				"memory_remote_document_reads",
+				"grant_id",
+			),
+		] {
+			if !enabled {
+				continue;
+			}
+			let reads = native::query(
+				&Query::select()
+					.column(Alias::new("provenance"))
+					.from(Alias::new(table))
+					.and_where(Expr::col("tenant").eq(tenant))
+					.and_where(Expr::col(key).eq(Expr::value(cur_run_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_all(&mut **tx)
+			.await?;
+			for row in reads {
+				let provs: Vec<ProvenanceRef> =
+					serde_json::from_value(row.try_get::<Value>("provenance")?)?;
+				source_ids.extend(provs.into_iter().map(|p| p.source_id));
+			}
+		}
+	}
+	Ok(source_ids)
+}
+
 /// Inspect ALL read dependencies of a Run (and transitively any producer Runs
 /// referenced through `authorization_run_reads` or `drive_versions.run_id`).
 /// Fail-closed: any restricted, revoked, cross-scope, or unverifiable read
@@ -548,6 +688,7 @@ pub(crate) async fn inspect_run_dependencies(
 	source_thread_id: Uuid,
 	root_run_id: Uuid,
 	target_scope: &MemoryScope,
+	lost_sources: &BTreeSet<Uuid>,
 ) -> Result<DependencyReport> {
 	let mut blocked = BTreeSet::new();
 	let mut inherited = Sources::new();
@@ -564,9 +705,10 @@ pub(crate) async fn inspect_run_dependencies(
 		let is_transitive = cur_run_id != root_run_id;
 
 		// 1. Check existing memory_sources tied to this Run.
+		// orm-query-exception: JSONB path extraction on metadata.origin.origin_run_id
 		let run_sources = native::query(
 			&Query::select()
-				.columns(["do_not_relearn", "status", "metadata"])
+				.columns(["id", "do_not_relearn", "status", "metadata"])
 				.from("memory_sources")
 				.and_where(Expr::col("tenant").eq(tenant))
 				.and_where(
@@ -582,11 +724,13 @@ pub(crate) async fn inspect_run_dependencies(
 		.fetch_all(&mut **tx)
 		.await?;
 		for src in run_sources {
+			let id: Uuid = src.try_get("id")?;
 			let do_not_relearn: bool = src.try_get("do_not_relearn")?;
 			let status: String = src.try_get("status")?;
 			let meta: Value = src.try_get("metadata")?;
 			if do_not_relearn
 				|| status == "revoked"
+				|| lost_sources.contains(&id)
 				|| meta["third_party_restricted"] == true
 				|| meta["origin"]["third_party_restricted"] == true
 			{
@@ -793,9 +937,15 @@ pub(crate) async fn inspect_run_dependencies(
 				};
 				let mut exceeds_grant = false;
 				for prov in &provs {
-					let (r, u, e) =
-						check_provenance_source(tx, tenant, actor_subject, target_scope, prov)
-							.await?;
+					let (r, u, e) = check_provenance_source(
+						tx,
+						tenant,
+						actor_subject,
+						target_scope,
+						prov,
+						lost_sources,
+					)
+					.await?;
 					has_restricted |= r;
 					has_unavailable |= u;
 					exceeds_grant |= e;
@@ -1002,16 +1152,54 @@ pub(crate) async fn write_promotion(
 		return Err(Error::Conflict("memory source revision changed".into()));
 	}
 
-	// Ensure the Personal original Episode exists so revoking a shared grant
-	// always leaves an intact Personal record.
-	if input.ctx.existing_episode.is_none() {
-		let personal_path = DocumentPath::parse(&format!("episodes/{source_id}.md"))?;
-		let mut personal_doc = Address {
-			tenant: input.tenant,
-			scope: &personal_scope,
-			path: &personal_path,
-		}
-		.row(
+	// Hold the sources before looking up grants, including on replay. Unshare
+	// takes the source exclusively before it withdraws any of its grants.
+	let mut personal_refs = input.inherited_provenance.clone();
+	personal_refs.insert(ProvenanceRef {
+		source_id,
+		source_revision,
+		grant_id: None,
+	});
+	if !phase2::admit(
+		tx,
+		input.tenant,
+		&personal_refs,
+		Some(input.actor_subject),
+		true,
+	)
+	.await?
+	{
+		return Err(Error::Invalid(
+			aidash_domain::memory::promotion::format_blocked_error(&BTreeSet::from([
+				PromotionBlockReason::SourceRevokedOrRestricted,
+			])),
+		));
+	}
+
+	// Two promotions can both have observed a missing original or grant.
+	// Serialize by the common source ID, including across target scopes,
+	// and read the winner's committed rows after acquiring the lock.
+	lock_order::advisory_xact(
+		&mut **tx,
+		lock_order::LockResource::AdvisoryMemoryPromotion,
+		lock_order::LockKey::Uuid(source_id),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("memory-promotion:{source_id}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await?;
+	let personal_path = DocumentPath::parse(&format!("episodes/{source_id}.md"))?;
+	let personal = Address {
+		tenant: input.tenant,
+		scope: &personal_scope,
+		path: &personal_path,
+	};
+	if input.ctx.existing_episode.is_none() && personal.load(&mut **tx).await?.is_none() {
+		let mut personal_doc = personal.row(
 			DocumentKind::Episode,
 			input.title,
 			&input.ctx.candidate_markdown,
@@ -1025,27 +1213,6 @@ pub(crate) async fn write_promotion(
 		});
 		meta["topic"] = json!(phase2::topic(&meta));
 		personal_doc.metadata = meta.into();
-		let mut personal_refs = input.inherited_provenance.clone();
-		personal_refs.insert(ProvenanceRef {
-			source_id,
-			source_revision,
-			grant_id: None,
-		});
-		if !phase2::admit(
-			tx,
-			input.tenant,
-			&personal_refs,
-			Some(input.actor_subject),
-			true,
-		)
-		.await?
-		{
-			return Err(Error::Invalid(
-				aidash_domain::memory::promotion::format_blocked_error(&BTreeSet::from([
-					PromotionBlockReason::SourceRevokedOrRestricted,
-				])),
-			));
-		}
 		MemoryDocument::objects()
 			.insert_with_executor(&mut **tx, &personal_doc)
 			.await
@@ -1080,7 +1247,9 @@ pub(crate) async fn write_promotion(
 				.map_err(FrameworkError::from)?
 				.pop()
 			{
-				if existing.granted_by != input.actor_subject
+				if existing.source_id != source_id
+					|| existing.source_revision != source_revision
+					|| existing.granted_by != input.actor_subject
 					|| existing.scope_kind != target_scope_kind
 					|| existing.node != target_node
 				{
@@ -1092,21 +1261,36 @@ pub(crate) async fn write_promotion(
 					));
 				}
 				let virtual_path = format!("episodes/promoted-{}.md", existing.id);
-				let doc = MemoryDocument::objects()
-					.filter(MemoryDocument::field_tenant().eq(input.tenant))
-					.filter(MemoryDocument::field_virtual_path().eq(virtual_path.clone()))
-					.filter(MemoryDocument::field_revoked().eq(false))
-					.all_with_executor(&mut **tx)
-					.await
-					.map_err(FrameworkError::from)?
-					.pop();
-				let topic = doc
-					.as_ref()
-					.and_then(|d| d.metadata.0["topic"].as_str().map(str::to_owned))
-					.unwrap_or_else(|| phase2::topic(&json!({"domain": [input.topic_domain]})));
+				let path = DocumentPath::parse(&virtual_path)?;
+				let doc = Address {
+					tenant: input.tenant,
+					scope: input.target_scope,
+					path: &path,
+				}
+				.load(&mut **tx)
+				.await?
+				.ok_or_else(|| Error::Conflict("promoted episode unavailable".into()))?;
+				// Phase 2 marks an Episode processed and assigns its topic path.
+				// Compare the reviewed domain, not that derived path.
+				let meta = &doc.metadata.0;
+				if doc.doc_kind != "episode"
+					|| meta["promoted_grant_id"] != json!(existing.id)
+					|| meta["promotion_source_kind"] != input.ctx.source_kind
+					|| meta["promotion_source_id"] != json!(input.ctx.source_key_uuid)
+					|| meta["promotion_idempotency_key"] != key
+					|| doc.title != input.title
+					|| doc.body != input.markdown
+					|| meta["domain"][0] != input.topic_domain
+				{
+					return Err(Error::Conflict("promotion idempotency key conflict".into()));
+				}
+				let topic = meta["topic"]
+					.as_str()
+					.map(str::to_owned)
+					.unwrap_or_else(|| phase2::topic(meta));
 				return Ok(PromotionWriteOutcome {
 					grant: existing,
-					document_id: doc.map(|d| d.id),
+					document_id: Some(doc.id),
 					virtual_path,
 					topic,
 					reused: true,
@@ -1142,7 +1326,9 @@ pub(crate) async fn write_promotion(
 		source_revision,
 		grant_id: Some(grant_id),
 	});
-	if !phase2::admit(tx, input.tenant, &refs, Some(input.actor_subject), true).await? {
+	// All sources in these refs are already held by the original's admission.
+	// Recheck the new grant without reacquiring sources after the promotion lock.
+	if !phase2::admit(tx, input.tenant, &refs, Some(input.actor_subject), false).await? {
 		return Err(Error::Invalid(
 			aidash_domain::memory::promotion::format_blocked_error(&BTreeSet::from([
 				PromotionBlockReason::MemoryDocumentSourceUnavailable,

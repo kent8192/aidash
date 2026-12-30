@@ -1467,6 +1467,15 @@ fn admission_refusal(
 	if refused.0 == hyper::StatusCode::SERVICE_UNAVAILABLE {
 		let cause = error.to_string().replace(token, "[token]");
 		failures.internal("admission", None, &cause);
+	} else if refused.0 == hyper::StatusCode::FORBIDDEN
+		&& let Some(failures) = failures.due("admission_forbidden")
+	{
+		tracing::warn!(
+			kind = "admission_forbidden",
+			failures,
+			status = 403,
+			"Egress connection admission refused"
+		);
 	}
 	refused
 }
@@ -2040,6 +2049,7 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
+			services: None,
 		}
 	}
 
@@ -2666,36 +2676,6 @@ mod tests {
 			self.0.notify_many_hosts(id, hosts).await
 		}
 	}
-	#[tokio::test(start_paused = true)]
-	async fn revoked_credential_closes_an_existing_tunnel() {
-		let settings = test_settings();
-		let scopes = Arc::new(RevokedCredential(
-			Arc::new(MemoryScopes::new("token".into(), settings.clone())),
-			std::sync::atomic::AtomicBool::new(false),
-			std::sync::atomic::AtomicBool::new(false),
-		));
-		let (_client, gateway_client) = tokio::io::duplex(64);
-		let (gateway_server, _server) = tokio::io::duplex(64);
-		let (_stop, receiver) = tokio::sync::watch::channel(false);
-		let task = tokio::spawn(super::tunnel_controlled(
-			gateway_client,
-			gateway_server,
-			scopes.clone(),
-			settings,
-			"token".into(),
-			"registry.npmjs.org".into(),
-			super::TunnelReports::default(),
-			receiver,
-		));
-		tokio::task::yield_now().await;
-		scopes.1.store(true, Ordering::SeqCst);
-		tokio::time::advance(std::time::Duration::from_secs(5)).await;
-		let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
-			.await
-			.expect("revoked credential must close the tunnel")
-			.unwrap();
-		assert!(result.2.is_err());
-	}
 
 	#[tokio::test(start_paused = true)]
 	async fn narrowing_allowlist_closes_an_existing_tunnel() {
@@ -2849,6 +2829,7 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
+			services: None,
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings.clone()));
 		let (mut client, gateway_client) = tokio::io::duplex(32);
@@ -3071,6 +3052,7 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
+			services: None,
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings));
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3389,6 +3371,7 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: true,
 			tunnel_limits: Default::default(),
+			services: None,
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings));
 		let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3824,6 +3807,7 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
+			services: None,
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings.clone()));
 		let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3919,6 +3903,7 @@ mod tests {
 	struct FaultyScopes {
 		memory: Arc<MemoryScopes>,
 		resolve_fails: bool,
+		credential_revoked: bool,
 		debit_fails: bool,
 		/// The number of debits still to fail before the store answers again.
 		debit_failures: std::sync::atomic::AtomicU32,
@@ -3935,6 +3920,7 @@ mod tests {
 			Self {
 				memory: Arc::new(MemoryScopes::new(CREDENTIAL.into(), settings.clone())),
 				resolve_fails: false,
+				credential_revoked: false,
 				debit_fails: false,
 				debit_failures: Default::default(),
 				debit_targets: Default::default(),
@@ -3948,6 +3934,11 @@ mod tests {
 	#[async_trait::async_trait]
 	impl EgressScopes for FaultyScopes {
 		async fn resolve(&self, c: &str) -> aidash_application::Result<ScopeSettings> {
+			if self.credential_revoked {
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
+			}
 			if self.resolve_fails {
 				return Err(aidash_application::Error::upstream(
 					Service::Egress,
@@ -4433,6 +4424,31 @@ mod tests {
 			observed.count(r#"aidash_egress_refused_total{reason="egress_unavailable"}"#),
 			1
 		);
+	}
+
+	#[tokio::test]
+	async fn revoked_credentials_are_observable_without_a_connection_record() {
+		let observed = super::super::tests::Observed::start();
+		let mut scopes = FaultyScopes::new(&test_settings());
+		scopes.credential_revoked = true;
+		let scopes = Arc::new(scopes);
+		let response = proxy_response(
+			scopes.clone(),
+			format!("CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\nProxy-Authorization: Bearer {CREDENTIAL}\r\nConnection: close\r\n\r\n"),
+		).await;
+		assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+		assert_eq!(
+			observed.count(r#"aidash_egress_refused_total{reason="egress_forbidden"}"#),
+			1
+		);
+		let logs = observed.logs();
+		assert_eq!(
+			lines_at(&logs, "WARN", "admission_forbidden").len(),
+			1,
+			"{logs}"
+		);
+		assert_private(&logs);
+		assert!(scopes.memory.records().is_empty());
 	}
 
 	#[tokio::test]

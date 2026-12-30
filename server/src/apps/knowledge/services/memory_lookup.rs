@@ -4,7 +4,10 @@ use crate::apps::{
 	identity::{
 		models::AuthorizationThread, repositories::execution_settings, services::execution,
 	},
-	knowledge::repositories::memory_lookup::{self as db, Reader},
+	knowledge::repositories::{
+		memory_lookup::{self as db, Reader},
+		recovery::object_store::with_step_memo,
+	},
 };
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_domain::{
@@ -57,7 +60,7 @@ async fn switches<'a>(
 	}) {
 		Some(entry) => Some((
 			&entry.identity,
-			serde_json::from_value(entry.definition.config.clone())?,
+			AgentBindings::from_stored(entry.definition.config.clone())?,
 		)),
 		None => None,
 	};
@@ -65,43 +68,49 @@ async fn switches<'a>(
 }
 
 pub(crate) async fn local(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	run: &Run,
 	request: Lookup,
 	ere: Option<Ere>,
 ) -> Result<Data> {
-	let mut access = execution::required_access_for_run(store, &run.metadata(), true).await?;
-	let result = async {
-		execution::memory_run_check(&mut access, &run.metadata()).await?;
-		if document_lookup_disabled(
-			&mut **access.tx,
-			&access.identity.tenant,
-			run.context.binding_snapshot.as_deref(),
-		)
-		.await?
-		{
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotGranted,
-			));
+	with_step_memo(async {
+		let mut access =
+			execution::required_access_for_run(outside, store, &run.metadata(), true).await?;
+		let result = async {
+			execution::memory_run_check(&mut access, &run.metadata()).await?;
+			let tenant = access.identity.tenant.clone();
+			if document_lookup_disabled(
+				&mut **access.tx,
+				&tenant,
+				run.context.binding_snapshot.as_deref(),
+			)
+			.await?
+			{
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
+			}
+			let personal = if request.target().0 == Scope::Personal {
+				Some(owner(&mut access, run.thread_id).await?)
+			} else {
+				None
+			};
+			execute(
+				&mut access,
+				Reader::Run(run.id),
+				&run.node,
+				personal,
+				true,
+				request,
+				ere,
+			)
+			.await
 		}
-		let personal = if request.target().0 == Scope::Personal {
-			Some(owner(&mut access, run.thread_id).await?)
-		} else {
-			None
-		};
-		execute(
-			&mut access,
-			Reader::Run(run.id),
-			&run.node,
-			personal,
-			true,
-			request,
-			ere,
-		)
-		.await
-	}
-	.await;
-	access.finish(result).await
+		.await;
+		access.finish(result).await
+	})
+	.await
 }
 
 async fn owner(access: &mut Access, thread: Uuid) -> Result<PersonalOwner> {
@@ -154,31 +163,35 @@ pub(crate) async fn remote(
 	request: Lookup,
 	ere: Option<Ere>,
 ) -> Result<Data> {
-	let mut lease = crate::semantic::service::Lease::Inherited(access);
-	let binding = super::remote_memory::tools::binding(store, &mut lease, grant).await?;
-	let bank = binding.write_bank();
-	if !binding
-		.read_banks()
-		.iter()
-		.any(|source| source.bank == *bank)
-	{
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotGranted,
-		));
-	}
-	for action in ["memory.read", "memory.disclose"] {
-		crate::apps::knowledge::repositories::units::authorize(&mut lease, bank, action).await?;
-	}
-	let home = NodeAddress::parse(&bank.home)?;
-	execute(
-		access,
-		Reader::Grant(grant),
-		&home.node,
-		Some(participant(bank)?),
-		reads_shared(&binding),
-		request,
-		ere,
-	)
+	with_step_memo(async {
+		let mut lease = crate::semantic::service::Lease::Inherited(access);
+		let binding = super::remote_memory::tools::binding(store, &mut lease, grant).await?;
+		let bank = binding.write_bank();
+		if !binding
+			.read_banks()
+			.iter()
+			.any(|source| source.bank == *bank)
+		{
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
+		}
+		for action in ["memory.read", "memory.disclose"] {
+			crate::apps::knowledge::repositories::units::authorize(&mut lease, bank, action)
+				.await?;
+		}
+		let home = NodeAddress::parse(&bank.home)?;
+		execute(
+			access,
+			Reader::Grant(grant),
+			&home.node,
+			Some(participant(bank)?),
+			reads_shared(&binding),
+			request,
+			ere,
+		)
+		.await
+	})
 	.await
 }
 
@@ -237,24 +250,27 @@ pub(crate) async fn visible(
 	reader: Reader,
 	remote: Option<&aidash_domain::memory::Bank>,
 ) -> Result<bool> {
-	let tenant = access.identity.tenant.clone();
-	let reads = db::reads(&mut **access.tx, &tenant, reader).await?;
-	let mut refs = Vec::new();
-	for (scope, id, revision, sources) in &reads {
-		let recorded = !sources.is_empty();
-		if !scope_allowed(access, reader, remote, scope).await?
-			|| !db::active(&mut **access.tx, &tenant, scope, *id, *revision, recorded).await?
-		{
-			return Ok(false);
+	with_step_memo(async {
+		let tenant = access.identity.tenant.clone();
+		let reads = db::reads(&mut **access.tx, &tenant, reader).await?;
+		let mut refs = Vec::new();
+		for (scope, id, revision, sources) in &reads {
+			let recorded = !sources.is_empty();
+			if !scope_allowed(access, reader, remote, scope).await?
+				|| !db::active(&mut **access.tx, &tenant, scope, *id, *revision, recorded).await?
+			{
+				return Ok(false);
+			}
+			refs.extend(sources.iter().copied());
 		}
-		refs.extend(sources.iter().copied());
-	}
-	let authority = live::LiveSources::default()
-		.authority(access, &refs)
-		.await?;
-	Ok(reads
-		.iter()
-		.all(|(scope, _, _, sources)| authority.permits(&access.subjects, Some(scope), sources)))
+		let authority = live::LiveSources::default()
+			.authority(access, &refs)
+			.await?;
+		Ok(reads.iter().all(|(scope, _, _, sources)| {
+			authority.permits(&access.subjects, Some(scope), sources)
+		}))
+	})
+	.await
 }
 
 fn normalize(s: &str, sensitive: bool) -> String {
@@ -334,7 +350,7 @@ pub(crate) async fn execute(
 		))?),
 	};
 	let mut terms = Vec::new();
-	let mut expanded = None;
+	let mut patterns = Vec::new();
 	let (cursor, limit) = match &mut request {
 		Lookup::Read(_) => (None, 1),
 		Lookup::List(p) => (p.cursor.take(), PAGE),
@@ -346,15 +362,24 @@ pub(crate) async fn execute(
 			}
 			if !p.regex {
 				let term = normalize(&p.query, p.case_sensitive);
-				let (synonyms, query) = db::glossary(&mut **access.tx, &tenant, &term).await?;
+				let synonyms = db::glossary(&mut **access.tx, &tenant, &term).await?;
 				terms.push(term);
 				terms.extend(
 					synonyms
 						.iter()
 						.filter(|v| !v.is_empty())
-						.map(|v| normalize(v, p.case_sensitive)),
+						.map(|v| normalize(v, p.case_sensitive))
+						.take(31),
 				);
-				expanded = query;
+				if !p.query.is_empty() {
+					patterns.push(p.query.clone());
+				}
+				for candidate in terms.iter().chain(synonyms.iter()) {
+					if !candidate.is_empty() && !patterns.contains(candidate) && patterns.len() < 32
+					{
+						patterns.push(candidate.clone());
+					}
+				}
 			}
 			(p.cursor.take(), p.limit.unwrap_or(PAGE))
 		}
@@ -392,7 +417,7 @@ pub(crate) async fn execute(
 		&request,
 		generation,
 		after,
-		expanded.as_deref(),
+		&patterns,
 	)
 	.await?;
 	let mut entries = Vec::new();

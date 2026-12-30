@@ -1,5 +1,6 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 
 #[rstest::rstest]
 #[tokio::test]
@@ -489,6 +490,59 @@ fn outage(runs: &[Uuid], due: Time) -> State {
 		}),
 		release: None,
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn one_outage_read_counts_open_and_releasing_runs(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let pool = database.pool().await;
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			assert!(sample(outside, &pool).await.unwrap().is_empty());
+			let now = Utc::now();
+			let mut mixed = outage(&[Uuid::new_v4(), Uuid::new_v4()], now);
+			let mut releasing = State::default();
+			for state in [&mut mixed, &mut releasing] {
+				state.release = Some(ProviderRelease::new(
+					now,
+					BTreeSet::from([Uuid::new_v4()]),
+					None,
+				));
+			}
+			let recent = outage(&[Uuid::new_v4()], now + Duration::minutes(2));
+			let runner = outage(&[Uuid::new_v4()], now);
+			for (kind, key, saved) in [
+				("Provider", "mixed", mixed),
+				("Provider", "releasing", releasing),
+				("Provider", "recent", recent),
+				("Runner", "runner", runner),
+			] {
+				Gate::new(&pool, "acme", kind, &[key], Uuid::new_v4())
+					.change(outside, |state| *state = saved)
+					.await
+					.unwrap();
+			}
+
+			let (samples, sql) =
+				crate::egress_tests::statements::recorded(sample(outside, &pool)).await;
+			let samples = samples.unwrap();
+			assert_eq!(
+				sql.iter()
+					.filter(|s| s.contains("dependency_outages"))
+					.count(),
+				1
+			);
+			let provider = &samples["Provider"];
+			assert_eq!(provider.open, 2);
+			assert_eq!(provider.oldest, Some(now - Duration::minutes(10)));
+			assert_eq!(provider.waiting["unavailable"], 3);
+			assert_eq!(provider.parked, 5);
+			assert_eq!(samples["Runner"].parked, 1);
+		},
+	))
+	.await;
 }
 
 fn turn_of(state: &State, run: Uuid, now: Time) -> OutageTurn {

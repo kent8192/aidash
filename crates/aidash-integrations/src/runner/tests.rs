@@ -47,7 +47,10 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
             Json(json!({"operation_id":body["operation_id"],"scratch_space_id":SPACE,"run_id":"run-a","status":"queued","background":true}))
         }))
         .route(&task_route("pods/stop"), post(|| async { (StatusCode::CONFLICT, Json(json!({"code":"termination_unconfirmed","message":"guard unavailable"}))) }))
-        .route(&task_route("pods/delete"), post(|| async { Json(json!({"deleted":false})) }))
+        .route(&task_route("pods/delete"), post(|Json(body): Json<Value>| async move {
+            let valid = asked(body) == json!({"scratch_space_id":SPACE,"pod_generation":1});
+            Json(json!({"gone":valid}))
+        }))
         .route(&task_route("runs/cancel"), post(|Json(body): Json<Value>| async move {
             assert_eq!(asked(body), json!({"scratch_space_id":SPACE,"run_id":"run-a"}));
             Json(json!({"cancelled_waiting":true}))
@@ -197,14 +200,20 @@ async fn payload_bearer_header_and_per_request_credential_rotation_are_preserved
 	assert_eq!(peers.len(), 2);
 	assert_ne!(peers[0], peers[1]);
 }
+mod legacy_reference;
+
 /// The refusals the Runner's own tests reproduce, in `runner/fixtures/`.
-#[tokio::test]
-async fn every_shared_refusal_is_read_by_its_code() {
-	let cases: Vec<Value> = serde_json::from_str(include_str!(concat!(
+pub(super) fn shared_refusals() -> Vec<Value> {
+	serde_json::from_str(include_str!(concat!(
 		env!("CARGO_MANIFEST_DIR"),
 		"/../../runner/fixtures/runner-refusals.json"
 	)))
-	.unwrap();
+	.unwrap()
+}
+
+#[tokio::test]
+async fn every_shared_refusal_is_read_by_its_code() {
+	let cases = shared_refusals();
 	// The job is gone, and the caller decides what that means for its work.
 	let observed = [
 		"document_job_unknown",
@@ -256,6 +265,50 @@ async fn every_shared_refusal_is_read_by_its_code() {
 	))
 	.await;
 }
+/// A cutover collision on any Document endpoint returns HTTP 503 `pod_unavailable`,
+/// which the transport must classify as `PodUnavailable` and never as absent (#2222).
+#[tokio::test]
+async fn a_503_pod_unavailable_on_document_endpoints_is_not_classified_as_absent() {
+	let app = Router::new().fallback(|| async {
+		(
+			StatusCode::SERVICE_UNAVAILABLE,
+			Json(json!({"code":"pod_unavailable","message":"pod unavailable"})),
+		)
+	});
+	let (_server, client, _keys) = serve(app).await;
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			for (method, path, body) in [
+				("GET", "/v2/document-jobs/one", None),
+				("POST", "/v2/document-jobs/one/cancel", Some(json!({}))),
+				("POST", "/v2/document-jobs", Some(json!({}))),
+				(
+					"POST",
+					"/v2/document-jobs/one/ack",
+					Some(json!({"result_digest":"proof"})),
+				),
+				(
+					"GET",
+					"/v2/document-jobs/one/files/extracted.txt?offset=0",
+					None,
+				),
+			] {
+				let error = client
+					.request(outside, method, path, body.as_ref())
+					.await
+					.unwrap_err();
+				assert_eq!(
+					error.runner_code(),
+					Some(&ExecutionPodErrorCode::PodUnavailable),
+					"{method} {path}: {error:?}"
+				);
+			}
+		},
+	))
+	.await;
+}
+
 /// An External Agent job is cancelled like a Document job.
 #[tokio::test]
 async fn a_cancel_of_an_unknown_external_agent_job_observes_its_absence() {
@@ -428,8 +481,11 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 		operation_id: "op".into(),
 		scratch_space_id: SPACE.to_string(),
 		run_id: "run-a".into(),
-		code: "sleep 10".into(),
+		code: aidash_application::ports::capabilities::execution_pod::CommandCode::Script(
+			"sleep 10".into(),
+		),
 		expected_session_id: None,
+		duty_thread_id: None,
 		cwd: None,
 		timeout_seconds: None,
 		background: true,
@@ -449,7 +505,7 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 			assert!(
 				matches!(client.stop(outside, &SPACE.to_string()).await, Err(ExecutionPodError::Remote { code, message, .. }) if code == ExecutionPodErrorCode::TerminationUnconfirmed && message == "guard unavailable")
 			);
-			assert!(client.delete(outside, &SPACE.to_string()).await.is_err());
+			client.delete(outside, &SPACE.to_string()).await.unwrap();
 		},
 	))
 	.await;
@@ -974,6 +1030,21 @@ async fn permanent_control_routes_remain_available() {
 
 #[test]
 fn runner_request_timeouts_match_route_budgets() {
+	let upload = json!({"seconds": 600, "chunk": {"offset": 0, "data": "YQ=="}});
+	for path in ["/v2/document-jobs", "/v2/journal-eval/sessions/one/query"] {
+		assert_eq!(
+			request_timeout(path, Some(&upload)),
+			Duration::from_secs(840)
+		);
+		assert_eq!(
+			request_timeout(path, Some(&json!({"seconds": 600}))),
+			Duration::from_secs(30)
+		);
+	}
+	assert_eq!(
+		request_timeout("/v2/document-jobs/one/cancel", Some(&upload)),
+		Duration::from_secs(30)
+	);
 	for (path, seconds) in [
 		("/v2/pods/health", 1900),
 		("/v2/allocations", 30),
@@ -987,9 +1058,49 @@ fn runner_request_timeouts_match_route_budgets() {
 		("/v1/health", 10),
 	] {
 		assert_eq!(
-			request_timeout(path),
+			request_timeout(path, None),
 			Duration::from_secs(seconds),
 			"{path}"
 		);
+	}
+}
+
+#[tokio::test]
+async fn a_layer_release_requires_a_positive_receipt() {
+	use aidash_application::ports::capabilities::runner::layer_release;
+	let binding = fixture::task_pod(SPACE).placement;
+	let body = layer_release(SPACE, Some("claim-a"), binding.fence.task_generation);
+	for (reply, confirmed) in [
+		(json!({"gone":true}), true),
+		(json!({"released":true}), true),
+		(json!({"released":false}), false),
+		(json!({"deleted":true}), false),
+		(json!({"gone":true,"released":true}), false),
+	] {
+		let app = Router::new().route(
+			&task_route("layer/release"),
+			post({
+				let reply = reply.clone();
+				move |Json(request): Json<Value>| async move {
+					assert_eq!(
+						asked(request),
+						json!({"scratch_space_id":SPACE,"task_generation":1,"claim_uid":"claim-a"})
+					);
+					Json(reply)
+				}
+			}),
+		);
+		let (_server, client, _keys) = serve(app).await;
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					client
+						.lifecycle_call(outside, "/v2/layer/release", &body, &binding)
+						.await
+				},
+			))
+			.await;
+		assert_eq!(result.is_ok(), confirmed, "{reply}: {result:?}");
 	}
 }

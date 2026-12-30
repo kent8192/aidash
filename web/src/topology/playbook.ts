@@ -2,8 +2,14 @@
 // in the Registry. A Playbook holds several Tasks in Task Plan form, each with
 // its own team written as seats. This module is pure: it parses, checks, and
 // turns seats into placeholders so the existing Topology checks can run.
-import { checkDocument } from "./edit-model.ts";
-import type { LoadBalancing, Link, Topology, Member } from "./document.ts";
+import { checkDocument, validDuty } from "./edit-model.ts";
+import type {
+  DocumentDuty,
+  LoadBalancing,
+  Link,
+  Topology,
+  Member,
+} from "./document.ts";
 
 export const MAX_DOCUMENT_BYTES = 1024 * 1024;
 export const DESCRIPTION_MAX = 4000;
@@ -45,6 +51,7 @@ export type PlaybookTopology = {
   exit_points: string[];
   why_entry_exit: string;
   load_balancing?: LoadBalancing[];
+  duties?: DocumentDuty[];
 };
 export type Confirmation = "conductor" | { exit_point: string };
 export type TaskDependency = {
@@ -150,6 +157,9 @@ function editableTopology(value: unknown): PlaybookTopology | null {
     ...(Array.isArray(value.load_balancing)
       ? { load_balancing: value.load_balancing as LoadBalancing[] }
       : {}),
+    ...(Array.isArray(value.duties)
+      ? { duties: value.duties.filter(validDuty) }
+      : {}),
   };
 }
 
@@ -197,16 +207,6 @@ export function editablePlaybook(value: unknown): Playbook | null {
       : {}),
     tasks,
   };
-}
-
-/** Parse a Playbook file, refusing anything over 1 MiB before parsing. */
-export function decodePlaybook(source: string): Playbook | null {
-  if (bytes(source) > MAX_DOCUMENT_BYTES) return null;
-  try {
-    return editablePlaybook(JSON.parse(source));
-  } catch {
-    return null;
-  }
 }
 
 const add = (
@@ -320,6 +320,7 @@ export function playbookTopology(task: PlaybookTask): Topology {
     exit_points: team.exit_points,
     why_entry_exit: team.why_entry_exit,
     ...(team.load_balancing ? { load_balancing: team.load_balancing } : {}),
+    ...(team.duties ? { duties: team.duties } : {}),
   };
 }
 
@@ -512,47 +513,25 @@ export function openSeats(playbook: Playbook): [string, string][] {
   );
 }
 
-/** Each seat's instruction for a Task, by seat id. */
-export function seatInstructions(
+/** The `task/duty` key the server reads (#1659), each id written as a JSON
+ *  Pointer token so that no two pairs share a key. */
+function dutyKey(task: string, duty: string): string {
+  const token = (id: string) => id.replaceAll("~", "~0").replaceAll("/", "~1");
+  return token(task) + "/" + token(duty);
+}
+
+/** The standing Duties a Playbook leaves for whoever uses it to choose. */
+export function openDuties(
   playbook: Playbook,
-  taskId: string,
-): Record<string, string> {
-  const task = playbook.tasks.find((candidate) => candidate.id === taskId);
-  return Object.fromEntries(
-    (task?.topology?.participants ?? [])
-      .filter((seat) => seat.instruction?.trim())
-      .map((seat) => [seat.id, seat.instruction!.trim()]),
+): { key: string; duty: DocumentDuty & { kind: "standing" } }[] {
+  return playbook.tasks.flatMap((task) =>
+    (task.topology?.duties ?? []).flatMap((duty) =>
+      duty.kind === "standing" && !duty.duty
+        ? [{ key: dutyKey(task.id, duty.id), duty }]
+        : [],
+    ),
   );
 }
-
-const builtinAgents = new Map<string, string>([
-  ["aidash.general-assistant", "1.0.0"],
-  ["aidash.researcher", "1.0.0"],
-  ["aidash.developer", "1.0.0"],
-  ["aidash.code-reviewer", "1.0.0"],
-  ["aidash.data-analyst", "1.0.0"],
-  ["aidash.document-maker", "1.0.0"],
-  ["aidash.writer-translator", "1.0.0"],
-  ["aidash.secretary", "1.0.0"],
-]);
-
-/** A Built-in Agent is one of the release-owned Agents at its version. */
-export function isBuiltinAgent(id: string, version?: string): boolean {
-  const pinned = builtinAgents.get(id);
-  return version ? pinned === version : pinned !== undefined;
-}
-
-/** An omitted version and `latest` mean the same, so neither names one. */
-export function splitRef(ref: string): { id: string; version?: string } {
-  const at = ref.lastIndexOf("@");
-  if (at <= 0) return { id: ref };
-  const id = ref.slice(0, at);
-  const version = ref.slice(at + 1);
-  return version === "latest" ? { id } : { id, version };
-}
-
-/** `latest` never selects a pre-release such as `1.0.0-rc.1`. */
-const isStable = (version: string) => !version.split("+")[0].includes("-");
 
 /** The recommended Agents this Playbook names. */
 export function recommendedAgents(playbook: Playbook): string[] {
@@ -562,33 +541,6 @@ export function recommendedAgents(playbook: Playbook): string[] {
       if (seat.kind === "agent" && seat.ref?.trim()) refs.add(seat.ref.trim());
   return [...refs].sort();
 }
-
-/** Agents a Playbook needs that this Registry neither has nor ships. */
-export function missingAgents(
-  playbook: Playbook,
-  registry: readonly { id: string; version: string; kind: string }[],
-): string[] {
-  return recommendedAgents(playbook).filter((ref) => {
-    const { id, version } = splitRef(ref);
-    if (isBuiltinAgent(id, version)) return false;
-    return !registry.some(
-      (entry) =>
-        entry.kind === "agent" &&
-        entry.id === id &&
-        (version === undefined
-          ? isStable(entry.version)
-          : entry.version === version),
-    );
-  });
-}
-
-/** A damaged file or a Playbook the rules refuse. */
-export type PlaybookFileProblem =
-  | { kind: "invalid"; message: string }
-  | { kind: "missing_agents"; agents: string[] };
-export type PlaybookFileReading =
-  | { ok: true; file: PlaybookFile; violations: Violation[] }
-  | { ok: false; problem: PlaybookFileProblem };
 
 /** A file the browser can read; missing Agents are left to the server. */
 export type PlaybookUpload =
@@ -656,7 +608,10 @@ function invalidUploadPath(
             team.load_balancing,
             path + "/topology/load_balancing",
             record,
-          ));
+          )) ??
+      (team.duties === undefined
+        ? undefined
+        : invalidList(team.duties, path + "/topology/duties", validDuty));
     if (invalid) return invalid;
     if (!Array.isArray(team.participants))
       return path + "/topology/participants";
@@ -747,25 +702,6 @@ export function reviewDocument(value: unknown): Playbook | null {
   if (!doc || playbookViolations(doc, bytes(JSON.stringify(value))).length)
     return null;
   return value as Playbook;
-}
-
-/** Read one Playbook file, including the Agents the Registry lacks. */
-export function readPlaybookFile(
-  source: string,
-  registry: readonly { id: string; version: string; kind: string }[],
-): PlaybookFileReading {
-  const upload = readPlaybookUpload(source);
-  if (!upload.ok)
-    return { ok: false, problem: { kind: "invalid", message: upload.message } };
-  if (upload.violations.length)
-    return { ok: true, file: upload.file, violations: upload.violations };
-  const missing = missingAgents(upload.file.config, registry);
-  if (missing.length)
-    return {
-      ok: false,
-      problem: { kind: "missing_agents", agents: missing },
-    };
-  return { ok: true, file: upload.file, violations: [] };
 }
 
 function playbookFile(

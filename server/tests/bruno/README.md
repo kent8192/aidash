@@ -24,8 +24,9 @@ administrator.
 The harness starts the compiled `manage server` custom command with isolated settings and
 a unique empty PostgreSQL database. It uses the normal Reinhardt bootstrap and
 migrations. Federation routes only prove that the boundary refuses what it cannot
-verify, because a Federation token is signed for its exact request. NATS and PostgreSQL are real services. A local RS256 OIDC issuer is
-the external protocol fixture; it validates the authorization code, redirect
+verify, because a Federation token is signed for its exact request. The internal ACP
+routes likewise only prove that nothing but an Operation token is admitted. NATS and
+PostgreSQL are real services. A local RS256 OIDC issuer is the external protocol fixture; it validates the authorization code, redirect
 URI and S256 PKCE verifier. No application endpoint or repository is mocked.
 
 From the workspace root, after the implementation is ready for verification:
@@ -71,8 +72,8 @@ requests cannot be replaced by a duplicate.
 After an intentional native contract change, save the unfiltered `manage showurls`
 output and the normal `manage openapi` JSON from the same qualified Community
 build. Keep the build/source identity with those artifacts. Public OpenAPI is
-not a complete transport inventory: internal Federation and static HEAD routes
-still come from `showurls`. The catalog adapter only reads these saved files;
+not a complete transport inventory: internal Federation and ACP routes and static HEAD
+routes still come from `showurls`. The catalog adapter only reads these saved files;
 it never launches a command, connects to a service or inspects application source.
 From the workspace root, using your own saved paths:
 
@@ -95,6 +96,13 @@ stable ordering. Only transitively referenced native schema
 components are retained, with JSON response schemas keyed by their documented
 status. Non-public routes retain reviewed transport metadata without carrying
 forward stale payload schemas.
+
+The ordered `routes` refer to OpenAPI schema names. The `components` table maps
+each name to the SHA-256 digest of a body in `definitions`. The renderer follows
+the same references as the exporter to restore each response's own definitions.
+If the same name denotes different bodies or a response has extra aliases, the
+catalog keeps explicit name maps on each response. The exporter also accepts a
+legacy array as metadata input.
 
 Then generate the ordinary Bruno requests with
 `python3 scripts/bruno_contracts.py`. This renderer writes the request files

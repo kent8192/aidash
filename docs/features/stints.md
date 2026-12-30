@@ -61,16 +61,15 @@ woken Agent continues where it slept.
 
 ## Limits
 
-Runs have no step limit; an Agent definition's `max_steps` is accepted for
-stored definitions and ignored. Other limits on one Agent were widened with
-Stints:
+Runs have no step limit. The Registry rejects `max_steps` and `tool_parallelism`
+in Agent definitions. Each process sets its own limit for
+[parallel read batches](parallel-read-batches.md).
 
 | Limit                                                    | Value                                                                                         |
 | -------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | Command Time Limit                                       | 10 minutes by default; a Deployment's capability profile may raise `maximum_seconds` to a day |
 | Consecutive Lease Recoveries before a Crash Loop Failure | 5 by default; a Tenant may set 1 to 20 in its execution settings (`tenant.update`)            |
 | Waits for an approval (`approval_seconds`)               | 7 days by default; a Deployment may set up to 30 days                                         |
-| An Agent definition's Tool Parallelism                   | up to 64                                                                                      |
 
 ## Names
 

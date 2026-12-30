@@ -6,30 +6,35 @@ call outside a batch keeps the sequential path.
 
 ## Enabling
 
-Two ceilings must both exceed one:
+Set `AIDASH_TOOL_PARALLELISM` in the environment of each server or worker
+process that executes Runs. The default of `1` keeps calls sequential.
+Values from `2` through `4` enable batching. To allow up to four concurrent
+batched calls, set the variable before starting the process.
 
-- **Run ceiling**: the Agent definition's `tool_parallelism`, 1–16, default 1.
-  It is fixed with the Run's Binding snapshot, so editing the Agent never
-  changes a Run that has already started.
-- **Process ceiling**: `AIDASH_TOOL_PARALLELISM`, 1–4, default 1. All workers in
-  one server or worker process share it; each replica has its own. A batched
-  call holds its share of the ceiling, and one database connection, until its
-  result is recorded. Step Admission counts one connection for each call beyond
-  the first when it admits a step (ADR 0153), and startup rejects a ceiling at
-  which one step does not fit the database pool.
+```sh
+export AIDASH_TOOL_PARALLELISM=4
+```
+
+Existing Agents need no changes. The Registry rejects `tool_parallelism`
+in an Agent definition. For a new Agent, a minimal `config` with a registered
+model looks like this.
 
 ```json
 {
-  "schema_version": 1,
   "model": { "id": "model", "version": "1.0.0" },
-  "instructions": "Research the working files.",
-  "tool_parallelism": 4
+  "instructions": "Research the working files."
 }
 ```
 
-A Tool Batch runs at most min(Run ceiling, process ceiling) calls at once. Calls
-wait their turn for process capacity, and a call never holds capacity while
-waiting for more.
+All workers in one process share its slots across Runs. Each replica has
+its own slots. A batched call waits for one slot and holds it until its
+result is recorded. The server's fixed internal Run ceiling of 64 is above
+every supported process setting.
+
+[Step Admission](../operations/database.md#step-admission) counts one
+database connection per concurrent call plus one for the Run's authority
+lease (ADR 0153). At `4` the Work pool must fit at least five connections
+for one step, or startup fails.
 
 In a fleet that still runs workers built before the persisted-state capability
 gate, keep `AIDASH_TOOL_PARALLELISM` at 1 until every worker is upgraded
@@ -74,7 +79,7 @@ model's order and stops before the first call that:
   derived from its arguments;
 - conflicts with a claim already in the batch (exclusive access to the same
   resource);
-- would exceed either ceiling; or
+- would exceed the process ceiling, or
 - could not fit the request budget if every earlier call in the batch returned
   its estimated worst-case result.
 

@@ -135,14 +135,6 @@ pub async fn latest_visible_events_counted(
 		unconfirmed,
 	})
 }
-pub async fn latest_visible_messages(
-	scope: &mut dyn ThreadProjection,
-	thread: Uuid,
-) -> Result<Vec<Message>> {
-	latest_visible_messages_counted(scope, thread)
-		.await
-		.map(|(messages, _)| messages)
-}
 /// The latest visible messages and the messages left out because a Node did not answer (#770).
 pub async fn latest_visible_messages_counted(
 	scope: &mut dyn ThreadProjection,
@@ -225,7 +217,7 @@ pub async fn snapshot_untracked(
 		}
 	}
 	snapshot.tasks = tasks;
-	// Each message was judged by `latest_visible_messages` and is judged again
+	// Each message was judged by `latest_visible_messages_counted` and is judged again
 	// here. Messages dropped by the first pass are not in the list, so a message
 	// dropped now, because a Node stopped answering in between, is counted once.
 	let mut messages = vec![];

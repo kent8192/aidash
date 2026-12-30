@@ -93,20 +93,22 @@ fn capture_id(layer: &TaskLayer, checkpoint: CheckpointKey) -> Uuid {
 /// it the Layer must still name the same versions, or the snapshot is asked
 /// again from a fresh read.
 pub(super) async fn pin_inputs(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	layer: &TaskLayer,
 	fence: ExecutionFence,
 ) -> Result<()> {
 	let mut tx = store
 		.control_pool
-		.begin(&aidash_application::tenancy::TenancyScope::tenant(
-			&layer.tenant,
-		)?)
+		.begin_with(
+			outside,
+			&aidash_application::tenancy::TenancyScope::tenant(&layer.tenant)?,
+		)
 		.await?;
-	locks::space(&mut *tx, &layer.tenant, layer.scratch_space_id).await?;
+	locks::space(&mut **tx, &layer.tenant, layer.scratch_space_id).await?;
 	let unchanged = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(layer.id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()

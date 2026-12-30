@@ -1,4 +1,5 @@
 //! Sandbox management shares current draft authority and the existing admission/stop transactions.
+use crate::ports::ScopeValue;
 use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	identity::Principal,
@@ -11,7 +12,6 @@ use aidash_domain::{
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 /// Who acts on a test approval: the Subject, and the person behind it when the
 /// request came through that person's browser session.
@@ -80,7 +80,7 @@ pub trait SandboxRepository: Send + Sync {
 		work: SandboxScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	/// This is the original atomic payload purge and abandoned-active-slot cleanup.
-	async fn purge(&self) -> Result<u64>;
+	async fn purge(&self, outside: &mut crate::OutsideTx) -> Result<u64>;
 }
 
 pub async fn with_sandbox<'o, T: Send + 'static>(
@@ -90,24 +90,17 @@ pub async fn with_sandbox<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = Arc::new(Mutex::new(None::<T>));
-	let slot_for_work = Arc::clone(&slot);
+	let result = ScopeValue::new("sandbox scope slot", "sandbox scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_scope(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("sandbox scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("sandbox scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("sandbox scope lost its value".into()))
+	result.take()
 }
 
 pub mod dispatch;

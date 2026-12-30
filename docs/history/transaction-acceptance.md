@@ -1,6 +1,6 @@
 # FR-TX-001 transaction evidence register
 
-Status: implementation and focused acceptance evidence, **not complete release acceptance**. Issue [#40](https://github.com/kent8192/aidash/issues/40) remains open. The [accepted design](../design/2026-09-28-transaction-acceptance.md) is the requirements baseline, and the [transaction contract](../transactions.md) describes implemented behavior.
+This historical register records focused acceptance evidence collected for [Issue #40](https://github.com/kent8192/aidash/issues/40) in September 2026. The [accepted design at that revision](https://github.com/kent8192/aidash/blob/d4cf0cf1ed316b7ce58260cc71d0a1456715fe3e/docs/design/2026-09-28-transaction-acceptance.md) gives the original requirements. The results below cover only the named builds and cases. For current behavior, see the [transaction contract](../transactions.md).
 
 ## Implemented boundaries
 

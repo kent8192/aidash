@@ -37,7 +37,7 @@ impl Executor<'_> {
 	pub(super) async fn extract_external_agent_findings(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		run: &Run,
+		run: &mut Run,
 		token: Uuid,
 		visibility: &mut dyn ExecutionVisibility,
 		agent: &ExecutionAgent,
@@ -45,7 +45,7 @@ impl Executor<'_> {
 	) -> Result<Option<Findings>> {
 		let Some(ExternalAgentFindingsInput { saved, evidence }) = self
 			.environment
-			.external_agent_findings_input(run, target)
+			.external_agent_findings_input(outside, run, target)
 			.await?
 		else {
 			return Ok(None);
@@ -53,14 +53,15 @@ impl Executor<'_> {
 		if saved.is_some() || evidence.is_empty() {
 			return Ok(saved);
 		}
+		let working_model = agent.required_model()?;
 		let entry = self
 			.environment
 			.catalog()
-			.get_for_run(run, &agent.model.id, &agent.model.version)
+			.get_for_run(run, &working_model.id, &working_model.version)
 			.await?;
 		let config = run_model_config(run, entry.config)?;
 		let cache_scope = if run.context.cache_features().model_calls {
-			Some(self.environment.cache_scope(run).await?)
+			Some(self.environment.cache_scope(outside, run).await?)
 		} else {
 			None
 		};
@@ -73,14 +74,15 @@ impl Executor<'_> {
 				token,
 				visibility,
 				super::auxiliary::Call {
-					reference: &agent.model,
+					reference: working_model,
 					config,
 					request,
 					window: None,
 					purpose: Purpose::MemoryRole,
 					harness_contract: agent.harness_contract,
 					prompt_cache: agent.prompt_cache,
-					retry_key: Some(format!("external-agent-findings:{}", target.exchange_id)),
+					retry_key: format!("external-agent-findings:{}", target.exchange_id),
+					judgment: None,
 				},
 				|text| {
 					serde_json::from_str::<Findings>(text)
@@ -88,12 +90,14 @@ impl Executor<'_> {
 						.checked(evidence)
 						.ok()
 				},
-				"External Agent findings model returned invalid JSON",
 			)
 			.await?;
+		let findings = findings.ok_or_else(|| {
+			Error::Invalid("External Agent findings model returned invalid JSON".into())
+		})?;
 		let saved = self
 			.environment
-			.save_external_agent_findings(run, target, findings)
+			.save_external_agent_findings(outside, run, target, findings)
 			.await?;
 		Ok(Some(saved))
 	}

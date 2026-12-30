@@ -1,11 +1,12 @@
 //! HTTP regressions using Reinhardt server, API client, DI and database fixtures.
-use crate::channel_fixtures::{ScopedChannel, client_for, request, scoped_channel};
+use super::channel_fixtures::{ScopedChannel, client_for, decoded, request, scoped_channel};
 use crate::endpoint::{EndpointFixture, endpoint};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[path = "../../execution/tests/support/tus.rs"]
-mod tus;
+use aidash_server_test_support::statements;
+#[allow(unused_imports)]
+use aidash_server_test_support::tus;
 
 pub(crate) async fn tus_upload(
 	app: &EndpointFixture,
@@ -332,8 +333,23 @@ async fn media_only_channel_message_preserves_attachment_order_and_retry_identit
 	let path = format!("/api/threads/{thread}/channel-messages");
 	let key = Uuid::new_v4();
 	let body = json!({"content":"","idempotency_key":key,"attachment_ids":ids});
-	let (status, posted) = request(&app, &token, "POST", &path, body.clone()).await;
+	// Keep the initial post on the recorder's task through the same production router.
+	let client = reinhardt::test::APIClient::from_handler(app.router.clone());
+	client.cleanup().await;
+	let post = client
+		.request(http::Method::POST, &path)
+		.header("Authorization", format!("Bearer {token}"))
+		.json(&body);
+	let (response, sql) = statements::recorded(post.send()).await;
+	let (status, posted) = decoded(response.unwrap());
 	assert_eq!(status, 200, "{posted}");
+	assert_eq!(
+		sql.iter()
+			.filter(|s| s.contains("channel_message_context"))
+			.count(),
+		1,
+		"a new post should write its attachment digest without reading it back"
+	);
 	assert_eq!(posted["attachments"][0]["id"], ids[0]);
 	assert_eq!(posted["attachments"][1]["id"], ids[1]);
 	let (status, replay) = request(&app, &token, "POST", &path, body).await;
@@ -818,10 +834,14 @@ async fn metered_storage_counts_stored_attachments_once_and_inline_bytes_separat
 		.await
 		.unwrap();
 	async fn sampled(app: &crate::endpoint::EndpointFixture, tenant: &str) -> u64 {
-		aidash_server::apps::execution::services::storage_usage::samples(
-			&app.runtime.store,
-			chrono::Utc::now(),
-		)
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::apps::execution::services::storage_usage::samples(
+				outside,
+				&app.runtime.store,
+				chrono::Utc::now(),
+			)
+			.await
+		})
 		.await
 		.unwrap()
 		.into_iter()
@@ -927,10 +947,13 @@ async fn posted_images_enter_the_index_with_the_description_only_their_writer_ed
 	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
 		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
-	let actor = aidash_server::authorization::Authorization {
-		pool: app.runtime.store.pool.clone(),
-	}
-	.authenticate(&alice)
+	let actor = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: app.runtime.store.pool.clone(),
+		}
+		.authenticate(outside, &alice)
+		.await
+	})
 	.await
 	.unwrap();
 	let index =
@@ -1130,10 +1153,13 @@ async fn a_posted_image_over_the_index_byte_limit_is_kept_without_being_embedded
 		.keyless
 		.permit_origin_of(&provider.url())
 		.unwrap();
-	let actor = aidash_server::authorization::Authorization {
-		pool: app.runtime.store.pool.clone(),
-	}
-	.authenticate(&token)
+	let actor = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: app.runtime.store.pool.clone(),
+		}
+		.authenticate(outside, &token)
+		.await
+	})
 	.await
 	.unwrap();
 	// Pin an image-capable embedding so only the byte limit can refuse the image.

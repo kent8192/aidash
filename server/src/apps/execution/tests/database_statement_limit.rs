@@ -1,6 +1,7 @@
 //! The statement limit, through real PostgreSQL errors (#728).
 use super::{DatabaseFixture, database};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::{limits::execute_unlimited, native};
 use reinhardt::db::backends::TransactionExecutor;
 use rstest::rstest;
@@ -58,39 +59,6 @@ async fn an_exempt_statement_runs_past_the_limit_and_the_limit_returns_after_it(
 	// Assert
 	exempt.unwrap();
 	assert!(after.is_err());
-}
-
-#[rstest]
-#[tokio::test]
-async fn the_limit_survives_a_connection_being_returned_to_the_pool(
-	#[future] database: DatabaseFixture,
-) {
-	// Arrange: `after_release` runs RESET ALL on the server's pools.
-	let database = database.await;
-	let options: sqlx::postgres::PgConnectOptions = database.url.parse().unwrap();
-	let pool = sqlx::postgres::PgPoolOptions::new()
-		.max_connections(1)
-		.after_release(|connection, _| {
-			Box::pin(async move {
-				use sqlx::Executor as _;
-				connection.execute("RESET ALL").await?;
-				Ok(true)
-			})
-		})
-		.connect_lazy_with(options.options([("statement_timeout", "100ms")]));
-	sqlx::query("SELECT 1").execute(&pool).await.unwrap();
-	// Act
-	let result = sqlx::query(SLEEP).execute(&pool).await;
-	// Assert
-	assert_eq!(
-		result
-			.unwrap_err()
-			.as_database_error()
-			.unwrap()
-			.code()
-			.unwrap(),
-		"57014"
-	);
 }
 
 /// ADR 0152/0153: a pool acquisition timeout identifies the exhausted

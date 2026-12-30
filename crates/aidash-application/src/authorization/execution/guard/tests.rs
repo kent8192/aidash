@@ -3,7 +3,7 @@ use super::*;
 use crate::ports::authorization::guard::{RunGuardScope, UseRecheckScope};
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
-	RunControl, RunPhase, Task, TaskStatus,
+	Task,
 	policy::{PolicyBundle, Resource},
 	registry::{Entry, bindings::BindingSnapshot},
 };
@@ -15,24 +15,15 @@ use uuid::Uuid;
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::from_u128(1),
 		task_id: Uuid::from_u128(2),
 		thread_id: Uuid::from_u128(3),
 		home_node: "aidash://local/brave-otter-k3m9q2xa".into(),
 		agent_id: "producer".into(),
 		agent_version: "1.0.0".into(),
-		phase: RunPhase::Ready,
-		control: RunControl::Active,
-		step: 0,
 		revision: 5,
-		observed_input_seq: 0,
 		ledger_worker_ready: false,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: Utc::now(),
+		..crate::test_support::ready_run_metadata(Utc::now())
 	}
 }
 struct Scope {
@@ -181,20 +172,8 @@ impl RunGuardScope for Scope {
 			id,
 			thread_id: Uuid::from_u128(3),
 			title: "Saved task".into(),
-			description: String::new(),
-			status: TaskStatus::Open,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
-			owner: None,
-			created_by: "creator".into(),
-			dependencies: vec![],
-			parent_id: None,
-			task_model: None,
-			started_by_duty: None,
 			revision: 7,
-			created_at: Utc::now(),
+			..crate::test_support::open_task("creator".into(), Utc::now())
 		})
 	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {
@@ -334,10 +313,21 @@ async fn a_changed_immutable_definition_cannot_replace_the_admitted_one(
 	#[case] dependency: &str,
 ) {
 	scope.changed = Some(dependency.into());
-	assert!(matches!(
-		authorize(&mut scope, &run, true).await,
-		Err(Error::Conflict(_))
-	));
+	let version = scope
+		.snapshot
+		.definitions
+		.iter()
+		.find(|definition| definition.identity.id == dependency)
+		.unwrap()
+		.identity
+		.version
+		.clone();
+	let refusal = authorize(&mut scope, &run, true).await;
+	assert!(
+		matches!(&refusal, Err(Error::Conflict(message))
+			if *message == format!("admitted definition changed: {dependency}@{version}")),
+		"{refusal:?}"
+	);
 }
 /// The Node serves the built-in Memory of its own release under the version an
 /// earlier release used. A Run of that release resumes with the exact bytes it
@@ -661,4 +651,51 @@ async fn failure_delivery_proceeds_past_a_read_that_is_gone(mut scope: Scope, ru
 		check: "message read".into(),
 	});
 	authorize(&mut scope, &run, false).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn use_recheck_skips_retired_capability_unload_definition(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	// Pre-0138 deferred Runs pin canonical `aidash.capability_unload@1.0.0` in their
+	// immutable BindingSnapshot without an explicit Catalog Approval row.
+	// Use Recheck must skip it so those Runs can resume while dispatch keeps it retired.
+	let unload_entry =
+		aidash_domain::registry::bindings::canonical_retired_capability_unload("aidash://local");
+	let unload_digest =
+		aidash_domain::registry::rules::digest(&serde_json::to_value(&unload_entry).unwrap());
+	scope
+		.snapshot
+		.definitions
+		.push(aidash_domain::registry::bindings::ResolvedDefinition {
+			identity: aidash_domain::registry::bindings::QualifiedRef {
+				registry_deployment: "aidash://local".into(),
+				id: "aidash.capability_unload".into(),
+				version: "1.0.0".into(),
+			},
+			digest: unload_digest,
+			definition: unload_entry.clone(),
+		});
+	scope.deny = Some("catalog:aidash.capability_unload:registry.read".into());
+
+	assert_eq!(use_recheck(&mut scope, &run).await.unwrap(), None);
+	assert!(
+		!scope
+			.calls
+			.iter()
+			.any(|call| call.contains("aidash.capability_unload")),
+		"retired capability_unload must not be queried in Catalog Approval: {:?}",
+		scope.calls
+	);
+
+	// A tampered digest or altered metadata must NOT be treated as the retired builtin.
+	let mut tampered = unload_entry;
+	tampered.description.insert("en".into(), "Tampered".into());
+	let tampered_digest =
+		aidash_domain::registry::rules::digest(&serde_json::to_value(&tampered).unwrap());
+	scope.snapshot.definitions.last_mut().unwrap().definition = tampered;
+	scope.snapshot.definitions.last_mut().unwrap().digest = tampered_digest;
+	assert!(use_recheck(&mut scope, &run).await.unwrap().is_some());
 }

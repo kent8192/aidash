@@ -3,8 +3,10 @@
 //! requester: each starts or wakes a Task that acts for the Duty's requester,
 //! and its content reaches the Agent as data.
 use super::access::Lease;
-use super::duties::{Adapter, requester_refused, start_with};
-use crate::apps::workspaces::repositories::{duties as duty_repository, duty_events as repository};
+use super::duties::{Adapter, Work, requester_refused, start_with};
+use crate::apps::workspaces::repositories::{
+	duties as duty_repository, duty_events as repository, duty_seats,
+};
 use crate::{
 	Error, Result,
 	authorization::{
@@ -15,7 +17,7 @@ use crate::{
 };
 use aidash_application::duties as app;
 use aidash_domain::duties::{
-	Duty, Tick, TickStatus,
+	Duty, Halt, Tick, TickStatus,
 	events::{
 		self, CreateTrigger, DutyEvent, DutyTrigger, EventOutcome, EventSource, TriggerKind,
 		WhileBusy,
@@ -85,15 +87,15 @@ async fn create_managed_webhook(
 			scratch_policy: &f.config.scratch_policy,
 			now,
 		};
-		let _ = crate::authorization::execution::conductor::plan::DutySetup::lock(scope.access, id)
-			.await?;
-		let _duty = app::editable(&mut scope, id).await?;
-		Ok(())
+		let duty = app::editable(&mut scope, id).await?;
+		refuse_seat_trigger(&mut scope, duty.id).await
 	})
 	.await?;
 	let secret = generate_webhook_secret()?;
 	let value = secret.clone().into();
-	let version = store.add_version(&tenant, trigger_id, &value).await?;
+	let version = store
+		.add_version(outside, &tenant, trigger_id, &value)
+		.await?;
 	// TX 2: re-check authorization and publish the staged secret version.
 	let committed = Access::scoped(outside, &f.store, identity, async |access| {
 		let now = Utc::now();
@@ -104,9 +106,6 @@ async fn create_managed_webhook(
 			scratch_policy: &f.config.scratch_policy,
 			now,
 		};
-		let setup =
-			crate::authorization::execution::conductor::plan::DutySetup::lock(scope.access, id)
-				.await?;
 		let duty = app::editable(&mut scope, id).await?;
 		let trigger = DutyTrigger {
 			id: trigger_id,
@@ -119,18 +118,21 @@ async fn create_managed_webhook(
 		};
 		repository::insert_trigger(&mut *scope.access.tx, &tenant, duty.thread_id, &trigger)
 			.await?;
-		if let Some(setup) = setup {
-			setup.register(scope.access, duty.id, trigger.id).await?;
-		}
 		repository::publish_webhook_version(&mut *scope.access.tx, &tenant, trigger.id, &version)
 			.await?;
 		let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
-		Ok(serde_json::to_value(view(f, trigger, Some(secret), &node))?)
+		Ok(serde_json::to_value(view(
+			f,
+			trigger,
+			Some(secret),
+			true,
+			&node,
+		))?)
 	})
 	.await;
 	let cleanup = if committed.is_ok() {
 		store
-			.retire_older(&tenant, trigger_id, &version, None)
+			.retire_older(outside, &tenant, trigger_id, &version, None)
 			.await
 	} else if outside.is_usable() {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
@@ -143,9 +145,9 @@ async fn create_managed_webhook(
 			.await;
 		match published {
 			// Refused with its trigger: nothing will name this secret.
-			Ok(None) => store.delete(&tenant, trigger_id).await,
+			Ok(None) => store.delete(outside, &tenant, trigger_id).await,
 			Ok(Some(published)) if published.as_ref() != Some(&version) => {
-				store.destroy(&tenant, trigger_id, &version).await
+				store.destroy(outside, &tenant, trigger_id, &version).await
 			}
 			Ok(Some(_)) => Ok(()),
 			Err(error) => Err(error.into()),
@@ -189,7 +191,9 @@ async fn replace_managed_webhook_secret(
 	.await?;
 	let secret = generate_webhook_secret()?;
 	let value = secret.clone().into();
-	let version = store.add_version(&tenant, trigger_id, &value).await?;
+	let version = store
+		.add_version(outside, &tenant, trigger_id, &value)
+		.await?;
 	// TX 2: re-check authorization and fence against concurrent rotation.
 	let committed = Access::scoped(outside, &f.store, identity, async |access| {
 		let now = Utc::now();
@@ -211,7 +215,7 @@ async fn replace_managed_webhook_secret(
 		repository::publish_webhook_version(&mut *scope.access.tx, &tenant, trigger.id, &version)
 			.await?;
 		Ok((
-			serde_json::to_value(view(f, trigger, Some(secret), &node))?,
+			serde_json::to_value(view(f, trigger, Some(secret), true, &node))?,
 			previous,
 		))
 	})
@@ -219,7 +223,7 @@ async fn replace_managed_webhook_secret(
 	let cleanup = match &committed {
 		Ok((_, previous)) => {
 			store
-				.retire_older(&tenant, trigger_id, &version, previous.as_deref())
+				.retire_older(outside, &tenant, trigger_id, &version, previous.as_deref())
 				.await
 		}
 		Err(_) if outside.is_usable() => {
@@ -232,9 +236,9 @@ async fn replace_managed_webhook_secret(
 				})
 				.await;
 			match published {
-				Ok(None) => store.delete(&tenant, trigger_id).await,
+				Ok(None) => store.delete(outside, &tenant, trigger_id).await,
 				Ok(Some(published)) if published.as_ref() != Some(&version) => {
-					store.destroy(&tenant, trigger_id, &version).await
+					store.destroy(outside, &tenant, trigger_id, &version).await
 				}
 				Ok(Some(_)) => Ok(()),
 				Err(error) => Err(error.into()),
@@ -271,8 +275,12 @@ pub struct TriggerView {
 	pub trigger: DutyTrigger,
 	/// Where a webhook trigger receives events.
 	pub url: Option<String>,
-	/// The webhook's signing secret, shown once on creation or replacement.
+	/// The webhook's signing secret, shown once on creation or replacement. The
+	/// Tenant Configurator never receives it (#1675).
 	pub secret: Option<String>,
+	/// Whether a webhook has a signing secret. It refuses every request until a
+	/// person issues one.
+	pub secret_issued: Option<bool>,
 	/// Where another Node sends a `node_event` trigger's events: the Duty's
 	/// Node, which a sender names with the trigger's id (#1013).
 	pub node_id: Option<String>,
@@ -289,12 +297,19 @@ pub(crate) enum Operation {
 	Redeliver(Uuid, Uuid),
 }
 
-fn view(f: &Federation, trigger: DutyTrigger, secret: Option<String>, node: &str) -> TriggerView {
+fn view(
+	f: &Federation,
+	trigger: DutyTrigger,
+	secret: Option<String>,
+	issued: bool,
+	node: &str,
+) -> TriggerView {
 	let webhook = matches!(trigger.kind, TriggerKind::Webhook);
 	let node_event = matches!(trigger.kind, TriggerKind::NodeEvent { .. });
 	TriggerView {
 		url: webhook.then(|| format!("{}{WEBHOOK_PREFIX}{}", f.config.endpoint, trigger.id)),
 		secret,
+		secret_issued: webhook.then_some(issued),
 		node_id: node_event.then(|| node.to_owned()),
 		trigger,
 	}
@@ -312,6 +327,207 @@ async fn duty_node(
 		.deployment
 		.node(aidash_domain::nodes::NodeName::parse(&node)?)
 		.to_string())
+}
+
+/// Takes the subscription fence of every Collection these triggers watch, for
+/// readers of its Node. A caller does this before it locks or registers the
+/// Duty, so that each Record write commits wholly before or after it (#1655).
+pub(crate) async fn fence_data_changes(
+	scope: &mut Adapter<'_>,
+	triggers: &[CreateTrigger],
+) -> Result<()> {
+	let mut watched = Vec::new();
+	for trigger in triggers {
+		if let TriggerKind::DataChange {
+			node, collection, ..
+		} = &trigger.kind
+		{
+			let node = check_node_permission(scope.access, node, "node.read").await?;
+			watched.push((node, collection.as_str()));
+		}
+	}
+	let tenant = scope.access.identity.tenant.clone();
+	repository::lock_data_change_subscriptions_exclusive(&mut *scope.access.tx, &tenant, &watched)
+		.await
+}
+
+/// Adds a checked trigger to a Duty the scope's person may edit, after
+/// [`fence_data_changes`]. A webhook still needs its secret.
+pub(crate) async fn add_trigger(
+	scope: &mut Adapter<'_>,
+	duty: &Duty,
+	input: CreateTrigger,
+) -> Result<DutyTrigger> {
+	refuse_seat_trigger(scope, duty.id).await?;
+	match &input.kind {
+		TriggerKind::DutyCompleted { source_duty_id } => {
+			if *source_duty_id == duty.id {
+				return Err(Error::Invalid("a Duty cannot wake on its own Tasks".into()));
+			}
+			// The Requester must see the Duty whose Tasks wake this one.
+			app::detail(scope, *source_duty_id).await?;
+		}
+		TriggerKind::Topic { node, .. } | TriggerKind::DataChange { node, .. } => {
+			check_node_permission(scope.access, node, "node.read").await?;
+		}
+		_ => {}
+	}
+	let trigger = DutyTrigger {
+		id: Uuid::now_v7(),
+		duty_id: duty.id,
+		kind: input.kind,
+		while_busy: input.while_busy,
+		allow_own_events: input.allow_own_events,
+		created_at: scope.now,
+		created_by: scope.access.identity.subject.clone(),
+	};
+	let tenant = scope.access.identity.tenant.clone();
+	repository::insert_trigger(&mut *scope.access.tx, &tenant, duty.thread_id, &trigger).await?;
+	#[cfg(test)]
+	if let TriggerKind::DataChange {
+		node, collection, ..
+	} = &trigger.kind
+	{
+		repository::test_hooks::pause(
+			repository::test_hooks::Point::AfterTriggerInsert,
+			&tenant,
+			node,
+			collection,
+		)
+		.await;
+	}
+	Ok(trigger)
+}
+
+/// A Duty Seat keeps the triggers its document writes: what a person sets up
+/// would end with the Thread (#1659, ADR 0266).
+async fn refuse_seat_trigger(scope: &mut Adapter<'_>, duty: Uuid) -> Result<()> {
+	let tenant = scope.access.identity.tenant.clone();
+	if crate::apps::workspaces::repositories::duty_seats::created(
+		&mut **scope.access.tx,
+		&tenant,
+		duty,
+	)
+	.await?
+	{
+		return Err(Error::Invalid(
+			"a Thread created this Duty and ends it, so it takes no other trigger; create a Duty of your own and name it in the Topology"
+				.into(),
+		));
+	}
+	Ok(())
+}
+
+/// Blanks what the Conductor reached for a person who may not read the Thread it
+/// worked in: whoever sees a Duty sees its events, but not the Threads its work
+/// opened (#1659).
+async fn hide_unreadable_result(access: &mut Access, event: &mut DutyEvent) -> Result<()> {
+	if !may_read_result(access, event).await? {
+		hide_result(event);
+	}
+	Ok(())
+}
+
+/// Whether the person may read the Thread whose work `event` reports. True for
+/// any event that is no work result.
+async fn may_read_result(access: &mut Access, event: &DutyEvent) -> Result<bool> {
+	if !event.source.is_work_result() {
+		return Ok(true);
+	}
+	let thread: Option<Uuid> = serde_json::from_value(event.payload["thread_id"].clone()).ok();
+	let readable = match thread {
+		Some(thread) => access.require_thread(thread, "thread.read").await,
+		None => Err(Error::NotFound("thread".into())),
+	};
+	match readable {
+		Ok(()) => Ok(true),
+		Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => Ok(false),
+		Err(error) => Err(error),
+	}
+}
+
+/// Blanks the result an event carries, with what its Router may have copied from
+/// it into its decision or its error.
+fn hide_result(event: &mut DutyEvent) {
+	event.payload = Value::Null;
+	event.payload_visible = false;
+	event.router = None;
+	if event
+		.reason
+		.as_deref()
+		.is_some_and(|reason| reason.starts_with("Router: "))
+	{
+		event.reason = Some("Router: the reason is hidden with the result".into());
+	}
+}
+
+/// Whether the person may read what `event` says the Conductor reached. True for
+/// any other event. Asked before the Duty's row is locked: the Threads a person
+/// may read come before it in the lock order.
+pub(super) async fn result_readable(access: &mut Access, event: Uuid) -> Result<bool> {
+	let tenant = access.identity.tenant.clone();
+	match repository::peek_event(&mut **access.tx, &tenant, event).await? {
+		Some(event) => may_read_result(access, &event).await,
+		None => Ok(true),
+	}
+}
+
+/// Which of the work results that woke `run` the person it works for may no
+/// longer read. The Router's decision was allowed when it was made, but the Run
+/// reads the result only at its next Thread wait (#1659 decision 20). One that
+/// was delivered to `run` is recorded as failed; one that `run` only observed
+/// keeps what its Duty made of it.
+pub(crate) async fn unreadable_results(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	run: &aidash_domain::Run,
+	results: Vec<Uuid>,
+) -> Result<Vec<Uuid>> {
+	use aidash_application::ports::authorization::ExecutionGrantRepository;
+	let grant = if run.is_local(store.deployment.as_str()) {
+		crate::apps::identity::repositories::execution::Grants { store }
+			.grant(outside, run.id)
+			.await?
+	} else {
+		None
+	};
+	let Some(grant) = grant else {
+		return Ok(results);
+	};
+	let identity = SubjectIdentity {
+		http_session: None,
+		credential_id: grant.credential_id,
+		tenant: grant.tenant,
+		subject: grant.root_subject,
+	};
+	Access::scoped(outside, store, &identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		let mut refused = std::collections::BTreeMap::new();
+		for id in &results {
+			let event = repository::peek_event(&mut **access.tx, &tenant, *id).await?;
+			if let Some(event) = event
+				&& !may_read_result(access, &event).await?
+			{
+				refused.insert(event.id, event);
+			}
+		}
+		let duties: std::collections::BTreeSet<Uuid> =
+			refused.values().map(|event| event.duty_id).collect();
+		for duty in duties {
+			duty_repository::load(&mut **access.tx, &tenant, duty, true).await?;
+		}
+		for event in refused.values() {
+			repository::fail_delivery(
+				&mut **access.tx,
+				&tenant,
+				(event.id, run.id),
+				aidash_domain::duties::skip::RESULT_UNREADABLE,
+			)
+			.await?;
+		}
+		Ok(refused.into_keys().collect())
+	})
+	.await
 }
 
 /// Unlocked authorization precheck matching `app::editable`, run before taking
@@ -367,11 +583,16 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 	};
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
+			// A secret issued to the Tenant Configurator would stay in the Run's
+			// history, so the person issues it on the Duty's screen (#1675).
+			let by_configurator =
+				crate::apps::identity::services::configurator::current(&identity).is_some();
 			let op = match op {
 				Operation::Create(id, mut input) => {
 					input.normalize();
 					input.validate()?;
 					if matches!(input.kind, TriggerKind::Webhook)
+						&& !by_configurator
 						&& let WebhookSecrets::Managed(store) = webhook_store(f)?
 					{
 						return create_managed_webhook(outside, f, &identity, store, id, input)
@@ -391,6 +612,7 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 				other => other,
 			};
 			let mut redeliver: Option<(Uuid, DutyEvent)> = None;
+			let mut hidden = false;
 			let tenant = identity.tenant.clone();
 			let value = Access::scoped(outside, &f.store, &identity, async |access| {
 				let now = Utc::now();
@@ -403,107 +625,54 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 				};
 				match op {
 					Operation::Create(id, input) => {
-						let kind = input.kind;
-						if let TriggerKind::DataChange {
-							node, collection, ..
-						} = &kind
-						{
+						if matches!(input.kind, TriggerKind::DataChange { .. }) {
 							precheck_editable_unlocked(&mut scope, id).await?;
-							let canonical_node =
-								check_node_permission(scope.access, node, "node.read").await?;
-							repository::lock_data_change_subscription_exclusive(
-								&mut *scope.access.tx,
-								&tenant,
-								&canonical_node,
-								collection,
-							)
-							.await?;
 						}
-						let setup = if matches!(kind, TriggerKind::Webhook) {
-							crate::authorization::execution::conductor::plan::DutySetup::lock(
-								scope.access,
-								id,
-							)
-							.await?
-						} else {
-							None
-						};
+						fence_data_changes(&mut scope, std::slice::from_ref(&input)).await?;
 						let duty = app::editable(&mut scope, id).await?;
-						if let TriggerKind::DutyCompleted { source_duty_id } = &kind {
-							if *source_duty_id == duty.id {
-								return Err(Error::Invalid(
-									"a Duty cannot wake on its own Tasks".into(),
-								));
-							}
-							// The Requester must see the Duty whose Tasks wake this one.
-							app::detail(&mut scope, *source_duty_id).await?;
-						} else if let TriggerKind::Topic { node, .. } = &kind {
-							check_node_permission(scope.access, node, "node.read").await?;
-						}
-						let trigger = DutyTrigger {
-							id: Uuid::now_v7(),
-							duty_id: duty.id,
-							kind,
-							while_busy: input.while_busy,
-							allow_own_events: input.allow_own_events,
-							created_at: now,
-							created_by: subject,
-						};
-						repository::insert_trigger(
-							&mut *scope.access.tx,
-							&tenant,
-							duty.thread_id,
-							&trigger,
-						)
-						.await?;
-						#[cfg(test)]
-						if let TriggerKind::DataChange {
-							node, collection, ..
-						} = &trigger.kind
-						{
-							repository::test_hooks::pause(
-								repository::test_hooks::Point::AfterTriggerInsert,
-								&tenant,
-								node,
-								collection,
-							)
-							.await;
-						}
-						if let Some(setup) = setup {
-							setup.register(scope.access, duty.id, trigger.id).await?;
-						}
+						let trigger = add_trigger(&mut scope, &duty, input).await?;
 						let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
-						let secret = if matches!(trigger.kind, TriggerKind::Webhook) {
-							match webhook_store(f)? {
-								WebhookSecrets::Postgres(store) => Some(
-									replace_postgres_secret(
-										store,
-										&mut *scope.access.tx,
-										&tenant,
-										trigger.id,
-									)
-									.await?,
-								),
-								WebhookSecrets::Managed(_) => {
-									unreachable!("managed webhook creation handled outside tx")
+						let secret =
+							if matches!(trigger.kind, TriggerKind::Webhook) && !by_configurator {
+								match webhook_store(f)? {
+									WebhookSecrets::Postgres(store) => Some(
+										replace_postgres_secret(
+											store,
+											&mut *scope.access.tx,
+											&tenant,
+											trigger.id,
+										)
+										.await?,
+									),
+									WebhookSecrets::Managed(_) => {
+										unreachable!("managed webhook creation handled outside tx")
+									}
 								}
-							}
-						} else {
-							None
-						};
-						Ok(serde_json::to_value(view(f, trigger, secret, &node))?)
+							} else {
+								None
+							};
+						let issued = secret.is_some();
+						Ok(serde_json::to_value(view(
+							f, trigger, secret, issued, &node,
+						))?)
 					}
 					Operation::List(id) => {
 						let detail = app::detail(&mut scope, id).await?;
 						let triggers =
 							repository::triggers(&mut *scope.access.tx, &tenant, detail.duty.id)
 								.await?;
+						let issued =
+							repository::issued_webhooks(&mut *scope.access.tx, &tenant, &triggers)
+								.await?;
 						let node =
 							duty_node(f, &mut *scope.access.tx, &tenant, &detail.duty).await?;
 						Ok(serde_json::to_value(
 							triggers
 								.into_iter()
-								.map(|trigger| view(f, trigger, None, &node))
+								.map(|trigger| {
+									let issued = issued.contains(&trigger.id);
+									view(f, trigger, None, issued, &node)
+								})
 								.collect::<Vec<_>>(),
 						)?)
 					}
@@ -532,7 +701,13 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 								unreachable!("managed webhook rotation handled outside tx")
 							}
 						};
-						Ok(serde_json::to_value(view(f, trigger, Some(secret), &node))?)
+						Ok(serde_json::to_value(view(
+							f,
+							trigger,
+							Some(secret),
+							true,
+							&node,
+						))?)
 					}
 					Operation::Delete(id, trigger) => {
 						if let Some((node, collection)) = repository::data_change_trigger_target(
@@ -576,6 +751,7 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							if !event.payload_visible {
 								event.payload = Value::Null;
 							}
+							hide_unreadable_result(scope.access, event).await?;
 						}
 						Ok(serde_json::to_value(events)?)
 					}
@@ -586,6 +762,7 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 								aidash_domain::ForbiddenReason::WrongScope,
 							));
 						}
+						hidden = !result_readable(scope.access, event_row_id).await?;
 						let Some(_) = duty_repository::load(
 							&mut *scope.access.tx,
 							&tenant,
@@ -650,10 +827,7 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							next_retry_at: None,
 							received_at: now,
 							payload: source_event.payload,
-							payload_visible: !matches!(
-								source_event.source,
-								EventSource::Topic | EventSource::Delayed | EventSource::DataChange
-							),
+							payload_visible: source_event.source.readable_on_arrival(),
 							outcome: EventOutcome::Pending,
 							reason: None,
 							task_id: None,
@@ -693,7 +867,9 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 				{
 					replay = updated;
 				}
-				if !replay.payload_visible {
+				if hidden {
+					hide_result(&mut replay);
+				} else if !replay.payload_visible {
 					replay.payload = Value::Null;
 				}
 				return Ok(serde_json::to_value(replay)?);
@@ -734,53 +910,62 @@ pub(crate) async fn receive(
 	(signature, delivery_id): (Option<&str>, Option<&str>),
 	body: &[u8],
 ) -> Result<Value> {
-	let Some((tenant, trigger, version)) =
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| repository::locate(outside, &f.store.pool, trigger).await,
-		))
-		.await?
-	else {
-		return Err(Error::NotFound("webhook not found".into()));
-	};
-	if !matches!(trigger.kind, TriggerKind::Webhook) {
-		return Err(Error::NotFound("webhook not found".into()));
-	}
-	let valid = match webhook_store(f)? {
-		WebhookSecrets::Postgres(store) => {
-			store
-				.verify_webhook(&tenant, trigger.id, body, signature)
-				.await?
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		let Some((tenant, trigger, version)) =
+			repository::locate(outside, &f.store.pool, trigger).await?
+		else {
+			return Err(Error::NotFound("webhook not found".into()));
+		};
+		if !matches!(trigger.kind, TriggerKind::Webhook) {
+			return Err(Error::NotFound("webhook not found".into()));
 		}
-		WebhookSecrets::Managed(store) => {
-			if body.len() > events::MAX_EVENT_BYTES {
-				return Err(Error::Invalid(format!(
-					"an event body may be at most {} bytes",
-					events::MAX_EVENT_BYTES
-				)));
+		let valid = match webhook_store(f)? {
+			WebhookSecrets::Postgres(store) => {
+				store
+					.verify_webhook(outside, &tenant, trigger.id, body, signature)
+					.await?
 			}
-			match version {
-				Some(version) => {
-					store
-						.verify(&tenant, trigger.id, &version, body, signature)
-						.await?
+			WebhookSecrets::Managed(store) => {
+				if body.len() > events::MAX_EVENT_BYTES {
+					return Err(Error::Invalid(format!(
+						"an event body may be at most {} bytes",
+						events::MAX_EVENT_BYTES
+					)));
 				}
-				None => false,
+				match version {
+					Some(version) => {
+						store
+							.verify(&tenant, trigger.id, &version, body, signature)
+							.await?
+					}
+					None => false,
+				}
 			}
+		};
+		if !valid {
+			return Err(Error::NotFound("webhook not found".into()));
 		}
-	};
-	if !valid {
-		return Err(Error::NotFound("webhook not found".into()));
-	}
-	let payload = events::payload_of(body)?;
-	let delivery = delivery(body, delivery_id);
-	let event = deliver(f, &tenant, &trigger, payload, Some(&delivery), None).await?;
-	f.notify.notify_waiters();
-	Ok(serde_json::to_value(
-		crate::apps::workspaces::serializers::duties::DutyEventReceipt {
-			event_id: event.id,
-			outcome: event.outcome,
-		},
-	)?)
+		let payload = events::payload_of(body)?;
+		let delivery = delivery(body, delivery_id);
+		let event = deliver(
+			outside,
+			f,
+			&tenant,
+			&trigger,
+			payload,
+			Some(&delivery),
+			None,
+		)
+		.await?;
+		f.notify.notify_waiters();
+		Ok(serde_json::to_value(
+			crate::apps::workspaces::serializers::duties::DutyEventReceipt {
+				event_id: event.id,
+				outcome: event.outcome,
+			},
+		)?)
+	}))
+	.await
 }
 
 /// An event another Node sends to a `node_event` trigger (#1013, ADR 0142).
@@ -798,6 +983,7 @@ pub(crate) async fn receive(
 /// one of another kind or Node, and one that names another sender are refused
 /// alike, so a sender learns nothing of the triggers it may not use.
 pub(crate) async fn receive_from_node(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: aidash_application::federation::inbound::Admitted,
 	trigger: Uuid,
@@ -818,7 +1004,7 @@ pub(crate) async fn receive_from_node(
 	};
 	if matches!(admitted.acting, Acting::Node)
 		&& admitted.sender.deployment == f.config.deployment
-		&& f.node_tenant_of(&admitted.sender.node).await? == admitted.tenant
+		&& f.node_tenant_of(outside, &admitted.sender.node).await? == admitted.tenant
 	{
 		// A Node of this Tenant names the subject it sends for, so the
 		// Tenant's policy decides.
@@ -828,11 +1014,7 @@ pub(crate) async fn receive_from_node(
 	}
 	let payload = events::node_event_payload(&admitted.sender, data)?;
 	let not_found = || Error::NotFound("trigger not found".into());
-	let Some((found, trigger, _)) =
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| repository::locate(outside, &f.store.pool, trigger).await,
-		))
-		.await?
+	let Some((found, trigger, _)) = repository::locate(outside, &f.store.pool, trigger).await?
 	else {
 		return Err(not_found());
 	};
@@ -844,7 +1026,7 @@ pub(crate) async fn receive_from_node(
 	let node = f
 		.store
 		.pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			let Some(duty) =
 				duty_repository::load(&mut **tx, &tenant, trigger.duty_id, false).await?
 			else {
@@ -868,41 +1050,36 @@ pub(crate) async fn receive_from_node(
 			return Err(not_found());
 		}
 		let duty_id = trigger.duty_id;
-		let readable = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				crate::authorization::peer::with_access(
-					outside,
-					f,
-					&admitted,
-					false,
-					move |access, _within| {
-						Box::pin(async move {
-							let mut scope = Adapter {
-								access,
-								store: &f.store,
-								scratch_policy: &f.config.scratch_policy,
-								now: Utc::now(),
-							};
-							match app::detail(&mut scope, duty_id).await {
-								Ok(_) => Ok(true),
-								Err(
-									aidash_application::Error::NotFound(_)
-									| aidash_application::Error::ForbiddenBecause(_),
-								) => Ok(false),
-								Err(error) => Err(error.into()),
-							}
-						})
-					},
-				)
-				.await
-			}),
+		let readable = crate::authorization::peer::with_access(
+			outside,
+			f,
+			&admitted,
+			false,
+			move |access, _within| {
+				Box::pin(async move {
+					let mut scope = Adapter {
+						access,
+						store: &f.store,
+						scratch_policy: &f.config.scratch_policy,
+						now: Utc::now(),
+					};
+					match app::detail(&mut scope, duty_id).await {
+						Ok(_) => Ok(true),
+						Err(
+							aidash_application::Error::NotFound(_)
+							| aidash_application::Error::ForbiddenBecause(_),
+						) => Ok(false),
+						Err(error) => Err(error.into()),
+					}
+				})
+			},
 		)
 		.await?;
 		if !readable {
 			return Err(not_found());
 		}
 	}
-	let event = deliver(f, &tenant, &trigger, payload, None, cause.as_ref()).await?;
+	let event = deliver(outside, f, &tenant, &trigger, payload, None, cause.as_ref()).await?;
 	f.notify.notify_waiters();
 	Ok(serde_json::to_value(
 		crate::apps::workspaces::serializers::duties::DutyEventReceipt {
@@ -926,6 +1103,7 @@ pub async fn notify(
 	input: Value,
 ) -> Result<Value> {
 	use aidash_application::ports::authorization::ExecutionGrantRepository;
+	use aidash_domain::coordination::call::CallRefusal;
 	let input: aidash_application::duties::tool::Notify =
 		serde_json::from_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
 	if !run.is_local(f.config.deployment.as_str()) {
@@ -937,21 +1115,22 @@ pub async fn notify(
 	// Refuse an oversized event before anything leaves this Node.
 	events::node_event_payload(&target, input.payload.clone())?;
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
-		.grant(run.id)
+		.grant(outside, run.id)
 		.await?
 		.ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		))?;
-	let person =
-		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
-			.await?
-			.map(|owner| owner.subject)
-			.ok_or_else(|| {
-				Error::Invalid("this Run's delegation chain does not start at a person".into())
-			})?;
+	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
+		outside, &f.store, run,
+	)
+	.await?
+	.map(|owner| owner.subject)
+	.ok_or_else(|| {
+		Error::Invalid("this Run's delegation chain does not start at a person".into())
+	})?;
 	let tenant = aidash_domain::tenancy::TenantName::new(&grant.tenant)?;
 	let same_tenant = target.deployment == f.config.deployment
-		&& f.node_tenant_of(&target.node).await.ok().as_ref() == Some(&tenant);
+		&& f.node_tenant_of(outside, &target.node).await.ok().as_ref() == Some(&tenant);
 	let mut body = json!({"trigger_id": input.trigger_id, "payload": input.payload});
 	if same_tenant {
 		// Decision 9 of #1656: the receiver of this Tenant applies the loop
@@ -962,7 +1141,7 @@ pub async fn notify(
 		match f
 			.store
 			.pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				repository::resolve_cause(&mut **tx, &grant.tenant, run.task_id).await
 			})
 			.await
@@ -989,6 +1168,13 @@ pub async fn notify(
 		async |_| Ok(()),
 	)
 	.await?;
+	// Federation has no route back to the sending Node. Only this case
+	// follows from the caller's own address, without probing another Node.
+	if target == f.config.deployment.node(run.node.clone()) {
+		return Err(Error::ToolRefused(
+			CallRefusal::DutyNotifySameNode.refused(),
+		));
+	}
 	let sender = aidash_domain::federation::route::Sender {
 		tenant,
 		node: Some(run.node.clone()),
@@ -1058,17 +1244,18 @@ async fn with_caller_access<T>(
 		)));
 	}
 	let grant = crate::apps::identity::repositories::execution::Grants { store }
-		.grant(run.id)
+		.grant(outside, run.id)
 		.await?
 		.ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		))?;
-	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run)
-		.await?
-		.map(|owner| owner.subject)
-		.ok_or_else(|| {
-			Error::Invalid("this Run's delegation chain does not start at a person".into())
-		})?;
+	let person =
+		crate::apps::identity::repositories::oauth_connections::owner_of_run(outside, store, run)
+			.await?
+			.map(|owner| owner.subject)
+			.ok_or_else(|| {
+				Error::Invalid("this Run's delegation chain does not start at a person".into())
+			})?;
 	let identity = SubjectIdentity {
 		http_session: None,
 		credential_id: grant.credential_id,
@@ -1150,8 +1337,7 @@ pub async fn emit(
 		}));
 	}
 	let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
-	let mut wake_duties = Vec::new();
-	let (tenant, receivers, unreceived) = with_caller_access(
+	let (tenant, delivered) = with_caller_access(
 		outside,
 		&f.store,
 		run,
@@ -1162,90 +1348,67 @@ pub async fn emit(
 			let existing =
 				repository::count_by_event_id(&mut **access.tx, &tenant, event_id).await?;
 			if existing > 0 {
-				return Ok((tenant, existing, false));
+				let known = repository::Delivered {
+					receivers: existing,
+					recorded: 0,
+					wake: Vec::new(),
+				};
+				return Ok((tenant, known));
 			}
 			let cause = repository::resolve_cause(&mut **access.tx, &tenant, run.task_id).await?;
-			let mut subscribers =
-				repository::topic_subscribers(&mut **access.tx, &tenant, &node, topic).await?;
-			subscribers
-				.retain(|sub| cause.cause_duty_id != Some(sub.duty_id) || sub.allow_own_events);
-			let receivers = lock_receivers(&mut **access.tx, &tenant, subscribers).await?;
-			if !receivers.is_empty() {
-				repository::lock_retained_quota_if_capped(&mut **access.tx, &tenant).await?;
-			}
-			let too_deep = cause.chain_depth > events::MAX_CHAIN_DEPTH;
-			let mut delivered_count = 0_usize;
-			for (sub, duty) in receivers {
-				if repository::has_event_id(&mut **access.tx, &tenant, duty.id, event_id).await? {
-					delivered_count += 1;
-					continue;
-				}
-				let row = DutyEvent {
-					id: Uuid::now_v7(),
-					duty_id: duty.id,
-					trigger_id: sub.trigger_id,
-					seq: 0,
-					source: EventSource::Topic,
-					topic: Some(topic.to_owned()),
-					event_key: key.clone(),
+			let delivered = repository::deliver_topic(
+				&mut **access.tx,
+				&tenant,
+				&repository::TopicEvent {
+					node: &node,
+					topic,
+					key: key.as_deref(),
 					event_id,
-					cause_task_id: cause.cause_task_id,
-					cause_duty_id: cause.cause_duty_id,
-					chain_depth: cause.chain_depth,
-					redelivered_from: None,
-					attempts: 0,
-					next_retry_at: None,
+					payload: &input.payload,
+					source: EventSource::Topic,
 					received_at: now,
-					payload: input.payload.clone(),
-					payload_visible: false,
-					outcome: if too_deep {
-						EventOutcome::Skipped
-					} else {
-						EventOutcome::Pending
-					},
-					reason: too_deep
-						.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
-					task_id: None,
-					router: None,
-				};
-				repository::insert_event(
-					&mut **access.tx,
-					&tenant,
-					duty.thread_id,
-					&row,
-					None,
-					repository::StorageCheck::Refuse,
-				)
-				.await?;
-				delivered_count += 1;
-				if !too_deep {
-					wake_duties.push(duty.id);
-				}
-			}
-			Ok((tenant, delivered_count, delivered_count == 0))
+					storage: repository::StorageCheck::Refuse,
+				},
+				&cause,
+			)
+			.await?;
+			Ok((tenant, delivered))
 		},
 	)
 	.await?;
-	if unreceived {
+	let receivers = delivered.receivers;
+	after_topic(outside, f, &tenant, event_id, delivered).await;
+	Ok(json!({"event_id": event_id, "receivers": receivers}))
+}
+
+/// Counts an event nobody took, or starts what its receivers do now. Events are
+/// never delivered inside the sender's transaction (Section E); one that fails
+/// here stays pending.
+pub(crate) async fn after_topic(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	event_id: Uuid,
+	delivered: repository::Delivered,
+) {
+	if delivered.receivers == 0 {
 		metrics::counter!("aidash_duty_unreceived_events_total", "source" => "topic").increment(1);
-	} else {
-		// Section E: never deliver inside the sender's tx; try best-effort after commit.
-		for duty_id in wake_duties {
-			if let Err(error) = process_duty(outside, f, &tenant, duty_id, Utc::now()).await {
-				tracing::warn!(
-					%error,
-					%duty_id,
-					%event_id,
-					"topic event delivery deferred; staying pending",
-				);
-				if !outside.is_usable() {
-					break;
-				}
+		return;
+	}
+	for duty_id in delivered.wake {
+		if let Err(error) = process_duty(outside, f, tenant, duty_id, Utc::now()).await {
+			tracing::warn!(
+				%error,
+				%duty_id,
+				%event_id,
+				"topic event delivery deferred; staying pending",
+			);
+			if !outside.is_usable() {
+				break;
 			}
 		}
-		f.notify.notify_waiters();
 	}
-	Ok(json!({"event_id": event_id, "receivers": receivers}))
+	f.notify.notify_waiters();
 }
 
 /// `event_cancel`: cancels a scheduled Delayed Event identified by `(node,
@@ -1293,7 +1456,7 @@ pub(super) async fn deliver_due_delayed(
 	let mut after = None;
 	let mut fired = 0;
 	loop {
-		let due = repository::due_delayed_events(&f.store.pool, now, after, BATCH).await?;
+		let due = repository::due_delayed_events(outside, &f.store.pool, now, after, BATCH).await?;
 		let last_page = due.len() < BATCH as usize;
 		for item in due {
 			after = Some((item.deliver_at, item.id));
@@ -1311,23 +1474,6 @@ pub(super) async fn deliver_due_delayed(
 		}
 	}
 	Ok(fired)
-}
-
-/// Locks the live Duties that receive a topic event, in `duty_id` order, so that
-/// `seq` follows the commit order per Duty and `latest_per_key` cannot race. The
-/// Tenant's quota and the events themselves come after (ADR 0256).
-async fn lock_receivers(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	subscribers: Vec<repository::TopicSubscriber>,
-) -> Result<Vec<(repository::TopicSubscriber, aidash_domain::duties::Duty)>> {
-	let mut receivers = Vec::with_capacity(subscribers.len());
-	for sub in subscribers {
-		if let Some(duty) = duty_repository::load(&mut *tx, tenant, sub.duty_id, true).await? {
-			receivers.push((sub, duty));
-		}
-	}
-	Ok(receivers)
 }
 
 async fn fire_delayed_event(
@@ -1350,7 +1496,7 @@ async fn fire_delayed_event(
 			};
 			let subscribers =
 				repository::topic_subscribers(&mut **tx, tenant, &node, &topic).await?;
-			let receivers = lock_receivers(&mut **tx, tenant, subscribers).await?;
+			let receivers = repository::lock_receivers(&mut **tx, tenant, subscribers).await?;
 			let Some(delayed) = repository::take_delayed_event(
 				&mut **tx,
 				tenant,
@@ -1365,56 +1511,34 @@ async fn fire_delayed_event(
 			if !receivers.is_empty() {
 				repository::lock_retained_quota_if_capped(&mut **tx, tenant).await?;
 			}
-			let too_deep = delayed.chain_depth > events::MAX_CHAIN_DEPTH;
-			let mut delivered_count = 0_usize;
-			for (sub, duty) in receivers {
-				if delayed.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
-					continue;
-				}
-				if repository::has_event_id(&mut **tx, tenant, duty.id, delayed.event_id).await? {
-					delivered_count += 1;
-					continue;
-				}
-				let row = DutyEvent {
-					id: Uuid::now_v7(),
-					duty_id: duty.id,
-					trigger_id: sub.trigger_id,
-					seq: 0,
-					source: EventSource::Delayed,
-					topic: Some(delayed.topic.clone()),
-					event_key: Some(delayed.event_key.clone()),
+			let delivered = repository::deliver_to(
+				&mut **tx,
+				tenant,
+				receivers,
+				&repository::TopicEvent {
+					node: &delayed.node,
+					topic: &delayed.topic,
+					key: Some(&delayed.event_key),
 					event_id: delayed.event_id,
+					payload: &delayed.payload.0,
+					source: EventSource::Delayed,
+					received_at: delayed.deliver_at,
+					storage: repository::StorageCheck::Unchecked,
+				},
+				&repository::EventCause {
 					cause_task_id: delayed.cause_task_id,
 					cause_duty_id: delayed.cause_duty_id,
 					chain_depth: delayed.chain_depth,
-					redelivered_from: None,
-					attempts: 0,
-					next_retry_at: None,
-					received_at: delayed.deliver_at,
-					payload: delayed.payload.0.clone(),
-					payload_visible: false,
-					outcome: if too_deep {
-						EventOutcome::Skipped
-					} else {
-						EventOutcome::Pending
-					},
-					reason: too_deep
-						.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
-					task_id: None,
-					router: None,
-				};
-				repository::insert_event(
-					&mut **tx,
-					tenant,
-					duty.thread_id,
-					&row,
-					None,
-					repository::StorageCheck::Unchecked,
-				)
-				.await?;
-				delivered_count += 1;
+				},
+			)
+			.await?;
+			// The first copy takes the place of the pending one. More copies need
+			// room: without it nothing is written, and the event stays pending
+			// for a later pass.
+			if delivered.recorded > 1 {
+				repository::enforce_retained_total(&mut **tx, tenant).await?;
 			}
-			Ok((true, delivered_count == 0))
+			Ok((true, delivered.receivers == 0))
 		})
 		.await?;
 	if unreceived {
@@ -1463,6 +1587,85 @@ pub(super) async fn enqueue_completion(
 	Ok(())
 }
 
+/// Reports to the Duty what the Conductor reached with work it handed over, for
+/// its Router to decide what follows (#1659 decision 1). The caller holds the
+/// Duty's row.
+pub(super) async fn enqueue_conductor_result(
+	tx: &mut dyn TransactionExecutor,
+	ended: &duty_repository::Ended,
+	duty: &Duty,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	use crate::apps::workspaces::repositories::{duty_scripts, goals};
+	let tenant = &ended.tenant;
+	let cause = repository::resolve_cause(&mut *tx, tenant, ended.task).await?;
+	let task = goals::task(&mut *tx, ended.task, false).await?;
+	let key = duty_scripts::work_key(&mut *tx, tenant, ended.task).await?;
+	let (result, error) = duty_scripts::outcome(&mut *tx, tenant, ended.task).await?;
+	let payload = events::ConductorResult {
+		task_id: ended.task,
+		thread_id: task.thread_id,
+		key: key.as_deref(),
+		goal: task.goal.as_deref(),
+		status: ended.status,
+		result: result.as_deref(),
+		error: error.as_deref(),
+	}
+	.payload();
+	repository::enqueue(
+		tx,
+		tenant,
+		duty.thread_id,
+		duty.id,
+		None,
+		EventSource::ConductorResult,
+		None,
+		now,
+		payload,
+		Some(&cause),
+	)
+	.await
+}
+
+/// Brings a standing Duty what a team that names it reached (#1659, ADR 0266).
+/// The caller holds the Duty's row.
+pub(super) async fn enqueue_thread_result(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: &Duty,
+	task: &aidash_domain::Task,
+	status: aidash_domain::duties::TickStatus,
+	cause: &repository::EventCause,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let (result, error) =
+		crate::apps::workspaces::repositories::duty_scripts::outcome(&mut *tx, tenant, task.id)
+			.await?;
+	let payload = events::ConductorResult {
+		task_id: task.id,
+		thread_id: task.thread_id,
+		key: None,
+		goal: task.goal.as_deref(),
+		status,
+		result: result.as_deref(),
+		error: error.as_deref(),
+	}
+	.payload();
+	repository::enqueue(
+		tx,
+		tenant,
+		duty.thread_id,
+		duty.id,
+		None,
+		EventSource::ThreadResult,
+		None,
+		now,
+		payload,
+		Some(cause),
+	)
+	.await
+}
+
 /// Marks the `duty_events` row whose started Task ended `Failed` as `failed`
 /// (#1656 Section G).
 pub(super) async fn mark_task_failed(
@@ -1484,7 +1687,8 @@ pub(super) async fn deliver_pending(
 	let mut after_seq = None;
 	let mut delivered = 0;
 	loop {
-		let page = repository::pending_duties(&f.store.pool, now, after_seq, BATCH).await?;
+		let page =
+			repository::pending_duties(outside, &f.store.pool, now, after_seq, BATCH).await?;
 		let last_page = page.len() < BATCH as usize;
 		for pending in page {
 			after_seq = Some(pending.min_seq);
@@ -1503,6 +1707,235 @@ pub(super) async fn deliver_pending(
 			return Ok(delivered > 0);
 		}
 	}
+}
+
+/// Gives each new wait of a document the events that were delivered while the document
+/// was being applied (#1659). Whether one answered. A wait that fails stays behind, and
+/// paging past it tries each at most once per pass.
+pub(super) async fn catch_up_waits(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<bool> {
+	const BATCH: u64 = 256;
+	let mut answered = false;
+	let mut after = None;
+	loop {
+		let page = repository::waits_behind(outside, &f.store.pool, after, BATCH).await?;
+		let last_page = page.len() < BATCH as usize;
+		for (tenant, duty, wait) in page {
+			after = Some(wait);
+			match catch_up_wait(outside, f, &tenant, duty, wait).await {
+				Ok(woken) => answered |= woken,
+				Err(error) => {
+					tracing::warn!(%error, %wait, "a wait for a Duty's event could not be caught up");
+					outside.continue_after(error)?;
+				}
+			}
+		}
+		if last_page {
+			return Ok(answered);
+		}
+	}
+}
+
+enum CatchUp {
+	Done(bool),
+	Retry,
+}
+
+/// Compares `wait` once with events that were delivered while its document was being
+/// applied, re-checking requester authority and event visibility before locking the
+/// Duty row so live and catch-up paths share the same lock order and visibility fence.
+async fn catch_up_wait(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	duty_id: Uuid,
+	wait: Uuid,
+) -> Result<bool> {
+	use std::collections::{BTreeMap, BTreeSet};
+
+	for _ in 0..3 {
+		match with_requester_lease(outside, f, tenant, duty_id, async |lease, attempted| {
+			let Some((wait_requester, after_seq)) =
+				repository::behind_wait(lease.tx(), tenant, wait).await?
+			else {
+				return Ok(CatchUp::Done(false));
+			};
+			let Some(preview_duty) =
+				duty_repository::load(lease.tx(), tenant, duty_id, false).await?
+			else {
+				return Ok(CatchUp::Done(false));
+			};
+			if !attempted.matches(&preview_duty) {
+				return Ok(CatchUp::Retry);
+			}
+			let candidates = if preview_duty.halt.is_none()
+				&& preview_duty.requester == wait_requester
+			{
+				repository::observed_events_after(lease.tx(), tenant, duty_id, after_seq).await?
+			} else {
+				Vec::new()
+			};
+
+			// Check Node and Thread permissions in strict rank order (Nodes <
+			// AuthorizationThreads < Duties) before taking the Duty row lock.
+			let mut event_nodes = BTreeMap::<Uuid, Option<String>>::new();
+			let mut nodes = BTreeSet::<String>::new();
+			for event in &candidates {
+				if matches!(
+					event.source,
+					EventSource::Topic | EventSource::Delayed | EventSource::DataChange
+				) {
+					let node = match resolve_trigger(lease.tx(), tenant, &preview_duty, event)
+						.await?
+					{
+						Some((
+							TriggerKind::Topic { node, .. } | TriggerKind::DataChange { node, .. },
+							_,
+						)) => {
+							nodes.insert(node.clone());
+							Some(node)
+						}
+						_ => None,
+					};
+					event_nodes.insert(event.id, node);
+				}
+			}
+			let mut readable_nodes = BTreeMap::<String, bool>::new();
+			for node in nodes {
+				let allowed = match check_node_permission(lease.access_mut(), &node, "node.read")
+					.await
+				{
+					Ok(_) => true,
+					Err(error) if super::duties::refused(&error) || requester_refused(&error) => {
+						false
+					}
+					Err(error) => return Err(error),
+				};
+				readable_nodes.insert(node, allowed);
+			}
+
+			let mut threads = BTreeSet::<Uuid>::new();
+			threads.insert(preview_duty.thread_id);
+			let mut result_threads = BTreeMap::<Uuid, Option<Uuid>>::new();
+			for event in &candidates {
+				if event.source.is_work_result() {
+					let thread: Option<Uuid> =
+						serde_json::from_value(event.payload["thread_id"].clone()).ok();
+					if let Some(thread) = thread {
+						threads.insert(thread);
+					}
+					result_threads.insert(event.id, thread);
+				}
+			}
+			let mut readable_threads = BTreeMap::<Uuid, bool>::new();
+			for thread in threads {
+				let allowed = match lease.access_mut().allowed(thread, "thread.read").await {
+					Ok(allowed) => allowed,
+					Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => false,
+					Err(error) => return Err(error),
+				};
+				readable_threads.insert(thread, allowed);
+			}
+			let duty_readable = readable_threads
+				.get(&preview_duty.thread_id)
+				.copied()
+				.unwrap_or(false);
+			let mut allowed_events = BTreeMap::<Uuid, bool>::new();
+			for event in &candidates {
+				let allowed = if !duty_readable {
+					false
+				} else if event.source.is_work_result() {
+					result_threads
+						.get(&event.id)
+						.copied()
+						.flatten()
+						.and_then(|thread| readable_threads.get(&thread).copied())
+						.unwrap_or(false)
+				} else if let Some(node) = event_nodes.get(&event.id) {
+					node.as_deref()
+						.and_then(|name| readable_nodes.get(name).copied())
+						.unwrap_or(false)
+				} else {
+					true
+				};
+				allowed_events.insert(event.id, allowed);
+			}
+
+			let Some(duty) = duty_repository::load(lease.tx(), tenant, duty_id, true).await? else {
+				return Ok(CatchUp::Done(false));
+			};
+			if !attempted.matches(&duty) {
+				return Ok(CatchUp::Retry);
+			}
+			if duty.halt.is_some() || !duty_readable || duty.requester != wait_requester {
+				repository::claim_wait_catch_up(lease.tx(), tenant, wait).await?;
+				return Ok(CatchUp::Done(false));
+			}
+			let missed =
+				repository::observed_events_after(lease.tx(), tenant, duty.id, after_seq).await?;
+			if missed
+				.iter()
+				.any(|event| !allowed_events.contains_key(&event.id))
+			{
+				return Ok(CatchUp::Retry);
+			}
+			let Some(_) = repository::claim_wait_catch_up(lease.tx(), tenant, wait).await? else {
+				return Ok(CatchUp::Done(false));
+			};
+			for event in missed {
+				if allowed_events.get(&event.id).copied().unwrap_or(false)
+					&& repository::answer_waits(lease.tx(), tenant, &event, Some(wait)).await?
+				{
+					return Ok(CatchUp::Done(true));
+				}
+			}
+			Ok(CatchUp::Done(false))
+		})
+		.await?
+		{
+			RequesterOutcome::Ready(CatchUp::Done(woken)) => return Ok(woken),
+			RequesterOutcome::Ready(CatchUp::Retry) => continue,
+			RequesterOutcome::Gone => {
+				let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+				f.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						duty_repository::load(&mut *tx, tenant, duty_id, true).await?;
+						repository::claim_wait_catch_up(&mut *tx, tenant, wait).await?;
+						Ok(())
+					})
+					.await?;
+				return Ok(false);
+			}
+			RequesterOutcome::Refused { attempted, .. } => {
+				let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+				match f
+					.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let Some(duty) =
+							duty_repository::load(&mut *tx, tenant, duty_id, true).await?
+						else {
+							repository::claim_wait_catch_up(&mut *tx, tenant, wait).await?;
+							return Ok(CatchUp::Done(false));
+						};
+						if !attempted.matches(&duty) {
+							return Ok(CatchUp::Retry);
+						}
+						repository::claim_wait_catch_up(&mut *tx, tenant, wait).await?;
+						Ok(CatchUp::Done(false))
+					})
+					.await?
+				{
+					CatchUp::Done(woken) => return Ok(woken),
+					CatchUp::Retry => continue,
+				}
+			}
+		}
+	}
+	Ok(false)
 }
 
 /// Whether a webhook sender should send an event again: it was not recorded
@@ -1552,10 +1985,7 @@ fn new_pending_event(
 		next_retry_at: None,
 		received_at,
 		payload,
-		payload_visible: !matches!(
-			source,
-			EventSource::Topic | EventSource::Delayed | EventSource::DataChange
-		),
+		payload_visible: source.readable_on_arrival(),
 		outcome: EventOutcome::Pending,
 		reason: None,
 		task_id: None,
@@ -1566,6 +1996,7 @@ fn new_pending_event(
 /// Records an incoming event as `pending` in `duty_events` under the Duty's
 /// row lock, checking webhook replay deduplication before inserting.
 async fn record_pending(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	trigger: &DutyTrigger,
@@ -1594,7 +2025,7 @@ async fn record_pending(
 	}
 	f.store
 		.pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			let Some(duty) =
 				duty_repository::load(&mut **tx, tenant, trigger.duty_id, true).await?
 			else {
@@ -1628,6 +2059,7 @@ async fn record_pending(
 /// Duty's lock, then processes it in the same request so the sender learns the
 /// decided outcome (or `pending` if processing hit a transient error).
 async fn deliver(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	trigger: &DutyTrigger,
@@ -1635,28 +2067,25 @@ async fn deliver(
 	delivery: Option<&repository::Delivery>,
 	cause: Option<&repository::EventCause>,
 ) -> Result<DutyEvent> {
-	let recorded = match record_pending(f, tenant, trigger, payload, delivery, cause).await? {
-		Recorded::Pending(event) => event,
-		Recorded::Repeat(first) => return Ok(first),
-		Recorded::Gone => return Err(Error::NotFound("duty not found".into())),
-	};
-	let (recorded, event) = crate::database::provider_io::run_owner(
-		crate::database::provider_io::run_root(async |outside| {
-			if let Err(error) = process_duty(outside, f, tenant, trigger.duty_id, Utc::now()).await
-			{
-				tracing::warn!(
-					%error,
-					duty = %trigger.duty_id,
-					event = %recorded.id,
-					"recorded Duty event processing failed transiently; staying pending",
-				);
-				return Ok::<_, Error>((recorded.clone(), None));
-			}
-			let event =
-				repository::event_by_id(outside, &f.store.pool, tenant, recorded.id).await?;
-			Ok((recorded.clone(), event))
-		}),
-	)
+	let recorded =
+		match record_pending(outside, f, tenant, trigger, payload, delivery, cause).await? {
+			Recorded::Pending(event) => event,
+			Recorded::Repeat(first) => return Ok(first),
+			Recorded::Gone => return Err(Error::NotFound("duty not found".into())),
+		};
+	let (recorded, event) = async {
+		if let Err(error) = process_duty(outside, f, tenant, trigger.duty_id, Utc::now()).await {
+			tracing::warn!(
+				%error,
+				duty = %trigger.duty_id,
+				event = %recorded.id,
+				"recorded Duty event processing failed transiently; staying pending",
+			);
+			return Ok::<_, Error>((recorded.clone(), None));
+		}
+		let event = repository::event_by_id(outside, &f.store.pool, tenant, recorded.id).await?;
+		Ok((recorded.clone(), event))
+	}
 	.await?;
 	Ok(event.unwrap_or(recorded))
 }
@@ -1675,7 +2104,7 @@ pub(crate) async fn process_duty(
 	let booked_triggers = f
 		.store
 		.pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			repository::booked_triggers_for_duty(&mut **tx, tenant, duty_id).await
 		})
 		.await?;
@@ -1683,7 +2112,7 @@ pub(crate) async fn process_duty(
 		let Some(event_id) = f
 			.store
 			.pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				repository::oldest_due_pending_for_trigger(
 					&mut **tx, tenant, duty_id, trigger_id, now,
 				)
@@ -1697,7 +2126,7 @@ pub(crate) async fn process_duty(
 			Ok(true) => processed += 1,
 			Ok(false) => {}
 			Err(error) => {
-				let _ = reschedule_retry(f, tenant, event_id, now).await;
+				let _ = reschedule_retry(outside, f, tenant, event_id, now).await;
 				return Err(error);
 			}
 		}
@@ -1707,7 +2136,7 @@ pub(crate) async fn process_duty(
 		let head = f
 			.store
 			.pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				repository::head_pending_event(&mut **tx, tenant, duty_id).await
 			})
 			.await?;
@@ -1732,7 +2161,7 @@ pub(crate) async fn process_duty(
 			}
 			Ok(HeadStep::Done) => break,
 			Err(error) => {
-				let _ = reschedule_retry(f, tenant, head_id, now).await;
+				let _ = reschedule_retry(outside, f, tenant, head_id, now).await;
 				return Err(error);
 			}
 		}
@@ -1754,11 +2183,11 @@ async fn skip_behind_held_head(
 	now: DateTime<Utc>,
 ) -> Result<usize> {
 	const BATCH: u64 = 256;
-	let result = with_requester_lease(outside, f, tenant, duty_id, async |lease| {
+	let result = with_requester_lease(outside, f, tenant, duty_id, async |lease, _| {
 		let Some(duty) = duty_repository::load(lease.tx(), tenant, duty_id, true).await? else {
 			return Ok(0);
 		};
-		if duty.definition.router.is_some() {
+		if duty.definition.router_program().is_some() {
 			return Ok(0);
 		}
 		// The same checks, in the same order, as the head path.
@@ -1829,11 +2258,12 @@ async fn skip_behind_held_head(
 	match result {
 		RequesterOutcome::Ready(skipped) => Ok(skipped),
 		// The head path settles a Duty that is gone or whose Requester lost access.
-		RequesterOutcome::Gone | RequesterOutcome::Refused(_) => Ok(0),
+		RequesterOutcome::Gone | RequesterOutcome::Refused { .. } => Ok(0),
 	}
 }
 
 async fn reschedule_retry(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	event_id: Uuid,
@@ -1842,16 +2272,42 @@ async fn reschedule_retry(
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	f.store
 		.pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			repository::reschedule_retry(&mut **tx, tenant, event_id, now).await
 		})
 		.await
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequesterSnapshot {
+	requester: String,
+	credential_id: Uuid,
+	thread_id: Uuid,
+}
+
+impl RequesterSnapshot {
+	fn of(duty: &Duty) -> Self {
+		Self {
+			requester: duty.requester.clone(),
+			credential_id: duty.credential_id,
+			thread_id: duty.thread_id,
+		}
+	}
+
+	fn matches(&self, duty: &Duty) -> bool {
+		self.requester == duty.requester
+			&& self.credential_id == duty.credential_id
+			&& self.thread_id == duty.thread_id
+	}
+}
+
 enum RequesterOutcome<T> {
 	Ready(T),
 	Gone,
-	Refused(String),
+	Refused {
+		reason: String,
+		attempted: RequesterSnapshot,
+	},
 }
 
 async fn with_requester_lease<T>(
@@ -1859,7 +2315,7 @@ async fn with_requester_lease<T>(
 	f: &Federation,
 	tenant: &str,
 	duty_id: Uuid,
-	work: impl for<'l, 's> AsyncFnOnce(&'l mut Lease<'s>) -> Result<T>,
+	work: impl for<'l, 's, 'r> AsyncFnOnce(&'l mut Lease<'s>, &'r RequesterSnapshot) -> Result<T>,
 ) -> Result<RequesterOutcome<T>> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let Some(duty) = f
@@ -1872,24 +2328,26 @@ async fn with_requester_lease<T>(
 	else {
 		return Ok(RequesterOutcome::Gone);
 	};
+	let attempted = RequesterSnapshot::of(&duty);
 	let identity = SubjectIdentity {
 		http_session: None,
-		credential_id: duty.credential_id,
+		credential_id: attempted.credential_id,
 		tenant: tenant.to_owned(),
-		subject: duty.requester.clone(),
+		subject: attempted.requester.clone(),
 	};
 	let mut authorized = false;
 	match Access::scoped(outside, &f.store, &identity, async |access| {
 		authorized = true;
 		let mut lease = Lease::from_borrowed(access);
-		work(&mut lease).await
+		work(&mut lease, &attempted).await
 	})
 	.await
 	{
 		Ok(value) => Ok(RequesterOutcome::Ready(value)),
-		Err(error) if !authorized && requester_refused(&error) => Ok(RequesterOutcome::Refused(
-			"the Requester lost access".into(),
-		)),
+		Err(error) if !authorized && requester_refused(&error) => Ok(RequesterOutcome::Refused {
+			reason: "the Requester lost access".into(),
+			attempted,
+		}),
 		Err(error) => Err(error),
 	}
 }
@@ -1900,6 +2358,13 @@ async fn resolve_trigger(
 	duty: &Duty,
 	event: &DutyEvent,
 ) -> Result<Option<(TriggerKind, WhileBusy)>> {
+	// What the Conductor reached waits for a paused Duty rather than get lost.
+	if event.source == EventSource::ConductorResult {
+		return Ok(Some((TriggerKind::ConductorResult, WhileBusy::All)));
+	}
+	if event.source == EventSource::ThreadResult {
+		return Ok(Some((TriggerKind::ThreadResult, WhileBusy::All)));
+	}
 	if event.source == EventSource::Watcher || event.trigger_id == duty.id {
 		let while_busy = duty
 			.definition
@@ -1910,6 +2375,7 @@ async fn resolve_trigger(
 	}
 	Ok(repository::trigger_for(tx, tenant, event.trigger_id)
 		.await?
+		.filter(|trigger| trigger.duty_id == duty.id && event.duty_id == duty.id)
 		.map(|trigger| (trigger.kind, trigger.while_busy)))
 }
 
@@ -1921,14 +2387,22 @@ enum PayloadVisibility {
 
 /// Checks Section B `node.read` visibility before handover on `topic`,
 /// `delayed`, or `data_change` events, and evaluates optional `filter_json`
-/// against the referenced record version for `data_change` events. Only a
+/// against the referenced record version for `data_change` events. A
+/// work result is handed over only while the Requester may read the
+/// Thread that reached it: a Duty may have changed hands since. Only a
 /// definite refusal marks the row `failed`; transient errors propagate so the
 /// event stays `pending` and retries.
 async fn ensure_payload_visible(
 	lease: &mut Lease<'_>,
 	kind: &TriggerKind,
 	event: &mut DutyEvent,
+	result_readable: bool,
 ) -> Result<PayloadVisibility> {
+	if event.source.is_work_result() && !result_readable {
+		return Ok(PayloadVisibility::Refused(
+			aidash_domain::duties::skip::RESULT_UNREADABLE.into(),
+		));
+	}
 	if matches!(event.source, EventSource::Topic | EventSource::Delayed) && !event.payload_visible {
 		let TriggerKind::Topic { node, .. } = kind else {
 			return Ok(PayloadVisibility::Refused(
@@ -2024,7 +2498,7 @@ async fn deliver_if_booked(
 	let has_booking = f
 		.store
 		.pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			let Some(event) = repository::lock_pending_event(&mut **tx, tenant, event_id).await?
 			else {
 				return Ok(false);
@@ -2035,7 +2509,7 @@ async fn deliver_if_booked(
 	if !has_booking {
 		return Ok(false);
 	}
-	match with_requester_lease(outside, f, tenant, duty_id, async |lease| {
+	match with_requester_lease(outside, f, tenant, duty_id, async |lease, _| {
 		let Some(duty) = duty_repository::load(lease.tx(), tenant, duty_id, true).await? else {
 			return Ok(false);
 		};
@@ -2049,7 +2523,7 @@ async fn deliver_if_booked(
 		if !repository::has_booking(lease.tx(), tenant, event.trigger_id).await? {
 			return Ok(false);
 		}
-		match ensure_payload_visible(lease, &kind, &mut event).await? {
+		match ensure_payload_visible(lease, &kind, &mut event, false).await? {
 			PayloadVisibility::Visible => {}
 			PayloadVisibility::Filtered(reason) => {
 				event.outcome = EventOutcome::Filtered;
@@ -2088,26 +2562,30 @@ async fn deliver_if_booked(
 	{
 		Ok(RequesterOutcome::Ready(value)) => Ok(value),
 		Ok(RequesterOutcome::Gone) => Ok(false),
-		Ok(RequesterOutcome::Refused(reason)) => {
-			mark_pending_outcome(
+		Ok(RequesterOutcome::Refused { reason, attempted }) => {
+			let step = mark_pending_outcome(
+				outside,
 				f,
 				tenant,
 				duty_id,
 				event_id,
 				EventOutcome::Skipped,
 				Some(reason),
+				Some(&attempted),
 			)
 			.await?;
-			Ok(true)
+			Ok(matches!(step, HeadStep::ProcessedContinue))
 		}
 		Err(error) if super::duties::refused(&error) => {
 			mark_pending_outcome(
+				outside,
 				f,
 				tenant,
 				duty_id,
 				event_id,
 				EventOutcome::Failed,
 				Some(super::duties::recorded_reason(&error)),
+				None,
 			)
 			.await?;
 			Ok(true)
@@ -2124,7 +2602,8 @@ async fn advance_head_event(
 	event_id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<HeadStep> {
-	match with_requester_lease(outside, f, tenant, duty_id, async |lease| {
+	match with_requester_lease(outside, f, tenant, duty_id, async |lease, _| {
+		let readable = result_readable(lease.access_mut(), event_id).await?;
 		let Some(duty) = duty_repository::load(lease.tx(), tenant, duty_id, true).await? else {
 			return Ok(HeadStep::Done);
 		};
@@ -2138,13 +2617,31 @@ async fn advance_head_event(
 			repository::update_event(lease.tx(), tenant, &event, None).await?;
 			return Ok(HeadStep::ProcessedContinue);
 		}
-		let Some((kind, while_busy)) = resolve_trigger(lease.tx(), tenant, &duty, &event).await?
-		else {
+		// Its Thread ended, so nothing it could start is wanted any more.
+		if duty.halt == Some(Halt::ThreadEnded)
+			|| duty_seats::is_over(lease.tx(), tenant, duty.id).await?
+		{
 			event.outcome = EventOutcome::Skipped;
-			event.reason = Some(aidash_domain::duties::skip::TRIGGER_REMOVED.into());
+			event.reason = Some(aidash_domain::duties::skip::THREAD_ENDED.into());
 			repository::update_event(lease.tx(), tenant, &event, None).await?;
 			return Ok(HeadStep::ProcessedContinue);
-		};
+		}
+		use aidash_domain::duties::delivery::{Delivery, subscription};
+		let trigger = resolve_trigger(lease.tx(), tenant, &duty, &event).await?;
+		let hold_when_blocked =
+			match subscription(event.outcome, trigger.as_ref().map(|(_, policy)| *policy)) {
+				Delivery::Cancelled => {
+					event.outcome = EventOutcome::Skipped;
+					event.reason = Some(aidash_domain::duties::skip::TRIGGER_REMOVED.into());
+					repository::update_event(lease.tx(), tenant, &event, None).await?;
+					return Ok(HeadStep::ProcessedContinue);
+				}
+				Delivery::Duplicate => return Ok(HeadStep::Continue),
+				Delivery::Dispatch { hold_when_blocked } => hold_when_blocked,
+			};
+		let (kind, while_busy) = trigger.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		// Section C: enforce latest_per_key under the Duty's lock when an
 		// event reaches head and before the Router sees it.
 		if while_busy == WhileBusy::LatestPerKey
@@ -2169,7 +2666,7 @@ async fn advance_head_event(
 		}
 		let mut run = None;
 		if repository::has_booking(lease.tx(), tenant, event.trigger_id).await? {
-			match ensure_payload_visible(lease, &kind, &mut event).await? {
+			match ensure_payload_visible(lease, &kind, &mut event, readable).await? {
 				PayloadVisibility::Visible => {}
 				PayloadVisibility::Filtered(reason) => {
 					event.outcome = EventOutcome::Filtered;
@@ -2194,26 +2691,34 @@ async fn advance_head_event(
 		}
 		let mut next_step = HeadStep::ProcessedContinue;
 		if run.is_none() {
+			repository::lock_open_waits(lease.tx(), tenant, duty.id).await?;
+			// Only a Router acts on the Conductor's result: the Duty's own work
+			// started for it would report again, without end (#1659).
+			if event.source == EventSource::ConductorResult
+				&& duty.definition.router_program().is_none()
+			{
+				event.outcome = EventOutcome::Skipped;
+				event.reason = Some(aidash_domain::duties::skip::RESULT_WITHOUT_ROUTER.into());
 			// Section D (1): halted
-			if duty.halt.is_some() {
-				if while_busy != WhileBusy::Skip {
+			} else if duty.halt.is_some() {
+				if hold_when_blocked {
 					return Ok(HeadStep::Hold);
 				}
 				event.outcome = EventOutcome::Skipped;
 				event.reason = Some(format!("the Duty is {}", duty.status()));
 			// Section D (2): Router (one at a time)
-			} else if let Some(router) = &duty.definition.router {
+			} else if let Some(router) = duty.definition.router_program() {
 				if repository::has_routing_event(lease.tx(), tenant, duty.id).await? {
 					return Ok(HeadStep::Hold);
 				}
-				if while_busy != WhileBusy::Skip
+				if hold_when_blocked
 					&& super::duties::budget_skip(lease, tenant, &duty, now)
 						.await?
 						.is_some()
 				{
 					return Ok(HeadStep::Hold);
 				}
-				match ensure_payload_visible(lease, &kind, &mut event).await? {
+				match ensure_payload_visible(lease, &kind, &mut event, readable).await? {
 					PayloadVisibility::Visible => {}
 					PayloadVisibility::Filtered(reason) => {
 						event.outcome = EventOutcome::Filtered;
@@ -2233,7 +2738,7 @@ async fn advance_head_event(
 				next_step = HeadStep::ProcessedHold;
 			// Section D (3): busy
 			} else if duty_repository::running(lease.tx(), tenant, duty.id).await? {
-				if while_busy != WhileBusy::Skip {
+				if hold_when_blocked {
 					return Ok(HeadStep::Hold);
 				}
 				event.outcome = EventOutcome::Skipped;
@@ -2242,14 +2747,14 @@ async fn advance_head_event(
 			} else if let Some(reason) =
 				super::duties::budget_skip(lease, tenant, &duty, now).await?
 			{
-				if while_busy != WhileBusy::Skip {
+				if hold_when_blocked {
 					return Ok(HeadStep::Hold);
 				}
 				event.outcome = EventOutcome::Skipped;
 				event.reason = Some(reason);
 			// Section D (5): start Task
 			} else {
-				match ensure_payload_visible(lease, &kind, &mut event).await? {
+				match ensure_payload_visible(lease, &kind, &mut event, readable).await? {
 					PayloadVisibility::Visible => {}
 					PayloadVisibility::Filtered(reason) => {
 						event.outcome = EventOutcome::Filtered;
@@ -2267,8 +2772,15 @@ async fn advance_head_event(
 				let description =
 					events::event_task_description(&duty.definition.mission, &event, &kind, None);
 				let title = duty.definition.title.clone();
-				let task =
-					start_with(f, lease, &duty, (now, ""), (title, description), None).await?;
+				let task = start_with(
+					f,
+					lease,
+					&duty,
+					(now, ""),
+					(title, description),
+					Work::Target,
+				)
+				.await?;
 				event.outcome = EventOutcome::Started;
 				event.task_id = Some(task);
 				duty_repository::insert_tick(
@@ -2284,6 +2796,7 @@ async fn advance_head_event(
 						reason: Some(format!("event: {}", kind.as_str())),
 						task_id: Some(task),
 						started_by: None,
+						conductor: duty.definition.conductor,
 					},
 				)
 				.await?;
@@ -2291,6 +2804,7 @@ async fn advance_head_event(
 		}
 		repository::update_event(lease.tx(), tenant, &event, run).await?;
 		if event.payload_visible
+			&& readable
 			&& duty.halt.is_none()
 			&& lease
 				.access_mut()
@@ -2308,26 +2822,30 @@ async fn advance_head_event(
 	{
 		Ok(RequesterOutcome::Ready(step)) => Ok(step),
 		Ok(RequesterOutcome::Gone) => Ok(HeadStep::Done),
-		Ok(RequesterOutcome::Refused(reason)) => {
+		Ok(RequesterOutcome::Refused { reason, attempted }) => {
 			mark_pending_outcome(
+				outside,
 				f,
 				tenant,
 				duty_id,
 				event_id,
 				EventOutcome::Skipped,
 				Some(reason),
+				Some(&attempted),
 			)
 			.await
 		}
 		// A definite refusal is a failed event with its reason, never retried.
 		Err(error) if super::duties::refused(&error) => {
 			mark_pending_outcome(
+				outside,
 				f,
 				tenant,
 				duty_id,
 				event_id,
 				EventOutcome::Failed,
 				Some(super::duties::recorded_reason(&error)),
+				None,
 			)
 			.await
 		}
@@ -2335,23 +2853,28 @@ async fn advance_head_event(
 	}
 }
 
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 async fn mark_pending_outcome(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	duty_id: Uuid,
 	event_id: Uuid,
 	outcome: EventOutcome,
 	reason: Option<String>,
+	expected: Option<&RequesterSnapshot>,
 ) -> Result<HeadStep> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	f.store
 		.pool
-		.scoped(&scope, async |tx| {
-			if duty_repository::load(&mut **tx, tenant, duty_id, true)
-				.await?
-				.is_none()
-			{
+		.scoped_with(outside, &scope, async |tx| {
+			let Some(duty) = duty_repository::load(&mut **tx, tenant, duty_id, true).await? else {
 				return Ok(HeadStep::Done);
+			};
+			if let Some(expected) = expected
+				&& !expected.matches(&duty)
+			{
+				return Ok(HeadStep::Hold);
 			}
 			let Some(mut event) =
 				repository::lock_pending_event(&mut **tx, tenant, event_id).await?

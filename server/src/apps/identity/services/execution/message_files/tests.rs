@@ -57,7 +57,12 @@ impl SendPhases for Script {
 		}
 		Ok(Staged(index, self.log.clone()))
 	}
-	async fn complete(&mut self, _: &(), staged: Vec<Staged>) -> Result<()> {
+	async fn complete(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &(),
+		staged: Vec<Staged>,
+	) -> Result<()> {
 		self.log
 			.lock()
 			.unwrap()

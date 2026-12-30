@@ -491,7 +491,7 @@ impl Gate {
 		timeout: Duration,
 	) -> aidash_application::Result<Ticket> {
 		self.admit_with(outside, timeout, |wait| {
-			aidash_application::Error::Port(Box::new(wait))
+			aidash_application::Error::Port(wait)
 		})
 		.await
 	}
@@ -500,7 +500,7 @@ impl Gate {
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		timeout: Duration,
-		on_wait: fn(DependencyWait) -> aidash_application::Error,
+		on_wait: fn(Box<DependencyWait>) -> aidash_application::Error,
 	) -> aidash_application::Result<Ticket> {
 		let decision = self
 			.change_with_wakes(outside, |state, wakes| {
@@ -513,7 +513,7 @@ impl Gate {
 						open.overdue(now)
 					};
 					if !probes {
-						return Err(self.member_wait(open, since, now));
+						return Err(Box::new(self.member_wait(open, since, now)));
 					}
 					let lease = Uuid::new_v4();
 					let span = if self.kind == "Provider" {
@@ -568,12 +568,12 @@ impl Gate {
 						Some("plan_allowance") => "plan_allowance",
 						_ => "resuming",
 					};
-					return Err(self.wait(
+					return Err(Box::new(self.wait(
 						reason,
 						release.since,
 						self.safety_net(now, reason),
 						None,
-					));
+					)));
 				}
 				Ok(Ticket {
 					generation: state.generation,
@@ -1120,7 +1120,7 @@ impl RunProvider {
 		let ticket = gate
 			.admit_with(outside, deadline, |wait| {
 				aidash_application::Error::Port(Box::new(
-					aidash_application::recovery::ProviderAdmissionWait(wait),
+					aidash_application::recovery::ProviderAdmissionWait(*wait),
 				))
 			})
 			.await?;
@@ -1610,19 +1610,35 @@ pub(super) async fn detach(
 	Ok(())
 }
 
-/// Count parked Runs in open or releasing Outages per kind.
-pub(crate) async fn parked_counts(
+/// Gauges for one dependency kind. Releasing Runs remain parked after the
+/// incident closes, but no longer contribute to the open incident gauges.
+#[derive(Default)]
+pub(crate) struct Sample {
+	pub(crate) open: usize,
+	pub(crate) oldest: Option<Time>,
+	pub(crate) waiting: BTreeMap<String, usize>,
+	pub(crate) parked: usize,
+}
+
+/// Sample both open and releasing Outages from the same database snapshot.
+pub(crate) async fn sample(
 	outside: &mut aidash_application::OutsideTx,
 	pool: &crate::database::native::Pool,
-	scope: DeploymentScopeReason,
-) -> Result<BTreeMap<String, usize>> {
-	let mut counts = BTreeMap::new();
-	for (_, _, kind, state) in active(outside, pool, scope).await? {
-		let open = state.open.as_ref().map_or(0, |open| open.members.len());
-		let release = state.release.as_ref().map_or(0, |r| r.members.len());
-		*counts.entry(kind).or_insert(0) += open + release;
+) -> Result<BTreeMap<String, Sample>> {
+	let mut samples = BTreeMap::<String, Sample>::new();
+	for (_, _, kind, state) in active(outside, pool, DeploymentScopeReason::UsageSampling).await? {
+		let sample = samples.entry(kind).or_default();
+		if let Some(open) = state.open {
+			sample.open += 1;
+			sample.oldest = Some(sample.oldest.map_or(open.started, |t| t.min(open.started)));
+			*sample.waiting.entry(open.reason).or_default() += open.members.len();
+			sample.parked += open.members.len();
+		}
+		if let Some(release) = state.release {
+			sample.parked += release.members.len();
+		}
 	}
-	Ok(counts)
+	Ok(samples)
 }
 
 /// Every Outage that is open or releases its members, as (id, tenant, kind, state).

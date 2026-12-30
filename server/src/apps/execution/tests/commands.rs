@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/environment.rs"]
-mod environment;
+#[allow(unused_imports)]
+use aidash_server_test_support::environment;
 use reinhardt::test::fixtures::temp_dir;
 use rstest::rstest;
 use serde_json::Value;

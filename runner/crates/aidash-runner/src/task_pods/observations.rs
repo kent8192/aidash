@@ -108,16 +108,26 @@ fn image_digest(raw: &str) -> Option<String> {
 	Some(digest.to_owned())
 }
 
+/// Whether the memory limit ended the sandbox that runs the commands.
+pub(crate) fn out_of_memory(pod: &Pod) -> bool {
+	pod.status
+		.iter()
+		.flat_map(|s| s.container_statuses.iter().flatten())
+		.filter(|c| c.name == "execution")
+		.filter_map(|c| c.state.as_ref()?.terminated.as_ref())
+		.any(|end| end.reason.as_deref() == Some("OOMKilled"))
+}
+
 /// Kubernetes evidence first, then the reason this Runner stopped the Pod for.
 fn end_reason(pod: Option<&Pod>, recorded: Option<&str>) -> &'static str {
+	if pod.is_some_and(out_of_memory) {
+		return "oom";
+	}
 	let v = json!(pod);
 	let mut evicted = v["status"]["reason"] == "Evicted";
 	for key in ["initContainerStatuses", "containerStatuses"] {
 		for c in v["status"][key].as_array().into_iter().flatten() {
 			let reason = c["state"]["terminated"]["reason"].as_str();
-			if reason == Some("OOMKilled") && c["name"] == "execution" {
-				return "oom";
-			}
 			evicted |= matches!(reason, Some("OOMKilled" | "Evicted"));
 		}
 	}
@@ -130,7 +140,11 @@ fn end_reason(pod: Option<&Pod>, recorded: Option<&str>) -> &'static str {
 	}
 }
 
-fn condition(pod: &Pod, kind: &str, status: &str, reason: Option<&str>) -> bool {
+pub(crate) fn unschedulable(pod: &Pod) -> bool {
+	condition(pod, "PodScheduled", "False", Some("Unschedulable"))
+}
+
+pub(super) fn condition(pod: &Pod, kind: &str, status: &str, reason: Option<&str>) -> bool {
 	pod.status
 		.iter()
 		.flat_map(|s| s.conditions.iter().flatten())
@@ -181,9 +195,27 @@ impl Controller {
 				continue;
 			}
 			seen.insert(uid.clone(), identity);
-			snapshot
-				.pods
-				.push(self.snapshot_pod(pod, uid, identity, &claims)?);
+			let snapshot_pod = self.snapshot_pod(pod, uid, identity, &claims)?;
+			if live::uses_empty_dir(pod)
+				&& let Some(claim_uid) = snapshot_pod.claim_uid.clone()
+			{
+				let bytes = pod
+					.spec
+					.as_ref()
+					.and_then(|spec| spec.volumes.as_ref())
+					.and_then(|vols| vols.iter().find(|v| v.name == "scratch"))
+					.and_then(|v| v.empty_dir.as_ref())
+					.and_then(|ed| ed.size_limit.as_ref())
+					.and_then(|q| memory_bytes(&q.0));
+				snapshot.volumes.push(SnapshotVolume {
+					task_layer_id: live::label(&pod.metadata, live::LAYER)
+						.and_then(canonical)
+						.unwrap_or(identity.pod_id),
+					claim_uid: Some(claim_uid),
+					bytes,
+				});
+			}
+			snapshot.pods.push(snapshot_pod);
 			// Each poll keeps the exec fence of the Pods it saw open for one lease.
 			let folder = self.task_folder(&identity.placement())?;
 			if folder.is_dir() {
@@ -253,6 +285,8 @@ impl Controller {
 		let spec = pod.spec.as_ref();
 		let serving = condition(pod, "Ready", "True", None);
 		let base = self.base_observation(pod, uid, &identity, serving)?;
+		let body = json!({"placement":identity.placement()});
+		let idle_seconds = self.execution_scope(&body)?.idle_seconds(&body, uid)?;
 		let requests = json!(spec.and_then(|s| s.resources.as_ref()));
 		Ok(SnapshotPod {
 			pod_id: identity.pod_id,
@@ -264,9 +298,10 @@ impl Controller {
 			ready: serving
 				&& pod.metadata.deletion_timestamp.is_none()
 				&& base.as_ref().is_none_or(|b| b.compatible),
-			claim_uid: storage::pod_claim_name(pod)
-				.and_then(|name| claims.get(name))
-				.and_then(|claim| claim.metadata.uid.clone()),
+			claim_uid: {
+				let claim = storage::pod_claim_name(pod).and_then(|name| claims.get(&name));
+				live::ephemeral_claim_uid(pod, claim)
+			},
 			reservation: reservation::resources(&requests["requests"]).and_then(
 				|(cpu, memory_bytes)| {
 					Some(Reservation {
@@ -278,10 +313,10 @@ impl Controller {
 			capacity: if condition(pod, "PodResizePending", "True", Some("Deferred")) {
 				Some("resize_deferred".into())
 			} else {
-				condition(pod, "PodScheduled", "False", Some("Unschedulable"))
-					.then(|| "unschedulable".into())
+				unschedulable(pod).then(|| "unschedulable".into())
 			},
 			base,
+			idle_seconds,
 		})
 	}
 

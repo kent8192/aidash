@@ -1,7 +1,7 @@
 //! `GET /api/executions/{run}/inference/stream` delivery, replay and closure.
 use super::{Conversation, common};
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_domain::provider::progress::{InterruptionReason, ProgressOutcome};
+use aidash_domain::provider::progress::{InferenceProgress, InterruptionReason, ProgressOutcome};
 use aidash_server::sse;
 use common::request;
 use futures_util::{StreamExt, stream::BoxStream};
@@ -221,6 +221,12 @@ async fn replay_resumes_after_the_cursor_without_duplicates(
 async fn without_a_cursor_the_stream_starts_at_the_latest_attempt(
 	#[future(awt)]
 	#[from(stream_fixture)]
+	// A live delta has no marker. Only pending polling can deliver it before
+	// the frame deadline when reconciliation is this slow.
+	#[with(Duration::from_secs(30), sse::Service::new(sse::Settings {
+		reconcile_interval: Duration::from_secs(60),
+		..sse::Settings::default()
+	}))]
 	fixture: Fixture,
 ) {
 	// Arrange
@@ -238,16 +244,37 @@ async fn without_a_cursor_the_stream_starts_at_the_latest_attempt(
 	// Act
 	let mut stream = fixture.stream(None, None).await;
 	let started = stream.frame().await;
-	c.text(worker, latest, "live").await;
+	let stale =
+		c.f.store
+			.append_inference_progress(&TEST_FIXTURE, c.run.id, worker, earlier, &[])
+			.await;
+	c.text(worker, latest, "\0").await;
+	c.f.store
+		.append_inference_progress(
+			&TEST_FIXTURE,
+			c.run.id,
+			worker,
+			latest,
+			&["live", "more"].map(|text| InferenceProgress::Text { text: text.into() }),
+		)
+		.await
+		.unwrap();
 	let live = stream.frame().await;
+	let more = stream.frame().await;
 
 	// Assert
+	assert!(matches!(
+		stale,
+		Err(aidash_server::error::Error::Conflict(_))
+	));
 	assert_eq!(started.id, Some(4));
 	assert_eq!(started.data["data"]["attempt_id"], json!(latest.0));
 	assert_eq!(started.data["data"]["kind"], "started");
 	assert_eq!(live.id, Some(5));
 	assert_eq!(live.event, "inference.delta");
 	assert_eq!(live.data["data"]["item"]["text"], "live");
+	assert_eq!(more.id, Some(6));
+	assert_eq!(more.data["data"]["item"]["text"], "more");
 	drop(stream);
 	fixture.finish().await;
 }

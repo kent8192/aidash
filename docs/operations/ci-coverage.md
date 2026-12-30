@@ -15,6 +15,15 @@ The Rust coverage upload job installs Codecov CLI 11.3.1 from PyPI through the p
 `codecov/codecov-action`'s official `use_pypi` input. OIDC authentication,
 the explicit LCOV input and `fail_ci_if_error: true` remain required.
 
+## Shared acceptance binaries
+
+PRs build `aidash` and `manage` with `--release` and Cargo's local ThinLTO
+(`lto = false`). This avoids running cross-crate optimization separately for
+both executables. The browser, collaboration, federation and Bruno jobs use
+the same verified pair. An expired artifact takes the same build path.
+Release CI on develop retains the shipping profile, including cross-crate
+ThinLTO. It remains the check for regressions specific to that optimization.
+
 ## E2E-only coverage floor
 
 Codecov reports all partitions together. The **Rust coverage upload** job also
@@ -39,45 +48,72 @@ directory and run `python3 scripts/e2e-coverage-gate.py <directory>`.
 
 ## Partitioned execution
 
-Sixteen independent jobs execute the locked Cargo targets in eight fields: foundation, server unit
-and binaries, identity, execution, persistence, collaboration, federation, and
-knowledge/marketplace. `scripts/rust-test-partitions.py` inventories the actual
-thread; new integration targets are assigned by their owning application.
-Unsupported target kinds fail the inventory instead of silently losing coverage.
-Each field has two shards. Cargo's target runner lists each test binary, sorts its
-exact test names and selects alternating names for shards 1 and 2. This splits
-large unit-test binaries as well as integration targets without running each test
-in a separate process. Parameterized cases retain their full identities, and each
-selected binary keeps its ordinary shared service fixtures and concurrency.
-`scripts/test-rust.sh --coverage --partition NAME --shard 1` builds the extension-enabled
-PostgreSQL image when required and writes `coverage/rust-NAME-1.lcov`; shard 2
-writes the corresponding `-2.lcov`. Omitting `--shard` runs the complete field.
-Each shard first runs `scripts/free-ci-runner-disk.sh`, which removes preinstalled
-toolchains no Rust test uses. The instrumented target directory and the per-test
-PostgreSQL databases share the runner's root disk, and federation shards had run out
-of space inside the PostgreSQL container.
+Sixteen independent test jobs execute the locked Cargo targets across eight
+partitions: `foundation`, `server-unit` (library tests only; zero-test server
+binaries are not compiled as test harnesses), `identity`, `execution`,
+`persistence`, `collaboration`, `federation`, and `knowledge-marketplace` (see
+[ADR 0269](../adr/0269-rust-tests-use-template-databases-shared-containers-and-partition-binaries.md)).
+Integration tests are consolidated into six partition binaries under
+`server/tests/` plus four process-isolated binaries (`execution_pods`,
+`page_reading`, `provider_credentials`, `authority_changes`) that mutate
+process-global state. `scripts/rust-test-partitions.py` inventories the actual
+Cargo targets; unmapped targets fail the inventory instead of silently losing
+coverage.
+Each partition has two shards, except `collaboration`, which has six
+(`SHARD_COUNTS` in `scripts/rust-test-partitions.py`). Cargo's target runner lists
+each test binary, sorts its exact test names and deals them out to the shards in turn.
+This splits large unit-test and consolidated integration binaries without
+running each test in a separate process. Parameterized cases retain their full
+identities, and default concurrency is `RUST_TEST_THREADS=4`.
+`scripts/test-rust.sh --coverage --partition NAME --shard 1` prepares the
+extension-enabled PostgreSQL image, starts one shared PostgreSQL and NATS
+container pair via `aidash-test-env` for non-`foundation` partitions, injects
+their URLs so every test binary clones an on-demand migrated template database
+(`STRATEGY FILE_COPY`), and writes `coverage/rust-NAME-1.lcov`; shard 2 writes
+`-2.lcov`, and so on. Omitting `--shard` runs the complete partition.
+In CI, `build-test-postgres` builds the disposable image once alongside the
+Rust archive producer (using GHA layer caching via `docker/build-push-action`)
+whenever any partition other than foundation is selected. The database shards
+download and load the same verified archive into separate local Docker daemons.
+Each shard still creates its own containers and databases. A missing artifact
+after expiry triggers a local build at the verified checkout. A partial,
+corrupt or mismatched download fails the shard before the tests run.
+Each build and test job first runs `scripts/free-ci-runner-disk.sh`, which
+removes preinstalled toolchains no Rust test uses, and activates runner swap
+with `scripts/setup-ci-swap.sh` (re-verifying active swap and the root disk
+reserve after cache restore and archive downloads).
 
-The uploader waits for all sixteen jobs and checks the exact set of nonempty LCOV
+The uploader waits for all shards and checks the exact set of nonempty LCOV
 artifacts. It submits all reports together with `flags: rust`; Codecov combines
 execution counts for shared source files. An absent or failed shard prevents
 the upload. `CI Success` also requires every partition and the upload separately.
 
-In CI, a single `build-rust-tests` job compiles `aidash_server` once (with
-`CARGO_BUILD_JOBS=1` and runner swap per ADR 0264) and streams each selected
-partition with `--build-archive --clean-test-binaries`. Full 8-partition runs
+In CI, `rust-tests` runs up to three groups in parallel: `foundation`,
+`server-unit`, and `integration` for the other six partitions (see
+[ADR 0280](../adr/0280-rust-test-archives-build-in-independent-groups.md)). Each
+group has its own build job, and its test shards start as soon as that job ends.
+The two groups that compile `aidash_server` use `mold` linking and runner swap, and
+one Cargo job wherever two server compilers could overlap (ADR 0280, ADR 0264). A build job streams each
+selected partition with `--build-archive --clean-test-binaries`,
+bundling `aidash-test-env` and required `CARGO_BIN_EXE_*` application binaries
+alongside `BUILD_SHA` and `rust-tests-<partition>.sha256`. Full 8-partition runs
 (shared-core PRs and `Release CI`) enable `--coverage` (`cargo llvm-cov show-env`),
-bundle the instrumented test executables and `cargo-llvm-cov`, and enforce the
-E2E-only coverage floor plus Codecov upload. App-local PRs running a subset of
-partitions build plain uninstrumented test archives and skip the coverage upload
-because the E2E floor requires all six E2E partitions together. Both shards
-download that partition's archive from the same run, run `--run-archive --shard N`
-at the same absolute workspace path with an empty target, and—when coverage is
-enabled—generate their own workspace report with `cargo llvm-cov report`.
-Build archives expire after one day. If the archive has expired, rerun failed
-jobs on the unchanged head as usual. The retried shard installs its build
-prerequisites and runs the locked single-step command for its original
-partition and shard. A missing archive on the first attempt, a partial download
-or an unreadable archive still fails the job.
+bundle `cargo-llvm-cov`, and enforce the E2E-only coverage floor plus Codecov
+upload. App-local PRs running a subset of partitions build plain uninstrumented
+test archives and skip the coverage upload because the E2E floor requires all
+six E2E partitions together. All shards download that partition's archive from
+the same run; `scripts/restore-rust-partition.sh` verifies `BUILD_SHA` and
+streams exact SHA-256 checks (`hashlib.file_digest`) before restoring the
+archive and optional `cargo-llvm-cov` binary. Each shard runs
+`--run-archive --shard N` at the same absolute workspace path with an empty
+target and, when coverage is enabled, generates its own workspace report with
+`cargo llvm-cov report`.
+Build archives expire after five days. If the archive has expired (leaving an
+empty download directory) and `git rev-parse HEAD` matches the expected workflow
+SHA, `scripts/restore-rust-partition.sh` installs prerequisites and sets
+`AIDASH_ALLOW_ARCHIVE_REBUILD=1` so the shard runs the locked single-step
+command for its original partition and shard. Partial downloads, checksum
+mismatches, or `BUILD_SHA` mismatches always fail closed.
 
 Local single-step coverage commands select `--workspace` and restrict execution with
 `--exclude-from-test`, while ordinary test commands retain their package selection.
@@ -103,7 +139,7 @@ available, but they are not prerequisites of `CI Success`.
 
 The isolated capability gate prepares the same extension-enabled PostgreSQL
 fixture before running its library and integration targets. Its Cargo cache is
-outside the sixteen instrumented coverage shards.
+outside the instrumented coverage shards.
 
 Before creating the isolated cluster, the gate compiles these exact Cargo targets
 and lists their tests. Every acceptance identifier must resolve to a listed test
@@ -235,15 +271,19 @@ jobs; keep the deadline and required acceptance assertions.
 
 ## Standalone products
 
-`Standalone Authentication web contracts` and `Standalone Marketplace web
-contracts` build the independent `enterprise/{auth,marketplace}/frontend` Pages
-projects, lint native/WASM targets, and run their Playwright contracts. The
-Authentication job publishes its built static assets for `Standalone native
-service acceptance`. That job builds only the two service packages, verifies
-their production dependency graphs, and runs `scripts/test-standalone-services.py`
-with a disposable PostgreSQL database and production bootstrap/seal scripts.
-It starts no Cloud server, worker, NATS or Cloud migrations. The `CI Success`
-aggregate requires this service acceptance job for full CI.
+The `standalone-pages` job installs wasm-pack once and builds both release
+bundles in the enterprise Cargo workspace. Three required checks run in parallel
+after the uploads finish.
+
+- Marketplace lints native and WASM targets and tests its Pages in Chromium.
+- Authentication runs the same checks for Auth and downloads both bundles
+  because its browser fixture signs in through the Marketplace BFF.
+- Native service acceptance builds the two service binaries and runs
+  `scripts/test-standalone-services.py` with both bundles and disposable PostgreSQL.
+  It starts no Cloud server, worker, NATS or Cloud migrations.
+
+`CI Success` requires the producer and all three consumers on full CI and
+when a scoped change selects the standalone products.
 
 `Standalone container acceptance` uses a separate runner to build all four
 images and run `scripts/test-standalone-compose.py` against the actual Compose

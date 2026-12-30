@@ -23,7 +23,10 @@ pub async fn prepare(
 	Path(task_id): Path<Uuid>,
 	Json(input): Json<PrepareInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.prepare(actor, task_id, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.prepare(outside, actor, task_id, input).await)
+	}))
+	.await
 }
 
 #[post(
@@ -36,7 +39,10 @@ pub async fn revoke(
 	#[inject] actor: Actor,
 	Path((task_id, id)): Path<(Uuid, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.revoke(actor, (task_id, id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.revoke(outside, actor, (task_id, id)).await)
+	}))
+	.await
 }
 
 #[post(
@@ -49,7 +55,10 @@ pub async fn describe(
 	#[inject] peer: InboundCall,
 	Json(input): Json<VerifyInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.describe(peer.0, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.describe(outside, peer.0, input).await)
+	}))
+	.await
 }
 
 #[post(
@@ -89,7 +98,14 @@ pub async fn agent_inspection(
 	Path(task_id): Path<Uuid>,
 	Json(input): Json<aidash_domain::federation::execution::AgentInspectionInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.agent_inspection(actor, task_id, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.agent_inspection(outside, actor, task_id, input)
+				.await,
+		)
+	}))
+	.await
 }
 #[post(
 	"/api/tasks/{id}/remote-grants/models",
@@ -102,5 +118,8 @@ pub async fn task_models(
 	Path(task_id): Path<Uuid>,
 	Json(input): Json<aidash_domain::federation::execution::TaskModelOptionsInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.task_models(actor, task_id, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.task_models(outside, actor, task_id, input).await)
+	}))
+	.await
 }

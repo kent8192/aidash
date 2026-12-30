@@ -71,7 +71,7 @@ async fn approved(
 		let expected = match usage.purpose {
 			Purpose::Embedding => spec.embedding.map(|value| value.provider),
 			Purpose::Inference | Purpose::Summary => {
-				match serde_json::from_value::<AgentConfig>(spec.template.config)?.model {
+				match AgentConfig::from_stored(spec.template.config)?.model {
 					Some(model) => Some(model),
 					None => scope
 						.task_model(job)
@@ -150,7 +150,10 @@ pub async fn reserve_in(
 	for job in jobs {
 		transaction.lock_budget(job).await?;
 		if let Some(previous) = transaction.existing(job, usage).await? {
-			if previous.digest != digest || previous.state != "RESERVED" {
+			if previous.digest != digest
+				|| previous.state
+					!= aidash_domain::generation::lifecycle::ReservationState::Reserved
+			{
 				return Err(Error::Conflict(
 					"provider attempt already has a different or final reservation".into(),
 				));

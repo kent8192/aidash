@@ -4,7 +4,7 @@ use crate::{
 	ports::{Credentials, registry::CoreToolCatalog},
 	registry::DefinitionValidation,
 };
-use aidash_domain::{RunControl, RunPhase, registry::Entry};
+use aidash_domain::{RunPhase, registry::Entry};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use std::{
@@ -34,7 +34,6 @@ struct Scope {
 	knowledge: bool,
 	private_sources: usize,
 	document_error: bool,
-	pinned: usize,
 	deferred: bool,
 	standing: aidash_domain::standing_instructions::StandingInstructions,
 }
@@ -47,7 +46,6 @@ fn scope() -> Scope {
 		knowledge: true,
 		private_sources: 1,
 		document_error: false,
-		pinned: usize::MAX,
 		deferred: false,
 		standing: Default::default(),
 	}
@@ -55,7 +53,6 @@ fn scope() -> Scope {
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		thread_id: Uuid::new_v4(),
@@ -63,16 +60,9 @@ fn run() -> RunMetadata {
 		agent_id: "agent".into(),
 		agent_version: "1".into(),
 		phase: RunPhase::Thinking,
-		control: RunControl::Active,
-		step: 0,
 		revision: 1,
-		observed_input_seq: 0,
 		ledger_worker_ready: true,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: chrono::Utc::now(),
+		..crate::test_support::ready_run_metadata(chrono::Utc::now())
 	}
 }
 #[async_trait]
@@ -103,11 +93,9 @@ impl PromptSources for Scope {
 		self.trace.lock().unwrap().push("snapshot".into());
 		let node = "aidash://local";
 		let mut root = crate::test_support::agent("agent");
+		root.config["exposure"] = json!({"version":"deferred@1"});
 		if !self.skills {
-			root.config["remove_default"] = json!(["skill_list", "skill_load", "skill_read"]);
-		}
-		if self.deferred {
-			root.config["exposure"] = json!({"version":"deferred@1"});
+			root.config["remove_default"] = json!(["skill_asset_read"]);
 		}
 		let mut extras = vec![];
 		if self.knowledge {
@@ -152,22 +140,18 @@ impl PromptSources for Scope {
 		self.trace.lock().unwrap().push("contracts".into());
 		DefinitionValidation::new(Arc::new(Contracts))
 	}
-	async fn pinned_headroom(&self, _: Uuid) -> Result<usize> {
-		self.trace.lock().unwrap().push("pinned".into());
-		Ok(self.pinned)
-	}
 }
 
 #[rstest]
 #[tokio::test]
-async fn pinned_context_saturates_after_current_definition_and_knowledge_reads(
+async fn deferred_budgets_reserve_headroom_after_definition_and_knowledge_reads(
 	scope: Scope,
 	run: RunMetadata,
 ) {
-	assert_eq!(request(&scope, &run).await.unwrap(), 0);
+	assert!(request(&scope, &run).await.unwrap() > 0);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
-		["snapshot", "documents", "contracts", "pinned"]
+		["snapshot", "documents", "contracts"]
 	);
 }
 
@@ -217,6 +201,20 @@ async fn failed_private_read_precedes_capability_profile_resolution(
 #[tokio::test]
 async fn remote_media_routes_do_not_read_local_definitions(scope: Scope, mut run: RunMetadata) {
 	run.home_node = "remote".into();
+	assert_eq!(
+		media_routes(&scope, &run).await.unwrap(),
+		Vec::<Vec<String>>::new()
+	);
+	assert_eq!(*scope.trace.lock().unwrap(), Vec::<String>::new());
+}
+
+/// Script Runner calls no model, so its Run has no window and no media route.
+#[rstest]
+#[tokio::test]
+async fn a_script_runner_run_is_sized_without_a_model(scope: Scope, mut run: RunMetadata) {
+	run.agent_id = "aidash.script-runner".into();
+	run.agent_version = "1.0.0".into();
+	assert_eq!(message_limit(&scope, &run).await.unwrap(), 16_384);
 	assert_eq!(
 		media_routes(&scope, &run).await.unwrap(),
 		Vec::<Vec<String>>::new()

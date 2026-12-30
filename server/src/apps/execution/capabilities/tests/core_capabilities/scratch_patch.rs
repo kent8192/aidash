@@ -13,8 +13,9 @@ fn patch_dispatch() -> PatchDispatch {
 	PatchDispatch::default()
 }
 
-// Registry provider availability reads the Deployment profile from the process
-// environment. Give this test its own profile so it can seed the Scratch tools.
+// Registry provider availability reads the Deployment profile and settings from
+// the process environment. Give this test its own, so that the Registry is seeded
+// with the Scratch tools and Live previews.
 pub(super) async fn with_runner_profile() {
 	let root = tempfile::tempdir().unwrap();
 	let profile = root.path().join("profile.json");
@@ -28,11 +29,21 @@ pub(super) async fn with_runner_profile() {
 		.to_string(),
 	)
 	.unwrap();
+	let mut settings = common::settings_for("postgres://fixture@127.0.0.1:5432/unused");
+	settings.preview.domain = Some("preview-fixture.example".into());
+	std::fs::write(
+		root.path().join("base.toml"),
+		common::process_settings(&settings),
+	)
+	.unwrap();
 	let thread = std::thread::current();
 	let test = thread.name().expect("libtest names its test thread");
 	let output = tokio::process::Command::new(std::env::current_exe().unwrap())
 		.args(["--exact", test])
 		.env("AIDASH_CAPABILITY_PROFILE", profile)
+		// The Registry offers Live previews only with a preview domain.
+		.env("REINHARDT_SETTINGS_DIR", root.path())
+		.env("REINHARDT_ENV", "test")
 		.env("AIDASH_SCRATCH_PATCH_TEST_CHILD", "1")
 		.env("AIDASH_POLICY_WAIT_SECONDS", "10")
 		.env(
@@ -54,17 +65,26 @@ pub(super) async fn with_runner_profile() {
 fn patch_runner(patch_dispatch: PatchDispatch) -> Arc<reinhardt::ServerRouter> {
 	let PatchDispatch { entered, release } = patch_dispatch;
 	let receipt = std::sync::Mutex::new(None);
+	let pod = ObservedPod::new("volume-1");
+	let observed = pod.clone();
 	Arc::new(
 		reinhardt::test::stub::StubRouter::new()
 			// The patch is claimed for the volume this receipt names.
-			.post("/v3/tasks/{task}/pods/ensure", |_| async {
-				Ok(reinhardt::Response::ok()
-					.with_json(&json!({
-						"protocol":"aidash-runner/3", "pod":"pod", "claim":"claim",
-						"claim_uid":"volume-1",
-					}))
-					.unwrap())
+			.get("/v3/task-pods/observations", move |_| {
+				let observations = observed.observations();
+				async move {
+					Ok(reinhardt::Response::ok()
+						.with_json(&observations)
+						.unwrap())
+				}
 			})
+			.post(
+				"/v3/tasks/{task}/pods/ensure",
+				move |request: reinhardt::Request| {
+					let accepted = pod.ensure(&request.json::<Value>().unwrap());
+					async move { Ok(reinhardt::Response::ok().with_json(&accepted).unwrap()) }
+				},
+			)
 			.post(
 				"/v3/tasks/{task}/files/patch",
 				move |request: reinhardt::Request| {
@@ -124,6 +144,7 @@ async fn scratch_patch_claim_survives_runner_reply_loss(
 	#[from(capability_fixture)]
 	#[with("aidash://execution-test",_endpoint.clone(),FixtureRunner::Stub(_endpoint.clone()))]
 	core: CoreFuture,
+	worker_control: WorkerControl,
 ) {
 	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
 		with_runner_profile().await;
@@ -131,13 +152,14 @@ async fn scratch_patch_claim_survives_runner_reply_loss(
 	}
 	let c = core.await;
 	let run = admit(&c).await;
+	let _worker = start_capability_worker(&c.f.store, worker_control);
 	let path = format!("/api/executions/{}/patch", run.id);
 	let input = json!({
 		"idempotency_key":Uuid::new_v4(),
 		"patch":"*** Begin Patch\n*** Add File: notes.txt\n+once\n*** End Patch",
 	});
 	{
-		let first = request(&c.app, &c.token, "POST", &path, input.clone());
+		let first = c.app.post_as(&c.token, &path, input.clone());
 		tokio::pin!(first);
 		tokio::select! {
 			result = &mut first => panic!("patch ended before dispatch: {result:?}"),
@@ -150,7 +172,7 @@ async fn scratch_patch_claim_survives_runner_reply_loss(
 			json!("*** Begin Patch\n*** Add File: notes.txt\n+different\n*** End Patch");
 		let (status, conflict) = tokio::time::timeout(
 			Duration::from_secs(10),
-			request(&c.app, &c.token, "POST", &path, different),
+			c.app.post_as(&c.token, &path, different),
 		)
 		.await
 		.unwrap();
@@ -162,10 +184,10 @@ async fn scratch_patch_claim_survives_runner_reply_loss(
 		assert_eq!(status, 409, "{lost}");
 		assert_eq!(lost["error"]["code"], "FILE_HELPER_FAILED");
 	}
-	let (status, recovered) = request(&c.app, &c.token, "POST", &path, input.clone()).await;
+	let (status, recovered) = c.app.post_as(&c.token, &path, input.clone()).await;
 	assert_eq!(status, 200, "{recovered}");
 	assert_eq!(recovered["changed"], json!(["notes.txt"]));
-	let (status, replayed) = request(&c.app, &c.token, "POST", &path, input).await;
+	let (status, replayed) = c.app.post_as(&c.token, &path, input).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed["changed"], recovered["changed"]);
 	c.close().await;

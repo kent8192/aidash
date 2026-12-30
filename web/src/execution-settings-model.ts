@@ -175,3 +175,119 @@ export function parseTaskPodForm(
 
   return { ok: true, taskPod };
 }
+
+import type { JudgmentLimits, JudgmentSettings } from "./generated/models";
+
+export function judgmentSettings(form: FormData): JudgmentSettings | null {
+  const limits = (prefix: string, index = 0): JudgmentLimits => ({
+    dispatches: Number(form.getAll(prefix + "_dispatches")[index]),
+    active_seconds: Number(form.getAll(prefix + "_active_seconds")[index]),
+  });
+  const defaults = limits("defaults");
+  const ceilings = limits("ceilings");
+  const valid = (value: JudgmentLimits) =>
+    [value.dispatches, value.active_seconds].every(
+      (n) => Number.isSafeInteger(n) && n > 0 && n <= 4294967295,
+    ) &&
+    value.dispatches <= ceilings.dispatches &&
+    value.active_seconds <= ceilings.active_seconds;
+  if (!valid(defaults) || !valid(ceilings)) return null;
+  const tasks: Record<string, JudgmentLimits> = {};
+  const queues: Record<string, Record<string, JudgmentLimits>> = {};
+  const names = form.getAll("scope_queue");
+  for (const [index, task] of form.getAll("scope_task").entries()) {
+    const id = String(task).trim().toLowerCase();
+    const name = String(names[index] ?? "").trim();
+    const value = limits("scope", index);
+    if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(id) || !valid(value))
+      return null;
+    if (name) {
+      if (Object.hasOwn(queues[id] ?? {}, name)) return null;
+      queues[id] = { ...queues[id], [name]: value };
+    } else {
+      if (tasks[id]) return null;
+      tasks[id] = value;
+    }
+  }
+  return { defaults, ceilings, tasks, queues };
+}
+
+export const MAX_GOAL_JUDGE_MODELS = 3;
+
+export interface GoalJudgeModelEntry {
+  id: string;
+  version: string;
+}
+
+export interface GoalJudgeSettingsValue {
+  model: GoalJudgeModelEntry | null;
+  goal_judge_models: GoalJudgeModelEntry[];
+  require_distinct_judge_family: boolean;
+}
+
+export type GoalJudgeProblem =
+  | "goalJudgeIncompleteEntry"
+  | "goalJudgeTooManyModels"
+  | "goalJudgeDuplicateModel";
+
+export type GoalJudgeParseResult =
+  | { ok: true; payload: GoalJudgeSettingsValue }
+  | { ok: false; error: GoalJudgeProblem };
+
+export function normalizeGoalJudgeResponse(
+  data?: {
+    model?: GoalJudgeModelEntry | null;
+    goal_judge_models?: GoalJudgeModelEntry[];
+    require_distinct_judge_family?: boolean;
+  } | null,
+): {
+  models: GoalJudgeModelEntry[];
+  require_distinct_judge_family: boolean;
+} {
+  const rawModels =
+    data?.goal_judge_models && data.goal_judge_models.length > 0
+      ? data.goal_judge_models
+      : data?.model
+        ? [data.model]
+        : [];
+  return {
+    models: rawModels.map((entry) => ({
+      id: entry.id,
+      version: entry.version,
+    })),
+    require_distinct_judge_family: Boolean(data?.require_distinct_judge_family),
+  };
+}
+
+export function parseGoalJudgeForm(
+  entries: readonly GoalJudgeModelEntry[],
+  requireDistinctJudgeFamily: boolean,
+): GoalJudgeParseResult {
+  const models: GoalJudgeModelEntry[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const id = entry.id.trim();
+    const version = entry.version.trim();
+    if (!id && !version) continue;
+    if (!id || !version) {
+      return { ok: false, error: "goalJudgeIncompleteEntry" };
+    }
+    const key = `${id}\0${version}`;
+    if (seen.has(key)) {
+      return { ok: false, error: "goalJudgeDuplicateModel" };
+    }
+    seen.add(key);
+    models.push({ id, version });
+  }
+  if (models.length > MAX_GOAL_JUDGE_MODELS) {
+    return { ok: false, error: "goalJudgeTooManyModels" };
+  }
+  return {
+    ok: true,
+    payload: {
+      model: models[0] ?? null,
+      goal_judge_models: models,
+      require_distinct_judge_family: requireDistinctJudgeFamily,
+    },
+  };
+}

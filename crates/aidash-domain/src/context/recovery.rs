@@ -147,6 +147,17 @@ impl InputRejection {
 			Self::BrokerRequestBodyTooLarge => "broker_request_body_too_large",
 		}
 	}
+	/// The intake instruction can outweigh the messages omitted by a
+	/// half batch. For a byte limit, plan the smallest nonempty prefix
+	/// before deciding no smaller request is available.
+	pub fn human_retry_count(self, supplied: usize) -> usize {
+		if self.is_payload() {
+			supplied.min(1)
+		} else {
+			supplied.div_euclid(2).max(1).min(supplied)
+		}
+	}
+
 	pub fn is_payload(self) -> bool {
 		self != Self::ContextOverflow
 	}
@@ -169,6 +180,8 @@ pub struct InputShape {
 	pub selected: usize,
 	pub older: usize,
 	pub human_through: Option<i64>,
+	#[serde(default)]
+	pub loaded_capabilities: usize,
 }
 
 impl RejectedInput {
@@ -180,6 +193,7 @@ impl RejectedInput {
 			&& self.shape.selected == 0
 			&& self.shape.older == 0
 			&& self.shape.human_through.is_none()
+			&& self.shape.loaded_capabilities == 0
 	}
 }
 
@@ -189,6 +203,11 @@ impl InputShape {
 		let fewer = self.media.len() < previous.media.len() || self.selected < previous.selected;
 		// Changing volatile bookkeeping alone does not justify another attempt.
 		let smaller = self.compactions > previous.compactions
+			&& self.text_bytes < previous.text_bytes
+			&& self.projection != previous.projection;
+		// Emergency eviction of dynamically loaded capabilities shrinks the
+		// Request Head even after history compaction has nothing left to drop (ADR 0272).
+		let fewer_loaded = self.loaded_capabilities < previous.loaded_capabilities
 			&& self.text_bytes < previous.text_bytes
 			&& self.projection != previous.projection;
 		// A shorter admitted human Run Message prefix is a real reduction even
@@ -203,12 +222,14 @@ impl InputShape {
 		});
 		if rejection.cause.is_payload() {
 			(fewer && self.media_bytes < previous.media_bytes)
-				|| (smaller && self.media_bytes <= previous.media_bytes)
+				|| ((smaller || fewer_loaded) && self.media_bytes <= previous.media_bytes)
 				|| (shorter_human
 					&& (self.text_bytes < previous.text_bytes
 						|| self.media_bytes < previous.media_bytes))
 		} else {
-			fewer || (smaller && self.media.len() <= previous.media.len()) || shorter_human
+			fewer
+				|| ((smaller || fewer_loaded) && self.media.len() <= previous.media.len())
+				|| shorter_human
 		}
 	}
 }
@@ -349,6 +370,18 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn byte_rejections_plan_the_smallest_nonempty_human_prefix() {
+		for cause in [
+			InputRejection::BrokerRequestBodyTooLarge,
+			InputRejection::ProviderInputTooLarge,
+		] {
+			assert_eq!(cause.human_retry_count(8), 1);
+			assert_eq!(cause.human_retry_count(0), 0);
+		}
+		assert_eq!(InputRejection::ContextOverflow.human_retry_count(8), 4);
+	}
+
+	#[test]
 	fn legacy_recovery_does_not_shrink_later_requests() {
 		let state: RecoveryState = serde_json::from_str(
 			r#"{"window_permille":562,"overflow_attempts":2,"overflow_request_tokens":900}"#,
@@ -403,6 +436,48 @@ mod tests {
 				..shorter.clone()
 			};
 			assert!(!heavier.reduced_from(&rejection), "{cause:?}");
+		}
+	}
+
+	#[test]
+	fn evicting_loaded_capabilities_counts_as_a_reduction_and_blocks_minimal_until_zero() {
+		let before = InputShape {
+			projection: "loaded-2".into(),
+			text_bytes: 5_000,
+			loaded_capabilities: 2,
+			..Default::default()
+		};
+		for cause in [
+			InputRejection::ContextOverflow,
+			InputRejection::ProviderInputTooLarge,
+			InputRejection::BrokerRequestBodyTooLarge,
+		] {
+			let rejection = RejectedInput {
+				cause,
+				shape: before.clone(),
+			};
+			assert!(!rejection.minimal(), "{cause:?}");
+			let evicted = InputShape {
+				projection: "loaded-1".into(),
+				text_bytes: 3_500,
+				loaded_capabilities: 1,
+				..before.clone()
+			};
+			assert!(evicted.reduced_from(&rejection), "{cause:?}");
+			let minimal = RejectedInput {
+				cause,
+				shape: InputShape {
+					projection: "loaded-0".into(),
+					text_bytes: 2_000,
+					loaded_capabilities: 0,
+					..before.clone()
+				},
+			};
+			assert_eq!(
+				minimal.minimal(),
+				cause != InputRejection::BrokerRequestBodyTooLarge,
+				"{cause:?}"
+			);
 		}
 	}
 }

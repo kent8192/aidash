@@ -1,6 +1,9 @@
 //! Tools reserved for the Tenant Configurator and the local API surface it can call.
 use crate::registry::bindings::QualifiedRef;
 
+pub const VERSION: &str = "0.1.1";
+pub const PREVIOUS_VERSION: &str = "0.1.0";
+
 // The command providers bring their poll and cancellation operations as lifecycle companions.
 pub const SANDBOX: &[&str] = &[
 	"shell",
@@ -44,7 +47,7 @@ pub fn sandbox_version(operation: &str) -> &'static str {
 pub fn sandbox_operation<'a>(agent: &QualifiedRef, target: &'a QualifiedRef) -> Option<&'a str> {
 	let operation = target.id.strip_prefix("aidash.")?;
 	(agent.id == crate::identity::tenant_administration::CONFIGURATOR_ID
-		&& agent.version == env!("CARGO_PKG_VERSION")
+		&& matches!(agent.version.as_str(), VERSION | PREVIOUS_VERSION)
 		&& target.version == sandbox_version(operation)
 		&& agent.registry_deployment == target.registry_deployment
 		&& (SANDBOX.contains(&operation)
@@ -84,6 +87,12 @@ pub const TOOLS: &[&str] = &[
 	"agent_create",
 	"generation_policy_set",
 	"node_registration",
+	"app_find",
+	"app_request",
+	"app_place",
+	"app_scaffold",
+	"app_validate",
+	"app_register",
 ];
 
 /// Match literal path segments before the router decodes parameters. Every
@@ -124,6 +133,7 @@ pub fn permits(tenant: &str, method: &str, uri: &str) -> bool {
 				| "human-requests"
 				| "setting-requests"
 				| "provider-credentials"
+				| "replace-secret"
 				| "leave"
 		)
 	}) {
@@ -154,6 +164,7 @@ mod tests {
 			"/api/scratch-spaces/123/settings",
 			"/api/authorization/mine/catalog?node=a",
 			"/api/workbench/test-profiles/mine",
+			"/api/duties/123/triggers",
 		] {
 			assert!(permits("mine", "GET", path), "{path}");
 		}
@@ -169,6 +180,7 @@ mod tests {
 			"/api/threads/%2e%2e/dashboard",
 			"/api/workbench/test-profiles/other",
 			"/api/marketplace/packages/x/consents/other",
+			"/api/duties/123/triggers/456/replace-secret",
 			"https://elsewhere/api/tasks",
 		] {
 			assert!(!permits("mine", "POST", path), "{path}");

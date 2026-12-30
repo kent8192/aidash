@@ -21,8 +21,6 @@ fn entry() -> ExposureEntry {
 			alias: "review".into(),
 			text: "<skill>Review carefully</skill>".into(),
 		}],
-		withdrawn: vec!["old_tool".into()],
-		available_again: vec![],
 	}
 }
 
@@ -71,7 +69,7 @@ fn a_responses_request_omits_top_level_tools_and_sends_them_as_items() {
 	assert_eq!(input[2]["tools"][0]["name"], "file_search");
 	assert_eq!(input[3]["role"], "developer");
 	let text = input[3]["content"][0]["text"].as_str().unwrap();
-	assert!(text.contains("Review carefully") && text.contains("old_tool"));
+	assert!(text.contains("Review carefully"));
 	assert!(
 		!text.contains("file_search"),
 		"definitions are items, not text"

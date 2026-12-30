@@ -146,23 +146,32 @@ impl ExecutionGrantRepository for Grants<'_> {
 	fn node_id(&self) -> &str {
 		self.store.deployment.as_str()
 	}
-	async fn grant(&self, run: Uuid) -> Result<Option<ExecutionGrant>> {
+	async fn grant(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<Option<ExecutionGrant>> {
 		// A worker learns a Run's Tenant from its grant (#265).
 		Grant::lookup(
-			self.store
-				.pool
-				.in_scope(&TenancyScope::Deployment(DeploymentScopeReason::RunTenant)),
+			self.store.pool.in_scope_with(
+				outside,
+				&TenancyScope::Deployment(DeploymentScopeReason::RunTenant),
+			),
 			run,
 		)
 		.await
 		.map(|grant| grant.map(Into::into))
 		.map_err(Into::into)
 	}
-	async fn is_external_agent_seat(&self, run: Uuid) -> Result<bool> {
+	async fn is_external_agent_seat(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<bool> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
-		let mut tx = self.store.pool.begin(&scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, &scope).await?;
 		let is_ext =
-			crate::apps::execution::models::Run::is_external_agent_seat_in(&mut *tx, run).await?;
+			crate::apps::execution::models::Run::is_external_agent_seat_in(&mut **tx, run).await?;
 		tx.commit().await?;
 		Ok(is_ext)
 	}
@@ -202,12 +211,9 @@ impl<const NOWAIT: bool> ExecutionGrantSession for GrantSession<'_, NOWAIT> {
 	}
 	async fn required_grant(&mut self, run: Uuid) -> Result<ExecutionGrant> {
 		let result: NativeResult<Grant> = async {
-			let policy = self.access.tx.pool().dashboard_policy();
 			crate::apps::identity::models::DashboardExecutionOrigin::require_current(
-				&mut **self.access.tx,
+				&mut self.access.tx,
 				run,
-				policy.as_ref(),
-				aidash_application::ports::accounts::Recheck::Online,
 			)
 			.await?;
 			let select = Grant::select(run);

@@ -2,7 +2,11 @@ import type { Run } from "../src/types";
 import type { Unconfirmed } from "../src/unconfirmed";
 import type { Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
-import { defaultNode, registryVersion } from "./registry-fixture";
+import {
+  defaultNode,
+  minimalAgentConfig,
+  registryVersion,
+} from "./registry-fixture";
 
 export function fixture(reference = false) {
   const deployment = {
@@ -22,10 +26,7 @@ export function fixture(reference = false) {
     languages: ["en"],
     skills: [],
     schema: {},
-    config:
-      kind === "agent"
-        ? { schema_version: 1, bindings: [], remove_default: [], ...config }
-        : config,
+    config: kind === "agent" ? { ...minimalAgentConfig(), ...config } : config,
   });
   const threads = [
     {
@@ -116,9 +117,7 @@ export function fixture(reference = false) {
     tasks,
     runs,
     registry: [
-      component("researcher", "agent", "Researcher", {
-        model: { id: "model", version: "1.0.0" },
-      }),
+      component("researcher", "agent", "Researcher"),
       component("model", "model", "Evidence model"),
     ],
     conversations: [],
@@ -174,11 +173,7 @@ export function fixture(reference = false) {
     const agents = ["researcher", "coder", "verifier", "publisher"];
     const names = ["Researcher", "Coder", "Verifier", "Publisher"];
     data.registry = [
-      ...agents.map((id, index) =>
-        component(id, "agent", names[index], {
-          model: { id: "model", version: "1.0.0" },
-        }),
-      ),
+      ...agents.map((id, index) => component(id, "agent", names[index])),
       component("model", "model", "Evidence model"),
     ];
     data.tasks = [
@@ -332,7 +327,6 @@ export async function setup(
       id: "aidash.tenant-configurator",
       version: "0.1.0",
       name: { en: "Tenant Configurator" },
-      config: { schema_version: 1, bindings: [], remove_default: [] },
     });
   }
   data.unconfirmed = options.unconfirmed ?? [];
@@ -473,7 +467,6 @@ export async function setup(
   if (options.coreCapabilities) {
     data.registry[0].config = {
       ...data.registry[0].config,
-      schema_version: 1,
       bindings: [
         {
           kind: "bundle",
@@ -511,12 +504,7 @@ export async function setup(
       languages: ["en"],
       skills: [],
       schema: {},
-      config: {
-        schema_version: 1,
-        bindings: [],
-        remove_default: [],
-        model: { id: "model", version: "1.0.0" },
-      },
+      config: minimalAgentConfig(),
     });
   }
   if (options.approval) data.human_requests[0].kind = "APPROVAL_REQUIRED";
@@ -870,6 +858,9 @@ export async function setup(
       uploads.set(body.upload_id, attachment);
       return route.fulfill({ json: attachment });
     }
+    // The dashboard warms App Pods when it opens; nobody submitted that.
+    if (path === "/api/app-placements/warm")
+      return route.fulfill({ status: 204 });
     if (path === "/api/app" && request.method() === "POST") {
       const body = request.postDataJSON() as { query?: unknown } | null;
       if (typeof body?.query === "string" && /^\s*query\b/.test(body.query)) {

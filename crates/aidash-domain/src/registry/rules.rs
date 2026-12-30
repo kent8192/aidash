@@ -37,12 +37,12 @@ pub fn skill_body(entry: &Entry) -> Result<&str> {
 		.ok_or_else(|| Error::Invalid("skill requires instructions".into()))
 }
 
-/// Legacy resident Skill text: the body plus `skill_read` file guidance.
+/// Registry preview of the Skill body and file inventory.
 pub fn skill_instructions(entry: &Entry) -> Result<String> {
 	let mut instructions = skill_body(entry)?.to_owned();
 	let files = skill_files(entry)?;
 	if !files.is_empty() {
-		instructions.push_str("\n\nRegistered Skill files are available through skill_read. Read a listed path only when needed:\n");
+		instructions.push_str("\n\nRegistered Skill files are available through skill_asset_read. Read a listed path only when needed:\n");
 		for file in files {
 			if file.encoding.as_deref() == Some("base64") {
 				instructions.push_str(&format!("- {} (binary, base64 encoded)\n", file.path));
@@ -108,6 +108,12 @@ pub const REGISTRY_KINDS: &[&str] = &[
 
 pub fn registry_kind(kind: &str) -> bool {
 	REGISTRY_KINDS.contains(&kind)
+}
+
+/// Every kind the Registry stores and a Node approves. An app version is stored
+/// by importing its checked package, so `REGISTRY_KINDS` leaves it out.
+pub fn stored_kinds() -> impl Iterator<Item = &'static str> {
+	REGISTRY_KINDS.iter().copied().chain(["app"])
 }
 
 pub fn validate_metadata(e: &Entry, local: bool) -> Result<()> {

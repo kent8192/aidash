@@ -1,9 +1,9 @@
 //! Route selection and settlement by the built-in Auto approval judge.
 #![allow(clippy::disallowed_methods)] // Fixture reads across Tenant boundaries.
-#[path = "support/fixtures.rs"]
-mod common;
-#[path = "support/tenant_openrouter.rs"]
-mod tenant_openrouter;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::tenant_openrouter;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{domain::RunPhase, harness::Harness};
@@ -104,19 +104,23 @@ async fn the_auto_judge_settles_the_tool_call_using_eligible_routes(
 	.await;
 	assert_eq!(code, 200, "{claimed}");
 
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task)
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task)
+	.unwrap();
 	let harness = Harness {
 		federation: f.clone(),
 	};
 	for _ in 0..24 {
-		let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		if current.phase() == RunPhase::Completed {
 			break;
 		}
@@ -127,7 +131,13 @@ async fn the_auto_judge_settles_the_tool_call_using_eligible_routes(
 		harness.worker_once().await.unwrap();
 	}
 	assert_eq!(
-		f.store.run(&TEST_FIXTURE, run.id).await.unwrap().phase(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase(),
 		RunPhase::Completed
 	);
 

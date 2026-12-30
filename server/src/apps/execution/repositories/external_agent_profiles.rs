@@ -286,6 +286,95 @@ fn probe_delay(probes: u32) -> Duration {
 	Duration::seconds((FIRST_PROBE_SECS << probes.min(4)).min(MAX_PROBE_SECS))
 }
 
+/// Reference to an AES-256-GCM encrypted `/profile` credential bundle or
+/// `/session` archive stored in `BlobStore` (ADR 0279).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EncryptedBundleRef {
+	pub digest: String,
+	pub bytes: u64,
+	pub nonce_b64: String,
+	pub generation: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub storage_generation: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub saved_by_operation_id: Option<Uuid>,
+	pub updated_at: DateTime<Utc>,
+}
+
+/// PostgreSQL-backed exclusive checkout lease for unverified OAuth harnesses
+/// whose token rotation is not verified concurrent-safe (ADR 0279).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProfileCheckoutLease {
+	pub operation_id: Uuid,
+	pub fencing_epoch: u64,
+	pub expires_at: DateTime<Utc>,
+}
+
+/// Reference to an encrypted `/session` archive stored in `BlobStore` and tied
+/// to one completed ACP exchange (ADR 0279).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredSessionArchive {
+	pub bundle: EncryptedBundleRef,
+	pub owner: String,
+}
+
+/// Content-addressed blob reference in `BlobStore` for an admitted ACP input or
+/// uploaded ACP output file (ADR 0279).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredBlobEntry {
+	pub digest: String,
+	pub size: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub storage_generation: Option<i64>,
+}
+
+/// One bidirectional `session/request_permission` request raised by a live
+/// trusted ACP Pod and persisted in PostgreSQL across server/worker replicas.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredControlPermission {
+	pub id: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub kind: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub title: Option<String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub locations: Vec<String>,
+	pub wait_seconds: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub answer: Option<String>,
+}
+
+/// Cross-replica direct ACP control state persisted inside
+/// `external_agent_profiles.state` for one in-flight ACP job (ADR 0279).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DirectControlJobState {
+	/// AES-256-GCM encrypted JSON manifest in `BlobStore` (contains `job`,
+	/// `files`, optional prior session ref, and writability flags).
+	pub manifest: EncryptedBundleRef,
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub input_blobs: std::collections::BTreeMap<Uuid, StoredBlobEntry>,
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub staged_outputs: std::collections::BTreeMap<Uuid, StoredBlobEntry>,
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub staged_output_chunks:
+		std::collections::BTreeMap<Uuid, std::collections::BTreeMap<u64, StoredBlobEntry>>,
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub permissions: std::collections::BTreeMap<String, StoredControlPermission>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sign_in_challenge: Option<aidash_domain::external_agent::sign_in::Challenge>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sign_in_callback: Option<String>,
+	#[serde(default)]
+	pub sign_in_callback_delivered: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub completion: Option<Value>,
+	/// Exchange ID of the prior `/session` archive referenced by `manifest`,
+	/// pinning it against eviction while this job has no `completion` (ADR 0279).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub prior_session_exchange: Option<Uuid>,
+	pub updated_at: DateTime<Utc>,
+}
+
 /// Coordinator state stored in `external_agent_profiles.state`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProfileCoordinatorState {
@@ -299,6 +388,26 @@ pub(crate) struct ProfileCoordinatorState {
 	/// but cannot be used must not release the hold over and over.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub api_key_tried: Option<EffectiveKey>,
+	/// Latest encrypted `/profile` credential bundle stored in `BlobStore` (ADR 0279).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile_bundle: Option<EncryptedBundleRef>,
+	/// Active exclusive lease for unverified OAuth harnesses or sign-in jobs (ADR 0279).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub checkout_lease: Option<ProfileCheckoutLease>,
+	/// Monotonic fencing epoch for `checkout_lease`.
+	#[serde(default)]
+	pub next_checkout_epoch: u64,
+	/// Active direct-control ACP jobs keyed by job Operation ID (ADR 0279).
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub direct_control_jobs: std::collections::BTreeMap<Uuid, DirectControlJobState>,
+	/// Direct-control ACP job IDs awaiting durable `core_blob_references`
+	/// cleanup after settlement, cancellation, or stale reaping (ADR 0279).
+	#[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+	pub pending_cleanup_jobs: std::collections::BTreeSet<Uuid>,
+	/// Completed encrypted `/session` archives keyed by exchange ID so follow-up
+	/// turns can resume on any Cluster Node (ADR 0279).
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub session_archives: std::collections::BTreeMap<Uuid, StoredSessionArchive>,
 	/// Highest generation ever assigned per hold kind so reopening after
 	/// resolution always advances strictly monotonically.
 	#[serde(default)]
@@ -369,12 +478,17 @@ impl ProfileCoordinatorState {
 		(hold, is_new)
 	}
 
-	fn due_at(&self) -> Option<DateTime<Utc>> {
-		KINDS
+	fn due_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+		let holds = KINDS
 			.into_iter()
 			.filter_map(|kind| self.hold(kind))
 			.map(|hold| hold.check_at)
-			.min()
+			.min();
+		if self.pending_cleanup_jobs.is_empty() {
+			holds
+		} else {
+			Some(holds.map_or(now, |at| at.min(now)))
+		}
 	}
 }
 
@@ -606,7 +720,7 @@ impl Locked {
 
 	async fn save(mut self, tx: &mut dyn TransactionExecutor, now: DateTime<Utc>) -> Result<()> {
 		self.row.state = Json(serde_json::to_value(&self.state)?);
-		self.row.due_at = self.state.due_at();
+		self.row.due_at = self.state.due_at(now);
 		self.row.updated_at = now;
 		ExternalAgentProfile::objects()
 			.save_with_executor(tx, &self.row)
@@ -1483,8 +1597,15 @@ pub(crate) async fn effective_api_key(
 
 /// Look at the Tenant's API-key holds now. The [`tick`] that this wakes checks the
 /// effective secret in the transaction that releases them, so this is only a hint.
-pub(crate) async fn api_key_changed(store: &Store, tenant: &str) -> Result<()> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+pub(crate) async fn api_key_changed(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+) -> Result<()> {
+	let mut tx = store
+		.pool
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
+		.await?;
 	let due = rows_of(ExternalAgentProfile::table_name(), tenant)
 		.and_where(Expr::col("due_at").is_not_null())
 		.order_by(Alias::new("id"), Order::Asc)
@@ -1792,14 +1913,35 @@ async fn prune_ended_runs(
 			"CANCELLED",
 		]))
 		.to_owned();
-	let open_card = Query::select()
-		.expr(Expr::value(1_i64))
-		.from(Alias::new("subnodes"))
+	// An item waits under the Thread that keeps its queue's Journal. That is not the
+	// Thread of the team's Subnode row, which the Journal names (see the drain).
+	// orm-query-exception: a correlated subquery inside the UPDATE below.
+	let live_team = Query::select()
+		.column(("subnode_journal_events", "management_subnode"))
+		.from(Alias::new("subnode_journal_events"))
 		.and_where(
-			Expr::col(("subnodes", "thread_id"))
+			Expr::col(("subnode_journal_events", "subnode"))
 				.equals(("external_agent_profile_waits", "card_thread_id")),
 		)
-		.and_where(Expr::col(("subnodes", "state")).eq(Expr::value("active")))
+		.and_where(Expr::col(("subnode_journal_events", "management_subnode")).is_not_null())
+		.to_owned();
+	let open_card = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("threads"))
+		.and_where(
+			Expr::col(("threads", "id")).equals(("external_agent_profile_waits", "card_thread_id")),
+		)
+		.and_where(Expr::col(("threads", "deleted_at")).is_null())
+		.and_where(Expr::col(("threads", "closed_at")).is_null())
+		.and_where(Expr::col(("threads", "archived_at")).is_null())
+		.and_where(Expr::exists(
+			Query::select()
+				.expr(Expr::value(1_i64))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col(("subnodes", "state")).eq(Expr::value("active")))
+				.and_where(Expr::col(("subnodes", "id")).in_subquery(live_team))
+				.to_owned(),
+		))
 		.to_owned();
 	let (sql, values) = Query::update()
 		.table(Alias::new(ExternalAgentProfileWait::table_name()))
@@ -1832,8 +1974,17 @@ async fn request_open(tx: &mut dyn TransactionExecutor, request: Option<Uuid>) -
 
 /// Move one profile's holds on: release what is over, hand a sign-in over, try an
 /// account again, and keep one open request wherever only a person can help.
-pub(crate) async fn tick(store: &Store, tenant: &str, id: Uuid, now: DateTime<Utc>) -> Result<()> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+pub(crate) async fn tick(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let mut tx = store
+		.pool
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
+		.await?;
 	let Some(row) = ExternalAgentProfile::objects()
 		.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
 		.filter(ExternalAgentProfile::field_id().eq(id))
@@ -1884,7 +2035,42 @@ pub(crate) async fn tick(store: &Store, tenant: &str, id: Uuid, now: DateTime<Ut
 			.defer_to_sweep();
 	}
 	locked.save(tx.as_mut(), now).await?;
-	tx.commit().await
+	tx.commit().await?;
+	if !seen.pending_cleanup_jobs.is_empty() {
+		crate::apps::execution::services::acp_control::flush_pending_cleanup(
+			outside, store, &profile,
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+/// Remove `job_id` from active direct-control state, release its checkout
+/// lease if still owned, and durably queue its blob-reference cleanup inside
+/// the caller's transaction (respects lock order: Card, Run, profile).
+pub(crate) async fn enqueue_cleanup(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	job_id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let Some(mut locked) = Locked::load(tx, profile).await? else {
+		return Ok(());
+	};
+	let removed = locked.state.direct_control_jobs.remove(&job_id).is_some();
+	let released_lease = locked
+		.state
+		.checkout_lease
+		.as_ref()
+		.is_some_and(|lease| lease.operation_id == job_id);
+	if released_lease {
+		locked.state.checkout_lease = None;
+	}
+	if removed || released_lease {
+		locked.state.pending_cleanup_jobs.insert(job_id);
+		locked.save(tx, now).await?;
+	}
+	Ok(())
 }
 
 impl Locked {
@@ -2179,6 +2365,298 @@ pub(crate) async fn mark_waits_delivered(
 	Ok(())
 }
 
+/// Acquire or renew an exclusive PostgreSQL Profile Coordinator checkout lease
+/// for an unverified OAuth harness or sign-in job (ADR 0279).
+///
+/// Verified `snapshot_harnesses` and API-key Gateway jobs skip this lease and
+/// run concurrently from unpacked read-only `/profile` bundles.
+pub(crate) async fn acquire_profile_checkout_lease(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	operation_id: Uuid,
+	ttl_seconds: i64,
+	now: DateTime<Utc>,
+) -> Result<u64> {
+	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
+	if let Some(existing) = &locked.state.checkout_lease
+		&& existing.operation_id != operation_id
+		&& existing.expires_at > now
+	{
+		return Err(Error::Conflict("PROFILE_CHECKOUT_LEASE_HELD".into()));
+	}
+	let epoch = match &locked.state.checkout_lease {
+		Some(existing) if existing.operation_id == operation_id => existing.fencing_epoch,
+		_ => {
+			locked.state.next_checkout_epoch =
+				locked.state.next_checkout_epoch.saturating_add(1).max(1);
+			locked.state.next_checkout_epoch
+		}
+	};
+	locked.state.checkout_lease = Some(ProfileCheckoutLease {
+		operation_id,
+		fencing_epoch: epoch,
+		expires_at: now + Duration::seconds(ttl_seconds.clamp(30, 7200)),
+	});
+	locked.save(&mut *tx, now).await?;
+	Ok(epoch)
+}
+
+/// Read the latest encrypted `/profile` bundle reference for `profile` (ADR 0279).
+pub(crate) async fn load_profile_bundle(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+) -> Result<Option<(u64, EncryptedBundleRef)>> {
+	let Some(locked) = Locked::load(&mut *tx, profile).await? else {
+		return Ok(None);
+	};
+	let generation = credential_generation(&locked.row);
+	Ok(locked
+		.state
+		.profile_bundle
+		.map(|bundle| (generation, bundle)))
+}
+
+pub(crate) enum ProfileBundleSaveResult {
+	Saved(u64),
+	AlreadySaved(u64),
+}
+
+/// Persist an updated encrypted `/profile` bundle reference atomically with
+/// caller-supplied blob/quota conversion while holding the Profile row lock
+/// (`ExternalAgentProfiles`, rank 2005). Preserves checkout-lease ownership
+/// checks, refuses stale `expected_generation` writes before `on_replace`,
+/// keeps `bundle.generation` equal to the generation used to seal the
+/// ciphertext, and treats a repeated sign-in upload for the same
+/// `operation_id` as an idempotent no-op (ADR 0279).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn save_profile_bundle_with(
+	tx: &mut crate::database::native::Transaction,
+	profile: &AcpProfileKey,
+	operation_id: Uuid,
+	mut bundle: EncryptedBundleRef,
+	expected_generation: u64,
+	bump_generation: bool,
+	now: DateTime<Utc>,
+	on_replace: impl for<'a> FnOnce(
+		&'a mut crate::database::native::Transaction,
+		Option<String>,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<Option<i64>>> + Send + 'a>,
+	>,
+) -> Result<ProfileBundleSaveResult> {
+	let mut locked = Locked::load_or_create(tx.as_mut(), profile).await?;
+	let current_generation = credential_generation(&locked.row);
+	let expected_after_save = if bump_generation {
+		expected_generation.saturating_add(1)
+	} else {
+		expected_generation
+	};
+	// Check idempotency before the checkout-lease guard so a retry after a lost
+	// response still returns AlreadySaved even if a later job acquired a lease.
+	if current_generation == expected_after_save
+		&& locked.state.profile_bundle.as_ref().is_some_and(|b| {
+			b.generation == current_generation && b.saved_by_operation_id == Some(operation_id)
+		}) {
+		return Ok(ProfileBundleSaveResult::AlreadySaved(current_generation));
+	}
+	if let Some(existing) = &locked.state.checkout_lease
+		&& existing.operation_id != operation_id
+		&& existing.expires_at > now
+	{
+		return Err(Error::Conflict("PROFILE_CHECKOUT_LEASE_HELD".into()));
+	}
+	if current_generation != expected_generation {
+		return Err(Error::Conflict("PROFILE_GENERATION_STALE".into()));
+	}
+	let next_generation = if bump_generation {
+		current_generation.saturating_add(1)
+	} else {
+		current_generation
+	};
+	if bundle.generation != next_generation {
+		return Err(Error::Conflict("PROFILE_GENERATION_MISMATCH".into()));
+	}
+	if bump_generation {
+		locked.row.credential_generation = stored_generation(next_generation);
+	}
+	let previous_digest = locked
+		.state
+		.profile_bundle
+		.as_ref()
+		.map(|b| b.digest.clone());
+	if let Some(storage_generation) = on_replace(tx, previous_digest).await? {
+		bundle.storage_generation = Some(storage_generation);
+	}
+	bundle.saved_by_operation_id = Some(operation_id);
+	bundle.updated_at = now;
+	locked.state.profile_bundle = Some(bundle);
+	if locked
+		.state
+		.checkout_lease
+		.as_ref()
+		.is_some_and(|lease| lease.operation_id == operation_id)
+	{
+		locked.state.checkout_lease = None;
+	}
+	locked.save(tx.as_mut(), now).await?;
+	Ok(ProfileBundleSaveResult::Saved(next_generation))
+}
+
+/// Persist an updated encrypted `/session` archive reference (evicting oldest
+/// archives past `max_archives`) atomically with caller-supplied blob/quota
+/// conversion while holding the Profile row lock (`ExternalAgentProfiles`,
+/// rank 2005) (ADR 0279).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn save_session_archive_with(
+	tx: &mut crate::database::native::Transaction,
+	profile: &AcpProfileKey,
+	operation_id: Uuid,
+	owner: String,
+	mut bundle: EncryptedBundleRef,
+	max_archives: usize,
+	now: DateTime<Utc>,
+	on_replace: impl for<'a> FnOnce(
+		&'a mut crate::database::native::Transaction,
+		Option<String>,
+		Vec<(String, String)>,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<Option<i64>>> + Send + 'a>,
+	>,
+) -> Result<EncryptedBundleRef> {
+	let mut locked = Locked::load_or_create(tx.as_mut(), profile).await?;
+	let previous_digest = locked
+		.state
+		.session_archives
+		.get(&operation_id)
+		.map(|entry| entry.bundle.digest.clone());
+	let mut evicted = Vec::new();
+	let pinned: std::collections::BTreeSet<Uuid> = locked
+		.state
+		.direct_control_jobs
+		.values()
+		.filter(|job| job.completion.is_none())
+		.filter_map(|job| job.prior_session_exchange)
+		.collect();
+	let mut probe_times: Vec<(Uuid, DateTime<Utc>)> = locked
+		.state
+		.session_archives
+		.iter()
+		.filter(|(id, _)| **id != operation_id && !pinned.contains(*id))
+		.map(|(id, entry)| (*id, entry.bundle.updated_at))
+		.collect();
+	probe_times.sort_by_key(|(_, at)| *at);
+	let total_after = locked.state.session_archives.len()
+		+ usize::from(!locked.state.session_archives.contains_key(&operation_id));
+	if total_after > max_archives {
+		let drop_count = (total_after - max_archives).min(probe_times.len());
+		for (old_id, _) in probe_times.into_iter().take(drop_count) {
+			if let Some(removed) = locked.state.session_archives.remove(&old_id) {
+				evicted.push((removed.owner, removed.bundle.digest));
+			}
+		}
+	}
+	if let Some(storage_generation) = on_replace(tx, previous_digest, evicted).await? {
+		bundle.storage_generation = Some(storage_generation);
+	}
+	bundle.updated_at = now;
+	let saved = bundle.clone();
+	locked
+		.state
+		.session_archives
+		.insert(operation_id, StoredSessionArchive { bundle, owner });
+	locked.save(tx.as_mut(), now).await?;
+	Ok(saved)
+}
+
+pub(crate) enum CommitStagedOutputResult {
+	Committed(StoredBlobEntry),
+	AlreadyCommitted(StoredBlobEntry),
+}
+
+/// Atomically publish an assembled ACP output blob, convert its chunk
+/// references, record `staged_outputs[file_id]`, and remove
+/// `staged_output_chunks[file_id]` while holding the Profile row lock
+/// (`ExternalAgentProfiles`, rank 2005) before blob/quota conversion (ADR 0279).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_staged_output_with(
+	tx: &mut crate::database::native::Transaction,
+	profile: &AcpProfileKey,
+	operation_id: Uuid,
+	file_id: Uuid,
+	expected_chunks: &std::collections::BTreeMap<u64, StoredBlobEntry>,
+	mut entry: StoredBlobEntry,
+	now: DateTime<Utc>,
+	on_publish: impl for<'a> FnOnce(
+		&'a mut crate::database::native::Transaction,
+		String,
+		std::collections::BTreeSet<String>,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<Option<i64>>> + Send + 'a>,
+	>,
+) -> Result<CommitStagedOutputResult> {
+	let Some(mut locked) = Locked::load(tx.as_mut(), profile).await? else {
+		return Err(Error::NotFound("ACP control job not registered".into()));
+	};
+	let job = locked
+		.state
+		.direct_control_jobs
+		.get_mut(&operation_id)
+		.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
+	let Some(current_chunks) = job.staged_output_chunks.get(&file_id) else {
+		if let Some(existing) = job.staged_outputs.get(&file_id)
+			&& existing.size == entry.size
+			&& existing.digest == entry.digest
+		{
+			return Ok(CommitStagedOutputResult::AlreadyCommitted(existing.clone()));
+		}
+		return Err(Error::NotFound("no staged chunks for ACP output".into()));
+	};
+	if current_chunks != expected_chunks {
+		return Err(Error::Conflict("ACP_OUTPUT_CHUNKS_CHANGED".into()));
+	}
+	let chunk_prefix = format!("{operation_id}/{file_id}/%");
+	let chunk_digests: std::collections::BTreeSet<String> =
+		current_chunks.values().map(|c| c.digest.clone()).collect();
+	if let Some(storage_generation) = on_publish(tx, chunk_prefix, chunk_digests).await? {
+		entry.storage_generation = Some(storage_generation);
+	}
+	let saved = entry.clone();
+	job.staged_outputs.insert(file_id, entry);
+	job.staged_output_chunks.remove(&file_id);
+	job.updated_at = now;
+	locked.save(tx.as_mut(), now).await?;
+	Ok(CommitStagedOutputResult::Committed(saved))
+}
+
+/// Read the current `ProfileCoordinatorState` and `credential_generation` under
+/// the Profile row lock without creating a row if none exists.
+pub(crate) async fn read_profile_state<T>(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	read: impl FnOnce(&ProfileCoordinatorState, u64) -> Result<T>,
+) -> Result<Option<T>> {
+	let Some(locked) = Locked::load(&mut *tx, profile).await? else {
+		return Ok(None);
+	};
+	let generation = credential_generation(&locked.row);
+	read(&locked.state, generation).map(Some)
+}
+
+/// Atomically mutate `ProfileCoordinatorState` under the Profile row lock,
+/// creating the Profile row if needed.
+pub(crate) async fn mutate_profile_state<T>(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	now: DateTime<Utc>,
+	mutate: impl FnOnce(&mut ProfileCoordinatorState, u64) -> Result<T>,
+) -> Result<T> {
+	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
+	let generation = credential_generation(&locked.row);
+	let output = mutate(&mut locked.state, generation)?;
+	locked.save(&mut *tx, now).await?;
+	Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -2209,19 +2687,19 @@ mod tests {
 	#[test]
 	fn a_profile_is_due_when_its_earliest_hold_is() {
 		let mut state = ProfileCoordinatorState::default();
-		assert_eq!(state.due_at(), None);
+		assert_eq!(state.due_at(at(0)), None);
 		let (hold, is_new) = state.join(ProfileHoldKind::SignIn, 1, "sign in", at(0));
 		assert!(is_new);
 		hold.check_at = at(90);
 		let (hold, _) = state.join(ProfileHoldKind::ApiKey, 1, "key", at(0));
 		hold.check_at = at(30);
-		assert_eq!(state.due_at(), Some(at(30)));
+		assert_eq!(state.due_at(at(0)), Some(at(30)));
 		// A second waiter joins the same hold and has it looked at again.
 		let first = state.sign_in.clone().unwrap();
 		let (hold, is_new) = state.join(ProfileHoldKind::SignIn, 1, "again", at(10));
 		assert!(!is_new);
 		assert_eq!(hold.hold_id, first.hold_id);
-		assert_eq!(state.due_at(), Some(at(10)));
+		assert_eq!(state.due_at(at(10)), Some(at(10)));
 	}
 
 	#[test]
@@ -2288,6 +2766,38 @@ mod tests {
 		assert_eq!(
 			item(Uuid::from_u128(1)).wait_id(&profile, &hold),
 			item(Uuid::from_u128(2)).wait_id(&profile, &hold)
+		);
+	}
+
+	#[test]
+	fn coordinator_state_persists_encrypted_profile_bundle_and_checkout_lease() {
+		let mut state = ProfileCoordinatorState {
+			profile_bundle: Some(EncryptedBundleRef {
+				digest: "a".repeat(64),
+				bytes: 128,
+				nonce_b64: "AAAAAAAAAAAAAAAA".into(),
+				generation: 3,
+				storage_generation: None,
+				saved_by_operation_id: None,
+				updated_at: at(10),
+			}),
+			checkout_lease: Some(ProfileCheckoutLease {
+				operation_id: Uuid::from_u128(42),
+				fencing_epoch: 7,
+				expires_at: at(600),
+			}),
+			next_checkout_epoch: 7,
+			..ProfileCoordinatorState::default()
+		};
+		let encoded = serde_json::to_value(&state).unwrap();
+		let decoded: ProfileCoordinatorState = serde_json::from_value(encoded).unwrap();
+		assert_eq!(decoded, state);
+		state.checkout_lease = None;
+		assert!(
+			serde_json::to_value(&state)
+				.unwrap()
+				.get("checkout_lease")
+				.is_none()
 		);
 	}
 }

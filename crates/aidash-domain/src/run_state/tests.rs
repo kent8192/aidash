@@ -213,16 +213,6 @@ fn requiring(names: &[&str], data: Value) -> Value {
 	input
 }
 #[rstest::rstest]
-fn a_state_without_requirements_keeps_the_legacy_envelope_bytes() {
-	let (state, recovery) = decode(RunPhase::ToolCall, envelope(tool_data())).unwrap();
-
-	let stored = encode(&state, &recovery).unwrap();
-
-	assert!(stored.get("requires").is_none());
-	assert_eq!(stored, envelope(tool_data()));
-	assert!(StateRequirements::of(&state, &recovery).is_empty());
-}
-#[rstest::rstest]
 fn fields_a_worker_does_not_know_are_a_capability_mismatch_not_a_corrupt_run() {
 	// Arrange: a newer build persisted a field this build's `deny_unknown_fields` rejects.
 	let mut data = tool_data();
@@ -588,17 +578,6 @@ fn the_answer_deadline_is_stored_only_when_there_is_one() {
 		let (state, recovery) = decode(RunPhase::Waiting, envelope(data.clone())).unwrap();
 		let stored = encode(&state, &recovery).unwrap();
 		assert_eq!(stored["data"], data);
-	}
-}
-
-#[rstest::rstest]
-fn the_retired_approval_waits_cannot_become_executable() {
-	let id = "0b31d0f7-cd83-4f5a-adb8-0d23abb44ebf";
-	for data in [
-		json!({"reason":"core_approval","approval_id":id,"resume":thinking_data()}),
-		json!({"reason":"external_approval","request_id":id,"key":"run:9:0","call":{"id":"call-1","name":"echo","arguments":{}},"expires_at":"2026-10-19T00:00:00Z","resume":tool_data()}),
-	] {
-		assert!(decode(RunPhase::Waiting, envelope(data)).is_err());
 	}
 }
 

@@ -152,7 +152,7 @@ async fn inspect_in(
 		"agent",
 		"agent.execute",
 		&[],
-		None,
+		pinned.map(|p| &p.agent),
 		&mut definitions,
 	)
 	.await?;
@@ -218,6 +218,8 @@ async fn inspect_in(
 		));
 	}
 	let pinned_agent = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
+	aidash_domain::registry::execution_exposure(pinned_agent.exposure)
+		.map_err(Error::ExposureRetired)?;
 	aidash_domain::registry::execution_contract(
 		pinned_agent.projection_version,
 		pinned_agent.harness_contract,
@@ -230,6 +232,26 @@ async fn inspect_in(
 			return Err(Error::RemoteExecutionRefused(
 				aidash_domain::federation::execution::Refusal::ExecutorMismatch,
 			));
+		}
+		if pinned.identity.id == "aidash.capability_unload"
+			&& pinned.identity.version == "1.0.0"
+			&& aidash_domain::registry::bindings::is_retired_capability_unload_pinned(
+				&pinned.definition,
+				&pinned.digest,
+			) {
+			definitions.insert(
+				(
+					pinned.definition.id.clone(),
+					pinned.definition.version.clone(),
+				),
+				Definition {
+					entry: pinned.identity.local(),
+					kind: pinned.definition.kind.clone(),
+					digest: pinned.digest.clone(),
+					metadata: pinned.definition.clone(),
+				},
+			);
+			continue;
 		}
 		let action = match pinned.definition.kind.as_str() {
 			"agent" => "agent.execute",
@@ -350,7 +372,7 @@ fn required_binding_tools(snapshot: &BindingSnapshot) -> Result<BTreeSet<&str>> 
 		required.insert("file_read");
 	}
 	if config.core_capabilities.skills || !config.skills.is_empty() {
-		required.extend(config.exposure_policy().skill_support_tools());
+		required.extend(config.exposure_policy()?.skill_support_tools());
 	}
 	Ok(required)
 }

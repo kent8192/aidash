@@ -17,23 +17,26 @@ impl TenantAdministrations {
 	/// `tenant.instructions.update`.
 	pub(crate) async fn tenant_instructions(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		update: Option<Update>,
 	) -> Result<Instructions> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let store = &self.runtime.store;
-		let pool = store
-			.cells
-			.work(&store.pool, &tenant, crate::database::cells::Data::Tenant)
-			.await?;
-		let result = pool
-			.atomic(&administrator.scope()?, async |tx| {
+		let home = self.home_for(outside, &actor, &tenant).await?;
+		let administrator = home.administrator(outside, actor, origin, &tenant).await?;
+		let store = &home.runtime.store;
+		let result = store
+			.pool
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				let audit = if let Some(update) = update {
 					let (_, audit) = administrator
 						.locked_settings(tx, TENANT_INSTRUCTIONS_UPDATE, true)
 						.await?;
+					if !store.cells.is_directory() {
+						crate::database::cells::Cells::require_local_tenant_home(tx, &tenant)
+							.await?;
+					}
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					repository::set(
 						tx,
@@ -74,34 +77,46 @@ impl TenantAdministrations {
 				Ok(instructions)
 			})
 			.await;
-		self.finish(&administrator, result).await
+		home.finish(&administrator, result).await
 	}
 
 	/// Reading a Node's Instructions needs `node.read` on that Node, as listing
 	/// it does; writing needs `node.administer` on it.
 	pub(crate) async fn node_instructions(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		node: String,
 		update: Option<Update>,
 	) -> Result<Instructions> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let store = &self.runtime.store;
 		let (pool, placement) = store
 			.cells
 			.work_with_home(
+				outside,
 				&store.pool,
 				&tenant,
 				crate::database::cells::Data::TenantAndNode(&node),
 			)
 			.await?;
+		let home = if let Some(home) = &placement.home {
+			let read = update.is_none();
+			let binding = administrator
+				.identity
+				.check_home_binding(outside, store, &pool, home, read)
+				.await?;
+			Some((home, binding))
+		} else {
+			None
+		};
 		// Keep a separate credential lease only if this subject requires one.
 		let scope = administrator.scope()?;
 		let mut policy = None;
 		let result = pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let snapshot = administrator.lock_policy(tx, false).await?;
 				let owned = deferred(
 					repository::lock_owner(
@@ -117,10 +132,10 @@ impl TenantAdministrations {
 					.await,
 				)?;
 				placement.lock_serving(tx, &tenant, &node).await?;
-				let snapshot = if let Some(home) = &placement.home {
+				let snapshot = if let Some((home, binding)) = home {
 					let (snapshot, guard) = administrator
 						.identity
-						.lock_on_copy(store, tx, &node, home, update.is_none())
+						.lock_on_copy(binding, store, tx, &node, home)
 						.await?;
 					policy = guard;
 					snapshot

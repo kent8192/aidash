@@ -60,7 +60,7 @@ pub struct StoredFile {
 pub struct StoredTree {
 	blobs: Arc<dyn BlobStore>,
 	tenant: String,
-	files: BTreeMap<String, StoredFile>,
+	files: BTreeMap<String, Option<StoredFile>>,
 }
 
 fn refused(message: &str) -> ExecutionPodError {
@@ -71,19 +71,22 @@ fn refused(message: &str) -> ExecutionPodError {
 	}
 }
 
+fn path_error(path: &str, code: ExecutionPodErrorCode) -> ExecutionPodError {
+	ExecutionPodError::Remote {
+		code,
+		message: format!("Scratch Space file unavailable: {path}"),
+		call: None,
+	}
+}
+
+fn unavailable_metadata() -> ExecutionPodError {
+	transport(crate::Error::Unavailable(
+		"stored file metadata unavailable".into(),
+	))
+}
+
 fn transport(error: crate::Error) -> ExecutionPodError {
 	ExecutionPodError::Transport(error)
-}
-
-// The root exists even in a saved tree with no files.
-fn is_tree_root(root: &str) -> bool {
-	matches!(root.trim_matches('/'), "" | ".")
-}
-
-/// Whether `path` lies under `root` (`.` or empty is the whole tree).
-fn under(path: &str, root: &str) -> bool {
-	let root = root.trim_matches('/');
-	is_tree_root(root) || path == root || path.starts_with(&format!("{root}/"))
 }
 
 fn rules(patterns: &[String]) -> Result<Vec<Rule>> {
@@ -99,11 +102,66 @@ impl StoredTree {
 		tenant: impl Into<String>,
 		files: BTreeMap<String, StoredFile>,
 	) -> Self {
+		Self::from_catalogue(
+			blobs,
+			tenant,
+			files
+				.into_iter()
+				.map(|(path, file)| (path, Some(file)))
+				.collect(),
+		)
+	}
+
+	/// Every manifest path has an entry. None denotes unavailable metadata,
+	/// even for an optional listing; absence means no manifest entry at all.
+	pub fn from_catalogue(
+		blobs: Arc<dyn BlobStore>,
+		tenant: impl Into<String>,
+		files: BTreeMap<String, Option<StoredFile>>,
+	) -> Self {
 		Self {
 			blobs,
 			tenant: tenant.into(),
 			files,
 		}
+	}
+
+	/// The Runner rejects malformed paths and a file used as a parent directory
+	/// before reporting an absent file.
+	fn validate_location(&self, path: &str) -> Result<()> {
+		if aidash_domain::registry::rules::validate_path(path).is_err()
+			|| path.split('/').any(|part| part.len() > 255)
+			|| path
+				.match_indices('/')
+				.any(|(end, _)| self.files.contains_key(&path[..end]))
+		{
+			return Err(path_error(path, ExecutionPodErrorCode::InvalidPath));
+		}
+		Ok(())
+	}
+
+	/// Only files are stored. A directory exists when some file lies below it.
+	fn descendants(&self, root: &str) -> impl Iterator<Item = (&String, &Option<StoredFile>)> {
+		let prefix = format!("{root}/");
+		self.files
+			.range(prefix.clone()..)
+			.take_while(move |(path, _)| path.starts_with(&prefix))
+	}
+
+	/// Resolve the root before filters or a cursor can hide every entry in it.
+	fn entries(&self, root: &str, missing_ok: bool) -> Result<Vec<(&String, &Option<StoredFile>)>> {
+		if matches!(root, "" | ".") {
+			return Ok(self.files.iter().collect());
+		}
+		if let Some(file) = self.files.get_key_value(root) {
+			return Ok(vec![file]);
+		}
+		self.validate_location(root)?;
+		let entries: Vec<_> = self.descendants(root).collect();
+		if entries.is_empty() && !missing_ok {
+			return Err(path_error(root, ExecutionPodErrorCode::FileNotFound));
+		}
+		Ok(entries)
 	}
 
 	async fn bytes(&self, file: &StoredFile, offset: u64, limit: u64) -> Result<Vec<u8>> {
@@ -129,10 +187,16 @@ impl StoredTree {
 	}
 
 	pub async fn file_read(&self, request: &FileReadRequest) -> Result<FileChunk> {
-		let file = self
-			.files
-			.get(&request.path)
-			.ok_or_else(|| refused(&format!("Scratch Space file unavailable: {}", request.path)))?;
+		let Some(file) = self.files.get(&request.path) else {
+			self.validate_location(&request.path)?;
+			let code = if self.descendants(&request.path).next().is_some() {
+				ExecutionPodErrorCode::InvalidPath
+			} else {
+				ExecutionPodErrorCode::FileNotFound
+			};
+			return Err(path_error(&request.path, code));
+		};
+		let file = file.as_ref().ok_or_else(unavailable_metadata)?;
 		let offset = request.offset.unwrap_or(0).min(file.size);
 		let bytes = self.bytes(file, offset, u64::from(request.limit)).await?;
 		let next_offset = offset + bytes.len() as u64;
@@ -195,6 +259,7 @@ impl StoredTree {
 			let Some(file) = self.files.get(&path) else {
 				continue;
 			};
+			let file = file.as_ref().ok_or_else(unavailable_metadata)?;
 			if file.size > 1 << 20 {
 				return Err(refused("ignore file exceeds limit"));
 			}
@@ -240,7 +305,7 @@ impl StoredTree {
 		let mut files = Vec::new();
 		let mut truncated = false;
 		let mut cache = IgnoreCache::default();
-		let mut entries: Vec<_> = self.files.iter().collect();
+		let mut entries = self.entries(&request.root, request.missing_ok)?;
 		entries.sort_by_cached_key(|(path, _)| manifest_order(path));
 		let after = request.after.as_deref().map(manifest_order);
 		for (seen, (path, file)) in entries.into_iter().enumerate() {
@@ -248,10 +313,9 @@ impl StoredTree {
 				// Matching alone never waits. Let others run, and the time limit act.
 				tokio::task::yield_now().await;
 			}
-			if !under(path, &request.root)
-				|| after
-					.as_ref()
-					.is_some_and(|after| manifest_order(path) <= *after)
+			if after
+				.as_ref()
+				.is_some_and(|after| manifest_order(path) <= *after)
 			{
 				continue;
 			}
@@ -269,21 +333,12 @@ impl StoredTree {
 				truncated = true;
 				break;
 			}
+			let file = file.as_ref().ok_or_else(unavailable_metadata)?;
 			files.push(ManifestFile {
 				path: path.clone(),
 				size: file.size,
 				sha256: file.digest.to_string(),
 			});
-		}
-		if files.is_empty()
-			&& !request.missing_ok
-			&& !is_tree_root(&request.root)
-			&& !self.files.keys().any(|p| under(p, &request.root))
-		{
-			return Err(refused(&format!(
-				"Scratch Space file unavailable: {}",
-				request.root
-			)));
 		}
 		Ok(FileManifestResult {
 			files,

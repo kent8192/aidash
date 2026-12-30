@@ -52,12 +52,20 @@ impl Repository {
 }
 #[async_trait]
 impl ScopedCancellationRepository for Repository {
-	async fn remote_grant(&self, run: &aidash_domain::RunMetadata) -> Result<bool> {
+	async fn remote_grant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &aidash_domain::RunMetadata,
+	) -> Result<bool> {
 		assert_eq!(run.id, id(1));
 		self.record("remote_grant")?;
 		Ok(self.remote)
 	}
-	async fn local_grant(&self, run: &aidash_domain::RunMetadata) -> Result<bool> {
+	async fn local_grant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &aidash_domain::RunMetadata,
+	) -> Result<bool> {
 		assert_eq!(run.task_id, id(2));
 		self.record("local_grant")?;
 		Ok(self.local)
@@ -91,7 +99,17 @@ async fn noncancelled_runs_do_not_read_any_execution_grant(
 	#[case] control: RunControl,
 ) {
 	run.control = control;
-	assert!(!cancel_if_scoped(&repository, &run, id(5)).await.unwrap());
+	assert!(
+		!crate::OutsideTx::test_root(async |outside| cancel_if_scoped(
+			outside,
+			&repository,
+			&run,
+			id(5)
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(*repository.calls.lock().unwrap(), Vec::<String>::new());
 }
 #[rstest]
@@ -101,7 +119,17 @@ async fn scoped_receiver_cleanup_clears_only_disposition_and_error_without_conta
 	run: Run,
 ) {
 	repository.remote = true;
-	assert!(cancel_if_scoped(&repository, &run, id(5)).await.unwrap());
+	assert!(
+		crate::OutsideTx::test_root(async |outside| cancel_if_scoped(
+			outside,
+			&repository,
+			&run,
+			id(5)
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(
 		*repository.calls.lock().unwrap(),
 		vec!["remote_grant", "save"]
@@ -127,7 +155,17 @@ async fn local_scoped_cancellation_retains_the_original_run_for_its_atomic_casca
 	repository: Repository,
 	run: Run,
 ) {
-	assert!(cancel_if_scoped(&repository, &run, id(5)).await.unwrap());
+	assert!(
+		crate::OutsideTx::test_root(async |outside| cancel_if_scoped(
+			outside,
+			&repository,
+			&run,
+			id(5)
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(
 		*repository.calls.lock().unwrap(),
 		vec!["remote_grant", "local_grant", "cancel"]
@@ -144,12 +182,59 @@ async fn legacy_runs_without_either_scoped_grant_leave_cancellation_to_the_exist
 	run: Run,
 ) {
 	repository.local = false;
-	assert!(!cancel_if_scoped(&repository, &run, id(5)).await.unwrap());
+	assert!(
+		!crate::OutsideTx::test_root(async |outside| cancel_if_scoped(
+			outside,
+			&repository,
+			&run,
+			id(5)
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(
 		*repository.calls.lock().unwrap(),
 		vec!["remote_grant", "local_grant"]
 	);
 	assert!(repository.saved.lock().unwrap().is_empty());
+}
+/// The step publishes the saved answer instead, so the cancel must not end the
+/// Run first. Without a saved answer the cancel ends it as before.
+#[rstest]
+#[case::saved_answer(true, true, false)]
+#[case::answer_not_fenced(false, true, true)]
+#[case::no_answer(true, false, true)]
+#[tokio::test]
+async fn a_saved_completion_is_left_for_the_step_to_publish(
+	repository: Repository,
+	mut run: Run,
+	#[case] finalizing: bool,
+	#[case] answered: bool,
+	#[case] cancelled: bool,
+) {
+	run.state = RunState::ToolCall(Box::new(aidash_domain::run_state::ToolCallState {
+		finalizing,
+		..Default::default()
+	}));
+	run.context.final_completion = answered.then(|| {
+		Box::new(aidash_domain::deliverable::Completion::new(
+			run.task_id,
+			"key",
+			"Done.".into(),
+			None,
+		))
+	});
+	let ended = crate::OutsideTx::test_root(async |outside| {
+		cancel_if_scoped(outside, &repository, &run, id(5)).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(ended, cancelled);
+	assert_eq!(
+		repository.saved.lock().unwrap().len(),
+		usize::from(cancelled)
+	);
 }
 #[rstest]
 #[case::remote_grant("remote_grant", true)]
@@ -165,11 +250,12 @@ async fn scoped_cancellation_faults_stop_at_the_existing_boundary(
 ) {
 	repository.remote = remote;
 	repository.fail = Some(boundary);
-	let Error::Port(error) = cancel_if_scoped(&repository, &run, id(5))
-		.await
-		.err()
-		.unwrap()
-	else {
+	let Error::Port(error) = crate::OutsideTx::test_root(async |outside| {
+		cancel_if_scoped(outside, &repository, &run, id(5)).await
+	})
+	.await
+	.err()
+	.unwrap() else {
 		panic!("expected cancellation fault")
 	};
 	assert_eq!(

@@ -69,9 +69,26 @@ impl Writer {
 	}
 }
 
+/// An admitted exchange held back with its words. These references belong to
+/// the original post and are never part of the text shown to the recipient.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredExchange {
+	pub author: uuid::Uuid,
+	pub receiver: uuid::Uuid,
+	pub link: uuid::Uuid,
+	pub source: uuid::Uuid,
+	pub exchange: uuid::Uuid,
+	pub attachments: Vec<uuid::Uuid>,
+}
+
 /// Words that are not Aidash's, as they were written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Said {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub exchange: Option<Box<DeferredExchange>>,
+	/// Runs whose words the host relays together. Never rendered as text.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub producers: Vec<uuid::Uuid>,
 	pub by: Writer,
 	pub text: String,
 }
@@ -97,6 +114,39 @@ pub enum NoticeText {
 }
 
 impl NoticeText {
+	/// Only a host routing decision can associate words with an exchange.
+	pub fn exchange(&self) -> Option<&DeferredExchange> {
+		match self {
+			Self::Words(said) => said.exchange.as_deref(),
+			Self::Work { words, .. } => words.iter().find_map(|said| said.exchange.as_deref()),
+			Self::Aidash(_) => None,
+		}
+	}
+
+	/// Keep provenance with the words across joins, journal replay and postponed delivery.
+	pub fn with_producers(mut self, runs: impl IntoIterator<Item = uuid::Uuid>) -> Self {
+		let said = match &mut self {
+			Self::Words(said) => Some(said),
+			Self::Work { words, .. } => words.first_mut(),
+			Self::Aidash(_) => None,
+		};
+		if let Some(said) = said {
+			said.producers.extend(runs);
+			said.producers.sort_unstable();
+			said.producers.dedup();
+		}
+		self
+	}
+
+	pub fn producers(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
+		let words: &[Said] = match self {
+			Self::Words(said) => std::slice::from_ref(said),
+			Self::Work { words, .. } => words,
+			Self::Aidash(_) => &[],
+		};
+		words.iter().flat_map(|said| said.producers.iter().copied())
+	}
+
 	pub fn person(text: impl Into<String>) -> Self {
 		Self::said(Writer::Person, text)
 	}
@@ -119,6 +169,8 @@ impl NoticeText {
 
 	fn said(by: Writer, text: impl Into<String>) -> Self {
 		Self::Words(Said {
+			exchange: None,
+			producers: Vec::new(),
 			by,
 			text: text.into(),
 		})
@@ -239,6 +291,8 @@ impl NoticeText {
 		Self::Work {
 			aidash: vec![HostNotice::Team(notice)],
 			words: vec![Said {
+				exchange: None,
+				producers: Vec::new(),
 				by: Writer::Unrecorded,
 				text: words.into(),
 			}],

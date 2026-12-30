@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "id": "example.template",
+  "version": "0.1.0",
+  "name": "App Template",
+  "description": "Starter template for Aidash Tenant Apps with HTMX, URLPattern routing, auto-escaping HTML templates, and modular folder structure.",
+  "source": "marketplace",
+  "entry": "server.ts",
+  "static_dir": "static",
+  "declared_effects": ["records:read", "records:write", "aidash:settings"],
+  "bundled_tools": [],
+  "cdn_dependencies": [
+    {
+      "name": "htmx.org",
+      "version": "2.0.4",
+      "url": "https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js",
+      "integrity": "sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+",
+      "crossorigin": "anonymous"
+    },
+    {
+      "name": "htmx-ext-sse",
+      "version": "2.2.4",
+      "url": "https://cdn.jsdelivr.net/npm/htmx-ext-sse@2.2.4/dist/sse.min.js",
+      "integrity": "sha384-A986SAtodyH8eg8x8irJnYUk7i9inVQqYigD6qZ9evobksGNIXfeFvDwLSHcp31N",
+      "crossorigin": "anonymous"
+    }
+  ],
+  "settings_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://aidash.internal/apps/template/settings.schema.json",
+    "title": "App Template Placement Settings",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "collection": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]{0,127}$",
+        "default": "items",
+        "description": "Target Collection name storing this app's records."
+      },
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120,
+        "description": "Optional heading displayed at the top of the app."
+      }
+    }
+  }
+}

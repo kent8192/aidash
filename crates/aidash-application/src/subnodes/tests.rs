@@ -2,7 +2,6 @@ use super::*;
 use crate::{authorization::Snapshot, ports::authorization::lease::AuthorizationLease};
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
-	RunControl, RunPhase,
 	identity::{tenancy, tenant_administration as admin},
 	policy::{Decision, Effect, Policy, ResourceSelector, SubjectSelector},
 	subnodes::{Member, State, SubnodeId},
@@ -17,21 +16,12 @@ fn run() -> RunMetadata {
 		id: Uuid::from_u128(1),
 		task_id: Uuid::from_u128(2),
 		thread_id: Uuid::from_u128(3),
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		home_node: "aidash://local/brave-otter-k3m9q2xa".into(),
 		agent_id: "creator".into(),
 		agent_version: "1".into(),
-		phase: RunPhase::Ready,
-		control: RunControl::Active,
-		step: 0,
 		revision: 1,
-		observed_input_seq: 0,
 		ledger_worker_ready: false,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: Utc::now(),
+		..crate::test_support::ready_run_metadata(Utc::now())
 	}
 }
 fn agent() -> EntityRef {

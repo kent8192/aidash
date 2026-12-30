@@ -16,6 +16,7 @@ pub(super) const DEPLOYMENT: &str = "$deployment";
 /// identical entry is a no-op; different content under the same id and
 /// version fails, and the error names the entry.
 pub(super) async fn register(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	deployment: &DeploymentId,
 	key: &str,
@@ -28,11 +29,14 @@ pub(super) async fn register(
 		let mut entry = entry.clone();
 		bind_deployment(&mut entry.config, deployment.as_str());
 		let (id, version) = (entry.id.clone(), entry.version.clone());
-		registry.register(&tenant, entry).await.map_err(|error| {
-			Error::Invalid(format!(
-				"tenant {key}: registry entry {id}@{version}: {error}"
-			))
-		})?;
+		registry
+			.register(outside, &tenant, entry)
+			.await
+			.map_err(|error| {
+				Error::Invalid(format!(
+					"tenant {key}: registry entry {id}@{version}: {error}"
+				))
+			})?;
 	}
 	Ok(())
 }

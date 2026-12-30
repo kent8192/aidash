@@ -36,17 +36,11 @@ impl AtomicGate {
 		// 0153). One of them can stay open through a slow tool call, and a
 		// statement limit bounds statements, not open transactions, so the wait
 		// keeps no limit (ADR 0113).
-		let pending = |error: Error| {
-			if error.has_database_code("55P03") {
-				Error::TransactionPending
-			} else {
-				error
-			}
-		};
+		// A refused lock says nothing about who owns the reservation. Only
+		// the transaction ID read under the lock can establish that.
 		let previous = crate::database::limits::lift(&mut *tx).await?;
 		crate::database::limits::unlimited(crate::database::visibility::exclude_in(&mut *tx))
-			.await
-			.map_err(pending)?;
+			.await?;
 		crate::database::limits::restore(&mut *tx, previous).await?;
 		// Every writer of the row holds the lock just taken, so this one has
 		// nothing to wait for. A reservation already holds its targets, which
@@ -68,8 +62,7 @@ impl AtomicGate {
 				.and_where(Expr::col("singleton").eq(Expr::value(true)))
 				.to_owned(),
 		)
-		.await
-		.map_err(pending)?
+		.await?
 		.ok_or_else(|| Error::NotFound("atomic visibility gate".into()))?;
 		Ok(row.transaction_id)
 	}

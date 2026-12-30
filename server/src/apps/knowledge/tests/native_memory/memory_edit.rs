@@ -1,10 +1,11 @@
 //! A real Run, Tool dispatch and authenticated HumanRequest answer in one Cell.
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{
 	authorization::{
 		execution::Step,
 		interaction,
-		models::{AuthorizationRunRead, TenantExecutionSettings},
+		models::{AuthorizationRunInput, AuthorizationRunRead, TenantExecutionSettings},
 		states::AuthorizationRunReadResourceKind,
 	},
 	database::native,
@@ -17,12 +18,14 @@ use serde_json::Value;
 #[tokio::test]
 async fn memory_amend_confirmation_and_source_boundary(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 	runtime_controls: RuntimeControls,
 ) {
 	let database = database.await;
-	let (f, run, identity) = memory_run(&database, bounds, runtime_controls).await;
-	let step = Step::begin(&f, &run).await.unwrap();
+	let (f, run, identity) = memory_run(&database, runtime_controls).await;
+	let step =
+		aidash_server::database::test_root(async |outside| Step::begin(outside, &f, &run).await)
+			.await
+			.unwrap();
 	let ctx = ToolContext {
 		home: step.home(f.clone()),
 		store: f.store.clone(),
@@ -447,6 +450,18 @@ async fn memory_amend_confirmation_and_source_boundary(
 						resource_id: message.id,
 					},
 				)
+				.await?;
+			// A read counts only if its Run received the content (ADR 0221).
+			let input = AuthorizationRunInput::build()
+				.run_id(run.id)
+				.resource_kind(AuthorizationRunReadResourceKind::Message)
+				.resource_id(message.id)
+				.tenant("acme")
+				.thread_id(limited.id)
+				.walk("producer")
+				.finish();
+			AuthorizationRunInput::objects()
+				.create_with_conn(tx, &input)
 				.await?;
 			Ok(())
 		})

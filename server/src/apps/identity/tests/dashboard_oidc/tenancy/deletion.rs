@@ -1,6 +1,7 @@
 //! Tenant Deletion, restore, leaving and Personal Tenant re-creation (#239,
 //! ADR 0060), over HTTP and PostgreSQL.
 use super::*;
+use aidash_server::database::test_root;
 
 impl Deployment {
 	/// A Tenant `person` creates, and its Tenant Creator's context selector.
@@ -105,17 +106,20 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 		.await
 		.unwrap();
 	let path = format!("/api/threads/{}", thread.id);
-	let tenant_event = d
-		.federation
-		.store
-		.emit(
-			&scope,
-			None,
-			"tenant.fixture",
-			json!({"content":"Tenant-only event"}),
-		)
-		.await
-		.unwrap();
+	let tenant_event = test_root(async |outside| {
+		d.federation
+			.store
+			.emit(
+				outside,
+				&scope,
+				None,
+				"tenant.fixture",
+				json!({"content":"Tenant-only event"}),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let (status, body) = d
 		.as_person(&alice, "GET", &path, Some(&context), Value::Null)
 		.await;
@@ -400,7 +404,9 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 	assert!(revoked);
 	// Startup reconciliation must leave a deleted Tenant's authority frozen
 	// and must not prevent a later restore.
-	d.federation.registry.seed_system().await.unwrap();
+	test_root(async |outside| d.federation.registry.seed_system(outside).await)
+		.await
+		.unwrap();
 	assert_eq!(deletion["deleted_by_kind"], "tenant_administrator");
 	let deleted_at: chrono::DateTime<chrono::Utc> =
 		serde_json::from_value(deletion["deleted_at"].clone()).unwrap();
@@ -744,7 +750,7 @@ async fn leaving_keeps_an_administrator_and_a_returning_member_gets_only_the_inv
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
 	let mut d = Deployment::new(runtime, open_rules()).await;
-	let store = crate::personal_credentials::configure(&mut d.federation).await;
+	let store = super::super::personal_credentials::configure(&mut d.federation).await;
 	d.app.context.set_singleton(d.federation.clone());
 	let alice = d.person("alice").await;
 	let bob = d.person("bob").await;
@@ -753,8 +759,8 @@ async fn leaving_keeps_an_administrator_and_a_returning_member_gets_only_the_inv
 		.admit(&tenant, &bob, "bob", json!(["administrators"]))
 		.await;
 	let leave = format!("/api/tenants/{tenant}/leave");
-	let contents = crate::personal_credentials::seed(&d.federation, &tenant, "bob").await;
-	let retained = crate::personal_credentials::seed(&d.federation, &tenant, "alice").await;
+	let contents = super::super::personal_credentials::seed(&d.federation, &tenant, "bob").await;
+	let retained = super::super::personal_credentials::seed(&d.federation, &tenant, "alice").await;
 
 	// Bob leaves; his administrator group stays on the subject but no
 	// enabled Mapping reaches it.
@@ -763,8 +769,10 @@ async fn leaving_keeps_an_administrator_and_a_returning_member_gets_only_the_inv
 		.await;
 	assert_eq!(status, 204, "{body}");
 	assert!(d.context_or_none(&bob, &tenant).await.is_none());
-	crate::personal_credentials::assert_present(store.as_ref(), &tenant, &contents, false).await;
-	crate::personal_credentials::assert_present(store.as_ref(), &tenant, &retained, true).await;
+	super::super::personal_credentials::assert_present(store.as_ref(), &tenant, &contents, false)
+		.await;
+	super::super::personal_credentials::assert_present(store.as_ref(), &tenant, &retained, true)
+		.await;
 	// Alice is now the last administrator and may not leave.
 	let (status, body) = d
 		.as_person(&alice, "POST", &leave, Some(&context), Value::Null)
@@ -1046,31 +1054,44 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 				.await
 				.unwrap();
 		}
-		let mut row_lock = d.federation.store.pool.begin(&scope).await.unwrap();
-		let pid: i32 = aidash_server::database::native::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("pg_backend_pid()"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut *row_lock)
-		.await
-		.unwrap();
 		let resource = aidash_server::database::lock_order::LockResource::from_table(table)
 			.expect("core table");
-		let _: Uuid = aidash_server::database::lock_order::scalar_one(
-			row_lock.as_mut(),
-			resource,
-			vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
-			aidash_server::database::lock_order::LockMode::Update,
-			None,
-			Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new(table))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_owned(),
-		)
-		.await
-		.unwrap();
+		// The mutation runs in this task, which may hold no transaction (ADR 0224),
+		// so the row is held by a task of its own.
+		let (locked, holder) = tokio::sync::oneshot::channel::<i32>();
+		let (release, released) = tokio::sync::oneshot::channel::<()>();
+		let row_lock = tokio::spawn({
+			let (pool, scope) = (d.federation.store.pool.clone(), scope.clone());
+			async move {
+				let mut tx = pool.begin(&scope).await.unwrap();
+				let pid = aidash_server::database::native::query_scalar(
+					&Query::select()
+						.expr(Expr::cust("pg_backend_pid()"))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(&mut *tx)
+				.await
+				.unwrap();
+				let _: Uuid = aidash_server::database::lock_order::scalar_one(
+					tx.as_mut(),
+					resource,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+					aidash_server::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new(table))
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.to_owned(),
+				)
+				.await
+				.unwrap();
+				locked.send(pid).unwrap();
+				released.await.unwrap();
+				tx.rollback().await.unwrap();
+			}
+		});
+		let pid = holder.await.expect("the row is locked");
 		// Safety Stop is a Deployment administration route; abandoning a Task is
 		// the Tenant member's act (#484).
 		let operation = async {
@@ -1087,11 +1108,16 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 			result = &mut operation => panic!("mutation did not wait for its row: {result:?}"),
 			() = common::wait_for_blocked(&d.federation.store.pool, pid, 1) => {},
 		}
-		let mut deletion_fence = d.federation.store.pool.begin(&scope).await.unwrap();
-		{
-			let acquire = async {
+		let mut deletion_fence = tokio::spawn({
+			let (pool, scope, tenant) = (
+				d.federation.store.pool.clone(),
+				scope.clone(),
+				tenant.clone(),
+			);
+			async move {
+				let mut tx = pool.begin(&scope).await.unwrap();
 				aidash_server::database::lock_order::scalar_one::<String>(
-					deletion_fence.as_mut(),
+					tx.as_mut(),
 					aidash_server::database::lock_order::LockResource::AuthorizationBundles,
 					vec![aidash_server::database::lock_order::LockKey::Text(
 						tenant.clone(),
@@ -1105,21 +1131,21 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 						.to_owned(),
 				)
 				.await
-				.unwrap()
-			};
-			tokio::pin!(acquire);
-			assert!(
-				tokio::time::timeout(std::time::Duration::from_millis(250), &mut acquire)
-					.await
-					.is_err(),
-				"{endpoint} released its policy fence before mutation"
-			);
-			row_lock.rollback().await.unwrap();
-			let (status, body) = operation.await;
-			assert_eq!(status, 200, "{endpoint}: {body}");
-			acquire.await;
-		}
-		deletion_fence.rollback().await.unwrap();
+				.unwrap();
+				tx.rollback().await.unwrap();
+			}
+		});
+		assert!(
+			tokio::time::timeout(std::time::Duration::from_millis(250), &mut deletion_fence)
+				.await
+				.is_err(),
+			"{endpoint} released its policy fence before mutation"
+		);
+		release.send(()).unwrap();
+		row_lock.await.unwrap();
+		let (status, body) = operation.await;
+		assert_eq!(status, 200, "{endpoint}: {body}");
+		deletion_fence.await.unwrap();
 	}
 	let state = || async {
 		sqlx::query_as::<_, (String, Option<String>)>(
@@ -1379,7 +1405,7 @@ async fn only_disabling_the_last_mapping_destroys_personal_credentials(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
 	let mut d = Deployment::new(runtime, open_rules()).await;
-	let store = crate::personal_credentials::configure(&mut d.federation).await;
+	let store = super::super::personal_credentials::configure(&mut d.federation).await;
 	d.app.context.set_singleton(d.federation.clone());
 	let creator = d.person("creator").await;
 	let alice = d.person("alice").await;
@@ -1389,7 +1415,7 @@ async fn only_disabling_the_last_mapping_destroys_personal_credentials(
 	let second = d
 		.admit(&tenant, &alternate, "alice", json!(["members"]))
 		.await;
-	let contents = crate::personal_credentials::seed(&d.federation, &tenant, "alice").await;
+	let contents = super::super::personal_credentials::seed(&d.federation, &tenant, "alice").await;
 	for (context, retained) in [(first, true), (second, false)] {
 		let mapping = context.rsplit(':').next().unwrap();
 		let (status, body) = d
@@ -1400,8 +1426,13 @@ async fn only_disabling_the_last_mapping_destroys_personal_credentials(
 			)
 			.await;
 		assert_eq!(status, 204, "{body}");
-		crate::personal_credentials::assert_present(store.as_ref(), &tenant, &contents, retained)
-			.await;
+		super::super::personal_credentials::assert_present(
+			store.as_ref(),
+			&tenant,
+			&contents,
+			retained,
+		)
+		.await;
 	}
 	d.finish().await;
 }
@@ -1504,7 +1535,11 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 	let (tenant, context) = d.tenant_of(&alice, "Team").await;
 	let bob_context = d.admit(&tenant, &bob, "bob", json!(["members"])).await;
 	let name = aidash_domain::tenancy::TenantName::new(&tenant).unwrap();
-	d.federation.registry.seed(&name).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		d.federation.registry.seed(outside, &name).await
+	})
+	.await
+	.unwrap();
 	let mut entries = vec![];
 	for (kind, key, config) in [
 		(
@@ -1519,11 +1554,7 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 		),
 	] {
 		let entry: aidash_server::registry::Entry = serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Schedule fixture"},"schema":{},"config":config})).unwrap();
-		d.federation
-			.registry
-			.register(&name, entry.clone())
-			.await
-			.unwrap();
+		crate::common::register_entry(&d.federation.registry, &name, entry.clone()).await;
 		entries.push(entry);
 	}
 	{
@@ -1531,7 +1562,11 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 		let authorization = aidash_server::authorization::Authorization {
 			pool: d.federation.store.pool.clone(),
 		};
-		let snapshot = authorization.snapshot(&tenant).await.unwrap();
+		let snapshot = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, &tenant).await
+		})
+		.await
+		.unwrap();
 		let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
 		bundle["policies"].as_array_mut().unwrap().push(json!({"id":"fixture-agents","effect":"allow","subjects":{"kinds":["agent"]},"actions":["*"],"resources":{"kinds":["*"]}}));
 		authorization
@@ -1616,7 +1651,9 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 		.await
 		.unwrap();
 	make_due().await;
-	let fired = pass(&d.federation, chrono::Utc::now()).await.unwrap();
+	let fired = test_root(async |outside| pass(outside, &d.federation, chrono::Utc::now()).await)
+		.await
+		.unwrap();
 	// Assert: it fired as Bob.
 	assert_eq!(fired.started.len(), 1, "{fired:?}");
 	assert!(fired.stopped.is_empty(), "{fired:?}");

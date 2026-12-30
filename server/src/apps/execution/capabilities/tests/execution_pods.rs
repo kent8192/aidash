@@ -2,9 +2,10 @@
 //! #722, #745, #756, ADR 0136). The composed server runs Runs whose Scratch
 //! Space reaches a fake Runner served by `reinhardt_test::msw`; each test
 //! asserts what the server sent to the Runner and what it persisted.
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../tests/support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 #[path = "execution_pods/runner.rs"]
 mod runner;
 
@@ -123,6 +124,7 @@ pub(crate) struct Pod {
 /// have the Execution Pod tools, and whose provider is the fake's script.
 #[rstest::fixture]
 fn pod(
+	#[default(false)] restrict_tools: bool,
 	fake_runner: Arc<FakeRunner>,
 	#[from(runner_endpoint)]
 	#[with(fake_runner.clone())]
@@ -158,7 +160,7 @@ fn pod(
 		)
 		.await;
 		assert_eq!(status, 200, "{response}");
-		let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		let mut entry = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 		entry.version = "1.1.0".into();
 		entry.binding_normalization = None;
 		entry.config["remove_default"] = json!([]);
@@ -176,7 +178,20 @@ fn pod(
 		let approvals: Vec<Value> = offered
 			.iter()
 			.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
-			.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
+			.map(|entry| {
+				let mut approval = json!({
+					"entry":{"id":entry.id,"version":entry.version},
+					"enabled":true,"expected_revision":0,"scope":"node"
+				});
+				if restrict_tools && entry.kind == "tool" {
+					let address = aidash_domain::nodes::NodeAddress::derived(
+						f.config.deployment.as_str(), "acme",
+					);
+					let subject = aidash_domain::qualified_agent(&address, "research", "1.1.0");
+					approval["restriction"] = json!({"subjects":[subject],"groups":[]});
+				}
+				approval
+			})
 			.collect();
 		let (status, approved) = request(
 			&app,
@@ -187,7 +202,8 @@ fn pod(
 		)
 		.await;
 		assert_eq!(status, 200, "{approved}");
-		entry.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})).collect::<Vec<_>>());
+		entry.config["bindings"] = json!(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{},"exposure":"eager"})).collect::<Vec<_>>());
+		common::expose_every_tool(f.config.deployment.as_str(), &mut entry.config);
 		let (status, response) = request(&app, &token, "POST", "/api/registry", json!(entry)).await;
 		assert_eq!(status, 200, "{response}");
 		let (status, response) = request(
@@ -277,7 +293,12 @@ impl Pod {
 		)
 		.await;
 		assert_eq!(status, 200, "{response}");
-		self.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0)
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0)
 	}
 
 	async fn post(&self, path: &str, body: Value) -> (u16, Value) {
@@ -363,7 +384,11 @@ impl Pod {
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 		loop {
 			let worked = harness.worker_once().await.unwrap();
-			let current = self.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				self.f.store.run(outside, &TEST_FIXTURE, run).await
+			})
+			.await
+			.unwrap();
 			if current.phase().is_terminal() {
 				return current;
 			}

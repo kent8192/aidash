@@ -5,6 +5,9 @@
 //! in `execution/capabilities/tests/core_capabilities/duties.rs`.
 #![allow(unused_imports)]
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
+use common::native_application as fixture;
 
 // ---------------------------------------------------------------------------
 // Node seats
@@ -29,9 +32,7 @@ fn node_team(node: Value) -> Value {
 async fn a_node_seat_the_host_cannot_use_is_refused_with_a_typed_code(
 	#[case] target: &str,
 	#[case] code: &str,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let runtime = Federation::inject(&fixture.application.context)
 		.await
@@ -75,14 +76,15 @@ async fn a_node_seat_the_host_cannot_use_is_refused_with_a_typed_code(
 		"a refused Node seat leaves no team"
 	);
 	assert!(
-		scenario
+		aidash_server::database::test_root(async |outside| scenario
 			.runtime
 			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.iter()
-			.all(|run| run.agent_id == aidash_domain::tool::conductor::ID),
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.all(|run| run.agent_id == aidash_domain::tool::conductor::ID),
 		"nothing was handed to another Node"
 	);
 }
@@ -274,7 +276,9 @@ async fn a_router_on_a_node_only_team_runs_here_and_hands_its_work_to_the_node(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let settled = pass(&team.runtime, Utc::now()).await.unwrap();
+	let settled = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 	assert_eq!(settled.scripts_settled, 1, "{settled:?}");
 
 	let sent = handoffs().await;
@@ -332,16 +336,7 @@ async fn team_with_a_request(
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..120 {
-		let mut tx = scenario
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		let request = sqlx::query_scalar::<_, Uuid>(
@@ -396,12 +391,15 @@ async fn apply_request(scenario: &Scenario, changed: &Value, request: Uuid) -> (
 		if card["topology"]["revision"] == json!(2) {
 			break;
 		}
-		let run = scenario
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap();
 		if let Some((approval, _)) = common::awaited_tool_call(&run) {
 			awaited = Some(approval);
 			break;
@@ -437,9 +435,7 @@ async fn replacing_the_person_on_a_seat_needs_the_requesters_approval(
 	#[case] person: &str,
 	#[case] why: &str,
 	#[case] approval: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (scenario, request) =
 		team_with_a_request(&fixture, true, false, &person_team("requester", "standard")).await;
@@ -458,9 +454,7 @@ async fn replacing_the_person_on_a_seat_needs_the_requesters_approval(
 #[tokio::test]
 async fn a_participants_request_for_another_kind_of_seat_needs_the_requester(
 	#[case] external: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let first = star_team(&["b"], "One spoke.");
 	let mut changed = first.clone();
@@ -491,9 +485,7 @@ async fn a_participants_request_for_another_kind_of_seat_needs_the_requester(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_edit_by_someone_other_than_the_requester_is_not_a_confirmation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (runtime, _, _) = fixture.runtime.parts();
 	let scenario = Scenario::open_on(
@@ -559,9 +551,7 @@ async fn an_edit_by_someone_other_than_the_requester_is_not_a_confirmation(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_person_who_lost_read_access_is_not_asked(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (runtime, _, _) = fixture.runtime.parts();
 	let team = person_team("bob", "Bob can confirm the total.");
@@ -649,9 +639,7 @@ async fn a_person_who_lost_read_access_is_not_asked(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_member_that_does_not_write_to_the_person_cannot_ask_them(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (runtime, _, _) = fixture.runtime.parts();
 	// Hub `a` talks to helper `b` and to person `p`; `b` has no Thread with `p`.
@@ -773,9 +761,7 @@ async fn duty_naming(team: &SavedTeam, title: &str, reference: &Value) -> (u16, 
 #[rstest::rstest]
 #[tokio::test]
 async fn an_event_a_team_member_booked_wakes_the_conductor(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	enable_duty_webhooks(&fixture.application).await;
 	let team = saved_team(&fixture).await;
@@ -789,18 +775,19 @@ async fn an_event_a_team_member_booked_wakes_the_conductor(
 	.await;
 	assert_eq!(status, 200, "{trigger}");
 	team.make_due(duty).await;
-	let started = pass(&team.runtime, Utc::now()).await.unwrap();
+	let started = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 	assert_eq!(started.started.len(), 1, "{started:?}");
 	let conductor = team.run_of(started.started[0]).await;
-	let member = team
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == conductor.recovery.team_tasks[0])
-		.expect("a member Run");
+	let member = aidash_server::database::test_root(async |outside| {
+		team.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == conductor.recovery.team_tasks[0])
+	.expect("a member Run");
 	assert_ne!(member.id, conductor.id);
 
 	// A member books the next event, then the event arrives.
@@ -847,9 +834,7 @@ async fn an_event_a_team_member_booked_wakes_the_conductor(
 #[rstest::rstest]
 #[tokio::test]
 async fn run_now_on_a_saved_team_leaves_the_duty_mode_off(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
 	let duty = team
@@ -880,9 +865,7 @@ async fn run_now_on_a_saved_team_leaves_the_duty_mode_off(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_revoked_saved_topology_stops_the_duty_at_its_next_tick(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
 	let duty = team.duty(json!({})).await;
@@ -897,7 +880,9 @@ async fn a_revoked_saved_topology_stops_the_duty_at_its_next_tick(
 	assert_eq!(status, 200, "{revoked}");
 	team.make_due(duty).await;
 
-	let report = pass(&team.runtime, Utc::now()).await.unwrap();
+	let report = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 
 	assert!(report.started.is_empty(), "{report:?}");
 	let (status, read) = common::get(&team.app, &team.token, &format!("/api/duties/{duty}")).await;
@@ -916,9 +901,7 @@ async fn a_revoked_saved_topology_stops_the_duty_at_its_next_tick(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_registry_refuses_an_external_agent_named_like_the_tenant_configurator(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
 	let id = aidash_domain::identity::tenant_administration::CONFIGURATOR_ID;
@@ -941,9 +924,7 @@ async fn the_registry_refuses_an_external_agent_named_like_the_tenant_configurat
 async fn a_duty_team_with_a_person_seat_starts_only_when_that_person_can_read_the_card(
 	#[case] person: &str,
 	#[case] starts: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
 	let mut document = team.document.clone();
@@ -960,7 +941,9 @@ async fn a_duty_team_with_a_person_seat_starts_only_when_that_person_can_read_th
 	assert_eq!(status, 200, "{updated}");
 	team.make_due(duty).await;
 
-	let report = pass(&team.runtime, Utc::now()).await.unwrap();
+	let report = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 
 	assert_eq!(report.started.len(), usize::from(starts), "{report:?}");
 	if !starts {
@@ -982,16 +965,7 @@ async fn a_duty_team_with_a_person_seat_starts_only_when_that_person_can_read_th
 
 /// How many human requests carry `prompt`, read outside any Tenant scope.
 async fn questions_with_prompt(scenario: &Scenario, prompt: &str) -> i64 {
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE prompt = $1")

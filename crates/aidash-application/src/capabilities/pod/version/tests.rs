@@ -8,6 +8,7 @@ use crate::ports::{
 		FileManifestRequest, FileReadRequest, FileSearchRequest, SearchPosition,
 	},
 };
+use aidash_domain::capabilities::faults::{PodFault, RunnerAnswer};
 use sha2::{Digest as _, Sha256};
 
 async fn tree(files: &[(&str, &str)]) -> StoredTree {
@@ -64,6 +65,55 @@ async fn reads_a_range_of_a_stored_file() {
 	assert!(!chunk.eof);
 }
 
+#[rstest::rstest]
+#[case::default_offset(None)]
+#[case::explicit_offset(Some(0))]
+#[tokio::test]
+async fn a_missing_stored_file_gives_the_agent_the_runner_answer(#[case] offset: Option<u64>) {
+	let tree = tree(&[]).await;
+	let request = FileReadRequest {
+		scratch_space_id: "space".into(),
+		path: "missing.txt".into(),
+		offset,
+		limit: 65_536,
+	};
+
+	let error = tree.file_read(&request).await.unwrap_err();
+	let refusal = crate::capabilities::pod::tool_error(error);
+	assert!(matches!(
+		refusal.pod_fault(),
+		Some(PodFault::Runner {
+			answer: RunnerAnswer::FileNotFound,
+			..
+		})
+	));
+}
+
+#[tokio::test]
+async fn invalid_paths_and_missing_blob_data_are_distinct_from_an_absent_file() {
+	let (_, stored) = store(&[("dir/file.txt", b"content")]).await;
+	let tree = StoredTree::new(Arc::new(MemoryBlobStore::default()), "tenant", stored);
+	for (path, expected) in [
+		("dir", ExecutionPodErrorCode::InvalidPath),
+		("dir/file.txt/child", ExecutionPodErrorCode::InvalidPath),
+		("dir/../file.txt", ExecutionPodErrorCode::InvalidPath),
+		("dir/file.txt", ExecutionPodErrorCode::InvalidRequest),
+	] {
+		let result = tree
+			.file_read(&FileReadRequest {
+				scratch_space_id: "space".into(),
+				path: path.into(),
+				offset: None,
+				limit: 65_536,
+			})
+			.await;
+		let Err(ExecutionPodError::Remote { code, .. }) = result else {
+			panic!("expected a file refusal for {path}");
+		};
+		assert_eq!(code, expected, "{path}");
+	}
+}
+
 #[tokio::test]
 async fn searches_lines_under_a_path_and_continues_after_the_last_match() {
 	// Arrange
@@ -95,6 +145,43 @@ async fn searches_lines_under_a_path_and_continues_after_the_last_match() {
 }
 
 #[tokio::test]
+async fn a_search_checks_the_root_before_filtering_matches() {
+	let empty = tree(&[]).await;
+	let mut request = lines("needle", 5);
+	assert!(
+		empty
+			.file_search(&request)
+			.await
+			.unwrap()
+			.matches
+			.is_empty()
+	);
+
+	let tree = tree(&[("docs/a.txt", "needle")]).await;
+	request.path = Some("doc".into());
+	assert!(matches!(
+		tree.file_search(&request).await,
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::FileNotFound,
+			..
+		})
+	));
+	request.path = Some("docs".into());
+	request.glob = Some("*.rs".into());
+	assert!(tree.file_search(&request).await.unwrap().matches.is_empty());
+
+	request.regex = true;
+	request.pattern = "(".into();
+	assert!(matches!(
+		tree.file_search(&request).await,
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::InvalidRequest,
+			..
+		})
+	));
+}
+
+#[tokio::test]
 async fn lists_paths_under_a_root_and_refuses_writes() {
 	// Arrange
 	let tree = tree(&[
@@ -117,23 +204,26 @@ async fn lists_paths_under_a_root_and_refuses_writes() {
 		})
 		.await
 		.unwrap();
-	let missing = tree
-		.file_manifest(&FileManifestRequest {
-			scratch_space_id: "space".into(),
-			root: "nowhere".into(),
-			ignore_files: vec![],
-			include: vec![],
-			exclude: vec![],
-			max_files: None,
-			after: None,
-			missing_ok: false,
-		})
-		.await;
+	let mut request = FileManifestRequest {
+		root: "nowhere".into(),
+		..every_file()
+	};
+	let missing = tree.file_manifest(&request).await;
+	request.missing_ok = true;
+	let optional = tree.file_manifest(&request).await.unwrap();
 	// Assert
 	assert_eq!(listed.files.len(), 1);
 	assert_eq!(listed.files[0].path, "backend/a.rs");
 	assert!(listed.truncated);
-	assert!(missing.is_err());
+	assert!(matches!(
+		missing,
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::FileNotFound,
+			..
+		})
+	));
+	assert!(optional.files.is_empty());
+	assert!(!optional.truncated);
 }
 
 #[tokio::test]

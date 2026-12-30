@@ -12,7 +12,6 @@ import {
   publishProblems,
   templateOf,
   timeTriggerOf,
-  toCreate,
   updateBody,
   updateChanges,
 } from "../src/duty-templates-model.ts";
@@ -51,10 +50,6 @@ test("a manifest of another kind carries no template", () => {
     expression: "0 9 * * 1-5",
     time_zone: "Asia/Tokyo",
   });
-  assert.deepEqual(
-    toCreate(template).map((trigger) => trigger.kind),
-    ["webhook"],
-  );
 });
 
 test("the publish form starts from the Duty and needs an instruction for every trigger", () => {

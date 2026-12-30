@@ -202,7 +202,9 @@ async function setup(
         return route.fulfill({
           json: {
             attempt_id,
-            expires_at: new Date(Date.now() + 900_000).toISOString(),
+            expires_at: new Date(
+              (await page.evaluate(() => Date.now())) + 900_000,
+            ).toISOString(),
             authorization_url: consent,
             redirect_uri: options.listening
               ? redirect
@@ -277,9 +279,8 @@ test("consent in another browser context cannot give the polling tab a grant", a
   await page
     .getByRole("button", { name: "Connect ChatGPT", exact: true })
     .click();
-  const approvingBrowser = await browser.browserType().launch();
+  const other = await browser.newContext();
   try {
-    const other = await approvingBrowser.newContext();
     await provider(other, new URL(page.url()).origin);
     const approving = await other.newPage();
     await approving.goto(consent);
@@ -293,7 +294,7 @@ test("consent in another browser context cannot give the polling tab a grant", a
       page.getByText("Not connected", { exact: true }),
     ).toBeVisible();
   } finally {
-    await approvingBrowser.close();
+    await other.close();
   }
 });
 
@@ -395,6 +396,37 @@ test("a temporary poll failure keeps the form usable for paste", async ({
     .click({ timeout: 3000 });
   await expect(page.getByText("Connected", { exact: true })).toBeVisible();
   expect(requests.filter((r) => r.path.endsWith("/complete"))).toHaveLength(1);
+});
+
+test("expired consent waits for an explicit retry and clears the error on success", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const requests = await setup(page);
+  const connect = page.getByRole("button", {
+    name: "Connect ChatGPT",
+    exact: true,
+  });
+  const input = page.getByLabel("Callback URL", { exact: true });
+  const expired = page.getByText("The authorization expired. Connect again.");
+  await connect.click();
+  await expect(input).toBeVisible();
+  await page.clock.fastForward(900_000);
+  await expect(expired).toBeVisible();
+  await expect(input).toBeHidden();
+  const starts = () =>
+    requests.filter((r) => r.path.endsWith("/authorizations"));
+  expect(starts()).toHaveLength(1);
+
+  await connect.click();
+  await input.fill(callback);
+  expect(starts()).toHaveLength(2);
+  await page
+    .getByRole("button", { name: "Complete connection", exact: true })
+    .click();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(input).toBeHidden();
+  await expect(expired).toBeHidden();
 });
 
 test("a blocked popup exposes the manual callback without losing the attempt", async ({

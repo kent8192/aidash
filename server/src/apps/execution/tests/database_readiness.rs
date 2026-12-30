@@ -1,149 +1,91 @@
-//! Exercise readiness policy through real PostgreSQL errors and backend sessions.
-use super::native_database::{postgres_container, wait_for_pgroonga};
-use reinhardt::query::types::function::FunctionLanguage;
-use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder};
-
+//! Exercise database authentication modes and container startup against PostgreSQL 17.
+use super::native_database::postgres_container;
+use aidash_domain::workload::DatabaseAuthMode;
+use aidash_server::database::workload::{CheckedSessionAuth, check_with_auth};
 use rstest::rstest;
 
-use std::time::Duration;
-
 #[rstest]
-#[case::already_ready(0, "57P03", "pgroonga: pgroonga_crash_safer is preparing", false, None)]
-#[case::preparing_then_ready(
-	1,
-	"57P03",
-	"pgroonga: pgroonga_crash_safer is preparing",
-	false,
-	None
-)]
-#[case::permanent_error(
-	1,
-	"42501",
-	"permission denied for function pgroonga_command",
-	false,
-	Some("42501")
-)]
-#[case::preparing_message_with_permanent_code(
-	1,
-	"XX000",
-	"pgroonga: pgroonga_crash_safer is preparing",
-	false,
-	Some("XX000")
-)]
-#[case::unrelated_cannot_connect(
-	1,
-	"57P03",
-	"database is unavailable",
-	false,
-	Some("database is unavailable")
-)]
-#[case::preparing_deadline(
-	1_000_000,
-	"57P03",
-	"pgroonga: pgroonga_crash_safer is preparing",
-	false,
-	Some("last transient error: SQLSTATE 57P03")
-)]
-#[case::stalled_probe(
-	0,
-	"57P03",
-	"pgroonga: pgroonga_crash_safer is preparing",
-	true,
-	Some("probe did not complete")
-)]
 #[tokio::test]
-async fn pgroonga_readiness_obeys_retry_policy_and_deadline(
+async fn cloud_sql_iam_and_local_session_checks_verify_principal_and_aidash_role(
 	#[future] postgres_container: super::native_database::PostgresInstance,
-	#[case] preparing_attempts: i64,
-	#[case] code: &str,
-	#[case] message: &str,
-	#[case] stalled: bool,
-	#[case] expected_error: Option<&str>,
 ) {
-	// Arrange: sequence increments survive raised errors, so they count actual
-	// attempts rather than committed statements.
-	let (_container, pool, _, _) = postgres_container.await;
-	for name in ["readiness_attempts", "readiness_first_backend"] {
-		let ddl = Query::create_sequence()
-			.name(name)
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&ddl).execute(pool.as_ref()).await.unwrap();
-	}
-	let body = format!(
-		r#"
-		DECLARE
-			attempt bigint := nextval('readiness_attempts');
-		BEGIN
-			IF attempt = 1 THEN
-				PERFORM setval('readiness_first_backend', pg_backend_pid());
-			ELSIF pg_backend_pid() = (SELECT last_value FROM readiness_first_backend) THEN
-				RAISE EXCEPTION 'readiness reused an invalidated backend';
-			END IF;
-			IF {stalled} THEN
-				PERFORM pg_sleep(2);
-			END IF;
-			IF attempt <= {preparing_attempts} THEN
-				RAISE EXCEPTION USING ERRCODE = '{code}', MESSAGE = '{message}';
-			END IF;
-			RETURN 'ready';
-		END;
-		"#
-	);
-	let ddl = Query::create_function()
-		.name("pgroonga_command")
-		.add_parameter("command", "text")
-		.returns("text")
-		.language(FunctionLanguage::PlPgSql)
-		.body(body)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&ddl).execute(pool.as_ref()).await.unwrap();
-	let timeout = Duration::from_millis(350);
+	let (_container, pool, _, admin_url) = postgres_container.await;
+	let mut conn = pool.acquire().await.unwrap().detach();
 
-	// Act: use the same probe, error classification and session disposal as restart.
-	let started = std::time::Instant::now();
-	let result = tokio::time::timeout(Duration::from_secs(2), wait_for_pgroonga(&pool, timeout))
-		.await
-		.expect("fixture readiness must stop even when its probe never becomes ready");
-	let elapsed = started.elapsed();
-
-	// Assert: readiness, permanent failures and deadline exhaustion stay distinct.
-	match expected_error {
-		None => result.unwrap(),
-		Some(expected) => {
-			let error = result.unwrap_err();
-			assert!(error.contains(expected), "{error}");
-			if preparing_attempts > 1 || stalled {
-				assert!(error.contains("350ms"), "{error}");
-				assert!(elapsed >= timeout);
-			}
-		}
-	}
+	// Local mode verifies the authenticated session user without requiring Cloud SQL IAM markers.
+	check_with_auth(
+		&mut conn,
+		&CheckedSessionAuth {
+			mode: DatabaseAuthMode::Local,
+			expected_user: "aidash".into(),
+			expected_role: None,
+		},
+	)
+	.await
+	.unwrap();
 	assert!(
-		elapsed < Duration::from_secs(2),
-		"readiness took {elapsed:?}"
+		check_with_auth(
+			&mut conn,
+			&CheckedSessionAuth {
+				mode: DatabaseAuthMode::Local,
+				expected_user: "wrong_user".into(),
+				expected_role: None,
+			},
+		)
+		.await
+		.is_err()
 	);
-	// Read last_value rather than currval: the inspection connection is independent.
-	let counter = Query::select()
-		.column(Alias::new("last_value"))
-		.from(Alias::new("readiness_attempts"))
-		.to_string(PostgresQueryBuilder);
-	let attempts: i64 = sqlx::query_scalar(&counter)
-		.fetch_one(pool.as_ref())
+
+	// Cloud SQL IAM mode refuses sessions lacking `cloudsqliamserviceaccount` membership
+	// or lacking the expected Aidash workload role.
+	let server_url = super::native_database::with_login(&admin_url, "aidash_server");
+	let server_pool = sqlx::postgres::PgPoolOptions::new()
+		.max_connections(1)
+		.connect(&server_url)
 		.await
 		.unwrap();
-	if preparing_attempts > 1 {
-		assert!(
-			attempts >= 2,
-			"preparing was not retried: {attempts} attempts"
-		);
-	} else {
-		let expected_attempts = if expected_error.is_none() && preparing_attempts == 1 {
-			2
-		} else {
-			1
-		};
-		assert_eq!(attempts, expected_attempts);
-	}
+	let mut server_conn = server_pool.acquire().await.unwrap().detach();
+	assert!(
+		check_with_auth(
+			&mut server_conn,
+			&CheckedSessionAuth {
+				mode: DatabaseAuthMode::CloudSqlIam,
+				expected_user: "aidash_server".into(),
+				expected_role: Some("aidash_server".into()),
+			},
+		)
+		.await
+		.is_err(),
+		"non-IAM role without cloudsqliamserviceaccount must be rejected"
+	);
+
+	sqlx::raw_sql("CREATE ROLE cloudsqliamserviceaccount NOLOGIN; GRANT cloudsqliamserviceaccount TO aidash_server;")
+		.execute(pool.as_ref())
+		.await
+		.unwrap();
+	check_with_auth(
+		&mut server_conn,
+		&CheckedSessionAuth {
+			mode: DatabaseAuthMode::CloudSqlIam,
+			expected_user: "aidash_server".into(),
+			expected_role: Some("aidash_server".into()),
+		},
+	)
+	.await
+	.unwrap();
+	assert!(
+		check_with_auth(
+			&mut server_conn,
+			&CheckedSessionAuth {
+				mode: DatabaseAuthMode::CloudSqlIam,
+				expected_user: "aidash_server".into(),
+				expected_role: Some("aidash_runner".into()),
+			},
+		)
+		.await
+		.is_err(),
+		"IAM session missing the expected Aidash role must be rejected"
+	);
 }
 
 /// Restrictive host umask (077) copies `0600` root-owned certificates into the

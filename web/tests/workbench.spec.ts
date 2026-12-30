@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { setup } from "./collaboration-fixture";
+import { minimalAgentConfig } from "./registry-fixture";
 
 const entry = {
   id: "managed-agent",
@@ -14,12 +15,10 @@ const entry = {
   skills: [],
   schema: {},
   config: {
-    model: { id: "model", version: "1.0.0" },
+    ...minimalAgentConfig(),
     instructions: "Summarize carefully",
-    schema_version: 1,
     bindings: [],
     remove_default: [],
-    max_steps: 8,
   },
 };
 
@@ -141,6 +140,55 @@ test("Creator opens and edits a focused draft beyond the first page", async ({
     .click();
   await expect.poll(() => saves.length).toBe(1);
   expect(saves[0].id).toBe("00000000-0000-7000-8000-000000000001");
+});
+
+test("Trust refreshes the inspection and leaves draft polling to Creator", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const { cursors, drafts, state } = await editableDrafts(page, 7, true);
+  let inspections = 0;
+  await page.route("**/api/workbench/versions/managed-agent/1.0.0", (route) => {
+    inspections++;
+    return route.fulfill({
+      json: {
+        entry: drafts[0].entry,
+        source_node: "aidash://home",
+        observed_at: "2026-09-25T00:00:00Z",
+        threads: [],
+        usage_truncated: false,
+        external_assessment_available: false,
+      },
+    });
+  });
+  cursors.length = 0;
+  await page.goto("/trust?focus=managed-agent%401.0.0");
+  const open = page.getByRole("button", { name: "Open in Creator" });
+  await expect(open).toBeVisible();
+  await page.clock.fastForward(10001);
+  await expect.poll(() => inspections).toBe(2);
+  expect(cursors).toEqual([]);
+
+  await open.click();
+  await expect(page.getByLabel("Additional instructions")).toHaveValue(
+    "First draft",
+  );
+  expect(cursors).toHaveLength(2);
+  await page.clock.fastForward(10001);
+  await expect.poll(() => cursors.length).toBe(4);
+  await page.goBack();
+  await expect(open).toBeVisible();
+  await page.clock.fastForward(10001);
+  await expect.poll(() => inspections).toBe(4);
+  expect(cursors).toHaveLength(4);
+
+  state.failRefresh = true;
+  await open.click();
+  await expect(page.getByRole("alert")).toContainText("refresh failed");
+  await expect(page.getByLabel("Additional instructions")).toHaveCount(0);
+  await expect(page.getByLabel("Select a draft", { exact: true })).toHaveValue(
+    "",
+  );
 });
 
 test("Register has one release-notes editor", async ({ page }) => {
@@ -1618,19 +1666,4 @@ test("Tenant profile writers page to later profiles and keep the current revisio
   await page.getByRole("button", { name: "Previous", exact: true }).click();
   await expect(select.locator("option")).toHaveCount(101);
   expect(cursors).toContain("profile-099");
-});
-
-test("Creator saves a draft without the removed compaction Decider", async ({
-  page,
-}) => {
-  const { saves } = await editableDrafts(page);
-  await expect(
-    page.getByLabel("Use the built-in compaction Decider"),
-  ).toHaveCount(0);
-  await page
-    .locator(".wb-actions")
-    .getByRole("button", { name: "Save draft", exact: true })
-    .click();
-  await expect.poll(() => saves.length).toBe(1);
-  expect(saves[0]).toMatchObject({ entry: { config: { remove_default: [] } } });
 });

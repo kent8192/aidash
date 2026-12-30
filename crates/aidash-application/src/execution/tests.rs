@@ -1,5 +1,8 @@
 use crate::Error;
-use aidash_domain::context::ContextEvent;
+use aidash_domain::{
+	context::{ContextEvent, HistoryEntry},
+	tool::{ResultFitting, ToolUseMode, builtin_contract},
+};
 use serde_json::json;
 use uuid::Uuid;
 fn typed_event(value: serde_json::Value) -> ContextEvent {
@@ -79,10 +82,10 @@ fn stale_response_requeues_media_and_restores_its_inference_marker() {
 		"selected_media":[second]
 	}));
 	let mut legacy = aidash_domain::context::Context::default();
-	let retry = super::stale_media_pending(&mut legacy, &pending, &mut observed_input_seq);
+	let retry = pending.stale(&mut legacy, &mut observed_input_seq);
 	assert_eq!(json!(retry.selected_media), json!([first, second]));
 	observed_input_seq = 5;
-	let next = super::stale_media_pending(&mut context, &pending, &mut observed_input_seq);
+	let next = pending.stale(&mut context, &mut observed_input_seq);
 	assert_eq!(context.media_inferred_seq, 3);
 	assert_eq!(context.media_replay.left_out_through.unwrap().seq, 4);
 	assert_eq!(observed_input_seq, 3);
@@ -183,24 +186,6 @@ fn pinned_native_media_observations_preserve_history_prefix_without_eviction() {
 
 #[rstest::rstest]
 
-fn selected_and_human_media_go_together_without_a_count_cap() {
-	// #1168 decision 12: nine images are not deferred for their number.
-	let image = || aidash_domain::provider::ContentPart::Image {
-		media_type: "image/png".into(),
-		bytes: vec![1],
-	};
-	let (parts, deferred) = super::choose_inference_media(
-		(0..8).map(|_| image()).collect(),
-		vec![image()],
-		true,
-		&media_model(),
-	);
-	assert!(!deferred);
-	assert_eq!(parts.len(), 9);
-}
-
-#[rstest::rstest]
-
 fn human_and_selected_audio_share_a_compatible_route() {
 	let audio = || aidash_domain::provider::ContentPart::Audio {
 		format: "wav".into(),
@@ -210,19 +195,6 @@ fn human_and_selected_audio_share_a_compatible_route() {
 		super::choose_inference_media(vec![audio()], vec![audio()], true, &media_model());
 	assert!(!deferred);
 	assert_eq!(parts.len(), 2);
-}
-
-#[rstest::rstest]
-
-fn text_only_batch_does_not_defer_media_for_local_estimates() {
-	let selected = aidash_domain::provider::ContentPart::Audio {
-		format: "wav".into(),
-		bytes: vec![0; 64 * 1024],
-	};
-	let (parts, deferred) =
-		super::choose_inference_media(vec![selected], Vec::new(), true, &media_model());
-	assert!(!deferred);
-	assert_eq!(parts.len(), 1);
 }
 
 #[rstest::rstest]
@@ -267,18 +239,29 @@ fn selected_files_must_share_one_current_route() {
 #[rstest::rstest]
 
 fn selected_media_defers_thread_mutations_until_the_next_inference() {
-	for name in ["file_read", "file_search", "workspace_read", "skill_read"] {
-		assert!(super::read_only_after_model_media_selection(name));
+	let permitted = |name| {
+		builtin_contract(name)
+			.unwrap()
+			.behavior
+			.permits(ToolUseMode::MediaPending)
+	};
+	for name in [
+		"file_read",
+		"file_search",
+		"workspace_read",
+		"skill_asset_read",
+	] {
+		assert!(permitted(name), "{name}");
 	}
 	for name in [
-		"skill_load",
+		"capability_load",
 		"apply_patch",
 		"shell",
 		"code_interpreter",
-		"plugin_0",
 	] {
-		assert!(!super::read_only_after_model_media_selection(name));
+		assert!(!permitted(name), "{name}");
 	}
+	assert!(builtin_contract("plugin_0").is_none());
 }
 
 #[rstest::rstest]
@@ -290,10 +273,7 @@ fn deferred_tool_transitions_keep_selected_media() {
 		"deferred_selected_media":[first],
 		"selected_media":[second]
 	}));
-	assert_eq!(
-		json!(super::pending_selected_media(&pending)),
-		json!([first, second])
-	);
+	assert_eq!(json!(pending.selected_media()), json!([first, second]));
 }
 
 #[rstest::rstest]
@@ -328,7 +308,9 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 		name: "workspace_read".into(),
 		arguments: json!({"kind":"message","id":id}),
 	};
-	assert!(super::is_required_message_read(
+	let contract = builtin_contract(&read_required.name).unwrap();
+	assert!(super::is_required_message_read_for(
+		&contract,
 		&read_required,
 		&required,
 		&context
@@ -337,7 +319,8 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 		arguments: json!({"kind":"message","id":unrelated_id}),
 		..read_required.clone()
 	};
-	assert!(!super::is_required_message_read(
+	assert!(!super::is_required_message_read_for(
+		&contract,
 		&unrelated_read,
 		&required,
 		&context
@@ -347,8 +330,11 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 		arguments: json!({"content":"change the thread"}),
 		..read_required.clone()
 	};
-	assert!(!super::is_required_message_read(
-		&mutation, &required, &context
+	assert!(!super::is_required_message_read_for(
+		&builtin_contract(&mutation.name).unwrap(),
+		&mutation,
+		&required,
+		&context
 	));
 	let mut read_context = context;
 	read_context.message_read_coverage.insert(
@@ -358,7 +344,8 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 			ranges: vec![[0, 4]],
 		},
 	);
-	assert!(!super::is_required_message_read(
+	assert!(!super::is_required_message_read_for(
+		&contract,
 		&read_required,
 		&required,
 		&read_context
@@ -367,7 +354,8 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 		arguments: json!({"kind":"message","id":id,"offset":4}),
 		..read_required.clone()
 	};
-	assert!(super::is_required_message_read(
+	assert!(super::is_required_message_read_for(
+		&contract,
 		&next_chunk,
 		&required,
 		&read_context
@@ -376,7 +364,8 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 		arguments: json!({"kind":"message","id":id,"offset":0}),
 		..read_required
 	};
-	assert!(!super::is_required_message_read(
+	assert!(!super::is_required_message_read_for(
+		&contract,
 		&redundant_chunk,
 		&required,
 		&read_context
@@ -404,109 +393,8 @@ fn tight_windows_leave_room_for_the_pinned_thread_context() {
 }
 
 #[rstest::rstest]
-
-fn skill_read_fits_utf8_chunks_to_the_remaining_request_budget() {
-	let call = aidash_domain::provider::ToolCall {
-		id: "skill-1".into(),
-		name: "skill_read".into(),
-		arguments: serde_json::json!({"skill":{"id":"research","version":"1.0.0"},"path":"references/guide.md","offset":0,"max_chars":16000}),
-	};
-	let context = aidash_domain::context::Context::default();
-	let output = serde_json::json!({"path":"references/guide.md","text":"界".repeat(5000),"encoding":"utf8","offset":0,"total_chars":5000,"next_offset":null});
-	let full_event = typed_event(
-		serde_json::json!({"kind":"tool","call":call,"result":super::skill_read_result(&output, 16000)}),
-	);
-	let full_growth = aidash_domain::context::tool_event_growth(&context, &full_event);
-	let minimum_event = typed_event(
-		serde_json::json!({"kind":"tool","call":call,"result":super::skill_read_result(&output, 0)}),
-	);
-	let minimum_growth = aidash_domain::context::tool_event_growth(&context, &minimum_event);
-	assert!(full_growth > minimum_growth);
-	let request_window = 100_000;
-	let request_tokens = request_window - (full_growth + minimum_growth) / 2;
-	let budget = super::ThreadReadFitBudget {
-		requested: 16000,
-		offset: 0,
-		request_tokens,
-		request_window,
-		remaining_calls: 0,
-	};
-	let chars = fit_skill_read_chars(&context, &call, &output, budget).unwrap();
-	assert!(chars > 0 && chars < 5000);
-	let result = super::skill_read_result(&output, chars);
-	let end = result["next_offset"].as_u64().unwrap() as usize;
-	assert_eq!(end, result["text"].as_str().unwrap().chars().count());
-	assert_eq!(result["budget_limited"], true);
-	let mut bounded_call = call.clone();
-	bounded_call.arguments["max_chars"] = serde_json::json!(chars);
-	let event = typed_event(serde_json::json!({"kind":"tool","call":bounded_call,"result":result}));
-	assert!(
-		request_tokens + aidash_domain::context::tool_event_growth(&context, &event)
-			<= request_window
-	);
-	assert!(
-		fit_skill_read_chars(
-			&context,
-			&call,
-			&output,
-			super::ThreadReadFitBudget {
-				request_tokens: request_window,
-				..budget
-			}
-		)
-		.is_none()
-	);
-	assert_eq!(super::skill_read_result(&output, 0)["deferred"], true);
-}
-
-#[rstest::rstest]
-
-fn skill_read_can_fit_one_character_when_the_deferred_envelope_cannot_fit() {
-	let call = aidash_domain::provider::ToolCall {
-		id: "skill-1".into(),
-		name: "skill_read".into(),
-		arguments: serde_json::json!({"skill":{"id":"research","version":"1.0.0"},"path":"references/guide.md","offset":0,"max_chars":1}),
-	};
-	let context = aidash_domain::context::Context::default();
-	let output = serde_json::json!({"path":"references/guide.md","text":"界more","encoding":"utf8","offset":0,"total_chars":5,"next_offset":null});
-	let event_growth = |chars| {
-		let mut bounded_call = call.clone();
-		bounded_call.arguments["max_chars"] = serde_json::json!(chars);
-		let event = typed_event(serde_json::json!({
-			"kind":"tool",
-			"call":bounded_call,
-			"result":super::skill_read_result(&output, chars)
-		}));
-		aidash_domain::context::tool_event_growth(&context, &event)
-	};
-	let deferred_growth = event_growth(0);
-	let one_character_growth = event_growth(1);
-	assert_eq!(super::skill_read_result(&output, 1)["text"], "界");
-	assert!(deferred_growth > one_character_growth);
-
-	let request_window = 10_000;
-	let request_tokens = request_window - one_character_growth;
-	assert!(request_tokens + deferred_growth > request_window);
-	let chars = fit_skill_read_chars(
-		&context,
-		&call,
-		&output,
-		super::ThreadReadFitBudget {
-			requested: 1,
-			offset: 0,
-			request_tokens,
-			request_window,
-			remaining_calls: 0,
-		},
-	)
-	.unwrap();
-	assert_eq!(chars, 1);
-	assert_eq!(super::skill_read_result(&output, chars)["text"], "界");
-}
-
-#[rstest::rstest]
 fn skill_asset_pages_fit_and_continue_from_the_cut() {
-	let output = serde_json::json!({"alias":"guide","path":"guide.md","digest":"sha256:a","offset":4,"content":"界abc","next_offset":null,"truncated":false});
+	let output = serde_json::json!({"alias":"guide","path":"guide.md","offset":4,"content":"界abc","next_offset":null,"truncated":false});
 	assert_eq!(super::skill_asset_result(&output, 4), output);
 	let cut = super::skill_asset_result(&output, 2);
 	assert_eq!(cut["content"], "界a");
@@ -687,34 +575,6 @@ fn workspace_observation_fit_includes_the_adjusted_call_and_following_events() {
 
 #[rstest::rstest]
 
-fn thread_read_rejects_negative_offset_before_fitting() {
-	let call = aidash_domain::provider::ToolCall {
-		id: "read-1".into(),
-		name: "workspace_read".into(),
-		arguments: serde_json::json!({"kind":"event","id":"event-id","offset":-1}),
-	};
-	assert!(matches!(
-		super::thread_read_range(&call),
-		Err(crate::Error::Invalid(message)) if message.contains("offset")
-	));
-}
-
-#[rstest::rstest]
-
-fn thread_read_rejects_oversized_max_chars_before_fitting() {
-	let call = aidash_domain::provider::ToolCall {
-		id: "read-1".into(),
-		name: "workspace_read".into(),
-		arguments: serde_json::json!({"kind":"event","id":"event-id","max_chars":16001}),
-	};
-	assert!(matches!(
-		super::thread_read_range(&call),
-		Err(crate::Error::Invalid(message)) if message.contains("16000")
-	));
-}
-
-#[rstest::rstest]
-
 fn cached_thread_read_plans_still_validate_the_original_call() {
 	let pending = pending(serde_json::json!({
 		"thread_read_plan": {
@@ -730,21 +590,21 @@ fn cached_thread_read_plans_still_validate_the_original_call() {
 		arguments: serde_json::json!({"kind":"event","id":"event-id","offset":-1}),
 	};
 	assert!(matches!(
-		super::thread_read_plan_result(&call, 4, 0, &pending),
+		super::tool_result_plan(&pending, ResultFitting::ThreadRecord, &call, 4, 0),
 		Err(crate::Error::Invalid(message)) if message.contains("offset")
 	));
 
 	call.arguments["offset"] = serde_json::json!(0);
 	call.arguments["max_chars"] = serde_json::json!(16001);
 	assert!(matches!(
-		super::thread_read_plan_result(&call, 4, 0, &pending),
+		super::tool_result_plan(&pending, ResultFitting::ThreadRecord, &call, 4, 0),
 		Err(crate::Error::Invalid(message)) if message.contains("16000")
 	));
 }
 
 #[rstest::rstest]
 fn prepared_result_views_share_fences_and_deferral() {
-	use aidash_domain::{ReadPlan, ToolCallState, tool::ResultFitting};
+	use aidash_domain::{ReadPlan, ToolCallState};
 	let call = aidash_domain::provider::ToolCall {
 		id: "read".into(),
 		name: "arbitrary_alias".into(),
@@ -752,7 +612,6 @@ fn prepared_result_views_share_fences_and_deferral() {
 	};
 	for fitting in [
 		ResultFitting::ThreadRecord,
-		ResultFitting::SkillText,
 		ResultFitting::JournalText,
 		ResultFitting::JournalSearch,
 		ResultFitting::SkillAsset,
@@ -797,7 +656,7 @@ fn prepared_result_views_share_fences_and_deferral() {
 		assert!(next.force_thread_read_compaction);
 		let (deferred, expected_event) = match fitting {
 			ResultFitting::ThreadRecord => (next.deferred_thread_read, "execution.read_deferred"),
-			ResultFitting::SkillText | ResultFitting::SkillAsset => {
+			ResultFitting::SkillAsset => {
 				(next.deferred_skill_read, "execution.skill_read_deferred")
 			}
 			ResultFitting::JournalText | ResultFitting::JournalSearch => {
@@ -921,28 +780,34 @@ fn referenced_run_message_requires_every_record_chunk() {
 			"result":{"status":"done","data":{"kind":"message","id":id,"encoding":"json","offset":offset,"total_chars":6,"content":content,"next_offset":next}}
 		}))
 	};
+	let contract = builtin_contract("workspace_read").unwrap();
+	let record = |history: &[HistoryEntry], coverage: &mut _| {
+		for entry in history {
+			super::record_message_read_for(coverage, &contract, &entry.event);
+		}
+	};
 	let mut context = aidash_domain::context::Context::default();
 	context.push(event(0, "abc", Some(3)));
-	super::capture_message_read_coverage(&mut context);
+	record(&context.history, &mut context.message_read_coverage);
 	assert!(!super::referenced_message_read(&context, id));
 	context.push(event(4, "ef", None));
-	super::capture_message_read_coverage(&mut context);
+	record(&context.history, &mut context.message_read_coverage);
 	assert!(!super::referenced_message_read(&context, id));
 	context.push(event(3, "def", None));
-	super::capture_message_read_coverage(&mut context);
+	record(&context.history, &mut context.message_read_coverage);
 	assert!(super::referenced_message_read(&context, id));
 	context.history.clear();
 	assert!(super::referenced_message_read(&context, id));
 	// Completed reads alone are not evidence that compaction left their
 	// content in a provider request.
-	super::capture_message_inference_coverage(&mut context);
+	record(&context.history, &mut context.message_inference_coverage);
 	assert!(!super::referenced_message_inferred(&context, id));
 	context.push(event(0, "abc", Some(3)));
-	super::capture_message_inference_coverage(&mut context);
+	record(&context.history, &mut context.message_inference_coverage);
 	assert!(!super::referenced_message_inferred(&context, id));
 	context.history.clear();
 	context.push(event(3, "def", None));
-	super::capture_message_inference_coverage(&mut context);
+	record(&context.history, &mut context.message_inference_coverage);
 	assert!(super::referenced_message_inferred(&context, id));
 	context.history.clear();
 	assert!(super::referenced_message_inferred(&context, id));
@@ -1129,24 +994,6 @@ fn fit_thread_read_chars(
 		|chars| super::thread_read_result(output, budget.requested, budget.offset, chars),
 		&raw_event,
 	)
-}
-
-fn fit_skill_read_chars(
-	context: &aidash_domain::context::Context,
-	call: &aidash_domain::provider::ToolCall,
-	output: &serde_json::Value,
-	budget: super::ThreadReadFitBudget,
-) -> Option<usize> {
-	super::fit_tool_result(
-		context,
-		call,
-		"max_chars",
-		budget,
-		1,
-		|chars| super::skill_read_result(output, chars),
-		&raw_event,
-	)
-	.unwrap()
 }
 
 fn observation_event_fits(

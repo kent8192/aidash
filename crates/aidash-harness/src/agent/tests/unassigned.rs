@@ -381,12 +381,85 @@ async fn a_task_handed_over_before_abandonment_is_not_named_as_abandoned(mut fix
 }
 
 #[rstest]
+#[case::first_attempt(false)]
+#[case::resumed_finalization(true)]
 #[tokio::test]
-async fn a_conflict_from_complete_reaches_the_same_decision(mut fixture: Fixture) {
-	// The check saw nothing pending; a child was created before the commit.
-	answer(&mut fixture.run, "All done.");
+async fn a_rejected_completion_without_a_visible_blocker_waits_for_a_person(
+	mut fixture: Fixture,
+	#[case] resumed: bool,
+) {
+	answer(&mut fixture.run, "The answer must stay private.");
+	if resumed {
+		*fixture.backend.0.complete_error.lock().unwrap() = Some(Error::NodeUnreachable {
+			node: "aidash://home".into(),
+			after_effect: true,
+		});
+		assert!(matches!(
+			advance_sources(&mut fixture).await,
+			Err(Error::NodeUnreachable {
+				after_effect: true,
+				..
+			})
+		));
+		assert!(fixture.run.context.final_completion.is_some());
+		assert_eq!(calls(&fixture, "home.human_request"), 0);
+		fixture.run.state.tool_mut().unwrap().finalizing = true;
+	}
+	*fixture.backend.0.complete_error.lock().unwrap() = Some(Error::UnresolvedChildren);
+	advance_sources(&mut fixture).await.unwrap();
+
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.waiting");
+	assert!(matches!(
+		&saved.state,
+		RunState::Waiting(wait) if matches!(
+			wait.as_ref(),
+			WaitingState::Human { answer_by: None, .. }
+		)
+	));
+	assert!(saved.context.final_completion.is_none());
+	assert!(saved.context.final_settlement.is_none());
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.abandoned.lock().unwrap().is_empty());
+	assert!(told(&fixture).is_empty());
+	assert_eq!(
+		calls(&fixture, "home.complete"),
+		if resumed { 2 } else { 1 }
+	);
+	assert_eq!(calls(&fixture, "home.human_request"), 1);
+	let request = fixture.backend.0.human.lock().unwrap().clone().unwrap();
+	assert_eq!(request.kind, "INFORMATION_REQUEST");
+	assert!(!request.prompt.contains("The answer must stay private"));
+	assert_eq!(
+		fixture.backend.0.human_key.lock().unwrap().as_deref(),
+		Some(format!("{}:0:unresolved_children", fixture.run.id).as_str())
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_generic_conflict_cannot_trigger_a_child_intervention(mut fixture: Fixture) {
+	answer(&mut fixture.run, "Done.");
 	*fixture.backend.0.complete_error.lock().unwrap() =
 		Some(Error::Conflict("task has unresolved children".into()));
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::Conflict(_))
+	));
+	assert_eq!(calls(&fixture, "home.human_request"), 0);
+}
+
+#[rstest]
+#[case::unresolved(Error::UnresolvedChildren)]
+#[case::conflict(Error::Conflict("task changed".into()))]
+#[tokio::test]
+async fn a_conflict_from_complete_reaches_the_same_decision(
+	mut fixture: Fixture,
+	#[case] error: Error,
+) {
+	// The check saw nothing pending; a child was created before the commit.
+	answer(&mut fixture.run, "All done.");
+	*fixture.backend.0.complete_error.lock().unwrap() = Some(error);
 	// Read once at the check, then again after the conflict.
 	fixture.backend.0.child_summaries.lock().unwrap().extend([
 		children(0, false, vec![]),
@@ -396,6 +469,26 @@ async fn a_conflict_from_complete_reaches_the_same_decision(mut fixture: Fixture
 	let (event, saved) = last_write(&fixture);
 	assert_eq!(event, "execution.unassigned_tasks_told");
 	assert_eq!(saved.phase(), RunPhase::Thinking);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_answer_the_task_refuses_goes_back_to_the_agent(mut fixture: Fixture) {
+	// The caller asked for JSON of a certain shape (#1657 d21).
+	answer(&mut fixture.run, "All done.");
+	*fixture.backend.0.complete_error.lock().unwrap() = Some(Error::Unprocessable(
+		"the final answer must be only JSON".into(),
+	));
+	advance_sources(&mut fixture).await.unwrap();
+	let (_, saved) = last_write(&fixture);
+	assert_eq!(saved.phase(), RunPhase::Thinking);
+	assert!(saved.context.final_completion.is_none());
+	assert!(saved.context.events().any(|event| matches!(
+		event,
+		ContextEvent::GoalFeedback {
+			notice: GoalNotice::AnswerFormRefused { reason },
+		} if reason == "the final answer must be only JSON"
+	)));
 }
 
 #[rstest]

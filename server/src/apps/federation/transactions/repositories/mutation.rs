@@ -70,8 +70,9 @@ impl MutationScope for Scope<'_> {
 		task: &Task,
 		text: &str,
 		key: &str,
+		producer: Option<Uuid>,
 	) -> Result<(Task, Message)> {
-		TaskRecord::complete(self.0, task, text, key)
+		TaskRecord::complete(self.0, task, text, key, producer)
 			.await
 			.map_err(Into::into)
 	}
@@ -79,14 +80,6 @@ impl MutationScope for Scope<'_> {
 		AuthorizationExecution::source_run_for_task(self.0, task)
 			.await
 			.map_err(Into::into)
-	}
-	async fn record_output(&mut self, run: Uuid, thread: Uuid, kind: &str, id: Uuid) -> Result<()> {
-		let audience = crate::store::Store::resolve_run_audience(self.0, Some(run), thread).await?;
-		crate::apps::identity::services::run_inputs::publish_output(
-			self.0, run, thread, kind, id, audience,
-		)
-		.await?;
-		Ok(())
 	}
 	async fn lock_run(&mut self, id: Uuid) -> Result<(RawRun, bool)> {
 		require_subnode_writable(self.0, "run", id).await?;

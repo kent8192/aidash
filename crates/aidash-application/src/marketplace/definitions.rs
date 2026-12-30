@@ -158,6 +158,35 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 	}
 	Ok(refs)
 }
+/// Whether a live Registry `Entry` still matches the immutable Marketplace
+/// revision that projected it: either byte-identical, or the exact result of
+/// migration `registry/0138_retire_exposure_budgets_and_unload` rewriting a
+/// pre-0138 deferred Agent (ADR 0272).
+pub(crate) fn matches_retained_entry(retained: &Entry, current: &Entry) -> bool {
+	retained == current
+		|| (current.binding_normalization.is_none()
+			&& aidash_domain::registry::bindings::is_migrated_0138_agent(current, retained))
+}
+
+/// Check a frozen dependency only after resolving its live catalog authority.
+/// A native Agent has no Marketplace revision to supply the original content.
+pub(super) async fn matches_dependency_content(
+	scope: &mut dyn DefinitionScope,
+	local: &Entry,
+	digest: &str,
+) -> Result<bool> {
+	if content(local) == digest {
+		return Ok(true);
+	}
+	if local.kind != "agent" || local.installation.is_some() {
+		return Ok(false);
+	}
+	Ok(scope
+		.native_before_0138(&reference(local))
+		.await?
+		.is_some_and(|saved| matches_retained_entry(&saved, local) && content(&saved) == digest))
+}
+
 pub async fn local(scope: &mut dyn DefinitionScope, r: &EntityRef) -> Result<Entry> {
 	let entry = scope.raw(r).await?;
 	if let Some(projection) = &entry.installation {
@@ -172,7 +201,7 @@ pub async fn local(scope: &mut dyn DefinitionScope, r: &EntityRef) -> Result<Ent
 			.require_installation_read(&install, projection.revision)
 			.await?;
 		let rev = scope.revision(&install.id, projection.revision).await?;
-		if rev.entry != entry {
+		if !matches_retained_entry(&rev.entry, &entry) {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 	} else {
@@ -299,6 +328,46 @@ pub async fn resolve(
 	.await
 }
 
+/// Adapts a digest-verified pre-0138 frozen Marketplace Agent manifest entry so
+/// existing published packages remain installable and configurable after
+/// migration 0138 without mutating their signed manifest bytes or digest
+/// (ADR 0272). Runs strictly BEFORE `overlay_config` so caller-supplied retired
+/// budget keys are still rejected by strict fresh validation.
+pub(super) fn adapt_historical_package_entry(entry: &mut Entry, repository: &str) -> Vec<usize> {
+	if entry.kind != "agent" {
+		return Vec::new();
+	}
+	// Only adapt configs that were valid under the historical pre-0138 schema;
+	// unknown/malformed keys stay untouched so strict validation still rejects them.
+	if aidash_domain::registry::bindings::AgentBindings::from_stored(entry.config.clone()).is_err()
+	{
+		return Vec::new();
+	}
+	let Some(config) = entry.config.as_object_mut() else {
+		return Vec::new();
+	};
+	if let Some(exposure) = config.get_mut("exposure").and_then(Value::as_object_mut)
+		&& exposure.get("version").and_then(Value::as_str) == Some("deferred@1")
+	{
+		for retired in ["metadata_bytes", "schema_bytes", "skill_bytes"] {
+			exposure.remove(retired);
+		}
+	}
+	if let Some(bindings) = config.get_mut("bindings").and_then(Value::as_array_mut) {
+		bindings.retain(|binding| {
+			!(binding["kind"] == "tool"
+				&& binding
+					.pointer("/target/registry_deployment")
+					.and_then(Value::as_str)
+					== Some(repository)
+				&& binding.pointer("/target/id").and_then(Value::as_str)
+					== Some("aidash.capability_unload")
+				&& binding.pointer("/target/version").and_then(Value::as_str) == Some("1.0.0"))
+		});
+	}
+	aidash_domain::registry::bindings::repin_exposure_tools(repository, &mut entry.config)
+}
+
 pub(super) async fn resolve_with(
 	scope: &mut dyn DefinitionScope,
 	validation: &DefinitionValidation,
@@ -310,6 +379,7 @@ pub(super) async fn resolve_with(
 ) -> Result<(Entry, Vec<EntityRef>, Vec<DependencyBinding>)> {
 	let package = manifest(source)?;
 	let mut entry = package.entity;
+	let repinned = adapt_historical_package_entry(&mut entry, &source.repository);
 	// Whoever installs picks which of their Tenant Secrets fills each one the
 	// package declares; the installed copy names those (ADR 0051).
 	if config.get("secret").is_some() || config.pointer("/transport/secret").is_some() {
@@ -392,6 +462,13 @@ pub(super) async fn resolve_with(
 			node
 		},
 	)?;
+	// refs checked the publisher on every authored binding. The installer
+	// cannot override bindings. Deployment built-ins have no dependency edge
+	// for rewrite(), so move only the exact retired pins identified above.
+	for index in repinned {
+		entry.config["bindings"][index]["target"]["registry_deployment"] =
+			Value::String(node.into());
+	}
 	// A Playbook seat may recommend its Agent without a version, so it names no
 	// exact reference until the package's own dependency supplies one. The seat
 	// still stands for that dependency.
@@ -456,20 +533,16 @@ pub(super) async fn resolve_with(
 		if local.kind != dep.kind {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
-		if let Some(source_package) = &dep.package {
-			if let Some(p) = &local.installation {
-				if scope
-					.revision(&p.installation, p.revision)
-					.await?
-					.source
-					.key != *source_package
-				{
-					return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
-				}
-			} else if content(&local) != dep.digest {
+		if let (Some(source_package), Some(p)) = (&dep.package, &local.installation) {
+			if scope
+				.revision(&p.installation, p.revision)
+				.await?
+				.source
+				.key != *source_package
+			{
 				return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 			}
-		} else if content(&local) != dep.digest {
+		} else if !matches_dependency_content(scope, &local, &dep.digest).await? {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 		bindings.push(DependencyBinding {
@@ -583,7 +656,7 @@ pub async fn private_context(scope: &mut dyn DefinitionScope, entry: &Entry) -> 
 	if entry.kind != "agent" {
 		return Ok(());
 	}
-	let config: AgentConfig = serde_json::from_value(entry.config.clone())?;
+	let config: AgentConfig = AgentConfig::from_stored(entry.config.clone())?;
 	for binding in config.bindings.iter().filter(|b| {
 		matches!(
 			b.kind,

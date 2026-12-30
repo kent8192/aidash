@@ -63,6 +63,12 @@ impl RunInput {
 	}
 }
 
+/// The Run and its Tenant, obtained together under the worker lease for dispatch.
+pub(crate) struct UsageRun {
+	pub(super) id: Uuid,
+	pub(super) tenant: String,
+}
+
 impl Run {
 	/// Heartbeats identify the committed owner without copying the execution context.
 	pub(crate) async fn leased_id<E: OrmExecutor>(
@@ -84,7 +90,7 @@ impl Run {
 	}
 
 	/// Read committed control outside the worker's retained authority transaction.
-	pub(crate) async fn committed_control<E: OrmExecutor>(
+	pub(crate) async fn committed_control<E: TransactionExecutor>(
 		db: &mut E,
 		id: Uuid,
 	) -> Result<aidash_domain::RunControl> {
@@ -106,15 +112,42 @@ impl Run {
 		id: Uuid,
 		worker: Uuid,
 	) -> Result<bool> {
+		Ok(Self::lock_worker_lease(tx, id, worker, Alias::new("id"))
+			.await?
+			.is_some())
+	}
+
+	pub(crate) async fn hold_usage_run(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		worker: Uuid,
+	) -> Result<Option<UsageRun>> {
+		let Some(row) = Self::lock_worker_lease(tx, id, worker, Alias::new("tenant")).await? else {
+			return Ok(None);
+		};
+		let tenant = row
+			.into_inner()
+			.get::<String>("tenant")
+			.map_err(FrameworkError::from)?;
+		Ok(Some(UsageRun { id, tenant }))
+	}
+
+	async fn lock_worker_lease(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		worker: Uuid,
+		column: Alias,
+	) -> Result<Option<crate::database::native::Row>> {
+		// orm-query-exception: Lock the live worker's Run in the tracked NO KEY UPDATE order.
 		let mut query = Query::select();
 		query
-			.column(Alias::new("id"))
+			.column(column)
 			.from(Alias::new(Self::table_name()))
 			.and_where(worker_lease(id, worker));
 		// An operation that checked its Subnode first reaches the Run late.
 		let keys = vec![LockKey::Uuid(id)];
 		let behavior = lock_order::late_in(tx, LockResource::TaskExecutions, &keys).await?;
-		Ok(lock_order::query_optional(
+		lock_order::query_optional(
 			tx,
 			LockResource::TaskExecutions,
 			keys,
@@ -123,8 +156,7 @@ impl Run {
 			query,
 			None,
 		)
-		.await?
-		.is_some())
+		.await
 	}
 
 	pub(crate) async fn ensure_response_current(

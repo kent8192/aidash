@@ -12,7 +12,7 @@ Bundle member IDs must be unique within each bundle, including across versions a
 
 New Tool registrations require qualified Provider descriptors. Old transport-tagged definitions and old Agent configurations are unsupported for new execution; they remain historical records and are not converted. HTTP/MCP/Agent integration configuration is nested under the descriptor's `transport` field. A Tenant chooses an HTTP or MCP tool's endpoint, so it follows the Keyless endpoint rule (ADR 0036): an address literal outside the public ranges is refused when the Tool is registered, imported or installed (`TOOL_ENDPOINT_FORBIDDEN`), a host name needs HTTPS, and every call resolves the host again and pins public addresses. An origin listed in `[keyless_endpoints] permitted_private_origins` is the exception and may also use plain HTTP; tools share that list with Keyless model endpoints and Workbench test endpoints. A refused call is an authority failure, not an outage. Tool calls follow no redirects and use no proxy.
 
-Every Tenant's Registry holds the built-in declarations at exact immutable versions (`aidash.<operation>@1.0.0`): the 17 legacy required/default operations, `capability_search`, `capability_describe`, `capability_load`, `capability_unload`, `skill_asset_read` and `task_assign`. Tenant creation writes them, and startup writes any that a Tenant lacks (ADR 0033). All are seeded whatever Exposure policies Agents use; an Agent's [Exposure policy](#deferred-capability-exposure) decides which of them it binds implicitly. Seeding verifies existing bytes and fails on a reserved-name conflict. These built-ins need no Catalog Approval and add no resource grants. Built-ins cannot be published, installed or mutated through Marketplace.
+Every Tenant's Registry holds the built-in declarations at exact immutable versions (`aidash.<operation>@1.0.0`): the 17 legacy required/default operations, `capability_search`, `capability_describe`, `capability_load`, `skill_asset_read` and `task_assign`. Tenant creation writes them, and startup writes any that a Tenant lacks (ADR 0033). All are seeded whatever Exposure policies Agents use; an Agent's [Exposure policy](#deferred-capability-exposure) decides which of them it binds implicitly. Seeding verifies existing bytes and fails on a reserved-name conflict. These built-ins need no Catalog Approval and add no resource grants. Built-ins cannot be published, installed or mutated through Marketplace.
 
 A Keyless model uses a non-catalog endpoint and must support OpenAI-compatible
 Chat Completions tool calls. It must accept tool definitions, return tool
@@ -106,31 +106,35 @@ Every digest, revision, provider, dependency kind and lifecycle member is checke
 
 ## Binding-only registration and execution
 
-An Agent submits `schema_version: 1`, its exact `model` reference, `instructions`,
-`bindings`, `remove_default` and an optional `exposure` policy. Each Binding has a
-typed kind (`tool`, `bundle`, `skill`, `memory` or `source`), a Node-qualified
-exact target, narrowing-only restrictions and, under a deferred policy only, an
-optional `exposure`. Tool aliases are stable declaration names; collisions fail
-after bundle expansion. The required `workspace_read` and `human_request` cannot
-be removed. Under the legacy policy, bound Skills and Skill Sources require all
+An Agent configuration can include an exact `model` reference, `instructions`,
+`bindings`, `remove_default` and an `exposure` policy. The Registry rejects
+`schema_version`, `max_steps` and `tool_parallelism` in Agent configurations.
+The process controls [parallel read batches](../features/parallel-read-batches.md).
+
+Each Binding has a typed kind, a Node-qualified exact target and optional
+restrictions that can only narrow access. Only deferred exposure allows a
+Binding to specify `exposure`. Tool aliases must be unique after bundle
+expansion. Agents retain `thread_read`, `human_request` and `task_outcome`.
+With immediate exposure, bound Skills and Skill Sources require all
 three Skill support tools; Skill Sources retain the canonical `skill_list`,
 `skill_load` and `skill_read` aliases at admission and snapshot recovery. Under
 `deferred@1`, bound Skills require `skill_asset_read`, and Skill Sources require
-`capability_search`, `capability_describe`, `capability_load`,
-`capability_unload` and `skill_asset_read`, all with their canonical aliases.
+`capability_search`, `capability_describe`, `capability_load` and
+`skill_asset_read`, all with their canonical aliases.
 Cluster coordinators require all three coordination tools.
+
+This example binds a Source already registered as `research-notes`.
 
 ```json
 {
-  "schema_version": 1,
   "model": { "id": "model", "version": "1.0.0" },
   "instructions": "Work within the authorized thread.",
   "bindings": [
     {
-      "kind": "memory",
+      "kind": "source",
       "target": {
         "registry_deployment": "aidash://example",
-        "id": "conversation-memory",
+        "id": "research-notes",
         "version": "1.0.0"
       },
       "narrow": {}
@@ -184,25 +188,17 @@ records and errors are then exactly those of earlier releases, and
 ```json
 {
   "exposure": {
-    "version": "deferred@1",
-    "metadata_bytes": 4096,
-    "schema_bytes": 16384,
-    "skill_bytes": 32768
+    "version": "deferred@1"
   }
 }
 ```
 
-| Budget           | Default | Accepted range | Measures                                                                                                                                                                   |
-| ---------------- | ------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `metadata_bytes` | 4,096   | 512–65,536     | JSON-escaped bytes of the capability index in the instructions                                                                                                             |
-| `schema_bytes`   | 16,384  | 1,024–262,144  | Request JSON of every exposed tool definition as sent (`{"type":"function","function":…}` plus its delimiter), including Mandatory exposure, Eager bindings and companions |
-| `skill_bytes`    | 32,768  | 1,024–262,144  | JSON-escaped bytes of the resident Skill blocks                                                                                                                            |
-
-Any budget may be omitted and takes its default. Registration rejects an
-out-of-range budget or an unknown field. Budgets are UTF-8 bytes of the JSON
-request text, the same conservative estimate used by
-[context compaction](../protocol.md#context-compaction); no tokenizer or model
-call is involved.
+`deferred@1` accepts no other field (ADR 0272). Per-Agent `metadata_bytes`,
+`schema_bytes`, and `skill_bytes` configuration caps are retired: the model's
+context window and provider request limits bound what fits, and on-demand
+loading keeps unused tool schemas and Skill bodies out of the initial request.
+The unloaded capability index uses a fixed 16 KiB (`16,384` JSON-escaped UTF-8
+bytes) three-tier format.
 
 ### Bindings under `deferred@1`
 
@@ -215,30 +211,28 @@ members eager unless a member also has its own `tool` Binding that sets
 replaces the bundle's expansion for the member instead of conflicting with it.
 Eagerness affects only exposure, never authority.
 
-Normalization adds `capability_search`, `capability_describe`,
-`capability_load` and `capability_unload` as Required Bindings with canonical
-aliases; they cannot be removed. The implicit defaults replace `skill_list`,
-`skill_load` and `skill_read` with `skill_asset_read`. `remove_default` may name
-`skill_asset_read` only when no Skill Binding or Skill Source is bound, and
-cannot name the legacy Skill tools. The legacy Skill tools cannot be bound
-explicitly either, alone, in a bundle or through a Tool definition: they would
-return Skill instructions without a Load or the `skill_bytes` budget, so
+Normalization adds `capability_search`, `capability_describe` and
+`capability_load` as Required Bindings with canonical aliases; they cannot be
+removed. (`capability_unload` is retired under ADR 0272.) The implicit defaults
+replace `skill_list`, `skill_load` and `skill_read` with `skill_asset_read`.
+`remove_default` may name `skill_asset_read` only when no Skill Binding or Skill
+Source is bound, and cannot name the legacy Skill tools. The legacy Skill tools
+cannot be bound explicitly either, alone, in a bundle or through a Tool
+definition: they would return Skill instructions without a Load, so
 registration and snapshot recovery reject them. Under the legacy policy,
-`remove_default` cannot name `skill_asset_read`, and the four `capability_*`
+`remove_default` cannot name `skill_asset_read`, and the three `capability_*`
 tools and `skill_asset_read` cannot be bound at all, since they read the
 deferred catalog and would fail every call.
 
-Mandatory exposure is `workspace_read`, `human_request`, the four
-`capability_*` tools and, when bound, `skill_asset_read`. It is identified by
-the bound operation, so `skill_asset_read` bound under a custom alias is still
-Mandatory. Registration measures
-Mandatory exposure, Eager tool definitions and eager Skill blocks, plus all
-three budgets in full, against the selected model window with output and context
-reserves. It also rejects any single tool definition larger than `schema_bytes`
-and any Registry or attached Skill block larger than `skill_bytes`, naming the
-alias and its size. If Mandatory exposure and Eager bindings exceed
-`schema_bytes` or `skill_bytes` at a step, that step fails instead of running
-with less.
+Mandatory exposure for newly registered Agents is `thread_read`,
+`human_request`, `task_outcome`, the three `capability_*` tools, Built-in Memory
+Lookup when Built-in Memory L0 is enabled, and, when bound, `skill_asset_read`
+(plus host-injected Subnode coordination and Journal tools when active;
+historical pinned definitions keep their recorded bindings). It is identified
+by the bound operation, so `skill_asset_read` bound under a custom alias is
+still Mandatory. Registration measures Mandatory exposure, Eager tool
+definitions, Eager Skill blocks, and the initial unloaded capability index
+against the selected model window with output and context reserves.
 
 ### Requests
 
@@ -254,8 +248,8 @@ alias. These are:
 
 Lifecycle companions such as `shell_poll` and `shell_cancel` are folded into
 their parent Tool and exposed with it; they are not separate capabilities. A
-companion shared by several exposed parents, such as `python_poll`, counts
-against `schema_bytes` once. A run-message catch-up request sends only the
+companion shared by several exposed parents, such as `python_poll`, counts once
+in measured sent `schema_bytes`. A run-message catch-up request sends only the
 tools catch-up permits, and an interim media-intake request sends none; the
 recorded usage counts only the tools sent. A
 Skill's Model alias is `skill_<stem>_<hash>`. The stem is the Skill name or ID,
@@ -266,7 +260,7 @@ identity. Duplicate aliases fail the step.
 A request's Exposure set has three parts:
 
 - Mandatory exposure;
-- Eager bindings that have not been unloaded;
+- Eager bindings;
 - loaded capabilities whose alias, kind, identity and digest still match the
   catalog, in load order.
 
@@ -291,12 +285,14 @@ files ends its body with `Skill files are available through <tool> with alias
 where `<tool>` is the bound `skill_asset_read` alias; the legacy `skill_read`
 guidance is not emitted. After the Skill blocks comes the
 index. It lists every Discoverable capability outside the Exposure set, in alias
-order, under a header naming `capability_search` and `capability_load`. Each line
-is `<alias> [tool|skill]: <first description line, at most 160 characters>`.
-Lines are added while they fit `metadata_bytes`; the rest are replaced by
-`<n> more — use capability_search`.
+order, under a header naming `capability_search` and `capability_load`, bounded
+by a fixed 16 KiB (`16,384` JSON-escaped UTF-8 bytes) three-tier format:
 
-Each request records `context.usage.exposure`:
+1. **Tier 1**: every hidden capability as `<alias> [tool|skill]: <first description line, at most 160 characters>`.
+2. **Tier 2**: if Tier 1 exceeds 16 KiB, keep Skill summaries and drop Tool lines to `<alias> [tool]`.
+3. **Tier 3**: if Tier 2 still exceeds 16 KiB, emit `<alias> [tool|skill]` for all items and truncate remaining lines with `<n> more — use capability_search`.
+
+Each request records measured sent-byte telemetry in `context.usage.exposure`:
 `{"metadata_bytes", "schema_bytes", "skill_bytes", "exposed": [[alias, digest], …]}`.
 Requests with eager Exposure omit it.
 
@@ -310,16 +306,13 @@ and change only the Run's Exposure set. Identities serialize as
 | Tool                  | Arguments                                | Result                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | --------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `capability_search`   | `query?`, `cursor?`                      | `{"results": [{alias, kind, name, description, digest, loaded}], "next_cursor", "truncated"}`. The query is split into lowercase alphanumeric tokens. Each token adds 2 for each of the alias and name that contains it and 1 for each of the description and bundle that contains it. Results with a positive score (all, for an empty query) are ordered by score and then alias, 16 per page. `description` is the first description line, at most 160 characters. `loaded` is true for anything in the Exposure set. |
-| `capability_describe` | `alias`                                  | `{alias, kind, identity, digest, detail, bytes, budget}`. For a Tool, `detail` is the exact tool definition `{name, description, parameters}`. For a Skill, it is `{name, description, origin, license, files: [{path, digest, size}]}`. `bytes` counts the Tool definition with its companions, or the resident Skill block. `budget` is `schema_bytes` or `skill_bytes`.                                                                                                                                               |
-| `capability_load`     | `alias`, `digest` (from search/describe) | `{"status": "loaded", alias, identity, digest, bytes}`; `{"status": "already_loaded", identity, digest}` for Mandatory exposure, a current Eager binding or a loaded capability                                                                                                                                                                                                                                                                                                                                          |
-| `capability_unload`   | `alias`                                  | `{"status": "unloaded"}`; `{"status": "not_loaded"}` when the capability is not in the Exposure set                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `capability_describe` | `alias`                                  | `{alias, kind, identity, digest, detail, bytes}`. For a Tool, `detail` is the exact tool definition `{name, description, parameters}`. For a Skill, it is `{name, description, origin, license, files: [{path, digest, size}]}`. `bytes` counts the Tool definition with its companions, or the resident Skill block.                                                                                                                                                                                                    |
+| `capability_load`     | `alias`, `digest` (from search/describe) | `{"status": "loaded", alias, identity, digest, bytes}`; `{"status": "already_loaded", identity, digest}` for Mandatory exposure, an Eager binding or a loaded capability                                                                                                                                                                                                                                                                                                                                                 |
 
-| Code                       | Returned by            | Meaning                                                                                      |
-| -------------------------- | ---------------------- | -------------------------------------------------------------------------------------------- |
-| `capability_unknown`       | describe, load, unload | The alias is not a Discoverable capability of the Run                                        |
-| `capability_mandatory`     | unload                 | Mandatory exposure cannot be unloaded                                                        |
-| `capability_changed`       | load                   | The supplied digest is not the capability's current digest                                   |
-| `exposure_budget_exceeded` | load                   | The message names the bytes needed and the budget; the exposed `[{alias, bytes}]` are quoted |
+| Code                 | Returned by    | Meaning                                                    |
+| -------------------- | -------------- | ---------------------------------------------------------- |
+| `capability_unknown` | describe, load | The alias is not a Discoverable capability of the Run      |
+| `capability_changed` | load           | The supplied digest is not the capability's current digest |
 
 Each code is the `error.code` of a refused call: nothing changes, and the Run
 continues.
@@ -337,27 +330,24 @@ When no result fits but the empty page does, the page also sets `deferred` and
 a `message` to continue on a later turn. When not even the empty page fits, the
 step is deferred (`execution.search_deferred`) like a description.
 
-A successful load or unload also returns an `exposure_update`. The Executor
-stages it in `context.exposure` only for tools whose contract declares
-`exposure_update`; tools never write the Run. The state is
-`{"loaded": [{alias, kind, identity, digest, step}], "unloaded_eager": [alias, …], "pending": [update, …]}`,
+A successful load also returns an `exposure_update`. The Executor stages it in
+`context.exposure` only for tools whose contract declares `exposure_update`;
+tools never write the Run. The state is
+`{"loaded": [{alias, kind, identity, digest, step}], "pending": [update, …]}`,
 with `pending` omitted when empty. Staged updates are applied in call order at
-the next inference, so a load or unload takes effect from the next request and
-never changes which calls of the current response are dispatched. Discovery,
-load and unload decide against the state including staged updates: a capability
-loaded earlier in the response reports `loaded` and `already_loaded`, and
-counts against its budget. Applying an update is idempotent, including on
-replay of a completed invocation. A loaded Skill's body is not returned
-in the load result; it becomes resident in later requests. Unloading an Eager
-binding records it in `unloaded_eager`, and loading it again removes that
-record, so it counts against its budget again.
+the next inference, so a load takes effect from the next request and never
+changes which calls of the current response are dispatched. Discovery and load
+decide against the state including staged updates: a capability loaded earlier
+in the response reports `loaded` and `already_loaded`. Applying an update is
+idempotent, including on replay of a completed invocation. A loaded Skill's body
+is not returned in the load result; it becomes resident in later requests.
 
-Loading never evicts. If the capability would raise exposed Tool definitions
-above `schema_bytes`, or resident Skill blocks above `skill_bytes`, the call is
-refused with `exposure_budget_exceeded`. The message names the bytes the load
-would need and the applicable budget, and the exposed capabilities of the same
-kind are quoted with their bytes. The model must unload something before
-retrying.
+Exposure is append-only during ordinary turns and across proactive compaction
+(ADR 0011). Only during emergency provider-rejection recovery
+(`ContextOverflow`, `ProviderInputTooLarge`, `BrokerRequestBodyTooLarge`), after
+history compaction and media reductions cannot shrink the request further, the
+Harness evicts dynamically loaded capabilities oldest-first (FIFO) and rebases
+the Request Head; Mandatory exposure and Eager bindings are never evicted.
 
 ### Skills, authority and placement
 
@@ -371,9 +361,9 @@ returned in Unicode-scalar chunks capped by the `read_bytes` limit, with
 declared `"encoding": "base64"`, return metadata only. A direct
 Skill's `SKILL.md` is its instruction body, not a packaged file: it is absent
 from `files` and reading it returns `skill_file_unavailable`, so it becomes
-resident only through `capability_load` under `skill_bytes`. A stale
-digest returns the recoverable tool error `capability_changed` and an unknown
-path returns `skill_file_unavailable`; neither fails the step.
+resident only through `capability_load`. A stale digest returns the recoverable
+tool error `capability_changed` and an unknown path returns
+`skill_file_unavailable`; neither fails the step.
 
 Loading never installs a package, grants authority or changes the Binding
 snapshot. Every step still checks current authority and Provider support for
@@ -386,17 +376,16 @@ capability (see [authorization](../authorization.md#tenant-catalog-and-local-exe
 An alias that names no Registry Skill, on an Agent without Skill attachments or
 roots, returns the recoverable `capability_unknown`.
 
-The four capability tools and `skill_asset_read` are exposed to remote Runs.
+The three capability tools and `skill_asset_read` are exposed to remote Runs.
 Direct Skills are never Discoverable remotely; Registry Skills behave as under
-the legacy policy. Remote headroom reserves the deferred budgets as registration
-does.
+the legacy policy.
 
 A Workbench test of a `deferred@1` draft carries the session's Exposure set
 across turns. Each request is selected as a Run selects it, with attachments
 Discoverable and mounted roots absent. The `capability_*` tools are evaluated
 against the pinned snapshot rather than fixtures, and calls to capabilities
 outside the request's Exposure set are answered with the same recoverable
-errors; both are recorded with the outcome `evaluated`. Load and unload results
+errors; both are recorded with the outcome `evaluated`. Load results
 apply from the next turn, and a continued session resumes the Exposure set its
 evaluated results produced. A session never compacts its conversation, so
 evaluated results are fitted before they are retained. A search page keeps only

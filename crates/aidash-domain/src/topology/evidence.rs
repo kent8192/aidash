@@ -129,6 +129,15 @@ enum DedupKey<'a> {
 }
 
 impl EvidenceRequirement {
+	/// Seats whose evidence needs a delivered page image rather than extracted text.
+	pub fn page_image_readers(&self) -> &[String] {
+		match self {
+			Self::PageImage { participant, .. } => std::slice::from_ref(participant),
+			Self::IndependentReading { participants, .. } => participants,
+			_ => &[],
+		}
+	}
+
 	fn dedup_key(&self) -> DedupKey<'_> {
 		match self {
 			Self::File { path, participant } => DedupKey::File(path, participant.as_deref()),
@@ -261,6 +270,8 @@ pub(super) fn check_topology(
 }
 
 /// Validate effective evidence requirements for a single item in `lb` against `doc`.
+pub(super) const RETIRED: &str = "Remove evidence_requirements. Describe the intended result in written completion_criteria and use parallel Topology branches and joins for independent work.";
+
 /// New items use [`ValidationMode::Admission`]. Items already stored in a queue
 /// use [`ValidationMode::Replay`], so a rule added later cannot reject them.
 pub(super) fn validate_item_evidence(
@@ -269,6 +280,15 @@ pub(super) fn validate_item_evidence(
 	spec: &QueueItemSpec,
 	mode: ValidationMode,
 ) -> Result<(), String> {
+	if mode == ValidationMode::Admission {
+		if !spec.evidence_requirements.is_empty() {
+			return Err(format!(
+				"evidence_requirements_retired at /spec/evidence_requirements. {RETIRED}"
+			));
+		}
+		// The queue may itself be a legacy pin. Only the item is being authored.
+		return Ok(());
+	}
 	let kinds: BTreeMap<&str, ParticipantKind> = doc
 		.participants
 		.iter()

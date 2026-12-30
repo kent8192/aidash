@@ -15,7 +15,13 @@ pub trait ThreadMutations: Send {
 	async fn use_node(&mut self, requested: Option<&NodeName>) -> Result<NodeName>;
 	async fn insert_thread(&mut self, id: Uuid, node: &NodeName, title: &str) -> Result<Thread>;
 	async fn record_owner(&mut self, id: Uuid) -> Result<()>;
-	async fn update_title(&mut self, id: Uuid, revision: i64, title: &str) -> Result<Thread>;
+	async fn update_thread(
+		&mut self,
+		id: Uuid,
+		revision: i64,
+		title: &str,
+		completion_review: Option<Option<bool>>,
+	) -> Result<Thread>;
 	async fn related_tasks(&mut self, thread: Uuid, input: &NewTask) -> Result<()>;
 	async fn insert_task(
 		&mut self,

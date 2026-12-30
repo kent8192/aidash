@@ -57,6 +57,22 @@ def default_node(base, tenant, token):
     return node["name"], node["address"]
 
 
+def open_agent_thread(base, token, node, title, request, agent):
+    """Open on the Node by name and claim the returned root Task for the selected Agent."""
+    opened = api_request(
+        base, "/api/threads",
+        {"title": title, "request": request, "target_kind": "node", "target": {"id": node, "version": "1"}},
+        token=token,
+    )
+    task = opened["task"]
+    api_request(
+        base, f"/api/tasks/{task['id']}/claim",
+        {"revision": task["revision"], "agent": {"id": agent, "version": "1.0.0"}},
+        token=token,
+    )
+    return opened
+
+
 def host_credential_issuer(manage, env):
     """An `issue(tenant, subject)` that mints a Subject Credential with `manage issue-subject-credential` (#484).
 
@@ -159,7 +175,7 @@ def register_node(base, tenant, source_address, endpoint, administrator, reachab
 
 DEFAULT_FEDERATION_TOOLS = ["task_create", "deliverable_note", "thread_message", "thread_read", "thread_observe",
                             "memory_list", "memory_grep", "memory_read", "memory_amend", "human_request",
-                            "skill_list", "skill_load", "skill_read", "skill_asset_read"]
+                            "skill_asset_read"]
 
 
 def list_federation_tools(base, tenant, source_address, administrator, tools, hosts=()):
@@ -195,6 +211,30 @@ def generate_deployment_key(binary, directory, env, hosted_model_origins=()):
     subprocess.run([str(pathlib.Path(binary).resolve().parent / "manage"), "deployment-key", "generate"], cwd=ROOT,
                    env={**env, "REINHARDT_SETTINGS_DIR": str(directory)}, stdout=subprocess.DEVNULL, check=True, timeout=120)
     return directory
+
+
+def wait_for_node_purge(poll_nodes, target, child, lifecycle_stop, timeout=90.0, poll_timeout=15.0):
+    """Poll until the owned lifecycle worker purges `target`, tolerating slow individual polls."""
+    deadline = time.monotonic() + timeout
+    while not lifecycle_stop.is_set() and time.monotonic() < deadline:
+        if child.poll() is not None:
+            raise RuntimeError("Owned lifecycle worker exited before purge")
+        request_timeout = max(1.0, min(poll_timeout, deadline - time.monotonic()))
+        try:
+            rows = poll_nodes(request_timeout)
+        except (OSError, urllib.error.URLError):
+            if lifecycle_stop.wait(0.2):
+                break
+            continue
+        row = next(row for row in rows if row["name"] == target)
+        if row["state"] == "purged":
+            assert row["retained_storage_bytes"] == 0 and row["deletion"]["purged_at"], "Incomplete purge projection"
+            return row
+        if lifecycle_stop.wait(0.2):
+            break
+    if lifecycle_stop.is_set():
+        return None
+    raise TimeoutError("Owned lifecycle worker did not complete purge")
 
 
 def wait_for(fn, timeout=120, label="condition"):
@@ -253,9 +293,44 @@ def latest_task_run(base, task, token):
     return next(iter(api_request(base, f"/api/tasks/{task}/executions", token=token)["items"]), None)
 
 
+def task_runs(base, task, token):
+    return list(page_items(base, f"/api/tasks/{task}/executions", token))
+
+
 def completed_run(base, run_id, token):
     run = api_request(base, f"/api/executions/{run_id}", token=token)["run"]
     return run if run["phase"] == "COMPLETED" else None
+
+
+def capture_pre_interruption_actix(base, thread, effects, token):
+    """Capture both completed siblings, the sole original Actix Run, and its held effect before interruption."""
+    tasks = api_request(base, f"/api/threads/{thread}", token=token)["tasks"]
+    completed = {task["title"] for task in tasks if task["status"] == "COMPLETED"}
+    assert {"Axum", "Rocket"} <= completed, f"Expected Axum and Rocket completed before Actix interruption: {tasks}"
+    actix = next(task for task in tasks if task["title"] == "Actix")
+    runs = task_runs(base, actix["id"], token)
+    assert len(runs) == 1, f"Expected exactly one pre-interruption Actix Run, got {runs}"
+    actix_keys = [key for key, value in effects.items() if value.get("topic") == "Actix"]
+    assert len(actix_keys) == 1, f"Expected one Actix external effect before interruption, got {effects}"
+    assert len(effects) == 3, f"Expected three recorded external effects before interruption, got {effects}"
+    return actix, runs[0], actix_keys[0]
+
+
+def verify_actix_recovery(base, actix_id, before_run_id, before_actix_key, reconciled_key, effects, requests, token):
+    """Verify recovery completed the exact pre-interruption Actix Run with no replacement execution or replayed effect."""
+    assert reconciled_key == before_actix_key, (
+        f"Reconciled key {reconciled_key} does not match pre-interruption Actix effect {before_actix_key}"
+    )
+    recovered = wait_for(lambda: completed_run(base, before_run_id, token), label="same durable research run")
+    assert recovered["id"] == before_run_id
+    runs = task_runs(base, actix_id, token)
+    assert [run["id"] for run in runs] == [before_run_id], f"Unexpected replacement Actix execution: {runs}"
+    assert len(effects) == 3, f"Expected exactly three external effects after recovery, got {effects}"
+    assert requests[reconciled_key] == 1, "An uncertain Unsafe HTTP invocation must not be replayed automatically"
+    assert sum(requests.values()) == 3, f"Unexpected duplicate external HTTP invocation: {requests}"
+    events = api_request(base, "/api/events", token=token)["events"]
+    assert any(e["kind"] == "execution.recovered" and e["data"].get("run_id") == recovered["id"] for e in events)
+    return recovered
 
 
 def approve_fixture_external_requests(base, token):
@@ -290,7 +365,7 @@ def diagnose(base, token, tenant, thread, database, psql):
 
     # The database answers even when the API is too slow to (#386).
     for label, query in [
-        ("runs", "SELECT id, agent_id, phase, control, step, coalesce(error, ''), pending_human_request_id FROM task_executions ORDER BY updated_at"),
+        ("runs", "SELECT id, agent_id, phase, control, step, causes, pending_human_request_id FROM task_executions ORDER BY updated_at"),
         ("human requests", "SELECT run_id, kind, left(prompt, 160), response IS NOT NULL, coalesce(answered_by, ''), to_char(created_at, 'HH24:MI:SS') FROM human_requests ORDER BY created_at"),
         ("decision count", "SELECT count(*) FROM authorization_decisions"),
         ("decisions by action", "SELECT action, count(*) FROM authorization_decisions GROUP BY action ORDER BY 2 DESC LIMIT 15"),
@@ -313,7 +388,7 @@ def diagnose(base, token, tenant, thread, database, psql):
             for run in page_items(base, f"/api/tasks/{task}/executions", token):
                 detail = api_request(base, f"/api/executions/{run['id']}", token=token)["run"]
                 response = ((detail.get("state") or {}).get("data") or {}).get("response") or {}
-                show(f"run {run['id']}", {**{key: detail.get(key) for key in ("agent_id", "phase", "control", "step", "error")}, "tool_calls": response.get("tool_calls")})
+                show(f"run {run['id']}", {**{key: detail.get(key) for key in ("agent_id", "phase", "control", "step", "causes", "state_error")}, "tool_calls": response.get("tool_calls")})
         show("policy", api_request(base, f"/api/authorization/{tenant}", token=token))
         node, _ = default_node(base, tenant, token=token)
         show("catalog", api_request(base, f"/api/authorization/{tenant}/catalog?node={node}", token=token))
@@ -422,8 +497,34 @@ def native_run_context(body):
     return snapshot, results
 
 
+def load_first(body, history, calls):
+    """Load the deferred tools `calls` need, as a real model must before it calls them (ADR 0250).
+
+    Every Agent is `deferred@1`, so a request offers only the tools that are mandatory, eager or
+    already loaded, and a loaded tool can be called after the next model request. Returns `calls`
+    once the request offers all of them, else the loads to answer with instead.
+    """
+    offered = {tool.get("function", tool)["name"] for tool in body.get("tools", [])}
+    missing = list(dict.fromkeys(call["name"] for call in calls if call["name"] not in offered))
+    if not missing or "capability_load" not in offered:
+        return calls
+    for event in history:
+        # A repeated load would never end; name the reason instead.
+        assert event["call"]["name"] != "capability_load" or event["call"]["arguments"]["alias"] not in missing, \
+            f"A loaded tool is still not offered: {event}"
+    return [{"id": f"load-{alias}", "name": "capability_load", "arguments": {"alias": alias}} for alias in missing]
+
+
+def researcher_address(discovery):
+    """Select the single research Agent approved for this local journey."""
+    addresses = [agent["node_id"] for agent in discovery["agents"]
+                 if agent["entity"]["id"] == "researcher" and agent["entity"]["version"] == "1.0.0"]
+    assert len(addresses) == 1, f"Expected researcher@1.0.0 on one Node, found {addresses}"
+    return addresses[0]
+
+
 class Fixture:
-    def __init__(self, node_a, node_b):
+    def __init__(self, node_a=None, node_b=None):
         self.node_a = node_a
         self.node_b = node_b
         self.effects = {}
@@ -471,7 +572,11 @@ class Fixture:
                     call("task_create", {"title": framework, "description": f"Research {framework} and cite findings", "requirements": {"capability": "web.search", "language": "ja"}})
             elif pending:
                 for result in pending:
-                    call("task_delegate", {"task_id": result["id"], "node_id": self.node_b if result["title"] == "Actix" else self.node_a, "agent": {"id": "researcher", "version": "1.0.0"}})
+                    node = self.node_b if result["title"] == "Actix" else self.node_a
+                    if node is None:
+                        node = researcher_address(next(value for name, value in tools if name == "agent_discover"))
+                    call("task_delegate", {"task_id": result["id"], "node_id": node,
+                                           "agent": {"id": "researcher", "version": "1.0.0"}})
             elif any(child["status"] != "COMPLETED" for child in children.values()):
                 call("task_wait", {"seconds": 2})
             else:
@@ -493,6 +598,7 @@ class Fixture:
             call("research_lookup", {"topic": task["title"]})
         else:
             text = f"{task['title']}: " + str(next(result for name, result in tools if name == "research_lookup"))
+        calls = load_first(body, history, calls)
         if "system" in body:
             content = ([{"type": "text", "text": text}] if text else []) + [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["arguments"]} for c in calls]
             return {"id": "fixture-message", "type": "message", "role": "assistant", "model": body["model"], "content": content, "stop_reason": "tool_use" if calls else "end_turn", "usage": {"input_tokens": 120, "output_tokens": 50}}
@@ -570,19 +676,7 @@ def provision(database, psql):
     """Create a disposable database with the installed workload roles and extensions."""
     psql("aidash_a", f"CREATE DATABASE {database} OWNER aidash_owner TEMPLATE template0")
     psql(database, (ROOT / "deploy/postgres/workload-roles.sql").read_text())
-    psql(database, "CREATE EXTENSION pg_jsonschema WITH SCHEMA public; CREATE EXTENSION vector")
-    # PGroonga's crash-safe worker starts asynchronously; each psql call is a
-    # fresh backend, and a failed start is remembered only by its own backend.
-    deadline = time.monotonic() + 30
-    for statement in ("CREATE EXTENSION IF NOT EXISTS pgroonga", "SELECT pgroonga_command('io_flush')"):
-        while True:
-            try:
-                psql(database, statement)
-                break
-            except subprocess.CalledProcessError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.1)
+    psql(database, "CREATE EXTENSION pg_trgm WITH SCHEMA public; CREATE EXTENSION vector")
 
 
 class NatsProxy(socketserver.ThreadingTCPServer):
@@ -936,7 +1030,7 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
                     requested = json.loads(request_path.read_text())
                     assert requested["tenant"] == lifecycle_tenant and requested["node"] == target, "Wrong lifecycle target"
                     path = f"/api/tenants/{lifecycle_tenant}/nodes?include_deleted=true&offset=0&limit=25"
-                    row = next(row for row in api_request(base_a, path, token=administrator_tokens[base_a], timeout=5) if row["name"] == target)
+                    row = next(row for row in api_request(base_a, path, token=administrator_tokens[base_a], timeout=30) if row["name"] == target)
                     # A browser signal is not a receipt: reread the committed exact
                     # deletion cycle from the actual owning database before launch.
                     assert row["state"] == "deleting" and row["deletion"]["purge_step"] is not None, "Purge request not committed"
@@ -949,19 +1043,16 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
                     evidence.update({"worker_pid": child.pid, "command": [str(pathlib.Path(args.binary).resolve()), "worker"],
                                      "deletion_id": row["deletion"]["id"], "committed_step": row["deletion"]["purge_step"],
                                      "retained_storage_bytes_before": row["retained_storage_bytes"]})
-                    deadline = time.monotonic() + 90
-                    while not lifecycle_stop.is_set() and time.monotonic() < deadline:
-                        if child.poll() is not None:
-                            raise RuntimeError("Owned lifecycle worker exited before purge")
-                        row = next(row for row in api_request(base_a, path, token=administrator_tokens[base_a], timeout=5) if row["name"] == target)
-                        if row["state"] == "purged":
-                            assert row["retained_storage_bytes"] == 0 and row["deletion"]["purged_at"], "Incomplete purge projection"
-                            evidence.update({"state": "purged", "retained_storage_bytes": 0, "purged_at": row["deletion"]["purged_at"]})
-                            break
-                        if lifecycle_stop.wait(0.2):
-                            break
-                    else:
-                        raise TimeoutError("Owned lifecycle worker did not complete purge")
+                    purged = wait_for_node_purge(
+                        lambda request_timeout: api_request(
+                            base_a, path, token=administrator_tokens[base_a], timeout=request_timeout
+                        ),
+                        target,
+                        child,
+                        lifecycle_stop,
+                    )
+                    if purged is not None:
+                        evidence.update({"state": "purged", "retained_storage_bytes": 0, "purged_at": purged["deletion"]["purged_at"]})
                     assert evidence.get("state") == "purged", "Browser ended before purge"
                 except Exception as error:
                     # Do not copy request bodies, credentials or private IO errors.
@@ -1067,20 +1158,10 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
             entity("agent", "researcher", {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Research one framework and publish your findings.", "bindings": [tool_binding(node_a, "research-http")], "remove_default": []}),
         ])
         register(base_b, [model])
+
         def start_agent(base, title, request, agent):
             node, _ = default_node(base, tenants[base], tokens[base])
-            opened = api_request(
-                base, "/api/threads",
-                {"title": title, "request": request, "target_kind": "node", "target": {"id": node, "version": "1"}},
-                token=tokens[base],
-            )
-            task = opened["task"]
-            api_request(
-                base, f"/api/tasks/{task['id']}/claim",
-                {"revision": task["revision"], "agent": {"id": agent, "version": "1.0.0"}},
-                token=tokens[base],
-            )
-            return opened
+            return open_agent_thread(base, tokens[base], node, title, request, agent)
 
         discovered = api_request(base_a, "/api/discover", {"capability": "web.search", "language": "ja"}, token=tokens[base_a])
         assert {a["node_id"] for a in discovered["agents"]} == {address_a}
@@ -1110,18 +1191,15 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
             diagnose(base_a, tokens[base_a], tenant_a, thread, db_a, psql)
             raise AssertionError("The Actix research tool was never invoked")
 
-        def actix_run():
-            actix = next((t for t in api_request(base_a, f"/api/threads/{thread}", token=tokens[base_a])["tasks"] if t["title"] == "Actix"), None)
-            return actix and latest_task_run(base_a, actix["id"], tokens[base_a])
+        with fixture.lock:
+            before_effects = dict(fixture.effects)
+        actix, before, before_actix_key = capture_pre_interruption_actix(base_a, thread, before_effects, tokens[base_a])
 
         worker_a.kill()
         worker_a.wait(timeout=10)
         fixture.release_interrupted_effect.set()
         print("Killed Node A worker after the Actix tool effect, before result persistence", flush=True)
-        tasks = api_request(base_a, f"/api/threads/{thread}", token=tokens[base_a])["tasks"]
-        assert {"Axum", "Rocket"} <= {task["title"] for task in tasks if task["status"] == "COMPLETED"}
         worker_a = launch(node_a, db_a, port_a, "worker")
-        before = wait_for(actix_run, label="Actix research run")
         reconciled_key = reconcile_uncertain_http(base_a, before["id"], lambda: dict(fixture.effects), tokens[base_a])
 
         def complete():
@@ -1137,12 +1215,14 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
         except AssertionError:
             diagnose(base_a, tokens[base_a], tenant_a, thread, db_a, psql)
             raise
-        recovered = wait_for(lambda: completed_run(base_a, before["id"], tokens[base_a]), label="same durable research run")
-        assert recovered["id"] == before["id"]
-        assert any(e["kind"] == "execution.recovered" and e["data"].get("run_id") == recovered["id"] for e in api_request(base_a, "/api/events", token=tokens[base_a])["events"])
+        with fixture.lock:
+            after_effects = dict(fixture.effects)
+            after_requests = dict(fixture.requests)
+        recovered = verify_actix_recovery(
+            base_a, actix["id"], before["id"], before_actix_key, reconciled_key,
+            after_effects, after_requests, tokens[base_a],
+        )
         assert len(completion_messages(snapshot)) == 4
-        assert len(fixture.effects) == 3
-        assert fixture.requests[reconciled_key] == 1, "An uncertain Unsafe HTTP invocation must not be replayed automatically"
         assert fixture.provider_calls["openrouter"] > 0
         # Subject event delivery checks each frame's provenance and runs a
         # minute or two behind on a CI runner (#404).

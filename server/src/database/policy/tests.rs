@@ -65,6 +65,26 @@ const RETIRED: &[&str] = &[
 	"duty_pending_events",
 	// Unconfirmed Node stops moved into the Subnode Journal (#1732, ADR 0218).
 	"task_plan_node_stops",
+	// The retired Built-in Memory engine (ADR 0241, ADR 0242).
+	"memory_bank_decay",
+	"memory_bank_policy_changes",
+	"memory_bank_settings",
+	"memory_candidate_reviews",
+	"memory_candidates",
+	"memory_dependencies",
+	"memory_history",
+	"memory_publications",
+	"memory_purge_jobs",
+	"memory_receipts",
+	"memory_receiver_caches",
+	"memory_remote_reads",
+	"memory_run_read_gates",
+	"memory_run_reads",
+	"memory_tenant_scope",
+	"memory_unit_origins",
+	"memory_unit_retention",
+	"memory_unit_run_origins",
+	"memory_units",
 ];
 
 /// Tables renamed after their policy migration ran: Schedules became Duties
@@ -110,6 +130,28 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	"execution.0303_context_journals forward",
 	// The wake schedule of every existing Run is computed once (#2016).
 	"execution.0331_activation_wake_schedule forward",
+	// Recomputes affected rows after aligning cancelled FailureDelivery backoff (#2268).
+	"execution.0336_cancelled_failure_delivery_backoff backward",
+	"execution.0336_cancelled_failure_delivery_backoff forward",
+	// The table's owner lifts FORCE for the statement, so the policy does not
+	// apply while it numbers the checkpoints (#1731).
+	"execution.0301_task_layer_state_machines backward",
+	"execution.0301_task_layer_state_machines forward",
+	// Every direction below opens a Deployment Scope before it writes.
+	"execution.0326_settle_wait_state backward",
+	"execution.0326_settle_wait_state forward",
+	"execution.0328_blob_deletion_fencing forward",
+	"knowledge.0088_retire_legacy_hindsight forward",
+	"knowledge.0090_repair_retired_memory_provenance forward",
+	"registry.0136_retire_memory_tools forward",
+	"registry.0137_retire_memory_providers_and_normalization forward",
+	"registry.0138_retire_exposure_budgets_and_unload backward",
+	"registry.0138_retire_exposure_budgets_and_unload forward",
+	"registry.0145_deferred_exposure forward",
+	"workspaces.0146_scratch_space_heartbeats backward",
+	"workspaces.0156_queue_limit_tombstones backward",
+	// Folds heartbeat timestamps back into execution_task_pods/layers on rollback (#1920).
+	"execution.0337_pod_heartbeats backward",
 	"execution.0113_content_object_references backward",
 	"execution.0113_content_object_references forward",
 	"execution.0310_run_causes backward",

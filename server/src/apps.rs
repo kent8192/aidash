@@ -20,4 +20,5 @@ pub mod operations;
 pub use operations::OperationsConfig;
 pub mod collections;
 pub mod drives;
+pub mod tenant_apps;
 pub mod uploads;

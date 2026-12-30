@@ -1,4 +1,6 @@
 use super::*;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use aidash_domain::{
 	nodes::NodeName,
 	scratch::{ScratchSettings, ScratchState},
@@ -9,6 +11,12 @@ use rstest::rstest;
 
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 
+/// The time as Postgres keeps it. It rounds the nanoseconds that a Linux clock
+/// adds, so a value read back could be a microsecond later.
+fn clock() -> chrono::DateTime<Utc> {
+	chrono::SubsecRound::trunc_subsecs(Utc::now(), 6)
+}
+
 #[rstest]
 #[tokio::test]
 async fn space_and_settings_are_tenant_scoped_and_transactional(
@@ -17,7 +25,7 @@ async fn space_and_settings_are_tenant_scoped_and_transactional(
 	let database = database.await;
 	let tenant_a = database.tenant("scratch-a").await;
 	let tenant_b = database.tenant("scratch-b").await;
-	let now = Utc::now();
+	let now = clock();
 	let mut space = ScratchSpace {
 		is_default: false,
 		id: Uuid::new_v4(),
@@ -85,14 +93,18 @@ async fn space_and_settings_are_tenant_scoped_and_transactional(
 	.await
 	.expect("a touch must not block a foreign-key check")
 	.unwrap();
-	touch(
+	let (result, statements) = crate::egress_tests::statements::recorded(touch(
 		&mut *runner,
 		"scratch-a",
 		space.id,
 		later + chrono::Duration::seconds(30),
-	)
-	.await
-	.unwrap();
+	))
+	.await;
+	result.unwrap();
+	assert!(
+		(1..=2).contains(&statements.len()) && statements.iter().all(|sql| !sql.contains("INSERT")),
+		"a fresh heartbeat should need at most two reads: {statements:?}"
+	);
 	let touched = read(&mut *runner, "scratch-a", space.id)
 		.await
 		.unwrap()
@@ -567,7 +579,7 @@ async fn thread_run_loses_scratch_authority_when_starter_is_removed(
 	let scope = database.tenant(tenant).await;
 	let node = NodeName::derived(tenant);
 	let thread = Uuid::new_v4();
-	let now = Utc::now();
+	let now = clock();
 	let mut space = ScratchSpace {
 		is_default: false,
 		id: Uuid::new_v4(),
@@ -738,7 +750,7 @@ async fn thread_run_loses_scratch_authority_when_starter_is_removed(
 async fn listing_filters_by_membership_and_loads_members(#[future] database: DatabaseFixture) {
 	let database = database.await;
 	let tenant = database.tenant("scratch-list").await;
-	let now = Utc::now();
+	let now = clock();
 	let mut space = ScratchSpace {
 		is_default: false,
 		id: Uuid::new_v4(),
@@ -1006,7 +1018,11 @@ async fn wipe_pending_space_commits_discards_before_legacy_purge_without_holding
 	.unwrap();
 	seed_tx.commit().await.unwrap();
 
-	crate::apps::execution::repositories::task_pods::ensure_base(&store, "acme", space).await;
+	test_root(async |outside| {
+		crate::apps::execution::repositories::task_pods::ensure_base(outside, &store, "acme", space)
+			.await
+	})
+	.await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let settings = place_wipe_task(&store, &mut tx, space, task).await;
 	let warm_id = Uuid::new_v4();
@@ -1077,7 +1093,8 @@ async fn wipe_pending_space_commits_discards_before_legacy_purge_without_holding
 	assert!(layer.thread_deleted);
 	assert!(layer.discarded);
 	assert!(layer.task_ended);
-	assert_eq!(layer.state, LayerState::Saving.as_str());
+	// Discarded files need no copy: the Pod stops and its volume goes with it.
+	assert_eq!(layer.state, LayerState::Releasing.as_str());
 	let warm_row = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(warm_id))
 		.all_with_executor(&mut *tx)
@@ -1274,11 +1291,15 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 	.unwrap();
 	seed_tx.commit().await.unwrap();
 	// stop_run only contacts the Runner for placements with a volume.
-	crate::apps::execution::repositories::task_pods::ensure_base(
-		&store,
-		"acme",
-		thread.scratch_space_id,
-	)
+	test_root(async |outside| {
+		crate::apps::execution::repositories::task_pods::ensure_base(
+			outside,
+			&store,
+			"acme",
+			thread.scratch_space_id,
+		)
+		.await
+	})
 	.await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	place_wipe_task(&store, &mut tx, thread.scratch_space_id, task).await;
@@ -1314,7 +1335,9 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 	assert_eq!(wipe.runs.len(), 1);
 
 	let store_exec = store.clone();
-	let mut exec = tokio::spawn(async move { execute_thread_wipe(&store_exec, &wipe).await });
+	let mut exec = tokio::spawn(async move {
+		test_root(async |outside| execute_thread_wipe(outside, &store_exec, &wipe).await).await
+	});
 	gate.wait_for_runner(&mut exec).await;
 
 	// While stop_run is stalled at the Runner, no threads row lock is held.
@@ -1364,7 +1387,7 @@ async fn a_second_first_use_skips_the_heartbeat_instead_of_waiting(
 ) {
 	let database = database.await;
 	let tenant = database.tenant("scratch-a").await;
-	let now = Utc::now();
+	let now = clock();
 	let space = ScratchSpace {
 		is_default: false,
 		id: Uuid::new_v4(),
@@ -1429,7 +1452,7 @@ async fn heartbeat_gateway_and_rollback_preserve_wipe_order(#[future] database: 
 	};
 	let database = database.await;
 	let tenant = database.tenant("scratch-a").await;
-	let now = Utc::now();
+	let now = clock();
 	let mut space = ScratchSpace {
 		is_default: false,
 		id: Uuid::new_v4(),
@@ -1519,4 +1542,70 @@ async fn heartbeat_gateway_and_rollback_preserve_wipe_order(#[future] database: 
 		);
 	}
 	check.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn late_space_reads_refuse_a_writer_and_retry_in_participant_order(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let tenant_a = database.tenant("scratch-a").await;
+	let now = clock();
+	let space = ScratchSpace {
+		is_default: false,
+		id: Uuid::from_u128(1),
+		node: NodeName::derived("scratch-a"),
+		name: "Project".into(),
+		creator: "alice".into(),
+		state: ScratchState::Active,
+		revision: 4,
+		wipe_generation: 3,
+		wipe_completed_generation: 3,
+		settings: ScratchSettings::default(),
+		members: BTreeSet::from(["bob".into()]),
+		created_at: now,
+		last_used_at: now,
+	};
+	let mut tx = database.begin_in(&tenant_a).await;
+	insert(&mut *tx, "scratch-a", &space).await.unwrap();
+	let later = ScratchSpace {
+		id: Uuid::from_u128(2),
+		name: "Other".into(),
+		..space.clone()
+	};
+	insert(&mut *tx, "scratch-a", &later).await.unwrap();
+	tx.commit().await.unwrap();
+	let mut writer = database.begin_in(&tenant_a).await;
+	load(&mut *writer, "scratch-a", space.id)
+		.await
+		.unwrap()
+		.unwrap();
+	let mut probe = database.begin_in(&tenant_a).await;
+	hold_for_use(&mut *probe, "scratch-a", later.id)
+		.await
+		.unwrap()
+		.unwrap();
+	let busy = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		hold_for_use(&mut *probe, "scratch-a", space.id),
+	)
+	.await
+	.expect("a late evidence read must not wait for the writer")
+	.expect_err("a busy space is not missing");
+	assert!(busy.has_database_code("55P03"));
+	probe.rollback().await.unwrap();
+	writer.rollback().await.unwrap();
+	let mut retry = database.begin_in(&tenant_a).await;
+	hold_for_use(&mut *retry, "scratch-a", later.id)
+		.await
+		.unwrap()
+		.unwrap();
+	let found = hold_for_use(&mut *retry, "scratch-a", space.id)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(found.members, space.members);
+	assert_eq!(found.revision, space.revision);
+	retry.commit().await.unwrap();
 }

@@ -34,16 +34,45 @@ pub struct PodReceipt {
 	#[serde(default, skip_serializing_if = "is_zero")]
 	pub clears: u64,
 }
+/// The object representation fails closed on a Runner expecting a shell
+/// string. No optional flag can turn an isolated command into an ordinary one.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum CommandCode {
+	Script(String),
+	Tests { isolated_tests: TestSuite },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TestSuite {
+	Cargo,
+	Unittest,
+}
+
+impl TestSuite {
+	pub const ALL: [Self; 2] = [Self::Cargo, Self::Unittest];
+	pub fn command(self) -> &'static str {
+		match self {
+			Self::Cargo => "cargo test --offline --locked",
+			Self::Unittest => "python3 -I -m unittest discover",
+		}
+	}
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommandRequest {
 	pub operation_id: String,
 	pub scratch_space_id: String,
 	pub run_id: String,
-	pub code: String,
+	pub code: CommandCode,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub expected_session_id: Option<uuid::Uuid>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub cwd: Option<String>,
+	/// The Duty also owns this Thread directory for Fold notifications.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub duty_thread_id: Option<uuid::Uuid>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub timeout_seconds: Option<u32>,
 	#[serde(default)]
@@ -85,6 +114,9 @@ pub struct CommandResult {
 	/// whose process may still run until the Pod stops it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stop_pending: Option<bool>,
+	/// Elapsed execution from the authenticated isolated-test receipt.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub active_ms: Option<u64>,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -370,13 +402,43 @@ pub struct CommandRefusal {
 	pub status: Option<String>,
 }
 
+pub mod app_pod;
 pub mod canonical;
 pub mod control;
 pub mod isolated;
 pub mod job;
 pub use isolated::*;
+pub mod script;
 pub mod task;
 pub mod version;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod investigation_tests {
+	use super::*;
+	use serde_json::json;
+
+	#[test]
+	fn isolated_suites_never_deserialize_as_legacy_shell_code() {
+		let mut request =
+			json!({"operation_id":"o","scratch_space_id":"s","run_id":"r","code":"echo ok"});
+		let mut command: CommandRequest = serde_json::from_value(request.clone()).unwrap();
+		assert_eq!(command.code, CommandCode::Script("echo ok".into()));
+		command.code = CommandCode::Tests {
+			isolated_tests: TestSuite::Cargo,
+		};
+		let wire = serde_json::to_value(&command).unwrap();
+		assert_eq!(wire["code"], json!({"isolated_tests":"cargo"}));
+		assert!(serde_json::from_value::<String>(wire["code"].clone()).is_err());
+		assert_eq!(
+			serde_json::from_value::<CommandRequest>(wire).unwrap(),
+			command
+		);
+		request["code"] = json!({"isolated_tests":"cargo","args":["repair"]});
+		assert!(serde_json::from_value::<CommandRequest>(request.clone()).is_err());
+		request["code"] = json!({"isolated_tests":"unknown"});
+		assert!(serde_json::from_value::<CommandRequest>(request).is_err());
+	}
+}

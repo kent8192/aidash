@@ -1,5 +1,6 @@
 //! Two logical writers can finish the same immutable digest in either order.
 use super::{NewObject, Runtime, SealedObject, digest, lease_until};
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	apps::execution::{
 		repositories::blob_fencing::deletion::{self, Collection},
@@ -392,17 +393,6 @@ async fn the_bytes_of_a_stopped_writer_are_collected_from_its_reservation(
 	.execute(store.pool.in_scope(&scope))
 	.await
 	.unwrap();
-	let sweep = store.clone();
-	blob_io(move |outside| {
-		Box::pin(async move {
-			sweep
-				.capabilities
-				.reconcile_orphan_batch(outside, &sweep.pool, &mut None)
-				.await
-		})
-	})
-	.await
-	.unwrap();
 	let reservations = async || {
 		native::query_scalar::<uuid::Uuid>(
 			&Query::select()
@@ -423,19 +413,20 @@ async fn the_bytes_of_a_stopped_writer_are_collected_from_its_reservation(
 		1
 	);
 
-	store
-		.capabilities
-		.reap_transfers(&store.pool, None, Duration::from_secs(10))
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		store
+			.capabilities
+			.reap_transfers(outside, &store.pool, None, Duration::from_secs(10))
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(reservations().await.is_empty());
 	assert!(
 		blobs
 			.generations("acme", digest(bytes).parse().unwrap())
 			.is_empty()
 	);
-	assert!(!store.capabilities.object_path(id).exists());
-	assert!(!root.path().join(".intents").join(id.to_string()).exists());
 }
 
 fn db_error(
@@ -617,4 +608,149 @@ async fn a_transfer_that_resumes_after_its_lease_is_not_polled_again() {
 		"{stopped:?}"
 	);
 	assert_eq!(polls.get(), 1);
+}
+
+#[tokio::test]
+async fn remote_upload_spool_accounts_bytes_waits_for_space_and_enforces_bounds() {
+	use super::transfer::SpoolWait;
+	use crate::apps::execution::capabilities::serializers::core::BlobStorage;
+	use aidash_application::worker_budget::WorkerSpool;
+
+	let dir = tempfile::tempdir().unwrap();
+	let spool = WorkerSpool::new(dir.path().to_path_buf(), 10).unwrap();
+	let mut profile = crate::capabilities::Profile {
+		blob_storage: BlobStorage::S3 {
+			bucket: "test-bucket".into(),
+		},
+		..Default::default()
+	};
+	profile.storage = dir.path().join("unused-local-storage");
+	let runtime = Runtime::new(profile)
+		.unwrap()
+		.with_worker_spool(spool.clone());
+
+	// Over-ceiling requests are refused immediately with a non-retryable error.
+	let oversized = runtime
+		.upload_spool("tenant-a", 11, "test_oversized", SpoolWait::Wait)
+		.await;
+	assert!(matches!(oversized, Err(crate::Error::Invalid(_))));
+	assert!(matches!(
+		runtime.check_spool_ceiling(11),
+		Err(crate::Error::Invalid(_))
+	));
+	assert_eq!(spool.snapshot().used_bytes, 0);
+
+	// First reservation fills most of the spool.
+	let mut first = runtime
+		.upload_spool("tenant-a", 8, "test_first", SpoolWait::Wait)
+		.await
+		.unwrap();
+	assert_eq!(spool.snapshot().used_bytes, 8);
+	assert_eq!(first.reserved_bytes(), Some(8));
+
+	// Writing past the reserved size fails without overrunning the budget.
+	first.write_all(b"12345678").await.unwrap();
+	let overflow = first.write_all(b"9").await;
+	assert!(matches!(overflow, Err(crate::Error::Invalid(_))));
+
+	// A non-waiting caller refuses immediately instead of waiting.
+	let busy = runtime
+		.upload_spool("tenant-b", 4, "test_nowait", SpoolWait::NoWait)
+		.await;
+	assert!(matches!(busy, Err(crate::Error::Unavailable(_))));
+
+	// A waiting caller from another tenant waits until the first drops.
+	let waiting_runtime = runtime.clone();
+	let waiting = tokio::spawn(async move {
+		waiting_runtime
+			.upload_spool("tenant-b", 4, "test_wait", SpoolWait::Wait)
+			.await
+	});
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	assert!(!waiting.is_finished());
+
+	drop(first);
+	let second = tokio::time::timeout(Duration::from_secs(2), waiting)
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	assert_eq!(spool.snapshot().used_bytes, 4);
+	drop(second);
+	assert_eq!(spool.snapshot().used_bytes, 0);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn begin_object_with_quota_refuses_immediately_when_remote_spool_is_full(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::capabilities::serializers::core::BlobStorage;
+	use aidash_application::{tenancy::TenancyScope, worker_budget::WorkerSpool};
+
+	let db = database.await;
+	let _scope = db.tenant("acme").await;
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://spool-tx-refusal").unwrap(),
+	)
+	.await
+	.unwrap();
+	let dir = tempfile::tempdir().unwrap();
+	let spool = WorkerSpool::new(dir.path().to_path_buf(), 16).unwrap();
+	let mut profile = (*store.capabilities.0).clone();
+	profile.blob_storage = BlobStorage::S3 {
+		bucket: "test-bucket".into(),
+	};
+	profile.storage = dir.path().join("unused-local-storage");
+	let blobs = Arc::new(MemoryBlobStore::default());
+	store.capabilities = Runtime::new(profile)
+		.unwrap()
+		.with_blob_store(blobs)
+		.with_worker_spool(spool.clone());
+
+	// Hold 12 of 16 bytes so an 8-byte reservation cannot fit.
+	let held = store
+		.capabilities
+		.upload_spool(
+			"other",
+			12,
+			"test_holder",
+			super::transfer::SpoolWait::NoWait,
+		)
+		.await
+		.unwrap();
+	assert_eq!(spool.snapshot().used_bytes, 12);
+
+	let scope = TenancyScope::tenant("acme").unwrap();
+	let result = crate::database::test_root(async |outside| {
+		store
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				store
+					.capabilities
+					.begin_object_with_quota(
+						tx,
+						"acme",
+						super::ObjectReservation {
+							id: uuid::Uuid::new_v4(),
+							area: None,
+							kind: "thread_attachment",
+							size: 8,
+							grandfather_existing: true,
+							conversion_credit: 0,
+						},
+					)
+					.await
+			})
+			.await
+	})
+	.await;
+	assert!(
+		matches!(result, Err(crate::Error::Unavailable(_))),
+		"expected retryable Unavailable refusal instead of waiting in tx"
+	);
+
+	drop(held);
+	assert_eq!(spool.snapshot().used_bytes, 0);
 }

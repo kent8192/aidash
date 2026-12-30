@@ -347,7 +347,13 @@ impl Cache {
 			finish_image_copy(copied, unmounted)
 		})
 	}
-	fn space(&self, key: &str, manifest: &V, stream: &mut impl Read) -> Result<()> {
+	fn space(
+		&self,
+		key: &str,
+		manifest: &V,
+		stream: &mut impl Read,
+		reply: &mut impl Write,
+	) -> Result<()> {
 		let paths = manifest
 			.as_object()
 			.context("invalid Space Base manifest")?;
@@ -361,7 +367,12 @@ impl Cache {
 			);
 			digest(sha.as_str().context("blob digest")?)?;
 		}
+		// Only the lock holder that must fill the stage requests blob bytes.
+		let mut hit = true;
 		self.install(key, |stage| {
+			hit = false;
+			reply.write_all(b"send\n")?;
+			reply.flush()?;
 			let work = stage.join("work");
 			fs::create_dir(&work)?;
 			let mut consumed = 0u64;
@@ -391,14 +402,19 @@ impl Cache {
 				out.sync_all()?;
 			}
 			Ok(())
-		})
+		})?;
+		if hit {
+			reply.write_all(b"hit\n")?;
+			reply.flush()?;
+		}
+		Ok(())
 	}
 }
 pub fn execute(op: &str) -> Result<()> {
 	let dir = PathBuf::from(env::var("AIDASH_NODE_CACHE")?);
 	let limit = env::var("AIDASH_NODE_CACHE_BYTES")?.parse::<u64>()?;
 	let mut input = io::stdin().lock();
-	if matches!(op, "space" | "put") {
+	if matches!(op, "space" | "put" | "space-stream") {
 		let mut header = Vec::new();
 		(&mut input).take(8192).read_until(b'\n', &mut header)?;
 		ensure!(header.ends_with(b"\n"), "invalid Space Base header");
@@ -413,11 +429,13 @@ pub fn execute(op: &str) -> Result<()> {
 			manifest.len() as u64 == size && hash(&manifest) == version,
 			"Space Base manifest digest mismatch"
 		);
-		return Cache::open(dir, limit)?.space(
-			&key,
-			&serde_json::from_slice(&manifest)?,
-			&mut input,
-		);
+		let cache = Cache::open(dir, limit)?;
+		let manifest = serde_json::from_slice(&manifest)?;
+		return if op == "space-stream" {
+			cache.space(&key, &manifest, &mut input, &mut io::stdout().lock())
+		} else {
+			cache.space(&key, &manifest, &mut input, &mut io::sink())
+		};
 	}
 	let r: V = if op == "sweep" {
 		V::Null
@@ -451,6 +469,44 @@ pub fn execute(op: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn locked_space_decision_preserves_a_winning_install() {
+		let tmp = tempfile::tempdir().unwrap();
+		let open = || Cache::open(tmp.path().to_path_buf(), 64 << 20).unwrap();
+		let blob = vec![17u8; (2 << 20) + 1];
+		let manifest = json!({"input":hash(&blob)});
+		let key = space_key(
+			"00000000-0000-0000-0000-000000000001",
+			&hash(&serde_json::to_vec(&manifest).unwrap()),
+		)
+		.unwrap();
+		assert!(!open().exists(&key).unwrap());
+		// A second guard wins after the first caller saw a miss.
+		let mut framed = (blob.len() as u64).to_be_bytes().to_vec();
+		framed.extend_from_slice(&blob);
+		let mut reply = Vec::new();
+		open()
+			.space(&key, &manifest, &mut framed.as_slice(), &mut reply)
+			.unwrap();
+		assert_eq!(reply, b"send\n");
+		let cache = open();
+		let marker = load(&cache.marker(&key)).unwrap();
+		reply.clear();
+		let mut unread = framed.as_slice();
+		cache
+			.space(&key, &manifest, &mut unread, &mut reply)
+			.unwrap();
+		assert_eq!(reply, b"hit\n");
+		assert_eq!(unread.len(), framed.len());
+		let after = load(&cache.marker(&key)).unwrap();
+		assert_eq!(after["path"], key);
+		assert_eq!(after["size"], marker["size"]);
+		assert_eq!(
+			fs::read(cache.dir.join(key).join("work/input")).unwrap(),
+			blob
+		);
+	}
 
 	#[test]
 	fn copy_capacity_refusal_after_reserve_returns_typed_cache_full_and_exit_75() {

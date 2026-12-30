@@ -369,32 +369,6 @@ async fn new_agents_default_to_native_with_structured4(
 	);
 }
 
-#[tokio::test]
-async fn replaying_a_model_stored_without_a_cache_mode_is_idempotent() {
-	// Arrange: a model registered before ADR 0115 omits the field.
-	let validation = validation();
-	let mut config = model_config();
-	config["model_id"] = json!("anthropic/claude-haiku-5.5");
-	let mut scope = scope_with(config.clone());
-	// Act
-	let inserted = register_definition(
-		&mut scope,
-		&validation,
-		&definition("model", "model", config),
-		NODE,
-	)
-	.await
-	.unwrap();
-	// Assert
-	assert!(!inserted);
-	assert!(
-		scope.entries["model@1.0.0"]
-			.config
-			.get("cache_mode")
-			.is_none()
-	);
-}
-
 /// A new model on a checked OpenRouter route declares explicit caching (ADR 0115),
 /// over Responses only for a probed family (ADR 0251).
 #[rstest]

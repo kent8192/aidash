@@ -8,10 +8,9 @@ export RUSTC_WRAPPER=
 scripts/build-test-postgres.sh
 # Each case owns up to two independent twelve-connection pools.
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
-# Scoped remote execution polls the full two-node HTTP/worker stack on each
-# integration-test thread. Give that deep async call path room beyond Rust's
-# 2 MiB default, which overflows on Linux in the lost-reply reconciliation case.
-export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
+# Scoped remote execution and core capability tests poll the full two-node
+# HTTP/worker stack on each integration-test thread and exceed 8 MiB on Linux.
+export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
 exec python3 - "$@" <<'PY'
 import json, os, urllib.request, sys
 import pathlib, socket, subprocess, time
@@ -47,8 +46,39 @@ if not enterprise:
         if health.get('verified') is not True:
             detail = health.get('error') or 'verification is pending'
             raise SystemExit(f'Task Pod admission failed ({detail})')
-        os.execvp('cargo', ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'core_capabilities'])
-    os.execvp('cargo', ['cargo','test','--locked','--features','capability-runtime-tests','--lib','--test','core_capabilities','--test','scoped_remote_execution','--test','migrations',*sys.argv[1:]])
+        # Keep the full capability suite. The live restart case lives in the
+        # consolidated collaboration binary and also needs this admitted cluster (#1384, ADR 0269).
+        tests = ['cargo', 'test', '--locked', '-p', 'aidash-server',
+                 '--features', 'capability-runtime-tests', '--test']
+        # CI splits the suite over several clusters. The restart case runs in the last shard.
+        shard, shards = (int(os.environ.get(name, '1'))
+                         for name in ('AIDASH_RUST_TEST_SHARD', 'AIDASH_RUST_TEST_SHARD_COUNT'))
+        sharded = {}
+        if shards > 1:
+            host = subprocess.check_output(['rustc', '-vV'], text=True).split('host: ')[1].split()[0]
+            runner_key = 'CARGO_TARGET_' + host.upper().replace('-', '_') + '_RUNNER'
+            sharded = {runner_key: str(pathlib.Path('scripts/rust-test-shard.py').resolve())}
+        core = subprocess.run([*tests, 'execution', 'core_capabilities::'], env={**os.environ, **sharded})
+        if shard != shards:
+            raise SystemExit(core.returncode)
+        restart = 'conducted_scenarios::scenarios::a_restarted_worker_continues_in_the_stopped_workers_task_layer'
+        result = subprocess.run([*tests, 'collaboration', '--', '--exact', restart, '--show-output'],
+                                stdout=subprocess.PIPE, text=True)
+        print(result.stdout, end='', flush=True)
+        if result.returncode or '1 passed;' not in result.stdout:
+            raise SystemExit('The live Task Layer restart scenario did not pass.')
+        raise SystemExit(core.returncode)
+    extra = sys.argv[1:]
+    for command in (
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--lib', *extra],
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'execution', 'core_capabilities::', *extra],
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'identity', 'scoped_remote_execution::', *extra],
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'persistence', 'migrations::', *extra],
+    ):
+        result = subprocess.run(command)
+        if result.returncode != 0:
+            raise SystemExit(result.returncode)
+    raise SystemExit(0)
 
 # This opt-in gate owns the initial controller. Never attach to somebody else's
 # listener or reuse a journal from an earlier acceptance attempt.

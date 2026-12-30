@@ -1,12 +1,13 @@
 //! Streamed OpenRouter completions against a scripted server-sent event fixture.
-use crate::provider_fixtures::fixture_provider;
-use crate::provider_fixtures::upstream_fixtures::{reply, upstream};
+use super::provider_fixtures::fixture_provider;
+use super::provider_fixtures::upstream_fixtures::{reply, upstream};
 use aidash_application::ports::{InferenceProgressSink, ModelProvider, NoProgress};
 use aidash_domain::{context::recovery::Failure, provider::progress::InferenceProgress};
 use aidash_server::{
 	provider::{ModelRequest, ModelResponse, ToolSpec},
 	registry::{Entry, ModelConfig, validate},
 };
+use aidash_server_test_support::fixtures::streaming_http_client as streaming_client;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use reinhardt::{Response, ServerRouter};
 use rstest::fixture;
@@ -132,13 +133,6 @@ fn whole_router(
 	)
 }
 
-#[fixture]
-fn streaming_client() -> reqwest::Client {
-	// reinhardt-web#6689: the native HTTP client has a 10s total timeout.
-	// Streamed completions keep the provider stall deadline as their only bound.
-	reqwest::Client::builder().build().unwrap()
-}
-
 fn data(chunk: Value) -> Step {
 	Step::Send(format!("data: {chunk}\n\n"))
 }
@@ -199,6 +193,7 @@ fn request(with_tools: bool) -> ModelRequest {
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
+		cache_ttl: None,
 		tool_choice_none: false,
 		in_history_exposure: false,
 		routing_run: None,

@@ -1,7 +1,7 @@
 use super::*;
 use aidash_application::OutsideTx;
 use aidash_application::{Error, ports::ExecutionRecoveryStore, recovery::ExecutionFailure};
-use aidash_domain::{Run, RunMetadata, RunPhase};
+use aidash_domain::{Run, RunControl, RunMetadata, RunPhase};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 
@@ -9,6 +9,7 @@ struct Scope {
 	calls: Vec<&'static str>,
 	cancelled: bool,
 	denied: bool,
+	recovered: bool,
 	failed: bool,
 }
 #[fixture]
@@ -17,12 +18,17 @@ fn scope() -> Scope {
 		calls: vec![],
 		cancelled: false,
 		denied: false,
+		recovered: false,
 		failed: false,
 	}
 }
 #[async_trait]
 impl ExecutionRecoveryStore for Scope {
-	async fn leased_run(&self, _: Uuid) -> Result<Option<Run>> {
+	async fn leased_run(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<Run>> {
 		Ok(None)
 	}
 	async fn save(
@@ -90,11 +96,15 @@ impl WorkerStep for Scope {
 	fn classify_failure(&self, error: Error) -> ExecutionFailure {
 		ExecutionFailure::Other(error.to_string())
 	}
-	async fn cancel_scoped(&mut self, _: Uuid) -> Result<bool> {
+	async fn cancel_scoped(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<bool> {
 		self.calls.push("cancel");
 		Ok(self.cancelled)
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.calls.push("admit");
 		if self.denied {
 			Err(Error::ForbiddenBecause(
@@ -103,6 +113,17 @@ impl WorkerStep for Scope {
 		} else {
 			Ok(())
 		}
+	}
+	async fn recover_terminal_completion(
+		&mut self,
+		_outside: &mut OutsideTx,
+		_: Uuid,
+		_: &Error,
+	) -> Result<bool> {
+		if self.recovered {
+			self.calls.push("recover_terminal_completion");
+		}
+		Ok(self.recovered)
 	}
 	async fn invoke(&mut self, _outside: &mut OutsideTx, _: Uuid) -> Result<()> {
 		self.calls.push("invoke");
@@ -116,7 +137,10 @@ impl WorkerStep for Scope {
 		self.calls.push("finish");
 		result
 	}
-	async fn resume_visibility(&mut self) -> Result<()> {
+	async fn resume_visibility(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		panic!("admission does not own visibility supervision")
 	}
 }
@@ -153,6 +177,23 @@ async fn denied_worker_never_invokes_an_agent(mut scope: Scope) {
 		))
 	));
 	assert_eq!(scope.calls, ["cancel", "admit"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn denied_admission_can_reconcile_already_committed_terminal_completion(mut scope: Scope) {
+	scope.denied = true;
+	scope.recovered = true;
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| advance(outside, &mut scope, Uuid::nil()).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		scope.calls,
+		["cancel", "admit", "recover_terminal_completion"]
+	);
 }
 
 #[rstest]

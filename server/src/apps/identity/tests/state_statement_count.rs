@@ -1,10 +1,47 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 //! The dashboard read does not add SQL round trips for each Run in its window.
+use aidash_server::database::fixture::PoolFixture as _;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::statements;
 use serde_json::{Value, json};
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
-#[path = "../../execution/tests/support/statements.rs"]
-mod statements;
+
+async fn wait_for_human(
+	pool: &aidash_server::database::native::Pool,
+	run: uuid::Uuid,
+	request: uuid::Uuid,
+) {
+	let state = aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Human {
+		request_id: request,
+		answer_by: None,
+		resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
+	}));
+	let pending = aidash_domain::run_state::encode(&state, &Default::default()).unwrap();
+	let mut tx = pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "WAITING")
+					.value(Alias::new("pending"), pending)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
+			},
+		)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+}
 
 // The SQL recorder follows the request future. Dispatch through the
 // production router directly so its queries run under that subscriber.
@@ -62,7 +99,12 @@ async fn state_statement_count_does_not_grow_with_runs(
 				!statements.is_empty(),
 				"the recorder must observe the state read"
 			);
-			assert!(statements.len() <= 100, "{} statements", statements.len());
+			assert!(
+				statements.len() <= 100,
+				"{} statements{}",
+				statements.len(),
+				statements::repeated(&statements)
+			);
 			assert_eq!(body["runs"].as_array().unwrap().len(), index + 1);
 			println!(
 				"STATE_STATEMENTS runs={} count={}",
@@ -93,8 +135,9 @@ async fn state_statement_count_does_not_grow_with_runs(
 				assert_eq!(
 					few,
 					statements.len(),
-					"few={few}, many={}",
-					statements.len()
+					"few={few}, many={}{}",
+					statements.len(),
+					statements::repeated(&statements)
 				);
 			}
 		}
@@ -188,38 +231,7 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 			let request = Uuid::new_v4();
 			sqlx::query("INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at) VALUES ($1, 'acme', $2, $3, 'QUESTION', 'Still waiting?', 'measure-mixed', now())")
 				.bind(request).bind(thread).bind(run).execute(db).await.unwrap();
-			let state =
-				aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Human {
-					request_id: request,
-					answer_by: None,
-					resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
-				}));
-			let pending = aidash_domain::run_state::encode(&state, &Default::default()).unwrap();
-			let mut tx = f
-				.store
-				.pool
-				.begin(&aidash_application::tenancy::TEST_FIXTURE)
-				.await
-				.unwrap();
-			{
-				use reinhardt::query::{Alias, Expr, ExprTrait as _};
-				aidash_server::database::lock_order::execute_update_for_mode(
-					tx.as_mut(),
-					aidash_server::database::lock_order::LockResource::TaskExecutions,
-					vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
-					aidash_server::database::lock_order::LockMode::Update,
-					true,
-					|update| {
-						update
-							.value(Alias::new("phase"), "WAITING")
-							.value(Alias::new("pending"), pending)
-							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
-					},
-				)
-				.await
-				.unwrap();
-			}
-			tx.commit().await.unwrap();
+			wait_for_human(&f.store.pool, run, request).await;
 		}
 		if index == 2 || index == 29 {
 			let (status, body) =
@@ -261,7 +273,12 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 				!statements.is_empty(),
 				"the recorder must observe the state read"
 			);
-			assert!(statements.len() <= 100, "{} statements", statements.len());
+			assert!(
+				statements.len() <= 100,
+				"{} statements{}",
+				statements.len(),
+				statements::repeated(&statements)
+			);
 			println!(
 				"MIXED_STATE_STATEMENTS runs={} count={}",
 				index + 1,
@@ -273,8 +290,9 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 				assert_eq!(
 					few,
 					statements.len(),
-					"few={few}, many={}",
-					statements.len()
+					"few={few}, many={}{}",
+					statements.len(),
+					statements::repeated(&statements)
 				);
 			}
 		}
@@ -374,38 +392,7 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 		let request = Uuid::new_v4();
 		sqlx::query("INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at) VALUES ($1, 'acme', $2, $3, 'QUESTION', 'Still waiting?', $1::text, now())")
 			.bind(request).bind(thread).bind(run).execute(db).await.unwrap();
-		let state =
-			aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Human {
-				request_id: request,
-				answer_by: None,
-				resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
-			}));
-		let pending = aidash_domain::run_state::encode(&state, &Default::default()).unwrap();
-		let mut tx = f
-			.store
-			.pool
-			.begin(&aidash_application::tenancy::TEST_FIXTURE)
-			.await
-			.unwrap();
-		{
-			use reinhardt::query::{Alias, Expr, ExprTrait as _};
-			aidash_server::database::lock_order::execute_update_for_mode(
-				tx.as_mut(),
-				aidash_server::database::lock_order::LockResource::TaskExecutions,
-				vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
-				aidash_server::database::lock_order::LockMode::Update,
-				true,
-				|update| {
-					update
-						.value(Alias::new("phase"), "WAITING")
-						.value(Alias::new("pending"), pending)
-						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
-				},
-			)
-			.await
-			.unwrap();
-		}
-		tx.commit().await.unwrap();
+		wait_for_human(&f.store.pool, run, request).await;
 		if index == 2 || index == 29 {
 			let (status, body) =
 				common::request(&app, &token, "GET", "/api/state", Value::Null).await;
@@ -428,7 +415,12 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 				!statements.is_empty(),
 				"the recorder must observe the state read"
 			);
-			assert!(statements.len() <= 100, "{} statements", statements.len());
+			assert!(
+				statements.len() <= 100,
+				"{} statements{}",
+				statements.len(),
+				statements::repeated(&statements)
+			);
 			println!(
 				"WAITING_STATE_STATEMENTS requests={} count={}",
 				index + 1,
@@ -440,8 +432,9 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 				assert_eq!(
 					few,
 					statements.len(),
-					"few={few}, many={}",
-					statements.len()
+					"few={few}, many={}{}",
+					statements.len(),
+					statements::repeated(&statements)
 				);
 			}
 		}

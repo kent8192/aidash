@@ -44,9 +44,17 @@ impl ForeignGenerationReceiver for NativeReceiver {
 	fn now(&self) -> DateTime<Utc> {
 		Utc::now()
 	}
-	async fn describe(&self, source: &str, id: Uuid) -> Result<Intent> {
+	async fn describe(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		source: &str,
+		id: Uuid,
+	) -> Result<Intent> {
 		let sender = aidash_domain::federation::route::Sender {
-			tenant: self.federation.node_tenant_of(&self.receiver).await?,
+			tenant: self
+				.federation
+				.node_tenant_of(outside, &self.receiver)
+				.await?,
 			node: Some(self.receiver.clone()),
 			subject: None,
 		};

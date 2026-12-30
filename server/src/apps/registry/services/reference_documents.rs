@@ -253,9 +253,43 @@ fn text_too_large() -> Attempt {
 	))
 }
 
+/// Spawn one claimed extraction on an isolated task root registered with the
+/// enclosing [`DrainSupervisor`] when present (or a local one otherwise), so
+/// claim loss can abort, join, and drain it explicitly while external parent
+/// cancellation still holds the generation fence.
+pub(crate) fn spawn_extract(
+	store: &Store,
+	claimed: &Claimed,
+) -> std::result::Result<
+	aidash_application::task_group::IsolatedHandle<Attempt>,
+	aidash_application::task_group::DrainError,
+> {
+	let supervisor = aidash_application::task_group::current_drain_supervisor()
+		.unwrap_or_else(|| aidash_application::task_group::DrainSupervisor::new(1));
+	let (store, claimed) = (store.clone(), claimed.clone());
+	crate::database::provider_io::spawn_isolated_root_under(&supervisor, move |outside| {
+		Box::pin(async move { extract_in(outside, &store, &claimed).await })
+	})
+}
+
 /// Extract one claimed original. Only what the document itself causes makes
 /// it unreadable; anything else leaves it to be tried again.
 pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
+	// The worker renews its claim while this runs, so the extraction works on a
+	// task and a root of its own.
+	let (store, claimed) = (store.clone(), claimed.clone());
+	let extracted = crate::database::provider_io::try_isolated_root(move |outside| {
+		Box::pin(async move { extract_in(outside, &store, &claimed).await })
+	})
+	.await;
+	extracted.unwrap_or_else(|error| unavailable(&Error::Conflict(error.to_string())))
+}
+
+async fn extract_in(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	claimed: &Claimed,
+) -> Attempt {
 	let mut source = extraction::BlobSource::new(
 		store,
 		&claimed.tenant,
@@ -263,13 +297,9 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 		claimed.original.size,
 	);
 	if visual_document(&claimed.media_type) {
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				extraction::extract_text(store, outside, &claimed.tenant, &mut source, TEXT_BYTES)
-					.await
-			}),
-		)
-		.await;
+		let result =
+			extraction::extract_text(store, outside, &claimed.tenant, &mut source, TEXT_BYTES)
+				.await;
 		return match result {
 			Ok((extracted, text)) => attempt(extracted, text.bytes),
 			Err(Error::Conflict(code)) if code == "EXTRACTION_FAILED" => {
@@ -283,12 +313,10 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 	if claimed.original.size > TEXT_BYTES {
 		return text_too_large();
 	}
-	let read = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			let head = source.read_part(outside, 0).await?;
-			read_all(outside, &mut source, head, claimed.original.size).await
-		},
-	))
+	let read = async {
+		let head = source.read_part(outside, 0).await?;
+		read_all(outside, &mut source, head, claimed.original.size).await
+	}
 	.await;
 	match read {
 		Ok(bytes) if readability(&bytes) == Readability::Text => Attempt::Extracted {
@@ -524,15 +552,23 @@ const STORE_PAUSE: Duration = Duration::from_secs(1);
 const STORE_PAUSE_MAX: Duration = Duration::from_secs(10);
 
 /// Try to extend `claimed`'s claim by a whole lease.
-async fn try_renew(store: &Store, claimed: &Claimed) -> RenewAction {
+async fn try_renew(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	claimed: &Claimed,
+) -> RenewAction {
 	let until = chrono::Utc::now() + chrono::Duration::seconds(LEASE_SECONDS);
+	// One attempt runs at a time, and each borrows the root alone.
+	let root = tokio::sync::Mutex::new(outside);
+	let root = &root;
 	renew_claim_with(
 		"refdoc_extract_renew",
 		SETTLE_POLICY,
 		|deadline| async move {
+			let mut held = root.lock().await;
 			store
 				.pool
-				.atomic(&MAINTENANCE, async |tx| {
+				.atomic_with(&mut held, &MAINTENANCE, async |tx| {
 					extraction_records::renew_with_deadline(tx, &deadline, claimed, until).await
 				})
 				.await
@@ -541,9 +577,35 @@ async fn try_renew(store: &Store, claimed: &Claimed) -> RenewAction {
 	.await
 }
 
+/// Run `work` on a root of its own. The caller's root refuses all further work
+/// once one of its database sessions ended without a confirmed cleanup, while the
+/// extraction this worker holds must still be renewed and saved (#2016).
+async fn on_new_root<T: Send + 'static>(
+	work: impl for<'a> FnOnce(
+		&'a mut aidash_application::OutsideTx,
+	) -> std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> Result<T> {
+	crate::database::provider_io::try_isolated_root(work)
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))
+}
+
 /// Renew `claimed`'s claim. `false` once the row no longer waits for it.
-async fn renew_claim(store: &Store, claimed: &mut Claimed) -> Result<bool> {
-	match try_renew(store, claimed).await {
+async fn renew_claim(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	claimed: &mut Claimed,
+) -> Result<bool> {
+	let action = if outside.is_usable() {
+		try_renew(outside, store, claimed).await
+	} else {
+		let (store, held) = (store.clone(), claimed.clone());
+		on_new_root(move |outside| Box::pin(async move { try_renew(outside, &store, &held).await }))
+			.await?
+	};
+	match action {
 		RenewAction::Continue(Some(until)) => {
 			claimed.claimed_until = until;
 			Ok(true)
@@ -556,6 +618,7 @@ async fn renew_claim(store: &Store, claimed: &mut Claimed) -> Result<bool> {
 
 /// Try once to save what the extraction settled to.
 async fn save_settlement(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &TenancyScope,
 	claimed: &Claimed,
@@ -563,13 +626,18 @@ async fn save_settlement(
 ) -> Result<StorageOutcome> {
 	// External extraction returned a result; never release the claim as
 	// unexecuted if saving the result hits contention or an ambiguous commit.
+	// The save and its fallback run one after the other. Each borrows the root
+	// alone.
+	let root = tokio::sync::Mutex::new(outside);
+	let root = &root;
 	store_settlement_with(
 		AttemptState::ResponseObtainedReceiptPending,
 		SETTLE_POLICY,
 		move |deadline| async move {
+			let mut held = root.lock().await;
 			store
 				.pool
-				.atomic(tenant, async |tx| match prepared {
+				.atomic_with(&mut held, tenant, async |tx| match prepared {
 					PreparedSettlement::Ready {
 						size,
 						sha256,
@@ -597,9 +665,10 @@ async fn save_settlement(
 				.await
 		},
 		move |deadline| async move {
+			let mut held = root.lock().await;
 			store
 				.pool
-				.atomic(tenant, async |tx| {
+				.atomic_with(&mut held, tenant, async |tx| {
 					extraction_records::unfinished_with_deadline(
 						tx,
 						&deadline,
@@ -642,10 +711,19 @@ where
 	.await
 }
 
-async fn release_unexecuted_claim(store: &Store, claimed: &Claimed, dispatch_state: AttemptState) {
+async fn release_unexecuted_claim(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	claimed: &Claimed,
+	dispatch_state: AttemptState,
+) {
 	let fence = extraction_records::attempt_fence(claimed);
 	let revocation_key = extraction_records::revocation_key(claimed);
 	let lease = Duration::from_secs(LEASE_SECONDS.unsigned_abs());
+	// The revocation and the release run one after the other. Each borrows the
+	// root alone.
+	let root = tokio::sync::Mutex::new(outside);
+	let root = &root;
 	let outcome = leased_settlement::reconcile_until_expiry(lease, || {
 		release_claim_with(
 			fence.clone(),
@@ -653,17 +731,19 @@ async fn release_unexecuted_claim(store: &Store, claimed: &Claimed, dispatch_sta
 			dispatch_state,
 			SETTLE_POLICY,
 			move |deadline| async move {
+				let mut held = root.lock().await;
 				store
 					.pool
-					.atomic(&MAINTENANCE, async |tx| {
+					.atomic_with(&mut held, &MAINTENANCE, async |tx| {
 						extraction_records::revoke_never_dispatched(tx, &deadline, claimed).await
 					})
 					.await
 			},
 			move |proof, deadline| async move {
+				let mut held = root.lock().await;
 				store
 					.pool
-					.atomic(&MAINTENANCE, async |tx| {
+					.atomic_with(&mut held, &MAINTENANCE, async |tx| {
 						extraction_records::release_fenced(tx, &deadline, claimed, &proof).await
 					})
 					.await
@@ -702,19 +782,34 @@ async fn release_unexecuted_claim(store: &Store, claimed: &Claimed, dispatch_sta
 /// lost, renewing that claim tells whether it took effect: the renewal waits for a
 /// COMMIT that is still running, and matches only the same ID. So a slow COMMIT
 /// never leaves a claim behind that would lapse as a failed extraction.
-async fn claim_next(store: &Store) -> Result<Option<Claimed>> {
+async fn claim_next(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<Option<Claimed>> {
 	let lease = chrono::Duration::seconds(LEASE_SECONDS);
 	loop {
+		// Keep an empty poll outside the short settlement deadline. The locked
+		// claim checks eligibility again, including after a competing claim.
+		let due = store
+			.pool
+			.read_only_with(outside, &MAINTENANCE, async |tx| {
+				extraction_records::has_due_extraction(tx).await
+			})
+			.await?;
+		outside
+			.require_disposed("claiming a Reference Document")
+			.map_err(aidash_application::Error::from)?;
+		if !due {
+			return Ok(None);
+		}
 		let claim_id = uuid::Uuid::now_v7();
 		let asked = std::sync::Mutex::new(None::<Claimed>);
 		let asked_ref = &asked;
-		let next = leased_settlement::retry_settlement(
-			"refdoc_extract_claim",
-			SETTLE_POLICY,
-			|deadline| async move {
+		let next =
+			leased_settlement::settle!("refdoc_extract_claim", SETTLE_POLICY, |deadline| async {
 				store
 					.pool
-					.atomic(&MAINTENANCE, async |tx| {
+					.atomic_with(outside, &MAINTENANCE, async |tx| {
 						let next =
 							extraction_records::claim_with_deadline(tx, &deadline, claim_id, lease)
 								.await?;
@@ -727,14 +822,15 @@ async fn claim_next(store: &Store) -> Result<Option<Claimed>> {
 						Ok(next)
 					})
 					.await
-			},
-		)
-		.await;
+			},);
 		match next {
 			Ok(extraction_records::Next::Claimed(claimed)) => return Ok(Some(claimed)),
 			Ok(extraction_records::Next::Lapsed) => {}
 			Ok(extraction_records::Next::None) => return Ok(None),
 			Err(SettlementError::AmbiguousCommit { error, .. }) => {
+				if !outside.is_usable() {
+					return Err(error);
+				}
 				let asked = asked
 					.into_inner()
 					.unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -742,7 +838,19 @@ async fn claim_next(store: &Store) -> Result<Option<Claimed>> {
 				let Some(mut claimed) = asked else {
 					return Err(error);
 				};
-				if let Some(until) = confirm_claim(|| try_renew(store, &claimed)).await? {
+				let root = tokio::sync::Mutex::new(&mut *outside);
+				let confirmed = confirm_claim(|| async {
+					let mut held = root.lock().await;
+					let action = try_renew(&mut held, store, &claimed).await;
+					match held.require_disposed("confirming a Reference Document claim") {
+						Ok(()) => action,
+						Err(error) => {
+							RenewAction::StopError(aidash_application::Error::from(error).into())
+						}
+					}
+				})
+				.await?;
+				if let Some(until) = confirmed {
 					claimed.claimed_until = until;
 					return Ok(Some(claimed));
 				}
@@ -762,13 +870,14 @@ where
 {
 	let mut pause = STORE_PAUSE;
 	loop {
+		// Even the first inquiry follows a failed settlement.
+		tokio::time::sleep(pause).await;
 		match renew().await {
 			RenewAction::Continue(Some(until)) => return Ok(Some(until)),
 			RenewAction::StopClaimLost => return Ok(None),
 			RenewAction::StopError(error) => return Err(error),
 			RenewAction::Continue(None) => {}
 		}
-		tokio::time::sleep(pause).await;
 		pause = pause.saturating_mul(2).min(STORE_PAUSE_MAX);
 	}
 }
@@ -776,53 +885,158 @@ where
 /// Claim one waiting extraction, run it holding the claim, and store what it
 /// settled to. `false` when nothing waits.
 pub async fn work_once(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	extract: impl AsyncFnOnce(&Claimed) -> Attempt,
 ) -> Result<bool> {
-	let Some(mut claimed) = claim_next(store).await? else {
+	let Some(mut claimed) = claim_next(outside, store).await? else {
 		return Ok(false);
 	};
+	let tenant = match validate_claim_tenant(outside, store, &claimed) {
+		Ok(scope) => scope,
+		Err(error) => return Err(error),
+	};
+	let held = claimed.clone();
+	// Scope a drain supervisor around the extraction closure so any nested
+	// `try_isolated_root` spawned inside it is aborted and drained before
+	// returning on claim loss or renewal failure (ADR 0234).
+	let child_supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+	let mut running = Box::pin(
+		aidash_application::task_group::drain::scope_drain_supervisor(
+			child_supervisor.clone(),
+			extract(&held),
+		),
+	);
+	let attempt = loop {
+		match tokio::time::timeout(RENEW, &mut running).await {
+			Ok(attempt) => {
+				drop(running);
+				child_supervisor.abort_and_drain().await;
+				break attempt;
+			}
+			Err(_) => match renew_claim(outside, store, &mut claimed).await {
+				Ok(true) => {}
+				Ok(false) => {
+					// Another worker claimed it, or it was cancelled.
+					drop(running);
+					child_supervisor.abort_and_drain().await;
+					return Ok(true);
+				}
+				Err(error) => {
+					drop(running);
+					child_supervisor.abort_and_drain().await;
+					return Err(error);
+				}
+			},
+		}
+	};
+	finish_claimed(outside, store, &mut claimed, &tenant, attempt).await
+}
+
+/// Claim one waiting extraction and run [`extract_in`] on an explicit
+/// registered child handle so claim loss aborts, joins, and drains the child
+/// before returning while external parent cancellation retains the enclosing
+/// supervisor's generation fence (ADR 0234).
+async fn work_once_extracted(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<bool> {
+	let Some(mut claimed) = claim_next(outside, store).await? else {
+		return Ok(false);
+	};
+	let tenant = validate_claim_tenant(outside, store, &claimed)?;
+	let outer_supervisor = aidash_application::task_group::current_drain_supervisor();
+	let mut handle = match spawn_extract(store, &claimed) {
+		Ok(handle) => handle,
+		Err(error) => {
+			let attempt = unavailable(&Error::Conflict(error.to_string()));
+			return finish_claimed(outside, store, &mut claimed, &tenant, attempt).await;
+		}
+	};
+	let attempt = loop {
+		match tokio::time::timeout(RENEW, handle.try_wait()).await {
+			Ok(Ok(output)) => {
+				if output.visibility_stale {
+					crate::database::visibility::adopt_stale_child();
+				}
+				output.apply_refusal_note();
+				break output.value;
+			}
+			Ok(Err(_))
+				if outer_supervisor
+					.as_ref()
+					.is_some_and(aidash_application::task_group::DrainSupervisor::is_draining) =>
+			{
+				return Err(Error::Conflict("node is draining".into()));
+			}
+			Ok(Err(cancelled)) => {
+				return Err(Error::Internal(format!(
+					"reference document extraction cancelled unexpectedly: {cancelled}"
+				)));
+			}
+			Err(_) => match renew_claim(outside, store, &mut claimed).await {
+				Ok(true) => {}
+				Ok(false) => {
+					// Another worker claimed it, or it was cancelled.
+					handle.abort_and_join().await;
+					return Ok(true);
+				}
+				Err(error) => {
+					handle.abort_and_join().await;
+					return Err(error);
+				}
+			},
+		}
+	};
+	finish_claimed(outside, store, &mut claimed, &tenant, attempt).await
+}
+
+fn validate_claim_tenant(
+	_outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	claimed: &Claimed,
+) -> Result<TenancyScope> {
 	let dispatch_state = AttemptState::ReservedNeverDispatched;
 	// Validate the Tenant scope before dispatching external extraction work so
 	// an invalid row can release cleanly with a PreDispatchProof.
-	let tenant = match TenancyScope::tenant(&claimed.tenant) {
-		Ok(scope) => scope,
+	match TenancyScope::tenant(&claimed.tenant) {
+		Ok(scope) => Ok(scope),
 		Err(error) => {
 			let store = store.clone();
+			let claimed = claimed.clone();
 			tokio::spawn(async move {
-				release_unexecuted_claim(&store, &claimed, dispatch_state).await;
+				// A spawned task has no owner of its caller's to lend the root from.
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					release_unexecuted_claim(outside, &store, &claimed, dispatch_state).await
+				}))
+				.await;
 			});
-			return Err(error.into());
+			Err(error.into())
 		}
-	};
-	let held = claimed.clone();
-	let running = extract(&held);
-	tokio::pin!(running);
-	let attempt = loop {
-		match tokio::time::timeout(RENEW, &mut running).await {
-			Ok(attempt) => break attempt,
-			Err(_) => {
-				if !renew_claim(store, &mut claimed).await? {
-					// Another worker claimed it, or it was cancelled.
-					return Ok(true);
-				}
-			}
-		}
-	};
+	}
+}
+
+async fn finish_claimed(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	claimed: &mut Claimed,
+	tenant: &TenancyScope,
+	attempt: Attempt,
+) -> Result<bool> {
 	let settled = settle(attempt);
 	let prepared = match prepare_settlement(settled) {
 		Ok(prepared) => prepared,
 		Err(error) => {
 			tracing::warn!(%error, "a Reference Document extraction could not be stored");
-			let claimed_ref = &claimed;
-			let tenant_ref = &tenant;
-			leased_settlement::retry_settlement(
+			let claimed_ref = &*claimed;
+			let tenant_ref = tenant;
+			leased_settlement::settle!(
 				"refdoc_extract_storage_unavailable",
 				SETTLE_POLICY,
-				|deadline| async move {
+				|deadline| async {
 					store
 						.pool
-						.atomic(tenant_ref, async |tx| {
+						.atomic_with(outside, tenant_ref, async |tx| {
 							extraction_records::unfinished_with_deadline(
 								tx,
 								&deadline,
@@ -835,7 +1049,6 @@ pub async fn work_once(
 						.await
 				},
 			)
-			.await
 			.map_err(SettlementError::into_error)?;
 			return Ok(true);
 		}
@@ -844,15 +1057,28 @@ pub async fn work_once(
 	// waits for it: only a worker that stopped leaves its claim to lapse as a
 	// failed extraction (#2016). The claim is renewed meanwhile, so nobody else
 	// repeats an extraction that is only waiting to be saved.
+	let prepared = std::sync::Arc::new(prepared);
 	let deferred = std::time::Instant::now();
 	let mut reported = None::<std::time::Instant>;
 	let mut pause = STORE_PAUSE;
 	loop {
+		let saved = if outside.is_usable() {
+			save_settlement(outside, store, tenant, claimed, &prepared).await?
+		} else {
+			let (store, tenant) = (store.clone(), tenant.clone());
+			let (held, prepared) = (claimed.clone(), std::sync::Arc::clone(&prepared));
+			on_new_root(move |outside| {
+				Box::pin(async move {
+					save_settlement(outside, &store, &tenant, &held, &prepared).await
+				})
+			})
+			.await??
+		};
 		let StorageOutcome::DeferredRetainLease {
 			error,
 			outcome,
 			reason,
-		} = save_settlement(store, &tenant, &claimed, &prepared).await?
+		} = saved
 		else {
 			return Ok(true);
 		};
@@ -873,7 +1099,7 @@ pub async fn work_once(
 		pause = pause.saturating_mul(2).min(STORE_PAUSE_MAX);
 		let ends = claimed.claimed_until - chrono::Utc::now();
 		if ends < chrono::Duration::seconds(LEASE_SECONDS / 2)
-			&& !renew_claim(store, &mut claimed).await?
+			&& !renew_claim(outside, store, claimed).await?
 		{
 			return Ok(true);
 		}
@@ -883,21 +1109,38 @@ pub async fn work_once(
 /// The extraction worker: it shares the capability worker's lifetime and
 /// resumes from the stored rows after a restart.
 pub(crate) async fn run(
+	outside: &mut aidash_application::OutsideTx,
 	store: Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+	const POLL: Duration = Duration::from_secs(2);
+	let mut retry = POLL;
 	while !*stopping.borrow() {
-		loop {
-			match work_once(&store, async |claimed| extract(&store, claimed).await).await {
-				Ok(true) if !*stopping.borrow() => continue,
-				Ok(_) => break,
-				Err(error) => {
-					tracing::warn!(%error, "Reference Document extraction will retry");
-					break;
+		let delay = match work_once_extracted(outside, &store).await {
+			Ok(worked) => {
+				retry = POLL;
+				if worked && outside.is_usable() {
+					continue;
 				}
+				POLL
 			}
+			Err(error) => {
+				tracing::warn!(%error, ?retry, "Reference Document extraction will retry");
+				let delay = retry;
+				retry = retry.saturating_mul(2).min(STORE_PAUSE_MAX);
+				delay
+			}
+		};
+		// A poisoned root returns to the supervisor only after the retry pause.
+		let stopped = tokio::time::timeout(delay, stopping.wait_for(|stop| *stop))
+			.await
+			.is_ok();
+		outside
+			.require_disposed("the next pass")
+			.map_err(aidash_application::Error::from)?;
+		if stopped {
+			break;
 		}
-		let _ = tokio::time::timeout(Duration::from_secs(2), stopping.changed()).await;
 	}
 	Ok(())
 }
@@ -905,3 +1148,107 @@ pub(crate) async fn run(
 #[cfg(test)]
 #[path = "reference_documents/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod claim_tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::test_root;
+	use crate::egress_tests::statements::recorded;
+	use rstest::rstest;
+
+	async fn store(database: &DatabaseFixture) -> Store {
+		Store::from_pool(
+			database.connection.clone().into_postgres().unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://extractions").unwrap(),
+		)
+		.await
+		.unwrap()
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn empty_extraction_queue_takes_no_write_locks(#[future] database: DatabaseFixture) {
+		let database = database.await;
+		let store = store(&database).await;
+		let (worked, statements) = test_root(async |outside| {
+			recorded(work_once(outside, &store, async |_| panic!("empty queue"))).await
+		})
+		.await;
+		assert!(!worked.unwrap());
+		let reads = statements
+			.iter()
+			.filter(|sql| sql.contains("agent_knowledge_extractions"))
+			.count();
+		assert_eq!(reads, 1, "{statements:#?}");
+		assert!(
+			statements.iter().any(|sql| sql.contains("READ ONLY")),
+			"{statements:#?}"
+		);
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn unconfirmed_extraction_cleanup_delays_restart_and_retires_the_root(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let store = store(&database).await;
+		let (_stop, stopping) = tokio::sync::watch::channel(false);
+		tokio::time::pause();
+		test_root(async |outside| {
+			outside
+				.exclusive_disposing("lost rollback", async || ((), false))
+				.await;
+			let started = tokio::time::Instant::now();
+			run(outside, store, stopping).await.unwrap_err();
+			assert!(!outside.is_usable());
+			assert!(
+				(Duration::from_secs(2)..=Duration::from_secs(10)).contains(&started.elapsed())
+			);
+		})
+		.await;
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn a_result_is_saved_after_the_root_was_retired(#[future] database: DatabaseFixture) {
+		let database = database.await;
+		let store = store(&database).await;
+		// No row waits for this claim, which only the database can say.
+		let mut claimed = Claimed {
+			tenant: "acme".into(),
+			agent_id: "reader".into(),
+			agent_version: "1.0.0".into(),
+			document_index: 0,
+			original: DocumentOriginal {
+				digest: "a".repeat(64),
+				size: 12,
+			},
+			media_type: TEXT.into(),
+			waits: 0,
+			claim_id: Uuid::now_v7(),
+			claimed_until: chrono::Utc::now(),
+		};
+		let tenant = TenancyScope::tenant("acme").unwrap();
+		test_root(async |outside| {
+			outside
+				.exclusive_disposing("lost rollback", async || ((), false))
+				.await;
+			assert!(!outside.is_usable());
+			assert!(!renew_claim(outside, &store, &mut claimed).await.unwrap());
+			let extracted = Attempt::Extracted {
+				text: "one".into(),
+				details: ExtractionDetails::default(),
+			};
+			let settled = tokio::time::timeout(
+				Duration::from_secs(30),
+				finish_claimed(outside, &store, &mut claimed, &tenant, extracted),
+			)
+			.await
+			.expect("the save must reach the database on a new root");
+			assert!(settled.unwrap());
+		})
+		.await;
+	}
+}

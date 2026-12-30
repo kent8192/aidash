@@ -7,6 +7,8 @@ use aidash_domain::agent_plugin::{
 	self, AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, PluginName, ServerName,
 	model_alias, schema_digest,
 };
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::{
 	authorization::Authorization,
 	domain::{Run, RunControlAction},
@@ -14,6 +16,11 @@ use aidash_server::{
 	harness::Harness,
 	registry::EntityRef,
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::mcp;
+use common::native_application as fixture;
 use common::*;
 use http::Method;
 use reinhardt::query::{
@@ -26,10 +33,6 @@ use std::sync::{
 	Arc, Mutex,
 	atomic::{AtomicBool, Ordering::SeqCst},
 };
-#[path = "support/fixtures.rs"]
-mod common;
-#[path = "support/mcp.rs"]
-mod mcp;
 
 const PLUGIN: &str = "acme-tools";
 const SERVER: &str = "docs";
@@ -187,11 +190,15 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 	tenant_root(&f, "acme").await;
 	if secret.is_some() {
 		let store = Arc::new(
-			aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
-				f.store.control_pool.clone(),
-				"11".repeat(32).into(),
-				vec![],
-			)
+			test_root(async |outside| {
+				aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+					outside,
+					f.store.control_pool.clone(),
+					"11".repeat(32).into(),
+					vec![],
+				)
+				.await
+			})
 			.await
 			.unwrap(),
 		);
@@ -212,33 +219,36 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.host_str()
 			.unwrap()
 			.to_owned();
-		service
-			.put(
-				"acme",
-				"docs-token",
-				aidash_application::tenant_secrets::Put {
-					expected_revision: 0,
-					value: Some(SECRET_VALUE.into()),
-					hosts: Some(vec![host]),
-				},
-				"fixture",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			service
+				.put(
+					outside,
+					"acme",
+					"docs-token",
+					aidash_application::tenant_secrets::Put {
+						expected_revision: 0,
+						value: Some(SECRET_VALUE.into()),
+						hosts: Some(vec![host]),
+					},
+					"fixture",
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		f.store.tenant_secrets = Some(service);
 		f.registry = f.registry.clone().with_tenant_secrets(true);
 		// HTTP routes resolve the runtime the application injects.
 		app.context.set_singleton(f.clone());
 	}
 	let deployment_administrator = &common::administrator_token(&f.store.pool).await;
-	let (status, snapshot) = request(
-		&app,
-		deployment_administrator,
-		"POST",
-		"/api/authorization/acme",
-		json!({"expected_revision":0,"bundle":policy}),
-	)
-	.await;
+	let (status, snapshot) = app
+		.post_as(
+			deployment_administrator,
+			"/api/authorization/acme",
+			json!({"expected_revision":0,"bundle":policy}),
+		)
+		.await;
 	assert_eq!(status, 200, "initial policy: {snapshot}");
 
 	// The copy is stored the way an import stores it; the Agent pins it by digest.
@@ -265,7 +275,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 
 	let lookup_digest = schema_digest(&mcp::schema());
 	let mut server_settings =
-		json!({"read_only":[{"name":"lookup","schema_digest":lookup_digest}]});
+		json!({"read_only":[{"name":"lookup","schema_digest":lookup_digest}],"exposure":"eager"});
 	if let Some(secret) = secret {
 		server_settings["secret"] = secret;
 	}
@@ -291,10 +301,8 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-		f.registry
-			.register(&tenant, serde_json::from_value(entry).unwrap())
-			.await
-			.unwrap();
+		crate::common::register_entry(&f.registry, &tenant, serde_json::from_value(entry).unwrap())
+			.await;
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			authorization
 				.set_catalog(
@@ -317,26 +325,20 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 
 	let token = common::subject_credential(&f.store, "acme", "alice").await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let (status, thread) = request(
-		&app,
-		&token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Plugin work","request":"Look it up, then update it","target_kind":"node",
+	let (status, thread) = app
+		.post_as(
+			&token,
+			"/api/threads",
+			json!({"title":"Plugin work","request":"Look it up, then update it","target_kind":"node",
 			"target":{"id":node,"version":"1"}}),
-	)
-	.await;
+		)
+		.await;
 	assert_eq!(status, 200, "{thread}");
 	// Threads work in the Node's shared default Scratch Space (ADR 0162),
 	// which exists before any Run reaches worker admission.
-	let (status, spaces) = request(
-		&app,
-		&token,
-		"GET",
-		&format!("/api/scratch-spaces?node={node}"),
-		json!(null),
-	)
-	.await;
+	let (status, spaces) = app
+		.get_as(&token, &format!("/api/scratch-spaces?node={node}"))
+		.await;
 	assert_eq!(status, 200, "{spaces}");
 	assert!(
 		spaces
@@ -346,16 +348,20 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.any(|space| space["is_default"] == true && space["node"] == node.as_str())
 	);
 	let task = &thread["task"];
-	let (status, claimed) = request(
-		&app,
-		&token,
-		"POST",
-		&format!("/api/tasks/{}/claim", task["id"].as_str().unwrap()),
-		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
-	)
-	.await;
+	let (status, claimed) = app
+		.post_as(
+			&token,
+			&format!("/api/tasks/{}/claim", task["id"].as_str().unwrap()),
+			json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{claimed}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	World {
 		f,
 		token,
@@ -374,22 +380,28 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 async fn step_until(harness: &Harness, world: &World, mut done: impl FnMut(&Run) -> bool) -> Run {
 	for _ in 0..60 {
 		harness.worker_once().await.unwrap();
-		let current = world
-			.f
-			.store
-			.run(&TEST_FIXTURE, world.run.id)
-			.await
-			.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			world
+				.f
+				.store
+				.run(outside, &TEST_FIXTURE, world.run.id)
+				.await
+		})
+		.await
+		.unwrap();
 		if done(&current) {
 			return current;
 		}
 	}
-	let current = world
-		.f
-		.store
-		.run(&TEST_FIXTURE, world.run.id)
-		.await
-		.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		world
+			.f
+			.store
+			.run(outside, &TEST_FIXTURE, world.run.id)
+			.await
+	})
+	.await
+	.unwrap();
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
@@ -399,16 +411,19 @@ async fn step_until(harness: &Harness, world: &World, mut done: impl FnMut(&Run)
 }
 
 async fn events(world: &World, kind: &str) -> Vec<Value> {
-	world
-		.f
-		.store
-		.events(&TEST_FIXTURE, 0, Some(world.run.thread_id), 1000)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|event| event.kind == kind)
-		.map(|event| event.data)
-		.collect()
+	test_root(async |outside| {
+		world
+			.f
+			.store
+			.events(outside, &TEST_FIXTURE, 0, Some(world.run.thread_id), 1000)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|event| event.kind == kind)
+	.map(|event| event.data)
+	.collect()
 }
 
 fn results(run: &Run) -> Vec<(String, Value)> {
@@ -458,12 +473,15 @@ impl Drop for WorkerTask {
 async fn wait_for_run(world: &World, mut done: impl FnMut(&Run) -> bool) -> Run {
 	tokio::time::timeout(std::time::Duration::from_secs(20), async {
 		loop {
-			let run = world
-				.f
-				.store
-				.run(&TEST_FIXTURE, world.run.id)
-				.await
-				.unwrap();
+			let run = aidash_server::database::test_root(async |outside| {
+				world
+					.f
+					.store
+					.run(outside, &TEST_FIXTURE, world.run.id)
+					.await
+			})
+			.await
+			.unwrap();
 			assert!(
 				run.causes.current_wait.is_none(),
 				"worker failed: {:?}",
@@ -556,9 +574,7 @@ async fn expire_worker_lease_and_admitted_approval(world: &World, approval: uuid
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_pins_the_plugin_tools_asks_before_the_tool_that_is_not_read_only_and_closes_its_sessions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	let harness = Harness {
@@ -590,14 +606,13 @@ async fn a_run_pins_the_plugin_tools_asks_before_the_tool_that_is_not_read_only_
 		[("lookup".to_owned(), json!({"q":"call 0"}))],
 		"nothing else ran before the decision"
 	);
-	let (status, inbox) = request(
-		&world.app,
-		&world.token,
-		"GET",
-		"/api/capabilities/approvals?state=pending&role=approver",
-		Value::Null,
-	)
-	.await;
+	let (status, inbox) = world
+		.app
+		.get_as(
+			&world.token,
+			"/api/capabilities/approvals?state=pending&role=approver",
+		)
+		.await;
 	assert_eq!(status, 200, "{inbox}");
 	let card = inbox["items"]
 		.as_array()
@@ -654,14 +669,10 @@ async fn a_run_pins_the_plugin_tools_asks_before_the_tool_that_is_not_read_only_
 		"both calls verify their pinned schemas on the retained session"
 	);
 	assert_eq!(world.mcp.sessions_issued(), 1);
-	let (_, all) = request(
-		&world.app,
-		&world.token,
-		"GET",
-		"/api/capabilities/approvals",
-		Value::Null,
-	)
-	.await;
+	let (_, all) = world
+		.app
+		.get_as(&world.token, "/api/capabilities/approvals")
+		.await;
 	assert_eq!(all["items"][0]["state"], "consumed", "{all}");
 	for offered in world.model.offered.lock().unwrap().iter() {
 		assert!(offered.contains(&alias("lookup")) && offered.contains(&alias("update")));
@@ -682,9 +693,7 @@ async fn a_run_pins_the_plugin_tools_asks_before_the_tool_that_is_not_read_only_
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_continues_without_the_tools_of_a_server_that_is_down_and_the_event_lists_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, true).await;
 	let harness = Harness {
@@ -729,9 +738,7 @@ async fn a_run_continues_without_the_tools_of_a_server_that_is_down_and_the_even
 #[tokio::test]
 async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 	#[case] recovers: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	*world.model.only_tool.lock().unwrap() = Some("lookup");
@@ -746,12 +753,15 @@ async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 	let finished = loop {
 		let step_started = chrono::Utc::now();
 		harness.worker_once().await.unwrap();
-		let current = world
-			.f
-			.store
-			.run(&TEST_FIXTURE, world.run.id)
-			.await
-			.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			world
+				.f
+				.store
+				.run(outside, &TEST_FIXTURE, world.run.id)
+				.await
+		})
+		.await
+		.unwrap();
 		if current.phase().as_str() == "COMPLETED" || current.control.as_str() == "PAUSED" {
 			break current;
 		}
@@ -852,7 +862,11 @@ async fn add_policy(world: &World, policy: Value) {
 	let authorization = Authorization {
 		pool: world.f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let mut bundle = serde_json::to_value(snapshot.bundle).unwrap();
 	bundle["policies"].as_array_mut().unwrap().push(policy);
 	authorization
@@ -869,20 +883,17 @@ async fn add_policy(world: &World, policy: Value) {
 #[rstest::rstest]
 #[tokio::test]
 async fn secret_readiness_reports_a_plugin_servers_shared_secret(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world_with(fixture, false, Some(json!({"name":"docs-token"}))).await;
 	let readiness = async || {
-		let (status, facts) = request(
-			&world.app,
-			&world.token,
-			"GET",
-			"/api/registry/research/1.0.0/secret-readiness",
-			json!(null),
-		)
-		.await;
+		let (status, facts) = world
+			.app
+			.get_as(
+				&world.token,
+				"/api/registry/research/1.0.0/secret-readiness",
+			)
+			.await;
 		assert_eq!(status, 200, "{facts}");
 		facts
 			.as_array()
@@ -896,10 +907,13 @@ async fn secret_readiness_reports_a_plugin_servers_shared_secret(
 	let ready = readiness().await;
 	let service = world.f.store.tenant_secrets.clone().unwrap();
 	let stored = service.get("acme", "docs-token").await.unwrap();
-	service
-		.delete("acme", "docs-token", stored.revision, "fixture")
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		service
+			.delete(outside, "acme", "docs-token", stored.revision, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let missing = readiness().await;
 
 	assert_eq!(ready["kind"], "agent_plugin_server");
@@ -914,9 +928,7 @@ async fn secret_readiness_reports_a_plugin_servers_shared_secret(
 #[rstest::rstest]
 #[tokio::test]
 async fn registering_an_agent_needs_secret_use_on_a_shared_plugin_server_secret(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world_with(fixture, false, Some(json!({"name":"docs-token"}))).await;
 	// alice may create Agents but may not use any Tenant Secret.
@@ -926,14 +938,10 @@ async fn registering_an_agent_needs_secret_use_on_a_shared_plugin_server_secret(
 			"actions":["secret.use"],"resources":{"kinds":["*"]}}),
 	)
 	.await;
-	let (status, stored) = request(
-		&world.app,
-		&world.token,
-		"GET",
-		"/api/registry/research/1.0.0",
-		json!(null),
-	)
-	.await;
+	let (status, stored) = world
+		.app
+		.get_as(&world.token, "/api/registry/research/1.0.0")
+		.await;
 	assert_eq!(status, 200, "{stored}");
 	let copy = |id: &str, owner: Option<&str>| {
 		let mut entry = json!({"id":id,"version":"1.0.0","kind":"agent",
@@ -1008,9 +1016,7 @@ async fn row_counts(world: &World) -> std::collections::BTreeMap<String, i64> {
 #[rstest::rstest]
 #[tokio::test]
 async fn attaching_lists_a_servers_tools_with_the_persons_own_secret_only_and_stores_nothing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Only the shared `docs-token` exists at first.
 	let world = world_with(
@@ -1027,14 +1033,10 @@ async fn attaching_lists_a_servers_tools_with_the_persons_own_secret_only_and_st
 	let before = row_counts(&world).await;
 
 	// Whatever the request says, the shared value is never sent.
-	let (shared_status, shared) = request(
-		&world.app,
-		&world.token,
-		"POST",
-		"/api/agent-plugins/tools",
-		list("any"),
-	)
-	.await;
+	let (shared_status, shared) = world
+		.app
+		.post_as(&world.token, "/api/agent-plugins/tools", list("any"))
+		.await;
 	assert_eq!(shared_status, 200, "{shared}");
 	assert_eq!(
 		shared,
@@ -1044,34 +1046,34 @@ async fn attaching_lists_a_servers_tools_with_the_persons_own_secret_only_and_st
 	let after_refusal = row_counts(&world).await;
 
 	// With a personal secret of that name, the listing carries it.
-	world
-		.f
-		.store
-		.tenant_secrets
-		.as_ref()
-		.unwrap()
-		.put_owned(
-			"acme",
-			Some("alice"),
-			"docs-token",
-			aidash_application::tenant_secrets::Put {
-				expected_revision: 0,
-				value: Some(PERSONAL_VALUE.into()),
-				hosts: Some(vec!["127.0.0.1".into()]),
-			},
-			"alice",
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		world
+			.f
+			.store
+			.tenant_secrets
+			.as_ref()
+			.unwrap()
+			.put_owned(
+				outside,
+				"acme",
+				Some("alice"),
+				"docs-token",
+				aidash_application::tenant_secrets::Put {
+					expected_revision: 0,
+					value: Some(PERSONAL_VALUE.into()),
+					hosts: Some(vec!["127.0.0.1".into()]),
+				},
+				"alice",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let with_personal = row_counts(&world).await;
-	let (status, listed) = request(
-		&world.app,
-		&world.token,
-		"POST",
-		"/api/agent-plugins/tools",
-		list("any"),
-	)
-	.await;
+	let (status, listed) = world
+		.app
+		.post_as(&world.token, "/api/agent-plugins/tools", list("any"))
+		.await;
 	let after_listing = row_counts(&world).await;
 
 	assert_eq!(status, 200, "{listed}");
@@ -1097,14 +1099,10 @@ async fn attaching_lists_a_servers_tools_with_the_persons_own_secret_only_and_st
 	};
 	assert_eq!(stored(before), stored(after_refusal));
 	assert_eq!(stored(with_personal), stored(after_listing));
-	let (status, stored) = request(
-		&world.app,
-		&world.token,
-		"GET",
-		"/api/registry/research/1.0.0",
-		json!(null),
-	)
-	.await;
+	let (status, stored) = world
+		.app
+		.get_as(&world.token, "/api/registry/research/1.0.0")
+		.await;
 	assert_eq!(status, 200, "{stored}");
 	assert_eq!(
 		stored["config"]["agent_plugin_settings"][PLUGIN][SERVER]["read_only"],
@@ -1118,15 +1116,17 @@ async fn attaching_lists_a_servers_tools_with_the_persons_own_secret_only_and_st
 #[rstest::rstest]
 #[tokio::test]
 async fn listing_a_plugin_servers_tools_needs_registry_create_on_agents(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	let authorization = Authorization {
 		pool: world.f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let mut bundle = serde_json::to_value(snapshot.bundle).unwrap();
 	bundle["subjects"]["bob"] = json!({"kind":"user"});
 	bundle["policies"]
@@ -1146,14 +1146,14 @@ async fn listing_a_plugin_servers_tools_needs_registry_create_on_agents(
 		.unwrap();
 	let bob = common::subject_credential(&world.f.store, "acme", "bob").await;
 
-	let (status, body) = request(
-		&world.app,
-		&bob,
-		"POST",
-		"/api/agent-plugins/tools",
-		json!({"digest": world.digest, "server": SERVER}),
-	)
-	.await;
+	let (status, body) = world
+		.app
+		.post_as(
+			&bob,
+			"/api/agent-plugins/tools",
+			json!({"digest": world.digest, "server": SERVER}),
+		)
+		.await;
 
 	assert_eq!(status, 403, "{body}");
 	assert_eq!(world.mcp.request_count(), 0);
@@ -1165,9 +1165,7 @@ async fn listing_a_plugin_servers_tools_needs_registry_create_on_agents(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_server_without_oauth_receives_the_named_secret_in_its_header_on_every_request(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world_with(
 		fixture,
@@ -1201,9 +1199,7 @@ async fn a_server_without_oauth_receives_the_named_secret_in_its_header_on_every
 #[rstest::rstest]
 #[tokio::test]
 async fn a_required_personal_secret_the_person_lacks_leaves_the_server_out_without_a_request(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Only the shared `docs-token` exists; the definition refuses it.
 	let world = world_with(
@@ -1241,9 +1237,7 @@ async fn a_required_personal_secret_the_person_lacks_leaves_the_server_out_witho
 #[case::pause_subject_management(Some("management"), false, RunControlAction::Pause)]
 #[tokio::test]
 async fn a_paused_or_cancelled_run_ends_its_retained_sessions_after_control_commits(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 	#[case] endpoint: Option<&str>,
 	#[case] administrator: bool,
 	#[case] action: RunControlAction,
@@ -1290,14 +1284,14 @@ async fn a_paused_or_cancelled_run_ends_its_retained_sessions_after_control_comm
 				serde_json::from_str(&text).unwrap_or(Value::String(text)),
 			)
 		} else {
-			request(
-				&world.app,
-				&world.token,
-				"POST",
-				&format!("/api/executions/{}/{endpoint}", world.run.id),
-				json!({"action":action}),
-			)
-			.await
+			world
+				.app
+				.post_as(
+					&world.token,
+					&format!("/api/executions/{}/{endpoint}", world.run.id),
+					json!({"action":action}),
+				)
+				.await
 		};
 		assert_eq!(status, 200, "{body}");
 	} else {
@@ -1311,12 +1305,15 @@ async fn a_paused_or_cancelled_run_ends_its_retained_sessions_after_control_comm
 	if action == RunControlAction::Cancel {
 		step_until(&harness, &world, |run| run.phase().as_str() == "CANCELLED").await;
 	}
-	let controlled = world
-		.f
-		.store
-		.run(&TEST_FIXTURE, world.run.id)
-		.await
-		.unwrap();
+	let controlled = aidash_server::database::test_root(async |outside| {
+		world
+			.f
+			.store
+			.run(outside, &TEST_FIXTURE, world.run.id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(controlled.control, action.control());
 	// A pause runs no worker: control must close the quiet retained session itself.
 	for _ in 0..50 {
@@ -1339,9 +1336,7 @@ async fn a_paused_or_cancelled_run_ends_its_retained_sessions_after_control_comm
 #[rstest::rstest]
 #[tokio::test]
 async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_sampling_request_once(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	use aidash_domain::{RunState, WaitingState};
 	let world = world(fixture, false).await;
@@ -1362,25 +1357,24 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	};
 	assert_eq!(world.mcp.calls().len(), 1);
 	assert!(world.model.sampling.lock().unwrap().is_empty());
-	let (status, value) = request(
-		&world.app,
-		&world.token,
-		"POST",
-		&format!("/api/human-requests/{request_id}/answer"),
-		json!({"action":"accept","content":{"label":"ok"}}),
-	)
-	.await;
+	let (status, value) = world
+		.app
+		.post_as(
+			&world.token,
+			&format!("/api/human-requests/{request_id}/answer"),
+			json!({"action":"accept","content":{"label":"ok"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{value}");
 	let waiting = step_until(&harness, &world, |run| awaited_tool_call(run).is_some()).await;
 	let (sampling, _) = awaited_tool_call(&waiting).unwrap();
-	let (_, inbox) = request(
-		&world.app,
-		&world.token,
-		"GET",
-		"/api/capabilities/approvals?state=pending&role=approver",
-		Value::Null,
-	)
-	.await;
+	let (_, inbox) = world
+		.app
+		.get_as(
+			&world.token,
+			"/api/capabilities/approvals?state=pending&role=approver",
+		)
+		.await;
 	let card = inbox["items"]
 		.as_array()
 		.unwrap()
@@ -1391,7 +1385,7 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	assert_eq!(card["sampling"]["system_prompt"], "sampling-only-system");
 	assert_eq!(card["sampling"]["max_tokens"], 32);
 	assert_eq!(world.mcp.calls().len(), 1);
-	let (status, value) = request(&world.app, &world.token, "POST", &format!("/api/capabilities/approvals/{sampling}/decide"), json!({"idempotency_key":uuid::Uuid::new_v4(),"expected_revision":card["revision"],"choice":"allow_run","targets":card["targets"],"expires_at":chrono::Utc::now()+chrono::Duration::minutes(10)})).await;
+	let (status, value) = world.app.post_as(&world.token, &format!("/api/capabilities/approvals/{sampling}/decide"), json!({"idempotency_key":uuid::Uuid::new_v4(),"expected_revision":card["revision"],"choice":"allow_run","targets":card["targets"],"expires_at":chrono::Utc::now()+chrono::Duration::minutes(10)})).await;
 	assert_eq!(status, 200, "{value}");
 	let after = step_until(&harness, &world, |run| {
 		awaited_tool_call(run).is_some() && results(run).len() == 1
@@ -1650,14 +1644,13 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	let mut seen_stints = std::collections::BTreeSet::new();
 	let mut seen = std::collections::BTreeSet::new();
 	for (offset, expected_calls) in [(0, 100), (100, 4), (200, 0)] {
-		let (status, page) = request(
-			&world.app,
-			&world.token,
-			"GET",
-			&format!("/api/executions/{}?offset={offset}", world.run.id),
-			Value::Null,
-		)
-		.await;
+		let (status, page) = world
+			.app
+			.get_as(
+				&world.token,
+				&format!("/api/executions/{}?offset={offset}", world.run.id),
+			)
+			.await;
 		assert_eq!(status, 200, "{page}");
 		let stints = page["stints"].as_array().unwrap();
 		let calls: Vec<_> = stints
@@ -1694,7 +1687,7 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	// Each cursor can be advanced by itself. Equal timestamps within both
 	// streams exercise the ID tie-breaker at the page boundary.
 	let path = format!("/api/executions/{}", world.run.id);
-	let (status, first) = request(&world.app, &world.token, "GET", &path, Value::Null).await;
+	let (status, first) = world.app.get_as(&world.token, &path).await;
 	assert_eq!(status, 200, "{first}");
 	let mut cursor_calls = std::collections::BTreeSet::new();
 	let mut cursor_stints = std::collections::BTreeSet::new();
@@ -1717,14 +1710,10 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 			let cursor = first[next].as_str().unwrap();
 			let cursor =
 				percent_encoding::utf8_percent_encode(cursor, percent_encoding::NON_ALPHANUMERIC);
-			let (status, page) = request(
-				&world.app,
-				&world.token,
-				"GET",
-				&format!("{path}?{parameter}={cursor}"),
-				Value::Null,
-			)
-			.await;
+			let (status, page) = world
+				.app
+				.get_as(&world.token, &format!("{path}?{parameter}={cursor}"))
+				.await;
 			assert_eq!(status, 200, "{page}");
 			assert!(page.get("next_stints_after").is_none());
 			assert!(page.get("next_model_calls_after").is_none());
@@ -1759,9 +1748,7 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 #[rstest::rstest]
 #[tokio::test]
 async fn new_user_input_during_a_modern_wait_does_not_discard_the_admitted_call(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	use aidash_domain::{RunState, WaitingState};
 	let world = world(fixture, false).await;
@@ -1776,28 +1763,34 @@ async fn new_user_input_during_a_modern_wait_does_not_discard_the_admitted_call(
 	let WaitingState::Human { request_id, .. } = wait.as_ref() else {
 		unreachable!()
 	};
-	let limit = world.f.run_message_limit(&waiting).await.unwrap();
-	world
-		.f
-		.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			waiting.id,
-			"human",
-			"Follow-up while waiting",
-			"during-mcp-wait",
-			limit,
-		)
+	let limit = test_root(async |outside| world.f.run_message_limit(outside, &waiting).await)
 		.await
 		.unwrap();
-	let (status, response) = request(
-		&world.app,
-		&world.token,
-		"POST",
-		&format!("/api/human-requests/{request_id}/answer"),
-		json!({"action":"decline"}),
-	)
-	.await;
+	test_root(async |outside| {
+		world
+			.f
+			.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				waiting.id,
+				"human",
+				"Follow-up while waiting",
+				"during-mcp-wait",
+				limit,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let (status, response) = world
+		.app
+		.post_as(
+			&world.token,
+			&format!("/api/human-requests/{request_id}/answer"),
+			json!({"action":"decline"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{response}");
 	let after = step_until(&harness, &world, |run| !results(run).is_empty()).await;
 	let calls = world.mcp.requests("tools/call");
@@ -1815,9 +1808,7 @@ async fn new_user_input_during_a_modern_wait_does_not_discard_the_admitted_call(
 #[case::provider_unavailable("allow_once", "mcp_sampling_failed", 1)]
 #[tokio::test]
 async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 	#[case] choice: &str,
 	#[case] error: &str,
 	#[case] sample_requests: usize,
@@ -1830,14 +1821,13 @@ async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 	};
 	let waiting = step_until(&harness, &world, |run| awaited_tool_call(run).is_some()).await;
 	let (approval, _) = awaited_tool_call(&waiting).unwrap();
-	let (_, inbox) = request(
-		&world.app,
-		&world.token,
-		"GET",
-		"/api/capabilities/approvals?state=pending&role=approver",
-		Value::Null,
-	)
-	.await;
+	let (_, inbox) = world
+		.app
+		.get_as(
+			&world.token,
+			"/api/capabilities/approvals?state=pending&role=approver",
+		)
+		.await;
 	let card = inbox["items"]
 		.as_array()
 		.unwrap()
@@ -1845,7 +1835,7 @@ async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 		.find(|item| item["id"] == json!(approval))
 		.unwrap();
 	assert_eq!(card["kind"], "sampling");
-	let (status, value) = request(&world.app, &world.token, "POST", &format!("/api/capabilities/approvals/{approval}/decide"), json!({"idempotency_key":uuid::Uuid::new_v4(),"expected_revision":card["revision"],"choice":choice})).await;
+	let (status, value) = world.app.post_as(&world.token, &format!("/api/capabilities/approvals/{approval}/decide"), json!({"idempotency_key":uuid::Uuid::new_v4(),"expected_revision":card["revision"],"choice":choice})).await;
 	assert_eq!(status, 200, "{value}");
 	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
 	assert_eq!(results(&after)[0].1["error"]["code"], error);
@@ -1874,9 +1864,7 @@ async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_invalid_sampling_message_never_opens_an_approval_or_reaches_the_provider(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	world.mcp.modern_inputs(json!({"sample":{
@@ -1908,9 +1896,7 @@ async fn an_invalid_sampling_message_never_opens_an_approval_or_reaches_the_prov
 #[rstest::rstest]
 #[tokio::test]
 async fn state_only_modern_rounds_exhaust_the_continuation_limit_without_resetting_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	world.mcp.modern_inputs(json!({}));
@@ -1939,9 +1925,7 @@ async fn state_only_modern_rounds_exhaust_the_continuation_limit_without_resetti
 #[tokio::test]
 async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	#[case] modern_sampling: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	use aidash_application::ports::tools::PluginSessions;
 	use aidash_domain::{RunState, WaitingState};
@@ -1978,14 +1962,14 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 		};
 		// This earlier wait must remain charged when a live callback replaces the input.
 		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-		let (status, response) = request(
-			&world.app,
-			&world.token,
-			"POST",
-			&format!("/api/human-requests/{request_id}/answer"),
-			json!({"action":"accept","content":{"label":"ok"}}),
-		)
-		.await;
+		let (status, response) = world
+			.app
+			.post_as(
+				&world.token,
+				&format!("/api/human-requests/{request_id}/answer"),
+				json!({"action":"accept","content":{"label":"ok"}}),
+			)
+			.await;
 		assert_eq!(status, 200, "{response}");
 	}
 
@@ -2028,14 +2012,13 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 
 	if modern_sampling {
 		let (approval, _) = awaited_tool_call(&waiting).unwrap();
-		let (status, inbox) = request(
-			&world.app,
-			&world.token,
-			"GET",
-			"/api/capabilities/approvals?state=pending&role=approver",
-			Value::Null,
-		)
-		.await;
+		let (status, inbox) = world
+			.app
+			.get_as(
+				&world.token,
+				"/api/capabilities/approvals?state=pending&role=approver",
+			)
+			.await;
 		assert_eq!(status, 200, "{inbox}");
 		let card = inbox["items"]
 			.as_array()
@@ -2044,7 +2027,7 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 			.find(|card| card["id"] == json!(approval))
 			.unwrap();
 		assert_eq!(card["kind"], "sampling");
-		let (status, response) = request(&world.app, &world.token, "POST", &format!("/api/capabilities/approvals/{approval}/decide"), json!({"idempotency_key":uuid::Uuid::new_v4(),"expected_revision":card["revision"],"choice":"allow_run","targets":card["targets"],"expires_at":chrono::Utc::now()+chrono::Duration::minutes(10)})).await;
+		let (status, response) = world.app.post_as(&world.token, &format!("/api/capabilities/approvals/{approval}/decide"), json!({"idempotency_key":uuid::Uuid::new_v4(),"expected_revision":card["revision"],"choice":"allow_run","targets":card["targets"],"expires_at":chrono::Utc::now()+chrono::Duration::minutes(10)})).await;
 		assert_eq!(status, 200, "{response}");
 	} else {
 		let RunState::Waiting(wait) = &waiting.state else {
@@ -2053,14 +2036,14 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 		let WaitingState::Human { request_id, .. } = wait.as_ref() else {
 			unreachable!()
 		};
-		let (status, response) = request(
-			&world.app,
-			&world.token,
-			"POST",
-			&format!("/api/human-requests/{request_id}/answer"),
-			json!({"action":"accept","content":{"label":"ok"}}),
-		)
-		.await;
+		let (status, response) = world
+			.app
+			.post_as(
+				&world.token,
+				&format!("/api/human-requests/{request_id}/answer"),
+				json!({"action":"accept","content":{"label":"ok"}}),
+			)
+			.await;
 		assert_eq!(status, 200, "{response}");
 	}
 
@@ -2132,14 +2115,14 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	);
 
 	let confirmed = json!({"effect":"verified original send"});
-	let (status, response) = request(
-		&world.app,
-		&world.token,
-		"POST",
-		&format!("/api/human-requests/{request_id}/answer"),
-		json!({"result":confirmed}),
-	)
-	.await;
+	let (status, response) = world
+		.app
+		.post_as(
+			&world.token,
+			&format!("/api/human-requests/{request_id}/answer"),
+			json!({"result":confirmed}),
+		)
+		.await;
 	assert_eq!(status, 200, "{response}");
 	// Commit reconciliation, then stop at the separate durable step before the
 	// logical tool result is consumed. An empty recovery pass may first wrap
@@ -2158,7 +2141,8 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	assert_eq!(completed.input, expected_input);
 	assert_eq!(
 		completed.result,
-		Some(json!({"outcome":"complete","data":confirmed}))
+		// A person's answer is a result Aidash typed itself, not a transport round.
+		Some(json!({"status":"done","data":confirmed}))
 	);
 	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
 	assert_eq!(results(&after), vec![(alias("update"), confirmed)]);
@@ -2183,9 +2167,7 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 #[rstest::rstest]
 #[tokio::test]
 async fn thread_api_binds_a_selected_existing_scratch_space(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -2195,25 +2177,25 @@ async fn thread_api_binds_a_selected_existing_scratch_space(
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	// A person creates a named space and selects it when opening a Thread
 	// (ADR 0162).
-	let (status, space) = request(
-		&world.app,
-		&world.token,
-		"POST",
-		"/api/scratch-spaces",
-		json!({"node":node,"name":"Plugin work"}),
-	)
-	.await;
+	let (status, space) = world
+		.app
+		.post_as(
+			&world.token,
+			"/api/scratch-spaces",
+			json!({"node":node,"name":"Plugin work"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{space}");
 	let selected: uuid::Uuid = serde_json::from_value(space["id"].clone()).unwrap();
-	let (status, thread) = request(
-		&world.app,
-		&world.token,
-		"POST",
-		"/api/threads",
-		json!({"title":"Reuse","request":"Reuse the selected space","scratch_space_id":selected,
+	let (status, thread) = world
+		.app
+		.post_as(
+			&world.token,
+			"/api/threads",
+			json!({"title":"Reuse","request":"Reuse the selected space","scratch_space_id":selected,
 			"target_kind":"node","target":{"id":node,"version":"1"}}),
-	)
-	.await;
+		)
+		.await;
 	assert_eq!(status, 200, "{thread}");
 	let id: uuid::Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
 	let query = Query::select()
@@ -2234,20 +2216,14 @@ async fn thread_api_binds_a_selected_existing_scratch_space(
 #[rstest::rstest]
 #[tokio::test]
 async fn default_space_wipe_requires_confirmation_of_the_claimed_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let (status, spaces) = request(
-		&world.app,
-		&world.token,
-		"GET",
-		&format!("/api/scratch-spaces?node={node}"),
-		Value::Null,
-	)
-	.await;
+	let (status, spaces) = world
+		.app
+		.get_as(&world.token, &format!("/api/scratch-spaces?node={node}"))
+		.await;
 	assert_eq!(status, 200, "{spaces}");
 	let space = spaces
 		.as_array()
@@ -2258,38 +2234,34 @@ async fn default_space_wipe_requires_confirmation_of_the_claimed_task(
 	let path = format!("/api/scratch-spaces/{}", space["id"].as_str().unwrap());
 	let clear = format!("{path}/clear");
 	let generation = space["wipe_generation"].as_i64().unwrap();
-	let (status, denied) = request(&world.app, &world.token, "POST", &clear, json!({})).await;
+	let (status, denied) = world.app.post_as(&world.token, &clear, json!({})).await;
 	assert_eq!(status, 403, "{denied}");
 	add_policy(&world, json!({"id":"clear-node-space","effect":"allow","subjects":{"ids":["alice"]},"actions":["node.administer"],"resources":{"kinds":["node"]}})).await;
-	let (status, preview) = request(&world.app, &world.token, "POST", &clear, json!({})).await;
+	let (status, preview) = world.app.post_as(&world.token, &clear, json!({})).await;
 	assert_eq!(status, 200, "{preview}");
 	assert_eq!(
 		preview,
 		json!({"sent":false,"running_tasks":[world.run.task_id]})
 	);
-	let (status, stale) = request(
-		&world.app,
-		&world.token,
-		"POST",
-		&clear,
-		json!({"confirmed_tasks":[]}),
-	)
-	.await;
+	let (status, stale) = world
+		.app
+		.post_as(&world.token, &clear, json!({"confirmed_tasks":[]}))
+		.await;
 	assert_eq!(status, 409, "{stale}");
-	let (status, unchanged) = request(&world.app, &world.token, "GET", &path, Value::Null).await;
+	let (status, unchanged) = world.app.get_as(&world.token, &path).await;
 	assert_eq!(status, 200, "{unchanged}");
 	assert_eq!(unchanged["wipe_generation"], generation);
-	let (status, sent) = request(
-		&world.app,
-		&world.token,
-		"POST",
-		&clear,
-		json!({"confirmed_tasks":preview["running_tasks"]}),
-	)
-	.await;
+	let (status, sent) = world
+		.app
+		.post_as(
+			&world.token,
+			&clear,
+			json!({"confirmed_tasks":preview["running_tasks"]}),
+		)
+		.await;
 	assert_eq!(status, 200, "{sent}");
 	assert_eq!(sent["sent"], true);
-	let (status, pending) = request(&world.app, &world.token, "GET", &path, Value::Null).await;
+	let (status, pending) = world.app.get_as(&world.token, &path).await;
 	assert_eq!(status, 200, "{pending}");
 	assert_eq!(pending["wipe_generation"], generation + 1);
 	assert_eq!(pending["state"], "active");

@@ -2,7 +2,9 @@
 //! makes an unintended attempt observable without contacting a Runner.
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+use crate::database::test_root;
 use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
 use std::time::Duration;
 
@@ -152,7 +154,7 @@ async fn drive_job_releases_its_claim_connection_before_reading_the_run(database
 		.expect("Drive job waited for its own connection")
 		.unwrap();
 	let job = saved(&database, id).await;
-	assert_eq!(job.state, "failed");
+	assert_eq!(job.state.as_str(), "failed");
 	let result: Value = serde_json::from_str(&job.result.unwrap()).unwrap();
 	assert_eq!(result["job_id"], json!(id));
 	assert_eq!(result["error_code"], "not_found");
@@ -177,7 +179,7 @@ async fn drive_job_rechecks_due_time_after_another_worker_defers(database: Datab
 		"stale scan ran the job: {outcome:?}"
 	);
 	let job = saved(&database, id).await;
-	assert_eq!(job.state, "pending");
+	assert_eq!(job.state.as_str(), "pending");
 	assert!(job.result.is_none());
 	assert_eq!(job.attempts, 1);
 }
@@ -252,8 +254,8 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 		.await
 		.unwrap()
 		.unwrap();
-	assert_eq!(saved(&database, busy).await.state, "pending");
-	assert_eq!(saved(&database, independent).await.state, "failed");
+	assert_eq!(saved(&database, busy).await.state.as_str(), "pending");
+	assert_eq!(saved(&database, independent).await.state.as_str(), "failed");
 	held.rollback().await.unwrap();
 
 	let row = db::select("drive_jobs", TENANT)
@@ -268,7 +270,7 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 	assert_eq!(attempt.unwrap(), None);
 	assert_eq!(saved(&database, busy).await.attempts, 0);
 	tick(&store).await.unwrap();
-	assert_eq!(saved(&database, busy).await.state, "failed");
+	assert_eq!(saved(&database, busy).await.state.as_str(), "failed");
 }
 
 async fn heartbeat(store: &Store, owner: &mut Claim<'_>) -> Result<()> {
@@ -408,7 +410,7 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	.await;
 	assert!(matches!(transient, Err(Error::Unavailable(_))));
 	let deferred = saved(&database, id).await;
-	assert_eq!(deferred.state, "pending");
+	assert_eq!(deferred.state.as_str(), "pending");
 	assert_eq!(deferred.attempts, 1);
 	assert!(deferred.result.is_none());
 	assert!(
@@ -432,12 +434,12 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	})
 	.await;
 	assert!(matches!(waiting, Err(Error::Conflict(_))), "{waiting:?}");
-	assert_eq!(saved(&database, id).await.state, "pending");
+	assert_eq!(saved(&database, id).await.state.as_str(), "pending");
 	expire(&database, id).await;
 	let failure = process_test(&restarted, TENANT, id).await.unwrap().unwrap();
 	assert_eq!(failure["error_code"], "not_found");
 	let terminal = saved(&database, id).await;
-	assert_eq!(terminal.state, "failed");
+	assert_eq!(terminal.state.as_str(), "failed");
 	assert_eq!(
 		serde_json::from_str::<Value>(&terminal.result.unwrap()).unwrap(),
 		failure
@@ -484,10 +486,13 @@ async fn conductor(store: &Store) -> (Run, Uuid) {
 		conductor::VERSION,
 	)
 	.await;
-	let credential = Authorization {
-		pool: store.pool.clone(),
-	}
-	.issue_credential(TENANT, "alice", 3600, "fixture")
+	let credential = test_root(async |outside| {
+		Authorization {
+			pool: store.pool.clone(),
+		}
+		.issue_credential(outside, TENANT, "alice", 3600, "fixture")
+		.await
+	})
 	.await
 	.unwrap();
 	let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -565,7 +570,12 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 		.unwrap(),
 		None
 	);
-	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
+	assert!(
+		test_root(async |outside| store.run_inputs(outside, &scope, root.id).await)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 
 	let receiver = root.id;
 	let blocked = while_held(
@@ -590,8 +600,13 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	.await
 	.unwrap_err();
 	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
-	assert_eq!(saved(&database, job.id).await.state, "pending");
-	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
+	assert_eq!(saved(&database, job.id).await.state.as_str(), "pending");
+	assert!(
+		test_root(async |outside| store.run_inputs(outside, &scope, root.id).await)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 
 	let failure = with_outside(async |outside| {
 		owner
@@ -616,7 +631,9 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 		.unwrap(),
 		None
 	);
-	let notices = store.run_inputs(&scope, root.id).await.unwrap();
+	let notices = test_root(async |outside| store.run_inputs(outside, &scope, root.id).await)
+		.await
+		.unwrap();
 	assert_eq!(notices.len(), 1);
 	assert_eq!(
 		notices[0].idempotency_key,
@@ -626,7 +643,7 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 			job.id
 		)
 	);
-	assert_eq!(saved(&database, job.id).await.state, "failed");
+	assert_eq!(saved(&database, job.id).await.state.as_str(), "failed");
 }
 
 struct Publication {
@@ -672,7 +689,13 @@ impl Publication {
 			tenant_id: Some(TENANT.into()),
 		};
 		let scope = TenancyScope::tenant(TENANT).unwrap();
-		crate::apps::execution::repositories::task_pods::ensure_base(&store, TENANT, space).await;
+		test_root(async |outside| {
+			crate::apps::execution::repositories::task_pods::ensure_base(
+				outside, &store, TENANT, space,
+			)
+			.await
+		})
+		.await;
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let placement = crate::apps::execution::repositories::task_pods::place(
 			&store,
@@ -867,11 +890,14 @@ impl Publication {
 				.unwrap()
 		})
 		.await;
-		self.store
-			.capabilities
-			.reap_transfers(&self.store.pool, None, Duration::from_secs(30))
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			self.store
+				.capabilities
+				.reap_transfers(outside, &self.store.pool, None, Duration::from_secs(30))
+				.await
+		})
+		.await
+		.unwrap();
 		reaped
 	}
 
@@ -965,6 +991,22 @@ impl Publication {
 async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFuture) {
 	let database = database.await;
 	let f = Publication::new(&database).await;
+	let metadata = f.run.metadata();
+	let poll = async || {
+		with_outside(async |outside| {
+			crate::apps::identity::services::execution::with_run_access(
+				outside,
+				&f.store,
+				&metadata,
+				false,
+				async |access| status(access, &f.run, f.id).await,
+			)
+			.await
+		})
+		.await
+		.unwrap()
+		.unwrap()
+	};
 	let (first, first_token, until) = with_outside(async |outside| {
 		ownership::claim(outside, &f.store, TENANT, f.id)
 			.await
@@ -991,6 +1033,10 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	.unwrap_err();
 	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
 	assert_eq!(f.inspect().await, (0, vec![]));
+	assert_eq!(
+		poll().await,
+		json!({"status":"pending","job_id":f.id,"copied":0,"total":1})
+	);
 
 	expire(&database, f.id).await;
 	let (next, next_token, deadline) = with_outside(async |outside| {
@@ -1026,28 +1072,18 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 		None
 	);
 	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
-	assert_eq!(saved(&database, f.id).await.state, "pending");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "pending");
+	assert_eq!(
+		poll().await,
+		json!({"status":"pending","job_id":f.id,"copied":1,"total":1})
+	);
 
 	let receipt = f.publish(&staging, &mut active).await.unwrap();
 	assert_eq!(receipt["status"], "published");
 	assert_eq!(receipt["version"]["version"], 1);
 	assert_eq!(f.inspect().await, (1, vec![]));
 	assert_eq!(process_test(&f.store, TENANT, f.id).await.unwrap(), None);
-	let metadata = f.run.metadata();
-	let polled = with_outside(async |outside| {
-		crate::apps::identity::services::execution::with_run_access(
-			outside,
-			&f.store,
-			&metadata,
-			false,
-			async |access| status(access, &f.run, f.id).await,
-		)
-		.await
-	})
-	.await
-	.unwrap()
-	.unwrap();
-	assert_eq!(polled, receipt);
+	assert_eq!(poll().await, receipt);
 	assert_eq!(f.inspect().await, (1, vec![]));
 }
 
@@ -1174,7 +1210,7 @@ async fn drive_job_rechecks_permission_after_upload_before_adoption(database: Da
 		.unwrap()
 		.unwrap();
 	assert_eq!(result["error_code"], "forbidden");
-	assert_eq!(saved(&database, f.id).await.state, "failed");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "failed");
 }
 
 #[rstest::rstest]
@@ -1212,7 +1248,7 @@ async fn drive_job_cancel_stops_renewal_and_restart_cleans_staged_refs(database:
 	tick(&f.store).await.unwrap();
 	assert_eq!(f.inspect().await, (0, vec![]));
 	let job = saved(&database, f.id).await;
-	assert_eq!(job.state, "failed");
+	assert_eq!(job.state.as_str(), "failed");
 	let result: Value = serde_json::from_str(&job.result.unwrap()).unwrap();
 	assert_eq!(result["error_code"], "conflict");
 }
@@ -1251,7 +1287,7 @@ async fn drive_job_control_change_fences_a_plan_without_dependencies(database: D
 		.unwrap();
 	assert_eq!(result["error_code"], "conflict");
 	assert_eq!(f.inspect().await, (0, vec![]));
-	assert_eq!(saved(&database, f.id).await.state, "failed");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "failed");
 	// The durable job already records this failure, so the Run must not count it again.
 	assert_eq!(result["job_id"], json!(f.id));
 	let receipt: aidash_domain::tool::receipts::PublishReceipt =
@@ -1397,7 +1433,7 @@ async fn drive_job_reconcile_recovers_uploaded_and_reclaims_interrupted_staging(
 	assert_eq!(rows.len(), 1);
 	assert_eq!(rows[0].id, uploaded_res.id);
 	assert_eq!(rows[0].owner_token, second_token);
-	assert_eq!(rows[0].state, "uploaded");
+	assert_eq!(rows[0].state.as_str(), "uploaded");
 
 	let recovered = staging::Reservation {
 		id: rows[0].id,
@@ -1513,23 +1549,17 @@ async fn drive_job_active_staging_reservation_protects_blob_from_gc(database: Da
 
 	assert!(!f.collect(&digest).await, "a live reservation keeps it");
 
-	let intents = f._directory.path().join(".intents");
-	tokio::fs::create_dir_all(&intents).await.unwrap();
-	tokio::fs::write(
-		intents.join(res.id.to_string()),
-		json!({"id": res.id, "tenant": TENANT, "digest": digest}).to_string(),
-	)
-	.await
-	.unwrap();
-	let mut cursor = None;
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			f.store
-				.capabilities
-				.reconcile_orphan_batch(outside, &f.store.pool, &mut cursor)
-				.await
-		},
-	))
+	with_outside(async |outside| {
+		f.store
+			.capabilities
+			.reap_transfers(
+				outside,
+				&f.store.pool,
+				None,
+				std::time::Duration::from_secs(10),
+			)
+			.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(f.upload_rows(res.id).await.len(), 1);
@@ -1666,7 +1696,7 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 		.await,
 		Err(Error::Unavailable(_))
 	));
-	assert_eq!(f.staging_rows().await[0].state, "reserved");
+	assert_eq!(f.staging_rows().await[0].state.as_str(), "reserved");
 	assert_eq!(f.staging_rows().await[0].owner_token, second_token);
 	assert!(matches!(
 		with_outside(async |outside| {
@@ -1675,7 +1705,7 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 					outside,
 					&old_owner,
 					&[f.digest.as_str()],
-					&[old_res.clone()],
+					std::slice::from_ref(&old_res),
 				)
 				.await
 		})
@@ -1701,7 +1731,7 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 		None
 	);
 	assert_eq!(f.inspect().await, (0, vec![]));
-	assert_eq!(saved(&database, f.id).await.state, "pending");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "pending");
 
 	let new_key = new_owner.lease_key();
 	with_outside(async |outside| {
@@ -1716,7 +1746,7 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 				outside,
 				&new_owner,
 				&[f.digest.as_str()],
-				&[new_res.clone()],
+				std::slice::from_ref(&new_res),
 			)
 			.await
 			.unwrap()
@@ -1939,7 +1969,12 @@ async fn drive_job_upload_runs_without_an_open_db_transaction(database: Database
 	assert!(observed.load(Ordering::SeqCst));
 	with_outside(async |outside| {
 		staging
-			.adopt(outside, &owner, &[digest.as_str()], &[res.clone()])
+			.adopt(
+				outside,
+				&owner,
+				&[digest.as_str()],
+				std::slice::from_ref(&res),
+			)
 			.await
 			.unwrap()
 	})
@@ -1998,7 +2033,7 @@ async fn drive_job_transfers_of_one_claim_take_turns_and_survive_a_retry(databas
 		f.staging_rows()
 			.await
 			.iter()
-			.all(|row| row.state == "uploaded")
+			.all(|row| row.state.as_str() == "uploaded")
 	);
 
 	// Settling only expires the uploads, so the next claim never waits for them.
@@ -2077,4 +2112,274 @@ async fn drive_job_reservation_counts_what_the_tenant_already_keeps(database: Da
 	assert!(matches!(reserve(20, false).await, Err(Error::Conflict(_))));
 	assert!(f.staging_rows().await.is_empty());
 	assert_eq!(reserve(20, true).await.unwrap().len(), 1);
+}
+
+/// An authority that confirms one signed-in identity.
+struct SignedIn(aidash_domain::accounts::DurableOrigin);
+
+#[async_trait::async_trait]
+impl aidash_application::ports::accounts::Authority for SignedIn {
+	async fn validate_interactive(&self, _: Uuid, _: Uuid) -> aidash_application::Result<()> {
+		Err(aidash_application::Error::Unauthorized)
+	}
+	async fn validate_origin(&self, identity: Uuid) -> aidash_application::Result<()> {
+		crate::database::provider_io::require_no_transaction("publisher sign-in");
+		if identity == self.0.identity_id {
+			Ok(())
+		} else {
+			Err(aidash_application::Error::Unauthorized)
+		}
+	}
+	async fn origin_binding(
+		&self,
+		identity: Uuid,
+	) -> aidash_application::Result<aidash_domain::accounts::DurableOrigin> {
+		self.validate_origin(identity).await?;
+		Ok(self.0.clone())
+	}
+	async fn validate_bound_origin(
+		&self,
+		origin: &aidash_domain::accounts::DurableOrigin,
+	) -> aidash_application::Result<()> {
+		self.validate_origin(origin.identity_id).await?;
+		if *origin == self.0 {
+			Ok(())
+		} else {
+			Err(aidash_application::Error::Unauthorized)
+		}
+	}
+}
+
+/// The store with common authentication, after the publisher signed in.
+async fn signed_in(database: &DatabaseFixture, f: &Publication) -> Store {
+	use crate::apps::identity::{
+		models::{DashboardIdentity, DashboardMapping},
+		repositories::execution::Grant,
+	};
+	use aidash_application::ports::authorization::dashboard::{AccountPolicy, Issuer};
+	use reinhardt::db::orm::Model;
+	let (source, mapping, account) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let run = f.run.id;
+	database
+		.fixture(async |tx| {
+			let credential = Grant::lookup(&mut *tx, run)
+				.await?
+				.expect("the Run has a grant")
+				.credential_id;
+			let identity = DashboardIdentity::build()
+				.id(source)
+				.issuer("upstream")
+				.subject("alice")
+				.valid_since(None)
+				.verified_email(None)
+				.display_name(None)
+				.last_valid_at(Some(chrono::Utc::now()))
+				.disabled_at(None)
+				.approval_request_mail(true)
+				.display_observed_at(None)
+				.display_erased_at(None)
+				.display_erased_by(None)
+				.time_zone(None)
+				.finish();
+			DashboardIdentity::objects()
+				.create_with_conn(tx, &identity)
+				.await?;
+			let mapping = DashboardMapping::build()
+				.id(mapping)
+				.identity(source)
+				.tenant(TENANT)
+				.subject("alice")
+				.credential(credential)
+				.enabled(true)
+				.revision(1)
+				.finish();
+			DashboardMapping::objects()
+				.create_with_conn(tx, &mapping)
+				.await?;
+			Ok(())
+		})
+		.await;
+	let mut tx = database.begin_fixture().await;
+	db::insert(
+		tx.as_mut(),
+		"dashboard_execution_origins",
+		[
+			"tenant",
+			"run_id",
+			"identity_id",
+			"mapping_id",
+			"account_id",
+			"suspension_epoch",
+			"source_disable_epoch",
+		],
+		[
+			TENANT.into(),
+			run.into(),
+			source.into(),
+			mapping.into(),
+			account.into(),
+			0_i64.into(),
+			0_i64.into(),
+		],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	f.store.clone().with_dashboard_policy(Some(AccountPolicy {
+		issuers: std::sync::Arc::new(Issuer("upstream".into())),
+		authority: Some(std::sync::Arc::new(SignedIn(
+			aidash_domain::accounts::DurableOrigin {
+				identity_id: source,
+				account_id: Some(account),
+				suspension_epoch: Some(0),
+				source_disable_epoch: Some(0),
+			},
+		))),
+		personal_tenants: false,
+		demo_data: false,
+	}))
+}
+
+#[rstest::rstest]
+#[case::approve(true, false)]
+#[case::approve_with_common_sign_in(true, true)]
+#[case::request_changes(false, false)]
+#[tokio::test]
+async fn drive_job_review_keeps_staged_files_private_until_commit(
+	database: DatabaseFuture,
+	#[case] approve: bool,
+	#[case] common: bool,
+) {
+	use crate::apps::{
+		execution::{models::CompletionReviewRecord, repositories::completion_reviews},
+		workspaces::models::Thread,
+	};
+	use reinhardt::db::orm::Model;
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let mut thread = Thread::objects()
+		.filter(Thread::field_id().eq(f.run.thread_id))
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	thread.completion_review = Some(true);
+	Thread::objects()
+		.save_with_executor(tx.as_mut(), &thread)
+		.await
+		.unwrap();
+	assert!(matches!(
+		review::ready(tx.as_mut(), TENANT, f.run.id).await,
+		Err(Error::TransactionPending)
+	));
+	tx.commit().await.unwrap();
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut owner = Claim::new(&job, token, until);
+	let staging = f.staging().await;
+	f.adopt(&staging, &owner).await.unwrap();
+	let receipt = f.publish(&staging, &mut owner).await.unwrap();
+	assert_eq!(receipt["status"], review::HELD);
+	assert!(!receipt.to_string().contains(&f.digest));
+	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
+	assert_eq!(process_test(&f.store, TENANT, f.id).await.unwrap(), None);
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	review::ready(tx.as_mut(), TENANT, f.run.id).await.unwrap();
+	assert!(
+		review::has_held(tx.as_mut(), TENANT, f.run.id)
+			.await
+			.unwrap()
+	);
+	if !approve {
+		review::withdraw(tx.as_mut(), TENANT, f.run.id)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(f.inspect().await, (0, vec![]));
+		assert_eq!(saved(&database, f.id).await.state.as_str(), "superseded");
+		return;
+	}
+	let completion = aidash_domain::deliverable::Completion::new(
+		f.run.task_id,
+		&f.run.completion_key(),
+		"done".into(),
+		None,
+	);
+	let id = completion_reviews::open(
+		&mut tx,
+		TENANT,
+		&f.run,
+		&thread.into(),
+		&completion,
+		None,
+		None,
+		None,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		review::publish(&mut tx, &f.store, f.run.id, id).await,
+		Err(Error::Conflict(_))
+	));
+	let mut row = completion_reviews::read(tx.as_mut(), id).await.unwrap();
+	row.status = "approved".into();
+	CompletionReviewRecord::objects()
+		.save_with_executor(tx.as_mut(), &row)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	// A changed proposal set must invalidate the existing approval.
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	review::withdraw(tx.as_mut(), TENANT, f.run.id)
+		.await
+		.unwrap();
+	assert!(
+		matches!(review::publish(&mut tx,&f.store,f.run.id,id).await,Err(Error::Conflict(message)) if message == review::PUBLICATION_CHANGED)
+	);
+	tx.rollback().await.unwrap();
+	let store = if common {
+		let store = signed_in(&database, &f).await;
+		// The locked publication never asks online, so it refuses a publisher
+		// whose sign-in nobody checked before.
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		assert!(matches!(
+			review::publish(&mut tx, &store, f.run.id, id).await,
+			Err(Error::Unauthorized)
+		));
+		tx.rollback().await.unwrap();
+		store
+	} else {
+		f.store.clone()
+	};
+	for commit in [false, true] {
+		let checks = with_outside(async |outside| {
+			review::preflight(outside, &store, &scope, f.run.id).await
+		})
+		.await
+		.unwrap();
+		assert_eq!(checks.is_some(), common);
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		tx.origins = checks;
+		let versions = review::publish(&mut tx, &store, f.run.id, id)
+			.await
+			.unwrap();
+		assert_eq!(versions.len(), 1);
+		assert_eq!(versions[0].version, 1);
+		assert_eq!(versions[0].paths, vec!["page.txt"]);
+		if commit {
+			tx.commit().await.unwrap();
+			assert_eq!(f.inspect().await, (1, vec![]));
+		} else {
+			tx.rollback().await.unwrap();
+			assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
+		}
+	}
 }

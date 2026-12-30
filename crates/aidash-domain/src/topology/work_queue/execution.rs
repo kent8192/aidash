@@ -2,9 +2,10 @@
 use super::QueueEvent;
 use crate::{
 	agent_result::NoticeText,
+	media::MediaSourceRef,
 	role_prompts::Pinned as RolePrompt,
 	topology::{
-		EvidenceRequirement, Topology,
+		EvidenceRequirement, EvidenceSource, Topology,
 		journal::ParticipantBinding,
 		team::{PieceContent, Work},
 	},
@@ -268,9 +269,78 @@ pub struct CarriedText {
 	pub text: NoticeText,
 }
 
+/// Historical `(item_task_id, ItemSource)` provenances preserved for a seat
+/// across one or more image recoveries (ADR 0238 §6). Accepts both the current
+/// sequence format and legacy single-entry tuples during deserialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct PreservedOrigins(pub Vec<(Uuid, ItemSource)>);
+
+impl<'de> Deserialize<'de> for PreservedOrigins {
+	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		#[derive(Deserialize)]
+		#[serde(untagged)]
+		enum Repr {
+			Many(Vec<(Uuid, ItemSource)>),
+			One((Uuid, ItemSource)),
+		}
+		match Repr::deserialize(deserializer)? {
+			Repr::Many(entries) => Ok(Self(entries)),
+			Repr::One(entry) => Ok(Self(vec![entry])),
+		}
+	}
+}
+
+impl PreservedOrigins {
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	pub fn len(&self) -> usize {
+		self.0.len()
+	}
+
+	pub fn iter(&self) -> std::slice::Iter<'_, (Uuid, ItemSource)> {
+		self.0.iter()
+	}
+
+	pub fn contains_source(&self, source: &ItemSource) -> bool {
+		self.0.iter().any(|(_, old)| old == source)
+	}
+
+	pub fn contains_run(&self, run: Uuid) -> bool {
+		self.0.iter().any(|(_, old)| old.run == run)
+	}
+
+	pub fn insert(&mut self, task: Uuid, source: ItemSource) {
+		if !self
+			.0
+			.iter()
+			.any(|(old_task, old_source)| *old_task == task && *old_source == source)
+		{
+			self.0.push((task, source));
+		}
+	}
+
+	pub fn retain_sources<F: FnMut(&ItemSource) -> bool>(&mut self, mut keep: F) {
+		self.0.retain(|(_, source)| keep(source));
+	}
+}
+
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub investigate: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub evidence_gates_retired: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub predecessor: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub acceptance_wait: Option<AcceptanceWait>,
 	/// References are scoped to this execution, including when a notice batches results.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub deliveries: BTreeMap<Uuid, super::delivery::Delivery>,
@@ -301,6 +371,14 @@ pub struct ItemExecution {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub outcome_warnings: Vec<CarriedText>,
 	pub phase: ItemPhase,
+	/// Only the Journal sets the seat blocking judgment. A release requires
+	/// an explicit Migration to a validated successor revision.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub held_image_reader: Option<String>,
+	/// Original Item Tasks and sources, captured before each Migration releases
+	/// the seats. Progress cannot confer this provenance.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub preserved_readers: BTreeMap<String, PreservedOrigins>,
 	#[serde(default)]
 	pub work: Work,
 	#[serde(default)]
@@ -317,6 +395,9 @@ pub struct ItemExecution {
 	pub participant_outputs: BTreeMap<String, String>,
 	#[serde(default)]
 	pub output_sources: BTreeMap<String, ItemSource>,
+	/// Only a forward exit submission shares the submitter's conversation.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub final_submissions: BTreeMap<String, ItemSource>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub routed_replies: BTreeMap<String, RoutedReply>,
 	#[serde(default)]
@@ -331,6 +412,8 @@ pub struct ItemExecution {
 	pub judge_generation: u64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub judge_until: Option<chrono::DateTime<chrono::Utc>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judgment_hold_cause: Option<crate::goal::machine::HoldCause>,
 	#[serde(default)]
 	pub deferred_notices: Vec<PendingItemNotice>,
 
@@ -378,7 +461,39 @@ pub struct PendingItemNotice {
 	pub pieces: Vec<u64>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AcceptanceWait {
+	pub deadline: chrono::DateTime<chrono::Utc>,
+	pub remaining: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecipientStatus {
+	Live,
+	Ended,
+	HoldUnresolvable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownstreamStatus {
+	Satisfied,
+	NeedsBudget,
+	Waiting {
+		deadline: chrono::DateTime<chrono::Utc>,
+	},
+	ReferConductor,
+}
+
 impl ItemExecution {
+	/// An active item can still need a reply from a member outside its own team.
+	pub fn awaits_external_reply_from(&self, member: &str) -> bool {
+		!self.phase.is_terminal()
+			&& self
+				.open_requests
+				.iter()
+				.any(|req| req.target == member && req.kind == OpenRequestKind::ExternalMember)
+	}
+
 	/// The phase a running item enters once no Participant can still deliver.
 	pub fn ready_phase(&self) -> Option<ItemPhase> {
 		if self.phase != ItemPhase::Running
@@ -425,6 +540,12 @@ impl ItemExecution {
 					.any(|p| p.status == ItemParticipantStatus::RetryPending))
 	}
 
+	/// Whether the reply to the item's Back Pass is here. The item then needs a
+	/// slot of its queue again.
+	pub fn correction_ready(&self) -> bool {
+		self.phase == ItemPhase::WaitingForCorrection && !self.pending_notices.is_empty()
+	}
+
 	/// What the current attempt runs with, or `None` while the item is unstarted.
 	pub fn pinned(&self) -> Option<&PinnedRevision> {
 		match &self.attempt {
@@ -441,6 +562,9 @@ impl ItemExecution {
 	/// The evidence the current attempt has to produce. An unstarted item has
 	/// produced nothing yet, so it owes none.
 	pub fn evidence_requirements(&self) -> &[EvidenceRequirement] {
+		if self.evidence_gates_retired {
+			return &[];
+		}
 		self.pinned()
 			.map_or(&[], |pin| pin.evidence_requirements.as_slice())
 	}
@@ -476,8 +600,11 @@ impl ItemExecution {
 			matching.peek().is_some()
 				&& matching.all(|d| {
 					d.delivered()
+						&& (!self.evidence_gates_retired || d.lost_message.is_none())
 						&& d.state() == super::delivery::DecisionState::Accepted
-						&& (!required.require_evidence || d.verified_at_acceptance)
+						&& (self.evidence_gates_retired
+							|| !required.require_evidence
+							|| d.verified_at_acceptance)
 				})
 		})
 	}
@@ -497,6 +624,12 @@ impl ItemExecution {
 
 	pub fn new(item_id: impl Into<String>, entries: BTreeSet<String>) -> Self {
 		Self {
+			investigate: false,
+			evidence_gates_retired: false,
+			predecessor: None,
+			acceptance_wait: None,
+			held_image_reader: None,
+			preserved_readers: Default::default(),
 			deliveries: BTreeMap::new(),
 			submitter_task: None,
 			item_id: item_id.into(),
@@ -514,6 +647,7 @@ impl ItemExecution {
 			participants: BTreeMap::new(),
 			participant_outputs: BTreeMap::new(),
 			output_sources: Default::default(),
+			final_submissions: Default::default(),
 			routed_replies: Default::default(),
 			participant_start: Default::default(),
 			correction_links: Default::default(),
@@ -522,6 +656,7 @@ impl ItemExecution {
 			evidence_history: Default::default(),
 			judge_generation: Default::default(),
 			judge_until: None,
+			judgment_hold_cause: None,
 			deferred_notices: Default::default(),
 
 			open_requests: Vec::new(),
@@ -546,6 +681,7 @@ impl ItemExecution {
 			self.output_sources.insert(name.into(), origin);
 		} else {
 			self.output_sources.remove(name);
+			self.final_submissions.remove(name);
 		}
 		self.participant_outputs.insert(name.into(), text);
 	}
@@ -581,6 +717,274 @@ impl ItemExecution {
 		}
 	}
 
+	/// A legacy result needs an exact Exit output, a pinned binding, and
+	/// a receipt identifying this Attempt's immutable Deliverable. Never
+	/// substitute the current holder of a seat for the historical source.
+	fn recorded_producer(
+		&self,
+		delivery: &super::delivery::Delivery,
+	) -> Option<super::delivery::DeliveryProducer> {
+		let pin = self.pinned()?;
+		let name = self.last_exit_participant.as_ref()?;
+		let source = self.output_sources.get(name)?;
+		let binding = &pin.bindings.get(name)?.agent;
+		let file = &delivery.consumer_receipt.as_ref()?.binding().delivery;
+		if binding.is_latest()
+			|| file.item_id != self.item_id
+			|| file.attempt_id != crate::settlement::AttemptId::for_queue_item(pin.item_task_id)
+			|| self.participants.get(name)?.source().as_ref() != Some(source)
+		{
+			return None;
+		}
+		Some(super::delivery::DeliveryProducer {
+			participant: name.clone(),
+			task_id: source.task,
+			run_id: source.run,
+			attempt_id: file.attempt_id,
+			agent_binding: binding.clone(),
+			deliverable_id: file.deliverable_id,
+		})
+	}
+
+	pub fn retire_evidence_gates(&mut self) {
+		if !self.evidence_gates_retired {
+			let resolved: Vec<_> = self
+				.deliveries
+				.iter()
+				.filter(|(_, d)| d.producer.is_none())
+				.filter_map(|(id, d)| Some((*id, self.recorded_producer(d)?)))
+				.collect();
+			for (id, producer) in resolved {
+				if let Some(d) = self.deliveries.get_mut(&id) {
+					d.producer = Some(producer);
+				}
+			}
+		}
+		self.evidence_gates_retired = true;
+		for d in self.deliveries.values_mut() {
+			if d.delivered() && d.lost_message.is_none() {
+				d.waiting_for_evidence = false;
+			}
+		}
+	}
+
+	/// Only the downstream Goal can start a decision wait. A terminal item
+	/// stays terminal and an accepted decision always takes precedence.
+	pub fn downstream_status(
+		&self,
+		queue: &str,
+		now: chrono::DateTime<chrono::Utc>,
+		mut recipient: impl FnMut(&str) -> RecipientStatus,
+	) -> DownstreamStatus {
+		use super::delivery::DecisionState;
+		if self.acceptance_met(queue) {
+			return DownstreamStatus::Satisfied;
+		}
+		let Some(required) = self.requirement(queue) else {
+			return DownstreamStatus::Satisfied;
+		};
+		for name in &required.recipients {
+			let deliveries: Vec<_> = self
+				.deliveries
+				.values()
+				.filter(|d| d.recipient == *name)
+				.collect();
+			if !deliveries.is_empty()
+				&& deliveries.iter().all(|d| {
+					d.delivered()
+						&& d.lost_message.is_none()
+						&& d.state() == DecisionState::Accepted
+				}) {
+				continue;
+			}
+			let status = recipient(name);
+			if status == RecipientStatus::Ended
+				|| deliveries.iter().any(|d| {
+					d.state() == DecisionState::Rejected
+						|| (d.state() == DecisionState::OnHold
+							&& status == RecipientStatus::HoldUnresolvable)
+				}) {
+				return DownstreamStatus::ReferConductor;
+			}
+		}
+		match &self.acceptance_wait {
+			Some(wait) if now >= wait.deadline || wait.remaining == 0 => {
+				DownstreamStatus::ReferConductor
+			}
+			Some(wait) => DownstreamStatus::Waiting {
+				deadline: wait.deadline,
+			},
+			None => DownstreamStatus::NeedsBudget,
+		}
+	}
+
+	pub fn reading_source(&self, name: &str, source: &ItemSource) -> bool {
+		self.participants
+			.get(name)
+			.and_then(ItemParticipant::source)
+			.as_ref() == Some(source)
+			|| self
+				.preserved_readers
+				.get(name)
+				.is_some_and(|origins| origins.contains_source(source))
+	}
+
+	fn matches_evidence_source(source: &EvidenceSource, target: &MediaSourceRef) -> bool {
+		match source {
+			EvidenceSource::Bound(bound) => bound == target,
+			EvidenceSource::LegacyUnqualified(raw) => MediaSourceRef::legacy_drive(raw)
+				.map_or_else(
+					|| {
+						matches!(target, MediaSourceRef::Drive { .. })
+							&& target.location() == raw.trim_matches('/')
+					},
+					|drive| drive == *target,
+				),
+			EvidenceSource::Input => false,
+		}
+	}
+
+	fn has_unsatisfied_independent_reading_for(
+		&self,
+		requirements: &[EvidenceRequirement],
+		name: &str,
+	) -> bool {
+		requirements.iter().any(|req| match req {
+			EvidenceRequirement::IndependentReading {
+				source,
+				page,
+				participants,
+			} if participants.iter().any(|p| p == name) => !self.readings.iter().any(|r| {
+				r.participant == name
+					&& r.image.page == *page
+					&& Self::matches_evidence_source(source, &r.image.origin.source_ref())
+					&& self.reading_source(name, &r.origin)
+			}),
+			_ => false,
+		})
+	}
+
+	/// Preserve completed first-reading and accepted `PageImage` provenance with
+	/// their original Task and Run identities, never the successor's. Only seats
+	/// that still owe unsatisfied required independent readings under the prior
+	/// pin start blind (ADR 0238 §6).
+	pub(in crate::topology) fn prepare_image_recovery(
+		&mut self,
+		task: Uuid,
+		prior_requirements: &[EvidenceRequirement],
+	) {
+		let Some(held_reader) = self.held_image_reader.take() else {
+			return;
+		};
+		let mut page_image_participants = BTreeSet::new();
+		let mut all_readers = BTreeSet::new();
+		for req in prior_requirements {
+			match req {
+				EvidenceRequirement::IndependentReading { participants, .. } => {
+					all_readers.extend(participants.iter().cloned());
+				}
+				EvidenceRequirement::PageImage { participant, .. } => {
+					page_image_participants.insert(participant.clone());
+					all_readers.insert(participant.clone());
+				}
+				_ => {}
+			}
+		}
+		// Preserve accepted `PageImage` views needed by newly added successor
+		// requirements as well, since `migrate_item` does not restart a finished
+		// seat whose existing accepted view already satisfies the successor pin.
+		for req in self.evidence_requirements() {
+			if let EvidenceRequirement::PageImage { participant, .. } = req {
+				page_image_participants.insert(participant.clone());
+			}
+		}
+		all_readers.insert(held_reader.clone());
+
+		let mut unsatisfied_readers = BTreeSet::new();
+		for name in &all_readers {
+			if self.has_unsatisfied_independent_reading_for(prior_requirements, name) {
+				unsatisfied_readers.insert(name.clone());
+			}
+		}
+		for name in &unsatisfied_readers {
+			let keeps_standalone = page_image_participants.contains(name);
+			let retained_origins: Vec<ItemSource> = self
+				.readings
+				.iter()
+				.filter(|r| {
+					r.participant == *name
+						&& if name == &held_reader {
+							self.preserved_readers
+								.get(name)
+								.is_some_and(|origins| origins.contains_source(&r.origin))
+						} else {
+							self.reading_source(name, &r.origin)
+						}
+				})
+				.map(|r| r.origin.clone())
+				.collect();
+			if retained_origins.is_empty() && !keeps_standalone {
+				self.replace_participant(name);
+				self.preserved_readers.remove(name);
+			} else {
+				// Some prior pages or standalone `PageImage` provenances remain
+				// valid while other pages are unsatisfied. Preserve surviving
+				// readings and standalone `PageImage` origins so authorized
+				// standalone views are never pruned for lacking a `FirstReading`,
+				// while pruning stale non-standalone origins.
+				self.readings
+					.retain(|r| r.participant != *name || retained_origins.contains(&r.origin));
+				if name != &held_reader
+					&& let Some(current) = self
+						.participants
+						.get(name)
+						.and_then(ItemParticipant::source)
+					&& (retained_origins.contains(&current) || keeps_standalone)
+				{
+					self.preserved_readers
+						.entry(name.clone())
+						.or_default()
+						.insert(task, current);
+				}
+				if !keeps_standalone && let Some(origins) = self.preserved_readers.get_mut(name) {
+					origins.retain_sources(|src| retained_origins.contains(src));
+					if origins.is_empty() {
+						self.preserved_readers.remove(name);
+					}
+				}
+				self.replace_participant_keeping_readings(name);
+			}
+		}
+		for reading in &self.readings {
+			let name = &reading.participant;
+			if !unsatisfied_readers.contains(name)
+				&& self
+					.participants
+					.get(name)
+					.and_then(ItemParticipant::source)
+					.as_ref() == Some(&reading.origin)
+			{
+				self.preserved_readers
+					.entry(name.clone())
+					.or_default()
+					.insert(task, reading.origin.clone());
+			}
+		}
+		for name in page_image_participants {
+			if !unsatisfied_readers.contains(&name)
+				&& let Some(source) = self
+					.participants
+					.get(&name)
+					.and_then(ItemParticipant::source)
+			{
+				self.preserved_readers
+					.entry(name)
+					.or_default()
+					.insert(task, source);
+			}
+		}
+	}
+
 	/// Release every seat so a Migration can bind it on the successor
 	/// attempt's Tasks (ADR 0213). Outputs, open Asks and work stay, and
 	/// each seat keeps the attempts it already used.
@@ -597,6 +1001,10 @@ impl ItemExecution {
 	pub fn retry(&mut self) {
 		let previous =
 			std::mem::replace(self, Self::new(self.item_id.clone(), self.entries.clone()));
+		self.investigate = previous.investigate;
+		self.judge_not_yet_attempts = previous.judge_not_yet_attempts;
+		self.predecessor = previous.predecessor;
+		self.evidence_gates_retired = previous.evidence_gates_retired;
 		self.participants = previous.participants;
 		self.submitter_task = previous.submitter_task;
 		self.source_link = previous.source_link;
@@ -614,7 +1022,7 @@ impl ItemExecution {
 		self.push_event("retry", None, None, None, None, None, None);
 	}
 
-	pub fn replace_participant(&mut self, name: &str) {
+	fn replace_participant_keeping_readings(&mut self, name: &str) {
 		if let Some(old) = self
 			.participants
 			.get(name)
@@ -634,6 +1042,11 @@ impl ItemExecution {
 		}
 		self.participant_outputs.remove(name);
 		self.output_sources.remove(name);
+		self.final_submissions.remove(name);
+	}
+
+	pub fn replace_participant(&mut self, name: &str) {
+		self.replace_participant_keeping_readings(name);
 		self.readings.retain(|r| r.participant != name);
 	}
 
@@ -657,6 +1070,7 @@ impl ItemExecution {
 			_ => reason,
 		};
 		self.history.push(QueueEvent {
+			judgment_run: None,
 			seq: self.next_seq,
 			operation,
 			from,

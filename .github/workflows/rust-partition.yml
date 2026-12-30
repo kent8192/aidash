@@ -25,17 +25,16 @@ env:
   AIDASH_ARCHIVE_TARGET_DIR: ${{ github.workspace }}/target/ci-archive
 jobs:
   test:
-    name: Rust tests (${{ inputs.partition }}, ${{ matrix.shard }}/2)
+    name: Rust tests (${{ inputs.partition }}, ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     # Identity reached 57/87 serial scoped_remote_execution cases at 180 min
-    # in run 49480695102. Collaboration shards hit 180 min in run 49699160027
-    # with every reported case passing, after #1789 serialized the two-node
-    # conducted_scenarios fixtures. Allow both the same budget.
-    timeout-minutes: ${{ (inputs.partition == 'identity' || inputs.partition == 'collaboration') && 270 || 180 }}
+    # in run 49480695102.
+    timeout-minutes: ${{ inputs.partition == 'identity' && 270 || 180 }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        # Keep in step with SHARD_COUNTS in scripts/rust-test-partitions.py.
+        shard: ${{ fromJSON(inputs.partition == 'collaboration' && '[1, 2, 3, 4, 5, 6]' || '[1, 2]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +42,9 @@ jobs:
       - name: Free runner disk for test archives and test databases
         run: scripts/free-ci-runner-disk.sh
       - name: Add runner swap for fallback rebuilds and test spikes
+        env:
+          # The shards compile nothing, and their databases need the disk.
+          AIDASH_CI_SWAP_GIB: "16"
         run: scripts/setup-ci-swap.sh
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
@@ -58,7 +60,23 @@ jobs:
             '${{ inputs.partition }}' \
             '${{ github.sha }}' \
             '${{ inputs.coverage }}'
-      - name: Test the selected partition with disposable services
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        # core_capabilities runs the shipped Reports app and its Script tools.
+        if: inputs.partition == 'execution'
+        with:
+          # The version the App Pod image runs.
+          deno-version: 2.9.8
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        if: inputs.partition != 'foundation'
+        with:
+          pattern: rust-test-postgres
+          merge-multiple: true
+          path: ${{ runner.temp }}/test-postgres
+      - name: Verify swap and disk reserve after archive downloads
+        run: scripts/setup-ci-swap.sh --verify
+      - name: Test the selected partition with shared disposable services
+        env:
+          AIDASH_TEST_POSTGRES_ARCHIVE: ${{ runner.temp }}/test-postgres
         # A retry whose archive expired builds here.
         run: |
           cov_flag=()

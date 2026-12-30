@@ -66,6 +66,7 @@ fn model() -> ModelConfig {
 		cache_mode: None,
 
 		reasoning_passback: None,
+		model_family: None,
 	}
 }
 
@@ -75,13 +76,18 @@ fn attachment_selection_checks_modality_routes_and_wav_fallback(mut model: Model
 	model.media_routes = vec![routes(vec!["wav".into()])];
 	assert!(thread_attachment_wav(&model, "audio/mpeg").unwrap());
 	model.media_routes[0].expires_at = Utc::now() - Duration::seconds(1);
-	assert!(
-		matches!(thread_attachment_wav(&model, "audio/mpeg"), Err(Error::Invalid(message)) if message.contains("audio/mpeg") && message.contains("current route"))
+	assert_eq!(
+		thread_attachment_wav(&model, "audio/mpeg"),
+		Err(PodFault::AttachmentNotModelInput {
+			media_type: "audio/mpeg".into()
+		})
 	);
 	model.modalities = vec!["text".into()];
-	let error = thread_attachment_wav(&model, "audio/ogg").unwrap_err();
-	assert!(
-		matches!(error, Error::Invalid(message) if message == "this model cannot read audio/ogg through any current route")
+	assert_eq!(
+		thread_attachment_wav(&model, "audio/ogg"),
+		Err(PodFault::AttachmentNotModelInput {
+			media_type: "audio/ogg".into()
+		})
 	);
 }
 
@@ -291,21 +297,6 @@ async fn messages_without_media_still_advance_the_last_complete_sequence(
 	);
 }
 #[rstest]
-#[tokio::test]
-async fn a_message_with_more_than_eight_attachments_is_not_refused_beforehand(
-	mut scope: Scope,
-	model: ModelConfig,
-) {
-	// #1168 decision 12: no count or size is checked before the provider.
-	scope.rows.insert(id(1), vec![image(); 9]);
-	let output = load(&mut scope, id(10), &[(1, id(1))], &model)
-		.await
-		.unwrap();
-	assert_eq!(output.parts.len(), 18);
-	assert_eq!(output.through_seq, Some(1));
-	assert!(!output.has_more);
-}
-#[rstest]
 #[case::length(true)]
 #[case::digest(false)]
 #[tokio::test]
@@ -359,19 +350,6 @@ async fn a_bad_signature_keeps_the_domain_error(
 		error,
 		Error::Domain(aidash_domain::Error::Invalid(_))
 	));
-}
-#[rstest]
-#[tokio::test]
-async fn first_message_is_delivered_even_without_local_headroom(
-	mut scope: Scope,
-	model: ModelConfig,
-) {
-	let batch = load(&mut scope, id(10), &[(1, id(1))], &model)
-		.await
-		.unwrap();
-	assert_eq!(batch.through_seq, Some(1));
-	assert!(!batch.has_more);
-	assert_eq!(scope.calls, vec![("attachments", id(1))]);
 }
 #[rstest]
 #[tokio::test]
@@ -560,7 +538,10 @@ async fn a_legacy_subnode_selection_does_not_open_any_file(mut file_scope: FileS
 
 #[async_trait]
 impl SelectedMediaScope for FileScope {
-	async fn current_files(&mut self) -> Result<Vec<SelectedFile>> {
+	async fn current_files(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Vec<SelectedFile>> {
 		self.calls.push(("snapshot", Uuid::nil()));
 		if self.denied {
 			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
@@ -579,6 +560,7 @@ impl SelectedMediaScope for FileScope {
 	}
 	async fn reference_document_readable(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		source: &aidash_domain::media::ReferenceDocumentSource,
 		digest: &str,
 	) -> Result<bool> {
@@ -595,6 +577,7 @@ impl SelectedMediaScope for FileScope {
 	}
 	async fn thread_attachment(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		selection: &aidash_domain::media::ThreadAttachmentSelection,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		self.calls
@@ -710,24 +693,6 @@ async fn selected_changed_digest_is_rejected_before_reading_that_file(
 		expected.push(("read", id(1)));
 	}
 	assert_eq!(file_scope.calls, expected);
-}
-#[rstest]
-#[tokio::test]
-async fn selected_exact_byte_limit_is_inclusive(mut file_scope: FileScope) {
-	let mut bytes = vec![0; 8 * 1024 * 1024];
-	bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-	file_scope.files[0].size = bytes.len() as u64;
-	file_scope.files[0].digest = format!("{:x}", Sha256::digest(&bytes));
-	file_scope.content.insert(id(1), bytes.clone());
-	let selections = [selection(&file_scope, id(1))];
-	let output = selected(&mut file_scope, &selections).await.unwrap();
-	assert!(
-		matches!(&output[1],ContentPart::Image{media_type,bytes:actual} if media_type=="image/png" && actual==&bytes)
-	);
-	assert_eq!(
-		file_scope.calls,
-		vec![("snapshot", Uuid::nil()), ("read", id(1))]
-	);
 }
 #[rstest]
 #[tokio::test]
@@ -889,20 +854,6 @@ async fn does_not_combine_individually_supported_formats_from_different_routes(
 
 #[rstest]
 #[tokio::test]
-async fn a_rendition_over_8_mib_meets_no_byte_cap(mut scope: Scope, mut model: ModelConfig) {
-	// Only the provider can reject this rendition for its payload size.
-	model.media_routes = vec![routes(vec!["image/png".into(), "wav".into()])];
-	scope.wav_size = Some(8 * 1024 * 1024 + 1);
-	let result = load(&mut scope, id(10), &[(7, id(1))], &model).await;
-	assert!(
-		!matches!(&result, Err(Error::Invalid(message)) if message.contains("byte limit")),
-		"{:?}",
-		result.as_ref().err()
-	);
-}
-
-#[rstest]
-#[tokio::test]
 async fn selected_thread_attachment_reaches_model_input(mut file_scope: FileScope) {
 	file_scope.thread_attachments.insert(
 		id(99),
@@ -1053,22 +1004,6 @@ fn conversion_plans_choose_among_formats_not_files() {
 		plans[3],
 		std::collections::BTreeSet::from(["audio/mpeg", "audio/ogg"])
 	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn per_step_media_memory_bytes_cap_is_retired_under_streaming_handles(
-	mut file_scope: FileScope,
-) {
-	// Arrange: a file declared larger than the retired 256 MiB per-step limit.
-	file_scope.files[0].size = 256 * 1024 * 1024 + 1;
-	let selections = [selection(&file_scope, id(1))];
-
-	// Act: per-step MEDIA_MEMORY_BYTES is retired by ADR 0246.
-	let parts = selected(&mut file_scope, &selections).await.unwrap();
-
-	// Assert: selection succeeds without MEDIA_MEMORY refusal.
-	assert_eq!(parts.len(), 2);
 }
 
 #[rstest]

@@ -5,11 +5,12 @@
 //! final copy from the Runner's `/v2/layer/checkpoint` archive and deletes
 //! the volume.
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::ExprTrait as _;
 
 /// An ended Task whose Layer sits on a stopped Pod.
-struct Ended {
-	run: aidash_server::domain::Run,
+pub(super) struct Ended {
+	pub(super) run: aidash_server::domain::Run,
 	space: Uuid,
 	layer: Uuid,
 }
@@ -25,6 +26,12 @@ impl Pod {
 	/// Place a Layer with one command; the Task is still running.
 	async fn placed_layer(&self) -> Ended {
 		let run = self.admit().await;
+		self.place(run).await
+	}
+
+	/// Place `run`'s Layer. Without one its reads answer from the Space Base and
+	/// no Pod is asked (ADR 0180).
+	pub(super) async fn place(&self, run: aidash_server::domain::Run) -> Ended {
 		let space = self.scratch_space(&run).await;
 		let worker = CapabilityWorker::start(self);
 		let (status, admitted) = self
@@ -265,8 +272,9 @@ async fn released_layer_reads_do_not_place_another_pod(#[future] pod: Pod) {
 		)
 		.await;
 	assert_eq!(status, 400, "{absent}");
-	assert!(
-		absent.to_string().contains("unavailable: unknown"),
+	assert_eq!(absent["error"]["code"], "file_not_found", "{absent}");
+	assert_eq!(
+		absent["error"]["message"], "No file at that path is in this Scratch Space.",
 		"{absent}"
 	);
 
@@ -278,10 +286,9 @@ async fn released_layer_reads_do_not_place_another_pod(#[future] pod: Pod) {
 		)
 		.await;
 	assert_eq!(status, 400, "{missing}");
-	assert!(
-		missing
-			.to_string()
-			.contains("Scratch Space file unavailable: missing.txt"),
+	assert_eq!(missing["error"]["code"], "file_not_found", "{missing}");
+	assert_eq!(
+		missing["error"]["message"], "No file at that path is in this Scratch Space.",
 		"{missing}"
 	);
 	assert_eq!(p.layer_state(&ended).await, (true, false, None, false));
@@ -348,8 +355,17 @@ async fn only_a_person_discards_an_unsaved_layer_and_a_read_names_who_and_when(#
 			json!({"path":"layer.txt","representation":"text"}),
 		)
 		.await;
-	assert_eq!(status, 404, "{own}");
-	assert!(own.to_string().contains("discarded by bob at "), "{own}");
+	assert_eq!(status, 400, "{own}");
+	assert_eq!(own["error"]["code"], "task_layer_discarded", "{own}");
+	let notice = own["error"]["message"].as_str().unwrap_or_default();
+	assert!(
+		notice.contains(&format!(
+			"The Task Layer of Task {} was discarded",
+			ended.run.task_id
+		)) && notice.contains(r#""discarded_by":"bob""#)
+			&& notice.contains(r#""discarded_at":""#),
+		"{own}"
+	);
 
 	// Another Task reads the discarded Layer: it learns who and when.
 	let (status, delegated) = p
@@ -359,21 +375,32 @@ async fn only_a_person_discards_an_unsaved_layer_and_a_read_names_who_and_when(#
 		)
 		.await;
 	assert_eq!(status, 200, "{delegated}");
-	let reader =
-		p.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id.to_string() == second["id"].as_str().unwrap())
-			.unwrap();
+	let reader = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id.to_string() == second["id"].as_str().unwrap())
+	.unwrap();
 	p.runner.script([call(
 		"file_read",
 		json!({"path":"layer.txt","task":ended.run.task_id.to_string()}),
 	)]);
 	let current = p.drive(reader.id).await;
-	let results = tool_results(&current);
-	let read = result_of(&results, "file_read").to_string();
+	// The whole result: `tool_results` keeps only the quoted words of a refusal.
+	let read = current
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_server::context::ContextEvent::Tool { call, result, .. }
+				if call.name == "file_read" =>
+			{
+				Some(result.to_string())
+			}
+			_ => None,
+		})
+		.expect("a file_read result");
 	assert!(
 		read.contains(&format!(
 			"The Task Layer of Task {} was discarded",
@@ -567,7 +594,11 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	// Start the command deadline after the participant receives its Layer.
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 	loop {
-		let current = p.f.store.run(&TEST_FIXTURE, old_run).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			p.f.store.run(outside, &TEST_FIXTURE, old_run).await
+		})
+		.await
+		.unwrap();
 		if current.recovery.team_wait {
 			assert_eq!(p.runner.calls("/v2/commands/submit"), 1);
 			break;
@@ -661,9 +692,11 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 		)
 		.await;
 	assert_eq!(status, 200, "{message}");
-	aidash_server::apps::workspaces::services::reopening::sweep(&p.f)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::apps::workspaces::services::reopening::sweep(outside, &p.f).await
+	})
+	.await
+	.unwrap();
 	// Bound the restart from its own trigger, independently of initial
 	// placement and the first worker's command.
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -678,7 +711,11 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 			break owner;
 		}
 		if tokio::time::Instant::now() >= deadline {
-			let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+			let runs = aidash_server::database::test_root(async |outside| {
+				p.f.store.runs(outside, &TEST_FIXTURE).await
+			})
+			.await
+			.unwrap();
 			panic!(
 				"the Layer stayed with the stopped Task: {:?}",
 				runs.iter()
@@ -710,11 +747,17 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	.fetch_one(pool)
 	.await
 	.unwrap();
-	assert!(
-		notices.to_string().contains(&format!(
+	use aidash_domain::agent_result::{Notify, PodNotice};
+	let notices: Vec<PodNotice> = serde_json::from_value(notices).unwrap();
+	let takeover = notices
+		.iter()
+		.find(|notice| **notice == PodNotice::TakenOver { from: old_task })
+		.expect("the Layer records the Task it came from");
+	assert_eq!(
+		takeover.notice().message().to_string(),
+		format!(
 			"This Task continues in the Task Layer of Task {old_task}, which a Topology restart replaced."
-		)),
-		"{notices}"
+		)
 	);
 	assert_eq!(pods, 1, "the volume's Pod went with the Layer");
 	p.close().await;
@@ -796,14 +839,14 @@ async fn a_task_waits_for_room_naming_the_holder_until_the_ended_layer_is_releas
 		)
 		.await;
 	assert_eq!(status, 200, "{delegated}");
-	let second_run =
-		p.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == second)
-			.unwrap();
+	let second_run = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == second)
+	.unwrap();
 	let second_input = json!({"idempotency_key":Uuid::new_v4(),"command":"echo second","expected_revision":1,"timeout_seconds":30});
 	let (status, refused) = p.shell(second_run.id, second_input.clone()).await;
 	assert_eq!(status, 503, "{refused}");
@@ -934,13 +977,32 @@ async fn delegate_task_in_new_thread(p: &Pod, title: &str) -> aidash_server::dom
 		)
 		.await;
 	assert_eq!(status, 200, "{delegated}");
-	p.f.store
-		.runs(&TEST_FIXTURE)
+	aidash_server::database::test_root(async |outside| p.f.store.runs(outside, &TEST_FIXTURE).await)
 		.await
 		.unwrap()
 		.into_iter()
 		.find(|run| run.task_id == task_id)
 		.unwrap()
+}
+
+/// Submit `input` until the server can place the Task's Pod, as the retryable
+/// capacity refusal tells an Agent to.
+async fn shell_once_placed(p: &Pod, run: Uuid, input: Value) -> Value {
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	loop {
+		let (status, reply) = p.shell(run, input.clone()).await;
+		if status == 200 {
+			return reply;
+		}
+		assert_eq!(status, 503, "{reply}");
+		assert_eq!(reply["error"]["code"], "TASK_POD_CAPACITY_PENDING");
+		assert_eq!(reply["error"]["retryable"], true, "{reply}");
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the Task's Pod was never placed: {reply}"
+		);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
 }
 
 fn ready_pending_state() -> Value {
@@ -970,7 +1032,7 @@ fn waiting_pending_state() -> Value {
 #[tokio::test]
 async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
 	#[future]
-	#[with(FakeRunner::with_staging())]
+	#[with(false, FakeRunner::with_staging())]
 	pod: Pod,
 ) {
 	let p = pod.await;
@@ -1054,22 +1116,12 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
 	// the copy and frees the volume after the request (#1731), so the
 	// reviewer retries as the capacity wait says until the room is free.
 	let second_run = delegate_task_in_new_thread(&p, "Reviewer").await;
-	let input = json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30});
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-	let admitted = loop {
-		let (status, admitted) = p.shell(second_run.id, input.clone()).await;
-		if status == 200 {
-			break admitted;
-		}
-		assert_eq!(status, 503, "{admitted}");
-		assert_eq!(admitted["error"]["code"], "TASK_POD_CAPACITY_PENDING");
-		assert_eq!(admitted["error"]["retryable"], true, "{admitted}");
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"the reader's Layer never freed its room: {admitted}"
-		);
-		tokio::time::sleep(Duration::from_millis(200)).await;
-	};
+	let admitted = shell_once_placed(
+		&p,
+		second_run.id,
+		json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30}),
+	)
+	.await;
 	let done = p
 		.poll_until(second_run.id, &admitted["operation_id"], &["completed"])
 		.await;
@@ -1164,13 +1216,14 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
 		.fetch_one(pool)
 		.await
 		.unwrap();
-	let (status, resumed) = p
-		.shell(
-			first_run.id,
-			json!({"idempotency_key":Uuid::new_v4(),"command":"echo resumed","expected_revision":rev,"timeout_seconds":30}),
-		)
-		.await;
-	assert_eq!(status, 200, "{resumed}");
+	// The new volume starts from the tree of the saved copy, which the worker
+	// builds after this asks for it (ADR 0255 §3b).
+	let resumed = shell_once_placed(
+		&p,
+		first_run.id,
+		json!({"idempotency_key":Uuid::new_v4(),"command":"echo resumed","expected_revision":rev,"timeout_seconds":30}),
+	)
+	.await;
 	let done = p
 		.poll_until(first_run.id, &resumed["operation_id"], &["completed"])
 		.await;
@@ -1189,14 +1242,35 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
 		resumed_generation >= generation && resumed_generation > running_generation,
 		"the reader resumed in a later incarnation of its Pod row"
 	);
-	assert!(
-		p.runner
-			.bodies("/v2/pods/ensure")
-			.iter()
-			.any(|body| body["restore"] == restore.as_str()),
-		"the new incarnation restored the saved copy"
-	);
+	let ensured = p
+		.runner
+		.bodies("/v2/pods/ensure")
+		.into_iter()
+		.find(|body| body["restore"] == restore.as_str())
+		.expect("the new incarnation names the saved copy");
 	assert!(active);
+	// Its placement brings the files (#2713): the Runner itself restores none.
+	let blobs = aidash_integrations::blob_store::LocalBlobStore::new(p._storage.path()).unwrap();
+	let manifest = async |version: &Value| {
+		aidash_application::scratch::space_base::read_manifest(
+			&blobs,
+			"acme",
+			version["digest"].as_str().unwrap().parse().unwrap(),
+			version["manifest_bytes"].as_u64().unwrap(),
+		)
+		.await
+		.unwrap()
+	};
+	let holds = |files: &aidash_domain::scratch::space_base::SpaceBaseManifest, bytes: &[u8]| {
+		use sha2::Digest as _;
+		let digest =
+			aidash_domain::capabilities::Digest::from_bytes(sha2::Sha256::digest(bytes).into());
+		files.files().any(|(_, file)| file == digest)
+	};
+	let own = manifest(&ensured["placement"]["patch"]).await;
+	assert!(holds(&own, b"reader draft\n"), "the Task's own file");
+	let below = manifest(&ensured["placement"]["inherited"]).await;
+	assert!(holds(&below, b"tool state\n"), "its private state");
 
 	worker.stop().await;
 	p.close().await;
@@ -1322,7 +1396,7 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	tx.commit().await.unwrap();
 
 	// Finish the capability sweep before entering WAITING. A concurrent
-	// poll can lock this Run, which the release path must then skip.
+	// poll locks this Run, which would delay the change of its state.
 	worker.stop().await;
 	// The committed background operation protects the reader while it waits.
 	let mut tx =
@@ -1368,14 +1442,45 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	assert_eq!(status, 503, "{refused}");
 	assert_eq!(refused["error"]["code"], "TASK_POD_CAPACITY_PENDING");
 	let reason = refused["error"]["message"].as_str().unwrap();
-	assert_eq!(p.runner.calls("/v2/layer/quiesce"), 0, "{reason}");
-	assert_eq!(p.runner.calls("/v2/layer/release"), 0, "{reason}");
 	assert!(
 		reason.contains(&first_run.task_id.to_string()[..8])
-			&& reason.contains(&first_run.thread_id.to_string())
-			&& reason.contains("live process prevents release"),
+			&& reason.contains(&first_run.thread_id.to_string()),
 		"{reason}"
 	);
+
+	// The refusal only records the wait. The release pass then tries the holder,
+	// finds its live process and tells the Conductor.
+	let worker = CapabilityWorker::start(&p);
+	let notices = async || {
+		sqlx::query_as::<_, (String, String)>(
+			"SELECT idempotency_key, content FROM run_inputs WHERE run_id = $1",
+		)
+		.bind(conductor_run_id)
+		.fetch_all(pool)
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|(key, _)| key.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX))
+		.collect::<Vec<_>>()
+	};
+	let recorded = async || {
+		sqlx::query_scalar::<_, String>(
+			"SELECT reason FROM execution_task_capacity_waits WHERE task_id = $1",
+		)
+		.bind(second_run.task_id)
+		.fetch_one(pool)
+		.await
+		.unwrap()
+	};
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	while notices().await.is_empty() {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the Conductor was never told: {}",
+			recorded().await
+		);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
 
 	// Live process and Pod were preserved (never deleted).
 	assert!(p.runner.lock().deleted_pods.is_empty());
@@ -1384,19 +1489,20 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	// Retrying within the same wait episode must not duplicate the Conductor wake notice.
 	let (status2, _) = p.shell(second_run.id, req).await;
 	assert_eq!(status2, 503);
-	let notices: Vec<(String, String)> =
-		sqlx::query_as("SELECT idempotency_key, content FROM run_inputs WHERE run_id = $1")
-			.bind(conductor_run_id)
-			.fetch_all(pool)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|(k, _): &(String, String)| {
-				k.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
-			})
-			.collect();
+	while !recorded().await.contains("live process prevents release") {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the release pass did not look at the wait again: {}",
+			recorded().await
+		);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
+	worker.stop().await;
+	let notices = notices().await;
 	assert_eq!(notices.len(), 1, "{notices:?}");
 	assert!(notices[0].1.contains("live process prevents release"));
+	assert_eq!(p.runner.calls("/v2/layer/quiesce"), 0);
+	assert_eq!(p.runner.calls("/v2/layer/release"), 0);
 
 	p.close().await;
 }

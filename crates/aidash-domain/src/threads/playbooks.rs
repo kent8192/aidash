@@ -3,10 +3,11 @@
 //! The record lives in `threads.playbooks`. A Thread with no Playbook keeps
 //! `NULL`; the Tenant Configurator keeps its fixed bare string
 //! (`"tenant_configurator"`) instead of this object.
-use crate::registry::EntityRef;
+use crate::{playbook::Playbook, registry::EntityRef, topology::Violation};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use uuid::Uuid;
 
 /// A Thread uses at most three Playbooks.
 pub const MAX_ITEMS: usize = 3;
@@ -47,7 +48,14 @@ pub struct ThreadPlaybooks {
 	/// Departure key to the Conductor's reason, recorded from part 2 on.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub reasons: BTreeMap<String, String>,
+	/// The standing Duties the person chose where a Playbook leaves one open:
+	/// Playbook id, then the [`duty_key`](crate::playbook::duty_key) (#1659).
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub standing_duties: StandingDuties,
 }
+
+/// Standing Duties by Playbook id and [`duty_key`](crate::playbook::duty_key).
+pub type StandingDuties = BTreeMap<String, BTreeMap<String, Uuid>>;
 
 impl ThreadPlaybooks {
 	/// The record of a Thread that runs one Playbook as written.
@@ -56,6 +64,7 @@ impl ThreadPlaybooks {
 			r#use: PlaybookUse::AsWritten,
 			items: vec![reference],
 			reasons: BTreeMap::new(),
+			standing_duties: BTreeMap::new(),
 		}
 	}
 
@@ -65,6 +74,26 @@ impl ThreadPlaybooks {
 			r#use: PlaybookUse::Adapted,
 			items,
 			reasons: BTreeMap::new(),
+			standing_duties: BTreeMap::new(),
+		}
+	}
+
+	/// The same record with the standing Duties the person chose.
+	pub fn choosing(mut self, standing_duties: StandingDuties) -> Self {
+		self.standing_duties = standing_duties;
+		self
+	}
+
+	/// Fill `playbook`, the document of `reference`, with the standing Duties
+	/// chosen for it.
+	pub fn fill(
+		&self,
+		reference: &EntityRef,
+		playbook: &mut Playbook,
+	) -> Result<(), Vec<Violation>> {
+		match self.standing_duties.get(&reference.id) {
+			Some(chosen) => playbook.choose_duties(chosen),
+			None => Ok(()),
 		}
 	}
 

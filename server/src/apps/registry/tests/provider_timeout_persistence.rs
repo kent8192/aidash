@@ -2,10 +2,10 @@
 //! survive registry HTTP requests, persisted local overrides and the database
 //! constraints.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 
 use aidash_domain::tenancy::TenantName;
 use aidash_server::apps::registry::models::Definition;
@@ -123,12 +123,14 @@ async fn invalid_timeouts_and_unknown_fields_leave_no_registration(
 	let app = endpoint.await;
 	let registrar = tenant_subject(&app, "registrar").await;
 	let tenant = TenantName::new("endpoint").unwrap();
-	let seeded_definitions = app
-		.runtime
-		.registry
-		.list(&tenant, &Default::default())
-		.await
-		.unwrap();
+	let seeded_definitions = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.list(outside, &tenant, &Default::default())
+			.await
+	})
+	.await
+	.unwrap();
 	let mut connection = app.database.lease.handle();
 	for (index, invalid) in invalid_configs.into_iter().enumerate() {
 		let mut value = timeout_model.clone();
@@ -149,6 +151,7 @@ async fn invalid_timeouts_and_unknown_fields_leave_no_registration(
 			.version(&entry.version)
 			.kind(DefinitionKind::Model)
 			.metadata(json!(entry).into())
+			.pre_0138_metadata(None)
 			.finish();
 		let error = Definition::objects()
 			.create_with_conn(&mut connection, &draft)
@@ -169,11 +172,13 @@ async fn invalid_timeouts_and_unknown_fields_leave_no_registration(
 		);
 	}
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.registry
-			.list(&tenant, &Default::default())
-			.await
-			.unwrap(),
+			.list(outside, &tenant, &Default::default())
+			.await)
+		.await
+		.unwrap(),
 		seeded_definitions
 	);
 }
@@ -187,42 +192,6 @@ fn assert_constraint(error: reinhardt::core::exception::Error, constraint: &str)
 	);
 	assert_eq!(database.code(), Some("23514"), "{error}");
 	assert_eq!(database.constraint(), Some(constraint), "{error}");
-}
-
-#[rstest]
-#[tokio::test]
-async fn database_validates_registered_timeouts(
-	#[future] endpoint: EndpointFixture,
-	timeout_model: Value,
-	invalid_configs: Vec<Value>,
-) {
-	// Arrange
-	let app = endpoint.await;
-	app.database.tenant("endpoint").await;
-	let mut connection = app.database.lease.handle();
-	for (index, config) in invalid_configs.into_iter().enumerate() {
-		let mut entry = timeout_model.clone();
-		entry["id"] = json!(format!("raw-invalid-{index}"));
-		entry["config"]
-			.as_object_mut()
-			.unwrap()
-			.extend(config.as_object().unwrap().clone());
-		let definition = Definition::build()
-			.tenant("endpoint")
-			.id(entry["id"].as_str().unwrap())
-			.version("1.0.0")
-			.kind(DefinitionKind::Model)
-			.metadata(entry.into())
-			.finish();
-		// Act / Assert
-		assert_constraint(
-			Definition::objects()
-				.create_with_conn(&mut connection, &definition)
-				.await
-				.unwrap_err(),
-			"registry_model_config",
-		);
-	}
 }
 
 #[rstest]
@@ -250,6 +219,7 @@ async fn database_validates_media_route_members_for_models(
 				.version("1.0.0")
 				.kind(DefinitionKind::Model)
 				.metadata(valid.into())
+				.pre_0138_metadata(None)
 				.finish(),
 		)
 		.await
@@ -266,7 +236,7 @@ async fn database_validates_media_route_members_for_models(
 		entry["id"] = json!(format!("invalid-route-{index}"));
 		entry["config"]["media_routes"] = routes.clone();
 		let definition = Definition::build().tenant("endpoint").id(entry["id"].as_str().unwrap()).version("1.0.0")
-			.kind(DefinitionKind::Model).metadata(entry.into()).finish();
+			.kind(DefinitionKind::Model).metadata(entry.into()).pre_0138_metadata(None).finish();
 		assert_constraint(Definition::objects().create_with_conn(&mut connection, &definition)
 			.await.unwrap_err(), "registry_model_config");
 	}
@@ -373,6 +343,7 @@ async fn database_rejects_malformed_projection_measurement_options(
 			.version("1.0.0")
 			.kind(DefinitionKind::Model)
 			.metadata(entry.into())
+			.pre_0138_metadata(None)
 			.finish();
 		assert_constraint(
 			Definition::objects()
@@ -438,6 +409,7 @@ async fn database_limits_request_estimators_to_known_values(
 			.version("1.0.0")
 			.kind(DefinitionKind::Model)
 			.metadata(entry.into())
+			.pre_0138_metadata(None)
 			.finish();
 		// Act / Assert
 		assert_constraint(
@@ -525,6 +497,7 @@ async fn native_definitions_register_and_retired_fields_are_refused(
 			.version("1.0.0")
 			.kind(DefinitionKind::Model)
 			.metadata(entry.into())
+			.pre_0138_metadata(None)
 			.finish();
 		assert_constraint(
 			Definition::objects()
@@ -540,6 +513,7 @@ async fn native_definitions_register_and_retired_fields_are_refused(
 		.version("1.0.0")
 		.kind(DefinitionKind::Agent)
 		.metadata(agent_on("raw-projection-agent", "ordered-model", "v4").into())
+		.pre_0138_metadata(None)
 		.finish();
 	assert_constraint(
 		Definition::objects()

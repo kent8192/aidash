@@ -240,20 +240,6 @@ impl DeploymentAdministratorScope for NativeDeploymentAdministrator<'_> {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
-	async fn adoption_replay(&mut self, key: &str) -> aidash_application::Result<Option<Value>> {
-		get(self.staging.tx, "marketplace_requests", key)
-			.await
-			.map_err(Into::into)
-	}
-	async fn remember_adoption(
-		&mut self,
-		key: &str,
-		record: Value,
-	) -> aidash_application::Result<()> {
-		put(self.staging.tx, "marketplace_requests", key, &record)
-			.await
-			.map_err(Into::into)
-	}
 	async fn raw_definition(&mut self, reference: &EntityRef) -> aidash_application::Result<Entry> {
 		super::definitions::raw(self.staging.tx, reference)
 			.await

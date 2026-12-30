@@ -176,8 +176,14 @@ pub const OPERATION_INACTIVE: &str = "operation_inactive";
 /// over plain HTTP through its proxy: `http://services.aidash.internal/<service>/<path>`.
 /// `.internal` is reserved for private use, so no public host can take it (#738).
 pub const SERVICES_HOST: &str = "services.aidash.internal";
+/// The host that code in an Execution Pod sends Script SDK / App API requests to,
+/// over plain HTTP through its proxy: `http://api.aidash.internal/...`.
+/// `.internal` is reserved for private use, so no public host can take it (#1657).
+pub const API_HOST: &str = "api.aidash.internal";
 /// The service is not on the Scratch Space, or no such External service exists.
 pub const SERVICE_NOT_AVAILABLE: &str = "external_service_not_available";
+/// The Script tool that asked does not declare `external:<service>` (#1657).
+pub const SERVICE_NOT_DECLARED: &str = "external_service_not_declared";
 /// No Catalog Approval covers the service on the Scratch Space's Node.
 pub const SERVICE_NOT_APPROVED: &str = "external_service_not_approved";
 /// The only Catalog Approvals there are limited to certain subjects or Agents,

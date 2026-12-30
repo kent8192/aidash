@@ -2,7 +2,7 @@ services:
   postgres:
     # Compose owns its multi-database initialization; isolated ORM fixtures use
     # the separate aidash-test-postgres image built from the test target.
-    image: aidash-compose-postgres:17-pg-jsonschema-0.3.4
+    image: aidash-compose-postgres:17-pgvector-0.8.7
     # Two concurrent sixteen-Node cases use independent pools/databases.
     # pg_stat_statements measures actual SQL in SSE baseline/candidate windows.
     entrypoint:
@@ -32,7 +32,7 @@ services:
         "-c",
         "ident_file=/tmp/aidash-fixture/ident",
         "-c",
-        "shared_preload_libraries=pg_stat_statements,pgroonga_crash_safer",
+        "shared_preload_libraries=pg_stat_statements",
       ]
     build:
       context: ../..

@@ -3,7 +3,6 @@ import type {
   RequestCatalogApprovalInput,
   WithdrawalImpact,
 } from "./generated/models";
-import type { EntityRef } from "./types";
 
 /** Where one version of the Tenant's Registry stands for Catalog Approval. */
 export type ApprovalState = "builtin" | "approved" | "withdrawn" | "unapproved";
@@ -43,100 +42,6 @@ export function approvalState(version: RegistryVersion): ApprovalState {
   if (!version.needs_approval) return "builtin";
   if (!version.approval) return "unapproved";
   return version.approval.enabled ? "approved" : "withdrawn";
-}
-
-const key = (reference: EntityRef) => `${reference.id}@${reference.version}`;
-
-function reference(value: unknown): EntityRef | null {
-  if (!value || typeof value !== "object") return null;
-  const { id, version } = value as Record<string, unknown>;
-  return typeof id === "string" && typeof version === "string"
-    ? { id, version }
-    : null;
-}
-
-/** The exact versions a definition names directly, as the server reads them
- *  when it refuses an approval whose dependency is unapproved. */
-export function dependencies(entry: {
-  kind: string;
-  config: unknown;
-}): EntityRef[] {
-  const config = (entry.config ?? {}) as Record<string, unknown>;
-  const list = (value: unknown): unknown[] =>
-    Array.isArray(value) ? value : [];
-  const field = (value: unknown, name: string): unknown =>
-    value && typeof value === "object"
-      ? (value as Record<string, unknown>)[name]
-      : undefined;
-  const named =
-    entry.kind === "agent"
-      ? [
-          config.model,
-          ...list(config.bindings).map((binding) => field(binding, "target")),
-        ]
-      : entry.kind === "bundle"
-        ? list(config.members)
-        : entry.kind === "cluster"
-          ? [config.coordinator]
-          : [];
-  return named.map(reference).filter((value) => value !== null);
-}
-
-export type Closure = {
-  /** The unapproved versions the target needs, nearest first. */
-  dependencies: RegistryVersion[];
-  /** Needed versions this request cannot approve: absent from the Tenant's
-   *  Registry, or installed copies that Marketplace activation approves. */
-  blocked: { reference: EntityRef; installed: boolean }[];
-};
-
-/** Everything an approval of `target` waits on. `named` is the dependency the
- *  server reported, kept even where this reading of the definition missed it. */
-export function unapprovedClosure(
-  target: RegistryVersion,
-  versions: readonly RegistryVersion[],
-  named?: EntityRef,
-): Closure {
-  const known = new Map(
-    versions.map((version) => [key(version.entry), version]),
-  );
-  const seen = new Set([key(target.entry)]);
-  const queue = [...dependencies(target.entry), ...(named ? [named] : [])];
-  const closure: Closure = { dependencies: [], blocked: [] };
-  for (let next = queue.shift(); next; next = queue.shift()) {
-    if (seen.has(key(next))) continue;
-    seen.add(key(next));
-    const version = known.get(key(next));
-    if (!version) {
-      closure.blocked.push({ reference: next, installed: false });
-      continue;
-    }
-    const state = approvalState(version);
-    if (state === "approved" || state === "builtin") continue;
-    if (version.entry.installation) {
-      closure.blocked.push({ reference: next, installed: true });
-      continue;
-    }
-    closure.dependencies.push(version);
-    queue.push(...dependencies(version.entry));
-  }
-  return closure;
-}
-
-const UNAPPROVED = "CATALOG_DEPENDENCY_UNAPPROVED:";
-
-/** The dependency a refused approval names, or `null` for any other error. */
-export function unapprovedDependency(message: string): EntityRef | null {
-  return namedRef(message, UNAPPROVED);
-}
-
-function namedRef(message: string, prefix: string): EntityRef | null {
-  if (!message.startsWith(prefix)) return null;
-  const named = message.slice(prefix.length).trim();
-  const at = named.lastIndexOf("@");
-  return at > 0
-    ? { id: named.slice(0, at), version: named.slice(at + 1) }
-    : null;
 }
 
 export function compareVersions(left: string, right: string): number {

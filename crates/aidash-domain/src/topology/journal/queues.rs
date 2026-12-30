@@ -1,6 +1,60 @@
 use super::*;
 use crate::topology::team::queued_slots;
 
+/// Evaluate all four ADR 0227 §6 safety invariants for returning a Work Queue Slot
+/// when an Item Run pauses.
+pub fn evaluate_slot_parking_safety(
+	run: &crate::Run,
+	item: &QueueItemRecord,
+	attempt: Option<&AttemptRecord>,
+	external_operation_pending: bool,
+	side_effects_fenced: bool,
+) -> SlotParkingSafety {
+	let attempt_uniquely_identified = attempt.is_some_and(|rec| {
+		rec.attempt == item.attempts
+			&& item.child_task_id == Some(rec.item_task)
+			&& !rec.item_task_ended
+			&& (rec.item_task == run.task_id
+				|| rec.participants.values().any(|p| p.task == run.task_id))
+	});
+	// Every other participant and Run bound to this attempt must be ended/fenced
+	// before returning the entire item's concurrency slot (ADR 0227 §6).
+	let other_writers_fenced = attempt.is_some_and(|rec| {
+		let no_other_live_run = rec
+			.runs
+			.values()
+			.all(|other| other.run == run.id || !other.is_live());
+		let no_other_active_participant = rec
+			.participants
+			.values()
+			.all(|p| p.task == run.task_id || p.ended || p.status.is_terminal());
+		no_other_live_run && no_other_active_participant
+	});
+	let writer_fenced = run.lease_owner.is_none()
+		&& run.control == crate::RunControl::Paused
+		&& other_writers_fenced;
+	let side_effects_settled_or_fenced = !external_operation_pending
+		&& side_effects_fenced
+		&& !matches!(
+			&run.state,
+			crate::RunState::Waiting(wait)
+				if matches!(
+					wait.as_ref(),
+					crate::WaitingState::Operation { .. }
+						| crate::WaitingState::Reconciliation { .. }
+						| crate::WaitingState::Approval { .. }
+				)
+		);
+	let cannot_double_count =
+		item.status == QueueItemStatus::Running && !item.slot_parked && !item.resume_authorized;
+	SlotParkingSafety {
+		attempt_uniquely_identified,
+		writer_fenced,
+		side_effects_settled_or_fenced,
+		cannot_double_count,
+	}
+}
+
 impl State {
 	pub(super) fn queue_item(&self, queue: &str, item: &str) -> Result<&QueueItemRecord, Refusal> {
 		self.queues
@@ -19,7 +73,8 @@ impl State {
 	) -> Result<(Vec<Notice>, Vec<Effect>), Refusal> {
 		use Change::*;
 		let name = match change {
-			Enqueued { queue, .. }
+			Reenqueued { queue, .. }
+			| Enqueued { queue, .. }
 			| QueuePassEnqueued { queue, .. }
 			| QueuePassAdmitted { queue, .. }
 			| QueuePassRecorded { queue, .. }
@@ -30,6 +85,9 @@ impl State {
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
 			| HoldReleased { queue, .. }
+			| InterventionParked { queue, .. }
+			| InterventionResumeAuthorized { queue, .. }
+			| InterventionHoldCleared { queue, .. }
 			| ProfileHoldOpened { queue, .. }
 			| ProfileHoldResolved { queue, .. }
 			| ItemReconciliationOpened { queue, .. }
@@ -63,7 +121,13 @@ impl State {
 			return Err(Refusal::Stopped);
 		}
 		match change {
-			Enqueued {
+			Reenqueued {
+				waiter,
+				wave,
+				items,
+				..
+			}
+			| Enqueued {
 				waiter,
 				wave,
 				items,
@@ -105,10 +169,65 @@ impl State {
 				{
 					return Err(Refusal::Stopped);
 				}
+				let mut inherited = Vec::new();
+				if self.evidence_cutover.is_some() {
+					let predecessors = match change {
+						Reenqueued { predecessors, .. } => Some(predecessors),
+						_ => None,
+					};
+					if predecessors.is_some_and(|p| p.len() != items.len()) {
+						return Err(Refusal::StaleHolder);
+					}
+					let mut claimed = BTreeSet::new();
+					for spec in items {
+						let matching = q.state.items.values().filter(|row| {
+							row.spec.inputs == spec.inputs
+								&& row.spec.instruction == spec.instruction
+						});
+						let Some(id) = predecessors.and_then(|p| p.get(&spec.item_id)) else {
+							if matching.into_iter().any(|row| {
+								q.executions
+									.get(&row.spec.item_id)
+									.is_some_and(|e| e.judge_not_yet_attempts > 0)
+							}) {
+								return Err(Refusal::Invalid(
+									"Supply the predecessor for re-enqueued work.".into(),
+								));
+							}
+							continue;
+						};
+						let prev = q.executions.get(id).ok_or(Refusal::UnknownItem)?;
+						if !prev.phase.is_terminal()
+							|| !claimed.insert(id)
+							|| q.executions
+								.values()
+								.any(|e| e.predecessor.as_ref() == Some(id))
+							|| prev.judge_not_yet_attempts >= 3
+							|| matching.into_iter().any(|row| {
+								q.executions.get(&row.spec.item_id).is_some_and(|e| {
+									e.judge_not_yet_attempts > prev.judge_not_yet_attempts
+								})
+							}) {
+							return Err(Refusal::StaleHolder);
+						}
+						inherited.push((
+							spec.item_id.clone(),
+							id.clone(),
+							prev.judge_not_yet_attempts,
+						));
+					}
+				}
 				let (wave_id, ids) = q
 					.state
 					.enqueue_identified(entries, wave.clone(), items.clone(), wave_id)
 					.map_err(Refusal::Invalid)?;
+				for (id, predecessor, used) in inherited {
+					let mut exec = initial_execution(&q.state.items[&id]);
+					exec.predecessor = Some(predecessor);
+					exec.judge_not_yet_attempts = used;
+					exec.retire_evidence_gates();
+					q.executions.insert(id, exec);
+				}
 				q.wave_waiters.insert(wave_id, waiter.clone());
 				if let Some(task) = source {
 					q.state.set_source_task(&ids, task);
@@ -232,8 +351,17 @@ impl State {
 				return Ok((pass.notices, vec![]));
 			}
 			JudgmentHold {
-				item, task, held, ..
+				item,
+				task,
+				held,
+				cause,
+				..
 			} => {
+				if (self.evidence_cutover.is_some() && *held && cause.is_none())
+					|| (!held && cause.is_some())
+				{
+					return Err(Refusal::StaleHolder);
+				}
 				if !held && q.state.running_count() >= q.state.scaler.effective_limit() as usize {
 					return Err(Refusal::StaleHolder);
 				}
@@ -245,7 +373,36 @@ impl State {
 				{
 					return Err(Refusal::StaleHolder);
 				}
+				if let Some(exec) = q.executions.get_mut(item) {
+					if exec.held_image_reader.is_some() {
+						return Err(Refusal::StaleHolder);
+					}
+					// Use the existing progress event and JudgmentHold wire shapes
+					// together. Only the adjacent task-bound observation qualifies.
+					if *held
+						&& cause.is_none() && let Some(event) = exec.history.last()
+						&& event.operation == "page_image_mismatch"
+						&& event
+							.request_id
+							.as_deref()
+							.and_then(|id| Uuid::parse_str(id).ok())
+							== Some(*task)
+					{
+						let reader = event.from.as_ref().ok_or(Refusal::UnknownParticipant)?;
+						if exec.judge_until.is_some()
+							|| !exec
+								.evidence_requirements()
+								.iter()
+								.any(|req| req.page_image_readers().contains(reader))
+						{
+							return Err(Refusal::StaleHolder);
+						}
+						exec.held_image_reader = Some(reader.clone());
+						i.error.clone_from(&event.reason);
+					}
+				}
 				i.judgment_hold = *held;
+				i.judgment_hold_cause = if *held { *cause } else { None };
 				i.status = if *held {
 					QueueItemStatus::Pending
 				} else {
@@ -267,9 +424,11 @@ impl State {
 					} else {
 						execution::ItemPhase::ReadyToJudge
 					};
+					exec.judgment_hold_cause = if *held { *cause } else { None };
 				}
 			}
 			ItemDispatched {
+				investigate,
 				item,
 				task,
 				budget_refused,
@@ -313,6 +472,7 @@ impl State {
 					return Err(Refusal::DuplicateTask);
 				}
 				let pin = pin_revision(
+					self.evidence_cutover.is_some(),
 					self.topology.as_ref().ok_or(Refusal::Unlinked)?,
 					self.revision,
 					&self.playbook_instructions,
@@ -331,10 +491,18 @@ impl State {
 					}
 					exec.participants.clear();
 					exec.judge_until = None;
-					exec.judge_not_yet_attempts = 0;
 					exec.last_error = None;
 				}
-				start_attempt(q, item, pin);
+				// Adoption is per item. A new Item Task for an already started
+				// item can change its source Runs but cannot upgrade its policy.
+				let first_dispatch = !q.attempts.contains_key(item);
+				start_attempt(q, item, pin, self.evidence_cutover.is_some());
+				if first_dispatch {
+					q.executions
+						.get_mut(item)
+						.ok_or(Refusal::UnknownItem)?
+						.investigate = *investigate;
+				}
 				q.last_evaluated_at.get_or_insert(now);
 			}
 			Readmitted {
@@ -354,19 +522,33 @@ impl State {
 				{
 					return Err(Refusal::StaleHolder);
 				}
+				if row.slot_parked && !row.resume_authorized {
+					return Err(Refusal::Invalid(
+						"Parked item requires Resume authorization before re-admission".into(),
+					));
+				}
+				let admission = DispatchAdmission {
+					budget_refused: false,
+					capacity_waiting: q.capacity_waiting,
+					now,
+				};
+				let allow_during_outage = row.outage_continuation
+					== Some(OutageContinuation::NewTaskInput)
+					&& q.state.outage_hold.is_some();
+				let slots = if row.outage_continuation == Some(OutageContinuation::NewTaskInput) {
+					q.state.available_slots_for_new_task_input(admission)
+				} else {
+					q.state.available_slots(admission)
+				};
 				// Readmission uses the same recorded window and unified admission
 				// decision as a fresh start. The host brings the item back, so a
 				// correction needs no reply to be its own candidate.
-				let next = q
-					.state
-					.next_runnable(|id| id == item || q.correction_ready(id), now);
-				if next != Some(item.as_str())
-					|| q.state.available_slots(DispatchAdmission {
-						budget_refused: false,
-						capacity_waiting: q.capacity_waiting,
-						now,
-					}) == 0
-				{
+				let next = q.state.next_runnable_with_outage(
+					|id| id == item || q.correction_ready(id),
+					now,
+					allow_during_outage,
+				);
+				if next != Some(item.as_str()) || slots == 0 {
 					return Err(Refusal::Invalid(
 						"Readmission must take the first eligible slot".into(),
 					));
@@ -385,10 +567,101 @@ impl State {
 				let row = q.state.items.get_mut(item).ok_or(Refusal::UnknownItem)?;
 				row.status = QueueItemStatus::Running;
 				row.awaiting_correction = false;
+				row.slot_parked = false;
+				row.resume_authorized = false;
+				row.parked_intervention_id = None;
+				row.parked_intervention_generation = None;
+				row.parked_intervention_kind = None;
+				row.outage_continuation = None;
 				if let Some(exec) = q.executions.get_mut(item) {
 					exec.phase = execution::ItemPhase::Running;
 				}
 				q.last_evaluated_at.get_or_insert(now);
+			}
+			InterventionParked {
+				item,
+				attempt,
+				task,
+				intervention_id,
+				generation,
+				kind,
+				reason,
+				safety,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt || row.child_task_id != Some(*task) {
+					return Err(Refusal::StaleHolder);
+				}
+				let attempt_rec = q
+					.attempts
+					.get(item)
+					.and_then(|m| m.get(attempt))
+					.ok_or(Refusal::StaleHolder)?;
+				if attempt_rec.item_task != *task || attempt_rec.item_task_ended {
+					return Err(Refusal::Ended);
+				}
+				let returned = q
+					.state
+					.park_for_intervention(
+						item,
+						*kind,
+						*intervention_id,
+						*generation,
+						reason.clone(),
+						*safety,
+					)
+					.map_err(|code| match code {
+						"unknown_item" => Refusal::UnknownItem,
+						"ended" => Refusal::Ended,
+						_ => Refusal::StaleHolder,
+					})?;
+				if let Some(exec) = q.executions.get_mut(item) {
+					exec.last_error = Some(reason.clone());
+					if returned {
+						exec.phase = execution::ItemPhase::WaitingForRecovery;
+					}
+				}
+				self.last_change_at = Some(now);
+			}
+			InterventionResumeAuthorized {
+				item,
+				attempt,
+				task,
+				intervention_id,
+				generation,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt || row.child_task_id != Some(*task) {
+					return Err(Refusal::StaleHolder);
+				}
+				let attempt_rec = q
+					.attempts
+					.get(item)
+					.and_then(|m| m.get(attempt))
+					.ok_or(Refusal::StaleHolder)?;
+				if attempt_rec.item_task != *task || attempt_rec.item_task_ended {
+					return Err(Refusal::Ended);
+				}
+				q.state
+					.authorize_parked_resume(item, *intervention_id, *generation)
+					.map_err(|code| match code {
+						"unknown_item" => Refusal::UnknownItem,
+						"ended" => Refusal::Ended,
+						_ => Refusal::StaleHolder,
+					})?;
+				self.last_change_at = Some(now);
+			}
+			InterventionHoldCleared { .. } => {
+				q.state.clear_intervention_hold();
+				self.last_change_at = Some(now);
 			}
 			JudgeLease {
 				item,
@@ -416,10 +689,11 @@ impl State {
 				}
 				// A lease can always end, even after its item left the judgeable
 				// phases, or it would block the item when it comes back.
-				let judgeable = matches!(
-					exec.phase,
-					execution::ItemPhase::ReadyToJudge | execution::ItemPhase::JudgmentHold
-				);
+				let judgeable = exec.held_image_reader.is_none()
+					&& matches!(
+						exec.phase,
+						execution::ItemPhase::ReadyToJudge | execution::ItemPhase::JudgmentHold
+					);
 				if !judgeable
 					&& !matches!(action, JudgeAction::Release | JudgeAction::HandoffCommitted)
 				{
@@ -432,6 +706,7 @@ impl State {
 							|| record.judge_dispatch_state.is_some()
 							|| record.judge_retry_at.is_some_and(|at| at > now)
 							|| record.judge_failures > 3
+							|| (exec.evidence_gates_retired && exec.judge_not_yet_attempts >= 3)
 						{
 							return Err(Refusal::StaleHolder);
 						}
@@ -494,7 +769,8 @@ impl State {
 						}
 					}
 					JudgeAction::LocalNotYet => {
-						if exec.judge_generation != *generation
+						if exec.evidence_gates_retired
+							|| exec.judge_generation != *generation
 							|| exec.judge_until.is_some()
 							|| record.judge_dispatch_state.is_some()
 						{
@@ -536,10 +812,14 @@ impl State {
 					attempt_rec.judge_retry_at = None;
 					let row = q.state.items.get_mut(item).ok_or(Refusal::UnknownItem)?;
 					row.judgment_hold = true;
+					row.judgment_hold_cause =
+						Some(crate::goal::machine::HoldCause::JudgeFailureLimitReached);
 					row.status = QueueItemStatus::Pending;
 					row.error = Some(error.clone());
 					if let Some(exec) = q.executions.get_mut(item) {
 						exec.phase = execution::ItemPhase::JudgmentHold;
+						exec.judgment_hold_cause =
+							Some(crate::goal::machine::HoldCause::JudgeFailureLimitReached);
 						exec.last_error = Some(error.clone());
 					}
 					return Ok((
@@ -798,14 +1078,24 @@ impl State {
 					return Err(Refusal::StaleHolder);
 				}
 				let exec = q.executions.get_mut(item).ok_or(Refusal::StaleHolder)?;
+				if exec.held_image_reader.is_some() {
+					return Err(Refusal::StaleHolder);
+				}
+				if exec.evidence_gates_retired
+					&& *phase == execution::ItemPhase::WaitingForCorrection
+					&& exec.judge_not_yet_attempts >= 3
+				{
+					return Err(Refusal::StaleHolder);
+				}
 				exec.phase = *phase;
 				if *phase == execution::ItemPhase::WaitingForCorrection {
 					if let Some(row) = q.state.items.get_mut(item) {
 						row.status = QueueItemStatus::Pending;
 						row.awaiting_correction = true;
 					}
-					if let Some(attempt_rec) =
-						q.attempts.get_mut(item).and_then(|m| m.get_mut(attempt))
+					if self.evidence_cutover.is_none()
+						&& let Some(attempt_rec) =
+							q.attempts.get_mut(item).and_then(|m| m.get_mut(attempt))
 					{
 						attempt_rec.judge_failures = 0;
 						attempt_rec.judge_retry_at = None;
@@ -849,9 +1139,39 @@ impl State {
 				q.settled_trees
 					.retain(|(_, at)| now - *at < chrono::Duration::seconds(30));
 			}
-			HoldReleased { sign_in, .. } => {
+			HoldReleased {
+				sign_in,
+				dependency_scope,
+				item,
+				attempt,
+				generation,
+				continuation,
+				..
+			} => {
 				if *sign_in {
 					q.state.resume_after_sign_in();
+				} else if dependency_scope.is_some()
+					|| item.is_some()
+					|| attempt.is_some()
+					|| generation.is_some()
+					|| continuation.is_some()
+				{
+					let (Some(scope), Some(item_id), Some(attempt_num), Some(hold_gen)) =
+						(dependency_scope, item, attempt, generation)
+					else {
+						return Err(Refusal::Invalid(
+							"Scoped HoldReleased requires dependency_scope, item, attempt, and generation"
+								.into(),
+						));
+					};
+					let mode = continuation.unwrap_or(OutageContinuation::Reset);
+					q.state
+						.resume_after_outage_scoped(scope, item_id, *attempt_num, *hold_gen, mode)
+						.map_err(|code| match code {
+							"unknown_item" => Refusal::UnknownItem,
+							"ended" => Refusal::Ended,
+							_ => Refusal::StaleHolder,
+						})?;
 				} else {
 					q.state.resume_after_outage();
 				}
@@ -1077,6 +1397,33 @@ impl State {
 		Ok((vec![], vec![]))
 	}
 
+	pub(super) fn is_image_hold_entry(&self, queue_name: &str, item: &str, task: Uuid) -> bool {
+		self.queues.get(queue_name).is_some_and(|q| {
+			q.executions.get(item).is_some_and(|exec| {
+				exec.history.last().is_some_and(|event| {
+					event.operation == "page_image_mismatch"
+						&& event
+							.request_id
+							.as_deref()
+							.and_then(|id| Uuid::parse_str(id).ok())
+							== Some(task)
+				})
+			})
+		})
+	}
+
+	pub(super) fn is_image_hold_recovery(&self, queue_name: &str, item: &str) -> bool {
+		self.queues.get(queue_name).is_some_and(|q| {
+			q.state
+				.items
+				.get(item)
+				.is_some_and(|row| row.status == QueueItemStatus::Pending && row.judgment_hold)
+				&& q.executions
+					.get(item)
+					.is_some_and(|exec| exec.held_image_reader.is_some())
+		})
+	}
+
 	/// Move a running item to its successor attempt (ADR 0213, ADR 0240 §3).
 	/// Unlike a retry, nothing the item produced is reset: the execution keeps
 	/// its files, open Asks, outputs and work, and only the seats are rebound
@@ -1098,8 +1445,21 @@ impl State {
 		if row.status.is_terminal() {
 			return Err(Refusal::Ended);
 		}
-		if row.status != QueueItemStatus::Running
-			|| row.judgment_hold
+		let recovering = row.status == QueueItemStatus::Pending
+			&& row.judgment_hold
+			&& q.executions
+				.get(item)
+				.is_some_and(|e| e.held_image_reader.is_some());
+		if recovering
+			&& (q.capacity_waiting
+				|| q.state.admission_wait_at(now).is_some()
+				|| !q.state.item_admitted(item, now)
+				|| (!row.keeps_slot
+					&& q.state.running_count() >= q.state.scaler.effective_limit() as usize))
+		{
+			return Err(Refusal::StaleHolder);
+		}
+		if (!recovering && (row.status != QueueItemStatus::Running || row.judgment_hold))
 			|| row.attempts != attempt
 			|| row.child_task_id.is_none()
 		{
@@ -1123,6 +1483,7 @@ impl State {
 		}
 		// The successor starts on the revision in force now, like any new attempt.
 		let pin = pin_revision(
+			self.evidence_cutover.is_some(),
 			self.topology.as_ref().ok_or(Refusal::Unlinked)?,
 			self.revision,
 			&self.playbook_instructions,
@@ -1130,6 +1491,19 @@ impl State {
 			queue_name,
 			task,
 		)?;
+		if recovering {
+			let exec = &q.executions[item];
+			if record.judge_dispatch_state.is_some()
+				|| exec.pinned().is_none_or(|old| old.revision >= pin.revision)
+				|| !exec
+					.evidence_requirements()
+					.iter()
+					.all(|req| pin.evidence_requirements.contains(req))
+			{
+				return Err(Refusal::StaleHolder);
+			}
+		}
+		let old_task = record.item_task;
 		if !self.used_tasks.insert(task) {
 			return Err(Refusal::DuplicateTask);
 		}
@@ -1150,7 +1524,9 @@ impl State {
 				});
 			}
 			record.item_task_ended = true;
-			record.judge_retry_at = None;
+			if self.evidence_cutover.is_none() {
+				record.judge_retry_at = None;
+			}
 			for part in record.participants.values_mut() {
 				if !part.ended && !part.status.is_terminal() {
 					effects.push(Effect::CancelParticipantTask { task: part.task });
@@ -1169,16 +1545,29 @@ impl State {
 			}
 		}
 		if let Some(row) = q.state.items.get_mut(item) {
+			if recovering {
+				row.judgment_hold = false;
+				row.judgment_hold_cause = None;
+				row.status = QueueItemStatus::Running;
+				row.error = None;
+			}
 			row.attempts = row.attempts.saturating_add(1);
 		}
+		let prior_requirements = q
+			.executions
+			.get(item)
+			.map(|exec| exec.evidence_requirements().to_vec())
+			.unwrap_or_default();
 		// The successor works in the same Item Output Folder.
 		q.state.bind_child_task(item, task, None);
-		start_attempt(q, item, pin);
+		start_attempt(q, item, pin, self.evidence_cutover.is_some());
 		if let Some(exec) = q.executions.get_mut(item) {
 			// Seats bind again on the successor's Tasks; what they produced stays.
+			if recovering {
+				exec.prepare_image_recovery(old_task, &prior_requirements);
+			}
 			exec.release_seats_for_migration();
 			exec.judge_until = None;
-			exec.judge_not_yet_attempts = 0;
 			exec.last_error = None;
 		}
 		for (run, run_task) in runs_to_cancel {
@@ -1229,7 +1618,15 @@ impl State {
 					|| q.executions
 						.get(item)
 						.is_some_and(|e| e.phase == execution::ItemPhase::WaitingForRecovery));
-			if (i.status != QueueItemStatus::Running && !fails_wait)
+			// The Pod deadline may have returned this attempt before its
+			// failure could be delivered. Only the same parked attempt may
+			// surrender its Task without acquiring a second slot.
+			let returns_delivery = matches!(outcome, Outcome::CapacityReturned)
+				&& q.attempts
+					.get(item)
+					.and_then(|a| a.get(&i.attempts))
+					.is_some_and(|a| a.can_return_delivery_capacity(i, None));
+			if (i.status != QueueItemStatus::Running && !fails_wait && !returns_delivery)
 				|| i.child_task_id != Some(task)
 			{
 				return Err(Refusal::StaleHolder);
@@ -1295,7 +1692,9 @@ impl State {
 				}
 				attempt_rec.item_task_ended = true;
 			}
-			attempt_rec.judge_retry_at = None;
+			if self.evidence_cutover.is_none() {
+				attempt_rec.judge_retry_at = None;
+			}
 			for part in attempt_rec.participants.values_mut() {
 				if is_failure || is_capacity || is_transient_retry {
 					if !part.ended && !part.status.is_terminal() {
@@ -1537,25 +1936,27 @@ impl Queue {
 				row.keeps_slot = true;
 				continue;
 			}
+			let attempt = self.attempts.get(id).and_then(|m| m.get(&row.attempts));
+			let image_hold = self
+				.executions
+				.get(id)
+				.is_some_and(|exec| exec.held_image_reader.is_some());
 			row.keeps_slot = row.keeps_slot
-				&& row.parked()
-				&& self
-					.attempts
-					.get(id)
-					.and_then(|m| m.get(&row.attempts))
-					.is_some_and(AttemptRecord::has_working_participant);
+				&& ((row.parked() && attempt.is_some_and(AttemptRecord::has_working_participant))
+					|| (row.judgment_hold
+						&& image_hold && attempt
+						.is_some_and(AttemptRecord::has_active_working_seat)));
 		}
 	}
 
 	fn correction_ready(&self, item: &str) -> bool {
-		self.executions.get(item).is_some_and(|exec| {
-			exec.phase == execution::ItemPhase::WaitingForCorrection
-				&& !exec.pending_notices.is_empty()
-		})
+		self.executions
+			.get(item)
+			.is_some_and(execution::ItemExecution::correction_ready)
 	}
 
-	/// Corrections become runnable when the pending delivery reaches the
-	/// Journal, and compete with the other items in the queue's one order.
+	/// Corrections and resumed parked items become runnable when ready,
+	/// competing with the other items in the queue's one order.
 	fn next_runnable(&self, now: DateTime<Utc>) -> Option<&str> {
 		self.state
 			.next_runnable(|id| self.correction_ready(id), now)
@@ -1621,6 +2022,7 @@ fn initial_execution(row: &QueueItemRecord) -> execution::ItemExecution {
 
 /// Everything a new attempt runs with, read from the revision in force now.
 fn pin_revision(
+	retired: bool,
 	applied: &AppliedTopology,
 	revision: u64,
 	playbook_instructions: &BTreeMap<String, String>,
@@ -1640,9 +2042,12 @@ fn pin_revision(
 		document: applied.document.without_sources(),
 		bindings: members_of(slot, &applied.bindings),
 		playbook_instructions: members_of(slot, playbook_instructions),
-		evidence_requirements: slot
-			.effective_evidence(&row.spec)
-			.map_err(Refusal::Invalid)?,
+		evidence_requirements: if retired {
+			vec![]
+		} else {
+			slot.effective_evidence(&row.spec)
+				.map_err(Refusal::Invalid)?
+		},
 	})
 }
 
@@ -1656,9 +2061,20 @@ fn members_of<T: Clone>(
 		.collect()
 }
 
-fn start_attempt(q: &mut Queue, item: &str, pin: execution::PinnedRevision) {
+fn start_attempt(q: &mut Queue, item: &str, pin: execution::PinnedRevision, retired: bool) {
 	let row = &q.state.items[item];
-	Queue::bind_attempt(
+	let prior = q
+		.executions
+		.get(item)
+		.and_then(|e| e.predecessor.as_deref())
+		.filter(|_| !q.attempts.contains_key(item))
+		.unwrap_or(item);
+	let inherited = q
+		.attempts
+		.get(prior)
+		.and_then(|m| m.values().next_back())
+		.map(|r| (r.judge_failures, r.judge_retry_at));
+	let record = Queue::bind_attempt(
 		q.attempts.entry(item.to_owned()).or_default(),
 		row.attempts,
 		pin.item_task_id,
@@ -1667,6 +2083,13 @@ fn start_attempt(q: &mut Queue, item: &str, pin: execution::PinnedRevision) {
 		.executions
 		.entry(item.to_owned())
 		.or_insert_with(|| initial_execution(row));
+	if retired {
+		exec.retire_evidence_gates();
+		if let Some((failures, deadline)) = inherited {
+			record.judge_failures = failures;
+			record.judge_retry_at = deadline;
+		}
+	}
 	exec.phase = execution::ItemPhase::Running;
 	exec.start_attempt(pin);
 }
@@ -1783,7 +2206,57 @@ impl State {
 					.executions
 					.entry(id.clone())
 					.or_insert_with(|| initial_execution(row));
+				if self.evidence_cutover.is_some() {
+					for (reference, d) in &exec_delta.deliveries {
+						match target.deliveries.get(reference) {
+							Some(old)
+								if old.producer != d.producer
+									|| old.recipient != d.recipient
+									|| !d.decisions.starts_with(&old.decisions) =>
+							{
+								return Err(Refusal::StaleHolder);
+							}
+							None => match d.producer.as_ref() {
+								Some(p) => {
+									let pin = target.pinned().ok_or(Refusal::StaleHolder)?;
+									if p.agent_binding.is_latest()
+										|| pin.bindings.get(&p.participant).map(|b| &b.agent)
+											!= Some(&p.agent_binding) || p.attempt_id
+										!= crate::settlement::AttemptId::for_queue_item(
+											pin.item_task_id,
+										) || p.run_id.is_nil() || p.task_id.is_nil()
+									{
+										return Err(Refusal::StaleHolder);
+									}
+								}
+								None => {
+									// Allow constrained recovery of historical pre-cutover
+									// deliveries (`Delivery::legacy`) for already-completed
+									// items without fabricating producer provenance or
+									// follow-up eligibility (ADR 0274).
+									if target.phase != execution::ItemPhase::Completed
+										|| !d.decisions.is_empty() || d.verified_at_acceptance
+										|| d.consumer_receipt.is_some()
+									{
+										return Err(Refusal::StaleHolder);
+									}
+								}
+							},
+							_ => {}
+						}
+					}
+					if target
+						.deliveries
+						.keys()
+						.any(|id| !exec_delta.deliveries.contains_key(id))
+					{
+						return Err(Refusal::StaleHolder);
+					}
+				}
 				exec_delta.apply_to(target);
+				if self.evidence_cutover.is_some() {
+					target.retire_evidence_gates();
+				}
 			}
 			prior.wave_waiters.clone_from(&delta.wave_waiters);
 			prior.waiter.clone_from(&delta.waiter);

@@ -258,12 +258,19 @@ fn notebook(texts: [&str; 3]) -> Result<Vec<u8>, K> {
 }
 
 fn cell(b: &Value, o: &Value, t: &Value) -> Result<Value, K> {
-	let outputs = |v: &Value| (v.get("outputs").cloned(), v.get("execution_count").cloned());
+	fn outputs(cell: &Value) -> (Option<&Value>, Option<&Value>) {
+		(cell.get("outputs"), cell.get("execution_count"))
+	}
 	let winner = if o["source"] == t["source"] {
-		if outputs(b) != outputs(o) && outputs(b) != outputs(t) {
+		let (base, ours, theirs) = (outputs(b), outputs(o), outputs(t));
+		// ADR 0182 keeps concurrent output-only edits in conflict on unchanged source.
+		if ours == base {
+			t
+		} else if theirs == base || (o["source"] != b["source"] && ours == theirs) {
+			o
+		} else {
 			return Err(K::NotebookOutputsChanged);
 		}
-		if outputs(b) == outputs(o) { t } else { o }
 	} else if b["source"] == t["source"] {
 		o
 	} else if b["source"] == o["source"] {

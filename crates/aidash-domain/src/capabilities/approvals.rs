@@ -3,8 +3,9 @@ use crate::capabilities::records::Record;
 use crate::policy::{Evaluation, PolicyBundle, SubjectKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-// Serializable approvals contracts.
+mod lifecycle;
 use chrono::{DateTime, Utc};
+pub use lifecycle::{ApprovalEvent, ApprovalState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,13 +123,13 @@ pub fn workbench_policy(bundle: &PolicyBundle) -> PolicyBundle {
 }
 /// The state of a new approval: `approvable` says whether any Eligible
 /// approver may decide it now.
-pub fn requested_state(direct: bool, grant: bool, approvable: bool) -> &'static str {
+pub fn requested_state(direct: bool, grant: bool, approvable: bool) -> ApprovalState {
 	if direct || grant {
-		"approved"
+		ApprovalState::Approved
 	} else if approvable {
-		"pending"
+		ApprovalState::Pending
 	} else {
-		"blocked"
+		ApprovalState::Blocked
 	}
 }
 /// The kind of the Human Request the Home puts to the root person of a remote Run's chain when
@@ -210,14 +211,23 @@ pub fn home_verdict(response: Option<&Value>, answered_by: Option<&str>) -> Home
 	}
 }
 
-pub fn projection(record: &Record, expired: bool) -> Value {
-	let status = match record.state.as_str() {
-		"pending" if !expired => "approval_required",
-		"pending" | "denied" | "revoked" | "blocked" => "blocked",
-		"approved" | "attempted" => "running",
-		other => other,
+pub fn projection(record: &Record, expired: bool) -> crate::Result<Value> {
+	use ApprovalState as S;
+	let state = record.approval_state()?;
+	let status = match state {
+		S::Pending if !expired => "approval_required",
+		S::Pending | S::Denied | S::Revoked | S::Blocked => "blocked",
+		S::Approved | S::Attempted => "running",
+		other => other.as_str(),
 	};
-	json!({"operation_id":record.id,"approval_id":record.id,"status":status,"approval_state":if expired&&record.state=="pending"{"expired"}else{&record.state},"approval_revision":record.revision,"targets":record.data["targets"],"decided_by":record.data["decided_by"],"expires_at":record.expires_at,"grant_id":record.data["grant_id"],"effects_may_have_occurred":record.data["attempted_at"].is_string(),"error":record.data["error"]})
+	let visible = if expired && state == S::Pending {
+		S::Expired
+	} else {
+		state
+	};
+	Ok(
+		json!({"operation_id":record.id,"approval_id":record.id,"status":status,"approval_state":visible,"approval_revision":record.revision,"targets":record.data["targets"],"decided_by":record.data["decided_by"],"expires_at":record.expires_at,"grant_id":record.data["grant_id"],"effects_may_have_occurred":record.data["attempted_at"].is_string(),"error":record.data["error"]}),
+	)
 }
 
 #[cfg(test)]

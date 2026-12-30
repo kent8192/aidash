@@ -48,6 +48,7 @@ fn openapi_for(offering: aidash_domain::offering::Offering) -> Result<OpenApiSch
 	apps::drives::views::openapi(&mut contracts, &mut document)?;
 	apps::uploads::views::openapi(&mut contracts, &mut document)?;
 	apps::collections::openapi::register(&mut contracts, &mut document)?;
+	apps::tenant_apps::openapi::register(&mut contracts, &mut document)?;
 	apps::execution::capabilities::serializers::openapi::register(&mut contracts, &mut document)?;
 	apps::workspaces::serializers::openapi::register(&mut contracts, &mut document)?;
 	apps::execution::generation::serializers::openapi::register(&mut contracts, &mut document)?;
@@ -201,6 +202,13 @@ impl Contracts {
 			operation.request_body = None;
 		}
 		Ok(operation)
+	}
+	pub fn json_ok<E: EndpointInfo, T: JsonSchema>(
+		&mut self,
+		document: &mut OpenApiSchema,
+		endpoint: impl FnOnce() -> E,
+	) -> Result<()> {
+		self.response::<E, T>(document, endpoint, 200, "application/json")
 	}
 	pub fn response<E: EndpointInfo, T: JsonSchema>(
 		&mut self,

@@ -12,7 +12,72 @@ pub(crate) struct Scope<'a> {
 	pub(crate) bindings: Option<&'a aidash_domain::registry::bindings::BindingSnapshot>,
 	pub(crate) confirmed_input:
 		Option<&'a aidash_domain::federation::execution::node_handoff::ConfirmedInput>,
+	/// Set by a successful terminal effect for its one final lease check.
+	ending_grant: Option<Uuid>,
 }
+
+impl<'a> Scope<'a> {
+	pub(crate) fn new(runtime: &'a crate::federation::Federation, access: &'a mut Access) -> Self {
+		Self {
+			access,
+			runtime,
+			bindings: None,
+			confirmed_input: None,
+			ending_grant: None,
+		}
+	}
+}
+
+/// A signed peer can confirm only its own exact, already committed cancellation.
+/// No Task contents or general authority survive revocation.
+pub(crate) async fn cancelled_attempt(
+	outside: &mut aidash_application::OutsideTx,
+	f: &crate::federation::Federation,
+	admitted: &aidash_application::federation::inbound::Admitted,
+	grant: Uuid,
+	admission: Uuid,
+	attempt: Uuid,
+) -> crate::Result<bool> {
+	use reinhardt::query::{JoinType, QueryStatementBuilder, TableRef};
+	let scope = aidash_application::tenancy::TenancyScope::tenant(admitted.tenant.as_str())?;
+	let query = Query::select()
+		.column(("s", "attempt_id"))
+		.from_as(Alias::new("authorization_remote_grants"), Alias::new("g"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(
+				Alias::new("authorization_remote_execution"),
+				Alias::new("b"),
+			),
+			Expr::col(("b", "grant_id"))
+				.equals(("g", "id"))
+				.and(Expr::col(("b", "tenant")).equals(("g", "tenant")))
+				.and(Expr::col(("b", "task_id")).equals(("g", "task_id"))),
+		)
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("execution_task_settlements"), Alias::new("s")),
+			Expr::col(("s", "run_id"))
+				.equals(("b", "admission_id"))
+				.and(Expr::col(("s", "tenant")).equals(("g", "tenant")))
+				.and(Expr::col(("s", "task_id")).equals(("g", "task_id"))),
+		)
+		.and_where(Expr::col(("g", "id")).eq(Expr::value(grant)))
+		.and_where(Expr::col(("g", "tenant")).eq(admitted.tenant.as_str()))
+		.and_where(Expr::col(("g", "node")).eq(admitted.receiver.node.as_str()))
+		.and_where(Expr::col(("g", "node_id")).eq(admitted.sender.to_string()))
+		.and_where(Expr::col(("g", "revoked")).eq(true))
+		.and_where(Expr::col(("b", "admission_id")).eq(Expr::value(admission)))
+		.and_where(Expr::col(("s", "attempt_id")).eq(Expr::value(attempt)))
+		.and_where(Expr::col(("s", "disposition_kind")).eq("cancelled"))
+		.and_where(Expr::col(("s", "completion_message_id")).is_null())
+		.to_string(PostgresQueryBuilder);
+	let found: Option<Uuid> = crate::database::native::query_scalar(&query)
+		.scalar_optional(f.store.pool.in_scope_with(outside, &scope))
+		.await?;
+	Ok(found == Some(attempt))
+}
+
 pub(crate) async fn previous_replay(
 	access: &mut Access,
 	grant: Uuid,
@@ -130,4 +195,4 @@ pub(crate) mod search;
 
 pub(crate) mod humans;
 
-mod connections;
+pub(crate) mod connections;

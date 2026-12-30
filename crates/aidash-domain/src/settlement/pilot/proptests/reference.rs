@@ -136,6 +136,7 @@ struct Gate {
 	generation: u64,
 	revocations: u32,
 	checks: u64,
+	conductor_retries: u32,
 	pilot: Option<usize>,
 	helper: Option<usize>,
 	/// Samples lost in this round.
@@ -285,12 +286,10 @@ impl Expected {
 		let late = gate
 			.doubt_since
 			.is_some_and(|since| now - since >= DEADLINE);
-		let stopped = if ready.is_empty() {
-			None
-		} else if no_pilot && gate.lost >= self.setup.max_repairs {
-			Some(PilotInterventionReason::RepairBudgetExhausted)
-		} else if late {
+		let stopped = if late {
 			Some(PilotInterventionReason::UnverifiableDeadlineExceeded)
+		} else if !ready.is_empty() && no_pilot && gate.lost >= self.setup.max_repairs {
+			Some(PilotInterventionReason::RepairBudgetExhausted)
 		} else {
 			None
 		};
@@ -325,7 +324,12 @@ impl Expected {
 				let Some(gate) = self.gate.as_mut().filter(|_| fresh) else {
 					return false;
 				};
-				gate.begin_round();
+				// A route change invalidates the sample, not the round.
+				gate.drop_pilot();
+				gate.checking = None;
+				gate.unreadable = None;
+				gate.proof = None;
+				gate.waiver = None;
 				gate.threshold = threshold;
 				gate.generation += 1;
 			}
@@ -470,7 +474,9 @@ impl Expected {
 	fn operate(&mut self, by: GateOperatorKind, authority: bool, fresh: bool, exit: Exit) -> bool {
 		let allowed = match by {
 			GateOperatorKind::Person => true,
-			GateOperatorKind::Conductor => exit != Exit::Close,
+			GateOperatorKind::Conductor => {
+				exit != Exit::Close && self.gate.as_ref().is_some_and(|g| g.conductor_retries < 2)
+			}
 			GateOperatorKind::Participant => false,
 		};
 		let Some(gate) = self.gate.as_mut().filter(|_| allowed && authority && fresh) else {
@@ -480,6 +486,9 @@ impl Expected {
 			Exit::Retry => {
 				if gate.stopped.is_none() {
 					return false;
+				}
+				if by == GateOperatorKind::Conductor {
+					gate.conductor_retries += 1;
 				}
 				gate.begin_round();
 				self.queue.retry_failures();
@@ -626,6 +635,7 @@ impl Expected {
 			gate.pilot,
 			gate.helper,
 			gate.lost,
+			gate.conductor_retries,
 			gate.doubt_since.map(|since| (now - since).min(DEADLINE)),
 			gate.stopped,
 		)
@@ -647,6 +657,7 @@ impl Gate {
 			generation: 1,
 			revocations: 0,
 			checks: 0,
+			conductor_retries: 0,
 			pilot: None,
 			helper: None,
 			lost: 0,

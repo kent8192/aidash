@@ -7,8 +7,11 @@
 //! versions are extracted at runtime from the actual host-authored notices and
 //! tool responses.
 
-use super::super::conductor_requests::{delivery_refs, quoted_fields, unquoted};
-use super::super::{RunPhase, Scenario, call, common, say};
+use super::super::conductor_requests::{quoted_fields, unquoted};
+use super::super::{
+	RunPhase, Scenario, call, common, extract_delivery_refs, goal_judge_request, say,
+	tool_results_for, user_text_leaves,
+};
 use super::{
 	MET_JSON, PAGES_QUEUE, answer_human, extract_messages, item_id_from_text, item_record,
 	judge_item_id, ocr_topology, participant_from_text, pending_human_request_matching,
@@ -19,6 +22,7 @@ use aidash_server::{
 	authorization::services::execution::testing::work_queue_evaluation_pass, harness::Harness,
 };
 use chrono::Utc;
+use common::native_application as fixture;
 use serde_json::{Value, json};
 use std::{
 	collections::{BTreeMap, BTreeSet, VecDeque},
@@ -29,55 +33,6 @@ use uuid::Uuid;
 // ---------------------------------------------------------------------------
 // Runtime notice / tool-result extractors
 // ---------------------------------------------------------------------------
-
-fn collect_string_leaves(value: &Value, out: &mut Vec<String>) {
-	match value {
-		Value::String(s) => {
-			if let Ok(nested) = serde_json::from_str::<Value>(s)
-				&& (nested.is_object() || nested.is_array())
-			{
-				collect_string_leaves(&nested, out);
-			} else {
-				out.push(s.clone());
-			}
-		}
-		Value::Array(items) => {
-			for item in items {
-				collect_string_leaves(item, out);
-			}
-		}
-		Value::Object(map) => {
-			for val in map.values() {
-				collect_string_leaves(val, out);
-			}
-		}
-		_ => {}
-	}
-}
-
-/// Unwrap all `user`-role message text leaves from a provider request body.
-/// Native projection wraps team notices in JSON `Envelope` strings, so JSON
-/// string leaves must be decoded before scanning line prefixes.
-fn user_text_leaves(body: &Value) -> Vec<String> {
-	let mut leaves = Vec::new();
-	for msg in body["messages"].as_array().into_iter().flatten() {
-		if msg["role"] != "user" {
-			continue;
-		}
-		collect_string_leaves(&msg["content"], &mut leaves);
-	}
-	leaves
-}
-
-/// The unique delivery_refs that the `user` notices name, in arrival order.
-fn extract_delivery_refs(body: &Value) -> Vec<Uuid> {
-	let mut seen = BTreeSet::new();
-	user_text_leaves(body)
-		.iter()
-		.flat_map(|leaf| delivery_refs(leaf))
-		.filter(|id| seen.insert(*id))
-		.collect()
-}
 
 /// Extract unique request IDs from `user` Ask notices in order.
 fn extract_request_ids(body: &Value) -> Vec<String> {
@@ -104,104 +59,11 @@ fn extract_wave_id(body: &Value, queue: &str) -> Option<String> {
 	})
 }
 
-/// Return unwrapped tool results in chronological order for `tool_name`.
-fn tool_results_for(body: &Value, tool_name: &str) -> Vec<Value> {
-	let messages = body["messages"].as_array().into_iter().flatten();
-	let mut call_names: BTreeMap<String, String> = BTreeMap::new();
-	let mut out = Vec::new();
-	for msg in messages {
-		if msg["role"] == "assistant" {
-			for tc in msg["tool_calls"].as_array().into_iter().flatten() {
-				if let (Some(id), Some(name)) = (tc["id"].as_str(), tc["function"]["name"].as_str())
-				{
-					call_names.insert(id.to_owned(), name.to_owned());
-				}
-			}
-			continue;
-		}
-		if msg["role"] != "tool" {
-			continue;
-		}
-		let raw = match msg["content"].as_str() {
-			Some(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.into())),
-			None => msg["content"].clone(),
-		};
-		let provenance_tool = raw["provenance"]["tool"].as_str();
-		let matched_by_id = msg["tool_call_id"]
-			.as_str()
-			.and_then(|id| call_names.get(id))
-			.is_some_and(|name| name == tool_name);
-		if provenance_tool == Some(tool_name) || matched_by_id {
-			let result = raw.get("content").cloned().unwrap_or(raw);
-			out.push(super::super::receipt(&result));
-		}
-	}
-	out
-}
-
 fn is_refusal_result(result: &Value) -> bool {
 	result["status"] == "refused"
 		|| result["status"] == "error"
 		|| result.get("error").is_some()
 		|| result.is_string()
-}
-
-#[test]
-fn runtime_extractors_decode_enveloped_notices_and_tool_results() {
-	let ref_1 = Uuid::new_v4();
-	let ref_2 = Uuid::new_v4();
-	let asked = |request: &str, delivery: Uuid| {
-		format!(
-			"Aidash notice [ask_request]: An Ask.\nQuoted from the Node's records:\n> {{\"request_id\":\"{request}\"}}\n\nAidash notice [result_reference]: The result that follows has delivery_ref {delivery}."
-		)
-	};
-	let body = json!({
-		"messages": [
-			{
-				"role": "user",
-				"content": json!({
-					"source": "user",
-					"content": format!(
-						"{}\n\nCheck page.\n\nAidash notice [work_queue_wave_settled]: A wave.\nQuoted from the Node's records:\n> {{\"queue\":\"pages\",\"wave\":\"ocr-batch-1\"}}",
-						asked("req-aaa", ref_1)
-					)
-				}).to_string()
-			},
-			{
-				"role": "user",
-				"content": json!({
-					"source": "user",
-					"content": format!("{}\n\n{}", asked("req-bbb", ref_2), asked("req-aaa", ref_2))
-				}).to_string()
-			},
-			{
-				"role": "assistant",
-				"tool_calls": [{
-					"id": "call-1",
-					"type": "function",
-					"function": {"name": "queue_delivery_read", "arguments": "{}"}
-				}]
-			},
-			{
-				"role": "tool",
-				"tool_call_id": "call-1",
-				"content": json!({
-					"source": "tool",
-					"provenance": {"tool": "queue_delivery_read", "invocation": "call-1"},
-					"content": {"delivery_ref": ref_1.to_string(), "version": 0, "state": "undecided"}
-				}).to_string()
-			}
-		]
-	});
-	assert_eq!(extract_delivery_refs(&body), vec![ref_1, ref_2]);
-	assert_eq!(extract_request_ids(&body), vec!["req-aaa", "req-bbb"]);
-	assert_eq!(
-		extract_wave_id(&body, "pages").as_deref(),
-		Some("ocr-batch-1")
-	);
-	let reads = tool_results_for(&body, "queue_delivery_read");
-	assert_eq!(reads.len(), 1);
-	assert_eq!(reads[0]["version"], 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -312,9 +174,7 @@ struct OcrDeliveryState {
 #[rstest::rstest]
 #[tokio::test]
 async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let state = Arc::new(Mutex::new(OcrDeliveryState {
@@ -346,7 +206,7 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
 
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
+		if goal_judge_request(body) {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*st.item_judge_calls.entry(item_id).or_default() += 1;
 			}
@@ -360,6 +220,9 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 				return Some(next);
 			}
 			if st.conductor_calls == 5 {
+				return Some(call("capability_load", json!({"alias": "queue_wave_read"})));
+			}
+			if st.conductor_calls == 6 {
 				let wave = st
 					.wave_id
 					.clone()
@@ -494,6 +357,21 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 				}
 			}
 			"feeder" => {
+				if st.feeder_turn == 0 {
+					let enqueue = body["tools"]
+						.as_array()
+						.unwrap()
+						.iter()
+						.map(|tool| &tool["function"])
+						.find(|function| function["name"] == "queue_enqueue")
+						.expect("the Feeder receives queue_enqueue");
+					let description = enqueue["description"].as_str().unwrap();
+					assert!(description.contains("final=false (default)"));
+					assert!(description.contains("final=true"));
+					assert!(description.contains("Other notices can wake you sooner"));
+					assert!(description.contains("host-assigned wave ID for queue_wave_read"));
+					assert!(enqueue["parameters"]["properties"].get("final").is_some());
+				}
 				st.feeder_turn += 1;
 				let turn = st.feeder_turn;
 				st.feeder_tools.push(tools);
@@ -1011,8 +889,9 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 		guard
 			.conductor_tools
 			.iter()
-			.all(|offered| offered.contains(&"queue_wave_read".to_owned())),
-		"Conductor must be offered queue_wave_read: {:?}",
+			.take(5)
+			.all(|offered| !offered.contains(&"queue_wave_read".to_owned())),
+		"The Conductor must load queue_wave_read first: {:?}",
 		guard.conductor_tools
 	);
 	assert!(
@@ -1104,9 +983,7 @@ struct EvidenceAndAccessState {
 #[rstest::rstest]
 #[tokio::test]
 async fn delivery_verification_distinguishes_host_return_absent_ask_correction_and_access(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (runtime, _, _) = fixture.runtime.parts();
 	let scenario = Scenario::open_on(
@@ -1146,7 +1023,7 @@ async fn delivery_verification_distinguishes_host_return_absent_ask_correction_a
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut st = router_state.lock().unwrap();
 
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
+		if goal_judge_request(body) {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*st.item_judge_calls.entry(item_id).or_default() += 1;
 			}

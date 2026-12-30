@@ -60,14 +60,6 @@ pub enum RunControlState {
 }
 
 impl RunControlState {
-	pub fn as_control(self) -> RunControl {
-		match self {
-			Self::Active => RunControl::Active,
-			Self::Paused(_) => RunControl::Paused,
-			Self::Cancelled => RunControl::Cancelled,
-		}
-	}
-
 	pub fn pause_owner(self) -> Option<PauseOwner> {
 		match self {
 			Self::Paused(owner) => Some(owner),
@@ -210,6 +202,11 @@ pub enum WaitResolver {
 		hold_generation: u64,
 		hold: ProfileHoldKind,
 	},
+	/// An authorized person must approve or request changes before committing
+	/// the Fold into Space Base and publishing Drive deliverables (ADR 0271).
+	CompletionReview {
+		review_id: Uuid,
+	},
 }
 
 /// Content-free resolver projection safe for lists, WaitGraph and cross-Node views.
@@ -252,6 +249,7 @@ pub enum WaitResolverSummary {
 	ProfileHold {
 		hold: ProfileHoldKind,
 	},
+	CompletionReview,
 }
 
 impl From<&ProfileWaitSubscription> for WaitResolver {
@@ -356,6 +354,9 @@ impl WaitResolver {
 			WaitingState::Settle { request_id, .. } => Self::CardSettle {
 				request_id: Some(*request_id),
 			},
+			WaitingState::CompletionReview { review_id, .. } => Self::CompletionReview {
+				review_id: *review_id,
+			},
 		}
 	}
 
@@ -388,6 +389,7 @@ impl WaitResolver {
 			| Self::HumanRequest { .. }
 			| Self::CapabilityApproval { .. }
 			| Self::AwaitingConductorDecision { .. }
+			| Self::CompletionReview { .. }
 			| Self::ProfileHold {
 				hold: ProfileHoldKind::SignIn | ProfileHoldKind::ApiKey,
 				..
@@ -468,6 +470,7 @@ impl WaitResolver {
 			}
 			Self::PendingConductorDelivery { .. } => WaitResolverSummary::PendingConductorDelivery,
 			Self::ProfileHold { hold, .. } => WaitResolverSummary::ProfileHold { hold: *hold },
+			Self::CompletionReview { .. } => WaitResolverSummary::CompletionReview,
 		}
 	}
 }
@@ -490,9 +493,9 @@ impl RunActivity {
 		match self {
 			Self::Runnable | Self::Terminal { .. } => false,
 			Self::Suspended(resolver) => match resolver {
-				WaitResolver::HumanRequest { .. } | WaitResolver::CapabilityApproval { .. } => {
-					false
-				}
+				WaitResolver::HumanRequest { .. }
+				| WaitResolver::CapabilityApproval { .. }
+				| WaitResolver::CompletionReview { .. } => false,
 				// Another job can end it as well: a sign-in, a new key or a reset allowance.
 				WaitResolver::ProfileHold { .. }
 				| WaitResolver::Timer { .. }
@@ -530,6 +533,17 @@ impl RunActivity {
 			return Self::Suspended(WaitResolver::from_pause_owner(owner));
 		}
 		if control == RunControlState::Cancelled {
+			if let RunState::Waiting(wait) = state
+				&& let WaitingState::FailureDelivery {
+					last_delivery_error,
+					..
+				} = wait.as_ref()
+				&& !crate::run_state::failure_delivery_immediate(
+					RunControl::Cancelled,
+					last_delivery_error.as_deref(),
+				) {
+				return Self::Suspended(WaitResolver::from_recovered_waiting(wait, recovery));
+			}
 			return Self::Runnable;
 		}
 		if let RunState::Waiting(wait) = state {

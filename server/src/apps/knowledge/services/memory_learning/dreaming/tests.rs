@@ -1,6 +1,8 @@
 use super::*;
 use crate::apps::execution::test_database as native_database;
 use crate::authorization::{Authorization, identity::SubjectIdentity};
+use crate::database::fixture::{AccessFixture as _, PoolFixture as _};
+use crate::database::test_root;
 use aidash_application::{
 	plan_connections::{self as plans, ExchangeRequest, Issued, RefreshFailure},
 	provider_access::KeyMaterialReader,
@@ -23,11 +25,17 @@ impl provider_credentials::Store for UnusedPlanBackend {
 	fn resource(&self, id: Uuid) -> String {
 		format!("aidash-store/unused/{id}")
 	}
-	async fn create(&self, _tenant: &str, _id: Uuid) -> aidash_application::Result<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_id: Uuid,
+	) -> aidash_application::Result<()> {
 		Err(unused_plan_error())
 	}
 	async fn add_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_tenant: &str,
 		_resource: &str,
 		_key: &SecretString,
@@ -36,18 +44,34 @@ impl provider_credentials::Store for UnusedPlanBackend {
 	}
 	async fn versions(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_tenant: &str,
 		_resource: &str,
 	) -> aidash_application::Result<Vec<String>> {
 		Err(unused_plan_error())
 	}
-	async fn disable(&self, _tenant: &str, _version: &str) -> aidash_application::Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_version: &str,
+	) -> aidash_application::Result<()> {
 		Err(unused_plan_error())
 	}
-	async fn destroy(&self, _tenant: &str, _version: &str) -> aidash_application::Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_version: &str,
+	) -> aidash_application::Result<()> {
 		Err(unused_plan_error())
 	}
-	async fn delete(&self, _tenant: &str, _resource: &str) -> aidash_application::Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_resource: &str,
+	) -> aidash_application::Result<()> {
 		Err(unused_plan_error())
 	}
 }
@@ -55,6 +79,15 @@ impl provider_credentials::Store for UnusedPlanBackend {
 #[async_trait]
 impl KeyMaterialReader for UnusedPlanBackend {
 	async fn read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> aidash_application::Result<SecretString> {
+		self.read_isolated(tenant, resource, version).await
+	}
+	async fn read_isolated(
 		&self,
 		_tenant: &str,
 		_resource: &str,
@@ -121,9 +154,26 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 		authorization: backend,
 	}));
 	let authorization = Authorization { pool: pool.clone() };
+	let node = NodeName::derived("acme");
+	let address = aidash_domain::nodes::NodeAddress {
+		deployment: deployment.clone(),
+		node: node.clone(),
+	};
+	// The Agent reads its own Model, so the policy has to know both.
+	let mut subjects = serde_json::Map::from_iter([("alice".into(), json!({ "kind": "user" }))]);
+	for (id, version) in [
+		("alpha-agent", "1.0.0"),
+		("alpha-agent", "2.0.0"),
+		("beta-agent", "1.0.0"),
+	] {
+		subjects.insert(
+			aidash_domain::qualified_agent(&address, id, version),
+			json!({ "kind": "agent", "node": node }),
+		);
+	}
 	let bundle = serde_json::from_value(json!({
 		"tenant": "acme",
-		"subjects": { "alice": { "kind": "user" } },
+		"subjects": subjects,
 		"policies": [{
 			"id": "work",
 			"effect": "allow",
@@ -137,13 +187,16 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 		.replace("acme", 0, bundle, "fixture")
 		.await
 		.unwrap();
-	let issued = authorization
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let identity_id = Uuid::new_v4();
 	let mapping_id = Uuid::new_v4();
-	let plan_id = Uuid::new_v4();
+	let plan_id = Uuid::now_v7();
 	let credential_id = issued.credential.id;
 	database
 		.fixture(async move |tx| {
@@ -151,11 +204,18 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 			native::query(
 				&Query::insert()
 					.into_table("dashboard_identities")
-					.columns(["id", "issuer", "subject", "approval_request_mail"])
+					.columns([
+						"id",
+						"issuer",
+						"subject",
+						"last_valid_at",
+						"approval_request_mail",
+					])
 					.values_panic([
 						Expr::value(identity_id),
 						Expr::value("https://issuer.example"),
 						Expr::value("alice-external"),
+						Expr::value(now),
 						Expr::value(true),
 					])
 					.to_string(PostgresQueryBuilder),
@@ -215,7 +275,9 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 						Expr::value("client-1"),
 						Expr::value("acct-1"),
 						Expr::value(format!("aidash-store/plan-connections/{plan_id}")),
-						Expr::value("v1"),
+						Expr::value(format!(
+							"aidash-store/plan-connections/{plan_id}/versions/1"
+						)),
 						Expr::value("active"),
 						Expr::value(now + Duration::hours(1)),
 						Expr::value(now + Duration::days(30)),
@@ -233,8 +295,10 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 	let registry = crate::registry::Registry::new(pool.clone(), &deployment)
 		.unwrap()
 		.with_plan_connections(true);
+	test_root(async |outside| registry.seed_system(outside).await)
+		.await
+		.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let node = NodeName::derived("acme");
 	let model: crate::registry::Entry = serde_json::from_value(json!({
 		"id": "aaa-plan-model",
 		"version": "1.0.0",
@@ -275,7 +339,9 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 		agent("beta-agent", "1.0.0"),
 	];
 	for entry in &entries {
-		registry.register(&tenant, entry.clone()).await.unwrap();
+		test_root(async |outside| registry.register(outside, &tenant, entry.clone()).await)
+			.await
+			.unwrap();
 		crate::database::run_owner(crate::database::run_root(async |outside| {
 			authorization
 				.set_catalog(
@@ -327,4 +393,71 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 		}
 	);
 	assert_eq!(daily_calls, DEFAULT_DAILY_CALLS);
+}
+
+/// #2747: a refused job sleeps until the allowance renews. A limit that a person
+/// raised while the job was being settled lets it ask again soon.
+#[rstest::rstest]
+#[case::used_up(1, 0, true)]
+#[case::raised_since(2, 0, false)]
+#[case::used_up_yesterday(1, 1, false)]
+#[tokio::test]
+async fn a_used_up_allowance_renews_at_the_next_day(
+	#[from(native_database::database)] database: native_database::DatabaseFuture,
+	#[case] daily_calls: i64,
+	#[case] days_ago: i64,
+	#[case] waits: bool,
+) {
+	use crate::apps::knowledge::models::memory_documents::{
+		MemoryDreamingRoutes, MemoryDreamingUsage,
+	};
+	use reinhardt::db::orm::Model;
+	// Arrange
+	let database = database.await;
+	let tenancy = database.tenant("acme").await;
+	let pool = database.pool().await;
+	let owner = "subject:alice";
+	let mut tx = pool.begin(&tenancy).await.unwrap();
+	MemoryDreamingRoutes::objects()
+		.insert_with_executor(
+			&mut *tx,
+			&MemoryDreamingRoutes {
+				id: Uuid::new_v4(),
+				tenant: "acme".into(),
+				owner: owner.into(),
+				revision: 1,
+				enabled: true,
+				selection: None,
+				payer: None,
+				daily_calls,
+				deferral: None,
+				configured_by: None,
+				configured_node: None,
+				reconciliation_mode: "enforce".into(),
+				next_reconciliation: None,
+			},
+		)
+		.await
+		.unwrap();
+	MemoryDreamingUsage::objects()
+		.insert_with_executor(
+			&mut *tx,
+			&MemoryDreamingUsage {
+				id: Uuid::new_v4(),
+				tenant: "acme".into(),
+				owner: owner.into(),
+				day_number: day() - days_ago,
+				calls: 1,
+			},
+		)
+		.await
+		.unwrap();
+
+	// Act
+	let renews = renewal(tx.as_mut(), "acme", owner).await.unwrap();
+	tx.rollback().await.unwrap();
+
+	// Assert
+	let next_day = DateTime::from_timestamp((day() + 1) * 86400, 0);
+	assert_eq!(renews, next_day.filter(|_| waits));
 }

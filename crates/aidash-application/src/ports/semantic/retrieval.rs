@@ -1,4 +1,5 @@
 //! A retrieval scope keeps the original credential, index, entry, and source locks.
+use crate::ports::ScopeValue;
 use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::semantic::{
 	EmbeddingConfig, Source,
@@ -7,7 +8,6 @@ use aidash_domain::semantic::{
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 #[async_trait]
@@ -111,22 +111,15 @@ pub async fn with_retrieval_phase<'o, T: Send + 'o>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = Arc::new(Mutex::new(None::<T>));
-	let slot_for_work = Arc::clone(&slot);
+	let result = ScopeValue::new("retrieval phase slot", "retrieval phase lost its value");
+	let slot = result.clone();
 	phases
 		.with_phase(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("retrieval phase slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("retrieval phase slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("retrieval phase lost its value".into()))
+	result.take()
 }

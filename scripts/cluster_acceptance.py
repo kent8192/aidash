@@ -15,17 +15,16 @@ import time
 import uuid
 
 from golden_path import (
-    ROOT, api_request, approve, approve_fixture_external_requests, completed_run, default_node, latest_task_run,
-    approve_fixture_tool_calls, completion_messages, entity, reconcile_uncertain_http, tenant_subject,
-    tool_binding, tool_descriptor, wait_for,
+    ROOT, api_request, approve, approve_fixture_external_requests, approve_fixture_tool_calls,
+    capture_pre_interruption_actix, completion_messages, default_node, entity, open_agent_thread,
+    reconcile_uncertain_http, researcher_address, tenant_subject, tool_binding, tool_descriptor,
+    verify_actix_recovery, wait_for,
 )
 from administrator_fixture import administrator_command, administrator_identity, token_from_output
 from cluster_runtime import fixture_runtime
 
-from cluster_workload_certificates import provision_root, render
 
-
-def configure_research(base, node, fixture_url, issue, administrator_token):
+def configure_research(base, deployment, fixture_url, issue, administrator_token):
     """Register and approve the research closure as its Tenant's subject.
 
     `issue(tenant, subject)` mints the Tenant's first Subject Credential from the host (#484).
@@ -34,7 +33,7 @@ def configure_research(base, node, fixture_url, issue, administrator_token):
         "coordinator@1.0.0", "researcher@1.0.0",
     ), administrator_token=administrator_token)
     token = subject["token"]
-    tool = entity("tool", "research-http", tool_descriptor(node, {
+    tool = entity("tool", "research-http", tool_descriptor(deployment, {
         "transport": "http", "endpoint": fixture_url + "/research", "replay": "unsafe",
     }))
     tool["schema"] = {"type": "object", "required": ["topic"], "properties": {"topic": {"type": "string"}}, "additionalProperties": False}
@@ -42,22 +41,72 @@ def configure_research(base, node, fixture_url, issue, administrator_token):
         entity("model", "fixture-model", {"provider": "openai_compatible", "model_id": "protocol-fixture", "endpoint": fixture_url + "/v1", "context_window": 256000, "provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {"currency": "USD", "input_per_million": 0}}),
         tool,
         # The coordinator's inherited lease must include its child's tool (#401).
-        entity("agent", "coordinator", {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Discover, delegate and synthesize.", "bindings": [tool_binding(node, "research-http")], "remove_default": [], "max_steps": 128}, capability="task.coordinate"),
-        entity("cluster", "research-cluster", {"coordinator": {"id": "coordinator", "version": "1.0.0"}}),
-        entity("agent", "researcher", {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Research and publish findings.", "bindings": [tool_binding(node, "research-http")], "remove_default": [], "max_steps": 128}),
+        entity("agent", "coordinator", {
+            "model": {"id": "fixture-model", "version": "1.0.0"},
+            "instructions": "Discover, delegate and synthesize.",
+            "bindings": [tool_binding(deployment, "research-http")], "remove_default": [],
+        }, capability="task.coordinate"),
+        entity("agent", "researcher", {
+            "model": {"id": "fixture-model", "version": "1.0.0"},
+            "instructions": "Research and publish findings.",
+            "bindings": [tool_binding(deployment, "research-http")], "remove_default": [],
+        }),
     ]
     for entry in entries:
         api_request(base, "/api/registry", entry, token=token)
     approve(base, tenant, token, entries)
-    return token, default_node(base, tenant, token)[1]
+    node, address = default_node(base, tenant, token)
+    discovered = api_request(base, "/api/discover", {"capability": "web.search", "language": "ja"}, token=token)
+    assert {a["node_id"] for a in discovered["agents"]} == {address}
+    assert researcher_address(discovered) == address
+    return token, node
+
+
+def start_research(base, token, node):
+    opened = open_agent_thread(base, token, node, "Cluster recovery acceptance",
+                               "Compare Rust web frameworks", "coordinator")
+    return opened["id"]
+
+
+def interrupt_and_recover_actix(base, thread, token, fixture_status, interrupt_worker):
+    """Capture the original Actix Run and completed siblings while held, interrupt the worker, then verify recovery."""
+    # The fixture holds the Actix HTTP response unboundedly until the worker is killed,
+    # so capture both completed siblings and the original Actix Run ID before interruption.
+    before_status = wait_for(
+        lambda: status if (status := fixture_status())["remote_effect_started"] else None,
+        timeout=300,
+        label="Actix external effect",
+    )
+    actix, before, before_actix_key = capture_pre_interruption_actix(
+        base, thread, before_status["effects"], token
+    )
+    interrupt_worker()
+    reconciled_key = reconcile_uncertain_http(
+        base, before["id"], lambda: fixture_status()["effects"], token
+    )
+
+    def complete():
+        value = api_request(base, f"/api/threads/{thread}", token=token)
+        return value if len(value["tasks"]) == 4 and all(t["status"] == "COMPLETED" for t in value["tasks"]) else False
+
+    snapshot = wait_for(complete, timeout=600, label="cluster golden path")
+    after_status = fixture_status()
+    recovered = verify_actix_recovery(
+        base, actix["id"], before["id"], before_actix_key, reconciled_key,
+        after_status["effects"], after_status["requests"], token,
+    )
+    assert len(completion_messages(snapshot)) == 4
+    return snapshot, recovered
 
 
 def main():
+    from cluster_workload_certificates import provision_root, render
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--kubeconfig", required=True)
     parser.add_argument("--image", default="aidash:orchestration-local")
     parser.add_argument("--frontend-image", default="aidash-frontend:orchestration-local")
-    parser.add_argument("--postgres-image", default="aidash-postgres:17-pg-jsonschema-0.3.4")
+    parser.add_argument("--postgres-image", default="aidash-postgres:17-pgvector-0.8.7")
     parser.add_argument("--distribution", choices=["kubernetes"], required=True)
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--dashboard", action="store_true")
@@ -153,9 +202,7 @@ def main():
             "-v", "ON_ERROR_STOP=1", "-c", sql))
         admin_token = token_from_output(kube(
             "exec", "deployment/ops-a-aidash-server", "--", "manage", *administrator_command(identity)))
-        token, address = configure_research(base_a, "aidash://ops-a", "http://fixture:8000", issue_credential, admin_token)
-        discovered = api_request(base_a, "/api/discover", {"capability": "web.search", "language": "ja"}, token=token)
-        assert {a["node_id"] for a in discovered["agents"]} == {address}
+        token, node_name = configure_research(base_a, "aidash://ops-a", "http://fixture:8000", issue_credential, admin_token)
 
         def approve_calls():
             while not approval_stop.wait(2):
@@ -170,34 +217,19 @@ def main():
 
         approval_thread = threading.Thread(target=approve_calls, daemon=True)
         approval_thread.start()
-        goal = api_request(base_a, "/api/threads", {"title": "Cluster recovery acceptance", "request": "Compare Rust web frameworks", "target": {"id": "research-cluster", "version": "1.0.0"}, "target_kind": "cluster"}, token=token)
-        thread = goal["id"]
-        # Poll the fixture independently of subject state reads: those can take
-        # longer than the held HTTP result, so kill before looking up the Run.
-        wait_for(lambda: api_request(fixture_url, "/status")["remote_effect_started"], timeout=300, label="Actix external effect")
-        pods = json.loads(kube("get", "pods", "-l", "app.kubernetes.io/instance=ops-a,app.kubernetes.io/component=worker", "-o", "json"))["items"]
-        assert len(pods) == 1
-        kube("delete", "pod", pods[0]["metadata"]["name"], "--grace-period=0", "--force", "--wait=false")
-        kube("scale", "deployment/ops-a-aidash-worker", "--replicas=3")
-        kube("scale", "deployment/ops-a-aidash-server", "--replicas=2")
-        print("Killed Node A worker after effect; scaled workers to three and servers to two", flush=True)
-        tasks = api_request(base_a, f"/api/threads/{thread}", token=token)["tasks"]
-        actix = next(task for task in tasks if task["title"] == "Actix")
-        before = latest_task_run(base_a, actix["id"], token)
-        assert before is not None, "The Actix task must have a Run"
-        reconciled_key = reconcile_uncertain_http(base_a, before["id"], lambda: api_request(fixture_url, "/status")["effects"], token)
+        thread = start_research(base_a, token, node_name)
 
-        def complete():
-            value = api_request(base_a, f"/api/threads/{thread}", token=token)
-            return value if len(value["tasks"]) == 4 and all(t["status"] == "COMPLETED" for t in value["tasks"]) else False
+        def interrupt_worker():
+            pods = json.loads(kube("get", "pods", "-l", "app.kubernetes.io/instance=ops-a,app.kubernetes.io/component=worker", "-o", "json"))["items"]
+            assert len(pods) == 1
+            kube("delete", "pod", pods[0]["metadata"]["name"], "--grace-period=0", "--force", "--wait=false")
+            kube("scale", "deployment/ops-a-aidash-worker", "--replicas=3")
+            kube("scale", "deployment/ops-a-aidash-server", "--replicas=2")
+            print("Killed Node A worker after effect; scaled workers to three and servers to two", flush=True)
 
-        snapshot = wait_for(complete, timeout=600, label="cluster golden path")
-        recovered = wait_for(lambda: completed_run(base_a, before["id"], token), label="same research run")
-        assert len(completion_messages(snapshot)) == 4
-        effects = api_request(fixture_url, "/status")
-        assert len(effects["effects"]) == 3
-        assert effects["requests"][reconciled_key] == 1, "An uncertain Unsafe HTTP invocation must not be replayed automatically"
-        assert any(e["kind"] == "execution.recovered" and e["data"].get("run_id") == recovered["id"] for e in api_request(base_a, "/api/events", token=token)["events"])
+        snapshot, recovered = interrupt_and_recover_actix(
+            base_a, thread, token, lambda: api_request(fixture_url, "/status"), interrupt_worker
+        )
         assert not approval_errors, approval_errors
         approval_stop.set()
         approval_thread.join(timeout=5)

@@ -232,7 +232,7 @@ impl ChannelScope for NativeChannels<'_, '_> {
 		message: Uuid,
 		digest: &str,
 	) -> Result<MessageContext> {
-		{
+		let insertion = {
 			let query_bind_1 = message;
 			let query_bind_2 = thread;
 			let query_bind_4 = digest;
@@ -276,6 +276,12 @@ impl ChannelScope for NativeChannels<'_, '_> {
 			.execute(&mut **self.lease.tx())
 			.await?
 		};
+		if insertion.rows_affected() == 1 {
+			return Ok(MessageContext {
+				attachment_digest: digest.to_owned(),
+			});
+		}
+		// A concurrent winner's digest may only be visible to a new statement.
 		let context: ContextRecord =
 			{
 				let query_bind_1 = thread;

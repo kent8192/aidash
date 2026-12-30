@@ -118,18 +118,7 @@ async fn run_scoped<T: Send + 'static>(
 	+ Send
 	+ 'static,
 ) -> Result<T> {
-	let pool = pool.clone();
-	let scope = TenancyScope::tenant(tenant)?;
-	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-		Box::pin(async move {
-			pool.scoped_boxed(outside, &scope, move |tx, _within| work(tx))
-				.await
-		})
-	})
-	.await
-	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
-	output.apply_refusal_note();
-	output.value.map_err(Into::into)
+	super::run_scoped(pool, TenancyScope::tenant(tenant)?, work).await
 }
 impl NativeRepository {
 	async fn upsert_fenced_with(
@@ -148,8 +137,10 @@ impl NativeRepository {
 		let tenant_owned = tenant.to_owned();
 		let subject_owned = subject.to_owned();
 		let row = row.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, tenant, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Re-check authority before taking claim/row locks so lock order
 				// matches DashboardIdentities -> site_signin_claims -> SiteSignins.
 				if let Some(authority) = &authority {
@@ -198,8 +189,10 @@ impl NativeRepository {
 		let tenant_owned = tenant.to_owned();
 		let subject_owned = subject.to_owned();
 		let ids = ids.to_vec();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, tenant, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
 				}

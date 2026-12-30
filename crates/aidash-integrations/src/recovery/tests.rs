@@ -55,17 +55,21 @@ async fn serve(
 	let mut state = state.lock().unwrap();
 	let base = "/storage/v1/b/fixture-bucket/o";
 	if method == "POST" && uri.path() == "/upload/storage/v1/b/fixture-bucket/o" {
-		if query.get("ifGenerationMatch").map(String::as_str) != Some("0")
-			|| query.get("uploadType").map(String::as_str) != Some("media")
-		{
+		let Some(expected) = query.get("ifGenerationMatch").map(String::as_str) else {
+			return StatusCode::BAD_REQUEST.into_response();
+		};
+		if query.get("uploadType").map(String::as_str) != Some("media") {
 			return StatusCode::BAD_REQUEST.into_response();
 		}
 		let name = query.get("name").unwrap().clone();
 		if name == "denied" {
 			return (StatusCode::FORBIDDEN, "recovery-canary-token").into_response();
 		}
-		if state.objects.contains_key(&name) {
-			return StatusCode::PRECONDITION_FAILED.into_response();
+		match (expected, state.objects.get(&name)) {
+			("0", Some(_)) => return StatusCode::PRECONDITION_FAILED.into_response(),
+			("0", None) => {}
+			(expected, Some((current, _))) if current == expected => {}
+			_ => return StatusCode::PRECONDITION_FAILED.into_response(),
 		}
 		state.next += 1;
 		let generation = state.next.to_string();
@@ -193,4 +197,59 @@ async fn recovery_listing_keeps_opaque_pages_and_errors_never_reflect_credential
 		.to_string();
 	assert!(!error.contains("recovery-canary-token"));
 	assert!(!error.contains("127.0.0.1"));
+}
+
+#[tokio::test]
+async fn conditional_generation_writes_enforce_cas_on_gcs_and_object_store() {
+	let (_server, gcs) = fixture().await;
+	let in_memory =
+		ObjectStoreRecoveryObjects::new(Arc::new(object_store::memory::InMemory::new()));
+	for store in [
+		&gcs as &dyn RecoveryObjects,
+		&in_memory as &dyn RecoveryObjects,
+	] {
+		assert_eq!(
+			store
+				.head_generation("homes/abc/ledger.cbor")
+				.await
+				.unwrap(),
+			None
+		);
+		let g1 = store
+			.put_if_generation("homes/abc/ledger.cbor", None, b"v1")
+			.await
+			.unwrap();
+		assert_eq!(
+			store
+				.head_generation("homes/abc/ledger.cbor")
+				.await
+				.unwrap()
+				.as_deref(),
+			Some(g1.as_str())
+		);
+		assert!(matches!(
+			store
+				.put_if_generation("homes/abc/ledger.cbor", None, b"v2")
+				.await,
+			Err(crate::Error::Conflict(_))
+		));
+		let g2 = store
+			.put_if_generation("homes/abc/ledger.cbor", Some(&g1), b"v2")
+			.await
+			.unwrap();
+		assert_ne!(g1, g2);
+		assert!(matches!(
+			store
+				.put_if_generation("homes/abc/ledger.cbor", Some(&g1), b"stale")
+				.await,
+			Err(crate::Error::Conflict(_))
+		));
+		let current = store
+			.get("homes/abc/ledger.cbor", Some(&g2))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(current.bytes, b"v2");
+		assert_eq!(current.generation, g2);
+	}
 }

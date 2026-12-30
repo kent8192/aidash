@@ -141,6 +141,33 @@ impl PurgeStep {
 	}
 }
 
+/// Only a successfully completed, lease-fenced step hands off to the next.
+/// Stalled is an operator projection and never an alternative terminal state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress<E> {
+	Retry(PurgeStep, E),
+	Advance(PurgeStep),
+	Purged,
+}
+impl PurgeStep {
+	pub fn after<E>(self, result: std::result::Result<(), E>) -> Progress<E> {
+		if let Err(error) = result {
+			return Progress::Retry(self, error);
+		}
+		self.next().map_or(Progress::Purged, Progress::Advance)
+	}
+}
+#[test]
+fn a_stalled_purge_retries_even_the_last_step() {
+	assert!(stalled(u32::MAX));
+	for step in PurgeStep::ALL {
+		assert_eq!(
+			step.after(Err("no proof")),
+			Progress::Retry(step, "no proof")
+		);
+	}
+	assert_eq!(PurgeStep::Finish.after(Ok::<_, ()>(())), Progress::Purged);
+}
 /// Whether a purge that failed `failures` times in a row has stalled.
 pub fn stalled(failures: u32) -> bool {
 	failures >= STALLED_AFTER_FAILURES

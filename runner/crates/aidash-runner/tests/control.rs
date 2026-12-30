@@ -5,6 +5,8 @@ mod cluster;
 mod external;
 #[path = "control/races.rs"]
 mod races;
+#[path = "control/scripts.rs"]
+mod scripts;
 #[path = "control/task_layers.rs"]
 mod task_layers;
 #[path = "control/task_pods.rs"]
@@ -191,7 +193,7 @@ impl Server {
         "cpu":2,"host_tasks":512,"processes":128,"memory_bytes":2147483648_u64,"working_bytes":4096,"temporary_bytes":4096,
         "namespace":"sandbox","preview_port":8080,"handover_port":8080,"proxy_endpoint":"http://192.0.2.20:3128","pod_image":image,"helper_image":image,
         "storage_class":"csi","proxy_namespace":"app","proxy_selector":{"app":"proxy"},"preview_namespace":"app","preview_selector":{"app":"preview"},"resolved_image_source":"imageVolume",
-        "external_agent_jobs":{"image":image,"storage_class":"csi","proxy_ip":"192.0.2.20","proxy_port":3128}});
+        "external_agent_jobs":{"image":image,"proxy_ip":"192.0.2.20","proxy_port":3128,"control_endpoint":"http://192.0.2.30:8080"}});
 		if let Some(map) = overrides.as_object() {
 			let target = cfg.as_object_mut().unwrap();
 			for (k, v) in map {
@@ -295,10 +297,15 @@ async fn server_requests_through_tcp() {
 	let root = tempfile::tempdir().unwrap();
 	journal_receipt(root.path());
 	let cluster = Cluster::default();
-	let server = Server::start(&cluster, root.path()).await;
-	// The corpus names one claim that no Pod has mounted yet.
+	// The recorded script still runs, so its answer comes only when the hold ends.
+	let brief = json!({"script_answer_seconds": 1});
+	let server = Server::start_with(&cluster, root.path(), brief).await;
+	// The corpus names one Pod-owned ephemeral claim UID (`...0015`) for both
+	// generation 1 and generation 2 in the fixture choreography.
 	let claim = wire(&response("pod_ensure"))["claim"].clone();
 	let claim = claim.as_str().unwrap();
+	let next_claim = wire(&response("pod_ensure_next_generation"))["claim"].clone();
+	let next_claim = next_claim.as_str().unwrap();
 	let release = &request("layer_release")["body"];
 	cluster.put_claim(
 		serde_json::from_value(json!({
@@ -334,8 +341,8 @@ async fn server_requests_through_tcp() {
 			path = &query;
 		}
 		match scenario {
-			// The corpus quiesces a Pod whose command and cell have ended.
-			"layer_quiesce" => {
+			// The script takes a slot of the command and the cell, which have ended.
+			"script_run" => {
 				let result = request("command_result");
 				let path = result["path"].as_str().unwrap();
 				for operation in ["command_submit", "python_cell"] {
@@ -347,12 +354,27 @@ async fn server_requests_through_tcp() {
 					assert_eq!(ended["status"], "stopped", "{operation}");
 				}
 			}
+			"script_test" => {
+				let frame = scripts::frame(1).into();
+				*cluster.example.lock().unwrap() = cluster::Example::Exit(0, frame);
+			}
 			"layer_prune" => cluster.bind(claim),
-			"layer_release" => mounted = cluster.claim(claim),
-			// The next generation names the claim the corpus released before.
+			"pod_stop" => mounted = cluster.claim(claim),
+			// Simulate a claim still awaiting CSI finalizer cleanup after pod_stop
+			// so the corpus exercises explicit layer_release confirmation.
+			"layer_release" => {
+				assert!(cluster.claim(claim).is_none());
+				let mut lingering = mounted.clone().unwrap();
+				lingering.metadata.owner_references = None;
+				cluster.put_claim(lingering);
+			}
+			// The next generation runs on its own Pod-owned ephemeral claim.
 			"pod_ensure_next_generation" => {
 				assert!(cluster.claim(claim).is_none());
-				cluster.put_claim(mounted.take().unwrap());
+				let mut next = mounted.take().unwrap();
+				next.metadata.name = Some(next_claim.to_owned());
+				next.metadata.owner_references = None;
+				cluster.put_claim(next);
 			}
 			_ => {}
 		}
@@ -403,6 +425,17 @@ async fn server_requests_through_tcp() {
 			want["status"] = json!("completed");
 			want["writer_frozen"] = json!(true);
 			want["termination_confirmed"] = json!(true);
+		}
+		if scenario == "script_run" {
+			// The corpus shows a script that has ended. This one runs until it is stopped.
+			assert_eq!(want["status"], "completed");
+			want = json!({"operation_id": want["operation_id"], "status": "running", "ok": false});
+		}
+		if scenario == "script_stop" {
+			want["image_digest"] = json!(cluster::TASK_IMAGE);
+		}
+		if scenario == "script_test" {
+			want["image_digest"] = json!(cluster::RUNNER_IMAGE);
 		}
 		// Current responses can add observations absent from the Python fixtures.
 		if let Some(fields) = want.as_object() {
@@ -818,9 +851,41 @@ async fn isolated_pods_are_charged_once_across_a_restart() {
 
 	let left = cluster.create(&first).await.unwrap();
 	let left_uid = left.metadata.uid.unwrap();
+	// A running stage can be visible before its runtime identity is available.
+	cluster.only_stage_started(&name, None);
+	let waiting = Server::start(&cluster, root.path()).await;
+	assert!(
+		cluster
+			.pod(&name)
+			.unwrap()
+			.metadata
+			.deletion_timestamp
+			.is_none()
+	);
+	assert_eq!(waiting.call("/v3/health", None).await["verified"], false);
+	cluster.only_stage_started(&name, Some(format!("containerd://{}", "a".repeat(64))));
+	waiting.monitor();
+	timeout(Duration::from_secs(15), async {
+		while waiting.call("/v3/health", None).await["verified"] != true {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.unwrap();
+	waiting.shutdown().await;
 	assert_ne!(left_uid, first_uid);
 	let restarted = Server::start(&cluster, root.path()).await;
 	assert!(cluster.pod(&name).is_none());
+	assert!(
+		cluster
+			.guard_requests
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|r| r["action"] == "terminate"
+				&& r["pod_uid"] == left_uid.as_str()
+				&& r["container_name"] == "stage")
+	);
 	charged(&restarted, &[&first_uid, &left_uid]).await;
 	restarted.shutdown().await;
 
@@ -841,6 +906,26 @@ async fn isolated_pods_are_charged_once_across_a_restart() {
 	let page = recovered.call(receipts, None).await;
 	assert_eq!(page["pending_evidence"], 1, "{page}");
 	assert_eq!(page["receipts"].as_array().unwrap().len(), 2, "{page}");
+
+	// Acknowledge the real document receipt without hiding another incarnation
+	// or the lost evidence, including after the next restart.
+	let receipt = page["receipts"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|r| r["allocation_id"] == first_uid.as_str())
+		.unwrap();
+	let ack = json!({"instance": page["instance"], "digest": receipt["digest"]});
+	let result = recovered
+		.call(&format!("/v1/allocations/{first_uid}/ack"), Some(&ack))
+		.await;
+	assert_eq!(result["acknowledged"], true);
+	recovered.shutdown().await;
+	let restarted = Server::start(&cluster, root.path()).await;
+	let page = restarted.call(receipts, None).await;
+	assert_eq!(page["pending_evidence"], 1, "{page}");
+	assert_eq!(page["receipts"].as_array().unwrap().len(), 1, "{page}");
+	assert_eq!(page["receipts"][0]["allocation_id"], left_uid);
 }
 
 /// The caller learns why a document program left no result (#1529).
@@ -857,7 +942,7 @@ async fn a_failed_document_reports_its_cause() {
 		ended.stderr.data = [vec![b'x'; 5000], b"broken font\n".to_vec()].concat();
 		ended
 	}
-	let cases: [(fn() -> Execution, &str, &str); 2] = [
+	let cases: [(cluster::Ending, &str, &str); 2] = [
 		(late, "DEADLINE_EXPIRED", "time limit"),
 		(broken, "COMMAND_FAILED", "broken font"),
 	];
@@ -932,7 +1017,451 @@ async fn document_unconfirmed_retirement_stays_pending_until_retire_succeeds() {
 		assert!(cluster.pod(&format!("operation-{op}")).is_none(), "{fault}");
 		let input = root.path().join(format!("isolated/{op}.input"));
 		assert!(!input.exists(), "{fault}");
+		assert_eq!(restarted.call("/v3/health", None).await["verified"], false);
+		restarted.monitor();
+		timeout(Duration::from_secs(5), async {
+			while restarted.call("/v3/health", None).await["verified"] != true {
+				tokio::time::sleep(Duration::from_millis(50)).await;
+			}
+		})
+		.await
+		.expect("admission should recover without another restart");
 	}
+}
+
+#[tokio::test]
+async fn a_missing_isolated_pod_does_not_prove_cancellation() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let hold = Arc::new(Hold::default());
+	*cluster.hold_document.lock().unwrap() = Some(hold.clone());
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	let op = Uuid::new_v4();
+	let submission = extraction(op, b"document");
+	let worker = server.send("/v2/document-jobs", Some(&submission)).await;
+	hold.entered().await;
+	cluster.evict(&format!("operation-{op}"));
+	let job = format!("/v2/document-jobs/{op}");
+	let cancel = format!("{job}/cancel");
+	assert_eq!(server.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	server.shutdown().await;
+	drop(worker);
+	hold.release();
+	let restarted =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	assert_eq!(restarted.call("/v3/health", None).await["verified"], false);
+	assert_eq!(restarted.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	assert_eq!(
+		restarted.call(&job, None).await["termination_confirmed"],
+		false
+	);
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+	std::fs::create_dir_all(dst).unwrap();
+	for entry in std::fs::read_dir(src).unwrap() {
+		let entry = entry.unwrap();
+		let from = entry.path();
+		let to = dst.join(entry.file_name());
+		if from.is_dir() {
+			copy_dir_recursive(&from, &to);
+		} else {
+			std::fs::copy(&from, &to).unwrap();
+		}
+	}
+}
+
+#[tokio::test]
+async fn scheduled_unstarted_pod_disappearance_after_cleanup_stays_unconfirmed_until_real_proof() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	cluster.unstarted_isolated.store(true, Ordering::SeqCst);
+	let op = Uuid::new_v4();
+	let pod_name = format!("operation-{op}");
+	let submission = extraction(op, b"document");
+	let worker = server.send("/v2/document-jobs", Some(&submission)).await;
+
+	// Wait until the scheduled Pod (no container IDs, Pending) is registered.
+	let alloc_path = timeout(Duration::from_secs(5), async {
+		loop {
+			let dir = root.path().join("allocations");
+			if let Ok(entries) = std::fs::read_dir(&dir) {
+				for entry in entries.flatten() {
+					let path = entry.path();
+					if path.extension().is_some_and(|e| e == "json")
+						&& let Ok(text) = std::fs::read_to_string(&path)
+						&& let Ok(v) = serde_json::from_str::<Value>(&text)
+						&& v["operation_id"] == op.to_string()
+					{
+						return path;
+					}
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("allocation should be registered for scheduled unstarted Pod");
+	cluster.unstarted_isolated.store(false, Ordering::SeqCst);
+
+	// Force-delete the Pod between cleanup_ready write and the next GET.
+	*cluster.evict_on_delete.lock().unwrap() = Some(pod_name.clone());
+	let job = format!("/v2/document-jobs/{op}");
+	let cancel = format!("{job}/cancel");
+	assert_eq!(server.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	let record: Value =
+		serde_json::from_str(&std::fs::read_to_string(&alloc_path).unwrap()).unwrap();
+	assert_eq!(record["cleanup_ready"], true);
+	assert_eq!(record["writer_stopped"], false);
+	assert_eq!(
+		server.call(&job, None).await["termination_confirmed"],
+		false
+	);
+
+	server.shutdown().await;
+	drop(worker);
+
+	// Restart must remain unconfirmed and keep admission closed.
+	let restarted =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	assert_eq!(restarted.call("/v3/health", None).await["verified"], false);
+	assert_eq!(restarted.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	assert_eq!(
+		restarted.call(&job, None).await["termination_confirmed"],
+		false
+	);
+	restarted.shutdown().await;
+
+	// Once a real durable stop proof arrives, restart recovers admission and confirms cancel.
+	let mut proven: Value =
+		serde_json::from_str(&std::fs::read_to_string(&alloc_path).unwrap()).unwrap();
+	proven["writer_stopped"] = json!(true);
+	std::fs::write(&alloc_path, serde_json::to_vec(&proven).unwrap()).unwrap();
+	let recovered =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	assert_eq!(recovered.call("/v3/health", None).await["verified"], true);
+	let (status, body) = recovered.exchange(&cancel, Some(&json!({}))).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["termination_confirmed"], true);
+	recovered.shutdown().await;
+}
+
+#[tokio::test]
+async fn crash_between_kube_create_and_allocation_registration_fails_closed_on_disappearance() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	let hold = Cluster::arm(&cluster.pod_created);
+	let op = Uuid::new_v4();
+	let pod_name = format!("operation-{op}");
+	let submission = extraction(op, b"document");
+	let worker = server.send("/v2/document-jobs", Some(&submission)).await;
+
+	// Pause right after kube.create() succeeded and before register_allocation().
+	hold.entered().await;
+	assert!(cluster.pod(&pod_name).is_some());
+	assert!(
+		root.path()
+			.join(format!("isolated-intents/{op}.json"))
+			.exists(),
+		"create intent must be persisted before kube.create()"
+	);
+	let allocs = root.path().join("allocations");
+	let registered = std::fs::read_dir(&allocs)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.any(|entry| {
+			std::fs::read_to_string(entry.path())
+				.ok()
+				.and_then(|text| serde_json::from_str::<Value>(&text).ok())
+				.is_some_and(|v| v["operation_id"] == op.to_string())
+		});
+	assert!(!registered, "allocation must not be registered yet");
+
+	// Snapshot disk state at crash point, then force-disappear the Pod.
+	let crash_root = tempfile::tempdir().unwrap();
+	copy_dir_recursive(root.path(), crash_root.path());
+	cluster.evict(&pod_name);
+	server.shutdown().await;
+	drop(worker);
+	hold.release();
+
+	let job = format!("/v2/document-jobs/{op}");
+	let cancel = format!("{job}/cancel");
+	let restarted = Server::start_with(
+		&cluster,
+		crash_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	assert_eq!(restarted.call("/v3/health", None).await["verified"], false);
+	assert_eq!(restarted.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	let receipt = restarted.call(&job, None).await;
+	assert_eq!(receipt["termination_confirmed"], false);
+	assert_ne!(receipt["status"], "cancelled");
+	restarted.shutdown().await;
+
+	// Cancel before any create intent remains safely confirmed.
+	use base64::Engine as _;
+	let clean_root = tempfile::tempdir().unwrap();
+	let clean_cluster = Cluster::default();
+	let clean = Server::start_with(
+		&clean_cluster,
+		clean_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	let pre_op = Uuid::new_v4();
+	let mut staged = extraction(pre_op, b"hello world");
+	staged["chunk"] =
+		json!({"offset": 0, "data": base64::engine::general_purpose::STANDARD.encode(b"hello")});
+	let (status, body) = clean.exchange("/v2/document-jobs", Some(&staged)).await;
+	assert_eq!(status, 200, "{body}");
+	assert!(
+		!clean_root
+			.path()
+			.join(format!("isolated-intents/{pre_op}.json"))
+			.exists()
+	);
+	let pre_cancel = format!("/v2/document-jobs/{pre_op}/cancel");
+	let (status, cancelled) = clean.exchange(&pre_cancel, Some(&json!({}))).await;
+	assert_eq!(status, 200, "{cancelled}");
+	assert_eq!(cancelled["status"], "cancelled");
+	assert_eq!(cancelled["termination_confirmed"], true);
+	clean.shutdown().await;
+	let verified = Server::start_with(
+		&clean_cluster,
+		clean_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	assert_eq!(verified.call("/v3/health", None).await["verified"], true);
+	verified.shutdown().await;
+}
+
+#[tokio::test]
+async fn replayed_release_on_ack_attempt_does_not_reconcile_against_old_allocation() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	let op = Uuid::new_v4();
+	let pod_name = format!("operation-{op}");
+
+	// 1. Complete and ACK a release_on_ack=true job so its document record is removed
+	// while its historical allocation record stays on disk.
+	let mut first = extraction(op, b"first attempt");
+	first["release_on_ack"] = json!(true);
+	let (s1, done1) = server.exchange("/v2/document-jobs", Some(&first)).await;
+	assert_eq!(s1, 200, "{done1}");
+	assert_eq!(done1["status"], "completed", "{done1}");
+	assert_eq!(done1["termination_confirmed"], true, "{done1}");
+	let (ack_s, ack_body) = server
+		.exchange(
+			&format!("/v2/document-jobs/{op}/ack"),
+			Some(&json!({"result_digest": done1["result_digest"]})),
+		)
+		.await;
+	assert_eq!(ack_s, 200, "{ack_body}");
+	assert!(
+		!root
+			.path()
+			.join(format!("isolated/document-{op}.json"))
+			.exists()
+	);
+	let allocs = root.path().join("allocations");
+	let first_alloc_count = std::fs::read_dir(&allocs)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.filter(|entry| {
+			std::fs::read_to_string(entry.path())
+				.ok()
+				.and_then(|text| serde_json::from_str::<Value>(&text).ok())
+				.is_some_and(|v| v["operation_id"] == op.to_string())
+		})
+		.count();
+	assert_eq!(
+		first_alloc_count, 1,
+		"first completed allocation must remain on disk"
+	);
+
+	// 2. Replay the same operation ID (new attempt), pause right after kube.create()
+	// and before register_allocation(), then crash and disappear the second Pod.
+	let hold = Cluster::arm(&cluster.pod_created);
+	let mut second = extraction(op, b"second attempt");
+	second["release_on_ack"] = json!(true);
+	let worker = server.send("/v2/document-jobs", Some(&second)).await;
+	hold.entered().await;
+	assert!(cluster.pod(&pod_name).is_some());
+	assert!(
+		root.path()
+			.join(format!("isolated-intents/{op}.json"))
+			.exists(),
+		"second attempt create intent must be persisted before kube.create()"
+	);
+
+	let crash_root = tempfile::tempdir().unwrap();
+	copy_dir_recursive(root.path(), crash_root.path());
+	cluster.evict(&pod_name);
+	server.shutdown().await;
+	drop(worker);
+	hold.release();
+
+	// 3. Restart must NOT clear the second attempt's pending intent using the first
+	// attempt's allocation; it must stay unconfirmed until real proof arrives.
+	let job = format!("/v2/document-jobs/{op}");
+	let cancel = format!("{job}/cancel");
+	let restarted = Server::start_with(
+		&cluster,
+		crash_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	assert_eq!(restarted.call("/v3/health", None).await["verified"], false);
+	assert_eq!(restarted.exchange(&cancel, Some(&json!({}))).await.0, 503);
+	let receipt = restarted.call(&job, None).await;
+	assert_eq!(receipt["termination_confirmed"], false, "{receipt}");
+	assert_ne!(receipt["status"], "cancelled", "{receipt}");
+	assert!(
+		crash_root
+			.path()
+			.join(format!("isolated-intents/{op}.json"))
+			.exists(),
+		"pending intent for second attempt must not be cleared by first attempt's allocation"
+	);
+	restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn definitive_kube_create_refusal_does_not_strand_admission_across_restart() {
+	for status_code in [422_u16, 403_u16] {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let server =
+			Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+		let refused_op = Uuid::new_v4();
+		*cluster.refuse_isolated_create.lock().unwrap() = Some(status_code);
+		let (status, body) = server
+			.exchange("/v2/document-jobs", Some(&extraction(refused_op, b"bad")))
+			.await;
+		assert_eq!(status, 200, "code {status_code}: {body}");
+		assert_eq!(body["status"], "failed", "code {status_code}: {body}");
+		assert_eq!(
+			body["termination_confirmed"], true,
+			"code {status_code}: {body}"
+		);
+		let intent_path = root
+			.path()
+			.join(format!("isolated-intents/{refused_op}.json"));
+		let intent: Value =
+			serde_json::from_str(&std::fs::read_to_string(&intent_path).unwrap()).unwrap();
+		assert_eq!(intent["state"], "refused_no_create");
+		assert_eq!(intent["kube_status_code"], status_code);
+		assert!(cluster.pod(&format!("operation-{refused_op}")).is_none());
+
+		// Restarting over the same state volume keeps admission open and serves unrelated work.
+		server.shutdown().await;
+		let restarted =
+			Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+		assert_eq!(
+			restarted.call("/v3/health", None).await["verified"],
+			true,
+			"definitive {status_code} refusal must not strand admission"
+		);
+		let unrelated_op = Uuid::new_v4();
+		let (ok_status, ok_body) = restarted
+			.exchange(
+				"/v2/document-jobs",
+				Some(&extraction(unrelated_op, b"healthy")),
+			)
+			.await;
+		assert_eq!(ok_status, 200, "{ok_body}");
+		assert_eq!(ok_body["status"], "completed", "{ok_body}");
+		assert_eq!(ok_body["termination_confirmed"], true, "{ok_body}");
+		restarted.shutdown().await;
+	}
+
+	// Ambiguous transport/timeout create failure stays fail-closed across restart,
+	// and an older unresolved intent is never cleared by a later definitive refusal.
+	let ambig_root = tempfile::tempdir().unwrap();
+	let ambig_cluster = Cluster::default();
+	let server = Server::start_with(
+		&ambig_cluster,
+		ambig_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	let ambig_op = Uuid::new_v4();
+	ambig_cluster
+		.fail_isolated_create_ambiguous
+		.store(true, Ordering::SeqCst);
+	let (status, body) = server
+		.exchange(
+			"/v2/document-jobs",
+			Some(&extraction(ambig_op, b"ambiguous")),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["termination_confirmed"], false, "{body}");
+	let ambig_intent_path = ambig_root
+		.path()
+		.join(format!("isolated-intents/{ambig_op}.json"));
+	let ambig_intent_before: Value =
+		serde_json::from_str(&std::fs::read_to_string(&ambig_intent_path).unwrap()).unwrap();
+	assert_eq!(ambig_intent_before["state"], "pending");
+	server.shutdown().await;
+
+	// A restart sees the unresolved intent and keeps admission closed.
+	let blocked = Server::start_with(
+		&ambig_cluster,
+		ambig_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	assert_eq!(blocked.call("/v3/health", None).await["verified"], false);
+	// Even if a subsequent 409 conflict occurred on create, ambiguous status stays pending too.
+	let ambig_intent_after: Value =
+		serde_json::from_str(&std::fs::read_to_string(&ambig_intent_path).unwrap()).unwrap();
+	assert_eq!(ambig_intent_after, ambig_intent_before);
+	blocked.shutdown().await;
+
+	// 409 AlreadyExists is ambiguous (a Pod may exist) and must also fail closed across restart.
+	let conflict_root = tempfile::tempdir().unwrap();
+	let conflict_cluster = Cluster::default();
+	let server = Server::start_with(
+		&conflict_cluster,
+		conflict_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	let conflict_op = Uuid::new_v4();
+	*conflict_cluster.refuse_isolated_create.lock().unwrap() = Some(409);
+	let (status, body) = server
+		.exchange(
+			"/v2/document-jobs",
+			Some(&extraction(conflict_op, b"conflict")),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["termination_confirmed"], false, "{body}");
+	server.shutdown().await;
+	let blocked_conflict = Server::start_with(
+		&conflict_cluster,
+		conflict_root.path(),
+		json!({"disk_limit_percent": 100}),
+	)
+	.await;
+	assert_eq!(
+		blocked_conflict.call("/v3/health", None).await["verified"],
+		false
+	);
+	blocked_conflict.shutdown().await;
 }
 
 #[tokio::test]
@@ -1277,6 +1806,99 @@ async fn a_late_stop_reaches_the_left_process_unless_only_waiting_commands_stop(
 	}
 }
 
+/// The health answer says only that admission is closed, so the log says why (#2698).
+#[tokio::test]
+async fn the_log_names_what_a_start_up_check_found() {
+	type Fault = fn(&mut Cluster);
+	let closed = |check: &str, causes: &[&str]| {
+		let mut found = vec![
+			"Runner start-up check failed".to_owned(),
+			format!("check=\"{check}\""),
+		];
+		found.extend(causes.iter().map(|cause| cause.to_string()));
+		(false, found)
+	};
+	let probed = |source: &str| json!({"resolved_image_source": null, "image_source": source});
+	let cases: [(Fault, Value, (bool, Vec<String>)); 6] = [
+		(
+			|cluster| cluster.incompatible_peer = Some("aidash-node-guard"),
+			json!({}),
+			closed(
+				"prove_admission",
+				&["incompatible node guard", "99.0.0", "space-stream"],
+			),
+		),
+		(
+			|cluster| cluster.incompatible_peer = Some("aidash-sandbox-tools"),
+			json!({}),
+			closed(
+				"prove_admission",
+				&["incompatible sandbox image", "99.0.0", "browser"],
+			),
+		),
+		(
+			|cluster| cluster.fail_probe.store(true, Ordering::SeqCst),
+			json!({}),
+			closed("prove_admission", &["isolation evidence mismatch"]),
+		),
+		(
+			|cluster| cluster.lose_guard.store(true, Ordering::SeqCst),
+			json!({}),
+			closed(
+				"prove_admission",
+				&[
+					"sandbox stop unconfirmed",
+					"after: no ready node guard on node test",
+				],
+			),
+		),
+		(
+			|cluster| cluster.fail_image_probe.store(true, Ordering::SeqCst),
+			probed("imageVolume"),
+			closed(
+				"resolve_image_source",
+				&["Kubernetes ImageVolume probe failed: the probe Pod is Failed"],
+			),
+		),
+		(
+			|cluster| cluster.fail_image_probe.store(true, Ordering::SeqCst),
+			probed("auto"),
+			(
+				true,
+				vec![
+					"using the node cache".into(),
+					"the probe Pod is Failed".into(),
+				],
+			),
+		),
+	];
+	for (fault, overrides, (verified, found)) in cases {
+		let logs = Logs::default();
+		let captured = logs.clone();
+		let _subscriber = tracing::subscriber::set_default(
+			tracing_subscriber::fmt()
+				.with_ansi(false)
+				.with_writer(move || captured.clone())
+				.finish(),
+		);
+		let root = tempfile::tempdir().unwrap();
+		let mut cluster = Cluster::default();
+		fault(&mut cluster);
+		let server = Server::start_with(&cluster, root.path(), overrides).await;
+		assert_eq!(
+			server.call("/v3/health", None).await["verified"],
+			verified,
+			"{found:?}"
+		);
+		let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+		assert!(
+			log.lines()
+				.any(|line| found.iter().all(|part| line.contains(part.as_str()))),
+			"no line with {found:?}:\n{log}"
+		);
+	}
+}
+
 #[tokio::test]
 async fn incompatible_live_peer_refuses_new_work() {
 	for peer in ["aidash-sandbox-tools", "aidash-node-guard"] {
@@ -1493,6 +2115,107 @@ async fn document_cancel_intent_before_submit_and_restart() {
 	);
 }
 
+#[tokio::test]
+async fn legacy_document_journal_survives_startup_and_refuses_all_endpoints_as_unavailable() {
+	let root = tempfile::tempdir().unwrap();
+	let collision = refusal_case("document_job_legacy");
+	let path = collision["path"].as_str().unwrap();
+	let legacy_op = Uuid::parse_str(path.rsplit('/').next().unwrap()).unwrap();
+	let legacy_path = root.path().join(format!("{legacy_op}.json"));
+	let legacy_bytes = format!(
+		"{{\"operation_id\":\"{legacy_op}\",\"status\":\"running\",\"termination_confirmed\":false}}\n"
+	);
+	fs::write(&legacy_path, &legacy_bytes).unwrap();
+
+	let cluster = Cluster::default();
+	let server =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	let health = server.call("/v1/health", None).await;
+	assert_eq!(health["verified"], true);
+	assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy_bytes);
+
+	let unavailable = |status: u16, body: &Value, label: &str| {
+		assert_eq!(status, 503, "{label}: {body}");
+		assert_eq!(body["code"], "pod_unavailable", "{label}: {body}");
+	};
+	let (status, body) = server
+		.exchange(&format!("/v2/document-jobs/{legacy_op}"), None)
+		.await;
+	unavailable(status, &body, "lookup");
+	let (status, body) = server
+		.exchange(
+			&format!("/v2/document-jobs/{legacy_op}/cancel"),
+			Some(&json!({})),
+		)
+		.await;
+	unavailable(status, &body, "cancel");
+	let (status, body) = server
+		.exchange(
+			"/v2/document-jobs",
+			Some(&extraction(legacy_op, b"colliding document")),
+		)
+		.await;
+	unavailable(status, &body, "submit");
+	let (status, body) = server
+		.exchange(
+			&format!("/v2/document-jobs/{legacy_op}/ack"),
+			Some(&json!({"result_digest": "proof"})),
+		)
+		.await;
+	unavailable(status, &body, "ack");
+	let (status, body) = server
+		.exchange(
+			&format!("/v2/document-jobs/{legacy_op}/files/extracted.txt?offset=0"),
+			None,
+		)
+		.await;
+	unavailable(status, &body, "output");
+
+	assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy_bytes);
+	assert!(
+		!root
+			.path()
+			.join("isolated")
+			.join(format!("document-{legacy_op}.json"))
+			.exists()
+	);
+
+	// An unrelated new Document starts and completes cleanly despite the legacy record.
+	let fresh_op = Uuid::new_v4();
+	let (fresh_status, fresh_receipt) = server
+		.exchange(
+			"/v2/document-jobs",
+			Some(&extraction(fresh_op, b"fresh document")),
+		)
+		.await;
+	assert_eq!(fresh_status, 200, "{fresh_receipt}");
+	assert_eq!(fresh_receipt["operation_id"], json!(fresh_op));
+
+	// Restarting over the same journal keeps the legacy bytes intact and still refuses as unavailable.
+	server.shutdown().await;
+	let restarted =
+		Server::start_with(&cluster, root.path(), json!({"disk_limit_percent": 100})).await;
+	assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy_bytes);
+	let (status, body) = restarted
+		.exchange(&format!("/v2/document-jobs/{legacy_op}"), None)
+		.await;
+	unavailable(status, &body, "lookup-after-restart");
+	assert_eq!(
+		(json!(status), body),
+		(collision["status"].clone(), collision["body"].clone())
+	);
+
+	// Only after reconciliation can the same lookup prove absence.
+	fs::remove_file(&legacy_path).unwrap();
+	let absent = refusal_case("document_job_unknown");
+	assert_eq!(absent["path"], path);
+	let (status, body) = restarted.exchange(path, None).await;
+	assert_eq!(
+		(json!(status), body),
+		(absent["status"].clone(), absent["body"].clone())
+	);
+}
+
 /// A 630-page book gets 120 s and 30 s for each page, and its extraction may use
 /// all of it.
 #[tokio::test]
@@ -1655,7 +2378,8 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	// Worker writable quota (`working_bytes`) is 4096, while staging budget is 10000.
-	let server = Server::start_with(&cluster, root.path(), json!({"staging_bytes": 10000})).await;
+	let config = |limit: u64| json!({"staging_bytes": 10000, "disk_limit_percent": limit});
+	let server = Server::start_with(&cluster, root.path(), config(100)).await;
 
 	// Original larger than `disk_bytes` (6000 > 2048) succeeds when staging volume holds it.
 	let large_payload = vec![b'A'; 6000];
@@ -1690,9 +2414,7 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 	assert_eq!(status, 200);
 	assert_eq!(receipt["status"], "completed");
 
-	// Two concurrent staged uploads: first stages 6000 bytes, second admits 6000 bytes total
-	// in chunks of 3000; first chunk (3000) fits (9000 <= 10000), second chunk (3000) would hit
-	// 12000 > 10000 and must be refused with 507 BEFORE writing to disk.
+	// Start two staged uploads that initially fit the shared budget.
 	let op_a = Uuid::new_v4();
 	let payload_a = vec![b'B'; 7000];
 	let job_a = DocumentJob {
@@ -1760,7 +2482,7 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 			.0,
 		200
 	);
-	// Now occupy another 1000 bytes in op_a so total staged = 9000; op_b's final 2000-byte chunk
+	// Now occupy another 500 bytes in op_a so total staged = 8500; op_b's final 2000-byte chunk
 	// must be rejected with 507 without growing op_b's input file past 2000 bytes.
 	let mut job_a_part2 = job_a.clone();
 	job_a_part2.chunk = Some(InputChunk {
@@ -1797,6 +2519,55 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 		.unwrap()
 		.len();
 	assert_eq!(staged_b_len, 2000);
+	// Release the competing input and resend exactly the refused chunk.
+	let cancelled = server
+		.call(
+			&format!("/v2/document-jobs/{op_a}/cancel"),
+			Some(&json!({})),
+		)
+		.await;
+	assert_eq!(cancelled["termination_confirmed"], true);
+	let body = serde_json::to_value(&job_b).unwrap();
+
+	// The chunk now fits the byte budget. Move the usage threshold across the
+	// actual journal mount's usage without filling the machine running the test.
+	server.shutdown().await;
+	let full = Server::start_with(&cluster, root.path(), config(0)).await;
+	let (status, refusal) = full.exchange("/v2/document-jobs", Some(&body)).await;
+	assert_eq!(status, 507);
+	assert_eq!(refusal["code"], "runner_disk_full");
+	let reason = refusal["message"].as_str().unwrap();
+	assert!(
+		reason.contains(&volume) && reason.contains("limit 0%"),
+		"{reason}"
+	);
+	assert!(
+		reason.contains("2000 bytes") && reason.contains("available"),
+		"{reason}"
+	);
+	assert_eq!(
+		fs::read(root.path().join("isolated").join(format!("{op_b}.input"))).unwrap(),
+		&payload_b[..2000]
+	);
+	full.shutdown().await;
+
+	let server = Server::start_with(&cluster, root.path(), config(100)).await;
+	let completed = server.call("/v2/document-jobs", Some(&body)).await;
+	assert_eq!(completed["status"], "completed");
+	assert_eq!(
+		server.call("/v2/document-jobs", Some(&body)).await,
+		completed
+	);
+	assert_eq!(
+		cluster
+			.created
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|pod| pod["metadata"]["name"] == format!("operation-{op_b}"))
+			.count(),
+		1
+	);
 }
 
 /// Work the Runner has no record of is told apart from a route it does not
@@ -2012,13 +2783,14 @@ async fn task_pod_observations_reports_snapshot_generations_and_pod_gone() {
 		assert!(relisted["base"][key].is_null(), "{key}");
 	}
 
-	// The end of the Pod is an event that names its UID and generations.
+	// The end of the Pod is an event that names its UID and generations, and
+	// Kubernetes garbage-collects its Pod-owned ephemeral claim (ADR 0278).
 	cluster.evict(pod_name);
 	let third = restarted
 		.call(&since(&second["boot"], &second["next"]), None)
 		.await;
 	assert_eq!(third["snapshot"]["pods"], json!([]));
-	assert_eq!(third["snapshot"]["volumes"][0]["claim_uid"], claim_uid);
+	assert_eq!(third["snapshot"]["volumes"], json!([]));
 	let events = third["observations"].as_array().unwrap();
 	assert_eq!(events.len(), 1, "{events:?}");
 	assert_eq!(events[0]["kind"], "pod_gone");

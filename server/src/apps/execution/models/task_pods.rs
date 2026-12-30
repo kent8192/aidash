@@ -59,6 +59,9 @@ pub struct SpaceBaseBlob {
 #[model(app_label = "execution", table_name = "execution_task_layers")]
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TaskLayer {
+	/// Private investigation layers can only be discarded.
+	#[field(null = true)]
+	pub judgment_source: Option<Uuid>,
 	#[field(primary_key = true)]
 	pub id: Uuid,
 	#[field(field_type = "text")]
@@ -456,6 +459,10 @@ pub struct TaskLayerCommand {
 	pub claim_token: Option<Uuid>,
 	#[field(null = true)]
 	pub claim_expires_at: Option<DateTime<Utc>>,
+	/// The Runner's last answer to an `EnsurePod`, when only a person can end
+	/// it (#2824). A worker that waits for the first volume claim reads it here.
+	#[field(null = true)]
+	pub refusal: Option<Json<Value>>,
 }
 
 /// A Stint that ended and is waiting to become a `StintEnded` event (#1731).
@@ -519,4 +526,37 @@ pub struct LayerCapture {
 	pub patch_version_id: Option<Uuid>,
 	#[field]
 	pub captured_at: DateTime<Utc>,
+}
+
+/// One observation renews both the Pod and its attached Layer (#1920).
+#[model(app_label = "execution", table_name = "execution_pod_heartbeats")]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PodHeartbeat {
+	#[field(primary_key = true)]
+	pub pod_id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub scratch_space_id: Uuid,
+	#[field]
+	pub generation: i64,
+	#[field(null = true)]
+	pub observed_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub lease_expires_at: Option<DateTime<Utc>>,
+}
+
+#[model(app_label = "execution", table_name = "execution_staging_claims")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct StagingClaim {
+	#[field(primary_key = true, field_type = "text")]
+	pub id: String,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub scratch_space_id: Uuid,
+	#[field]
+	pub owner: Uuid,
+	#[field]
+	pub until: DateTime<Utc>,
 }

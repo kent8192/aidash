@@ -24,15 +24,18 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 	// Arrange
 	let app = endpoint.await;
 	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
-	let seeded_definitions = app
-		.runtime
-		.registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
-			&Default::default(),
-		)
-		.await
-		.unwrap();
+	let seeded_definitions = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
+				&Default::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut invalid = skill.clone();
 	invalid["schema"] = json!({"type":"unknown-json-schema-type"});
 	// Act
@@ -85,7 +88,11 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 			agent["id"].as_str().unwrap()
 		})
 		.collect();
-	let mut expected = BTreeSet::from([conductor::ID, configurator::ID]);
+	let mut expected = BTreeSet::from([
+		conductor::ID,
+		configurator::ID,
+		aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID,
+	]);
 	expected.extend(
 		aidash_domain::registry::bindings::builtin_agents::IDS
 			.iter()
@@ -102,54 +109,6 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 
 #[rstest]
 #[tokio::test]
-async fn decider_registration_is_refused_because_the_kind_was_removed(
-	#[future] endpoint: EndpointFixture,
-) {
-	let app = endpoint.await;
-	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
-	// `decider` is a retired Registry kind (#1019): the refusal precedes any
-	// validation of the old route and state-retention fields.
-	let entry = json!({
-		"id":"route-validation", "version":"1.0.0", "kind":"decider",
-		"name":{"en":"Route validation"}, "description":{"en":"Judge approval requests"},
-		"schema":{}, "config":{
-			"hook":"approval", "answer_type":"noul", "description":"Judge approval requests",
-			"provider_credential":"openrouter", "builder":"aidash.approval/1",
-			"option_source":"approval_call/1", "rule":"approval.block/1",
-			"mode":"enforce", "max_calls_per_run":10,
-			"state_retention":{"enabled":false,"days":7},
-			"routes":[
-				{"provider_contract":"typesafe.jev/1","model":"typesafe/jev-1.13","threshold":0.3},
-				{"provider_contract":"openrouter.decisions/1","model":"cloudflare/clef",
-					"hosts":["cloudflare","deepinfra"],"threshold":0.3}
-			]
-		}
-	});
-	let rejected = registrar
-		.post("/api/registry", &entry, "json")
-		.await
-		.unwrap();
-	let body = assert_json(rejected, 400);
-	assert!(
-		body["error"]
-			.as_str()
-			.unwrap()
-			.contains("unsupported Registry kind decider"),
-		"{body}"
-	);
-	let mut db = app.database.lease.handle();
-	assert!(
-		Definition::objects()
-			.filter(Definition::field_id().eq("route-validation"))
-			.all_with_db(&mut db)
-			.await
-			.unwrap()
-			.is_empty()
-	);
-}
-
-#[rstest]
-#[tokio::test]
 async fn registration_rolls_back_invalid_requests_and_replays_concurrent_retries(
 	#[future] endpoint: EndpointFixture,
 	mut skill: Value,
@@ -157,15 +116,18 @@ async fn registration_rolls_back_invalid_requests_and_replays_concurrent_retries
 	// Arrange: one key survives a failed attempt, then two concurrent retries.
 	let app = endpoint.await;
 	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
-	let seeded_definitions = app
-		.runtime
-		.registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
-			&Default::default(),
-		)
-		.await
-		.unwrap();
+	let seeded_definitions = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
+				&Default::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let key = Uuid::new_v4();
 	registrar
 		.set_header("Idempotency-Key", &key.to_string())
@@ -255,7 +217,7 @@ async fn personal_documents_commit_once_and_remain_private_on_public_registry_re
 		.set_header("Idempotency-Key", &Uuid::new_v4().to_string())
 		.await
 		.unwrap();
-	let input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Personal"},"description":{"en":"Private reference test"},"config":{"model":{"id":"personal-model","version":"1.0.0"},"instructions":"Use the attached reference documents.","bindings":[],"remove_default":[]}},"documents":[{"name":"private.txt","media_type":"text/plain","text":"PRIVATE-REFERENCE-ONLY"}]});
+	let input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Personal"},"description":{"en":"Private reference test"},"config":{"model":{"id":"personal-model","version":"1.0.0"},"instructions":"Use the attached reference documents.","exposure":{"version":"deferred@1"},"bindings":[],"remove_default":[]}},"documents":[{"name":"private.txt","media_type":"text/plain","text":"PRIVATE-REFERENCE-ONLY"}]});
 	// Act
 	let created = assert_json(
 		registrar

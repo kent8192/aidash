@@ -3,7 +3,7 @@ use super::definitions;
 use crate::{Error, Result, ports::marketplace::DistributionScope};
 use aidash_domain::ForbiddenReason;
 use aidash_domain::marketplace::definitions::{
-	content, installation_id, key, manifest, prospective_installation, reference,
+	installation_id, key, manifest, prospective_installation, reference,
 };
 use aidash_domain::marketplace::*;
 use std::collections::BTreeSet;
@@ -126,13 +126,18 @@ pub async fn readable(scope: &mut dyn DistributionScope, root: &Version, node: &
 			};
 			if let Some(local) = local {
 				match definitions::local_graph(scope, vec![(local, dep.kind.clone())], node).await {
-					Ok(entries)
-						if dep.package.is_some()
-							|| entries.first().is_some_and(|e| content(e) == dep.digest) =>
-					{
-						continue;
+					Ok(entries) => {
+						if dep.package.is_some() {
+							continue;
+						}
+						if let Some(entry) = entries.first()
+							&& definitions::matches_dependency_content(scope, entry, &dep.digest)
+								.await?
+						{
+							continue;
+						}
 					}
-					Ok(_) | Err(Error::ForbiddenBecause(_)) => {}
+					Err(Error::ForbiddenBecause(_)) => {}
 					Err(error) => return Err(error),
 				}
 			}
@@ -168,6 +173,15 @@ pub async fn summary(
 		// picks the Thread; it makes no Marketplace installation (#1011 D4).
 		if version.kind == aidash_domain::duties::templates::KIND {
 			actions.push("install".into());
+		} else if version.kind == aidash_domain::apps::REGISTRY_KIND {
+			// An app enters the Registry as an app version for approval (#1658).
+			if scope
+				.playbook_recall(&version.key, &version.version)
+				.await?
+				.is_none()
+			{
+				actions.push("install".into());
+			}
 		} else {
 			let prospective = prospective_installation(scope.tenant(), &version.key);
 			let resource = scope.installation_resource(&prospective, None);

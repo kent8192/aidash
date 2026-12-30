@@ -5,6 +5,7 @@ use super::*;
 use aidash_application::ports::blob_store::BlobStore;
 use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 use aidash_domain::capabilities::Digest;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::native::{Pool, query_as};
 use reinhardt::query::{Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query};
 use sha2::{Digest as _, Sha256};
@@ -146,6 +147,12 @@ fn cluster_pvc_by_name(
 }
 
 async fn fetch_layer(pool: &Pool, task_id: Uuid) -> LayerRow {
+	find_layer(pool, task_id)
+		.await
+		.expect("expected a Task Layer")
+}
+
+async fn find_layer(pool: &Pool, task_id: Uuid) -> Option<LayerRow> {
 	let (id, state, outcome, has_volume, claim_uid): (
 		Uuid,
 		String,
@@ -160,15 +167,40 @@ async fn fetch_layer(pool: &Pool, task_id: Uuid) -> LayerRow {
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["id", "state", "outcome", "has_volume", "claim_uid"])
-	.fetch_one(pool.in_scope(&TEST_FIXTURE))
+	.fetch_optional(pool.in_scope(&TEST_FIXTURE))
 	.await
-	.expect("query execution_task_layers");
-	LayerRow {
+	.expect("query execution_task_layers")?;
+	Some(LayerRow {
 		id,
 		state,
 		outcome,
 		has_volume,
 		claim_uid,
+	})
+}
+
+pub(super) async fn verify_no_layer(c: &CoreFixture, task_id: Uuid) {
+	let layer = find_layer(&c.f.store.pool, task_id).await;
+	assert!(layer.is_none(), "CSI refusal created a Layer: {layer:?}");
+}
+
+pub(super) async fn verify_stowed(c: &CoreFixture, task_id: Uuid) {
+	let cluster = load_cluster_profile();
+	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
+	loop {
+		let layer = fetch_layer(&c.f.store.pool, task_id).await;
+		if layer.state == "stowed"
+			&& !layer.has_volume
+			&& layer.claim_uid.is_none()
+			&& cluster_layer_pvcs(&cluster.runner, layer.id).is_empty()
+		{
+			return;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"Pending volume never returned its reservation: {layer:?}"
+		);
+		tokio::time::sleep(POLL_INTERVAL).await;
 	}
 }
 
@@ -335,7 +367,18 @@ async fn read_saved_copy(c: &CoreFixture, checkpoint: &CheckpointRow) -> Vec<u8>
 	bytes
 }
 
-async fn verify_released_layer_and_read_blob(
+/// Decision 15 in #1384 checks the saved contents and volume reclamation.
+/// The lifecycle scenarios below also check the Runner journal (#1731).
+pub(super) async fn verify_volume_release(
+	c: &CoreFixture,
+	task_id: Uuid,
+) -> BTreeMap<String, Vec<u8>> {
+	let cluster = load_cluster_profile();
+	let bytes = read_released_volume(c, &cluster.runner, task_id).await;
+	extract_tar_files(&bytes)
+}
+
+async fn read_released_volume(
 	c: &CoreFixture,
 	runner: &aidash_server::capabilities::RunnerProfile,
 	task_id: Uuid,
@@ -370,8 +413,15 @@ async fn verify_released_layer_and_read_blob(
 		layer.id
 	);
 
-	let bytes = read_saved_copy(c, final_cp).await;
+	read_saved_copy(c, final_cp).await
+}
 
+async fn verify_released_layer_and_read_blob(
+	c: &CoreFixture,
+	runner: &aidash_server::capabilities::RunnerProfile,
+	task_id: Uuid,
+) -> Vec<u8> {
+	let bytes = read_released_volume(c, runner, task_id).await;
 	let journal = runner
 		.journal
 		.as_ref()
@@ -478,26 +528,39 @@ async fn restart_runner(c: &CoreFixture, profile_dir: &Path) {
 	}
 }
 
-/// Retry the same command while placement waits for a parent copy or for
-/// recovery after a Runner restart. A restart longer
-/// than a lease loses the Pod, because the lease is the server's only proof
-/// that it runs. Until the server has retired the lost generation and placed
-/// a new one on the same Layer, it answers a retryable 503, and a client
-/// retries. E2E run 9: the replacement Runner needed about 90 s to pass its
-/// isolation checks.
 async fn shell_once_placed(c: &CoreFixture, run: Uuid, revision: &Value, command: &str) -> Value {
-	let body =
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":revision,"command":command});
+	submit_once_placed(
+		c,
+		run,
+		"shell",
+		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":revision,"command":command}),
+	)
+	.await
+}
+
+/// Retry the same call while placement waits for a parent copy, for the tree of
+/// the copy a Stowed Layer starts from, or for recovery after a Runner restart.
+/// A restart longer than a lease loses the Pod, because the lease is the
+/// server's only proof that it runs. Until the server has retired the lost
+/// generation and placed a new one on the same Layer, it answers a retryable
+/// 503, and a client retries. E2E run 9: the replacement Runner needed about
+/// 90 s to pass its isolation checks.
+pub(super) async fn submit_once_placed(
+	c: &CoreFixture,
+	run: Uuid,
+	kind: &str,
+	body: Value,
+) -> Value {
 	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
 	loop {
-		let (status, op) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/executions/{run}/shell"),
-			body.clone(),
-		)
-		.await;
+		let (status, op) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/executions/{run}/{kind}"),
+				body.clone(),
+			)
+			.await;
 		if status == 200 {
 			return op;
 		}
@@ -505,9 +568,9 @@ async fn shell_once_placed(c: &CoreFixture, run: Uuid, revision: &Value, command
 			status == 503
 				&& op["error"]["retryable"] == true
 				&& tokio::time::Instant::now() < deadline,
-			"shell for Run {run}: {status} {op}"
+			"{kind} for Run {run}: {status} {op}"
 		);
-		eprintln!("shell for Run {run} waits for placement: {op}");
+		eprintln!("{kind} for Run {run} waits for placement: {op}");
 		tokio::time::sleep(POLL_INTERVAL * 5).await;
 	}
 }
@@ -829,14 +892,14 @@ async fn child_task_starts_from_parents_saved_copy(
 	)
 	.await;
 	assert_eq!(status, 200, "{delegated}");
-	let child_run =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|r| r.task_id == child_task_id)
-			.expect("delegated child Run");
+	let child_run = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == child_task_id)
+	.expect("delegated child Run");
 
 	let child_op = shell_once_placed(&c, child_run.id, &json!(1), "cat from-parent.txt").await;
 	let child_done = operation_until(

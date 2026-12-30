@@ -6,7 +6,7 @@ use super::tenant_administration::TenantAdministrations;
 use crate::apps::identity::{
 	models::{AdministrationActor, AdministrationEvent},
 	oidc::BrowserOrigin,
-	repositories::{manual_keys as records, node_recovery, node_registrations, nodes},
+	repositories::{manual_keys, node_recovery, node_registrations, nodes, receiving_keys},
 	serializers::manual_keys::{KeyChange, ReceivingKeyStatus},
 };
 use crate::authorization::identity::Actor;
@@ -30,8 +30,10 @@ pub async fn provide(#[inject] runtime: Federation) -> ManualKeys {
 }
 
 impl ManualKeys {
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn registration(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -50,15 +52,15 @@ impl ManualKeys {
 		match actor {
 			// Registration records are Tenant administration (#484, ADR 0102).
 			Actor::DeploymentAdministrator => Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ActorNotAllowed)),
-			actor => TenantAdministrations { runtime: f.clone() }.run(actor, origin, &tenant, async |administrator| {
-				f.store.control_pool.atomic(&administrator.scope()?, async |tx| {
+			actor => TenantAdministrations { runtime: f.clone() }.run(outside,actor, origin, &tenant, async |outside,administrator| {
+				f.store.control_pool.atomic_with(outside,&administrator.scope()?, async |tx| {
 					// The Node's name and the record rank before the
 					// administrator's own rows (ADR 0256).
 					let snapshot = administrator.lock_policy(tx, false).await?;
 					nodes::lock_tenant(tx, &tenant).await?;
 					node_recovery::hold_name(tx, &tenant, node.as_str()).await?;
 					let locked = if change.is_some() {
-						Some(records::record(tx, &owner, true).await?)
+						Some(receiving_keys::record(tx, &owner, true).await?)
 					} else { None };
 					let snapshot = administrator.hold(tx, snapshot).await?;
 					let writing = change.is_some();
@@ -119,9 +121,9 @@ async fn apply(
 ) -> Result<ReceivingKeyStatus> {
 	let record = match locked {
 		Some(record) => record,
-		None => records::record(tx, owner, false).await?,
+		None => receiving_keys::record(tx, owner, false).await?,
 	};
-	let status = records::control(tx, owner, record, change).await?;
+	let status = manual_keys::control(tx, owner, record, change).await?;
 	if let Some(change) = change {
 		let ReceivingKeyOwner::Registration {
 			tenant,

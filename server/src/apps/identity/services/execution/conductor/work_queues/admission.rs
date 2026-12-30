@@ -53,7 +53,7 @@ pub(super) async fn can_start(
 	creator: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
-	if !queue.state.can_start_with_corrections(
+	if !queue.state.can_start_with_readmission_and_corrections(
 		super::DispatchAdmission {
 			budget_refused: false,
 			capacity_waiting: queue.capacity_waiting,
@@ -85,9 +85,14 @@ fn correction_ready(queue: &WorkQueueRuntime, item: &str) -> bool {
 }
 
 fn runnable_at(queue: &WorkQueueRuntime, now: DateTime<Utc>) -> usize {
-	queue
+	let base = queue
 		.state
-		.runnable_count_with_corrections_at(|id| correction_ready(queue, id), now)
+		.runnable_count_with_corrections_at(|id| correction_ready(queue, id), now);
+	if base == 0 && queue.state.has_new_task_input_readmission() {
+		1
+	} else {
+		base
+	}
 }
 
 pub(super) fn has_work_at(queue: &WorkQueueRuntime, now: DateTime<Utc>) -> bool {
@@ -269,7 +274,7 @@ impl Turn {
 		scope: &TenancyScope,
 		evaluation: Option<DateTime<Utc>>,
 	) -> Result<Step> {
-		let creator = match f.store.run(scope, self.creator).await {
+		let creator = match f.store.run(outside, scope, self.creator).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(Step::Idle),
 			Err(e) => return Err(e),
@@ -381,7 +386,9 @@ impl Turn {
 		// The error reached the pass, so everything this turn wrote rolled back
 		// before a sibling queue gets its own transaction.
 		match (started, culprit) {
-			(Err(error), Some(queue)) if !batch::requires_rollback(&error) => {
+			(Err(error), Some(queue))
+				if outside.is_usable() && !batch::requires_rollback(&error) =>
+			{
 				Ok(Step::Failed { queue, error })
 			}
 			(started, _) => Ok(started?.unwrap_or(Step::Idle)),

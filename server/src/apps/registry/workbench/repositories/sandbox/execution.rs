@@ -41,8 +41,10 @@ impl ExecutionRepository for Repository {
 		let capabilities = self.store.capabilities.clone();
 		Box::pin(async move {
 			let tenancy = actor.tenancy()?;
+			let checked = actor.checked_source(outside, pool).await?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
+					tx.checked_actor = checked;
 					let mut scope = Scope {
 						tx,
 						actor,
@@ -61,10 +63,14 @@ impl ExecutionRepository for Repository {
 			.map_err(Into::into)
 		})
 	}
-	async fn read_session(&self, id: Uuid) -> Result<TestSession> {
+	async fn read_session(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<TestSession> {
 		self.store
 			.pool
-			.atomic(&self.actor.tenancy()?, async |tx| {
+			.atomic_with(outside, &self.actor.tenancy()?, async |tx| {
 				AgentTestSession::read(tx, id, false).await
 			})
 			.await
@@ -72,6 +78,7 @@ impl ExecutionRepository for Repository {
 	}
 	async fn progress(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		conversation: Value,
 		calls: Value,
@@ -79,16 +86,21 @@ impl ExecutionRepository for Repository {
 	) -> Result<()> {
 		self.store
 			.pool
-			.atomic(&self.actor.tenancy()?, async |tx| {
+			.atomic_with(outside, &self.actor.tenancy()?, async |tx| {
 				AgentTestSession::progress(tx, id, conversation, calls, usage).await
 			})
 			.await
 			.map_err(Into::into)
 	}
-	async fn finish(&self, id: Uuid, outcome: &TestOutcome) -> Result<()> {
+	async fn finish(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		outcome: &TestOutcome,
+	) -> Result<()> {
 		self.store
 			.pool
-			.atomic(&self.actor.tenancy()?, async |tx| {
+			.atomic_with(outside, &self.actor.tenancy()?, async |tx| {
 				AgentTestSession::finish(
 					tx,
 					id,

@@ -855,6 +855,17 @@ fn episode_key(source: &Evidence, episode: &episodes::Source) -> Result<String> 
 	))
 }
 
+/// The job UUID is the lock key. Keep the original part index for replay
+/// because its digest-derived UUID need not follow the source order.
+fn part_jobs(seed: Uuid, count: usize) -> Result<lock_order::SortedIds<(Uuid, usize)>> {
+	(0..count)
+		.map(|part| {
+			let id = crate::semantic::native_memory::request_id(seed, &format!("part:{part}"))?;
+			Ok((id, part))
+		})
+		.collect()
+}
+
 async fn enqueue_source(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
@@ -894,6 +905,7 @@ async fn enqueue_source(
 			let _ = authorize(access).await?;
 			let mut lease = Lease::Inherited(access);
 			repository::lock_thread(&mut lease, thread, true).await?;
+			repository::bank_id(&mut lease, &bank, true).await?;
 			crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
 			let source = Evidence::DriveFile {
 				file: proof.clone(),
@@ -1006,6 +1018,7 @@ async fn enqueue_source(
 			true,
 		)
 		.await?;
+		repository::bank_id(&mut lease, &bank, true).await?;
 		crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
 		let policy =
 			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, &provider).await?;
@@ -1043,8 +1056,8 @@ async fn enqueue_source(
 		let partition = text
 			.as_deref()
 			.and_then(|text| OffloadVersion::from_text(text, policy.bounds.max_input_bytes));
-		for part in 0..partition.as_ref().map_or(1, OffloadVersion::part_count) {
-			let id = crate::semantic::native_memory::request_id(job_seed, &format!("part:{part}"))?;
+		let count = partition.as_ref().map_or(1, OffloadVersion::part_count);
+		for &(id, part) in part_jobs(job_seed, count)?.iter() {
 			enqueue_with_deadline(
 				&mut lease,
 				&bank,
@@ -1060,7 +1073,7 @@ async fn enqueue_source(
 					partition: partition.clone(),
 					priority,
 				},
-				"pending",
+				aidash_domain::memory::pipeline::EngineState::Pending,
 				None,
 				Some(&enqueue_deadline),
 			)
@@ -1097,11 +1110,13 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 	.await?;
 	let mut batches = BTreeMap::<(Uuid, i64), (Option<OffloadVersion>, BTreeSet<usize>)>::new();
 	for row in rows {
-		let state: String = row.try_get("state")?;
-		if matches!(state.as_str(), "pending" | "running") {
+		let state: aidash_domain::memory::pipeline::EngineState = row.try_get("state")?;
+		if state.in_progress() {
 			return Ok(true);
 		}
-		if state != "complete" || row.try_get::<i32>("dropped_facts")? != 0 {
+		if state != aidash_domain::memory::pipeline::EngineState::Complete
+			|| row.try_get::<i32>("dropped_facts")? != 0
+		{
 			continue;
 		}
 		if let Input::VersionedSource {
@@ -1131,6 +1146,41 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::{AccessFixture as _, PoolFixture as _};
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn managed_parts_lock_by_job_id_and_keep_their_source_indices(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		db.tenant("acme").await;
+		let store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://managed-parts").unwrap(),
+		)
+		.await
+		.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let seed = Uuid::nil();
+		let id = |part| {
+			crate::semantic::native_memory::request_id(seed, &format!("part:{part}")).unwrap()
+		};
+		assert!(id(0) > id(1));
+		let single = part_jobs(seed, 1).unwrap();
+		assert_eq!(single.as_slice(), &[(id(0), 0)]);
+		let jobs = part_jobs(seed, 3).unwrap();
+		assert_eq!(jobs.as_slice(), &[(id(2), 2), (id(1), 1), (id(0), 0)]);
+		for &(job, _) in jobs.iter() {
+			let row =
+				lock_job_with_deadline(tx.as_mut(), None, "engine_job_enqueue", job, None, None)
+					.await
+					.unwrap();
+			assert!(row.is_none());
+		}
+		tx.rollback().await.unwrap();
+	}
 
 	#[rstest::rstest]
 	#[tokio::test]
@@ -1152,7 +1202,7 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(first.node, second.node);
-		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let mut tx = store.pool.begin_elsewhere(&scope).await.unwrap();
 		let early = store
 			.message_in(&mut tx, first.id, "alice", "Remember A", Some("key-a"))
 			.await
@@ -1177,10 +1227,13 @@ mod tests {
 			assert!(
 				matches!(sources.as_slice(), [(id, Candidate::Message(m))] if *id == thread && *m == message)
 			);
-			let rows = store
-				.events(&scope, cursor.unwrap(), Some(thread), 100)
-				.await
-				.unwrap();
+			let rows = crate::database::test_root(async |outside| {
+				store
+					.events(outside, &scope, cursor.unwrap(), Some(thread), 100)
+					.await
+			})
+			.await
+			.unwrap();
 			let published = rows
 				.iter()
 				.find(|event| {
@@ -1205,6 +1258,52 @@ mod tests {
 			cursor
 		);
 		assert!(sources.is_empty());
+		access.finish(Ok(())).await.unwrap();
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn already_queued_succeeds_after_bank_id_creates_the_shared_bank(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		db.tenant("acme").await;
+		let store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://managed-bank").unwrap(),
+		)
+		.await
+		.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let thread = store
+			.create_thread(&scope, "alice", "Fresh thread")
+			.await
+			.unwrap();
+		let bank = Bank {
+			home: store.deployment.node(thread.node.clone()).to_string(),
+			tenant: "acme".into(),
+			thread: thread.id,
+			participant: None,
+		};
+		let mut access = Access::begin_subject(&store, "acme", "alice", false)
+			.await
+			.unwrap();
+		let mut lease = Lease::Inherited(&mut access);
+		repository::lock_thread(&mut lease, thread.id, true)
+			.await
+			.unwrap();
+		assert!(matches!(
+			already_queued(&mut lease, &bank, "source:fresh").await,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible
+			))
+		));
+		repository::bank_id(&mut lease, &bank, true).await.unwrap();
+		assert!(
+			!already_queued(&mut lease, &bank, "source:fresh")
+				.await
+				.unwrap()
+		);
 		access.finish(Ok(())).await.unwrap();
 	}
 }

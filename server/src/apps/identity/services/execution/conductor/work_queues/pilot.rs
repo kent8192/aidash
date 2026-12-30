@@ -92,12 +92,24 @@ pub(crate) fn endpoints(state: &journal::State, queue: &str) -> Result<Option<Pi
 	} else {
 		PilotEndpoints::consumer_of(recipients.iter().map(String::as_str))
 	};
-	Ok(Some(PilotEndpoints::new(
+	let mut endpoints = PilotEndpoints::new(
 		members.join("\n"),
 		consumer,
 		crate::registry::digest(&json!(tools)),
 		format!("queues/{queue}"),
-	)?))
+	)?;
+	let expects_files = entry.fold_verification.is_some()
+		|| entry.evidence_requirements.iter().any(|req| {
+			matches!(
+				req,
+				aidash_domain::topology::evidence::EvidenceRequirement::File { .. }
+					| aidash_domain::topology::evidence::EvidenceRequirement::ReadBack { .. }
+			)
+		});
+	if expects_files {
+		endpoints = endpoints.requiring_files();
+	}
+	Ok(Some(endpoints))
 }
 
 /// Who opens the transactions that journal a check. The consumer never does,
@@ -112,13 +124,21 @@ pub(crate) enum Host<'a> {
 }
 
 impl Host<'_> {
-	async fn begin(self, store: &Store) -> Result<Option<Access>> {
+	async fn begin<'o>(
+		self,
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> Result<Option<native::Open<'o, Access>>> {
 		match self {
 			Self::Creator(run) => {
-				super::super::super::access_for_run(store, &run.metadata(), false).await
+				super::super::super::access_for_run(outside, store, &run.metadata(), false).await
 			}
 			#[cfg(test)]
-			Self::Subject(identity) => Access::begin(store, identity).await.map(Some),
+			Self::Subject(identity) => native::Open::with(outside, async |opening| {
+				Access::open(&opening, store, identity).await
+			})
+			.await
+			.map(Some),
 		}
 	}
 }
@@ -400,11 +420,11 @@ fn consumer_of(state: &Saved, check: &PilotCheck, result: Option<&ItemResult>) -
 				delivery: None,
 			},
 			Some(_) => Consumer::NotYet {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::Undelivered,
 				detail: "The pilot item handed over no file, so nothing proves its result. Its Item Output Folder holds what it wrote. Where the text alone is the wanted result, pilot_decide waives the gate once the gate asks for a decision.",
 			},
 			None => Consumer::NotYet {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::ConsumerAbsent,
 				detail: "The team has no Conductor that could read the pilot result.",
 			},
 		};
@@ -456,7 +476,7 @@ fn consumer_of(state: &Saved, check: &PilotCheck, result: Option<&ItemResult>) -
 	}
 	let remote = delivered.iter().any(|(_, delivery)| on_node(delivery));
 	let (reason, detail) = if delivered.is_empty() {
-		(UnverifiableReason::PublicationPending, NOT_DELIVERED)
+		(UnverifiableReason::Undelivered, NOT_DELIVERED)
 	} else if remote {
 		(
 			UnverifiableReason::SilentNode,
@@ -464,12 +484,12 @@ fn consumer_of(state: &Saved, check: &PilotCheck, result: Option<&ItemResult>) -
 		)
 	} else if has_files {
 		(
-			UnverifiableReason::PublicationPending,
+			UnverifiableReason::ConsumerAbsent,
 			"No Run of the recipient can read the pilot result now.",
 		)
 	} else {
 		(
-			UnverifiableReason::PublicationPending,
+			UnverifiableReason::PendingDecision,
 			"The pilot item handed over no file its recipient can read. The recipient has to accept the result with queue_delivery_decide.",
 		)
 	};
@@ -611,9 +631,9 @@ async fn notify_intervention(
 /// Run `$work` on the Card's journaled state in one retried transaction of the
 /// host and persist it. `None` when the Card is closed or its team ended.
 macro_rules! journaled {
-	($f:expr, $host:expr, $at:expr, |$access:ident, $state:ident| $work:expr) => {
+	($outside:expr, $f:expr, $host:expr, $at:expr, |$access:ident, $state:ident| $work:expr) => {
 		batch::retry!(async {
-			let Some(mut access) = $host.begin(&$f.store).await? else {
+			let Some(mut access) = $host.begin($outside, &$f.store).await? else {
 				return Ok(None);
 			};
 			batch::begin(&mut **access.tx).await?;
@@ -792,14 +812,16 @@ pub(super) async fn recheck_proof_in(
 /// whose reader was lost is taken over: reading again is harmless and only the
 /// first conclusion counts.
 async fn advance(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	host: Host<'_>,
 	at: &GateAt,
 	reader: &dyn ConsumerReader,
 ) -> Result<Option<Sample>> {
-	let next: Result<Option<Option<Sample>>> = journaled!(f, host, at, |access, state| advance_in(
-		f, access, state, at, reader
-	));
+	let next: Result<Option<Option<Sample>>> =
+		journaled!(outside, f, host, at, |access, state| advance_in(
+			f, access, state, at, reader
+		));
 	Ok(next?.flatten())
 }
 
@@ -870,9 +892,13 @@ async fn advance_in(
 }
 
 /// What the consumer's access shows, and what the gate makes of it.
-async fn inspect(sample: &Sample, reader: &dyn ConsumerReader) -> PilotReadOutcome {
+async fn inspect(
+	outside: &mut aidash_application::OutsideTx,
+	sample: &Sample,
+	reader: &dyn ConsumerReader,
+) -> PilotReadOutcome {
 	match &sample.consumer {
-		Consumer::Reads { run, .. } => reader.read(sample, *run).await,
+		Consumer::Reads { run, .. } => reader.read(outside, sample, *run).await,
 		Consumer::Accepted { .. } => match &sample.result {
 			Some(result) => PilotReadOutcome::Read {
 				observed: result.digest.clone(),
@@ -880,7 +906,7 @@ async fn inspect(sample: &Sample, reader: &dyn ConsumerReader) -> PilotReadOutco
 				places: None,
 			},
 			None => PilotReadOutcome::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::Undelivered,
 				detail: "The pilot sample has no recorded result yet.".into(),
 			},
 		},
@@ -954,19 +980,20 @@ fn finding(sample: &Sample, outcome: PilotReadOutcome) -> Result<Finding> {
 /// the live gate in a short write transaction (ADR 0219, ADR 0234, ADR 0253
 /// Section 4).
 pub(crate) async fn step(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	host: Host<'_>,
 	at: &GateAt,
 	reader: &dyn ConsumerReader,
 ) -> Result<PilotVerificationStepResult> {
 	provider_io::require_no_transaction("pilot gate verification");
-	let Some(sample) = advance(f, host, at, reader).await? else {
+	let Some(sample) = advance(outside, f, host, at, reader).await? else {
 		return Ok(PilotVerificationStepResult::Stale);
 	};
-	let outcome = inspect(&sample, reader).await;
+	let outcome = inspect(outside, &sample, reader).await;
 	let found = finding(&sample, outcome)?;
 	let result: Result<Option<PilotVerificationStepResult>> =
-		journaled!(f, host, at, |access, state| conclude_in(
+		journaled!(outside, f, host, at, |access, state| conclude_in(
 			f, access, state, at, &sample, &found, reader
 		));
 	Ok(result?.unwrap_or(PilotVerificationStepResult::Stale))
@@ -1020,14 +1047,14 @@ async fn conclude_in(
 		None => found,
 		Some(Lost::Changed) => {
 			replaced = unknown(
-				UnverifiableReason::PublicationPending,
+				UnverifiableReason::DestinationChanged,
 				"The delivered result or its consumer changed during the read.",
 			)?;
 			&replaced
 		}
 		Some(Lost::Busy) => {
 			replaced = unknown(
-				UnverifiableReason::PublicationPending,
+				UnverifiableReason::PublicationInProgress,
 				"The Space of the delivered result was published into during the check.",
 			)?;
 			&replaced
@@ -1304,20 +1331,21 @@ pub(crate) fn live_gates(state: &Saved) -> Vec<String> {
 /// The evaluation pass of a Card's Pilot Gates. A queue that fails here does not
 /// keep the others from their step; the next pass repeats it.
 pub(crate) async fn verify_samples(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &aidash_application::tenancy::TenancyScope,
 	root_thread_id: Uuid,
 	creator_run_id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	let creator = match f.store.run(scope, creator_run_id).await {
+	let creator = match f.store.run(outside, scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
 		Err(error) => return Err(error),
 	};
 	let queues = {
-		let mut tx = f.store.pool.begin(scope).await?;
-		let state = super::super::journal::read(&mut *tx, root_thread_id).await?;
+		let mut tx = f.store.pool.begin_with(outside, scope).await?;
+		let state = super::super::journal::read(&mut **tx, root_thread_id).await?;
 		tx.commit().await?;
 		state.as_ref().map(live_gates).unwrap_or_default()
 	};
@@ -1328,7 +1356,8 @@ pub(crate) async fn verify_samples(
 			queue_name,
 			now,
 		};
-		if let Err(error) = Box::pin(step(f, Host::Creator(&creator), &at, &reader)).await {
+		if let Err(error) = Box::pin(step(outside, f, Host::Creator(&creator), &at, &reader)).await
+		{
 			tracing::warn!(card = %root_thread_id, queue = at.queue_name, %error, "Pilot Gate step failed this tick");
 		}
 	}

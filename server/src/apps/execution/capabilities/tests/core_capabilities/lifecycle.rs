@@ -108,12 +108,12 @@ async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let c = Box::pin(capability_fixture).await;
-	let thread =
-		c.f.store
-			.task(&TEST_FIXTURE, c.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 
 	// Hold the deletion with the Thread locked. The later run request must wait
 	// behind it, then observe the committed deletion.
@@ -123,14 +123,13 @@ async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
 	let delete_token = c.token.clone();
 	let delete_path = format!("/api/threads/{thread}/delete");
 	let deleting = tokio::spawn(async move {
-		request(
-			&delete_app,
-			&delete_token,
-			"POST",
-			&delete_path,
-			json!({"idempotency_key":Uuid::new_v4()}),
-		)
-		.await
+		delete_app
+			.post_as(
+				&delete_token,
+				&delete_path,
+				json!({"idempotency_key":Uuid::new_v4()}),
+			)
+			.await
 	});
 	let delete_pid =
 		wait_for_blocked_connection(c.f.store.pool.fixture_driver(), blocker_pid).await;
@@ -139,10 +138,8 @@ async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
 	let run_token = c.token.clone();
 	let run_path = format!("/api/threads/{thread}/agents/research/executions");
 	let creating = tokio::spawn(async move {
-		request(
-			&run_app,
+		run_app.post_as(
 			&run_token,
-			"POST",
 			&run_path,
 			json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"Must not run","description":"The thread is being deleted"}),
 		)
@@ -180,48 +177,40 @@ async fn deleting_a_thread_schedules_the_scratch_wipe_and_closes_its_records(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = Box::pin(capability_fixture).await;
-	let thread =
-		c.f.store
-			.task(&TEST_FIXTURE, c.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let marker = "This thread will be deleted";
 	source(&c, thread, marker).await;
-	let (status,area)=request(&c.app,&c.token,"POST",&format!("/api/threads/{thread}/agents/research/executions"),json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"Thread-bound work","description":"Preserve files"})).await;
+	let (status,area)=c.app.post_as(&c.token, &format!("/api/threads/{thread}/agents/research/executions"), json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"Thread-bound work","description":"Preserve files"})).await;
 	assert_eq!(status, 200, "{area}");
-	let (status, session) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!(
-			"/api/execution-scopes/{}/session",
-			area["id"].as_str().unwrap()
-		),
-		Value::Null,
-	)
-	.await;
+	let (status, session) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!(
+				"/api/execution-scopes/{}/session",
+				area["id"].as_str().unwrap()
+			),
+		)
+		.await;
 	assert_eq!(status, 200, "{session}");
 	let run = session["active_run_id"].as_str().unwrap();
 	let question = pending_question(&c, run.parse().unwrap(), thread).await;
 	let path = format!("/api/threads/{thread}/delete");
 	let input = json!({"idempotency_key":Uuid::new_v4()});
-	let (status, deleted) = request(&c.app, &c.token, "POST", &path, input.clone()).await;
+	let (status, deleted) = c.app.post_as(&c.token, &path, input.clone()).await;
 	assert_eq!(status, 200, "{deleted}");
 	assert_question_closed(&c, question).await;
-	assert_eq!(
-		request(&c.app, &c.token, "POST", &path, input).await,
-		(200, deleted)
-	);
+	assert_eq!(c.app.post_as(&c.token, &path, input).await, (200, deleted));
 	// The deleted Thread is gone for everyone, its messages with it.
-	let (status, history) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/threads/{thread}/message-history"),
-		Value::Null,
-	)
-	.await;
+	let (status, history) = c
+		.app
+		.get_as(&c.token, &format!("/api/threads/{thread}/message-history"))
+		.await;
 	assert!(matches!(status, 403 | 404), "{history}");
 	assert!(!history.to_string().contains(marker));
 	// Every other read and write of it refuses too: its snapshot, a new message, a new Task
@@ -271,32 +260,29 @@ async fn a_node_administrator_deleting_a_thread_stops_its_owners_work(
 ) {
 	// Arrange: alice's execution in her Thread; bob administers its Node.
 	let c = Box::pin(capability_fixture).await;
-	let thread =
-		c.f.store
-			.task(&TEST_FIXTURE, c.task)
-			.await
-			.unwrap()
-			.thread_id;
-	let (status, area) = request(
-		&c.app,
+	let thread = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
+	let (status, area) = c.app.post_as(
 		&c.token,
-		"POST",
 		&format!("/api/threads/{thread}/agents/research/executions"),
 		json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"Live work","description":"Still running"}),
 	)
 	.await;
 	assert_eq!(status, 200, "{area}");
-	let (status, session) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!(
-			"/api/execution-scopes/{}/session",
-			area["id"].as_str().unwrap()
-		),
-		Value::Null,
-	)
-	.await;
+	let (status, session) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!(
+				"/api/execution-scopes/{}/session",
+				area["id"].as_str().unwrap()
+			),
+		)
+		.await;
 	assert_eq!(status, 200, "{session}");
 	let run: Uuid = serde_json::from_value(session["active_run_id"].clone()).unwrap();
 	let task: Uuid = sqlx::query_scalar("SELECT task_id FROM task_executions WHERE id = $1")
@@ -309,14 +295,14 @@ async fn a_node_administrator_deleting_a_thread_stops_its_owners_work(
 	common::replace_policy(&c.f.store, "acme", policy).await;
 	let bob = common::issued_credential(&c.f.store, "acme", "bob").await;
 	// Act: bob owns no Area in the Thread, so he chooses no files.
-	let (status, deleted) = request(
-		&c.app,
-		bob["token"].as_str().unwrap(),
-		"POST",
-		&format!("/api/threads/{thread}/delete"),
-		json!({"idempotency_key":Uuid::new_v4()}),
-	)
-	.await;
+	let (status, deleted) = c
+		.app
+		.post_as(
+			bob["token"].as_str().unwrap(),
+			&format!("/api/threads/{thread}/delete"),
+			json!({"idempotency_key":Uuid::new_v4()}),
+		)
+		.await;
 	// Assert
 	assert_eq!(status, 200, "{deleted}");
 	let control: String = sqlx::query_scalar("SELECT control FROM task_executions WHERE id = $1")

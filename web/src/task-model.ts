@@ -105,6 +105,7 @@ export function modelDefinitionConfig(
   source: string,
   model: {
     model_id: string;
+    model_family?: string;
     endpoint: string;
     reasoning_effort: string | null;
     context_window: number;
@@ -117,8 +118,13 @@ export function modelDefinitionConfig(
   wireApi = "",
   cacheMode = "",
 ) {
+  const { model_family, ...rest } = model;
+  const trimmedFamily = model_family?.trim();
   return {
-    ...model,
+    ...rest,
+    ...(source === "keyless" && trimmedFamily
+      ? { model_family: trimmedFamily }
+      : {}),
     // A Keyless endpoint gets only Chat Completions fields.
     provider: source === "keyless" ? "openai_compatible" : source,
     ...(source === "chatgpt"

@@ -88,8 +88,7 @@
     "e527e12f13b1f670": 1
   },
   "server/src/apps/drives/repository.rs": {
-    "133c4566dc0cdc83": 1,
-    "cecdcaa826cffcf8": 1
+    "133c4566dc0cdc83": 1
   },
   "server/src/apps/drives/views.rs": {
     "4e3372879cccb775": 1
@@ -174,8 +173,7 @@
     "600cc7d3821f0d76": 1
   },
   "server/src/apps/execution/models/invocation_records.rs": {
-    "56cbb34771b5f9cd": 1,
-    "87d41b5b6b4e4c08": 1
+    "56cbb34771b5f9cd": 1
   },
   "server/src/apps/execution/models/invocations.rs": {
     "69e5627205b8f18c": 1
@@ -209,10 +207,9 @@
   },
   "server/src/apps/execution/repositories/capability_objects.rs": {
     "1954cc1ead2cd3a1": 1,
-    "1daeba59979813f0": 1,
     "2ea9efa9de5b4e39": 1,
     "5d2ffeb1cd51818c": 1,
-    "60acdc19575bcde9": 2,
+    "60acdc19575bcde9": 1,
     "aa0ddb190d4be74c": 1,
     "affc2330eb572caa": 1,
     "f8b40243ffc85caf": 1,
@@ -230,7 +227,6 @@
     "a3b2c3d0f1b8ec6a": 1,
     "a635487b86f084e8": 1,
     "af1d485c6783b198": 1,
-    "ca9191901c4003a0": 1,
     "d44a1baa8c486ccb": 1,
     "dff6ef285a767d5f": 1
   },
@@ -259,8 +255,7 @@
     "c98bbfbc8bba6dbf": 1
   },
   "server/src/apps/execution/repositories/files.rs": {
-    "3d73e1fed70362cb": 1,
-    "a49e251eca954e85": 1
+    "3d73e1fed70362cb": 1
   },
   "server/src/apps/execution/repositories/goal_evidence.rs": {
     "5443da66634c669b": 1,
@@ -306,7 +301,6 @@
     "73b79f6f60257eec": 1,
     "830b31f5ecf4dbcb": 1,
     "84c4ad2d3328543f": 1,
-    "964d506d01e1cff6": 1,
     "b74a1320a68295f1": 1,
     "cc3dd5780835aaa5": 1,
     "d0d0595600108f02": 1,
@@ -409,7 +403,6 @@
     "113f8c736e72edae": 1,
     "126d7b6fdbacab19": 1,
     "153e163c95018396": 1,
-    "264829e2dd37b86b": 1,
     "2eb09308020a6c73": 1,
     "34b3dc1106b4dd45": 1,
     "3b27dd649fd5d30a": 1,
@@ -437,10 +430,6 @@
     "65de62c7bd440b5e": 1,
     "90015abc12d22e73": 1,
     "d3509f016557aa34": 1
-  },
-  "server/src/apps/execution/repositories/subnodes.rs": {
-    "b4ce30b6f57db8f2": 1,
-    "d93033a7ba601d85": 1
   },
   "server/src/apps/execution/repositories/task_pods.rs": {
     "4e6ca2523205a3f4": 1,
@@ -619,12 +608,9 @@
   },
   "server/src/apps/identity/models/dashboard_administration.rs": {
     "4b76196bf9b289a2": 1,
-    "5200a59b1201b2de": 2,
+    "5200a59b1201b2de": 1,
     "62363a526c494dc2": 1,
-    "8128755fe824729f": 1,
-    "a19a4d26160018bb": 3,
-    "a19dd699283c3cb0": 1,
-    "a7872f6f6f80745a": 1,
+    "a19a4d26160018bb": 2,
     "e9b90934b9de09d0": 1
   },
   "server/src/apps/identity/models/dashboard_authentication.rs": {
@@ -757,7 +743,6 @@
     "e8eb97df2943dfa7": 1
   },
   "server/src/apps/identity/repositories/invitations.rs": {
-    "4b76196bf9b289a2": 1,
     "daf2cb50d725f9cf": 1,
     "fab276c39884a35c": 1
   },
@@ -871,7 +856,6 @@
     "86b05dc7a8f4cdb8": 1
   },
   "server/src/apps/identity/repositories/subnodes.rs": {
-    "35638f53dfd97a0d": 1,
     "394fb8edcc60aef7": 1,
     "4e8115f60b784808": 1,
     "5a5e45fb168680f1": 1,
@@ -928,15 +912,10 @@
     "7b63d851546578c9": 1,
     "95da6c7fed4b48f4": 1
   },
-  "server/src/apps/identity/repositories/worker_tasks.rs": {
-    "3746bc5d7725121f": 1,
-    "ecbddce91d798478": 1
-  },
   "server/src/apps/identity/services/access.rs": {
     "17e6aebcc4e1fe88": 1,
     "5034ce295069fb07": 1,
-    "9b6d33a03327d870": 1,
-    "a6e8d6503fb6560e": 1
+    "9b6d33a03327d870": 1
   },
   "server/src/apps/identity/services/access/read_lookups.rs": {
     "296a5e7bfb7e990d": 2,
@@ -975,8 +954,7 @@
     "c46705b542e0b619": 1
   },
   "server/src/apps/identity/services/execution/conductor/journal/effects.rs": {
-    "2459d1e45ad0e3f5": 1,
-    "e6067f902118ceb4": 1
+    "2459d1e45ad0e3f5": 1
   },
   "server/src/apps/identity/services/execution/conductor/journal/reconcile.rs": {
     "1800b34c1af69493": 1,
@@ -993,9 +971,6 @@
     "6f2473abf9d0ec79": 1,
     "e9396a6836d3c674": 1,
     "f6651968a9ce744a": 1
-  },
-  "server/src/apps/identity/services/execution/conductor/participants.rs": {
-    "79438f0a61e8707c": 1
   },
   "server/src/apps/identity/services/execution/conductor/plan.rs": {
     "015f05a972d8bb31": 1,
@@ -1033,8 +1008,7 @@
     "e1ed3d3dc5a16b0d": 1
   },
   "server/src/apps/identity/services/execution/conductor/stops.rs": {
-    "de17007f88ea4af5": 1,
-    "e1371b554773ba07": 1
+    "de17007f88ea4af5": 1
   },
   "server/src/apps/identity/services/execution/conductor/teams.rs": {
     "212b517586b2f227": 1,
@@ -1042,7 +1016,6 @@
     "43aaee09889d7fa4": 1,
     "4b9ea072de9ba35f": 2,
     "5d74da4e0915a871": 1,
-    "5d8a5f0e61c7bf64": 1,
     "677f4f3947c51f97": 1,
     "6f5b55da40e85bf2": 1,
     "803c69d7a2b6e977": 1,
@@ -1241,8 +1214,7 @@
     "37d65f39db2fe42b": 1,
     "523538b6e4bbf18d": 1,
     "6fba91cfdecf9d81": 1,
-    "bd2ac6058ec44431": 1,
-    "cf57830e59c29f9b": 1
+    "bd2ac6058ec44431": 1
   },
   "server/src/apps/knowledge/repositories/engine_jobs/managed.rs": {
     "3966512d808c6e9c": 1,
@@ -1258,12 +1230,10 @@
     "80580ab12011eeba": 1
   },
   "server/src/apps/knowledge/repositories/journal_proofs.rs": {
-    "4d816ede9f4d16ef": 1,
     "dee40361039780e7": 1
   },
   "server/src/apps/knowledge/repositories/learning.rs": {
     "0dd8e9e9ce47a432": 1,
-    "60a75ba93c3b652b": 1,
     "9b641c69d583dfaa": 1,
     "b9b465d14b588dbb": 1
   },
@@ -1278,7 +1248,6 @@
   "server/src/apps/knowledge/repositories/memory_documents/phase2/candidates.rs": {
     "07647895d496ce99": 1,
     "101708d91c5a8617": 1,
-    "27697de8d33be240": 1,
     "98f8cb3a178675f7": 1,
     "bdc8d1f3fb9247bb": 1,
     "ec81b8e82df0c675": 1
@@ -1367,10 +1336,6 @@
     "0e274e5f882296c4": 1,
     "37da06ac49b1fe7c": 1
   },
-  "server/src/apps/knowledge/repositories/sharing.rs": {
-    "ec2cee1f88090406": 1,
-    "f45d655e4d0aae22": 2
-  },
   "server/src/apps/knowledge/repositories/sharing/requester.rs": {
     "19e971d6b9f857ff": 1,
     "a5dcec91d7b28bbb": 1
@@ -1426,8 +1391,7 @@
     "38c0722ea6fceeb7": 1,
     "4a5ef8b192ff7d75": 1,
     "abd853a13eb91af2": 1,
-    "bfdd0ca120e71d4c": 1,
-    "cfe9975aaf26789e": 1
+    "bfdd0ca120e71d4c": 1
   },
   "server/src/apps/knowledge/services/remote_memory/tools.rs": {
     "147c06f856d3a0e3": 1
@@ -1567,7 +1531,6 @@
     "090b83eb11cdd1fb": 1,
     "09235dbedba21dc6": 1,
     "2ce87177ab07b2d3": 1,
-    "4e6e5f554cbf7d1c": 1,
     "98bce117758a1033": 1,
     "c56662dd2aed1a6e": 1,
     "ceb96dfdbcd35389": 1,
@@ -1613,7 +1576,6 @@
     "58c88f79e8464e92": 1,
     "5a9ce51609499897": 1,
     "5d932f0e8195f4e2": 1,
-    "5e386d318c83e877": 1,
     "674eadbfa6525f93": 1,
     "6b4ab641b1255286": 1,
     "80438a748f5c7f72": 1,
@@ -1624,7 +1586,6 @@
     "b8b4b192273b3deb": 1,
     "c289d69d626bdd2c": 1,
     "c35a99cad83f5eff": 1,
-    "cf2214203f07782f": 1,
     "d1e3cb8735de35c3": 1,
     "d8d8c37342b4aa1c": 1,
     "ed1868604dbb6945": 1,
@@ -1645,7 +1606,6 @@
   },
   "server/src/apps/workspaces/repositories/goals/resume.rs": {
     "037c7d3e5b8e04ec": 1,
-    "54626cd0961a0ecf": 1,
     "d79b3049ff004504": 1,
     "f98bffef44523fb0": 1
   },

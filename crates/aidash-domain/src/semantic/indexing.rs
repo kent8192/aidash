@@ -464,26 +464,96 @@ impl<E> IndexingSpec<E> {
 	}
 }
 
-impl IndexingSpec {
-	/// The index a conversation creates for its target's memory provider
-	/// (#647): only what the memory bank needs, so no automatic Thread
-	/// context, and the limits the dashboard offers by default.
-	pub fn for_memory(embedding: EmbeddingConfig) -> Self {
-		Self {
-			embedding,
-			vector: VectorConfig {
-				provider: "postgres".into(),
-				endpoint: "local".into(),
-				credential_env: None,
-			},
-			enabled: true,
-			auto_context: false,
-			max_sources: 256,
-			max_results: 10,
-			max_result_tokens: 4096,
-			max_input_bytes: 8192,
-			max_image_bytes: default_max_image_bytes(),
-			max_images: default_max_images(),
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	schemars::JsonSchema,
+)]
+pub enum EntryState {
+	#[serde(rename = "PENDING")]
+	Pending,
+	#[serde(rename = "READY")]
+	Ready,
+	#[serde(rename = "ERROR")]
+	Error,
+	#[serde(rename = "UNSUPPORTED")]
+	Unsupported,
+	#[serde(rename = "REVOKED")]
+	Revoked,
+	#[serde(rename = "DELETED")]
+	Deleted,
+}
+impl EntryState {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pending => "PENDING",
+			Self::Ready => "READY",
+			Self::Error => "ERROR",
+			Self::Unsupported => "UNSUPPORTED",
+			Self::Revoked => "REVOKED",
+			Self::Deleted => "DELETED",
+		}
+	}
+}
+
+impl EntryState {
+	pub fn parse(value: &str) -> Result<Self> {
+		serde_json::from_value(Value::String(value.to_owned()))
+			.map_err(|_| Error::Invalid("unknown semantic entry state".into()))
+	}
+	pub fn reembedded(has_digest: bool) -> Self {
+		if has_digest {
+			Self::Ready
+		} else {
+			Self::Pending
+		}
+	}
+}
+/// Cost consent and an unfinished Drive generation are waits. They never
+/// spend an automatic retry or authorize activating a partial generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchReadiness {
+	AwaitingConsent,
+	AwaitingDrives,
+	Ready,
+}
+impl SwitchReadiness {
+	pub fn observe(blocked: bool, drives_ready: bool) -> Self {
+		if blocked {
+			Self::AwaitingConsent
+		} else if !drives_ready {
+			Self::AwaitingDrives
+		} else {
+			Self::Ready
+		}
+	}
+}
+/// Existing entries back off through the ninth retry. A new revision
+/// clears both the error and the counter and can be indexed again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IndexFailure {
+	Retry { attempts: i32, delay: f64 },
+	Failed { attempts: i32 },
+}
+impl IndexFailure {
+	pub fn after(previous: i32) -> Self {
+		let (attempts, delay) = retry(previous);
+		if attempts >= 10 {
+			Self::Failed { attempts }
+		} else {
+			Self::Retry { attempts, delay }
+		}
+	}
+	pub fn detail(self, retrying: &'static str) -> &'static str {
+		match self {
+			Self::Failed { .. } => "indexing retry limit exhausted",
+			Self::Retry { .. } => retrying,
 		}
 	}
 }
@@ -495,7 +565,7 @@ pub struct IndexingEntry {
 	pub source: Value,
 	pub revision: i64,
 	pub point_id: Uuid,
-	pub state: String,
+	pub state: EntryState,
 	pub attempts: i32,
 }
 
@@ -539,7 +609,7 @@ pub fn has_current_point(
 	old: &Option<(Option<String>, bool)>,
 	digest: &str,
 ) -> bool {
-	entry.state == "READY"
+	entry.state == EntryState::Ready
 		&& old
 			.as_ref()
 			.is_some_and(|(old_digest, retired)| old_digest.as_deref() == Some(digest) && !*retired)

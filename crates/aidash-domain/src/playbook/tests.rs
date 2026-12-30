@@ -529,19 +529,6 @@ fn a_recommendation_is_written_as_an_id_or_an_id_with_a_version() {
 }
 
 #[test]
-fn a_person_or_node_recommendation_is_its_subject_or_address() {
-	let mut value = one_task();
-	value["tasks"][0]["topology"]["participants"][0] = json!({
-		"id": "worker",
-		"kind": "node",
-		"ref": "aidash://peer/brave-otter-k3m9q2xa",
-		"description": "The peer Node runs the work.",
-		"why": "The work belongs to the peer Node."
-	});
-	lacks(&errors(&value), "seat_ref_form");
-}
-
-#[test]
 fn a_saved_node_selection_round_trips_through_a_playbook() {
 	for agent in [None, Some("reviewer"), Some("reviewer@1.2.3")] {
 		let mut member = json!({
@@ -808,30 +795,12 @@ fn playbook_keeps_reusable_evidence_checks_and_refuses_concrete_input_pages() {
 			{"kind": "handoff", "from": "reader", "to": "reviewer", "operation": "ask"}
 		]
 	}]);
-	assert!(errors(&value).is_empty(), "{:#?}", errors(&value));
-
-	// Concrete input page checks cannot be hardcoded in a Playbook.
-	for concrete in [
-		json!({"kind": "page_image", "source": "books/secret.pdf", "page": 1, "participant": "reader"}),
-		json!({"kind": "independent_reading", "source": "books/secret.pdf", "page": 1, "participants": ["reader", "reviewer"]}),
-	] {
-		let mut bad = value.clone();
-		bad["tasks"][0]["topology"]["load_balancing"][0]["evidence_requirements"]
-			.as_array_mut()
-			.unwrap()
-			.push(concrete);
-		let violations = errors(&bad);
-		has(
-			&violations,
-			Rule::WorkQueues,
-			"playbook_concrete_evidence_input",
-			"/tasks/main/topology/load_balancing/0/evidence_requirements/4",
-		);
-		assert!(
-			decode(&bad)
-				.publication_violations(|_| true, &[])
-				.iter()
-				.any(|v| v.code == "playbook_concrete_evidence_input")
-		);
-	}
+	has(
+		&errors(&value),
+		Rule::WorkQueues,
+		"evidence_requirements_retired",
+		"/tasks/main/topology/load_balancing/0/evidence_requirements",
+	);
+	let legacy = decode(&value);
+	assert!(serde_json::to_value(legacy).unwrap()["tasks"][0]["topology"]["load_balancing"][0]["evidence_requirements"].is_array());
 }

@@ -5,9 +5,9 @@ import json
 
 from golden_path import Fixture
 
-# The platform journey exercises Pod lifecycle on Node A. Scoped federation
-# recovery has its own Golden Path; implicit cross-Node delegation was removed.
-fixture = Fixture("aidash://ops-a", "aidash://ops-a")
+# The Tenant's default Node is created after this Pod starts. Use its
+# researcher address from agent_discover for all three delegations.
+fixture = Fixture()
 base_handler = fixture.handler()
 
 
@@ -25,4 +25,5 @@ class Handler(base_handler):
         self.wfile.write(body)
 
 
-http.server.ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+if __name__ == "__main__":
+    http.server.ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()

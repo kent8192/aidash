@@ -129,6 +129,13 @@ impl Work {
 			let is_transfer = source_pieces.len() == 1 && mapping.destinations.len() == 1;
 
 			for (src_id, &piece) in resolved_sources.iter().zip(&source_pieces) {
+				if piece.message.iter().any(|text| text.exchange().is_some())
+					&& (!is_transfer || mapping.destinations[0].holder != piece.holder)
+				{
+					return Err(format!(
+						"Cannot redirect or combine piece {src_id:?} carrying an addressed file exchange."
+					));
+				}
 				if is_pinned(piece) {
 					if !is_transfer {
 						return Err(format!(
@@ -1242,6 +1249,8 @@ mod tests {
 						}),
 					],
 					words: vec![crate::agent_result::Said {
+						exchange: None,
+						producers: Vec::new(),
 						by: crate::agent_result::Writer::Unrecorded,
 						text: "Finish part 2".into(),
 					}],

@@ -8,6 +8,7 @@ use aidash_application::{
 	capabilities::pod::PYTHON,
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
+use aidash_domain::capabilities::operations::OperationState;
 use reinhardt::query::{
 	Alias, BinOper, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, types::PgBinOper,
@@ -41,7 +42,9 @@ impl StdioSession {
 }
 
 /// Register before handing the caller a Pod context. A lost start response or
-/// a worker restart leaves the Task execution visible to the Read Recheck.
+/// a worker restart leaves the Task execution visible to the Read Recheck. The
+/// caller holds the Run since before its Scratch Space
+/// (`RunInput::hold_run`).
 pub(crate) async fn register_stdio(access: &mut Access, run: Uuid, space: &str) -> Result<()> {
 	let evidence = StdioSession {
 		tenant: access.identity.tenant.clone(),
@@ -76,7 +79,11 @@ pub(crate) async fn register_stdio(access: &mut Access, run: Uuid, space: &str) 
 	Ok(())
 }
 
-pub(super) async fn stdio(store: &Store, run: Uuid) -> Result<Option<StdioSession>> {
+pub(super) async fn stdio(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: Uuid,
+) -> Result<Option<StdioSession>> {
 	let session: Option<serde_json::Value> = crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("stdio_session"))
@@ -85,7 +92,7 @@ pub(super) async fn stdio(store: &Store, run: Uuid) -> Result<Option<StdioSessio
 			.and_where(Expr::col("stdio_session").is_not_null())
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(store.pool.in_scope(&MAINTENANCE))
+	.scalar_optional(store.pool.in_scope_with(outside, &MAINTENANCE))
 	.await?;
 	session
 		.map(serde_json::from_value)
@@ -93,7 +100,10 @@ pub(super) async fn stdio(store: &Store, run: Uuid) -> Result<Option<StdioSessio
 		.map_err(Into::into)
 }
 
-pub(super) async fn stdio_targets(store: &Store) -> Result<Vec<Uuid>> {
+pub(super) async fn stdio_targets(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<Vec<Uuid>> {
 	crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -102,18 +112,30 @@ pub(super) async fn stdio_targets(store: &Store) -> Result<Vec<Uuid>> {
 			.and_where(super::read_recheck::unrevoked("task_executions", "id"))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_all(store.pool.in_scope(&MAINTENANCE))
+	.scalar_all(store.pool.in_scope_with(outside, &MAINTENANCE))
 	.await
 }
 
-pub(super) async fn python_targets(store: &Store) -> Result<Vec<Uuid>> {
+pub(super) async fn python_targets(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<Vec<Uuid>> {
 	crate::database::native::query_scalar(
 		&Query::select()
 			.distinct_on([Alias::new("run_id")])
 			.column(Alias::new("id"))
 			.from(Alias::new("core_operations"))
 			.and_where(Expr::col("kind").eq(PYTHON))
-			.and_where(Expr::col("state").is_not_in(["prepared", "submitted", "running"]))
+			.and_where(
+				Expr::col("state").is_not_in(
+					[
+						OperationState::Prepared,
+						OperationState::Submitted,
+						OperationState::Running,
+					]
+					.map(OperationState::as_str),
+				),
+			)
 			.and_where(
 				Expr::col("input")
 					.binary(
@@ -135,7 +157,7 @@ pub(super) async fn python_targets(store: &Store) -> Result<Vec<Uuid>> {
 			.order_by(Alias::new("updated_at"), Order::Desc)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_all(store.pool.in_scope(&MAINTENANCE))
+	.scalar_all(store.pool.in_scope_with(outside, &MAINTENANCE))
 	.await
 }
 
@@ -158,7 +180,7 @@ pub(super) async fn stop_if_ended(
 			.and_where(Expr::col("phase").is_in(TERMINAL))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(store.pool.in_scope(&scope))
+	.scalar_optional(store.pool.in_scope_with(outside, &scope))
 	.await?;
 	if terminal.is_none() {
 		return Ok(());

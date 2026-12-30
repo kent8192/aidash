@@ -12,7 +12,7 @@ mod conversations;
 pub use conversations::Conversation;
 mod messages;
 pub use messages::Message;
-pub(crate) use messages::{NewMessage, Publisher};
+pub(crate) use messages::{MessageThread, NewMessage, Publisher};
 mod message_file_versions;
 pub use message_file_versions::MessageFileVersion;
 mod lineage;
@@ -34,6 +34,7 @@ pub use scratch_spaces::{ScratchSpace, ScratchSpaceMember, ScratchSpaceSettings}
 
 mod duties;
 pub(crate) mod duty_plan_waits;
+pub(crate) mod duty_seats;
 pub use duties::{
 	DutyBookingRecord, DutyDelayedEventRecord, DutyEventRecord, DutyRecord, DutyScriptRunRecord,
 	DutyScriptVersionRecord, DutyTickRecord, DutyTriggerRecord,

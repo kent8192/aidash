@@ -6,6 +6,7 @@
 //! - Phase 2 AdvisoryPlacementAdmission fairness between Runs and core_operations
 //! - PostgreSQL EXPLAIN (ANALYZE, FORMAT TEXT) index-usage verification
 use super::*;
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	apps::execution::{
 		repositories::placement,
@@ -95,8 +96,34 @@ async fn setup_store(db: &DatabaseFixture) -> (Store, Uuid, Uuid, Uuid, String) 
 }
 
 async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid) {
+	add_thread_under(store, space, node, None).await
+}
+
+async fn add_thread_under(
+	store: &Store,
+	space: Uuid,
+	node: &str,
+	parent: Option<Uuid>,
+) -> (Uuid, Uuid) {
 	let thread = Uuid::new_v4();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	// Only a conducted Thread has Threads under it.
+	if let Some(parent) = parent {
+		lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			LockResource::Threads,
+			vec![LockKey::Uuid(parent)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value(Alias::new("conducted"), true)
+					.and_where(Expr::col("id").eq(Expr::value(parent)));
+			},
+		)
+		.await
+		.unwrap();
+	}
 	lock_order::execute_fresh_row(
 		tx.as_mut(),
 		LockResource::Threads,
@@ -110,6 +137,7 @@ async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid)
 						"tenant",
 						"node",
 						"scratch_space_id",
+						"card_thread_id",
 						"title",
 						"created_by",
 					]
@@ -120,6 +148,7 @@ async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid)
 					Expr::value("acme"),
 					Expr::value(node),
 					Expr::value(space),
+					Expr::value(parent),
 					Expr::value("card"),
 					Expr::value("alice"),
 				]);
@@ -210,6 +239,7 @@ async fn add_question(store: &Store, id: Uuid, thread: Uuid, run: Uuid) {
 	.unwrap();
 }
 
+#[allow(clippy::too_many_arguments)] // Test fixture writing one row column by column.
 async fn insert_run(
 	store: &Store,
 	thread: Uuid,
@@ -512,6 +542,66 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 			"ACTIVE",
 		),
 		(
+			RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: future,
+				last_delivery_error: None,
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"CANCELLED",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: future,
+				last_delivery_error: Some("Home refused authority".into()),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"CANCELLED",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: now - Duration::seconds(5),
+				last_delivery_error: Some("Home unavailable".into()),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"CANCELLED",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::Settle {
+				request_id: Uuid::new_v4(),
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			Default::default(),
+			valid_ctx(false),
+			"WAITING",
+			"CANCELLED",
+		),
+		(
+			RunState::Waiting(Box::new(WaitingState::Timer {
+				wake_at: future,
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			RecoveryState {
+				retry: Some(RetryState {
+					count: 1,
+					at: future,
+					waits: 0,
+				}),
+				..Default::default()
+			},
+			valid_ctx(false),
+			"WAITING",
+			"CANCELLED",
+		),
+		(
 			RunState::Completed(TerminalState {}),
 			Default::default(),
 			valid_ctx(false),
@@ -672,7 +762,7 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 	});
 	for broken in [
 		json!({"state_version": 1, "data": {"reason": "unknown_wait"}}),
-		numeric_error,
+		numeric_error.clone(),
 		no_resume_data,
 		loose_time,
 	]
@@ -699,6 +789,275 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 		);
 		assert!(fair_ids(&store).await.contains(&bad_run), "{broken}");
 	}
+
+	// A malformed cancelled FailureDelivery must also classify as repair so it
+	// stays visible in fair_page instead of being hidden behind the failure_delivery filter (#2268).
+	let (thread, bad_cancelled_task) = add_thread_task(&store, space, &node).await;
+	let bad_cancelled_run = insert_run(
+		&store,
+		thread,
+		bad_cancelled_task,
+		&node,
+		"WAITING",
+		"CANCELLED",
+		numeric_error,
+		valid_ctx(false),
+		now,
+	)
+	.await;
+	assert_eq!(
+		wake_row(&store, bad_cancelled_run).await,
+		(WakeKind::Repair.as_str().into(), None)
+	);
+	assert!(fair_ids(&store).await.contains(&bad_cancelled_run));
+}
+
+#[rstest]
+#[tokio::test]
+async fn cancelled_failure_delivery_claim_schedule_and_sql_projection_agree(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_domain::run_state::{SchedulingContract, contracts::derive_scheduling};
+
+	let db = database.await;
+	let (store, space, _, _, node) = setup_store(&db).await;
+	let now = Utc::now();
+	let future = now + Duration::hours(1);
+	let past = now - Duration::seconds(5);
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+
+	let read_due = async |run_id: Uuid| {
+		let mut ro = store.pool.begin_read_only(&scope).await.unwrap();
+		let (sql, values) = Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run_id)))
+			.build(PostgresQueryBuilder);
+		let raw_run = raw(ro.fetch_one(&sql, convert_values(values)).await.unwrap()).unwrap();
+		let mut discovery = Discovery {
+			tx: &mut ro,
+			capabilities: PersistedCapability::supported(),
+			holds_recoveries: false,
+		};
+		let t = discovery.now().await.unwrap();
+		let due = due_read_only(&mut discovery, &raw_run, t, store.deployment.as_str())
+			.await
+			.unwrap();
+		ro.rollback().await.unwrap();
+		(t, due)
+	};
+
+	// 1. Stopped retry with future deadline: timed at future, not due, not claimed.
+	let future_retry_state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: future,
+		last_delivery_error: Some("Home refused authority".into()),
+	}));
+	assert_eq!(
+		derive_scheduling(
+			&future_retry_state,
+			&RecoveryState::default(),
+			aidash_domain::RunControl::Cancelled,
+		),
+		SchedulingContract::Deadline { wake_at: future }
+	);
+	let (t1, task1) = add_thread_task(&store, space, &node).await;
+	let future_retry_run = insert_run(
+		&store,
+		t1,
+		task1,
+		&node,
+		"WAITING",
+		"CANCELLED",
+		encode(&future_retry_state, &Default::default()).unwrap(),
+		valid_ctx(false),
+		now - Duration::minutes(10),
+	)
+	.await;
+	let (kind, next_at) = wake_row(&store, future_retry_run).await;
+	assert_eq!(kind, WakeKind::Timed.as_str());
+	assert!((next_at.unwrap() - future).num_milliseconds().abs() < 5);
+	let (t_now, due) = read_due(future_retry_run).await;
+	assert!(due.is_some_and(|at| at > t_now));
+	assert!(
+		store
+			.claim_failure_delivery(Uuid::new_v4(), 30)
+			.await
+			.unwrap()
+			.is_none(),
+		"future stopped retry must not be claimed"
+	);
+
+	// 2. Immediate first cancellation (no delivery error): WorkerNow, immediate, claimed despite future wake_at.
+	let first_stop_state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: future,
+		last_delivery_error: None,
+	}));
+	assert_eq!(
+		derive_scheduling(
+			&first_stop_state,
+			&RecoveryState::default(),
+			aidash_domain::RunControl::Cancelled,
+		),
+		SchedulingContract::WorkerNow
+	);
+	let (t2, task2) = add_thread_task(&store, space, &node).await;
+	let first_stop_run = insert_run(
+		&store,
+		t2,
+		task2,
+		&node,
+		"WAITING",
+		"CANCELLED",
+		encode(&first_stop_state, &Default::default()).unwrap(),
+		valid_ctx(false),
+		now - Duration::minutes(5),
+	)
+	.await;
+	assert_eq!(
+		wake_row(&store, first_stop_run).await,
+		(WakeKind::Immediate.as_str().into(), None)
+	);
+	let (t_now, due) = read_due(first_stop_run).await;
+	assert!(due.is_some_and(|at| at <= t_now));
+	let claimed_first = store
+		.claim_failure_delivery(Uuid::new_v4(), 30)
+		.await
+		.unwrap()
+		.expect("first cancelled FailureDelivery must be claimed immediately");
+	assert_eq!(claimed_first.metadata.id, first_stop_run);
+
+	// 3. Due retry (past wake_at): Deadline { past }, timed(past), due now, claimed past future retry.
+	let due_retry_state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: past,
+		last_delivery_error: Some("Home unavailable".into()),
+	}));
+	assert_eq!(
+		derive_scheduling(
+			&due_retry_state,
+			&RecoveryState::default(),
+			aidash_domain::RunControl::Cancelled,
+		),
+		SchedulingContract::Deadline { wake_at: past }
+	);
+	let (t3, task3) = add_thread_task(&store, space, &node).await;
+	let due_retry_run = insert_run(
+		&store,
+		t3,
+		task3,
+		&node,
+		"WAITING",
+		"CANCELLED",
+		encode(&due_retry_state, &Default::default()).unwrap(),
+		valid_ctx(false),
+		now - Duration::minutes(2),
+	)
+	.await;
+	let (kind, next_at) = wake_row(&store, due_retry_run).await;
+	assert_eq!(kind, WakeKind::Timed.as_str());
+	assert!((next_at.unwrap() - past).num_milliseconds().abs() < 5);
+	let (t_now, due) = read_due(due_retry_run).await;
+	assert!(due.is_some_and(|at| at <= t_now));
+	let claimed_due = store
+		.claim_failure_delivery(Uuid::new_v4(), 30)
+		.await
+		.unwrap()
+		.expect("due stopped retry must be claimed");
+	assert_eq!(claimed_due.metadata.id, due_retry_run);
+
+	// 4. Ordinary cancelled Run: WorkerNow, immediate, due now, visible in fair_ids.
+	let ordinary_state = RunState::Waiting(Box::new(WaitingState::Timer {
+		wake_at: future,
+		resume: ResumeState::Ready(ReadyState {}),
+	}));
+	assert_eq!(
+		derive_scheduling(
+			&ordinary_state,
+			&RecoveryState::default(),
+			aidash_domain::RunControl::Cancelled,
+		),
+		SchedulingContract::WorkerNow
+	);
+	let (t4, task4) = add_thread_task(&store, space, &node).await;
+	let ordinary_run = insert_run(
+		&store,
+		t4,
+		task4,
+		&node,
+		"WAITING",
+		"CANCELLED",
+		encode(&ordinary_state, &Default::default()).unwrap(),
+		valid_ctx(false),
+		now,
+	)
+	.await;
+	assert_eq!(
+		wake_row(&store, ordinary_run).await,
+		(WakeKind::Immediate.as_str().into(), None)
+	);
+	let (t_now, due) = read_due(ordinary_run).await;
+	assert!(due.is_some_and(|at| at <= t_now));
+	assert!(fair_ids(&store).await.contains(&ordinary_run));
+
+	// 5. Settle / CardWriter even when cancelled: CardWriter, event_only, not due, excluded from fair_ids.
+	let req_id = Uuid::new_v4();
+	let settle_state = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id: req_id,
+		resume: ResumeState::Ready(ReadyState {}),
+	}));
+	assert_eq!(
+		derive_scheduling(
+			&settle_state,
+			&RecoveryState::default(),
+			aidash_domain::RunControl::Cancelled,
+		),
+		SchedulingContract::CardWriter { request_id: req_id }
+	);
+	let (t5, task5) = add_thread_task(&store, space, &node).await;
+	let settle_run = insert_run(
+		&store,
+		t5,
+		task5,
+		&node,
+		"WAITING",
+		"CANCELLED",
+		encode(&settle_state, &Default::default()).unwrap(),
+		valid_ctx(false),
+		now,
+	)
+	.await;
+	assert_eq!(
+		wake_row(&store, settle_run).await,
+		(WakeKind::EventOnly.as_str().into(), None)
+	);
+	assert_eq!(read_due(settle_run).await.1, None);
+	assert!(!fair_ids(&store).await.contains(&settle_run));
+
+	// 6. Malformed cancelled FailureDelivery: repair, due now, visible in fair_ids.
+	let mut broken = encode(&future_retry_state, &Default::default()).unwrap();
+	broken["data"]["last_delivery_error"] = json!(5);
+	let (t6, task6) = add_thread_task(&store, space, &node).await;
+	let broken_run = insert_run(
+		&store,
+		t6,
+		task6,
+		&node,
+		"WAITING",
+		"CANCELLED",
+		broken,
+		valid_ctx(false),
+		now,
+	)
+	.await;
+	assert_eq!(
+		wake_row(&store, broken_run).await,
+		(WakeKind::Repair.as_str().into(), None)
+	);
+	let (t_now, due) = read_due(broken_run).await;
+	assert!(due.is_some_and(|at| at <= t_now));
+	assert!(fair_ids(&store).await.contains(&broken_run));
 }
 
 #[rstest]
@@ -1229,6 +1588,154 @@ async fn sound_superset_producer_contract_and_future_suppression(
 }
 
 #[rstest]
+#[case::nested_team(true)]
+#[case::separate_cards(false)]
+#[tokio::test]
+async fn recovery_serves_workers_behind_a_future_wait(
+	#[future] database: DatabaseFixture,
+	#[case] nested: bool,
+) {
+	let db = database.await;
+	let (store, space, root, root_task, node) = setup_store(&db).await;
+	let (team, collector_task) = if nested {
+		let (planned, _) = add_thread_under(&store, space, &node, Some(root)).await;
+		add_thread_under(&store, space, &node, Some(planned)).await
+	} else {
+		add_thread_task(&store, space, &node).await
+	};
+
+	// The collector's pending activation admits it to the SQL page, but its
+	// timer is still in the future when discovery checks the Run.
+	let now = Utc::now();
+	let collector = insert_run(
+		&store,
+		team,
+		collector_task,
+		&node,
+		"WAITING",
+		"ACTIVE",
+		encode(
+			&RunState::Waiting(Box::new(WaitingState::Timer {
+				wake_at: now + Duration::hours(1),
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			&Default::default(),
+		)
+		.unwrap(),
+		valid_ctx(false),
+		now - Duration::seconds(60),
+	)
+	.await;
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	crate::apps::execution::activation::repositories::durable::request_native(
+		tx.as_mut(),
+		collector,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let ready = async |thread, task, age| {
+		insert_run(
+			&store,
+			thread,
+			task,
+			&node,
+			"READY",
+			"ACTIVE",
+			encode(&RunState::Ready(ReadyState {}), &Default::default()).unwrap(),
+			valid_ctx(false),
+			now - Duration::seconds(age),
+		)
+		.await
+	};
+	let first = ready(team, add_task(&store, team, "OPEN").await, 30).await;
+	let second = ready(team, add_task(&store, team, "OPEN").await, 20).await;
+	let conductor = ready(root, root_task, 10).await;
+
+	// On one Card the older workers lead. On separate Cards the Conductor
+	// has rank one, but it must yield to both workers before taking another turn.
+	let expected = if nested {
+		[first, second, conductor]
+	} else {
+		[conductor, first, second]
+	};
+	assert_eq!(
+		fair_ids(&store).await,
+		[collector, expected[0], expected[1], expected[2]]
+	);
+	for id in expected {
+		let token = Uuid::new_v4();
+		let run = store.lease_run(token, 30).await.unwrap().unwrap();
+		assert_eq!(run.id, id);
+		// Simulate a busy Run that immediately becomes due again.
+		store.release_lease(&TEST_FIXTURE, id, token).await.unwrap();
+	}
+}
+
+#[rstest]
+#[case::run(true)]
+#[case::obligation(false)]
+#[tokio::test]
+async fn notification_lock_contention_preserves_the_delivery_without_aborting_sql(
+	#[future] database: DatabaseFixture,
+	#[case] lock_run: bool,
+) {
+	use crate::bootstrap::activation_scheduling_scope;
+	use aidash_application::{Error, ports::activation::ClaimScope};
+
+	let db = database.await;
+	let (store, _, thread, task, node) = setup_store(&db).await;
+	let run = insert_run(
+		&store,
+		thread,
+		task,
+		&node,
+		"READY",
+		"ACTIVE",
+		encode(&RunState::default(), &Default::default()).unwrap(),
+		valid_ctx(false),
+		Utc::now(),
+	)
+	.await;
+	let mut tx = db.begin_fixture().await;
+	let activation =
+		crate::apps::execution::activation::repositories::durable::request_in(&mut tx, run)
+			.await
+			.unwrap();
+	tx.commit().await.unwrap();
+
+	let mut holder = db.begin_fixture().await;
+	let mut owner = activation_scheduling_scope(holder.as_mut(), false);
+	let mut tx = store.pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
+	let mut claim = activation_scheduling_scope(tx.as_mut(), false);
+	if lock_run {
+		owner.lock_run(run).await.unwrap().unwrap();
+		assert!(matches!(
+			claim.lock_run(run).await,
+			Err(Error::RunLockContended)
+		));
+		assert!(claim.lock_run(Uuid::new_v4()).await.unwrap().is_none());
+	} else {
+		owner.lock_obligation(activation).await.unwrap().unwrap();
+		claim.lock_run(run).await.unwrap().unwrap();
+		assert!(matches!(
+			claim.lock_obligation(activation).await,
+			Err(Error::ActivationObligationBusy)
+		));
+		assert!(
+			claim
+				.lock_obligation(Uuid::new_v4())
+				.await
+				.unwrap()
+				.is_none()
+		);
+	}
+	tx.rollback().await.unwrap();
+	holder.rollback().await.unwrap();
+}
+
+#[rstest]
 #[tokio::test]
 async fn phase1_readonly_never_blocks_on_locked_rows_and_ranks_after_prefilter(
 	#[future] database: DatabaseFixture,
@@ -1368,11 +1875,7 @@ async fn phase2_placement_admission_shares_lock_between_runs_and_commands_withou
 		&node,
 		"TOOL_CALL",
 		"ACTIVE",
-		encode(
-			&RunState::ToolCall(Box::new(ToolCallState::default())),
-			&Default::default(),
-		)
-		.unwrap(),
+		encode(&RunState::ToolCall(Box::default()), &Default::default()).unwrap(),
 		valid_ctx(false),
 		earlier,
 	)
@@ -1421,7 +1924,7 @@ async fn phase2_placement_admission_shares_lock_between_runs_and_commands_withou
 		"TOOL_CALL",
 		"ACTIVE",
 		encode(
-			&RunState::ToolCall(Box::new(ToolCallState::default())),
+			&RunState::ToolCall(Box::default()),
 			&RecoveryState {
 				placement: Some(run2_wait),
 				..Default::default()
@@ -1432,6 +1935,28 @@ async fn phase2_placement_admission_shares_lock_between_runs_and_commands_withou
 		later,
 	)
 	.await;
+
+	// Discovery checks only the requested Run. The older command matters at admission.
+	let mut ro = store.pool.begin_read_only(&TEST_FIXTURE).await.unwrap();
+	let (due, statements) = crate::egress_tests::statements::recorded(placement::unlocked_turn(
+		&mut ro, run2, space, now,
+	))
+	.await;
+	assert!(due.unwrap());
+	assert_eq!(statements.len(), 1, "{statements:?}");
+	for (id, requested_space, at) in [
+		(run1, space, now),
+		(op_id, space, now),
+		(run2, Uuid::new_v4(), now),
+		(run2, space, later),
+	] {
+		assert!(
+			!placement::unlocked_turn(&mut ro, id, requested_space, at)
+				.await
+				.unwrap()
+		);
+	}
+	ro.rollback().await.unwrap();
 
 	// Younger Run must yield to the older unlocked prepared core_operation AND leave it unlocked.
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();

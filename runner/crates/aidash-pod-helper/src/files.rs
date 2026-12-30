@@ -206,13 +206,49 @@ fn clear(d: &File, name: &std::ffi::CStr) -> Result<()> {
 	}
 	Ok(())
 }
+/// Move just the tree this ticket claimed out of the guest before deleting
+/// it. A crash after the rename leaves the same tree to finish on retry.
+fn wipe_thread(root: &File, state: &Path, id: &str, ticket: &str) -> Result<()> {
+	ensure!(
+		!ticket.is_empty() && ticket.bytes().all(|b| b.is_ascii_digit()),
+		INVALID
+	);
+	let digest = format!("{:x}", Sha256::digest(ticket.as_bytes()));
+	let name = format!("wipe-{id}-{digest}");
+	let pending = format!("{name}.pending");
+	let receipt = state.join(&name);
+	let target = File::open(state)?;
+	if !receipt.try_exists()? {
+		if let Err(error) = state.join(&pending).symlink_metadata() {
+			if error.kind() != io::ErrorKind::NotFound {
+				return Err(error.into());
+			}
+			match dir(root, "threads", false) {
+				Ok(source) => match at::renameat(&source, id, &target, pending.as_str()) {
+					Ok(()) => source.sync_all()?,
+					Err(Errno::NOENT) => (),
+					Err(error) => return Err(error.into()),
+				},
+				Err(error) if errno(&error) == Some(libc::ENOENT) => (),
+				Err(error) => return Err(error),
+			}
+			target.sync_all()?;
+		}
+		File::create_new(receipt)?.sync_all()?;
+	}
+	target.sync_all()?;
+	clear(&target, &std::ffi::CString::new(pending)?)?;
+	target.sync_all()?;
+	Ok(())
+}
+
 fn dispatch(root: &File, state: &Path, op: &str, q: &Value) -> Result<Value> {
 	match op {
 		"usage" => {
 			let s = at::fstatvfs(root)?;
 			Ok(json!({"bytes":(s.f_blocks-s.f_bfree)*s.f_frsize}))
 		}
-		"clear_thread" | "clear-thread" => {
+		"clear_thread" | "clear-thread" | "wipe_thread" => {
 			let id = string(&q["thread_id"])?;
 			ensure!(
 				uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id),
@@ -220,6 +256,10 @@ fn dispatch(root: &File, state: &Path, op: &str, q: &Value) -> Result<Value> {
 			);
 			// No patch runs while the files go, and none claimed before runs after.
 			let _guard = patch::fence(state, number(&q["clears"])?)?;
+			if op == "wipe_thread" {
+				wipe_thread(root, state, id, string(&q["ticket"])?)?;
+				return Ok(json!({"cleared":true}));
+			}
 			match dir(root, "threads", false) {
 				Ok(d) => clear(&d, &std::ffi::CString::new(id)?)?,
 				Err(e) if errno(&e) == Some(libc::ENOENT) => (),
@@ -438,6 +478,35 @@ mod tests {
 		);
 		Ok(())
 	}
+	#[test]
+	fn a_replayed_wipe_preserves_files_written_after_the_ticket() -> Result<()> {
+		let temp = tempfile::tempdir()?;
+		let root = File::open(temp.path())?;
+		let state = temp.path().join("state");
+		let thread = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001")?;
+		let path = temp.path().join("threads").join(thread.to_string());
+		let wipe = |ticket: &str, clears: u64| {
+			dispatch(
+				&root,
+				&state,
+				"wipe_thread",
+				&json!({"thread_id":thread, "ticket":ticket, "clears":clears}),
+			)
+		};
+		fs::create_dir_all(&path)?;
+		fs::write(path.join("old"), "old")?;
+		wipe("7", 1)?;
+		assert!(!path.exists());
+		fs::create_dir(&path)?;
+		fs::write(path.join("new"), "new")?;
+		// The Runner failed to patch the claim, then counted the retry.
+		wipe("7", 2)?;
+		assert_eq!(fs::read(path.join("new"))?, b"new");
+		wipe("8", 3)?;
+		assert!(!path.exists());
+		Ok(())
+	}
+
 	#[test]
 	fn a_patch_claimed_before_a_thread_wipe_is_neither_applied_nor_replayed() -> Result<()> {
 		let temp = tempfile::tempdir()?;

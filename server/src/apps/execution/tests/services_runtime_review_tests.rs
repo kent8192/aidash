@@ -1,24 +1,44 @@
-use crate::Error;
-#[rstest::rstest]
+use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::test_root;
 
-fn transient_provider_statuses_keep_the_worker_retry_path() {
-	for status in [408, 429, 500, 503] {
-		assert!(super::retryable_inference_error(&Error::ProviderRejected {
-			status,
-			reason: "upstream rejected the request".into(),
-		}));
+#[rstest::rstest]
+#[tokio::test]
+async fn cancellation_only_poll_skips_the_input_lookup(#[future] database: DatabaseFixture) {
+	use crate::apps::workspaces::repositories::topology::test_fixtures::FixtureEnv;
+	use crate::egress_tests::statements::recorded;
+
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "acme").await;
+	let mut tx = env.begin().await;
+	let (_, run) = env.seed_conducted_card(&mut tx, "Polling").await;
+	tx.commit().await.unwrap();
+
+	let (store, tenancy) = (&env.store, &env.tenancy);
+	let poll = |seq| {
+		test_root(async move |outside| {
+			super::inference_interruption(outside, store, tenancy, run.id, seq).await
+		})
+	};
+	for (seq, input_reads) in [(i64::MAX, 0), (i64::MAX - 1, 1)] {
+		let (result, sql) = recorded(poll(seq)).await;
+		assert_eq!(result.unwrap(), None);
+		let reads = |table: &str| sql.iter().filter(|s| s.contains(table)).count();
+		assert_eq!(reads("task_executions"), 1);
+		assert_eq!(reads("run_inputs"), input_reads);
 	}
-	for status in [400, 401, 403, 413] {
-		assert!(!super::retryable_inference_error(
-			&Error::ProviderRejected {
-				status,
-				reason: "upstream rejected the request".into(),
-			}
-		));
-	}
-	assert!(!super::retryable_inference_error(&Error::Invalid(
-		"Credential Broker rejected Capability Token (capability_expired)".into(),
-	)));
+
+	env.store
+		.control(
+			&env.tenancy,
+			run.id,
+			aidash_domain::RunControlAction::Cancel,
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		poll(i64::MAX).await.unwrap(),
+		Some(super::InferenceInterruption::Cancelled)
+	);
 }
 
 #[rstest::rstest]
@@ -80,6 +100,8 @@ async fn interruption_store(
 	let keyless = aidash_application::provider_access::KeylessAccess::default();
 	crate::store::Store {
 		cells: Default::default(),
+		image_hold_recovery: Default::default(),
+		journal_outer_edges: Default::default(),
 		capabilities: crate::capabilities::Runtime::new(Default::default()).unwrap(),
 		pool: pool.clone().into(),
 		restoration_pool: pool.clone().into(),

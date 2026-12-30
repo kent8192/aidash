@@ -1,10 +1,9 @@
-#![recursion_limit = "256"] // Layout of nested memory test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::tenant_roots;
 use native_database::{DatabaseFixture, database};
-#[path = "support/tenant_roots.rs"]
-mod tenant_roots;
 
 #[path = "database_readiness.rs"]
 mod readiness;
@@ -45,7 +44,7 @@ fn definition() -> Definition {
         .version("1.0.0")
         .kind(DefinitionKind::Skill)
         .metadata(json!({"id":"policy-test","version":"1.0.0","kind":"skill","name":{"en":"Test"},"description":{"en":"Test"},"capabilities":[],"tags":[],"languages":["en"],"schema":{},"config":{"instructions":"Test"}}).into())
-        .finish()
+        .pre_0138_metadata(None).finish()
 }
 
 #[rstest]
@@ -111,53 +110,6 @@ async fn nullable_timestamps_round_trip_through_the_orm(
 		.unwrap();
 	assert_eq!(saved.last_valid_at, None);
 	assert_eq!(saved.disabled_at, None);
-}
-
-#[rstest]
-#[case::pool(false)]
-#[case::transaction(true)]
-#[tokio::test]
-async fn native_null_parameters_retain_timestamp_and_uuid_types(
-	#[future] database: DatabaseFixture,
-	#[case] transactional: bool,
-) {
-	// Arrange: use real NULL parameters, not SQL literal substitution.
-	use reinhardt::db::backends::types::QueryValue;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
-	let database = database.await;
-	database.tenant("acme").await;
-	// Query renders absent values inline; positional expressions exercise the
-	// native backend's separate parameter contract without that substitution.
-	let sql = Query::select()
-		.expr_as(
-			Expr::cust("$1").cast_as(Alias::new("timestamptz")),
-			Alias::new("expires_at"),
-		)
-		.expr_as(
-			Expr::cust("$2").cast_as(Alias::new("uuid")),
-			Alias::new("request_id"),
-		)
-		.to_string(PostgresQueryBuilder);
-	let parameters = vec![QueryValue::Null, QueryValue::Null];
-	// Act: both native executor paths must infer the SQL context (#6631).
-	let rows = if transactional {
-		let mut transaction = database.connection.begin().await.unwrap();
-		let rows = transaction.fetch_all(&sql, parameters).await.unwrap();
-		transaction.rollback().await.unwrap();
-		rows
-	} else {
-		database
-			.connection
-			.fetch_all(&sql, parameters)
-			.await
-			.unwrap()
-	};
-	// Assert: neither parameter is encoded as an integer or converted to JSON null.
-	assert_eq!(rows.len(), 1);
-	assert_eq!(rows[0].data.get("expires_at"), Some(&QueryValue::Null));
-	assert_eq!(rows[0].data.get("request_id"), Some(&QueryValue::Null));
 }
 
 #[path = "database_area_queue.rs"]

@@ -2,7 +2,9 @@
 use crate::{Error, Result};
 use aidash_domain::{
 	federation::execution::Inspection,
-	registry::{AgentConfig, EntityRef, Search, execution_contract, rules::digest},
+	registry::{
+		AgentConfig, EntityRef, Search, execution_contract, execution_exposure, rules::digest,
+	},
 };
 use std::collections::BTreeMap;
 
@@ -46,6 +48,7 @@ pub fn validate_inspection(
 		));
 	}
 	let pinned = AgentConfig::from_snapshot(snapshot)?;
+	execution_exposure(pinned.exposure).map_err(Error::ExposureRetired)?;
 	execution_contract(pinned.projection_version, pinned.harness_contract)
 		.map_err(Error::ProjectionRetired)?;
 	validation.validate_in(&inspection.agent, true)?;

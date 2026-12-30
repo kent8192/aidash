@@ -40,4 +40,20 @@ export default tseslint.config(
     extends: [js.configs.recommended],
     languageOptions: { globals: globals.node },
   },
+  {
+    // The scripts that apps serve run in the browser (#1658).
+    files: ["apps/**/static/**/*.js"],
+    languageOptions: { globals: globals.browser },
+  },
+  {
+    // The preview renderer supplies these two constants to its browser template.
+    files: ["crates/aidash-integrations/src/preview/bridge.js"],
+    languageOptions: {
+      globals: {
+        ...globals.browser,
+        __ALLOWED_ORIGIN__: "readonly",
+        __NAMED_EVENTS__: "readonly",
+      },
+    },
+  },
 );

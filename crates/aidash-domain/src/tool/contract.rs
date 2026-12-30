@@ -130,7 +130,6 @@ pub enum ResultFitting {
 	/// digest over these bytes.
 	#[serde(rename = "WorkspaceRecord")]
 	ThreadRecord,
-	SkillText,
 	JournalText,
 	JournalSearch,
 	/// A `skill_asset_read` text page: `content` from `offset` to `next_offset`.
@@ -159,7 +158,7 @@ impl AgentFlag {
 				.iter()
 				.any(|name| config.operations.contains(*name)),
 			Self::MemoryWrite => config.operations.contains("memory_amend"),
-			Self::MemoryRead => ["memory_list", "memory_grep", "memory_read"]
+			Self::MemoryRead => super::preinstalled::MEMORY_LOOKUP
 				.iter()
 				.any(|name| config.operations.contains(*name)),
 			Self::WorkspaceRetrieval => config.operations.contains("thread_read"),
@@ -296,7 +295,6 @@ impl ToolBehavior {
 	pub fn fitting_for(&self, input: &Value) -> Option<ResultFitting> {
 		match self.fitting {
 			Some(ResultFitting::ThreadRecord) if input["kind"] == "attachment" => None,
-			Some(ResultFitting::SkillText) if input.get("skill").is_none() => None,
 			Some(ResultFitting::ThreadRecord) if input["kind"] == "file" => None,
 			other => other,
 		}
@@ -505,26 +503,6 @@ impl ToolContract {
 	pub fn digest(&self) -> crate::Result<String> {
 		Ok(crate::registry::rules::digest(&serde_json::to_value(self)?))
 	}
-	/// A remote Run without mounted Skills keeps its existing default exclusions.
-	pub fn legacy_skill_reach(&self) -> Option<Self> {
-		let legacy_skill = match &self.identity {
-			ToolIdentity::Builtin(name) => {
-				matches!(name.as_str(), "builtin:skill_list" | "builtin:skill_load")
-			}
-			ToolIdentity::Descriptor(reference) => {
-				matches!(
-					reference.id.as_str(),
-					"aidash.skill_list" | "aidash.skill_load"
-				)
-			}
-			_ => false,
-		};
-		(self.reach == ToolReach::ReceiverMaterial && legacy_skill).then(|| Self {
-			reach: ToolReach::Never,
-			..self.clone()
-		})
-	}
-
 	/// The contract a Run pinned under `digest`, if any. A Run admitted before
 	/// its provider declared Concurrency safety keeps that operation Sequential;
 	/// a legacy Read-only definition keeps its approval-gated Unsafe contract.
@@ -546,15 +524,6 @@ impl ToolContract {
 			previous.behavior.tool_call_approval = false;
 			if previous.digest()? == digest {
 				return Ok(Some(self));
-			}
-		}
-		if let Some(mut previous) = self.legacy_skill_reach() {
-			if previous.digest()? == digest {
-				return Ok(Some(previous));
-			}
-			previous.behavior.concurrency = Concurrency::Sequential;
-			if previous.digest()? == digest {
-				return Ok(Some(previous));
 			}
 		}
 		if self.behavior.fitting == Some(ResultFitting::ThreadRecord)
@@ -644,6 +613,31 @@ impl ToolContract {
 				false,
 				DisclosureBoundary::Home,
 			),
+			// What an author's program did before it was lost, only a person can find out.
+			ToolConfig::Script {
+				replay,
+				declared_effects,
+				..
+			} => (
+				match replay {
+					crate::tool::script::ScriptReplay::ReadOnly => ToolEffect::ReadOnly,
+					crate::tool::script::ScriptReplay::Idempotent => {
+						ToolEffect::Idempotent(Settles::Person)
+					}
+					crate::tool::script::ScriptReplay::Unsafe => {
+						ToolEffect::Unsafe(Settles::Person)
+					}
+				},
+				!replay.is_read_only(),
+				if declared_effects
+					.iter()
+					.any(|effect| effect.starts_with("external:"))
+				{
+					DisclosureBoundary::External
+				} else {
+					DisclosureBoundary::Local
+				},
+			),
 			ToolConfig::Native { operation, .. } => (
 				ToolEffect::ReadOnly,
 				false,
@@ -707,7 +701,6 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "capability_search"
 		| "capability_describe"
 		| "capability_load"
-		| "capability_unload"
 		| "task_wait"
 		| "task_outcome" => ToolReach::Run,
 		"task_create" | "task_assign" | "deliverable_note" | "thread_message" | "thread_read"
@@ -717,8 +710,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// it: the Home serves both commands and grants every onward hop under
 		// the whole chain (#654, #1013), so they reach the Home's Thread.
 		"agent_discover" | "task_delegate" => ToolReach::HomeWorkspace,
-		"skill_list" | "skill_load" | "skill_read" | "skill_asset_read" | "file_read"
-		| "file_search" => ToolReach::ReceiverMaterial,
+		"skill_asset_read" | "file_read" | "file_search" => ToolReach::ReceiverMaterial,
 		"subnode_create"
 		| "subnode_task"
 		| "subnode_add_member"
@@ -915,12 +907,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 				_ => {}
 			}
 		}
-		"skill_read" => {
-			auth.core = Some(CorePermission::Skills);
-			auth.requirements.push(ConfiguredSkill);
-			behavior.fitting = Some(ResultFitting::SkillText);
-			behavior.media_pending = true;
-		}
 		"skill_asset_read" => {
 			auth.core = Some(CorePermission::Skills);
 			auth.requirements.push(ConfiguredSkill);
@@ -937,14 +923,8 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 				ResultFitting::CapabilitySearch
 			});
 		}
-		"capability_load" | "capability_unload" => {
+		"capability_load" => {
 			behavior.exposure_update = true;
-			contract.disclosure = DisclosureBoundary::Local;
-		}
-		"skill_list" | "skill_load" => {
-			auth.core = Some(CorePermission::Skills);
-			behavior.media_pending = name == "skill_list";
-			behavior.concurrency = Concurrency::SharedRead;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		"drive_search" | "drive_publish_status" => {
@@ -1085,9 +1065,14 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			}
 			behavior.tool_call_approval = true;
 		}
-		"task_plan_apply" | "task_plan_observe" | "ask" | "pass" | "work_return"
-		| "work_handoff" | "topology_request" | "conductor_ask" | "queue_enqueue" => {
+		"task_plan_apply" | "task_plan_observe" | "ask" | "queue_delivery_ask" | "pass"
+		| "work_return" | "work_handoff" | "topology_request" | "conductor_ask"
+		| "queue_enqueue" => {
 			behavior.continuation = Continuation::Wait;
+		}
+		"app_find" | "app_scaffold" | "app_validate" => {
+			behavior.tool_call_approval = false;
+			behavior.authority_change = false;
 		}
 		op if super::configurator::TOOLS.contains(&op) => {
 			behavior.tool_call_approval = true;
@@ -1172,7 +1157,7 @@ mod tests {
 	#[test]
 	fn native_memory_contracts_require_explicit_policy_and_stay_at_home() {
 		let mut config: AgentConfig = serde_json::from_value(serde_json::json!({
-			"instructions":"Use native memory", "remove_default":["memory_amend"], "model": {"id":"model", "version":"1.0.0"}
+			"instructions":"Use native memory","exposure":{"version":"deferred@1"}, "remove_default":["memory_amend"], "model": {"id":"model", "version":"1.0.0"}
 		}))
 		.unwrap();
 		assert!(!AgentFlag::MemoryWrite.permitted(&config));
@@ -1344,7 +1329,6 @@ mod tests {
 				"capability_search",
 				"capability_describe",
 				"capability_load",
-				"capability_unload",
 				"task_wait",
 				"task_outcome"
 			])
@@ -1371,14 +1355,7 @@ mod tests {
 		);
 		assert_eq!(
 			by_reach(ToolReach::ReceiverMaterial),
-			sorted(vec![
-				"skill_list",
-				"skill_load",
-				"skill_read",
-				"skill_asset_read",
-				"file_read",
-				"file_search"
-			])
+			sorted(vec!["skill_asset_read", "file_read", "file_search"])
 		);
 		assert_eq!(
 			by_reach(ToolReach::ReceiverAgents),
@@ -1412,6 +1389,7 @@ mod tests {
 				"conductor_ask",
 				"queue_enqueue",
 				"queue_delivery_read",
+				"queue_delivery_ask",
 				"queue_delivery_decide",
 				"queue_wave_read",
 				"report_invalid_input"
@@ -1539,9 +1517,6 @@ mod tests {
 			"workspace_read",
 			"workspace_observe",
 			"workspace_wait",
-			"skill_read",
-			"skill_list",
-			"skill_load",
 			"file_read",
 			"file_search",
 			"shell",
@@ -1556,7 +1531,6 @@ mod tests {
 			"capability_search",
 			"capability_describe",
 			"capability_load",
-			"capability_unload",
 			"skill_asset_read",
 		];
 		let selected = |predicate: fn(&ToolContract) -> bool| {
@@ -1575,8 +1549,6 @@ mod tests {
 			[
 				"workspace_read",
 				"workspace_observe",
-				"skill_read",
-				"skill_list",
 				"file_read",
 				"file_search",
 				"capability_search",
@@ -1596,13 +1568,12 @@ mod tests {
 		);
 		assert_eq!(
 			selected(|c| c.behavior.exposure_update),
-			["capability_load", "capability_unload"]
+			["capability_load"]
 		);
 		for name in [
 			"capability_search",
 			"capability_describe",
 			"capability_load",
-			"capability_unload",
 		] {
 			let contract = builtin_contract(name).unwrap();
 			assert_eq!(contract.disclosure, DisclosureBoundary::Local);
@@ -1663,9 +1634,6 @@ mod tests {
 			"workspace_read",
 			"workspace_observe",
 			"workspace_wait",
-			"skill_read",
-			"skill_list",
-			"skill_load",
 			"file_read",
 			"file_search",
 			"shell",

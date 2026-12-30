@@ -78,10 +78,14 @@ test("the requester can resume an impossible Goal from the Task detail", async (
     .getByRole("textbox", { name: "Goal", exact: true })
     .fill(rewrittenGoal);
   await page.getByRole("button", { name: "Save and resume" }).click();
-  await expect(page.getByText(rewrittenGoal, { exact: true })).toBeVisible();
-  expect(saved).toEqual([
-    { goal: rewrittenGoal, expected_revision: task.revision, resume: true },
-  ]);
+  await expect
+    .poll(() => saved)
+    .toEqual([
+      { goal: rewrittenGoal, expected_revision: task.revision, resume: true },
+    ]);
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText(rewrittenGoal, { exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -3707,7 +3711,7 @@ for (const failMessage of [false, true]) {
       run_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       phase: "THINKING",
       control: "PAUSED",
-      error: null,
+      causes: {},
       declinable_call: {
         call: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70:5:0",
         tool: "task_delegate",
@@ -4073,19 +4077,59 @@ test("failed task can be abandoned even when older runs exist", async ({
   await expect(page.getByRole("button", { name: /abandon/i })).toBeVisible();
 });
 
-test("returning focus refreshes the current state", async ({ page }) => {
-  await setup(page, { locale: "en-US" });
-  let reads = 0;
-  page.on("request", (request) => {
-    if (new URL(request.url()).pathname === "/api/state") reads += 1;
+test("open task details omit the cursor on the first execution page", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  const data = fixture();
+  const task = { ...data.tasks[0], status: "OPEN", owner: null };
+  await page.route("**/api/state**", (route) =>
+    route.fulfill({
+      json: {
+        ...data,
+        tasks: [task],
+        runs: [],
+        access: { kind: "subject", tenant: "acme", subject: "alice" },
+        next_cursors: { ...data.next_cursors, runs: null },
+      },
+    }),
+  );
+  await page.route("**/api/threads/thread-one", (route) =>
+    route.fulfill({
+      json: {
+        thread: data.threads[0],
+        tasks: [task],
+        events: [],
+        messages: [],
+      },
+    }),
+  );
+  const cursors: (string | null)[] = [];
+  await page.route(`**/api/tasks/${task.id}/executions**`, (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    cursors.push(params.get("cursor"));
+    return params.has("cursor")
+      ? route.fulfill({ status: 400, json: { error: "invalid cursor" } })
+      : route.fulfill({
+          json: { items: [], next_cursor: null, unconfirmed: [] },
+        });
   });
   await page.goto("/collaboration?channel=thread-one");
-  await expect(
-    page.getByRole("heading", { name: "# Research", exact: true }),
-  ).toBeVisible();
-  const before = reads;
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect.poll(() => reads).toBeGreaterThan(before);
+  await page
+    .getByRole("button", { name: "Show channel status", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("tab", { name: "Tasks and results", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: task.title })
+    .click();
+  await expect.poll(() => cursors.length).toBe(1);
+  expect(cursors).toEqual([null]);
+  await expect(page.getByRole("button", { name: /abandon/i })).toBeVisible();
 });
 
 test("a remote decline holder sees only the paused call and cannot send a sentence", async ({
@@ -4922,6 +4966,101 @@ test("DutyHistory shows waiting summary, loads older events via before_seq, guar
     list.getByRole("button", { name: "Add topic trigger", exact: true }),
   ).toBeEnabled();
 });
+test("a webhook the Tenant Configurator added gets its signing secret from the person", async ({
+  page,
+}) => {
+  const { deleteThread } = await setup(page, {
+    locale: "en-US",
+    subject: true,
+  });
+  for (const thread of fixture().threads) deleteThread(thread.id);
+  const duty = {
+    id: "duty-webhook-1",
+    thread_id: "thread-duty-1",
+    origin_thread_id: null,
+    title: "CI watcher",
+    mission: "Watch CI",
+    procedure: "",
+    agent: { id: "reporter", version: "1.0.0" },
+    trigger: null,
+    approval_mode: null,
+    next_scheduled_at: null,
+    status: "active",
+    halt: null,
+    halted_at: null,
+    halt_reason: null,
+    successor: null,
+    consecutive_failures: 0,
+    created_by_run_id: null,
+    revision: 1,
+    created_at: "2026-12-13T09:00:00Z",
+    updated_at: "2026-12-13T09:00:00Z",
+    requester: "alice",
+    mine: true,
+    may_edit: true,
+    may_manage: true,
+    may_resume: false,
+    may_take_over: false,
+    max_lateness_seconds: 3600,
+    pause_after_failures: 3,
+  };
+  let issued = false;
+  const trigger = () => ({
+    id: "hook-1",
+    kind: "webhook",
+    while_busy: "skip",
+    allow_own_events: false,
+    url: "https://aidash.example/hooks/duties/hook-1",
+    secret: null,
+    secret_issued: issued,
+  });
+  await page.route("**/api/duties?scope=mine", (route) =>
+    route.fulfill({ json: [duty] }),
+  );
+  await page.route("**/api/duties/duty-webhook-1", (route) =>
+    route.fulfill({
+      json: {
+        duty,
+        ticks: [],
+        newer_agent_version: null,
+        waiting_count: 0,
+        oldest_waiting_at: null,
+        may_edit: true,
+        may_administer: false,
+      },
+    }),
+  );
+  await page.route("**/api/duties/duty-webhook-1/events*", (route) =>
+    route.fulfill({ json: [] }),
+  );
+  await page.route("**/api/duties/duty-webhook-1/triggers", (route) =>
+    route.fulfill({ json: [trigger()] }),
+  );
+  await page.route(
+    "**/api/duties/duty-webhook-1/triggers/hook-1/replace-secret",
+    (route) => {
+      issued = true;
+      return route.fulfill({ json: { ...trigger(), secret: "shown-once" } });
+    },
+  );
+
+  await page.goto("/collaboration");
+  const list = page.getByRole("region", { name: "Duties", exact: true });
+  await list.getByRole("button", { name: "CI watcher", exact: true }).click();
+  await expect(
+    list.getByText(/refuses every request until you issue its signing secret/),
+  ).toBeVisible();
+  await list
+    .getByRole("button", { name: "Issue signing secret", exact: true })
+    .click();
+  await expect(list.getByText("shown-once", { exact: true })).toBeVisible();
+  await expect(
+    list.getByText(/refuses every request until you issue its signing secret/),
+  ).toHaveCount(0);
+  await expect(
+    list.getByRole("button", { name: "Replace signing secret", exact: true }),
+  ).toBeVisible();
+});
 test("local default summary exhaustion shows diagnostics, disables bulk resume, and sends manual_recompaction on control (#1634)", async ({
   page,
 }) => {
@@ -5163,13 +5302,19 @@ for (const locale of ["ja-JP", "en-US"] as const) {
       expires_at: new Date(Date.now() + 3600000).toISOString(),
       revoked: false,
     };
+    const pausedCauses = {
+      current_wait: {
+        kind: "person",
+        detail: "Remote execution requires attention.",
+      },
+    };
     const execution: Record<string, unknown> = {
       grant_id: grant.id,
       admission_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       run_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       phase: "THINKING",
       control: "PAUSED",
-      error: "The context Summary Allowance is exhausted",
+      causes: pausedCauses,
       context_reason: "summary_allowance_exhausted",
       summary_exhaustion: {
         pause_id: pauseId,
@@ -5236,7 +5381,7 @@ for (const locale of ["ja-JP", "en-US"] as const) {
         execution.control = "ACTIVE";
         execution.context_reason = null;
         execution.summary_exhaustion = null;
-        execution.error = null;
+        execution.causes = {};
         return route.fulfill({ json: execution });
       }
       return route.fallback();
@@ -5288,6 +5433,7 @@ for (const locale of ["ja-JP", "en-US"] as const) {
 
     // 2. Explicit exhaustion: shows diagnostics, offers neither manual recompaction nor resume.
     execution.control = "PAUSED";
+    execution.causes = pausedCauses;
     execution.context_reason = "summary_allowance_exhausted";
     execution.summary_exhaustion = {
       pause_id: pauseId,
@@ -5334,7 +5480,7 @@ for (const locale of ["ja-JP", "en-US"] as const) {
     // 4. Legacy summary_unavailable: preserves ordinary Resume with no recompact action.
     execution.context_reason = "summary_unavailable";
     execution.summary_exhaustion = null;
-    execution.error = null;
+    execution.causes = {};
     await refresh.click();
     await expect(
       panel.getByRole("button", {

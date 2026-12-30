@@ -12,17 +12,23 @@ use std::{
 };
 
 fn run(root: &Path, args: &[&str], input: &[u8], code: i32) -> Output {
-	let mut child = Command::new(env!("CARGO_BIN_EXE_aidash-acp"))
+	// A rejected command can exit before reading stdin. Fill the pipe before spawning.
+	assert!(
+		input.len() <= 512,
+		"fixture must fit in an empty POSIX pipe"
+	);
+	let (reader, mut writer) = std::io::pipe().unwrap();
+	writer.write_all(input).unwrap();
+	drop(writer);
+	let out = Command::new(env!("CARGO_BIN_EXE_aidash-acp"))
 		.current_dir(root)
 		.env("TMPDIR", root)
 		.args(args)
-		.stdin(Stdio::piped())
+		.stdin(reader)
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped())
-		.spawn()
+		.output()
 		.unwrap();
-	child.stdin.take().unwrap().write_all(input).unwrap();
-	let out = child.wait_with_output().unwrap();
 	assert_eq!(out.status.code(), Some(code), "{out:?}");
 	out
 }
@@ -38,7 +44,7 @@ fn image_handshake() {
 	let caps = run(tmp.path(), &["--capabilities"], b"", 0);
 	assert_eq!(
 		serde_json::from_slice::<Value>(&caps.stdout).unwrap(),
-		json!({"protocol_version":"1.0.0","capabilities":["account_sign_in","acp_process","job_files"]})
+		json!({"protocol_version":"1.0.0","capabilities":["account_sign_in","acp_process","direct_control","job_files"]})
 	);
 }
 

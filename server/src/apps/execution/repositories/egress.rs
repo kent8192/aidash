@@ -68,6 +68,7 @@ pub(crate) async fn mint_gateway_token(
 		space: None,
 		run: Some(run),
 		id: operation,
+		invocation: None,
 		subject: Some(subject),
 		key_owner: Some(key_owner),
 		expires: Some(expires),
@@ -649,6 +650,7 @@ impl ServiceSecrets {
 
 	async fn connection_material(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &ScopeId,
 		owner: &aidash_application::oauth_connections::Owner,
 		resource: &str,
@@ -677,13 +679,13 @@ impl ServiceSecrets {
 			};
 			return Ok((
 				None,
-				Some(oauth.brokered_route(owner, resource, call).await?),
+				Some(oauth.brokered_route(outside, owner, resource, call).await?),
 			));
 		}
 		Ok((
 			Some(
 				oauth
-					.space_bearer(owner, resource, scope.scratch_space)
+					.space_bearer(outside, owner, resource, scope.scratch_space)
 					.await?
 					.access_token,
 			),
@@ -849,7 +851,7 @@ impl ServiceSecrets {
 						aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
 					))?;
 					match self
-						.connection_material(&scope.id, owner, resource, &definition)
+						.connection_material(outside, &scope.id, owner, resource, &definition)
 						.await
 					{
 						Ok((token, route)) => (token, route, None),

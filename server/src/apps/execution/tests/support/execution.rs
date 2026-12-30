@@ -1,9 +1,10 @@
 //! Approved local execution through the application's native HTTP routes.
-use crate::endpoint::{
-	ClientFuture, EndpointFixture, EndpointFuture, anonymous_client, assert_json, endpoint,
-};
-use crate::provider_fixtures::{CompletionFixture, final_server};
+use super::provider_fixtures::{CompletionFixture, final_server};
 use aidash_server::{authorization::Authorization, domain::qualified_agent, registry::EntityRef};
+use aidash_server_test_support::endpoint::{
+	ClientFuture, EndpointFixture, EndpointFuture, anonymous_client, assert_json, endpoint,
+	subject_credential, tenant_root,
+};
 use reinhardt::test::APIClient;
 use rstest::fixture;
 use serde_json::{Value, json};
@@ -46,7 +47,7 @@ pub fn execution(
 		let peer_agent = aidash_domain::agent_subject(node, "research", "1.0.0");
 		let policy = json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},agent:{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")},peer_agent:{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")}},
 			"policies":[{"id":"approved-work","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"call-unapproved","effect":"allow","subjects":{"any":true},"actions":["tool.call_unapproved"],"resources":{"kinds":["tool"]}}]});
-		crate::endpoint::tenant_root(&app.runtime, "acme").await;
+		tenant_root(&app.runtime, "acme").await;
 		assert_json(
 			app.deployment_administrator
 				.post(
@@ -83,15 +84,18 @@ pub fn execution(
 			(
 				"agent",
 				"research",
-				json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test approved work","bindings":[{"kind":"tool","target":{"registry_deployment":node,"id":"http","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}),
+				json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test approved work","bindings":[{"kind":"tool","target":{"registry_deployment":node,"id":"http","version":"1.0.0"},"alias":"plugin_0","narrow":{},"exposure":"eager"}],"remove_default":[]}),
 			),
 		] {
 			let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-			app.runtime
-				.registry
-				.register(&tenant, serde_json::from_value(entry).unwrap())
-				.await
-				.unwrap();
+			aidash_server::database::test_root(async |outside| {
+				app.runtime
+					.registry
+					.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+					.await
+			})
+			.await
+			.unwrap();
 			aidash_server::database::run_owner(aidash_server::database::run_root(
 				async |outside| {
 					authorization
@@ -115,8 +119,7 @@ pub fn execution(
 		}
 		// The first Subject Credential of a Tenant comes from the host (#484).
 		let subject = subject_client.await;
-		let subject_token =
-			crate::endpoint::subject_credential(&app.runtime.store, "acme", "alice").await;
+		let subject_token = subject_credential(&app.runtime.store, "acme", "alice").await;
 		subject
 			.set_header("Authorization", &format!("Bearer {subject_token}"))
 			.await

@@ -1,6 +1,6 @@
 //! Runs on the same Node Scratch Space can hold worker leases concurrently.
+use super::run_fixtures::run;
 use crate::native_database::{DatabaseFixture, database};
-use crate::run_fixtures::run;
 use aidash_application::tenancy::TenancyScope;
 use aidash_server::{
 	apps::execution::models::Run,
@@ -110,7 +110,7 @@ impl ScratchRuns {
 			updated_at: Utc::now(),
 			..self.template.clone()
 		};
-		let id = crate::run_fixtures::insert_run(&self.store.pool, &record)
+		let id = super::run_fixtures::insert_run(&self.store.pool, &record)
 			.await
 			.id;
 		sqlx::query(

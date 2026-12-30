@@ -121,6 +121,10 @@ fn extraction_lifecycle_fixture(
 					assert_eq!(cancelled["status"], "cancelled");
 				}
 				expected_runner = if staged { "cancelled" } else { "completed" };
+			} else {
+				// The Runner records the refused intent, so a late request
+				// cannot start the job (#2119).
+				expected_runner = "cancelled";
 			}
 			{
 				let query_bind_1 = id;
@@ -150,14 +154,14 @@ fn extraction_lifecycle_fixture(
 			}
 			.unwrap();
 			if case == "revoked_intent" {
-				let (status, response) = request(
-					&c.app,
-					&c.token,
-					"POST",
-					&format!("{path}/revoke"),
-					json!({"expected_revision":added["reference"]["revision"]}),
-				)
-				.await;
+				let (status, response) = c
+					.app
+					.post_as(
+						&c.token,
+						&format!("{path}/revoke"),
+						json!({"expected_revision":added["reference"]["revision"]}),
+					)
+					.await;
 				assert_eq!(status, 200, "{response}");
 			}
 		}
@@ -248,7 +252,7 @@ async fn revoked_undispatched_extraction_intent_releases_its_original_object(
 			None
 		)
 		.await["status"],
-		"absent"
+		f.expected_runner
 	);
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
@@ -273,7 +277,7 @@ async fn extraction_releases_terminal_runner_payloads_and_rollback_starts_no_new
 	let stop = worker.stop.clone();
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
 	loop {
-		let (status, state) = request(&f.c.app, &f.c.token, "GET", &f.path, Value::Null).await;
+		let (status, state) = f.c.app.get_as(&f.c.token, &f.path).await;
 		assert_eq!(status, 200, "{state}");
 		if state["state"] == "ready" {
 			assert_eq!(state["extraction_state"], f.expected, "{case}: {state}");
@@ -306,14 +310,10 @@ async fn extraction_releases_terminal_runner_payloads_and_rollback_starts_no_new
 		);
 		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 	}
-	let (status, original) = request(
-		&f.c.app,
-		&f.c.token,
-		"GET",
-		&format!("{}/download", f.path),
-		Value::Null,
-	)
-	.await;
+	let (status, original) =
+		f.c.app
+			.get_as(&f.c.token, &format!("{}/download", f.path))
+			.await;
 	assert_eq!(status, 200, "{original}");
 	assert_eq!(
 		STANDARD.decode(original["data"].as_str().unwrap()).unwrap(),

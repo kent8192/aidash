@@ -16,13 +16,26 @@ pub(crate) struct Entries<'a> {
 }
 #[async_trait]
 impl WorkerEntryRepository<Access> for Entries<'_> {
-	async fn receiver_lease(&self, run: &RunMetadata) -> Result<Option<(Access, AgentConfig)>> {
-		peer::admission::worker_lease(self.federation, run)
-			.await
-			.map_err(Into::into)
+	async fn receiver_lease(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<Option<(Access, AgentConfig)>> {
+		Ok(peer::admission::worker_lease(outside, self.federation, run)
+			.await?
+			.map(|(access, agent)| (access.detach(), agent)))
 	}
-	async fn local_lease(&self, run: &RunMetadata, durable_audit: bool) -> Result<Option<Access>> {
-		Ok(access_for_run(&self.federation.store, run, durable_audit).await?)
+	async fn local_lease(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+		durable_audit: bool,
+	) -> Result<Option<Access>> {
+		Ok(
+			access_for_run(outside, &self.federation.store, run, durable_audit)
+				.await?
+				.map(crate::database::native::Open::detach),
+		)
 	}
 	async fn authorize(
 		&self,

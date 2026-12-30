@@ -61,6 +61,60 @@ impl Definition {
 		)?)
 	}
 
+	/// Lock the exact local pins in the same order as individual gateway
+	/// locks. Tenant sessions always use the gateway, including preview.
+	pub(crate) async fn pinned_in(
+		tx: &mut crate::database::native::Transaction,
+		tenant: &str,
+		keys: std::collections::BTreeSet<(String, String)>,
+	) -> Result<std::collections::BTreeMap<(String, String), Value>> {
+		use crate::database::lock_order::{self, GatewayLock};
+		use reinhardt::query::{Condition, Order};
+
+		if keys.is_empty() {
+			return Ok(Default::default());
+		}
+		let mut direct = Query::select();
+		if crate::database::gateway_locks::deployment(tx) {
+			let mut pairs = Condition::any();
+			for (id, version) in &keys {
+				pairs = pairs.add(
+					Condition::all()
+						.add(Expr::col("id").eq(Expr::value(id.as_str())))
+						.add(Expr::col("version").eq(Expr::value(version.as_str()))),
+				);
+			}
+			// orm-query-exception: projection with an ordered share lock on exact pairs.
+			direct
+				.columns(["id", "version", "metadata"].map(Alias::new))
+				.from(Alias::new(Definition::table_name()))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.and_where(
+					Expr::col("kind").is_in(
+						aidash_domain::registry::rules::REGISTRY_KINDS
+							.iter()
+							.copied(),
+					),
+				)
+				.cond_where(pairs)
+				.order_by_expr(
+					Expr::cust(r#"(id || '@' || version) COLLATE "C""#),
+					Order::Asc,
+				);
+		}
+		let rows =
+			lock_order::gateway_rows(tx, direct, GatewayLock::Definitions(keys).late(), None)
+				.await?;
+		let mut found = std::collections::BTreeMap::new();
+		for row in rows {
+			found.insert(
+				(row.try_get("id")?, row.try_get("version")?),
+				row.try_get("metadata")?,
+			);
+		}
+		Ok(found)
+	}
+
 	/// Reads a stored definition without taking a `Registry` lock so callers
 	/// can discover a full binding closure and lock its keys in ascending order.
 	pub(crate) async fn read_in_unlocked(
@@ -77,13 +131,7 @@ impl Definition {
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new(Definition::table_name()))
 			.and_where(Expr::col("tenant").eq(Expr::cust(SCOPE_TENANT)))
-			.and_where(
-				Expr::col("kind").is_in(
-					aidash_domain::registry::rules::REGISTRY_KINDS
-						.iter()
-						.copied(),
-				),
-			)
+			.and_where(Expr::col("kind").is_in(aidash_domain::registry::rules::stored_kinds()))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("version").eq(Expr::value(version)))
 			.build(PostgresQueryBuilder);
@@ -95,11 +143,13 @@ impl Definition {
 	}
 }
 
-pub(crate) async fn definition(
+/// The gateway checks the scoped Tenant, ID, version and Registry kind under
+/// FOR SHARE. System declarations only need this proof of registration (ADR 0202).
+pub(crate) async fn require_definition(
 	tx: &mut dyn TransactionExecutor,
 	id: &str,
 	version: &str,
-) -> Result<Definition> {
+) -> Result<()> {
 	if !crate::database::lock_order::gateway_found_late(
 		tx,
 		crate::database::lock_order::GatewayLock::Definition {
@@ -111,6 +161,15 @@ pub(crate) async fn definition(
 	{
 		return Err(Error::NotFound(format!("entity {id}@{version}")));
 	}
+	Ok(())
+}
+
+pub(crate) async fn definition(
+	tx: &mut dyn TransactionExecutor,
+	id: &str,
+	version: &str,
+) -> Result<Definition> {
+	require_definition(tx, id, version).await?;
 	definition_where(tx, Expr::cust(SCOPE_TENANT).into(), id, version, false).await
 }
 
@@ -132,18 +191,13 @@ async fn definition_where(
 	version: &str,
 	direct_lock: bool,
 ) -> Result<Definition> {
+	// orm-query-exception: the Tenant may be the scope's SQL expression, and the caller may take a row lock.
 	let mut selection = Query::select();
 	selection
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new(Definition::table_name()))
 		.and_where(Expr::col("tenant").eq(tenant))
-		.and_where(
-			Expr::col("kind").is_in(
-				aidash_domain::registry::rules::REGISTRY_KINDS
-					.iter()
-					.copied(),
-			),
-		)
+		.and_where(Expr::col("kind").is_in(aidash_domain::registry::rules::stored_kinds()))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.and_where(Expr::col("version").eq(Expr::value(version)));
 	let row = if direct_lock {
@@ -207,11 +261,12 @@ pub(crate) async fn insert_definition(
 	// matches `value` and re-locking it after a sorted pre-lock pass inverts
 	// Registry's key order.
 	if !inserted
-		&& definition(tx, &entry.id, &entry.version)
-			.await?
-			.metadata
-			.into_inner()
-			!= value
+		&& aidash_domain::registry::bindings::canonical_registration_value(
+			&definition(tx, &entry.id, &entry.version)
+				.await?
+				.metadata
+				.into_inner(),
+		) != aidash_domain::registry::bindings::canonical_registration_value(&value)
 	{
 		return Err(Error::Conflict(
 			"published versions are immutable; choose a new version".into(),

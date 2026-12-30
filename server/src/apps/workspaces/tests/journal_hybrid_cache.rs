@@ -1,20 +1,15 @@
 //! #1671 E2E: cross-process Subnode Journal HybridCache reuse (API <-> Worker HTTP + Harness + Redis).
-#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)]
 
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 use aidash_domain::{RunPhase, nodes::NodeAddress};
 use aidash_server::{cache::JournalCache, federation::Federation, harness::Harness};
+use aidash_test_infra::redis::start_redis;
 use reinhardt::Injectable;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use reinhardt::test::stub::StubRouter;
-use reinhardt::test::testcontainers::{
-	ContainerAsync, GenericImage,
-	core::{IntoContainerPort, WaitFor},
-	runners::AsyncRunner,
-};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -61,20 +56,6 @@ fn worker_topology() -> Value {
 		"exit_points": ["worker"],
 		"why_entry_exit": "Single worker"
 	})
-}
-
-async fn start_redis() -> (ContainerAsync<GenericImage>, String) {
-	let container = GenericImage::new("redis", "8.0.0")
-		.with_exposed_port(6379.tcp())
-		.with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
-		.start()
-		.await
-		.expect("start local redis:8.0.0 container");
-	let port = container
-		.get_host_port_ipv4(6379)
-		.await
-		.expect("redis host port");
-	(container, format!("redis://127.0.0.1:{port}"))
 }
 
 #[rstest::rstest]
@@ -238,24 +219,30 @@ async fn run_api_and_worker_hybrid_e2e(fixture: common::ApplicationFixture) {
 	.await;
 	assert_eq!(status, 200, "{opened}");
 	let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
-	let run_id = api_federation
-		.store
-		.runs(&aidash_application::tenancy::TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.thread_id == thread)
-		.unwrap()
-		.id;
+	let run_id = aidash_server::database::test_root(async |outside| {
+		api_federation
+			.store
+			.runs(outside, &aidash_application::tenancy::TEST_FIXTURE)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.thread_id == thread)
+	.unwrap()
+	.id;
 
 	// Drive real worker loop so Conductor applies plan (and runs `activity_cached` on `worker_cache`).
 	for _ in 0..40 {
 		let worked = Box::pin(worker.worker_once()).await.unwrap();
-		let run = worker_federation
-			.store
-			.run(&aidash_application::tenancy::TEST_FIXTURE, run_id)
-			.await
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			worker_federation
+				.store
+				.run(outside, &aidash_application::tenancy::TEST_FIXTURE, run_id)
+				.await
+		})
+		.await
+		.unwrap();
 		if !worked {
 			tokio::time::sleep(Duration::from_millis(100)).await;
 		}
@@ -271,11 +258,14 @@ async fn run_api_and_worker_hybrid_e2e(fixture: common::ApplicationFixture) {
 			run.causes
 		);
 	}
-	let root_after = worker_federation
-		.store
-		.run(&aidash_application::tenancy::TEST_FIXTURE, run_id)
-		.await
-		.unwrap();
+	let root_after = aidash_server::database::test_root(async |outside| {
+		worker_federation
+			.store
+			.run(outside, &aidash_application::tenancy::TEST_FIXTURE, run_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		root_after.phase(),
 		RunPhase::Waiting,

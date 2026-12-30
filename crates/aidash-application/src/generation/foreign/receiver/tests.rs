@@ -4,7 +4,7 @@ use crate::{
 };
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
-	Task, TaskStatus,
+	Task,
 	generation::{
 		intent::{Intent, guards::Authority},
 		policy::Policy,
@@ -62,19 +62,8 @@ fn repository() -> Repository {
 		thread_id: Uuid::from_u128(2),
 		title: "Task".into(),
 		description: "Work".into(),
-		status: TaskStatus::Open,
-		goal: None,
-		outcome: None,
-		outcome_reason: None,
-		requirements: json!({}),
-		owner: None,
-		created_by: "root".into(),
-		dependencies: vec![],
-		parent_id: None,
-		task_model: None,
-		started_by_duty: None,
 		revision: 7,
-		created_at: now,
+		..crate::test_support::open_task("root".into(), now)
 	};
 	let intent = Intent {
 		id: Uuid::from_u128(4),
@@ -94,7 +83,7 @@ fn repository() -> Repository {
 	job.task_id = intent.task.id;
 	job.home_node = intent.home_node.clone();
 	job.foreign_intent = Some(serde_json::json!({}));
-	job.status = "QUEUED".into();
+	job.status = aidash_domain::generation::lifecycle::GenerationRequestStatus::Queued;
 	job.prepared = false;
 	job.foreign_intent = Some(json!(intent));
 	job.subject_chain = vec!["mapped".into()];
@@ -136,7 +125,12 @@ impl ForeignGenerationReceiver for Repository {
 	fn now(&self) -> DateTime<Utc> {
 		DateTime::from_timestamp(1000, 0).unwrap()
 	}
-	async fn describe(&self, source: &str, id: Uuid) -> Result<Intent> {
+	async fn describe(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		source: &str,
+		id: Uuid,
+	) -> Result<Intent> {
 		assert_eq!(
 			(source, id),
 			("aidash://home/brave-otter-k3m9q2xa", Uuid::from_u128(4))
@@ -296,7 +290,7 @@ async fn prepared_foreign_executor_is_published_once_inside_its_scope(repository
 	.unwrap();
 	assert!(prepared.prepared);
 	assert_eq!(prepared.request_id, Uuid::from_u128(9));
-	assert_eq!(prepared.status, "QUEUED");
+	assert_eq!(prepared.status.as_str(), "QUEUED");
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 1);
 	assert_eq!(w.leases, 0);
@@ -436,7 +430,8 @@ async fn idempotent_pending_and_prepared_replies_skip_publication(
 	{
 		let mut w = repository.0.lock().unwrap();
 		let mut job = w.job.clone();
-		job.status = status.into();
+		job.status =
+			aidash_domain::generation::lifecycle::GenerationRequestStatus::parse(status).unwrap();
 		job.prepared = prepared;
 		w.existing = Some(job);
 	}
@@ -447,7 +442,7 @@ async fn idempotent_pending_and_prepared_replies_skip_publication(
 	)
 	.await
 	.unwrap();
-	assert_eq!(reply.status, status);
+	assert_eq!(reply.status.as_str(), status);
 	assert_eq!(reply.prepared, prepared);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 1);

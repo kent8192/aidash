@@ -67,6 +67,9 @@ pub struct State {
 	pub next_manifest_error: Option<(u16, Value)>,
 	/// Signal a read after the worker has obtained its placement lease.
 	pub read_started: Option<tokio::sync::oneshot::Sender<()>>,
+	/// Keep back the reply to the next read until this fires. Only
+	/// [`FakeRunner::with_staging`] honours it.
+	pub read_held: Option<tokio::sync::oneshot::Receiver<()>>,
 	/// The manifest says more files exist than it lists.
 	pub manifest_truncated: bool,
 	/// Entries the manifest lists after the real ones; a later entry for a
@@ -210,6 +213,22 @@ fn task_route(path: &str) -> String {
 		Some(route) => format!("/v3/tasks/:task/{route}"),
 		None => path.to_owned(),
 	}
+}
+
+/// As in conductor_e2e, the participant's own id precedes any quoted ones.
+pub(super) fn participant_id(body: &Value) -> Option<String> {
+	// A request body may nest the text in several layers of JSON strings.
+	let mut messages = body["messages"].to_string();
+	while messages.contains("\\\"") {
+		messages = messages.replace("\\\"", "\"");
+	}
+	let (_, tail) = [r#"{"participant_id":""#, "Participant ID: "]
+		.into_iter()
+		.filter_map(|marker| messages.split_once(marker))
+		.min_by_key(|(prefix, _)| prefix.len())?;
+	tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
+		.next()
+		.map(str::to_owned)
 }
 
 impl FakeRunner {
@@ -388,28 +407,17 @@ impl FakeRunner {
 		);
 		self.route("/v1/chat/completions", |state, body| {
 			state.model_requests.push(body.clone());
+			let is_judge = body["messages"][0]["content"]
+				.to_string()
+				.contains("You judge whether a task's Goal has been met");
 			let message = if state.participant_scripts.is_empty()
-				|| body["tools"].as_array().is_none_or(Vec::is_empty)
+				|| is_judge || body["tools"].as_array().is_none_or(Vec::is_empty)
 				|| body["tools"].to_string().contains("goal_propose")
 			{
 				state.script.pop_front()
 			} else {
-				// As in conductor_e2e, the participant's own id precedes any quoted ones.
-				// A request body may nest the text in several layers of JSON strings.
-				let mut messages = body["messages"].to_string();
-				while messages.contains("\\\"") {
-					messages = messages.replace("\\\"", "\"");
-				}
-				let seat = [r#"{"participant_id":""#, "Participant ID: "]
-					.into_iter()
-					.filter_map(|marker| messages.split_once(marker))
-					.min_by_key(|(prefix, _)| prefix.len())
-					.and_then(|(_, tail)| {
-						tail.split(|ch: char| {
-							!ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-')
-						})
-						.next()
-					});
+				let participant = participant_id(body);
+				let seat = participant.as_deref();
 				match seat.and_then(|id| state.participant_scripts.get_mut(id)) {
 					Some(queue) => queue.pop_front().or_else(|| {
 						// Let the spoke run. Delivery wakes the hub to import the file.
@@ -668,7 +676,6 @@ impl FakeRunner {
 			reply(json!({"stopped": []}))
 		});
 		self.route("/v2/python/stop", |_, _| reply(json!({})));
-		self.route("/v2/mcp/stop_run", |_, _| reply(json!({})));
 		self.route("/v2/background/list", |state, _| {
 			let processes: Vec<Value> = state
 				.commands
@@ -841,7 +848,8 @@ impl Drop for FakeRunner {
 }
 
 /// MSW has no HEAD handler. Serve the small, single-segment Space Base
-/// uploads here and forward the rest of this fixture's traffic to MSW.
+/// uploads here and forward the rest of this fixture's traffic to MSW. A read
+/// reply is held here because MSW answers under a lock all requests share.
 async fn staging_endpoint(
 	upstream: String,
 	state: Arc<Mutex<State>>,
@@ -896,6 +904,7 @@ async fn staging_endpoint(
 							response.body(Full::new(Bytes::new())).unwrap(),
 						);
 					}
+					let read = parts.uri.path().ends_with("/files/read");
 					let reply = client
 						.request(parts.method, format!("{upstream}{}", parts.uri))
 						.headers(parts.headers)
@@ -904,7 +913,17 @@ async fn staging_endpoint(
 						.await?;
 					let mut response = Response::builder().status(reply.status());
 					*response.headers_mut().unwrap() = reply.headers().clone();
-					Ok(response.body(Full::new(reply.bytes().await?)).unwrap())
+					let bytes = reply.bytes().await?;
+					let held = if read {
+						state.lock().unwrap().read_held.take()
+					} else {
+						None
+					};
+					if let Some(held) = held {
+						// A test that ends early drops the sender, which ends the hold.
+						let _ = held.await;
+					}
+					Ok(response.body(Full::new(bytes)).unwrap())
 				}
 			});
 			tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));

@@ -53,48 +53,6 @@ pub(crate) fn validate_index(store: &Store, spec: &IndexingSpec) -> Result<()> {
 	Ok(())
 }
 
-/// Create the first index generation of a Thread that has none, in the
-/// caller's transaction, and return its revision. A conversation creates its
-/// new Thread and this index in one admission (#647); the caller has
-/// already authorized `semantic.index.manage`.
-pub(crate) async fn create_first_index(
-	store: &Store,
-	tx: &mut dyn TransactionExecutor,
-	thread: Uuid,
-	spec: &IndexingSpec,
-	reason: &str,
-) -> Result<i64> {
-	validate_index(store, spec)?;
-	ThreadRecord::lock_existing(tx, thread).await?;
-	let tenant = AuthorizationThread::tenant_in(tx, thread).await?.ok_or(
-		aidash_application::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
-	)?;
-	if SemanticIndexe::locked(tx, thread, true).await?.is_some() {
-		return Err(aidash_application::Error::Conflict(
-			"semantic index revision changed".into(),
-		));
-	}
-	let collection = format!("aidash_{}", Uuid::new_v4().simple());
-	let index = SemanticIndexe::replace_generation(
-		tx,
-		thread,
-		&tenant,
-		1,
-		serde_json::to_value(spec)?,
-		&collection,
-	)
-	.await?;
-	SemanticCollection::record_generation(
-		tx,
-		&collection,
-		thread,
-		serde_json::to_value(&spec.vector)?,
-	)
-	.await?;
-	SemanticHistory::append(tx, thread, None, index.revision, "CONFIGURED", reason).await?;
-	Ok(index.revision)
-}
-
 pub(crate) struct NativeConfiguration {
 	pub store: Store,
 	pub actor: Actor,
@@ -340,14 +298,20 @@ impl SemanticEntriesSession for Entries<'_, '_> {
 					"(thread_id = ? AND key = ?)".to_owned(),
 					vec![Expr::value(thread).into(), Expr::value(key).into()],
 				));
+			let resource = crate::database::lock_order::LockResource::SemanticEntries;
+			let keys = vec![crate::database::lock_order::LockKey::Text(format!(
+				"{thread}\0{key}"
+			))];
+			// A reconfiguration reads the entries by key again after it locked
+			// them all and scheduled their points.
+			let behavior =
+				crate::database::lock_order::late_in(lease.tx().as_mut(), resource, &keys).await?;
 			crate::database::lock_order::queries::query_optional_as(
 				lease.tx().as_mut(),
-				crate::database::lock_order::LockResource::SemanticEntries,
-				vec![crate::database::lock_order::LockKey::Text(format!(
-					"{thread}\0{key}"
-				))],
+				resource,
+				keys,
 				crate::database::lock_order::LockMode::Update,
-				None,
+				behavior,
 				query,
 			)
 			.await

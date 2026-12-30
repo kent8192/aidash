@@ -7,11 +7,13 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::registry::EntityRef;
+use aidash_server::database::{fixture::PoolFixture as _, test_root};
 use aidash_server::{authorization::identity::Actor, federation::Federation, harness::Harness};
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+use common::native_application as fixture;
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 const OLD: &str = "fixture-agent";
 
@@ -19,6 +21,26 @@ fn entity(id: &str, version: &str) -> EntityRef {
 	EntityRef {
 		id: id.into(),
 		version: version.into(),
+	}
+}
+
+/// The read a Run records after it was shown `kind`/`id`, with the delivery that showed it: the
+/// product records no read without one, and an undelivered read hides the Run's work (ADR 0221).
+async fn record_delivered_read(f: &Federation, reader: Uuid, thread: Uuid, kind: &str, id: Uuid) {
+	for statement in [
+		"INSERT INTO authorization_run_inputs (run_id, tenant, thread_id, resource_kind, resource_id, walk, created_at) \
+		 VALUES ($1, 'acme', $2, $3, $4, 'producer', now())",
+		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
+		 VALUES ($1, 'acme', $2, $3, $4)",
+	] {
+		sqlx::query(statement)
+			.bind(reader)
+			.bind(thread)
+			.bind(kind)
+			.bind(id)
+			.execute(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	}
 }
 
@@ -72,13 +94,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		registered.push(
-			f.registry
-				.register(
-					tenant,
-					serde_json::from_value(json!({"id":id,"version":version,"kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
-				)
-				.await
-				.unwrap(),
+			crate::common::register_entry(&f.registry, tenant, serde_json::from_value(json!({"id":id,"version":version,"kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap()).await,
 		);
 	}
 	let mut runs = vec![];
@@ -105,16 +121,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		runs.push(common::admitted_run(&f, "acme", &task, &registered[agent]).await);
 	}
 	// `reviewer` read `planner`, as a Run reads the Run it follows.
-	sqlx::query(
-		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
-		 VALUES ($1, 'acme', $2, 'run', $3)",
-	)
-	.bind(runs[1].id)
-	.bind(thread.id)
-	.bind(runs[0].id)
-	.execute(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
+	record_delivered_read(&f, runs[1].id, thread.id, "run", runs[0].id).await;
 	World {
 		f,
 		app,
@@ -130,9 +137,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 #[rstest::rstest]
 #[tokio::test]
 async fn losing_thread_event_access_hides_only_runs_with_that_read_in_their_provenance(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	// This is the historical read the Journal adapter records for a workspace event page.
@@ -192,13 +197,14 @@ impl World {
 			pool: self.f.store.pool.clone(),
 		};
 		let node = common::default_node(&self.f.store, "acme").await;
-		let current = authorization
-			.catalog("acme", &node.node)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|binding| binding.entry_id == id && binding.entry_version == version)
-			.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			authorization.catalog(outside, "acme", &node.node).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|binding| binding.entry_id == id && binding.entry_version == version)
+		.unwrap();
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			authorization
 				.set_catalog(
@@ -217,10 +223,13 @@ impl World {
 	}
 
 	async fn add_policies(&self, subject: Option<&str>, policies: Vec<Value>) {
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.snapshot(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap();
 		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
@@ -235,9 +244,7 @@ impl World {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_withdrawal_stops_only_the_run_using_the_version_and_hides_nothing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -275,9 +282,7 @@ async fn a_withdrawal_stops_only_the_run_using_the_version_and_hides_nothing(
 #[rstest::rstest]
 #[tokio::test]
 async fn results_of_a_withdrawn_version_are_readable_only_with_registry_read(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -304,9 +309,7 @@ async fn results_of_a_withdrawn_version_are_readable_only_with_registry_read(
 #[rstest::rstest]
 #[tokio::test]
 async fn denying_registry_read_on_one_version_hides_its_outputs_and_stops_its_runs(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -347,19 +350,20 @@ async fn denying_registry_read_on_one_version_hides_its_outputs_and_stops_its_ru
 #[rstest::rstest]
 #[tokio::test]
 async fn narrowing_a_restriction_does_not_hide_outputs_but_still_refuses_a_start(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
 	w.add_policies(Some("carol"), vec![]).await;
 	// Restrict the old version to `carol` alone: `alice` may no longer use it.
 	let node = common::default_node(&w.f.store, "acme").await;
-	let current = aidash_server::authorization::Authorization {
-		pool: w.f.store.pool.clone(),
-	}
-	.catalog("acme", &node.node)
+	let current = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: w.f.store.pool.clone(),
+		}
+		.catalog(outside, "acme", &node.node)
+		.await
+	})
 	.await
 	.unwrap()
 	.into_iter()
@@ -418,9 +422,7 @@ async fn narrowing_a_restriction_does_not_hide_outputs_but_still_refuses_a_start
 #[rstest::rstest]
 #[tokio::test]
 async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resume_does_not_bounce(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -444,7 +446,12 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 		.0,
 		200
 	);
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 
 	// The model is in the Run's Binding: withdrawing it stops the Run at its next boundary.
 	assert_eq!(set(approval(false, 1)).await, 200);
@@ -452,11 +459,14 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 		federation: f.clone(),
 	};
 	assert!(harness.worker_once().await.unwrap());
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(paused.control.as_str(), "PAUSED", "{:?}", paused.causes);
 	let blocked = || async {
-		f.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
 			.await
 			.unwrap()
 			.iter()
@@ -483,12 +493,14 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 	);
 	assert!(!harness.worker_once().await.unwrap());
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.control
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.control
+		.as_str(),
 		"PAUSED"
 	);
 
@@ -532,8 +544,11 @@ impl World {
 		let authorization = aidash_server::authorization::Authorization {
 			pool: self.f.store.pool.clone(),
 		};
-		let Actor::Subject(identity) = authorization.authenticate(&self.alice).await.unwrap()
-		else {
+		let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+			authorization.authenticate(outside, &self.alice).await
+		})
+		.await
+		.unwrap() else {
 			panic!("a Subject Credential authenticates a subject")
 		};
 		aidash_server::authorization::services::execution::operation_may_act(
@@ -548,10 +563,13 @@ impl World {
 	/// Restricts `id@version` on the default Node to the named subjects.
 	async fn restrict(&self, id: &str, version: &str, subjects: Vec<String>) {
 		let node = common::default_node(&self.f.store, "acme").await;
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.catalog("acme", &node.node)
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.catalog(outside, "acme", &node.node)
+			.await
+		})
 		.await
 		.unwrap()
 		.into_iter()
@@ -576,9 +594,7 @@ fn is_forbidden(result: Result<(), aidash_server::Error>) -> bool {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_running_operations_access_keeps_a_healthy_run_and_stops_one_that_cannot_use_its_binding(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let node = common::default_node(&w.f.store, "acme").await;
@@ -615,9 +631,7 @@ async fn a_running_operations_access_keeps_a_healthy_run_and_stops_one_that_cann
 #[rstest::rstest]
 #[tokio::test]
 async fn resume_checks_the_run_as_its_own_subject_chain(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -676,15 +690,17 @@ async fn resume_checks_the_run_as_its_own_subject_chain(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_read_adds_to_the_retained_set_only_under_the_runs_own_authority(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let authorization = aidash_server::authorization::Authorization {
 		pool: w.f.store.pool.clone(),
 	};
-	let Actor::Subject(identity) = authorization.authenticate(&w.alice).await.unwrap() else {
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &w.alice).await
+	})
+	.await
+	.unwrap() else {
 		panic!("a Subject Credential authenticates a subject")
 	};
 	let retained = async |inherited: bool| {
@@ -721,9 +737,7 @@ async fn a_read_adds_to_the_retained_set_only_under_the_runs_own_authority(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_use_recheck_follows_the_node_the_run_executes_on(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -734,7 +748,7 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 		.deployment
 		.node(common::second_node_in(f.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&f, "acme", &agent, &second).await;
 	let (status, thread) = common::post(
 		&app,
@@ -754,7 +768,13 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0).id;
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0)
+	.id;
 	let set = async |node: &aidash_domain::nodes::NodeName, enabled: bool, revision: i64| {
 		common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":node,"entry":{"id":"research","version":"1.0.0"},"enabled":enabled,"expected_revision":revision,"scope":"node"}))
 		.await
@@ -781,7 +801,11 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 		let authorization = aidash_server::authorization::Authorization {
 			pool: f.store.pool.clone(),
 		};
-		let Actor::Subject(identity) = authorization.authenticate(&token).await.unwrap() else {
+		let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+			authorization.authenticate(outside, &token).await
+		})
+		.await
+		.unwrap() else {
 			panic!("a Subject Credential authenticates a subject")
 		};
 		let chain: Vec<String> = sqlx::query_scalar(
@@ -819,28 +843,24 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_its_boundary(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, first) =
 		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let research = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	// A second Agent with its own Binding, so withdrawing `research` leaves it untouched.
-	let other = f
-		.registry
-		.register(
-			&tenant,
-			serde_json::from_value(json!({"id":"other","version":"1.0.0","kind":"agent","name":{"en":"other"},"description":{"en":"Reads"},"schema":{},
+	let other = crate::common::register_entry(&f
+		.registry, &tenant, serde_json::from_value(json!({"id":"other","version":"1.0.0","kind":"agent","name":{"en":"other"},"description":{"en":"Reads"},"schema":{},
 				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Read","bindings":[],"remove_default":["file_search","file_read"]}}))
-			.unwrap(),
-		)
-		.await
-		.unwrap();
-	let first = f.store.task(&TEST_FIXTURE, first).await.unwrap();
+			.unwrap()).await;
+	let first = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, first).await
+	})
+	.await
+	.unwrap();
 	let thread = first.thread_id;
 	let (status, second) = common::post(
 		&app,
@@ -850,26 +870,20 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	)
 	.await;
 	assert_eq!(status, 200, "{second}");
-	let second = f
-		.store
-		.task(
-			&TEST_FIXTURE,
-			second["id"].as_str().unwrap().parse().unwrap(),
-		)
-		.await
-		.unwrap();
-	let planner = common::admitted_run(&f, "acme", &first, &research).await;
-	let reader = common::admitted_run(&f, "acme", &second, &other).await;
-	sqlx::query(
-		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
-		 VALUES ($1, 'acme', $2, 'run', $3)",
-	)
-	.bind(reader.id)
-	.bind(thread)
-	.bind(planner.id)
-	.execute(f.store.pool.fixture_driver())
+	let second = aidash_server::database::test_root(async |outside| {
+		f.store
+			.task(
+				outside,
+				&TEST_FIXTURE,
+				second["id"].as_str().unwrap().parse().unwrap(),
+			)
+			.await
+	})
 	.await
 	.unwrap();
+	let planner = common::admitted_run(&f, "acme", &first, &research).await;
+	let reader = common::admitted_run(&f, "acme", &second, &other).await;
+	record_delivered_read(&f, reader.id, thread, "run", planner.id).await;
 	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.0"},"enabled":false,"expected_revision":1}))
 	.await;
 	assert_eq!(status, 200, "{body}");
@@ -880,7 +894,10 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	for _ in 0..8 {
 		let _ = harness.worker_once().await;
 	}
-	let events = f.store.events(&TEST_FIXTURE, 0, None, 1000).await.unwrap();
+	let events =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
+			.await
+			.unwrap();
 	let blocked = |run: Uuid| {
 		events
 			.iter()
@@ -901,4 +918,101 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 		"the Run that only read from it is not"
 	);
 	common::cleanup(f, &url, &schema).await;
+}
+
+impl World {
+	/// Decides the approval of `id@1.0.0` on the default Node, as an administrator does.
+	async fn decide(&self, id: &str, enabled: bool, subjects: Option<&[&str]>) {
+		let node = common::default_node(&self.f.store, "acme").await;
+		let revision = test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.catalog(outside, "acme", &node.node)
+			.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|binding| binding.entry_id == id && binding.entry_version == "1.0.0")
+		.map_or(0, |binding| binding.revision);
+		let mut decision = json!({"node":node.node,"entry":{"id":id,"version":"1.0.0"},
+			"enabled":enabled,"expected_revision":revision});
+		if let Some(subjects) = subjects {
+			decision["restriction"] = json!({"subjects":subjects,"groups":[]});
+		}
+		let (status, body) = common::post(
+			&self.app,
+			&self.alice,
+			"/api/authorization/acme/catalog",
+			decision,
+		)
+		.await;
+		assert_eq!(status, 200, "{id}: {body}");
+	}
+
+	async fn definition(&self, id: &str) -> u16 {
+		common::get(&self.app, &self.alice, &format!("/api/registry/{id}/1.0.0"))
+			.await
+			.0
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_bundled_tool_follows_its_apps_approval_and_restriction(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	const APP: &str = "acme.board";
+	const TOOL: &str = "acme.board.count-rows";
+	let w = world(fixture).await;
+	w.add_policies(Some("carol"), vec![]).await;
+	let stored = serde_json::from_value(json!({
+		"version_id": Uuid::now_v7(), "source": "marketplace", "approved": false,
+		"created_at": "2026-12-23T00:00:00Z",
+		"manifest": {
+			"schema_version": 1, "id": APP, "version": "1.0.0", "name": "Board",
+			"source": "marketplace", "entry": "server.ts", "settings_schema": {"type": "object"},
+			"bundled_tools": [{
+				"name": "count-rows", "runtime": "python", "entry": "tools/count.py",
+				"declared_effects": ["records:read"],
+				"examples": [{"name": "refuses", "input": {}, "expected_error": "node"}],
+			}],
+		},
+		"bundled_tool_sources": {"tools/count.py": "raise SystemExit('node')"},
+	}))
+	.unwrap();
+	let mut tx = w.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		aidash_server::apps::tenant_apps::repository::insert_app_version(&mut *tx, "acme", &stored)
+			.await
+			.unwrap()
+	);
+	tx.commit().await.unwrap();
+	assert_ne!(w.definition(TOOL).await, 200, "nobody approved the app");
+
+	// One approval covers the app version and its tools.
+	w.decide(APP, true, None).await;
+	assert_eq!(w.definition(APP).await, 200);
+	assert_eq!(w.definition(TOOL).await, 200);
+
+	// Whoever the app leaves out may not use its tool either.
+	w.decide(APP, true, Some(&["carol"])).await;
+	assert_eq!(w.definition(APP).await, 403);
+	assert_eq!(w.definition(TOOL).await, 403);
+	w.decide(APP, true, Some(&["alice"])).await;
+	assert_eq!(w.definition(TOOL).await, 200);
+
+	// Withdrawing the tool alone holds beside the approved app.
+	w.decide(TOOL, false, None).await;
+	assert_eq!(w.definition(APP).await, 200);
+	assert_eq!(w.definition(TOOL).await, 403);
+	w.decide(TOOL, true, None).await;
+	assert_eq!(w.definition(TOOL).await, 200);
+
+	// The app's restriction still holds for a tool approved by itself.
+	w.decide(APP, true, Some(&["carol"])).await;
+	assert_eq!(w.definition(TOOL).await, 403);
 }

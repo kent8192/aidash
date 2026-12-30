@@ -28,7 +28,7 @@ pub async fn retrieve(
 		let result = repository
 			.remote_context(outside, task, inputs, &query.text, budget)
 			.await?;
-		repository.refresh_remote().await?;
+		repository.refresh_remote(outside).await?;
 		// The receipt keeps its field; the model sees it only when something was
 		// left out, with its note (#770).
 		return Ok(result.map(|mut receipt| {

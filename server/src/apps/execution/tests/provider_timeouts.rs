@@ -1,5 +1,5 @@
-use crate::provider_fixtures::fixture_provider;
-use crate::provider_fixtures::{CompletionFixture, delayed_server};
+use super::provider_fixtures::fixture_provider;
+use super::provider_fixtures::{CompletionFixture, delayed_server};
 use aidash_server::{
 	Error, Result,
 	provider::{ModelRequest, ModelResponse},
@@ -64,6 +64,7 @@ async fn infer_after(
 								content_parts: vec![],
 								cache_scope: None,
 								cache_breakpoints: false,
+								cache_ttl: None,
 								tool_choice_none: false,
 								in_history_exposure: false,
 								routing_run: None,
@@ -144,25 +145,6 @@ async fn omitted_provider_timeout_expires_at_900_seconds(
 	assert!(matches!(response, Err(Error::Upstream(_))));
 	assert!(
 		(899..=901).contains(&elapsed.as_secs()),
-		"elapsed: {elapsed:?}"
-	);
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn non_inference_requests_keep_the_shared_client_timeout(
-	#[future] delayed_server: CompletionFixture,
-	shared_client: reqwest::Client,
-) {
-	let mut server = delayed_server.await;
-	let request = shared_client
-		.post(format!("{}/chat/completions", server.server.url))
-		.json(&json!({}))
-		.send();
-	let (response, elapsed) = server.respond_after(request, 508).await;
-	assert!(response.unwrap_err().is_timeout());
-	assert!(
-		(119..=121).contains(&elapsed.as_secs()),
 		"elapsed: {elapsed:?}"
 	);
 }

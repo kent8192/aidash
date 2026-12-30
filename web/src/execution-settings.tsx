@@ -10,16 +10,25 @@ import {
   tenantGoalJudgeModel,
   tenantGoalJudgeModelUpdate,
 } from "./generated/aidash";
-import type { TenantExecutionSettings } from "./generated/models";
-import { Alert, Hint, Loading } from "./components/patterns";
+import type {
+  JudgmentLimits,
+  JudgmentSettings,
+  TenantExecutionSettings,
+} from "./generated/models";
+import { Alert, Check, Hint, Loading } from "./components/patterns";
 import { ApiError } from "./transport";
 import { Field, Panel, useI18n } from "./ui";
 import {
   DEFAULT_FLOOR_STORAGE_BYTES,
   DEFAULT_START_STORAGE_BYTES,
+  MAX_GOAL_JUDGE_MODELS,
   TASK_POD_RESOURCE_FIELDS,
   effectiveTaskPodField,
+  normalizeGoalJudgeResponse,
+  parseGoalJudgeForm,
   parseTaskPodForm,
+  judgmentSettings,
+  type GoalJudgeModelEntry,
   type TaskPodRawInput,
   type TaskPodStateSnapshot,
 } from "./execution-settings-model";
@@ -368,13 +377,13 @@ function GoalJudgeSettings({
   const ja = locale === "ja-JP";
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
   const path = encodeURIComponent(tenant);
   const settings = useQuery({
     queryKey: ["goal-judge-model", tenant],
     queryFn: () => tenantGoalJudgeModel(path),
     retry: false,
   });
-  const model = settings.data?.model;
   if (settings.isPending) return <Loading />;
   if (settings.isError)
     return (
@@ -382,65 +391,366 @@ function GoalJudgeSettings({
         {settings.error.message}
       </Alert>
     );
+  const normalized = normalizeGoalJudgeResponse(settings.data);
+  const formKey = JSON.stringify({
+    normalized,
+    investigation: settings.data.investigation,
+  });
   return (
-    <form
-      key={model ? `${model.id}@${model.version}` : "default"}
-      className="mt-4 grid gap-3 border-t border-border pt-4"
-      onSubmit={(event) => {
-        event.preventDefault();
+    <GoalJudgeSettingsForm
+      key={formKey}
+      initialModels={normalized.models}
+      initialRequireDistinct={normalized.require_distinct_judge_family}
+      initialInvestigation={settings.data.investigation}
+      canUpdate={canUpdate}
+      busy={busy}
+      error={error}
+      saved={saved}
+      onSave={(entries, requireDistinct, values) => {
         if (!canUpdate || busy) return;
-        const values = new FormData(event.currentTarget);
-        const id = String(values.get("model") ?? "").trim();
-        const version = String(values.get("version") ?? "").trim();
-        if (Boolean(id) !== Boolean(version)) {
+        const parsed = parseGoalJudgeForm(entries, requireDistinct);
+        if (!parsed.ok) {
+          setError(t(parsed.error));
+          return;
+        }
+        const investigation = judgmentSettings(values);
+        if (!investigation) {
           setError(
             ja
-              ? "モデル ID とバージョンを両方入力してください。"
-              : "Enter both a model ID and a version.",
+              ? "タスク ID、対象の重複、正の整数とテナント上限を確認してください。"
+              : "Check Task IDs, duplicate overrides and positive integer allowances within the Tenant ceilings.",
           );
           return;
         }
         setBusy(true);
         setError("");
+        setSaved(false);
         void tenantGoalJudgeModelUpdate(path, {
-          model: id && version ? { id, version } : null,
+          ...parsed.payload,
+          investigation,
         })
-          .then(() => settings.refetch())
+          .then(() => {
+            setSaved(true);
+            return settings.refetch();
+          })
           .catch((reason: unknown) =>
             setError(reason instanceof Error ? reason.message : String(reason)),
           )
           .finally(() => setBusy(false));
       }}
+    />
+  );
+}
+
+function GoalJudgeSettingsForm({
+  initialModels,
+  initialRequireDistinct,
+  initialInvestigation,
+  canUpdate,
+  busy,
+  error,
+  saved,
+  onSave,
+}: {
+  initialModels: GoalJudgeModelEntry[];
+  initialRequireDistinct: boolean;
+  initialInvestigation?: JudgmentSettings | null;
+  canUpdate: boolean;
+  busy: boolean;
+  error: string;
+  saved: boolean;
+  onSave: (
+    entries: GoalJudgeModelEntry[],
+    requireDistinct: boolean,
+    values: FormData,
+  ) => void;
+}) {
+  const { locale, t } = useI18n();
+  const ja = locale === "ja-JP";
+  const [entries, setEntries] = useState<GoalJudgeModelEntry[]>(() =>
+    initialModels.length > 0 ? initialModels : [{ id: "", version: "" }],
+  );
+  const [requireDistinct, setRequireDistinct] = useState(
+    initialRequireDistinct,
+  );
+  const updateEntry = (index: number, patch: Partial<GoalJudgeModelEntry>) => {
+    setEntries((prev) =>
+      prev.map((item, i) => (i === index ? { ...item, ...patch } : item)),
+    );
+  };
+  const moveEntry = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= entries.length) return;
+    setEntries((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(target, 0, moved);
+      return next;
+    });
+  };
+  const removeEntry = (index: number) => {
+    setEntries((prev) => {
+      if (prev.length <= 1) return [{ id: "", version: "" }];
+      return prev.filter((_, i) => i !== index);
+    });
+  };
+  return (
+    <form
+      className="mt-4 grid gap-3 border-t border-border pt-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSave(entries, requireDistinct, new FormData(event.currentTarget));
+      }}
     >
-      <Hint>
-        {ja
-          ? "未設定の場合、タスクを実行する Agent と同じモデルで判定します。"
-          : "Leaving both fields empty uses the working Agent’s model for Goal judgments."}
-      </Hint>
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label={ja ? "ゴール判定モデル ID" : "Goal judge model ID"}>
-          <Input
-            name="model"
-            defaultValue={model?.id ?? ""}
-            readOnly={!canUpdate}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm font-medium">{t("goalJudgeModels")}</span>
+        {canUpdate && entries.length < MAX_GOAL_JUDGE_MODELS && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
             disabled={busy}
-          />
-        </Field>
-        <Field label={ja ? "モデルのバージョン" : "Model version"}>
-          <Input
-            name="version"
-            defaultValue={model?.version ?? ""}
-            readOnly={!canUpdate}
-            disabled={busy}
-          />
-        </Field>
+            onClick={() =>
+              setEntries((prev) =>
+                prev.length < MAX_GOAL_JUDGE_MODELS
+                  ? [...prev, { id: "", version: "" }]
+                  : prev,
+              )
+            }
+          >
+            {ja ? "判定モデルを追加" : "Add judge model"}
+          </Button>
+        )}
       </div>
+      <Hint>{t("goalJudgeModelsHelp")}</Hint>
+      <div className="grid gap-3">
+        {entries.map((entry, index) => (
+          <div
+            key={index}
+            className="grid gap-2 rounded-md border border-border p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground">
+                {ja ? `優先順位 ${index + 1}` : `Priority ${index + 1}`}
+              </span>
+              {canUpdate && (
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={busy || index === 0}
+                    onClick={() => moveEntry(index, -1)}
+                    aria-label={ja ? "上へ移動" : "Move up"}
+                  >
+                    ↑
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={busy || index === entries.length - 1}
+                    onClick={() => moveEntry(index, 1)}
+                    aria-label={ja ? "下へ移動" : "Move down"}
+                  >
+                    ↓
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => removeEntry(index)}
+                  >
+                    {entries.length > 1
+                      ? ja
+                        ? "削除"
+                        : "Remove"
+                      : ja
+                        ? "クリア"
+                        : "Clear"}
+                  </Button>
+                </div>
+              )}
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label={ja ? "ゴール判定モデル ID" : "Goal judge model ID"}>
+                <Input
+                  name={`goal_judge_model_id_${index}`}
+                  value={entry.id}
+                  onChange={(event) =>
+                    updateEntry(index, { id: event.target.value })
+                  }
+                  readOnly={!canUpdate}
+                  disabled={busy}
+                />
+              </Field>
+              <Field label={ja ? "モデルのバージョン" : "Model version"}>
+                <Input
+                  name={`goal_judge_model_version_${index}`}
+                  value={entry.version}
+                  onChange={(event) =>
+                    updateEntry(index, { version: event.target.value })
+                  }
+                  readOnly={!canUpdate}
+                  disabled={busy}
+                />
+              </Field>
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="grid gap-1">
+        <Check
+          name="require_distinct_judge_family"
+          checked={requireDistinct}
+          onChange={(event) => setRequireDistinct(event.target.checked)}
+          disabled={!canUpdate || busy}
+        >
+          {t("goalJudgeRequireDistinctFamily")}
+        </Check>
+        <Hint>{t("goalJudgeRequireDistinctFamilyHelp")}</Hint>
+      </div>
+      <AllowanceFields
+        policy={initialInvestigation}
+        readOnly={!canUpdate}
+        ja={ja}
+      />
       {error && <Alert>{error}</Alert>}
+      {saved && !error && <Hint role="status">{t("saved")}</Hint>}
       {canUpdate && (
         <Button className="justify-self-end" disabled={busy}>
           {t("save")}
         </Button>
       )}
     </form>
+  );
+}
+
+function AllowanceFields({
+  policy,
+  readOnly,
+  ja,
+}: {
+  policy?: JudgmentSettings | null;
+  readOnly: boolean;
+  ja: boolean;
+}) {
+  const defaults = policy?.defaults ?? { dispatches: 40, active_seconds: 900 };
+  const [rows, setRows] = useState(() => [
+    ...Object.entries(policy?.tasks ?? {}).map(([task, value]) => ({
+      task,
+      queue: "",
+      value,
+      key: task,
+    })),
+    ...Object.entries(policy?.queues ?? {}).flatMap(([task, queues]) =>
+      Object.entries(queues).map(([queue, value]) => ({
+        task,
+        queue,
+        value,
+        key: task + "/" + queue,
+      })),
+    ),
+  ]);
+  function fields(name: string, limits: JudgmentLimits) {
+    return (
+      <div className="grid gap-2 sm:grid-cols-2">
+        <Field label={ja ? "モデル呼び出し回数" : "Model dispatches"}>
+          <Input
+            type="number"
+            min={1}
+            required
+            readOnly={readOnly}
+            name={name + "_dispatches"}
+            defaultValue={limits.dispatches}
+          />
+        </Field>
+        <Field label={ja ? "稼働時間（秒）" : "Active time (seconds)"}>
+          <Input
+            type="number"
+            min={1}
+            required
+            readOnly={readOnly}
+            name={name + "_active_seconds"}
+            defaultValue={limits.active_seconds}
+          />
+        </Field>
+      </div>
+    );
+  }
+  return (
+    <fieldset className="grid gap-3">
+      <legend>
+        {ja ? "判定ごとの既定値" : "Default allowance per judgment"}
+      </legend>
+      {fields("defaults", defaults)}
+      <p>
+        {ja
+          ? "人による延長を含むテナント上限"
+          : "Tenant ceilings including human extensions"}
+      </p>
+      {fields("ceilings", policy?.ceilings ?? defaults)}
+      {rows.map((row) => (
+        <fieldset key={row.key} className="grid gap-2 rounded border p-2">
+          <Field
+            label={
+              ja
+                ? "タスク ID（キューの場合はルートタスク）"
+                : "Task ID (root Task for a queue)"
+            }
+          >
+            <Input
+              required
+              name="scope_task"
+              readOnly={readOnly}
+              defaultValue={row.task}
+            />
+          </Field>
+          <Field
+            label={
+              ja
+                ? "キュー名（タスク単位の場合は空欄）"
+                : "Queue name (leave blank for a Task)"
+            }
+          >
+            <Input
+              name="scope_queue"
+              readOnly={readOnly}
+              defaultValue={row.queue}
+            />
+          </Field>
+          {fields("scope", row.value)}
+          {!readOnly && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setRows(rows.filter((r) => r.key !== row.key))}
+            >
+              {ja ? "削除" : "Remove"}
+            </Button>
+          )}
+        </fieldset>
+      ))}
+      {!readOnly && (
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() =>
+            setRows([
+              ...rows,
+              {
+                task: "",
+                queue: "",
+                value: defaults,
+                key: crypto.randomUUID(),
+              },
+            ])
+          }
+        >
+          {ja ? "タスクまたはキューの設定を追加" : "Add Task or queue override"}
+        </Button>
+      )}
+    </fieldset>
   );
 }

@@ -434,11 +434,15 @@ pub(crate) async fn checkpoint_progressing(tx: &mut Transaction, task: Uuid) -> 
 /// tree is ready or failed for good. A Run that is recording its retry at this
 /// moment, or a crash before this commits, costs only the rest of that backoff:
 /// the retry stored with the Run still comes.
-pub(super) async fn retry_checkpoint_waiters(store: &Store, checkpoint: Uuid) -> Result<()> {
+pub(super) async fn retry_checkpoint_waiters(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	checkpoint: Uuid,
+) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-	let mut tx = store.control_pool.begin(&scope).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
 	let runs = lock_order::queries::query_all(
-		&mut *tx,
+		&mut **tx,
 		LockResource::TaskExecutions,
 		vec![LockKey::All],
 		LockMode::NoKeyUpdate,
@@ -473,7 +477,7 @@ pub(super) async fn retry_checkpoint_waiters(store: &Store, checkpoint: Uuid) ->
 	.collect::<Result<Vec<_>>>()?;
 	if !runs.is_empty() {
 		lock_order::execute_update_for_mode(
-			&mut *tx,
+			&mut **tx,
 			LockResource::TaskExecutions,
 			runs.iter().copied().map(LockKey::Uuid).collect(),
 			LockMode::NoKeyUpdate,
@@ -507,6 +511,40 @@ fn kind_blocks_placement(kind: WaitKind, has_live_pod: bool) -> bool {
 		WaitKind::Unschedulable | WaitKind::ResizeDeferred => has_live_pod,
 		_ => false,
 	}
+}
+
+/// A Pending Pod can reach the scheduler before storage capacity is published.
+/// Name reservations in this Space without attributing the node's refusal to
+/// any particular holder or loading each holder's history on every heartbeat.
+pub(super) async fn record_pod_capacity(
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	report: super::PodCapacityReport,
+) -> Result<()> {
+	let mut reason = report.reason().to_owned();
+	if matches!(report, super::PodCapacityReport::Unschedulable) {
+		let pods = TaskPod::objects()
+			.filter(TaskPod::field_scratch_space_id().eq(space))
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?;
+		let (held, _) = summarize_holders(
+			&pods,
+			task,
+			&HashMap::new(),
+			&HashMap::new(),
+			&HashSet::new(),
+		);
+		if !held.is_empty() {
+			reason.push_str(&format!(
+				" Storage held in this Space by: {}.",
+				held.join(", ")
+			));
+		}
+	}
+	record_reported(tx, tenant, task, report.kind(), &reason).await
 }
 
 /// Record a reason the node itself reported, or the placement backoff
@@ -594,6 +632,15 @@ pub(crate) async fn clear(tx: &mut Transaction, task: Uuid) -> Result<()> {
 }
 
 /// A healthy renewal or a confirmed absence clears the Runner's wait.
+pub(super) async fn has_reported(tx: &mut Transaction, task: Uuid) -> Result<bool> {
+	Ok(current(tx, task).await?.is_some_and(|wait| {
+		matches!(
+			wait.kind,
+			WaitKind::Unschedulable | WaitKind::ResizeDeferred | WaitKind::Evicted
+		)
+	}))
+}
+
 pub(super) async fn clear_reported(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
 	clear_kinds(
 		tx,
@@ -872,17 +919,6 @@ fn summarize_holders(
 	(named, hint)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn describe(
-	pods: &[TaskPod],
-	task: Uuid,
-	settings: &ExecutionPodSettings,
-	details: &HashMap<Uuid, Detail>,
-	unsaved: &Discardable,
-) -> String {
-	describe_with_live(pods, task, settings, details, unsaved, &HashSet::new())
-}
-
 fn describe_with_live(
 	pods: &[TaskPod],
 	task: Uuid,
@@ -1024,7 +1060,7 @@ mod tests {
 			docker_enabled: false,
 			tenant_id: None,
 		};
-		let reason = describe(
+		let reason = describe_with_live(
 			&pods,
 			Uuid::new_v4(),
 			&settings,
@@ -1036,6 +1072,7 @@ mod tests {
 					Some("its volume is missing and its saved copies are being checked".to_owned()),
 				),
 			]),
+			&HashSet::new(),
 		);
 		assert!(
 			reason.contains(&format!(

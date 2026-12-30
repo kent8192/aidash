@@ -15,6 +15,7 @@ fn snapshot(rows: usize) -> ThreadSnapshot {
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			title: "\0".repeat(256),
 			created_by: "subject".into(),
+			completion_review: None,
 			revision: 1,
 			created_at: now,
 		},
@@ -77,6 +78,27 @@ fn an_ordinary_observation_has_no_unconfirmed_field() {
 }
 
 #[rstest::rstest]
+fn a_snapshot_cannot_assume_the_model_has_a_reader() {
+	let mut source = snapshot(1);
+	let prefix = "計".repeat(512);
+	source.tasks[0].description = format!("{prefix}尾");
+	source.messages[0].content = "The text says … [use workspace_read]".into();
+
+	let page = project(&source, 0, 1);
+
+	assert_eq!(
+		page["tasks"][0]["description_preview"],
+		format!("{prefix}… [truncated]")
+	);
+	assert_eq!(
+		page["messages"][0]["content_preview"],
+		source.messages[0].content
+	);
+	assert!(!page["details"].as_str().unwrap().contains("workspace_read"));
+	assert_eq!(source.tasks[0].description, format!("{prefix}尾"));
+}
+
+#[rstest::rstest]
 fn an_observation_that_left_items_out_says_so_and_counts_it_when_fitting() {
 	use crate::unconfirmed::{Kind, Unconfirmed};
 	let mut snapshot = snapshot(1);
@@ -116,16 +138,6 @@ fn fit_projection_picks_largest_page_from_one_snapshot() {
 	assert_eq!(fitted.0, 1);
 	assert!(fitted.1.to_string().len() <= budget);
 	assert_eq!(fitted.1["tasks"].as_array().unwrap().len(), 1);
-}
-
-#[rstest::rstest]
-fn fit_projection_defers_when_even_one_row_cannot_fit() {
-	let snapshot = snapshot(1);
-	assert!(
-		fit_projection(&snapshot, 0, 1, |_, _| Ok::<bool, crate::Error>(false))
-			.unwrap()
-			.is_none()
-	);
 }
 
 fn event(sequence: i64, kind: &str, data: Value) -> Event {

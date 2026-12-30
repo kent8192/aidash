@@ -11,7 +11,6 @@ use aidash_domain::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{Expr, QueryStatementBuilder, SimpleExpr};
-use serde_json::json;
 pub(crate) struct NativePublication<'a> {
 	pub runtime: &'a Federation,
 	pub access: &'a mut Access,
@@ -28,79 +27,13 @@ impl GenerationPublication for NativePublication<'_> {
 		self.access.snapshot = snapshot;
 	}
 	async fn save_authority(&mut self, job: &Request) -> aidash_application::Result<()> {
-		let access = &mut *self.access;
-
-		let query_bind_1 = &job.tenant;
-		let query_bind_2 = access.snapshot.revision;
-		let query_bind_3 = json!(access.snapshot.bundle);
-		crate::database::native::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("authorization_bundles"))
-				.value_expr(
-					reinhardt::query::Alias::new("revision"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("document"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_3.to_owned()).into()],
-					),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("updated_at"),
-					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(tenant = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
+		super::lifecycle::save_authority_in(
+			&mut self.access.tx,
+			&job.tenant,
+			&self.access.snapshot,
+			&job.root_subject,
 		)
-		.execute(&mut **access.tx)
-		.await?;
-
-		let query_bind_1 = &job.tenant;
-		let query_bind_2 = access.snapshot.revision;
-		let query_bind_3 = json!(access.snapshot.bundle);
-		let query_bind_4 = &job.root_subject;
-		crate::database::native::query(
-			&reinhardt::query::Query::insert()
-				.into_table(reinhardt::query::Alias::new("authorization_revisions"))
-				.columns([
-					reinhardt::query::Alias::new("tenant"),
-					reinhardt::query::Alias::new("revision"),
-					reinhardt::query::Alias::new("document"),
-					reinhardt::query::Alias::new("actor"),
-				])
-				.from_subquery(
-					reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						))
-						.to_owned(),
-				)
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(&mut **access.tx)
-		.await?;
-		Ok(())
+		.await
 	}
 	async fn register(&mut self, entry: &Entry) -> aidash_application::Result<()> {
 		crate::registry::register_in(
@@ -132,19 +65,10 @@ impl GenerationPublication for NativePublication<'_> {
 				])
 				.from_subquery(
 					reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_1.to_owned()))
 						.expr(Expr::value(job.node.as_str().to_owned()))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_2.to_owned()))
+						.expr(Expr::value(query_bind_3.to_owned()))
 						.expr(reinhardt::query::Expr::cust("TRUE"))
 						.expr(reinhardt::query::Expr::cust("1"))
 						.to_owned(),
@@ -160,7 +84,9 @@ impl GenerationPublication for NativePublication<'_> {
 		use reinhardt::db::orm::Model;
 		Ok(GenerationHistory::objects()
 			.filter(GenerationHistory::field_request_id().eq(job.id))
-			.filter(GenerationHistory::field_status().eq("QUEUED".to_owned()))
+			.filter(GenerationHistory::field_status().eq(
+				crate::apps::execution::generation::models::states::GenerationRequestStatus::Queued,
+			))
 			.order_by(&["-sequence"])
 			.all_with_executor(&mut **self.access.tx)
 			.await
@@ -215,25 +141,13 @@ impl GenerationPublication for NativePublication<'_> {
 				])
 				.from_subquery(
 					reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_1.to_owned()))
 						.expr(Expr::value(job.node.as_str().to_owned()))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_2.to_owned()))
+						.expr(Expr::value(query_bind_3.to_owned()))
 						.expr(reinhardt::query::Expr::cust("1"))
 						.expr(reinhardt::query::Expr::cust("TRUE"))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_4.to_owned()))
 						.to_owned(),
 				)
 				.to_string(reinhardt::query::PostgresQueryBuilder),

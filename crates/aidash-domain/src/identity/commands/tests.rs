@@ -49,6 +49,20 @@ fn delegation_requires_an_explicit_string_key(#[case] data: Value) {
 	);
 }
 #[rstest]
+fn identical_goal_text_at_a_new_revision_has_a_distinct_command_identity() {
+	let mut data = json!({
+		"key": "verdict", "run_id": Uuid::from_u128(1),
+		"verdict": {"response_epoch": 2, "goal": "Review the report"},
+		"goal_revision": 1
+	});
+	let first = prepare("goal_verdict", &data).unwrap();
+	data["verdict"]["judged_at"] = json!("later");
+	assert_eq!(prepare("goal_verdict", &data).unwrap().digest, first.digest);
+	data["goal_revision"] = json!(3);
+	assert_ne!(prepare("goal_verdict", &data).unwrap().digest, first.digest);
+}
+
+#[rstest]
 fn metadata_digest_retains_the_original_serialized_input() {
 	let metadata = prepare("message", &json!({"key":"id","content":"saved"})).unwrap();
 	assert_eq!(
@@ -180,4 +194,29 @@ fn an_outbound_request_is_a_keyed_mutation_checked_as_the_tool_the_run_called() 
 	);
 	assert_eq!(builtin("outbound_request"), Some("outbound_get"));
 	assert_eq!(builtin("outbound_read"), Some("outbound_get"));
+}
+
+#[rstest]
+#[case::complete("run_message_complete", json!({}), true)]
+#[case::transition_failed("transition", json!({"status":"FAILED"}), true)]
+#[case::transition_completed("transition", json!({"status":"COMPLETED"}), true)]
+#[case::transition_cancelled("transition", json!({"status":"CANCELLED"}), true)]
+#[case::transition_abandoned("transition", json!({"status":"ABANDONED"}), true)]
+#[case::transition_running("transition", json!({"status":"RUNNING"}), false)]
+#[case::transition_open("transition", json!({"status":"OPEN"}), false)]
+#[case::transition_missing("transition", json!({}), false)]
+#[case::terminal_failed("run_message_terminal_transition", json!({"status":"FAILED"}), true)]
+#[case::terminal_cancelled("run_message_terminal_transition", json!({"status":"CANCELLED"}), true)]
+#[case::terminal_running("run_message_terminal_transition", json!({"status":"RUNNING"}), false)]
+#[case::terminal_invalid("run_message_terminal_transition", json!({"status":"UNKNOWN"}), false)]
+#[case::task_read("task", json!({}), false)]
+#[case::message("message", json!({"key":"k","content":"x"}), false)]
+#[case::claim("claim", json!({"revision":1}), false)]
+#[case::verdict("goal_verdict", json!({"key":"k"}), false)]
+fn only_terminal_ending_operations_qualify_for_ended_grant_replay(
+	#[case] operation: &str,
+	#[case] data: Value,
+	#[case] expected: bool,
+) {
+	assert_eq!(is_terminal_ending(operation, &data), expected);
 }

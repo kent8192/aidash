@@ -1,5 +1,6 @@
 //! A restored indexing scope owns its transaction and rolls back when cancelled.
 use crate::Result;
+use crate::ports::ScopeValue;
 use aidash_domain::semantic::{
 	EmbeddingConfig, Source, VectorConfig,
 	indexing::{IndexingEntry, IndexingPlan, UnsupportedReason},
@@ -160,7 +161,11 @@ pub trait SemanticIndexingSession: Send {
 	}
 	async fn record_digest(&mut self, point: Uuid, digest: &str) -> Result<()>;
 	async fn ready(&mut self, id: Uuid) -> Result<()>;
-	async fn failed(&mut self, id: Uuid, attempts: i32, delay: f64) -> Result<()>;
+	async fn failed(
+		&mut self,
+		id: Uuid,
+		failure: aidash_domain::semantic::indexing::IndexFailure,
+	) -> Result<()>;
 }
 
 #[async_trait]
@@ -197,10 +202,17 @@ pub trait SemanticIndexingRepository: Send + Sync {
 	async fn maintenance(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		Ok(())
 	}
-	async fn begin_visibility(&self) -> Result<Box<dyn SemanticVisibility>>;
+	async fn begin_visibility(
+		&self,
+		outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn SemanticVisibility>>;
 	/// Return at most 32 entries ordered by the original due time and ID.
-	async fn due(&self) -> Result<Vec<Uuid>>;
-	async fn initial(&self, id: Uuid) -> Result<Option<(Uuid, Value)>>;
+	async fn due(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>>;
+	async fn initial(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+	) -> Result<Option<(Uuid, Value)>>;
 	/// Run `work` inside the restored authority for an entry of `thread`,
 	/// committing on `Ok` and rolling back on `Err` (ADR 0234).
 	fn with_restore<'o>(
@@ -223,7 +235,7 @@ pub trait SemanticIndexingRepository: Send + Sync {
 		outside: &mut crate::OutsideTx,
 		image: &PlannedImage,
 	) -> Result<Vec<u8>>;
-	async fn cleanup_due(&self) -> Result<CleanupBatch>;
+	async fn cleanup_due(&self, outside: &mut crate::OutsideTx) -> Result<CleanupBatch>;
 	fn with_cleanup<'o>(
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
@@ -243,26 +255,19 @@ pub async fn with_indexing_restore<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
-	let slot_for_work = std::sync::Arc::clone(&slot);
+	let result = ScopeValue::new("indexing scope slot", "indexing scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_restore(
 			outside,
 			thread,
 			authority,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("indexing scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("indexing scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("indexing scope lost its value".into()))
+	result.take()
 }
 
 pub async fn with_indexing_cleanup<'o, T: Send + 'static>(
@@ -275,24 +280,17 @@ pub async fn with_indexing_cleanup<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
-	let slot_for_work = std::sync::Arc::clone(&slot);
+	let result = ScopeValue::new("cleanup scope slot", "cleanup scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_cleanup(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("cleanup scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("cleanup scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("cleanup scope lost its value".into()))
+	result.take()
 }
 
 pub mod mutations;

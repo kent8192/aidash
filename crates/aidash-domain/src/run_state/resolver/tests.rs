@@ -9,7 +9,7 @@ fn now() -> DateTime<Utc> {
 	DateTime::from_timestamp(1_800_000_000, 0).expect("fixed timestamp")
 }
 
-fn all_intervention_kinds() -> [intervention::Kind; 15] {
+fn all_intervention_kinds() -> [intervention::Kind; 16] {
 	use intervention::Kind::*;
 	[
 		ContextUnreducible,
@@ -27,6 +27,7 @@ fn all_intervention_kinds() -> [intervention::Kind; 15] {
 		AccountSuspended,
 		IdentityStatusUnavailable,
 		IdentityDisabled,
+		FoldVerificationFailed,
 	]
 }
 
@@ -108,6 +109,10 @@ fn all_waiting_states(t: DateTime<Utc>) -> Vec<WaitingState> {
 			request_id: id,
 			key: "k".into(),
 			resume: tool,
+		},
+		WaitingState::CompletionReview {
+			review_id: id,
+			resume: resume.clone(),
 		},
 		WaitingState::FailureDelivery {
 			target: FailureTarget::Failed,
@@ -193,6 +198,7 @@ fn every_waiting_and_paused_combination_has_a_typed_resolver() {
 				WaitingState::Human { .. }
 					| WaitingState::Approval { .. }
 					| WaitingState::Reconciliation { .. }
+					| WaitingState::CompletionReview { .. }
 			)
 		);
 		assert_eq!(
@@ -379,6 +385,10 @@ impl ModelRun {
 						},
 					) => assert_eq!(request_id, id),
 					(
+						WaitResolver::CompletionReview { review_id },
+						WaitingState::CompletionReview { review_id: id, .. },
+					) => assert_eq!(review_id, id),
+					(
 						WaitResolver::CapabilityApproval { approval_id },
 						WaitingState::Approval {
 							approval: ApprovalRef::Capability { approval_id: id },
@@ -519,6 +529,7 @@ impl ModelRun {
 			},
 			// A Conductor Request resolver ends when the reply reaches the Run.
 			WaitResolver::HumanRequest { .. }
+			| WaitResolver::CompletionReview { .. }
 			| WaitResolver::CapabilityApproval { .. }
 			| WaitResolver::Operation { .. }
 			| WaitResolver::ActivationWatch { .. }
@@ -748,23 +759,42 @@ fn resume_clears_egress_stop_even_without_other_recovery() {
 	let original = raw.pending.clone();
 	raw.pending["recovery"]["egress_budget_paused"] = true.into();
 	assert!(raw.decode().unwrap().recovery.egress_budget_paused);
-	assert_eq!(raw.resumed_pending().unwrap(), Some(original));
+	assert_eq!(raw.resumed_pending(None).unwrap(), Some(original));
 }
 
 #[test]
 fn cancelled_failure_delivery_is_claimable_immediately() {
-	let wait = all_waiting_states(now())
-		.into_iter()
-		.find(|w| matches!(w, WaitingState::FailureDelivery { .. }))
-		.unwrap();
+	let wake_at = now() + Duration::seconds(5);
+	let first = WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at,
+		last_delivery_error: None,
+	};
 	assert_eq!(
 		RunActivity::derive(
-			&RunState::Waiting(Box::new(wait)),
+			&RunState::Waiting(Box::new(first)),
 			&RecoveryState::default(),
 			RunControlState::Cancelled,
 			None
 		),
 		RunActivity::Runnable
+	);
+	let retried = WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at,
+		last_delivery_error: Some("Home unavailable".into()),
+	};
+	assert_eq!(
+		RunActivity::derive(
+			&RunState::Waiting(Box::new(retried)),
+			&RecoveryState::default(),
+			RunControlState::Cancelled,
+			None
+		),
+		RunActivity::Suspended(WaitResolver::Timer {
+			wake_at,
+			timer: TimerWaitKind::FailureDelivery(FailureTarget::Failed),
+		})
 	);
 }
 

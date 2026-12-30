@@ -558,10 +558,41 @@ fn an_unclassified_inspection_refusal_never_uses_peer_text(
 	response.execution_refusal = header.and_then(Refusal::from_header);
 	response.body = Ok(b"{\"error\":\"private reference.md\"}".to_vec());
 	assert!(matches!(
-		classify_request("/scoped/execution/inspect", response),
+		classify_request("/scoped/execution/inspect", &json!({}), response),
 		Err(Error::RemoteExecutionRefused(Refusal::ReceiverRefused(
 			ReceiverRefusal::Unclassified
 		)))
+	));
+}
+
+#[rstest]
+#[case::completion("/scoped/execution/commands", "run_message_complete", 409, true)]
+#[case::other_command("/scoped/execution/commands", "claim", 409, false)]
+#[case::other_path("/scoped/execution/activations", "run_message_complete", 409, false)]
+#[case::uncertain("/scoped/execution/commands", "run_message_complete", 503, false)]
+fn only_an_explicit_home_completion_conflict_can_hold_a_parent(
+	#[case] path: &str,
+	#[case] operation: &str,
+	#[case] status: u16,
+	#[case] refused: bool,
+) {
+	let mut response = reply(status);
+	response.body = Ok(br#"{"code":"unresolved_children","error":"private detail"}"#.to_vec());
+	let result = classify_request(path, &json!({"operation": operation}), response);
+	assert_eq!(matches!(result, Err(Error::UnresolvedChildren)), refused);
+}
+
+#[rstest]
+#[case::generic(br#"{"error":"task has unresolved children"}"#)]
+#[case::other_code(br#"{"code":"authority_changed"}"#)]
+#[case::unreadable(b"unknown")]
+fn a_generic_home_conflict_does_not_mean_unresolved_children(#[case] body: &[u8]) {
+	let mut response = reply(409);
+	response.body = Ok(body.to_vec());
+	let request = json!({"operation":"run_message_complete"});
+	assert!(matches!(
+		classify_request("/scoped/execution/commands", &request, response),
+		Err(Error::Conflict(_))
 	));
 }
 
@@ -576,7 +607,124 @@ fn remote_retirement_keeps_its_type_and_discards_peer_text(#[case] path: &str) {
 	}))
 	.unwrap());
 	assert!(
-		matches!(classify_request(path, response), Err(Error::ProjectionRetired(message))
+		matches!(classify_request(path, &json!({}), response), Err(Error::ProjectionRetired(message))
 		if message == "the receiver's execution pin has been retired")
+	);
+}
+
+#[test]
+fn onward_delegation_refusal_keeps_its_type_and_discards_peer_text() {
+	use aidash_domain::coordination::{self, task::TaskRefusal};
+	use aidash_domain::federation::execution::{
+		Refusal, RemoteDelegationRefusal, UnrecordedDelegationStep,
+	};
+	use aidash_domain::tool::ReceiptRefusal;
+
+	let task_id = uuid::Uuid::from_u128(0x42);
+	let cases = [
+		(
+			RemoteDelegationRefusal::AdmissionUnanswered { task: task_id },
+			TaskRefusal::AdmissionUnanswered { task: task_id },
+		),
+		(
+			RemoteDelegationRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				step: UnrecordedDelegationStep::ActivationFailed,
+				target_refusal: Some(Refusal::CatalogApproval),
+			},
+			TaskRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				words: "the target Node admitted the task, but did not activate it: the target Node has no Catalog Approval for the agent or its dependencies".into(),
+			},
+		),
+		(
+			RemoteDelegationRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				step: UnrecordedDelegationStep::ActivationUnanswered,
+				target_refusal: None,
+			},
+			TaskRefusal::DelegationUnrecorded {
+				task: Some(task_id),
+				words: "the target Node admitted the task, and this Node could not confirm whether it activated it".into(),
+			},
+		),
+		(
+			RemoteDelegationRefusal::TargetRefused {
+				reason: Refusal::CatalogApproval,
+			},
+			TaskRefusal::TargetRefused(Refusal::CatalogApproval),
+		),
+	];
+
+	let delegate = json!({"operation": "delegate"});
+	for (wire, expected) in cases {
+		let mut response = reply(400);
+		response.body = Ok(serde_json::to_vec(&json!({
+			"code": "delegation_unrecorded",
+			"tool_refusal": true,
+			"error": "private home detail that must not cross nodes",
+			"delegation_refusal": wire,
+		}))
+		.unwrap());
+		let err = classify_request("/scoped/execution/commands", &delegate, response).unwrap_err();
+		match err {
+			Error::ToolRefused(boxed) => assert_eq!(
+				*boxed,
+				ReceiptRefusal::Coordination(coordination::Refusal::Task(expected)),
+			),
+			other => panic!("expected typed ToolRefused, got {other:?}"),
+		}
+	}
+
+	// Old workers decode only delegation_refusal. Keep the old closed wire
+	// shape, including the reason, and refine it only on the matching code.
+	use aidash_domain::agent_result::Explain;
+	use aidash_domain::federation::execution::ReceiverRefusal;
+	let child_goal = json!({"operation": "child_goal"});
+	let pinned = TaskRefusal::RemoteGoalPinned;
+	let wire = RemoteDelegationRefusal::from_task_refusal(&pinned).unwrap();
+	assert_eq!(
+		serde_json::to_value(&wire).unwrap(),
+		json!({"kind":"target_refused","reason":{"receiver_refused":{"code":"unclassified"}}})
+	);
+	let generic =
+		TaskRefusal::TargetRefused(Refusal::ReceiverRefused(ReceiverRefusal::Unclassified));
+	assert_eq!(wire.clone().into_task_refusal(), generic);
+	for (code, refusal, expected) in [
+		(pinned.explain().code().as_str(), wire.clone(), pinned),
+		("target_refused", wire, generic),
+		(
+			"remote_goal_pinned",
+			RemoteDelegationRefusal::OriginDiffers,
+			TaskRefusal::OriginDiffers,
+		),
+	] {
+		let mut response = reply(400);
+		response.body = Ok(serde_json::to_vec(&json!({
+			"code": code, "tool_refusal": true, "delegation_refusal": refusal,
+			"error": "private home detail",
+		}))
+		.unwrap());
+		assert!(matches!(
+			classify_request("/scoped/execution/commands", &child_goal, response),
+			Err(Error::ToolRefused(actual)) if actual == expected.refused()
+		));
+	}
+
+	// Sanitization check: arbitrary internal text inside DelegationUnrecorded
+	// never enters the wire type.
+	let sanitized =
+		RemoteDelegationRefusal::from_task_refusal(&TaskRefusal::DelegationUnrecorded {
+			task: Some(task_id),
+			words: "postgres://secret-internal-host/db".into(),
+		})
+		.unwrap();
+	assert_eq!(
+		sanitized,
+		RemoteDelegationRefusal::DelegationUnrecorded {
+			task: Some(task_id),
+			step: UnrecordedDelegationStep::RecordFailed,
+			target_refusal: None,
+		}
 	);
 }

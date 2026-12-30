@@ -1,4 +1,5 @@
 //! Ports describe atomic business operations, not database query syntax.
+pub mod app_pods;
 pub mod cache;
 pub mod lineage;
 pub mod reporting;
@@ -8,6 +9,38 @@ use crate::{OutsideTx, Result, authorization::Snapshot, outside_tx::Within};
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
+use std::sync::{Arc, Mutex};
+
+/// A repository callback returns only (). Take its typed value after the transaction commits.
+struct ScopeValue<T> {
+	value: Mutex<Option<T>>,
+	poisoned: &'static str,
+	missing: &'static str,
+}
+
+impl<T> ScopeValue<T> {
+	fn new(poisoned: &'static str, missing: &'static str) -> Arc<Self> {
+		Arc::new(Self {
+			value: Mutex::new(None),
+			poisoned,
+			missing,
+		})
+	}
+
+	fn store(&self, result: Result<T>) -> Result<()> {
+		let value = result?;
+		*self.value.lock().expect(self.poisoned) = Some(value);
+		Ok(())
+	}
+
+	fn take(&self) -> Result<T> {
+		self.value
+			.lock()
+			.expect(self.poisoned)
+			.take()
+			.ok_or_else(|| crate::Error::Internal(self.missing.into()))
+	}
+}
 
 /// A transaction keeps policy locks until commit or rollback on drop.
 /// Implementations must use the same transaction for the policy, its history,
@@ -224,6 +257,7 @@ pub trait VectorIndex: Send + Sync {
 	) -> Result<()>;
 	async fn query(
 		&self,
+		outside: &mut crate::OutsideTx,
 		config: &aidash_domain::semantic::VectorConfig,
 		collection: &str,
 		vector: &[f32],
@@ -233,6 +267,7 @@ pub trait VectorIndex: Send + Sync {
 	/// Whether every point in `ids` has a vector in `tenant`'s `collection`.
 	async fn present(
 		&self,
+		outside: &mut crate::OutsideTx,
 		config: &aidash_domain::semantic::VectorConfig,
 		collection: &str,
 		tenant: &str,
@@ -247,6 +282,7 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 	/// `None` excludes remote, service, maintenance, decision and Workbench Runs.
 	async fn connection_wait_policy(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &aidash_domain::Run,
 	) -> Result<Option<crate::connection_wait::Policy>> {
 		Ok(None)
@@ -258,6 +294,7 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 	}
 	async fn connection_request(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &aidash_domain::Run,
 		_prompt: &str,
 		_key: &str,
@@ -266,7 +303,11 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 			"this host does not implement the operation".into(),
 		))
 	}
-	async fn leased_run(&self, token: uuid::Uuid) -> Result<Option<aidash_domain::Run>>;
+	async fn leased_run(
+		&self,
+		outside: &mut crate::OutsideTx,
+		token: uuid::Uuid,
+	) -> Result<Option<aidash_domain::Run>>;
 	async fn save(
 		&self,
 		run: &aidash_domain::Run,

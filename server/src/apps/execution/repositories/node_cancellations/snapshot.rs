@@ -1,4 +1,5 @@
 //! Typed dependency selectors for the deletion transaction's immutable snapshot.
+use aidash_domain::capabilities::operations::OperationState;
 use reinhardt::query::{
 	Alias, BinOper, Expr, ExprTrait, Func, Query, SimpleExpr, types::PgBinOper,
 };
@@ -29,9 +30,11 @@ pub(super) fn unsafe_operation() -> SimpleExpr {
 		.is_null()
 		.and(boolean("effects_may_have_occurred", false));
 	Expr::col("state")
-		.is_in(["completed", "cancelled", "failed", "withdrawn"])
+		.is_in(OperationState::SETTLED.map(OperationState::as_str))
 		.and(stopped.clone().or(never_dispatched))
-		.or(Expr::col("state").eq("uncertain").and(stopped))
+		.or(Expr::col("state")
+			.eq(OperationState::Uncertain.as_str())
+			.and(stopped))
 		.not()
 }
 fn thread(table: &str, node: &str) -> SimpleExpr {

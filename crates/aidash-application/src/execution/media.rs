@@ -3,10 +3,11 @@ use crate::{
 	Error, Result,
 	ports::execution::{
 		HumanMediaBatch, MediaRequest,
-		media::{AuthorizedMediaScope, MediaAttachments},
+		media::{AuthorizedMediaScope, MediaAttachment, MediaAttachmentMeta, MediaAttachments},
 	},
 };
 use aidash_domain::{
+	capabilities::faults::PodFault,
 	media::{MediaLimits, MediaReference, ModelMedia, ThreadAttachmentSelection},
 	model::ModelConfig,
 	provider::{ContentPart, InputFormat, ModelContext, ModelRequest},
@@ -23,7 +24,10 @@ pub fn describes_instead(model: &ModelConfig, media_type: &str) -> bool {
 }
 
 /// Select the original format or a WAV rendition using the current route evidence.
-pub fn thread_attachment_wav(model: &ModelConfig, media_type: &str) -> Result<bool> {
+pub fn thread_attachment_wav(
+	model: &ModelConfig,
+	media_type: &str,
+) -> std::result::Result<bool, PodFault> {
 	if model.require_media_types([media_type]).is_ok()
 		&& ContentPart::modality_for_media_type(media_type).is_ok()
 	{
@@ -32,9 +36,9 @@ pub fn thread_attachment_wav(model: &ModelConfig, media_type: &str) -> Result<bo
 	if media_type.starts_with("audio/") && model.require_media_types(["audio/wav"]).is_ok() {
 		return Ok(true);
 	}
-	Err(Error::Invalid(format!(
-		"this model cannot read {media_type} through any current route"
-	)))
+	Err(PodFault::AttachmentNotModelInput {
+		media_type: media_type.into(),
+	})
 }
 
 /// A later selection can change the rendition after the earlier read was journaled.
@@ -338,9 +342,7 @@ pub async fn authorized<S: AuthorizedMediaScope + ?Sized>(
 	}
 	load(scope, thread, messages, model).await
 }
-fn original_handle(
-	meta: &crate::ports::execution::media::MediaAttachmentMeta,
-) -> aidash_domain::media::MediaHandle {
+fn original_handle(meta: &MediaAttachmentMeta) -> aidash_domain::media::MediaHandle {
 	aidash_domain::media::MediaHandle {
 		media_type: meta.media_type.clone(),
 		size_bytes: meta.size_bytes as u64,
@@ -357,13 +359,8 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 	model: &ModelConfig,
 ) -> Result<HumanMediaBatch> {
 	let mut parts = Vec::new();
-	let mut accepted_handles: Vec<(
-		i64,
-		Uuid,
-		crate::ports::execution::media::MediaAttachmentMeta,
-	)> = Vec::new();
-	let mut accepted: Vec<(i64, Uuid, crate::ports::execution::media::MediaAttachment)> =
-		Vec::new();
+	let mut accepted_handles: Vec<(i64, Uuid, MediaAttachmentMeta)> = Vec::new();
+	let mut accepted: Vec<(i64, Uuid, MediaAttachment)> = Vec::new();
 	let mut references = Vec::new();
 	// References to the attachments the model is not shown. They follow the
 	// media, whose labels and contents pair up with `references` by position.
@@ -379,11 +376,11 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 	let mut use_handles: Option<bool> = None;
 
 	for (seq, id) in messages {
-		let refer_meta = |meta: &crate::ports::execution::media::MediaAttachmentMeta| {
+		let refer_meta = |meta: &MediaAttachmentMeta| {
 			let (name, media_type) = (&meta.filename, &meta.media_type);
 			attachment_reference(model, *seq, meta.id, name, media_type, meta.size_bytes)
 		};
-		let refer = |file: &crate::ports::execution::media::MediaAttachment| {
+		let refer = |file: &MediaAttachment| {
 			let (name, media_type) = (&file.filename, &file.media_type);
 			attachment_reference(model, *seq, file.id, name, media_type, file.size_bytes)
 		};
@@ -508,13 +505,14 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			}
 			accepted.push((*seq, *id, attachment));
 		}
-		let mut choice = select_renditions(model, &accepted);
+		let mut choice = select_loaded_renditions(model, &accepted);
 		if choice.is_none() && through_seq.is_none() {
-			let (kept, left) = split_by_route(accepted, |media| select_renditions(model, media))
-				.ok_or_else(unavailable)?;
+			let (kept, left) =
+				split_by_route(accepted, |media| select_loaded_renditions(model, media))
+					.ok_or_else(unavailable)?;
 			notices.extend(left.iter().map(|(_, _, file)| refer(file)));
 			accepted = kept;
-			choice = select_renditions(model, &accepted);
+			choice = select_loaded_renditions(model, &accepted);
 		}
 		let Some(choice) = choice else {
 			accepted.truncate(old_len);
@@ -579,75 +577,53 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 
 fn select_renditions_meta(
 	model: &ModelConfig,
-	attachments: &[(
-		i64,
-		Uuid,
-		crate::ports::execution::media::MediaAttachmentMeta,
-	)],
+	attachments: &[(i64, Uuid, MediaAttachmentMeta)],
 ) -> Option<Vec<bool>> {
-	let convertible = |media_type: &str| {
-		media_type.starts_with("audio/") && !matches!(media_type, "audio/wav" | "audio/x-wav")
-	};
-	let candidates = attachments
-		.iter()
-		.map(|(_, _, attachment)| attachment.media_type.as_str())
-		.filter(|media_type| convertible(media_type));
-	conversion_plans(candidates)?
-		.into_iter()
-		.map(|converts| {
-			attachments
-				.iter()
-				.map(|(_, _, attachment)| converts.contains(attachment.media_type.as_str()))
-				.collect::<Vec<_>>()
-		})
-		.find(|wav| {
-			let formats = attachments
-				.iter()
-				.zip(wav)
-				.map(|((_, _, attachment), wav)| {
-					if *wav {
-						"audio/wav"
-					} else {
-						attachment.media_type.as_str()
-					}
-				});
-			model.require_media_types(formats).is_ok()
-		})
+	select_renditions(
+		model,
+		attachments
+			.iter()
+			.map(|(_, _, meta)| meta.media_type.as_str()),
+	)
 }
 
-/// Find one current route for the whole batch, preferring fewer conversions.
+fn select_loaded_renditions(
+	model: &ModelConfig,
+	attachments: &[(i64, Uuid, MediaAttachment)],
+) -> Option<Vec<bool>> {
+	select_renditions(
+		model,
+		attachments
+			.iter()
+			.map(|(_, _, file)| file.media_type.as_str()),
+	)
+}
+
 /// Which attachments to send as WAV, by index, so one current route accepts
 /// the whole batch with the fewest conversions.
-fn select_renditions(
+fn select_renditions<'a>(
 	model: &ModelConfig,
-	attachments: &[(i64, Uuid, crate::ports::execution::media::MediaAttachment)],
+	media_types: impl Iterator<Item = &'a str> + Clone,
 ) -> Option<Vec<bool>> {
 	let convertible = |media_type: &str| {
 		media_type.starts_with("audio/") && !matches!(media_type, "audio/wav" | "audio/x-wav")
 	};
-	let candidates = attachments
-		.iter()
-		.map(|(_, _, attachment)| attachment.media_type.as_str())
+	let candidates = media_types
+		.clone()
 		.filter(|media_type| convertible(media_type));
 	conversion_plans(candidates)?
 		.into_iter()
 		.map(|converts| {
-			attachments
-				.iter()
-				.map(|(_, _, attachment)| converts.contains(attachment.media_type.as_str()))
+			media_types
+				.clone()
+				.map(|media_type| converts.contains(media_type))
 				.collect::<Vec<_>>()
 		})
 		.find(|wav| {
-			let formats = attachments
-				.iter()
+			let formats = media_types
+				.clone()
 				.zip(wav)
-				.map(|((_, _, attachment), wav)| {
-					if *wav {
-						"audio/wav"
-					} else {
-						attachment.media_type.as_str()
-					}
-				});
+				.map(|(media_type, wav)| if *wav { "audio/wav" } else { media_type });
 			model.require_media_types(formats).is_ok()
 		})
 }
@@ -678,7 +654,7 @@ pub async fn selected(
 				|| matches!(selection, ModelMedia::PageImage(page)
 					if matches!( page.origin,aidash_domain::media::PageImageOrigin::Reference{..}))
 		}) {
-		scope.current_files().await?
+		scope.current_files(outside).await?
 	} else {
 		Vec::new()
 	};
@@ -762,7 +738,7 @@ pub async fn selected(
 				let readable = match &selection.origin {
 					ReferenceDocument { source, .. } => {
 						scope
-							.reference_document_readable(source, &selection.source_digest)
+							.reference_document_readable(outside, source, &selection.source_digest)
 							.await?
 					}
 					Drive { .. } | ThreadAttachment { .. } => true,
@@ -794,7 +770,7 @@ pub async fn selected(
 			}
 			ModelMedia::ThreadAttachment(selection) => {
 				let Some((filename, media_type, bytes)) =
-					scope.thread_attachment(selection).await?
+					scope.thread_attachment(outside, selection).await?
 				else {
 					parts.push(ContentPart::Text(format!(
 						"Thread Attachment unavailable: {} was deleted or is no longer accessible.",

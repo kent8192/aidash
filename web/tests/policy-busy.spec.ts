@@ -19,7 +19,8 @@ test("a refused policy change says so and offers a retry once its wait has passe
   await page.route("**/api/authorization/acme**", (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path !== "/api/authorization/acme") return route.fulfill({ json: [] });
-    if (route.request().method() === "POST") {
+    const replacing = route.request().method() === "POST";
+    if (replacing) {
       attempts += 1;
       if (attempts === 1)
         return route.fulfill({
@@ -32,6 +33,15 @@ test("a refused policy change says so and offers a retry once its wait has passe
     return route.fulfill({
       json: {
         revision,
+        ...(replacing && {
+          pending_transactions: [],
+          warnings: [
+            {
+              code: "no_administrator_group",
+              message: "No group can administer this Tenant.",
+            },
+          ],
+        }),
         bundle: {
           tenant: "acme",
           subjects: { alice: { kind: "user" } },
@@ -72,4 +82,10 @@ test("a refused policy change says so and offers a retry once its wait has passe
   await retry.click();
   await expect(dialog).toHaveCount(0);
   expect(attempts).toBe(2);
+  await expect(
+    authorization.getByRole("status").filter({
+      hasText:
+        "No group in this policy gives its members every Tenant administration action",
+    }),
+  ).toBeVisible();
 });

@@ -205,7 +205,7 @@ async fn apply(
 			if projection.tenant != input.tenant
 				|| installation.tenant != input.tenant
 				|| installation.active_revision != Some(projection.revision)
-				|| retained.entry != entry
+				|| !definitions::matches_retained_entry(&retained.entry, &entry)
 			{
 				return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 			}

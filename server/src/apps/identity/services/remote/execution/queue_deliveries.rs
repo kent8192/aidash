@@ -14,6 +14,7 @@ use aidash_domain::{
 use serde::Deserialize;
 use serde_json::json;
 pub(crate) const READ_OPERATION: &str = "queue_delivery_read";
+pub(crate) const ASK_OPERATION: &str = "queue_delivery_ask";
 pub(crate) const DECIDE_OPERATION: &str = "queue_delivery_decide";
 const MAX_EXPLANATION_CHARS: usize = 1024;
 const MAX_KEY_CHARS: usize = 512;
@@ -125,6 +126,9 @@ pub(crate) fn parse_decide_args(data: &Value) -> Result<DecideArgs> {
 
 fn parse_command(operation: &str, data: &Value) -> Result<ParsedCommand> {
 	match operation {
+		ASK_OPERATION => Err(crate::Error::ToolRefused(
+			aidash_domain::coordination::call::CallRefusal::CrossNodeUnsupported.refused(),
+		)),
 		READ_OPERATION => {
 			let raw: RawReadPayload = serde_json::from_value(data.clone())
 				.map_err(|error| crate::Error::Invalid(error.to_string()))?;

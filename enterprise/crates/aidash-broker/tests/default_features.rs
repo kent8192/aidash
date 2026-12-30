@@ -2,17 +2,6 @@
 //! never compile it: the default feature set is empty, and `test-support` is
 //! enabled only by test integration targets.
 
-#[cfg(not(feature = "test-support"))]
-#[test]
-fn the_default_build_compiles_no_upstream_origin_override() {
-	const {
-		assert!(
-			!cfg!(feature = "test-support"),
-			"the default build must not enable the test-only upstream origin override"
-		);
-	}
-}
-
 #[test]
 fn the_upstream_origin_override_is_not_a_default_feature() {
 	let manifest = include_str!("../Cargo.toml");

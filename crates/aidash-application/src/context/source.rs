@@ -62,15 +62,6 @@ pub struct FittedSources {
 	pub digest: String,
 }
 /// Whole attributed envelopes share one final budget. Mandatory receipts never silently drop.
-/// A caller with a projection-specific estimator should use `fit_with`.
-pub fn fit_contributions(
-	candidates: Vec<SourceCandidate>,
-	max_bytes: usize,
-) -> Result<FittedSources> {
-	fit_with(candidates, |items| {
-		Ok(serde_json::to_vec(items)?.len() <= max_bytes)
-	})
-}
 pub fn fit_with(
 	candidates: Vec<SourceCandidate>,
 	fits: impl Fn(&[SourceContribution]) -> Result<bool>,

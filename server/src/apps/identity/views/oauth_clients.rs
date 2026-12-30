@@ -3,12 +3,10 @@ use super::super::{
 	serializers::oauth_clients::{CeilingWrite, Write},
 	services::oauth_clients::Management,
 };
+use super::no_store_json as response;
 use crate::{authorization::identity::Actor, http::json::Json};
 use reinhardt::{Depends, Path, Response, delete, get, http::ViewResult, put};
 use uuid::Uuid;
-fn response<T: serde::Serialize>(result: crate::Result<T>) -> ViewResult<Response> {
-	crate::http::json(result).map(|response| response.with_header("Cache-Control", "no-store"))
-}
 #[get(
 	"/api/tenants/{tenant}/oauth-clients",
 	name = "oauth-clients-list",

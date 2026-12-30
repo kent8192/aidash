@@ -3,9 +3,10 @@ pub mod kube_transport;
 mod listener;
 pub mod telemetry;
 pub use api::{
-	BaseBlobControl, CapacityControl, ExecutionPodControl, ExternalAgentControl, GuestControl,
-	IsolatedControl, RunnerApi, TaskLayerControl, TaskPodControl,
+	AppPodControl, BaseBlobControl, CapacityControl, ExecutionPodControl, ExternalAgentControl,
+	GuestControl, IsolatedControl, RunnerApi, ScriptControl, TaskLayerControl, TaskPodControl,
 };
+pub use journal::postgres::{DbAuthMode, PostgresJournal, PostgresJournalConfig};
 pub use listener::{Auth, serve};
 
 use aidash_runner_protocol::{control::*, version::*};
@@ -18,10 +19,21 @@ use axum::{
 	routing::{get, post},
 };
 use serde::Serialize;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+	collections::HashMap,
+	sync::Arc,
+	time::{SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 
 const SANDBOX_TOOLS: &str = "/opt/aidash/aidash-sandbox-tools";
+
+fn now() -> f64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap_or_default()
+		.as_secs_f64()
+}
 
 #[derive(Serialize)]
 pub struct Handshake {
@@ -38,6 +50,14 @@ pub type Reply<T> = Result<T, Failure>;
 
 #[async_trait::async_trait]
 pub trait ControlPlane: Send + Sync {
+	fn is_leader(&self) -> bool {
+		true
+	}
+	/// Whether this replica may serve non-health requests for the currently
+	/// held lease epoch (hydrated, index/recovery reset, and lease valid).
+	fn is_serving(&self) -> bool {
+		self.is_leader()
+	}
 	async fn health(&self) -> Reply<RunnerHealth>;
 	async fn handshake(&self) -> Reply<Handshake>;
 	async fn activity(&self) -> Reply<Activity>;
@@ -93,14 +113,23 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 		.merge(api::external_agents(p.clone()))
 		.merge(api::base_blobs(p.clone()))
 		.merge(api::isolated(p.clone()))
+		.merge(api::scripts(p.clone()))
+		.merge(api::app_pods(p.clone()))
 		.merge(api::capacity(p))
 		.layer(DefaultBodyLimit::max(2 << 20))
 		.fallback(|| async { missing_route() })
-		.layer(axum::middleware::from_fn(boundary))
+		.layer(axum::middleware::from_fn_with_state(
+			plane.clone(),
+			boundary,
+		))
 		.with_state(plane)
 }
 
-async fn boundary(req: Request, next: axum::middleware::Next) -> Response {
+async fn boundary(
+	State(plane): State<Plane>,
+	req: Request,
+	next: axum::middleware::Next,
+) -> Response {
 	use tracing::Instrument;
 	let span = telemetry::request_span(req.headers());
 	// Drop of the Hyper service future only drops a JoinHandle. A partial body
@@ -111,15 +140,37 @@ async fn boundary(req: Request, next: axum::middleware::Next) -> Response {
 			let method = req.method().clone();
 			let path = req.uri().path().to_owned();
 			let id = req.headers().get("x-request-id").cloned();
+			use hyper::body::Body as _;
+			let has_body = !req.body().is_end_stream();
 			let access = req.extensions().get::<listener::Access>();
+			let health_probe = matches!(path.as_str(), "/v1/health" | "/v3/health");
 			let mut r = match access {
-				Some(a) if a.permits(&method, req.uri(), req.headers()) => next.run(req).await,
+				Some(a) if a.permits(&method, req.uri(), req.headers()) => {
+					if !health_probe && !plane.is_serving() {
+						refusal(
+							StatusCode::SERVICE_UNAVAILABLE,
+							ExecutionPodErrorCode::RunnerUnavailable,
+							"Runner replica is standby; leader lease not held or not ready to serve",
+						)
+						.into_response()
+					} else {
+						next.run(req).await
+					}
+				}
 				Some(listener::Access::Token(_)) => {
 					access_refused(StatusCode::UNAUTHORIZED).into_response()
 				}
 				_ => access_refused(StatusCode::FORBIDDEN).into_response(),
 			};
 			r = refusal::code_framework_errors(&method, r);
+			// Authentication and body extractors can reject a request before
+			// consuming it. Never offer that HTTP/1 connection for reuse.
+			if has_body && r.status().is_client_error() {
+				r.headers_mut().insert(
+					axum::http::header::CONNECTION,
+					axum::http::HeaderValue::from_static("close"),
+				);
+			}
 			if let Some(id) = id {
 				r.headers_mut().insert("x-request-id", id);
 			}
@@ -144,6 +195,7 @@ async fn boundary(req: Request, next: axum::middleware::Next) -> Response {
 mod admission;
 mod allocation;
 mod api;
+mod app_pod;
 mod base_transfer;
 mod controller;
 mod execution_pod;
@@ -152,6 +204,7 @@ mod guest;
 mod isolated;
 mod journal;
 mod refusal;
+mod script;
 mod task_pods;
 use aidash_runner_protocol::ExecutionPodErrorCode;
 pub use controller::Controller;

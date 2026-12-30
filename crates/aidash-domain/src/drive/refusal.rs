@@ -234,7 +234,8 @@ pub enum DriveRefusal {
 	ByproductMissing {
 		detail: String,
 	},
-	/// A Root Task may not complete while an exchanged file has no retained Drive copy.
+	/// Historical refusal from Roots that waited for an exchange copy. Kept
+	/// so recorded results remain readable after the ADR 0191 change.
 	ExchangeNotArchived {
 		job: Uuid,
 		detail: String,
@@ -333,7 +334,7 @@ impl Explain for DriveRefusal {
 				Explanation::new(
 					agent_code!("drive_byproduct_missing"),
 					statement!(
-						"A file the Task declares as a byproduct is not in the Node Drive. The Task and the file are quoted here."
+						"A required file in the Root Task's byproducts folder is missing or was not published by a Participant of the Task that requires it."
 					),
 					SameCall::MaySucceed,
 				),
@@ -343,7 +344,7 @@ impl Explain for DriveRefusal {
 				Explanation::new(
 					agent_code!("drive_exchange_not_archived"),
 					statement!(
-						"The file exchange Drive archive {job} has no retained copy of an exchanged file. The path and the job state are quoted here.",
+						"The file exchange Drive archive {job} has no retained copy of an exchanged file.",
 						job = *job
 					),
 					SameCall::MaySucceed,

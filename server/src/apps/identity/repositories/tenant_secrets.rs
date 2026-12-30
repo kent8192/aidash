@@ -10,6 +10,7 @@ use super::super::{
 	},
 	services::secret_authority::{Authority, Hold},
 };
+use super::run_scoped;
 use aidash_application::{
 	Error, Result,
 	tenant_secrets::{Claim, ClaimOutcome, RECONCILIATION_BATCH_SIZE, Repository},
@@ -43,27 +44,6 @@ fn contract(row: Record) -> Result<TenantSecret> {
 }
 fn failed(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	crate::Error::from(error.into()).into()
-}
-async fn run_scoped<T: Send + 'static>(
-	pool: &crate::database::native::Pool,
-	scope: aidash_application::tenancy::TenancyScope,
-	work: impl for<'t> FnOnce(
-		&'t mut crate::database::native::Transaction,
-	) -> futures_util::future::BoxFuture<'t, crate::Result<T>>
-	+ Send
-	+ 'static,
-) -> Result<T> {
-	let pool = pool.clone();
-	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-		Box::pin(async move {
-			pool.scoped_boxed(outside, &scope, move |tx, _within| work(tx))
-				.await
-		})
-	})
-	.await
-	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
-	output.apply_refusal_note();
-	output.value.map_err(Into::into)
 }
 async fn lock_claim(
 	tx: &mut dyn TransactionExecutor,
@@ -245,8 +225,10 @@ impl NativeRepository {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();
 		let value = value.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: DashboardIdentities -> tenant_secret_claims -> TenantSecrets ->
 				// what the check reads.
 				if let Some(authority) = &authority {
@@ -299,8 +281,10 @@ impl NativeRepository {
 		let event = event.to_owned();
 		let actor = actor.to_owned();
 		let setting_request = setting_request.map(|(id, name)| (id, name.to_owned()));
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				if let Some(authority) = &authority {
 					authority
 						.require_with(tx, Some(hold_change(&tenant, Some(value.id))))

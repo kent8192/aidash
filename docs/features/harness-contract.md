@@ -20,7 +20,6 @@ never reused, and a database that still stores either refuses the upgrade.
 
 ```json
 {
-  "schema_version": 1,
   "model": { "id": "model", "version": "1.0.0" },
   "instructions": "Research the working files.",
   "projection_version": "native",

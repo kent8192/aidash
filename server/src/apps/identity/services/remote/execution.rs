@@ -15,12 +15,14 @@ pub(crate) async fn binding(access: &mut Access, grant: Uuid) -> Result<Option<H
 }
 
 pub(crate) async fn message(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	actor: Actor,
 	(task, id): (Uuid, Uuid),
 	input: RemoteExecutionMessageInput,
 ) -> Result<RemoteExecutionMessageReceipt> {
 	aidash_application::authorization::home::message(
+		outside,
 		&crate::bootstrap::home_execution_repository(&f, actor),
 		task,
 		id,
@@ -32,6 +34,7 @@ pub(crate) async fn message(
 }
 
 pub(crate) async fn control(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	actor: Actor,
 	(task, id): (Uuid, Uuid),
@@ -48,6 +51,7 @@ pub(crate) async fn control(
 	// Resuming waits behind an Authority Change before its Visibility Epoch begins.
 	// Pausing and cancelling bypass that wait (ADR 0121).
 	aidash_application::authorization::home::control(
+		outside,
 		&crate::bootstrap::home_execution_repository(&f, actor),
 		task,
 		id,
@@ -59,12 +63,14 @@ pub(crate) async fn control(
 }
 
 pub(crate) async fn decline_call(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	actor: Actor,
 	(task, id): (Uuid, Uuid),
 	input: RemoteExecutionDeclineInput,
 ) -> Result<RemoteExecutionActivation> {
 	aidash_application::authorization::home::decline_call(
+		outside,
 		&crate::bootstrap::home_execution_repository(&f, actor),
 		task,
 		id,
@@ -94,6 +100,7 @@ pub(crate) async fn list(
 }
 
 pub(crate) async fn delegate(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &super::super::identity::SubjectIdentity,
 	task: Uuid,
@@ -102,6 +109,7 @@ pub(crate) async fn delegate(
 	selection: Option<&aidash_domain::TaskModel>,
 ) -> Result<crate::federation::Delegation> {
 	aidash_application::authorization::home::delegate_with_model(
+		outside,
 		&crate::bootstrap::home_execution_repository(f, Actor::Subject(identity.clone())),
 		task,
 		node,
@@ -114,11 +122,13 @@ pub(crate) async fn delegate(
 }
 
 pub(crate) async fn activate(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	actor: Actor,
 	(task, id): (Uuid, Uuid),
 ) -> Result<RemoteExecutionActivation> {
 	aidash_application::authorization::home::activate(
+		outside,
 		&crate::bootstrap::home_execution_repository(&f, actor),
 		task,
 		id,
@@ -130,12 +140,14 @@ pub(crate) async fn activate(
 
 /// The destination must verify this binding before creating its local Run.
 pub(crate) async fn activation_binding(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: VerifyInput,
 ) -> Result<Uuid> {
 	let node = &admitted.sender.to_string();
 	aidash_application::authorization::home::activation_binding(
+		outside,
 		&crate::bootstrap::peer_home_execution_repository(&f),
 		node,
 		input.grant_id,

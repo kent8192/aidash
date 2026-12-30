@@ -1,5 +1,6 @@
-//! Reads, prunes and deletes Task Layer volumes. The server keeps every copy;
-//! the Runner passes the bytes on and stores none (ADR 0217).
+//! Reads, prunes and deletes Pod-owned ephemeral Task Layer volumes (ADR 0278).
+//! Checkpoints stream directly from the live Execution Pod into `BlobStore`;
+//! standalone offline reader Pods are retired.
 use super::*;
 use aidash_runner_protocol::task::{
 	LayerRelease, Prune, PruneChunk, SnapshotRequest, SpaceRequest, Usage,
@@ -7,27 +8,11 @@ use aidash_runner_protocol::task::{
 use axum::body::{Body, Bytes};
 use futures::{StreamExt, stream};
 use k8s_openapi::api::core::v1::PersistentVolumeClaim;
-use tokio::{
-	sync::{OwnedMutexGuard, mpsc, oneshot},
-	time::{Instant, sleep},
-};
+use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument;
 
 const HELPER: &str = "/opt/aidash/aidash-pod-helper";
-/// Labels a reader Pod with its Layer.
-const READER: &str = "aidash.run/checkpoint";
-/// An empty tar archive, as the helper writes it.
-const EMPTY_ARCHIVE: usize = 10240;
 const COPY_LIMIT: Duration = Duration::from_secs(1800);
-const READER_START_LIMIT: Duration = Duration::from_secs(120);
-/// A reader must start its helper this soon after the claim was checked.
-const READER_EXEC_SECONDS: u64 = 60;
-/// How long a request waits for the one that reads or prunes the same Layer.
-const READER_WAIT: Duration = Duration::from_secs(5);
-
-fn reader_name(layer: &str) -> String {
-	format!("layer-read-{layer}")
-}
 
 fn deletion_pending() -> Failure {
 	refusal(
@@ -35,22 +20,6 @@ fn deletion_pending() -> Failure {
 		Code::PurgeUnconfirmed,
 		"Task Layer claim deletion is pending",
 	)
-}
-
-/// No Pod has mounted this claim yet, so there is nothing to read.
-fn never_bound(claim: &PersistentVolumeClaim) -> bool {
-	let bound = claim
-		.spec
-		.as_ref()
-		.and_then(|spec| spec.volume_name.as_deref())
-		.is_some_and(|name| !name.is_empty())
-		|| claim
-			.metadata
-			.annotations
-			.as_ref()
-			.is_some_and(|a| a.contains_key("pv.kubernetes.io/bind-completed"));
-	let phase = claim.status.as_ref().and_then(|s| s.phase.as_deref());
-	!bound && phase == Some("Pending")
 }
 
 /// Fail unless the exec is known to have succeeded.
@@ -68,49 +37,23 @@ fn succeeded(outcome: Outcome, stderr: &[u8]) -> Reply<()> {
 	Err(unavailable())
 }
 
-/// A trusted Pod on an otherwise unused Task Layer volume.
-struct Reader {
-	name: String,
-	uid: String,
-	placement: String,
-}
-impl Reader {
-	fn exec(&self, action: &str, input: Vec<u8>) -> Exec {
-		Exec {
-			pod: self.name.clone(),
-			container: "reader".into(),
-			command: vec![
-				HELPER.into(),
-				"checkpoint".into(),
-				action.into(),
-				self.placement.clone(),
-				(now() + READER_EXEC_SECONDS).to_string(),
-			],
-			input,
-			cap: 4096,
-			deadline: COPY_LIMIT,
-		}
-	}
-}
-
 impl Controller {
-	/// Let one request at a time use the reader of a Layer, from its checks to
-	/// the end of the reader. Taken before `execution_lock`.
-	async fn use_reader(&self, p: &V) -> Reply<OwnedMutexGuard<()>> {
-		let lock = self.session_lock(format!("layer:{}", id(&p["layer_id"])?))?;
-		tokio::time::timeout(READER_WAIT, lock.lock_owned())
-			.await
-			.map_err(|_| unavailable())
-	}
-
-	/// Stream the Task Layer as a tar archive. Every refusal comes before the
-	/// first byte, and a copy that breaks off later breaks the body too.
+	/// Stream the Task Layer as a tar archive directly from its live Execution Pod.
+	/// Every refusal comes before the first byte, and a copy that breaks off
+	/// later breaks the body too.
 	pub(crate) async fn copy_layer(
 		&self,
 		task: Uuid,
 		request: TaskRequest<SnapshotRequest>,
 	) -> Reply<Body> {
 		let p = accept(task, &request)?;
+		let is_final = matches!(
+			&request.request,
+			SnapshotRequest::Layer {
+				checkpoint: aidash_runner_protocol::task::Checkpoint::Final(_),
+				..
+			}
+		);
 		if let SnapshotRequest::Layer {
 			task_generation, ..
 		} = &request.request
@@ -121,57 +64,50 @@ impl Controller {
 		let (SnapshotRequest::Layer { claim_uid, .. } | SnapshotRequest::Stint { claim_uid, .. }) =
 			&request.request;
 		let lease = request.lease_expires_at;
-		let reading = self.use_reader(&p).await?;
 		self.refuse_retired(&p)?;
 		let (pod, claim) = self.held(&p).await?;
-		let claim = claim
-			.filter(|claim| {
-				claim.metadata.deletion_timestamp.is_none()
-					&& (claim_uid.is_none() || claim.metadata.uid == *claim_uid)
-			})
+		let pod = pod
+			.filter(|pod| !live::ended(pod) && pod.metadata.deletion_timestamp.is_none())
 			.ok_or_else(live::layer_gone)?;
-		live::check_claim(&p, &claim)?;
-		self.refuse_other_writers(&p).await?;
-		let running = pod
-			.filter(|pod| !live::ended(pod))
-			.map(|pod| live::effective(&pod, &p))
-			.transpose()?;
-		if never_bound(&claim) {
-			// A Pod may have bound the claim since it was read. An unbound one
-			// holds no files, and `stale` makes the server ask again.
-			let (_, held) = self.held(&p).await?;
-			still_granted(lease)?;
-			if !held
-				.is_some_and(|held| held.metadata.uid == claim.metadata.uid && never_bound(&held))
-			{
-				return Err(stale());
+		let mounted_uid = live::ephemeral_claim_uid(&pod, claim.as_ref());
+		if let Some(claim) = &claim {
+			if claim.metadata.deletion_timestamp.is_some() {
+				return Err(live::layer_gone());
 			}
-			return Ok(Body::from(vec![0; EMPTY_ARCHIVE]));
+			live::check_claim(&p, claim)?;
+			self.check_volume(claim).await?;
 		}
-		self.check_volume(&claim).await?;
+		if mounted_uid.is_none() || (claim_uid.is_some() && mounted_uid != *claim_uid) {
+			return Err(live::layer_gone());
+		}
+		self.refuse_other_writers(&p).await?;
+		let placement = live::effective(&pod, &p)?;
+		let pod_name = name(&p);
+		let pod_uid = pod.metadata.uid.as_deref().ok_or_else(unavailable)?;
+		let scope = self.execution_scope(&json!({"placement": placement}))?;
+		if is_final {
+			// Freeze new command admission and stop any active guest writers
+			// while retaining the owning Pod so the final checkpoint captures a
+			// quiescent filesystem before StopPod deletes the ephemeral volume
+			// (ADR 0278).
+			let slots = self.space_record(&p)?["command_slots"]
+				.as_u64()
+				.unwrap_or(32);
+			scope.close_command_admission(&pod_name, pod_uid).await?;
+			self.allow_commands(&pod_name, pod_uid, false, slots)
+				.await?;
+			scope
+				.quiesce_active_commands(&pod_name, pod_uid, &placement)
+				.await?;
+			still_granted(&p, lease)?;
+		}
+		self.renew_lease(&p, lease.unsigned_abs()).await?;
 
 		let (to, mut chunks) = mpsc::channel(4);
 		let (settled, outcome) = oneshot::channel();
-		let controller = self.clone();
-		// A copy that runs in the Task Pod needs no reader.
-		let reading = running.is_none().then_some(reading);
-		let running = match running {
-			Some(placement) => {
-				self.renew_lease(&p, lease.unsigned_abs()).await?;
-				Some(self.execution_scope(&json!({"placement":placement}))?)
-			}
-			None => None,
-		};
-		// Owns the exec and its reader Pod, so that both end also when the
-		// server hangs up.
 		tokio::spawn(
 			async move {
-				let result = if let Some(scope) = running {
-					scope.copy_running(&p, to).await
-				} else {
-					controller.copy_offline(&p, &claim, lease, to).await
-				};
-				drop(reading);
+				let result = scope.copy_running(&p, to).await;
 				let _ = settled.send(result);
 			}
 			.in_current_span(),
@@ -214,24 +150,8 @@ impl Controller {
 		succeeded(done.outcome, &done.stderr.data)
 	}
 
-	async fn copy_offline(
-		&self,
-		p: &V,
-		claim: &PersistentVolumeClaim,
-		lease: i64,
-		to: mpsc::Sender<Bytes>,
-	) -> Reply<()> {
-		let reader = self.start_reader(p, claim, lease).await?;
-		let done = self
-			.kube
-			.exec_output(reader.exec("read-layer", vec![]), to)
-			.await;
-		self.end_reader(&reader).await;
-		succeeded(done.outcome, &done.stderr.data)
-	}
-
-	/// The bytes a Task Layer holds, read in its Pod or, when none runs, in a
-	/// reader of its own.
+	/// The bytes a Task Layer holds, read from its live Execution Pod.
+	/// Without a live Pod, no Pod-owned ephemeral volume exists (ADR 0278).
 	pub(crate) async fn used_storage(
 		&self,
 		task: Uuid,
@@ -241,29 +161,12 @@ impl Controller {
 		bound::same_space(&call)?;
 		self.refuse_retired(&p)?;
 		self.require_admission()?;
-		let lease = call.lease_expires_at;
-		let (pod, claim) = self.held(&p).await?;
+		let (pod, _) = self.held(&p).await?;
 		if pod.is_some_and(|pod| !live::ended(&pod)) {
 			let (at, request) = self.bind(task, call, Gate::Admission).await?;
 			return at.files("usage", &request).await;
 		}
-		let claim = claim.filter(|claim| claim.metadata.deletion_timestamp.is_none());
-		let Some(claim) = claim else {
-			return Ok(Usage { bytes: 0 });
-		};
-		live::check_claim(&p, &claim)?;
-		if never_bound(&claim) {
-			return Ok(Usage { bytes: 0 });
-		}
-		self.refuse_other_writers(&p).await?;
-		self.check_volume(&claim).await?;
-		// A measurement never breaks off the copy another request makes.
-		let _reading = self.use_reader(&p).await?;
-		let reader = self.start_reader(&p, &claim, lease).await?;
-		let done = self.kube.exec(reader.exec("usage-layer", vec![])).await;
-		self.end_reader(&reader).await;
-		succeeded(done.outcome, &done.stderr.data)?;
-		serde_json::from_slice(&done.stdout.data).map_err(|_| unavailable())
+		Ok(Usage { bytes: 0 })
 	}
 
 	/// The claim is bound to a volume that names it back.
@@ -298,167 +201,8 @@ impl Controller {
 		Ok(())
 	}
 
-	/// Mount an unused volume in a trusted Pod and wait until it runs. The caller
-	/// holds `use_reader`. A new Pod of the Layer removes the reader first, so a
-	/// read never sees what that Pod writes.
-	async fn start_reader(
-		&self,
-		p: &V,
-		claim: &PersistentVolumeClaim,
-		lease: i64,
-	) -> Reply<Reader> {
-		let reader = {
-			let _lock = self.execution_lock.lock().await;
-			still_granted(lease)?;
-			let (pod, held) = self.held(p).await?;
-			if pod.is_some_and(|pod| !live::ended(&pod)) {
-				return Err(stale());
-			}
-			let held = held.ok_or_else(live::layer_gone)?;
-			if held.metadata.uid != claim.metadata.uid {
-				return Err(live::layer_gone());
-			}
-			live::check_claim(p, &held)?;
-			self.refuse_other_writers(p).await?;
-			self.create_reader(p, false).await?
-		};
-		self.ready_reader(reader, claim).await
-	}
-
-	/// Create the reader of a Layer, instead of one that an ended Runner left
-	/// behind. Runs under `use_reader` and `execution_lock`.
-	async fn create_reader(&self, p: &V, writable: bool) -> Reply<Reader> {
-		if !self.admitted() {
-			return Err(unavailable());
-		}
-		let layer = id(&p["layer_id"])?;
-		self.remove_reader(layer).await?;
-		let name = reader_name(layer);
-		let placement = p.to_string();
-		let capabilities = if writable {
-			json!(["DAC_OVERRIDE", "FOWNER"])
-		} else {
-			json!(["DAC_READ_SEARCH"])
-		};
-		let config = |key: &str, empty: V| self.config.get(key).cloned().unwrap_or(empty);
-		let pod = json!({
-			"apiVersion": "v1",
-			"kind": "Pod",
-			"metadata": {
-				"name": name.as_str(),
-				"labels": {"aidash-sandbox": "true", READER: layer},
-				"annotations": {live::PLACEMENT: placement.as_str()},
-			},
-			"spec": {
-				"runtimeClassName": self.config["runtime_class"].as_str().unwrap_or("runsc"),
-				"restartPolicy": "Never",
-				"activeDeadlineSeconds": 1860,
-				"terminationGracePeriodSeconds": 1,
-				"automountServiceAccountToken": false,
-				"nodeSelector": config("node_selector", json!({})),
-				"tolerations": config("tolerations", json!([])),
-				"volumes": [{
-					"name": "layer",
-					"persistentVolumeClaim": {"claimName": live::claim_name(layer)},
-				}],
-				"containers": [{
-					"name": "reader",
-					"image": self.config["helper_image"].as_str().ok_or_else(unavailable)?,
-					"command": [HELPER, "checkpoint", "wait", "1850"],
-					"env": [{"name": "AIDASH_CHECKPOINT_PLACEMENT", "value": placement.as_str()}],
-					"resources": {"limits": {"cpu": "250m", "memory": "128Mi"}},
-					"securityContext": {
-						"runAsUser": 0,
-						"readOnlyRootFilesystem": true,
-						"allowPrivilegeEscalation": false,
-						"capabilities": {"drop": ["ALL"], "add": capabilities},
-					},
-					"volumeMounts": [{
-						"name": "layer",
-						"mountPath": "/task-layer",
-						"readOnly": !writable,
-					}],
-				}],
-			},
-		});
-		let created = self
-			.kube
-			.create(&serde_json::from_value(pod).map_err(|_| bad())?)
-			.await
-			.map_err(|_| unavailable())?;
-		Ok(Reader {
-			name,
-			uid: created.metadata.uid.ok_or_else(unavailable)?,
-			placement,
-		})
-	}
-
-	/// The reader once it runs. One that does not is removed.
-	async fn ready_reader(&self, reader: Reader, claim: &PersistentVolumeClaim) -> Reply<Reader> {
-		if let Err(error) = self.await_reader(&reader, claim).await {
-			self.end_reader(&reader).await;
-			return Err(error);
-		}
-		Ok(reader)
-	}
-
-	/// Wait until the reader runs, then prove that it mounted the checked claim.
-	async fn await_reader(&self, reader: &Reader, claim: &PersistentVolumeClaim) -> Reply<()> {
-		let deadline = Instant::now() + READER_START_LIMIT;
-		loop {
-			let pod = self
-				.kube
-				.get(&reader.name)
-				.await
-				.map_err(|_| unavailable())?
-				.filter(|pod| pod.metadata.uid.as_ref() == Some(&reader.uid) && !live::ended(pod))
-				.ok_or_else(unavailable)?;
-			let ready = pod
-				.status
-				.iter()
-				.flat_map(|status| status.conditions.iter().flatten())
-				.any(|c| c.type_ == "Ready" && c.status == "True");
-			if ready {
-				break;
-			}
-			if Instant::now() >= deadline {
-				return Err(unavailable());
-			}
-			sleep(Duration::from_millis(200)).await;
-		}
-		let name = claim.metadata.name.as_deref().ok_or_else(unavailable)?;
-		let mounted = self.kube.get_claim(name).await.map_err(|_| unavailable())?;
-		if mounted.and_then(|held| held.metadata.uid) != claim.metadata.uid {
-			return Err(live::layer_gone());
-		}
-		Ok(())
-	}
-
-	/// Best effort: `sweep_readers`, the next reader or the release of the Layer
-	/// removes one that stays.
-	async fn end_reader(&self, reader: &Reader) {
-		if let Err(error) = self
-			.kube
-			.delete(&reader.name, &reader.uid, Duration::from_secs(60))
-			.await
-		{
-			tracing::warn!(%error, pod = reader.name, "Task Layer reader left behind");
-		}
-	}
-
-	pub(super) async fn remove_reader(&self, layer: &str) -> Reply<()> {
-		let name = reader_name(layer);
-		if let Some(old) = self.kube.get(&name).await.map_err(|_| unavailable())? {
-			let uid = old.metadata.uid.ok_or_else(unavailable)?;
-			self.kube
-				.delete(&name, &uid, Duration::from_secs(60))
-				.await
-				.map_err(|_| unavailable())?;
-		}
-		Ok(())
-	}
-
-	/// Delete the claim the server names. False when it is already gone.
+	/// Ensure the Pod-owned ephemeral volume (and any ended Pod holding it) is
+	/// deleted. Returns `false` when already gone (ADR 0278).
 	pub(crate) async fn release_layer(
 		&self,
 		task: Uuid,
@@ -473,80 +217,118 @@ impl Controller {
 			return Err(stale());
 		}
 		self.refuse_retired(&p)?;
-		let layer = id(&p["layer_id"])?;
-		let claim = live::claim_name(layer);
-		let Some(uid) = self
-			.delete_layer_claim(
+		let pod_name = name(&p);
+		let claim_name = live::claim_name(&pod_name);
+		let (deleted_pod, claim_uid) = self
+			.delete_layer_volume(
 				&p,
-				&claim,
+				&pod_name,
+				&claim_name,
 				named.claim_uid.as_deref(),
 				request.lease_expires_at,
 			)
-			.await?
-		else {
-			return Ok(false);
-		};
-		if !self.claim_gone(&claim, &uid, CLAIM_WAIT).await {
-			return Err(deletion_pending());
-		}
-		Ok(true)
-	}
-
-	/// Delete the readers no request uses any more, such as one whose deletion
-	/// failed. A reader in use holds the lock of its Layer.
-	pub(super) async fn sweep_readers(&self) -> Reply<()> {
-		let readers = self.kube.list(READER).await.map_err(|_| unavailable())?;
-		for reader in readers {
-			let Some(layer) = live::label(&reader.metadata, READER) else {
-				continue;
-			};
-			let lock = self.session_lock(format!("layer:{layer}"))?;
-			let Ok(_unused) = lock.try_lock() else {
-				continue;
-			};
-			let (Some(name), Some(uid)) = (&reader.metadata.name, &reader.metadata.uid) else {
-				continue;
-			};
-			// Shorter than `READER_WAIT`, so the next request only waits.
-			if let Err(error) = self.kube.delete(name, uid, Duration::from_secs(3)).await {
-				tracing::warn!(%error, pod = name, "Task Layer reader left behind");
+			.await?;
+		if let Some(uid) = claim_uid {
+			if !self.claim_gone(&claim_name, &uid, CLAIM_WAIT).await {
+				return Err(deletion_pending());
 			}
+			return Ok(true);
 		}
-		Ok(())
+		Ok(deleted_pod)
 	}
 
-	/// Whether any Pod still runs on the volume, labelled as this Layer's or not.
-	pub(super) async fn layer_mounted(&self, layer: &str) -> Reply<bool> {
-		let claim = live::claim_name(layer);
+	/// Whether any live Pod still runs on the volume, labelled as this Layer's or not.
+	pub(super) async fn layer_mounted(&self, pod_name: &str, layer: &str) -> Reply<bool> {
+		let claim = live::claim_name(pod_name);
 		let pods = self.kube.list("").await.map_err(|_| unavailable())?;
 		Ok(pods.iter().filter(|pod| !live::ended(pod)).any(|pod| {
 			live::mounts(pod, &claim) || live::label(&pod.metadata, live::LAYER) == Some(layer)
 		}))
 	}
 
-	/// The UID of the claim whose deletion began, if the named one is there.
-	async fn delete_layer_claim(
+	/// Delete any lingering ended Pod and its Pod-owned CSI ephemeral claim.
+	/// Refuses while a live Pod still mounts the volume.
+	async fn delete_layer_volume(
 		&self,
 		p: &V,
-		name: &str,
+		pod_name: &str,
+		claim_name: &str,
 		named: Option<&str>,
 		lease: i64,
-	) -> Reply<Option<String>> {
+	) -> Reply<(bool, Option<String>)> {
 		let _lock = self.execution_lock.lock().await;
-		still_granted(lease)?;
+		still_granted(p, lease)?;
 		// A later generation may have started while this request waited.
 		self.refuse_replaced(p).await?;
-		let Some(claim) = self.kube.get_claim(name).await.map_err(|_| unavailable())? else {
-			return Ok(None);
+		let pod = self.kube.get(pod_name).await.map_err(|_| unavailable())?;
+		let claim = self
+			.kube
+			.get_claim(claim_name)
+			.await
+			.map_err(|_| unavailable())?;
+		if let Some(expected) = named {
+			match &claim {
+				Some(c) => {
+					let current_uid = c.metadata.uid.as_deref().filter(|u| !u.is_empty());
+					let Some(current_uid) = current_uid else {
+						// Never treat a claim with a missing/empty UID as gone.
+						return if c.metadata.deletion_timestamp.is_some() {
+							Err(deletion_pending())
+						} else {
+							Err(unavailable())
+						};
+					};
+					if current_uid != expected {
+						return Ok((false, None));
+					}
+				}
+				None => {
+					let current_uid = pod
+						.as_ref()
+						.and_then(|p| live::ephemeral_claim_uid(p, None));
+					if current_uid.as_deref() != Some(expected) {
+						return Ok((false, None));
+					}
+				}
+			}
+		}
+		let mut deleted_pod = false;
+		if let Some(pod) = pod {
+			if !live::ended(&pod) {
+				return Err(refusal(
+					StatusCode::CONFLICT,
+					Code::PurgeUnconfirmed,
+					"Task Layer volume is still mounted",
+				));
+			}
+			let recorded = live::placement(&pod)
+				.filter(|held| live::same_incarnation(held, p))
+				.ok_or_else(stale)?;
+			let body =
+				json!({"placement": recorded, "pod_uid": pod.metadata.uid, "reason": "pod_lost"});
+			self.execution_scope(&body)?.stop_pod(&body).await?;
+			deleted_pod = true;
+		}
+		let Some(claim) = self
+			.kube
+			.get_claim(claim_name)
+			.await
+			.map_err(|_| unavailable())?
+		else {
+			return Ok((deleted_pod, None));
 		};
-		let uid = claim.metadata.uid.clone().ok_or_else(unavailable)?;
+		let uid = claim
+			.metadata
+			.uid
+			.clone()
+			.filter(|uid| !uid.is_empty())
+			.ok_or_else(unavailable)?;
 		if named.is_some_and(|named| named != uid) {
-			return Ok(None);
+			return Ok((deleted_pod, None));
 		}
 		live::check_claim(p, &claim)?;
 		let layer = id(&p["layer_id"])?;
-		self.remove_reader(layer).await?;
-		if self.layer_mounted(layer).await? {
+		if self.layer_mounted(pod_name, layer).await? {
 			return Err(refusal(
 				StatusCode::CONFLICT,
 				Code::PurgeUnconfirmed,
@@ -574,19 +356,20 @@ impl Controller {
 		}
 		if claim.metadata.deletion_timestamp.is_none() {
 			// Removing the reader can outlast the lease.
-			still_granted(lease)?;
+			still_granted(p, lease)?;
 			// `execution_lock` is held, so an API that does not answer must not
 			// keep every other Pod waiting.
-			tokio::time::timeout(CLAIM_WAIT, self.kube.delete_claim(name, &uid))
+			tokio::time::timeout(CLAIM_WAIT, self.kube.delete_claim(claim_name, &uid))
 				.await
 				.map_err(|_| deletion_pending())?
 				.map_err(|_| unavailable())?;
 		}
-		Ok(Some(uid))
+		Ok((deleted_pod, Some(uid)))
 	}
 
-	/// Remove from an unused volume what the Space Base already holds, or tell
-	/// the server whether the volume is really missing.
+	/// Confirm whether the Pod-owned ephemeral volume is missing, or prune
+	/// duplicated base files inside the live Execution Pod (no offline reader
+	/// Pods under ADR 0278).
 	pub(crate) async fn prune_layer(&self, task: Uuid, request: TaskRequest<Prune>) -> Reply<bool> {
 		let p = accept(task, &request)?;
 		self.refuse_retired(&p)?;
@@ -595,14 +378,13 @@ impl Controller {
 			(None, true) => None,
 			_ => return Err(bad()),
 		};
-		let _reading = self.use_reader(&p).await?;
 		let _lock = self.execution_lock.lock().await;
-		still_granted(request.lease_expires_at)?;
+		still_granted(&p, request.lease_expires_at)?;
 		// A later generation may have started while this request waited.
 		self.refuse_replaced(&p).await?;
-		let (_, claim) = self.held(&p).await?;
-		let claim = claim
-			.filter(|claim| claim.metadata.deletion_timestamp.is_none())
+		let (pod, claim) = self.held(&p).await?;
+		let pod = pod
+			.filter(|pod| !live::ended(pod) && pod.metadata.deletion_timestamp.is_none())
 			.ok_or_else(live::layer_gone)?;
 		let Some(digest) = digest else {
 			return Err(refusal(
@@ -611,27 +393,41 @@ impl Controller {
 				"Task Layer volume exists",
 			));
 		};
-		live::check_claim(&p, &claim)?;
-		let layer = id(&p["layer_id"])?;
-		self.remove_reader(layer).await?;
-		if self.layer_mounted(layer).await? {
-			return Err(stale());
+		if let Some(claim) = &claim {
+			if claim.metadata.deletion_timestamp.is_some() {
+				return Err(live::layer_gone());
+			}
+			live::check_claim(&p, claim)?;
+			self.check_volume(claim).await?;
 		}
-		// The list was computed from the files this incarnation left on this
-		// claim. `refuse_replaced` refused it if a newer one followed.
+		let mounted_uid = live::ephemeral_claim_uid(&pod, claim.as_ref());
 		let ran = &self.space_record(&p)?["claim_uid"];
-		if ran.is_null() || *ran != json!(claim.metadata.uid) {
+		if ran.is_null() || *ran != json!(mounted_uid) {
 			return Err(live::unconfirmed_volume(
 				"This Pod did not mount the Task Layer volume",
 			));
 		}
-		self.check_volume(&claim).await?;
 		let staged = base_transfer::staging(&self.root, id(&p["scratch_space_id"])?)?;
 		let input = fs::read(staged.join(base_transfer::digest(&digest)?)).map_err(|_| bad())?;
-		let reader = self.create_reader(&p, true).await?;
-		let reader = self.ready_reader(reader, &claim).await?;
-		let done = self.kube.exec(reader.exec("prune-layer", input)).await;
-		self.end_reader(&reader).await;
+		self.renew_lease(&p, request.lease_expires_at.unsigned_abs())
+			.await?;
+		let placement = live::effective(&pod, &p)?;
+		let scope = self.execution_scope(&json!({"placement": placement}))?;
+		let done = self
+			.kube
+			.exec(Exec {
+				pod: name(&p),
+				container: "execution".into(),
+				command: scope.fence_exec(vec![
+					HELPER.into(),
+					"checkpoint".into(),
+					"prune-layer".into(),
+				])?,
+				input,
+				cap: 4096,
+				deadline: COPY_LIMIT,
+			})
+			.await;
 		succeeded(done.outcome, &done.stderr.data)?;
 		Ok(true)
 	}

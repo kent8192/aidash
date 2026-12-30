@@ -143,6 +143,8 @@ pub enum TeamNotice {
 	PlanTaskFinished {
 		name: String,
 	},
+	/// The team placed directly on the Card settled.
+	RootTeamFinished,
 	/// A wait for a Task Pod that cannot end by itself. The reason is quoted.
 	PodCapacityStuck {
 		task: Uuid,
@@ -272,7 +274,9 @@ impl Notify for TeamNotice {
 			),
 			Self::PlanProposed { proposal, from } => about(
 				agent_code!("task_plan_proposed"),
-				statement!("A Task Plan proposal was made. Its reason follows this notice."),
+				statement!(
+					"A legacy Task Plan proposal has no Conductor Request ID. Adopt it with task_plan_apply or reject it with task_plan_reject. Use the proposal field and follow the tool schema. Do not use request_reply or resolves."
+				),
 				json!({"proposal": proposal, "from": from}),
 			),
 			Self::TopologyRequested {
@@ -281,7 +285,15 @@ impl Notify for TeamNotice {
 				item,
 			} => about(
 				agent_code!("topology_requested"),
-				statement!("A Topology Request was made. Its reason follows this notice."),
+				if item.is_some() {
+					statement!(
+						"This legacy Work Queue notice opened no Conductor Request. Do not use request_reply or resolves. A topology_apply change affects later items. This item keeps its pinned Topology. There is no direct reply to its Participant."
+					)
+				} else {
+					statement!(
+						"This legacy notice opened no Conductor Request. Do not use request_reply or resolves. For a warranted change, use topology_apply with the message ID as request. Otherwise there is no direct reply. A new work_handoff reaches only Entry Points."
+					)
+				},
 				json!({"message": message, "from": from, "item": item}),
 			),
 			Self::ConductorAsked {
@@ -407,6 +419,10 @@ impl Notify for TeamNotice {
 				agent_code!("plan_task_finished"),
 				statement!("The planned Task named here finished."),
 				json!({"task": name}),
+			),
+			Self::RootTeamFinished => AgentNotice::new(
+				agent_code!("root_team_finished"),
+				statement!("The team of this Thread finished its work."),
 			),
 			Self::ThreadAttachments { files } => about(
 				agent_code!("thread_attachments"),

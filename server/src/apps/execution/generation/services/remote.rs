@@ -69,12 +69,17 @@ pub(crate) async fn reserve(
 	.map_err(SettlementError::into_error)
 }
 /// Called only by the bound dispatcher's authenticated finalization path.
-pub(crate) async fn finalize(store: &Store, usage: &Usage, result: &Finalization) -> Result<()> {
+pub(crate) async fn finalize(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	usage: &Usage,
+	result: &Finalization,
+) -> Result<()> {
 	aidash_application::generation::settlement::finalize(
 		&crate::bootstrap::generation_settlement_repository(
 			store,
 			store
-				.remote_tenancy(usage.admission_id, usage.grant_id)
+				.remote_tenancy(outside, usage.admission_id, usage.grant_id)
 				.await?,
 		),
 		usage,

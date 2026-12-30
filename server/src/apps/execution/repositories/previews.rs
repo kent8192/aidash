@@ -5,7 +5,6 @@ use crate::{
 	apps::identity::services::identity::SubjectIdentity, authorization::access::Access,
 	store::Store,
 };
-use aidash_application::ports::authorization::ExecutionGrantRepository as _;
 use aidash_application::preview::{
 	self as application, Exchange, HandoverScreen, Page, Preview, TicketIssue,
 };
@@ -109,7 +108,6 @@ pub(crate) async fn peer_run_admission(
 /// The ticket use case's authority and transaction.
 pub(crate) struct Scope<'a> {
 	pub access: &'a mut Access,
-	pub store: &'a Store,
 	pub domain: Option<&'a str>,
 	pub public_port: Option<u16>,
 	pub origin: &'a str,
@@ -196,10 +194,10 @@ async fn handover_request(
 
 /// The person at the root of the Run's chain: the only one a Browser Handover
 /// screen opens for (ADR 0163). A Run without a durable local grant has none.
-async fn root_person(store: &Store, run: Uuid, tenant: &str) -> NativeResult<Option<String>> {
-	let grant = crate::apps::identity::repositories::execution::Grants { store }
-		.grant(run)
-		.await?;
+async fn root_person(access: &mut Access, run: Uuid, tenant: &str) -> NativeResult<Option<String>> {
+	let grant =
+		crate::apps::identity::repositories::execution::Grant::lookup(&mut **access.tx, run)
+			.await?;
 	Ok(grant
 		.filter(|grant| grant.tenant == tenant)
 		.map(|grant| grant.root_subject))
@@ -217,7 +215,7 @@ impl Scope<'_> {
 			.await?
 			.ok_or_else(|| NativeError::NotFound("handover unavailable".into()))?;
 		let tenant = self.access.identity.tenant.clone();
-		if root_person(self.store, row.run_id, &tenant)
+		if root_person(self.access, row.run_id, &tenant)
 			.await?
 			.as_deref()
 			!= Some(self.access.identity.subject.as_str())
@@ -368,7 +366,7 @@ impl application::Scope for Scope<'_> {
 			.pop()
 			.ok_or_else(|| NativeError::NotFound("live preview unavailable".into()))?;
 		let live = super::live_previews::domain(row)?;
-		if !matches!(live.state, LiveState::Running | LiveState::Stale) {
+		if !matches!(live.state(), LiveState::Running | LiveState::Stale) {
 			return Err(NativeError::NotFound("live preview unavailable".into()).into());
 		}
 		authorize_live(self.access, live.run_id)
@@ -561,6 +559,7 @@ enum Gate {
 }
 
 /// The gateway: a separate listener holding only the pool and the domain.
+#[derive(Clone)]
 pub(crate) struct Gateway {
 	pub store: Store,
 	pub domain: String,
@@ -724,7 +723,11 @@ impl Gateway {
 		}
 	}
 
-	async fn resolve(&self, host: &str) -> NativeResult<Resolved> {
+	async fn resolve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		host: &str,
+	) -> NativeResult<Resolved> {
 		let label = label_of(host, &self.domain).ok_or(NativeError::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotVisible,
 		))?;
@@ -732,6 +735,7 @@ impl Gateway {
 		// File previews were retired with the Working Area; only Live preview
 		// and Browser Handover rows resolve.
 		let row: Option<ResolvedRecord> = crate::database::native::query_as(
+			// orm-query-exception: a scoped pool, which takes no ORM query, runs it
 			&Query::select()
 				.columns([
 					Alias::new("id"),
@@ -743,10 +747,11 @@ impl Gateway {
 					Alias::new("pod_host"),
 				])
 				.from(Alias::new("core_previews"))
-				.and_where(
-					Expr::col(Alias::new("kind"))
-						.is_in(["live", aidash_domain::preview::HANDOVER_KIND]),
-				)
+				.and_where(Expr::col(Alias::new("kind")).is_in([
+					"live",
+					aidash_domain::preview::HANDOVER_KIND,
+					aidash_domain::preview::APP_KIND,
+				]))
 				.and_where(Expr::col(Alias::new("label")).eq(Expr::value(label.as_str())))
 				.limit(1)
 				.to_string(PostgresQueryBuilder),
@@ -763,7 +768,7 @@ impl Gateway {
 		.fetch_optional(
 			self.store
 				.pool
-				.in_scope(&TenancyScope::Deployment(PREVIEW_SCOPE)),
+				.in_scope_with(outside, &TenancyScope::Deployment(PREVIEW_SCOPE)),
 		)
 		.await?;
 		let row = row.ok_or(NativeError::ForbiddenBecause(
@@ -786,7 +791,7 @@ impl Gateway {
 		host: &str,
 		ticket: &str,
 	) -> NativeResult<Exchange> {
-		let preview = self.resolve(host).await?;
+		let preview = self.resolve(outside, host).await?;
 		let secret = PreviewSecret::parse(ticket)?;
 		let scope = TenancyScope::tenant(&preview.tenant)?;
 		self.store
@@ -896,7 +901,13 @@ impl Gateway {
 			.await
 	}
 
-	async fn served_native(&self, tenant: &str, session: Uuid, bytes: u64) -> NativeResult<()> {
+	async fn served_native(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		session: Uuid,
+		bytes: u64,
+	) -> NativeResult<()> {
 		if bytes == 0 {
 			return Ok(());
 		}
@@ -910,34 +921,23 @@ impl Gateway {
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(session)))
 			.to_string(PostgresQueryBuilder);
 		crate::database::native::query(&query)
-			.execute(self.store.pool.in_scope(&TenancyScope::tenant(tenant)?))
+			.execute(
+				self.store
+					.pool
+					.in_scope_with(outside, &TenancyScope::tenant(tenant)?),
+			)
 			.await?;
 		Ok(())
 	}
 }
 
 impl Gateway {
-	async fn live_native(
+	async fn checked_session(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		host: &str,
+		resolved: &Resolved,
 		cookie: &str,
-		activity: bool,
-	) -> NativeResult<Option<application::Proxy>> {
-		let resolved = match self.resolve(host).await {
-			Ok(resolved) => resolved,
-			Err(NativeError::ForbiddenBecause(_)) => return Ok(None),
-			Err(error) => return Err(error),
-		};
-		if resolved.kind == aidash_domain::preview::HANDOVER_KIND {
-			return self
-				.handover_native(outside, resolved, cookie)
-				.await
-				.map(Some);
-		}
-		let live_id = resolved
-			.live_preview_id
-			.ok_or_else(|| NativeError::NotFound("preview unavailable".into()))?;
+	) -> NativeResult<PreviewSessionRow> {
 		let secret = PreviewSecret::parse(cookie)?;
 		let session: Option<PreviewSessionRow> = crate::database::native::query_as(
 			&Query::select()
@@ -973,31 +973,61 @@ impl Gateway {
 		.fetch_optional(
 			self.store
 				.pool
-				.in_scope(&TenancyScope::tenant(&resolved.tenant)?),
+				.in_scope_with(outside, &TenancyScope::tenant(&resolved.tenant)?),
 		)
 		.await?;
-		let Some(PreviewSessionRow {
-			id: session_id,
-			subject,
-			credential_id,
-			origin,
-			expires_at,
-			peer_sender: sender,
-			peer_receiver: receiver,
-			peer_subject: source,
-			peer_run_id: run_id,
-		}) = session
-		else {
-			return Err(NativeError::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		};
-		if (Session { expires_at }).accept(Utc::now()).is_err() {
+		let session = session.ok_or(NativeError::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		))?;
+		if (Session {
+			expires_at: session.expires_at,
+		})
+		.accept(Utc::now())
+		.is_err()
+		{
 			return Err(NativeError::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
 			));
 		}
 		crate::database::authority_change::enter(&self.store.pool, &resolved.tenant).await;
+		Ok(session)
+	}
+
+	async fn live_native(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		host: &str,
+		cookie: &str,
+		activity: bool,
+	) -> NativeResult<Option<application::Proxy>> {
+		let resolved = match self.resolve(outside, host).await {
+			Ok(resolved) => resolved,
+			Err(NativeError::ForbiddenBecause(_)) => return Ok(None),
+			Err(error) => return Err(error),
+		};
+		if resolved.kind == aidash_domain::preview::HANDOVER_KIND {
+			return self
+				.handover_native(outside, resolved, cookie)
+				.await
+				.map(Some);
+		}
+		if resolved.kind == aidash_domain::preview::APP_KIND {
+			return Ok(None);
+		}
+		let live_id = resolved
+			.live_preview_id
+			.ok_or_else(|| NativeError::NotFound("preview unavailable".into()))?;
+		let PreviewSessionRow {
+			id: session_id,
+			subject,
+			credential_id,
+			origin,
+			peer_sender: sender,
+			peer_receiver: receiver,
+			peer_subject: source,
+			peer_run_id: run_id,
+			..
+		} = self.checked_session(outside, &resolved, cookie).await?;
 		let live = match self
 			.with_viewer_access(
 				outside,
@@ -1028,13 +1058,12 @@ impl Gateway {
 							aidash_domain::ForbiddenReason::NotVisible,
 						))?;
 					let mut live = super::live_previews::domain(row)?;
-					if !matches!(live.state, LiveState::Running | LiveState::Stale) {
+					if !matches!(live.state(), LiveState::Running | LiveState::Stale) {
 						return Err(NativeError::ForbiddenBecause(
 							aidash_domain::ForbiddenReason::AuthorityChanged,
 						));
 					}
-					if let Some(reason) = live.expired(now) {
-						live.stopping(reason);
+					if live.tick(now) {
 						CoreLivePreviews::objects()
 							.save_with_executor(
 								&mut **access.tx,
@@ -1075,7 +1104,7 @@ impl Gateway {
 						Err(error) => return Err(error),
 					}
 					if activity && now - live.last_request_at >= chrono::Duration::seconds(60) {
-						live.last_request_at = now;
+						live.touched(now);
 						CoreLivePreviews::objects()
 							.save_with_executor(
 								&mut **access.tx,
@@ -1123,66 +1152,17 @@ impl Gateway {
 		let port = resolved
 			.target_port
 			.ok_or_else(|| NativeError::NotFound("preview unavailable".into()))?;
-		let secret = PreviewSecret::parse(cookie)?;
-		let session: Option<PreviewSessionRow> = crate::database::native::query_as(
-			&Query::select()
-				.columns([
-					Alias::new("id"),
-					Alias::new("subject"),
-					Alias::new("credential_id"),
-					Alias::new("origin"),
-					Alias::new("expires_at"),
-					Alias::new("peer_sender"),
-					Alias::new("peer_receiver"),
-					Alias::new("peer_subject"),
-					Alias::new("peer_run_id"),
-				])
-				.from(Alias::new("core_preview_sessions"))
-				.and_where(Expr::col(Alias::new("preview_id")).eq(Expr::value(resolved.preview_id)))
-				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(secret.digest())))
-				.and_where(Expr::cust("expires_at > CURRENT_TIMESTAMP"))
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&[
-			"id",
-			"subject",
-			"credential_id",
-			"origin",
-			"expires_at",
-			"peer_sender",
-			"peer_receiver",
-			"peer_subject",
-			"peer_run_id",
-		])
-		.fetch_optional(
-			self.store
-				.pool
-				.in_scope(&TenancyScope::tenant(&resolved.tenant)?),
-		)
-		.await?;
-		let Some(PreviewSessionRow {
+		let PreviewSessionRow {
 			id: session_id,
 			subject,
 			credential_id,
 			origin,
-			expires_at,
 			peer_sender: sender,
 			peer_receiver: receiver,
 			peer_subject: source,
 			peer_run_id: run_id,
-		}) = session
-		else {
-			return Err(NativeError::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		};
-		if (Session { expires_at }).accept(Utc::now()).is_err() {
-			return Err(NativeError::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::AuthorityChanged,
-			));
-		}
-		crate::database::authority_change::enter(&self.store.pool, &resolved.tenant).await;
+			..
+		} = self.checked_session(outside, &resolved, cookie).await?;
 		let screen_token = self
 			.with_viewer_access(
 				outside,
@@ -1197,7 +1177,7 @@ impl Gateway {
 					let row = handover_request(access, request_id).await?.ok_or(
 						NativeError::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
 					)?;
-					if root_person(&self.store, row.run_id, &resolved.tenant)
+					if root_person(access, row.run_id, &resolved.tenant)
 						.await?
 						.as_deref() != Some(access.identity.subject.as_str())
 					{
@@ -1279,9 +1259,168 @@ impl application::Authority for Gateway {
 		session: Uuid,
 		bytes: u64,
 	) -> aidash_application::Result<()> {
-		self.served_native(tenant, session, bytes)
-			.await
-			.map_err(Into::into)
+		// The gateway serves each connection on a task of its own.
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| self.served_native(outside, tenant, session, bytes).await,
+		))
+		.await
+		.map_err(Into::into)
+	}
+	async fn app(
+		&self,
+		host: &str,
+		cookie: &str,
+		method: &str,
+		path: &str,
+	) -> aidash_application::Result<Option<aidash_application::preview::AppProxyTarget>> {
+		let builtins = crate::apps::tenant_apps::builtins::shipped()?;
+		let signing_key = self.runtime.as_ref().and_then(|f| {
+			crate::apps::collections::scope_token::signing_key_from_seed(
+				&f.config.transaction_seed_key,
+			)
+			.ok()
+		});
+		let cdn_allowlist = crate::apps::tenant_apps::builtins::default_cdn_allowlist();
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::tenant_apps::preview_authority::handle_app(
+					outside,
+					&self.store,
+					&self.domain,
+					signing_key.as_ref(),
+					builtins,
+					&cdn_allowlist,
+					host,
+					cookie,
+					method,
+					path,
+				)
+				.await
+			},
+		))
+		.await
+	}
+	async fn app_events(
+		&self,
+		host: &str,
+		cookie: &str,
+	) -> aidash_application::Result<Option<aidash_application::preview::AppEventStream>> {
+		let builtins = crate::apps::tenant_apps::builtins::shipped()?;
+		let cdn_allowlist = crate::apps::tenant_apps::builtins::default_cdn_allowlist();
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::tenant_apps::preview_authority::handle_app_events(
+					outside,
+					&self.store,
+					&self.domain,
+					builtins,
+					&cdn_allowlist,
+					host,
+					cookie,
+				)
+				.await
+			},
+		))
+		.await
+	}
+	async fn app_touch(&self, tenant: &str, app_id: &str, version: &str) {
+		let result = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				crate::apps::tenant_apps::preview_authority::touch_app(
+					outside,
+					&self.store,
+					tenant,
+					app_id,
+					version,
+				)
+				.await
+			}),
+		)
+		.await;
+		if let Err(error) = result {
+			tracing::warn!(%error, tenant, app_id, version, "failed to renew App Pod activity lease");
+		}
+	}
+	async fn app_changes(
+		&self,
+		host: &str,
+		cookie: &str,
+		stream: &aidash_application::preview::AppEventStream,
+	) -> aidash_application::Result<Box<dyn aidash_application::preview::AppChangeFeed>> {
+		use aidash_application::preview::AppChangeFeed as _;
+		let mut changes = AppChanges {
+			gateway: self.clone(),
+			host: host.to_owned(),
+			cookie: cookie.to_owned(),
+			stream: stream.clone(),
+			position: Default::default(),
+			looks: 0,
+		};
+		// Whatever happens after the page is told it is connected reaches it.
+		changes.next().await?;
+		Ok(Box::new(changes))
+	}
+}
+
+/// Looks between two checks of the viewer's session, Placement and version while
+/// nothing changes. A change is never told without a check after it was read.
+const LOOKS_PER_CHECK: u32 = 6;
+
+/// One open app page's changes, checked against the viewer's current authority.
+struct AppChanges {
+	gateway: Gateway,
+	host: String,
+	cookie: String,
+	stream: aidash_application::preview::AppEventStream,
+	position: crate::apps::tenant_apps::events_sse::Position,
+	looks: u32,
+}
+
+impl AppChanges {
+	/// Asks again what the viewer may look at now. It fails when that is nothing.
+	async fn check(&mut self) -> aidash_application::Result<()> {
+		self.looks = 0;
+		self.stream = aidash_application::preview::Authority::app_events(
+			&self.gateway,
+			&self.host,
+			&self.cookie,
+		)
+		.await?
+		.ok_or_else(|| aidash_application::Error::NotFound("app placement not found".into()))?;
+		Ok(())
+	}
+}
+
+#[async_trait::async_trait]
+impl aidash_application::preview::AppChangeFeed for AppChanges {
+	async fn next(
+		&mut self,
+	) -> aidash_application::Result<Vec<aidash_application::preview::AppNotice>> {
+		self.looks += 1;
+		if self.looks >= LOOKS_PER_CHECK {
+			self.check().await?;
+		}
+		let tenant = aidash_application::tenancy::TenancyScope::tenant(&self.stream.tenant)?;
+		let (stream, position) = (&self.stream, &mut self.position);
+		let mut notices = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				self.gateway
+					.store
+					.pool
+					.scoped_with(outside, &tenant, async |tx| {
+						position.look(tx, stream, chrono::Utc::now()).await
+					})
+					.await
+			}),
+		)
+		.await?;
+		if !notices.is_empty() {
+			// This check begins after the changes were read. Whoever lost a Node
+			// before one of them was committed is therefore not told of it.
+			self.check().await?;
+			notices.retain(|notice| self.stream.admits(notice));
+		}
+		Ok(notices)
 	}
 }
 

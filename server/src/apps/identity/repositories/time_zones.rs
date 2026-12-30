@@ -32,14 +32,16 @@ pub(crate) async fn tenant(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> Result<Option<String>> {
-	Ok(Tenant::objects()
-		.filter(Tenant::field_name().eq(tenant.to_owned()))
-		.all_with_executor(tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or_else(|| Error::NotFound("tenant".into()))?
-		.default_time_zone)
+	// orm-query-exception: full Tenant reads include server-only home_cell.
+	let sql = Query::select()
+		.column(Alias::new("default_time_zone"))
+		.from(Alias::new(Tenant::table_name()))
+		.and_where(Expr::col("name").eq(tenant))
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query_scalar::<Option<String>>(&sql)
+		.scalar_optional(tx)
+		.await?
+		.ok_or_else(|| Error::NotFound("tenant".into()))
 }
 
 /// Records a person's zone. With `if_unset`, an existing zone stays and

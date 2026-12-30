@@ -1,4 +1,5 @@
 use super::{Environment, ExecutionAuthority, ExecutionEnvironment, Guard, ModelRequest};
+use crate::database::test_root;
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	database::provider_io,
@@ -59,25 +60,21 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			}),
 		),
 	] {
-		f.registry
-			.register(
-				&name,
-				serde_json::from_value(json!({
-					"id": id, "version": "1.0.0", "kind": kind,
-					"name": {"en": id}, "description": {"en": "Inference fixture"},
-					"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
-					"config": config,
-				}))
-				.unwrap(),
-			)
-			.await
-			.unwrap();
+		crate::tenant_roots::register_entry(
+			&f.registry,
+			&name,
+			serde_json::from_value(json!({
+				"id": id, "version": "1.0.0", "kind": kind,
+				"name": {"en": id}, "description": {"en": "Inference fixture"},
+				"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
+				"config": config,
+			}))
+			.unwrap(),
+		)
+		.await;
 	}
-	let agent = f
-		.registry
-		.get(&name, "recheck-agent", "1.0.0")
-		.await
-		.unwrap();
+	let agent =
+		crate::tenant_roots::registry_entry(&f.registry, &name, "recheck-agent", "1.0.0").await;
 
 	let task = f
 		.store
@@ -99,7 +96,9 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		.await
 		.unwrap();
 	let run = tenant_roots::admitted_run(&f, "acme", &task, &agent).await;
-	let guard = Guard::begin(&f, &run).await.unwrap();
+	let guard = test_root(async |outside| Guard::begin(outside, &f, &run).await)
+		.await
+		.unwrap();
 	let mut environment = Environment::new(&f, Some(&guard), &run);
 	let model = environment
 		.provider(serde_json::from_value(config).unwrap())
@@ -224,8 +223,14 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		.unwrap();
 		assert_eq!(tenant_locked, "acme");
 		observer.rollback().await.unwrap();
-		authority.resume().await.unwrap();
-		authority.inference().await.unwrap();
+		crate::database::test_root(async |outside| authority.resume(outside).await)
+			.await
+			.unwrap();
+		provider_io::run_owner(provider_io::run_root(async |outside| {
+			authority.inference(outside).await
+		}))
+		.await
+		.unwrap();
 		authority.release().await.unwrap();
 		assert_eq!(provider_io::open(), 0);
 	})
@@ -234,6 +239,23 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 	drop(model);
 	drop(environment);
 
+	// Only a step that calls tools holds a lease to release.
+	let mut run = run;
+	run.state =
+		aidash_domain::RunState::ToolCall(Box::new(aidash_domain::run_state::ToolCallState {
+			response_epoch: 1,
+			included_input_seq: run.observed_input_seq,
+			request_window: 1_000_000,
+			response: aidash_domain::provider::ModelResponse {
+				tool_calls: vec![aidash_domain::provider::ToolCall {
+					id: "call-0".into(),
+					name: "file_read".into(),
+					arguments: serde_json::json!({}),
+				}],
+				..Default::default()
+			},
+			..Default::default()
+		}));
 	// The worker opens a Stint with the Run's lease released (ADR 0255 §4):
 	// while the insert waits for the Run's row, nothing holds the policy row.
 	let token = uuid::Uuid::new_v4();
@@ -249,12 +271,12 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 	.unwrap();
 	provider_io::run_owner(provider_io::run_root(async |outside| {
 		let mut step = super::super::worker::Step {
-			guard: Some(Guard::begin(&f, &run).await.unwrap()),
+			guard: Some(Guard::begin(outside, &f, &run).await.unwrap()),
 			run: run.clone(),
 			federation: f.clone(),
 			recovery: crate::bootstrap::recovery_store(&f.store),
 			_active: crate::http::ActiveExecution::begin(),
-			visibility: crate::database::visibility::VisibilityEpoch::begin_for(
+			visibility: crate::database::visibility::VisibilityEpoch::begin_beside(
 				&f.store,
 				"agent_recheck",
 			)
@@ -302,6 +324,10 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			step.guard.as_ref().unwrap().transaction_active().await,
 			"the lease comes back for the step"
 		);
+		step.open_stint(outside, token).await.unwrap();
+		assert_eq!(step.run.recovery.task_layer_stint, started);
+		// A retry before the Step saved its recovery state must find the same open Stint.
+		step.run.recovery.task_layer_stint = None;
 		step.open_stint(outside, token).await.unwrap();
 		assert_eq!(step.run.recovery.task_layer_stint, started);
 		step.guard.as_ref().unwrap().release().await.unwrap();

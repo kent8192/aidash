@@ -16,11 +16,14 @@ pub async fn get(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(
-		service
-			.embedding_settings(actor, origin, tenant, None)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.embedding_settings(outside, actor, origin, tenant, None)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[put(
@@ -35,9 +38,12 @@ pub async fn update(
 	Path(tenant): Path<String>,
 	Json(update): Json<Update>,
 ) -> ViewResult<Response> {
-	crate::http::json(
-		service
-			.embedding_settings(actor, origin, tenant, Some(update))
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.embedding_settings(outside, actor, origin, tenant, Some(update))
+				.await,
+		)
+	}))
+	.await
 }

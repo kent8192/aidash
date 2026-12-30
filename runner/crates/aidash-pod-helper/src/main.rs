@@ -19,6 +19,7 @@ fn manifest() -> serde_json::Value {
 			"guest-exec",
 			"guest_exec",
 			"rlimit_nproc_lock",
+			"isolated_tests_v1",
 			"task_layer_v2",
 			"checkpoint",
 			"system_changes",
@@ -285,6 +286,12 @@ fn main() -> std::process::ExitCode {
 	match run(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
 		Ok(()) => std::process::ExitCode::SUCCESS,
 		Err(e) => {
+			if args.first().is_some_and(|s| s == "guest-exec")
+				&& args.get(1).is_some_and(|s| s == "investigation")
+			{
+				// Isolation setup failed. Do not report a test failure or guest paths.
+				return std::process::ExitCode::from(125);
+			}
 			eprintln!("{e:#}");
 			std::process::ExitCode::FAILURE
 		}
@@ -294,7 +301,7 @@ fn main() -> std::process::ExitCode {
 fn reports_core() {
 	cli::check_commands(
 		"aidash-pod-helper",
-		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","manifest","mcp_session","network-canary","network_canary","prepare","probe","rlimit_nproc_lock","sandbox_v2","stop","stop-command","supervise","system_changes","task_layer_v2"],"protocol_version":"2.1.0"}"#,
+		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","isolated_tests_v1","manifest","mcp_session","network-canary","network_canary","prepare","probe","rlimit_nproc_lock","sandbox_v2","stop","stop-command","supervise","system_changes","task_layer_v2"],"protocol_version":"2.1.0"}"#,
 		true,
 	)
 }

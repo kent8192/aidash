@@ -9,6 +9,21 @@ fn check(manifest: &Manifest) -> crate::Result<()> {
 	manifest.validate()
 }
 #[rstest]
+fn documented_thread_rename_is_a_valid_manifest_mutation(mut manifest: Manifest) {
+	let guide = include_str!("../../../../docs/transactions.md");
+	let (_, section) = guide
+		.split_once("### Rename a Thread")
+		.expect("the Thread rename section linked from the authorization guide");
+	let (_, example) = section
+		.split_once("```json")
+		.expect("the transaction guide includes a Thread rename example");
+	let (json, _) = example.split_once("```").unwrap();
+	let mutation: Mutation = serde_json::from_str(json).unwrap();
+	assert!(matches!(mutation, Mutation::ThreadTitle { .. }));
+	manifest.participants[0].mutations = vec![mutation];
+	check(&manifest).unwrap();
+}
+#[rstest]
 fn manifest_encoding_and_digest_preserve_the_original_wire_bytes(manifest: Manifest) {
 	check(&manifest).unwrap();
 	assert_eq!(serde_json::to_string(&manifest).unwrap(), GOLDEN);
@@ -215,15 +230,19 @@ fn aborted_decisions_can_complete_without_publishing_visible_effects() {
 		}
 	);
 	assert_eq!(
-		CoordinatorTransition::Decide(CoordinatorDecision::Commit).phase(),
+		CoordinatorTransition::Decide(CoordinatorDecision::Commit)
+			.phase()
+			.as_str(),
 		"COMMIT"
 	);
 	assert_eq!(
-		CoordinatorTransition::Decide(CoordinatorDecision::Abort).phase(),
+		CoordinatorTransition::Decide(CoordinatorDecision::Abort)
+			.phase()
+			.as_str(),
 		"ABORT"
 	);
-	assert_eq!(CoordinatorTransition::Publish.phase(), "VISIBLE");
-	assert_eq!(CoordinatorTransition::Complete.phase(), "COMPLETE");
+	assert_eq!(CoordinatorTransition::Publish.phase().as_str(), "VISIBLE");
+	assert_eq!(CoordinatorTransition::Complete.phase().as_str(), "COMPLETE");
 }
 const GOLDEN: &str = r#"{"id":"00000000-0000-0000-0000-000000000001","coordinator":"aidash://alpha/airy-hawk-2lu4as22","isolation":"serializable","deadline":"2030-01-01T00:00:00Z","participants":[{"node_id":"aidash://alpha/airy-hawk-2lu4as22","mutations":[{"kind":"thread_title","thread_id":"00000000-0000-0000-0000-000000000002","expected_revision":0,"title":"Count"}]}]}"#;
 // The Thread title mutation replaced `workspace_state` (#1008).

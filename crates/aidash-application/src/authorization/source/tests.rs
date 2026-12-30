@@ -293,3 +293,56 @@ async fn receiver_only_executor_is_excluded_from_generation_authority() {
 	assert!(scope.generation_checked);
 	assert_eq!(scope.subjects, original);
 }
+
+#[tokio::test]
+async fn retired_capability_unload_definition_is_skipped_by_home_source_authorization() {
+	let mut scope = Scope::new();
+	let mut inspection = inspection("model");
+	let unload =
+		aidash_domain::registry::bindings::canonical_retired_capability_unload("aidash://receiver");
+	let unload_digest =
+		aidash_domain::registry::rules::digest(&serde_json::to_value(&unload).unwrap());
+	inspection.definitions.push(Definition {
+		entry: EntityRef {
+			id: unload.id.clone(),
+			version: unload.version.clone(),
+		},
+		kind: "tool".into(),
+		digest: unload_digest,
+		metadata: unload.clone(),
+	});
+	// Even if tool.invoke were denied on the Home, the exact canonical retired unload
+	// tool is never dispatched and must not block remote continuation.
+	scope.denied = Some("tool.invoke");
+	authorize(&mut scope, &task(), "aidash://receiver", &inspection)
+		.await
+		.unwrap();
+	assert!(
+		!scope
+			.calls
+			.iter()
+			.any(|(_, resource, _)| resource.id.contains("aidash.capability_unload")),
+		"retired capability_unload must not be checked by Home source authorization: {:?}",
+		scope.calls
+	);
+
+	// Tampered metadata or digest must NOT bypass Home source tool.invoke authorization.
+	let mut spoof = unload;
+	spoof.description.insert("en".into(), "Tampered".into());
+	let spoof_digest =
+		aidash_domain::registry::rules::digest(&serde_json::to_value(&spoof).unwrap());
+	let mut spoofed_inspection = inspection;
+	let last = spoofed_inspection.definitions.last_mut().unwrap();
+	last.metadata = spoof;
+	last.digest = spoof_digest;
+	assert!(
+		authorize(
+			&mut scope,
+			&task(),
+			"aidash://receiver",
+			&spoofed_inspection
+		)
+		.await
+		.is_err()
+	);
+}

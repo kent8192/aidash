@@ -265,6 +265,27 @@ pub enum Stop {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
+	/// Its immutable event sequence is the effective sequence (ADR 0274).
+	EvidenceGatesRetired,
+	DeliveryFollowUp(follow_up::Event),
+	AcceptanceWaitStarted {
+		queue: String,
+		item: String,
+		deadline: DateTime<Utc>,
+		budget: u32,
+	},
+	AcceptanceWaitSpent {
+		queue: String,
+		item: String,
+	},
+	/// The writer identifies work independently of the newly chosen item ID.
+	Reenqueued {
+		queue: String,
+		waiter: Option<String>,
+		wave: Option<String>,
+		items: Vec<QueueItemSpec>,
+		predecessors: BTreeMap<String, String>,
+	},
 	/// A host transaction can advance several items together (fan-out, cancellation,
 	/// or transfer between queues). All affected rows share one sequence.
 	ItemsAdvanced(Box<ItemProgress>),
@@ -372,9 +393,15 @@ pub enum Change {
 		item: String,
 		task: Uuid,
 		held: bool,
+		/// Legacy holds and releases have no cause. New holds name the safety condition.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		cause: Option<crate::goal::machine::HoldCause>,
 	},
 	/// One eligible item, replayed against the queue at this position (ADR 0215).
 	ItemDispatched {
+		/// Missing on historic events. Replaying a dispatch must preserve its policy.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		investigate: bool,
 		queue: String,
 		item: String,
 		task: Uuid,
@@ -401,6 +428,45 @@ pub enum Change {
 	HoldReleased {
 		queue: String,
 		sign_in: bool,
+		/// Scoped outage release fields (ADR 0187, ADR 0227 §6).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		dependency_scope: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		attempt: Option<u32>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		generation: Option<u64>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		continuation: Option<OutageContinuation>,
+	},
+	/// Record an Intervention on a running item, returning its slot only when
+	/// all four `SlotParkingSafety` invariants hold (ADR 0227 §6).
+	InterventionParked {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+		intervention_id: Uuid,
+		generation: i64,
+		kind: crate::intervention::Kind,
+		reason: String,
+		safety: SlotParkingSafety,
+	},
+	/// Human Resume authorization for a parked item, separated from `Readmitted`
+	/// slot allocation and worker Activation (ADR 0227 §6, ADR 0226 §4 Prop 4).
+	InterventionResumeAuthorized {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+		intervention_id: Uuid,
+		generation: i64,
+	},
+	/// Lift the separate Intervention queue hold without cancelling pending items.
+	InterventionHoldCleared {
+		queue: String,
+		reason: String,
 	},
 	ProfileHoldOpened {
 		queue: String,
@@ -671,8 +737,8 @@ pub struct AttemptParticipant {
 	/// in every item.
 	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
 	pub held_by_hold_ids: BTreeSet<Uuid>,
-	/// The request about an external Operation with an unknown outcome. The Run
-	/// stays alive and waits for the answer.
+	/// A request about an external Operation, or the Run itself while its
+	/// saved failure awaits delivery. Only that Run can finish its delivery.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reconciling: Option<Uuid>,
 	#[serde(default)]
@@ -719,6 +785,43 @@ impl AttemptRecord {
 		}
 	}
 
+	/// A capacity return ends the whole attempt. It cannot answer a
+	/// sibling's reconciliation or cancel a seat that can still work.
+	/// The producer also knows which Participant Task hit its Pod deadline.
+	pub fn can_return_delivery_capacity(
+		&self,
+		item: &QueueItemRecord,
+		trigger: Option<Uuid>,
+	) -> bool {
+		if item.child_task_id != Some(self.item_task)
+			|| item.attempts != self.attempt
+			|| self.item_task_ended
+			|| item.status != QueueItemStatus::NeedsReconciliation
+			|| item.keeps_slot
+			|| self.has_working_participant()
+			|| !item.held_by_hold_ids.is_empty()
+			|| item.unreconciled.is_empty()
+		{
+			return false;
+		}
+		let mut triggered = trigger.is_none();
+		for request in &item.unreconciled {
+			let Some(run) = self.runs.get(request).filter(|run| run.is_live()) else {
+				return false;
+			};
+			if !self.participants.values().any(|seat| {
+				!seat.ended
+					&& seat.task == run.task
+					&& seat.run == Some(*request)
+					&& seat.reconciling == seat.run
+			}) {
+				return false;
+			}
+			triggered |= trigger == Some(run.task);
+		}
+		triggered
+	}
+
 	pub fn has_live_runs(&self) -> bool {
 		self.runs.values().any(RunRecord::is_live)
 	}
@@ -747,6 +850,14 @@ impl AttemptRecord {
 						.and_then(|run| self.runs.get(&run))
 						.is_some_and(RunRecord::is_live))
 		})
+	}
+
+	/// Whether any participant seat is still actively `Working` (not yet parked
+	/// or settled) in this attempt.
+	fn has_active_working_seat(&self) -> bool {
+		self.participants
+			.values()
+			.any(|seat| !seat.ended && seat.status == execution::ItemParticipantStatus::Working)
 	}
 }
 
@@ -946,6 +1057,8 @@ pub struct ItemExecutionProgress {
 	#[serde(default)]
 	pub output_sources: BTreeMap<String, execution::ItemSource>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub final_submissions: BTreeMap<String, execution::ItemSource>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub routed_replies: BTreeMap<String, execution::RoutedReply>,
 	#[serde(default)]
 	pub participant_start: BTreeMap<String, u64>,
@@ -976,6 +1089,13 @@ pub struct ItemExecutionProgress {
 }
 
 impl ItemExecutionProgress {
+	pub fn record_submission(&mut self, name: &str) {
+		if let Some(source) = self.output_sources.get(name) {
+			self.final_submissions
+				.insert(name.to_owned(), source.clone());
+		}
+	}
+
 	pub fn from_execution(exec: &execution::ItemExecution) -> Self {
 		Self {
 			deliveries: exec.deliveries.clone(),
@@ -992,6 +1112,7 @@ impl ItemExecutionProgress {
 			initial_work: exec.initial_work.clone(),
 			participant_outputs: exec.participant_outputs.clone(),
 			output_sources: exec.output_sources.clone(),
+			final_submissions: exec.final_submissions.clone(),
 			routed_replies: exec.routed_replies.clone(),
 			participant_start: exec.participant_start.clone(),
 			correction_links: exec.correction_links.clone(),
@@ -1024,6 +1145,7 @@ impl ItemExecutionProgress {
 		exec.participant_outputs
 			.clone_from(&self.participant_outputs);
 		exec.output_sources.clone_from(&self.output_sources);
+		exec.final_submissions.clone_from(&self.final_submissions);
 		exec.routed_replies.clone_from(&self.routed_replies);
 		exec.participant_start.clone_from(&self.participant_start);
 		exec.correction_links.clone_from(&self.correction_links);
@@ -1040,6 +1162,38 @@ impl ItemExecutionProgress {
 		exec.next_seq = self.next_seq;
 		exec.pending_notices.clone_from(&self.pending_notices);
 		exec.held_pieces.clone_from(&self.held_pieces);
+	}
+
+	/// What a Participant says when its Run ends, after it handed its work over,
+	/// belongs to its output: the judge reads it with the returned result.
+	/// `source` is the Run that says it; the output of another one is replaced.
+	pub fn record_closing_words(
+		&mut self,
+		source: Option<execution::ItemSource>,
+		name: &str,
+		words: &str,
+	) {
+		let words = words.trim();
+		if words.is_empty() {
+			return;
+		}
+		let returned = self
+			.participant_outputs
+			.get(name)
+			.filter(|_| self.output_sources.get(name) == source.as_ref());
+		let output = match returned {
+			Some(returned) if returned.contains(words) => return,
+			Some(returned) if !words.contains(returned.trim()) => {
+				format!("{returned}\n\n[Final message]: {words}")
+			}
+			_ => words.to_owned(),
+		};
+		self.participant_outputs.insert(name.into(), output);
+		if let Some(source) = source {
+			self.output_sources.insert(name.into(), source);
+		} else {
+			self.output_sources.remove(name);
+		}
 	}
 }
 
@@ -1084,6 +1238,10 @@ impl DeferredStops {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub evidence_cutover: Option<u64>,
+	#[serde(default, skip_serializing_if = "follow_up::Ledger::is_empty")]
+	pub follow_ups: follow_up::Ledger,
 	#[serde(default, skip_serializing_if = "DeferredStops::is_empty")]
 	pub deferred_stops: DeferredStops,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1163,6 +1321,7 @@ mod routing;
 mod send_hold;
 pub use conductor_requests::ConductorRequestRef;
 pub use effects::Effect;
+pub use queues::evaluate_slot_parking_safety;
 use send_hold::SendCount;
 pub use send_hold::{HoldReason, LiftBy, SendHold};
 
@@ -1180,6 +1339,7 @@ pub struct Command {
 	pub change: Change,
 }
 
+#[derive(Debug)]
 pub enum Decision {
 	Accepted {
 		state: Box<State>,
@@ -1194,17 +1354,42 @@ pub enum Decision {
 	Duplicate,
 }
 
-/// Compatibility switch of a two-phase rollout. It defaults to phase 1: readers
+/// Compatibility switch of two-phase rollouts. It defaults to phase 1: readers
 /// accept the new shapes while new admissions keep writing the old ones until
 /// the writer is activated.
 ///
-/// `conductor_requests` (ADR 0240 §8) admits routes that carry a Conductor
-/// Request ID, Conductor Questions, Work Queue item senders and stage records.
-/// Until then a Topology Request or Proposal is admitted without an ID, exactly
-/// as before.
+/// - `conductor_requests` (ADR 0240 §8) admits routes that carry a Conductor
+///   Request ID, Conductor Questions, Work Queue item senders and stage records.
+///   Until then a Topology Request or Proposal is admitted without an ID,
+///   exactly as before.
+/// - `image_hold_recovery` (ADR 0238 §6) admits `ItemMigrated` transitions out
+///   of an image-mismatch `JudgmentHold` (`Pending` + `judgment_hold`). Keep
+///   `false` during phase-1 reader-first rollout until every Journal reader on
+///   the deployment replays held-item migrations.
+/// - `journal_outer_edges` (ADR 0227 §6) admits `InterventionParked`,
+///   `InterventionResumeAuthorized`, `InterventionHoldCleared`, and scoped
+///   `HoldReleased` fields. Keep `false` during phase-1 reader-first rollout
+///   until every API, Worker, and recovery reader accepts the new shapes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionPolicy {
 	pub conductor_requests: bool,
+	pub image_hold_recovery: bool,
+	pub journal_outer_edges: bool,
+}
+
+impl AdmissionPolicy {
+	/// The Card Writer owns parking once outer edges are enabled. Even after
+	/// rollback, never bypass an Intervention that retained the slot because
+	/// another writer or an external operation was still live (ADR 0227 §6).
+	pub fn may_reconcile_blocked_delivery(self, item: &QueueItemRecord) -> bool {
+		!self.journal_outer_edges
+			&& item.parked_intervention_id.is_none()
+			&& !item.slot_parked
+			&& matches!(
+				item.status,
+				QueueItemStatus::Running | QueueItemStatus::NeedsReconciliation
+			)
+	}
 }
 
 /// The Topology is the last resolved document in state, or the document
@@ -1242,7 +1427,94 @@ pub fn decide_with(
 		request_id
 			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
 	}
-	let admitted = conductor_requests::admit(&mut event.change, policy);
+	let admitted = conductor_requests::admit(&mut event.change, policy).and_then(|()| {
+		let admitted_items = match &event.change {
+			Change::Enqueued { items, .. } | Change::Reenqueued { items, .. } => items.as_slice(),
+			Change::QueuePassEnqueued { item, .. } | Change::QueuePassAdmitted { item, .. } => {
+				std::slice::from_ref(item)
+			}
+			_ => &[],
+		};
+		if let Some(i) = admitted_items
+			.iter()
+			.position(|item| !item.evidence_requirements.is_empty())
+		{
+			return Err(Refusal::Invalid(format!(
+				"evidence_requirements_retired at /items/{i}/evidence_requirements. {}",
+				super::evidence::RETIRED
+			)));
+		}
+		if !policy.image_hold_recovery || state.evidence_cutover.is_some() {
+			let is_image_hold_write = match &event.change {
+				Change::ItemsAdvanced(progress) => {
+					progress.queues.iter().any(|(q_name, q_prog)| {
+						q_prog.executions.iter().any(|(item_id, exec_prog)| {
+							let existing = state
+								.queues
+								.get(q_name)
+								.and_then(|q| q.executions.get(item_id))
+								.map_or(0, |exec| {
+									exec.history
+										.iter()
+										.filter(|ev| ev.operation == "page_image_mismatch")
+										.count()
+								});
+							let incoming = exec_prog
+								.history
+								.iter()
+								.filter(|ev| ev.operation == "page_image_mismatch")
+								.count();
+							incoming > existing
+						})
+					})
+				}
+				Change::JudgmentHold {
+					queue,
+					item,
+					task,
+					held: true,
+					cause: None,
+				} => state.is_image_hold_entry(queue, item, *task),
+				Change::ItemMigrated { queue, item, .. } => {
+					state.is_image_hold_recovery(queue, item)
+				}
+				_ => false,
+			};
+			if is_image_hold_write {
+				return Err(Refusal::Invalid(
+					"Image-hold recovery is not active for this Deployment yet".into(),
+				));
+			}
+		}
+		if !policy.journal_outer_edges {
+			let is_outer_edge_write = matches!(
+				&event.change,
+				Change::InterventionParked { .. }
+					| Change::InterventionResumeAuthorized { .. }
+					| Change::InterventionHoldCleared { .. }
+			) || matches!(
+				&event.change,
+				Change::HoldReleased {
+					dependency_scope,
+					item,
+					attempt,
+					generation,
+					continuation,
+					..
+				} if dependency_scope.is_some()
+					|| item.is_some()
+					|| attempt.is_some()
+					|| generation.is_some()
+					|| continuation.is_some()
+			);
+			if is_outer_edge_write {
+				return Err(Refusal::Invalid(
+					"Journal outer-edge transitions are not active for this Deployment yet".into(),
+				));
+			}
+		}
+		Ok(())
+	});
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
 	} else if let Err(reason) = admitted {
@@ -1673,6 +1945,98 @@ impl State {
 		use Change::*;
 		self.lifecycle_records |= change.requires_lifecycle_writer();
 		match change {
+			EvidenceGatesRetired => {
+				if self.evidence_cutover.is_some() {
+					return Err(Refusal::StaleHolder);
+				}
+				self.evidence_cutover =
+					Some(self.sequence.checked_add(1).ok_or(Refusal::StaleHolder)?);
+				for queue in self.queues.values_mut() {
+					for (id, exec) in &mut queue.executions {
+						exec.retire_evidence_gates();
+						if let Some(row) = queue.state.items.get_mut(id)
+							&& !row.status.is_terminal()
+							&& row.judgment_hold && exec.held_image_reader.take().is_some()
+						{
+							row.judgment_hold = false;
+							row.status = QueueItemStatus::Running;
+							exec.phase = execution::ItemPhase::ReadyToJudge;
+						}
+					}
+					queue.sync_slots();
+				}
+			}
+			DeliveryFollowUp(event) => {
+				if self.evidence_cutover.is_none() {
+					return Err(Refusal::StaleHolder);
+				}
+				if let follow_up::Event::Admitted(r) = event {
+					let exec = self
+						.queues
+						.get(&r.queue)
+						.and_then(|q| q.executions.get(&r.item))
+						.ok_or(Refusal::UnknownItem)?;
+					let delivery = exec
+						.deliveries
+						.get(&r.question.delivery_ref)
+						.ok_or(Refusal::Unlinked)?;
+					if self.stopped.is_some()
+						|| self.parent_cancelled
+						|| exec.phase != execution::ItemPhase::Completed
+						|| !delivery.delivered()
+						|| delivery.lost_message.is_some()
+						|| matches!(delivery.destination, delivery::Destination::Node { .. })
+						|| matches!(delivery.destination, delivery::Destination::Member {task,..} if task!=r.question.origin.task_id)
+						|| delivery.recipient != r.question.origin.participant
+						|| delivery.producer.as_ref() != Some(&r.producer)
+						|| self.used_tasks.contains(&r.task_id)
+					{
+						return Err(Refusal::StaleHolder);
+					}
+				}
+				self.follow_ups
+					.apply(event, now)
+					.map_err(|_| Refusal::StaleHolder)?;
+				if let follow_up::Event::Admitted(r) = event {
+					self.used_tasks.insert(r.task_id);
+				}
+			}
+			AcceptanceWaitStarted {
+				queue,
+				item,
+				deadline,
+				budget,
+			} => {
+				let exec = self
+					.queues
+					.get_mut(queue)
+					.and_then(|q| q.executions.get_mut(item))
+					.ok_or(Refusal::UnknownItem)?;
+				if exec.phase != execution::ItemPhase::Completed
+					|| exec.acceptance_met(queue)
+					|| exec.acceptance_wait.is_some()
+					|| *deadline <= now
+					|| *budget == 0
+				{
+					return Err(Refusal::StaleHolder);
+				}
+				exec.acceptance_wait = Some(execution::AcceptanceWait {
+					deadline: *deadline,
+					remaining: *budget,
+				});
+			}
+			AcceptanceWaitSpent { queue, item } => {
+				let wait = self
+					.queues
+					.get_mut(queue)
+					.and_then(|q| q.executions.get_mut(item))
+					.and_then(|e| e.acceptance_wait.as_mut())
+					.ok_or(Refusal::StaleHolder)?;
+				// Allow exhausting the remaining wait budget once the deadline
+				// has passed so Conductor referral completes cleanly instead of
+				// aborting reconciliation on every subsequent pass.
+				wait.remaining = wait.remaining.checked_sub(1).ok_or(Refusal::StaleHolder)?;
+			}
 			Refused(_) | CostRecorded { .. } | NodeQuestionAnswered { .. } => {
 				return Ok((vec![], vec![]));
 			}
@@ -2265,6 +2629,7 @@ impl State {
 				item.error = Some(reason.into());
 				item.awaiting_correction = false;
 				item.judgment_hold = false;
+				item.judgment_hold_cause = None;
 				item.clear_waits();
 			}
 			if let Some(attempts) = q.attempts.get_mut(item_id) {
@@ -2527,6 +2892,64 @@ mod migration_tests {
 			Decision::Refused { reason, .. } => panic!("unexpected refusal {reason:?}"),
 			Decision::Duplicate => panic!("unexpected duplicate"),
 		}
+	}
+
+	/// An item whose `qa` returned `output` from the Run `run`.
+	fn returned(output: &str, run: u128) -> ItemExecutionProgress {
+		let mut progress: ItemExecutionProgress =
+			serde_json::from_value(serde_json::json!({"item_id": "p1"})).unwrap();
+		progress
+			.participant_outputs
+			.insert("qa".into(), output.into());
+		progress.output_sources.insert("qa".into(), source(run));
+		progress
+	}
+
+	fn source(run: u128) -> execution::ItemSource {
+		execution::ItemSource {
+			task: Uuid::from_u128(1),
+			run: Uuid::from_u128(run),
+			attempt: 1,
+		}
+	}
+
+	#[rstest::rstest]
+	#[case::added(
+		"HOLD: page 3 is missing",
+		"PASS: page 3 is there now",
+		"HOLD: page 3 is missing\n\n[Final message]: PASS: page 3 is there now"
+	)]
+	#[case::part_of_the_result(
+		"PASS: all pages are read",
+		"all pages are read",
+		"PASS: all pages are read"
+	)]
+	#[case::repeats_the_result(
+		"PASS",
+		"PASS. Nothing else to report.",
+		"PASS. Nothing else to report."
+	)]
+	#[case::silent("PASS", " \n", "PASS")]
+	fn what_a_run_says_at_its_end_joins_the_result_it_returned(
+		#[case] result: &str,
+		#[case] words: &str,
+		#[case] output: &str,
+	) {
+		let mut progress = returned(result, 1);
+		// A settlement that is tried again adds nothing.
+		for _ in 0..2 {
+			progress.record_closing_words(Some(source(1)), "qa", words);
+			assert_eq!(progress.participant_outputs["qa"], output);
+			assert_eq!(progress.output_sources["qa"], source(1));
+		}
+	}
+
+	#[test]
+	fn what_a_run_says_at_its_end_replaces_the_output_of_another_run() {
+		let mut progress = returned("HOLD", 1);
+		progress.record_closing_words(Some(source(2)), "qa", "PASS");
+		assert_eq!(progress.participant_outputs["qa"], "PASS");
+		assert_eq!(progress.output_sources["qa"], source(2));
 	}
 
 	#[rstest::rstest]

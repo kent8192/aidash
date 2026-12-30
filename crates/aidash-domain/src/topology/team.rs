@@ -5,7 +5,7 @@ mod migration;
 
 use super::work_queue::{QueueItemRecord, QueueItemStatus};
 use super::{BackPass, LoopControl, Pair, ParticipantKind, Topology, Wake};
-use crate::agent_result::{HostNotice, NoticeText, Said, TeamNotice, Writer};
+use crate::agent_result::{DeferredExchange, HostNotice, NoticeText, Said, TeamNotice, Writer};
 use crate::federation::execution::node_handoff::ConfirmedInput;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,15 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl Work {
+	/// Whether `holder` currently holds any open Ask obligation (including a
+	/// keyed Ask reassigned across a Topology Migration where the current graph
+	/// no longer has an incoming Ask or Pass route, ADR 0213 and ADR 0272).
+	pub fn has_open_ask(&self, holder: &str) -> bool {
+		self.pieces
+			.iter()
+			.any(|piece| piece.holder == holder && piece.asker.is_some())
+	}
+
 	/// Every text that this work carries. An empty one says that the holder has
 	/// already received it, so a caller must not fill it.
 	pub(crate) fn texts_mut(&mut self) -> impl Iterator<Item = &mut NoticeText> {
@@ -77,16 +86,16 @@ struct Piece {
 	/// What waits for the holder, and empty once delivered: the words that hand the work
 	/// over, with what Aidash says about them.
 	message: Vec<NoticeText>,
-	/// The delivered text, kept for an External Agent seat only. A replacement Run
-	/// of that seat has no tool to read what its predecessor was sent (ADR 0252).
+	/// The delivered text, kept to split a joined file delivery or for a seat
+	/// whose replacement cannot read its predecessor's inputs (ADR 0252).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	given: Option<NoticeText>,
 	/// The Run that wrote `message`, or `None` when the host did. The text can wait at
 	/// a join or be sent again, and its reads must stay with that Run (ADR 0221).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	posted_by: Option<uuid::Uuid>,
-	/// Which release of this `Work` handed the piece to its holder, for an External Agent
-	/// seat and for every result of a Work Queue item. The [`Notice`] names it, because
+	/// Which release handed the piece to its holder, for kept texts and
+	/// every result of a Work Queue item. The [`Notice`] names it, because
 	/// an unrelated post can have the same text, and another notice can still be held.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	release: Option<u64>,
@@ -157,12 +166,22 @@ impl Piece {
 		let mixed = words.windows(2).any(|pair| pair[0].by != pair[1].by);
 		let text = if aidash.is_empty() && !mixed {
 			let by = words.first().map_or(Writer::Unrecorded, |first| first.by);
+			let producers = words
+				.iter()
+				.flat_map(|said| said.producers.iter().copied())
+				.collect();
+			let exchange = words.iter_mut().find_map(|said| said.exchange.take());
 			let text = words
 				.into_iter()
 				.map(|said| said.text)
 				.collect::<Vec<_>>()
 				.join("\n\n");
-			NoticeText::Words(Said { by, text })
+			NoticeText::Words(Said {
+				exchange,
+				by,
+				text,
+				producers,
+			})
 		} else {
 			NoticeText::Work { aidash, words }
 		};
@@ -284,13 +303,12 @@ pub struct HeldRequest {
 pub struct Notice {
 	pub recipient: Option<String>,
 	pub messages: Vec<NoticeText>,
-	/// The released work whose texts are in `messages`, by [`Given::piece`]: all of it
-	/// for an External Agent seat, and only the results of Work Queue items for every
-	/// other recipient. Empty for a note and an answer.
+	/// Releases named by [`Given::piece`] for kept texts and Work Queue
+	/// results. Empty for a note and an answer.
 	pub pieces: Vec<u64>,
 }
 
-/// A text that an External Agent seat was given for work it still holds.
+/// A text the seat was given for work it still holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Given<'a> {
 	/// Names this delivery within its [`Work`].
@@ -1307,7 +1325,7 @@ impl Work {
 			.collect::<Vec<_>>()
 			.join("\n\n")
 	}
-	/// The texts an External Agent seat was given for the work it still holds.
+	/// The texts kept for the work this seat still holds.
 	pub fn given(&self, seat: &str) -> impl Iterator<Item = Given<'_>> {
 		self.pieces
 			.iter()
@@ -1331,13 +1349,45 @@ impl Work {
 		}
 	}
 
-	/// Split what one notice brings to an External Agent seat by the Ask it belongs to
-	/// and by the Run that wrote it, so that the host can name the Ask in each
+	/// Associate only the new, still waiting pieces of this Ask or Pass with
+	/// its admitted files. A return can also wait for another branch to end.
+	/// An immediate delivery has already taken its words out of both buffers.
+	pub fn defer_exchange(
+		&mut self,
+		seat: &str,
+		added: usize,
+		returning: bool,
+		exchange: &DeferredExchange,
+	) -> bool {
+		let mut held = false;
+		for piece in self.pieces.iter_mut().rev().take(added) {
+			if piece.holder == seat
+				&& piece.posted_by == Some(exchange.author)
+				&& let [NoticeText::Words(said)] = piece.message.as_mut_slice()
+			{
+				said.exchange = Some(Box::new(exchange.clone()));
+				held = true;
+			}
+		}
+		if returning
+			&& let Some(NoticeText::Words(said)) = self
+				.answers
+				.get_mut(seat)
+				.and_then(|texts| texts.last_mut())
+		{
+			said.exchange = Some(Box::new(exchange.clone()));
+			held = true;
+		}
+		held
+	}
+
+	/// Split what one notice brings to a seat by Ask, author and exchange,
+	/// so that the host can name the Ask in each
 	/// delivery's key and keep each producer. `pieces` comes from the notice: only it
 	/// tells which texts are held work, because a note can have the same text. The
 	/// request ID and the author come from that work and never from a header a
 	/// Participant wrote.
-	/// For every other recipient the notice stays in one part.
+	/// A release without kept texts or delayed files stays in one part.
 	pub fn split_by_request(
 		&self,
 		seat: &str,
@@ -1363,7 +1413,9 @@ impl Work {
 			};
 			let text = messages.remove(index);
 			let same = parts.iter_mut().find(|part| {
-				part.request.as_deref() == given.request && part.author == given.author
+				part.request.as_deref() == given.request
+					&& part.author == given.author
+					&& part.messages[0].exchange() == given.text.exchange()
 			});
 			match same {
 				Some(part) => {
@@ -1376,6 +1428,18 @@ impl Work {
 					messages: vec![text],
 					pieces: vec![given.piece],
 				}),
+			}
+		}
+		// An answer has no held piece. Its writer and exchange still travel
+		// together when the last branch releases the buffered answers.
+		if pieces.is_empty() {
+			for text in messages.extract_if(.., |text| text.exchange().is_some()) {
+				parts.push(NoticePart {
+					request: None,
+					author: text.exchange().map(|file| file.author),
+					messages: vec![text],
+					pieces: Vec::new(),
+				});
 			}
 		}
 		if !parts.is_empty() && parts.iter().all(|part| part.request.is_some()) {
@@ -1851,7 +1915,15 @@ impl Work {
 			{
 				continue;
 			}
-			let keep = matches!(p, super::Participant::ExternalAgent { .. });
+			// A delayed exchange must remain distinguishable from the Pass
+			// that releases it, even for ordinary Agents and identical words.
+			let keep = matches!(p, super::Participant::ExternalAgent { .. })
+				|| self.pieces.iter().any(|piece| {
+					piece.holder == id && piece.message.iter().any(|text| text.exchange().is_some())
+				}) || doc
+				.load_balancing
+				.iter()
+				.any(|q| q.members.iter().any(|m| m == id));
 			let mut messages = vec![];
 			let mut pieces = vec![];
 			for piece in self
@@ -1859,7 +1931,15 @@ impl Work {
 				.iter_mut()
 				.filter(|p| p.holder == id && !p.message.is_empty())
 			{
-				messages.push(piece.take_delivery(keep));
+				let text = piece.take_delivery(keep);
+				// Seats that keep pieces split by each piece's author/request.
+				// Other recipients need any earlier authors attached on both
+				// explicit releases and ordinary final Passes that release a join.
+				messages.push(if !keep {
+					text.with_producers(piece.posted_by)
+				} else {
+					text
+				});
 				piece.release = None;
 				if keep || piece.delivery.is_some() {
 					self.releases += 1;
@@ -2067,6 +2147,7 @@ pub const TOOLS: &[&str] = &[
 	"conductor_ask",
 	"queue_enqueue",
 	"queue_delivery_read",
+	"queue_delivery_ask",
 	"queue_delivery_decide",
 	"queue_wave_read",
 	"report_invalid_input",
@@ -2144,6 +2225,15 @@ pub fn outside_recipients(doc: &Topology, queue: &str) -> BTreeSet<String> {
 		})
 		.filter(|[from, to]| slot.members.contains(from) && !slot.members.contains(to))
 		.map(|[_, to]| to.clone())
+		.collect()
+}
+
+/// Who hands work on to whom. A Back Pass returns work instead.
+pub fn forward_passes(doc: &Topology) -> BTreeSet<[&str; 2]> {
+	routes(doc)
+		.into_iter()
+		.filter(|route| route.back.is_none())
+		.map(|route| [route.from, route.to])
 		.collect()
 }
 
@@ -2239,6 +2329,105 @@ pub fn check_queue_replacement(
 	Ok(())
 }
 
+/// Static role facts for one Participant in a Topology, used to narrow
+/// model-facing coordination ToolSpecs without breaking Request Head caching
+/// (ADR 0272).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TeamToolShape {
+	/// Participant can receive an Ask (directly or through a Pass transfer)
+	/// and so may need `work_return.request_id`.
+	pub can_be_asked: bool,
+	/// Participant has a writable Ask or Pass route to a Node Participant and
+	/// so may answer a receiving-Node question through `work_return.question`.
+	pub can_reach_node: bool,
+	/// Participant is an Exit Point of a planned Task that declares named
+	/// results, so `work_return.result` and `continue_work` apply.
+	pub confirms_named_result: bool,
+	/// Participant closes an outgoing `break_continue` Back Pass loop, so
+	/// `pass.loop` applies.
+	pub closes_controlled_loop: bool,
+}
+
+impl TeamToolShape {
+	/// Conservative shape when a draining Participant's earlier Topology
+	/// revision is unavailable; keeps optional reply selectors available.
+	pub const fn full() -> Self {
+		Self {
+			can_be_asked: true,
+			can_reach_node: true,
+			confirms_named_result: true,
+			closes_controlled_loop: true,
+		}
+	}
+}
+
+/// Derive a Participant's static coordination-tool shape from its current
+/// Topology and whether its planned Task declares named results (ADR 0272).
+pub fn tool_shape(doc: &Topology, id: &str, has_named_results: bool) -> TeamToolShape {
+	let slots = queued_slots(doc);
+	let own_slot = slots.iter().find(|slot| slot.members.contains(id));
+	// A Pass transfers the duty to answer an Ask. Walk backwards across
+	// incoming Pass edges (restricted to the same Work Queue when queued) to
+	// determine whether `id` can ever hold an open Ask request.
+	let mut seen = BTreeSet::new();
+	let mut pending = vec![id];
+	let mut can_be_asked = false;
+	while let Some(holder) = pending.pop() {
+		if !seen.insert(holder) {
+			continue;
+		}
+		for link in &doc.threads {
+			if link.ask.iter().any(|[_, to]| to == holder) {
+				can_be_asked = true;
+				break;
+			}
+			pending.extend(
+				link.pass
+					.iter()
+					.filter(|[from, to]| {
+						to == holder
+							&& match own_slot {
+								Some(slot) => slot.members.contains(from),
+								None => !slots.iter().any(|slot| slot.members.contains(from)),
+							}
+					})
+					.map(|[from, _]| from.as_str()),
+			);
+		}
+		if can_be_asked {
+			break;
+		}
+	}
+	let node_ids: BTreeSet<&str> = doc
+		.participants
+		.iter()
+		.filter(|p| matches!(p, super::Participant::Node { .. }))
+		.map(super::Participant::id)
+		.collect();
+	let can_reach_node = !node_ids.is_empty()
+		&& doc.threads.iter().any(|link| {
+			link.writers.iter().any(|w| w == id)
+				&& link
+					.ask
+					.iter()
+					.chain(&link.pass)
+					.any(|[from, to]| from == id && node_ids.contains(to.as_str()))
+		});
+	let confirms_named_result = has_named_results && doc.exit_points.iter().any(|exit| exit == id);
+	let closes_controlled_loop = doc.threads.iter().any(|link| {
+		link.writers.iter().any(|w| w == id)
+			&& link.back.iter().any(|back| {
+				back.pair[0] == id && back.control() == super::LoopControl::BreakContinue
+			})
+	});
+	TeamToolShape {
+		can_be_asked,
+		can_reach_node,
+		confirms_named_result,
+		closes_controlled_loop,
+	}
+}
+
 pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 	let slots = queued_slots(doc);
 	let in_queue = slots.iter().any(|slot| slot.members.contains(id));
@@ -2314,6 +2503,7 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 		),
 		("queue_enqueue", may_enqueue),
 		("queue_delivery_read", is_delivery_recipient),
+		("queue_delivery_ask", is_delivery_recipient),
 		("queue_delivery_decide", is_delivery_recipient),
 		("queue_wave_read", may_enqueue),
 	] {

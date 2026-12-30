@@ -84,7 +84,9 @@ pub(crate) async fn insert_definition<E: OrmExecutor>(
 		.rows_affected
 		== 1;
 	let stored = definition(db, tenant, &entry.id, &entry.version).await?;
-	if stored.metadata.0 != value {
+	if aidash_domain::registry::bindings::canonical_registration_value(&stored.metadata.0)
+		!= aidash_domain::registry::bindings::canonical_registration_value(&value)
+	{
 		return Err(Error::Conflict(
 			"published versions are immutable; choose a new version".into(),
 		));
@@ -155,7 +157,9 @@ pub(crate) async fn assign_id<E: OrmExecutor>(
 		.filter(RegistryRequest::field_key().eq(key))
 		.get_with_db(db)
 		.await?;
-	if stored.request.0 != request {
+	if aidash_domain::registry::bindings::canonical_registration_value(&stored.request.0)
+		!= aidash_domain::registry::bindings::canonical_registration_value(&request)
+	{
 		return Err(Error::Conflict(
 			"registration idempotency key reused with different input".into(),
 		));

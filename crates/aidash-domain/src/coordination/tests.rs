@@ -7,101 +7,49 @@ fn words() -> String {
 	"the words".into()
 }
 
-#[rstest]
-#[case::invalid(
-	Refusal::Blocked { cause: BlockedCause::Invalid, words: words() },
-	"blocked_invalid_input",
-	"The tool did not accept the call; the reason is quoted here."
-)]
-#[case::conflict(
-	Refusal::Blocked { cause: BlockedCause::Conflict, words: words() },
-	"blocked_by_state",
-	"The current state did not allow the call; the reason is quoted here."
-)]
-#[case::scratch(
-	Refusal::Blocked { cause: BlockedCause::ScratchAccessDenied, words: words() },
-	"scratch_access_denied",
-	"The Run may not use this Scratch Space tool; the check is quoted here."
-)]
-#[case::enqueue(
-	Refusal::EnqueueCircularWait { words: words() },
-	"circular_wait",
-	"Adding these items would make a circular wait, so none were added."
-)]
-#[case::ask(
-	Refusal::AskCircularWait { words: words(), notified: false },
-	"circular_wait",
-	"This ask would make a circular wait, so it was not sent."
-)]
-#[case::ask_notified(
-	Refusal::AskCircularWait { words: words(), notified: true },
-	"circular_wait",
-	"This ask would make a circular wait, so it was not sent. The team was sent a notice of it."
-)]
-#[case::pilot(
-	Refusal::PilotDecisionRefused { words: words() },
-	"pilot_decision_refused",
-	"The pilot decision was not recorded; the reason is quoted here."
-)]
-#[case::resume(
-	Refusal::QueueResumeRefused { words: words() },
-	"queue_resume_refused",
-	"The Work Queue was not resumed; the reason is quoted here."
-)]
-#[case::plan_change(
-	Refusal::PlanChangeUnreadable { words: words() },
-	"task_plan_change_unreadable",
-	"The Task Plan change did not pass the checks of its form; the findings are quoted here."
-)]
-#[case::under_review(
-	Refusal::ProposalUnderReview { proposal: ID },
-	"proposal_under_review",
-	"Proposal 00000000-0000-0000-0000-000000000000 is under review. Another proposal can be submitted once the Conductor decides it."
-)]
-#[case::created(
-	Refusal::TaskCreatedNotDelegated { task: ID, words: words() },
-	"task_created_not_delegated",
-	"Task 00000000-0000-0000-0000-000000000000 was created, but it was not delegated; the reason is quoted here."
-)]
-#[case::goal(
-	Refusal::GoalSetNotDelegated { task: ID, words: words() },
-	"goal_set_not_delegated",
-	"The Goal of Task 00000000-0000-0000-0000-000000000000 was set, but the Task was not delegated; the reason is quoted here."
-)]
-#[case::follow_up(
-	Refusal::FollowUpRefused { words: words() },
-	"follow_up_refused",
-	"The team action was recorded, but a step after it was refused; the reason is quoted here."
-)]
-#[case::not_applied(
-	Refusal::ChangeNotApplied { words: words() },
-	"change_not_applied",
-	"Nothing was changed: the document has violations, which are quoted here."
-)]
-#[case::partly(
-	Refusal::ConfigurationPartlyApplied { words: words() },
-	"configuration_partly_applied",
-	"Part of the configuration change was applied and a later step failed, as quoted here."
-)]
-#[case::outcome_unknown(
-	Refusal::ConfigurationOutcomeUnknown { words: words() },
-	"configuration_outcome_unknown",
-	"The configuration request was sent and did not report success, so whether it took effect is not known. The answer is quoted here."
-)]
-#[case::unread(
-	Refusal::ConfigurationUnread { words: words() },
-	"configuration_unread",
-	"This part of the overview could not be read; the reason is quoted here."
-)]
-fn each_case_has_its_code_and_text(
-	#[case] refusal: Refusal,
-	#[case] code: &str,
-	#[case] message: &str,
-) {
-	let explanation = refusal.explain();
-
-	assert_eq!(explanation.code().as_str(), code);
-	assert_eq!(explanation.message().as_str(), message);
+refusal_cases! { each_case_has_its_code_and_text(Refusal);
+	invalid: Refusal::Blocked { cause: BlockedCause::Invalid, words: words() } =>
+		"blocked_invalid_input", "The tool did not accept the call; the reason is quoted here.";
+	conflict: Refusal::Blocked { cause: BlockedCause::Conflict, words: words() } =>
+		"blocked_by_state", "The current state did not allow the call; the reason is quoted here.";
+	scratch: Refusal::Blocked { cause: BlockedCause::ScratchAccessDenied, words: words() } =>
+		"scratch_access_denied", "The Run may not use this Scratch Space tool; the check is quoted here.";
+	enqueue: Refusal::EnqueueCircularWait { words: words() } =>
+		"circular_wait", "Adding these items would make a circular wait, so none were added.";
+	ask: Refusal::AskCircularWait { words: words(), notified: false } =>
+		"circular_wait", "This ask would make a circular wait, so it was not sent.";
+	ask_notified: Refusal::AskCircularWait { words: words(), notified: true } =>
+		"circular_wait",
+		"This ask would make a circular wait, so it was not sent. The team was sent a notice of it.";
+	pilot: Refusal::PilotDecisionRefused { words: words() } =>
+		"pilot_decision_refused", "The pilot decision was not recorded; the reason is quoted here.";
+	resume: Refusal::QueueResumeRefused { words: words() } =>
+		"queue_resume_refused", "The Work Queue was not resumed; the reason is quoted here.";
+	plan_change: Refusal::PlanChangeUnreadable { words: words() } =>
+		"task_plan_change_unreadable",
+		"The Task Plan change did not pass the checks of its form; the findings are quoted here.";
+	under_review: Refusal::ProposalUnderReview { proposal: ID } =>
+		"proposal_under_review",
+		"Proposal 00000000-0000-0000-0000-000000000000 is under review. Another proposal can be submitted once the Conductor decides it.";
+	created: Refusal::TaskCreatedNotDelegated { task: ID, words: words() } =>
+		"task_created_not_delegated",
+		"Task 00000000-0000-0000-0000-000000000000 was created, but it was not delegated; the reason is quoted here.";
+	goal: Refusal::GoalSetNotDelegated { task: ID, words: words() } =>
+		"goal_set_not_delegated",
+		"The Goal of Task 00000000-0000-0000-0000-000000000000 was set, but the Task was not delegated; the reason is quoted here.";
+	follow_up: Refusal::FollowUpRefused { words: words() } =>
+		"follow_up_refused",
+		"The team action was recorded, but a step after it was refused; the reason is quoted here.";
+	not_applied: Refusal::ChangeNotApplied { words: words() } =>
+		"change_not_applied", "Nothing was changed: the document has violations, which are quoted here.";
+	partly: Refusal::ConfigurationPartlyApplied { words: words() } =>
+		"configuration_partly_applied",
+		"Part of the configuration change was applied and a later step failed, as quoted here.";
+	outcome_unknown: Refusal::ConfigurationOutcomeUnknown { words: words() } =>
+		"configuration_outcome_unknown",
+		"The configuration request was sent and did not report success, so whether it took effect is not known. The answer is quoted here.";
+	unread: Refusal::ConfigurationUnread { words: words() } =>
+		"configuration_unread", "This part of the overview could not be read; the reason is quoted here.";
 }
 
 #[rstest]
@@ -182,6 +130,7 @@ fn data_that_looks_like_an_error_stays_done(#[case] tool: &str, #[case] receipt:
 	task::TaskRefusal::DelegatedUnderOtherAuthority,
 	"delegated_under_other_authority"
 )]
+#[case::remote_goal(task::TaskRefusal::RemoteGoalPinned, "remote_goal_pinned")]
 #[case::unrecorded(
 	task::TaskRefusal::DelegationUnrecorded { task: Some(ID), words: words() },
 	"delegation_unrecorded"
@@ -221,6 +170,11 @@ fn an_unrecorded_delegation_names_the_task_and_is_uncertain() {
 	None
 )]
 #[case::ended(crate::subnodes::Refusal::Ended, "subnode_ended", None)]
+#[case::member(
+	crate::subnodes::Refusal::MemberUnavailable("agent@2.0.0".into()),
+	"subnode_member_unavailable",
+	Some("agent@2.0.0")
+)]
 fn a_subnode_refusal_quotes_only_the_item(
 	#[case] refusal: crate::subnodes::Refusal,
 	#[case] code: &str,
@@ -278,4 +232,61 @@ fn a_replayed_receipt_gives_the_same_answer() {
 
 	assert_eq!(unapplied("topology_apply", violating()), first);
 	assert_eq!(unapplied("topology_apply", first.clone()), first);
+}
+
+#[rstest]
+#[case::catalog(
+	crate::federation::execution::Refusal::CatalogApproval,
+	"target_catalog_approval",
+	SameCall::FailsAgain
+)]
+#[case::policy(
+	crate::federation::execution::Refusal::Policy,
+	"target_policy_denied",
+	SameCall::FailsAgain
+)]
+#[case::node_use(
+	crate::federation::execution::Refusal::NodeUseDenied,
+	"target_node_use_denied",
+	SameCall::FailsAgain
+)]
+#[case::unreachable(
+	crate::federation::execution::Refusal::NodeUnreachable,
+	"target_node_unreachable",
+	SameCall::Unknown
+)]
+#[case::changed(
+	crate::federation::execution::Refusal::DefinitionChanged,
+	"target_definition_changed",
+	SameCall::MaySucceed
+)]
+#[case::unclassified(
+	crate::federation::execution::Refusal::ReceiverRefused(
+		crate::federation::execution::ReceiverRefusal::Unclassified
+	),
+	"target_refused",
+	SameCall::Unknown
+)]
+fn a_target_refusal_has_its_own_code(
+	#[case] reason: crate::federation::execution::Refusal,
+	#[case] code: &str,
+	#[case] same_call: SameCall,
+) {
+	let explanation = Refusal::Task(task::TaskRefusal::TargetRefused(reason)).explain();
+
+	assert_eq!(explanation.code().as_str(), code);
+	assert_eq!(explanation.same_call(), same_call);
+}
+
+#[rstest]
+fn an_unanswered_admission_names_the_task_and_claims_no_outcome() {
+	let explanation = Refusal::Task(task::TaskRefusal::AdmissionUnanswered { task: ID }).explain();
+
+	assert_eq!(explanation.same_call(), SameCall::Unknown);
+	assert!(
+		explanation
+			.message()
+			.to_string()
+			.contains(&format!("Task {ID} may or may not be admitted"))
+	);
 }

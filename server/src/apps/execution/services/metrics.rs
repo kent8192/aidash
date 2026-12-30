@@ -105,8 +105,7 @@ async fn sample_runner(runner: Option<aidash_integrations::runner::RunnerHttp>) 
 }
 
 async fn sample_outages(pool: Option<crate::database::native::Pool>) {
-	use aidash_application::tenancy::DeploymentScopeReason;
-	use std::collections::BTreeMap;
+	use crate::apps::execution::repositories::outages;
 	let Some(pool) = pool else {
 		return std::future::pending::<()>().await;
 	};
@@ -114,16 +113,11 @@ async fn sample_outages(pool: Option<crate::database::native::Pool>) {
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	loop {
 		tick.tick().await;
-		let Ok((rows, parked)) = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				use crate::apps::execution::repositories::outages;
-				let reason = DeploymentScopeReason::UsageSampling;
-				let rows = outages::list(outside, &pool, reason).await?;
-				let parked = outages::parked_counts(outside, &pool, reason).await?;
-				Result::<_>::Ok((rows, parked))
-			}),
-		)
-		.await
+		let Ok(mut samples) =
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| outages::sample(outside, &pool).await,
+			))
+			.await
 		else {
 			metrics::gauge!("aidash_outage_sample_available").set(0.0);
 			continue;
@@ -138,18 +132,13 @@ async fn sample_outages(pool: Option<crate::database::native::Pool>) {
 			"Node",
 			"Decider",
 		] {
-			let mut counts = BTreeMap::new();
-			let mut incidents = 0;
-			let mut oldest = 0;
-			for row in rows.iter().filter(|row| row.kind == kind) {
-				incidents += 1;
-				oldest = oldest.max((now - row.since).num_seconds());
-				*counts.entry(row.reason.as_str()).or_insert(0) += row.waiting;
-			}
-			metrics::gauge!("aidash_outages_open", "kind"=>kind).set(incidents as f64);
+			let sample = samples.remove(kind).unwrap_or_default();
+			let oldest = sample
+				.oldest
+				.map_or(0, |since| (now - since).num_seconds().max(0));
+			metrics::gauge!("aidash_outages_open", "kind"=>kind).set(sample.open as f64);
 			metrics::gauge!("aidash_outage_oldest_seconds", "kind"=>kind).set(oldest as f64);
-			metrics::gauge!("aidash_outage_parked_runs", "kind"=>kind)
-				.set(*parked.get(kind).unwrap_or(&0) as f64);
+			metrics::gauge!("aidash_outage_parked_runs", "kind"=>kind).set(sample.parked as f64);
 			for reason in [
 				"timeout",
 				"transport",
@@ -170,7 +159,7 @@ async fn sample_outages(pool: Option<crate::database::native::Pool>) {
 				"plan_allowance",
 			] {
 				metrics::gauge!("aidash_outage_runs_waiting", "kind"=>kind, "reason"=>reason)
-					.set(*counts.get(reason).unwrap_or(&0) as f64);
+					.set(*sample.waiting.get(reason).unwrap_or(&0) as f64);
 			}
 		}
 	}

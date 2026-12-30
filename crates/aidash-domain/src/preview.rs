@@ -31,9 +31,11 @@ const LABEL_MAX: usize = 63;
 
 /// The `core_previews.kind` of a Browser Handover screen.
 pub const HANDOVER_KIND: &str = "handover";
+/// The `core_previews.kind` of a Tenant App Placement origin (#1658).
+pub const APP_KIND: &str = "app";
 
-/// What a Preview shows: one File version, one Live preview, or the screen of
-/// one Browser Handover (ADR 0163).
+/// What a Preview shows: one File version, one Live preview, the screen of
+/// one Browser Handover (ADR 0163), or one Tenant App Placement (#1658).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PreviewKind {
@@ -49,6 +51,10 @@ pub enum PreviewKind {
 	Handover {
 		request_id: Uuid,
 	},
+	/// One Tenant App Placement's stable origin (#1658 d12, d37).
+	App {
+		placement_id: Uuid,
+	},
 }
 
 impl PreviewKind {
@@ -57,6 +63,7 @@ impl PreviewKind {
 			Self::File { .. } => "file",
 			Self::Live { .. } => "live",
 			Self::Handover { .. } => HANDOVER_KIND,
+			Self::App { .. } => APP_KIND,
 		}
 	}
 }
@@ -281,6 +288,32 @@ pub fn content_security_policy(frame_ancestor: &str) -> Result<String> {
 	Ok(format!(
 		"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; media-src 'self'; worker-src 'self' blob:; frame-ancestors {frame_ancestor}; base-uri 'self'; form-action 'self'; object-src 'none'"
 	))
+}
+
+/// The Content Security Policy every Tenant App response carries (#1658 d4, d29).
+///
+/// Scripts may load only from `'self'` and normalized HTTPS hosts in
+/// `cdn_allowlist`; `connect-src` stays strictly `'self'`; an invalid
+/// `frame_ancestor` fails closed to `'none'`.
+pub fn app_content_security_policy(frame_ancestor: &str, cdn_allowlist: &[String]) -> String {
+	let frame_ancestor = origin(frame_ancestor).unwrap_or_else(|_| "'none'".to_owned());
+	let mut cdn_sources = Vec::new();
+	for entry in cdn_allowlist {
+		if let Some(host) = crate::apps::cdn::normalize_cdn_host(entry) {
+			let source = format!("https://{host}");
+			if !cdn_sources.contains(&source) {
+				cdn_sources.push(source);
+			}
+		}
+	}
+	let extra = if cdn_sources.is_empty() {
+		String::new()
+	} else {
+		format!(" {}", cdn_sources.join(" "))
+	};
+	format!(
+		"default-src 'self'; script-src 'self'{extra}; style-src 'self' 'unsafe-inline'{extra}; img-src 'self' data: blob:; font-src 'self'{extra}; connect-src 'self'; media-src 'self'; worker-src 'self' blob:; frame-ancestors {frame_ancestor}; base-uri 'self'; form-action 'self'; object-src 'none'"
+	)
 }
 
 /// The `Host` header of a Preview request, without its port.

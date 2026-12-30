@@ -212,8 +212,8 @@ pub fn compare(old: &Entry, new: &Entry) -> Result<Vec<String>> {
 			}
 		}
 		"agent" => {
-			let a: AgentBindings = serde_json::from_value(old.config.clone())?;
-			let b: AgentBindings = serde_json::from_value(new.config.clone())?;
+			let a: AgentBindings = AgentBindings::from_stored(old.config.clone())?;
+			let b: AgentBindings = AgentBindings::from_stored(new.config.clone())?;
 			let node = old
 				.binding_normalization
 				.as_ref()

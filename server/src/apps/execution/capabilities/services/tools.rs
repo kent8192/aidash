@@ -58,13 +58,6 @@ impl CoreTool {
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
-		if self.name == "skill_read" && input.get("skill").is_some() {
-			return crate::tool::builtins()
-				.get("skill_read")
-				.expect("legacy Skill reader")
-				.invoke(outside, ctx, input, key)
-				.await;
-		}
 		if self.name == "mcp_stdio" {
 			// The group only carries the Tenant's approval (ADR 0073).
 			return Err(
@@ -86,27 +79,25 @@ impl CoreTool {
 					aidash_domain::ForbiddenReason::LocalRunOnly,
 				));
 			}
-			return ctx
-				.store
-				.browser_sessions
-				.invoke(
-					outside,
-					ctx.run.id,
-					authority.browser_host(&ctx.store, &ctx.run),
-					self.name,
-					input,
-					key,
-				)
-				.await
+			let host = authority.browser_host(&ctx.store, &ctx.run, &ctx.scope);
+			return authority
+				.outside_transaction(outside, async |outside| {
+					ctx.store
+						.browser_sessions
+						.invoke(outside, ctx.run.id, host, self.name, input, key)
+						.await
+				})
+				.await?
 				.map_err(Into::into);
 		}
 		// A Run executing here for another Home reaches the Home's person and the Home's Run
 		// through the Home, not through this Node's own people and Areas (ADR 0139). Neither
 		// call holds a transaction across its Federation requests.
 		if self.name == "outbound_get" && !ctx.run.is_local(ctx.store.deployment.as_str()) {
-			return authority
-				.outbound_to_home(&ctx.store, &ctx.run, &ctx.home, input, key)
-				.await;
+			return Box::pin(
+				authority.outbound_to_home(outside, &ctx.store, &ctx.run, &ctx.home, input, key),
+			)
+			.await;
 		}
 		if crate::apps::drives::tools::handles(self.name, &input) {
 			return authority
@@ -114,23 +105,23 @@ impl CoreTool {
 				.await;
 		}
 		if self.name == aidash_domain::external_agent::TOOL {
-			return authority
-				.external_agent(outside, &ctx.store, &ctx.run, self.name, input, key)
-				.await;
+			return Box::pin(
+				authority.external_agent(outside, &ctx.store, &ctx.run, self.name, input, key),
+			)
+			.await;
 		}
 		let shared_read = aidash_domain::tool::concurrency::batchable(&self.contract.behavior)
 			&& aidash_domain::tool::concurrency::shares_every_resource(self.name, &input);
-		authority
-			.core_tool(
-				outside,
-				&ctx.store,
-				&ctx.run,
-				self.name,
-				input,
-				key,
-				shared_read,
-			)
-			.await
+		Box::pin(authority.core_tool(
+			outside,
+			&ctx.store,
+			&ctx.run,
+			self.name,
+			input,
+			key,
+			shared_read,
+		))
+		.await
 	}
 }
 /// The model and HTTP APIs share the exact deserialization types. Inline local
@@ -237,82 +228,12 @@ pub(crate) fn pre_scratch_specifications() -> BTreeMap<String, ToolSpec> {
 	.map(|(name, description, parameters)| (name.to_owned(), ToolSpec { name: name.into(), description: description.into(), parameters }))
 	.collect()
 }
-/// The Skill tool declarations that took a required Skill digest, before #1844.
-pub(crate) fn digest_skill_specifications() -> BTreeMap<String, ToolSpec> {
-	use super::skills::SkillList;
-
-	#[derive(schemars::JsonSchema)]
-	#[serde(deny_unknown_fields)]
-	#[schemars(rename = "SkillLoad")]
-	#[allow(dead_code)]
-	struct DigestSkillLoad {
-		skill_id: uuid::Uuid,
-		expected_digest: String,
-	}
-
-	#[derive(schemars::JsonSchema)]
-	#[serde(deny_unknown_fields)]
-	#[schemars(rename = "SkillRead")]
-	#[allow(dead_code)]
-	struct DigestSkillRead {
-		skill_id: uuid::Uuid,
-		digest: String,
-		path: String,
-		/// Zero-based Unicode scalar-value position in the text file.
-		offset: Option<usize>,
-		/// Maximum scalar values; encoded-byte resource limits apply independently.
-		max_chars: Option<usize>,
-	}
-
-	let legacy_reader = crate::tool::builtins()
-		.get("skill_read")
-		.expect("legacy Skill reader")
-		.specification()
-		.parameters;
-	[
-		("skill_list", SKILL_LIST_DESCRIPTION, schema::<SkillList>()),
-		(
-			"skill_load",
-			SKILL_LOAD_DESCRIPTION,
-			schema::<DigestSkillLoad>(),
-		),
-		(
-			"skill_read",
-			SKILL_READ_DESCRIPTION,
-			json!({"oneOf":[schema::<DigestSkillRead>(),legacy_reader]}),
-		),
-	]
-	.into_iter()
-	.map(|(name, description, parameters)| {
-		(
-			name.to_owned(),
-			ToolSpec {
-				name: name.into(),
-				description: description.into(),
-				parameters,
-			},
-		)
-	})
-	.collect()
-}
-
-const SKILL_LIST_DESCRIPTION: &str =
-	"List pinned Skill metadata. Select by UUID and origin because names can collide.";
-const SKILL_LOAD_DESCRIPTION: &str = "Load complete immutable Skill instructions and inventory. Loading never executes scripts or raises permissions.";
-const SKILL_READ_DESCRIPTION: &str =
-	"Read a bounded pinned Skill file or an exact legacy Registry Skill.";
-
 /// Provider implementation inventory; capability availability comes from Bindings.
 pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 	let mut tools = BTreeMap::<String, Arc<dyn Tool>>::new();
-	use super::{
-		approvals::Outbound,
-		contracts::*,
-		python::Python,
-		skills::{SkillList, SkillLoad, SkillRead},
-	};
+	use super::{approvals::Outbound, contracts::*, python::Python};
 	use crate::apps::execution::capabilities::serializers::contracts as pod;
-	for (name, description, mut parameters) in [
+	for (name, description, parameters) in [
 		(
 			"file_search",
 			"Search authorized files with located provenance and revision-bound continuation. In path mode an empty query lists every path in the scope. scope=reference_documents searches your Reference Documents. scope=drive searches authorized Node Drives. scope=scratch searches the Scratch Space your commands run in (literal, regex or path mode, optional glob). A search returns what it found within a few seconds and the page size; continue it with next_cursor.",
@@ -433,18 +354,7 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 			"Lets the stdio MCP servers of this Agent's plugins run in the Run's Execution Pod. Call their tools by the names they were given; this tool does nothing itself.",
 			json!({"type":"object","properties":{},"additionalProperties":false}),
 		),
-		("skill_list", SKILL_LIST_DESCRIPTION, schema::<SkillList>()),
-		("skill_load", SKILL_LOAD_DESCRIPTION, schema::<SkillLoad>()),
-		("skill_read", SKILL_READ_DESCRIPTION, schema::<SkillRead>()),
 	] {
-		if name == "skill_read" {
-			let legacy = crate::tool::builtins()
-				.get("skill_read")
-				.expect("legacy Skill reader")
-				.specification()
-				.parameters;
-			parameters = json!({"oneOf":[parameters,legacy]});
-		}
 		tools.insert(
 			name.into(),
 			Arc::new(CoreTool {

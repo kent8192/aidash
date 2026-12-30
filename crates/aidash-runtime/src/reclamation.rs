@@ -19,6 +19,7 @@ pub async fn run(
 		passes
 			.run(reclamation::sweep(outside, repository, runner, &mut cursor))
 			.await;
+		outside.require_disposed("the next pass")?;
 		passes.pause(&mut stopping).await;
 	}
 	Ok(())

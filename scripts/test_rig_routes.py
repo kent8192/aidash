@@ -38,3 +38,8 @@ class RouteTests(unittest.TestCase):
         self.models["models"].clear()
         with self.assertRaisesRegex(ValueError, "ocr"):
             self.verify()
+
+    def test_a_pinned_registry_version_cannot_select_two_provider_models(self):
+        self.routes["conductor"] = "reader@1=writer"
+        with self.assertRaisesRegex(ValueError, "conductor"):
+            self.verify()

@@ -2,6 +2,7 @@
 #![allow(unused_imports)]
 use super::conductor_requests::unquoted;
 use super::*;
+use common::native_application as fixture;
 
 // ---------------------------------------------------------------- helpers
 
@@ -124,9 +125,7 @@ async fn start_thread(team: &SavedTeam, playbooks: Value, use_: &str) -> (u16, V
 #[rstest::rstest]
 #[tokio::test]
 async fn a_thread_started_as_written_runs_one_task_playbook(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::start(
 		&fixture,
@@ -158,9 +157,7 @@ async fn a_thread_started_as_written_runs_one_task_playbook(
 #[rstest::rstest]
 #[tokio::test]
 async fn as_written_with_two_playbooks_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
 	let first = register_playbook(&team, "first-team", one_task_playbook(agent_seat())).await;
@@ -180,9 +177,7 @@ async fn as_written_with_two_playbooks_is_refused(
 #[rstest::rstest]
 #[tokio::test]
 async fn as_written_with_an_open_seat_is_refused_naming_each_seat(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
 	let reference = register_playbook(&team, "open-team", one_task_playbook(open_seat())).await;
@@ -208,9 +203,7 @@ async fn as_written_with_an_open_seat_is_refused_naming_each_seat(
 #[rstest::rstest]
 #[tokio::test]
 async fn as_written_with_an_unapproved_playbook_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
 	// Registered, but never approved on this Node.
@@ -233,9 +226,7 @@ async fn as_written_with_an_unapproved_playbook_is_refused(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_thread_started_adapted_records_its_playbooks_and_still_designs(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::start(
 		&fixture,
@@ -267,9 +258,7 @@ async fn a_thread_started_adapted_records_its_playbooks_and_still_designs(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_duty_refuses_a_playbook_with_an_open_seat(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
 	let reference =
@@ -313,9 +302,7 @@ async fn a_duty_refuses_a_playbook_with_an_open_seat(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_duty_starts_several_playbook_tasks_without_calling_the_conductor(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = saved_team(&fixture).await;
 	let mut playbook = two_task_playbook();
@@ -326,7 +313,11 @@ async fn a_duty_starts_several_playbook_tasks_without_calling_the_conductor(
 	let duty = team.duty(json!({"approval_mode":"dont_ask"})).await;
 	team.make_due(duty).await;
 
-	let fired = pass(&team.runtime, Utc::now()).await.unwrap();
+	let fired = aidash_server::database::test_root(async |outside| {
+		pass(outside, &team.runtime, Utc::now()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(fired.started.len(), 1, "{fired:?}");
 	let run = team.run_of(fired.started[0]).await;
 	assert_eq!(run.step, 0);
@@ -399,9 +390,7 @@ async fn recall_package(fixture: &common::ApplicationFixture, package: &Value, r
 #[rstest::rstest]
 #[tokio::test]
 async fn a_recalled_playbook_refuses_a_new_thread(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
 	let reference = register_playbook(&team, "recalled-team", publishable_playbook()).await;
@@ -423,9 +412,7 @@ async fn a_recalled_playbook_refuses_a_new_thread(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_running_thread_continues_after_its_playbook_is_recalled(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut book = chain_playbook(json!({"exit_point":"worker"}));
 	let writer = runnable_publishable_playbook()["tasks"][0]["topology"]["participants"][0].clone();
@@ -509,9 +496,7 @@ async fn a_running_thread_continues_after_its_playbook_is_recalled(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_duty_is_halted_when_its_playbook_is_recalled(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = saved_team(&fixture).await;
 	let reference =
@@ -552,9 +537,7 @@ async fn a_duty_is_halted_when_its_playbook_is_recalled(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_plan_view_and_kanban_card_pin_the_playbooks_object(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut open = one_seat_task(open_seat());
 	open["id"] = json!("open");
@@ -633,9 +616,7 @@ async fn the_plan_view_and_kanban_card_pin_the_playbooks_object(
 #[rstest::rstest]
 #[tokio::test]
 async fn playbook_search_leaves_a_recalled_version_out(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::start(&fixture, false, vec![], Start::Design).await;
 	let config = publishable_playbook();
@@ -768,9 +749,7 @@ fn used_tool(run: &Run, name: &str) -> bool {
 #[tokio::test]
 async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 	#[case] confirmed_by: Value,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let conductor_confirms = confirmed_by == "conductor";
 	let scenario = Scenario::start(
@@ -796,7 +775,14 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 			{
 				let task = record["task"].as_str().unwrap();
 				if task != "c" && record["by"].is_object() && prompted.insert(task.to_owned()) {
-					scenario.responses.lock().unwrap().push_back(call(
+					let mut responses = scenario.responses.lock().unwrap();
+					if prompted.len() == 1 {
+						responses.push_back(call(
+							"capability_load",
+							json!({"alias": "task_plan_confirm"}),
+						));
+					}
+					responses.push_back(call(
 						"task_plan_confirm",
 						json!({"task":task,"result":"signed report","message":record["version"]}),
 					));
@@ -824,12 +810,15 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 		assert!(tokio::time::Instant::now() < deadline, "{card}");
 		tick(&worker).await;
 	}
-	let run = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!used_tool(&run, "task_plan_apply"),
 		"the host committed every Task"
@@ -861,9 +850,7 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 #[tokio::test]
 async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 	#[case] answer_kind: Option<&str>,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let change = |reasons: Value| {
 		let mut task = one_seat_task(agent_seat());
@@ -968,12 +955,15 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 		assert!(tokio::time::Instant::now() < deadline, "{used}");
 		tick(&worker).await;
 	}
-	let run = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	if let Some(kind) = answer_kind {
 		assert!(run.context.events().any(|event| matches!(event,
 			aidash_domain::context::ContextEvent::Human {request_kind,response,..}
@@ -992,10 +982,17 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 	let card = scenario.card().await;
 	let first = &card["task_plan"]["results"][0];
 	assert_eq!(first["task"], "a", "{card}");
-	scenario.responses.lock().unwrap().push_back(call(
-		"task_plan_confirm",
-		json!({"task":"a","result":"signed report","message":first["version"]}),
-	));
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.push_back(call(
+			"capability_load",
+			json!({"alias": "task_plan_confirm"}),
+		));
+		responses.push_back(call(
+			"task_plan_confirm",
+			json!({"task":"a","result":"signed report","message":first["version"]}),
+		));
+	}
 	let run = scenario
 		.advance_until(|run| used_tool(run, "task_plan_confirm"))
 		.await;
@@ -1016,9 +1013,7 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_adapted_playbook_arrives_in_an_envelope_and_a_departure_needs_a_reason(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let change = |reasons: Value| {
 		let mut task = one_seat_task(agent_seat());
@@ -1068,9 +1063,7 @@ async fn an_adapted_playbook_arrives_in_an_envelope_and_a_departure_needs_a_reas
 #[rstest::rstest]
 #[tokio::test]
 async fn playbook_search_returns_at_most_five_approved_playbooks(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::start(&fixture, false, vec![], Start::Design).await;
 	let team = SavedTeamAccess {
@@ -1169,12 +1162,15 @@ async fn apply_team(scenario: &Scenario, input: Value) -> Value {
 			})
 			.count()
 	};
-	let previous = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let previous = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	scenario
 		.responses
 		.lock()
@@ -1189,9 +1185,7 @@ async fn apply_team(scenario: &Scenario, input: Value) -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_direct_team_must_explain_replacing_the_recommended_agent(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut book = publishable_playbook();
 	book["tasks"][0]["topology"]["participants"][0]["ref"] =
@@ -1280,9 +1274,7 @@ async fn a_direct_team_must_explain_replacing_the_recommended_agent(
 async fn playbook_open_person_seat_needs_requester_confirmation(
 	#[case] tool: &str,
 	#[case] decision: &str,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut book = one_task_playbook(agent_seat());
 	let task = &mut book["tasks"][0];
@@ -1353,17 +1345,16 @@ async fn playbook_open_person_seat_needs_requester_confirmation(
 	}
 }
 
+// 0.1.3 and older have no Exposure policy, so their Runs end with
+// `exposure_retired` (ADR 0250).
 #[rstest::rstest]
-#[case("0.1.3")]
 #[case("0.1.4")]
 #[case("0.1.5")]
 #[case("0.1.6")]
 #[tokio::test]
 async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
 	#[case] version: &str,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::start(
 		&fixture,
@@ -1415,9 +1406,7 @@ async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
 #[rstest::rstest]
 #[tokio::test]
 async fn host_playbook_apply_accepts_a_group_larger_than_a_tool_document(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Cross the tool document limit without exceeding the 64,000-byte
 	// description limit for any individual Task the host creates.
@@ -1458,9 +1447,7 @@ async fn host_playbook_apply_accepts_a_group_larger_than_a_tool_document(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_adapted_playbook_needs_reasons_for_omissions_before_finishing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let explain = |reason: &str| {
 		call(

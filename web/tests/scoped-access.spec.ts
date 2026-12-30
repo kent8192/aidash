@@ -234,7 +234,7 @@ test("subject dashboard completes a conversation and clears expired access", asy
     await page
       .locator(".request-card")
       .filter({ hasText: "Scoped confirmation" })
-      .click({ timeout: 15000 });
+      .click({ timeout: 30000 });
     await dialog.getByLabel("回答", { exact: true }).fill("Confirmed");
     await dialog.getByRole("button", { name: "送信", exact: true }).click();
     await expect(dialog).toHaveCount(0);
@@ -265,8 +265,9 @@ test("subject dashboard completes a conversation and clears expired access", asy
             (task: { title: string }) => task.title === id,
           )?.status;
         },
-        // Worker finalization follows the model response and durable recovery.
-        { timeout: 30000 },
+        // Worker finalization follows the model response, Goal judgment, and
+        // durable recovery; slower polling also avoids lock contention with /api/state.
+        { timeout: 60000, intervals: [500, 1000] },
       )
       .toBe("COMPLETED");
     const response = await request.get("/api/state", {

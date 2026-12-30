@@ -42,10 +42,10 @@ const SESSION_COLUMNS: [&str; 13] = [
 	"token_hash",
 ];
 
-struct Policy {
-	access: i64,
-	idle: i64,
-	absolute: i64,
+pub(super) struct Policy {
+	pub(super) access: i64,
+	pub(super) idle: i64,
+	pub(super) absolute: i64,
 }
 impl Policy {
 	fn load() -> Result<Self> {
@@ -208,13 +208,14 @@ fn handoff_query(id: Uuid) -> String {
 		.to_string(PostgresQueryBuilder)
 }
 pub(crate) async fn authorize(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: HeaderMap,
 	input: AuthorizationRequest,
 ) -> Result<Response> {
 	let config = required_config(f)?;
 	let handoff: Handoff = query_as(&handoff_query(input.request))
-		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	if handoff.expires_at <= Utc::now()
@@ -226,7 +227,7 @@ pub(crate) async fn authorize(
 	let callback_origin = callback_url(&handoff.redirect_uri)?
 		.origin()
 		.ascii_serialization();
-	let session = match oidc::browser_session_from_headers(f, &headers).await {
+	let session = match oidc::browser_session_from_headers(outside, f, &headers).await {
 		Ok(session) => session,
 		Err(Error::Unauthorized) => {
 			return Ok(
@@ -253,7 +254,7 @@ pub(crate) async fn authorize(
 		)
 		.to_string(PostgresQueryBuilder);
 	if execute_query(&bind)
-		.execute(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.execute(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.rows_affected()
 		!= 1
@@ -288,7 +289,7 @@ pub(crate) async fn consent(
 	input: Consent,
 ) -> Result<Response> {
 	let config = required_config(f)?;
-	let session = oidc::browser_session_from_headers(f, &headers).await?;
+	let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
 	if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(config.public_origin)
 		|| digest(&input.csrf) != session.csrf_hash
 	{
@@ -352,7 +353,7 @@ pub(crate) async fn exchange(
 		.cond_where(proof.clone())
 		.to_string(PostgresQueryBuilder);
 	let browser_id = query_scalar::<Option<Uuid>>(&lookup)
-		.scalar_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.scalar_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.flatten()
 		.ok_or(Error::Unauthorized)?;
@@ -362,7 +363,7 @@ pub(crate) async fn exchange(
 		.and_where(Expr::col(table("id")).eq(Expr::value(browser_id)))
 		.to_string(PostgresQueryBuilder);
 	let browser: BrowserSession = query_as(&query)
-		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	if browser.desktop
@@ -375,8 +376,45 @@ pub(crate) async fn exchange(
 	let identity_id = browser.identity_id();
 	// Provider validation may perform pooled reads and writes. Finish it before
 	// reserving a transaction connection, even when the pool has only one slot.
-	oidc::validate_session_identity(f, browser).await?;
-	f.store
+	let browser = oidc::validate_session_identity(outside, f, browser).await?;
+	let checked_sid = browser.provider_sid.clone();
+	let session_id = Uuid::new_v4();
+	let provider_sid = if let Some(authority) = &f.config.common_auth {
+		let browser_session = browser
+			.provider_sid
+			.as_deref()
+			.and_then(|sid| Uuid::parse_str(sid).ok())
+			.ok_or(Error::Unauthorized)?;
+		Some(
+			outside
+				.exclusive(async || {
+					Ok::<_, Error>(
+						authority
+							.desktop_session(
+								browser_session,
+								identity_id,
+								session_id,
+								u32::try_from(policy.absolute).map_err(|_| {
+									Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
+								})?,
+								u32::try_from(policy.idle).map_err(|_| {
+									Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
+								})?,
+							)
+							.await?,
+					)
+				})
+				.await?
+				.to_string(),
+		)
+	} else {
+		browser.provider_sid.clone()
+	};
+	let issued = provider_sid
+		.as_deref()
+		.and_then(|sid| Uuid::parse_str(sid).ok());
+	let result = f
+		.store
 		.pool
 		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
 			lock_identity(tx, identity_id, LockMode::Share).await?;
@@ -411,6 +449,7 @@ pub(crate) async fn exchange(
 			.ok_or(Error::Unauthorized)?;
 			if browser.desktop
 				|| browser.identity_id() != identity_id
+				|| browser.provider_sid != checked_sid
 				|| browser.revoked_at.is_some()
 				|| browser.expires_at <= Utc::now()
 				|| browser.last_activity_at
@@ -418,87 +457,35 @@ pub(crate) async fn exchange(
 			{
 				return Err(Error::Unauthorized);
 			}
-			let session_id = Uuid::new_v4();
-			let provider_sid = if let Some(authority) = &f.config.common_auth {
-				let browser_session = browser
-					.provider_sid
-					.as_deref()
-					.and_then(|sid| Uuid::parse_str(sid).ok())
-					.ok_or(Error::Unauthorized)?;
-				Some(
-					authority
-						.desktop_session(
-							browser_session,
-							identity_id,
-							session_id,
-							u32::try_from(policy.absolute).map_err(|_| {
-								Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
-							})?,
-							u32::try_from(policy.idle).map_err(|_| {
-								Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
-							})?,
-						)
-						.await?
-						.to_string(),
-				)
-			} else {
-				browser.provider_sid.clone()
-			};
 			let tokens = Tokens {
 				access_token: format!("{ACCESS_PREFIX}{}", random_secret()),
 				refresh_token: format!("{REFRESH_PREFIX}{}", random_secret()),
 				expires_in: policy.access,
 			};
-			let insert = Query::insert()
-				.into_table(table("dashboard_sessions"))
-				.columns(
-					[
-						"id",
-						"identity_id",
-						"token_hash",
-						"csrf_hash",
-						"created_at",
-						"last_activity_at",
-						"expires_at",
-						"desktop",
-						"desktop_idle_seconds",
-						"access_expires_at",
-						"provider_sid",
-						"auth_time",
-					]
-					.map(table),
-				)
-				.from_subquery(
-					Query::select()
-						.expr(Expr::cust("$1"))
-						.expr(Expr::cust("$2"))
-						.expr(Expr::cust("$3"))
-						.expr(Expr::cust("$4"))
-						.expr(Expr::cust("clock_timestamp()"))
-						.expr(Expr::cust("clock_timestamp()"))
-						.expr(Expr::cust("clock_timestamp()+make_interval(secs => $5)"))
-						.expr(Expr::val(true))
-						.expr(Expr::cust("$6"))
-						.expr(Expr::cust("clock_timestamp()+make_interval(secs => $7)"))
-						.expr(Expr::val(provider_sid))
-						.expr(Expr::val(browser.auth_time))
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder);
-			execute_query(&insert)
-				.bind(session_id)
-				.bind(identity_id)
-				.bind(digest(&tokens.access_token))
-				.bind(digest(&random_secret()))
-				.bind(policy.absolute as f64)
-				.bind(policy.idle)
-				.bind(policy.access as f64)
-				.execute(&mut **tx)
-				.await?;
+			insert_native_session(
+				tx,
+				session_id,
+				&browser,
+				provider_sid,
+				&tokens.access_token,
+				policy,
+			)
+			.await?;
 			insert_refresh(tx, session_id, &tokens.refresh_token).await?;
 			Ok(tokens)
 		})
-		.await
+		.await;
+	// A losing exchange must not leave its independent product session active.
+	if result.is_err()
+		&& outside.is_usable()
+		&& let (Some(authority), Some(id)) = (&f.config.common_auth, issued)
+		&& let Err(error) = outside
+			.exclusive(async || authority.revoke_product_session(id).await)
+			.await
+	{
+		tracing::warn!(%error,"could not withdraw unused desktop session");
+	}
+	result
 }
 // Identity-before-session is the shared order with revocation. In particular,
 // all-device logout must finish after a concurrent handoff or prevent its issue.
@@ -528,6 +515,65 @@ pub(super) async fn lock_identity(tx: &mut Transaction, id: Uuid, lock: LockMode
 		Some((issuer, valid, disabled)),
 	)
 }
+/// Desktop and MCP share a native session row. Each caller selects its own
+/// provider session, token prefix and expiration policy before insertion.
+pub(super) async fn insert_native_session(
+	tx: &mut Transaction,
+	session_id: Uuid,
+	browser: &BrowserSession,
+	provider_sid: Option<String>,
+	access_token: &str,
+	policy: Policy,
+) -> Result<()> {
+	let insert = Query::insert()
+		.into_table(table("dashboard_sessions"))
+		.columns(
+			[
+				"id",
+				"identity_id",
+				"token_hash",
+				"csrf_hash",
+				"created_at",
+				"last_activity_at",
+				"expires_at",
+				"desktop",
+				"desktop_idle_seconds",
+				"access_expires_at",
+				"provider_sid",
+				"auth_time",
+			]
+			.map(table),
+		)
+		.from_subquery(
+			Query::select()
+				.expr(Expr::cust("$1"))
+				.expr(Expr::cust("$2"))
+				.expr(Expr::cust("$3"))
+				.expr(Expr::cust("$4"))
+				.expr(Expr::cust("clock_timestamp()"))
+				.expr(Expr::cust("clock_timestamp()"))
+				.expr(Expr::cust("clock_timestamp()+make_interval(secs => $5)"))
+				.expr(Expr::val(true))
+				.expr(Expr::cust("$6"))
+				.expr(Expr::cust("clock_timestamp()+make_interval(secs => $7)"))
+				.expr(Expr::val(provider_sid))
+				.expr(Expr::val(browser.auth_time))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	execute_query(&insert)
+		.bind(session_id)
+		.bind(browser.identity_id())
+		.bind(digest(access_token))
+		.bind(digest(&random_secret()))
+		.bind(policy.absolute as f64)
+		.bind(policy.idle)
+		.bind(policy.access as f64)
+		.execute(&mut **tx)
+		.await?;
+	Ok(())
+}
+
 async fn insert_refresh(tx: &mut Transaction, session: Uuid, token: &str) -> Result<()> {
 	let insert = Query::insert()
 		.into_table(table("desktop_refresh_credentials"))
@@ -559,7 +605,7 @@ pub(crate) async fn refresh(
 		.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(&input.refresh_token))))
 		.to_string(PostgresQueryBuilder);
 	let id: Uuid = query_scalar(&lookup)
-		.scalar_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.scalar_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	// Preflight and provider validation use the pool without holding a
@@ -570,11 +616,11 @@ pub(crate) async fn refresh(
 		.and_where(Expr::col(table("id")).eq(Expr::value(id)))
 		.to_string(PostgresQueryBuilder);
 	let candidate: BrowserSession = query_as(&preflight)
-		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	let identity_id = candidate.identity_id();
-	oidc::validate_session_identity(f, candidate).await?;
+	let checked = oidc::validate_session_identity(outside, f, candidate).await?;
 	let tokens = f
 		.store
 		.pool
@@ -595,7 +641,8 @@ pub(crate) async fn refresh(
 			)
 			.await?
 			.ok_or(Error::Unauthorized)?;
-			if session.identity_id() != identity_id {
+			if session.identity_id() != identity_id || session.provider_sid != checked.provider_sid
+			{
 				return Err(Error::Unauthorized);
 			}
 			valid_session(&session, false)?;
@@ -702,7 +749,7 @@ pub(crate) async fn revoke_refresh(
 		.await?;
 	Ok(StatusCode::NO_CONTENT)
 }
-fn valid_session(session: &BrowserSession, access: bool) -> Result<()> {
+pub(super) fn valid_session(session: &BrowserSession, access: bool) -> Result<()> {
 	let state = aidash_domain::identity::desktop::Session {
 		desktop: session.desktop,
 		revoked_at: session.revoked_at,
@@ -716,14 +763,18 @@ fn valid_session(session: &BrowserSession, access: bool) -> Result<()> {
 	}
 	Ok(())
 }
-pub(crate) async fn session_record(f: &Federation, token: &str) -> Result<BrowserSession> {
+pub(crate) async fn session_record(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	token: &str,
+) -> Result<BrowserSession> {
 	let query = Query::select()
 		.columns(SESSION_COLUMNS.map(table))
 		.from(table("dashboard_sessions"))
 		.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(token))))
 		.to_string(PostgresQueryBuilder);
 	let session: BrowserSession = query_as(&query)
-		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	valid_session(&session, true)?;

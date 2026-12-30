@@ -82,9 +82,14 @@ Useful options: `--task ID`, `--comparison ID` and `--arm ID` (repeatable)
 narrow the plan; `--execution-seed N` balances and shuffles matched repetitions
 reproducibly. Each arm selector must be present in the selected comparison.
 
-`--binary PATH` uses a built `manage` (by default the command builds this
-worktree's; either way the executable is copied into a private directory
-first, and the manifest fingerprints and runs that copy), `--run-timeout SECONDS` (default 180,
+The default builds this worktree's `manage`. To supply an external build,
+pass `--binary PATH --server-revision FULL_COMMIT`. The commit must be available
+locally and match the build. The evaluator extracts only its migration tree
+and uses the pinned executable for planning, initialization and serving.
+The manifest fingerprints the private copy of the binary. Before scheduling
+Runs, setup checks the applied ledger and row security and repeats initialization
+to confirm the same empty Drive and default Scratch Space survive.
+`--run-timeout SECONDS` (default 180,
 finite and at least 1 in both tiers) bounds each Run. The output path is
 reserved before setup; when container startup, migration or the health wait
 fails, the manifest is still written with the error, so a retry with the same

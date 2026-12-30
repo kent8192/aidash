@@ -437,6 +437,15 @@ async fn drive(port: &mut dyn OneShotPort, job: DocumentJob) -> Result<Value> {
 			));
 		}
 		observed = verify(id, reply)?;
+		if let Some(reason) = observed["disk_wait_reason"].as_str() {
+			return Err(Error::Runner(Box::new(
+				crate::ports::capabilities::execution_pod::RunnerRefusal {
+					code: aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull,
+					message: reason.to_owned(),
+					call: None,
+				},
+			)));
+		}
 	}
 	Ok(observed)
 }
@@ -824,6 +833,103 @@ impl OutputSink for Collected {
 
 fn page_timeout() -> Error {
 	Error::Invalid("PAGE_TIMEOUT: the page took longer than 30 s to draw".into())
+}
+
+/// An immutable input already read from the Fold's content-addressed store.
+pub struct Bytes<'a>(pub &'a [u8]);
+
+#[async_trait]
+impl OriginalSource for Bytes<'_> {
+	async fn read_part(&mut self, _: &mut crate::OutsideTx, offset: u64) -> Result<Vec<u8>> {
+		let start =
+			usize::try_from(offset).map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		let part = self
+			.0
+			.get(start..)
+			.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		Ok(part[..part.len().min(4 << 20)].to_vec())
+	}
+}
+
+/// The Runner consumes a JSON command line, then pairs of JSON [path, size]
+/// lines and exactly size raw bytes. No shell quoting or archive links.
+pub struct FoldBundle(Vec<u8>);
+
+/// Structured failure reported by a Fold Verification command. Callers must
+/// keep `diagnostic` behind source authorization; only `exit_code` is safe for
+/// general Card summaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldVerifyFailure {
+	pub exit_code: i32,
+	pub diagnostic: String,
+}
+
+impl FoldBundle {
+	pub fn new(command: &str) -> Result<Self> {
+		let mut bytes = serde_json::to_vec(command)?;
+		bytes.push(b'\n');
+		Ok(Self(bytes))
+	}
+
+	pub fn add(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+		aidash_domain::registry::rules::validate_path(name)?;
+		serde_json::to_writer(&mut self.0, &(name, bytes.len()))?;
+		self.0.push(b'\n');
+		self.0.extend_from_slice(bytes);
+		Ok(())
+	}
+
+	pub async fn verify(
+		self,
+		outside: &mut crate::OutsideTx,
+		shot: &OneShot<'_>,
+		seconds: u64,
+	) -> Result<Option<FoldVerifyFailure>> {
+		use sha2::Digest as _;
+		#[derive(serde::Deserialize)]
+		struct Report {
+			exit_code: i32,
+			output: String,
+		}
+		let original = Original {
+			size: self.0.len() as u64,
+			digest: format!("{:x}", sha2::Sha256::digest(&self.0)),
+		};
+		let mut source = Bytes(&self.0);
+		let mut port = Transport {
+			outside,
+			transport: shot.transport,
+			tenant: shot.tenant,
+			source: &mut source,
+			sink: None,
+		};
+		let id = Uuid::new_v4();
+		let observed = run(
+			&mut port,
+			&original,
+			id,
+			DocumentOperation::VerifyFold {},
+			seconds,
+		)
+		.await?;
+		let digest = observed["result_digest"]
+			.as_str()
+			.ok_or_else(|| Error::Internal("Runner reply holds no result digest".into()))?;
+		acknowledge(&mut port, id, digest).await;
+		if observed["status"] != "completed" || observed["writer_frozen"] != true {
+			return Err(ended_without_completing(&observed));
+		}
+		let report = rules::summary::<Report>(&observed)
+			.ok_or_else(|| Error::Invalid("Unreadable Fold Verification result".into()))?;
+		Ok((report.exit_code != 0).then(|| FoldVerifyFailure {
+			exit_code: report.exit_code,
+			diagnostic: format!(
+				"Fold Verification exited with {}. Diagnostic output (untrusted): {}",
+				report.exit_code,
+				report.output.replace('\0', "�")
+			),
+		}))
+	}
 }
 
 #[cfg(test)]

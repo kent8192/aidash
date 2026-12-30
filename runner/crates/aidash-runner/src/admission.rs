@@ -1,19 +1,21 @@
-//! Startup proof and lifecycle shared by the three ephemeral sandbox profiles.
+//! Startup proof and lifecycle shared by the ephemeral sandbox profiles.
 use crate::{
 	Controller,
 	allocation::Origin,
 	kube_transport::{DEADLINE, Exec, KubeTransport, Outcome},
+	script,
 };
 use aidash_runner_protocol::control::{Probe, Resources};
-use aidash_runner_protocol::version::{NodeGuardManifest, SandboxManifest};
+use aidash_runner_protocol::version::{Manifest, NodeGuardManifest, SandboxManifest};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::Status};
 use serde_json::{Value as V, json};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub(crate) enum Profile {
 	Admission,
 	Query {
@@ -30,6 +32,32 @@ pub(crate) enum Profile {
 		disk_bytes: u64,
 		seconds: u64,
 	},
+	/// An example test of a Script tool (#1657).
+	Script {
+		operation: Uuid,
+		payload: crate::script::Payload,
+		/// The operator's image a version asked for, instead of the Runner's own.
+		image: Option<String>,
+		seconds: u64,
+	},
+}
+
+/// Where a script's dependency files and its own file go. They are too many for
+/// the memory of `/work`.
+const SCRIPT_DIR: &str = "/script";
+/// 128 MiB unpacked in at most 20,000 files, the 16 MiB they came in, and what
+/// the script writes.
+const SCRIPT_DIR_BYTES: u64 = 512 << 20;
+
+/// The image the Pod was created with.
+pub(crate) fn image(pod: &Pod) -> Option<&str> {
+	pod.spec
+		.as_ref()?
+		.containers
+		.iter()
+		.find(|c| c.name == "execution")?
+		.image
+		.as_deref()
 }
 
 /// Life of the admission Pod, which runs only the fixed isolation proof.
@@ -43,9 +71,9 @@ const POD_MARGIN_SECONDS: u64 = 240;
 fn pod_seconds(profile: &Profile) -> u64 {
 	match profile {
 		Profile::Admission => ADMISSION_POD_SECONDS,
-		Profile::Query { seconds, .. } | Profile::Document { seconds, .. } => {
-			seconds.saturating_add(POD_MARGIN_SECONDS)
-		}
+		Profile::Query { seconds, .. }
+		| Profile::Document { seconds, .. }
+		| Profile::Script { seconds, .. } => seconds.saturating_add(POD_MARGIN_SECONDS),
 	}
 }
 
@@ -75,8 +103,17 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 			labels["aidash-journal"] = json!("true");
 			labels["aidash-profile"] = json!("document");
 		}
+		Profile::Script { .. } => {
+			labels["aidash-profile"] = json!("script_example");
+		}
 		Profile::Admission => {}
 	}
+	let image = match profile {
+		Profile::Script {
+			image: Some(image), ..
+		} => json!(image),
+		_ => config["image"].clone(),
+	};
 	let mut volumes = vec![];
 	let mut mounts = vec![];
 	let doc_disk = match profile {
@@ -97,6 +134,11 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 		volumes.push(json!({"name":name,"emptyDir":{"medium":"Memory","sizeLimit":size}}));
 		mounts.push(json!({"name":name,"mountPath":path,"readOnly":journal}));
 	}
+	if let Profile::Script { .. } = profile {
+		volumes
+			.push(json!({"name":"script","emptyDir":{"sizeLimit":SCRIPT_DIR_BYTES.to_string()}}));
+		mounts.push(json!({"name":"script","mountPath":SCRIPT_DIR}));
+	}
 	let idle = json!(["sleep", pod_seconds(profile).to_string()]);
 	let mut containers = vec![];
 	if let Profile::Document { input_size, .. } = profile {
@@ -113,7 +155,7 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 	}
 	containers.insert(
 		0,
-		json!({"name":"execution","image":config["image"],"command":idle,
+		json!({"name":"execution","image":image,"command":idle,
     "securityContext":security,"volumeMounts":mounts,"resources":{"requests":{"cpu":"100m","memory":"64Mi"},"limits":limits},
     "env":[{"name":"HOME","value":"/tmp/home"},{"name":"OPENBLAS_NUM_THREADS","value":"1"}]}),
 	);
@@ -159,6 +201,24 @@ async fn execute(
 		"sandbox execution unconfirmed"
 	);
 	Ok(result.stdout.data)
+}
+
+/// How an exec's process ended, as Kubernetes reports it.
+fn exit_code(status: &Status) -> Option<i64> {
+	if status.status.as_deref() == Some("Success") {
+		return Some(0);
+	}
+	status
+		.details
+		.as_ref()?
+		.causes
+		.as_ref()?
+		.iter()
+		.find(|cause| cause.reason.as_deref() == Some("ExitCode"))?
+		.message
+		.as_ref()?
+		.parse()
+		.ok()
 }
 
 /// Why a document program left no result. The caller reads `code`, and the
@@ -257,6 +317,18 @@ impl Guard<'_> {
 	}
 }
 
+/// The protocol of a refused peer and the required capabilities it lacks.
+fn shortfall<P: serde::Serialize>(peer: &Manifest<P>, required: &[&str]) -> String {
+	let missing: Vec<_> = required
+		.iter()
+		.filter(|name| !peer.capabilities.contains(**name))
+		.collect();
+	format!(
+		"protocol {}, missing capabilities {missing:?}",
+		json!(peer.protocol_version)
+	)
+}
+
 fn verify_isolation(report: &V, e: &Resources) -> Result<()> {
 	ensure!(
 		report["protocol"] == "aidash-admission-probe/2"
@@ -284,8 +356,11 @@ fn verify_isolation(report: &V, e: &Resources) -> Result<()> {
 
 impl Controller {
 	pub(crate) async fn prove_admission(&self) -> Result<()> {
-		ensure!(self.probe.get().is_none(), "already admitted");
-		self.recover_isolated().await?;
+		// Reuse a successful process-lifetime admission proof when leadership
+		// returns to this Runner (matching `resolve_image_source`).
+		if self.probe.get().is_some() {
+			return Ok(());
+		}
 		let policy = serde_json::from_value(json!({
 			"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
 			"metadata":{"name":"aidash-isolated-deny-all"},
@@ -293,12 +368,11 @@ impl Controller {
 		}))?;
 		self.kube.apply_policy(&policy).await?;
 		let resources = serde_json::from_value(
-			self.ephemeral(Uuid::new_v4(), Profile::Admission, None)
+			self.ephemeral(Uuid::new_v4(), Profile::Admission, None, None, None)
 				.await?,
 		)?;
-		self.probe
-			.set(Probe { resources })
-			.map_err(|_| anyhow::anyhow!("duplicate proof"))
+		let _ = self.probe.set(Probe { resources });
+		Ok(())
 	}
 	/// Run one profile in a Pod of its own. `origin` names whom its time is
 	/// charged to; the admission proof is nobody's.
@@ -307,6 +381,8 @@ impl Controller {
 		id: Uuid,
 		profile: Profile,
 		origin: Option<Origin>,
+		active: Option<&crate::isolated::ActiveIsolatedRecord>,
+		mut attempt_slot: Option<&mut crate::isolated::CreatedAttempt>,
 	) -> Result<V> {
 		let mut pod = manifest(&self.config, id, &profile)?;
 		let instance = self
@@ -317,22 +393,87 @@ impl Controller {
 			.labels
 			.get_or_insert_default()
 			.insert("aidash-instance".into(), instance.to_string());
+		let has_origin = origin.is_some();
 		if let Some(origin) = origin {
 			origin.mark(id, &mut pod);
 		}
+		if let Some(sub) = active.and_then(|a| a.submission_id.as_deref()) {
+			pod.metadata
+				.annotations
+				.get_or_insert_default()
+				.insert("aidash/submission".into(), sub.to_owned());
+		}
 		let name = format!("operation-{id}");
-		let created = {
+		#[cfg(test)]
+		if active.is_some() {
+			crate::isolated::pause_before_create_fence(id).await;
+		}
+		let (attempt_id, created) = {
 			let starting = self
 				.isolated_start(id)
 				.map_err(|_| anyhow::anyhow!("sandbox start unavailable"))?;
 			let _starting = starting.lock().await;
 			// A stop that found no Pod has already answered that none runs.
 			ensure!(!self.isolated_cancelled(id), "cancelled before its start");
-			self.kube.create(&pod).await?
+			if let Some(active) = active
+				&& !self.isolated_record_still_active(active).await
+			{
+				return Err(anyhow::Error::new(crate::isolated::IsolatedRecordInactive));
+			}
+			let attempt_id = if has_origin {
+				let attempt = self.record_isolated_create_intent(id).await?;
+				if let Some(slot) = attempt_slot.as_deref_mut() {
+					slot.attempt_id = Some(attempt);
+				}
+				pod.metadata
+					.annotations
+					.get_or_insert_default()
+					.insert("aidash/attempt".into(), attempt.to_string());
+				Some(attempt)
+			} else {
+				None
+			};
+			let created = match self.kube.create(&pod).await {
+				Ok(created) => created,
+				Err(error) => {
+					if let Some(attempt_id) = attempt_id {
+						if let Some((code, reason)) =
+							crate::allocation::definitive_pod_create_refusal(&error)
+						{
+							self.record_isolated_create_refusal(id, attempt_id, code, &reason)
+								.await?;
+						} else if matches!(
+							error.downcast_ref::<kube::Error>(),
+							Some(kube::Error::Api(status)) if status.code == 409
+						) {
+							let want_attempt = attempt_id.to_string();
+							if let Ok(Some(existing)) = self.kube.get(&name).await {
+								let existing_attempt = existing
+									.metadata
+									.annotations
+									.as_ref()
+									.and_then(|notes| notes.get("aidash/attempt"))
+									.map(String::as_str);
+								if existing_attempt != Some(want_attempt.as_str()) {
+									self.clear_isolated_create_intent_for_attempt(
+										id,
+										Some(attempt_id),
+									)?;
+								}
+							}
+						}
+					}
+					return Err(error);
+				}
+			};
+			if let Some(slot) = attempt_slot {
+				slot.pod_uid = created.metadata.uid.clone();
+			}
+			self.register_allocation(&created).await?;
+			(attempt_id, created)
 		};
 		let uid = created.metadata.uid.clone().context("pod uid")?;
 		let result = async {
-			self.register_allocation(&created).await?;
 			let live = timeout(Duration::from_secs(90), async {
 				loop {
 					let current = self.kube.get(&name).await?.context("missing sandbox")?;
@@ -344,16 +485,45 @@ impl Controller {
 				}
 			})
 			.await??;
+			#[cfg(test)]
+			if active.is_some() {
+				crate::isolated::pause_in_sandbox(id).await;
+			}
 			self.run_profile(id, &live, &name, profile).await
 		}
 		.await;
-		if result.is_ok() {
+		match &result {
 			// `run_profile` succeeds only with the guard's stop proof.
-			self.dispose(&created, true).await?;
-		} else {
-			self.retire_isolated(id)
+			Ok(_) => self.dispose(&created, true).await?,
+			Err(cause) => match self
+				.retire_isolated_for(
+					id,
+					crate::isolated::RetireTarget {
+						active,
+						attempt_id,
+						pod_uid: Some(uid.as_str()),
+					},
+				)
 				.await
-				.map_err(|_| anyhow::anyhow!("sandbox stop unconfirmed"))?;
+			{
+				Ok(()) => {}
+				Err(err)
+					if matches!(
+						err.code(),
+						aidash_runner_protocol::ExecutionPodErrorCode::OperationConflict
+							| aidash_runner_protocol::ExecutionPodErrorCode::OperationNotFound
+					) =>
+				{
+					return Err(anyhow::Error::new(crate::isolated::IsolatedRecordInactive));
+				}
+				// The cause goes along as text only: no caller may take it for the
+				// outcome of a Pod that may still run.
+				Err(stop) => {
+					return Err(anyhow::anyhow!(
+						"sandbox stop unconfirmed ({stop}) after: {cause:#}"
+					));
+				}
+			},
 		}
 		result
 	}
@@ -389,9 +559,9 @@ impl Controller {
 			name: found
 				.next()
 				.and_then(|p| p.metadata.name)
-				.context("guard")?,
+				.with_context(|| format!("no ready node guard on node {node}"))?,
 			container: gc["container"].as_str().unwrap_or("guard"),
-			binding: json!({"area_id":id.to_string(),"pod_uid":pod.metadata.uid,"epoch":1,"image":cfg["image"],"container_id":cid}),
+			binding: json!({"area_id":id.to_string(),"pod_uid":pod.metadata.uid,"epoch":1,"image":image(pod),"container_id":cid}),
 		};
 		ensure!(found.next().is_none(), "ambiguous guard");
 		if matches!(profile, Profile::Admission) {
@@ -425,25 +595,29 @@ impl Controller {
 			let local = crate::ControlPlane::handshake(self)
 				.await
 				.map_err(|_| anyhow::anyhow!("missing protocol requirements"))?;
+			let required = [
+				"limits",
+				"freeze",
+				"read",
+				"terminate",
+				"v2_limits",
+				"v2_ready",
+				"node-cache",
+				"space-stream",
+			];
 			ensure!(
-				local.node_guard.accepts(
-					&guard_manifest,
-					&[
-						"limits",
-						"freeze",
-						"read",
-						"terminate",
-						"v2_limits",
-						"v2_ready",
-						"node-cache"
-					]
-				) && local
-					.sandbox
-					.accepts(&sandbox, &["render", "overlay", "browser"]),
-				"incompatible Runner peer"
+				local.node_guard.accepts(&guard_manifest, &required),
+				"incompatible node guard: {}",
+				shortfall(&guard_manifest, &required)
+			);
+			let required = ["render", "overlay", "browser"];
+			ensure!(
+				local.sandbox.accepts(&sandbox, &required),
+				"incompatible sandbox image: {}",
+				shortfall(&sandbox, &required)
 			);
 		}
-		let result = self.evaluate(&guard, name, profile).await;
+		let result = self.evaluate(&guard, pod, name, profile).await;
 		ensure!(
 			guard.call("terminate", json!({})).await?["termination_confirmed"] == true,
 			"unconfirmed termination"
@@ -451,14 +625,20 @@ impl Controller {
 		result
 	}
 
-	async fn evaluate(&self, guard: &Guard<'_>, name: &str, profile: Profile) -> Result<V> {
+	async fn evaluate(
+		&self,
+		guard: &Guard<'_>,
+		pod: &Pod,
+		name: &str,
+		profile: Profile,
+	) -> Result<V> {
 		let cfg = &self.config;
 		let tasks = cfg["host_tasks"].as_u64().unwrap_or(512);
 		let processes = cfg["processes"].as_u64().unwrap_or(128);
 		// The size `manifest` gave `/work`: the guard wants exactly that capacity.
 		let working = match &profile {
 			Profile::Document { disk_bytes, .. } => *disk_bytes,
-			Profile::Admission | Profile::Query { .. } => {
+			Profile::Admission | Profile::Query { .. } | Profile::Script { .. } => {
 				cfg["working_bytes"].as_u64().context("work limit")?
 			}
 		};
@@ -534,6 +714,48 @@ impl Controller {
 					"termination_confirmed": true,
 					"files": [],
 				}))
+			}
+			Profile::Script {
+				operation,
+				payload,
+				seconds,
+				..
+			} => {
+				let image =
+					script::image_digest(pod, "execution").context("image digest not reported")?;
+				command.extend([
+					script::LAUNCHER.into(),
+					SCRIPT_DIR.into(),
+					payload.digest,
+					"stdin".into(),
+				]);
+				let limit = Duration::from_secs(seconds);
+				let began = tokio::time::Instant::now();
+				let run = kube
+					.exec(Exec {
+						pod: name.into(),
+						container: "execution".into(),
+						command,
+						input: payload.bytes,
+						cap: script::OUTPUT_BYTES,
+						deadline: limit,
+					})
+					.await;
+				let end = match run.outcome {
+					Outcome::Remote(status) => script::conclude(
+						Some(exit_code(&status).context("script exit not reported")?),
+						&run.stdout.data,
+						&run.stderr.data,
+						!run.stdout.truncated,
+					),
+					// The caller ends the Pod, and with it the script.
+					Outcome::Unknown(_) if began.elapsed() >= limit => script::timed_out(),
+					Outcome::Unknown(error) => anyhow::bail!("script exec lost: {error}"),
+				};
+				// Nothing has confirmed the end of its processes yet.
+				let mut receipt = script::ended(operation, end, &image);
+				receipt.termination_confirmed = false;
+				Ok(serde_json::to_value(receipt)?)
 			}
 			Profile::Document {
 				input_path,
@@ -738,9 +960,19 @@ mod tests {
 			input_path: std::path::PathBuf::new(),
 			seconds: 600,
 		};
+		let example = Profile::Script {
+			operation: Uuid::nil(),
+			payload: script::Payload {
+				bytes: vec![],
+				digest: String::new(),
+			},
+			image: None,
+			seconds: 600,
+		};
 		for (profile, containers, seconds) in [
 			(book, 2, "19260"),
 			(query, 1, "840"),
+			(example, 1, "840"),
 			(Profile::Admission, 1, "720"),
 		] {
 			let pod = serde_json::to_value(manifest(&cfg, Uuid::new_v4(), &profile)?)?;

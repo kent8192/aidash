@@ -25,6 +25,14 @@ impl Failure {
 	pub fn code(&self) -> &Code {
 		&self.body.code
 	}
+	pub fn message(&self) -> &str {
+		&self.body.message
+	}
+}
+impl std::fmt::Display for Failure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}: {}", self.code().as_str(), self.message())
+	}
 }
 impl IntoResponse for Failure {
 	fn into_response(self) -> Response {
@@ -92,6 +100,11 @@ pub(crate) fn unavailable() -> Failure {
 		Code::PodUnavailable,
 		"Runner evidence unavailable",
 	)
+}
+/// A record on the Runner's state volume cannot be read. Only the log says why.
+pub(crate) fn unreadable(cause: std::io::Error) -> Failure {
+	tracing::error!(%cause, "a Runner record cannot be read");
+	unavailable()
 }
 /// A write to the Runner's state volume failed. A full one is named, because an
 /// operator has to free space there (#2189).

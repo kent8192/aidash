@@ -28,10 +28,6 @@ impl Sha256Writer {
 		}
 	}
 
-	pub fn finish_hex(self) -> String {
-		format!("{:x}", self.hasher.finalize())
-	}
-
 	pub fn finish_prefixed(self) -> String {
 		format!("sha256:{:x}", self.hasher.finalize())
 	}

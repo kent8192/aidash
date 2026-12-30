@@ -15,6 +15,7 @@ fn snapshot() -> ThreadSnapshot {
 			id: Uuid::from_u128(1),
 			title: "thread".into(),
 			created_by: "subject".into(),
+			completion_review: None,
 			revision: 1,
 			created_at: Utc::now(),
 		},

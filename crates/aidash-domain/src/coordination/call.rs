@@ -1,4 +1,4 @@
-//! Why the arguments of a team, Task or queue tool call were not accepted.
+//! Why the arguments of a tool call were not accepted.
 use super::Refusal;
 use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
 use crate::tool::ReceiptRefusal;
@@ -15,6 +15,7 @@ pub enum CallRefusal {
 	MembersNotArray,
 	MemberReferenceInvalid,
 	NodeAddressInvalid,
+	DutyNotifySameNode,
 	/// `words` are the parser's.
 	ArgumentsNotDecoded {
 		words: String,
@@ -131,6 +132,16 @@ pub enum CallRefusal {
 	SourceListsTooManyFiles {
 		limit: u64,
 	},
+	AuthorityRevoked,
+	ParticipantReplaced,
+	SubnodeEnded,
+	ProducerUnidentifiable,
+	CrossNodeUnsupported,
+	FollowUpBudgetExhausted,
+	FollowUpDeadlineExceeded,
+	FollowUpNestedForbidden,
+	FollowUpDuplicateRefusal,
+	FollowUpCapacityWait,
 	DeliveryRefMissing,
 	DecisionVersionMissing,
 	DeliveryDecisionInvalid,
@@ -179,6 +190,11 @@ impl Explain for CallRefusal {
 			Self::NodeAddressInvalid => plain(
 				agent_code!("node_address_invalid"),
 				statement!("node is not a Node address."),
+				FailsAgain,
+			),
+			Self::DutyNotifySameNode => plain(
+				agent_code!("duty_notify_same_node"),
+				statement!("node_id names the sending Node. duty_notify requires another Node."),
 				FailsAgain,
 			),
 			Self::ArgumentsNotDecoded { words } => Explanation::new(
@@ -324,7 +340,9 @@ impl Explain for CallRefusal {
 			),
 			Self::NoTopologyToAskFrom => plain(
 				agent_code!("no_topology_to_ask_from"),
-				statement!("No Topology is applied, so there is no participant to ask."),
+				statement!(
+					"No Topology is applied, so there is no participant to ask. Omitting the participant field sends the question to the requester."
+				),
 				FailsAgain,
 			),
 			Self::RejectionUnexplained => plain(
@@ -607,6 +625,56 @@ impl Explain for CallRefusal {
 				),
 				FailsAgain,
 			),
+			Self::AuthorityRevoked => plain(
+				agent_code!("authority_revoked"),
+				statement!("The caller lacks current authority for this operation."),
+				FailsAgain,
+			),
+			Self::ParticipantReplaced => plain(
+				agent_code!("participant_replaced"),
+				statement!("The delivering Participant binding has changed."),
+				FailsAgain,
+			),
+			Self::SubnodeEnded => plain(
+				agent_code!("subnode_ended"),
+				statement!("The Subnode has ended."),
+				FailsAgain,
+			),
+			Self::ProducerUnidentifiable => plain(
+				agent_code!("producer_unidentifiable"),
+				statement!("The delivering Exit and binding cannot be identified uniquely."),
+				FailsAgain,
+			),
+			Self::CrossNodeUnsupported => plain(
+				agent_code!("cross_node_unsupported"),
+				statement!("Delivery questions must remain on the same Node."),
+				FailsAgain,
+			),
+			Self::FollowUpBudgetExhausted => plain(
+				agent_code!("follow_up_budget_exhausted"),
+				statement!("This result lineage has used both questions."),
+				FailsAgain,
+			),
+			Self::FollowUpDeadlineExceeded => plain(
+				agent_code!("follow_up_deadline_exceeded"),
+				statement!("The deadline for this result lineage has passed."),
+				FailsAgain,
+			),
+			Self::FollowUpNestedForbidden => plain(
+				agent_code!("follow_up_nested_forbidden"),
+				statement!("A Delivery Follow-up Task cannot start another one."),
+				FailsAgain,
+			),
+			Self::FollowUpDuplicateRefusal => plain(
+				agent_code!("follow_up_duplicate_refusal"),
+				statement!("The condition preventing this request is unchanged."),
+				FailsAgain,
+			),
+			Self::FollowUpCapacityWait => plain(
+				agent_code!("follow_up_capacity_wait"),
+				statement!("The queue or Deliverable has no available follow-up capacity."),
+				SameCall::MaySucceed,
+			),
 			Self::DeliveryRefMissing => plain(
 				agent_code!("delivery_ref_missing"),
 				statement!("The call has no delivery_ref from the notice."),
@@ -661,440 +729,204 @@ impl CallRefusal {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use rstest::rstest;
 
-	#[rstest]
-	#[case::request_id_not_open(
-		CallRefusal::RequestIdNotOpen,
-		"request_id_not_open",
-		"request_id does not identify an open request."
-	)]
-	#[case::subnode_id_invalid(
-		CallRefusal::SubnodeIdInvalid,
-		"subnode_id_invalid",
-		"The Subnode id is not valid."
-	)]
-	#[case::agent_reference_invalid(
-		CallRefusal::AgentReferenceInvalid,
-		"agent_reference_invalid",
-		"agent does not have the form id, id@latest or id@version."
-	)]
-	#[case::members_not_array(
-		CallRefusal::MembersNotArray,
-		"members_not_array",
-		"members is not an array."
-	)]
-	#[case::member_reference_invalid(
-		CallRefusal::MemberReferenceInvalid,
-		"member_reference_invalid",
-		"A member does not have the form id, id@latest or id@version."
-	)]
-	#[case::node_address_invalid(
-		CallRefusal::NodeAddressInvalid,
-		"node_address_invalid",
-		"node is not a Node address."
-	)]
-	#[case::arguments_not_decoded(
-		CallRefusal::ArgumentsNotDecoded { words: "w".into() },
-		"arguments_not_decoded",
-		"The arguments of the call could not be read; the reason is quoted here."
-	)]
-	#[case::search_needs_one_query(
-		CallRefusal::SearchNeedsOneQuery,
-		"search_needs_one_query",
-		"The call gives either both or neither of a text query and an image query."
-	)]
-	#[case::search_image_not_attachment(
-		CallRefusal::SearchImageNotAttachment,
-		"search_image_not_attachment",
-		"The image does not name a selected Thread Attachment."
-	)]
-	#[case::node_id_missing(
-		CallRefusal::NodeIdMissing,
-		"node_id_missing",
-		"The call names no target Node."
-	)]
-	#[case::target_node_denied(
-		CallRefusal::TargetNodeDenied,
-		"target_node_denied",
-		"Policy denies federation.execute on the target Node."
-	)]
-	#[case::generation_policy_missing(
-		CallRefusal::GenerationPolicyMissing,
-		"generation_policy_missing",
-		"The call names no generation policy."
-	)]
-	#[case::task_id_invalid(
-		CallRefusal::TaskIdInvalid,
-		"task_id_invalid",
-		"The Task id is not valid."
-	)]
-	#[case::goal_not_text(CallRefusal::GoalNotText, "goal_not_text", "Goal is not text.")]
-	#[case::goal_missing(
-		CallRefusal::GoalMissing,
-		"goal_missing",
-		"A call without a delegation target carries a Goal, and this one has none."
-	)]
-	#[case::description_for_unlisted_file(
-		CallRefusal::DescriptionForUnlistedFile { words: "w".into() },
-		"description_for_unlisted_file",
-		"image_descriptions names a path, quoted here, which is not in files."
-	)]
-	#[case::browser_handed_by_handover(
-		CallRefusal::BrowserHandedByHandover,
-		"browser_handed_by_handover",
-		"browser_handover is what hands the browser to a person."
-	)]
-	#[case::participant_or_uncertain_call(
-		CallRefusal::ParticipantOrUncertainCall,
-		"participant_or_uncertain_call",
-		"The call names neither a participant nor an uncertain_call, or names both."
-	)]
-	#[case::unknown_tool(
-		CallRefusal::UnknownTool,
-		"unknown_tool",
-		"The tool is not known here."
-	)]
-	#[case::thread_id_invalid(
-		CallRefusal::ThreadIdInvalid,
-		"thread_id_invalid",
-		"The Thread id is not valid."
-	)]
-	#[case::departure_reasons_not_object(
-		CallRefusal::DepartureReasonsNotObject,
-		"departure_reasons_not_object",
-		"departure_reasons is not an object."
-	)]
-	#[case::departure_reason_length(
-		CallRefusal::DepartureReasonLength { words: "w".into() },
-		"departure_reason_length",
-		"A departure reason has 1 to 500 characters; the entry is quoted here."
-	)]
-	#[case::departure_reason_missing(
-		CallRefusal::DepartureReasonMissing,
-		"departure_reason_missing",
-		"departure_reasons.left_as_written (1 to 500 characters) states why the plan of a Thread running as written changes, and it is missing."
-	)]
-	#[case::files_only_for_local_work(
-		CallRefusal::FilesOnlyForLocalWork,
-		"files_only_for_local_work",
-		"Files are attached only to local team work."
-	)]
-	#[case::file_paths_not_distinct(
-		CallRefusal::FilePathsNotDistinct,
-		"file_paths_not_distinct",
-		"The file paths are empty or not distinct."
-	)]
-	#[case::goal_required(CallRefusal::GoalRequired, "goal_required", "The call has no Goal.")]
-	#[case::playbooks_not_references(
-		CallRefusal::PlaybooksNotReferences,
-		"playbooks_not_references",
-		"playbooks is not a list of references."
-	)]
-	#[case::too_many_playbooks(
-		CallRefusal::TooManyPlaybooks,
-		"too_many_playbooks",
-		"A Thread uses at most three Playbooks."
-	)]
-	#[case::stop_unexplained(
-		CallRefusal::StopUnexplained,
-		"stop_unexplained",
-		"The call does not explain the stop."
-	)]
-	#[case::work_queue_name_missing(
-		CallRefusal::WorkQueueNameMissing,
-		"work_queue_name_missing",
-		"The call has no Work Queue name."
-	)]
-	#[case::node_question_invalid(
-		CallRefusal::NodeQuestionInvalid { words: "w".into() },
-		"node_question_invalid",
-		"A question field is not a nonzero UUID of an open Node question; the field is quoted here. An ordinary handoff has no question."
-	)]
-	#[case::no_topology_to_ask_from(
-		CallRefusal::NoTopologyToAskFrom,
-		"no_topology_to_ask_from",
-		"No Topology is applied, so there is no participant to ask."
-	)]
-	#[case::rejection_unexplained(
-		CallRefusal::RejectionUnexplained,
-		"rejection_unexplained",
-		"The call does not say why the proposal is rejected, which its proposer reads."
-	)]
-	#[case::plan_change_missing(
-		CallRefusal::PlanChangeMissing,
-		"plan_change_missing",
-		"The call has no Task Plan change."
-	)]
-	#[case::plan_change_too_large(
-		CallRefusal::PlanChangeTooLarge,
-		"plan_change_too_large",
-		"The Task Plan change exceeds 256 KiB."
-	)]
-	#[case::resolves_without_change(
-		CallRefusal::ResolvesWithoutChange,
-		"resolves_without_change",
-		"resolves names what a change settles, and this call changes nothing."
-	)]
-	#[case::wait_condition_missing(
-		CallRefusal::WaitConditionMissing,
-		"wait_condition_missing",
-		"The call lacks a wait condition with a bounded object of exact payload matches."
-	)]
-	#[case::ledger_not_accepted(
-		CallRefusal::LedgerNotAccepted { words: "w".into() },
-		"ledger_not_accepted",
-		"The Conductor Request ledger did not accept the call; the reason is quoted here."
-	)]
-	#[case::not_a_request_id_list(
-		CallRefusal::NotARequestIdList { words: "w".into() },
-		"not_a_request_id_list",
-		"A field, quoted here, is not a list of Conductor Request IDs."
-	)]
-	#[case::not_a_request_id(
-		CallRefusal::NotARequestId { words: "w".into() },
-		"not_a_request_id",
-		"A value, quoted here with its field, is not a Conductor Request ID."
-	)]
-	#[case::field_empty(
-		CallRefusal::FieldEmpty { words: "w".into() },
-		"field_empty",
-		"A field, quoted here, is not a non-empty string."
-	)]
-	#[case::disposition_not_known(
-		CallRefusal::DispositionNotKnown { words: "w".into() },
-		"disposition_not_known",
-		"A disposition is neither continue_item nor migrate_item; the request is quoted here."
-	)]
-	#[case::disposition_without_item(
-		CallRefusal::DispositionWithoutItem { words: "w".into() },
-		"disposition_without_item",
-		"The request quoted here is not from a Work Queue item, so it takes no disposition."
-	)]
-	#[case::reply_without_request_id(
-		CallRefusal::ReplyWithoutRequestId,
-		"reply_without_request_id",
-		"The reply names no request_id."
-	)]
-	#[case::requests_not_supported(
-		CallRefusal::RequestsNotSupported { words: "w".into() },
-		"requests_not_supported",
-		"Conductor Requests are not supported here; the reason is quoted here."
-	)]
-	#[case::dispositions_outside_apply(
-		CallRefusal::DispositionsOutsideApply,
-		"dispositions_outside_apply",
-		"dispositions belong to topology_apply, where they settle Work Queue item requests."
-	)]
-	#[case::resolves_not_change(
-		CallRefusal::ResolvesNotChange,
-		"resolves_not_change",
-		"resolves lists the Conductor Requests a change resolves; a change that resolves none has no resolves."
-	)]
-	#[case::disposition_not_listed(
-		CallRefusal::DispositionNotListed { words: "w".into() },
-		"disposition_not_listed",
-		"dispositions names a request, quoted here, which resolves does not list."
-	)]
-	#[case::dispositions_not_map(
-		CallRefusal::DispositionsNotMap,
-		"dispositions_not_map",
-		"dispositions does not map Conductor Request IDs to continue_item or migrate_item."
-	)]
-	#[case::completion_attachments_unavailable(
-		CallRefusal::CompletionAttachmentsUnavailable,
-		"completion_attachments_unavailable",
-		"Completion Message attachments are not available."
-	)]
-	#[case::reason_missing(
-		CallRefusal::ReasonMissing,
-		"reason_missing",
-		"The call gives no reason."
-	)]
-	#[case::no_recorded_input(
-		CallRefusal::NoRecordedInput,
-		"no_recorded_input",
-		"No recorded input was handed to this Task."
-	)]
-	#[case::input_not_exactly_one(
-		CallRefusal::InputNotExactlyOne { words: "w".into() },
-		"input_not_exactly_one",
-		"The call does not name exactly one of this Task's inputs; they are quoted here."
-	)]
-	#[case::dispute_id_missing(
-		CallRefusal::DisputeIdMissing,
-		"dispute_id_missing",
-		"The call has no dispute_id of the report."
-	)]
-	#[case::consumer_not_named(
-		CallRefusal::ConsumerNotNamed,
-		"consumer_not_named",
-		"The call does not name the consumer: task, or queue with item. complete_parent takes neither."
-	)]
-	#[case::item_team_ambiguous(
-		CallRefusal::ItemTeamAmbiguous,
-		"item_team_ambiguous",
-		"Several teams have this Work Queue item, and the call names no task."
-	)]
-	#[case::uses_unreadable(
-		CallRefusal::UsesUnreadable { words: "w".into() },
-		"uses_unreadable",
-		"uses was not accepted; the decoder is quoted here."
-	)]
-	#[case::uses_empty(CallRefusal::UsesEmpty, "uses_empty", "uses names no use.")]
-	#[case::input_not_taken_now(
-		CallRefusal::InputNotTakenNow { words: "w".into() },
-		"input_not_taken_now",
-		"The consumer quoted here does not take in this pinned_input now."
-	)]
-	#[case::taint_reaches_no_input(
-		CallRefusal::TaintReachesNoInput { words: "w".into() },
-		"taint_reaches_no_input",
-		"The Taint quoted here reaches no current input of the consumer. pinned_input names work that has not started."
-	)]
-	#[case::confirmed_result_missing(
-		CallRefusal::ConfirmedResultMissing,
-		"confirmed_result_missing",
-		"The call does not name the result to confirm."
-	)]
-	#[case::question_task_missing(
-		CallRefusal::QuestionTaskMissing,
-		"question_task_missing",
-		"question.task does not name the Node Task."
-	)]
-	#[case::loop_choice_invalid(
-		CallRefusal::LoopChoiceInvalid,
-		"loop_choice_invalid",
-		"loop is neither \"continue\" nor \"break\"."
-	)]
-	#[case::final_not_boolean(
-		CallRefusal::FinalNotBoolean,
-		"final_not_boolean",
-		"final is not a boolean."
-	)]
-	#[case::wave_not_accepted(
-		CallRefusal::WaveNotAccepted { words: "w".into() },
-		"wave_not_accepted",
-		"The wave was not accepted; the reason is quoted here."
-	)]
-	#[case::message_missing(
-		CallRefusal::MessageMissing,
-		"message_missing",
-		"The call has no non-empty message."
-	)]
-	#[case::recipient_missing(
-		CallRefusal::RecipientMissing,
-		"recipient_missing",
-		"The call has no target recipient."
-	)]
-	#[case::no_items_to_enqueue(
-		CallRefusal::NoItemsToEnqueue,
-		"no_items_to_enqueue",
-		"There is no item to enqueue."
-	)]
-	#[case::items_or_source(
-		CallRefusal::ItemsOrSource,
-		"items_or_source",
-		"queue_enqueue has neither items nor source, or has both."
-	)]
-	#[case::no_scratch_files_for_source(
-		CallRefusal::NoScratchFilesForSource,
-		"no_scratch_files_for_source",
-		"No Scratch Space files exist for this Work Queue source."
-	)]
-	#[case::space_base_digest_invalid(
-		CallRefusal::SpaceBaseDigestInvalid,
-		"space_base_digest_invalid",
-		"The Space Base digest is not valid."
-	)]
-	#[case::glob_invalid(
-		CallRefusal::GlobInvalid,
-		"glob_invalid",
-		"The Work Queue glob pattern is not valid."
-	)]
-	#[case::source_unreadable(
-		CallRefusal::SourceUnreadable { words: "w".into() },
-		"source_unreadable",
-		"The Work Queue source was not read; the reason is quoted here."
-	)]
-	#[case::glob_matches_nothing(
-		CallRefusal::GlobMatchesNothing { words: "w".into() },
-		"glob_matches_nothing",
-		"No Scratch Space files matched the Work Queue glob quoted here."
-	)]
-	#[case::manifest_not_found(
-		CallRefusal::ManifestNotFound { words: "w".into() },
-		"manifest_not_found",
-		"The Work Queue manifest quoted here is not in the Scratch Space."
-	)]
-	#[case::manifest_too_large(
-		CallRefusal::ManifestTooLarge,
-		"manifest_too_large",
-		"The Work Queue manifest exceeds the 1 MiB limit."
-	)]
-	#[case::manifest_not_array(
-		CallRefusal::ManifestNotArray,
-		"manifest_not_array",
-		"The Work Queue manifest is neither a JSON array nor an object with items."
-	)]
-	#[case::manifest_empty(
-		CallRefusal::ManifestEmpty,
-		"manifest_empty",
-		"The Work Queue manifest contains no items."
-	)]
-	#[case::source_lists_too_many_files(
-		CallRefusal::SourceListsTooManyFiles { limit: 5 },
-		"source_lists_too_many_files",
-		"The Scratch Space has more than 5 files, so a glob source cannot list them. A manifest file can name the items."
-	)]
-	#[case::delivery_ref_missing(
-		CallRefusal::DeliveryRefMissing,
-		"delivery_ref_missing",
-		"The call has no delivery_ref from the notice."
-	)]
-	#[case::decision_version_missing(
-		CallRefusal::DecisionVersionMissing,
-		"decision_version_missing",
-		"The call has no current decision version."
-	)]
-	#[case::delivery_decision_invalid(
-		CallRefusal::DeliveryDecisionInvalid,
-		"delivery_decision_invalid",
-		"The delivery decision or reason is not valid."
-	)]
-	#[case::wave_not_named(
-		CallRefusal::WaveNotNamed,
-		"wave_not_named",
-		"The call does not name the queue and its host-assigned wave ID."
-	)]
-	#[case::pilot_not_accepted(
-		CallRefusal::PilotNotAccepted { words: "w".into() },
-		"pilot_not_accepted",
-		"The pilot decision was not accepted; the reason is quoted here."
-	)]
-	#[case::pilot_choice_missing(
-		CallRefusal::PilotChoiceMissing,
-		"pilot_choice_missing",
-		"The call chooses neither retry nor waive."
-	)]
-	#[case::pilot_team_missing(
-		CallRefusal::PilotTeamMissing,
-		"pilot_team_missing",
-		"The call does not name the team that the notice gives."
-	)]
-	#[case::pilot_epoch_missing(
-		CallRefusal::PilotEpochMissing,
-		"pilot_epoch_missing",
-		"The call does not name the epoch of the gate it decides about."
-	)]
-	fn a_refusal_has_its_own_code_and_text(
-		#[case] refusal: CallRefusal,
-		#[case] code: &str,
-		#[case] message: &str,
-	) {
-		let explanation = refusal.explain();
-
-		assert_eq!(explanation.code().as_str(), code);
-		assert_eq!(explanation.message().as_str(), message);
+	refusal_cases! { a_refusal_has_its_own_code_and_text(CallRefusal);
+		request_id_not_open: CallRefusal::RequestIdNotOpen =>
+			"request_id_not_open", "request_id does not identify an open request.";
+		subnode_id_invalid: CallRefusal::SubnodeIdInvalid =>
+			"subnode_id_invalid", "The Subnode id is not valid.";
+		agent_reference_invalid: CallRefusal::AgentReferenceInvalid =>
+			"agent_reference_invalid", "agent does not have the form id, id@latest or id@version.";
+		members_not_array: CallRefusal::MembersNotArray =>
+			"members_not_array", "members is not an array.";
+		member_reference_invalid: CallRefusal::MemberReferenceInvalid =>
+			"member_reference_invalid", "A member does not have the form id, id@latest or id@version.";
+		node_address_invalid: CallRefusal::NodeAddressInvalid =>
+			"node_address_invalid", "node is not a Node address.";
+		duty_notify_same_node: CallRefusal::DutyNotifySameNode =>
+			"duty_notify_same_node", "node_id names the sending Node. duty_notify requires another Node.";
+		arguments_not_decoded: CallRefusal::ArgumentsNotDecoded { words: "w".into() } =>
+			"arguments_not_decoded",
+			"The arguments of the call could not be read; the reason is quoted here.";
+		search_needs_one_query: CallRefusal::SearchNeedsOneQuery =>
+			"search_needs_one_query",
+			"The call gives either both or neither of a text query and an image query.";
+		search_image_not_attachment: CallRefusal::SearchImageNotAttachment =>
+			"search_image_not_attachment", "The image does not name a selected Thread Attachment.";
+		node_id_missing: CallRefusal::NodeIdMissing =>
+			"node_id_missing", "The call names no target Node.";
+		target_node_denied: CallRefusal::TargetNodeDenied =>
+			"target_node_denied", "Policy denies federation.execute on the target Node.";
+		generation_policy_missing: CallRefusal::GenerationPolicyMissing =>
+			"generation_policy_missing", "The call names no generation policy.";
+		task_id_invalid: CallRefusal::TaskIdInvalid =>
+			"task_id_invalid", "The Task id is not valid.";
+		goal_not_text: CallRefusal::GoalNotText =>
+			"goal_not_text", "Goal is not text.";
+		goal_missing: CallRefusal::GoalMissing =>
+			"goal_missing", "A call without a delegation target carries a Goal, and this one has none.";
+		description_for_unlisted_file: CallRefusal::DescriptionForUnlistedFile { words: "w".into() } =>
+			"description_for_unlisted_file",
+			"image_descriptions names a path, quoted here, which is not in files.";
+		browser_handed_by_handover: CallRefusal::BrowserHandedByHandover =>
+			"browser_handed_by_handover", "browser_handover is what hands the browser to a person.";
+		participant_or_uncertain_call: CallRefusal::ParticipantOrUncertainCall =>
+			"participant_or_uncertain_call",
+			"The call names neither a participant nor an uncertain_call, or names both.";
+		unknown_tool: CallRefusal::UnknownTool =>
+			"unknown_tool", "The tool is not known here.";
+		thread_id_invalid: CallRefusal::ThreadIdInvalid =>
+			"thread_id_invalid", "The Thread id is not valid.";
+		departure_reasons_not_object: CallRefusal::DepartureReasonsNotObject =>
+			"departure_reasons_not_object", "departure_reasons is not an object.";
+		departure_reason_length: CallRefusal::DepartureReasonLength { words: "w".into() } =>
+			"departure_reason_length",
+			"A departure reason has 1 to 500 characters; the entry is quoted here.";
+		departure_reason_missing: CallRefusal::DepartureReasonMissing =>
+			"departure_reason_missing",
+			"departure_reasons.left_as_written (1 to 500 characters) states why the plan of a Thread running as written changes, and it is missing.";
+		files_only_for_local_work: CallRefusal::FilesOnlyForLocalWork =>
+			"files_only_for_local_work", "Files are attached only to local team work.";
+		file_paths_not_distinct: CallRefusal::FilePathsNotDistinct =>
+			"file_paths_not_distinct", "The file paths are empty or not distinct.";
+		goal_required: CallRefusal::GoalRequired =>
+			"goal_required", "The call has no Goal.";
+		playbooks_not_references: CallRefusal::PlaybooksNotReferences =>
+			"playbooks_not_references", "playbooks is not a list of references.";
+		too_many_playbooks: CallRefusal::TooManyPlaybooks =>
+			"too_many_playbooks", "A Thread uses at most three Playbooks.";
+		stop_unexplained: CallRefusal::StopUnexplained =>
+			"stop_unexplained", "The call does not explain the stop.";
+		work_queue_name_missing: CallRefusal::WorkQueueNameMissing =>
+			"work_queue_name_missing", "The call has no Work Queue name.";
+		node_question_invalid: CallRefusal::NodeQuestionInvalid { words: "w".into() } =>
+			"node_question_invalid",
+			"A question field is not a nonzero UUID of an open Node question; the field is quoted here. An ordinary handoff has no question.";
+		no_topology_to_ask_from: CallRefusal::NoTopologyToAskFrom =>
+			"no_topology_to_ask_from",
+			"No Topology is applied, so there is no participant to ask. Omitting the participant field sends the question to the requester.";
+		rejection_unexplained: CallRefusal::RejectionUnexplained =>
+			"rejection_unexplained",
+			"The call does not say why the proposal is rejected, which its proposer reads.";
+		plan_change_missing: CallRefusal::PlanChangeMissing =>
+			"plan_change_missing", "The call has no Task Plan change.";
+		plan_change_too_large: CallRefusal::PlanChangeTooLarge =>
+			"plan_change_too_large", "The Task Plan change exceeds 256 KiB.";
+		resolves_without_change: CallRefusal::ResolvesWithoutChange =>
+			"resolves_without_change", "resolves names what a change settles, and this call changes nothing.";
+		wait_condition_missing: CallRefusal::WaitConditionMissing =>
+			"wait_condition_missing",
+			"The call lacks a wait condition with a bounded object of exact payload matches.";
+		ledger_not_accepted: CallRefusal::LedgerNotAccepted { words: "w".into() } =>
+			"ledger_not_accepted",
+			"The Conductor Request ledger did not accept the call; the reason is quoted here.";
+		not_a_request_id_list: CallRefusal::NotARequestIdList { words: "w".into() } =>
+			"not_a_request_id_list", "A field, quoted here, is not a list of Conductor Request IDs.";
+		not_a_request_id: CallRefusal::NotARequestId { words: "w".into() } =>
+			"not_a_request_id", "A value, quoted here with its field, is not a Conductor Request ID.";
+		field_empty: CallRefusal::FieldEmpty { words: "w".into() } =>
+			"field_empty", "A field, quoted here, is not a non-empty string.";
+		disposition_not_known: CallRefusal::DispositionNotKnown { words: "w".into() } =>
+			"disposition_not_known",
+			"A disposition is neither continue_item nor migrate_item; the request is quoted here.";
+		disposition_without_item: CallRefusal::DispositionWithoutItem { words: "w".into() } =>
+			"disposition_without_item",
+			"The request quoted here is not from a Work Queue item, so it takes no disposition.";
+		reply_without_request_id: CallRefusal::ReplyWithoutRequestId =>
+			"reply_without_request_id", "The reply names no request_id.";
+		requests_not_supported: CallRefusal::RequestsNotSupported { words: "w".into() } =>
+			"requests_not_supported", "Conductor Requests are not supported here; the reason is quoted here.";
+		dispositions_outside_apply: CallRefusal::DispositionsOutsideApply =>
+			"dispositions_outside_apply",
+			"dispositions belong to topology_apply, where they settle Work Queue item requests.";
+		resolves_not_change: CallRefusal::ResolvesNotChange =>
+			"resolves_not_change",
+			"resolves lists the Conductor Requests a change resolves; a change that resolves none has no resolves.";
+		disposition_not_listed: CallRefusal::DispositionNotListed { words: "w".into() } =>
+			"disposition_not_listed",
+			"dispositions names a request, quoted here, which resolves does not list.";
+		dispositions_not_map: CallRefusal::DispositionsNotMap =>
+			"dispositions_not_map",
+			"dispositions does not map Conductor Request IDs to continue_item or migrate_item.";
+		completion_attachments_unavailable: CallRefusal::CompletionAttachmentsUnavailable =>
+			"completion_attachments_unavailable", "Completion Message attachments are not available.";
+		reason_missing: CallRefusal::ReasonMissing =>
+			"reason_missing", "The call gives no reason.";
+		no_recorded_input: CallRefusal::NoRecordedInput =>
+			"no_recorded_input", "No recorded input was handed to this Task.";
+		input_not_exactly_one: CallRefusal::InputNotExactlyOne { words: "w".into() } =>
+			"input_not_exactly_one",
+			"The call does not name exactly one of this Task's inputs; they are quoted here.";
+		dispute_id_missing: CallRefusal::DisputeIdMissing =>
+			"dispute_id_missing", "The call has no dispute_id of the report.";
+		consumer_not_named: CallRefusal::ConsumerNotNamed =>
+			"consumer_not_named",
+			"The call does not name the consumer: task, or queue with item. complete_parent takes neither.";
+		item_team_ambiguous: CallRefusal::ItemTeamAmbiguous =>
+			"item_team_ambiguous", "Several teams have this Work Queue item, and the call names no task.";
+		uses_unreadable: CallRefusal::UsesUnreadable { words: "w".into() } =>
+			"uses_unreadable", "uses was not accepted; the decoder is quoted here.";
+		uses_empty: CallRefusal::UsesEmpty =>
+			"uses_empty", "uses names no use.";
+		input_not_taken_now: CallRefusal::InputNotTakenNow { words: "w".into() } =>
+			"input_not_taken_now", "The consumer quoted here does not take in this pinned_input now.";
+		taint_reaches_no_input: CallRefusal::TaintReachesNoInput { words: "w".into() } =>
+			"taint_reaches_no_input",
+			"The Taint quoted here reaches no current input of the consumer. pinned_input names work that has not started.";
+		confirmed_result_missing: CallRefusal::ConfirmedResultMissing =>
+			"confirmed_result_missing", "The call does not name the result to confirm.";
+		question_task_missing: CallRefusal::QuestionTaskMissing =>
+			"question_task_missing", "question.task does not name the Node Task.";
+		loop_choice_invalid: CallRefusal::LoopChoiceInvalid =>
+			"loop_choice_invalid", "loop is neither \"continue\" nor \"break\".";
+		final_not_boolean: CallRefusal::FinalNotBoolean =>
+			"final_not_boolean", "final is not a boolean.";
+		wave_not_accepted: CallRefusal::WaveNotAccepted { words: "w".into() } =>
+			"wave_not_accepted", "The wave was not accepted; the reason is quoted here.";
+		message_missing: CallRefusal::MessageMissing =>
+			"message_missing", "The call has no non-empty message.";
+		recipient_missing: CallRefusal::RecipientMissing =>
+			"recipient_missing", "The call has no target recipient.";
+		no_items_to_enqueue: CallRefusal::NoItemsToEnqueue =>
+			"no_items_to_enqueue", "There is no item to enqueue.";
+		items_or_source: CallRefusal::ItemsOrSource =>
+			"items_or_source", "queue_enqueue has neither items nor source, or has both.";
+		no_scratch_files_for_source: CallRefusal::NoScratchFilesForSource =>
+			"no_scratch_files_for_source", "No Scratch Space files exist for this Work Queue source.";
+		space_base_digest_invalid: CallRefusal::SpaceBaseDigestInvalid =>
+			"space_base_digest_invalid", "The Space Base digest is not valid.";
+		glob_invalid: CallRefusal::GlobInvalid =>
+			"glob_invalid", "The Work Queue glob pattern is not valid.";
+		source_unreadable: CallRefusal::SourceUnreadable { words: "w".into() } =>
+			"source_unreadable", "The Work Queue source was not read; the reason is quoted here.";
+		glob_matches_nothing: CallRefusal::GlobMatchesNothing { words: "w".into() } =>
+			"glob_matches_nothing", "No Scratch Space files matched the Work Queue glob quoted here.";
+		manifest_not_found: CallRefusal::ManifestNotFound { words: "w".into() } =>
+			"manifest_not_found", "The Work Queue manifest quoted here is not in the Scratch Space.";
+		manifest_too_large: CallRefusal::ManifestTooLarge =>
+			"manifest_too_large", "The Work Queue manifest exceeds the 1 MiB limit.";
+		manifest_not_array: CallRefusal::ManifestNotArray =>
+			"manifest_not_array", "The Work Queue manifest is neither a JSON array nor an object with items.";
+		manifest_empty: CallRefusal::ManifestEmpty =>
+			"manifest_empty", "The Work Queue manifest contains no items.";
+		source_lists_too_many_files: CallRefusal::SourceListsTooManyFiles { limit: 5 } =>
+			"source_lists_too_many_files",
+			"The Scratch Space has more than 5 files, so a glob source cannot list them. A manifest file can name the items.";
+		delivery_ref_missing: CallRefusal::DeliveryRefMissing =>
+			"delivery_ref_missing", "The call has no delivery_ref from the notice.";
+		decision_version_missing: CallRefusal::DecisionVersionMissing =>
+			"decision_version_missing", "The call has no current decision version.";
+		delivery_decision_invalid: CallRefusal::DeliveryDecisionInvalid =>
+			"delivery_decision_invalid", "The delivery decision or reason is not valid.";
+		wave_not_named: CallRefusal::WaveNotNamed =>
+			"wave_not_named", "The call does not name the queue and its host-assigned wave ID.";
+		pilot_not_accepted: CallRefusal::PilotNotAccepted { words: "w".into() } =>
+			"pilot_not_accepted", "The pilot decision was not accepted; the reason is quoted here.";
+		pilot_choice_missing: CallRefusal::PilotChoiceMissing =>
+			"pilot_choice_missing", "The call chooses neither retry nor waive.";
+		pilot_team_missing: CallRefusal::PilotTeamMissing =>
+			"pilot_team_missing", "The call does not name the team that the notice gives.";
+		pilot_epoch_missing: CallRefusal::PilotEpochMissing =>
+			"pilot_epoch_missing", "The call does not name the epoch of the gate it decides about.";
 	}
 }

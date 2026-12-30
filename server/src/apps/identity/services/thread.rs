@@ -10,6 +10,12 @@ use aidash_application::OutsideTx;
 use serde_json::Value;
 use uuid::Uuid;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamCheck {
+	Open,
+	Idle,
+}
+
 #[derive(Clone)]
 pub struct Threads {
 	pub store: Store,
@@ -34,11 +40,13 @@ impl Access {
 		title: &str,
 		node: Option<&aidash_domain::nodes::NodeName>,
 		scratch_space_id: Option<Uuid>,
+		completion_review: Option<bool>,
 		policy: &crate::config::ScratchOperatorPolicy,
 	) -> Result<Thread> {
 		let mut scope = crate::bootstrap::thread_mutations(self, store);
 		scope.scratch_policy = Some(policy);
 		scope.requested_scratch = scratch_space_id;
+		scope.requested_completion_review = completion_review;
 		aidash_application::threads::mutations::create(&mut scope, Uuid::new_v4(), title, node)
 			.await
 			.map_err(Into::into)
@@ -426,7 +434,7 @@ impl Threads {
 	) -> Result<Thread> {
 		Access::scoped(outside, &self.store, &self.identity, async |access| {
 			access
-				.create_thread(&self.store, title, node, scratch_space_id, policy)
+				.create_thread(&self.store, title, node, scratch_space_id, None, policy)
 				.await
 		})
 		.await
@@ -439,13 +447,26 @@ impl Threads {
 		revision: i64,
 		title: &str,
 	) -> Result<Thread> {
+		self.update_with_options(outside, id, revision, title, None)
+			.await
+	}
+
+	pub async fn update_with_options(
+		&self,
+		outside: &mut OutsideTx,
+		id: Uuid,
+		revision: i64,
+		title: &str,
+		completion_review: Option<Option<bool>>,
+	) -> Result<Thread> {
 		Access::scoped(outside, &self.store, &self.identity, async |access| {
 			crate::apps::workspaces::repositories::conducted::hold(&mut access.tx, id).await?;
-			aidash_application::threads::mutations::update(
+			aidash_application::threads::mutations::update_with_options(
 				&mut crate::bootstrap::thread_mutations(access, &self.store),
 				id,
 				revision,
 				title,
+				completion_review,
 			)
 			.await
 			.map_err(Into::into)
@@ -577,9 +598,15 @@ impl Threads {
 	}
 
 	/// Idle checks use one unlocked snapshot; each emitted frame still obtains a live lease.
-	pub(crate) async fn stream_authority(&self, thread: Option<Uuid>) -> Result<()> {
+	pub(crate) async fn stream_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Option<Uuid>,
+		check: StreamCheck,
+	) -> Result<()> {
 		aidash_application::authorization::stream::authority(
-			&crate::bootstrap::stream_authority_store(self),
+			outside,
+			&crate::bootstrap::stream_authority_store(self, check),
 			thread,
 		)
 		.await

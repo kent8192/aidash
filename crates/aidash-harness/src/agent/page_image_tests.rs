@@ -1,10 +1,12 @@
 use super::*;
+use crate::agent::page_fixture::{NoVisibility, PageHome, PageReservation, page_store};
 use aidash_application::ports::{InferenceProgressSink, ModelProvider, bindings::BindingResolver};
 use aidash_domain::{
 	context::sources::{RetrievalKey, RetrievalScope},
 	media::{MediaReference, ModelMedia, PageImageSelection},
 	provider::{ContentPart, ModelRequest, ModelResponse, ToolCall, usage::*},
 	registry::{EntityRef, Entry},
+	research::intent::{URL_INTENT_INSTRUCTION, UrlIntent},
 	run_input::RunInput,
 };
 use async_trait::async_trait;
@@ -60,7 +62,7 @@ struct HarnessState {
 	token: Uuid,
 	retry_limit: Mutex<Option<u8>>,
 	usages: Mutex<Vec<UsageOutcome>>,
-	task: Mutex<Task>,
+	home: PageHome,
 	modalities: Mutex<Vec<&'static str>>,
 	max_images_per_request: Mutex<Option<usize>>,
 	media_outcome: Mutex<MediaOutcome>,
@@ -70,7 +72,7 @@ struct HarnessState {
 	fail_save_event: Mutex<Option<&'static str>>,
 	requests: Mutex<Vec<ModelRequest>>,
 	writes: Mutex<Vec<(String, Run)>>,
-	inputs: Mutex<Vec<RunInput>>,
+	url_intents: Vec<UrlIntent>,
 	human_images: Mutex<BTreeMap<Uuid, MediaReference>>,
 	journal: Mutex<Vec<(Uuid, aidash_domain::context::HistoryEntry)>>,
 	tools_map: Mutex<Tools>,
@@ -79,30 +81,11 @@ struct HarnessState {
 
 impl HarnessBackend {
 	fn new(run: &Run) -> Self {
-		let now = run.updated_at;
 		Self(Arc::new(HarnessState {
 			token: run.lease_owner.expect("fixture lease token"),
 			retry_limit: Mutex::new(None),
 			usages: Mutex::new(vec![]),
-			task: Mutex::new(Task {
-				id: run.task_id,
-				thread_id: run.thread_id,
-				title: "OCR item".into(),
-				description: "Read page image".into(),
-				status: TaskStatus::Open,
-				goal: None,
-				outcome: None,
-				outcome_reason: None,
-				requirements: json!({}),
-				owner: None,
-				created_by: "human".into(),
-				dependencies: vec![],
-				parent_id: None,
-				task_model: None,
-				started_by_duty: None,
-				revision: 0,
-				created_at: now,
-			}),
+			home: PageHome::new(run, "Read page image", None),
 			modalities: Mutex::new(vec!["text", "image"]),
 			max_images_per_request: Mutex::new(None),
 			media_outcome: Mutex::new(MediaOutcome::RealImage),
@@ -112,7 +95,7 @@ impl HarnessBackend {
 			fail_save_event: Mutex::new(None),
 			requests: Mutex::new(vec![]),
 			writes: Mutex::new(vec![]),
-			inputs: Mutex::new(vec![]),
+			url_intents: vec![],
 			human_images: Mutex::new(BTreeMap::new()),
 			journal: Mutex::new(vec![]),
 			tools_map: Mutex::new(BTreeMap::new()),
@@ -121,7 +104,7 @@ impl HarnessBackend {
 	}
 
 	fn model_entry(&self) -> Entry {
-		let now = self.0.task.lock().unwrap().created_at;
+		let now = self.0.home.task.lock().unwrap().created_at;
 		let modalities = self.0.modalities.lock().unwrap().clone();
 		let max_images = *self.0.max_images_per_request.lock().unwrap();
 		let mut config = json!({
@@ -155,20 +138,12 @@ impl HarnessBackend {
 	}
 }
 
-struct NoVisibility;
-
-#[async_trait]
-impl ExecutionVisibility for NoVisibility {
-	async fn suspend(&mut self) -> Result<()> {
-		Ok(())
-	}
-	async fn resume(&mut self) -> Result<()> {
-		Ok(())
-	}
-}
-
 /// One step of the Run from its own task root.
-async fn advance(backend: &HarnessBackend, run: &mut Run, token: Uuid) -> Result<()> {
+pub(super) async fn advance(
+	backend: &dyn ExecutionEnvironment,
+	run: &mut Run,
+	token: Uuid,
+) -> Result<()> {
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
 		async |outside| {
@@ -182,48 +157,12 @@ async fn advance(backend: &HarnessBackend, run: &mut Run, token: Uuid) -> Result
 
 #[async_trait]
 impl BindingResolver for HarnessBackend {
-	async fn tools(&self, _: &Run) -> Result<Tools> {
+	async fn tools(&self, _outside: &mut aidash_application::OutsideTx, _: &Run) -> Result<Tools> {
 		Ok(self.0.tools_map.lock().unwrap().clone())
 	}
 }
 
-#[async_trait]
-impl ExecutionCatalog for HarnessBackend {
-	async fn get_for_run(&self, _: &Run, id: &str, _: &str) -> Result<Entry> {
-		if id == "model" {
-			return Ok(self.model_entry());
-		}
-		Ok(serde_json::from_value(json!({
-			"id": id,
-			"version": "1.0.0",
-			"kind": "agent",
-			"name": {"en": id},
-			"description": {"en": "Fixture"},
-			"config": {}
-		}))
-		.unwrap())
-	}
-	fn skill_instructions(&self, _: &Entry) -> Result<String> {
-		Ok(String::new())
-	}
-	fn content_digest(&self, content: &str) -> String {
-		aidash_domain::registry::rules::digest(&json!(content))
-	}
-}
-
-#[async_trait]
-impl ExecutionStore for HarnessBackend {
-	async fn wait_events(
-		&self,
-		_: &Run,
-		_: i64,
-		_: &aidash_domain::WaitFilter,
-	) -> Result<WaitEvents> {
-		Ok(WaitEvents::default())
-	}
-	async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
-		Ok(0)
-	}
+page_store!(HarnessBackend {
 	async fn save_run(
 		&self,
 		run: &Run,
@@ -248,106 +187,22 @@ impl ExecutionStore for HarnessBackend {
 			.push((event.as_str().to_owned(), run.clone()));
 		Ok(())
 	}
-	async fn start_inference(&self, _: &Run, _: Uuid, _: InferenceAttemptId) -> Result<()> {
-		Ok(())
-	}
-	async fn append_inference_progress(
-		&self,
-		_: &Run,
-		_: Uuid,
-		_: InferenceAttemptId,
-		_: &[aidash_domain::provider::progress::InferenceProgress],
-	) -> Result<()> {
-		Ok(())
-	}
-	async fn finish_inference(
-		&self,
-		_: &Run,
-		_: Uuid,
-		_: InferenceAttemptId,
-		_: ProgressOutcome,
-	) -> Result<()> {
-		Ok(())
-	}
-	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
-		Ok(Event {
-			sequence: 1,
-			id: Uuid::new_v4(),
-			node: None,
-			thread_id: thread,
-			kind: kind.into(),
-			data,
-			created_at: chrono::Utc::now(),
-		})
-	}
-	async fn run_inputs(&self, _: Uuid) -> Result<Vec<RunInput>> {
-		Ok(self.0.inputs.lock().unwrap().clone())
-	}
-	async fn begin_final_completion(&self, _: &Run, _: Uuid) -> Result<bool> {
-		Ok(true)
-	}
-	async fn human_request(&self, _: &Run, _: &str, _: &str, _: &str) -> Result<HumanRequest> {
-		unreachable!()
-	}
-	async fn human_request_by_id(&self, _: Uuid) -> Result<HumanRequest> {
-		unreachable!()
-	}
-	async fn invocation_start(
-		&self,
-		_: &Run,
-		_: Uuid,
-		_: &str,
-		_: &str,
-		_: &Value,
-		_: bool,
-	) -> Result<InvocationOutcome> {
-		Ok(InvocationOutcome {
-			agent_refusal: false,
-			status: "STARTED".into(),
-			result: None,
-			uncertain_reason: None,
-			retrying: false,
-			unexecuted: true,
-		})
-	}
-	async fn invocation_dispatched(&self, _: &Run, _: Uuid, _: &str) -> Result<bool> {
-		Ok(false)
-	}
-	async fn invocation_start_batch(
-		&self,
-		_: &Run,
-		_: Uuid,
-		_: &[BatchInvocation<'_>],
-	) -> Result<Vec<InvocationOutcome>> {
-		unreachable!()
-	}
-	async fn finish_tool_result(
-		&self,
-		_: &Run,
-		_: Uuid,
-		_: &str,
-		output: &Value,
-		_: bool,
-	) -> Result<Value> {
-		Ok(output.clone())
-	}
-	async fn reconciliation_request(&self, _: &mut Run, _: Uuid, _: &str, _: &str) -> Result<()> {
-		Ok(())
-	}
-	async fn record_usage_dispatch(&self, _: &Run, _: Uuid, _: &UsageDispatch) -> Result<()> {
-		Ok(())
-	}
 	async fn complete_usage_record(&self, _: &Run, _: Uuid, usage: &UsageOutcome) -> Result<()> {
 		self.0.usages.lock().unwrap().push(usage.clone());
 		Ok(())
 	}
-	async fn run_message_has_media(&self, messages: &[Uuid]) -> Result<bool> {
+	async fn run_message_has_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		messages: &[Uuid],
+	) -> Result<bool> {
 		Ok(messages
 			.iter()
 			.any(|id| self.0.human_images.lock().unwrap().contains_key(id)))
 	}
 	async fn context_journal(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		from: u64,
 		through: u64,
@@ -374,134 +229,7 @@ impl ExecutionStore for HarnessBackend {
 		journal.extend(appended.into_iter().map(|entry| (run.id, entry)));
 		Ok(())
 	}
-	async fn begin_compaction(
-		&self,
-		_: &Run,
-		_: Uuid,
-		_: &aidash_domain::context::recovery::Attempt,
-		_: aidash_domain::context::recovery::SummaryAllowance,
-	) -> Result<()> {
-		Ok(())
-	}
-	async fn settle_compaction(
-		&self,
-		_: &Run,
-		_: Uuid,
-		_: Uuid,
-		_: &aidash_domain::context::recovery::Settlement,
-	) -> Result<()> {
-		Ok(())
-	}
-	async fn adopt_compaction(
-		&self,
-		_: &Run,
-		_: Uuid,
-		_: Uuid,
-		_: &aidash_domain::context::recovery::Settlement,
-	) -> Result<()> {
-		Ok(())
-	}
-}
-
-#[async_trait]
-impl ExecutionHome for HarnessBackend {
-	fn local(&self) -> bool {
-		true
-	}
-	fn has_local_authority(&self) -> bool {
-		true
-	}
-	async fn task(&self) -> Result<Task> {
-		Ok(self.0.task.lock().unwrap().clone())
-	}
-	async fn claim(&self, _: &Task, _: &Entry) -> Result<Task> {
-		Ok(self.0.task.lock().unwrap().clone())
-	}
-	async fn transition(&self, next: TaskStatus) -> Result<Task> {
-		let mut task = self.0.task.lock().unwrap();
-		task.status = next;
-		Ok(task.clone())
-	}
-	async fn read_record(&self, _: &str, id: &str) -> Result<Value> {
-		let id: Uuid = id.parse().unwrap();
-		let inputs = self.0.inputs.lock().unwrap();
-		let input = inputs
-			.iter()
-			.find(|input| input.message_id == Some(id))
-			.expect("run input");
-		Ok(json!(Message {
-			causing_event: None,
-			dedup_key: None,
-			trace_id: None,
-			id,
-			thread_id: self.0.task.lock().unwrap().thread_id,
-			sender: input.sender.clone(),
-			content: input.content.clone(),
-			completion: None,
-			idempotency_key: Some(input.idempotency_key.clone()),
-			created_at: "2026-10-02T00:00:00Z".parse().unwrap(),
-			run_id: None,
-		}))
-	}
-	async fn read_record_chunk(&self, _: &str, _: &str, _: usize, _: usize) -> Result<Value> {
-		unreachable!()
-	}
-	async fn observation(&self, _: usize, _: usize) -> Result<Value> {
-		Ok(json!({}))
-	}
-	async fn step_observation(&self, _: usize, _: usize) -> Result<Value> {
-		Ok(json!({}))
-	}
-	async fn observation_fitted(
-		&self,
-		_: usize,
-		_: usize,
-		_: &ObservationFit<'_>,
-	) -> Result<Option<(usize, Value)>> {
-		unreachable!()
-	}
-	async fn child_summary(&self, _: Uuid) -> Result<ChildTaskSummary> {
-		Ok(ChildTaskSummary::default())
-	}
-	async fn complete(
-		&self,
-		_: &str,
-		completion: &aidash_domain::deliverable::Completion,
-		_: &[Uuid],
-	) -> Result<aidash_domain::deliverable::Completion> {
-		Ok(completion.clone())
-	}
-	async fn abandon_unassigned(&self, _: Uuid, _: &[Uuid]) -> Result<Vec<Uuid>> {
-		Ok(vec![])
-	}
-	async fn report(&self, _: &str, _: &str, _: Value) -> Result<()> {
-		Ok(())
-	}
-	async fn response_message(
-		&self,
-		_: &mut aidash_application::OutsideTx,
-		_: Uuid,
-		_: i64,
-		_: &str,
-		_: &str,
-	) -> Result<()> {
-		Ok(())
-	}
-}
-
-#[async_trait]
-impl InferenceReservation for HarnessBackend {
-	async fn settle(
-		self: Box<Self>,
-		_: &mut aidash_application::OutsideTx,
-		_: &ModelResponse,
-	) -> Result<()> {
-		Ok(())
-	}
-	async fn abort(self: Box<Self>) -> Result<()> {
-		Ok(())
-	}
-}
+});
 
 #[async_trait]
 impl ExecutionAuthority for HarnessBackend {
@@ -511,20 +239,36 @@ impl ExecutionAuthority for HarnessBackend {
 	fn is_remote(&self) -> bool {
 		false
 	}
-	async fn action(&self, _: &str, _: &str, _: Uuid) -> Result<()> {
+	async fn action(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Uuid,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn inference(&self) -> Result<()> {
+	async fn inference(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		Ok(())
 	}
-	async fn tool(&self, _: &ToolCall, _: &aidash_domain::tool::ToolContract) -> Result<()> {
+	async fn tool(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &ToolCall,
+		_: &aidash_domain::tool::ToolContract,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn human_read(&self, _: Uuid) -> Result<()> {
+	async fn human_read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn tool_call_approval(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: aidash_application::ports::capabilities::approvals::ToolCallRequest,
 	) -> Result<aidash_application::ports::capabilities::approvals::ToolCallApproval> {
@@ -532,15 +276,21 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn approval_mode(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
 		Ok(None)
 	}
-	async fn answer_deadline(&self, _: &Run) -> Result<Option<i64>> {
+	async fn answer_deadline(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<Option<i64>> {
 		Ok(None)
 	}
 	async fn approval_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: Uuid,
 	) -> Result<Option<aidash_application::ports::capabilities::approvals::JudgeRequest>> {
@@ -548,6 +298,7 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn settle_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: Uuid,
 		_: aidash_application::capabilities::approvals::Settlement,
@@ -617,10 +368,11 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn admit_inference(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
-		Ok(Some(Box::new(self.clone())))
+		Ok(Some(Box::new(PageReservation)))
 	}
 	async fn release(&self) -> Result<()> {
 		Ok(())
@@ -628,7 +380,7 @@ impl ExecutionAuthority for HarnessBackend {
 	async fn recheck_inference(&self) -> Result<()> {
 		Ok(())
 	}
-	async fn resume(&self) -> Result<()> {
+	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		if *self.0.deny_resume.lock().unwrap() {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
@@ -680,15 +432,15 @@ impl ExecutionEnvironment for HarnessBackend {
 		Some(self)
 	}
 	fn home(&self, _: &Run) -> Box<dyn ExecutionHome> {
-		Box::new(self.clone())
+		Box::new(self.0.home.clone())
 	}
 	fn agent(&self, _: &Entry) -> Result<ExecutionAgent> {
 		Ok(ExecutionAgent {
 			reference_files: 0,
-			model: EntityRef {
+			model: Some(EntityRef {
 				id: "model".into(),
 				version: "1.0.0".into(),
-			},
+			}),
 			instructions: "Do the task".into(),
 			knowledge_digest: None,
 			tools: vec![],
@@ -703,6 +455,7 @@ impl ExecutionEnvironment for HarnessBackend {
 			tool_parallelism: 1,
 			harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 			prompt_cache: Default::default(),
+			prompt_cache_ttl: Default::default(),
 		})
 	}
 	fn provider(&self, _: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
@@ -724,7 +477,12 @@ impl ExecutionEnvironment for HarnessBackend {
 	) -> SemanticContextRead {
 		unreachable!()
 	}
-	async fn recheck_source_observation(&self, _: &Run, _: &Value) -> Result<()> {
+	async fn recheck_source_observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: &Value,
+	) -> Result<()> {
 		if *self.0.deny_source_after_dispatch.lock().unwrap() {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::ReadRecheckFailed,
@@ -732,22 +490,45 @@ impl ExecutionEnvironment for HarnessBackend {
 		}
 		Ok(())
 	}
-	async fn direct_skills(&self, _: &Run) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
+	async fn direct_skills(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 		Ok(vec![])
 	}
-	async fn direct_skill_body(&self, _: &Run, _: Uuid, _: &str) -> Result<Option<String>> {
+	async fn direct_skill_body(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Uuid,
+		_: &str,
+	) -> Result<Option<String>> {
 		Ok(None)
 	}
-	async fn source_revision(&self, _: &ContextSourceHandle, _: &Run) -> Result<Option<i64>> {
+	async fn source_revision(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &ContextSourceHandle,
+		_: &Run,
+	) -> Result<Option<i64>> {
 		Ok(None)
 	}
-	async fn cache_scope(&self, _: &Run) -> Result<aidash_domain::projection::CacheScope> {
+	async fn cache_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<aidash_domain::projection::CacheScope> {
 		Ok(aidash_domain::projection::CacheScope {
 			tenant: "tenant-a".into(),
 			key_version: 1,
 		})
 	}
-	async fn retrieval_scope(&self, _: &Run) -> Result<RetrievalScope> {
+	async fn retrieval_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<RetrievalScope> {
 		Ok(RetrievalScope {
 			tenant: "tenant-a".into(),
 			subject: "alice".into(),
@@ -759,26 +540,55 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn source_retrieval_key(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: &str,
 		_: ContextSourceFrame<'_>,
 	) -> Result<RetrievalKey> {
 		unreachable!()
 	}
-	async fn run_message_limit(&self, _: &Run) -> Result<usize> {
+	async fn run_message_limit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<usize> {
 		Ok(16_000)
 	}
-	async fn deliver_run_messages(&self, _: &Run) -> Result<()> {
+	async fn url_intents(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<Vec<UrlIntent>> {
+		Ok(self.0.url_intents.clone())
+	}
+	async fn deliver_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn reconcile_run_messages(&self, _: &Run) -> Result<()> {
+	async fn reconcile_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn require_terminal_safe_delivery(&self, _: &Run) -> Result<()> {
+	async fn require_terminal_safe_delivery(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn transition_terminal_run_messages(&self, _: &Run, _: TaskStatus) -> Result<()> {
-		Ok(())
+	async fn transition_terminal_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		status: TaskStatus,
+	) -> Result<TaskStatus> {
+		Ok(status)
 	}
 	async fn wait_for_inference_interruption(
 		&self,
@@ -798,6 +608,7 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn summary_dependencies_current(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {
@@ -845,16 +656,7 @@ async fn accepted_inference_persists_actual_page_image_and_deduplicates_replays(
 	push_page_read(&mut run.context, &p1);
 	let token = run.lease_owner.unwrap();
 
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 	let saved = backend.0.writes.lock().unwrap().last().unwrap().clone();
@@ -868,16 +670,7 @@ async fn accepted_inference_persists_actual_page_image_and_deduplicates_replays(
 		selected_media: vec![ModelMedia::PageImage(p2.clone())],
 		..Default::default()
 	});
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 
 	assert_eq!(run.context.accepted_page_images, vec![p1, p2]);
 }
@@ -891,16 +684,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p1);
 	*backend.0.media_outcome.lock().unwrap() = MediaOutcome::TextOnlyOmission;
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// Replay on a text-only model emits MediaOmission::Unsupported text, not an image.
@@ -908,16 +692,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p1);
 	*backend.0.modalities.lock().unwrap() = vec!["text"];
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// Limit eviction during replay leaves out older pages (`MediaOmission::Limit`): only delivered pages count.
@@ -927,16 +702,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p2);
 	*backend.0.max_images_per_request.lock().unwrap() = Some(1);
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p2]);
 
 	// Run-message catch-up defers selected media without recording; next turn delivers and records.
@@ -944,7 +710,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p1);
 	run.context.run_message_summary_seq = 0;
 	let msg_id = Uuid::new_v4();
-	backend.0.inputs.lock().unwrap().push(RunInput {
+	backend.0.home.inputs.lock().unwrap().push(RunInput {
 		seq: 1,
 		sender: "human".into(),
 		content: "x".repeat(20_000),
@@ -955,18 +721,9 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	});
 	// Trigger catch-up via a prior summary sequence and a pending input.
 	run.context.run_message_summary_seq = 1;
-	backend.0.inputs.lock().unwrap()[0].seq = 2;
+	backend.0.home.inputs.lock().unwrap()[0].seq = 2;
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 }
 
@@ -976,16 +733,7 @@ async fn compaction_and_recovery_preserve_accepted_page_images() {
 	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
 	push_page_read(&mut run.context, &p1);
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 
 	// Offload tool results and round-trip through RawRun-like JSON recovery.
@@ -1013,28 +761,10 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 			status: 503,
 			reason: "temporary outage".into(),
 		}));
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 
 	// 2. Post-inference authority revocation (guard.resume fails).
@@ -1042,16 +772,7 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	push_page_read(&mut run.context, &p1);
 	*backend.0.deny_resume.lock().unwrap() = true;
 	let token = run.lease_owner.unwrap();
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// 3. Post-inference source recheck failure.
@@ -1059,16 +780,7 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	push_page_read(&mut run.context, &p1);
 	*backend.0.deny_source_after_dispatch.lock().unwrap() = true;
 	let token = run.lease_owner.unwrap();
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// 4. Uncommitted model.completed Run save rolls back accepted_page_images.
@@ -1076,16 +788,7 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	push_page_read(&mut run.context, &p1);
 	*backend.0.fail_save_event.lock().unwrap() = Some("model.completed");
 	let token = run.lease_owner.unwrap();
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 	assert!(
 		!backend
@@ -1283,7 +986,7 @@ async fn only_a_rejected_mandatory_request_can_pause_after_a_singleton_is_omitte
 
 fn add_message(backend: &HarnessBackend, seq: i64) -> Uuid {
 	let id = Uuid::new_v4();
-	backend.0.inputs.lock().unwrap().push(RunInput {
+	backend.0.home.inputs.lock().unwrap().push(RunInput {
 		seq,
 		sender: "human".into(),
 		content: format!("See message {seq}"),
@@ -1295,11 +998,23 @@ fn add_message(backend: &HarnessBackend, seq: i64) -> Uuid {
 	id
 }
 
+#[rstest::rstest]
+#[case::attachments_only(None)]
+#[case::suffix_intent(Some("https://example.org/deferred-page"))]
 #[tokio::test]
-async fn human_attachments_are_deferred_as_whole_messages_after_a_payload_rejection() {
-	let (mut run, backend) = fixture_run(vec![]);
+async fn human_attachments_are_deferred_as_whole_messages_after_a_payload_rejection(
+	#[case] suffix_page: Option<&str>,
+) {
+	let (mut run, mut backend) = fixture_run(vec![]);
 	for seq in 1..=2 {
 		let id = add_message(&backend, seq);
+		if let (2, Some(page)) = (seq, suffix_page) {
+			let state = Arc::get_mut(&mut backend.0).unwrap();
+			state.url_intents.push(UrlIntent {
+				input_key: Some(id.to_string()),
+				pages: vec![page.into()],
+			});
+		}
 		backend.0.human_images.lock().unwrap().insert(
 			id,
 			MediaReference {
@@ -1356,6 +1071,17 @@ async fn human_attachments_are_deferred_as_whole_messages_after_a_payload_reject
 	assert_eq!(images(&requests[0]), [1, 2]);
 	assert_eq!(images(&requests[1]), [1]);
 	assert!(images(&requests[2]).contains(&2));
+	if let Some(page) = suffix_page {
+		let full = requests[0].input_body().to_string();
+		let retry = requests[1].input_body().to_string();
+		let resumed = requests[2].input_body().to_string();
+		for marker in [page, URL_INTENT_INSTRUCTION] {
+			assert!(full.contains(marker));
+			assert!(!retry.contains(marker));
+			assert!(resumed.contains(marker));
+		}
+		assert!(retry.len() < full.len());
+	}
 	assert!(run.context.media_replay.omitted.is_empty());
 }
 
@@ -1421,6 +1147,383 @@ async fn a_rejected_attachment_and_trailing_text_retry_the_attachment_alone() {
 	assert_eq!((images(&requests[1]), text(&requests[1])), (1, 0));
 	assert_eq!(text(&requests[2]), 1);
 	assert!(run.context.media_replay.omitted.is_empty());
+}
+
+#[tokio::test]
+async fn payload_413_retries_single_first_message_when_half_prefix_is_larger() {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	struct SpyTool(Arc<AtomicUsize>);
+	#[async_trait]
+	impl ExecutionTool for SpyTool {
+		fn agent_result(
+			&self,
+			receipt: Value,
+			replay_safe: bool,
+		) -> aidash_domain::agent_result::AgentResult {
+			crate::agent::test_receipts::read(receipt, replay_safe)
+		}
+		fn specification(&self) -> aidash_domain::provider::ToolSpec {
+			aidash_domain::provider::ToolSpec {
+				name: "spy_tool".into(),
+				description: "spy".into(),
+				parameters: json!({"type": "object"}),
+			}
+		}
+		fn contract(&self) -> aidash_domain::tool::ToolContract {
+			use aidash_domain::tool::{
+				Concurrency, Continuation, DisclosureBoundary, ToolAuthorization, ToolBehavior,
+				ToolContract, ToolEffect, ToolIdentity, ToolReach,
+			};
+			ToolContract {
+				provider_owned: false,
+				identity: ToolIdentity::Builtin("builtin:spy_tool".into()),
+				authorization: ToolAuthorization {
+					flag: None,
+					core: None,
+					requirements: vec![],
+				},
+				behavior: ToolBehavior {
+					connection_request: false,
+					effect: ToolEffect::ReadOnly,
+					fitting: None,
+					continuation: Continuation::Ordinary,
+					catch_up: false,
+					media_pending: false,
+					yields_model_media: false,
+					tool_call_approval: false,
+					read_only_operation: false,
+					concurrency: Concurrency::Sequential,
+					exposure_update: false,
+					authority_change: false,
+				},
+				disclosure: DisclosureBoundary::Local,
+				reach: ToolReach::ReceiverMaterial,
+			}
+		}
+		fn replay_safe(&self) -> bool {
+			true
+		}
+		async fn invoke(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &Run,
+			_: Value,
+			_: &str,
+		) -> Result<Value> {
+			self.0.fetch_add(1, Ordering::SeqCst);
+			Ok(json!({"status": "completed"}))
+		}
+	}
+
+	let (mut run, backend) = fixture_run(vec![]);
+	let tool_invocations = Arc::new(AtomicUsize::new(0));
+	backend.0.tools_map.lock().unwrap().insert(
+		"spy_tool".into(),
+		Arc::new(SpyTool(tool_invocations.clone())),
+	);
+
+	// 8 human messages: image on seq 1, substantial text on seq 2..=4, tiny text on seq 5..=8.
+	// Dropping only seq 5..=8 (half-prefix n=4) saves fewer bytes than the media-intake
+	// instruction added on retry, whereas first-only (n=1) is strictly smaller on the wire.
+	for seq in 1..=8_i64 {
+		let id = Uuid::new_v4();
+		let content = match seq {
+			1 => "m1".to_owned(),
+			2..=4 => format!("m{seq}:{}", "x".repeat(220)),
+			_ => format!("m{seq}"),
+		};
+		backend.0.home.inputs.lock().unwrap().push(RunInput {
+			seq,
+			sender: "human".into(),
+			content,
+			idempotency_key: id.to_string(),
+			message_id: Some(id),
+			reference_only: false,
+			is_data: false,
+		});
+		if seq == 1 {
+			backend.0.human_images.lock().unwrap().insert(
+				id,
+				MediaReference {
+					selection: ModelMedia::ThreadAttachment(
+						aidash_domain::media::ThreadAttachmentSelection {
+							attachment_id: Uuid::new_v4(),
+							message_id: id,
+							expected_digest: "fixture".into(),
+							wav: false,
+						},
+					),
+					name: "human-1.png".into(),
+					audio: false,
+					unavailable: false,
+					format: None,
+				},
+			);
+		}
+	}
+
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ProviderInputTooLarge {
+			status: 413,
+			reason: "payload too large".into(),
+		}));
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Ok(ModelResponse {
+			text: "Observed image from message 1".into(),
+			tool_calls: vec![ToolCall {
+				id: "interim-call".into(),
+				name: "spy_tool".into(),
+				arguments: json!({}),
+			}],
+			input_tokens: 100,
+			output_tokens: 10,
+			usage_complete: true,
+			reported: ReportedUsage {
+				input_tokens: Some(100),
+				output_tokens: Some(10),
+				..Default::default()
+			},
+			..Default::default()
+		}));
+	let token = run.lease_owner.unwrap();
+
+	// Step 1: 8-message batch is rejected with HTTP 413; nothing advances and no tools run.
+	advance(&backend, &mut run, token).await.unwrap();
+	assert_eq!(run.observed_input_seq, 0);
+	assert_eq!(run.context.media_inferred_seq, 0);
+	assert_eq!(tool_invocations.load(Ordering::SeqCst), 0);
+
+	// Step 2: retry plans the single first human message (seq 1 + image) and succeeds,
+	// advancing only seq 1 without executing any tool effects even if the interim response
+	// returned a tool call.
+	advance(&backend, &mut run, token).await.unwrap();
+	assert_eq!(run.observed_input_seq, 1);
+	assert_eq!(run.context.media_inferred_seq, 1);
+	assert!(run.state.tool().unwrap().deferred_human_media);
+	assert_eq!(tool_invocations.load(Ordering::SeqCst), 0);
+
+	// Subsequent turns handle MediaDeferred (still no tool execution) and deliver
+	// the deferred suffix (seq 2..=8) once and in order.
+	for _ in 0..8 {
+		advance(&backend, &mut run, token).await.unwrap();
+		if run.observed_input_seq == 8 {
+			break;
+		}
+	}
+	assert_eq!(run.observed_input_seq, 8);
+	assert_eq!(run.context.media_inferred_seq, 8);
+	assert!(run.context.media_replay.omitted.is_empty());
+	assert_eq!(tool_invocations.load(Ordering::SeqCst), 0);
+
+	let requests = backend.0.requests.lock().unwrap();
+	let evidence_batches = |req: &ModelRequest| -> Vec<Vec<i64>> {
+		let aidash_domain::provider::ModelContext::Native(native) = &req.context else {
+			panic!("expected Native context");
+		};
+		native
+			.history
+			.iter()
+			.filter_map(|msg| match msg {
+				aidash_domain::projection::native::NativeMessage::Data { envelope, .. }
+					if envelope.source == aidash_domain::projection::native::Source::Evidence =>
+				{
+					envelope.content["run_messages"].as_array().map(|arr| {
+						arr.iter()
+							.filter_map(|m| m["seq"].as_i64())
+							.collect::<Vec<_>>()
+					})
+				}
+				_ => None,
+			})
+			.collect()
+	};
+	let images = |req: &ModelRequest| -> Vec<u8> {
+		req.content_parts
+			.iter()
+			.filter_map(|p| match p {
+				ContentPart::Image { bytes, .. } if bytes.len() == 1024 => Some(bytes[0]),
+				_ => None,
+			})
+			.collect()
+	};
+	let wire_len =
+		|req: &ModelRequest| -> usize { serde_json::to_vec(&req.input_body()).unwrap().len() };
+
+	assert_eq!(requests.len(), 3);
+	assert_eq!(
+		evidence_batches(&requests[0]),
+		vec![vec![1, 2, 3, 4, 5, 6, 7, 8]]
+	);
+	assert_eq!(images(&requests[0]), [1]);
+	assert_eq!(evidence_batches(&requests[1]), vec![vec![1]]);
+	assert_eq!(images(&requests[1]), [1]);
+
+	// Build the actual rendered half-prefix (n=4) request from the real retry request
+	// (including its real media-intake StepState harness envelope) and seq 1..=4 from
+	// requests[0], proving on both projection_bytes() and provider wire bytes that:
+	//   first-only retry (n=1) < rejected 8-message request (n=8) < half-prefix (n=4).
+	let first_four_entries = {
+		let aidash_domain::provider::ModelContext::Native(native0) = &requests[0].context else {
+			panic!("expected Native context");
+		};
+		native0
+			.history
+			.iter()
+			.find_map(|msg| match msg {
+				aidash_domain::projection::native::NativeMessage::Data { envelope, .. }
+					if envelope.source == aidash_domain::projection::native::Source::Evidence =>
+				{
+					envelope.content["run_messages"]
+						.as_array()
+						.map(|arr| arr[..4].to_vec())
+				}
+				_ => None,
+			})
+			.expect("initial run_messages evidence")
+	};
+	let mut half_prefix_req = requests[1].clone();
+	let aidash_domain::provider::ModelContext::Native(native_half) = &mut half_prefix_req.context
+	else {
+		panic!("expected Native context");
+	};
+	for msg in &mut native_half.history {
+		if let aidash_domain::projection::native::NativeMessage::Data { envelope, .. } = msg
+			&& envelope.source == aidash_domain::projection::native::Source::Evidence
+			&& envelope.content.get("run_messages").is_some()
+		{
+			envelope.content["run_messages"] = Value::Array(first_four_entries.clone());
+		}
+	}
+
+	let full_proj = requests[0].projection_bytes();
+	let retry_proj = requests[1].projection_bytes();
+	let half_proj = half_prefix_req.projection_bytes();
+	assert!(
+		half_proj > full_proj,
+		"expected half-prefix projection ({half_proj} B) > rejected 8-message projection ({full_proj} B)"
+	);
+	assert!(
+		retry_proj < full_proj,
+		"expected first-only retry projection ({retry_proj} B) < rejected 8-message projection ({full_proj} B)"
+	);
+
+	let full_wire = wire_len(&requests[0]);
+	let retry_wire = wire_len(&requests[1]);
+	let half_wire = wire_len(&half_prefix_req);
+	assert!(
+		half_wire > full_wire,
+		"expected half-prefix wire ({half_wire} B) > rejected 8-message wire ({full_wire} B)"
+	);
+	assert!(
+		retry_wire < full_wire,
+		"expected first-only retry wire ({retry_wire} B) < rejected 8-message wire ({full_wire} B)"
+	);
+
+	// Suffix messages 2..=8 arrive once and in strict order after seq 1 is accepted.
+	assert_eq!(
+		evidence_batches(&requests[2]),
+		vec![vec![1], vec![2, 3, 4, 5, 6, 7, 8]]
+	);
+	assert!(images(&requests[2]).is_empty());
+}
+
+#[tokio::test]
+async fn context_overflow_still_halves_eight_message_batch_to_four() {
+	let (mut run, backend) = fixture_run(vec![]);
+	for seq in 1..=8_i64 {
+		let id = Uuid::new_v4();
+		backend.0.home.inputs.lock().unwrap().push(RunInput {
+			seq,
+			sender: "human".into(),
+			content: format!("See message {seq}: {}", "y".repeat(160)),
+			idempotency_key: id.to_string(),
+			message_id: Some(id),
+			reference_only: false,
+			is_data: false,
+		});
+		if seq == 1 {
+			backend.0.human_images.lock().unwrap().insert(
+				id,
+				MediaReference {
+					selection: ModelMedia::ThreadAttachment(
+						aidash_domain::media::ThreadAttachmentSelection {
+							attachment_id: Uuid::new_v4(),
+							message_id: id,
+							expected_digest: "fixture".into(),
+							wav: false,
+						},
+					),
+					name: "human-1.png".into(),
+					audio: false,
+					unavailable: false,
+					format: None,
+				},
+			);
+		}
+	}
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ContextOverflow));
+	let token = run.lease_owner.unwrap();
+	for _ in 0..2 {
+		advance(&backend, &mut run, token).await.unwrap();
+	}
+	assert_eq!(run.observed_input_seq, 4);
+	assert_eq!(run.context.media_inferred_seq, 4);
+
+	for _ in 0..8 {
+		advance(&backend, &mut run, token).await.unwrap();
+		if run.observed_input_seq == 8 {
+			break;
+		}
+	}
+	assert_eq!(run.observed_input_seq, 8);
+	assert_eq!(run.context.media_inferred_seq, 8);
+
+	let requests = backend.0.requests.lock().unwrap();
+	let evidence_batches = |req: &ModelRequest| -> Vec<Vec<i64>> {
+		let aidash_domain::provider::ModelContext::Native(native) = &req.context else {
+			panic!("expected Native context");
+		};
+		native
+			.history
+			.iter()
+			.filter_map(|msg| match msg {
+				aidash_domain::projection::native::NativeMessage::Data { envelope, .. }
+					if envelope.source == aidash_domain::projection::native::Source::Evidence =>
+				{
+					envelope.content["run_messages"].as_array().map(|arr| {
+						arr.iter()
+							.filter_map(|m| m["seq"].as_i64())
+							.collect::<Vec<_>>()
+					})
+				}
+				_ => None,
+			})
+			.collect()
+	};
+	assert_eq!(requests.len(), 3);
+	assert_eq!(
+		evidence_batches(&requests[0]),
+		vec![vec![1, 2, 3, 4, 5, 6, 7, 8]]
+	);
+	assert_eq!(evidence_batches(&requests[1]), vec![vec![1, 2, 3, 4]]);
+	assert_eq!(
+		evidence_batches(&requests[2]),
+		vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]
+	);
 }
 
 #[tokio::test]

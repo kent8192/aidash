@@ -100,7 +100,7 @@ fn plan_keeps_its_request_bytes_and_ignores_openrouter_only_events_and_usage() {
 	let body = request_body(&config(), &request(), Some("salt-line\n"), None).unwrap();
 	assert_eq!(
 		body.to_string(),
-		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"salt-line\nBe precise.","type":"input_text"}],"role":"developer"},{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"","max_output_tokens":4096,"model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"type":"function"}],"type":"namespace"}]}"#
+		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"salt-line\nBe precise.","type":"input_text"}],"role":"developer"},{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"","max_output_tokens":4096,"model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"strict":false,"type":"function"}],"type":"namespace"}]}"#
 	);
 	let mut terminal = completed_event(
 		json!([{"type":"message","content":[{"type":"output_text","text":"complete"}]}]),
@@ -167,10 +167,11 @@ fn requests_carry_the_projected_context_without_server_state() {
 			.unwrap()
 			.starts_with("data:image/png;base64,")
 	);
-	// Plan usage accepts function tools only inside a namespace.
+	// Plan usage accepts function tools only inside a namespace. A call may leave
+	// `q` out, so the definition refuses strict mode (#2702).
 	assert_eq!(
 		body["tools"],
-		json!([{"type":"namespace","name":"aidash","description":"Tools of this Aidash agent.","tools":[{"type":"function","name":"search","description":"Search the thread","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}])
+		json!([{"type":"namespace","name":"aidash","description":"Tools of this Aidash agent.","tools":[{"type":"function","name":"search","description":"Search the thread","parameters":{"type":"object","properties":{"q":{"type":"string"}}},"strict":false}]}])
 	);
 	assert_eq!(body["text"]["format"]["type"], "json_schema");
 	assert_eq!(body["text"]["format"]["name"], "execution_summary");
@@ -537,6 +538,40 @@ fn usage_limits_after_the_stream_opened_keep_the_plan_failure(#[case] event: Val
 			.contains("https://chatgpt.com/settings/usage")
 	);
 	assert!(!error.to_string().contains("canary"));
+}
+
+/// The real built-in, after optional-property projection and ChatGPT
+/// namespacing, must allow strict dispatch without inventing a Node address.
+#[test]
+fn strict_work_handoff_distinguishes_dispatch_from_a_node_reply() {
+	use aidash_application::tools::{builtins, check_call_arguments};
+	let mut request = request();
+	request.tools = vec![builtins()["work_handoff"].specification()];
+	let body = request_body(&config(), &request, None, None).unwrap();
+	let tool = &body["tools"][0]["tools"][0];
+	assert_eq!(tool["name"], "work_handoff");
+	assert_eq!(tool["strict"], true);
+	let schema = &tool["parameters"];
+	assert_eq!(schema["required"], json!(["instruction", "question"]));
+	let dispatch = json!({"instruction":"Review the report.","question":null});
+	let reply = json!({"instruction":"Use yen.","question":{
+		"task":"864a53e1-48fa-4ed0-9220-34ca738ae677",
+		"grant":"e87669c1-648a-43dc-9253-7927a88c5751",
+		"request":"44d216be-a90c-4eae-9578-41ea5237e304"
+	}});
+	for arguments in [dispatch, reply] {
+		check_call_arguments("work_handoff", schema, &arguments).unwrap();
+		let stream = sse(&[completed_event(json!([{
+			"type":"function_call","call_id":"handoff","namespace":"aidash",
+			"name":"work_handoff","arguments":arguments.to_string()
+		}]))]);
+		let calls = assemble(&stream).0.unwrap().tool_calls;
+		assert_eq!(calls.len(), 1);
+		assert_eq!(calls[0].name, "work_handoff");
+		assert_eq!(calls[0].arguments, arguments);
+	}
+	let partial = json!({"instruction":"Review the report.","question":{"task":null}});
+	assert!(check_call_arguments("work_handoff", schema, &partial).is_err());
 }
 
 /// Calls into the Aidash namespace map back to the Aidash tool names.
@@ -2091,31 +2126,7 @@ mod openrouter {
 	/// must sign them, or the Cloud Broker refuses the replay.
 	#[tokio::test]
 	async fn a_replayed_marked_prefix_asks_the_issuer_for_breakpoints() {
-		use aidash_domain::memory::closing::{ReplayRequest, WireRequest};
-
-		struct Retained(Value);
-		impl InferenceProgressSink for Retained {
-			fn offer(&self, _: InferenceProgress) {}
-			fn replay_request(
-				&self,
-				wire: WireApi,
-				provider: &str,
-				model: &str,
-			) -> Result<Option<ReplayRequest>> {
-				let retained = WireRequest {
-					provider: provider.into(),
-					wire,
-					body: self.0.to_string(),
-					session: Some("run-session".into()),
-				};
-				Ok(retained
-					.append_user(wire, provider, model, "extract facts")?
-					.map(|body| ReplayRequest {
-						body,
-						session: retained.session,
-					}))
-			}
-		}
+		use crate::inference::tests::RetainedRequest;
 
 		// Arrange
 		let (provider, _server, seen, signed) =
@@ -2141,7 +2152,7 @@ mod openrouter {
 			|_| {},
 			async |outside| {
 				provider
-					.infer(outside, step(false), &Retained(captured.clone()))
+					.infer(outside, step(false), &RetainedRequest(captured.clone()))
 					.await
 			},
 		))
@@ -2707,8 +2718,6 @@ fn in_history_request() -> ModelRequest {
 						parameters: json!({"type":"object"}),
 					}],
 					skills: vec![],
-					withdrawn: vec![],
-					available_again: vec![],
 				},
 			},
 		],

@@ -153,7 +153,7 @@ fn agent(scope: &mut Fixture, id: &str, version: &str) -> Entry {
 		"kind": "agent",
 		"name": {"en": id},
 		"description": {"en": "A fixture agent."},
-		"config": {"model": null, "instructions": "Fixture instructions."}
+		"config": {"model": null, "exposure":{"version":"deferred@1"},"instructions": "Fixture instructions."}
 	}))
 	.expect("an Agent entry");
 	scope.entries.insert(entry.id.clone(), entry.clone());
@@ -196,6 +196,17 @@ fn digest(entry: &Entry) -> String {
 	document_digest(&entry.config)
 }
 
+async fn prepare_confirmed(scope: &mut Fixture, entry: &Entry) -> Result<(Entry, Vec<Dependency>)> {
+	prepare(
+		scope,
+		entry,
+		Some(&digest(entry)),
+		Confirmation::Required,
+		NODE,
+	)
+	.await
+}
+
 /// The violations of an error that must be a document refusal.
 fn violations(error: Error) -> Vec<Value> {
 	let Error::InvalidDocument(violations) = error else {
@@ -226,15 +237,7 @@ async fn a_document_over_its_limits_is_refused() {
 	let mut value = solo_task(agent_seat("worker", "book-skill-writer@1.2.3"));
 	value["description"] = json!("x".repeat(4_001));
 	let entry = document(&mut scope, value);
-	let error = prepare(
-		&mut scope,
-		&entry,
-		Some(&digest(&entry)),
-		Confirmation::Required,
-		NODE,
-	)
-	.await
-	.unwrap_err();
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
 	has(&violations(error), "description_length", "/description");
 
 	// The Task count has the same check.
@@ -243,15 +246,7 @@ async fn a_document_over_its_limits_is_refused() {
 	let task = value["tasks"][0].clone();
 	value["tasks"] = Value::Array((0..33).map(|_| task.clone()).collect());
 	let entry = document(&mut scope, value);
-	let error = prepare(
-		&mut scope,
-		&entry,
-		Some(&digest(&entry)),
-		Confirmation::Required,
-		NODE,
-	)
-	.await
-	.unwrap_err();
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
 	has(&violations(error), "task_count", "/tasks");
 }
 
@@ -262,15 +257,7 @@ async fn a_team_that_fails_the_topology_checks_is_refused() {
 	let mut value = one_task(vec![agent_seat("worker", "book-skill-writer")], &["worker"]);
 	value["tasks"][0]["topology"]["exit_points"] = json!(["ghost"]);
 	let entry = document(&mut scope, value);
-	let error = prepare(
-		&mut scope,
-		&entry,
-		Some(&digest(&entry)),
-		Confirmation::Required,
-		NODE,
-	)
-	.await
-	.unwrap_err();
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
 	let violations = violations(error);
 	assert!(
 		violations.iter().any(|violation| {
@@ -292,15 +279,7 @@ async fn a_dependency_on_an_unknown_task_or_a_cycle_is_refused() {
 		{"producer": "missing", "result": "book-skills", "confirmed_by": "conductor"}
 	]);
 	let entry = document(&mut scope, value);
-	let error = prepare(
-		&mut scope,
-		&entry,
-		Some(&digest(&entry)),
-		Confirmation::Required,
-		NODE,
-	)
-	.await
-	.unwrap_err();
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
 	has(
 		&violations(error),
 		"unknown_task_producer",
@@ -313,15 +292,7 @@ async fn a_dependency_on_an_unknown_task_or_a_cycle_is_refused() {
 		{"producer": "themes", "result": "themes", "confirmed_by": "conductor"}
 	]);
 	let entry = document(&mut scope, value);
-	let error = prepare(
-		&mut scope,
-		&entry,
-		Some(&digest(&entry)),
-		Confirmation::Required,
-		NODE,
-	)
-	.await
-	.unwrap_err();
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
 	assert!(
 		violations(error)
 			.iter()
@@ -356,15 +327,7 @@ async fn a_filled_person_or_node_seat_is_refused() {
 			&["worker", "approver", "checker"],
 		);
 		let entry = document(&mut scope, value);
-		let error = prepare(
-			&mut scope,
-			&entry,
-			Some(&digest(&entry)),
-			Confirmation::Required,
-			NODE,
-		)
-		.await
-		.unwrap_err();
+		let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
 		has(
 			&violations(error),
 			"person_or_node_seat_filled",
@@ -386,15 +349,7 @@ async fn a_queue_source_or_a_concurrency_ceiling_is_refused() {
 		"why": "One item per book."
 	}]);
 	let entry = document(&mut scope, value);
-	let error = prepare(
-		&mut scope,
-		&entry,
-		Some(&digest(&entry)),
-		Confirmation::Required,
-		NODE,
-	)
-	.await
-	.unwrap_err();
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
 	let violations = violations(error);
 	has(
 		&violations,
@@ -415,15 +370,7 @@ async fn a_seat_whose_agent_is_not_a_listing_is_refused() {
 	agent(&mut scope, "book-skill-writer", "1.0.0");
 	let value = solo_task(agent_seat("worker", "book-skill-writer@1.0.0"));
 	let entry = document(&mut scope, value);
-	let error = prepare(
-		&mut scope,
-		&entry,
-		Some(&digest(&entry)),
-		Confirmation::Required,
-		NODE,
-	)
-	.await
-	.unwrap_err();
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
 	has(
 		&violations(error),
 		"missing_agent_dependency",
@@ -444,15 +391,9 @@ async fn a_listed_seat_agent_is_a_dependency_at_the_publishers_version() {
 	list(&mut scope, &theme, "theme-package");
 	let entry = document(&mut scope, two_tasks());
 	// Act
-	let (_, graph) = prepare(
-		&mut scope,
-		&entry,
-		Some(&digest(&entry)),
-		Confirmation::Required,
-		NODE,
-	)
-	.await
-	.expect("the Playbook is publishable");
+	let (_, graph) = prepare_confirmed(&mut scope, &entry)
+		.await
+		.expect("the Playbook is publishable");
 	// Assert: the package records the exact version, not the seat's blank one.
 	let writer = dependency(&graph, "book-skill-writer");
 	assert_eq!(writer.reference.version, "1.2.3");
@@ -472,15 +413,7 @@ async fn a_seat_agent_the_registry_does_not_hold_is_named_not_invented() {
 	let theme = agent(&mut scope, "theme-skill-writer", "1.2.3");
 	list(&mut scope, &theme, "theme-package");
 	let entry = document(&mut scope, two_tasks());
-	let error = prepare(
-		&mut scope,
-		&entry,
-		Some(&digest(&entry)),
-		Confirmation::Required,
-		NODE,
-	)
-	.await
-	.unwrap_err();
+	let error = prepare_confirmed(&mut scope, &entry).await.unwrap_err();
 	let violations = violations(error);
 	has(
 		&violations,
@@ -531,15 +464,9 @@ async fn a_built_in_an_external_agent_and_an_open_seat_add_no_dependency() {
 	);
 	let entry = document(&mut scope, value);
 	// Act
-	let (_, graph) = prepare(
-		&mut scope,
-		&entry,
-		Some(&digest(&entry)),
-		Confirmation::Required,
-		NODE,
-	)
-	.await
-	.expect("a Built-in Agent, an External Agent and an Open Seat are publishable");
+	let (_, graph) = prepare_confirmed(&mut scope, &entry)
+		.await
+		.expect("a Built-in Agent, an External Agent and an Open Seat are publishable");
 	// Assert
 	assert!(graph.is_empty(), "none of those seats is a dependency");
 }

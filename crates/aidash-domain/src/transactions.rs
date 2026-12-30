@@ -187,12 +187,12 @@ pub(crate) fn validate_mutations(mutations: &[Mutation]) -> Result<usize> {
 	Ok(mutations.len())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CoordinatorDecision {
 	Commit,
 	Abort,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CoordinatorState {
 	pub decision: Option<CoordinatorDecision>,
 	pub visible: bool,
@@ -204,13 +204,48 @@ pub enum CoordinatorTransition {
 	Publish,
 	Complete,
 }
-impl CoordinatorTransition {
-	pub fn phase(&self) -> &'static str {
+
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	schemars::JsonSchema,
+)]
+pub enum CoordinatorPhase {
+	#[serde(rename = "PENDING")]
+	Pending,
+	#[serde(rename = "COMMIT")]
+	Commit,
+	#[serde(rename = "ABORT")]
+	Abort,
+	#[serde(rename = "VISIBLE")]
+	Visible,
+	#[serde(rename = "COMPLETE")]
+	Complete,
+}
+impl CoordinatorPhase {
+	pub fn as_str(self) -> &'static str {
 		match self {
-			Self::Decide(CoordinatorDecision::Commit) => "COMMIT",
-			Self::Decide(CoordinatorDecision::Abort) => "ABORT",
-			Self::Publish => "VISIBLE",
+			Self::Pending => "PENDING",
+			Self::Commit => "COMMIT",
+			Self::Abort => "ABORT",
+			Self::Visible => "VISIBLE",
 			Self::Complete => "COMPLETE",
+		}
+	}
+}
+impl CoordinatorTransition {
+	pub fn phase(&self) -> CoordinatorPhase {
+		match self {
+			Self::Decide(CoordinatorDecision::Commit) => CoordinatorPhase::Commit,
+			Self::Decide(CoordinatorDecision::Abort) => CoordinatorPhase::Abort,
+			Self::Publish => CoordinatorPhase::Visible,
+			Self::Complete => CoordinatorPhase::Complete,
 		}
 	}
 	pub fn apply(&self, state: &mut CoordinatorState) -> crate::Result<bool> {

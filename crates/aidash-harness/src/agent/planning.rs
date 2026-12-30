@@ -139,6 +139,7 @@ impl Projection {
 				.count(),
 			media,
 			human_through,
+			loaded_capabilities: context.exposure.loaded.len(),
 		};
 		Self {
 			shape,

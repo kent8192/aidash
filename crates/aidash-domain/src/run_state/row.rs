@@ -251,21 +251,34 @@ impl RunMetadata {
 	}
 }
 
+/// The independent changes to persist under the Run lock. A pause may end
+/// without changing the continuation, and a rewritten continuation may still wait.
+#[derive(Debug, Default)]
+pub struct ResumeUpdate {
+	pub pending: Option<Value>,
+	pub wait: ResumeWait,
+	pub semantic_retry: Option<crate::semantic::Failure>,
+}
+
 impl RawRun {
 	/// Manual retry of a semantic or context pause clears its typed reason and
 	/// retry schedule while retaining the execution state. A pause after a Node
 	/// did not answer clears its retry schedule and count the same way.
-	pub fn resumed_pending(&self) -> crate::Result<Option<Value>> {
-		self.resumed_pending_with_recompaction(None)
+	/// The caller holds the individual Run row lock and has authorized Resume.
+	pub fn resumed_pending(&self, pause_id: Option<Uuid>) -> crate::Result<Option<Value>> {
+		Ok(self.resume_update(pause_id)?.pending)
 	}
 
-	/// The caller holds the individual Run row lock and has authorized Resume.
-	pub fn resumed_pending_with_recompaction(
-		&self,
-		pause_id: Option<Uuid>,
-	) -> crate::Result<Option<Value>> {
+	/// Compute the entire control update before exposing the resumed Run.
+	pub fn resume_update(&self, pause_id: Option<Uuid>) -> crate::Result<ResumeUpdate> {
 		use crate::context::recovery::{Failure, SummaryScope};
 		let (state, mut recovery) = decode(self.phase, self.pending.clone())?;
+		if recovery.queue_hold_fenced {
+			return Err(crate::Error::Conflict(
+				"Run is fenced by a Work Queue Judgment Hold; recover the item via topology_apply and queue_resume or migrate_item"
+					.into(),
+			));
+		}
 		if !state.failure_delivery() {
 			self.decode()?;
 		}
@@ -286,39 +299,74 @@ impl RawRun {
 			recovery.manual_summary = Some(grant);
 		}
 		if self.control != RunControl::Paused {
-			return Ok(None);
+			return Ok(ResumeUpdate::default());
 		}
+		let semantic_retry = recovery.semantic_reason;
+		let released = recovery.release_pause(&state, &self.causes);
+		Ok(ResumeUpdate {
+			pending: released
+				.rewrite_pending
+				.then(|| encode(&state, &recovery))
+				.transpose()?,
+			wait: released.wait,
+			semantic_retry,
+		})
+	}
+}
+
+#[derive(Default)]
+pub(super) struct ReleasedPause {
+	pub rewrite_pending: bool,
+	pub wait: ResumeWait,
+}
+
+impl RecoveryState {
+	/// Apply the recovery changes shared by the control writer and state machine.
+	pub(super) fn release_pause(&mut self, state: &RunState, causes: &RunCauses) -> ReleasedPause {
 		// Resuming lifts the refusal, so the call is paused on no longer. Declined calls stay
 		// until the worker has answered them.
-		let egress = std::mem::take(&mut recovery.egress_budget_paused);
-		let repeated = recovery.repeated_refusal.take().is_some();
-		let had_call = recovery.paused_call.take().is_some();
-		let had_outage = recovery.outage.take().is_some();
-		let had_suspension = recovery.account_suspension_epoch.take().is_some();
-		if recovery.semantic_reason.is_some() || recovery.context_reason.is_some() {
-			recovery.retry = None;
-			recovery.semantic_reason = None;
-			recovery.context_reason = None;
-			recovery.context_retry_intervention = None;
-			recovery.summary_exhaustion = None;
-			recovery.decision_cycle = recovery.decision_cycle.saturating_add(1);
-			recovery.decider_retry = 0;
-			recovery.node_retry = 0;
-			Ok(Some(encode(&state, &recovery)?))
-		} else if self.control == RunControl::Paused && recovery.node_retry > 0 {
+		let egress = std::mem::take(&mut self.egress_budget_paused);
+		let repeated = self.repeated_refusal.take().is_some();
+		let had_delivery_budget = self.failure_delivery_budget.take().is_some();
+		let had_call = self.paused_call.take().is_some();
+		let had_outage = self.outage.take().is_some();
+		let had_suspension = self.account_suspension_epoch.take().is_some();
+		let rewrite_pending = if self.semantic_reason.is_some() || self.context_reason.is_some() {
+			self.retry = None;
+			self.semantic_reason = None;
+			self.context_reason = None;
+			self.context_retry_intervention = None;
+			self.summary_exhaustion = None;
+			self.decision_cycle = self.decision_cycle.saturating_add(1);
+			self.decider_retry = 0;
+			self.node_retry = 0;
+			true
+		} else if self.node_retry > 0 {
 			// A pause after a Node did not answer (#751): resuming checks again
 			// with a fresh set of retries. It is not a Decider pause, so
 			// the decision cycle stays where it was.
-			recovery.retry = None;
-			recovery.node_retry = 0;
-			Ok(Some(encode(&state, &recovery)?))
-		} else if egress || repeated || had_call || had_outage || had_suspension {
-			Ok(Some(encode(&state, &recovery)?))
+			self.retry = None;
+			self.node_retry = 0;
+			true
 		} else {
-			Ok(None)
+			egress || repeated || had_delivery_budget || had_call || had_outage || had_suspension
+		};
+		ReleasedPause {
+			rewrite_pending,
+			wait: causes.resumed_wait(state, self, egress),
 		}
 	}
 }
+
+/// Change only the current diagnostic. Never overwrite the Run's history.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum ResumeWait {
+	#[default]
+	Keep,
+	Clear,
+	Restore(CurrentWait),
+}
+
 impl RawRun {
 	/// The semantic pause an authorized manual retry of this Run clears, if
 	/// any. Clearing one opens the Run's next Retry Cycle (ADR 0057); a context

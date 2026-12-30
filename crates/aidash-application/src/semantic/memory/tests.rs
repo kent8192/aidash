@@ -1,74 +1,15 @@
 use super::*;
+use crate::semantic::fixtures::{entry, index};
 use crate::{Error, ports::semantic::mutations::SemanticEntriesSession};
 use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::{
-	EmbeddingConfig, Source, VectorConfig,
-	indexing::IndexingSpec,
+	Source,
 	mutations::{Entry, History, Index},
 };
 use async_trait::async_trait;
-use chrono::Utc;
 use rstest::rstest;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-
-fn spec() -> IndexingSpec {
-	IndexingSpec {
-		embedding: EmbeddingConfig {
-			provider: "openai_compatible".into(),
-			endpoint: "https://provider.invalid".into(),
-			provider_credential: None,
-			model: "fixture".into(),
-			model_version: "1".into(),
-			dimensions: 2,
-			inputs: [aidash_domain::semantic::EmbeddingInputKind::Text]
-				.into_iter()
-				.collect(),
-		},
-		vector: VectorConfig {
-			provider: "postgres".into(),
-			endpoint: "https://vectors.invalid".into(),
-			credential_env: None,
-		},
-		enabled: true,
-		auto_context: true,
-		max_sources: 8,
-		max_results: 2,
-		max_result_tokens: 128,
-		max_input_bytes: 128,
-		max_image_bytes: 8 * 1024 * 1024,
-		max_images: 256,
-	}
-}
-fn index() -> Index {
-	Index {
-		thread_id: Uuid::from_u128(1),
-		tenant: "tenant".into(),
-		revision: 4,
-		spec: serde_json::to_value(spec()).unwrap(),
-		collection: "collection".into(),
-		updated_at: Utc::now(),
-	}
-}
-fn entry() -> Entry {
-	Entry {
-		id: Uuid::from_u128(2),
-		thread_id: Uuid::from_u128(1),
-		key: "key".into(),
-		source: json!({"kind":"memory","text":"content"}),
-		agent: None,
-		metadata: json!({}),
-		revision: 1,
-		point_id: Uuid::from_u128(3),
-		index_revision: 4,
-		deleted: false,
-		state: "READY".into(),
-		attempts: 0,
-		last_error: None,
-		created_by: "original".into(),
-		updated_at: Utc::now(),
-	}
-}
 
 struct Scope {
 	calls: Vec<&'static str>,

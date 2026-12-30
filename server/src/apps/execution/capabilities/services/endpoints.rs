@@ -9,6 +9,8 @@ use crate::{
 	store::Store,
 };
 use aidash_application::OutsideTx;
+use aidash_domain::capabilities::approvals::ApprovalState as DomainApproval;
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	capabilities::faults::{FaultKind, PodCause},
 	tool::ReceiptRefusal,
@@ -104,18 +106,40 @@ async fn with_viewer_run_access<T>(
 		return Err(Error::NotFound("run unavailable".into()));
 	}
 	with_access(outside, f, actor, async |access| {
-		let run = access
-			.run_for_interaction(id)
-			.await
-			.map_err(|error| match error {
-				Error::ForbiddenBecause(_) | Error::NotFound(_) => {
-					Error::NotFound("run unavailable".into())
-				}
-				error => error,
-			})?;
+		let run = viewer_run(access, id).await?;
 		work(access, run).await
 	})
 	.await
+}
+
+/// [`with_viewer_run_access`] for work that changes the Run's Live preview. The
+/// check of the Run may lock its Memory participant, which the order of ADR 0256
+/// puts after the preview's row, so the row is locked first.
+async fn with_viewer_preview_access<T>(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	actor: Actor,
+	(id, preview): (Uuid, Uuid),
+	work: impl for<'a> AsyncFnOnce(&'a mut Access, Run) -> Result<T>,
+) -> Result<T> {
+	with_access(outside, f, actor, async |access| {
+		crate::apps::execution::repositories::live_previews::lock(access, preview).await?;
+		let run = viewer_run(access, id).await?;
+		work(access, run).await
+	})
+	.await
+}
+
+async fn viewer_run(access: &mut Access, id: Uuid) -> Result<Run> {
+	access
+		.run_for_interaction(id)
+		.await
+		.map_err(|error| match error {
+			Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+				Error::NotFound("run unavailable".into())
+			}
+			error => error,
+		})
 }
 
 pub(crate) async fn areas(
@@ -228,10 +252,7 @@ async fn dispatch_inner(
 	use crate::apps::execution::repositories::{files::RequestPatchClaims, subnodes};
 
 	let key = Uuid::new_v4().to_string();
-	let writes = !matches!(
-		name,
-		"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
-	);
+	let writes = !matches!(name, "file_read" | "file_search");
 	// Work the call runs outside its transaction (a page to draw, a Task Pod
 	// to place, a saved tree to read) is run here with the authority
 	// committed, then the call is made again under a fresh one, which must
@@ -438,6 +459,11 @@ pub(crate) async fn steer(
 	input: Steer,
 ) -> Result<Steered> {
 	let (result, tenant) = with_access(outside, &f, actor, async |access| {
+		crate::apps::workspaces::repositories::conducted::hold_of_run(
+			&mut access.tx,
+			input.expected_run_id,
+		)
+		.await?;
 		let area = sessions::load(access, id).await?;
 		let digest = crate::registry::digest(&json!(["steer", id, input]));
 		let (result, tenant) = if let Some(result) =
@@ -458,7 +484,7 @@ pub(crate) async fn steer(
 			access.require(&run_resource, "run.message").await?;
 			let thread_resource = access.resource("thread", area.thread_id, json!({}));
 			access.require(&thread_resource, "message.create").await?;
-			let limit = f.run_message_limit(&run).await?;
+			let limit = f.message_limit_in(access.tx.as_mut(), &run).await?;
 			let sender = access.identity.subject.clone();
 			check_url_intents(&input.read_pages)?;
 			let tenant = access.identity.tenant.clone();
@@ -501,11 +527,12 @@ pub(crate) async fn steer(
 	let run = f
 		.store
 		.run(
+			outside,
 			&aidash_application::tenancy::TenancyScope::tenant(&tenant)?,
 			result.accepted_run_id,
 		)
 		.await?;
-	if let Err(error) = f.deliver_run_messages(&run).await {
+	if let Err(error) = f.deliver_run_messages(outside, &run).await {
 		tracing::warn!(run_id=%run.id, %error, "steer awaits durable delivery");
 	}
 	f.notify.notify_waiters();
@@ -530,33 +557,6 @@ pub(crate) async fn skill_import(
 			.selected
 			.ok_or_else(|| Error::Invalid(format!("SELECT_SKILL: {}", json!(result.skills))))?,
 	)
-}
-pub(crate) async fn skill_list(
-	outside: &mut OutsideTx,
-	f: Federation,
-	actor: Actor,
-	id: Uuid,
-	input: super::skills::SkillList,
-) -> Result<Envelope> {
-	dispatch(outside, f, actor, id, "skill_list", json!(input)).await
-}
-pub(crate) async fn skill_load(
-	outside: &mut OutsideTx,
-	f: Federation,
-	actor: Actor,
-	id: Uuid,
-	input: super::skills::SkillLoad,
-) -> Result<Envelope> {
-	dispatch(outside, f, actor, id, "skill_load", json!(input)).await
-}
-pub(crate) async fn skill_read(
-	outside: &mut OutsideTx,
-	f: Federation,
-	actor: Actor,
-	id: Uuid,
-	input: super::skills::SkillRead,
-) -> Result<Envelope> {
-	dispatch(outside, f, actor, id, "skill_read", json!(input)).await
 }
 
 /// Checks that `thread` is a live Thread the caller may read, holding
@@ -730,7 +730,8 @@ pub(crate) async fn outbound_history(
 /// Approval records that end with their Run, so a pending one whose Run has
 /// ended is closed rather than left to be decided.
 fn ends_with_run(row: &super::records::Record) -> bool {
-	matches!(row.kind.as_str(), "tool_call" | "sampling") && row.state == "pending"
+	matches!(row.kind.as_str(), "tool_call" | "sampling")
+		&& row.state == DomainApproval::Pending.as_str()
 }
 /// The most cards one page of approvals holds.
 const APPROVAL_PAGE: usize = 50;
@@ -762,10 +763,11 @@ pub(crate) async fn approval_list(
 						&& person.attributes["capability_approver"] == true
 				});
 		let (kinds, state): (&[&str], _) = match query.state {
-			Some(ApprovalState::Pending) => {
-				(&["outbound", "tool_call", "sampling"], Some("pending"))
-			}
-			Some(ApprovalState::Active) => (&["grant"], Some("active")),
+			Some(ApprovalState::Pending) => (
+				&["outbound", "tool_call", "sampling"],
+				Some(DomainApproval::Pending.as_str()),
+			),
+			Some(ApprovalState::Active) => (&["grant"], Some(DomainApproval::Active.as_str())),
 			None => (&["outbound", "grant", "tool_call", "sampling"], None),
 		};
 		let mut cursor = query.cursor.unwrap_or(Uuid::nil());
@@ -881,28 +883,30 @@ async fn approval_card(
 	let run_ended = ends_with_run(row) && ended.contains(&run);
 	// A Run grant past its `expires_at` no longer admits anything, so
 	// it reads as expired rather than active and revocable.
-	let expired = matches!(row.state.as_str(), "pending" | "active")
-		&& row.expires_at.is_some_and(|t| t < chrono::Utc::now());
+	let expired = matches!(
+		row.state.parse::<DomainApproval>()?,
+		DomainApproval::Pending | DomainApproval::Active
+	) && row.expires_at.is_some_and(|t| t < chrono::Utc::now());
 	let data = &row.data;
 	let state = if run_ended {
-		"closed"
+		DomainApproval::Closed
 	} else if expired {
-		"expired"
+		DomainApproval::Expired
 	} else {
-		&row.state
+		row.state.parse()?
 	};
 	// A rule can name an outbound read or a tool call, and
 	// only the person the Run's delegation chain starts at may make one. Only
 	// someone who may decide it can, which also skips a record whose Thread
 	// is no longer live, as its Run's context no longer loads.
-	let allow_always = state == "pending"
+	let allow_always = state == DomainApproval::Pending
 		&& reader.approver
 		&& matches!(row.kind.as_str(), "outbound" | "tool_call" | "sampling")
 		&& data["subjects"][0] == json!(subject)
 		&& super::approvals::can_allow_always(&f.store, access, row).await?;
 	// The Thread offers a pending card inline only when the reader decides it
 	// as the requester at the root of the Run's delegation chain (#896).
-	let decide_inline = state == "pending"
+	let decide_inline = state == DomainApproval::Pending
 		&& matches!(row.kind.as_str(), "outbound" | "tool_call")
 		&& reader.approver
 		&& row.owner == subject
@@ -1021,7 +1025,8 @@ pub(crate) async fn reference_create(
 	actor: Actor,
 	input: super::references::FromUpload,
 ) -> Result<super::references::Added> {
-	crate::apps::uploads::views::ensure_assembled(&f, actor.clone(), input.upload_id).await?;
+	crate::apps::uploads::views::ensure_assembled(outside, &f, actor.clone(), input.upload_id)
+		.await?;
 	let planned = with_access(outside, &f, actor.clone(), async |access| {
 		let file = super::references::to_examine(&f.store, access, input.upload_id).await?;
 		Ok(file.map(|file| (access.identity.tenant.clone(), file)))
@@ -1178,14 +1183,31 @@ pub(crate) async fn operation_history(
 	QueryInput(page): QueryInput<Page>,
 ) -> Result<OperationPage> {
 	let value = with_run_access(outside, &f, actor, id, async |access, run| {
-        let area=sessions::for_run(access,&run).await?;
-        let rows:Vec<(Uuid,String,String)>={ let query_bind_1 = run.id; let query_bind_2 = area.id; let query_bind_3 = page.cursor.unwrap_or(Uuid::nil()); crate::database::native::query_as(&reinhardt::query::Query::select().columns(["id","kind","state"].map(Alias::new)).from(Alias::new("core_operations"))
-            .and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(query_bind_1.to_owned())))
-            .and_where(Expr::col(Alias::new("area_id")).eq(Expr::value(query_bind_2.to_owned())))
-            .and_where(Expr::col(Alias::new("id")).gt(Expr::value(query_bind_3.to_owned()))).order_by(Alias::new("id"),Order::Asc).limit(33).to_string(PostgresQueryBuilder)).columns(&["id", "kind", "state"]).fetch_all(&mut **access.tx).await? };
-        let cursor=if rows.len()==33 {Some(rows[31].0)}else{None};
-        Ok(json!({"items":rows.into_iter().take(32).map(|(id,kind,status)|json!({"operation_id":id,"kind":kind,"status":status})).collect::<Vec<_>>(),"next_cursor":cursor}))
-    }).await?;
+		let area = sessions::for_run(access, &run).await?;
+		// orm-query-exception: three-column projection executes on raw `TransactionExecutor`
+		let rows: Vec<(Uuid, String, OperationState)> = crate::database::native::query_as(
+			&reinhardt::query::Query::select()
+				.columns(["id", "kind", "state"].map(Alias::new))
+				.from(Alias::new("core_operations"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("area_id").eq(Expr::value(area.id)))
+				.and_where(Expr::col("id").gt(Expr::value(page.cursor.unwrap_or(Uuid::nil()))))
+				.order_by(Alias::new("id"), Order::Asc)
+				.limit(33)
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["id", "kind", "state"])
+		.fetch_all(&mut **access.tx)
+		.await?;
+		let cursor = (rows.len() == 33).then(|| rows[31].0);
+		let items = rows
+			.into_iter()
+			.take(32)
+			.map(|(id, kind, status)| json!({"operation_id":id,"kind":kind,"status":status}))
+			.collect::<Vec<_>>();
+		Ok(json!({"items":items,"next_cursor":cursor}))
+	})
+	.await?;
 	typed(value)
 }
 
@@ -1325,6 +1347,7 @@ async fn may_stop(
 		Actor::Subject(identity) => identity.clone(),
 	};
 	let requester = aidash_application::authorization::execution::grant(
+		outside,
 		&crate::bootstrap::execution_grants(&f.store),
 		&run.metadata(),
 	)
@@ -1366,6 +1389,7 @@ pub(crate) async fn live_preview_stop(
 		})
 		.await?;
 	let requester = aidash_application::authorization::execution::grant(
+		outside,
 		&crate::bootstrap::execution_grants(&f.store),
 		&run.metadata(),
 	)
@@ -1389,23 +1413,25 @@ pub(crate) async fn live_preview_stop(
 	if status.state.is_stopped() {
 		return Ok(LivePreviewStatus::of(Some(status), false));
 	}
-	let stopped = with_viewer_run_access(outside, &f, actor.clone(), id, async |access, run| {
-		previews::request_stop(
-			&f.store,
-			access,
-			&run,
-			domain.clone(),
-			status.id,
-			StopReason::Stopped,
-		)
-		.await
-	})
-	.await?;
+	let held = (id, status.id);
+	let stopped =
+		with_viewer_preview_access(outside, &f, actor.clone(), held, async |access, run| {
+			previews::request_stop(
+				&f.store,
+				access,
+				&run,
+				domain.clone(),
+				status.id,
+				StopReason::Stopped,
+			)
+			.await
+		})
+		.await?;
 	if previews::terminate(outside, &f.store, &stopped)
 		.await
 		.unwrap_or(false)
 	{
-		with_viewer_run_access(outside, &f, actor, id, async |access, run| {
+		with_viewer_preview_access(outside, &f, actor, held, async |access, run| {
 			previews::settle(&f.store, access, &run, domain, stopped.id).await
 		})
 		.await?;
@@ -1434,7 +1460,6 @@ pub(crate) async fn preview_live_ticket(
 	with_access(outside, &f, actor, async |access| {
 		let mut scope = crate::apps::execution::repositories::previews::Scope {
 			access,
-			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,
@@ -1468,7 +1493,6 @@ pub(crate) async fn handover_ticket(
 	let screen = with_access(outside, &f, actor.clone(), async |access| {
 		let mut scope = Scope {
 			access,
-			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,
@@ -1492,7 +1516,6 @@ pub(crate) async fn handover_ticket(
 	with_access(outside, &f, actor, async |access| {
 		let mut scope = Scope {
 			access,
-			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,
@@ -1521,6 +1544,7 @@ pub(crate) async fn preview_limits(
 		actor,
 		f.config.deployment.to_string(),
 	);
+	let expected = actions.check_binding(outside, &f.store.pool).await?;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
 	let policy = f.store.pool.dashboard_policy();
 	let result = f
@@ -1530,6 +1554,7 @@ pub(crate) async fn preview_limits(
 			actions
 				.require(
 					&mut **tx,
+					expected,
 					policy.as_ref(),
 					&tenant,
 					TEST_LIMITS_UPDATE,
@@ -1605,6 +1630,7 @@ pub(crate) async fn set_preview_limits(
 		actor,
 		f.config.deployment.to_string(),
 	);
+	let expected = actions.check_binding(outside, &f.store.pool).await?;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&input.tenant)?;
 	let policy = f.store.pool.dashboard_policy();
 	let result = f
@@ -1614,6 +1640,7 @@ pub(crate) async fn set_preview_limits(
 			actions
 				.require(
 					&mut **tx,
+					expected,
 					policy.as_ref(),
 					&input.tenant,
 					TEST_LIMITS_UPDATE,

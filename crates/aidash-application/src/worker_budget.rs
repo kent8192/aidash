@@ -151,6 +151,22 @@ struct BudgetState {
 }
 
 impl BudgetState {
+	fn snapshot(&self, ceiling_bytes: u64) -> BudgetSnapshot {
+		let mut waiters_by_reason: BTreeMap<String, usize> = BTreeMap::new();
+		for waiter in self.waiters.iter().filter(|w| !w.granted) {
+			*waiters_by_reason
+				.entry(waiter.reason.to_owned())
+				.or_default() += 1;
+		}
+		BudgetSnapshot {
+			used_bytes: self.used_bytes,
+			ceiling_bytes,
+			waiting_count: waiters_by_reason.values().sum(),
+			waiters_by_reason,
+			per_tenant_used: self.per_tenant_used.clone(),
+		}
+	}
+
 	fn try_grant(&mut self, ceiling: u64, tenant: &str, bytes: u64) -> bool {
 		let Some(next) = self.used_bytes.checked_add(bytes) else {
 			return false;
@@ -229,6 +245,7 @@ impl BudgetState {
 #[derive(Debug)]
 pub struct WorkingMemoryBudget {
 	ceiling_bytes: u64,
+	report_metrics: bool,
 	state: Mutex<BudgetState>,
 	notify: Notify,
 }
@@ -240,6 +257,19 @@ impl WorkingMemoryBudget {
 		metrics::gauge!("aidash_worker_memory_used_bytes").set(0.0);
 		Arc::new(Self {
 			ceiling_bytes: ceiling,
+			report_metrics: true,
+			state: Mutex::new(BudgetState::default()),
+			notify: Notify::new(),
+		})
+	}
+
+	/// Build an auxiliary sub-budget (such as the HTTP/ACP half-ceiling cap)
+	/// that enforces its own limit without overwriting the process-wide
+	/// `aidash_worker_memory_*` gauges.
+	pub fn new_sub_budget(ceiling_bytes: u64) -> Arc<Self> {
+		Arc::new(Self {
+			ceiling_bytes: ceiling_bytes.max(1),
+			report_metrics: false,
 			state: Mutex::new(BudgetState::default()),
 			notify: Notify::new(),
 		})
@@ -279,20 +309,7 @@ impl WorkingMemoryBudget {
 	}
 
 	pub fn snapshot(&self) -> BudgetSnapshot {
-		let state = self.lock();
-		let mut waiters_by_reason: BTreeMap<String, usize> = BTreeMap::new();
-		for waiter in state.waiters.iter().filter(|w| !w.granted) {
-			*waiters_by_reason
-				.entry(waiter.reason.to_owned())
-				.or_default() += 1;
-		}
-		BudgetSnapshot {
-			used_bytes: state.used_bytes,
-			ceiling_bytes: self.ceiling_bytes,
-			waiting_count: state.waiters.iter().filter(|w| !w.granted).count(),
-			waiters_by_reason,
-			per_tenant_used: state.per_tenant_used.clone(),
-		}
+		self.lock().snapshot(self.ceiling_bytes)
 	}
 
 	/// Non-blocking permit acquisition safe to call while holding DB connections
@@ -328,8 +345,10 @@ impl WorkingMemoryBudget {
 		record_exhausted_metric: bool,
 	) -> std::result::Result<MemoryPermit, BudgetRefusal> {
 		if bytes > self.ceiling_bytes {
-			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
-				.increment(1);
+			if self.report_metrics {
+				metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
+					.increment(1);
+			}
 			return Err(BudgetRefusal::ExceedsCeiling {
 				resource: "worker_working_memory",
 				requested: bytes,
@@ -350,14 +369,18 @@ impl WorkingMemoryBudget {
 		if !fairness_block && state.try_grant(self.ceiling_bytes, tenant, bytes) {
 			let used = state.used_bytes;
 			drop(state);
-			metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+			if self.report_metrics {
+				metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+			}
 			return Ok(MemoryPermit::new(self.clone(), tenant.to_owned(), bytes));
 		}
 		let used = state.used_bytes;
 		drop(state);
 		if is_holding_lock() {
-			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => reason)
-				.increment(1);
+			if self.report_metrics {
+				metrics::counter!("aidash_worker_memory_refusals_total", "reason" => reason)
+					.increment(1);
+			}
 			Err(BudgetRefusal::NeedsReleaseAndReadmit {
 				resource: "worker_working_memory",
 				requested: bytes,
@@ -366,7 +389,7 @@ impl WorkingMemoryBudget {
 				reason,
 			})
 		} else {
-			if record_exhausted_metric {
+			if record_exhausted_metric && self.report_metrics {
 				metrics::counter!("aidash_worker_memory_refusals_total", "reason" => reason)
 					.increment(1);
 			}
@@ -391,8 +414,10 @@ impl WorkingMemoryBudget {
 		reason: &'static str,
 	) -> std::result::Result<MemoryPermit, BudgetRefusal> {
 		if bytes > self.ceiling_bytes {
-			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
-				.increment(1);
+			if self.report_metrics {
+				metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
+					.increment(1);
+			}
 			return Err(BudgetRefusal::ExceedsCeiling {
 				resource: "worker_working_memory",
 				requested: bytes,
@@ -412,9 +437,11 @@ impl WorkingMemoryBudget {
 			if !has_waiting && state.try_grant(self.ceiling_bytes, tenant, bytes) {
 				let used = state.used_bytes;
 				drop(state);
-				metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
-				metrics::histogram!("aidash_worker_memory_wait_seconds", "reason" => reason)
-					.record(started.elapsed().as_secs_f64());
+				if self.report_metrics {
+					metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+					metrics::histogram!("aidash_worker_memory_wait_seconds", "reason" => reason)
+						.record(started.elapsed().as_secs_f64());
+				}
 				return Ok(MemoryPermit::new(self.clone(), tenant.to_owned(), bytes));
 			}
 			let id = state.next_waiter_id;
@@ -452,7 +479,9 @@ impl WorkingMemoryBudget {
 					let woke = state.wake_eligible(self.budget.ceiling_bytes);
 					let used = state.used_bytes;
 					drop(state);
-					metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+					if self.budget.report_metrics {
+						metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+					}
 					if woke {
 						self.budget.notify.notify_waiters();
 					}
@@ -483,9 +512,11 @@ impl WorkingMemoryBudget {
 					let used = state.used_bytes;
 					drop(state);
 					guard.taken = true;
-					metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
-					metrics::histogram!("aidash_worker_memory_wait_seconds", "reason" => reason)
-						.record(started.elapsed().as_secs_f64());
+					if self.report_metrics {
+						metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+						metrics::histogram!("aidash_worker_memory_wait_seconds", "reason" => reason)
+							.record(started.elapsed().as_secs_f64());
+					}
 					return Ok(MemoryPermit::new(self.clone(), tenant.to_owned(), bytes));
 				}
 			}
@@ -506,8 +537,10 @@ impl WorkingMemoryBudget {
 			return Ok(());
 		}
 		if target_bytes > self.ceiling_bytes {
-			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
-				.increment(1);
+			if self.report_metrics {
+				metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
+					.increment(1);
+			}
 			return Err(BudgetRefusal::ExceedsCeiling {
 				resource: "worker_working_memory",
 				requested: target_bytes,
@@ -526,7 +559,9 @@ impl WorkingMemoryBudget {
 		let woke = state.wake_eligible(self.ceiling_bytes);
 		let used = state.used_bytes;
 		drop(state);
-		metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+		if self.report_metrics {
+			metrics::gauge!("aidash_worker_memory_used_bytes").set(used as f64);
+		}
 		if woke {
 			self.notify.notify_waiters();
 		}
@@ -730,10 +765,6 @@ impl WorkerSpool {
 		Self::new(dir, max_bytes)
 	}
 
-	pub fn is_enabled(&self) -> bool {
-		self.dir.is_some() && self.ceiling_bytes > 0
-	}
-
 	pub fn directory(&self) -> Option<&Path> {
 		self.dir.as_deref()
 	}
@@ -743,20 +774,7 @@ impl WorkerSpool {
 	}
 
 	pub fn snapshot(&self) -> BudgetSnapshot {
-		let state = self.lock();
-		let mut waiters_by_reason: BTreeMap<String, usize> = BTreeMap::new();
-		for waiter in state.waiters.iter().filter(|w| !w.granted) {
-			*waiters_by_reason
-				.entry(waiter.reason.to_owned())
-				.or_default() += 1;
-		}
-		BudgetSnapshot {
-			used_bytes: state.used_bytes,
-			ceiling_bytes: self.ceiling_bytes,
-			waiting_count: state.waiters.iter().filter(|w| !w.granted).count(),
-			waiters_by_reason,
-			per_tenant_used: state.per_tenant_used.clone(),
-		}
+		self.lock().snapshot(self.ceiling_bytes)
 	}
 
 	/// Non-blocking spool file reservation. Safe for Closing Extraction capture
@@ -1014,6 +1032,63 @@ impl SpoolFile {
 		self.written_bytes = bytes;
 	}
 
+	/// Non-blocking growth of this file's reservation for streaming writes whose
+	/// final length is unknown up front. Refuses immediately when the spool is
+	/// full or `reserved_bytes + additional` exceeds the ceiling, so concurrent
+	/// writers can never deadlock each other waiting to grow.
+	pub fn try_reserve_more(&mut self, additional: u64) -> std::result::Result<(), BudgetRefusal> {
+		if additional == 0 {
+			return Ok(());
+		}
+		let Some(next) = self.reserved_bytes.checked_add(additional) else {
+			metrics::counter!("aidash_worker_spool_refusals_total", "reason" => "exceeds_ceiling")
+				.increment(1);
+			return Err(BudgetRefusal::ExceedsCeiling {
+				resource: "worker_spool",
+				requested: u64::MAX,
+				ceiling: self.spool.ceiling_bytes,
+			});
+		};
+		if next > self.spool.ceiling_bytes {
+			metrics::counter!("aidash_worker_spool_refusals_total", "reason" => "exceeds_ceiling")
+				.increment(1);
+			return Err(BudgetRefusal::ExceedsCeiling {
+				resource: "worker_spool",
+				requested: next,
+				ceiling: self.spool.ceiling_bytes,
+			});
+		}
+		let mut state = self.spool.lock();
+		if !state.try_grant(self.spool.ceiling_bytes, &self.tenant, additional) {
+			let used = state.used_bytes;
+			drop(state);
+			metrics::counter!("aidash_worker_spool_refusals_total", "reason" => "spool_grow")
+				.increment(1);
+			return Err(if is_holding_lock() {
+				BudgetRefusal::NeedsReleaseAndReadmit {
+					resource: "worker_spool",
+					requested: additional,
+					used,
+					ceiling: self.spool.ceiling_bytes,
+					reason: "spool_grow",
+				}
+			} else {
+				BudgetRefusal::Exhausted {
+					resource: "worker_spool",
+					requested: additional,
+					used,
+					ceiling: self.spool.ceiling_bytes,
+					reason: "spool_grow",
+				}
+			});
+		}
+		let used = state.used_bytes;
+		drop(state);
+		self.reserved_bytes = next;
+		metrics::gauge!("aidash_worker_spool_used_bytes").set(used as f64);
+		Ok(())
+	}
+
 	/// Map an I/O error, recording `ENOSPC` metrics and returning an ADR 0146 refusal.
 	pub fn map_io_error(&self, error: io::Error) -> Error {
 		if is_enospc(&error) {
@@ -1057,9 +1132,13 @@ impl Drop for SpoolFile {
 /// Disk-backed Closing Extraction capture written incrementally during HTTP send
 /// (zero RAM retention of the up-to-16 MiB wire body; deleted on completion,
 /// abort, expiry, or drop).
+///
+/// Rust drops struct fields in declaration order: `writer` is declared before
+/// `spool_file` so the buffered file descriptor closes before `SpoolFile::drop`
+/// unlinks the path and releases reserved capacity.
 pub struct SpoolCapture {
-	spool_file: SpoolFile,
 	writer: Option<io::BufWriter<fs::File>>,
+	spool_file: SpoolFile,
 	written: u64,
 }
 
@@ -1339,6 +1418,44 @@ mod tests {
 		let content = file.read_to_string_and_remove(16).unwrap();
 		assert_eq!(content, "hello world!");
 		assert!(!path.exists());
+		assert_eq!(spool.snapshot().used_bytes, 0);
+	}
+
+	#[test]
+	fn spool_try_reserve_more_grows_non_blockingly_and_releases_all_bytes_on_drop() {
+		let dir = TestDir::new();
+		let spool = WorkerSpool::new(dir.path().to_path_buf(), 100).unwrap();
+		let mut growing = spool.try_create("tenant-a", 10, "web_download").unwrap();
+		let other = spool.try_create("tenant-b", 60, "other").unwrap();
+
+		growing.try_reserve_more(0).unwrap();
+		growing.try_reserve_more(25).unwrap();
+		assert_eq!(growing.reserved_bytes(), 35);
+		assert_eq!(spool.snapshot().used_bytes, 95);
+
+		// Not enough headroom for another 10 bytes: fails immediately without blocking.
+		assert!(matches!(
+			growing.try_reserve_more(10),
+			Err(BudgetRefusal::Exhausted { requested: 10, .. })
+		));
+		assert_eq!(growing.reserved_bytes(), 35);
+
+		// Past the process ceiling: fails immediately with ExceedsCeiling.
+		assert!(matches!(
+			growing.try_reserve_more(70),
+			Err(BudgetRefusal::ExceedsCeiling {
+				requested: 105,
+				ceiling: 100,
+				..
+			})
+		));
+
+		drop(other);
+		growing.try_reserve_more(65).unwrap();
+		assert_eq!(growing.reserved_bytes(), 100);
+		assert_eq!(spool.snapshot().used_bytes, 100);
+
+		drop(growing);
 		assert_eq!(spool.snapshot().used_bytes, 0);
 	}
 

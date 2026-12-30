@@ -250,21 +250,33 @@ pub async fn register(
 	node: &str,
 ) -> Result<Entry> {
 	system::reject_owner_definition(&entry)?;
-	validation::check_registration_pins(&entry)?;
 	if entry.binding_normalization.is_some() {
 		return Err(Error::Invalid("Binding normalization is read-only".into()));
 	}
 	let selectors = selectors::has_selectors(&mut entry);
+	// Check an existing `(tenant, principal, key)` idempotency record before
+	// registration pin checks, selector pinning, and Agent normalization so
+	// retransmissions of an already-committed pre-0138 keyed request (even
+	// carrying retired fields or 1.0.0 pins) replay the stored definition while
+	// new keys stay strictly validated (ADR 0272).
+	if tracked
+		&& let Some(key) = key
+		&& let Some(saved) = scope.replay_selectors(&entry, key).await?
+	{
+		return Ok(saved);
+	}
+	validation::check_registration_pins(&entry)?;
 	if tracked && selectors {
-		if let Some(key) = key
-			&& let Some(saved) = scope.replay_selectors(&entry, key).await?
-		{
-			return Ok(saved);
-		}
 		scope.assign_id(&mut entry, key).await?;
 		scope.authorize(&entry).await?;
 	}
 	selectors::pin(scope, &mut entry, node).await?;
+	if tracked && !selectors {
+		scope.assign_id(&mut entry, key).await?;
+		scope.authorize(&entry).await?;
+	}
+	// The caller receives the definition as stored, defaults included.
+	apply_definition_defaults(scope, &mut entry).await;
 	bindings::normalize_agent(
 		&mut bindings::catalog::LookupCatalog {
 			definitions: scope,
@@ -274,12 +286,6 @@ pub async fn register(
 		node,
 	)
 	.await?;
-	if tracked && !selectors {
-		scope.assign_id(&mut entry, key).await?;
-		scope.authorize(&entry).await?;
-	}
-	// The caller receives the definition as stored, defaults included.
-	apply_definition_defaults(scope, &mut entry).await;
 	let inserted = register_definition(scope, validation, &entry, node).await?;
 	if tracked && inserted {
 		scope
@@ -288,6 +294,9 @@ pub async fn register(
 				json!({"id":entry.id,"version":entry.version,"kind":entry.kind}),
 			)
 			.await?;
+	}
+	if !inserted && entry.kind == "agent" {
+		return scope.definition(&entry.id, &entry.version).await;
 	}
 	Ok(entry)
 }

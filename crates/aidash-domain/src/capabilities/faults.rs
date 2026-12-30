@@ -9,16 +9,18 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use crate::agent_result::{
-	AgentCode, AgentResult, AgentStatus, Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor,
-	Recorded, SameCall, Statement, ToolName,
+	AgentCode, AgentResult, AgentStatus, Explain, Explanation, Notify as _, PART_COMMITTED,
+	PodNotice, Quote, QuoteAuthor, Recorded, SameCall, Statement, ToolName,
 };
 use crate::capabilities::errors::{BACKGROUND_LIMIT_PREFIX, COMMAND_TIMED_OUT, CapabilityError};
 use crate::capabilities::operations::withdrawal::AUTHORITY_WITHDRAWN;
 use crate::tool::{BuiltinTool, ReceiptRefusal};
 use crate::{agent_code, statement};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
+use uuid::Uuid;
 
 const VOLUME_CHANGED: AgentCode = agent_code!("scratch_volume_changed");
 
@@ -285,6 +287,10 @@ pub enum PodFault {
 	},
 	AttachmentSelectorNotAlone,
 	AttachmentNeedsPageImage,
+	/// The model of the Run takes no file of this type as input.
+	AttachmentNotModelInput {
+		media_type: String,
+	},
 	ReferenceDocumentAsModelInput,
 	SearchStalled {
 		source: SearchSource,
@@ -385,6 +391,21 @@ pub enum PodFault {
 	ScratchSpaceUnavailable,
 	SpaceBaseStagingStalled,
 	ExecutionPathRemoved,
+	// The saved tree of a Task Layer that this Run may read.
+	/// A person discarded the Layer, and no copy of it exists (#1402 decision 10).
+	TaskLayerDiscarded {
+		task: Uuid,
+		by: String,
+		at: DateTime<Utc>,
+	},
+	NoTaskLayer {
+		task: Uuid,
+	},
+	/// The volume is gone and nothing saved before can be read.
+	NoSavedTree {
+		task: Uuid,
+		reason: String,
+	},
 	/// The Runner did not admit a Pod for the command.
 	PodAdmissionFailed {
 		words: String,
@@ -496,6 +517,7 @@ impl PodFault {
 			| Self::NoScratchTree { .. }
 			| Self::AttachmentSelectorNotAlone
 			| Self::AttachmentNeedsPageImage
+			| Self::AttachmentNotModelInput { .. }
 			| Self::ReferenceDocumentAsModelInput
 			| Self::UnsupportedSearchScope
 			| Self::NoRunModel
@@ -549,6 +571,9 @@ impl PodFault {
 			| Self::InvalidLogLimit { .. }
 			| Self::ScratchSpaceUnavailable
 			| Self::ExecutionPathRemoved
+			| Self::TaskLayerDiscarded { .. }
+			| Self::NoTaskLayer { .. }
+			| Self::NoSavedTree { .. }
 			| Self::SessionReset { .. }
 			| Self::PatchGrammar
 			| Self::DuplicatePatchPath { .. }
@@ -671,6 +696,16 @@ impl PodFault {
 				),
 				FailsAgain,
 			),
+			Self::AttachmentNotModelInput { media_type } => Row::new(
+				Invalid,
+				format!("this model cannot read {media_type} through any current route"),
+				agent_code!("attachment_not_model_input"),
+				statement!(
+					"The model of this Run does not take a file of this type as input. The file's type is quoted."
+				),
+				FailsAgain,
+			)
+			.quoting(QuoteAuthor::Node, media_type),
 			Self::ReferenceDocumentAsModelInput => Row::new(
 				Invalid,
 				"REPRESENTATION_UNAVAILABLE: a Reference Document is read as text, metadata or a page image",
@@ -976,7 +1011,7 @@ impl PodFault {
 				"copy_would_disclose",
 				agent_code!("copy_would_disclose"),
 				statement!(
-					"Someone who can read the Scratch Space cannot read this file, so it was not copied. Reading the file in place makes no copy."
+					"The attachment was not copied because some Scratch Space readers may lack access to it. In a Thread read, kind=attachment and representation=metadata select only the metadata for the given id."
 				),
 				FailsAgain,
 			),
@@ -1355,6 +1390,48 @@ impl PodFault {
 				FailsAgain,
 			)
 			.quoting(QuoteAuthor::Node, words),
+			Self::TaskLayerDiscarded { task, by, at } => {
+				let notice = PodNotice::Discarded {
+					task: *task,
+					by: by.clone(),
+					at: *at,
+				}
+				.notice();
+				let row = Row::new(
+					NotFound,
+					notice.render(),
+					notice.code(),
+					notice.message().clone(),
+					FailsAgain,
+				);
+				Row {
+					quote: notice.quotes().first().cloned(),
+					..row
+				}
+			}
+			Self::NoTaskLayer { task } => Row::new(
+				NotFound,
+				format!(
+					"Task {task} has no Task Layer in this Scratch Space; it has written nothing here."
+				),
+				agent_code!("no_task_layer"),
+				statement!(
+					"Task {task} has no Task Layer in this Scratch Space. It has written nothing here so far.",
+					task = *task
+				),
+				MaySucceed,
+			),
+			Self::NoSavedTree { task, reason } => Row::new(
+				NotFound,
+				format!("{reason} No saved tree is readable for Task {task}."),
+				agent_code!("no_saved_tree"),
+				statement!(
+					"No saved tree of Task {task} is readable. What happened to its volume is quoted.",
+					task = *task
+				),
+				FailsAgain,
+			)
+			.quoting(QuoteAuthor::Node, reason),
 			Self::NotFoundElsewhere { words } => Row::new(
 				NotFound,
 				words.clone(),
@@ -1879,9 +1956,9 @@ pub fn covers(name: &str) -> bool {
 	) || crate::browser::is_browser_tool(name)
 }
 
-/// The host operations that are a way forward from the result code `code`. A result offers
-/// the ones the Run has in `available`, so no statement names a tool the Run may not have.
-pub fn ways(code: AgentCode) -> &'static [BuiltinTool] {
+/// The host operations that are a way forward from `code`. The two copy operations share
+/// a refusal code but need different readers. Only tools the Run has appear in `available`.
+pub fn ways(code: AgentCode, source: Option<BuiltinTool>) -> &'static [BuiltinTool] {
 	match code.as_str() {
 		"command_not_found" | "not_background" | "process_unavailable" => {
 			&[BuiltinTool::ProcessList]
@@ -1889,7 +1966,13 @@ pub fn ways(code: AgentCode) -> &'static [BuiltinTool] {
 		"command_conflict" => &[BuiltinTool::ShellPoll],
 		"retired_tool" => &[BuiltinTool::Shell, BuiltinTool::ApplyPatch],
 		"scratch_disk_full" | "python_unavailable" => &[BuiltinTool::Shell],
-		"copy_would_disclose" => &[BuiltinTool::FileRead],
+		"attachment_needs_page_image" | "attachment_not_model_input" => {
+			&[BuiltinTool::AttachmentCopy]
+		}
+		"copy_would_disclose" if source == Some(BuiltinTool::AttachmentCopy) => {
+			&[BuiltinTool::ThreadRead]
+		}
+		"copy_would_disclose" if source == Some(BuiltinTool::DriveCopy) => &[BuiltinTool::FileRead],
 		_ => &[],
 	}
 }

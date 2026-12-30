@@ -16,8 +16,7 @@ pub(super) async fn archive(
 	root_task: Uuid,
 	key: &str,
 	text: &str,
-	exchange_id: Uuid,
-	input: &Value,
+	prepared: &ExchangeFiles,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<Exchange> {
 	access
@@ -43,24 +42,12 @@ pub(super) async fn archive(
 		audience,
 	)
 	.await?;
-	let paths: Vec<String> = serde_json::from_value(input["files"].clone())?;
-	let ids = paths
-		.iter()
-		.map(|path| Uuid::new_v5(&exchange_id, path.as_bytes()))
-		.collect::<Vec<_>>();
-	let files = ChannelAttachment::attach_exchange(
-		&mut **access.tx,
-		&message,
-		exchange_id,
-		&ids,
-		&f.store.capacity,
-	)
-	.await?;
+	let files = prepared.attach(access, f, run, &message).await?;
 	crate::apps::drives::jobs::archive_exchange(
 		access,
 		run,
 		root_task,
-		exchange_id,
+		prepared.id,
 		&message,
 		&files,
 	)

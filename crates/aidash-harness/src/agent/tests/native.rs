@@ -575,6 +575,76 @@ async fn a_native_final_answer_is_a_model_turn_without_calls(mut fixture: Fixtur
 	);
 }
 
+#[rstest]
+#[case::retry(false)]
+#[case::home_already_committed(true)]
+#[tokio::test]
+async fn recovering_a_fenced_completion_journals_one_citable_answer(
+	mut fixture: Fixture,
+	#[case] home_committed: bool,
+) {
+	use aidash_domain::memory::{closing::eligible_ranges, journal_coverage::Coverage};
+
+	// One accepted inference, followed by a temporary refusal at Home.complete.
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	let (_, mut checkpoint) = last_write(&fixture);
+	let epoch = checkpoint.state.tool().unwrap().response_epoch;
+	let seq = checkpoint.context.journal.head + 1;
+	*fixture.backend.0.complete_error.lock().unwrap() =
+		Some(Error::TemporaryDatabase("completion lock timeout".into()));
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::TemporaryDatabase(_))
+	));
+
+	// begin_final_completion saved the draft and flag. Drop the first
+	// worker's in-memory history, including its unsaved Assistant event.
+	checkpoint.state.tool_mut().unwrap().finalizing = true;
+	checkpoint.context.final_completion = fixture.run.context.final_completion.take();
+	if home_committed {
+		// A retry reached Home but the worker stopped before saving the Run.
+		aidash_application::OutsideTx::test_root(async |outside| {
+			fixture
+				.backend
+				.complete(
+					outside,
+					&checkpoint.completion_key(),
+					checkpoint.context.final_completion.as_deref().unwrap(),
+					&[],
+				)
+				.await
+		})
+		.await
+		.unwrap();
+	}
+	fixture.run = checkpoint;
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
+	assert_eq!(
+		*fixture.backend.0.published.lock().unwrap(),
+		["Completed task"]
+	);
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, seq, u64::MAX)
+			.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		journal,
+		[aidash_domain::context::HistoryEntry::new(
+			seq,
+			turn(epoch, "Completed task", &[])
+		)]
+	);
+	assert_eq!(eligible_ranges(&journal, &Coverage::default()), [seq..=seq]);
+}
+
 /// The Card Writer reads the Run in Settle Wait, which keeps the final response.
 #[rstest]
 fn the_final_answer_is_found_in_settle_wait(mut fixture: Fixture) {
@@ -815,11 +885,14 @@ async fn native_offloading_keeps_calls_and_original_journal_results(mut fixture:
 	let originals = fixture.run.context.history.clone();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(events(&fixture).last().unwrap(), "context.offloaded");
-	let journal = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX >> 1)
-		.await
-		.unwrap();
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX >> 1)
+			.await
+	})
+	.await
+	.unwrap();
 	// The step state recorded before fitting is journaled after the originals (#942).
 	let (states, journal): (Vec<_>, Vec<_>) = journal.into_iter().partition(|entry| {
 		matches!(
@@ -920,11 +993,14 @@ async fn evidence_is_journaled_whole_and_only_offloaded_after_delivery(mut fixtu
 	assert!(aidash_application::context::offload::is_marker(
 		&projected[0].content
 	));
-	let journal = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX >> 1)
-		.await
-		.unwrap();
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX >> 1)
+			.await
+	})
+	.await
+	.unwrap();
 	let journaled = notes(&journal);
 	assert_eq!(journaled.len(), 1);
 	// The Journal holds the bytes the item was admitted with, as its digest

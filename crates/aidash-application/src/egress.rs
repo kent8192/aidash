@@ -42,6 +42,35 @@ pub enum ExternalAdmission {
 	Refused(ServiceRefusal),
 }
 
+/// One admitted request from an Execution Pod (or App Pod) to the App API
+/// (`http://api.aidash.internal/...`) through the Egress gateway (#1657).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AppApiAdmission {
+	pub tenant: String,
+	pub node: String,
+	pub run_id: Option<Uuid>,
+	pub operation_id: Option<Uuid>,
+	pub tool: Option<aidash_domain::registry::EntityRef>,
+	pub declared_effects: aidash_domain::app_api::DeclaredEffects,
+	pub bearer_token: String,
+	pub expires_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for AppApiAdmission {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("AppApiAdmission")
+			.field("tenant", &self.tenant)
+			.field("node", &self.node)
+			.field("run_id", &self.run_id)
+			.field("operation_id", &self.operation_id)
+			.field("tool", &self.tool)
+			.field("declared_effects", &self.declared_effects)
+			.field("bearer_token", &"<redacted>")
+			.field("expires_at", &self.expires_at)
+			.finish()
+	}
+}
+
 /// One admitted request from an External Agent Pod to the Anthropic API gateway.
 pub struct ExternalAgentGatewayAdmission {
 	pub operation_id: Uuid,
@@ -180,12 +209,24 @@ impl Default for TunnelLimits {
 pub struct ScopeSettings {
 	/// Run associated with a process credential; preparation has no Run.
 	pub run_id: Option<Uuid>,
+	/// The only External services this credential may use: a Script tool's
+	/// declared ones (#1657). `None` leaves the Scratch Space's own set.
+	pub services: Option<std::collections::BTreeSet<String>>,
 	pub id: aidash_domain::egress::ScopeId,
 	pub allowed_hosts: aidash_domain::egress::AllowedHosts,
 	pub budget: aidash_domain::egress::DailyBudget,
 	pub anomaly: aidash_domain::egress::AnomalyRule,
 	pub operator_allows_all: bool,
 	pub tunnel_limits: TunnelLimits,
+}
+
+impl ScopeSettings {
+	/// Whether this credential may ask for `service` at all.
+	pub fn permits_service(&self, service: &str) -> bool {
+		self.services
+			.as_ref()
+			.is_none_or(|services| services.contains(service))
+	}
 }
 
 /// Metadata for a completed connection; URL paths and bodies are never recorded.
@@ -323,6 +364,24 @@ pub trait EgressScopes: Send + Sync {
 		_tenant: &str,
 	) -> Result<()> {
 		Ok(())
+	}
+	/// Admit one request from a Pod command to `http://api.aidash.internal/...` (#1657).
+	async fn admit_app_api(
+		&self,
+		_credential: &str,
+		_method: &str,
+		_path: &str,
+	) -> Result<AppApiAdmission> {
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
+	}
+	/// Recheck during a stream whether the command behind `credential` may
+	/// still call the App API.
+	async fn app_api_active(&self, _credential: &str) -> Result<()> {
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 

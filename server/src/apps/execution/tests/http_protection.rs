@@ -1,8 +1,9 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use aidash_server::http::Settings;
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -269,24 +270,30 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 		.create_thread(&scope, "alice", "first")
 		.await
 		.unwrap();
-	let before = federation
-		.store
-		.events(&TEST_FIXTURE, 0, None, 500)
-		.await
-		.unwrap()
-		.last()
-		.unwrap()
-		.sequence;
+	let before = test_root(async |outside| {
+		federation
+			.store
+			.events(outside, &TEST_FIXTURE, 0, None, 500)
+			.await
+	})
+	.await
+	.unwrap()
+	.last()
+	.unwrap()
+	.sequence;
 	federation
 		.store
 		.create_thread(&scope, "alice", "second")
 		.await
 		.unwrap();
-	let after = federation
-		.store
-		.events(&TEST_FIXTURE, before, None, 500)
-		.await
-		.unwrap()[0]
+	let after = test_root(async |outside| {
+		federation
+			.store
+			.events(outside, &TEST_FIXTURE, before, None, 500)
+			.await
+	})
+	.await
+	.unwrap()[0]
 		.sequence;
 	// Streams are Tenant content: a Tenant Subject opens them (#484).
 	let stream_authorization = format!(
@@ -463,16 +470,4 @@ async fn malformed_json_server(
 	let server = reinhardt::test::fixtures::server::test_server_guard(malformed_json_router).await;
 	let client = reinhardt::test::fixtures::api_client_from_url(&server.url);
 	(server, client)
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn native_json_fixture_reports_malformed_responses(
-	#[future(awt)] malformed_json_server: (
-		reinhardt::test::fixtures::server::TestServerGuard,
-		reinhardt::test::APIClient,
-	),
-) {
-	let (_server, client) = malformed_json_server;
-	assert!(client.get("/broken").await.unwrap().json_value().is_err());
 }

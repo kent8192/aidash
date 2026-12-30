@@ -51,11 +51,8 @@ async fn load_journal_state(
 	domain_journal::State,
 )> {
 	let stream = journal::stream(tx, subnode).await?;
-	let rows = stream.rows(tx).await?;
-	let events = stream.decode(rows)?;
-	let state = domain_journal::fold(&events)
-		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why}")))?;
-	Ok((stream, state))
+	let folded = stream.folded(tx).await?;
+	Ok((stream, std::sync::Arc::unwrap_or_clone(folded.state)))
 }
 
 /// Append a host-authored `Change::NodeMigration` event (`sender_task` is always
@@ -274,21 +271,13 @@ async fn resolve_admitted_subnode(
 	})
 }
 
-#[derive(Clone, Debug)]
-struct ExecutionRow {
-	id: Uuid,
-	phase: String,
-	control: String,
-	control_source: String,
-	lease_owner: Option<Uuid>,
-}
-
+use domain::Execution as ExecutionRow;
 async fn locked_participant_executions(
 	tx: &mut dyn TransactionExecutor,
 	local_thread: Uuid,
 	admission_id: Uuid,
 ) -> Result<Vec<ExecutionRow>> {
-	let raw_rows = crate::database::lock_order::query_all(
+	crate::database::lock_order::query_all(
 		&mut *tx,
 		crate::database::lock_order::LockResource::TaskExecutions,
 		vec![crate::database::lock_order::LockKey::All],
@@ -314,31 +303,18 @@ async fn locked_participant_executions(
 		None,
 		Some("id"),
 	)
-	.await?;
-	let rows: Vec<(Uuid, String, String, String, Option<Uuid>)> = raw_rows
-		.iter()
-		.map(|row| {
-			Ok((
-				row.try_get("id")?,
-				row.try_get("phase")?,
-				row.try_get("control")?,
-				row.try_get("control_source")?,
-				row.try_get("lease_owner")?,
-			))
+	.await?
+	.iter()
+	.map(|row| {
+		Ok(ExecutionRow {
+			id: row.try_get("id")?,
+			phase: row.try_get("phase")?,
+			control: row.try_get("control")?,
+			control_source: row.try_get("control_source")?,
+			lease_owner: row.try_get("lease_owner")?,
 		})
-		.collect::<Result<_>>()?;
-	Ok(rows
-		.into_iter()
-		.map(
-			|(id, phase, control, control_source, lease_owner)| ExecutionRow {
-				id,
-				phase,
-				control,
-				control_source,
-				lease_owner,
-			},
-		)
-		.collect())
+	})
+	.collect()
 }
 
 /// Restrict coordination to verified, already-stopped delegated work.
@@ -362,27 +338,12 @@ async fn check_participant_work_settled(
 				.iter()
 				.any(|end| end.kind == domain_journal::EndKind::Node)
 		});
-	if pending_stop {
-		return Ok(false);
-	}
-	if executions.iter().any(|row| row.lease_owner.is_some()) {
-		return Ok(false);
-	}
-	let root = executions.iter().find(|row| row.id == admission_id);
-	let root_terminal_or_cancelled = match root {
-		Some(row) => {
-			matches!(row.phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
-				|| (row.control == "CANCELLED" && admission_cancelled)
-		}
-		None => admission_cancelled,
-	};
-	if !root_terminal_or_cancelled {
-		return Ok(false);
-	}
-	Ok(executions.iter().all(|row| {
-		matches!(row.phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
-			|| row.control == "CANCELLED"
-	}))
+	Ok(domain::handoff_ready(
+		executions,
+		admission_id,
+		admission_cancelled,
+		pending_stop,
+	))
 }
 
 async fn check_participant_local_stop(
@@ -409,9 +370,7 @@ async fn check_participant_local_stop(
 	if !matches!(thread_flags, Some((None, None))) {
 		return Ok(true);
 	}
-	Ok(executions
-		.iter()
-		.any(|row| row.control == "PAUSED" || row.control_source == "deployment_administrator"))
+	Ok(executions.iter().any(ExecutionRow::protected))
 }
 
 async fn check_local_confirmation(
@@ -474,14 +433,8 @@ pub(crate) async fn start_coordination_in(
 		&start.migration_id,
 	)
 	.await?;
-	let record = domain::CoordinatorRecord::new(start, Utc::now()).map_err(|words| {
-		Error::ToolRefused(
-			MigrationRefusal::PlanRejected {
-				words: words.into(),
-			}
-			.refused(),
-		)
-	})?;
+	let record = domain::CoordinatorRecord::new(start, Utc::now())
+		.map_err(|words| Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused()))?;
 	let key = format!("{COORD_KEY_PREFIX}{}", record.migration_id);
 	let state = append_event(
 		tx,
@@ -898,7 +851,11 @@ async fn handle_reread_with(
 /// A prepared participant may miss the post-commit delivery. Read only
 /// unresolved preparations, including on a restarted server. A pending
 /// decision or a transport failure leaves the preparation unchanged.
-pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) -> Result<()> {
+pub(in super::super) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	scope: &TenancyScope,
+) -> Result<()> {
 	use reinhardt::query::{IntoIden, SimpleExpr};
 	let field = |path: &[&str]| {
 		let mut args = vec![Expr::col(("prep", "event")).into()];
@@ -923,8 +880,7 @@ pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) ->
 		.and_where(Expr::col(("done", "subnode")).equals(("prep", "subnode")))
 		.and_where(Expr::col(("done", "dedup_key")).eq(outcome))
 		.to_owned();
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		let rows: Vec<(Uuid, String, String, String)> = native::query_as(
+	let rows: Vec<(Uuid, String, String, String)> = native::query_as(
 			&Query::select()
 				.column(("prep","subnode")).column(("prep","tenant")).column(("prep","node"))
 				.expr_as(field(&["migration_id"]),Alias::new("migration_id"))
@@ -943,21 +899,18 @@ pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) ->
 		.columns(&["subnode", "tenant", "node", "migration_id"])
 		.fetch_all(f.store.pool.in_scope_with(outside, scope))
 		.await?;
-		for (subnode, tenant, node, id) in rows {
-			let Ok(local) = NodeName::parse(&node) else {
-				tracing::warn!(%subnode,"Invalid Node in pending migration");
-				continue;
-			};
-			if let Err(error) =
-				reread_from_coordinator(outside, f, &tenant, &local, subnode, &id).await
-			{
-				tracing::warn!(%subnode, %error, "Node migration decision remains pending");
-				outside.continue_after(error)?;
-			}
+	for (subnode, tenant, node, id) in rows {
+		let Ok(local) = NodeName::parse(&node) else {
+			tracing::warn!(%subnode,"Invalid Node in pending migration");
+			continue;
+		};
+		if let Err(error) = reread_from_coordinator(outside, f, &tenant, &local, subnode, &id).await
+		{
+			tracing::warn!(%subnode, %error, "Node migration decision remains pending");
+			outside.continue_after(error)?;
 		}
-		Ok(())
-	}))
-	.await
+	}
+	Ok(())
 }
 
 /// Participant recovery helper: re-read the durable decision from the
@@ -1084,12 +1037,7 @@ async fn resolve_affected_node_targets(
 			)
 		})?;
 		let resolved = plan.resolve(&pieces).map_err(|words| {
-			Error::ToolRefused(
-				MigrationRefusal::PlanRejected {
-					words: words.into(),
-				}
-				.refused(),
-			)
+			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
 		})?;
 		for src in resolved.selected(&pieces) {
 			affected.insert(src.holder);
@@ -1281,7 +1229,7 @@ async fn coordinate_for_topology_inner(
 	let Some(id) = input["migration"]["id"].as_str() else {
 		return Ok(None);
 	};
-	let mut access = required_access_for_run(&f.store, &run.metadata(), true).await?;
+	let mut access = required_access_for_run(outside, &f.store, &run.metadata(), true).await?;
 	let tenant = access.identity.tenant.clone();
 	let outcome = async {
 		access.use_node(run.node.clone()).await?;
@@ -1322,20 +1270,10 @@ async fn coordinate_for_topology_inner(
 			));
 		}
 		let plan = plan.resolve(&state.work.pieces()).map_err(|words| {
-			Error::ToolRefused(
-				MigrationRefusal::PlanRejected {
-					words: words.into(),
-				}
-				.refused(),
-			)
+			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
 		})?;
 		state.work.clone().migrate(&doc, &plan).map_err(|words| {
-			Error::ToolRefused(
-				MigrationRefusal::PlanRejected {
-					words: words.into(),
-				}
-				.refused(),
-			)
+			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
 		})?;
 		let (targets, stop_tasks) = resolve_affected_node_targets(
 			&mut **access.tx,
@@ -1716,14 +1654,9 @@ pub(super) async fn ensure_coordinated_in(
 			MigrationRefusal::LocalStopOrBudget.refused(),
 		));
 	}
-	record.commit(true, Utc::now()).map_err(|words| {
-		Error::ToolRefused(
-			MigrationRefusal::PlanRejected {
-				words: words.into(),
-			}
-			.refused(),
-		)
-	})?;
+	record
+		.commit(true, Utc::now())
+		.map_err(|words| Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused()))?;
 	saved
 		.change(
 			tx,
@@ -1742,6 +1675,7 @@ pub(super) async fn ensure_coordinated_in(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::nodes::DeploymentId;
 	use aidash_domain::tenancy::TenantName;
 	use aidash_domain::topology::journal::{Change, Command};
@@ -2356,6 +2290,14 @@ mod tests {
 				update
 					.value(Alias::new("phase"), Expr::value("CANCELLED"))
 					.value(Alias::new("control"), Expr::value("CANCELLED"))
+					.value_expr(
+						Alias::new("control_source"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.value(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
 					.and_where(Expr::col("id").eq(Expr::value(admission_id)));
 			},
@@ -2615,11 +2557,16 @@ mod tests {
 		let migration_id = "mig-local-wire-1";
 		let plan_digest = "digest-local-wire-1";
 
-		let mut tx = store.pool.begin(&scope).await.unwrap();
-		Authorization::load_with_mode(&mut tx, "acme", true)
-			.await
-			.unwrap();
-		crate::transactions::gate::read_in(&mut tx).await.unwrap();
+		// Each side works in transactions of its own, as over the wire.
+		let opened = async || {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			Authorization::load_with_mode(&mut tx, "acme", true)
+				.await
+				.unwrap();
+			crate::transactions::gate::read_in(&mut tx).await.unwrap();
+			tx
+		};
+		let mut tx = opened().await;
 		crate::database::lock_order::execute_update_for_mode(
 			&mut *tx,
 			crate::database::lock_order::LockResource::Threads,
@@ -2634,6 +2581,8 @@ mod tests {
 		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = opened().await;
 		insert_admission(
 			&mut *tx,
 			"acme",
@@ -2653,6 +2602,8 @@ mod tests {
 			requires_confirmation: false,
 			estimated_cost_nanocredits: 0,
 		};
+		tx.commit().await.unwrap();
+		let mut tx = opened().await;
 		let prep = prepare_participant_in(
 			&mut *tx,
 			"acme",
@@ -2675,6 +2626,8 @@ mod tests {
 			prep.readiness,
 			domain::NodeReadiness::Ready { .. }
 		));
+		tx.commit().await.unwrap();
+		let mut tx = opened().await;
 		start_coordination_in(
 			&mut *tx,
 			"acme",
@@ -2690,6 +2643,8 @@ mod tests {
 		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = opened().await;
 		record_migration_readiness_in(
 			&mut *tx,
 			coord_thread.id,
@@ -2700,6 +2655,8 @@ mod tests {
 		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = opened().await;
 		finalize_coordination_in(&mut *tx, coord_thread.id, migration_id, true, None)
 			.await
 			.unwrap();
@@ -2707,7 +2664,9 @@ mod tests {
 
 		// Exercises reconcile (OutsideTx root) -> reread_from_coordinator -> Wire::local
 		// -> local::call -> try_isolated_task -> local::dispatch -> handle_reread.
-		reconcile(&fed, &scope).await.unwrap();
+		crate::database::test_root(async |outside| reconcile(outside, &fed, &scope).await)
+			.await
+			.unwrap();
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		let (_, state) = load_journal_state(&mut *tx, part_thread.id).await.unwrap();

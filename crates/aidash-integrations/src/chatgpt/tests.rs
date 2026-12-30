@@ -361,6 +361,8 @@ async fn model_lists_require_reported_output_and_default_missing_context() {
 				{"slug":"gpt-fixture","display_name":"GPT Fixture","visibility":"list","context_window":400000,"max_context_window":872000,"max_output_tokens":128000},
 				{"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide"},
 				{"slug":"unknown-output","visibility":"list","context_window":272000,"max_context_window":872000},
+				{"slug":"gpt-negative","visibility":"list","max_output_tokens":-1},
+				{"slug":"gpt-string","visibility":"list","max_output_tokens":"8192"},
 				{"slug":"gpt-mini","visibility":"list","max_output_tokens":8192},
 				{"slug":"gpt-capped","visibility":"list","max_context_window":64000,"max_output_tokens":8192},
 				{"slug":"bad/../slug","display_name":"Bad","visibility":"list"}
@@ -489,4 +491,70 @@ async fn refresh_discovery_failure_is_safe_to_retry_before_dispatch() {
 			.await,
 		Err(RefreshFailure::Unavailable(_))
 	));
+}
+
+#[test]
+fn empty_picker_distinguishes_missing_limits_from_hidden_and_invalid_models() {
+	let (models, excluded) = listed(
+		serde_json::from_value(json!({"models":[
+			{"slug":"hidden","visibility":"hide"},
+			{"slug":"bad/../slug","visibility":"list"},
+			{"slug":"no-limit","visibility":"list","context_window":272000},
+			{"slug":"zero","visibility":"list","max_output_tokens":0},
+			{"slug":"overflow","visibility":"list","max_output_tokens":4294967296_u64}
+		]}))
+		.unwrap(),
+	);
+	assert!(models.is_empty());
+	assert_eq!(
+		excluded,
+		CatalogExclusions {
+			received: 5,
+			hidden: 1,
+			invalid_id: 1,
+			missing_output_limit: 1,
+			invalid_output_limit: 2,
+		}
+	);
+}
+
+#[tokio::test]
+async fn empty_plan_catalog_reports_field_presence_without_model_or_account_data() {
+	let (authorization, _, _server) = fake(
+		(StatusCode::OK, tokens(domain::SCOPES)),
+		StatusCode::OK,
+		(
+			StatusCode::OK,
+			json!({"models":[
+				{"slug":"private-no-limit","visibility":"list"},
+				{"slug":"private-null","visibility":"list","max_output_tokens":null},
+				{"slug":"private-zero","visibility":"list","max_output_tokens":0},
+				{"slug":"private-hidden","visibility":"hide"}
+			]}),
+		),
+	)
+	.await;
+	let log = tempfile::NamedTempFile::new().unwrap();
+	let subscriber = tracing_subscriber::fmt()
+		.with_ansi(false)
+		.with_max_level(tracing::Level::WARN)
+		.with_writer(log.reopen().unwrap())
+		.finish();
+	crate::test_tracing::install();
+	let _guard = tracing::subscriber::set_default(subscriber);
+	let models = authorization
+		.models(&"private-access".to_owned().into())
+		.await
+		.unwrap();
+	assert!(models.is_empty());
+	let warning = std::fs::read_to_string(log.path()).unwrap();
+	for count in [
+		"received=4",
+		"hidden=1",
+		"missing_output_limit=1",
+		"invalid_output_limit=2",
+	] {
+		assert!(warning.contains(count), "missing {count}");
+	}
+	assert!(!warning.contains("private-"));
 }

@@ -28,6 +28,10 @@ pub trait HomeScope: Send {
 	/// Whether the acting identity is a human user (`SubjectKind::User`), not an Agent or Service.
 	fn is_human(&self) -> bool;
 	fn resource(&self, kind: &str, id: Uuid, attributes: Value) -> Resource;
+	/// Wait for the Thread of Task `id` before a write reads the Task. Without it, a write that
+	/// meets another one in the same Thread is refused instead of waiting. It says nothing about
+	/// the Task, so it may run before the caller is authorized.
+	async fn hold_task(&mut self, id: Uuid) -> Result<()>;
 	async fn task_read(&mut self, id: Uuid) -> Result<Task>;
 	/// Load the Task for control, locking it for mutation when requested.
 	async fn control_task(&mut self, id: Uuid, lock: bool) -> Result<Option<Task>>;
@@ -114,7 +118,7 @@ pub type HomeDescriptionWork<'o> = Box<
 pub trait HomeRepository: Send + Sync {
 	/// The address of the Node Home sends its requests as: the Node the
 	/// Thread belongs to.
-	async fn node_address(&self, thread: Uuid) -> Result<String>;
+	async fn node_address(&self, outside: &mut crate::OutsideTx, thread: Uuid) -> Result<String>;
 	fn identity(&self) -> Option<ExecutionPrincipal>;
 	/// Runs `work` inside a Home authority scope. Rejected effects retain
 	/// durable denial audit behavior; cancellation drops the physical transaction.
@@ -122,6 +126,7 @@ pub trait HomeRepository: Send + Sync {
 	/// Runs `work` inside a described grant lease scope.
 	fn with_description<'o>(
 		&'o self,
+		outside: &'o mut crate::OutsideTx,
 		node: String,
 		grant: Uuid,
 		work: HomeDescriptionWork<'o>,
@@ -129,14 +134,31 @@ pub trait HomeRepository: Send + Sync {
 	/// Deserialize directly from bounded response bytes to preserve strict wire decoding.
 	async fn request<T: DeserializeOwned + Send>(
 		&self,
+		outside: &mut crate::OutsideTx,
 		thread: Uuid,
 		node: &str,
 		path: &str,
 		input: &Value,
 	) -> Result<T>;
-	async fn prepare(&self, task: Uuid, input: PrepareInput) -> Result<Prepared>;
+	async fn prepare(
+		&self,
+		outside: &mut crate::OutsideTx,
+		task: Uuid,
+		input: PrepareInput,
+	) -> Result<Prepared>;
+	/// Like [`Self::prepare`], but `input.task_model` is an inherited fallback
+	/// that yields to any model already recorded on the Task.
+	async fn prepare_inherited(
+		&self,
+		outside: &mut crate::OutsideTx,
+		task: Uuid,
+		input: PrepareInput,
+	) -> Result<Prepared> {
+		self.prepare(outside, task, input).await
+	}
 	async fn semantic_status(
 		&self,
+		outside: &mut crate::OutsideTx,
 		grant: Uuid,
 		binding: &Binding,
 		reason: Option<Failure>,

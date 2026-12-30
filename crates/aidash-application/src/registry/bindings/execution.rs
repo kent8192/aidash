@@ -5,7 +5,6 @@ use crate::{
 	tools::{agent_plugin::pinned_tools, validate_arguments},
 };
 use aidash_domain::registry::bindings::builtin_agents::optional_tool;
-use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	Run,
 	provider::ToolSpec,
@@ -18,7 +17,10 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+	collections::{BTreeMap, VecDeque},
+	sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 pub struct PinnedResolver {
 	pub providers: Arc<dyn ProviderSet>,
@@ -29,13 +31,13 @@ pub struct PinnedResolver {
 }
 #[async_trait]
 impl BindingResolver for PinnedResolver {
-	async fn tools(&self, run: &Run) -> Result<Tools> {
+	async fn tools(&self, outside: &mut crate::OutsideTx, run: &Run) -> Result<Tools> {
 		let snapshot = run
 			.context
 			.binding_snapshot
 			.as_ref()
 			.ok_or_else(|| Error::Invalid("Run has no admitted Binding snapshot".into()))?;
-		snapshot.validate()?;
+		let snapshot_digest = proven_digest(snapshot)?;
 		if snapshot.remote == run.is_local(&snapshot.agent.registry_deployment)
 			|| snapshot.agent.id != run.agent_id
 			|| snapshot.agent.version != run.agent_version
@@ -49,36 +51,20 @@ impl BindingResolver for PinnedResolver {
 			.iter()
 			.find(|d| d.identity == snapshot.agent)
 			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?;
-		let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
-		let snapshot_digest = digest(&serde_json::to_value(snapshot)?);
-		self.authority.refresh(run).await?;
+		let config: AgentBindings = AgentBindings::from_stored(agent.definition.config.clone())?;
+		self.authority.refresh(outside, run).await?;
+		let demands = snapshot
+			.bindings
+			.iter()
+			.filter(|binding| {
+				binding.excluded_reason.is_none()
+					&& !config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
+					&& !is_retired_capability_unload(&binding.definition)
+			})
+			.map(|binding| (binding, demand(&snapshot.agent, binding)))
+			.collect();
 		let mut tools = Tools::new();
-		for binding in &snapshot.bindings {
-			if binding.excluded_reason.is_some()
-				|| config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
-			{
-				continue;
-			}
-			if aidash_domain::registry::bindings::sources::is_selection_decider(&binding.definition)
-			{
-				self.authority.check_metadata(run, binding).await?;
-				continue;
-			}
-			if optional_tool(&snapshot.agent, &binding.identity)
-				|| super::super::system::switchable(&binding.definition)
-			{
-				// A disabled page reader or unapproved Runner tool stays out of
-				// the model's tools. Check availability again at the next step.
-				let (check, _) =
-					crate::authorization::refusal_note::scoped(self.authority.check(run, binding))
-						.await;
-				match check {
-					Err(Error::ForbiddenBecause(_)) => continue,
-					result => result?,
-				}
-			} else {
-				self.authority.check(run, binding).await?;
-			}
+		for binding in self.authority.available(outside, run, demands).await? {
 			let Some(alias) = &binding.alias else {
 				continue;
 			};
@@ -131,6 +117,74 @@ impl BindingResolver for PinnedResolver {
 		Ok(tools)
 	}
 }
+
+/// What `agent`'s step needs of `binding` before the model may see it.
+pub(super) fn demand(agent: &QualifiedRef, binding: &ResolvedBinding) -> BindingDemand {
+	if sources::is_selection_decider(&binding.definition) {
+		BindingDemand::Metadata
+	} else if optional_tool(agent, &binding.identity)
+		|| super::super::system::switchable(&binding.definition)
+	{
+		// A disabled page reader or unapproved Runner tool stays out of
+		// the model's tools. Check availability again at the next step.
+		BindingDemand::Optional
+	} else {
+		BindingDemand::Required
+	}
+}
+
+/// The digest of a Run's snapshot, once `BindingSnapshot::validate` accepts it.
+fn proven_digest(snapshot: &BindingSnapshot) -> Result<String> {
+	static PROVEN: ProvenSnapshots = ProvenSnapshots::new();
+	PROVEN.digest(snapshot, |snapshot| {
+		snapshot.validate()?;
+		Ok(digest(&serde_json::to_value(snapshot)?))
+	})
+}
+
+type ProvenSnapshot = (Arc<BindingSnapshot>, String);
+
+/// Snapshots that were proven, with their digests. A Run pins its snapshot for good,
+/// yet every step and every tool call loads it anew. Finding it equal to a proven one
+/// costs far less than serializing and hashing each pinned definition again (#2777).
+pub(super) struct ProvenSnapshots(Mutex<VecDeque<ProvenSnapshot>>);
+
+impl ProvenSnapshots {
+	/// Runs of one Agent mostly pin equal snapshots, of 3 MB at most.
+	pub(super) const KEPT: usize = 16;
+
+	pub(super) const fn new() -> Self {
+		Self(Mutex::new(VecDeque::new()))
+	}
+
+	/// The digest of `snapshot`. Only content that is not kept here is given to
+	/// `prove`, whose refusal is not kept either.
+	pub(super) fn digest(
+		&self,
+		snapshot: &BindingSnapshot,
+		prove: impl FnOnce(&BindingSnapshot) -> Result<String>,
+	) -> Result<String> {
+		// Other steps do not wait for this comparison.
+		let kept = self.lock().clone();
+		if let Some((_, digest)) = kept.iter().find(|(proven, _)| **proven == *snapshot) {
+			return Ok(digest.clone());
+		}
+		let digest = prove(snapshot)?;
+		let mut kept = self.lock();
+		if kept.iter().all(|(_, known)| *known != digest) {
+			if kept.len() == Self::KEPT {
+				kept.pop_front();
+			}
+			kept.push_back((Arc::new(snapshot.clone()), digest.clone()));
+		}
+		Ok(digest)
+	}
+
+	fn lock(&self) -> MutexGuard<'_, VecDeque<ProvenSnapshot>> {
+		self.0.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+}
+
 struct BoundTool {
 	spec: ToolSpec,
 	inner: Arc<dyn ExecutionTool>,
@@ -171,7 +225,9 @@ impl ExecutionTool for BoundTool {
 			})?;
 		match transport {
 			ToolConfig::Http { endpoint, .. } | ToolConfig::Mcp { endpoint, .. } => Some(endpoint),
-			ToolConfig::Native { .. } | ToolConfig::Agent { .. } => None,
+			ToolConfig::Native { .. } | ToolConfig::Agent { .. } | ToolConfig::Script { .. } => {
+				None
+			}
 		}
 	}
 	fn replay_safe(&self) -> bool {
@@ -210,7 +266,7 @@ impl ExecutionTool for BoundTool {
 	}
 	async fn admit(
 		&self,
-		_outside: &mut crate::OutsideTx,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		mut input: Value,
 	) -> Result<Value> {
@@ -220,16 +276,15 @@ impl ExecutionTool for BoundTool {
 				.binding_snapshot
 				.as_ref()
 				.is_none_or(|snapshot| {
-					serde_json::to_value(snapshot)
-						.map_or(true, |value| digest(&value) != self.snapshot_digest)
+					proven_digest(snapshot).map_or(true, |digest| digest != self.snapshot_digest)
 				}) {
 			return Err(Error::Conflict(
 				"tool dispatch belongs to a different admitted Run".into(),
 			));
 		}
 		super::recheck_provider(self.providers.as_ref(), &self.binding)?;
-		self.authority.refresh(run).await?;
-		self.authority.check(run, &self.binding).await?;
+		self.authority.refresh(outside, run).await?;
+		self.authority.check(outside, run, &self.binding).await?;
 		self.validate_input(&input)?;
 		self.binding.narrow.apply(&mut input)?;
 		Ok(input)
@@ -244,7 +299,7 @@ impl ExecutionTool for BoundTool {
 		// A Tool Batch can be admitted before the administrator switches
 		// a loaded tool off. Check again at the actual dispatch boundary.
 		if super::super::system::switchable(&self.binding.definition) {
-			self.authority.check(run, &self.binding).await?;
+			self.authority.check(outside, run, &self.binding).await?;
 		}
 		self.inner.invoke(outside, run, admitted, key).await
 	}
@@ -263,25 +318,6 @@ pub fn validate_bound_input(binding: &ResolvedBinding, input: &Value) -> Result<
 				identity.id, identity.version,
 			))
 		})?;
-		// A malformed selector is a correctable call, not evidence that a Skill changed.
-		// Leave well-formed digests to the provider's exact comparison with the pin.
-		let config = &binding.definition.config;
-		if config["provider"] == "core.skills@1" {
-			let requested = match config["operation"].as_str() {
-				Some("skill_load") => input.get("expected_digest"),
-				Some("skill_read") if input.get("skill").is_none() => input.get("digest"),
-				_ => None,
-			};
-			if let Some(value) = requested.filter(|value| !value.is_null())
-				&& !value
-					.as_str()
-					.is_some_and(aidash_domain::registry::rules::valid_digest)
-			{
-				return Err(Error::ToolRefused(
-					KnowledgeRefusal::SkillDigestInvalid.boxed(),
-				));
-			}
-		}
 	}
 	Ok(())
 }
@@ -304,6 +340,14 @@ pub fn bound_specification(binding: &ResolvedBinding, mut inner: ToolSpec) -> To
 	// Admitted Runs pin the 1.0.0 description in the Binding digest.
 	if binding.identity.id == "aidash.task_outcome" && binding.identity.version == "1.0.0" {
 		inner.description = "Declare your own Task's outcome. Call with could_not and a reason only when a blocker outside your control, such as missing access, missing information or a failing tool, prevents the work; the amount of remaining work is not such a blocker. Ask a person if you need a decision or permission. Your last declaration takes effect when you give your final answer.".into();
+	} else if operation == "queue_enqueue"
+		&& binding.identity.id == "aidash.queue_enqueue"
+		&& matches!(binding.identity.version.as_str(), "1.1.0" | "1.2.0")
+		&& binding.definition.config["operation"] == operation
+		&& inner.parameters["properties"]["final"].is_object()
+	{
+		// Earlier declarations without final cannot offer the handoff choice.
+		inner.description = crate::tools::QUEUE_ENQUEUE_DESCRIPTION.into();
 	} else if let Some(description) = binding.definition.description.get("en") {
 		inner.description = description.clone();
 	}
@@ -368,7 +412,10 @@ pub fn bound_specifications(
 ) -> Result<BTreeMap<String, ToolSpec>> {
 	let mut specifications = BTreeMap::new();
 	for binding in &snapshot.bindings {
-		if binding.excluded_reason.is_some() || binding.definition.kind != "tool" {
+		if binding.excluded_reason.is_some()
+			|| binding.definition.kind != "tool"
+			|| is_retired_capability_unload(&binding.definition)
+		{
 			continue;
 		}
 		let Some(alias) = &binding.alias else {

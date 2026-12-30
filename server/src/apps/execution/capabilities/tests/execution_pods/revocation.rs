@@ -54,9 +54,14 @@ async fn shared_space_run(
 /// search she could make before.
 #[rstest::rstest]
 #[tokio::test]
-async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
+async fn a_removed_member_reads_no_image_and_no_saved_tree(
+	#[future]
+	#[with(false, FakeRunner::with_staging())]
+	pod: Pod,
+) {
 	let mut p = pod.await;
 	let (owner, members, run) = shared_space_run(&mut p, None).await;
+	let worker = CapabilityWorker::start(&p);
 	let search = format!("/api/executions/{}/files/search", run.id);
 	let listing = json!({"scope":"scratch","mode":"path","query":""});
 	let (status, listed) = p.post(&search, listing.clone()).await;
@@ -64,10 +69,12 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 	assert_eq!(listed["read"]["source"], "space_base", "{listed}");
 
 	let (read_started, read) = tokio::sync::oneshot::channel();
+	let (release, read_held) = tokio::sync::oneshot::channel();
 	{
 		let mut runner = p.runner.lock();
 		runner.files.insert("chart.png".into(), b"image".to_vec());
 		runner.read_started = Some(read_started);
+		runner.read_held = Some(read_held);
 	}
 	let refused = {
 		// The step owns a transaction capability, so it runs as the worker's
@@ -75,14 +82,15 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 		let (f, run) = (p.f.clone(), run.clone());
 		let mut image = tokio::spawn(aidash_server::database::run_owner(
 			aidash_server::database::run_root(async move |outside| {
-				let step = aidash_server::authorization::services::execution::Step::begin(&f, &run)
-					.await
-					.unwrap();
+				let step = aidash_server::authorization::services::execution::Step::begin(
+					outside, &f, &run,
+				)
+				.await
+				.unwrap();
 				step.scratch_image(outside, &f.store, "chart.png").await
 			}),
 		));
-		// The read stays suspended after the Runner got it until the removal
-		// commits.
+		// The Runner keeps its reply back until the removal commits.
 		tokio::select! {
 			biased;
 			started = read => started.expect("the Runner reads the image"),
@@ -98,6 +106,7 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 			.await,
 			200,
 		);
+		release.send(()).expect("the Runner holds the read");
 		image.await.unwrap().expect_err("the image is withheld")
 	};
 	assert!(refused.is_forbidden(), "{refused:?}");
@@ -105,6 +114,7 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 	let (status, refused) = p.post(&search, listing).await;
 	assert_ne!(status, 200, "{refused}");
 	assert!(refused.get("matches").is_none(), "{refused}");
+	worker.stop().await;
 	p.close().await;
 }
 
@@ -124,7 +134,9 @@ enum DuringAttachmentRead {
 #[tokio::test]
 async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 	#[case] change: DuringAttachmentRead,
-	#[future] pod: Pod,
+	#[future]
+	#[with(false, FakeRunner::with_staging())]
+	pod: Pod,
 ) {
 	use aidash_domain::{RunControl, RunPhase};
 	use reinhardt::query::{
@@ -140,12 +152,14 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 	let (owner, members, run) =
 		shared_space_run(&mut p, (!during_read).then_some("Deliver report.txt.")).await;
 	let (read_started, read) = tokio::sync::oneshot::channel();
+	let (release_read, read_held) = tokio::sync::oneshot::channel();
 	{
 		let mut runner = p.runner.lock();
 		runner.files.insert("report.txt".into(), b"report".to_vec());
 		runner.next_manifest_error = Some(refusal(409, "stale_generation"));
 		if during_read {
 			runner.read_started = Some(read_started);
+			runner.read_held = Some(read_held);
 		} else {
 			runner.ensure_error = Some(refusal(409, "space_base_staging"));
 		}
@@ -155,13 +169,19 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		json!({"role":"assistant","content":r#"{"verdict":"met","reason":"The report is attached."}"#}),
 	]);
 
+	// The worker creates the volume and observes its claim, which the Run waits for.
+	let worker = CapabilityWorker::start(&p);
 	let advance = async {
 		let harness = aidash_server::harness::Harness {
 			federation: p.f.clone(),
 		};
 		loop {
 			let worked = harness.worker_once().await.unwrap();
-			let current = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, run.id).await
+			})
+			.await
+			.unwrap();
 			if current.control == RunControl::Paused || current.phase().is_terminal() {
 				break current;
 			}
@@ -171,7 +191,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		}
 	};
 	let release = async {
-		while p.runner.calls("/v2/pods/ensure") == 0 {
+		while p.runner.calls("/v2/pods/ensure") == 0 || p.runner.calls("/v2/files/manifest") == 0 {
 			sleep(Duration::from_millis(50)).await;
 		}
 		assert_eq!(p.runner.calls("/v2/files/manifest"), 1);
@@ -196,7 +216,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			return tokio::join!(advance, release).0;
 		}
 		// The Runner has checked the lease and received a read on generation 1.
-		// Suspend publication until the revocation or replacement commits.
+		// It keeps its reply back until the revocation or replacement commits.
 		tokio::pin!(advance);
 		tokio::select! {
 			biased;
@@ -215,6 +235,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 				.await
 				.unwrap();
 			assert!(revoked.rows_affected() > 0);
+			release_read.send(()).expect("the Runner holds the read");
 			return advance.await;
 		}
 		let replace = Query::update()
@@ -246,6 +267,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			.lock()
 			.files
 			.insert("report.txt".into(), b"replacement".to_vec());
+		release_read.send(()).expect("the Runner holds the read");
 		advance.await
 	})
 	.await
@@ -317,7 +339,9 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		}
 	} else if change == DuringAttachmentRead::RevokeMembership {
 		assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
-		assert_eq!(p.runner.calls("/v2/files/manifest"), 2);
+		// One more attempt may start before the removal commits. A step that
+		// starts after it is refused before the Runner is asked.
+		assert!(p.runner.calls("/v2/files/manifest") <= 2);
 		assert!(!judged, "revoked evidence reached the Goal judge");
 		assert_eq!(p.runner.calls("/v2/files/read"), 0);
 	} else {
@@ -325,6 +349,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		assert!(judged);
 		assert_eq!(p.runner.calls("/v2/files/read"), 1);
 	}
+	worker.stop().await;
 	p.close().await;
 }
 

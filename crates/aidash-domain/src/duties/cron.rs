@@ -2,7 +2,7 @@
 //! month, month and day of week, where day 0 and 7 are Sunday and a day
 //! matches either day field when both are restricted.
 use crate::{Error, Result};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 
 /// The longest expression stored. Real expressions are a few dozen characters.
@@ -243,11 +243,4 @@ fn local_instant(zone: Tz, local: chrono::NaiveDateTime) -> Option<DateTime<Utc>
 pub fn time_zone(name: &str) -> Result<Tz> {
 	name.parse::<Tz>()
 		.map_err(|_| Error::Invalid(format!("{name:?} is not a known time zone")))
-}
-
-/// Whole minutes only: the expression has no seconds field.
-pub fn minute_floor(at: DateTime<Utc>) -> DateTime<Utc> {
-	at.with_second(0)
-		.and_then(|at| at.with_nanosecond(0))
-		.unwrap_or(at)
 }

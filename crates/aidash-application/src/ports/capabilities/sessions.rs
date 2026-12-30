@@ -27,7 +27,6 @@ pub trait SessionScope: Send {
 	async fn run_binding(&mut self, run_id: Uuid) -> Result<Option<Uuid>>;
 	async fn context_area(&mut self, run_id: Uuid) -> Result<Option<Area>>;
 	async fn task(&mut self, id: Uuid) -> Result<Task>;
-	async fn parent_areas(&mut self, id: Uuid) -> Result<Vec<Area>>;
 	/// Lock the Thread whose Working Area a Run is admitted to, refusing a
 	/// deleted one.
 	async fn lock_thread(&mut self, thread: Uuid) -> Result<()>;

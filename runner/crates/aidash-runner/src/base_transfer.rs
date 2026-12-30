@@ -204,6 +204,28 @@ fn transfer(parts: &Parts, body: Bytes, path: &Path) -> Reply<Response> {
 	res.headers_mut().insert("upload-offset", offset.into());
 	Ok(res)
 }
+// The guard answers once, under the install lock, after it verifies the manifest.
+// Exec stdout can split a line at any byte. Never infer a miss from silence.
+async fn wants_blobs(rx: &mut tokio::sync::mpsc::Receiver<Bytes>) -> std::io::Result<bool> {
+	let mut line = Vec::new();
+	while let Some(bytes) = rx.recv().await {
+		if line.len() + bytes.len() > 5 {
+			break;
+		}
+		line.extend_from_slice(&bytes);
+		match line.as_slice() {
+			b"send\n" => return Ok(true),
+			b"hit\n" => return Ok(false),
+			_ if b"send\n".starts_with(&line) || b"hit\n".starts_with(&line) => {}
+			_ => break,
+		}
+	}
+	Err(std::io::Error::new(
+		std::io::ErrorKind::InvalidData,
+		"missing or invalid cache decision",
+	))
+}
+
 impl Controller {
 	pub(crate) async fn tus(
 		&self,
@@ -249,41 +271,58 @@ impl Controller {
 			.values()
 			.map(|v| Ok(folder.join(digest(v.as_str().ok_or_else(bad)?)?)))
 			.collect::<Reply<Vec<_>>>()?;
+		let config = &self.config["node_guard"];
+		let guards = self
+			.kube
+			.namespace(config["namespace"].as_str().ok_or_else(unavailable)?)
+			.ok_or_else(unavailable)?;
+		let (stdout, mut response) = tokio::sync::mpsc::channel(2);
 		request["manifest_bytes"] = manifest.len().into();
 		let (mut writer, reader) = tokio::io::duplex(1 << 20);
 		let send = async move {
 			writer.write_all(request.to_string().as_bytes()).await?;
 			writer.write_all(b"\n").await?;
 			writer.write_all(&manifest).await?;
-			for path in paths {
-				let mut file = tokio::fs::File::open(path).await?;
-				writer.write_u64(file.metadata().await?.len()).await?;
-				tokio::io::copy(&mut file, &mut writer).await?;
+			writer.flush().await?;
+			let send_body =
+				tokio::time::timeout(Duration::from_secs(45), wants_blobs(&mut response))
+					.await
+					.map_err(|_| std::io::ErrorKind::TimedOut)??;
+			if send_body {
+				for path in paths {
+					let mut file = tokio::fs::File::open(path).await?;
+					writer.write_u64(file.metadata().await?.len()).await?;
+					tokio::io::copy(&mut file, &mut writer).await?;
+				}
 			}
-			writer.shutdown().await
+			writer.shutdown().await?;
+			// Keep the relay alive through remote EOF. A second decision is invalid.
+			if response.recv().await.is_some() {
+				return Err(std::io::Error::new(
+					std::io::ErrorKind::InvalidData,
+					"extra cache decision",
+				));
+			}
+			Ok::<_, std::io::Error>(())
 		};
-		let config = &self.config["node_guard"];
-		let guards = self
-			.kube
-			.namespace(config["namespace"].as_str().ok_or_else(unavailable)?)
-			.ok_or_else(unavailable)?;
-		let exec = guards.exec_stream(
+		let exec = guards.exec_duplex(
 			Exec {
 				pod: guard.into(),
 				container: config["container"].as_str().unwrap_or("guard").into(),
 				command: vec![
 					"/opt/aidash/aidash-node-guard".into(),
 					"node-cache".into(),
-					"space".into(),
+					"space-stream".into(),
 				],
 				input: vec![],
 				cap: 8192,
 				deadline: Duration::from_secs(1800),
 			},
 			Box::new(reader),
+			stdout,
 		);
-		tokio::pin!(exec);
-		let result = tokio::select! {r=&mut exec=>r,_=send=>exec.await};
+		let (result, sent) = tokio::join!(exec, send);
+		sent.map_err(|_| unavailable())?;
 		match result.outcome {
 			Outcome::Remote(s) if s.status.as_deref() == Some("Success") => Ok(()),
 			_ => Err(unavailable()),

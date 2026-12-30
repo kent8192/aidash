@@ -1,4 +1,5 @@
 use super::*;
+use aidash_server::database::test_root;
 #[rstest::rstest]
 #[tokio::test]
 async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
@@ -20,7 +21,7 @@ async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
 	assert_eq!(status, 200, "{op}");
 	// Python's MemoryError (17) or a killed process (137) completes the command;
 	// when the memory cgroup kills the whole gVisor sandbox, the Runner records
-	// the OOM-killed Task Pod's command as failed with 137 (#1382).
+	// the OOM-killed Task Pod's command as failed with 137 (#2834).
 	let memory = operation_until(
 		&c,
 		run.id,
@@ -34,14 +35,28 @@ async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
 		matches!(memory["exit_code"].as_i64(), Some(17 | 137)),
 		"expected MemoryError or a killed process: {memory}"
 	);
+	// An answer leaves out an output that is empty, as here when the sandbox was killed.
 	assert!(
 		!memory["output"]
 			.as_str()
-			.unwrap()
+			.unwrap_or_default()
 			.contains("memory ceiling failed"),
 		"memory overcommit must fail before the sentinel"
 	);
-	let (status,op)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":memory["revision"],"command":"test \"$(cat before-memory-limit.txt)\" = saved && printf recovered"})).await;
+	// Writes after the last saved checkpoint go with the Pod that ran out of
+	// memory (ADR 0278). A Pod that outlived the command still has them.
+	let check = if memory["status"] == "completed" {
+		"test \"$(cat before-memory-limit.txt)\" = saved && printf recovered"
+	} else {
+		"test ! -e before-memory-limit.txt && printf recovered"
+	};
+	let (status, op) = common::post(
+		&c.app,
+		&c.token,
+		&path,
+		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":memory["revision"],"command":check}),
+	)
+	.await;
 	assert_eq!(status, 200, "{op}");
 	let recovered = operation_until(&c, run.id, "shell", &op["operation_id"], &["completed"]).await;
 	assert_eq!(recovered["output"], "recovered");
@@ -63,8 +78,8 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 	let (status,op)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"code":"private_value=91\nfrom pathlib import Path\nPath('kept.txt').write_text('kept')"})).await;
 	assert_eq!(status, 200, "{op}");
 	let first = operation_until(&c, run.id, "python", &op["operation_id"], &["completed"]).await;
-	// Age only this Run's Task Pod journal so the real idle monitor stops the
-	// Pod. The next Python call observes the stopped heap as a session reset.
+	// Age only this Run's Task Pod journal, from which the Runner reports the
+	// idle time. The next Python call observes the stopped heap as a session reset.
 	use aidash_application::scratch::space_base::TaskPodDirectory;
 	let runner =
 		c.f.store
@@ -75,11 +90,13 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 			.expect("runner profile");
 	let journal = runner.journal.as_ref().expect("runner journal");
 	let space = c.runtime_space.expect("runtime space");
-	let placements =
+	let placements = test_root(async |outside| {
 		c.f.store
-			.placements(Some(space), Some(run.id), None)
+			.placements(outside, Some(space), Some(run.id), None)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let [placement] = placements.as_slice() else {
 		panic!("the Run must have exactly one assigned Task Pod");
 	};
@@ -128,44 +145,27 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 	.await
 	.expect("completed command must finish its idle activity update");
 	value["last_command_at"] = json!(chrono::Utc::now().timestamp() - 600);
-	let pod_uid = value["admitted_pod_uid"]
-		.as_str()
-		.expect("admitted Pod UID");
 	let temporary = path_on_disk.with_extension("idle-test");
 	std::fs::write(&temporary, serde_json::to_vec(&value).unwrap()).unwrap();
 	std::fs::rename(&temporary, &path_on_disk).unwrap();
-	// The idle monitor and the lease reconcile share the cluster with the
+	// The Layer gives up its volume only after the Runner confirmed the stop
+	// and the final copy is saved. The stop shares the cluster with the
 	// remaining cases, so allow the same budget the operation waits use.
 	tokio::time::timeout(std::time::Duration::from_secs(600), async {
-		loop {
-			let journal: Value =
-				serde_json::from_slice(&std::fs::read(&path_on_disk).unwrap()).unwrap();
-			if journal["terminated_pods"]
-				.as_array()
-				.is_some_and(|pods| pods.iter().any(|pod| pod.as_str() == Some(pod_uid)))
-			{
-				let current =
-					c.f.store
-						.placements(Some(space), Some(run.id), None)
-						.await
-						.unwrap();
-				if current.iter().any(|pod| {
-					pod.fence.pod_id == placement.fence.pod_id
-						&& pod.fence.pod_generation > placement.fence.pod_generation
-				}) {
-					break;
-				}
-			}
+		while !test_root(async |outside| {
+			c.f.store
+				.placements(outside, Some(space), Some(run.id), None)
+				.await
+		})
+		.await
+		.unwrap()
+		.is_empty()
+		{
 			tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 		}
 	})
 	.await
-	.unwrap_or_else(|error| {
-		panic!(
-			"idle monitor and lease reconciliation must retire the admitted Pod generation: {error}; journal: {}",
-			std::fs::read_to_string(&path_on_disk).unwrap()
-		)
-	});
+	.expect("a Pod that reported ten idle minutes must stop and leave a saved Layer");
 	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code executed')"})).await;
 	assert_eq!(status, 200, "{reset}");
 	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;
@@ -367,15 +367,17 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	assert_eq!(status, 400, "{denied}");
 	assert_eq!(denied["error"]["code"], "capabilities_disabled", "{denied}");
 	assert_eq!(denied["error"]["retryable"], false, "{denied}");
-	// The operational rollback drains existing work through the Runner.
-	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
-	let runner = c.task_pod_runner();
-	let space = c.runtime_space.expect("runtime space").to_string();
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		runner.stop(outside, &space).await
-	}))
+	// Reconciliation keeps running with admission off: it saves the Task's files
+	// before it stops the Pod, whose volume goes with it (ADR 0278).
+	let space = c.runtime_space.expect("runtime space");
+	test_root(async |outside| {
+		c.f.store
+			.stow_task_layer(outside, "acme", space, run.task_id)
+			.await
+	})
 	.await
 	.unwrap();
+	super::task_layer_lifecycle_tests::verify_stowed(&c, run.task_id).await;
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.f.store.capabilities = Runtime::new(enabled).unwrap();
@@ -386,8 +388,15 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 		c.f.store.clone(),
 		rx,
 	));
-	let (status,reset)=common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code ran')"})).await;
-	assert_eq!(status, 200, "{reset}");
+	// The new volume starts from the tree of the saved copy, which the worker
+	// builds once this asks for it (ADR 0255 §2c).
+	let reset = super::task_layer_lifecycle_tests::submit_once_placed(
+		&c,
+		run.id,
+		"python",
+		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"expected_session_id":first["session_id"],"code":"raise RuntimeError('stale code ran')"}),
+	)
+	.await;
 	let reset = operation_until(&c, run.id, "python", &reset["operation_id"], &["failed"]).await;
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
 	assert_eq!(reset["effects_may_have_occurred"], false);

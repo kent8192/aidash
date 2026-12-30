@@ -135,7 +135,7 @@ fn draft() -> Draft {
 }
 #[fixture]
 fn entry() -> Entry {
-	serde_json::from_value(json!({"id":"managed","version":"1.0.0","kind":"agent","name":{"en":"Managed agent"},"description":{"en":"Publication fixture"},"config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"instructions":"Follow the fixture request."}})).unwrap()
+	serde_json::from_value(json!({"id":"managed","version":"1.0.0","kind":"agent","name":{"en":"Managed agent"},"description":{"en":"Publication fixture"},"config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"Follow the fixture request."}})).unwrap()
 }
 struct Repository {
 	definitions: Vec<Entry>,
@@ -563,6 +563,37 @@ async fn same_agent_id_at_another_version_still_requires_dependency_authority(
 	)
 	.await
 	.unwrap();
+}
+/// Migration 0138 left stored drafts at 1.1.0, which new Agents no longer accept.
+#[rstest]
+#[tokio::test]
+async fn a_draft_with_earlier_exposure_tools_registers_with_the_current_ones(
+	mut draft: Draft,
+	mut entry: Entry,
+	#[values("1.0.0", "1.1.0")] saved: &str,
+) {
+	use aidash_domain::registry::bindings::QualifiedRef;
+	let mut target = QualifiedRef::builtin("aidash://node", "capability_load");
+	let current = target.version.clone();
+	target.version = saved.into();
+	entry.config["bindings"] = json!([{"kind":"tool","target":target,"narrow":{}}]);
+	draft.entry = json!(entry);
+	let repository = Repository::new(draft.clone());
+	let registered = pub_register(
+		&repository,
+		&validation(),
+		draft.id,
+		RevisionInput {
+			expected_revision: draft.revision,
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		registered.entry.config["bindings"][0]["target"]["version"],
+		json!(current)
+	);
+	crate::registry::validation::check_registration_pins(&registered.entry).unwrap();
 }
 #[rstest]
 #[case::revision(false, 2, "draft revision changed; local edits were not saved")]

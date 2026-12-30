@@ -3,11 +3,14 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
 	TaskStatus,
 	approval_rules::ApprovalMode,
-	duties::{Definition, Duty, Halt, Tick, TickStatus},
+	duties::{Definition, Duty, Halt, Tick, TickStatus, events::EventOutcome},
 	registry::EntityRef,
 };
 use chrono::{DateTime, Utc};
-use reinhardt::db::{backends::TransactionExecutor, orm::Model};
+use reinhardt::db::{
+	backends::TransactionExecutor,
+	orm::{Filter as OrmFilter, FilterOperator, FilterValue, Model, OuterRef},
+};
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, Func, JoinType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, TableRef,
@@ -15,7 +18,7 @@ use reinhardt::query::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::apps::workspaces::models::{DutyRecord, DutyTickRecord};
+use crate::apps::workspaces::models::{DutyEventRecord, DutyRecord, DutyTickRecord};
 use crate::database::native::{self, Pool};
 use crate::{Error, Result};
 
@@ -43,6 +46,7 @@ pub(crate) fn domain(row: DutyRecord) -> Result<Duty> {
 		definition: Definition {
 			playbook: row.playbook.map(|value| value.0),
 			scratch_space_id: row.scratch_space_id,
+			completion_review: row.completion_review,
 			task_model: row.task_model.map(|value| value.0),
 			title: row.title,
 			mission: row.mission,
@@ -52,6 +56,7 @@ pub(crate) fn domain(row: DutyRecord) -> Result<Duty> {
 				.agent_id
 				.zip(row.agent_version)
 				.map(|(id, version)| EntityRef { id, version }),
+			conductor: row.conductor,
 			trigger: row
 				.trigger
 				.map(|trigger| serde_json::from_value(trigger.0))
@@ -70,6 +75,9 @@ pub(crate) fn domain(row: DutyRecord) -> Result<Duty> {
 				.watcher
 				.map(|watcher| serde_json::from_value(watcher.0))
 				.transpose()?,
+			router_tool: row.router_tool,
+			watcher_tool: row.watcher_tool,
+			allowed_script_tools: serde_json::from_value(row.allowed_script_tools.0)?,
 		},
 		anchor: row.anchor,
 		next_scheduled_at: row.next_scheduled_at,
@@ -105,8 +113,10 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 	row.playbook = definition.playbook.clone().map(reinhardt::db::orm::Json);
 	row.task_model = definition.task_model.clone().map(reinhardt::db::orm::Json);
 	row.scratch_space_id = definition.scratch_space_id;
+	row.completion_review = definition.completion_review;
 	row.agent_id = definition.agent.as_ref().map(|agent| agent.id.clone());
 	row.agent_version = definition.agent.as_ref().map(|agent| agent.version.clone());
+	row.conductor = definition.conductor;
 	row.trigger = definition
 		.trigger
 		.as_ref()
@@ -125,6 +135,10 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 		.as_ref()
 		.map(|watcher| serde_json::to_value(watcher).map(reinhardt::db::orm::Json))
 		.transpose()?;
+	row.router_tool = definition.router_tool.clone();
+	row.watcher_tool = definition.watcher_tool.clone();
+	row.allowed_script_tools =
+		reinhardt::db::orm::Json(serde_json::to_value(&definition.allowed_script_tools)?);
 	row.watcher_next_at = duty.watcher_next_at;
 	row.anchor = duty.anchor;
 	row.next_scheduled_at = duty.next_scheduled_at;
@@ -144,6 +158,49 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 	row.created_at = duty.created_at;
 	row.updated_at = duty.updated_at;
 	Ok(())
+}
+
+/// Binds a new Duty to the app Placement it was created from.
+pub(crate) async fn bind_placement(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	(duty, placement): (Uuid, Uuid),
+) -> Result<()> {
+	let mut row = placed_record(&mut *tx, tenant, duty)
+		.await?
+		.ok_or_else(|| Error::NotFound(format!("duty {duty}")))?;
+	row.app_placement_id = Some(placement);
+	DutyRecord::objects()
+		.save_with_executor(tx, &row)
+		.await
+		.map_err(framework)?;
+	Ok(())
+}
+
+/// The app Placement a Duty was created from, if it was.
+pub(crate) async fn placement_of(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<Option<Uuid>> {
+	Ok(placed_record(tx, tenant, duty)
+		.await?
+		.ok_or_else(|| Error::NotFound(format!("duty {duty}")))?
+		.app_placement_id)
+}
+
+async fn placed_record(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<Option<DutyRecord>> {
+	Ok(DutyRecord::objects()
+		.filter(DutyRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyRecord::field_id().eq(duty))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop())
 }
 
 pub(crate) async fn insert(
@@ -167,6 +224,7 @@ pub(crate) async fn insert(
 		.task_model(None)
 		.playbook(None)
 		.scratch_space_id(None)
+		.completion_review(None)
 		.trigger(None)
 		.approval_mode(None)
 		.max_lateness_seconds(0)
@@ -188,6 +246,11 @@ pub(crate) async fn insert(
 		.watcher(None)
 		.watcher_next_at(None)
 		.template(None)
+		.router_tool(None)
+		.watcher_tool(None)
+		.allowed_script_tools(reinhardt::db::orm::Json(Value::Array(vec![])))
+		.conductor(false)
+		.app_placement_id(None)
 		.finish();
 	write(&mut row, duty)?;
 	DutyRecord::objects()
@@ -381,12 +444,12 @@ async fn record(
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_owned();
-		crate::database::lock_order::queries::query_optional_model::<DutyRecord>(
+		// A Conductor's wait on a Duty holds its Tasks already.
+		crate::database::lock_order::late::query_optional_model::<DutyRecord>(
 			tx,
 			crate::database::lock_order::LockResource::Duties,
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::Update,
-			None,
 			query,
 		)
 		.await
@@ -659,6 +722,14 @@ pub(crate) async fn count(tx: &mut dyn TransactionExecutor, tenant: &str) -> Res
 			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
 			.from(Alias::new("duties"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			// A Duty Seat that ended never runs again; it is only history. One the
+			// same document lets go makes room before the scheduler ends it.
+			.and_where(super::duty_seats::over().not())
+			.and_where(
+				Expr::col("halt")
+					.is_null()
+					.or(Expr::col("halt").ne(Halt::ThreadEnded.as_str())),
+			)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut *tx)
@@ -794,6 +865,7 @@ fn tick_of(row: DutyTickRecord) -> Result<Tick> {
 		reason: row.reason,
 		task_id: row.task_id,
 		started_by: row.started_by,
+		conductor: row.conductor,
 	})
 }
 
@@ -803,19 +875,57 @@ pub(crate) async fn ticks(
 	duty: Uuid,
 	limit: u32,
 ) -> Result<Vec<Tick>> {
-	ticks_page(tx, tenant, duty, 0, limit as usize).await
+	ticks_page(tx, tenant, duty, TickHistory::All, 0, limit as usize).await
+}
+
+pub(crate) enum TickHistory {
+	All,
+	/// The caller includes event starts separately in the same history.
+	Standalone,
 }
 
 pub(crate) async fn ticks_page(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	duty: Uuid,
+	history: TickHistory,
 	offset: usize,
 	limit: usize,
 ) -> Result<Vec<Tick>> {
-	DutyTickRecord::objects()
+	let mut ticks = DutyTickRecord::objects()
 		.filter(DutyTickRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyTickRecord::field_duty_id().eq(duty))
+		.filter(DutyTickRecord::field_duty_id().eq(duty));
+	if matches!(history, TickHistory::Standalone) {
+		// Direct and Router starts write a tick for Task settlement. Its event
+		// can fall on another page. A delivery to an existing Task, however,
+		// must leave the original firing visible. NULL Task IDs never match.
+		let task = OuterRef::new(format!(
+			"{}.{}",
+			DutyTickRecord::table_name(),
+			DutyTickRecord::field_task_id().name()
+		));
+		ticks = ticks
+			.filter_not_exists::<DutyEventRecord, _>(|events| {
+				events
+					.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+					.filter(DutyEventRecord::field_duty_id().eq(duty))
+					// Settlement changes a start to Failed but retains its Task.
+					// Deliveries target an existing Run and never own its tick.
+					.filter(DutyEventRecord::field_run_id().is_null())
+					.filter(DutyEventRecord::field_outcome().is_in([
+						EventOutcome::Started.as_str(),
+						EventOutcome::Failed.as_str(),
+					]))
+					.filter(OrmFilter::new(
+						DutyEventRecord::field_task_id().name(),
+						FilterOperator::Eq,
+						FilterValue::OuterRef(task),
+					))
+					.values(&["id"])
+			})
+			.map_err(framework)?;
+	}
+	ticks
 		.order_by(&["-scheduled_at", "-recorded_at", "-id"])
 		.offset(offset)
 		.limit(limit)
@@ -845,6 +955,7 @@ pub(crate) async fn insert_tick(
 		.task_id(tick.task_id)
 		.started_by(tick.started_by.clone())
 		.settled_at(None)
+		.conductor(tick.conductor)
 		.finish();
 	DutyTickRecord::objects()
 		.insert_with_executor(tx, &row)
@@ -863,6 +974,7 @@ fn tick_tasks() -> reinhardt::query::SelectStatement {
 		.column((Alias::new("t"), Alias::new("status")))
 		.column((Alias::new("k"), Alias::new("started_by")))
 		.column((Alias::new("k"), Alias::new("task_id")))
+		.column((Alias::new("k"), Alias::new("conductor")))
 		.from_as(Alias::new("duty_ticks"), Alias::new("k"))
 		.join(
 			JoinType::InnerJoin,
@@ -875,8 +987,16 @@ fn tick_tasks() -> reinhardt::query::SelectStatement {
 		.to_owned()
 }
 
-type TickTask = (String, Uuid, Uuid, String, Option<String>, Uuid);
-const TICK_TASK: [&str; 6] = ["tenant", "id", "duty_id", "status", "started_by", "task_id"];
+type TickTask = (String, Uuid, Uuid, String, Option<String>, Uuid, bool);
+const TICK_TASK: [&str; 7] = [
+	"tenant",
+	"id",
+	"duty_id",
+	"status",
+	"started_by",
+	"task_id",
+	"conductor",
+];
 
 fn task_status(status: &str) -> Option<TaskStatus> {
 	serde_json::from_value(Value::String(status.to_owned())).ok()
@@ -898,9 +1018,9 @@ pub(crate) async fn running(
 	.columns(&TICK_TASK)
 	.fetch_all(&mut *tx)
 	.await?;
-	Ok(open
-		.iter()
-		.any(|(_, _, _, status, _, _)| task_status(status).and_then(TickStatus::of_task).is_none()))
+	Ok(open.iter().any(|(_, _, _, status, _, _, _)| {
+		task_status(status).and_then(TickStatus::of_task).is_none()
+	}))
 }
 
 /// A started tick whose Task ended, to be settled in its Tenant's scope.
@@ -913,10 +1033,16 @@ pub(crate) struct Ended {
 	pub status: TickStatus,
 	/// A "Run now" tick never counts toward the Duty's failures.
 	pub manual: bool,
+	/// Its Task was handed to the Conductor, so the result goes to the Duty.
+	pub conductor: bool,
 }
 
 /// Started ticks whose Tasks have ended, across Tenants.
-pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
+pub(crate) async fn ended(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	limit: u64,
+) -> Result<Vec<Ended>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let rows: Vec<TickTask> = native::query_as(
 		&tick_tasks()
@@ -929,20 +1055,23 @@ pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&TICK_TASK)
-	.fetch_all(pool.in_scope(&scope))
+	.fetch_all(pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(rows
 		.into_iter()
-		.filter_map(|(tenant, tick, duty, status, started_by, task)| {
-			Some(Ended {
-				tenant,
-				tick,
-				duty,
-				task,
-				status: TickStatus::of_task(task_status(&status)?)?,
-				manual: started_by.is_some(),
-			})
-		})
+		.filter_map(
+			|(tenant, tick, duty, status, started_by, task, conductor)| {
+				Some(Ended {
+					tenant,
+					tick,
+					duty,
+					task,
+					status: TickStatus::of_task(task_status(&status)?)?,
+					manual: started_by.is_some(),
+					conductor,
+				})
+			},
+		)
 		.collect())
 }
 
@@ -990,6 +1119,7 @@ pub(crate) async fn settle_tick(
 /// id)` a previous page ended at. Each is claimed again, with `SKIP LOCKED`,
 /// in its Requester's own transaction.
 pub(crate) async fn due(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 	after: Option<(DateTime<Utc>, Uuid)>,
@@ -998,7 +1128,7 @@ pub(crate) async fn due(
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let rows: Vec<(String, Uuid, DateTime<Utc>)> = native::query_as(&due_query(now, after, limit))
 		.columns(&["tenant", "id", "next_fire_at"])
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await?;
 	Ok(rows)
 }
@@ -1015,6 +1145,7 @@ fn due_query(now: DateTime<Utc>, after: Option<(DateTime<Utc>, Uuid)>, limit: u6
 		.from(Alias::new("duties"))
 		.and_where(Expr::col("halt").is_null())
 		.and_where(Expr::col("next_fire_at").lte(Expr::value(now)))
+		.and_where(super::duty_seats::over().not())
 		// A deleted Tenant's Duties are stopped with it; never start one
 		// in the moment between the deletion and that stop.
 		.and_where(
@@ -1063,6 +1194,7 @@ pub(crate) async fn claim(
 		vec![crate::database::lock_order::LockKey::Uuid(id)],
 		crate::database::lock_order::LockMode::Update,
 		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		// orm-query-exception: takes a row lock and filters by a correlated subquery
 		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("duties"))
@@ -1070,6 +1202,7 @@ pub(crate) async fn claim(
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("halt").is_null())
 			.and_where(Expr::col("next_fire_at").lte(Expr::value(now)))
+			.and_where(super::duty_seats::over().not())
 			.to_owned(),
 		"id",
 	)
@@ -1095,18 +1228,6 @@ pub(crate) enum Stop<'a> {
 	ScratchSpace(Uuid, &'a str),
 	/// The Tenant was deleted.
 	Tenant,
-}
-
-fn keeps_existing_halt(target: Halt, current: Option<Halt>) -> bool {
-	match target {
-		// A paused Duty stays paused when its Thread or space goes;
-		// resuming it then refuses until that is changed.
-		Halt::ThreadDeleted | Halt::ScratchSpaceUnusable => current.is_some(),
-		Halt::RequesterLeft => matches!(current, Some(Halt::RequesterLeft | Halt::TenantDeleted)),
-		// A Duty already stopped keeps its reason through a Tenant
-		// Deletion and its restore, such as one waiting for a successor.
-		_ => current.is_some(),
-	}
 }
 
 /// Limits `query` to the Duties `stop` reaches. Discovery and the lock both use
@@ -1189,7 +1310,7 @@ pub(crate) async fn stop(
 	let mut pending = Vec::new();
 	for (id, raw_halt) in discovered {
 		let current = raw_halt.as_deref().map(Halt::parse).transpose()?;
-		if !keeps_existing_halt(halt, current) {
+		if halt.replaces(current) {
 			pending.push(id);
 		}
 	}
@@ -1220,7 +1341,7 @@ pub(crate) async fn stop(
 			continue;
 		};
 		let current = row.halt.as_deref().map(Halt::parse).transpose()?;
-		if keeps_existing_halt(halt, current) {
+		if !halt.replaces(current) {
 			continue;
 		}
 		row.halt = Some(halt.as_str().to_owned());

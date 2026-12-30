@@ -311,6 +311,7 @@ impl Fixture {
 			output_limit: None,
 			max_output_tokens: Some(10),
 			cache_breakpoints: false,
+			extended_cache_ttl: false,
 			hosts: vec![],
 		}
 	}
@@ -944,7 +945,7 @@ fn chat_policy_accepts_the_previous_image_steps_text_breakpoint(#[case] model: &
 	};
 	let body = aidash_integrations::inference::chat_request_body(&config, &request);
 	assert_eq!(body["prompt_cache_options"]["mode"], "explicit");
-	policy::chat_input(&body, true).unwrap();
+	policy::chat_input(&body, true, false).unwrap();
 	let messages = body["messages"].as_array().unwrap();
 	let last = messages
 		.iter()
@@ -1269,6 +1270,72 @@ async fn chat_rejects_remote_and_invalid_media_before_key_lookup() {
 		.await;
 	assert_eq!(response.status(), 200);
 	json_body(response).await;
+}
+
+#[tokio::test]
+async fn script_tool_maintenance_rejects_other_operations_before_provider() {
+	let f = Fixture::new().await;
+	let mut claims = f.claims();
+	claims.sub = serde_json::from_value(json!({
+		"maintenance": "script_tool",
+		"tenant": "tenant-a",
+	}))
+	.unwrap();
+	claims.ops = vec![Operation::Embeddings];
+	let rejected = f
+		.request(
+			&claims,
+			"POST",
+			"/api/v1/embeddings",
+			json!({"model":"author/model","input":"test","provider":{"zdr":true}}),
+		)
+		.await;
+	assert!(matches!(rejected.status().as_u16(), 401 | 403));
+	assert_eq!(
+		json_body(rejected).await["error"]["code"],
+		"capability_operation"
+	);
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+
+	claims.ops = vec![Operation::Chat];
+	claims.provider_tools.push(aidash_capability::ProviderTool {
+		tool_type: "openrouter:web_search".into(),
+		parameters_digest: format!("sha256:{}", "0".repeat(64)),
+		max_tool_calls: 1,
+	});
+	let rejected = f
+		.request(&claims, "POST", "/api/v1/chat/completions", chat())
+		.await;
+	assert!(matches!(rejected.status().as_u16(), 401 | 403));
+	assert_eq!(
+		json_body(rejected).await["error"]["code"],
+		"capability_claim_violation"
+	);
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+	claims.provider_tools.clear();
+	let mut foreign_model = chat();
+	foreign_model["model"] = json!("other/model");
+	let rejected = f
+		.request(&claims, "POST", "/api/v1/chat/completions", foreign_model)
+		.await;
+	assert!(matches!(rejected.status().as_u16(), 401 | 403));
+	assert_eq!(
+		json_body(rejected).await["error"]["code"],
+		"capability_model"
+	);
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
+
+	claims.ops = vec![Operation::Discovery];
+	claims.max_output_tokens = Some(1);
+	let rejected = f
+		.request(&claims, "GET", "/api/v1/models/user", Value::Null)
+		.await;
+	assert!(matches!(rejected.status().as_u16(), 401 | 403));
+	assert_eq!(
+		json_body(rejected).await["error"]["code"],
+		"capability_operation"
+	);
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1843,6 +1910,7 @@ async fn cache_expiry_and_token_bucket_refill_are_bounded() {
 		output_limit: None,
 		max_output_tokens: Some(10),
 		cache_breakpoints: false,
+		extended_cache_ttl: false,
 		hosts: vec![],
 	};
 	broker.key(&c).await.unwrap();
@@ -2666,6 +2734,29 @@ async fn responses_admits_signed_prompt_cache_breakpoints_on_input_text_only() {
 		chat_with_messages(json!([{"role":"user","content":[
 			{"type":"text","text":"x","prompt_cache_breakpoint":marker}
 		]}])),
+	)
+	.await;
+
+	let mut extended = granted.clone();
+	extended.extended_cache_ttl = true;
+	f.admits(
+		&extended,
+		"/api/v1/chat/completions",
+		"Chat 1h breakpoint with signed extended_cache_ttl",
+		chat_with_messages(json!([{"role":"user","content":[
+			{"type":"text","text":"x","cache_control":{"type":"ephemeral","ttl":"1h"}}
+		]}])),
+	)
+	.await;
+	f.admits(
+		&extended,
+		PATH,
+		"Responses 1h breakpoint with signed extended_cache_ttl",
+		responses_with(json!([
+			{"role":"developer","content":[{"type":"input_text","text":"head","prompt_cache_breakpoint":{"mode":"explicit","ttl":"1h"}}]},
+			{"type":"function_call","call_id":"call-1","name":"search","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call-1","output":[{"type":"input_text","text":"result","prompt_cache_breakpoint":{"mode":"explicit","ttl":"1h"}}]}
+		])),
 	)
 	.await;
 }

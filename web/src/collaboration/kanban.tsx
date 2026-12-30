@@ -1,3 +1,4 @@
+import { OutcomeBadges } from "./card-outcome";
 import { useEffect } from "react";
 import {
   useQuery,
@@ -129,6 +130,7 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
                 </span>
                 <span className="break-words font-medium">{card.title}</span>
               </button>
+              <OutcomeBadges card={card} />
               {card.why && <p className="line-clamp-2 text-sm">{card.why}</p>}
               {card.playbooks?.items.length ? (
                 <details className="text-sm">
@@ -173,6 +175,11 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
               {card.has_tainted_deliverables && (
                 <p className="w-fit rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs">
                   {t("kanbanTainted")}
+                </p>
+              )}
+              {card.same_family_judge && (
+                <p className="w-fit rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs">
+                  {t("kanbanSameFamilyJudge")}
                 </p>
               )}
               {column === "ended" && card.ending && (
@@ -246,7 +253,7 @@ function DutyStacks({ node, open }: Props) {
                 <button className="underline" onClick={() => open(card)}>
                   T-{card.number} {card.title}
                 </button>{" "}
-                · {t("kanban_" + card.column)}
+                · {t("kanban_" + card.column)} <OutcomeBadges card={card} />
               </li>
             ))}
           </ul>

@@ -10,7 +10,6 @@ use aidash_domain::{
 	Run,
 	context::{
 		Context, HistoryEntry,
-		lifecycle::JournalState,
 		recovery::{
 			Attempt, Outcome, Settlement, SummaryAllowance, SummaryBlock, SummaryExhaustion,
 			SummaryScope,
@@ -132,6 +131,7 @@ async fn handed_grant(
 }
 
 pub(crate) async fn handed_to_run(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	run: &Run,
@@ -142,6 +142,7 @@ pub(crate) async fn handed_to_run(
 		return Ok(None);
 	}
 	let mut access = crate::apps::identity::services::execution::required_access_for_run(
+		outside,
 		store,
 		&run.metadata(),
 		true,
@@ -157,6 +158,7 @@ pub(crate) async fn handed_to_run(
 impl aidash_application::ports::journal_export::JournalSource for Store {
 	async fn snapshot(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		reader_run: Uuid,
 		target_run: Uuid,
@@ -168,12 +170,16 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 				"invalid journal range".into(),
 			));
 		}
-		let lines = match self.export(scope, reader_run, target_run, None).await {
+		let lines = match self
+			.export(outside, scope, reader_run, target_run, None)
+			.await
+		{
 			Ok(lines) => lines,
 			Err(aidash_application::Error::ForbiddenBecause(_))
 				if reader_run != target_run && range.is_some() =>
 			{
-				self.export(scope, reader_run, target_run, range).await?
+				self.export(outside, scope, reader_run, target_run, range)
+					.await?
 			}
 			Err(error) => return Err(error),
 		};
@@ -181,6 +187,7 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 	}
 	async fn export(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		reader_run: Uuid,
 		target_run: Uuid,
@@ -192,8 +199,11 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 				"invalid journal range".into(),
 			));
 		}
-		let reader = self.run(scope, reader_run).await?;
-		let archived = match self.read_journal(scope, &reader, target_run, range).await? {
+		let reader = self.run(outside, scope, reader_run).await?;
+		let archived = match self
+			.read_journal(outside, scope, &reader, target_run, range)
+			.await?
+		{
 			Stored::Events(lines) => return Ok(lines),
 			Stored::Archived(archived) => archived,
 		};
@@ -201,7 +211,10 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 		// lose access, and the archive can expire or be erased, so everything is
 		// decided again before any line is returned.
 		let entries = archive::read(self, archived.clone()).await;
-		match self.read_journal(scope, &reader, target_run, range).await? {
+		match self
+			.read_journal(outside, scope, &reader, target_run, range)
+			.await?
+		{
 			Stored::Archived(current) if current == archived => Ok(entries?
 				.iter()
 				.filter(|entry| (from..=through).contains(&entry.seq))
@@ -242,6 +255,7 @@ impl Store {
 	/// and read it unless it is archived.
 	async fn read_journal(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		reader: &Run,
 		target_run: Uuid,
@@ -274,6 +288,7 @@ impl Store {
 			.value;
 		}
 		let mut access = crate::apps::identity::services::execution::access_for_run(
+			outside,
 			self,
 			&reader.metadata(),
 			true,
@@ -328,29 +343,6 @@ impl Store {
 
 pub(crate) const EVENTS: &str = "run_context_events";
 
-/// The state of a journal whose events have left PostgreSQL, and `None` while it
-/// has them. The journal row stays locked until the transaction ends.
-pub(crate) async fn removed_state(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	run: Uuid,
-) -> Result<Option<JournalState>> {
-	use crate::database::lock_order::{self, LockKey, LockResource};
-	let state: Option<JournalState> = lock_order::late::scalar_optional(
-		tx,
-		LockResource::RunContextJournals,
-		vec![LockKey::Uuid(run)],
-		LockMode::Share,
-		// orm-query-exception: `lock_order` adds the row lock to this query
-		Query::select()
-			.column(Alias::new("journal_state"))
-			.from(Alias::new("run_context_journals"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.to_owned(),
-	)
-	.await?;
-	Ok(state.filter(|state| !matches!(state, JournalState::Active | JournalState::Closed)))
-}
-
 /// Whether the Run was told that memory it had used was deleted. The answer stays
 /// known after the events have left PostgreSQL.
 pub(crate) async fn has_memory_notice(
@@ -368,6 +360,13 @@ pub(crate) async fn has_memory_notice(
 	if kept.is_some_and(|summary| summary.0["memory_notice_received"] == true) {
 		return Ok(true);
 	}
+	has_notice_event(tx, run).await
+}
+
+pub(crate) async fn has_notice_event(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+) -> Result<bool> {
 	let notice = native::query(
 		&Query::select()
 			.column(Alias::new("seq"))
@@ -617,18 +616,19 @@ impl Store {
 	/// Original journal entries of `run` with `from <= seq <= through`, in order.
 	pub(crate) async fn context_journal(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: Uuid,
 		from: u64,
 		through: u64,
 	) -> Result<Vec<HistoryEntry>> {
-		let mut tx = self.pool.begin(scope).await?;
-		let entries = Self::context_journal_in(&mut *tx, run, from, through).await?;
+		let mut tx = self.pool.begin_with(outside, scope).await?;
+		let entries = Self::context_journal_in(&mut **tx, run, from, through).await?;
 		tx.commit().await?;
 		Ok(entries)
 	}
 
-	async fn context_journal_in(
+	pub(super) async fn context_journal_in(
 		executor: &mut dyn reinhardt::db::backends::TransactionExecutor,
 		run: Uuid,
 		from: u64,

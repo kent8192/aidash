@@ -94,9 +94,11 @@ pub async fn output_file(
 		provenance: json!({"kind":kind,"area_id":area.id}),
 	})
 }
-/// Current authority to invoke the Run's bound operation `name` with `input`,
-/// narrowed by its Binding. The admitted definition must be unchanged.
-async fn admit(
+/// The same admission a bound tool call passes before dispatch: current
+/// settings, the Run's Binding, the pin and the definition digest, then
+/// `tool.invoke` with the Binding's narrowing applied. A Live preview start
+/// must pass it exactly as a Shell operation does (ADR 0034).
+pub async fn admit_tool(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	name: &str,
@@ -134,18 +136,6 @@ async fn admit(
 		.await?;
 	Ok(input)
 }
-/// The same admission a bound tool call passes before dispatch: current
-/// settings, the Run's Binding, the pin and the definition digest, then
-/// `tool.invoke` with the Binding's narrowing applied. A Live preview start
-/// must pass it exactly as a Shell operation does (ADR 0034).
-pub async fn admit_tool(
-	scope: &mut dyn FileScopePort,
-	run: &RunMetadata,
-	name: &str,
-	input: Value,
-) -> Result<Value> {
-	admit(scope, run, name, input).await
-}
 
 pub async fn invoke(
 	scope: &mut dyn FileScopePort,
@@ -162,7 +152,7 @@ pub async fn invoke(
 	}
 	let scratch_run =
 		aidash_domain::tool::concurrency::pod_file_call(name, &input).then_some(run.id);
-	let input = admit(scope, run, name, input)
+	let input = admit_tool(scope, run, name, input)
 		.await
 		.map_err(scratch_check(scratch_run, "tool admission failed"))?;
 	let mut area = scope
@@ -199,23 +189,17 @@ pub async fn invoke(
 			return Ok(Invocation::Complete(envelope(scope, &area, key, value)?));
 		}
 	}
-	let pod = if scratch || POD_TOOLS.contains(&name) {
-		scope.pod(run).await.map_err(scratch_check(
+	if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
+		let Some(pod) = scope.pod(run).await.map_err(scratch_check(
 			scratch_run,
 			"Execution Pod access was denied",
 		))?
-	} else {
-		None
-	};
-	if pod.is_none() && (scratch || POD_TOOLS.contains(&name)) {
-		return Err(PodFault::RuntimeUnavailable {
-			gap: RuntimeGap::NoExecutionPods,
-		}
-		.into());
-	}
-	if let Some(pod) = pod.as_ref()
-		&& aidash_domain::tool::concurrency::pod_file_call(name, &input)
-	{
+		else {
+			return Err(PodFault::RuntimeUnavailable {
+				gap: RuntimeGap::NoExecutionPods,
+			}
+			.into());
+		};
 		let prepared = prepare_pod_file(scope, run, &area, name, &input).await?;
 		return match prepared {
 			Prepared::Replay(value) => {
@@ -225,7 +209,7 @@ pub async fn invoke(
 				operation,
 				access: PodFileAccess {
 					area,
-					pod: pod.clone(),
+					pod,
 					run_id: run.id,
 					policy_revision: scope.policy_revision(),
 				},
@@ -233,55 +217,14 @@ pub async fn invoke(
 			}))),
 		};
 	}
-	let result = match (name, pod.as_ref()) {
-		("process_list", Some(pod)) => {
-			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
-				operation: PodFile::ProcessList,
-				access: PodFileAccess {
-					area,
-					pod: pod.clone(),
-					run_id: run.id,
-					policy_revision: scope.policy_revision(),
-				},
-				input,
-			})));
-		}
-		("process_log", Some(pod)) => {
-			let log_input = parse(input.clone())?;
-			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
-				operation: PodFile::ProcessLog(log_input),
-				access: PodFileAccess {
-					area,
-					pod: pod.clone(),
-					run_id: run.id,
-					policy_revision: scope.policy_revision(),
-				},
-				input,
-			})));
-		}
-		("process_stop", Some(pod)) => {
-			let stop_input = parse(input.clone())?;
-			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
-				operation: PodFile::ProcessStop(stop_input),
-				access: PodFileAccess {
-					area,
-					pod: pod.clone(),
-					run_id: run.id,
-					policy_revision: scope.policy_revision(),
-				},
-				input,
-			})));
-		}
-		_ => match dispatch(scope, run, name, &mut area, legacy_input(name, input), key).await? {
-			Dispatched::Done(result) => result,
-			Dispatched::DrawPage => return Ok(Invocation::DrawPage),
-			Dispatched::Read(query) => return Ok(Invocation::Read(query)),
-		},
+	let result = match dispatch(scope, run, name, &mut area, legacy_input(name, input), key).await?
+	{
+		Dispatched::Done(result) => result,
+		Dispatched::DrawPage => return Ok(Invocation::DrawPage),
+		Dispatched::Read(query) => return Ok(Invocation::Read(query)),
 	};
 	Ok(Invocation::Complete(envelope(scope, &area, key, result)?))
 }
-/// Tools that exist only with Execution Pods (#745).
-const POD_TOOLS: &[&str] = &["apply_patch", "process_list", "process_log", "process_stop"];
 /// The fields a caller left null are absent.
 fn without_nulls(mut input: Value) -> Value {
 	if let Some(object) = input.as_object_mut() {
@@ -392,7 +335,7 @@ impl PodFileAccess {
 		if scope.policy_revision() != self.policy_revision {
 			return Err(scratch_policy_changed(run.id, name));
 		}
-		admit(scope, run, name, input)
+		admit_tool(scope, run, name, input)
 			.await
 			.map_err(scratch_check(Some(run.id), "tool admission failed"))?;
 		let area = scope.for_run(run).await.map_err(scratch_check(
@@ -520,7 +463,10 @@ async fn prepare_pod_file(
 				held,
 			}
 		}
-		_ => unreachable!("Scratch Space file tool"),
+		"process_list" => PodFile::ProcessList,
+		"process_log" => PodFile::ProcessLog(parse(input.clone())?),
+		"process_stop" => PodFile::ProcessStop(parse(input.clone())?),
+		_ => unreachable!("Execution Pod tool"),
 	}))
 }
 
@@ -596,7 +542,7 @@ impl DeferredPodFile {
 					None => {
 						let volume = pod_files::volume(outside, pod).await?;
 						match claims
-							.record_volume(key, &digest, pending.claim, volume)
+							.record_volume(outside, key, &digest, pending.claim, volume)
 							.await?
 						{
 							ClaimVolume::Recorded(volume) => (volume, false),
@@ -860,10 +806,6 @@ async fn dispatch(
 			.execute(Action::Outbound, area, input, key)
 			.await?
 			.into(),
-		"skill_list" | "skill_load" | "skill_read" => scope
-			.execute(Action::Skill(name), area, input, key)
-			.await?
-			.into(),
 		"shell_poll" | "shell_cancel" | "python_poll" | "python_cancel" | "document_poll"
 		| "document_cancel" => scope
 			.execute(
@@ -907,7 +849,7 @@ async fn dispatch(
 			if !matches!(input.representation, Representation::PageImage) {
 				return Err(PodFault::AttachmentNeedsPageImage.into());
 			}
-			admit(
+			admit_tool(
 				scope,
 				run,
 				"thread_read",

@@ -1,4 +1,5 @@
 //! Native journal statements retain row locks, database clock, conditional dispatch and attempt fences.
+pub(crate) use crate::database::leased_settlement::retry_settlement as run_settlement;
 use crate::database::leased_settlement::{
 	self, CommitOutcome, SettlementDeadline, SettlementError, SettlementPolicy,
 };
@@ -9,18 +10,6 @@ pub(crate) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_PO
 /// is short because the search still holds the grant that authorizes the answer.
 const SAVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub(crate) async fn run_settlement<T, Attempt, Fut>(
-	stage: &'static str,
-	policy: SettlementPolicy,
-	attempt: Attempt,
-) -> std::result::Result<T, SettlementError>
-where
-	Attempt: FnMut(SettlementDeadline) -> Fut,
-	Fut: std::future::Future<Output = NativeResult<T>>,
-{
-	leased_settlement::retry_settlement(stage, policy, attempt).await
-}
-
 use aidash_application::{
 	OutsideTx, Result,
 	outside_tx::Within,
@@ -30,7 +19,7 @@ use aidash_domain::semantic::{
 	Failure,
 	remote::{
 		Operation, Receipt, SourceRead,
-		journal::{Attempt, Record as State},
+		journal::{Attempt, OperationState, Record as State, RemoteAttempt},
 	},
 };
 use async_trait::async_trait;
@@ -57,7 +46,7 @@ pub(crate) struct Record {
 	pub admission_id: Uuid,
 	pub digest: String,
 	pub binding: Value,
-	pub state: String,
+	pub state: OperationState,
 	pub cycle: i32,
 	pub failures: i32,
 	pub attempt_id: Option<Uuid>,
@@ -140,19 +129,14 @@ impl Repository<'_> {
 		self
 	}
 }
-pub(crate) enum Transaction<'a> {
-	Borrowed(&'a mut crate::database::native::Transaction),
-}
 pub(crate) struct Scope<'a> {
 	pub(crate) store: &'a Store,
-	pub(crate) transaction: Transaction<'a>,
+	pub(crate) transaction: &'a mut crate::database::native::Transaction,
 	pub(crate) deadline: Option<SettlementDeadline>,
 }
 impl Scope<'_> {
 	fn connection(&mut self) -> &mut crate::database::native::Transaction {
-		match &mut self.transaction {
-			Transaction::Borrowed(tx) => tx,
-		}
+		self.transaction
 	}
 }
 #[async_trait]
@@ -183,7 +167,7 @@ impl JournalRepository for Repository<'_> {
 					Box::pin(async move {
 						let mut scope = Scope {
 							store,
-							transaction: Transaction::Borrowed(tx),
+							transaction: tx,
 							deadline: Some(deadline),
 						};
 						work(&mut scope, PhantomData)
@@ -208,11 +192,9 @@ impl JournalRepository for Repository<'_> {
 				})
 		})
 	}
-	async fn bound(&self, id: Uuid) -> Result<State> {
-		let result: NativeResult<Record> = run_settlement(
-			"remote_journal_bound",
-			SETTLE_POLICY,
-			|deadline| async move {
+	async fn bound(&self, outside: &mut aidash_application::OutsideTx, id: Uuid) -> Result<State> {
+		let result: NativeResult<Record> =
+			leased_settlement::settle!("remote_journal_bound", SETTLE_POLICY, |deadline| async {
 				if deadline.remaining_lock_timeout().is_none() {
 					return Err(NativeError::SweepBusy("remote_journal_bound"));
 				}
@@ -225,23 +207,26 @@ impl JournalRepository for Repository<'_> {
 					)
 					.to_owned()))
 				.bind(id)
-				.fetch_optional(store.pool.in_scope(&self.scope))
+				.fetch_optional(store.pool.in_scope_with(outside, &self.scope))
 				.await?
 				.ok_or(NativeError::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::NotVisible,
 				))?;
 				Ok(record)
-			},
-		)
-		.await
-		.map_err(SettlementError::into_error);
+			},)
+			.map_err(SettlementError::into_error);
 		result.map(Into::into).map_err(Into::into)
 	}
-	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()> {
-		let result: NativeResult<()> = run_settlement(
+	async fn expire_cached(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		fence: i64,
+	) -> Result<()> {
+		let result: NativeResult<()> = leased_settlement::settle!(
 			"remote_journal_expire_cached",
 			SETTLE_POLICY,
-			|deadline| async move {
+			|deadline| async {
 				if deadline.remaining_lock_timeout().is_none() {
 					return Err(NativeError::SweepBusy("remote_journal_expire_cached"));
 				}
@@ -251,7 +236,7 @@ impl JournalRepository for Repository<'_> {
 					crate::database::native::query(
 						&Query::update()
 							.table(a("semantic_remote_operations"))
-							.value(a("state"), "PENDING")
+							.value(a("state"), OperationState::Pending.as_str())
 							.value_expr(a("receipt"), Expr::cust("NULL"))
 							.and_where(SimpleExpr::CustomWithExpr(
 								"(id=? AND fence=? AND state='READY')".to_owned(),
@@ -262,13 +247,12 @@ impl JournalRepository for Repository<'_> {
 							))
 							.to_string(PostgresQueryBuilder),
 					)
-					.execute(store.pool.in_scope(&self.scope))
+					.execute(store.pool.in_scope_with(outside, &self.scope))
 					.await?
 				};
 				Ok(())
 			},
 		)
-		.await
 		.map_err(SettlementError::into_error);
 		result.map_err(Into::into)
 	}
@@ -447,12 +431,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_attempts"))
-						.value_expr(
-							a("state"),
-							Expr::cust(
-								"CASE WHEN state = 'RESERVING' THEN 'ABORTED' ELSE 'UNCERTAIN' END",
-							),
-						)
+						.value_expr(a("state"), interrupted_attempt())
 						.and_where(SimpleExpr::CustomWithExpr(
 							"(id=? AND state IN ('RESERVING','DISPATCHED'))".to_owned(),
 							vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -472,14 +451,14 @@ impl JournalScope for Scope<'_> {
 		id: Uuid,
 		failures: i32,
 		delay: Option<i64>,
-		state: &str,
+		state: OperationState,
 		error: &str,
 	) -> Result<()> {
 		let result: NativeResult<()> = async {
 			let tx = self.connection();
 			{
 				let query_bind_1 = id;
-				let query_bind_2 = state;
+				let query_bind_2 = state.as_str();
 				let query_bind_3 = delay.map(|s| s as f64);
 				let query_bind_4 = error;
 				crate::database::native::query(
@@ -537,7 +516,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_operations"))
-						.value(a("state"), "ACTIVE")
+						.value(a("state"), OperationState::Active.as_str())
 						.value(a("fence"), attempt.fence)
 						.value_expr(
 							a("attempt_id"),
@@ -581,7 +560,7 @@ impl JournalScope for Scope<'_> {
 								))
 								.expr(Expr::value(attempt.fence))
 								.expr(Expr::value(record.cycle))
-								.expr(Expr::value("RESERVING"))
+								.expr(Expr::value(RemoteAttempt::Reserving.as_str()))
 								.expr(crate::database::scope::tenant())
 								.to_owned(),
 						)
@@ -645,7 +624,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_attempts"))
-						.value(a("state"), "DISPATCHED")
+						.value(a("state"), RemoteAttempt::Dispatched.as_str())
 						.value_expr(
 							a("reservations"),
 							SimpleExpr::CustomWithExpr(
@@ -721,7 +700,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_operations"))
-						.value(a("state"), "READY")
+						.value(a("state"), OperationState::Ready.as_str())
 						.value(a("corpus_digest"), corpus_digest)
 						.value_expr(
 							a("receipt"),
@@ -756,7 +735,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_attempts"))
-						.value(a("state"), "COMPLETED")
+						.value(a("state"), RemoteAttempt::Completed.as_str())
 						.value_expr(a("completed_at"), Expr::cust("CLOCK_TIMESTAMP()"))
 						.and_where(reinhardt::query::SimpleExpr::from(Expr::col(a("id"))).eq(
 							SimpleExpr::CustomWithExpr(
@@ -779,7 +758,7 @@ impl JournalScope for Scope<'_> {
 		record: &State,
 		failures: i32,
 		delay: Option<i64>,
-		state: &str,
+		state: OperationState,
 		error: &str,
 	) -> Result<()> {
 		let result: NativeResult<()> = async {
@@ -791,7 +770,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_operations"))
-						.value(a("state"), state)
+						.value(a("state"), state.as_str())
 						.value(a("failures"), failures)
 						.value_expr(
 							a("error"),
@@ -833,12 +812,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_attempts"))
-						.value_expr(
-							a("state"),
-							Expr::cust(
-								"CASE WHEN state='RESERVING' THEN 'ABORTED' ELSE 'UNCERTAIN' END",
-							),
-						)
+						.value_expr(a("state"), interrupted_attempt())
 						.value_expr(
 							a("error"),
 							SimpleExpr::CustomWithExpr(
@@ -910,7 +884,7 @@ impl JournalScope for Scope<'_> {
 							a("cycle"),
 							Expr::col(a("cycle")).add(reinhardt::query::Expr::value(1)),
 						)
-						.value(a("state"), "PENDING")
+						.value(a("state"), OperationState::Pending.as_str())
 						.value(a("failures"), 0)
 						.value_expr(a("next_attempt"), Expr::cust("NULL"))
 						.value_expr(a("lease_until"), Expr::cust("NULL"))
@@ -932,13 +906,20 @@ impl JournalScope for Scope<'_> {
 		result.map_err(Into::into)
 	}
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()> {
-		let store = self.store;
-		match &mut self.transaction {
-			Transaction::Borrowed(tx) => store.event(tx, Some(thread), kind, data).await,
-		}
-		.map(|_| ())
-		.map_err(Into::into)
+		self.store
+			.event(self.transaction, Some(thread), kind, data)
+			.await
+			.map(|_| ())
+			.map_err(Into::into)
 	}
 }
-#[cfg(test)]
-mod tests;
+fn interrupted_attempt() -> reinhardt::query::SimpleExpr {
+	use aidash_domain::semantic::remote::journal::RemoteAttempt::{Dispatched, Reserving};
+	Expr::case()
+		.when(
+			Expr::col(a("state")).eq(Reserving.as_str()),
+			Expr::value(Reserving.interrupted().as_str()),
+		)
+		.else_result(Expr::value(Dispatched.interrupted().as_str()))
+		.into()
+}

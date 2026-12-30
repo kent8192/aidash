@@ -242,7 +242,34 @@ pub(crate) async fn after_runs(tx: &mut dyn TransactionExecutor, task: &Task) ->
 	)
 	.await?;
 	wakes(tx, task.id).await?;
-	super::super::task_pods::lock_for_finalization(tx, task).await
+	super::super::task_pods::lock_for_finalization(tx, task).await?;
+	super::super::tools::script::settlement::task_ended(tx, task.id).await
+}
+
+pub(super) async fn receiving_completion_pending(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+) -> Result<bool> {
+	// orm-query-exception: subquery ties the frozen Run to this exact receiving Thread.
+	let admission = Query::select()
+		.column("incoming_admission")
+		.from("threads")
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.to_owned();
+	let pending = Query::select()
+		.column("id")
+		.from("task_executions")
+		.and_where(Expr::col("id").in_subquery(admission))
+		.and_where(Expr::cust("context->'final_settlement' IS NOT NULL"))
+		.and_where(Expr::cust("context->'final_completion' IS NOT NULL"))
+		.to_owned();
+	native::query_scalar(
+		&Query::select()
+			.expr(Expr::exists(pending))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(tx)
+	.await
 }
 
 /// A new Task's conducted Thread must stay open until the insert commits.

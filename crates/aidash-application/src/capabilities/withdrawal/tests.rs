@@ -1,5 +1,6 @@
 use super::*;
 use crate::Error;
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::capabilities::operations::withdrawal::{Change, Snapshot};
 use async_trait::async_trait;
 use futures_util::FutureExt;
@@ -41,7 +42,7 @@ fn repository() -> Repository {
 			digest: "immutable-intent".into(),
 			runner_instance: Some("original-runner".into()),
 			kind: "shell".into(),
-			state: "running".into(),
+			state: OperationState::Running,
 			result: json!({}),
 			epoch: 8,
 			generation: 3,
@@ -87,7 +88,7 @@ impl OperationWithdrawalRepository for Repository {
 	) -> Result<Option<Snapshot>> {
 		let scope = self.lock_scope(area, operation)?;
 		let snapshot = scope.snapshot();
-		match plan_withdrawal(&snapshot) {
+		match plan_withdrawal(&snapshot)? {
 			WithdrawalPlan::Skip => Ok(None),
 			WithdrawalPlan::Commit(change) => {
 				scope.commit(change).await?;
@@ -109,7 +110,7 @@ impl OperationWithdrawalRepository for Repository {
 		let scope = self.lock_scope(area, operation)?;
 		let settled = scope.snapshot();
 		let stop = WriterStop::from_reply(reply);
-		if let Some(change) = withdrawal_outcome(&settled, reply, stop) {
+		if let Some(change) = withdrawal_outcome(&settled, reply, stop)? {
 			scope.commit(change).await?;
 		}
 		Ok(())
@@ -144,7 +145,7 @@ impl OperationWithdrawalRepository for Repository {
 	) -> Result<()> {
 		let scope = self.lock_scope(area, operation)?;
 		let current = scope.snapshot();
-		match captured_stop_outcome(expected, &current, stop) {
+		match captured_stop_outcome(expected, &current, stop)? {
 			Some(change) => scope.commit(change).await,
 			None => scope.finish_read().await,
 		}
@@ -180,7 +181,7 @@ impl OperationWithdrawalRepository for Repository {
 				return Err(Error::Internal("cancel fault".into()));
 			}
 			if let Some(settled) = state.settled_by_the_sweep {
-				state.snapshot.state = settled.into();
+				state.snapshot.state = settled.parse().unwrap();
 			}
 			state.pending
 		};
@@ -208,7 +209,7 @@ impl Scope {
 			if state.failure == Some("commit") {
 				return Err(Error::Internal("commit fault".into()));
 			}
-			state.snapshot.state = change.state.clone();
+			state.snapshot.state = change.state;
 			state.snapshot.result = change.result.clone();
 			if let Some(area) = change.area_state {
 				state.snapshot.area_state = area.into();
@@ -251,7 +252,7 @@ async fn a_dispatched_operation_is_marked_before_the_runner_is_asked_and_the_sto
 ) {
 	{
 		let mut state = repository.0.lock().unwrap();
-		state.snapshot.state = status.into();
+		state.snapshot.state = status.parse().unwrap();
 		state.stopped = stopped;
 	}
 	withdraw(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
@@ -273,7 +274,7 @@ async fn a_dispatched_operation_is_marked_before_the_runner_is_asked_and_the_sto
 	assert_eq!(state.open_when_asked, if remote { vec![0] } else { vec![] });
 	let change = state.committed.last().unwrap();
 	assert_eq!(
-		change.state,
+		change.state.as_str(),
 		if stopped { "withdrawn" } else { "cancelling" }
 	);
 	assert_eq!(change.result["effects_may_have_occurred"], remote);
@@ -297,7 +298,7 @@ async fn external_agent_withdrawal_keeps_incomplete_history_metadata(repository:
 		.unwrap();
 	let state = repository.0.lock().unwrap();
 	let change = state.committed.last().unwrap();
-	assert_eq!(change.state, "withdrawn");
+	assert_eq!(change.state.as_str(), "withdrawn");
 	assert_eq!(change.result["history_truncated"], true);
 	assert_eq!(change.result["history_recovery"], "partial");
 	assert_eq!(change.result["recovered_exchange_id"], json!(recovered));
@@ -311,7 +312,7 @@ async fn reloaded_terminal_state_drops_the_transaction_without_cancel_or_commit(
 	repository: Repository,
 	#[case] status: &str,
 ) {
-	repository.0.lock().unwrap().snapshot.state = status.into();
+	repository.0.lock().unwrap().snapshot.state = status.parse().unwrap();
 	withdraw(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
 		.await
 		.unwrap();
@@ -353,7 +354,7 @@ async fn an_unreachable_runner_leaves_the_operation_marked_withdrawn(repository:
 	let [marker] = state.committed.as_slice() else {
 		panic!("one commit, the marker");
 	};
-	assert_eq!(marker.state, "cancelling");
+	assert_eq!(marker.state.as_str(), "cancelling");
 	assert_eq!(marker.result["error"], "AUTHORITY_WITHDRAWN");
 	assert_eq!(marker.result["termination_confirmed"], false);
 	assert_eq!(marker.result["effects_may_have_occurred"], true);
@@ -382,7 +383,7 @@ async fn a_retry_asks_the_runner_again_without_marking_the_operation_twice(repos
 		vec!["lock", "drop", "cancel", "lock", "commit", "drop"]
 	);
 	let outcome = state.committed.last().unwrap();
-	assert_eq!(outcome.state, "withdrawn");
+	assert_eq!(outcome.state.as_str(), "withdrawn");
 	assert_eq!(outcome.area_state, Some("active"));
 	assert_eq!(state.committed.len(), 2, "the marker and the outcome");
 }
@@ -401,7 +402,7 @@ async fn an_operation_the_sweep_ended_meanwhile_keeps_its_outcome(repository: Re
 		vec!["lock", "commit", "drop", "cancel", "lock", "drop"]
 	);
 	assert_eq!(state.committed.len(), 1, "only the marker");
-	assert_eq!(state.snapshot.state, "completed");
+	assert_eq!(state.snapshot.state.as_str(), "completed");
 }
 #[rstest]
 fn cancellation_during_runner_io_leaves_the_marker_and_nothing_else(repository: Repository) {
@@ -417,7 +418,7 @@ fn cancellation_during_runner_io_leaves_the_marker_and_nothing_else(repository: 
 	let [marker] = state.committed.as_slice() else {
 		panic!("one commit, the marker");
 	};
-	assert_eq!(marker.state, "cancelling");
+	assert_eq!(marker.state.as_str(), "cancelling");
 }
 
 #[rstest]
@@ -433,7 +434,7 @@ async fn captured_terminal_writer_preserves_saved_outcome(
 	let original = json!({"stdout":"saved output", "error":"saved error", "runner_acknowledged":true, "effects_may_have_occurred":true, "termination_confirmed":false});
 	{
 		let mut state = repository.0.lock().unwrap();
-		state.snapshot.state = status.into();
+		state.snapshot.state = status.parse().unwrap();
 		state.snapshot.result = original.clone();
 		state.stopped = stopped;
 	}
@@ -442,7 +443,7 @@ async fn captured_terminal_writer_preserves_saved_outcome(
 		.unwrap();
 	let state = repository.0.lock().unwrap();
 	let change = state.committed.last().unwrap();
-	assert_eq!(change.state, status);
+	assert_eq!(change.state.as_str(), status);
 	assert!(change.area_state.is_none());
 	let mut expected = original;
 	expected["termination_confirmed"] = json!(stopped);
@@ -457,7 +458,7 @@ async fn a_saved_terminal_stop_schedules_missing_output_ack_without_repeating_ca
 ) {
 	{
 		let mut state = repository.0.lock().unwrap();
-		state.snapshot.state = "uncertain".into();
+		state.snapshot.state = OperationState::Uncertain;
 		state.snapshot.result = json!({"termination_confirmed":true,"stdout":"retained"});
 	}
 	run_stop(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
@@ -466,7 +467,7 @@ async fn a_saved_terminal_stop_schedules_missing_output_ack_without_repeating_ca
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.calls, vec!["lock", "commit", "drop"]);
 	let change = state.committed.last().unwrap();
-	assert_eq!(change.state, "uncertain");
+	assert_eq!(change.state.as_str(), "uncertain");
 	assert_eq!(
 		change.result,
 		json!({"termination_confirmed":true,"runner_acknowledged":false,"stdout":"retained"})
@@ -490,7 +491,7 @@ async fn a_withdrawn_pending_operation_ends_on_what_the_runner_proved(
 ) {
 	{
 		let mut state = repository.0.lock().unwrap();
-		state.snapshot.state = "submitted".into();
+		state.snapshot.state = OperationState::Submitted;
 		state.snapshot.result = json!({"dispatch_pending":true});
 		state.reply = Some(reply);
 	}
@@ -505,7 +506,7 @@ async fn a_withdrawn_pending_operation_ends_on_what_the_runner_proved(
 		)]
 	);
 	let change = state.committed.last().unwrap();
-	assert_eq!(change.state, status);
+	assert_eq!(change.state.as_str(), status);
 	assert_eq!(change.result["effects_may_have_occurred"], effects);
 	assert_eq!(change.area_state, area);
 }
@@ -523,7 +524,7 @@ async fn a_captured_pending_operation_ends_on_what_the_runner_proved(
 ) {
 	{
 		let mut state = repository.0.lock().unwrap();
-		state.snapshot.state = "cancelling".into();
+		state.snapshot.state = OperationState::Cancelling;
 		state.snapshot.result = json!({"dispatch_pending":true});
 		state.reply = Some(reply);
 	}
@@ -538,7 +539,7 @@ async fn a_captured_pending_operation_ends_on_what_the_runner_proved(
 		)]
 	);
 	let change = state.committed.last().unwrap();
-	assert_eq!(change.state, status);
+	assert_eq!(change.state.as_str(), status);
 	assert_eq!(change.result["effects_may_have_occurred"], effects);
 	assert_eq!(change.area_state, area);
 }
@@ -569,7 +570,7 @@ async fn a_captured_pod_writer_is_stopped_through_the_pod(
 		state.snapshot.pod = true;
 		state.snapshot.runner_instance = None;
 		state.snapshot.epoch = -1;
-		state.snapshot.state = status.into();
+		state.snapshot.state = status.parse().unwrap();
 		// An uncertain row the sweep left behind carries no ACK flag.
 		state.snapshot.result = json!({"termination_confirmed":false});
 		state.stopped = stopped;
@@ -596,6 +597,6 @@ async fn captured_writer_does_not_overwrite_a_concurrent_completion(repository: 
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
-	assert_eq!(state.snapshot.state, "completed");
+	assert_eq!(state.snapshot.state.as_str(), "completed");
 	assert!(state.committed.is_empty());
 }

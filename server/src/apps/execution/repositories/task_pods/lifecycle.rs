@@ -536,6 +536,9 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 		)
 		.await?;
 	checkpoints.sort_by_key(|c| c.position);
+	let mut layer = layer;
+	let mut pod = pod;
+	heartbeat::overlay(tx, pod.as_mut_slice(), std::slice::from_mut(&mut layer)).await?;
 	Ok(Some(Rows {
 		layer,
 		pod,
@@ -570,18 +573,10 @@ pub(super) async fn load_for_purge(
 		Some("id"),
 	)
 	.await?;
-	let mut pods_by_layer = std::collections::BTreeMap::<Uuid, TaskPod>::new();
-	let mut warm_pods = Vec::new();
-	for pod in pods.drain(..) {
-		match pod.layer_id {
-			Some(layer_id) => {
-				pods_by_layer.insert(layer_id, pod);
-			}
-			None => warm_pods.push(pod),
-		}
-	}
 	if layer_ids.is_empty() {
-		return Ok((Vec::new(), warm_pods));
+		pods.retain(|p| p.layer_id.is_none());
+		heartbeat::overlay(tx, &mut pods, &mut []).await?;
+		return Ok((Vec::new(), pods));
 	}
 	let sorted = crate::database::lock_order::SortedIds::new(layer_ids.iter().copied());
 	let layers: Vec<TaskLayer> = crate::database::lock_order::queries::query_all_models(
@@ -646,6 +641,18 @@ pub(super) async fn load_for_purge(
 			.or_default()
 			.push(checkpoint);
 	}
+	let mut layers = layers;
+	heartbeat::overlay(tx, &mut pods, &mut layers).await?;
+	let mut pods_by_layer = std::collections::BTreeMap::<Uuid, TaskPod>::new();
+	let mut warm_pods = Vec::new();
+	for pod in pods {
+		match pod.layer_id {
+			Some(layer_id) => {
+				pods_by_layer.insert(layer_id, pod);
+			}
+			None => warm_pods.push(pod),
+		}
+	}
 	let rows = layers
 		.into_iter()
 		.map(|layer| {
@@ -672,6 +679,8 @@ pub(super) async fn apply_warm_row(
 ) -> Result<Option<TaskPod>> {
 	let now = clock(now);
 	let pod_id = row.id;
+	let mut row = row;
+	heartbeat::recheck(tx, &mut row, None, now).await?;
 	let before = pod_of(&row)?;
 	let (pod, commands, ignored) = before.next_warm(observation, now);
 	if let Some(why) = ignored {
@@ -765,6 +774,14 @@ async fn store(
 		rows.layer.last_active_at = rows.layer.last_active_at.max(now);
 	}
 	write_layer(&mut rows.layer, slot)?;
+	// Its Pod wrote the whole patch before it got ready.
+	if slot
+		.pod
+		.as_ref()
+		.is_some_and(|pod| pod.state == PodState::Running)
+	{
+		boot_patch::mark(&mut rows.layer, true)?;
+	}
 	TaskLayer::objects()
 		.save_with_executor(&mut *tx, &rows.layer)
 		.await
@@ -947,7 +964,25 @@ pub(crate) async fn apply_rows(
 	now: DateTime<Utc>,
 ) -> Result<Applied> {
 	let now = clock(now);
+	let mut rows = rows;
+	if let Some(pod) = &mut rows.pod {
+		heartbeat::recheck(tx, pod, Some(&mut rows.layer), now).await?;
+	}
 	let slot = slot_of(&rows)?;
+	// Disposable judgment volumes must never enter the Fold pipeline.
+	let event = if rows.layer.judgment_source.is_some()
+		&& !rows.layer.task_ended
+		&& (matches!(event, Event::TaskEnded { .. })
+			|| (matches!(event, Event::Tick)
+				&& rows
+					.pod
+					.as_ref()
+					.is_none_or(|p| p.lease_expires_at.is_none_or(|at| at <= now))))
+	{
+		&Event::ThreadDeleted
+	} else {
+		event
+	};
 	let step = lifecycle::next(&slot, event, now).map_err(refused)?;
 	if let Some(why) = step.ignored {
 		count_ignored(
@@ -1122,6 +1157,21 @@ async fn carry_out(
 	Ok(rows)
 }
 
+/// Whether the outbox still holds this command of the Layer.
+async fn is_queued(
+	tx: &mut dyn TransactionExecutor,
+	layer: Uuid,
+	command: &Command,
+) -> Result<bool> {
+	let command = serde_json::to_value(command)?;
+	let queued = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?;
+	Ok(queued.iter().any(|row| row.command.0 == command))
+}
+
 /// Record a command for the outbox.
 async fn queue(
 	tx: &mut dyn TransactionExecutor,
@@ -1132,6 +1182,13 @@ async fn queue(
 	command: &Command,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	// Every poll reports a Pod that is still idle.
+	if matches!(command, Command::IdleStop { .. })
+		&& let Some(layer) = layer
+		&& is_queued(&mut *tx, layer.id, command).await?
+	{
+		return Ok(());
+	}
 	// Bind a volume deletion to the slot that emitted it before persisting
 	// it. A retry must never take its generation from a new Layer owner.
 	let mut payload = serde_json::to_value(command)?;
@@ -1153,6 +1210,7 @@ async fn queue(
 		.checkpoint_id(None)
 		.claim_token(None)
 		.claim_expires_at(None)
+		.refusal(None)
 		.finish();
 	TaskLayerCommand::objects()
 		.insert_with_executor(&mut *tx, &row)
@@ -1193,6 +1251,21 @@ impl Capture {
 			}),
 			task_generation,
 		}
+	}
+
+	/// Whether the archive may hold what a command wrote over other inputs. The
+	/// Runner reads the volume after these were fixed, and a Pod that started
+	/// since brought its base and patch. A command runs only on a Pod the server
+	/// saw run (#1731), so before that the archive at most lacks some of them.
+	pub(crate) fn overtaken(&self, rows: &Rows) -> bool {
+		let ran = rows.pod.as_ref().is_some_and(|pod| {
+			matches!(
+				PodState::parse(&pod.state),
+				Some(PodState::Running | PodState::Draining)
+			)
+		});
+		let now = Self::of(&rows.layer, self.task_generation);
+		ran && (self.base, self.inherited, &self.patch) != (now.base, now.inherited, &now.patch)
 	}
 }
 
@@ -1292,6 +1365,7 @@ async fn queue_materialize(
 		.checkpoint_id(Some(checkpoint))
 		.claim_token(None)
 		.claim_expires_at(None)
+		.refusal(None)
 		.finish();
 	TaskLayerCommand::objects()
 		.insert_with_executor(&mut *tx, &row)
@@ -1449,7 +1523,7 @@ pub(super) async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Opti
 	let tx = locked.tx();
 	let behavior = crate::database::sweep::active()
 		.then_some(crate::database::lock_order::NonBlocking::Nowait);
-	crate::database::lock_order::queries::query_optional_model(
+	let mut row: Option<TaskPod> = crate::database::lock_order::queries::query_optional_model(
 		&mut **tx,
 		crate::database::lock_order::LockResource::ExecutionTaskPods,
 		vec![crate::database::lock_order::LockKey::Uuid(pod_id)],
@@ -1463,7 +1537,9 @@ pub(super) async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Opti
 			.and_where(reinhardt::query::Expr::col("task_id").is_null())
 			.to_owned(),
 	)
-	.await
+	.await?;
+	heartbeat::overlay(&mut **tx, row.as_mut_slice(), &mut []).await?;
+	Ok(row)
 }
 
 async fn store_warm(
@@ -1487,15 +1563,7 @@ pub(crate) async fn apply_warm(
 	let Some(row) = load_warm(tx, pod_id).await? else {
 		return Ok(None);
 	};
-	let before = pod_of(&row)?;
-	let (pod, commands, ignored) = before.next_warm(observation, now);
-	if let Some(why) = ignored {
-		count_ignored(why, &Event::Tick, None, Some(pod_id));
-	}
-	if pod == before && commands.is_empty() {
-		return Ok(Some(row));
-	}
-	store_warm(tx, row, &pod, &commands, now).await
+	apply_warm_row(&mut **tx, row, observation, now).await
 }
 
 /// Retire a Warm Pod: it drains and is forgotten once it stopped.
@@ -1561,6 +1629,8 @@ pub(crate) async fn adopt_warm(
 	{
 		return Ok(false);
 	}
+	let mut row = row;
+	heartbeat::overlay(&mut **tx, std::slice::from_mut(&mut row), &mut []).await?;
 	rows.pod = Some(row);
 	Ok(true)
 }
@@ -1568,30 +1638,74 @@ pub(crate) async fn adopt_warm(
 /// The Runner acknowledged `EnsurePod` for `generation` of `layer_id`'s Pod:
 /// from now on its absence from a complete snapshot means it is gone
 /// once the Runner's `settled_at` passes this time.
+#[cfg(test)]
 pub(crate) async fn record_ensured(
 	tx: &mut Transaction,
 	layer_id: Uuid,
 	generation: NonZeroU64,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	record_ensured_with_claim(tx, layer_id, generation, None, None, now).await?;
+	Ok(())
+}
+
+/// Record `EnsurePod` acknowledgement and, when the Runner's receipt already
+/// names the mounted volume's `claim_uid`, record that claim on the Layer so
+/// child inheritance, Folds, and final saves do not treat the volume as
+/// unmounted while waiting for the next observation poll. Returns `true` when
+/// `claim_uid` was newly recorded.
+pub(crate) async fn record_ensured_with_claim(
+	tx: &mut Transaction,
+	layer_id: Uuid,
+	generation: NonZeroU64,
+	task_generation: Option<NonZeroU64>,
+	claim_uid: Option<&str>,
+	now: DateTime<Utc>,
+) -> Result<bool> {
 	let Some(mut rows) = load(tx, layer_id).await? else {
-		return Ok(());
+		return Ok(false);
 	};
+	let expected_generation = int(generation)?;
+	let now = clock(now);
+	let current_live = rows.pod.as_ref().is_some_and(|pod| {
+		pod.generation == expected_generation
+			&& PodState::parse(&pod.state).is_some_and(PodState::live)
+	});
+	if !current_live {
+		return Ok(false);
+	}
 	if let Some(pod) = rows.pod.as_mut()
-		&& pod.generation == int(generation)?
 		&& pod.ensured_at.is_none()
-		&& PodState::parse(&pod.state).is_some_and(PodState::live)
 	{
-		pod.ensured_at = Some(clock(now));
+		pod.ensured_at = Some(now);
 		TaskPod::objects()
 			.save_with_executor(&mut **tx, pod)
 			.await
 			.map_err(DbError::from)?;
 	}
-	Ok(())
+	let matching_task_generation = match task_generation {
+		Some(expected) => rows.layer.task_generation == int(expected)?,
+		None => true,
+	};
+	if let Some(claim) = claim_uid.filter(|claim| !claim.is_empty())
+		&& rows.layer.has_volume
+		&& rows.layer.claim_uid.is_none()
+		&& matching_task_generation
+	{
+		// A cached inventory must be strictly newer than the first record of
+		// this claim before it can prove its absence.
+		rows.layer.claim_uid = Some(claim.to_owned());
+		rows.layer.last_active_at = rows.layer.last_active_at.max(now);
+		TaskLayer::objects()
+			.save_with_executor(&mut **tx, &rows.layer)
+			.await
+			.map_err(DbError::from)?;
+		return Ok(true);
+	}
+	Ok(false)
 }
 
-/// `record_ensured` for a Warm Pod.
+/// Record the `EnsurePod` acknowledgement of a Warm Pod.
 pub(crate) async fn record_warm_ensured(
 	tx: &mut Transaction,
 	pod_id: Uuid,

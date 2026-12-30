@@ -103,18 +103,17 @@ async fn registration_refuses_a_copy_that_differs_from_the_definition(
 }
 
 #[rstest]
-#[case::fits(100, true)]
-#[case::over_the_skill_budget(4000, false)]
+#[case::small(100)]
+#[case::large(4000)]
 #[tokio::test]
-async fn deferred_registration_budgets_plugin_skills_like_any_direct_skill(
+async fn deferred_registration_admits_plugin_skills_without_skill_byte_caps(
 	validation: DefinitionValidation,
 	#[case] body: usize,
-	#[case] accepted: bool,
 ) {
 	let mut scope = scope_with_core();
 	let plugin = stored_plugin("acme-tools", &[("lint", &"y".repeat(body))]);
 	store(&mut scope, &plugin);
-	let exposure = json!({"version": "deferred@1", "skill_bytes": 2048});
+	let exposure = json!({"version": "deferred@1"});
 
 	let result = register_definition(
 		&mut scope,
@@ -124,11 +123,5 @@ async fn deferred_registration_budgets_plugin_skills_like_any_direct_skill(
 	)
 	.await;
 
-	assert_eq!(result.is_ok(), accepted, "{result:?}");
-	if let Err(error) = result {
-		assert!(
-			error.to_string().contains("skill_bytes budget of 2048"),
-			"{error}"
-		);
-	}
+	assert!(result.is_ok(), "{result:?}");
 }

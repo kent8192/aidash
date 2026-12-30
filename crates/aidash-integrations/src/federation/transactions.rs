@@ -4,7 +4,7 @@ use aidash_application::upstream::Service;
 use aidash_application::{Error, Result};
 use aidash_domain::federation::route::Route;
 use serde::{Serialize, de::DeserializeOwned};
-use std::{future::Future, time::Duration};
+use std::future::Future;
 
 impl HttpTransport {
 	/// Resolve the current enabled route inside the same ten-second deadline as
@@ -18,7 +18,7 @@ impl HttpTransport {
 		body: Option<&impl Serialize>,
 	) -> Result<T> {
 		let value = body.map(serde_json::to_value).transpose()?;
-		tokio::time::timeout(Duration::from_secs(10), async {
+		tokio::time::timeout(self.leaf_timeout(), async {
 			let route = route.await?;
 			let response = self.send(&route, method, path, value.as_ref()).await?;
 			let status = response.status();

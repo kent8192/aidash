@@ -4,12 +4,14 @@
 //! transaction however many Runs of a walk name it.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::harness::Harness;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+use common::native_application as fixture;
 use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 /// The `registry.read` decisions written so far, one count per resource.
 async fn registry_reads(f: &aidash_server::federation::Federation) -> Vec<(String, i64)> {
@@ -25,9 +27,7 @@ async fn registry_reads(f: &aidash_server::federation::Federation) -> Vec<(Strin
 #[rstest::rstest]
 #[tokio::test]
 async fn thread_live_runs_continue_to_an_older_paused_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -67,6 +67,14 @@ async fn thread_live_runs_continue_to_an_older_paused_run(
 		|update| {
 			update
 				.value(reinhardt::query::Alias::new("control"), "PAUSED")
+				.value_expr(
+					reinhardt::query::Alias::new("control_source"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+				)
 				.value_expr(
 					reinhardt::query::Alias::new("updated_at"),
 					reinhardt::query::Expr::cust("now() - interval '30 days'"),
@@ -132,9 +140,7 @@ async fn thread_live_runs_continue_to_an_older_paused_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_walk_over_two_runs_with_one_binding_decides_each_definition_once(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -172,20 +178,29 @@ async fn a_walk_over_two_runs_with_one_binding_decides_each_definition_once(
 		.await;
 		assert_eq!(status, 200, "{body}");
 	}
-	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
-	assert_eq!(runs.len(), 2);
-	let (read, reader) = (runs[0].id, runs[1].id);
-	// The second Run read the first, so reading the second walks both.
-	sqlx::query(
-		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
-		 VALUES ($1, 'acme', $2, 'run', $3)",
-	)
-	.bind(reader)
-	.bind(thread)
-	.bind(read)
-	.execute(f.store.pool.fixture_driver())
+	let runs = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
 	.await
 	.unwrap();
+	assert_eq!(runs.len(), 2);
+	let (read, reader) = (runs[0].id, runs[1].id);
+	// The second Run read the first, so reading the second walks both. The product records the
+	// delivery with the read; an undelivered read hides the Run's work (ADR 0221).
+	for statement in [
+		"INSERT INTO authorization_run_inputs (run_id, tenant, thread_id, resource_kind, resource_id, walk, created_at) \
+		 VALUES ($1, 'acme', $2, 'run', $3, 'producer', now())",
+		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
+		 VALUES ($1, 'acme', $2, 'run', $3)",
+	] {
+		sqlx::query(statement)
+			.bind(reader)
+			.bind(thread)
+			.bind(read)
+			.execute(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
 
 	let before = registry_reads(&f).await;
 	let (status, body) = common::request(
@@ -225,9 +240,7 @@ async fn a_walk_over_two_runs_with_one_binding_decides_each_definition_once(
 #[rstest::rstest]
 #[tokio::test]
 async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -262,17 +275,11 @@ async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
 		.collect();
 	let total: i64 = written.iter().map(|(_, count)| count).sum();
 	println!("BOUNDARY_DECISIONS={total} PER_RESOURCE={written:?}");
-	// 48 on the commit before #769 (46 after: the Decider is decided once, not twice).
-	// 54 with the Schedule tools (#557): 46 plus four default tools, two rows each.
-	// 56 with Node Drives (#1019): drive_search and deliverable_note replace the
-	// artifact tool, one more default tool.
-	// 58 with drive_copy (#1176), one more default tool.
-	// 60 with task_outcome (#1190), the required outcome declaration.
-	// 84 with the twelve built-in Skills (#1355): each seeded Skill adds one
-	// resource read twice per boundary, like every other definition.
+	// Each bound definition is read twice per boundary (#769), so the total grows
+	// only with the number of default tools and built-in Skills.
 	assert!(
-		total <= 84,
-		"a boundary writes no more than before: {total} {written:?}"
+		written.iter().all(|(_, count)| *count <= 2),
+		"a boundary reads each definition at most twice: {written:?}"
 	);
 	assert!(total > 0, "the boundary decided nothing");
 	common::cleanup(f, &url, &schema).await;
@@ -282,9 +289,7 @@ async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
 #[rstest::rstest]
 #[tokio::test]
 async fn state_decisions_stay_bounded_when_threads_and_runs_double(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -561,9 +566,7 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 #[rstest::rstest]
 #[tokio::test]
 async fn state_node_scope_empty_cursors_and_administrator_collections(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;

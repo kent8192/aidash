@@ -11,7 +11,8 @@ import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
-from bruno_contracts import inventory
+from bruno_catalog import object_without_duplicates, pack, read_json, unpack
+from bruno_contracts import CATALOG, inventory
 from workload_fixture import prepare_services, issuer_environment
 
 # The executable script uses a hyphen, so load its public evidence reducer explicitly.
@@ -140,7 +141,7 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "absent from native inventory"):
             EXPORT.project(saved, extra_operation, metadata)
         with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
-            json.loads('{"paths":{},"paths":{}}', object_pairs_hook=EXPORT.object_without_duplicates)
+            json.loads('{"paths":{},"paths":{}}', object_pairs_hook=object_without_duplicates)
 
     def test_known_addition_still_requires_the_exact_native_identity(self):
         path = "/api/tenants/{tenant}/nodes/{node}/default"
@@ -169,6 +170,29 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unannotated"):
             EXPORT.project(saved.replace("tenant-node-default", "unknown-default"), document, metadata)
 
+    def test_memory_typed_routes_never_fall_back_to_reviewed_transport_metadata(self):
+        committed = {(r["method"], r["path"]): r for r in unpack(read_json(CATALOG))}
+        for (method, path), (name, source) in EXPORT.MEMORY_TYPED.items():
+            with self.subTest(path=path, method=method):
+                actual = committed[method, path]
+                self.assertEqual((actual["name"], actual["source"]), (name, source))
+                self.assertTrue(actual["responses"]["200"]["schema"])
+                saved = f"[INFO] {path} {method} {name} -\n"
+                reviewed = [{"method": method, "path": path, "name": name, "source": source,
+                             "json": False, "uuid_parameters": [], "query_parameters": []}]
+                for metadata in ([], reviewed):
+                    with self.assertRaisesRegex(ValueError, "typed Memory operation missing"):
+                        EXPORT.project(saved, {"paths": {}}, metadata)
+                    doc = {"paths": {path: {method.lower(): {"operationId": name, "responses": {}}}}}
+                    with self.assertRaisesRegex(ValueError, "typed Memory response missing"):
+                        EXPORT.project(saved, doc, metadata)
+                    doc["paths"][path][method.lower()]["responses"]["200"] = {
+                        "content": {"application/json": {"schema": {"type": "object"}}}
+                    }
+                    route, = EXPORT.project(saved, doc, metadata)
+                    self.assertEqual(route["source"], source)
+                    self.assertIn("200", route["responses"])
+
     def test_thread_list_is_owned_by_the_workspaces_app(self):
         path = "/api/threads"
         saved = "[INFO] /api/threads GET thread-list -"
@@ -178,6 +202,74 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         self.assertEqual(route["source"], "server/src/apps/workspaces/views/management.rs")
         self.assertEqual(route["name"], "thread-list")
         self.assertEqual(route["query_parameters"], ["cursor", "node"])
+
+    def test_script_data_flows_routes_match_the_native_handler_names(self):
+        path = "/api/registry/{id}/{version}/script/data-flows"
+        saved = (
+            f"[INFO] {path} GET script-tool-data-flows -\n"
+            f"[INFO] {path} PUT script-tool-data-flow-decide -\n"
+        )
+        document = {
+            "paths": {
+                path: {
+                    "get": {
+                        "operationId": "script-tool-data-flows",
+                        "parameters": [
+                            {"in": "path", "name": "id", "schema": {"type": "string"}},
+                            {"in": "path", "name": "version", "schema": {"type": "string"}},
+                            {"in": "query", "name": "node", "schema": {"type": ["string", "null"]}},
+                        ],
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/ScriptDataFlowsResponse"}
+                                    }
+                                }
+                            }
+                        },
+                    },
+                    "put": {
+                        "operationId": "script-tool-data-flow-decide",
+                        "parameters": [
+                            {"in": "path", "name": "id", "schema": {"type": "string"}},
+                            {"in": "path", "name": "version", "schema": {"type": "string"}},
+                        ],
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/Request_DecideDataFlowRequest"}
+                                }
+                            }
+                        },
+                        "responses": {"204": {}},
+                    },
+                }
+            },
+            "components": {
+                "schemas": {
+                    "ScriptDataFlowsResponse": {"type": "object"},
+                    "Request_DecideDataFlowRequest": {"type": "object"},
+                }
+            },
+        }
+        get_route, put_route = EXPORT.project(saved, document, [])
+        self.assertEqual(
+            (get_route["method"], get_route["name"], get_route["source"], get_route["json"], get_route["query_parameters"]),
+            ("GET", "script-tool-data-flows", "server/src/apps/registry/views/script_tools.rs", False, ["node"]),
+        )
+        self.assertIn("200", get_route["responses"])
+        self.assertEqual(
+            (put_route["method"], put_route["name"], put_route["source"], put_route["json"], put_route["query_parameters"]),
+            ("PUT", "script-tool-data-flow-decide", "server/src/apps/registry/views/script_tools.rs", True, []),
+        )
+        self.assertNotIn("responses", put_route)
+        with self.assertRaisesRegex(ValueError, "unannotated"):
+            EXPORT.project(
+                saved.replace("script-tool-data-flow-decide", "script-tool-data-flows-set"),
+                document,
+                [],
+            )
 
     def test_legacy_name_migration_requires_both_native_exports_to_agree(self):
         path = "/api/tasks/{task}/remote-grants/{grant}/human-requests/answer"
@@ -192,6 +284,93 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "operation name differs"):
             EXPORT.project(saved.replace("remote_human_answer", "unknown_answer"), document, metadata)
 
+    def test_catalog_shares_bodies_and_preserves_response_local_names(self):
+        recursive = {"properties": {"next": {"$ref": "#/components/schemas/Node"}}}
+        routes = [
+            {"responses": {"200": {"definitions": {"Node": recursive, "Alias": recursive}},
+                           "409": {"definitions": {"Node": {"default": None}}}}},
+            {"responses": {"200": {"definitions": {"Node": {}}}}},
+            {"name": "no-body"},
+        ]
+        original = deepcopy(routes)
+        catalog = pack(routes)
+        self.assertEqual(routes, original)
+        self.assertEqual(len(catalog["definitions"]), 3)
+        self.assertEqual(unpack(catalog), original)
+        self.assertEqual(pack(unpack(catalog)), catalog)
+
+    def test_catalog_follows_only_each_responses_reachable_components(self):
+        root = {"$ref": "#/components/schemas/Node"}
+        leaf = {"$ref": "#/components/schemas/Part~1A~0"}
+        node = {"properties": {"next": root, "part": leaf}}
+        text = {"type": "string"}
+        routes = [{"responses": {
+            "200": {"schema": root, "definitions": {"Node": node, "Part/A~": text}},
+            "201": {"schema": leaf, "definitions": {"Part/A~": text}},
+            "202": {"schema": text, "definitions": {}},
+        }}]
+        original = deepcopy(routes)
+        catalog = pack(routes)
+        self.assertEqual(routes, original)
+        self.assertEqual(set(catalog["components"]), {"Node", "Part/A~"})
+        self.assertEqual(catalog["routes"][0]["responses"]["200"], {"schema": root})
+        result = unpack(catalog)
+        self.assertEqual(result, original)
+        self.assertEqual(pack(result), catalog)
+        result[0]["responses"]["200"]["definitions"]["Part/A~"]["type"] = "integer"
+        self.assertEqual(result[0]["responses"]["201"]["definitions"]["Part/A~"], text)
+        self.assertEqual(unpack(catalog), original)
+
+        for names in ({}, {"Node": "missing"}, {**catalog["components"], "Unused": catalog["components"]["Node"]}):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                unpack({**catalog, "components": names})
+        with self.assertRaises(ValueError):
+            unpack({**catalog, "routes": routes})
+
+    def test_catalog_keeps_local_names_when_same_reference_has_distinct_meanings(self):
+        root = {"$ref": "#/components/schemas/Body"}
+        routes = [{"responses": {
+            "200": {"schema": root, "definitions": {"Body": {"default": False}}},
+            "201": {"schema": root, "definitions": {"Body": {"default": 0}}},
+        }}]
+        catalog = pack(routes)
+        self.assertNotIn("components", catalog)
+        self.assertEqual(json.dumps(unpack(catalog), sort_keys=True), json.dumps(routes, sort_keys=True))
+        local = [{"responses": {"200": {"schema": root, "definitions": {"Body": {}, "Extra": {}}}}}]
+        self.assertEqual(unpack(pack(local)), local)
+
+    def test_rendered_contracts_use_stable_key_order(self):
+        import shutil
+        import bruno_contracts as renderer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            collection = Path(tmp)
+            shutil.copytree(renderer.COLLECTION / "journeys", collection / "journeys")
+            with patch.multiple(renderer, COLLECTION=collection, MANIFEST=collection / "scenarios.json"):
+                renderer.render()
+            checked = 0
+            for request in sorted((collection / "contracts").glob("*.bru")):
+                _, marker, payload = request.read_text().partition("const contract=")
+                if marker:
+                    contract, end = json.JSONDecoder().raw_decode(payload)
+                    expected = json.dumps(contract, sort_keys=True, separators=(",", ":"))
+                    self.assertEqual(payload[:end], expected, request.name)
+                    checked += 1
+            self.assertGreater(checked, 0)
+
+    def test_catalog_rejects_stale_missing_or_tampered_definitions(self):
+        catalog = pack([{"responses": {"200": {"definitions": {"Body": {"type": "string"}}}}}])
+        key, = catalog["definitions"]
+        for broken in ({}, {key: {"type": "array"}}, {"unknown": None}):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                unpack({**catalog, "definitions": broken})
+        with self.assertRaises(ValueError):
+            unpack({**catalog, "routes": []})
+        with self.assertRaises(ValueError):
+            unpack({**catalog, "extra": []})
+        with self.assertRaises(ValueError):
+            unpack(catalog["routes"])
+
     def test_cli_check_allows_formatting_but_rejects_changed_native_structure(self):
         route = {"method": "GET", "path": "/health", "name": "health", "source": "reviewed-owner",
                  "json": False, "uuid_parameters": [], "query_parameters": []}
@@ -201,7 +380,7 @@ class NativeCatalogProjectionTests(unittest.TestCase):
             (root / "openapi.json").write_text('{"paths":{}}')
             (root / "metadata.json").write_text(json.dumps([route]))
             expected = root / "catalog.json"
-            expected.write_text(json.dumps([route], indent=4) + "\n")
+            expected.write_text(json.dumps(pack([route]), indent=4) + "\n")
             argv = ["export-bruno-catalog.py", "--showurls", str(root / "showurls"),
                     "--openapi", str(root / "openapi.json"), "--metadata", str(root / "metadata.json"),
                     "--check", str(expected)]
@@ -209,8 +388,18 @@ class NativeCatalogProjectionTests(unittest.TestCase):
             with patch("sys.argv", argv), redirect_stdout(StringIO()):
                 EXPORT.main()
             self.assertEqual(expected.read_bytes(), before, "check mode never writes")
+            expected.write_text(json.dumps([route]))
+            with patch("sys.argv", argv), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                EXPORT.main()
+            for _ in range(2):
+                with patch("sys.argv", [*argv[:-2], "--output", str(expected)]), redirect_stdout(StringIO()):
+                    EXPORT.main()
+                self.assertEqual(json.loads(expected.read_text()), json.loads(before))
+                (root / "metadata.json").write_bytes(expected.read_bytes())
+            with patch("sys.argv", argv), redirect_stdout(StringIO()):
+                EXPORT.main()
             for changed in (True, 0):
-                expected.write_text(json.dumps([{**route, "json": changed}]))
+                expected.write_text(json.dumps(pack([{**route, "json": changed}])))
                 with self.subTest(changed=changed), patch("sys.argv", argv), redirect_stderr(StringIO()):
                     with self.assertRaises(SystemExit) as failure:
                         EXPORT.main()

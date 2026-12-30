@@ -102,8 +102,22 @@ async fn count(c: &CoreFixture, table: &str) -> i64 {
 		.unwrap()
 }
 
-fn gateway(c: &CoreFixture) -> std::sync::Arc<dyn aidash_application::preview::Authority> {
-	preview_gateway_for_test(c.f.store.clone(), "localhost")
+/// The gateway over a store of its own database role, as its Pod runs it: a
+/// right that the role lacks fails here as it does there (#2748).
+async fn gateway(c: &CoreFixture) -> std::sync::Arc<dyn aidash_application::preview::Authority> {
+	let pool = sqlx::PgPool::connect(&common::with_login(
+		&c.f.config.database_url,
+		"aidash_preview",
+	))
+	.await
+	.unwrap();
+	let store =
+		aidash_server::store::Store::from_gateway_pool(pool.into(), c.f.config.deployment.clone())
+			.await
+			.unwrap()
+			.with_dashboard_policy(c.f.config.dashboard_policy())
+			.with_preview(Some("localhost".into()), Some(3000));
+	preview_gateway_for_test(store, "localhost")
 }
 
 #[rstest::rstest]
@@ -126,9 +140,10 @@ async fn a_preview_ticket_is_single_use_and_expires(#[future] capability_fixture
 	)
 	.await;
 	let host = format!("{}.localhost", label.as_str());
-	gateway(&c).exchange(&host, &ticket).await.unwrap();
+	gateway(&c).await.exchange(&host, &ticket).await.unwrap();
 	assert!(
 		gateway(&c)
+			.await
 			.exchange(&host, &ticket)
 			.await
 			.unwrap_err()
@@ -148,6 +163,7 @@ async fn a_preview_ticket_is_single_use_and_expires(#[future] capability_fixture
 	.await;
 	assert!(
 		gateway(&c)
+			.await
 			.exchange(&host, &expired)
 			.await
 			.unwrap_err()
@@ -266,7 +282,7 @@ impl PreviewGateway {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let address = listener.local_addr().unwrap();
 		let (stop, stopping) = tokio::sync::watch::channel(false);
-		let authority = gateway(c);
+		let authority = gateway(c).await;
 		let serving = match sizes {
 			Some(sizes) => tokio::spawn(aidash_integrations::preview::serve_with_slot_sizes(
 				listener, authority, sizes, stopping,
@@ -483,14 +499,14 @@ async fn a_drive_file_preview_reads_the_selected_publication(
 	let filename = "report.md";
 	let publish = async |bytes: &[u8], base: Value| {
 		let upload = common::tus_upload(&c.app, &c.token, filename, "text/markdown", bytes).await;
-		let (status, receipt) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("{drive}/uploads"),
-			json!({"upload_id": upload, "path": filename, "base_version": base, "index": false}),
-		)
-		.await;
+		let (status, receipt) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("{drive}/uploads"),
+				json!({"upload_id": upload, "path": filename, "base_version": base, "index": false}),
+			)
+			.await;
 		assert_eq!(status, 200, "{receipt}");
 		assert_eq!(receipt["status"], "published", "{receipt}");
 		receipt["version"]["version"].as_i64().unwrap()
@@ -522,11 +538,16 @@ fn drive_usage_runner() -> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::Mo
 
 	async {
 		let runner = MockServiceWorker::new();
+		let pod = ObservedPod::new("volume-1");
+		let observed = pod.clone();
 		runner.handle(
-			rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(json!({
-				"protocol":"aidash-runner/3", "pod":"pod", "claim":"claim",
-				"claim_uid":"volume-1",
-			}))),
+			rest::get("/v3/task-pods/observations")
+				.respond_with(move |_| MockResponse::json(observed.observations())),
+		);
+		runner.handle(
+			rest::post("/v3/tasks/:task/pods/ensure").respond_with(move |request| {
+				MockResponse::json(pod.ensure(&request.body_json().unwrap()))
+			}),
 		);
 		runner.handle(
 			rest::post("/v3/tasks/:task/files/patch")
@@ -558,6 +579,7 @@ async fn drive_browse_preserves_the_catalog_and_upload_access_when_usage_is_slow
 	#[from(capability_fixture)]
 	#[with("aidash://drive-usage", super::deferred_exposure_tests::msw_endpoint(runner.clone()), FixtureRunner::Stub(super::deferred_exposure_tests::msw_endpoint(runner.clone())))]
 	core: CoreFuture,
+	worker_control: WorkerControl,
 ) {
 	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
 		super::scratch_patch::with_runner_profile().await;
@@ -565,37 +587,38 @@ async fn drive_browse_preserves_the_catalog_and_upload_access_when_usage_is_slow
 	}
 	let c = core.await;
 	let run = admit(&c).await;
+	let _worker = start_capability_worker(&c.f.store, worker_control);
 	// A Scratch write places the Task Pod that will answer usage requests.
-	let (status, patched) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/patch", run.id),
-		json!({
-			"idempotency_key":Uuid::new_v4(),
-			"patch":"*** Begin Patch\n*** Add File: scratch.md\n+Scratch contents\n*** End Patch",
-		}),
-	)
-	.await;
+	let (status, patched) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/patch", run.id),
+			json!({
+				"idempotency_key":Uuid::new_v4(),
+				"patch":"*** Begin Patch\n*** Add File: scratch.md\n+Scratch contents\n*** End Patch",
+			}),
+		)
+		.await;
 	assert_eq!(status, 200, "{patched}");
 	assert_eq!(patched["changed"], json!(["scratch.md"]));
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let drive = format!("/api/nodes/{node}/drive");
 	let upload =
 		common::tus_upload(&c.app, &c.token, "report.md", "text/markdown", b"Report").await;
-	let (status, published) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("{drive}/uploads"),
-		json!({"upload_id":upload,"path":"report.md","base_version":"new","index":false}),
-	)
-	.await;
+	let (status, published) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("{drive}/uploads"),
+			json!({"upload_id":upload,"path":"report.md","base_version":"new","index":false}),
+		)
+		.await;
 	assert_eq!(status, 200, "{published}");
 
 	let (status, partial) = tokio::time::timeout(
 		std::time::Duration::from_secs(10),
-		request(&c.app, &c.token, "GET", &drive, Value::Null),
+		c.app.get_as(&c.token, &drive),
 	)
 	.await
 	.expect("browse must finish before the delayed Runner");
@@ -609,7 +632,7 @@ async fn drive_browse_preserves_the_catalog_and_upload_access_when_usage_is_slow
 	);
 	assert!(partial["scratch_bytes"].is_null(), "{partial}");
 
-	let (status, measured) = request(&c.app, &c.token, "GET", &drive, Value::Null).await;
+	let (status, measured) = c.app.get_as(&c.token, &drive).await;
 	assert_eq!(status, 200, "{measured}");
 	assert_eq!(measured["scratch_bytes"], 1024);
 	c.close().await;

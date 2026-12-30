@@ -5,6 +5,7 @@
 //! `collection_unique_values`, appends immutable provenance versions, enforces
 //! `retained_bytes` quota, and enqueues pointer-only `data_change` Duty events
 //! in the writer's transaction.
+use super::framework;
 use super::models::{
 	CollectionRow, CollectionRuleRow, RecordRow, RecordVersionRow, UniqueValueRow,
 };
@@ -31,9 +32,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
-	Error::from(error.into())
-}
+mod keyed;
+pub(crate) mod request_keys;
+pub use keyed::{KeyedOperation, WriteKey};
 
 fn is_unique_violation(error: &Error) -> Option<String> {
 	let Error::Framework(fw) = error else {
@@ -59,16 +60,18 @@ pub enum CollectionsErrorCode {
 
 impl CollectionsErrorCode {
 	pub const fn as_str(self) -> &'static str {
+		use aidash_domain::app_api::AppApiErrorCode;
 		match self {
-			Self::Forbidden => "FORBIDDEN",
-			Self::NotFound => "NOT_FOUND",
-			Self::VersionConflict => "VERSION_CONFLICT",
-			Self::DuplicateKey => "DUPLICATE_KEY",
-			Self::BrokenReference => "BROKEN_REFERENCE",
-			Self::RuleViolation => "RULE_VIOLATION",
-			Self::QuotaExceeded => "QUOTA_EXCEEDED",
-			Self::Invalid => "INVALID",
+			Self::Forbidden => AppApiErrorCode::Forbidden,
+			Self::NotFound => AppApiErrorCode::NotFound,
+			Self::VersionConflict => AppApiErrorCode::VersionConflict,
+			Self::DuplicateKey => AppApiErrorCode::DuplicateKey,
+			Self::BrokenReference => AppApiErrorCode::BrokenReference,
+			Self::RuleViolation => AppApiErrorCode::RuleViolation,
+			Self::QuotaExceeded => AppApiErrorCode::QuotaExceeded,
+			Self::Invalid => AppApiErrorCode::Invalid,
 		}
+		.as_str()
 	}
 }
 
@@ -305,6 +308,8 @@ pub enum CollectionRuleSpec {
 pub struct WriteMeta {
 	pub provenance: WriteProvenance,
 	pub evidence: Vec<EvidenceRef>,
+	/// Set when the caller gave an idempotency key.
+	pub keyed: Option<KeyedOperation>,
 }
 
 /// Result of a write operation along with subscribed Duty IDs to wake post-commit.
@@ -315,29 +320,7 @@ pub struct WriteOutcome<T> {
 }
 
 /// Single operation inside an atomic [`batch_write`].
-#[derive(Debug, Clone)]
-pub enum BatchOp {
-	Insert {
-		id: Option<Uuid>,
-		data: Value,
-		evidence: Vec<EvidenceRef>,
-	},
-	Update {
-		id: Uuid,
-		expected_version: i64,
-		patch: Value,
-		evidence: Vec<EvidenceRef>,
-	},
-	Delete {
-		id: Uuid,
-		expected_version: i64,
-		evidence: Vec<EvidenceRef>,
-	},
-	Restore {
-		id: Uuid,
-		evidence: Vec<EvidenceRef>,
-	},
-}
+pub use aidash_application::collections::RecordWriteOp as BatchOp;
 
 /// Outcome of one operation inside [`batch_write`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -837,6 +820,35 @@ pub(crate) async fn restore_collection(
 	collection_view(row)
 }
 
+pub(crate) async fn update_collection_retention(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_id: Uuid,
+	retention_days: Option<i32>,
+) -> CollectionsResult<CollectionView> {
+	if let Some(days) = retention_days
+		&& days < 1
+	{
+		return Err(CollectionsError::invalid(
+			"retention_days must be at least 1",
+		));
+	}
+	let Some(mut row) = lock_collection_for_update(&mut *tx, tenant, node, collection_id).await?
+	else {
+		return Err(CollectionsError::not_found("Collection not found"));
+	};
+	if row.deleted_at.is_some() {
+		return Err(CollectionsError::not_found("Collection not found"));
+	}
+	row.retention_days = retention_days;
+	CollectionRow::objects()
+		.save_with_executor(tx, &row)
+		.await
+		.map_err(framework)?;
+	collection_view(row)
+}
+
 pub(crate) async fn list_rules(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -960,7 +972,7 @@ pub(crate) async fn set_rule(
 		let mut seen = BTreeMap::<String, Vec<Uuid>>::new();
 		for record in live_records {
 			if let Some(val) = extract_path(&record.data.0, field_path)
-				&& let Some(norm) = normalize_unique_key(val)
+				&& let Some(norm) = checked_unique_key(tenant, node, val)?
 			{
 				seen.entry(norm).or_default().push(record.id);
 			}
@@ -1149,7 +1161,7 @@ pub(crate) async fn list_rule_violations(
 				}
 				CollectionRuleKind::Unique => {
 					if let Some(val) = extract_path(&record.data.0, &rule.field_path)
-						&& let Some(norm) = normalize_unique_key(val)
+						&& let Some(norm) = checked_unique_key(tenant, node, val)?
 					{
 						unique_seen
 							.entry(rule.id)
@@ -1373,6 +1385,26 @@ async fn clear_unique_values(
 	Ok(())
 }
 
+// Leave room for the two UUIDs, tuple metadata and alignment in the
+// composite B-tree entry. All three text columns share the byte budget.
+fn checked_unique_key(
+	tenant: &str,
+	node: &str,
+	value: &Value,
+) -> CollectionsResult<Option<String>> {
+	const MAX_KEY_TEXT_BYTES: usize = 2500;
+	let key = normalize_unique_key(value);
+	if key
+		.as_ref()
+		.is_some_and(|text| tenant.len() + node.len() + text.len() > MAX_KEY_TEXT_BYTES)
+	{
+		return Err(CollectionsError::invalid(format!(
+			"normalized unique value, tenant and node exceed {MAX_KEY_TEXT_BYTES} bytes"
+		)));
+	}
+	Ok(key)
+}
+
 async fn insert_unique_values(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1389,7 +1421,7 @@ async fn insert_unique_values(
 		let Some(val) = extract_path(data, &rule.field_path) else {
 			continue;
 		};
-		let Some(norm) = normalize_unique_key(val) else {
+		let Some(norm) = checked_unique_key(tenant, node, val)? else {
 			continue;
 		};
 		let uv = UniqueValueRow::build()
@@ -1439,7 +1471,10 @@ async fn insert_version_row(
 	let changed_fields_json = serde_json::to_value(changed_fields).map_err(Error::from)?;
 	let evidence_json = serde_json::to_value(&meta.evidence).map_err(Error::from)?;
 	let row = RecordVersionRow::build()
-		.id(Uuid::now_v7())
+		.id(meta
+			.keyed
+			.as_ref()
+			.map_or_else(Uuid::now_v7, KeyedOperation::version_id))
 		.tenant(tenant.to_owned())
 		.node(node.to_owned())
 		.collection(collection_id)
@@ -1480,6 +1515,23 @@ async fn lock_watching_duties(
 		duty_events::lock_watching_duties(tx, tenant, node, collection.name.as_str(), cause)
 			.await?,
 	)
+}
+
+/// Takes the locks that every record write begins with, for a request that locks
+/// later resources before the write itself, such as the Placement of its app.
+/// The write asks for them again and finds them held. A Collection that is not
+/// there has none; the write reports it once the caller is authorized.
+pub(crate) async fn lock_before_write(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_id: Uuid,
+	cause: Option<&EventCause>,
+) -> crate::Result<()> {
+	match lock_watching_duties(tx, tenant, node, collection_id, cause).await {
+		Ok(_) | Err(CollectionsError::Domain { .. }) => Ok(()),
+		Err(CollectionsError::Server(error)) => Err(error),
+	}
 }
 
 async fn load_collection_and_rules_locked(
@@ -1549,7 +1601,11 @@ async fn apply_insert_in_tx(
 	duty_events::enforce_retained_quota(&mut *tx, tenant, bytes.saturating_add(version_bytes))
 		.await
 		.map_err(CollectionsError::from)?;
-	let record_id = id.unwrap_or_else(Uuid::now_v7);
+	let record_id = id.unwrap_or_else(|| {
+		meta.keyed
+			.as_ref()
+			.map_or_else(Uuid::now_v7, KeyedOperation::record_id)
+	});
 	let row = RecordRow::build()
 		.id(record_id)
 		.tenant(tenant.to_owned())
@@ -1837,6 +1893,14 @@ pub(crate) async fn insert_record(
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
 	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
+		&& let Some(outcome) = done.into_iter().next()
+	{
+		return Ok(WriteOutcome {
+			value: outcome.record,
+			affected_duties: vec![],
+		});
+	}
 	let (collection, rules, locked_collections) =
 		load_collection_and_rules_locked(&mut *tx, tenant, node, collection_id).await?;
 	let (row, notice) = apply_insert_in_tx(
@@ -1881,6 +1945,14 @@ pub(crate) async fn update_record(
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
 	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
+		&& let Some(outcome) = done.into_iter().next()
+	{
+		return Ok(WriteOutcome {
+			value: outcome.record,
+			affected_duties: vec![],
+		});
+	}
 	let (collection, rules, locked_collections) =
 		load_collection_and_rules_locked(&mut *tx, tenant, node, collection_id).await?;
 	let mut ids = BTreeSet::new();
@@ -1932,6 +2004,14 @@ pub(crate) async fn delete_record(
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
 	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
+		&& let Some(outcome) = done.into_iter().next()
+	{
+		return Ok(WriteOutcome {
+			value: outcome.record,
+			affected_duties: vec![],
+		});
+	}
 	let (collection, _rules, _locked_collections) =
 		load_collection_and_rules_locked(&mut *tx, tenant, node, collection_id).await?;
 	let mut ids = BTreeSet::new();
@@ -1979,6 +2059,14 @@ pub(crate) async fn restore_record(
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
 	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
+		&& let Some(outcome) = done.into_iter().next()
+	{
+		return Ok(WriteOutcome {
+			value: outcome.record,
+			affected_duties: vec![],
+		});
+	}
 	let (collection, rules, locked_collections) =
 		load_collection_and_rules_locked(&mut *tx, tenant, node, collection_id).await?;
 	let mut ids = BTreeSet::new();
@@ -2035,6 +2123,21 @@ pub(crate) async fn batch_write(
 		));
 	}
 	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
+	if let Some(done) = keyed::earlier(
+		&mut *tx,
+		tenant,
+		node,
+		collection_id,
+		operations.len(),
+		base_meta,
+	)
+	.await?
+	{
+		return Ok(WriteOutcome {
+			value: done,
+			affected_duties: vec![],
+		});
+	}
 	let (collection, rules, locked_collections) =
 		load_collection_and_rules_locked(&mut *tx, tenant, node, collection_id).await?;
 	let mut record_ids = BTreeSet::new();
@@ -2053,7 +2156,7 @@ pub(crate) async fn batch_write(
 	let mut outcomes = Vec::with_capacity(operations.len());
 	let mut notices = Vec::with_capacity(operations.len());
 
-	for op in operations {
+	for (index, op) in operations.iter().enumerate() {
 		let op_evidence = match op {
 			BatchOp::Insert { evidence, .. }
 			| BatchOp::Update { evidence, .. }
@@ -2065,6 +2168,7 @@ pub(crate) async fn batch_write(
 		let meta = WriteMeta {
 			provenance: base_meta.provenance.clone(),
 			evidence,
+			keyed: base_meta.keyed.as_ref().map(|keyed| keyed.at(index)),
 		};
 		match op {
 			BatchOp::Insert { id, data, .. } => {
@@ -2441,4 +2545,20 @@ pub(crate) async fn aggregate_records(
 	)
 	.await
 	.map_err(CollectionsError::from)
+}
+
+#[cfg(test)]
+mod unique_key_size_tests {
+	use super::*;
+
+	#[test]
+	fn unique_index_counts_encoded_bytes_and_scope() {
+		let value = json!("界".repeat(831) + "a");
+		assert!(checked_unique_key("a", "b", &value).is_ok());
+		assert!(checked_unique_key("aa", "bb", &value).is_err());
+		assert!(matches!(
+			checked_unique_key("a", "b", &Value::Null),
+			Ok(None)
+		));
+	}
 }

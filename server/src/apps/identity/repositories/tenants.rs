@@ -10,7 +10,7 @@ use aidash_domain::identity::tenancy::{self, OWNER, TenantName};
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
-use reinhardt::db::orm::{AtomicTransaction, Model, OrmExecutor};
+use reinhardt::db::orm::{AtomicTransaction, Model};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoIden, IntoValue, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr,
@@ -233,6 +233,7 @@ pub(crate) async fn create(
 	let tenant_name = aidash_domain::tenancy::TenantName::new(name.clone())?;
 	crate::apps::registry::repositories::seed_tenant(tx, node, &tenant_name).await?;
 	crate::apps::registry::repositories::preinstall_office_skills(tx, &tenant_name).await?;
+	crate::apps::tenant_apps::builtin_placements::ensure(&mut *tx, &name).await?;
 	let mapping = match creator {
 		Creator::Identity(identity) => Some(map_owner(tx, &name, identity).await?),
 		Creator::DeploymentAdministrator(_) | Creator::HostAccess => None,
@@ -318,27 +319,39 @@ pub(crate) async fn list(tx: &mut AtomicTransaction, offset: u64) -> Result<Vec<
 		.await?)
 }
 
+pub(crate) async fn label(tx: &mut AtomicTransaction, tenant: &str) -> Result<Option<String>> {
+	Ok(labels(tx, vec![tenant.to_owned()])
+		.await?
+		.remove(tenant)
+		.flatten())
+}
+
 /// The labels of `names`, for showing Tenants to people mapped into them.
-pub(crate) async fn labels<E: OrmExecutor>(
-	tx: &mut E,
+pub(crate) async fn labels(
+	tx: &mut AtomicTransaction,
 	names: Vec<String>,
 ) -> Result<std::collections::BTreeMap<String, Option<String>>> {
 	if names.is_empty() {
 		return Ok(Default::default());
 	}
-	Ok(Tenant::objects()
-		.filter(Tenant::field_name().is_in(names))
-		.all_with_db(tx)
+	// orm-query-exception: full Tenant reads include server-only home_cell.
+	let sql = Query::select()
+		.columns(["name", "label"].map(Alias::new))
+		.from(Alias::new(Tenant::table_name()))
+		.and_where(Expr::col("name").is_in(names))
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query(&sql)
+		.fetch_all(tx)
 		.await?
 		.into_iter()
-		.map(|tenant| (tenant.name, tenant.label))
-		.collect())
+		.map(|row| Ok((row.try_get("name")?, row.try_get("label")?)))
+		.collect()
 }
 
 /// The Tenants among `names` that have a root record and no Tenant Deletion in
 /// force, for writing rows a purge would otherwise leave behind.
-pub(crate) async fn undeleted<E: OrmExecutor>(
-	tx: &mut E,
+pub(crate) async fn undeleted(
+	tx: &mut AtomicTransaction,
 	names: Vec<String>,
 ) -> Result<std::collections::BTreeSet<String>> {
 	let existing = labels(tx, names).await?.into_keys().collect::<Vec<_>>();

@@ -25,6 +25,9 @@ pub struct Settings {
 	pub status: Duration,
 	pub test_pause_file: Option<PathBuf>,
 	pub test_after_ack_pause_file: Option<PathBuf>,
+	/// Recovery runs once per `recovery` or `fallback`, whatever falls due or commits
+	/// in between, so that a test sees what the broker alone delivers.
+	pub test_fixed_recovery: bool,
 }
 #[derive(Default)]
 struct RecoveryPace {
@@ -171,6 +174,9 @@ impl Runtime {
 	/// Records a monotonic epoch before notifying so notifications arriving
 	/// mid-scan or between state check and sleep are never lost (ADR 0257 §3).
 	pub fn notify_recovery(&self) {
+		if self.settings.test_fixed_recovery {
+			return;
+		}
 		self.recovery_pace
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -333,10 +339,23 @@ impl Runtime {
 							break;
 						}
 						if broker.rotation_due() && Instant::now() >= retry_rotation {
-							match self.connector.connect().await {
+							let connector = self.connector.clone();
+							let Some(result) =
+								race_with_stop(outside, &mut stopping, move |_child| {
+									Box::pin(async move { connector.connect().await })
+								})
+								.await
+							else {
+								break;
+							};
+							match result {
 								Ok(replacement) => {
 									self.install(replacement.clone());
 									broker = replacement;
+									// The replacement can see a recreated stream. Never stamp
+									// its receipts with the previous connection's position.
+									position = None;
+									status_after = Instant::now();
 								}
 								Err(error @ aidash_application::Error::Invalid(_)) => {
 									return Err(error);
@@ -510,7 +529,7 @@ impl Runtime {
 					// soon: only a complete walk earns the full interval.
 					let mut next_page = activation::MIN_RETRY_FLOOR;
 					let result = async {
-						let visibility = repository.visibility().await?;
+						let visibility = repository.visibility(outside).await?;
 						let started = Instant::now();
 						let page = repository.audit_waiting(outside).await?;
 						let elapsed = started.elapsed();
@@ -554,7 +573,7 @@ impl Runtime {
 					let mut claimed = None;
 					let mut idle_delay = None;
 					let result = async {
-						let visibility = repository.visibility().await?;
+						let visibility = repository.visibility(outside).await?;
 						metrics::counter!("aidash_activation_recovery_scans_total").increment(1);
 						let started = Instant::now();
 						let outcome = repository.recover_outcome(outside).await?;
@@ -610,7 +629,7 @@ impl Runtime {
 						}
 						continue;
 					} else {
-						let delay = idle_delay.unwrap_or_else(|| {
+						let due = idle_delay.unwrap_or_else(|| {
 							activation::bounded_recovery_sleep(
 								chrono::Utc::now(),
 								WakeDeadlines::default(),
@@ -618,7 +637,11 @@ impl Runtime {
 								cadence,
 							)
 						});
-						guard.finish_idle(delay);
+						guard.finish_idle(if self.settings.test_fixed_recovery {
+							cadence
+						} else {
+							due
+						});
 						if let Err(error) = result {
 							tracing::warn!(%error,"activation recovery deferred");
 							outside.continue_after(error)?;
@@ -680,15 +703,12 @@ impl Runtime {
 			} else {
 				next_scan.min(Duration::from_millis(400))
 			};
-			let capped_for_scan = !scan_in_flight && !audit_in_flight && pull_budget == next_scan;
 			let mut stage = "fetch";
 			let delivery = tokio::time::timeout(pull_budget, broker.fetch())
 				.await
 				.unwrap_or_else(|_| {
-					if capped_for_scan
-						|| self.recovery_window(cadence).0.is_zero()
-						|| self.audit_window().0.is_zero()
-					{
+					// The slot's time budget bounds a pull, not the broker's health.
+					if broker.connected() && !broker.disconnected() {
 						Ok(None)
 					} else {
 						stage = "pull_timeout";

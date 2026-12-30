@@ -22,6 +22,20 @@ fn words() -> String {
 
 #[rstest]
 #[case(
+	PodFault::NoTaskLayer { task: Uuid::nil() },
+	FaultKind::NotFound, "no_task_layer",
+	"Task 00000000-0000-0000-0000-000000000000 has no Task Layer in this Scratch Space; it has written nothing here.",
+	"Task 00000000-0000-0000-0000-000000000000 has no Task Layer in this Scratch Space. It has written nothing here so far.",
+	MAY
+)]
+#[case(
+	PodFault::NoSavedTree { task: Uuid::nil(), reason: "The volume is missing.".into() },
+	FaultKind::NotFound, "no_saved_tree",
+	"The volume is missing. No saved tree is readable for Task 00000000-0000-0000-0000-000000000000.",
+	"No saved tree of Task 00000000-0000-0000-0000-000000000000 is readable. What happened to its volume is quoted.",
+	FAILS
+)]
+#[case(
 	PodFault::ReferenceUnavailable { path: "a.md".into() },
 	FaultKind::NotFound, "reference_unavailable", "reference unavailable: a.md",
 	"The Reference record behind this file can no longer be used.", FAILS
@@ -115,6 +129,14 @@ fn words() -> String {
 	"attachment_needs_page_image",
 	"use page_image to open an attachment by location",
 	"A file named by attachment_id opens only with representation page_image.",
+	FAILS
+)]
+#[case(
+	PodFault::AttachmentNotModelInput { media_type: "application/json".into() },
+	FaultKind::Invalid,
+	"attachment_not_model_input",
+	"this model cannot read application/json through any current route",
+	"The model of this Run does not take a file of this type as input. The file's type is quoted.",
 	FAILS
 )]
 #[case(
@@ -363,7 +385,7 @@ fn words() -> String {
 	FaultKind::Conflict,
 	"copy_would_disclose",
 	"copy_would_disclose",
-	"Someone who can read the Scratch Space cannot read this file, so it was not copied. Reading the file in place makes no copy.",
+	"The attachment was not copied because some Scratch Space readers may lack access to it. In a Thread read, kind=attachment and representation=metadata select only the metadata for the given id.",
 	FAILS
 )]
 #[case(
@@ -775,6 +797,7 @@ fn a_moved_context_keeps_the_advice_people_read(#[case] tool: &str, #[case] advi
 
 #[rstest]
 #[case(PodFault::InputUnreadable { words: words() }, QuoteAuthor::InputDecoder, "words")]
+#[case(PodFault::AttachmentNotModelInput { media_type: words() }, QuoteAuthor::Node, "words")]
 #[case(PodFault::PodAdmissionFailed { words: words() }, QuoteAuthor::Service, "words")]
 #[case(PodFault::SessionReset { words: words() }, QuoteAuthor::Service, "words")]
 #[case(PodFault::ScratchAccessDenied { check: words() }, QuoteAuthor::Node, "words")]
@@ -784,6 +807,12 @@ fn a_moved_context_keeps_the_advice_people_read(#[case] tool: &str, #[case] advi
 #[case(PodFault::CapabilityRequestRefused { words: words() }, QuoteAuthor::Node, "words")]
 #[case(PodFault::AccessRefused { words: words() }, QuoteAuthor::Node, "words")]
 #[case(PodFault::NotFoundElsewhere { words: words() }, QuoteAuthor::Node, "words")]
+#[case(PodFault::NoSavedTree { task: Uuid::nil(), reason: words() }, QuoteAuthor::Node, "words")]
+#[case(
+	PodFault::TaskLayerDiscarded { task: Uuid::nil(), by: "bob".into(), at: DateTime::UNIX_EPOCH },
+	QuoteAuthor::Node,
+	r#"{"discarded_at":"1970-01-01T00:00:00Z","discarded_by":"bob"}"#
+)]
 #[case(PodFault::ConflictElsewhere { words: words() }, QuoteAuthor::Node, "words")]
 #[case(PodFault::InvalidElsewhere { words: words() }, QuoteAuthor::Node, "words")]
 #[case(PodFault::Unclassified { words: words() }, QuoteAuthor::Node, "words")]
@@ -1384,9 +1413,36 @@ fn every_tool_of_this_family_has_its_receipts_read_here() {
 #[case(RunnerAnswer::ScratchDiskFull.code(), &["shell"])]
 #[case(PodEnd::PatchDiskFull { words: words() }.explain().code(), &["shell"])]
 #[case(RunnerAnswer::PythonUnavailable.code(), &["shell"])]
-#[case(PodFault::CopyWouldDisclose.explain().code(), &["file_read"])]
+#[case(PodFault::AttachmentNeedsPageImage.explain().code(), &["attachment_copy"])]
+#[case(
+	PodFault::AttachmentNotModelInput { media_type: words() }.explain().code(),
+	&["attachment_copy"]
+)]
+#[case(PodFault::CopyWouldDisclose.explain().code(), &[])]
 #[case(RunnerAnswer::InvalidPath.code(), &[])]
 fn a_way_forward_is_offered_by_operation(#[case] code: AgentCode, #[case] operations: &[&str]) {
-	let names: Vec<_> = ways(code).iter().map(|tool| tool.name()).collect();
+	let names: Vec<_> = ways(code, None).iter().map(|tool| tool.name()).collect();
 	assert_eq!(names, operations);
+}
+
+#[test]
+fn a_read_of_a_discarded_layer_names_who_and_when() {
+	// Act
+	let fault = PodFault::TaskLayerDiscarded {
+		task: Uuid::nil(),
+		by: "bob".into(),
+		at: DateTime::UNIX_EPOCH,
+	};
+
+	// Assert: a person reads it too, so the words carry the name and the time.
+	assert_eq!(fault.kind(), FaultKind::NotFound);
+	assert_eq!(fault.explain().code().as_str(), "task_layer_discarded");
+	assert_eq!(fault.explain().same_call(), FAILS);
+	let words = fault.to_string();
+	assert!(words.contains("was discarded"), "{words}");
+	assert!(words.contains(r#""discarded_by":"bob""#), "{words}");
+	assert!(
+		words.contains(r#""discarded_at":"1970-01-01T00:00:00Z""#),
+		"{words}"
+	);
 }

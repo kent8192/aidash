@@ -187,7 +187,7 @@ async fn correction_after_a_second_read_gives_the_new_image_priority() {
 		selected_media: vec![attachment(3)],
 		..Default::default()
 	};
-	let next = stale_media_pending(&mut context, &pending, &mut 0);
+	let next = pending.stale(&mut context, &mut 0);
 	let messages = inference(&mut context, &model, &next.selected_media, resolve)
 		.await
 		.unwrap();
@@ -314,7 +314,10 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Scratch
 		))
 	}
 
-	async fn current_files(&mut self) -> Result<Vec<aidash_domain::media::SelectedFile>> {
+	async fn current_files(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<aidash_domain::media::SelectedFile>> {
 		unreachable!()
 	}
 	async fn read(&mut self, _: Uuid) -> Result<Vec<u8>> {
@@ -322,6 +325,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Scratch
 	}
 	async fn thread_attachment(
 		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &ThreadAttachmentSelection,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		unreachable!()
@@ -389,13 +393,28 @@ async fn only_lost_access_and_missing_sources_become_unavailable() {
 	let mut context = Context::default();
 	read(&mut context, attachment(2));
 	let mut run = async |resolver: Resolver| inference(&mut context, &model(), &[], resolver).await;
-	let missing: [Resolver; 2] = [
+	use aidash_domain::coordination::team::TeamToolRefusal;
+	let missing: [Resolver; 4] = [
 		|_| {
 			Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
 			))
 		},
 		|_| Err(Error::NotFound("file unavailable".into())),
+		// A page image of an attachment that left the Run's Thread.
+		|_| {
+			Err(Error::ToolRefused(
+				TeamToolRefusal::RecordOutsideThread {
+					words: "The attachment is not in this Thread.".into(),
+				}
+				.refused(),
+			))
+		},
+		|_| {
+			Err(Error::ToolRefused(
+				TeamToolRefusal::RecordInCreatorThread.refused(),
+			))
+		},
 	];
 	for resolver in missing {
 		let messages = run(resolver).await.unwrap();
@@ -414,6 +433,10 @@ async fn only_lost_access_and_missing_sources_become_unavailable() {
 		matches!(run(|_| Err(Error::Unavailable("temporary".into()))).await,
 		Err(Error::Unavailable(reason)) if reason == "temporary")
 	);
+	assert!(matches!(
+		run(|_| Err(Error::ToolRefused(TeamToolRefusal::TeamStopped.refused()))).await,
+		Err(Error::ToolRefused(_))
+	));
 }
 
 #[tokio::test]
@@ -917,4 +940,112 @@ async fn a_missing_image_source_changes_the_authorization_boundary() {
 	assert!(!request.input_body().to_string().contains("base64,"));
 	assert_eq!(report.omissions.unavailable.len(), 1);
 	assert!(report.omissions.unsupported.is_empty());
+}
+
+fn remote_image(items: &[ModelMedia]) -> Result<Vec<ContentPart>> {
+	use aidash_domain::media::{MediaHandle, MediaRendition, MediaSource};
+	let [ModelMedia::ThreadAttachment(selection)] = items else {
+		panic!("one remote attachment")
+	};
+	Ok(vec![
+		ContentPart::Text("Selected Thread Attachment: sample.png".into()),
+		ContentPart::Handle(Box::new(MediaHandle {
+			media_type: "image/png".into(),
+			size_bytes: 69,
+			sha256: selection.expected_digest.clone(),
+			source: MediaSource::RemoteAttachment {
+				selection: selection.clone(),
+			},
+			rendition: MediaRendition::Original,
+			anchor: None,
+		})),
+	])
+}
+
+#[rstest]
+#[case::selected(true)]
+#[case::history(false)]
+#[tokio::test]
+async fn plan_refresh_after_remote_mapping_loss_rebuilds_without_a_second_media_send(
+	#[case] selected: bool,
+) {
+	use aidash_application::ports::execution::media::RemoteAttachmentChanged;
+	let mut fixture = thinking(fixture_with(|state| {
+		state.plan_connection = true;
+		state.media_resolver = Some(remote_image);
+		state.refresh_media = Some(|_| {
+			Ok(vec![ContentPart::Text(
+				"Thread Attachment unavailable".into(),
+			)])
+		});
+	}));
+	let mut item = attachment(2);
+	if let ModelMedia::ThreadAttachment(selection) = &mut item {
+		selection.expected_digest = "a".repeat(64);
+	}
+	read(&mut fixture.run.context, item.clone());
+	if selected {
+		fixture.run.state = RunState::Thinking(ThinkingState {
+			selected_media: vec![item],
+			..Default::default()
+		});
+	}
+	let error = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		matches!(&error, Error::Port(source) if source.is::<RemoteAttachmentChanged>()),
+		"{error:?}"
+	);
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
+	assert!(fixture.backend.calls().contains(&"reservation.abort"));
+	{
+		let usage = fixture.backend.0.usage.lock().unwrap();
+		assert_eq!(usage.len(), 1);
+		assert!(matches!(usage[0].1, Some(UsageOutcome::Rejected { .. })));
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	assert!(matches!(
+		requests[0].content_parts.as_slice(),
+		[_, ContentPart::Handle(_)]
+	));
+	assert!(
+		matches!(requests[1].content_parts.as_slice(),[ContentPart::Text(label)] if label.contains("sample.png: image no longer available"))
+	);
+	assert_ne!(
+		requests[0].inference_digest(),
+		requests[1].inference_digest()
+	);
+	let usage = fixture.backend.0.usage.lock().unwrap();
+	assert_eq!(usage.len(), 2);
+	assert_ne!(usage[0].0.attempt, usage[1].0.attempt);
+	assert!(matches!(usage[1].1, Some(UsageOutcome::Completed(_))));
+}
+
+#[tokio::test]
+async fn plan_refresh_refuses_a_substituted_attachment_even_with_the_same_digest() {
+	let mut fixture = thinking(fixture_with(|state| {
+		state.plan_connection = true;
+		state.media_resolver = Some(remote_image);
+		state.refresh_media = Some(|items| {
+			let mut changed = items.to_vec();
+			let ModelMedia::ThreadAttachment(selection) = &mut changed[0] else {
+				unreachable!()
+			};
+			selection.attachment_id = Uuid::from_u128(999);
+			remote_image(&changed)
+		});
+	}));
+	let mut item = attachment(2);
+	if let ModelMedia::ThreadAttachment(selection) = &mut item {
+		selection.expected_digest = "a".repeat(64);
+	}
+	read(&mut fixture.run.context, item);
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
+	));
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
 }

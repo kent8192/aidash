@@ -46,25 +46,15 @@ in `environment.nodeSelector` and `environment.tolerations`; no Pod uses
 `hostNetwork`. The default loss tolerations are 30 seconds. Disk detach/reattach
 still determines recovery time.
 
-With `memoryRecovery.existingClaim` or `capabilities.storage.existingClaim`,
-required Pod affinity puts every server and worker on the same Cluster Node. The
-selector includes both roles and each Pod itself, allowing the first Pod to
-bootstrap the group. Both Deployments use `Recreate` so a replacement does not
-surge onto a second machine with a shared ReadWriteOnce claim. This profile pauses
-during replacement and disk recovery. Keep any additional affinity compatible
-with this placement. `capabilities.storage.existingClaim` is mounted at
-`/var/lib/aidash/capabilities`; the capability object store is its `objects/`
-child, which the application creates and restricts to its own UID (a fresh
-volume root belongs to root and cannot be chmodded by the application).
-
-`workloadKind: StatefulSet` renders the server, worker and Runner as StatefulSets
-that replace their one Pod in place, keeping the same affinity. With
-`highAvailability.enabled`, which requires StatefulSets, each also gets a GKE
-`HighAvailabilityApplication`: once its Cluster Node has been unreachable for
-`highAvailability.afterNodeUnreachableSeconds` (20), Stateful HA force-deletes
-the Pod and force-attaches its regional disks wherever it is rescheduled. This
-needs the cluster's Stateful HA add-on and claims on a regional
-`regional-hard-failover` StorageClass; production uses both (ADR 0067).
+Server, worker and Runner run as stateless Deployments using `RollingUpdate`
+with no persistent volume claims (ADR 0276, ADR 0278). Worker Pods scale
+horizontally across Cluster Nodes under HorizontalPodAutoscaler without Pod
+co-location affinity. Configure `capabilities.storage` (`type: gcs` or `s3` with
+`bucket`) for Tenant-owned blobs and upload staging, and `memoryRecovery`
+(`backend: gcs` or `s3` with `bucket`) for the independently retained Home
+revocation ledger. NATS JetStream runs in `Memory` mode without a persistent
+volume claim, and database authentication selects `workload_certificate`,
+`cloud_sql_iam`, or `local` through `database.authMode` (ADR 0277).
 
 ## Telemetry (OpenTelemetry)
 
@@ -161,7 +151,7 @@ Workers push the Work Queue gauges, including `aidash_work_queue_runnable_items`
 
 Set `worker.autoscaling.enabled: true` to opt into an `autoscaling/v2`
 `HorizontalPodAutoscaler` (`<release>-aidash-worker`) targeting the worker
-Deployment or StatefulSet. The chart omits fixed `spec.replicas` on the worker
+Deployment. The chart omits fixed `spec.replicas` on the worker
 workload so Helm upgrades do not override HPA-managed scaling, sizes
 `AIDASH_DATABASE_CONNECTION_BUDGET` and `AIDASH_DATABASE_CONNECTION_REPLICAS`
 for `max(worker.replicas, worker.autoscaling.maxReplicas)`, and configures:
@@ -194,12 +184,8 @@ the Deployment owns that exports the same series with those labels. Autoscaled
 workers export metrics every 15 seconds (`telemetry.metricExportIntervalMs`
 overrides) so the HPA sees backlog changes within a scrape or two.
 
-When `memoryRecovery.existingClaim` or `capabilities.storage.existingClaim`
-(ReadWriteOnce shared claim) is set, required Pod affinity co-locates all
-worker Pods on the same Cluster Node as the server, so `worker.autoscaling`
-remains bounded by that single Cluster Node's CPU, memory and ephemeral storage.
-Deployments without shared RWO claims scale worker Pods horizontally across
-Cluster Nodes.
+Because standing workloads mount no shared ReadWriteOnce claims, worker Pods
+scale horizontally across Cluster Nodes under `worker.autoscaling`.
 
 ## Edge, settings and network
 
@@ -543,12 +529,13 @@ It has no rights in the installer namespace, so a compromised Runner cannot exec
 into the installer, which mounts the host root. It cannot read Secrets or patch
 Cluster Nodes. The guard has no API token.
 
-The Runner has one replica, `Recreate` updates, and a ReadWriteOnce journal. It
-requires Kubernetes 1.37 or later, because Execution Pods resize their pod-level
-requests in place; the chart refuses to render it on older clusters.
-Set `execution.runner.journal.existingClaim` to reuse a retained journal, or
-provide a storage class and size for its kept claim. Use a class with reclaim
-`Retain` on GCP. Supply its bearer token using `execution.runner.existingSecret`
+The Runner runs as a stateless Active-Standby Deployment (`execution.runner.replicas`,
+`RollingUpdate`) with its journal externalized to the PostgreSQL `runner` schema
+and Object Storage (ADR 0278). It requires Kubernetes 1.37 or later, because
+Execution Pods resize their pod-level requests in place; the chart refuses to
+render it on older clusters. Task Layers mount Pod-owned CSI Generic Ephemeral
+Volumes when `execution.pods.storageClassName` is set and bounded disk `emptyDir`
+volumes otherwise. Supply its bearer token using `execution.runner.existingSecret`
 and `execution.runner.tokenKey`; never put it in Helm values.
 
 Task Pods mount the digest-pinned execution image read-only below the Space Base and
@@ -622,8 +609,9 @@ grows above 80 % of the request and shrinks from the 10-minute peak, never
 outside the 100m / 256 MiB floor and the capacity. Every Task operation carries
 its Task and Pod generations.
 The Runner observes Pods every 10 seconds. The server advances the generation
-after 30 seconds without a renewal. A Pod idles after five minutes and resumes
-with its existing claim. An active time-limited Background process or Live preview
+after 30 seconds without a renewal. A Pod stops five minutes after its last
+command, once its files are saved, and the next command restores them on a
+fresh Pod. An active time-limited Background process or Live preview
 keeps it running. The warm pool is scoped to a Space and image for 30 minutes
 after Task activity. Set `execution.pods.warmPoolSize` to 0–16 (default 2).
 
@@ -673,8 +661,9 @@ preview runtime and its acceptance remain dependent on Issue 405.
 With the Runner enabled the chart also renders the application's capability
 profile (`<release>-aidash-capability-profile`) and points server and worker at it
 through `AIDASH_CAPABILITY_PROFILE`, with `admission: true`. It shares the Runner's
-guest/resource limits (without the Runner-only `host_tasks`), stores objects in
-`capabilities.storage.existingClaim` (required), caps the operation and install
+guest/resource limits (without the Runner-only `host_tasks`), configures Object
+Storage from `capabilities.storage.type` (`gcs` or `s3`) and
+`capabilities.storage.bucket` (required), caps the operation and install
 limits at `maximum_seconds`, and names the `<release>-execution-runner:8949`
 endpoint, Execution Pod image, RuntimeClass and sandbox namespace. Server and
 worker verify the Runner's Cell DNS name and present their Workload Certificates.
@@ -723,19 +712,38 @@ It uses a private kubeconfig, a new kind cluster and upstream gVisor, and delete
 only that cluster after saving health/resource evidence. ARM's archive checksum
 is used only for local verification; it does not establish a GKE ARM profile.
 
+### App Pods
+
+Tenant Apps, the built-in ones included, run in App Pods. Build their image from
+`runner/app_pod/Dockerfile` in the repository root and set
+`execution.runner.appPods.image` to its registry digest. It needs
+`execution.pods.enabled` and `execution.egress.enabled`, and `preview.enabled` to
+open an app. An App Pod answers only the Preview gateway and reaches only the
+Egress gateway. Without the image, apps are listed but do not open.
+
+### App API token key
+
+The Egress gateway, and a Preview gateway outside the API process, sign or check
+App API tokens. Put a random `AIDASH_APP_API_TOKEN_KEY` of at least 32 bytes in the
+server's Secret (and in the worker's when it has its own). The chart gives both
+gateways this entry and no other one. Without it, apps and Script tools cannot call
+the App API: the gateways warn at startup, and the server refuses their tokens.
+
 ### External Agent jobs
 
 Build the ACP worker from `runner/acp.Dockerfile` and set
 `execution.runner.externalAgentJobs.image` to its registry digest.
 Enable the job manager with `execution.runner.externalAgentJobs.enabled`.
-It needs a CSI storage class that supports `ReadWriteOncePod` and the address
-of a dedicated CONNECT proxy for the permitted vendor hosts. Enable
+It needs the address of a dedicated CONNECT proxy for the permitted vendor
+hosts. Its Pods mount no persistent volume (ADR 0279). Enable
 `preview.enabled` to let the Run's requester sign in through Browser Handover.
 The Preview gateway can reach the authentication desktop on
 `preview.handoverPort`. Each person's profile is scoped to the selected harness.
 
-Jobs of one profile run one at a time on its `ReadWriteOncePod` claim, whatever
-`snapshotStrategy` says. ACP sessions live on the profile and nothing stores them
-across Pods yet, so no job runs on a copy (ADR 0252). `snapshotStrategy`,
-`snapshotHarnesses` and `snapshotWaitSeconds` are checked and reported, and take
-effect only once sessions have their own storage.
+Profiles and ACP sessions live encrypted in external storage, and each job
+unpacks its own copy. Jobs of one profile run one at a time, because a token
+refresh can invalidate the other copies. Jobs that use an API key through the
+Egress gateway run at the same time, and so do the jobs of a harness named in
+`snapshotHarnesses`. Name a harness there only after a recorded test showed that
+a refresh from a copy does not invalidate the stored profile. Sign-in jobs always
+run one at a time.

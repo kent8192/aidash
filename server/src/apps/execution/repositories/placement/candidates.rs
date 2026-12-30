@@ -9,6 +9,7 @@ use crate::{
 		native::ReadOnlyTx,
 	},
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::run_state::PersistedCapability;
 use aidash_domain::topology::work_queue::{QueueItemStatus, WorkQueueSummary};
 use chrono::{DateTime, Utc};
@@ -54,7 +55,7 @@ fn selection(command: bool, idle: bool) -> SelectStatement {
 				Expr::cust("o.result->'placement_wait'"),
 				Alias::new("placement"),
 			)
-			.and_where(Expr::col(("o", "state")).eq("prepared"))
+			.and_where(Expr::col(("o", "state")).eq(OperationState::Prepared.as_str()))
 			.and_where(Expr::cust("o.result->'placement_wait' IS NOT NULL"));
 	} else {
 		select
@@ -95,15 +96,20 @@ fn eligible_query(command: bool, space: Option<Uuid>) -> SelectStatement {
 	select
 }
 
+fn decode_wait(row: &crate::database::native::Row) -> Option<PlacementWait> {
+	// A corrupt marker must not hold up recovery for every Space.
+	row.try_get("placement")
+		.inspect_err(|_| metrics::counter!("aidash_placement_invalid_waits_total").increment(1))
+		.ok()
+}
+
 fn decode_candidates(
 	rows: Vec<crate::database::native::Row>,
 	command: bool,
 	candidates: &mut Vec<Candidate>,
 ) -> Result<()> {
 	for row in rows {
-		// A corrupt marker must not hold up recovery for every Space.
-		let Ok(wait) = row.try_get::<PlacementWait>("placement") else {
-			metrics::counter!("aidash_placement_invalid_waits_total").increment(1);
+		let Some(wait) = decode_wait(&row) else {
 			continue;
 		};
 		let id = row.try_get::<Uuid>("id")?;
@@ -168,10 +174,16 @@ pub(crate) async fn unlocked_turn(
 	space: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
-	let candidates = eligible_read_only(tx, Some(space)).await?;
-	Ok(candidates
-		.iter()
-		.any(|c| c.id == id && c.generation.is_none() && c.wait.due() <= now))
+	let (sql, values) = eligible_query(false, Some(space))
+		.and_where(Expr::col(("r", "id")).eq(Expr::value(id)))
+		.build(PostgresQueryBuilder);
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		return Ok(false);
+	};
+	Ok(
+		decode_wait(&crate::database::native::Row::from_backend(row))
+			.is_some_and(|wait| wait.due() <= now),
+	)
 }
 
 fn record_eligible_metrics(target: &Candidate, now: DateTime<Utc>) {

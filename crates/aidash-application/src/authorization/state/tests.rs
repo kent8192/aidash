@@ -1,9 +1,6 @@
 use super::*;
 use aidash_domain::ForbiddenReason;
-use aidash_domain::{
-	RunControl, RunMetadata, RunPhase, TaskStatus, context::Context, policy::Resource,
-	run_state::RawRun,
-};
+use aidash_domain::{RunMetadata, context::Context, policy::Resource, run_state::RawRun};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::json;
@@ -18,6 +15,7 @@ fn thread() -> Thread {
 		id: id(1),
 		title: "saved thread".into(),
 		created_by: "subject".into(),
+		completion_review: None,
 		revision: 4,
 		created_at: Utc::now(),
 	}
@@ -28,42 +26,22 @@ fn task(value: u128) -> Task {
 		thread_id: id(1),
 		title: "task".into(),
 		description: "description".into(),
-		status: TaskStatus::Open,
-		goal: None,
-		outcome: None,
-		outcome_reason: None,
-		requirements: json!({}),
-		owner: None,
-		created_by: "saved-author".into(),
-		dependencies: vec![],
-		parent_id: None,
-		task_model: None,
-		started_by_duty: None,
 		revision: 1,
-		created_at: Utc::now(),
+		..crate::test_support::open_task("saved-author".into(), Utc::now())
 	}
 }
 fn run(value: u128, visible: bool) -> RawRun {
 	RawRun {
 		metadata: RunMetadata {
-			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id: id(value),
 			task_id: id(2),
 			thread_id: id(1),
 			home_node: "aidash://home".into(),
 			agent_id: if visible { "saved-agent" } else { "hidden" }.into(),
 			agent_version: "1".into(),
-			phase: RunPhase::Ready,
-			control: RunControl::Active,
-			step: 0,
 			revision: 3,
-			observed_input_seq: 0,
 			ledger_worker_ready: false,
-			control_revision: 0,
-			control_source: Default::default(),
-			causes: Default::default(),
-			lease_owner: None,
-			updated_at: Utc::now(),
+			..crate::test_support::ready_run_metadata(Utc::now())
 		},
 		context: serde_json::to_value(Context::default()).unwrap(),
 		pending: json!({"state_version":1,"data":{},"recovery":{"retry":null}}),

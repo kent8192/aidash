@@ -34,7 +34,7 @@ pub struct Request {
 
 	#[schemars(with = "Entry")]
 	pub definition: Value,
-	pub status: String,
+	pub status: super::lifecycle::GenerationRequestStatus,
 	pub reason: String,
 	pub depth: i32,
 	pub quota_released: bool,
@@ -90,7 +90,7 @@ pub struct Control {
 pub struct History {
 	pub sequence: i64,
 	pub request_id: Uuid,
-	pub status: String,
+	pub status: super::lifecycle::GenerationRequestStatus,
 	pub actor: String,
 	pub reason: String,
 	pub created_at: DateTime<Utc>,
@@ -116,19 +116,17 @@ impl Request {
 		resource_attributes(&self.policy_id, &self.root_subject, self.task_id)
 	}
 	pub fn active(&self) -> bool {
-		matches!(
-			self.status.as_str(),
-			"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-		)
+		!matches!(self.phase(), super::lifecycle::Phase::Terminal(_))
 	}
 }
 impl Action {
-	pub fn status(&self) -> &'static str {
+	pub fn status(&self) -> super::lifecycle::GenerationRequestStatus {
+		use super::lifecycle::GenerationRequestStatus as Status;
 		match self {
-			Self::Approve => "QUEUED",
-			Self::Deny => "DENIED",
-			Self::Stop => "STOPPED",
-			Self::Delete => "DELETED",
+			Self::Approve => Status::Queued,
+			Self::Deny => Status::Denied,
+			Self::Stop => Status::Stopped,
+			Self::Delete => Status::Deleted,
 		}
 	}
 	pub fn authorization(&self) -> &'static str {
@@ -140,7 +138,7 @@ impl Action {
 	}
 	pub fn accepts(&self, job: &Request) -> bool {
 		match self {
-			Self::Approve | Self::Deny => job.status == "PENDING_APPROVAL",
+			Self::Approve | Self::Deny => job.phase() == super::lifecycle::Phase::PendingApproval,
 			Self::Stop => job.active(),
 			Self::Delete => !job.active(),
 		}

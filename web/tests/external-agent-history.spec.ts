@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { setup } from "./collaboration-fixture";
+import { fixture, setup } from "./collaboration-fixture";
 
 test("a Task execution shows its saved External Agent exchange on demand", async ({
   page,
@@ -248,5 +248,79 @@ test("a Task execution shows its saved External Agent exchange on demand", async
     dialog.getByText(/Move the references to the final slide/),
   ).toBeVisible();
 
+  expect(errors).toEqual([]);
+});
+
+test("assigning a new findings task skips the execution check until task details open", async ({
+  page,
+}) => {
+  const { finishRuns, errors } = await setup(page, {
+    subject: true,
+    locale: "en-US",
+  });
+  finishRuns();
+  const history = "/api/executions/run-0/external-agent-history";
+  await page.route(`**${history}`, (route) =>
+    route.fulfill({
+      json: {
+        exchanges: [
+          {
+            exchange_id: "report",
+            captured_at: "2026-11-30T00:00:00Z",
+            record_count: 1,
+          },
+        ],
+        next_before: null,
+      },
+    }),
+  );
+  await page.route(`**${history}/report`, (route) =>
+    route.fulfill({ json: { records: [] } }),
+  );
+  const { threads, tasks } = fixture();
+  const thread = threads[0];
+  await page.route("**/api/threads/thread-one/tasks", async (route) => {
+    const task = {
+      ...tasks[0],
+      ...route.request().postDataJSON(),
+      id: "findings-task",
+      status: "OPEN",
+      owner: null,
+    };
+    await page.route("**/api/threads/thread-one", (read) =>
+      read.fulfill({
+        json: { thread, tasks: [tasks[0], task], messages: [], events: [] },
+      }),
+    );
+    await route.fulfill({ json: task });
+  });
+  let checks = 0;
+  await page.route("**/api/tasks/findings-task/executions**", (route) => {
+    checks += 1;
+    return route.fulfill({ json: { items: [], next_cursor: null } });
+  });
+
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button").filter({ hasText: "Researcher" }).click();
+  await dialog.locator("summary").filter({ hasText: "1 record" }).click();
+  await dialog.getByRole("button", { name: "Create findings task" }).click();
+  await dialog.getByRole("button", { name: "Assign an Agent" }).click();
+  await expect(dialog.locator("select[name=agent]")).toBeVisible();
+  expect(checks).toBe(0);
+
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("button", { name: "Tasks and results", exact: true })
+    .click();
+  await dialog
+    .getByRole("button")
+    .filter({ hasText: "Extract External Agent findings" })
+    .click();
+  await expect(dialog.getByRole("button", { name: /abandon/i })).toBeVisible();
+  expect(checks).toBe(1);
   expect(errors).toEqual([]);
 });

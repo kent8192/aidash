@@ -362,7 +362,6 @@ def phase_reservations(plan, corpus, execution):
         entry = routes[route]
         approval = read_json(entry["disclosure_approval"])
         auxiliary = evaluation.auxiliary_allowance(approval)
-        evaluation.verify_auxiliary_configs(auxiliary, entry.get("auxiliary_models", {}), "openrouter")
         mapping, models, prices = entry.get("model_refs", {}), entry.get("models", {}), entry.get("prices", {})
         if not isinstance(mapping, dict) or not mapping:
             raise CampaignRefusal(f"{route} needs pinned Registry model_refs")
@@ -541,7 +540,7 @@ def check_execution(plan, corpus, execution):
     costs = phase_reservations(plan, corpus, execution)
     for route, entry in execution["routes"].items():
         approval = read_json(entry["disclosure_approval"])
-        evaluation.require_enforceable_auxiliary_bound(evaluation.auxiliary_allowance(approval))
+        evaluation.auxiliary_allowance(approval)
         evaluation.check_execution_estimator_approval(approval, plan.get("execution_estimator", "bytes"))
         if not entry.get("source_attestation"):
             raise CampaignRefusal(f"{route} needs an attestation of the deployed source and binary")

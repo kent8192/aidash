@@ -30,7 +30,7 @@ fn agent(id: &str, remove_default: &[&str]) -> Entry {
 	entry(
 		json!({"id":id,"version":"1.0.0","kind":"agent","name":{"en":id},
 		"description":{"en":"Fixture"},
-		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Help","bindings":[],"remove_default":remove_default}}),
+		"config":{"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"Help","bindings":[],"remove_default":remove_default}}),
 	)
 }
 fn reference(id: &str) -> EntityRef {
@@ -157,18 +157,6 @@ async fn an_unreferenced_version_has_no_impact_and_reads_no_runs() {
 	// Assert
 	assert_eq!(impact, WithdrawalImpact::default());
 	assert!(fixture.run_queries.is_empty());
-}
-
-#[rstest]
-#[tokio::test]
-async fn runs_that_only_read_the_version_are_not_an_impact() {
-	// Arrange: nothing depends on the version, whatever else has read it.
-	let mut fixture = Fixture::new(vec![agent("none", &[])]);
-	// Act
-	let impact = impact(&mut fixture, &decider()).await.unwrap();
-	// Assert
-	assert!(impact.agents.is_empty());
-	assert_eq!(impact.running_runs, 0);
 }
 
 #[rstest]

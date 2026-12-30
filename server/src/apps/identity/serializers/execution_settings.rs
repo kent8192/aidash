@@ -144,10 +144,60 @@ impl TenantExecutionSettings {
 	}
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GoalJudgeModel {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub investigation: Option<aidash_domain::goal::investigation::Settings>,
+	/// Backward-compatible first Goal judge model (`goal_judge_models.first()`).
+	#[serde(default)]
 	pub model: Option<aidash_domain::registry::EntityRef>,
+	/// Ordered Goal judge models (up to 3), checked in order for a distinct Model Family (ADR 0270).
+	#[serde(default, rename = "goal_judge_models")]
+	pub models: Vec<aidash_domain::registry::EntityRef>,
+	/// When true, hold Goal judgment instead of falling back to a same-family judge (ADR 0270).
+	#[serde(default)]
+	pub require_distinct_judge_family: bool,
+}
+
+impl GoalJudgeModel {
+	pub(crate) fn from_policy(policy: aidash_domain::goal::GoalJudgePolicy) -> Self {
+		Self {
+			investigation: None,
+			model: policy.models.first().cloned(),
+			models: policy.models,
+			require_distinct_judge_family: policy.require_distinct_judge_family,
+		}
+	}
+
+	pub(crate) fn with_investigation(
+		mut self,
+		investigation: aidash_domain::goal::investigation::Settings,
+	) -> Self {
+		self.investigation = Some(investigation);
+		self
+	}
+
+	pub(crate) fn into_policy(self) -> crate::Result<aidash_domain::goal::GoalJudgePolicy> {
+		let models = if !self.models.is_empty() {
+			if let Some(ref model) = self.model
+				&& self.models.first() != Some(model)
+			{
+				return Err(crate::Error::Invalid(
+					"Goal judge update has contradictory model and goal_judge_models fields".into(),
+				));
+			}
+			self.models
+		} else {
+			self.model.into_iter().collect()
+		};
+		let policy = aidash_domain::goal::GoalJudgePolicy {
+			models,
+			require_distinct_judge_family: self.require_distinct_judge_family,
+		};
+		policy.validate()?;
+		Ok(policy)
+	}
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -193,5 +243,48 @@ mod tests {
 		// CPU/memory reservation stays preserved when omitted.
 		assert_eq!(applied.start_cpu_millis, Some(300));
 		assert_eq!(applied.floor_cpu_millis, Some(150));
+	}
+
+	#[test]
+	fn goal_judge_model_serializer_supports_legacy_ordered_and_rejects_contradictory_or_over_limit()
+	{
+		let m1 = aidash_domain::registry::EntityRef {
+			id: "m1".into(),
+			version: "1".into(),
+		};
+		let m2 = aidash_domain::registry::EntityRef {
+			id: "m2".into(),
+			version: "1".into(),
+		};
+
+		let legacy: GoalJudgeModel =
+			serde_json::from_value(serde_json::json!({"model": m1})).unwrap();
+		let policy = legacy.into_policy().unwrap();
+		assert_eq!(policy.models, vec![m1.clone()]);
+		assert!(!policy.require_distinct_judge_family);
+
+		let roundtrip = GoalJudgeModel::from_policy(aidash_domain::goal::GoalJudgePolicy {
+			models: vec![m1.clone(), m2.clone()],
+			require_distinct_judge_family: true,
+		});
+		assert_eq!(roundtrip.model, Some(m1.clone()));
+		assert_eq!(roundtrip.models, vec![m1.clone(), m2.clone()]);
+		assert!(roundtrip.require_distinct_judge_family);
+
+		let contradictory = GoalJudgeModel {
+			investigation: None,
+			model: Some(m2.clone()),
+			models: vec![m1.clone(), m2],
+			require_distinct_judge_family: false,
+		};
+		assert!(contradictory.into_policy().is_err());
+
+		let duplicate = GoalJudgeModel {
+			investigation: None,
+			model: None,
+			models: vec![m1.clone(), m1],
+			require_distinct_judge_family: false,
+		};
+		assert!(duplicate.into_policy().is_err());
 	}
 }

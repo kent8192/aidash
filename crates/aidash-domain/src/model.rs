@@ -1,5 +1,9 @@
 //! Model configuration and accepted media-route invariants.
-use crate::{Error, Result, projection::PromptCache, provider::cache::CacheResolution};
+use crate::{
+	Error, Result,
+	projection::{PromptCache, PromptCacheTtl},
+	provider::cache::{CacheResolution, ResolvedCacheTtl},
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -93,6 +97,91 @@ pub struct ModelConfig {
 	/// them off.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cache_mode: Option<CacheMode>,
+	/// Optional vendor family identifier declared on Keyless (`openai_compatible`)
+	/// model definitions (ADR 0270). Omitted when absent so stored digests stay
+	/// unchanged.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model_family: Option<String>,
+}
+
+/// Canonical vendor family identifier used for cross-model Goal judgment
+/// separation (ADR 0270).
+#[derive(
+	Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct ModelFamily(String);
+
+impl ModelFamily {
+	pub fn parse(raw: &str) -> Result<Self> {
+		let trimmed = raw.trim();
+		if trimmed != raw
+			|| trimmed.is_empty()
+			|| trimmed.len() > 64
+			|| !trimmed
+				.bytes()
+				.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+		{
+			return Err(Error::Invalid(
+				"model_family must be 1 to 64 lowercase ASCII letters, digits, hyphens, or underscores"
+					.into(),
+			));
+		}
+		Ok(Self(normalize_vendor_family(trimmed)))
+	}
+
+	pub fn as_str(&self) -> &str {
+		&self.0
+	}
+}
+
+impl std::fmt::Display for ModelFamily {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl AsRef<str> for ModelFamily {
+	fn as_ref(&self) -> &str {
+		&self.0
+	}
+}
+
+impl std::ops::Deref for ModelFamily {
+	type Target = str;
+	fn deref(&self) -> &Self::Target {
+		&self.0
+	}
+}
+
+impl TryFrom<String> for ModelFamily {
+	type Error = Error;
+
+	fn try_from(value: String) -> Result<Self> {
+		Self::parse(&value)
+	}
+}
+
+impl From<ModelFamily> for String {
+	fn from(value: ModelFamily) -> Self {
+		value.0
+	}
+}
+
+fn normalize_vendor_family(raw: &str) -> String {
+	let lower = raw.trim().to_ascii_lowercase();
+	match lower.as_str() {
+		"anthropic" => "anthropic".into(),
+		"openai" => "openai".into(),
+		"google" => "google".into(),
+		"deepseek" => "deepseek".into(),
+		"qwen" => "qwen".into(),
+		"meta" | "meta-llama" => "meta".into(),
+		"mistral" | "mistralai" => "mistral".into(),
+		"x-ai" | "xai" => "xai".into(),
+		"cohere" => "cohere".into(),
+		_ => lower,
+	}
 }
 
 /// The provider API a model route speaks. The transport never switches
@@ -170,6 +259,10 @@ pub const OPENAI_COMPATIBLE: &str = "openai_compatible";
 /// breakpoints. A declaration alone never sends them elsewhere (ADR 0019,
 /// ADR 0115). Each prefix here was confirmed on a live route.
 pub const EXPLICIT_CACHE_PREFIXES: &[&str] = &["anthropic/", "openai/gpt-5.6", "openai/gpt-6"];
+
+/// OpenRouter model slug prefixes whose explicit cache breakpoints accept
+/// the extended one-hour TTL (`"1h"`) (ADR 0267).
+pub const EXTENDED_CACHE_TTL_PREFIXES: &[&str] = &["anthropic/"];
 
 /// Other OpenRouter slug prefixes whose providers cache matching prefixes
 /// without markers (ADR 0019, ADR 0115).
@@ -613,6 +706,15 @@ impl ModelConfig {
 				.any(|prefix| self.model_id.starts_with(prefix))
 	}
 
+	/// Whether this route supports one-hour explicit cache TTL (`"1h"`)
+	/// (ADR 0267). Only OpenRouter `anthropic/` explicit-cache routes do.
+	pub fn supports_extended_cache_ttl(&self) -> bool {
+		self.accepts_cache_breakpoints()
+			&& EXTENDED_CACHE_TTL_PREFIXES
+				.iter()
+				.any(|prefix| self.model_id.starts_with(prefix))
+	}
+
 	/// Whether this route needs `prompt_cache_options: {mode: "explicit"}`. Its
 	/// implicit write would otherwise cover the volatile last message of every
 	/// request, which the next request can never read. Declaring `none` sends it
@@ -663,6 +765,42 @@ impl ModelConfig {
 		}
 	}
 
+	/// Validate optional `model_family` on registration (ADR 0270). Only
+	/// Keyless (`openai_compatible`) definitions may declare one.
+	pub fn validate_model_family(&self) -> Result<()> {
+		let Some(raw) = &self.model_family else {
+			return Ok(());
+		};
+		if self.provider != OPENAI_COMPATIBLE {
+			return Err(Error::Invalid(format!(
+				"model {} cannot declare model_family; only Keyless (openai_compatible) models may declare it",
+				self.model_id
+			)));
+		}
+		ModelFamily::parse(raw)?;
+		Ok(())
+	}
+
+	/// Derive the canonical `ModelFamily` for cross-model Goal judgment
+	/// separation (ADR 0270). Returns `None` for Keyless models without a
+	/// declared `model_family` or any unclassifiable route.
+	pub fn model_family(&self) -> Option<ModelFamily> {
+		if self.uses_plan_connection() || self.provider == "chatgpt" {
+			return Some(ModelFamily("openai".into()));
+		}
+		if self.is_openrouter() {
+			let prefix = self.model_id.split_once('/')?.0.trim().to_ascii_lowercase();
+			return ModelFamily::parse(&prefix).ok();
+		}
+		if self.provider == OPENAI_COMPATIBLE {
+			return self
+				.model_family
+				.as_deref()
+				.and_then(|raw| ModelFamily::parse(raw).ok());
+		}
+		None
+	}
+
 	/// An `explicit` declaration is accepted only for allowlisted slugs.
 	pub fn validate_cache_mode(&self) -> Result<()> {
 		if self.cache_mode == Some(CacheMode::Explicit) && !self.accepts_cache_breakpoints() {
@@ -703,6 +841,51 @@ impl ModelConfig {
 		} else {
 			CacheResolution::Unsupported
 		}
+	}
+
+	/// Resolve the effective explicit prompt-cache TTL for a main Run step on
+	/// this model (ADR 0267). Returns `None` when explicit breakpoints are
+	/// inactive. Routes that only support 5-minute markers (`openai/gpt-5.6`,
+	/// `openai/gpt-6`) or non-marker modes ignore/clamp an explicit `1h`
+	/// request without failing admission.
+	pub fn resolve_prompt_cache_ttl(
+		&self,
+		agent_cache: Option<PromptCache>,
+		agent_ttl: Option<PromptCacheTtl>,
+		long_lived_role: bool,
+	) -> Option<ResolvedCacheTtl> {
+		if self.resolve_prompt_cache(agent_cache) != CacheResolution::Markers {
+			return None;
+		}
+		let requested = match agent_ttl.unwrap_or_default() {
+			PromptCacheTtl::Auto => {
+				if long_lived_role {
+					ResolvedCacheTtl::OneHour
+				} else {
+					ResolvedCacheTtl::FiveMinutes
+				}
+			}
+			PromptCacheTtl::FiveMinutes => ResolvedCacheTtl::FiveMinutes,
+			PromptCacheTtl::OneHour => ResolvedCacheTtl::OneHour,
+		};
+		Some(match requested {
+			ResolvedCacheTtl::OneHour if self.supports_extended_cache_ttl() => {
+				ResolvedCacheTtl::OneHour
+			}
+			_ => ResolvedCacheTtl::FiveMinutes,
+		})
+	}
+
+	/// Resolve the effective explicit prompt-cache TTL for a standalone `Model Call`
+	/// (Goal judgment, compaction summary, auxiliary inference, MCP sampling,
+	/// memory calls). Standalone calls never sleep across Stints and always use
+	/// `5m` when explicit breakpoints are active (ADR 0267).
+	pub fn resolve_standalone_prompt_cache_ttl(
+		&self,
+		agent_cache: Option<PromptCache>,
+	) -> Option<ResolvedCacheTtl> {
+		(self.resolve_prompt_cache(agent_cache) == CacheResolution::Markers)
+			.then_some(ResolvedCacheTtl::FiveMinutes)
 	}
 
 	pub fn require_media_types<'a>(
@@ -754,12 +937,6 @@ impl ModelConfig {
 				.iter()
 				.filter_map(crate::provider::ContentPart::route_format),
 		)
-	}
-
-	/// Whether a current route accepts `media_type` (an image MIME type or an
-	/// audio format name).
-	pub fn has_current_media_route_for_type(&self, media_type: &str) -> bool {
-		self.has_current_media_route([media_type])
 	}
 
 	pub fn has_current_media_route<'a>(&self, formats: impl IntoIterator<Item = &'a str>) -> bool {

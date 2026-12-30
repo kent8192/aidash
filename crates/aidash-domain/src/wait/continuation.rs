@@ -118,6 +118,8 @@ pub enum TeamWaitCause {
 	/// An independent reader waits until its peers commit their readings
 	/// (ADR 0211).
 	ReadingPeers { duration: BoundedWaitSeconds },
+	/// A delivery question waits at most until its original deadline.
+	DeliveryFollowUp { duration: BoundedWaitSeconds },
 }
 
 impl TeamWaitCause {
@@ -125,7 +127,7 @@ impl TeamWaitCause {
 	pub fn ceiling(&self) -> BoundedWaitSeconds {
 		match self {
 			Self::Participant | Self::Handoff { .. } => BoundedWaitSeconds::TEAM_CEILING,
-			Self::ReadingPeers { duration } => *duration,
+			Self::ReadingPeers { duration } | Self::DeliveryFollowUp { duration } => *duration,
 		}
 	}
 }
@@ -175,7 +177,11 @@ impl ToolContinuation {
 	/// no recovery state.
 	pub fn install(&self, state: &mut RecoveryState) {
 		match self {
-			Self::AwaitTeam(TeamWaitCause::Participant | TeamWaitCause::ReadingPeers { .. }) => {
+			Self::AwaitTeam(
+				TeamWaitCause::Participant
+				| TeamWaitCause::ReadingPeers { .. }
+				| TeamWaitCause::DeliveryFollowUp { .. },
+			) => {
 				state.team_wait = true;
 			}
 			Self::AwaitTeam(TeamWaitCause::Handoff { tasks, wait_tasks }) => {
@@ -239,6 +245,15 @@ impl ToolContinuation {
 			}
 			WaitReceipt::TeamAction => Ok(match (fields.team_wait, fields.conductor_request) {
 				(Some(true), Some(request)) => Self::AwaitConductorRequest { request },
+				(Some(true), None)
+					if output["status"] == "admitted"
+						&& output.get("delivery_ref").is_some()
+						&& output.get("request_id").is_some() =>
+				{
+					let duration = BoundedWaitSeconds::try_new(seconds)
+						.map_err(|error| ContinuationError::Malformed(error.to_string()))?;
+					Self::AwaitTeam(TeamWaitCause::DeliveryFollowUp { duration })
+				}
 				(Some(true), None) => Self::AwaitTeam(TeamWaitCause::Participant),
 				_ => Self::Continue,
 			}),
@@ -347,6 +362,10 @@ impl WorkReturnOutcome {
 /// What another team action did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TeamActionOutcome {
+	/// A newly admitted or replayed Delivery Follow-up. Closed requests have no wait.
+	DeliveryFollowUp {
+		remaining: Option<BoundedWaitSeconds>,
+	},
 	/// `ask` sent a request; the answer arrives as a team notice.
 	Asked,
 	/// `pass` handed the work on. A Participant that still holds requests
@@ -365,7 +384,8 @@ pub enum TeamActionOutcome {
 	ConductorRequestOpened { request: ConductorRequestId },
 	/// `write_note` posted to a board.
 	Noted,
-	/// `queue_enqueue` added items. The final wave waits for its results.
+	/// `queue_enqueue` added items. Only a final wave starts a team wait.
+	/// Another notice can wake the caller before the manifest arrives.
 	Enqueued { final_wave: bool },
 	/// The action committed but some dispatches failed, so the caller stays
 	/// awake to handle them.
@@ -412,6 +432,12 @@ impl ToolOutcome {
 			}) => AwaitTeam(TeamWaitCause::ReadingPeers {
 				duration: *wait_seconds,
 			}),
+			Self::TeamAction(TeamActionOutcome::DeliveryFollowUp {
+				remaining: Some(duration),
+			}) => AwaitTeam(TeamWaitCause::DeliveryFollowUp {
+				duration: *duration,
+			}),
+			Self::TeamAction(TeamActionOutcome::DeliveryFollowUp { remaining: None }) => Continue,
 			Self::TeamAction(
 				TeamActionOutcome::Asked
 				| TeamActionOutcome::Passed { holds_more: false }

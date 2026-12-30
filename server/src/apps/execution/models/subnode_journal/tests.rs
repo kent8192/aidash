@@ -1,5 +1,6 @@
 use super::*;
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::topology::journal::{AppliedTopology, Change};
 use serde_json::json;
@@ -14,7 +15,7 @@ tokio::task_local! {
 
 /// Each attempt owns exactly the transaction it commits. A caller can redeliver
 /// the same command after the five-attempt budget has been exhausted.
-async fn submit(
+pub(super) async fn submit(
 	pool: &crate::database::native::Pool,
 	scope: &TenancyScope,
 	stream: &Stream,
@@ -63,7 +64,7 @@ async fn submit(
 	unreachable!()
 }
 
-fn queue_topology() -> Change {
+pub(super) fn queue_topology() -> Change {
 	let doc = serde_json::from_value(json!({
 		"participants":[
 			{"id":"feeder","agent":"worker@1.0.0","why":"Supply items"},
@@ -506,19 +507,19 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 						.await
 						.unwrap();
 					assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), 1);
-					let ids = BTreeSet::from([stream.subnode, Uuid::new_v4()]);
-					let batch = Stream::rows_for(&mut *tx, &stream.tenant, &ids)
-						.await
-						.unwrap();
-					assert_eq!(batch.len(), 1);
-					assert_eq!(batch[&stream.subnode][0].dedup_key, "discard");
+					let other = Stream {
+						subnode: Uuid::new_v4(),
+						..stream.clone()
+					};
+					let both = [stream.clone(), other.clone()];
+					let folded = Stream::folded_all(&mut *tx, &both).await.unwrap();
+					let staged = &folded[&stream.subnode].state;
+					assert_eq!((staged.sequence, staged.seen.len()), (1, 1));
+					assert!(staged.seen.contains_key("discard"));
+					assert_eq!(folded[&other.subnode].state.sequence, 0);
 					tx.rollback_to_savepoint("discard_proposal").await.unwrap();
-					assert!(
-						Stream::rows_for(&mut *tx, &stream.tenant, &ids)
-							.await
-							.unwrap()
-							.is_empty()
-					);
+					let folded = Stream::folded_all(&mut *tx, &both).await.unwrap();
+					assert!(folded.values().all(|folded| folded.state.sequence == 0));
 					tx.release_savepoint("discard_proposal").await.unwrap();
 					assert!(stream.rows(&mut *tx).await.unwrap().is_empty());
 				}
@@ -784,6 +785,7 @@ async fn stopping_a_queue_increments_revisions_of_active_item_tasks(
 					queue: "items".into(),
 					item: "p1".into(),
 					task: item.id,
+					investigate: false,
 					budget_refused: false,
 					thread: None,
 				},
@@ -799,10 +801,17 @@ async fn stopping_a_queue_increments_revisions_of_active_item_tasks(
 		compare_projections(&mut *tx, &stream).await;
 		assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), 4);
 		tx.commit().await.unwrap();
-		let cancelled = store.task(&scope, item.id).await.unwrap();
+		let cancelled =
+			crate::database::test_root(async |outside| store.task(outside, &scope, item.id).await)
+				.await
+				.unwrap();
 		assert_eq!(cancelled.status, TaskStatus::Cancelled, "{status:?}");
 		assert_eq!(cancelled.revision, before.revision + 1, "{status:?}");
-		let other = store.task(&scope, unrelated.id).await.unwrap();
+		let other = crate::database::test_root(async |outside| {
+			store.task(outside, &scope, unrelated.id).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(
 			(other.status, other.revision),
 			(unrelated.status, unrelated.revision)
@@ -856,6 +865,8 @@ async fn conductor_replays_a_corrected_item_and_its_stop_read_only(
 		queue: "items".into(),
 		item: item.into(),
 		task,
+		// One queue straddles adoption. The first dispatch predates the new flag.
+		investigate: item == "p2",
 		budget_refused: false,
 		thread: None,
 	};
@@ -897,7 +908,10 @@ async fn conductor_replays_a_corrected_item_and_its_stop_read_only(
 	let mut expected = before.runtime.queues["items"].summary();
 	assert_eq!(expected.running, 2);
 	assert_eq!(expected.items[0].participants[0].task_id, Some(worker));
-	let pin = before.runtime.queues["items"].executions["p1"].pinned();
+	let executions = &before.runtime.queues["items"].executions;
+	assert!(!executions["p1"].investigate);
+	assert!(executions["p2"].investigate);
+	let pin = executions["p1"].pinned();
 	assert_eq!(pin.unwrap().item_task_id, first);
 	assert_eq!(expected.items[0].wait_reason, None);
 	expected.items[0].wait_reason = Some("Waiting to deliver result to recipient".into());
@@ -969,6 +983,8 @@ async fn conductor_replays_a_corrected_item_and_its_stop_read_only(
 		let mut tx = pool.begin(&read_scope).await.unwrap();
 		let restored = read(&mut *tx, thread.id).await.unwrap().unwrap();
 		let reloaded = &restored.runtime.queues["items"];
+		assert!(!reloaded.executions["p1"].investigate);
+		assert!(reloaded.executions["p2"].investigate);
 		assert_eq!(reloaded.summary(), expected);
 		assert_eq!(
 			reloaded.executions["p1"].participants["worker"].run,
@@ -1109,6 +1125,7 @@ async fn failed_item_notification_is_recoverable_without_readmitting_the_task(
 				queue: "items".into(),
 				item: "p1".into(),
 				task,
+				investigate: false,
 				budget_refused: false,
 				thread: None,
 			},
@@ -1248,6 +1265,7 @@ async fn an_erased_item_leaves_no_text_in_its_stream(#[future(awt)] database: Da
 				queue: "items".into(),
 				item: "p1".into(),
 				task,
+				investigate: false,
 				budget_refused: false,
 				thread: None,
 			},

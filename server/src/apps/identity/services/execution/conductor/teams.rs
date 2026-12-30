@@ -6,7 +6,7 @@ use crate::apps::execution::models::subnodes::{SubnodeOperationReceipt, SubnodeR
 use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::models::{ChannelAttachment, Message};
 use aidash_domain::agent_result::{
-	ExchangedFile, NoticeText, Notify, TeamNotice, render_quoted, render_texts,
+	DeferredExchange, ExchangedFile, NoticeText, Notify, TeamNotice, render_quoted, render_texts,
 };
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::team::TeamToolRefusal;
@@ -83,7 +83,7 @@ pub(crate) struct Member {
 	pub(super) model: Option<TaskModel>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(super) role_prompt: Option<RolePrompt>,
-	/// The member returned its work and waits to be asked again. Cleared when
+	/// The member returned or passed on its work and waits again. Cleared when
 	/// it receives a notice. A settled team completes such members (ADR 0195).
 	#[serde(default)]
 	pub(super) returned: bool,
@@ -119,10 +119,6 @@ async fn record_work(
 pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &mut Saved) -> Result<()> {
 	state.persist_in(&mut **access.tx, root).await?;
 	Ok(())
-}
-
-pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false, false, None).await
 }
 
 /// A modifying pass may already hold a Run, including the original
@@ -163,6 +159,14 @@ pub(crate) async fn prelock_root(
 	set_local(&mut **access.tx, "lock_timeout", previous).await
 }
 
+/// Holds the Tenant's policy before the first Card. A call under a worker's
+/// lease does not hold it yet, and a notice it delivers later checks the
+/// recipient's authority (ADR 0256).
+pub(super) async fn hold_policy(access: &mut Access) -> Result<()> {
+	let tenant = access.identity.tenant.clone();
+	crate::authorization::Authorization::hold(access.tx.native_mut(), &tenant).await
+}
+
 /// Take the head of a Card, then those of its open Subnodes, and then their
 /// Thread rows (ADR 0256). The plan stops and restarts Subnodes after it
 /// locked the Conductor's Task, and Thread rows come before Tasks. A Subnode
@@ -180,6 +184,7 @@ pub(super) async fn prelock_plan(access: &mut Access, card: Uuid) -> Result<()> 
 	.scalar_all(&mut **access.tx)
 	.await?;
 	cards.push(card);
+	hold_policy(access).await?;
 	let cards = crate::database::lock_order::SortedIds::new(cards);
 	crate::apps::execution::models::CardHead::lock_all_ordered(
 		&mut **access.tx,
@@ -236,6 +241,7 @@ async fn root_available(
 		// Card writers wait their turn on the Card's head (ADR 0222), then on
 		// the Thread row that Task triggers still lock until #1847's PR 4.
 		limit_root_lock(access, deadline).await?;
+		hold_policy(access).await?;
 		if !crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, root).await? {
 			return Ok(false);
 		}
@@ -289,23 +295,7 @@ pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) ->
 }
 
 pub(crate) async fn parent_thread(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
-	parent_thread_in(&mut **access.tx, thread).await
-}
-
-async fn parent_thread_in(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	thread: Uuid,
-) -> Result<Option<Uuid>> {
-	native::query_scalar::<Option<Uuid>>(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await
-	.map(Option::flatten)
+	super::requests::parent_card(&mut **access.tx, thread).await
 }
 
 /// The recorded source and its enclosing Threads. Use only during a proof
@@ -369,7 +359,7 @@ pub(crate) async fn node_input_candidate(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: &aidash_domain::RunMetadata,
 ) -> Result<Option<(Uuid, Uuid)>> {
-	let Some(card) = parent_thread_in(tx, run.thread_id).await? else {
+	let Some(card) = super::requests::parent_card(tx, run.thread_id).await? else {
 		return Ok(None);
 	};
 	let Some(state) = journal::read(tx, card).await? else {
@@ -421,6 +411,7 @@ pub(super) async fn link(
 				scratch_space_id: scratch,
 				created_by: &subject,
 				card_thread_id: Some(subnode),
+				completion_review: None,
 			},
 		)
 		.await?;
@@ -808,6 +799,10 @@ async fn conduct_inner(
 			.await?;
 	}
 	let reasons = topology::team::change_reasons(previous.as_ref().map(|s| &s.document), &doc);
+	let previous_duties = previous
+		.as_ref()
+		.map(|s| s.document.duties.clone())
+		.unwrap_or_default();
 	let mut existing = None;
 	// The Task each Participant id held before this change. A replacement Task
 	// for the same id takes over its Layer unless the Conductor asked for a
@@ -1080,7 +1075,18 @@ async fn conduct_inner(
 		{
 			m.allowance = t.allowance();
 			m.external_agent = t.external_snapshot(&id, (revision + 1) as u64);
-			if !restarted.is_empty() {
+			// A seat whose Run has ended takes no input. It keeps its place until
+			// the team is applied again, and its end never blocks a revision.
+			let ended = match m.run {
+				Some(member_run) => {
+					let receiver =
+						RunInput::read_run(&mut **management.access.tx, member_run).await?;
+					receiver.phase().is_terminal()
+						|| receiver.control == aidash_domain::RunControl::Cancelled
+				}
+				None => false,
+			};
+			if ended || !restarted.is_empty() {
 				members.insert(id, m);
 				continue;
 			}
@@ -1472,6 +1478,19 @@ async fn conduct_inner(
 	{
 		persist(management.access, task.thread_id, &mut state).await?;
 	}
+	let duties = Box::pin(super::duties::reconcile(
+		management.access,
+		f,
+		run,
+		task,
+		&previous_duties,
+		&state.document,
+		key,
+	))
+	.await?;
+	if !duties.is_empty() && result.is_object() {
+		result["duties"] = json!(duties);
+	}
 	super::record_receipt(management.access, run, op, input, key, result).await
 }
 
@@ -1507,11 +1526,16 @@ pub(super) fn participant_position(doc: &Topology, id: &str) -> Position {
 			&& thread.participants.iter().any(|member| member == id)
 			&& !matches!(&thread.wake, Some(topology::Wake::Moderator(member)) if member == id)
 	});
+	let asks = doc.threads.iter().any(|thread| {
+		thread.writers.iter().any(|writer| writer == id)
+			&& thread.ask.iter().any(|[asker, _]| asker == id)
+	});
 	Position::Participant(RoleSeat {
 		entry: doc.entry_points.iter().any(|member| member == id),
 		exit: doc.exit_points.iter().any(|member| member == id),
 		moderator,
 		board,
+		asks,
 	})
 }
 
@@ -1535,22 +1559,10 @@ async fn park(
 		.await?
 		.last()
 		.map_or(run.observed_input_seq, |i| i.seq);
-	let pending = run.stored_pending()?;
-	let context = serde_json::to_value(&run.context)?;
-	crate::database::lock_order::execute_update_for_mode(
+	crate::apps::execution::repositories::store::run_state::park_team_wait(
 		&mut **access.tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::Uuid(id)],
-		crate::database::lock_order::LockMode::NoKeyUpdate,
-		true,
-		|update| {
-			update
-				.value(Alias::new("phase"), "WAITING")
-				.value(Alias::new("observed_input_seq"), observed)
-				.value(Alias::new("pending"), pending)
-				.value(Alias::new("context"), context)
-				.and_where(Expr::col("id").eq(Expr::value(id)));
-		},
+		&run,
+		observed,
 	)
 	.await?;
 	f.store
@@ -1826,6 +1838,15 @@ async fn complete_member_tasks(
 		let Some(owner) = task.owner.clone() else {
 			continue;
 		};
+		// Once the Home refused, the original Run owns the retry after the
+		// person answers. Another settlement must not cancel that continuation.
+		if let Some(run) = run
+			&& crate::store::Store::member_review(&mut **tx, run)
+				.await?
+				.is_some()
+		{
+			continue;
+		}
 		let key = format!("team-settled:{id}");
 		let completion = aidash_domain::deliverable::Completion::new(
 			id,
@@ -1857,6 +1878,13 @@ async fn complete_member_tasks(
 			}
 			tx.rollback_to_savepoint(savepoint).await?;
 			tx.release_savepoint(savepoint).await?;
+			if matches!(error, Error::UnresolvedChildren)
+				&& let Some(run) = run
+			{
+				// The failed completion (including its Fold) is gone. Record
+				// the refusal in the outer Card transaction before releasing it.
+				Box::pin(store.request_member_review(tx, id, run)).await?;
+			}
 			continue;
 		}
 		tx.release_savepoint(savepoint).await?;
@@ -2040,6 +2068,7 @@ pub(crate) async fn complete_returned_members_of_thread(
 enum NoticeOrigin<'a> {
 	Run(Uuid),
 	Exchange(Uuid, &'a [ChannelAttachment], Option<Uuid>),
+	Deferred(&'a DeferredExchange),
 	Requester(&'a aidash_domain::Message),
 	System,
 }
@@ -2054,7 +2083,68 @@ pub(super) async fn deliver_queue_notice(
 ) -> Result<()> {
 	instruct_seat(tx, state, &mut notice).await?;
 	let recipient = notice.recipient.clone();
+	let mut delivered = BTreeSet::new();
 	for (key, part) in by_request(state, notice, &key) {
+		if let Some(held) = part.messages.iter().find_map(NoticeText::exchange)
+			&& delivered.insert((held.exchange, part.request.clone()))
+		{
+			let who = recipient
+				.as_deref()
+				.ok_or_else(|| Error::Internal("a held team exchange has no recipient".into()))?;
+			let member = state
+				.runtime
+				.members
+				.get(who)
+				.or_else(|| state.runtime.draining_members.get(who))
+				.filter(|member| member.run == Some(held.receiver))
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				))?;
+			let task = member.task;
+			let receives_node_inputs = member.receives_node_inputs;
+			let sender = RunInput::read_run(&mut **tx, held.author)
+				.await?
+				.metadata()
+				.executor_subject(store.deployment.as_str());
+			crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
+				&mut **tx,
+				held.receiver,
+				held.link,
+			)
+			.await?;
+			let (message, key) = publish_notice(
+				&mut **tx,
+				state,
+				state.state.sequence,
+				AddressedNotice {
+					source: held.link,
+					receiver: Some(held.receiver),
+					sender: &sender,
+					origin: NoticeOrigin::Deferred(held),
+					texts: &part.messages,
+				},
+				key,
+			)
+			.await?;
+			work_queues::admit_notice_message(store, tx, held.receiver, &message, &key).await?;
+			work_queues::deliveries::bind_member(
+				&mut state.runtime,
+				who,
+				task,
+				message.id,
+				&part.pieces,
+			);
+			wake(
+				tx,
+				state,
+				who.to_owned(),
+				None,
+				receives_node_inputs,
+				format!("wake:{key}"),
+			)
+			.await?;
+			continue;
+		}
 		let notice = Notice {
 			recipient: recipient.clone(),
 			messages: part.messages,
@@ -2065,9 +2155,8 @@ pub(super) async fn deliver_queue_notice(
 	Ok(())
 }
 
-/// The notice's parts for an External Agent seat, one for each Ask and each Run that
-/// wrote for it, with the key of each part. Every key is its own, so no part replaces
-/// another one.
+/// Name the parts of one release independently so that an Ask, author or
+/// file exchange can never replace another one under the same delivery key.
 fn by_request(state: &Saved, notice: Notice, key: &str) -> Vec<(String, NoticePart)> {
 	let Notice {
 		recipient,
@@ -2113,6 +2202,20 @@ async fn deliver_queue_part(
 			.runtime
 			.conductor
 			.ok_or_else(|| Error::Internal("a team has no Conductor Run".into()))?;
+		let receiver = RunInput::read_run(&mut **tx, conductor).await?;
+		// A seat can finish after its Conductor's Run has ended.
+		if receiver.execution_lifecycle().is_terminal() {
+			return work_queues::leave_notice_in(
+				store,
+				tx,
+				&receiver,
+				&texts,
+				&key,
+				producer,
+				state.cause(),
+			)
+			.await;
+		}
 		return work_queues::deliver_notice_in(
 			store,
 			tx,
@@ -2179,7 +2282,7 @@ async fn deliver_queue_part(
 				sender: "system",
 				content: &content,
 				key: Some(&key),
-				publisher: producer.map_or(Publisher::System, Publisher::SystemRelay),
+				publisher: Publisher::notice(&texts, producer),
 				cause: state.cause(),
 			},
 			aidash_domain::provenance::Audience::Thread(thread),
@@ -2291,7 +2394,7 @@ async fn deliver_local(
 	let recipient = notice.recipient.clone();
 	let parts = by_request(state, notice, &key);
 	let origins = part_origins(origin, &key, &parts);
-	for ((key, part), (origin, author)) in parts.into_iter().zip(origins) {
+	for ((key, part), (origin, author)) in parts.iter().zip(origins) {
 		let subject = match author {
 			Some(author) => Some(work_queues::author_subject(&mut **access.tx, f, author).await?),
 			None => None,
@@ -2303,16 +2406,116 @@ async fn deliver_local(
 			state,
 			Notice {
 				recipient: recipient.clone(),
-				messages: part.messages,
-				pieces: part.pieces,
+				messages: part.messages.clone(),
+				pieces: part.pieces.clone(),
 			},
 			subject.as_deref().unwrap_or(sender),
 			origin,
-			key,
+			key.clone(),
 		)
 		.await?;
 	}
 	Ok(())
+}
+
+struct AddressedNotice<'a> {
+	source: Uuid,
+	receiver: Option<Uuid>,
+	sender: &'a str,
+	origin: NoticeOrigin<'a>,
+	texts: &'a [NoticeText],
+}
+
+/// Both a normal team action and a Work Queue settlement can release a
+/// standing member's waiting work. They publish the same addressed copy.
+async fn publish_notice(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &Saved,
+	causing_sequence: u64,
+	notice: AddressedNotice<'_>,
+	key: String,
+) -> Result<(aidash_domain::Message, String)> {
+	let AddressedNotice {
+		mut source,
+		receiver,
+		sender,
+		origin,
+		texts,
+	} = notice;
+	let restored;
+	let exchange = match origin {
+		NoticeOrigin::Exchange(_, files, link) => Some((files, link)),
+		NoticeOrigin::Deferred(held) => {
+			if receiver != Some(held.receiver)
+				|| !link_memberships(state).contains(&(held.receiver, held.link))
+			{
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
+			}
+			let stream = state
+				.stream
+				.as_ref()
+				.ok_or_else(|| Error::Internal("Missing Subnode stream".into()))?;
+			restored = ChannelAttachment::exchange_source(tx, &stream.tenant, sender, held).await?;
+			Some((restored.as_slice(), Some(held.link)))
+		}
+		_ => None,
+	};
+	// When the Aidash file list follows, the words before it are marked.
+	let mut content = if exchange.is_some() {
+		render_quoted(texts)
+	} else {
+		render_texts(texts)
+	};
+	let mut key = key;
+	if let Some((files, link)) = exchange {
+		if let Some(link) = link {
+			source = link;
+		}
+		key.push_str(aidash_domain::run_input::TEAM_FILE_EXCHANGE_SUFFIX);
+		append_exchange_summary(&mut content, files, &key);
+	}
+
+	// A normal Pass can release a queue manifest that waited at a join.
+	// The final sender alone cannot own those earlier authors' words.
+	let publisher = match origin {
+		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => {
+			match Publisher::notice(texts, Some(run)) {
+				combined @ Publisher::Combined(_) => combined,
+				_ => Publisher::Run(run),
+			}
+		}
+		NoticeOrigin::Deferred(held) => Publisher::Run(held.author),
+		NoticeOrigin::Requester(_) => Publisher::Person,
+		NoticeOrigin::System => Publisher::notice(texts, None),
+	};
+	let audience = receiver
+		.map(aidash_domain::provenance::Audience::Run)
+		.unwrap_or(aidash_domain::provenance::Audience::Thread(source));
+	let (message, inserted) = Message::publish_message_keyed(
+		&mut *tx,
+		crate::apps::workspaces::models::NewMessage {
+			thread: source,
+			sender,
+			content: &content,
+			key: Some(&key),
+			publisher,
+			cause: state.cause_at(causing_sequence),
+		},
+		audience,
+	)
+	.await?;
+	if inserted && let NoticeOrigin::Requester(original) = origin {
+		crate::apps::workspaces::models::ChannelAttachment::copy_message(
+			&mut *tx, original, &message,
+		)
+		.await?;
+	}
+	if inserted && let Some((files, _)) = exchange {
+		ChannelAttachment::copy_exchange(&mut *tx, files, &message, &key).await?;
+	}
+	Ok((message, key))
 }
 
 /// The origin of each part of a notice from `origin`, with the Run that wrote the part
@@ -2320,7 +2523,7 @@ async fn deliver_local(
 fn part_origins<'a>(
 	origin: NoticeOrigin<'a>,
 	key: &str,
-	parts: &[(String, NoticePart)],
+	parts: &'a [(String, NoticePart)],
 ) -> Vec<(NoticeOrigin<'a>, Option<Uuid>)> {
 	// The files of an Ask go with that Ask, not with older ones that were held back.
 	let own = match origin {
@@ -2333,14 +2536,27 @@ fn part_origins<'a>(
 	};
 	// The host's own words of a Pass need no second copy of the files.
 	let passed = match origin {
-		NoticeOrigin::Exchange(run, ..) => parts
-			.iter()
-			.any(|(_, part)| part.request.is_none() && part.author == Some(run)),
+		NoticeOrigin::Exchange(run, ..) => parts.iter().any(|(_, part)| {
+			part.request.is_none()
+				&& part.author == Some(run)
+				&& !part.messages.iter().any(|text| text.exchange().is_some())
+		}),
 		_ => false,
 	};
+	let mut delivered = BTreeSet::new();
 	parts
 		.iter()
 		.map(|(_, part)| {
+			if let Some(held) = part.messages.iter().find_map(NoticeText::exchange) {
+				// A Pass can carry distinct Asks. An External Agent must be
+				// able to read its copy under the key of each such Ask.
+				let source = if delivered.insert((held.exchange, part.request.clone())) {
+					NoticeOrigin::Deferred(held)
+				} else {
+					NoticeOrigin::Run(held.author)
+				};
+				return (source, Some(held.author));
+			}
 			let origin = match origin {
 				NoticeOrigin::Exchange(run, ..)
 					if passed && part.request.is_none() && part.author.is_none() =>
@@ -2360,6 +2576,7 @@ fn part_origins<'a>(
 			// them.
 			let sender = match origin {
 				NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => Some(run),
+				NoticeOrigin::Deferred(held) => Some(held.author),
 				NoticeOrigin::Requester(_) | NoticeOrigin::System => None,
 			};
 			match part.author.filter(|author| Some(*author) != sender) {
@@ -2402,7 +2619,8 @@ async fn deliver_local_part(
 			member.returned = false;
 		}
 	}
-	let (id, mut source) = match &notice.recipient {
+	let mut admitted = true;
+	let (id, source) = match &notice.recipient {
 		Some(who) => {
 			let member = state
 				.runtime
@@ -2430,57 +2648,29 @@ async fn deliver_local_part(
 					.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?
 					.thread_id
 			};
+			// A seat can finish after its Conductor's Run has ended. That Run
+			// takes no input, so the Message stays on the Thread.
+			admitted = !run.execution_lifecycle().is_terminal();
 			(Some(id), source)
 		}
 	};
-	// When the Aidash file list follows, the words before it are marked.
-	let mut content = if matches!(origin, NoticeOrigin::Exchange(..)) {
-		render_quoted(&notice.messages)
-	} else {
-		render_texts(&notice.messages)
-	};
-	let mut key = key;
-	if let NoticeOrigin::Exchange(_, files, link) = origin {
-		if let Some(link) = link {
-			source = link;
-		}
-		key.push_str(aidash_domain::run_input::TEAM_FILE_EXCHANGE_SUFFIX);
-		append_exchange_summary(&mut content, files, &key);
-	}
-
-	let publisher = match origin {
-		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => Publisher::Run(run),
-		NoticeOrigin::Requester(_) => Publisher::Person,
-		NoticeOrigin::System => Publisher::System,
-	};
-	let audience = id
-		.map(aidash_domain::provenance::Audience::Run)
-		.unwrap_or(aidash_domain::provenance::Audience::Thread(source));
-	let (message, inserted) = Message::publish_message_keyed(
+	let (message, key) = publish_notice(
 		&mut **access.tx,
-		crate::apps::workspaces::models::NewMessage {
-			thread: source,
+		state,
+		causing_sequence,
+		AddressedNotice {
+			source,
+			receiver: id,
 			sender,
-			content: &content,
-			key: Some(&key),
-			publisher,
-			cause: state.cause_at(causing_sequence),
+			origin,
+			texts: &notice.messages,
 		},
-		audience,
+		key,
 	)
 	.await?;
-	if inserted && let NoticeOrigin::Requester(original) = origin {
-		crate::apps::workspaces::models::ChannelAttachment::copy_message(
-			&mut **access.tx,
-			original,
-			&message,
-		)
-		.await?;
-	}
-	if inserted && let NoticeOrigin::Exchange(_, files, _) = origin {
-		ChannelAttachment::copy_exchange(&mut **access.tx, files, &message, &key).await?;
-	}
-	if let Some(id) = id {
+	if let Some(id) = id
+		&& admitted
+	{
 		admit_notice(access, f, id, &message, &key).await?;
 	}
 	if let Some(participant) = notice.recipient {
@@ -2782,7 +2972,7 @@ async fn stage_and_archive_exchange(
 	plan_root: Option<Uuid>,
 	key: &str,
 	text: &str,
-	exchange_id: Option<Uuid>,
+	exchange: Option<&ExchangeFiles>,
 	input: &Value,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<(aidash_domain::Message, Vec<ChannelAttachment>)> {
@@ -2790,14 +2980,21 @@ async fn stage_and_archive_exchange(
 		.require_thread(run.thread_id, "message.create")
 		.await?;
 	let sender = run.executor_subject(f.config.deployment.as_str());
-	let publication_key = if exchange_id.is_some() {
+	let publication_key = if exchange.is_some() {
 		format!("team-file-source:{key}")
 	} else {
 		format!("team-result:{key}")
 	};
-	let audience =
+	// An exchange's source is the sender's archive copy. The link post and
+	// addressed notices deliver the reply. Publishing the source to the whole
+	// Subnode also puts it in unrelated participants' Thread previews.
+	let audience = if exchange.is_some() && input.get("result").is_none() {
+		aidash_domain::provenance::Audience::Run(run.id)
+	} else {
+		// A named Task Plan result uses this very message as its confirmed version.
 		crate::store::Store::resolve_run_audience(&mut **access.tx, Some(run.id), run.thread_id)
-			.await?;
+			.await?
+	};
 	let message = Message::publish_message(
 		&mut **access.tx,
 		crate::apps::workspaces::models::NewMessage {
@@ -2811,17 +3008,10 @@ async fn stage_and_archive_exchange(
 		audience,
 	)
 	.await?;
-	let Some(id) = exchange_id else {
+	let Some(exchange) = exchange else {
 		return Ok((message, Vec::new()));
 	};
-	let paths: Vec<String> = serde_json::from_value(input["files"].clone())?;
-	let ids = paths
-		.iter()
-		.map(|path| Uuid::new_v5(&id, path.as_bytes()))
-		.collect::<Vec<_>>();
-	let files =
-		ChannelAttachment::attach_exchange(&mut **access.tx, &message, id, &ids, &f.store.capacity)
-			.await?;
+	let files = exchange.attach(access, f, run, &message).await?;
 	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 		.await?
 		.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?;
@@ -2833,8 +3023,15 @@ async fn stage_and_archive_exchange(
 	} else {
 		task.id
 	};
-	crate::apps::drives::jobs::archive_exchange(access, run, root_task, id, &message, &files)
-		.await?;
+	crate::apps::drives::jobs::archive_exchange(
+		access,
+		run,
+		root_task,
+		exchange.id,
+		&message,
+		&files,
+	)
+	.await?;
 	Ok((message, files))
 }
 
@@ -2865,6 +3062,23 @@ pub(super) async fn post_to_thread(
 	Ok((message, inserted))
 }
 
+/// Publishing the source message and scheduling its Drive copy take a shared
+/// Subnode lock. Pending item delivery then needs the creator Run and the same
+/// Subnode for update. Take that pair first, since even NOWAIT cannot upgrade
+/// a shared lock in this transaction (ADR 0256).
+async fn prelock_item_publication(access: &mut Access, state: &Saved) -> Result<()> {
+	let subnode = state
+		.subnode
+		.ok_or_else(|| Error::Internal("a Queue has no Subnode".into()))?;
+	crate::apps::identity::repositories::subnodes::lock_for_queue(
+		&mut **access.tx,
+		&access.identity.tenant,
+		subnode,
+	)
+	.await?;
+	Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn participate_external_item_reply(
 	access: &mut Access,
@@ -2877,7 +3091,7 @@ async fn participate_external_item_reply(
 	who: &str,
 	text: &str,
 	input: &Value,
-	file_exchange: Option<Uuid>,
+	file_exchange: Option<&ExchangeFiles>,
 	target: ExternalItemTarget,
 ) -> Result<Value> {
 	let named_result = parse_named_result(input)?;
@@ -2926,6 +3140,7 @@ async fn participate_external_item_reply(
 		.executor_subject(f.config.deployment.as_str());
 
 	if file_exchange.is_some() || named_result.is_some() {
+		prelock_item_publication(access, state).await?;
 		if file_exchange.is_some() {
 			let link_thread = target.link_thread.ok_or_else(|| {
 				Error::ToolRefused(TeamToolRefusal::FileRecipientNotRelated.refused())
@@ -2993,7 +3208,7 @@ async fn participate_external_item_reply(
 		)
 		.await?;
 		files = attached;
-		archive = file_exchange;
+		archive = file_exchange.map(|files| files.id);
 		if let (Some(name), Some(plan_root)) = (named_result, plan_root) {
 			dispatch =
 				super::plan::confirm_exit(access, f, plan_root, root, who, name, &source_msg)
@@ -3419,7 +3634,7 @@ pub(super) fn participate<'a>(
 	run: &'a Run,
 	op: &'a str,
 	input: Value,
-	submitted: Option<Vec<topology::QueueItemSpec>>,
+	submitted: &'a Submission,
 	key: &'a str,
 ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 	Box::pin(participate_inner(access, f, run, op, input, submitted, key))
@@ -3433,7 +3648,7 @@ async fn participate_inner(
 	run: &Run,
 	op: &str,
 	input: Value,
-	submitted: Option<Vec<topology::QueueItemSpec>>,
+	submitted: &Submission,
 	key: &str,
 ) -> Result<Value> {
 	let root = parent_thread(access, run.thread_id)
@@ -3503,12 +3718,19 @@ async fn participate_inner(
 	if op == "queue_wave_read" {
 		return work_queues::deliveries::wave(access, &state, run, Some(&who), &input).await;
 	}
+	if op == "queue_delivery_ask" {
+		// Delivery Follow-ups always check live authority first and deduplicate
+		// through the Card Writer ledger (ADR 0274).
+		let result =
+			work_queues::follow_up::ask(access, f, &mut state, run, root, &who, &input, key)
+				.await?;
+		persist(access, root, &mut state).await?;
+		return Ok(result);
+	}
 	if op == "queue_delivery_decide" {
 		work_queues::deliveries::authorize(&state, run, &who, &input)?;
 	}
-	let file_exchange = input
-		.get("files")
-		.map(|_| file_exchange_id(run.id, key, &input));
+	let file_exchange = submitted.files.as_ref();
 	let key = format!("{}:{key}", run.id);
 	let signature = crate::registry::digest(&json!([op, input]));
 	if let Some(result) = SubnodeOperationReceipt::replay(
@@ -3523,7 +3745,10 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if op == "report_invalid_input" {
-		let result = taint::report_invalid_input(access, &f.store, run, &input, &key).await?;
+		let result = Box::pin(taint::report_invalid_input(
+			access, &f.store, run, &input, &key,
+		))
+		.await?;
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
 			&access.identity.tenant,
@@ -3536,8 +3761,10 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if op == "queue_delivery_decide" {
-		let result =
-			work_queues::deliveries::decide(access, f, &mut state, run, &who, &input).await?;
+		let result = Box::pin(work_queues::deliveries::decide(
+			access, f, &mut state, run, &who, &input,
+		))
+		.await?;
 		persist(access, root, &mut state).await?;
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
@@ -3551,6 +3778,9 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if in_queue_item {
+		if file_exchange.is_some() {
+			prelock_item_publication(access, &state).await?;
+		}
 		let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 			.await?
 			.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?;
@@ -3584,9 +3814,17 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if op == "queue_enqueue" {
-		let output = work_queues::enqueue(
-			access, f, &mut state, run, root, &who, &input, submitted, &key,
-		)
+		let output = Box::pin(work_queues::enqueue(
+			access,
+			f,
+			&mut state,
+			run,
+			root,
+			&who,
+			&input,
+			submitted.items.clone(),
+			&key,
+		))
 		.await?;
 		persist(access, root, &mut state).await?;
 		SubnodeOperationReceipt::save(
@@ -3610,7 +3848,7 @@ async fn participate_inner(
 				.await?
 				.is_some())
 	{
-		let output = super::requests::intake::participant_request(
+		let output = Box::pin(super::requests::intake::participant_request(
 			access,
 			f,
 			&mut state,
@@ -3624,7 +3862,7 @@ async fn participate_inner(
 				input: &input,
 				key: &key,
 			},
-		)
+		))
 		.await?;
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
@@ -3804,6 +4042,8 @@ async fn participate_inner(
 		.filter(|s| !s.is_empty());
 	let mut posts = BTreeMap::<Uuid, Vec<String>>::new();
 	let mut return_threads = std::collections::BTreeSet::new();
+	let mut return_recipients = BTreeSet::new();
+	let mut added = usize::from(op == "ask");
 	let mut returned_work = op == "work_return" && !continue_work;
 	if returned_work {
 		if let Some(target) = find_external_item_request(&state, &who, request_id)? {
@@ -3859,6 +4099,7 @@ async fn participate_inner(
 				.get(&written)
 				.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
 			return_threads.insert(id);
+			return_recipients.extend(askers.iter().cloned());
 			posts.insert(id, askers.into_iter().collect());
 		}
 	}
@@ -4130,6 +4371,7 @@ async fn participate_inner(
 					.refused(),
 				)
 			})?;
+		added = pass.added;
 		for (thread, recipients) in pass.destinations {
 			let id = *state
 				.runtime
@@ -4147,6 +4389,7 @@ async fn participate_inner(
 					.get(&thread)
 					.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
 				return_threads.insert(id);
+				return_recipients.extend(askers.iter().cloned());
 				let readers = posts.entry(id).or_default();
 				readers.extend(askers);
 				readers.sort_unstable();
@@ -4283,6 +4526,7 @@ async fn participate_inner(
 				TeamToolRefusal::FileRecipientNotRelated.refused(),
 			));
 		}
+		let mut receivers = BTreeMap::new();
 		for (recipient, thread) in &recipients {
 			// An exchange publishes attachments under the sending Run.
 			if file_exchange.is_some() && relay_threads.contains(thread) {
@@ -4316,6 +4560,7 @@ async fn participate_inner(
 				&member.agent,
 			)
 			.await?;
+			receivers.insert(recipient.clone(), member_run);
 		}
 		let (message, files) = stage_and_archive_exchange(
 			access,
@@ -4330,8 +4575,30 @@ async fn participate_inner(
 			state.cause(),
 		)
 		.await?;
-		if let Some(id) = file_exchange {
-			archive = Some(id);
+		if let Some(prepared) = file_exchange {
+			archive = Some(prepared.id);
+			// Only a successfully attached source can be carried by waiting work.
+			// The shared Work projection is journaled in this same transaction,
+			// even for a team with no Work Queue.
+			let mut deferred = false;
+			for (seat, receiver) in receivers {
+				deferred |= state.runtime.work.defer_exchange(
+					&seat,
+					added,
+					return_recipients.contains(&seat),
+					&DeferredExchange {
+						author: run.id,
+						receiver,
+						link: recipients[&seat],
+						source: message.id,
+						exchange: prepared.id,
+						attachments: prepared.ids.clone(),
+					},
+				);
+			}
+			if deferred {
+				state.append_item_progress(&mut **access.tx).await?;
+			}
 			exchange = Some(FileExchange {
 				conductor: to_conductor,
 				recipients,
@@ -4496,12 +4763,15 @@ async fn participate_inner(
 		.is_some_and(|member| member.task == run.task_id);
 	let more_requests = !state.runtime.work.held_requests(&who).is_empty()
 		|| work_queues::holds_external_item_request(&state.runtime, &who);
+	// Passing the last piece parks this member even when the Pass sent
+	// nothing back to the Conductor. Only the team settling ends its Task.
+	if returned_work || op == "pass" {
+		let idle = !more_requests && (op != "pass" || !state.runtime.work.unfinished(&who));
+		update_member_returned(&mut state, &who, run.task_id, idle);
+	}
 	let mut team_settled = false;
 	if op == "work_return" || returned_work || (caller_is_draining && op == "pass") {
 		state.runtime.last_change_at = Some(chrono::Utc::now());
-		if returned_work {
-			update_member_returned(&mut state, &who, run.task_id, !more_requests);
-		}
 		if !continue_work && !more_requests {
 			complete_draining_members_except(
 				&f.store,
@@ -4609,16 +4879,7 @@ async fn participate_inner(
 
 /// Return a nested Thread's open parent.
 pub(crate) async fn link_root(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
-	let root: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **access.tx)
-	.await?
-	.flatten();
+	let root = parent_thread(access, thread).await?;
 	if let Some(root) = root {
 		require_open_root(access, root).await?;
 	}
@@ -5574,13 +5835,7 @@ mod tests {
 		assert!(content.contains("\"bytes\":256"));
 	}
 
-	#[rstest::rstest]
-	#[case::an_ask(Some("req-1"), "team-notice:seat-ask:req-1:run:key:0")]
-	#[case::a_hand_off(None, "team-notice:run:key:0")]
-	fn work_that_reaches_an_external_agent_seat_from_two_runs_names_both_authors(
-		#[case] request: Option<&str>,
-		#[case] first: &str,
-	) {
+	fn joined_team(request: Option<&str>, target: Value) -> (Saved, Topology) {
 		let entry = if request.is_some() { "lead" } else { "hub" };
 		let link = |from: &str, to: &str, ask: bool| {
 			let pair = json!([[from, to]]);
@@ -5595,7 +5850,7 @@ mod tests {
 		let doc: Topology = serde_json::from_value(json!({
 			"participants": [
 				agent("lead"), agent("hub"), agent("left"), agent("right"),
-				{"id": "ext", "external_agent": "claude-ext@1.0.0", "why": "Answers"},
+				target,
 			],
 			"threads": [
 				link("lead", "hub", true),
@@ -5613,6 +5868,109 @@ mod tests {
 				.unwrap();
 		}
 		work.pass(&doc, "hub", "look", None, 1).unwrap();
+		(saved, doc)
+	}
+
+	#[rstest::rstest]
+	#[case::ask(Some("req-1"))]
+	#[case::handoff(None)]
+	fn joined_agent_keeps_each_pass_exchange_across_journal_reload(#[case] request: Option<&str>) {
+		let (mut saved, doc) = joined_team(
+			request,
+			json!({"id": "ext", "agent": "worker@1.0.0", "why": "Answers"}),
+		);
+		let [early, late, receiver, link, source, exchange] =
+			std::array::from_fn(|_| Uuid::new_v4());
+		let files = [attachment(Uuid::new_v4()), attachment(Uuid::new_v4())];
+		let original = DeferredExchange {
+			author: early,
+			receiver,
+			link,
+			source,
+			exchange,
+			attachments: files.iter().map(|file| file.id).collect(),
+		};
+		let work = &mut saved.runtime.work;
+		let first = work.pass(&doc, "right", "same", None, 1).unwrap();
+		work.record_author(first.added, early);
+		assert!(first.notices.is_empty());
+		assert!(work.defer_exchange("ext", first.added, false, &original));
+		*work = serde_json::from_value(serde_json::to_value(&*work).unwrap()).unwrap();
+		let mut last = work.pass(&doc, "left", "same", None, 1).unwrap();
+		work.record_author(last.added, late);
+		assert_eq!(last.notices.len(), 1);
+
+		let key = "team-notice:run:key:0";
+		let parts = by_request(&saved, last.notices.remove(0), key);
+		assert_eq!(parts.len(), 2);
+		assert_ne!(parts[0].0, parts[1].0);
+		assert_eq!(parts[0].1.request.as_deref(), request);
+		assert_eq!(parts[1].1.request.as_deref(), request);
+		assert_eq!(parts[0].1.author, Some(early));
+		assert_eq!(parts[1].1.author, Some(late));
+		assert_eq!(parts[0].1.messages.len(), 1);
+		assert_eq!(parts[1].1.messages.len(), 1);
+		assert_eq!(parts[0].1.messages[0].exchange(), Some(&original));
+		assert_eq!(parts[1].1.messages[0].exchange(), None);
+		let latter = [attachment(Uuid::new_v4())];
+		assert!(matches!(
+			part_origins(NoticeOrigin::Exchange(late, &latter, None), key, &parts)[..],
+			[
+				(NoticeOrigin::Deferred(held), Some(author)),
+				(NoticeOrigin::Exchange(sender, [_], None), None),
+			] if held == &original && author == early && sender == late
+		));
+		assert!(matches!(
+			part_origins(NoticeOrigin::Run(late), key, &parts)[..],
+			[(NoticeOrigin::Deferred(held), _), (NoticeOrigin::Run(_), _)] if held == &original
+		));
+	}
+
+	#[test]
+	fn an_earlier_return_keeps_its_own_files_until_the_last_answer() {
+		let (mut saved, doc) = joined_team(
+			Some("req-1"),
+			json!({"id": "ext", "agent": "worker@1.0.0", "why": "Answers"}),
+		);
+		let original = DeferredExchange {
+			author: Uuid::new_v4(),
+			receiver: Uuid::new_v4(),
+			link: Uuid::new_v4(),
+			source: Uuid::new_v4(),
+			exchange: Uuid::new_v4(),
+			attachments: vec![Uuid::new_v4()],
+		};
+		let work = &mut saved.runtime.work;
+		let early = work.answer_request(&doc, "left", "req-1", "same").unwrap();
+		assert!(early.is_empty());
+		assert!(work.defer_exchange("lead", 0, true, &original));
+		let mut last = work.answer_request(&doc, "right", "req-1", "same").unwrap();
+		assert_eq!(last.len(), 1);
+		let key = "team-notice:run:return:0";
+		let parts = by_request(&saved, last.remove(0), key);
+		let files = [attachment(Uuid::new_v4())];
+		let late = Uuid::new_v4();
+		assert!(matches!(
+			part_origins(NoticeOrigin::Exchange(late, &files, Some(original.link)), key, &parts)[..],
+			[
+				(NoticeOrigin::Deferred(held), Some(author)),
+				(NoticeOrigin::Exchange(sender, [_], Some(link)), None),
+			] if held == &original && author == original.author && sender == late && link == original.link
+		));
+	}
+
+	#[rstest::rstest]
+	#[case::an_ask(Some("req-1"), "team-notice:seat-ask:req-1:run:key:0")]
+	#[case::a_hand_off(None, "team-notice:run:key:0")]
+	fn work_that_reaches_an_external_agent_seat_from_two_runs_names_both_authors(
+		#[case] request: Option<&str>,
+		#[case] first: &str,
+	) {
+		let (mut saved, doc) = joined_team(
+			request,
+			json!({"id": "ext", "external_agent": "claude-ext@1.0.0", "why": "Answers"}),
+		);
+		let work = &mut saved.runtime.work;
 		let authors = [Uuid::from_u128(7), Uuid::from_u128(8)];
 		let mut notices = Vec::new();
 		for (seat, author) in ["left", "right"].into_iter().zip(authors) {

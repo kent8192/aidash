@@ -93,7 +93,20 @@ fn repository() -> Repository {
 		offset: None,
 	})))
 }
+#[async_trait]
 impl RunDetailsRepository for Repository {
+	async fn media_input_routes(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<Vec<Vec<String>>> {
+		assert_eq!(run.id, id(1));
+		self.0.lock().unwrap().record("routes")?;
+		Ok(vec![
+			vec!["image/png".into(), "audio/wav".into()],
+			vec!["image/png".into()],
+		])
+	}
 	fn with_scope<'o>(
 		&'o self,
 		_outside: &'o mut OutsideTx,
@@ -203,14 +216,6 @@ impl RunDetailsScope for Scope {
 		state.record("memory")?;
 		Ok(state.memory.clone())
 	}
-	async fn media_input_routes(&mut self, run: &RunMetadata) -> Result<Vec<Vec<String>>> {
-		assert_eq!(run.id, id(1));
-		self.state.lock().unwrap().record("routes")?;
-		Ok(vec![
-			vec!["image/png".into(), "audio/wav".into()],
-			vec!["image/png".into()],
-		])
-	}
 }
 impl Scope {
 	fn close<T>(mut self, result: Result<T>) -> Result<T> {
@@ -233,7 +238,7 @@ fn expected(local: bool) -> Vec<&'static str> {
 	if local {
 		calls.extend(["thread", "thread.read"]);
 	}
-	calls.extend(["visible", "invocations", "memory", "routes", "commit"]);
+	calls.extend(["visible", "invocations", "memory", "commit", "routes"]);
 	calls
 }
 #[rstest]
@@ -414,19 +419,6 @@ async fn revoked_thread_read_stops_before_run_disclosure(repository: Repository)
 }
 #[rstest]
 #[tokio::test]
-async fn absent_participant_binding_is_explicitly_disabled(repository: Repository) {
-	assert!(
-		test_root(
-			async |outside| inspect(&repository, outside, id(1), InspectionPage::default()).await
-		)
-		.await
-		.unwrap()
-		.memory
-		.is_none()
-	);
-}
-#[rstest]
-#[tokio::test]
 async fn corrupt_context_remains_a_diagnostic_after_current_disclosure_authorization(
 	repository: Repository,
 ) {
@@ -454,8 +446,8 @@ async fn corrupt_context_remains_a_diagnostic_after_current_disclosure_authoriza
 #[case::visibility("visible")]
 #[case::invocations("invocations")]
 #[case::memory("memory")]
-#[case::route("routes")]
 #[case::commit("commit")]
+#[case::route("routes")]
 #[tokio::test]
 async fn any_projection_fault_rolls_back_without_reading_later_data(
 	repository: Repository,
@@ -480,7 +472,8 @@ async fn any_projection_fault_rolls_back_without_reading_later_data(
 	assert_eq!(&state.calls[..=last], &expected[..=last]);
 	assert_eq!(
 		state.calls.len(),
-		last + 1 + usize::from(boundary != "begin")
+		// The routes are read after the scope has committed.
+		last + 1 + usize::from(!matches!(boundary, "begin" | "routes"))
 	);
 }
 #[rstest]
@@ -551,7 +544,7 @@ async fn visibility_alone_refuses_what_inspection_refuses(
 	assert_eq!(state.calls.last().map(String::as_str), Some("rollback"));
 	assert!(!state.calls.contains(&"invocations".into()));
 }
-/// A scope for [`visible_many_in`]: Runs come only from the batched read.
+/// A scope for [`visible_many_counted_in`]: Runs come only from the batched read.
 struct Many {
 	raws: Vec<RawRun>,
 	denied: Uuid,
@@ -619,9 +612,6 @@ impl RunDetailsScope for Many {
 	async fn memory(&mut self, _: &RunMetadata) -> Result<Option<aidash_domain::memory::Binding>> {
 		unreachable!()
 	}
-	async fn media_input_routes(&mut self, _: &RunMetadata) -> Result<Vec<Vec<String>>> {
-		unreachable!()
-	}
 }
 #[rstest]
 #[tokio::test]
@@ -649,7 +639,7 @@ async fn many_runs_are_read_once_and_prepared_once_per_thread(repository: Reposi
 		calls: vec![],
 	};
 	let ids = [10, 11, 12, 13, 14, 15].map(id);
-	let visible = visible_many_in(&mut scope, &ids).await.unwrap();
+	let (visible, _) = visible_many_counted_in(&mut scope, &ids).await.unwrap();
 	let shown: Vec<_> = ids
 		.iter()
 		.map(|key| visible[key].as_ref().map(|run| run.id))

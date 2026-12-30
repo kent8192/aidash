@@ -157,7 +157,11 @@ impl ProfileRepository for Repository {
 			result
 		})
 	}
-	async fn page(&self, tenant: &str) -> Result<Vec<TestProfile>> {
+	async fn page(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+	) -> Result<Vec<TestProfile>> {
 		assert_eq!(tenant, "tenant");
 		let mut s = self.state.lock().unwrap();
 		assert!(!s.active);
@@ -174,7 +178,12 @@ impl ProfileRepository for Repository {
 			profile("partial", true, json!([rule(), foreign])),
 		])
 	}
-	async fn administered(&self, tenant: &str, _after: Option<&str>) -> Result<Vec<TestProfile>> {
+	async fn administered(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		_after: Option<&str>,
+	) -> Result<Vec<TestProfile>> {
 		assert_eq!(tenant, "tenant");
 		self.state.lock().unwrap().calls.push("administered");
 		if !self.authorized {
@@ -182,7 +191,12 @@ impl ProfileRepository for Repository {
 		}
 		Ok(vec![profile("allowed", true, json!([rule()]))])
 	}
-	async fn authorize_update(&self, tenant: &str, id: &str) -> Result<()> {
+	async fn authorize_update(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		id: &str,
+	) -> Result<()> {
 		assert_eq!((tenant, id), ("tenant", "profile"));
 		self.state.lock().unwrap().calls.push("authorize");
 		if !self.authorized {
@@ -190,17 +204,33 @@ impl ProfileRepository for Repository {
 		}
 		Ok(())
 	}
-	async fn tenant_secret_hosts(&self, tenant: &str, name: &str) -> Result<Option<Vec<String>>> {
+	async fn tenant_secret_hosts(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		name: &str,
+	) -> Result<Option<Vec<String>>> {
 		assert_eq!(tenant, "tenant");
 		self.state.lock().unwrap().calls.push("secret");
 		Ok((name == "key" && !self.secret_hosts.is_empty()).then(|| self.secret_hosts.clone()))
 	}
-	async fn definition(&self, tenant: &str, entry: &EntityRef) -> Result<Entry> {
+	async fn definition(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		entry: &EntityRef,
+	) -> Result<Entry> {
 		assert_eq!((tenant, entry), ("tenant", &reference("tool")));
 		self.state.lock().unwrap().calls.push("definition");
 		Ok(tool())
 	}
-	async fn save(&self, tenant: &str, id: &str, input: &ProfileInput) -> Result<TestProfile> {
+	async fn save(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		id: &str,
+		input: &ProfileInput,
+	) -> Result<TestProfile> {
 		assert_eq!(tenant, "tenant");
 		assert_eq!(id, "profile");
 		let mut s = self.state.lock().unwrap();
@@ -306,17 +336,26 @@ async fn a_deployment_administrator_reads_and_writes_no_test_profile() {
 		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(matches!(
-		administered(&r, "tenant".into(), None).await,
+		crate::OutsideTx::test_root(async |outside| administered(
+			outside,
+			&r,
+			"tenant".into(),
+			None
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(matches!(
-		put(
+		crate::OutsideTx::test_root(async |outside| put(
+			outside,
 			&r,
 			&Configuration::new(),
 			"tenant".into(),
 			"profile".into(),
 			input()
 		)
+		.await)
 		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
@@ -354,7 +393,16 @@ async fn a_subject_writes_no_other_tenants_profile_and_reads_nothing_first() {
 	});
 	let config = Configuration::new();
 	assert!(matches!(
-		put(&r, &config, "tenant".into(), "profile".into(), input()).await,
+		crate::OutsideTx::test_root(async |outside| put(
+			outside,
+			&r,
+			&config,
+			"tenant".into(),
+			"profile".into(),
+			input()
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(r.state.lock().unwrap().calls.is_empty());
@@ -367,13 +415,17 @@ async fn a_subject_writes_no_other_tenants_profile_and_reads_nothing_first() {
 async fn a_subject_writes_its_tenants_profile_under_the_action(#[case] authorized: bool) {
 	let mut r = Repository::new(subject());
 	r.authorized = authorized;
-	let result = put(
-		&r,
-		&Configuration::new(),
-		"tenant".into(),
-		"profile".into(),
-		input(),
-	)
+	let result = crate::OutsideTx::test_root(async |outside| {
+		put(
+			outside,
+			&r,
+			&Configuration::new(),
+			"tenant".into(),
+			"profile".into(),
+			input(),
+		)
+		.await
+	})
 	.await;
 	assert_eq!(result.is_ok(), authorized);
 	assert_eq!(r.state.lock().unwrap().saved.is_some(), authorized);
@@ -402,7 +454,16 @@ async fn rule_identity_and_allowlist_bounds_gate_atomic_save(#[case] boundary: &
 		_ => input.rules[0].allowed_resources = vec!["a".repeat(201)],
 	}
 	assert!(matches!(
-		put(&r, &config, "tenant".into(), "profile".into(), input).await,
+		crate::OutsideTx::test_root(async |outside| put(
+			outside,
+			&r,
+			&config,
+			"tenant".into(),
+			"profile".into(),
+			input
+		)
+		.await)
+		.await,
 		Err(Error::Invalid(_))
 	));
 	let s = r.state.lock().unwrap();
@@ -421,7 +482,18 @@ async fn validated_profiles_forward_the_original_atomic_revision_fence(
 	let config = Configuration::new();
 	let mut input = input();
 	input.expected_revision = expected;
-	let result = put(&r, &config, "tenant".into(), "profile".into(), input).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		put(
+			outside,
+			&r,
+			&config,
+			"tenant".into(),
+			"profile".into(),
+			input,
+		)
+		.await
+	})
+	.await;
 	assert_eq!(result.is_ok(), success);
 	if success {
 		assert_eq!(result.unwrap().revision, 1);
@@ -504,7 +576,10 @@ async fn profile_writers_read_their_tenants_profiles_with_rules(
 ) {
 	let mut r = Repository::new(principal);
 	r.authorized = authorized;
-	let result = administered(&r, "tenant".into(), None).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		administered(outside, &r, "tenant".into(), None).await
+	})
+	.await;
 	assert_eq!(result.is_ok(), reads);
 	if reads {
 		assert_eq!(result.unwrap()[0].rules, json!([rule()]));
@@ -524,13 +599,17 @@ async fn a_rule_may_send_a_tenant_secret_only_to_one_of_its_recorded_hosts(
 	r.secret_hosts = hosts.iter().map(|h| (*h).to_owned()).collect();
 	let mut input = input();
 	input.rules[0].secret = Some("key".into());
-	let result = put(
-		&r,
-		&Configuration::new(),
-		"tenant".into(),
-		"profile".into(),
-		input,
-	)
+	let result = crate::OutsideTx::test_root(async |outside| {
+		put(
+			outside,
+			&r,
+			&Configuration::new(),
+			"tenant".into(),
+			"profile".into(),
+			input,
+		)
+		.await
+	})
 	.await;
 	assert_eq!(result.is_ok(), accepted, "{result:?}");
 	assert_eq!(r.state.lock().unwrap().saved.is_some(), accepted);

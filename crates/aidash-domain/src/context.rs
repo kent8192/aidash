@@ -12,6 +12,19 @@ pub struct MessageReadCoverage {
 	pub ranges: Vec<[usize; 2]>,
 }
 
+/// Compact, text-free byte ranges read from an immutable Drive file version
+/// (`#2565`, ADR 0274). Stored outside model history so compaction preserves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DriveTextRead {
+	pub node: String,
+	pub path: String,
+	pub version: i64,
+	pub digest: String,
+	pub bytes: u64,
+	pub ranges: Vec<crate::goal::evidence::ByteRange>,
+}
+
 /// The contract marker of a revoked research result placeholder (ADR 0046).
 /// Nothing writes one since #987 removed Research evidence; a Context Journal
 /// recorded before then may still hold one.
@@ -117,6 +130,12 @@ pub struct JournalCursor {
 #[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Context {
+	#[schemars(skip)]
+	pub judgment_policy: crate::goal::investigation::Policy,
+	/// Private execution checkpoint. Inspection uses the content-free report.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(skip)]
+	pub investigation: Option<Box<crate::goal::investigation::Investigation>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub source_observation: Option<sources::SourceObservation>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -219,7 +238,7 @@ pub struct Context {
 	// A tool read is proof only after its content survived compaction and was
 	// sent in a provider request. Keep that separate from completed tool reads.
 	pub message_inference_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
-	/// Load/Unload changes of a `deferred@1` Run; empty and absent for legacy Runs.
+	/// Load changes of a `deferred@1` Run; empty and absent for legacy Runs.
 	#[serde(default, skip_serializing_if = "ExposureState::is_empty")]
 	pub exposure: ExposureState,
 	#[serde(
@@ -231,6 +250,8 @@ pub struct Context {
 	pub task_outcome: Option<crate::goal::OutcomeDeclaration>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub publish_failures: Vec<crate::goal::evidence::PublishAttempt>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub drive_text_reads: Option<Box<Vec<DriveTextRead>>>,
 	// Keep Goal payloads off the stack of every worker step, including steps
 	// that run deep tool calls without ever judging or completing the Task.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +298,10 @@ pub struct Context {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredContext {
+	#[serde(default)]
+	judgment_policy: Option<crate::goal::investigation::Policy>,
+	#[serde(default)]
+	investigation: Option<Box<crate::goal::investigation::Investigation>>,
 	#[serde(default)]
 	source_observation: Option<sources::SourceObservation>,
 	#[serde(default)]
@@ -353,6 +378,10 @@ struct StoredContext {
 	task_outcome: Option<crate::goal::OutcomeDeclaration>,
 	#[serde(default)]
 	publish_failures: Vec<crate::goal::evidence::PublishAttempt>,
+	#[serde(default)]
+	// Boxed to keep `Context` / `Run` stack frames compact in debug builds.
+	#[allow(clippy::box_collection)]
+	drive_text_reads: Option<Box<Vec<DriveTextRead>>>,
 	#[serde(default)]
 	goal_transcript: Option<Box<crate::provider::ModelContext>>,
 	#[serde(default)]
@@ -512,9 +541,14 @@ impl<'de> Deserialize<'de> for Context {
 			message_read_coverage: stored.message_read_coverage,
 			message_inference_coverage: stored.message_inference_coverage,
 			exposure: stored.exposure,
+			judgment_policy: stored
+				.judgment_policy
+				.unwrap_or(crate::goal::investigation::Policy::Legacy),
+			investigation: stored.investigation,
 			goal_judging: stored.goal_judging,
 			task_outcome: stored.task_outcome,
 			publish_failures: stored.publish_failures,
+			drive_text_reads: stored.drive_text_reads,
 			goal_transcript: stored.goal_transcript,
 			final_completion: stored.final_completion,
 			completion_attempt: stored.completion_attempt,
@@ -540,6 +574,63 @@ impl Context {
 	/// history so ADR 0203 `CacheProbe` classifies it as `Cause::Authorization`.
 	pub fn record_authorization_rewrite(&mut self) {
 		self.authorization_rewrites = self.authorization_rewrites.saturating_add(1);
+	}
+
+	/// Record a UTF-8 Drive text read without retaining any source bytes (`#2565`, ADR 0274).
+	#[allow(clippy::too_many_arguments)]
+	pub fn record_drive_text_read(
+		&mut self,
+		node: String,
+		path: String,
+		version: i64,
+		digest: String,
+		bytes: u64,
+		start: u64,
+		end: u64,
+	) {
+		const MAX_TRACKED_FILES: usize = 64;
+		const MAX_TRACKED_RANGES: usize = 64;
+		if node.trim().is_empty() || path.trim().is_empty() || digest.trim().is_empty() {
+			return;
+		}
+		if start >= end || end > bytes {
+			return;
+		}
+		let range = crate::goal::evidence::ByteRange { start, end };
+		let reads = self
+			.drive_text_reads
+			.get_or_insert_with(|| Box::new(Vec::new()));
+		if let Some(entry) = reads.iter_mut().find(|entry| {
+			entry.node == node
+				&& entry.path == path
+				&& entry.version == version
+				&& entry.digest == digest
+				&& entry.bytes == bytes
+		}) {
+			if entry.ranges.len() >= MAX_TRACKED_RANGES {
+				return;
+			}
+			entry.ranges.push(range);
+			entry.ranges.sort_unstable_by_key(|r| (r.start, r.end));
+			let mut merged: Vec<crate::goal::evidence::ByteRange> =
+				Vec::with_capacity(entry.ranges.len());
+			for r in entry.ranges.drain(..) {
+				match merged.last_mut() {
+					Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+					_ => merged.push(r),
+				}
+			}
+			entry.ranges = merged;
+		} else if reads.len() < MAX_TRACKED_FILES {
+			reads.push(DriveTextRead {
+				node,
+				path,
+				version,
+				digest,
+				bytes,
+				ranges: vec![range],
+			});
+		}
 	}
 
 	/// Install a new Run's immutable rendering policy with its capabilities.
@@ -778,6 +869,8 @@ impl Context {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct InspectionContext<'a> {
 	#[serde(skip_serializing_if = "Option::is_none")]
+	pub judgment_run: Option<crate::goal::investigation::JudgmentActivity>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub binding_snapshot: Option<&'a crate::registry::bindings::BindingSnapshot>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub execution_summary: Option<&'a summary::ExecutionSummary>,
@@ -807,6 +900,26 @@ pub struct InspectionContext<'a> {
 impl Context {
 	pub fn inspection(&self) -> InspectionContext<'_> {
 		InspectionContext {
+			judgment_run: self.investigation.as_deref().map(|i| {
+				let mut activity = i.activity();
+				if self.goal_judging.pending.is_none()
+					&& i.attempts
+						.last()
+						.is_some_and(|a| a.outcome == crate::goal::investigation::Outcome::Verdict)
+				{
+					activity.judgment = self
+						.goal_judging
+						.last
+						.as_ref()
+						.filter(|record| record.model.is_some())
+						.map(|record| record.judgment.clone());
+				}
+				// Inspection is Run-scoped. Drive references need separate source authority.
+				for tool in &mut activity.tools {
+					tool.target = None;
+				}
+				activity
+			}),
 			binding_snapshot: self.binding_snapshot.as_deref(),
 			execution_summary: self.execution_summary.as_deref(),
 			run_message_summary: &self.run_message_summary,
@@ -848,12 +961,6 @@ pub fn estimated_tokens(value: &str) -> usize {
 /// as a stored Reference Document text that is not loaded.
 pub fn estimated_tokens_for_bytes(bytes: u64) -> usize {
 	usize::try_from(bytes).unwrap_or(usize::MAX)
-}
-
-/// The most bytes [`estimated_tokens`] counts as at most `tokens`. It is that
-/// estimator's inverse, so a change there (#1172) must change this with it.
-pub fn bytes_within_tokens(tokens: usize) -> usize {
-	tokens
 }
 
 /// Measure the encoded growth in bytes for the tool result quota.
@@ -996,6 +1103,7 @@ impl RequestBudget<'_> {
 			cache_scope: Some(scope.clone()),
 			// Enabled per step by the harness.
 			cache_breakpoints: false,
+			cache_ttl: None,
 			tool_choice_none: false,
 			in_history_exposure,
 			routing_run: None,

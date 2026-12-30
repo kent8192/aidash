@@ -7,8 +7,9 @@
 //!
 //! The pause itself is a worker boundary's job; as in the owner's resume test
 //! above, the fixture records it the way `pause_for_execution` does.
+use super::authentication_peer::{self, Peer};
 use super::*;
-use crate::authentication_peer::{self, Peer};
+use common::native_application as fixture;
 use futures_util::StreamExt as _;
 use std::time::Duration;
 
@@ -131,9 +132,7 @@ impl Suspension {
 #[tokio::test]
 async fn restoring_an_account_resumes_its_suspension_paused_run_only_when_the_administrator_says_so(
 	#[case] authorized_epoch: Option<u64>,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = suspension(fixture).await;
 	s.peer.suspend();
@@ -158,6 +157,57 @@ async fn restoring_an_account_resumes_its_suspension_paused_run_only_when_the_ad
 	}
 }
 
+// ADR 0101 and ADR 0132: a person or a Safety Stop may pause a Run that a
+// suspension already holds. Lifting the suspension undoes neither, and the
+// owner's action for suspended work does not offer the Run.
+#[rstest::rstest]
+#[case::a_person(false)]
+#[case::a_safety_stop(true)]
+#[tokio::test]
+async fn lifting_a_suspension_keeps_a_pause_placed_after_it(
+	#[case] safety_stop: bool,
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let s = suspension(fixture).await;
+	s.peer.suspend();
+	s.pause_for("account_suspended").await;
+	if safety_stop {
+		let administrator = common::administrator_token(&s.w.f.store.pool).await;
+		let revision: i64 =
+			sqlx::query_scalar("SELECT control_revision FROM task_executions WHERE id = $1")
+				.bind(s.w.run)
+				.fetch_one(s.w.f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		let response = s
+			.w
+			.app
+			.api_http
+			.request(
+				"POST".parse().unwrap(),
+				&format!("/api/executions/{}/management", s.w.run),
+			)
+			.header("Authorization", format!("Bearer {administrator}"))
+			.header("Idempotency-Key", Uuid::new_v4().to_string())
+			.json(&json!({"tenant":"acme","action":"pause","expected_control_revision":revision,"reason":"runaway spend"}))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status_code(), 200);
+	} else {
+		let (status, body) = s.w.control(&s.w.alice, "pause").await;
+		assert_eq!(status, 200, "{body}");
+	}
+
+	s.peer.restore(true);
+	s.refresh().await;
+	assert_eq!(s.control().await, "PAUSED");
+	let (status, body) = s.w.resume_suspended(&s.w.alice).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["runs"], json!([]));
+	assert_eq!(s.control().await, "PAUSED");
+}
+
 // ADR 0132: the automatic resume goes through the owner's manual-resume
 // checks. A withdrawn Agent blocks it: the Run stays paused and the refusal
 // is recorded once, not again on the next pass. Once nothing blocks it, the
@@ -165,9 +215,7 @@ async fn restoring_an_account_resumes_its_suspension_paused_run_only_when_the_ad
 #[rstest::rstest]
 #[tokio::test]
 async fn an_authorized_resume_that_the_owners_checks_refuse_is_recorded_once_and_retried(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = suspension(fixture).await;
 	s.peer.suspend();
@@ -217,9 +265,7 @@ async fn an_authorized_resume_that_the_owners_checks_refuse_is_recorded_once_and
 #[tokio::test]
 async fn a_run_an_outage_paused_resumes_when_the_server_answers_again(
 	#[case] suspended_meanwhile: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = suspension(fixture).await;
 	s.peer.set_unavailable(true);
@@ -248,9 +294,7 @@ async fn a_run_an_outage_paused_resumes_when_the_server_answers_again(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_admitted_stream_reuses_validity_until_a_new_request_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = suspension(fixture).await;
 	let session_cookie = "validity-cache-fixture";
@@ -272,16 +316,19 @@ async fn an_admitted_stream_reuses_validity_until_a_new_request_is_refused(
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let mut sequences = Vec::new();
 	for number in 1..=3 {
-		let event =
+		let event = aidash_server::database::test_root(async |outside| {
 			s.f.store
 				.emit(
+					outside,
 					&scope,
 					Some(thread),
 					"thread.updated",
 					json!({"id":thread,"number":number}),
 				)
 				.await
-				.unwrap();
+		})
+		.await
+		.unwrap();
 		sequences.push(event.sequence);
 	}
 	let request = |path: &str| {
@@ -344,9 +391,7 @@ async fn an_admitted_stream_reuses_validity_until_a_new_request_is_refused(
 #[rstest::rstest]
 #[tokio::test]
 async fn after_a_plain_restore_only_the_owners_fresh_browser_session_resumes_the_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use sha2::Digest as _;
 	let s = suspension(fixture).await;

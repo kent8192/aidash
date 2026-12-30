@@ -13,7 +13,9 @@ import {
   reapply,
 } from "../src/topology/edit-model.ts";
 import {
+  countFollowUps,
   countJudgmentHolds,
+  formatFollowUpState,
   formatWaveLabel,
   isTerminalQueueItemStatus,
   itemJoinParticipants,
@@ -49,6 +51,24 @@ import {
   tracePieceLineage,
   validateMigrationDraft,
 } from "../src/topology/migration.ts";
+import {
+  isPlanUnconfirmed,
+  planControlPermissions,
+  planDisplayState,
+} from "../src/topology/task-plan-model.ts";
+
+const {
+  renderTaskPlan,
+  renderThreadTopology,
+  renderTopologyView,
+  renderEditorView,
+  renderReplayView,
+} = await bundleForTest(import.meta.url, {
+  entryPoints: [
+    fileURLToPath(new URL("./topology-render.tsx", import.meta.url)),
+  ],
+});
+
 const one = {
   participants: [{ id: "a", agent: "worker@1", why: "standard" }],
   threads: [],
@@ -739,6 +759,22 @@ test("Work Queue item localization keys exist in both en-US and ja-JP", () => {
     "wqOp_judgment_hold",
     "wqOp_judgment_resumed",
     "wqOp_evidence_checked",
+    "wqEvidenceGatesRetired",
+    "wqFollowUps",
+    "wqItemFollowUps",
+    "wqFollowUpOriginal",
+    "wqFollowUpAdditions",
+    "wqFollowUpDeadline",
+    "wqFollowUpState_admitted",
+    "wqFollowUpState_running",
+    "wqFollowUpState_completed",
+    "wqFollowUpState_delivered",
+    "wqFollowUpState_observed",
+    "wqFollowUpClosed_cancelled",
+    "wqFollowUpClosed_origin_ended",
+    "wqFollowUpClosed_authority_revoked",
+    "wqFollowUpClosed_expired",
+    "wqFollowUpClosed_subnode_ended",
   ];
   for (const name of ["en-US", "ja-JP"]) {
     const locale = JSON.parse(
@@ -748,19 +784,54 @@ test("Work Queue item localization keys exist in both en-US and ja-JP", () => {
   }
 });
 
-test("unconfirmed Task Plan reads show one generic warning, keep confirmed views & stop controls, disable edits/proposals, and recover cleanly", async () => {
-  const { bundleForTest } = await import("./bundle-for-test.mjs");
-  const { isPlanUnconfirmed, planControlPermissions, planDisplayState } =
-    await import("../src/topology/task-plan-model.ts");
-  const { renderTaskPlan, renderThreadTopology } = await bundleForTest(
-    import.meta.url,
-    {
-      entryPoints: [
-        new URL("./task-plan-render.tsx", import.meta.url).pathname,
-      ],
-    },
+test("Work Queue follow-up view helpers count follow-ups and format open and closed states", () => {
+  assert.equal(countFollowUps(undefined), 0);
+  assert.equal(
+    countFollowUps([
+      { follow_ups: undefined },
+      {
+        follow_ups: [
+          {
+            request_id: "req-1",
+            delivery_ref: "del-1",
+            requester: "join7",
+            producer: "read7",
+            original_deliverable: "orig-1",
+            additions: ["amend-1"],
+            state: "delivered",
+            deadline: "2026-12-27T12:15:00Z",
+          },
+          {
+            request_id: "req-2",
+            delivery_ref: "del-2",
+            requester: "join7",
+            producer: "read7",
+            original_deliverable: "orig-1",
+            state: { closed: "expired" },
+            deadline: "2026-12-27T12:15:00Z",
+          },
+        ],
+      },
+    ]),
+    2,
   );
+  const en = JSON.parse(
+    readFileSync(new URL("../src/locales/en-US.json", import.meta.url)),
+  );
+  const t = (key) => en[key] ?? key;
+  assert.equal(formatFollowUpState("admitted", t), "Admitted");
+  assert.equal(formatFollowUpState("delivered", t), "Delivered");
+  assert.equal(
+    formatFollowUpState({ closed: "authority_revoked" }, t),
+    "Closed (authority revoked)",
+  );
+  assert.equal(
+    formatFollowUpState({ closed: "expired" }, t),
+    "Closed (expired)",
+  );
+});
 
+test("unconfirmed Task Plan reads show one generic warning, keep confirmed views & stop controls, disable edits/proposals, and recover cleanly", () => {
   // 1. Disclosure boundary & control permissions model
   assert.equal(
     isPlanUnconfirmed({ unconfirmed: false }, { unconfirmed: false }),
@@ -1348,52 +1419,6 @@ test("replay diff and graph links surface participant additions, continuations, 
   assert.equal(links[0].toHolder, "c");
 });
 
-const { renderTopologyView, renderEditorView, renderReplayView } =
-  await bundleForTest(import.meta.url, {
-    jsx: "automatic",
-    stdin: {
-      loader: "tsx",
-      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
-      contents: `
-        import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-        import { renderToStaticMarkup } from "react-dom/server";
-        import { LocaleContext } from "../src/ui";
-        import { transportGeneration } from "../src/transport";
-        import { TopologyFrame } from "../src/topology/picture";
-        import { ThreadEditor } from "../src/topology/editor";
-        import { ThreadReplay } from "../src/topology/replay";
-
-        export function renderTopologyView(snapshot) {
-          return renderToStaticMarkup(
-            <LocaleContext.Provider value="en-US">
-              <TopologyFrame snapshot={snapshot} exchange={() => {}} />
-            </LocaleContext.Provider>,
-          );
-        }
-
-        export function renderEditorView(snapshot) {
-          return renderToStaticMarkup(
-            <LocaleContext.Provider value="en-US">
-              <ThreadEditor id="t1" snapshot={snapshot} done={() => {}} />
-            </LocaleContext.Provider>,
-          );
-        }
-
-        export function renderReplayView(replay) {
-          const client = new QueryClient();
-          client.setQueryData(["thread-replay", transportGeneration(), "t1"], replay);
-          return renderToStaticMarkup(
-            <QueryClientProvider client={client}>
-              <LocaleContext.Provider value="en-US">
-                <ThreadReplay id="t1" exchange={() => {}} />
-              </LocaleContext.Provider>
-            </QueryClientProvider>,
-          );
-        }
-      `,
-    },
-  });
-
 test("Graph View, Editor, and Replay render migration mode, work_pieces, source lineage, and approval controls without leaking private data", () => {
   const doc = {
     participants: [participant("a"), participant("b")],
@@ -1592,4 +1617,79 @@ test("a queue shows an outage only for an outage", () => {
     false,
   );
   assert.equal(waitsOutOutage(undefined), false);
+});
+
+test("Task Plan explains failed work and keeps disclosed member outcomes separate from successful work", () => {
+  const entry = {
+    task: {
+      id: "source",
+      deliverable: "Page transcription",
+      completion_criteria: "Check the original",
+      dependencies: [],
+    },
+    execution: "failed",
+    execution_reason: "The dispatcher ended while holding work.",
+    members: [
+      {
+        task_id: "reader",
+        agent: "reader@1",
+        status: "FAILED",
+        outcome_reason: "Missing <page> input",
+      },
+      {
+        task_id: "collector",
+        agent: "collector@1",
+        status: "CANCELLED",
+        outcome_reason: "Stopped after reader failure",
+      },
+      {
+        task_id: "other",
+        agent: "other@1",
+        status: "COMPLETED",
+        outcome_reason: "Successful sibling",
+      },
+    ],
+  };
+  const render = (source) =>
+    renderTaskPlan({
+      snapshot: {
+        plan: { revision: 1, entries: { source } },
+        proposals: [],
+        observations: [],
+        results: [],
+        playbooks: null,
+      },
+      canWrite: false,
+    });
+  const failed = render(entry);
+  assert.match(failed, /The dispatcher ended while holding work/);
+  assert.match(failed, /reader@1/);
+  assert.match(failed, /Missing &lt;page&gt; input/);
+  assert.match(failed, /Stopped after reader failure/);
+  assert.doesNotMatch(failed, /Successful sibling/);
+
+  const paused = render({
+    ...entry,
+    execution: "running",
+    execution_reason: undefined,
+    members: [
+      {
+        task_id: "reader",
+        agent: "reader@1",
+        status: "RUNNING",
+        intervention: { kind: "media_route" },
+      },
+    ],
+  });
+  assert.match(paused, /Open interventions.*media_route/);
+  assert.doesNotMatch(paused, /Missing|dispatcher ended/);
+
+  const stopped = render({
+    ...entry,
+    execution: "stopped",
+    members: undefined,
+    stop_reason: entry.execution_reason,
+  });
+  assert.equal(stopped.split(entry.execution_reason).length - 1, 1);
+  assert.doesNotMatch(stopped, /reader@1/);
 });

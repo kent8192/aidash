@@ -1,5 +1,6 @@
+import { parseAppPath, type ParsedAppPath } from "../tenant-apps/model.ts";
+
 /** UI projections only. Server policy remains the authority for every operation. */
-export const primaryDestinations = ["collaboration", "kanban"] as const;
 export const settingsSections = [
   "agents",
   "workingFiles",
@@ -15,6 +16,7 @@ export const settingsSections = [
   "approvals",
   "schedules",
   "siteSignins",
+  "apps",
   "node",
   "nodes",
 ] as const;
@@ -31,6 +33,7 @@ export const visibleSettingsSections = [
   "approvals",
   "schedules",
   "siteSignins",
+  "apps",
 ] as const;
 /** Settings sections about the signed-in person, not the Deployment: a
  *  Deployment Administrator acts as nobody in a Tenant and has none. */
@@ -52,6 +55,7 @@ export const tenantContentSettingsSections: Partial<
   registry: true,
   providerCredentials: true,
   nodes: true,
+  apps: true,
 };
 /** The Settings sections the signed-in authority can open. */
 export function settingsSectionsFor(
@@ -78,7 +82,8 @@ export type Destination =
   | "kanban"
   | "creator"
   | "trust"
-  | "settings";
+  | "settings"
+  | "apps";
 export type SettingsSection = (typeof settingsSections)[number];
 export type Location = {
   section: Destination;
@@ -87,6 +92,7 @@ export type Location = {
   focus: string;
   legacy: boolean;
   integration?: IntegratedView;
+  app?: ParsedAppPath;
 };
 export function parseQuery(search: string): Record<string, string> {
   return Object.fromEntries(new URLSearchParams(search));
@@ -100,7 +106,6 @@ export function stringifyQuery(search: Record<string, unknown>): string {
 }
 export function resolveLocation(pathname: string, search = ""): Location {
   const path = pathname.replace(/\/+$/, "") || "/";
-  const name = path.split("/")[1] || "collaboration";
   const params = parseQuery(search);
   const settings = settingsSections.includes(params.view as SettingsSection)
     ? (params.view as SettingsSection)
@@ -111,6 +116,16 @@ export function resolveLocation(pathname: string, search = ""): Location {
     focus: params.focus || "",
     legacy: false,
   };
+  const app = parseAppPath(path);
+  if (app) {
+    return {
+      ...common,
+      section: "apps",
+      app,
+      legacy: false,
+    };
+  }
+  const name = path.split("/")[1] || "collaboration";
   const previous = name === "settings" ? params.view : name;
   const integrations: Record<
     string,
@@ -169,32 +184,6 @@ export function resolveLocation(pathname: string, search = ""): Location {
     };
   }
   return { ...common, section: "collaboration", legacy: true };
-}
-export function destination(
-  section: Destination,
-  context: {
-    channel?: string;
-    focus?: string;
-    settings?: string;
-    integration?: IntegratedView;
-  } = {},
-): string {
-  return `/${section}${stringifyQuery({
-    channel: context.channel,
-    focus:
-      section === "creator" ||
-      section === "trust" ||
-      context.integration === "semantic"
-        ? context.focus
-        : undefined,
-    view:
-      context.integration && context.integration !== "semantic"
-        ? context.integration
-        : section === "settings" &&
-            settingsSections.includes(context.settings as SettingsSection)
-          ? context.settings
-          : undefined,
-  })}`;
 }
 export type ThreadRef = { id: string; title: string };
 export type TaskRef = {

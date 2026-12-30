@@ -3,6 +3,7 @@
 use super::*;
 use aidash_server::apps::identity::services::tenant_purge;
 use aidash_server::database::classification::{self, TABLES};
+use aidash_server::database::test_root;
 use std::collections::BTreeMap;
 
 const AUDIT_DAYS: u32 = 365;
@@ -88,9 +89,11 @@ impl Deployment {
 	}
 
 	async fn sweep(&self) {
-		tenant_purge::sweep(&self.federation.store, AUDIT_DAYS)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			tenant_purge::sweep(outside, &self.federation.store, AUDIT_DAYS).await
+		})
+		.await
+		.unwrap();
 	}
 
 	async fn deployment_tenant(&self, tenant: &str) -> Value {
@@ -512,7 +515,11 @@ async fn a_purge_step_that_meets_a_restore_deletes_nothing(
 	assert_eq!(status, 200, "{body}");
 	d.grace_period_ends(&tenant).await;
 	let before = d.rows_of(&tenant).await;
-	let mut claimed = tenant_purge::claim(&d.federation.store).await.unwrap();
+	let mut claimed = aidash_server::database::test_root(async |outside| {
+		tenant_purge::claim(outside, &d.federation.store).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(claimed.len(), 1);
 	let deletion = claimed.remove(0);
 	let mut restore = d
@@ -541,7 +548,9 @@ async fn a_purge_step_that_meets_a_restore_deletes_nothing(
 	.await
 	.unwrap();
 	let store = d.federation.store.clone();
-	let purge = tokio::spawn(async move { tenant_purge::purge_tenant(&store, deletion).await });
+	let purge = tokio::spawn(async move {
+		test_root(async |outside| tenant_purge::purge_tenant(outside, &store, deletion).await).await
+	});
 	tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 	assert!(!purge.is_finished(), "the step must wait for the row lock");
 
@@ -579,7 +588,9 @@ async fn purge_removes_uncommitted_blob_keys_and_intents_only_for_the_deleted_te
 	d.federation.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
 	d.app.context.set_singleton(d.federation.clone());
 	let digest = aidash_server::capabilities::objects::digest(b"orphan");
+	let pool = d.federation.store.pool.fixture_driver();
 	let mut paths = Vec::new();
+	let mut upload_ids = Vec::new();
 	for owner in [&tenant, &neighbour] {
 		let hash = aidash_server::capabilities::objects::digest(owner.as_bytes());
 		let blob = directory
@@ -597,23 +608,24 @@ async fn purge_removes_uncommitted_blob_keys_and_intents_only_for_the_deleted_te
 			.join(&hash)
 			.join("abandoned");
 		let id = Uuid::new_v4();
-		let intent = directory.path().join(".intents").join(id.to_string());
-		let spool = directory.path().join(id.simple().to_string());
-		for path in [&blob, &temporary, &intent] {
+		for path in [&blob, &temporary] {
 			tokio::fs::create_dir_all(path.parent().unwrap())
 				.await
 				.unwrap();
 		}
 		tokio::fs::write(&blob, b"orphan").await.unwrap();
 		tokio::fs::write(&temporary, b"orphan").await.unwrap();
-		tokio::fs::write(
-			&intent,
-			serde_json::to_vec(&json!({"id":id,"tenant":owner,"digest":digest})).unwrap(),
+		sqlx::query(
+			"INSERT INTO core_blob_uploads (id, tenant, size, digest, purpose, storage_generation) VALUES ($1, $2, 6, $3, 'object', 1)",
 		)
+		.bind(id)
+		.bind(owner)
+		.bind(&digest)
+		.execute(pool)
 		.await
 		.unwrap();
-		tokio::fs::write(&spool, b"orphan").await.unwrap();
-		paths.push([blob, temporary, intent, spool]);
+		paths.push([blob, temporary]);
+		upload_ids.push(id);
 	}
 	let (status, body) = d.delete(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{body}");
@@ -625,5 +637,19 @@ async fn purge_removes_uncommitted_blob_keys_and_intents_only_for_the_deleted_te
 	for path in &paths[1] {
 		assert!(path.exists(), "purge removed neighbour {path:?}");
 	}
+	let purged_upload: Option<Uuid> =
+		sqlx::query_scalar("SELECT id FROM core_blob_uploads WHERE id = $1")
+			.bind(upload_ids[0])
+			.fetch_optional(pool)
+			.await
+			.unwrap();
+	let neighbour_upload: Option<Uuid> =
+		sqlx::query_scalar("SELECT id FROM core_blob_uploads WHERE id = $1")
+			.bind(upload_ids[1])
+			.fetch_optional(pool)
+			.await
+			.unwrap();
+	assert!(purged_upload.is_none(), "purge left core_blob_uploads row");
+	assert_eq!(neighbour_upload, Some(upload_ids[1]));
 	d.finish().await;
 }

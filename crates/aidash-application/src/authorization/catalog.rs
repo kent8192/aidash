@@ -3,7 +3,10 @@ use crate::{Error, Result, ports::catalog::CatalogScope};
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::catalog::{CatalogRestriction, RestrictionChange},
-	registry::{EntityRef, Entry, Search, rules::REGISTRY_KINDS},
+	registry::{
+		EntityRef, Entry, Search,
+		rules::{REGISTRY_KINDS, stored_kinds},
+	},
 };
 /// The admission key of a read check that decided `registry.read` without a Catalog Approval.
 /// It is separate from the `registry.read` admission of [`entry`] so that a read-only result
@@ -25,10 +28,25 @@ pub async fn resolve(
 	kind: &str,
 	action: &str,
 ) -> Result<Entry> {
+	resolve_for(scope, reference, kind, action, &[]).await
+}
+
+/// Resolve a dependency for its direct consumers while retaining the caller's
+/// policy and credential scope. Apply the restriction to every candidate.
+/// `subjects` are the consumers' full subjects, so a caller whose own subject
+/// chain names no Agent (the Conductor acts as the requester) can still plan for
+/// an Agent. Empty when the caller uses the definition itself.
+pub async fn resolve_for(
+	scope: &mut dyn CatalogScope,
+	reference: &EntityRef,
+	kind: &str,
+	action: &str,
+	subjects: &[String],
+) -> Result<Entry> {
 	use aidash_domain::registry::{bindings::reference_kind_matches, newest_stable};
 
 	if !reference.is_latest() {
-		let entry = entry(scope, reference, action).await?;
+		let entry = consumer_entry(scope, reference, action, subjects).await?;
 		return if reference_kind_matches(kind, &entry.kind) {
 			Ok(entry)
 		} else {
@@ -50,7 +68,8 @@ pub async fn resolve(
 		if !scope.active(candidate).await? {
 			continue;
 		}
-		let admitted = match entry(scope, &EntityRef::from(candidate), action).await {
+		let candidate = EntityRef::from(candidate);
+		let admitted = match consumer_entry(scope, &candidate, action, subjects).await {
 			Ok(admitted) => admitted,
 			Err(
 				Error::ForbiddenBecause(_)
@@ -67,6 +86,19 @@ pub async fn resolve(
 		}
 	}
 	Err(catalog_refusal(action))
+}
+
+/// [`entry`] for the named `subjects`, or for the scope's own direct user.
+async fn consumer_entry(
+	scope: &mut dyn CatalogScope,
+	reference: &EntityRef,
+	action: &str,
+	subjects: &[String],
+) -> Result<Entry> {
+	if subjects.is_empty() {
+		return admit(scope, reference, action, None, &[]).await;
+	}
+	admit_for(scope, reference, action, None, subjects).await
 }
 
 /// [`entry`] for a definition pinned in an executing agent's Binding closure.
@@ -117,6 +149,20 @@ pub async fn tool_entry(
 	admit(scope, reference, action, Some(tool), &[]).await
 }
 
+/// Plan a conducted Participant's tool allowance. Only the Catalog restriction
+/// names the Participant (ADR 0095). The requester still needs tool.invoke under
+/// the current policy (ADR 0174) and the Run checks the grant again on use.
+pub async fn participant_tool_entry(
+	scope: &mut dyn CatalogScope,
+	reference: &EntityRef,
+	tool: &str,
+	node: &aidash_domain::nodes::NodeAddress,
+	participant: &EntityRef,
+) -> Result<Entry> {
+	let subject = aidash_domain::qualified_agent(node, &participant.id, &participant.version);
+	admit_for(scope, reference, "tool.invoke", Some(tool), &[subject]).await
+}
+
 /// Why a Run may not go on using `reference`, one of its Binding's definitions. `entry` is
 /// its raw definition, approved or not; the version is named only to a holder of
 /// `registry.read` on it. A definition that is still approved is not named at all.
@@ -148,6 +194,22 @@ async fn admit(
 	tool: Option<&str>,
 	users: &[EntityRef],
 ) -> Result<Entry> {
+	let delegated = users
+		.iter()
+		.map(|agent| scope.agent_subject(agent))
+		.collect::<Option<Vec<_>>>()
+		.filter(|subjects| !subjects.is_empty());
+	let direct_users = delegated.unwrap_or_else(|| vec![scope.direct_user(reference)]);
+	admit_for(scope, reference, action, tool, &direct_users).await
+}
+
+async fn admit_for(
+	scope: &mut dyn CatalogScope,
+	reference: &EntityRef,
+	action: &str,
+	tool: Option<&str>,
+	direct_users: &[String],
+) -> Result<Entry> {
 	use crate::registry::system::{can_admit_without_catalog_approval, may_have_implicit_approval};
 
 	let requires_implicit_approval = scope.inherited_lease() && !scope.approved(reference);
@@ -163,13 +225,7 @@ async fn admit(
 	// The restriction is checked on every use, including a cached or inherited
 	// admission: an agent's approved closure does not make a dependency usable
 	// by another agent that a delegated Run adds to the subject chain.
-	let delegated = users
-		.iter()
-		.map(|agent| scope.agent_subject(agent))
-		.collect::<Option<Vec<_>>>()
-		.filter(|subjects| !subjects.is_empty());
-	let direct_users = delegated.unwrap_or_else(|| vec![scope.direct_user(reference)]);
-	for direct_user in &direct_users {
+	for direct_user in direct_users {
 		if !scope.permits_restriction(reference, direct_user).await? {
 			// A restriction narrows the Tenant policy; refuse exactly as an
 			// unapproved version does, without disclosing the restriction.
@@ -242,7 +298,24 @@ async fn current_definition(
 	}
 	Ok(entry)
 }
+
 pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<Entry>> {
+	walk(scope, Walk::Discover(search)).await
+}
+
+/// Lock the versions a delegated Run may need before opening its transaction. The
+/// delegate may be the only subject named by a restriction (ADR 0095). This returns
+/// no definitions and grants no use: `admit` still checks each actual direct user.
+pub async fn pin_for_delegation(scope: &mut dyn CatalogScope) -> Result<()> {
+	walk(scope, Walk::PinForDelegation).await.map(|_| ())
+}
+
+enum Walk<'a> {
+	Discover(&'a Search),
+	PinForDelegation,
+}
+
+async fn walk(scope: &mut dyn CatalogScope, purpose: Walk<'_>) -> Result<Vec<Entry>> {
 	if !scope.lease_holds_locks() {
 		scope.distribution_lock().await?;
 	}
@@ -257,30 +330,40 @@ pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<E
 			id: entry.id.clone(),
 			version: entry.version.clone(),
 		};
+		if scope.inherited_lease()
+			&& !scope.approved(&reference)
+			&& !crate::registry::system::can_admit_without_catalog_approval(&entry)
+		{
+			continue;
+		}
 		let direct_user = scope.direct_user(&reference);
-		if (!scope.inherited_lease()
-			|| scope.approved(&reference)
-			|| crate::registry::system::can_admit_without_catalog_approval(&entry))
-			&& scope.permits_restriction(&reference, &direct_user).await?
-			&& scope.active(&entry).await?
-			&& search.matches(&entry)
-			&& scope
+		let visible = scope.permits_restriction(&reference, &direct_user).await?;
+		if !visible && (scope.inherited_lease() || matches!(purpose, Walk::Discover(_))) {
+			continue;
+		}
+		if !scope.active(&entry).await?
+			|| matches!(purpose, Walk::Discover(search) if !search.matches(&entry))
+			|| !scope
 				.decide(&scope.resource(&entry), "registry.read")
 				.await?
 		{
+			continue;
+		}
+		if visible {
 			scope.remember(&reference);
-			match scope.check_pinned(&entry).await {
-				Ok(()) => entries.push(entry),
-				Err(Error::ForbiddenBecause(_)) => {}
-				Err(error) => return Err(error),
-			}
+		}
+		match scope.check_pinned(&entry).await {
+			Ok(()) if !visible => scope.remember(&reference),
+			Ok(()) if matches!(purpose, Walk::Discover(_)) => entries.push(entry),
+			Ok(()) | Err(Error::ForbiddenBecause(_)) => {}
+			Err(error) => return Err(error),
 		}
 	}
 	Ok(entries)
 }
 pub async fn get(scope: &mut dyn CatalogScope, reference: &EntityRef) -> Result<Entry> {
 	let entry = entry(scope, reference, "registry.read").await?;
-	if !REGISTRY_KINDS.contains(&entry.kind.as_str()) {
+	if !stored_kinds().any(|kind| kind == entry.kind) {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	scope.check_pinned(&entry).await?;

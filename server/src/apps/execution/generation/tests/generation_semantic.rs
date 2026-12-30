@@ -8,9 +8,9 @@ use futures_util::{
 use upstream_fixtures::{async_upstream, reply};
 #[path = "../../tests/support/worker_process.rs"]
 mod worker_process;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use worker_process::WorkerProcess;
-#[path = "../../tests/support/fixtures.rs"]
-mod common;
 
 use aidash_server::{federation::Federation, harness::Harness, semantic};
 
@@ -31,7 +31,6 @@ struct Fixture {
 	app: common::TestApplication,
 	token: String,
 	thread: Uuid,
-	index: Value,
 	job: Value,
 	embeddings: Arc<AtomicUsize>,
 	inference: Arc<AtomicUsize>,
@@ -43,14 +42,14 @@ struct Fixture {
 }
 impl Fixture {
 	async fn generated_run(&self) -> aidash_domain::Run {
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.agent_id == self.job["agent_id"].as_str().unwrap())
-			.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.agent_id == self.job["agent_id"].as_str().unwrap())
+		.unwrap()
 	}
 
 	async fn drive_with_new_queries(&self) {
@@ -88,18 +87,17 @@ impl Fixture {
 		})
 		.await;
 		if settled.is_err() {
-			let states: Vec<_> = self
-				.f
-				.store
-				.runs(&TEST_FIXTURE)
-				.await
-				.unwrap()
-				.into_iter()
-				.map(|run| {
-					let phase = run.phase();
-					(run.agent_id, phase, run.control)
-				})
-				.collect();
+			let states: Vec<_> = aidash_server::database::test_root(async |outside| {
+				self.f.store.runs(outside, &TEST_FIXTURE).await
+			})
+			.await
+			.unwrap()
+			.into_iter()
+			.map(|run| {
+				let phase = run.phase();
+				(run.agent_id, phase, run.control)
+			})
+			.collect();
 			panic!(
 				"generated execution did not settle in 90s: {states:?}; embedding calls={}, inference calls={}",
 				self.embeddings.load(Ordering::SeqCst),
@@ -224,9 +222,11 @@ async fn generated_embeddings_are_pinned_reserved_and_limited_with_reported_usag
 		usage["used_tokens"], 28,
 		"two embedding and inference results add their reported tokens"
 	);
-	aidash_server::generation::provision::reconcile(&fixture.f)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &fixture.f).await
+	})
+	.await
+	.unwrap();
 	let (_, policies) = common::get(
 		&fixture.app,
 		&fixture.token,
@@ -316,7 +316,11 @@ async fn generated_embedding_catalog_policy_and_provider_changes_cannot_increase
 		let authorization = aidash_server::authorization::Authorization {
 			pool: fixture.f.store.pool.clone(),
 		};
-		let snapshot = authorization.snapshot("acme").await.unwrap();
+		let snapshot = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, "acme").await
+		})
+		.await
+		.unwrap();
 		let mut bundle = json!(snapshot.bundle);
 		bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-embedding","effect":"deny","subjects":{"ids":["alice"]},"actions":["embedding.invoke"],"resources":{"kinds":["embedding"]}}));
 		authorization
@@ -463,9 +467,11 @@ async fn nested_embeddings_intersect_pinned_providers_and_charge_each_ancestor(
 	.await;
 	assert_eq!(status, 200, "{child}");
 	fixture.job = child["generation"].clone();
-	aidash_server::generation::provision::reconcile(&fixture.f)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &fixture.f).await
+	})
+	.await
+	.unwrap();
 	fixture.drive_with_new_queries().await;
 	assert_eq!(
 		fixture.embeddings.load(Ordering::SeqCst),
@@ -550,7 +556,11 @@ async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_
 		fixture.embedding_started.notified(),
 	)
 	.await;
-	let states = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let states = aidash_server::database::test_root(async |outside| {
+		fixture.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	// Background workers attached to this database report NULL columns.
 	type ActivityRow = (
 		Option<String>,
@@ -623,15 +633,16 @@ async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_
 	// Recovery resumes the generated Run instead of starting another.
 	let generated = fixture.job["agent_id"].as_str().unwrap();
 	assert_eq!(
-		fixture
+		aidash_server::database::test_root(async |outside| fixture
 			.f
 			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.iter()
-			.filter(|run| run.agent_id == generated)
-			.count(),
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.filter(|run| run.agent_id == generated)
+		.count(),
 		1
 	);
 	assert_eq!(fixture.embeddings.load(Ordering::SeqCst), 3);
@@ -750,7 +761,7 @@ let embedding_calls = embeddings.clone();
                     reinhardt::Response::ok().with_json(&json!({"model":"fixture-embedding","data":[{"index":0,"embedding":[1.0,0.0,0.0]}],"usage":(if before == 0 { Some(1) } else { usage }).map(|tokens| json!({"prompt_tokens":tokens,"total_tokens":tokens}))})).unwrap()
                 }
             }))
-.route("/v1/chat/completions", http::Method::POST, reply(move |request: reinhardt::Request| {let input = request.json::<Value>().unwrap();
+.route("/v1/chat/completions", http::Method::POST, reply(move |request: reinhardt::Request| {request.json::<Value>().unwrap();
                 let calls = model_calls.clone();
                 let query_turns = query_turns.clone();
                 async move {
@@ -773,6 +784,7 @@ mod semantic_fixture_composition {
 	// Keep the distinct scenario inputs and owned infrastructure visible in this fixture graph.
 	#![allow(clippy::too_many_arguments)]
 	use super::*;
+	use aidash_server::database::fixture::PoolFixture as _;
 	#[rstest::fixture]
 	pub(super) fn semantic_fixture(
 		#[default(None)] allowance: Option<i64>,
@@ -801,7 +813,7 @@ mod semantic_fixture_composition {
 		} = _state;
 		async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let app=application.application;let server=server.await;let endpoint=server.url.clone();let memory_recovery_directory=recovery_directory;
 		let (_, token, original_task) = common::bootstrap_with_context(&f, &app, &endpoint, true).await;
-		let thread = f.store.task(&TEST_FIXTURE, original_task).await.unwrap().thread_id;
+		let thread = aidash_server::database::test_root(async |outside| f.store.task(outside, &TEST_FIXTURE, original_task).await).await.unwrap().thread_id;
 		let (_, mut template) = common::get(&app, &token, "/api/registry/research/1.0.0")
 		.await;
 		template.as_object_mut().unwrap().remove("binding_normalization");
@@ -846,6 +858,10 @@ mod semantic_fixture_composition {
             assert_eq!(status,200,"{body}");
             json!([{"kind":"source","target":{"registry_deployment":f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}}])
         };
+		common::expose_every_tool(
+			f.config.deployment.as_str(),
+			&mut template["config"],
+		);
         let spec = json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":2,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600},"embedding":allowance.map(|calls| json!({"provider":{"id":"embedding","version":"1.0.0"},"calls_per_agent":calls,"call_budget":calls*2}))});
 		let (status, response) = common::post(&app, &token, "/api/generation/acme/policies/semantic", json!({"expected_revision":0,"spec":spec}))
 		.await;
@@ -893,8 +909,8 @@ mod semantic_fixture_composition {
 		.await;
 		assert_eq!(status, 200, "{assignment}");
 		assert_eq!(assignment["kind"], "generated");
-		aidash_server::generation::provision::reconcile(&f)
-			.await
+		aidash_server::database::test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f)
+			.await).await
 			.unwrap();
 		Harness {
 			federation: f.clone(),
@@ -909,7 +925,6 @@ mod semantic_fixture_composition {
 			app,
 			token,
 			thread,
-			index,
 			job: assignment["generation"].clone(),
 			embeddings,
 			inference,

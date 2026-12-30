@@ -14,6 +14,8 @@ use aidash_domain::{
 		reconciliation::{ReconciliationMode, reconciliation_call_budget},
 	},
 };
+use chrono::DateTime;
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
@@ -23,6 +25,8 @@ const ROUTES: &str = "memory_dreaming_routes";
 const USAGE: &str = "memory_dreaming_usage";
 /// How often one scope is compared.
 const RECONCILIATION_INTERVAL: chrono::Duration = chrono::Duration::minutes(5);
+/// Refuses a call that the daily allowance of its route no longer covers.
+pub(crate) const ALLOWANCE_EXHAUSTED: &str = "Dreaming daily allowance exhausted";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -88,19 +92,56 @@ async fn load(access: &mut Access, owner: &str, lock: LockMode) -> Result<Option
 	.await
 }
 
-async fn remaining(access: &mut Access, owner: &str, limit: i64) -> Result<i64> {
-	let used: Option<i64> = native::query_scalar(
-		&Query::select()
-			.column("calls")
-			.from(USAGE)
-			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+async fn remaining(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	owner: &str,
+	limit: i64,
+) -> Result<i64> {
+	use crate::apps::knowledge::models::memory_documents::MemoryDreamingUsage as Usage;
+	use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
+	let used = Usage::objects()
+		.filter(Usage::field_tenant().eq(tenant.to_owned()))
+		.filter(Usage::field_owner().eq(owner.to_owned()))
+		.filter(Usage::field_day_number().eq(day()))
+		.all_with_executor(tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.first()
+		.map_or(0, |usage| usage.calls);
+	Ok((limit - used).max(0))
+}
+
+/// When the allowance of `owner` renews, unless it covers another call already.
+///
+/// A person can raise the limit while a refused job is being settled. The route
+/// stays locked until the caller commits, so either this sees the new limit or
+/// that person's transaction finds the waiting job and wakes it.
+pub(crate) async fn renewal(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	owner: &str,
+) -> Result<Option<DateTime<Utc>>> {
+	let renews = DateTime::from_timestamp((day() + 1) * 86400, 0);
+	let limit: Option<i64> = lock_order::late::scalar_optional(
+		&mut *tx,
+		LockResource::MemoryDreamingRoutes,
+		vec![LockKey::Text(format!("{tenant}\0{owner}"))],
+		LockMode::Share,
+		// orm-query-exception: `lock_order` adds the row lock to this query
+		Query::select()
+			.column("daily_calls")
+			.from(ROUTES)
+			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("owner").eq(owner))
-			.and_where(Expr::col("day_number").eq(day()))
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(&mut *access.tx)
 	.await?;
-	Ok((limit - used.unwrap_or(0)).max(0))
+	let Some(limit) = limit else {
+		return Ok(None);
+	};
+	let left = remaining(tx, tenant, owner, limit).await?;
+	Ok(if left == 0 { renews } else { None })
 }
 
 pub(crate) async fn reserve(
@@ -153,7 +194,7 @@ pub(crate) async fn reserve(
 	if used >= allowance.limit {
 		return Err(Error::BudgetExhausted {
 			stop: false,
-			message: "Dreaming daily allowance exhausted".into(),
+			message: ALLOWANCE_EXHAUSTED.into(),
 		});
 	}
 	native::query(
@@ -318,7 +359,7 @@ pub(super) async fn configure(
 	} else {
 		None
 	};
-	let saved = save(
+	save(
 		access,
 		node,
 		&owner,
@@ -345,7 +386,7 @@ pub(super) async fn configure(
 			.to_string(PostgresQueryBuilder);
 		native::query(&query).execute(&mut **access.tx).await?;
 	}
-	Ok(saved)
+	Ok(())
 }
 
 pub(crate) async fn sharing(access: &mut Access, node: &NodeName) -> Result<(bool, bool)> {
@@ -391,7 +432,13 @@ pub(super) async fn view(access: &mut Access, node: &NodeName, store: &Store) ->
 				.or_else(|| view.deferred.filter(|s| s == "budget_exhausted"));
 		}
 	}
-	view.remaining = remaining(access, &owner, view.daily_calls).await?;
+	view.remaining = remaining(
+		access.tx.as_mut(),
+		&access.identity.tenant,
+		&owner,
+		view.daily_calls,
+	)
+	.await?;
 	if !view.enabled {
 		view.deferred = Some("disabled".into())
 	} else if view.remaining == 0 {

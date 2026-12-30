@@ -76,6 +76,7 @@ fn provider_claims() -> Claims {
 		output_limit: None,
 		max_output_tokens: Some(100),
 		cache_breakpoints: false,
+		extended_cache_ttl: false,
 		hosts: vec![],
 	}
 }

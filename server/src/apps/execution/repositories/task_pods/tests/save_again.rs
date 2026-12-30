@@ -2,13 +2,14 @@ use super::{
 	machines::{Rig, observed, started},
 	*,
 };
+use crate::database::fixture::AccessFixture as _;
+use crate::database::test_root;
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	authorization::{Authorization, access::Access, identity::SubjectIdentity},
 };
 use aidash_domain::scratch::lifecycle::{
-	CheckpointKey, CheckpointState, Command, ObservationKind, PodEndReason, SAVE_ATTEMPTS,
-	layer::save_backoff,
+	CheckpointKey, CheckpointState, Command, SAVE_ATTEMPTS, layer::save_backoff,
 };
 use serde_json::json;
 
@@ -45,7 +46,11 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 			"resources": {"kinds": ["thread"]}
 		}]
 	});
-	let current_revision = auth.snapshot("acme").await.unwrap().revision;
+	let current_revision =
+		crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+			.await
+			.unwrap()
+			.revision;
 	auth.replace(
 		"acme",
 		current_revision,
@@ -54,14 +59,18 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 	)
 	.await
 	.unwrap();
-	let alice_cred = auth
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
-	let bob_cred = auth
-		.issue_credential("acme", "bob", 3600, "fixture")
-		.await
-		.unwrap();
+	let alice_cred = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
+	let bob_cred = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "bob", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let alice = SubjectIdentity {
 		http_session: None,
 		credential_id: alice_cred.credential.id,
@@ -92,24 +101,11 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 		let _ = access.finish(refused).await;
 	}
 
-	// End the Task, stop its Pod, and fail the final snapshot SAVE_ATTEMPTS
-	// times so the Layer transitions to Unsaved.
+	// End the Task so the live Pod is held in Draining while the pre-stop final
+	// snapshot fails SAVE_ATTEMPTS times and transitions the Layer to Unsaved.
 	rig.end_task(task).await;
 	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;
-	rig.step(
-		layer,
-		observed(
-			&placed,
-			ObservationKind::PodGone {
-				uid: "uid-1".into(),
-				reason: PodEndReason::Stopped,
-			},
-			now,
-		),
-		now,
-	)
-	.await;
 	for attempt in 1..=SAVE_ATTEMPTS {
 		let task_generation = rig.slot(layer).await.layer.task_generation;
 		let key = CheckpointKey::Final(task_generation);
@@ -124,8 +120,16 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 		)
 		.await;
 		if attempt < SAVE_ATTEMPTS {
-			now += save_backoff(attempt);
+			let target = now + save_backoff(attempt);
+			while now + chrono::Duration::seconds(20) < target {
+				now += chrono::Duration::seconds(20);
+				rig.step(layer, observed(&placed, started("claim-1"), now), now)
+					.await;
+			}
+			now = target;
 			rig.step(layer, Event::Tick, now).await;
+			rig.step(layer, observed(&placed, started("claim-1"), now), now)
+				.await;
 		}
 	}
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Unsaved);

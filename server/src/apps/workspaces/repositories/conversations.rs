@@ -1,20 +1,11 @@
 //! Conversation writes retain the same access transaction and audit context.
-use crate::apps::identity::repositories::embedding_settings::lock_active_config;
 use crate::apps::workspaces::models::Conversation as ConversationRecord;
 use crate::{
-	authorization::{access::Access, catalog, execution, policy::Resource},
+	authorization::{access::Access, policy::Resource},
 	federation::Federation,
 };
-use aidash_application::{
-	Result,
-	ports::threads::{ConversationScope, MemoryEmbedding},
-};
-use aidash_domain::{
-	Conversation, NewTask, Task, Thread,
-	federation::Delegation,
-	registry::{EntityRef, Entry},
-	semantic::indexing::IndexingSpec,
-};
+use aidash_application::{Result, ports::threads::ConversationScope};
+use aidash_domain::{Conversation, NewTask, Task, Thread, registry::EntityRef};
 use async_trait::async_trait;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
@@ -43,6 +34,7 @@ impl ConversationScope for NativeConversation<'_> {
 		title: &str,
 		node: Option<&aidash_domain::nodes::NodeName>,
 		scratch_space_id: Option<Uuid>,
+		completion_review: Option<bool>,
 	) -> Result<Thread> {
 		self.access
 			.create_thread(
@@ -50,6 +42,7 @@ impl ConversationScope for NativeConversation<'_> {
 				title,
 				node,
 				scratch_space_id,
+				completion_review,
 				&self.federation.config.scratch_policy,
 			)
 			.await
@@ -69,21 +62,6 @@ impl ConversationScope for NativeConversation<'_> {
 			.expect("thread context initialized by conversation use case");
 		self.access
 			.require(resource, action)
-			.await
-			.map_err(Into::into)
-	}
-	async fn registry_entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry> {
-		if reference.id == aidash_application::registry::system::configurator::ID
-			&& !aidash_domain::identity::tenant_administration::configurator_administrator(
-				&self.access.snapshot.bundle,
-				&self.access.identity.subject,
-				self.federation.config.deployment.as_str(),
-			) {
-			return Err(aidash_application::Error::Invalid(
-				"tenant_configurator_administrator_required".into(),
-			));
-		}
-		catalog::entry(self.access, reference, action)
 			.await
 			.map_err(Into::into)
 	}
@@ -256,58 +234,6 @@ impl ConversationScope for NativeConversation<'_> {
 		let resource = self.access.task_resource(task).await?;
 		self.access
 			.require(&resource, action)
-			.await
-			.map_err(Into::into)
-	}
-	async fn memory_embedding(&mut self, _agent: &EntityRef) -> Result<Option<MemoryEmbedding>> {
-		let tenant = self.access.identity.tenant.clone();
-		let embedding = lock_active_config(&mut **self.access.tx, &tenant).await?;
-		Ok(Some(MemoryEmbedding {
-			provider: aidash_domain::registry::bindings::memory_defaults::reference(
-				self.federation.store.deployment.as_str(),
-			)
-			.local(),
-			embedding,
-		}))
-	}
-
-	async fn create_memory_index(
-		&mut self,
-		conversation: &Conversation,
-		agent: &EntityRef,
-		provider: &EntityRef,
-		spec: &IndexingSpec,
-	) -> Result<()> {
-		let thread = conversation.thread_id;
-		let revision = crate::semantic::repositories::mutations::create_first_index(
-			&self.federation.store,
-			&mut **self.access.tx,
-			thread,
-			spec,
-			"new immutable index generation for the conversation target's memory",
-		)
-		.await?;
-		self.federation
-			.store
-			.event(
-				&mut self.access.tx,
-				Some(thread),
-				"conversation.index_created",
-				// `id` names the conversation, whose readers may see this event.
-				json!({
-					"id": conversation.id,
-					"thread_id": thread,
-					"revision": revision,
-					"agent": agent,
-					"memory_provider": provider,
-				}),
-			)
-			.await
-			.map(|_| ())
-			.map_err(Into::into)
-	}
-	async fn delegate(&mut self, task: Uuid, agent: &EntityRef) -> Result<Delegation> {
-		execution::delegate_in(self.federation, self.access, task, agent)
 			.await
 			.map_err(Into::into)
 	}

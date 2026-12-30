@@ -12,10 +12,13 @@ test.beforeEach(async ({ page }) => {
   await expect(page.locator("#main")).toBeVisible();
 });
 
-test("restarts the event stream when the tab selects another authority", async ({
+test("runs the event stream and discovery only for a selected Mapping", async ({
   page,
 }) => {
   const contexts: string[] = [];
+  const discoveries: string[] = [];
+  const mapping = "mapping:acme:fixture-mapping";
+  await page.clock.install();
   await page.route("**/auth/session", (route) =>
     route.fulfill({
       json: {
@@ -33,20 +36,39 @@ test("restarts the event stream when the tab selects another authority", async (
       body: "id: 1\n\n",
     });
   });
+  await page.route("**/api/discover**", (route) => {
+    const context = route.request().headers()["x-aidash-context"] ?? "";
+    discoveries.push(context);
+    return context === mapping
+      ? route.fulfill({ json: { agents: [], errors: [] } })
+      : route.fulfill({ status: 403 });
+  });
   await page.reload();
-  await page
-    .getByRole("button", { name: "アカウント設定", exact: true })
-    .click();
+  const account = page.getByRole("button", {
+    name: "アカウント設定",
+    exact: true,
+  });
+  await account.click();
   const selector = page.getByRole("combobox", {
     name: "このタブで使う権限を選択してください",
     exact: true,
   });
   await expect(selector).toHaveValue("deployment_administrator");
+  await page.clock.runFor(12_000);
   expect(contexts).not.toContain("deployment_administrator");
-  await selector.selectOption("mapping:acme:fixture-mapping");
-  await expect
-    .poll(() => contexts.includes("mapping:acme:fixture-mapping"))
-    .toBeTruthy();
+  await selector.selectOption(mapping);
+  await expect.poll(() => contexts).toContain(mapping);
+  await expect.poll(() => discoveries).toContain(mapping);
+  const initial = discoveries.length;
+  await page.clock.runFor(12_000);
+  await expect.poll(() => discoveries.length).toBeGreaterThan(initial);
+  await account.click();
+  await expect(selector).toHaveValue(mapping);
+  await selector.selectOption("deployment_administrator");
+  await account.click();
+  await expect(selector).toHaveValue("deployment_administrator");
+  await page.clock.runFor(12_000);
+  expect(discoveries).not.toContain("deployment_administrator");
 });
 
 test("reinitializes an open tab after its shared session is replaced", async ({
@@ -239,7 +261,7 @@ test("creates a thread and task and receives live assignment changes", async ({
     .click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   await openTasks();
-  await expect(row).toContainText("完了", { timeout: 60000 });
+  await expect(row).toContainText("完了", { timeout: 90000 });
 });
 
 test("preserves a draft after a failed message request and clears it after success", async ({

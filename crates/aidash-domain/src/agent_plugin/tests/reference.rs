@@ -82,11 +82,6 @@ fn the_digest_is_sha256_in_lowercase_hex(#[case] digest: &str, #[case] accepted:
 }
 
 #[test]
-fn a_loaded_digest_is_a_valid_reference_digest() {
-	assert!(reference("acme-tools", &["lint"]).validate().is_ok());
-}
-
-#[test]
 fn a_reference_accepts_more_than_sixteen_skill_names() {
 	let mut reference = reference("acme-tools", &["lint"]);
 	reference.skills = (0..17).map(|n| format!("s{n}")).collect();

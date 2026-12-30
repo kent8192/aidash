@@ -374,11 +374,13 @@ pub(crate) struct DrawnPage {
 enum Drawing {
 	/// The image cached before is still stored.
 	Cached,
-	New {
-		summary: use_cases::rules::RenderSummary,
-		/// The image and its size; none for a list of sheets or text.
-		image: Option<(SealedObject, u64)>,
-	},
+	New(Box<NewDrawing>),
+}
+
+struct NewDrawing {
+	summary: use_cases::rules::RenderSummary,
+	/// The image and its size; none for a list of sheets or text.
+	image: Option<(SealedObject, u64)>,
 }
 
 impl DrawPage {
@@ -430,7 +432,7 @@ impl DrawPage {
 			tenant,
 			digest: self.source.original.digest,
 			key: self.key,
-			page: Drawing::New { summary, image },
+			page: Drawing::New(Box::new(NewDrawing { summary, image })),
 		}))
 	}
 }
@@ -503,7 +505,7 @@ pub(crate) async fn render_page(
 		})));
 	};
 	let (summary, drawn) = match answer.page {
-		Drawing::New { summary, image } => (summary, image),
+		Drawing::New(drawing) => (drawing.summary, drawing.image),
 		Drawing::Cached => {
 			let (Some(mut record), Some(image)) = (cached, image) else {
 				// It was reclaimed since it was found.
@@ -591,8 +593,16 @@ pub(crate) async fn render_page(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use std::time::Duration;
 	use tokio::time::timeout;
+
+	// A cache hit must not carry an image reservation inline.
+	const _: () = assert!(std::mem::size_of::<Drawing>() < 64);
+	// A page of a file in a Working Area is claimed under that Area's lock.
+	const _: () = assert!(
+		(LockResource::CoreExecutionScopes as u16) < LockResource::AdvisoryExtractionPage as u16
+	);
 
 	#[rstest::rstest]
 	#[tokio::test]

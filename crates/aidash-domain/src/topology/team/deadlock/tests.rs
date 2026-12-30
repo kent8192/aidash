@@ -532,6 +532,7 @@ mod card_wide {
 				answer_by: None,
 				human: HumanWaitKind::Question,
 			}),
+			ProgressOwner::Resolver(WaitResolverSummary::CompletionReview),
 			ProgressOwner::Resolver(WaitResolverSummary::CapabilityApproval),
 			ProgressOwner::Resolver(WaitResolverSummary::Operation { wake_at: at() }),
 			ProgressOwner::Resolver(WaitResolverSummary::Timer {

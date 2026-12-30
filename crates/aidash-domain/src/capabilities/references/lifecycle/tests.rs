@@ -67,22 +67,6 @@ fn skipped_pages_are_shown_with_the_reference(mut record: Record) {
 }
 
 #[rstest]
-#[case::ready("ready", true)]
-#[case::non_extractable("non_extractable", true)]
-#[case::removed_text_limit("text_limit", false)]
-#[case::removed_page_limit("page_limit", false)]
-#[case::encrypted("encrypted", true)]
-#[case::expanded_limit("expanded_size_limit", true)]
-#[case::running("running", false)]
-#[case::unknown("unknown", false)]
-fn only_the_existing_parser_result_states_can_be_published(
-	#[case] state: &str,
-	#[case] supported: bool,
-) {
-	assert_eq!(extraction_state_supported(state), supported);
-}
-
-#[rstest]
 fn parser_completion_preserves_the_original_and_schedules_only_a_receipt(mut record: Record) {
 	let original = json!({"binding":"immutable"});
 	record.data["original"] = original.clone();
@@ -131,6 +115,7 @@ fn receipt_pages_advance_over_failed_rows_and_wrap_at_the_end() {
 		(Uuid::from_u128(2), json!({})),
 	];
 	assert_eq!(next_receipt_cursor(&page), Uuid::from_u128(2));
+	assert_eq!(next_receipt_cursor(&page[..1]), Uuid::from_u128(1));
 	assert_eq!(next_receipt_cursor(&[]), Uuid::nil());
 }
 

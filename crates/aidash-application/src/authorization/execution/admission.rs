@@ -124,7 +124,7 @@ async fn admit_pinned(
 		.await?;
 	let snapshot = scope.bindings(task.task_model.as_ref(), &entry).await?;
 	let config = AgentConfig::from_snapshot(&snapshot)?;
-	config.required_model()?;
+	config.run_model(&entry.id, &entry.version)?;
 	// The existing thread/tombstone lock precedes claim's event lock.
 	let thread = scope.prepare_thread(&task, &config, &agent.id).await?;
 	let claimed = scope
@@ -177,18 +177,6 @@ pub async fn delegate(
 /// Admit a Task directly for a `kind = "external_agent"` seat without requiring
 /// `kind == "agent"`, a `BindingSnapshot`, an Aidash LLM model, or appending a
 /// synthetic internal `agent_subject` to `authorization_execution` (ADR 0252 §1).
-pub async fn admit_external_seat(
-	scope: &mut dyn ExecutionAdmissionSession,
-	task_id: Uuid,
-	revision: Option<i64>,
-	seat: &ExternalAgentSnapshot,
-	delegation: bool,
-) -> Result<Task> {
-	admit_external_pinned(scope, task_id, revision, seat, delegation)
-		.await
-		.map(|(task, _)| task)
-}
-
 async fn admit_external_pinned(
 	scope: &mut dyn ExecutionAdmissionSession,
 	task_id: Uuid,

@@ -1,6 +1,6 @@
-use crate::provider_fixtures::fixture_provider;
-use crate::provider_fixtures::upstream_fixtures;
-use crate::provider_fixtures::{CompletionFixture, completion_server, unavailable_server};
+use super::provider_fixtures::fixture_provider;
+use super::provider_fixtures::upstream_fixtures;
+use super::provider_fixtures::{CompletionFixture, completion_server, unavailable_server};
 use aidash_application::ports::NoProgress;
 use aidash_server::{
 	provider::{ContentPart, ModelRequest, ToolSpec},
@@ -43,6 +43,7 @@ fn config(
 		cache_mode: None,
 		provider_route: None,
 		reasoning_passback: None,
+		model_family: None,
 	}
 }
 
@@ -184,6 +185,7 @@ async fn openrouter_enforces_zdr_and_preserves_reasoning_tools_and_usage(
 									content_parts: vec![],
 									cache_scope: None,
 									cache_breakpoints: false,
+									cache_ttl: None,
 									tool_choice_none: false,
 									in_history_exposure: false,
 									routing_run: None,
@@ -260,6 +262,8 @@ async fn openrouter_sends_cache_control_only_to_opted_in_explicit_routes(
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints,
+		cache_ttl: cache_breakpoints
+			.then_some(aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes),
 		tool_choice_none: false,
 		in_history_exposure: false,
 		routing_run: None,
@@ -386,6 +390,7 @@ async fn openrouter_sends_ordered_native_image_and_audio_parts(
 							],
 							cache_scope: None,
 							cache_breakpoints: false,
+							cache_ttl: None,
 							tool_choice_none: false,
 							in_history_exposure: false,
 							routing_run: None,
@@ -502,6 +507,7 @@ async fn media_route_lookup_obeys_the_total_inference_deadline(
 							}],
 							cache_scope: None,
 							cache_breakpoints: false,
+							cache_ttl: None,
 							tool_choice_none: false,
 							in_history_exposure: false,
 							routing_run: None,
@@ -636,6 +642,7 @@ async fn unavailable_zdr_endpoint_does_not_retry_without_zdr(
 						content_parts: vec![],
 						cache_scope: None,
 						cache_breakpoints: false,
+						cache_ttl: None,
 						tool_choice_none: false,
 						in_history_exposure: false,
 						routing_run: None,
@@ -685,6 +692,7 @@ async fn upstream_media_rejection_keeps_its_status_and_safe_reason(
 							content_parts: vec![],
 							cache_scope: None,
 							cache_breakpoints: false,
+							cache_ttl: None,
 							tool_choice_none: false,
 							in_history_exposure: false,
 							routing_run: None,
@@ -734,6 +742,7 @@ async fn upstream_errors_cannot_echo_unrecognized_media_or_secret_data(
 							content_parts: vec![],
 							cache_scope: None,
 							cache_breakpoints: false,
+							cache_ttl: None,
 							tool_choice_none: false,
 							in_history_exposure: false,
 							routing_run: None,
@@ -891,6 +900,7 @@ async fn keyless_inference_to_an_unpermitted_private_origin_sends_nothing(
 							content_parts: vec![],
 							cache_scope: None,
 							cache_breakpoints: false,
+							cache_ttl: None,
 							tool_choice_none: false,
 							in_history_exposure: false,
 							routing_run: None,

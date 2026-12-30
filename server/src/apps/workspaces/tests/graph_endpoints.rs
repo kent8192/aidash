@@ -98,10 +98,9 @@ async fn diamond_graph_reachability_is_bounded_and_combined_cycles_are_rejected(
 	.await
 	.expect("diamond traversal must not enumerate every path")
 	.unwrap();
-	// Preserve the development baseline's constraint-failure envelope.
 	assert_eq!(
-		assert_json(response, 500)["error"],
-		"operation failed; see server logs"
+		assert_json(response, 400)["error"],
+		"Task parents and dependencies must not form a cycle."
 	);
 	assert_eq!(
 		Task::objects()
@@ -157,11 +156,11 @@ async fn concurrent_parent_and_dependency_changes_cannot_commit_a_cycle(
 	let (first, second) = (first.unwrap(), second.unwrap());
 	let mut statuses = [first.status_code(), second.status_code()];
 	statuses.sort();
-	// One change commits. The other meets the cycle trigger (500), or Postgres ends it
+	// One change commits. The other meets the cycle trigger (400), or Postgres ends it
 	// as a deadlock victim first, which is a temporary database error (503, #728).
 	assert_eq!(statuses[0], 200, "{}; {}", first.text(), second.text());
 	assert!(
-		matches!(statuses[1], 500 | 503),
+		matches!(statuses[1], 400 | 503),
 		"{statuses:?}: {}; {}",
 		first.text(),
 		second.text()

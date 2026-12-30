@@ -1,5 +1,18 @@
 import { ApiError } from "./transport";
 
+/** A blank pair removes verification. Default spaces never submit a policy. */
+export function foldVerification(
+  isDefault: boolean,
+  command: string,
+  criteria: string,
+) {
+  if (isDefault || (!command.trim() && !criteria.trim())) return undefined;
+  return {
+    ...(command.trim() && { command: command.trim() }),
+    ...(criteria.trim() && { integration_criteria: criteria.trim() }),
+  };
+}
+
 /** Convert display units to the integer units accepted by the API. */
 export const bytesFromGiB = (value: string): number =>
   Math.round(Number(value) * 1024 ** 3);

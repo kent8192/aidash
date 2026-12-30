@@ -42,9 +42,8 @@ deliver the resulting file. Binding a Skill does not grant either permission.
 To remove a format from an Agent, register a new Agent version without that
 Skill Binding. To disable it for a Node, withdraw its Catalog Approval. The
 Registry retains version history and startup leaves approval decisions intact.
-With deferred exposure, load one Office Skill at a time or set
-`exposure.skill_bytes` to at least `65536` to keep all three loaded together
-on a model with sufficient context.
+With deferred exposure, each Office Skill stays unloaded until the Agent loads
+the format it needs on demand.
 
 The standard execution image supplies the matching Skill revision, scripts,
 schemas, Office libraries, and LibreOffice. Existing Scratch Spaces that
@@ -65,8 +64,7 @@ An Agent registered with `"exposure": {"version": "deferred@1"}` loads Skills
 on demand instead. Each bound Skill appears as a Discoverable capability with a
 `skill_` Model alias. The capability index in the instructions lists it, and
 `capability_search` and `capability_describe` show its description and packaged
-files. `capability_load` makes its instructions resident in later requests,
-within the Agent's `skill_bytes` budget. `capability_unload` removes them, and
+files. `capability_load` makes its instructions resident in later requests, and
 a Skill Binding with `"exposure": "eager"` is resident from the first request.
 Bundled files are read with `skill_asset_read`, using the Skill alias and
 digest, the file path, and optional `offset` and `max_chars`. Like `skill_read`,
@@ -131,18 +129,18 @@ respective file types are selected.
 
 ### Table of contents
 
-A Run sends the Reference Documents of its Agent version in full only while their
-total stays below the smaller of 4,000 estimated tokens and a quarter of the
-Stable Prefix quota of the Agent's model (`(window - output limit) / 4`), as the
-harness's own estimator counts them (one token per byte today). Both numbers come
-from the model's declared limits, so the choice is the same at registration and on
-every step of every Run, and full loading never reaches the Stable Prefix's
-halving.
+A Run sends its Agent version's Reference Documents in full only when their
+combined JSON representation is smaller than both 4,000 bytes and a quarter
+of the [Stable Prefix snapshot quota](context-projection.md#how-much-of-a-task-description-reaches-the-agent).
+That quota is `context_window / 4` bytes, so the document budget is
+`context_window / 16` bytes, rounded down. It uses the selected model's
+registered window without subtracting an output allowance.
 
-Above that threshold, every request carries a table of contents instead: one line
-per document with its `file_id`, name, pages, estimated tokens and top-level PDF
-bookmarks. Images are listed by name. When the table itself would pass a quarter
-of the Stable Prefix quota, it lists as many documents as fit, says how many it
+At or above either threshold, the request carries a table of contents.
+Each document's line gives its `file_id`, name, pages, extracted text size
+in bytes and top-level PDF bookmarks where available. Images are listed by
+name. When the table itself would exceed `context_window / 16` bytes, it
+lists as many documents as fit, says how many it
 leaves out, and names the call that lists them all
 (`file_search` with `scope: "reference_documents"`, `mode: "path"` and an empty
 query).

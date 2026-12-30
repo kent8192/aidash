@@ -154,6 +154,9 @@ fn builtin_agent_subject_guard_covers_configurator_conductor_and_all_eight_agent
 	assert!(is_builtin_agent_subject(
 		"aidash://d/n/agents/aidash.conductor@1.0.0"
 	));
+	assert!(is_builtin_agent_subject(
+		"aidash://d/n/agents/aidash.script-runner@1.0.0"
+	));
 	for id in crate::registry::bindings::builtin_agents::IDS {
 		let subject = format!("aidash://d/n/agents/{id}@1.0.0");
 		assert!(is_builtin_agent_subject(&subject), "{subject}");

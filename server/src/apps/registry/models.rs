@@ -26,3 +26,8 @@ pub(crate) mod transaction_records;
 
 mod marketplace_recalls;
 pub use marketplace_recalls::MarketplacePluginRecall;
+mod script_tools;
+pub use script_tools::{
+	ScriptToolAgentCallRow, ScriptToolDependencyRow, ScriptToolFlowRow, ScriptToolInvocationRow,
+	ScriptToolTestRow,
+};

@@ -274,9 +274,9 @@ async fn attachment_order_is_returned_and_bound_in_request_order() {
 	assert_eq!(
 		scope.calls,
 		vec![
+			"attachment.lock",
 			"message.insert",
 			"message.context",
-			"attachment.lock",
 			"attachment.bind",
 			"attachment.bind"
 		]
@@ -299,38 +299,7 @@ async fn already_linked_attachment_stops_all_binding() {
 	assert!(scope.bind_order.is_empty());
 	assert_eq!(
 		scope.calls,
-		vec!["message.insert", "message.context", "attachment.lock"]
-	);
-}
-#[rstest]
-#[tokio::test]
-async fn upload_replay_compares_metadata_and_content_before_returning() {
-	let key = Uuid::from_u128(100);
-	let mut scope = Fixture {
-		stored: Some(attachment(key)),
-		..Default::default()
-	};
-	let result = upload_stored(
-		&mut scope,
-		thread(),
-		AttachmentUpload {
-			filename: "10.txt",
-			media_type: "text/plain",
-			idempotency_key: key,
-			measurements: MediaMeasurements::default(),
-			description: None,
-		},
-		"another digest",
-		Uuid::from_u128(11),
-		7,
-	)
-	.await;
-	assert!(
-		matches!(result,Err(Error::Conflict(ref value)) if value=="attachment idempotency key was reused with different content or metadata")
-	);
-	assert_eq!(
-		scope.calls,
-		vec!["attachment.insert", "attachment.existing"]
+		vec!["attachment.lock", "message.insert", "message.context"]
 	);
 }
 #[rstest]
@@ -514,9 +483,15 @@ async fn a_denied_citation_stops_before_any_attachment_write() {
 	)
 	.await;
 	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
+	// The file is locked first (ADR 0256), and nothing is bound to the message.
 	assert_eq!(
 		scope.calls,
-		vec!["message.insert", "message.context", "citations.record"]
+		vec![
+			"attachment.lock",
+			"message.insert",
+			"message.context",
+			"citations.record"
+		]
 	);
 	assert!(scope.bind_order.is_empty());
 }

@@ -13,8 +13,9 @@ pub(crate) use queries::{
 	GatewayLock, advisory_xact_late, execute_built_row_update, execute_checked_child_insert_for,
 	execute_checked_insert_for, execute_fresh_row_returning_optional,
 	execute_insert_returning_optional, execute_ordered_update, execute_ordered_update_ids,
-	execute_row_update, execute_table_dml, execute_update_returning_optional, gateway_found_late,
-	gateway_rows, lock_event_keys, locked_ids, query_all_models, query_optional_columns,
+	execute_row_update, execute_table_dml, execute_update_returning_optional, gateway_found,
+	gateway_found_late, gateway_rows, lock_event_keys, locked_ids, query_all_models,
+	query_optional_columns,
 };
 pub use queries::{
 	advisory_xact, advisory_xact_shared, execute_delete_for, execute_fresh_row,
@@ -252,11 +253,6 @@ pub(crate) fn is_created(tx: &mut Transaction, resource: LockResource, key: &Loc
 		.contains(&(resource, key.clone()))
 }
 
-#[cfg(test)]
-pub(crate) fn set_production(tx: &mut Transaction, production: bool) {
-	tx.lock_tracker().production = production;
-}
-
 /// Read-only inspection of whether `resource` is strictly below the current
 /// transaction's high-water mark (so a late-discovered row must use `NOWAIT`).
 pub(crate) fn below_high_water(
@@ -481,11 +477,16 @@ struct Receipt {
 	ids: Vec<Uuid>,
 }
 type Reply = Arc<std::sync::OnceLock<Result<Receipt>>>;
+enum ReturnedKeys {
+	Uuids(LockResource, LockMode, &'static str),
+	Definitions,
+}
+
 pub(super) struct Request {
 	entries: Vec<RequestEntry>,
 	blocking: bool,
 	proof_column: Option<&'static str>,
-	record_column: Option<(LockResource, LockMode, &'static str)>,
+	returned_keys: Option<ReturnedKeys>,
 	record_true_only: bool,
 	record_if_affected: bool,
 	fresh_insert: Option<FreshInsert>,
@@ -541,7 +542,7 @@ async fn acquire<'tx, E: Entity, M: Mode>(
 			.collect(),
 		blocking,
 		proof_column: Some("locked_id"),
-		record_column: None,
+		returned_keys: None,
 		record_true_only: false,
 		record_if_affected: false,
 		fresh_insert: None,
@@ -567,8 +568,31 @@ async fn acquire<'tx, E: Entity, M: Mode>(
 		.collect())
 }
 
+/// Retain the acquisition span even when disposal runs outside the request.
+/// A savepoint clones the history, so rolling back to it ends only the
+/// identity lock interval that began after that savepoint.
+struct IdentityLock {
+	span: tracing::Span,
+	mode: LockMode,
+	wait: std::time::Duration,
+	acquired: std::time::Instant,
+}
+
+impl Drop for IdentityLock {
+	fn drop(&mut self) {
+		tracing::debug!(
+			parent: &self.span,
+			mode = ?self.mode,
+			wait_us = self.wait.as_micros() as u64,
+			held_us = self.acquired.elapsed().as_micros() as u64,
+			"dashboard identity lock interval ended"
+		);
+	}
+}
+
 #[derive(Clone, Default)]
 pub(super) struct History {
+	identity_lock: Option<Arc<IdentityLock>>,
 	held: Arc<BTreeMap<(LockResource, LockKey), LockMode>>,
 	created: Arc<BTreeSet<(LockResource, LockKey)>>,
 }
@@ -624,6 +648,7 @@ impl History {
 pub(crate) const VIOLATION_CODE: &str = "aidash_lock_order_violation";
 pub(super) static VIOLATIONS: AtomicU64 = AtomicU64::new(0);
 pub(super) struct Tracker {
+	identity_wait: Option<(LockMode, std::time::Instant)>,
 	id: u64,
 	pub(super) history: History,
 	poisoned: bool,
@@ -636,6 +661,7 @@ impl Default for Tracker {
 		static NEXT: AtomicU64 = AtomicU64::new(1);
 		Self {
 			id: NEXT.fetch_add(1, Ordering::Relaxed),
+			identity_wait: None,
 			history: History::default(),
 			poisoned: false,
 			#[cfg(test)]
@@ -663,7 +689,11 @@ impl Tracker {
 		let panic = !self.production;
 		#[cfg(not(test))]
 		let panic = cfg!(debug_assertions);
-		assert!(!panic, "database lock order violation at {resource:?}");
+		assert!(
+			!panic,
+			"database lock order violation at {resource:?} after {:?}",
+			self.history.last_committed().map(|(held, _)| held)
+		);
 		Err(Error::LockOrderViolation)
 	}
 
@@ -719,7 +749,31 @@ impl Tracker {
 				high = Some(key);
 			}
 		}
+		// Time the first identity lock through transaction disposal. The wait
+		// includes the database round trip. Never emit the row key or SQL.
+		self.identity_wait = None;
+		if self.history.identity_lock.is_none()
+			&& tracing::enabled!(tracing::Level::DEBUG)
+			&& let Some(entry) = request
+				.entries
+				.iter()
+				.find(|entry| entry.resource == LockResource::DashboardIdentities)
+		{
+			self.identity_wait = Some((entry.mode, std::time::Instant::now()));
+		}
 		Ok(())
+	}
+
+	fn record_identity_lock(&mut self) {
+		if let Some((mode, started)) = self.identity_wait.take() {
+			let acquired = std::time::Instant::now();
+			self.history.identity_lock = Some(Arc::new(IdentityLock {
+				span: tracing::Span::current(),
+				mode,
+				wait: acquired.duration_since(started),
+				acquired,
+			}));
+		}
 	}
 
 	pub(super) fn record(
@@ -741,6 +795,9 @@ impl Tracker {
 				}));
 				return Ok(());
 			}
+		}
+		if !rows.is_empty() && request.fresh_insert.is_none() {
+			self.record_identity_lock();
 		}
 		let mut ids = Vec::new();
 		if let Some(col) = request.proof_column {
@@ -767,7 +824,23 @@ impl Tracker {
 					.or_insert(mode);
 				ids.push(id);
 			}
-		} else if let Some((resource, mode, col)) = request.record_column {
+		} else if let Some(ReturnedKeys::Definitions) = request.returned_keys {
+			// A missing pin has no lock. Recording every requested key would
+			// allow a later request to wait for it out of rank.
+			for row in rows {
+				let (Ok(id), Ok(version)) = (row.get::<String>("id"), row.get::<String>("version"))
+				else {
+					let _ = request.reply.set(Err(Error::LockOrderViolation));
+					return self.reject(LockResource::Registry);
+				};
+				Arc::make_mut(&mut self.history.held)
+					.entry((
+						LockResource::Registry,
+						LockKey::Text(format!("{id}@{version}")),
+					))
+					.or_insert(LockMode::Share);
+			}
+		} else if let Some(ReturnedKeys::Uuids(resource, mode, col)) = request.returned_keys {
 			for row in rows {
 				if let Ok(id) = row.get::<Uuid>(col) {
 					let key = (resource, LockKey::Uuid(id));
@@ -811,6 +884,9 @@ impl Tracker {
 		affected: u64,
 		mark: SavepointMark,
 	) -> Result<()> {
+		if affected > 0 && request.fresh_insert.is_none() {
+			self.record_identity_lock();
+		}
 		if !request.record_if_affected || affected > 0 {
 			if request.fresh_insert.is_some() {
 				for entry in request.entries {

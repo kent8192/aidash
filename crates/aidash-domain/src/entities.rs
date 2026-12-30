@@ -180,6 +180,10 @@ pub struct Thread {
 	pub title: String,
 	/// The person (or the Duty's requester) who opened it.
 	pub created_by: String,
+	/// Whether this Card holds its Root Task at Completion Review before
+	/// committing its Fold / Drive publications (`None` inherits the Scratch Space).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub completion_review: Option<bool>,
 	pub revision: i64,
 	pub created_at: DateTime<Utc>,
 }
@@ -521,14 +525,6 @@ mod tests {
 		assert!(!TaskStatus::Open.can_transition(&TaskStatus::Completed));
 		assert!(!TaskStatus::Completed.can_transition(&TaskStatus::Cancelled));
 		assert!(TaskStatus::Running.can_transition(&TaskStatus::Blocked));
-	}
-
-	#[rstest::rstest]
-	fn unsupported_wire_format_is_rejected() {
-		assert!(
-			serde_json::from_value::<Run>(json!({"phase":"THINKING","pending":{},"context":{}}))
-				.is_err()
-		);
 	}
 }
 

@@ -40,11 +40,20 @@ if [[ "$mode" == full ]]; then
   python3 scripts/core-capability-evidence.py capture "$evidence"
   # Reject stale acceptance identifiers before provisioning the isolated cluster.
   # Listing tests compiles the same targets but does not execute their fixtures.
-  RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --lib \
-    --test core_capabilities --test scoped_remote_execution --test migrations \
-    -- --list > "$evidence/tests.list" 2>&1
+  {
+    RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --lib -- --list
+    RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --test execution core_capabilities:: -- --list
+    RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --test identity scoped_remote_execution:: -- --list
+    RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --test persistence migrations:: -- --list
+  } > "$evidence/tests.list" 2>&1
   python3 scripts/core-capability-evidence.py inventory "$evidence"
   python3 scripts/test-capability-controller.py > "$evidence/controller-tests.log" 2>&1
+elif [[ "$mode" == --core-capabilities ]]; then
+  # Compile the capability test targets before kind and its containers take runner memory.
+  RUSTC_WRAPPER='' cargo test --locked --no-run -p aidash-server --features capability-runtime-tests --test execution
+  if [[ "${AIDASH_RUST_TEST_SHARD:-1}" == "${AIDASH_RUST_TEST_SHARD_COUNT:-1}" ]]; then
+    RUSTC_WRAPPER='' cargo test --locked --no-run -p aidash-server --features capability-runtime-tests --test collaboration
+  fi
 fi
 python3 - "$tools_dir" <<'PY'
 import hashlib, io, pathlib, platform, sys, tarfile, urllib.request
@@ -105,6 +114,10 @@ for _ in range(600):
 else: raise SystemExit('runner admission did not become ready')
 PY
 if [[ "$mode" == --core-capabilities ]]; then
+  # Every shard owns a cluster like this one, so what is not sharded runs in the first alone.
+  if [[ "${AIDASH_RUST_TEST_SHARD:-1}" == 1 ]]; then
+    python3 scripts/test_app_pods_cluster.py "$state/private" 2>&1 | tee "$evidence/app-pods.log"
+  fi
   RUST_TEST_THREADS=1 scripts/test-capability-runtime.sh --core-capabilities
   exit
 fi

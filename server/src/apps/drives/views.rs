@@ -590,7 +590,7 @@ async fn move_drive(
 	destination: &NodeName,
 	confirm: bool,
 ) -> Result<MutationResult> {
-	use crate::apps::identity::{models::NodeDeletion, repositories::nodes};
+	use crate::apps::identity::repositories::{node_deletions, nodes};
 	use aidash_domain::identity::tenant_administration::NODE_ADMINISTER;
 	if !confirm || source == destination {
 		return Err(Error::Invalid("confirm the Drive move to a different Node. Restoring the original Node will not bring the Drive back".into()));
@@ -605,23 +605,10 @@ async fn move_drive(
 	access.require(&resource, NODE_ADMINISTER).await?;
 	let target = access.node_resource(destination).await?;
 	access.require(&target, NODE_ADMINISTER).await?;
-	let deletion = db::select("node_deletions", &tenant)
-		.and_where(db::col("node").eq(Expr::value(source.as_str())))
-		.and_where(db::col("restored_at").is_null())
-		.and_where(db::col("purged_at").is_null())
-		.to_owned();
-	let deletion = crate::database::lock_order::queries::query_optional_model::<NodeDeletion>(
-		access.tx.as_mut(),
-		crate::database::lock_order::LockResource::NodeDeletions,
-		vec![crate::database::lock_order::LockKey::Text(format!(
-			"{tenant}:{source}"
-		))],
-		crate::database::lock_order::LockMode::Update,
-		None,
-		deletion,
-	)
-	.await?
-	.ok_or_else(|| Error::Conflict("Drive move requires an open Node deletion".into()))?;
+	let deletion = node_deletions::current_locked(access.tx.as_mut(), &tenant, source.as_str())
+		.await?
+		.filter(|row| row.purged_at.is_none())
+		.ok_or_else(|| Error::Conflict("Drive move requires an open Node deletion".into()))?;
 	if deletion.purge_step.is_some() || deletion.purge_after <= Utc::now() {
 		return Err(Error::Conflict(
 			"the Node deletion grace period has ended".into(),
@@ -632,15 +619,37 @@ async fn move_drive(
 		let dest_drive = db::by_node(access.tx.as_mut(), &tenant, destination, false).await?;
 		(source_drive.id, dest_drive.id)
 	};
-	access
-		.tx
-		.lock_scope()
-		.lock::<crate::database::lock_order::Drives, crate::database::lock_order::Update>(
-			crate::database::lock_order::SortedIds::new([drive_id, other_id]),
-		)
-		.await?;
+	let expected_ids = BTreeSet::from([drive_id, other_id]);
+	if expected_ids.len() != 2 {
+		return Err(Error::Conflict(
+			"Drive changed concurrently; retry the Drive move".into(),
+		));
+	}
+	let locked_ids: BTreeSet<Uuid> = {
+		let (_, proofs) = access
+			.tx
+			.lock_scope()
+			.lock::<crate::database::lock_order::Drives, crate::database::lock_order::Update>(
+				crate::database::lock_order::SortedIds::new(expected_ids.iter().copied()),
+			)
+			.await?;
+		proofs
+			.iter()
+			.map(crate::database::lock_order::LockProof::id)
+			.collect()
+	};
+	if locked_ids != expected_ids {
+		return Err(Error::Conflict(
+			"Drive changed concurrently; retry the Drive move".into(),
+		));
+	}
 	let incoming = db::by_node(access.tx.as_mut(), &tenant, source, false).await?;
 	let current = db::by_node(access.tx.as_mut(), &tenant, destination, false).await?;
+	if incoming.id != drive_id || current.id != other_id {
+		return Err(Error::Conflict(
+			"Drive changed concurrently; retry the Drive move".into(),
+		));
+	}
 	if current.head != 0 {
 		return Err(Error::Conflict(
 			"destination Node Drive already contains work".into(),
@@ -708,9 +717,15 @@ pub async fn upload(
 	Json(spec): Json<transfer::UploadSpec>,
 ) -> ViewResult<Response> {
 	let result = async {
-		crate::apps::uploads::views::ensure_assembled(&f, actor.clone(), spec.upload_id).await?;
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
+				crate::apps::uploads::views::ensure_assembled(
+					outside,
+					&f,
+					actor.clone(),
+					spec.upload_id,
+				)
+				.await?;
 				with_subject(&f, outside, actor, async |access| {
 					let (drive, grant) = db::drive(access, &NodeName::parse(&node)?, true).await?;
 					transfer::publish(access, &drive, &grant, spec).await

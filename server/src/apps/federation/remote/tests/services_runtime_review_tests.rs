@@ -1,12 +1,21 @@
 use super::*;
 
 fn part(message: Uuid, whole: &[u8], offset: usize, end: usize) -> Value {
+	use crate::apps::identity::serializers::remote_execution_commands::AttachmentResponse;
 	use base64::Engine as _;
-	let digest = crate::apps::execution::repositories::capability_objects::digest(whole);
-	json!({"filename":"a.png","media_type":"image/png","message_id":message,
-		"size_bytes":whole.len(),"sha256":digest,"offset":offset,
-		"content_base64":base64::engine::general_purpose::STANDARD.encode(&whole[offset..end]),
-		"next_offset": (end < whole.len()).then_some(end)})
+	let response = crate::http::json(Ok(AttachmentResponse {
+		filename: "a.png".into(),
+		media_type: "image/png".into(),
+		message_id: message,
+		size_bytes: whole.len() as i64,
+		sha256: crate::apps::execution::repositories::capability_objects::digest(whole),
+		offset: offset as u64,
+		content_base64: base64::engine::general_purpose::STANDARD.encode(&whole[offset..end]),
+		next_offset: (end < whole.len()).then_some(end as u64),
+	}))
+	.unwrap();
+	assert_eq!(response.status, reinhardt::StatusCode::OK);
+	serde_json::from_slice(&response.body).unwrap()
 }
 
 #[test]
@@ -28,6 +37,25 @@ fn remote_attachment_joins_its_parts_and_checks_the_whole() {
 	assert_eq!(parts[0].next_offset, Some(cut as u64));
 	assert_eq!(parts[1].next_offset, None);
 	assert_eq!(join_attachment_parts(parts, &digest).unwrap().2, whole);
+}
+
+#[test]
+fn an_attachment_availability_check_reads_an_empty_final_part() {
+	let message = Uuid::from_u128(7);
+	let whole = b"immutable";
+	let end = whole.len();
+	let reply = part(message, whole, end, end);
+	let probe = decode_attachment_part(reply.clone(), message, end as u64).unwrap();
+	assert!(probe.bytes.is_empty());
+	assert_eq!(probe.next_offset, None);
+	assert_eq!(probe.size, end as u64);
+	let mut invalid = reply;
+	invalid["offset"] = json!(u64::MAX);
+	invalid["content_base64"] = json!("eA==");
+	assert!(matches!(
+		decode_attachment_part(invalid, message, u64::MAX),
+		Err(Error::Conflict(_))
+	));
 }
 
 #[test]

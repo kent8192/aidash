@@ -3,6 +3,7 @@
 use super::native_database::{DatabaseFixture, admin_pool, database, owner_pool};
 use aidash_application::tenancy::{TEST_FIXTURE, TenancyScope};
 use aidash_server::apps::identity::models::TenantDataProtection;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::scope::{SCOPE_SETTING, TENANT_SETTING};
 use aidash_server::database::{native, policy, runtime};
 use chrono::Utc;

@@ -25,26 +25,42 @@ impl LiveSources {
 		access: &mut Access,
 		refs: impl IntoIterator<Item = ProvenanceRef>,
 	) -> Result<()> {
-		let new: BTreeSet<Uuid> = refs
+		self.check_ids(access, refs.into_iter().map(|r| r.source_id))
+			.await
+	}
+
+	/// Check live thread-read authority for the given `memory_sources` IDs.
+	pub(crate) async fn check_ids(
+		&mut self,
+		access: &mut Access,
+		ids: impl IntoIterator<Item = Uuid>,
+	) -> Result<()> {
+		let new: BTreeSet<Uuid> = ids
 			.into_iter()
-			.map(|r| r.source_id)
 			.filter(|id| self.checked.insert(*id))
 			.collect();
 		let tenant = access.identity.tenant.clone();
-		for (source, threads) in db::restricted_threads(&mut access.tx, &tenant, new).await? {
-			for thread in threads {
-				let readable = match self.threads.get(&thread) {
-					Some(readable) => *readable,
-					None => {
-						let subject = access.identity.subject.clone();
-						let readable = reads_thread(access, thread, subject).await?;
-						self.threads.insert(thread, readable);
-						readable
-					}
-				};
-				if !readable {
+		for (source, restriction) in db::restricted_threads(&mut access.tx, &tenant, new).await? {
+			match restriction {
+				db::Restriction::Unrecoverable => {
 					self.lost.insert(source);
-					break;
+				}
+				db::Restriction::Threads(threads) => {
+					for thread in threads {
+						let readable = match self.threads.get(&thread) {
+							Some(readable) => *readable,
+							None => {
+								let subject = access.identity.subject.clone();
+								let readable = reads_thread(access, thread, subject).await?;
+								self.threads.insert(thread, readable);
+								readable
+							}
+						};
+						if !readable {
+							self.lost.insert(source);
+							break;
+						}
+					}
 				}
 			}
 		}

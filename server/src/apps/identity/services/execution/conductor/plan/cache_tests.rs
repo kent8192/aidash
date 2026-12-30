@@ -14,6 +14,9 @@ use crate::cache::{
 	JournalCache, LatestJournalPointer, SUBNODE_JOURNAL_FORMAT_VERSION, binding_snapshot_key,
 	journal_latest_key, journal_versioned_key,
 };
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use aidash_application::ports::authorization::guard::UseRecheckScope;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::registry::bindings::BindingSnapshot;
@@ -24,16 +27,12 @@ use aidash_domain::topology::task_plan::{
 	ActivePlan, Confirmation, Execution, PlanEntry, PlannedTask,
 };
 use aidash_domain::{RunMetadata, nodes::NodeName};
+use aidash_test_infra::redis::start_redis;
 use async_trait::async_trait;
 use chrono::Utc;
 use reinhardt::core::exception::{Error as FrameworkError, Result as FrameworkResult};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
-use reinhardt::test::testcontainers::{
-	ContainerAsync, GenericImage,
-	core::{IntoContainerPort, WaitFor},
-	runners::AsyncRunner,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -90,20 +89,6 @@ impl DynamicL2Cache for FaultyL2 {
 	async fn clear_raw(&self) -> FrameworkResult<()> {
 		Ok(())
 	}
-}
-
-async fn start_redis() -> (ContainerAsync<GenericImage>, String) {
-	let container = GenericImage::new("redis", "8.0.0")
-		.with_exposed_port(6379.tcp())
-		.with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
-		.start()
-		.await
-		.expect("start local redis:8.0.0 container");
-	let port = container
-		.get_host_port_ipv4(6379)
-		.await
-		.expect("redis host port");
-	(container, format!("redis://127.0.0.1:{port}"))
 }
 
 struct PlanFixture {
@@ -265,14 +250,18 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 	auth.replace("acme", 0, full_bundle, "fixture")
 		.await
 		.unwrap();
-	let alice_cred = auth
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
-	let bob_cred = auth
-		.issue_credential("acme", "bob", 3600, "fixture")
-		.await
-		.unwrap();
+	let alice_cred = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
+	let bob_cred = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "bob", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let alice = SubjectIdentity {
 		http_session: None,
 		tenant: "acme".into(),
@@ -358,6 +347,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 			queue: "items".into(),
 			item: "item-1".into(),
 			task: item1_task,
+			investigate: false,
 			budget_refused: false,
 			thread: None,
 		},
@@ -389,6 +379,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 			queue: "items".into(),
 			item: "item-2".into(),
 			task: item2_task,
+			investigate: false,
 			budget_refused: false,
 			thread: None,
 		},
@@ -477,9 +468,9 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 							completion_criteria: "Done A".into(),
 							required_byproducts: vec![],
 							approvals: vec![],
-							duty_observation: None,
 							topology: Some(queue_topology_doc()),
 							dependencies: vec![],
+							fold_verification: None,
 						},
 						execution: Execution::Running,
 						stop_reason: None,
@@ -499,9 +490,9 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 							completion_criteria: "Done B".into(),
 							required_byproducts: vec![],
 							approvals: vec![],
-							duty_observation: None,
 							topology: Some(simple_topology_doc()),
 							dependencies: vec![],
+							fold_verification: None,
 						},
 						execution: Execution::Running,
 						stop_reason: None,
@@ -954,6 +945,46 @@ async fn anomalies_late_write_cache_ahead_gap_and_restored_history_are_handled_s
 	tx.commit().await.unwrap();
 	assert_eq!(saved_6.state.sequence, 6);
 
+	// A v3 reader can leave a valid anchor but different Pass semantics.
+	// Seed two independent cold readers so the exact rebuild cannot warm the delta case.
+	let id = &target_6.identity;
+	let generation = cache.history_generation();
+	let mut legacy: CachedSubnodeJournal = cache
+		.inspect_raw(&journal_versioned_key(
+			id,
+			generation,
+			SUBNODE_JOURNAL_FORMAT_VERSION,
+			6,
+		))
+		.await
+		.unwrap();
+	legacy.format_version = 3;
+	let pointer = LatestJournalPointer {
+		identity: id.clone(),
+		history_generation: generation,
+		format_version: 3,
+		sequence: 6,
+	};
+	let old_exact = JournalCache::in_memory_default();
+	let old_delta = JournalCache::in_memory_default();
+	for reader in [&old_exact, &old_delta] {
+		reader
+			.seed_raw(&journal_versioned_key(id, generation, 3, 6), &legacy)
+			.await;
+		reader
+			.seed_raw(&journal_latest_key(id, generation, 3), &pointer)
+			.await;
+	}
+	let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+	let upgraded = super::journal::read_cached(&mut *tx, fx.subnode_a, &fx.deployment, &old_exact)
+		.await
+		.unwrap()
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(upgraded.state.sequence, 6);
+	assert_eq!(old_exact.stats().journal_full_rebuilds, 1);
+	assert_eq!(old_exact.stats().journal_exact_hits, 0);
+
 	// A. Late older write (seq 3 after seq 6) MUST NOT overwrite latest=6.
 	let mut seq3_state = saved_6.state.clone();
 	seq3_state.sequence = 3;
@@ -1018,6 +1049,24 @@ async fn anomalies_late_write_cache_ahead_gap_and_restored_history_are_handled_s
 		},
 	)
 	.await;
+	let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+	let upgraded = super::journal::read_cached(&mut *tx, fx.subnode_a, &fx.deployment, &old_delta)
+		.await
+		.unwrap()
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(upgraded.state.sequence, 7);
+	assert_eq!(old_delta.stats().journal_full_rebuilds, 1);
+	assert_eq!(old_delta.stats().journal_delta_hits, 0);
+	let retained: LatestJournalPointer = old_delta
+		.inspect_raw(&journal_latest_key(id, generation, 3))
+		.await
+		.unwrap();
+	assert_eq!(
+		retained.sequence, 6,
+		"rolling upgrade must leave v3 readers isolated"
+	);
+
 	let bad_anchor_cache = Arc::new(JournalCache::in_memory_default());
 	let bad_anchor = CachedSubnodeJournal {
 		identity: target_6.identity.clone(),
@@ -1789,7 +1838,10 @@ async fn task_plan_reads_open_interventions_even_on_a_warm_journal(
 			.iter()
 			.all(|m| m["intervention"].is_null())
 	);
-	let mut run = fx.store.run(&fx.scope, id).await.unwrap();
+	let mut run =
+		crate::database::test_root(async |outside| fx.store.run(outside, &fx.scope, id).await)
+			.await
+			.unwrap();
 	if allowance {
 		run.state = aidash_domain::RunState::Waiting(Box::new(
 			aidash_domain::WaitingState::ExternalAgentAllowance {

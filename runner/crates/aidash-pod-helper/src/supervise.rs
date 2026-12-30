@@ -27,6 +27,8 @@ struct Request<'a> {
 	limit: u64,
 	proof: Option<String>,
 	proxy: Option<String>,
+	/// The one folder of a command that sees and leaves no other files.
+	private_files: Option<&'a str>,
 }
 fn redirect() -> Result<()> {
 	let null = File::options().read(true).write(true).open("/dev/null")?;
@@ -114,6 +116,42 @@ fn notify(channel: &mut Option<io::PipeWriter>, v: &Value) {
 		let _ = writeln!(f, "{v}");
 	}
 }
+/// A slow stop may publish an interim receipt once. The subreaper must
+/// keep ownership until waitpid proves there are no children left.
+struct Termination {
+	started: Instant,
+	reason: &'static str,
+	reported: bool,
+}
+
+impl Termination {
+	fn poll(&mut self, reaped: bool, signalled: bool) -> Option<&'static str> {
+		if reaped {
+			Some(self.reason)
+		} else if !self.reported && (!signalled || self.started.elapsed() >= Duration::from_secs(5))
+		{
+			self.reported = true;
+			Some("termination_unconfirmed")
+		} else {
+			None
+		}
+	}
+}
+
+#[test]
+fn a_slow_stop_is_confirmed_only_after_reaping() {
+	for (reason, signalled) in [("timed_out", true), ("stopped", false)] {
+		let mut stop = Termination {
+			started: Instant::now() - Duration::from_secs(if signalled { 6 } else { 0 }),
+			reason,
+			reported: false,
+		};
+		assert_eq!(stop.poll(false, signalled), Some("termination_unconfirmed"));
+		assert_eq!(stop.poll(false, true), None);
+		assert_eq!(stop.poll(true, true), Some(reason));
+	}
+}
+
 fn reap() -> bool {
 	loop {
 		let n = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
@@ -182,7 +220,7 @@ impl Request<'_> {
 		self.kind == "background"
 	}
 	fn adopt(&self) -> bool {
-		self.kind == "command" && self.timeout.is_some()
+		self.mode != "investigation" && self.kind == "command" && self.timeout.is_some()
 	}
 	fn sign(&self, v: &mut Value) {
 		v["protocol_version"] = manifest()["protocol_version"].clone();
@@ -198,9 +236,17 @@ impl Request<'_> {
 	}
 	fn command(&self) -> Result<Command> {
 		let mut cmd = Command::new(env::current_exe()?);
+		cmd.arg("guest-exec");
+		if let Some(stage) = self.private_files {
+			cmd.args(["--private-files", stage]);
+		}
 		cmd.args([
-			"guest-exec",
-			self.mode,
+			// The rights Docker needs would undo the private mounts.
+			if self.private_files.is_some() {
+				"normal"
+			} else {
+				self.mode
+			},
 			"/scratch-system/image-root/rootfs",
 			self.cwd,
 			"/bin/sh",
@@ -239,7 +285,7 @@ impl Request<'_> {
 		let running = path(self.id, "running");
 		atomic(&running, 0o600, marker.to_string().as_bytes())?;
 		#[cfg(target_os = "linux")]
-		let _observer = if self.kind != "session" {
+		let _observer = if self.kind != "session" && self.mode != "investigation" {
 			match register(self) {
 				Ok(f) => Some(f),
 				Err(e) => {
@@ -333,31 +379,44 @@ impl Request<'_> {
 			// Both end with the command: what it leaves running has no limit.
 			command_only &= !(self.adopt() && exited.is_some());
 			if termination.is_none() && (stopped || command_only) {
-				termination = Some((Instant::now(), if stopped { "stopped" } else { reason }));
+				termination = Some(Termination {
+					started: Instant::now(),
+					reason: if stopped { "stopped" } else { reason },
+					reported: false,
+				});
 				if exited.is_none() {
 					unsafe {
 						libc::kill(-(child.id() as i32), libc::SIGKILL);
 					}
 				}
 			}
-			if let Some((at, _)) = termination {
-				if at.elapsed() >= Duration::from_secs(5) {
-					break json!({"status":"termination_unconfirmed"});
-				}
+			if let Some(stop) = &mut termination {
 				#[cfg(target_os = "linux")]
-				if kill_children().is_err() {
-					break json!({"status":"termination_unconfirmed"});
+				let signalled = kill_children().is_ok();
+				#[cfg(not(target_os = "linux"))]
+				let signalled = true;
+				let reaped = exited.is_some() && reap();
+				if let Some(status) = stop.poll(reaped, signalled) {
+					if reaped {
+						break json!({"status":status,"exit_code":code});
+					}
+					// Losing the interim receipt must not abandon live children.
+					let _ = self.persist(id, &mut json!({"status":status}));
 				}
+				if stop.reported || !busy {
+					sleep(if stop.reported {
+						REQUEST_POLL
+					} else {
+						Duration::from_millis(10)
+					});
+				}
+				continue;
 			}
 			if let Some(at) = exited {
 				if reap() {
-					break json!({"status":termination.map_or("completed",|(_,s)|s),"exit_code":code});
+					break json!({"status":"completed","exit_code":code});
 				}
-				if self.adopt()
-					&& termination.is_none()
-					&& id == self.id
-					&& at.elapsed() >= Duration::from_secs(2)
-				{
+				if self.adopt() && id == self.id && at.elapsed() >= Duration::from_secs(2) {
 					let left = format!("{}.left", self.id);
 					ensure!(claim(&left, None)?, "adopted operation already exists");
 					for stream in ["stdout", "stderr"] {
@@ -381,6 +440,10 @@ impl Request<'_> {
 				sleep(Duration::from_millis(10))
 			}
 		};
+		if self.mode == "investigation" {
+			v["active_ms"] = json!(started.elapsed().as_millis().max(1) as u64);
+			return Ok(v);
+		}
 		let end = Instant::now() + Duration::from_secs(FORWARD_GRACE_SECONDS);
 		while !output.finished() && Instant::now() < end {
 			if !output.drain() {
@@ -465,7 +528,7 @@ fn key() -> Result<String> {
 }
 pub fn run(args: &[&str]) -> Result<()> {
 	let [
-		mode @ ("normal" | "docker"),
+		mode @ ("normal" | "docker" | "investigation"),
 		kind @ ("command" | "session" | "background"),
 		id,
 		run,
@@ -479,6 +542,25 @@ pub fn run(args: &[&str]) -> Result<()> {
 	else {
 		bail!("invalid supervisor arguments")
 	};
+	let (private_files, options) = match options {
+		[rest @ .., "private-files", stage] => (Some(*stage), rest),
+		_ => (None, options),
+	};
+	if *mode == "investigation" {
+		ensure!(
+			private_files.is_none()
+				&& *kind == "command"
+				&& *cwd == "."
+				&& matches!(options, ["proof-stdin"])
+				&& deadline
+					.parse::<u32>()
+					.is_ok_and(|v| (1..=300).contains(&v))
+				&& aidash_runner_protocol::TestSuite::ALL
+					.iter()
+					.any(|suite| suite.command() == *code),
+			"invalid isolated test"
+		);
+	}
 	pod(uid)?;
 	operations::validate(id)?;
 	ensure!(
@@ -529,6 +611,7 @@ pub fn run(args: &[&str]) -> Result<()> {
 		limit: cap.parse()?,
 		proof,
 		proxy,
+		private_files,
 	};
 	ensure!(
 		!req.background() || (timeout.is_none() && *mode != "docker") || req.proof.is_some(),

@@ -14,6 +14,7 @@ use super::super::{
 	},
 	services::secret_authority::Authority,
 };
+use super::run_scoped;
 use aidash_application::{
 	Error, Result,
 	oauth_connections::{ClaimOutcome, DynamicClient, Owner, RefreshClaim, Repository},
@@ -44,6 +45,7 @@ const CLAIM_DISCONNECTING: &str = "disconnecting";
 
 /// Service subjects, remote Runs and calls without a durable Run grant have no person owner.
 pub async fn owner_of_run(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	run: &aidash_domain::Run,
 ) -> Result<Option<Owner>> {
@@ -52,13 +54,13 @@ pub async fn owner_of_run(
 	}
 	use aidash_application::ports::authorization::ExecutionGrantRepository;
 	let grants = super::execution::Grants { store };
-	let Some(grant) = grants.grant(run.id).await? else {
+	let Some(grant) = grants.grant(outside, run.id).await? else {
 		return Ok(None);
 	};
 	let snapshot = crate::apps::identity::services::core::Authorization {
 		pool: store.pool.clone(),
 	}
-	.snapshot(&grant.tenant)
+	.snapshot(outside, &grant.tenant)
 	.await?;
 	if !super::approval_preferences::is_person(&snapshot.bundle, &grant.root_subject) {
 		return Ok(None);
@@ -89,7 +91,7 @@ fn validate_owner(owner: &Owner) -> Result<TenancyScope> {
 	if owner.subject.is_empty() || owner.subject.len() > 256 {
 		return Err(Error::Invalid("invalid OAuth Connection owner".into()));
 	}
-	Ok(TenancyScope::tenant(&owner.tenant)?)
+	TenancyScope::tenant(&owner.tenant)
 }
 /// What an advisory lock of this module orders.
 #[derive(Clone, Copy)]
@@ -129,27 +131,6 @@ async fn lock_registrations(
 ) -> Result<()> {
 	let key = serde_json::json!([tenant, issuer, redirect_uri]).to_string();
 	lock(tx, key, Ordered::Registrations).await
-}
-async fn run_scoped<T: Send + 'static>(
-	pool: &crate::database::native::Pool,
-	scope: TenancyScope,
-	work: impl for<'t> FnOnce(
-		&'t mut crate::database::native::Transaction,
-	) -> futures_util::future::BoxFuture<'t, crate::Result<T>>
-	+ Send
-	+ 'static,
-) -> Result<T> {
-	let pool = pool.clone();
-	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-		Box::pin(async move {
-			pool.scoped_boxed(outside, &scope, move |tx, _within| work(tx))
-				.await
-		})
-	})
-	.await
-	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
-	output.apply_refusal_note();
-	output.value.map_err(Into::into)
 }
 async fn list_in(
 	tx: &mut dyn TransactionExecutor,
@@ -221,8 +202,7 @@ async fn save_refresh_fields(
 		.filter(Record::field_id().eq(row.id))
 		.filter(Record::field_tenant().eq(owner.tenant.as_str()))
 		.filter(Record::field_subject().eq(owner.subject.as_str()))
-		.update_fields_query(fields)
-		.map_err(reinhardt::core::exception::Error::from)?;
+		.update_fields_query(fields)?;
 	let result = tx
 		.execute_generated(update.build(PostgresQueryBuilder), None)
 		.await?;
@@ -318,8 +298,10 @@ impl NativeRepository {
 		let owner = owner.clone();
 		let resource = resource.to_owned();
 		let candidate = candidate.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: AuthorizationBundles (140) -> AdvisoryOauthConnection (430) ->
 				// DashboardIdentities (510) -> OauthConnections (730).
 				if authority.is_some() {
@@ -367,8 +349,10 @@ impl NativeRepository {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
 		let row = row.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: DashboardIdentities (510) -> OauthConnections (730).
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
@@ -410,8 +394,10 @@ impl NativeRepository {
 	) -> Result<()> {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: DashboardIdentities (510) -> OauthConnections (730) ->
 				// OauthConnectionRefreshClaims (735).
 				if let Some(authority) = &authority {
@@ -452,8 +438,10 @@ impl NativeRepository {
 	) -> Result<OAuthConnection> {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: DashboardIdentities (510) -> OauthConnections (730).
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
@@ -532,8 +520,10 @@ impl NativeRepository {
 	) -> Result<DynamicClient> {
 		let c = c.clone();
 		let scope = TenancyScope::tenant(&c.tenant)?;
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: AuthorizationBundles (140) -> AdvisoryOauthDynamic (440) ->
 				// DashboardIdentities (510) -> OauthDynamicClients (710).
 				if authority.is_some() {
@@ -958,7 +948,7 @@ impl Repository for NativeRepository {
 					|| row.generation != claim.generation
 					|| row.owner_token != Some(claim.owner_token)
 					|| row.base_revision != Some(claim.base_revision)
-					|| !row.lease_until.is_some_and(|until| until > now)
+					|| row.lease_until.is_none_or(|until| until <= now)
 				{
 					return Err(crate::Error::Conflict("OAuth refresh claim lost".into()));
 				}
@@ -1003,7 +993,7 @@ impl Repository for NativeRepository {
 					|| claim_row.owner_token != Some(claim.owner_token)
 					|| claim_row.base_revision != Some(claim.base_revision)
 					|| claim_row.intent_version.as_deref() != Some(intent_version.as_str())
-					|| !claim_row.lease_until.is_some_and(|until| until > now)
+					|| claim_row.lease_until.is_none_or(|until| until <= now)
 				{
 					return Err(crate::Error::Conflict(
 						"OAuth refresh claim fenced out".into(),
@@ -1252,8 +1242,7 @@ impl Repository for NativeRepository {
 				let query = OAuthDynamicClient::objects()
 					.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
 					.filter(OAuthDynamicClient::field_id().eq(id))
-					.delete_query()
-					.map_err(reinhardt::core::exception::Error::from)?;
+					.delete_query()?;
 				let (sql, values) = query.build(PostgresQueryBuilder);
 				tx.execute(&sql, convert_values(values)).await?;
 				Ok(())
@@ -1277,9 +1266,13 @@ fn dynamic(r: OAuthDynamicClient) -> DynamicClient {
 	}
 }
 impl OAuthAuthorization {
-	pub(crate) async fn reserve(&self, pool: &crate::database::native::Pool) -> crate::Result<()> {
+	pub(crate) async fn reserve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		pool: &crate::database::native::Pool,
+	) -> crate::Result<()> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::OAuthAuthorization);
-		pool.atomic(&scope, async |tx| {
+		pool.atomic_with(outside, &scope, async |tx| {
 			lock(tx, "pending".into(), Ordered::PendingAuthorizations)
 				.await
 				.map_err(crate::Error::from)?;
@@ -1311,12 +1304,13 @@ impl OAuthAuthorization {
 		.await
 	}
 	pub(crate) async fn consume(
+		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		state_hash: String,
 	) -> crate::Result<Self> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::OAuthAuthorization);
 		let (row, now) = pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let row = crate::database::lock_order::queries::query_optional_model::<Self>(
 					tx,
 					crate::database::lock_order::LockResource::OauthAuthorizations,

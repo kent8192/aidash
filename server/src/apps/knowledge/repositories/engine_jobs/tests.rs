@@ -2,7 +2,10 @@ use super::{
 	CHANGED_DURING_CALL, DUTY_AUTHORITY_UNAVAILABLE, ERROR_DETAIL_BYTES, error_detail,
 	settle_while_claimed, settled,
 };
-use crate::{Error, semantic::remote::Failure};
+use crate::{
+	Error, apps::knowledge::services::memory_learning::dreaming::ALLOWANCE_EXHAUSTED,
+	semantic::remote::Failure,
+};
 use rstest::rstest;
 
 #[rstest]
@@ -13,6 +16,7 @@ use rstest::rstest;
 #[case::durable_budget(Err(Error::RemoteSemantic(Failure::DurableMemoryBudget)), false, ("failed", Some("invalid_or_exhausted_work"), true))]
 #[case::complete(Ok(()), false, ("complete", None, true))]
 #[case::budget_at_hard_limit(Err(Error::BudgetExhausted { stop: true, message: "Budget".into() }), true, ("pending", Some("budget_exhausted"), false))]
+#[case::daily_allowance(Err(Error::BudgetExhausted { stop: false, message: ALLOWANCE_EXHAUSTED.into() }), true, ("pending", Some("allowance_exhausted"), false))]
 // ADR 0224: a source that moved during the provider call is retried, not
 // blocked; the next attempt replays the recorded answer. On the last
 // attempt it blocks, as a change found before the call does.
@@ -27,7 +31,7 @@ fn a_live_model_attempt_waits_without_consuming_a_job_attempt(
 	// Act
 	let actual = settled(&outcome, last);
 	// Assert
-	assert_eq!(actual, expected);
+	assert_eq!((actual.0.as_str(), actual.1, actual.2), expected);
 }
 
 /// The Run can move while Closing Extraction's model answers: its publication
@@ -42,28 +46,6 @@ fn a_conflict_after_the_model_call_is_a_change_during_it(#[case] met: &str, #[ca
 
 fn pool_timeout() -> Error {
 	Error::Database(sqlx::Error::PoolTimedOut)
-}
-
-/// #728: an outage that ends before the claim expires leaves the claim's attempt to be restored.
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn settlement_waits_out_an_outage_instead_of_leaving_the_claim_attempt_spent() {
-	// Arrange
-	let writes = std::cell::Cell::new(0);
-	let writes = &writes;
-	// Act
-	let result = settle_while_claimed(|| async move {
-		writes.set(writes.get() + 1);
-		if writes.get() < 4 {
-			Err(pool_timeout())
-		} else {
-			Ok(())
-		}
-	})
-	.await;
-	// Assert
-	result.unwrap();
-	assert_eq!(writes.get(), 4);
 }
 
 #[rstest]
@@ -150,87 +132,6 @@ fn fast_policy() -> crate::database::leased_settlement::SettlementPolicy {
 		lock_reserve: Duration::from_millis(10),
 		max_lock_timeout: Duration::from_millis(50),
 	}
-}
-
-#[tokio::test]
-async fn settle_claim_once_retries_55p03_and_40p01_and_stops_on_08007() {
-	use super::settle_claim_once;
-	use crate::database::leased_settlement::{CommitOutcome, SettlementError};
-	use reinhardt::core::exception::DatabaseErrorKind;
-	use std::sync::atomic::{AtomicU32, Ordering};
-
-	// Transient 55P03 and 40P01 recover within one bounded settlement pass.
-	let attempts = AtomicU32::new(0);
-	settle_claim_once(fast_policy(), |_deadline| {
-		let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-		async move {
-			match attempt {
-				0 => Err(db_error(
-					"55P03",
-					DatabaseErrorKind::Timeout,
-					"lock timeout",
-				)),
-				1 => Err(db_error(
-					"40P01",
-					DatabaseErrorKind::Transaction,
-					"deadlock detected",
-				)),
-				_ => Ok(()),
-			}
-		}
-	})
-	.await
-	.unwrap();
-	assert_eq!(attempts.load(Ordering::SeqCst), 3);
-
-	// Persistent 55P03 stops at the single wall-clock deadline.
-	let attempts = AtomicU32::new(0);
-	let err = settle_claim_once(fast_policy(), |_deadline| {
-		attempts.fetch_add(1, Ordering::SeqCst);
-		async { Err::<(), _>(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) }
-	})
-	.await
-	.unwrap_err();
-	match err {
-		SettlementError::RetryExhausted {
-			error,
-			outcome,
-			attempts: count,
-		} => {
-			assert!(error.has_database_code("55P03"));
-			assert_eq!(outcome, CommitOutcome::ConfirmedRollback);
-			assert!(count >= 2);
-		}
-		other => panic!("expected RetryExhausted on sustained 55P03, got {other:?}"),
-	}
-
-	// Lost commit reply (08007) halts immediately without retrying.
-	let attempts = AtomicU32::new(0);
-	let err = settle_claim_once(fast_policy(), |_deadline| {
-		attempts.fetch_add(1, Ordering::SeqCst);
-		async {
-			Err::<(), _>(db_error(
-				"08007",
-				DatabaseErrorKind::Connection,
-				"transaction resolution unknown",
-			))
-		}
-	})
-	.await
-	.unwrap_err();
-	match err {
-		SettlementError::AmbiguousCommit {
-			error,
-			outcome,
-			attempts: count,
-		} => {
-			assert!(error.has_database_code("08007"));
-			assert_eq!(outcome, CommitOutcome::UnknownLostReply);
-			assert_eq!(count, 1);
-		}
-		other => panic!("expected AmbiguousCommit on 08007, got {other:?}"),
-	}
-	assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

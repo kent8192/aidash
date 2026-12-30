@@ -38,18 +38,17 @@ pub async fn thread_runs(
 ) -> Result<RunPage> {
 	scope.require_thread(thread).await?;
 	let rows = scope.thread_runs(thread, live, cursor).await?;
-	let next_cursor =
-		(rows.len() == PAGE_SIZE).then(|| rows.last().unwrap().metadata.id.to_string());
+	let next_cursor = (rows.len() == PAGE_SIZE).then(|| rows.last().unwrap().id.to_string());
 	let mut items = Vec::new();
 	let mut unconfirmed = Tally::new();
 	for row in rows {
 		scope.begin_row();
-		let run = scope.visible_run(row.metadata.id).await?;
+		let run = scope.visible_run(row.id).await?;
 		let silence = scope.take_row_silence();
 		match run {
 			Some(run) => items.push(run.into()),
 			None => {
-				unconfirmed.settle(silence, Kind::Run, row.metadata.thread_id, false);
+				unconfirmed.settle(silence, Kind::Run, row.thread_id, false);
 			}
 		}
 	}
@@ -65,15 +64,14 @@ pub async fn thread_runs(
 pub async fn runs(scope: &mut dyn Scope, task: Uuid, cursor: Option<Uuid>) -> Result<RunPage> {
 	scope.require_task(task).await?;
 	let rows = scope.runs(task, cursor).await?;
-	let next_cursor =
-		(rows.len() == PAGE_SIZE).then(|| rows.last().unwrap().metadata.id.to_string());
+	let next_cursor = (rows.len() == PAGE_SIZE).then(|| rows.last().unwrap().id.to_string());
 	let mut items = Vec::new();
 	let mut unconfirmed = Tally::new();
 	for row in rows {
 		scope.begin_row();
-		let run = scope.visible_run(row.metadata.id).await?;
+		let run = scope.visible_run(row.id).await?;
 		let silence = scope.take_row_silence();
-		let thread = row.metadata.thread_id;
+		let thread = row.thread_id;
 		match run {
 			Some(run) => items.push(run.into()),
 			None => {
@@ -157,11 +155,32 @@ pub async fn humans(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_domain::{
-		RawRun, RunControl, RunInspection, RunMetadata, RunPhase, policy::Resource,
-	};
+	use aidash_domain::{RawRun, RunInspection, RunMetadata, policy::Resource};
 	use async_trait::async_trait;
 	use serde_json::json;
+
+	fn candidate(id: u128) -> RunMetadata {
+		RunMetadata {
+			id: Uuid::from_u128(id),
+			task_id: Uuid::from_u128(90),
+			thread_id: Uuid::from_u128(91),
+			home_node: "aidash://local/brave-otter-k3m9q2xa".into(),
+			agent_id: "agent".into(),
+			agent_version: "1".into(),
+			revision: 0,
+			ledger_worker_ready: true,
+			..crate::test_support::ready_run_metadata(chrono::Utc::now())
+		}
+	}
+
+	fn inspection() -> RunInspection {
+		RawRun {
+			metadata: candidate(1),
+			context: json!({}),
+			pending: json!({}),
+		}
+		.inspect()
+	}
 
 	struct Hidden {
 		seen: usize,
@@ -172,7 +191,12 @@ mod tests {
 		async fn require_thread(&mut self, _: Uuid) -> Result<()> {
 			unreachable!()
 		}
-		async fn thread_runs(&mut self, _: Uuid, _: bool, _: Option<Uuid>) -> Result<Vec<RawRun>> {
+		async fn thread_runs(
+			&mut self,
+			_: Uuid,
+			_: bool,
+			_: Option<Uuid>,
+		) -> Result<Vec<RunMetadata>> {
 			unreachable!()
 		}
 		async fn require_task(&mut self, _: Uuid) -> Result<()> {
@@ -185,33 +209,8 @@ mod tests {
 			self.seen += 1;
 			Ok(None)
 		}
-		async fn runs(&mut self, _: Uuid, _: Option<Uuid>) -> Result<Vec<RawRun>> {
-			Ok((1..=50)
-				.map(|id| RawRun {
-					metadata: RunMetadata {
-						id: Uuid::from_u128(id),
-						task_id: Uuid::from_u128(90),
-						thread_id: Uuid::from_u128(91),
-						node: "brave-otter-k3m9q2xa".parse().unwrap(),
-						home_node: "aidash://local/brave-otter-k3m9q2xa".into(),
-						agent_id: "agent".into(),
-						agent_version: "1".into(),
-						phase: RunPhase::Ready,
-						control: RunControl::Active,
-						control_revision: 0,
-						control_source: Default::default(),
-						step: 0,
-						revision: 0,
-						observed_input_seq: 0,
-						ledger_worker_ready: true,
-						causes: Default::default(),
-						lease_owner: None,
-						updated_at: chrono::Utc::now(),
-					},
-					context: json!({}),
-					pending: json!({}),
-				})
-				.collect())
+		async fn runs(&mut self, _: Uuid, _: Option<Uuid>) -> Result<Vec<RunMetadata>> {
+			Ok((1..=50).map(candidate).collect())
 		}
 		async fn humans(
 			&mut self,
@@ -249,25 +248,33 @@ mod tests {
 	impl crate::ports::authorization::visibility::RowOutcome for Requests {}
 	#[async_trait]
 	impl Scope for Requests {
-		async fn require_thread(&mut self, _: Uuid) -> Result<()> {
-			unreachable!()
+		async fn require_thread(&mut self, id: Uuid) -> Result<()> {
+			assert_eq!(id, self.run.thread_id);
+			Ok(())
 		}
-		async fn thread_runs(&mut self, _: Uuid, _: bool, _: Option<Uuid>) -> Result<Vec<RawRun>> {
-			unreachable!()
+		async fn thread_runs(
+			&mut self,
+			_: Uuid,
+			_: bool,
+			_: Option<Uuid>,
+		) -> Result<Vec<RunMetadata>> {
+			Ok(vec![candidate(1)])
 		}
-		async fn require_task(&mut self, _: Uuid) -> Result<()> {
-			unreachable!()
+		async fn require_task(&mut self, id: Uuid) -> Result<()> {
+			assert_eq!(id, self.run.task_id);
+			Ok(())
 		}
 		async fn require_run(&mut self, _: Uuid) -> Result<RunInspection> {
 			self.calls += 1;
 			Ok(self.run.clone())
 		}
-		async fn visible_run(&mut self, _: Uuid) -> Result<Option<RunInspection>> {
+		async fn visible_run(&mut self, id: Uuid) -> Result<Option<RunInspection>> {
+			assert_eq!(id, self.run.id);
 			self.calls += 1;
 			Ok(Some(self.run.clone()))
 		}
-		async fn runs(&mut self, _: Uuid, _: Option<Uuid>) -> Result<Vec<RawRun>> {
-			unreachable!()
+		async fn runs(&mut self, _: Uuid, _: Option<Uuid>) -> Result<Vec<RunMetadata>> {
+			Ok(vec![candidate(1)])
 		}
 		async fn humans(
 			&mut self,
@@ -306,14 +313,30 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn run_lists_use_the_revision_seen_at_disclosure_when_a_candidate_has_changed() {
+		let mut run = inspection();
+		let task = run.task_id;
+		let thread = run.thread_id;
+		run.metadata.revision = 1;
+		let mut scope = Requests {
+			run,
+			calls: 0,
+			deadline: chrono::Utc::now(),
+		};
+		for page in [
+			runs(&mut scope, task, None).await.unwrap(),
+			thread_runs(&mut scope, thread, true, None).await.unwrap(),
+		] {
+			assert_eq!(page.items.len(), 1);
+			assert_eq!(page.items[0].revision, 1);
+		}
+		assert_eq!(scope.calls, 2);
+	}
+
+	#[tokio::test]
 	async fn requests_of_one_run_share_visibility_and_only_the_waited_request_has_a_deadline() {
 		use aidash_domain::{ReadyState, ResumeState, RunState, WaitingState};
-		let raw = Hidden { seen: 0 }
-			.runs(Uuid::nil(), None)
-			.await
-			.unwrap()
-			.remove(0);
-		let mut run = raw.inspect();
+		let mut run = inspection();
 		let deadline = chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap();
 		run.state = Some(RunState::Waiting(Box::new(WaitingState::Human {
 			request_id: Uuid::from_u128(1),
@@ -356,7 +379,12 @@ mod tests {
 		async fn require_thread(&mut self, _: Uuid) -> Result<()> {
 			unreachable!()
 		}
-		async fn thread_runs(&mut self, _: Uuid, _: bool, _: Option<Uuid>) -> Result<Vec<RawRun>> {
+		async fn thread_runs(
+			&mut self,
+			_: Uuid,
+			_: bool,
+			_: Option<Uuid>,
+		) -> Result<Vec<RunMetadata>> {
 			unreachable!()
 		}
 		async fn require_task(&mut self, _: Uuid) -> Result<()> {
@@ -371,7 +399,7 @@ mod tests {
 			}
 			Ok(None)
 		}
-		async fn runs(&mut self, task: Uuid, cursor: Option<Uuid>) -> Result<Vec<RawRun>> {
+		async fn runs(&mut self, task: Uuid, cursor: Option<Uuid>) -> Result<Vec<RunMetadata>> {
 			Hidden { seen: 0 }.runs(task, cursor).await.map(|mut rows| {
 				rows.truncate(8);
 				rows

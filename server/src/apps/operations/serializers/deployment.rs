@@ -101,6 +101,18 @@ pub struct DeploymentSettings {
 	/// recovery process reads Conductor Request Journal and ledger shapes.
 	#[setting(default = "false")]
 	pub conductor_requests_enabled: bool,
+	/// Enable phase-2 image-hold recovery migrations (ADR 0238 §6). Keep `false`
+	/// during the phase-1 reader-first rollout until every API, Worker and
+	/// recovery process replays held-item `ItemMigrated` Journal transitions.
+	#[setting(default = "false")]
+	pub image_hold_recovery_enabled: bool,
+	/// Enable phase-2 Journal outer-edge transitions (ADR 0227 §6). Keep `false`
+	/// during the phase-1 reader-first rollout until every API, Worker and
+	/// recovery process replays `InterventionParked`,
+	/// `InterventionResumeAuthorized`, `InterventionHoldCleared`, and scoped
+	/// `HoldReleased` shapes.
+	#[setting(default = "false")]
+	pub journal_outer_edges_enabled: bool,
 	/// Whether every Tenant on this Offering may enable Docker.
 	#[setting(default = "false")]
 	pub scratch_docker_allowed: bool,
@@ -324,7 +336,7 @@ mod tests {
 	use super::*;
 	use serde_json::json;
 
-	fn settings(extra: serde_json::Value) -> DeploymentSettings {
+	fn raw_settings(extra: serde_json::Value) -> serde_json::Value {
 		let mut value = json!({
 			"id": "aidash://test", "endpoint": "http://localhost"
 		});
@@ -332,7 +344,11 @@ mod tests {
 			.as_object_mut()
 			.unwrap()
 			.extend(extra.as_object().unwrap().clone());
-		serde_json::from_value(value).unwrap()
+		value
+	}
+
+	fn settings(extra: serde_json::Value) -> DeploymentSettings {
+		serde_json::from_value(raw_settings(extra)).unwrap()
 	}
 
 	fn check(settings: &DeploymentSettings) -> ValidationResult {
@@ -375,6 +391,25 @@ mod tests {
 			json!({"scratch_tenant_hosts": {"example": ["*"]}}),
 		))
 		.unwrap();
+	}
+
+	#[test]
+	fn deployment_defaults_and_invalid_startup_settings() {
+		let defaults = settings(json!({}));
+		check(&defaults).unwrap();
+		assert_eq!(defaults.lease_seconds, 30);
+		assert_eq!(defaults.worker_count, 64);
+		for invalid in [
+			json!({"id": "wrong://node"}),
+			json!({"endpoint": "file:///etc/passwd"}),
+			json!({"lease_seconds": 2}),
+			json!({"worker_count": 65}),
+			json!({"nats_url": "file:///tmp/nats"}),
+		] {
+			assert!(check(&settings(invalid.clone())).is_err(), "{invalid}");
+		}
+		let invalid = raw_settings(json!({"probe_listen": "not-an-address"}));
+		assert!(serde_json::from_value::<DeploymentSettings>(invalid).is_err());
 	}
 
 	#[test]

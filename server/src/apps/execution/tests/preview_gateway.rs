@@ -2,10 +2,9 @@
 //! authority over a PostgreSQL store. Running out of file descriptors is the
 //! real way to fail an accept, and it affects the whole process, so this test
 //! has a binary to itself and must stay the only test in it.
-#![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 use aidash_domain::preview::{COOKIE, PreviewLabel};
 use std::{fs::File, net::SocketAddr, time::Duration};
@@ -84,9 +83,10 @@ async fn the_preview_gateway_outlives_running_out_of_descriptors(
 	let pool = sqlx::PgPool::connect(&common::with_login(&url, "aidash_preview"))
 		.await
 		.unwrap();
-	let store = aidash_server::store::Store::from_pool(pool, f.store.deployment.clone())
-		.await
-		.unwrap();
+	let store =
+		aidash_server::store::Store::from_gateway_pool(pool.into(), f.store.deployment.clone())
+			.await
+			.unwrap();
 	let gateway = tokio::spawn(aidash_integrations::preview::serve(
 		listener,
 		aidash_server::capabilities::preview_gateway_for_test(store, "localhost"),

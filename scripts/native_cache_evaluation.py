@@ -62,6 +62,9 @@ def freeze(plan, pilot=None):
     require(all(integer(plan[key], 1) for key in ("budget_nanocredits", "concurrency", "seed")),
             "invalid campaign limits")
     require(isinstance(plan["exclusions"], dict) and all(plan["exclusions"].values()), "give exclusion reasons")
+    roles = plan.get("ocr_roles", {})
+    require(isinstance(roles, dict) and all(isinstance(agent, str) and agent.strip()
+            and role in ("ocr", "orchestration") for agent, role in roles.items()), "invalid OCR role")
     routes = plan["routes"]
     require({"luna", "deepseek"} <= {r["family"] for r in routes.values()}, "missing initial model family")
     require({"automatic", "explicit"} <= {r["mode"] for r in routes.values()}, "missing cache mode")
@@ -113,8 +116,9 @@ def freeze(plan, pilot=None):
 
 
 def design(plan):
-    return digest({k: plan[k] for k in (*ARMS, "routes", "configuration_sha256",
-                                       "environment_sha256", "concurrency")})
+    return digest(dict({k: plan[k] for k in (*ARMS, "routes", "configuration_sha256",
+                                            "environment_sha256", "concurrency")},
+                       ocr_roles=plan.get("ocr_roles", {})))
 
 
 def distance(expected, actual):
@@ -239,7 +243,7 @@ def validate_rows(frozen, rows, fingerprint):
         require(denominators.setdefault(job["task"], expected) == expected, "changed oracle denominator")
         for key in ("elapsed_ms", "provider_ms", "local_us", "shadow_us", "storage_bytes"):
             require(row[key] is None or integer(row[key]), "invalid measurement")
-        yield dict(row, case=case, routes=plan["routes"], records=records)
+        yield dict(row, case=case, routes=plan["routes"], records=records, ocr_roles=plan.get("ocr_roles", {}))
 
 
 def metric_groups(entries, key, expected=(), reducer=prefix_metrics):
@@ -347,6 +351,44 @@ def primary_routes(rows):
     return results
 
 
+def cache_breakdown(billed, *, pool_roles=False):
+    """Group only after validating previous-input links against the full ledger.
+
+    A cause identifies a recorded rewrite. Other causes do not prove the
+    absence of image eviction. A route alone cannot identify a Reader.
+    """
+    groups = defaultdict(list)
+    for record, row in billed:
+        workload = row["case"]["workload"]
+        agent = row["runs"][record["run_id"]] if record["run_id"] is not None else None
+        route = record.get("route", row["job"]["route"])
+        role = row["ocr_roles"].get(agent, "unknown") if workload == "ocr" else None
+        if pool_roles:
+            if workload == "ocr":
+                groups[row["case"]["size"], route, role].append((record, row))
+        else:
+            cause = settled_cache_evidence(record).get("cause") or "unknown"
+            groups[workload, route, role, record["purpose"], agent, cause].append((record, row))
+
+    fields = ("size", "route", "role") if pool_roles else (
+        "workload", "route", "role", "purpose", "agent", "cause")
+    result = []
+    for key in sorted(groups, key=lambda key: tuple(value or "" for value in key)):
+        records = [record for record, _ in groups[key]]
+        charges = [costs(record, row["route"]["prices"]) for record, row in groups[key]]
+        missing = Counter()
+        for record in records:
+            evidence = settled_cache_evidence(record)
+            if evidence.get("eligible_tokens") is None:
+                missing["denominator" if evidence else "diagnostic"] += 1
+            elif evidence["eligible_tokens"] and evidence.get("reused_tokens") is None:
+                missing["attribution"] += 1
+        result.append(dict(zip(fields, key), attempts=len(records), metrics=prefix_metrics(records),
+                           missing_eligibility=missing, reuse_limits=reuse_limits(records),
+                           charges=charge_totals(charges)))
+    return result
+
+
 def summarize(rows):
     entries = [(r, dict(row, route=row["routes"][r.get("route", row["job"]["route"])]))
                for row in rows for r in row["records"]]
@@ -391,6 +433,8 @@ def summarize(rows):
                 unsupported=prefix_metrics([r for r, _ in unsupported]), by_workload=workloads,
                 by_route=all_routes, by_supported_model=models, by_primary_route=primary_routes(rows),
                 by_model=metric_groups(entries, lambda e: model_key(e[0]), map(model_key, routes.values())),
+                cache_breakdown=cache_breakdown(billed),
+                ocr_by_role=cache_breakdown(billed, pool_roles=True),
                 by_purpose=metric_groups(entries, lambda e: e[0]["purpose"]),
                 by_agent=metric_groups(owned, lambda e: e[1]["runs"][e[0]["run_id"]]),
                 by_run=metric_groups(owned, lambda e: e[0]["run_id"]),

@@ -19,6 +19,7 @@ use reinhardt::query::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const NODE_TASK_EVENTS: [&str; 7] = [
@@ -33,6 +34,44 @@ const NODE_TASK_EVENTS: [&str; 7] = [
 
 fn event_task_id() -> Expr {
 	Expr::cust("COALESCE(data #>> '{task,id}', data ->> 'task_id', data ->> 'id')")
+}
+
+/// Recover the last known change for visible Tasks that predate the row
+/// timestamp. Several Tasks can share a Thread event stream.
+pub(crate) async fn legacy_task_times(
+	access: &mut Access,
+	ids: Vec<Uuid>,
+) -> Result<BTreeMap<Uuid, DateTime<Utc>>> {
+	let mut times = BTreeMap::new();
+	if ids.is_empty() {
+		return Ok(times);
+	}
+	let sql = Query::select()
+		.distinct_on([(Alias::new("tasks"), Alias::new("id"))])
+		.expr_as(Expr::col(("tasks", "id")), Alias::new("task_id"))
+		.expr_as(Expr::col(("events", "created_at")), Alias::new("at"))
+		.from(Alias::new("events"))
+		.inner_join(
+			"tasks",
+			Expr::col(("events", "thread_id"))
+				.equals(("tasks", "thread_id"))
+				.and(Expr::col(("events", "tenant")).equals(("tasks", "tenant"))),
+		)
+		.and_where(Expr::col(("tasks", "tenant")).eq(access.identity.tenant.clone()))
+		.and_where(Expr::col(("tasks", "id")).is_in(ids.into_iter().map(Expr::value)))
+		.and_where(Expr::col(("events", "kind")).is_in(NODE_TASK_EVENTS))
+		.and_where(Expr::col(("events", "kind")).ne("task.created"))
+		.and_where(event_task_id().eq(Expr::col(("tasks", "id")).cast_as("text")))
+		.order_by(("tasks", "id"), Order::Asc)
+		.order_by(("events", "sequence"), Order::Desc)
+		.to_string(PostgresQueryBuilder);
+	for row in crate::database::native::query(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?
+	{
+		times.insert(row.try_get("task_id")?, row.try_get("at")?);
+	}
+	Ok(times)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -88,6 +127,7 @@ fn initial(conducted: bool) -> CardTopology {
 		topology: None,
 		task_plan: None,
 		participants: vec![],
+		duties: vec![],
 		thread_ids: Default::default(),
 		can_write: false,
 		send_holds: vec![],
@@ -795,6 +835,7 @@ mod migration_tests {
 		},
 		*,
 	};
+	use crate::database::fixture::AccessFixture as _;
 	use crate::{
 		apps::execution::{
 			models::event_records,

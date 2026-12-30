@@ -2,7 +2,8 @@
 //! The immutable journal deliberately has no FK to a purgeable snapshot.
 use super::memory_documents::phase2::fences;
 use crate::apps::knowledge::models::{
-	memory_documents::MemorySource, memory_records::MemoryRemoteReadGate,
+	memory_documents::{MemoryDocument, MemoryDocumentSource, MemorySource},
+	memory_records::MemoryRemoteReadGate,
 };
 use crate::{
 	Error, Result,
@@ -110,28 +111,32 @@ fn delivered(tenant: &str, scope: &MemoryScope, recorded: bool) -> SelectStateme
 	q
 }
 
-/// A glossary key is a single query-safe token, namespaced even inside
-/// PGroonga's expansion function. The original literal remains a candidate.
-pub(crate) async fn glossary(
-	tx: &mut Tx,
-	tenant: &str,
-	term: &str,
-) -> Result<(Vec<String>, Option<String>)> {
+/// Escape `\`, `%`, and `_` so a literal term can be matched with `ILIKE ... ESCAPE '\'`.
+pub(crate) fn escape_ilike_contains(term: &str) -> String {
+	let mut escaped = String::with_capacity(term.len() + 2);
+	escaped.push('%');
+	for ch in term.chars() {
+		if matches!(ch, '\\' | '%' | '_') {
+			escaped.push('\\');
+		}
+		escaped.push(ch);
+	}
+	escaped.push('%');
+	escaped
+}
+
+/// A glossary key is a single query-safe digest token; synonym expansion runs
+/// in Rust into bounded `pg_trgm`-backed `ILIKE` predicates (ADR 0277).
+pub(crate) async fn glossary(tx: &mut Tx, tenant: &str, term: &str) -> Result<Vec<String>> {
 	let key = aidash_domain::registry::rules::digest(&json!([tenant, term]))[7..].to_owned();
 	let row = lock_order::late::query_optional(
 		tx,
 		lock_order::LockResource::MemorySynonyms,
 		vec![lock_order::LockKey::All],
 		lock_order::LockMode::Share,
+		// orm-query-exception: `lock_order` adds the FOR SHARE row lock to this query.
 		Query::select()
 			.column(Alias::new("synonyms"))
-			.expr_as(
-				Expr::cust_with_values(
-					"pgroonga_query_expand('memory_synonyms','term','synonyms',?)",
-					[Expr::value(key.clone())],
-				),
-				Alias::new("expanded"),
-			)
 			.from(Alias::new("memory_synonyms"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("term").eq(key))
@@ -139,8 +144,8 @@ pub(crate) async fn glossary(
 	)
 	.await?;
 	match row {
-		Some(r) => Ok((r.try_get("synonyms")?, Some(r.try_get("expanded")?))),
-		None => Ok((vec![], None)),
+		Some(r) => Ok(r.try_get("synonyms")?),
+		None => Ok(vec![]),
 	}
 }
 
@@ -159,7 +164,7 @@ pub(crate) async fn candidates(
 	request: &Lookup,
 	generation: DateTime<Utc>,
 	after: Option<Uuid>,
-	expanded: Option<&str>,
+	patterns: &[String],
 ) -> Result<Vec<Document>> {
 	let mut q = scoped(tenant, scope);
 	q.columns(["id", "revision", "virtual_path"].map(Alias::new))
@@ -193,15 +198,19 @@ pub(crate) async fn candidates(
 				);
 			}
 			if !p.regex {
-				let mut matches = Condition::any().add(Expr::cust_with_values(
-					"body &@ ?",
-					[Expr::value(p.query.as_str())],
-				));
-				if let Some(expanded) = expanded {
+				let mut matches = Condition::any();
+				if patterns.is_empty() {
 					matches = matches.add(Expr::cust_with_values(
-						"body &@~ ?",
-						[Expr::value(expanded)],
+						r"normalize(body, NFKC) ILIKE ? ESCAPE '\'",
+						[Expr::value(escape_ilike_contains(&p.query))],
 					));
+				} else {
+					for pattern in patterns {
+						matches = matches.add(Expr::cust_with_values(
+							r"normalize(body, NFKC) ILIKE ? ESCAPE '\'",
+							[Expr::value(escape_ilike_contains(pattern))],
+						));
+					}
 				}
 				q.cond_where(matches);
 			}
@@ -420,6 +429,9 @@ impl Authority {
 		refs: &[ProvenanceRef],
 		hold: Hold,
 	) -> Result<Self> {
+		if let Some(recovery) = tx.pool().memory_recovery() {
+			recovery.require_serving().await?;
+		}
 		let mut authority = Self::default();
 		let ids: BTreeSet<Uuid> = refs.iter().map(|r| r.source_id).collect();
 		let grants: BTreeSet<Uuid> = refs.iter().filter_map(|r| r.grant_id).collect();
@@ -731,32 +743,419 @@ pub(crate) async fn index_at_revision(
 /// One provenance row of a document, with the index entry it belongs to.
 pub(crate) type Proof = (Option<String>, ProvenanceRef);
 
+/// Live thread-read requirement for a restricted Personal source (ADR 0242).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Restriction {
+	/// Reader must currently be able to open every Thread in this non-empty set.
+	Threads(BTreeSet<Uuid>),
+	/// Source is restricted, but its required Thread provenance cannot be
+	/// recovered. Readers fail closed.
+	Unrecoverable,
+}
+
+fn parse_uuid_strict(value: &Value) -> std::result::Result<Uuid, ()> {
+	value.as_str().and_then(|s| s.parse().ok()).ok_or(())
+}
+
+fn parse_optional_uuid_strict(value: Option<&Value>) -> std::result::Result<Option<Uuid>, ()> {
+	match value {
+		None | Some(Value::Null) => Ok(None),
+		Some(v) => parse_uuid_strict(v).map(Some),
+	}
+}
+
+fn parse_uuid_array_strict(value: Option<&Value>) -> std::result::Result<BTreeSet<Uuid>, ()> {
+	match value {
+		None | Some(Value::Null) => Ok(BTreeSet::new()),
+		Some(Value::Array(items)) => {
+			let mut out = BTreeSet::new();
+			for item in items {
+				out.insert(parse_uuid_strict(item)?);
+			}
+			Ok(out)
+		}
+		Some(_) => Err(()),
+	}
+}
+
+async fn run_thread_optional(tx: &mut Tx, tenant: &str, run: Uuid) -> Result<Option<Uuid>> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
+}
+
+/// Whether `run` or any Run reachable via its direct reads, Drive file
+/// producers, or delivered memory documents has a Drive prefix read dependency
+/// (ADR 0242). Used at read time to guard pre-cutover `memory_edit` rows
+/// admitted before `drive_read_dependencies` enforcement.
+async fn run_has_drive_prefix_dependency(tx: &mut Tx, tenant: &str, run: Uuid) -> Result<bool> {
+	use crate::apps::drives::repository as drives;
+	use crate::apps::identity::models::{
+		AuthorizationExecution, AuthorizationRunOutput, AuthorizationRunRead,
+	};
+	use crate::apps::knowledge::models::memory_documents::MemoryDocumentRead;
+	let mut visited = BTreeSet::new();
+	let mut queue = vec![run];
+	while let Some(current) = queue.pop() {
+		if !visited.insert(current) {
+			continue;
+		}
+		if visited.len() > 64 {
+			return Ok(true);
+		}
+		let has_dep = !crate::apps::drives::models::DriveReadDependenciesRow::objects()
+			.filter(
+				crate::apps::drives::models::DriveReadDependenciesRow::field_tenant().eq(tenant),
+			)
+			.filter(
+				crate::apps::drives::models::DriveReadDependenciesRow::field_run_id().eq(current),
+			)
+			.limit(1)
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.is_empty();
+		if has_dep {
+			return Ok(true);
+		}
+		let reads = AuthorizationRunRead::for_run(&mut *tx, current).await?;
+		for (thread, kind, id) in reads {
+			match kind.as_str() {
+				"run" => queue.push(id),
+				"task" => {
+					queue.extend(AuthorizationExecution::source_run_for_task(&mut *tx, id).await?);
+				}
+				"drive_file" => {
+					if let Some(file) = drives::load_sources(&mut *tx, tenant, &[id]).await?.pop() {
+						queue.extend(file.producer());
+					}
+				}
+				_ => {}
+			}
+			queue.extend(AuthorizationRunOutput::producers(&mut *tx, thread, &kind, id).await?);
+		}
+		let doc_reads = MemoryDocumentRead::objects()
+			.filter(MemoryDocumentRead::field_tenant().eq(tenant))
+			.filter(MemoryDocumentRead::field_run_id().eq(current))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?;
+		let source_ids: BTreeSet<Uuid> = doc_reads
+			.into_iter()
+			.flat_map(|row| row.provenance.0.into_iter().map(|r| r.source_id))
+			.collect();
+		if !source_ids.is_empty() {
+			for src in MemorySource::objects()
+				.filter(MemorySource::field_tenant().eq(tenant))
+				.filter(MemorySource::field_id().is_in(source_ids.into_iter().collect::<Vec<_>>()))
+				.all_with_executor(&mut *tx)
+				.await
+				.map_err(FrameworkError::from)?
+			{
+				let src_meta = &src.metadata.0;
+				if let Ok(Some(src_run)) = parse_optional_uuid_strict(src_meta.get("run_id")) {
+					queue.push(src_run);
+				}
+				if let Some(origin) = src_meta.get("origin")
+					&& let Ok(Some(origin_run)) =
+						parse_optional_uuid_strict(origin.get("origin_run_id"))
+				{
+					queue.push(origin_run);
+				}
+			}
+		}
+	}
+	Ok(false)
+}
+
+async fn memory_edit_restriction(
+	tx: &mut Tx,
+	tenant: &str,
+	meta: &Value,
+	include_run_threads: bool,
+) -> Result<Restriction> {
+	let Ok(mut threads) = parse_uuid_array_strict(meta.get("read_threads")) else {
+		return Ok(Restriction::Unrecoverable);
+	};
+	match parse_optional_uuid_strict(meta.get("thread_id")) {
+		Ok(Some(thread)) => {
+			threads.insert(thread);
+		}
+		Ok(None) => {}
+		Err(()) => return Ok(Restriction::Unrecoverable),
+	}
+	if include_run_threads {
+		let Ok(Some(run_id)) = parse_optional_uuid_strict(meta.get("run_id")) else {
+			return Ok(Restriction::Unrecoverable);
+		};
+		let Some(run_thread_id) = run_thread_optional(tx, tenant, run_id).await? else {
+			return Ok(Restriction::Unrecoverable);
+		};
+		threads.insert(run_thread_id);
+		let reads =
+			crate::apps::identity::models::AuthorizationRunRead::for_run(tx, run_id).await?;
+		threads.extend(reads.into_iter().map(|(thread, ..)| thread));
+	}
+	Ok(if threads.is_empty() {
+		Restriction::Unrecoverable
+	} else {
+		Restriction::Threads(threads)
+	})
+}
+
+async fn personal_edit_owner_kinds(
+	tx: &mut Tx,
+	tenant: &str,
+	sources: &[MemorySource],
+) -> Result<HashMap<Uuid, BTreeSet<Option<String>>>> {
+	let edit_ids: Vec<Uuid> = sources
+		.iter()
+		.filter(|source| source.scope_kind == "personal" && source.source_kind == "memory_edit")
+		.map(|source| source.id)
+		.collect();
+	if edit_ids.is_empty() {
+		return Ok(HashMap::new());
+	}
+	let links = MemoryDocumentSource::objects()
+		.filter(MemoryDocumentSource::field_tenant().eq(tenant))
+		.filter(MemoryDocumentSource::field_source_id().is_in(edit_ids))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(FrameworkError::from)?;
+	let doc_ids: BTreeSet<Uuid> = links.iter().map(|link| link.document_id).collect();
+	if doc_ids.is_empty() {
+		return Ok(HashMap::new());
+	}
+	let docs: HashMap<Uuid, Option<String>> = MemoryDocument::objects()
+		.filter(MemoryDocument::field_tenant().eq(tenant))
+		.filter(MemoryDocument::field_id().is_in(doc_ids.into_iter().collect::<Vec<_>>()))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.into_iter()
+		.map(|doc| (doc.id, doc.owner_kind))
+		.collect();
+	let mut owners: HashMap<Uuid, BTreeSet<Option<String>>> = HashMap::new();
+	for link in links {
+		if let Some(owner_kind) = docs.get(&link.document_id) {
+			owners
+				.entry(link.source_id)
+				.or_default()
+				.insert(owner_kind.clone());
+		}
+	}
+	Ok(owners)
+}
+
+fn is_non_subject_personal_edit(
+	source: &MemorySource,
+	owners: &HashMap<Uuid, BTreeSet<Option<String>>>,
+) -> bool {
+	if source.scope_kind != "personal"
+		|| source.source_kind != "memory_edit"
+		|| source.metadata.0.get("publishable") == Some(&Value::Bool(true))
+	{
+		return false;
+	}
+	let Some(kinds) = owners.get(&source.id) else {
+		return false;
+	};
+	!kinds.is_empty()
+		&& kinds
+			.iter()
+			.all(|kind| matches!(kind.as_deref(), Some("remote_participant" | "duty")))
+}
+
 /// The sources among these that a person may use only while they can open
-/// certain Threads, with those Threads. Each writer of a source decides that.
+/// certain Threads, with those Threads. Each writer of a source decides that;
+/// pre-retirement Personal rows without `restricted_threads` derive their
+/// required Threads from persisted provenance and fail closed when incomplete.
 pub(crate) async fn restricted_threads(
 	tx: &mut native::Transaction,
 	tenant: &str,
 	ids: BTreeSet<Uuid>,
-) -> Result<Vec<(Uuid, BTreeSet<Uuid>)>> {
+) -> Result<Vec<(Uuid, Restriction)>> {
 	if ids.is_empty() {
 		return Ok(vec![]);
 	}
-	MemorySource::objects()
+	let sources = MemorySource::objects()
 		.filter(MemorySource::field_tenant().eq(tenant))
 		.filter(MemorySource::field_id().is_in(ids.into_iter().collect::<Vec<_>>()))
 		.all_with_executor(&mut **tx)
 		.await
-		.map_err(FrameworkError::from)?
-		.into_iter()
-		.filter_map(|source| {
-			let threads = source.metadata.0.get("restricted_threads")?.clone();
-			let threads: Option<BTreeSet<Uuid>> = match serde_json::from_value(threads) {
-				Ok(threads) => threads,
-				Err(error) => return Some(Err(error.into())),
+		.map_err(FrameworkError::from)?;
+	let edit_owners = personal_edit_owner_kinds(&mut **tx, tenant, &sources).await?;
+	let mut restricted = Vec::new();
+	for source in sources {
+		let meta = &source.metadata.0;
+		if let Some(value) = meta.get("restricted_threads") {
+			let Ok(threads) = serde_json::from_value::<Option<BTreeSet<Uuid>>>(value.clone())
+			else {
+				restricted.push((source.id, Restriction::Unrecoverable));
+				continue;
 			};
-			Some(Ok((source.id, threads?)))
-		})
-		.collect()
+			if let Some(threads) = threads {
+				let restriction = if threads.is_empty() {
+					Restriction::Unrecoverable
+				} else {
+					Restriction::Threads(threads)
+				};
+				restricted.push((source.id, restriction));
+				continue;
+			}
+			// Guard legacy subject-owned `memory_edit` rows with
+			// `restricted_threads: null` whose Run had Drive prefix read
+			// dependencies (ADR 0242). Remote-participant edits store the
+			// remote admission ID in `run_id` and intentionally keep
+			// `restricted_threads: null`.
+			if source.scope_kind == "personal"
+				&& source.source_kind == "memory_edit"
+				&& !is_non_subject_personal_edit(&source, &edit_owners)
+			{
+				match parse_optional_uuid_strict(meta.get("run_id")) {
+					Ok(Some(run_id)) => {
+						if run_thread_optional(&mut **tx, tenant, run_id)
+							.await?
+							.is_none()
+						{
+							restricted.push((source.id, Restriction::Unrecoverable));
+						} else if run_has_drive_prefix_dependency(&mut **tx, tenant, run_id).await?
+						{
+							restricted.push((
+								source.id,
+								memory_edit_restriction(&mut **tx, tenant, meta, true).await?,
+							));
+						}
+					}
+					Ok(None) | Err(()) => {
+						restricted.push((source.id, Restriction::Unrecoverable));
+					}
+				}
+			}
+			continue;
+		}
+		if source.scope_kind != "personal" {
+			continue;
+		}
+		if source.source_kind == "memory_edit" {
+			if is_non_subject_personal_edit(&source, &edit_owners) {
+				continue;
+			}
+			if meta.get("publishable") == Some(&Value::Bool(true)) {
+				match parse_optional_uuid_strict(meta.get("run_id")) {
+					Ok(Some(run_id)) => {
+						if run_thread_optional(&mut **tx, tenant, run_id)
+							.await?
+							.is_none()
+						{
+							restricted.push((source.id, Restriction::Unrecoverable));
+						} else if run_has_drive_prefix_dependency(&mut **tx, tenant, run_id).await?
+						{
+							restricted.push((
+								source.id,
+								memory_edit_restriction(&mut **tx, tenant, meta, true).await?,
+							));
+						}
+					}
+					Ok(None) | Err(()) => {
+						restricted.push((source.id, Restriction::Unrecoverable));
+					}
+				}
+				continue;
+			}
+			restricted.push((
+				source.id,
+				memory_edit_restriction(&mut **tx, tenant, meta, false).await?,
+			));
+			continue;
+		}
+		if let Some(origin) = meta.get("origin") {
+			let third_party = origin
+				.get("third_party_restricted")
+				.and_then(Value::as_bool)
+				.or_else(|| meta.get("third_party_restricted").and_then(Value::as_bool));
+			if third_party == Some(false) {
+				continue;
+			}
+			let scope = origin
+				.get("scope")
+				.and_then(|s| serde_json::from_value::<MemoryScope>(s.clone()).ok());
+			match scope {
+				Some(
+					MemoryScope::Tenant
+					| MemoryScope::Node(_)
+					| MemoryScope::Personal(
+						PersonalOwner::Duty { .. } | PersonalOwner::RemoteParticipant { .. },
+					),
+				) => continue,
+				Some(MemoryScope::Personal(PersonalOwner::Subject(subject)))
+					if !subject.is_empty() => {}
+				_ => {
+					// Missing or malformed `origin.scope` must fail closed.
+					restricted.push((source.id, Restriction::Unrecoverable));
+					continue;
+				}
+			}
+			let origin_run = match parse_optional_uuid_strict(origin.get("origin_run_id")) {
+				Ok(run_id) => run_id,
+				Err(()) => {
+					restricted.push((source.id, Restriction::Unrecoverable));
+					continue;
+				}
+			};
+			if source.source_kind == "drive" && origin_run.is_none() {
+				continue;
+			}
+			let mut threads = BTreeSet::new();
+			match parse_optional_uuid_strict(meta.get("thread_id")) {
+				Ok(Some(thread)) => {
+					threads.insert(thread);
+				}
+				Ok(None) => {}
+				Err(()) => {
+					restricted.push((source.id, Restriction::Unrecoverable));
+					continue;
+				}
+			}
+			let mut missing_run = false;
+			if let Some(run_id) = origin_run {
+				if let Some(run_thread_id) = run_thread_optional(&mut **tx, tenant, run_id).await? {
+					threads.insert(run_thread_id);
+					let reads = crate::apps::identity::models::AuthorizationRunRead::for_run(
+						&mut **tx, run_id,
+					)
+					.await?;
+					threads.extend(reads.into_iter().map(|(thread, ..)| thread));
+				} else {
+					missing_run = true;
+				}
+			}
+			restricted.push((
+				source.id,
+				if missing_run || threads.is_empty() {
+					Restriction::Unrecoverable
+				} else {
+					Restriction::Threads(threads)
+				},
+			));
+			continue;
+		}
+		if meta.get("third_party_restricted") == Some(&Value::Bool(true)) {
+			let restriction = match parse_optional_uuid_strict(meta.get("thread_id")) {
+				Ok(Some(thread)) => Restriction::Threads(BTreeSet::from([thread])),
+				Ok(None) | Err(()) => Restriction::Unrecoverable,
+			};
+			restricted.push((source.id, restriction));
+		}
+	}
+	Ok(restricted)
 }
 
 /// The provenance rows of several exact revisions, read in one query.
@@ -933,16 +1332,26 @@ pub(crate) async fn fixed_start(
 		.map(|start| start.0))
 }
 
-/// Fix the start delivery of a grant, an empty one included. It never changes
-/// again. A start that lost against another one has to begin again, because this
-/// transaction already recorded reads that the Run will not get.
+/// Take the gate of a grant for its start and return the delivery that another
+/// start already fixed. The gate comes before the documents in the lock order,
+/// so a start opens it before it reads any.
+pub(crate) async fn open_start(
+	tx: &mut Tx,
+	tenant: &str,
+	grant: Uuid,
+) -> Result<Option<Vec<DeliveredDocument>>> {
+	super::remote_memory_reads::open_gate(tx, grant).await?;
+	fixed_start(tx, tenant, grant).await
+}
+
+/// Fix the start delivery of a grant after [`open_start`], an empty one
+/// included. It never changes again.
 pub(crate) async fn fix_start(
 	tx: &mut Tx,
 	tenant: &str,
 	grant: Uuid,
 	documents: &[DeliveredDocument],
 ) -> Result<()> {
-	super::remote_memory_reads::open_gate(tx, grant).await?;
 	// orm-query-exception: the ORM cannot update a row only while a column is null
 	let fixed = native::query(
 		&Query::update()

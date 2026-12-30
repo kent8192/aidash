@@ -1,5 +1,6 @@
 //! Concrete Marketplace persistence and authority adapters.
 pub(crate) mod announcements;
+pub(crate) mod app_packages;
 pub(crate) mod definitions;
 pub(crate) mod storage;
 

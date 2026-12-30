@@ -1,4 +1,5 @@
 """Verify CI Success aggregate rules and ADR 0264 workflow invariants."""
+import fnmatch
 import importlib.util
 import json
 import os
@@ -21,6 +22,24 @@ SCRIPT = textwrap.dedent(re.search(r"<<'PY'\n(.*?)\n\s*PY\n", JOB, re.DOTALL).gr
 _SCOPE_SPEC = importlib.util.spec_from_file_location("ci_scope", ROOT / "scripts" / "ci_scope.py")
 ci_scope = importlib.util.module_from_spec(_SCOPE_SPEC)
 _SCOPE_SPEC.loader.exec_module(ci_scope)
+
+# Tests of local rigs and one-off tools. No workflow runs them; add new test files to ci.yml instead.
+LOCAL_ONLY_TESTS = {
+    "test_administrator_fixture.py",
+    "test_capability_exposure.py",
+    "test_compose_workloads.py",
+    "test_context_recovery_optimizer.py",
+    "test_home_ledger_drill.py",
+    "test_migration_schema_test.py",
+    "test_provider_tools_schema.py",
+    "test_repair_build.py",
+    "test_rig_monitor.py",
+    "test_rig_preflight.py",
+    "test_rig_report.py",
+    "test_rig_routes.py",
+    "test_stripe_sandbox_spike.py",
+    "test_workload_rotation.py",
+}
 
 
 def run_aggregate(results, *, mode="full", required_jobs=None, develop_desktop_ci="true"):
@@ -127,6 +146,7 @@ class WorkflowInvariantsTests(unittest.TestCase):
         self, script: str, *, live_pr: dict, runs: list[dict], extra_env: dict,
         live_pr_after_listing: dict | None = None,
         run_details: dict | None = None,
+        branch_prs: list | None = None,
         live_pr_after_run_detail: dict | None = None,
     ) -> list[int]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -139,6 +159,7 @@ class WorkflowInvariantsTests(unittest.TestCase):
                 "runs": runs,
                 "live_pr_after_listing": live_pr_after_listing,
                 "run_details": run_details or {},
+                "branch_prs": branch_prs,
                 "live_pr_after_run_detail": live_pr_after_run_detail or {},
             }))
             gh = tmp_path / "gh"
@@ -155,6 +176,15 @@ if "--method" in args and "POST" in args:
     items.append(rid)
     p.write_text(json.dumps(items))
     print("{}")
+elif "/pulls?" in args[-1]:
+    from urllib.parse import urlparse, parse_qs
+    query = parse_qs(urlparse(args[-1]).query)
+    assert query["head"] == ["kent8192:fix/example"]
+    assert query["state"] == ["all"] and int(query["per_page"][0]) >= 2
+    if os.environ.get("RERUN_DURING_LOOKUP"):
+        state["run_details"]["50"] = {**state["runs"][0], "run_attempt": 2}
+        state_path.write_text(json.dumps(state))
+    print(json.dumps(state["branch_prs"]))
 elif "/pulls/" in args[-1]:
     print(json.dumps(state["live_pr"]))
 elif "/actions/runs/" in args[-1]:
@@ -387,6 +417,52 @@ else:
         with self.subTest(case="refresh-before-cancel"):
             self.assertEqual(cancelled, [1001])
 
+    def test_merged_pr_with_empty_run_associations_requires_unique_live_proof(self):
+        lifecycle = (WORKFLOWS / "pr-lifecycle.yml").read_text()
+        script = textwrap.dedent(re.search(r"<<'PY'\n(.*?)\n\s*PY\n", lifecycle, re.DOTALL).group(1))
+        head = {"sha": "1" * 40, "ref": "fix/example", "repo": {"id": 99}}
+        merged = {
+            "number": 42, "state": "closed", "head": head, "base": {"ref": "develop/0.1.0"},
+            "created_at": "2026-12-25T01:00:00Z", "merged_at": "2026-12-25T02:00:00Z",
+            "closed_at": "2026-12-25T02:00:00Z",
+        }
+        env = {
+            "PR_ACTION": "closed", "EVENT_TIMESTAMP": merged["closed_at"],
+            "EVENT_HEAD_SHA": head["sha"], "EVENT_HEAD_REF": head["ref"],
+            "EVENT_BASE_REF": merged["base"]["ref"],
+        }
+        run = {
+            "name": "CI", "path": ".github/workflows/ci.yml", "id": 50, "status": "queued",
+            "event": "pull_request", "head_repository": head["repo"], "head_branch": head["ref"],
+            "head_sha": head["sha"], "run_attempt": 1, "created_at": "2026-12-25T01:30:00Z",
+            "pull_requests": [],
+        }
+        desktop = {**run, "name": "Desktop", "path": ".github/workflows/desktop.yml", "id": 51}
+        cases = [
+            run, desktop, {**run, "id": 52, "head_sha": "2" * 40},
+            {**run, "id": 53, "head_branch": "fix/other"}, {**run, "id": 54, "run_attempt": 2},
+            {**run, "id": 55, "head_repository": {"id": 98}}, {**run, "id": 56, "event": "push"},
+            {**run, "id": 57, "created_at": merged["closed_at"]},
+            {**run, "id": 58, "created_at": "2026-12-25T00:30:00Z"},
+            {**run, "id": 59, "path": ".github/workflows/other.yml"},
+        ]
+        self.assertEqual(self._run_lifecycle_script(
+            script, live_pr=merged, runs=cases, branch_prs=[merged], extra_env=env,
+        ), [50, 51])
+        for changes in (
+            {"branch_prs": []},
+            {"branch_prs": [merged, {**merged, "number": 43}]},
+            {"live_pr": {**merged, "merged_at": None}},
+            {"live_pr": {**merged, "state": "open"}},
+            {"live_pr": {**merged, "head": {**head, "sha": "3" * 40}}},
+            {"run_details": {"50": {**run, "run_attempt": 2}}},
+            {"extra_env": {**env, "RERUN_DURING_LOOKUP": "1"}},
+            {"extra_env": {**env, "PR_ACTION": "edited", "OLD_BASE_REF": "feat/parent"}},
+        ):
+            with self.subTest(changes=changes):
+                args = dict(live_pr=merged, runs=[run], branch_prs=[merged], extra_env=env)
+                self.assertEqual(self._run_lifecycle_script(script, **{**args, **changes}), [])
+
     def test_pr_lifecycle_uses_actual_retarget_webhook_shape(self):
         lifecycle = (WORKFLOWS / "pr-lifecycle.yml").read_text()
         # Payload shape used by GitHub's pull_request.edited event:
@@ -398,11 +474,15 @@ else:
             value = value.get(component, {})
         self.assertEqual(value, "feat/parent")
 
-    def test_server_build_jobs_enforce_swap_post_cache_verify_serial_codegen_and_durable_artifacts(self):
+    def test_server_build_jobs_enforce_swap_post_cache_verify_a_memory_limit_and_durable_artifacts(self):
         for name in ("ci.yml", "desktop.yml", "rust-partition.yml"):
             text = (WORKFLOWS / name).read_text()
             self.assertIn("setup-ci-swap.sh", text, name)
-            self.assertIn('CARGO_BUILD_JOBS: "1"', text, name)
+            # It limits the build's memory. How many compilers may overlap differs per job (ADR 0280).
+            self.assertIn("measure-server-rustc.py", text, name)
+        group = (WORKFLOWS / "rust-group.yml").read_text()
+        self.assertIn("setup-ci-swap.sh", group)
+        self.assertLess(group.index("Swatinem/rust-cache@"), group.index("setup-ci-swap.sh --verify"))
         self.assertNotIn("retention-days: 1", CI_TEXT)
         self.assertIn("restore-server-release.sh", CI_TEXT)
         self.assertIn("restore-rust-partition.sh", (WORKFLOWS / "rust-partition.yml").read_text())
@@ -426,7 +506,7 @@ else:
                     )
                     compile_markers = [
                         body.find(marker, cache_pos)
-                        for marker in ("cargo ", "measure-server-rustc.py", "npm run build", "npm run generate:api")
+                        for marker in ("cargo ", "measure-server-rustc.py", "npm run build", "npm run generate:api", "wasm-build-release.sh")
                         if body.find(marker, cache_pos) != -1
                     ]
                     self.assertTrue(compile_markers, f"{wf_name}:{job_id} expected compile step after cache")
@@ -436,6 +516,17 @@ else:
                         f"{wf_name}:{job_id} must verify post-cache reserve before compiling",
                     )
             self.assertGreater(checked, 0, wf_name)
+
+    def test_every_script_test_runs_in_ci(self):
+        """A test file which no step or script names never fails, so nobody notices that it stopped running."""
+        callers = [*WORKFLOWS.glob("*.yml"), *(ROOT / "scripts").glob("*.sh")]
+        named = set(re.findall(r"test_[\w*]+\.py", "".join(path.read_text() for path in callers)))
+        idle = {
+            path.name
+            for path in (ROOT / "scripts").glob("test_*.py")
+            if not any(fnmatch.fnmatchcase(path.name, pattern) for pattern in named)
+        }
+        self.assertEqual(idle, LOCAL_ONLY_TESTS)
 
     def test_all_external_action_pins_use_full_40_hex_commit_shas(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):

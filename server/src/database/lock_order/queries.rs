@@ -43,6 +43,7 @@ pub(crate) enum GatewayLock {
 		id: String,
 		version: String,
 	},
+	Definitions(std::collections::BTreeSet<(String, String)>),
 	RemoteAdmission {
 		run: Uuid,
 		source: String,
@@ -99,6 +100,10 @@ pub(crate) enum GatewayLock {
 		run: Uuid,
 		limit: i64,
 	},
+	NodeName {
+		tenant: String,
+		node: String,
+	},
 }
 
 /// A gateway lock and whether its caller may have found the row late.
@@ -135,6 +140,11 @@ impl GatewayLock {
 				AuthorizationBundles,
 				LockKey::Text(tenant.clone()),
 				LockMode::Share,
+			)],
+			Self::NodeName { node, .. } => vec![entry(
+				NodeNames,
+				LockKey::Text(node.clone()),
+				LockMode::KeyShare,
 			)],
 			Self::Credential { id, .. } => vec![entry(
 				AuthorizationCredentials,
@@ -179,6 +189,20 @@ impl GatewayLock {
 				LockKey::Text(format!("{id}@{version}")),
 				LockMode::Share,
 			)],
+			Self::Definitions(keys) => {
+				let mut entries: Vec<_> = keys
+					.iter()
+					.map(|(id, version)| {
+						entry(
+							Registry,
+							LockKey::Text(format!("{id}@{version}")),
+							LockMode::Share,
+						)
+					})
+					.collect();
+				entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+				entries
+			}
 			Self::RemoteAdmission { run, .. } => vec![entry(
 				AuthorizationRemoteAdmissions,
 				LockKey::Uuid(*run),
@@ -266,6 +290,15 @@ impl GatewayLock {
 		}
 	}
 
+	/// Match a recorded SQL statement against the same function name used
+	/// to build the production request.
+	#[cfg(test)]
+	pub(crate) fn appears_in(&self, statement: &str) -> bool {
+		let (call, _) = self.sql_call();
+		let (name, _) = call.split_once('(').expect("gateway function call");
+		statement.contains(name)
+	}
+
 	fn sql_call(&self) -> (&'static str, Vec<SimpleExpr>) {
 		match self {
 			Self::Policy(_) => ("public.aidash_lock_policy()", vec![]),
@@ -326,6 +359,10 @@ impl GatewayLock {
 					Expr::value(id.as_str()).into(),
 					Expr::value(version.as_str()).into(),
 				],
+			),
+			Self::Definitions(keys) => (
+				"public.aidash_lock_definitions(?)",
+				vec![Expr::value(serde_json::json!(keys)).into()],
 			),
 			Self::RemoteAdmission { run, source, task } => (
 				"public.aidash_lock_remote_admission(?, ?, ?)",
@@ -437,6 +474,13 @@ impl GatewayLock {
 				"public.aidash_lock_invocation_statuses(?, ?)",
 				vec![Expr::value(*run).into(), Expr::value(*limit).into()],
 			),
+			Self::NodeName { tenant, node } => (
+				"public.aidash_lock_node_name(?, ?)",
+				vec![
+					Expr::value(tenant.as_str()).into(),
+					Expr::value(node.as_str()).into(),
+				],
+			),
 		}
 	}
 }
@@ -471,7 +515,8 @@ fn make_request_fresh(
 		entries,
 		blocking,
 		proof_column: None,
-		record_column,
+		returned_keys: record_column
+			.map(|(resource, mode, column)| super::ReturnedKeys::Uuids(resource, mode, column)),
 		record_true_only,
 		record_if_affected,
 		fresh_insert,
@@ -506,6 +551,15 @@ fn entry_vec(resource: LockResource, keys: Vec<LockKey>, mode: LockMode) -> Vec<
 			mode,
 		})
 		.collect()
+}
+
+/// Run a boolean `public.aidash_lock_*` gateway check inside the rank tracker
+/// with a blocking row lock.
+pub(crate) async fn gateway_found(
+	tx: &mut dyn TransactionExecutor,
+	lock: GatewayLock,
+) -> Result<bool> {
+	found(tx, lock, true).await
 }
 
 /// Run a boolean `public.aidash_lock_*` gateway check inside the rank tracker,
@@ -701,7 +755,10 @@ pub(crate) async fn gateway_rows(
 		let (function, args) = lock.sql_call();
 		gateway_locks::locked_rows(function, args, scalar_column)
 	};
-	let (request, reply) = make_request(entries, behavior.is_none(), None, false, false);
+	let (mut request, reply) = make_request(entries, behavior.is_none(), None, false, false);
+	if matches!(lock, GatewayLock::Definitions(_)) {
+		request.returned_keys = Some(super::ReturnedKeys::Definitions);
+	}
 	let (rows, receipt) =
 		run_scoped_native(request, reply, native::query(&sql).fetch_all(&mut **tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
@@ -1230,7 +1287,7 @@ pub(crate) async fn lock_event_keys(
 	Ok(())
 }
 
-/// Execute a locked `SELECT` decoding all rows via `native::Decode`.
+/// Execute a locked `SELECT` decoding all rows by their column names.
 pub(crate) async fn query_all_as<T>(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
@@ -1241,7 +1298,7 @@ pub(crate) async fn query_all_as<T>(
 	record_column: Option<&'static str>,
 ) -> Result<Vec<T>>
 where
-	T: native::Decode,
+	T: native::Named,
 {
 	let rows = query_all(
 		tx,
@@ -1300,7 +1357,7 @@ where
 	row.map(native::Row::into_model).transpose()
 }
 
-/// Execute a locked `SELECT` decoding at most one row via `native::Decode`.
+/// Execute a locked `SELECT` decoding at most one row by its column names.
 pub(crate) async fn query_optional_as<T>(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
@@ -1310,7 +1367,7 @@ pub(crate) async fn query_optional_as<T>(
 	query: SelectStatement,
 ) -> Result<Option<T>>
 where
-	T: native::Decode,
+	T: native::Named,
 {
 	let row = query_optional(tx, resource, keys, mode, behavior, query, None).await?;
 	row.as_ref().map(|row| T::decode(row, &[])).transpose()
@@ -1350,7 +1407,7 @@ where
 	T::decode(&row, columns)
 }
 
-/// Execute a locked `SELECT` decoding one row via `native::Decode`.
+/// Execute a locked `SELECT` decoding one row by its column names.
 pub(crate) async fn query_one_as<T>(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
@@ -1360,7 +1417,7 @@ pub(crate) async fn query_one_as<T>(
 	query: SelectStatement,
 ) -> Result<T>
 where
-	T: native::Decode,
+	T: native::Named,
 {
 	let row = query_one(tx, resource, keys, mode, behavior, query).await?;
 	T::decode(&row, &[])

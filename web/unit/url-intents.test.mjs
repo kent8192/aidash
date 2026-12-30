@@ -30,7 +30,7 @@ const agent = (bindings) => ({
   id: "reader",
   version: "1.0.0",
   kind: "agent",
-  config: { schema_version: 1, bindings },
+  config: { bindings },
 });
 
 test("an Agent binds page reading directly or through a bundle", () => {

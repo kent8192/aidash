@@ -1,4 +1,6 @@
 //! Append-only Context Journal entries and pre-I/O Compaction Attempts.
+use crate::database::native::Transaction;
+use aidash_domain::context::lifecycle::JournalState;
 use chrono::{DateTime, Utc};
 use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
@@ -130,7 +132,6 @@ impl RunContextJournal {
 		run: Uuid,
 	) -> crate::Result<bool> {
 		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
-		use aidash_domain::context::lifecycle::JournalState;
 		use reinhardt::db::orm::Model;
 		use reinhardt::query::{Expr, ExprTrait, Query};
 		let row = lock_order::late::query_optional(
@@ -159,7 +160,6 @@ impl RunContextJournal {
 		lock: crate::database::lock_order::LockMode,
 	) -> crate::Result<i64> {
 		use crate::database::lock_order::{self, LockKey, LockResource};
-		use aidash_domain::context::lifecycle::JournalState;
 		use reinhardt::db::orm::Model;
 		use reinhardt::query::{Expr, ExprTrait, Query};
 		let row = lock_order::late::query_one(
@@ -185,10 +185,60 @@ impl RunContextJournal {
 	}
 }
 
+/// A single Run detail scope owns this row and the transaction that locked it.
+/// Rolling a savepoint back invalidates the evidence of the SHARE lock.
+pub(crate) struct LockedJournal {
+	run: Uuid,
+	epoch: u64,
+	state: JournalState,
+	pub(crate) kept_notice: bool,
+}
+
+impl LockedJournal {
+	pub(crate) async fn read(tx: &mut Transaction, run: Uuid) -> crate::Result<Option<Self>> {
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		use reinhardt::db::orm::Model;
+		use reinhardt::query::{Expr, ExprTrait, Query};
+		let Some(row) = lock_order::late::query_optional(
+			&mut **tx,
+			LockResource::RunContextJournals,
+			vec![LockKey::Uuid(run)],
+			LockMode::Share,
+			// orm-query-exception: Lock the journal while inspecting its state and saved notice.
+			Query::select()
+				.columns(["journal_state", "provider_activity_summary"])
+				.from(RunContextJournal::table_name())
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.to_owned(),
+		)
+		.await?
+		else {
+			return Ok(None);
+		};
+		Ok(Some(Self {
+			run,
+			epoch: tx.lock_epoch(),
+			state: row.try_get("journal_state")?,
+			kept_notice: row
+				.try_get::<Option<Value>>("provider_activity_summary")?
+				.is_some_and(|summary| summary["memory_notice_received"] == true),
+		}))
+	}
+
+	pub(crate) fn current(&self, tx: &Transaction, run: Uuid) -> bool {
+		self.run == run && self.epoch == tx.lock_epoch()
+	}
+
+	pub(crate) fn removed_state(&self) -> Option<JournalState> {
+		(!matches!(self.state, JournalState::Active | JournalState::Closed)).then_some(self.state)
+	}
+}
+
 impl RunContextEvent {
 	/// Provider activity stays inspectable after compaction removes its projection.
 	pub(crate) async fn provider_activity_page(
-		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		tx: &mut Transaction,
+		journal: Option<&LockedJournal>,
 		run: Uuid,
 		offset: u64,
 	) -> crate::Result<Vec<aidash_domain::tool::provider_tools::Activity>> {
@@ -196,8 +246,14 @@ impl RunContextEvent {
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
-		RunContextJournal::require_events(tx, run, crate::database::lock_order::LockMode::Share)
+		if !journal.is_some_and(|row| row.current(tx, run) && row.removed_state().is_none()) {
+			RunContextJournal::require_events(
+				&mut **tx,
+				run,
+				crate::database::lock_order::LockMode::Share,
+			)
 			.await?;
+		}
 		let (sql, values) = Query::select()
 			.columns([Alias::new("seq"), Alias::new("event")])
 			.from(Alias::new(Self::table_name()))

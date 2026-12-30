@@ -185,7 +185,6 @@ resource "google_container_cluster" "drill" {
   }
   addons_config {
     gke_backup_agent_config { enabled = true }
-    stateful_ha_config { enabled = true }
   }
   depends_on = [google_project_iam_member.backup, google_project_iam_member.nodes]
 }

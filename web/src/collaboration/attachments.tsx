@@ -268,7 +268,13 @@ function ImageDescription({
   );
 }
 
-export function ChannelFiles({ thread }: { thread: string }) {
+export function ChannelFiles({
+  thread,
+  focus,
+}: {
+  thread: string;
+  focus?: string;
+}) {
   const { locale } = useI18n();
   const copy = collaborationCopy[locale];
   const title =
@@ -294,6 +300,17 @@ export function ChannelFiles({ thread }: { thread: string }) {
   return (
     <section className="grid gap-2" aria-label={title}>
       <h3 className="text-[11px] font-medium text-faint">{title}</h3>
+      {focus && (
+        <p
+          className="rounded-md border border-border bg-muted px-2.5 py-1.5 font-mono text-xs text-foreground"
+          data-focused-drive-version={focus}
+          role="status"
+        >
+          {locale === "ja-JP"
+            ? `対象バージョン: ${focus}`
+            : `Selected version: ${focus}`}
+        </p>
+      )}
       {query.isError ? (
         <Alert>{copy.unavailable}</Alert>
       ) : (
@@ -304,11 +321,20 @@ export function ChannelFiles({ thread }: { thread: string }) {
               : "Attachments in loaded channel history."}
           </p>
           <ul className="grid gap-1.5">
-            {files.map((file) => (
-              <li key={file.id} className="min-w-0">
-                <AttachmentCard thread={thread} attachment={file} />
-              </li>
-            ))}
+            {files.map((file) => {
+              const selected = focus === file.id;
+              return (
+                <li
+                  key={file.id}
+                  aria-current={selected ? "true" : undefined}
+                  className={
+                    selected ? "min-w-0 rounded-md ring-2 ring-ring" : "min-w-0"
+                  }
+                >
+                  <AttachmentCard thread={thread} attachment={file} />
+                </li>
+              );
+            })}
           </ul>
           {!query.isPending && files.length === 0 && (
             <p className="text-xs text-faint">{copy.empty}</p>

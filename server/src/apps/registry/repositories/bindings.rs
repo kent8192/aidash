@@ -15,7 +15,10 @@ use aidash_application::{
 };
 use aidash_domain::registry::{
 	Entry,
-	bindings::{QualifiedRef, builtin_agents::optional_tool},
+	bindings::{
+		QualifiedRef,
+		builtin_agents::{self, optional_tool},
+	},
 };
 use aidash_domain::{
 	marketplace::{Installation, Revision, definitions::key},
@@ -433,6 +436,9 @@ pub(crate) async fn check_task_model(
 		return Ok(());
 	}
 	let Some(selection) = selection else {
+		if builtin_agents::runs_without_model(&agent.id, &agent.version) {
+			return Ok(());
+		}
 		return Err(TaskModelRequired.into());
 	};
 	selection.validate().map_err(|error| TaskModelUnusable {
@@ -647,9 +653,10 @@ async fn authorized_mode(
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?)
 			!= definition.digest
 		{
-			return Err(Error::Conflict(
-				"Binding definition changed during admission".into(),
-			));
+			return Err(Error::Conflict(format!(
+				"Binding definition changed during admission: {}@{}",
+				reference.id, reference.version
+			)));
 		}
 	}
 	Ok(snapshot)
@@ -707,7 +714,7 @@ pub(crate) async fn system_definition(
 		.ok_or(crate::Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotVisible,
 		))?;
-	crate::apps::registry::models::transaction_records::definition(
+	crate::apps::registry::models::transaction_records::require_definition(
 		tx,
 		&reference.id,
 		&reference.version,

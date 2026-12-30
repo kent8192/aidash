@@ -42,3 +42,21 @@ fn source_contracts_round_trip_without_added_fields(#[case] encoded: &str) {
 	let source: Source = serde_json::from_value(value.clone()).unwrap();
 	assert_eq!(serde_json::to_value(source).unwrap(), value);
 }
+
+#[test]
+fn switch_waits_and_index_failures_have_separate_recovery() {
+	use SwitchReadiness::*;
+	assert_eq!(SwitchReadiness::observe(true, true), AwaitingConsent);
+	assert_eq!(SwitchReadiness::observe(false, false), AwaitingDrives);
+	assert_eq!(SwitchReadiness::observe(false, true), Ready);
+	assert_eq!(EntryState::reembedded(false), EntryState::Pending);
+	assert_eq!(EntryState::reembedded(true), EntryState::Ready);
+	assert_eq!(
+		IndexFailure::after(9),
+		IndexFailure::Failed { attempts: 10 }
+	);
+	assert_eq!(
+		IndexFailure::after(i32::MAX),
+		IndexFailure::Failed { attempts: i32::MAX }
+	);
+}

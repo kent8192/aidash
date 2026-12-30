@@ -1,6 +1,9 @@
 //! Why a Run waits now, why it last had to try again, and why it ended
 //! (#1848). Each answers one question, so a retry never stands in for the
 //! end of a Run and an end never hides behind the last retry.
+use super::{
+	OutageCadence, RecoveryState, ResumeWait, RunActivity, RunControlState, RunState, WaitingState,
+};
 use crate::deliverable::Completion;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -237,6 +240,82 @@ impl TerminalCause {
 }
 
 impl RunCauses {
+	/// A second Pause can replace the control source without changing the
+	/// diagnostic. Even for a live question the Person text can belong to
+	/// a released pause. Derive it from the typed continuation after resets.
+	pub(super) fn resumed_wait(
+		&self,
+		state: &RunState,
+		recovery: &RecoveryState,
+		egress: bool,
+	) -> ResumeWait {
+		let Some(current) = &self.current_wait else {
+			return ResumeWait::Keep;
+		};
+		let activity = RunActivity::derive(state, recovery, RunControlState::Active, None);
+		if !matches!(activity, RunActivity::Suspended(_)) {
+			return ResumeWait::Clear;
+		}
+		match current.kind {
+			WaitKind::Person | WaitKind::IdentityStatus | WaitKind::AccountSuspended => {}
+			WaitKind::Budget if egress => {}
+			_ => return ResumeWait::Keep,
+		}
+		let (kind, detail) = if let RunState::Waiting(wait) = state {
+			match wait.as_ref() {
+				WaitingState::FailureDelivery { .. } => {
+					(WaitKind::Delivery, "Waiting to deliver the Run failure")
+				}
+				WaitingState::Settle { .. } => (WaitKind::Settle, "Waiting for settlement"),
+				WaitingState::Human { .. } | WaitingState::Reconciliation { .. } => {
+					(WaitKind::Person, "Waiting for an answer")
+				}
+				WaitingState::CompletionReview { .. } => {
+					(WaitKind::Person, "Waiting for completion review")
+				}
+				WaitingState::Approval { .. } => (WaitKind::Person, "Waiting for approval"),
+				WaitingState::Timer { .. } => (WaitKind::Service, "Waiting for a timer"),
+				WaitingState::ExternalAgentAllowance { .. }
+				| WaitingState::Outage {
+					cadence: OutageCadence::PlanAllowance,
+					..
+				} => (WaitKind::PlanAllowance, "Waiting for plan allowance"),
+				WaitingState::Outage {
+					cadence: OutageCadence::Budget,
+					..
+				} => (WaitKind::Budget, "Waiting for budget"),
+				WaitingState::Outage { .. }
+				| WaitingState::Dependencies { .. }
+				| WaitingState::ProfileHold { .. } => (WaitKind::Service, "Waiting for a dependency"),
+				WaitingState::TaskWait { .. } | WaitingState::Operation { .. } => {
+					(WaitKind::ExecutionState, "Waiting for execution progress")
+				}
+			}
+		} else if recovery.placement.is_some() {
+			(WaitKind::PodCapacity, "Waiting for placement capacity")
+		} else {
+			let kind = match self.last_transient_error {
+				Some(TransientError::Provider | TransientError::ProviderThrottle) => {
+					WaitKind::Provider
+				}
+				Some(TransientError::Database) => WaitKind::Database,
+				Some(TransientError::PodCapacity) => WaitKind::PodCapacity,
+				Some(TransientError::ToolEndpoint) => WaitKind::ToolEndpoint,
+				Some(TransientError::Decider) => WaitKind::Decider,
+				Some(TransientError::Node) => WaitKind::Node,
+				Some(TransientError::Service) => WaitKind::Service,
+				Some(TransientError::Semantic) => WaitKind::Semantic,
+				Some(TransientError::Delivery) => WaitKind::Delivery,
+				Some(TransientError::ExecutionState) | None => WaitKind::ExecutionState,
+			};
+			(kind, "Waiting for the scheduled retry")
+		};
+		ResumeWait::Restore(CurrentWait {
+			kind,
+			detail: detail.into(),
+		})
+	}
+
 	/// What a list of Runs shows: the Terminal Cause's kind, without its
 	/// Completion Message.
 	pub fn listed(&self) -> Self {

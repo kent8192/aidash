@@ -6,6 +6,7 @@ use crate::{
 	registry::DefinitionValidation,
 };
 use aidash_domain::ForbiddenReason;
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	generation::{policy::Spec, requests::Request},
 	registry::{EntityRef, Entry},
@@ -72,7 +73,7 @@ pub async fn activate_in(
 	validation: &DefinitionValidation,
 ) -> Result<()> {
 	let job = scope.load(&requested.tenant, requested.id).await?;
-	if job.status != "QUEUED" {
+	if job.status != GenerationStatus::Queued {
 		return Ok(());
 	}
 	if job.expires_at <= scope.now() {
@@ -87,7 +88,12 @@ pub async fn activate_in(
 	if !current.spec.enabled {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
-	let spec: Spec = serde_json::from_value(scope.pinned_policy(&job).await?)?;
+	let mut spec: Spec = serde_json::from_value(scope.pinned_policy(&job).await?)?;
+	// The pinned revision never changes, so it keeps the exposure tools of its day (#2506).
+	aidash_domain::registry::bindings::repin_exposure_tools(
+		scope.node_id(),
+		&mut spec.template.config,
+	);
 	let _config = policy::validate(validation, &spec, &scope.snapshot().bundle)?;
 
 	let snapshot = scope.bindings(&spec.template).await?;
@@ -131,7 +137,7 @@ pub async fn terminal(
 	outside: &mut crate::OutsideTx,
 	repository: &dyn GenerationProvisioning,
 	requested: &Request,
-	status: &str,
+	status: GenerationStatus,
 	reason: &str,
 ) -> Result<()> {
 	for attempt in 1..=crate::subnode_journal::MAX_ATTEMPTS {
@@ -151,7 +157,7 @@ async fn terminal_once(
 	outside: &mut crate::OutsideTx,
 	repository: &dyn GenerationProvisioning,
 	requested: &Request,
-	status: &str,
+	status: GenerationStatus,
 	reason: &str,
 ) -> Result<()> {
 	repository
@@ -161,24 +167,21 @@ async fn terminal_once(
 			Box::new(move |scope, _| {
 				Box::pin(async move {
 					let job = scope.load(&requested.tenant, requested.id).await?;
-					if matches!(
-						job.status.as_str(),
-						"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-					) {
+					if job.active() {
 						// A reconciler may have completed this Run while waiting for the lock.
 						let phase = scope.run_phase(&job).await?;
 						let terminal = match phase.as_deref() {
-							Some("COMPLETED") => Some("COMPLETED"),
-							Some("FAILED") => Some("FAILED"),
-							Some("CANCELLED") => Some("STOPPED"),
+							Some("COMPLETED") => Some(GenerationStatus::Completed),
+							Some("FAILED") => Some(GenerationStatus::Failed),
+							Some("CANCELLED") => Some(GenerationStatus::Stopped),
 							_ => None,
 						};
 						// A generated agent outlives the Run it was generated for while
 						// another chain of the same root person uses it, a Duty included;
 						// its lifetime, when one is set, still ends it (#1012 decision 49).
 						if terminal.is_some()
-							&& status != "EXPIRED"
-							&& job.status == "ACTIVE"
+							&& status != GenerationStatus::Expired
+							&& job.status == GenerationStatus::Active
 							&& scope.in_use(&job).await?
 						{
 							return Ok(());
@@ -200,9 +203,12 @@ async fn terminal_once(
 }
 
 /// Recover a bounded batch while preserving remote-before-local and lock order.
-pub async fn reconcile_remote(repository: &dyn GenerationProvisioning) -> Result<()> {
-	next_pass_if_busy(repository.dispatch_remote().await)?;
-	next_pass_if_busy(repository.reconcile_foreign().await)?;
+pub async fn reconcile_remote(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn GenerationProvisioning,
+) -> Result<()> {
+	next_pass_if_busy(repository.dispatch_remote(outside).await)?;
+	next_pass_if_busy(repository.reconcile_foreign(outside).await)?;
 	Ok(())
 }
 
@@ -211,24 +217,24 @@ pub async fn reconcile_local(
 	repository: &dyn GenerationProvisioning,
 	validation: &DefinitionValidation,
 ) -> Result<usize> {
-	let mut visibility = repository.begin_read().await?;
-	let jobs = visibility.jobs().await?;
+	let mut visibility = repository.begin_read(outside).await?;
+	let jobs = visibility.jobs(outside).await?;
 	let count = jobs.len();
 	for job in jobs {
 		// One unit of work per job (ADR 0153): an Atomic Transaction that
 		// commits mid-pass fails only the job it interrupts.
 		drop(visibility);
-		visibility = repository.begin_read().await?;
+		visibility = repository.begin_read(outside).await?;
 		let result = if job.expires_at <= repository.now() {
 			terminal(
 				outside,
 				repository,
 				&job,
-				"EXPIRED",
+				GenerationStatus::Expired,
 				"generation lifetime elapsed",
 			)
 			.await
-		} else if job.status == "QUEUED" {
+		} else if job.status == GenerationStatus::Queued {
 			match activate(outside, repository, &job, validation).await {
 				Err(Error::NodeUnreachable { node, .. }) => {
 					// Nothing was refused: the job stays queued for the next tick,
@@ -237,18 +243,25 @@ pub async fn reconcile_local(
 					Ok(())
 				}
 				Err(error) if admission_rejected(&error) => {
-					terminal(outside, repository, &job, "FAILED", &error.to_string()).await
+					terminal(
+						outside,
+						repository,
+						&job,
+						GenerationStatus::Failed,
+						&error.to_string(),
+					)
+					.await
 				}
 				result => result,
 			}
-		} else if job.status == "PENDING_APPROVAL" {
+		} else if job.status == GenerationStatus::PendingApproval {
 			// No Run exists before approval, so only its ended Task selects a
 			// pending request: the request is withdrawn (#1408).
 			terminal(
 				outside,
 				repository,
 				&job,
-				"STOPPED",
+				GenerationStatus::Stopped,
 				"its Task ended before approval",
 			)
 			.await
@@ -257,7 +270,7 @@ pub async fn reconcile_local(
 				outside,
 				repository,
 				&job,
-				"FAILED",
+				GenerationStatus::Failed,
 				"run reached terminal state",
 			)
 			.await

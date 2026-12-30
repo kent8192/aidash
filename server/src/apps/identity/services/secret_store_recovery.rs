@@ -50,8 +50,9 @@ async fn recover(
 	let pool = crate::database::native::Pool::from(database.into_postgres().ok_or_else(|| {
 		Error::Internal("the command's database connection is not PostgreSQL".into())
 	})?);
-	let store = Arc::new(PostgresStore::for_recovery(pool.clone(), current, retired).await?);
-	let inventory = store.recovery_inventory().await?;
+	let store =
+		Arc::new(PostgresStore::for_recovery(outside, pool.clone(), current, retired).await?);
+	let inventory = store.recovery_inventory(outside).await?;
 	let lost_pins: BTreeSet<_> = inventory
 		.versions
 		.iter()
@@ -124,7 +125,13 @@ async fn recover(
 		};
 		for row in affected {
 			service
-				.revoke(&row.tenant, row.id, row.revision, "secret-store-recovery")
+				.revoke(
+					outside,
+					&row.tenant,
+					row.id,
+					row.revision,
+					"secret-store-recovery",
+				)
 				.await?;
 		}
 		let plan_service = aidash_application::plan_connections::Service {
@@ -137,10 +144,10 @@ async fn recover(
 		};
 		for (id, _, pinned_lost) in plans {
 			plan_service
-				.mark_unreadable(id, pinned_lost, "secret-store-recovery")
+				.mark_unreadable(outside, id, pinned_lost, "secret-store-recovery")
 				.await?;
 		}
-		store.remove_unavailable(&inventory).await?;
+		store.remove_unavailable(outside, &inventory).await?;
 	}
 	Ok(counts)
 }

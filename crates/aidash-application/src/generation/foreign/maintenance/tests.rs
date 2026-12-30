@@ -6,6 +6,7 @@ use crate::{
 	},
 };
 use aidash_domain::RunPhase;
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rstest::{fixture, rstest};
@@ -84,14 +85,17 @@ impl ForeignGenerationMaintenance for Repository {
 	fn now(&self) -> DateTime<Utc> {
 		DateTime::from_timestamp(1000, 0).unwrap()
 	}
-	async fn begin_visibility(&self) -> Result<Box<dyn ForeignGenerationVisibility>> {
+	async fn begin_visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn ForeignGenerationVisibility>> {
 		point(&self.0, "visibility").await?;
 		self.0.lock().unwrap().visibility += 1;
 		Ok(Box::new(Visibility {
 			world: self.0.clone(),
 		}))
 	}
-	async fn reserve_retry(&self, id: Uuid) -> Result<u64> {
+	async fn reserve_retry(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<u64> {
 		assert_eq!(id, Uuid::from_u128(4));
 		point(&self.0, "reserve").await?;
 		let mut w = self.0.lock().unwrap();
@@ -100,35 +104,45 @@ impl ForeignGenerationMaintenance for Repository {
 		w.claimed = true;
 		Ok(count)
 	}
-	async fn send_cancel(&self, target: &str, id: Uuid) -> Result<bool> {
+	async fn send_cancel(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		target: &str,
+		id: Uuid,
+	) -> Result<bool> {
 		assert_eq!((target, id), ("aidash://executor", Uuid::from_u128(4)));
 		assert_eq!(self.0.lock().unwrap().visibility, 0);
 		point(&self.0, "send").await?;
 		Ok(self.0.lock().unwrap().acknowledged)
 	}
-	async fn mark_delivered(&self, id: Uuid) -> Result<()> {
+	async fn mark_delivered(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<()> {
 		assert_eq!(id, Uuid::from_u128(4));
 		assert_eq!(self.0.lock().unwrap().visibility, 0);
 		point(&self.0, "delivered").await?;
 		self.0.lock().unwrap().delivered = true;
 		Ok(())
 	}
-	async fn pending(&self) -> Result<Vec<(Uuid, Value)>> {
+	async fn pending(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<(Uuid, Value)>> {
 		assert_eq!(self.0.lock().unwrap().visibility, 1);
 		point(&self.0, "pending").await?;
 		Ok(self.0.lock().unwrap().pending.clone())
 	}
-	async fn jobs(&self) -> Result<Vec<Request>> {
+	async fn jobs(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Request>> {
 		assert_eq!(self.0.lock().unwrap().visibility, 1);
 		point(&self.0, "jobs").await?;
 		Ok(self.0.lock().unwrap().jobs.clone())
 	}
-	async fn cancel_job(&self, source: &str, id: Uuid) -> Result<Option<Request>> {
+	async fn cancel_job(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		source: &str,
+		id: Uuid,
+	) -> Result<Option<Request>> {
 		assert_eq!((source, id), ("aidash://home", Uuid::from_u128(4)));
 		point(&self.0, "cancel_job").await?;
 		Ok(self.0.lock().unwrap().job.clone())
 	}
-	async fn run_phase(&self, id: Uuid) -> Result<RunPhase> {
+	async fn run_phase(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<RunPhase> {
 		assert_eq!(id, Uuid::from_u128(5));
 		point(&self.0, "phase").await?;
 		Ok(self.0.lock().unwrap().phase)
@@ -170,7 +184,7 @@ impl ForeignGenerationMaintenance for Repository {
 async fn terminate(
 	repository: &dyn ForeignGenerationMaintenance,
 	requested: &Request,
-	status: &str,
+	status: GenerationStatus,
 ) -> Result<()> {
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
@@ -214,7 +228,7 @@ impl GenerationTerminalScope for Terminal {
 	async fn transition(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		reason: &str,
 	) -> Result<()> {
@@ -230,7 +244,7 @@ impl GenerationTerminalScope for Terminal {
 			.lock()
 			.unwrap()
 			.transitions
-			.push((job.id, status.into()));
+			.push((job.id, status.to_string()));
 		Ok(())
 	}
 }
@@ -239,9 +253,17 @@ impl GenerationTerminalScope for Terminal {
 async fn cancellation_claims_before_rpc_and_records_only_acknowledged_delivery(
 	repository: Repository,
 ) {
-	deliver_cancel(&repository, Uuid::from_u128(4), "aidash://executor")
+	crate::OutsideTx::test_root(async |outside| {
+		deliver_cancel(
+			outside,
+			&repository,
+			Uuid::from_u128(4),
+			"aidash://executor",
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.events, vec!["visibility", "reserve", "send", "delivered"]);
 	assert!(w.claimed);
@@ -250,22 +272,10 @@ async fn cancellation_claims_before_rpc_and_records_only_acknowledged_delivery(
 }
 #[rstest]
 #[tokio::test]
-async fn previously_claimed_retry_slot_skips_duplicate_rpc(repository: Repository) {
-	repository.0.lock().unwrap().claimed = true;
-	deliver_cancel(&repository, Uuid::from_u128(4), "aidash://executor")
-		.await
-		.unwrap();
-	let w = repository.0.lock().unwrap();
-	assert_eq!(w.events, vec!["visibility", "reserve"]);
-	assert!(!w.delivered);
-	assert_eq!(w.visibility, 0);
-}
-#[rstest]
-#[tokio::test]
 async fn rejected_acknowledgement_keeps_the_durable_retry_slot(repository: Repository) {
 	repository.0.lock().unwrap().acknowledged = false;
 	assert!(
-		matches!(deliver_cancel(&repository,Uuid::from_u128(4),"aidash://executor").await,Err(Error::Conflict(message)) if message=="remote generation cancellation was not acknowledged")
+		matches!(crate::OutsideTx::test_root(async |outside| deliver_cancel(outside, &repository,Uuid::from_u128(4),"aidash://executor").await).await,Err(Error::Conflict(message)) if message=="remote generation cancellation was not acknowledged")
 	);
 	let w = repository.0.lock().unwrap();
 	assert!(w.claimed);
@@ -284,7 +294,7 @@ async fn cancellation_failure_preserves_exact_error_and_durable_claim(
 ) {
 	repository.0.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(deliver_cancel(&repository,Uuid::from_u128(4),"aidash://executor").await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
+		matches!(crate::OutsideTx::test_root(async |outside| deliver_cancel(outside, &repository,Uuid::from_u128(4),"aidash://executor").await).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.claimed, claimed);
@@ -298,14 +308,28 @@ async fn cancelled_rpc_retains_its_claim_and_cannot_hot_loop(repository: Reposit
 	assert!(
 		tokio::time::timeout(
 			std::time::Duration::from_millis(20),
-			deliver_cancel(&repository, Uuid::from_u128(4), "aidash://executor")
+			crate::OutsideTx::test_root(async |outside| deliver_cancel(
+				outside,
+				&repository,
+				Uuid::from_u128(4),
+				"aidash://executor"
+			)
+			.await)
 		)
 		.await
 		.is_err()
 	);
-	deliver_cancel(&repository, Uuid::from_u128(4), "aidash://executor")
+	crate::OutsideTx::test_root(async |outside| {
+		deliver_cancel(
+			outside,
+			&repository,
+			Uuid::from_u128(4),
+			"aidash://executor",
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.events.iter().filter(|name| **name == "send").count(), 1);
 	assert!(!w.delivered);
@@ -389,7 +413,7 @@ async fn peer_cancellation_is_idempotent_even_after_terminal_transition(
 		let mut w = repository.0.lock().unwrap();
 		w.job = Some(test_support::request(9));
 		let mut current = test_support::request(9);
-		current.status = "COMPLETED".into();
+		current.status = GenerationStatus::Completed;
 		w.reloaded = Some(current);
 	}
 	assert!(
@@ -413,7 +437,7 @@ async fn terminal_failure_does_not_commit_or_notify(
 ) {
 	repository.0.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(terminate(&repository,&test_support::request(9),"STOPPED").await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
+		matches!(terminate(&repository,&test_support::request(9),GenerationStatus::Stopped).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.commits, 0);

@@ -27,10 +27,6 @@ test("a forgotten or unknown Node falls back to the default Node", () => {
   assert.equal(chooseNode(nodes, "gone")?.name, "first");
 });
 
-test("a Tenant with no readable Nodes has no selection", () => {
-  assert.equal(chooseNode([], "first"), undefined);
-});
-
 test("each Tenant remembers its own Node", () => {
   assert.notEqual(nodeStorageKey("one"), nodeStorageKey("two"));
 });

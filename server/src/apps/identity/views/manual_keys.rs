@@ -18,11 +18,22 @@ pub async fn registration_status(
 	Path((tenant, node)): Path<(String, String)>,
 	Query(selector): Query<RegistrationKeySelector>,
 ) -> ViewResult<Response> {
-	crate::http::json(
-		service
-			.registration(actor, origin, tenant, node, selector.source_node, None)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.registration(
+					outside,
+					actor,
+					origin,
+					tenant,
+					node,
+					selector.source_node,
+					None,
+				)
+				.await,
+		)
+	}))
+	.await
 }
 #[post(
 	"/api/tenants/{tenant}/nodes/{node}/registration-keys",
@@ -36,10 +47,13 @@ pub async fn registration_change(
 	Path((tenant, node)): Path<(String, String)>,
 	Json(input): Json<RegistrationKeyChange>,
 ) -> ViewResult<Response> {
-	let (source, change) = input.into_parts();
-	crate::http::json(
-		service
-			.registration(actor, origin, tenant, node, source, Some(change))
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		let (source, change) = input.into_parts();
+		crate::http::json(
+			service
+				.registration(outside, actor, origin, tenant, node, source, Some(change))
+				.await,
+		)
+	}))
+	.await
 }

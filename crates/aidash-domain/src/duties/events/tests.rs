@@ -421,3 +421,30 @@ fn data_change_trigger_validates_and_formats_event_description() {
 	assert_eq!(parsed["event_id"], event_id.to_string());
 	assert_eq!(parsed["payload"]["version"], 2);
 }
+
+/// The Router reads which work ended and how; a long answer is cut and says
+/// so (#1659).
+#[rstest]
+#[case("done".to_owned(), "done".chars().count(), false)]
+#[case("x".repeat(crate::duties::scripts::MAX_ROUTED_TEXT + 1), crate::duties::scripts::MAX_ROUTED_TEXT, true)]
+fn a_conductor_result_names_its_work_and_key(
+	#[case] answer: String,
+	#[case] kept: usize,
+	#[case] truncated: bool,
+) {
+	let payload = ConductorResult {
+		task_id: Uuid::from_u128(1),
+		thread_id: Uuid::from_u128(2),
+		key: Some("inv-7"),
+		goal: Some("The invoice matches."),
+		status: super::super::TickStatus::Completed,
+		result: Some(&answer),
+		error: None,
+	}
+	.payload();
+	assert_eq!(payload["key"], "inv-7");
+	assert_eq!(payload["status"], "completed");
+	assert_eq!(payload["result"].as_str().unwrap().chars().count(), kept);
+	assert_eq!(payload["truncated"], truncated);
+	assert_eq!(payload["error"], Value::Null);
+}

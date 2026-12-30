@@ -79,4 +79,7 @@ pub struct Task {
 	pub abandoned_by_attempt_id: Option<Uuid>,
 	#[field(auto_now_add = true)]
 	pub created_at: DateTime<Utc>,
+	/// Set by the database. Older Tasks keep NULL until their first change after the upgrade.
+	#[field(null = true)]
+	pub updated_at: Option<DateTime<Utc>>,
 }

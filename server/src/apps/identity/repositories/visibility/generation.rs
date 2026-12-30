@@ -1,5 +1,4 @@
 //! Native generation disclosure borrows the same ORM transaction and policy state.
-use super::NativeReads;
 use crate::apps::identity::services::access::NativeAccess;
 use aidash_application::{Result, ports::generation::visibility::GenerationVisibility};
 use aidash_domain::{Task, policy::Resource};
@@ -30,9 +29,7 @@ impl GenerationVisibility for NativeGeneration<'_> {
 	}
 	async fn person_visible_task(&mut self, task: &Task) -> Result<bool> {
 		aidash_application::authorization::visibility::resources::person_visible_task(
-			&mut NativeReads {
-				access: self.access,
-			},
+			&mut crate::bootstrap::native_run_visibility_scope(self.access),
 			task,
 		)
 		.await

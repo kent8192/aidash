@@ -1,6 +1,7 @@
 //! A Tenant decides its own policy, Subject Credentials and Peer Mappings
 //! through its members' Mappings, without a Deployment Administrator (#363).
 use super::*;
+use aidash_server::database::test_root;
 
 /// A Tenant created by alice, who administers it, with bob as a member.
 struct Team {
@@ -1151,7 +1152,7 @@ async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_nex
 		let entry = aidash_server::apps::registry::models::Definition::build()
 			.tenant(team.tenant.clone()).id("private-model").version("1.0.0")
 			.kind(serde_json::from_value(json!("model"))?)
-			.metadata(Json(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Private model"},"description":{"en":"Keyless policy fixture"},"config":{"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://keyless.example/v1","context_window":8192,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{}}}))).finish();
+			.metadata(Json(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Private model"},"description":{"en":"Keyless policy fixture"},"config":{"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://keyless.example/v1","context_window":8192,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{}}}))).pre_0138_metadata(None).finish();
 		aidash_server::apps::registry::models::Definition::objects().insert_with_executor(tx, &entry).await.map_err(reinhardt::core::exception::Error::from)?;
 		Ok(())
 	}).await.unwrap();
@@ -1990,11 +1991,17 @@ async fn execution_settings_set_the_lease_recovery_limit(
 		)
 		.await;
 	assert_eq!(status, 409, "{stale}");
-	t.d.federation
-		.registry
-		.seed(&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap())
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		t.d.federation
+			.registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let (status, read) =
 		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
 			.await;
@@ -2054,11 +2061,17 @@ async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseed
 				saved["disabled_preinstalled_tools"],
 				json!(["aidash.memory_lookup"])
 			);
-			t.d.federation
-				.registry
-				.seed(&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap())
-				.await
-				.unwrap();
+			aidash_server::database::test_root(async |outside| {
+				t.d.federation
+					.registry
+					.seed(
+						outside,
+						&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap(),
+					)
+					.await
+			})
+			.await
+			.unwrap();
 		}
 		for (path, expected) in [
 			(list, lookup_status),
@@ -2501,7 +2514,10 @@ async fn configurator_context(
 		.bind(Uuid::new_v4()).bind(format!("{ID}@{VERSION}")).bind(thread).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
-	let run = f.store.run(&scope, id).await.unwrap();
+	let run =
+		aidash_server::database::test_root(async |outside| f.store.run(outside, &scope, id).await)
+			.await
+			.unwrap();
 	ToolContext {
 		home: Home::new(f.clone(), run.clone()),
 		store: f.store.clone(),
@@ -2557,7 +2573,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});
-	f.registry.register(&tenant, entry).await.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, entry).await;
 	let (status, approval) = t
 		.alice(
 			"POST",
@@ -2591,10 +2607,10 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			let finished = tokio::time::timeout(std::time::Duration::from_secs(120), async {
 				let mut decided = None;
 				loop {
-					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+					let current = aidash_server::database::test_root(async |outside| f.store.run(outside, &TEST_FIXTURE, run).await).await.unwrap();
 					if (name == "goal_propose" && current.recovery.team_wait)
 						|| current.context.events().any(|event| {
-							matches!(event, ContextEvent::Tool { call, .. } if call.name == name)
+							matches!(event, ContextEvent::Tool { call, .. } if call.name == name || call.id == name)
 						})
 					{
 						return current;
@@ -2628,7 +2644,11 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			match finished {
 				Ok(run) => run,
 				Err(_) => {
-					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+					let current = aidash_server::database::test_root(async |outside| {
+						f.store.run(outside, &TEST_FIXTURE, run).await
+					})
+					.await
+					.unwrap();
 					let last = current
 						.context
 						.events()
@@ -2650,14 +2670,14 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		}
 	};
 	let root: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
-	let conductor = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == root)
-		.expect("the Configure Tenant route admits a Conductor");
+	let conductor = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == root)
+	.expect("the Configure Tenant route admits a Conductor");
 	let member = advance_call(conductor.id, "goal_propose")
 		.await
 		.recovery
@@ -2665,14 +2685,14 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.first()
 		.copied()
 		.expect("the Conductor hands the Goal to the Configurator");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == member)
-		.expect("the handed-off Configurator Run");
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == member)
+	.expect("the handed-off Configurator Run");
 	assert_eq!(run.agent_id, ID);
 	let (status, review) = t
 		.alice(
@@ -2731,39 +2751,72 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.collect();
 	// The member already holds its team notice as an input; the batch includes
 	// it, or the harness would judge the batch stale and infer again (#1384).
-	let notice = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.map_or(0, |input| input.seq);
-	let pending = common::tool_pending(
-		json!({"response":{"tool_calls":tool_calls},"included_input_seq":notice}),
-	);
-	let mut tx = f
-		.store
-		.pool
-		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+	let notice =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()
+			.last()
+			.map_or(0, |input| input.seq);
+	// `epoch` numbers the model response the calls stand for. It is part of the
+	// idempotency key of each call.
+	let stage = async |epoch: i64,
+	                   tool_calls: Vec<Value>,
+	                   exposure: &aidash_domain::exposure::ExposureState| {
+		let pending = common::tool_pending(
+			json!({"response":{"tool_calls":tool_calls},"response_epoch":epoch,"included_input_seq":notice}),
+		);
+		let exposure = serde_json::to_value(exposure).unwrap();
+		let mut tx = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "TOOL_CALL")
+					.value(Alias::new("pending"), pending)
+					.value_expr(
+						Alias::new("context"),
+						Expr::cust_with_values(
+							"jsonb_set(context, '{exposure}', ?)",
+							[Expr::value(exposure)],
+						),
+					)
+					.value(Alias::new("observed_input_seq"), notice)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+			},
+		)
 		.await
 		.unwrap();
-	aidash_server::database::lock_order::execute_update_for_mode(
-		tx.as_mut(),
-		aidash_server::database::lock_order::LockResource::TaskExecutions,
-		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
-		aidash_server::database::lock_order::LockMode::Update,
-		true,
-		|update| {
-			update
-				.value(Alias::new("phase"), "TOOL_CALL")
-				.value(Alias::new("pending"), pending)
-				.value(Alias::new("observed_input_seq"), notice)
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
-		},
+		tx.commit().await.unwrap();
+	};
+	// These two Bindings are deferred: a call needs a Load from an earlier
+	// response, which the next inference would apply.
+	stage(
+		100,
+		vec![
+			json!({"id":"load-catalog","name":"capability_load","arguments":{"alias":"aidash_api_catalog"}}),
+			json!({"id":"load-instructions","name":"capability_load","arguments":{"alias":"tenant_instructions_set"}}),
+		],
+		&run.context.exposure,
 	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
+	.await;
+	advance_call(run.id, "load-catalog").await;
+	let mut exposure = advance_call(run.id, "load-instructions")
+		.await
+		.context
+		.exposure
+		.clone();
+	exposure.activate();
+	assert_eq!(exposure.loaded.len(), 2, "{exposure:?}");
+	stage(101, tool_calls, &exposure).await;
 	for (name, _, field, expected) in calls {
 		let current = advance_call(run.id, name).await;
 		let result = current
@@ -2817,7 +2870,7 @@ async fn configurator_typed_tools_act_through_the_root_mapping(
 ) {
 	use aidash_server::tool::builtins;
 	let mut t = Team::new(runtime).await;
-	crate::personal_credentials::configure(&mut t.d.federation).await;
+	super::super::personal_credentials::configure(&mut t.d.federation).await;
 	t.d.app = common::application(t.d.federation.clone()).await;
 	let (status, refused) =
 		t.d.as_person(
@@ -3228,12 +3281,116 @@ async fn configurator_limits_and_refusals_agree_for_a_restricted_tenant(
 	t.finish().await;
 }
 
+/// The Configurator adds a webhook, but no answer it reads holds the signing
+/// secret. The webhook refuses requests until a person issues one (#1675).
+async fn webhook_secret_stays_with_the_person(
+	t: &Team,
+	context: &aidash_server::tool::ToolContext,
+	duty: &str,
+) {
+	let tools = aidash_server::tool::builtins();
+	let api = async |method: &str, path: String, body: Value| {
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["aidash_api"]
+					.invoke(
+						outside,
+						context,
+						json!({"method": method, "path": path.clone(), "body": body.clone()}),
+						&format!("{method} {path}"),
+					)
+					.await
+			},
+		))
+		.await
+	};
+	let send = async |url: &str, secret: &str| {
+		use hmac::{Hmac, Mac};
+		let body = br#"{"result":"failed"}"#;
+		let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+		mac.update(body);
+		let tag: String = mac
+			.finalize()
+			.into_bytes()
+			.iter()
+			.map(|byte| format!("{byte:02x}"))
+			.collect();
+		let path = &url[url.find("/hooks/duties/").expect("a webhook URL")..];
+		t.d.app
+			.api_http
+			.request("POST".parse().unwrap(), path)
+			.header("X-Hub-Signature-256", format!("sha256={tag}"))
+			.body(bytes::Bytes::from_static(body))
+			.send()
+			.await
+			.unwrap()
+			.status_code()
+	};
+	let triggers = format!("/api/duties/{duty}/triggers");
+	let webhook = async || {
+		let (status, listed) =
+			t.d.as_person(
+				&t.alice,
+				"GET",
+				&triggers,
+				Some(&t.alice_context),
+				Value::Null,
+			)
+			.await;
+		assert_eq!(status, 200, "{listed}");
+		listed
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|row| row["kind"] == "webhook")
+			.cloned()
+			.expect("the webhook is listed")
+	};
+
+	let created = api("POST", triggers.clone(), json!({"kind": "webhook"}))
+		.await
+		.unwrap();
+	assert_eq!(created["secret"], Value::Null);
+	assert_eq!(created["secret_issued"], false);
+	let url = created["url"].as_str().unwrap();
+	assert_eq!(webhook().await["secret_issued"], false);
+	assert_eq!(send(url, "").await, 404);
+
+	let replace = format!(
+		"{triggers}/{}/replace-secret",
+		created["id"].as_str().unwrap()
+	);
+	assert!(
+		api("POST", replace.clone(), Value::Null).await.is_err(),
+		"the Configurator cannot issue the secret"
+	);
+	assert_eq!(webhook().await["secret_issued"], false);
+
+	let (status, issued) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			&replace,
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{issued}");
+	let listed = webhook().await;
+	assert_eq!(listed["secret_issued"], true);
+	assert_eq!(listed["secret"], Value::Null);
+	assert_eq!(send(url, issued["secret"].as_str().unwrap()).await, 200);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
-	let t = Team::new(runtime).await;
+	let mut t = Team::new(runtime).await;
+	common::configure_webhook_store(&mut t.d.federation).await;
+	t.d.app = common::application(t.d.federation.clone()).await;
 	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
 	let tools = aidash_server::tool::builtins();
 	let configure = &tools["scratch_space_configure"];
@@ -3484,6 +3641,7 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	assert_eq!(found["node"], t.node);
 	assert_eq!(found["topic"], "deployments");
 	assert_eq!(found["while_busy"], "latest_per_key");
+	webhook_secret_stays_with_the_person(&t, &context, duty_id).await;
 	let duty_thread =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -3535,9 +3693,12 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 }
 
 #[rstest::rstest]
+#[case::default_members(false)]
+#[case::no_groups(true)]
 #[tokio::test]
 async fn configurator_approval_covers_agent_and_tool(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] empty_groups: bool,
 ) {
 	let t = Team::new(runtime).await;
 	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
@@ -3566,7 +3727,10 @@ async fn configurator_approval_covers_agent_and_tool(
 		.await
 		.unwrap();
 	}
-	let input = json!({"node":t.node,"entry":{"id":"review-agent","version":"1.0.0"}});
+	let mut input = json!({"node":t.node,"entry":{"id":"review-agent","version":"1.0.0"}});
+	if empty_groups {
+		input["root_groups"] = json!([]);
+	}
 	let member = configurator_context(&t, &t.bob, &t.bob_context).await;
 	let refused =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -3629,6 +3793,31 @@ async fn configurator_approval_covers_agent_and_tool(
 		.await
 		.unwrap();
 	assert_eq!(repeat["approved"]["bindings"], json!([]));
+	assert_eq!(repeat["ready"], true, "{repeat}");
+	for result in [&approved, &repeat] {
+		if empty_groups {
+			let notice = result["root_group_notice"].as_str().unwrap();
+			assert!(notice.contains("no groups"), "{notice}");
+			assert!(notice.contains("existing"), "{notice}");
+		} else {
+			assert!(result.get("root_group_notice").is_none(), "{result}");
+		}
+	}
+
+	let (status, policy) = t.alice("GET", "", Value::Null).await;
+	assert_eq!(status, 200, "{policy}");
+	let address =
+		t.d.federation
+			.config
+			.deployment
+			.node(aidash_domain::nodes::NodeName::parse(&t.node).unwrap());
+	let subject = aidash_domain::qualified_agent(&address, "review-agent", "1.0.0");
+	let expected = if empty_groups {
+		json!([])
+	} else {
+		json!(["members"])
+	};
+	assert_eq!(policy["bundle"]["subjects"][&subject]["groups"], expected);
 	t.finish().await;
 }
 
@@ -3688,7 +3877,11 @@ async fn tenant_admin_cannot_issue_credentials_for_builtin_agent_subjects(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
 	let t = Team::new(runtime).await;
-	for id in aidash_domain::registry::bindings::builtin_agents::IDS {
+	for id in aidash_domain::registry::bindings::builtin_agents::IDS
+		.into_iter()
+		.chain(std::iter::once(
+			aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID,
+		)) {
 		let subject = format!("aidash://{}/agents/{id}@1.0.0", t.node);
 		let (status, body) = t
 			.alice("POST", "/credentials", json!({"subject": subject}))
@@ -3725,7 +3918,7 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});
-	f.registry.register(&tenant, entry.clone()).await.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, entry.clone()).await;
 	let (status, approval) = t
 		.alice(
 			"POST",
@@ -3773,7 +3966,7 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	let context = t.d.context(&t.bob, other).await;
 	let node = t.d.nodes_of(&t.bob, &context, other).await[0]["name"].clone();
 	let other_tenant = aidash_domain::tenancy::TenantName::new(other).unwrap();
-	f.registry.register(&other_tenant, entry).await.unwrap();
+	crate::common::register_entry(&f.registry, &other_tenant, entry).await;
 	let (status, approval) =
 		t.d.as_person(
 			&t.bob,
@@ -3803,17 +3996,14 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	// which pins the conducted requester. The Configurator's own Run is created
 	// on handoff and pins `Position::TenantConfigurator`; `role_prompts` covers
 	// that position directly.
-	let run =
-		t.d.federation
-			.store
-			.runs(&scope)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| {
-				run.thread_id == thread_id && run.agent_id == aidash_domain::tool::conductor::ID
-			})
-			.expect("configurator conductor run");
+	let run = aidash_server::database::test_root(async |outside| {
+		t.d.federation.store.runs(outside, &scope).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.thread_id == thread_id && run.agent_id == aidash_domain::tool::conductor::ID)
+	.expect("configurator conductor run");
 	assert_eq!(
 		run.context.role_prompt,
 		Some(Pinned::new(
@@ -3822,6 +4012,673 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 		))
 	);
 	t.finish().await;
+}
+
+/// Run the Configurator routes with a separate worker login and reload the
+/// settings through the server connection (#2285).
+#[rstest::rstest]
+#[tokio::test]
+async fn configurator_executes_tenant_settings_and_overview_under_aidash_worker(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_server::{
+		federation::{Federation, Home},
+		registry::{Entry, Registry},
+		store::Store,
+		tool::{ToolContext, builtins},
+	};
+	use reinhardt::Injectable;
+
+	let t = Box::pin(Team::new(runtime)).await;
+	let server_f = Federation::inject(&t.d.app.context).await.unwrap();
+	let tenant_name = aidash_domain::tenancy::TenantName::new(&t.tenant).unwrap();
+	let model_entry: Entry = serde_json::from_value(json!({
+		"id":"worker-config-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Worker config model"},"description":{"en":"Fixture model"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1",
+			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	}))
+	.unwrap();
+	crate::common::register_entry(&server_f.registry, &tenant_name, model_entry).await;
+
+	let seeded = Box::pin(configurator_context(&t, &t.alice, &t.alice_context)).await;
+	let worker_url = common::with_login(&t.d.url, "aidash_worker");
+	let worker_pool = aidash_server::database::runtime::connect(&worker_url, 10)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap();
+	assert_eq!(
+		sqlx::query_scalar::<_, String>("SELECT current_user::text")
+			.fetch_one(&worker_pool)
+			.await
+			.unwrap(),
+		"aidash_worker"
+	);
+	let mut worker_store = Store::from_pool(worker_pool, server_f.config.deployment.clone())
+		.await
+		.unwrap()
+		.with_dashboard_policy(server_f.config.dashboard_policy())
+		.with_cache_salt(server_f.store.cache_salt.clone())
+		.with_data_protection_floor(server_f.store.data_protection_floor)
+		.with_offering(server_f.store.offering);
+	worker_store.capabilities = server_f.store.capabilities.clone();
+	worker_store.keyless = server_f.store.keyless.clone();
+	worker_store.schedule_tier = server_f.config.tier_limits.clone();
+	let worker_registry =
+		Registry::new(worker_store.pool.clone(), &worker_store.deployment).unwrap();
+	let mut worker_raw = server_f.clone();
+	worker_raw.config.database_url = worker_url;
+	worker_raw.store = worker_store;
+	worker_raw.registry = worker_registry;
+	super::super::personal_credentials::configure(&mut worker_raw).await;
+	let oauth = Arc::new(aidash_integrations::oauth::McpOAuth::for_test().unwrap());
+	aidash_server::bootstrap::configure_oauth_connections(
+		&mut worker_raw.store,
+		Some((oauth.clone(), oauth)),
+		&serde_json::from_value(json!({})).unwrap(),
+		aidash_server::bootstrap::ProcessRole::Worker,
+	)
+	.unwrap();
+	let worker_app = common::application(worker_raw).await;
+	let worker_f = Federation::inject(&worker_app.context).await.unwrap();
+	let context = ToolContext {
+		home: Home::new(worker_f.clone(), seeded.run.clone()),
+		store: worker_f.store.clone(),
+		run: seeded.run,
+		scope: seeded.scope,
+	};
+
+	let tools = builtins();
+	let invoke = |tool: &'static str, args: Value, key: &'static str| {
+		let context = &context;
+		let tools = &tools;
+		Box::pin(async move {
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| tools[tool].invoke(outside, context, args, key).await,
+			))
+			.await
+		})
+	};
+
+	let overview = invoke("tenant_overview", json!({}), "overview-initial")
+		.await
+		.unwrap();
+	let help = overview["configurator"]["agent_groups"].as_str().unwrap();
+	for term in [
+		"root_groups",
+		"catalog_approve",
+		"members",
+		"assignable",
+		"no groups",
+	] {
+		assert!(help.contains(term), "Missing {term} in {help}");
+	}
+	for section in [
+		"nodes",
+		"members",
+		"catalog",
+		"connections",
+		"providers",
+		"budgets",
+		"approval",
+	] {
+		assert!(
+			overview
+				.get(section)
+				.is_some_and(|value| value.get("error").is_none()),
+			"tenant_overview.{section} failed under aidash_worker: {}",
+			overview[section]
+		);
+	}
+	assert!(
+		overview["members"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|member| member["subject"] == "owner")
+	);
+
+	let model_ref = json!({"id":"worker-config-model","version":"1.0.0"});
+	for (setting, body) in [
+		(
+			"conductor-model",
+			json!({"task_model": {"model": model_ref}}),
+		),
+		("goal-judge-model", json!({"model": model_ref})),
+		("time-zone", json!({"time_zone": "Asia/Tokyo"})),
+		("label", json!({"label": "Worker Configured"})),
+		("credential-maximum", json!({"seconds": 7200})),
+	] {
+		invoke(
+			"aidash_api",
+			json!({
+				"method": "PUT",
+				"path": format!("/api/tenants/{}/{setting}", t.tenant),
+				"body": body,
+			}),
+			setting,
+		)
+		.await
+		.unwrap_or_else(|error| panic!("{setting}: {error:?}"));
+	}
+	let instructions = invoke(
+		"tenant_instructions_set",
+		json!({"text": "Use the shared policy.", "expected_revision": 0}),
+		"instructions",
+	)
+	.await
+	.unwrap();
+	assert_eq!(instructions["revision"], 1);
+
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
+	let mut tx = server_f.store.pool.begin(&scope).await.unwrap();
+	let saved: Value = aidash_server::database::native::query_scalar(
+		"SELECT jsonb_build_array(conductor_model->'model', goal_judge_model,
+			 default_time_zone, label, credential_max_seconds) FROM tenants WHERE name = $1",
+	)
+	.bind(&t.tenant)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(
+		saved,
+		json!([
+			model_ref,
+			model_ref,
+			"Asia/Tokyo",
+			"Worker Configured",
+			7200
+		])
+	);
+	tx.rollback().await.unwrap();
+
+	// A worker cannot shorten credentials owned by another Cell.
+	let mut tx = server_f.store.pool.begin(&scope).await.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO public.cell_node_copies (node, tenant, move_key, phase) \
+			 VALUES ($1, $2, 'retired-test', 'retired')",
+	)
+	.bind(&t.node)
+	.bind(&t.tenant)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let fenced_max = invoke(
+		"aidash_api",
+		json!({
+			"method": "PUT",
+			"path": format!("/api/tenants/{}/credential-maximum", t.tenant),
+			"body": {"seconds": 3600}
+		}),
+		"retired-credential-maximum",
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		refusal_words(&fenced_max).contains("409"),
+		"expected retired credential maximum refusal, got: {fenced_max}"
+	);
+
+	let mut cleanup = server_f.store.pool.begin(&scope).await.unwrap();
+	aidash_server::database::native::query(
+		"DELETE FROM public.cell_node_copies WHERE tenant = $1 AND node = $2",
+	)
+	.bind(&t.tenant)
+	.bind(&t.node)
+	.execute(&mut *cleanup)
+	.await
+	.unwrap();
+	cleanup.commit().await.unwrap();
+
+	worker_f.store.control_pool.close().await;
+	worker_f.store.pool.close().await;
+	drop(worker_app);
+	t.finish().await;
+}
+
+/// A Cell-bound `aidash_worker` on a non-home replica Cell (active Node in
+/// Cell B, authoritative Home in Cell A) must refuse Tenant-wide setting and
+/// instruction writes with no local-only mutation, including while Home is
+/// unavailable or during a concurrent Node move (#2285, ADR 0198).
+#[rstest::rstest]
+#[tokio::test]
+async fn configurator_on_non_home_cell_refuses_replica_tenant_writes_and_keeps_home_authoritative(
+	#[from(common::runtime)] home_runtime: common::RuntimeFuture,
+	#[from(common::runtime)] replica_runtime: common::RuntimeFuture,
+) {
+	use aidash_server::{
+		federation::{Federation, Home},
+		registry::{Entry, Registry},
+		store::Store,
+		tool::{ToolContext, builtins},
+	};
+	use reinhardt::Injectable;
+
+	let mut home_team = Box::pin(Team::new(home_runtime)).await;
+	let replica_team = Box::pin(Team::new(replica_runtime)).await;
+	let home_f = Federation::inject(&home_team.d.app.context).await.unwrap();
+	let replica_server_f = Federation::inject(&replica_team.d.app.context)
+		.await
+		.unwrap();
+
+	let tenant_name = aidash_domain::tenancy::TenantName::new(&replica_team.tenant).unwrap();
+	let model_entry: Entry = serde_json::from_value(json!({
+		"id":"replica-config-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Replica config model"},"description":{"en":"Fixture model"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1",
+			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	}))
+	.unwrap();
+	crate::common::register_entry(&replica_server_f.registry, &tenant_name, model_entry).await;
+
+	let seeded = Box::pin(configurator_context(
+		&replica_team,
+		&replica_team.alice,
+		&replica_team.alice_context,
+	))
+	.await;
+	let replica_scope =
+		aidash_application::tenancy::TenancyScope::tenant(&replica_team.tenant).unwrap();
+
+	// Mark Cell B's active Node as a non-home replica receiving home updates:
+	// `aidash_node_writable` is true (active + fresh home_seen_at), yet Cell B
+	// is NOT the Tenant's authoritative home Cell.
+	let mut replica_admin = replica_server_f
+		.store
+		.pool
+		.begin(&replica_scope)
+		.await
+		.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO public.cell_node_copies (node, tenant, move_key, phase, home_seen_at, shared_revision)
+		 VALUES ($1, $2, 'moved-to-cell-b', 'active', now(), gen_random_uuid())",
+	)
+	.bind(&replica_team.node)
+	.bind(&replica_team.tenant)
+	.execute(&mut *replica_admin)
+	.await
+	.unwrap();
+	let node_writable: bool =
+		aidash_server::database::native::query_scalar("SELECT public.aidash_node_writable($1, $2)")
+			.bind(&replica_team.tenant)
+			.bind(&replica_team.node)
+			.scalar_one(&mut *replica_admin)
+			.await
+			.unwrap();
+	assert!(
+		node_writable,
+		"precondition: Cell B's moved Node is active and locally writable"
+	);
+	let initial_replica_state: Value = aidash_server::database::native::query_scalar(
+		"SELECT jsonb_build_array(conductor_model, goal_judge_model, default_time_zone, label, credential_max_seconds)
+		 FROM tenants WHERE name = $1",
+	)
+	.bind(&replica_team.tenant)
+	.scalar_one(&mut *replica_admin)
+	.await
+	.unwrap();
+	replica_admin.commit().await.unwrap();
+
+	let build_worker = async |base_url: &str, base_f: &Federation| {
+		let worker_url = common::with_login(base_url, "aidash_worker");
+		let worker_pool = aidash_server::database::runtime::connect(&worker_url, 10)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap();
+		assert_eq!(
+			sqlx::query_scalar::<_, String>("SELECT current_user::text")
+				.fetch_one(&worker_pool)
+				.await
+				.unwrap(),
+			"aidash_worker"
+		);
+		let mut worker_store = Store::from_pool(worker_pool, base_f.config.deployment.clone())
+			.await
+			.unwrap()
+			.with_dashboard_policy(base_f.config.dashboard_policy())
+			.with_cache_salt(base_f.store.cache_salt.clone())
+			.with_data_protection_floor(base_f.store.data_protection_floor)
+			.with_offering(base_f.store.offering);
+		worker_store.capabilities = base_f.store.capabilities.clone();
+		worker_store.keyless = base_f.store.keyless.clone();
+		worker_store.schedule_tier = base_f.config.tier_limits.clone();
+		let worker_registry =
+			Registry::new(worker_store.pool.clone(), &worker_store.deployment).unwrap();
+		let mut worker_raw = base_f.clone();
+		worker_raw.config.database_url = worker_url;
+		worker_raw.store = worker_store;
+		worker_raw.registry = worker_registry;
+		super::super::personal_credentials::configure(&mut worker_raw).await;
+		let oauth = Arc::new(aidash_integrations::oauth::McpOAuth::for_test().unwrap());
+		aidash_server::bootstrap::configure_oauth_connections(
+			&mut worker_raw.store,
+			Some((oauth.clone(), oauth)),
+			&serde_json::from_value(json!({})).unwrap(),
+			aidash_server::bootstrap::ProcessRole::Worker,
+		)
+		.unwrap();
+		let worker_app = common::application(worker_raw).await;
+		let worker_f = Federation::inject(&worker_app.context).await.unwrap();
+		(worker_app, worker_f)
+	};
+
+	let (replica_worker_app, replica_worker_f) =
+		build_worker(&replica_team.d.url, &replica_server_f).await;
+	let replica_context = ToolContext {
+		home: Home::new(replica_worker_f.clone(), seeded.run.clone()),
+		store: replica_worker_f.store.clone(),
+		run: seeded.run,
+		scope: seeded.scope,
+	};
+	let tools = builtins();
+	let invoke_replica = |tool: &'static str, args: Value, key: &str| {
+		let context = &replica_context;
+		let tools = &tools;
+		let key = key.to_owned();
+		Box::pin(async move {
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| tools[tool].invoke(outside, context, args, &key).await,
+			))
+			.await
+		})
+	};
+
+	let model_ref = json!({"id":"replica-config-model","version":"1.0.0"});
+	let assert_all_writes_refused = async |tag: &str| {
+		for (setting, body) in [
+			(
+				"conductor-model",
+				json!({"task_model": {"model": &model_ref}}),
+			),
+			("goal-judge-model", json!({"model": &model_ref})),
+			("time-zone", json!({"time_zone": "Asia/Tokyo"})),
+			("label", json!({"label": "Replica Mutated"})),
+			("credential-maximum", json!({"seconds": 3600})),
+		] {
+			let key = format!("{tag}-{setting}");
+			let err = invoke_replica(
+				"aidash_api",
+				json!({
+					"method": "PUT",
+					"path": format!("/api/tenants/{}/{setting}", replica_team.tenant),
+					"body": body,
+				}),
+				&key,
+			)
+			.await
+			.expect_err(&format!("{tag}/{setting} must refuse on non-home replica"));
+			assert!(
+				refusal_words(&err).contains("409"),
+				"{tag}/{setting} expected 409 refusal, got: {err}"
+			);
+		}
+		let key = format!("{tag}-instructions");
+		let err = invoke_replica(
+			"tenant_instructions_set",
+			json!({"text": "Replica mutation", "expected_revision": 0}),
+			&key,
+		)
+		.await
+		.expect_err(&format!(
+			"{tag}/instructions must refuse on non-home replica"
+		));
+		assert!(
+			refusal_words(&err).contains("409"),
+			"{tag}/instructions expected 409 refusal, got: {err}"
+		);
+	};
+
+	// 1. Active non-home replica (Home A healthy): all five settings +
+	//    instructions refuse with 409 and leave zero local-only mutations.
+	assert_all_writes_refused("active-replica").await;
+
+	// 2. Direct worker SQL guard triggers block replica mutations even outside
+	//    the application service layer (ERRCODE 55000).
+	let mut worker_tx = replica_worker_f
+		.store
+		.pool
+		.begin(&replica_scope)
+		.await
+		.unwrap();
+	let direct_tenant_err = aidash_server::database::native::query(
+		"UPDATE public.tenants SET label = 'Direct Bypass' WHERE name = $1",
+	)
+	.bind(&replica_team.tenant)
+	.execute(&mut *worker_tx)
+	.await
+	.unwrap_err();
+	assert!(
+		direct_tenant_err.has_database_code("55000"),
+		"expected 55000 trigger guard on replica tenants update, got: {direct_tenant_err:?}"
+	);
+	worker_tx.rollback().await.unwrap();
+
+	// 3. Unavailable Home (expired 5s lease on Cell B): still refuses with no
+	//    local mutation.
+	let mut stale_tx = replica_server_f
+		.store
+		.pool
+		.begin(&replica_scope)
+		.await
+		.unwrap();
+	aidash_server::database::native::query(
+		"UPDATE public.cell_node_copies
+		 SET home_seen_at = now() - interval '10 seconds'
+		 WHERE tenant = $1 AND node = $2",
+	)
+	.bind(&replica_team.tenant)
+	.bind(&replica_team.node)
+	.execute(&mut *stale_tx)
+	.await
+	.unwrap();
+	stale_tx.commit().await.unwrap();
+	assert_all_writes_refused("unavailable-home").await;
+
+	// Verify zero local-only mutation occurred on Cell B across both scenarios.
+	let mut check_replica = replica_server_f
+		.store
+		.pool
+		.begin(&replica_scope)
+		.await
+		.unwrap();
+	let after_replica_state: Value = aidash_server::database::native::query_scalar(
+		"SELECT jsonb_build_array(conductor_model, goal_judge_model, default_time_zone, label, credential_max_seconds)
+		 FROM tenants WHERE name = $1",
+	)
+	.bind(&replica_team.tenant)
+	.scalar_one(&mut *check_replica)
+	.await
+	.unwrap();
+	assert_eq!(after_replica_state, initial_replica_state);
+	let replica_instructions: Option<String> = aidash_server::database::native::query_scalar(
+		"SELECT text FROM public.tenant_instructions WHERE tenant = $1",
+	)
+	.bind(&replica_team.tenant)
+	.scalar_optional(&mut *check_replica)
+	.await
+	.unwrap();
+	assert_eq!(replica_instructions, None);
+	check_replica.rollback().await.unwrap();
+
+	// 4. Multi-Cell / concurrent Node move on Home Cell A: a Cell-bound worker
+	//    on Home A refuses Tenant writes (no misleading success), while the
+	//    trusted server on Home A persists Tenant settings authoritatively and
+	//    advances `cell_home_revisions` for replication.
+	let home_seeded = Box::pin(configurator_context(
+		&home_team,
+		&home_team.alice,
+		&home_team.alice_context,
+	))
+	.await;
+	let home_scope = aidash_application::tenancy::TenancyScope::tenant(&home_team.tenant).unwrap();
+	let rev_before = Uuid::new_v4();
+	let mut home_move = home_f.store.pool.begin(&home_scope).await.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO public.cell_directory_cells (name) VALUES ('second') ON CONFLICT DO NOTHING",
+	)
+	.execute(&mut *home_move)
+	.await
+	.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO public.cell_home_revisions (tenant, revision) VALUES ($1, $2) ON CONFLICT (tenant) DO UPDATE SET revision = EXCLUDED.revision",
+	)
+	.bind(&home_team.tenant)
+	.bind(rev_before)
+	.execute(&mut *home_move)
+	.await
+	.unwrap();
+	aidash_server::database::native::query(
+		"INSERT INTO public.cell_node_copies (node, tenant, move_key, phase)
+		 VALUES ($1, $2, 'concurrent-move', 'staged')",
+	)
+	.bind(&home_team.node)
+	.bind(&home_team.tenant)
+	.execute(&mut *home_move)
+	.await
+	.unwrap();
+	let initial_home_label: Option<String> = aidash_server::database::native::query_scalar(
+		"SELECT label FROM public.tenants WHERE name = $1",
+	)
+	.bind(&home_team.tenant)
+	.scalar_one(&mut *home_move)
+	.await
+	.unwrap();
+	home_move.commit().await.unwrap();
+
+	let (home_worker_app, home_worker_f) = build_worker(&home_team.d.url, &home_f).await;
+	let home_context = ToolContext {
+		home: Home::new(home_worker_f.clone(), home_seeded.run.clone()),
+		store: home_worker_f.store.clone(),
+		run: home_seeded.run,
+		scope: home_seeded.scope,
+	};
+	let move_err =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["aidash_api"]
+					.invoke(
+						outside,
+						&home_context,
+						json!({
+							"method": "PUT",
+							"path": format!("/api/tenants/{}/label", home_team.tenant),
+							"body": {"label": "During Move"},
+						}),
+						"move-label",
+					)
+					.await
+			},
+		))
+		.await
+		.expect_err("worker write during concurrent Node move must refuse");
+	assert!(
+		refusal_words(&move_err).contains("409"),
+		"expected 409 refusal during concurrent move, got: {move_err}"
+	);
+	let mut check_home = home_f.store.pool.begin(&home_scope).await.unwrap();
+	let after_home_label: Option<String> = aidash_server::database::native::query_scalar(
+		"SELECT label FROM public.tenants WHERE name = $1",
+	)
+	.bind(&home_team.tenant)
+	.scalar_one(&mut *check_home)
+	.await
+	.unwrap();
+	assert_eq!(after_home_label, initial_home_label);
+	check_home.rollback().await.unwrap();
+
+	// Trusted server with Directory access (`with_directory`) on Home A still
+	// persists canonical writes and publishes a fresh `cell_home_revisions`
+	// revision for replica refresh.
+	let mut home_server_raw = home_f.clone();
+	home_server_raw.store = home_f
+		.store
+		.clone()
+		.with_directory([("second".to_owned(), replica_team.d.url.clone())]);
+	home_team.d.app = common::application(home_server_raw).await;
+	let (status, updated_label) = home_team
+		.d
+		.as_person(
+			&home_team.alice,
+			"PUT",
+			&format!("/api/tenants/{}/label", home_team.tenant),
+			Some(&home_team.alice_context),
+			json!({"label": "Canonical Home Label"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{updated_label}");
+	let (saved_label, rev_after_label): (Option<String>, Uuid) = {
+		let mut verify_label = home_f.store.pool.begin(&home_scope).await.unwrap();
+		let label: Option<String> = aidash_server::database::native::query_scalar(
+			"SELECT label FROM public.tenants WHERE name = $1",
+		)
+		.bind(&home_team.tenant)
+		.scalar_one(&mut *verify_label)
+		.await
+		.unwrap();
+		let rev: Uuid = aidash_server::database::native::query_scalar(
+			"SELECT revision FROM public.cell_home_revisions WHERE tenant = $1",
+		)
+		.bind(&home_team.tenant)
+		.scalar_one(&mut *verify_label)
+		.await
+		.unwrap();
+		verify_label.commit().await.unwrap();
+		(label, rev)
+	};
+	assert_eq!(saved_label.as_deref(), Some("Canonical Home Label"));
+	assert_ne!(
+		rev_after_label, rev_before,
+		"label update alone must advance cell_home_revisions"
+	);
+
+	let (status, updated_instructions) = home_team
+		.d
+		.as_person(
+			&home_team.alice,
+			"PUT",
+			&format!("/api/tenants/{}/instructions", home_team.tenant),
+			Some(&home_team.alice_context),
+			json!({"text": "Canonical home policy", "expected_revision": 0}),
+		)
+		.await;
+	assert_eq!(status, 200, "{updated_instructions}");
+	let (saved_text, rev_after_instructions): (String, Uuid) = {
+		let mut verify_home = home_f.store.pool.begin(&home_scope).await.unwrap();
+		let text: String = aidash_server::database::native::query_scalar(
+			"SELECT text FROM public.tenant_instructions WHERE tenant = $1",
+		)
+		.bind(&home_team.tenant)
+		.scalar_one(&mut *verify_home)
+		.await
+		.unwrap();
+		let rev: Uuid = aidash_server::database::native::query_scalar(
+			"SELECT revision FROM public.cell_home_revisions WHERE tenant = $1",
+		)
+		.bind(&home_team.tenant)
+		.scalar_one(&mut *verify_home)
+		.await
+		.unwrap();
+		verify_home.commit().await.unwrap();
+		(text, rev)
+	};
+	assert_eq!(saved_text, "Canonical home policy");
+	assert_ne!(rev_after_instructions, rev_after_label);
+
+	home_worker_f.store.control_pool.close().await;
+	home_worker_f.store.pool.close().await;
+	drop(home_worker_app);
+	replica_worker_f.store.control_pool.close().await;
+	replica_worker_f.store.pool.close().await;
+	drop(replica_worker_app);
+	replica_team.finish().await;
+	home_team.finish().await;
 }
 
 #[path = "tenant_authority/administration.rs"]

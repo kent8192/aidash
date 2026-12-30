@@ -4,6 +4,8 @@
 - Date: 2026-11-26
 - Issues: #698, #1019, #1021, #1023
 
+Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). The Goal judge considers command and publication results without a mechanical veto.
+
 ## Context
 
 The Completion Gate runs deterministic Checks against a registered Working Area.

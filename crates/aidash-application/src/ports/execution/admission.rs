@@ -4,7 +4,17 @@ use async_trait::async_trait;
 use uuid::Uuid;
 #[async_trait]
 pub trait InferenceAdmissionRepository<R: Send>: Send + Sync {
-	async fn local_attribution(&self, attempt: Uuid) -> Result<Option<R>>;
+	async fn local_attribution(
+		&self,
+		outside: &mut crate::OutsideTx,
+		attempt: Uuid,
+	) -> Result<Option<R>>;
 	fn remote(&self) -> bool;
-	async fn admit_remote(&self, attempt: Uuid, digest: String, summary: bool) -> Result<R>;
+	async fn admit_remote(
+		&self,
+		outside: &mut crate::OutsideTx,
+		attempt: Uuid,
+		digest: String,
+		summary: bool,
+	) -> Result<R>;
 }

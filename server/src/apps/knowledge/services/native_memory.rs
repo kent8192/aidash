@@ -77,7 +77,9 @@ impl SavedLease {
 	}
 
 	/// Save the authority of `access` and end its transaction.
-	pub(crate) async fn from_access(mut access: Access) -> Result<Self> {
+	pub(crate) async fn from_access(
+		mut access: crate::database::native::Open<'_, Access>,
+	) -> Result<Self> {
 		let saved = Self::from_scoped(&mut Lease::Inherited(&mut access));
 		access.finish(saved).await
 	}

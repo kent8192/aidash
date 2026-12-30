@@ -1,13 +1,15 @@
-#![recursion_limit = "256"] // Layout of nested run message finalization futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+use common::native_application as fixture;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
 use reinhardt::query::{Alias, ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
-#[path = "support/fixtures.rs"]
-mod common;
 
 use aidash_server::{domain::qualified_agent, federation::Home, harness::Harness};
 
@@ -31,17 +33,16 @@ async fn root_run(
 ) -> aidash_server::domain::Run {
 	let task =
 		common::start_agent_on_node(app, token, "acme", title, request, None, "research").await;
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task)
-		.expect("claimed Root Task has a Run");
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task)
+	.expect("claimed Root Task has a Run");
 	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty()
@@ -67,9 +68,7 @@ async fn lease_clock(pool: &sqlx::PgPool, run: Uuid, until: &str) {
 #[rstest::rstest]
 #[tokio::test]
 async fn old_worker_cannot_lease_after_input_ledger_admission(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -97,16 +96,27 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 	)
 	.await;
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
-	let limit = f.run_message_limit(&run).await.unwrap();
+	let limit = test_root(async |outside| f.run_message_limit(outside, &run).await)
+		.await
+		.unwrap();
 	assert!(matches!(
-		f.store
-			.accept_run_message(&TEST_FIXTURE, run.id, "human", "correction", &key, limit)
-			.await,
+		test_root(async |outside| f
+			.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"correction",
+				&key,
+				limit
+			)
+			.await)
+		.await,
 		Err(aidash_server::error::Error::Conflict(_))
 	));
 	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty()
@@ -115,20 +125,32 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.release_lease(&TEST_FIXTURE, run.id, old_worker)
 		.await
 		.unwrap();
-	f.store
-		.accept_run_message(&TEST_FIXTURE, run.id, "human", "correction", &key, limit)
-		.await
-		.unwrap();
-	assert!(
+	test_root(async |outside| {
 		f.store
-			.run(&TEST_FIXTURE, run.id)
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"correction",
+				&key,
+				limit,
+			)
 			.await
-			.unwrap()
-			.ledger_worker_ready
+	})
+	.await
+	.unwrap();
+	assert!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.ledger_worker_ready
 	);
 	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.len(),
@@ -155,7 +177,10 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 	// old-server response by its output key: deploys stop every process and
 	// start together, so no old server writes messages any more.
 	let output_key = format!("{}:{}:output", run.id, run.step);
-	let seq = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap()[0].seq;
+	let seq = test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+		.await
+		.unwrap()[0]
+		.seq;
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		Home::new(f.clone(), leased.clone())
 			.response_message(
@@ -236,7 +261,11 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
 	)
 	.await;
-	let mut stale = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let mut stale = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	stale.state = aidash_server::domain::RunState::Thinking(Default::default());
 	let error = f
 		.store
@@ -249,7 +278,11 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.await
 		.unwrap_err();
 	assert!(error.to_string().contains("requires an upgraded worker"));
-	let task = f.store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, run.task_id).await
+	})
+	.await
+	.unwrap();
 	let task = if task.status == aidash_server::domain::TaskStatus::Claimed {
 		f.store
 			.transition(
@@ -286,12 +319,14 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		"legacy completion must be rejected by the unobserved input fence, got: {error}"
 	);
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, task.id)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"RUNNING"
 	);
 	f.store
@@ -304,9 +339,7 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 #[rstest::rstest]
 #[tokio::test]
 async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenced(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -375,9 +408,7 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 #[rstest::rstest]
 #[tokio::test]
 async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -474,22 +505,10 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 				])
 				.from_subquery(
 					reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_1.to_owned()))
+						.expr(Expr::value(query_bind_2.to_owned()))
+						.expr(Expr::value(query_bind_3.to_owned()))
+						.expr(Expr::value(query_bind_4.to_owned()))
 						.expr(Expr::value("acme"))
 						.to_owned(),
 				)
@@ -500,7 +519,11 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 	}
 	.unwrap();
 	backfill.commit().await.unwrap();
-	let stale_run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let stale_run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let error = f
 		.store
 		.invocation_start(
@@ -538,9 +561,7 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 #[rstest::rstest]
 #[tokio::test]
 async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -613,9 +634,7 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 #[rstest::rstest]
 #[tokio::test]
 async fn messages_accepted_during_and_after_inference_are_seen_before_completion(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[from(notification)] entered: Arc<Notify>,
 	#[from(notification)] release: Arc<Notify>,
 	#[from(upstream_fixtures::hits)] _calls: Arc<AtomicUsize>,
@@ -679,29 +698,36 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	assert_eq!(replay.0, 200, "{}", replay.1);
 	assert_eq!(body["message"]["id"], replay.1["message"]["id"]);
 	let message_id: Uuid = serde_json::from_value(body["message"]["id"].clone()).unwrap();
-	let inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let inputs =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(inputs.len(), 1);
 	assert_eq!(inputs[0].message_id, Some(message_id));
 	release.notify_one();
 	assert!(first.await.unwrap().unwrap());
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"THINKING"
 	);
 	tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
 	assert!(worker.worker_once().await.unwrap());
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"TOOL_CALL"
 	);
 	let second_key = Uuid::new_v4();
@@ -715,12 +741,14 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	assert_eq!(status, 200, "{body}");
 	assert!(worker.worker_once().await.unwrap());
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"THINKING"
 	);
 	assert!(worker.worker_once().await.unwrap());
@@ -753,21 +781,25 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 		.unwrap();
 	assert!(worker.worker_once().await.unwrap());
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, run.task_id)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"COMPLETED"
 	);
 	let seen = requests.lock().await;
@@ -777,11 +809,13 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	assert!(seen[2].to_string().contains("first correction"));
 	assert!(seen[2].to_string().contains("second correction"));
 	drop(seen);
-	let snapshot = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
 	let correction = snapshot
 		.messages
 		.iter()
@@ -839,7 +873,16 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 		.0,
 		200
 	);
-	assert_eq!(f.store.runs(&TEST_FIXTURE).await.unwrap().len(), 1);
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.len(),
+		1
+	);
 
 	let follow_up = json!({"content":"Continue the conversation","idempotency_key":Uuid::new_v4()});
 	let (first, replay) = tokio::join!(
@@ -849,22 +892,32 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	assert_eq!(first.0, 200, "{}", first.1);
 	assert_eq!(replay.0, 200, "{}", replay.1);
 	assert_eq!(first.1["message"]["id"], replay.1["message"]["id"]);
-	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(runs.len(), 2);
 	let next = runs.iter().find(|next| next.id != run.id).unwrap();
 	assert_eq!(next.thread_id, run.thread_id);
 	assert_eq!(next.agent_id, run.agent_id);
 	assert_eq!(next.agent_version, run.agent_version);
 	assert_ne!(next.task_id, run.task_id);
-	let task = f.store.task(&TEST_FIXTURE, next.task_id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, next.task_id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.parent_id, None);
 	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, run.task_id)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
 		"COMPLETED"
 	);
 	for _ in 0..5 {
@@ -889,9 +942,7 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 #[rstest::rstest]
 #[tokio::test]
 async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -906,18 +957,29 @@ async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
 		.unwrap()
 	);
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
-	f.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			"human",
-			"reference to read",
-			&key,
-			f.run_message_limit(&run).await.unwrap(),
-		)
+	let limit = test_root(async |outside| f.run_message_limit(outside, &run).await)
 		.await
 		.unwrap();
-	let input_seq = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap()[0].seq;
+	test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"reference to read",
+				&key,
+				limit,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let input_seq =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()[0]
+			.seq;
 	let worker = Uuid::new_v4();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	assert_eq!(leased.observed_input_seq, 0);
@@ -959,9 +1021,7 @@ async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
 #[case::node_deletion(true)]
 #[tokio::test]
 async fn the_commit_fence_persists_the_completion_basis(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] delete_node: bool,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
@@ -1006,7 +1066,11 @@ async fn the_commit_fence_persists_the_completion_basis(
 			.await
 			.unwrap()
 	);
-	let stored = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let stored = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		stored.context.final_completion,
 		leased.context.final_completion
@@ -1051,25 +1115,31 @@ async fn the_commit_fence_persists_the_completion_basis(
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-		aidash_server::generation::provision::reconcile(&f)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &f).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(
-			f.store
-				.task(&TEST_FIXTURE, run.task_id)
-				.await
-				.unwrap()
-				.status
-				.as_str(),
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.task(outside, &TEST_FIXTURE, run.task_id)
+				.await)
+			.await
+			.unwrap()
+			.status
+			.as_str(),
 			"RUNNING"
 		);
 		assert_eq!(
-			f.store
-				.run(&TEST_FIXTURE, run.id)
-				.await
-				.unwrap()
-				.phase()
-				.as_str(),
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.run(outside, &TEST_FIXTURE, run.id)
+				.await)
+			.await
+			.unwrap()
+			.phase()
+			.as_str(),
 			"TOOL_CALL"
 		);
 		sqlx::query(
@@ -1083,30 +1153,40 @@ async fn the_commit_fence_persists_the_completion_basis(
 		.await
 		.unwrap();
 		for _ in 0..2 {
-			aidash_server::generation::provision::reconcile(&f)
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				aidash_server::generation::provision::reconcile(outside, &f).await
+			})
+			.await
+			.unwrap();
 		}
-		let completed = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let completed = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(completed.phase().as_str(), "COMPLETED");
 		assert_eq!(
 			completed.context.final_completion,
 			leased.context.final_completion
 		);
 		assert_eq!(
-			f.store
-				.task(&TEST_FIXTURE, run.task_id)
-				.await
-				.unwrap()
-				.status
-				.as_str(),
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.task(outside, &TEST_FIXTURE, run.task_id)
+				.await)
+			.await
+			.unwrap()
+			.status
+			.as_str(),
 			"COMPLETED"
 		);
-		let snapshot = f
-			.store
-			.snapshot(&TEST_FIXTURE, run.thread_id)
-			.await
-			.unwrap();
+		let snapshot = aidash_server::database::test_root(async |outside| {
+			f.store
+				.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(
 			snapshot
 				.messages
@@ -1132,16 +1212,20 @@ async fn the_commit_fence_persists_the_completion_basis(
 /// (#772): without the saved list the completion would fail on the unresolved
 /// child and the cancel would retry forever.
 #[rstest::rstest]
-#[case::before_task_commit(false, "COMPLETED")]
-#[case::after_failed_task_commit(true, "FAILED")]
+#[case::before_task_commit(false, "COMPLETED", false)]
+#[case::after_failed_task_commit(true, "FAILED", false)]
+#[case::ordinary_cancel_before_ack(false, "COMPLETED", true)]
+#[case::ordinary_cancel_lost_ack(true, "FAILED", true)]
 #[tokio::test]
 async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] task_already_failed: bool,
 	#[case] terminal_status: &str,
+	#[case] ordinary: bool,
 ) {
+	use aidash_application::ports::execution::ExecutionStore;
+	use aidash_domain::context::ContextEvent;
+
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
@@ -1177,6 +1261,13 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	sqlx::query("INSERT INTO authorization_task_origins (task_id, tenant, source_run_id, root_subject, subject_chain) VALUES ($1, 'acme', $2, 'alice', ARRAY['alice','fixture-agent'])")
 		.bind(child.id)
 		.bind(run.id)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_run_outputs (run_id, tenant, thread_id, resource_kind, resource_id) VALUES ($1, 'acme', $2, 'delegated_task', $3)")
+		.bind(run.id)
+		.bind(run.thread_id)
+		.bind(child.id)
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
@@ -1218,97 +1309,196 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.await
 			.unwrap()
 	);
-	let saved = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let saved = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(saved.state.tool().unwrap().abandoning, abandoning);
+	let reply_seq = saved.context.journal.head + 1;
+	let reply_epoch = saved.state.tool().unwrap().response_epoch;
 	if task_already_failed {
 		// Simulate the worker stopping after committing the Task's message.
-		let result = Home::new(f.clone(), leased)
-			.complete(&key, &completion, &[child.id])
-			.await
-			.unwrap();
+		let result = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				Home::new(f.clone(), leased)
+					.complete(outside, &key, &completion, &[child.id])
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert!(result.failed());
 		assert_eq!(
-			f.store
-				.task(&TEST_FIXTURE, run.task_id)
-				.await
-				.unwrap()
-				.status
-				.as_str(),
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.task(outside, &TEST_FIXTURE, run.task_id)
+				.await)
+			.await
+			.unwrap()
+			.status
+			.as_str(),
 			"FAILED"
 		);
 	}
 
-	// The Node is deleted and restored: its Runs are cancelled and the saved
-	// completion is settled.
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-	let node = common::default_node(&f.store, "acme").await;
-	let sibling = common::second_node_in(f.store.pool.fixture_driver(), "acme").await;
-	for (path, body) in [
-		(
-			format!("/api/tenants/acme/nodes/{sibling}/default"),
-			Value::Null,
-		),
-		(
-			format!("/api/tenants/acme/nodes/{}/deletion", node.node),
-			json!({"confirmation":node.node}),
-		),
-		(
-			format!("/api/tenants/acme/nodes/{}/restore", node.node),
-			Value::Null,
-		),
-	] {
-		let (status, body) = common::administer_node(&f, "acme", &path, body).await;
-		assert_eq!(status, 200, "{body}");
-	}
-	sqlx::query(
-		&Query::update()
-			.table(Alias::new("node_cancellation_jobs"))
-			.value_expr(Alias::new("retry_at"), Expr::current_timestamp())
-			.and_where(Expr::col("node").eq(node.node.as_str()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	for _ in 0..3 {
-		aidash_server::generation::provision::reconcile(&f)
+	if ordinary {
+		// The durable fence is in place and the worker still owns the lease.
+		// Inject the transient failure at the same recovery boundary used
+		// after a lost publication acknowledgement.
+		f.store
+			.control(
+				&TEST_FIXTURE,
+				run.id,
+				aidash_server::domain::RunControlAction::Cancel,
+			)
 			.await
 			.unwrap();
-	}
-	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
+		let recovery = aidash_server::bootstrap::recovery_store(&f.store);
+		aidash_server::database::test_root(async |outside| {
+			aidash_harness::recovery::recover(
+				outside,
+				&recovery,
+				worker,
+				aidash_application::recovery::ExecutionFailure::DatabaseUnavailable,
+				chrono::Utc::now(),
+			)
 			.await
-			.unwrap()
-			.phase()
-			.as_str(),
-		terminal_status
-	);
-	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, run.task_id)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
-		terminal_status
-	);
-	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, child.id)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
-		"ABANDONED"
-	);
-	let snapshot = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
+		})
 		.await
 		.unwrap();
+		let pending = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
+		assert!(pending.state.tool().unwrap().finalizing);
+		assert_eq!(pending.state.tool().unwrap().response_epoch, reply_epoch);
+		assert_eq!(
+			pending.context.final_completion.as_deref(),
+			Some(&completion)
+		);
+		let worker = Harness {
+			federation: f.clone(),
+		};
+		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+		while !aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.is_terminal()
+		{
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"saved completion was not delivered"
+			);
+			worker.worker_once().await.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	} else {
+		// The Node is deleted and restored: its Runs are cancelled and the saved
+		// completion is settled.
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let node = common::default_node(&f.store, "acme").await;
+		let sibling = common::second_node_in(f.store.pool.fixture_driver(), "acme").await;
+		for (path, body) in [
+			(
+				format!("/api/tenants/acme/nodes/{sibling}/default"),
+				Value::Null,
+			),
+			(
+				format!("/api/tenants/acme/nodes/{}/deletion", node.node),
+				json!({"confirmation":node.node}),
+			),
+			(
+				format!("/api/tenants/acme/nodes/{}/restore", node.node),
+				Value::Null,
+			),
+		] {
+			let (status, body) = common::administer_node(&f, "acme", &path, body).await;
+			assert_eq!(status, 200, "{body}");
+		}
+		sqlx::query(
+			&Query::update()
+				.table(Alias::new("node_cancellation_jobs"))
+				.value_expr(Alias::new("retry_at"), Expr::current_timestamp())
+				.and_where(Expr::col("node").eq(node.node.as_str()))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		for _ in 0..3 {
+			test_root(async |outside| {
+				aidash_server::generation::provision::reconcile(outside, &f).await
+			})
+			.await
+			.unwrap();
+		}
+	}
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
+		terminal_status
+	);
+	let journal = aidash_server::database::test_root(async |outside| {
+		ExecutionStore::context_journal(
+			&f.store.for_run(TEST_FIXTURE),
+			outside,
+			run.id,
+			reply_seq,
+			reply_seq + 1,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(journal.len(), 1);
+	assert_eq!(journal[0].seq, reply_seq);
+	assert!(matches!(
+		&journal[0].event,
+		ContextEvent::Assistant { epoch, text, calls, .. }
+			if *epoch == reply_epoch && text == "Done." && calls.is_empty()
+	));
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
+		terminal_status
+	);
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, child.id)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.as_str(),
+		"ABANDONED"
+	);
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
 	// The Home names the abandoned child once, in the report beside the saved answer.
 	let abandoned: Vec<_> = aidash_domain::unassigned::abandoned_report(&abandoning)
 		.into_iter()
@@ -1331,11 +1521,18 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	if task_already_failed {
 		let mut retry = completion.clone();
 		retry.harness_failure = None;
-		let settled = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-		let replay = Home::new(f.clone(), settled)
-			.complete(&key, &retry, &[])
-			.await
-			.unwrap();
+		let settled = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
+		let replay = test_root(async |outside| {
+			Home::new(f.clone(), settled)
+				.complete(outside, &key, &retry, &[])
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(replay.harness_failure, completion.harness_failure);
 	}
 	cleanup(f, &url, &schema).await;
@@ -1344,9 +1541,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1408,18 +1603,24 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		.await
 		.unwrap();
 	assert!(harness.worker_once().await.unwrap());
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(current.phase().as_str(), "THINKING");
 	assert_eq!(current.step, response_step);
 	assert!(json!(current.state)["data"].get("response").is_none());
 	assert!(
-		f.store
-			.snapshot(&TEST_FIXTURE, run.thread_id)
-			.await
-			.unwrap()
-			.messages
-			.iter()
-			.any(|message| message.content == "stale tool output")
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.iter()
+		.any(|message| message.content == "stale tool output")
 	);
 	let corrected_output_epoch = current.revision + i64::from(current.step) + 1;
 	let corrected_worker = Uuid::new_v4();
@@ -1429,14 +1630,13 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		.await
 		.unwrap()
 		.unwrap();
-	let corrected_seq = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.unwrap()
-		.seq;
+	let corrected_seq =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()
+			.last()
+			.unwrap()
+			.seq;
 	let corrected_output_key = format!("{}:{}:output", run.id, corrected_output_epoch);
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		Home::new(f.clone(), corrected.clone())
@@ -1452,13 +1652,15 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 	.await
 	.expect("the corrected inference uses a fresh deterministic output key");
 	assert!(
-		f.store
-			.snapshot(&TEST_FIXTURE, run.thread_id)
-			.await
-			.unwrap()
-			.messages
-			.iter()
-			.any(|message| message.content == "corrected tool output")
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.iter()
+		.any(|message| message.content == "corrected tool output")
 	);
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, corrected_worker)
@@ -1474,9 +1676,7 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 async fn rejected_catchup_summary_consumes_one_step(
 	#[case] response_text: &str,
 	#[case] oversized: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1528,7 +1728,11 @@ async fn rejected_catchup_summary_consumes_one_step(
 		.await
 		.unwrap()
 	);
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(current.phase().as_str(), "THINKING");
 	assert_eq!(current.step, response_step + 1);
 	assert_eq!(json!(current.context)["run_message_summary_seq"], 0);
@@ -1555,9 +1759,7 @@ async fn rejected_catchup_summary_consumes_one_step(
 #[rstest::rstest]
 #[tokio::test]
 async fn empty_media_observation_consumes_a_step(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1602,7 +1804,11 @@ async fn empty_media_observation_consumes_a_step(
 		.await
 		.unwrap()
 	);
-	let retried = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let retried = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(retried.phase().as_str(), "THINKING");
 	assert_eq!(retried.step, 4);
 	cleanup(f, &url, &schema).await;
@@ -1611,29 +1817,32 @@ async fn empty_media_observation_consumes_a_step(
 #[rstest::rstest]
 #[tokio::test]
 async fn reference_only_inputs_suppress_uninformed_tool_calls(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let run = root_run(&f, &app, &token, "Referenced correction", "Respond").await;
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
-	f.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			"human",
-			"large correction to inspect",
-			&key,
-			f.run_message_limit(&run).await.unwrap(),
-		)
+	let limit = test_root(async |outside| f.run_message_limit(outside, &run).await)
 		.await
 		.unwrap();
-	let input = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
+	test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"large correction to inspect",
+				&key,
+				limit,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let input = test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 		.await
 		.unwrap()
 		.remove(0);
@@ -1685,7 +1894,11 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 		.await
 		.unwrap()
 	);
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(current.phase().as_str(), "THINKING");
 	assert!(json!(current.state)["data"].get("response").is_none());
 	assert_eq!(json!(current.context)["media_inferred_seq"], 0);
@@ -1694,11 +1907,13 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 		json!([input.message_id.unwrap()])
 	);
 	assert_eq!(current.step, leased.step + 1);
-	let snapshot = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!snapshot
 			.messages
@@ -1717,9 +1932,7 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 #[rstest::rstest]
 #[tokio::test]
 async fn effects_recheck_input_sequence_under_the_run_lock(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1727,25 +1940,31 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 	let created =
 		common::start_research_handoff(&f, &token, "Effect fence", "Respond", "Respond").await;
 	let run = created.agent_run;
-	let previously_observed = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.map_or(0, |input| input.seq);
+	let previously_observed =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()
+			.last()
+			.map_or(0, |input| input.seq);
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
-	f.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			"human",
-			"correction admitted after the provider response",
-			&key,
-			f.run_message_limit(&run).await.unwrap(),
-		)
+	let limit = test_root(async |outside| f.run_message_limit(outside, &run).await)
 		.await
 		.unwrap();
+	test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"correction admitted after the provider response",
+				&key,
+				limit,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let worker = Uuid::new_v4();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	leased.state = aidash_server::domain::RunState::ToolCall(Box::new(common::tool_call(
@@ -1804,25 +2023,26 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 	.await
 	.unwrap();
 	assert_eq!(stale_invocation_count, 0);
-	let messages = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap()
-		.messages;
+	let messages = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap()
+	.messages;
 	assert!(
 		!messages
 			.iter()
 			.any(|message| message.content == "stale model text")
 	);
-	let included_now = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.unwrap()
-		.seq;
+	let included_now =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()
+			.last()
+			.unwrap()
+			.seq;
 	let fresh_output_key = format!("{}:fresh-output", run.id);
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		aidash_server::federation::Home::new(f.clone(), run.clone())
@@ -1838,13 +2058,15 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 	.await
 	.unwrap();
 	assert!(
-		f.store
-			.snapshot(&TEST_FIXTURE, run.thread_id)
-			.await
-			.unwrap()
-			.messages
-			.iter()
-			.any(|message| message.content == "fresh response text")
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.iter()
+		.any(|message| message.content == "fresh response text")
 	);
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)
@@ -1856,9 +2078,7 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 #[rstest::rstest]
 #[tokio::test]
 async fn channel_messages_a_local_run_publishes_record_that_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
@@ -1870,21 +2090,27 @@ async fn channel_messages_a_local_run_publishes_record_that_run(
 	let run = created.agent_run;
 
 	// Act: the agent publishes through the channel, not as its response.
-	Home::new(f.clone(), run.clone())
-		.message(
-			&format!("{}:channel-message", run.id),
-			"published through the channel",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Home::new(f.clone(), run.clone())
+			.message(
+				outside,
+				&format!("{}:channel-message", run.id),
+				"published through the channel",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 
 	// Assert: its citations can bind to the publishing Run.
-	let messages = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap()
-		.messages;
+	let messages = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap()
+	.messages;
 	let published = messages
 		.iter()
 		.find(|message| message.content == "published through the channel")
@@ -1896,9 +2122,7 @@ async fn channel_messages_a_local_run_publishes_record_that_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_message_key_replayed_for_another_run_is_rejected(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: a Run has published a message under a key.
 	let (f, url, schema) = fixture.runtime.parts();
@@ -1911,28 +2135,41 @@ async fn a_message_key_replayed_for_another_run_is_rejected(
 		common::start_research_handoff(&f, &token, "Other Run", "Publish", "Publish").await;
 	let other = second.agent_run;
 	let key = format!("{}:channel-message", run.id);
-	Home::new(f.clone(), run.clone())
-		.message(&key, "published once")
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Home::new(f.clone(), run.clone())
+			.message(outside, &key, "published once")
+			.await
+	}))
+	.await
+	.unwrap();
 
 	// Act: the same Run replays it, then another Run reuses the key.
-	let replayed = Home::new(f.clone(), run.clone())
-		.message(&key, "published once")
+	let replayed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Home::new(f.clone(), run.clone())
+				.message(outside, &key, "published once")
+				.await
+		}))
 		.await;
-	let reused = Home::new(f.clone(), other)
-		.message(&key, "published once")
+	let reused =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Home::new(f.clone(), other)
+				.message(outside, &key, "published once")
+				.await
+		}))
 		.await;
 
 	// Assert: only the publishing Run's replay is the same message.
 	replayed.unwrap();
 	assert!(matches!(reused, Err(aidash_server::Error::Conflict(_))));
-	let messages = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap()
-		.messages;
+	let messages = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap()
+	.messages;
 	let published: Vec<_> = messages
 		.iter()
 		.filter(|message| message.content == "published once")
@@ -1945,9 +2182,7 @@ async fn a_message_key_replayed_for_another_run_is_rejected(
 #[rstest::rstest]
 #[tokio::test]
 async fn run_message_limit_rejects_oversized_input_before_recording_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1964,20 +2199,21 @@ async fn run_message_limit_rejects_oversized_input_before_recording_it(
 	.await;
 	assert_eq!(status, 400, "{body}");
 	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty()
 	);
 	assert!(
-		!f.store
-			.snapshot(&TEST_FIXTURE, run.thread_id)
-			.await
-			.unwrap()
-			.messages
-			.iter()
-			.any(|message| message.content == large)
+		!aidash_server::database::test_root(async |outside| f
+			.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.iter()
+		.any(|message| message.content == large)
 	);
 	assert_eq!(
 		common::post(&app, &token, &path, json!({"content":"short correction"}))
@@ -1991,9 +2227,7 @@ async fn run_message_limit_rejects_oversized_input_before_recording_it(
 #[rstest::rstest]
 #[tokio::test]
 async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_and_limits(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2001,12 +2235,16 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 	let created =
 		common::start_research_handoff(&f, &token, "Summarized budget", "Respond", "Respond").await;
 	let run = created.agent_run;
-	let limit = f.run_message_limit(&run).await.unwrap();
+	let limit = test_root(async |outside| f.run_message_limit(outside, &run).await)
+		.await
+		.unwrap();
 	let path = format!("/api/executions/{}/message", run.id);
 
 	// The conducted handoff already admitted its request. Keep it in the
 	// ledger and allow for its serialized size in the fixture's budget.
-	let seed = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let seed = test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+		.await
+		.unwrap();
 	let seed_bytes: usize = seed
 		.iter()
 		.filter(|row| !row.reference_only)
@@ -2031,7 +2269,10 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 		.await;
 		assert_eq!(status, 200, "{body}");
 	}
-	let initial_inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let initial_inputs =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(initial_inputs.len(), seed.len() + 4);
 	assert!(
 		initial_inputs[seed.len()..]
@@ -2140,17 +2381,21 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	f.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			&initial_inputs[seed.len()].sender,
-			&initial_inputs[seed.len()].content,
-			&initial_inputs[seed.len()].idempotency_key,
-			limit,
-		)
-		.await
-		.expect("replaying an already-summarized input key remains idempotent");
+	test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				&initial_inputs[seed.len()].sender,
+				&initial_inputs[seed.len()].content,
+				&initial_inputs[seed.len()].idempotency_key,
+				limit,
+			)
+			.await
+	})
+	.await
+	.expect("replaying an already-summarized input key remains idempotent");
 
 	// Oversized new content is still rejected against the model input limit.
 	let oversized = "z".repeat(limit + 256);
@@ -2169,7 +2414,10 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 	);
 
 	// All prior ledger records and message bindings remain intact.
-	let final_inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let final_inputs =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(final_inputs.len(), initial_inputs.len() + 1);
 	for (before, after) in initial_inputs.iter().zip(final_inputs.iter()) {
 		assert_eq!(after.seq, before.seq);
@@ -2185,9 +2433,7 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 #[rstest::rstest]
 #[tokio::test]
 async fn scoped_run_never_infers_from_an_unreadable_message(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2204,15 +2450,17 @@ async fn scoped_run_never_infers_from_an_unreadable_message(
 			.0,
 		200
 	);
-	let message = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap()
-		.messages
-		.into_iter()
-		.find(|message| message.content == "private correction")
-		.unwrap();
+	let message = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap()
+	.messages
+	.into_iter()
+	.find(|message| message.content == "private correction")
+	.unwrap();
 	policy["policies"].as_array_mut().unwrap().push(json!({
 		"id":"deny-run-correction-read", "effect":"deny",
 		"subjects":{"ids":[qualified_agent(&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),"research","1.0.0")]},
@@ -2230,7 +2478,11 @@ async fn scoped_run_never_infers_from_an_unreadable_message(
 		200
 	);
 	assert!(worker.worker_once().await.unwrap());
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(paused.control.as_str(), "PAUSED");
 	assert_eq!(paused.phase().as_str(), "THINKING");
 	cleanup(f, &url, &schema).await;
@@ -2239,9 +2491,7 @@ async fn scoped_run_never_infers_from_an_unreadable_message(
 #[rstest::rstest]
 #[tokio::test]
 async fn queued_terminal_transitions_reject_new_run_messages(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2298,20 +2548,21 @@ async fn queued_terminal_transitions_reject_new_run_messages(
 		.await;
 		assert_eq!(status, 409, "{body}");
 		assert!(
-			f.store
-				.run_inputs(&TEST_FIXTURE, run.id)
+			test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 				.await
 				.unwrap()
 				.is_empty()
 		);
 		assert!(
-			!f.store
-				.snapshot(&TEST_FIXTURE, run.thread_id)
-				.await
-				.unwrap()
-				.messages
-				.iter()
-				.any(|message| message.content == format!("late {index}"))
+			!aidash_server::database::test_root(async |outside| f
+				.store
+				.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+				.await)
+			.await
+			.unwrap()
+			.messages
+			.iter()
+			.any(|message| message.content == format!("late {index}"))
 		);
 	}
 	cleanup(f, &url, &schema).await;
@@ -2320,9 +2571,7 @@ async fn queued_terminal_transitions_reject_new_run_messages(
 #[rstest::rstest]
 #[tokio::test]
 async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: the Root Task's Run is cancelled but the Task has not ended yet.
 	let (f, url, schema) = fixture.runtime.parts();
@@ -2337,7 +2586,11 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 		)
 		.await
 		.unwrap();
-	let task = f.store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, run.task_id).await
+	})
+	.await
+	.unwrap();
 	assert!(!task.status.is_terminal(), "{}", task.status.as_str());
 
 	// Act
@@ -2353,22 +2606,27 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 	// successor Root Task starts while the cancelled one settles.
 	assert_eq!(status, 200, "{body}");
 	assert!(
-		f.store
-			.snapshot(&TEST_FIXTURE, run.thread_id)
-			.await
-			.unwrap()
-			.messages
-			.iter()
-			.any(|message| message.content == "while cancelling")
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.iter()
+		.any(|message| message.content == "while cancelling")
 	);
 	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty()
 	);
-	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(runs.len(), 1);
 	assert_eq!(runs[0].id, run.id);
 	assert_eq!(runs[0].task_id, task.id);
@@ -2378,9 +2636,7 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 #[rstest::rstest]
 #[tokio::test]
 async fn expired_worker_lease_cannot_begin_final_completion(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2412,7 +2668,11 @@ async fn expired_worker_lease_cannot_begin_final_completion(
 		"CURRENT_TIMESTAMP - INTERVAL '1 second'",
 	)
 	.await;
-	let stale = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let stale = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert!(matches!(
 		f.store
 			.begin_final_completion(&TEST_FIXTURE, &stale, worker)
@@ -2420,7 +2680,15 @@ async fn expired_worker_lease_cannot_begin_final_completion(
 		Err(aidash_server::Error::Conflict(_))
 	));
 	assert_ne!(
-		json!(f.store.run(&TEST_FIXTURE, run.id).await.unwrap().state)["data"]["finalizing"],
+		json!(
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.run(outside, &TEST_FIXTURE, run.id)
+				.await)
+			.await
+			.unwrap()
+			.state
+		)["data"]["finalizing"],
 		true
 	);
 	cleanup(f, &url, &schema).await;
@@ -2482,9 +2750,7 @@ fn finalization_router(
 #[rstest::rstest]
 #[tokio::test]
 async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
@@ -2591,4 +2857,792 @@ async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
 	let error = past_sender.expect_err("ending waits for the inbox sender");
 	assert!(error.has_database_code("55P03"), "{error:?}");
 	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn worker_publishes_mixed_text_and_tools_under_active_step_lease(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let provider = MockServiceWorker::new();
+	let effect_calls = Arc::new(AtomicUsize::new(0));
+	let model_turns = Arc::new(AtomicUsize::new(0));
+	{
+		let effect_calls = effect_calls.clone();
+		provider.handle(rest::post("/effect").respond_with(move |_| {
+			let n = effect_calls.fetch_add(1, Ordering::SeqCst) + 1;
+			MockResponse::json(json!({"status": "ok", "invoked": n}))
+		}));
+	}
+	{
+		let model_turns = model_turns.clone();
+		provider.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
+			let turn = model_turns.fetch_add(1, Ordering::SeqCst);
+			let message = if turn == 0 {
+				json!({
+					"role": "assistant",
+					"content": "Calling the approved tool while publishing interim text.",
+					"tool_calls": [{
+						"id": "call-mixed-1",
+						"type": "function",
+						"function": {
+							"name": "plugin_0",
+							"arguments": json!({"step": 1}).to_string()
+						}
+					}]
+				})
+			} else {
+				json!({
+						"role": "assistant",
+						"content": "Final answer after tool adoption."
+				})
+			};
+			let finish = if message.get("tool_calls").is_some() {
+				"tool_calls"
+			} else {
+				"stop"
+			};
+			MockResponse::json(json!({
+				"choices": [{"index": 0, "finish_reason": finish, "message": message}],
+				"usage": {"prompt_tokens": 2, "completion_tokens": 2}
+			}))
+		}));
+	}
+	provider.start().await;
+
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.admission = true;
+	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let app = fixture.application;
+	app.context.set_singleton(f.clone());
+	let (_, token) = bootstrap_subject(&f, &app, &provider.url()).await;
+
+	let leaf = root_run(
+		&f,
+		&app,
+		&token,
+		"Mixed text and tool",
+		"Run tool and explain",
+	)
+	.await;
+	let worker = Harness {
+		federation: f.clone(),
+	};
+	let mut mixed_epoch = None;
+	for _ in 0..8 {
+		worker.worker_once().await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, leaf.id).await
+		})
+		.await
+		.unwrap();
+		if let Ok(call) = current.state.tool() {
+			mixed_epoch.get_or_insert(call.response_epoch);
+		}
+		if current.phase().is_terminal() {
+			break;
+		}
+	}
+	let finished_leaf = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, leaf.id).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		finished_leaf.phase(),
+		aidash_server::domain::RunPhase::Completed,
+		"{:?}",
+		finished_leaf.causes
+	);
+	assert_eq!(
+		effect_calls.load(Ordering::SeqCst),
+		1,
+		"tool call must be adopted under the same step lease after interim text publication"
+	);
+	let expected_key = format!(
+		"{}:{}:output",
+		leaf.id,
+		mixed_epoch.expect("mixed response")
+	);
+	let leaf_messages: Vec<(Uuid, Option<String>, Option<Uuid>, String)> = sqlx::query_as(
+		"SELECT id, idempotency_key, run_id, content FROM messages \
+		 WHERE thread_id = $1 AND content = 'Calling the approved tool while publishing interim text.'",
+	)
+	.bind(leaf.thread_id)
+	.fetch_all(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(leaf_messages.len(), 1, "{leaf_messages:?}");
+	let (msg_id, msg_key, msg_run, _) = &leaf_messages[0];
+	assert_eq!(msg_key.as_deref(), Some(expected_key.as_str()));
+	assert_eq!(*msg_run, Some(leaf.id));
+	let (pub_scope, pub_audience, pub_producer): (String, Uuid, Option<Uuid>) = sqlx::query_as(
+		"SELECT audience_scope, audience_id, producer_run_id \
+		 FROM authorization_publications WHERE resource_kind = 'message' AND resource_id = $1",
+	)
+	.bind(msg_id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(pub_scope, "thread");
+	assert_eq!(pub_audience, leaf.thread_id);
+	assert_eq!(pub_producer, Some(leaf.id));
+	let output_edges: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM authorization_run_outputs \
+		 WHERE run_id = $1 AND resource_kind = 'message' AND resource_id = $2",
+	)
+	.bind(leaf.id)
+	.bind(msg_id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(output_edges, 1);
+	let adopted_invocations: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM invocations WHERE run_id = $1 AND status = 'COMPLETED'",
+	)
+	.bind(leaf.id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(adopted_invocations, 1);
+
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn paused_step_publication_fences_newer_input_and_drains_disposal_before_lease_release(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	use reinhardt::query::Expr;
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let provider = MockServiceWorker::new();
+	let turn = Arc::new(AtomicUsize::new(0));
+	let tool_invocations = Arc::new(AtomicUsize::new(0));
+	{
+		let tool_invocations = tool_invocations.clone();
+		provider.handle(rest::post("/effect").respond_with(move |_| {
+			let n = tool_invocations.fetch_add(1, Ordering::SeqCst) + 1;
+			MockResponse::json(json!({"status": "ok", "n": n}))
+		}));
+	}
+	{
+		let turn = turn.clone();
+		provider.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
+			let n = turn.fetch_add(1, Ordering::SeqCst);
+			let message = if n == 0 {
+				json!({
+					"role": "assistant",
+					"content": "cancelled while paused",
+					"tool_calls": [{
+						"id": "call-paused-1",
+						"type": "function",
+						"function": {
+							"name": "plugin_0",
+							"arguments": json!({"attempt": 1}).to_string()
+						}
+					}]
+				})
+			} else {
+				json!({
+					"role": "assistant",
+					"content": "fresh answer incorporating newer input"
+				})
+			};
+			let finish = if message.get("tool_calls").is_some() {
+				"tool_calls"
+			} else {
+				"stop"
+			};
+			MockResponse::json(json!({
+				"choices": [{"index": 0, "finish_reason": finish, "message": message}],
+				"usage": {"prompt_tokens": 2, "completion_tokens": 2}
+			}))
+		}));
+	}
+	provider.start().await;
+
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.admission = true;
+	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let app = fixture.application;
+	app.context.set_singleton(f.clone());
+	let (_, token) = bootstrap_subject(&f, &app, &provider.url()).await;
+	let run = root_run(
+		&f,
+		&app,
+		&token,
+		"Paused publication fence",
+		"Initial prompt",
+	)
+	.await;
+	let harness = Harness {
+		federation: f.clone(),
+	};
+
+	// Advance from READY/THINKING until mixed text + tool call are saved in `RunState::ToolCall`.
+	for _ in 0..3 {
+		if matches!(
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.run(outside, &TEST_FIXTURE, run.id)
+				.await)
+			.await
+			.unwrap()
+			.state,
+			aidash_server::domain::RunState::ToolCall(_)
+		) {
+			break;
+		}
+		assert!(harness.worker_once().await.unwrap());
+	}
+	assert!(matches!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.state,
+		aidash_server::domain::RunState::ToolCall(_)
+	));
+
+	// Hold `run_inbox_heads` on a separate connection: `lease_run` and `Guard::begin`
+	// succeed, and `NativeHome::response_message` (`beside_step` child) blocks inside
+	// PostgreSQL at `RunInbox::lock_ordered` while the step holds its authority lease.
+	let mut blocker = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let blocker_pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+		.scalar_one(&mut *blocker)
+		.await
+		.unwrap();
+	let seed_inbox = Query::select()
+		.columns(["id", "tenant"])
+		.from("task_executions")
+		.and_where(Expr::col("id").eq(Expr::value(run.id)))
+		.to_owned();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		&mut *blocker,
+		aidash_server::database::lock_order::LockResource::RunInboxHeads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|insert| {
+			insert
+				.columns(["run_id", "tenant"])
+				.from_subquery(seed_inbox)
+				.on_conflict(
+					reinhardt::query::OnConflict::column("run_id")
+						.update_columns(["tenant"])
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+
+	let step_harness = harness.clone();
+	let step_handle = tokio::spawn(async move { step_harness.worker_once().await });
+
+	common::wait_for_blocked(&f.store.pool, blocker_pid, 1).await;
+	let run_sup = f
+		.store
+		.run_drains
+		.current_run_supervisor(run.id)
+		.await
+		.expect("worker_once registers the Run's DrainSupervisor");
+	assert!(
+		run_sup.active_count() >= 1,
+		"beside_step publication child must be tracked under the Run's DrainSupervisor"
+	);
+	// Cancel the step while `beside_step` publication is blocked in PostgreSQL.
+	step_handle.abort();
+	let _ = step_handle.await;
+
+	let drain_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let drain_flag = drain_finished.clone();
+	let drain_store = f.store.clone();
+	let drain_task = tokio::spawn(async move {
+		drain_store.run_drains.drain_all().await;
+		drain_flag.store(true, Ordering::SeqCst);
+	});
+	// While `blocker` still holds `run_inbox_heads`, physical rollback/disposal is still draining.
+	tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+	blocker.rollback().await.unwrap();
+	tokio::time::timeout(std::time::Duration::from_secs(10), drain_task)
+		.await
+		.expect("RunDrains waits until child transaction disposal finishes")
+		.unwrap();
+	assert!(drain_finished.load(Ordering::SeqCst));
+	assert_eq!(
+		f.store
+			.run_drains
+			.current_run_supervisor(run.id)
+			.await
+			.unwrap()
+			.active_count(),
+		0
+	);
+	assert_eq!(
+		tool_invocations.load(Ordering::SeqCst),
+		0,
+		"tool call must not execute when mixed-text publication was cancelled"
+	);
+
+	// Release the aborted worker's lease so newer input can be admitted before retry.
+	let aborted_owner: Option<Uuid> =
+		sqlx::query_scalar("SELECT owner FROM run_leases WHERE run_id = $1")
+			.bind(run.id)
+			.fetch_optional(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	if let Some(owner) = aborted_owner {
+		f.store
+			.release_lease(&TEST_FIXTURE, run.id, owner)
+			.await
+			.unwrap();
+	}
+
+	let cancelled_count: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM messages WHERE thread_id = $1 AND content = 'cancelled while paused'",
+	)
+	.bind(run.thread_id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(cancelled_count, 0, "cancelled publication must not commit");
+
+	// Admit newer human input; verify a revoked worker token cannot bypass the lease fence,
+	// and the worker's next step fences out the stale ToolCall output & tool invocation.
+	let newer_key = format!("human:{}:{}", run.id, Uuid::new_v4());
+	let limit = aidash_server::database::test_root(async |outside| {
+		f.run_message_limit(outside, &run).await
+	})
+	.await
+	.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"newer human correction",
+				&newer_key,
+				limit,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+
+	let bypassed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Home::new(f.clone(), run.clone())
+				.response_message(
+					outside,
+					aborted_owner.unwrap_or_else(Uuid::new_v4),
+					0,
+					&format!("{}:1:output", run.id),
+					"revoked fence bypass",
+				)
+				.await
+		}))
+		.await;
+	assert!(bypassed.is_err(), "{bypassed:?}");
+
+	for _ in 0..8 {
+		let _ = harness.worker_once().await.unwrap();
+		if aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.is_terminal()
+		{
+			break;
+		}
+	}
+	assert_eq!(
+		tool_invocations.load(Ordering::SeqCst),
+		0,
+		"stale ToolCall epoch must be discarded without invoking plugin_0 after newer input"
+	);
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(
+		!snapshot.messages.iter().any(|m| {
+			m.content.contains("cancelled while paused")
+				|| m.content.contains("revoked fence bypass")
+		}),
+		"{:?}",
+		snapshot.messages
+	);
+	assert!(
+		snapshot
+			.messages
+			.iter()
+			.any(|m| m.content.contains("fresh answer incorporating newer input")),
+		"{:?}",
+		snapshot.messages
+	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn outbound_remote_home_publication_requires_current_authority(
+	#[future]
+	#[from(common::native_peer)]
+	home: common::PeerFixture,
+	#[future]
+	#[from(common::native_peer)]
+	#[with("aidash://receiving-node")]
+	receiver: common::PeerFixture,
+) {
+	use aidash_domain::nodes::NodeAddress;
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let home = home.await;
+	let receiver = receiver.await;
+	let (mut a, au, aschema) = home.runtime.parts();
+	let (mut b, bu, bschema) = receiver.runtime.parts();
+	let aa = home.application;
+	let ba = receiver.application;
+	for (f, app) in [(&mut a, &aa), (&mut b, &ba)] {
+		let mut profile = (*f.store.capabilities.0).clone();
+		profile.admission = true;
+		f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+		app.context.set_singleton(f.clone());
+	}
+	let an = NodeAddress::derived(a.config.deployment.as_str(), "acme");
+	let bn = NodeAddress::derived(b.config.deployment.as_str(), "acme");
+
+	let provider = MockServiceWorker::new();
+	let remote_turns = Arc::new(AtomicUsize::new(0));
+	{
+		let remote_turns = remote_turns.clone();
+		provider.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
+			let n = remote_turns.fetch_add(1, Ordering::SeqCst);
+			let message = if n == 0 {
+				json!({
+					"role": "assistant",
+					"content": "Outbound remote mixed text before tool.",
+					"tool_calls": [{
+						"id": "remote-tool-1",
+						"type": "function",
+						"function": {
+							"name": "thread_message",
+							"arguments": json!({"content": "Outbound remote tool progress"}).to_string()
+						}
+					}]
+				})
+			} else {
+				json!({
+						"role": "assistant",
+						"content": "Outbound remote final completion."
+				})
+			};
+			let finish = if message.get("tool_calls").is_some() {
+				"tool_calls"
+			} else {
+				"stop"
+			};
+			MockResponse::json(json!({
+				"choices": [{"index": 0, "finish_reason": finish, "message": message}],
+				"usage": {"prompt_tokens": 3, "completion_tokens": 3}
+			}))
+		}));
+	}
+	provider.start().await;
+	let endpoint = provider.url();
+
+	let (mut source_policy, token, task) =
+		common::bootstrap_with_context(&a, &aa, &endpoint, false).await;
+	let (receiver_policy, _bt, _) = common::bootstrap_with_context(&b, &ba, &endpoint, false).await;
+	for f in [&a, &b] {
+		f.store.keyless.declare_hosted_origin_of(&endpoint).unwrap();
+	}
+	source_policy["subjects"][aidash_domain::agent_subject(&bn.to_string(), "research", "1.0.0")] =
+		json!({"kind": "agent", "node": an.node});
+	common::replace_policy(&a.store, "acme", source_policy).await;
+	let mut receiver_bundle = serde_json::from_value(receiver_policy).unwrap();
+	aidash_application::registry::system::install_subjects(&mut receiver_bundle, &bn);
+	common::replace_policy(&b.store, "acme", json!(receiver_bundle)).await;
+
+	common::register_pair((&a, &aa, "acme"), (&b, &ba, "acme")).await;
+	let credential = common::issued_credential(&b.store, "acme", "alice").await;
+	assert_eq!(
+		common::set_peer_mapping(
+			&b,
+			"acme",
+			"alice",
+			json!({
+				"node": bn.node,
+				"source_node": an,
+				"source_subject": "alice",
+				"credential_id": credential["credential"]["id"],
+				"enabled": true,
+				"expected_revision": 0
+			}),
+		)
+		.await
+		.0,
+		200
+	);
+	for (f, local, other) in [(&a, &an, &bn), (&b, &bn, &an)] {
+		let admin = common::BrowserMapping::new(f, "acme", "alice").await;
+		let other_enc = other.to_string().replace(':', "%3A").replace('/', "%2F");
+		let path = format!(
+			"/api/tenants/acme/nodes/{}/registrations/{other_enc}/tool-lists",
+			local.node
+		);
+		let (status, body) = admin
+			.send(
+				"PUT",
+				&path,
+				json!({
+					"revision": 1,
+					"request": {"tools": ["*"], "hosts": []},
+					"allowance": ["*"],
+					"block": []
+				}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+	}
+
+	// Outbound remote Home: delegate Task on Home A to `research@1.0.0` on Node B.
+	let grant = Uuid::new_v4();
+	let (status, prepared) = common::request(
+		&aa,
+		&token,
+		"POST",
+		&format!("/api/tasks/{task}/remote-grants"),
+		json!({
+			"id": grant,
+			"node_id": bn.to_string(),
+			"agent": {"id": "research", "version": "1.0.0"},
+			"ttl_seconds": 300,
+			"semantic": {"mode": "disabled"}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{prepared}");
+	let (status, activated) = common::request(
+		&aa,
+		&token,
+		"POST",
+		&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{activated}");
+	let remote_run = aidash_server::database::test_root(async |outside| {
+		b.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == task)
+	.expect("admitted Run on Node B");
+
+	let worker_b = Harness {
+		federation: b.clone(),
+	};
+	// Advance READY -> THINKING -> TOOL_CALL on Node B so mixed text + tool call are staged.
+	for _ in 0..3 {
+		if matches!(
+			aidash_server::database::test_root(async |outside| b
+				.store
+				.run(outside, &TEST_FIXTURE, remote_run.id)
+				.await)
+			.await
+			.unwrap()
+			.state,
+			aidash_server::domain::RunState::ToolCall(_)
+		) {
+			break;
+		}
+		assert!(worker_b.worker_once().await.unwrap());
+	}
+	assert!(matches!(
+		aidash_server::database::test_root(async |outside| b
+			.store
+			.run(outside, &TEST_FIXTURE, remote_run.id)
+			.await)
+		.await
+		.unwrap()
+		.state,
+		aidash_server::domain::RunState::ToolCall(_)
+	));
+	let response_epoch = aidash_server::database::test_root(async |outside| {
+		b.store.run(outside, &TEST_FIXTURE, remote_run.id).await
+	})
+	.await
+	.unwrap()
+	.state
+	.tool()
+	.unwrap()
+	.response_epoch;
+	let home_thread = aidash_server::database::test_root(async |outside| {
+		a.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
+
+	// Unauthorized lease check: disable the peer mapping on Node B before the ToolCall
+	// step so worker authority is refused; assert zero messages reach Home A.
+	assert_eq!(
+		common::set_peer_mapping(
+			&b,
+			"acme",
+			"alice",
+			json!({
+				"node": bn.node,
+				"source_node": an,
+				"source_subject": "alice",
+				"credential_id": credential["credential"]["id"],
+				"enabled": false,
+				"expected_revision": 1
+			}),
+		)
+		.await
+		.0,
+		200
+	);
+	let _ = worker_b.worker_once().await.unwrap();
+	let unauthorized_home_msgs: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM messages WHERE thread_id = $1 AND content = 'Outbound remote mixed text before tool.'",
+	)
+	.bind(home_thread)
+	.fetch_one(a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		unauthorized_home_msgs, 0,
+		"no external run_message_output may execute under an unauthorized receiver lease"
+	);
+
+	// Re-enable peer mapping, resume Run on Node B, and drive to completion.
+	assert_eq!(
+		common::set_peer_mapping(
+			&b,
+			"acme",
+			"alice",
+			json!({
+				"node": bn.node,
+				"source_node": an,
+				"source_subject": "alice",
+				"credential_id": credential["credential"]["id"],
+				"enabled": true,
+				"expected_revision": 2
+			}),
+		)
+		.await
+		.0,
+		200
+	);
+	update_test_run(&b.store.pool, remote_run.id, |update| {
+		update
+			.value(Alias::new("control"), "ACTIVE")
+			.value_expr(
+				Alias::new("control_source"),
+				reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'system' ELSE control_source END"),
+			)
+			.value_expr(
+				Alias::new("control_revision"),
+				reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+			);
+	})
+	.await;
+
+	for _ in 0..10 {
+		let _ = worker_b.worker_once().await.unwrap();
+		if aidash_server::database::test_root(async |outside| {
+			b.store.run(outside, &TEST_FIXTURE, remote_run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.is_terminal()
+		{
+			break;
+		}
+	}
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| b
+			.store
+			.run(outside, &TEST_FIXTURE, remote_run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase(),
+		aidash_server::domain::RunPhase::Completed
+	);
+	let home_mixed: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+		"SELECT id, idempotency_key FROM messages \
+		 WHERE thread_id = $1 AND content = 'Outbound remote mixed text before tool.'",
+	)
+	.bind(home_thread)
+	.fetch_all(a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(home_mixed.len(), 1, "{home_mixed:?}");
+	assert_eq!(
+		home_mixed[0].1.as_deref(),
+		Some(
+			format!(
+				"scoped:{grant}:run_message_output:{}:{response_epoch}:output",
+				remote_run.id
+			)
+			.as_str()
+		)
+	);
+	let home_tool_msg: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM messages WHERE thread_id = $1 AND content = 'Outbound remote tool progress'",
+	)
+	.bind(home_thread)
+	.fetch_one(a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(home_tool_msg, 1);
+
+	cleanup(a, &au, &aschema).await;
+	cleanup(b, &bu, &bschema).await;
+}
+
+async fn update_test_run(
+	pool: &aidash_server::database::native::Pool,
+	run_id: Uuid,
+	set: impl FnOnce(&mut reinhardt::query::UpdateStatement),
+) {
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			set(update);
+			update.and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run_id)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 }

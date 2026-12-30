@@ -112,7 +112,7 @@ class ProviderToolSchema(unittest.TestCase):
     def setUpClass(cls):
         image = os.environ.get(
             "AIDASH_TEST_POSTGRES_IMAGE",
-            "aidash-orm-test-postgres:17-pg-jsonschema-0.3.4",
+            "aidash-orm-test-postgres:17-pgvector-0.8.7",
         )
         result = subprocess.run(
             [
@@ -146,7 +146,7 @@ class ProviderToolSchema(unittest.TestCase):
             time.sleep(0.1)
         else:
             raise AssertionError("disposable PostgreSQL did not become ready")
-        cls.sql("CREATE EXTENSION pg_jsonschema WITH SCHEMA public;")
+        cls.sql("CREATE EXTENSION pg_trgm WITH SCHEMA public;")
         # Load real pre-migration contracts; no fake validators or weakened checks.
         for path, name in [
             ("0011_binding_contract.sql", "aidash_qualified_ref_is_valid"),

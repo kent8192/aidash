@@ -236,8 +236,9 @@ impl Bound {
 			operation_id: operation.into(),
 			scratch_space_id: self.allocation.clone(),
 			run_id: run.into(),
-			code,
+			code: aidash_runner_protocol::CommandCode::Script(code),
 			expected_session_id: None,
+			duty_thread_id: None,
 			cwd: Some(cwd.unwrap_or_else(|| ".".into())),
 			timeout_seconds: None,
 			background: true,
@@ -248,6 +249,7 @@ impl Bound {
 			kind,
 			client_digest: None,
 			session: None,
+			staged: None,
 		};
 		self.submit(request, start).await
 	}
@@ -325,15 +327,25 @@ impl Bound {
 				.session(&session.operation_id, "python_session", &target)
 				.is_err()
 		{
-			let r = self
+			let expired = self
 				.scope
-				.record(&session.operation_id)
-				.map_err(|_| unavailable())?;
-			let stopping = r["interpreter_stopping"] == true && r["terminal_at"].is_null();
-			if r["pod_uid"] == target.uid && (r["status"] == "interrupted" || stopping) {
-				return Err(failure(Code::SessionInterrupted));
+				.command_file(&session.operation_id)?
+				.with_extension("expired");
+			if expired.try_exists().map_err(|_| unavailable())? {
+				// `expire_commands` never expires active or interrupted records,
+				// so an expired session record is a cleanly ended interpreter.
+				prior = None;
+			} else {
+				let r = self
+					.scope
+					.record(&session.operation_id)
+					.map_err(|_| unavailable())?;
+				let stopping = r["interpreter_stopping"] == true && r["terminal_at"].is_null();
+				if r["pod_uid"] == target.uid && (r["status"] == "interrupted" || stopping) {
+					return Err(failure(Code::SessionInterrupted));
+				}
+				prior = None;
 			}
-			prior = None;
 		}
 		let expected = expected.map(|id| id.to_string());
 		if expected.is_some() && prior.as_ref().map(|s| &s.operation_id) != expected.as_ref() {
@@ -379,13 +391,31 @@ impl Bound {
 		let id = operation(&request.operation_id)?.to_owned();
 		request.scratch_space_id.clone_from(&self.allocation);
 		let digest = request_identity(&json!(request));
-		if let Some(old) = load(&self.scope.command_file(&id)?)? {
-			if old["client_digest"] != digest || old["kind"] != "python_cell" {
-				return Err(failure(Code::CommandConflict));
+		{
+			let _lock = self.scope.execution_lock.lock().await;
+			self.scope.expire_commands()?;
+			if let Some(old) = load(&self.scope.command_file(&id)?)? {
+				if old["status"] == "refused" {
+					return Err(failure(Code::CommandRefused));
+				}
+				if old["client_digest"] != digest || old["kind"] != "python_cell" {
+					return Err(failure(Code::CommandConflict));
+				}
+				return self.reply(&old);
 			}
-			return self.reply(&old);
+			let expired = self.scope.command_file(&id)?.with_extension("expired");
+			if let Some(old) = load(&expired)? {
+				return Err(failure(if old["status"] == "refused" {
+					Code::CommandRefused
+				} else {
+					Code::CommandConflict
+				}));
+			}
 		}
-		if text(&request.code)?.len() > 65536 {
+		let aidash_runner_protocol::CommandCode::Script(code) = &request.code else {
+			return Err(bad());
+		};
+		if text(code)?.len() > 65536 {
 			return Err(bad());
 		}
 		let timeout = seconds(request.timeout_seconds.unwrap_or(600), 86400)?;
@@ -397,18 +427,19 @@ impl Bound {
 			.as_u64()
 			.unwrap_or(8388608);
 		let limit = (cap.saturating_sub(4096) / 6).clamp(1, 8388608);
-		request.code = format!(
+		request.code = aidash_runner_protocol::CommandCode::Script(format!(
 			"python3 -I -c {} cell {} {timeout} {limit} {} {}",
 			quote(PYTHON),
 			quote(&session.socket_path),
-			quote(&STANDARD.encode(&request.code)),
+			quote(&STANDARD.encode(code)),
 			quote(&STANDARD.encode(request.cwd.as_deref().unwrap_or(".")))
-		);
+		));
 		request.background = false;
 		let start = Start {
 			kind: "python_cell",
 			client_digest: Some(digest),
 			session: Some(session.operation_id),
+			staged: None,
 		};
 		self.submit(request, start).await
 	}
@@ -535,6 +566,9 @@ impl Bound {
 			match load(&path)? {
 				Some(record) => record,
 				None => {
+					if load(&path.with_extension("expired"))?.is_some() {
+						return Err(failure(Code::CommandNotFound));
+					}
 					let refused = json!({
 						"operation_id": id,
 						"kind": "preview",
@@ -749,7 +783,6 @@ impl GuestControl for Controller {
 		task: Uuid,
 		call: TaskRequest<FilePatchRequest>,
 	) -> Reply<FilePatchResult> {
-		let layer = call.placement.layer_id;
 		let (at, request) = self.bind(task, call, Gate::Admission).await?;
 		// A patch names the volume its claim was first sent to. Another volume
 		// holds no receipt of it, and a wiped one has lost files the receipt
@@ -758,7 +791,10 @@ impl GuestControl for Controller {
 		let mounted = read(&at.scope.space_file(&target.pod)).map_err(|_| unavailable())?;
 		let uid = &request.claim_uid;
 		if mounted["claim_uid"] != json!(uid)
-			|| !at.scope.same_volume(layer, uid, request.clears).await?
+			|| !at
+				.scope
+				.same_volume(&target.pod, uid, request.clears)
+				.await?
 		{
 			return Err(failure(Code::LayerGone));
 		}

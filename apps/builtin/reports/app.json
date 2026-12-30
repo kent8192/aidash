@@ -1,0 +1,327 @@
+{
+  "schema_version": 1,
+  "id": "aidash.reports",
+  "version": "1.0.0",
+  "name": "Reports",
+  "description": "Built-in model-free Reports app showing pending decisions, KGIs, certified and uncertified KPIs, stopped work, Duty finished Tasks, Goal judgments, spend, and Duties serving no KGI.",
+  "source": "builtin",
+  "entry": "server.ts",
+  "static_dir": "static",
+  "declared_effects": [
+    "records:read",
+    "records:write",
+    "aidash:tasks",
+    "aidash:runs",
+    "aidash:people",
+    "aidash:duties",
+    "aidash:decisions",
+    "aidash:spend",
+    "aidash:settings",
+    "notify",
+    "events:emit"
+  ],
+  "bundled_tools": [
+    {
+      "name": "report-router",
+      "description": "Model-free Router of a Report Duty: compares what the follower follows with the previous firing and rings their bell only when something changed or a KGI fell behind its pace.",
+      "runtime": "deno",
+      "entry": "tools/report_router.ts",
+      "declared_effects": [
+        "records:read",
+        "records:write",
+        "aidash:tasks",
+        "aidash:runs",
+        "aidash:people",
+        "aidash:duties",
+        "aidash:decisions",
+        "aidash:spend",
+        "aidash:settings",
+        "notify",
+        "events:emit"
+      ],
+      "data_flows": [
+        {
+          "read": [
+            "records:read",
+            "aidash:tasks",
+            "aidash:runs",
+            "aidash:people",
+            "aidash:duties",
+            "aidash:decisions",
+            "aidash:spend",
+            "aidash:settings"
+          ],
+          "to": "bell"
+        },
+        {
+          "read": [
+            "records:read",
+            "aidash:tasks",
+            "aidash:runs",
+            "aidash:people",
+            "aidash:duties",
+            "aidash:decisions",
+            "aidash:spend",
+            "aidash:settings"
+          ],
+          "to": "collection:follow"
+        },
+        {
+          "read": [
+            "records:read",
+            "aidash:tasks",
+            "aidash:runs",
+            "aidash:people",
+            "aidash:duties",
+            "aidash:decisions",
+            "aidash:spend",
+            "aidash:settings"
+          ],
+          "to": "topic:reports.follow.*"
+        }
+      ],
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["event", "trigger", "open_tasks"],
+        "properties": {
+          "event": {
+            "description": "The event that fired the Duty."
+          },
+          "trigger": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "open_tasks": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["act", "drop"]
+          }
+        }
+      },
+      "examples": [
+        {
+          "name": "An event of no trigger is refused",
+          "input": {
+            "event": null,
+            "trigger": {},
+            "open_tasks": []
+          },
+          "expected_error": "names no trigger"
+        }
+      ]
+    },
+    {
+      "name": "report-clock",
+      "description": "Watcher of a Report Duty: emits one event per check, so its Router compares KGIs with their pace once a day.",
+      "runtime": "deno",
+      "entry": "tools/report_clock.ts",
+      "declared_effects": [],
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "output_schema": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "examples": [
+        {
+          "name": "One check is due",
+          "input": {},
+          "expected_output": [
+            {
+              "kind": "daily_pace_check"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "measure-throughput",
+      "description": "Counts completed Tasks for one KGI or KPI and writes the measurement Record with this tool's version as its writer.",
+      "runtime": "python",
+      "entry": "tools/measure_throughput.py",
+      "declared_effects": [
+        "records:read",
+        "records:write",
+        "aidash:tasks",
+        "aidash:people",
+        "aidash:duties"
+      ],
+      "data_flows": [
+        {
+          "read": ["aidash:tasks"],
+          "to": "collection:measurement",
+          "coverage": "complete"
+        }
+      ],
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["node", "indicator_id", "indicator_kind"],
+        "properties": {
+          "node": {
+            "type": "string",
+            "minLength": 1
+          },
+          "indicator_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "indicator_kind": {
+            "type": "string",
+            "enum": ["kgi", "kpi"]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "array",
+        "maxItems": 0
+      },
+      "examples": [
+        {
+          "name": "Only a KGI or a KPI is measured",
+          "input": {
+            "node": "able-oak-abcd1234",
+            "indicator_id": "00000000-0000-4000-8000-000000000001",
+            "indicator_kind": "budget"
+          },
+          "expected_error": "indicator_kind must be kgi or kpi."
+        }
+      ]
+    }
+  ],
+  "duty_templates": [
+    {
+      "id": "reports.measurement",
+      "version": "1.0.0",
+      "path": "duty_templates/measurement.json"
+    },
+    {
+      "id": "reports.follow",
+      "version": "1.0.0",
+      "path": "duty_templates/follow.json"
+    }
+  ],
+  "cdn_dependencies": [
+    {
+      "name": "htmx.org",
+      "version": "2.0.4",
+      "url": "https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js",
+      "integrity": "sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+",
+      "crossorigin": "anonymous"
+    },
+    {
+      "name": "htmx-ext-sse",
+      "version": "2.2.4",
+      "url": "https://cdn.jsdelivr.net/npm/htmx-ext-sse@2.2.4/dist/sse.min.js",
+      "integrity": "sha384-A986SAtodyH8eg8x8irJnYUk7i9inVQqYigD6qZ9evobksGNIXfeFvDwLSHcp31N",
+      "crossorigin": "anonymous"
+    }
+  ],
+  "settings_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://aidash.internal/apps/builtin/reports/settings.schema.json",
+    "title": "Reports Placement Settings",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "limits": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "tenant_kgi": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "default": 3,
+            "description": "Maximum active Tenant KGIs writable through the Reports UI."
+          },
+          "node_kgi": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "default": 3,
+            "description": "Maximum active Node KGIs per Node writable through the Reports UI."
+          },
+          "duty_kpi": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "default": 3,
+            "description": "Maximum active KPIs per Duty writable through the Reports UI."
+          }
+        }
+      },
+      "measurement_retention_months": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 60,
+        "default": 13,
+        "description": "Retention period in months applied to each Node's measurement Collection."
+      },
+      "default_follow_rules": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "tenant_kgis": {
+            "type": "boolean",
+            "default": true,
+            "description": "New members follow Tenant KGIs by default."
+          },
+          "administered_node_kgis": {
+            "type": "boolean",
+            "default": true,
+            "description": "New members follow KGIs of Nodes they administer by default."
+          },
+          "requested_duties": {
+            "type": "boolean",
+            "default": true,
+            "description": "New members follow Duties they request by default."
+          },
+          "default_batch_minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10080,
+            "default": 60,
+            "description": "Default Delayed Event batch window in minutes for Duty-triggered Report Duties."
+          },
+          "default_pace_threshold_ratio": {
+            "type": "number",
+            "minimum": 0.01,
+            "maximum": 1,
+            "default": 0.2,
+            "description": "Default pace-behind threshold ratio (0.2 = 20%) for daily KGI pace notices."
+          }
+        }
+      }
+    }
+  }
+}

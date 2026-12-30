@@ -1,21 +1,13 @@
 //! Unit tests for the capability profile after `ContentLimits` (#1168).
-#[rstest::fixture]
-fn profile(#[default(1 << 30)] bytes: u64) -> crate::capabilities::Profile {
-	crate::capabilities::Profile {
-		working_bytes: bytes,
-		..Default::default()
-	}
-}
 
 #[rstest::rstest]
 #[case(1 << 30, true)]
 #[case((1 << 30) + 1, false)]
-fn working_quota_cannot_exceed_runner_export_ceiling(
-	#[case] bytes: u64,
-	#[case] valid: bool,
-	#[with(bytes)] profile: crate::capabilities::Profile,
-) {
-	assert_eq!(profile.working_bytes, bytes);
+fn working_quota_cannot_exceed_runner_export_ceiling(#[case] bytes: u64, #[case] valid: bool) {
+	let profile = crate::capabilities::Profile {
+		working_bytes: bytes,
+		..Default::default()
+	};
 	assert_eq!(crate::capabilities::Runtime::new(profile).is_ok(), valid);
 }
 

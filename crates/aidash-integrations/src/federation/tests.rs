@@ -481,7 +481,7 @@ async fn composite_authority_responses_can_complete_after_the_leaf_deadline(
 			let entered = entered.clone();
 			async move {
 				entered.fetch_add(1, Ordering::SeqCst);
-				tokio::time::sleep(Duration::from_secs(11)).await;
+				tokio::time::sleep(Duration::from_millis(250)).await;
 				Json(json!({"completed":true}))
 			}
 		}),
@@ -489,8 +489,11 @@ async fn composite_authority_responses_can_complete_after_the_leaf_deadline(
 	let (_server, origin) = serve(app).await;
 	let key = TestKey::new();
 	let client = transport(&key, &origin);
-	let result = client
-		.request(&route(&origin, None), "POST", path, Some(&json!({})))
+	let result = LEAF_TIMEOUT_OVERRIDE
+		.scope(
+			Duration::from_millis(120),
+			client.request(&route(&origin, None), "POST", path, Some(&json!({}))),
+		)
 		.await;
 	assert_eq!(observed.load(Ordering::SeqCst), 1);
 	if leaf_timeout {

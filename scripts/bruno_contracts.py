@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 import re
 
+from bruno_catalog import read_json, unpack
+
 ROOT = Path(__file__).resolve().parents[1]
 COLLECTION = ROOT / "server/tests/bruno"
 CATALOG = COLLECTION / "contracts.json"
@@ -52,6 +54,8 @@ PEER = {
     "Authorization": "Bearer not-a-federation-token",
     "X-Aidash-Protocol": "0.6",
 }
+# The token prefix with a payload no server signed.
+ACP_OPERATION = {"Authorization": "Bearer aidash-acp-op-v1.e30.e30"}
 COOKIE = {
     "Cookie": "{{session_cookie}}",
     "Origin": "{{browser_origin}}",
@@ -234,7 +238,7 @@ def inventory(output):
 
 
 def load_manifest():
-    routes = json.loads(CATALOG.read_text())
+    routes = unpack(read_json(CATALOG))
     manifest = json.loads(MANIFEST.read_text())
     expected = Counter(key(route) for route in routes)
     if not expected or any(count != 1 for count in expected.values()):
@@ -272,7 +276,7 @@ def load_manifest():
 
 
 def render():
-    routes = json.loads(CATALOG.read_text())
+    routes = unpack(read_json(CATALOG))
     by_key = {key(route): route for route in routes}
     directory = COLLECTION / "contracts"
     directory.mkdir(exist_ok=True)
@@ -376,7 +380,7 @@ def render():
         if 200 <= status < 300 and contract is not None:
             js.append(
                 'test("Documented response fields and types", function () { const contract='
-                + json.dumps(contract, separators=(",", ":"))
+                + json.dumps(contract, sort_keys=True, separators=(",", ":"))
                 + '; function valid(value,schema){if(schema===true)return true;if(schema===false)return false;if(schema.$ref)return valid(value,contract.definitions[schema.$ref.split("/").pop().replace(/~1/g,"/").replace(/~0/g,"~")]);if(schema.anyOf)return schema.anyOf.some(item=>valid(value,item));if(schema.oneOf)return schema.oneOf.filter(item=>valid(value,item)).length===1;if(schema.allOf&&!schema.allOf.every(item=>valid(value,item)))return false;if(schema.enum&&!schema.enum.some(item=>JSON.stringify(item)===JSON.stringify(value)))return false;const types=Array.isArray(schema.type)?schema.type:schema.type?[schema.type]:[];if(types.length&&!types.some(type=>type==="null"?value===null:type==="array"?Array.isArray(value):type==="object"?value!==null&&typeof value==="object"&&!Array.isArray(value):type==="integer"?Number.isInteger(value):typeof value===type))return false;if(value!==null&&typeof value==="object"&&!Array.isArray(value)){if((schema.required||[]).some(field=>!(field in value)))return false;for(const [field,property] of Object.entries(schema.properties||{}))if(field in value&&!valid(value[field],property))return false;}if(Array.isArray(value)&&schema.items&&!value.every(item=>valid(item,schema.items)))return false;return true;}expect(valid(res.getBody(),contract.schema)).to.equal(true); });'
             )
         if checks:
@@ -938,6 +942,18 @@ def render():
                 immutable=method != "GET",
             )
             continue
+        if path.startswith("/internal/acp/"):
+            # Only the token minted for one Operation opens these routes (ADR
+            # 0279). No public response carries that token, so these scenarios
+            # prove that nothing else is admitted.
+            for label, headers in [
+                ("Require the Operation token", {}),
+                ("Refuse an Operation token that does not verify", ACP_OPERATION),
+                ("Refuse a Subject Credential", SUBJECT),
+                ("Refuse a Deployment Administrator", DEPLOYMENT_ADMINISTRATOR),
+            ]:
+                add(endpoint, label, 401, headers=headers, immutable=method != "GET")
+            continue
         if path == "/api/tenants" and method == "POST":
             # The creation API authenticates itself, after parsing the body.
             label = json.dumps({"label": "Bruno contract"})
@@ -1015,9 +1031,16 @@ def render():
         if route["name"] == "thread-correct":
             uri = path.replace("{id}", MISSING)
             body = json.dumps({"reason": "The total in row 12 is wrong", "deliverable_ids": [MISSING]})
+            with_model = json.dumps({
+                "reason": "The total in row 12 is wrong",
+                "deliverable_ids": [MISSING],
+                "task_model": {"model": {"id": "model", "version": "1.0.0"}},
+            })
             add(endpoint, "Anonymous correction is rejected", 401, path=uri, body=body)
-            add(endpoint, "An unavailable Thread takes no correction", 404,
+            add(endpoint, "A correction without a Conductor model is rejected", 422,
                 path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "An unavailable Thread takes no correction", 403,
+                path=uri, headers=SUBJECT, body=with_model)
             add(endpoint, "A correction names what it corrects", 400,
                 path=uri, headers=SUBJECT, body='{"reason": "The total in row 12 is wrong"}')
             continue
@@ -1025,7 +1048,7 @@ def render():
             uri = path.replace("{id}", MISSING).replace("{call}", MISSING)
             body = json.dumps({"settlement_id": MISSING, "note": "Checked by hand"})
             add(endpoint, "Anonymous call check is rejected", 401, path=uri, body=body)
-            add(endpoint, "An unavailable Task has no calls to check", 404,
+            add(endpoint, "An unavailable Task has no calls to check", 403,
                 path=uri, headers=SUBJECT, body=body)
             add(endpoint, "Typed call IDs reject invalid UUIDs", 400,
                 path=path.replace("{id}", MISSING).replace("{call}", "not-a-uuid"),
@@ -1047,7 +1070,7 @@ def render():
             body = json.dumps({"expected_revision": 0, "document": {}, "changes": [],
                                "summary": "Add review", "reason": "Check the result"})
             add(endpoint, "Anonymous Topology Request is rejected", 401, path=uri, body=body)
-            add(endpoint, "A direct Thread has no Conductor to receive an edit", 403,
+            add(endpoint, "A direct Thread has no Conductor to receive an edit", 409,
                 path=uri, headers=SUBJECT, body=body)
             add(endpoint, "A Topology Request requires a base revision and reason", 422,
                 path=uri, headers=SUBJECT, body="{}")
@@ -1094,6 +1117,26 @@ def render():
             add(endpoint, "A direct Thread has no Conductor or team", 200,
                 path=path.replace("{id}", "{{thread_id}}"), headers=SUBJECT,
                 checks="expect(res.getBody().conducted).to.equal(false); expect(res.getBody().conductor).to.equal(null); expect(res.getBody().participants).to.deep.equal([]);")
+            continue
+        if route["name"] == "completion-reviews":
+            add(endpoint, "Anonymous callers cannot list Completion Reviews", 401)
+            add(endpoint, "Deployment credentials cannot list Tenant reviews", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "A subject without any pending decisions sees an empty queue", 200,
+                headers=SUBJECT, checks="expect(res.getBody()).to.deep.equal([]);")
+            continue
+        if route["name"] == "decide_completion_review":
+            approval = '{"action":"approve","expected_revision":0}'
+            add(endpoint, "Anonymous callers cannot approve a completion", 401,
+                body=approval, immutable=True)
+            add(endpoint, "Deployment credentials cannot decide a Tenant review", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=approval, immutable=True)
+            add(endpoint, "An unavailable review cannot be approved", 403,
+                headers=SUBJECT, body=approval, immutable=True)
+            add(endpoint, "Requesting changes requires feedback", 422, headers=SUBJECT,
+                body='{"action":"request_changes","expected_revision":0}', immutable=True)
+            add(endpoint, "A decision requires the reviewed revision", 422, headers=SUBJECT,
+                body='{"action":"approve"}', immutable=True)
             continue
         if route["name"] in {"node-kanban", "node-reports", "node-thread-visibility-update"}:
             uri = path.replace("{node}", "{{tenant_node}}")
@@ -1766,6 +1809,34 @@ def render():
                 add(endpoint, "Unknown Ticket fields are rejected", 422,
                     headers=SUBJECT, body=json.dumps({"area_id": MISSING, "file_id": MISSING, "unexpected": True}))
                 add(endpoint, "Ticket input is required", 422, headers=SUBJECT, body="{}")
+            continue
+        memory_lists = {
+            "memory-grants-list": "grants",
+            "memory-reconciliation-supersessions-list": "supersessions",
+            "memory-reconciliation-counter-evidence-list": "counter_evidence",
+        }
+        if route["name"] in memory_lists:
+            field = memory_lists[route["name"]]
+            add(endpoint, "Deployment Administrator cannot read Tenant memory", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "Subject reads the empty memory collection", 200,
+                headers=SUBJECT, checks=f'expect(res.getBody().{field}).to.eql([]);')
+            continue
+        memory_writes = {
+            "memory-grant-unshare": "grant",
+            "memory-reconciliation-supersession-undo": "supersession",
+            "memory-reconciliation-pin-clear": "pin",
+            "memory-reconciliation-counter-evidence-acknowledge": "counter_evidence",
+        }
+        if route["name"] in memory_writes:
+            parameter = memory_writes[route["name"]]
+            add(endpoint, "Deployment Administrator cannot change Tenant memory", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, immutable=True)
+            add(endpoint, "Unknown memory resource cannot be changed", 404,
+                headers=SUBJECT, immutable=True)
+            add(endpoint, "Typed memory ID rejects malformed UUID", 400,
+                path=path.replace("{" + parameter + "}", "not-a-uuid"),
+                headers=SUBJECT, immutable=True)
             continue
         if route["name"] == "memory-learning-update":
             enrollment = "/api/threads/{{thread_id}}/memory/learning"

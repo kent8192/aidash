@@ -7,6 +7,7 @@ use crate::{
 	registry::DefinitionValidation,
 };
 use aidash_domain::ForbiddenReason;
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	Task, TaskStatus,
 	approval_rules::{
@@ -25,6 +26,17 @@ use aidash_domain::{
 };
 use serde_json::json;
 use uuid::Uuid;
+
+/// Validate the request before attempting a model selection or assignment.
+pub fn validate_reason(reason: &str) -> Result<()> {
+	aidash_domain::nonempty(reason, "generation reason")?;
+	if reason.len() > 4096 {
+		return Err(Error::Invalid(
+			"generation reason exceeds 4096 bytes".into(),
+		));
+	}
+	Ok(())
+}
 
 pub async fn assign(
 	outside: &mut crate::OutsideTx,
@@ -110,6 +122,39 @@ pub async fn assign_in_restricted(
 	assign_in_drafted(scope, task_id, policy_id, reason, validation, members, None).await
 }
 
+/// Options constraining agent reuse and generation for a caller.
+#[derive(Default)]
+pub struct AssignmentOptions<'a> {
+	pub members: Option<&'a [EntityRef]>,
+	pub draft: Option<&'a aidash_domain::generation::policy::Draft>,
+	/// Set when a Script tool or an app asks (#1657 d19).
+	pub script: Option<ScriptCaller<'a>>,
+}
+
+/// A Script tool's request names a policy and a draft, so it gets an Agent made
+/// from them and never another Agent of the Catalog that would fit the Task.
+/// A policy that needs a person's approval refuses it.
+#[derive(Clone, Copy, Default)]
+pub struct ScriptCaller<'a> {
+	/// The Agent an earlier call of the same Task got for the same draft.
+	pub reuse: Option<&'a EntityRef>,
+	/// The generation depth of the Agents the script works under. The Task is
+	/// the person's own, so its subject chain does not name them.
+	pub depth_above: i32,
+}
+
+/// Enforce #1657 d19: a Script tool caller may only invoke a Generation Policy
+/// that does not require human approval.
+pub fn require_policy_no_approval(policy: &Policy) -> Result<()> {
+	if policy.spec.approval_required {
+		return Err(Error::Refused(
+			"generation policy requires human approval and cannot be called from a Script tool"
+				.into(),
+		));
+	}
+	Ok(())
+}
+
 /// [`assign_in_restricted`] with what an Agent wrote for a free-form generated
 /// agent (#1012, ADR 0143). A draft needs a policy in free-form mode.
 pub async fn assign_in_drafted(
@@ -121,13 +166,94 @@ pub async fn assign_in_drafted(
 	members: Option<&[EntityRef]>,
 	draft: Option<&aidash_domain::generation::policy::Draft>,
 ) -> Result<Assignment> {
-	aidash_domain::nonempty(reason, "generation reason")?;
-	if reason.len() > 4096 {
-		return Err(Error::Invalid(
-			"generation reason exceeds 4096 bytes".into(),
-		));
-	}
+	assign_in_drafted_with_options(
+		scope,
+		task_id,
+		policy_id,
+		reason,
+		validation,
+		AssignmentOptions {
+			members,
+			draft,
+			script: None,
+		},
+	)
+	.await
+}
+
+/// [`assign_in_drafted`] with explicit caller options.
+pub async fn assign_in_drafted_with_options(
+	scope: &mut dyn GenerationAssignmentScope,
+	task_id: Uuid,
+	policy_id: &str,
+	reason: &str,
+	validation: &DefinitionValidation,
+	options: AssignmentOptions<'_>,
+) -> Result<Assignment> {
+	let AssignmentOptions {
+		members,
+		draft,
+		script,
+	} = options;
+	validate_reason(reason)?;
 	let task = scope.task(task_id).await?;
+	assign_locked_with_options(
+		scope,
+		task,
+		policy_id,
+		reason,
+		validation,
+		AssignmentOptions {
+			members,
+			draft,
+			script,
+		},
+	)
+	.await
+}
+
+/// Continue in the same assignment scope after selecting a model under the
+/// Task lock. Do not reacquire the earlier admission locks.
+pub async fn assign_locked(
+	scope: &mut dyn GenerationAssignmentScope,
+	task: Task,
+	policy_id: &str,
+	reason: &str,
+	validation: &DefinitionValidation,
+	members: Option<&[EntityRef]>,
+	draft: Option<&aidash_domain::generation::policy::Draft>,
+) -> Result<Assignment> {
+	assign_locked_with_options(
+		scope,
+		task,
+		policy_id,
+		reason,
+		validation,
+		AssignmentOptions {
+			members,
+			draft,
+			script: None,
+		},
+	)
+	.await
+}
+
+/// [`assign_locked`] with explicit caller options.
+pub async fn assign_locked_with_options(
+	scope: &mut dyn GenerationAssignmentScope,
+	task: Task,
+	policy_id: &str,
+	reason: &str,
+	validation: &DefinitionValidation,
+	options: AssignmentOptions<'_>,
+) -> Result<Assignment> {
+	let AssignmentOptions {
+		members,
+		draft,
+		script,
+	} = options;
+	validate_reason(reason)?;
+	let task_id = task.id;
 	let thread = scope.thread(task.thread_id).await?;
 	scope.context(thread.attributes.clone());
 	if !scope.inherit_task_origin(task_id).await?
@@ -144,7 +270,10 @@ pub async fn assign_in_drafted(
 	require(scope, &resource, "generation.read").await?;
 	// The policy must exist even when no Agent is generated. The Task's lock
 	// serializes retries; the exclusive policy lock waits until one is.
-	scope.read_policy(policy_id).await?;
+	let policy = scope.read_policy(policy_id).await?;
+	if script.is_some() {
+		require_policy_no_approval(&policy)?;
+	}
 	if let Some(existing) = scope.existing(task_id).await? {
 		if existing.tenant != scope.tenant()
 			|| existing.root_subject != scope.subject()
@@ -209,6 +338,13 @@ pub async fn assign_in_drafted(
 		}) {
 			continue;
 		}
+		if script.is_some_and(|script| {
+			script
+				.reuse
+				.is_none_or(|agent| agent.id != entry.id || agent.version != entry.version)
+		}) {
+			continue;
+		}
 		let subject = qualified_agent(&node, &entry.id, &entry.version);
 		// A generated agent is reused only in chains of the person whose chain
 		// generated it; anyone else needs a person's Catalog Approval (#1012).
@@ -255,7 +391,10 @@ pub async fn assign_in_drafted(
 	}
 	// The exclusive policy lock serializes quota reservations.
 	let policy = scope.policy(policy_id).await?;
-	create_in_drafted(scope, &task, policy, reason, None, validation, draft).await
+	create_for(
+		scope, &task, policy, reason, None, validation, draft, script,
+	)
+	.await
 }
 /// A `task_assign` that a Run started by a Remote Grant forwards to its Home (ADR 0139).
 /// The assignee is only an Agent of the Home Node that holds the Thread, existing or
@@ -434,6 +573,31 @@ pub async fn create_in_drafted(
 	validation: &DefinitionValidation,
 	draft: Option<&aidash_domain::generation::policy::Draft>,
 ) -> Result<Assignment> {
+	create_for(
+		scope, task, policy, reason, foreign, validation, draft, None,
+	)
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_for(
+	scope: &mut dyn GenerationCreationScope,
+	task: &Task,
+	policy: Policy,
+	reason: &str,
+	foreign: Option<&Intent>,
+	validation: &DefinitionValidation,
+	draft: Option<&aidash_domain::generation::policy::Draft>,
+	script: Option<ScriptCaller<'_>>,
+) -> Result<Assignment> {
+	let mut policy = policy;
+	aidash_domain::registry::bindings::repin_exposure_tools(
+		scope.node_id(),
+		&mut policy.spec.template.config,
+	);
+	if script.is_some() {
+		require_policy_no_approval(&policy)?;
+	}
 	let search: Search = aidash_domain::deliverable::search_requirements(&task.requirements)?;
 	if !policy.spec.enabled {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
@@ -467,9 +631,13 @@ pub async fn create_in_drafted(
 		scope.catalog_entry(&reference, action).await?;
 	}
 	let previous_depth = scope.previous_depth().await?;
-	let depth = previous_depth.unwrap_or(0).max(foreign.map_or(0, |intent| {
-		intent.lineage.iter().map(|a| a.depth).max().unwrap_or(0)
-	})) + 1;
+	let depth = previous_depth
+		.unwrap_or(0)
+		.max(foreign.map_or(0, |intent| {
+			intent.lineage.iter().map(|a| a.depth).max().unwrap_or(0)
+		}))
+		.max(script.map_or(0, |script| script.depth_above))
+		+ 1;
 	let active = scope.active(&policy.id).await?;
 	let allowances = policy.reservation(active, depth)?;
 	let id = scope.request_id();
@@ -503,9 +671,9 @@ pub async fn create_in_drafted(
 		Resolution::Approve(_) | Resolution::Ask | Resolution::Judge | Resolution::Proceed => None,
 	};
 	let status = if !policy.spec.approval_required || given.is_some() {
-		"QUEUED"
+		GenerationStatus::Queued
 	} else {
-		"PENDING_APPROVAL"
+		GenerationStatus::PendingApproval
 	};
 	let lifetime_seconds = foreign.map_or(policy.spec.limits.lifetime(), |intent| {
 		(intent.expires_at - scope.now())
@@ -532,7 +700,9 @@ pub async fn create_in_drafted(
 		// The request is recorded as asked, then as approved by the person whose
 		// rule or mode gave the approval.
 		Some(by) => {
-			scope.history(id, "PENDING_APPROVAL", reason).await?;
+			scope
+				.history(id, GenerationStatus::PendingApproval, reason)
+				.await?;
 			scope
 				.history(id, status, &format!("approved in advance through {by}"))
 				.await?;

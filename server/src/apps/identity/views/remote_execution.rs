@@ -18,10 +18,15 @@ pub async fn message(
 	Path((task, id)): Path<(Uuid, Uuid)>,
 	Json(input): Json<RemoteExecutionMessageInput>,
 ) -> ViewResult<Response> {
-	if let Err(error) = crate::http::validate(&input) {
-		return Ok(error.http_response());
-	}
-	crate::http::json(api::message(service.runtime.clone(), actor, (task, id), input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(error) = crate::http::validate(&input) {
+			return Ok(error.http_response());
+		}
+		crate::http::json(
+			api::message(outside, service.runtime.clone(), actor, (task, id), input).await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -35,10 +40,15 @@ pub async fn control(
 	Path((task, id)): Path<(Uuid, Uuid)>,
 	Json(input): Json<RemoteExecutionControlInput>,
 ) -> ViewResult<Response> {
-	if let Err(error) = crate::http::validate(&input) {
-		return Ok(error.http_response());
-	}
-	crate::http::json(api::control(service.runtime.clone(), actor, (task, id), input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(error) = crate::http::validate(&input) {
+			return Ok(error.http_response());
+		}
+		crate::http::json(
+			api::control(outside, service.runtime.clone(), actor, (task, id), input).await,
+		)
+	}))
+	.await
 }
 
 /// A person on the Home declines the call a remote Run is paused on.
@@ -53,10 +63,15 @@ pub async fn decline_call(
 	Path((task, id)): Path<(Uuid, Uuid)>,
 	Json(input): Json<RemoteExecutionDeclineInput>,
 ) -> ViewResult<Response> {
-	if let Err(error) = crate::http::validate(&input) {
-		return Ok(error.http_response());
-	}
-	crate::http::json(api::decline_call(service.runtime.clone(), actor, (task, id), input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(error) = crate::http::validate(&input) {
+			return Ok(error.http_response());
+		}
+		crate::http::json(
+			api::decline_call(outside, service.runtime.clone(), actor, (task, id), input).await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -82,7 +97,10 @@ pub async fn activate(
 	#[inject] actor: Actor,
 	Path((task, id)): Path<(Uuid, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::activate(service.runtime.clone(), actor, (task, id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(api::activate(outside, service.runtime.clone(), actor, (task, id)).await)
+	}))
+	.await
 }
 
 #[post(
@@ -95,7 +113,12 @@ pub async fn activation_binding(
 	#[inject] peer: InboundCall,
 	Json(input): Json<VerifyInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::activation_binding(service.runtime.clone(), peer.0, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			api::activation_binding(outside, service.runtime.clone(), peer.0, input).await,
+		)
+	}))
+	.await
 }
 
 use crate::authorization::identity::Actor;

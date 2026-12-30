@@ -18,12 +18,12 @@ drill = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(drill)
 NAME = "projects/aidash-production/locations/us-central1/backupPlans/aidash-production-pre-update/backups/pre-update-g3-012345abcdef"
 SETTINGS = {"billing_account": "000000-000000-000000", "folder_id": "123", "region": "us-central1", "client_cidr": "192.0.2.1/32", "namespace": "aidash-production", "ledger_claim": "memory-recovery", "source_cluster": "projects/aidash-production/locations/us-central1/clusters/production"}
-BACKUP = {"name": NAME, "state": "SUCCEEDED", "containsVolumeData": True, "volumeCount": 1, "resourceCount": 4, "selectedApplications": {"namespacedNames": [{"namespace": "aidash-production", "name": "aidash"}]}, "clusterMetadata": {"cluster": SETTINGS["source_cluster"]}}
+BACKUP = {"name": NAME, "state": "SUCCEEDED", "containsVolumeData": True, "containsSecrets": True, "volumeCount": 1, "resourceCount": 4, "selectedApplications": {"namespacedNames": [{"namespace": "aidash-production", "name": "aidash"}]}, "clusterMetadata": {"cluster": SETTINGS["source_cluster"]}}
 VOLUMES = [{"sourcePvc": {"namespace": "aidash-production", "name": "postgres"}, "state": "SUCCEEDED"}]
 
 
 def sealed_release(first="b", second="c"):
-    return {"source_sha":"a" * 40, "images":{kind:f"us-central1-docker.pkg.dev/aidash-production/aidash/{kind}@sha256:" + (second if kind == "control" else first) * 64 for kind in ("app", "postgres", "sandbox", "observer", "nats", "control", "edge", "caddy")}}
+    return {"source_sha":"a" * 40, "images":{kind:f"us-central1-docker.pkg.dev/aidash-production/aidash/{kind}@sha256:" + (second if kind == "control" else first) * 64 for kind in ("app", "sandbox", "nats", "control", "caddy")}}
 
 
 class RestoreDrillTests(unittest.TestCase):
@@ -50,6 +50,40 @@ class RestoreDrillTests(unittest.TestCase):
                     volumes[0]["sourcePvc"]["name"] = SETTINGS["ledger_claim"]
                 with self.assertRaises(ValueError):
                     drill.validate_baseline(entry, SETTINGS, backup, volumes)
+
+    def test_baseline_accepts_stateless_zero_volume_and_enforces_shared_backup_rules(self):
+        stateless = {**BACKUP, "containsVolumeData": False, "volumeCount": 0}
+        self.assertEqual(drill.validate_baseline({"pre_update_backup": NAME}, SETTINGS, stateless, []), [])
+        stateless_flag_true = {**BACKUP, "containsVolumeData": True, "volumeCount": 0}
+        self.assertEqual(drill.validate_baseline({"pre_update_backup": NAME}, SETTINGS, stateless_flag_true, []), [])
+        for bad_name, bad_backup, bad_volumes in [
+            ("no_resources", {**stateless, "resourceCount": 0}, []),
+            ("no_secrets", {**stateless, "containsSecrets": False}, []),
+            ("missing_secrets", {k: v for k, v in stateless.items() if k != "containsSecrets"}, []),
+            ("volume_count_without_flag", {**BACKUP, "containsVolumeData": False, "volumeCount": 1}, VOLUMES),
+            ("negative_volume_count", {**stateless, "volumeCount": -1}, []),
+            ("bool_volume_count", {**stateless, "volumeCount": True}, []),
+            ("zero_count_with_volumes", stateless, VOLUMES),
+        ]:
+            with self.subTest(case=bad_name):
+                with self.assertRaises(ValueError):
+                    drill.validate_baseline({"pre_update_backup": NAME}, SETTINGS, bad_backup, bad_volumes)
+
+    def test_zero_volume_restore_succeeds_only_with_zero_restored_volumes(self):
+        receipt = {"id": "012345abcdef", "project_id": "aidash-drill-012345abcdef", "settings": SETTINGS, "backup": NAME, "state_bucket": "aidash-production-state"}
+        prefix = "projects/aidash-drill-012345abcdef/locations/us-central1"
+        target = {"project_id": receipt["project_id"], "cluster": prefix + "/clusters/restore-drill", "restore_plan": prefix + "/restorePlans/pre-update-drill"}
+        plan = {"cluster": target["cluster"], "backupPlan": NAME.rsplit("/backups/", 1)[0], "restoreConfig": {"namespacedResourceRestoreMode": "MERGE_SKIP_ON_CONFLICT", "volumeDataRestorePolicy": "RESTORE_VOLUME_DATA_FROM_BACKUP", "selectedNamespaces": {"namespaces": [SETTINGS["namespace"]]}, "clusterResourceRestoreScope": {"noGroupKinds": True}}}
+        stateless = {**BACKUP, "containsVolumeData": False, "volumeCount": 0}
+        body = drill.restore_body(receipt)
+        ok_result = {**body, "state": "SUCCEEDED", "volumesRestoredCount": 0, "completeTime": "2026-10-23T01:00:00Z"}
+        with tempfile.TemporaryDirectory() as root, patch.object(drill, "outputs", return_value=target), patch.object(drill.subprocess, "check_output", return_value=json.dumps({"environments": {"production": {"pre_update_backup": NAME}}})), patch.object(drill, "call", side_effect=[stateless, {"volumeBackups": []}, plan, {}, ok_result]), patch.object(drill.time, "sleep"):
+            drill.restore(pathlib.Path(root), receipt)
+            self.assertEqual(receipt["phase"], "resources_restored")
+        bad_result = {**ok_result, "volumesRestoredCount": 1}
+        with tempfile.TemporaryDirectory() as root, patch.object(drill, "outputs", return_value=target), patch.object(drill.subprocess, "check_output", return_value=json.dumps({"environments": {"production": {"pre_update_backup": NAME}}})), patch.object(drill, "call", side_effect=[stateless, {"volumeBackups": []}, plan, {}, bad_result]), patch.object(drill.time, "sleep"):
+            with self.assertRaisesRegex(ValueError, "Unexpected restored volumes"):
+                drill.restore(pathlib.Path(root), receipt)
 
     def test_volume_inventory_reads_every_page_before_validating_the_ledger_exclusion(self):
         pages = [{"volumeBackups": VOLUMES, "nextPageToken": "next"}, {"volumeBackups": [{"sourcePvc": {"namespace": "aidash-production", "name": "memory-recovery"}, "state": "SUCCEEDED"}]}]

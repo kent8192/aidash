@@ -2,6 +2,7 @@
 use super::contracts::RequestAccess;
 use crate::{
 	Error,
+	apps::identity::repositories::remote_grants::clock_timestamp,
 	authorization::{Authorization, access::Access, catalog, execution, identity::SubjectIdentity},
 	database::visibility::VisibilityEpoch,
 	federation::Federation,
@@ -17,13 +18,16 @@ use aidash_application::{
 		publication::GenerationPublication,
 	},
 };
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	generation::{policy::Policy, requests::Request},
 	registry::{EntityRef, Entry},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use reinhardt::query::{Alias, Expr, ExprTrait as _, Query, QueryStatementBuilder, SimpleExpr};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait as _, JoinType, Query, QueryStatementBuilder, SimpleExpr, TableRef,
+};
 use serde_json::Value;
 
 use uuid::Uuid;
@@ -45,6 +49,30 @@ struct Terminal<'a> {
 /// any of that person's chains, or a Duty of theirs that names it and has not
 /// stopped for good (a paused one still counts, so resuming it works).
 const IN_USE: &str = "(EXISTS (SELECT 1 FROM task_executions u JOIN authorization_execution ue ON ue.run_id = u.id WHERE u.tenant = g.tenant AND u.agent_id = g.agent_id AND u.agent_version = g.agent_version AND u.phase NOT IN ('COMPLETED', 'FAILED', 'CANCELLED') AND ue.root_subject = g.root_subject AND u.task_id <> g.task_id) OR EXISTS (SELECT 1 FROM duties d WHERE d.tenant = g.tenant AND d.agent_id = g.agent_id AND d.agent_version = g.agent_version AND d.requester = g.root_subject AND (d.halt IS NULL OR d.halt IN ('paused', 'failures'))))";
+/// Whether a script still holds the agent of request `g`: an agent a script
+/// asked for stays until the script's own Task ends (#1657 d19).
+fn held_by_script() -> SimpleExpr {
+	Expr::exists(
+		Query::select()
+			.expr(Expr::value(1_i32))
+			.from_as(Alias::new("script_tool_agent_calls"), Alias::new("c"))
+			.join(
+				JoinType::InnerJoin,
+				TableRef::table_alias(Alias::new("tasks"), Alias::new("ct")),
+				Expr::col(("ct", "id")).eq(Expr::col(("c", "caller_task_id"))),
+			)
+			.and_where(Expr::col(("c", "tenant")).eq(Expr::col(("g", "tenant"))))
+			.and_where(Expr::col(("c", "task_id")).eq(Expr::col(("g", "local_task_id"))))
+			.and_where(Expr::col(("ct", "status")).is_not_in([
+				"COMPLETED",
+				"FAILED",
+				"CANCELLED",
+				"ABANDONED",
+			]))
+			.to_owned(),
+	)
+	.into()
+}
 struct Read {
 	runtime: Federation,
 	_visibility: VisibilityEpoch,
@@ -55,36 +83,45 @@ impl GenerationProvisioning for NativeProvisioning {
 	fn now(&self) -> DateTime<Utc> {
 		Utc::now()
 	}
-	async fn dispatch_remote(&self) -> aidash_application::Result<()> {
-		crate::apps::execution::repositories::node_cancellations::reconcile(&self.runtime).await?;
-		crate::authorization::execution::conductor::journal::reconcile::reconcile(&self.runtime)
+	async fn dispatch_remote(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<()> {
+		crate::apps::execution::repositories::node_cancellations::reconcile(outside, &self.runtime)
 			.await?;
-		crate::generation::remote::dispatch::reconcile(&self.runtime)
+		// The loop behind this port runs every 500 ms. The whole reconciler has
+		// its own service at 30 seconds (ADR 0218).
+		crate::authorization::execution::conductor::journal::reconcile::reconcile_node_stops(
+			outside,
+			&self.runtime,
+		)
+		.await?;
+		crate::generation::remote::dispatch::reconcile(outside, &self.runtime)
 			.await
 			.map(|_| ())
 			.map_err(Into::into)
 	}
-	async fn reconcile_foreign(&self) -> aidash_application::Result<()> {
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| crate::generation::foreign::reconcile(outside, &self.runtime).await,
-		))
-		.await
-		.map(|_| ())
-		.map_err(Into::into)
+	async fn reconcile_foreign(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<()> {
+		crate::generation::foreign::reconcile(outside, &self.runtime)
+			.await
+			.map(|_| ())
+			.map_err(Into::into)
 	}
-	async fn reconcile_retirements(&self) -> aidash_application::Result<()> {
-		Ok(
-			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-				async |outside| {
-					super::lifecycle::retirement_cleanup::reconcile(outside, &self.runtime.store)
-						.await
-				},
-			))
-			.await?,
-		)
+	async fn reconcile_retirements(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<()> {
+		Ok(super::lifecycle::retirement_cleanup::reconcile(outside, &self.runtime.store).await?)
 	}
-	async fn begin_read(&self) -> aidash_application::Result<Box<dyn GenerationProvisionRead>> {
-		let visibility = VisibilityEpoch::begin_for(&self.runtime.store, "provisioning").await?;
+	async fn begin_read(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<Box<dyn GenerationProvisionRead>> {
+		let visibility =
+			VisibilityEpoch::begin_for(outside, &self.runtime.store, "provisioning").await?;
 		Ok(Box::new(Read {
 			runtime: self.runtime.clone(),
 			_visibility: visibility,
@@ -217,7 +254,10 @@ impl GenerationProvisioning for NativeProvisioning {
 
 #[async_trait]
 impl GenerationProvisionRead for Read {
-	async fn jobs(&mut self) -> aidash_application::Result<Vec<Request>> {
+	async fn jobs(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<Vec<Request>> {
 		let f = &self.runtime;
 		let pending = Expr::exists(
 			Query::select()
@@ -235,8 +275,15 @@ impl GenerationProvisionRead for Read {
 				.to_owned(),
 		)
 		.not();
-		let jobs:Vec<Request>=crate::database::query_as(&reinhardt::query::Query::select().expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col(reinhardt::query::ColumnRef::table_asterisk("g")))).from_as(reinhardt::query::Alias::new("generation_requests"), reinhardt::query::Alias::new("g")).join(reinhardt::query::JoinType::LeftJoin, reinhardt::query::TableRef::table_alias(reinhardt::query::Alias::new("task_executions"), reinhardt::query::Alias::new("r")), reinhardt::query::Expr::cust("r.task_id = g.task_id AND r.agent_id = g.agent_id AND r.agent_version = g.agent_version")).and_where(pending).and_where(reinhardt::query::Expr::cust(format!("g.local_task_id IS NOT NULL AND g.status IN ('PENDING_APPROVAL', 'QUEUED', 'ACTIVE') AND (g.status = 'QUEUED' OR g.expires_at <= CLOCK_TIMESTAMP() OR (g.status = 'PENDING_APPROVAL' AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = g.local_task_id AND t.status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'ABANDONED'))) OR (r.phase IN ('COMPLETED', 'FAILED', 'CANCELLED') AND NOT (g.status = 'ACTIVE' AND g.foreign_intent IS NULL AND {IN_USE})))"))).order_by_expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col((reinhardt::query::Alias::new("g"), reinhardt::query::Alias::new("created_at")))), reinhardt::query::Order::Asc).order_by_expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col((reinhardt::query::Alias::new("g"), reinhardt::query::Alias::new("id")))), reinhardt::query::Order::Asc).limit(32).to_string(reinhardt::query::PostgresQueryBuilder))
-        .fetch_all(f.store.pool.in_scope(&TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile))).await?;
+		// Its expiry still ends an agent that a script holds.
+		let held = Expr::col(("g", "status"))
+			.eq("ACTIVE")
+			.and(Expr::col(("g", "foreign_intent")).is_null())
+			.and(Expr::col(("g", "expires_at")).gt(clock_timestamp()))
+			.and(held_by_script())
+			.not();
+		let jobs:Vec<Request>=crate::database::query_as(&reinhardt::query::Query::select().expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col(reinhardt::query::ColumnRef::table_asterisk("g")))).from_as(reinhardt::query::Alias::new("generation_requests"), reinhardt::query::Alias::new("g")).join(reinhardt::query::JoinType::LeftJoin, reinhardt::query::TableRef::table_alias(reinhardt::query::Alias::new("task_executions"), reinhardt::query::Alias::new("r")), reinhardt::query::Expr::cust("r.task_id = g.task_id AND r.agent_id = g.agent_id AND r.agent_version = g.agent_version")).and_where(pending).and_where(held).and_where(reinhardt::query::Expr::cust(format!("g.local_task_id IS NOT NULL AND g.status IN ('PENDING_APPROVAL', 'QUEUED', 'ACTIVE') AND (g.status = 'QUEUED' OR g.expires_at <= CLOCK_TIMESTAMP() OR (g.status = 'PENDING_APPROVAL' AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = g.local_task_id AND t.status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'ABANDONED'))) OR (r.phase IN ('COMPLETED', 'FAILED', 'CANCELLED') AND NOT (g.status = 'ACTIVE' AND g.foreign_intent IS NULL AND {IN_USE})))"))).order_by_expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col((reinhardt::query::Alias::new("g"), reinhardt::query::Alias::new("created_at")))), reinhardt::query::Order::Asc).order_by_expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col((reinhardt::query::Alias::new("g"), reinhardt::query::Alias::new("id")))), reinhardt::query::Order::Asc).limit(32).to_string(reinhardt::query::PostgresQueryBuilder))
+        .fetch_all(f.store.pool.in_scope_with(outside, &TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile))).await?;
 		Ok(jobs)
 	}
 	fn notify(&self) {
@@ -392,11 +439,18 @@ impl GenerationActivationScope for Activation<'_> {
 		aidash_application::generation::lifecycle::announce(
 			&mut crate::bootstrap::generation_lifecycle_scope(self.runtime, &mut self.access.tx),
 			job,
-			"ACTIVE",
+			aidash_domain::generation::lifecycle::GenerationRequestStatus::Active,
 		)
 		.await
 	}
 	async fn delegate(&mut self, task: Uuid, agent: &EntityRef) -> aidash_application::Result<()> {
+		let tenant = self.access.identity.tenant.clone();
+		crate::apps::registry::repositories::script_tools::hold_wanted(
+			&mut **self.access.tx,
+			&tenant,
+			task,
+		)
+		.await?;
 		execution::delegate_in(self.runtime, self.access, task, agent).await?;
 		crate::authorization::execution::conductor::teams::generated(
 			self.access,
@@ -448,7 +502,7 @@ impl GenerationTerminalScope for Terminal<'_> {
 		}
 		let used: bool = crate::database::native::query_scalar(
 			&reinhardt::query::Query::select()
-				.expr(reinhardt::query::Expr::cust(IN_USE))
+				.expr(Expr::cust(IN_USE).or(held_by_script()))
 				.from_as(
 					reinhardt::query::Alias::new("generation_requests"),
 					reinhardt::query::Alias::new("g"),
@@ -469,7 +523,7 @@ impl GenerationTerminalScope for Terminal<'_> {
 	async fn transition(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		reason: &str,
 	) -> aidash_application::Result<()> {

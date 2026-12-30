@@ -1,6 +1,7 @@
 //! Runs the actual server executable with deterministic before/after SQL cuts.
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use reinhardt::test::fixtures::temp_dir;
 #[cfg(unix)]
 use std::os::{fd::AsRawFd, unix::process::CommandExt};
@@ -164,7 +165,9 @@ async fn handover_nodes(
 	#[with("handover-b",_environment.clone(),true)]
 	second: BoxFuture<'static, Node>,
 ) -> HandoverNodes {
-	let (a, b) = tokio::join!(first, second);
+	// One after the other: starting a Node opens a root, and this task may hold one.
+	let a = first.await;
+	let b = second.await;
 	HandoverNodes {
 		nodes: [a, b],
 		_environment: _environment.await,
@@ -367,7 +370,9 @@ async fn real_server_sigkill_at_durable_cut(
 		point,
 		participant,
 	} = fixture;
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	let marker = directory
 		.path()
 		.join(format!("{}.{point}.reached", manifest.id));
@@ -395,11 +400,25 @@ async fn real_server_sigkill_at_durable_cut(
 						assert!(matches!(revision, 0 | 1));
 						if revision == 1 {
 							assert_eq!(
-								a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+								aidash_server::database::test_root(async |outside| a
+									.f
+									.store
+									.thread(outside, &TEST_FIXTURE, wa)
+									.await)
+								.await
+								.unwrap()
+								.revision,
 								1
 							);
 							assert_eq!(
-								b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+								aidash_server::database::test_root(async |outside| b
+									.f
+									.store
+									.thread(outside, &TEST_FIXTURE, wb)
+									.await)
+								.await
+								.unwrap()
+								.revision,
 								1
 							);
 						}
@@ -440,13 +459,17 @@ async fn real_server_sigkill_at_durable_cut(
 	}
 	let restored = Instant::now();
 	// Resubmitting the same manifest is idempotent.
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	tokio::time::timeout(WallDuration::from_secs(180), async {
 		loop {
-			if coordinator::status(&a.f, manifest.id)
-				.await
-				.unwrap()
-				.complete
+			if aidash_server::database::test_root(async |outside| {
+				coordinator::status(outside, &a.f, manifest.id).await
+			})
+			.await
+			.unwrap()
+			.complete
 			{
 				break;
 			}
@@ -455,7 +478,11 @@ async fn real_server_sigkill_at_durable_cut(
 	})
 	.await
 	.expect("convergence after service restoration");
-	let result = coordinator::status(&a.f, manifest.id).await.unwrap();
+	let result = aidash_server::database::test_root(async |outside| {
+		coordinator::status(outside, &a.f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		result.decision.as_deref(),
 		Some(if abort { "ABORT" } else { "COMMIT" })
@@ -463,12 +490,14 @@ async fn real_server_sigkill_at_durable_cut(
 	for (node, thread) in [(&a, wa), (&b, wb)] {
 		let expected = i64::from(!abort);
 		assert_eq!(
-			node.f
+			aidash_server::database::test_root(async |outside| node
+				.f
 				.store
-				.thread(&TEST_FIXTURE, thread)
-				.await
-				.unwrap()
-				.revision,
+				.thread(outside, &TEST_FIXTURE, thread)
+				.await)
+			.await
+			.unwrap()
+			.revision,
 			expected
 		);
 		assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);

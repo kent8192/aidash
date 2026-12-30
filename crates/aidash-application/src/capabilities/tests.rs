@@ -1,7 +1,8 @@
 use super::*;
 use aidash_domain::ForbiddenReason;
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
-	RunControl, RunPhase,
+	RunPhase,
 	capabilities::{
 		faults::PodFault,
 		operations::{AdmissionLimits, AreaSnapshot, MountedFile},
@@ -13,7 +14,7 @@ use rstest::{fixture, rstest};
 use uuid::Uuid;
 
 struct Control {
-	operation: aidash_domain::capabilities::operations::OperationState,
+	operation: aidash_domain::capabilities::operations::OperationScope,
 	result: Value,
 	calls: Vec<&'static str>,
 	failure: Option<&'static str>,
@@ -22,12 +23,12 @@ struct Control {
 #[fixture]
 fn control() -> Control {
 	Control {
-		operation: aidash_domain::capabilities::operations::OperationState {
+		operation: aidash_domain::capabilities::operations::OperationScope {
 			area_id: Uuid::from_u128(11),
 			run_id: Uuid::from_u128(12),
 			principal: "subject".into(),
 			kind: "code_interpreter".into(),
-			state: "prepared".into(),
+			state: OperationState::Prepared,
 			pod: false,
 		},
 		result: json!({"prior":"unchanged"}),
@@ -59,7 +60,7 @@ impl crate::ports::capabilities::OperationControlScope for Control {
 	async fn load(
 		&mut self,
 		id: Uuid,
-	) -> Result<aidash_domain::capabilities::operations::OperationState> {
+	) -> Result<aidash_domain::capabilities::operations::OperationScope> {
 		assert_eq!(id, Uuid::from_u128(13));
 		self.record("load")?;
 		Ok(self.operation.clone())
@@ -69,7 +70,7 @@ impl crate::ports::capabilities::OperationControlScope for Control {
 		change: aidash_domain::capabilities::operations::Cancellation,
 	) -> Result<()> {
 		self.record("change")?;
-		self.operation.state = change.state.into();
+		self.operation.state = change.state;
 		if let Some(result) = change.result {
 			self.result = result;
 		}
@@ -112,13 +113,13 @@ async fn cancelling_prepared_operations_releases_the_area_before_persisting_a_sa
 #[rstest]
 #[case::submitted("submitted")]
 #[case::running("running")]
-#[case::unknown("unknown")]
+#[case::uncertain("uncertain")]
 #[tokio::test]
 async fn dispatched_cancellation_preserves_saved_results_and_leaves_writer_reconciliation_pending(
 	mut control: Control,
 	#[case] state: &str,
 ) {
-	control.operation.state = state.into();
+	control.operation.state = state.parse().unwrap();
 	assert_eq!(
 		poll(
 			&mut control,
@@ -144,7 +145,7 @@ async fn terminal_operations_only_project_the_saved_result_even_on_cancel(
 	mut control: Control,
 	#[case] state: &str,
 ) {
-	control.operation.state = state.into();
+	control.operation.state = state.parse().unwrap();
 	assert_eq!(
 		poll(
 			&mut control,
@@ -222,24 +223,17 @@ fn input() -> ShellRequest {
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::from_u128(2),
 		task_id: Uuid::from_u128(3),
 		thread_id: Uuid::from_u128(4),
 		home_node: "aidash://home".into(),
 		agent_id: "agent".into(),
 		agent_version: "1".into(),
-		phase: RunPhase::Ready,
-		control: RunControl::Active,
 		step: 3,
 		revision: 5,
 		observed_input_seq: 7,
 		ledger_worker_ready: true,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: Utc::now(),
+		..crate::test_support::ready_run_metadata(Utc::now())
 	}
 }
 struct Scope {
@@ -737,4 +731,114 @@ async fn invalid_extra_shape_retains_the_original_rollback_boundary_after_runnin
 		]
 	);
 	assert!(scope.accepted.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn duty_shell_admission_persists_thread_hint_and_serializes_command_request(
+	mut scope: Scope,
+	run: RunMetadata,
+	input: ShellRequest,
+) {
+	use crate::capabilities::pod::{SHELL, accept, command_request};
+	use crate::ports::capabilities::{
+		execution_pod::{EgressCredential, ExecutionPodSettings},
+		pod_operations::{PodContext, PodOperation},
+	};
+	use std::sync::Arc;
+
+	let own_thread = run.thread_id;
+	let space_id = Uuid::from_u128(55);
+	accept(
+		&mut scope,
+		&run,
+		input.clone(),
+		None,
+		SHELL,
+		&space_id.to_string(),
+		"duties/daily",
+	)
+	.await
+	.unwrap();
+	let admitted = scope.accepted.pop().expect("accepted Duty operation");
+	assert_eq!(admitted.input["duty_thread_id"], json!(own_thread));
+
+	let make_op = |input: Value| PodOperation {
+		generation: 1,
+		id: admitted.id,
+		tenant: "acme".into(),
+		run_id: run.id,
+		kind: SHELL.into(),
+		state: OperationState::Prepared,
+		input,
+		result: json!({}),
+		run_finished: false,
+		run_cancelled: false,
+		admission_disabled: false,
+	};
+	let context = PodContext {
+		runtime: Arc::new(crate::capabilities::pod::tests::Runtime::default()),
+		admission: None,
+		credential: Some(EgressCredential("cred".into())),
+		browser_credential: String::new(),
+		settings: ExecutionPodSettings {
+			fallback_images: Vec::new(),
+			command_slots: 8,
+			scratch_space_id: space_id.to_string(),
+			image: "sandbox:latest".into(),
+			cpu: 1,
+			cpu_millis: None,
+			task_capacity: None,
+			task_reservation: Default::default(),
+			memory_bytes: 1,
+			capacity_bytes: 1,
+			docker_enabled: false,
+			tenant_id: Some("acme".into()),
+		},
+	};
+
+	let req = command_request(&make_op(admitted.input.clone()), &context).unwrap();
+	assert_eq!(req.duty_thread_id, Some(own_thread));
+	let wire = serde_json::to_value(&req).unwrap();
+	assert_eq!(wire["duty_thread_id"], json!(own_thread));
+	assert_eq!(wire["cwd"], json!("duties/daily"));
+
+	// A pre-upgrade admitted Duty operation lacks `duty_thread_id` and must omit
+	// it on retry so its command identity matches the original Runner journal.
+	let mut legacy_input = admitted.input.clone();
+	legacy_input
+		.as_object_mut()
+		.unwrap()
+		.remove("duty_thread_id");
+	let legacy_req = command_request(&make_op(legacy_input), &context).unwrap();
+	assert_eq!(legacy_req.duty_thread_id, None);
+	let legacy_wire = serde_json::to_value(&legacy_req).unwrap();
+	assert!(legacy_wire.get("duty_thread_id").is_none());
+
+	// A non-Duty (Thread) shell command does not persist or send `duty_thread_id`.
+	let mut thread_scope = self::scope(run.clone());
+	accept(
+		&mut thread_scope,
+		&run,
+		input,
+		None,
+		SHELL,
+		&space_id.to_string(),
+		&format!("threads/{own_thread}"),
+	)
+	.await
+	.unwrap();
+	let thread_admitted = thread_scope
+		.accepted
+		.pop()
+		.expect("accepted Thread operation");
+	assert!(thread_admitted.input.get("duty_thread_id").is_none());
+	let thread_req = command_request(&make_op(thread_admitted.input), &context).unwrap();
+	assert_eq!(thread_req.duty_thread_id, None);
+	assert!(
+		serde_json::to_value(&thread_req)
+			.unwrap()
+			.get("duty_thread_id")
+			.is_none()
+	);
 }

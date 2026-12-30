@@ -395,14 +395,7 @@ class Fixture:
             if "capability_load" in names and probe.searched and not probe.loaded:
                 probe.loaded = True
                 found = self.search_result(view, "skill")
-                return {"tool_calls": [("capability_load", {"alias": found.get("alias"),
-                                                            "digest": found.get("digest")})]}
-            if "skill_load" in names and not probe.loaded:
-                if "skill_list" in names and not probe.searched:
-                    probe.searched = True
-                    return {"tool_calls": [("skill_list", {})]}
-                probe.loaded = True
-                return {"tool_calls": [("skill_load", self.schema_arguments(body, "skill_load", view))]}
+                return {"tool_calls": [("capability_load", {"alias": found["alias"]})]}
             return {"content": "Reminder: invoice INV-2026-0105 for 155.00 USD is overdue. Reminder complete."}
         if behavior == "approval-escalator":
             if probe.asked == 0:

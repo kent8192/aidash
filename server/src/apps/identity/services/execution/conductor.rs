@@ -1,5 +1,66 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[path = "conductor/duties.rs"]
+mod duties;
+#[cfg(test)]
+mod registry_fixtures {
+	use aidash_domain::tenancy::TenantName;
+	use serde_json::{Value, json};
+
+	pub(super) fn test_entry(kind: &str, id: &str, config: Value) -> crate::registry::Entry {
+		serde_json::from_value(json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": kind,
+			"name": {"en": id, "ja": id},
+			"description": {"en": "test fixture"},
+			"capabilities": ["web.search"],
+			"languages": ["en"],
+			"config": config
+		}))
+		.unwrap()
+	}
+
+	pub(super) async fn seed_agent(store: &crate::store::Store) -> crate::registry::Entry {
+		let acme = TenantName::new("acme").unwrap();
+		let registry =
+			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
+		crate::tenant_roots::register_entry(
+			&registry,
+			&acme,
+			test_entry(
+				"model",
+				"model",
+				json!({
+					"provider": "openai_compatible",
+					"model_id": "fixture",
+					"endpoint": "http://127.0.0.1:9999/v1",
+					"context_window": 128000,
+					"provider_max_output_tokens": 4096,
+					"modalities": ["text"],
+					"cost": {}
+				}),
+			),
+		)
+		.await;
+		crate::tenant_roots::register_entry(
+			&registry,
+			&acme,
+			test_entry(
+				"agent",
+				"worker",
+				json!({
+					"model": {"id": "model", "version": "1.0.0"},
+					"instructions": "Work",
+					"bindings": [],
+					"remove_default": []
+				}),
+			),
+		)
+		.await
+	}
+}
+
 #[path = "conductor/entry_inputs.rs"]
 mod entry_inputs;
 #[path = "conductor/journal.rs"]
@@ -27,12 +88,12 @@ pub(crate) mod taint;
 pub(crate) mod teams;
 #[path = "conductor/work_queues.rs"]
 pub(crate) mod work_queues;
-use super::{Access, AuthoritySlot, WorkerAuthority};
+use super::{Access, WorkerAuthority};
 use crate::{
 	Error, Result,
 	apps::{
 		identity::repositories::subnodes::{
-			Creation, Management, binding_authority, usable_tool_bindings,
+			BindingUser, Creation, Management, binding_authority, usable_tool_bindings,
 		},
 		registry::repositories::bindings,
 		workspaces::repositories::goals,
@@ -89,6 +150,14 @@ impl Saved {
 
 	pub(crate) fn is_stop_settled(&self) -> bool {
 		self.state.is_stop_settled() && !self.pending_stop_effects
+	}
+
+	/// Producer participant name if `task_id` is a Delivery Follow-up Task (ADR 0274).
+	pub(crate) fn follow_up_producer_for_task(&self, task_id: Uuid) -> Option<&str> {
+		self.state
+			.follow_ups
+			.find_by_task(task_id)
+			.map(|req| req.producer.participant.as_str())
 	}
 
 	/// The number of the last event in this team's journal.
@@ -185,9 +254,13 @@ pub(crate) async fn choose_playbooks(
 ) -> Result<ThreadPlaybooks> {
 	let mut pinned = record.clone();
 	for reference in &mut pinned.items {
-		let (entry, _) = approved_playbook(access, reference).await?;
+		let (entry, mut playbook) = approved_playbook(access, reference).await?;
+		record
+			.fill(reference, &mut playbook)
+			.map_err(Error::InvalidDocument)?;
 		*reference = EntityRef::from(&entry);
 	}
+	duties::check_choices(access, &pinned).await?;
 	write_playbooks(access, thread, &pinned).await?;
 	Ok(pinned)
 }
@@ -259,7 +332,7 @@ fn after_commit(result: Result<Value>, committed: bool) -> Result<Value> {
 		return result;
 	}
 	aidash_application::tools::after_kept_step(
-		result.map_err(crate::apps::execution::repositories::tools::kept_step_error),
+		result.map_err(crate::apps::execution::repositories::tools::operation_error),
 		|words| aidash_domain::coordination::Refusal::FollowUpRefused { words },
 	)
 	.map_err(Into::into)
@@ -486,6 +559,12 @@ async fn check(
 		..SUPPORTED
 	};
 	let mut violations = topology::validate(doc, &supported);
+	let readers: std::collections::BTreeSet<_> = doc
+		.load_balancing
+		.iter()
+		.flat_map(|queue| queue.declared_page_image_readers())
+		.cloned()
+		.collect();
 	let mut team = BTreeMap::new();
 	for (i, p) in doc.participants.iter_mut().enumerate() {
 		participants::check(access, live, p, i, &mut violations).await?;
@@ -549,9 +628,35 @@ async fn check(
 					Some(pinned) => Some(serde_json::from_value(pinned.clone())?),
 					None => requested_model,
 				};
+				let mut needs_image = readers.contains(id.as_str());
 				let mut selection = None;
 				if let Some(model_ref) = actual_model {
-					match catalog::resolve(access, &model_ref, "model", "registry.read").await {
+					// A pinned Model is a dependency of the named Agent on this
+					// Node (ADR 0095). The Conductor's subject chain names only the
+					// requester, so the Agent's subject is spelled out here. A
+					// caller-selected Model still requires the caller's own approval.
+					let consumer = match entry.as_ref().filter(|_| pinned.is_some()) {
+						Some(agent) => {
+							let node = store.deployment.node(access.catalog_node().await?);
+							Some(aidash_domain::qualified_agent(
+								&node,
+								&agent.id,
+								&agent.version,
+							))
+						}
+						None => None,
+					};
+					let resolved: Result<_> =
+						aidash_application::authorization::catalog::resolve_for(
+							&mut crate::bootstrap::catalog_scope(access),
+							&model_ref,
+							"model",
+							"registry.read",
+							consumer.as_slice(),
+						)
+						.await
+						.map_err(Into::into);
+					match resolved {
 						Ok(entry) if pinned.is_none() => {
 							let reference = EntityRef::from(&entry);
 							*model = Some(format_reference(&reference));
@@ -568,6 +673,7 @@ async fn check(
 							| Error::Refused(_)
 							| Error::ToolRefused(_),
 						) => {
+							needs_image = false;
 							issue(
 								Rule::Models,
 								"model_unavailable",
@@ -590,6 +696,7 @@ async fn check(
 					)
 					.await
 					{
+						needs_image = false;
 						match e {
 							Error::TaskModel(_)
 							| Error::ForbiddenBecause(_)
@@ -618,9 +725,27 @@ async fn check(
 						false,
 						false,
 						configured,
-						None,
+						if needs_image {
+							selection.as_ref()
+						} else {
+							None
+						},
 					)
 					.await?;
+					if needs_image && !snapshot.model_reads_page_images() {
+						issue(
+							Rule::Models,
+							"page_image_model_required",
+							if selection.is_some() {
+								"model"
+							} else {
+								"agent"
+							},
+							&format!(
+								"Participant {id} must read original page images. Choose a model with image input and a current image/png route."
+							),
+						);
+					}
 					let config = AgentConfig::from_snapshot(&snapshot)?;
 					if !snapshot.agent_plugins.is_empty() {
 						issue(
@@ -630,7 +755,14 @@ async fn check(
 							"Choose an Agent whose bindings can be limited by a Subnode.",
 						);
 					}
-					let usable = usable_tool_bindings(access, &snapshot, &config).await?;
+					let node = store.deployment.node(access.catalog_node().await?);
+					let usable = usable_tool_bindings(
+						access,
+						&snapshot,
+						&config,
+						BindingUser::Participant(&node),
+					)
+					.await?;
 					let mut granted = binding_authority(&usable, &config)?;
 					granted
 						.tools
@@ -725,6 +857,7 @@ async fn check(
 			_ => {}
 		}
 	}
+	duties::check(access, store, doc, &mut violations).await?;
 	Ok((violations, team))
 }
 
@@ -865,16 +998,27 @@ pub(crate) async fn validated_playbook(
 	store: &crate::store::Store,
 	reference: &EntityRef,
 ) -> Result<Playbook> {
-	let (_, playbook) = checked_playbook(access, store, reference).await?;
+	let (_, playbook) = checked_playbook(
+		access,
+		store,
+		&ThreadPlaybooks::as_written(reference.clone()),
+	)
+	.await?;
 	Ok(playbook)
 }
 
 async fn checked_playbook(
 	access: &mut Access,
 	store: &crate::store::Store,
-	reference: &EntityRef,
+	record: &ThreadPlaybooks,
 ) -> Result<(EntityRef, Playbook)> {
-	let (entry, playbook) = approved_playbook(access, reference).await?;
+	let reference = record
+		.as_written_item()
+		.ok_or_else(|| Error::Internal("a checked Playbook is used as written".into()))?;
+	let (entry, mut playbook) = approved_playbook(access, reference).await?;
+	record
+		.fill(reference, &mut playbook)
+		.map_err(Error::InvalidDocument)?;
 	let pinned = EntityRef::from(&entry);
 	if let Some(mut document) = playbook.single_topology() {
 		let (errors, _) = check(access, store, &mut document, None).await?;
@@ -902,21 +1046,105 @@ async fn checked_playbook(
 	}
 }
 
-/// Pin `reference` as the Thread's Playbook, used as written, and return it.
+/// Pin the one Playbook of `record`, used as written, as the Thread's, and
+/// return it with the standing Duties the person chose.
 pub(crate) async fn pin(
 	access: &mut Access,
 	f: &Federation,
 	thread: Uuid,
-	reference: &EntityRef,
+	mut record: ThreadPlaybooks,
 ) -> Result<(Playbook, EntityRef)> {
-	let (reference, playbook) = checked_playbook(access, &f.store, reference).await?;
-	write_playbooks(
-		access,
-		thread,
-		&ThreadPlaybooks::as_written(reference.clone()),
-	)
-	.await?;
+	let (reference, playbook) = checked_playbook(access, &f.store, &record).await?;
+	record.items = vec![reference.clone()];
+	write_playbooks(access, thread, &record).await?;
 	Ok((playbook, reference))
+}
+
+/// The sealed bytes live outside the Journal retry loop. Only an admitted
+/// exchange publishes them, in the transaction that writes its source message.
+struct ExchangeFiles {
+	id: Uuid,
+	ids: Vec<Uuid>,
+	staged: Option<Box<super::StagedAttachments>>,
+}
+
+impl ExchangeFiles {
+	async fn attach(
+		&self,
+		access: &mut Access,
+		f: &Federation,
+		run: &Run,
+		message: &aidash_domain::Message,
+	) -> Result<Vec<crate::apps::workspaces::models::ChannelAttachment>> {
+		if let Some(staged) = &self.staged {
+			staged.publish(access, &f.store, run, self.id).await?;
+		}
+		crate::apps::workspaces::models::ChannelAttachment::attach_exchange(
+			&mut **access.tx,
+			message,
+			self.id,
+			&self.ids,
+			&f.store.capacity,
+		)
+		.await
+	}
+}
+
+#[derive(Default)]
+struct Submission {
+	items: Option<Vec<topology::QueueItemSpec>>,
+	files: Option<ExchangeFiles>,
+}
+
+impl WorkerAuthority {
+	async fn prepare_exchange_files(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		f: &Federation,
+		run: &Run,
+		id: Uuid,
+		paths: &[String],
+	) -> Result<ExchangeFiles> {
+		let mut call = self.call(outside).await?;
+		let outcome = async {
+			let access = call.access_mut()?;
+			let thread = access.thread(run.thread_id).await?;
+			access.require(&thread, "message.create").await?;
+
+			// A replay or an exchange staged by an earlier server can finish from
+			// its original bytes even if the Pod is no longer available.
+			let ids: Vec<_> = paths
+				.iter()
+				.map(|path| Uuid::new_v5(&id, path.as_bytes()))
+				.collect();
+			// orm-query-exception: fetch just the matching IDs, without inline file contents.
+			let existing: Vec<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("channel_attachments"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+					.and_where(Expr::col("planned_completion").eq(Expr::value(id)))
+					.and_where(Expr::col("uploaded_by").eq(Expr::value(
+						run.executor_subject(f.store.deployment.as_str()),
+					)))
+					.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut **access.tx)
+			.await?;
+			let staged = if existing.len() == ids.len() {
+				None
+			} else {
+				Some(Box::new(
+					self.stage_attachments_for(outside, &f.store, &mut call, run, id, paths)
+						.await?,
+				))
+			};
+			Ok(ExchangeFiles { id, ids, staged })
+		}
+		.await;
+		call.end(outcome).await
+	}
 }
 
 impl WorkerAuthority {
@@ -927,10 +1155,10 @@ impl WorkerAuthority {
 	/// `task_plan_read`.
 	pub(crate) async fn plan_wake(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		thread: Uuid,
 	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
-		let lease = self.access.write().await;
-		let mut access = Access::under_lease(lease.active_ref()?).await?;
+		let mut access = self.under_lease(outside).await?;
 		let result = plan::wake_for_conductor(&mut access, thread).await;
 		match access.finish(result).await {
 			Err(Error::ReadTimeout(message)) => {
@@ -941,17 +1169,28 @@ impl WorkerAuthority {
 		}
 	}
 
-	pub(crate) async fn pending_playbook_omissions(&self, thread: Uuid) -> Result<Vec<String>> {
-		let mut slot = self.access.write().await;
-		Ok(plan::playbooks(slot.active_mut()?, thread, true)
+	pub(crate) async fn pending_playbook_omissions(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Uuid,
+	) -> Result<Vec<String>> {
+		let mut phase = self.phase(outside).await?;
+		let playbooks = plan::playbooks(&mut phase, thread, true).await;
+		Ok(phase
+			.finish(playbooks)
 			.await?
 			.map(plan::omission_keys)
 			.unwrap_or_default())
 	}
 
-	pub(crate) async fn receiving_card(&self, admission: Uuid) -> Result<aidash_domain::Task> {
-		let mut slot = self.access.write().await;
-		Self::visible_receiving_root(slot.active_mut()?, admission).await
+	pub(crate) async fn receiving_card(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		admission: Uuid,
+	) -> Result<aidash_domain::Task> {
+		let mut phase = self.phase(outside).await?;
+		let root = Self::visible_receiving_root(&mut phase, admission).await;
+		phase.finish(root).await
 	}
 
 	async fn visible_receiving_root(
@@ -968,18 +1207,39 @@ impl WorkerAuthority {
 		Ok(root)
 	}
 
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn complete_receiving_card(
-		&self,
+		outside: &mut aidash_application::OutsideTx,
+		step: Option<&Self>,
 		f: &Federation,
 		run: &aidash_domain::RunMetadata,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
-	) -> Result<()> {
-		let mut slot = self.access.write().await;
+		deliver: impl AsyncFnOnce(
+			&mut aidash_application::OutsideTx,
+		) -> Result<aidash_domain::deliverable::Completion>,
+	) -> Result<aidash_domain::deliverable::Completion> {
+		// A recovery lease is local to this delivery. Never return an expired
+		// grant's authority to a step or refresh it through Home describe.
+		let replay;
+		let mut call = if let Some(step) = step {
+			step.call(outside).await?
+		} else {
+			let access = crate::authorization::peer::admission::card_replay_lease(outside, f, run)
+				.await?
+				.detach();
+			replay = Self::new(
+				f.store.clone(),
+				run.clone(),
+				Some(f.clone()),
+				super::ToolBatchLease::of_calls(access),
+			);
+			replay.call(outside).await?
+		};
 		use crate::apps::execution::models::subnode_journal::batch;
 		batch::retry!(async {
-			let access = slot.active_mut()?;
+			let access = call.access_mut()?;
 			let root = Self::visible_receiving_root(access, run.id).await?;
 			// Same-Deployment peers share Message IDs, but each Thread owns its
 			// own Completion Message.
@@ -1007,15 +1267,18 @@ impl WorkerAuthority {
 				.await;
 			let result = batch::finish(&mut **tx, result).await;
 			if result.as_ref().is_err_and(batch::conflicted) {
-				if let Some(old) = slot.take().await {
+				if let Some(old) = call.take().await {
 					old.rollback_attempt().await?;
 				}
-				let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
-					.await?
-					.ok_or(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::NotGranted,
-					))?;
-				slot.install(fresh);
+				if let Some(step) = step {
+					step.retake(outside, &mut call).await?;
+				} else {
+					call.install(
+						crate::authorization::peer::admission::card_replay_lease(outside, f, run)
+							.await?
+							.detach(),
+					);
+				}
 				return result.map(|_| ());
 			}
 			if result.as_ref().is_err_and(Error::is_transient_database) {
@@ -1029,21 +1292,36 @@ impl WorkerAuthority {
 			result.map(|_| ())
 		})
 		.await?;
-		// Make the receiver's result durable before the Home callback. A
-		// retry uses the same completion key and returns the existing row.
-		slot.release().await?;
-		let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
-			.await
-			.map_err(super::authority_gone_after_effect)?
-			.ok_or(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotGranted,
-			))?;
-		slot.install(fresh);
-		Ok(())
+		// The Run already holds the durable answer, key and frozen settlement.
+		// Detach the staged Card transaction before awaiting the Home so even
+		// cancellation cannot leave a result for the step finisher to commit.
+		// Only a successful Home receipt authorizes the private publication.
+		let staged = call.take().await.ok_or(Error::TransactionPending)?;
+		let result = match deliver(outside).await {
+			Ok(receipt) => staged.finish(Ok(receipt)).await.map_err(|error| {
+				// The Home committed. Never treat a local commit failure as a
+				// refusal that permits the harness to discard this answer.
+				tracing::warn!(%error, run = %run.id, "retrying receiving Card after Home acceptance");
+				Error::TransactionPending
+			}),
+			Err(error) => staged.finish(Err(error)).await,
+		};
+		let Some(step) = step else {
+			return result;
+		};
+		if let Err(error) = step.retake(outside, &mut call).await {
+			// The Home's answer decides how this step ends. Its grant may end with
+			// the Task, and a refusal here would pause a Run whose end the Home may
+			// have committed. The next step replays that end under the admission.
+			tracing::warn!(%error, run = %run.id, "ending the step without the Run's authority");
+			return result.and(Err(Error::TransactionPending));
+		}
+		result
 	}
 
 	pub(crate) async fn handoff_answer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &aidash_domain::RunMetadata,
 		id: Uuid,
 	) -> Result<Option<aidash_domain::deliverable::ReturnedWork>> {
@@ -1052,22 +1330,26 @@ impl WorkerAuthority {
 				aidash_domain::ForbiddenReason::ActorNotAllowed,
 			));
 		}
-		let mut slot = self.access.write().await;
-		let access = slot.active_mut()?;
-		let task = goals::task(&mut **access.tx, id, false).await?;
-		let origin: Option<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("source_run_id"))
-				.from(Alias::new("authorization_task_origins"))
-				.and_where(Expr::col("task_id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **access.tx)
-		.await?;
-		if origin != Some(run.id) || !access.task_visible(&task).await? {
-			return Ok(None);
+		let mut phase = self.phase(outside).await?;
+		let result = async {
+			let access: &mut Access = &mut phase;
+			let task = goals::task(&mut **access.tx, id, false).await?;
+			let origin: Option<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("source_run_id"))
+					.from(Alias::new("authorization_task_origins"))
+					.and_where(Expr::col("task_id").eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?;
+			if origin != Some(run.id) || !access.task_visible(&task).await? {
+				return Ok(None);
+			}
+			crate::apps::workspaces::repositories::topology::visible_return(access, &task).await
 		}
-		crate::apps::workspaces::repositories::topology::visible_return(access, &task).await
+		.await;
+		phase.finish(result).await
 	}
 	pub(crate) async fn conduct(
 		&self,
@@ -1085,17 +1367,16 @@ impl WorkerAuthority {
 	/// What the record of the call `key` says after its outcome was lost (ADR 0258).
 	pub(crate) async fn call_record(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		op: &str,
 		input: &Value,
 		key: &str,
 	) -> Result<CallRecord> {
-		let mut slot = self.access.write().await;
-		let lease = slot.active_mut()?;
-		lease.set_node(run.node.clone());
-		let mut access = Access::under_lease(slot.active_ref()?).await?;
-		let found = call_receipt(&mut access, run, op, input, key).await;
-		Ok(match access.finish(found).await? {
+		let mut phase = self.phase(outside).await?;
+		phase.set_node(run.node.clone());
+		let found = call_receipt(&mut phase, run, op, input, key).await;
+		Ok(match phase.finish(found).await? {
 			Some(_) => CallRecord::Committed,
 			// A migration stops and prepares its Nodes before the transaction that
 			// records the call, so an absent record says nothing about them.
@@ -1145,6 +1426,7 @@ impl WorkerAuthority {
 				aidash_domain::ForbiddenReason::ActorNotAllowed,
 			));
 		}
+		let mut submission = Submission::default();
 		if participant && let Some(paths) = input.get("files") {
 			if !matches!(op, "ask" | "pass" | "work_return" | "write_note")
 				|| input
@@ -1166,44 +1448,52 @@ impl WorkerAuthority {
 					CallRefusal::FilePathsNotDistinct.refused(),
 				));
 			}
-			self.completion_attachments_for(
-				outside,
-				&f.store,
-				run,
-				None,
-				teams::file_exchange_id(run.id, key, &input),
-				&paths,
-			)
-			.await?;
-		}
-		let submitted = if participant && op == "queue_enqueue" {
-			Box::pin(work_queues::source::submitted(
+			let id = teams::file_exchange_id(run.id, key, &input);
+			submission.files = Some(
+				self.prepare_exchange_files(outside, f, run, id, &paths)
+					.await?,
+			);
+		} else if participant && op == "queue_enqueue" {
+			submission.items = Box::pin(work_queues::source::submitted(
 				self, outside, &f.store, run, &input, key,
 			))
-			.await?
-		} else {
-			None
-		};
+			.await?;
+		}
 		// Coordinating Nodes commits steps of its own and waits for other Nodes.
 		let coordination = if op == "topology_apply" && !input["migration"].is_null() {
-			self.with_lease_released(
-				&f.store,
-				run,
-				migration::nodes::coordinate_for_topology(outside, f, run, op, &input),
-			)
-			.await?
+			self.outside_transaction(outside, async |outside| {
+				migration::nodes::coordinate_for_topology(outside, f, run, op, &input).await
+			})
+			.await??
 		} else {
 			None
 		};
-		let mut slot = self.access.write().await;
-		let lease = slot.active_mut()?;
+		// Image-hold recovery checks exact submitted files and read-backs against
+		// saved trees / live Pods outside any transaction or lease.
+		let recovery_files = if !participant
+			&& f.store.image_hold_recovery_enabled()
+			&& matches!(
+				op,
+				aidash_domain::tool::conductor::BREAKER_RESUME
+					| "topology_apply"
+					| "task_plan_apply"
+			) {
+			self.outside_transaction(outside, async |outside| {
+				work_queues::migrate::prefetch_recovery_files(outside, f, run, op, &input, key)
+					.await
+			})
+			.await??
+		} else {
+			work_queues::judge::storage::FetchedFiles::default()
+		};
+		let mut call = self.call(outside).await?;
+		let lease = call.access_mut()?;
 		lease.set_node(run.node.clone());
-		// As for task_assign, pin the requester-visible Catalog before the
-		// nested tool transaction inherits its lock and admission set.
-		catalog::list_in(lease, &Default::default()).await?;
+		// The nested transaction admits each Participant under its own restrictions.
+		catalog::pin_for_delegation(lease).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
-		let result = batch::retry!(async {
-			let mut access = Access::under_lease(slot.active_ref()?).await?;
+		let result = Box::pin(batch::retry!(async {
+			let mut access = Access::under_lease(call.access()?).await?;
 			batch::begin(&mut **access.tx).await?;
 			let received;
 			let local = if run.is_local(f.config.deployment.as_str()) {
@@ -1251,18 +1541,20 @@ impl WorkerAuthority {
 				}
 				Err(error) => Err(error),
 				Ok(None) if participant => {
-					teams::participate(
-						&mut access,
-						f,
-						local,
-						op,
-						input.clone(),
-						submitted.clone(),
-						key,
-					)
-					.await
+					teams::participate(&mut access, f, local, op, input.clone(), &submission, key)
+						.await
 				}
-				Ok(None) => match invoke(&mut access, f, local, op, input.clone(), key).await {
+				Ok(None) => match Box::pin(invoke_with_recovery_files(
+					&mut access,
+					f,
+					local,
+					op,
+					input.clone(),
+					&recovery_files,
+					key,
+				))
+				.await
+				{
 					Ok(output) if recorded => {
 						let key = call_receipt_key(key);
 						record_receipt(&mut access, local, op, &input, &key, output).await
@@ -1285,18 +1577,20 @@ impl WorkerAuthority {
 				access.tx.queue_starts = None;
 			}
 			access.finish(result).await
-		})
+		}))
 		.await;
+		// Release unused uploads before dispatching anything else.
+		drop(submission);
 		*committed = result.is_ok()
 			&& !matches!(
 				op,
 				"queue_delivery_read" | "queue_wave_read" | "topology_check" | "task_plan_read"
 			);
 		if let Some(coordination) = coordination {
-			drop(slot);
+			call.end(Ok(())).await?;
 			Box::pin(migration::nodes::finish(outside, f, run, coordination)).await?;
-			slot = self.access.write().await;
-			slot.active_mut()?.set_node(run.node.clone());
+			call = self.call(outside).await?;
+			call.access_mut()?.set_node(run.node.clone());
 		}
 		let mut output = match result {
 			Err(error) if batch::conflicted(&error) => {
@@ -1317,9 +1611,9 @@ impl WorkerAuthority {
 						crate::registry::digest(&json!([run.id, op, input])),
 					)
 				};
-				let tenant = slot.active_ref()?.identity.tenant.clone();
+				let tenant = call.identity().tenant.clone();
 				crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
-					&mut **slot.active_mut()?.tx,
+					&mut **call.access_mut()?.tx,
 					&tenant,
 					run.id,
 					&receipt_key,
@@ -1355,29 +1649,33 @@ impl WorkerAuthority {
 				.unwrap_or_else(nodes::executor);
 			let child = serde_json::from_value(dispatch["task_id"].clone())?;
 			if run.is_local(f.config.deployment.as_str()) {
-				let tenant = slot.tenancy()?;
-				drop(slot);
+				let tenant = call.identity().tenancy()?;
+				call.end(Ok(())).await?;
 				let delegated = if let Some(conductor) = dispatch.get("playbook_conductor") {
 					// This child belongs to the Root Conductor. The Participant
 					// confirmed a result in a different Thread.
 					let conductor = f
 						.store
-						.run(&tenant, serde_json::from_value(conductor.clone())?)
+						.run(outside, &tenant, serde_json::from_value(conductor.clone())?)
 						.await?;
-					let access =
-						super::required_access_for_run(&f.store, &conductor.metadata(), true)
-							.await?;
-					let authority = WorkerAuthority {
-						access: std::sync::Arc::new(tokio::sync::RwLock::new(
-							AuthoritySlot::active(access),
-						)),
-						remote: None,
-					};
-					authority
-						.delegate_selected(f, &conductor, child, node, &agent, model.as_ref())
-						.await
+					// Its own authority proves it, so this Run's lease waits.
+					self.outside_transaction(outside, async |outside| {
+						WorkerAuthority::of_run(outside, &f.store, &conductor.metadata())
+							.await?
+							.delegate_selected(
+								outside,
+								f,
+								&conductor,
+								child,
+								node,
+								&agent,
+								model.as_ref(),
+							)
+							.await
+					})
+					.await?
 				} else {
-					self.delegate_selected(f, run, child, node, &agent, model.as_ref())
+					self.delegate_selected(outside, f, run, child, node, &agent, model.as_ref())
 						.await
 				};
 				match delegated {
@@ -1399,10 +1697,10 @@ impl WorkerAuthority {
 						other?;
 					}
 				}
-				slot = self.access.write().await;
+				call = self.call(outside).await?;
 			} else {
 				let (actor, chain) = {
-					let lease = slot.active_ref()?;
+					let lease = call.access()?;
 					(
 						crate::authorization::identity::Actor::Subject(lease.identity.clone()),
 						lease.subjects.clone(),
@@ -1414,8 +1712,9 @@ impl WorkerAuthority {
 					worker: None,
 					chain: Some(chain),
 				};
-				slot.release().await?;
+				call.release().await?;
 				let result = aidash_application::authorization::home::delegate_with_model(
+					outside,
 					&repository,
 					child,
 					node,
@@ -1424,14 +1723,9 @@ impl WorkerAuthority {
 					model.as_ref(),
 				)
 				.await;
-				let (fresh, _) =
-					crate::authorization::peer::admission::worker_lease(f, &run.metadata())
-						.await
-						.map_err(super::authority_gone_after_effect)?
-						.ok_or(Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotGranted,
-						))?;
-				slot.install(fresh);
+				self.retake(outside, &mut call)
+					.await
+					.map_err(super::authority_gone_after_effect)?;
 				result?;
 			}
 			if let Some(join) = dispatch.get("queue_join")
@@ -1440,7 +1734,7 @@ impl WorkerAuthority {
 					.any(|failed| failed["task_id"] == dispatch["task_id"])
 			{
 				let (card, key): (Uuid, String) = serde_json::from_value(join.clone())?;
-				work_queues::deliveries::acknowledge_join(slot.active_ref()?, card, &key, child)
+				work_queues::deliveries::acknowledge_join(call.access()?, card, &key, child)
 					.await?;
 			}
 		}
@@ -1461,11 +1755,11 @@ impl WorkerAuthority {
 			// transaction before settling the queue, which may call the Goal
 			// Judge model provider (ADR 0224). Recovery must never turn a
 			// successful transfer into a retry of the originating operation.
-			let scope = slot.tenancy()?;
-			drop(slot);
+			let scope = call.identity().tenancy()?;
+			call.end(Ok(())).await?;
 			let task_id = run.task_id;
 			let thread_id = run.thread_id;
-			self.outside_transaction(&f.store, Some(run), async {
+			self.outside_transaction(outside, async |outside| {
 				let settled = Box::pin(work_queues::dispatch_pending_for_thread(
 					outside, f, &scope, thread_id,
 				))
@@ -1475,8 +1769,9 @@ impl WorkerAuthority {
 				}
 			})
 			.await?;
+			return Ok(output);
 		}
-		Ok(output)
+		call.end(Ok(output)).await
 	}
 }
 
@@ -1486,6 +1781,19 @@ pub(super) async fn invoke(
 	run: &Run,
 	op: &str,
 	input: Value,
+	key: &str,
+) -> Result<Value> {
+	let no_recovery_files = work_queues::judge::storage::FetchedFiles::default();
+	invoke_with_recovery_files(access, f, run, op, input, &no_recovery_files, key).await
+}
+
+async fn invoke_with_recovery_files(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	op: &str,
+	input: Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
 	key: &str,
 ) -> Result<Value> {
 	let thread = access.thread(run.thread_id).await?;
@@ -1569,6 +1877,7 @@ pub(super) async fn invoke(
 						"deliverable": task.deliverable
 					})).collect::<Vec<_>>(),
 					"open_seats": playbook.open_seats().len(),
+					"open_duties": playbook.open_duties().len(),
 				}));
 			}
 			if results.len() == 5 {
@@ -1634,7 +1943,9 @@ pub(super) async fn invoke(
 							TeamToolRefusal::PlaybooksChosen.refused(),
 						));
 					}
-					let (reference, book) = checked_playbook(access, &f.store, &requested).await?;
+					let (reference, book) =
+						checked_playbook(access, &f.store, &ThreadPlaybooks::as_written(requested))
+							.await?;
 					if book.single_topology().is_none() {
 						return Err(Error::ToolRefused(
 							TeamToolRefusal::SavedTeamNotSingle.refused(),
@@ -1684,7 +1995,7 @@ pub(super) async fn invoke(
 				}
 			}
 		}
-		let (detail, _) = goals::change(
+		let (detail, _) = crate::apps::identity::services::goal_edits::change(
 			&mut **access.tx,
 			&task,
 			&access.identity.subject,
@@ -1710,7 +2021,12 @@ pub(super) async fn invoke(
 			return Ok(output);
 		}
 		if let Some(reference) = selected {
-			let (_, playbook) = playbook_document(access, &reference).await?;
+			let (_, mut playbook) = playbook_document(access, &reference).await?;
+			if let PlaybookChoice::Chosen(record) = &picked {
+				record
+					.fill(&reference, &mut playbook)
+					.map_err(Error::InvalidDocument)?;
+			}
 			let mut output = if let Some(document) = playbook.single_topology() {
 				let task = goals::task(&mut **access.tx, task.id, false).await?;
 				handoff_document(
@@ -1745,7 +2061,9 @@ pub(super) async fn invoke(
 		"queue_wave_read" => {
 			return work_queues::deliveries::conductor_wave(access, run, &input).await;
 		}
-		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
+		"task_plan_apply" => {
+			return plan::apply(access, f, run, input, recovery_files, key).await;
+		}
 		"task_plan_read" => {
 			return Ok(serde_json::to_value(
 				Box::pin(plan::view_for_conductor(access, run.thread_id)).await?,
@@ -1771,7 +2089,7 @@ pub(super) async fn invoke(
 		}
 		aidash_domain::tool::conductor::BREAKER_RESUME => {
 			hold_card(access, run).await?;
-			return resume_queue(access, run, &input, key).await;
+			return resume_queue(access, f, run, &input, recovery_files, key).await;
 		}
 		op if aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op) => {
 			hold_card(access, run).await?;
@@ -1805,7 +2123,32 @@ pub(super) async fn invoke(
 		}
 		_ => TeamCall::Tool(op),
 	};
-	team_operation(access, f, run, &task, call, input, key).await
+	let output =
+		team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
+			.await?;
+	if op == "topology_apply" && !output["revision"].is_null() {
+		inherit_duty_mode(access, &task).await?;
+	}
+	Ok(output)
+}
+
+/// The team the Conductor chose for work a Duty handed to it runs in the Duty's
+/// Approval Mode, as the team a Duty names does (#1659).
+async fn inherit_duty_mode(access: &mut Access, task: &aidash_domain::Task) -> Result<()> {
+	use crate::apps::identity::repositories::approval_preferences;
+	if task.started_by_duty.is_none() {
+		return Ok(());
+	}
+	let (tenant, subject) = (
+		access.identity.tenant.clone(),
+		access.identity.subject.clone(),
+	);
+	match approval_preferences::thread_mode(&mut **access.tx, &tenant, &subject, task.thread_id)
+		.await?
+	{
+		Some(mode) => set_participant_mode(access, task.thread_id, mode).await,
+		None => Ok(()),
+	}
 }
 
 /// Take the head that [`requests::settle_call`] needs at the end of the call
@@ -1813,6 +2156,7 @@ pub(super) async fn invoke(
 /// this order (ADR 0240 Section 6).
 async fn hold_card(access: &mut Access, run: &Run) -> Result<()> {
 	let card = requests::call_card(&mut **access.tx, run).await?;
+	teams::hold_policy(access).await?;
 	if !crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, card).await? {
 		return Err(Error::NotFound("The Card is gone.".into()));
 	}
@@ -1922,10 +2266,31 @@ async fn named_team(access: &mut Access, run: &Run, team: Uuid, queue: &str) -> 
 /// looks in its own team and in the teams its Task Plan started. A refusal, such
 /// as a third hold that waits for a person or a name that two teams share, returns
 /// as a result the Conductor reads rather than an error.
-async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) -> Result<Value> {
+async fn resume_queue(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	input: &Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
+	key: &str,
+) -> Result<Value> {
 	let queue = input["queue"]
 		.as_str()
 		.ok_or_else(|| Error::ToolRefused(CallRefusal::WorkQueueNameMissing.refused()))?;
+	let op = aidash_domain::tool::conductor::BREAKER_RESUME;
+	let signature = crate::registry::digest(&json!([run.id, op, input]));
+	if let Some(output) = crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+		&mut **access.tx,
+		&access.identity.tenant,
+		run.id,
+		key,
+		&signature,
+	)
+	.await?
+	{
+		return Ok(output);
+	}
+	let call_key = key;
 	let key = format!("breaker-resume:{key}");
 	let refused = |reason: String| {
 		let refusal = aidash_domain::coordination::Refusal::QueueResumeRefused {
@@ -1940,6 +2305,19 @@ async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) 
 		Err(Error::Conflict(reason)) => return refused(reason),
 		Err(err) => return Err(err),
 	};
+	if let Some(output) = Box::pin(work_queues::image_recovery::resume(
+		access,
+		f,
+		run,
+		&state,
+		queue,
+		recovery_files,
+		&key,
+	))
+	.await?
+	{
+		return record_receipt(access, run, op, input, call_key, output).await;
+	}
 	match work_queues::resume_breaker(
 		&mut **access.tx,
 		&mut state,
@@ -2089,6 +2467,61 @@ pub(super) enum TeamCall<'a> {
 	Handoff,
 }
 
+/// Shared revision, queue-mapping, stale-reason, and request-justification
+/// checks for `topology_apply`, invoked both during read-only pre-transaction
+/// storage prefetch and again on commit inside
+/// [`team_operation_with_recovery_files`].
+async fn validate_topology_apply_against_saved(
+	access: &mut Access,
+	run: &Run,
+	old: &Saved,
+	doc: &Topology,
+	input: &Value,
+	same_document: bool,
+	resolution: Option<&requests::resolution::Resolution>,
+) -> Result<Option<Violation>> {
+	if input["revision"].as_i64() != Some(old.revision) {
+		return Err(Error::Conflict("The Topology revision changed.".into()));
+	}
+	if !same_document {
+		// Report a correctable mapping error before starting any handoff.
+		// sync_queues repeats this check against the locked runtime.
+		if let Some(violation) = migration::queue_violation(old, doc) {
+			return Ok(Some(violation));
+		}
+		if let Some(path) = topology::team::stale_reason(&old.document, doc) {
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::WhyNotRewritten {
+					words: path.to_string(),
+				}
+				.refused(),
+			));
+		}
+		let resolved_request = resolution.is_some_and(requests::resolution::Resolution::justifies);
+		if input["request"].is_null() {
+			if input["migration"].is_null() && !resolved_request {
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::RequestOrEvidenceMissing.refused(),
+				));
+			}
+		} else if !resolution.is_some_and(requests::resolution::Resolution::request_is_id) {
+			let request = input["request"]
+				.as_str()
+				.and_then(|v| v.parse::<Uuid>().ok())
+				.ok_or_else(|| Error::ToolRefused(TeamToolRefusal::RequestMissing.refused()))?;
+			if teams::request_message(access, run.thread_id, request)
+				.await?
+				.is_none()
+			{
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::RequestUnavailable.refused(),
+				));
+			}
+		}
+	}
+	Ok(None)
+}
+
 pub(super) async fn team_operation(
 	access: &mut Access,
 	f: &Federation,
@@ -2096,6 +2529,22 @@ pub(super) async fn team_operation(
 	task: &aidash_domain::Task,
 	call: TeamCall<'_>,
 	input: Value,
+	key: &str,
+) -> Result<Value> {
+	let no_recovery_files = work_queues::judge::storage::FetchedFiles::default();
+	team_operation_with_recovery_files(access, f, run, task, call, input, &no_recovery_files, key)
+		.await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn team_operation_with_recovery_files(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	task: &aidash_domain::Task,
+	call: TeamCall<'_>,
+	input: Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
 	key: &str,
 ) -> Result<Value> {
 	let op = match &call {
@@ -2193,51 +2642,18 @@ pub(super) async fn team_operation(
 	};
 	if op == "topology_apply"
 		&& let Some(old) = &saved
+		&& let Some(violation) = validate_topology_apply_against_saved(
+			access,
+			run,
+			old,
+			&doc,
+			&input,
+			same_document,
+			resolution.as_ref(),
+		)
+		.await?
 	{
-		if input["revision"].as_i64() != Some(old.revision) {
-			return Err(Error::Conflict("The Topology revision changed.".into()));
-		}
-		if !same_document {
-			// Report a correctable mapping error before starting any handoff.
-			// sync_queues repeats this check against the locked runtime.
-			if let Some(violation) = migration::queue_violation(old, &doc) {
-				return Ok(json!({"violations":[violation]}));
-			}
-			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
-				return Err(Error::ToolRefused(
-					TeamToolRefusal::WhyNotRewritten {
-						words: path.to_string(),
-					}
-					.refused(),
-				));
-			}
-			let resolved_request = resolution
-				.as_ref()
-				.is_some_and(requests::resolution::Resolution::justifies);
-			if input["request"].is_null() {
-				if input["migration"].is_null() && !resolved_request {
-					return Err(Error::ToolRefused(
-						TeamToolRefusal::RequestOrEvidenceMissing.refused(),
-					));
-				}
-			} else if !resolution
-				.as_ref()
-				.is_some_and(requests::resolution::Resolution::request_is_id)
-			{
-				let request = input["request"]
-					.as_str()
-					.and_then(|v| v.parse::<Uuid>().ok())
-					.ok_or_else(|| Error::ToolRefused(TeamToolRefusal::RequestMissing.refused()))?;
-				if teams::request_message(access, run.thread_id, request)
-					.await?
-					.is_none()
-				{
-					return Err(Error::ToolRefused(
-						TeamToolRefusal::RequestUnavailable.refused(),
-					));
-				}
-			}
-		}
+		return Ok(json!({"violations":[violation]}));
 	}
 	let update = if let TeamCall::PlaybookApply { mut record, legacy } = call
 		&& let [reference] = record.items.as_slice()
@@ -2315,7 +2731,7 @@ pub(super) async fn team_operation(
 	match resolution {
 		Some(resolution) if output["revision"].is_number() => {
 			resolution
-				.finish_topology_apply(access, f, run, &input, key, output)
+				.finish_topology_apply(access, f, run, &input, recovery_files, key, output)
 				.await
 		}
 		_ => Ok(output),

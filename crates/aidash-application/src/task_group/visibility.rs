@@ -35,7 +35,7 @@ pub struct StaleVisibilityEpoch {
 pub struct StaleAdoption;
 
 tokio::task_local! {
-	static CURRENT_EPOCH: VisibilityEpochScope;
+	static CURRENT_EPOCH: Option<VisibilityEpochScope>;
 }
 
 /// Run `work` with `expected` installed as the child task's expected Visibility
@@ -45,31 +45,50 @@ pub async fn scope_expected_epoch<F: Future>(
 	expected: ExpectedVisibilityEpoch,
 	work: F,
 ) -> (F::Output, bool) {
-	let stale = Arc::new(AtomicBool::new(false));
-	let scope = VisibilityEpochScope {
+	under(Some(expected), work).await
+}
+
+pub(super) async fn under<F: Future>(
+	expected: Option<ExpectedVisibilityEpoch>,
+	work: F,
+) -> (F::Output, bool) {
+	let scope = expected.map(|expected| VisibilityEpochScope {
 		expected,
-		stale: Arc::clone(&stale),
-	};
+		stale: Arc::new(AtomicBool::new(false)),
+	});
+	let stale = scope.as_ref().map(|scope| Arc::clone(&scope.stale));
 	let output = CURRENT_EPOCH.scope(scope, work).await;
-	(output, stale.load(Ordering::Acquire))
+	(
+		output,
+		stale.is_some_and(|stale| stale.load(Ordering::Acquire)),
+	)
 }
 
 /// Return the expected Visibility Epoch installed on the current task, if any.
 pub fn current_expected_epoch() -> Option<ExpectedVisibilityEpoch> {
-	CURRENT_EPOCH.try_with(|scope| scope.expected).ok()
+	CURRENT_EPOCH
+		.try_with(|scope| scope.as_ref().map(|scope| scope.expected))
+		.ok()
+		.flatten()
 }
 
 /// Record that the current child task observed a stale Visibility Epoch.
 pub fn mark_current_epoch_stale() {
 	let _ = CURRENT_EPOCH.try_with(|scope| {
-		scope.stale.store(true, Ordering::Release);
+		if let Some(scope) = scope {
+			scope.stale.store(true, Ordering::Release);
+		}
 	});
 }
 
 /// Return whether the current child task has observed a stale Visibility Epoch.
 pub fn current_epoch_is_stale() -> bool {
 	CURRENT_EPOCH
-		.try_with(|scope| scope.stale.load(Ordering::Acquire))
+		.try_with(|scope| {
+			scope
+				.as_ref()
+				.is_some_and(|scope| scope.stale.load(Ordering::Acquire))
+		})
 		.unwrap_or(false)
 }
 
@@ -77,11 +96,13 @@ pub fn current_epoch_is_stale() -> bool {
 /// Once staleness is observed in a scope, every subsequent check remains stale
 /// even if a caller swallowed an earlier error.
 pub fn check_expected_epoch(observed: i64) -> Result<(), StaleVisibilityEpoch> {
-	let Ok(state) = CURRENT_EPOCH.try_with(|scope| (scope.expected, Arc::clone(&scope.stale)))
-	else {
+	let Ok(Some((expected, stale))) = CURRENT_EPOCH.try_with(|scope| {
+		scope
+			.as_ref()
+			.map(|scope| (scope.expected, Arc::clone(&scope.stale)))
+	}) else {
 		return Ok(());
 	};
-	let (expected, stale) = state;
 	if stale.load(Ordering::Acquire) || observed != expected.0 {
 		stale.store(true, Ordering::Release);
 		return Err(StaleVisibilityEpoch {

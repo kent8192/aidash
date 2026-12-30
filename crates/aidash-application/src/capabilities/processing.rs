@@ -50,7 +50,7 @@ pub async fn sweep(
 		tracing::warn!(%error, "pod operation sweep pending");
 		outside.continue_after(error)?;
 	}
-	let ids = repository.active_operations().await?;
+	let ids = repository.active_operations(outside).await?;
 	for id in ids {
 		if let Err(error) = Box::pin(super::reconciliation::drive(
 			outside, repository, runner, id,
@@ -58,7 +58,7 @@ pub async fn sweep(
 		.await
 		{
 			if let Some(detail) = blocked_publication(&error) {
-				repository.storage_blocked(id, detail).await?;
+				repository.storage_blocked(outside, id, detail).await?;
 			}
 			tracing::warn!(%id,%error,"capability operation reconciliation pending");
 			outside.continue_after(error)?;
@@ -75,7 +75,7 @@ pub async fn acknowledge(
 	repository: &dyn OperationProcessingRepository,
 	cursor: &mut ReceiptCursor,
 ) -> Result<()> {
-	let rows = repository.receipts(cursor.operation).await?;
+	let rows = repository.receipts(outside, cursor.operation).await?;
 	if rows.is_empty() {
 		cursor.operation = Uuid::nil();
 	}
@@ -93,7 +93,7 @@ pub async fn acknowledge(
 				.runner_request(outside, "POST", &path, None)
 				.await?;
 			if reply["acknowledged"] == true {
-				repository.mark_acknowledged(receipt.id).await?;
+				repository.mark_acknowledged(outside, receipt.id).await?;
 			}
 		}
 	}

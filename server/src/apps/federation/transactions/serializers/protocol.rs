@@ -10,7 +10,7 @@ pub struct TransactionHistory {
 	pub sequence: i64,
 	pub transaction_id: Uuid,
 	pub role: String,
-	pub phase: String,
+	pub phase: aidash_domain::transactions::management::HistoryPhase,
 	pub detail: String,
 	pub created_at: DateTime<Utc>,
 }

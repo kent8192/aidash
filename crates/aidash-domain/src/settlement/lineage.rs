@@ -513,11 +513,21 @@ impl TaintEvaluation {
 
 /// Pure, append-only lineage and taint propagation graph.
 ///
+/// Inspection for repair is distinct from a content derivation. Any actual
+/// reuse must also be recorded through LineageGraph::record_derivation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectiveLink {
+	pub original: DeliverableId,
+	pub amendment: DeliverableId,
+	pub defect: NonEmptyReason,
+}
+
 /// Immutable `DeliverableId` vertices + "already-produced input only" derivation
 /// edges guarantee an acyclic historical DAG even when Back Passes revisit a
 /// logical Task.
 #[derive(Debug, Clone, Default)]
 pub struct LineageGraph {
+	corrections: BTreeMap<DeliverableId, CorrectiveLink>,
 	produced: BTreeMap<DeliverableId, ProducedDeliverable>,
 	production_order: BTreeMap<DeliverableId, u64>,
 	next_order: u64,
@@ -536,6 +546,38 @@ pub struct LineageGraph {
 impl LineageGraph {
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	pub fn record_corrective_link(&mut self, link: CorrectiveLink) -> Result<()> {
+		let (Some(original), Some(amended)) = (
+			self.production_order.get(&link.original),
+			self.production_order.get(&link.amendment),
+		) else {
+			return Err(Error::Invalid(
+				"Unknown Deliverable in corrective link".into(),
+			));
+		};
+		if original >= amended
+			|| self.produced[&link.original].producer_attempt()
+				== self.produced[&link.amendment].producer_attempt()
+		{
+			return Err(Error::Invalid(
+				"A correction requires a later independent Deliverable".into(),
+			));
+		}
+		if let Some(existing) = self.corrections.get(&link.amendment) {
+			return if existing == &link {
+				Ok(())
+			} else {
+				Err(Error::Conflict("The corrective link is immutable".into()))
+			};
+		}
+		self.corrections.insert(link.amendment, link);
+		Ok(())
+	}
+
+	pub fn corrective_link(&self, amendment: DeliverableId) -> Option<&CorrectiveLink> {
+		self.corrections.get(&amendment)
 	}
 
 	pub fn record_produced(&mut self, deliverable: ProducedDeliverable) -> Result<()> {

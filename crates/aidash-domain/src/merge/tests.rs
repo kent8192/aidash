@@ -213,6 +213,51 @@ fn notebook_keeps_outputs_with_winning_source() {
 }
 
 #[test]
+fn notebook_merges_an_identical_cell_edit_once_alongside_independent_edits() {
+	use serde_json::json;
+
+	let notebook = |n: i32, north: i32, south: i32| {
+		json!({
+			"nbformat": 4, "nbformat_minor": 5, "metadata": {},
+			"cells": [
+				{
+					"id": "compute", "cell_type": "code", "metadata": {},
+					"source": [format!("print({n})")], "execution_count": n,
+					"outputs": [{"output_type": "stream", "name": "stdout", "text": [format!("{n}\n")]}]
+				},
+				{"id": "north", "cell_type": "markdown", "metadata": {}, "source": [north.to_string()]},
+				{"id": "south", "cell_type": "markdown", "metadata": {}, "source": [south.to_string()]}
+			]
+		})
+	};
+	let base = notebook(1, 32, 33).to_string();
+	let ours = notebook(2, 37, 33).to_string();
+	let theirs = notebook(2, 32, 36);
+	let merge = |base: &str, other: &serde_json::Value| {
+		content("check.ipynb", [base, &ours, &other.to_string()], None)
+	};
+	let merged: serde_json::Value = serde_json::from_str(&merge(&base, &theirs).unwrap()).unwrap();
+	assert_eq!(merged, notebook(2, 37, 36));
+
+	for (field, value) in [("outputs", json!([])), ("execution_count", json!(3))] {
+		let mut different = theirs.clone();
+		different["cells"][0][field] = value;
+		assert_eq!(
+			merge(&base, &different),
+			Err(ConflictKind::NotebookOutputsChanged)
+		);
+	}
+
+	let mut unexecuted = notebook(2, 32, 33);
+	unexecuted["cells"][0]["outputs"] = json!([]);
+	unexecuted["cells"][0]["execution_count"] = json!(null);
+	assert_eq!(
+		merge(&unexecuted.to_string(), &theirs),
+		Err(ConflictKind::NotebookOutputsChanged)
+	);
+}
+
+#[test]
 fn independent_notebook_insertions_at_the_same_position_keep_both_cell_ids() {
 	let doc = |ids: &[&str]| {
 		serde_json::json!({"nbformat":4,"nbformat_minor":5,"cells":ids.iter().map(|id|serde_json::json!({"id":id,"source":id})).collect::<Vec<_>>()}).to_string()

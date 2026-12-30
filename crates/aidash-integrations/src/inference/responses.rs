@@ -6,7 +6,7 @@
 //! reasoning items (#942, amending ADR 0083). Output is
 //! accepted only from `response.completed`; truncated terminal responses retain
 //! text for bounded MCP sampling. Deltas feed sanitized Inference Progress.
-use super::{CacheSaltKeys, MAX_RESPONSE_BYTES, safe_upstream_reason};
+use super::{CacheSaltKeys, MAX_RESPONSE_BYTES, offer_text, safe_upstream_reason};
 use crate::{Error, Result};
 use aidash_application::ports::{InferenceProgressSink, ModelProvider};
 use aidash_application::provider_access::{Context, Inference, Operation, ProviderAccess, Source};
@@ -46,6 +46,7 @@ impl ResponsesProvider {
 		&self,
 		max_output_tokens: Option<u32>,
 		cache_breakpoints: bool,
+		extended_cache_ttl: bool,
 		provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	) -> Context {
 		let mut context = self.context.clone();
@@ -55,6 +56,7 @@ impl ResponsesProvider {
 			operations: vec![Operation::Chat],
 			max_output_tokens,
 			cache_breakpoints,
+			extended_cache_ttl,
 			call: None,
 			hosts: vec![],
 		});
@@ -351,6 +353,15 @@ impl ModelProvider for ResponsesProvider {
 						self.config.model_id
 					)));
 				}
+				if request.cache_ttl
+					== Some(aidash_domain::provider::cache::ResolvedCacheTtl::OneHour)
+					&& (self.is_plan() || !self.config.supports_extended_cache_ttl())
+				{
+					return Err(Error::Invalid(format!(
+						"model {} does not support 1h prompt cache TTL",
+						self.config.model_id
+					)));
+				}
 				if self.is_plan() {
 					aidash_application::provider_tools::admit_request(
 						&self.config,
@@ -440,6 +451,7 @@ impl ResponsesProvider {
 		let context = self.call_context(
 			request.max_output_tokens,
 			false,
+			false,
 			request.provider_tools.clone(),
 		);
 		let source = self.source();
@@ -486,6 +498,7 @@ impl ResponsesProvider {
 		// Rechecks current execution authority and pre-egress integrity on
 		// BOTH initial send and 401 refresh retry.
 		let prepared_media = super::streaming_body::prepare_media(
+			outside,
 			&wire_body,
 			parts_ref,
 			self.media_opener.as_deref(),
@@ -643,6 +656,9 @@ impl ResponsesProvider {
 			&self.call_context(
 				request.max_output_tokens,
 				request.cache_breakpoints,
+				request.cache_breakpoints
+					&& request.cache_ttl
+						== Some(aidash_domain::provider::cache::ResolvedCacheTtl::OneHour),
 				request.provider_tools.clone(),
 			),
 		)
@@ -718,11 +734,9 @@ impl ResponsesProvider {
 				// A captured prefix keeps the markers it was sent with, so
 				// this call needs the authority to send them again. It is only
 				// replayed when this model accepts them.
-				context
-					.inference
-					.as_mut()
-					.expect("inference context")
-					.cache_breakpoints |= input::has_breakpoints(&body);
+				let inference = context.inference.as_mut().expect("inference context");
+				inference.cache_breakpoints |= input::has_breakpoints(&body);
+				inference.extended_cache_ttl |= input::has_extended_cache_ttl(&body);
 				(
 					aidash_domain::provider::wire::WireBody::from_json_value(&body)?,
 					replay_session,
@@ -760,6 +774,7 @@ impl ResponsesProvider {
 			progress,
 		)?;
 		let prepared_media = super::streaming_body::prepare_media(
+			outside,
 			&wire_body,
 			parts_ref,
 			self.media_opener.as_deref(),
@@ -1172,8 +1187,10 @@ impl<'a> Assembler<'a> {
 			)
 		})?;
 		let kind = event["type"].as_str().unwrap_or_default();
-		let output_delta = kind == "response.output_text.delta"
-			|| (self.openrouter && kind == "response.content_part.delta")
+		// OpenRouter also emits `response.content_part.delta` for text.
+		let text_delta = kind == "response.output_text.delta"
+			|| (self.openrouter && kind == "response.content_part.delta");
+		let output_delta = text_delta
 			|| kind == "response.function_call_arguments.delta"
 			|| (kind.starts_with("response.reasoning") && kind.ends_with(".delta"));
 		self.output_started |= (output_delta
@@ -1187,21 +1204,14 @@ impl<'a> Assembler<'a> {
 						.as_str()
 						.is_some_and(|value| !value.is_empty())
 				}));
-		match event["type"].as_str() {
-			// OpenRouter also emits `response.content_part.delta` for text.
-			Some("response.output_text.delta") => {
+		match kind {
+			_ if text_delta => {
 				if let Some(text) = event["delta"].as_str() {
 					self.grow(text.len())?;
 					offer_text(self.progress, text);
 				}
 			}
-			Some("response.content_part.delta") if self.openrouter => {
-				if let Some(text) = event["delta"].as_str() {
-					self.grow(text.len())?;
-					offer_text(self.progress, text);
-				}
-			}
-			Some("response.output_item.added") => {
+			"response.output_item.added" => {
 				let item = &event["item"];
 				if item["type"] == "function_call" {
 					let index = event["output_index"].as_u64().unwrap_or(0);
@@ -1223,7 +1233,7 @@ impl<'a> Assembler<'a> {
 					self.offer_call(index);
 				}
 			}
-			Some("response.function_call_arguments.delta") => {
+			"response.function_call_arguments.delta" => {
 				let index = event["output_index"].as_u64().unwrap_or(0);
 				if let Some(delta) = event["delta"].as_str() {
 					self.grow(delta.len())?;
@@ -1235,7 +1245,7 @@ impl<'a> Assembler<'a> {
 			}
 			// OpenRouter names its terminal success event `response.done` in
 			// parts of its documentation; accept both spellings.
-			Some("response.completed") => {
+			"response.completed" => {
 				let cost = self
 					.openrouter
 					.then(|| super::response_provider_cost(data))
@@ -1246,14 +1256,14 @@ impl<'a> Assembler<'a> {
 					self.openrouter,
 				));
 			}
-			Some("response.done") if self.openrouter => {
+			"response.done" if self.openrouter => {
 				let cost = self
 					.openrouter
 					.then(|| super::response_provider_cost(data))
 					.flatten();
 				self.finished = Some(completed_with_cost(&event["response"], cost, true));
 			}
-			Some("response.incomplete") => {
+			"response.incomplete" => {
 				let response = &event["response"];
 				let cost = self
 					.openrouter
@@ -1261,7 +1271,7 @@ impl<'a> Assembler<'a> {
 					.flatten();
 				self.finished = Some(incomplete(response, cost, self.openrouter));
 			}
-			Some("response.failed") => {
+			"response.failed" => {
 				let error = event.pointer("/response/error").cloned();
 				self.finished = Some(Err(if self.openrouter {
 					openrouter_stream_failure(error.as_ref(), event.pointer("/response/error_type"))
@@ -1269,7 +1279,7 @@ impl<'a> Assembler<'a> {
 					stream_failure(error.as_ref())
 				}));
 			}
-			Some("error") => {
+			"error" => {
 				self.finished = Some(Err(if self.openrouter {
 					openrouter_stream_failure(event.get("error").or(Some(&event)), None)
 				} else {
@@ -1600,22 +1610,6 @@ fn completed_with_cost(
 		}
 	}
 	Ok(result)
-}
-
-/// Offer text in pieces that each fit a stored progress item.
-fn offer_text(progress: &dyn InferenceProgressSink, mut text: &str) {
-	const PIECE: usize = MAX_PROGRESS_ITEM_BYTES / 2;
-	while !text.is_empty() {
-		let mut end = text.len().min(PIECE);
-		while !text.is_char_boundary(end) {
-			end -= 1;
-		}
-		let (piece, rest) = text.split_at(end);
-		progress.offer(InferenceProgress::Text {
-			text: piece.to_owned(),
-		});
-		text = rest;
-	}
 }
 
 #[cfg(test)]

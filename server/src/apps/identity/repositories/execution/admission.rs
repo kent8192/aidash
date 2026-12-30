@@ -1,9 +1,8 @@
 //! Inference admission and usage attribution under the current execution authority.
 use crate::{
 	Error,
-	apps::identity::services::execution::AuthoritySlot,
+	apps::identity::services::execution::WorkerAuthority,
 	domain::Run,
-	federation::Federation,
 	generation::{
 		budget::InferenceReservation,
 		remote::{Purpose, protocol},
@@ -12,13 +11,10 @@ use crate::{
 };
 use aidash_application::{Result, ports::execution::admission::InferenceAdmissionRepository};
 use async_trait::async_trait;
-use std::sync::Arc;
-use tokio::sync::RwLock;
 use uuid::Uuid;
 pub(crate) struct Admissions<'a> {
 	pub(crate) store: &'a Store,
-	pub(crate) remote: Option<&'a Federation>,
-	pub(crate) access: &'a Arc<RwLock<AuthoritySlot>>,
+	pub(crate) authority: &'a WorkerAuthority,
 	pub(crate) run: &'a Run,
 	/// Home admission purpose; local calls capture their generated ancestors.
 	pub(crate) purpose: Purpose,
@@ -26,19 +22,21 @@ pub(crate) struct Admissions<'a> {
 #[async_trait]
 impl InferenceAdmissionRepository<InferenceReservation> for Admissions<'_> {
 	fn remote(&self) -> bool {
-		self.remote.is_some()
+		self.authority.remote().is_some()
 	}
 	async fn admit_remote(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		attempt: Uuid,
 		digest: String,
 		summary: bool,
 	) -> Result<InferenceReservation> {
-		let federation = self.remote.ok_or_else(|| {
+		let federation = self.authority.remote().ok_or_else(|| {
 			Error::Internal("a remote reservation was asked for a Run that is not remote".into())
 		})?;
-		self.access.write().await.release().await?;
+		self.authority.release().await?;
 		protocol::admit(
+			outside,
 			federation,
 			self.run,
 			attempt,
@@ -53,10 +51,16 @@ impl InferenceAdmissionRepository<InferenceReservation> for Admissions<'_> {
 		.map(|reservation| InferenceReservation::Remote(Box::new(reservation)))
 		.map_err(Into::into)
 	}
-	async fn local_attribution(&self, attempt: Uuid) -> Result<Option<InferenceReservation>> {
-		let mut slot = self.access.write().await;
-		let access = slot.active_mut()?;
-		crate::generation::budget::capture(access, self.store, self.run.id, attempt)
+	async fn local_attribution(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		attempt: Uuid,
+	) -> Result<Option<InferenceReservation>> {
+		let mut phase = self.authority.phase(outside).await?;
+		let captured =
+			crate::generation::budget::capture(&mut phase, self.store, self.run.id, attempt).await;
+		phase
+			.finish(captured)
 			.await
 			.map(|reservation| reservation.map(InferenceReservation::Local))
 			.map_err(Into::into)

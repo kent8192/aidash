@@ -47,12 +47,8 @@ pub async fn apply(scope: &mut dyn MutationScope, node: &str, share: &Share) -> 
 					rules::validate_delegated_completion(share, &executor, *task_id)?;
 				}
 				let key = format!("atomic:{}:task:{}", share.id, task.id);
-				let (saved, created) = scope.complete_task(&task, text, &key).await?;
-				if let Some(run) = scope.source_run(task.id).await? {
-					scope
-						.record_output(run, task.thread_id, "message", created.id)
-						.await?;
-				}
+				let producer = scope.source_run(task.id).await?;
+				let (saved, created) = scope.complete_task(&task, text, &key, producer).await?;
 				scope
 					.append_event(
 						Some(task.thread_id),

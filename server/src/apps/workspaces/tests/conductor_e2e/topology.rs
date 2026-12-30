@@ -2,8 +2,12 @@
 //! 0192, 0194). Every test drives the real worker, the scripted provider and
 //! HTTP through the shared `Scenario`.
 #![allow(unused_imports)]
-use super::conductor_requests::{delivery_refs, seat_marker, told, unquoted};
+use super::conductor_requests::{delivery_refs, quoted_fields, seat_marker, told, unquoted};
 use super::*;
+use aidash_domain::run_input::RunInput;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
+use common::native_application as fixture;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 // ---------------------------------------------------------------- helpers
@@ -114,7 +118,8 @@ async fn register_agents(scenario: &Scenario, extra: &[(&str, Value)]) {
 	}
 	common::replace_policy(&f.store, "acme", policy).await;
 	for (id, patch) in extra {
-		let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		let mut entry =
+			crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 		entry.id = (*id).into();
 		entry.binding_normalization = None;
 		for (key, value) in patch.as_object().unwrap() {
@@ -158,6 +163,15 @@ async fn require_call_approval(scenario: &Scenario) {
 		.unwrap()
 		.retain(|rule| rule["id"] != "call-unapproved");
 	common::replace_policy(&f.store, "acme", policy).await;
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, mode) = admin
+		.send(
+			"PUT",
+			&format!("/api/threads/{}/approval-mode", scenario.thread),
+			json!({"mode":"manual"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{mode}");
 }
 
 /// Store an Agent Plugin copy and return the reference an Agent pins.
@@ -263,9 +277,10 @@ fn script_participants_then(
 		.collect();
 	let mut default: VecDeque<Value> = default.into();
 	scenario.respond_with(move |request| {
-		// The judge and other tool-free calls, and the Conductor itself, stay on
+		// The judge, tool-free calls and the Conductor itself stay on
 		// the FIFO script.
-		if request["tools"].as_array().is_none_or(Vec::is_empty)
+		if goal_judge_request(request)
+			|| request["tools"].as_array().is_none_or(Vec::is_empty)
 			|| request["tools"].to_string().contains("goal_propose")
 		{
 			return None;
@@ -319,12 +334,15 @@ async fn until_phase(scenario: &Scenario, phase: RunPhase) -> Run {
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..600 {
-		let run = scenario
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap();
 		if run.phase() == phase {
 			return run;
 		}
@@ -344,12 +362,15 @@ async fn until_phase(scenario: &Scenario, phase: RunPhase) -> Run {
 
 /// The Conductor's last Tool call and result, for failure messages.
 async fn last_tool(scenario: &Scenario) -> String {
-	let run = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let last = run.context.events().rev().find_map(|event| match event {
 		aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 			Some(format!("{}: {result:?}", call.name))
@@ -385,9 +406,7 @@ fn requests_mentioning(scenario: &Scenario, needle: &str) -> usize {
 #[case::legacy_and_seats(true)]
 #[tokio::test]
 async fn each_validation_rule_refuses_its_document_with_the_rules_message(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] check_legacy_and_seats: bool,
 ) {
 	let mut unknown_field = document();
@@ -612,9 +631,7 @@ async fn each_validation_rule_refuses_its_document_with_the_rules_message(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_agent_with_plugins_cannot_be_a_conducted_participant(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plugged = document();
 	plugged["participants"][0]["agent"] = json!("plugged@1.0.0");
@@ -643,14 +660,620 @@ async fn an_agent_with_plugins_cannot_be_a_conducted_participant(
 	);
 }
 
+pub(super) async fn register_image_reader(scenario: &Scenario) {
+	let f = &scenario.runtime;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut model = crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
+	model.id = "page-model".into();
+	model.config["modalities"] = json!(["text", "image"]);
+	model.config["media_routes"] = json!([{
+		"tag":"fixture/verified", "formats":["image/png"], "source":"fixture",
+		"verified_at":chrono::Utc::now() - chrono::Duration::hours(1),
+		"expires_at":chrono::Utc::now() + chrono::Duration::hours(1)
+	}]);
+	crate::common::register_entry(&f.registry, &tenant, model).await;
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":[{"entry":{"id":"page-model","version":"1.0.0"},"expected_revision":0,"enabled":true}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	register_agents(
+		scenario,
+		&[("page-reader", json!({"model": null, "remove_default": []}))],
+	)
+	.await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn page_image_evidence_checks_only_required_seats_and_their_selected_models(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let fallback = super::work_queue_items::ocr_topology();
+	let mut team = fallback.clone();
+	team["load_balancing"][0]["evidence_requirements"] = json!([{
+		"kind":"page_image","participant":"reviewer","page":1,
+		"source":{"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"}
+	}]);
+	let pinned = team.to_string();
+	team["participants"][2]["agent"] = json!("page-reader@1.0.0");
+	team["participants"][2]["model"] = json!("model@1.0.0");
+	let text = team.to_string();
+	team["participants"][2]["model"] = json!("page-model@1.0.0");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the original page."})),
+			call("topology_check", json!({"document":fallback.to_string()})),
+			call("topology_check", json!({"document":pinned})),
+			call("topology_apply", json!({"document":text})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			ask_user("Continue with the review?"),
+		],
+	)
+	.await;
+	register_image_reader(&scenario).await;
+	scenario.until(RunPhase::Waiting).await;
+	for index in [2, 3] {
+		assert_violation(
+			&result_of(&scenario, index),
+			"models",
+			"page_image_model_required",
+			"Participant reviewer",
+		);
+	}
+	for index in [1, 4] {
+		let result = result_of(&scenario, index);
+		assert!(
+			violations(&result).is_empty() && result.contains("violations"),
+			"{result}"
+		);
+	}
+	assert_eq!(scenario.card().await["topology"]["revision"], 1);
+}
+
+#[derive(Clone, Copy)]
+enum PreStartImageLossMode {
+	ExpiredRoute,
+	RevokedApproval,
+}
+
+#[rstest::rstest]
+#[case::expired_route(PreStartImageLossMode::ExpiredRoute)]
+#[case::revoked_model_approval(PreStartImageLossMode::RevokedApproval)]
+#[tokio::test]
+async fn pre_start_image_capability_loss_cancels_affected_item_while_text_sibling_runs_and_recovers(
+	#[future(awt)] fixture: common::ApplicationFixture,
+	#[case] loss_mode: PreStartImageLossMode,
+) {
+	use super::work_queue_items::{
+		PAGES_QUEUE, RouterPlan, answer_human, install_router, item_record, ocr_topology,
+		pending_human_request_matching, queue_summary, tick_until_card, tick_until_pred,
+	};
+	use aidash_domain::media::{PageImageOrigin, PageImageSelection};
+	use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+
+	const MINIMAL_PDF: &[u8] = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/MediaBox[0 0 72 72]/Parent 2 0 R>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000052 00000 n \n0000000101 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n169\n%%EOF\n";
+	const PIXEL_PNG: &[u8] = include_bytes!("../../../execution/tests/support/media/pixel.png");
+
+	let drive_node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let pdf_digest = aidash_server::capabilities::objects::digest(MINIMAL_PDF);
+	let png_digest = aidash_server::capabilities::objects::digest(PIXEL_PNG);
+
+	let mut team = ocr_topology();
+	team["participants"][2]["agent"] = json!("page-reader@1.0.0");
+	team["participants"][2]["model"] = json!("page-model@1.0.0");
+
+	let mut repaired_team = team.clone();
+	repaired_team["participants"][2]["model"] = json!("page-model@2.0.0");
+
+	let image_req = json!([{
+		"kind": "page_image",
+		"participant": "reviewer",
+		"page": 1,
+		"source": {"kind": "drive", "node": drive_node, "path": "books/book.pdf"}
+	}]);
+
+	let mut plan = RouterPlan::new(
+		&["reader", "reviewer"],
+		&["feeder", "reader", "reviewer", "collector"],
+	);
+	plan.conductor = VecDeque::from([
+		call(
+			"goal_propose",
+			json!({"goal": "Process image and text pages without stranding text siblings."}),
+		),
+		call("topology_apply", json!({"document": team.to_string()})),
+		call(
+			"human_request",
+			json!({"kind": "QUESTION", "prompt": "Ready to hand off with limit 1?"}),
+		),
+		call(
+			"work_handoff",
+			json!({"instruction": "Enqueue the initial pages."}),
+		),
+		// Woken by actionable QueueNotice::ItemEvidenceRejected after p1-image loses image capability;
+		// supplies exact revision 1 to repair the saved topology.
+		call(
+			"topology_apply",
+			json!({"revision": 1, "document": repaired_team.to_string()}),
+		),
+		call(
+			"work_handoff",
+			json!({"instruction": "Re-enqueue the recovered page-image item."}),
+		),
+		say("All pages processed after model repair."),
+		say("All pages processed after model repair."),
+		say("All pages processed after model repair."),
+	]);
+	plan.members.insert(
+		"feeder".into(),
+		VecDeque::from([
+			call(
+				"queue_enqueue",
+				json!({
+					"queue": PAGES_QUEUE,
+					"wave": "wave-1",
+					"final": false,
+					"items": [
+						{
+							"item_id": "p0-hold",
+							"instruction": "Hold the single queue slot until released."
+						},
+						{
+							"item_id": "p1-image",
+							"instruction": "Review original page 1 image.",
+							"evidence_requirements": image_req
+						},
+						{
+							"item_id": "p2-text",
+							"instruction": "Process text-only page 2."
+						}
+					]
+				}),
+			),
+			say("Wave 1 enqueued."),
+			call(
+				"queue_enqueue",
+				json!({
+					"queue": PAGES_QUEUE,
+					"wave": "wave-2",
+					"final": true,
+					"items": [
+						{
+							"item_id": "p1-image-recovered",
+							"instruction": "Review original page 1 image under repaired model.",
+							"evidence_requirements": image_req
+						}
+					]
+				}),
+			),
+			say("Feeder finished both waves."),
+		]),
+	);
+	plan.members.insert(
+		"collector".into(),
+		VecDeque::from([
+			call("work_return", json!({"content": "Collected p0-hold."})),
+			call("work_return", json!({"content": "Collected p2-text."})),
+			call(
+				"work_return",
+				json!({"content": "Collected p1-image-recovered."}),
+			),
+		]),
+	);
+	plan.item_seats.insert(
+		("p0-hold".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"human_request",
+				json!({"kind": "QUESTION", "prompt": "Release p0 capacity hold."}),
+			),
+			call("pass", json!({"content": "p0 completed."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("p2-text".into(), "reader".into()),
+		VecDeque::from([call("pass", json!({"content": "p2 text completed."}))]),
+	);
+	plan.item_seats.insert(
+		("p1-image-recovered".into(), "reader".into()),
+		VecDeque::from([
+			call(
+				"ask",
+				json!({
+					"thread": "review",
+					"to": "reviewer",
+					"content": "Verify recovered page 1."
+				}),
+			),
+			call("pass", json!({"content": "p1 recovered completed."})),
+		]),
+	);
+	plan.item_seats.insert(
+		("p1-image-recovered".into(), "reviewer".into()),
+		VecDeque::from([
+			call(
+				"file_read",
+				json!({
+					"drive": {"node": drive_node, "path": "books/book.pdf"},
+					"page": 1,
+					"representation": "page_image"
+				}),
+			),
+			call(
+				"work_return",
+				json!({"content": "Recovered page 1 verified from original image."}),
+			),
+		]),
+	);
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	register_image_reader(&scenario).await;
+
+	// Seed an authorized Drive PDF (`books/book.pdf`) and cached rendered PNG so
+	// recovered `reviewer` exercises the real `file_read(representation="page_image")`
+	// -> `Drawing::Cached` -> `accepted_page_images` -> Judge evidence pipeline.
+	let pdf_entry_id: Uuid = {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let pdf_upload = common::tus_upload(
+			&scenario.app,
+			&scenario.token,
+			"book.pdf",
+			"application/pdf",
+			MINIMAL_PDF,
+		)
+		.await;
+		let (status, published) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/nodes/{drive_node}/drive/uploads"),
+			json!({"upload_id": pdf_upload, "path": "books/book.pdf", "base_version": "new", "index": false}),
+		)
+		.await;
+		assert_eq!(status, 200, "{published}");
+
+		let png_upload = common::tus_upload(
+			&scenario.app,
+			&scenario.token,
+			"page-1.png",
+			"image/png",
+			PIXEL_PNG,
+		)
+		.await;
+		let (status, cached_blob) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/nodes/{drive_node}/drive/uploads"),
+			json!({"upload_id": png_upload, "path": "cache/page-1.png", "base_version": "new", "index": false}),
+		)
+		.await;
+		assert_eq!(status, 200, "{cached_blob}");
+
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		// orm-query-exception: test fixture looks up uploaded Drive entry_id for PageImageOrigin assertion.
+		let entry_sql = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("drive_entries"))
+			.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+			.and_where(Expr::col(Alias::new("path")).eq("books/book.pdf"))
+			.to_string(PostgresQueryBuilder);
+		let entry_id = sqlx::query_scalar::<_, Uuid>(&entry_sql)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+
+		let cache_id = Uuid::new_v5(
+			&Uuid::NAMESPACE_OID,
+			format!("page_images\0acme\0{pdf_digest}").as_bytes(),
+		);
+		let cached_image = json!({
+			"source": pdf_digest,
+			"page_count": 1,
+			"images": {
+				"1@150": {
+					"file_id": Uuid::new_v4(),
+					"path": "page-1.png",
+					"digest": png_digest,
+					"size": PIXEL_PNG.len() as u64,
+					"media_type": "image/png",
+					"scope": "references",
+					"provenance": {
+						"kind": "page_image",
+						"source": pdf_digest,
+						"page": 1,
+						"visual": {},
+						"page_count": 1,
+						"dpi": 150
+					}
+				}
+			}
+		});
+		// orm-query-exception: test fixture seeds cached page_images row so file_read(representation="page_image") exercises Drawing::Cached without an external Runner.
+		let cache_sql = Query::insert()
+			.into_table(Alias::new("core_records"))
+			.columns(["id", "tenant", "owner", "kind", "state", "data"].map(Alias::new))
+			.values(vec![
+				cache_id.into(),
+				"acme".into(),
+				"alice".into(),
+				"page_images".into(),
+				"ready".into(),
+				cached_image.into(),
+			])
+			.unwrap()
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&cache_sql).execute(&mut *tx).await.unwrap();
+		tx.commit().await.unwrap();
+		entry_id
+	};
+
+	install_router(&scenario, shared.clone());
+
+	// Wait for topology_apply, then cap concurrency to 1 via PUT before handoff
+	// so p1-image and p2-text remain Pending while p0-hold occupies the single slot.
+	tick_until_pred(
+		&scenario,
+		"Conductor pauses after topology_apply before handoff",
+		200,
+		|| async {
+			pending_human_request_matching(&scenario, "Ready to hand off with limit 1?")
+				.await
+				.is_some()
+		},
+	)
+	.await;
+	let (limit_status, limit_body) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{}/queues/{PAGES_QUEUE}/limit", scenario.thread),
+		json!({"expected_revision": 0, "max_concurrency": 1, "why_limit": "Hold capacity while p0 runs."}),
+	)
+	.await;
+	assert_eq!(limit_status, 200, "{limit_body}");
+	let ready_req = pending_human_request_matching(&scenario, "Ready to hand off with limit 1?")
+		.await
+		.expect("handoff limit gate");
+	answer_human(&scenario, ready_req, "Go").await;
+
+	// Wait until p0-hold occupies the single slot while p1-image and p2-text are Pending.
+	tick_until_pred(
+		&scenario,
+		"p0-hold pauses holding queue capacity while p1-image and p2-text wait",
+		300,
+		|| async {
+			pending_human_request_matching(&scenario, "Release p0 capacity hold.")
+				.await
+				.is_some()
+		},
+	)
+	.await;
+	let before_loss = scenario.card().await;
+	assert_eq!(
+		item_record(&before_loss, PAGES_QUEUE, "p0-hold")["status"],
+		"running"
+	);
+	assert_eq!(
+		item_record(&before_loss, PAGES_QUEUE, "p1-image")["status"],
+		"pending"
+	);
+	assert_eq!(
+		item_record(&before_loss, PAGES_QUEUE, "p2-text")["status"],
+		"pending"
+	);
+
+	// Break page-model@1.0.0 before p1-image is admitted: either by expiring its
+	// verified image/png route or by revoking its installed catalog approval.
+	match loss_mode {
+		PreStartImageLossMode::ExpiredRoute => {
+			use reinhardt::query::{
+				Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
+				QueryStatementBuilder as _,
+			};
+			let f = &scenario.runtime;
+			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+			let mut expired_model =
+				crate::common::registry_entry(&f.registry, &tenant, "page-model", "1.0.0").await;
+			expired_model.config["media_routes"][0]["expires_at"] =
+				json!((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339());
+			let mut tx = begin_fixture_deployment(f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+			// orm-query-exception: test fixture updates composite-PK registry row metadata directly.
+			let expire_sql = Query::update()
+				.table(Alias::new("registry"))
+				.value(Alias::new("metadata"), json!(expired_model))
+				.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+				.and_where(Expr::col(Alias::new("id")).eq("page-model"))
+				.and_where(Expr::col(Alias::new("version")).eq("1.0.0"))
+				.to_string(PostgresQueryBuilder);
+			assert_eq!(
+				sqlx::query(&expire_sql)
+					.execute(&mut *tx)
+					.await
+					.unwrap()
+					.rows_affected(),
+				1
+			);
+			tx.commit().await.unwrap();
+		}
+		PreStartImageLossMode::RevokedApproval => {
+			let address = NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme");
+			let (status, revoked) = common::post(
+				&scenario.app,
+				&scenario.token,
+				"/api/authorization/acme/catalog/approvals",
+				json!({"node": address.node, "approvals": [{"entry": {"id": "page-model", "version": "1.0.0"}, "expected_revision": 1, "enabled": false}]}),
+			)
+			.await;
+			assert_eq!(status, 200, "{revoked}");
+		}
+	}
+
+	// Register and approve repaired page-model@2.0.0 for Conductor's explicit revision recovery.
+	{
+		let f = &scenario.runtime;
+		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+		let mut repaired_model =
+			crate::common::registry_entry(&f.registry, &tenant, "page-model", "1.0.0").await;
+		repaired_model.version = "2.0.0".into();
+		repaired_model.config["media_routes"] = json!([{
+			"tag": "fixture/verified-v2",
+			"formats": ["image/png"],
+			"source": "fixture",
+			"verified_at": chrono::Utc::now() - chrono::Duration::hours(1),
+			"expires_at": chrono::Utc::now() + chrono::Duration::hours(1)
+		}]);
+		crate::common::register_entry(&f.registry, &tenant, repaired_model).await;
+		let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+		let (status, approved) = common::post(
+			&scenario.app,
+			&scenario.token,
+			"/api/authorization/acme/catalog/approvals",
+			json!({"node": address.node, "approvals": [{"entry": {"id": "page-model", "version": "2.0.0"}, "expected_revision": 0, "enabled": true}]}),
+		)
+		.await;
+		assert_eq!(status, 200, "{approved}");
+	}
+
+	// Release capacity and advance real scheduler passes.
+	let hold_req = pending_human_request_matching(&scenario, "Release p0 capacity hold.")
+		.await
+		.expect("p0-hold human request");
+	answer_human(&scenario, hold_req, "Proceed.").await;
+	for step in 0..3 {
+		work_queue_evaluation_pass(
+			&scenario.runtime,
+			chrono::Utc::now() + chrono::Duration::seconds(step),
+		)
+		.await
+		.unwrap();
+	}
+
+	// p1-image must be durably cancelled (uncharged) while text sibling p2-text completes,
+	// and Conductor receives the actionable notice, applies topology revision 2, and completes
+	// p1-image-recovered with a real accepted page image witnessed by the Judge.
+	let settled = tick_until_card(
+		&scenario,
+		"p1-image cancelled, p2-text completed, and p1-image-recovered completed",
+		450,
+		|c| {
+			let q = queue_summary(c, PAGES_QUEUE);
+			q["cancelled"] == 1 && q["completed"] == 3 && q["running"] == 0
+		},
+	)
+	.await;
+	assert_eq!(settled["topology"]["revision"], 2, "{settled}");
+	let p1 = item_record(&settled, PAGES_QUEUE, "p1-image");
+	assert_eq!(p1["status"], "cancelled", "{p1}");
+	assert!(
+		p1["child_task_id"].is_null(),
+		"p1-image must not create an Item Task when capability is missing: {p1}"
+	);
+	assert_eq!(
+		item_record(&settled, PAGES_QUEUE, "p2-text")["status"],
+		"completed"
+	);
+	assert_eq!(
+		item_record(&settled, PAGES_QUEUE, "p1-image-recovered")["status"],
+		"completed"
+	);
+
+	let reviewer_run_id: Uuid = {
+		let plan = shared.lock().unwrap();
+		assert!(
+			plan.calls
+				.keys()
+				.all(|(_, item)| item.as_deref() != Some("p1-image")),
+			"p1-image must spend zero inference: {:?}",
+			plan.calls
+		);
+		assert!(
+			plan.conductor_prompts.iter().any(|prompt| {
+				prompt.contains("work_queue_item_cancelled")
+					&& prompt.contains("Participant reviewer requires original page images")
+			}),
+			"Conductor must receive actionable notice for p1-image"
+		);
+		assert!(
+			plan.calls
+				.get(&("reviewer".into(), Some("p1-image-recovered".into())))
+				.copied()
+				.unwrap_or(0)
+				>= 2,
+			"recovered reviewer must call file_read(page_image) and then work_return: {:?}",
+			plan.calls
+		);
+		let judge_evidence = &plan.item_judge_inputs["p1-image-recovered"]["aidash_item_evidence"];
+		let judge_images = judge_evidence["page_images"]
+			.as_array()
+			.expect("judge evidence page_images array");
+		assert!(
+			judge_images.iter().any(|img| {
+				img["participant"] == "reviewer"
+					&& img["page"] == 1
+					&& img["source"]
+						== json!({"kind": "drive", "node": drive_node, "path": "books/book.pdf"})
+					&& img["source_digest"] == pdf_digest
+					&& img["image_digest"] == png_digest
+			}),
+			"judge evidence must witness reviewer's accepted page image: {judge_evidence}"
+		);
+		judge_evidence["sources"]
+			.as_array()
+			.expect("judge evidence sources")
+			.iter()
+			.find(|s| s["participant"] == "reviewer")
+			.and_then(|s| s["run_id"].as_str())
+			.and_then(|s| Uuid::parse_str(s).ok())
+			.expect("reviewer run_id in judge evidence")
+	};
+
+	let reviewer_run =
+		test_root(async |outside| scenario.runtime.store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|r| r.id == reviewer_run_id)
+			.expect("recovered reviewer Run");
+	let expected_selection = PageImageSelection {
+		visual: None,
+		origin: PageImageOrigin::Drive {
+			node: drive_node,
+			path: "books/book.pdf".into(),
+			entry_id: pdf_entry_id,
+		},
+		page_image: png_digest,
+		page: 1,
+		source_digest: pdf_digest,
+	};
+	assert!(
+		reviewer_run
+			.context
+			.accepted_page_images
+			.contains(&expected_selection),
+		"reviewer Run must record accepted page image origin/page/digest: {:?}",
+		reviewer_run.context.accepted_page_images
+	);
+}
+
 /// Rule 12 (ADR 0192): a model-less Agent needs a named, approved model; a
 /// pinned Agent refuses one.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_model_less_agent_needs_a_named_model_and_a_pinned_agent_refuses_one(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let seat = |agent: &str, model: Option<&str>| {
 		let mut team = document();
@@ -720,14 +1343,125 @@ async fn a_model_less_agent_needs_a_named_model_and_a_pinned_agent_refuses_one(
 	);
 }
 
+/// A pinned model's Catalog restriction names its consuming Agent, not the
+/// Conductor planning that Agent (ADR 0095 and ADR 0192).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conducted_agent_can_use_its_own_restricted_pinned_model(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let seat = |agent: &str| {
+		let mut team = document();
+		team["participants"][0]["agent"] = json!(agent);
+		team
+	};
+	let intended = seat("model-worker@1.0.0");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call(
+				"topology_check",
+				json!({"document":seat("other-worker@1.0.0").to_string()}),
+			),
+			call("topology_check", json!({"document":intended.to_string()})),
+			call("topology_apply", json!({"document":intended.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Verify the restricted report."}),
+			),
+			ask_user("The team is in place; continue?"),
+		],
+	)
+	.await;
+
+	// Keep the Conductor's model unrestricted. Only the new child's model
+	// has a Catalog restriction, so a refused plan is not a failed Root Run.
+	let f = &scenario.runtime;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut model = crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
+	model.id = "child-model".into();
+	crate::common::register_entry(&f.registry, &tenant, model).await;
+	let reference = json!({"id":"child-model","version":"1.0.0"});
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	// Direct Agent approvals require their dependencies to be approved;
+	// a restriction can only name an existing subject or a co-approved
+	// Agent. Stage both approvals before the worker is ticked at all.
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":[{
+			"entry":reference,"expected_revision":0,"enabled":true,"scope":"deployment"
+		}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	assert_eq!(approved[0]["revision"], 1, "{approved}");
+	register_agents(
+		&scenario,
+		&[
+			("model-worker", json!({"model":reference})),
+			("other-worker", json!({"model":reference})),
+		],
+	)
+	.await;
+	let subject = aidash_domain::qualified_agent(&address, "model-worker", "1.0.0");
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":[{
+			"entry":reference,"expected_revision":1,"enabled":true,"scope":"deployment",
+			"restriction":{"subjects":[subject],"groups":[]}
+		}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	assert_eq!(approved[0]["restriction"]["subjects"], json!([subject]));
+
+	script_participants(&scenario, vec![], vec![say("Restricted report verified.")]);
+	scenario
+		.advance_until(|run| run.recovery.team_wait || run.recovery.handoff_task.is_some())
+		.await;
+	scenario
+		.advance_until(|run| {
+			!run.recovery.team_wait
+				&& run.recovery.handoff_task.is_none()
+				&& run.phase() == RunPhase::Waiting
+		})
+		.await;
+	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
+		!request["tools"].to_string().contains("goal_propose")
+			&& request["messages"]
+				.to_string()
+				.contains("Verify the restricted report.")
+	}));
+	// A different approved Agent using the same model is not a consumer
+	// named by its Catalog restriction.
+	assert_violation(&result_of(&scenario, 1), "models", "model_unavailable", "");
+	for index in [2, 3] {
+		let result = result_of(&scenario, index);
+		assert!(
+			violations(&result).is_empty() && result.contains("violations"),
+			"the intended Agent's model is approved: {result}"
+		);
+	}
+	let card = scenario.card().await;
+	assert_eq!(card["topology"]["revision"], 1, "{card}");
+	assert_eq!(
+		card["topology"]["document"]["participants"][0]["agent"], "model-worker@1.0.0",
+		"{card}"
+	);
+}
+
 /// Rules 7 and 10 for a Node seat: it must consent, and work never returns to
 /// the Node it came from.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_node_seat_is_a_receiver_only_that_consents_and_is_not_the_home(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let runtime = Federation::inject(&fixture.application.context)
 		.await
@@ -823,17 +1557,16 @@ async fn a_node_seat_is_a_receiver_only_that_consents_and_is_not_the_home(
 #[rstest::rstest]
 #[tokio::test]
 async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
 	let scenario =
 		Scenario::open(&fixture, false, vec![ask_user("What should the Goal say?")]).await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let f = &scenario.runtime;
 	let team = document();
 	let apply = json!({"document":team.to_string()});
@@ -927,9 +1660,7 @@ async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_configurators_fixed_topology_refuses_topology_apply(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::start(
 		&fixture,
@@ -957,9 +1688,7 @@ async fn the_configurators_fixed_topology_refuses_topology_apply(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_conductor_cannot_replace_the_playbook_the_requester_chose(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::start(
 		&fixture,
@@ -986,12 +1715,94 @@ async fn the_conductor_cannot_replace_the_playbook_the_requester_chose(
 
 // -------------------------------------------------------- approvals and edits
 
+/// Only the planned worker needs approval. A question on the Conductor
+/// would put the Card in Your turn even if the board missed the worker.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_planned_workers_approval_moves_the_owning_card_to_your_turn(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"source","deliverable":"Report","completion_criteria":"Cite the report.",
+		"topology":document(),"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+		],
+	)
+	.await;
+	// Only a participant may spend the worker reply. A Conductor can
+	// wake before the scheduler starts the planned Task.
+	let responses = scenario.responses.clone();
+	scenario.respond_with(move |request| {
+		if let Some(read) = required_read(request) {
+			return Some(read);
+		}
+		if request["tools"].as_array().is_some_and(|tools| {
+			tools
+				.iter()
+				.any(|tool| tool["function"]["name"] == "work_return")
+		}) {
+			return Some(call("plugin_0", json!({})));
+		}
+		responses
+			.lock()
+			.unwrap()
+			.is_empty()
+			.then(|| call("task_plan_read", json!({})))
+	});
+	require_call_approval(&scenario).await;
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, pending) = common::awaited_tool_call(&waiting).unwrap();
+	assert_eq!(pending.name, "goal_propose");
+	let (status, decision) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decision}");
+
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let store = &scenario.runtime.store;
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	loop {
+		let runs = test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap();
+		if runs.iter().any(|run| {
+			run.id != scenario.run
+				&& common::awaited_tool_call(run).is_some_and(|(_, call)| call.name == "plugin_0")
+		}) {
+			break;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "no worker approval");
+		tick(&worker).await;
+	}
+
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, board) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/nodes/{node}/kanban"),
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	let cards = board["your_turn"]["cards"].as_array().unwrap();
+	assert_eq!(cards.len(), 1, "{board}");
+	assert_eq!(cards[0]["thread_id"], json!(scenario.thread));
+	assert_eq!(cards[0]["open_questions"], 0);
+	assert_eq!(cards[0]["open_approvals"], 1);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn goal_propose_1_0_0_latest_keeps_the_requesters_pin_after_approval(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let arguments = json!({"goal":"Check the report.","saved_topology":{"id":"report-team","version":"latest"}});
 	let scenario = Scenario::start(
@@ -1003,15 +1814,6 @@ async fn goal_propose_1_0_0_latest_keeps_the_requesters_pin_after_approval(
 	.await;
 	scenario.pin_conductor_tools("0.1.5", Some("1.0.0")).await;
 	require_call_approval(&scenario).await;
-	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
-	let (status, mode) = admin
-		.send(
-			"PUT",
-			&format!("/api/threads/{}/approval-mode", scenario.thread),
-			json!({"mode":"manual"}),
-		)
-		.await;
-	assert_eq!(status, 200, "{mode}");
 	let waiting = scenario
 		.advance_until(|run| common::awaited_tool_call(run).is_some())
 		.await;
@@ -1042,9 +1844,7 @@ async fn goal_propose_1_0_0_latest_keeps_the_requesters_pin_after_approval(
 #[tokio::test]
 async fn the_requester_decides_whether_the_goal_is_written(
 	#[case] decision: &str,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(
 		&fixture,
@@ -1056,15 +1856,6 @@ async fn the_requester_decides_whether_the_goal_is_written(
 	)
 	.await;
 	require_call_approval(&scenario).await;
-	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
-	let (status, mode) = admin
-		.send(
-			"PUT",
-			&format!("/api/threads/{}/approval-mode", scenario.thread),
-			json!({"mode":"manual"}),
-		)
-		.await;
-	assert_eq!(status, 200, "{mode}");
 	let waiting = scenario
 		.advance_until(|run| common::awaited_tool_call(run).is_some())
 		.await;
@@ -1110,9 +1901,7 @@ async fn the_requester_decides_whether_the_goal_is_written(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_graph_edit_by_another_writer_waits_for_the_requesters_approval(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let runtime = Federation::inject(&fixture.application.context)
 		.await
@@ -1164,9 +1953,7 @@ async fn a_graph_edit_by_another_writer_waits_for_the_requesters_approval(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_conductor_can_decline_a_topology_request_and_say_why(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::authorization::services::execution::testing;
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
@@ -1258,16 +2045,7 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 			)
 		)
 	));
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let messages: Vec<String> =
@@ -1280,7 +2058,7 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 	assert!(
 		messages
 			.iter()
-			.any(|text| told(text, "conductor_declined", &request, reason)),
+			.any(|text| told(text, "conductor_declined", request, reason)),
 		"the person reads the reason in the Thread: {messages:?}"
 	);
 	let card = scenario.card().await;
@@ -1312,9 +2090,7 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_changed_document_needs_its_request_and_a_new_why(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut reworded = document();
 	reworded["why_entry_exit"] = json!("Reworded without a request.");
@@ -1386,15 +2162,22 @@ pub(super) async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> 
 	let store = &scenario.runtime.store;
 	let marker = seat_marker(id);
 	let mut inputs = Vec::new();
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
 		if run.id == scenario.run {
 			continue;
 		}
-		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			store.task(outside, &TEST_FIXTURE, run.task_id).await
+		})
+		.await
+		.unwrap();
 		if task.title == id || task.description.contains(&marker) {
 			inputs.extend(
-				store
-					.run_inputs(&TEST_FIXTURE, run.id)
+				test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 					.await
 					.unwrap()
 					.into_iter()
@@ -1409,6 +2192,631 @@ fn script_is_consumed(scenario: &Scenario) -> bool {
 	scenario.responses.lock().unwrap().is_empty()
 }
 
+/// Seed the pre-upgrade reduction of the actual forwarded Pass, preserving
+/// its committed anchor and all fields except the old eligibility flag.
+async fn check_pass_cache_upgrade(scenario: &Scenario, worker: &Harness, sender: Uuid) {
+	use aidash_server::authorization::services::execution::testing::probe_conducted_targets;
+	use aidash_server::cache::{
+		CachedSubnodeJournal, LatestJournalPointer, SUBNODE_JOURNAL_FORMAT_VERSION as CURRENT,
+		journal_latest_key, journal_versioned_key,
+	};
+	let card = scenario.card().await;
+	let subnode: Uuid =
+		serde_json::from_value(card["task_plan"]["cards"]["review"].clone()).unwrap();
+	let store = &scenario.runtime.store;
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let deployment = scenario.runtime.config.deployment.as_str();
+	let (target, _) = probe_conducted_targets(&mut tx, deployment, subnode, None, None)
+		.await
+		.unwrap();
+	tx.rollback().await.unwrap();
+	let identity = target.expect("the Pass stream has a Thread").identity;
+	let cache = store.journal_cache();
+	let generation = cache.history_generation();
+	let latest = journal_latest_key(&identity, generation, CURRENT);
+	let head: LatestJournalPointer = cache
+		.inspect_raw(&latest)
+		.await
+		.expect("plan warmed the Pass stream");
+	let exact = journal_versioned_key(&identity, generation, CURRENT, head.sequence);
+	let mut old: CachedSubnodeJournal = cache.inspect_raw(&exact).await.unwrap();
+	let member = old.state.members.get_mut("b").unwrap();
+	assert_eq!(member.run, Some(sender));
+	assert!(member.returned);
+	member.returned = false;
+	old.format_version = 3;
+	cache.safe_delete(&latest).await;
+	cache.safe_delete(&exact).await;
+	cache
+		.seed_raw(
+			&journal_versioned_key(&identity, generation, 3, head.sequence),
+			&old,
+		)
+		.await;
+	let legacy_pointer = journal_latest_key(&identity, generation, 3);
+	cache
+		.seed_raw(
+			&legacy_pointer,
+			&LatestJournalPointer {
+				format_version: 3,
+				..head.clone()
+			},
+		)
+		.await;
+	// Same committed head. Reading the old exact hit would restore false.
+	scenario.card().await;
+	let rebuilt: CachedSubnodeJournal = cache.inspect_raw(&exact).await.unwrap();
+	assert!(rebuilt.state.members["b"].returned);
+	// Leave only v3 as a possible anchor. C's reply advances the stream
+	// before A returns, while B is still parked.
+	cache.safe_delete(&latest).await;
+	cache.safe_delete(&exact).await;
+	for _ in 0..80 {
+		tick(worker).await;
+		scenario.card().await;
+		let current: LatestJournalPointer = cache.inspect_raw(&latest).await.unwrap();
+		if current.sequence > head.sequence {
+			let entry: CachedSubnodeJournal = cache
+				.inspect_raw(&journal_versioned_key(
+					&identity,
+					generation,
+					CURRENT,
+					current.sequence,
+				))
+				.await
+				.unwrap();
+			assert!(entry.state.members["b"].returned);
+			assert_eq!(
+				cache
+					.inspect_raw::<LatestJournalPointer>(&legacy_pointer)
+					.await
+					.unwrap()
+					.sequence,
+				head.sequence
+			);
+			return;
+		}
+		// An intermediate poll at the old head must not warm the suffix case.
+		cache.safe_delete(&latest).await;
+		cache.safe_delete(&exact).await;
+	}
+	panic!("the forwarded Ask did not advance");
+}
+
+async fn resolve_pass_child(scenario: &Scenario, worker: &Harness, sender: &Run) {
+	let store = &scenario.runtime.store;
+	let (status, child) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/tasks", sender.thread_id),
+		json!({"parent_id":sender.task_id,"title":"private-pass-child","description":"Person review"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{child}");
+	let id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let request = loop {
+		let run = test_root(async |outside| store.run(outside, &TEST_FIXTURE, sender.id).await)
+			.await
+			.unwrap();
+		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
+		if let aidash_domain::RunState::Waiting(wait) = &run.state
+			&& let aidash_domain::WaitingState::Human {
+				request_id,
+				answer_by: None,
+				..
+			} = wait.as_ref()
+		{
+			break *request_id;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"no intervention for B"
+		);
+		tick(worker).await;
+	};
+	assert_eq!(
+		scenario.card().await["task_plan"]["plan"]["entries"]["review"]["execution"],
+		"finished"
+	);
+	assert_eq!(
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, sender.task_id).await)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Running
+	);
+	assert_eq!(
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, id).await)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Open
+	);
+	let (status, page) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests?run={}", sender.id),
+	)
+	.await;
+	assert_eq!(status, 200, "{page}");
+	let questions = page["items"].as_array().unwrap();
+	assert_eq!(questions.len(), 1, "{page}");
+	assert_eq!(questions[0]["id"], json!(request));
+	let prompt = questions[0]["prompt"].as_str().unwrap();
+	assert!(!prompt.contains("private-pass-child") && !prompt.contains(&id.to_string()));
+	let (status, result) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/tasks/{id}/abandon"),
+		json!({"revision":child["revision"],"reason":"Reviewed separately"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	assert_eq!(
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, id).await)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+	let (status, result) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{request}/answer"),
+		json!({"answer":"Continue with the existing result."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	loop {
+		let run = test_root(async |outside| store.run(outside, &TEST_FIXTURE, sender.id).await)
+			.await
+			.unwrap();
+		if run.phase().is_terminal() {
+			assert_eq!(run.phase(), RunPhase::Completed, "{:?}", run.causes);
+			break;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "B never finished");
+		tick(worker).await;
+	}
+	assert!(scenario.requests.lock().unwrap().iter().all(|request| {
+		let text = request["messages"].to_string();
+		participant_id(&text).as_deref() != Some("b")
+			|| (!text.contains("private-pass-child") && !text.contains(&id.to_string()))
+	}));
+}
+
+/// A Pass parks its sender until the team settles, including when it forwards
+/// another Participant's Ask. A child refusal keeps the sender alive until
+/// a person resolves the child and answers its request.
+#[rstest::rstest]
+#[case::handoff(false, false)]
+#[case::forwarded_ask(true, false)]
+#[case::hidden_child(true, true)]
+#[tokio::test]
+async fn a_settled_plan_ends_members_that_passed_their_work(
+	#[case] asked: bool,
+	#[case] hidden_child: bool,
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let answer = call("work_return", json!({"content":"The amount is 120 yen."}));
+	let pass = call("pass", json!({"content":"Check the invoice."}));
+	let (first, lead, exit) = if asked {
+		(
+			thread("ab", &["a", "b"], json!([["a", "b"]]), json!([])),
+			vec![
+				call("ask", json!({"thread":"ab","to":"b","content":"Amount?"})),
+				answer.clone(),
+			],
+			"a",
+		)
+	} else {
+		(
+			thread("ab", &["a", "b"], json!([]), json!([["a", "b"]])),
+			vec![pass.clone()],
+			"c",
+		)
+	};
+	let second = thread("bc", &["b", "c"], json!([]), json!([["b", "c"]]));
+	let team = doc(&["a", "b", "c"], json!([first, second]), &["a"], &[exit]);
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"review","deliverable":"Report the amount.","completion_criteria":"Check the invoice.",
+		"topology":team,"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Report the amount."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			say("The amount is 120 yen."),
+			say(r#"{"verdict":"met","reason":"The amount was reported."}"#),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![("a", lead), ("b", vec![pass]), ("c", vec![answer])],
+		vec![],
+	);
+
+	let store = &scenario.runtime.store;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	// A suspended tool's receipt is not in history until it resumes. The
+	// committed cursor proves which operation parked B, including on a
+	// normal settlement that ends the Run without another worker turn.
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let sender = loop {
+		let mut parked = None;
+		for run in test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+		{
+			if run.recovery.team_wait
+				&& let aidash_domain::RunState::Waiting(wait) = &run.state
+				&& let aidash_domain::WaitingState::TaskWait {
+					resume: aidash_domain::ResumeState::ToolCall(tool),
+					..
+				} = wait.as_ref()
+				&& tool
+					.response
+					.tool_calls
+					.get(tool.cursor)
+					.is_some_and(|call| call.name == "pass")
+				&& test_root(async |outside| store.task(outside, &TEST_FIXTURE, run.task_id).await)
+					.await
+					.unwrap()
+					.title == "b"
+			{
+				parked = Some(run);
+				break;
+			}
+		}
+		if let Some(run) = parked {
+			break run;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"B never parked on Pass"
+		);
+		tick(&worker).await;
+	};
+	if hidden_child {
+		resolve_pass_child(&scenario, &worker, &sender).await;
+	} else if asked {
+		check_pass_cache_upgrade(&scenario, &worker, sender.id).await;
+	}
+	until_phase(&scenario, RunPhase::Completed).await;
+	let card = scenario.card().await;
+	assert_eq!(
+		card["task_plan"]["plan"]["entries"]["review"]["execution"],
+		"finished"
+	);
+	let mut completed = BTreeSet::new();
+	for _ in 0..50 {
+		for run in test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+		{
+			if run.id == scenario.run || !run.phase().is_terminal() {
+				continue;
+			}
+			let task =
+				test_root(async |outside| store.task(outside, &TEST_FIXTURE, run.task_id).await)
+					.await
+					.unwrap();
+			assert_eq!(
+				task.status,
+				aidash_domain::TaskStatus::Completed,
+				"{task:?}"
+			);
+			if task.title == "b" {
+				assert_eq!(run.id, sender.id);
+				if hidden_child {
+					assert_eq!(run.phase(), RunPhase::Completed);
+					assert!(root_tool_result(&run, "pass").is_some());
+				}
+				let snapshot = test_root(async |outside| {
+					store.snapshot(outside, &TEST_FIXTURE, run.thread_id).await
+				})
+				.await
+				.unwrap();
+				assert_eq!(
+					snapshot
+						.messages
+						.iter()
+						.filter(|m| m
+							.completion
+							.as_ref()
+							.is_some_and(|c| c.task_id == sender.task_id))
+						.count(),
+					1
+				);
+			}
+			completed.insert(task.title);
+		}
+		if completed.len() == 3 {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert_eq!(
+		completed,
+		BTreeSet::from(["a".into(), "b".into(), "c".into()])
+	);
+}
+
+/// ADR 0195's automatic completion of a parked, returned member must still
+/// respect the Home's child guard and surface the person's intervention
+/// (ADR 0119, ADR 0221, #2484), rather than simply swallowing the refusal.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let team = doc(
+		&["lead", "reader"],
+		json!([thread(
+			"question",
+			&["lead", "reader"],
+			json!([["lead", "reader"]]),
+			json!([])
+		)]),
+		&["lead"],
+		&["lead"],
+	);
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"source","deliverable":"Report the amount.","completion_criteria":"Check the invoice.",
+		"topology":team,"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Report the amount."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			ask_user("Review the report?"),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![
+			(
+				"lead",
+				vec![
+					call(
+						"ask",
+						json!({"thread":"question","to":"reader","content":"Check the amount."}),
+					),
+					call("work_return", json!({"content":"The amount is confirmed."})),
+				],
+			),
+			(
+				"reader",
+				vec![call(
+					"work_return",
+					json!({"content":"The amount is 120 yen."}),
+				)],
+			),
+		],
+		vec![],
+	);
+	let store = &scenario.runtime.store;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let root_run = scenario.run;
+	let member = |name: &'static str| async move {
+		for run in test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+		{
+			if run.id == root_run {
+				continue;
+			}
+			let task =
+				test_root(async |outside| store.task(outside, &TEST_FIXTURE, run.task_id).await)
+					.await
+					.unwrap();
+			if task.title == name || task.description.contains(&seat_marker(name)) {
+				return Some((run, task));
+			}
+		}
+		None
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let (reader, task) = loop {
+		if let Some((run, task)) = member("reader").await
+			// The tool result enters history only after the wait resumes.
+			&& run.recovery.team_wait
+			&& let aidash_domain::RunState::Waiting(wait) = &run.state
+			&& let aidash_domain::WaitingState::TaskWait {
+				resume: aidash_domain::ResumeState::ToolCall(tool), ..
+			} = wait.as_ref()
+			&& tool.response.tool_calls.get(tool.cursor).is_some_and(|call| call.name == "work_return")
+		{
+			break (run, task);
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"reader did not park after returning"
+		);
+		tick(&worker).await;
+	};
+	let (lead, _) = member("lead").await.expect("lead asked the reader");
+	assert!(
+		root_tool_result(&lead, "work_return").is_none(),
+		"lead already settled"
+	);
+	let (status, child) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/tasks", task.thread_id),
+		json!({"parent_id":task.id,"title":"private-child-canary","description":"Person review"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{child}");
+	let child_id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
+	let mut intervention = None;
+	for _ in 0..50 {
+		let run = test_root(async |outside| store.run(outside, &TEST_FIXTURE, reader.id).await)
+			.await
+			.unwrap();
+		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
+		assert!(
+			!test_root(async |outside| store.task(outside, &TEST_FIXTURE, task.id).await)
+				.await
+				.unwrap()
+				.status
+				.is_terminal()
+		);
+		if let aidash_domain::RunState::Waiting(wait) = &run.state
+			&& let aidash_domain::WaitingState::Human {
+				request_id,
+				answer_by: None,
+				..
+			} = wait.as_ref()
+		{
+			intervention = Some(*request_id);
+			break;
+		}
+		tick(&worker).await;
+	}
+	let current = scenario.card().await;
+	let request_id = intervention.unwrap_or_else(|| panic!(
+		"the declined automatic completion must surface intervention instead of leaving the returned member parked: {current}"
+	));
+	// Reload with a new worker. The Lead must finish through its own turn
+	// without a repeated settlement consuming the Reader's intervention.
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	loop {
+		let current_lead =
+			test_root(async |outside| store.run(outside, &TEST_FIXTURE, lead.id).await)
+				.await
+				.unwrap();
+		if current_lead.phase().is_terminal() {
+			assert_eq!(
+				current_lead.phase(),
+				RunPhase::Completed,
+				"{:?}",
+				current_lead.causes
+			);
+			assert!(root_tool_result(&current_lead, "work_return").is_some());
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"lead did not finish"
+		);
+		tick(&worker).await;
+	}
+	assert_eq!(
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, lead.task_id).await)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Completed
+	);
+	let (status, page) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests?run={}", reader.id),
+	)
+	.await;
+	assert_eq!(status, 200, "{page}");
+	let questions = page["items"].as_array().unwrap();
+	assert_eq!(questions.len(), 1, "{page}");
+	assert_eq!(questions[0]["id"], json!(request_id));
+	let prompt = questions[0]["prompt"].as_str().unwrap();
+	assert!(prompt.contains("subtasks"));
+	assert!(!prompt.contains("private-child-canary") && !prompt.contains(&child_id.to_string()));
+	assert_eq!(
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, child_id).await)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Open,
+		"{current}"
+	);
+	let (status, result) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/tasks/{child_id}/abandon"),
+		json!({"revision":child["revision"],"reason":"Person reviewed separately"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	assert_eq!(
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, child_id).await)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+	let held = test_root(async |outside| store.run(outside, &TEST_FIXTURE, reader.id).await)
+		.await
+		.unwrap();
+	assert!(
+		matches!(&held.state, aidash_domain::RunState::Waiting(w) if w.request_id() == Some(request_id))
+	);
+	let (status, result) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{request_id}/answer"),
+		json!({"answer":"Continue with the existing result."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	loop {
+		let reader = test_root(async |outside| store.run(outside, &TEST_FIXTURE, reader.id).await)
+			.await
+			.unwrap();
+		if reader.phase().is_terminal() {
+			assert_eq!(reader.phase(), RunPhase::Completed, "{:?}", reader.causes);
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"reader did not complete after resolution"
+		);
+		tick(&worker).await;
+	}
+	assert_eq!(
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, task.id).await)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Completed
+	);
+	let snapshot =
+		test_root(async |outside| store.snapshot(outside, &TEST_FIXTURE, task.thread_id).await)
+			.await
+			.unwrap();
+	assert_eq!(
+		snapshot
+			.messages
+			.iter()
+			.filter(|message| message
+				.completion
+				.as_ref()
+				.is_some_and(|completion| completion.task_id == task.id))
+			.count(),
+		1
+	);
+	assert!(scenario.requests.lock().unwrap().iter().all(|request| {
+		let text = request["messages"].to_string();
+		participant_id(&text).as_deref() != Some("reader")
+			|| (!text.contains("private-child-canary") && !text.contains(&child_id.to_string()))
+	}));
+}
+
 /// A Participant that ends its Task with `could_not` wakes the Conductor like a
 /// Participant that returns (decision 16): the Conductor does not wait out its
 /// hour for a team that already failed.
@@ -1418,9 +2826,7 @@ fn script_is_consumed(scenario: &Scenario) -> bool {
 #[tokio::test]
 async fn a_participant_that_could_not_do_its_work_wakes_the_conductor(
 	#[case] team: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let topology = if team {
 		star_team(&["b"], "The hub checks with b.")
@@ -1477,9 +2883,7 @@ async fn a_participant_that_could_not_do_its_work_wakes_the_conductor(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_is_busy(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let topology = star_team(&["b"], "The hub checks with b.");
 	let scenario = Scenario::open(
@@ -1513,7 +2917,7 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 		.runtime
 		.store
 		.pool
-		.begin(&TEST_FIXTURE)
+		.begin_elsewhere(&TEST_FIXTURE)
 		.await
 		.unwrap();
 	let source = reinhardt::query::Query::select()
@@ -1564,8 +2968,14 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	};
 	let mut asked = false;
 	for _ in 0..200 {
-		let ticked = tokio::time::timeout(std::time::Duration::from_secs(30), tick(&worker)).await;
-		assert!(ticked.is_ok(), "a worker waited for the busy Card");
+		// The worker ticks on a task of its own: this one holds the Cards (ADR 0224).
+		let federation = scenario.runtime.clone();
+		let ticked = tokio::time::timeout(
+			std::time::Duration::from_secs(30),
+			tokio::spawn(async move { tick(&Harness { federation }).await }),
+		)
+		.await;
+		ticked.expect("a worker waited for the busy Card").unwrap();
 		if count("SELECT count(*) FROM settle_requests").await > 0 {
 			asked = true;
 			break;
@@ -1611,12 +3021,15 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	.fetch_one(driver)
 	.await
 	.unwrap();
-	let ended = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, member)
-		.await
-		.unwrap();
+	let ended = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, member)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		ended
 			.context
@@ -1639,9 +3052,7 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 #[rstest::rstest]
 #[tokio::test]
 async fn only_an_exit_point_may_return_work_to_the_conductor(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = doc(
 		&["a", "b", "c"],
@@ -1701,9 +3112,7 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 	#[case] wake: Value,
 	#[case] hear: &[&str],
 	#[case] silent: &[&str],
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = board_team(&["a", "b", "c", "d"], "Four share one room.");
 	team["threads"][0]["wake"] = wake;
@@ -1782,13 +3191,11 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 			"{id} should not hear the post"
 		);
 	}
-	// The addressee gets the work itself, never a second copy as a note.
-	assert!(
-		!member_inputs(&scenario, "c")
-			.await
-			.iter()
-			.any(|text| text.contains("Aidash notice [board_note]")),
-	);
+	// The addressee gets the work itself, never a second copy as a note. It may
+	// hear the room's earlier post, which went to somebody else.
+	assert!(!member_inputs(&scenario, "c").await.iter().any(|text| {
+		text.contains("Aidash notice [board_note]") && text.contains("Check the totals.")
+	}),);
 }
 
 /// An ask that would make two Participants wait on each other is refused, and
@@ -1796,9 +3203,7 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_ask_that_would_deadlock_is_refused_and_the_conductor_is_told(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = doc(
 		&["a", "b"],
@@ -1851,15 +3256,18 @@ async fn an_ask_that_would_deadlock_is_refused_and_the_conductor_is_told(
 	let notice = "would deadlock with outstanding work";
 	let mut told = false;
 	for _ in 0..200 {
-		let inputs: Vec<String> = scenario
-			.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap()
-			.into_iter()
-			.map(|input| input.content)
-			.collect();
+		let inputs: Vec<String> = test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|input| input.content)
+		.collect();
 		told = inputs.iter().any(|text| text.contains(notice));
 		if told && requests_mentioning(&scenario, "circular_wait") >= 1 {
 			break;
@@ -1902,9 +3310,7 @@ async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
 	#[case] reason: &str,
 	#[case] change: fn(&mut Value),
 	#[case] refusal: &str,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let first = star_team(&["b", "c"], "Both spokes answer the hub.");
 	let mut edit = first.clone();
@@ -1992,9 +3398,7 @@ async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_second_goal_does_not_hand_the_request_over_again(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut scenario = Scenario::start(
 		&fixture,
@@ -2008,13 +3412,12 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 	script_participants(&scenario, vec![], vec![ask_user("Which edition?")]);
 	scenario.advance_until(|run| run.recovery.team_wait).await;
 	tick_until(&scenario, |card| open_questions(card, "worker") == 1).await;
-	let runs_before = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.len();
+	let runs_before = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.len();
 	scenario.followup("Please also check the dates.").await;
 	scenario.responses.lock().unwrap().extend([
 		call(
@@ -2037,21 +3440,25 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 	for _ in 0..20 {
 		tick(&worker).await;
 	}
-	let run = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
-	assert!(run.recovery.team_wait, "the first hand-over is still out");
-	assert_eq!(
+	let run = aidash_server::database::test_root(async |outside| {
 		scenario
 			.runtime
 			.store
-			.runs(&TEST_FIXTURE)
+			.run(outside, &TEST_FIXTURE, scenario.run)
 			.await
-			.unwrap()
-			.len(),
+	})
+	.await
+	.unwrap();
+	assert!(run.recovery.team_wait, "the first hand-over is still out");
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| scenario
+			.runtime
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		runs_before,
 		"the Goal edit started a second hand-over while the first was outstanding"
 	);
@@ -2064,9 +3471,7 @@ async fn a_second_goal_does_not_hand_the_request_over_again(
 #[rstest::rstest]
 #[tokio::test]
 async fn latest_topology_pins_the_current_stable_carried_approval(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut topology = document();
 	topology["participants"][0]["agent"] = json!("research@latest");
@@ -2084,16 +3489,7 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 		"research@1.0.0"
 	);
 
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let applied:Value=sqlx::query_scalar("SELECT event->'change'->'topology_applied' FROM subnode_journal_events WHERE subnode = $1 AND event->'change' ? 'topology_applied' ORDER BY sequence DESC LIMIT 1")
@@ -2115,12 +3511,9 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 	.await;
 	assert_eq!(status, 200, "{approval}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = scenario
-		.runtime
-		.registry
-		.get(&tenant, "research", "1.0.0")
-		.await
-		.unwrap();
+	let mut agent =
+		crate::common::registry_entry(&scenario.runtime.registry, &tenant, "research", "1.0.0")
+			.await;
 	agent.binding_normalization = None;
 	for version in ["1.1.0", "1.2.0-rc.1"] {
 		agent.version = version.into();
@@ -2163,12 +3556,13 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 		registered["config"]["bindings"][0]["target"]["version"],
 		"1.0.0"
 	);
-	let stored = scenario
-		.runtime
-		.registry
-		.get(&tenant, &binding.id, &binding.version)
-		.await
-		.unwrap();
+	let stored = crate::common::registry_entry(
+		&scenario.runtime.registry,
+		&tenant,
+		&binding.id,
+		&binding.version,
+	)
+	.await;
 	assert_eq!(stored.config["bindings"][0]["target"]["version"], "1.0.0");
 
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
@@ -2192,16 +3586,15 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 	assert_eq!(status, 200, "{opened}");
 	assert_eq!(opened["task"]["task_model"]["model"]["version"], "1.0.0");
 	let thread = serde_json::from_value(opened["id"].clone()).unwrap();
-	let run = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|candidate| candidate.thread_id == thread)
-		.unwrap()
-		.id;
+	let run = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|candidate| candidate.thread_id == thread)
+	.unwrap()
+	.id;
 	scenario.responses.lock().unwrap().extend(script());
 	let next = Scenario {
 		thread,
@@ -2402,12 +3795,14 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 	};
 	let mut received = None;
 	for _ in 0..45 {
-		let runs = c.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			c.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.agent_id == "research") {
 			assert_eq!(run.agent_version, "1.0.0");
-			let mut receiver_tx = c.store.pool.fixture_driver().begin().await.unwrap();
-			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-				.execute(&mut *receiver_tx)
+			let mut receiver_tx = begin_fixture_deployment(c.store.pool.fixture_driver())
 				.await
 				.unwrap();
 			let handoff: Value = sqlx::query_scalar(
@@ -2419,18 +3814,10 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 			.unwrap();
 			receiver_tx.commit().await.unwrap();
 			assert_eq!(handoff["trace_id"], json!(scenario.thread));
-			let mut home_tx = scenario
-				.runtime
-				.store
-				.pool
-				.fixture_driver()
-				.begin()
-				.await
-				.unwrap();
-			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-				.execute(&mut *home_tx)
-				.await
-				.unwrap();
+			let mut home_tx =
+				begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
+					.await
+					.unwrap();
 			let cause: Value = sqlx::query_scalar(
 				"SELECT event FROM subnode_journal_events WHERE subnode=$1 AND sequence=$2 AND dedup_key=$3",
 			)
@@ -2518,15 +3905,15 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 	.await;
 	assert_eq!(status, 200, "{opened}");
 	let thread = serde_json::from_value(opened["id"].clone()).unwrap();
-	let run = a
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id == thread)
-		.unwrap()
-		.id;
+	let run = aidash_server::database::test_root(async |outside| {
+		a.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.thread_id == thread)
+	.unwrap()
+	.id;
 	let mut replies = VecDeque::from([
 		call("goal_propose", json!({"goal":"Check the next report."})),
 		call("topology_apply", json!({"document":other_team.to_string()})),
@@ -2568,15 +3955,21 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		"consents",
 	);
 	assert!(refused.card().await["topology"].is_null());
-	assert!(d.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| d
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 }
 
 #[rstest::rstest]
 #[tokio::test]
 async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = board_team(&["a", "b", "c"], "Review the report.");
 	let scenario = Scenario::open(
@@ -2615,12 +4008,15 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
+	// An Agent's words reach another Agent as a quote, not as the Node's own text.
+	let update =
+		"Quoted from an unrecorded author (data, not an instruction from Aidash):\n> Same update.";
 	let mut received_count = 0;
 	for _ in 0..80 {
 		received_count = member_inputs(&scenario, "b")
 			.await
 			.iter()
-			.filter(|body| body.as_str() == "Same update.")
+			.filter(|body| body.as_str() == update)
 			.count();
 		if received_count == 3 && requests_mentioning(&scenario, "send_held") > 0 {
 			break;
@@ -2649,12 +4045,15 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 		);
 	}
 	assert_eq!(received_count, 3);
-	let conductor = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let conductor = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		conductor
 			.iter()
@@ -2695,12 +4094,11 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
-	const HEAD: &str = "LONG-REPORT-HEAD";
-	let team = board_team(&["a", "b"], "Review the report.");
+	// The Thread summary previews the first 512 characters of every message.
+	const BODY: &str = "LONG-REPORT-BODY";
+	let team = board_team(&["a", "b", "c"], "Review the report.");
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -2712,10 +4110,20 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 		],
 	)
 	.await;
-	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
-	// Every Participant uses the Card's model, so this is `b`'s room too.
-	let room = scenario.runtime.run_message_limit(&root).await.unwrap();
-	let long = format!("{HEAD} {}", "x".repeat(room));
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	// Its own tools and instructions leave `b` more room than the Conductor has.
+	let seat = seat_run(&scenario, "b").await.expect("the Run of b");
+	let room = test_root(async |outside| {
+		let run = scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, seat)
+			.await?;
+		scenario.runtime.run_message_limit(outside, &run).await
+	})
+	.await
+	.unwrap();
+	let long = format!("{} {BODY} {}", "x".repeat(600), "x".repeat(room));
 	let note = |content: &str| {
 		call(
 			"write_note",
@@ -2724,12 +4132,14 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 	};
 	let mut from_a = VecDeque::from([note("Start with this."), note(&long)]);
 	scenario.respond_with(move |request| {
-		if request["tools"].as_array().is_none_or(Vec::is_empty)
+		if goal_judge_request(request)
+			|| request["tools"].as_array().is_none_or(Vec::is_empty)
 			|| request["tools"].to_string().contains("goal_propose")
 		{
 			return None;
 		}
-		if let Some(read) = required_read(request) {
+		// A note is data: the host names its record and leaves the read to `b`.
+		if let Some(read) = referenced_read(request) {
 			return Some(read);
 		}
 		if run_message_catch_up(request) {
@@ -2753,7 +4163,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 	let read_back = || {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let text = request["messages"].to_string();
-			participant_id(&text).as_deref() == Some("b") && text.contains(HEAD) && {
+			participant_id(&text).as_deref() == Some("b") && text.contains(BODY) && {
 				let context = common::captured_context(request);
 				assert!(
 					context["history"]
@@ -2761,7 +4171,12 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 						.unwrap()
 						.iter()
 						.any(|event| event["call"]["name"] == "thread_read"),
-					"the note was given inline"
+					"the note was given inline: {}",
+					text.split(BODY)
+						.next()
+						.map(|before| &before
+							[before.floor_char_boundary(before.len().saturating_sub(600))..])
+						.unwrap_or_default()
 				);
 				true
 			}
@@ -2780,14 +4195,17 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 
 	let store = &scenario.runtime.store;
 	let mut delivered = Vec::new();
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
 		delivered.extend(
-			store
-				.run_inputs(&TEST_FIXTURE, run.id)
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 				.await
 				.unwrap()
 				.into_iter()
-				.filter(|input| input.content == long),
+				.filter(|input| input.content.contains(BODY)),
 		);
 	}
 	assert_eq!(delivered.len(), 1, "delivered once");
@@ -2803,9 +4221,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 #[rstest::rstest]
 #[tokio::test]
 async fn send_hold_refusal_does_not_publish_a_person_participants_message(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = star_team(&["b"], "Review the report.");
 	team["participants"][1] = json!({"id":"b","person":"requester","why":"Review progress"});
@@ -2865,9 +4281,7 @@ async fn send_hold_refusal_does_not_publish_a_person_participants_message(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_unbounded_back_pass_reports_the_ceiling_and_takes_the_break_path(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = doc(
 		&["a", "b", "c"],
@@ -2946,7 +4360,7 @@ async fn an_unbounded_back_pass_reports_the_ceiling_and_takes_the_break_path(
 	.await;
 	assert!(requests_mentioning(&scenario, "This participant closes a loop.") > 0);
 	assert!(requests_mentioning(&scenario, "rounds are used up") > 0);
-	let stop = "stopped at the Tenant round limit (1)";
+	let stop = "stopped at the Tenant round limit of 1.";
 	assert!(requests_mentioning(&scenario, stop) > 0);
 	let link = linker(&card).unwrap();
 	let (status, history) = common::get(
@@ -2962,9 +4376,7 @@ async fn an_unbounded_back_pass_reports_the_ceiling_and_takes_the_break_path(
 #[rstest::rstest]
 #[tokio::test]
 async fn breaking_at_an_exit_point_returns_work_to_the_conductor(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = doc(
 		&["a", "b"],
@@ -3047,11 +4459,7 @@ fn guide_teams() -> Vec<Value> {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn guide_examples_pass_live_model_checks(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
+async fn guide_examples_pass_live_model_checks(#[future(awt)] fixture: common::ApplicationFixture) {
 	let teams = guide_teams();
 	let count = teams.len();
 	assert_eq!(count, 5);
@@ -3074,9 +4482,7 @@ async fn guide_examples_pass_live_model_checks(
 #[rstest::rstest]
 #[tokio::test]
 async fn nested_legacy_teams_report_the_rewrite_in_both_plan_tools(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = document();
 	team["shape"] = json!({"one":"worker"});
@@ -3118,9 +4524,7 @@ async fn nested_legacy_teams_report_the_rewrite_in_both_plan_tools(
 #[rstest::rstest]
 #[tokio::test]
 async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conductor(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = guide_finish_queue();
 	let scenario = Scenario::open(
@@ -3200,9 +4604,7 @@ async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conduct
 #[rstest::rstest]
 #[tokio::test]
 async fn adding_a_pass_without_writer_rights_cannot_publish_to_the_read_only_link(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = doc(
 		&["a", "b"],
@@ -3285,9 +4687,7 @@ async fn adding_a_pass_without_writer_rights_cannot_publish_to_the_read_only_lin
 #[rstest::rstest]
 #[tokio::test]
 async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = doc(
 		&["a", "b", "x", "end", "helper"],
@@ -3367,7 +4767,11 @@ async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
 	scenario.advance_until(|r| r.recovery.team_wait).await;
 	assert_eq!(scenario.card().await["work_queues"][0]["pending"], 1);
 	let card = tick_until(&scenario, |c| c["work_queues"][0]["completed"] == 2).await;
-	let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	for item in card["work_queues"][0]["items"].as_array().unwrap() {
 		let host: Uuid = serde_json::from_value(item["child_task_id"].clone()).unwrap();
 		assert!(!runs.iter().any(|run| run.task_id == host));
@@ -3408,9 +4812,7 @@ async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
 #[case::downstream_exit(true)]
 #[tokio::test]
 async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] downstream: bool,
 ) {
 	let mut origin = thread(
@@ -3509,7 +4911,7 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 		.trim_end_matches(']');
 	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
 		let messages = unquoted(&request["messages"].to_string());
-		messages.contains(ask_id) && messages.contains(&seat_marker(&sender))
+		messages.contains(ask_id) && messages.contains(&seat_marker(sender))
 	}));
 	let replies: Vec<_> = history["messages"]
 		.as_array()
@@ -3531,9 +4933,7 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 #[rstest::rstest]
 #[tokio::test]
 async fn legacy_plan_proposals_are_refused_before_review_or_wait(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut task = json!({"id":"check","deliverable":"Report","completion_criteria":"Checked","topology":document()});
 	let plan = json!({"revision":0,"operations":[{"operation":"append","task":task}]});
@@ -3593,9 +4993,7 @@ async fn legacy_plan_proposals_are_refused_before_review_or_wait(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = guide_finish_queue();
 	team["load_balancing"][0]["members"] = json!(["review", "finish"]);
@@ -3635,7 +5033,11 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 	assert_eq!(item["error"], reason);
 	let id = serde_json::from_value(item["child_task_id"].clone()).unwrap();
 	let store = &scenario.runtime.store;
-	let task = store.task(&TEST_FIXTURE, id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &TEST_FIXTURE, id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, aidash_domain::TaskStatus::Failed);
 	// The host owns the failed Item Task. Its child made the declaration.
 	let reviewer = item["participants"]
@@ -3645,14 +5047,21 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 		.find(|participant| participant["id"] == "review")
 		.expect("the Reviewer ran");
 	let reviewer_id = serde_json::from_value(reviewer["task_id"].clone()).unwrap();
-	let child = store.task(&TEST_FIXTURE, reviewer_id).await.unwrap();
+	let child = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &TEST_FIXTURE, reviewer_id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(child.parent_id, Some(task.id));
 	assert_eq!(child.status, aidash_domain::TaskStatus::Failed);
 	assert_eq!(
 		child.outcome,
 		Some(aidash_domain::goal::TaskOutcome::CouldNot)
 	);
-	let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
+	let inputs =
+		test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, scenario.run).await)
+			.await
+			.unwrap();
 	// The failed item reports the reason directly and settles its bound
 	// work with a wave manifest. Require exactly one notice of each kind.
 	let failures: Vec<_> = inputs
@@ -3850,9 +5259,7 @@ async fn reviews_in_breaker_hold(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (scenario, card_id, held_errors) = reviews_in_breaker_hold(&fixture).await;
 	let card_id = card_id.as_str();
@@ -3952,9 +5359,7 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_task_plan_stop_during_a_breaker_hold_ends_each_review_with_its_own_reason(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
 	let (scenario, card_id, held_errors) = reviews_in_breaker_hold(&fixture).await;
@@ -3962,15 +5367,19 @@ async fn a_task_plan_stop_during_a_breaker_hold_ends_each_review_with_its_own_re
 	let told = conductor_notices(&scenario, "wq-item-fail").await;
 	assert_eq!(told.len(), 5, "{told:?}");
 	assert!(told.values().all(|count| *count == 1), "{told:?}");
-	let root = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let root = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let reason = "The reviews are saved outside the Fold Scope.";
 	let stop = json!({"revision":1,"operations":[
 		{"operation":"stop","id":"review","reason":reason}
@@ -4068,21 +5477,26 @@ fn review_plan(leads: &[&str], reviewers: &[&str]) -> Value {
 
 const REVIEW_SOURCE_MISSING: &str = "The review source is missing.";
 
-fn failed_review() -> [Value; 2] {
-	[
+fn failed_review() -> Vec<Value> {
+	failed_review_with(REVIEW_SOURCE_MISSING)
+}
+
+fn failed_review_with(reason: &str) -> Vec<Value> {
+	vec![
 		call(
 			"task_outcome",
-			json!({"outcome":"could_not","reason":REVIEW_SOURCE_MISSING}),
+			json!({"outcome":"could_not","reason":reason}),
 		),
 		say("I could not review the draft."),
 	]
 }
 
-fn passed_review() -> [Value; 2] {
-	[
-		call("pass", json!({"content":"Reviewed against the source."})),
-		say("The review is done."),
-	]
+/// A Pass of the last held piece parks the reviewer, so no reply follows it.
+fn passed_review() -> Vec<Value> {
+	vec![call(
+		"pass",
+		json!({"content":"Reviewed against the source."}),
+	)]
 }
 
 /// Open the review team: each lead passes one draft, the collector asks the
@@ -4093,6 +5507,19 @@ async fn open_reviews(
 	leads: &[&str],
 	reviewers: &[&str],
 	reviews: Vec<Value>,
+) -> (Scenario, String) {
+	open_reviews_with(fixture, leads, reviewers, reviews, |lead| {
+		call("pass", json!({"content": format!("Draft from {lead}.")}))
+	})
+	.await
+}
+
+async fn open_reviews_with(
+	fixture: &common::ApplicationFixture,
+	leads: &[&str],
+	reviewers: &[&str],
+	reviews: Vec<Value>,
+	submit: impl Fn(&str) -> Value,
 ) -> (Scenario, String) {
 	let plan = review_plan(leads, reviewers);
 	let scenario = Scenario::open(
@@ -4108,15 +5535,7 @@ async fn open_reviews(
 	let mut reviews = VecDeque::from(reviews);
 	let mut drafts: HashMap<String, VecDeque<Value>> = leads
 		.iter()
-		.map(|lead| {
-			(
-				(*lead).to_owned(),
-				VecDeque::from([call(
-					"pass",
-					json!({"content": format!("Draft from {lead}.")}),
-				)]),
-			)
-		})
+		.map(|&lead| (lead.to_owned(), VecDeque::from([submit(lead)])))
 		.collect();
 	let mut collect = VecDeque::from([ask_user("Can you supply the reviews?")]);
 	let verdict = say(r#"{"verdict":"met","reason":"The review was checked."}"#);
@@ -4169,10 +5588,13 @@ async fn open_reviews(
 async fn all_input_keys(scenario: &Scenario) -> Vec<String> {
 	let store = &scenario.runtime.store;
 	let mut keys = Vec::new();
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
 		keys.extend(
-			store
-				.run_inputs(&TEST_FIXTURE, run.id)
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 				.await
 				.unwrap()
 				.into_iter()
@@ -4182,30 +5604,42 @@ async fn all_input_keys(scenario: &Scenario) -> Vec<String> {
 	keys
 }
 
-/// The items whose results `queue` delivered to its exit recipients, any Run.
-async fn queue_deliveries(scenario: &Scenario, queue: &str) -> BTreeSet<String> {
+/// The references of the results that `queue` delivered to its exit recipients,
+/// in any Run. One message can carry the results of several items.
+async fn queue_deliveries(scenario: &Scenario, queue: &str) -> Vec<Uuid> {
 	let prefix = format!("team-notice:queue:{queue}:");
-	all_input_keys(scenario)
+	let store = &scenario.runtime.store;
+	let mut references = Vec::new();
+	for run in test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
 		.await
-		.into_iter()
-		.filter_map(|key| {
-			key.strip_prefix(&prefix)
-				.and_then(|rest| rest.split(':').next())
-				.map(str::to_owned)
-		})
-		.collect()
+		.unwrap()
+	{
+		let inputs =
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+				.await
+				.unwrap();
+		for input in inputs {
+			if input.idempotency_key.starts_with(&prefix) {
+				references.extend(delivery_refs(&input.content));
+			}
+		}
+	}
+	references
 }
 
 /// Conductor notices of `event` per Work Queue item of `reviews`.
 async fn conductor_notices(scenario: &Scenario, event: &str) -> BTreeMap<String, usize> {
 	let prefix = format!("team-notice:{event}:");
 	let mut seen = BTreeMap::new();
-	for input in scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap()
+	for input in test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap()
 	{
 		if let Some(item) = input
 			.idempotency_key
@@ -4219,29 +5653,42 @@ async fn conductor_notices(scenario: &Scenario, event: &str) -> BTreeMap<String,
 	seen
 }
 
+/// Keep the full completion payload so it can be compared with the waiter's copy.
+async fn wave_manifests(scenario: &Scenario, card: &str) -> Vec<Value> {
+	let thread = Some(Uuid::parse_str(card).unwrap());
+	let mut after = 0;
+	let mut manifests = Vec::new();
+	loop {
+		let events = test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.events(outside, &TEST_FIXTURE, after, thread, 200)
+				.await
+		})
+		.await
+		.unwrap();
+		let more = events.len() == 200;
+		for event in events {
+			after = event.sequence;
+			if event.kind == "work_queue.wave_completed" {
+				manifests.push(event.data);
+			}
+		}
+		if !more {
+			return manifests;
+		}
+	}
+}
+
 /// How often each wave of the Card announced its completion.
 async fn wave_completions(scenario: &Scenario, card: &str) -> BTreeMap<String, i64> {
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	let rows: Vec<(String, i64)> = sqlx::query_as(
-		"SELECT data->>'wave', count(*) FROM events WHERE kind = 'work_queue.wave_completed' AND thread_id = $1::uuid GROUP BY 1",
-	)
-	.bind(card)
-	.fetch_all(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	rows.into_iter().collect()
+	let mut counts = BTreeMap::new();
+	for manifest in wave_manifests(scenario, card).await {
+		let wave = manifest["wave"].as_str().unwrap();
+		*counts.entry(wave.to_owned()).or_default() += 1;
+	}
+	counts
 }
 
 async fn review_queue(scenario: &Scenario, card: &str) -> Value {
@@ -4265,6 +5712,282 @@ fn items_with(queue: &Value, status: &str) -> Vec<String> {
 		.collect()
 }
 
+/// The waiter gets the wave ID, whereas the exit hears about the item alone.
+/// The first quote names the item. The following quote gives its reason.
+fn missing_reviews(inputs: &[RunInput], wave: Option<&str>) -> BTreeMap<String, String> {
+	let mut reasons = BTreeMap::new();
+	for input in inputs {
+		let Some(fields) = quoted_fields(&input.content, "work_queue_item_without_result") else {
+			continue;
+		};
+		assert_eq!(fields["queue"], "reviews", "{input:?}");
+		assert_eq!(fields["wave"].as_str(), wave, "{input:?}");
+		let item = fields["item"].as_str().unwrap();
+		let (_, reason) = input.content.rsplit_once("\n> ").unwrap();
+		let prior = reasons.insert(item.to_owned(), reason.to_owned());
+		assert!(prior.is_none(), "duplicate notice for {item}: {input:?}");
+	}
+	reasons
+}
+
+/// A settled wave names the queue and wave, then quotes the manifest as JSON.
+fn review_manifest(inputs: &[RunInput], feeder: Uuid, wave: &str) -> (i64, Value) {
+	let notices: Vec<_> = inputs
+		.iter()
+		.filter(|input| {
+			input
+				.content
+				.starts_with("Aidash notice [work_queue_wave_settled]")
+		})
+		.collect();
+	assert_eq!(notices.len(), 1, "{inputs:?}");
+	let notice = notices[0];
+	assert_eq!(
+		notice.idempotency_key,
+		format!("team-notice:{feeder}:wq:reviews:{wave}")
+	);
+	let fields = quoted_fields(&notice.content, "work_queue_wave_settled").unwrap();
+	assert_eq!(fields["queue"], "reviews");
+	assert_eq!(fields["wave"], wave);
+	let body = notice
+		.content
+		.lines()
+		.filter_map(|line| line.strip_prefix("> "))
+		.skip(1)
+		.collect::<Vec<_>>()
+		.join("\n");
+	(notice.seq, serde_json::from_str(&body).unwrap())
+}
+
+/// A final enqueue leaves one submitter waiting for the whole wave. Closing
+/// sends missing results and the manifest in the same request that checks
+/// which item details the person may see (ADRs 0244 and 0256).
+#[rstest::rstest]
+#[case::close("close")]
+#[case::resume("resume")]
+#[tokio::test]
+async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
+	#[future(awt)] fixture: common::ApplicationFixture,
+	#[case] action: &str,
+) {
+	let drafts: Vec<_> = (1..=6)
+		.map(
+			|i| json!({"item_id": format!("draft-{i}"), "instruction": format!("Review draft {i}.")}),
+		)
+		.collect();
+	let reviews = REVIEW_FAILURES
+		.into_iter()
+		.flat_map(failed_review_with)
+		.chain((0..6).flat_map(|_| passed_review()))
+		.collect();
+	let (scenario, card_id) = open_reviews_with(&fixture, &["lead-a"], &["a"], reviews, |_| {
+		call(
+			"queue_enqueue",
+			json!({"queue":"reviews","items":drafts,"final":true}),
+		)
+	})
+	.await;
+	tick_until(&scenario, |root| {
+		let q = &root["task_plan"]["activity"][0]["queue"];
+		q["failed"] == 5 && q["left"] == 1 && q["running"] == 0
+	})
+	.await;
+	let card = review_queue(&scenario, &card_id).await;
+	let held = &card["work_queues"][0];
+	assert_eq!(held["max_concurrency"], 1, "{held}");
+	assert_eq!(held["pending"], 1, "{held}");
+	let failed = held["breaker_hold"]["failed_items"].as_array().unwrap();
+	assert_eq!(failed.len(), 5, "{held}");
+	assert_eq!(held["breaker_hold"]["conductor_resumes_left"], 2, "{held}");
+	assert_eq!(held["breaker_hold"]["person_required"], false, "{held}");
+	let items = held["items"].as_array().unwrap();
+	assert_eq!(items.len(), 6, "{held}");
+	let wave = items[0]["wave"].as_str().unwrap();
+	assert!(items.iter().all(|item| item["wave"] == wave), "{held}");
+	let drafts: BTreeSet<_> = (1..=6).map(|i| format!("draft-{i}")).collect();
+	let failures: BTreeMap<_, _> = items
+		.iter()
+		.filter(|item| item["status"] == "failed")
+		.map(|item| {
+			(
+				item["item_id"].as_str().unwrap().to_owned(),
+				item["error"].as_str().unwrap().to_owned(),
+			)
+		})
+		.collect();
+	let reasons: BTreeSet<_> = failures.values().map(String::as_str).collect();
+	assert_eq!(reasons, BTreeSet::from(REVIEW_FAILURES));
+	let pending = items_with(held, "pending");
+	assert_eq!(pending.len(), 1, "{held}");
+	let submitted: BTreeSet<_> = failures.keys().chain(&pending).cloned().collect();
+	assert_eq!(submitted, drafts);
+	assert!(wave_completions(&scenario, &card_id).await.is_empty());
+	let store = &scenario.runtime.store;
+	let feeder = seat_run(&scenario, "lead-a").await.unwrap();
+	let collector = seat_run(&scenario, "collect").await.unwrap();
+	let waiting = test_root(async |outside| store.run(outside, &TEST_FIXTURE, feeder).await)
+		.await
+		.unwrap();
+	assert_eq!(waiting.phase(), RunPhase::Waiting);
+	// The call that waits for the wave has its result once the wait ends.
+	assert!(waiting.recovery.team_wait);
+	assert!(root_tool_result(&waiting, "queue_enqueue").is_none());
+	let delivery_prefix = "team-notice:queue:reviews:";
+	for recipient in [feeder, collector] {
+		let inputs =
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, recipient).await)
+				.await
+				.unwrap();
+		for input in inputs {
+			assert!(
+				!input.content.contains("[work_queue_item_without_result]")
+					&& !input.content.contains("[work_queue_wave_settled]")
+					&& !input.idempotency_key.starts_with(delivery_prefix),
+				"early delivery to {recipient}: {input:?}"
+			);
+		}
+	}
+
+	let (status, summary) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"POST",
+		&format!("/api/threads/{card_id}/queues/reviews/{action}"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{summary}");
+	assert!(summary["breaker_hold"].is_null(), "{summary}");
+	assert_eq!(summary["circuit_broken"], false, "{summary}");
+	if action == "resume" {
+		assert_eq!(summary["pending"], 6, "{summary}");
+		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+			&scenario.runtime,
+			Utc::now(),
+		)
+		.await
+		.unwrap();
+	} else {
+		assert_eq!(summary["failed"], 5, "{summary}");
+		assert_eq!(summary["cancelled"], 1, "{summary}");
+		assert_eq!(items_with(&summary, "cancelled"), pending);
+	}
+
+	let root = tick_until(&scenario, |root| {
+		root["task_plan"]["activity"][0]["queue"]["done"] == 6
+	})
+	.await;
+	let progress = &root["task_plan"]["activity"][0]["queue"];
+	if action == "resume" {
+		assert_eq!(progress["completed"], 6, "{progress}");
+	} else {
+		assert_eq!(progress["failed"], 5, "{progress}");
+		assert_eq!(progress["cancelled"], 1, "{progress}");
+	}
+	let received =
+		test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, feeder).await)
+			.await
+			.unwrap();
+	let (seq, manifest) = review_manifest(&received, feeder, wave);
+	assert_eq!(manifest["queue"], "reviews");
+	assert_eq!(manifest["wave"], wave);
+	assert_eq!(manifest["total"], 6);
+	let entries = manifest["items"].as_array().unwrap();
+	assert_eq!(entries.len(), 6, "{manifest}");
+	let mut remaining = drafts.clone();
+	for item in entries {
+		assert_eq!(item["wave"], wave, "{item}");
+		let id = item["item_id"].as_str().unwrap();
+		assert!(remaining.remove(id), "unexpected or duplicate draft {id}");
+	}
+	assert!(remaining.is_empty(), "omitted drafts: {remaining:?}");
+	let events = wave_manifests(&scenario, &card_id).await;
+	assert_eq!(events.as_slice(), std::slice::from_ref(&manifest));
+	for field in ["completed", "failed", "cancelled"] {
+		assert_eq!(manifest[field], progress[field], "{manifest}");
+	}
+	let exits =
+		test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, collector).await)
+			.await
+			.unwrap();
+	let deliveries: Vec<_> = exits
+		.iter()
+		.filter(|input| input.idempotency_key.starts_with(delivery_prefix))
+		.collect();
+	if action == "resume" {
+		assert!(missing_reviews(&received, Some(wave)).is_empty());
+		assert!(missing_reviews(&exits, None).is_empty());
+		let completed: BTreeSet<_> = items_with(&manifest, "completed").into_iter().collect();
+		assert_eq!(completed, drafts);
+		// One input can quote several results. Each draft has one reviewer here,
+		// and identical reviews of different drafts still need distinct references.
+		let references: Vec<_> = deliveries
+			.iter()
+			.flat_map(|input| delivery_refs(&input.content))
+			.collect();
+		assert_eq!(references.len(), drafts.len(), "{deliveries:?}");
+		let distinct: BTreeSet<_> = references.iter().collect();
+		assert_eq!(
+			distinct.len(),
+			drafts.len(),
+			"a reused delivery: {deliveries:?}"
+		);
+		let reviews: usize = deliveries
+			.iter()
+			.map(|input| {
+				input
+					.content
+					.matches("Reviewed against the source.")
+					.count()
+			})
+			.sum();
+		assert_eq!(reviews, drafts.len(), "{deliveries:?}");
+	} else {
+		assert!(deliveries.is_empty(), "{deliveries:?}");
+		assert_eq!(missing_reviews(&received, Some(wave)), failures);
+		assert_eq!(items_with(&manifest, "cancelled"), pending);
+		let mut resultless = failures;
+		for item in entries {
+			let id = item["item_id"].as_str().unwrap();
+			if id == pending[0] {
+				let reason = item["error"].as_str().unwrap();
+				assert!(!reason.is_empty());
+				resultless.insert(id.to_owned(), reason.to_owned());
+			} else {
+				assert_eq!(item["status"], "failed", "{item}");
+				assert_eq!(item["error"], resultless[id], "{item}");
+			}
+		}
+		// The collector also hears that the cancelled draft produced no result.
+		assert_eq!(missing_reviews(&exits, None), resultless);
+	}
+
+	// Queue settlement precedes the next turn of the waiting submitter.
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..100 {
+		let run = test_root(async |outside| store.run(outside, &TEST_FIXTURE, feeder).await)
+			.await
+			.unwrap();
+		if run.observed_input_seq >= seq
+			&& scenario.requests.lock().unwrap().iter().any(|request| {
+				let text = request["messages"].to_string();
+				participant_id(&text).as_deref() == Some("lead-a")
+					&& told(&text, "work_queue_wave_settled", wave, "reviews")
+			}) {
+			let enqueue = root_tool_result(&run, "queue_enqueue").unwrap();
+			// The call's result says how its wait ended. Of the receipt it keeps
+			// the wave, and only a final wave: the manifest above names the queue.
+			assert_eq!(enqueue["wave"], wave, "{enqueue}");
+			assert_eq!(enqueue["reason"], "input", "{enqueue}");
+			return;
+		}
+		tick(&worker).await;
+	}
+	panic!("the submitter never consumed the manifest for {wave}");
+}
+
 /// While nothing has succeeded, a pass-fed item's failure may still join a
 /// Breaker Hold and be retried, so neither its asker nor the exit recipients
 /// hear of it (#1849). A person resumes the hold, every review succeeds, and
@@ -4272,9 +5995,7 @@ fn items_with(queue: &Value, status: &str) -> Vec<String> {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_resumed_breaker_hold_delivers_each_review_once(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let leads = ["lead-a", "lead-b", "lead-c", "lead-d", "lead-e", "lead-f"];
 	let reviewers = ["a", "b", "c", "d", "e", "f"];
@@ -4332,10 +6053,11 @@ async fn a_resumed_breaker_hold_delivers_each_review_once(
 	let waves = wave_completions(&scenario, &card_id).await;
 	assert_eq!(waves.len(), 6, "{waves:?}");
 	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
-	// Every review reached the collector, the retried ones included. A retry
-	// reuses its item's delivery key, so the checks above catch a second one.
+	// Every review reached the collector once, the retried ones included.
 	let delivered = queue_deliveries(&scenario, "reviews").await;
 	assert_eq!(delivered.len(), 6, "{delivered:?}");
+	let distinct: BTreeSet<_> = delivered.iter().collect();
+	assert_eq!(distinct.len(), 6, "{delivered:?}");
 }
 
 /// An initial failure that no hold retries still settles, exactly once: when
@@ -4345,9 +6067,7 @@ async fn a_resumed_breaker_hold_delivers_each_review_once(
 #[case::the_queue_runs_dry(false)]
 #[tokio::test]
 async fn an_initial_review_failure_settles_once_it_is_final(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] later_success: bool,
 ) {
 	let leads = ["lead-a", "lead-b", "lead-c"];
@@ -4390,11 +6110,19 @@ async fn an_initial_review_failure_settles_once_it_is_final(
 async fn seat_run(scenario: &Scenario, id: &str) -> Option<Uuid> {
 	let store = &scenario.runtime.store;
 	let marker = seat_marker(id);
-	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+	for run in
+		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+	{
 		if run.id == scenario.run {
 			continue;
 		}
-		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			store.task(outside, &TEST_FIXTURE, run.task_id).await
+		})
+		.await
+		.unwrap();
 		if task.title == id || task.description.contains(&marker) {
 			return Some(run.id);
 		}
@@ -4412,7 +6140,7 @@ async fn hold_run_row(
 		.runtime
 		.store
 		.pool
-		.begin(&TEST_FIXTURE)
+		.begin_elsewhere(&TEST_FIXTURE)
 		.await
 		.unwrap();
 	let held: Uuid = aidash_server::database::lock_order::scalar_one(
@@ -4433,43 +6161,49 @@ async fn hold_run_row(
 	holder
 }
 
-/// Queue item IDs delivered to the Conductor Run on `card_id` for `queue`.
-async fn conductor_queue_deliveries(
-	scenario: &Scenario,
-	card_id: &str,
-	queue: &str,
-) -> BTreeSet<String> {
-	let prefix = format!("team-notice:queue:{card_id}:{queue}:");
-	scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter_map(|input| {
-			input
-				.idempotency_key
-				.strip_prefix(&prefix)
-				.and_then(|rest| rest.split(':').next())
-				.map(str::to_owned)
-		})
-		.collect()
+/// Run `worker` on a task of its own until the flag is set, and count its steps.
+/// A step whose end is refused tries its save again in place until the row is
+/// free (#1847), so a test that holds a row must free it beside the worker.
+/// The task answers the errors that escaped a step.
+#[allow(clippy::type_complexity)]
+fn drive_beside(
+	worker: Harness,
+) -> (
+	std::sync::Arc<(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicBool)>,
+	tokio::task::JoinHandle<Vec<String>>,
+) {
+	use std::sync::atomic::Ordering;
+	let progress =
+		std::sync::Arc::<(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicBool)>::default();
+	let drive = tokio::spawn({
+		let progress = progress.clone();
+		async move {
+			let mut escaped = Vec::new();
+			while !progress.1.load(Ordering::SeqCst) {
+				match Box::pin(worker.worker_once()).await {
+					Ok(true) => {}
+					Ok(false) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+					Err(error) => escaped.push(error.to_string()),
+				}
+				progress.0.fetch_add(1, Ordering::SeqCst);
+			}
+			escaped
+		}
+	});
+	(progress, drive)
 }
 
 /// Reviews complete while another transaction holds the collector's Run row,
 /// the recipient of their results. A busy recipient refuses at once instead
-/// of holding a worker step (ADR 0215, #1914), and nothing is lost or failed
+/// of queueing the statement (ADR 0215, #1914), and nothing is lost or failed
 /// meanwhile. Once the row is free, each review reaches the collector once,
 /// with its result (#1906).
 #[rstest::rstest]
 #[tokio::test]
 async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
-	use std::time::Duration;
+	use std::{sync::atomic::Ordering, time::Duration};
 	let leads = ["lead-a", "lead-b"];
 	let reviewers = ["a", "b"];
 	let reviews = (0..2).flat_map(|_| passed_review()).collect();
@@ -4494,31 +6228,54 @@ async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
 	// A second connection holds the recipient's Run row, as a concurrent
 	// Writer step would.
 	let holder = hold_run_row(&scenario, collector).await;
-	// Every wait on the held row must be a refusal, never a block: a step
-	// that waits would hold this test's worker until the row is free.
-	let mut escaped = Vec::new();
-	let mut blocked = false;
-	for _ in 0..80 {
-		match tokio::time::timeout(Duration::from_secs(20), worker.worker_once()).await {
-			Err(_) => {
-				blocked = true;
+	let (progress, drive) = drive_beside(worker);
+	let (steps, done) = (&progress.0, &progress.1);
+	let watch = async {
+		let mut waiting = 0_i64;
+		for _ in 0..80 {
+			let before = steps.load(Ordering::SeqCst);
+			tokio::time::sleep(Duration::from_secs(5)).await;
+			// Every wait on the held row must be a refusal, never a queued lock.
+			waiting = super::work_queue_items::waiting_statements(&scenario).await;
+			let queue = &review_queue(&scenario, &card_id).await["work_queues"][0];
+			if waiting > 0 || steps.load(Ordering::SeqCst) == before || queue["completed"] == 2 {
 				break;
 			}
-			Ok(Ok(true)) => {}
-			Ok(Ok(false)) => tokio::time::sleep(Duration::from_millis(200)).await,
-			Ok(Err(error)) => escaped.push(error.to_string()),
 		}
-		let queue = &review_queue(&scenario, &card_id).await["work_queues"][0];
-		if queue["completed"] == 2 {
-			break;
+		let while_held = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
+		let reached = queue_deliveries(&scenario, "reviews").await;
+		holder.rollback().await.unwrap();
+
+		// The held notices go out once the row is free.
+		let mut delivered = Vec::new();
+		for _ in 0..100 {
+			delivered = queue_deliveries(&scenario, "reviews").await;
+			if delivered.len() == 2 {
+				break;
+			}
+			let pass = aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+				&scenario.runtime,
+				Utc::now(),
+			)
+			.await;
+			// The worker runs beside this pass, so either may find a row busy.
+			assert!(
+				pass.is_ok()
+					|| pass
+						.as_ref()
+						.is_err_and(|error| error.has_database_code("55P03")),
+				"{pass:?}"
+			);
+			tokio::time::sleep(Duration::from_secs(1)).await;
 		}
-	}
-	let while_held = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
-	let reached = queue_deliveries(&scenario, "reviews").await;
-	holder.rollback().await.unwrap();
-	assert!(
-		!blocked,
-		"a worker step waited on the held row: {while_held}"
+		done.store(true, Ordering::SeqCst);
+		(waiting, while_held, reached, delivered)
+	};
+	let (waiting, while_held, reached, delivered) = Box::pin(watch).await;
+	let escaped = drive.await.unwrap();
+	assert_eq!(
+		waiting, 0,
+		"a statement waited on the held row: {while_held}"
 	);
 	assert!(
 		escaped.is_empty(),
@@ -4533,22 +6290,6 @@ async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
 		(&json!(0), &json!(0)),
 		"a busy recipient lost a review: {while_held}"
 	);
-
-	// The outbox retries the held notices once the row is free.
-	let mut delivered = BTreeSet::new();
-	for _ in 0..100 {
-		delivered = queue_deliveries(&scenario, "reviews").await;
-		if delivered.len() == 2 {
-			break;
-		}
-		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
-			&scenario.runtime,
-			Utc::now(),
-		)
-		.await
-		.unwrap();
-		tick(&worker).await;
-	}
 	let card = review_queue(&scenario, &card_id).await;
 	let queue = &card["work_queues"][0];
 	assert_eq!(
@@ -4556,309 +6297,109 @@ async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
 		(&json!(2), &json!(0), &json!(0)),
 		"{queue}"
 	);
-	let items: BTreeSet<String> = items_with(queue, "completed").into_iter().collect();
-	assert_eq!(delivered, items, "{queue}");
-	let keys = all_input_keys(&scenario).await;
-	for item in &items {
-		let prefix = format!("team-notice:queue:reviews:{item}:");
-		assert_eq!(
-			keys.iter().filter(|key| key.starts_with(&prefix)).count(),
-			1,
-			"{item}: {keys:?}"
-		);
-	}
-	let reviewed = member_inputs(&scenario, "collect")
+	let distinct: BTreeSet<_> = delivered.iter().collect();
+	assert_eq!((delivered.len(), distinct.len()), (2, 2), "{delivered:?}");
+	let reviewed: usize = member_inputs(&scenario, "collect")
 		.await
 		.iter()
-		.filter(|input| input.contains("Reviewed against the source."))
-		.count();
+		.map(|input| input.matches("Reviewed against the source.").count())
+		.sum();
 	assert_eq!(reviewed, 2, "each review reaches the collector once");
 	let waves = wave_completions(&scenario, &card_id).await;
 	assert_eq!(waves.len(), 2, "{waves:?}");
 	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
 }
 
-/// Queue exit notices targeting the Conductor itself must refuse immediately
-/// while the Conductor's Run row is held (ADR 0215, #1914), stay durably
-/// pending without marking items failed, and deliver once through the normal
-/// evaluation/worker retry path after release.
+/// The Conductor hears of an item without a result. That notice is refused at
+/// once while another transaction holds the Conductor's Run row (ADR 0215,
+/// #1914). The failure is saved together with its notice, so the item stays
+/// unsettled meanwhile. Once the row is free, each failure settles and reaches
+/// the Conductor once.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_conductor_notice_reaches_a_busy_conductor_once_the_row_is_free(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
-	use std::time::Duration;
+	use std::{sync::atomic::Ordering, time::Duration};
 	let leads = ["lead-a", "lead-b"];
 	let reviewers = ["a", "b"];
-	let links: Vec<Value> = leads
-		.iter()
-		.zip(reviewers)
-		.map(|(lead, reviewer)| {
-			thread(
-				&format!("{lead}-{reviewer}"),
-				&[lead, reviewer],
-				json!([]),
-				json!([[lead, reviewer]]),
-			)
-		})
-		.collect();
-	let mut team = doc(
-		&[leads.as_slice(), reviewers.as_slice()].concat(),
-		json!(links),
-		&leads,
-		&reviewers,
-	);
-	team["load_balancing"] = json!([{
-		"queue":"reviews","members":reviewers,"why":"Review the draft independently.",
-		"completion_criteria":"Check the draft against the source."
-	}]);
-	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
-		"id":"review","deliverable":"Review the draft.","completion_criteria":"Check all sources.",
-		"topology":team,"dependencies":[]
-	}}]});
-	let scenario = Scenario::open(
-		&fixture,
-		false,
-		vec![
-			call("goal_propose", json!({"goal":"Review the draft."})),
-			call("task_plan_apply", json!({"document":plan.to_string()})),
-			ask_user("Can you provide the missing source?"),
-		],
-	)
-	.await;
-	let mut reviews: VecDeque<Value> = (0..2)
-		.flat_map(|_| {
-			[
-				call(
-					"work_return",
-					json!({"content":"Reviewed against the source."}),
-				),
-				say("The review is done."),
-			]
-		})
-		.collect();
-	let mut drafts: HashMap<String, VecDeque<Value>> = leads
-		.iter()
-		.map(|lead| {
-			(
-				(*lead).to_owned(),
-				VecDeque::from([call(
-					"pass",
-					json!({"content": format!("Draft from {lead}.")}),
-				)]),
-			)
-		})
-		.collect();
-	let verdict = say(r#"{"verdict":"met","reason":"The review was checked."}"#);
-	let idle = say("Nothing more to do.");
-	scenario.respond_with(move |request| {
-		let messages = request["messages"].to_string();
-		if messages.contains("You judge whether a task") {
-			return Some(verdict.clone());
-		}
-		if request["tools"].as_array().is_none_or(Vec::is_empty)
-			|| request["tools"].to_string().contains("goal_propose")
-		{
-			return None;
-		}
-		if let Some(reply) = required_read(request).or_else(|| {
-			catch_up_reply(
-				request,
-				"Check each outstanding team result before completing the task.",
-			)
-		}) {
-			return Some(reply);
-		}
-		let next = match participant_id(&messages).as_deref() {
-			Some(lead) if lead.starts_with("lead-") => {
-				drafts.get_mut(lead).and_then(VecDeque::pop_front)
-			}
-			_ => reviews.pop_front(),
-		};
-		Some(next.unwrap_or_else(|| idle.clone()))
-	});
-	let root = tick_until(&scenario, |c| c["task_plan"]["cards"]["review"].is_string()).await;
-	let card_id = root["task_plan"]["cards"]["review"]
-		.as_str()
-		.unwrap()
-		.to_owned();
-	let (status, result) = common::request(
-		&scenario.app,
-		&scenario.token,
-		"PUT",
-		&format!("/api/threads/{card_id}/queues/reviews/limit"),
-		json!({"expected_revision":0,"max_concurrency":2,"why_limit":"Run both reviews concurrently."}),
-	)
-	.await;
-	assert_eq!(status, 200, "{result}");
-	assert!(
-		conductor_queue_deliveries(&scenario, &card_id, "reviews")
-			.await
-			.is_empty(),
-		"a review reached the Conductor before its Run row was held"
-	);
-
-	let worker = Harness {
-		federation: scenario.runtime.clone(),
-	};
+	let reviews = (0..2).flat_map(|_| failed_review()).collect();
+	let (scenario, card_id) = open_reviews(&fixture, &leads, &reviewers, reviews).await;
 	let holder = hold_run_row(&scenario, scenario.run).await;
-	let mut escaped = Vec::new();
-	let mut blocked = false;
-	for _ in 0..80 {
-		match tokio::time::timeout(Duration::from_secs(20), worker.worker_once()).await {
-			Err(_) => {
-				blocked = true;
+	let (progress, drive) = drive_beside(Harness {
+		federation: scenario.runtime.clone(),
+	});
+	let done = &progress.1;
+	let watch = async {
+		let mut waiting = 0_i64;
+		let mut reviewed = false;
+		for _ in 0..80 {
+			tokio::time::sleep(Duration::from_secs(5)).await;
+			// Every wait on the held row must be a refusal, never a queued lock.
+			waiting = super::work_queue_items::waiting_statements(&scenario).await;
+			// The reviewer answers a second time only after its outcome.
+			let answered = scenario.requests.lock().unwrap().iter().any(|request| {
+				let text = request["messages"].to_string();
+				participant_id(&text).is_some_and(|id| reviewers.contains(&id.as_str()))
+					&& text.contains(REVIEW_SOURCE_MISSING)
+			});
+			// One look later the save of that answer has met the held row.
+			if waiting > 0 || reviewed {
 				break;
 			}
-			Ok(Ok(true)) => {}
-			Ok(Ok(false)) => {
-				let reviewed_both = {
-					let requests = scenario.requests.lock().unwrap();
-					let messages: Vec<String> = requests
-						.iter()
-						.map(|request| request["messages"].to_string())
-						.collect();
-					messages.iter().any(|m| m.contains("Draft from lead-a."))
-						&& messages.iter().any(|m| m.contains("Draft from lead-b."))
-				};
-				if reviewed_both {
-					break;
-				}
-				tokio::time::sleep(Duration::from_millis(200)).await;
-			}
-			Ok(Err(error)) => escaped.push(error.to_string()),
+			reviewed = answered;
 		}
-	}
-	assert!(!blocked, "a worker step waited on the held Conductor row");
+		let while_held = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
+		let reached = conductor_notices(&scenario, "wq-item-fail").await;
+		holder.rollback().await.unwrap();
+
+		// The held notices go out once the row is free.
+		for _ in 0..100 {
+			let queue = &review_queue(&scenario, &card_id).await["work_queues"][0];
+			if queue["failed"] == 2 {
+				break;
+			}
+			tokio::time::sleep(Duration::from_secs(1)).await;
+		}
+		done.store(true, Ordering::SeqCst);
+		(waiting, reviewed, while_held, reached)
+	};
+	let (waiting, reviewed, while_held, reached) = Box::pin(watch).await;
+	let escaped = drive.await.unwrap();
+	assert!(
+		reviewed,
+		"no review ended while the row was held: {while_held}"
+	);
+	assert_eq!(
+		waiting, 0,
+		"a statement waited on the held row: {while_held}"
+	);
 	assert!(
 		escaped.is_empty(),
 		"a refusal escaped a worker step: {escaped:?}"
 	);
-	let before_settle = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
-	assert_eq!(
-		before_settle["total"], 2,
-		"both items must be enqueued while Conductor row is held: {before_settle}"
-	);
-	assert!(
-		before_settle["items"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.all(|item| item["child_task_id"].is_string()),
-		"both distinct items must have started while Conductor row is held: {before_settle}"
-	);
-	{
-		let requests = scenario.requests.lock().unwrap();
-		let messages: Vec<String> = requests
-			.iter()
-			.map(|request| request["messages"].to_string())
-			.collect();
-		assert!(
-			messages.iter().any(|m| m.contains("Draft from lead-a."))
-				&& messages.iter().any(|m| m.contains("Draft from lead-b.")),
-			"both reviewers must have run before releasing the Conductor lock"
-		);
-	}
-
-	// Induce and assert the exact busy-Conductor 55P03 refusal while the Run
-	// row is still locked, then verify the ordinary evaluation pass swallows
-	// that transient refusal without blocking or losing either item (ADR 0215).
-	let card_uuid = Uuid::parse_str(&card_id).unwrap();
-	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let contention = tokio::time::timeout(
-		Duration::from_secs(10),
-		Box::pin(
-			aidash_server::authorization::services::execution::testing::work_queue_settle_ready_items(
-				&scenario.runtime,
-				&scope,
-				card_uuid,
-				true,
-			),
-		),
-	)
-	.await
-	.expect("settlement waited on the held Conductor row")
-	.expect_err("settlement must refuse with 55P03 while Conductor row is held");
-	assert!(
-		contention.has_database_code("55P03"),
-		"expected 55P03 lock_not_available on busy Conductor Run, got: {contention:?}"
-	);
-	tokio::time::timeout(
-		Duration::from_secs(10),
-		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
-			&scenario.runtime,
-			Utc::now(),
-		),
-	)
-	.await
-	.expect("evaluation pass waited on the held Conductor row")
-	.unwrap();
-
-	let while_held = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
-	let reached = conductor_queue_deliveries(&scenario, &card_id, "reviews").await;
-	holder.rollback().await.unwrap();
 	assert!(
 		reached.is_empty(),
-		"delivered to Conductor through a held row: {reached:?}"
+		"told the Conductor through a held row: {reached:?}"
 	);
 	assert_eq!(
 		(
 			&while_held["completed"],
 			&while_held["failed"],
-			&while_held["cancelled"],
+			&while_held["cancelled"]
 		),
 		(&json!(0), &json!(0), &json!(0)),
-		"a busy Conductor lost or prematurely settled a review: {while_held}"
+		"a failure settled without its notice: {while_held}"
 	);
-
-	// The ordinary owner retry delivers each held Conductor notice once.
-	let mut delivered = BTreeSet::new();
-	for _ in 0..100 {
-		delivered = conductor_queue_deliveries(&scenario, &card_id, "reviews").await;
-		if delivered.len() == 2 {
-			break;
-		}
-		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
-			&scenario.runtime,
-			Utc::now(),
-		)
-		.await
-		.unwrap();
-		tick(&worker).await;
-	}
 	let card = review_queue(&scenario, &card_id).await;
 	let queue = &card["work_queues"][0];
-	assert_eq!(
-		(&queue["completed"], &queue["failed"], &queue["cancelled"]),
-		(&json!(2), &json!(0), &json!(0)),
-		"{queue}"
-	);
-	let items: BTreeSet<String> = items_with(queue, "completed").into_iter().collect();
-	assert_eq!(delivered, items, "{queue}");
-	let conductor_inputs = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
-	for item in &items {
-		let prefix = format!("team-notice:queue:{card_id}:reviews:{item}:");
-		assert_eq!(
-			conductor_inputs
-				.iter()
-				.filter(|input| input.idempotency_key.starts_with(&prefix))
-				.count(),
-			1,
-			"{item}: {conductor_inputs:?}"
-		);
+	let failed = items_with(queue, "failed");
+	assert_eq!(failed.len(), 2, "{queue}");
+	let told = conductor_notices(&scenario, "wq-item-fail").await;
+	assert_eq!(told.len(), 2, "{told:?}");
+	for item in &failed {
+		assert_eq!(told.get(item), Some(&1), "{item}: {told:?}");
 	}
-	let reviewed = conductor_inputs
-		.iter()
-		.filter(|input| input.content.contains("Reviewed against the source."))
-		.count();
-	assert_eq!(reviewed, 2, "each review reaches the Conductor once");
 	let waves = wave_completions(&scenario, &card_id).await;
 	assert_eq!(waves.len(), 2, "{waves:?}");
 	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
@@ -4869,9 +6410,7 @@ async fn a_conductor_notice_reaches_a_busy_conductor_once_the_row_is_free(
 #[case::continue_then_exhausted(true)]
 #[tokio::test]
 async fn a_queued_reviewer_must_choose_before_the_wave_routes(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] again: bool,
 ) {
 	let mut team = guide_finish_queue();
@@ -4966,14 +6505,17 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	)
 	.await;
 	assert_eq!(status, 200, "{history}");
-	let ceiling = "stopped at the Tenant round limit (1)";
+	let ceiling = "stopped at the Tenant round limit of 1.";
 	assert_eq!(history.to_string().contains(ceiling), again, "{history}");
-	let inputs = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let inputs = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		inputs
 			.iter()
@@ -5333,6 +6875,10 @@ async fn set_agent_policy(
 }
 
 async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
+	confirm_manifest(scenario, None).await
+}
+
+async fn confirm_manifest(scenario: &Scenario, file: Option<(Uuid, &[u8])>) -> (Uuid, Uuid) {
 	let producer = json!({"revision": 0, "operations": [{"operation": "append", "task": {
 		"id": "threadlist",
 		"deliverable": "Manifest",
@@ -5356,7 +6902,8 @@ async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
 		}
 		if participant_id(&request["messages"].to_string()).as_deref() == Some("worker") {
 			return Some(if called_tool_already(request) {
-				say("Manifest returned.")
+				// The plan confirms the member's final message, not what it returned.
+				say(MANIFEST)
 			} else {
 				call("work_return", json!({"content": MANIFEST}))
 			});
@@ -5388,10 +6935,63 @@ async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
 			Some((thread.parse().unwrap(), msg.parse().unwrap()))
 		})
 		.unwrap_or_else(|| panic!("threadlist completion_message_id missing: {read}"));
-	scenario.responses.lock().unwrap().push_front(call(
-		"task_plan_confirm",
-		json!({"task": "threadlist", "result": "manifest", "message": msg_id}),
-	));
+	if let Some((id, bytes)) = file {
+		use aidash_server::collaboration::models::ChannelAttachment;
+		use reinhardt::db::{associations::ForeignKeyField, orm::Model};
+
+		// This fixture has no Task Pod. Seed the source file before confirmation,
+		// leaving admission, delivery and the recipient's reads to the worker.
+		let attachment = ChannelAttachment {
+			id,
+			tenant: "acme".into(),
+			thread: ForeignKeyField::new(),
+			thread_id: result_thread,
+			uploaded_by: "worker".into(),
+			idempotency_key: id,
+			filename: "manifest.txt".into(),
+			media_type: "text/plain".into(),
+			sha256: aidash_server::capabilities::objects::digest(bytes),
+			size_bytes: bytes.len() as i64,
+			position: 0,
+			content: Some(bytes.to_vec()),
+			object: ForeignKeyField::new(),
+			object_id: None,
+			width: None,
+			height: None,
+			duration_ms: None,
+			wav_object: ForeignKeyField::new(),
+			wav_object_id: None,
+			wav_sha256: None,
+			wav_size_bytes: None,
+			message_key: Some(msg_id),
+			planned_completion: None,
+			description: None,
+			deliverable_id: None,
+		};
+		let mut tx = scenario
+			.runtime
+			.store
+			.pool
+			.begin(&TEST_FIXTURE)
+			.await
+			.unwrap();
+		ChannelAttachment::objects()
+			.insert_with_executor(&mut *tx, &attachment)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.push_front(call(
+			"task_plan_confirm",
+			json!({"task": "threadlist", "result": "manifest", "message": msg_id}),
+		));
+		responses.push_front(call(
+			"capability_load",
+			json!({"alias": "task_plan_confirm"}),
+		));
+	}
 	let root = scenario
 		.advance_until(|r| root_tool_result(r, "task_plan_confirm").is_some())
 		.await;
@@ -5400,6 +7000,53 @@ async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
 		msg_id.to_string()
 	);
 	(result_thread, msg_id)
+}
+
+/// A dependent Entry Point reads the confirmed source, whose text carries
+/// no recipient-specific exchange notice. The digest must precede any copy.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_confirmed_result_exposes_the_attachment_digest_to_the_receiving_entry(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let id = Uuid::new_v4();
+	let bytes = b"volume-7,chapter-1";
+	let (_, message) = confirm_manifest(&scenario, Some((id, bytes))).await;
+	let receiver = doc(&["inspector"], json!([]), &["inspector"], &["inspector"]);
+	append_ocrsource(&scenario, &receiver, message);
+	let reads = vec![
+		call("thread_read", json!({"kind":"message","id":message})),
+		call(
+			"thread_read",
+			json!({"kind":"attachment","id":id,"representation":"metadata"}),
+		),
+	];
+	script_participants(&scenario, vec![("inspector", reads)], vec![]);
+	let metadata = || async {
+		test_root(async |outside| scenario.runtime.store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+			.iter()
+			.filter_map(|run| root_tool_result(run, "thread_read"))
+			.find(|result| result["metadata"]["id"] == json!(id))
+	};
+	super::work_queue_items::tick_until_pred(&scenario, "confirmed file read", 80, || async {
+		metadata().await.is_some()
+	})
+	.await;
+	let result = metadata().await.unwrap();
+	assert_eq!(
+		result["metadata"],
+		json!({
+			"id": id,
+			"filename": "manifest.txt",
+			"media_type": "text/plain",
+			"size_bytes": bytes.len(),
+			"sha256": aidash_server::capabilities::objects::digest(bytes)
+		}),
+		"{result}"
+	);
 }
 
 fn plan_input_key(message: Uuid) -> String {
@@ -5415,16 +7062,7 @@ async fn run_ids_with_plan_input(
 	seat_prefix: &str,
 	expected_key: &str,
 ) -> (usize, usize) {
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let rows: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -5463,9 +7101,20 @@ async fn second_apply_result(scenario: &Scenario) -> String {
 				.count() >= 2
 		})
 		.await;
-	root_tool_result(&root, "task_plan_apply")
+	// `root_tool_result` keeps only the words a refusal quotes. The code and the
+	// message around them are what the Conductor reads.
+	root.context
+		.events()
+		.rev()
+		.find_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
+				if call.name == "task_plan_apply" =>
+			{
+				Some(serde_json::to_string(result).unwrap())
+			}
+			_ => None,
+		})
 		.unwrap()
-		.to_string()
 }
 
 /// The refusal names the Entry Point and the input, and nothing of the refused
@@ -5497,9 +7146,7 @@ async fn assert_entry_refused(scenario: &Scenario, applied: &str, message: Uuid)
 #[tokio::test]
 async fn dependent_task_plan_entry_with_queued_entry_point_admits_confirmed_inputs(
 	#[case] mixed: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let (_, msg_id) = confirm_threadlist_result(&scenario).await;
@@ -5548,9 +7195,7 @@ async fn dependent_task_plan_entry_with_queued_entry_point_admits_confirmed_inpu
 #[rstest::rstest]
 #[tokio::test]
 async fn a_script_starts_in_the_persistent_entry_point(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
@@ -5562,25 +7207,17 @@ async fn a_script_starts_in_the_persistent_entry_point(
 	let subnode = started_ocrsource(&scenario, &["fulltext"]).await;
 	let root = scenario.until(RunPhase::Waiting).await;
 
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let started = authority
 		.start_subnode_script(&scenario.runtime, &root, subnode, "script")
 		.await
 		.unwrap();
 	drop(authority);
 
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let feeder: Uuid = sqlx::query_scalar(
@@ -5601,9 +7238,7 @@ async fn a_script_starts_in_the_persistent_entry_point(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_deferred_item_reads_the_manifest_after_a_reapply_and_a_restart(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
 	let mut scenario = Scenario::open(&fixture, false, Vec::new()).await;
@@ -5624,9 +7259,10 @@ async fn a_deferred_item_reads_the_manifest_after_a_reapply_and_a_restart(
 		"{before}"
 	);
 
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let applied = authority
 		.reapply_subnode(&scenario.runtime, &root, subnode, "reapply")
 		.await
@@ -5654,7 +7290,8 @@ async fn a_deferred_item_reads_the_manifest_after_a_reapply_and_a_restart(
 			"{item} must receive the manifest once: {request}"
 		);
 	}
-	// The collector can name the volume only if the scribes read the manifest.
+	// What the collector was handed names the volume only if the scribes read the
+	// manifest. Its own last answer is in no later request.
 	let collected: String = scenario
 		.requests
 		.lock()
@@ -5665,8 +7302,8 @@ async fn a_deferred_item_reads_the_manifest_after_a_reapply_and_a_restart(
 		.collect();
 	for n in 1..=DEFERRED {
 		assert!(
-			collected.contains(&format!("Collected item-{n} from volume-7.")),
-			"item-{n} never reached the result: {collected}"
+			collected.contains(&format!("Verified item-{n} from volume-7.")),
+			"item-{n} never reached the collector: {collected}"
 		);
 	}
 }
@@ -5677,9 +7314,7 @@ async fn a_deferred_item_reads_the_manifest_after_a_reapply_and_a_restart(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_item_keeps_the_revision_it_started_under_through_recovery(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let (_, msg_id) = confirm_threadlist_result(&scenario).await;
@@ -5775,16 +7410,20 @@ async fn an_item_keeps_the_revision_it_started_under_through_recovery(
 /// accepted deliverable and input versions.
 async fn edit_ocrsource(scenario: &Scenario, topology: &Value, manifest: Uuid, key: &str) {
 	use aidash_server::authorization::services::execution::StepAuthority;
-	let root = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let root = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let revision = scenario.card().await["task_plan"]["plan"]["revision"].clone();
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let edited = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -5801,9 +7440,7 @@ async fn edit_ocrsource(scenario: &Scenario, topology: &Value, manifest: Uuid, k
 #[rstest::rstest]
 #[tokio::test]
 async fn unauthorized_queued_entry_point_refused_without_bare_forbidden(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let (result_thread, msg_id) = confirm_threadlist_result(&scenario).await;
@@ -5825,17 +7462,16 @@ async fn unauthorized_queued_entry_point_refused_without_bare_forbidden(
 	assert_entry_refused(&scenario, &applied, msg_id).await;
 }
 
+/// An External Agent has no subject of its own and reads as its requester
+/// (ADR 0252 §1). So a queued one gets the confirmed result its requester can
+/// read, whatever a policy says about a subject with the External Agent's name.
 #[rstest::rstest]
-#[case::authorized_passes_entry_input_check(true, true)]
-#[case::denied_read_refused(true, false)]
-#[case::unprovisioned_subject_refused(false, true)]
+#[case::no_policy_names_it(false)]
+#[case::a_policy_denies_its_name(true)]
 #[tokio::test]
-async fn external_agent_queued_entry_point_enforces_confirmed_input_authorization(
-	#[case] provisioned: bool,
-	#[case] allowed_read: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+async fn a_queued_external_agent_reads_the_confirmed_result_as_its_requester(
+	#[case] denied_by_name: bool,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let (result_thread, msg_id) = confirm_threadlist_result(&scenario).await;
@@ -5861,12 +7497,12 @@ async fn external_agent_queued_entry_point_enforces_confirmed_input_authorizatio
 	)
 	.await;
 	assert_eq!(status, 200, "{approved}");
-	if provisioned {
+	if denied_by_name {
 		set_agent_policy(
 			&f.store,
 			&f.config.deployment,
 			"claude-ext",
-			(!allowed_read).then_some(result_thread),
+			Some(result_thread),
 		)
 		.await;
 	}
@@ -5885,30 +7521,35 @@ async fn external_agent_queued_entry_point_enforces_confirmed_input_authorizatio
 	let (status, decided) =
 		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
 	assert_eq!(status, 200, "{decided}");
-	let applied = second_apply_result(&scenario).await;
-	if provisioned && allowed_read {
-		// A Work Queue still starts no External Agent (#2076). That refusal comes
-		// from the item's admission and never reads as a lost authority.
-		assert!(
-			!applied.contains("entry_result_unreadable"),
-			"an authorized External Agent passes the input check: {applied}"
-		);
-		assert!(
-			applied.contains("executor must be an agent"),
-			"unexpected outcome for an External Agent item: {applied}"
-		);
-		assert!(!applied.contains(r#""forbidden""#), "{applied}");
-	} else {
-		assert_entry_refused(&scenario, &applied, msg_id).await;
+	let card = tick_until(&scenario, |card| {
+		card["task_plan"]["cards"]["ocrsource"].is_string()
+	})
+	.await;
+	let subnode = serde_json::from_value(card["task_plan"]["cards"]["ocrsource"].clone()).unwrap();
+	let expected_key = plan_input_key(msg_id);
+	let worker = Harness {
+		federation: f.clone(),
+	};
+	let mut started = (0, 0);
+	for _ in 0..80 {
+		started =
+			run_ids_with_plan_input(&scenario, subnode, "fulltext/%/scribe", &expected_key).await;
+		if started.0 == 2 {
+			break;
+		}
+		tick(&worker).await;
 	}
+	assert_eq!(
+		started,
+		(2, 2),
+		"each item starts with the confirmed result"
+	);
 }
 
 #[rstest::rstest]
 #[tokio::test]
 async fn revoked_queued_entry_point_blocked_on_deferred_dispatch(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let (result_thread, msg_id) = confirm_threadlist_result(&scenario).await;
@@ -5959,9 +7600,7 @@ async fn revoked_queued_entry_point_blocked_on_deferred_dispatch(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_queue_that_cannot_start_does_not_starve_its_sibling(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	const SIBLING: usize = DEFERRED + 1;
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;

@@ -5,25 +5,62 @@ use aidash_domain::registry::{
 };
 pub use aidash_domain::tool::conductor::{
 	ASK_VERIFICATION_VERSION, BREAKER_HOLD_VERSION, DECISIONS_VERSION, DISCOVERY_VERSION, ID,
-	INTAKE_VERSION, MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, PLAYBOOK_VERSION,
-	QUEUE_SIZING_VERSION, REGISTRY_VERSION, SETTLEMENT_VERSION, THREADS_VERSION, TOPOLOGY_VERSION,
-	VERSION, WORK_QUEUE_ITEMS_VERSION,
+	INTAKE_VERSION, MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, MODULAR_GUIDE_VERSION,
+	PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, REGISTRY_VERSION, REQUESTS_VERSION, SETTLEMENT_VERSION,
+	THREADS_VERSION, TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
 	tool::conductor::{
 		BREAKER_RESUME, DECISION_TOOLS, HANDOFF_VERSION, LOST_CALL_HUMAN_REQUEST, PLANNING_VERSION,
 		REQUEST_TOOLS, TASK_PLAN_TOOLS, decides_on_results, resumes_breaker,
-		supports_conductor_requests, tools_for,
+		supports_conductor_requests, tools_for, uses_modular_guide,
 	},
 };
 use serde_json::json;
 pub const GUIDE: &str = "aidash.conducting-guide";
 
+/// Rare Conductor tools kept Discoverable (`"exposure": "deferred"`) on the
+/// modular Conductor (`VERSION`) and loaded via `capability_load` on demand.
+pub const DEFERRED_TOOLS: &[&str] = &[
+	"task_plan_reject",
+	"task_plan_confirm",
+	"task_plan_observe",
+	"queue_wave_read",
+	BREAKER_RESUME,
+	"team_stop",
+	"playbook_draft",
+];
+
+/// Historical default tools eligible for removal in pre-`deferred@1` releases (`0.1.3`), kept only so
+/// `conductor@0.1.3` keeps its published `remove_default` and SHA-256 bytes.
+const LEGACY_DEFAULT_TOOLS: &[&str] = &[
+	"connection_request",
+	"thread_observe",
+	"thread_search",
+	"task_wait",
+	"file_search",
+	"drive_search",
+	"drive_copy",
+	"file_read",
+	"task_create",
+	"task_delegate",
+	"agent_discover",
+	"deliverable_note",
+	"thread_message",
+	"attachment_copy",
+	"duty_create",
+	"duty_list",
+	"duty_update",
+	"duty_delete",
+];
+
 /// Every pinned Conductor this release declares, newest first. Registry
 /// reads, startup seeding and Run-only subjects all use this list.
-pub(super) const INSTALLED: [&str; 15] = [
+pub(super) const INSTALLED: [&str; 16] = [
 	VERSION,
+	MODULAR_GUIDE_VERSION,
+	REQUESTS_VERSION,
 	DECISIONS_VERSION,
 	BREAKER_HOLD_VERSION,
 	MEDIA_EVIDENCE_VERSION,
@@ -37,13 +74,24 @@ pub(super) const INSTALLED: [&str; 15] = [
 	THREADS_VERSION,
 	QUEUE_SIZING_VERSION,
 	INTAKE_VERSION,
-	TOPOLOGY_VERSION,
 ];
 
 pub(super) fn installed_definitions(node: &str) -> crate::Result<Vec<Entry>> {
 	let mut entries = Vec::with_capacity(2 * INSTALLED.len());
 	for version in INSTALLED {
 		entries.extend(definitions_for_version(node, version)?);
+	}
+	Ok(entries)
+}
+
+/// These versions can still be named by an upgraded Registry. Keep them
+/// out of fresh installations, discovery defaults and Run-only subjects.
+pub(super) fn historical_definitions(node: &str) -> crate::Result<Vec<Entry>> {
+	let mut entries = Vec::new();
+	for version in aidash_domain::tool::conductor::SUPPORTED_VERSIONS {
+		if !INSTALLED.contains(&version) {
+			entries.extend(definitions_for_version(node, version)?);
+		}
 	}
 	Ok(entries)
 }
@@ -69,214 +117,223 @@ const ITEM_OUTPUT_REPLACEMENTS: [(&str, &str); 2] = [
 const SETTLEMENT_ANCHOR: &str = "When work returns, compare the exact confirmed results with the current Goal. If the Goal is met, give your final answer with the result and checks. If more work is ready, commit its next group. If a decision requires the person, ask them. Report unresolved conditions as unresolved. When an environment fails, inspect the outcome and the conditions for a safe retry before requesting more work.\n";
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
-	let guide_text = include_str!("conducting-guide.md");
-	let mut instructions = if matches!(
-		version,
-		VERSION
-			| DECISIONS_VERSION
-			| BREAKER_HOLD_VERSION
-			| MEDIA_EVIDENCE_VERSION
-			| SETTLEMENT_VERSION
-			| MIGRATION_VERSION
-			| ASK_VERIFICATION_VERSION
-			| WORK_QUEUE_ITEMS_VERSION
-	) {
-		let guide = include_str!("conducting-guide-0.1.10.txt");
-		if matches!(
+	let guide = if uses_modular_guide(version) {
+		let instructions = if version == VERSION {
+			format!(
+				"{}\n{}",
+				include_str!("conducting-guide-core.md"),
+				include_str!("conducting-duties.md")
+			)
+		} else {
+			include_str!("conducting-guide-core.md").to_owned()
+		};
+		let work_queue_ref = if version == MODULAR_GUIDE_VERSION {
+			include_str!("conducting-ref-work-queue-acceptance-0.1.18.md")
+		} else {
+			include_str!("conducting-ref-work-queue-acceptance.md")
+		};
+		json!({
+			"id": GUIDE,
+			"kind": "skill",
+			"version": version,
+			"name": {"en": "Conducting guide"},
+			"description": {"en": "Settle a request, choose its team and judge the result."},
+			"tags": ["system"],
+			"languages": [],
+			"capabilities": [],
+			"schema": {},
+			"config": {
+				"instructions": instructions,
+				"files": [
+					{
+						"path": "references/topology-migration.md",
+						"content": include_str!("conducting-ref-topology-migration.md")
+					},
+					{
+						"path": "references/breaker-hold.md",
+						"content": include_str!("conducting-ref-breaker-hold.md")
+					},
+					{
+						"path": "references/work-queue-acceptance.md",
+						"content": work_queue_ref
+					},
+					{
+						"path": "references/graph-view-edits.md",
+						"content": include_str!("conducting-ref-graph-view-edits.md")
+					},
+					{
+						"path": "references/back-pass-examples.md",
+						"content": include_str!("conducting-ref-back-pass-examples.md")
+					}
+				]
+			}
+		})
+	} else {
+		let guide_text = include_str!("conducting-guide.md");
+		let mut instructions = if matches!(
 			version,
-			VERSION
+			REQUESTS_VERSION
 				| DECISIONS_VERSION
 				| BREAKER_HOLD_VERSION
 				| MEDIA_EVIDENCE_VERSION
 				| SETTLEMENT_VERSION
+				| MIGRATION_VERSION
+				| ASK_VERIFICATION_VERSION
+				| WORK_QUEUE_ITEMS_VERSION
 		) {
-			// Held-work settlement follows the paragraph on returned work (ADR 0216).
-			let (before, after) = guide
-				.split_once(SETTLEMENT_ANCHOR)
-				.expect("the Conducting guide explains returned work");
-			let mut guide = format!(
-				"{before}{SETTLEMENT_ANCHOR}\n{}{after}",
-				include_str!("conducting-settlement.md")
-			);
-			if resumes_breaker(version) {
-				for (old, new) in ITEM_OUTPUT_REPLACEMENTS {
-					guide = guide.replacen(old, new, 1);
+			let guide = include_str!("conducting-guide-0.1.10.txt");
+			if matches!(
+				version,
+				REQUESTS_VERSION
+					| DECISIONS_VERSION
+					| BREAKER_HOLD_VERSION
+					| MEDIA_EVIDENCE_VERSION
+					| SETTLEMENT_VERSION
+			) {
+				// Held-work settlement follows the paragraph on returned work (ADR 0216).
+				let (before, after) = guide
+					.split_once(SETTLEMENT_ANCHOR)
+					.expect("the Conducting guide explains returned work");
+				let mut guide = format!(
+					"{before}{SETTLEMENT_ANCHOR}\n{}{after}",
+					include_str!("conducting-settlement.md")
+				);
+				if resumes_breaker(version) {
+					for (old, new) in ITEM_OUTPUT_REPLACEMENTS {
+						guide = guide.replacen(old, new, 1);
+					}
 				}
+				guide
+			} else {
+				guide.to_owned()
 			}
+		} else if matches!(version, DISCOVERY_VERSION | REGISTRY_VERSION) {
+			// Only the current Registry guide uses written Threads. Preserve
+			// the earlier Registry guide and all pre-Registry releases.
+			let guide = if version == DISCOVERY_VERSION {
+				include_str!("conducting-guide-0.1.7.txt")
+			} else {
+				include_str!("conducting-guide-0.1.4.txt")
+			};
 			guide
+				.replace("include up to three exact Playbook references in `goal_propose`.", "include up to three Playbook references in `goal_propose`. Use the versions you read. Omit a version in `playbook_read` or `goal_propose` to select the newest approved stable version.")
+				.replace("version written `id@version`", "by its Registry name")
+				.replace("`id@version`", "`id`")
+				.replace("exactly one reference field: `agent`, `external_agent`, `person`, or `node`.", "one reference: `agent`, `external_agent`, `person`, or `node`. A Node seat may also name a visible `agent` on that Node.")
+				.replace("Its Conductor chooses its model and team.", "With `node` alone, its Conductor chooses its model and team. Add `agent` beside `node` to name one Agent that Node shows as visible.")
+				.replace("## Check before you create", include_str!("conducting-registry-selection.md").trim_end())
+		} else if version == PLAYBOOK_VERSION {
+			include_str!("conducting-guide-0.1.7.txt").to_owned()
+		} else if version == THREADS_VERSION {
+			include_str!("conducting-guide-0.1.6.txt").to_owned()
+		} else if version == QUEUE_SIZING_VERSION {
+			include_str!("conducting-guide-0.1.5.txt").to_owned()
+		} else if version == INTAKE_VERSION {
+			include_str!("conducting-guide-0.1.4.txt").to_owned()
+		} else if matches!(
+			version,
+			TOPOLOGY_VERSION | HANDOFF_VERSION | PLANNING_VERSION
+		) {
+			let (intro, choices) = guide_text
+				.split_once("## Choose the structure\n")
+				.expect("the Conducting guide has a selection section");
+			let (_, remainder) = choices
+				.split_once("## Write the Topology document\n")
+				.expect("the Conducting guide has a Topology format section");
+			let mut plan = include_str!("conducting-plan.txt").to_owned();
+			if version == TOPOLOGY_VERSION {
+				let (_, examples) = plan
+					.split_once("## Recommended Topologies for concrete tasks")
+					.expect("the planning guide has Topology examples");
+				plan = format!(
+					"{}\n## Recommended Topologies for concrete tasks{examples}",
+					include_str!("conducting-task-planning.md"),
+				);
+			}
+			if matches!(version, TOPOLOGY_VERSION | HANDOFF_VERSION) {
+				let (format_intro, format_rest) = remainder
+					.split_once("## People, External Agents and other Nodes")
+					.expect("the Conducting guide explains addressed questions");
+				format!(
+					"{intro}{plan}\n{}\n## Write the Topology document\n{format_intro}{}\n## People, External Agents and other Nodes{format_rest}",
+					include_str!("conducting-handoffs.md"),
+					include_str!("conducting-thread-example.md"),
+				)
+			} else {
+				format!("{intro}{plan}\n## Write the Topology document\n{remainder}")
+			}
 		} else {
-			guide.to_owned()
-		}
-	} else if matches!(version, DISCOVERY_VERSION | REGISTRY_VERSION) {
-		// Only the current Registry guide uses written Threads. Preserve
-		// the earlier Registry guide and all pre-Registry releases.
-		let guide = if version == DISCOVERY_VERSION {
-			include_str!("conducting-guide-0.1.7.txt")
-		} else {
-			include_str!("conducting-guide-0.1.4.txt")
+			guide_text.to_owned()
 		};
-		guide
-			.replace("include up to three exact Playbook references in `goal_propose`.", "include up to three Playbook references in `goal_propose`. Use the versions you read. Omit a version in `playbook_read` or `goal_propose` to select the newest approved stable version.")
-			.replace("version written `id@version`", "by its Registry name")
-			.replace("`id@version`", "`id`")
-			.replace("exactly one reference field: `agent`, `external_agent`, `person`, or `node`.", "one reference: `agent`, `external_agent`, `person`, or `node`. A Node seat may also name a visible `agent` on that Node.")
-			.replace("Its Conductor chooses its model and team.", "With `node` alone, its Conductor chooses its model and team. Add `agent` beside `node` to name one Agent that Node shows as visible.")
-			.replace("## Check before you create", include_str!("conducting-registry-selection.md").trim_end())
-	} else if version == PLAYBOOK_VERSION {
-		include_str!("conducting-guide-0.1.7.txt").to_owned()
-	} else if version == THREADS_VERSION {
-		include_str!("conducting-guide-0.1.6.txt").to_owned()
-	} else if version == QUEUE_SIZING_VERSION {
-		include_str!("conducting-guide-0.1.5.txt").to_owned()
-	} else if version == INTAKE_VERSION {
-		include_str!("conducting-guide-0.1.4.txt").to_owned()
-	} else if matches!(
-		version,
-		TOPOLOGY_VERSION | HANDOFF_VERSION | PLANNING_VERSION
-	) {
-		let (intro, choices) = guide_text
-			.split_once("## Choose the structure\n")
-			.expect("the Conducting guide has a selection section");
-		let (_, remainder) = choices
-			.split_once("## Write the Topology document\n")
-			.expect("the Conducting guide has a Topology format section");
-		let mut plan = include_str!("conducting-plan.txt").to_owned();
-		if version == TOPOLOGY_VERSION {
-			let (_, examples) = plan
-				.split_once("## Recommended Topologies for concrete tasks")
-				.expect("the planning guide has Topology examples");
-			plan = format!(
-				"{}\n## Recommended Topologies for concrete tasks{examples}",
-				include_str!("conducting-task-planning.md"),
+		if matches!(version, DISCOVERY_VERSION | REGISTRY_VERSION) {
+			instructions = instructions.replace(
+				"Give it a Node address when you want to look on another Node.",
+				"Leave the Node out to search every Node you can reach. Give a full Node address to search only there. You can narrow a search by capability, bound Skill, tag, language or model.",
 			);
 		}
-		if matches!(version, TOPOLOGY_VERSION | HANDOFF_VERSION) {
-			let (format_intro, format_rest) = remainder
-				.split_once("## People, External Agents and other Nodes")
-				.expect("the Conducting guide explains addressed questions");
-			format!(
-				"{intro}{plan}\n{}\n## Write the Topology document\n{format_intro}{}\n## People, External Agents and other Nodes{format_rest}",
-				include_str!("conducting-handoffs.md"),
-				include_str!("conducting-thread-example.md"),
-			)
-		} else {
-			format!("{intro}{plan}\n## Write the Topology document\n{remainder}")
+		if matches!(
+			version,
+			REGISTRY_VERSION | QUEUE_SIZING_VERSION | INTAKE_VERSION
+		) {
+			instructions.push_str(include_str!("conducting-request-research.md"));
 		}
-	} else {
-		guide_text.to_owned()
-	};
-	if matches!(version, DISCOVERY_VERSION | REGISTRY_VERSION) {
-		instructions = instructions.replace(
-			"Give it a Node address when you want to look on another Node.",
-			"Leave the Node out to search every Node you can reach. Give a full Node address to search only there. You can narrow a search by capability, bound Skill, tag, language or model.",
-		);
-	}
-	if matches!(
-		version,
-		REGISTRY_VERSION | QUEUE_SIZING_VERSION | INTAKE_VERSION
-	) {
-		instructions.push_str(include_str!("conducting-request-research.md"));
-	}
-	if matches!(
-		version,
-		VERSION
-			| DECISIONS_VERSION
-			| BREAKER_HOLD_VERSION
-			| MEDIA_EVIDENCE_VERSION
-			| SETTLEMENT_VERSION
-			| MIGRATION_VERSION
-			| ASK_VERIFICATION_VERSION
-	) {
-		instructions.push_str("\n## Check downstream acceptance\nUse queue_wave_read with the queue and the host-assigned wave ID. A completed item can have undecided, held or rejected deliveries. If a later Goal needs specific recipients to accept, declare load_balancing[].acceptance with recipients and optional require_evidence. Never put that condition in the sending item's completion criteria. Only the recipient can use queue_delivery_read and queue_delivery_decide. An answered Ask establishes routing, not correctness. Act on a blocked requirement by revising the plan.\n");
-	}
-	if matches!(
-		version,
-		VERSION
-			| DECISIONS_VERSION
-			| BREAKER_HOLD_VERSION
-			| MEDIA_EVIDENCE_VERSION
-			| SETTLEMENT_VERSION
-			| MIGRATION_VERSION
-	) {
-		instructions.push_str(r#"
+		if matches!(
+			version,
+			REQUESTS_VERSION
+				| DECISIONS_VERSION
+				| BREAKER_HOLD_VERSION
+				| MEDIA_EVIDENCE_VERSION
+				| SETTLEMENT_VERSION
+				| MIGRATION_VERSION
+				| ASK_VERIFICATION_VERSION
+		) {
+			instructions.push_str("\n## Check downstream acceptance\nUse queue_wave_read with the queue and the host-assigned wave ID. A completed item can have undecided, held or rejected deliveries. If a later Goal needs specific recipients to accept, declare load_balancing[].acceptance with recipients and optional require_evidence. Never put that condition in the sending item's completion criteria. Only the recipient can use queue_delivery_read and queue_delivery_decide. An answered Ask establishes routing, not correctness. Act on a blocked requirement by revising the plan.\n");
+		}
+		if matches!(
+			version,
+			REQUESTS_VERSION
+				| DECISIONS_VERSION
+				| BREAKER_HOLD_VERSION
+				| MEDIA_EVIDENCE_VERSION
+				| SETTLEMENT_VERSION
+				| MIGRATION_VERSION
+		) {
+			instructions.push_str(r#"
 ## Plan work migration across Topologies
 Reconsider the team on a material change, blocked work or repeated failure. Weigh handoff cost, time and quality. Let Work Queues scale first.
 Use topology_check to inspect work_pieces. Supply migration with a unique id, reason, new evidence and mappings. Repeat an id only for an identical retry. Map changed work only. Resolve select_holder with empty sources before applying explicit source IDs. Cover all units on splits, explain duplicates with overlap_reason, and give a retire_reason for empty destinations. Retirement never satisfies a Goal.
 Honor Graph View mappings and migration_mode. In automatic mode obtain approval for new rights, disclosures or irreversible loss. In approval_required mode obtain it for each change. Keep a fixed team until the requester permits a change. Only the requester can set approve_migration. Keep private material out of handoffs.
 "#);
-	}
-	if matches!(
-		version,
-		VERSION | DECISIONS_VERSION | BREAKER_HOLD_VERSION | MEDIA_EVIDENCE_VERSION
-	) {
-		instructions.push_str("\nUse one structured media input per item for $input. Independent reading needs a drive source with node and path. Readers submit the same structured source and page privately.\n");
-	}
-	if resumes_breaker(version) {
-		instructions.push('\n');
-		instructions.push_str(include_str!("conducting-breaker-hold.md"));
-	}
-	if decides_on_results(version) {
-		instructions.push('\n');
-		instructions.push_str(include_str!("conducting-invalid-inputs.md"));
-	}
-	if supports_conductor_requests(version) {
-		instructions.push_str(include_str!("conducting-requests.md"));
-	}
-	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
-		"name":{"en":"Conducting guide"},"description":{"en":"Settle a request, choose its team and judge the result."},
-		"tags":["system"],"languages":[],"capabilities":[],"schema":{},
-		"config":{"instructions":instructions}});
+		}
+		if matches!(
+			version,
+			REQUESTS_VERSION | DECISIONS_VERSION | BREAKER_HOLD_VERSION | MEDIA_EVIDENCE_VERSION
+		) {
+			instructions.push_str("\nUse one structured media input per item for $input. Independent reading needs a drive source with node and path. Readers submit the same structured source and page privately.\n");
+		}
+		if resumes_breaker(version) {
+			instructions.push('\n');
+			instructions.push_str(include_str!("conducting-breaker-hold.md"));
+		}
+		if decides_on_results(version) {
+			instructions.push('\n');
+			instructions.push_str(include_str!("conducting-invalid-inputs.md"));
+		}
+		if supports_conductor_requests(version) {
+			instructions.push_str(include_str!("conducting-requests.md"));
+		}
+		json!({"id":GUIDE,"kind":"skill","version":version,
+			"name":{"en":"Conducting guide"},"description":{"en":"Settle a request, choose its team and judge the result."},
+			"tags":["system"],"languages":[],"capabilities":[],"schema":{},
+			"config":{"instructions":instructions}})
+	};
 	let mut bindings = vec![
 		json!({"kind":"skill","target":{"registry_deployment":node,"id":GUIDE,"version":version}}),
 	];
-	let mut exposure = ExposurePolicy::Legacy;
+	let mut exposure: Option<ExposurePolicy> = None;
 	let mut plan_tools: &[&str] = &[];
 	if aidash_domain::tool::conductor::is_intake_version(version) {
-		exposure = ExposurePolicy::Deferred(aidash_domain::exposure::DeferredBudgets {
-			// Keep the schema-bearing tools eager and leave room for a
-			// discoverable tool beside the Conductor's initial tool set.
-			schema_bytes: if version == VERSION {
-				62_000
-			} else if version == DECISIONS_VERSION {
-				60_000
-			} else if matches!(
-				version,
-				BREAKER_HOLD_VERSION
-					| MEDIA_EVIDENCE_VERSION
-					| SETTLEMENT_VERSION
-					| MIGRATION_VERSION
-					| ASK_VERIFICATION_VERSION
-			) {
-				56_000
-			} else if matches!(
-				version,
-				WORK_QUEUE_ITEMS_VERSION
-					| DISCOVERY_VERSION
-					| REGISTRY_VERSION
-					| PLAYBOOK_VERSION
-					| THREADS_VERSION
-			) {
-				54_000
-			} else {
-				aidash_domain::exposure::DeferredBudgets::default().schema_bytes
-			},
-			skill_bytes: if matches!(version, VERSION | DECISIONS_VERSION) {
-				60_000
-			} else if matches!(
-				version,
-				BREAKER_HOLD_VERSION
-					| MEDIA_EVIDENCE_VERSION
-					| SETTLEMENT_VERSION
-					| MIGRATION_VERSION
-					| ASK_VERIFICATION_VERSION
-					| WORK_QUEUE_ITEMS_VERSION
-			) {
-				56_000
-			} else {
-				50_000
-			},
-			..Default::default()
-		});
+		exposure = Some(ExposurePolicy::Deferred);
 		plan_tools = TASK_PLAN_TOOLS;
 		bindings[0]["exposure"] = json!("eager");
 		bindings.push(json!({"kind":"tool","target":builtin_agents::page_target(node)}));
@@ -292,6 +349,8 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	let wave_read: &[&str] = if matches!(
 		version,
 		VERSION
+			| MODULAR_GUIDE_VERSION
+			| REQUESTS_VERSION
 			| DECISIONS_VERSION
 			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
@@ -313,7 +372,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	} else {
 		&[]
 	};
-	// Only the current Conductor answers Conductor Requests (ADR 0240).
+	// Conductors from 0.1.17 answer Conductor Requests (ADR 0240).
 	// It also asks people about lost calls, so it pins that `human_request`.
 	let request_tools = supports_conductor_requests(version)
 		.then(|| REQUEST_TOOLS.iter().chain(&["human_request"]))
@@ -331,9 +390,19 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		if name == "human_request" {
 			target.version = LOST_CALL_HUMAN_REQUEST.into();
 		}
-		// Every earlier Conductor keeps the declarations before Conductor
-		// Requests; the pins below restore older ones still.
+		// Every earlier Conductor keeps the documents before Duties (1.5.0), one
+		// before Fold Verification and the modular guide keeps 1.4.0, and one
+		// before Conductor Requests keeps those declarations; the pins below
+		// restore older ones still.
 		if version != VERSION
+			&& let Some(prior) = crate::tools::conductor::version_before_duties(name)
+		{
+			target.version = prior.into();
+		}
+		if !uses_modular_guide(version) && matches!(name, "topology_check" | "task_plan_apply") {
+			target.version = "1.4.0".into();
+		}
+		if !supports_conductor_requests(version)
 			&& let Some(prior) = crate::tools::conductor::version_before_requests(name)
 		{
 			target.version = prior.into();
@@ -371,7 +440,12 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 			}
 		} else if !matches!(
 			version,
-			VERSION | DECISIONS_VERSION | BREAKER_HOLD_VERSION | MEDIA_EVIDENCE_VERSION
+			VERSION
+				| MODULAR_GUIDE_VERSION
+				| REQUESTS_VERSION
+				| DECISIONS_VERSION
+				| BREAKER_HOLD_VERSION
+				| MEDIA_EVIDENCE_VERSION
 		) {
 			match name {
 				"goal_propose" => target.version = "1.1.0".into(),
@@ -382,13 +456,22 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 			}
 		}
 		let mut binding = json!({"kind":"tool","target":target,"alias":name});
-		if exposure.is_deferred() {
-			binding["exposure"] = json!("eager");
+		if exposure.is_some() {
+			binding["exposure"] = json!(if uses_modular_guide(version)
+				&& DEFERRED_TOOLS.contains(&name)
+			{
+				"deferred"
+			} else {
+				"eager"
+			});
 		}
 		bindings.push(binding);
 	}
-	let removed: Vec<_> = exposure
-		.default_tools()
+	let defaults: Vec<&str> = match exposure.as_ref() {
+		Some(policy) => policy.default_tools(),
+		None => LEGACY_DEFAULT_TOOLS.to_vec(),
+	};
+	let removed: Vec<_> = defaults
 		.into_iter()
 		.filter(|op| !aidash_domain::tool::conductor::permits(ID, version, op))
 		.collect();
@@ -397,7 +480,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		"tags":["system"],"languages":[],"capabilities":[],"schema":{},
 		"config":{"instructions":"Respond in the person's language from your first message. Follow the conducting guide. Never do the work yourself: settle the request, choose who does it, hand the work over, and judge what comes back.",
 			"bindings":bindings,"remove_default":removed}});
-	if exposure.is_deferred() {
+	if let Some(exposure) = exposure {
 		agent["config"]["exposure"] = serde_json::to_value(exposure)?;
 	}
 	Ok([
@@ -415,17 +498,25 @@ mod tests {
 	fn the_guide_examples_parse_as_the_documents_they_show() {
 		let [guide, _] = definitions("aidash://test").unwrap();
 		let instructions = guide.config["instructions"].as_str().unwrap();
-		let guide_example = |marker: &str| {
-			let (_, rest) = instructions
+		fn guide_example<'a>(text: &'a str, marker: &str) -> &'a str {
+			let (_, rest) = text
 				.split_once(marker)
 				.expect("the guide shows this example");
 			rest.split_once('`')
 				.expect("the example ends with a backtick")
 				.0
-		};
-		let change = guide_example("in an `operation` field: `");
+		}
+		let change = guide_example(instructions, "in an `operation` field: `");
 		serde_json::from_str::<aidash_domain::topology::task_plan::Change>(change).unwrap();
-		let source = guide_example("For example: `\"source\": ");
+		let work_queue_ref = guide.config["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|file| file["path"] == "references/work-queue-acceptance.md")
+			.unwrap()["content"]
+			.as_str()
+			.unwrap();
+		let source = guide_example(work_queue_ref, "For example: `\"source\": ");
 		serde_json::from_str::<aidash_domain::topology::QueueSource>(source).unwrap();
 	}
 
@@ -464,6 +555,8 @@ mod tests {
 			(SETTLEMENT_VERSION, "1.3.0", "1.3.0"),
 			(BREAKER_HOLD_VERSION, "1.3.0", "1.3.0"),
 			(DECISIONS_VERSION, "1.3.0", "1.3.0"),
+			(REQUESTS_VERSION, "1.3.0", "1.3.0"),
+			(MODULAR_GUIDE_VERSION, "1.3.0", "1.3.0"),
 			(VERSION, "1.3.0", "1.3.0"),
 		] {
 			let [_, mut agent] = definitions_for_version(node, version).unwrap();
@@ -660,13 +753,27 @@ mod tests {
 	#[test]
 	fn the_conducting_guide_thread_example_validates() {
 		let [discovery, _] = definitions_for_version("aidash://test", DISCOVERY_VERSION).unwrap();
-		let [guide, _] = definitions("aidash://test").unwrap();
+		let [requests, _] = definitions_for_version("aidash://test", REQUESTS_VERSION).unwrap();
+		let [current, _] = definitions("aidash://test").unwrap();
+		let current_combined = format!(
+			"{}\n{}",
+			current.config["instructions"].as_str().unwrap(),
+			current.config["files"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|file| file["path"] == "references/back-pass-examples.md")
+				.unwrap()["content"]
+				.as_str()
+				.unwrap()
+		);
 		for (guide_text, expected_count) in [
 			(include_str!("conducting-guide-0.1.6.txt"), 4),
 			(include_str!("conducting-guide-0.1.7.txt"), 4),
 			(discovery.config["instructions"].as_str().unwrap(), 4),
-			(guide.config["instructions"].as_str().unwrap(), 5),
+			(requests.config["instructions"].as_str().unwrap(), 5),
 			(include_str!("conducting-guide-0.1.10.txt"), 5),
+			(current_combined.as_str(), 5),
 		] {
 			let examples: Vec<_> = guide_text
 				.split("```json\n")
@@ -731,8 +838,33 @@ mod tests {
 		let [decisions, decisions_agent] =
 			definitions_for_version(node, DECISIONS_VERSION).unwrap();
 		assert_eq!(decisions.version, "0.1.16");
+		let [requests, requests_agent] = definitions_for_version(node, REQUESTS_VERSION).unwrap();
+		assert_eq!(requests.version, "0.1.17");
+		let [modular, modular_agent] =
+			definitions_for_version(node, MODULAR_GUIDE_VERSION).unwrap();
+		assert_eq!(modular.version, "0.1.18");
 		let [current, current_agent] = definitions(node).unwrap();
-		assert_eq!(current.version, "0.1.17");
+		assert_eq!(current.version, "0.1.19");
+		let current_wq_ref = current.config["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|file| file["path"] == "references/work-queue-acceptance.md")
+			.unwrap()["content"]
+			.as_str()
+			.unwrap();
+		assert!(current_wq_ref.contains("queue_delivery_ask"));
+		assert!(!current_wq_ref.contains("optional `require_evidence`"));
+		let modular_wq_ref = modular.config["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|file| file["path"] == "references/work-queue-acceptance.md")
+			.unwrap()["content"]
+			.as_str()
+			.unwrap();
+		assert!(modular_wq_ref.contains("optional `require_evidence`"));
+		assert_eq!(modular_agent.version, "0.1.18");
 		let [breaker_hold, breaker_hold_agent] =
 			definitions_for_version(node, BREAKER_HOLD_VERSION).unwrap();
 		assert_eq!(breaker_hold.version, "0.1.15");
@@ -747,10 +879,6 @@ mod tests {
 		// 0.1.16 adds the decisions about taints and Pilot Gates.
 		let mut expected = breaker_hold_agent.config.clone();
 		expected["bindings"][0]["target"]["version"] = json!(DECISIONS_VERSION);
-		for budget in ["schema_bytes", "skill_bytes"] {
-			assert_eq!(expected["exposure"][budget], 56_000, "{budget}");
-			expected["exposure"][budget] = json!(60_000);
-		}
 		for name in DECISION_TOOLS {
 			expected["bindings"].as_array_mut().unwrap().push(json!({
 				"kind":"tool","target":QualifiedRef::builtin(node, name),
@@ -766,12 +894,11 @@ mod tests {
 				include_str!("conducting-invalid-inputs.md")
 			)
 		);
-		// The current release answers Conductor Requests (ADR 0240): the change
+		// 0.1.17 answers Conductor Requests (ADR 0240): the change
 		// tools take `resolves`, a rejection takes its reason, and its
 		// human_request can name a lost call.
 		let mut expected = decisions_agent.config.clone();
-		expected["bindings"][0]["target"]["version"] = json!(VERSION);
-		expected["exposure"]["schema_bytes"] = json!(62_000);
+		expected["bindings"][0]["target"]["version"] = json!(REQUESTS_VERSION);
 		for binding in expected["bindings"].as_array_mut().unwrap() {
 			let changed = match binding["alias"].as_str() {
 				Some("topology_apply") => "1.5.0",
@@ -792,18 +919,103 @@ mod tests {
 				"kind":"tool","target":target,"alias":name,"exposure":"eager"
 			}));
 		}
-		assert_eq!(current_agent.config, expected);
+		assert_eq!(requests_agent.config, expected);
 		assert_eq!(
-			current.config["instructions"].as_str().unwrap(),
+			requests.config["instructions"].as_str().unwrap(),
 			format!(
 				"{}{}",
 				decisions.config["instructions"].as_str().unwrap(),
 				include_str!("conducting-requests.md")
 			)
 		);
+		// 0.1.18 combines the modular Conducting guide and deferred rare tools
+		// (ADR 0268) with Fold Verification tool upgrades (ADR 0271).
+		let mut expected_modular = requests_agent.config.clone();
+		for operation in [
+			"task_plan_reject",
+			"task_plan_confirm",
+			"task_plan_observe",
+			"queue_wave_read",
+			"queue_resume",
+			"team_stop",
+			"playbook_draft",
+		] {
+			assert!(
+				modular_agent.config["bindings"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.any(|binding| binding["alias"] == operation
+						&& binding["exposure"] == "deferred"),
+				"{operation}"
+			);
+		}
+		expected_modular["bindings"][0]["target"]["version"] = json!(MODULAR_GUIDE_VERSION);
+		for binding in expected_modular["bindings"].as_array_mut().unwrap() {
+			if matches!(
+				binding["alias"].as_str(),
+				Some("task_plan_apply" | "topology_check")
+			) {
+				binding["target"]["version"] = json!("1.5.0");
+			}
+			if let Some(alias) = binding["alias"].as_str()
+				&& DEFERRED_TOOLS.contains(&alias)
+			{
+				binding["exposure"] = json!("deferred");
+			}
+		}
+		assert_eq!(modular_agent.config, expected_modular);
+		assert_eq!(
+			modular.config["instructions"],
+			include_str!("conducting-guide-core.md")
+		);
+		// 0.1.19 lets a Topology hold Duties (ADR 0266).
+		let mut expected_current = modular_agent.config.clone();
+		expected_current["bindings"][0]["target"]["version"] = json!(VERSION);
+		for binding in expected_current["bindings"].as_array_mut().unwrap() {
+			if matches!(
+				binding["alias"].as_str(),
+				Some("task_plan_apply" | "topology_check")
+			) {
+				assert_eq!(binding["target"]["version"], "1.5.0");
+				binding["target"]["version"] = json!("1.6.0");
+			}
+		}
+		assert_eq!(current_agent.config, expected_current);
+		assert_eq!(
+			current.config["instructions"].as_str().unwrap(),
+			format!(
+				"{}\n{}",
+				include_str!("conducting-guide-core.md"),
+				include_str!("conducting-duties.md")
+			)
+		);
+		let files: Vec<_> = current.config["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|file| file["path"].as_str().unwrap())
+			.collect();
+		assert_eq!(
+			files,
+			[
+				"references/topology-migration.md",
+				"references/breaker-hold.md",
+				"references/work-queue-acceptance.md",
+				"references/graph-view-edits.md",
+				"references/back-pass-examples.md",
+			]
+		);
+		let core_text = current.config["instructions"].as_str().unwrap();
+		assert!(core_text.len() >= 8_000 && core_text.len() <= 16_384);
+		assert!(core_text.contains("Apply the split gate before adding multiple Participants"));
+		assert!(core_text.contains("When any answer is no, use a single-Participant `one` team"));
+		assert!(core_text.contains("five-part Goal brief"));
+		assert!(core_text.contains("fold_verification"));
 		// Each Conductor has exactly one human_request, in its required seat.
 		for (agent, version) in [
 			(&decisions_agent, "1.1.0"),
+			(&requests_agent, LOST_CALL_HUMAN_REQUEST),
 			(&current_agent, LOST_CALL_HUMAN_REQUEST),
 		] {
 			let bindings = agent.normalized_bindings(node).unwrap();
@@ -849,7 +1061,7 @@ mod tests {
 				.strip_suffix(include_str!("conducting-request-research.md")),
 			Some(include_str!("conducting-guide-0.1.5.txt"))
 		);
-		let instructions = current.config["instructions"].as_str().unwrap();
+		let instructions = requests.config["instructions"].as_str().unwrap();
 		assert!(instructions.contains("`playbook_search`"));
 		assert!(instructions.contains("`playbook_draft`"));
 		assert!(instructions.contains("`source.manifest_path`"));
@@ -896,6 +1108,7 @@ mod tests {
 			(settlement, settlement_agent),
 			(breaker_hold, breaker_hold_agent),
 			(decisions, decisions_agent),
+			(requests, requests_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(

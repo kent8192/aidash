@@ -42,7 +42,7 @@ impl<'a> Recipient<'a> {
 			));
 		}
 
-		// Take the loan before any online checks. A cancelled future must
+		// The owner already checked upstream. A cancelled local recheck must
 		// restore the executor and prevent the owner from committing a prefix.
 		let snapshot = Authorization::load(tx, &identity.tenant).await?;
 		let (mut reader, retire, same_credential) = match self {
@@ -114,12 +114,13 @@ impl<'a> Recipient<'a> {
 /// Disablement also touches Runs in other Tenants. Never start that work
 /// while the pass can still hold the Identity or a recipient Run.
 pub(super) async fn retire_bindings<T>(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	retire: BTreeSet<Uuid>,
 	mut result: Result<T>,
 ) -> Result<T> {
 	for id in retire {
-		if let Err(error) = SubjectIdentity::retire_binding(&store.pool, id).await {
+		if let Err(error) = SubjectIdentity::retire_binding(outside, &store.pool, id).await {
 			if result.is_ok() {
 				result = Err(error);
 			} else {

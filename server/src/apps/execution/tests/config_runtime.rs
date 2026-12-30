@@ -1,9 +1,3 @@
-#[rstest::rstest]
-fn oidc_public_origin_uses_canonical_origin_serialization() {
-	let origin = reqwest::Url::parse("https://example.com:443/").unwrap();
-	assert_eq!(origin.origin().ascii_serialization(), "https://example.com");
-}
-
 /// A coordinator derives the same seed for the same manifest, so a
 /// resubmission after a crash matches the preflights it already sent; another
 /// Deployment's key, or another manifest, derives another (ADR 0151).

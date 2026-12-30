@@ -4,13 +4,24 @@ use aidash_domain::RunPhase;
 use aidash_domain::conductor_request::{
 	ConductorRequestId, ConductorRequestKind, ItemScope, RequestStage,
 };
+use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
 use aidash_domain::topology::team::Notice;
+use topology::{
+	EvidenceRequirement, EvidenceSource,
+	work_queue::execution::{
+		FirstReading, ItemExecution, ItemParticipantStatus, ItemSource, PreservedOrigins,
+	},
+};
 
 const ACTIVE: AdmissionPolicy = AdmissionPolicy {
 	conductor_requests: true,
+	image_hold_recovery: true,
+	journal_outer_edges: false,
 };
 const PHASE_ONE: AdmissionPolicy = AdmissionPolicy {
 	conductor_requests: false,
+	image_hold_recovery: false,
+	journal_outer_edges: false,
 };
 
 fn rid(key: &str) -> ConductorRequestId {
@@ -735,6 +746,29 @@ fn a_held_participant_keeps_its_requests_open_and_opens_no_more() {
 	replays(&events, &state);
 }
 
+fn item_progress(revision: u64, exec: &ItemExecution) -> Change {
+	Change::ItemsAdvanced(Box::new(ItemProgress {
+		revision,
+		queues: BTreeMap::from([(
+			"q".into(),
+			QueueProgress {
+				executions: BTreeMap::from([(
+					"0".into(),
+					ItemExecutionProgress::from_execution(exec),
+				)]),
+				..Default::default()
+			},
+		)]),
+		work: None,
+		draining: None,
+	}))
+}
+
+fn reapply_topology(state: &mut State, events: &mut Vec<Event>) {
+	let applied = state.topology.as_deref().unwrap().clone();
+	events.push(accept(state, Change::TopologyApplied(Box::new(applied))));
+}
+
 fn migrate(attempt: u32, task: Uuid) -> Change {
 	Change::ItemMigrated {
 		queue: "q".into(),
@@ -747,9 +781,7 @@ fn migrate(attempt: u32, task: Uuid) -> Change {
 
 #[test]
 fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
-	use topology::work_queue::execution::{
-		ItemExecution, ItemParticipantStatus, OpenRequest, OpenRequestKind,
-	};
+	use topology::work_queue::execution::{OpenRequest, OpenRequestKind};
 	let (mut state, mut events) = setup(1);
 	events.push(accept(&mut state, dispatch(0)));
 	let seat_task = Uuid::from_u128(0xd0);
@@ -770,24 +802,7 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 		files: None,
 	});
 	let revision = state.revision;
-	events.push(accept(
-		&mut state,
-		Change::ItemsAdvanced(Box::new(ItemProgress {
-			revision,
-			queues: BTreeMap::from([(
-				"q".into(),
-				QueueProgress {
-					executions: BTreeMap::from([(
-						"0".into(),
-						ItemExecutionProgress::from_execution(&exec),
-					)]),
-					..Default::default()
-				},
-			)]),
-			work: None,
-			draining: None,
-		})),
-	));
+	admitted(&mut state, &mut events, item_progress(revision, &exec));
 	let (event, _, refusal) = send(
 		&mut state,
 		ask_in("d", "q1", item(1)),
@@ -797,11 +812,7 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 	assert_eq!(refusal, None);
 	events.push(event);
 	// The running item keeps the revision it started on.
-	let applied = state.topology.as_deref().unwrap().clone();
-	events.push(accept(
-		&mut state,
-		Change::TopologyApplied(Box::new(applied)),
-	));
+	reapply_topology(&mut state, &mut events);
 	let pin = state.queues["q"].executions["0"].pinned().unwrap();
 	assert_eq!((pin.item_task_id, pin.revision), (task(0, 1), revision));
 	let successor = Uuid::from_u128(0x5ec);
@@ -916,7 +927,6 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 
 #[test]
 fn a_rebound_item_seat_keeps_its_requests_under_the_new_task() {
-	use topology::work_queue::execution::ItemParticipantStatus;
 	let (mut state, mut events) = setup(1);
 	events.push(accept(&mut state, dispatch(0)));
 	let mut current = Uuid::from_u128(0xd0);
@@ -1024,5 +1034,777 @@ fn a_send_hold_inside_one_item_leaves_the_same_seat_of_another_item_free() {
 	assert_eq!(refusal, None);
 	assert_eq!(event.send_hold, None);
 	events.push(event);
+	replays(&events, &state);
+}
+
+/// Reproduce old item requirements from the stored stream. The current
+/// writer must reject those exact same documents on new admission.
+fn replay_before_retirement(state: &mut State, change: Change) -> Event {
+	let cmd = command(state, change);
+	assert!(matches!(
+		decide(state, command(state, cmd.change.clone())).unwrap(),
+		Decision::Refused {
+			reason: Refusal::Invalid(_),
+			..
+		}
+	));
+	let event = Event {
+		sender_task: cmd.sender_task,
+		sequence: state.sequence + 1,
+		cause: cmd.cause,
+		dedup_key: cmd.dedup_key,
+		trace_id: cmd.trace_id,
+		at: cmd.at,
+		change: cmd.change,
+		send_hold: None,
+		additional_send_holds: vec![],
+	};
+	state.apply(&event).unwrap();
+	event
+}
+
+/// A queue with two readers. Both must park before an image hold can free the slot.
+fn reading_team() -> (State, Vec<Event>) {
+	let members = &["a", "b", "c", "d"];
+	let mut topology = queue_topology(members, "d");
+	topology["load_balancing"][0]["members"] = json!(["b", "d"]);
+	topology["threads"] = json!([
+		{"id":"a-c","participants":["a","c"],"writers":["a","c"],"ask":[["a","c"]],"pass":[],"why":"review"},
+		{"id":"a-d","participants":["a","d"],"writers":["a","d"],"ask":[],"pass":[["a","d"]],"why":"entry"},
+		{"id":"d-b","participants":["d","b"],"writers":["d","b"],"ask":[],"pass":[["d","b"]],"why":"review"},
+		{"id":"b-c","participants":["b","c"],"writers":["b","c"],"ask":[],"pass":[["b","c"]],"why":"exit"}
+	]);
+	start_team(topology, members)
+}
+
+fn independent_reading(page: u32) -> EvidenceRequirement {
+	EvidenceRequirement::IndependentReading {
+		source: EvidenceSource::Bound(
+			MediaSourceRef::drive("able-oak-abcd1234", "book.pdf").unwrap(),
+		),
+		page,
+		participants: vec!["b".into(), "d".into()],
+	}
+}
+
+fn page_requirement(path: &str, participant: &str) -> EvidenceRequirement {
+	EvidenceRequirement::PageImage {
+		source: EvidenceSource::Bound(MediaSourceRef::drive("able-oak-abcd1234", path).unwrap()),
+		page: 1,
+		participant: participant.into(),
+	}
+}
+
+fn enqueue_with_evidence(count: usize, requirements: Vec<EvidenceRequirement>) -> Change {
+	let mut add = enqueue(0, count);
+	let Change::Enqueued { items, .. } = &mut add else {
+		unreachable!()
+	};
+	items[0].evidence_requirements.extend(requirements);
+	add
+}
+
+fn start_reading(
+	requirements: Vec<EvidenceRequirement>,
+	(b_task, b_run): (u128, u128),
+	(d_task, d_run): (u128, u128),
+) -> (State, Vec<Event>, ItemSource) {
+	let (mut state, mut events) = reading_team();
+	events.push(replay_before_retirement(
+		&mut state,
+		enqueue_with_evidence(1, requirements),
+	));
+	events.push(accept(&mut state, dispatch(0)));
+	let origin = ItemSource {
+		task: Uuid::from_u128(b_task),
+		run: Uuid::from_u128(b_run),
+		attempt: 1,
+	};
+	events.push(accept(&mut state, bind_seat("b", origin.task, origin.run)));
+	events.push(accept(
+		&mut state,
+		bind_seat("d", Uuid::from_u128(d_task), Uuid::from_u128(d_run)),
+	));
+	(state, events, origin)
+}
+
+fn bind_second_attempt(
+	state: &mut State,
+	events: &mut Vec<Event>,
+	b: (u128, u128),
+	d: (u128, u128),
+) -> ItemSource {
+	for (participant, (task, run)) in [("b", b), ("d", d)] {
+		events.push(accept(
+			state,
+			Change::ItemParticipantBound {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt: 2,
+				participant: participant.into(),
+				task: Uuid::from_u128(task),
+				run: Some(Uuid::from_u128(run)),
+				external_agent: None,
+			},
+		));
+	}
+	state.queues["q"].executions["0"].participants["b"]
+		.source()
+		.unwrap()
+}
+
+fn book_reading(
+	origin: &ItemSource,
+	page: u32,
+	version: &str,
+	text: impl Into<String>,
+) -> FirstReading {
+	FirstReading {
+		participant: "b".into(),
+		origin: origin.clone(),
+		image: PageImageSelection {
+			origin: PageImageOrigin::Drive {
+				node: "able-oak-abcd1234".into(),
+				path: "book.pdf".into(),
+				entry_id: Uuid::nil(),
+			},
+			source_digest: version.into(),
+			page_image: format!("png-{page}-{version}"),
+			visual: None,
+			page,
+		},
+		text: text.into(),
+	}
+}
+
+fn image_mismatch_progress(
+	revision: u64,
+	mut exec: ItemExecution,
+	attempt: u32,
+	reason: Option<String>,
+) -> Change {
+	exec.push_event(
+		"page_image_mismatch",
+		Some("d".into()),
+		None,
+		None,
+		None,
+		Some(task(0, attempt).to_string()),
+		reason,
+	);
+	item_progress(revision, &exec)
+}
+
+fn park_readers(state: &mut State, events: &mut Vec<Event>, attempt: u32) {
+	for (participant, wait_reason) in [("b", None), ("d", Some("page image mismatch".into()))] {
+		events.push(accept(
+			state,
+			Change::ItemParticipantUpdated {
+				queue: "q".into(),
+				item: "0".into(),
+				attempt,
+				participant: participant.into(),
+				status: ItemParticipantStatus::Waiting,
+				wait_reason,
+			},
+		));
+	}
+}
+
+fn judgment_hold(attempt: u32, held: bool) -> Change {
+	Change::JudgmentHold {
+		queue: "q".into(),
+		item: "0".into(),
+		task: task(0, attempt),
+		held,
+		cause: None,
+	}
+}
+
+/// Record the mismatch and both waits before the hold. A still-working
+/// sibling changes slot accounting, so that case drives each step itself.
+fn hold_for_image_mismatch(
+	state: &mut State,
+	events: &mut Vec<Event>,
+	attempt: u32,
+	exec: ItemExecution,
+	reason: Option<String>,
+) {
+	let progress = image_mismatch_progress(state.revision, exec, attempt, reason);
+	admitted(state, events, progress);
+	park_readers(state, events, attempt);
+	admitted(state, events, judgment_hold(attempt, true));
+}
+
+#[test]
+fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
+	let (mut state, mut events) = setup(0);
+	let add = enqueue_with_evidence(1, vec![page_requirement("book.pdf", "d")]);
+	events.push(replay_before_retirement(&mut state, add));
+	events.push(accept(&mut state, dispatch(0)));
+	let exec = state.queues["q"].executions["0"].clone();
+	let progress = image_mismatch_progress(state.revision, exec, 1, None);
+	admitted(&mut state, &mut events, progress);
+	let hold = |held| judgment_hold(1, held);
+	admitted(&mut state, &mut events, hold(true));
+	let q = &state.queues["q"];
+	assert_eq!(q.executions["0"].held_image_reader.as_deref(), Some("d"));
+	let mut cutover = state.clone();
+	accept(&mut cutover, Change::EvidenceGatesRetired);
+	let after = &cutover.queues["q"];
+	assert!(!after.state.items["0"].judgment_hold);
+	assert!(after.executions["0"].held_image_reader.is_none());
+	assert!(after.executions["0"].evidence_requirements().is_empty());
+	assert_eq!(after.executions["0"].judge_not_yet_attempts, 0);
+	assert_eq!(q.state.running_count(), 0);
+	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
+	assert_eq!(
+		refused(&mut state, &mut events, hold(false)),
+		Refusal::StaleHolder
+	);
+	let successor = task(0, 2);
+	assert_eq!(
+		refused(&mut state, &mut events, migrate(1, successor)),
+		Refusal::StaleHolder
+	);
+	reapply_topology(&mut state, &mut events);
+	admitted(&mut state, &mut events, migrate(1, successor));
+	let q = &state.queues["q"];
+	assert_eq!(q.state.running_count(), 1);
+	assert_eq!(q.state.items["0"].child_task_id, Some(successor));
+	assert!(!q.state.items["0"].judgment_hold);
+	assert_eq!(q.executions["0"].judgment_hold_cause, None);
+	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
+	replays(&events, &state);
+}
+
+#[test]
+fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() {
+	let (mut state, mut events) = reading_team();
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	let add = enqueue_with_evidence(2, vec![independent_reading(1)]);
+	events.push(replay_before_retirement(&mut state, add));
+	events.push(accept(&mut state, dispatch(0)));
+	let sibling_task = Uuid::from_u128(0xa10);
+	let sibling_run = Uuid::from_u128(0xa11);
+	let reader_task = Uuid::from_u128(0xd10);
+	let reader_run = Uuid::from_u128(0xd11);
+	events.push(accept(
+		&mut state,
+		bind_seat("b", sibling_task, sibling_run),
+	));
+	events.push(accept(&mut state, bind_seat("d", reader_task, reader_run)));
+	events.push(accept(
+		&mut state,
+		Change::ItemParticipantUpdated {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			participant: "d".into(),
+			status: ItemParticipantStatus::Waiting,
+			wait_reason: Some("page image mismatch".into()),
+		},
+	));
+	let exec = state.queues["q"].executions["0"].clone();
+	let progress = image_mismatch_progress(state.revision, exec, 1, None);
+	admitted(&mut state, &mut events, progress);
+	admitted(&mut state, &mut events, judgment_hold(1, true));
+	// Sibling "b" is still Working, so item "0" keeps its slot and item "1" cannot start.
+	let q = &state.queues["q"];
+	assert!(q.state.items["0"].keeps_slot);
+	assert_eq!(q.state.running_count(), 1);
+	assert!(matches!(
+		refused(&mut state, &mut events, dispatch(1)),
+		Refusal::Invalid(_)
+	));
+
+	// Once sibling "b" parks, the slot is safely released and item "1" can take it.
+	events.push(accept(
+		&mut state,
+		Change::ItemParticipantUpdated {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			participant: "b".into(),
+			status: ItemParticipantStatus::Waiting,
+			wait_reason: None,
+		},
+	));
+	let q = &state.queues["q"];
+	assert!(!q.state.items["0"].keeps_slot);
+	assert_eq!(q.state.running_count(), 0);
+	events.push(accept(&mut state, dispatch(1)));
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+
+	// While item "1" occupies the single slot, migrating held item "0" cannot double-admit.
+	reapply_topology(&mut state, &mut events);
+	let successor = task(0, 2);
+	assert_eq!(
+		refused(&mut state, &mut events, migrate(1, successor)),
+		Refusal::StaleHolder
+	);
+
+	// After item "1" settles, item "0" readmits cleanly as the sole running item.
+	events.push(accept(&mut state, settle(1, task(1, 1), done())));
+	assert_eq!(state.queues["q"].state.running_count(), 0);
+	admitted(&mut state, &mut events, migrate(1, successor));
+	let q = &state.queues["q"];
+	assert_eq!(q.state.running_count(), 1);
+	assert_eq!(q.state.items["0"].child_task_id, Some(successor));
+	assert!(!q.state.items["0"].judgment_hold);
+	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
+	replays(&events, &state);
+}
+
+#[test]
+fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
+	let first_b = (0xb10, 0xb11);
+	let (mut state, mut events, orig_b) = start_reading(
+		vec![independent_reading(1), independent_reading(2)],
+		first_b,
+		(0xd10, 0xd11),
+	);
+	// Attempt 1: seat "b" commits v1 pages 1 and 2, while seat "d" hits a MediaRoute hold.
+	let mut exec = state.queues["q"].executions["0"].clone();
+	for page in [1, 2] {
+		exec.readings.push(book_reading(
+			&orig_b,
+			page,
+			"v1",
+			format!("b v1 page {page}"),
+		));
+	}
+	hold_for_image_mismatch(&mut state, &mut events, 1, exec, None);
+	// First image recovery: attempt 1 -> attempt 2 preserves (task(0, 1), orig_b).
+	reapply_topology(&mut state, &mut events);
+	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
+	assert!(
+		state.queues["q"].executions["0"].preserved_readers["b"].contains_source(&orig_b),
+		"first recovery must preserve attempt-1 reader origin"
+	);
+
+	// Attempt 2: page 1 is withdrawn and re-read on succ_b while orig_b's page 2 stays;
+	// then seat "d" hits a second MediaRoute hold.
+	let second_b = (0xb20, 0xb21);
+	let succ_b = bind_second_attempt(&mut state, &mut events, second_b, (0xd20, 0xd21));
+	let mut exec = state.queues["q"].executions["0"].clone();
+	exec.readings
+		.retain(|r| !(r.participant == "b" && r.image.page == 1));
+	exec.readings
+		.push(book_reading(&succ_b, 1, "v2", "b v2 page 1"));
+	hold_for_image_mismatch(&mut state, &mut events, 2, exec, None);
+	// Second image recovery: attempt 2 -> attempt 3 must retain BOTH orig_b and succ_b.
+	reapply_topology(&mut state, &mut events);
+	admitted(&mut state, &mut events, migrate(2, task(0, 3)));
+	let exec = &state.queues["q"].executions["0"];
+	let origins = &exec.preserved_readers["b"];
+	assert_eq!(
+		origins.len(),
+		2,
+		"both historical origins must stay: {origins:?}"
+	);
+	assert!(origins.contains_source(&orig_b));
+	assert!(origins.contains_source(&succ_b));
+	let orig_b_run = Uuid::from_u128(first_b.1);
+	let succ_b_run = Uuid::from_u128(second_b.1);
+	assert!(origins.contains_run(orig_b_run));
+	assert!(origins.contains_run(succ_b_run));
+	assert!(exec.reading_source("b", &orig_b));
+	assert!(exec.reading_source("b", &succ_b));
+	assert_eq!(exec.readings.len(), 2);
+
+	// Legacy single-entry persisted tuples must still deserialize cleanly.
+	let legacy_json = serde_json::to_string(&(task(0, 1), orig_b.clone())).unwrap();
+	let decoded: PreservedOrigins = serde_json::from_str(&legacy_json).unwrap();
+	assert_eq!(decoded, PreservedOrigins(vec![(task(0, 1), orig_b)]));
+	replays(&events, &state);
+}
+
+#[test]
+fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
+	let (mut state, mut events, orig_b) =
+		start_reading(vec![independent_reading(1)], (0xb30, 0xb31), (0xd30, 0xd31));
+	let mut exec = state.queues["q"].executions["0"].clone();
+	exec.readings
+		.push(book_reading(&orig_b, 1, "v1", "b v1 page 1"));
+	hold_for_image_mismatch(&mut state, &mut events, 1, exec, None);
+	// Successor revision adds a second IndependentReading page for ["b", "d"].
+	// "b" already satisfied attempt 1's requirements, so its page-1 receipt and
+	// provenance must be preserved instead of wiped by prepare_image_recovery.
+	let mut applied = state.topology.as_deref().unwrap().clone();
+	applied.document.load_balancing[0]
+		.evidence_requirements
+		.push(independent_reading(2));
+	events.push(replay_before_retirement(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
+	let exec = &state.queues["q"].executions["0"];
+	assert_eq!(exec.evidence_requirements().len(), 2);
+	assert!(exec.preserved_readers["b"].contains_source(&orig_b));
+	assert!(exec.reading_source("b", &orig_b));
+	assert_eq!(exec.readings.len(), 1);
+	assert_eq!(exec.readings[0].image.page, 1);
+	replays(&events, &state);
+}
+
+#[test]
+fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requirement() {
+	// Attempt 1 requires a PageImage only from "d"; "b" has no prior image requirement.
+	let (mut state, mut events, orig_b) = start_reading(
+		vec![page_requirement("book.pdf", "d")],
+		(0xb50, 0xb51),
+		(0xd50, 0xd51),
+	);
+	let exec = state.queues["q"].executions["0"].clone();
+	hold_for_image_mismatch(
+		&mut state,
+		&mut events,
+		1,
+		exec,
+		Some("d cannot read page images".into()),
+	);
+	// Repaired revision adds a PageImage requirement for finished seat "b".
+	// Even though "b" had no prior image requirement, prepare_image_recovery must
+	// preserve "b"'s original binding before release_seats_for_migration clears it.
+	let mut applied = state.topology.as_deref().unwrap().clone();
+	applied.document.load_balancing[0]
+		.evidence_requirements
+		.push(page_requirement("book.pdf", "b"));
+	events.push(replay_before_retirement(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
+	let exec = &state.queues["q"].executions["0"];
+	assert_eq!(exec.evidence_requirements().len(), 2);
+	assert!(
+		exec.preserved_readers
+			.get("b")
+			.is_some_and(|origins| origins.contains_source(&orig_b)),
+		"newly required PageImage seat 'b' must preserve its attempt-1 provenance: {:?}",
+		exec.preserved_readers
+	);
+	replays(&events, &state);
+}
+
+#[test]
+fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
+	let (mut state, mut events, orig_b) =
+		start_reading(vec![independent_reading(1)], (0xb40, 0xb41), (0xd40, 0xd41));
+	let mut exec = state.queues["q"].executions["0"].clone();
+	exec.readings
+		.push(book_reading(&orig_b, 1, "v1", "b v1 page 1"));
+	let phase_one_writer = AdmissionPolicy {
+		conductor_requests: true,
+		image_hold_recovery: false,
+		journal_outer_edges: false,
+	};
+
+	// Phase-1 wire compatibility proof before ANY image-hold event is written:
+	// 1. Persisted default RecoveryState omits `queue_hold_fenced` completely so
+	//    base `678dddc5`'s `#[serde(deny_unknown_fields)]` RecoveryState can
+	//    deserialize it, whereas setting `queue_hold_fenced = true` emits the key.
+	let phase_one_recovery = serde_json::to_value(aidash_domain::RecoveryState::default()).unwrap();
+	assert!(
+		phase_one_recovery.get("queue_hold_fenced").is_none(),
+		"phase-1 RecoveryState must omit queue_hold_fenced: {phase_one_recovery}"
+	);
+	let phase_two_recovery = serde_json::to_value(aidash_domain::RecoveryState {
+		queue_hold_fenced: true,
+		..Default::default()
+	})
+	.unwrap();
+	assert_eq!(phase_two_recovery["queue_hold_fenced"], json!(true));
+	// 2. Phase-1 Journal stream bytes contain zero `page_image_mismatch`,
+	//    `held_image_reader`, or `preserved_readers`, and replay cleanly on `fold`.
+	let pre_hold_bytes = serde_json::to_vec(&events).unwrap();
+	let pre_hold_text = std::str::from_utf8(&pre_hold_bytes).unwrap();
+	assert!(!pre_hold_text.contains("page_image_mismatch"));
+	let decoded_pre_hold: Vec<Event> = serde_json::from_slice(&pre_hold_bytes).unwrap();
+	let replayed_pre_hold = fold(&decoded_pre_hold).unwrap();
+	assert!(
+		replayed_pre_hold.queues["q"].executions["0"]
+			.held_image_reader
+			.is_none()
+	);
+	assert!(
+		replayed_pre_hold.queues["q"].executions["0"]
+			.preserved_readers
+			.is_empty()
+	);
+	let pre_hold_exec_json =
+		serde_json::to_value(&replayed_pre_hold.queues["q"].executions["0"]).unwrap();
+	assert!(pre_hold_exec_json.get("held_image_reader").is_none());
+	assert!(pre_hold_exec_json.get("preserved_readers").is_none());
+
+	// Phase-1 writer (image_hold_recovery = false) must refuse emitting
+	// `ItemsAdvanced(page_image_mismatch)` before any JudgmentHold or Migration.
+	let mismatch_progress = image_mismatch_progress(state.revision, exec, 1, None);
+	let (refused_progress, _, progress_refusal) = send(
+		&mut state,
+		mismatch_progress.clone(),
+		Some(None),
+		phase_one_writer,
+	);
+	assert!(
+		matches!(progress_refusal, Some(Refusal::Invalid(_))),
+		"phase-1 policy must refuse page_image_mismatch progress: {progress_refusal:?}"
+	);
+	events.push(refused_progress);
+
+	// Phase-2 admits `ItemsAdvanced(page_image_mismatch)`.
+	admitted(&mut state, &mut events, mismatch_progress);
+	park_readers(&mut state, &mut events, 1);
+
+	// Phase-1 writer must also refuse `JudgmentHold(true)` for a `page_image_mismatch` item.
+	let hold_change = judgment_hold(1, true);
+	let (refused_hold, _, hold_refusal) = send(
+		&mut state,
+		hold_change.clone(),
+		Some(None),
+		phase_one_writer,
+	);
+	assert!(
+		matches!(hold_refusal, Some(Refusal::Invalid(_))),
+		"phase-1 policy must refuse image-mismatch JudgmentHold: {hold_refusal:?}"
+	);
+	events.push(refused_hold);
+
+	// Phase-2 admits `JudgmentHold(true)` and successor TopologyApplied.
+	admitted(&mut state, &mut events, hold_change);
+	reapply_topology(&mut state, &mut events);
+
+	// Golden event bytes after image hold and before recovery migration:
+	let pre_recovery_bytes = serde_json::to_vec(&events).unwrap();
+	let decoded_held: Vec<Event> = serde_json::from_slice(&pre_recovery_bytes).unwrap();
+	let replayed_held = fold(&decoded_held).unwrap();
+	assert!(replayed_held.queues["q"].state.items["0"].judgment_hold);
+	assert_eq!(
+		replayed_held.queues["q"].executions["0"]
+			.held_image_reader
+			.as_deref(),
+		Some("d")
+	);
+	assert!(
+		replayed_held.queues["q"].executions["0"]
+			.preserved_readers
+			.is_empty()
+	);
+
+	// Phase-1 writer must also refuse held-item `ItemMigrated`.
+	let (refused_event, _, refusal) = send(
+		&mut state,
+		migrate(1, task(0, 2)),
+		Some(None),
+		phase_one_writer,
+	);
+	assert!(
+		matches!(refusal, Some(Refusal::Invalid(_))),
+		"phase-1 policy must refuse held-item migration: {refusal:?}"
+	);
+	events.push(refused_event);
+	assert!(state.queues["q"].state.items["0"].judgment_hold);
+	assert!(
+		state.queues["q"].executions["0"]
+			.preserved_readers
+			.is_empty()
+	);
+
+	// Phase-2 admission policy (image_hold_recovery = true) admits the held-item
+	// migration; capture golden event bytes and verify wire schema and replay.
+	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
+	let migrated_wire = serde_json::to_value(events.last().unwrap()).unwrap();
+	let migrated_obj = migrated_wire["change"]["item_migrated"]
+		.as_object()
+		.expect("ItemMigrated wire payload must keep pre-existing externally-tagged shape");
+	assert_eq!(migrated_obj["queue"], "q");
+	assert_eq!(migrated_obj["item"], "0");
+	assert_eq!(migrated_obj["attempt"], 1);
+	assert_eq!(
+		migrated_obj.len(),
+		5,
+		"ItemMigrated wire payload must contain only pre-existing fields: {migrated_obj:?}"
+	);
+	let post_recovery_bytes = serde_json::to_vec(&events).unwrap();
+	let decoded_new: Vec<Event> = serde_json::from_slice(&post_recovery_bytes).unwrap();
+	let replayed_new = fold(&decoded_new).unwrap();
+	assert_eq!(replayed_new.queues["q"].state.running_count(), 1);
+	assert!(!replayed_new.queues["q"].state.items["0"].judgment_hold);
+	assert!(
+		replayed_new.queues["q"].executions["0"].preserved_readers["b"].contains_source(&orig_b)
+	);
+
+	// Rollback policy: after flipping the writer gate back to false, upgraded
+	// readers continue replaying committed phase-2 streams while refusing any
+	// new `page_image_mismatch` progress, image JudgmentHold, or held migration.
+	let mut rolled_back = replayed_new;
+	let exec = rolled_back.queues["q"].executions["0"].clone();
+	let second_mismatch = image_mismatch_progress(rolled_back.revision, exec, 2, None);
+	let (_, _, rolled_back_mismatch) = send(
+		&mut rolled_back,
+		second_mismatch.clone(),
+		Some(None),
+		phase_one_writer,
+	);
+	assert!(matches!(rolled_back_mismatch, Some(Refusal::Invalid(_))));
+	// Even if a second hold was admitted before rollback, phase-1 still refuses migrating it.
+	let (_, _, r1) = send(&mut rolled_back, second_mismatch, Some(None), ACTIVE);
+	assert_eq!(r1, None);
+	let (_, _, r2) = send(&mut rolled_back, judgment_hold(2, true), Some(None), ACTIVE);
+	assert_eq!(r2, None);
+	let applied = rolled_back.topology.as_deref().unwrap().clone();
+	accept(&mut rolled_back, Change::TopologyApplied(Box::new(applied)));
+	let (_, _, rolled_back_refusal) = send(
+		&mut rolled_back,
+		migrate(2, task(0, 3)),
+		Some(None),
+		phase_one_writer,
+	);
+	assert!(matches!(rolled_back_refusal, Some(Refusal::Invalid(_))));
+}
+
+#[test]
+fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pages() {
+	let (mut state, mut events, orig_b) = start_reading(
+		vec![independent_reading(1), independent_reading(2)],
+		(0xb50, 0xb51),
+		(0xd50, 0xd51),
+	);
+	// Attempt 1: b commits p1 + p2 on orig_b; d holds -> migrate to attempt 2.
+	let mut exec = state.queues["q"].executions["0"].clone();
+	for page in [1, 2] {
+		exec.readings.push(book_reading(
+			&orig_b,
+			page,
+			"v1",
+			format!("b v1 page {page}"),
+		));
+	}
+	hold_for_image_mismatch(&mut state, &mut events, 1, exec, None);
+	reapply_topology(&mut state, &mut events);
+	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
+
+	// Attempt 2: valid_b re-reads p2(v2), while orig_b's p1(v1) is later withdrawn
+	// (simulating revocation of orig_b) before attempt-3 recovery migration.
+	let valid_b = bind_second_attempt(&mut state, &mut events, (0xb60, 0xb61), (0xd60, 0xd61));
+	let mut exec = state.queues["q"].executions["0"].clone();
+	// Withdraw revoked orig_b's p1 while keeping valid_b's p2.
+	exec.readings.retain(|r| r.participant != "b");
+	exec.readings
+		.push(book_reading(&valid_b, 2, "v2", "b v2 page 2"));
+	hold_for_image_mismatch(&mut state, &mut events, 2, exec, None);
+	reapply_topology(&mut state, &mut events);
+	admitted(&mut state, &mut events, migrate(2, task(0, 3)));
+
+	// Revoked orig_b must be pruned from preserved_readers, while valid_b (p2) stays intact.
+	let exec = &state.queues["q"].executions["0"];
+	let origins = &exec.preserved_readers["b"];
+	assert_eq!(
+		origins.len(),
+		1,
+		"revoked origin must be pruned: {origins:?}"
+	);
+	assert!(!origins.contains_source(&orig_b));
+	assert!(origins.contains_source(&valid_b));
+	assert!(!exec.reading_source("b", &orig_b));
+	assert!(exec.reading_source("b", &valid_b));
+	assert_eq!(exec.readings.len(), 1);
+	assert_eq!(exec.readings[0].image.page, 2);
+	replays(&events, &state);
+}
+
+#[test]
+fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery() {
+	let (mut state, mut events, b0) = start_reading(
+		vec![
+			page_requirement("standalone.pdf", "b"),
+			independent_reading(1),
+			independent_reading(2),
+		],
+		(0xb70, 0xb71),
+		(0xd70, 0xd71),
+	);
+	// Attempt 1: b0 accepts standalone.pdf p1 and commits book.pdf p1 + p2; d holds.
+	let mut exec = state.queues["q"].executions["0"].clone();
+	for page in [1, 2] {
+		exec.readings
+			.push(book_reading(&b0, page, "v1", format!("b0 v1 page {page}")));
+	}
+	hold_for_image_mismatch(&mut state, &mut events, 1, exec, None);
+	reapply_topology(&mut state, &mut events);
+	admitted(&mut state, &mut events, migrate(1, task(0, 2)));
+
+	// Attempt 2: b1 commits new independent p2 while independent p1 is missing
+	// (withdrawn), and b0's separate standalone.pdf p1 view stays authorized.
+	let b1 = bind_second_attempt(&mut state, &mut events, (0xb80, 0xb81), (0xd80, 0xd81));
+	let mut exec = state.queues["q"].executions["0"].clone();
+	exec.readings.retain(|r| r.participant != "b");
+	exec.readings
+		.push(book_reading(&b1, 2, "v2", "b1 v2 page 2"));
+	hold_for_image_mismatch(&mut state, &mut events, 2, exec, None);
+	reapply_topology(&mut state, &mut events);
+	admitted(&mut state, &mut events, migrate(2, task(0, 3)));
+
+	// Both historical standalone origin b0 AND independent origin b1 must survive!
+	let exec = &state.queues["q"].executions["0"];
+	let origins = &exec.preserved_readers["b"];
+	assert_eq!(
+		origins.len(),
+		2,
+		"valid standalone image source b0 and independent source b1 must both survive: {origins:?}"
+	);
+	assert!(origins.contains_source(&b0));
+	assert!(origins.contains_source(&b1));
+	assert_eq!(exec.readings.len(), 1);
+	assert_eq!(exec.readings[0].image.page, 2);
+	replays(&events, &state);
+}
+
+#[test]
+fn ordinary_historical_judgment_hold_releases_slot_and_replays_cleanly() {
+	let (mut state, mut events) = reading_team();
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
+	events.push(accept(&mut state, enqueue(0, 2)));
+	events.push(accept(&mut state, dispatch(0)));
+	events.push(accept(
+		&mut state,
+		bind_seat("b", Uuid::from_u128(0xb90), Uuid::from_u128(0xb91)),
+	));
+	events.push(accept(
+		&mut state,
+		bind_seat("d", Uuid::from_u128(0xd90), Uuid::from_u128(0xd91)),
+	));
+	// Ordinary JudgmentHold (no page_image_mismatch -> held_image_reader is None)
+	// must keep legacy base slot-release semantics even with Working seats so
+	// historical journals created on base 678dddc5 replay cleanly under phase 1.
+	events.push(accept(&mut state, judgment_hold(1, true)));
+	let q = &state.queues["q"];
+	assert!(q.executions["0"].held_image_reader.is_none());
+	assert!(q.state.items["0"].judgment_hold);
+	assert!(!q.state.items["0"].keeps_slot);
+	assert_eq!(q.state.running_count(), 0);
+	// Item 1 dispatches immediately into the released single slot, matching base 678dddc5.
+	events.push(accept(&mut state, dispatch(1)));
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	let legacy_bytes = serde_json::to_vec(&events).unwrap();
+	let decoded: Vec<Event> = serde_json::from_slice(&legacy_bytes).unwrap();
+	let replayed = fold(&decoded).unwrap();
+	assert_eq!(replayed.queues["q"].state.running_count(), 1);
+	assert!(replayed.queues["q"].state.items["0"].judgment_hold);
+	assert!(!replayed.queues["q"].state.items["0"].keeps_slot);
 	replays(&events, &state);
 }

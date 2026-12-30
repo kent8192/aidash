@@ -1,7 +1,7 @@
 //! Adaptive Task Layer storage (ADR 0210). Decisions are durable before a
 //! request crosses the Runner boundary. Neither polling nor PVC growth holds
 //! the Space lock, so lease renewal and command completion can still run.
-use super::*;
+use super::{boot_patch::BootPatch, *};
 use crate::database::native::Transaction;
 use aidash_application::{
 	ports::capabilities::runner::RunnerTransport,
@@ -95,41 +95,40 @@ pub(super) fn notice(layer: &TaskLayer) -> Result<Option<String>> {
 	Ok(State::read(layer)?.notice)
 }
 
-pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Result<Option<String>> {
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?;
+pub(crate) async fn write_hold(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	task: Uuid,
+) -> Result<Option<String>> {
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskLayer::field_task_id().eq(task))
 		.filter(TaskLayer::field_has_volume().eq(true))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
 	let Some(layer) = layer else {
-		tx.commit().await?;
 		return Ok(None);
 	};
 	if !layer.storage_held {
-		tx.commit().await?;
 		return Ok(None);
 	}
 	let state = State::read(&layer)?;
 	// Only reconcile clears a hold, and it reads only leased Pods. Without one,
 	// holding would also block the placement of the replacement that can
 	// measure and release the hold. The new Pod's readings set it again.
-	let leased = !TaskPod::objects()
+	let mut pods = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
 		.filter(TaskPod::field_task_id().eq(Some(task)))
-		.filter(TaskPod::field_lease_expires_at().gt(Some(Utc::now())))
 		.limit(1)
-		.all_with_executor(&mut *tx)
+		.all_with_executor(tx)
 		.await
-		.map_err(DbError::from)?
-		.is_empty();
-	tx.commit().await?;
+		.map_err(DbError::from)?;
+	heartbeat::overlay(&mut *tx, &mut pods, &mut []).await?;
+	let leased = pods
+		.iter()
+		.any(|p| p.lease_expires_at.is_some_and(|end| end > Utc::now()));
 	Ok(leased.then(|| {
 		state
 			.notice
@@ -145,6 +144,10 @@ pub(crate) async fn pin_existing(
 	policy: &PodCapacityPolicy,
 ) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| heartbeat::seed(&mut **tx).await)
+		.await?;
 	let mut ceilings = std::collections::HashMap::new();
 	loop {
 		// One transaction per batch: a second read of the table would ask again
@@ -321,24 +324,37 @@ pub(super) struct Size {
 	pub warm: u64,
 }
 
-/// What restoring the copy `layer` selected writes to a new volume, as its
-/// Checkpoint Tree verified it (ADR 0255 §2c). `None` until that tree is ready.
-async fn verified_restore_bytes(tx: &mut Transaction, layer: &TaskLayer) -> Result<Option<i64>> {
-	if !restores_copy(layer) {
-		return Ok(None);
-	}
-	Ok(inherit::choose(tx, None, layer)
-		.await?
-		.filter(|row| {
-			row.materialization_state
-				== aidash_domain::scratch::lifecycle::MaterializationState::Ready.as_str()
-		})
-		.and_then(|row| row.restore_uncompressed_bytes))
+/// What a new volume of `layer` is filled with beyond its base.
+struct Restored {
+	/// What restoring the copy the Layer selected writes, as its Checkpoint
+	/// Tree verified it (ADR 0255 §2c). `None` until that tree is ready, and
+	/// for a Layer that restores no copy.
+	verified: Option<i64>,
+	/// What installing the patch that copy lacks writes on top.
+	patch: i64,
 }
 
-/// Whether a new volume of `layer` starts from a saved copy.
-fn restores_copy(layer: &TaskLayer) -> bool {
-	!layer.has_volume && layer.restore.is_some()
+async fn restored(tx: &mut Transaction, layer: &TaskLayer) -> Result<Restored> {
+	let copy = if !layer.has_volume && layer.restore.is_some() {
+		inherit::choose(tx, None, layer).await?
+	} else {
+		None
+	};
+	let Some(copy) = copy else {
+		return Ok(Restored {
+			verified: None,
+			patch: 0,
+		});
+	};
+	let captured = BootPatch::captured(&copy)?;
+	Ok(Restored {
+		verified: copy.restore_uncompressed_bytes.filter(|_| {
+			copy.materialization_state
+				== aidash_domain::scratch::lifecycle::MaterializationState::Ready.as_str()
+		}),
+		patch: boot_patch::lacking(layer, copy.id, captured.as_ref())?
+			.map_or(Ok(0), |patch| patch.restore_bytes())?,
+	})
 }
 
 /// The volume a placement asks for, or what it has to know first.
@@ -387,7 +403,7 @@ pub(super) async fn size(
 		history_key(tx, task).await?
 	};
 	let bytes = if let Some(row) = layer {
-		let verified = verified_restore_bytes(tx, row).await?;
+		let Restored { verified, patch } = restored(tx, row).await?;
 		let Some(saved) = verified.or(row.restore_bytes) else {
 			// A pre-migration archive without a measured footprint needs its
 			// last known allocation. Do not guess from the compressed size.
@@ -398,12 +414,7 @@ pub(super) async fn size(
 				ceiling,
 			}));
 		};
-		// A patch no Pod installed yet is written over the restored copy.
-		let saved = if restores_copy(row) {
-			saved.saturating_add(fold::uninstalled_patch_bytes(row)?)
-		} else {
-			saved
-		};
+		let saved = saved.saturating_add(patch);
 		match policy.restore(saved as u64, State::read(row)?.peak) {
 			Some(bytes) => bytes,
 			None => {

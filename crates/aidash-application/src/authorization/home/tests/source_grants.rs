@@ -88,6 +88,7 @@ impl SourceRepository {
 #[async_trait]
 impl GrantRepository for SourceRepository {
 	type Scope = SourceSession;
+	type SourceScope<'o> = SourceSession;
 	fn peer_cache(&self) -> Arc<use_case::GrantPeerCache> {
 		self.cache.clone()
 	}
@@ -99,9 +100,6 @@ impl GrantRepository for SourceRepository {
 	) -> crate::ports::federation::dependencies::Check {
 		panic!("no dependency edges in this fixture")
 	}
-	fn source_node_id(&self) -> &str {
-		"aidash://home"
-	}
 	fn source_identity(&self) -> Option<ExecutionPrincipal> {
 		HomeRepository::identity(&self.repository)
 	}
@@ -112,15 +110,27 @@ impl GrantRepository for SourceRepository {
 		);
 		crate::marketplace::installations::tests::validation()
 	}
-	async fn source_begin(&self) -> Result<SourceSession> {
+	async fn source_begin<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+	) -> Result<SourceSession> {
 		self.repository.call("source_begin");
 		Ok(self.scope())
 	}
-	async fn source_grant(&self, _: Uuid, _: &str) -> Result<Option<Grant>> {
+	async fn source_grant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: &str,
+	) -> Result<Option<Grant>> {
 		self.repository.call("source_grant");
 		Ok(self.current.clone())
 	}
-	async fn begin_grant(&self, _: &Grant) -> Result<SourceSession> {
+	async fn begin_grant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Grant,
+	) -> Result<SourceSession> {
 		self.repository.call("begin_saved");
 		if self.saved_unauthorized {
 			Err(Error::Unauthorized)
@@ -132,11 +142,17 @@ impl GrantRepository for SourceRepository {
 		&self,
 		_: &str,
 		_: &str,
-		_: &str,
-		_: &Value,
+		path: &str,
+		input: &Value,
 		_: &ExecutionPrincipal,
 	) -> Result<T> {
 		self.repository.call("source_rpc");
+		self.repository
+			.state
+			.lock()
+			.unwrap()
+			.requests
+			.push((path.into(), input.clone()));
 		if let Some(inspected) = &self.inspected {
 			return Ok(serde_json::from_value(json!(inspected))?);
 		}
@@ -182,6 +198,10 @@ impl HomeScope for SourceSession {
 			id: id.to_string(),
 			attributes,
 		}
+	}
+	async fn hold_task(&mut self, _: Uuid) -> Result<()> {
+		self.repository.call("task.hold");
+		Ok(())
 	}
 	async fn task_read(&mut self, _: Uuid) -> Result<Task> {
 		self.repository.call("task.read");
@@ -506,7 +526,7 @@ async fn invalid_preparation_never_opens_authority_or_persists(#[case] invalid: 
 		_ => panic!("unknown invalid input"),
 	}
 	assert!(
-		matches!(use_case::prepare(&repository,task().id,input).await,Err(Error::Invalid(ref text)) if text=="invalid remote grant destination or lifetime")
+		matches!(crate::OutsideTx::test_root(async |outside|use_case::prepare(outside,&repository,task().id,input).await).await,Err(Error::Invalid(ref text)) if text=="invalid remote grant destination or lifetime")
 	);
 	assert!(repository.repository.calls().is_empty());
 }
@@ -515,7 +535,7 @@ async fn invalid_preparation_never_opens_authority_or_persists(#[case] invalid: 
 async fn preparation_inherits_original_authority_before_checking_assignment() {
 	let repository = SourceRepository::new();
 	assert!(
-		matches!(use_case::prepare(&repository,task().id,input()).await,Err(Error::Conflict(ref text)) if text=="task is already assigned")
+		matches!(crate::OutsideTx::test_root(async |outside|use_case::prepare(outside,&repository,task().id,input()).await).await,Err(Error::Conflict(ref text)) if text=="task is already assigned")
 	);
 	assert_eq!(
 		repository.repository.calls(),
@@ -534,7 +554,14 @@ async fn subnode_tasks_cannot_prepare_a_remote_grant() {
 	repository.task.status = TaskStatus::Open;
 	repository.subnode_thread = true;
 	assert!(matches!(
-		use_case::prepare(&repository, task().id, input()).await,
+		crate::OutsideTx::test_root(async |outside| use_case::prepare(
+			outside,
+			&repository,
+			task().id,
+			input()
+		)
+		.await)
+		.await,
 		Err(Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::SubnodeDelegation
 		))
@@ -543,24 +570,19 @@ async fn subnode_tasks_cannot_prepare_a_remote_grant() {
 }
 #[rstest]
 #[tokio::test]
-async fn a_long_delegation_chain_is_not_refused_for_its_length() {
-	let mut repository = SourceRepository::new();
-	repository.task.status = TaskStatus::Open;
-	repository.subjects = (0..64).map(|n| format!("subject-{n}")).collect();
-	// #1012, ADR 0143: chains are not capped; any refusal comes from authority.
-	assert!(!matches!(
-		use_case::prepare(&repository, task().id, input()).await,
-		Err(Error::Invalid(ref text)) if text.contains("depth")
-	));
-}
-#[rstest]
-#[tokio::test]
 async fn non_agent_executor_is_rejected_before_disclosure() {
 	let mut repository = SourceRepository::new();
 	repository.task.status = TaskStatus::Open;
 	repository.bundle.subjects.values_mut().next().unwrap().kind = SubjectKind::User;
 	assert!(matches!(
-		use_case::prepare(&repository, task().id, input()).await,
+		crate::OutsideTx::test_root(async |outside| use_case::prepare(
+			outside,
+			&repository,
+			task().id,
+			input()
+		)
+		.await)
+		.await,
 		Err(Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::InvalidExecutor
 		))
@@ -578,9 +600,11 @@ async fn non_agent_executor_is_rejected_before_disclosure() {
 async fn already_revoked_grant_has_no_second_revocation_event() {
 	let mut repository = SourceRepository::new();
 	repository.current.as_mut().unwrap().revoked = true;
-	let prepared = use_case::revoke(&repository, task().id, Uuid::from_u128(4))
-		.await
-		.unwrap();
+	let prepared = crate::OutsideTx::test_root(async |outside| {
+		use_case::revoke(outside, &repository, task().id, Uuid::from_u128(4)).await
+	})
+	.await
+	.unwrap();
 	assert!(prepared.revoked);
 	assert!(
 		!repository
@@ -601,10 +625,16 @@ async fn already_revoked_grant_has_no_second_revocation_event() {
 async fn first_revocation_writes_under_its_lock_before_event_and_commit() {
 	let repository = SourceRepository::new();
 	assert!(
-		use_case::revoke(&repository, task().id, Uuid::from_u128(4))
-			.await
-			.unwrap()
-			.revoked
+		crate::OutsideTx::test_root(async |outside| use_case::revoke(
+			outside,
+			&repository,
+			task().id,
+			Uuid::from_u128(4)
+		)
+		.await)
+		.await
+		.unwrap()
+		.revoked
 	);
 	let calls = repository.repository.calls();
 	let write = calls.iter().position(|c| c == "revoke_locked").unwrap();
@@ -619,7 +649,15 @@ async fn revoked_live_authority_is_not_retried_as_a_revision_race() {
 	let mut repository = SourceRepository::new();
 	repository.live = false;
 	assert!(matches!(
-		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
+		crate::OutsideTx::test_root(async |outside| use_case::description(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4)
+		)
+		.await
+		.map(|(_, description)| description))
+		.await,
 		Err(Error::ForbiddenBecause(
 			ForbiddenReason::CrossNodeGrantRevoked
 		))
@@ -645,7 +683,16 @@ async fn grant_revision_race_is_retried_at_most_three_times(#[case] command: boo
 	repository.races.store(3, Ordering::SeqCst);
 	let start = tokio::time::Instant::now();
 	assert!(matches!(
-		use_case::description_mode(&repository, &receiver(), Uuid::from_u128(4), command).await,
+		crate::OutsideTx::test_root(async |outside| use_case::description_mode(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4),
+			command
+		)
+		.await
+		.map(|(_, description)| description))
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 	assert_eq!(
@@ -666,7 +713,15 @@ async fn unavailable_saved_credentials_are_forbidden_without_retries() {
 	let mut repository = SourceRepository::new();
 	repository.saved_unauthorized = true;
 	assert!(matches!(
-		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
+		crate::OutsideTx::test_root(async |outside| use_case::description(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4)
+		)
+		.await
+		.map(|(_, description)| description))
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	assert_eq!(
@@ -680,7 +735,15 @@ async fn hidden_source_reads_are_rejected_before_receiver_callback() {
 	let mut repository = SourceRepository::new();
 	repository.hidden_reads = true;
 	assert!(matches!(
-		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
+		crate::OutsideTx::test_root(async |outside| use_case::description(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4)
+		)
+		.await
+		.map(|(_, description)| description))
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed))
 	));
 	assert!(
@@ -765,14 +828,33 @@ async fn a_continuing_grant_keeps_its_builtin_memory_after_the_inspection_expire
 	let mut repository = SourceRepository::new();
 	repository.current.as_mut().unwrap().inspection = json!(saved);
 	repository.inspected = Some(saved.clone());
-	use_case::description(&repository, &receiver(), Uuid::from_u128(4))
+	crate::OutsideTx::test_root(async |outside| {
+		// The server runs the lease on a `Send` future.
+		fn send<F: Future + Send>(future: F) -> F {
+			future
+		}
+		let node = receiver();
+		send(async {
+			let (scope, description) =
+				use_case::description(&mut *outside, &repository, &node, Uuid::from_u128(4))
+					.await?;
+			tokio::task::yield_now().await;
+			drop(scope);
+			Ok::<_, Error>(description)
+		})
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	repository.inspected = Some(served);
 	tokio::time::advance(std::time::Duration::from_secs(31)).await;
-	let (_scope, description) = use_case::description(&repository, &receiver(), Uuid::from_u128(4))
-		.await
-		.unwrap();
+	let description = crate::OutsideTx::test_root(async |outside| {
+		use_case::description(outside, &repository, &receiver(), Uuid::from_u128(4))
+			.await
+			.map(|(_, description)| description)
+	})
+	.await
+	.unwrap();
 	assert_eq!(inspections(&repository), 2);
 	// The receiver matches these bytes with the ones its Run pinned.
 	assert_eq!(json!(description.inspection), json!(saved));
@@ -797,7 +879,15 @@ async fn a_fresh_inspection_refuses_other_builtin_memory_pins(
 	repository.unadmitted = unadmitted;
 	repository.inspected = Some(inspection_with_memory(|_| {}));
 	assert!(matches!(
-		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
+		crate::OutsideTx::test_root(async |outside| use_case::description(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4)
+		)
+		.await
+		.map(|(_, description)| description))
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 	assert_eq!(inspections(&repository), 1);
@@ -814,7 +904,14 @@ async fn selection_inspection_checks_assignment_authority_without_creating_a_gra
 		agent: input.agent,
 	};
 	assert!(matches!(
-		use_case::agent_inspection(&repository, task().id, preview).await,
+		crate::OutsideTx::test_root(async |outside| use_case::agent_inspection(
+			outside,
+			&repository,
+			task().id,
+			preview
+		)
+		.await)
+		.await,
 		Err(Error::Conflict(_))
 	));
 	assert_eq!(
@@ -846,4 +943,183 @@ fn a_receiver_reads_the_request_a_description_carries() {
 	.concat();
 	description.authorization_details = twice;
 	assert!(requested_tools(&description).is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn prepare_inherited_yields_to_existing_task_model() {
+	let chosen = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "chosen-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let inherited = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "parent-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let mut repository = SourceRepository::new();
+	repository.task.status = TaskStatus::Open;
+	repository.task.task_model = Some(chosen.clone());
+	let mut request_input = input();
+	request_input.task_model = Some(inherited);
+	// Inspection stops at receiver unavailable after recording the outgoing inspect request.
+	assert!(
+		crate::OutsideTx::test_root(async |outside| {
+			use_case::prepare_inherited(outside, &repository, task().id, request_input).await
+		})
+		.await
+		.is_err()
+	);
+	let requests = repository.repository.state.lock().unwrap().requests.clone();
+	let (_, inspect_body) = requests
+		.iter()
+		.find(|(path, _)| path == "/scoped/execution/inspect")
+		.expect("prepare_inherited must send inspection request");
+	assert_eq!(inspect_body["task_model"], json!(chosen));
+}
+
+#[rstest]
+#[tokio::test]
+async fn terminal_replay_lease_admits_ended_activated_grant_without_peer_inspection() {
+	let mut repository = SourceRepository::new();
+	repository.live = false;
+	repository.task.status = TaskStatus::Completed;
+	repository.task.owner = Some(aidash_domain::agent_subject(&receiver(), "agent", "1.0.0"));
+	let (_scope, handoff) = crate::OutsideTx::test_root(async |outside| {
+		use_case::terminal_replay_lease(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4),
+			Uuid::from_u128(5),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert!(handoff.is_none());
+	assert_eq!(inspections(&repository), 0);
+}
+
+mod terminal_replay_lease_cases {
+	// rstest 0.26.1 drops function-level allows from tests with cases.
+	#![allow(clippy::too_many_arguments)]
+	use super::*;
+
+	#[rstest]
+	#[case::revoked(
+		true,
+		TaskStatus::Completed,
+		false,
+		Uuid::from_u128(5),
+		None,
+		false,
+		None,
+		ForbiddenReason::CrossNodeGrantRevoked
+	)]
+	#[case::non_terminal(
+		false,
+		TaskStatus::Running,
+		false,
+		Uuid::from_u128(5),
+		None,
+		false,
+		None,
+		ForbiddenReason::CrossNodeGrantRevoked
+	)]
+	#[case::unadmitted(
+		false,
+		TaskStatus::Completed,
+		true,
+		Uuid::from_u128(5),
+		None,
+		false,
+		None,
+		ForbiddenReason::CrossNodeGrantRevoked
+	)]
+	#[case::wrong_admission(
+		false,
+		TaskStatus::Completed,
+		false,
+		Uuid::from_u128(99),
+		None,
+		false,
+		None,
+		ForbiddenReason::WrongScope
+	)]
+	#[case::other_owner(
+		false,
+		TaskStatus::Completed,
+		false,
+		Uuid::from_u128(5),
+		Some("other/agents/agent@1.0.0"),
+		false,
+		None,
+		ForbiddenReason::WrongScope
+	)]
+	#[case::hidden_reads(
+		false,
+		TaskStatus::Completed,
+		false,
+		Uuid::from_u128(5),
+		None,
+		true,
+		None,
+		ForbiddenReason::ReadRecheckFailed
+	)]
+	#[case::policy_denied(
+		false,
+		TaskStatus::Completed,
+		false,
+		Uuid::from_u128(5),
+		None,
+		false,
+		Some("task.execute"),
+		ForbiddenReason::PolicyDenied
+	)]
+	#[tokio::test]
+	async fn terminal_replay_lease_refuses_revoked_non_terminal_wrong_scope_or_unauthorized_grants(
+		#[case] revoked: bool,
+		#[case] status: TaskStatus,
+		#[case] unadmitted: bool,
+		#[case] admission_id: Uuid,
+		#[case] other_owner: Option<&str>,
+		#[case] hidden_reads: bool,
+		#[case] denied_action: Option<&'static str>,
+		#[case] expected: ForbiddenReason,
+	) {
+		let mut repository = SourceRepository::new();
+		repository.live = false;
+		repository.current.as_mut().unwrap().revoked = revoked;
+		repository.task.status = status;
+		repository.unadmitted = unadmitted;
+		repository.hidden_reads = hidden_reads;
+		repository.task.owner = Some(
+			other_owner
+				.map(str::to_owned)
+				.unwrap_or_else(|| aidash_domain::agent_subject(&receiver(), "agent", "1.0.0")),
+		);
+		repository.repository.state.lock().unwrap().denied = denied_action;
+		let result = crate::OutsideTx::test_root(async |outside| {
+			use_case::terminal_replay_lease(
+				outside,
+				&repository,
+				&receiver(),
+				Uuid::from_u128(4),
+				admission_id,
+			)
+			.await
+		})
+		.await;
+		assert!(
+			matches!(result, Err(Error::ForbiddenBecause(reason)) if reason == expected),
+			"expected {expected:?}, got {:?}",
+			result.err()
+		);
+	}
 }

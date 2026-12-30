@@ -18,7 +18,6 @@ export type MessageSubmission = {
   content: string;
   key: string;
   attachments: string[];
-  citations: string[];
 };
 
 /** Retries retain identity only while the Thread and payload agree. */
@@ -28,16 +27,13 @@ export function submissionFor(
   draft: string,
   newKey: () => string,
   attachments: readonly string[] = [],
-  citations: readonly string[] = [],
 ): MessageSubmission {
   const content = draft.trim();
   const canonical = [...attachments];
-  const cited = [...citations];
   if (
     previous?.thread === thread &&
     previous.content === content &&
-    JSON.stringify(previous.attachments) === JSON.stringify(canonical) &&
-    JSON.stringify(previous.citations) === JSON.stringify(cited)
+    JSON.stringify(previous.attachments) === JSON.stringify(canonical)
   ) {
     return previous;
   }
@@ -46,7 +42,6 @@ export function submissionFor(
     content,
     key: newKey(),
     attachments: canonical,
-    citations: cited,
   };
 }
 

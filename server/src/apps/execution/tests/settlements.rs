@@ -1,8 +1,8 @@
 //! PostgreSQL tests for Task Settlement persistence, RLS isolation,
 //! prose-free resumes (#1621) against live facts, #1736 disclosure, and #1952
 //! abandonment reconciliation across crash windows.
-use super::Store;
 use super::targeted_leases::run_fixtures::{self, run};
+use super::{FencedRunMessageOutput, Store};
 use crate::apps::execution::models::{
 	Run as Record, RunLease,
 	states::{RunControl, RunPhase},
@@ -16,6 +16,8 @@ use crate::apps::identity::services::interaction;
 use crate::apps::workspaces::repositories::{
 	conducted, goals, lineage, topology::test_fixtures::FixtureEnv,
 };
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use crate::database::{
 	lock_order::{self, LockKey, LockMode, LockResource},
 	native::{self, Transaction},
@@ -42,7 +44,10 @@ use aidash_domain::{
 };
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
-use reinhardt::query::{Alias, Expr, ExprTrait, Query, UpdateStatement};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	UpdateStatement,
+};
 use rstest::rstest;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -154,6 +159,295 @@ async fn start(store: &Store, task: Uuid, owner: &str) {
 	tx.commit().await.unwrap();
 }
 
+/// Outside Version evidence belongs to the qualified Home Task, not a bare
+/// UUID that another registered Home can independently use (ADR 0139/0253).
+#[rstest]
+#[case::continued(false)]
+#[case::resumed_after_failure(true)]
+fn outside_versions_do_not_cross_home_task_identity(
+	database: DatabaseFuture,
+	run: Record,
+	#[case] first_failed: bool,
+) {
+	const STACK: usize = 64 * 1024 * 1024;
+	std::thread::Builder::new()
+		.stack_size(STACK)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.thread_stack_size(STACK)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move {
+					outside_versions_home_scope(database.await, run, first_failed).await
+				});
+		})
+		.unwrap()
+		.join()
+		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn outside_versions_home_scope(
+	database: DatabaseFixture,
+	template: Record,
+	first_failed: bool,
+) {
+	use crate::apps::execution::repositories::deliverables;
+	use aidash_domain::{deliverable::OutsideVersion, nodes::NodeAddress};
+
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Local outside note")
+		.await
+		.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Report", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let (local_id, _) =
+		insert_running_run(&database, &store, template.clone(), &task, Uuid::new_v4()).await;
+	let local = test_root(async |outside| store.run(outside, &acme, local_id).await)
+		.await
+		.unwrap();
+	assert!(local.is_local(store.deployment.as_str()));
+	let note = OutsideVersion {
+		system: "Notebook".into(),
+		item: "local-home-canary".into(),
+		version: "revision-1".into(),
+		url: None,
+	};
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	deliverables::record(
+		&store,
+		tx.as_mut(),
+		&local,
+		&format!("{local_id}:1:0"),
+		&note,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		test_root(async |outside| store.outside_versions(outside, &acme, &local).await)
+			.await
+			.unwrap(),
+		vec![note.clone()]
+	);
+
+	// Represent a distinct, already admitted foreign Home Run in the same
+	// receiver Tenant. The exact schema permits both qualified Task IDs.
+	// No foreign deliverable_note call is needed to expose the local note.
+	let remote_record = Record {
+		id: Uuid::new_v4(),
+		task_id: task.id,
+		thread_id: Uuid::new_v4(),
+		home_node: NodeAddress::derived("aidash://other-home", "acme").to_string(),
+		..template
+	};
+	Record::objects()
+		.create_with_conn(&mut database.lease.handle(), &remote_record)
+		.await
+		.unwrap();
+	let remote = test_root(async |outside| store.run(outside, &acme, remote_record.id).await)
+		.await
+		.unwrap();
+	assert!(!remote.is_local(store.deployment.as_str()));
+	assert_eq!(remote.task_id, local.task_id);
+	assert_ne!(remote.home_node, local.home_node);
+
+	assert!(
+		test_root(async |outside| store.outside_versions(outside, &acme, &remote).await)
+			.await
+			.unwrap()
+			.is_empty(),
+		"a receiver must not collect a different Home's Outside Versions"
+	);
+	let foreign = aidash_domain::deliverable::OutsideVersion {
+		version: "foreign-only".into(),
+		..note.clone()
+	};
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	deliverables::record(
+		&store,
+		tx.as_mut(),
+		&remote,
+		&format!("{}:1:0", remote.id),
+		&foreign,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		test_root(async |outside| store.outside_versions(outside, &acme, &remote).await)
+			.await
+			.unwrap(),
+		vec![foreign.clone()]
+	);
+	assert_eq!(
+		test_root(async |outside| store.outside_versions(outside, &acme, &local).await)
+			.await
+			.unwrap(),
+		vec![note]
+	);
+	// Simulate the Home adopting the two frozen records after each freeze.
+	// The receiver also hosts an unrelated local Task with this exact UUID.
+	use crate::apps::workspaces::repositories::lineage::outputs;
+	let mut first = None;
+	let mut remote = remote;
+	for index in 0..2 {
+		let attempt = AttemptId::for_run(remote.id, index);
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		// A lost receipt can cause the same invocation key to return again.
+		deliverables::record(
+			&store,
+			tx.as_mut(),
+			&remote,
+			&format!("{}:1:0", remote.id),
+			&foreign,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		if index == 1 {
+			let next = OutsideVersion {
+				version: "next".into(),
+				..foreign.clone()
+			};
+			// Each note has a transaction of its own.
+			let mut tx = store.pool.begin(&acme).await.unwrap();
+			deliverables::record(
+				&store,
+				tx.as_mut(),
+				&remote,
+				&format!("{}:2:0", remote.id),
+				&next,
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let mut completion = aidash_domain::deliverable::Completion::new(
+			task.id,
+			&remote.completion_key(),
+			"Done.".into(),
+			None,
+		);
+		completion.deliverable.outside_versions =
+			test_root(async |outside| store.outside_versions(outside, &acme, &remote).await)
+				.await
+				.unwrap();
+		assert_eq!(
+			completion.deliverable.outside_versions.len(),
+			index as usize + 1
+		);
+		let failed = first_failed && index == 0;
+		let failure = summary_rejected();
+		let ending = Ending {
+			evidence: AttemptEvidence {
+				completion: (!failed).then_some(&completion),
+				causes: failed.then_some(&failure),
+				..Default::default()
+			},
+			message: (!failed).then_some(completion.message_id),
+			..Default::default()
+		};
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		let frozen = terminal::freeze_in(
+			tx.as_mut(),
+			&remote.metadata(),
+			if failed {
+				aidash_domain::RunPhase::Failed
+			} else {
+				aidash_domain::RunPhase::Completed
+			},
+			&ending,
+			SettlementVersion::Frozen,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let produced = frozen.record.produced_deliverables();
+		assert_eq!(produced.len(), 1);
+		assert_eq!(produced[0].producer_attempt(), attempt);
+		let id = produced[0].id();
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		let before = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
+			.await
+			.unwrap();
+		assert!(
+			!before.produced().contains_key(&id),
+			"a remote freeze must not write local lineage"
+		);
+		outputs::adopt_in(tx.as_mut(), "acme", &task, produced)
+			.await
+			.unwrap();
+		if !failed {
+			outputs::hand_over_completion_in(tx.as_mut(), "acme", &task, attempt, &completion)
+				.await
+				.unwrap();
+		}
+		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
+			.await
+			.unwrap();
+		if let Some(previous) = first {
+			assert_ne!(id, previous);
+			assert_eq!(
+				graph.handed_over(completion.message_id),
+				BTreeSet::from([previous, id])
+			);
+			assert_eq!(
+				graph.bindings_for(previous),
+				&[
+					aidash_domain::settlement::DeliverableBinding::OutsideVersion {
+						deliverable_id: previous,
+						version: foreign.clone()
+					}
+				]
+			);
+			assert!(graph.is_tainted(previous));
+			assert!(!graph.is_tainted(id));
+		} else {
+			if failed {
+				assert!(graph.bindings_for(id).is_empty());
+				assert!(graph.handed_over(completion.message_id).is_empty());
+			} else {
+				assert_eq!(
+					graph.handed_over(completion.message_id),
+					BTreeSet::from([id])
+				);
+			}
+			lineage::apply_replace_in(
+				tx.as_mut(),
+				"acme",
+				task.id,
+				&task.id.to_string(),
+				&[id],
+				Uuid::new_v4(),
+				&NonEmptyReason::parse("Revision retracted").unwrap(),
+				Utc::now(),
+			)
+			.await
+			.unwrap();
+			first = Some(id);
+		}
+		tx.commit().await.unwrap();
+		if index == 0 {
+			let mut tx = store.pool.begin(&acme).await.unwrap();
+			remote = goals::restart(tx.as_mut(), remote, Uuid::new_v4())
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+	}
+}
+
 /// A Task whose Run is under way with one call of a tool that is not
 /// replay-safe still open.
 struct World {
@@ -215,6 +509,7 @@ impl World {
 	/// The worker claims the Run after a save that let it go.
 	async fn lease_again(&self) {
 		let mut tx = self.begin().await;
+		Record::worker_context(tx.as_mut()).await.unwrap();
 		assert!(
 			RunLease::take(tx.as_mut(), self.run, self.worker, 300)
 				.await
@@ -240,10 +535,14 @@ impl World {
 		format!("{}:write", self.run)
 	}
 	async fn run(&self) -> crate::domain::Run {
-		self.store.run(&self.acme, self.run).await.unwrap()
+		test_root(async |outside| self.store.run(outside, &self.acme, self.run).await)
+			.await
+			.unwrap()
 	}
 	async fn task(&self) -> Task {
-		self.store.task(&self.acme, self.task).await.unwrap()
+		test_root(async |outside| self.store.task(outside, &self.acme, self.task).await)
+			.await
+			.unwrap()
 	}
 	async fn begin(&self) -> Transaction {
 		self.store.pool.begin(&self.acme).await.unwrap()
@@ -254,11 +553,14 @@ impl World {
 		}
 	}
 	async fn settled(&self) -> SettlementRecord {
-		self.repository()
-			.latest_for_task(&self.acme, self.task)
-			.await
-			.unwrap()
-			.unwrap()
+		test_root(async |outside| {
+			self.repository()
+				.latest_for_task(outside, &self.acme, self.task)
+				.await
+		})
+		.await
+		.unwrap()
+		.unwrap()
 	}
 	/// The Run ends without any Completion Message, and its Task with it.
 	async fn fail(&self) -> SettlementRecord {
@@ -289,14 +591,18 @@ impl World {
 	}
 	async fn acknowledge(&self, settled: &SettlementRecord) {
 		for call in settled.unrecorded_calls() {
-			self.repository()
-				.acknowledge_external_effect(
-					&self.acme,
-					settled.id(),
-					&acknowledgement(call.invocation_id, "confirmed safe to retry"),
-				)
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				self.repository()
+					.acknowledge_external_effect(
+						outside,
+						&self.acme,
+						settled.id(),
+						&acknowledgement(call.invocation_id, "confirmed safe to retry"),
+					)
+					.await
+			})
+			.await
+			.unwrap();
 		}
 	}
 	/// What the authorization layer says when nothing changed.
@@ -355,9 +661,17 @@ async fn resume(
 	change: goals::Change,
 	authority: Option<goals::RunAuthority>,
 ) -> crate::Result<Option<goals::Resend>> {
-	goals::change_under(tx.as_mut(), task, "alice", change, authority)
-		.await
-		.map(|(_, resend)| resend)
+	// Match interaction's Task lock before resume acquires the Run or grant.
+	let locked = goals::locked_task(tx.as_mut(), task.id).await?;
+	crate::apps::identity::services::goal_edits::change_under(
+		tx.as_mut(),
+		&locked,
+		"alice",
+		change,
+		authority,
+	)
+	.await
+	.map(|(_, resend)| resend)
 }
 
 fn denied<T>(result: crate::Result<T>, expected: ResumeDenied) {
@@ -431,7 +745,12 @@ async fn settlement_record_persists_with_rls_and_idempotent_replay_and_ack(
 
 	// RLS hides the record from another Tenant. That Tenant can hold the other
 	// side of the same Run, which names the same attempt, and settles it itself.
-	assert!(repo.by_id(&other, saved.id()).await.unwrap().is_none());
+	assert!(
+		crate::database::test_root(async |outside| repo.by_id(outside, &other, saved.id()).await)
+			.await
+			.unwrap()
+			.is_none()
+	);
 	let mut tx = store.pool.begin(&other).await.unwrap();
 	let theirs = settlements::seed_in(tx.as_mut(), "other", task, &settle(vec![]))
 		.await
@@ -439,39 +758,60 @@ async fn settlement_record_persists_with_rls_and_idempotent_replay_and_ack(
 	tx.commit().await.unwrap();
 	assert_eq!(theirs.id(), saved.id());
 	assert!(theirs.unrecorded_calls().is_empty());
-	let stored = repo.by_id(&acme, saved.id()).await.unwrap().unwrap();
+	let stored =
+		crate::database::test_root(async |outside| repo.by_id(outside, &acme, saved.id()).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(stored.unrecorded_calls(), std::slice::from_ref(&call));
 
 	// Unknown invocation_id is rejected.
 	assert!(
-		repo.acknowledge_external_effect(
-			&acme,
-			saved.id(),
-			&acknowledgement(Uuid::now_v7(), "checked external system"),
-		)
+		test_root(async |outside| repo
+			.acknowledge_external_effect(
+				outside,
+				&acme,
+				saved.id(),
+				&acknowledgement(Uuid::now_v7(), "checked external system"),
+			)
+			.await)
 		.await
 		.is_err()
 	);
 
 	// Valid acknowledgement appends separately without mutating unrecorded_calls.
 	let ack = acknowledgement(call.invocation_id, "Verified no duplicate write landed");
-	repo.acknowledge_external_effect(&acme, saved.id(), &ack)
-		.await
-		.unwrap();
-	let stored = repo.by_id(&acme, saved.id()).await.unwrap().unwrap();
+	test_root(async |outside| {
+		repo.acknowledge_external_effect(outside, &acme, saved.id(), &ack)
+			.await
+	})
+	.await
+	.unwrap();
+	let stored =
+		crate::database::test_root(async |outside| repo.by_id(outside, &acme, saved.id()).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(stored.unrecorded_calls(), std::slice::from_ref(&call));
 	assert_eq!(
-		stored.effective_retry_class(&repo.acknowledgements_for(&acme, saved.id()).await.unwrap()),
+		stored.effective_retry_class(
+			&test_root(async |outside| repo.acknowledgements_for(outside, &acme, saved.id()).await)
+				.await
+				.unwrap()
+		),
 		RetryClass::SameGoalEligible
 	);
 
 	// Conflicting re-acknowledgement is rejected.
 	assert!(matches!(
-		repo.acknowledge_external_effect(
-			&acme,
-			saved.id(),
-			&acknowledgement(call.invocation_id, "different note"),
-		)
+		test_root(async |outside| repo
+			.acknowledge_external_effect(
+				outside,
+				&acme,
+				saved.id(),
+				&acknowledgement(call.invocation_id, "different note"),
+			)
+			.await)
 		.await,
 		Err(aidash_application::Error::Conflict(_))
 	));
@@ -508,6 +848,45 @@ fn boundary_failure_disclosure_and_forbidden_http_body_preserve_adr_0120() {
 	assert_eq!(body, json!({"error": "forbidden"}));
 }
 
+#[rstest]
+#[tokio::test]
+async fn new_invocation_requires_one_journal_statement(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	let run = w.run().await;
+	let mut tx = w.begin().await;
+	let key = format!("{}:second", run.id);
+	let input = json!({"path":"file"});
+	let (opened, sql) = crate::egress_tests::statements::recorded(w.store.start_invocation_in(
+		&mut tx,
+		&run,
+		&key,
+		"workspace_write",
+		&input,
+		false,
+	))
+	.await;
+	let (first, unexecuted) = opened.unwrap();
+	assert!(unexecuted);
+	assert_eq!(first.status, "STARTED");
+	assert_eq!(sql.iter().filter(|s| s.contains("invocations")).count(), 1);
+	tx.commit().await.unwrap();
+
+	// The first attempt may already have had its effect.
+	let mut tx = w.begin().await;
+	let (retry, unexecuted) = w
+		.store
+		.start_invocation_in(&mut tx, &run, &key, "workspace_write", &input, false)
+		.await
+		.unwrap();
+	assert!(!unexecuted);
+	assert_eq!(retry.status, "UNCERTAIN");
+	assert_eq!(retry.created_at, first.created_at);
+	tx.rollback().await.unwrap();
+}
+
 /// The port believes the caller only about how the attempt ended.
 #[rstest]
 #[tokio::test]
@@ -540,6 +919,77 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 	let failed = || RunDisposition::Failed {
 		failure: SUMMARY_REJECTED,
 	};
+	let dispatch = aidash_domain::provider::usage::UsageDispatch {
+		attempt: Uuid::now_v7(),
+		lease: w.worker,
+		response_epoch: 0,
+		model_id: "model".into(),
+		model_version: "1.0.0".into(),
+		projection_version: aidash_domain::projection::ProjectionVersion::Native.number(),
+		harness_contract: aidash_domain::harness_contract::HarnessContract::Structured4.number(),
+		upstream_model: "vendor/model".into(),
+		purpose: aidash_domain::provider::usage::UsagePurpose::Main,
+		model_call: None,
+		requested_route: None,
+		cache_identity: None,
+	};
+	// An inference attempt belongs to the open Stint of its Run (execution/0155).
+	let mut tx = w.begin().await;
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(Uuid::new_v4()))
+					.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+					.expr(Expr::current_timestamp())
+					.column(Alias::new("lease_owner"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(w.run)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	w.store
+		.record_usage_dispatch(&w.acme, &run, w.worker, &dispatch)
+		.await
+		.unwrap();
+	let resources = async || {
+		use crate::apps::execution::models::InferenceUsage;
+		let mut tx = w.begin().await;
+		let usage = InferenceUsage::objects()
+			.filter(InferenceUsage::field_attempt_id().eq(dispatch.attempt))
+			.all_with_executor(tx.as_mut())
+			.await
+			.unwrap();
+		let leases = RunLease::objects()
+			.filter(RunLease::field_run_id().eq(w.run))
+			.all_with_executor(tx.as_mut())
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(usage.len(), 1);
+		let row = &usage[0];
+		assert_eq!((row.input_tokens, row.output_tokens), (None, None));
+		(row.outcome.clone(), row.completed_at, leases.len())
+	};
 	let fence = |run_revision| TerminalFence {
 		task_id: w.task,
 		task_revision: task.revision,
@@ -570,28 +1020,387 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 		(end(current, failed()), fence(Some(run.revision + 1))),
 	] {
 		assert!(matches!(
-			repository.settle(&w.acme, &transition, &fence).await,
+			test_root(async |outside| repository
+				.settle(outside, &w.acme, &transition, &fence)
+				.await)
+			.await,
 			Err(aidash_application::Error::Conflict(_))
 		));
 	}
 	assert_eq!(w.task().await.status, TaskStatus::Running);
 
+	assert_eq!(resources().await, ("dispatched".into(), None, 1));
 	let ended = end(current, failed());
-	let settled = repository
-		.settle(&w.acme, &ended, &fence(revision))
-		.await
-		.unwrap();
+	let settled = test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &ended, &fence(revision))
+			.await
+	})
+	.await
+	.unwrap();
 	let [call] = settled.unrecorded_calls() else {
 		panic!("the open call is named: {settled:?}");
 	};
 	assert_eq!(call.tool, "workspace_write");
 	assert_eq!(w.task().await.status, TaskStatus::Failed);
 	assert_eq!(w.run().await.phase(), aidash_domain::RunPhase::Failed);
-	let replayed = repository
-		.settle(&w.acme, &ended, &fence(revision))
-		.await
-		.unwrap();
+	let closed = resources().await;
+	assert_eq!(closed.0, "unknown");
+	assert!(closed.1.is_some());
+	assert_eq!(closed.2, 0);
+	let replayed = test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &ended, &fence(revision))
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(replayed, settled);
+	assert_eq!(resources().await, closed);
+}
+
+/// Both settlement refusal sites (`require_proof_in` via `SettlementRepository::settle`
+/// and `settle_attempt` via `Store::transition_in`) report only the Run ID and differing
+/// verdict reference field names without disclosing Goal text, verdict IDs, or digests (#2296).
+#[rstest]
+#[tokio::test]
+async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing_values(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::{
+		goal::{Judgment, Verdict, VerdictRecord},
+		settlement::{AdoptedVerdictRef, EvidenceFingerprint},
+	};
+	use std::{
+		fmt::{Debug, Write as _},
+		sync::{Arc, Mutex, OnceLock},
+	};
+	use tracing::{
+		Dispatch, Event, Level, Metadata, Subscriber,
+		field::{Field, Visit},
+		instrument::WithSubscriber,
+		level_filters::LevelFilter,
+		span::{Attributes, Id, Record as SpanRecord},
+		subscriber::Interest,
+	};
+
+	#[derive(Clone, Default)]
+	struct RefusalRecorder(Arc<Mutex<Vec<String>>>);
+	struct Fields(String);
+	impl Visit for Fields {
+		fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+			let _ = write!(self.0, "{}={value:?} ", field.name());
+		}
+	}
+	impl Subscriber for RefusalRecorder {
+		fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+			Interest::sometimes()
+		}
+		fn max_level_hint(&self) -> Option<LevelFilter> {
+			Some(LevelFilter::TRACE)
+		}
+		fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+			*metadata.level() <= Level::WARN && metadata.target().contains("settlement::terminal")
+		}
+		fn new_span(&self, _: &Attributes<'_>) -> Id {
+			Id::from_u64(1)
+		}
+		fn record(&self, _: &Id, _: &SpanRecord<'_>) {}
+		fn record_follows_from(&self, _: &Id, _: &Id) {}
+		fn event(&self, event: &Event<'_>) {
+			let mut text = Fields(String::new());
+			event.record(&mut text);
+			self.0.lock().unwrap().push(text.0);
+		}
+		fn enter(&self, _: &Id) {}
+		fn exit(&self, _: &Id) {}
+	}
+	async fn capture_warnings<T>(future: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
+		static ALWAYS_TRACE: OnceLock<Dispatch> = OnceLock::new();
+		ALWAYS_TRACE.get_or_init(|| Dispatch::new(RefusalRecorder::default()));
+		let recorder = RefusalRecorder::default();
+		let value = future
+			.with_subscriber(Dispatch::new(recorder.clone()))
+			.await;
+		let events = recorder.0.lock().unwrap().clone();
+		(value, events)
+	}
+
+	let w = World::new(database.await, run).await;
+	let (task, run_row) = (w.task().await, w.run().await);
+	let current = AttemptId::for_run(w.run, 0);
+	let fence = TerminalFence {
+		task_id: w.task,
+		task_revision: task.revision,
+		run_revision: Some(run_row.revision),
+	};
+	let repository = w.repository();
+	let make_ref = |id: Uuid, attempt: AttemptId, goal_revision: u64, digit: &str| {
+		AdoptedVerdictRef::new(
+			id,
+			attempt,
+			goal_revision,
+			EvidenceFingerprint::new(Sha256Digest::parse(&digit.repeat(64)).unwrap()),
+		)
+		.unwrap()
+	};
+	let make_record = |disposition: RunDisposition| {
+		SettlementRecord::new(
+			SettlementId::for_attempt(current),
+			SettlementOutcome::RunAttempt {
+				task_id: w.task,
+				run_id: w.run,
+				attempt_id: current,
+				disposition,
+			},
+			vec![],
+			vec![],
+			vec![],
+			None,
+			Utc::now(),
+		)
+		.unwrap()
+	};
+	let assert_refusal_log = |events: &[String], expected_diff: &str, secret_values: &[&str]| {
+		assert_eq!(events.len(), 1, "expected one refusal warning: {events:?}");
+		let line = &events[0];
+		assert!(
+			line.contains("settlement refused a different Goal verdict"),
+			"{line}"
+		);
+		assert!(line.contains(&w.run.to_string()), "{line}");
+		assert!(
+			line.contains(&format!("differences={expected_diff}")),
+			"expected differences={expected_diff}, got: {line}"
+		);
+		assert!(!line.contains("Produce quarterly report"), "{line}");
+		for secret in secret_values {
+			assert!(
+				!line.contains(secret),
+				"log must not disclose {secret}: {line}"
+			);
+		}
+	};
+
+	// 1. require_proof_in: no adopted Goal verdict yet -> missing_adopted.
+	let fabricated_id = Uuid::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+	let fabricated_digest = "f".repeat(64);
+	let fabricated = make_ref(fabricated_id, current, 1, "f");
+	let missing_adopted_transition =
+		TerminalTransition::from_settlement(make_record(RunDisposition::Completed {
+			verdict_ref: Some(fabricated),
+		}))
+		.unwrap();
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &missing_adopted_transition, &fence)
+			.await
+	}))
+	.await;
+	assert!(matches!(
+		result,
+		Err(aidash_application::Error::Conflict(_))
+	));
+	assert_refusal_log(
+		&events,
+		r#"["missing_adopted"]"#,
+		&[&fabricated_id.to_string(), &fabricated_digest],
+	);
+
+	// Persist a real adopted Goal verdict through the Reinhardt-backed goals repository.
+	let mut tx = w.begin().await;
+	let recorded = goals::record(
+		tx.as_mut(),
+		w.task,
+		&VerdictRecord {
+			run_id: w.run,
+			response_epoch: 1,
+			goal: "Produce quarterly report".into(),
+			judgment: Judgment {
+				verdict: Verdict::Met,
+				reason: "Verified against quarterly figures".into(),
+				unmet_criterion: None,
+				correction: None,
+			},
+			model: None,
+			same_family_judge: false,
+			cost_nanocredits: None,
+			judged_at: Utc::now(),
+			input_digest: Some(Sha256Digest::parse(&"a".repeat(64)).unwrap()),
+			identity: None,
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let goal_revision = recorded.identity.as_ref().unwrap().goal_revision;
+	let adopted = recorded.adopt(current, goal_revision).unwrap();
+	let adopted_id = adopted.verdict_id().to_string();
+	let adopted_digest = adopted
+		.evidence_fingerprint()
+		.as_digest()
+		.as_str()
+		.to_owned();
+	let task = w.task().await;
+
+	// 2. require_proof_in: evidence_fingerprint mismatch only.
+	let bad_digest_ref = make_ref(
+		adopted.verdict_id(),
+		adopted.attempt_id(),
+		adopted.goal_revision(),
+		"b",
+	);
+	let bad_digest_record = make_record(RunDisposition::Completed {
+		verdict_ref: Some(bad_digest_ref),
+	});
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(
+				outside,
+				&w.acme,
+				&TerminalTransition::from_settlement(bad_digest_record).unwrap(),
+				&fence,
+			)
+			.await
+	}))
+	.await;
+	assert!(matches!(
+		result,
+		Err(aidash_application::Error::Conflict(_))
+	));
+	assert_refusal_log(
+		&events,
+		r#"["evidence_fingerprint"]"#,
+		&[&adopted_id, &adopted_digest, &"b".repeat(64)],
+	);
+
+	// 3. require_proof_in: verdict_id, goal_revision, and evidence_fingerprint mismatch.
+	let other_verdict_id = Uuid::from_u128(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00);
+	let different_ref = make_ref(other_verdict_id, current, adopted.goal_revision() + 1, "c");
+	let different_verdict_record = make_record(RunDisposition::Completed {
+		verdict_ref: Some(different_ref.clone()),
+	});
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(
+				outside,
+				&w.acme,
+				&TerminalTransition::from_settlement(different_verdict_record).unwrap(),
+				&fence,
+			)
+			.await
+	}))
+	.await;
+	assert!(matches!(
+		result,
+		Err(aidash_application::Error::Conflict(_))
+	));
+	assert_refusal_log(
+		&events,
+		r#"["verdict_id", "goal_revision", "evidence_fingerprint"]"#,
+		&[
+			&adopted_id,
+			&other_verdict_id.to_string(),
+			&adopted_digest,
+			&"c".repeat(64),
+		],
+	);
+
+	// 4. settle_attempt via Store::transition_in: missing_received.
+	let mut impossible_causes = RunCauses::default();
+	impossible_causes.end(TerminalCause::failed(
+		TerminalKind::GoalImpossible,
+		"goal impossible",
+	));
+	let failed_without_verdict = make_record(RunDisposition::Failed {
+		failure: SUMMARY_REJECTED,
+	});
+	let mut tx = w.begin().await;
+	let (result, events) = capture_warnings(w.store.transition_in(
+		&mut tx,
+		w.task,
+		task.revision,
+		&w.owner,
+		TaskStatus::Failed,
+		&Ending {
+			evidence: AttemptEvidence {
+				causes: Some(&impossible_causes),
+				adopted: Some(adopted.clone()),
+				..AttemptEvidence::default()
+			},
+			received: Some(&failed_without_verdict),
+			..Ending::default()
+		},
+	))
+	.await;
+	tx.rollback().await.unwrap();
+	assert!(matches!(result, Err(crate::Error::Conflict(_))));
+	assert_refusal_log(
+		&events,
+		r#"["missing_received"]"#,
+		&[&adopted_id, &adopted_digest],
+	);
+
+	// 5. settle_attempt via Store::transition_in: all four fields differing
+	// (including attempt_id against the adopted verdict).
+	let other_attempt = AttemptId::for_run(w.run, 1);
+	let other_attempt_adopted = make_ref(
+		adopted.verdict_id(),
+		other_attempt,
+		adopted.goal_revision(),
+		"d",
+	);
+	let different_impossible_record = make_record(RunDisposition::GoalImpossible {
+		verdict_ref: different_ref,
+	});
+	let mut tx = w.begin().await;
+	let (result, events) = capture_warnings(w.store.transition_in(
+		&mut tx,
+		w.task,
+		task.revision,
+		&w.owner,
+		TaskStatus::Failed,
+		&Ending {
+			evidence: AttemptEvidence {
+				causes: Some(&impossible_causes),
+				adopted: Some(other_attempt_adopted),
+				..AttemptEvidence::default()
+			},
+			received: Some(&different_impossible_record),
+			..Ending::default()
+		},
+	))
+	.await;
+	tx.rollback().await.unwrap();
+	assert!(matches!(result, Err(crate::Error::Conflict(_))));
+	assert_refusal_log(
+		&events,
+		r#"["verdict_id", "attempt_id", "goal_revision", "evidence_fingerprint"]"#,
+		&[
+			&adopted_id,
+			&other_verdict_id.to_string(),
+			&"c".repeat(64),
+			&"d".repeat(64),
+		],
+	);
+
+	// 6. Positive control: settling with the exact adopted verdict succeeds with no refusal warning.
+	let valid_transition =
+		TerminalTransition::from_settlement(make_record(RunDisposition::Completed {
+			verdict_ref: Some(adopted.clone()),
+		}))
+		.unwrap();
+	let (settled, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &valid_transition, &fence)
+			.await
+	}))
+	.await;
+	let settled = settled.unwrap();
+	assert!(events.is_empty(), "unexpected refusal warning: {events:?}");
+	assert_eq!(settled.outcome().verdict_ref(), Some(&adopted));
+	assert_eq!(w.task().await.status, TaskStatus::Completed);
 }
 
 /// The port refuses what only another caller can prove: a Run of another Node,
@@ -624,11 +1433,20 @@ async fn the_port_refuses_a_remote_run_and_a_queue_item(
 			run_revision: None,
 		};
 		assert!(matches!(
-			repository.settle(&w.acme, &transition, &fence).await,
+			test_root(async |outside| repository
+				.settle(outside, &w.acme, &transition, &fence)
+				.await)
+			.await,
 			Err(aidash_application::Error::Conflict(_))
 		));
 		assert_eq!(
-			w.store.task(&w.acme, task.id).await.unwrap().status,
+			crate::database::test_root(async |outside| w
+				.store
+				.task(outside, &w.acme, task.id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			task.status
 		);
 	};
@@ -691,6 +1509,156 @@ async fn the_port_refuses_a_remote_run_and_a_queue_item(
 	.await;
 }
 
+#[rstest]
+#[tokio::test]
+async fn child_creation_checks_for_replay_only_after_the_parent_ends(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Children")
+		.await
+		.unwrap();
+	let parent = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Parent", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let input = new_task("Child", None, Some(parent.id));
+	let key = Some("child");
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	let (child, sql) = crate::egress_tests::statements::recorded(
+		store.create_task_in(&mut tx, thread.id, &input, "alice", key),
+	)
+	.await;
+	let child = child.unwrap();
+	tx.commit().await.unwrap();
+	// Only the INSERT needs the key while the parent is open.
+	assert_eq!(sql.iter().filter(|s| s.contains("creation_key")).count(), 1);
+	let replay = async || {
+		store
+			.create_task(&acme, thread.id, &input, "alice", key)
+			.await
+			.unwrap()
+	};
+	assert_eq!(replay().await.id, child.id);
+	let different = new_task("Different", None, Some(parent.id));
+	assert!(matches!(
+		store
+			.create_task(&acme, thread.id, &different, "alice", key)
+			.await,
+		Err(crate::Error::Conflict(_))
+	));
+
+	for task in [&child, &parent] {
+		store
+			.abandon_task(&acme, task.id, task.revision, "Done")
+			.await
+			.unwrap();
+	}
+	assert_eq!(replay().await.id, child.id);
+	for fresh in [Some("new-child"), None] {
+		assert!(matches!(
+			store
+				.create_task(&acme, thread.id, &input, "alice", fresh)
+				.await,
+			Err(crate::Error::Conflict(_))
+		));
+	}
+}
+
+/// The Home has no row for a Run that another Node executes. The fence of its
+/// input still holds back an answer that did not see that input.
+#[rstest]
+#[tokio::test]
+async fn a_remote_answer_waits_for_an_input_it_did_not_see_without_a_local_run(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Remote output fence")
+		.await
+		.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Remote task", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let run_id = Uuid::new_v4();
+	let input = format!("human:{run_id}:{}", Uuid::new_v4());
+	test_root(async |outside| {
+		store
+			.reserve_remote_run_message(
+				outside,
+				&acme,
+				task.id,
+				run_id,
+				"aidash://executor",
+				&input,
+				"correction",
+			)
+			.await?;
+		store
+			.commit_remote_run_message_with_sequence(
+				outside,
+				&acme,
+				task.id,
+				run_id,
+				&input,
+				"correction",
+				Some(1),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let key = format!("aidash://executor:{}:{run_id}:0:output", task.id);
+	let answer = async |included_input_seq, content| {
+		test_root(async |outside| {
+			store
+				.pool
+				.scoped_with(outside, &acme, async |tx| {
+					store
+						.run_message_output_in(
+							tx,
+							FencedRunMessageOutput {
+								thread: thread.id,
+								task_id: task.id,
+								run_id,
+								included_input_seq,
+								sender: "agent@aidash://executor",
+								content,
+								key: &key,
+							},
+						)
+						.await
+				})
+				.await
+		})
+		.await
+	};
+	assert!(matches!(
+		answer(0, "stale answer").await,
+		Err(crate::Error::TransactionPending)
+	));
+	assert_eq!(
+		answer(1, "corrected answer").await.unwrap().content,
+		"corrected answer"
+	);
+}
+
 /// A Task that nobody started has no Run whose phase could name its end. The
 /// port abandons it all the same, and once.
 #[rstest]
@@ -738,18 +1706,30 @@ async fn the_port_abandons_a_task_that_nobody_started(#[future] database: Databa
 	let repository = SettlementRepository {
 		store: store.clone(),
 	};
-	let settled = repository.settle(&acme, &transition, &fence).await.unwrap();
+	let settled =
+		test_root(async |outside| repository.settle(outside, &acme, &transition, &fence).await)
+			.await
+			.unwrap();
 	assert_eq!(settled.outcome(), transition.settlement().outcome());
-	let ended = store.task(&acme, task.id).await.unwrap();
+	let ended =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	assert_eq!(
 		(ended.status, ended.revision),
 		(TaskStatus::Abandoned, task.revision + 1)
 	);
 	// The same end sent again finds its record and writes nothing.
-	let replayed = repository.settle(&acme, &transition, &fence).await.unwrap();
+	let replayed =
+		test_root(async |outside| repository.settle(outside, &acme, &transition, &fence).await)
+			.await
+			.unwrap();
 	assert_eq!(replayed, settled);
 	assert_eq!(
-		store.task(&acme, task.id).await.unwrap().revision,
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap()
+			.revision,
 		ended.revision
 	);
 }
@@ -828,7 +1808,7 @@ async fn prose_free_technical_retry_under_same_goal_and_guardrails(
 
 	// 2. Rejected for anybody but the person who gave the Task.
 	let mut tx = w.begin().await;
-	let unauthorized = goals::change_under(
+	let unauthorized = crate::apps::identity::services::goal_edits::change_under(
 		tx.as_mut(),
 		&failed,
 		"mallory",
@@ -970,7 +1950,13 @@ async fn a_resume_reads_every_live_fact_in_its_own_transaction(
 	}
 	let mut tx = w.begin().await;
 	assert!(matches!(
-		goals::change(tx.as_mut(), &failed, "alice", same_goal(&failed, 201)).await,
+		crate::apps::identity::services::goal_edits::change(
+			tx.as_mut(),
+			&failed,
+			"alice",
+			same_goal(&failed, 201)
+		)
+		.await,
 		Err(crate::Error::ForbiddenBecause(
 			ForbiddenReason::ReadRecheckFailed
 		))
@@ -993,7 +1979,7 @@ async fn a_resume_reads_every_live_fact_in_its_own_transaction(
 
 	for (sql, id, expected) in [
 		(
-			"UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator' WHERE id = $1",
+			"UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator', control_revision = CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END WHERE id = $1",
 			w.run,
 			ResumeDenied::ResourcesUnavailable,
 		),
@@ -1207,6 +2193,422 @@ async fn a_parent_that_does_not_complete_still_names_the_children_it_abandoned(
 	assert_eq!(w.settled().await, settled);
 }
 
+#[rstest]
+#[tokio::test]
+async fn one_worker_claims_the_judgment_and_replays_the_committed_home_receipt(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::{
+		goal::{
+			Judgment, JudgmentOutcome, PendingJudgment, Verdict, VerdictRecord,
+			evidence::JudgmentValidityFingerprint,
+			judge_input_digest,
+			settlement::{JudgmentSubject, LogicalJudgmentKey},
+		},
+		identity::commands,
+		run_state::RunEventKind,
+	};
+	let w = World::new(database.await, run).await;
+	let mut run = w.run().await;
+	let mut tx = w.begin().await;
+	let (goal, revision) = goals::judgment_target(tx.as_mut(), w.task).await.unwrap();
+	tx.commit().await.unwrap();
+	let digest = judge_input_digest(&Default::default(), "Report", revision).unwrap();
+	let epoch = run.state.tool().unwrap().response_epoch;
+	let key = LogicalJudgmentKey {
+		subject: JudgmentSubject::StandaloneRun { run_id: run.id },
+		response_epoch: epoch,
+		goal_revision: revision,
+		validity: JudgmentValidityFingerprint::parse(digest.as_str()).unwrap(),
+	};
+	run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
+		key,
+		attempt_index: 0,
+		outcome: JudgmentOutcome::InFlightUnknown,
+	}));
+	let checkpoint = RunEventKind::GoalCheckpoint;
+	let mut claimed = w
+		.store
+		.save_run(&w.acme, &run, w.worker, checkpoint)
+		.await
+		.unwrap();
+	// Even a duplicate continuation with the same live lease cannot overwrite the winner.
+	assert!(matches!(
+		w.store.save_run(&w.acme, &run, w.worker, checkpoint).await,
+		Err(crate::Error::Conflict(_))
+	));
+	let paid = VerdictRecord {
+		run_id: run.id,
+		response_epoch: epoch,
+		goal: goal.unwrap(),
+		judgment: Judgment {
+			verdict: Verdict::Met,
+			reason: "Reviewed".into(),
+			unmet_criterion: None,
+			correction: None,
+		},
+		model: Some(aidash_domain::registry::EntityRef {
+			id: "judge".into(),
+			version: "1".into(),
+		}),
+		same_family_judge: false,
+		cost_nanocredits: Some(123),
+		judged_at: Utc::now(),
+		input_digest: Some(digest),
+		identity: None,
+	};
+	claimed
+		.context
+		.goal_judging
+		.pending
+		.as_mut()
+		.unwrap()
+		.outcome = JudgmentOutcome::Recorded(Box::new(paid.clone()));
+	w.store
+		.save_run(&w.acme, &claimed, w.worker, checkpoint)
+		.await
+		.unwrap();
+	let first = commands::goal_verdict(run.id, &paid, revision);
+	let mut tx = w.begin().await;
+	let receipt = goals::record_at(tx.as_mut(), w.task, &paid, revision)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	// Lose the acknowledgment, recover from PostgreSQL and resend through the scoped wire format.
+	let restored = w.run().await.context.goal_judging.pending.unwrap();
+	let JudgmentOutcome::Recorded(recovered) = restored.outcome else {
+		panic!("missing paid verdict")
+	};
+	let replay = commands::goal_verdict(run.id, &recovered, restored.key.goal_revision);
+	let a = commands::prepare("goal_verdict", &first).unwrap();
+	let b = commands::prepare("goal_verdict", &replay).unwrap();
+	assert_eq!((a.request_key, a.digest), (b.request_key, b.digest));
+	let proposed = serde_json::from_value(replay["verdict"].clone()).unwrap();
+	assert_eq!(paid, proposed);
+	let mut tx = w.begin().await;
+	assert_eq!(
+		goals::record_at(tx.as_mut(), w.task, &proposed, revision)
+			.await
+			.unwrap(),
+		receipt
+	);
+	let task = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+	assert_eq!(
+		goals::detail(tx.as_mut(), &task).await.unwrap().verdicts,
+		vec![receipt]
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::goal::{Judgment, Verdict, VerdictRecord};
+
+	let w = World::new(database.await, run).await;
+	let mut tx = w.begin().await;
+	let original = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+	let (_, previous) = goals::judgment_target(tx.as_mut(), w.task).await.unwrap();
+	let proposed = VerdictRecord {
+		run_id: w.run,
+		response_epoch: 1,
+		goal: original.goal.clone().unwrap(),
+		judgment: Judgment {
+			verdict: Verdict::Impossible,
+			reason: "The original request cannot be met".into(),
+			unmet_criterion: None,
+			correction: None,
+		},
+		model: None,
+		same_family_judge: false,
+		cost_nanocredits: None,
+		judged_at: Utc::now(),
+		input_digest: None,
+		identity: None,
+	};
+	for goal in [Some("Review last year's figures".into()), original.goal] {
+		let task = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+		let change = goals::Change {
+			goal,
+			expected_revision: task.revision,
+			resume: false,
+			operation_id: None,
+		};
+		crate::apps::identity::services::goal_edits::change(
+			tx.as_mut(),
+			&task,
+			&task.created_by,
+			change,
+		)
+		.await
+		.unwrap();
+	}
+	let task = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+	let current = goals::detail(tx.as_mut(), &task).await.unwrap().revision();
+	assert_ne!(previous, current);
+	assert_eq!(
+		goals::judgment_target(tx.as_mut(), w.task).await.unwrap(),
+		(task.goal.clone(), current)
+	);
+	assert!(matches!(
+		goals::record_at(tx.as_mut(), w.task, &proposed, previous).await,
+		Err(crate::Error::Conflict(_))
+	));
+	let mut fresh = proposed.clone();
+	fresh.judgment.verdict = Verdict::Met;
+	fresh.judgment.reason = "Reviewed the latest figures".into();
+	let recorded = goals::record_at(tx.as_mut(), w.task, &fresh, current)
+		.await
+		.unwrap();
+	assert_eq!(recorded.identity.unwrap().goal_revision, current);
+	assert!(matches!(
+		goals::record_at(tx.as_mut(), w.task, &proposed, previous).await,
+		Err(crate::Error::Conflict(_))
+	));
+	let detail = goals::detail(tx.as_mut(), &task).await.unwrap();
+	assert_eq!(detail.verdicts.len(), 1);
+	assert_eq!(detail.verdicts[0].judgment.verdict, Verdict::Met);
+	tx.commit().await.unwrap();
+
+	// Reuse the very same response epoch for a fresh prompt. A stale Human
+	// Request would conflict on the key even if the Run save had been skipped.
+	use crate::apps::execution::repositories::store::RunSave;
+	let run = w.run().await;
+	let stale = RunSave::LocalGoal {
+		revision: previous,
+		prompt: Some("Obsolete question".into()),
+	};
+	assert!(
+		w.store
+			.save_step(&w.acme, &run, w.worker, stale)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(w.run().await.phase(), run.phase());
+	let fresh = RunSave::LocalGoal {
+		revision: current,
+		prompt: Some("What is the new target?".into()),
+	};
+	let saved = w
+		.store
+		.save_step(&w.acme, &run, w.worker, fresh)
+		.await
+		.unwrap()
+		.unwrap();
+	let id = saved.context.goal_judging.pending_goal_request.unwrap();
+	assert_eq!(
+		w.run().await.context.goal_judging.pending_goal_request,
+		Some(id)
+	);
+	assert_eq!(
+		w.store
+			.human_request_by_id(&w.acme, id)
+			.await
+			.unwrap()
+			.prompt,
+		"What is the new target?"
+	);
+}
+
+/// A worker may stop after closing the inbox but before freezing the result.
+/// The next worker must still send the verdict the Home identified (#2296).
+#[rstest]
+#[case::met(aidash_domain::goal::Verdict::Met, aidash_domain::RunPhase::Completed)]
+#[case::impossible(
+	aidash_domain::goal::Verdict::Impossible,
+	aidash_domain::RunPhase::Failed
+)]
+#[tokio::test]
+async fn finalization_preserves_the_home_verdict_for_freeze_after_restart(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] verdict: aidash_domain::goal::Verdict,
+	#[case] phase: aidash_domain::RunPhase,
+) {
+	use aidash_domain::goal::{Judgment, VerdictRecord};
+
+	let w = World::new(database.await, run).await;
+	let mut run = w.run().await;
+	let proposed = VerdictRecord {
+		run_id: run.id,
+		response_epoch: run.state.tool().unwrap().response_epoch,
+		goal: w.task().await.goal.unwrap(),
+		judgment: Judgment {
+			verdict,
+			reason: "Reviewed the report.".into(),
+			unmet_criterion: None,
+			correction: None,
+		},
+		model: None,
+		same_family_judge: false,
+		cost_nanocredits: None,
+		judged_at: Utc::now(),
+		input_digest: None,
+		identity: None,
+	};
+	let mut tx = w.begin().await;
+	let recorded = goals::record(tx.as_mut(), w.task, &proposed).await.unwrap();
+	tx.commit().await.unwrap();
+	let expected = recorded
+		.adopt(
+			AttemptId::for_run(run.id, 0),
+			recorded.identity.as_ref().unwrap().goal_revision,
+		)
+		.unwrap();
+	run.context.final_completion = Some(Box::new(aidash_domain::deliverable::Completion::new(
+		w.task,
+		&run.completion_key(),
+		"Report reviewed.".into(),
+		Some(recorded.judgment.clone()),
+	)));
+	run.context.goal_judging.last = Some(Box::new(recorded));
+	assert!(
+		w.store
+			.begin_final_completion(&w.acme, &run, w.worker)
+			.await
+			.unwrap()
+	);
+
+	let writer = w.run().await.metadata();
+	// Freeze from the committed row alone, without a worker's in-memory verdict.
+	let mut tx = w.begin().await;
+	let frozen = terminal::freeze_in(
+		tx.as_mut(),
+		&writer,
+		phase,
+		&Ending::default(),
+		SettlementVersion::Frozen,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(frozen.record.outcome().verdict_ref(), Some(&expected));
+}
+
+#[rstest]
+#[case::legacy(SettlementVersion::HomeOnly)]
+#[case::current(SettlementVersion::Frozen)]
+#[tokio::test]
+async fn a_declaration_cannot_be_cancelled_as_unsent_after_freezing(
+	#[future] database: DatabaseFixture,
+	mut run: Record,
+	#[case] version: SettlementVersion,
+) {
+	run.context.0["task_outcome"] = json!({"outcome":"could_not","reason":"instrument offline"});
+	let w = World::new(database.await, run).await;
+	let phase = aidash_domain::RunPhase::Cancelled;
+	let writer = w.run().await.metadata();
+	let mut tx = w.begin().await;
+	assert!(
+		terminal::run_end_in(tx.as_mut(), w.run, phase)
+			.await
+			.unwrap()
+			.has_unsettled_declaration()
+	);
+	terminal::freeze_in(
+		tx.as_mut(),
+		&writer,
+		aidash_domain::RunPhase::Failed,
+		&Ending::default(),
+		version,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let mut tx = w.begin().await;
+	assert!(
+		!terminal::run_end_in(tx.as_mut(), w.run, phase)
+			.await
+			.unwrap()
+			.has_unsettled_declaration()
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[case::owner(true)]
+#[case::revision(false)]
+#[tokio::test]
+async fn a_superseded_freeze_cannot_recover_calls(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] replace_owner: bool,
+) {
+	let w = World::new(database.await, run).await;
+	let mut stale = w.run().await.metadata();
+	if replace_owner {
+		stale.lease_owner = Some(Uuid::new_v4());
+	} else {
+		stale.revision -= 1;
+	}
+	let mut tx = w.begin().await;
+	assert!(matches!(
+		terminal::freeze_in(
+			tx.as_mut(),
+			&stale,
+			aidash_domain::RunPhase::Failed,
+			&Ending::default(),
+			SettlementVersion::Frozen
+		)
+		.await,
+		Err(crate::Error::Conflict(_))
+	));
+	tx.commit().await.unwrap();
+	assert!(w.run().await.context.final_settlement.is_none());
+}
+
+/// A former delivery owner cannot freeze a contradictory new intent after
+/// the attempt has already settled (ADR 0253 Section 1).
+#[rstest]
+#[case::legacy(SettlementVersion::HomeOnly)]
+#[case::current(SettlementVersion::Frozen)]
+#[tokio::test]
+async fn a_late_freeze_cannot_replace_an_already_settled_attempt(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] version: SettlementVersion,
+) {
+	let w = World::new(database.await, run).await;
+	let writer = w.run().await.metadata();
+	let settled = w.fail().await;
+	let before = w.run().await;
+	assert_eq!(before.phase(), aidash_domain::RunPhase::Failed);
+	assert!(before.context.final_settlement.is_none());
+
+	// A former worker got its Home capability reply before losing ownership.
+	// Its deferred freeze must not create another intent for this ended attempt.
+	let mut tx = w.begin().await;
+	let stale = terminal::freeze_in(
+		tx.as_mut(),
+		&writer,
+		aidash_domain::RunPhase::Cancelled,
+		&Ending::cancelled(CancelReason::AuthorityRevoked),
+		version,
+	)
+	.await;
+	if stale.is_ok() {
+		tx.commit().await.unwrap();
+	} else {
+		tx.rollback().await.unwrap();
+	}
+	let after = w.run().await;
+	assert_eq!(after.phase(), before.phase());
+	assert_eq!(after.revision, before.revision);
+	assert!(after.context.final_settlement.is_none());
+	assert_eq!(w.settled().await, settled);
+	// A canonical, already-settled receipt is also safe; a contradictory
+	// successful freeze is not.
+	if let Ok(frozen) = stale {
+		assert_eq!(frozen.record, settled);
+	}
+}
+
 /// The settlement a Home hears is fixed before the first send, with the version
 /// it was sent in (ADR 0253 Section 1).
 #[rstest]
@@ -1224,6 +2626,7 @@ async fn a_frozen_settlement_keeps_its_content_and_version(
 		},
 		..Ending::default()
 	};
+	let writer = w.run().await.metadata();
 	let failed = aidash_domain::RunPhase::Failed;
 	let mut tx = w.begin().await;
 	assert!(
@@ -1234,7 +2637,7 @@ async fn a_frozen_settlement_keeps_its_content_and_version(
 	);
 	let first = terminal::freeze_in(
 		tx.as_mut(),
-		w.run,
+		&writer,
 		failed,
 		&ending,
 		SettlementVersion::HomeOnly,
@@ -1248,7 +2651,7 @@ async fn a_frozen_settlement_keeps_its_content_and_version(
 	let mut tx = w.begin().await;
 	let again = terminal::freeze_in(
 		tx.as_mut(),
-		w.run,
+		&writer,
 		failed,
 		&Ending::default(),
 		SettlementVersion::Frozen,
@@ -1274,6 +2677,22 @@ async fn a_frozen_settlement_keeps_its_content_and_version(
 		.await
 		.unwrap();
 	assert_eq!(w.settled().await, first.record);
+
+	// An exact already-frozen replay after terminal commit remains safe and
+	// keeps the first negotiated version, even if the peer upgraded meanwhile.
+	let mut tx = w.begin().await;
+	let ended_replay = terminal::freeze_in(
+		tx.as_mut(),
+		&writer,
+		failed,
+		&Ending::default(),
+		SettlementVersion::Frozen,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(ended_replay.version, first.version);
+	assert_eq!(ended_replay.record, first.record);
 }
 
 /// The Home's side of a resume for a Run on another Node: it is kept, sent
@@ -1406,7 +2825,10 @@ async fn a_remote_resume_is_resent_and_only_an_unheard_one_is_withdrawn(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	let refused = store.task(&acme, task.id).await.unwrap();
+	let refused =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	assert_eq!(
 		(refused.status, refused.revision),
 		(TaskStatus::Failed, failed.revision + 2)
@@ -1420,7 +2842,10 @@ async fn a_remote_resume_is_resent_and_only_an_unheard_one_is_withdrawn(
 		.unwrap()
 		.unwrap();
 	tx.commit().await.unwrap();
-	let running = store.task(&acme, task.id).await.unwrap();
+	let running =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	let again = |operation| goals::Change {
 		expected_revision: refused.revision,
 		..same_goal(&running, operation)
@@ -1442,7 +2867,10 @@ async fn a_remote_resume_is_resent_and_only_an_unheard_one_is_withdrawn(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	let kept = store.task(&acme, task.id).await.unwrap();
+	let kept =
+		crate::database::test_root(async |outside| store.task(outside, &acme, task.id).await)
+			.await
+			.unwrap();
 	assert_eq!(
 		(kept.status, kept.revision),
 		(TaskStatus::Running, running.revision)
@@ -1454,6 +2882,20 @@ async fn store_status(tx: &mut Transaction, task: Uuid) -> (TaskStatus, i64) {
 	(task.status, task.revision)
 }
 
+// Match the production ResumeSettlement handler: acquire the strongest Run
+// lock and decode that transaction's current row before checking its facts.
+async fn resume_received_locked(
+	tx: &mut Transaction,
+	run: Uuid,
+	settled: &SettlementRecord,
+	request: &goals::RemoteResume,
+) -> crate::Result<aidash_domain::RunInspection> {
+	let raw = goals::locked_execution(tx.as_mut(), run)
+		.await?
+		.expect("the fixture Run exists");
+	goals::resume::resume_received_in(tx.as_mut(), raw.decode()?, settled, request).await
+}
+
 /// The executing Node's side: it checks the record against its own Run and
 /// facts, and answers a repeated request before any of them.
 #[rstest]
@@ -1462,7 +2904,7 @@ async fn the_executing_node_checks_a_resume_again_before_it_restarts(
 	#[future] database: DatabaseFixture,
 	run: Record,
 ) {
-	const STOP: &str = "UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator' WHERE id = $1";
+	const STOP: &str = "UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator', control_revision = CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END WHERE id = $1";
 	let w = World::new(database.await, run).await;
 	let settled = w.fail().await;
 	let request = |operation: u128, acknowledged: BTreeSet<Uuid>| goals::RemoteResume {
@@ -1480,13 +2922,7 @@ async fn the_executing_node_checks_a_resume_again_before_it_restarts(
 
 	let mut tx = w.begin().await;
 	denied(
-		goals::resume::resume_received_in(
-			tx.as_mut(),
-			w.run().await,
-			&settled,
-			&request(400, BTreeSet::new()),
-		)
-		.await,
+		resume_received_locked(&mut tx, w.run, &settled, &request(400, BTreeSet::new())).await,
 		ResumeDenied::UnacknowledgedExternalCalls,
 	);
 	tx.rollback().await.unwrap();
@@ -1513,9 +2949,9 @@ async fn the_executing_node_checks_a_resume_again_before_it_restarts(
 		.unwrap();
 		let mut tx = w.begin().await;
 		denied(
-			goals::resume::resume_received_in(
-				tx.as_mut(),
-				w.run().await,
+			resume_received_locked(
+				&mut tx,
+				w.run,
 				&other,
 				&goals::RemoteResume {
 					settlement_id: other.id().as_uuid(),
@@ -1535,26 +2971,15 @@ async fn the_executing_node_checks_a_resume_again_before_it_restarts(
 		.await
 		.unwrap();
 	denied(
-		goals::resume::resume_received_in(
-			tx.as_mut(),
-			w.run().await,
-			&settled,
-			&request(402, checked.clone()),
-		)
-		.await,
+		resume_received_locked(&mut tx, w.run, &settled, &request(402, checked.clone())).await,
 		ResumeDenied::ResourcesUnavailable,
 	);
 	tx.rollback().await.unwrap();
 
 	let mut tx = w.begin().await;
-	goals::resume::resume_received_in(
-		tx.as_mut(),
-		w.run().await,
-		&settled,
-		&request(403, checked.clone()),
-	)
-	.await
-	.unwrap();
+	resume_received_locked(&mut tx, w.run, &settled, &request(403, checked.clone()))
+		.await
+		.unwrap();
 	tx.commit().await.unwrap();
 	let restarted = w.run().await;
 	assert_eq!(restarted.phase(), aidash_domain::RunPhase::Thinking);
@@ -1567,23 +2992,12 @@ async fn the_executing_node_checks_a_resume_again_before_it_restarts(
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let replayed = goals::resume::resume_received_in(
-		tx.as_mut(),
-		w.run().await,
-		&settled,
-		&request(403, checked.clone()),
-	)
-	.await
-	.unwrap();
+	let replayed = resume_received_locked(&mut tx, w.run, &settled, &request(403, checked.clone()))
+		.await
+		.unwrap();
 	assert_eq!(replayed.revision, restarted.revision);
 	assert!(conflicts(
-		goals::resume::resume_received_in(
-			tx.as_mut(),
-			w.run().await,
-			&settled,
-			&request(404, checked),
-		)
-		.await
+		resume_received_locked(&mut tx, w.run, &settled, &request(404, checked)).await
 	));
 	tx.rollback().await.unwrap();
 }
@@ -1660,11 +3074,20 @@ async fn a_receiving_cards_root_task_settles_apart_from_the_homes_attempt(
 		.unwrap();
 	tx.commit().await.unwrap();
 
-	assert_eq!(store.task(&acme, root.id).await.unwrap().status, status);
+	assert_eq!(
+		crate::database::test_root(async |outside| store.task(outside, &acme, root.id).await)
+			.await
+			.unwrap()
+			.status,
+		status
+	);
 	let repo = SettlementRepository {
 		store: store.clone(),
 	};
-	let settled = repo.latest_for_task(&acme, root.id).await.unwrap().unwrap();
+	let settled = test_root(async |outside| repo.latest_for_task(outside, &acme, root.id).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(
 		*settled.outcome(),
 		SettlementOutcome::TaskAttempt {
@@ -1682,7 +3105,7 @@ async fn a_receiving_cards_root_task_settles_apart_from_the_homes_attempt(
 		}
 	);
 	assert!(
-		repo.latest_for_run(&acme, record.id)
+		test_root(async |outside| repo.latest_for_run(outside, &acme, record.id).await)
 			.await
 			.unwrap()
 			.is_none(),
@@ -1859,7 +3282,7 @@ fn early_abandonment_survives_crash_window_into_settlement_and_completion_messag
 	database: DatabaseFuture,
 	run: Record,
 ) {
-	const STACK: usize = 16 * 1024 * 1024;
+	const STACK: usize = 64 * 1024 * 1024;
 	std::thread::Builder::new()
 		.stack_size(STACK)
 		.spawn(move || {
@@ -1926,6 +3349,62 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 		.unwrap();
 	assert_eq!(abandoned_early, vec![early.id]);
 
+	// A recovering caller cannot skip the unresolved child by submitting a
+	// completed transition directly, even after another child was abandoned.
+	let attempt = AttemptId::for_run(run_id, 0);
+	let transition = TerminalTransition::from_settlement(
+		SettlementRecord::new(
+			SettlementId::for_attempt(attempt),
+			SettlementOutcome::RunAttempt {
+				task_id: parent.id,
+				run_id,
+				attempt_id: attempt,
+				disposition: RunDisposition::Completed { verdict_ref: None },
+			},
+			vec![],
+			vec![],
+			vec![],
+			None,
+			Utc::now(),
+		)
+		.unwrap(),
+	)
+	.unwrap();
+	let fence = TerminalFence {
+		task_id: parent.id,
+		task_revision: test_root(async |outside| store.task(outside, &acme, parent.id).await)
+			.await
+			.unwrap()
+			.revision,
+		run_revision: Some(
+			test_root(async |outside| store.run(outside, &acme, run_id).await)
+				.await
+				.unwrap()
+				.revision,
+		),
+	};
+	let repository = SettlementRepository {
+		store: store.clone(),
+	};
+	assert!(matches!(
+		test_root(async |outside| repository.settle(outside, &acme, &transition, &fence).await).await,
+		Err(aidash_application::Error::Conflict(reason)) if reason == "task has unresolved children"
+	));
+	assert_eq!(
+		test_root(async |outside| store.task(outside, &acme, parent.id).await)
+			.await
+			.unwrap()
+			.status,
+		TaskStatus::Running
+	);
+	assert_eq!(
+		test_root(async |outside| store.task(outside, &acme, late.id).await)
+			.await
+			.unwrap()
+			.status,
+		TaskStatus::Open
+	);
+
 	// Worker crashes and loses early_abandoned_tasks; completion arrives with plain "Done."
 	// and only `late.id` in the completion-time abandon list.
 	let completion = aidash_domain::deliverable::Completion::new(
@@ -1959,24 +3438,59 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 		assert_eq!(recorded, Some(run_id));
 	}
 
-	// Completion Message includes both Early and Late exactly once.
-	let body: String = sqlx::query_scalar(
-		"SELECT content FROM messages WHERE idempotency_key = 'parent:complete'",
-	)
-	.fetch_one(store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert!(body.contains("\"Early\""), "{body}");
-	assert!(body.contains("\"Late\""), "{body}");
-	assert_eq!(body.matches("\"Early\"").count(), 1, "{body}");
-	assert_eq!(body.matches("\"Late\"").count(), 1, "{body}");
+	// ADR 0258: Completion Message keeps Agent prose verbatim in `content` and
+	// records Early and Late once each in the typed `Abandoned` completion report.
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	let mut rows = crate::apps::workspaces::models::Message::objects()
+		.filter(
+			crate::apps::workspaces::models::Message::field_idempotency_key()
+				.eq(Some("parent:complete".to_owned())),
+		)
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap();
+	tx.rollback().await.unwrap();
+	assert_eq!(rows.len(), 1);
+	let message = rows.pop().unwrap();
+	assert_eq!(message.content, "Done.");
+	let persisted = message.into_completion(parent.id).unwrap();
+	assert_eq!(persisted.text, "Done.");
+	let abandoned_notices: Vec<_> = persisted
+		.report
+		.iter()
+		.filter_map(|notice| match notice {
+			aidash_domain::agent_result::CompletionNotice::Abandoned { titles, more } => {
+				Some((titles, *more))
+			}
+			_ => None,
+		})
+		.collect();
+	assert_eq!(abandoned_notices.len(), 1, "{:?}", persisted.report);
+	let (titles, more) = abandoned_notices[0];
+	assert_eq!(more, 0);
+	assert_eq!(titles.len(), 2, "{titles:?}");
+	assert_eq!(
+		titles
+			.iter()
+			.filter(|title| title.as_str() == "Early")
+			.count(),
+		1,
+		"{titles:?}"
+	);
+	assert_eq!(
+		titles
+			.iter()
+			.filter(|title| title.as_str() == "Late")
+			.count(),
+		1,
+		"{titles:?}"
+	);
 
 	// SettlementRecord records both children with accurate early_abandonment flags.
 	let repo = SettlementRepository {
 		store: store.clone(),
 	};
-	let settled = repo
-		.latest_for_task(&acme, parent.id)
+	let settled = test_root(async |outside| repo.latest_for_task(outside, &acme, parent.id).await)
 		.await
 		.unwrap()
 		.unwrap();
@@ -1993,4 +3507,199 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 		.unwrap();
 	assert!(early_rec.early_abandonment);
 	assert!(!late_rec.early_abandonment);
+}
+
+/// ADR 0253 Section 3: a continued Task may hand on an Outside Version
+/// from its earlier attempt, but cannot create another producing identity for it.
+#[rstest]
+fn continued_task_hands_over_earlier_outside_version_without_reproducing_it(
+	database: DatabaseFuture,
+	run: Record,
+) {
+	const STACK: usize = 64 * 1024 * 1024;
+	std::thread::Builder::new()
+		.stack_size(STACK)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.thread_stack_size(STACK)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move { outside_version_origin(database.await, run).await });
+		})
+		.unwrap()
+		.join()
+		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn outside_version_origin(database: DatabaseFixture, run: Record) {
+	use crate::apps::execution::repositories::deliverables;
+	use aidash_domain::{
+		deliverable::{Completion, OutsideVersion},
+		run_state::RunEventKind,
+		settlement::DeliverableBinding,
+	};
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Outside Origin")
+		.await
+		.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Report", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let worker = Uuid::new_v4();
+	let (run_id, owner) = insert_running_run(&database, &store, run, &task, worker).await;
+	let first = OutsideVersion {
+		system: "Notebook".into(),
+		item: "sample".into(),
+		version: "revision-1".into(),
+		url: None,
+	};
+	let second = OutsideVersion {
+		version: "revision-2".into(),
+		..first.clone()
+	};
+	let repo = SettlementRepository {
+		store: store.clone(),
+	};
+	let mut first_id = None;
+
+	for (index, note) in [first.clone(), second.clone()].into_iter().enumerate() {
+		let run = test_root(async |outside| store.run(outside, &acme, run_id).await)
+			.await
+			.unwrap();
+		let attempt = AttemptId::for_run(run_id, index as u32);
+		assert_eq!(
+			AttemptId::for_run(run_id, run.context.completion_attempt),
+			attempt
+		);
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		// The production note ledger stores the invocation key and pinned version.
+		deliverables::record(
+			&store,
+			tx.as_mut(),
+			&run,
+			&format!("{run_id}:{index}:0"),
+			&note,
+		)
+		.await
+		.unwrap();
+		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
+			.await
+			.unwrap();
+		assert!(
+			graph
+				.produced_by(attempt)
+				.into_iter()
+				.any(|made| made.kind() == DeliverableKind::OutsideReference)
+		);
+		tx.commit().await.unwrap();
+
+		let key = format!("outside-origin:{index}");
+		let mut completion = Completion::new(task.id, &key, "Done.".into(), None);
+		// The production collector uses this Task-wide read.
+		completion.deliverable.outside_versions =
+			test_root(async |outside| store.outside_versions(outside, &acme, &run).await)
+				.await
+				.unwrap();
+		assert_eq!(
+			completion.deliverable.outside_versions,
+			if index == 0 {
+				vec![first.clone()]
+			} else {
+				vec![first.clone(), second.clone()]
+			}
+		);
+		let (ended, completion) = store
+			.complete_from_run(
+				&acme,
+				task.id,
+				&owner,
+				&key,
+				&completion,
+				crate::store::Publication::by(run_id, false),
+				None,
+				&[],
+			)
+			.await
+			.unwrap();
+		assert_eq!(ended.status, TaskStatus::Completed);
+		let settlement =
+			test_root(async |outside| repo.latest_for_task(outside, &acme, task.id).await)
+				.await
+				.unwrap()
+				.unwrap();
+		assert_eq!(settlement.outcome().attempt_id(), Some(attempt));
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let handed = graph.handed_over(completion.message_id);
+		let output = settlement
+			.produced_deliverables()
+			.iter()
+			.find(|output| {
+				graph
+					.bindings_for(output.id())
+					.contains(&DeliverableBinding::OutsideVersion {
+						deliverable_id: output.id(),
+						version: note.clone(),
+					})
+			})
+			.expect("new note is recorded at its producing attempt");
+		assert_eq!(output.kind(), DeliverableKind::OutsideReference);
+		assert_eq!(output.producer_attempt(), attempt);
+		assert_eq!(graph.produced().get(&output.id()), Some(output));
+		if let Some(first_id) = first_id {
+			assert_eq!(handed, BTreeSet::from([first_id, output.id()]));
+			assert_eq!(
+				settlement.produced_deliverables(),
+				std::slice::from_ref(output)
+			);
+			assert_eq!(
+				graph.bindings_for(first_id),
+				&[DeliverableBinding::OutsideVersion {
+					deliverable_id: first_id,
+					version: first.clone(),
+				}]
+			);
+		} else {
+			assert_eq!(handed, BTreeSet::from([output.id()]));
+			assert_eq!(
+				settlement.produced_deliverables(),
+				std::slice::from_ref(output)
+			);
+			first_id = Some(output.id());
+
+			// End the Run after Home completion, then use the production restart
+			// used by accepted Root continuations. The fixture supplies the
+			// already accepted continuation and reopens its Task, not an HTTP/UI gate.
+			let mut run = test_root(async |outside| store.run(outside, &acme, run_id).await)
+				.await
+				.unwrap();
+			run.state = RunState::Completed(TerminalState {});
+			run.context.final_completion = Some(Box::new(completion));
+			let ended_run = store
+				.save_run(&acme, &run, worker, RunEventKind::Completed)
+				.await
+				.unwrap();
+			start(&store, task.id, &owner).await;
+			let mut tx = store.pool.begin(&acme).await.unwrap();
+			let restarted = goals::restart(tx.as_mut(), ended_run, Uuid::new_v4())
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			assert_eq!(restarted.id, run_id);
+			assert_eq!(restarted.context.completion_attempt, 1);
+		}
+	}
 }

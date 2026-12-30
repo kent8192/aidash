@@ -1,3 +1,6 @@
+import { CardOutcome } from "./card-outcome";
+import { ThreadReviewActions } from "./completion-review";
+import { ThreadReviewSetting } from "../completion-settings";
 import { useTenantActions } from "../tenant-administration";
 import type { KanbanCard } from "./kanban-api";
 import { useWindowPages } from "../use-window-pages";
@@ -285,6 +288,8 @@ export function Channel({
     card_number?: number;
     conducted?: boolean;
   };
+  const outcome = query.isError ? undefined : detail?.outcome_summary;
+  const review = outcome?.completion_review;
   const card = query.isError
     ? undefined
     : detail?.card_number != null && detail.conducted != null
@@ -746,6 +751,33 @@ export function Channel({
             </Button>
           )}
         </div>
+        {!query.isError && detail && (outcome || detail.can_update) && (
+          <details
+            key={thread.id}
+            className="max-h-[42vh] min-w-0 basis-full overflow-y-auto text-sm"
+          >
+            <summary className="cursor-pointer font-medium">
+              {outcome ? t("outcomeSummary") : t("completionReview")}
+              {review && " · " + t("review_" + review.status)}
+            </summary>
+            <div className="mt-2 grid gap-3">
+              {outcome && <CardOutcome outcome={outcome} />}
+              {review && (
+                <ThreadReviewActions
+                  key={review.review_id + review.status}
+                  review={review}
+                  threadId={thread.id}
+                />
+              )}
+              {detail.can_update && (
+                <ThreadReviewSetting
+                  key={detail.thread.revision}
+                  thread={detail.thread}
+                />
+              )}
+            </div>
+          </details>
+        )}
         {control.error && <Alert className="basis-full">{control.error}</Alert>}
       </header>
       <LivePreviewContext.Provider

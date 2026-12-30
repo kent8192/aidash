@@ -6,26 +6,41 @@
 {{- .Values.execution.runtimeClass.name | default (printf "%s-runsc" .Release.Name) -}}
 {{- end -}}
 
-{{- define "aidash.capabilityDirectory" -}}/var/lib/aidash/capabilities{{- end -}}
-
-{{- /* Objects live in a child of the claim mount: the store chmods its directory
-to 0700, and a fresh volume root belongs to root, not the application UID. */ -}}
-{{- define "aidash.capabilityStorage" -}}{{ include "aidash.capabilityDirectory" . }}/objects{{- end -}}
+{{- define "aidash.capabilityBlobStorage" -}}
+{{- $storage := .Values.capabilities.storage | default dict -}}
+{{- $type := $storage.type | default "" -}}
+{{- $bucket := $storage.bucket | default "" -}}
+{{- if and $type (not $bucket) -}}{{ fail "capabilities.storage.bucket is required when capabilities.storage.type is set" }}{{- end -}}
+{{- if and $bucket (not $type) -}}{{ fail "capabilities.storage.type must be gcs or s3 when capabilities.storage.bucket is set" }}{{- end -}}
+{{- if $bucket -}}
+{{- if or (contains "/" $bucket) (ne (trim $bucket) $bucket) -}}{{ fail "capabilities.storage.bucket must be a plain bucket name without slashes or whitespace" }}{{- end -}}
+{{- toJson (dict "type" $type "bucket" $bucket) -}}
+{{- end -}}
+{{- end -}}
 
 {{- /* The application's capability profile (Rust `Profile`, deny_unknown_fields).
 It shares the Runner's guest limits; host_tasks is Runner-only. Operation and
 install limits may not exceed maximum_seconds. */ -}}
 {{- define "aidash.capabilityProfile" -}}
 {{- $e := .Values.execution -}}
+{{- $blobJson := include "aidash.capabilityBlobStorage" . -}}
+{{- if $e.runner.enabled -}}
+{{- if not $blobJson -}}{{ fail "execution.runner requires capabilities.storage.type (gcs or s3) and capabilities.storage.bucket: Kubernetes deployments store capability objects in Object Storage (ADR 0276)" }}{{- end -}}
 {{- $maximum := int $e.limits.maximum_seconds -}}
 {{- $runner := dict "endpoint" (printf "https://runner.%s.workload.aidash.internal:8949" .Values.workloadCertificates.cell) "image" $e.sandboxImage "runtime_class" (include "aidash.runtimeClassName" .) "namespace" (include "aidash.sandboxNamespace" .) -}}
 {{- with $e.runner.externalAgentJobs -}}
-{{- if .enabled -}}{{- $_ := set $runner "external_agent_jobs" true -}}{{- end -}}
+{{- if .enabled -}}
+{{- $_ := set $runner "external_agent_jobs" true -}}
+{{- $_ := set $runner "acp_control_url" (.controlEndpoint | default (printf "http://%s-backend.%s.svc:8080" $.Release.Name $.Release.Namespace)) -}}
 {{- end -}}
-{{- $profile := dict "admission" true "storage" (include "aidash.capabilityStorage" .) "operation_seconds" (min 120 $maximum) "runner" $runner -}}
+{{- end -}}
+{{- $profile := dict "admission" true "blob_storage" ($blobJson | fromJson) "operation_seconds" (min 120 $maximum) "runner" $runner -}}
 {{- if $e.egress.enabled -}}{{- $_ := set $profile "egress" (include "aidash.egressSettings" . | fromJson) -}}{{- end -}}
 {{- if .Values.preview.enabled -}}{{- $_ := set $profile "preview_port" (int .Values.preview.podPort) -}}{{- $_ := set $profile "preview_maximum_seconds" (int .Values.preview.limits.absolute_seconds) -}}{{- end -}}
 {{- toJson (mergeOverwrite (omit (deepCopy $e.limits) "host_tasks") $profile) -}}
+{{- else if $blobJson -}}
+{{- toJson (dict "admission" false "blob_storage" ($blobJson | fromJson)) -}}
+{{- end -}}
 {{- end -}}
 
 {{- /* Managed Provider Credential descriptor, validated as the GCP host did. */ -}}

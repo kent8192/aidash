@@ -1,3 +1,5 @@
+import { foldVerification } from "../scratch-settings";
+import { FoldPolicy } from "./fold-policy";
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactElement, RefCallback } from "react";
 import { useI18n } from "../ui";
@@ -19,6 +21,47 @@ import {
   type Dependency,
   type Edge,
 } from "./task-plan-edges";
+
+type PlanEntry = TaskPlanSnapshot["plan"]["entries"][string];
+
+function PlanReasons({ entry }: { entry: PlanEntry }) {
+  const { t } = useI18n();
+  const reasons = new Set([entry.stop_reason, entry.execution_reason]);
+  return (
+    <>
+      {Array.from(reasons, (reason) =>
+        reason && reason !== entry.retired ? (
+          <p
+            key={reason}
+            className="mb-2 whitespace-pre-wrap break-words text-sm"
+          >
+            {reason}
+          </p>
+        ) : null,
+      )}
+      {entry.members?.map((member) => {
+        const failed =
+          member.status === "FAILED" ||
+          member.status === "CANCELLED" ||
+          member.status === "ABANDONED" ||
+          member.outcome === "could_not";
+        const reason = failed && member.outcome_reason;
+        if (!reason && !member.intervention) return null;
+        return (
+          <div key={member.task_id} className="mb-2 break-words text-sm">
+            <strong>{member.agent}</strong>
+            {reason && <p className="whitespace-pre-wrap">{reason}</p>}
+            {member.intervention && (
+              <p>
+                {t("kanbanInterventions")} · {member.intervention.kind}
+              </p>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
 
 export function TaskPlanGraph({
   id,
@@ -171,6 +214,11 @@ export function TaskPlanGraph({
       parent: String(fields.get("parent") || "") || null,
       deliverable: String(fields.get("deliverable")).trim(),
       completion_criteria: String(fields.get("criteria")).trim(),
+      fold_verification: foldVerification(
+        false,
+        String(fields.get("foldCommand") ?? ""),
+        String(fields.get("foldCriteria") ?? ""),
+      ),
       dependencies: [],
     };
     if (
@@ -273,7 +321,8 @@ export function TaskPlanGraph({
   function regions(parent?: string): ReactElement[] {
     return visible
       .filter(({ task }) => (task.parent ?? undefined) === parent)
-      .map(({ task, execution, stop_reason }) => {
+      .map((entry) => {
+        const { task, execution } = entry;
         const children = visible.some((entry) => entry.task.parent === task.id);
         return (
           <article
@@ -329,13 +378,8 @@ export function TaskPlanGraph({
             <p className="mb-2 mt-3 whitespace-pre-wrap text-sm">
               {task.completion_criteria}
             </p>
-            {task.duty_observation && (
-              <p className="mb-2 text-sm">
-                <strong>{t("planDutyCondition")}</strong>{" "}
-                {task.duty_observation.condition}
-              </p>
-            )}
-            {stop_reason && <p className="mb-2 text-sm">{stop_reason}</p>}
+            <FoldPolicy policy={task.fold_verification} />
+            <PlanReasons entry={entry} />
             {task.topology && <TopologyPicture doc={task.topology} />}
             {open.has(task.id) && (
               <div className="ml-4 mt-3 space-y-3">{regions(task.id)}</div>
@@ -487,13 +531,14 @@ export function TaskPlanGraph({
         <details className="rounded border p-3 text-sm">
           <summary>{t("planRetiredTasks")}</summary>
           <ul className="mt-2 space-y-2">
-            {retired.map(({ task, execution, retired: reason }) => (
-              <li key={task.id}>
-                <strong>{task.deliverable}</strong>
+            {retired.map((entry) => (
+              <li key={entry.task.id}>
+                <strong>{entry.task.deliverable}</strong>
                 <p>
-                  {task.id} · {t("planState_" + execution)}
+                  {entry.task.id} · {t("planState_" + entry.execution)}
                 </p>
-                <p>{reason}</p>
+                <p>{entry.retired}</p>
+                <PlanReasons entry={entry} />
               </li>
             ))}
           </ul>
@@ -592,6 +637,22 @@ export function TaskPlanGraph({
               <input
                 name="criteria"
                 required
+                className="block w-full rounded border bg-background"
+              />
+            </label>
+            <label>
+              {t("foldCommand")}
+              <textarea
+                name="foldCommand"
+                maxLength={2000}
+                className="block w-full rounded border bg-background"
+              />
+            </label>
+            <label>
+              {t("foldCriteria")}
+              <textarea
+                name="foldCriteria"
+                maxLength={4000}
                 className="block w-full rounded border bg-background"
               />
             </label>

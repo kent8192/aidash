@@ -150,6 +150,12 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 		..Default::default()
 	};
 
+	// A stale worker must leave this same attempt available to the current owner.
+	assert!(matches!(
+		store.record_usage_dispatch(&ACME, &run, Uuid::new_v4(), &completed).await,
+		Err(aidash_server::Error::Conflict(message)) if message == "worker lease lost before dispatching inference"
+	));
+
 	// Act / Assert: dispatch then completion writes only the reported counts.
 	store
 		.record_usage_dispatch(&ACME, &run, token, &completed)
@@ -366,13 +372,6 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 		unreported("rejected", Some("provider_rejected"), true)
 	);
 
-	// Another worker's token cannot dispatch for this Run.
-	assert!(
-		store
-			.record_usage_dispatch(&ACME, &run, Uuid::new_v4(), &dispatch(token))
-			.await
-			.is_err()
-	);
 	cleanup(store, &url, &schema).await;
 }
 

@@ -667,53 +667,16 @@ impl aidash_application::tenant_secrets::SecretRouteSource for BrokerTokens {
 		self.generation.fetch_add(1, SeqCst);
 	}
 }
-#[rstest::rstest]
-#[case::registry_refresh(false, false, "tools/call", 401, false)]
-#[case::plugin_legacy_refresh(true, false, "tools/call", 401, false)]
-#[case::plugin_modern_refresh(true, true, "tools/call", 401, false)]
-#[case::registry_scope(false, false, "tools/call", 403, false)]
-#[case::plugin_modern_scope(true, true, "tools/call", 403, false)]
-#[case::registry_trailing_slash(false, false, "tools/call", 401, true)]
-#[case::plugin_trailing_slash(true, true, "tools/call", 401, true)]
-#[tokio::test]
-async fn brokered_connections_use_only_the_broker_and_preserve_replay_guards(
-	#[case] plugin: bool,
-	#[case] modern: bool,
-	#[case] phase: &'static str,
-	#[case] status: u16,
-	#[case] trailing: bool,
-) {
-	let broker = upstream_auth(phase, status, status == 403, modern, true).await;
-	// No MCP endpoint is listening here: all bytes must go through the route.
-	let endpoint = if trailing {
-		"http://127.0.0.1:9/mcp/"
-	} else {
-		"http://127.0.0.1:9/mcp"
-	};
-	let source = Arc::new(BrokerTokens {
-		base: format!("{}/v1/forward", broker.url()).parse().unwrap(),
-		generation: AtomicUsize::new(0),
-		invalidations: AtomicUsize::new(0),
-	});
-	let auth = CallSecret::BrokeredConnection {
-		record: ConnectionRecord {
-			id: uuid::Uuid::now_v7(),
-			resource: aidash_domain::oauth_connections::canonical_resource(endpoint).unwrap(),
-			host: "127.0.0.1".into(),
-		},
-		source: source.clone(),
-		rest: aidash_application::tenant_secrets::connection_forward_rest(
-			&aidash_domain::oauth_connections::canonical_resource(endpoint).unwrap(),
-			&aidash_application::tenant_secrets::endpoint_destination(endpoint).unwrap(),
-		)
-		.unwrap(),
-	};
-	let result = if plugin {
-		let sessions = crate::plugin_sessions::McpPluginSessions::new(
-			permitting([endpoint]),
-			ToolClients::new().unwrap(),
-		)
-		.scoped("fixture");
+async fn brokered_call(
+	access: KeylessAccess,
+	plugin: bool,
+	endpoint: &str,
+	auth: CallSecret,
+) -> Result<Value> {
+	if plugin {
+		let sessions =
+			crate::plugin_sessions::McpPluginSessions::new(access, ToolClients::new().unwrap())
+				.scoped("fixture");
 		let run = uuid::Uuid::new_v4();
 		let identity = PluginServer {
 			plugin: "demo".to_owned().try_into().unwrap(),
@@ -767,7 +730,7 @@ async fn brokered_connections_use_only_the_broker_and_preserve_replay_guards(
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
 			async |outside| {
-				HttpTools::new(permitting([endpoint]), ToolClients::new().unwrap())
+				HttpTools::new(access, ToolClients::new().unwrap())
 					.invoke(
 						outside,
 						&config(endpoint.into()),
@@ -779,7 +742,39 @@ async fn brokered_connections_use_only_the_broker_and_preserve_replay_guards(
 			},
 		))
 		.await
+	}
+}
+
+#[rstest::rstest]
+#[case::registry_refresh(false, false, "tools/call", 401, false)]
+#[case::plugin_legacy_refresh(true, false, "tools/call", 401, false)]
+#[case::plugin_modern_refresh(true, true, "tools/call", 401, false)]
+#[case::registry_scope(false, false, "tools/call", 403, false)]
+#[case::plugin_modern_scope(true, true, "tools/call", 403, false)]
+#[case::registry_trailing_slash(false, false, "tools/call", 401, true)]
+#[case::plugin_trailing_slash(true, true, "tools/call", 401, true)]
+#[tokio::test]
+async fn brokered_connections_use_only_the_broker_and_preserve_replay_guards(
+	#[case] plugin: bool,
+	#[case] modern: bool,
+	#[case] phase: &'static str,
+	#[case] status: u16,
+	#[case] trailing: bool,
+) {
+	let broker = upstream_auth(phase, status, status == 403, modern, true).await;
+	// No MCP endpoint is listening here: all bytes must go through the route.
+	let endpoint = if trailing {
+		"http://127.0.0.1:9/mcp/"
+	} else {
+		"http://127.0.0.1:9/mcp"
 	};
+	let source = Arc::new(BrokerTokens {
+		base: format!("{}/v1/forward", broker.url()).parse().unwrap(),
+		generation: AtomicUsize::new(0),
+		invalidations: AtomicUsize::new(0),
+	});
+	let auth = brokered_connection(endpoint, source.clone());
+	let result = brokered_call(permitting([endpoint]), plugin, endpoint, auth).await;
 	if status == 403 {
 		assert_connection(
 			result.unwrap_err(),
@@ -826,78 +821,7 @@ async fn a_public_endpoint_brokered_connection_reaches_a_private_broker(#[case] 
 		invalidations: AtomicUsize::new(0),
 	});
 	let auth = brokered_connection(endpoint, source.clone());
-	let result = if plugin {
-		let sessions = crate::plugin_sessions::McpPluginSessions::new(
-			KeylessAccess::default(),
-			ToolClients::new().unwrap(),
-		)
-		.scoped("fixture");
-		let run = uuid::Uuid::new_v4();
-		let identity = PluginServer {
-			plugin: "demo".to_owned().try_into().unwrap(),
-			digest: "copy".into(),
-			server: "search".to_owned().try_into().unwrap(),
-		};
-		let remote = RemoteServer {
-			url: endpoint.parse().unwrap(),
-			headers: vec![],
-		};
-		let tools =
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					sessions
-						.list(outside, run, &identity, &remote, Some(&auth))
-						.await
-				},
-			))
-			.await
-			.unwrap();
-		let digest = schema_digest(&tools[0].input_schema);
-		let result =
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					sessions
-						.call(
-							outside,
-							run,
-							&identity,
-							&remote,
-							"lookup",
-							&digest,
-							true,
-							json!({}),
-							"call",
-							Some(&auth),
-						)
-						.await
-				},
-			))
-			.await;
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| sessions.close(outside, run).await,
-		))
-		.await;
-		result
-	} else {
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				HttpTools::new(KeylessAccess::default(), ToolClients::new().unwrap())
-					.invoke(
-						outside,
-						&config(endpoint.into()),
-						json!({}),
-						"call",
-						Some(&auth),
-					)
-					.await
-			},
-		))
-		.await
-	};
+	let result = brokered_call(KeylessAccess::default(), plugin, endpoint, auth).await;
 	assert_eq!(result.unwrap()["content"][0]["text"], "authenticated");
 	let requests = broker.all_calls();
 	assert!(!requests.is_empty());

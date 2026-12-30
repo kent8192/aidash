@@ -22,12 +22,12 @@ pub fn restrict(n: u64) -> Result<libc::rlimit> {
 	Ok(r)
 }
 
-fn install(r: libc::rlimit) -> Result<()> {
+fn install(r: libc::rlimit, investigation: bool) -> Result<()> {
 	#[cfg(target_arch = "x86_64")]
 	let abi = filter::X86;
 	#[cfg(target_arch = "aarch64")]
 	let abi = filter::ARM;
-	let mut instructions = filter::program(abi)
+	let mut instructions = filter::program(abi, investigation)
 		.into_iter()
 		.map(|(code, jt, jf, k)| libc::sock_filter { code, jt, jf, k })
 		.collect::<Vec<_>>();
@@ -152,6 +152,54 @@ fn environment(root: &Path, cmd: &mut Command) -> Result<()> {
 	}
 	Ok(())
 }
+/// Run before any image-controlled program, including shell startup.
+/// Mask the package cache shared by the original Space in a private mount
+/// namespace. All mounts and the socket filter are mandatory.
+fn isolate_tests(root: &Path) -> Result<()> {
+	ensure!(
+		env::var("AIDASH_DOCKER_ENABLED").as_deref() == Ok("false"),
+		"tests require a non-Docker Pod"
+	);
+	check(unsafe { libc::unshare(libc::CLONE_NEWNS) })?;
+	let null = std::ptr::null();
+	check(unsafe {
+		libc::mount(
+			null,
+			c"/".as_ptr(),
+			null,
+			libc::MS_PRIVATE | libc::MS_REC,
+			std::ptr::null(),
+		)
+	})?;
+	let packages = root.join("var/cache/aidash-packages");
+	directory(&packages)?;
+	let target = std::ffi::CString::new(packages.as_os_str().as_encoded_bytes())?;
+	check(unsafe {
+		libc::mount(
+			c"tmpfs".as_ptr(),
+			target.as_ptr(),
+			c"tmpfs".as_ptr(),
+			libc::MS_NOSUID | libc::MS_NODEV,
+			std::ptr::null(),
+		)
+	})?;
+	// Verify denial on the running kernel and suppress both streams before
+	// entering the image. The supervisor receives only the exit status.
+	let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+	ensure!(
+		fd == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM),
+		"socket policy not installed"
+	);
+	let sink = File::options().write(true).open("/dev/null")?;
+	for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+		ensure!(
+			unsafe { libc::dup2(sink.as_raw_fd(), fd) } == fd,
+			"cannot suppress test output"
+		);
+	}
+	Ok(())
+}
+
 pub fn exec(args: &[&str]) -> Result<()> {
 	Err(enter(args)?.exec().into())
 }
@@ -161,17 +209,39 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 		n = n.min(limit(s)?);
 		args = rest
 	}
-	install(restrict(n)?)?;
+	let limits = restrict(n)?;
 	if let ["--mount-namespace", path, rest @ ..] = args {
 		let ns = File::open(path)?;
 		check(unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNS) })?;
 		args = rest
 	}
-	let [mode @ ("docker" | "normal"), root, cwd, prog, argv @ ..] = args else {
+	let stage = if let ["--private-files", stage, rest @ ..] = args {
+		args = rest;
+		Some(Path::new(*stage))
+	} else {
+		None
+	};
+	let [
+		mode @ ("docker" | "normal" | "investigation"),
+		root,
+		cwd,
+		prog,
+		argv @ ..,
+	] = args
+	else {
 		bail!("invalid guest-exec")
 	};
 	let root = Path::new(root);
 	directory(root)?;
+	let investigation = *mode == "investigation";
+	install(limits, investigation)?;
+	if investigation {
+		ensure!(stage.is_none(), "private files need normal rights");
+		isolate_tests(root)?;
+	} else if let Some(stage) = stage {
+		ensure!(*mode == "normal", "private files need normal rights");
+		layer::private_files(root, stage)?;
+	}
 	let mut cmd = Command::new(prog);
 	cmd.args(argv);
 	environment(root, &mut cmd)?;

@@ -1,5 +1,6 @@
 use super::upstream_fixtures;
 use super::*;
+use aidash_server::database::test_root;
 use reinhardt::ServerRouter as Router;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
@@ -76,16 +77,13 @@ async fn malformed_rows_fail_without_effect_replay_and_healthy_work_continues(
 	let endpoint = format!("{}/v1", server.url);
 	// The model fixture is a Keyless endpoint on loopback (ADR 0036).
 	f.store.keyless.permit_origin_of(&endpoint).unwrap();
-	f.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
-	let agent = f
-		.registry
-		.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry(
+	crate::common::register_entry(&f.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await;
+	let agent = crate::common::register_entry(&f
+		.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry(
 			"agent",
 			"research",
 			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Finish","bindings":[],"remove_default":[]}),
-		))
-		.await
-		.unwrap();
+		)).await;
 	let thread = store
 		.create_thread(&ACME, "alice", "Isolation")
 		.await
@@ -172,7 +170,11 @@ async fn malformed_rows_fail_without_effect_replay_and_healthy_work_continues(
 	for _ in 0..16 {
 		worker.worker_once().await.unwrap();
 	}
-	let finished = store.run(&ACME, healthy.id).await.unwrap();
+	let finished = aidash_server::database::test_root(async |outside| {
+		store.run(outside, &ACME, healthy.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		finished.phase(),
 		RunPhase::Completed,
@@ -181,19 +183,33 @@ async fn malformed_rows_fail_without_effect_replay_and_healthy_work_continues(
 	);
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
 	for run in damaged {
-		let inspected = store.inspect_run(&ACME, run.id).await.unwrap();
+		let inspected = test_root(async |outside| store.inspect_run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 		assert_eq!(inspected.phase, RunPhase::Failed);
 		assert_eq!(
-			store.task(&ACME, run.task_id).await.unwrap().status,
+			aidash_server::database::test_root(async |outside| store
+				.task(outside, &ACME, run.task_id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			TaskStatus::Failed
 		);
 		assert!(!inspected.causes.end_detail().unwrap().contains("sensitive"));
 	}
 	for (run, phase) in newer {
-		let inspected = store.inspect_run(&ACME, run.id).await.unwrap();
+		let inspected = test_root(async |outside| store.inspect_run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 		assert_eq!(inspected.phase, phase, "{inspected:?}");
 		assert_ne!(
-			store.task(&ACME, run.task_id).await.unwrap().status,
+			aidash_server::database::test_root(async |outside| store
+				.task(outside, &ACME, run.task_id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			TaskStatus::Failed
 		);
 	}
@@ -244,17 +260,32 @@ async fn malformed_state_respects_pause_live_lease_terminal_and_stop_controls(
 	)
 	.await;
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
-	assert_eq!(store.inspect_runs(&ACME).await.unwrap().len(), 3);
 	assert_eq!(
-		store.inspect_run(&ACME, paused.id).await.unwrap().control,
+		test_root(async |outside| store.inspect_runs(outside, &ACME).await)
+			.await
+			.unwrap()
+			.len(),
+		3
+	);
+	assert_eq!(
+		test_root(async |outside| store.inspect_run(outside, &ACME, paused.id).await)
+			.await
+			.unwrap()
+			.control,
 		RunControl::Paused
 	);
 	assert_eq!(
-		store.inspect_run(&ACME, live.id).await.unwrap().lease_owner,
+		test_root(async |outside| store.inspect_run(outside, &ACME, live.id).await)
+			.await
+			.unwrap()
+			.lease_owner,
 		Some(token)
 	);
 	assert_eq!(
-		store.inspect_run(&ACME, terminal.id).await.unwrap().phase,
+		test_root(async |outside| store.inspect_run(outside, &ACME, terminal.id).await)
+			.await
+			.unwrap()
+			.phase,
 		RunPhase::Completed
 	);
 	assert!(
@@ -273,11 +304,19 @@ async fn malformed_state_respects_pause_live_lease_terminal_and_stop_controls(
 	worker.worker_once().await.unwrap();
 	worker.worker_once().await.unwrap();
 	assert_eq!(
-		store.inspect_run(&ACME, paused.id).await.unwrap().phase,
+		test_root(async |outside| store.inspect_run(outside, &ACME, paused.id).await)
+			.await
+			.unwrap()
+			.phase,
 		RunPhase::Cancelled
 	);
 	assert_eq!(
-		store.task(&ACME, paused.task_id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, paused.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Cancelled
 	);
 	cleanup(store, &url, &schema).await;
@@ -309,8 +348,8 @@ async fn bounded_recovery_advances_past_a_full_page_of_future_waits(
 		)
 		.await;
 	}
-	let _holder = store.pool.fixture_driver().begin().await.unwrap();
-	let mut holder = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	// Another worker holds these rows.
+	let mut holder = f.store.pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
 	let ids = aidash_server::database::lock_order::SortedIds::new(ids);
 	let locked = aidash_server::database::lock_order::scalar_all::<Uuid>(
 		&mut *holder,
@@ -357,6 +396,156 @@ async fn bounded_recovery_advances_past_a_full_page_of_future_waits(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn resume_clears_a_system_pause_even_when_the_pending_state_does_not_change(
+	#[from(super::store)] _store_fixture: StoreFuture,
+	#[from(super::federation)]
+	#[with(_store_fixture.clone())]
+	_federation: common::RuntimeFuture,
+) {
+	use aidash_application::{ports::ExecutionRecoveryStore, recovery::Pause};
+	use aidash_server::apps::execution::repositories::RecoveryRepository;
+
+	let (store, url, schema) = _store_fixture.clone().await.parts();
+	let f = _federation.await.federation;
+	let agent = seed(&f.registry).await;
+	let run = create_alone(&f, &agent, "Resume").await;
+	let token = Uuid::new_v4();
+	let owned = store.lease_run(token, 60).await.unwrap().unwrap();
+	assert_eq!(owned.id, run.id);
+	RecoveryRepository {
+		store: store.clone(),
+	}
+	.pause(&owned, token, "route unavailable", Pause::MediaRoute, None)
+	.await
+	.unwrap();
+	let paused =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
+	assert_eq!(paused.control, RunControl::Paused);
+	assert_eq!(paused.causes.wait_detail(), Some("route unavailable"));
+
+	let resumed = store
+		.control(&ACME, run.id, RunControlAction::Resume)
+		.await
+		.unwrap();
+	assert_eq!(resumed.control, RunControl::Active);
+	assert!(resumed.causes.current_wait.is_none());
+	let stored =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
+	assert_eq!(stored.causes, resumed.causes);
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		paused.stored_pending().unwrap()
+	);
+	cleanup(store, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn resume_after_a_second_pause_keeps_the_question_under_the_run_lock(
+	#[from(super::store)] _store_fixture: StoreFuture,
+	#[from(super::federation)]
+	#[with(_store_fixture.clone())]
+	_federation: common::RuntimeFuture,
+) {
+	let (store, url, schema) = _store_fixture.clone().await.parts();
+	let f = _federation.await.federation;
+	let agent = seed(&f.registry).await;
+	let run = create_alone(&f, &agent, "Question").await;
+	let token = Uuid::new_v4();
+	let mut owned = store.lease_run(token, 60).await.unwrap().unwrap();
+	assert_eq!(owned.id, run.id);
+	common::pause_leased_question(&f, &mut owned, token).await;
+	let held = store
+		.control(&ACME, run.id, RunControlAction::Pause)
+		.await
+		.unwrap();
+	assert_eq!(held.causes.wait_detail(), Some("authority withdrawn"));
+	let resumed = store
+		.control(&ACME, run.id, RunControlAction::Resume)
+		.await
+		.unwrap();
+	assert_eq!(resumed.control, RunControl::Active);
+	assert_eq!(resumed.causes.wait_detail(), Some("Waiting for an answer"));
+	let stored =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
+	assert_eq!(stored.causes, resumed.causes);
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		owned.stored_pending().unwrap()
+	);
+	cleanup(store, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn resume_restores_failure_delivery_under_the_run_lock(
+	#[from(super::store)] _store_fixture: StoreFuture,
+	#[from(super::federation)]
+	#[with(_store_fixture.clone())]
+	_federation: common::RuntimeFuture,
+) {
+	use aidash_domain::run_state::{
+		FailureTarget, RunEvent, RunSlot, StepObservation, TerminalCause, TerminalKind, WaitKind,
+		next,
+	};
+
+	let (store, url, schema) = _store_fixture.clone().await.parts();
+	let f = _federation.await.federation;
+	let agent = seed(&f.registry).await;
+	let run = create_alone(&f, &agent, "Resume delivery").await;
+	let token = Uuid::new_v4();
+	let mut owned = store.lease_run(token, 60).await.unwrap().unwrap();
+	assert_eq!(owned.id, run.id);
+	let transition = next(
+		RunSlot::from_run(&owned),
+		RunEvent::Observed(StepObservation::FailureDeliveryEntered {
+			target: FailureTarget::Failed,
+			wake_at: owned.updated_at,
+			declared_cause: Some(TerminalCause::new(TerminalKind::CouldNot)),
+			ending_cause: TerminalCause::new(TerminalKind::HarnessFailure),
+			detail: "delivering failure".into(),
+		}),
+		owned.updated_at,
+	)
+	.unwrap();
+	transition.slot.apply_to_run(&mut owned);
+	common::pause_leased_wait(&store, &owned, token).await;
+	let paused =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
+	assert_eq!(paused.causes.wait_detail(), Some("authority withdrawn"));
+	let resumed = store
+		.control(&ACME, run.id, RunControlAction::Resume)
+		.await
+		.unwrap();
+	assert_eq!(resumed.control, RunControl::Active);
+	assert_eq!(
+		resumed.causes.current_wait.as_ref().unwrap().kind,
+		WaitKind::Delivery
+	);
+	assert_eq!(resumed.causes.ended_by(), Some(TerminalKind::CouldNot));
+	let stored =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
+	assert_eq!(stored.causes, resumed.causes);
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		owned.stored_pending().unwrap()
+	);
+	assert!(store.lease_run(Uuid::new_v4(), 60).await.unwrap().is_none());
+	cleanup(store, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn invalid_context_failure_delivery_can_resume_without_effect_execution(
 	#[from(super::store)] _store_fixture: StoreFuture,
 	#[from(super::federation)]
@@ -397,7 +586,9 @@ async fn invalid_context_failure_delivery_can_resume_without_effect_execution(
 	.await;
 	// Claiming repairs only the disposition; it never constructs a usable Context.
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
-	let pending = store.inspect_run(&ACME, run.id).await.unwrap();
+	let pending = test_root(async |outside| store.inspect_run(outside, &ACME, run.id).await)
+		.await
+		.unwrap();
 	assert!(pending.state.as_ref().unwrap().failure_delivery());
 	assert!(pending.context.is_none());
 	assert!(pending.state_error.is_some());
@@ -410,7 +601,12 @@ async fn invalid_context_failure_delivery_can_resume_without_effect_execution(
 	};
 	worker.worker_once().await.unwrap();
 	assert_eq!(
-		store.task(&ACME, run.task_id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Running
 	);
 	let resumed = store
@@ -419,13 +615,23 @@ async fn invalid_context_failure_delivery_can_resume_without_effect_execution(
 		.unwrap();
 	assert_eq!(resumed.control, RunControl::Active);
 	assert!(resumed.state.as_ref().unwrap().failure_delivery());
+	assert!(pending.causes.current_wait.is_some());
+	assert_eq!(resumed.causes, pending.causes);
 	worker.worker_once().await.unwrap();
 	assert_eq!(
-		store.inspect_run(&ACME, run.id).await.unwrap().phase,
+		test_root(async |outside| store.inspect_run(outside, &ACME, run.id).await)
+			.await
+			.unwrap()
+			.phase,
 		RunPhase::Failed
 	);
 	assert_eq!(
-		store.task(&ACME, run.task_id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &ACME, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Failed
 	);
 	let context: Value = sqlx::query_scalar(
@@ -450,7 +656,13 @@ async fn invalid_context_failure_delivery_can_resume_without_effect_execution(
 	.await
 	.unwrap();
 	assert_eq!(effects, 0);
-	assert_eq!(store.inspect_run(&ACME, run.id).await.unwrap().step, 0);
+	assert_eq!(
+		test_root(async |outside| store.inspect_run(outside, &ACME, run.id).await)
+			.await
+			.unwrap()
+			.step,
+		0
+	);
 	// seed's provider endpoint is unavailable: any provider replay would fail
 	// worker_once rather than delivering the task's Failed disposition.
 	cleanup(store, &url, &schema).await;
@@ -494,7 +706,9 @@ async fn a_declared_could_not_keeps_its_reason_through_failure_delivery(
 	.await
 	.unwrap();
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
-	let pending = store.inspect_run(&ACME, run.id).await.unwrap();
+	let pending = test_root(async |outside| store.inspect_run(outside, &ACME, run.id).await)
+		.await
+		.unwrap();
 	assert!(pending.state.as_ref().unwrap().failure_delivery());
 	let causes = &pending.causes;
 	assert_eq!(
@@ -509,7 +723,9 @@ async fn a_declared_could_not_keeps_its_reason_through_failure_delivery(
 	.worker_once()
 	.await
 	.unwrap();
-	let ended = store.inspect_run(&ACME, run.id).await.unwrap();
+	let ended = test_root(async |outside| store.inspect_run(outside, &ACME, run.id).await)
+		.await
+		.unwrap();
 	assert_eq!(ended.phase, RunPhase::Failed);
 	let causes = &ended.causes;
 	assert_eq!(
@@ -518,7 +734,11 @@ async fn a_declared_could_not_keeps_its_reason_through_failure_delivery(
 	);
 	assert_eq!(causes.end_detail(), Some(REASON));
 	assert!(causes.current_wait.is_none(), "{causes:?}");
-	let task = store.task(&ACME, run.task_id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &ACME, run.task_id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, TaskStatus::Failed);
 	assert_eq!(
 		task.outcome,

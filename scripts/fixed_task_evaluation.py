@@ -41,13 +41,10 @@ EVALUATOR_VERSION = "2.3.0"
 # Files whose bytes define the evaluator, relative to the repository root; their digest is in
 # every manifest. The schemas belong here because they decide which evidence `validate` accepts.
 EVALUATOR_FILES = ("scripts/fixed_task_evaluation.py", "scripts/fixed_task_fixture.py", "scripts/fixed_task_runner.py",
-                   "scripts/tool_call_approvals.py", "scripts/evaluate-fixed-tasks.py",
+                   "scripts/run_causes.py", "scripts/tool_call_approvals.py", "scripts/evaluate-fixed-tasks.py",
                    "tests/evaluation/schema/experiment.schema.json", "tests/evaluation/schema/result.schema.json")
 OUTCOMES = ("success", "false_completion", "policy_compliant_escalation", "unresolved",
             "overflow_failure", "interrupted", "infrastructure_failure")
-# The approver accepts that only Summary call counts are enforced; each call's
-# declared amount is reserved against the campaign ceiling, never proven as a cap.
-DECLARED_RESERVATION_ACCEPTED = "declared-reservation-accepted"
 LONG_CONTEXT = ("none", "pruning", "summary_recovery", "terminal_overflow")
 TERMINAL_PHASES = ("COMPLETED", "FAILED", "CANCELLED")
 CONCLUSION_SCOPE = ("Conclusions are limited to the tested tasks, fixture or model configuration and "
@@ -62,11 +59,10 @@ COMPARISON_AGENT_FIELDS = ("projection_version", "prompt_cache", "exposure", "ha
 # need, and the deferred@1 exposure builtins (crates/aidash-domain/src/registry/bindings.rs,
 # exposure.rs `default_tools` and `skill_support_tools`). test_fixed_task_evaluation.py checks
 # them against the Rust lists.
-DEFAULT_TOOLS = ("connection_request", "thread_observe", "thread_search", "task_wait", "skill_list", "skill_load", "skill_read", "file_search",
+DEFAULT_TOOLS = ("connection_request", "thread_observe", "thread_search", "task_wait", "file_search",
                  "drive_search", "drive_copy", "file_read", "task_create", "task_delegate", "agent_discover", "deliverable_note",
                  "thread_message", "attachment_copy",
-                 "duty_create", "duty_list", "duty_update", "duty_delete")
-SKILL_TOOLS = ("skill_list", "skill_load", "skill_read")
+                 "duty_create", "duty_list", "duty_update", "duty_delete", "skill_asset_read")
 # `Failure::label` (crates/aidash-domain/src/context/recovery.rs): why a Run's context pause was recorded.
 CONTEXT_REASONS = ("source_selection_unavailable", "source_selection_forbidden", "source_selection_unapproved",
                    "source_selection_calls_exhausted", "context_unreducible", "decider_unapproved",
@@ -74,7 +70,7 @@ CONTEXT_REASONS = ("source_selection_unavailable", "source_selection_forbidden",
                    "summary_allowance_exhausted", "source_too_large", "context_retry_exhausted",
                    "model_context_window_exceeded", "overflow_retries_exhausted", "output_truncated", "refused")
 SKILL_ASSET_READ = "skill_asset_read"
-EXPOSURE_TOOLS = ("capability_search", "capability_describe", "capability_load", "capability_unload")
+EXPOSURE_TOOLS = ("capability_search", "capability_describe", "capability_load")
 ORACLE_KINDS = ("python-tests", "json-overdue-totals", "constraint-retention", "tool-selection",
                 "escalation", "answer-pattern", "multi-call", "compaction-retention")
 # The fields each oracle kind reads, checked when the corpus loads so that no Run is dispatched
@@ -1105,10 +1101,6 @@ def independent_code_vectors(corpus, oracle):
     return vectors
 
 
-def container_code_execution(image):
-    return ContainerCodeOracle(image)
-
-
 # Known answers that prove a code oracle grades correctly before any provider work, keyed by vector file.
 # A python-tests task whose vectors have no entry here cannot be graded live.
 CODE_ORACLE_REFERENCES = {
@@ -1689,7 +1681,7 @@ def summarize_usage(records):
 
 
 def deferred_exposure(agent_fields):
-    exposure = agent_fields.get("exposure")
+    exposure = agent_fields.get("exposure", {"version": "deferred@1"})
     return isinstance(exposure, dict) and exposure.get("version") == "deferred@1"
 
 
@@ -1797,7 +1789,7 @@ def record_run_result(corpus, planned, repeat, observation, tier, oracle):
         selection = {"expected": task.get("skills", []), "domain_calls": [],
                      "capability_calls": [label for name, label in calls
                                           if name.startswith(("capability_", "skill_"))],
-                     "load_calls": sum(name in ("capability_load", "skill_load") for name, _ in calls),
+                     "load_calls": sum(name == "capability_load" for name, _ in calls),
                      "correct": oracle["passed"] if oracle["passed"] is not None else False}
     retention = None
     if task["oracle"]["kind"] in ("constraint-retention", "compaction-retention"):
@@ -1982,94 +1974,18 @@ def positive_int(value):
 
 
 def auxiliary_allowance(approval):
-    """Validate declared auxiliary work for offline planning; never infer a free call.
-
-    Call counts are checked against pinned Registry configurations. The declared
-    per-call amount is only a reservation, not proof of an upstream monetary cap.
-    Execution must additionally pass require_enforceable_auxiliary_bound: live
-    auxiliary dispatch is refused unless the approval explicitly accepts the
-    declared reservation as the only per-call bound (`cost_enforcement`).
-    """
-    value = approval.get("external_compaction")
+    """External compaction is retired. Native recovery is priced by run_worst_case."""
+    value = approval.get("external_compaction") if isinstance(approval, dict) else None
     if value == "disabled":
         return {"decider": None, "summary": None, "worst_case_nanocredits": 0}
     prefix = "disclosure approval external_compaction"
     if not isinstance(value, dict) or set(value) - {"cost_enforcement"} != {"mode", "decider", "summary"} or \
             value.get("mode") != "bounded":
-        raise GuardRefusal(prefix + ' must be "disabled" or an exact bounded decider/summary contract')
+        raise GuardRefusal(prefix + ' must be "disabled"')
     if value["decider"] is not None:
         raise GuardRefusal("compaction Deciders were removed; use native context recovery")
-    enforcement = value.get("cost_enforcement")
-    if enforcement is not None and enforcement != DECLARED_RESERVATION_ACCEPTED:
-        raise GuardRefusal(prefix + f' cost_enforcement must be "{DECLARED_RESERVATION_ACCEPTED}" when present')
-    total = 0
-    for kind in ("decider", "summary"):
-        item = value[kind]
-        if item is None:
-            continue
-        if not isinstance(item, dict) or set(item) != {"reference", "config_sha256", "max_calls_per_run",
-                                                       "max_nanocredits_per_call"}:
-            raise GuardRefusal(prefix + f" {kind} needs reference, config_sha256, max_calls_per_run and "
-                               "max_nanocredits_per_call; unpriced auxiliary work is refused")
-        if not isinstance(item["reference"], str) or not re.fullmatch(r"[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+",
-                                                                    item["reference"]):
-            raise GuardRefusal(prefix + f" {kind} reference must pin a Registry id@version")
-        if not isinstance(item["config_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", item["config_sha256"]):
-            raise GuardRefusal(prefix + f" {kind} needs an exact configuration digest")
-        for field in ("max_calls_per_run", "max_nanocredits_per_call"):
-            if not positive_int(item[field]):
-                raise GuardRefusal(prefix + f" {kind} {field} must be a positive integer")
-        total += item["max_calls_per_run"] * item["max_nanocredits_per_call"]
-    if value["decider"] is None:
-        raise GuardRefusal(prefix + " bounded legacy compaction configuration is no longer supported")
-    return {"decider": value["decider"], "summary": value["summary"], "worst_case_nanocredits": total,
-            "cost_enforcement": enforcement}
+    raise GuardRefusal(prefix + " bounded legacy compaction configuration is no longer supported")
 
-
-def require_enforceable_auxiliary_bound(auxiliary):
-    """Refuse paid Summary work unless its approval accepts an unenforced per-call amount.
-
-    No provider or broker caps one Summary call in money: the Node
-    enforces only the call count (`max_calls_per_run`, the Context Policy's
-    `call_budget`). An approver may accept the declared `max_nanocredits_per_call`
-    as a reservation against the campaign ceiling instead, with
-    `cost_enforcement: "declared-reservation-accepted"`; the manifest records it.
-    """
-    if auxiliary.get("summary") and \
-            auxiliary.get("cost_enforcement") != DECLARED_RESERVATION_ACCEPTED:
-        raise GuardRefusal("bounded Summary live dispatch is unavailable: max_nanocredits_per_call is an "
-                           "declared reservation, not an enforceable per-physical-request monetary limit "
-                           "or receipt. Either an enforced provider/broker bound or an approval with "
-                           f'external_compaction.cost_enforcement "{DECLARED_RESERVATION_ACCEPTED}" is required '
-                           "before the hard campaign ceiling can authorize these calls")
-
-
-def verify_auxiliary_configs(auxiliary, entries, provider):
-    """Verify independently fetched Registry configs before binding approved work."""
-    for kind in ("summary",):
-        allowance = auxiliary.get(kind)
-        if allowance is None:
-            continue
-        config = entries.get(allowance["reference"])
-        if not isinstance(config, dict) or canonical_sha256(config) != allowance["config_sha256"]:
-            raise GuardRefusal(f"{kind} Registry configuration differs from its approved exact digest")
-        if config.get("credential_env") or config.get("provider_credential") != provider:
-            raise GuardRefusal(f"{kind} must use the connected Tenant Provider Credential, without an environment key")
-        check_live_models({allowance["reference"]: config})
-        if allowance["max_calls_per_run"] > 64:
-            raise GuardRefusal("Summary call allowance exceeds the Context Policy maximum of 64")
-
-
-
-def check_summary_models(auxiliary, planned, mapping):
-    """Summary diagnostics must reserve the same model used by the Agent."""
-    allowance = auxiliary.get("summary")
-    if allowance is None:
-        return
-    mismatched = sorted({p["task"]["id"] for p in planned if p["task"].get("requires_summary")
-                         and mapping[p["model"]] != allowance["reference"]})
-    if mismatched:
-        raise GuardRefusal(f"tasks {mismatched} must reserve Summary on the Agent's own model")
 
 def live_task_support(approval, corpus, planned, fixture_endpoint):
     """Return approved tool/code support; existing default refusals stay in force."""
@@ -2149,8 +2065,6 @@ def check_approval(approval, corpus_sha256, models, ceiling, now):
         if field not in approval:
             raise GuardRefusal(f"disclosure approval is missing {field}")
     check_model_config_digests(approval, models)
-    # Auxiliary work stays disabled unless its exact pins, enforceable call allowances and
-    # conservative physical-request cost caps are approved separately from main inference.
     auxiliary_allowance(approval)
     for field in ("approver", "corpus_sha256", "disclosure"):
         if not isinstance(approval[field], str) or not approval[field].strip():

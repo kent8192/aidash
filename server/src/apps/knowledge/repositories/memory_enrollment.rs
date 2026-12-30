@@ -249,20 +249,20 @@ mod tests {
 	use super::*;
 	use crate::apps::{
 		execution::test_database::{DatabaseFixture, database},
-		knowledge::repositories::fixture::{administrator, bounds, reference, setup},
+		knowledge::repositories::fixture::{administrator, reference, setup},
 	};
 	use crate::authorization::identity::Actor;
-	use aidash_domain::memory::{Bounds, enrollment::Route};
+	use crate::database::fixture::AccessFixture as _;
+	use aidash_domain::memory::enrollment::Route;
 	use rstest::rstest;
 
 	#[rstest]
 	#[tokio::test]
 	async fn enrollment_defaults_disabled_and_requires_its_current_revision(
 		#[future] database: DatabaseFixture,
-		bounds: Bounds,
 	) {
 		let database = database.await;
-		let (store, _, thread) = setup(&database, bounds).await;
+		let (store, _, thread) = setup(&database).await;
 		let Actor::Subject(identity) = administrator(&store).await else {
 			panic!("memory learning requires a Tenant person");
 		};

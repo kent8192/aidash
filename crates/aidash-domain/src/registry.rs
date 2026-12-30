@@ -220,14 +220,16 @@ pub struct AgentConfig {
 	pub model: Option<EntityRef>,
 	pub reference_embedding: Option<EntityRef>,
 	pub instructions: String,
-	/// Omitted uses immediate exposure; see [`AgentConfig::exposure_policy`].
-	pub exposure: Option<crate::exposure::ExposurePolicy>,
+	/// As written in the definition; `None` or `"legacy@1"` is retired.
+	pub exposure: Option<crate::exposure::ExposurePin>,
 	/// As written in the definition; `None` renders as Native.
 	pub projection_version: Option<crate::projection::ProjectionPin>,
 	/// As written in the definition; `None` means `structured@4`.
 	pub harness_contract: Option<crate::harness_contract::HarnessContractPin>,
 	/// As written in the definition; `None` means enabled (ADR 0115).
 	pub prompt_cache: Option<crate::projection::PromptCache>,
+	/// As written in the definition; `None` means `auto` (ADR 0267).
+	pub prompt_cache_ttl: Option<crate::projection::PromptCacheTtl>,
 	pub agent_plugins: Vec<crate::agent_plugin::AgentPluginRef>,
 	pub agent_plugin_settings: crate::agent_plugin::PluginSettings,
 	pub core_capabilities: crate::capabilities::CoreCapabilities,
@@ -239,6 +241,17 @@ pub struct AgentConfig {
 	/// Builtin operations admitted by the Binding snapshot.
 	pub operations: std::collections::BTreeSet<String>,
 	pub skills: Vec<EntityRef>,
+}
+impl AgentConfig {
+	/// Decode an already-stored or snapshotted Agent configuration, ignoring
+	/// only the deferred exposure byte-cap keys retired in ADR 0272 while still
+	/// validating the rest of the definition. New registrations must use strict
+	/// `serde_json::from_value::<AgentConfig>`.
+	pub fn from_stored(value: Value) -> crate::Result<Self> {
+		let input = bindings::AgentBindings::from_stored(value)?;
+		input.validate()?;
+		Ok(Self::from_definition(input))
+	}
 }
 impl<'de> Deserialize<'de> for AgentConfig {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -280,6 +293,24 @@ pub mod skill_import;
 pub mod workbench;
 
 pub mod bindings;
+
+/// Resolve the effective Exposure policy while keeping historical pins readable.
+/// Registration, admission and dispatch reject retired or omitted exposure.
+pub fn execution_exposure(
+	exposure: Option<crate::exposure::ExposurePin>,
+) -> std::result::Result<crate::exposure::ExposurePolicy, String> {
+	use crate::exposure::ExposurePin;
+
+	match exposure {
+		Some(ExposurePin::Active(policy)) => Ok(policy),
+		Some(ExposurePin::Retired(version)) => Err(format!(
+			"Exposure policy {version} has been retired. Use deferred@1."
+		)),
+		None => Err(
+			"Exposure policy legacy@1 (omitted exposure) has been retired. Use deferred@1.".into(),
+		),
+	}
+}
 
 /// Resolve the effective contract while keeping historical pins readable.
 /// Admission and dispatch reject all retired pins.

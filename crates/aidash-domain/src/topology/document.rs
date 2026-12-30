@@ -15,6 +15,10 @@ pub struct Topology {
 	pub why_entry_exit: String,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub load_balancing: Vec<LoadBalancing>,
+	/// Duties the team works with: created and ended with the Thread, or
+	/// existing ones it waits for or sends its result to.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub duties: Vec<super::DocumentDuty>,
 }
 
 impl Topology {
@@ -26,6 +30,7 @@ impl Topology {
 			threads,
 			why_entry_exit,
 			load_balancing,
+			duties,
 			entry_points: _,
 			exit_points: _,
 		} = self;
@@ -50,6 +55,7 @@ impl Topology {
 						.flat_map(QueueItemSpec::texts_mut)
 					}))
 			}))
+			.chain(duties.iter_mut().flat_map(super::DocumentDuty::texts_mut))
 	}
 }
 
@@ -260,11 +266,31 @@ pub struct LoadBalancing {
 	/// in this queue (ADR 0211, #1558).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub evidence_requirements: Vec<EvidenceRequirement>,
+	// Serial Fold Verification evaluated before merging each Queue item's
+	// Fold Scope into its target layer (ADR 0271).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub fold_verification: Option<crate::scratch::FoldVerificationPolicy>,
 	#[schemars(length(min = 1, max = 500))]
 	pub why: String,
 }
 
 impl LoadBalancing {
+	/// Dynamic sources are checked separately when their items become known.
+	pub fn declared_page_image_readers(&self) -> impl Iterator<Item = &String> {
+		let items = match &self.source {
+			Some(QueueSource::Items { items }) => items.as_slice(),
+			_ => &[],
+		};
+		let requirements = items.iter().flat_map(|input| match input {
+			QueueItemInput::Structured(item) => item.evidence_requirements.as_slice(),
+			QueueItemInput::Shorthand(_) => &[],
+		});
+		self.evidence_requirements
+			.iter()
+			.chain(requirements)
+			.flat_map(EvidenceRequirement::page_image_readers)
+	}
+
 	/// The criteria an item is judged against: its own when it states one,
 	/// otherwise the queue's.
 	pub fn effective_criteria<'a>(&'a self, item: &'a QueueItemSpec) -> &'a str {

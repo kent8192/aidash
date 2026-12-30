@@ -6,6 +6,7 @@ use super::machines::{
 	Gate, GatedBlobs, Rig, catalogue, observation_runner, observed, started as machine_started,
 };
 use super::*;
+use crate::database::test_root;
 use aidash_domain::scratch::{
 	execution_pod::ExecutionFence,
 	lifecycle::{CheckpointKey, CheckpointState, Command},
@@ -187,15 +188,21 @@ async fn healthy_pod_renews_and_expired_retires_while_copy_verification_is_block
 
 	catalogue(&rig.store, Digest::from_bytes([11; 32])).await;
 	let store = rig.store.clone();
-	let verifying = tokio::spawn(async move { outbox::run(&store).await });
+	let verifying =
+		tokio::spawn(
+			async move { test_root(async |outside| outbox::run(outside, &store).await).await },
+		);
 	gate.entered.notified().await;
 
 	// With VerifyCopy blocked in GatedBlobs, maintain still renews
 	// healthy and retires lapsed without waiting on any lock.
-	tokio::time::timeout(std::time::Duration::from_secs(10), maintain(&rig.store))
-		.await
-		.expect("maintain does not wait behind blocked copy verification")
-		.unwrap();
+	tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		test_root(async |outside| maintain(outside, &rig.store).await),
+	)
+	.await
+	.expect("maintain does not wait behind blocked copy verification")
+	.unwrap();
 
 	let healthy_pod = rig.slot(healthy_layer).await.pod.unwrap();
 	assert_eq!(healthy_pod.state, PodState::Running);
@@ -312,10 +319,15 @@ async fn stale_generation_and_lapsed_lease_are_fenced_while_copy_verification_bl
 
 	catalogue(&rig.store, Digest::from_bytes([12; 32])).await;
 	let store = rig.store.clone();
-	let verifying = tokio::spawn(async move { outbox::run(&store).await });
+	let verifying =
+		tokio::spawn(
+			async move { test_root(async |outside| outbox::run(outside, &store).await).await },
+		);
 	gate.entered.notified().await;
 
-	events::tick(&rig.store).await.unwrap();
+	test_root(async |outside| events::tick(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let retired_slot = rig.slot(lapsed_layer).await;
 	assert_eq!(retired_slot.pod.as_ref().unwrap().state, PodState::Lost);
 
@@ -342,19 +354,19 @@ async fn stale_generation_and_lapsed_lease_are_fenced_while_copy_verification_bl
 			json!({"name": "node-iso-stale", "uid": "node-iso-stale-uid", "boot_id": "boot-2"}),
 		],
 	);
-	tokio::time::timeout(
-		std::time::Duration::from_secs(10),
-		observations::poll(&rig.store),
-	)
-	.await
-	.expect("poll proceeds while copy verification blocks")
-	.unwrap();
+	tokio::time::timeout(std::time::Duration::from_secs(10), poll(&rig.store))
+		.await
+		.expect("poll proceeds while copy verification blocks")
+		.unwrap();
 
 	let after = rig.slot(lapsed_layer).await.pod.unwrap();
 	assert_eq!(after.state, PodState::Lost);
 	assert!(after.lease_expires_at.is_none());
 	assert!(matches!(
-		current_deadline(&rig.store, &lapsed_placed, false).await,
+		test_root(
+			async |outside| current_deadline(outside, &rig.store, &lapsed_placed, false).await
+		)
+		.await,
 		Err(Error::Conflict(_))
 	));
 
@@ -425,7 +437,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 		vec![json!({"task_layer_id": layer, "claim_uid": "claim-ho", "bytes": 21474836480_u64})],
 		vec![json!({"name": "node-iso-ho", "uid": "node-iso-ho-uid", "boot_id": "boot-3"})],
 	);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 
 	let after_stale = rig.slot(layer).await;
 	let pod_after_stale = after_stale.pod.as_ref().unwrap();
@@ -434,7 +446,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 	assert!(pod_after_stale.lease_expires_at.is_none());
 	assert_eq!(rig.rows(layer).await.layer.task_id, new_task);
 	assert!(matches!(
-		current_deadline(
+		test_root(async |outside| current_deadline(outside,
 			&rig.store,
 			&TaskPlacement {
 				fence: ExecutionFence {
@@ -447,7 +459,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 			},
 			false,
 		)
-		.await,
+		.await).await,
 		Err(Error::Conflict(msg)) if msg == "stale Task Pod generation"
 	));
 
@@ -501,7 +513,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 		vec![json!({"task_layer_id": layer, "claim_uid": "claim-ho", "bytes": 21474836480_u64})],
 		vec![json!({"name": "node-iso-ho", "uid": "node-iso-ho-uid", "boot_id": "boot-3"})],
 	);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let active_after = rig.slot(layer).await.pod.unwrap();
 	assert_eq!(active_after.state, PodState::Running);
 	assert_eq!(active_after.generation, resumed.fence.pod_generation);
@@ -566,7 +578,7 @@ async fn a_slow_ensure_holds_back_absence_but_not_the_lease(#[future] database: 
 	};
 	// Another ensure started 46 s ago and has not returned.
 	*reply.lock().unwrap() = reply_at((now - chrono::Duration::seconds(47)).timestamp());
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let pod = rig.slot(listed).await.pod.unwrap();
 	assert_eq!(pod.state, PodState::Running);
 	assert!(
@@ -580,7 +592,7 @@ async fn a_slow_ensure_holds_back_absence_but_not_the_lease(#[future] database: 
 	assert_eq!(waiting.generation, pending_placed.fence.pod_generation);
 	// The call returned and the Pod is still not listed: now it is gone.
 	*reply.lock().unwrap() = reply_at(now.timestamp());
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let gone = rig.slot(pending).await.pod.unwrap();
 	assert!(
 		gone.state == PodState::Lost || gone.generation > pending_placed.fence.pod_generation,
@@ -609,7 +621,7 @@ async fn an_in_flight_inventory_cannot_release_a_claim_learned_while_it_waited(
 	let task = rig.task().await;
 	let (layer, placed) = rig.place(task).await;
 	let store = rig.store.clone();
-	let earlier = tokio::spawn(async move { observations::poll(&store).await });
+	let earlier = tokio::spawn(async move { poll(&store).await });
 	tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
 		.await
 		.unwrap();
@@ -625,6 +637,12 @@ async fn an_in_flight_inventory_cannot_release_a_claim_learned_while_it_waited(
 	earlier.await.unwrap().unwrap();
 	let rows = rig.rows(layer).await;
 	assert_eq!(rows.layer.claim_uid.as_deref(), Some("new-pvc"));
+	// The worker still holds its original placement from before PodStarted.
+	let (_, claim) =
+		test_root(async |outside| current_deadline(outside, &rig.store, &placed, false).await)
+			.await
+			.unwrap();
+	assert_eq!(claim.as_deref(), Some("new-pvc"));
 	assert_eq!(rows.pod.unwrap().storage_bytes, charged);
 }
 
@@ -655,7 +673,7 @@ async fn a_replayed_node_loss_only_retires_pods_on_the_previous_boot(
 		)
 	};
 	*reply.lock().unwrap() = inventory(vec![listed(old, &first, "a")], "before");
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Running);
 	let mut next = inventory(vec![listed(new, &second, "b")], "after");
 	next["observations"] = json!([Observation {
@@ -672,7 +690,7 @@ async fn a_replayed_node_loss_only_retires_pods_on_the_previous_boot(
 	}]);
 	*reply.lock().unwrap() = next;
 	for _ in 0..2 {
-		observations::poll(&rig.store).await.unwrap();
+		poll(&rig.store).await.unwrap();
 		assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Lost);
 		let current = rig.slot(new).await.pod.unwrap();
 		assert_eq!(current.state, PodState::Running);
@@ -723,9 +741,9 @@ async fn a_watched_node_loss_retires_only_the_boot_it_names_without_an_inventory
 		},
 	};
 	*reply.lock().unwrap() = snapshot(vec![listed(old, &first, "a")], "before", true);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	*reply.lock().unwrap() = snapshot(vec![listed(new, &second, "b")], "after", false);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Running);
 	assert_eq!(rig.slot(new).await.pod.unwrap().state, PodState::Running);
 	// A bare name proves nothing about a recorded boot, and another Node
@@ -737,7 +755,7 @@ async fn a_watched_node_loss_retires_only_the_boot_it_names_without_an_inventory
 		gone(Some("same-node"), Some("before")),
 	]);
 	*reply.lock().unwrap() = next;
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Lost);
 	let current = rig.slot(new).await.pod.unwrap();
 	assert_eq!(current.state, PodState::Running);
@@ -797,7 +815,7 @@ async fn a_bare_node_record_learns_its_node_object_but_never_a_boot(
 		)
 	};
 	*reply.lock().unwrap() = inventory("node-object", "boot-1");
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	record_bare_node(&rig, placed.fence.pod_id, "worker").await;
 	assert_eq!(
 		recorded_node(&rig, placed.fence.pod_id).await,
@@ -806,7 +824,7 @@ async fn a_bare_node_record_learns_its_node_object_but_never_a_boot(
 	// The same Pod reports again: it learns the Node object, not the boot
 	// the node runs now, which may be later than the one it started on.
 	*reply.lock().unwrap() = inventory("node-object", "boot-2");
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(
 		recorded_node(&rig, placed.fence.pod_id).await,
 		json!({"name":"worker","uid":"node-object","boot_id":null})
@@ -814,10 +832,10 @@ async fn a_bare_node_record_learns_its_node_object_but_never_a_boot(
 	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
 	// A reboot cannot be attributed to it, but a replaced Node object can.
 	*reply.lock().unwrap() = inventory("node-object", "boot-3");
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
 	*reply.lock().unwrap() = inventory("replacement", "boot-4");
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Lost);
 }
 
@@ -845,7 +863,7 @@ async fn a_replayed_bare_node_loss_never_retires_a_bare_record_beside_an_invento
 		)
 	};
 	*reply.lock().unwrap() = inventory(vec![pod]);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	record_bare_node(&rig, placed.fence.pod_id, "worker").await;
 	// The Pod is not listed, so its own report cannot rename the record
 	// first. A name-only loss the Runner replays may be about an earlier
@@ -866,7 +884,7 @@ async fn a_replayed_bare_node_loss_never_retires_a_bare_record_beside_an_invento
 	for complete in [false, true] {
 		next["complete"] = json!(complete);
 		*reply.lock().unwrap() = next.clone();
-		observations::poll(&rig.store).await.unwrap();
+		poll(&rig.store).await.unwrap();
 		assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
 		assert_eq!(
 			recorded_node(&rig, placed.fence.pod_id).await,
@@ -961,7 +979,10 @@ async fn a_copy_stored_again_during_its_check_is_not_missing(
 	// The catalogue names a generation whose object is lost.
 	name_generation(stored + 40).await;
 	let store = rig.store.clone();
-	let verifying = tokio::spawn(async move { outbox::run(&store).await });
+	let verifying =
+		tokio::spawn(
+			async move { test_root(async |outside| outbox::run(outside, &store).await).await },
+		);
 	gate.entered.notified().await;
 	if repaired {
 		name_generation(stored).await;
@@ -986,8 +1007,171 @@ async fn a_copy_stored_again_during_its_check_is_not_missing(
 
 	// The command looks again, at the generation the catalogue names now.
 	gate.release.notify_one();
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let slot = rig.slot(layer).await;
 	assert_eq!(slot.layer.state, LayerState::Stowed);
 	assert_eq!(slot.layer.restore, Some(digest.to_string()));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn renewal_passes_a_held_slot_and_cannot_cross_generations(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	let first = now - chrono::Duration::seconds(15);
+	rig.step(
+		layer,
+		observed(&placed, machine_started("claim"), first),
+		first,
+	)
+	.await;
+	let mut owner = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
+	let before = lifecycle::load(&mut owner, layer).await.unwrap().unwrap();
+	let Event::Observed(event) = observed(&placed, machine_started("claim"), now) else {
+		unreachable!()
+	};
+	let mut report = observations::Report::of(event);
+	let pod = Some(placed.fence.pod_id);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	crate::database::sweep::bounded(observations::ingest(&mut tx, Some(layer), pod, &report))
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let deadline = now + LEASE_DURATION;
+	assert!(before.pod.unwrap().lease_expires_at.unwrap() < deadline);
+	assert_eq!(
+		test_root(async |outside| current_deadline(outside, &rig.store, &placed, false).await)
+			.await
+			.unwrap(),
+		(deadline.timestamp(), Some("claim".into()))
+	);
+	owner.commit().await.unwrap();
+	let renewed = rig.rows(layer).await;
+	assert_eq!(renewed.pod.unwrap().lease_expires_at, Some(deadline));
+	assert!(renewed.layer.last_active_at >= now);
+	let after = rig.step(layer, Event::Tick, deadline).await;
+	assert_eq!(after.step.slot.pod.unwrap().state, PodState::Lost);
+	report.observation.observed_at = Utc::now();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	observations::ingest(&mut tx, Some(layer), pod, &report)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert!(
+		rig.slot(layer)
+			.await
+			.pod
+			.unwrap()
+			.lease_expires_at
+			.is_none()
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn stale_volume_gone_revalidates_locked_heartbeat_after_concurrent_renewal(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	let initial = now - chrono::Duration::seconds(20);
+	let stale_cutoff = now - chrono::Duration::seconds(10);
+	let renewed_at = now;
+
+	rig.step(
+		layer,
+		observed(&placed, machine_started("claim-vg"), initial),
+		initial,
+	)
+	.await;
+	let task_generation = rig.slot(layer).await.layer.task_generation;
+
+	// Connection 1 begins ingesting a VolumeGone whose cutoff is newer than
+	// `initial` while the lease is still live (so apply_rows's expiry recheck
+	// would not fire). Pause right after lifecycle::load's unlocked overlay.
+	let (entered, release) = observations::hold_volume_gone_after_load(layer);
+	let vg_report = observations::Report::of(Observation {
+		pod_id: None,
+		task_layer_id: Some(layer),
+		pod_generation: None,
+		task_generation: Some(task_generation),
+		observed_at: stale_cutoff,
+		kind: ObservationKind::VolumeGone {
+			claim_uid: Some("claim-vg".into()),
+		},
+	});
+	let store_1 = rig.store.clone();
+	let scope_1 = rig.scope.clone();
+	let vg_task = tokio::spawn(async move {
+		let mut tx = store_1.control_pool.begin(&scope_1).await.unwrap();
+		observations::ingest(&mut tx, Some(layer), None, &vg_report)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	});
+
+	tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+		.await
+		.expect("VolumeGone ingest never reached post-load barrier")
+		.unwrap();
+
+	// Connection 2 commits a newer unchanged PodStarted pure heartbeat renewal
+	// while Connection 1 still holds the slot/Pod/Layer row locks.
+	let Event::Observed(started_event) = observed(&placed, machine_started("claim-vg"), renewed_at)
+	else {
+		unreachable!()
+	};
+	let renew_report = observations::Report::of(started_event);
+	let mut tx2 = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	crate::database::sweep::bounded(observations::ingest(
+		&mut tx2,
+		Some(layer),
+		Some(placed.fence.pod_id),
+		&renew_report,
+	))
+	.await
+	.unwrap();
+	tx2.commit().await.unwrap();
+	assert_eq!(
+		test_root(async |outside| current_deadline(outside, &rig.store, &placed, false).await)
+			.await
+			.unwrap(),
+		(
+			(renewed_at + LEASE_DURATION).timestamp(),
+			Some("claim-vg".into())
+		)
+	);
+
+	// Resume Connection 1: locking and re-reading the heartbeat must reveal the
+	// newer committed renewal and ignore the stale VolumeGone without mutating
+	// the Layer or queuing ReturnReservation / StopPod commands.
+	let _ = release.send(());
+	vg_task.await.unwrap();
+
+	let slot = rig.slot(layer).await;
+	assert_eq!(slot.layer.state, LayerState::Active);
+	assert!(slot.layer.has_volume);
+	assert_eq!(slot.pod.unwrap().state, PodState::Running);
+	let commands = rig.commands(layer).await;
+	assert!(
+		!commands
+			.iter()
+			.any(|c| matches!(c, Command::ReturnReservation | Command::StopPod { .. })),
+		"stale VolumeGone must not queue ReturnReservation or StopPod: {commands:?}"
+	);
 }

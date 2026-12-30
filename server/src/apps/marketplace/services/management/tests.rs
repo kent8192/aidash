@@ -40,10 +40,13 @@ async fn a_refusal_is_recorded_when_its_rollback_cannot_be_confirmed(
 		)
 		.await
 		.unwrap();
-	let issued = authorization
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
+	let issued = crate::database::test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let identity = SubjectIdentity {
 		http_session: None,
 		credential_id: issued.credential.id,

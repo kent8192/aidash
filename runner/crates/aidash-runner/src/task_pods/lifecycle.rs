@@ -34,7 +34,7 @@ impl Controller {
 		let mut body = serde_json::to_value(&settings).map_err(|_| bad())?;
 
 		let _lock = self.execution_lock.lock().await;
-		still_granted(lease_expires_at)?;
+		still_granted(&p, lease_expires_at)?;
 		body["placement"] = self.mountable(&p, &volume).await?;
 		self.renew_lease(&p, lease_expires_at.unsigned_abs())
 			.await?;
@@ -52,23 +52,30 @@ impl Controller {
 			Some(pod) if warm.is_none() => live::effective(pod, p)?,
 			_ => p.clone(),
 		};
-		if pod.is_some() && claim.is_none() {
-			return Err(live::layer_gone());
-		}
-		volume.admit(claim.as_ref())?;
-		if let Some(claim) = &claim {
-			live::check_claim(p, claim)?;
-			live::check_storage(p, claim)?;
+		let empty_dir = pod.as_ref().is_some_and(live::uses_empty_dir)
+			|| (pod.is_none()
+				&& self
+					.config
+					.get("storage_class")
+					.and_then(V::as_str)
+					.is_none_or(str::is_empty));
+		if empty_dir {
+			volume.admit_ephemeral(pod.as_ref())?;
+		} else {
+			if pod.is_some() && claim.is_none() {
+				return Err(live::layer_gone());
+			}
+			volume.admit(claim.as_ref())?;
+			if let Some(claim) = &claim {
+				live::check_claim(p, claim)?;
+				live::check_storage(p, claim)?;
+			}
 		}
 		self.refuse_other_writers(p).await?;
 		// A generation has one Pod. A late resend must not start a second one.
 		if pod.is_none() && (self.stop_recorded(p)? || !self.space_record(p)?["pod_uid"].is_null())
 		{
-			return Err(stale());
-		}
-		if pod.is_none() {
-			// A copy that still reads the volume would mix in what this Pod writes.
-			self.remove_reader(id(&p["layer_id"])?).await?;
+			return Err(stale_placement(p, "generation_ended"));
 		}
 		if let Some(pod) = warm {
 			self.claim_warm_pod(p, pod).await?;
@@ -114,8 +121,10 @@ impl Controller {
 		Ok(true)
 	}
 
-	/// Stop an idle Pod so that its Task Layer holds still. Whether no Pod
-	/// writes to the Layer any more.
+	/// Quiesce an idle live Pod so that its Task Layer holds still for a direct
+	/// live checkpoint without deleting the Pod or its Pod-owned ephemeral
+	/// volume (ADR 0278). Returns `false` while a command, a timed process or a
+	/// viewer holds it.
 	pub(crate) async fn quiesce_layer(
 		&self,
 		task: Uuid,
@@ -129,13 +138,21 @@ impl Controller {
 			live::check_claim(&p, claim)?;
 		}
 		self.refuse_other_writers(&p).await?;
-		if let Some(pod) = &pod {
-			let body = json!({"placement":live::effective(pod, &p)?});
-			if self.execution_scope(&body)?.has_activity(&body)? {
-				return Ok(false);
-			}
+		let Some(pod) = pod.filter(|pod| !live::ended(pod)) else {
+			return Ok(true);
+		};
+		let effective = live::effective(&pod, &p)?;
+		let body = json!({"placement": effective});
+		let scope = self.execution_scope(&body)?;
+		if scope.is_held(&body)? {
+			return Ok(false);
 		}
-		self.end_pod(&p, "stopped").await?;
+		let pod_uid = pod.metadata.uid.as_deref().ok_or_else(unavailable)?;
+		let slots = self.space_record(&p)?["command_slots"]
+			.as_u64()
+			.unwrap_or(32);
+		self.allow_commands(&name(&p), pod_uid, false, slots)
+			.await?;
 		Ok(true)
 	}
 }

@@ -224,6 +224,7 @@ pub fn output(observed: &Value, maximum: usize) -> Result<Value> {
 		return Ok(KnowledgeRefusal::JournalCellFailed {
 			error: observed["error"]["message"]
 				.as_str()
+				.or_else(|| observed["error"].as_str())
 				.unwrap_or_default()
 				.chars()
 				.take(256)

@@ -55,4 +55,6 @@ Both isolated profiles start `isolated_worker.py` with an explicit profile. The 
 
 A missing stop proof cannot release a writer. Once a container has started, its Pod is deleted only after the node guard proves the stop. This also holds after a failed run and when the Runner restarts. The one other proof is the loss of the Node: Kubernetes then marks the Pod `DeletionByPodGC`, and the Runner releases it. A Pod that ended without the times of its containers, on a lost Node or not, is not charged: the allocation keeps `evidence_lost` and counts as pending evidence. The Runner finishes the stops of its earlier isolated Pods before it admits new work.
 
+The typed Runner replaced the previous journal format (ADR 0236). The deployment-wide cutover drain was withdrawn because the typed Runner cannot resume or settle the old protocol and an unrelated old operation must not block new work. Drain old work with the matching Runner before upgrading. A legacy journal record at `<uuid>.json` reserves that operation ID. Document requests for it return unavailable and leave its evidence intact until the old work has been reconciled.
+
 The Runner reports a Document job it does not know as absent. The server settles a Reference row that names no Document job only on that answer. Any other answer keeps the row and its bytes.

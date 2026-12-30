@@ -9,7 +9,7 @@ use crate::{
 };
 use aidash_domain::{HumanRequest, RunMetadata, Task};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -79,13 +79,6 @@ impl Silence {
 			Ok(true) => access.task_visible(task).await,
 			refused => refused,
 		};
-		Ok(self.shows(task.id, access.classify_row(outcome).await?))
-	}
-
-	/// [`Self::task`] where the caller has just checked the Thread for many Tasks.
-	async fn task_of_readable_thread(&mut self, access: &mut Access, task: &Task) -> Result<bool> {
-		access.begin_row();
-		let outcome = access.task_visible(task).await;
 		Ok(self.shows(task.id, access.classify_row(outcome).await?))
 	}
 
@@ -199,17 +192,67 @@ impl CardWork {
 			}
 		}
 		let mut seen = BTreeSet::new();
+		let mut unconfirmed = BTreeMap::new();
 		while let Some(task) = queue.pop() {
 			if !seen.insert(task.id) {
 				continue;
 			}
 			queue.extend(children.remove(&Some(task.id)).unwrap_or_default());
-			if task.id == root.id || work.silence.task_of_readable_thread(access, &task).await? {
-				work.tasks.insert(task.id, task);
+			if task.id != root.id {
+				access.begin_row();
+				let outcome = access.task_visible(&task).await;
+				match access.classify_row(outcome).await? {
+					RowVisibility::Visible => {}
+					RowVisibility::Hidden => continue,
+					RowVisibility::Unconfirmed(node) => {
+						unconfirmed.insert(task.id, node);
+						continue;
+					}
+				}
 			}
+			work.tasks.insert(task.id, task);
+		}
+		// A viewer who may not see the Run learns nothing of the Task it works on,
+		// so not that a Node is silent about it either (ADR 0116).
+		let ids: Vec<Uuid> = unconfirmed.keys().copied().collect();
+		for run in latest_runs(access, &ids).await? {
+			access.begin_row();
+			let outcome = access.run_visible(&run).await;
+			if access.classify_row(outcome).await? == RowVisibility::Hidden {
+				unconfirmed.remove(&run.task_id);
+			}
+		}
+		for (task, node) in unconfirmed {
+			work.silence.note(task, node);
 		}
 		Ok(work)
 	}
+}
+
+/// The latest Run of each of `tasks`.
+pub(super) async fn latest_runs(access: &mut Access, tasks: &[Uuid]) -> Result<Vec<RunMetadata>> {
+	if tasks.is_empty() {
+		return Ok(Vec::new());
+	}
+	crate::database::query_as(
+		&Query::select()
+			.distinct_on([Alias::new("task_id")])
+			.columns(
+				crate::database::RUN_METADATA_COLUMNS
+					.iter()
+					.copied()
+					.map(Alias::new),
+			)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+			.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("task_id"), Order::Asc)
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await
 }
 
 struct PendingRequest {
@@ -228,6 +271,7 @@ pub(crate) struct Waits {
 	pub(crate) approvals: u64,
 	/// Whether this viewer can answer one of them.
 	pub(crate) actionable: bool,
+	pub(crate) reason: Option<aidash_domain::threads::kanban::YourTurnReason>,
 	/// The Tasks that wait, whoever can answer.
 	pub(crate) tasks: BTreeSet<Uuid>,
 	pub(crate) silence: Silence,
@@ -256,7 +300,10 @@ impl Waits {
 			waits.sources.run(&run.metadata);
 			waits.approvals += 1;
 			waits.tasks.insert(run.metadata.task_id);
-			waits.actionable |= may_approve(access, run).await?;
+			if may_approve(access, run).await? {
+				waits.actionable = true;
+				waits.reason = Some(aidash_domain::threads::kanban::YourTurnReason::Approval);
+			}
 		}
 
 		let requests: Vec<HumanRequest> = crate::database::query_as(
@@ -318,7 +365,15 @@ impl Waits {
 				.requests
 				.insert((request.thread_id, request.id));
 			let resource = access.human_resource(&request).await?;
-			waits.actionable |= access.decide(&resource, "human.answer").await?;
+			if access.decide(&resource, "human.answer").await? {
+				use aidash_domain::threads::kanban::YourTurnReason;
+				waits.actionable = true;
+				if request.kind == "APPROVAL_REQUIRED" || request.kind == "CONFIRMATION" {
+					waits.reason.get_or_insert(YourTurnReason::Approval);
+				} else {
+					waits.reason = Some(YourTurnReason::HumanRequest);
+				}
+			}
 			if request.kind == "APPROVAL_REQUIRED" || request.kind == "CONFIRMATION" {
 				waits.approvals += 1;
 			} else {

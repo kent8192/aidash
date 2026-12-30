@@ -276,8 +276,7 @@ pub fn plugin_shared_targets(entry: &crate::registry::Entry) -> Vec<(String, Str
 	if entry.kind != "agent" {
 		return Vec::new();
 	}
-	let Ok(agent) =
-		serde_json::from_value::<crate::registry::bindings::AgentBindings>(entry.config.clone())
+	let Ok(agent) = crate::registry::bindings::AgentBindings::from_stored(entry.config.clone())
 	else {
 		return Vec::new();
 	};

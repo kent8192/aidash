@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { setup } from "./collaboration-fixture";
+import { minimalAgentConfig } from "./registry-fixture";
 
 const facts = (
   repair: "manage_secret" | "ask_administrator" = "manage_secret",
@@ -41,12 +42,7 @@ async function routeAgents(page: Page) {
     kind: "agent",
     name: { en: "Researcher" },
     description: { en: "Readiness fixture" },
-    config: {
-      schema_version: 1,
-      bindings: [],
-      remove_default: [],
-      model: { id: "model", version: "1.0.0" },
-    },
+    config: minimalAgentConfig(),
   });
   await page.route("**/api/registry**", (route) => {
     const url = new URL(route.request().url());

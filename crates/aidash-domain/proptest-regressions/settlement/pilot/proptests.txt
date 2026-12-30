@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 134e9731c21352afa2c6ce85f1850e7e1b8a42cd2c5abc537188a06e4416af6a # shrinks to (initial_state, transitions, seen_counter) = (Reference { setups: [Setup { threshold: 0, max_repairs: 1, breaker_threshold: 2, slots: 1, max_items: 6 }, Setup { threshold: 0, max_repairs: 1, breaker_threshold: 2, slots: 1, max_items: 6 }], sides: [Expected { setup: Setup { threshold: 0, max_repairs: 1, breaker_threshold: 2, slots: 1, max_items: 6 }, queue: Queue { items: [], slots: 1, closed: false, breaker_threshold: 2, consecutive: 0, succeeded: false, unsettled: {}, hold: None, conductor_resumes: 0, reopenings: 0 }, gate: None }, Expected { setup: Setup { threshold: 0, max_repairs: 1, breaker_threshold: 2, slots: 1, max_items: 6 }, queue: Queue { items: [], slots: 1, closed: false, breaker_threshold: 2, consecutive: 0, succeeded: false, unsettled: {}, hold: None, conductor_resumes: 0, reopenings: 0 }, gate: None }], now: 0, accepted: true }, [Wave { side: 0, items: 4 }, Dispatch { side: 0, item: 3 }, Activate { side: 0 }, Finish { side: 0, item: 3, end: Deliver }, Dispatch { side: 0, item: 0 }, Finish { side: 0, item: 0, end: Deliver }, StartCheck { side: 0 }, Conclude { side: 0, finding: Unverifiable }, Reconfigure { side: 0, threshold: 0, fresh: true }], None)

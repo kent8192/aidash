@@ -1,4 +1,4 @@
-//! Isolated first-reading enforcement for Work Queue `independent_reading` (ADR 0211).
+//! Honor only isolation already recorded in a legacy Run until authorized release (ADR 0274).
 
 use super::*;
 use aidash_domain::{
@@ -68,15 +68,24 @@ pub(super) fn is_work_return(run: &Run, tool: &dyn ExecutionTool) -> bool {
 	identify_tool(run, &tool.contract()) == Some(IsolatedTool::WorkReturn)
 }
 
+/// Narrow `tool`'s specification to what the model is offered while
+/// `independent_pages` is non-empty, or `None` when `tool` is not offered.
+pub(super) fn offered_specification(run: &Run, tool: &dyn ExecutionTool) -> Option<ToolSpec> {
+	if !run.context.is_independent_reading() {
+		return None;
+	}
+	let pages = &run.context.independent_pages;
+	match identify_tool(run, &tool.contract())? {
+		IsolatedTool::FileRead => Some(narrow_file_read_spec(tool.specification(), pages)),
+		IsolatedTool::WorkReturn => Some(narrow_work_return_spec(tool.specification(), pages)),
+	}
+}
+
 /// Filter and narrow tool specifications offered to the model while `independent_pages` is non-empty.
 pub(super) fn offered_specifications(run: &Run, tools: &Tools) -> Vec<ToolSpec> {
-	let pages = &run.context.independent_pages;
 	tools
 		.values()
-		.filter_map(|tool| match identify_tool(run, &tool.contract())? {
-			IsolatedTool::FileRead => Some(narrow_file_read_spec(tool.specification(), pages)),
-			IsolatedTool::WorkReturn => Some(narrow_work_return_spec(tool.specification(), pages)),
-		})
+		.filter_map(|tool| offered_specification(run, tool.as_ref()))
 		.collect()
 }
 
@@ -143,6 +152,7 @@ fn narrow_work_return_spec(mut spec: ToolSpec, pages: &[(MediaSourceRef, u32)]) 
 				}),
 			);
 		}
+		params.remove("not");
 		params.insert("required".into(), json!(["content", "independent_reading"]));
 		params
 			.entry("additionalProperties")
@@ -412,6 +422,8 @@ impl Executor<'_> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::agent::page_fixture::{PageHome, PageReservation, page_store};
+	use crate::agent::page_image_tests::advance;
 	use aidash_application::ports::{
 		InferenceProgressSink, ModelProvider, bindings::BindingResolver,
 	};
@@ -517,53 +529,30 @@ mod tests {
 
 	struct TestState {
 		token: Uuid,
-		task: Mutex<Task>,
+		home: PageHome,
 		tools: Mutex<Tools>,
 		start_memory_called: AtomicBool,
 		semantic_source_called: AtomicBool,
-		complete_called: AtomicBool,
 		infer_outcomes: Mutex<VecDeque<Result<ModelResponse>>>,
 		requests: Mutex<Vec<ModelRequest>>,
 		cache_probes: Mutex<Vec<CapturedProbe>>,
 		last_diagnostic: Mutex<Option<(Uuid, aidash_domain::provider::cache::Diagnostic)>>,
 		writes: Mutex<Vec<(String, Run)>>,
-		inputs: Mutex<Vec<RunInput>>,
 	}
 
 	impl TestBackend {
 		fn new(run: &Run, tools: Tools) -> Self {
-			let now = run.updated_at;
 			Self(Arc::new(TestState {
 				token: run.lease_owner.unwrap(),
-				task: Mutex::new(Task {
-					id: run.task_id,
-					thread_id: run.thread_id,
-					title: "OCR item".into(),
-					description: "Read assigned page".into(),
-					status: TaskStatus::Open,
-					goal: Some("Verify reading".into()),
-					outcome: None,
-					outcome_reason: None,
-					requirements: json!({}),
-					owner: None,
-					created_by: "human".into(),
-					dependencies: vec![],
-					parent_id: None,
-					task_model: None,
-					started_by_duty: None,
-					revision: 0,
-					created_at: now,
-				}),
+				home: PageHome::new(run, "Read assigned page", Some("Verify reading".into())),
 				tools: Mutex::new(tools),
 				start_memory_called: AtomicBool::new(false),
 				semantic_source_called: AtomicBool::new(false),
-				complete_called: AtomicBool::new(false),
 				infer_outcomes: Mutex::new(VecDeque::new()),
 				requests: Mutex::new(vec![]),
 				cache_probes: Mutex::new(vec![]),
 				last_diagnostic: Mutex::new(None),
 				writes: Mutex::new(vec![]),
-				inputs: Mutex::new(vec![]),
 			}))
 		}
 
@@ -596,62 +585,18 @@ mod tests {
 		}
 	}
 
-	struct NoVisibility;
-
-	#[async_trait]
-	impl ExecutionVisibility for NoVisibility {
-		async fn suspend(&mut self) -> Result<()> {
-			Ok(())
-		}
-		async fn resume(&mut self) -> Result<()> {
-			Ok(())
-		}
-	}
-
 	#[async_trait]
 	impl BindingResolver for TestBackend {
-		async fn tools(&self, _: &Run) -> Result<Tools> {
+		async fn tools(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<Tools> {
 			Ok(self.0.tools.lock().unwrap().clone())
 		}
 	}
 
-	#[async_trait]
-	impl ExecutionCatalog for TestBackend {
-		async fn get_for_run(&self, _: &Run, id: &str, _: &str) -> Result<Entry> {
-			if id == "model" {
-				return Ok(self.model_entry());
-			}
-			Ok(serde_json::from_value(json!({
-				"id": id,
-				"version": "1.0.0",
-				"kind": "agent",
-				"name": {"en": id},
-				"description": {"en": "Fixture"},
-				"config": {}
-			}))
-			.unwrap())
-		}
-		fn skill_instructions(&self, _: &Entry) -> Result<String> {
-			Ok(String::new())
-		}
-		fn content_digest(&self, content: &str) -> String {
-			aidash_domain::registry::rules::digest(&json!(content))
-		}
-	}
-
-	#[async_trait]
-	impl ExecutionStore for TestBackend {
-		async fn wait_events(
-			&self,
-			_: &Run,
-			_: i64,
-			_: &aidash_domain::WaitFilter,
-		) -> Result<WaitEvents> {
-			Ok(WaitEvents::default())
-		}
-		async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
-			Ok(0)
-		}
+	page_store!(TestBackend {
 		async fn save_run(
 			&self,
 			run: &Run,
@@ -664,101 +609,6 @@ mod tests {
 				.lock()
 				.unwrap()
 				.push((event.as_str().to_owned(), run.clone()));
-			Ok(())
-		}
-		async fn start_inference(&self, _: &Run, _: Uuid, _: InferenceAttemptId) -> Result<()> {
-			Ok(())
-		}
-		async fn append_inference_progress(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: InferenceAttemptId,
-			_: &[aidash_domain::provider::progress::InferenceProgress],
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn finish_inference(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: InferenceAttemptId,
-			_: ProgressOutcome,
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
-			Ok(Event {
-				sequence: 1,
-				id: Uuid::new_v4(),
-				node: None,
-				thread_id: thread,
-				kind: kind.into(),
-				data,
-				created_at: chrono::Utc::now(),
-			})
-		}
-		async fn run_inputs(&self, _: Uuid) -> Result<Vec<RunInput>> {
-			Ok(self.0.inputs.lock().unwrap().clone())
-		}
-		async fn begin_final_completion(&self, _: &Run, _: Uuid) -> Result<bool> {
-			Ok(true)
-		}
-		async fn human_request(&self, _: &Run, _: &str, _: &str, _: &str) -> Result<HumanRequest> {
-			unreachable!()
-		}
-		async fn human_request_by_id(&self, _: Uuid) -> Result<HumanRequest> {
-			unreachable!()
-		}
-		async fn invocation_start(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: &str,
-			_: &str,
-			_: &Value,
-			_: bool,
-		) -> Result<InvocationOutcome> {
-			Ok(InvocationOutcome {
-				agent_refusal: false,
-				status: "STARTED".into(),
-				result: None,
-				uncertain_reason: None,
-				retrying: false,
-				unexecuted: true,
-			})
-		}
-		async fn invocation_dispatched(&self, _: &Run, _: Uuid, _: &str) -> Result<bool> {
-			Ok(false)
-		}
-		async fn invocation_start_batch(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: &[BatchInvocation<'_>],
-		) -> Result<Vec<InvocationOutcome>> {
-			unreachable!()
-		}
-		async fn finish_tool_result(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: &str,
-			output: &Value,
-			_: bool,
-		) -> Result<Value> {
-			Ok(output.clone())
-		}
-		async fn reconciliation_request(
-			&self,
-			_: &mut Run,
-			_: Uuid,
-			_: &str,
-			_: &str,
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn record_usage_dispatch(&self, _: &Run, _: Uuid, _: &UsageDispatch) -> Result<()> {
 			Ok(())
 		}
 		async fn complete_usage_record(&self, _: &Run, _: Uuid, _: &UsageOutcome) -> Result<()> {
@@ -792,11 +642,16 @@ mod tests {
 			*self.0.last_diagnostic.lock().unwrap() = Some((attempt, diagnostic.clone()));
 			Ok(())
 		}
-		async fn run_message_has_media(&self, _: &[Uuid]) -> Result<bool> {
+		async fn run_message_has_media(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &[Uuid],
+		) -> Result<bool> {
 			Ok(false)
 		}
 		async fn context_journal(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: Uuid,
 			_: u64,
 			_: u64,
@@ -806,135 +661,7 @@ mod tests {
 		async fn journal_context(&self, _: &Run, _: Uuid) -> Result<()> {
 			Ok(())
 		}
-		async fn begin_compaction(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: &aidash_domain::context::recovery::Attempt,
-			_: aidash_domain::context::recovery::SummaryAllowance,
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn settle_compaction(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: Uuid,
-			_: &aidash_domain::context::recovery::Settlement,
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn adopt_compaction(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: Uuid,
-			_: &aidash_domain::context::recovery::Settlement,
-		) -> Result<()> {
-			Ok(())
-		}
-	}
-
-	#[async_trait]
-	impl ExecutionHome for TestBackend {
-		fn local(&self) -> bool {
-			true
-		}
-		fn has_local_authority(&self) -> bool {
-			true
-		}
-		async fn task(&self) -> Result<Task> {
-			Ok(self.0.task.lock().unwrap().clone())
-		}
-		async fn claim(&self, _: &Task, _: &Entry) -> Result<Task> {
-			Ok(self.0.task.lock().unwrap().clone())
-		}
-		async fn transition(&self, next: TaskStatus) -> Result<Task> {
-			let mut task = self.0.task.lock().unwrap();
-			task.status = next;
-			Ok(task.clone())
-		}
-		async fn read_record(&self, _: &str, id: &str) -> Result<Value> {
-			let id: Uuid = id.parse().unwrap();
-			let inputs = self.0.inputs.lock().unwrap();
-			let input = inputs
-				.iter()
-				.find(|input| input.message_id == Some(id))
-				.expect("run input");
-			Ok(json!(Message {
-				causing_event: None,
-				dedup_key: None,
-				trace_id: None,
-				id,
-				thread_id: self.0.task.lock().unwrap().thread_id,
-				sender: input.sender.clone(),
-				content: input.content.clone(),
-				completion: None,
-				idempotency_key: Some(input.idempotency_key.clone()),
-				created_at: "2026-10-02T00:00:00Z".parse().unwrap(),
-				run_id: None,
-			}))
-		}
-		async fn read_record_chunk(&self, _: &str, _: &str, _: usize, _: usize) -> Result<Value> {
-			unreachable!()
-		}
-		async fn observation(&self, _: usize, _: usize) -> Result<Value> {
-			Ok(json!({}))
-		}
-		async fn step_observation(&self, _: usize, _: usize) -> Result<Value> {
-			Ok(json!({}))
-		}
-		async fn observation_fitted(
-			&self,
-			_: usize,
-			_: usize,
-			_: &ObservationFit<'_>,
-		) -> Result<Option<(usize, Value)>> {
-			unreachable!()
-		}
-		async fn child_summary(&self, _: Uuid) -> Result<ChildTaskSummary> {
-			Ok(ChildTaskSummary::default())
-		}
-		async fn complete(
-			&self,
-			_: &str,
-			completion: &aidash_domain::deliverable::Completion,
-			_: &[Uuid],
-		) -> Result<aidash_domain::deliverable::Completion> {
-			self.0.complete_called.store(true, Ordering::SeqCst);
-			Ok(completion.clone())
-		}
-		async fn abandon_unassigned(&self, _: Uuid, _: &[Uuid]) -> Result<Vec<Uuid>> {
-			Ok(vec![])
-		}
-		async fn report(&self, _: &str, _: &str, _: Value) -> Result<()> {
-			Ok(())
-		}
-		async fn response_message(
-			&self,
-			_: &mut aidash_application::OutsideTx,
-			_: Uuid,
-			_: i64,
-			_: &str,
-			_: &str,
-		) -> Result<()> {
-			Ok(())
-		}
-	}
-
-	#[async_trait]
-	impl InferenceReservation for TestBackend {
-		async fn settle(
-			self: Box<Self>,
-			_: &mut aidash_application::OutsideTx,
-			_: &ModelResponse,
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn abort(self: Box<Self>) -> Result<()> {
-			Ok(())
-		}
-	}
+	});
 
 	#[async_trait]
 	impl ExecutionAuthority for TestBackend {
@@ -944,20 +671,36 @@ mod tests {
 		fn is_remote(&self) -> bool {
 			false
 		}
-		async fn action(&self, _: &str, _: &str, _: Uuid) -> Result<()> {
+		async fn action(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &str,
+			_: &str,
+			_: Uuid,
+		) -> Result<()> {
 			Ok(())
 		}
-		async fn inference(&self) -> Result<()> {
+		async fn inference(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 			Ok(())
 		}
-		async fn tool(&self, _: &ToolCall, _: &ToolContract) -> Result<()> {
+		async fn tool(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &ToolCall,
+			_: &ToolContract,
+		) -> Result<()> {
 			Ok(())
 		}
-		async fn human_read(&self, _: Uuid) -> Result<()> {
+		async fn human_read(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: Uuid,
+		) -> Result<()> {
 			Ok(())
 		}
 		async fn tool_call_approval(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			_: aidash_application::ports::capabilities::approvals::ToolCallRequest,
 		) -> Result<aidash_application::ports::capabilities::approvals::ToolCallApproval> {
@@ -965,15 +708,21 @@ mod tests {
 		}
 		async fn approval_mode(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 		) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
 			Ok(None)
 		}
-		async fn answer_deadline(&self, _: &Run) -> Result<Option<i64>> {
+		async fn answer_deadline(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<Option<i64>> {
 			Ok(None)
 		}
 		async fn approval_judgement(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			_: Uuid,
 		) -> Result<Option<aidash_application::ports::capabilities::approvals::JudgeRequest>> {
@@ -981,6 +730,7 @@ mod tests {
 		}
 		async fn settle_judgement(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			_: Uuid,
 			_: aidash_application::capabilities::approvals::Settlement,
@@ -1024,10 +774,11 @@ mod tests {
 		}
 		async fn admit_inference(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: Uuid,
 			_: &ModelRequest,
 		) -> Result<Option<Box<dyn InferenceReservation>>> {
-			Ok(Some(Box::new(self.clone())))
+			Ok(Some(Box::new(PageReservation)))
 		}
 		async fn release(&self) -> Result<()> {
 			Ok(())
@@ -1035,7 +786,7 @@ mod tests {
 		async fn recheck_inference(&self) -> Result<()> {
 			Ok(())
 		}
-		async fn resume(&self) -> Result<()> {
+		async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 			Ok(())
 		}
 	}
@@ -1106,15 +857,15 @@ mod tests {
 			Some(self)
 		}
 		fn home(&self, _: &Run) -> Box<dyn ExecutionHome> {
-			Box::new(self.clone())
+			Box::new(self.0.home.clone())
 		}
 		fn agent(&self, _: &Entry) -> Result<ExecutionAgent> {
 			Ok(ExecutionAgent {
 				reference_files: 3,
-				model: EntityRef {
+				model: Some(EntityRef {
 					id: "model".into(),
 					version: "1.0.0".into(),
-				},
+				}),
 				instructions: "Do the task".into(),
 				knowledge_digest: None,
 				tools: vec![],
@@ -1124,6 +875,7 @@ mod tests {
 				tool_parallelism: 2,
 				harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 				prompt_cache: Default::default(),
+				prompt_cache_ttl: Default::default(),
 			})
 		}
 		fn provider(&self, _: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
@@ -1184,28 +936,53 @@ mod tests {
 				thread_retrieved: false,
 			}
 		}
-		async fn recheck_source_observation(&self, _: &Run, _: &Value) -> Result<()> {
+		async fn recheck_source_observation(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+			_: &Value,
+		) -> Result<()> {
 			Ok(())
 		}
 		async fn direct_skills(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 		) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 			Ok(vec![])
 		}
-		async fn direct_skill_body(&self, _: &Run, _: Uuid, _: &str) -> Result<Option<String>> {
+		async fn direct_skill_body(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+			_: Uuid,
+			_: &str,
+		) -> Result<Option<String>> {
 			Ok(None)
 		}
-		async fn source_revision(&self, _: &ContextSourceHandle, _: &Run) -> Result<Option<i64>> {
+		async fn source_revision(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &ContextSourceHandle,
+			_: &Run,
+		) -> Result<Option<i64>> {
 			Ok(None)
 		}
-		async fn cache_scope(&self, _: &Run) -> Result<aidash_domain::projection::CacheScope> {
+		async fn cache_scope(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<aidash_domain::projection::CacheScope> {
 			Ok(aidash_domain::projection::CacheScope {
 				tenant: "tenant-a".into(),
 				key_version: 1,
 			})
 		}
-		async fn retrieval_scope(&self, _: &Run) -> Result<RetrievalScope> {
+		async fn retrieval_scope(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<RetrievalScope> {
 			Ok(RetrievalScope {
 				tenant: "tenant-a".into(),
 				subject: "alice".into(),
@@ -1217,6 +994,7 @@ mod tests {
 		}
 		async fn source_retrieval_key(
 			&self,
+			outside: &mut aidash_application::OutsideTx,
 			run: &Run,
 			_: &str,
 			frame: ContextSourceFrame<'_>,
@@ -1231,23 +1009,44 @@ mod tests {
 				vec![],
 				frame.budget,
 				"binding".into(),
-				self.retrieval_scope(run).await?,
+				self.retrieval_scope(outside, run).await?,
 			))
 		}
-		async fn run_message_limit(&self, _: &Run) -> Result<usize> {
+		async fn run_message_limit(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<usize> {
 			Ok(16_000)
 		}
-		async fn deliver_run_messages(&self, _: &Run) -> Result<()> {
+		async fn deliver_run_messages(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<()> {
 			Ok(())
 		}
-		async fn reconcile_run_messages(&self, _: &Run) -> Result<()> {
+		async fn reconcile_run_messages(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<()> {
 			Ok(())
 		}
-		async fn require_terminal_safe_delivery(&self, _: &Run) -> Result<()> {
+		async fn require_terminal_safe_delivery(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<()> {
 			Ok(())
 		}
-		async fn transition_terminal_run_messages(&self, _: &Run, _: TaskStatus) -> Result<()> {
-			Ok(())
+		async fn transition_terminal_run_messages(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+			status: TaskStatus,
+		) -> Result<TaskStatus> {
+			Ok(status)
 		}
 		async fn wait_for_inference_interruption(
 			&self,
@@ -1267,6 +1066,7 @@ mod tests {
 		}
 		async fn summary_dependencies_current(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			_: &aidash_domain::context::summary::SummaryDependencies,
 		) -> Result<bool> {
@@ -1362,7 +1162,7 @@ mod tests {
 		let backend = TestBackend::new(&run, tools);
 		let msg_id = Uuid::new_v4();
 		let peer_msg_id = Uuid::new_v4();
-		*backend.0.inputs.lock().unwrap() = vec![
+		*backend.0.home.inputs.lock().unwrap() = vec![
 			RunInput {
 				seq: 1,
 				sender: "host".into(),
@@ -1402,29 +1202,11 @@ mod tests {
 		];
 
 		let token = run.lease_owner.unwrap();
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		assert!(!backend.0.start_memory_called.load(Ordering::SeqCst));
 		assert!(matches!(run.state, RunState::Thinking(_)));
 
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		assert!(!backend.0.semantic_source_called.load(Ordering::SeqCst));
 
 		let requests = backend.0.requests.lock().unwrap();
@@ -1527,16 +1309,7 @@ mod tests {
 		let token = run.lease_owner.unwrap();
 
 		for _ in 0..7 {
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					Executor::new(&backend)
-						.advance(outside, &mut run, token, &mut NoVisibility)
-						.await
-				},
-			))
-			.await
-			.unwrap();
+			advance(&backend, &mut run, token).await.unwrap();
 		}
 
 		assert!(shell.calls.lock().unwrap().is_empty());
@@ -1549,6 +1322,24 @@ mod tests {
 				2
 			)]
 		);
+	}
+
+	#[tokio::test]
+	async fn an_unresolved_stored_page_pauses_before_the_reader_acts() {
+		let (tools, file_read, work_return, shell) = default_tools();
+		let mut run = isolated_run(RunState::Thinking(Default::default()));
+		let mut saved = json!(run.context);
+		saved["independent_pages"] = json!([["docs/scan.pdf", 2]]);
+		run.context = serde_json::from_value(saved).unwrap();
+		let backend = TestBackend::new(&run, tools);
+		let token = run.lease_owner.unwrap();
+		let result = advance(&backend, &mut run, token).await;
+		assert!(matches!(result, Err(Error::AuthorityRefused(reason))
+			if reason.check == RefusalCheck::IndependentPage && reason.call.is_none()));
+		assert!(run.context.is_independent_reading());
+		assert!(shell.calls.lock().unwrap().is_empty());
+		assert!(file_read.calls.lock().unwrap().is_empty());
+		assert!(work_return.calls.lock().unwrap().is_empty());
 	}
 
 	#[tokio::test]
@@ -1566,18 +1357,9 @@ mod tests {
 		let backend = TestBackend::new(&run, tools);
 		let token = run.lease_owner.unwrap();
 
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 
-		assert!(!backend.0.complete_called.load(Ordering::SeqCst));
+		assert!(!backend.0.home.complete_called.load(Ordering::SeqCst));
 		assert!(matches!(run.state, RunState::Thinking(_)));
 		assert!(!run.context.independent_pages.is_empty());
 		assert!(run.context.events().any(|event| matches!(
@@ -1614,16 +1396,9 @@ mod tests {
 		let backend_wait = TestBackend::new(&run_wait, tools);
 		let token_wait = run_wait.lease_owner.unwrap();
 
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend_wait)
-					.advance(outside, &mut run_wait, token_wait, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend_wait, &mut run_wait, token_wait)
+			.await
+			.unwrap();
 
 		assert!(run_wait.recovery.team_wait);
 		assert!(matches!(
@@ -1660,16 +1435,9 @@ mod tests {
 		let backend_other = TestBackend::new(&run_other, tools);
 		let token_other = run_other.lease_owner.unwrap();
 
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend_other)
-					.advance(outside, &mut run_other, token_other, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend_other, &mut run_other, token_other)
+			.await
+			.unwrap();
 		assert_eq!(
 			run_other.context.independent_pages,
 			vec![(
@@ -1702,16 +1470,9 @@ mod tests {
 		let backend_rel = TestBackend::new(&run_rel, tools);
 		let token_rel = run_rel.lease_owner.unwrap();
 
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend_rel)
-					.advance(outside, &mut run_rel, token_rel, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend_rel, &mut run_rel, token_rel)
+			.await
+			.unwrap();
 		assert!(run_rel.context.independent_pages.is_empty());
 	}
 
@@ -1749,16 +1510,7 @@ mod tests {
 			})));
 			let backend = TestBackend::new(&run, tools);
 			let token = run.lease_owner.unwrap();
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					Executor::new(&backend)
-						.advance(outside, &mut run, token, &mut NoVisibility)
-						.await
-				},
-			))
-			.await
-			.unwrap();
+			advance(&backend, &mut run, token).await.unwrap();
 			assert_ne!(run.phase(), RunPhase::Waiting, "{output} parked the reader");
 			assert!(!run.recovery.team_wait, "{output}");
 			assert_eq!(work_return.calls.lock().unwrap().len(), 1);
@@ -1908,16 +1660,7 @@ mod tests {
 
 		let token = run.lease_owner.unwrap();
 		// Step 1: isolated first reading inference -> work_return tool call.
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		assert!(matches!(run.state, RunState::ToolCall(_)));
 		assert!(!run.context.independent_pages.is_empty());
 		assert!(!backend.0.semantic_source_called.load(Ordering::SeqCst));
@@ -1925,58 +1668,22 @@ mod tests {
 		// Step 2: work_return releases isolation and clears independent_pages,
 		// then the following advance finishes the tool phase into Thinking.
 		while matches!(run.state, RunState::ToolCall(_)) {
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					Executor::new(&backend)
-						.advance(outside, &mut run, token, &mut NoVisibility)
-						.await
-				},
-			))
-			.await
-			.unwrap();
+			advance(&backend, &mut run, token).await.unwrap();
 		}
 		assert!(run.context.independent_pages.is_empty());
 		assert!(matches!(run.state, RunState::Thinking(_)));
 
 		// Step 3: first post-release inference runs in full mode with strict probe.
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		assert!(matches!(run.state, RunState::ToolCall(_)));
 		assert!(backend.0.semantic_source_called.load(Ordering::SeqCst));
 
 		// Step 4: execute shell tool, return to Thinking, then run a second post-release inference.
 		while matches!(run.state, RunState::ToolCall(_)) {
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					Executor::new(&backend)
-						.advance(outside, &mut run, token, &mut NoVisibility)
-						.await
-				},
-			))
-			.await
-			.unwrap();
+			advance(&backend, &mut run, token).await.unwrap();
 		}
 		assert!(matches!(run.state, RunState::Thinking(_)));
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 
 		let probes = backend.0.cache_probes.lock().unwrap();
 		assert_eq!(probes.len(), 3);
@@ -2031,5 +1738,62 @@ mod tests {
 		);
 		assert_eq!(requests[1].instructions, requests[2].instructions);
 		assert_eq!(requests[1].tools, requests[2].tools);
+	}
+
+	#[test]
+	fn validate_call_arguments_accepts_independent_reading_when_work_return_is_narrowed() {
+		// Production `ProviderTool::specification()` narrows `work_return` via
+		// `narrow_team_specification`, stripping `independent_reading` while keeping
+		// `additionalProperties: false`. During isolated independent reading,
+		// `validate_call_arguments` must validate against the offered isolated spec
+		// so valid independent-reading commits pass while normal turns still reject them.
+		let narrowed_spec = aidash_application::tools::narrow_team_specification(
+			aidash_application::tools::builtins()["work_return"].specification(),
+			Some(aidash_domain::topology::team::TeamToolShape::default()),
+		);
+		assert!(
+			narrowed_spec.parameters["properties"]
+				.get("independent_reading")
+				.is_none()
+		);
+		let narrowed_work_return = ScriptedTool::builtin("work_return", narrowed_spec.parameters);
+		let call = ToolCall {
+			id: "call-ir-1".into(),
+			name: "work_return".into(),
+			arguments: json!({
+				"content": "Page 2 independent reading.",
+				"independent_reading": {
+					"source": {"kind": "drive", "node": "able-oak-abcd1234", "path": "docs/scan.pdf"},
+					"page": 2
+				}
+			}),
+		};
+
+		let isolated = isolated_run(RunState::Thinking(ThinkingState::default()));
+		assert!(isolated.context.is_independent_reading());
+		validate_call_arguments(&isolated, &call, narrowed_work_return.as_ref())
+			.expect("isolated independent reading call must match offered isolated spec");
+
+		// A page outside the assigned independent_pages is still rejected by the offered schema.
+		let wrong_page = ToolCall {
+			id: "call-ir-2".into(),
+			name: "work_return".into(),
+			arguments: json!({
+				"content": "Page 99 independent reading.",
+				"independent_reading": {
+					"source": {"kind": "drive", "node": "able-oak-abcd1234", "path": "docs/scan.pdf"},
+					"page": 99
+				}
+			}),
+		};
+		assert!(
+			validate_call_arguments(&isolated, &wrong_page, narrowed_work_return.as_ref()).is_err()
+		);
+
+		// Outside isolated independent reading, the narrowed spec still rejects `independent_reading`.
+		let mut normal = isolated;
+		normal.context.independent_pages.clear();
+		assert!(!normal.context.is_independent_reading());
+		assert!(validate_call_arguments(&normal, &call, narrowed_work_return.as_ref()).is_err());
 	}
 }

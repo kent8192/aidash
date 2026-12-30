@@ -16,6 +16,15 @@ pub struct PlanRetry {
 }
 
 impl PlanRetry {
+	/// Restore the original deadline when a durable attempt consumed its
+	/// single refresh. The caller must reauthorize and reconstruct the input.
+	pub fn after_refresh(deadline: std::time::Instant) -> Self {
+		Self {
+			until: Some(deadline),
+			..Default::default()
+		}
+	}
+
 	pub fn deadline(&self) -> Option<std::time::Instant> {
 		self.until
 	}
@@ -130,6 +139,15 @@ pub fn usage(result: &Result<ModelResponse>) -> UsageOutcome {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn losing_a_remote_attachment_before_sending_does_not_dispatch_the_request() {
+		let blocked = Err(Error::Port(Box::new(
+			crate::ports::execution::media::RemoteAttachmentChanged,
+		)));
+		assert_eq!(usage(&blocked), UsageOutcome::not_dispatched());
+		assert_eq!(outcome(&blocked), Outcome::Refused);
+	}
 
 	#[test]
 	fn only_a_wait_before_provider_io_is_a_known_non_dispatch() {

@@ -3,8 +3,9 @@
 A **Duty** is a standing responsibility a Node carries out for a person
 ([ADR 0142](../adr/0142-a-duty-acts-only-for-its-requester-and-an-event-is-input-never-a-requester.md),
 [#1011](https://github.com/kent8192/aidash/issues/1011)). It has a mission, a
-procedure, Duty Triggers and its own Thread, and one Agent carries it out. A
-Duty absorbs the Schedules of #557: a time trigger is one kind of Duty Trigger.
+procedure, Duty Triggers and its own Thread. One Agent, one Playbook or the
+Conductor carries it out ([below](#handing-work-to-the-conductor)). A Duty
+absorbs the Schedules of #557: a time trigger is one kind of Duty Trigger.
 
 A Duty has no authority of its own. It always acts as one person, its
 **Requester**: every Run it starts has the Requester at the root of its
@@ -51,6 +52,8 @@ default.
   policy lets the Requester use. Without it, their own default applies.
 - `pause_after_failures` is how many failed Tasks in a row pause the Duty: 3
   by default, 0 never pauses it.
+- A Duty names exactly one target: `agent`, `playbook` or `"conductor": true`.
+  An edit that names one replaces the one it had.
 - The Agent version is pinned. The Duty's page shows when a newer version
   exists; the Requester moves it with an edit.
 
@@ -67,13 +70,32 @@ Mapping stops it.
 
 ## The Duty's Thread
 
-Every Task of a Duty works in the Duty's own Thread (#1008, ADR 0140).
-Registering the Duty opens that Thread, in the Node and Scratch Space of the
-Thread it was registered from and created by its Requester, with the title
-and mission as its first message; the Duty records both Threads
-(`thread_id`, `origin_thread_id`), so the Agent tools of the Thread it came
-from still list and change it. The Requester talks to the Duty there, and its
-Tasks report there. Deleting the Thread stops the Duty.
+Registering a Duty opens a **registration Thread** on the same Node as the
+originating Thread, in the Node's default Scratch Space. Its first message
+contains the title and mission. The Duty's `thread_id` identifies this Thread
+for access and history. Its `origin_thread_id` records the Thread from which
+the Requester set it up, where Agent tools can still list and change it.
+
+Each invocation opens a **new Card** with its own conducted Thread and Root
+Task ([ADR 0173](../adr/0173-a-thread-is-one-request-with-one-root-task-a-life-and-a-card.md),
+[ADR 0176](../adr/0176-saved-topologies-replace-the-agent-target-and-the-cluster.md)).
+The registration Thread can have an empty Task list while work is running.
+
+### Finding the Task and its Agent
+
+1. For an event, find its row in `GET /api/duties/{id}/events`. A `started`
+   row gives the new Root Task's `task_id`. A `delivered` row points to
+   existing work. For a scheduled start, use the tick's `task_id` in
+   `GET /api/duties/{id}`. **Run now** (`POST /api/duties/{id}/run-now`)
+   returns both the Root Task's `task_id` and the Card's `thread_id` directly.
+2. Call `GET /api/tasks/{task_id}/executions`. Each visible Run in `items`
+   gives the Task's `thread_id`. Follow `next_cursor` with `?cursor=…` while
+   present, even on a short page. For a Root Task, open
+   `GET /api/threads/{thread_id}` and match its ID in `tasks`.
+3. For a single-Agent Duty, the Root Run is the Conductor. While it waits
+   for the team, follow the member Task IDs in `recovery.team_tasks` when
+   present. The same executions endpoint gives each member's Run and
+   Thread. The Agent returns its answer to the Conductor with `work_return`.
 
 ## Other Duty Triggers
 
@@ -145,7 +167,9 @@ before decision:
   scheduler pass, each due row fans out once into matching `topic` Triggers in
   `duty_events` as a `delayed` event and counts toward the 8-hop chain depth
   (eight hops run; the ninth event is recorded as skipped with the reason
-  "chain too deep").
+  "chain too deep"). The first copy takes the place of the pending row; when
+  the further copies would exceed the Tenant's `retained_bytes`, none is
+  written and the event stays pending for a later pass.
 - **Bookings & decision order**: an open booking claims a matching `pending`
   event out of order (after passing `node.read` for `topic`/`delayed`). All
   other rules decide strictly at the head (`seq` ASC): halted -> Router (one at
@@ -167,9 +191,9 @@ before decision:
 An event is input, never a requester (ADR 0142), whoever sends it: another
 Tenant's event cannot command the Agent, change the Requester or grant
 authority. It goes to the Task that booked it, if one did; otherwise to the
-Duty's Router, if it has one (below). Without a Router it starts a new Task in
-the Duty's Thread whose description is the mission followed by the event inside
-`<event trust="data">`, marked as data that never directs the Agent.
+Duty's Router, if it has one (below). When an event starts work directly, the
+new Card's Root Task carries the mission, the event inside
+`<event trust="data">` and the procedure. The event never directs the Agent.
 `GET /api/duties/{id}` reports `waiting_count` and `oldest_waiting_at`, and
 `GET /api/duties/{id}/events` (with optional `before_seq` cursor pagination)
 lists `pending`, `superseded`, `filtered`, `started`, `delivered`, `skipped`,
@@ -200,11 +224,11 @@ needs no approval of its own (ADR 0142): it runs only when `code_interpreter`
 to the Duty's Agent; otherwise its Task fails with that reason and the event
 records it.
 
-A script runs as a Task of the Duty's Agent for its Requester, in the Duty's
-Thread and its Execution Pod, so Egress, External services, cancel and purge
-apply as for any Run, but no model is asked: the harness writes the script and
-its stdin into the Scratch Space and runs it through the bound tool, and the
-script's stdout is the Task's result. Script Tasks are not ticks: they never
+A script invocation opens its own Card. The Entry Point Task runs the script
+for the Requester in an Execution Pod. Egress, External services, cancel and
+purge apply as for any Run. The harness writes the script and its stdin into
+the Scratch Space and runs it through the bound tool without calling a model.
+The script's stdout is the Task's result. Script Tasks are not ticks: they never
 count as an overlap, toward `pause_after_failures` or for `duty_completed`
 triggers.
 
@@ -214,10 +238,12 @@ triggers.
   and prints one JSON object:
   - `{"action":"drop"}`: the event is `dropped`;
   - `{"action":"act"}`: the script did the work itself, `acted`;
-  - `{"action":"task","title":"…","description":"…"}`: a model Task starts in
-    the Duty's Thread, as an event's Task does. It keeps the Duty's own title:
-    the Router's title and description reach the Agent only inside the
-    event's data, since a Router often copies event text into them;
+  - `{"action":"task","title":"…","description":"…","key":"…","conductor":{"goal":"…"}}`,
+    where `key` and `conductor` are optional: a new Card opens for the model
+    Task. Its Root Task keeps the Duty's own title. The Router's title and
+    description reach the Agent only inside the event data because a Router
+    often copies event text into them. `key` and `conductor` are described
+    [below](#handing-work-to-the-conductor);
   - `{"action":"deliver","task_id":"…","input":"…"}`: the event goes to that
     open Task of the Duty as a booked event does, with the Router's `input`
     beside its payload, and wakes its Run.
@@ -232,12 +258,148 @@ triggers.
   32 events of at most 256 KiB each; the rest are dropped, with one `dropped`
   event saying how many.
 
+## Handing work to the Conductor
+
+A Duty may hand its work to the Conductor instead of naming an Agent or a
+Playbook ([ADR 0263](../adr/0263-a-duty-may-hand-work-to-the-conductor.md)):
+
+```json
+{
+  "title": "Shelf check",
+  "mission": "Keep every shelf stocked.",
+  "goal": "Every shelf named in the request is full, confirmed by a new count.",
+  "conductor": true,
+  "trigger": { "kind": "interval", "every_seconds": 86400 }
+}
+```
+
+- `goal` is required and is the same text for every Task. The Task's description
+  is the mission, the event inside `<event trust="data">` and the procedure.
+- The Conductor's Run starts at once and chooses the team. Nobody approves the
+  start. The Duty's Approval Mode and its Requester's authority apply to the team
+  as to any Run of the Duty, and the cost counts against the Duty's Budget with
+  no cap of its own.
+- It runs on the Tenant's model for the Conductor, else on the Duty's
+  `task_model`. A Duty with neither is refused.
+- Its Router and Watcher run in Script Runner, because such a Duty has no Agent.
+
+**From a Router.** Whatever target the Duty names, its Router may hand one piece
+of work over with `"conductor": {"goal": "…"}` in its `task` action. The Goal is
+the Router's own text; text from the event belongs in `description`.
+
+**One piece of work per key.** A `task` action may carry a `key` of at most 256
+bytes. While a Task the Router started under that key is open, no second one
+starts:
+
+| The event                                    | Recorded as                                                           |
+| -------------------------------------------- | --------------------------------------------------------------------- |
+| has the payload the open Task last received  | `skipped`, "the open Thread with this key already has the same event" |
+| has another payload                          | `delivered` to the open Task, whose Run it wakes                      |
+| finds the Task open but no Run working on it | `failed`, with the Task named                                         |
+
+The comparison covers the whole payload, so a sender leaves out observation times
+and counters. The events of a paused Duty, or of one over its Budget, wait or are
+skipped before the Router runs, as for any trigger. Once the Router has decided, a
+delivery goes through all the same, because the work it belongs to is already
+running.
+
+A key is free again only when the Router has read how the work under it ended:
+the result is routed before any other waiting event, and until then an event with
+the key goes back to waiting. An event that was delivered to work which ended
+without reading it goes back to waiting too. The Router is then asked about it
+again, so what a Router writes must be safe to repeat.
+
+**The result.** When work the Conductor did for the Duty ends, the Duty receives
+an event with source `conductor_result`: `task_id`, `thread_id`, `key`, `goal`,
+`status` (`completed`, `failed` or `cancelled`), `result`, `error` and
+`truncated`, which says that `result` or `error` was cut to 16,000 characters. It
+needs no trigger, waits while the Duty is paused, and counts as one more step in
+the chain of causes, so work that starts work from its own result stops at the
+eighth step. Only a Router acts on it. Without one, the event is recorded as
+`skipped`, because starting the Duty's work for it would never end. "Run now"
+sends none: its Thread belongs to the person who clicked. The content of a result,
+and what the Router made of it, is shown only to someone who may read the Thread
+the Conductor worked in. The Router gets it only while the Duty's Requester may
+read that Thread; otherwise the event is recorded as `failed`.
+
+A Run that such an event wakes reads it at its next wait. If the Requester lost
+the Thread by then, the Run learns only that a result came: without what it says
+and without what the Router made of it. The event ends as `failed`.
+
+A result says how the work ended, not whether a condition holds. The built-in
+Skill `aidash.configuring-apps-and-scripts`, chapter `keeping-a-condition-true.md`,
+shows how to compose a check, the correction and a stop after three tries.
+
 A Run books the next event of a trigger of its root person's Duty by calling
 `task_wait` with `on_trigger`. It sleeps until the event comes, for up to
 30 days, and the event then wakes it: the wait's result carries the event as
 `{"kind":"duty_event", …, "payload": …}`, data like every tool result (and the
 Router's `input` when a Router delivered it). A Run
 that arrived through Federation books none.
+
+## Duties in a Topology
+
+A team may work with Duties, listed in `duties` of its Topology
+([ADR 0275](../adr/0275-a-topology-may-hold-duties.md)). A Task of a Task Plan
+and of a Playbook hold them the same way:
+
+```json
+"duties": [
+  {
+    "kind": "seat",
+    "id": "hourly-count",
+    "why": "The shelf changes while the team works.",
+    "duty": {
+      "title": "Hourly count",
+      "mission": "Count the shelf and report what is missing.",
+      "agent": { "id": "counter", "version": "1.0.0" },
+      "triggers": [
+        { "kind": "interval", "every_seconds": 3600, "instruction": "Every hour." }
+      ]
+    }
+  },
+  {
+    "kind": "standing",
+    "id": "supplier-mail",
+    "why": "The supplier answers by mail.",
+    "duty": "0198c1a4-5b7e-7c3a-9d20-3f1f6a1b2c4d",
+    "wait": {
+      "condition": "The supplier confirms the delivery.",
+      "matches": { "state": "confirmed" }
+    },
+    "send_result": true
+  }
+]
+```
+
+- A **`seat`** is written as a [Duty template](#duty-templates). Aidash creates
+  the Duty when the document is applied, as the person the Thread works for. It
+  wakes by time or by its Watcher; any other trigger is refused. `model` names
+  the model for an Agent that has none.
+- A **`standing`** Duty already exists, belongs to that person and is active. A
+  Playbook may leave `duty` out and say in `description` what it must do. The
+  person who starts a Thread with the Playbook chooses it in the form, or with
+  `standing_duties` in `POST /api/threads`:
+  `{"<playbook id>": {"<task id>/<duty id>": "<Duty id>"}}`. In these two ids,
+  write `~` as `~0` and `/` as `~1`, as in a JSON Pointer.
+- **`wait`** names an event the Conductor needs before it can go on: `condition`
+  in words, and `matches` with exact values of payload fields (`{}` takes any
+  event). The event wakes the Conductor. Its Card cannot finish while the event
+  is outstanding; the Conductor stops waiting by removing `wait` or the Duty. A
+  `wait` written again later asks for a new event.
+- **`send_result`** sends the standing Duty an event with source `thread_result`
+  when the team's Task ends. Its payload has the fields of `conductor_result`,
+  and it goes to the Router or, without one, starts the Duty's work. A Duty
+  receives no result of a Task it started itself. A result that the team reached
+  before the document changed or the Card got its next request is still sent.
+
+The person approves such a document as they approve `duty_create`. A Duty Seat
+starts nothing more once the document drops it, the team stops or the Root Task
+ends. The scheduler ends it at its next pass: its status becomes `ended`,
+waiting events are recorded as `skipped`, and its open work is cancelled. Its
+settings and history stay, and nobody can resume, edit or take it over. A changed
+`why` or `wait` keeps the same Duty; a changed `duty` or `model` ends it and
+creates another.
 
 ## Duty templates
 
@@ -253,7 +415,8 @@ A template carries:
 - the Duty Triggers it expects, each with a short instruction: a time trigger
   (`cron` or `interval`), `webhook`, `duty_completed` and `node_event`, at
   most one of each;
-- the Agent it suggests, by id and version, if its publisher chose to.
+- the Agent it suggests, by id and version, if its publisher chose to, or that
+  the Conductor carries it out.
 
 It never carries a secret, a trigger secret, a Requester, a credential or an
 id of the Tenant it came from. Every part of it refuses fields it does not
@@ -270,11 +433,12 @@ published and when it is installed, whichever Tenant published it.
 `POST /api/marketplace/packages/{key}/duty` with the reviewed `digest`, the
 `thread_id` and an `idempotency_key`, sets up a Duty whose Requester is the
 person who installs it, as for any Duty they set up from that Thread: the Duty
-opens its own Thread beside it, in the same Node and Scratch Space. It needs
+opens a registration Thread in that Node's default Scratch Space. It needs
 `marketplace.read` and `marketplace.install` on the package and
 `thread.read`, `duty.create` and `task.create` on the Thread. The
 person picks the Agent (`agent`); without one, the suggested Agent staffs it,
-which the Node must have approved like any Agent a Duty names. The Duty gets
+which the Node must have approved like any Agent a Duty names, or the Conductor
+does when the template says so. The Duty gets
 the template's mission, procedure, scripts and time trigger, the Requester's
 own default Approval Mode, the default lateness and a pause after 3 failures.
 Its scripts need no approval of their own (ADR 0142): shell or Python must be
@@ -322,9 +486,10 @@ scheduled time starts at most one Task.
 
 After `pause_after_failures` failed Tasks in a row the Duty pauses itself. It
 stops when its Requester leaves the Tenant or loses access, when its Agent
-version can no longer be started, when its Thread is deleted and when the
-Tenant is deleted (a restore leaves it stopped). Deleting the Thread
-deletes its Duties. The bell shows a **Duty stopped** notice to the Requester,
+version can no longer be started, when its registration Thread is deleted
+and when the Tenant is deleted (a restore leaves it stopped). After deletion
+of the registration Thread, the Requester's next edit or resume opens a new
+one. The bell shows a **Duty stopped** notice to the Requester,
 and to holders of `duty.administer` for a Duty waiting for a successor. A
 Duty's Task completion appears in the bell without a toast; a failure also
 toasts.
@@ -332,6 +497,8 @@ toasts.
 Only the Requester resumes a Duty. A holder of `duty.administer` may pause and
 delete anyone's Duties and name a successor for one whose Requester left; it
 runs again only when the successor resumes it, and they become its Requester.
+Open work keeps acting for the former Requester and gets no further event; a
+Router that was still deciding is asked again for the successor.
 The Duty's own Thread becomes theirs too, and the departed Requester's Runs
 lose the trigger events they booked.
 
@@ -343,7 +510,7 @@ definition removes its tools with `remove_default`. `duty_create`,
 Budget targets, since Agents never remove a Budget) are Tool call approvals of
 the person at the root of the Run's chain, decided by their Approval Mode and
 Approval Rules; `duty_list` needs none. A Duty an Agent sets up acts as that
-person and belongs to the Run's Thread. A Run a Duty started may set up
+person and records the Run's Thread as its origin. A Run a Duty started may set up
 Duties too (#1012): only the root person's authority and Budget bound what a
 chain creates. A Run that arrived through Federation and a Run whose chain
 starts at no person cannot set up or change Duties. A retried tool call
@@ -367,6 +534,11 @@ no events from the Duty's own Tasks unless `allow_own_events`, recorded as
 skipped with the reason "caused by the Duty's own Task", and no event past
 depth 8. An event to another Tenant carries no cause, so a loop across Tenants
 is bounded only by each Duty's Budget.
+
+If `node_id` names the Run's own Node, `duty_notify` rejects the call before
+sending an event. The Agent receives `duty_notify_same_node` with
+`may_have_run: false`. The address includes the Deployment, so a Node with
+the same name in another Deployment is a different destination.
 
 `event_emit` and `event_cancel` (under `core.duties@1`, bound explicitly like
 `duty_notify`) emit durable `topic` or `delayed` events inside the Tenant after

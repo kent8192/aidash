@@ -18,6 +18,28 @@ use aidash_domain::{
 
 use super::ResolvedMedia;
 
+/// An attachment can be visible to the tool even when the Home refuses
+/// the bytes. Name the omission from the tool's authorized metadata, since
+/// a text-only resolution has neither a media label nor a modality.
+pub(super) fn tool_reference(
+	selection: ModelMedia,
+	parts: &[ContentPart],
+	result: Option<&serde_json::Value>,
+) -> MediaReference {
+	let mut reference = reference(selection, parts);
+	if reference.unavailable
+		&& let ModelMedia::ThreadAttachment(attachment) = &reference.selection
+		&& let Some(metadata) = result.and_then(|data| data.get("metadata"))
+		&& let Ok(file) =
+			serde_json::from_value::<aidash_domain::media::ThreadAttachment>(metadata.clone())
+		&& file.id == attachment.attachment_id
+	{
+		reference.name = file.filename;
+		reference.audio = file.media_type.starts_with("audio/");
+	}
+	reference
+}
+
 pub(super) fn reference(selection: ModelMedia, parts: &[ContentPart]) -> MediaReference {
 	let name = match &selection {
 		ModelMedia::PageImage(page) => {
@@ -336,17 +358,11 @@ pub(super) async fn replay(
 					omissions.unsupported.push(anchor.key);
 					vec![reference.omission(MediaOmission::Unsupported)]
 				}
-				Ok(_)
-				| Err(
-					Error::NotFound(_)
-					| Error::ForbiddenBecause(_)
-					| Error::Unauthorized
-					| Error::AuthorityRefused(_),
-				) => {
+				Err(error) if !source_gone(&error) => return Err(error),
+				Ok(_) | Err(_) => {
 					omissions.unavailable.push(anchor.key);
 					vec![reference.omission(MediaOmission::Unavailable)]
 				}
-				Err(error) => return Err(error),
 			}
 		};
 		let cost = media::cost(&parts);
@@ -404,8 +420,146 @@ pub(super) async fn replay(
 	})
 }
 
+/// Retain only lightweight remote handles and labels across a Plan refresh.
+/// The provider digest binds content and positions but not storage identity.
+pub(super) struct RetryMedia {
+	digest: String,
+	remote: Vec<RemotePart>,
+}
+
+struct RemotePart {
+	key: MediaKey,
+	start: usize,
+	label: String,
+	handle: Box<aidash_domain::media::MediaHandle>,
+}
+
+impl RetryMedia {
+	pub fn capture(request: &ModelRequest) -> Self {
+		let remote = request
+			.media_anchors
+			.iter()
+			.filter_map(|(&key, range)| {
+				let [ContentPart::Text(label), ContentPart::Handle(handle)] =
+					request.content_parts.get(range.clone())?
+				else {
+					return None;
+				};
+				matches!(
+					handle.source,
+					aidash_domain::media::MediaSource::RemoteAttachment { .. }
+				)
+				.then(|| RemotePart {
+					key,
+					start: range.start,
+					label: label.clone(),
+					handle: handle.clone(),
+				})
+			})
+			.collect();
+		Self {
+			digest: request.inference_digest(),
+			remote,
+		}
+	}
+
+	pub fn verify(
+		self,
+		mut request: ModelRequest,
+		selected: &Selection,
+		replay: &Replay,
+	) -> Result<ModelRequest> {
+		let refused = || Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed);
+		let mut lost = Vec::new();
+		for part in self.remote {
+			let key = part.key;
+			let range = request.media_anchors.get(&key).ok_or_else(refused)?;
+			match request.content_parts.get(range.clone()) {
+				Some([ContentPart::Text(_), ContentPart::Handle(current)])
+					if current == &part.handle => {}
+				Some([ContentPart::Text(_)])
+					if selected
+						.omitted
+						.contains(&(key, MediaOmission::Unavailable))
+						|| replay.omissions.unavailable.contains(&key) =>
+				{
+					lost.push((range.start, part));
+				}
+				_ => return Err(refused()),
+			}
+		}
+		if lost.is_empty() {
+			return if self.digest == request.inference_digest() {
+				Ok(request)
+			} else {
+				Err(refused())
+			};
+		}
+
+		// Replay places omissions ahead of retained media. Undo only these
+		// replacements to verify every other position and byte. This temporary
+		// comparison must never escape as an authorized retry.
+		lost.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
+		for (at, part) in &lost {
+			request.content_parts.remove(*at);
+			request.media_anchors.remove(&part.key);
+			for range in request.media_anchors.values_mut().filter(|r| r.start > *at) {
+				range.start -= 1;
+				range.end -= 1;
+			}
+		}
+		lost.sort_unstable_by_key(|(_, part)| part.start);
+		for (
+			_,
+			RemotePart {
+				start,
+				key,
+				label,
+				handle,
+			},
+		) in lost
+		{
+			if start > request.content_parts.len() {
+				return Err(refused());
+			}
+			for range in request
+				.media_anchors
+				.values_mut()
+				.filter(|r| r.start >= start)
+			{
+				range.start += 2;
+				range.end += 2;
+			}
+			request.content_parts.splice(
+				start..start,
+				[ContentPart::Text(label), ContentPart::Handle(handle)],
+			);
+			request.media_anchors.insert(key, start..start + 2);
+		}
+		if self.digest != request.inference_digest() {
+			return Err(refused());
+		}
+		Err(Error::Port(Box::new(
+			aidash_application::ports::execution::media::RemoteAttachmentChanged,
+		)))
+	}
+}
+
 pub(super) fn accepted_page_images(request: &ModelRequest) -> Vec<PageImageSelection> {
 	aidash_domain::context::page_images::delivered_page_images(request)
+}
+
+/// Whether the source of a replayed item no longer exists for the Run. The
+/// request then names the item instead of failing the step.
+fn source_gone(error: &Error) -> bool {
+	match error {
+		Error::NotFound(_)
+		| Error::ForbiddenBecause(_)
+		| Error::Unauthorized
+		| Error::AuthorityRefused(_) => true,
+		Error::ToolRefused(refusal) => refusal.hides_record(),
+		_ => false,
+	}
 }
 
 #[cfg(test)]
@@ -419,6 +573,22 @@ mod reference_tests {
 			expected_digest: "digest".into(),
 			wav: false,
 		})
+	}
+
+	#[test]
+	fn an_unavailable_recording_keeps_its_name_and_modality_without_a_handle() {
+		let result = serde_json::json!({"metadata": {
+			"id": uuid::Uuid::nil(), "filename": "note.wav",
+			"media_type": "audio/wav", "size_bytes": 100
+		}});
+		let omitted = tool_reference(
+			attachment(),
+			&[ContentPart::Text("Thread Attachment unavailable".into())],
+			Some(&result),
+		);
+		assert!(omitted.unavailable && omitted.audio);
+		assert_eq!(omitted.name, "note.wav");
+		assert!(omitted.format.is_none());
 	}
 
 	/// An unavailable Thread Attachment resolves to its omission text only and

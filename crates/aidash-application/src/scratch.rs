@@ -163,7 +163,7 @@ pub async fn update_settings(
 		));
 	}
 	let (ceilings, tenant_hosts) = scope.limits(&space.node).await?;
-	settings.validate(&ceilings, &tenant_hosts)?;
+	settings.validate_for_space(space.is_default, &ceilings, &tenant_hosts)?;
 	// Services already shared with the space remain usable by every member.
 	// The member changing settings must be allowed to add any new services.
 	let mut additions = settings.clone();
@@ -316,15 +316,16 @@ pub async fn scratch_space_for_run(
 	Ok(id)
 }
 
-/// Copy would expose a file to a reader who cannot read its source.
+/// Copying a Thread attachment could expose it to other Scratch Space readers.
 pub fn copy_would_disclose() -> serde_json::Value {
+	use aidash_domain::agent_result::Explain;
+
+	let refusal = aidash_domain::capabilities::faults::PodFault::CopyWouldDisclose.refusal();
+	let explanation = refusal.explain();
 	serde_json::json!({
 		"status": "refused",
-		"error": {
-			"code": "copy_would_disclose",
-			"message": "Read the file without copying it, or use a named Scratch Space whose members can all read it."
-		},
-		"refusal": aidash_domain::capabilities::faults::PodFault::CopyWouldDisclose.refusal(),
+		"error": {"code": explanation.code(), "message": explanation.message()},
+		"refusal": refusal,
 	})
 }
 

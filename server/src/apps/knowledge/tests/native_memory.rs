@@ -1,8 +1,8 @@
 //! Real PostgreSQL tests for Built-in Memory (`memory_amend`).
 use crate::native_database::{DatabaseFixture, database};
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_domain::memory::Bounds;
 use aidash_server::authorization::identity::Actor;
+use aidash_server::database::test_root;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -10,10 +10,10 @@ use rstest::{fixture, rstest};
 use serde_json::json;
 use uuid::Uuid;
 
-#[path = "native_memory/fixture.rs"]
+#[path = "native_memory/shared.rs"]
 mod fixture;
 use aidash_server::apps::knowledge::services::native_memory as memory;
-use fixture::{bounds, reference, setup_endpoint_flags_with_window};
+use fixture::{reference, setup_endpoint};
 
 struct RuntimeControls {
 	client: reqwest::Client,
@@ -36,7 +36,6 @@ fn runtime_controls(
 
 async fn memory_run(
 	database: &DatabaseFixture,
-	bounds: Bounds,
 	runtime_controls: RuntimeControls,
 ) -> (
 	aidash_server::federation::Federation,
@@ -46,14 +45,8 @@ async fn memory_run(
 	use aidash_domain::{NewTask, qualified_agent};
 	use aidash_server::{authorization::Authorization, config::Config, federation::Federation};
 
-	let (store, registry, thread) = setup_endpoint_flags_with_window(
-		database,
-		bounds,
-		"http://127.0.0.1:1/v1",
-		(false, false, false),
-		65_536,
-	)
-	.await;
+	let (store, registry, thread) =
+		setup_endpoint(database, "http://127.0.0.1:1/v1", "alice").await;
 	let agent_ref = reference("a");
 	let authorization = Authorization {
 		pool: store.pool.clone(),
@@ -86,29 +79,35 @@ async fn memory_run(
 			// The fixture Subject may have approved it already.
 			.ok();
 	}
-	let issued = authorization
-		.issue_credential("acme", "alice", 3600, "deployment_administrator")
-		.await
-		.unwrap();
-	let actor = authorization.authenticate(&issued.token).await.unwrap();
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap();
+	let actor = aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &issued.token).await
+	})
+	.await
+	.unwrap();
 	let Actor::Subject(identity) = &actor else {
 		panic!("subject fixture");
 	};
-	let participant =
-		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-			memory::create_participant(
-				outside,
-				&store,
-				&actor,
-				thread,
-				memory::CreateParticipant {
-					agent: agent_ref.clone(),
-				},
-			)
-			.await
-		}))
+	let participant = test_root(async |outside| {
+		memory::create_participant(
+			outside,
+			&store,
+			&actor,
+			thread,
+			memory::CreateParticipant {
+				agent: agent_ref.clone(),
+			},
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let task = store
 		.create_task(
 			&TEST_FIXTURE,
@@ -127,7 +126,7 @@ async fn memory_run(
 		)
 		.await
 		.unwrap();
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+	test_root(async |outside| {
 		memory::assign_participant(
 			outside,
 			&store,
@@ -144,7 +143,7 @@ async fn memory_run(
 			},
 		)
 		.await
-	}))
+	})
 	.await
 	.unwrap();
 	let f = Federation {
@@ -161,6 +160,8 @@ async fn memory_run(
 			deployment: store.deployment.clone(),
 			endpoint: "http://127.0.0.1:1".into(),
 			database_url: database.url.clone(),
+			database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
+			expected_database_role: None,
 			nats_url: "nats://127.0.0.1:1".into(),
 			web_dir: "web/dist".into(),
 			lease_seconds: 30,
@@ -195,7 +196,12 @@ async fn memory_run(
 	)
 	.await
 	.unwrap();
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 
 	(f, run, identity.clone())
 }

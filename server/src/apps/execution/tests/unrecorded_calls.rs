@@ -8,6 +8,7 @@ use crate::apps::execution::models::{
 	states::{RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::domain::{
 	FailureTarget, RecoveryState, ResumeState, RunState, TerminalState, WaitingState,
 };
@@ -102,7 +103,11 @@ impl World {
 		format!("{}:{name}", self.id)
 	}
 	async fn run(&self) -> crate::domain::Run {
-		self.store.run(&TEST_FIXTURE, self.id).await.unwrap()
+		crate::database::test_root(async |outside| {
+			self.store.run(outside, &TEST_FIXTURE, self.id).await
+		})
+		.await
+		.unwrap()
 	}
 	async fn save(&self, state: RunState, kind: aidash_domain::run_state::RunEventKind) {
 		let mut run = self.run().await;
@@ -364,6 +369,29 @@ async fn a_run_that_thinks_again_past_a_failed_call_leaves_its_calls_unrecorded(
 	// Assert
 	assert_eq!(world.statuses().await, ["UNRECORDED", "UNRECORDED"]);
 	assert_eq!(world.unrecorded().await, unrecorded(true));
+	// A late completion must not replace the evidence left by moving on.
+	let mut tx = world
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_executor()
+		.await
+		.unwrap();
+	assert!(
+		!crate::apps::execution::models::Invocation::complete(
+			tx.as_mut(),
+			world.id,
+			&world.key("unsafe"),
+			&json!("late"),
+			false
+		)
+		.await
+		.unwrap()
+	);
+	tx.commit().await.unwrap();
+	assert_eq!(world.statuses().await[0], "UNRECORDED");
 }
 
 #[rstest]
@@ -480,7 +508,8 @@ async fn failure_delivery_reconciles_the_authoritative_outcome(
 		assert_eq!(ended.causes.unrecorded_calls, unrecorded(false));
 		return;
 	}
-	let error = crate::Error::Conflict("delivery target busy".into());
+	// Only a transient failure is the Run's last transient error; a refusal is not.
+	let error = crate::Error::Unavailable("delivery target busy".into());
 	let detail = error.to_string();
 	world
 		.store

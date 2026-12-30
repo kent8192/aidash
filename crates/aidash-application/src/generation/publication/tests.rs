@@ -82,6 +82,7 @@ impl GenerationPublication for Publication {
 		self.point("register").await?;
 		// Registration refuses it (ADR 0115).
 		assert!(!entry.says_explicit_prompt_cache());
+		crate::registry::validation::check_registration_pins(entry)?;
 		self.effects
 			.push(format!("register:{}@{}", entry.id, entry.version));
 		Ok(())
@@ -153,6 +154,31 @@ async fn publication_assigns_only_pinned_permissions_and_exact_revision(
 			"approve",
 			"history"
 		]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_queued_request_with_earlier_exposure_tools_still_publishes(
+	mut publication: Publication,
+	specification: Spec,
+	mut job: Request,
+	#[values("1.0.0", "1.1.0")] queued: &str,
+) {
+	job.definition["config"]["bindings"] = json!([{
+		"kind": "tool",
+		"target": {
+			"registry_deployment": "aidash://local",
+			"id": "aidash.capability_load",
+			"version": queued,
+		},
+		"narrow": {},
+	}]);
+	publish(&mut publication, &job, &specification)
+		.await
+		.unwrap();
+	assert_eq!(
+		publication.calls,
+		["replace", "authority", "register", "approve", "history"]
 	);
 }
 #[rstest]
@@ -429,7 +455,9 @@ async fn current_worker_checks_deny_each_stale_or_unbound_generation(
 	let mut job = test_support::request(1);
 	match defect {
 		"tenant" => job.tenant = "other".into(),
-		"status" => job.status = "QUEUED".into(),
+		"status" => {
+			job.status = aidash_domain::generation::lifecycle::GenerationRequestStatus::Queued
+		}
 		"expiry" => job.expires_at = live.now,
 		"disabled_policy" => live.enabled = false,
 		"task" => job.task_id = Uuid::from_u128(9),
@@ -466,7 +494,7 @@ async fn ancestor_task_binding_is_distinct_from_the_executing_generated_agent(mu
 async fn any_revoked_ancestor_stops_the_whole_worker_chain(mut live: Live) {
 	let mut ancestor = test_support::request(5);
 	ancestor.agent_id = "ancestor".into();
-	ancestor.status = "STOPPED".into();
+	ancestor.status = aidash_domain::generation::lifecycle::GenerationRequestStatus::Stopped;
 	live.jobs = [ancestor, test_support::request(1)].into();
 	assert!(matches!(
 		check(&mut live).await,

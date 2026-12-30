@@ -14,8 +14,10 @@ use aidash_server::authorization::services::execution::testing::{
 	work_queue_evaluation_pass, work_queue_settle_ready_items,
 };
 use aidash_server::database::native::{query, query_scalar};
+use common::native_application as fixture;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, JoinType, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, TableRef,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,7 +56,7 @@ pub(super) fn ocr_topology() -> Value {
 }
 
 /// Feeder -> Queue `pages` (`reader` asks outside `expert`) -> Collector.
-fn consult_topology() -> Value {
+pub(super) fn consult_topology(completion_criteria: &str) -> Value {
 	json!({
 		"participants": [
 			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits waves of pages"},
@@ -70,7 +72,7 @@ fn consult_topology() -> Value {
 		"load_balancing": [{
 			"queue": PAGES_QUEUE,
 			"members": ["reader"],
-			"completion_criteria": "Consult expert and pass reviewed output to collector.",
+			"completion_criteria": completion_criteria,
 			"why": "Run each page independently while sharing an outside expert"
 		}],
 		"entry_points": ["feeder"],
@@ -92,6 +94,8 @@ pub(super) struct RouterPlan {
 	/// Turn-indexed fallback scripts for queue seats whose `item_id` is host-generated (e.g. `pass-<uuid>`).
 	pub(super) dynamic_item_seats: BTreeMap<String, Vec<Value>>,
 	pub(super) item_judges: BTreeMap<String, VecDeque<Value>>,
+	/// A single lookup on the first judge turn for each selected item.
+	inspect_participant: BTreeMap<String, String>,
 	pub(super) item_judge_calls: BTreeMap<String, u32>,
 	pub(super) item_judge_inputs: BTreeMap<String, Value>,
 	pub(super) queue_members: BTreeSet<String>,
@@ -111,19 +115,6 @@ impl RouterPlan {
 			..Default::default()
 		}
 	}
-}
-
-fn message_text_content(content: &Value) -> String {
-	if let Some(s) = content.as_str() {
-		return s.to_owned();
-	}
-	content
-		.as_array()
-		.into_iter()
-		.flatten()
-		.filter_map(|part| part["text"].as_str())
-		.collect::<Vec<_>>()
-		.join("\n")
 }
 
 pub(super) fn extract_messages(body: &Value) -> (String, String) {
@@ -160,7 +151,7 @@ pub(super) fn item_id_from_text(text: &str) -> Option<String> {
 	prompt_id(text, "Item ID: ").map(str::to_owned)
 }
 
-fn judge_item_id(last_user_text: &str) -> Option<String> {
+pub(super) fn judge_item_id(last_user_text: &str) -> Option<String> {
 	let payload: Value = serde_json::from_str(last_user_text).ok()?;
 	let queue = payload.get("queue")?.as_str()?;
 	let item_id = payload.get("item_id")?.as_str()?;
@@ -182,27 +173,6 @@ pub(super) fn participant_from_text(text: &str, participants: &[String]) -> Opti
 		})
 		.min_by_key(|(at, _)| *at)
 		.map(|(_, id)| id.clone())
-}
-
-#[test]
-fn router_recognizes_embedded_task_descriptions_without_matching_prefixes() {
-	let names = ["feed", "feeder", "read", "reader"].map(String::from);
-	let incoming =
-		json!({"description": format!("{}\nUse ask.", seat_marker("feeder"))}).to_string();
-	assert_eq!(
-		participant_from_text(&incoming, &names).as_deref(),
-		Some("feeder")
-	);
-	let item = json!({"description": format!(
-		"Work Queue: pages\nItem ID: page-2\nParticipant ID: reader\n{}",
-		seat_marker("feeder")
-	)})
-	.to_string();
-	assert_eq!(
-		participant_from_text(&item, &names).as_deref(),
-		Some("reader")
-	);
-	assert_eq!(item_id_from_text(&item).as_deref(), Some("page-2"));
 }
 
 pub(super) fn tool_names(body: &Value) -> Vec<String> {
@@ -232,13 +202,35 @@ pub(super) fn install_router(scenario: &Scenario, plan: SharedPlan) {
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut plan = plan.lock().unwrap();
-		if tools.is_empty() && messages_text.contains("You judge whether a task") {
+		if goal_judge_request(body) {
 			if let Some(item_id) = judge_item_id(&last_user_text) {
 				*plan.item_judge_calls.entry(item_id.clone()).or_default() += 1;
 				plan.item_judge_inputs.insert(
 					item_id.clone(),
 					serde_json::from_str(&last_user_text).unwrap(),
 				);
+				if let Some(name) = plan.inspect_participant.remove(&item_id) {
+					assert!(tools.iter().any(|tool| tool == "journal_read"));
+					let packet = &plan.item_judge_inputs[&item_id];
+					let shared = packet["transcript"]["shared"].as_array().unwrap();
+					assert_eq!(shared.len(), 1);
+					assert_eq!(shared[0]["participant"], "reader");
+					assert_eq!(packet["investigation"]["turn"], 0);
+					let source = packet["investigation"]["sources"]
+						.as_array()
+						.unwrap()
+						.iter()
+						.find(|s| s["participant"] == name.as_str())
+						.unwrap();
+					let through = source["journal_head"].as_u64().unwrap();
+					assert!(through > 0);
+					return Some(call(
+						"journal_read",
+						json!({
+							"run":source["run"],"from":through.saturating_sub(127).max(1),"through":through
+						}),
+					));
+				}
 				let scripted = plan
 					.item_judges
 					.get_mut(&item_id)
@@ -251,22 +243,22 @@ pub(super) fn install_router(scenario: &Scenario, plan: SharedPlan) {
 		}
 		if tools.iter().any(|name| name == "goal_propose") {
 			plan.conductor_calls += 1;
-			let notices = unquoted(&messages_text);
-			let request = notices
-				.split("Aidash notice [topology_requested]")
-				.skip(1)
-				.filter(|notice| notice.contains("Revise the queue rationale"))
-				.find_map(|notice| {
-					let (_, message) = notice.split_once(r#""message":""#)?;
-					message.get(..36)?.parse::<Uuid>().ok()
-				});
+			let request = plan
+				.requested_revision
+				.is_some()
+				.then(|| {
+					conductor_requests::notices(&messages_text)
+						.into_iter()
+						.next()
+				})
+				.flatten();
 			plan.conductor_prompts.push(messages_text);
-			if let Some(id) = request
+			if let Some(request) = request
 				&& let Some(document) = plan.requested_revision.take()
 			{
 				return Some(call(
 					"topology_apply",
-					json!({"document":document,"revision":1,"request":id}),
+					json!({"document":document,"revision":1,"resolves":[request.id]}),
 				));
 			}
 			return plan.conductor.pop_front();
@@ -476,7 +468,7 @@ async fn register_and_approve_agent(s: &Scenario, agent_id: &str) -> u64 {
 		json!({"kind": "agent", "node": address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 
-	let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut entry = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	entry.id = agent_id.into();
 	entry.binding_normalization = None;
 	let (status, registered) = common::post(&s.app, &s.token, "/api/registry", json!(entry)).await;
@@ -576,17 +568,22 @@ pub(super) async fn item_runs_and_tasks(
 		.unwrap();
 	let mut tasks = Vec::with_capacity(task_ids.len());
 	for id in &task_ids {
-		tasks.push(s.runtime.store.task(&TEST_FIXTURE, *id).await.unwrap());
+		tasks.push(
+			aidash_server::database::test_root(async |outside| {
+				s.runtime.store.task(outside, &TEST_FIXTURE, *id).await
+			})
+			.await
+			.unwrap(),
+		);
 	}
-	let runs = s
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|r| task_ids.contains(&r.task_id))
-		.collect();
+	let runs = aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|r| task_ids.contains(&r.task_id))
+	.collect();
 	(tasks, runs)
 }
 
@@ -595,11 +592,12 @@ pub(super) async fn item_runs_and_tasks(
 // ---------------------------------------------------------------------------
 
 #[rstest::rstest]
+#[case::direct(false)]
+#[case::inspect_consulted_reviewer(true)]
 #[tokio::test]
 async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collector_without_ghost_items(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[case] investigate: bool,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let mut plan = RouterPlan::new(
@@ -693,7 +691,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	const UPDATE: &str = "Second scan margin checked.";
 	let mut reply = call(
 		"work_return",
-		json!({"content":"Page-2 review approved (200).","question":null,"request_id":null}),
+		json!({"content":"Page-2 review approved (200).","request_id":null}),
 	);
 	reply["content"] = json!(UPDATE);
 	plan.item_seats.insert(
@@ -717,14 +715,18 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			),
 			call(
 				"work_return",
-				json!({"content":"Stale Ask address","question":null,"request_id":"req-old"}),
+				json!({"content":"Stale Ask address","request_id":"req-old"}),
 			),
 			reply,
 		]),
 	);
 
 	// Exercise the repository's replay-key check on a real parse retry.
-	// Only page 1 needs a second inference attempt.
+	// Only page 1 needs a parse retry. Page 2 may request a Journal lookup.
+	if investigate {
+		plan.inspect_participant
+			.insert("page-2".into(), "reviewer".into());
+	}
 	plan.item_judges.insert(
 		"page-1".into(),
 		VecDeque::from([say("Not a JSON judgment"), say(MET_JSON)]),
@@ -967,7 +969,30 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	);
 	let guard = shared.lock().unwrap();
 	assert_eq!(guard.item_judge_calls.get("page-1").copied(), Some(2));
-	assert_eq!(guard.item_judge_calls.get("page-2").copied(), Some(1));
+	assert_eq!(
+		guard.item_judge_calls.get("page-2").copied(),
+		Some(1 + u32::from(investigate))
+	);
+	if investigate {
+		let packet = &guard.item_judge_inputs["page-2"];
+		let progress = &packet["investigation"];
+		assert_eq!(progress["turn"], 1);
+		let reviewer = progress["sources"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|s| s["participant"] == "reviewer")
+			.unwrap();
+		let observations = progress["observations"].as_array().unwrap();
+		assert_eq!(observations.len(), 1);
+		assert_eq!(observations[0]["operation"], "journal_read");
+		assert_eq!(observations[0]["source_run"], reviewer["run"]);
+		assert!(
+			observations[0]["result"]["entries"]
+				.as_array()
+				.is_some_and(|entries| !entries.is_empty())
+		);
+	}
 	for (id, sibling) in [
 		("page-1", "Page-2 review approved"),
 		("page-2", "Page-1 review approved"),
@@ -995,10 +1020,22 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	assert!(p1_reader_second.contains("Page-1 review approved (100)."));
 	assert!(!p1_reader_second.contains("Page-2 review approved (200)."));
 	let reviewer = &guard.seen_prompts[&("reviewer".into(), Some("page-2".into()))];
-	assert!(reviewer[1].contains("question = null"));
-	assert!(reviewer[2].contains("Choose one reply address"));
-	assert!(reviewer[3].contains("current Ask header [request_id: ...]"));
-	assert!(!p2_reader_second.contains("Conflicting addresses"));
+	assert_eq!(reviewer.len(), 4, "one turn for each reply address");
+	for turns in reviewer.windows(2) {
+		let rejected = |prompt: &String| prompt.matches("rejected").count();
+		assert!(
+			rejected(&turns[1]) > rejected(&turns[0]),
+			"a wrong address was accepted: {}",
+			turns[1]
+		);
+	}
+	for wrong in [
+		"Wrong Node address",
+		"Conflicting addresses",
+		"Stale Ask address",
+	] {
+		assert!(!p2_reader_second.contains(wrong), "{wrong}");
+	}
 	assert!(!p2_reader_second.contains("Wrong Node address"));
 	assert!(!p2_reader_second.contains("Stale Ask address"));
 	assert!(p2_reader_second.contains("Page-2 review approved (200)."));
@@ -1046,9 +1083,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 #[rstest::rstest]
 #[tokio::test]
 async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part A: Validation must refuse an outside Ask targeting a queue member.
 	let mut inbound_entry = ocr_topology();
@@ -1312,11 +1347,9 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 #[tokio::test]
 async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_routes_by_request_id(
 	#[case] conductor_requests: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
-	let doc = consult_topology();
+	let doc = consult_topology("Consult expert and pass reviewed output to collector.");
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
 		call(
@@ -1488,9 +1521,7 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 #[rstest::rstest]
 #[tokio::test]
 async fn current_auth_checks_gate_card_and_replay_after_revision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// A Node-readable Card does not grant access to the owner's Conductor Run.
 	let (runtime, _, _) = fixture.runtime.parts();
@@ -1504,6 +1535,9 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 		Start::Design,
 	)
 	.await;
+	// The revision answers the Collector's request, which wakes it (ADR 0240). Under the
+	// older contract it would sleep until its one-hour ceiling.
+	scenario.runtime.store.set_conductor_requests(true);
 	let doc_v1 = ocr_topology();
 	let mut doc_v2 = ocr_topology();
 	doc_v2["load_balancing"][0]["why"] = json!("Revised reason after wave 1 settled.");
@@ -1519,6 +1553,10 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 		),
 		call("topology_apply", json!({"document": doc_v1.to_string()})),
 		call("work_handoff", json!({"instruction": "Submit auth-1."})),
+		// An answer while the team still works does not complete the Card (ADR 0195), so
+		// the Conductor may have to give it again.
+		say("Auth check complete."),
+		say("Auth check complete."),
 		say("Auth check complete."),
 	]);
 	plan.requested_revision = Some(doc_v2.to_string());
@@ -1641,6 +1679,21 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 		);
 	}
 
+	// The Collector and the Feeder still work after the revision, for more turns
+	// than the short single-Run budget of `until`.
+	tick_until_pred(&scenario, "the Conductor finished", 250, || async {
+		test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap()
+		.phase() == RunPhase::Completed
+	})
+	.await;
 	let completed_a = scenario.until(RunPhase::Completed).await;
 	assert!(
 		completed_a.causes.current_wait.is_none(),
@@ -1652,9 +1705,7 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 #[rstest::rstest]
 #[tokio::test]
 async fn mid_item_revocation_prevents_review_and_delivery(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut revoked_doc = ocr_topology();
 	revoked_doc["participants"][2]["agent"] = json!("revoked-reviewer@1.0.0");
@@ -1669,6 +1720,9 @@ async fn mid_item_revocation_prevents_review_and_delivery(
 			json!({"document": revoked_doc.to_string()}),
 		),
 		call("work_handoff", json!({"instruction": "Run auth-revoked."})),
+		// An answer while the team still works does not complete the Card (ADR 0195), so
+		// the Conductor may have to give it again.
+		say("Revoked reviewer blocked item completion."),
 		say("Revoked reviewer blocked item completion."),
 	]);
 	plan_b.members.insert(
@@ -1742,6 +1796,37 @@ async fn mid_item_revocation_prevents_review_and_delivery(
 		.await
 		.unwrap();
 	answer_human(&scenario_b, req, "Ask now").await;
+
+	// The refused Ask pauses the reader until a person declines it.
+	let paused = Mutex::new(None);
+	tick_until_pred(
+		&scenario_b,
+		"the refused Ask waits for a person",
+		250,
+		|| async {
+			let (_, runs) = item_runs_and_tasks(&scenario_b, PAGES_QUEUE, "auth-revoked").await;
+			for run in runs {
+				let path = format!("/api/executions/{}", run.id);
+				let (status, view) = common::get(&scenario_b.app, &scenario_b.token, &path).await;
+				assert_eq!(status, 200, "{view}");
+				if let Some(call) = view["declinable_call"]["call"].as_str() {
+					*paused.lock().unwrap() = Some((path, call.to_owned()));
+					return true;
+				}
+			}
+			false
+		},
+	)
+	.await;
+	let (path, refused) = paused.into_inner().unwrap().unwrap();
+	let (status, declined) = common::post(
+		&scenario_b.app,
+		&scenario_b.token,
+		&format!("{path}/declined-calls"),
+		json!({"call": refused}),
+	)
+	.await;
+	assert_eq!(status, 200, "{declined}");
 
 	let card_b = tick_until_card(
 		&scenario_b,
@@ -1846,9 +1931,7 @@ async fn wait_collector_and_feeder(
 #[rstest::rstest]
 #[tokio::test]
 async fn recoverable_run_retry_retains_reader_work_after_reviewer_503(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part A: Run-level recovery (503 with Retry-After) on reviewer recovers without re-running reader.
 	let mut plan = ocr_wave_plan(
@@ -1939,12 +2022,24 @@ async fn recoverable_run_retry_retains_reader_work_after_reviewer_503(
 	}
 }
 
+/// A replacement Participant starts another Task within the original item attempt.
+fn assert_participant_retries(item: &Value, participant: &str, retries: usize) {
+	assert_eq!(item["attempts"], 1, "{item}");
+	let history = item["history"].as_array().expect("item history");
+	for (operation, endpoint) in [("retry_scheduled", "from"), ("retry", "to")] {
+		let seats: Vec<_> = history
+			.iter()
+			.filter(|event| event["operation"] == operation)
+			.map(|event| event[endpoint].as_str().expect("retry Participant"))
+			.collect();
+		assert_eq!(seats, vec![participant; retries], "{operation}: {item}");
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn participant_retry_retains_reader_work_after_reviewer_failure(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part B: Item-level Participant retry (`retry_participant_in_item`) retries only reviewer
 	// when reviewer's Run ends via FailureDelivery, retaining reader's completed transcription.
@@ -2013,22 +2108,29 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 	);
 
 	let retry_part_rec = item_record(&done, PAGES_QUEUE, "retry-part");
-	assert_eq!(retry_part_rec["attempts"], 2, "{retry_part_rec}");
-	let retry_ops: Vec<&str> = retry_part_rec["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter_map(|e| e["operation"].as_str())
-		.collect();
-	assert!(retry_ops.contains(&"retry_scheduled"), "{retry_ops:?}");
-	assert!(retry_ops.contains(&"retry"), "{retry_ops:?}");
+	assert_participant_retries(retry_part_rec, "reviewer", 1);
+	let history = retry_part_rec["history"].as_array().unwrap();
+	let asks: Vec<_> = history.iter().filter(|e| e["operation"] == "ask").collect();
+	assert_eq!(asks.len(), 1, "{retry_part_rec}");
+	assert_eq!(asks[0]["from"], "reader");
+	assert_eq!(asks[0]["to"], "reviewer");
+	let request_id = ask_request_id(retry_part_rec).expect("the reader's original Ask");
+	assert!(
+		history
+			.iter()
+			.any(|event| event["operation"] == "work_return"
+				&& event["from"] == "reviewer"
+				&& event["to"] == "reader"
+				&& event["request_id"] == request_id),
+		"{retry_part_rec}"
+	);
 	{
 		let guard = shared.lock().unwrap();
 		let prompts = &guard.seen_prompts[&("reviewer".into(), Some("retry-part".into()))];
 		assert_eq!(prompts.len(), 2);
 		assert!(!prompts[0].contains("Replacement Participant:"));
 		assert!(prompts[1].contains("Replacement Participant:"));
-		assert!(prompts[1].contains("this is retry attempt 2"));
+		assert!(prompts[1].contains("This is retry attempt 2"));
 		assert!(prompts[1].contains("A required read counts"));
 		assert_eq!(
 			guard.calls[&("reader".into(), Some("retry-part".into()))],
@@ -2045,9 +2147,7 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 #[rstest::rstest]
 #[tokio::test]
 async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_sibling(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part C: Repeated failures hit the 3-attempt ceiling while sibling completes.
 	let mut plan = ocr_wave_plan(
@@ -2079,7 +2179,7 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 		("good-page".into(), "reviewer".into()),
 		VecDeque::from([call("work_return", json!({"content": "Good-page OK."}))]),
 	);
-	// Exactly 3 item attempts allowed; supply 4 failures to prove it stops at attempt 3.
+	// Supply four failures to prove the reader stops after three attempts.
 	plan.item_seats.insert(
 		("bad-page".into(), "reader".into()),
 		VecDeque::from([
@@ -2109,23 +2209,17 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 	assert_eq!(q_c["total"], 2, "{q_c}");
 	assert_eq!(q_c["circuit_broken"], false, "{q_c}");
 	let bad_rec = item_record(&settled, PAGES_QUEUE, "bad-page");
+	assert_participant_retries(bad_rec, "reader", 2);
 	assert_eq!(
-		bad_rec["attempts"], 3,
-		"bad-page must exhaust all 3 attempts before failing: {bad_rec}"
+		bad_rec["history"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|event| event["operation"] == "fail")
+			.count(),
+		1,
+		"{bad_rec}"
 	);
-	let bad_ops: Vec<&str> = bad_rec["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter_map(|e| e["operation"].as_str())
-		.collect();
-	for (operation, count) in [("retry_scheduled", 2), ("retry", 2), ("fail", 1)] {
-		assert_eq!(
-			bad_ops.iter().filter(|op| **op == operation).count(),
-			count,
-			"{bad_ops:?}"
-		);
-	}
 	let (_, attempts) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "bad-page").await;
 	assert_eq!(attempts.len(), 3);
 	for run in attempts {
@@ -2161,9 +2255,7 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 #[rstest::rstest]
 #[tokio::test]
 async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside_item_and_notifies_downstream(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = ocr_wave_plan(
 		"Handle failed item without stalling ok-page.",
@@ -2310,8 +2402,20 @@ async fn first_page_receipts(s: &Scenario) -> Vec<Uuid> {
 		.unwrap()
 }
 
-/// A real provider has already answered. Fail Apply first, then fail the
-/// following start at a different lock. Neither retry may re-infer c1.
+/// How many statements of this test's database wait for another transaction.
+pub(super) async fn waiting_statements(s: &Scenario) -> i64 {
+	sqlx::query_scalar(
+		"SELECT count(*) FROM pg_stat_activity
+		 WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+	)
+	.fetch_one(s.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap()
+}
+
+/// A real provider has already answered. Stop the worker while its Apply waits
+/// for the Card, then fail the following start at a different lock. Neither
+/// retry may re-infer c1.
 async fn recover_after_missed_wake(
 	s: &Scenario,
 	router: &SharedPlan,
@@ -2321,30 +2425,42 @@ async fn recover_after_missed_wake(
 	use tokio::time::timeout;
 
 	let worker = harness(s);
-	let mut card_lock = None;
-	for _ in 0..200 {
-		// Limit each pass, not the way to the verdict: a pass that waits for the
-		// Card is the failure, a slow host is not.
-		timeout(Duration::from_secs(30), async {
+	let drive = async {
+		loop {
 			if !Box::pin(worker.worker_once()).await.unwrap() {
 				Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()))
 					.await
 					.unwrap();
 				tokio::time::sleep(Duration::from_millis(100)).await;
 			}
-		})
-		.await
-		.expect("settlement waited on the Card");
-		if router.lock().unwrap().item_judge_calls.contains_key("c1") {
-			card_lock = Some(
-				locked
-					.await
-					.expect("provider did not install the Card lock"),
-			);
-			break;
 		}
-	}
-	let card_lock = card_lock.expect("the first verdict never reached the provider");
+	};
+	// A paid verdict waits its turn on the Card instead of failing (ADR 0222).
+	let apply_waits = async {
+		let card_lock = locked
+			.await
+			.expect("provider did not install the Card lock");
+		let mut seen = 0;
+		while seen < 3 {
+			tokio::time::sleep(Duration::from_millis(500)).await;
+			let judged = router.lock().unwrap().item_judge_calls.contains_key("c1");
+			seen = if judged && waiting_statements(s).await > 0 {
+				seen + 1
+			} else {
+				0
+			};
+		}
+		card_lock
+	};
+	// Leaving the select drops the waiting step, as a stopped worker would.
+	let card_lock = timeout(Duration::from_secs(600), async {
+		tokio::select! {
+			() = Box::pin(drive) => unreachable!("the worker loop has no end"),
+			card_lock = Box::pin(apply_waits) => card_lock,
+		}
+	})
+	.await
+	.expect("no Apply of the first verdict waited for the Card");
 	drop(worker);
 	card_lock.rollback().await.unwrap();
 	let pending = s.card().await;
@@ -2356,7 +2472,13 @@ async fn recover_after_missed_wake(
 
 	// Only admission requires the writable Subnode. NO KEY UPDATE permits
 	// concurrent FK checks by the committing completion transaction.
-	let mut holder = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut holder = s
+		.runtime
+		.store
+		.pool
+		.begin_elsewhere(&TEST_FIXTURE)
+		.await
+		.unwrap();
 	let nodes: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
 		&mut *holder,
 		aidash_server::database::lock_order::LockResource::Subnodes,
@@ -2375,17 +2497,28 @@ async fn recover_after_missed_wake(
 	.unwrap();
 	assert_eq!(nodes.len(), 1);
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let error = timeout(
-		Duration::from_secs(10),
-		Box::pin(work_queue_settle_ready_items(
+	// The paid verdict outlived its worker, so any later pass applies it. None may
+	// wait for the Subnode: the start of c2 is refused at once, or left for later.
+	let mut committed = Value::Null;
+	for _ in 0..60 {
+		let settle = Box::pin(work_queue_settle_ready_items(
 			&s.runtime, &scope, s.thread, false,
-		)),
-	)
-	.await
-	.expect("next start waited on the Subnode")
-	.unwrap_err();
-	assert!(error.has_database_code("55P03"), "{error:?}");
-	let committed = s.card().await;
+		));
+		let evaluate = Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()));
+		for pass in [
+			timeout(Duration::from_secs(10), settle).await,
+			timeout(Duration::from_secs(10), evaluate).await,
+		] {
+			if let Err(error) = pass.expect("the next start waited on the Subnode") {
+				assert!(error.has_database_code("55P03"), "{error:?}");
+			}
+		}
+		committed = s.card().await;
+		if item_record(&committed, PAGES_QUEUE, "c1")["status"] == "completed" {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(500)).await;
+	}
 	let first = item_record(&committed, PAGES_QUEUE, "c1");
 	assert_eq!(first["status"], "completed", "{first}");
 	assert_eq!(
@@ -2430,9 +2563,7 @@ async fn recover_after_missed_wake(
 async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	#[case] revoke: bool,
 	#[case] interrupt: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let mut plan_a = RouterPlan::new(
@@ -2456,13 +2587,6 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		),
 		say("Both concurrency-1 items finished."),
 	]);
-	if revoke {
-		// The hold notification can wake the Conductor once before the
-		// completed wave arrives. Answer that extra turn as well.
-		plan_a
-			.conductor
-			.push_back(say("Access restored and both pages collected."));
-	}
 	plan_a.members.insert(
 		"feeder".into(),
 		VecDeque::from([
@@ -2512,11 +2636,13 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	install_router(&scenario_a, shared_a.clone());
 	let runtime = scenario_a.runtime.clone();
 	let mut revoke_once = revoke;
+	let withdrawn = Arc::new(Mutex::new(None::<Uuid>));
+	let withdrawing = withdrawn.clone();
 	let card = scenario_a.thread;
 	let (lock_sender, locked) = tokio::sync::oneshot::channel();
 	let mut lock_once = interrupt.then_some(lock_sender);
 	scenario_a.before_reply(move |body| {
-		if (!revoke_once && lock_once.is_none()) || !tool_names(body).is_empty() {
+		if (!revoke_once && lock_once.is_none()) || !goal_judge_request(body) {
 			return None;
 		}
 		let (_, text) = extract_messages(body);
@@ -2526,7 +2652,12 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		if let Some(sender) = lock_once.take() {
 			let runtime = runtime.clone();
 			return Some(Box::pin(async move {
-				let mut holder = runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				let mut holder = runtime
+					.store
+					.pool
+					.begin_elsewhere(&TEST_FIXTURE)
+					.await
+					.unwrap();
 				let rows: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
 					&mut *holder,
 					aidash_server::database::lock_order::LockResource::Threads,
@@ -2552,6 +2683,7 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		let run: Uuid =
 			serde_json::from_value(request["aidash_item_evidence"]["sources"][0]["run_id"].clone())
 				.unwrap();
+		*withdrawing.lock().unwrap() = Some(run);
 		let sql = Query::insert()
 			.into_table(Alias::new("egress_run_revocations"))
 			.columns(["run_id", "tenant", "revoked_at", "reason"].map(Alias::new))
@@ -2617,22 +2749,12 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		Box::pin(recover_after_missed_wake(&scenario_a, &shared_a, locked)).await;
 	}
 	if revoke {
-		let card = tick_until_card(
-			&scenario_a,
-			"healthy sibling delivered during hold",
-			350,
-			|c| item_record(c, PAGES_QUEUE, "c2")["status"] == "completed",
-		)
+		// The verdict that read the withdrawn source is discarded, and the judge
+		// answers again without it. Nothing waits for a person (ADR 0274).
+		tick_until_card(&scenario_a, "c1 judged without the source", 350, |c| {
+			item_record(c, PAGES_QUEUE, "c1")["status"] == "completed"
+		})
 		.await;
-		let held = item_record(&card, PAGES_QUEUE, "c1");
-		assert_eq!(held["wait_reason"], "Judgment Hold", "{held}");
-		assert!(
-			!held["history"]
-				.as_array()
-				.unwrap()
-				.iter()
-				.any(|ev| ev["operation"] == "deliver")
-		);
 		let sql = Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("model_calls"))
@@ -2649,12 +2771,7 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 			2,
 			"the creator accounts for both calls, including the discarded verdict"
 		);
-		let run: Uuid = serde_json::from_value(
-			shared_a.lock().unwrap().item_judge_inputs["c1"]["aidash_item_evidence"]["sources"][0]
-				["run_id"]
-				.clone(),
-		)
-		.unwrap();
+		let run = withdrawn.lock().unwrap().unwrap();
 		let sql = Query::delete()
 			.from_table(Alias::new("egress_run_revocations"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
@@ -2664,7 +2781,7 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 			.await
 			.unwrap();
 	}
-	// The healthy case runs c1 then c2. After a hold, recheck c1 without redoing the Ask.
+	// c1 runs before c2 in every case, and no Ask is repeated.
 	let done_a = tick_until_card(&scenario_a, "c1 and c2 completed", 350, |c| {
 		queue_summary(c, PAGES_QUEUE)["completed"] == 2
 	})
@@ -2706,18 +2823,29 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	if revoke {
 		let guard = shared_a.lock().unwrap();
 		assert_eq!(guard.item_judge_calls["c1"], 2);
-		assert_eq!(
-			guard.item_judge_inputs["c1"]["aidash_item_evidence"]["round"],
-			0
+		let evidence = &guard.item_judge_inputs["c1"]["aidash_item_evidence"];
+		assert_eq!(evidence["round"], 0);
+		let run = withdrawn.lock().unwrap().unwrap().to_string();
+		assert!(
+			evidence["sources"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.all(|source| source["run_id"] != run.as_str()),
+			"the second judgment read the withdrawn source: {evidence}"
 		);
 		let history = item_record(&done_a, PAGES_QUEUE, "c1")["history"]
 			.as_array()
 			.unwrap();
-		for op in ["judgment_hold", "judgment_resumed", "deliver"] {
+		for (op, times) in [
+			("judgment_hold", 0),
+			("judgment_discarded", 1),
+			("deliver", 1),
+		] {
 			assert_eq!(
 				history.iter().filter(|e| e["operation"] == op).count(),
-				1,
-				"{history:?}"
+				times,
+				"{op}: {history:?}"
 			);
 		}
 	}
@@ -2744,12 +2872,6 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	);
 	{
 		let guard_a = shared_a.lock().unwrap();
-		if revoke {
-			assert!(guard_a.conductor_prompts.iter().any(|p| {
-				let p = unquoted(p);
-				p.contains("Aidash notice [judgment_hold]") && p.contains(r#""item":"c1""#)
-			}));
-		}
 		for id in ["c1", "c2"] {
 			assert_eq!(guard_a.calls[&("reader".into(), Some(id.into()))], 2);
 			assert_eq!(guard_a.calls[&("reviewer".into(), Some(id.into()))], 1);
@@ -2762,9 +2884,7 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 #[rstest::rstest]
 #[tokio::test]
 async fn delayed_reply_with_single_pod_allows_unaffected_progress(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	// A delayed reply and a single available Pod block pending dispatch,
@@ -3046,7 +3166,7 @@ async fn delayed_reply_with_single_pod_allows_unaffected_progress(
 async fn parked_queue_for_cancellation(
 	fixture: &common::ApplicationFixture,
 ) -> (Scenario, SharedPlan, Value) {
-	let doc = consult_topology();
+	let doc = consult_topology("Consult expert and pass reviewed output to collector.");
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
 		call(
@@ -3123,9 +3243,7 @@ async fn parked_queue_for_cancellation(
 #[case::conductor_cancel(true)]
 #[tokio::test]
 async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] cancel_parent: bool,
 ) {
 	let (scenario, shared, _) = parked_queue_for_cancellation(&fixture).await;
@@ -3147,10 +3265,15 @@ async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
 		.await;
 		assert_eq!(status, 200, "{body}");
 	} else {
-		shared.lock().unwrap().conductor.push_front(call(
-			"team_stop",
-			json!({"reason": "The requester stopped the team."}),
-		));
+		{
+			let mut plan = shared.lock().unwrap();
+			plan.conductor.push_front(call(
+				"team_stop",
+				json!({"reason": "The requester stopped the team."}),
+			));
+			plan.conductor
+				.push_front(call("capability_load", json!({"alias": "team_stop"})));
+		}
 		scenario.followup("Stop this team.").await;
 	}
 	let stopped = tick_until_card(&scenario, "both items cancelled", 150, |card| {
@@ -3184,9 +3307,7 @@ async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
 #[rstest::rstest]
 #[tokio::test]
 async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_preserves_siblings(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (scenario, shared, parked_card) = parked_queue_for_cancellation(&fixture).await;
 	let cancel_req_id =
@@ -3289,9 +3410,7 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 #[rstest::rstest]
 #[tokio::test]
 async fn same_name_waves_keep_distinct_wave_ids(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Two waves with identical display name `daily-ocr` (`final: false` then `final: true`).
 	let doc = ocr_topology();
@@ -3310,6 +3429,9 @@ async fn same_name_waves_keep_distinct_wave_ids(
 			"human_request",
 			json!({"kind": "QUESTION", "prompt": "Wait for wave 2 before closing."}),
 		),
+		// The person's answer and each wave's return may wake the Conductor apart.
+		say("Both waves collected."),
+		say("Both waves collected."),
 		say("Both waves collected."),
 	]);
 	plan_a.members.insert(
@@ -3421,9 +3543,7 @@ async fn same_name_waves_keep_distinct_wave_ids(
 #[rstest::rstest]
 #[tokio::test]
 async fn direct_upstream_pass_enters_queue_and_reaches_collector(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	// Direct upstream `pass` into queue runs the same internal ask/pass flow.
@@ -3515,9 +3635,7 @@ async fn direct_upstream_pass_enters_queue_and_reaches_collector(
 #[rstest::rstest]
 #[tokio::test]
 async fn host_return_resumes_a_saved_ask_once_after_worker_replacement(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = ocr_wave_plan(
 		"Verify one transcription.",
@@ -3655,9 +3773,7 @@ fn ocr_wave_plan_with_doc(
 #[rstest::rstest]
 #[tokio::test]
 async fn queue_file_evidence_survives_item_prose_override_and_fails_without_model_call(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut doc = ocr_topology();
 	doc["load_balancing"][0]["evidence_requirements"] = json!([
@@ -3871,9 +3987,7 @@ async fn queue_file_evidence_survives_item_prose_override_and_fails_without_mode
 #[rstest::rstest]
 #[tokio::test]
 async fn handoff_evidence_requirements_succeed_on_reverse_return_and_reach_judge_input(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut doc = ocr_topology();
 	doc["load_balancing"][0]["evidence_requirements"] = json!([
@@ -4099,9 +4213,7 @@ enum JudgeOutcomeCase {
 #[tokio::test]
 async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_json(
 	#[case] case: JudgeOutcomeCase,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let mut plan = ocr_wave_plan_with_doc(
@@ -4131,13 +4243,10 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 	);
 	plan.item_seats.insert(
 		("judge-err-1".into(), "reviewer".into()),
-		VecDeque::from([
-			call(
-				"human_request",
-				json!({"kind": "QUESTION", "prompt": "Ready for judge-err-1 judgment?"}),
-			),
-			call("work_return", json!({"content": "judge-err-1 approved."})),
-		]),
+		VecDeque::from([call(
+			"work_return",
+			json!({"content": "judge-err-1 approved."}),
+		)]),
 	);
 	let judge_replies = match case {
 		JudgeOutcomeCase::ProviderThrottle => {
@@ -4157,139 +4266,39 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 	let scenario = Box::pin(Scenario::open(&fixture, false, Vec::new())).await;
 	install_router(&scenario, shared.clone());
 
-	Box::pin(tick_until_pred(
-		&scenario,
-		"reviewer pauses before work_return",
-		200,
+	let judge_failure =
 		|| async {
-			pending_human_request_matching(&scenario, "Ready for judge-err-1 judgment?")
-				.await
-				.is_some()
-		},
-	))
-	.await;
-
-	// Temporarily revoke the reviewer Run so the initial `pass` parks the item in
-	// Judgment Hold with zero judge provider calls and `judge_until == None`. A
-	// revoked Run starts nothing new in its Pod, so revoke it once it has returned:
-	// while the reader, which has its answer, is about to pass.
-	let card = scenario.card().await;
-	let reviewer_task: Uuid = serde_json::from_value(
-		item_record(&card, PAGES_QUEUE, "judge-err-1")["participants"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find(|p| p["id"] == "reviewer")
-			.unwrap()["task_id"]
-			.clone(),
-	)
-	.unwrap();
-	let reviewer_run = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == reviewer_task)
-		.expect("reviewer run")
-		.id;
-	let revoke_sql = Query::insert()
-		.into_table(Alias::new("egress_run_revocations"))
-		.columns(["run_id", "tenant", "revoked_at", "reason"].map(Alias::new))
-		.values_panic([
-			Expr::value(reviewer_run),
-			Expr::value("acme"),
-			Expr::value(Utc::now()),
-			Expr::value("hold_before_judge_test"),
-		])
-		.to_string(PostgresQueryBuilder);
-	let runtime = scenario.runtime.clone();
-	let mut revoke = Some(revoke_sql);
-	scenario.before_reply(move |body| {
-		let answered = extract_messages(body).0.contains("judge-err-1 approved.");
-		let sql = revoke.take_if(|_| answered && !tool_names(body).is_empty())?;
-		let runtime = runtime.clone();
-		Some(Box::pin(async move {
-			query(&sql)
-				.execute(runtime.store.pool.in_scope(&TEST_FIXTURE))
+			let sql = Query::select()
+				.expr(Expr::col("event").cast_as(Alias::new("text")))
+				.from(Alias::new("subnode_journal_events"))
+				.and_where(Expr::col("card").eq(Expr::value(scenario.thread)))
+				.order_by(Alias::new("sequence"), Order::Desc)
+				.to_string(PostgresQueryBuilder);
+			let events: Vec<String> = query_scalar(&sql)
+				.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
 				.await
 				.unwrap();
-		}))
-	});
-
-	let ready_req = pending_human_request_matching(&scenario, "Ready for judge-err-1 judgment?")
-		.await
-		.unwrap();
-	answer_human(&scenario, ready_req, "Proceed").await;
-
-	let held_card = Box::pin(tick_until_card(
+			events
+				.iter()
+				.filter_map(|raw| {
+					serde_json::from_str::<aidash_domain::topology::journal::Event>(raw).ok()
+				})
+				.find_map(|event| match event.change {
+					aidash_domain::topology::journal::Change::JudgeFailed {
+						item, error, ..
+					} if item == "judge-err-1" => Some(error),
+					_ => None,
+				})
+		};
+	// The error is recorded for its item and fails no pass of the evaluator.
+	Box::pin(tick_until_pred(
 		&scenario,
-		"judge-err-1 parked in Judgment Hold",
-		200,
-		|c| item_record(c, PAGES_QUEUE, "judge-err-1")["wait_reason"] == "Judgment Hold",
+		"the judge's error is recorded",
+		300,
+		|| async { judge_failure().await.is_some() },
 	))
 	.await;
-	assert_eq!(
-		shared
-			.lock()
-			.unwrap()
-			.item_judge_calls
-			.get("judge-err-1")
-			.copied()
-			.unwrap_or(0),
-		0,
-		"revoked source must hold before calling the Goal judge provider"
-	);
-	let prior_holds = item_record(&held_card, PAGES_QUEUE, "judge-err-1")["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter(|e| e["operation"] == "judgment_hold")
-		.count();
-	assert_eq!(prior_holds, 1, "{held_card}");
-
-	// Restore read authority and exercise `settle_ready_items` directly.
-	let unrevoke_sql = Query::delete()
-		.from_table(Alias::new("egress_run_revocations"))
-		.and_where(Expr::col("run_id").eq(Expr::value(reviewer_run)))
-		.to_string(PostgresQueryBuilder);
-	query(&unrevoke_sql)
-		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
-
-	Box::pin(work_queue_settle_ready_items(
-		&scenario.runtime,
-		&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
-		scenario.thread,
-		false,
-	))
-	.await
-	.expect("Goal judge error must be recorded per item without failing the pass");
-
-	let events_sql = Query::select()
-		.expr(Expr::col("event").cast_as(Alias::new("text")))
-		.from(Alias::new("subnode_journal_events"))
-		.and_where(Expr::col("card").eq(Expr::value(scenario.thread)))
-		.order_by(Alias::new("sequence"), Order::Desc)
-		.to_string(PostgresQueryBuilder);
-	let raw_events: Vec<String> = query_scalar(&events_sql)
-		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
-	let judge_error = raw_events
-		.iter()
-		.filter_map(|raw| serde_json::from_str::<aidash_domain::topology::journal::Event>(raw).ok())
-		.find_map(|event| match event.change {
-			aidash_domain::topology::journal::Change::JudgeFailed { item, error, .. }
-				if item == "judge-err-1" =>
-			{
-				Some(error)
-			}
-			_ => None,
-		})
-		.expect("JudgeFailed event must record the provider/parse error");
+	let judge_error = judge_failure().await.unwrap();
 
 	let calls_sql = Query::select()
 		.column(Alias::new("id"))
@@ -4332,15 +4341,15 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 		.filter(|e| e["operation"] == "judgment_hold")
 		.count();
 	assert_eq!(
-		after_holds, prior_holds,
+		after_holds, 0,
 		"provider or JSON failures must not emit a spurious Judgment Hold: {after_card}"
 	);
 
 	match case {
 		JudgeOutcomeCase::ProviderThrottle => {
-			assert!(
-				judge_error.starts_with("Provider throttled the request (HTTP 429):"),
-				"expected ProviderThrottle in JudgeFailed error, got {judge_error}"
+			assert_eq!(
+				judge_error, "The judge provider could not complete the assessment.",
+				"expected sanitized ProviderThrottle failure in JudgeFailed error"
 			);
 			assert_eq!(
 				provider_calls, 1,
@@ -4353,9 +4362,9 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			);
 		}
 		JudgeOutcomeCase::ProviderRejected503 => {
-			assert!(
-				judge_error.starts_with("OpenRouter returned 503:"),
-				"expected ProviderRejected(503) in JudgeFailed error, got {judge_error}"
+			assert_eq!(
+				judge_error, "The judge provider could not complete the assessment.",
+				"expected sanitized ProviderRejected(503) failure in JudgeFailed error"
 			);
 			assert_eq!(provider_calls, 1, "must not run index=1 retry on 503");
 			assert_eq!(
@@ -4377,6 +4386,300 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			);
 		}
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_recheck(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	// Real joined Work Queue topology with Aidash Agent seats (`left`, `right`, `join`):
+	// two distinct authors pass identical canary text into `join`, proving zero canary
+	// leaks into `join`'s Task description, two distinct per-author Run Inputs are created
+	// (including on replacement Run), and revoking one author's source authority denies
+	// only that author's input on real read recheck while leaving the other readable (#2205).
+	let canary = "shared-join-canary-2205";
+	let doc = json!({
+		"participants": [
+			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits joined work items"},
+			{"id": "left", "agent": "research@1.0.0", "why": "First branch author"},
+			{"id": "right", "agent": "research@1.0.0", "why": "Second branch author"},
+			{"id": "join", "agent": "research@1.0.0", "why": "Joined Aidash recipient seat"},
+			{"id": "collector", "agent": "research@1.0.0", "why": "Collects joined item output"}
+		],
+		"threads": [
+			{"id": "feed-left", "participants": ["feeder", "left"], "writers": ["feeder", "left"], "ask": [], "pass": [["feeder", "left"]], "why": "Feeder hands the item to the first author"},
+			{"id": "feed-right", "participants": ["feeder", "right"], "writers": ["feeder", "right"], "ask": [], "pass": [["feeder", "right"]], "why": "Feeder hands the item to the second author"},
+			{"id": "merge-left", "participants": ["left", "join"], "writers": ["left", "join"], "ask": [], "pass": [["left", "join"]], "why": "The first author joins into Aidash seat join"},
+			{"id": "merge-right", "participants": ["right", "join"], "writers": ["right", "join"], "ask": [], "pass": [["right", "join"]], "why": "The second author joins into Aidash seat join"},
+			{"id": "collect", "participants": ["join", "collector"], "writers": ["join", "collector"], "ask": [], "pass": [["join", "collector"]], "why": "Join passes combined output to collector"}
+		],
+		"load_balancing": [{
+			"queue": PAGES_QUEUE,
+			"members": ["left", "right", "join"],
+			"completion_criteria": "Receive both left and right branches and pass to collector.",
+			"why": "Exercise joined Aidash seat starting inputs and read recheck"
+		}],
+		"entry_points": ["feeder"],
+		"exit_points": ["collector"],
+		"why_entry_exit": "Feeder enqueues items and collector returns joined output"
+	});
+
+	let mut plan = RouterPlan::new(
+		&["left", "right", "join"],
+		&["feeder", "left", "right", "join", "collector"],
+	);
+	plan.conductor = VecDeque::from([
+		call(
+			"goal_propose",
+			json!({"goal": "Verify per-author starting inputs for joined Aidash seats."}),
+		),
+		call("topology_apply", json!({"document": doc.to_string()})),
+		call("work_handoff", json!({"instruction": "Run joined-1."})),
+		say("Joined item verified."),
+	]);
+	const JOINED_ITEM: &str = "joined-1";
+	plan.members.insert(
+		"feeder".into(),
+		VecDeque::from([
+			call(
+				"queue_enqueue",
+				json!({
+					"queue": PAGES_QUEUE,
+					"wave": "join-wave",
+					"final": true,
+					"items": [{"item_id": JOINED_ITEM, "instruction": "Run both branches and join."}]
+				}),
+			),
+			say("Feeder finished."),
+		]),
+	);
+	plan.members.insert(
+		"collector".into(),
+		VecDeque::from([call(
+			"work_return",
+			json!({"content": "Collected joined-1."}),
+		)]),
+	);
+	plan.item_seats.insert(
+		(JOINED_ITEM.into(), "left".into()),
+		VecDeque::from([call("pass", json!({"content": canary}))]),
+	);
+	plan.item_seats.insert(
+		(JOINED_ITEM.into(), "right".into()),
+		VecDeque::from([call("pass", json!({"content": canary}))]),
+	);
+	// First join attempt hits a recoverable failure to exercise replacement Run replay,
+	// then the replacement pauses on a human_request so we inspect its Task, inputs,
+	// and real read recheck under single-author source revocation.
+	plan.item_seats.insert(
+		(JOINED_ITEM.into(), "join".into()),
+		VecDeque::from([
+			http_failure(503, Some(1)),
+			call(
+				"human_request",
+				json!({"kind": "QUESTION", "prompt": "Inspect joined Aidash seat inputs."}),
+			),
+			call("pass", json!({"content": "Joined output ready."})),
+		]),
+	);
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	install_router(&scenario, shared.clone());
+
+	tick_until_pred(
+		&scenario,
+		"joined Aidash seat reaches inspection hold",
+		350,
+		|| async {
+			pending_human_request_matching(&scenario, "Inspect joined Aidash seat inputs.")
+				.await
+				.is_some()
+		},
+	)
+	.await;
+
+	let (tasks, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "joined-1").await;
+	let seat_task = |seat: &str| {
+		tasks
+			.iter()
+			.find(|t| t.title.ends_with(&format!("/{seat}")))
+			.unwrap_or_else(|| panic!("missing task for seat {seat}: {tasks:?}"))
+	};
+	let left_task = seat_task("left");
+	let right_task = seat_task("right");
+	let join_tasks: Vec<_> = tasks
+		.iter()
+		.filter(|t| t.title.ends_with("/join"))
+		.collect();
+	assert!(!join_tasks.is_empty());
+	for join_task in &join_tasks {
+		assert!(
+			!join_task.description.contains(canary),
+			"Aidash seat Task description must never contain authored canary: {}",
+			join_task.description
+		);
+	}
+	let left_run = runs
+		.iter()
+		.find(|r| r.task_id == left_task.id)
+		.expect("left run");
+	let right_run = runs
+		.iter()
+		.find(|r| r.task_id == right_task.id)
+		.expect("right run");
+	let join_task = join_tasks.last().unwrap();
+	let join_run = runs
+		.iter()
+		.find(|r| r.task_id == join_task.id)
+		.expect("join run");
+
+	// Assert two distinct durable Run Inputs (with distinct producer_run_id = left/right)
+	// and zero same-pass duplicates for join_run.
+	// `authorization_run_inputs` also holds what the creator of the join Run had read
+	// and written, so the author who passed last has one more message there.
+	let inputs_by_producer = |producer: Uuid| {
+		Query::select()
+			.column((Alias::new("i"), Alias::new("message_id")))
+			.from_as(Alias::new("run_inputs"), Alias::new("i"))
+			.join(
+				JoinType::InnerJoin,
+				TableRef::table_alias(Alias::new("authorization_publications"), Alias::new("p")),
+				Expr::col((Alias::new("p"), Alias::new("resource_id")))
+					.equals((Alias::new("i"), Alias::new("message_id")))
+					.and(Expr::col((Alias::new("p"), Alias::new("resource_kind"))).eq("message")),
+			)
+			.and_where(
+				Expr::col((Alias::new("i"), Alias::new("run_id"))).eq(Expr::value(join_run.id)),
+			)
+			.and_where(
+				Expr::col((Alias::new("p"), Alias::new("producer_run_id")))
+					.eq(Expr::value(producer)),
+			)
+			.to_string(PostgresQueryBuilder)
+	};
+	let left_msgs: Vec<Uuid> = query_scalar(&inputs_by_producer(left_run.id))
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	let right_msgs: Vec<Uuid> = query_scalar(&inputs_by_producer(right_run.id))
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		left_msgs.len(),
+		1,
+		"expected exactly one durable input message attributed to left_run (no duplicates): {left_msgs:?}"
+	);
+	assert_eq!(
+		right_msgs.len(),
+		1,
+		"expected exactly one durable input message attributed to right_run (no duplicates): {right_msgs:?}"
+	);
+	let left_msg = left_msgs[0];
+	let right_msg = right_msgs[0];
+	assert_ne!(left_msg, right_msg);
+
+	// Withdraw ONLY left_run's source authority and verify real HTTP visibility
+	// and real worker read recheck: left_run's input disappears from message history
+	// while right_run's stays readable, and join_run cannot continue to inference.
+	let inspect_req =
+		pending_human_request_matching(&scenario, "Inspect joined Aidash seat inputs.")
+			.await
+			.expect("join human request");
+	let join_key = ("join".to_owned(), Some(JOINED_ITEM.to_owned()));
+	let join_calls_before = shared.lock().unwrap().calls[&join_key];
+	assert!(join_calls_before >= 1);
+
+	let missing_source = Uuid::new_v4();
+	// orm-query-exception: test fixture inserts a revoked read edge for left_run to trigger real read recheck.
+	let revoke_sql = Query::insert()
+		.into_table(Alias::new("authorization_run_reads"))
+		.columns(
+			[
+				"run_id",
+				"tenant",
+				"thread_id",
+				"resource_kind",
+				"resource_id",
+			]
+			.map(Alias::new),
+		)
+		.values(vec![
+			left_run.id.into(),
+			"acme".into(),
+			join_task.thread_id.into(),
+			"message".into(),
+			missing_source.into(),
+		])
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	query(&revoke_sql)
+		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+
+	let (history_status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/message-history", join_task.thread_id),
+	)
+	.await;
+	assert_eq!(history_status, 200, "{history}");
+	let visible_ids: Vec<&str> = history["messages"]
+		.as_array()
+		.expect("message-history array")
+		.iter()
+		.filter_map(|item| item["message"]["id"].as_str())
+		.collect();
+	assert!(
+		!visible_ids.contains(&left_msg.to_string().as_str()),
+		"revoking left_run source must hide left_run's starting input from message history: {history}"
+	);
+	assert!(
+		visible_ids.contains(&right_msg.to_string().as_str()),
+		"revoking left_run source must leave right_run's starting input readable in message history: {history}"
+	);
+
+	let (answer_status, answer_body) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{inspect_req}/answer"),
+		json!({"answer": "Proceed after left source revocation."}),
+	)
+	.await;
+	if answer_status == 200 {
+		let worker = Harness {
+			federation: scenario.runtime.clone(),
+		};
+		for _ in 0..25 {
+			let _ = worker.worker_once().await;
+		}
+		let updated = aidash_server::database::test_root(async |outside| {
+			scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.id == join_run.id)
+		.expect("join run after recheck");
+		assert_ne!(
+			updated.phase(),
+			RunPhase::Completed,
+			"join_run must not complete after left_run source revocation: {updated:?}"
+		);
+	} else {
+		assert!(
+			matches!(answer_status, 403 | 409),
+			"expected refusal when answering blocked join_run: {answer_status} {answer_body}"
+		);
+	}
+	assert_eq!(
+		shared.lock().unwrap().calls[&join_key],
+		join_calls_before,
+		"join_run must not execute another model inference after left_run source revocation"
+	);
 }
 
 #[path = "work_queue_delivery.rs"]

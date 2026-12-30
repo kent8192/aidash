@@ -6,9 +6,7 @@ use super::super::{
 use crate::authorization::identity::Actor;
 use reinhardt::{Depends, Path, Query, Response, delete, get, http::ViewResult};
 
-fn response<T: serde::Serialize>(result: crate::Result<T>) -> ViewResult<Response> {
-	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
-}
+use super::no_store_json as response;
 #[get(
 	"/api/tenants/{tenant}/site-signins/mine",
 	name = "site-signin-mine",

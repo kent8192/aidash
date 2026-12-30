@@ -135,6 +135,23 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 	});
 	let exact_input = original_run && input.is_some();
 	match operation {
+		"run_message_cancelled_attempt" => {
+			raw.metadata.control == RunControl::Cancelled
+				&& saved_failure == Some(crate::run_state::FailureTarget::Failed)
+				&& raw.metadata.causes.ended_by() == Some(crate::run_state::TerminalKind::CouldNot)
+				&& keys_only(&["attempt_id"])
+				&& data["attempt_id"]
+					== json!(
+						crate::settlement::AttemptId::for_run(
+							raw.metadata.id,
+							raw.context["completion_attempt"]
+								.as_u64()
+								.and_then(|n| u32::try_from(n).ok())
+								.unwrap_or_default(),
+						)
+						.as_uuid()
+					)
+		}
 		"run_message_commit" => {
 			exact_input
 				&& keys_only(&["run_id", "key", "content", "input_seq"])

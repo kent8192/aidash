@@ -29,6 +29,28 @@ fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
 	}
 }
 
+#[test]
+fn fold_and_review_migrations_preserve_tenant_scope() {
+	let forward = include_str!(
+		"../../../migrations/execution/sql/forward/0341_fold_verification_and_completion_reviews.sql"
+	);
+	let backward = include_str!(
+		"../../../migrations/execution/sql/backward/0341_fold_verification_and_completion_reviews.sql"
+	);
+	for table in [
+		"execution_fold_verifications",
+		"execution_completion_reviews",
+	] {
+		assert!(forward.contains(&format!(
+			"ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;"
+		)));
+		assert!(forward.contains(&format!(
+			"CREATE POLICY tenant_isolation ON public.{table} "
+		)));
+		assert!(backward.contains(&format!("DROP POLICY tenant_isolation ON public.{table};")));
+	}
+}
+
 /// Only the code that opens transactions writes the scope settings, so no
 /// statement can widen or switch a transaction's scope after it began.
 #[test]
@@ -96,6 +118,9 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/execution/sql/backward/0317_run_interventions.sql",
 			"migrations/execution/sql/backward/0326_settle_wait_state.sql",
 			"migrations/execution/sql/backward/0327_conductor_request_ledgers.sql",
+			"migrations/execution/sql/backward/0332_card_judge_requests.sql",
+			"migrations/execution/sql/backward/0336_cancelled_failure_delivery_backoff.sql",
+			"migrations/execution/sql/backward/0337_pod_heartbeats.sql",
 			"migrations/execution/sql/forward/0089_remove_agent_cluster.sql",
 			"migrations/execution/sql/forward/0090_run_created_at.sql",
 			"migrations/execution/sql/forward/0113_content_object_references_legacy.sql",
@@ -118,8 +143,9 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/execution/sql/forward/0326_settle_wait_state.sql",
 			"migrations/execution/sql/forward/0327_conductor_request_ledgers.sql",
 			"migrations/execution/sql/forward/0328_blob_deletion_fencing.sql",
-			"migrations/execution/sql/forward/0329_checkpoint_trees.sql",
 			"migrations/execution/sql/forward/0331_activation_wake_schedule.sql",
+			"migrations/execution/sql/forward/0332_card_judge_requests.sql",
+			"migrations/execution/sql/forward/0336_cancelled_failure_delivery_backoff.sql",
 			"migrations/federation/sql/forward/0033_retire_artifact_reads.sql",
 			"migrations/federation/sql/forward/0034_completion_settlement_v2.sql",
 			"migrations/identity/sql/backward/0083_data_protection_switches.sql",
@@ -138,6 +164,8 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/identity/sql/forward/0119_model_approval_scope.sql",
 			"migrations/knowledge/sql/backward/0061_keyless_openai_compatible.sql",
 			"migrations/knowledge/sql/forward/0061_keyless_openai_compatible.sql",
+			"migrations/knowledge/sql/forward/0088_retire_legacy_hindsight.sql",
+			"migrations/knowledge/sql/forward/0090_repair_retired_memory_provenance.sql",
 			"migrations/registry/sql/backward/0083_keyless_openai_compatible.sql",
 			"migrations/registry/sql/backward/0096_model_config_keys.sql",
 			"migrations/registry/sql/backward/0106_reply_room_model_config.sql",
@@ -155,6 +183,11 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/backward/0130_collection_tools.sql",
 			"migrations/registry/sql/backward/0133_conductor_decision_tools.sql",
 			"migrations/registry/sql/backward/0134_request_reply.sql",
+			"migrations/registry/sql/backward/0138_retire_exposure_budgets_and_unload.sql",
+			"migrations/registry/sql/backward/0139_prompt_cache_ttl.sql",
+			"migrations/registry/sql/backward/0140_script_tools_descriptor.sql",
+			"migrations/registry/sql/backward/0144_model_family.sql",
+			"migrations/registry/sql/backward/0146_app_kind_and_tools.sql",
 			"migrations/registry/sql/forward/0054_remove_agent_cluster.sql",
 			"migrations/registry/sql/forward/0055_remove_structured_harness_contracts.sql",
 			"migrations/registry/sql/forward/0070_remove_package_index_draft_bindings.sql",
@@ -166,6 +199,10 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/forward/0106_reply_room_model_config.sql",
 			"migrations/registry/sql/forward/0119_playbooks.sql",
 			"migrations/registry/sql/forward/0132_accepted_inputs_query_policy.sql",
+			"migrations/registry/sql/forward/0136_retire_memory_tools.sql",
+			"migrations/registry/sql/forward/0137_retire_memory_providers_and_normalization.sql",
+			"migrations/registry/sql/forward/0138_retire_exposure_budgets_and_unload.sql",
+			"migrations/registry/sql/forward/0145_deferred_exposure.sql",
 			"migrations/workspaces/sql/backward/0033_duty_halts.sql",
 			"migrations/workspaces/sql/backward/0049_workspace_goal.sql",
 			"migrations/workspaces/sql/backward/0067_task_duty_start.sql",

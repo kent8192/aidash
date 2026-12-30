@@ -1,13 +1,15 @@
 import { test, expect, type Page } from "@playwright/test";
 import { setup } from "./collaboration-fixture";
+import { minimalAgentConfig } from "./registry-fixture";
 
 // UI contract fixtures; real execution/authorization is verified by the Rust
 // core_capabilities integration suite against PostgreSQL and gVisor.
-async function core(page: Page) {
+async function core(page: Page, options: Parameters<typeof setup>[1] = {}) {
   const fixture = await setup(page, {
     subject: true,
     coreCapabilities: true,
     coreVersion: true,
+    ...options,
   });
   const calls: { path: string; body: Record<string, unknown> }[] = [];
   const area = {
@@ -65,24 +67,39 @@ async function core(page: Page) {
     if (path === "/api/execution-scopes")
       return send({ items: [area], next_cursor: null });
     if (path === "/api/registry") {
-      const entries = [
-        {
-          id: "researcher",
-          version: "1.0.0",
-          kind: "agent",
-          name: { en: "Researcher" },
-          config: {
-            schema_version: 1,
-            bindings: [],
-            remove_default: ["workspace_message"],
-          },
+      const agent = {
+        id: "researcher",
+        version: "1.0.0",
+        kind: "agent",
+        name: { en: "Researcher" },
+        config: {
+          ...minimalAgentConfig(),
+          remove_default: ["workspace_message"],
         },
+      };
+      if (new URL(request.url()).searchParams.get("kind") === "agent")
+        return send([
+          agent,
+          { ...agent, id: "aidash.tenant-configurator" },
+          {
+            ...agent,
+            id: "installed",
+            installation: {
+              contract: 1,
+              tenant: "acme",
+              installation: "package-one",
+              revision: 1,
+            },
+          },
+        ]);
+      return send([
+        agent,
         {
           id: "skill-source",
           version: "1.0.0",
           kind: "source",
           name: { en: "Reviewed Skills" },
-          config: {},
+          config: { source: { adapter: "skill_roots" } },
         },
         {
           id: "conversation-memory",
@@ -98,12 +115,7 @@ async function core(page: Page) {
           name: { en: "Approved Shell package" },
           config: {},
         },
-      ];
-      return send(
-        new URL(request.url()).searchParams.get("kind") === "agent"
-          ? entries.filter((e) => e.kind === "agent")
-          : entries,
-      );
+      ]);
     }
     if (path === "/api/references")
       return send({
@@ -168,29 +180,6 @@ async function core(page: Page) {
               },
         );
       }
-      if (path.endsWith("/skills/list"))
-        return send({
-          skills: [
-            {
-              skill_id: "direct-one",
-              name: "Analyze",
-              description: "Read the CSV",
-              origin: "upload:analysis/SKILL.md",
-            },
-          ],
-          next_cursor: null,
-        });
-      if (path.endsWith("/skills/load"))
-        return send({
-          path: "SKILL.md",
-          content: "Analyze the selected CSV.",
-          files: [{ path: "scripts/check.py", size: 24 }],
-        });
-      if (path.endsWith("/skills/read"))
-        return send({
-          path: "scripts/check.py",
-          content: "print('must not execute')",
-        });
       if (path.endsWith("/decide"))
         approvals[0].state = String(
           body.choice === "deny" ? "denied" : "approved",
@@ -201,6 +190,106 @@ async function core(page: Page) {
   });
   return { ...fixture, calls };
 }
+
+async function openAgentSettings(page: Page) {
+  await core(page);
+  await page.route("**/api/registry/*/*/secret-readiness", (route) =>
+    route.fulfill({ json: [] }),
+  );
+  await page.route("**/api/registry?kind=agent", (route) =>
+    route.fulfill({
+      json: ["alpha", "beta", "deferred"].map((id) => ({
+        id,
+        version: "1.0.0",
+        kind: "agent",
+        name: { en: id },
+        config: {
+          ...minimalAgentConfig(),
+          ...(id === "deferred" ? { exposure: { version: "deferred@1" } } : {}),
+        },
+      })),
+    }),
+  );
+  await page.goto("/settings?view=agents");
+  const panel = page.locator("details").filter({
+    has: page.locator("summary", {
+      hasText: "Agent capabilities, Skills and original references",
+    }),
+  });
+  await panel.locator("summary").click();
+  return panel;
+}
+
+test("Agent capability retries reuse keys only for the same Agent", async ({
+  page,
+}) => {
+  const panel = await openAgentSettings(page);
+  const calls: { path: string; key: string }[] = [];
+  await page.route("**/api/agents/*/capabilities", (route) => {
+    const request = route.request();
+    calls.push({
+      path: new URL(request.url()).pathname,
+      key: request.postDataJSON().idempotency_key,
+    });
+    if (calls.length === 1) return route.abort("failed");
+    return route.fulfill({ json: { catalog_approval_required: true } });
+  });
+  const source = panel.getByLabel("Source Agent version");
+  const save = panel.getByRole("button", { name: "Save a new version" });
+  await source.selectOption("alpha@1.0.0");
+  await save.click();
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await save.click();
+  await expect(panel.getByRole("status")).toContainText("Saved 1.0.1");
+  await source.selectOption("beta@1.0.0");
+  await save.click();
+  await expect(panel.getByRole("status")).toContainText("Saved 1.0.1");
+  expect(calls.map((c) => c.path)).toEqual([
+    "/api/agents/alpha/capabilities",
+    "/api/agents/alpha/capabilities",
+    "/api/agents/beta/capabilities",
+  ]);
+  expect(calls[0].key).toBeTruthy();
+  expect(calls[1].key).toBe(calls[0].key);
+  expect(calls[2].key).toBeTruthy();
+  expect(calls[2].key).not.toBe(calls[0].key);
+});
+
+test("Agent settings offer the deferred Skill tool under every exposure policy", async ({
+  page,
+}) => {
+  const panel = await openAgentSettings(page);
+  const source = panel.getByLabel("Source Agent version");
+  const tool = (name: string) =>
+    panel.getByRole("checkbox", { name, exact: true });
+  await source.selectOption("alpha@1.0.0");
+  await expect(tool("skill_asset_read")).toBeEnabled();
+  await source.selectOption("deferred@1.0.0");
+  const asset = tool("skill_asset_read");
+  await asset.uncheck();
+  const saved: Record<string, unknown>[] = [];
+  await page.route("**/api/agents/deferred/capabilities", (route) => {
+    saved.push(route.request().postDataJSON());
+    return route.fulfill({ json: { catalog_approval_required: true } });
+  });
+  const save = panel.getByRole("button", { name: "Save a new version" });
+  await save.click();
+  await expect(panel.getByRole("status")).toContainText("Saved 1.0.1");
+  expect(saved[0].remove_default).toEqual(["skill_asset_read"]);
+  expect(saved[0]).not.toHaveProperty("exposure");
+  await panel
+    .getByLabel("Item to add")
+    .selectOption("source:skill-source@1.0.0");
+  await panel
+    .getByRole("button", { name: "Add to this Agent", exact: true })
+    .click();
+  await expect(asset).toBeChecked();
+  await expect(asset).toBeDisabled();
+  await panel.getByLabel("New immutable version").fill("1.0.2");
+  await save.click();
+  await expect(panel.getByRole("status")).toContainText("Saved 1.0.2");
+  expect(saved[1].remove_default).toEqual([]);
+});
 
 test("Binding setup saves explicit Sources and Host packages in a new immutable version", async ({
   page,
@@ -218,9 +307,12 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
     }),
   });
   await config.locator("summary").click();
-  await config
-    .getByLabel("Source Agent version")
-    .selectOption("researcher@1.0.0");
+  const source = config.getByLabel("Source Agent version");
+  await expect(source.locator("option")).toHaveText([
+    "Select an Agent",
+    "Researcher · 1.0.0",
+  ]);
+  await source.selectOption("researcher@1.0.0");
   await expect(config.getByLabel("Registering Node")).toHaveValue(
     "aidash://home",
   );
@@ -304,15 +396,13 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
       },
     ],
   });
-  for (const field of [
-    "core_capabilities",
-    "tools",
-    "skills",
-    "allow_memory_write",
-    "skill_attachments",
-    "reference_attachments",
-  ])
-    expect(saved).not.toHaveProperty(field);
+  expect(Object.keys(saved ?? {}).sort()).toEqual([
+    "bindings",
+    "idempotency_key",
+    "new_version",
+    "remove_default",
+    "source_version",
+  ]);
   await config
     .getByRole("button", { name: "Remove from this Agent", exact: true })
     .nth(0)
@@ -496,6 +586,26 @@ async function openThread(page: Page) {
   await expect(page.getByRole("heading", { name: "Agent work" })).toBeVisible();
 }
 
+for (const role of ["member", "administrator"] as const) {
+  test(`Thread offers a minimal Agent and respects Configurator access for the ${role}`, async ({
+    page,
+  }) => {
+    await core(page, {
+      coreCapabilities: false,
+      coreVersion: false,
+      configuratorRole: role,
+    });
+    await openThread(page);
+    const agents = page.getByLabel("Agent to run");
+    await expect(agents.locator("option")).toHaveText([
+      "Choose",
+      "researcher@1.0.0",
+      ...(role === "administrator" ? ["aidash.tenant-configurator@0.1.0"] : []),
+    ]);
+    await expect(agents).toHaveValue("researcher@1.0.0");
+  });
+}
+
 test("Live preview background status is quiet when absent or unavailable", async ({
   page,
 }) => {
@@ -576,34 +686,9 @@ test("starting work, steering and stopping remain usable; stale Python requires 
   expect(errors).toEqual([]);
 });
 
-test("progressive Skills and denied approval show actionable state", async ({
-  page,
-}, info) => {
+test("denied approval shows actionable state", async ({ page }, info) => {
   const { calls, errors } = await core(page);
   await openThread(page);
-  await page.locator("summary", { hasText: /^Skills$/ }).click();
-  await page.getByRole("button", { name: "List available Skills" }).click();
-  await expect(
-    page.getByText("upload:analysis/SKILL.md", { exact: false }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: "Load instructions" }).click();
-  await page.getByRole("button", { name: "scripts/check.py" }).click();
-  await expect(
-    page.getByText("print('must not execute')", { exact: true }),
-  ).toBeVisible();
-  // A pinned Skill is selected by its ID alone; the panel never sends a digest (#1844).
-  expect(
-    calls
-      .filter((c) => /\/skills\/(load|read)$/.test(c.path))
-      .map((c) => c.body.skill_id),
-  ).toEqual(["direct-one", "direct-one"]);
-  expect(
-    calls.filter(
-      (c) =>
-        /\/skills\/(load|read)$/.test(c.path) &&
-        ("digest" in c.body || "expected_digest" in c.body),
-    ),
-  ).toHaveLength(0);
   expect(calls.filter((c) => /\/(shell|python)$/.test(c.path))).toHaveLength(0);
   await expect(
     page.getByText("Blocked: no eligible approver", { exact: false }),

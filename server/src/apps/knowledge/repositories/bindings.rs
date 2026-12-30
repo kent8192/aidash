@@ -65,14 +65,12 @@ pub(crate) async fn claimed(
 	// Built-in memory is optional at Run activation. Its first tool or
 	// background use admits it in that operation's own transaction.
 	let implicit_without_snapshot = run.context.binding_snapshot.is_none()
-		&& serde_json::from_value::<aidash_domain::registry::bindings::AgentBindings>(
-			agent.config.clone(),
-		)
-		.is_ok_and(|settings| {
-			!settings.bindings.iter().any(|binding| {
-				binding.kind == aidash_domain::registry::bindings::BindingKind::Memory
-			})
-		});
+		&& aidash_domain::registry::bindings::AgentBindings::from_stored(agent.config.clone())
+			.is_ok_and(|settings| {
+				!settings.bindings.iter().any(|binding| {
+					binding.kind == aidash_domain::registry::bindings::BindingKind::Memory
+				})
+			});
 	if uses_builtin(&run) || implicit_without_snapshot {
 		return Ok(None);
 	}
@@ -497,7 +495,7 @@ pub(crate) async fn configuration(
 	node: &str,
 ) -> Result<AgentConfig> {
 	use aidash_domain::registry::bindings::BindingKind;
-	let mut settings: AgentConfig = serde_json::from_value(agent.config.clone())?;
+	let mut settings: AgentConfig = AgentConfig::from_stored(agent.config.clone())?;
 	settings.memory = None;
 	for binding in &settings.bindings {
 		let kind = match binding.kind {

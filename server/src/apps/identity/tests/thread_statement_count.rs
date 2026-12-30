@@ -1,12 +1,12 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 //! The Thread detail read does not add SQL round trips for each row it returns (#1294).
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::statements;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
-#[path = "../../execution/tests/support/statements.rs"]
-mod statements;
 
 const CEILING: usize = 100;
 

@@ -53,6 +53,7 @@ pub enum RunEventKind {
 	ContextSummaryRevoked,
 	ExposureFallback,
 	AnswerInvalid,
+	GoalCheckpoint,
 	GoalChanged,
 	GoalNotYet,
 	GoalWaiting,
@@ -103,6 +104,9 @@ pub enum RunEventKind {
 	ConnectionRefused,
 	McpWaiting,
 	SettleWaiting,
+	WaitingForCompletionReview,
+	FoldVerificationReconcile,
+	FoldVerificationFailed,
 	Resumed,
 	OutageResumed,
 	Recovered,
@@ -118,6 +122,7 @@ pub enum RunEventKind {
 	MediaRouteBlocked,
 	ServiceUnavailable,
 	PlanAllowanceExhausted,
+	ThrottleExhausted,
 	NodeUnreachable,
 	SemanticBlocked,
 	ContextBlocked,
@@ -155,6 +160,7 @@ impl RunEventKind {
 			Self::ContextSummaryRevoked => "context.summary_revoked",
 			Self::ExposureFallback => "exposure.fallback",
 			Self::AnswerInvalid => "execution.answer_invalid",
+			Self::GoalCheckpoint => "execution.goal_checkpoint",
 			Self::GoalChanged => "execution.goal_changed",
 			Self::GoalNotYet => "execution.goal_not_yet",
 			Self::GoalWaiting => "execution.goal_waiting",
@@ -198,6 +204,9 @@ impl RunEventKind {
 			Self::ConnectionRefused => "execution.connection_refused",
 			Self::McpWaiting => "execution.mcp_waiting",
 			Self::SettleWaiting => "execution.settle_waiting",
+			Self::WaitingForCompletionReview => "execution.waiting_for_completion_review",
+			Self::FoldVerificationReconcile => "execution.fold_verification_reconcile",
+			Self::FoldVerificationFailed => "execution.fold_verification_failed",
 			Self::Resumed => "execution.resumed",
 			Self::OutageResumed => "execution.outage_resumed",
 			Self::Recovered => "execution.recovered",
@@ -213,6 +222,7 @@ impl RunEventKind {
 			Self::MediaRouteBlocked => "execution.media_route_blocked",
 			Self::ServiceUnavailable => "execution.service_unavailable",
 			Self::PlanAllowanceExhausted => "execution.plan_allowance_exhausted",
+			Self::ThrottleExhausted => "execution.throttle_exhausted",
 			Self::NodeUnreachable => "execution.node_unreachable",
 			Self::SemanticBlocked => "execution.semantic_blocked",
 			Self::ContextBlocked => "execution.context_blocked",
@@ -241,6 +251,7 @@ impl RunEventKind {
 				| Self::SemanticRecovered
 				| Self::SkillRenderingPinned
 				| Self::PluginToolsPinned
+				| Self::GoalCheckpoint
 				| Self::McpCheckpoint
 				| Self::MemoryNotice
 				| Self::MemoryRecallPinned
@@ -273,6 +284,7 @@ impl RunEventKind {
 				| Self::FailurePending
 				| Self::RepeatPaused
 				| Self::ConductorRequestsStalled
+				| Self::FoldVerificationFailed
 				| Self::FailureDeferredForConnection
 				| Self::SettleWaiting
 		)
@@ -297,11 +309,13 @@ impl RunEventKind {
 			self,
 			Self::RepeatPaused
 				| Self::ConductorRequestsStalled
+				| Self::FoldVerificationFailed
 				| Self::AuthorizationBlocked
 				| Self::BudgetExhausted
 				| Self::MediaRouteBlocked
 				| Self::ServiceUnavailable
 				| Self::PlanAllowanceExhausted
+				| Self::ThrottleExhausted
 				| Self::NodeUnreachable
 				| Self::SemanticBlocked
 				| Self::ContextBlocked
@@ -349,16 +363,6 @@ impl RunSlot {
 			observed_input_seq: run.observed_input_seq,
 			lease_owner: run.lease_owner,
 		}
-	}
-
-	pub fn with_tenant_deletion(mut self, tenant_deletion: Option<Uuid>) -> Self {
-		self.tenant_deletion = tenant_deletion;
-		self
-	}
-
-	pub fn with_active_intervention(mut self, kind: Option<intervention::Kind>) -> Self {
-		self.active_intervention = kind;
-		self
 	}
 
 	pub fn apply_to_run(&self, run: &mut Run) {
@@ -448,7 +452,6 @@ pub struct RunEffects {
 	pub card_handoffs: Vec<CardHandoffRequest>,
 	pub require_fresh_input: bool,
 	pub allow_cancelled: bool,
-	pub accept_sources: bool,
 	pub close_unrecorded_invocations: bool,
 	pub inference_close: InferenceCloseEffect,
 	pub detach_outages: bool,
@@ -479,7 +482,6 @@ impl RunEffects {
 			card_handoffs: Vec::new(),
 			require_fresh_input: event_kind == RunEventKind::ModelCompleted,
 			allow_cancelled: event_kind != RunEventKind::ModelCompleted,
-			accept_sources: event_kind == RunEventKind::ModelCompleted,
 			close_unrecorded_invocations: event_kind == RunEventKind::FailureDeferredForConnection,
 			inference_close: if event_kind == RunEventKind::ModelCompleted {
 				InferenceCloseEffect::Accepted
@@ -512,7 +514,6 @@ pub enum RetryKind {
 	Semantic,
 	Decider,
 	Node,
-	FailureDelivery,
 }
 
 impl RetryKind {
@@ -522,7 +523,6 @@ impl RetryKind {
 			Self::Semantic => RunEventKind::SemanticRetrying,
 			Self::Decider => RunEventKind::DeciderRetrying,
 			Self::Node => RunEventKind::NodeRetrying,
-			Self::FailureDelivery => RunEventKind::FailurePending,
 		}
 	}
 }
@@ -596,11 +596,14 @@ pub enum StepObservation {
 		ending_cause: TerminalCause,
 		detail: String,
 	},
-	/// A retry of an already-entered FailureDelivery wait failed.
-	FailureDeliveryRetried {
-		wake_at: DateTime<Utc>,
-		error: String,
-	},
+}
+
+/// Refusals spend the saved outcome's budget. Transport outages never spend
+/// or reset that budget, even if delivery moves between worker paths.
+#[derive(Debug, Clone)]
+pub enum DeliveryFailure {
+	Transient(String),
+	Refused(String),
 }
 
 /// Typed events accepted by [`next`].
@@ -631,11 +634,7 @@ pub enum RunEvent {
 		terminal_cause: Option<TerminalCause>,
 	},
 	/// Complete or retry Failure Delivery.
-	FinishFailureDelivery {
-		delivered_status: Option<crate::TaskStatus>,
-		retry_at: Option<DateTime<Utc>>,
-		error: Option<String>,
-	},
+	FinishFailureDelivery(std::result::Result<crate::TaskStatus, DeliveryFailure>),
 	/// Restore a Run from `WaitingState::Outage` to its saved `ResumeState`.
 	OutageWake,
 	/// Suspend the Run in a Task Wait (`WaitingState::TaskWait`). The only way
@@ -721,11 +720,7 @@ pub fn next(mut slot: RunSlot, event: RunEvent, now: DateTime<Utc>) -> Result<Ru
 			failed,
 			terminal_cause,
 		} => apply_complete_settle(slot, request_id, failed, terminal_cause),
-		RunEvent::FinishFailureDelivery {
-			delivered_status,
-			retry_at,
-			error,
-		} => apply_finish_failure_delivery(slot, delivered_status, retry_at, error, now),
+		RunEvent::FinishFailureDelivery(result) => apply_finish_failure_delivery(slot, result, now),
 		RunEvent::OutageWake => {
 			ensure_non_terminal(&slot)?;
 			let RunState::Waiting(wait) = &slot.state else {
@@ -922,6 +917,14 @@ fn apply_step_saved(mut slot: RunSlot, kind: RunEventKind) -> Result<RunTransiti
 			RunEventKind::ConductorRequestsStalled,
 			intervention::Kind::ConductorRequestsUnresolved,
 			"Conductor Requests are still undecided after two refused turn ends.",
+		);
+	}
+	if kind == RunEventKind::FoldVerificationFailed {
+		return apply_system_pause(
+			slot,
+			kind,
+			intervention::Kind::FoldVerificationFailed,
+			"Fold Verification failed after two reconciliation Stints.",
 		);
 	}
 	if kind.is_pause_event() {
@@ -1141,7 +1144,14 @@ fn apply_observation(
 			node_retry,
 			track_outage_service,
 		} => {
-			if slot.control == RunControl::Cancelled && retry_kind != RetryKind::FailureDelivery {
+			let publishing = retry_kind == RetryKind::Generic
+				&& slot.state.tool().is_ok_and(|tool| tool.finalizing);
+			if slot.state.failure_delivery() {
+				return Err(Error::Conflict(
+					"Failure delivery requires its Attempt retry budget".into(),
+				));
+			}
+			if slot.control == RunControl::Cancelled && !publishing {
 				return Err(Error::Conflict(
 					"cancelled Run cannot schedule a step retry".into(),
 				));
@@ -1196,6 +1206,10 @@ fn apply_observation(
 				slot.recovery.account_suspension_epoch = Some(epoch);
 			}
 			let mut effects = RunEffects::base(event_kind);
+			// A pause overlays the same pending state as the locked control writer.
+			effects.clear_current_wait = false;
+			effects.clear_retry = event_kind == RunEventKind::NodeUnreachable;
+			effects.clear_lease_recoveries_and_placement = false;
 			if !keep_existing_protection {
 				slot.causes.wait(WaitKind::Person, detail.clone(), None);
 				if slot.control != RunControl::Paused || slot.control_source != source {
@@ -1281,26 +1295,6 @@ fn apply_observation(
 			apply_clearing_and_effects(&mut slot, &mut effects);
 			Ok(RunTransition { slot, effects })
 		}
-		StepObservation::FailureDeliveryRetried { wake_at, error } => {
-			let RunState::Waiting(wait) = &mut slot.state else {
-				return Err(Error::Conflict("expected FailureDelivery wait".into()));
-			};
-			let WaitingState::FailureDelivery {
-				wake_at: next_wake,
-				last_delivery_error,
-				..
-			} = wait.as_mut()
-			else {
-				return Err(Error::Conflict("expected FailureDelivery wait".into()));
-			};
-			*next_wake = wake_at;
-			*last_delivery_error = Some(error.clone());
-			slot.causes
-				.wait(WaitKind::Delivery, error, Some(TransientError::Delivery));
-			let mut effects = RunEffects::base(RunEventKind::FailurePending);
-			apply_clearing_and_effects(&mut slot, &mut effects);
-			Ok(RunTransition { slot, effects })
-		}
 	}
 }
 
@@ -1371,6 +1365,12 @@ fn apply_control(
 		action,
 		source,
 	)?;
+	let resuming = action == RunControlAction::Resume && slot.control == RunControl::Paused;
+	let released = if resuming {
+		slot.recovery.release_pause(&slot.state, &slot.causes)
+	} else {
+		Default::default()
+	};
 	let to = action.control();
 	slot.control = to;
 	slot.control_source = source;
@@ -1383,23 +1383,11 @@ fn apply_control(
 			ControlSource::System => intervention::Kind::BudgetStop,
 		}),
 		RunControlAction::Resume => {
-			slot.recovery.repeated_refusal = None;
-			slot.recovery.paused_call = None;
-			slot.recovery.outage = None;
-			slot.recovery.account_suspension_epoch = None;
-			if slot.recovery.semantic_reason.is_some() || slot.recovery.context_reason.is_some() {
-				slot.recovery.retry = None;
-				slot.recovery.semantic_reason = None;
-				slot.recovery.context_reason = None;
-				slot.recovery.summary_exhaustion = None;
-				slot.recovery.decision_cycle = slot.recovery.decision_cycle.saturating_add(1);
-				slot.recovery.decider_retry = 0;
-				slot.recovery.node_retry = 0;
-			} else if slot.recovery.node_retry > 0 {
-				slot.recovery.retry = None;
-				slot.recovery.node_retry = 0;
+			match &released.wait {
+				super::ResumeWait::Keep => {}
+				super::ResumeWait::Clear => slot.causes.current_wait = None,
+				super::ResumeWait::Restore(wait) => slot.causes.current_wait = Some(wait.clone()),
 			}
-			slot.causes.current_wait = None;
 			intervention::Recovery::waiting(&slot.state)
 		}
 		RunControlAction::Cancel => {
@@ -1415,12 +1403,12 @@ fn apply_control(
 	};
 	let effects = RunEffects {
 		lease: LeaseEffect::Keep,
-		clear_retry: action == RunControlAction::Resume,
+		clear_retry: resuming && slot.recovery.retry.is_none(),
 		clear_decider_retry: false,
 		clear_node_retry: false,
-		clear_outage: action == RunControlAction::Resume,
+		clear_outage: resuming,
 		clear_lease_recoveries_and_placement: false,
-		clear_current_wait: action == RunControlAction::Resume,
+		clear_current_wait: released.wait == super::ResumeWait::Clear,
 		control: ControlEffect::Change {
 			to,
 			source,
@@ -1430,7 +1418,6 @@ fn apply_control(
 		card_handoffs: handoffs,
 		require_fresh_input: false,
 		allow_cancelled: true,
-		accept_sources: false,
 		close_unrecorded_invocations: false,
 		inference_close: if action == RunControlAction::Cancel {
 			InferenceCloseEffect::Orphaned
@@ -1550,60 +1537,131 @@ fn apply_complete_settle(
 
 fn apply_finish_failure_delivery(
 	mut slot: RunSlot,
-	delivered_status: Option<crate::TaskStatus>,
-	retry_at: Option<DateTime<Utc>>,
-	error: Option<String>,
+	result: std::result::Result<crate::TaskStatus, DeliveryFailure>,
 	now: DateTime<Utc>,
 ) -> Result<RunTransition> {
-	let RunState::Waiting(wait) = &slot.state else {
-		return Err(Error::Conflict("expected FailureDelivery wait".into()));
-	};
-	let WaitingState::FailureDelivery { target, .. } = wait.as_ref() else {
-		return Err(Error::Conflict("expected FailureDelivery wait".into()));
-	};
-	let target = *target;
-	let event_kind = match delivered_status {
-		Some(status) => match status {
-			crate::TaskStatus::Completed => {
-				slot.state = RunState::Completed(TerminalState {});
-				slot.causes.current_wait = None;
-				RunEventKind::Completed
-			}
-			crate::TaskStatus::Failed => {
-				slot.state = RunState::Failed(TerminalState {});
-				slot.causes.current_wait = None;
-				RunEventKind::Failed
-			}
-			crate::TaskStatus::Cancelled | crate::TaskStatus::Abandoned => {
-				slot.state = RunState::Cancelled(TerminalState {});
-				slot.causes.current_wait = None;
-				RunEventKind::Cancelled
-			}
-			_ => {
-				return Err(Error::Invalid(
-					"terminal delivery returned an executable task".into(),
-				));
-			}
-		},
-		None => {
-			let detail = error.unwrap_or_else(|| "failure delivery failed".into());
-			slot.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+	let status = match result {
+		Ok(status) => status,
+		Err(failure) => {
+			let RunState::Waiting(wait) = &mut slot.state else {
+				return Err(Error::Conflict("expected FailureDelivery wait".into()));
+			};
+			let WaitingState::FailureDelivery {
 				target,
-				wake_at: retry_at.unwrap_or_else(|| now + chrono::Duration::seconds(5)),
-				last_delivery_error: Some(detail.clone()),
-			}));
-			slot.causes
-				.wait(WaitKind::Delivery, detail, Some(TransientError::Delivery));
-			RunEventKind::FailurePending
+				wake_at,
+				last_delivery_error,
+			} = wait.as_mut()
+			else {
+				return Err(Error::Conflict("expected FailureDelivery wait".into()));
+			};
+			let deadline = slot
+				.recovery
+				.failure_delivery_budget
+				.as_ref()
+				.map(|b| b.deadline);
+			let (message, transient, blocked) = match failure {
+				DeliveryFailure::Transient(error) => {
+					let exhausted = match slot.recovery.failure_delivery_budget.as_mut() {
+						Some(b) => {
+							if b.stopped || now >= b.deadline || b.attempts >= b.ceiling {
+								b.stopped = true;
+								true
+							} else {
+								b.attempts = b.attempts.saturating_add(1);
+								false
+							}
+						}
+						None => false,
+					};
+					(error, Some(TransientError::Delivery), exhausted)
+				}
+				DeliveryFailure::Refused(error) => {
+					// One immutable delivery per Run. Do not key on changing
+					// diagnostics, worker generations or unrelated Card traffic.
+					let count = slot.recovery.record_agent_refusal(
+						"failure_delivery",
+						&serde_json::json!(target),
+						"refused",
+					);
+					let expired = slot
+						.recovery
+						.failure_delivery_budget
+						.as_ref()
+						.is_some_and(|b| b.stopped || now >= b.deadline);
+					let blocked = count >= 3 || expired;
+					if blocked && let Some(b) = slot.recovery.failure_delivery_budget.as_mut() {
+						b.stopped = true;
+					}
+					(error, None, blocked)
+				}
+			};
+			let detail: String = message.chars().take(512).collect();
+			*last_delivery_error = Some(detail.clone());
+			let next_wake = now + chrono::Duration::seconds(5);
+			*wake_at = deadline.map_or(next_wake, |limit| next_wake.min(limit));
+			if blocked && slot.control == RunControl::Active {
+				*wake_at = now;
+				slot.causes.wait(
+					WaitKind::Person,
+					format!(
+						"Failure delivery was refused or reached its retry limit. Check the Home Task and current team assignment, then Resume to deliver the saved outcome. {detail}"
+					),
+					None,
+				);
+				return apply_repeat_pause(slot);
+			}
+			// Cancellation cannot be resumed. Leave a slow Home reconciliation
+			// timer so a late acknowledgement can still settle this Run.
+			if blocked && slot.control == RunControl::Cancelled {
+				*wake_at = now + chrono::Duration::hours(1);
+				slot.causes.wait(
+					WaitKind::Delivery,
+					format!("Failure delivery blocked. Check the Home Task and team assignment. Rechecking hourly. {detail}"),
+					None,
+				);
+			} else if slot.control != RunControl::Paused {
+				slot.causes.wait(WaitKind::Delivery, detail, transient);
+			}
+			let mut effects = RunEffects::base(RunEventKind::FailurePending);
+			apply_clearing_and_effects(&mut slot, &mut effects);
+			return Ok(RunTransition { slot, effects });
 		}
 	};
+	if !slot.state.failure_delivery() {
+		return Err(Error::Conflict("expected FailureDelivery wait".into()));
+	}
+	if let Some(budget) = slot.recovery.failure_delivery_budget.as_mut() {
+		budget.stopped = true;
+	}
+	let event_kind = match status {
+		crate::TaskStatus::Completed => {
+			slot.causes.terminal_cause = None;
+			slot.state = RunState::Completed(TerminalState {});
+			slot.causes.current_wait = None;
+			RunEventKind::Completed
+		}
+		crate::TaskStatus::Failed => {
+			slot.state = RunState::Failed(TerminalState {});
+			slot.causes.current_wait = None;
+			RunEventKind::Failed
+		}
+		crate::TaskStatus::Cancelled | crate::TaskStatus::Abandoned => {
+			slot.state = RunState::Cancelled(TerminalState {});
+			slot.causes.current_wait = None;
+			RunEventKind::Cancelled
+		}
+		_ => {
+			return Err(Error::Invalid(
+				"terminal delivery returned an executable task".into(),
+			));
+		}
+	};
+	slot.recovery.repeated_refusal = None;
 	let mut effects = RunEffects::base(event_kind);
 	apply_clearing_and_effects(&mut slot, &mut effects);
-	if slot.state.phase().is_terminal() {
-		let (intervention, handoffs) =
-			intervention_transition(&mut slot, intervention::Recovery::Automatic, String::new());
-		effects.intervention = intervention;
-		effects.card_handoffs.extend(handoffs);
-	}
+	let (intervention, handoffs) =
+		intervention_transition(&mut slot, intervention::Recovery::Automatic, String::new());
+	effects.intervention = intervention;
+	effects.card_handoffs.extend(handoffs);
 	Ok(RunTransition { slot, effects })
 }

@@ -14,13 +14,22 @@ BEGIN
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO aidash_server', g.rel);
   END LOOP;
   IF to_regclass('public.tenants') IS NOT NULL THEN
-    -- UPDATE on a non-placement column permits worker row locks.
-    GRANT UPDATE (label) ON public.tenants TO aidash_worker;
-    FOR g IN SELECT attname FROM pg_attribute WHERE attrelid = 'public.tenants'::regclass
-      AND attname IN ('name','label','personal','created_at','created_by_kind','created_by_identity',
-                      'credential_max_seconds','conductor_model','goal_judge_model')
+    -- Classify the Tenant projection once. Historical schemas can lack newer
+    -- settings. Placement (home_cell) is never part of this allowlist.
+    FOR g IN
+      SELECT attname, writable FROM pg_attribute
+      JOIN (VALUES
+        ('name', false), ('personal', false), ('created_at', false),
+        ('created_by_kind', false), ('created_by_identity', false),
+        ('label', true), ('credential_max_seconds', true), ('conductor_model', true),
+        ('goal_judge_model', true), ('judgment_settings', true), ('default_time_zone', true)
+      ) AS tenant_columns(col, writable) ON attname = col
+      WHERE attrelid = 'public.tenants'::regclass AND NOT attisdropped
     LOOP
       EXECUTE format('GRANT SELECT (%I) ON TABLE public.tenants TO aidash_worker, aidash_preview', g.attname);
+      IF g.writable THEN
+        EXECUTE format('GRANT UPDATE (%I) ON TABLE public.tenants TO aidash_worker', g.attname);
+      END IF;
     END LOOP;
   END IF;
   IF to_regclass('public.node_names') IS NOT NULL THEN
@@ -37,7 +46,8 @@ BEGIN
     SELECT c.oid::regclass AS relation, c.relkind,
            string_agg(a.privilege_type, ', ' ORDER BY a.privilege_type) AS privileges
     FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
-    WHERE c.relnamespace = 'public'::regnamespace AND c.relowner = 'aidash_owner'::regrole
+    WHERE c.relnamespace = 'public'::regnamespace
+      AND (c.relowner = 'aidash_owner'::regrole OR pg_has_role(c.relowner, 'aidash_owner'::regrole, 'MEMBER'))
       AND c.relkind IN ('r','p','S') AND a.grantee = 'aidash_server'::regrole
       AND c.relname NOT IN ('tenants', 'node_names', 'cell_directory_cells', 'cell_node_copies', 'cell_home_revisions', 'deployment_administrator_tokens')
       AND a.privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'USAGE')
@@ -72,14 +82,26 @@ BEGIN
     ('aidash_preview', 'SELECT (run_id, thread_id, resource_kind, resource_id)', ARRAY['authorization_run_reads','authorization_run_outputs']),
     ('aidash_preview', 'SELECT (grant_id, thread_id, resource_kind, resource_id)', ARRAY['authorization_remote_outputs']),
     ('aidash_preview', 'SELECT (id, tenant, subject, parent_id, revoked_at, expires_at, end_reason, mapping_id)', ARRAY['authorization_credentials']),
-    ('aidash_preview', 'SELECT', ARRAY['authorization_bundles','registry','authorization_threads','nodes','threads','node_deletions','tenant_deletions','authorization_catalog','tasks','duties','messages','conversations','generation_requests','channel_attachments','authorization_run_registry_reads','authorization_run_remote_reads','authorization_remote_execution','authorization_remote_grants','drive_versions','drive_entries','drives','drive_run_reads','memory_participants','memory_banks','memory_run_bindings','memory_journal_proofs','run_context_events','invocations']),
+    ('aidash_preview', 'SELECT', ARRAY['authorization_bundles','registry','authorization_threads','nodes','threads','node_deletions','tenant_deletions','authorization_catalog','tasks','duties','duty_triggers','messages','conversations','generation_requests','channel_attachments','authorization_run_registry_reads','authorization_run_remote_reads','authorization_remote_execution','authorization_remote_grants','drive_versions','drive_entries','drives','drive_run_reads','memory_participants','memory_banks','memory_run_bindings','memory_journal_proofs','run_context_events','invocations','app_placements']),
+    ('aidash_preview', 'SELECT, UPDATE (pod_status)', ARRAY['app_serving_versions']),
+    ('aidash_preview', 'SELECT (tenant, node, sequence, created_at)', ARRAY['events']),
+    ('aidash_preview', 'SELECT (tenant, revision)', ARRAY['authorization_revisions']),
+    ('aidash_preview', 'SELECT (id, tenant, node, name)', ARRAY['collections']),
+    ('aidash_preview', 'SELECT (id, tenant, node, collection_id, record_id, version, change_kind, changed_at, xmin)', ARRAY['collection_record_versions']),
     ('aidash_preview', 'SELECT (id, tenant, subject, resource, scopes, refresh_expires_at, access_expires_at, state)', ARRAY['oauth_connections']),
+    ('aidash_preview', 'SELECT', ARRAY['app_trials']),
     ('aidash_preview', 'SELECT, UPDATE (used_at)', ARRAY['core_preview_tickets']),
     ('aidash_preview', 'SELECT, INSERT, UPDATE (served_bytes, last_seen_at)', ARRAY['core_preview_sessions']),
     ('aidash_preview', 'SELECT, UPDATE', ARRAY['core_live_previews']),
     ('aidash_preview', 'SELECT, UPDATE (disabled_at)', ARRAY['dashboard_identities']),
     ('aidash_preview', 'SELECT, UPDATE (revoked_at)', ARRAY['dashboard_sessions']),
     ('aidash_preview', 'SELECT, UPDATE (causes)', ARRAY['task_executions']),
+    -- What the read check of a Run asks for every Run (#2748). static_checks.py
+    -- `gateway-grants` compares these relations with the queries of the check.
+    ('aidash_preview', 'SELECT', ARRAY['tenant_execution_settings','authorization_run_inputs','authorization_publications','authorization_remote_grant_reads','authorization_task_origins','app_run_reads','memory_document_reads']),
+    ('aidash_preview', 'SELECT (tenant, run_id, message_id, idempotency_key)', ARRAY['run_inputs']),
+    ('aidash_preview', 'SELECT (id, tenant, node, thread_id, creator_run_id, state)', ARRAY['subnodes']),
+    ('aidash_preview', 'SELECT', ARRAY['semantic_entries','semantic_points']),
     ('aidash_preview', 'SELECT (tenant, coalesced, run_id, remote_grant_id, subject, action, resource_kind, resource_id, revision)', ARRAY['authorization_decisions']),
     ('aidash_preview', 'INSERT', ARRAY['authorization_decisions'])
   ) AS acl(role_name, privileges, relations)
@@ -107,5 +129,19 @@ BEGIN
     END IF;
     EXECUTE format('GRANT %s ON TABLE public.%I TO %I', g.privileges, g.rel, g.role_name);
   END LOOP;
+  -- Least-privilege access for aidash-runner restricted strictly to schema runner
+  -- (ADR 0278): zero grants on public or tenant tables.
+  IF to_regnamespace('runner') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aidash_runner') THEN
+    REVOKE ALL ON SCHEMA runner FROM PUBLIC;
+    GRANT USAGE ON SCHEMA runner TO aidash_runner;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA runner TO aidash_runner;
+  END IF;
+  -- Allow memory-recovery maintenance Jobs to run require_migrated() before
+  -- verifying the Object Storage revocation ledger (ADR 0276).
+  IF to_regclass('public.reinhardt_migrations') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aidash_memory_recovery') THEN
+    GRANT SELECT ON TABLE public.reinhardt_migrations TO aidash_memory_recovery;
+  END IF;
 END
 $grants$;

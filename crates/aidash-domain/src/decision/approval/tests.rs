@@ -349,8 +349,3 @@ fn shadow_records_the_verdict_without_acting_on_it() {
 	assert_eq!(shadow.outcome(), ApprovalOutcome::Shadow);
 	assert_eq!(shadow.verdict, Verdict::Blocked(BlockReason::Injected));
 }
-
-#[test]
-fn compaction_is_not_a_supported_decider_hook() {
-	assert!(serde_json::from_str::<Hook>("\"compaction\"").is_err());
-}

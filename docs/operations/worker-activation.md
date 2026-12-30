@@ -160,6 +160,12 @@ workers carry the field through the resumed step until it makes progress.
 `unassigned_abandonment` covers a saved completion that names the Unassigned Tasks
 it abandons (#772). A cancel settles that completion with exactly those Tasks.
 
+`main_inference` binds a main provider request to its attempt and inbox watermark.
+If a worker cannot commit the response, its replacement checks the usage record
+even after orphan cleanup closes the stream. A billed response or an uncertain
+outcome with unchanged input pauses for an operator decision. A new message supersedes that response.
+Explicitly resuming the paused Run may incur a second charge.
+
 `public_skill_rendering` is required once a provider has seen a Run's Skill source
 envelopes without their integrity pins (#2014). The worker saves
 `RecoveryState.public_skill_rendering` with `execution.skill_rendering_pinned`, keeping

@@ -1,6 +1,7 @@
 import { reviewDocument } from "./topology/playbook";
 import { PlaybookReading } from "./topology/playbook-view";
 import { registryGet } from "./generated/aidash";
+import { AppPermissions } from "./tenant-apps/app-permissions";
 import {
   CatalogCarryOptions,
   type ApprovalScope,
@@ -35,6 +36,7 @@ import {
   defaultSelection,
   itemKey,
   needsAction,
+  needsAgents,
   needsAnotherApprover,
   requestActionKey,
   requestChanged,
@@ -44,6 +46,7 @@ import {
   reviewSubmission,
   statusKeys,
   submittable,
+  type AgentChoices,
   type RestrictionEdits,
 } from "./approval-review-model";
 
@@ -268,6 +271,7 @@ export function ApprovalReviewPanel({
     useState<ApprovalScope>(initialScope);
   const [carryOptionsEdited, setCarryOptionsEdited] = useState(false);
   const [acknowledged, setAcknowledged] = useState<Record<string, boolean>>({});
+  const [agents, setAgents] = useState<AgentChoices>({});
   const [editing, setEditing] = useState<string | null>(null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -365,6 +369,7 @@ export function ApprovalReviewPanel({
             !!acknowledged[`${current.closure_digest}:${itemKey(item)}`],
           ]),
         ),
+        agents,
       );
       const optionsFor = (reference: RequestEntityRef) => {
         const item = current.items.find(
@@ -660,6 +665,25 @@ export function ApprovalReviewPanel({
               {local(item.description) && (
                 <Hint>{local(item.description)}</Hint>
               )}
+              {item.app && (
+                <AppPermissions
+                  appId={item.reference.id}
+                  app={item.app}
+                  tenant={tenant}
+                  node={node}
+                  chosen={agents[key] ?? {}}
+                  choose={
+                    actionable
+                      ? (place, agent) =>
+                          setAgents((agents) => ({
+                            ...agents,
+                            [key]: { ...agents[key], [place]: agent },
+                          }))
+                      : undefined
+                  }
+                  disabled={busy}
+                />
+              )}
               {comparison.previous_version && (
                 <Notice tone="warning" className="approval-consent-changes">
                   <span>
@@ -788,9 +812,12 @@ export function ApprovalReviewPanel({
               current.items.some(
                 (item) =>
                   chosen.includes(itemKey(item)) &&
-                  !!item.provider_warning &&
-                  !item.installation &&
-                  !acknowledged[`${current.closure_digest}:${itemKey(item)}`],
+                  (needsAgents(item, agents) ||
+                    (!!item.provider_warning &&
+                      !item.installation &&
+                      !acknowledged[
+                        `${current.closure_digest}:${itemKey(item)}`
+                      ])),
               )
             }
             onClick={() => void submit()}

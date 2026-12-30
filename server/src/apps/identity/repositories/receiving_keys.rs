@@ -1,10 +1,11 @@
-//! Authentication-only receiving trust. Every operation runs in its owner's
+//! Receiving trust records. Every operation runs in its owner's
 //! Tenant transaction; callers retain the current policy and Node locks.
 use super::super::models::authority_control;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_application::ports::federation::inbound::{ReceivingKeyOwner, ReceivingKeys};
 use aidash_domain::nodes::keys::TrustedDeploymentKeys;
-use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::backends::{Row, TransactionExecutor};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -16,7 +17,7 @@ pub(crate) fn tenant(owner: &ReceivingKeyOwner) -> &aidash_domain::tenancy::Tena
 	}
 }
 
-fn selector(owner: &ReceivingKeyOwner) -> (&'static str, Condition) {
+pub(super) fn selector(owner: &ReceivingKeyOwner) -> (&'static str, Condition) {
 	match owner {
 		ReceivingKeyOwner::Registration {
 			tenant,
@@ -32,28 +33,29 @@ fn selector(owner: &ReceivingKeyOwner) -> (&'static str, Condition) {
 	}
 }
 
-async fn read(
+/// The record as stored, before a manual or automatic change, or none. A change locks it.
+/// That ranks before the rows of whoever asks (ADR 0256), so this refuses
+/// nothing: nobody has been authorized yet.
+pub(crate) async fn record(
 	tx: &mut dyn TransactionExecutor,
 	owner: &ReceivingKeyOwner,
 	lock: bool,
-) -> Result<Option<(ReceivingKeys, i64, bool)>> {
+) -> Result<Option<Row>> {
 	let (table, condition) = selector(owner);
 	let mut query = Query::select();
 	query
 		.columns(["source_keys", "keys_revision", "revision", "enabled"].map(Alias::new))
 		.from(Alias::new(table))
 		.cond_where(condition);
-	let row = if lock {
+	Ok(if lock {
 		let ReceivingKeyOwner::Registration {
 			node, source_node, ..
 		} = owner;
-		crate::database::lock_order::query_optional(
+		lock_order::query_optional(
 			tx,
-			crate::database::lock_order::LockResource::NodeRegistrations,
-			vec![crate::database::lock_order::LockKey::Text(format!(
-				"{node}:{source_node}"
-			))],
-			crate::database::lock_order::LockMode::Update,
+			LockResource::NodeRegistrations,
+			vec![LockKey::Text(format!("{node}:{source_node}"))],
+			LockMode::Update,
 			None,
 			query,
 			None,
@@ -63,8 +65,15 @@ async fn read(
 	} else {
 		let (sql, values) = query.build(PostgresQueryBuilder);
 		tx.fetch_optional(&sql, convert_values(values)).await?
-	};
-	let Some(row) = row else {
+	})
+}
+
+async fn read(
+	tx: &mut dyn TransactionExecutor,
+	owner: &ReceivingKeyOwner,
+	lock: bool,
+) -> Result<Option<(ReceivingKeys, i64, bool)>> {
+	let Some(row) = record(tx, owner, lock).await? else {
 		return Ok(None);
 	};
 	let failed = reinhardt::core::exception::Error::from;

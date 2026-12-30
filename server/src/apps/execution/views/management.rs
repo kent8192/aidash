@@ -234,6 +234,29 @@ pub async fn run_message(
 }
 
 #[post(
+	"/api/completion-reviews/{id}/decide",
+	name = "!decide_completion_review",
+	auth = "protected"
+)]
+pub async fn decide_completion_review(
+	#[inject] service: Depends<HarnessManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Json(input): Json<aidash_domain::threads::kanban::CompletionReviewDecisionRequest>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.decide_completion_review(outside, actor, id, input)
+					.await
+			},
+		))
+		.await,
+	)
+}
+
+#[post(
 	"/api/human-requests/{id}/answer",
 	name = "human-answer",
 	auth = "protected"
@@ -278,22 +301,26 @@ pub async fn stream(
 	request: Request,
 	Query(q): Query<EventQuery>,
 ) -> ViewResult<Response> {
-	match service
-		.stream(
-			actor,
-			browser,
-			request.headers.clone(),
-			q,
-			request.extensions.get::<crate::http::SseLeaseHandle>(),
-		)
-		.await
-	{
-		Ok(stream) => Ok(Response::ok()
-			.with_stream(stream)
-			.with_header("Content-Type", "text/event-stream")
-			.with_header("Cache-Control", "no-cache")),
-		Err(error) => Ok(error.http_response()),
-	}
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		match service
+			.stream(
+				outside,
+				actor,
+				browser,
+				request.headers.clone(),
+				q,
+				request.extensions.get::<crate::http::SseLeaseHandle>(),
+			)
+			.await
+		{
+			Ok(stream) => Ok(Response::ok()
+				.with_stream(stream)
+				.with_header("Content-Type", "text/event-stream")
+				.with_header("Cache-Control", "no-cache")),
+			Err(error) => Ok(error.http_response()),
+		}
+	}))
+	.await
 }
 
 #[get(
@@ -309,26 +336,33 @@ pub async fn run_inference_stream(
 	Path(id): Path<Uuid>,
 	Query(q): Query<InferenceStreamQuery>,
 ) -> ViewResult<Response> {
-	match service
-		.run_inference_stream(
-			actor,
-			browser,
-			request.headers.clone(),
-			id,
-			q,
-			request.extensions.get::<crate::http::SseLeaseHandle>(),
-		)
-		.await
-	{
-		Ok(stream) => Ok(Response::ok()
-			.with_stream(stream)
-			.with_header("Content-Type", "text/event-stream")
-			.with_header("Cache-Control", "no-cache")),
-		Err(error) => Ok(error.http_response()),
-	}
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		match service
+			.run_inference_stream(
+				outside,
+				actor,
+				browser,
+				request.headers.clone(),
+				id,
+				q,
+				request.extensions.get::<crate::http::SseLeaseHandle>(),
+			)
+			.await
+		{
+			Ok(stream) => Ok(Response::ok()
+				.with_stream(stream)
+				.with_header("Content-Type", "text/event-stream")
+				.with_header("Cache-Control", "no-cache")),
+			Err(error) => Ok(error.http_response()),
+		}
+	}))
+	.await
 }
 
 #[get("/health", name = "health", auth = "public")]
 pub async fn health(#[inject] service: Depends<HarnessManagement>) -> ViewResult<Response> {
-	crate::http::json(service.health().await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.health(outside).await)
+	}))
+	.await
 }

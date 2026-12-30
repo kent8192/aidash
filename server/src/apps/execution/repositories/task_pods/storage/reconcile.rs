@@ -347,6 +347,8 @@ async fn reconcile(
 	let Some((woke, reclaim, overdue, held)) = store
 		.pool
 		.scoped_with(outside, &maintenance, async |tx| {
+			// lifecycle::load reuses this slot after the settings read (ADR 0256).
+			Locked::slot_in(&mut **tx, tenant, space).await?;
 			let Some(object) = crate::apps::workspaces::repositories::scratch::hold_for_use(
 				&mut **tx, tenant, space,
 			)
@@ -594,13 +596,21 @@ async fn reconcile(
 		// A stow is asynchronous. Neither a queued stow nor a refused
 		// attempt proves a shortage to the next Task in this Space.
 		let state = entry.insert(Relief::Pending);
-		if !wait_release::reclaim_storage(store, tenant, space, task).await? {
+		if !wait_release::reclaim_storage(outside, store, tenant, space, task).await? {
 			*state = Relief::Exhausted;
 		}
 	}
 	if overdue && held && !matches!(reclaimed.get(&space), Some(Relief::Pending)) {
-		wait_release::notify_unresolvable(store, tenant, space, task, &HashSet::new(), false)
-			.await?;
+		wait_release::notify_unresolvable(
+			outside,
+			store,
+			tenant,
+			space,
+			task,
+			&HashSet::new(),
+			false,
+		)
+		.await?;
 	}
 	Ok(())
 }

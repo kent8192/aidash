@@ -10,6 +10,7 @@ use aidash_application::ports::activation::{
 	Approval, AuditCursor, DiscoveryScope, OutageTurn, RecoveryCursor, SchedulingScope,
 	WakeDeadlines,
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	Run, RunMetadata, RunState, TaskStatus, WaitFilter,
 	run_input::{InputWakeFilter, RunInputKind},
@@ -87,7 +88,10 @@ pub(crate) fn raw(row: Row) -> Result<RawRun> {
 
 fn approval(row: Row) -> Result<Approval> {
 	Ok(Approval {
-		state: row.get("state").map_err(FrameworkError::from)?,
+		state: row
+			.get::<String>("state")
+			.map_err(FrameworkError::from)?
+			.parse()?,
 		expires_at: if matches!(row.data.get("expires_at"), Some(QueryValue::Null)) {
 			None
 		} else {
@@ -147,12 +151,22 @@ fn outside_settle_wait() -> SimpleExpr {
 	.into()
 }
 
+/// Runs fenced by a Work Queue `JudgmentHold` cannot be claimed by activation
+/// unless cancelled for terminal cleanup (ADR 0238 acceptance #8).
+fn not_queue_hold_fenced() -> SimpleExpr {
+	Expr::cust(
+		"(task_executions.control = 'CANCELLED' OR COALESCE(task_executions.pending->'recovery'->>'queue_hold_fenced', 'false') <> 'true')",
+	)
+	.into()
+}
+
 /// Runs no live lease holds that are runnable now, before the capability filter.
 fn leasable() -> SelectStatement {
 	Query::select()
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 		.and_where(Expr::col("control").ne(Expr::value("PAUSED")))
+		.and_where(not_queue_hold_fenced())
 		.and_where(Expr::col("revision").lt(Expr::value(i64::MAX - 2)))
 		.and_where(RunLease::open("task_executions"))
 		.and_where(outside_settle_wait())
@@ -289,14 +303,17 @@ fn candidate_union() -> SelectStatement {
 }
 
 /// The pre-filtered, deduplicated, eligible Runs with their per-Card claim rank (#1403, ADR 0257).
-/// Candidate pre-filtering and per-Run deduplication run BEFORE `row_number()` so future-waiting
-/// Runs in Card A never push Card A's single due Run behind Card B's queue.
+/// Candidate pre-filtering and per-Run deduplication run before `row_number()`.
+/// A pending activation can still admit a future wait until discovery checks it.
 fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
-	let card = Expr::cust(
-		"COALESCE((SELECT card_thread_id FROM threads WHERE threads.id = task_executions.thread_id), task_executions.thread_id)",
-	);
+	// A team Thread can sit below a planned Task's Thread. Placement already
+	// resolved the whole chain. Runs without a local Card keep their own Thread.
+	let card = Func::coalesce(vec![
+		Expr::col(("task_executions", "card_id")).into(),
+		Expr::col(("task_executions", "thread_id")).into(),
+	]);
 	let line = WindowStatement {
-		partition_by: vec![card.into()],
+		partition_by: vec![card],
 		order_by: vec![
 			OrderExpr::new_table_column("task_executions", "updated_at"),
 			OrderExpr::new_table_column("task_executions", "id"),
@@ -317,6 +334,7 @@ fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
 				.is_not_in(["COMPLETED", "FAILED", "CANCELLED"]),
 		)
 		.and_where(Expr::col(("task_executions", "control")).ne(Expr::value("PAUSED")))
+		.and_where(not_queue_hold_fenced())
 		.and_where(Expr::col(("task_executions", "revision")).lt(Expr::value(i64::MAX - 2)))
 		.and_where(RunLease::open("task_executions"))
 		.and_where(outside_settle_wait())
@@ -749,6 +767,11 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			None => aidash_domain::run_state::LEASE_RECOVERY_LIMIT,
 		})
 	}
+	async fn completion_review_decided(&mut self, id: Uuid) -> aidash_application::Result<bool> {
+		read_review_decided(Reader::Write(self.tx.executor()), id)
+			.await
+			.map_err(Into::into)
+	}
 	async fn human_answered(&mut self, id: Uuid) -> aidash_application::Result<bool> {
 		read_human_answered(Reader::Write(self.tx.executor()), id)
 			.await
@@ -858,6 +881,7 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 					.value(Alias::new("ledger_worker_ready"), true)
 					.and_where(Expr::col("id").eq(Expr::value(run.id)))
 					.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
+					.and_where(not_queue_hold_fenced())
 					.and_where(worker_context())
 					.returning_all();
 			},
@@ -1045,6 +1069,17 @@ async fn read_lease_until(reader: &mut Reader<'_>, run: Uuid) -> Result<Option<D
 		.transpose()
 }
 
+async fn read_review_decided(reader: Reader<'_>, id: Uuid) -> Result<bool> {
+	// orm-query-exception: the scheduling reader supports write and read-only executors through EXISTS.
+	let decided = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("execution_completion_reviews"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("status").is_in(["approved", "changes_requested", "retired"]))
+		.to_owned();
+	exists(reader, decided).await
+}
+
 async fn read_human_answered(reader: Reader<'_>, id: Uuid) -> Result<bool> {
 	let answered = Query::select()
 		.expr(Expr::value(1_i64))
@@ -1061,16 +1096,8 @@ async fn read_input_after(
 	seq: i64,
 	filter: InputWakeFilter,
 ) -> Result<bool> {
-	let mut newer = Query::select()
-		.expr(Expr::value(1_i64))
-		.from(Alias::new("run_inputs"))
-		.and_where(Expr::col("run_id").eq(Expr::value(run)))
-		.and_where(Expr::col("seq").gt(Expr::value(seq)))
-		.to_owned();
-	let condition = wait_events::inputs(filter);
-	if !condition.is_empty() {
-		newer.cond_where(condition);
-	}
+	let mut newer = wait_events::waking_inputs(run, seq, filter);
+	newer.expr(Expr::value(1_i64));
 	exists(reader, newer).await
 }
 
@@ -1122,16 +1149,13 @@ async fn read_allowance_released(
 }
 
 async fn read_operation_finished(reader: Reader<'_>, run: Uuid, operation: Uuid) -> Result<bool> {
-	let active =
-		Query::select()
-			.expr(Expr::value(1_i64))
-			.from(Alias::new("core_operations"))
-			.and_where(Expr::col("id").eq(Expr::value(operation)))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("state").is_in(
-				aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES,
-			))
-			.to_owned();
+	let active = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("core_operations"))
+		.and_where(Expr::col("id").eq(Expr::value(operation)))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("state").is_in(OperationState::ACTIVE.map(OperationState::as_str)))
+		.to_owned();
 	Ok(!exists(reader, active).await?)
 }
 
@@ -1327,6 +1351,11 @@ impl DiscoveryScope for Discovery<'_> {
 			)
 			.await?,
 		)
+	}
+	async fn completion_review_decided(&mut self, id: Uuid) -> aidash_application::Result<bool> {
+		read_review_decided(Reader::ReadOnly(self.tx), id)
+			.await
+			.map_err(Into::into)
 	}
 	async fn human_answered(&mut self, id: Uuid) -> aidash_application::Result<bool> {
 		read_human_answered(Reader::ReadOnly(self.tx), id)

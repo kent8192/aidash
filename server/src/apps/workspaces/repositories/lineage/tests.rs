@@ -13,6 +13,8 @@ use crate::apps::workspaces::models::Message;
 use crate::apps::workspaces::repositories::{
 	card_work::Silence, kanban, topology::test_fixtures::FixtureEnv,
 };
+use crate::database::fixture::AccessFixture as _;
+use crate::database::test_root;
 use aidash_domain::{
 	NewTask,
 	deliverable::{
@@ -65,9 +67,9 @@ fn planned_task(id: &str, deps: Vec<TaskDependency>) -> PlannedTask {
 		completion_criteria: format!("{id} done"),
 		required_byproducts: vec![],
 		approvals: vec![],
-		duty_observation: None,
 		topology: None,
 		dependencies: deps,
+		fold_verification: None,
 	}
 }
 
@@ -368,8 +370,16 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let conductor = env.store.run(&env.tenancy, root_run.id).await.unwrap();
-	let participant = env.store.run(&env.tenancy, reader_run.id).await.unwrap();
+	let conductor = crate::database::test_root(async |outside| {
+		env.store.run(outside, &env.tenancy, root_run.id).await
+	})
+	.await
+	.unwrap();
+	let participant = crate::database::test_root(async |outside| {
+		env.store.run(outside, &env.tenancy, reader_run.id).await
+	})
+	.await
+	.unwrap();
 
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 	// Only an input this Task was handed can be reported.
@@ -382,7 +392,7 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 	)
 	.await
 	.unwrap_err();
-	assert!(unknown.to_string().contains("facts/input.csv"), "{unknown}");
+	assert!(unknown.words().contains("facts/input.csv"), "{unknown:?}");
 	let mut reported = Vec::new();
 	// The same call twice is one report.
 	for _ in 0..2 {
@@ -760,7 +770,7 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 	.await
 	.unwrap();
 
-	close_goal_met(&mut tx, card, root_task).await;
+	close_goal_met(&mut tx, root_task).await;
 	tx.commit().await.unwrap();
 
 	// Read baseline after commit because event_records::publication::Mode::Commit
@@ -986,26 +996,9 @@ async fn a_dispute_from_a_hidden_thread_keeps_its_source(#[future] database: Dat
 	}
 }
 
-/// Close `card` as a Root that met its Goal leaves it. Its Run stays open, as in
-/// the moment before the worker ends it.
-async fn close_goal_met(
-	tx: &mut crate::database::native::Transaction,
-	card: Uuid,
-	root_task: Uuid,
-) {
-	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
-		&mut **tx,
-		crate::database::lock_order::LockResource::Threads,
-		card,
-		|update| {
-			update
-				.value(Alias::new("closed_at"), Utc::now())
-				.and_where(Expr::col("id").eq(Expr::value(card)));
-		},
-	)
-	.await
-	.unwrap()
-	.unwrap();
+/// Complete the Root Task as one that met its Goal, which closes its Thread. Its
+/// Run stays open, as in the moment before the worker ends it.
+async fn close_goal_met(tx: &mut crate::database::native::Transaction, root_task: Uuid) {
 	crate::database::lock_order::execute_row_update::<crate::domain::Task>(
 		&mut **tx,
 		crate::database::lock_order::LockResource::Tasks,
@@ -1139,6 +1132,7 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 			&completion,
 			false,
 			&[],
+			None,
 		)
 		.await
 		.unwrap();
@@ -1291,7 +1285,7 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 	plan::require_finished(&mut **access.tx, card, &answer(root_task))
 		.await
 		.unwrap();
-	close_goal_met(access.tx.native_mut(), card, root_task).await;
+	close_goal_met(access.tx.native_mut(), root_task).await;
 	access.finish(Ok::<_, Error>(())).await.unwrap();
 
 	// The closed Root takes the correction of `b.csv` from a Thread of its own.
@@ -1363,47 +1357,63 @@ async fn rls_isolates_tenants_and_taint_redelivery_and_wq_lineage_are_idempotent
 	let source_event = Uuid::new_v4();
 
 	// Record produced + taint in tenant A.
-	aidash_application::ports::lineage::LineageRepository::record_produced(
-		&repo,
-		&env_a.tenancy,
-		root_a,
-		&p1,
-	)
+	test_root(async |outside| {
+		aidash_application::ports::lineage::LineageRepository::record_produced(
+			&repo,
+			outside,
+			&env_a.tenancy,
+			root_a,
+			&p1,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Idempotent redelivery of produced.
-	aidash_application::ports::lineage::LineageRepository::record_produced(
-		&repo,
-		&env_a.tenancy,
-		root_a,
-		&p1,
-	)
+	test_root(async |outside| {
+		aidash_application::ports::lineage::LineageRepository::record_produced(
+			&repo,
+			outside,
+			&env_a.tenancy,
+			root_a,
+			&p1,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
 	let reason = NonEmptyReason::parse("taint event").unwrap();
-	let first = aidash_application::ports::lineage::LineageRepository::apply_replace(
-		&repo,
-		&env_a.tenancy,
-		root_a,
-		"wq-source-task",
-		&[d1],
-		source_event,
-		&reason,
-		Utc::now(),
-	)
+	let first = test_root(async |outside| {
+		aidash_application::ports::lineage::LineageRepository::apply_replace(
+			&repo,
+			outside,
+			&env_a.tenancy,
+			root_a,
+			"wq-source-task",
+			&[d1],
+			source_event,
+			&reason,
+			Utc::now(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let second = aidash_application::ports::lineage::LineageRepository::apply_replace(
-		&repo,
-		&env_a.tenancy,
-		root_a,
-		"wq-source-task",
-		&[d1],
-		source_event,
-		&reason,
-		Utc::now(),
-	)
+	let second = test_root(async |outside| {
+		aidash_application::ports::lineage::LineageRepository::apply_replace(
+			&repo,
+			outside,
+			&env_a.tenancy,
+			root_a,
+			"wq-source-task",
+			&[d1],
+			source_event,
+			&reason,
+			Utc::now(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(first[0].taint_id, second[0].taint_id);
@@ -1484,23 +1494,30 @@ async fn rls_isolates_tenants_and_taint_redelivery_and_wq_lineage_are_idempotent
 	tx_a.commit().await.unwrap();
 
 	// Tenant B cannot see Tenant A's lineage graph or taint markers.
-	let graph_b = aidash_application::ports::lineage::LineageRepository::load_graph(
-		&repo,
-		&env_b.tenancy,
-		root_a,
-	)
+	let graph_b = test_root(async |outside| {
+		aidash_application::ports::lineage::LineageRepository::load_graph(
+			&repo,
+			outside,
+			&env_b.tenancy,
+			root_a,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(graph_b.produced().is_empty());
 	assert!(graph_b.taints().is_empty());
-	let tainted_b =
+	let tainted_b = test_root(async |outside| {
 		aidash_application::ports::lineage::LineageRepository::roots_with_confirmed_taints(
 			&repo,
+			outside,
 			&env_b.tenancy,
 			&[root_a],
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert!(tainted_b.is_empty());
 }
 

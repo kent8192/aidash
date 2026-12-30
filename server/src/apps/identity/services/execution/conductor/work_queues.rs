@@ -2,7 +2,7 @@
 #[path = "work_queues/admission.rs"]
 mod admission;
 #[path = "work_queues/deadlock.rs"]
-mod deadlock;
+pub(crate) mod deadlock;
 pub(crate) use admission::PendingStarts;
 use admission::continue_pending;
 use aidash_domain::agent_result::{
@@ -11,7 +11,9 @@ use aidash_domain::agent_result::{
 };
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::queue::QueueRefusal;
+use aidash_domain::coordination::team::TeamToolRefusal;
 pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
+pub(crate) use deadlock::{awaited_node, queue_outlooks};
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
 #[path = "work_queues/expert.rs"]
@@ -21,6 +23,10 @@ mod files;
 #[cfg(test)]
 #[path = "work_queues/fixtures.rs"]
 pub(crate) mod fixtures;
+#[path = "work_queues/follow_up.rs"]
+pub(crate) mod follow_up;
+#[path = "work_queues/image_recovery.rs"]
+pub(super) mod image_recovery;
 #[path = "work_queues/judge.rs"]
 pub(crate) mod judge;
 #[path = "work_queues/migrate.rs"]
@@ -39,7 +45,7 @@ pub(super) mod source;
 mod taint;
 
 use super::{
-	Access, Error, Federation, Result, Saved,
+	Access, Error, ExchangeFiles, Federation, Result, Saved,
 	entry_inputs::{PlanInputs, admit_to_run},
 	nodes, plan, teams,
 };
@@ -360,7 +366,6 @@ impl WorkQueueRuntime {
 		}
 	}
 
-	#[allow(dead_code)]
 	pub(crate) fn summary(&self) -> WorkQueueSummary {
 		let mut summary = self.state.summary();
 		if self.capacity_waiting {
@@ -582,6 +587,7 @@ pub(super) fn push_progress_event(
 		_ => reason,
 	};
 	prog.history.push(QueueEvent {
+		judgment_run: None,
 		seq: prog.next_seq,
 		operation,
 		from,
@@ -603,6 +609,7 @@ pub(super) fn record_progress_output(
 		prog.output_sources.insert(name.into(), origin);
 	} else {
 		prog.output_sources.remove(name);
+		prog.final_submissions.remove(name);
 	}
 	prog.participant_outputs.insert(name.into(), text);
 }
@@ -665,6 +672,7 @@ pub(super) fn replace_progress_participant(
 	requeue_seat_files(prog, name);
 	prog.participant_outputs.remove(name);
 	prog.output_sources.remove(name);
+	prog.final_submissions.remove(name);
 	prog.readings.retain(|r| r.participant != name);
 }
 
@@ -1283,15 +1291,11 @@ pub(crate) fn pinned_document_for_task(saved: &Saved, task_id: Uuid) -> &Topolog
 /// Whether `who` (typically an outside persistent Participant) holds any active open `ask`
 /// request from any running Work Queue Item.
 pub(crate) fn holds_external_item_request(runtime: &teams::Runtime, who: &str) -> bool {
-	runtime.queues.values().any(|queue_rt| {
-		queue_rt.executions.values().any(|exec| {
-			!exec.phase.is_terminal()
-				&& exec
-					.open_requests
-					.iter()
-					.any(|req| req.target == who && req.kind == OpenRequestKind::ExternalMember)
-		})
-	})
+	runtime
+		.queues
+		.values()
+		.flat_map(|queue| queue.executions.values())
+		.any(|item| item.awaits_external_reply_from(who))
 }
 
 fn group_pass_notices_by_queue(
@@ -1582,6 +1586,153 @@ async fn record_pass_lineage(
 	.await
 }
 
+fn is_permanent_binding_unavailability(error: &Error) -> bool {
+	matches!(
+		error,
+		Error::NotFound(_)
+			| Error::ForbiddenBecause(_)
+			| Error::AuthorityRefused(_)
+			| Error::Refused(_)
+			| Error::ToolRefused(_)
+			| Error::TaskModel(_)
+			| Error::MediaRouteUnavailable { .. }
+			| Error::Invalid(_)
+			| Error::Unprocessable(_)
+	)
+}
+
+async fn image_reader_gap(
+	access: &mut Access,
+	f: &Federation,
+	reader: &str,
+	binding: Option<&aidash_domain::topology::journal::ParticipantBinding>,
+) -> Result<Option<String>> {
+	let unavailable = || {
+		format!(
+			"Participant {reader} requires original page images. Apply a revision with an image-capable model and a current image/png route."
+		)
+	};
+	let Some(binding) = binding else {
+		return Ok(Some(unavailable()));
+	};
+	if let Err(error) =
+		crate::authorization::catalog::resolve(access, &binding.agent, "agent", "agent.execute")
+			.await
+	{
+		if is_permanent_binding_unavailability(&error) {
+			return Ok(Some(unavailable()));
+		}
+		return Err(error);
+	}
+	if let Some(selection) = &binding.model
+		&& let Err(error) = crate::authorization::catalog::resolve(
+			access,
+			&selection.model,
+			"model",
+			"registry.read",
+		)
+		.await
+	{
+		if is_permanent_binding_unavailability(&error) {
+			return Ok(Some(unavailable()));
+		}
+		return Err(error);
+	}
+	let agent = match crate::apps::registry::models::Definition::read_in_unlocked(
+		&mut **access.tx,
+		&binding.agent.id,
+		&binding.agent.version,
+	)
+	.await
+	{
+		Ok(Some(agent)) => agent,
+		Ok(None) => return Ok(Some(unavailable())),
+		Err(error) if is_permanent_binding_unavailability(&error) => {
+			return Ok(Some(unavailable()));
+		}
+		Err(error) => return Err(error),
+	};
+	let snapshot = match super::bindings::snapshot_mode(
+		&mut access.tx,
+		&access.node_id,
+		&agent,
+		false,
+		false,
+		f.store.provider_credentials.is_some(),
+		binding.model.as_ref(),
+	)
+	.await
+	{
+		Ok(snapshot) => snapshot,
+		Err(error) if is_permanent_binding_unavailability(&error) => {
+			return Ok(Some(unavailable()));
+		}
+		Err(error) => return Err(error),
+	};
+	if !snapshot.model_reads_page_images() {
+		return Ok(Some(unavailable()));
+	}
+	Ok(None)
+}
+
+async fn require_image_reader(
+	access: &mut Access,
+	f: &Federation,
+	reader: &str,
+	binding: Option<&aidash_domain::topology::journal::ParticipantBinding>,
+) -> Result<()> {
+	if let Some(words) = image_reader_gap(access, f, reader, binding).await? {
+		return Err(Error::ToolRefused(
+			QueueRefusal::NotAccepted { words }.refused(),
+		));
+	}
+	Ok(())
+}
+
+async fn image_items_gap(
+	access: &mut Access,
+	f: &Federation,
+	state: &Saved,
+	queue: &aidash_domain::topology::LoadBalancing,
+	specs: &[QueueItemSpec],
+) -> Result<Option<String>> {
+	if specs.is_empty() || state.state.evidence_cutover.is_some() {
+		return Ok(None);
+	}
+	let readers: BTreeSet<_> = queue
+		.evidence_requirements
+		.iter()
+		.chain(specs.iter().flat_map(|spec| &spec.evidence_requirements))
+		.flat_map(|requirement| requirement.page_image_readers())
+		.collect();
+	for reader in readers {
+		let binding = state
+			.state
+			.topology
+			.as_ref()
+			.and_then(|topology| topology.bindings.get(reader));
+		if let Some(words) = image_reader_gap(access, f, reader, binding).await? {
+			return Ok(Some(words));
+		}
+	}
+	Ok(None)
+}
+
+async fn validate_image_items(
+	access: &mut Access,
+	f: &Federation,
+	state: &Saved,
+	queue: &aidash_domain::topology::LoadBalancing,
+	specs: &[QueueItemSpec],
+) -> Result<()> {
+	if let Some(words) = image_items_gap(access, f, state, queue, specs).await? {
+		return Err(Error::ToolRefused(
+			QueueRefusal::NotAccepted { words }.refused(),
+		));
+	}
+	Ok(())
+}
+
 /// Enqueue a wave into `queue` from an authorized upstream Participant (`queue_enqueue` tool).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn enqueue(
@@ -1631,6 +1782,7 @@ pub(crate) async fn enqueue(
 			.validate_item_evidence(&state.document, spec, ValidationMode::Admission)
 			.map_err(Error::Invalid)?;
 	}
+	validate_image_items(access, f, state, queue, &specs).await?;
 	let entries = enqueue_entries(&state.document, caller, queue_name);
 	if entries.is_empty() {
 		return Err(Error::ForbiddenBecause(
@@ -1673,15 +1825,54 @@ pub(crate) async fn enqueue(
 	if state.stream.is_none() {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	}
+	if state.state.evidence_cutover.is_none() {
+		let subnode = state
+			.stream
+			.as_ref()
+			.map(|s| s.subnode)
+			.unwrap_or(card_thread_id);
+		state
+			.change_in(
+				&f.store,
+				&mut **access.tx,
+				JournalChange::EvidenceGatesRetired,
+				format!("evidence-gates-retired:{subnode}"),
+			)
+			.await?;
+		let names: Vec<String> = state.runtime.queues.keys().cloned().collect();
+		for name in names {
+			sync_queue(state, &name)?;
+		}
+	}
+	let predecessors: BTreeMap<String, String> = input
+		.get("predecessors")
+		.and_then(Value::as_object)
+		.map(|obj| {
+			obj.iter()
+				.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+				.collect()
+		})
+		.unwrap_or_default();
+	let change = if !predecessors.is_empty() {
+		JournalChange::Reenqueued {
+			queue: queue_name.into(),
+			waiter: Some(caller.into()),
+			wave,
+			items: specs.clone(),
+			predecessors,
+		}
+	} else {
+		JournalChange::Enqueued {
+			queue: queue_name.into(),
+			waiter: Some(caller.into()),
+			wave,
+			items: specs.clone(),
+		}
+	};
 	let (event, _) = state
 		.append(
 			&mut **access.tx,
-			JournalChange::Enqueued {
-				queue: queue_name.into(),
-				waiter: Some(caller.into()),
-				wave,
-				items: specs.clone(),
-			},
+			change,
 			format!("{key}:enqueue"),
 			Some(run.task_id),
 			Utc::now(),
@@ -1827,6 +2018,7 @@ pub(crate) async fn handoff_sources(
 				.map_err(Error::Invalid)?;
 			spec.instruction = format!("{}\n\nContext: {}", spec.instruction, handoff_instruction);
 		}
+		validate_image_items(access, f, state, queue, &specs).await?;
 		if state.stream.is_none() {
 			return Err(Error::Internal("Missing Subnode stream".into()));
 		}
@@ -2010,17 +2202,27 @@ async fn dispatch_queue_batch_at(
 	cancel_items_failing_evidence(access, f, state, queue_name, &balancing, now).await?;
 	let queue_rt = &state.runtime.queues[queue_name];
 	let mut proposed = queue_rt.runnable_snapshot();
-	let Some(item_id) = proposed.next_dispatch_item(DispatchAdmission {
+	let admission = DispatchAdmission {
 		budget_refused: false,
 		capacity_waiting: queue_rt.capacity_waiting,
 		now,
-	}) else {
+	};
+	let readmit_id = proposed.next_readmittable_item(admission);
+	let dispatch_id = proposed.next_dispatch_item(admission);
+	let item_id = match (readmit_id, dispatch_id) {
+		(Some(r), Some(d)) => Some(if r < d { r } else { d }),
+		(Some(r), None) => Some(r),
+		(None, d) => d,
+	};
+	let Some(item_id) = item_id else {
 		return Ok(Vec::new());
 	};
 	// Reserve before creating Tasks or delivering to any recipient. All plan
 	// entries and queues, including a readmission, share this transaction.
 	admission::reserve_start(access).await?;
 	let rec = &proposed.items[&item_id];
+	let is_slot_parked = rec.slot_parked;
+	let is_resume_authorized = rec.resume_authorized;
 	let entries = if rec.entries.is_empty() {
 		[rec.entry.clone()].into_iter().collect()
 	} else {
@@ -2075,6 +2277,11 @@ async fn dispatch_queue_batch_at(
 	};
 
 	let started = if let Some(existing_task) = resumed_task {
+		if is_slot_parked && !is_resume_authorized {
+			return Err(Error::Conflict(
+				"Parked item requires Resume authorization before re-admission.".into(),
+			));
+		}
 		let seq = state.state.sequence;
 		let key =
 			format!("readmit:{queue_name}:{item_id}:a{journal_attempts}:{existing_task}:{seq}");
@@ -2097,6 +2304,11 @@ async fn dispatch_queue_batch_at(
 			return Err(Error::Conflict(format!("Readmission refused: {reason}")));
 		}
 		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
+		if !item_eligible_for_activation(state, queue_name, &item_id) {
+			return Err(Error::Conflict(
+				"Work Queue item is not eligible for worker Activation.".into(),
+			));
+		}
 		// A recovery can need a replacement Participant. Rebind it with
 		// the original Item Task and attempt before committing the slot.
 		if was_recovery {
@@ -2121,7 +2333,12 @@ async fn dispatch_queue_batch_at(
 		}
 		deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id).await?;
 		existing_task
+	} else if is_slot_parked {
+		return Err(Error::Conflict(
+			"Parked item cannot spawn a new Task without Work Queue re-admission.".into(),
+		));
 	} else {
+		validate_image_items(access, f, state, &balancing, std::slice::from_ref(spec)).await?;
 		// The Journal pins this same document when it records the dispatch.
 		let pinned_doc = state.document.without_sources();
 		let doc_json = serde_json::to_string(&pinned_doc)?;
@@ -2166,18 +2383,23 @@ async fn dispatch_queue_batch_at(
 				.await?
 		};
 		let bound_rounds = state.runtime.work.bound_rounds(&item_id);
-		let evidence_requirements = balancing.effective_evidence(spec).map_err(|words| {
-			Error::ToolRefused(
-				QueueRefusal::NotAccepted {
-					words: words.into(),
-				}
-				.refused(),
-			)
-		})?;
+		// ADR 0274 / ADR 0260: post-cutover dispatches never enforce retired
+		// evidence_requirements or enter new Independent Reading isolation.
+		let evidence_requirements = if state.state.evidence_cutover.is_some() {
+			Vec::new()
+		} else {
+			balancing.effective_evidence(spec).map_err(|words| {
+				Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused())
+			})?
+		};
 
+		// Reopening a failed item moves its Task from child_task_id to retry_of.
+		// Clear the old work before seeding the new attempt, or a single Pass
+		// will forward the result once for each attempt's piece.
+		let replacing_attempt = existing_item_task.is_some() || retry_of.is_some();
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let corrected = queue_rt.state.items[&item_id].awaiting_correction;
-			if existing_item_task.is_some() {
+			if replacing_attempt {
 				queue_rt.update_progress(&item_id, |prog| {
 					reset_attempt_progress(prog, corrected);
 				});
@@ -2256,7 +2478,7 @@ async fn dispatch_queue_batch_at(
 		}
 		// The Journal still holds the ended attempt's progress. Replace it before
 		// participants bind, since the readiness of a corrected item reads it.
-		if existing_item_task.is_some() {
+		if replacing_attempt {
 			state.append_item_progress(&mut **access.tx).await?;
 		}
 		let seq = state.state.sequence;
@@ -2268,6 +2490,7 @@ async fn dispatch_queue_batch_at(
 					queue: queue_name.into(),
 					item: item_id.clone(),
 					task: item_task_id,
+					investigate: true,
 					budget_refused: false,
 					thread: Some(subnode.thread_id),
 				},
@@ -2376,17 +2599,30 @@ async fn cancel_items_failing_evidence(
 			return Ok(());
 		}
 		let rec = &proposed.items[&item_id];
-		// The queue already accepted this item. Admission-only rules added since
-		// then must not cancel it.
-		let Err(error) =
-			balancing.validate_item_evidence(&state.document, &rec.spec, ValidationMode::Replay)
-		else {
-			return Ok(());
-		};
+		let spec = rec.spec.clone();
 		let entries = if rec.entries.is_empty() {
 			[rec.entry.clone()].into_iter().collect()
 		} else {
 			rec.entries.clone()
+		};
+		// The queue already accepted this item. Admission-only rules added since
+		// then must not cancel it, but replay-invalid evidence or loss of a
+		// required page-image capability cancels only this item durably with an
+		// actionable Conductor notice so unaffected siblings can proceed (#1593).
+		let error = match balancing.validate_item_evidence(
+			&state.document,
+			&spec,
+			ValidationMode::Replay,
+		) {
+			Err(error) => error.to_string(),
+			Ok(()) => {
+				match image_items_gap(access, f, state, balancing, std::slice::from_ref(&spec))
+					.await?
+				{
+					Some(words) => words,
+					None => return Ok(()),
+				}
+			}
 		};
 		if !attempted.insert(item_id.clone()) {
 			// Cancellation left the item runnable; refuse as before rather than loop.
@@ -2484,6 +2720,59 @@ async fn deliver_pending_item_work_inner(
 	let subnode_id = state
 		.subnode
 		.ok_or_else(|| Error::Internal("a Queue has no Subnode".into()))?;
+	// Check all prospective image seats before consuming even the first
+	// pending notice. A mismatch cannot leave half a delivery behind.
+	if f.store.image_hold_recovery_enabled()
+		&& let Some(rt) = state.runtime.queues.get(queue_name)
+		&& rt
+			.state
+			.items
+			.get(item_id)
+			.is_some_and(|row| row.status == QueueItemStatus::Running)
+		&& let Some(exec) = rt.executions.get(item_id)
+		&& exec.phase == ItemPhase::Running
+		&& !exec.evidence_gates_retired
+		&& state.state.evidence_cutover.is_none()
+		&& let Some(pin) = exec.pinned()
+	{
+		let readers: BTreeSet<_> = pin
+			.evidence_requirements
+			.iter()
+			.flat_map(|req| req.page_image_readers())
+			.cloned()
+			.collect();
+		for name in &readers {
+			if exec
+				.pending_notices
+				.iter()
+				.any(|n| n.recipient.as_ref() == Some(name))
+			{
+				let authorized = readings::authorized_image_evidence(access, f, exec, name).await?;
+				if readings::has_unsatisfied_image_evidence_for(
+					exec,
+					exec.evidence_requirements(),
+					&authorized,
+					name,
+				) && image_reader_gap(access, f, name, pin.bindings.get(name))
+					.await?
+					.is_some()
+				{
+					if let Some(fence) = image_recovery::prepare_slot_release_fence(
+						access, state, queue_name, item_id, name,
+					)
+					.await?
+					{
+						let (reader, task) = (name.clone(), pin.item_task_id);
+						image_recovery::hold(
+							access, f, state, queue_name, item_id, &reader, task, fence,
+						)
+						.await?;
+					}
+					return Ok(false);
+				}
+			}
+		}
+	}
 	let (pending, pin, spec_info, criteria) = {
 		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
 			return Ok(false);
@@ -2538,8 +2827,16 @@ async fn deliver_pending_item_work_inner(
 			continue;
 		};
 		let exec = &state.runtime.queues[queue_name].executions[item_id];
-		let assigned = readings::pages(exec, &recipient);
+		let assigned = readings::remaining(exec, &recipient);
 		let waiting = readings::waiting(exec, &recipient);
+		if waiting && assigned.is_empty() {
+			// The original Reader finished. Only start ordinary successor
+			// work after every replacement has independently committed.
+			if let Some(queue) = state.runtime.queues.get_mut(queue_name) {
+				queue.update_progress(item_id, |prog| prog.deferred_notices.push(notice));
+			}
+			continue;
+		}
 		let maybe_existing = state.runtime.queues[queue_name].executions[item_id]
 			.participants
 			.get(&recipient)
@@ -2700,6 +2997,22 @@ async fn deliver_pending_item_work_inner(
 			}
 			_ => None,
 		};
+		// A replacement belongs to the original attempt, even after a new
+		// topology was applied. Never silently switch to its model. Skip the
+		// gate only if this seat already satisfied every required page image.
+		let exec_ro = &state.runtime.queues[queue_name].executions[item_id];
+		if state.state.evidence_cutover.is_none() && !exec_ro.evidence_gates_retired {
+			let authorized =
+				readings::authorized_image_evidence(access, f, exec_ro, &recipient).await?;
+			if readings::has_unsatisfied_image_evidence_for(
+				exec_ro,
+				exec_ro.evidence_requirements(),
+				&authorized,
+				&recipient,
+			) {
+				require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
+			}
+		}
 		let agent_ref = resolve_participant_ref(&pin.document, &recipient)?;
 		let binding = pin.bindings.get(&recipient);
 		let prev_attempts = maybe_existing.as_ref().map_or(0, |p| p.attempts);
@@ -2709,16 +3022,14 @@ async fn deliver_pending_item_work_inner(
 			Uuid::new_v4().simple()
 		);
 		let part_title = format!("{queue_name}/{item_id}/{recipient}");
-		let (incoming, inputs) = if external_seat.is_some() {
-			seat_start(
-				&state.runtime.queues[queue_name].executions[item_id].work,
-				&recipient,
-				notice.messages.clone(),
-				&notice.pieces,
-			)
-		} else {
-			(render_quoted(&notice.messages), Vec::new())
-		};
+		// Both seat kinds receive the authors' texts as separate Run
+		// Inputs. A Task can only name its creator, even after a join.
+		let (incoming, inputs) = seat_start(
+			&state.runtime.queues[queue_name].executions[item_id].work,
+			&recipient,
+			notice.messages.clone(),
+			&notice.pieces,
+		);
 		let mut request_text = participant_request(
 			item_task_instruction(
 				queue_name,
@@ -2922,9 +3233,7 @@ async fn deliver_pending_item_work_inner(
 				)
 				.await?;
 			}
-			if external_seat.is_some() {
-				started.insert(recipient.clone());
-			}
+			started.insert(recipient.clone());
 			files::flush(
 				&f.store,
 				access.tx.native_mut(),
@@ -2996,7 +3305,7 @@ fn seat_input_key(queue: &str, item: &str, recipient: &str, request: Option<&str
 	)
 }
 
-/// A text that a new Run of an External Agent seat gets as an input of its own.
+/// A text that a new Run of an item seat gets as an input of its own.
 #[derive(Debug, PartialEq, Eq)]
 struct StartingInput {
 	/// The Ask the seat still has to answer, or `None` for other work.
@@ -3006,7 +3315,7 @@ struct StartingInput {
 	text: String,
 }
 
-/// What a new Run of an External Agent seat starts with: the host's words for its
+/// What a new Run of an item seat starts with: the host's words for its
 /// Task, and an input for each Ask and each text that another Run wrote.
 ///
 /// An Ask is never a part of the Task, because every turn reads the Task. Another
@@ -3161,15 +3470,18 @@ pub(crate) async fn retry_participant_in_item(
 	Ok(())
 }
 
-/// Complete every non-terminal Participant child Task under `item_task_id` before Fold.
+/// End every non-terminal Participant child Task under `item_task_id` before Fold. A
+/// seat somebody holds is completed even when its Run has not begun: its Task may have
+/// taken over the Task Layer of the seat's former one, and a Fold reads completed
+/// children only. `actor` abandons a seat that nobody has taken.
 pub(crate) async fn complete_item_participants_in_tx(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	state: &mut Saved,
 	queue_name: &str,
 	item_id: &str,
-) -> Result<Vec<Uuid>> {
-	let mut abandon = Vec::new();
+	actor: &str,
+) -> Result<()> {
 	let (exec_item_id, entries, participant_outputs) = {
 		let Some(exec) = state
 			.runtime
@@ -3177,7 +3489,7 @@ pub(crate) async fn complete_item_participants_in_tx(
 			.get(queue_name)
 			.and_then(|q| q.executions.get(item_id))
 		else {
-			return Ok(abandon);
+			return Ok(());
 		};
 		let entries: Vec<(String, Uuid, Option<Uuid>)> = exec
 			.participants
@@ -3209,8 +3521,27 @@ pub(crate) async fn complete_item_participants_in_tx(
 			}
 			continue;
 		}
-		if task.status != TaskStatus::Running || task.owner.is_none() {
-			abandon.push(task_id);
+		let Some(owner) = task.owner.clone() else {
+			super::journal::effects::apply_effects(
+				&mut **tx,
+				store,
+				&[
+					aidash_domain::topology::journal::Effect::CancelParticipantTask {
+						task: task_id,
+					},
+				],
+			)
+			.await?;
+			let cancelled = goals::task(&mut **tx, task_id, false).await?;
+			store
+				.abandon_task_in(
+					tx,
+					task_id,
+					cancelled.revision,
+					"The item met its goal before anybody took this seat.",
+					actor,
+				)
+				.await?;
 			journal_item_participant_updated(
 				store,
 				&mut **tx,
@@ -3224,8 +3555,10 @@ pub(crate) async fn complete_item_participants_in_tx(
 			)
 			.await?;
 			continue;
+		};
+		if task.status != TaskStatus::Running {
+			super::journal::effects::start_participant(&mut **tx, store, &task, &owner).await?;
 		}
-		let owner = task.owner.clone().unwrap_or_default();
 		let key = format!("wq-part-complete:{exec_item_id}:{name}:{task_id}");
 		let text = participant_outputs
 			.get(&name)
@@ -3268,7 +3601,7 @@ pub(crate) async fn complete_item_participants_in_tx(
 		)
 		.await?;
 	}
-	Ok(abandon)
+	Ok(())
 }
 
 /// Cancel active child Tasks/Runs before abandoning terminal children on `Verdict::Impossible`.
@@ -3347,6 +3680,7 @@ pub(crate) async fn cancel_item_participants_before_fold_in_tx(
 fn reset_attempt_progress(prog: &mut ItemExecutionProgress, corrected: bool) {
 	prog.participant_outputs.clear();
 	prog.output_sources.clear();
+	prog.final_submissions.clear();
 	prog.routed_replies.clear();
 	prog.correction_links.clear();
 	prog.readings.clear();
@@ -3485,8 +3819,10 @@ async fn maybe_finish_card_in_tx(
 	if !root_thread_id.is_nil()
 		&& can_report_finished(state)
 		&& let Some(conductor) = state.runtime.conductor
-		&& let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await?
 	{
+		let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await? else {
+			return wake_root_conductor(store, tx, root_thread_id, state, conductor).await;
+		};
 		teams::complete_returned_members(store, tx, state, None).await?;
 		if state.runtime.members.is_empty() && state.runtime.draining_members.is_empty() {
 			notify_run_caused(
@@ -3507,6 +3843,40 @@ async fn maybe_finish_card_in_tx(
 		}
 	}
 	Ok(())
+}
+
+/// Wake the Conductor that waits for a root team once the team has settled. A
+/// root team has no plan Task whose end tells the Conductor, and its last step
+/// may send it nothing (#2813). A Conductor that is not waiting for the team, or
+/// has something unread, sees the settled team at its next turn end.
+async fn wake_root_conductor(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	root_thread_id: Uuid,
+	state: &Saved,
+	conductor: Uuid,
+) -> Result<()> {
+	let run = RunInput::read_run(&mut **tx, conductor).await?;
+	let waits = run.recovery.team_wait
+		&& matches!(&run.state, aidash_domain::RunState::Waiting(wait)
+			if matches!(**wait, aidash_domain::WaitingState::TaskWait { .. }));
+	if !waits || super::requests::unread_input(&mut **tx, &run).await? {
+		return Ok(());
+	}
+	notify_run_caused(
+		store,
+		tx,
+		conductor,
+		&[TeamNotice::RootTeamFinished.into()],
+		// A team that got more work settles again, at a later sequence.
+		format!(
+			"{}root-team:{root_thread_id}:{}:finished",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+			state.state.sequence
+		),
+		state.cause(),
+	)
+	.await
 }
 
 /// Return a failed or cancelled item's bound parent work to its asker and
@@ -3556,14 +3926,14 @@ async fn settle_ended_bound_item_in_tx(
 		&mut **tx, &tenant,
 	)
 	.await?;
-	let content = manifest_content(&manifest)?;
+	let content = manifest_content(state, &manifest)?;
 	let mut settled = state.runtime.work.clone();
 	let pass = settled
 		.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
 		.map_err(|e| Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused()))?;
-	// The Journal refuses delivery into a stopped queue or to a stopped
-	// Participant, and a notice needs a live seat. A stop must still
-	// succeed, so drop the work as before in those cases.
+	// The Journal refuses delivery to a stopped Participant, and a notice needs
+	// a live seat. A stop must still succeed, so drop the work in those cases.
+	// A closed queue still returns its bound work (ADR 0244 §6).
 	let undeliverable = |id: &String| {
 		!(state.runtime.members.contains_key(id)
 			|| state.runtime.draining_members.contains_key(id)
@@ -3580,16 +3950,11 @@ async fn settle_ended_bound_item_in_tx(
 			.filter_map(|notice| notice.recipient.as_ref())
 			.any(undeliverable)
 		|| (state.stream.is_some()
-			&& (state
-				.state
-				.queues
-				.get(queue_name)
-				.is_some_and(|q| q.state.stopped)
-				|| pass
-					.notices
-					.iter()
-					.filter_map(|notice| notice.recipient.as_ref())
-					.any(|id| state.state.inactive_participants.contains(id))))
+			&& pass
+				.notices
+				.iter()
+				.filter_map(|notice| notice.recipient.as_ref())
+				.any(|id| state.state.inactive_participants.contains(id)))
 	{
 		state.runtime.work.drop_bound_item(item_id);
 		return Ok(false);
@@ -3749,7 +4114,8 @@ fn finalize_items<'a>(
 						pilot: false,
 					}
 					.into(),
-					NoticeText::unrecorded(reason.to_string()),
+					NoticeText::unrecorded(reason.to_string())
+						.with_producers(item_authors(state, queue_name, item_id)),
 				];
 				notify_run_caused(store, tx, run, &notice, key, state.cause()).await?;
 			}
@@ -3838,7 +4204,7 @@ async fn missing_result(
 			pilot: false,
 		}
 		.into(),
-		NoticeText::unrecorded(reason.to_string()),
+		NoticeText::unrecorded(reason.to_string()).with_producers(item_authors(state, queue, item)),
 	];
 	for receiver in recipients {
 		notify_run_caused(
@@ -4143,7 +4509,8 @@ async fn after_item_failed_in_tx(
 				pilot: is_pilot,
 			}
 			.into(),
-			NoticeText::unrecorded(reason.to_string()),
+			NoticeText::unrecorded(reason.to_string())
+				.with_producers(item_authors(state, queue_name, item_id)),
 		];
 		notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await?;
 	}
@@ -4160,7 +4527,8 @@ async fn after_item_failed_in_tx(
 				pilot: false,
 			}
 			.into(),
-			NoticeText::unrecorded(reason.to_string()),
+			NoticeText::unrecorded(reason.to_string())
+				.with_producers(item_authors(state, queue_name, item_id)),
 		];
 		notify_run_caused(store, tx, run_id, &notice, key, state.cause()).await?;
 	}
@@ -4402,16 +4770,7 @@ async fn cancel_task_tree_in_tx(
 	task_id: Uuid,
 	reason: &str,
 ) -> Result<bool> {
-	let card_thread: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
+	let card_thread = super::requests::parent_card(&mut **tx, thread_id).await?;
 	let Some(root_thread_id) = card_thread else {
 		return Ok(false);
 	};
@@ -4455,7 +4814,7 @@ pub(crate) async fn persist_state_in_tx(
 /// Handle a Participant tool call (`ask`, `pass`, `work_return`, `write_note`, `topology_request`)
 /// scoped inside one Work Queue Item's internal Topology.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn participate_in_item<'a>(
+pub(super) fn participate_in_item<'a>(
 	access: &'a mut Access,
 	f: &'a Federation,
 	state: &'a mut Saved,
@@ -4466,7 +4825,7 @@ pub(crate) fn participate_in_item<'a>(
 	who: &'a str,
 	op: &'a str,
 	input: &'a Value,
-	file_exchange: Option<Uuid>,
+	file_exchange: Option<&'a ExchangeFiles>,
 ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 	Box::pin(participate_in_item_inner(
 		access,
@@ -4495,7 +4854,7 @@ async fn participate_in_item_inner(
 	who: &str,
 	op: &str,
 	input: &Value,
-	file_exchange: Option<Uuid>,
+	file_exchange: Option<&ExchangeFiles>,
 ) -> Result<Value> {
 	if op == "queue_enqueue" {
 		return Err(Error::ToolRefused(QueueRefusal::EnqueueFromItem.refused()));
@@ -4539,7 +4898,11 @@ async fn participate_in_item_inner(
 			.ok_or_else(|| Error::Internal("the Queue journal lacks an item execution".into()))?
 			.clone();
 		let current = readings::is_current(access, run, input).await?;
-		let readings::Submitted { receipt, outdated } = state
+		let readings::Submitted {
+			receipt,
+			outdated,
+			page: (withdrawn_source, withdrawn_page),
+		} = state
 			.runtime
 			.queues
 			.get_mut(&queue_name)
@@ -4558,6 +4921,88 @@ async fn participate_in_item_inner(
 			)
 			.await?;
 			for (reader, reader_run) in outdated {
+				if exec_ro
+					.preserved_readers
+					.get(&reader)
+					.is_some_and(|origins| origins.contains_run(reader_run))
+				{
+					// If a live successor Run already started for an earlier
+					// withdrawn page, extend its isolated independent_pages and
+					// notify it directly instead of deferring a notice forever.
+					let live_successor = if let Some(existing) = exec_ro.participants.get(&reader)
+						&& let Some(succ_run) = existing.run
+					{
+						let task_row = goals::task(&mut **access.tx, existing.task, false).await?;
+						if !task_row.status.is_terminal() {
+							let run_row =
+								RunInput::queue_receiver(&mut **access.tx, succ_run).await?;
+							(!run_row.metadata().phase.is_terminal()
+								&& run_row.control != aidash_domain::RunControl::Cancelled)
+								.then_some(succ_run)
+						} else {
+							None
+						}
+					} else {
+						None
+					};
+					if let Some(succ_run) = live_successor {
+						readings::assign_page(access, succ_run, &withdrawn_source, withdrawn_page)
+							.await?;
+						let text = format!(
+							"{}\n\n{}",
+							QueueNotice::PageReadingWithdrawn.notice().render(),
+							readings::instruction(&[(
+								aidash_domain::topology::EvidenceSource::Bound(
+									withdrawn_source.clone(),
+								),
+								withdrawn_page,
+							)])
+						);
+						deliver_item_notice_in(
+							&f.store,
+							access.tx.native_mut(),
+							subnode.thread_id,
+							succ_run,
+							"system",
+							&text,
+							&seat_input_key(&queue_name, &item_id, &reader, None),
+							None,
+							state.cause(),
+						)
+						.await?;
+						journal_item_participant_updated(
+							&f.store,
+							&mut **access.tx,
+							state,
+							&queue_name,
+							&item_id,
+							&reader,
+							ItemParticipantStatus::Working,
+							None,
+							"reading_withdrawn",
+						)
+						.await?;
+						continue;
+					}
+					// The former Run is closed and no successor is live yet.
+					// Re-stage only the withdrawn page under the successor's
+					// own isolation barrier.
+					if let Some(queue) = state.runtime.queues.get_mut(&queue_name) {
+						queue.update_progress(&item_id, |prog| {
+							if !prog.pending_notices.iter().any(|n| {
+								n.recipient.as_ref() == Some(&reader)
+									&& n.messages.is_empty() && n.pieces.is_empty()
+							}) {
+								prog.pending_notices.push(PendingItemNotice {
+									recipient: Some(reader),
+									messages: vec![],
+									pieces: vec![],
+								});
+							}
+						});
+					}
+					continue;
+				}
 				deliver_item_notice_in(
 					&f.store,
 					access.tx.native_mut(),
@@ -4599,6 +5044,10 @@ async fn participate_in_item_inner(
 			.await?;
 		}
 		if receipt == aidash_domain::media::IndependentReadingReceipt::AllReleased {
+			// Clear the submitter's own host-owned isolation fields in DB so
+			// worker Context saves that preserve host-owned `independent_pages`
+			// observe the explicit release even without a deferred notice.
+			readings::release_self(access, run.id).await?;
 			// Readers reached through a later Pass may have no deferred notice yet.
 			// Release those peers too, without manufacturing a work message.
 			let exec = &state.runtime.queues[&queue_name].executions[&item_id];
@@ -4993,19 +5442,10 @@ async fn participate_in_item_inner(
 				}
 			}
 
-			let drive_job = if let Some(ex_id) = file_exchange {
-				let mut exchange = files::archive(
-					access,
-					f,
-					run,
-					task.id,
-					key,
-					text,
-					ex_id,
-					input,
-					state.cause(),
-				)
-				.await?;
+			let drive_job = if let Some(prepared) = file_exchange {
+				let mut exchange =
+					files::archive(access, f, run, task.id, key, text, prepared, state.cause())
+						.await?;
 				exchange.request_id = Some(req_id.clone());
 				if !target_in_same_item {
 					let member = state
@@ -5044,7 +5484,7 @@ async fn participate_in_item_inner(
 							.push(exchange.clone());
 					});
 				}
-				Some(ex_id)
+				Some(prepared.id)
 			} else {
 				None
 			};
@@ -5149,6 +5589,7 @@ async fn participate_in_item_inner(
 						);
 						if notices.iter().any(|n| n.recipient.is_none()) {
 							prog.last_exit_participant = Some(who.to_owned());
+							prog.record_submission(who);
 						}
 						for notice in &notices {
 							if notice.recipient.is_some() {
@@ -5213,19 +5654,10 @@ async fn participate_in_item_inner(
 				)
 				.await?;
 			}
-			let drive_job = if let Some(ex_id) = file_exchange {
-				let exchange = files::archive(
-					access,
-					f,
-					run,
-					task.id,
-					key,
-					text,
-					ex_id,
-					input,
-					state.cause(),
-				)
-				.await?;
+			let drive_job = if let Some(prepared) = file_exchange {
+				let exchange =
+					files::archive(access, f, run, task.id, key, text, prepared, state.cause())
+						.await?;
 				if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
 					queue_rt.update_progress(&item_id, |prog| {
 						for recipient in reply_recipients {
@@ -5241,7 +5673,7 @@ async fn participate_in_item_inner(
 						}
 					});
 				}
-				Some(ex_id)
+				Some(prepared.id)
 			} else {
 				None
 			};
@@ -5377,16 +5809,19 @@ async fn participate_in_item_inner(
 							if !forward.is_empty() {
 								prog.held_outside.stage_outputs(forward);
 								prog.last_exit_participant = Some(who.to_owned());
+								prog.record_submission(who);
 							}
 						} else if !outside.is_empty() {
 							// Downstream Collector, persistent member, or forward cross-queue pass stays staged
 							// inside `held_outside` until Item Goal Judgment and Fold succeed.
 							prog.held_outside.stage_outputs(outside.clone());
 							prog.last_exit_participant = Some(who.to_owned());
+							prog.record_submission(who);
 						} else if pass_res.returned_links.is_some()
 							|| pinned_doc.exit_points.iter().any(|e| e == who)
 						{
 							prog.last_exit_participant = Some(who.to_owned());
+							prog.record_submission(who);
 						}
 
 						for notice in &pass_res.notices {
@@ -5515,19 +5950,10 @@ async fn participate_in_item_inner(
 					.await?;
 				}
 			}
-			let drive_job = if let Some(ex_id) = file_exchange {
-				let exchange = files::archive(
-					access,
-					f,
-					run,
-					task.id,
-					key,
-					text,
-					ex_id,
-					input,
-					state.cause(),
-				)
-				.await?;
+			let drive_job = if let Some(prepared) = file_exchange {
+				let exchange =
+					files::archive(access, f, run, task.id, key, text, prepared, state.cause())
+						.await?;
 				if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
 					let targets: BTreeSet<String> =
 						pass_res.destinations.values().flatten().cloned().collect();
@@ -5539,7 +5965,7 @@ async fn participate_in_item_inner(
 						}
 					});
 				}
-				Some(ex_id)
+				Some(prepared.id)
 			} else {
 				None
 			};
@@ -5562,6 +5988,13 @@ async fn participate_in_item_inner(
 			let recipients = note_recipients(thread, who, &named).map_err(|e| {
 				Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
 			})?;
+			if file_exchange.is_some()
+				&& (recipients.is_empty() || recipients.iter().any(|id| !item_members.contains(id)))
+			{
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::FileRecipientNotRelated.refused(),
+				));
+			}
 			if let Some(&link_thread) = item_links.get(written) {
 				let audience = state
 					.runtime
@@ -5585,6 +6018,16 @@ async fn participate_in_item_inner(
 				)
 				.await?;
 			}
+			// Archive once. Only the recipients of this note receive a copy,
+			// even when the board has other members or a reader is deferred.
+			let exchange = if let Some(prepared) = file_exchange {
+				Some(
+					files::archive(access, f, run, task.id, key, text, prepared, state.cause())
+						.await?,
+				)
+			} else {
+				None
+			};
 			{
 				let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
 					Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
@@ -5603,6 +6046,12 @@ async fn participate_in_item_inner(
 						);
 						for target in &recipients {
 							if item_members.contains(target) {
+								if let Some(exchange) = &exchange {
+									prog.files
+										.entry(target.clone())
+										.or_default()
+										.push(exchange.clone());
+								}
 								prog.pending_notices.push(PendingItemNotice {
 									recipient: Some(target.clone()),
 									messages: vec![
@@ -5625,6 +6074,9 @@ async fn participate_in_item_inner(
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
 			let mut out = ToolOutcome::TeamAction(TeamActionOutcome::Noted).receipt();
 			out["status"] = json!("noted");
+			if let Some(prepared) = file_exchange {
+				out["drive_archive"] = json!({"job_id": prepared.id, "status": "pending"});
+			}
 			Ok(out)
 		}
 		_ => Err(Error::Internal(
@@ -5835,6 +6287,8 @@ fn participant_request(mut instruction: String, incoming: &str, replacement: boo
 /// Words of the item, marked because Aidash's notices stand around them.
 fn written(text: &str) -> String {
 	Said {
+		exchange: None,
+		producers: Vec::new(),
 		by: Writer::WorkItem,
 		text: text.to_owned(),
 	}
@@ -6175,7 +6629,7 @@ fn reconciliation_outcome(signal: &ExternalAgentSignal) -> ItemOutcome {
 /// How a child Task ended, from what the completion recorded: the typed
 /// [`ExternalAgentSignal`], the Goal judge's verdict, the Agent's declared
 /// outcome, the Harness failure, and the result of the Fold, never the
-/// completion's prose or string failure tokens (ADR 0252).
+/// completion's prose or string failure tokens (ADR 0252, ADR 0227 §6).
 ///
 /// - A completion carrying an `external_agent_signal` maps exhaustively to a
 ///   typed profile-hold, rejection, rate-limit, or disconnect outcome. One whose
@@ -6185,8 +6639,11 @@ fn reconciliation_outcome(signal: &ExternalAgentSignal) -> ItemOutcome {
 ///   completion path refuses it otherwise): confirmed success.
 /// - A Goal verdict `impossible` or an Agent `could_not` is a logical failure.
 /// - A Task Aidash itself ended as failed (`harness_failure`) is an
-///   infrastructure failure: the item is retried, up to
-///   `MAX_ITEM_ATTEMPTS`.
+///   infrastructure failure: the item is retried, up to `MAX_ITEM_ATTEMPTS`.
+///
+/// ACP allowance outages are driven exclusively from typed
+/// [`aidash_domain::WaitingState::ExternalAgentAllowance`] transitions via
+/// [`allowance_outage_outcome`].
 fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	if let Some(signal) = completion.external_agent_signal.as_ref() {
 		if signal.recovery() == SignalRecovery::Reconcile {
@@ -6286,6 +6743,523 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	ItemOutcome::TransientFailure {
 		error: failure.to_owned(),
 	}
+}
+
+/// Derives a typed ACP allowance outage outcome directly from canonical Run state
+/// rather than sniffing Completion prose or failure strings (ADR 0227 §6).
+pub(crate) fn allowance_outage_outcome(
+	profile: ExternalAcpProfileKey,
+	state: &aidash_domain::RunState,
+	reason: String,
+) -> Option<ItemOutcome> {
+	match state {
+		aidash_domain::RunState::Waiting(wait) => match wait.as_ref() {
+			aidash_domain::WaitingState::ExternalAgentAllowance { resets_at, .. } => {
+				Some(ItemOutcome::AcpAllowanceExhausted {
+					profile,
+					resets_at: *resets_at,
+					reason,
+				})
+			}
+			_ => None,
+		},
+		_ => None,
+	}
+}
+
+/// True only when the item actively holds a Work Queue slot and is eligible for
+/// worker Activation (ADR 0226 §4 Prop 4, ADR 0227 §6).
+pub(crate) fn item_eligible_for_activation(state: &Saved, queue: &str, item: &str) -> bool {
+	state
+		.state
+		.queues
+		.get(queue)
+		.is_some_and(|q| !q.state.is_ineligible_for_activation(item))
+}
+
+fn outer_edges_policy(store: &Store) -> aidash_domain::topology::journal::AdmissionPolicy {
+	aidash_domain::topology::journal::AdmissionPolicy {
+		conductor_requests: store.conductor_requests_enabled(),
+		image_hold_recovery: store.image_hold_recovery_enabled(),
+		journal_outer_edges: store.journal_outer_edges_enabled(),
+	}
+}
+
+async fn latest_run_for_task(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	task_id: Uuid,
+) -> Result<Option<Run>> {
+	let run_id: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+			.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+			.order_by(Alias::new("id"), reinhardt::query::Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	match run_id {
+		Some(id) => RunInput::read_run(&mut *tx, id).await.map(Some),
+		None => Ok(None),
+	}
+}
+
+/// Intervention transition delivered by the Card Writer before locking
+/// `card_intervention_requests` (preserving ADR 0256 lock order:
+/// CardHeads -> TaskExecutions -> SubnodeJournalEvents -> CardInterventionRequests).
+pub(crate) struct CardInterventionTransition {
+	pub(crate) run_id: Uuid,
+	pub(crate) intervention_id: Uuid,
+	pub(crate) generation: i64,
+	pub(crate) kind: Option<aidash_domain::intervention::Kind>,
+	pub(crate) change_kind: String,
+	pub(crate) reason: String,
+}
+
+fn queue_item_for_run(
+	state: &Saved,
+	run_id: Uuid,
+	task_id: Uuid,
+	include_terminal: bool,
+) -> Option<(String, String)> {
+	for (queue_name, q) in &state.state.queues {
+		for (item_id, item) in &q.state.items {
+			if !include_terminal && item.status.is_terminal() {
+				continue;
+			}
+			let matches_attempt = q
+				.attempts
+				.get(item_id)
+				.and_then(|m| m.get(&item.attempts))
+				.is_some_and(|attempt| attempt.runs.contains_key(&run_id));
+			if matches_attempt || item.child_task_id == Some(task_id) {
+				return Some((queue_name.clone(), item_id.clone()));
+			}
+		}
+	}
+	None
+}
+
+fn queue_has_unresolved_system_intervention(
+	q: &aidash_domain::topology::work_queue::WorkQueueState,
+) -> bool {
+	q.items.values().any(|i| {
+		!i.status.is_terminal()
+			&& i.parked_intervention_id.is_some()
+			&& i.parked_intervention_kind.is_some_and(
+				aidash_domain::topology::work_queue::InterventionHold::counts_toward_hold,
+			) && (!i.slot_parked || !i.resume_authorized)
+	})
+}
+
+async fn attempt_has_pending_external_operation(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run_id: Uuid,
+	attempt_rec: Option<&aidash_domain::topology::journal::AttemptRecord>,
+) -> Result<bool> {
+	let mut attempt_runs = BTreeSet::from([run_id]);
+	if let Some(rec) = attempt_rec {
+		attempt_runs.extend(rec.runs.keys().copied());
+	}
+	let attempt_runs: Vec<Uuid> = attempt_runs.into_iter().collect();
+	has_pending_external_operation(tx, &attempt_runs).await
+}
+
+/// Lifts the separate Intervention queue hold without cancelling pending items (ADR 0227 §6).
+pub(crate) async fn clear_intervention_hold_in_tx(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+	queue_name: &str,
+	reason: String,
+) -> Result<()> {
+	if !store.journal_outer_edges_enabled() {
+		return Ok(());
+	}
+	let seq = state.state.sequence;
+	state
+		.change_in_with_policy(
+			store,
+			tx,
+			JournalChange::InterventionHoldCleared {
+				queue: queue_name.to_owned(),
+				reason,
+			},
+			format!("intervention-hold-cleared:{queue_name}:{seq}"),
+			outer_edges_policy(store),
+		)
+		.await?;
+	let q = sync_queue(state, queue_name)?;
+	emit_queue_gauges(&q.state);
+	Ok(())
+}
+
+/// Synchronizes persisted Run Intervention transitions from the Card Writer into
+/// the Subnode Journal: parks safely fenced running items, records distinct
+/// Resume authorization on resolved Interventions, and clears the separate
+/// Intervention queue hold once no blocking system Intervention remains.
+pub(crate) async fn sync_card_interventions_in_tx(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	card: Uuid,
+	transitions: &[CardInterventionTransition],
+) -> Result<()> {
+	if !store.journal_outer_edges_enabled() || transitions.is_empty() {
+		return Ok(());
+	}
+	let Some(mut state) = super::journal::read(&mut *tx, card).await? else {
+		return Ok(());
+	};
+	let mut changed = false;
+	for tr in transitions {
+		let run = match RunInput::read_run(&mut *tx, tr.run_id).await {
+			Ok(run) => run,
+			Err(Error::NotFound(_)) => continue,
+			Err(err) => return Err(err),
+		};
+		let include_terminal = tr.change_kind == "resolved";
+		let Some((queue_name, item_id)) =
+			queue_item_for_run(&state, tr.run_id, run.task_id, include_terminal)
+		else {
+			continue;
+		};
+		let Some(item_snapshot) = state
+			.state
+			.queues
+			.get(&queue_name)
+			.and_then(|q| q.state.items.get(&item_id))
+			.cloned()
+		else {
+			continue;
+		};
+		if tr.change_kind == "open" {
+			let Some(kind) = tr.kind else {
+				continue;
+			};
+			let trackable = item_snapshot.status == QueueItemStatus::Running
+				|| (item_snapshot.status == QueueItemStatus::Pending && item_snapshot.slot_parked);
+			let same_intervention = item_snapshot.parked_intervention_id
+				== Some(tr.intervention_id)
+				&& item_snapshot.parked_intervention_generation == Some(tr.generation);
+			let should_park = if !trackable {
+				false
+			} else if !same_intervention {
+				true
+			} else if !item_snapshot.slot_parked {
+				// Reevaluate safety once leases/ops/siblings clear without
+				// emitting duplicate journal events while still unsafe.
+				let attempt_rec = state
+					.state
+					.queues
+					.get(&queue_name)
+					.and_then(|q| q.attempts.get(&item_id))
+					.and_then(|m| m.get(&item_snapshot.attempts))
+					.cloned();
+				let external_op_pending =
+					attempt_has_pending_external_operation(&mut *tx, run.id, attempt_rec.as_ref())
+						.await?;
+				aidash_domain::topology::journal::evaluate_slot_parking_safety(
+					&run,
+					&item_snapshot,
+					attempt_rec.as_ref(),
+					external_op_pending,
+					run.lease_owner.is_none(),
+				)
+				.all_hold()
+			} else {
+				false
+			};
+			if should_park {
+				let _ = park_paused_item_in_tx(
+					store,
+					&mut *tx,
+					&mut state,
+					&queue_name,
+					&item_id,
+					&run,
+					tr.intervention_id,
+					tr.generation,
+					kind,
+					tr.reason.clone(),
+					run.lease_owner.is_none(),
+				)
+				.await?;
+				changed = true;
+			}
+		} else if tr.change_kind == "resolved" {
+			if !item_snapshot.status.is_terminal()
+				&& item_snapshot.parked_intervention_id == Some(tr.intervention_id)
+				&& item_snapshot.parked_intervention_generation == Some(tr.generation)
+				&& (!item_snapshot.slot_parked || !item_snapshot.resume_authorized)
+			{
+				authorize_paused_item_resume_in_tx(
+					store,
+					&mut *tx,
+					&mut state,
+					&queue_name,
+					&item_id,
+					tr.intervention_id,
+					tr.generation,
+				)
+				.await?;
+				changed = true;
+			}
+			let should_clear = state.state.queues.get(&queue_name).is_some_and(|q| {
+				q.state.intervention_hold.held
+					&& !queue_has_unresolved_system_intervention(&q.state)
+			});
+			if should_clear {
+				clear_intervention_hold_in_tx(
+					store,
+					&mut *tx,
+					&mut state,
+					&queue_name,
+					format!("Intervention {} resolved", tr.intervention_id),
+				)
+				.await?;
+				changed = true;
+			}
+		}
+	}
+	if changed {
+		persist_state_in_tx(&mut *tx, card, &mut state).await?;
+	}
+	Ok(())
+}
+
+async fn has_pending_external_operation(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run_ids: &[Uuid],
+) -> Result<bool> {
+	if run_ids.is_empty() {
+		return Ok(false);
+	}
+	use reinhardt::query::{BinOper, Cond, Func, types::PgBinOper};
+	let proof = |field: &str| {
+		Func::coalesce(vec![
+			Expr::col("result")
+				.binary(
+					BinOper::PgOperator(PgBinOper::JsonGetByIndex),
+					Expr::value(field),
+				)
+				.eq(Expr::value(serde_json::json!(true))),
+			Expr::value(false).into(),
+		])
+	};
+	let stopped = proof("termination_confirmed").and(proof("runner_acknowledged"));
+	// orm-query-exception: checks JSON result proof fields alongside typed OperationState
+	let found: Option<i32> = native::query_scalar(
+		&Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)))
+			.cond_where(
+				Cond::any()
+					.add(
+						Expr::col("state").is_in(
+							[
+								aidash_domain::capabilities::operations::OperationState::Prepared,
+								aidash_domain::capabilities::operations::OperationState::Submitted,
+								aidash_domain::capabilities::operations::OperationState::Running,
+								aidash_domain::capabilities::operations::OperationState::Cancelling,
+							]
+							.map(aidash_domain::capabilities::operations::OperationState::as_str),
+						),
+					)
+					.add(
+						Expr::col("state")
+							.eq(
+								aidash_domain::capabilities::operations::OperationState::Uncertain
+									.as_str(),
+							)
+							.and(stopped.not()),
+					),
+			)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	if found.is_some() {
+		return Ok(true);
+	}
+	let calls =
+		crate::apps::execution::models::Invocation::without_outcome(&mut *tx, run_ids).await?;
+	for call in calls {
+		if call.outcome == crate::apps::execution::models::LostOutcome::Uncertain
+			&& crate::apps::execution::models::HumanRequest::confirmed_outcome(&mut *tx, &call.key)
+				.await?
+				.is_none()
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+/// Records an Intervention on a running Work Queue item, returning its slot
+/// ONLY when all four ADR 0227 §6 safety invariants hold. Otherwise keeps the
+/// slot occupied while still surfacing the Intervention and feeding the
+/// separate system Intervention queue hold.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn park_paused_item_in_tx(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+	queue_name: &str,
+	item_id: &str,
+	run: &Run,
+	intervention_id: Uuid,
+	generation: i64,
+	kind: aidash_domain::intervention::Kind,
+	reason: String,
+	side_effects_fenced: bool,
+) -> Result<bool> {
+	if !store.journal_outer_edges_enabled() {
+		return Ok(false);
+	}
+	let item = state
+		.state
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.state.items.get(item_id))
+		.ok_or(Error::NotFound("work queue item".into()))?
+		.clone();
+	let attempt_rec = state
+		.state
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.attempts.get(item_id))
+		.and_then(|m| m.get(&item.attempts))
+		.cloned();
+	let external_op_pending =
+		attempt_has_pending_external_operation(tx, run.id, attempt_rec.as_ref()).await?;
+	let safety = aidash_domain::topology::journal::evaluate_slot_parking_safety(
+		run,
+		&item,
+		attempt_rec.as_ref(),
+		external_op_pending,
+		side_effects_fenced,
+	);
+	let task = item.child_task_id.ok_or(Error::Conflict(
+		"Work Queue item has no bound child Task.".into(),
+	))?;
+	let seq = state.state.sequence;
+	state
+		.change_in_with_policy(
+			store,
+			tx,
+			JournalChange::InterventionParked {
+				queue: queue_name.to_owned(),
+				item: item_id.to_owned(),
+				attempt: item.attempts,
+				task,
+				intervention_id,
+				generation,
+				kind,
+				reason,
+				safety,
+			},
+			format!("intervention-park:{queue_name}:{item_id}:g{generation}:{seq}"),
+			outer_edges_policy(store),
+		)
+		.await?;
+	let q = sync_queue(state, queue_name)?;
+	emit_queue_gauges(&q.state);
+	Ok(q.state
+		.items
+		.get(item_id)
+		.is_some_and(|rec| rec.slot_parked))
+}
+
+/// Records human Resume authorization for a parked item without allocating a
+/// slot or activating the worker (ADR 0227 §6, ADR 0226 §4 Prop 4).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authorize_paused_item_resume_in_tx(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+	queue_name: &str,
+	item_id: &str,
+	intervention_id: Uuid,
+	generation: i64,
+) -> Result<()> {
+	if !store.journal_outer_edges_enabled() {
+		return Ok(());
+	}
+	let item = state
+		.state
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.state.items.get(item_id))
+		.ok_or(Error::NotFound("work queue item".into()))?
+		.clone();
+	let task = item.child_task_id.ok_or(Error::Conflict(
+		"Work Queue item has no bound child Task.".into(),
+	))?;
+	let seq = state.state.sequence;
+	state
+		.change_in_with_policy(
+			store,
+			tx,
+			JournalChange::InterventionResumeAuthorized {
+				queue: queue_name.to_owned(),
+				item: item_id.to_owned(),
+				attempt: item.attempts,
+				task,
+				intervention_id,
+				generation,
+			},
+			format!("intervention-resume-auth:{queue_name}:{item_id}:g{generation}:{seq}"),
+			outer_edges_policy(store),
+		)
+		.await?;
+	let q = sync_queue(state, queue_name)?;
+	emit_queue_gauges(&q.state);
+	Ok(())
+}
+
+/// Releases a single item from a scoped ACP `SharedOutageHold`, preserving
+/// ADR 0187 reset-vs-new-Task-input continuation semantics.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn release_acp_outage_in_tx(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+	queue_name: &str,
+	item_id: &str,
+	attempt: u32,
+	dependency_scope: String,
+	generation: u64,
+	continuation: aidash_domain::topology::work_queue::OutageContinuation,
+) -> Result<()> {
+	if !store.journal_outer_edges_enabled() {
+		return Ok(());
+	}
+	let seq = state.state.sequence;
+	state
+		.change_in_with_policy(
+			store,
+			tx,
+			JournalChange::HoldReleased {
+				queue: queue_name.to_owned(),
+				sign_in: false,
+				dependency_scope: Some(dependency_scope),
+				item: Some(item_id.to_owned()),
+				attempt: Some(attempt),
+				generation: Some(generation),
+				continuation: Some(continuation),
+			},
+			format!("hold-released:{queue_name}:{item_id}:a{attempt}:g{generation}:{seq}"),
+			outer_edges_policy(store),
+		)
+		.await?;
+	let q = sync_queue(state, queue_name)?;
+	emit_queue_gauges(&q.state);
+	Ok(())
 }
 
 /// Lock order: Card, Run, profile, wait rows. A hold's outcome is told to the
@@ -6559,16 +7533,7 @@ pub(crate) async fn request_missing_pass(
 	let Some(item_root) = work_queue_signals::queue_item_root(tx, run.task_id).await? else {
 		return expert::request_missing_replies(store, tx, run).await;
 	};
-	let card: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
+	let card = super::requests::parent_card(&mut **tx, run.thread_id).await?;
 	let Some(card) = card else {
 		return Ok(false);
 	};
@@ -6699,17 +7664,10 @@ async fn return_item_for_capacity_in_tx(
 ) -> Result<()> {
 	use crate::apps::execution::repositories::task_pods::waits;
 
-	let old_item_task_id = state
-		.runtime
-		.queues
-		.get(queue_name)
-		.and_then(|q| q.state.items.get(item_id))
-		.and_then(|rec| rec.child_task_id);
-
-	let mut tasks_to_clear = vec![trigger_task_id];
-	if let Some(old_id) = old_item_task_id {
-		tasks_to_clear.push(old_id);
-	}
+	let item_task = state.state.queues[queue_name].state.items[item_id]
+		.child_task_id
+		.ok_or_else(|| Error::Conflict("Work Queue capacity return lost its Item Task".into()))?;
+	let mut tasks_to_clear = vec![trigger_task_id, item_task];
 	if let Some(exec) = state
 		.runtime
 		.queues
@@ -6728,40 +7686,21 @@ async fn return_item_for_capacity_in_tx(
 	if state.stream.is_none() {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	}
-	if let Some(item_task) = old_item_task_id
-		&& state
-			.state
-			.queues
-			.get(queue_name)
-			.and_then(|q| q.state.items.get(item_id))
-			.is_some_and(|rec| {
-				rec.status == QueueItemStatus::Running && rec.child_task_id == Some(item_task)
-			}) {
-		state
-			.change_in(
-				store,
-				&mut **tx,
-				JournalChange::Settled {
-					queue: queue_name.to_owned(),
-					item: item_id.to_owned(),
-					task: item_task,
-					outcome: JournalOutcome::CapacityReturned,
-				},
-				format!("settled:{trigger_task_id}"),
-			)
-			.await?;
-		state.runtime.last_change_at = state.state.last_change_at;
-		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
-	} else if let Some(old_id) = old_item_task_id
-		&& old_id != trigger_task_id
-	{
-		super::journal::effects::apply_effects(
-			&mut **tx,
+	state
+		.change_in(
 			store,
-			&[aidash_domain::topology::journal::Effect::CancelItemTask { task: old_id }],
+			&mut **tx,
+			JournalChange::Settled {
+				queue: queue_name.to_owned(),
+				item: item_id.to_owned(),
+				task: item_task,
+				outcome: JournalOutcome::CapacityReturned,
+			},
+			format!("settled:{trigger_task_id}"),
 		)
 		.await?;
-	}
+	state.runtime.last_change_at = state.state.last_change_at;
+	emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 	if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 		queue_rt.update_progress(item_id, reset_progress_for_capacity_return);
 	}
@@ -6829,6 +7768,96 @@ async fn record_item_task_end(
 	Ok(())
 }
 
+struct WaveSource<'a> {
+	root_thread_id: Uuid,
+	queue_name: &'a str,
+	item_id: &'a str,
+	task_id: Uuid,
+}
+
+async fn publish_wave_pass(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	source: WaveSource<'_>,
+	content: &[NoticeText],
+	pass: aidash_domain::topology::team::PassResult,
+) -> Result<()> {
+	let WaveSource {
+		root_thread_id,
+		queue_name,
+		item_id,
+		task_id,
+	} = source;
+	let pass_producer = item_producer_run(state, queue_name, item_id);
+	for link in pass.destinations.keys() {
+		let thread = *state
+			.runtime
+			.links
+			.get(link)
+			.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
+		let pass_key = format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}");
+		Message::publish_message(
+			&mut **tx,
+			NewMessage {
+				thread,
+				sender: "system",
+				content: &render_texts(content),
+				key: Some(&pass_key),
+				publisher: Publisher::notice(content, pass_producer),
+				cause: state.cause(),
+			},
+			teams::card_link_audience(thread),
+		)
+		.await?;
+	}
+	for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
+		let thread = *state
+			.runtime
+			.links
+			.get(&stop.thread)
+			.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
+		let stopped = stop.notice();
+		let notice = stopped.notice().render();
+		let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
+		Message::publish_message(
+			&mut **tx,
+			NewMessage {
+				thread,
+				sender: "system",
+				content: &notice,
+				key: Some(&key),
+				publisher: Publisher::System,
+				cause: state.cause(),
+			},
+			teams::card_link_audience(thread),
+		)
+		.await?;
+		if let Some(conductor) = state.runtime.conductor {
+			notify_run_caused(
+				store,
+				tx,
+				conductor,
+				&[stopped.into()],
+				format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
+				state.cause(),
+			)
+			.await?;
+		}
+	}
+	let _ = enqueue_pass_notices(store, tx, state, &pass.notices, task_id, None, None, &[]).await?;
+	outbox::deliver_or_defer_pass_notices(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		pass.notices,
+	)
+	.await
+}
+
 async fn settle_in_tx_inner(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -6839,16 +7868,7 @@ async fn settle_in_tx_inner(
 	if completion.is_none() && waits::returned_reason(tx, task.id).await?.is_none() {
 		return Ok(());
 	}
-	let card_thread: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
+	let card_thread = super::requests::parent_card(&mut **tx, task.thread_id).await?;
 	// The Subnode of an Item Task and the Threads of its Participants are all
 	// nested in the Thread that has the team's journal. Only an Item Task that
 	// is in that Thread itself has no `card_thread_id` to follow.
@@ -6872,6 +7892,10 @@ async fn settle_in_tx_inner(
 		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
+	if follow_up::on_task_settled(store, tx, &mut state, root_thread_id, task, completion).await? {
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
 	let participant_loc = participant_location(&state.runtime, task.id);
 	let item_loc = if participant_loc.is_none() {
 		item_task_location(&state.runtime, task.id)
@@ -6887,6 +7911,23 @@ async fn settle_in_tx_inner(
 		return Ok(());
 	};
 
+	// A returned attempt can still appear in the execution projection
+	// until the next dispatch. A late callback may only affect its own seat.
+	if let Some((_, _, participant)) = &participant_loc
+		&& !state
+			.state
+			.current_attempt(&queue_name, &item_id)
+			.is_some_and(|attempt| {
+				state.state.queues[&queue_name].state.items[&item_id].child_task_id
+					== Some(attempt.item_task)
+					&& attempt
+						.participants
+						.get(participant)
+						.is_some_and(|seat| seat.task == task.id)
+			}) {
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
 	let item_already_terminal = state
 		.runtime
 		.queues
@@ -6898,21 +7939,42 @@ async fn settle_in_tx_inner(
 		.queues
 		.get(&queue_name)
 		.and_then(|q| q.executions.get(&item_id))
-		.is_some_and(|exec| settlement_already_owned(exec.phase, participant_loc.is_some()));
+		.is_some_and(|exec| {
+			exec.held_image_reader.is_some()
+				|| settlement_already_owned(exec.phase, participant_loc.is_some())
+		});
 	if item_already_terminal || skip_callback {
 		waits::clear(tx, task.id).await?;
 		return Ok(());
 	}
 
 	if participant_loc.is_none() {
-		record_item_task_end(store, tx, &mut state, &queue_name, &item_id, task).await?;
+		Box::pin(record_item_task_end(
+			store,
+			tx,
+			&mut state,
+			&queue_name,
+			&item_id,
+			task,
+		))
+		.await?;
 	}
 
 	// The Task waited out the Pod capacity deadline: its item goes back to the
 	// queue as "capacity" without counting an attempt or tripping the circuit
 	// breaker, and its next dispatch works on a fresh Task (#1503 decision 11).
-	if task.status != TaskStatus::Cancelled && waits::take_returned(tx, task.id).await? {
-		return_item_for_capacity_in_tx(
+	let row = &state.state.queues[&queue_name].state.items[&item_id];
+	let may_return = row.child_task_id.is_some()
+		&& (row.status == QueueItemStatus::Running
+			|| state
+				.state
+				.current_attempt(&queue_name, &item_id)
+				.is_some_and(|a| a.can_return_delivery_capacity(row, Some(task.id))));
+	if task.status != TaskStatus::Cancelled
+		&& waits::take_returned(tx, task.id).await?
+		&& may_return
+	{
+		Box::pin(return_item_for_capacity_in_tx(
 			store,
 			tx,
 			&mut state,
@@ -6920,7 +7982,7 @@ async fn settle_in_tx_inner(
 			&queue_name,
 			&item_id,
 			task.id,
-		)
+		))
 		.await?;
 		return Ok(());
 	}
@@ -6940,7 +8002,33 @@ async fn settle_in_tx_inner(
 			return Ok(());
 		}
 		state.runtime.last_change_at = Some(Utc::now());
-		let outcome = classify_outcome(completion);
+		let mut outcome = classify_outcome(completion);
+		if let Some(
+			signal @ ExternalAgentSignal::AllowanceExhausted {
+				profile, reason, ..
+			},
+		) = completion.external_agent_signal.as_ref()
+			&& signal.recovery() != SignalRecovery::Reconcile
+			&& let Some(run_id) = state
+				.runtime
+				.queues
+				.get(&queue_name)
+				.and_then(|q| q.executions.get(&item_id))
+				.and_then(|e| e.participants.get(&participant_name))
+				.and_then(|p| p.run)
+		{
+			match RunInput::read_run(&mut **tx, run_id).await {
+				Ok(run) => {
+					if let Some(typed) =
+						allowance_outage_outcome(profile.clone(), &run.state, reason.clone())
+					{
+						outcome = typed;
+					}
+				}
+				Err(Error::NotFound(_)) => {}
+				Err(err) => return Err(err),
+			}
+		}
 
 		if completion.failed() {
 			let cancelled = task.status == TaskStatus::Cancelled
@@ -6949,7 +8037,7 @@ async fn settle_in_tx_inner(
 					.as_deref()
 					.is_some_and(|r| r.to_ascii_lowercase().contains("cancel"));
 			if cancelled {
-				cancel_item_in_tx(
+				Box::pin(cancel_item_in_tx(
 					store,
 					tx,
 					&mut state,
@@ -6957,7 +8045,7 @@ async fn settle_in_tx_inner(
 					&queue_name,
 					&item_id,
 					"Item Participant task was cancelled.",
-				)
+				))
 				.await?;
 			} else {
 				match outcome {
@@ -7000,7 +8088,7 @@ async fn settle_in_tx_inner(
 								});
 							}
 						} else {
-							fail_item_in_tx(
+							Box::pin(fail_item_in_tx(
 								store,
 								tx,
 								&mut state,
@@ -7011,7 +8099,7 @@ async fn settle_in_tx_inner(
 									"Item failed after {part_attempts} attempts at {participant_name}: {error}"
 								),
 								false,
-							)
+							))
 							.await?;
 						}
 					}
@@ -7025,7 +8113,7 @@ async fn settle_in_tx_inner(
 							.and_then(|q| q.executions.get(&item_id))
 							.and_then(|e| e.participants.get(&participant_name))
 							.and_then(|p| p.run);
-						let opened = open_acp_profile_hold_in_tx(
+						let opened = Box::pin(open_acp_profile_hold_in_tx(
 							store,
 							tx,
 							&mut state,
@@ -7035,7 +8123,7 @@ async fn settle_in_tx_inner(
 							Some(&participant_name),
 							participant_run,
 							&acp,
-						)
+						))
 						.await?;
 						match opened {
 							ProfileHoldOpening::Held(hold) => {
@@ -7082,7 +8170,7 @@ async fn settle_in_tx_inner(
 								.await?;
 							}
 							ProfileHoldOpening::Declined { reason } => {
-								end_failed_item_in_tx(
+								Box::pin(end_failed_item_in_tx(
 									store,
 									tx,
 									&mut state,
@@ -7092,7 +8180,7 @@ async fn settle_in_tx_inner(
 									JournalOutcome::Refused(reason.clone()),
 									&reason,
 									false,
-								)
+								))
 								.await?;
 							}
 						}
@@ -7176,7 +8264,9 @@ async fn settle_in_tx_inner(
 										item: item_id.to_string(),
 									}
 									.into(),
-									NoticeText::unrecorded(reason.to_string()),
+									NoticeText::unrecorded(reason.to_string()).with_producers(
+										item_authors(&state, &queue_name, &item_id),
+									),
 								],
 								format!(
 									"{}reconcile:{}",
@@ -7189,7 +8279,7 @@ async fn settle_in_tx_inner(
 						}
 					}
 					ItemOutcome::LogicalFailure { error } => {
-						fail_item_in_tx(
+						Box::pin(fail_item_in_tx(
 							store,
 							tx,
 							&mut state,
@@ -7198,11 +8288,11 @@ async fn settle_in_tx_inner(
 							&item_id,
 							&error,
 							false,
-						)
+						))
 						.await?;
 					}
 					ItemOutcome::Refused { reason } => {
-						end_failed_item_in_tx(
+						Box::pin(end_failed_item_in_tx(
 							store,
 							tx,
 							&mut state,
@@ -7212,7 +8302,7 @@ async fn settle_in_tx_inner(
 							JournalOutcome::Refused(reason.clone()),
 							&reason,
 							false,
-						)
+						))
 						.await?;
 					}
 					ItemOutcome::Completed { .. } => {}
@@ -7254,6 +8344,17 @@ async fn settle_in_tx_inner(
 					part_update = Some((ItemParticipantStatus::RetryPending, None));
 				} else if let Some(status) = status_without_host_return(&exec_ro, &participant_name)
 				{
+					if status == ItemParticipantStatus::Completed
+						&& let Some(queue) = state.runtime.queues.get_mut(&queue_name)
+					{
+						let source = exec_ro
+							.participants
+							.get(&participant_name)
+							.and_then(ItemParticipant::source);
+						queue.update_progress(&item_id, |prog| {
+							prog.record_closing_words(source, &participant_name, &completion.text);
+						});
+					}
 					let wait_reason = (status != ItemParticipantStatus::Completed)
 						.then(|| {
 							exec_ro
@@ -7423,7 +8524,9 @@ async fn settle_in_tx_inner(
 														}
 													}
 												}
-												if let Some((back_q, back_entries)) = back_target {
+												let mut submitted = pass_res.returned_links.is_some()
+                                                    || pinned_doc.exit_points.contains(&participant_name);
+                                                if let Some((back_q, back_entries)) = back_target {
 													// Forward pieces of the same Pass wait for
 													// the Goal judgment and Fold.
 													let mut forward = outside;
@@ -7443,9 +8546,11 @@ async fn settle_in_tx_inner(
 															),
 														});
 													if !forward.is_empty() {
+                                                    submitted = true;
 														prog.held_outside.stage_outputs(forward);
 													}
 												} else if !outside.is_empty() {
+                                                    submitted = true;
 													prog.held_outside.stage_outputs(outside);
 												}
 												prog.last_exit_participant =
@@ -7456,7 +8561,8 @@ async fn settle_in_tx_inner(
 													&participant_name,
 													completion.text.clone(),
 												);
-												push_progress_event(
+												if submitted { prog.record_submission(&participant_name); }
+                                                push_progress_event(
 													prog,
 													"host_return",
 													Some(participant_name.clone()),
@@ -7510,7 +8616,8 @@ async fn settle_in_tx_inner(
 													&participant_name,
 													completion.text.clone(),
 												);
-												push_progress_event(
+												prog.record_submission(&participant_name);
+                                                push_progress_event(
 													prog,
 													"host_return",
 													Some(participant_name.clone()),
@@ -7595,7 +8702,7 @@ async fn settle_in_tx_inner(
 			}
 
 			if let Some(err) = host_return_error {
-				fail_item_in_tx(
+				Box::pin(fail_item_in_tx(
 					store,
 					tx,
 					&mut state,
@@ -7604,12 +8711,18 @@ async fn settle_in_tx_inner(
 					&item_id,
 					&err,
 					false,
-				)
+				))
 				.await?;
 			}
 		}
 
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		Box::pin(maybe_finish_card_in_tx(
+			store,
+			tx,
+			root_thread_id,
+			&mut state,
+		))
+		.await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -7617,59 +8730,130 @@ async fn settle_in_tx_inner(
 
 	// Case B: The Item Task (`child_task_id`) itself completed or failed (via Judge/Fold/Cancel).
 	let mut outcome = classify_outcome(completion);
+	if let Some(
+		signal @ ExternalAgentSignal::AllowanceExhausted {
+			profile, reason, ..
+		},
+	) = completion.external_agent_signal.as_ref()
+		&& signal.recovery() != SignalRecovery::Reconcile
+	{
+		match latest_run_for_task(&mut **tx, task.id).await {
+			Ok(Some(run)) => {
+				if let Some(typed) =
+					allowance_outage_outcome(profile.clone(), &run.state, reason.clone())
+				{
+					outcome = typed;
+				}
+			}
+			Ok(None) | Err(Error::NotFound(_)) => {}
+			Err(err) => return Err(err),
+		}
+	}
 	let sampled = pilot::sampled(&state, &queue_name, &item_id);
 	state.runtime.last_change_at = Some(chrono::Utc::now());
 
-	// Legacy fallback if this Item had no `ItemExecution` record yet.
-	let has_execution = state
+	// Older items have no execution. Only an execution takes the immediate
+	// cancellation path, before checking the stream or recording settlement.
+	let execution_queue = state
 		.runtime
 		.queues
 		.get(&queue_name)
-		.is_some_and(|q| q.executions.contains_key(&item_id));
-	if !has_execution {
-		let held_before = held_items(&state, &queue_name);
-		if state.stream.is_none() {
-			return Err(Error::Internal("Missing Subnode stream".into()));
-		}
-		if !state
-			.state
-			.queues
-			.get(&queue_name)
-			.and_then(|q| q.state.items.get(&item_id))
-			.is_some_and(|i| {
-				i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
-			}) {
-			waits::clear(tx, task.id).await?;
-			return Ok(());
-		}
-		if matches!(
-			outcome,
-			ItemOutcome::AcpSignInRequired { .. }
-				| ItemOutcome::AcpApiKeyRequired { .. }
-				| ItemOutcome::AcpAllowanceExhausted { .. }
-		) {
-			let opened = open_acp_profile_hold_in_tx(
-				store,
-				tx,
-				&mut state,
-				root_thread_id,
-				&queue_name,
-				&item_id,
-				None,
-				None,
-				&outcome,
-			)
-			.await?;
-			outcome = match opened {
-				ProfileHoldOpening::Held(_) => {
-					persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
-					waits::clear(tx, task.id).await?;
-					return Ok(());
-				}
-				ProfileHoldOpening::Renewed => credentials_renewed(),
-				ProfileHoldOpening::Declined { reason } => ItemOutcome::Refused { reason },
-			};
-		}
+		.filter(|queue| queue.executions.contains_key(&item_id));
+	if execution_queue.is_some()
+		&& (task.status == TaskStatus::Cancelled
+			|| completion
+				.harness_failure
+				.as_deref()
+				.is_some_and(|r| r.to_ascii_lowercase().contains("cancel")))
+	{
+		Box::pin(cancel_item_in_tx(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&item_id,
+			"Work Queue Item task was cancelled.",
+		))
+		.await?;
+		Box::pin(maybe_finish_card_in_tx(
+			store,
+			tx,
+			root_thread_id,
+			&mut state,
+		))
+		.await?;
+		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
+
+	let held_before = held_items(&state, &queue_name);
+	let execution = execution_queue.map(|queue| {
+		let item = queue.state.items.get(&item_id);
+		let wave = item.map(|item| item.wave.clone()).unwrap_or_default();
+		let entry = item.map(|item| item.entry.clone()).unwrap_or_default();
+		let waiter = queue
+			.wave_waiters
+			.get(&wave)
+			.cloned()
+			.unwrap_or_else(|| queue.waiter.clone());
+		let (conflict, failure) = match &outcome {
+			ItemOutcome::Completed { fold_conflict, .. } => (fold_conflict.clone(), None),
+			ItemOutcome::AcpSignInRequired { .. } => {
+				(None, Some("External Agent requires sign-in.".into()))
+			}
+			ItemOutcome::LogicalFailure { error }
+			| ItemOutcome::TransientFailure { error }
+			| ItemOutcome::AcpApiKeyRequired { reason: error, .. }
+			| ItemOutcome::AcpAllowanceExhausted { reason: error, .. }
+			| ItemOutcome::Refused { reason: error }
+			| ItemOutcome::AcpNeedsReconciliation { detail: error, .. } => (None, Some(error.clone())),
+		};
+		(wave, waiter, entry, conflict, failure)
+	});
+	if state.stream.is_none() {
+		return Err(Error::Internal("Missing Subnode stream".into()));
+	}
+	if !state
+		.state
+		.queues
+		.get(&queue_name)
+		.and_then(|q| q.state.items.get(&item_id))
+		.is_some_and(|i| i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id))
+	{
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
+	if matches!(
+		outcome,
+		ItemOutcome::AcpSignInRequired { .. }
+			| ItemOutcome::AcpApiKeyRequired { .. }
+			| ItemOutcome::AcpAllowanceExhausted { .. }
+	) {
+		let opened = Box::pin(open_acp_profile_hold_in_tx(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&item_id,
+			None,
+			None,
+			&outcome,
+		))
+		.await?;
+		outcome = match opened {
+			ProfileHoldOpening::Held(_) => {
+				persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+				waits::clear(tx, task.id).await?;
+				return Ok(());
+			}
+			ProfileHoldOpening::Renewed => credentials_renewed(),
+			ProfileHoldOpening::Declined { reason } => ItemOutcome::Refused { reason },
+		};
+	}
+	let decision = {
 		let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
 		let prior_trips = state.state.queues[&queue_name].state.circuit_breaker.trips;
 		let settled = JournalOutcome::from(outcome.clone());
@@ -7688,16 +8872,23 @@ async fn settle_in_tx_inner(
 			.await?;
 		state.runtime.last_change_at = state.state.last_change_at;
 		sync_queue(&mut state, &queue_name)?;
-		let decision = {
-			let queue_rt = &state.runtime.queues[&queue_name];
-			settlement_effects(
-				&queue_rt.state,
-				&item_id,
-				&settled,
-				prior_hold.as_ref(),
-				prior_trips,
-			)
-		};
+		let queue_rt = &state.runtime.queues[&queue_name];
+		settlement_effects(
+			&queue_rt.state,
+			&item_id,
+			&settled,
+			prior_hold.as_ref(),
+			prior_trips,
+		)
+	};
+
+	let source = WaveSource {
+		root_thread_id,
+		queue_name: &queue_name,
+		item_id: &item_id,
+		task_id: task.id,
+	};
+	let Some((wave, waiter, entry_primary, conflict_msg, fail_msg)) = execution else {
 		let (pilot_status, pilot_detail) = match &outcome {
 			ItemOutcome::Completed {
 				fold_conflict: None,
@@ -7742,20 +8933,19 @@ async fn settle_in_tx_inner(
 		if decision.breaker_held {
 			notify_breaker_hold(store, tx, &state, root_thread_id, &queue_name).await?;
 		}
-		let mut waves = Vec::new();
-		if let Some(manifest) = decision.wave_completed {
-			waves.push((item_id, manifest));
-		}
-		let mut seen_waves = BTreeSet::new();
-		for (w_item_id, manifest) in &waves {
+		let reported_wave = decision
+			.wave_completed
+			.as_ref()
+			.map(|manifest| manifest.wave.as_str());
+		if let Some(manifest) = &decision.wave_completed {
 			let queue_rt = &state.runtime.queues[&queue_name];
-			let item = &queue_rt.state.items[w_item_id];
+			let item = &queue_rt.state.items[&item_id];
 			let w_waiter = queue_rt
 				.wave_waiters
 				.get(&item.wave)
 				.cloned()
 				.unwrap_or_else(|| queue_rt.waiter.clone());
-			if state.runtime.work.holds_item(&item.entry, w_item_id) {
+			if state.runtime.work.holds_item(&item.entry, &item_id) {
 				let tenant = &state
 					.stream
 					.as_ref()
@@ -7766,7 +8956,7 @@ async fn settle_in_tx_inner(
 						&mut **tx, tenant,
 					)
 					.await?;
-				let mut content = manifest_content(manifest)?;
+				let mut content = manifest_content(&state, manifest)?;
 				if item.status == QueueItemStatus::Completed
 					&& let Some(pass) = &item.pass
 				{
@@ -7780,14 +8970,14 @@ async fn settle_in_tx_inner(
 					.map_err(|e| {
 						Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
 					})?;
-				state.runtime.work.drop_bound_item(w_item_id);
+				state.runtime.work.drop_bound_item(&item_id);
 				if state.stream.is_some()
-					&& state.state.work.holds_item(&item.entry, w_item_id)
+					&& state.state.work.holds_item(&item.entry, &item_id)
 					&& state
 						.state
 						.queues
 						.get(&queue_name)
-						.and_then(|q| q.state.items.get(w_item_id))
+						.and_then(|q| q.state.items.get(&item_id))
 						.is_some_and(|row| row.status.is_terminal())
 				{
 					let _ = state
@@ -7795,281 +8985,62 @@ async fn settle_in_tx_inner(
 							&mut **tx,
 							JournalChange::QueueDelivered {
 								queue: queue_name.clone(),
-								item: w_item_id.clone(),
+								item: item_id.clone(),
 								content: content.clone(),
 								max_rounds: u64::from(max_rounds),
 							},
-							format!("queue-delivered:{queue_name}:{w_item_id}"),
+							format!("queue-delivered:{queue_name}:{item_id}"),
 						)
 						.await?;
 				}
-				let pass_producer = item_producer_run(&state, &queue_name, w_item_id);
-				for link in pass.destinations.keys() {
-					let thread = *state
-						.runtime
-						.links
-						.get(link)
-						.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-					let pass_key =
-						format!("queue-pass:{root_thread_id}:{queue_name}:{w_item_id}:{thread}");
-					Message::publish_message(
-						&mut **tx,
-						NewMessage {
-							thread,
-							sender: "system",
-							content: &render_texts(&content),
-							key: Some(&pass_key),
-							publisher: pass_producer
-								.map_or(Publisher::System, Publisher::SystemRelay),
-							cause: state.cause(),
-						},
-						teams::card_link_audience(thread),
-					)
-					.await?;
-				}
-				for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
-					let thread = *state
-						.runtime
-						.links
-						.get(&stop.thread)
-						.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-					let stopped = stop.notice();
-					let notice = stopped.notice().render();
-					let key =
-						format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{w_item_id}:{i}");
-					Message::publish_message(
-						&mut **tx,
-						NewMessage {
-							thread,
-							sender: "system",
-							content: &notice,
-							key: Some(&key),
-							publisher: Publisher::System,
-							cause: state.cause(),
-						},
-						teams::card_link_audience(thread),
-					)
-					.await?;
-					if let Some(conductor) = state.runtime.conductor {
-						notify_run_caused(
-							store,
-							tx,
-							conductor,
-							&[stopped.into()],
-							format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
-							state.cause(),
-						)
-						.await?;
-					}
-				}
-				let _ = enqueue_pass_notices(
+				Box::pin(publish_wave_pass(
+					store, tx, &mut state, source, &content, pass,
+				))
+				.await?;
+			} else {
+				Box::pin(deliver_manifest_in(
 					store,
 					tx,
-					&mut state,
-					&pass.notices,
-					task.id,
-					None,
-					None,
-					&[],
-				)
+					&state,
+					w_waiter.as_deref(),
+					manifest,
+				))
 				.await?;
-				outbox::deliver_or_defer_pass_notices(
-					store,
-					tx,
-					&mut state,
-					root_thread_id,
-					&queue_name,
-					w_item_id,
-					pass.notices,
-				)
-				.await?;
-				if seen_waves.insert(manifest.wave.clone()) {
-					store
-						.event(
-							tx,
-							Some(root_thread_id),
-							"work_queue.wave_completed",
-							json!(manifest),
-						)
-						.await?;
-				}
-			} else if seen_waves.insert(manifest.wave.clone()) {
-				deliver_manifest_in(store, tx, &state, w_waiter.as_deref(), manifest).await?;
-				store
-					.event(
-						tx,
-						Some(root_thread_id),
-						"work_queue.wave_completed",
-						json!(manifest),
-					)
-					.await?;
 			}
+			store
+				.event(
+					tx,
+					Some(root_thread_id),
+					"work_queue.wave_completed",
+					json!(manifest),
+				)
+				.await?;
 		}
 		let released = released_failures(&state, &queue_name, &held_before);
-		let reported_waves: Vec<&str> = seen_waves.iter().map(String::as_str).collect();
-		finalize_items(
+		Box::pin(finalize_items(
 			store,
 			tx,
 			&mut state,
 			root_thread_id,
 			&queue_name,
 			&released,
-			&reported_waves,
-		)
+			reported_wave.as_slice(),
+		))
 		.await?;
-		teams::complete_draining_members(store, tx, &mut state).await?;
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
-		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
-		waits::clear(tx, task.id).await?;
-		return Ok(());
-	}
-
-	let cancelled = task.status == TaskStatus::Cancelled
-		|| completion
-			.harness_failure
-			.as_deref()
-			.is_some_and(|r| r.to_ascii_lowercase().contains("cancel"));
-	if cancelled {
-		cancel_item_in_tx(
+		Box::pin(teams::complete_draining_members(store, tx, &mut state)).await?;
+		Box::pin(maybe_finish_card_in_tx(
 			store,
 			tx,
-			&mut state,
 			root_thread_id,
-			&queue_name,
-			&item_id,
-			"Work Queue Item task was cancelled.",
-		)
+			&mut state,
+		))
 		.await?;
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());
-	}
+	};
 
-	let held_before = held_items(&state, &queue_name);
-	let wave = state
-		.runtime
-		.queues
-		.get(&queue_name)
-		.and_then(|q| q.state.items.get(&item_id))
-		.map(|i| i.wave.clone())
-		.unwrap_or_default();
-	let (decision, waiter, cross_queue, held_outside, pinned_doc, entry_primary, had_fold_conflict) = {
-		let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
-			Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
-		})?;
-		let entry_primary = queue_rt
-			.state
-			.items
-			.get(&item_id)
-			.map(|i| i.entry.clone())
-			.unwrap_or_default();
-		let waiter = queue_rt
-			.wave_waiters
-			.get(&wave)
-			.cloned()
-			.unwrap_or_else(|| queue_rt.waiter.clone());
-
-		let mut conflict_msg: Option<String> = None;
-		let mut fail_msg: Option<String> = None;
-		match &outcome {
-			ItemOutcome::Completed {
-				fold_conflict: Some(conflict),
-				..
-			} => {
-				conflict_msg = Some(conflict.clone());
-			}
-			ItemOutcome::Completed {
-				fold_conflict: None,
-				..
-			} => {}
-			ItemOutcome::LogicalFailure { error } | ItemOutcome::TransientFailure { error } => {
-				fail_msg = Some(error.clone());
-			}
-			ItemOutcome::AcpSignInRequired { .. } => {
-				fail_msg = Some("External Agent requires sign-in.".into());
-			}
-			ItemOutcome::AcpApiKeyRequired { reason, .. } | ItemOutcome::Refused { reason } => {
-				fail_msg = Some(reason.clone());
-			}
-			ItemOutcome::AcpAllowanceExhausted { reason, .. } => {
-				fail_msg = Some(reason.clone());
-			}
-			ItemOutcome::AcpNeedsReconciliation { detail, .. } => {
-				fail_msg = Some(detail.clone());
-			}
-		}
-
-		if state.stream.is_none() {
-			return Err(Error::Internal("Missing Subnode stream".into()));
-		}
-		if !state
-			.state
-			.queues
-			.get(&queue_name)
-			.and_then(|q| q.state.items.get(&item_id))
-			.is_some_and(|i| {
-				i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
-			}) {
-			waits::clear(tx, task.id).await?;
-			return Ok(());
-		}
-		if matches!(
-			outcome,
-			ItemOutcome::AcpSignInRequired { .. }
-				| ItemOutcome::AcpApiKeyRequired { .. }
-				| ItemOutcome::AcpAllowanceExhausted { .. }
-		) {
-			let opened = open_acp_profile_hold_in_tx(
-				store,
-				tx,
-				&mut state,
-				root_thread_id,
-				&queue_name,
-				&item_id,
-				None,
-				None,
-				&outcome,
-			)
-			.await?;
-			outcome = match opened {
-				ProfileHoldOpening::Held(_) => {
-					persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
-					waits::clear(tx, task.id).await?;
-					return Ok(());
-				}
-				ProfileHoldOpening::Renewed => credentials_renewed(),
-				ProfileHoldOpening::Declined { reason } => ItemOutcome::Refused { reason },
-			};
-		}
-		let decision = {
-			let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
-			let prior_trips = state.state.queues[&queue_name].state.circuit_breaker.trips;
-			let settled = JournalOutcome::from(outcome.clone());
-			state
-				.change_in(
-					store,
-					&mut **tx,
-					JournalChange::Settled {
-						queue: queue_name.clone(),
-						item: item_id.clone(),
-						task: task.id,
-						outcome: settled.clone(),
-					},
-					format!("settled:{}", task.id),
-				)
-				.await?;
-			state.runtime.last_change_at = state.state.last_change_at;
-			sync_queue(&mut state, &queue_name)?;
-			let queue_rt = &state.runtime.queues[&queue_name];
-			settlement_effects(
-				&queue_rt.state,
-				&item_id,
-				&settled,
-				prior_hold.as_ref(),
-				prior_trips,
-			)
-		};
+	let (cross_queue, held_outside, pinned_doc, had_fold_conflict) = {
 		store
 			.event(
 				tx,
@@ -8137,7 +9108,8 @@ async fn settle_in_tx_inner(
 		let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
 			Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
 		})?;
-		let pinned_doc = queue_rt.executions[&item_id]
+		let exec_snapshot = queue_rt.executions[&item_id].clone();
+		let pinned_doc = exec_snapshot
 			.pinned_document()
 			.unwrap_or(&state.document)
 			.clone();
@@ -8176,7 +9148,7 @@ async fn settle_in_tx_inner(
 				} else {
 					prog.initial_work = None;
 					push_progress_event(prog, "complete", None, None, None, None, None, None);
-					deliveries::label(prog);
+					deliveries::label(&exec_snapshot, prog);
 					(
 						prog.pending_cross_queue.take(),
 						std::mem::take(&mut prog.held_outside),
@@ -8186,12 +9158,9 @@ async fn settle_in_tx_inner(
 			.unwrap_or_default();
 
 		(
-			decision,
-			waiter,
 			cross_queue,
 			held_outside,
 			pinned_doc,
-			entry_primary,
 			conflict_msg.or(fail_msg),
 		)
 	};
@@ -8234,7 +9203,7 @@ async fn settle_in_tx_inner(
 				.await?;
 		}
 		if !decision.held {
-			missing_result(
+			Box::pin(missing_result(
 				store,
 				tx,
 				&mut state,
@@ -8242,11 +9211,11 @@ async fn settle_in_tx_inner(
 				&queue_name,
 				&item_id,
 				&err,
-			)
+			))
 			.await?;
 		}
 		let released = released_failures(&state, &queue_name, &held_before);
-		finalize_items(
+		Box::pin(finalize_items(
 			store,
 			tx,
 			&mut state,
@@ -8254,9 +9223,15 @@ async fn settle_in_tx_inner(
 			&queue_name,
 			&released,
 			&[wave.as_str()],
-		)
+		))
 		.await?;
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		Box::pin(maybe_finish_card_in_tx(
+			store,
+			tx,
+			root_thread_id,
+			&mut state,
+		))
+		.await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -8336,7 +9311,7 @@ async fn settle_in_tx_inner(
 				.await?;
 			let item = state.runtime.queues[&queue_name].state.items[&item_id].clone();
 			let mut content = if completion.text.trim().is_empty() {
-				let mut content = manifest_content(manifest)?;
+				let mut content = manifest_content(&state, manifest)?;
 				content.extend(completion.report_delivery());
 				content
 			} else {
@@ -8377,84 +9352,7 @@ async fn settle_in_tx_inner(
 					)
 					.await?;
 			}
-			let pass_producer = item_producer_run(&state, &queue_name, &item_id);
-			for link in pass.destinations.keys() {
-				let thread = *state
-					.runtime
-					.links
-					.get(link)
-					.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-				let pass_key =
-					format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}");
-				Message::publish_message(
-					&mut **tx,
-					NewMessage {
-						thread,
-						sender: "system",
-						content: &render_texts(&content),
-						key: Some(&pass_key),
-						publisher: pass_producer.map_or(Publisher::System, Publisher::SystemRelay),
-						cause: state.cause(),
-					},
-					teams::card_link_audience(thread),
-				)
-				.await?;
-			}
-			for (i, stop) in pass.ceilings_reached.into_iter().enumerate() {
-				let thread = *state
-					.runtime
-					.links
-					.get(&stop.thread)
-					.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
-				let stopped = stop.notice();
-				let notice = stopped.notice().render();
-				let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
-				Message::publish_message(
-					&mut **tx,
-					NewMessage {
-						thread,
-						sender: "system",
-						content: &notice,
-						key: Some(&key),
-						publisher: Publisher::System,
-						cause: state.cause(),
-					},
-					teams::card_link_audience(thread),
-				)
-				.await?;
-				if let Some(conductor) = state.runtime.conductor {
-					notify_run_caused(
-						store,
-						tx,
-						conductor,
-						&[stopped.into()],
-						format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
-						state.cause(),
-					)
-					.await?;
-				}
-			}
-			let _ = enqueue_pass_notices(
-				store,
-				tx,
-				&mut state,
-				&pass.notices,
-				task.id,
-				None,
-				None,
-				&[],
-			)
-			.await?;
-			outbox::deliver_or_defer_pass_notices(
-				store,
-				tx,
-				&mut state,
-				root_thread_id,
-				&queue_name,
-				&item_id,
-				pass.notices,
-			)
-			.await?;
+			publish_wave_pass(store, tx, &mut state, source, &content, pass).await?;
 		} else {
 			state.runtime.work.drop_bound_item(&item_id);
 			deliver_manifest_in(store, tx, &state, waiter.as_deref(), manifest).await?;
@@ -8494,14 +9392,40 @@ async fn settle_in_tx_inner(
 	Ok(())
 }
 
-fn manifest_content(manifest: &AggregatedManifest) -> Result<Vec<NoticeText>> {
+/// A summary or failure may combine several seats' prose. The Journal keeps
+/// every Run of this attempt, even after the seat got a replacement. Include
+/// pinned sources too, since a migrated item can keep earlier results.
+fn item_authors(state: &Saved, queue: &str, item: &str) -> BTreeSet<Uuid> {
+	let mut runs = BTreeSet::new();
+	if let Some(attempt) = state.state.current_attempt(queue, item) {
+		runs.extend(attempt.runs.keys().copied());
+	}
+	if let Some(exec) = state
+		.runtime
+		.queues
+		.get(queue)
+		.and_then(|q| q.executions.get(item))
+	{
+		runs.extend(exec.output_sources.values().map(|source| source.run));
+		runs.extend(exec.participants.values().filter_map(|seat| seat.run));
+		runs.extend(exec.readings.iter().map(|reading| reading.origin.run));
+		runs.extend(exec.routed_replies.values().filter_map(|reply| reply.run));
+	}
+	runs
+}
+
+fn manifest_content(state: &Saved, manifest: &AggregatedManifest) -> Result<Vec<NoticeText>> {
+	let runs = manifest
+		.items
+		.iter()
+		.flat_map(|entry| item_authors(state, &manifest.queue, &entry.item_id));
 	Ok(vec![
 		QueueNotice::WaveSettled {
 			queue: manifest.queue.to_string(),
 			wave: manifest.wave.to_string(),
 		}
 		.into(),
-		NoticeText::unrecorded(serde_json::to_string_pretty(manifest)?),
+		NoticeText::unrecorded(serde_json::to_string_pretty(manifest)?).with_producers(runs),
 	])
 }
 
@@ -8538,7 +9462,7 @@ async fn deliver_manifest_in(
 	let Some(run_id) = target_run else {
 		return Ok(());
 	};
-	let content = manifest_content(manifest)?;
+	let content = manifest_content(state, manifest)?;
 	let key = format!(
 		"{}{}:wq:{}:{}",
 		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -8603,7 +9527,7 @@ async fn notify_run_if_open(
 			sender: "system",
 			content,
 			key: Some(&key),
-			publisher: Publisher::System,
+			publisher: Publisher::notice(texts, None),
 			cause,
 		},
 		Audience::Run(run_id),
@@ -8718,13 +9642,41 @@ pub(crate) async fn deliver_notice_in(
 			sender: "system",
 			content,
 			key: Some(&key),
-			publisher: producer.map_or(Publisher::System, Publisher::SystemRelay),
+			publisher: Publisher::notice(texts, producer),
 			cause,
 		},
 		Audience::Run(run_id),
 	)
 	.await?;
 	admit_notice_message(store, tx, run_id, &message, &key).await
+}
+
+/// Leave a notice for `conductor`, whose Run takes no more input, on its Thread. The
+/// Run keeps its ID when a person resumes or reopens its Task, and reads the notice then.
+pub(super) async fn leave_notice_in(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	conductor: &Run,
+	texts: &[NoticeText],
+	key: &str,
+	producer: Option<Uuid>,
+	cause: Option<(i64, &str, Uuid)>,
+) -> Result<()> {
+	let thread = notice_thread(&mut *tx, store.deployment.as_str(), conductor).await?;
+	Message::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread,
+			sender: "system",
+			content: &render_texts(texts),
+			key: Some(key),
+			publisher: Publisher::notice(texts, producer),
+			cause,
+		},
+		Audience::Run(conductor.id),
+	)
+	.await?;
+	Ok(())
 }
 
 /// Admit a stored notice to the input ledger of `run_id`. A second call changes nothing.
@@ -8853,6 +9805,7 @@ async fn prepare_node_deliveries(
 }
 
 async fn dispatch_node(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	creator: &Run,
 	card: Uuid,
@@ -8872,7 +9825,7 @@ async fn dispatch_node(
 		));
 	};
 	let metadata = creator.metadata();
-	let open = super::super::DeliveryGuard::begin(f, &metadata);
+	let open = super::super::DeliveryGuard::begin(outside, f, &metadata);
 	let guard = during_pass(evaluating, open).await?;
 	let result = async {
 		let authority = guard
@@ -8880,6 +9833,7 @@ async fn dispatch_node(
 			.ok_or_else(|| Error::Internal("a dispatch guard holds no local authority".into()))?;
 		authority
 			.delegate_selected(
+				outside,
 				f,
 				creator,
 				task,
@@ -8888,30 +9842,34 @@ async fn dispatch_node(
 				model.as_ref(),
 			)
 			.await?;
-		// The peer call released the lease. Only acknowledge the same grant
+		// The peer call held no transaction. Only acknowledge the same grant
 		// in a fresh Journal view, leaving concurrent deliveries intact.
-		let mut slot = authority.access.write().await;
-		let access = slot.active_mut()?;
-		if teams::lock_open_root(access, card).await?
-			&& let Some(mut state) = super::saved(access, card).await?
-			&& let Some(PendingNode::Dispatch { task: id, .. }) =
-				state.runtime.pending_nodes.get(&key)
-			&& *id == task
-		{
-			deliveries::acknowledge_node(&mut state.runtime, &key, task);
-			state.persist_in(&mut **access.tx, card).await?;
-			state
-				.change(
-					&mut **access.tx,
-					JournalChange::NodeDelivery {
-						key,
-						delivery: None,
-					},
-					format!("queue-node-ack:{task}"),
-				)
-				.await?;
+		let mut phase = authority.phase(outside).await?;
+		let acknowledged = async {
+			let access: &mut Access = &mut phase;
+			if teams::lock_open_root(access, card).await?
+				&& let Some(mut state) = super::saved(access, card).await?
+				&& let Some(PendingNode::Dispatch { task: id, .. }) =
+					state.runtime.pending_nodes.get(&key)
+				&& *id == task
+			{
+				deliveries::acknowledge_node(&mut state.runtime, &key, task);
+				state.persist_in(&mut **access.tx, card).await?;
+				state
+					.change(
+						&mut **access.tx,
+						JournalChange::NodeDelivery {
+							key,
+							delivery: None,
+						},
+						format!("queue-node-ack:{task}"),
+					)
+					.await?;
+			}
+			Ok(())
 		}
-		Ok(())
+		.await;
+		phase.finish(acknowledged).await
 	}
 	.await;
 	guard.finish(result).await
@@ -8936,22 +9894,16 @@ async fn dispatch_pending_for_thread_inner(
 	scope: &aidash_application::tenancy::TenancyScope,
 	thread_id: Uuid,
 ) -> Result<()> {
+	outside
+		.require_disposed("work queue dispatch")
+		.map_err(crate::database::limits::refused_after_unconfirmed)?;
 	outside.assert_current_task("work queue dispatch");
 	crate::database::provider_io::require_no_transaction("work queue dispatch");
 	let (card_thread, subnode_creator): (Option<Uuid>, Option<Uuid>) = f
 		.store
 		.pool
 		.scoped_with(outside, scope, async |tx| {
-			let card: Option<Uuid> = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("card_thread_id"))
-					.from(Alias::new("threads"))
-					.and_where(Expr::col("id").eq(Expr::value(thread_id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?
-			.flatten();
+			let card = super::requests::parent_card(&mut **tx, thread_id).await?;
 			let creator = if card.is_some() {
 				native::query_scalar(
 					&Query::select()
@@ -9005,14 +9957,20 @@ async fn with_pass_access<T>(
 	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
 ) -> Result<Option<T>> {
 	let metadata = creator.metadata();
+	let Some(grant) = super::super::grant(outside, store, &metadata).await? else {
+		return Ok(None);
+	};
 	Access::scoped_with_setup(
 		outside,
-		async || {
+		async |opening| {
 			during_pass(
 				evaluating,
-				super::super::access_for_card_pass(store, &metadata, root, deadline),
+				super::super::access_for_card_pass(
+					&opening, store, &metadata, grant, root, deadline,
+				),
 			)
 			.await
+			.map(Some)
 		},
 		work,
 	)
@@ -9049,6 +10007,7 @@ async fn card_pass(
 			async {
 				for (key, delivery) in dispatches {
 					Box::pin(dispatch_node(
+						outside,
 						f,
 						&creator,
 						root_thread_id,
@@ -9075,7 +10034,7 @@ async fn card_pass(
 		}
 		// An earlier delivery may need a busy receiver. The Journal retains
 		// that intent even if another ready item can finish in the meantime.
-		Err(error) if error.has_database_code("55P03") => Err(error),
+		Err(error) if outside.is_usable() && error.has_database_code("55P03") => Err(error),
 		Err(error) => return Err(error),
 	};
 	Box::pin(judge::drive_settlement(
@@ -9098,7 +10057,7 @@ async fn subnode_pass_once(
 	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<Option<(Run, BTreeMap<String, PendingNode>, bool)>> {
 	use crate::apps::execution::models::subnode_journal::batch;
-	let creator_run = match f.store.run(scope, creator_run_id).await {
+	let creator_run = match f.store.run(outside, scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(None),
 		Err(e) => return Err(e),
@@ -9127,8 +10086,17 @@ async fn subnode_pass_once(
 				if state.runtime.stopped.is_some() || state.state.stopped.is_some() {
 					return Ok(BTreeMap::new());
 				}
+				park_blocked_deliveries(&f.store, &mut **access.tx, &mut state).await?;
 				let outbox_changed =
 					outbox::reconcile(access, &f.store, root_thread_id, &mut state).await?;
+				let follow_up_changed = follow_up::reconcile(
+					access,
+					f,
+					root_thread_id,
+					&mut state,
+					evaluate_at.unwrap_or_else(Utc::now),
+				)
+				.await?;
 				if let Some(now) = evaluate_at {
 					deliveries::recheck(access, f, &mut retire, &mut state).await?;
 					let tenant = access.identity.tenant.clone();
@@ -9155,7 +10123,7 @@ async fn subnode_pass_once(
 						}
 					}
 				}
-				if outbox_changed || !state.runtime.queues.is_empty() {
+				if outbox_changed || follow_up_changed || !state.runtime.queues.is_empty() {
 					expert::recheck(access, f, &mut state, root_thread_id).await?;
 					// The final RunEnded or delivery can arrive after the last Fold.
 					// Reuse the same notice key on restart and after a late acknowledgement.
@@ -9188,7 +10156,7 @@ async fn subnode_pass_once(
 		Ok(Some(dispatches)) => Ok(dispatches),
 		Err(error) => Err(error),
 	};
-	let dispatches = recipient::retire_bindings(&f.store, retire, result).await?;
+	let dispatches = recipient::retire_bindings(outside, &f.store, retire, result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
 	}
@@ -9215,6 +10183,108 @@ fn active_trees(queue_rt: &WorkQueueRuntime) -> Vec<Uuid> {
 		}
 	}
 	trees
+}
+
+/// Run under the Card lock. A delivery cannot execute another step, even
+/// after Resume. Keep the seat and Task bound until settlement or RunEnded
+/// closes reconciliation. A retry then competes for normal readmission.
+async fn park_blocked_deliveries(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+) -> Result<()> {
+	let policy = outer_edges_policy(store);
+	let mut seats = BTreeMap::new();
+	for (name, q) in &state.state.queues {
+		for (id, row) in &q.state.items {
+			if !policy.may_reconcile_blocked_delivery(row) {
+				continue;
+			}
+			let Some(attempt) = state
+				.state
+				.current_attempt(name, id)
+				.filter(|a| Some(a.item_task) == row.child_task_id && !a.item_task_ended)
+			else {
+				continue;
+			};
+			for (participant, seat) in &attempt.participants {
+				if let Some(run) = seat.run
+					&& !seat.ended && seat.reconciling.is_none()
+					&& attempt
+						.runs
+						.get(&run)
+						.is_some_and(|r| r.task == seat.task && r.is_live())
+				{
+					seats.insert(
+						run,
+						(
+							name.clone(),
+							id.clone(),
+							attempt.attempt,
+							participant.clone(),
+							seat.task,
+						),
+					);
+				}
+			}
+		}
+	}
+	if seats.is_empty() {
+		return Ok(());
+	}
+	// Inspect only durable refusals. A transient wait or an authority pause
+	// must never be mistaken for a blocked outcome.
+	let rows = native::query(
+		&Query::select()
+			.columns([("task_executions", "id"), ("task_executions", "task_id")])
+			.from("task_executions")
+			.inner_join(
+				"run_interventions",
+				Expr::col(("run_interventions", "run_id")).equals(("task_executions", "id")),
+			)
+			.and_where(
+				Expr::col(("task_executions", "id")).is_in(seats.keys().copied().map(Expr::value)),
+			)
+			.and_where(Expr::col(("task_executions", "control")).eq("PAUSED"))
+			.and_where(Expr::col(("task_executions", "phase")).eq("WAITING"))
+			.and_where(Expr::cust(
+				"pending -> 'data' ->> 'reason' = 'failure_delivery'",
+			))
+			.and_where(Expr::col(("run_interventions", "state")).eq("open"))
+			.and_where(Expr::col(("run_interventions", "kind")).eq("repeat_pause"))
+			.order_by(("task_executions", "id"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?;
+	for row in rows {
+		let run: Uuid = row.try_get("id")?;
+		let Some((queue, item, attempt, participant, task)) = seats.remove(&run) else {
+			continue;
+		};
+		if row.try_get::<Uuid>("task_id")? != task {
+			continue;
+		}
+		state
+			.change_in(
+				store,
+				tx,
+				JournalChange::ItemReconciliationOpened {
+					queue: queue.clone(),
+					item,
+					attempt,
+					participant,
+					request: run,
+					reason: format!(
+						"Failure delivery blocked. Check the Home Task and team assignment, then Resume Run {run}."
+					),
+				},
+				format!("failure-delivery-hold:{run}"),
+			)
+			.await?;
+		sync_queue(state, &queue)?;
+	}
+	Ok(())
 }
 
 /// Read what a queue's item Task trees did since the previous pass and move its
@@ -9310,6 +10380,7 @@ fn emit_scale_change(queue: &str, change: ScalingChange) {
 /// Card locks are taken only here, never inside a Profile Coordinator change
 /// (ADR 0252 §6). A Run of its own is activated by the change that wakes it.
 pub(crate) async fn drain_external_agent_profile_wakes(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<()> {
@@ -9332,7 +10403,7 @@ pub(crate) async fn drain_external_agent_profile_wakes(
 
 	let mut after = None;
 	loop {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let due = external_agent_profiles::due_profiles(tx.as_mut(), now, after, PAGE).await?;
 		tx.commit().await?;
 		let Some((due_at, id, _)) = due.last() else {
@@ -9342,14 +10413,14 @@ pub(crate) async fn drain_external_agent_profile_wakes(
 		for (_, id, tenant) in due {
 			report(
 				id,
-				external_agent_profiles::tick(&f.store, &tenant, id, now).await,
+				external_agent_profiles::tick(outside, &f.store, &tenant, id, now).await,
 			);
 		}
 	}
 
 	let mut after = None;
 	loop {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let cards =
 			external_agent_profiles::list_ready_cards(tx.as_mut(), after.as_ref(), PAGE).await?;
 		tx.commit().await?;
@@ -9383,8 +10454,8 @@ async fn drain_card_profile_wakes(
 	use external_agent_profiles::SeenWait;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let creator: Option<Uuid> = {
-		let mut tx = f.store.pool.begin(&scope).await?;
-		let subnode = super::journal::read(&mut *tx, root_thread_id)
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
+		let subnode = super::journal::read(&mut **tx, root_thread_id)
 			.await?
 			.and_then(|s| s.subnode);
 		let creator = match subnode {
@@ -9397,7 +10468,7 @@ async fn drain_card_profile_wakes(
 						.and_where(Expr::col("state").eq("active"))
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_optional(&mut *tx)
+				.scalar_optional(&mut **tx)
 				.await?
 			}
 			None => None,
@@ -9406,7 +10477,7 @@ async fn drain_card_profile_wakes(
 		creator
 	};
 	let Some(creator_run_id) = creator else {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let waits =
 			external_agent_profiles::ready_waits_for_card(tx.as_mut(), tenant, root_thread_id)
 				.await?;
@@ -9415,7 +10486,7 @@ async fn drain_card_profile_wakes(
 		tx.commit().await?;
 		return Ok(());
 	};
-	let creator_run = match f.store.run(&scope, creator_run_id).await {
+	let creator_run = match f.store.run(outside, &scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
 		Err(e) => return Err(e),
@@ -9555,6 +10626,30 @@ async fn drain_card_profile_wakes(
 							dispatch = true;
 						}
 						sync_queue(&mut state, &queue_name)?;
+						if released
+							&& kind == aidash_domain::external_agent::ProfileHoldKind::AllowanceOutage
+							&& f.store.journal_outer_edges_enabled()
+							&& let Some(item_id) = wait.item_id.as_deref()
+							&& let Some(scope) = state
+								.state
+								.queues
+								.get(&queue_name)
+								.and_then(|q| q.state.items.get(item_id))
+								.and_then(|item| item.outage_scope.clone())
+						{
+							release_acp_outage_in_tx(
+								&f.store,
+								&mut **access.tx,
+								&mut state,
+								&queue_name,
+								item_id,
+								scope.attempt,
+								scope.dependency_scope,
+								scope.generation,
+								aidash_domain::topology::work_queue::OutageContinuation::Reset,
+							)
+							.await?;
+						}
 						if let Some(reason) = declined {
 							let mut finished_waves = BTreeSet::new();
 							for item in refused {
@@ -9681,14 +10776,19 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 				evaluate_one(outside, f, &tenant, id, now).await?;
 			}
 			if !more {
-				for (id, tenant, sequence) in
-					Box::pin(outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards)).await?
+				for (id, tenant, sequence) in Box::pin(outbox::legacy_recovery_cards(
+					outside,
+					&f.store,
+					&scope,
+					&seen_cards,
+				))
+				.await?
 				{
 					if evaluate_one(outside, f, &tenant, id, now).await? {
 						outbox::mark_legacy_checked(id, sequence);
 					}
 				}
-				Box::pin(drain_external_agent_profile_wakes(f, now)).await?;
+				Box::pin(drain_external_agent_profile_wakes(outside, f, now)).await?;
 				return Ok(());
 			}
 		}
@@ -9772,6 +10872,7 @@ async fn evaluate_card(
 	// An item that cannot settle must not stop the queue's pilot as well.
 	if gates {
 		Box::pin(pilot::verify_samples(
+			outside,
 			f,
 			&scope,
 			root_thread_id,
@@ -9828,7 +10929,12 @@ async fn notify_breaker_hold(
 			resume,
 		}
 		.into(),
-		NoticeText::unrecorded(format!("{}\nFailed items:\n{failures}", hold.reason)),
+		NoticeText::unrecorded(format!("{}\nFailed items:\n{failures}", hold.reason))
+			.with_producers(
+				hold.failed_items
+					.iter()
+					.flat_map(|id| item_authors(state, queue_name, id)),
+			),
 	];
 	if let Some(conductor) = state.runtime.conductor {
 		let key = format!(
@@ -9855,7 +10961,7 @@ async fn notify_breaker_hold(
 				sender: "system",
 				content: &content,
 				key: Some(&key),
-				publisher: Publisher::System,
+				publisher: Publisher::notice(&notice, None),
 				cause: state.cause(),
 			},
 			teams::card_link_audience(root_thread_id),
@@ -10060,6 +11166,8 @@ mod tests {
 						request_id: "req-1".into(),
 					})],
 					words: vec![aidash_domain::agent_result::Said {
+						exchange: None,
+						producers: Vec::new(),
 						by: aidash_domain::agent_result::Writer::Unrecorded,
 						text: "q1".into(),
 					}],
@@ -10091,6 +11199,10 @@ mod tests {
 		}
 		let (incoming, inputs) = seat_start(&passed, "worker", messages, &pieces);
 		assert!(!incoming.contains("same"));
+		// An Aidash Agent replacement receives the same complete attribution,
+		// even if its pending notice contains no authored pieces.
+		let (_, replay) = seat_start(&passed, "worker", vec![], &[]);
+		assert_eq!(replay, inputs);
 		// A note with that text is no work of the seat, so it stays the host's.
 		let (noted, again) = seat_start(&passed, "worker", vec![NoticeText::agent("same")], &[]);
 		assert_eq!(
@@ -10102,9 +11214,33 @@ mod tests {
 			authors.map(|author| StartingInput {
 				request: None,
 				author: Some(author),
-				text: "same".into(),
+				text: render_quoted(&[NoticeText::agent("same")]),
 			})
 		);
+		// The same per-author starting-input separation and replacement replay
+		// must hold for an Aidash Agent queue seat, never leaking authored text
+		// into the Task description (#2205).
+		let aidash_doc = queued_doc();
+		let mut aidash_work = aidash_domain::topology::team::Work::default();
+		let (mut aidash_messages, mut aidash_pieces) = (Vec::new(), Vec::new());
+		for author in authors {
+			aidash_work.handoff(&aidash_doc, "start").unwrap();
+			let pass = aidash_work
+				.pass(&aidash_doc, "lead", "same", None, 1)
+				.unwrap();
+			aidash_work.record_author(pass.added, author);
+			aidash_messages.extend(pass.notices[0].messages.clone());
+			aidash_pieces.extend(pass.notices[0].pieces.clone());
+		}
+		let (aidash_incoming, aidash_inputs) =
+			seat_start(&aidash_work, "worker", aidash_messages, &aidash_pieces);
+		assert!(
+			!aidash_incoming.contains("same"),
+			"Aidash seat Task description must not contain authored text: {aidash_incoming}"
+		);
+		assert_eq!(aidash_inputs, inputs);
+		let (_, aidash_replay) = seat_start(&aidash_work, "worker", vec![], &[]);
+		assert_eq!(aidash_replay, aidash_inputs);
 		assert!(
 			seat_input_key("pages", "p1", "worker", Some("req-1"))
 				.starts_with("team-notice:seat-ask:req-1:wq:pages:p1:worker:")
@@ -10273,7 +11409,7 @@ mod tests {
 		let ids = |paths: &[&str], pattern: &str| {
 			glob_items(pattern, || paths.iter().copied())
 				.map(|items| items.into_iter().map(|i| i.instruction).collect::<Vec<_>>())
-				.map_err(|error| error.to_string())
+				.map_err(|error| error.words())
 		};
 		let layer = ids(
 			&["shared/b.md", "shared/a.md", "notes.txt"],
@@ -10396,9 +11532,16 @@ mod tests {
 	}
 
 	fn judgment(verdict: Verdict, reason: &str) -> Judgment {
+		let (unmet_criterion, correction) = if verdict == Verdict::NotYet {
+			(Some("Criterion unmet".into()), Some(reason.into()))
+		} else {
+			(None, None)
+		};
 		Judgment {
 			verdict,
 			reason: reason.into(),
+			unmet_criterion,
+			correction,
 		}
 	}
 
@@ -10568,6 +11711,37 @@ mod tests {
 			.enqueue_wave("worker", Some("synthesize".into()), vec![spec("s3")])
 			.unwrap();
 		assert_ne!(wave2, wave1);
+		let authors = [1, 2, 3].map(Uuid::from_u128);
+		for (item, run) in ["s1", "s2", "s3"].into_iter().zip(authors) {
+			let mut exec = ItemExecution::new(item, BTreeSet::new());
+			exec.output_sources.insert(
+				"worker".into(),
+				ItemSource {
+					task: Uuid::new_v4(),
+					run,
+					attempt: 1,
+				},
+			);
+			q.executions.insert(item.into(), exec);
+		}
+		let mut saved = Saved {
+			document: doc,
+			revision: 1,
+			subnode: None,
+			stream: None,
+			state: Default::default(),
+			pending_stop_effects: false,
+			runtime,
+		};
+		let notice = manifest_content(&saved, &manifest).unwrap();
+		assert_eq!(
+			notice
+				.iter()
+				.flat_map(NoticeText::producers)
+				.collect::<Vec<_>>(),
+			authors[..2]
+		);
+		let q = saved.runtime.queues.get_mut("sections").unwrap();
 		assert_eq!(q.state.items["s3"].wave_name.as_deref(), Some("synthesize"));
 		assert_eq!(q.state.next_dispatch_batch(admit()), vec!["s3"]);
 	}
@@ -10696,10 +11870,12 @@ mod tests {
 				AcpProfileMode::EphemeralSnapshot,
 				AcpProfileMode::MasterSerialized,
 			],
-			snapshot_strategy: "csi_clone".into(),
+			snapshot_strategy: "external_storage".into(),
 			structured_failures: true,
 			credential_generation: true,
 			gateway_ephemeral_profile: true,
+			direct_control: true,
+			snapshot_harnesses: Vec::new(),
 		};
 		assert_eq!(
 			caps_full.preferred_profile_mode(&json!({"operation": "prompt"}), false),
@@ -10862,7 +12038,7 @@ mod tests {
 		}
 
 		// Only typed ExternalAgentSignal values reach ACP outcomes; prose and
-		// legacy string tokens are plain infrastructure failures (ADR 0252).
+		// legacy string tokens are plain infrastructure failures (ADR 0252, ADR 0227 §6).
 		let profile = ExternalAcpProfileKey::new(
 			"acme",
 			"alice",
@@ -10984,6 +12160,43 @@ mod tests {
 			classify_outcome(&prose),
 			ItemOutcome::TransientFailure { .. }
 		));
+		// Only typed WaitingState::ExternalAgentAllowance drives allowance_outage_outcome.
+		let profile = ExternalAcpProfileKey::new(
+			"acme",
+			"alice",
+			aidash_domain::external_agent::Harness::ClaudeCode,
+		)
+		.unwrap();
+		let reset = chrono::Utc::now();
+		let typed = allowance_outage_outcome(
+			profile.clone(),
+			&aidash_domain::RunState::Waiting(Box::new(
+				aidash_domain::WaitingState::ExternalAgentAllowance {
+					resets_at: Some(reset),
+					resume: Default::default(),
+				},
+			)),
+			"subscription window exhausted".into(),
+		);
+		assert!(matches!(
+			typed,
+			Some(ItemOutcome::AcpAllowanceExhausted {
+				profile: p,
+				resets_at: Some(_),
+				..
+			}) if p == profile
+		));
+		assert!(
+			allowance_outage_outcome(
+				profile,
+				&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Timer {
+					wake_at: reset,
+					resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState::default()),
+				})),
+				"not allowance".into(),
+			)
+			.is_none()
+		);
 	}
 
 	#[test]
@@ -11017,7 +12230,16 @@ mod tests {
 				assert!(decision.wave_completed.is_none());
 				assert!(runtime.work.holds_item("worker", "only"));
 			} else {
-				let manifest = manifest_content(&decision.wave_completed.unwrap()).unwrap();
+				let saved = Saved {
+					document: doc.clone(),
+					revision: 1,
+					subnode: None,
+					stream: None,
+					state: Default::default(),
+					pending_stop_effects: false,
+					runtime: teams::Runtime::default(),
+				};
+				let manifest = manifest_content(&saved, &decision.wave_completed.unwrap()).unwrap();
 				let result = runtime
 					.work
 					.settle_queue(&doc, &q.state.items["only"], &manifest, 1)

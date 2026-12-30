@@ -34,7 +34,7 @@ pub trait GenerationSettlementScope: Send {
 		&mut self,
 		request: Uuid,
 		attempt: Uuid,
-		state: &str,
+		state: aidash_domain::generation::lifecycle::ReservationState,
 		reported: Option<i64>,
 	) -> Result<()>;
 	async fn save_finalization(&mut self, attempt: Uuid, result: &Value) -> Result<()>;

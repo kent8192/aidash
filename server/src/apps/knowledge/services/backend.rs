@@ -73,6 +73,7 @@ pub async fn delete_collection(
 		.map_err(Into::into)
 }
 pub async fn query(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	config: &VectorConfig,
 	collection: &str,
@@ -81,11 +82,12 @@ pub async fn query(
 	limit: usize,
 ) -> Result<Vec<Point>> {
 	crate::bootstrap::semantic_transport(store)
-		.query(config, collection, vector, filter, limit)
+		.query(outside, config, collection, vector, filter, limit)
 		.await
 		.map_err(Into::into)
 }
 pub async fn present(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	config: &VectorConfig,
 	collection: &str,
@@ -93,7 +95,7 @@ pub async fn present(
 	ids: &[Uuid],
 ) -> Result<bool> {
 	crate::bootstrap::semantic_transport(store)
-		.present(config, collection, tenant, ids)
+		.present(outside, config, collection, tenant, ids)
 		.await
 		.map_err(Into::into)
 }

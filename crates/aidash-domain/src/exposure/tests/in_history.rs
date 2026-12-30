@@ -17,7 +17,6 @@ fn capability(alias: &str, kind: CapabilityKind, bytes: usize) -> Capability {
 		detail: json!({"origin": "test"}),
 		mandatory: false,
 		eager: false,
-		budget_exempt: false,
 	}
 }
 fn eager(alias: &str, bytes: usize) -> Capability {
@@ -35,71 +34,106 @@ fn loaded(capability: &Capability, step: i32) -> ExposureUpdate {
 		step,
 	})
 }
-fn unloaded(alias: &str) -> ExposureUpdate {
-	ExposureUpdate::Unload {
-		alias: alias.into(),
-	}
-}
 fn in_history() -> ExposureState {
 	let mut state = ExposureState::default();
 	state.decide_delivery(true, true);
 	state
 }
-fn started(catalog: &[Capability], budgets: &DeferredBudgets) -> ExposureState {
+fn started(catalog: &[Capability]) -> ExposureState {
 	let mut state = in_history();
-	state.advance(budgets, catalog).unwrap();
+	state.advance(catalog);
 	state
 }
 
 #[test]
-fn journal_intrinsics_append_once_after_offload_and_rebase_only_when_needed() {
-	let budgets = budgets(4096, 1200, 1000);
+fn journal_intrinsics_append_once_after_offload_without_rebasing() {
 	let mut catalog = vec![
 		eager("reader", 100),
 		capability("search", CapabilityKind::Tool, 600),
 	];
-	let mut state = started(&catalog, &budgets);
+	let mut state = started(&catalog);
 	let initial = state.head.clone();
 	state.stage(loaded(&catalog[1], 1));
-	state.advance_with_journal(&budgets, &catalog).unwrap();
-	state.stage(unloaded("search"));
-	let mut crossing = state.clone();
+	state.advance_with_journal(&catalog).unwrap();
 	catalog.push(Capability {
 		mandatory: true,
-		..capability("journal_read", CapabilityKind::Tool, 200)
+		..capability("journal_read", CapabilityKind::Tool, 2_000)
 	});
-	let change = state.advance_with_journal(&budgets, &catalog).unwrap();
+	let change = state.advance_with_journal(&catalog).unwrap();
 	assert!(!change.rebased);
 	let entry = change.entry.unwrap();
 	assert_eq!(entry.tools, ["journal_read"]);
-	assert_eq!(entry.unavailable, ["search"]);
 	assert_eq!(state.head, initial);
 	let mut resumed: ExposureState =
 		serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
 	assert!(
 		resumed
-			.advance_with_journal(&budgets, &catalog)
+			.advance_with_journal(&catalog)
 			.unwrap()
 			.entry
 			.is_none()
 	);
-	assert_eq!(resumed.visible_set(&catalog).schema_bytes, 900);
-	let mut handed = started(&catalog, &budgets);
+	assert_eq!(resumed.visible_set(&catalog).schema_bytes, 2_700);
+	let mut handed = started(&catalog);
 	assert!(
 		handed
-			.advance_with_journal(&budgets, &catalog)
+			.advance_with_journal(&catalog)
 			.unwrap()
 			.entry
 			.is_none()
 	);
 	assert!(handed.head_view().unwrap().tools.contains("journal_read"));
-	catalog[2].definition_bytes = 600;
-	let change = crossing.advance_with_journal(&budgets, &catalog).unwrap();
-	assert!(change.rebased);
-	assert!(change.entry.is_none());
-	assert_eq!(crossing.head_generation, 1);
-	assert!(crossing.head_view().unwrap().tools.contains("journal_read"));
-	assert!(!crossing.head_view().unwrap().tools.contains("search"));
+}
+
+#[test]
+fn mandatory_coordination_tool_changes_rebase_the_head() {
+	let mut work_return = Capability {
+		mandatory: true,
+		..capability("work_return", CapabilityKind::Tool, 600)
+	};
+	let mut catalog = vec![
+		eager("base", 100),
+		work_return.clone(),
+		capability("search", CapabilityKind::Tool, 200),
+	];
+	let mut state = started(&catalog);
+	state.stage(loaded(&catalog[2], 1));
+	let first = state.advance(&catalog);
+	assert!(!first.rebased && first.entry.is_some());
+	assert_eq!(state.head_generation, 0);
+
+	// Topology Migration changes work_return's projected schema digest (e.g., adds request_id).
+	work_return.digest = "sha256:work_return_v2".into();
+	catalog[1] = work_return;
+	let changed = state.advance(&catalog);
+	assert!(changed.rebased && changed.entry.is_none());
+	assert_eq!(state.head_generation, 1);
+	assert!(state.appended.is_empty());
+	assert!(state.head_view().unwrap().tools.contains("search"));
+	assert!(
+		state
+			.head_view()
+			.unwrap()
+			.exposed
+			.contains(&("work_return".into(), "sha256:work_return_v2".into()))
+	);
+
+	// Topology Migration adds `pass` to the Participant.
+	catalog.push(Capability {
+		mandatory: true,
+		..capability("pass", CapabilityKind::Tool, 300)
+	});
+	let added = state.advance(&catalog);
+	assert!(added.rebased && added.entry.is_none());
+	assert_eq!(state.head_generation, 2);
+	assert!(state.head_view().unwrap().tools.contains("pass"));
+
+	// Topology Migration removes `pass` from the Participant.
+	catalog.pop();
+	let removed = state.advance(&catalog);
+	assert!(removed.rebased && removed.entry.is_none());
+	assert_eq!(state.head_generation, 3);
+	assert!(!state.head_view().unwrap().tools.contains("pass"));
 }
 
 #[test]
@@ -132,8 +166,7 @@ fn a_load_keeps_the_head_and_appends_one_entry() {
 		capability("search", CapabilityKind::Tool, 200),
 		capability("notes", CapabilityKind::Skill, 300),
 	];
-	let budgets = budgets(4096, 1000, 1000);
-	let mut state = started(&catalog, &budgets);
+	let mut state = started(&catalog);
 	let head = state.head.clone().unwrap();
 	assert!(head.tools.contains("base") && !head.tools.contains("search"));
 	assert!(
@@ -143,81 +176,37 @@ fn a_load_keeps_the_head_and_appends_one_entry() {
 
 	state.stage(loaded(&catalog[1], 1));
 	state.stage(loaded(&catalog[2], 1));
-	let advance = state.advance(&budgets, &catalog).unwrap();
+	let advance = state.advance(&catalog);
 	assert!(!advance.rebased);
 	let plan = advance.entry.unwrap();
 	assert_eq!(plan.tools, ["search"]);
 	assert_eq!(plan.skills, ["notes"]);
 	assert_eq!(state.head.as_ref().unwrap(), &head, "the head is unchanged");
-	let selection = select(&budgets, &catalog, &state).unwrap();
+	let selection = select(&catalog, &state);
 	assert!(selection.tools.contains("search"), "the call is allowed");
-	// Entries make the definitions visible, so the visible set counts them.
 	let visible = state.visible_set(&catalog);
 	assert_eq!((visible.schema_bytes, visible.skill_bytes), (300, 300));
 }
 
 #[test]
-fn unload_is_a_notice_and_reload_needs_no_definition() {
+fn a_definition_evicted_by_overflow_recovery_is_sent_again_on_reload() {
 	let catalog = [
 		eager("base", 100),
 		capability("search", CapabilityKind::Tool, 200),
 	];
-	let budgets = budgets(4096, 1000, 1000);
-	let mut state = started(&catalog, &budgets);
+	let mut state = started(&catalog);
 	state.stage(loaded(&catalog[1], 1));
-	state.advance(&budgets, &catalog).unwrap();
+	state.advance(&catalog);
 
-	state.stage(unloaded("search"));
-	let plan = state.advance(&budgets, &catalog).unwrap().entry.unwrap();
-	assert_eq!(plan.unavailable, ["search"]);
-	assert!(plan.tools.is_empty());
-	assert!(
-		!select(&budgets, &catalog, &state)
-			.unwrap()
-			.tools
-			.contains("search")
-	);
-	assert_eq!(
-		state.visible_set(&catalog).schema_bytes,
-		300,
-		"an unload frees no visible budget"
-	);
-
-	state.stage(loaded(&catalog[1], 3));
-	let plan = state.advance(&budgets, &catalog).unwrap().entry.unwrap();
-	assert_eq!(plan.available_again, ["search"]);
-	assert!(plan.tools.is_empty() && plan.skills.is_empty());
-
-	// An eager binding unloaded and loaded again shows the same way.
-	state.stage(unloaded("base"));
-	state.advance(&budgets, &catalog).unwrap();
-	state.stage(loaded(&catalog[0], 5));
-	let plan = state.advance(&budgets, &catalog).unwrap().entry.unwrap();
-	assert_eq!(plan.available_again, ["base"]);
-}
-
-#[test]
-fn a_definition_removed_by_a_head_rewrite_is_sent_again() {
-	let catalog = [
-		eager("base", 100),
-		capability("search", CapabilityKind::Tool, 200),
-	];
-	let budgets = budgets(4096, 1000, 1000);
-	let mut state = started(&catalog, &budgets);
-	state.stage(loaded(&catalog[1], 1));
-	state.advance(&budgets, &catalog).unwrap();
-	state.stage(unloaded("search"));
-	state.advance(&budgets, &catalog).unwrap();
-
-	state.rewrite_head();
+	assert_eq!(state.evict_loaded(1), 1);
 	assert_eq!(state.head_generation, 1);
-	assert!(state.advance(&budgets, &catalog).unwrap().entry.is_none());
+	assert!(state.advance(&catalog).entry.is_none());
 	let head = state.head.clone().unwrap();
 	assert!(!head.tools.contains("search"), "the rewrite freed it");
 	assert_eq!(state.visible_set(&catalog).schema_bytes, 100);
 
 	state.stage(loaded(&catalog[1], 4));
-	let plan = state.advance(&budgets, &catalog).unwrap().entry.unwrap();
+	let plan = state.advance(&catalog).entry.unwrap();
 	assert_eq!(plan.tools, ["search"]);
 }
 
@@ -228,88 +217,15 @@ fn a_rewrite_puts_every_loaded_capability_into_the_head() {
 		capability("search", CapabilityKind::Tool, 200),
 		capability("notes", CapabilityKind::Skill, 300),
 	];
-	let budgets = budgets(4096, 1000, 1000);
-	let mut state = started(&catalog, &budgets);
+	let mut state = started(&catalog);
 	state.stage(loaded(&catalog[1], 1));
 	state.stage(loaded(&catalog[2], 1));
-	state.advance(&budgets, &catalog).unwrap();
+	state.advance(&catalog);
 	state.rewrite_head();
-	state.advance(&budgets, &catalog).unwrap();
+	state.advance(&catalog);
 	let head = state.head.unwrap();
 	assert!(head.tools.contains("search"));
 	assert_eq!(head.skills, ["notes"]);
-	assert!(state.appended.is_empty());
-}
-
-#[test]
-fn a_load_over_the_visible_budget_rebases_the_head() {
-	let catalog = [
-		eager("base", 400),
-		capability("one", CapabilityKind::Tool, 400),
-		capability("two", CapabilityKind::Tool, 400),
-		capability("big", CapabilityKind::Tool, 700),
-	];
-	let budgets = budgets(4096, 1200, 1000);
-	let mut state = started(&catalog, &budgets);
-	state.stage(loaded(&catalog[1], 1));
-	assert!(state.advance(&budgets, &catalog).unwrap().entry.is_some());
-	state.stage(unloaded("one"));
-	state.advance(&budgets, &catalog).unwrap();
-
-	// Visible: base, one = 800; `two` makes 1200, still within the budget.
-	state.stage(loaded(&catalog[2], 3));
-	assert!(!state.advance(&budgets, &catalog).unwrap().rebased);
-	state.stage(unloaded("two"));
-	state.advance(&budgets, &catalog).unwrap();
-	// Visible 1200, exposure set 400: `big` fits only after a rebase.
-	let load = load(
-		&budgets,
-		&catalog,
-		&state.effective(),
-		"big",
-		"sha256:big",
-		5,
-	)
-	.unwrap();
-	assert_eq!(load["status"], "loaded");
-	state.stage(loaded(&catalog[3], 5));
-	let advance = state.advance(&budgets, &catalog).unwrap();
-	assert!(advance.rebased && advance.entry.is_none());
-	assert_eq!(state.head_generation, 1);
-	assert!(state.appended.is_empty());
-	let head = state.head.unwrap();
-	assert!(head.tools.contains("big") && !head.tools.contains("one"));
-}
-
-#[test]
-fn a_load_that_never_fits_is_refused_even_with_a_rebase() {
-	let catalog = [
-		eager("base", 400),
-		capability("one", CapabilityKind::Tool, 400),
-		capability("big", CapabilityKind::Tool, 900),
-	];
-	let budgets = budgets(4096, 1200, 1000);
-	let mut state = started(&catalog, &budgets);
-	state.stage(loaded(&catalog[1], 1));
-	state.advance(&budgets, &catalog).unwrap();
-	let refused = load(&budgets, &catalog, &state, "big", "sha256:big", 2).unwrap();
-	assert_eq!(
-		refused["refusal"]["knowledge"]["reason"],
-		"capability_budget"
-	);
-}
-
-#[test]
-fn loading_and_unloading_in_one_step_leaves_no_trace() {
-	let catalog = [
-		eager("base", 100),
-		capability("search", CapabilityKind::Tool, 200),
-	];
-	let budgets = budgets(4096, 1000, 1000);
-	let mut state = started(&catalog, &budgets);
-	state.stage(loaded(&catalog[1], 1));
-	state.stage(unloaded("search"));
-	assert!(state.advance(&budgets, &catalog).unwrap().entry.is_none());
 	assert!(state.appended.is_empty());
 }
 
@@ -319,10 +235,9 @@ fn companions_are_defined_once() {
 	shell.companions = vec!["shell_poll".into()];
 	shell.companion_bytes = vec![100];
 	let catalog = [eager("base", 100), shell];
-	let budgets = budgets(4096, 1000, 1000);
-	let mut state = started(&catalog, &budgets);
+	let mut state = started(&catalog);
 	state.stage(loaded(&catalog[1], 1));
-	let plan = state.advance(&budgets, &catalog).unwrap().entry.unwrap();
+	let plan = state.advance(&catalog).entry.unwrap();
 	assert_eq!(plan.tools, ["shell", "shell_poll"]);
 }
 
@@ -332,10 +247,9 @@ fn head_rebuild_runs_activate_without_entries() {
 		eager("base", 100),
 		capability("search", CapabilityKind::Tool, 200),
 	];
-	let budgets = budgets(4096, 1000, 1000);
 	let mut state = ExposureState::default();
 	state.stage(loaded(&catalog[1], 1));
-	let advance = state.advance(&budgets, &catalog).unwrap();
+	let advance = state.advance(&catalog);
 	assert_eq!(advance, Advance::default());
 	assert!(state.head.is_none() && state.appended.is_empty());
 	assert_eq!(state.loaded.len(), 1);
@@ -345,8 +259,7 @@ fn head_rebuild_runs_activate_without_entries() {
 #[test]
 fn fallback_rebuilds_the_head_for_good() {
 	let catalog = [eager("base", 100)];
-	let budgets = budgets(4096, 1000, 1000);
-	let mut state = started(&catalog, &budgets);
+	let mut state = started(&catalog);
 	state.fall_back();
 	assert!(!state.in_history() && state.fallback);
 	assert!(state.head_view().is_none() && state.visible_generation().is_none());
@@ -358,12 +271,9 @@ fn fallback_rebuilds_the_head_for_good() {
 }
 
 #[test]
-fn the_state_keeps_its_old_bytes_without_in_history_fields() {
+fn the_state_keeps_its_compact_bytes_without_in_history_fields() {
 	let mut state = ExposureState::default();
-	assert_eq!(
-		serde_json::to_value(&state).unwrap(),
-		json!({"loaded": [], "unloaded_eager": []})
-	);
+	assert_eq!(serde_json::to_value(&state).unwrap(), json!({"loaded": []}));
 	state.decide_delivery(true, true);
 	let value = serde_json::to_value(&state).unwrap();
 	assert_eq!(value["delivery"], "in_history");
@@ -374,7 +284,7 @@ fn the_state_keeps_its_old_bytes_without_in_history_fields() {
 }
 
 #[test]
-fn an_entry_renders_definitions_bodies_and_notices() {
+fn an_entry_renders_definitions_and_skill_bodies() {
 	let entry = ExposureEntry {
 		generation: 0,
 		tools: vec![ToolSpec {
@@ -386,19 +296,14 @@ fn an_entry_renders_definitions_bodies_and_notices() {
 			alias: "notes".into(),
 			text: "\nSkill notes:\nBody\n".into(),
 		}],
-		withdrawn: vec!["old".into()],
-		available_again: vec!["back".into()],
 	};
 	let text = entry.chat_text();
 	assert!(text.starts_with("Capability update:"));
 	assert!(text.contains(r#""name":"search""#) && text.contains("Skill notes:"));
-	assert!(text.contains("old") && text.contains("back"));
 	assert_eq!(text, entry.chat_text(), "the bytes are stable");
 	let empty = ExposureEntry {
 		tools: vec![],
 		skills: vec![],
-		withdrawn: vec![],
-		available_again: vec![],
 		..entry
 	};
 	assert!(empty.tools_text().is_empty() && empty.notice_text().is_empty());
@@ -460,45 +365,32 @@ fn other_calls_are_not_unwrapped() {
 }
 
 /// A provider-owned tool reaches the upstream only through the request's own
-/// tool list, so loading or unloading one rewrites the head instead of
-/// appending an Entry that could not enable or withdraw it (ADR 0188).
+/// tool list, so loading one rewrites the head instead of appending an Entry
+/// that could not enable it (ADR 0188).
 #[test]
-fn a_provider_owned_load_or_unload_rewrites_the_head() {
+fn a_provider_owned_load_rewrites_the_head() {
 	let catalog = [
 		eager("base", 100),
 		capability("search", CapabilityKind::Tool, 200),
 		capability("provider_web_search", CapabilityKind::Tool, 200),
 	];
-	let budgets = budgets(4096, 1000, 1000);
 	let provider_owned = |alias: &str| alias == "provider_web_search";
-	let mut state = started(&catalog, &budgets);
+	let mut state = started(&catalog);
 
 	state.stage(loaded(&catalog[1], 1));
 	assert!(!state.rebase_for_provider_tools(provider_owned));
-	assert!(state.advance(&budgets, &catalog).unwrap().entry.is_some());
+	assert!(state.advance(&catalog).entry.is_some());
 
 	let generation = state.head_generation;
 	state.stage(loaded(&catalog[2], 2));
 	assert!(state.rebase_for_provider_tools(provider_owned));
-	let advance = state.advance(&budgets, &catalog).unwrap();
+	let advance = state.advance(&catalog);
 	assert!(advance.entry.is_none(), "no Entry advertises it");
 	assert_eq!(state.head_generation, generation + 1);
 	let head = state.head.clone().unwrap();
 	assert!(head.tools.contains("provider_web_search"));
 	assert!(head.tools.contains("search"), "earlier loads join the head");
 	assert!(state.appended.is_empty());
-
-	state.stage(unloaded("provider_web_search"));
-	assert!(state.rebase_for_provider_tools(provider_owned));
-	state.advance(&budgets, &catalog).unwrap();
-	assert!(
-		!state
-			.head
-			.as_ref()
-			.unwrap()
-			.tools
-			.contains("provider_web_search")
-	);
 
 	let mut rebuild = ExposureState::default();
 	rebuild.stage(loaded(&catalog[2], 1));
@@ -509,37 +401,141 @@ fn a_provider_owned_load_or_unload_rewrites_the_head() {
 }
 
 #[test]
-fn third_call_and_reload_preserve_the_head_until_the_budget_crossing() {
+fn repeated_loads_preserve_the_head_without_budget_rebases() {
 	let catalog = [
 		eager("base", 400),
-		capability("one", CapabilityKind::Tool, 400),
-		capability("two", CapabilityKind::Tool, 400),
-		capability("big", CapabilityKind::Tool, 700),
+		capability("one", CapabilityKind::Tool, 4_000),
+		capability("two", CapabilityKind::Tool, 4_000),
+		capability("big", CapabilityKind::Tool, 12_000),
 	];
-	let budgets = budgets(4096, 1200, 1000);
-	let mut state = started(&catalog, &budgets);
+	let mut state = started(&catalog);
 	let head = state.head.clone();
-	for (ordinal, update) in [
-		loaded(&catalog[1], 1),
-		unloaded("one"),
-		loaded(&catalog[1], 3),
-		unloaded("one"),
-		loaded(&catalog[2], 5),
-		unloaded("two"),
-	]
-	.into_iter()
-	.enumerate()
-	{
-		state.stage(update);
-		let delta = state.advance(&budgets, &catalog).unwrap();
+	for (step, item) in catalog.iter().skip(1).enumerate() {
+		state.stage(loaded(item, i32::try_from(step + 1).unwrap()));
+		let delta = state.advance(&catalog);
 		assert!(!delta.rebased);
 		assert_eq!(state.head, head);
 		assert!(delta.entry.is_some());
-		if ordinal % 2 == 1 {
-			assert_eq!(select(&budgets, &catalog, &state).unwrap().tools.len(), 1);
-		}
 	}
-	state.stage(loaded(&catalog[3], 7));
-	assert!(state.advance(&budgets, &catalog).unwrap().rebased);
+	assert_eq!(state.head_generation, 0);
+	assert_eq!(select(&catalog, &state).tools.len(), 4);
+}
+
+#[test]
+fn eager_intrinsic_conductor_binding_does_not_rebase_unchanged_advances() {
+	// Mirrors a deferred Conductor whose `queue_wave_read` is bound explicitly Eager
+	// (mandatory = false) even though `is_intrinsic("queue_wave_read")` is true.
+	let mut catalog = vec![
+		Capability {
+			mandatory: true,
+			..capability("capability_describe", CapabilityKind::Tool, 200)
+		},
+		Capability {
+			mandatory: true,
+			..capability("capability_load", CapabilityKind::Tool, 200)
+		},
+		Capability {
+			mandatory: true,
+			..capability("capability_search", CapabilityKind::Tool, 200)
+		},
+		Capability {
+			mandatory: true,
+			..capability("thread_read", CapabilityKind::Tool, 200)
+		},
+		eager("queue_wave_read", 300),
+		capability("topology_apply", CapabilityKind::Tool, 400),
+	];
+	let mut state = started(&catalog);
+	let initial_head = state.head.clone();
+	assert!(state.head_view().unwrap().tools.contains("queue_wave_read"));
+
+	// Two successive unchanged advances must NOT rebase.
+	for _ in 0..2 {
+		let unchanged = state.advance(&catalog);
+		assert!(
+			!unchanged.rebased,
+			"eager queue_wave_read must not trigger rebase"
+		);
+		assert!(unchanged.entry.is_none());
+		assert_eq!(state.head_generation, 0);
+		assert_eq!(state.head, initial_head);
+	}
+
+	// Changing a Mandatory tool digest causes exactly one rebase.
+	catalog[3].digest = "sha256:thread_read_v2".into();
+	let updated = state.advance(&catalog);
+	assert!(updated.rebased);
+	assert_eq!(state.head_generation, 1);
+	let steady = state.advance(&catalog);
+	assert!(!steady.rebased);
+	assert_eq!(state.head_generation, 1);
+
+	// Incremental Journal Query addition stays in-history without rebasing.
+	catalog.push(Capability {
+		mandatory: true,
+		..capability("journal_read", CapabilityKind::Tool, 300)
+	});
+	let journal = state.advance_with_journal(&catalog).unwrap();
+	assert!(!journal.rebased);
+	assert_eq!(journal.entry.unwrap().tools, ["journal_read"]);
+	assert_eq!(state.head_generation, 1);
+
+	// A pre-0138 HeadSnapshot still listing retired `capability_unload` rebases once, then stabilizes.
+	let mut legacy_state = state.clone();
+	legacy_state
+		.head
+		.as_mut()
+		.unwrap()
+		.tools
+		.insert("capability_unload".into());
+	let migrated = legacy_state.advance(&catalog);
+	assert!(migrated.rebased);
+	assert!(
+		!legacy_state
+			.head_view()
+			.unwrap()
+			.tools
+			.contains("capability_unload")
+	);
+	assert!(!legacy_state.advance(&catalog).rebased);
+}
+
+#[test]
+fn stable_eager_lifecycle_tool_with_folded_companions_does_not_rebase_until_companion_changes() {
+	let mut shell = eager("shell", 400);
+	shell.companions = vec!["shell_poll".into(), "shell_cancel".into()];
+	shell.companion_bytes = vec![120, 100];
+	let mut catalog = vec![
+		Capability {
+			mandatory: true,
+			..capability("thread_read", CapabilityKind::Tool, 200)
+		},
+		shell,
+	];
+	let mut state = started(&catalog);
+	assert!(state.head_view().unwrap().tools.contains("shell"));
+	assert!(state.head_view().unwrap().tools.contains("shell_poll"));
+	assert!(state.head_view().unwrap().tools.contains("shell_cancel"));
+
+	// Two consecutive unchanged Advances must NOT rebase for folded companions.
+	for _ in 0..2 {
+		let unchanged = state.advance(&catalog);
+		assert!(
+			!unchanged.rebased,
+			"folded lifecycle companions must not trigger Head Rebase"
+		);
+		assert!(unchanged.entry.is_none());
+		assert_eq!(state.head_generation, 0);
+	}
+
+	// Removing a lifecycle companion triggers exactly one Head Rebase.
+	catalog[1].companions.retain(|name| name != "shell_cancel");
+	catalog[1].companion_bytes.pop();
+	let removed = state.advance(&catalog);
+	assert!(removed.rebased);
+	assert_eq!(state.head_generation, 1);
+	assert!(!state.head_view().unwrap().tools.contains("shell_cancel"));
+	assert!(state.head_view().unwrap().tools.contains("shell_poll"));
+	assert!(!state.advance(&catalog).rebased);
 	assert_eq!(state.head_generation, 1);
 }

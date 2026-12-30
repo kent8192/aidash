@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from control.policy import IMAGE_KINDS
+from control.policy import IMAGE_KINDS, validate_backup_metadata
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 MODULE = pathlib.Path(__file__).with_name("restore-drill")
@@ -76,13 +76,16 @@ def validate_baseline(entry, settings, backup, volumes):
     name = entry.get("pre_update_backup", "")
     require(BACKUP.fullmatch(name), "Use the dedicated production Pre-update Backup plan")
     require(not entry.get("writers_started"), "Writers started after this backup; use forward repair instead")
-    require(backup.get("name") == name and backup.get("state") == "SUCCEEDED", "The exact baseline backup must have succeeded")
-    require(backup.get("containsVolumeData") and backup.get("volumeCount", 0) > 0 and backup.get("resourceCount", 0) > 0, "The baseline has no volume/resource data")
-    require(not backup.get("permissiveMode", False), "Permissive backups are unsupported")
-    require(backup.get("selectedApplications", {}).get("namespacedNames") == [{"namespace": settings["namespace"], "name": "aidash"}], "The baseline must select only Aidash's ProtectedApplication")
-    require(not any(field in backup for field in ["allNamespaces", "selectedNamespaces", "excludedNamespaces"]), "Unexpected backup scope")
-    require(backup.get("clusterMetadata", {}).get("cluster") == settings["source_cluster"], "The baseline belongs to another cluster")
-    require(len(volumes) == backup["volumeCount"] and all(v.get("state") == "SUCCEEDED" for v in volumes), "The complete volume inventory must have succeeded")
+    require(backup.get("name") == name, "The exact baseline backup must have succeeded")
+    volume_count = validate_backup_metadata(
+        backup,
+        namespace=settings["namespace"],
+        cluster=settings["source_cluster"],
+        error_cls=ValueError,
+    )
+    require(len(volumes) == volume_count and all(v.get("state") == "SUCCEEDED" for v in volumes), "The complete volume inventory must have succeeded")
+    if volume_count == 0:
+        return []
     claims = [v.get("sourcePvc") for v in volumes]
     require(all(isinstance(c, dict) and c.get("namespace") == settings["namespace"] and c.get("name") for c in claims), "Unexpected volume scope")
     require({"namespace": settings["namespace"], "name": settings["ledger_claim"]} not in claims, "The baseline contains the independently retained Home ledger")
@@ -169,7 +172,8 @@ def outputs(directory, receipt):
 
 def restore(directory, receipt):
     target = outputs(directory, receipt)
-    validate_baseline({"pre_update_backup": receipt["backup"]}, receipt["settings"], call("GET", receipt["backup"]), volume_inventory(receipt["backup"]))
+    claims = validate_baseline({"pre_update_backup": receipt["backup"]}, receipt["settings"], call("GET", receipt["backup"]), volume_inventory(receipt["backup"]))
+    expected_volumes = len(claims)
     plan = call("GET", target["restore_plan"])
     require(plan.get("cluster") == target["cluster"] and plan.get("backupPlan") == receipt["backup"].rsplit("/backups/", 1)[0], "Restore plan destination/source drifted")
     config = plan.get("restoreConfig", {})
@@ -198,7 +202,9 @@ def restore(directory, receipt):
         visible = True
         require(result.get("backup") == body["backup"] and same_filter(result.get("filter", {}), body["filter"]), "Existing restore has different exclusions or baseline")
         if result.get("state") == "SUCCEEDED":
-            require(result.get("resourcesFailedCount", 0) == 0 and result.get("volumesRestoredCount", 0) > 0, "No successful data-volume restore")
+            require(result.get("resourcesFailedCount", 0) == 0, "Restore reported failed resources")
+            restored_volumes = result.get("volumesRestoredCount", 0)
+            require(restored_volumes == expected_volumes, "No successful data-volume restore" if expected_volumes > 0 else "Unexpected restored volumes for a zero-volume baseline")
             receipt.update(phase="resources_restored", restore_completed_at=result.get("completeTime"), application_verified=False)
             write(directory / "receipt.json", receipt)
             return

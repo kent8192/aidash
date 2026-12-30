@@ -64,7 +64,7 @@ pub async fn list(
 	tenant: &str,
 ) -> Result<Vec<Policy>> {
 	// Discover IDs before opening the authority read transaction.
-	let ids = repository.ids(tenant).await?;
+	let ids = repository.ids(outside, tenant).await?;
 	same_tenant(repository.principal(), tenant)?;
 	let scope = TenancyScope::tenant(tenant)?;
 	crate::ports::generation::policy::in_scope(
@@ -205,8 +205,11 @@ async fn write_in(
 	} else {
 		false
 	};
+	let mut spec = spec.clone();
 	if !disabling {
-		let _cfg = validate(validation, spec, &serde_json::from_value(document)?)?;
+		crate::registry::validation::check_registration_pins(&spec.template)?;
+		crate::registry::apply_new_definition_defaults(&mut spec.template);
+		let _cfg = validate(validation, &spec, &serde_json::from_value(document)?)?;
 		// Every Agent generated from the template sends the secrets it names, so naming a
 		// Tenant Secret here needs `secret.use` on it, as registering the Agent would (ADR 0051).
 		// Activation clones the template unchanged and relies on this check.
@@ -243,10 +246,10 @@ async fn write_in(
 			}
 		}
 	}
-	let revision = scope.compare_and_set(tenant, id, expected, spec).await?;
+	let revision = scope.compare_and_set(tenant, id, expected, &spec).await?;
 	let revision =
 		revision.ok_or_else(|| Error::Conflict("generation policy revision changed".into()))?;
-	scope.history(tenant, id, revision, spec, actor).await?;
+	scope.history(tenant, id, revision, &spec, actor).await?;
 	scope.load(tenant, id, false).await
 }
 

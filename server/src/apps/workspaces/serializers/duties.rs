@@ -18,11 +18,14 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(crate) struct DutyView {
 	pub id: Uuid,
-	/// The Duty's own Thread, where its Tasks belong (#1008).
+	/// The registration Thread for access and history. Each invocation opens a separate Card.
 	pub thread_id: Uuid,
 	/// Its own Thread was deleted: its Requester's next edit or resume opens
 	/// a new one, without the old Thread's memory (#991, ADR 0145).
 	pub thread_deleted: bool,
+	/// Created by a Topology document (a Duty Seat); ends with its Thread and
+	/// cannot be chosen as a standing Duty (#1659, ADR 0266).
+	pub document_seat: bool,
 	/// The Thread it was registered from; None for a Duty from before #1008.
 	pub origin_thread_id: Option<Uuid>,
 	/// The person every Run of the Duty acts as.
@@ -37,6 +40,8 @@ pub(crate) struct DutyView {
 	pub goal: Option<String>,
 	pub agent: Option<EntityRef>,
 	pub playbook: Option<EntityRef>,
+	/// The Conductor carries it out, in place of an Agent or a Playbook (#1659).
+	pub conductor: bool,
 	pub task_model: Option<aidash_domain::TaskModel>,
 	/// When it wakes by the clock, if it does.
 	pub trigger: Option<Trigger>,
@@ -49,9 +54,19 @@ pub(crate) struct DutyView {
 	pub router: Option<Script>,
 	/// The script that polls an outside service on its own interval.
 	pub watcher: Option<Watcher>,
+	/// The exact Script tool version that is its Router (#1657).
+	pub router_tool: Option<String>,
+	/// The exact Script tool version its Watcher runs.
+	pub watcher_tool: Option<String>,
+	/// The exact Script tool versions its inline scripts may call.
+	pub allowed_script_tools: Vec<String>,
 	/// The named Scratch Space its Tasks work in; None for the Node's default
 	/// space (#1274).
 	pub scratch_space_id: Option<Uuid>,
+	/// Optional override for Completion Review on Cards started by this Duty
+	/// (ADR 0271). None inherits the Scratch Space setting.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub completion_review: Option<bool>,
 	/// When the Watcher runs next.
 	pub watcher_next_at: Option<DateTime<Utc>>,
 	/// `active`, `paused` or `stopped`.
@@ -98,6 +113,7 @@ impl DutyView {
 			id: duty.id,
 			thread_id: duty.thread_id,
 			thread_deleted: false,
+			document_seat: false,
 			origin_thread_id: duty.origin_thread_id,
 			mine: duty.requester == viewer,
 			requester: duty.requester,
@@ -107,6 +123,7 @@ impl DutyView {
 			goal: definition.goal,
 			agent: definition.agent,
 			playbook: definition.playbook,
+			conductor: definition.conductor,
 			task_model: definition.task_model,
 			trigger: definition.trigger,
 			approval_mode: definition.approval_mode,
@@ -114,7 +131,11 @@ impl DutyView {
 			pause_after_failures: definition.pause_after_failures,
 			router: definition.router,
 			watcher: definition.watcher,
+			router_tool: definition.router_tool,
+			watcher_tool: definition.watcher_tool,
+			allowed_script_tools: definition.allowed_script_tools,
 			scratch_space_id: definition.scratch_space_id,
+			completion_review: definition.completion_review,
 			watcher_next_at: duty.watcher_next_at,
 			status,
 			halt: duty.halt,
@@ -138,6 +159,12 @@ impl DutyView {
 	/// Marks whether its own Thread is among the deleted ones.
 	pub fn with_deleted(mut self, deleted: &std::collections::HashSet<Uuid>) -> Self {
 		self.thread_deleted = deleted.contains(&self.thread_id);
+		self
+	}
+
+	/// Marks whether a Topology document created this Duty (a Duty Seat).
+	pub fn with_document_seats(mut self, seats: &std::collections::HashSet<Uuid>) -> Self {
+		self.document_seat = seats.contains(&self.id);
 		self
 	}
 }
@@ -263,7 +290,9 @@ pub(crate) struct SuccessorInput {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(crate) struct RunNowView {
+	/// The Root Task started by this request.
 	pub task_id: Uuid,
+	/// The new Card's Thread. The Duty retains its registration Thread.
 	pub thread_id: Uuid,
 }
 

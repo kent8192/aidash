@@ -31,6 +31,7 @@ impl ExecutionRecoveryStore for Repository {
 	}
 	async fn connection_wait_policy(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 	) -> Result<Option<aidash_application::connection_wait::Policy>> {
 		Ok(self
@@ -42,6 +43,7 @@ impl ExecutionRecoveryStore for Repository {
 	}
 	async fn connection_request(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		prompt: &str,
 		_key: &str,
@@ -59,7 +61,11 @@ impl ExecutionRecoveryStore for Repository {
 		})
 	}
 
-	async fn leased_run(&self, token: Uuid) -> Result<Option<Run>> {
+	async fn leased_run(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<Option<Run>> {
 		Ok((token == self.token)
 			.then(|| self.run.lock().unwrap().clone())
 			.flatten())
@@ -168,12 +174,16 @@ async fn pending_semantic_operations_do_not_consume_retry_allowance(
 		waits: 0,
 	});
 	// Act
-	let metric = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Semantic(SemanticFailure::Pending),
-		now,
-	)
+	let metric = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Semantic(SemanticFailure::Pending),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Assert
@@ -210,12 +220,16 @@ async fn a_repeated_pending_replay_backs_off_without_consuming_retry_allowance(
 		});
 	}
 	// Act
-	let metric = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Semantic(SemanticFailure::Pending),
-		now,
-	)
+	let metric = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Semantic(SemanticFailure::Pending),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Assert: every replay repeats the charged thread embedding, so the
@@ -245,12 +259,16 @@ async fn exhausted_semantic_retries_enter_outage_wait(repository: Repository, no
 		at: now,
 		waits: 0,
 	});
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Semantic(SemanticFailure::Unavailable),
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Semantic(SemanticFailure::Unavailable),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
@@ -276,12 +294,16 @@ async fn exhausted_semantic_retries_enter_outage_wait(repository: Repository, no
 		);
 	}
 	// Only the bound pauses it as `RetriesExhausted`.
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Semantic(SemanticFailure::Unavailable),
-		now + aidash_domain::run_state::OUTAGE_BOUND,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Semantic(SemanticFailure::Unavailable),
+			now + aidash_domain::run_state::OUTAGE_BOUND,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
@@ -313,7 +335,8 @@ async fn tool_retry_jitters_local_backoff_and_honors_the_service_minimum(
 	#[case] seconds: i64,
 ) {
 	assert!(
-		recover(
+		aidash_application::OutsideTx::test_root(async |outside| recover(
+			outside,
 			&repository,
 			repository.token,
 			ExecutionFailure::ToolRetry {
@@ -323,6 +346,7 @@ async fn tool_retry_jitters_local_backoff_and_honors_the_service_minimum(
 			},
 			now
 		)
+		.await)
 		.await
 		.unwrap()
 	);
@@ -358,9 +382,16 @@ async fn a_cancelled_run_delivers_the_cancel_after_any_failure(
 ) {
 	repository.run.lock().unwrap().as_mut().unwrap().control = RunControl::Cancelled;
 	assert!(
-		!recover(&repository, repository.token, failure, now)
-			.await
-			.unwrap()
+		!aidash_application::OutsideTx::test_root(async |outside| recover(
+			outside,
+			&repository,
+			repository.token,
+			failure,
+			now
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 	assert_eq!(
 		*repository.writes.lock().unwrap(),
@@ -372,6 +403,67 @@ async fn a_cancelled_run_delivers_the_cancel_after_any_failure(
 		matches!(&run.as_ref().unwrap().state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: FailureTarget::Cancelled, .. }))
 	);
 }
+/// A cancellation that races a failed publication after the final completion
+/// fence may not destroy the already chosen settlement or its original reply.
+#[rstest]
+#[tokio::test]
+async fn a_cancel_racing_fenced_completion_recovery_keeps_the_saved_answer(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	use aidash_domain::{deliverable::Completion, run_state::ToolCallState};
+	let text = "Final fenced answer";
+	let expected = {
+		let mut saved = repository.run.lock().unwrap();
+		let run = saved.as_mut().unwrap();
+		let mut tool = ToolCallState::default();
+		tool.response.text = text.into();
+		tool.response_epoch = 7;
+		tool.finalizing = true;
+		run.state = RunState::ToolCall(Box::new(tool));
+		let completion = Completion::new(run.task_id, &run.completion_key(), text.into(), None);
+		run.context.final_completion = Some(Box::new(completion.clone()));
+		// Represent the persisted checkpoint after begin_final_completion and
+		// a subsequent control-plane Cancel while Home.complete is outstanding.
+		// The first worker never saved its in-memory Assistant event.
+		run.control = RunControl::Cancelled;
+		completion
+	};
+
+	// This is the production recovery function invoked for a temporary
+	// Home.complete failure while the original lease still belongs to the worker.
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DatabaseUnavailable,
+			now,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+
+	let saved = repository.run.lock().unwrap();
+	let run = saved.as_ref().unwrap();
+	let tool = run
+		.state
+		.ending_tool()
+		.expect("a fenced completion must remain deliverable after cancellation");
+	assert!(
+		run.recovery
+			.retry
+			.as_ref()
+			.is_some_and(|retry| retry.at > now)
+	);
+	assert_eq!(run.control, RunControl::Cancelled);
+	assert!(tool.finalizing);
+	assert_eq!(tool.response_epoch, 7);
+	assert_eq!(tool.response.text, text);
+	assert_eq!(run.context.final_completion.as_deref(), Some(&expected));
+}
+
 #[rstest]
 #[case(408, true)]
 #[case(429, true)]
@@ -386,16 +478,20 @@ async fn provider_contract_and_transient_failures_have_distinct_recovery(
 	#[case] status: u16,
 	#[case] retries: bool,
 ) {
-	let result = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Inference {
-			transport: false,
-			status: Some(status),
-			message: "provider diagnostic".into(),
-		},
-		now,
-	)
+	let result = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Inference {
+				transport: false,
+				status: Some(status),
+				message: "provider diagnostic".into(),
+			},
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(result, retries);
@@ -428,12 +524,16 @@ async fn lost_authority_pauses_instead_of_replaying_work(
 	#[case] reason: &str,
 ) {
 	let failure_kind = matches!(failure, AuthorityFailure::Denied(None));
-	let retry = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Authority(failure),
-		now,
-	)
+	let retry = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Authority(failure),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(!retry);
@@ -462,12 +562,16 @@ async fn an_unnamed_refusal_takes_its_check_from_the_note_of_the_step(
 			RefusalCheck::Catalog,
 			Some("catalog.use"),
 		));
-		recover(
-			&repository,
-			repository.token,
-			ExecutionFailure::Authority(AuthorityFailure::Denied(None)),
-			now,
-		)
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::Authority(AuthorityFailure::Denied(None)),
+				now,
+			)
+			.await
+		})
 		.await
 	})
 	.await
@@ -502,12 +606,16 @@ async fn a_refused_tool_pauses_naming_the_tool_and_the_check(
 		subject: None,
 		call: None,
 	};
-	let retry = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Authority(AuthorityFailure::Denied(Some(refusal.clone()))),
-		now,
-	)
+	let retry = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Authority(AuthorityFailure::Denied(Some(refusal.clone()))),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(!retry);
@@ -534,24 +642,57 @@ async fn unacknowledged_terminal_delivery_remains_durable(
 			last_delivery_error: None,
 		}));
 	// Act
-	let retry = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Other("home unavailable".into()),
-		now,
-	)
+	let retry = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Other("home unavailable".into()),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Assert
 	assert!(!retry);
+	{
+		let mut state = repository.run.lock().unwrap();
+		let run = state.as_mut().unwrap();
+		assert!(
+			matches!(&run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: FailureTarget::Failed, last_delivery_error: Some(error), .. } if error == "home unavailable"))
+		);
+		assert!(
+			!run.recovery
+				.failure_delivery_budget
+				.as_ref()
+				.unwrap()
+				.stopped
+		);
+		run.revision += 42;
+	}
+	// Passing the absolute deadline stops automatic retries regardless of row revision bumps.
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Other("home unavailable".into()),
+			now + chrono::Duration::minutes(15),
+		)
+		.await
+	})
+	.await
+	.unwrap();
 	let run = repository.run.lock().unwrap();
 	let run = run.as_ref().unwrap();
+	assert_eq!(run.control, RunControl::Paused);
 	assert!(
-		matches!(&run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: FailureTarget::Failed, wake_at, last_delivery_error: Some(error) } if *wake_at == now + chrono::Duration::seconds(5) && error == "home unavailable"))
-	);
-	assert_eq!(
-		*repository.writes.lock().unwrap(),
-		[Write::Save("execution.failure_pending".into())]
+		run.recovery
+			.failure_delivery_budget
+			.as_ref()
+			.unwrap()
+			.stopped
 	);
 }
 /// The boundary an adapter named survives into the Run's cause, where its
@@ -564,15 +705,19 @@ async fn a_typed_boundary_ends_the_run_with_that_boundary(
 ) {
 	use aidash_domain::settlement::{BoundaryFailure, PlacementFailureCode};
 	let boundary = BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration);
-	let retry = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Boundary {
-			failure: boundary.clone(),
-			message: "the Task Pod moved".into(),
-		},
-		now,
-	)
+	let retry = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Boundary {
+				failure: boundary.clone(),
+				message: "the Task Pod moved".into(),
+			},
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(!retry);
@@ -599,12 +744,16 @@ async fn a_typed_boundary_ends_the_run_with_that_boundary(
 #[rstest]
 #[tokio::test]
 async fn a_new_lease_owner_prevents_any_recovery_write(repository: Repository, now: DateTime<Utc>) {
-	let retry = recover(
-		&repository,
-		Uuid::new_v4(),
-		ExecutionFailure::Other("late error".into()),
-		now,
-	)
+	let retry = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			Uuid::new_v4(),
+			ExecutionFailure::Other("late error".into()),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(!retry);
@@ -637,12 +786,16 @@ async fn a_stale_reused_retrieval_is_dropped_and_retrieved_again(
 		.unwrap(),
 	);
 	// Act
-	let retry = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Semantic(SemanticFailure::Stale),
-		now,
-	)
+	let retry = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Semantic(SemanticFailure::Stale),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Assert: the next attempt finds no cache, so it retrieves once more.
@@ -679,12 +832,16 @@ async fn repeated_stale_retrievals_pause_after_the_bounded_retries(
 		at: now,
 		waits: 0,
 	});
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Semantic(SemanticFailure::Stale),
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Semantic(SemanticFailure::Stale),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
@@ -722,12 +879,16 @@ async fn typed_context_failures_pause_without_scheduling_a_retry(
 		waits: 0,
 	});
 	// Act
-	let retry = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Context(reason),
-		now,
-	)
+	let retry = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Context(reason),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Assert
@@ -754,12 +915,16 @@ async fn a_decider_outage_retries_as_new_decisions_then_waits(
 	// Each retry waits 2, 4, 8, 16 and 32 s and counts as the step's next
 	// outage retry, which the next decision commits to (ADR 0066).
 	for retries in 1..=5_u32 {
-		let retry = recover(
-			&repository,
-			repository.token,
-			ExecutionFailure::DeciderOutage,
-			now,
-		)
+		let retry = aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::DeciderOutage,
+				now,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		assert!(!retry);
@@ -772,12 +937,16 @@ async fn a_decider_outage_retries_as_new_decisions_then_waits(
 		);
 		assert_eq!(run.recovery.context_reason, None);
 	}
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::DeciderOutage,
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DeciderOutage,
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let writes = repository.writes.lock().unwrap();
@@ -803,12 +972,16 @@ async fn decider_wait_preserves_start_and_pauses_after_twenty_four_hours(
 	now: DateTime<Utc>,
 ) {
 	for _ in 0..6 {
-		recover(
-			&repository,
-			repository.token,
-			ExecutionFailure::DeciderOutage,
-			now,
-		)
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::DeciderOutage,
+				now,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
@@ -831,12 +1004,16 @@ async fn decider_wait_preserves_start_and_pauses_after_twenty_four_hours(
 		assert_eq!(wake_at, now + chrono::Duration::minutes(5));
 		run.state = resume.into_state();
 	}
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::DeciderOutage,
-		now + chrono::Duration::minutes(5),
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DeciderOutage,
+			now + chrono::Duration::minutes(5),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	{
@@ -858,12 +1035,16 @@ async fn decider_wait_preserves_start_and_pauses_after_twenty_four_hours(
 		assert_eq!(wake_at, now + chrono::Duration::minutes(10));
 		run.state = resume.into_state();
 	}
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::DeciderOutage,
-		now + chrono::Duration::hours(24),
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DeciderOutage,
+			now + chrono::Duration::hours(24),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
@@ -882,9 +1063,11 @@ async fn a_node_that_did_not_answer_is_retried_then_waits_naming_it(
 		retry: true,
 	};
 	for retries in 1..=5_u32 {
-		let retry = recover(&repository, repository.token, failure(), now)
-			.await
-			.unwrap();
+		let retry = aidash_application::OutsideTx::test_root(async |outside| {
+			recover(outside, &repository, repository.token, failure(), now).await
+		})
+		.await
+		.unwrap();
 		assert!(!retry);
 		let run = repository.run.lock().unwrap();
 		let run = run.as_ref().unwrap();
@@ -894,9 +1077,11 @@ async fn a_node_that_did_not_answer_is_retried_then_waits_naming_it(
 			now + chrono::Duration::seconds(2_i64.pow(retries))
 		);
 	}
-	recover(&repository, repository.token, failure(), now)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(outside, &repository, repository.token, failure(), now).await
+	})
+	.await
+	.unwrap();
 	let writes = repository.writes.lock().unwrap();
 	assert_eq!(writes.len(), 6);
 	assert!(
@@ -921,15 +1106,19 @@ async fn a_node_that_did_not_answer_after_a_tools_effect_is_retried_like_any_oth
 	repository: Repository,
 	now: DateTime<Utc>,
 ) {
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::NodeUnreachable {
-			node: "aidash://other/sibling".into(),
-			retry: false,
-		},
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::NodeUnreachable {
+				node: "aidash://other/sibling".into(),
+				retry: false,
+			},
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Taking the step up again reconciles the STARTED call; it does not repeat it.
@@ -955,15 +1144,19 @@ async fn a_node_outage_pauses_once_its_wait_reaches_the_bound(
 			short_retries_exhausted: false,
 		});
 	}
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::NodeUnreachable {
-			node: "aidash://other/sibling".into(),
-			retry: true,
-		},
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::NodeUnreachable {
+				node: "aidash://other/sibling".into(),
+				retry: true,
+			},
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let writes = repository.writes.lock().unwrap();
@@ -998,9 +1191,11 @@ async fn a_reached_plan_usage_limit_waits_an_hour_instead_of_failing(
 			ExecutionFailure::PlanAllowance("usage limit reached".into())
 		}
 	};
-	recover(&repository, repository.token, failure(), now)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(outside, &repository, repository.token, failure(), now).await
+	})
+	.await
+	.unwrap();
 	{
 		let writes = repository.writes.lock().unwrap();
 		assert_eq!(*writes, [Write::Save("execution.outage_waiting".into())]);
@@ -1024,12 +1219,16 @@ async fn a_reached_plan_usage_limit_waits_an_hour_instead_of_failing(
 		};
 		run.state = resume.into_state();
 	}
-	recover(
-		&repository,
-		repository.token,
-		failure(),
-		now + aidash_domain::run_state::OUTAGE_BOUND,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			failure(),
+			now + aidash_domain::run_state::OUTAGE_BOUND,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let writes = repository.writes.lock().unwrap();
@@ -1069,22 +1268,30 @@ async fn the_same_shared_outage_writes_only_a_wake_that_changes(
 		})
 	};
 	let first = now - chrono::Duration::minutes(1);
-	recover(
-		&repository,
-		repository.token,
-		wait(at(saved_wake), true),
-		first,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			wait(at(saved_wake), true),
+			first,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	repository.writes.lock().unwrap().clear();
 
-	recover(
-		&repository,
-		repository.token,
-		wait(at(next_try), probes),
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			wait(at(next_try), probes),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -1111,9 +1318,11 @@ async fn a_budget_at_its_hard_limit_stops_or_sleeps_without_spending_an_attempt(
 		stop: true,
 		message: "Budget at its Hard Limit".into(),
 	};
-	recover(&repository, repository.token, stop, now)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(outside, &repository, repository.token, stop, now).await
+	})
+	.await
+	.unwrap();
 	// Assert
 	{
 		let writes = repository.writes.lock().unwrap();
@@ -1139,9 +1348,11 @@ async fn a_budget_at_its_hard_limit_stops_or_sleeps_without_spending_an_attempt(
 		message: "Budget at its Hard Limit".into(),
 	};
 	let later = now + aidash_domain::run_state::OUTAGE_BOUND + chrono::Duration::days(3);
-	recover(&repository, repository.token, sleep(), later)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(outside, &repository, repository.token, sleep(), later).await
+	})
+	.await
+	.unwrap();
 	// Assert
 	let writes = repository.writes.lock().unwrap();
 	assert_eq!(
@@ -1172,15 +1383,29 @@ async fn closed_native_memory_is_retried_then_waited_out(
 	let failure = || ExecutionFailure::ServiceOutage("Native memory".into());
 	for _ in 0..5 {
 		assert!(
-			recover(&repository, repository.token, failure(), now)
-				.await
-				.unwrap()
+			aidash_application::OutsideTx::test_root(async |outside| recover(
+				outside,
+				&repository,
+				repository.token,
+				failure(),
+				now
+			)
+			.await)
+			.await
+			.unwrap()
 		);
 	}
 	assert!(
-		!recover(&repository, repository.token, failure(), now)
-			.await
-			.unwrap()
+		!aidash_application::OutsideTx::test_root(async |outside| recover(
+			outside,
+			&repository,
+			repository.token,
+			failure(),
+			now
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 	let writes = repository.writes.lock().unwrap();
 	assert!(
@@ -1223,9 +1448,16 @@ async fn an_outage_after_its_wake_waits_again_without_more_short_retries(
 	}
 	let later = now + chrono::Duration::minutes(5);
 	assert!(
-		!recover(&repository, repository.token, failure, later,)
-			.await
-			.unwrap()
+		!aidash_application::OutsideTx::test_root(async |outside| recover(
+			outside,
+			&repository,
+			repository.token,
+			failure,
+			later,
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 	assert_eq!(
 		*repository.writes.lock().unwrap(),
@@ -1246,12 +1478,16 @@ async fn a_decider_or_node_wait_keeps_no_generic_retry_count(
 	now: DateTime<Utc>,
 ) {
 	for _ in 0..6 {
-		recover(
-			&repository,
-			repository.token,
-			ExecutionFailure::DeciderOutage,
-			now,
-		)
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::DeciderOutage,
+				now,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
@@ -1276,16 +1512,20 @@ async fn an_outage_found_as_its_outage_wait_wakes_moves_the_next_check(
 		retry: true,
 	};
 	for _ in 0..6 {
-		recover(&repository, repository.token, failure(), now)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(outside, &repository, repository.token, failure(), now).await
+		})
+		.await
+		.unwrap();
 	}
 	// The wait wakes and the same Node fails worker entry; the stored state is
 	// not taken back to the step first.
 	let wake = now + chrono::Duration::minutes(5);
-	recover(&repository, repository.token, failure(), wake)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(outside, &repository, repository.token, failure(), wake).await
+	})
+	.await
+	.unwrap();
 	{
 		let run = repository.run.lock().unwrap();
 		let RunState::Waiting(wait) = &run.as_ref().unwrap().state else {
@@ -1313,12 +1553,16 @@ async fn an_outage_found_as_its_outage_wait_wakes_moves_the_next_check(
 	// Another service failing at that wake-up is the one the wait now names.
 	let decider = wake + chrono::Duration::minutes(5);
 	for _ in 0..6 {
-		recover(
-			&repository,
-			repository.token,
-			ExecutionFailure::DeciderOutage,
-			decider,
-		)
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::DeciderOutage,
+				decider,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
@@ -1328,12 +1572,16 @@ async fn an_outage_found_as_its_outage_wait_wakes_moves_the_next_check(
 			if service == "Decider" && *started_at == decider)
 	));
 	// At the bound of that outage the Run pauses as before.
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::DeciderOutage,
-		decider + aidash_domain::run_state::OUTAGE_BOUND,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DeciderOutage,
+			decider + aidash_domain::run_state::OUTAGE_BOUND,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
@@ -1370,15 +1618,19 @@ async fn an_outage_found_as_another_wait_wakes_keeps_that_wait(
 		// The short retries are spent; this failure starts the Outage Wait.
 		run.recovery.node_retry = OUTAGE_RETRIES;
 	}
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::NodeUnreachable {
-			node: "aidash://other/sibling".into(),
-			retry: true,
-		},
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::NodeUnreachable {
+				node: "aidash://other/sibling".into(),
+				retry: true,
+			},
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
@@ -1406,16 +1658,20 @@ async fn an_outage_found_as_another_wait_wakes_keeps_that_wait(
 #[rstest]
 #[tokio::test]
 async fn transport_failures_still_retry(repository: Repository, now: DateTime<Utc>) {
-	let retry = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Inference {
-			transport: true,
-			status: None,
-			message: "connection reset".into(),
-		},
-		now,
-	)
+	let retry = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Inference {
+				transport: true,
+				status: None,
+				message: "connection reset".into(),
+			},
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(retry);
@@ -1476,12 +1732,16 @@ async fn failure_defers_for_an_unsatisfied_connection_once_per_resource(
 			run.recovery.connection_waited.insert(resource.into());
 		}
 	}
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Other("task cannot continue".into()),
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Other("task cannot continue".into()),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let run = repository.run.lock().unwrap();
@@ -1530,12 +1790,16 @@ async fn a_pin_time_connection_finding_can_defer_failure_without_any_tool_call(
 			}],
 		});
 	}
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Other("no usable tools".into()),
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Other("no usable tools".into()),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let saved = repository.run.lock().unwrap().clone().unwrap();
@@ -1546,12 +1810,16 @@ async fn a_pin_time_connection_finding_can_defer_failure_without_any_tool_call(
 		run.as_mut().unwrap().state = RunState::Thinking(Default::default());
 		run.as_mut().unwrap().recovery.connection_wait = None;
 	}
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Other("still cannot continue".into()),
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Other("still cannot continue".into()),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(
@@ -1585,12 +1853,16 @@ async fn a_connection_shaped_tool_body_is_not_a_failure_deferral_candidate(
 			serde_json::json!({"error":"connection_required","resource":"https://mcp.example"}),
 		));
 	}
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Other("task cannot continue".into()),
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Other("task cannot continue".into()),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(
@@ -1638,19 +1910,23 @@ async fn waiting_for_resources_spends_no_retry_allowance(
 	}
 	// Act
 	for _ in 0..8 {
-		recover(
-			&repository,
-			repository.token,
-			if capacity {
-				ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
-					reason: "storage 0.0 GiB free".into(),
-					waited_seconds: 0,
-				})
-			} else {
-				ExecutionFailure::DatabaseUnavailable
-			},
-			now,
-		)
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				if capacity {
+					ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+						reason: "storage 0.0 GiB free".into(),
+						waited_seconds: 0,
+					})
+				} else {
+					ExecutionFailure::DatabaseUnavailable
+				},
+				now,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
@@ -1708,32 +1984,42 @@ async fn another_kind_of_retry_resets_database_waits(
 ) {
 	// Arrange
 	for _ in 0..3 {
-		recover(
-			&repository,
-			repository.token,
-			ExecutionFailure::DatabaseUnavailable,
-			now,
-		)
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::DatabaseUnavailable,
+				now,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
 	// Act
 	let deferred = matches!(interruption, ExecutionFailure::Deferred);
-	recover(&repository, repository.token, interruption, now)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(outside, &repository, repository.token, interruption, now).await
+	})
+	.await
+	.unwrap();
 	if deferred {
 		let saved = repository.run.lock().unwrap();
 		let retry = saved.as_ref().unwrap().recovery.retry.as_ref().unwrap();
 		assert_eq!(retry.waits, 0);
 		assert_eq!(retry.at - now, chrono::Duration::seconds(1));
 	}
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::DatabaseUnavailable,
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DatabaseUnavailable,
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Assert
@@ -1757,12 +2043,16 @@ async fn waiting_on_the_database_says_so(repository: Repository, now: DateTime<U
 		);
 	}
 	// Act
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::DatabaseUnavailable,
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DatabaseUnavailable,
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Assert
@@ -1790,16 +2080,20 @@ async fn a_queue_items_throttle_waits_without_spending_an_attempt(
 ) {
 	repository.queue_item = true;
 	for round in 0..8 {
-		let result = recover(
-			&repository,
-			repository.token,
-			ExecutionFailure::Throttle {
-				status: 429,
-				retry_after: (round % 2 == 0).then_some(std::time::Duration::from_secs(45)),
-				message: "slow down".into(),
-			},
-			now,
-		)
+		let result = aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::Throttle {
+					status: 429,
+					retry_after: (round % 2 == 0).then_some(std::time::Duration::from_secs(45)),
+					message: "slow down".into(),
+				},
+				now,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		assert!(result);
@@ -1820,16 +2114,20 @@ async fn another_runs_throttle_retries_no_sooner_than_retry_after_and_counts_att
 	repository: Repository,
 	now: DateTime<Utc>,
 ) {
-	let result = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Throttle {
-			status: 429,
-			retry_after: Some(std::time::Duration::from_secs(20)),
-			message: "slow down".into(),
-		},
-		now,
-	)
+	let result = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Throttle {
+				status: 429,
+				retry_after: Some(std::time::Duration::from_secs(20)),
+				message: "slow down".into(),
+			},
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(result);
@@ -1855,16 +2153,20 @@ async fn tool_retry_follows_outage_cadence_past_five_retries_and_pauses_after_24
 		(6, 300),
 		(7, 300),
 	] {
-		let retrying = recover(
-			&repository,
-			repository.token,
-			ExecutionFailure::ToolRetry {
-				count,
-				retry_after: None,
-				message: "peer silent".into(),
-			},
-			current_time,
-		)
+		let retrying = aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::ToolRetry {
+					count,
+					retry_after: None,
+					message: "peer silent".into(),
+				},
+				current_time,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		assert!(
@@ -1892,16 +2194,20 @@ async fn tool_retry_follows_outage_cadence_past_five_retries_and_pauses_after_24
 
 	// Retry-After longer than jittered backoff is respected.
 	let retry_after_now = now + chrono::Duration::hours(1);
-	let retrying = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::ToolRetry {
-			count: 8,
-			retry_after: Some(std::time::Duration::from_secs(600)),
-			message: "peer silent".into(),
-		},
-		retry_after_now,
-	)
+	let retrying = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::ToolRetry {
+				count: 8,
+				retry_after: Some(std::time::Duration::from_secs(600)),
+				message: "peer silent".into(),
+			},
+			retry_after_now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(retrying);
@@ -1913,16 +2219,20 @@ async fn tool_retry_follows_outage_cadence_past_five_retries_and_pauses_after_24
 
 	// Reaching the 24-hour outage bound pauses the Run instead of retrying forever.
 	let at_bound = now + aidash_domain::run_state::OUTAGE_BOUND - chrono::Duration::seconds(10);
-	let paused = !recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::ToolRetry {
-			count: 9,
-			retry_after: None,
-			message: "peer silent".into(),
-		},
-		at_bound,
-	)
+	let paused = !aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::ToolRetry {
+				count: 9,
+				retry_after: None,
+				message: "peer silent".into(),
+			},
+			at_bound,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(paused, "exceeding 24h OUTAGE_BOUND must pause the Run");
@@ -1961,12 +2271,16 @@ async fn a_declared_could_not_survives_a_database_failure_and_a_cancel(
 	}
 
 	// Act
-	let retry = recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Database("duplicate key value violates unique constraint".into()),
-		now,
-	)
+	let retry = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Database("duplicate key value violates unique constraint".into()),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -2009,12 +2323,16 @@ async fn a_database_failure_ends_the_run_with_its_own_text(
 	now: DateTime<Utc>,
 ) {
 	// Act
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::Database("duplicate key value violates unique constraint".into()),
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Database("duplicate key value violates unique constraint".into()),
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -2033,6 +2351,88 @@ async fn a_database_failure_ends_the_run_with_its_own_text(
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn only_the_continuously_throttled_item_pauses_at_the_bound(
+	mut repository: Repository,
+	now: DateTime<Utc>,
+) {
+	repository.queue_item = true;
+	let throttle = || ExecutionFailure::Throttle {
+		status: 429,
+		retry_after: Some(std::time::Duration::from_secs(100_000)),
+		message: "busy".into(),
+	};
+	let deadline = now + chrono::Duration::hours(24);
+	for time in [now, deadline - chrono::Duration::seconds(1)] {
+		assert!(
+			aidash_application::OutsideTx::test_root(async |outside| recover(
+				outside,
+				&repository,
+				repository.token,
+				throttle(),
+				time
+			)
+			.await)
+			.await
+			.unwrap()
+		);
+		let run = repository.run.lock().unwrap().clone().unwrap();
+		assert_eq!(run.recovery.retry.as_ref().unwrap().at, deadline);
+		assert!(
+			!pause_exhausted_item(&repository, &run, repository.token, time)
+				.await
+				.unwrap()
+		);
+		let saved = run.worker_snapshot(RunEventKind::Retrying).unwrap();
+		let (_, recovery) = aidash_domain::run_state::decode(run.phase(), saved.pending).unwrap();
+		repository.run.lock().unwrap().as_mut().unwrap().recovery = recovery;
+	}
+	let run = repository.run.lock().unwrap().clone().unwrap();
+	let progressed = run.worker_snapshot(RunEventKind::ModelCompleted).unwrap();
+	let (_, recovery) = aidash_domain::run_state::decode(run.phase(), progressed.pending).unwrap();
+	assert!(!recovery.item_throttle_exhausted(deadline));
+	assert!(
+		pause_exhausted_item(&repository, &run, repository.token, deadline)
+			.await
+			.unwrap()
+	);
+	assert!(
+		matches!(repository.writes.lock().unwrap().last(),Some(Write::Pause(_,event)) if event=="execution.throttle_exhausted")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_throttle_report_at_the_deadline_pauses_instead_of_retrying(
+	mut repository: Repository,
+	now: DateTime<Utc>,
+) {
+	repository.queue_item = true;
+	for (hours, retry) in [(0, true), (24, false)] {
+		assert_eq!(
+			aidash_application::OutsideTx::test_root(async |outside| recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::Throttle {
+					status: 429,
+					retry_after: None,
+					message: "busy".into()
+				},
+				now + chrono::Duration::hours(hours)
+			)
+			.await)
+			.await
+			.unwrap(),
+			retry
+		);
+	}
+	assert!(
+		matches!(repository.writes.lock().unwrap().last(),Some(Write::Pause(_,event)) if event=="execution.throttle_exhausted")
+	);
+}
+
 /// A refusal only a person can fix gets the short retries and then that person,
 /// never the 24 h Outage Wait. Each retry reads nothing but the stored Run, so
 /// a restarted worker continues the same schedule (#2188).
@@ -2046,9 +2446,16 @@ async fn a_refusal_only_a_person_can_fix_reaches_them_after_62_seconds(
 	let mut at = now;
 	for seconds in [2, 4, 8, 16, 32] {
 		assert!(
-			recover(&repository, repository.token, failure(), at)
-				.await
-				.unwrap()
+			aidash_application::OutsideTx::test_root(async |outside| recover(
+				outside,
+				&repository,
+				repository.token,
+				failure(),
+				at
+			)
+			.await)
+			.await
+			.unwrap()
 		);
 		let stored = {
 			let mut run = repository.run.lock().unwrap();
@@ -2065,9 +2472,16 @@ async fn a_refusal_only_a_person_can_fix_reaches_them_after_62_seconds(
 	}
 	assert_eq!(at - now, chrono::Duration::seconds(62));
 	assert!(
-		!recover(&repository, repository.token, failure(), at)
-			.await
-			.unwrap()
+		!aidash_application::OutsideTx::test_root(async |outside| recover(
+			outside,
+			&repository,
+			repository.token,
+			failure(),
+			at
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 	let writes = repository.writes.lock().unwrap();
 	assert_eq!(writes.len(), 6);
@@ -2078,4 +2492,75 @@ async fn a_refusal_only_a_person_can_fix_reaches_them_after_62_seconds(
 		"{:?}",
 		writes[5]
 	);
+}
+
+#[rstest]
+#[case::active(RunControl::Active)]
+#[case::cancelled(RunControl::Cancelled)]
+#[tokio::test]
+async fn failure_delivery_refusal_survives_reload(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] control: RunControl,
+) {
+	{
+		let mut guard = repository.run.lock().unwrap();
+		let run = guard.as_mut().unwrap();
+		run.control = control;
+		run.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+			target: FailureTarget::Failed,
+			wake_at: now,
+			last_delivery_error: None,
+		}));
+		run.causes.end(TerminalCause::new(TerminalKind::CouldNot));
+	}
+	for attempt in 0..4 {
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				if attempt == 1 {
+					ExecutionFailure::DatabaseUnavailable
+				} else {
+					ExecutionFailure::Other(format!("refused at attempt {attempt}"))
+				},
+				now + chrono::Duration::seconds(5 * attempt),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		let mut guard = repository.run.lock().unwrap();
+		let run = guard.as_mut().unwrap();
+		(run.state, run.recovery) =
+			aidash_domain::run_state::decode(run.phase(), run.stored_pending().unwrap()).unwrap();
+		assert!(run.state.failure_delivery());
+		if attempt < 3 {
+			assert_eq!(run.control, control);
+			assert_eq!(
+				match &run.state {
+					RunState::Waiting(wait) => wait.deadline(),
+					_ => None,
+				},
+				Some(now + chrono::Duration::seconds(5 * (attempt + 1)))
+			);
+		}
+		assert_eq!(run.causes.ended_by(), Some(TerminalKind::CouldNot));
+	}
+	let guard = repository.run.lock().unwrap();
+	let run = guard.as_ref().unwrap();
+	if control == RunControl::Cancelled {
+		assert_eq!(run.control, RunControl::Cancelled);
+		assert_eq!(
+			match &run.state {
+				RunState::Waiting(wait) => wait.deadline(),
+				_ => None,
+			},
+			Some(now + chrono::Duration::seconds(3615))
+		);
+		return;
+	}
+	assert_eq!(run.control, RunControl::Paused);
+	assert!(run.causes.wait_detail().unwrap().contains("Resume"));
 }

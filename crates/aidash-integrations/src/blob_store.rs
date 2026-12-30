@@ -43,23 +43,10 @@ struct Expected {
 /// for interrupted processes.
 pub struct ObjectBlobStore {
 	store: Arc<dyn ObjectStore>,
-	/// True only when the underlying object store guarantees immutable object
-	/// version, Tenant isolation, exact length, and verified SHA-256 on read.
-	immutable_verified: bool,
 }
 impl ObjectBlobStore {
 	pub fn new(store: Arc<dyn ObjectStore>) -> Self {
-		Self {
-			store,
-			immutable_verified: false,
-		}
-	}
-
-	/// Opt in to direct one-pass streaming only when the backend guarantees
-	/// immutable version integrity on read (ADR 0246).
-	pub fn with_immutable_verified(mut self, verified: bool) -> Self {
-		self.immutable_verified = verified;
-		self
+		Self { store }
 	}
 
 	async fn verify_existing(&self, path: &ObjectPath, digest: Digest, size: u64) -> Result<()> {
@@ -398,9 +385,6 @@ impl BlobStore for ObjectBlobStore {
 			}
 		}
 		Ok(())
-	}
-	fn guarantees_immutable_read_integrity(&self) -> bool {
-		self.immutable_verified
 	}
 
 	async fn put_if_absent_at(

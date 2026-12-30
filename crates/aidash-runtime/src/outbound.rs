@@ -20,7 +20,7 @@ pub async fn run(
 	while !*stopping.borrow() {
 		passes
 			.run(async {
-				let ids = repository.active_operations().await?;
+				let ids = repository.active_operations(outside).await?;
 				let mut group = TaskGroup::new();
 				let mut pending = ids.into_iter();
 				let mut in_flight = 0usize;
@@ -47,6 +47,7 @@ pub async fn run(
 				Ok(())
 			})
 			.await;
+		outside.require_disposed("the next pass")?;
 		passes.pause(&mut stopping).await;
 	}
 	Ok(())

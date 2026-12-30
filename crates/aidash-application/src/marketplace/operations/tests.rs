@@ -13,7 +13,6 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use rstest::rstest;
-use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(crate) struct DeploymentAdministratorFixture {
@@ -21,7 +20,6 @@ pub(crate) struct DeploymentAdministratorFixture {
 	pub(crate) principal: Principal,
 	pub(crate) approving: Option<String>,
 	pub(crate) approved: BTreeSet<(String, String)>,
-	requests: BTreeMap<String, Value>,
 	pub(crate) events: Vec<(String, Value)>,
 	pub(crate) approvals: Vec<(String, EntityRef, i64, bool)>,
 	pub(crate) restrictions: Vec<aidash_domain::identity::catalog::RestrictionChange>,
@@ -33,7 +31,6 @@ impl DeploymentAdministratorFixture {
 			principal: Principal::DeploymentAdministrator,
 			approving: Some("owner".into()),
 			approved: BTreeSet::new(),
-			requests: BTreeMap::new(),
 			events: vec![],
 			approvals: vec![],
 			restrictions: vec![],
@@ -180,14 +177,6 @@ impl DeploymentAdministratorScope for DeploymentAdministratorFixture {
 	async fn event(&mut self, kind: &str, payload: Value) -> Result<()> {
 		self.inner.record(&format!("event:{kind}"))?;
 		self.events.push((kind.into(), payload));
-		Ok(())
-	}
-	async fn adoption_replay(&mut self, key: &str) -> Result<Option<Value>> {
-		Ok(self.requests.get(key).cloned())
-	}
-	async fn remember_adoption(&mut self, key: &str, record: Value) -> Result<()> {
-		self.inner.record("remember_adoption")?;
-		self.requests.insert(key.into(), record);
 		Ok(())
 	}
 	async fn raw_definition(&mut self, reference: &EntityRef) -> Result<Entry> {

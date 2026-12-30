@@ -14,56 +14,6 @@ set -euo pipefail
 dir="${1:?artifact directory is required}"
 expected_sha="${2:?expected git SHA is required}"
 
-verify_manifest_exact() {
-	local target_dir="$1"
-	local sums_name="$2"
-	shift 2
-	python3 - "$target_dir" "$sums_name" "$@" <<'PY'
-import hashlib
-from pathlib import Path
-import re
-import sys
-
-directory = Path(sys.argv[1])
-manifest = directory / sys.argv[2]
-expected = sys.argv[3:]
-line_re = re.compile(r"^([0-9a-fA-F]{64}) [ \*]([^\s/]+)$")
-
-seen: dict[str, str] = {}
-for lineno, raw in enumerate(manifest.read_text(encoding="utf-8").splitlines(), 1):
-    if not raw.strip():
-        continue
-    m = line_re.match(raw)
-    if not m:
-        raise SystemExit(f"Invalid checksum manifest entry in {manifest}:{lineno}: {raw!r}")
-    digest, name = m.group(1).lower(), m.group(2)
-    if name in (".", "..") or "/" in name or "\\" in name:
-        raise SystemExit(f"Disallowed path in checksum manifest {manifest}:{lineno}: {name!r}")
-    if name in seen:
-        raise SystemExit(f"Duplicate entry in checksum manifest {manifest}:{lineno}: {name!r}")
-    seen[name] = digest
-
-expected_set = set(expected)
-actual_set = set(seen.keys())
-if actual_set != expected_set:
-    missing = sorted(expected_set - actual_set)
-    extra = sorted(actual_set - expected_set)
-    raise SystemExit(
-        f"Checksum manifest {manifest} entries mismatch expected files (missing={missing}, extra={extra})"
-    )
-
-for name in expected:
-    target = directory / name
-    if not target.is_file() or target.is_symlink():
-        raise SystemExit(f"Expected regular file missing or symlinked: {target}")
-    actual_digest = hashlib.sha256(target.read_bytes()).hexdigest()
-    if actual_digest != seen[name]:
-        raise SystemExit(
-            f"SHA-256 mismatch for {name}: manifest={seen[name]} actual={actual_digest}"
-        )
-PY
-}
-
 write_manifest_exact() {
 	local target_dir="$1"
 	local sums_name="$2"
@@ -77,7 +27,8 @@ directory = Path(sys.argv[1])
 manifest = directory / sys.argv[2]
 lines = []
 for name in sys.argv[3:]:
-    digest = hashlib.sha256((directory / name).read_bytes()).hexdigest()
+    with (directory / name).open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     lines.append(f"{digest}  {name}")
 manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
@@ -105,7 +56,7 @@ if "$has_entries"; then
 		echo "server-release-binaries SHA mismatch: artifact=$actual_sha expected=$expected_sha" >&2
 		exit 1
 	fi
-	verify_manifest_exact "$dir" SHA256SUMS aidash manage
+	python3 "$(dirname "${BASH_SOURCE[0]}")/verify_artifact_manifest.py" "$dir" SHA256SUMS aidash manage
 	chmod +x "$dir/aidash" "$dir/manage"
 	echo "Verified shared server release binaries for $expected_sha."
 	exit 0
@@ -133,7 +84,7 @@ if [[ -x scripts/install-ci-protoc.sh && ${GITHUB_ACTIONS:-} == true ]]; then
 	scripts/install-ci-protoc.sh
 fi
 
-cargo build --locked --release -p aidash-server --bin aidash --bin manage
+"$(dirname "$0")/build-ci-server-release.sh"
 release=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/release")')
 mkdir -p "$dir"
 cp "$release/aidash" "$release/manage" "$dir/"

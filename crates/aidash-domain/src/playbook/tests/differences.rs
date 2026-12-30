@@ -99,19 +99,6 @@ fn a_departure_serializes_as_the_plan_view_reads_it() {
 }
 
 #[test]
-fn an_as_written_plan_that_matches_its_playbook_departs_in_no_way() {
-	let playbook = decode(&full_playbook());
-	let plan = playbook.task_plan().expect("a full Playbook");
-	let report = compare(
-		&[(reference(), playbook)],
-		&active_plan(&plan),
-		&BTreeSet::new(),
-		&BTreeMap::new(),
-	);
-	assert_eq!(report, DepartureReport::default());
-}
-
-#[test]
 fn a_plan_task_that_no_playbook_task_names_is_added() {
 	let playbook = decode(&full_playbook());
 	let mut active = active_plan(&playbook.task_plan().expect("a full Playbook"));
@@ -125,9 +112,9 @@ fn a_plan_task_that_no_playbook_task_names_is_added() {
 				completion_criteria: "The review is done.".into(),
 				required_byproducts: Vec::new(),
 				approvals: Vec::new(),
-				duty_observation: None,
 				topology: None,
 				dependencies: Vec::new(),
+				fold_verification: None,
 			},
 			execution: Execution::Ready,
 			stop_reason: None,

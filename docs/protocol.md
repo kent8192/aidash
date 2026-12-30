@@ -33,7 +33,9 @@ A token is bound to one request, so a captured token reaches no other endpoint. 
 
 ### Remote Grants that sleep and hand work on
 
-A Remote Grant's lifetime (1 to 3600 seconds) is its admission deadline. Once this grant's Home binding records the receiver's activation, the grant lives while the original Task still awaits its first claim or while the receiver holds the unfinished Task. Before the first claim, the Task must still be `OPEN`, unowned and at the revision pinned by both the grant and its binding. This lets a Run queue for its Working Area before its first Stint. The grant ends when the Task is Completed, Failed, Cancelled or Abandoned, and at once when the Home revokes it. A grant whose activation the Home never recorded, whose Task someone else claimed, or whose Task a retry reopened still expires with its lifetime. The Home re-evaluates the whole delegation chain every time it describes the grant or runs a scoped command, so a broken chain refuses every use. Every Home check uses this liveness rule. The Tool Ask list (ADR 0139) additionally requires the receiver to hold the Task. Hourly renewal of `expires_at` (ADR 0109 amendment of 2026-11-17) extends a grant by another hour only while its activation is recorded, the original Task is awaiting its first claim or the receiver holds the unfinished Task at the bound revision, and its chain still holds. A grant whose activation the Home never recorded is therefore never renewed, and a started grant the renewal can no longer extend (its receiver unreachable, say) stays live under the rule. The receiver never pins `expires_at`, so a renewal ends no admission. A receiver that has started the Run leaves liveness to the Home's describe instead of its pinned copy of `expires_at`; for a Home's request about one of its Runs (Live preview) it still requires the admission to be open and the Run not ended, and holds a Run that never started to the pinned lifetime. The receiver may still pause or cancel the Run, and its administrator may disable the Peer Mapping or the Node Registration, at any time.
+A Remote Grant's lifetime (1 to 3600 seconds) is its admission deadline. Once this grant's Home binding records the receiver's activation, the grant lives while the original Task still awaits its first claim or while the receiver holds the unfinished Task. Before the first claim, the Task must still be `OPEN`, unowned and at the revision pinned by both the grant and its binding. This lets a Run queue for its Working Area before its first Stint. The grant ends when the Task is Completed, Failed, Cancelled or Abandoned, and at once when the Home revokes it. A grant whose activation the Home never recorded, whose Task someone else claimed, or whose Task a retry reopened still expires with its lifetime. The Home re-evaluates the whole delegation chain every time it describes the grant or runs a scoped command, so a broken chain refuses every use. Every new scoped effect requires a live grant. The Tool Ask list (ADR 0139) additionally requires the receiver to hold the Task. Hourly renewal of `expires_at` (ADR 0109 amendment of 2026-11-17) extends a grant by another hour only while its activation is recorded, the original Task is awaiting its first claim or the receiver holds the unfinished Task at the bound revision, and its chain still holds. A grant whose activation the Home never recorded is therefore never renewed, and a started grant the renewal can no longer extend (its receiver unreachable, say) stays live under the rule. The receiver never pins `expires_at`, so a renewal ends no admission. A receiver that has started the Run leaves liveness to the Home's describe instead of its pinned copy of `expires_at`; for a Home's request about one of its Runs (Live preview) it still requires the admission to be open and the Run not ended, and holds a Run that never started to the pinned lifetime. The receiver may still pause or cancel the Run, and its administrator may disable the Peer Mapping or the Node Registration, at any time.
+
+If a terminal command ended the Task and its reply was lost, the original receiver may still retrieve the committed receipt for that grant and admission (ADR 0253). This read-only exception covers completion and terminal transitions only. It cannot authorize a new key, reopen ordinary reads or survive explicit revocation. For `run_message_complete`, the Home matches the command key, operation, Run and settlement version. The receiver must resend its frozen request. The Home checks the completion and settlement on first execution only. A retry with changed text or a changed or missing settlement returns the original result without applying the new payload. Changing the version under the same key conflicts.
 
 A Run that a Remote Grant started may call `agent_discover` and `task_delegate` (#654; ADR 0109 amendment). Their Tool Reach is the Home's Thread, so across Tenants both the Home's Federation Tool Request and the receiving Node's Allowance must name them (ADR 0139); they are not among the default tools, and the Home checks its own Request again before it serves `discover` or `delegate`. Every Task stays at its Home Node, so every hop is a Remote Grant from that Home:
 
@@ -41,6 +43,28 @@ A Run that a Remote Grant started may call `agent_discover` and `task_delegate` 
 - `task_delegate` sends the scoped command `delegate` for a child the grant created. For the Home's own Node the Home admits the child locally, as before. For any other Node, the receiver's own Node included, the Home checks the child under the command's lease, releases it, and then prepares and activates a Remote Grant of its own for the child under the grant's whole chain, never as its root person alone: every subject of the chain, the receiver's executor included, must be allowed `task.delegate` on the child and `federation.execute` on the target Node, the new grant carries that chain, and a prepared grant is reused only for exactly that chain. A retry reuses the prepared grant.
 - The receiving Node of the Run consents through its policy's `tool.invoke` on the tool, the Agent's `allow_task_delegation`, and `task.delegate` on the Home's Task as the foreign resource `{home}/tasks/{id}`. Only `task_delegate` names a Task other than the Run's own, and only one the Home records as this grant's output (it asks with the scoped command `created_task` before taking its lease); that Task is judged with its own attributes (`source_thread_id`, `source_task_id`, `source_parent_task_id`), never the admitted Task's. Any other id is answered like a Task that does not exist. The Home judges the chain by its own policy: the root person, every Agent of the chain its policy knows, and `federation.execute` on the target Node; it strips only the new receiver's executor when it does not know it. An earlier receiver's executor therefore must be an Agent subject of the Home's policy, as it already must for the Home to admit a Task that executor created; otherwise the hop is refused. Each target decides by its own Node Registration, Peer Mapping, policy and Catalog Approval.
 - There is no depth limit (ADR 0143). A Run admitted from another Node, or working a Task another Node's Run created, already runs under the strictest Data Protection policy (ADR 0104). Results reach the Home directly from every hop; a Run fetches Thread Attachments only from its direct Home, through `POST /thread-attachment/1/fetch`, in parts of at most 4 MiB (`offset` in, `next_offset` out) and checks the whole attachment's SHA-256 after the last part.
+- A Remote Grant may disclose attachment metadata while the direct Home denies the byte fetch. The Home also requires a current Peer Mapping for the delegate's request. An `offset` equal to the attachment size requests an empty final part under that same authority. The receiver uses it to check availability during selection and replay. Every subsequent part is authorized again. If access ends, the next inference names the unavailable attachment and omits its bytes (ADR 0108).
+
+### Goal judgment during scoped execution
+
+Before judging a standalone Task, the worker requests `task` with
+`with_goal_revision: true`. The Home returns the Goal and its `goal_revision`
+from the same snapshot. The initial revision is 1 and each edit increments it,
+including an edit that restores earlier text. Claiming the Task changes the
+Task revision independently.
+
+Upgrade Homes before deploying workers that require Goal revisions. A worker
+refuses a Task with a Goal before calling the judge if the Home omits
+`goal_revision` or returns anything other than a positive integer. An older
+Home can still return a plain Task without a Goal or accept a declared
+`could_not` failure without judgment. The Task revision cannot
+stand in for a missing Goal revision.
+
+The worker includes that Goal revision in the `goal_verdict` command and its
+replay key. The Home checks the expected revision under the Task lock before
+recording a verdict. A peer that omits the field can submit a new verdict only
+for the initial revision. Existing command receipts keep their replay identity.
+The grant, owner and Task revision checks still apply to each command.
 
 ### `run_queued`
 
@@ -481,18 +505,18 @@ submission succeeds. A stream request with `Last-Event-ID: -1` starts from the
 current high-water mark; the dashboard refreshes state after the connection is
 established and then resumes from acknowledged event IDs on reconnect.
 
-Optional thread snapshots are reduced to the selected model's available
-context budget before history compaction, with a `snapshot_truncated` marker.
-The durable thread remains intact and tools can retrieve omitted details.
+Before history compaction, the harness can shorten a Task description in
+the Native request and set `snapshot_truncated`. The stored Task stays
+intact. The snapshot shares at most `context_window / 4` bytes across
+identity and Task fields, with less space when fixed content is large.
+See [how much of a Task description reaches the Agent](features/context-projection.md#how-much-of-a-task-description-reaches-the-agent)
+for the calculation and when `thread_read` can retrieve omitted text.
 Automatic semantic retrieval skips budgets too small to contain provenance.
 
 Agent registration uses the registered window to size optional context.
 Under `deferred@1`, registration measures Mandatory exposure, Eager tool
-definitions and eager Skill blocks plus the full `metadata_bytes`,
-`schema_bytes` and `skill_bytes` budgets. Exceeding the planning window leaves no optional quota.
-Registration rejects any single tool
-definition over `schema_bytes`, or any Registry or attached Skill block over
-`skill_bytes`, naming the alias and size.
+definitions, Eager Skill blocks, and the initial unloaded capability index.
+Exceeding the planning window leaves no optional quota.
 
 ### Unconfirmed items
 
@@ -554,6 +578,16 @@ if they block termination, consumption rolls back too. The executor sends the ID
 of the settlement it saved before the first send as `key`. The home answers a
 repeated `key` with its first result, although `revision` and `through_seq` may
 have changed since. Legacy key-based terminal requests remain supported.
+
+A receiver stop can come from local Node deletion. Before closing an unsent
+`could_not` declaration as cancelled, the receiver asks the Home for
+`run_message_cancelled_attempt` with the original `attempt_id`. This read-only
+command returns a boolean. The Home confirms only a committed cancellation
+without a Completion for the authenticated Node pair, Tenant, revoked grant,
+admission, Task and attempt. The receiver rechecks the attempt under its Run
+lock. A negative answer, a lost reply or an older Home leaves the existing
+failure delivery and retry path in charge. Frozen requests retain their
+original disposition and key.
 
 The fence migration backfills well-formed peer-prefixed corrections for active
 home tasks without requiring a local run row. Scoped admission fetches home

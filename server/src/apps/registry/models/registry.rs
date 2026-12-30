@@ -19,4 +19,7 @@ pub struct Definition {
 	pub kind: DefinitionKind,
 	#[field]
 	pub metadata: Json<Value>,
+	/// Native definition retained solely to verify frozen Marketplace dependencies.
+	#[field(null = true)]
+	pub pre_0138_metadata: Option<Json<Value>>,
 }

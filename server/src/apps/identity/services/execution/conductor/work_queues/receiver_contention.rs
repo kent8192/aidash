@@ -3,6 +3,7 @@ use super::{
 	Message, RunInput, Store, migrate::deliver_carried_text, notify_run_caused, relay_run_text,
 };
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::agent_result::{NoticeText, render_texts};
 use aidash_domain::{
@@ -215,7 +216,11 @@ async fn a_ready_receiver_takes_notices_and_member_results_while_its_row_is_held
 		.unwrap();
 	}
 	tx.commit().await.unwrap();
-	let member = store.run(&scope, member).await.unwrap().metadata();
+	let member =
+		crate::database::test_root(async |outside| store.run(outside, &scope, member).await)
+			.await
+			.unwrap()
+			.metadata();
 	let mut holder = store.pool.begin(&scope).await.unwrap();
 	RunInput::locked_run(&mut *holder, creator).await.unwrap();
 
@@ -285,6 +290,14 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 		|update| {
 			update
 				.value("control", "CANCELLED")
+				.value_expr(
+					reinhardt::query::Alias::new("control_source"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+				)
 				.and_where(Expr::col("id").eq(Expr::value(ended)));
 		},
 	)
@@ -339,18 +352,20 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 		}
 	}
 	tx.rollback().await.unwrap();
+	// Agents wrote these, so they are delivered marked as quoted (ADR 0258).
+	let quoted = |text: &str| aidash_domain::agent_result::NoticeText::agent(text).render();
 	assert_eq!(
 		producers,
 		[
 			(
 				conductor,
-				"Topology Request: a wider review.".to_owned(),
+				quoted("Topology Request: a wider review."),
 				Some(participant)
 			),
-			(successor, "Which format?".to_owned(), Some(participant)),
-			(successor, "Use Markdown.".to_owned(), Some(conductor)),
-			(next, "Which format?".to_owned(), Some(participant)),
-			(next, "Use Markdown.".to_owned(), Some(conductor)),
+			(successor, quoted("Which format?"), Some(participant)),
+			(successor, quoted("Use Markdown."), Some(conductor)),
+			(next, quoted("Which format?"), Some(participant)),
+			(next, quoted("Use Markdown."), Some(conductor)),
 		]
 	);
 }
@@ -389,7 +404,9 @@ async fn queue_locks_yield_to_the_creator_or_a_writable_thread(
 		.await
 		.unwrap();
 	let creator = receiver(&store, &scope, &root, "leader").await;
-	let run = store.run(&scope, creator).await.unwrap();
+	let run = crate::database::test_root(async |outside| store.run(outside, &scope, creator).await)
+		.await
+		.unwrap();
 	let subnode = Subnode {
 		id: SubnodeId(Uuid::new_v4()),
 		tenant: "acme".into(),

@@ -7,6 +7,7 @@
 use super::{Access, drive::NodeChecks};
 use crate::apps::drives::repository::{DriveSource, load_sources};
 use crate::apps::workspaces::models::{Conversation, Message, Task};
+use crate::database::lock_order::{LockKey, LockMode, LockResource};
 use crate::{Result, domain};
 use aidash_application::ports::authorization::visibility::provenance::RecordedRead;
 use aidash_domain::registry::bindings::BindingSnapshot;
@@ -14,7 +15,7 @@ use aidash_domain::{nodes::NodeName, registry::EntityRef};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
 	Alias, BinOper, Expr, ExprTrait as _, IntoIden, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr, types::PgBinOper,
+	QueryStatementBuilder as _, SelectStatement, SimpleExpr, types::PgBinOper,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -140,7 +141,7 @@ struct StateRows {
 	/// Each page Run's Run Inputs and outputs, so a walk of the page asks once.
 	ledgers: BTreeMap<Uuid, aidash_domain::provenance::Ledger>,
 	/// Recorded producers of every source a page Run read.
-	publication_producers: BTreeMap<(String, Uuid), Uuid>,
+	publication_producers: BTreeMap<(String, Uuid), Vec<Uuid>>,
 	registry_reads: BTreeMap<Uuid, Vec<StateRegistryRead>>,
 	definitions: Loaded<(String, String), Value>,
 	catalog_restrictions: Option<NodeEntries<Option<Value>>>,
@@ -152,6 +153,7 @@ struct StateRows {
 	received: BTreeMap<Uuid, Option<(String, Uuid, String)>>,
 	binding_runs: BTreeSet<Uuid>,
 	memory_reads: BTreeSet<Uuid>,
+	app_reads: BTreeSet<Uuid>,
 	semantic_reads: BTreeMap<Uuid, Vec<(Uuid, i64)>>,
 	core_execution_scopes: BTreeMap<
 		Uuid,
@@ -471,6 +473,7 @@ enum StateBatchRow {
 	Received(StateReceived),
 	Core(StateCoreRun),
 	Memory(StateRunId),
+	App(StateRunId),
 	Binding(StateRunId),
 	Semantic(StateSemanticRead),
 }
@@ -495,7 +498,8 @@ struct StateRunInput {
 struct StatePublication {
 	resource_kind: String,
 	resource_id: Uuid,
-	producer_run_id: Uuid,
+	producer_run_id: Option<Uuid>,
+	relay_runs: Option<Vec<Uuid>>,
 }
 
 #[derive(Deserialize)]
@@ -528,6 +532,14 @@ struct StateProducedOutput {
 	resource_id: Uuid,
 	owner: Uuid,
 	remote: bool,
+}
+
+#[derive(Deserialize)]
+struct PublicationRelays {
+	thread_id: Uuid,
+	resource_kind: String,
+	resource_id: Uuid,
+	relay_runs: Vec<Uuid>,
 }
 
 /// Which of `wanted` nobody has asked for yet, marking them as asked.
@@ -766,7 +778,7 @@ impl Access {
 		&mut self,
 		run: Uuid,
 		sources: &[RecordedRead],
-	) -> Option<BTreeMap<(String, Uuid), Uuid>> {
+	) -> Option<BTreeMap<(String, Uuid), Vec<Uuid>>> {
 		let rows = self.current_state_rows()?;
 		rows.ledgers.get(&run)?;
 		Some(
@@ -776,7 +788,7 @@ impl Access {
 					let key = (kind.clone(), *id);
 					rows.publication_producers
 						.get(&key)
-						.map(|producer| (key, *producer))
+						.map(|runs| (key, runs.clone()))
 				})
 				.collect(),
 		)
@@ -808,26 +820,18 @@ impl Access {
 			received: BTreeMap::new(),
 			binding_runs: BTreeSet::new(),
 			memory_reads: BTreeSet::new(),
+			app_reads: BTreeSet::new(),
 			semantic_reads: BTreeMap::new(),
 			core_execution_scopes: BTreeMap::new(),
 			humans: BTreeMap::new(),
 		});
 	}
-	pub(crate) async fn prepare_state_builtin_definitions(&mut self) -> Result<()> {
-		let wanted: BTreeSet<_> = aidash_application::registry::system::declarations(
-			&crate::bootstrap::registry_validation(),
-			&self.node_id,
-		)?
-		.into_iter()
-		.map(|entry| (entry.id, entry.version))
-		.collect();
-		// One preload reads them once, whichever of its loads comes first.
-		if self
-			.current_state_rows()
-			.is_some_and(|rows| wanted.is_subset(&rows.definitions.asked))
-		{
-			return Ok(());
-		}
+	// Separate IN predicates can return extra pairs. Each caller filters by
+	// the exact keys it requested before populating its own cache.
+	async fn load_state_definitions(
+		&mut self,
+		wanted: &BTreeSet<EntryKey>,
+	) -> Result<Vec<StateDefinition>> {
 		let ids: BTreeSet<_> = wanted.iter().map(|(id, _)| id.as_str()).collect();
 		let versions: BTreeSet<_> = wanted.iter().map(|(_, version)| version.as_str()).collect();
 		let query = Query::select()
@@ -845,7 +849,7 @@ impl Access {
 			crate::database::lock_order::LockResource::Registry,
 			&keys,
 		);
-		let entries: Vec<StateDefinition> = crate::database::lock_order::query_all(
+		crate::database::lock_order::query_all(
 			self.tx.native_mut(),
 			crate::database::lock_order::LockResource::Registry,
 			keys,
@@ -863,7 +867,25 @@ impl Access {
 			)
 			.map_err(Into::into)
 		})
-		.collect::<Result<Vec<_>>>()?;
+		.collect()
+	}
+
+	pub(crate) async fn prepare_state_builtin_definitions(&mut self) -> Result<()> {
+		let wanted: BTreeSet<_> = aidash_application::registry::system::declarations(
+			&crate::bootstrap::registry_validation(),
+			&self.node_id,
+		)?
+		.into_iter()
+		.map(|entry| (entry.id, entry.version))
+		.collect();
+		// One preload reads them once, whichever of its loads comes first.
+		if self
+			.current_state_rows()
+			.is_some_and(|rows| wanted.is_subset(&rows.definitions.asked))
+		{
+			return Ok(());
+		}
+		let entries = self.load_state_definitions(&wanted).await?;
 		if let Some(rows) = self.read_lookups.state.as_mut() {
 			rows.definitions.asked.extend(wanted.iter().cloned());
 			for entry in entries {
@@ -1065,6 +1087,12 @@ impl Access {
 		}
 		Ok(())
 	}
+	pub(crate) fn exclude_preloaded_definitions(&mut self, keys: &mut BTreeSet<EntryKey>) {
+		if let Some(rows) = self.current_state_rows() {
+			keys.retain(|key| !rows.definitions.asked.contains(key));
+		}
+	}
+
 	pub(crate) fn state_definition(
 		&mut self,
 		reference: &EntityRef,
@@ -1135,6 +1163,12 @@ impl Access {
 		let rows = self.current_state_rows()?;
 		rows.metadata(run)?;
 		Some(rows.memory_reads.contains(&run))
+	}
+	/// Whether the Run has read data through an App or a Script tool.
+	pub(crate) fn state_app_reads(&mut self, run: Uuid) -> Option<bool> {
+		let rows = self.current_state_rows()?;
+		rows.metadata(run)?;
+		Some(rows.app_reads.contains(&run))
 	}
 	pub(crate) fn state_semantic_reads(&mut self, run: Uuid) -> Option<Vec<(Uuid, i64)>> {
 		self.current_state_rows()?.semantic_reads.get(&run).cloned()
@@ -1282,6 +1316,192 @@ impl Access {
 		self.prepare_state_runs_inner(&metadata, &snapshots).await
 	}
 
+	pub(super) fn state_run_query(
+		&self,
+		run_ids: &[Uuid],
+		task_ids: &[Uuid],
+		early_definitions: &BTreeSet<EntryKey>,
+	) -> (SelectStatement, Vec<(LockResource, LockKey, LockMode)>) {
+		// These are independent row reads under one authority. UNION ALL keeps the
+		// ordinary visibility checks in Rust while avoiding a round trip per table.
+		// Remote reads and admissions also belong to the local Tenant.
+		// Their Node columns identify the peer.
+		let tenant = self.identity.tenant.as_str();
+		let selection = |table: &str, kind: &str, id_column: &str, ids: &[Uuid]| {
+			let mut query = Query::select();
+			query
+				.expr_as(Expr::value(kind).cast_as("text"), Alias::new("kind"))
+				.expr_as(
+					SimpleExpr::FunctionCall(
+						"to_jsonb".into_iden(),
+						vec![Expr::col("item").into()],
+					),
+					Alias::new("row"),
+				)
+				.from_as(Alias::new(table), Alias::new("item"))
+				.and_where(Expr::col(("item", "tenant")).eq(Expr::value(tenant)))
+				.and_where(
+					Expr::col((Alias::new("item"), Alias::new(id_column)))
+						.is_in(ids.iter().copied().map(Expr::value)),
+				);
+			query
+		};
+		let mut query = selection("human_requests", "human", "run_id", run_ids);
+		query.union_all(selection("tasks", "task", "id", task_ids));
+		for (table, kind) in [
+			("authorization_run_outputs", "run_output"),
+			("authorization_remote_outputs", "grant_output"),
+		] {
+			let mut outputs = selection(table, kind, "resource_id", task_ids);
+			outputs.and_where(
+				Expr::col((Alias::new("item"), Alias::new("resource_kind")))
+					.eq(Expr::value("task")),
+			);
+			query.union_all(outputs);
+		}
+		for (table, kind, id_column) in [
+			("authorization_run_reads", "source", "run_id"),
+			("drive_run_reads", "drive_source", "run_id"),
+			("authorization_run_registry_reads", "registry", "run_id"),
+			("authorization_run_remote_reads", "remote", "run_id"),
+			("task_executions", "snapshot", "id"),
+			("core_run_scopes", "core", "run_id"),
+			("semantic_run_reads", "semantic", "run_id"),
+			("authorization_run_inputs", "run_input", "run_id"),
+			("authorization_run_outputs", "own_output", "run_id"),
+		] {
+			query.union_all(selection(table, kind, id_column, run_ids));
+		}
+		// The producers of what these Runs read, for the Read Recheck walk.
+		let mut publications = Query::select();
+		publications
+			.expr_as(
+				Expr::value("publication").cast_as("text"),
+				Alias::new("kind"),
+			)
+			.expr_as(
+				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
+				Alias::new("row"),
+			)
+			.from_as(Alias::new("authorization_publications"), Alias::new("item"))
+			.and_where(Expr::col(("item", "tenant")).eq(Expr::value(tenant)))
+			.and_where(
+				Expr::col((Alias::new("item"), Alias::new("resource_id"))).in_subquery(
+					// orm-query-exception: select source IDs inside the publication branch of the UNION.
+					Query::select()
+						.column(Alias::new("resource_id"))
+						.from(Alias::new("authorization_run_reads"))
+						.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+						.and_where(
+							Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)),
+						)
+						.to_owned(),
+				),
+			);
+		query.union_all(publications);
+		let mut received_query =
+			selection("authorization_remote_admissions", "received", "id", run_ids);
+		let semantic = SimpleExpr::Binary(
+			Box::new(Expr::col((Alias::new("item"), Alias::new("description"))).into()),
+			BinOper::PgOperator(PgBinOper::JsonGetByIndex),
+			Box::new(Expr::value("semantic").into()),
+		);
+		let mode = SimpleExpr::Binary(
+			Box::new(semantic),
+			BinOper::PgOperator(PgBinOper::JsonGetAsText),
+			Box::new(Expr::value("mode").into()),
+		);
+		received_query.and_where(mode.eq(Expr::value("required_home")));
+		query.union_all(received_query);
+		// Whether a Run has any of these; the reads themselves load only then.
+		for (table, kind) in [
+			("memory_document_reads", "memory"),
+			("app_run_reads", "app"),
+		] {
+			let mut readers = Query::select();
+			readers
+				.distinct()
+				.column(Alias::new("run_id"))
+				.from(Alias::new(table))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)));
+			let mut present = Query::select();
+			present
+				.expr_as(Expr::value(kind).cast_as("text"), Alias::new("kind"))
+				.expr_as(
+					SimpleExpr::FunctionCall(
+						"to_jsonb".into_iden(),
+						vec![Expr::col("item").into()],
+					),
+					Alias::new("row"),
+				)
+				.from_subquery(readers, Alias::new("item"));
+			query.union_all(present);
+		}
+		// Referenced locking CTEs hold the same shared row locks through the
+		// enclosing transaction; order Registry (1300) before MemoryRunBindings (2720).
+		let mut cte_entries = Vec::new();
+		if !early_definitions.is_empty() {
+			let ids: BTreeSet<_> = early_definitions
+				.iter()
+				.map(|(id, _)| id.as_str())
+				.collect();
+			let versions: BTreeSet<_> = early_definitions
+				.iter()
+				.map(|(_, version)| version.as_str())
+				.collect();
+			// orm-query-exception: the preload takes Registry locks in a referenced CTE.
+			let mut locked = Query::select();
+			locked
+				.columns(["id", "version", "metadata"].map(Alias::new))
+				.from(Alias::new("registry"))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
+				.and_where(Expr::col("version").is_in(versions.into_iter().map(Expr::value)))
+				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+				.order_by(Alias::new("version"), reinhardt::query::Order::Asc);
+			crate::database::lock_order::queries::lock_cte(&mut locked, LockMode::Share);
+			query.with_cte("state_locked_definitions", locked);
+			cte_entries.push((LockResource::Registry, LockKey::All, LockMode::Share));
+			let mut rows = Query::select();
+			rows.expr_as(
+				Expr::value("definition").cast_as("text"),
+				Alias::new("kind"),
+			)
+			.expr_as(
+				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
+				Alias::new("row"),
+			)
+			.from_as(Alias::new("state_locked_definitions"), Alias::new("item"));
+			query.union_all(rows);
+		}
+		// orm-query-exception: order and lock bindings in the same CTE batch as the Registry.
+		let mut bindings_query = Query::select();
+		bindings_query
+			.column(Alias::new("run_id"))
+			.from(Alias::new("memory_run_bindings"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("run_id"), reinhardt::query::Order::Asc);
+		crate::database::lock_order::queries::lock_cte(&mut bindings_query, LockMode::Share);
+		query.with_cte("state_locked_bindings", bindings_query);
+		cte_entries.push((
+			LockResource::MemoryRunBindings,
+			LockKey::All,
+			LockMode::Share,
+		));
+		let mut binding_rows = Query::select();
+		binding_rows
+			.expr_as(Expr::value("binding").cast_as("text"), Alias::new("kind"))
+			.expr_as(
+				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
+				Alias::new("row"),
+			)
+			.from_as(Alias::new("state_locked_bindings"), Alias::new("item"));
+		query.union_all(binding_rows);
+		(query, cte_entries)
+	}
+
 	async fn prepare_state_runs_inner(
 		&mut self,
 		runs: &[domain::RunMetadata],
@@ -1318,187 +1538,7 @@ impl Access {
 		} else {
 			BTreeSet::new()
 		};
-		// These are independent row reads under one authority. UNION ALL keeps the
-		// ordinary visibility checks in Rust while avoiding a round trip per table.
-		let selection = |table: &str, kind: &str, id_column: &str, ids: &[Uuid]| {
-			let mut query = Query::select();
-			query
-				.expr_as(Expr::value(kind).cast_as("text"), Alias::new("kind"))
-				.expr_as(
-					SimpleExpr::FunctionCall(
-						"to_jsonb".into_iden(),
-						vec![Expr::col("item").into()],
-					),
-					Alias::new("row"),
-				)
-				.from_as(Alias::new(table), Alias::new("item"))
-				.and_where(
-					Expr::col((Alias::new("item"), Alias::new(id_column)))
-						.is_in(ids.iter().copied().map(Expr::value)),
-				);
-			query
-		};
-		let mut query = selection("human_requests", "human", "run_id", &run_ids);
-		query.union_all(selection("tasks", "task", "id", &task_ids));
-		for (table, kind) in [
-			("authorization_run_outputs", "run_output"),
-			("authorization_remote_outputs", "grant_output"),
-		] {
-			let mut outputs = selection(table, kind, "resource_id", &task_ids);
-			outputs.and_where(
-				Expr::col((Alias::new("item"), Alias::new("resource_kind")))
-					.eq(Expr::value("task")),
-			);
-			query.union_all(outputs);
-		}
-		for (table, kind, id_column) in [
-			("authorization_run_reads", "source", "run_id"),
-			("drive_run_reads", "drive_source", "run_id"),
-			("authorization_run_registry_reads", "registry", "run_id"),
-			("authorization_run_remote_reads", "remote", "run_id"),
-			("task_executions", "snapshot", "id"),
-			("core_run_scopes", "core", "run_id"),
-			("semantic_run_reads", "semantic", "run_id"),
-			("authorization_run_inputs", "run_input", "run_id"),
-			("authorization_run_outputs", "own_output", "run_id"),
-		] {
-			query.union_all(selection(table, kind, id_column, &run_ids));
-		}
-		// The producers of what these Runs read, for the Read Recheck walk.
-		let mut publications = Query::select();
-		publications
-			.expr_as(
-				Expr::value("publication").cast_as("text"),
-				Alias::new("kind"),
-			)
-			.expr_as(
-				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
-				Alias::new("row"),
-			)
-			.from_as(Alias::new("authorization_publications"), Alias::new("item"))
-			.and_where(
-				Expr::col((Alias::new("item"), Alias::new("tenant")))
-					.eq(Expr::value(&self.identity.tenant)),
-			)
-			.and_where(Expr::col((Alias::new("item"), Alias::new("producer_run_id"))).is_not_null())
-			.and_where(
-				Expr::col((Alias::new("item"), Alias::new("resource_id"))).in_subquery(
-					Query::select()
-						.column(Alias::new("resource_id"))
-						.from(Alias::new("authorization_run_reads"))
-						.and_where(
-							Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)),
-						)
-						.to_owned(),
-				),
-			);
-		query.union_all(publications);
-		let mut received_query = selection(
-			"authorization_remote_admissions",
-			"received",
-			"id",
-			&run_ids,
-		);
-		let semantic = SimpleExpr::Binary(
-			Box::new(Expr::col((Alias::new("item"), Alias::new("description"))).into()),
-			BinOper::PgOperator(PgBinOper::JsonGetByIndex),
-			Box::new(Expr::value("semantic").into()),
-		);
-		let mode = SimpleExpr::Binary(
-			Box::new(semantic),
-			BinOper::PgOperator(PgBinOper::JsonGetAsText),
-			Box::new(Expr::value("mode").into()),
-		);
-		received_query
-			.and_where(
-				Expr::col((Alias::new("item"), Alias::new("tenant")))
-					.eq(Expr::value(&self.identity.tenant)),
-			)
-			.and_where(mode.eq(Expr::value("required_home")));
-		query.union_all(received_query);
-		let mut memory_ids = Query::select();
-		memory_ids
-			.distinct()
-			.column(Alias::new("run_id"))
-			.from(Alias::new("memory_document_reads"))
-			.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)));
-		let mut memory_query = Query::select();
-		memory_query
-			.expr_as(Expr::value("memory").cast_as("text"), Alias::new("kind"))
-			.expr_as(
-				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
-				Alias::new("row"),
-			)
-			.from_subquery(memory_ids, Alias::new("item"));
-		query.union_all(memory_query);
-		// Referenced locking CTEs hold the same shared row locks through the
-		// enclosing transaction; order Registry (1300) before MemoryRunBindings (2720).
-		let mut cte_entries = Vec::new();
-		if !early_definitions.is_empty() {
-			let ids: BTreeSet<_> = early_definitions
-				.iter()
-				.map(|(id, _)| id.as_str())
-				.collect();
-			let versions: BTreeSet<_> = early_definitions
-				.iter()
-				.map(|(_, version)| version.as_str())
-				.collect();
-			let mut locked = Query::select();
-			locked
-				.columns(["id", "version", "metadata"].map(Alias::new))
-				.from(Alias::new("registry"))
-				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
-				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
-				.and_where(Expr::col("version").is_in(versions.into_iter().map(Expr::value)))
-				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-				.order_by(Alias::new("version"), reinhardt::query::Order::Asc);
-			crate::database::lock_order::queries::lock_cte(
-				&mut locked,
-				crate::database::lock_order::LockMode::Share,
-			);
-			query.with_cte("state_locked_definitions", locked);
-			cte_entries.push((
-				crate::database::lock_order::LockResource::Registry,
-				crate::database::lock_order::LockKey::All,
-				crate::database::lock_order::LockMode::Share,
-			));
-			let mut rows = Query::select();
-			rows.expr_as(
-				Expr::value("definition").cast_as("text"),
-				Alias::new("kind"),
-			)
-			.expr_as(
-				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
-				Alias::new("row"),
-			)
-			.from_as(Alias::new("state_locked_definitions"), Alias::new("item"));
-			query.union_all(rows);
-		}
-		let mut bindings_query = Query::select();
-		bindings_query
-			.column(Alias::new("run_id"))
-			.from(Alias::new("memory_run_bindings"))
-			.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)))
-			.order_by(Alias::new("run_id"), reinhardt::query::Order::Asc);
-		crate::database::lock_order::queries::lock_cte(
-			&mut bindings_query,
-			crate::database::lock_order::LockMode::Share,
-		);
-		query.with_cte("state_locked_bindings", bindings_query);
-		cte_entries.push((
-			crate::database::lock_order::LockResource::MemoryRunBindings,
-			crate::database::lock_order::LockKey::All,
-			crate::database::lock_order::LockMode::Share,
-		));
-		let mut binding_rows = Query::select();
-		binding_rows
-			.expr_as(Expr::value("binding").cast_as("text"), Alias::new("kind"))
-			.expr_as(
-				SimpleExpr::FunctionCall("to_jsonb".into_iden(), vec![Expr::col("item").into()]),
-				Alias::new("row"),
-			)
-			.from_as(Alias::new("state_locked_bindings"), Alias::new("item"));
-		query.union_all(binding_rows);
+		let (query, cte_entries) = self.state_run_query(&run_ids, &task_ids, &early_definitions);
 		let (sql, values) = query.build(PostgresQueryBuilder);
 		let batch: Vec<StateBatchRow> = crate::database::lock_order::queries::query_cte_all(
 			self.tx.native_mut(),
@@ -1526,9 +1566,11 @@ impl Access {
 			mut received,
 			mut core_runs,
 			mut memory,
+			mut app_readers,
 			mut bindings,
 			mut semantic,
 		) = (
+			Vec::new(),
 			Vec::new(),
 			Vec::new(),
 			Vec::new(),
@@ -1558,8 +1600,9 @@ impl Access {
 				StateBatchRow::RunInput(row) => run_inputs.push(row),
 				StateBatchRow::OwnOutput(row) => own_outputs.push(row),
 				StateBatchRow::Publication(row) => {
-					publication_producers
-						.insert((row.resource_kind, row.resource_id), row.producer_run_id);
+					let mut runs = row.relay_runs.unwrap_or_default();
+					runs.extend(row.producer_run_id);
+					publication_producers.insert((row.resource_kind, row.resource_id), runs);
 				}
 				StateBatchRow::DriveSource(row) => sources.push(StateSource {
 					run_id: row.run_id,
@@ -1573,6 +1616,7 @@ impl Access {
 				StateBatchRow::Received(row) => received.push(row),
 				StateBatchRow::Core(row) => core_runs.push(row),
 				StateBatchRow::Memory(row) => memory.push(row),
+				StateBatchRow::App(row) => app_readers.push(row),
 				StateBatchRow::Binding(row) => bindings.push(row),
 				StateBatchRow::Semantic(row) => semantic.push(row),
 			}
@@ -1655,45 +1699,7 @@ impl Access {
 			}
 		}
 		if !missing.is_empty() {
-			let ids: BTreeSet<_> = missing.iter().map(|(id, _)| id.as_str()).collect();
-			let versions: BTreeSet<_> = missing
-				.iter()
-				.map(|(_, version)| version.as_str())
-				.collect();
-			let query = Query::select()
-				.columns(["id", "version", "metadata"].map(Alias::new))
-				.from(Alias::new("registry"))
-				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
-				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
-				.and_where(Expr::col("version").is_in(versions.into_iter().map(Expr::value)))
-				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-				.order_by(Alias::new("version"), reinhardt::query::Order::Asc)
-				.to_owned();
-			let keys = vec![crate::database::lock_order::LockKey::All];
-			let behavior = crate::database::lock_order::late(
-				self.tx.native_mut(),
-				crate::database::lock_order::LockResource::Registry,
-				&keys,
-			);
-			let entries: Vec<StateDefinition> = crate::database::lock_order::query_all(
-				self.tx.native_mut(),
-				crate::database::lock_order::LockResource::Registry,
-				keys,
-				crate::database::lock_order::LockMode::Share,
-				behavior,
-				query,
-				None,
-				None,
-			)
-			.await?
-			.into_iter()
-			.map(|row| {
-				serde_json::from_value(
-					reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
-				)
-				.map_err(Into::into)
-			})
-			.collect::<Result<Vec<_>>>()?;
+			let entries = self.load_state_definitions(&missing).await?;
 			for entry in entries {
 				let key = (entry.id, entry.version);
 				if missing.contains(&key) {
@@ -1743,6 +1749,7 @@ impl Access {
 			remote_reads: runs.iter().map(|run| (run.id, Vec::new())).collect(),
 			binding_runs: bindings.into_iter().map(|row| row.run_id).collect(),
 			memory_reads: memory.into_iter().map(|row| row.run_id).collect(),
+			app_reads: app_readers.into_iter().map(|row| row.run_id).collect(),
 			semantic_reads: runs.iter().map(|run| (run.id, Vec::new())).collect(),
 			received: runs.iter().map(|run| (run.id, None)).collect(),
 			core_execution_scopes: runs.iter().map(|run| (run.id, None)).collect(),
@@ -1847,13 +1854,22 @@ impl Access {
 
 	async fn prepare_drive_sources(&mut self, sources: &[RecordedRead]) -> Result<()> {
 		let files = &self.walk_sources().drive_files;
-		let wanted: BTreeSet<_> = sources
+		let mut wanted: BTreeSet<_> = sources
 			.iter()
 			.filter(|(_, kind, id)| kind == "drive_file" && !files.asked.contains(id))
 			.map(|(_, _, id)| *id)
 			.collect();
+		// A Task Plan read walks once per Participant and shares these rows
+		// between the walks (ADR 0116).
+		if let Some(plan) = self.plan_sources() {
+			wanted.retain(|id| !plan.files.contains_key(id));
+		}
 		for chunk in wanted.into_iter().collect::<Vec<_>>().chunks(512) {
 			let loaded = load_sources(self.tx.as_mut(), &self.identity.tenant, chunk).await?;
+			if let Some(plan) = self.plan_sources() {
+				plan.files
+					.extend(loaded.iter().map(|entry| (entry.id, entry.clone())));
+			}
 			let files = &mut self.walk_sources().drive_files;
 			files.asked.extend(chunk.iter().copied());
 			files
@@ -2079,6 +2095,7 @@ impl Access {
 					.expr_as(Expr::col(Alias::new(owner)), Alias::new("owner"))
 					.expr_as(Expr::value(remote).cast_as("bool"), Alias::new("remote"))
 					.from(Alias::new(table))
+					.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
 					.and_where(
 						Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)),
 					)
@@ -2107,35 +2124,64 @@ impl Access {
 					.or_default()
 					.push(row.owner);
 			}
-			return Ok(());
-		}
-		for (table, owner, into_grants) in [
-			("authorization_run_outputs", "run_id", false),
-			("authorization_remote_outputs", "grant_id", true),
-		] {
-			let (sql, values) = Query::select()
-				.columns(["thread_id", "resource_kind", "resource_id"].map(Alias::new))
-				.expr_as(Expr::col(Alias::new(owner)), Alias::new("owner"))
-				.from(Alias::new(table))
-				.and_where(Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)))
-				.and_where(Expr::col("resource_kind").is_in(kinds.iter().copied().map(Expr::value)))
-				.and_where(Expr::col("resource_id").is_in(ids.iter().copied().map(Expr::value)))
-				.order_by(Alias::new(owner), Order::Asc)
-				.build(PostgresQueryBuilder);
-			let rows: Vec<ProducedOutput> = self.fetch_rows(&sql, values).await?;
-			for row in rows {
-				let lookups = &mut self.read_lookups;
-				let loaded = if into_grants {
-					&mut lookups.grants
-				} else {
-					&mut lookups.producers
-				};
-				loaded
-					.found
-					.entry((row.thread_id, row.resource_kind, row.resource_id))
-					.or_default()
-					.push(row.owner);
+		} else {
+			for (table, owner, into_grants) in [
+				("authorization_run_outputs", "run_id", false),
+				("authorization_remote_outputs", "grant_id", true),
+			] {
+				let (sql, values) = Query::select()
+					.columns(["thread_id", "resource_kind", "resource_id"].map(Alias::new))
+					.expr_as(Expr::col(Alias::new(owner)), Alias::new("owner"))
+					.from(Alias::new(table))
+					.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
+					.and_where(
+						Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)),
+					)
+					.and_where(
+						Expr::col("resource_kind").is_in(kinds.iter().copied().map(Expr::value)),
+					)
+					.and_where(Expr::col("resource_id").is_in(ids.iter().copied().map(Expr::value)))
+					.order_by(Alias::new(owner), Order::Asc)
+					.build(PostgresQueryBuilder);
+				let rows: Vec<ProducedOutput> = self.fetch_rows(&sql, values).await?;
+				for row in rows {
+					let lookups = &mut self.read_lookups;
+					let loaded = if into_grants {
+						&mut lookups.grants
+					} else {
+						&mut lookups.producers
+					};
+					loaded
+						.found
+						.entry((row.thread_id, row.resource_kind, row.resource_id))
+						.or_default()
+						.push(row.owner);
+				}
 			}
+		}
+		// Combined system notices carry contributing Runs in `relay_runs` without
+		// recording false ownership rows in `authorization_run_outputs`.
+		// orm-query-exception: batched relay_runs preload across threads/kinds/ids for visibility.
+		let (sql, values) = Query::select()
+			.columns(["thread_id", "resource_kind", "resource_id", "relay_runs"].map(Alias::new))
+			.from(Alias::new("authorization_publications"))
+			.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
+			.and_where(Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("resource_kind").is_in(kinds.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("resource_id").is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("relay_runs").is_not_null())
+			.build(PostgresQueryBuilder);
+		let relays: Vec<PublicationRelays> = self.fetch_rows(&sql, values).await?;
+		for row in relays {
+			let entry = self
+				.read_lookups
+				.producers
+				.found
+				.entry((row.thread_id, row.resource_kind, row.resource_id))
+				.or_default();
+			entry.extend(row.relay_runs);
+			entry.sort_unstable();
+			entry.dedup();
 		}
 		Ok(())
 	}

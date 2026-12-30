@@ -1,3 +1,4 @@
+import { JudgmentDetails } from "../judgment-activity";
 import { uploadFile } from "../uploads";
 import { ProviderToolActivity } from "../provider-tools";
 import { ExternalAgentHistory } from "./external-agent-history";
@@ -167,7 +168,7 @@ export function OperationsDialog({
       let cursor: string | null = null;
       do {
         const page = await humanRequests(
-          { run: d.request!.run_id, state: "all", cursor },
+          { run: d.request!.run_id, state: "all", cursor: cursor ?? undefined },
           { signal },
         );
         const match = page.items.find((item) => item.id === d.request!.id);
@@ -207,11 +208,15 @@ export function OperationsDialog({
     : [];
   const started = useQuery({
     queryKey: ["task-has-runs", task?.id, task?.revision],
-    enabled: task?.status === "OPEN",
+    enabled: d.kind === "taskDetail" && task?.status === "OPEN",
     queryFn: async ({ signal }) => {
       let cursor: string | null = null;
       do {
-        const page = await taskRunPage(task!.id, { cursor }, { signal });
+        const page = await taskRunPage(
+          task!.id,
+          { cursor: cursor ?? undefined },
+          { signal },
+        );
         if (page.items.length) return true;
         cursor = page.next_cursor;
       } while (cursor);
@@ -1146,6 +1151,7 @@ function RunPanel({
           }
         />
       )}
+      <JudgmentDetails activity={run.context?.judgment_run} />
       <ProviderToolActivity
         context={run.context}
         journal={query.data?.pages.flatMap(

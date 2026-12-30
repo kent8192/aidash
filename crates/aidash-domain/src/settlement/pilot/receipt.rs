@@ -75,6 +75,8 @@ pub struct PilotEndpoints {
 	consumer: String,
 	tools_fingerprint: String,
 	destination: String,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	requires_files: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -84,6 +86,8 @@ struct PilotEndpointsWire {
 	consumer: String,
 	tools_fingerprint: String,
 	destination: String,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	requires_files: bool,
 }
 
 impl TryFrom<PilotEndpointsWire> for PilotEndpoints {
@@ -96,6 +100,10 @@ impl TryFrom<PilotEndpointsWire> for PilotEndpoints {
 			wire.tools_fingerprint,
 			wire.destination,
 		)
+		.map(|mut endpoints| {
+			endpoints.requires_files = wire.requires_files;
+			endpoints
+		})
 	}
 }
 
@@ -111,6 +119,7 @@ impl PilotEndpoints {
 			consumer: consumer.into(),
 			tools_fingerprint: tools_fingerprint.into(),
 			destination: destination.into(),
+			requires_files: false,
 		};
 		require_text(
 			"Pilot endpoints",
@@ -149,6 +158,15 @@ impl PilotEndpoints {
 
 	pub fn tools_fingerprint(&self) -> &str {
 		&self.tools_fingerprint
+	}
+
+	/// Set from the queue output contract before looking at the sample.
+	pub fn requiring_files(mut self) -> Self {
+		self.requires_files = true;
+		self
+	}
+	pub fn requires_files(&self) -> bool {
+		self.requires_files
 	}
 
 	pub fn destination(&self) -> &str {

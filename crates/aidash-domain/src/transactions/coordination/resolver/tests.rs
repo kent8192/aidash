@@ -1,7 +1,7 @@
 use super::*;
 use crate::transactions::coordination::{
 	VotePhase, abortable, commit_ready, decision_matches,
-	tests::{manifest, share, state},
+	tests::{manifest, state},
 	validate_acknowledgement,
 };
 use Coordinator2pcActivity::{Suspended, Terminal};
@@ -40,11 +40,11 @@ fn acknowledge(
 		coordinator: part.coordinator.clone(),
 		digest: proof.digest,
 		manifest: json!(part),
-		phase: phase.as_str().into(),
+		phase,
 		updated_at: status.created_at,
 	};
-	assert_eq!(abortable(&row).unwrap(), can_abort);
-	assert_eq!(commit_ready(&row).unwrap(), can_commit);
+	assert_eq!(abortable(&row), can_abort);
+	assert_eq!(commit_ready(&row), can_commit);
 	let participant = match phase {
 		Reserved | Prepared | Applied => {
 			Participant2pcActivity::Suspended(Participant2pcWaitResolver::CoordinatorDecisionPoll {
@@ -59,15 +59,15 @@ fn acknowledge(
 	// Crash after the participant write but before recording the acknowledgement.
 	assert_eq!(restart(status, vote), expected);
 	validate_acknowledgement(&part, status, action, &row).unwrap();
-	vote.phase = row.phase;
-	assert_eq!(vote.vote_phase().unwrap().as_str(), phase.as_str());
+	vote.phase = row.phase.into();
+	assert_eq!(vote.phase.as_str(), phase.as_str());
 }
 
 fn pending() -> (Status, Vote) {
 	let manifest = manifest();
 	let vote = Vote {
 		node_id: manifest.participants[0].node_id.clone(),
-		phase: VotePhase::Pending.as_str().into(),
+		phase: VotePhase::Pending,
 	};
 	(state(&manifest, None, false), vote)
 }
@@ -86,7 +86,10 @@ fn commit_recovers_through_application_and_visibility() {
 	// The final acknowledgement is durable, but Complete is not yet recorded.
 	assert_eq!(restart(&status, &vote), Suspended(ReadyToComplete));
 	let (step, _) = next_transition(&status, std::slice::from_ref(&vote)).unwrap();
-	assert_eq!(step.phase(), "COMPLETE");
+	assert_eq!(
+		step.phase(),
+		crate::transactions::CoordinatorPhase::Complete
+	);
 	status.complete = true;
 	assert_eq!(restart(&status, &vote), Terminal);
 }
@@ -109,29 +112,11 @@ fn durable_abort_recovers_before_and_after_prepare() {
 }
 
 #[test]
-fn corrupt_snapshots_cannot_hide_behind_an_earlier_action_or_terminal_decision() {
-	let (mut status, pending) = pending();
-	let bad = Vote {
-		node_id: "aidash://other".into(),
-		phase: "BROKEN".into(),
-	};
-	assert!(status.activity(&[pending, bad.clone()]).is_err());
-	status.decision = Some("COMMIT".into());
-	status.visible = true;
-	assert!(status.activity(&[bad]).is_err());
-	let part = share(&manifest());
+fn corrupt_phases_are_rejected_before_recovery() {
+	// Recovery now accepts only typed phases. Reject malformed durable data
+	// when it is decoded, before either resolver can make a decision.
+	assert!(serde_json::from_value::<VotePhase>(json!("BROKEN")).is_err());
 	for phase in ["PENDING", "BROKEN", "prepared", ""] {
-		let row = LocalStatus {
-			id: status.id,
-			coordinator: part.coordinator.clone(),
-			digest: status.digest.clone(),
-			manifest: json!(part),
-			phase: phase.into(),
-			updated_at: status.created_at,
-		};
-		assert!(row.activity().is_err());
-		assert!(abortable(&row).is_err());
-		assert!(commit_ready(&row).is_err());
-		assert!(validate_acknowledgement(&part, &status, Finish, &row).is_err());
+		assert!(serde_json::from_value::<ParticipantPhase>(json!(phase)).is_err());
 	}
 }

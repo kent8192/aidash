@@ -191,6 +191,7 @@ pub(crate) async fn home_hosts(
 #[cfg(test)]
 mod tests {
 	use crate::apps::execution::test_database::{DatabaseFixture, database, fixture_scratch_space};
+	use crate::database::fixture::PoolFixture as _;
 	use rstest::rstest;
 	use uuid::Uuid;
 
@@ -403,7 +404,7 @@ mod tests {
 		assert_eq!(itself.unwrap(), own);
 		for refused in cycle {
 			assert!(
-				matches!(&refused, Err(error) if error.is_forbidden()),
+				matches!(&refused, Err(crate::Error::Internal(message)) if message.contains("cycle")),
 				"{refused:?}"
 			);
 		}

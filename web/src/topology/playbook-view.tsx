@@ -11,31 +11,12 @@ import {
   playbookTopology,
   taskViolations,
   violationsAt,
-  violationText,
   type Playbook,
   type Seat,
   type Violation,
 } from "./playbook";
+import { ViolationList } from "./violation-list";
 import { TopologyPicture } from "./picture";
-
-function ViolationList({
-  violations,
-  label,
-}: {
-  violations: Violation[];
-  label: string;
-}) {
-  if (!violations.length) return null;
-  return (
-    <ul aria-label={label} className="text-xs text-destructive">
-      {violations.map((violation, index) => (
-        <li key={index}>
-          {violation.path || "/"}: {violationText(violation)}
-        </li>
-      ))}
-    </ul>
-  );
-}
 
 function Field({ label, value }: { label: string; value?: string }) {
   return (

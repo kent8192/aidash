@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
+#[derive(Clone)]
 pub(crate) struct Providers {
 	pub federation: Federation,
 	pub home: Home,
@@ -71,6 +72,7 @@ impl ProviderSet for Providers {
 			tool: self.tool(binding, descriptor, &implementations())?,
 			description_note: None,
 			pinned: None,
+			tool_shape: None,
 			contract,
 			operation,
 			connection_scopes,
@@ -87,11 +89,43 @@ fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 	implementations
 }
 impl Providers {
+	/// Delivery tools injected for a remote Execution Node whose authenticated
+	/// admission carries Work Queue `delivery_refs` (shared between live tool
+	/// binding and deferred exposure catalog construction, ADR 0272).
+	pub(crate) async fn remote_delivery_tools(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<&'static [&'static str]> {
+		if run.is_local(self.federation.store.deployment.as_str()) {
+			return Ok(&[]);
+		}
+		use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
+		let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
+			.record(outside, run.id)
+			.await?
+		else {
+			return Ok(&[]);
+		};
+		let desc: aidash_domain::federation::execution::Description =
+			serde_json::from_value(record.description.clone())?;
+		if record.matches_run(&run.metadata(), &desc)
+			&& desc
+				.node_handoff
+				.is_some_and(|route| !route.delivery_refs.is_empty())
+		{
+			Ok(&["queue_delivery_read", "queue_delivery_decide"])
+		} else {
+			Ok(&[])
+		}
+	}
+
 	/// Coordination tools are intrinsic to a Subnode, independent of a member's Bindings.
 	pub(crate) fn coordination_tool(
 		&self,
 		run: &Run,
 		name: &str,
+		tool_shape: Option<aidash_domain::topology::team::TeamToolShape>,
 	) -> Result<Arc<dyn ExecutionTool>> {
 		let pinned = run.context.binding_snapshot.as_ref().and_then(|snapshot| {
 			snapshot.bindings.iter().find(|binding| {
@@ -107,6 +141,7 @@ impl Providers {
 			name,
 			None,
 			pinned.cloned(),
+			tool_shape,
 			super::files::run_read_bytes(Some(run)),
 		)
 	}
@@ -121,6 +156,7 @@ impl Providers {
 			name,
 			description_note,
 			None,
+			None,
 			super::files::run_read_bytes(None),
 		)
 	}
@@ -130,6 +166,7 @@ impl Providers {
 		name: &str,
 		description_note: Option<String>,
 		pinned: Option<ResolvedBinding>,
+		tool_shape: Option<aidash_domain::topology::team::TeamToolShape>,
 		read_bytes: usize,
 	) -> Result<Arc<dyn ExecutionTool>> {
 		let tool = implementations()
@@ -142,6 +179,7 @@ impl Providers {
 			tool,
 			description_note,
 			pinned,
+			tool_shape,
 			contract,
 			operation: Some(name.into()),
 			connection_scopes: Vec::new(),
@@ -227,6 +265,9 @@ struct ProviderTool {
 	description_note: Option<String>,
 	/// The declaration of a coordination alias that the Agent also bound.
 	pinned: Option<ResolvedBinding>,
+	/// Static Topology role shape for narrowing model-facing coordination
+	/// tool specifications without altering Registry declarations (ADR 0272).
+	tool_shape: Option<aidash_domain::topology::team::TeamToolShape>,
 	contract: ToolContract,
 	/// The core provider operation; integrations carry a transport instead.
 	operation: Option<String>,
@@ -258,6 +299,7 @@ impl ExecutionTool for ProviderTool {
 		if let Some(pinned) = &self.pinned {
 			spec = bound_specification(pinned, spec);
 		}
+		spec = aidash_application::tools::narrow_team_specification(spec, self.tool_shape);
 		if let Some(note) = &self.description_note {
 			spec.description.push_str(note);
 		}
@@ -297,7 +339,7 @@ impl ExecutionTool for ProviderTool {
 	}
 	async fn recorded(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		input: Value,
 		key: &str,
@@ -305,6 +347,7 @@ impl ExecutionTool for ProviderTool {
 		self.validate_input(&input)?;
 		self.tool
 			.recorded(
+				outside,
 				&ToolContext {
 					home: self.home.clone(),
 					store: self.store.clone(),

@@ -13,13 +13,14 @@ use aidash_server::{
 	authorization::Authorization, domain::Run, federation::Federation, harness::Harness,
 	registry::EntityRef,
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+use common::native_application as fixture;
 use common::*;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, Once};
 use uuid::Uuid;
-#[path = "support/fixtures.rs"]
-mod common;
 
 const PAGE_READING: &str = "aidash.research.page.fetch";
 const PAGE_TOOL: &str = "research_fetch";
@@ -74,12 +75,9 @@ impl Model {
 				}]})
 			}
 			Some(_) if !results.iter().any(|item| item["call"]["id"] == "load") => {
-				let description = &described.unwrap()["result"];
-				let digest = description["digest"].as_str().unwrap_or_else(|| {
-					panic!("capability_describe did not return a digest: {description}")
-				});
+				require_description(&described.unwrap()["result"]);
 				json!({"role":"assistant","content":null,"tool_calls":[{
-					"id":"load","type":"function","function":{"name":"capability_load","arguments":json!({"alias":alias,"digest":digest}).to_string()}
+					"id":"load","type":"function","function":{"name":"capability_load","arguments":json!({"alias":alias}).to_string()}
 				}]})
 			}
 			Some(arguments) => json!({"role":"assistant","content":null,"tool_calls":[{
@@ -98,6 +96,13 @@ impl Model {
 			"usage":{"prompt_tokens":1,"completion_tokens":1}
 		}))
 	}
+}
+
+fn require_description(description: &Value) {
+	assert_eq!(
+		description["status"], "done",
+		"capability_describe did not complete: {description}"
+	);
 }
 
 struct World {
@@ -216,10 +221,8 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-		f.registry
-			.register(&tenant, serde_json::from_value(entry).unwrap())
-			.await
-			.unwrap();
+		crate::common::register_entry(&f.registry, &tenant, serde_json::from_value(entry).unwrap())
+			.await;
 		approve(id, "1.0.0").await;
 	}
 	let token = subject_credential(&f.store, "acme", "alice").await;
@@ -270,7 +273,11 @@ async fn intent_rows(world: &World) -> Vec<(Option<String>, Value, String)> {
 }
 
 async fn only_run(world: &World) -> Run {
-	let mut runs = world.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let mut runs = aidash_server::database::test_root(async |outside| {
+		world.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(runs.len(), 1, "one Run was admitted");
 	runs.remove(0)
 }
@@ -281,7 +288,11 @@ async fn step_until(world: &World, run: Uuid, mut done: impl FnMut(&Run) -> bool
 	};
 	for _ in 0..60 {
 		harness.worker_once().await.unwrap();
-		let current = world.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			world.f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		if done(&current) {
 			return current;
 		}
@@ -292,7 +303,11 @@ async fn step_until(world: &World, run: Uuid, mut done: impl FnMut(&Run) -> bool
 			current.causes
 		);
 	}
-	let current = world.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		world.f.store.run(outside, &TEST_FIXTURE, run).await
+	})
+	.await
+	.unwrap();
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
@@ -317,16 +332,23 @@ fn page_results(run: &Run) -> Vec<Value> {
 }
 
 fn error_code(result: &Value) -> &str {
-	assert_eq!(result["status"], "error", "{result}");
+	code_of(result, "failed")
+}
+
+/// The code of a call Aidash itself refused, as opposed to one the site failed.
+fn refusal_code(result: &Value) -> &str {
+	code_of(result, "rejected")
+}
+
+fn code_of<'a>(result: &'a Value, status: &str) -> &'a str {
+	assert_eq!(result["status"], status, "{result}");
 	result["error"]["code"].as_str().unwrap()
 }
 
 #[rstest::rstest]
 #[tokio::test]
 async fn a_preinstalled_page_read_loads_and_runs_without_approvals(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Arrange
 	let world = world(fixture, true).await;
@@ -357,12 +379,15 @@ async fn a_preinstalled_page_read_loads_and_runs_without_approvals(
 	let run = only_run(&world).await;
 	let rows = intent_rows(&world).await;
 	assert_eq!(rows, vec![(None, json!([guide]), "alice".to_owned())]);
-	let task = world
-		.f
-		.store
-		.task(&TEST_FIXTURE, run.task_id)
-		.await
-		.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		world
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, run.task_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.description, description);
 
 	let finished = step_until(&world, run.id, |run| run.phase().as_str() == "COMPLETED").await;
@@ -405,9 +430,7 @@ async fn a_preinstalled_page_read_loads_and_runs_without_approvals(
 #[rstest::rstest]
 #[tokio::test]
 async fn url_intents_are_refused_without_page_reading_or_with_an_unusable_address(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Arrange
 	let world = world(fixture, true).await;
@@ -448,7 +471,16 @@ async fn url_intents_are_refused_without_page_reading_or_with_an_unusable_addres
 		assert!(body.to_string().contains("INVALID_URL_INTENT"), "{body}");
 	}
 	assert!(intent_rows(&world).await.is_empty());
-	assert!(world.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| world
+			.f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 	assert!(world.pages.all_calls().is_empty());
 	world.close().await;
 }
@@ -458,9 +490,7 @@ async fn url_intents_are_refused_without_page_reading_or_with_an_unusable_addres
 #[case("POST", true)]
 #[tokio::test]
 async fn web_request_uses_method_approval_and_stores_the_response(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 	#[case] method: &str,
 	#[case] effect: bool,
 ) {
@@ -607,7 +637,16 @@ async fn web_request_stops_after_ten_redirects() {
 		))
 		.await;
 	assert!(
-		matches!(result, Err(aidash_application::Error::Invalid(_))),
+		matches!(
+			&result,
+			Err(aidash_application::Error::ToolRefused(refusal))
+				if matches!(
+					**refusal,
+					aidash_domain::tool::ReceiptRefusal::Outside(
+						aidash_domain::tool::outside::OutsideRefusal::WebTooManyRedirects
+					)
+				)
+		),
 		"{result:?}"
 	);
 	let last = format!("/hop/{}", hops - 1);
@@ -642,9 +681,7 @@ async fn read<const N: usize>(world: &World, inputs: [Value; N]) -> [Value; N] {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_page_read_follows_a_same_host_redirect_and_refuses_the_others(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Arrange
 	let world = world(fixture, false).await;
@@ -717,10 +754,10 @@ async fn a_page_read_follows_a_same_host_redirect_and_refuses_the_others(
 	assert_eq!(followed["status"], "ok", "{followed}");
 	assert_eq!(followed["data"]["url"], world.page("/final"));
 	assert_eq!(followed["data"]["text"], "Arrived after one hop\n");
-	assert_eq!(error_code(&cross_host), "cross_host_redirect");
+	assert_eq!(error_code(&cross_host), "page_cross_host_redirect");
 	pages.calls_to("/landing").assert_not_called();
-	assert_eq!(error_code(&unpermitted), "non_public_destination");
-	assert_eq!(error_code(&looping), "provider_request_rejected");
+	assert_eq!(refusal_code(&unpermitted), "page_non_public_destination");
+	assert_eq!(error_code(&looping), "page_provider_request_rejected");
 	// The initial request and three redirects; the fourth is never followed.
 	assert_eq!(
 		(0..5)
@@ -728,8 +765,11 @@ async fn a_page_read_follows_a_same_host_redirect_and_refuses_the_others(
 			.collect::<Vec<_>>(),
 		[1, 1, 1, 1, 0]
 	);
-	assert_eq!(error_code(&without_location), "provider_response_invalid");
-	assert_eq!(error_code(&direct), "non_public_destination");
+	assert_eq!(
+		error_code(&without_location),
+		"page_provider_response_invalid"
+	);
+	assert_eq!(refusal_code(&direct), "page_non_public_destination");
 	blocked.calls_to("/admin").assert_not_called();
 	world.close().await;
 }
@@ -737,9 +777,7 @@ async fn a_page_read_follows_a_same_host_redirect_and_refuses_the_others(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_page_read_is_bounded_by_size_media_type_and_parts(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Arrange
 	let world = world(fixture, false).await;
@@ -805,13 +843,13 @@ async fn a_page_read_is_bounded_by_size_media_type_and_parts(
 	.await;
 
 	// Assert
-	assert_eq!(error_code(&huge), "response_too_large");
-	assert_eq!(error_code(&image), "unsupported_media");
-	assert_eq!(error_code(&busy), "provider_unavailable");
-	assert_eq!(error_code(&missing), "provider_request_rejected");
-	assert_eq!(error_code(&binary), "unsupported_media");
-	assert_eq!(error_code(&blank), "extraction_failed");
-	assert_eq!(error_code(&unknown_charset), "unsupported_media");
+	assert_eq!(error_code(&huge), "page_response_too_large");
+	assert_eq!(error_code(&image), "page_unsupported_media");
+	assert_eq!(error_code(&busy), "page_provider_unavailable");
+	assert_eq!(error_code(&missing), "page_provider_request_rejected");
+	assert_eq!(error_code(&binary), "page_unsupported_media");
+	assert_eq!(error_code(&blank), "page_extraction_failed");
+	assert_eq!(error_code(&unknown_charset), "page_unsupported_media");
 	assert_eq!(second["status"], "ok", "{second}");
 	assert_eq!(second["data"]["part"], 2);
 	assert_eq!(second["data"]["parts"], 3);
@@ -822,7 +860,7 @@ async fn a_page_read_is_bounded_by_size_media_type_and_parts(
 			.unwrap()
 			.contains("Line 000")
 	);
-	assert_eq!(error_code(&beyond), "no_such_part");
+	assert_eq!(error_code(&beyond), "page_no_such_part");
 	// Every call read the page again.
 	assert_eq!(pages.calls_to("/long").count(), 2);
 	world.close().await;
@@ -891,9 +929,7 @@ fn pdf_response(body: impl Into<String>) -> MockResponse {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_ones_fail(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Arrange
 	let world = world(fixture, false).await;
@@ -926,8 +962,8 @@ async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_on
 	.await;
 
 	// Assert
-	assert_eq!(error_code(&malformed), "extraction_failed");
-	assert_eq!(error_code(&oversized), "response_too_large");
+	assert_eq!(error_code(&malformed), "page_extraction_failed");
+	assert_eq!(error_code(&oversized), "page_response_too_large");
 	if cfg!(target_os = "linux") {
 		assert_eq!(report["status"], "ok", "{report}");
 		assert_eq!(report["data"]["media_type"], "application/pdf");
@@ -941,7 +977,7 @@ async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_on
 	} else {
 		// Without an address-space limit the child refuses every job, so the
 		// read fails closed instead of parsing unbounded (ADR 0053).
-		assert_eq!(error_code(&report), "extraction_failed");
+		assert_eq!(error_code(&report), "page_extraction_failed");
 	}
 	world.close().await;
 }
@@ -949,9 +985,7 @@ async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_on
 #[rstest::rstest]
 #[tokio::test]
 async fn web_request_truncates_multibyte_utf8_preview_at_character_boundary(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, true).await;
 	*world.model.web_request.lock().unwrap() = true;

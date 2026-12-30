@@ -46,6 +46,8 @@ def summarize(samples, root, now, max_age):
             if latest is None or epoch > latest[0]:
                 # A null list was not reported; an empty one is a measured zero.
                 usage = counts.get("usage")
+                if usage is not None and not isinstance(usage, list):
+                    raise ValueError
                 cache = None if usage is None else []
                 for entry in usage or []:
                     # Keep missing reports distinct from measured zero hits.

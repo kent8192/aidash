@@ -1,14 +1,16 @@
 //! A Deployment Administrator's Safety Stop of one Run (#485, ADR 0101).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::federation::Federation;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::late_subnode;
+use common::native_application as fixture;
 use reinhardt::query::QueryStatementBuilder as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
-#[path = "../../execution/tests/support/late_subnode.rs"]
-mod late_subnode;
 
 /// A Tenant with one local Run and one Run it executes for another Home.
 struct World {
@@ -63,13 +65,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		agent = Some(
-			f.registry
-				.register(
-					acme.tenant_name().unwrap(),
-					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
-				)
-				.await
-				.unwrap(),
+			crate::common::register_entry(&f.registry, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap()).await,
 		);
 	}
 	// An admitted Run keeps its origin, so the Tenant can resume it afterwards.
@@ -167,20 +163,17 @@ impl World {
 	}
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	let w = world(fixture).await;
+/// Three Subnodes, each made by the member Run of the one above it. Returns the
+/// Runs from the root down, and the Subnodes.
+async fn nested_subnodes(w: &World) -> (Vec<Uuid>, Vec<Uuid>) {
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let agent =
-		w.f.registry
-			.get(scope.tenant_name().unwrap(), "fixture-agent", "1.0.0")
-			.await
-			.unwrap();
+	let agent = crate::common::registry_entry(
+		&w.f.registry,
+		scope.tenant_name().unwrap(),
+		"fixture-agent",
+		"1.0.0",
+	)
+	.await;
 	let mut runs = vec![w.run];
 	let mut subnodes = vec![];
 	for depth in 1..=3 {
@@ -252,6 +245,16 @@ async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
 		runs.push(member.id);
 		subnodes.push(subnode);
 	}
+	(runs, subnodes)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let (runs, subnodes) = nested_subnodes(&w).await;
 	let expect = async |runs: &[Uuid], control: &str, source: &str, revision: i64| {
 		for run in runs {
 			let facts = w.facts(*run).await;
@@ -298,12 +301,43 @@ async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
 	assert_eq!(ended, 3);
 }
 
+/// A Tenant user's pause is weaker than a Safety Stop, so it does not keep a
+/// member Run from the cancellation (#2729).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_safety_stop_cancels_a_subnode_member_that_a_person_paused(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let (runs, _) = nested_subnodes(&w).await;
+	let (status, body) = common::request(
+		&w.app,
+		&w.subject,
+		"POST",
+		&format!("/api/executions/{}/control", runs[2]),
+		json!({"action":"pause"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let paused = w.facts(runs[2]).await;
+	assert_eq!(paused["control"], "PAUSED", "{paused}");
+	assert_eq!(paused["control_source"], "tenant", "{paused}");
+	let (status, body) = w.stop(w.run, Uuid::new_v4(), "cancel", 0).await;
+	assert_eq!(status, 200, "{body}");
+	for run in runs {
+		let facts = w.facts(run).await;
+		assert_eq!(facts["control"], "CANCELLED", "{facts}");
+		assert_eq!(
+			facts["control_source"], "deployment_administrator",
+			"{facts}"
+		);
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn the_administrator_reads_only_the_allowlisted_metadata(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let facts = w.facts(w.run).await;
@@ -338,9 +372,7 @@ async fn the_administrator_reads_only_the_allowlisted_metadata(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_stop_pauses_replays_and_never_resumes(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let key = Uuid::new_v4();
@@ -526,9 +558,7 @@ async fn a_stop_pauses_replays_and_never_resumes(
 #[rstest::rstest]
 #[tokio::test]
 async fn ordinary_control_refuses_every_administrator_action(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	for action in ["pause", "resume", "cancel"] {
@@ -553,9 +583,7 @@ async fn ordinary_control_refuses_every_administrator_action(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_subject_keeps_its_contract_and_may_not_send_administrator_fields(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	for extra in [
@@ -610,9 +638,7 @@ async fn a_subject_keeps_its_contract_and_may_not_send_administrator_fields(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let paused: Uuid = {
@@ -643,6 +669,11 @@ async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
 			|update| {
 				update
 					.value(Alias::new("control"), "PAUSED")
+					.value(Alias::new("control_source"), "system")
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust("control_revision + 1"),
+					)
 					.value_expr(
 						Alias::new("causes"),
 						Expr::cust(
@@ -657,7 +688,6 @@ async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
 		tx.commit().await.unwrap();
 		target
 	};
-	// An unaware writer of `control` still moves the revision, as the system.
 	let facts = w.facts(paused).await;
 	assert_eq!(facts["control_revision"], 1);
 	assert_eq!(facts["control_source"], "system");
@@ -680,9 +710,7 @@ async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_failed_audit_write_rolls_the_stop_back(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	// A real database fault on the audit insert, with no seam in production code.
@@ -705,9 +733,7 @@ async fn a_failed_audit_write_rolls_the_stop_back(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_receiver_run_is_stoppable_and_a_deleted_tenant_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	// Required-Home receiver: content hidden, still stoppable here.
@@ -747,9 +773,7 @@ async fn a_receiver_run_is_stoppable_and_a_deleted_tenant_is_refused(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_stop_does_not_wait_for_the_workers_own_run_references(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 	let w = world(fixture).await;
@@ -791,9 +815,7 @@ async fn a_stop_does_not_wait_for_the_workers_own_run_references(
 #[rstest::rstest]
 #[tokio::test]
 async fn one_operation_id_for_two_runs_conflicts_instead_of_failing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let key = Uuid::new_v4();

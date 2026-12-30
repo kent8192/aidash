@@ -5,16 +5,6 @@
 //! decisions: save it again, or discard it. Nothing deletes it on a timer.
 use super::*;
 use crate::authorization::access::Access;
-use aidash_domain::agent_result::PodNotice;
-
-/// What a Task Layer read answers once a person discarded the Layer.
-pub(crate) fn discarded_notice(task: Uuid, by: &str, at: DateTime<Utc>) -> PodNotice {
-	PodNotice::Discarded {
-		task,
-		by: by.to_owned(),
-		at,
-	}
-}
 
 /// Whether a person may discard the Layer: its Task ended, the Layer could
 /// not be saved or its missing volume is being recovered (#1710 decision 4),
@@ -46,6 +36,8 @@ async fn decide(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Layer not found".into()))?;
+	crate::apps::workspaces::repositories::conducted::hold_of_task(&mut access.tx, layer.task_id)
+		.await?;
 	// Locked, so the Task cannot resume while the decision commits.
 	let (thread, status) = inspection::task_info(&mut **access.tx, layer.task_id, true)
 		.await?
@@ -111,20 +103,4 @@ pub(crate) async fn save_again(
 	// The snapshot runs from the outbox once this transaction commits.
 	outbox::wake();
 	Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use aidash_domain::agent_result::Notify as _;
-
-	#[test]
-	fn a_read_of_a_discarded_layer_names_who_and_when() {
-		let task = Uuid::nil();
-		let at = DateTime::<Utc>::from_timestamp(1_796_700_000, 0).unwrap();
-		let text = discarded_notice(task, "alice", at).notice().render();
-		assert!(text.contains(&format!("The Task Layer of Task {task} was discarded")));
-		assert!(text.contains("\"alice\""));
-		assert!(text.contains(&at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
-	}
 }

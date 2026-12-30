@@ -44,7 +44,10 @@ impl TenantRegistration<'_> {
 		let Some(stored) = stored else {
 			return Ok(None);
 		};
-		if stored.request.0 != serde_json::to_value(entry)? {
+		if aidash_domain::registry::bindings::canonical_registration_value(&stored.request.0)
+			!= aidash_domain::registry::bindings::canonical_registration_value(
+				&serde_json::to_value(entry)?,
+			) {
 			return Err(aidash_application::Error::Conflict(
 				"registration idempotency key reused with different input".into(),
 			));
@@ -171,7 +174,9 @@ impl RegistrationScope for TenantRegistration<'_> {
 			.map_err(crate::Error::from)?
 			.pop()
 			.ok_or_else(|| crate::Error::NotFound("registry request".into()))?;
-		if stored.request.0 != request {
+		if aidash_domain::registry::bindings::canonical_registration_value(&stored.request.0)
+			!= aidash_domain::registry::bindings::canonical_registration_value(&request)
+		{
 			return Err(aidash_application::Error::Conflict(
 				"registration idempotency key reused with different input".into(),
 			));

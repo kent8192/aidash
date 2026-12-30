@@ -426,6 +426,9 @@ struct Entry {
 	last_probed_seq: u64,
 	begin_pending: bool,
 	blocker: Option<ProbeBlocker>,
+	/// The runtime of the test that registered it.
+	#[cfg(test)]
+	runtime: Option<tokio::runtime::Id>,
 }
 
 /// Hard ceiling on dedicated cleanup-observer connections process-wide; each
@@ -593,7 +596,7 @@ async fn backend_alive(
 	let (observed, alive_set) = query_batch_alive(
 		&mut conn,
 		&[identity.key.backend_pid],
-		&[identity.backend_start.clone()],
+		std::slice::from_ref(&identity.backend_start),
 	)
 	.await?;
 	assert_eq!(
@@ -936,9 +939,11 @@ async fn observe_endpoint(
 			// The same session check as every pooled connection (ADR 0200): an
 			// unauthenticated session proves nothing about a disposal.
 			let connected = tokio::time::timeout(super::limits::RELEASE_LIMIT, async {
-				let mut connection =
-					sqlx::PgConnection::connect_with(due[0].options.as_ref()).await?;
-				match super::workload::check(&mut connection).await {
+				let options = super::workload::refresh_options_credentials(due[0].options.as_ref())
+					.await
+					.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+				let mut connection = sqlx::PgConnection::connect_with(&options).await?;
+				match super::workload::check_for_options(&mut connection, &options).await {
 					Ok(()) => Ok(connection),
 					Err(error) => {
 						let _ = connection.close().await;
@@ -1095,11 +1100,13 @@ fn update_flag(map: &HashMap<StorageKey, Entry>) {
 }
 
 pub(crate) async fn run_owner<T>(work: impl Future<Output = T>) -> T {
-	if ACTIVE_OWNER.try_with(|_| ()).is_ok() {
-		return work.await;
-	}
-	let owner_id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
-	let _guard = OwnerGuard(owner_id);
+	let (owner_id, _guard) = match ACTIVE_OWNER.try_with(|&id| id) {
+		Ok(existing) => (existing, None),
+		Err(_) => {
+			let owner_id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
+			(owner_id, Some(OwnerGuard(owner_id)))
+		}
+	};
 	ACTIVE_OWNER.scope(owner_id, work).await
 }
 
@@ -1151,8 +1158,8 @@ impl Drop for OwnerGuard {
 	}
 }
 
-pub(super) async fn scope<T>(slot: Slot, work: impl AsyncFnOnce() -> T) -> T {
-	ACTIVE_SLOT.scope(slot, work()).await
+pub(super) async fn scope<T>(slot: Slot, work: impl Future<Output = T>) -> T {
+	ACTIVE_SLOT.scope(slot, work).await
 }
 
 pub(super) fn has_slot() -> bool {
@@ -1343,8 +1350,21 @@ pub(super) fn await_backend_termination(identity: &BackendIdentity) {
 }
 
 #[cfg(test)]
+fn test_runtime() -> Option<tokio::runtime::Id> {
+	tokio::runtime::Handle::try_current()
+		.ok()
+		.map(|handle| handle.id())
+}
+
+/// The disposals the calling test still waits for. Each test has a runtime of
+/// its own, so one that runs beside it does not change the count.
+#[cfg(test)]
 pub(crate) fn in_flight_count() -> usize {
-	lock_in_flight().len()
+	let runtime = test_runtime();
+	lock_in_flight()
+		.values()
+		.filter(|entry| entry.runtime == runtime)
+		.count()
 }
 
 #[cfg(test)]
@@ -1464,6 +1484,8 @@ impl PendingDisposal {
 					last_probed_seq: 0,
 					begin_pending: self.begin_pending,
 					blocker: None,
+					#[cfg(test)]
+					runtime: test_runtime(),
 				},
 			);
 			update_flag(&map);
@@ -1517,20 +1539,14 @@ impl Drop for PendingDisposal {
 	}
 }
 
-/// Ensure a future carrying a `Slot` stays `Send` when awaited inside `Pool`.
-#[allow(dead_code)]
-fn _assert_scope_send<F: Future + Send>(future: F) -> impl Future<Output = F::Output> + Send {
-	future
-}
-
 #[cfg(test)]
-#[allow(dead_code, clippy::duplicate_mod)]
-#[path = "../apps/execution/tests/support/workload_pki.rs"]
-mod test_pki;
+#[allow(dead_code)]
+use aidash_test_infra::workload_pki as test_pki;
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::database::fixture::PoolFixture as _;
 	use crate::database::{dispatch_provider, run_owner, run_root};
 	use futures_util::FutureExt;
 	use std::panic::AssertUnwindSafe;
@@ -1549,7 +1565,7 @@ mod tests {
 		let mut pending_a = run_owner(run_root(async |outside| {
 			let fence = outside.disposal_fence("tx A");
 			let slot = Arc::new(Mutex::new(Some(fence)));
-			let mut pending = scope(slot, async || {
+			let mut pending = scope(slot, async {
 				take_slot(backend).expect("slot must hold A's fence")
 			})
 			.await;
@@ -1572,7 +1588,7 @@ mod tests {
 			let _pending_b = run_root(async |outside| {
 				let fence = outside.disposal_fence("held B rollback");
 				let slot = Arc::new(Mutex::new(Some(fence)));
-				let mut pending = scope(slot, async || {
+				let mut pending = scope(slot, async {
 					take_slot(backend).expect("slot must hold B's fence")
 				})
 				.await;
@@ -1639,7 +1655,7 @@ mod tests {
 				let slot = Arc::new(Mutex::new(Some(
 					outside.disposal_fence("preflight and main"),
 				)));
-				scope(slot, async || {
+				scope(slot, async {
 					let mut preflight = take_slot(first).expect("the first takes the fence");
 					preflight.register_before_terminal();
 					preflight.confirm();
@@ -1870,10 +1886,11 @@ mod tests {
 			"workloads \"CN=worker,OU=default\" aidash_worker\n",
 			"workloads \"CN=egress-gateway,OU=default\" aidash_egress\n",
 			"workloads \"CN=preview-gateway,OU=default\" aidash_preview\n",
+			"workloads \"CN=runner,OU=default\" aidash_runner\n",
 			"workloads \"CN=memory-recovery,OU=default\" aidash_memory_recovery\n",
 			"workloads \"CN=activity,OU=default\" aidash_observer\n",
 		);
-		let mut image = GenericImage::new("aidash-orm-test-postgres", "17-pg-jsonschema-0.3.4")
+		let mut image = GenericImage::new("aidash-orm-test-postgres", "17-pgvector-0.8.7")
 			.with_exposed_port(5432.tcp())
 			.with_exposed_port(5433.tcp())
 			.with_wait_for(WaitFor::message_on_stderr(
@@ -1898,7 +1915,10 @@ mod tests {
 		for name in ["ca.pem", "tls.key", "tls.crt"] {
 			image = image.with_copy_to(format!("/tmp/{name}"), files.join(name));
 		}
-		let container = image.start().await.unwrap();
+		let container = aidash_test_infra::container_owner::owned_image(image)
+			.start()
+			.await
+			.unwrap();
 		let primary_port = container.get_host_port_ipv4(5432).await.unwrap();
 		let standby_port = container.get_host_port_ipv4(5433).await.unwrap();
 		let primary_admin_url = cert_url_for(primary_port, certificates.path(), "aidash");
@@ -2082,8 +2102,7 @@ mod tests {
 			select_backend_identity(&mut select);
 			let sql = select.to_string(PostgresQueryBuilder);
 			let row = tx.fetch_one(&sql, vec![]).await?;
-			let identity =
-				BackendIdentity::from_row(&row).map_err(reinhardt::core::exception::Error::from)?;
+			let identity = BackendIdentity::from_row(&row)?;
 			if let Some(wait) = hold_before_ready {
 				tokio::time::sleep(wait).await;
 			}
@@ -2457,8 +2476,7 @@ mod tests {
 				select_backend_identity(&mut select);
 				let sql = select.to_string(PostgresQueryBuilder);
 				let row = tx.fetch_one(&sql, vec![]).await?;
-				let identity = BackendIdentity::from_row(&row)
-					.map_err(reinhardt::core::exception::Error::from)?;
+				let identity = BackendIdentity::from_row(&row)?;
 				let _ = identity_tx.send(identity);
 				child_started.notify_one();
 				std::future::pending::<()>().await;
@@ -2481,7 +2499,7 @@ mod tests {
 		let (standby_instance, standby_alive) = query_batch_alive(
 			&mut standby_conn,
 			&[identity.key.backend_pid],
-			&[identity.backend_start.clone()],
+			std::slice::from_ref(&identity.backend_start),
 		)
 		.await
 		.unwrap();
@@ -2719,8 +2737,7 @@ mod tests {
 				select_backend_identity(&mut select);
 				let sql = select.to_string(PostgresQueryBuilder);
 				let row = tx.fetch_one(&sql, vec![]).await?;
-				let identity = BackendIdentity::from_row(&row)
-					.map_err(reinhardt::core::exception::Error::from)?;
+				let identity = BackendIdentity::from_row(&row)?;
 				assert!(
 					identity.instance.in_recovery,
 					"child must start on the hot standby before promotion"
@@ -2765,7 +2782,7 @@ mod tests {
 		let (promoted_instance, alive_set) = query_batch_alive(
 			&mut standby_admin,
 			&[identity.key.backend_pid],
-			&[identity.backend_start.clone()],
+			std::slice::from_ref(&identity.backend_start),
 		)
 		.await
 		.unwrap();
@@ -2871,8 +2888,7 @@ mod tests {
 					select_backend_identity(&mut select);
 					let sql = select.to_string(PostgresQueryBuilder);
 					let row = tx.fetch_one(&sql, vec![]).await?;
-					let identity = BackendIdentity::from_row(&row)
-						.map_err(reinhardt::core::exception::Error::from)?;
+					let identity = BackendIdentity::from_row(&row)?;
 					let _ = identity_tx.send(identity);
 					child_started.notify_one();
 					std::future::pending::<()>().await;
@@ -3099,8 +3115,7 @@ mod tests {
 			select_backend_identity(&mut select);
 			let sql = select.to_string(PostgresQueryBuilder);
 			let row = tx.fetch_one(&sql, vec![]).await?;
-			let identity =
-				BackendIdentity::from_row(&row).map_err(reinhardt::core::exception::Error::from)?;
+			let identity = BackendIdentity::from_row(&row)?;
 			if let Some(wait) = hold_before_ready {
 				tokio::time::sleep(wait).await;
 			}
@@ -3424,6 +3439,7 @@ mod tests {
 						last_probed_seq: 0,
 						begin_pending: false,
 						blocker: None,
+						runtime: test_runtime(),
 					},
 				);
 				update_flag(&map);
@@ -3499,10 +3515,14 @@ mod tests {
 		let child_raw_pool = raw_pool.clone();
 		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
 			Box::pin(async move {
-				let _epoch = crate::database::visibility::VisibilityEpoch::begin_on_pool(
-					&child_raw_pool,
-					"wave8_cancel_open",
-				)
+				let _epoch = crate::database::test_root(async |outside| {
+					crate::database::visibility::VisibilityEpoch::begin_on_pool(
+						outside,
+						&child_raw_pool,
+						"wave8_cancel_open",
+					)
+					.await
+				})
 				.await?;
 				child_epoch_ready.notify_one();
 				child_proceed.notified().await;

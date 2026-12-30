@@ -55,7 +55,7 @@ fn manifest() -> V {
 		capabilities: ACTIONS
 			.iter()
 			.copied()
-			.chain(["node-cache", "gvisor-installer", "watch"])
+			.chain(["node-cache", "space-stream", "gvisor-installer", "watch"])
 			.map(String::from)
 			.collect()
 	});

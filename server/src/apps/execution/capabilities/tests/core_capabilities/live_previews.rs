@@ -1,6 +1,16 @@
 //! Live previews: status, tickets, limits and the lifecycle stops that need no Pod.
 use super::*;
+use aidash_server::database::test_root;
 use chrono::{Duration, Utc};
+
+#[rstest::fixture]
+async fn preview_fixture(
+	#[from(capability_fixture)]
+	#[with("aidash://execution-test", async { "http://localhost:19999".into() }.boxed().shared(), FixtureRunner::Preview)]
+	core: CoreFuture,
+) -> CoreFixture {
+	core.await
+}
 
 async fn insert_running(c: &CoreFixture, id: Uuid, run: Uuid, state: &str) {
 	let now = Utc::now();
@@ -36,14 +46,13 @@ async fn live_row(c: &CoreFixture, id: Uuid) -> (String, Option<String>, bool) {
 async fn a_run_without_a_live_preview_reads_null(#[future] capability_fixture: CoreFixture) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/live-preview", run.id),
-		Value::Null,
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/live-preview", run.id),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body, json!({"live_preview": null, "may_stop": true}));
 }
@@ -130,7 +139,7 @@ async fn live_preview_stop_authority_belongs_to_the_viewer(
 	}));
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 	let path = format!("/api/executions/{}/live-preview", run.id);
-	let (status, body) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
+	let (status, body) = c.app.get_as(&c.token, &path).await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(
 		body["may_stop"], true,
@@ -138,13 +147,13 @@ async fn live_preview_stop_authority_belongs_to_the_viewer(
 	);
 	// The Area belongs to Alice, so Bob cannot read even its status. A Run's
 	// cancellation authority also requires this same visibility decision.
-	let (status, body) = request(&c.app, bob, "GET", &path, Value::Null).await;
+	let (status, body) = c.app.get_as(bob, &path).await;
 	assert_eq!(status, 404, "{body}");
 	let stop = format!("{path}/stop");
-	let (status, body) = request(&c.app, bob, "POST", &stop, Value::Null).await;
+	let (status, body) = c.app.post_as(bob, &stop, Value::Null).await;
 	assert_eq!(status, 404, "{body}");
 	assert_eq!(live_row(&c, preview).await.0, "running");
-	let (status, body) = request(&c.app, &c.token, "POST", &stop, Value::Null).await;
+	let (status, body) = c.app.post_as(&c.token, &stop, Value::Null).await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body["live_preview"]["state"], "stopped");
 }
@@ -155,26 +164,26 @@ async fn a_deployment_without_a_preview_domain_issues_no_live_ticket(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = capability_fixture.await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/previews/live-tickets",
-		json!({"live_preview_id": Uuid::nil()}),
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/previews/live-tickets",
+			json!({"live_preview_id": Uuid::nil()}),
+		)
+		.await;
 	assert_eq!(status, 404, "{body}");
 	let run = admit(&c).await;
 	let preview = Uuid::new_v4();
 	insert_running(&c, preview, run.id, "running").await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/previews/live-tickets",
-		json!({"live_preview_id": preview}),
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/previews/live-tickets",
+			json!({"live_preview_id": preview}),
+		)
+		.await;
 	assert_eq!(status, 409, "{body}");
 	assert_eq!(body["error"]["code"], "PREVIEW_UNAVAILABLE");
 }
@@ -276,14 +285,14 @@ async fn cancelling_the_run_stops_its_live_preview(#[future] capability_fixture:
 	let run = admit(&c).await;
 	let preview = Uuid::new_v4();
 	insert_running(&c, preview, run.id, "running").await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/control", run.id),
-		json!({"action":"cancel"}),
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/control", run.id),
+			json!({"action":"cancel"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	let (state, reason, confirmed) = live_row(&c, preview).await;
 	assert_eq!(state, "stopped");
@@ -300,14 +309,13 @@ async fn a_live_preview_status_needs_no_working_area_revision(
 	let run = admit(&c).await;
 	let preview = Uuid::new_v4();
 	insert_running(&c, preview, run.id, "running").await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/live-preview", run.id),
-		Value::Null,
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/live-preview", run.id),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body["live_preview"]["state"], "running");
 	assert!(body["live_preview"].get("revision").is_none());
@@ -326,7 +334,7 @@ async fn a_live_preview_status_needs_no_working_area_revision(
 #[case::stop_retry_after_failed_start(None)]
 #[tokio::test]
 async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 	#[case] earlier_stop_proof: Option<bool>,
 ) {
 	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -340,9 +348,17 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	let case = "M6 Live preview start racing the cancel";
 	let note =
 		|what: &str, value: &dyn std::fmt::Debug| eprintln!("#781 {case} | {what} | {value:?}");
-	let c = capability_fixture.await;
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
+	let c = preview_fixture.await;
 	let run = admit(&c).await;
-	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	// The stub Runner.
 	let released = Arc::new(AtomicBool::new(false));
 	let dispatched = Arc::new(AtomicUsize::new(0));
@@ -350,15 +366,26 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	let router = {
 		let (released, dispatched, cancels) =
 			(released.clone(), dispatched.clone(), cancels.clone());
+		let pod = ObservedPod::new("claim");
+		let (ensured, observed) = (pod.clone(), pod);
 		reinhardt::test::stub::StubRouter::new()
+			.get("/v3/task-pods/observations", move |_request| {
+				let observed = observed.clone();
+				async move {
+					Ok(reinhardt::Response::ok()
+						.with_json(&observed.observations())
+						.unwrap())
+				}
+			})
 			.post(
 				&format!("/v3/tasks/{}/pods/ensure", run.task_id),
-				|_request| async {
-					Ok(reinhardt::Response::ok()
-						.with_json(
-							&json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"}),
-						)
-						.unwrap())
+				move |request| {
+					let ensured = ensured.clone();
+					async move {
+						Ok(reinhardt::Response::ok()
+							.with_json(&ensured.ensure(&request.json::<Value>().unwrap()))
+							.unwrap())
+					}
 				},
 			)
 			.post(
@@ -416,13 +443,17 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	let (runtime, _runner_tls) = common::runner_stub(profile).await;
 	store.capabilities = runtime;
 	store.preview_domain = Some("preview.example.test".into());
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&c.f, &run)
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(outside, &c.f, &run)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let start = {
 		let (store, run) = (store.clone(), run.clone());
 		tokio::spawn(async move {
+			// The preview waits for the worker to observe the Layer's claim (#1731).
+			let _worker = start_capability_worker(&store, worker_control::get());
 			authority
 				.live_preview_start(&store, &run, "python3 -m http.server 3000", 3000)
 				.await
@@ -449,14 +480,14 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 			.unwrap();
 	note("row while the start waits for the Runner", &row);
 	if let Some(earlier_stop_proof) = earlier_stop_proof {
-		let (status, body) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/executions/{}/control", run.id),
-			json!({"action":"cancel"}),
-		)
-		.await;
+		let (status, body) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/executions/{}/control", run.id),
+				json!({"action":"cancel"}),
+			)
+			.await;
 		assert_eq!(status, 200, "cancel: {body}");
 		note("cancel status", &(status, &body["control"]));
 		note(
@@ -496,14 +527,13 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 		"row after the start finished (state, stop_reason, confirmed)",
 		&live_row(&c, row.0).await,
 	);
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/live-preview", run.id),
-		Value::Null,
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/live-preview", run.id),
+		)
+		.await;
 	note(
 		"GET live-preview: status, state, stop_reason",
 		&(
@@ -512,14 +542,10 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 			&body["live_preview"]["stop_reason"],
 		),
 	);
-	let (_, run_body) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}", run.id),
-		Value::Null,
-	)
-	.await;
+	let (_, run_body) = c
+		.app
+		.get_as(&c.token, &format!("/api/executions/{}", run.id))
+		.await;
 	note(
 		"Run phase, control",
 		&(&run_body["phase"], &run_body["control"]),
@@ -588,17 +614,19 @@ async fn a_handover_screen_opens_only_for_the_root_person_while_the_request_is_o
 	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
 	let (status, body) = bob.send("POST", &path(open), Value::Null).await;
 	assert_eq!(status, 403, "another member is refused: {body}");
-	let (status, body) = request(&c.app, &c.token, "POST", &path(open), Value::Null).await;
+	let (status, body) = c.app.post_as(&c.token, &path(open), Value::Null).await;
 	assert_eq!(status, 409, "{body}");
 	// The fixture runs no Runner, so the Pod address cannot be found.
 	assert_eq!(body["error"]["code"], "RUNTIME_UNAVAILABLE");
 
-	let (status, body) =
-		request(&c.app, &c.token, "POST", &path(Uuid::new_v4()), Value::Null).await;
+	let (status, body) = c
+		.app
+		.post_as(&c.token, &path(Uuid::new_v4()), Value::Null)
+		.await;
 	assert_eq!(status, 404, "{body}");
 
 	let expired = insert_handover(&c, &run, Duration::seconds(30 * 60 + 5)).await;
-	let (status, body) = request(&c.app, &c.token, "POST", &path(expired), Value::Null).await;
+	let (status, body) = c.app.post_as(&c.token, &path(expired), Value::Null).await;
 	assert_eq!(status, 409, "{body}");
 	assert_eq!(body["error"]["code"], "BROWSER_HANDOVER_EXPIRED");
 
@@ -608,7 +636,7 @@ async fn a_handover_screen_opens_only_for_the_root_person_while_the_request_is_o
 		.execute(c.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	let (status, body) = request(&c.app, &c.token, "POST", &path(answered), Value::Null).await;
+	let (status, body) = c.app.post_as(&c.token, &path(answered), Value::Null).await;
 	assert_eq!(status, 409, "{body}");
 	assert_eq!(body["error"]["code"], "BROWSER_HANDOVER_ANSWERED");
 }
@@ -626,11 +654,11 @@ async fn a_handover_is_answered_by_its_root_person_with_done_only(
 	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
 	let (status, body) = bob.send("POST", &path, json!({"done": true})).await;
 	assert_eq!(status, 403, "{body}");
-	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": "yes"})).await;
+	let (status, body) = c.app.post_as(&c.token, &path, json!({"done": "yes"})).await;
 	assert!(matches!(status, 400 | 422), "{status} {body}");
-	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": true})).await;
+	let (status, body) = c.app.post_as(&c.token, &path, json!({"done": true})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": false})).await;
+	let (status, body) = c.app.post_as(&c.token, &path, json!({"done": false})).await;
 	assert_eq!(status, 409, "{body}");
 }
 
@@ -669,10 +697,23 @@ async fn pod_web_server() -> MockServiceWorker {
 /// address answers with the Web server's port, and a stop is confirmed.
 async fn preview_runner(address: String) -> MockServiceWorker {
 	let runner = MockServiceWorker::new();
+	// Two Runs may each hold a Task Pod here, so every Pod it accepted is listed.
+	let pods = Arc::new(std::sync::Mutex::new(Vec::<ObservedPod>::new()));
+	let observed = pods.clone();
 	runner.handle(
-		rest::post("/v3/tasks/:task/pods/ensure").respond(MockResponse::json(
-			json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"}),
-		)),
+		rest::get("/v3/task-pods/observations").respond_with(move |_| {
+			MockResponse::json(ObservedPod::all_observations(&observed.lock().unwrap()))
+		}),
+	);
+	runner.handle(
+		rest::post("/v3/tasks/:task/pods/ensure").respond_with(move |request| {
+			let pod = ObservedPod::new("claim");
+			let accepted = pod.ensure(&request.body_json().unwrap());
+			let mut pods = pods.lock().unwrap();
+			pods.retain(|other| !other.same_layer(&pod));
+			pods.push(pod);
+			MockResponse::json(accepted)
+		}),
 	);
 	runner.handle(
 		rest::post("/v3/tasks/:task/previews/start").respond(MockResponse::json(
@@ -719,10 +760,14 @@ async fn start_live(
 	run: &aidash_server::domain::Run,
 	port: u16,
 ) -> aidash_server::Result<Value> {
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&c.f, run)
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(outside, &c.f, run)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
+	// The preview waits for the worker to observe the Layer's claim (#1731).
+	let _worker = start_capability_worker(store, worker_control::get());
 	authority
 		.live_preview_start(store, run, "npm run dev", port)
 		.await
@@ -868,11 +913,19 @@ async fn wait_for_preview_stop(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_idle(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 ) {
-	let c = capability_fixture.await;
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
+	let c = preview_fixture.await;
 	let run = admit(&c).await;
-	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let app = pod_web_server().await;
 	let port = port_of(&app);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
@@ -1029,11 +1082,19 @@ async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_
 #[rstest::rstest]
 #[tokio::test]
 async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_settles_each(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 ) {
-	let c = capability_fixture.await;
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
+	let c = preview_fixture.await;
 	let run = admit(&c).await;
-	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let app = pod_web_server().await;
 	let port = port_of(&app);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
@@ -1127,11 +1188,19 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 #[rstest::rstest]
 #[tokio::test]
 async fn a_viewer_who_loses_read_stops_the_live_preview_at_the_next_request(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 ) {
-	let mut c = capability_fixture.await;
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
+	let mut c = preview_fixture.await;
 	let run = admit(&c).await;
-	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let app = pod_web_server().await;
 	let port = port_of(&app);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
@@ -1238,12 +1307,20 @@ async fn hot_reload_server() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_hot_reload_socket_is_tunnelled_and_keeps_its_preview_slot_until_it_closes(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 ) {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	let c = capability_fixture.await;
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
+	let c = preview_fixture.await;
 	let run = admit(&c).await;
-	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let (port, heads) = hot_reload_server().await;
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
 	let (store, _runner_tls) = runner_store(&c, &runner).await;
@@ -1337,11 +1414,15 @@ async fn a_hot_reload_socket_is_tunnelled_and_keeps_its_preview_slot_until_it_cl
 #[rstest::rstest]
 #[tokio::test]
 async fn connection_slots_bound_unsigned_clients_and_each_preview(
-	#[future] capability_fixture: CoreFixture,
+	#[future] preview_fixture: CoreFixture,
 ) {
 	use super::preview_tests::on_connection;
 	use aidash_domain::preview::PreviewLabel;
-	let c = capability_fixture.await;
+	if std::env::var_os("AIDASH_SCRATCH_PATCH_TEST_CHILD").is_none() {
+		super::scratch_patch::with_runner_profile().await;
+		return;
+	}
+	let c = preview_fixture.await;
 	let pod = pod_web_server().await;
 	let port = port_of(&pod);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
@@ -1351,10 +1432,8 @@ async fn connection_slots_bound_unsigned_clients_and_each_preview(
 		serde_json::from_value::<Uuid>(started["status"]["id"].clone()).unwrap()
 	};
 	let run = admit(&c).await;
-	let (status, new_task) = request(
-		&c.app,
+	let (status, new_task) = c.app.post_as(
 		&c.token,
-		"POST",
 		&format!("/api/threads/{}/tasks", run.thread_id),
 		json!({"title": "Second preview", "description": "Serve another page", "parent_id": run.task_id}),
 	)

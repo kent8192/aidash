@@ -15,7 +15,7 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 /// Spend that belongs to no Duty is filed under the nil UUID.
-const NO_DUTY: Uuid = Uuid::nil();
+pub(crate) const NO_DUTY: Uuid = Uuid::nil();
 
 /// One Budget as stored.
 #[derive(Debug, Clone)]
@@ -520,28 +520,33 @@ pub(crate) async fn gate_for(
 	now: DateTime<Utc>,
 ) -> Result<(Gate, Vec<Budget>)> {
 	let mut covering = vec![];
-	let budgets = list(tx, &charge.tenant).await?;
-	if budgets
-		.iter()
-		.all(|budget| budget.definition.hard_limit_nanocredits.is_none())
-	{
+	let mut budgets = list(tx, &charge.tenant).await?;
+	budgets.retain(|budget| budget.definition.hard_limit_nanocredits.is_some());
+	if budgets.is_empty() {
 		return Ok((Gate::Open, vec![]));
 	}
 	// The Budgets of the Duties and Nodes above the charged ones cover it
 	// too: what an Agent creates draws on its creator's Budget (#1012
 	// decision 33).
 	let mut duties = vec![];
-	if charge.duty != NO_DUTY {
+	if charge.duty != NO_DUTY
+		&& budgets
+			.iter()
+			.any(|budget| matches!(budget.definition.scope, Scope::Duty { .. }))
+	{
 		duties.push(charge.duty.to_string());
 		duties
 			.extend(ancestors(tx, &charge.tenant, Lineage::Duty, &charge.duty.to_string()).await?);
 	}
-	let mut nodes = vec![charge.node.clone()];
-	nodes.extend(ancestors(tx, &charge.tenant, Lineage::Node, &charge.node).await?);
+	let mut nodes = vec![];
+	if budgets
+		.iter()
+		.any(|budget| matches!(budget.definition.scope, Scope::Node { .. }))
+	{
+		nodes.push(charge.node.clone());
+		nodes.extend(ancestors(tx, &charge.tenant, Lineage::Node, &charge.node).await?);
+	}
 	for budget in budgets {
-		if budget.definition.hard_limit_nanocredits.is_none() {
-			continue;
-		}
 		let covers = match &budget.definition.scope {
 			Scope::Tenant => true,
 			Scope::Node { node } => nodes.contains(node),
@@ -663,31 +668,13 @@ pub(crate) async fn record_lineage(
 	Ok(())
 }
 
-/// The Budgets that cover a Duty: its own and those of every Duty above it
-/// (#1012 decision 33), for a Duty's deletion to refuse lifting a limit
-/// someone else set (PR #1014 review; the Duty deletion fix reads it).
-#[allow(dead_code)]
-pub(crate) async fn covering_duty(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	duty: Uuid,
-) -> Result<Vec<Budget>> {
-	let mut duties = vec![duty.to_string()];
-	duties.extend(ancestors(tx, tenant, Lineage::Duty, &duty.to_string()).await?);
-	Ok(list(tx, tenant)
-		.await?
-		.into_iter()
-		.filter(|budget| match &budget.definition.scope {
-			Scope::Duty { duty_id } => duties.contains(&duty_id.to_string()),
-			_ => false,
-		})
-		.collect())
-}
-
 /// Every Budget with a Soft Limit, across Tenants, for the notice pass.
-pub(crate) async fn with_soft_limits(pool: &Pool) -> Result<Vec<Budget>> {
+pub(crate) async fn with_soft_limits(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+) -> Result<Vec<Budget>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
-	pool.scoped(&scope, async |tx| {
+	pool.scoped_with(outside, &scope, async |tx| {
 		native::query(
 			&select()
 				.and_where(Expr::col("soft_limit_nanocredits").is_not_null())
@@ -886,3 +873,6 @@ pub(crate) async fn delete_for_duty(
 	.await?;
 	Ok(())
 }
+
+#[cfg(test)]
+mod tests;

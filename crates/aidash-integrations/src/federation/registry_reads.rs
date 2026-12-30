@@ -7,12 +7,11 @@ use aidash_application::{
 use aidash_domain::federation::{registry_reads::Reference, route::Route};
 use async_trait::async_trait;
 use serde_json::json;
-use std::time::Duration;
 #[async_trait]
 impl RegistryTransport for HttpTransport {
 	async fn verify(&self, route: &Route, references: &[Reference]) -> Verification {
 		let response = tokio::time::timeout(
-			Duration::from_secs(10),
+			self.leaf_timeout(),
 			self.send(
 				route,
 				"POST",

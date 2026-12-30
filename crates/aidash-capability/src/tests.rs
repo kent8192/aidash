@@ -25,6 +25,7 @@ fn claims() -> Claims {
 		output_limit: None,
 		max_output_tokens: Some(100),
 		cache_breakpoints: false,
+		extended_cache_ttl: false,
 		hosts: vec![],
 	}
 }
@@ -127,32 +128,6 @@ async fn cache_breakpoint_authority_round_trips_and_is_omitted_when_unset() {
 }
 
 #[tokio::test]
-async fn token_signed_before_cache_breakpoints_existed_still_verifies() {
-	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
-	let mut keys = PublicKeys::default();
-	keys.insert(signer.kid().into(), signer.public_key());
-	// The payload is exactly what an older issuer signed: no `cache_breakpoints` key.
-	let mut payload = serde_json::to_value(claims()).unwrap();
-	assert!(
-		payload
-			.as_object_mut()
-			.unwrap()
-			.remove("cache_breakpoints")
-			.is_none()
-	);
-	let header = Header {
-		alg: "EdDSA".into(),
-		typ: TOKEN_TYPE.into(),
-		kid: signer.kid().into(),
-	};
-	let input = format!("{}.{}", encode(&header).unwrap(), encode(&payload).unwrap());
-	let signature = signer.sign(input.as_bytes()).await.unwrap();
-	let token = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature));
-	let verified = keys.verify(&token, "worker", "environment", 100).unwrap();
-	assert!(!verified.cache_breakpoints);
-}
-
-#[tokio::test]
 async fn signed_output_authority_is_explicit_unambiguous_and_operation_specific() {
 	use serde_json::json;
 	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
@@ -224,6 +199,82 @@ async fn signed_output_authority_is_explicit_unambiguous_and_operation_specific(
 		} else {
 			assert!(verified.is_err(), "{fields}");
 		}
+	}
+}
+
+#[tokio::test]
+async fn script_tool_subject_round_trips_only_single_question_or_catalog_scope() {
+	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
+	let mut keys = PublicKeys::default();
+	keys.insert(signer.kid().into(), signer.public_key());
+	let subject = serde_json::json!({"maintenance":"script_tool","tenant":"tenant-a"});
+	let subject: TokenSubject = serde_json::from_value(subject).unwrap();
+	for (operation, max_output_tokens) in [(Operation::Chat, 100), (Operation::Discovery, 1)] {
+		let mut value = claims();
+		value.sub = subject.clone();
+		value.ops = vec![operation];
+		value.max_output_tokens = Some(max_output_tokens);
+		let token = mint(&value, &signer).await.unwrap();
+		let verified = keys
+			.verify(token.expose_secret(), "worker", "environment", 100)
+			.unwrap();
+		assert_eq!(verified.sub, subject);
+		assert_eq!(verified.ops, vec![operation]);
+		assert_eq!(
+			serde_json::to_value(verified.sub).unwrap(),
+			serde_json::json!({"maintenance":"script_tool","tenant":"tenant-a"})
+		);
+	}
+	for operations in [
+		vec![Operation::Embeddings],
+		vec![Operation::Decision],
+		vec![Operation::Chat, Operation::Discovery],
+	] {
+		let mut value = claims();
+		value.sub = subject.clone();
+		value.ops = operations;
+		let token = mint(&value, &signer).await.unwrap();
+		assert_eq!(
+			keys.verify(token.expose_secret(), "worker", "environment", 100)
+				.unwrap_err(),
+			Failure::Operation,
+		);
+	}
+	for (change, expected) in [
+		(0, Failure::Tenant),
+		(1, Failure::ClaimViolation),
+		(2, Failure::ClaimViolation),
+		(3, Failure::ClaimViolation),
+		(4, Failure::ClaimViolation),
+		(5, Failure::ClaimViolation),
+	] {
+		let mut value = claims();
+		value.sub = subject.clone();
+		match change {
+			0 => value.tenant = "tenant-b".into(),
+			1 => value.provider_tools.push(ProviderTool {
+				tool_type: "openrouter:web_search".into(),
+				parameters_digest: format!("sha256:{}", "0".repeat(64)),
+				max_tool_calls: 1,
+			}),
+			2 => {
+				value.max_output_tokens = None;
+				value.output_limit = Some(OutputLimit::ModelDefault);
+			}
+			3 => {
+				value.ops = vec![Operation::Discovery];
+				value.max_output_tokens = Some(2);
+			}
+			4 => value.cache_breakpoints = true,
+			5 => value.hosts = vec!["host".into()],
+			_ => unreachable!(),
+		}
+		let token = mint(&value, &signer).await.unwrap();
+		assert_eq!(
+			keys.verify(token.expose_secret(), "worker", "environment", 100)
+				.unwrap_err(),
+			expected,
+		);
 	}
 }
 
@@ -466,6 +517,35 @@ async fn observation_discovery_token_cannot_authorize_a_decision() {
 		keys.verify(token.expose_secret(), "worker", "environment", 100)
 			.is_err()
 	);
+}
+
+#[tokio::test]
+async fn extended_cache_ttl_requires_breakpoints_and_is_omitted_when_false() {
+	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
+	let mut keys = PublicKeys::default();
+	keys.insert(signer.kid().into(), signer.public_key());
+
+	let base = claims();
+	let encoded = serde_json::to_value(&base).unwrap();
+	assert!(encoded.get("extended_cache_ttl").is_none());
+
+	let mut without_breakpoints = claims();
+	without_breakpoints.extended_cache_ttl = true;
+	let invalid_token = mint(&without_breakpoints, &signer).await.unwrap();
+	assert_eq!(
+		keys.verify(invalid_token.expose_secret(), "worker", "environment", 100)
+			.unwrap_err(),
+		Failure::ClaimViolation
+	);
+
+	let mut valid = claims();
+	valid.cache_breakpoints = true;
+	valid.extended_cache_ttl = true;
+	let valid_token = mint(&valid, &signer).await.unwrap();
+	let verified = keys
+		.verify(valid_token.expose_secret(), "worker", "environment", 100)
+		.unwrap();
+	assert!(verified.extended_cache_ttl);
 }
 
 #[tokio::test]

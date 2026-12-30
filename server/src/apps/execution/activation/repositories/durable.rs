@@ -140,19 +140,26 @@ pub(super) async fn record_claim(
 	seconds: i32,
 	source: &str,
 ) -> Result<()> {
+	let claim_source = aidash_domain::activation::ClaimSource::parse(source)?;
 	let mut query = Query::update();
 	query
 		.table(a("run_activations"))
-		.value(a("state"), "claimed")
+		.value(
+			a("state"),
+			aidash_domain::activation::ObligationState::Claimed.as_str(),
+		)
 		.value(a("lease_token"), token)
 		.value_expr(a("claimed_at"), Expr::current_timestamp())
 		.value_expr(a("due_at"), crate::database::lease_deadline(seconds))
-		.value(a("claim_source"), source)
+		.value(a("claim_source"), claim_source.as_str())
 		.value(a("worker_pid"), i64::from(std::process::id()))
-		.value(a("disposition"), "lease_committed")
+		.value(
+			a("disposition"),
+			aidash_domain::activation::Disposition::LeaseCommitted.as_str(),
+		)
 		.and_where(Expr::col("id").eq(Expr::value(id)));
 	// Recovery inserts the current revision; notifications replace the earlier one.
-	if source == "notification" {
+	if claim_source == aidash_domain::activation::ClaimSource::Notification {
 		query.value(a("run_revision"), run.revision);
 	}
 	let (sql, values) = query.build(PostgresQueryBuilder);
@@ -295,7 +302,7 @@ pub(super) async fn reconcile(
 		next: None,
 	};
 	// Phase 2: lock one candidate Run at a time in a short transaction so we
-	// never hold a batch of `KEY SHARE` locks against `lock_run` (`NOWAIT`).
+	// never hold a batch of `KEY SHARE` locks against notification claims.
 	for row in rows {
 		let id: Uuid = row.get("id").map_err(FrameworkError::from)?;
 		let revision: i64 = row.get("revision").map_err(FrameworkError::from)?;
@@ -683,7 +690,9 @@ pub(super) async fn discover_batch(
 	}
 	*position = RecoveryPosition {
 		cursor: batch.next_cursor,
-		round: Some(batch.round),
+		// Only an exhausted scan ends the round. A claim can rewind this
+		// cursor to the front while there are still untried candidates.
+		round: batch.next_cursor.map(|_| batch.round),
 	};
 	Ok(batch)
 }
@@ -847,8 +856,9 @@ pub(crate) async fn recovery_pass(
 			return Ok(RecoveryPass::Claimed(run, activation));
 		}
 		unclaimable_due |= !batch.candidates.is_empty();
-		// A pass that began behind the front has not offered the front yet.
-		let untried = batch.more || start.cursor.is_some();
+		// A resumed pass may have skipped Runs that changed during its round,
+		// even when it started at the front. Give them the same bounded retry.
+		let untried = batch.more || start.cursor.is_some() || start.round.is_some();
 		if batch.candidates.is_empty()
 			|| !untried
 			|| lookahead >= aidash_application::activation::DISCOVERY_LOOKAHEAD_PAGES

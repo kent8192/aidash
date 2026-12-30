@@ -1,4 +1,7 @@
-use aidash_runner::{Auth, Controller, kube_transport::Pods, serve, telemetry};
+use aidash_runner::{
+	Auth, Controller, PostgresJournal, PostgresJournalConfig, kube_transport::Pods, serve,
+	telemetry,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{env, fs, path::PathBuf, sync::Arc};
@@ -48,7 +51,12 @@ fn configuration() -> Result<Value> {
 
 async fn run() -> Result<()> {
 	let config = configuration()?;
-	let root = PathBuf::from(config["journal"].as_str().context("missing journal")?);
+	let pg_config = PostgresJournalConfig::from_env()?;
+	let root = match config["journal"].as_str() {
+		Some(path) if !path.is_empty() => PathBuf::from(path),
+		_ if pg_config.is_some() => PathBuf::from("/tmp/aidash-runner-journal"),
+		_ => anyhow::bail!("missing journal (or DATABASE_URL for PostgreSQL Runner journal)"),
+	};
 	let host = config["listen_host"]
 		.as_str()
 		.context("missing listen_host")?;
@@ -60,12 +68,46 @@ async fn run() -> Result<()> {
 	let namespace = config["namespace"].as_str().context("missing namespace")?;
 	let kube = Pods::new(kube::Client::try_default().await?, namespace);
 	let listener = tokio::net::TcpListener::bind((host, port)).await?;
-	let controller = Arc::new(Controller::new(Arc::new(kube), root, config));
+	let mut controller = Controller::new(Arc::new(kube), root, config);
+	let pg_store = match pg_config {
+		Some(pg_cfg) => {
+			let store = PostgresJournal::start(pg_cfg)?;
+			controller = controller.with_postgres_journal(store.clone());
+			Some(store)
+		}
+		None => None,
+	};
+	let controller = Arc::new(controller);
 	controller.initialize().await?;
 	let watcher = controller.clone();
-	tokio::spawn(async move { watcher.monitor().await });
+	let (monitor_tx, mut monitor_rx) = tokio::sync::oneshot::channel();
+	tokio::spawn(async move {
+		let _ = monitor_tx.send(watcher.monitor().await);
+	});
 	let dir = env::var_os("AIDASH_WORKLOAD_DIR").unwrap_or_else(|| "/run/aidash/workload".into());
-	serve(listener, Auth::Workload(dir.into()), controller).await
+	let outcome = tokio::select! {
+		served = serve(listener, Auth::Workload(dir.into()), controller) => served,
+		res = &mut monitor_rx => match res {
+			Ok(Err(err)) => {
+				tracing::error!(%err, "aidash-runner exiting after losing leader lease");
+				Err(err)
+			}
+			Ok(Ok(())) => {
+				let err = anyhow::anyhow!("Runner monitor task exited unexpectedly while serving");
+				tracing::error!(%err, "aidash-runner exiting");
+				Err(err)
+			}
+			Err(join_err) => {
+				let err = anyhow::anyhow!("Runner monitor task terminated abnormally: {join_err}");
+				tracing::error!(%err, "aidash-runner exiting");
+				Err(err)
+			}
+		},
+	};
+	if let Some(store) = pg_store {
+		store.release_lease();
+	}
+	outcome
 }
 
 fn main() -> Result<std::process::ExitCode> {
@@ -73,7 +115,10 @@ fn main() -> Result<std::process::ExitCode> {
 		return Ok(cli::run());
 	}
 	telemetry::initialize()?;
-	let result = tokio::runtime::Runtime::new()?.block_on(run());
+	let runtime = tokio::runtime::Runtime::new()?;
+	let result = runtime.block_on(run());
+	// Bound shutdown so wedged spawn_blocking work cannot hang Pod exit forever.
+	runtime.shutdown_timeout(std::time::Duration::from_secs(5));
 	telemetry::shutdown();
 	result.map(|()| std::process::ExitCode::SUCCESS)
 }
@@ -82,7 +127,7 @@ fn main() -> Result<std::process::ExitCode> {
 fn reports_only_supported_capabilities() {
 	cli::check_commands(
 		"aidash-runner",
-		r#"{"capabilities":["activity","allocation_receipts","document_jobs","external_agent_jobs","journal_eval","task_pods"],"protocol_version":"1.0.0"}"#,
+		r#"{"capabilities":["activity","allocation_receipts","app_pods","document_jobs","external_agent_jobs","journal_eval","task_pods"],"protocol_version":"1.0.0"}"#,
 		false,
 	);
 }

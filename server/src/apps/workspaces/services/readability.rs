@@ -13,6 +13,10 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+fn may_convert_to_wav(media_type: &str) -> bool {
+	media_type.starts_with("audio/") && !matches!(media_type, "audio/wav" | "audio/x-wav")
+}
+
 struct Reader {
 	select: bool,
 	copy: bool,
@@ -32,8 +36,7 @@ impl Reader {
 		if model.require_media_types([media_type]).is_ok() {
 			return true;
 		}
-		media_type.starts_with("audio/")
-			&& !matches!(media_type, "audio/wav" | "audio/x-wav")
+		may_convert_to_wav(media_type)
 			// Any audio the decoder reads converts (#1168): its WAV size follows
 			// from the decoder's duration bound.
 			&& duration_ms.is_some_and(|ms| {
@@ -184,18 +187,27 @@ pub(crate) async fn annotate(
 			}
 		}
 	}
-	let ids: Vec<_> = attachments.iter().map(|a| a.id).collect();
-	let durations: Vec<(Uuid, Option<i64>)> = crate::database::native::query_as(
-		&Query::select()
-			.columns([Alias::new("id"), Alias::new("duration_ms")])
-			.from(Alias::new("channel_attachments"))
-			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
-			.and_where(Expr::col(Alias::new("id")).is_in(ids.into_iter().map(Expr::value)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["id", "duration_ms"])
-	.fetch_all(&mut **lease.tx())
-	.await?;
+	let ids: Vec<_> = attachments
+		.iter()
+		.filter(|a| may_convert_to_wav(&a.media_type))
+		.map(|a| a.id)
+		.collect();
+	let durations: Vec<(Uuid, Option<i64>)> = if ids.is_empty() {
+		Vec::new()
+	} else {
+		// orm-query-exception: Project only IDs and durations on the lease without loading file bytes.
+		crate::database::native::query_as(
+			&Query::select()
+				.columns([Alias::new("id"), Alias::new("duration_ms")])
+				.from(Alias::new("channel_attachments"))
+				.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
+				.and_where(Expr::col(Alias::new("id")).is_in(ids.into_iter().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["id", "duration_ms"])
+		.fetch_all(&mut **lease.tx())
+		.await?
+	};
 	let durations: HashMap<_, _> = durations.into_iter().collect();
 	for attachment in attachments {
 		attachment.no_assigned_agent_can_read = !readers.iter().any(|reader| {
@@ -211,11 +223,70 @@ pub(crate) async fn annotate(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::{
+		apps::{
+			execution::test_database::{DatabaseFixture, database},
+			identity::services::access::Access,
+			workspaces::repositories::topology::test_fixtures::FixtureEnv,
+		},
+		database::fixture::AccessFixture as _,
+		egress_tests::statements::recorded,
+	};
 	use chrono::{Duration, Utc};
 	use serde_json::json;
 
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn only_conversion_candidates_trigger_duration_reads(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let env = FixtureEnv::new(&database, "readability").await;
+		let mut lease = Lease::from_access(Access::begin(&env.store, &env.alice).await.unwrap());
+		let thread = Uuid::new_v4();
+		let node = env.node.as_str();
+		let mut items = [
+			"image/png",
+			"application/pdf",
+			"audio/wav",
+			"audio/x-wav",
+			"audio/ogg",
+		]
+		.map(|media_type| ChannelAttachment {
+			id: Uuid::new_v4(),
+			filename: "file".into(),
+			media_type: media_type.into(),
+			size_bytes: 1,
+			no_assigned_agent_can_read: false,
+			description: None,
+			index_state: None,
+		});
+
+		// Even with no duration lookup, every file in this unassigned Thread must warn.
+		let mut files: Vec<_> = items[..4].iter_mut().collect();
+		let (result, statements) = recorded(annotate(&mut lease, thread, node, &mut files)).await;
+		result.unwrap();
+		assert!(files.iter().all(|file| file.no_assigned_agent_can_read));
+		assert!(!statements.iter().any(|sql| sql.contains("duration_ms")));
+
+		let mut mixed: Vec<_> = items.iter_mut().collect();
+		let (result, statements) = recorded(annotate(&mut lease, thread, node, &mut mixed)).await;
+		result.unwrap();
+		assert!(mixed.iter().all(|file| file.no_assigned_agent_can_read));
+		let mut reads = statements.iter().filter(|sql| sql.contains("duration_ms"));
+		let read = reads.next().expect("one duration read for the Ogg file");
+		assert!(reads.next().is_none());
+		assert!(read.contains(&items[4].id.to_string()));
+		assert!(
+			items[..4]
+				.iter()
+				.all(|file| !read.contains(&file.id.to_string()))
+		);
+		lease.finish(Ok(())).await.unwrap();
+	}
+
 	fn fixture() -> (Entry, HashMap<(String, String), Entry>) {
-		let mut agent: Entry = serde_json::from_value(json!({"id":"agent", "version":"1.0.0", "kind":"agent", "name":{"en":"Agent"}, "description":{"en":"Agent"}, "schema":{}, "config":{"instructions":"Work", "model":{"id":"model", "version":"1.0.0"}}})).unwrap();
+		let mut agent: Entry = serde_json::from_value(json!({"id":"agent", "version":"1.0.0", "kind":"agent", "name":{"en":"Agent"}, "description":{"en":"Agent"}, "schema":{}, "config":{"instructions":"Work", "model":{"id":"model", "version":"1.0.0"}, "exposure":{"version":"deferred@1"}}})).unwrap();
 		agent.normalize_agent("aidash://local").unwrap();
 		let model: Entry = serde_json::from_value(json!({"id":"model", "version":"1.0.0", "kind":"model", "name":{"en":"Model"}, "description":{"en":"Model"}, "schema":{}, "config":{"provider":"openai_compatible", "model_id":"example", "endpoint":"https://example.com", "context_window":128000, "provider_max_output_tokens": 1024, "modalities":["text","image","audio"], "media_routes":[{"tag":"route", "formats":["image/png", "wav"], "source":"fixture", "verified_at":Utc::now()-Duration::hours(1), "expires_at":Utc::now()+Duration::hours(1)}], "cost":{}}})).unwrap();
 		(
@@ -231,6 +302,8 @@ mod tests {
 		assert!(reader.reads("application/pdf", None));
 		assert!(reader.reads("audio/ogg", Some(1000)));
 		let too_long = i64::try_from(aidash_integrations::media::MAX_AUDIO_MILLIS).unwrap() + 1;
+		assert!(reader.reads("audio/ogg", Some(too_long - 1)));
+		assert!(!reader.reads("audio/ogg", Some(-1)));
 		assert!(!reader.reads("audio/ogg", Some(too_long)));
 		assert!(!reader.reads("audio/ogg", None));
 		let mut expired = definitions.clone();

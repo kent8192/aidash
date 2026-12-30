@@ -5,7 +5,7 @@ use aidash_domain::{
 	context::{self, Context, ContextEvent},
 	entities::*,
 	model::ModelConfig,
-	tool::{Continuation, ResultFitting, ToolContract, ToolUseMode, builtin_contract},
+	tool::{Continuation, ResultFitting, ToolContract},
 	wait::{BoundedWaitSeconds, ToolContinuation, WaitReceipt},
 };
 use serde_json::{Value, json};
@@ -113,14 +113,6 @@ pub fn run_message_page(
 	Ok(RunMessagePage { entries, has_more })
 }
 
-pub fn message_read_range(event: &ContextEvent) -> Option<(Uuid, usize, usize, usize)> {
-	let ContextEvent::Tool { call, .. } = event else {
-		return None;
-	};
-	let contract = builtin_contract(&call.name)?;
-	message_read_range_for(&contract, event)
-}
-
 /// Message a thread-record read targets. Summary dependencies key on the
 /// call because Jev truncation may replace the structured result with its
 /// leading text, which still carries message content.
@@ -148,11 +140,7 @@ pub fn message_read_range_for(
 	else {
 		return None;
 	};
-	if contract.behavior.fitting != Some(ResultFitting::ThreadRecord)
-		|| call.arguments["kind"] != "message"
-	{
-		return None;
-	}
+	let id = message_read_target(contract, call)?;
 	let output = Recorded::read(output)?.data()?;
 	if output["kind"] != "message"
 		|| output["encoding"] != "json"
@@ -160,23 +148,12 @@ pub fn message_read_range_for(
 	{
 		return None;
 	}
-	let id = output["id"].as_str()?.parse().ok()?;
 	let start = output["offset"].as_u64()? as usize;
 	let total = output["total_chars"].as_u64()? as usize;
 	let content = output["content"].as_str()?;
 	let end = start.checked_add(content.chars().count())?;
 	let next = output["next_offset"].as_u64().map(|value| value as usize);
 	(end <= total && end > start && next.unwrap_or(total) == end).then_some((id, start, end, total))
-}
-
-pub fn record_message_read_in(
-	coverage_by_id: &mut BTreeMap<Uuid, context::MessageReadCoverage>,
-	event: &ContextEvent,
-) {
-	let Some((id, start, end, total)) = message_read_range(event) else {
-		return;
-	};
-	merge_message_read(coverage_by_id, id, start, end, total);
 }
 
 pub fn record_message_read_for(
@@ -216,22 +193,6 @@ fn merge_message_read(
 	coverage.ranges = merged;
 }
 
-pub fn record_message_read(context: &mut Context, event: &ContextEvent) {
-	record_message_read_in(&mut context.message_read_coverage, event);
-}
-
-pub fn capture_message_read_coverage(context: &mut Context) {
-	for entry in &context.history {
-		record_message_read_in(&mut context.message_read_coverage, &entry.event);
-	}
-}
-
-pub fn capture_message_inference_coverage(context: &mut Context) {
-	for entry in &context.history {
-		record_message_read_in(&mut context.message_inference_coverage, &entry.event);
-	}
-}
-
 pub fn coverage_complete(
 	coverage_by_id: &BTreeMap<Uuid, context::MessageReadCoverage>,
 	id: Uuid,
@@ -251,31 +212,13 @@ pub fn referenced_message_inferred(context: &Context, id: Uuid) -> bool {
 	coverage_complete(&context.message_inference_coverage, id)
 }
 
-pub fn is_required_message_read(
-	call: &aidash_domain::provider::ToolCall,
-	required_reads: &[Uuid],
-	context: &Context,
-) -> bool {
-	let Some(contract) = builtin_contract(&call.name) else {
-		return false;
-	};
-	is_required_message_read_for(&contract, call, required_reads, context)
-}
 pub fn is_required_message_read_for(
 	contract: &ToolContract,
 	call: &aidash_domain::provider::ToolCall,
 	required_reads: &[Uuid],
 	context: &Context,
 ) -> bool {
-	if contract.behavior.fitting != Some(ResultFitting::ThreadRecord)
-		|| call.arguments["kind"] != "message"
-	{
-		return false;
-	}
-	let Some(id) = call.arguments["id"]
-		.as_str()
-		.and_then(|id| id.parse::<Uuid>().ok())
-	else {
+	let Some(id) = message_read_target(contract, call) else {
 		return false;
 	};
 	if !required_reads.contains(&id) || referenced_message_read(context, id) {
@@ -319,15 +262,6 @@ pub fn thread_read_range(call: &aidash_domain::provider::ToolCall) -> Result<Thr
 		}
 	};
 	Ok(ThreadReadRange { offset, requested })
-}
-
-pub fn thread_read_plan_result(
-	call: &aidash_domain::provider::ToolCall,
-	step: i32,
-	cursor: usize,
-	pending: &ToolCallState,
-) -> Result<(ThreadReadRange, Option<Value>)> {
-	tool_result_plan(pending, ResultFitting::ThreadRecord, call, step, cursor)
 }
 
 /// The Tool event `call` would be recorded as with the receipt a fit proposes. The Harness
@@ -509,17 +443,6 @@ fn read_argument(
 		.transpose()
 }
 
-pub fn skill_read_range(call: &aidash_domain::provider::ToolCall) -> Result<ThreadReadRange> {
-	let offset = read_argument(call, "Skill read", "offset")?.unwrap_or(0);
-	let requested = read_argument(call, "Skill read", "max_chars")?.unwrap_or(8000);
-	if requested > 16_000 {
-		return Err(Error::Invalid(
-			"Skill read max_chars must not exceed 16000".into(),
-		));
-	}
-	Ok(ThreadReadRange { offset, requested })
-}
-
 pub fn journal_read_range(call: &aidash_domain::provider::ToolCall) -> Result<ThreadReadRange> {
 	let offset = read_argument(call, "Journal read", "offset")?.unwrap_or(0);
 	let requested = read_argument(call, "Journal read", "max_chars")?.unwrap_or(4000);
@@ -566,7 +489,7 @@ pub fn skill_asset_result(output: &Value, chars: usize) -> Value {
 	result
 }
 
-pub fn skill_read_result(output: &Value, chars: usize) -> Value {
+pub fn journal_read_result(output: &Value, chars: usize) -> Value {
 	let mut result = output.clone();
 	let original = output["text"].as_str().unwrap_or_default();
 	let text: String = original.chars().take(chars).collect();
@@ -580,7 +503,7 @@ pub fn skill_read_result(output: &Value, chars: usize) -> Value {
 	if end == 0 && !original.is_empty() {
 		result["deferred"] = json!(true);
 		result["message"] = json!(
-			"No request budget remains for this Skill file. Continue on a later turn; do not repeat this read now."
+			"No request budget remains for this Journal read. Continue on a later turn; do not repeat this read now."
 		);
 	}
 	result
@@ -598,13 +521,6 @@ pub fn deferred_thread_read(call: &aidash_domain::provider::ToolCall) -> Box<Def
 			"Retry this {} after reducing the retained context; its result envelope did not fit.",
 			call.name
 		),
-		call: call.clone(),
-	})
-}
-
-pub fn deferred_skill_read(call: &aidash_domain::provider::ToolCall) -> Box<DeferredRead> {
-	Box::new(DeferredRead {
-		message: "Retry this skill_read after reducing the retained context; its result envelope did not fit.".into(),
 		call: call.clone(),
 	})
 }
@@ -652,7 +568,6 @@ pub fn tool_result_plan(
 ) -> Result<(ThreadReadRange, Option<Value>)> {
 	let range = match fitting {
 		ResultFitting::ThreadRecord => thread_read_range(call)?,
-		ResultFitting::SkillText => skill_read_range(call)?,
 		ResultFitting::JournalText => journal_read_range(call)?,
 		ResultFitting::SkillAsset => skill_asset_range(call)?,
 		// A description is recorded whole, so it has no range to narrow.
@@ -682,8 +597,7 @@ pub fn result_plan(pending: &ToolCallState, fitting: ResultFitting) -> &Option<R
 	match fitting {
 		ResultFitting::ThreadRecord => &pending.thread_read_plan,
 		// Skill and capability reads share one prepared slot; a plan matches only its call.
-		ResultFitting::SkillText
-		| ResultFitting::JournalText
+		ResultFitting::JournalText
 		| ResultFitting::JournalSearch
 		| ResultFitting::SkillAsset
 		| ResultFitting::CapabilityDescription
@@ -697,8 +611,7 @@ pub fn result_plan_mut(
 ) -> &mut Option<ReadPlan> {
 	match fitting {
 		ResultFitting::ThreadRecord => &mut pending.thread_read_plan,
-		ResultFitting::SkillText
-		| ResultFitting::JournalText
+		ResultFitting::JournalText
 		| ResultFitting::JournalSearch
 		| ResultFitting::SkillAsset
 		| ResultFitting::CapabilityDescription
@@ -721,10 +634,6 @@ pub fn defer_result(
 		ResultFitting::ThreadRecord => {
 			state.deferred_thread_read = Some(deferred_thread_read(call));
 			RunEventKind::ReadDeferred
-		}
-		ResultFitting::SkillText => {
-			state.deferred_skill_read = Some(deferred_skill_read(call));
-			RunEventKind::SkillReadDeferred
 		}
 		ResultFitting::JournalText | ResultFitting::JournalSearch => {
 			state.deferred_skill_read = Some(Box::new(DeferredRead {
@@ -773,15 +682,6 @@ pub fn choose_inference_media(
 		},
 		defer_selected,
 	)
-}
-
-pub fn read_only_after_model_media_selection(name: &str) -> bool {
-	builtin_contract(name)
-		.is_some_and(|contract| contract.behavior.permits(ToolUseMode::MediaPending))
-}
-
-pub fn pending_selected_media(pending: &ToolCallState) -> Vec<aidash_domain::media::ModelMedia> {
-	pending.selected_media()
 }
 
 pub fn validate_selected_media(
@@ -865,14 +765,6 @@ pub(crate) fn trim_media_observations(context: &mut Context, budget: usize, thro
 		context.history.remove(index);
 	}
 	trimmed
-}
-
-pub fn stale_media_pending(
-	context: &mut Context,
-	pending: &ToolCallState,
-	observed_input_seq: &mut i64,
-) -> ThinkingState {
-	pending.stale(context, observed_input_seq)
 }
 
 pub fn response_epoch(revision: i64, step: i32) -> i64 {

@@ -1,6 +1,6 @@
 use super::*;
 use aidash_domain::ForbiddenReason;
-use aidash_domain::{RunControl, RunPhase, policy::Resource};
+use aidash_domain::policy::Resource;
 use async_trait::async_trait;
 use chrono::Utc;
 use rstest::{fixture, rstest};
@@ -32,24 +32,17 @@ fn agent() -> AgentConfig {
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: id(1),
 		task_id: id(2),
 		thread_id: id(3),
 		home_node: "aidash://home".into(),
 		agent_id: "producer".into(),
 		agent_version: "2".into(),
-		phase: RunPhase::Ready,
-		control: RunControl::Active,
 		step: 3,
 		revision: 7,
 		observed_input_seq: 9,
 		ledger_worker_ready: true,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: Utc::now(),
+		..crate::test_support::ready_run_metadata(Utc::now())
 	}
 }
 struct Scope {
@@ -142,15 +135,36 @@ fn expected() -> Vec<&'static str> {
 		"memory.read",
 	]
 }
+/// Script Runner calls no model, so no model has to be allowed; an Agent that
+/// lost its model is still refused.
 #[rstest]
+#[case::script_runner("aidash.script-runner", "1.0.0", true)]
+#[case::another_version("aidash.script-runner", "2.0.0", false)]
+#[case::another_agent("producer", "2", false)]
 #[tokio::test]
-async fn current_local_inference_checks_core_lineage_model_skills_and_saved_memory(
+async fn only_script_runner_is_authorized_without_a_model(
 	mut scope: Scope,
-	run: RunMetadata,
-	agent: AgentConfig,
+	mut run: RunMetadata,
+	mut agent: AgentConfig,
+	#[case] id: &str,
+	#[case] version: &str,
+	#[case] accepted: bool,
 ) {
-	authorize(&mut scope, &run, &agent).await.unwrap();
-	assert_eq!(scope.calls, expected());
+	scope.remote = true;
+	run.agent_id = id.into();
+	run.agent_version = version.into();
+	agent.model = None;
+	let result = authorize(&mut scope, &run, &agent).await;
+	if accepted {
+		result.unwrap();
+		assert_eq!(scope.calls, ["first:skill.use", "second:skill.use"]);
+	} else {
+		assert!(matches!(
+			result,
+			Err(Error::Domain(aidash_domain::Error::Invalid(reason))) if reason == "task_model_required"
+		));
+		assert!(scope.calls.is_empty());
+	}
 }
 #[rstest]
 #[case::unspecified(None)]

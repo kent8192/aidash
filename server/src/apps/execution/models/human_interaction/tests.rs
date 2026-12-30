@@ -4,8 +4,10 @@ use crate::apps::execution::models::{
 	states::{ControlSource, RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::store::{Store, ThreadInsert};
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::{
 	NewTask, ReadyState, RecoveryState, ResumeState, RunState, WaitingState,
 	context::{Context, ContextEvent},
@@ -269,7 +271,8 @@ async fn pending_information_questions_transfer_with_identity_and_deadline(
 		if let Some(other) = q2 {
 			assert!(matches!(
 				HumanRequest::transfer_questions(tx.as_mut(), from_run.id, to_run.id).await,
-				Err(Error::Refused(_))
+				Err(Error::ToolRefused(refusal))
+					if refusal == TeamToolRefusal::SimultaneousQuestions.refused()
 			));
 			for id in [q1.id, other.id] {
 				assert_eq!(load_request(tx.as_mut(), id).await.run_id(), from_run.id);
@@ -389,6 +392,7 @@ async fn addressed_participant_question_keeps_conducted_card_thread_across_membe
 					title: "Member A",
 					scratch_space_id: space,
 					created_by: "alice",
+					completion_review: None,
 				},
 			)
 			.await
@@ -404,6 +408,7 @@ async fn addressed_participant_question_keeps_conducted_card_thread_across_membe
 					title: "Member B",
 					scratch_space_id: space,
 					created_by: "alice",
+					completion_review: None,
 				},
 			)
 			.await

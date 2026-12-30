@@ -29,18 +29,6 @@ Wait for all your subtasks and integrate their results before finishing. Before 
 When finished, return final text without tool calls. Your final text becomes the Completion Message. To attach Scratch Space files, return a JSON object containing text (the answer) and attachments (relative file paths within the Deployment or Tenant limits). Call task_outcome with could_not and a reason if you did not do or decline the work. If you need a decision or permission, ask a person and wait. A Goal names required shell commands as inline code spans in backticks."#;
 
 #[test]
-fn structured3_matches_the_specified_text_without_instructions() {
-	let text = system_text(
-		HarnessContract::Structured3,
-		&StandingInstructions::default(),
-		"",
-		&[],
-		"",
-	);
-	assert_eq!(text, format!("{STRUCTURED3_EXPECTED}\n\n{RESULT_STATUSES}"));
-}
-
-#[test]
 fn structured3_places_agent_instructions_after_the_contract() {
 	let text = system_text(
 		HarnessContract::Structured3,

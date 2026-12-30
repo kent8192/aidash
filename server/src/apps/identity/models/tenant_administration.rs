@@ -332,16 +332,20 @@ impl TenantAdministrator {
 			.into_iter()
 			.map(|row| row.identity_id())
 			.collect();
-		chose.extend(
-			super::Tenant::objects()
-				.filter(super::Tenant::field_name().eq(self.tenant().to_owned()))
-				.filter(super::Tenant::field_created_by_kind().eq("identity".to_owned()))
-				.all_with_db(tx)
-				.await?
-				.into_iter()
-				.filter_map(|tenant| tenant.created_by_identity_id)
-				.filter(|identity| ids.contains(identity)),
-		);
+		// orm-query-exception: full Tenant reads include server-only home_cell.
+		let sql = Query::select()
+			.column(Alias::new("created_by_identity"))
+			.from(Alias::new(super::Tenant::table_name()))
+			.and_where(Expr::col("name").eq(self.tenant()))
+			.and_where(Expr::col("created_by_kind").eq("identity"))
+			.and_where(Expr::col("created_by_identity").is_not_null())
+			.to_string(PostgresQueryBuilder);
+		if let Some(creator) = crate::database::native::query_scalar::<Uuid>(&sql)
+			.scalar_optional(tx)
+			.await? && ids.contains(&creator)
+		{
+			chose.insert(creator);
+		}
 		Ok(chose)
 	}
 
@@ -439,7 +443,7 @@ impl TenantAdministrator {
 		exclusive: bool,
 	) -> Result<Snapshot> {
 		self.identity
-			.lock_native(tx, exclusive, Some(&self.policy))
+			.lock_native(Some(self.identity_id), tx, exclusive, Some(&self.policy))
 			.await
 	}
 
@@ -458,7 +462,7 @@ impl TenantAdministrator {
 		)
 		.await?;
 		self.identity
-			.lock_holder(tx, snapshot, Some(&self.policy))
+			.lock_holder(Some(self.identity_id), tx, snapshot, Some(&self.policy))
 			.await
 	}
 
@@ -482,7 +486,7 @@ impl TenantAdministrator {
 		snapshot: Snapshot,
 	) -> Result<Snapshot> {
 		self.identity
-			.lock_holder(tx, snapshot, Some(&self.policy))
+			.lock_holder(Some(self.identity_id), tx, snapshot, Some(&self.policy))
 			.await
 	}
 
@@ -506,9 +510,14 @@ impl TenantAdministrator {
 	/// its check then refuses it, and the Tenant's work never waits for it (ADR 0121).
 	/// The lock is taken with [`Self::lock_change`], which checks the decision
 	/// again against the policy it locked.
-	pub(crate) async fn may_change(&self, db: &Pool, action: &str) -> Result<bool> {
+	pub(crate) async fn may_change(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		db: &Pool,
+		action: &str,
+	) -> Result<bool> {
 		let snapshot = crate::authorization::Authorization { pool: db.clone() }
-			.snapshot(self.tenant())
+			.snapshot(outside, self.tenant())
 			.await?;
 		Ok(snapshot.bundle.may_allow(&self.identity.subject, action))
 	}
@@ -666,10 +675,11 @@ impl TenantAdministrator {
 impl TenantAdministrator {
 	pub(crate) async fn cache_diagnostics(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		filters: &crate::apps::execution::repositories::cache_report::Filters,
 	) -> Result<aidash_domain::provider::cache::report::Report> {
-		db.atomic(&self.scope()?, async |tx| {
+		db.atomic_with(outside, &self.scope()?, async |tx| {
 			let snapshot = self.lock(tx, false).await?;
 			if !self
 				.allowed(
@@ -693,8 +703,12 @@ impl TenantAdministrator {
 
 	/// The Tenant Administrator and Registry actions this caller holds.
 	/// Ordinary members receive no administration actions and no policy details.
-	pub(crate) async fn overview(&self, db: &Pool) -> Result<TenantAdministration> {
-		db.atomic(&self.scope()?, async |tx| {
+	pub(crate) async fn overview(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		db: &Pool,
+	) -> Result<TenantAdministration> {
+		db.atomic_with(outside, &self.scope()?, async |tx| {
 			let snapshot = self.lock(tx, false).await?;
 			let mut actions = vec![];
 			for action in rules::ACTIONS {
@@ -783,12 +797,7 @@ impl TenantAdministrator {
 				decisions.push((evaluation, decision));
 			}
 			AuthorizationDecision::append_many(tx, self.tenant(), &decisions).await?;
-			let label = super::Tenant::objects()
-				.filter(super::Tenant::field_name().eq(tenant.as_str()))
-				.all_with_db(tx)
-				.await?
-				.pop()
-				.and_then(|root| root.label);
+			let label = crate::apps::identity::repositories::tenants::label(tx, &tenant).await?;
 
 			let model_call_usage = if self
 				.allowed(tx, &snapshot, rules::BUDGET_MANAGE, &tenant, json!({}))
@@ -826,9 +835,10 @@ impl TenantAdministrator {
 	/// Recent direct joins, restricted to the identities this administrator may read.
 	pub(crate) async fn invitation_approvals(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 	) -> Result<Vec<InvitationApprovalNotice>> {
-		db.atomic(&self.scope()?, async |tx| {
+		db.atomic_with(outside, &self.scope()?, async |tx| {
 			let snapshot = self.lock(tx, false).await?;
 			self.require(
 				tx,
@@ -877,10 +887,11 @@ impl TenantAdministrator {
 	/// paging, so a large bound pool never loads its whole queue.
 	pub(crate) async fn registrations(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		offset: u64,
 	) -> Result<Vec<TenantRegistration>> {
-		db.atomic(&self.scope()?, async |tx| {
+		db.atomic_with(outside, &self.scope()?, async |tx| {
 			let snapshot = self.lock(tx, false).await?;
 			self.require(
 				tx,
@@ -948,8 +959,13 @@ impl TenantAdministrator {
 
 	/// This Tenant's Mappings with each subject's Assignable Group memberships.
 	/// Mappings of hidden identities are excluded before paging.
-	pub(crate) async fn mappings(&self, db: &Pool, offset: u64) -> Result<Vec<TenantMapping>> {
-		db.atomic(&self.scope()?, async |tx| {
+	pub(crate) async fn mappings(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		db: &Pool,
+		offset: u64,
+	) -> Result<Vec<TenantMapping>> {
+		db.atomic_with(outside, &self.scope()?, async |tx| {
 			let snapshot = self.lock(tx, false).await?;
 			self.require(
 				tx,
@@ -1035,14 +1051,17 @@ impl TenantAdministrator {
 	/// administration history.
 	pub(crate) async fn update_memberships(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		actor: &AdministrationActor,
 		subject: String,
 		input: MembershipUpdate,
 	) -> Result<Membership> {
 		aidash_domain::policy::identifier(&subject)?;
-		let exclusive = self.may_change(db, rules::SUBJECT_GROUP_UPDATE).await?;
-		db.atomic(&self.scope()?, async |tx| {
+		let exclusive = self
+			.may_change(outside, db, rules::SUBJECT_GROUP_UPDATE)
+			.await?;
+		db.atomic_with(outside, &self.scope()?, async |tx| {
 			let mut snapshot = self
 				.lock_change(tx, exclusive, rules::SUBJECT_GROUP_UPDATE)
 				.await?;

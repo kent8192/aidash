@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  clockSummary,
   definitionOf,
   emptyForm,
   formOf,
@@ -17,6 +18,7 @@ import {
   oldestLoadedSeq,
   redeliverBlockReason,
   tailRefreshPlan,
+  targetLabel,
   tickLabel,
   triggerAllowsWhileBusy,
   triggerSummary,
@@ -100,9 +102,71 @@ test("the form refuses what the browser can tell is wrong", () => {
   ]);
 });
 
+test("a Duty sends exactly the target it names", () => {
+  const form = {
+    ...filled(),
+    playbook: "books@1.0.0",
+    goal: "Every shelf is full.",
+  };
+  const targets = (body) =>
+    Object.fromEntries(
+      ["agent", "playbook", "conductor"]
+        .filter((name) => name in body)
+        .map((name) => [name, body[name]]),
+    );
+  const expected = {
+    agent: { agent: { id: "reporter", version: "1.0.0" } },
+    playbook: { playbook: { id: "books", version: "1.0.0" } },
+    conductor: { conductor: true },
+  };
+  for (const [target, named] of Object.entries(expected)) {
+    assert.deepEqual(targets(definitionOf({ ...form, target })), named);
+    assert.deepEqual(targets(patchOf({ ...form, target })), named);
+  }
+  assert.equal(targetLabel(expected.agent), "Agent: reporter@1.0.0");
+  assert.equal(targetLabel(expected.playbook), "Playbook: books@1.0.0");
+  assert.equal(targetLabel(expected.conductor), "Conductor");
+});
+
+test("a Playbook needs choosing and the Conductor needs a Goal", () => {
+  const blank = { ...filled(), agentId: "", agentVersion: "" };
+  assert.deepEqual(formProblems({ ...blank, target: "playbook" }), [
+    "playbook",
+  ]);
+  assert.deepEqual(formProblems({ ...blank, target: "conductor" }), ["goal"]);
+  assert.deepEqual(
+    formProblems({ ...blank, target: "conductor", goal: "Done." }),
+    [],
+  );
+});
+
+test("a stored Duty without an Agent opens in the form with its target", () => {
+  const duty = {
+    title: "Stock",
+    mission: "Keep the shelves stocked.",
+    procedure: "",
+    goal: "Every shelf is full.",
+    trigger: null,
+    approval_mode: null,
+    max_lateness_seconds: 600,
+    pause_after_failures: 3,
+  };
+  const conducted = formOf({ ...duty, agent: null, conductor: true });
+  assert.equal(conducted.target, "conductor");
+  assert.deepEqual(formProblems(conducted), []);
+  const playbook = formOf({
+    ...duty,
+    agent: null,
+    playbook: { id: "books", version: "1.0.0" },
+  });
+  assert.equal(playbook.target, "playbook");
+  assert.equal(playbook.playbook, "books@1.0.0");
+});
+
 test("a stored Duty round-trips through the form", () => {
   const duty = {
     title: "Weekly",
+    completion_review: false,
     mission: "Check dependencies.",
     procedure: "",
     agent: { id: "reporter", version: "1.2.0" },
@@ -112,6 +176,15 @@ test("a stored Duty round-trips through the form", () => {
     pause_after_failures: 3,
   };
   const form = formOf(duty);
+  assert.equal(definitionOf(form).completion_review, false);
+  assert.equal(
+    patchOf({ ...form, completionReview: null }, duty).completion_review,
+    null,
+  );
+  assert.equal(
+    patchOf({ ...form, completionReview: true }, duty).completion_review,
+    true,
+  );
   assert.equal(form.everyMinutes, "1440");
   assert.equal(form.approvalMode, "default");
   assert.deepEqual(definitionOf(form).trigger, duty.trigger);
@@ -313,7 +386,73 @@ test("a stored Watcher keeps its exact seconds and its scripts round-trip", () =
   assert.equal(form.routerOn, true);
   assert.equal(form.watcherSource, "echo '[]'");
   assert.deepEqual(patchOf(form, duty).watcher, duty.watcher);
+  const clocked = {
+    ...duty,
+    watcher: {
+      ...duty.watcher,
+      cron: { expression: "0 9 * * *", time_zone: "UTC" },
+    },
+  };
+  assert.deepEqual(patchOf(formOf(clocked), clocked).watcher, clocked.watcher);
   assert.deepEqual(patchOf(form, duty).router, duty.router);
+});
+
+test("a Duty that names Script tools keeps them through the editor", () => {
+  const duty = {
+    title: "Watch CI",
+    mission: "Fix failing CI.",
+    procedure: "",
+    agent: { id: "reporter", version: "1.2.0" },
+    trigger: null,
+    approval_mode: null,
+    max_lateness_seconds: 3600,
+    pause_after_failures: 3,
+    router: null,
+    watcher: { every_seconds: 90 },
+    router_tool: "route-ci@1.0.0",
+    watcher_tool: "poll-ci@2.1.0",
+    allowed_script_tools: [],
+  };
+  const form = formOf(duty);
+  assert.deepEqual(formProblems(form), []);
+  const patch = patchOf(form, duty);
+  assert.deepEqual(patch.router, { kind: "none" });
+  assert.equal(patch.router_tool, "route-ci@1.0.0");
+  assert.deepEqual(patch.watcher, { every_seconds: 90 });
+  assert.equal(patch.watcher_tool, "poll-ci@2.1.0");
+  const body = definitionOf(form);
+  assert.equal("router" in body, false);
+  assert.equal(body.router_tool, "route-ci@1.0.0");
+  // Back to code: the named version goes and the listed tools are sent.
+  const inline = patchOf(
+    {
+      ...form,
+      routerLanguage: "typescript",
+      routerSource: "console.log('{}')",
+      allowedScriptTools: " sum@1.0.0 \n\nnormalize@2.0.0",
+    },
+    duty,
+  );
+  assert.equal(inline.router.language, "typescript");
+  assert.deepEqual(inline.router_tool, { kind: "none" });
+  assert.deepEqual(inline.allowed_script_tools, [
+    "sum@1.0.0",
+    "normalize@2.0.0",
+  ]);
+});
+
+test("the form takes only exact, distinct Script tool versions", () => {
+  const base = { ...filled(), routerOn: true, routerLanguage: "tool" };
+  for (const routerTool of ["", "route", "route@latest", "route@^1.0.0"])
+    assert.deepEqual(formProblems({ ...base, routerTool }), ["script_tool"]);
+  assert.deepEqual(
+    formProblems({ ...base, routerTool: "route@1.0.0-rc.1" }),
+    [],
+  );
+  assert.deepEqual(
+    formProblems({ ...filled(), allowedScriptTools: "sum@1.0.0\nsum@1.0.0" }),
+    ["script_tool"],
+  );
 });
 
 test("the form refuses empty or oversized scripts and a Watcher interval past a year", () => {
@@ -603,4 +742,16 @@ test("fetchContiguousTail crosses >20 pages after a burst and rejects stuck curs
     /did not advance/,
   );
   assert.equal(stuckCalls, 1);
+});
+
+test("a Watcher's clock times are shown in words", () => {
+  const cron = (expression) =>
+    clockSummary({ expression, time_zone: "UTC" }, true);
+  assert.equal(cron("5 * * * *"), "毎時5分 (UTC)");
+  assert.equal(cron("0 9 * * *"), "毎日 09:00 (UTC)");
+  assert.equal(cron("0 9 * * SUN"), "毎週日曜 09:00 (UTC)");
+  assert.equal(cron("30 8 1 * *"), "毎月1日 08:30 (UTC)");
+  assert.equal(cron("*/5 9 * * *"), "*/5 9 * * * (UTC)");
+  assert.equal(cron("0 9 1 * 1"), "0 9 1 * 1 (UTC)");
+  assert.equal(cron("0 9 * 2 *"), "0 9 * 2 * (UTC)");
 });

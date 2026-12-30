@@ -1,4 +1,5 @@
 //! Copy a verified artifact receipt into the Run's Scratch Space.
+use crate::{apps::execution::services::acp_control, store::Store};
 use aidash_application::{
 	Error, Result,
 	capabilities::pod::files as scratch,
@@ -7,7 +8,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	capabilities::faults::PodEnd,
-	external_agent::{JOBS_PATH, Material},
+	external_agent::{AcpProfileKey, JOBS_PATH, Material},
 	registry::rules::validate_path,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -20,6 +21,9 @@ use uuid::Uuid;
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn retain(
 	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	profile: Option<&AcpProfileKey>,
 	runner: &dyn RunnerTransport,
 	pod: &PodContext,
 	run: Uuid,
@@ -30,26 +34,40 @@ pub(super) async fn retain(
 	output_prefix: Option<&str>,
 ) -> Result<Value> {
 	let mut paths = BTreeSet::new();
+	let total_bytes = files
+		.iter()
+		.try_fold(0u64, |total, file| total.checked_add(file.size));
 	if files.len() > 1024
 		|| files.iter().any(|file| !paths.insert(&file.path))
-		|| files
-			.iter()
-			.try_fold(0u64, |total, file| total.checked_add(file.size))
-			.is_none_or(|bytes| bytes > max_bytes.min(1 << 30))
+		|| total_bytes.is_none_or(|bytes| bytes > max_bytes.min(1 << 30))
 	{
 		return Err(Error::Invalid(
 			"External Agent artifacts exceed the workspace limits".into(),
 		));
 	}
+	let total_bytes = total_bytes.unwrap_or(0);
 	let destinations = destinations(files, materials, job, output_prefix)?;
 	// Everything is fetched and checked before the first write. A write that fails
 	// part way leaves no receipt, and the next pass writes the same bytes to the
 	// same paths again; a full disk is recorded on the job instead.
-	let mut spool = tokio::fs::File::from_std(tempfile::tempfile().map_err(io_error)?);
+	// Keep `_spool_guard` declared before `spool` so the file descriptor closes
+	// before `SpoolFile::drop` unlinks the path and releases the budget.
+	let (_spool_guard, mut spool) = acp_control::open_acp_spool_file(
+		store.step_admission.spool(),
+		tenant,
+		total_bytes,
+		"external_agent_artifacts",
+	)
+	.await
+	.map_err(Error::from)?;
+	let map_spool_io = |err: std::io::Error| match &_spool_guard {
+		Some(guard) => guard.map_io_error(err),
+		None => io_error(err),
+	};
 	for file in files {
-		download(outside, runner, job, file, &mut spool).await?;
+		download(outside, store, profile, runner, job, file, &mut spool).await?;
 	}
-	spool.rewind().await.map_err(io_error)?;
+	spool.rewind().await.map_err(map_spool_io)?;
 	let mut retained = Vec::with_capacity(files.len());
 	for (file, path) in files.iter().zip(destinations) {
 		let bytes = (&mut spool).take(file.size);
@@ -140,13 +158,70 @@ fn collision(path: &str) -> Error {
 	))
 }
 
+struct HashingWriter<'a> {
+	inner: &'a mut tokio::fs::File,
+	hasher: Sha256,
+	written: u64,
+}
+
+impl tokio::io::AsyncWrite for HashingWriter<'_> {
+	fn poll_write(
+		mut self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+		buf: &[u8],
+	) -> std::task::Poll<std::io::Result<usize>> {
+		let poll = std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf);
+		if let std::task::Poll::Ready(Ok(n)) = &poll {
+			self.hasher.update(&buf[..*n]);
+			self.written += *n as u64;
+		}
+		poll
+	}
+
+	fn poll_flush(
+		mut self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<std::io::Result<()>> {
+		std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+	}
+
+	fn poll_shutdown(
+		mut self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<std::io::Result<()>> {
+		std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+	}
+}
+
 async fn download(
 	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	profile: Option<&AcpProfileKey>,
 	runner: &dyn RunnerTransport,
 	job: Uuid,
 	file: &TransferFile,
 	output: &mut tokio::fs::File,
 ) -> Result<()> {
+	if let Some(profile) = profile {
+		let mut writer = HashingWriter {
+			inner: output,
+			hasher: Sha256::new(),
+			written: 0,
+		};
+		if let Some(copied) =
+			acp_control::stream_staged_output(outside, store, profile, job, file.id, &mut writer)
+				.await
+				.map_err(Error::from)?
+		{
+			if copied != file.size
+				|| writer.written != file.size
+				|| format!("{:x}", writer.hasher.finalize()) != file.digest
+			{
+				return Err(integrity());
+			}
+			return Ok(());
+		}
+	}
 	let mut digest = Sha256::new();
 	let mut offset = 0;
 	while offset < file.size {

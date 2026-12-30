@@ -1,4 +1,6 @@
 use super::*;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use crate::{
 	apps::{
 		execution::test_database::{DatabaseFixture, database},
@@ -22,7 +24,14 @@ use aidash_domain::{
 	memory::documents::{DocumentKind, DocumentPath, PersonalOwner, ProvenanceRef},
 	run_state::{RecoveryState, RunState, TerminalState},
 };
-use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model, query::ExprTrait as _};
+use reinhardt::{
+	core::exception::Error as FrameworkError,
+	db::orm::Model,
+	query::{
+		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		SimpleExpr,
+	},
+};
 use rstest::rstest;
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
@@ -192,6 +201,32 @@ async fn setup(db: DatabaseFixture, multi_party_thread: bool) -> Fixture {
 impl Fixture {
 	fn driver(&self) -> &sqlx::PgPool {
 		self.store.pool.fixture_driver()
+	}
+
+	async fn wait_for_blocked_writer(&self, pid: i32) {
+		let waiting = Query::select()
+			.column("pid")
+			.from("pg_stat_activity")
+			.and_where(Expr::value(pid).eq(SimpleExpr::FunctionCall(
+				"ANY".into_iden(),
+				vec![SimpleExpr::FunctionCall(
+					"pg_blocking_pids".into_iden(),
+					vec![Expr::col("pid").into()],
+				)],
+			)))
+			.to_string(PostgresQueryBuilder);
+		tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			while sqlx::query(&waiting)
+				.fetch_optional(self.driver())
+				.await
+				.unwrap()
+				.is_none()
+			{
+				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("a concurrent writer waits on the held transaction");
 	}
 
 	async fn create_run(
@@ -420,6 +455,7 @@ impl Fixture {
 			thread,
 			run,
 			&MemoryScope::Node(self.node_a.clone()),
+			&BTreeSet::new(),
 		)
 		.await
 		.unwrap()
@@ -460,6 +496,157 @@ impl Fixture {
 }
 
 #[rstest]
+#[case::first_promotion(false)]
+#[case::existing_personal_episode(true)]
+#[tokio::test]
+async fn concurrent_promotions_replay_only_the_same_active_episode(
+	#[future] database: DatabaseFixture,
+	#[case] existing: bool,
+) {
+	let f = setup(database.await, false).await;
+	let Actor::Subject(alice) = &f.alice else {
+		unreachable!()
+	};
+	let (thread, run_id, _) = f.create_run("alice", alice.credential_id, true).await;
+	let request = || PromoteRequest {
+		source: PromotionSource::Run { run_id },
+		target: PromotionTarget::default(),
+		title: Some("Migration hygiene".into()),
+		markdown: "Always pin migrations in CI.".into(),
+		topic: Some("migrations".into()),
+		expected_source_revision: None,
+		idempotency_key: Some("share-once".into()),
+	};
+	if existing {
+		// The same key in a different target scope grants independently.
+		let mut other = request();
+		other.target = PromotionTarget::Node {
+			node: Some(f.node_b.clone()),
+		};
+		let result = test_root(async |outside| {
+			promote(outside, &f.store, f.alice.clone(), thread, other).await
+		})
+		.await
+		.unwrap();
+		assert!(!result.reused);
+	}
+
+	// Keep the winner uncommitted until PostgreSQL observes a waiting retry.
+	// With no prior Episode the retry first waits at the source insert. With
+	// an existing Episode it reaches the grant race directly.
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let ctx = repo::load_source_context(&mut tx, TENANT, "alice", thread, request().source)
+		.await
+		.unwrap();
+	assert_eq!(ctx.existing_episode.is_some(), existing);
+	let winner = repo::write_promotion(
+		&mut tx,
+		repo::PromotionWrite {
+			tenant: TENANT,
+			actor_subject: "alice",
+			ctx: &ctx,
+			target_scope: &MemoryScope::Node(f.node_a.clone()),
+			title: "Migration hygiene",
+			markdown: "Always pin migrations in CI.",
+			topic_domain: "migrations",
+			inherited_provenance: &Default::default(),
+			idempotency_key: Some("share-once"),
+			expected_source_revision: None,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(!winner.reused);
+	let pid: i32 = crate::database::native::query_scalar(
+		&Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				"pg_backend_pid".into_iden(),
+				vec![],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	let mut pending = tokio::task::JoinSet::new();
+	let (store, actor, retry) = (f.store.clone(), f.alice.clone(), request());
+	pending.spawn(async move {
+		test_root(async |outside| promote(outside, &store, actor, thread, retry).await).await
+	});
+	f.wait_for_blocked_writer(pid).await;
+	tx.commit().await.unwrap();
+	let replay = pending.join_next().await.unwrap().unwrap().unwrap();
+	assert!(replay.reused);
+	assert_eq!(replay.grant_id, winner.grant.id);
+	assert_eq!(replay.document_id.unwrap(), winner.document_id.unwrap());
+	assert_eq!(replay.virtual_path, winner.virtual_path);
+	assert_eq!(replay.topic, winner.topic);
+
+	for changed in [
+		PromoteRequest {
+			markdown: "Different text".into(),
+			..request()
+		},
+		PromoteRequest {
+			title: Some("Different title".into()),
+			..request()
+		},
+		PromoteRequest {
+			topic: Some("Different topic".into()),
+			..request()
+		},
+	] {
+		assert!(matches!(
+			test_root(
+				async |outside| promote(outside, &f.store, f.alice.clone(), thread, changed).await
+			)
+			.await,
+			Err(Error::Conflict(_))
+		));
+	}
+	let listed = test_root(async |outside| {
+		list_grants(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			ListGrantsQuery {
+				thread_id: Some(thread),
+				..Default::default()
+			},
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(listed.grants.len(), if existing { 2 } else { 1 });
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	for key in [
+		format!("origin:{}", replay.source_id),
+		format!("promotion:{}", replay.grant_id),
+	] {
+		let versions = MemoryDocumentVersion::objects()
+			.filter(MemoryDocumentVersion::field_tenant().eq(TENANT))
+			.filter(MemoryDocumentVersion::field_idempotency_key().eq(key))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(versions.len(), 1);
+	}
+	tx.commit().await.unwrap();
+	test_root(async |outside| unshare(outside, &f.store, f.alice.clone(), replay.grant_id).await)
+		.await
+		.unwrap();
+	assert!(matches!(
+		test_root(
+			async |outside| promote(outside, &f.store, f.alice.clone(), thread, request()).await
+		)
+		.await,
+		Err(Error::Conflict(_))
+	));
+}
+
+#[rstest]
 #[tokio::test]
 async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	#[future] database: DatabaseFixture,
@@ -471,17 +658,21 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	let (thread, run, deliverable_id) = f.create_run("alice", alice_id.credential_id, true).await;
 
 	// Preview on Deliverable shows summary candidate (never raw journal logs).
-	let preview_resp = preview(
-		&f.store,
-		f.alice.clone(),
-		thread,
-		PromotionPreviewRequest {
-			source: PromotionSource::Deliverable {
-				message_id: deliverable_id,
+	let preview_resp = crate::database::test_root(async |outside| {
+		preview(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromotionPreviewRequest {
+				source: PromotionSource::Deliverable {
+					message_id: deliverable_id,
+				},
+				target: PromotionTarget::default(),
 			},
-			target: PromotionTarget::default(),
-		},
-	)
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(preview_resp.promotable);
@@ -493,38 +684,46 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	);
 
 	// Edit Markdown and promote the Run to Node A (default) and Node B independently.
-	let promoted_a = promote(
-		&f.store,
-		f.alice.clone(),
-		thread,
-		PromoteRequest {
-			source: PromotionSource::Run { run_id: run },
-			target: PromotionTarget::default(),
-			title: Some("Migration hygiene".into()),
-			markdown: "# Migration hygiene\n\nReviewed: always pin migration heads.".into(),
-			topic: Some("migrations".into()),
-			expected_source_revision: None,
-			idempotency_key: Some("node-a-1".into()),
-		},
-	)
+	let promoted_a = crate::database::test_root(async |outside| {
+		promote(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromoteRequest {
+				source: PromotionSource::Run { run_id: run },
+				target: PromotionTarget::default(),
+				title: Some("Migration hygiene".into()),
+				markdown: "# Migration hygiene\n\nReviewed: always pin migration heads.".into(),
+				topic: Some("migrations".into()),
+				expected_source_revision: None,
+				idempotency_key: Some("node-a-1".into()),
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let promoted_b = promote(
-		&f.store,
-		f.alice.clone(),
-		thread,
-		PromoteRequest {
-			source: PromotionSource::Run { run_id: run },
-			target: PromotionTarget::Node {
-				node: Some(f.node_b.clone()),
+	let promoted_b = crate::database::test_root(async |outside| {
+		promote(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromoteRequest {
+				source: PromotionSource::Run { run_id: run },
+				target: PromotionTarget::Node {
+					node: Some(f.node_b.clone()),
+				},
+				title: Some("Migration hygiene".into()),
+				markdown: "# Migration hygiene\n\nNode B reviewed copy.".into(),
+				topic: Some("migrations".into()),
+				expected_source_revision: Some(promoted_a.source_revision),
+				idempotency_key: Some("node-b-1".into()),
 			},
-			title: Some("Migration hygiene".into()),
-			markdown: "# Migration hygiene\n\nNode B reviewed copy.".into(),
-			topic: Some("migrations".into()),
-			expected_source_revision: Some(promoted_a.source_revision),
-			idempotency_key: Some("node-b-1".into()),
-		},
-	)
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -534,20 +733,24 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	assert_eq!(promoted_b.synthesis_status, "completed");
 
 	// Re-sending the exact same idempotency_key reuses the existing active grant.
-	let retry_a = promote(
-		&f.store,
-		f.alice.clone(),
-		thread,
-		PromoteRequest {
-			source: PromotionSource::Run { run_id: run },
-			target: PromotionTarget::default(),
-			title: Some("Migration hygiene".into()),
-			markdown: "# Migration hygiene\n\nReviewed: always pin migration heads.".into(),
-			topic: Some("migrations".into()),
-			expected_source_revision: None,
-			idempotency_key: Some("node-a-1".into()),
-		},
-	)
+	let retry_a = crate::database::test_root(async |outside| {
+		promote(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromoteRequest {
+				source: PromotionSource::Run { run_id: run },
+				target: PromotionTarget::default(),
+				title: Some("Migration hygiene".into()),
+				markdown: "# Migration hygiene\n\nReviewed: always pin migration heads.".into(),
+				topic: Some("migrations".into()),
+				expected_source_revision: None,
+				idempotency_key: Some("node-a-1".into()),
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(retry_a.reused);
@@ -605,14 +808,18 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	};
 
 	// List active grants returns both node_a and node_b grants.
-	let listed = list_grants(
-		&f.store,
-		f.alice.clone(),
-		ListGrantsQuery {
-			thread_id: Some(thread),
-			..Default::default()
-		},
-	)
+	let listed = test_root(async |outside| {
+		list_grants(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			ListGrantsQuery {
+				thread_id: Some(thread),
+				..Default::default()
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(listed.grants.len(), 2);
@@ -662,21 +869,11 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	.unwrap();
 	let unsharing = {
 		let (store, alice, grant) = (f.store.clone(), f.alice.clone(), promoted_a.grant_id);
-		tokio::spawn(async move { unshare(&store, alice, grant).await })
+		tokio::spawn(async move {
+			test_root(async |outside| unshare(outside, &store, alice, grant).await).await
+		})
 	};
-	tokio::time::timeout(std::time::Duration::from_secs(30), async {
-		while sqlx::query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))")
-			.bind(pid)
-			.fetch_optional(f.driver())
-			.await
-			.unwrap()
-			.is_none()
-		{
-			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("the Unshare waits for the source");
+	f.wait_for_blocked_writer(pid).await;
 	crate::database::lock_order::query_optional(
 		reader.as_mut(),
 		crate::database::lock_order::LockResource::MemorySharingGrants,
@@ -783,7 +980,12 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 					fence_epoch: 0,
 					canonical_source_key: None,
 					effective_at: None,
-					metadata: json!({"third_party_restricted": false}).into(),
+					metadata: json!({
+						"third_party_restricted": false,
+						"owner_subject": "alice",
+						"publishable": true
+					})
+					.into(),
 				},
 			)
 			.await
@@ -815,20 +1017,24 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 			.unwrap();
 		tx.commit().await.unwrap();
 	}
-	let promoted = promote(
-		&f.store,
-		f.alice.clone(),
-		thread_ok,
-		PromoteRequest {
-			source: PromotionSource::Run { run_id: run_ok },
-			target: PromotionTarget::default(),
-			title: Some("Own personal insight".into()),
-			markdown: "Promoted from clean personal L0.".into(),
-			topic: None,
-			expected_source_revision: None,
-			idempotency_key: None,
-		},
-	)
+	let promoted = crate::database::test_root(async |outside| {
+		promote(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread_ok,
+			PromoteRequest {
+				source: PromotionSource::Run { run_id: run_ok },
+				target: PromotionTarget::default(),
+				title: Some("Own personal insight".into()),
+				markdown: "Promoted from clean personal L0.".into(),
+				topic: None,
+				expected_source_revision: None,
+				idempotency_key: None,
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(promoted.synthesis_status, "completed");
@@ -852,7 +1058,12 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 		.bind(restricted_src)
 		.bind(TENANT)
 		.bind(restricted_src.to_string())
-		.bind(json!({"third_party_restricted": true}))
+		.bind(json!({
+			"third_party_restricted": true,
+			"thread_id": thread_tainted,
+			// Alice may open the Thread it came from, so her Run stays visible.
+			"restricted_threads": [thread_tainted],
+		}))
 		.execute(f.driver())
 		.await
 		.unwrap();
@@ -871,17 +1082,21 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 		.execute(f.driver())
 		.await
 		.unwrap();
-	let blocked_preview = preview(
-		&f.store,
-		f.alice.clone(),
-		thread_tainted,
-		PromotionPreviewRequest {
-			source: PromotionSource::Run {
-				run_id: run_tainted,
+	let blocked_preview = crate::database::test_root(async |outside| {
+		preview(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread_tainted,
+			PromotionPreviewRequest {
+				source: PromotionSource::Run {
+					run_id: run_tainted,
+				},
+				target: PromotionTarget::default(),
 			},
-			target: PromotionTarget::default(),
-		},
-	)
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(!blocked_preview.promotable);
@@ -890,22 +1105,26 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 			.blocked_reasons
 			.contains(&PromotionBlockReason::MemoryDocumentRestricted)
 	);
-	let err = promote(
-		&f.store,
-		f.alice.clone(),
-		thread_tainted,
-		PromoteRequest {
-			source: PromotionSource::Run {
-				run_id: run_tainted,
+	let err = crate::database::test_root(async |outside| {
+		promote(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread_tainted,
+			PromoteRequest {
+				source: PromotionSource::Run {
+					run_id: run_tainted,
+				},
+				target: PromotionTarget::default(),
+				title: Some("Bypass attempt".into()),
+				markdown: "Should be blocked".into(),
+				topic: None,
+				expected_source_revision: None,
+				idempotency_key: None,
 			},
-			target: PromotionTarget::default(),
-			title: Some("Bypass attempt".into()),
-			markdown: "Should be blocked".into(),
-			topic: None,
-			expected_source_revision: None,
-			idempotency_key: None,
-		},
-	)
+		)
+		.await
+	})
 	.await
 	.unwrap_err();
 	assert!(matches!(&err, Error::Invalid(s) if s.contains("memory_document_restricted")));
@@ -929,19 +1148,23 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 		.execute(f.driver())
 		.await
 		.unwrap();
-	let err_cross = preview(
-		&f.store,
-		f.alice.clone(),
-		thread_node_read,
-		PromotionPreviewRequest {
-			source: PromotionSource::Run {
-				run_id: run_node_read,
+	let err_cross = crate::database::test_root(async |outside| {
+		preview(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread_node_read,
+			PromotionPreviewRequest {
+				source: PromotionSource::Run {
+					run_id: run_node_read,
+				},
+				target: PromotionTarget::Node {
+					node: Some(f.node_b.clone()),
+				},
 			},
-			target: PromotionTarget::Node {
-				node: Some(f.node_b.clone()),
-			},
-		},
-	)
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(!err_cross.promotable);
@@ -961,20 +1184,24 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 		.execute(f.driver())
 		.await
 		.unwrap();
-	let ext_err = promote(
-		&f.store,
-		f.alice.clone(),
-		thread_ext,
-		PromoteRequest {
-			source: PromotionSource::Run { run_id: run_ext },
-			target: PromotionTarget::default(),
-			title: Some("Ext".into()),
-			markdown: "Should fail".into(),
-			topic: None,
-			expected_source_revision: None,
-			idempotency_key: None,
-		},
-	)
+	let ext_err = crate::database::test_root(async |outside| {
+		promote(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread_ext,
+			PromoteRequest {
+				source: PromotionSource::Run { run_id: run_ext },
+				target: PromotionTarget::default(),
+				title: Some("Ext".into()),
+				markdown: "Should fail".into(),
+				topic: None,
+				expected_source_revision: None,
+				idempotency_key: None,
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap_err();
 	assert!(matches!(&ext_err, Error::Invalid(s) if s.contains("external_call_dependency")));
@@ -1053,15 +1280,19 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 
 	// 7. Non-COMPLETED Run is blocked.
 	let (thread_fail, run_fail, _) = f.create_run("alice", alice_id.credential_id, false).await;
-	let fail_preview = preview(
-		&f.store,
-		f.alice.clone(),
-		thread_fail,
-		PromotionPreviewRequest {
-			source: PromotionSource::Run { run_id: run_fail },
-			target: PromotionTarget::default(),
-		},
-	)
+	let fail_preview = crate::database::test_root(async |outside| {
+		preview(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread_fail,
+			PromotionPreviewRequest {
+				source: PromotionSource::Run { run_id: run_fail },
+				target: PromotionTarget::default(),
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(
@@ -1084,7 +1315,8 @@ async fn promotion_enforces_multi_party_block_and_target_authorization(
 
 	// Ordinary member cannot promote to Tenant scope.
 	assert!(matches!(
-		preview(
+		crate::database::test_root(async |outside| preview(
+			outside,
 			&f.store,
 			f.alice.clone(),
 			thread,
@@ -1093,6 +1325,7 @@ async fn promotion_enforces_multi_party_block_and_target_authorization(
 				target: PromotionTarget::Tenant,
 			},
 		)
+		.await)
 		.await,
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::ActorNotAllowed
@@ -1100,15 +1333,19 @@ async fn promotion_enforces_multi_party_block_and_target_authorization(
 	));
 
 	// Multi-party thread (other holds thread.read) blocks direct promotion even for Node scope.
-	let mp = preview(
-		&f.store,
-		f.alice.clone(),
-		thread,
-		PromotionPreviewRequest {
-			source: PromotionSource::Run { run_id: run },
-			target: PromotionTarget::default(),
-		},
-	)
+	let mp = crate::database::test_root(async |outside| {
+		preview(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromotionPreviewRequest {
+				source: PromotionSource::Run { run_id: run },
+				target: PromotionTarget::default(),
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(!mp.promotable);
@@ -1119,7 +1356,8 @@ async fn promotion_enforces_multi_party_block_and_target_authorization(
 
 	// Unrelated user cannot preview Alice's run.
 	assert!(matches!(
-		preview(
+		crate::database::test_root(async |outside| preview(
+			outside,
 			&f.store,
 			f.other.clone(),
 			thread,
@@ -1128,6 +1366,7 @@ async fn promotion_enforces_multi_party_block_and_target_authorization(
 				target: PromotionTarget::default(),
 			},
 		)
+		.await)
 		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
@@ -1143,40 +1382,50 @@ async fn tenant_admin_can_promote_to_tenant_and_unshare(#[future] database: Data
 	let (admin_thread, admin_run, _) = f_clean
 		.create_run("admin", admin_id.credential_id, true)
 		.await;
-	let tenant_promoted = promote(
-		&f_clean.store,
-		f_clean.admin.clone(),
-		admin_thread,
-		PromoteRequest {
-			source: PromotionSource::Run { run_id: admin_run },
-			target: PromotionTarget::Tenant,
-			title: Some("Tenant convention".into()),
-			markdown: "Always review diffs.".into(),
-			topic: Some("reviews".into()),
-			expected_source_revision: None,
-			idempotency_key: None,
-		},
-	)
+	let tenant_promoted = crate::database::test_root(async |outside| {
+		promote(
+			outside,
+			&f_clean.store,
+			f_clean.admin.clone(),
+			admin_thread,
+			PromoteRequest {
+				source: PromotionSource::Run { run_id: admin_run },
+				target: PromotionTarget::Tenant,
+				title: Some("Tenant convention".into()),
+				markdown: "Always review diffs.".into(),
+				topic: Some("reviews".into()),
+				expected_source_revision: None,
+				idempotency_key: None,
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(matches!(tenant_promoted.target, PromotionTarget::Tenant));
 	// Unrelated user cannot unshare admin's grant.
 	assert!(matches!(
-		unshare(
+		test_root(async |outside| unshare(
+			outside,
 			&f_clean.store,
 			f_clean.other.clone(),
 			tenant_promoted.grant_id
 		)
+		.await)
 		.await,
 		Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::ActorNotAllowed
 		))
 	));
-	let res = unshare(
-		&f_clean.store,
-		f_clean.admin.clone(),
-		tenant_promoted.grant_id,
-	)
+	let res = test_root(async |outside| {
+		unshare(
+			outside,
+			&f_clean.store,
+			f_clean.admin.clone(),
+			tenant_promoted.grant_id,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(res.rebuild_status, "completed");
@@ -1238,5 +1487,128 @@ async fn promotion_follows_the_producer_of_a_message_and_a_task(
 		f.blocks(thread, reader)
 			.await
 			.contains(&PromotionBlockReason::ExternalCallDependency)
+	);
+}
+
+/// ADR 0242 (#1981): revoking `thread.read` on a Thread referenced by a
+/// restricted Personal source blocks promotion preview and confirm even without
+/// a recorded withdrawal fence, including for pre-retirement `memory_edit` rows
+/// without `restricted_threads`.
+#[rstest]
+#[tokio::test]
+async fn promotion_refuses_personal_memory_source_after_thread_read_revocation(
+	#[future] database: DatabaseFixture,
+) {
+	let f = setup(database.await, false).await;
+	let Actor::Subject(alice) = &f.alice else {
+		unreachable!()
+	};
+	let (thread, run, _) = f.create_run("alice", alice.credential_id, true).await;
+	let other_scope = TenancyScope::tenant(TENANT).unwrap();
+	let Actor::Subject(other) = &f.other else {
+		unreachable!()
+	};
+	let (restricted_thread, ..) = f.create_run("other", other.credential_id, true).await;
+
+	// Seed a pre-retirement `memory_edit` Personal source with no `restricted_threads`
+	// field and a delivered Personal document read by `run`.
+	let source_id = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,$2,'memory_edit',$3,1,'personal','complete',false,0,$4)",
+	)
+	.bind(source_id)
+	.bind(TENANT)
+	.bind(source_id.to_string())
+	.bind(json!({
+		"run_id": Uuid::new_v4(),
+		"thread_id": thread,
+		"owner_subject": "alice",
+		"publishable": false,
+		"read_threads": [restricted_thread]
+	}))
+	.execute(f.driver())
+	.await
+	.unwrap();
+
+	let doc_scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let doc_path = DocumentPath::parse("topics/personal-note.md").unwrap();
+	let doc = Address {
+		tenant: TENANT,
+		scope: &doc_scope,
+		path: &doc_path,
+	}
+	.row(DocumentKind::Topic, "Personal note", "Personal text");
+	{
+		let mut tx = f.store.pool.begin(&other_scope).await.unwrap();
+		MemoryDocument::objects()
+			.insert_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let provenance = vec![ProvenanceRef {
+		source_id,
+		source_revision: 1,
+		grant_id: None,
+	}];
+	sqlx::query(
+		"INSERT INTO memory_document_reads(tenant,run_id,document_id,revision,scope,provenance) VALUES ($1,$2,$3,1,$4,$5)",
+	)
+	.bind(TENANT)
+	.bind(run)
+	.bind(doc.id)
+	.bind(serde_json::to_value(&doc_scope).unwrap())
+	.bind(serde_json::to_value(&provenance).unwrap())
+	.execute(f.driver())
+	.await
+	.unwrap();
+
+	// Alice cannot read `other`'s restricted Thread. A Run that rests on it is not
+	// visible to her, so preview and promote refuse without saying why, even
+	// without any withdrawal fence.
+	let blocked = test_root(async |outside| {
+		preview(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromotionPreviewRequest {
+				source: PromotionSource::Run { run_id: run },
+				target: PromotionTarget::default(),
+			},
+		)
+		.await
+	})
+	.await
+	.unwrap_err();
+	assert!(
+		matches!(
+			blocked,
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+		),
+		"{blocked:?}"
+	);
+
+	assert!(
+		test_root(async |outside| {
+			promote(
+				outside,
+				&f.store,
+				f.alice.clone(),
+				thread,
+				PromoteRequest {
+					source: PromotionSource::Run { run_id: run },
+					target: PromotionTarget::default(),
+					title: Some("Should fail".into()),
+					markdown: "# Should fail\n\nDenied.".into(),
+					topic: Some("denied".into()),
+					expected_source_revision: None,
+					idempotency_key: Some("revoked-thread".into()),
+				},
+			)
+			.await
+		})
+		.await
+		.is_err()
 	);
 }

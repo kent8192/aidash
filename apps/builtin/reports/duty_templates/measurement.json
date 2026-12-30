@@ -1,0 +1,42 @@
+{
+  "id": "reports.measurement",
+  "version": "1.0.0",
+  "name": "KGI / KPI Measurement",
+  "description": "Runs the measurement tool the KGI or KPI names, every day at 03:00 in its time zone. The tool writes the value itself, so Aidash records which version measured it. It uses no model and starts no Agent Task.",
+  "parameters": {
+    "indicator_id": {
+      "type": "text"
+    },
+    "indicator_kind": {
+      "type": "text",
+      "options": ["kgi", "kpi"]
+    },
+    "name": {
+      "type": "text"
+    },
+    "script_tool": {
+      "type": "text",
+      "default": "aidash.reports.measure-throughput@1.0.0"
+    },
+    "time_zone": {
+      "type": "text",
+      "default": "UTC"
+    }
+  },
+  "duty": {
+    "title": "Measure: ${name}",
+    "mission": "Measure the ${indicator_kind} \"${name}\" with ${script_tool}.",
+    "watcher": {
+      "script": {
+        "language": "python",
+        "source": "\"\"\"Runs one indicator's own pinned measurement tool, which writes the value.\"\"\"\n\nimport json\n\nfrom aidash import tools\n\nNODE = ${node:json}\ntools.call(\n    ${script_tool:json},\n    {\n        \"node\": NODE,\n        \"indicator_id\": ${indicator_id:json},\n        \"indicator_kind\": ${indicator_kind:json},\n    },\n    node=NODE,\n)\nprint(json.dumps([]))\n"
+      },
+      "every_seconds": 900,
+      "cron": {
+        "expression": "0 3 * * *",
+        "time_zone": "${time_zone}"
+      }
+    },
+    "allowed_script_tools": ["${script_tool}"]
+  }
+}

@@ -14,6 +14,7 @@ pub struct Settings {
 	pub status: Duration,
 	pub test_pause_file: Option<std::path::PathBuf>,
 	pub test_after_ack_pause_file: Option<std::path::PathBuf>,
+	pub test_fixed_recovery: bool,
 }
 impl Default for Settings {
 	fn default() -> Self {
@@ -27,6 +28,7 @@ impl Default for Settings {
 			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
+			test_fixed_recovery: false,
 		}
 	}
 }
@@ -76,6 +78,7 @@ impl Settings {
 				Duration::from_millis(integer("AIDASH_ACTIVATION_TEST_RECOVERY_MS", 60000, 60000)?);
 			s.recovery = delay;
 			s.fallback = delay;
+			s.test_fixed_recovery = true;
 		}
 		if test_status.is_some() {
 			s.status =

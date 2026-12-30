@@ -1,10 +1,11 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+use aidash_server::database::fixture::PoolFixture as _;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::upstream_fixtures;
 use futures_util::FutureExt;
 use http::StatusCode;
 use upstream_fixtures::reply;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 use aidash_server::{config::OidcConfig, federation::Federation};
 
@@ -118,7 +119,7 @@ impl Fixture {
 		let query = Query::select()
 			.expr(Expr::cust("count(*)"))
 			.from(Alias::new("pg_stat_activity"))
-			.and_where(Expr::col(Alias::new("application_name")).eq(Expr::value(&self.schema)))
+			.and_where(Expr::cust("datname = current_database()"))
 			.and_where(Expr::col(Alias::new("wait_event_type")).eq(Expr::value("Lock")))
 			.and_where(Expr::col(Alias::new("query")).like(format!("%{fragment}%")))
 			.to_string(PostgresQueryBuilder);

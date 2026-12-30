@@ -395,6 +395,7 @@ pub(super) async fn task_info(
 }
 
 pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Result<()> {
+	crate::apps::workspaces::repositories::conducted::hold_of_task(&mut access.tx, task).await?;
 	let (thread, status) =
 		task_info(&mut **access.tx, task, true)
 			.await?
@@ -467,8 +468,9 @@ pub(super) async fn clear_ended(
 }
 
 /// Whether a completed Task's Layer still holds changes that are about to be
-/// folded; clearing it now would lose them. One whose copy waits for storage
-/// can be cleared: that may be what frees the storage.
+/// folded; clearing it now would lose them. One whose newest copy waits for
+/// storage can be cleared: no Fold is due until its tree is built, and clearing
+/// may be what frees the storage.
 async fn folding(
 	tx: &mut crate::database::native::Transaction,
 	layer: &TaskLayer,
@@ -480,7 +482,7 @@ async fn folding(
 	let copy = if layer.discarded {
 		None
 	} else {
-		inherit::choose(tx, None, layer).await?
+		inherit::newest(tx, layer).await?
 	};
 	Ok(copy.is_none_or(|copy| {
 		copy.materialization_state != MaterializationState::QuotaBlocked.as_str()
@@ -497,8 +499,6 @@ pub(super) async fn purge(
 	task: Uuid,
 	preserve_result: bool,
 ) -> Result<()> {
-	locks::before_delete(&mut **tx, space, task).await?;
-	locks::versions(&mut **tx, space).await?;
 	let Some(found) = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_task_id().eq(task))
@@ -509,6 +509,12 @@ pub(super) async fn purge(
 	else {
 		return Ok(());
 	};
+	// Acquire the Scratch Space advisory lock before locking task-pod rows so
+	// lifecycle::load's space lock follows the canonical order even when purge
+	// is called directly without clear_ended.
+	locks::space(&mut **tx, &found.tenant, space).await?;
+	locks::before_delete(&mut **tx, space, task).await?;
+	locks::versions(&mut **tx, space).await?;
 	let Some(mut rows) = lifecycle::load(tx, found.id).await? else {
 		return Ok(());
 	};
@@ -655,6 +661,7 @@ pub(crate) async fn prepare_system_changes(
 
 /// Read what [`prepare_system_changes`] planned, with no transaction open.
 pub(crate) async fn finish_system_changes(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	plan: SystemChangesPlan,
 ) -> Result<Vec<SystemChange>> {
@@ -671,7 +678,7 @@ pub(crate) async fn finish_system_changes(
 			layer,
 			wait,
 		} => {
-			inherit::request_stowed(store, &tenant, layer, &wait).await?;
+			inherit::request_stowed(outside, store, &tenant, layer, &wait).await?;
 			Err(wait.pending())
 		}
 		SystemSource::Failed(error) => Err(error),
@@ -702,7 +709,7 @@ pub(crate) async fn finish_system_changes(
 				*binding,
 				claim_uid,
 			);
-			system_changes_of(&snapshot).await
+			system_changes_of(outside, &snapshot).await
 		}
 	}
 }
@@ -721,8 +728,11 @@ fn system_changes_in(
 		.collect()
 }
 
-async fn system_changes_of(snapshot: &super::snapshot::Snapshot) -> Result<Vec<SystemChange>> {
-	let entries = snapshot.entries().await?;
+async fn system_changes_of(
+	outside: &mut aidash_application::OutsideTx,
+	snapshot: &super::snapshot::Snapshot,
+) -> Result<Vec<SystemChange>> {
+	let entries = snapshot.entries(outside).await?;
 	Ok(entries
 		.into_iter()
 		.filter(|(p, _)| is_system_change_path(p))

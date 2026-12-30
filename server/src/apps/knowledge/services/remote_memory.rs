@@ -1,12 +1,20 @@
 //! Home-issued native memory mappings retain current participant, role and disclosure authority.
 use super::native_memory as memory;
-use crate::apps::knowledge::repositories::{access::Lease, native_memory as repository};
+use crate::apps::{
+	identity::repositories::execution_settings,
+	knowledge::repositories::{access::Lease, native_memory as repository},
+	registry::repositories::bindings::system_definition,
+};
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native, store::Store};
 use aidash_domain::{
 	memory::*,
-	registry::{EntityRef, Entry},
+	registry::{AgentConfig, EntityRef, Entry, bindings::QualifiedRef},
 	semantic::remote::{NativeBank, NativeBinding, NativeOrigin, NativeRequest, Provider},
+	tool::{
+		preinstalled::{MemoryGroup, Preinstalled},
+		providers::ToolDescriptor,
+	},
 };
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -43,6 +51,57 @@ fn declare_bank(
 	} else {
 		declared.push((bank, provider, tokens));
 	}
+}
+
+/// The Home participant is a logical Agent, not an executing Run. Its role
+/// configuration has no snapshot operations. Resolve only the Internal
+/// Preinstalled lookups here, including the current Tenant switch and
+/// installed declarations, without admitting an unrelated model or Tool.
+async fn lookup_enabled(
+	lease: &mut Lease<'_>,
+	tenant: &str,
+	deployment: &str,
+	reference: &EntityRef,
+	config: &AgentConfig,
+) -> Result<bool> {
+	let agent = QualifiedRef {
+		registry_deployment: deployment.into(),
+		id: reference.id.clone(),
+		version: reference.version.clone(),
+	};
+	let disabled =
+		execution_settings::disabled_preinstalled_tools(&mut **lease.tx(), tenant).await?;
+	let candidates = config.definition().participant_lookups(&agent, &disabled);
+	if candidates.is_empty() {
+		return Ok(false);
+	}
+	for target in candidates {
+		// Internal tools are exempt from Catalog Approval. The current subject's
+		// Registry restrictions and policy still apply to their exact revisions.
+		let reference = target.local();
+		let installed = match lease.access() {
+			Some(access) => {
+				crate::authorization::catalog::entry(access, &reference, "registry.read").await
+			}
+			None => system_definition(&mut **lease.tx(), deployment, &reference).await,
+		};
+		let entry = match installed {
+			Err(Error::NotFound(_)) => return Ok(false),
+			result => result?,
+		};
+		let descriptor: ToolDescriptor = serde_json::from_value(entry.config)?;
+		if descriptor.preinstalled() != Some(Preinstalled::Internal(MemoryGroup::Lookup))
+			|| descriptor.registry_deployment != deployment
+			|| QualifiedRef::builtin(deployment, &descriptor.operation) != target
+			|| !descriptor.narrow.scope.is_empty()
+			|| !descriptor.narrow.limits.is_empty()
+			|| descriptor.transport.is_some()
+			|| !crate::tool::builtins().contains_key(&descriptor.operation)
+		{
+			return Ok(false);
+		}
+	}
+	Ok(true)
 }
 
 pub(crate) async fn bind(
@@ -120,7 +179,14 @@ pub(crate) async fn bind(
 	)
 	.await?;
 	if config.memory.as_ref() != Some(&selection.provider)
-		|| !aidash_domain::tool::contract::AgentFlag::MemoryRead.permitted(&config)
+		|| !lookup_enabled(
+			lease,
+			&template_bank.tenant,
+			deployment,
+			&reference,
+			&config,
+		)
+		.await?
 	{
 		return Err(Error::Conflict(
 			"selected Home logical Agent does not enable this memory provider".into(),

@@ -1,8 +1,11 @@
 //! Database rows are converted explicitly into portable source execution state.
+use aidash_application::ports::federation::RemoteGoalGuard;
 use aidash_domain::federation::execution::home;
 use chrono::{DateTime, Utc};
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, IntoIden as _, JoinType, Query, SimpleExpr, TableRef,
+	Alias, Expr, ExprTrait as _, IntoIden as _, JoinType, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr, TableRef,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -134,6 +137,46 @@ fn holds_task(grant: &Alias, task: &Alias) -> SimpleExpr {
 	.and(column(task, "status").is_not_in(home::ending_statuses().map(|status| status.as_str())))
 }
 
+/// Preparation and admission do not create an execution binding.
+pub(crate) async fn has_execution_for_revision(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	task: Uuid,
+	revision: i64,
+) -> crate::Result<bool> {
+	use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
+	crate::database::native::query_scalar(
+		&Query::select()
+			.expr(Expr::exists(
+				Query::select()
+					.expr(Expr::constant_true())
+					.from_as(
+						Alias::new("authorization_remote_execution"),
+						Alias::new("bound"),
+					)
+					.join(
+						JoinType::InnerJoin,
+						TableRef::table_alias(
+							Alias::new("authorization_remote_grants"),
+							Alias::new("grant_owner"),
+						),
+						Expr::col(("grant_owner", "id"))
+							.equals(("bound", "grant_id"))
+							.and(Expr::col(("grant_owner", "tenant")).equals(("bound", "tenant")))
+							.and(
+								Expr::col(("grant_owner", "task_id")).equals(("bound", "task_id")),
+							),
+					)
+					.and_where(Expr::col(("bound", "task_id")).eq(Expr::value(task)))
+					.and_where(Expr::col(("bound", "task_revision")).eq(Expr::value(revision)))
+					.and_where(live_condition("grant_owner"))
+					.to_owned(),
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(tx)
+	.await
+}
+
 /// A queued Run still has the original OPEN Task. Checking the grant's
 /// original revision prevents a reopened Task from keeping an old grant live.
 fn holds_or_awaits_task(grant: &Alias, binding: &Alias, task: &Alias) -> SimpleExpr {
@@ -157,6 +200,63 @@ pub(crate) fn run_holds_task() -> SimpleExpr {
 	activated_run(|grant, _, task| {
 		holds_task(grant, task).and(Expr::col((task.clone(), Alias::new("status"))).ne("OPEN"))
 	})
+}
+
+pub(crate) struct HomeGoalGuard;
+
+impl<'tx> RemoteGoalGuard<dyn TransactionExecutor + 'tx> for HomeGoalGuard {
+	type Error = crate::Error;
+
+	async fn pinned(
+		&self,
+		tx: &mut (dyn TransactionExecutor + 'tx),
+		task_id: Uuid,
+	) -> crate::Result<bool> {
+		let pinned: bool = crate::database::native::query_scalar(
+			&Query::select()
+				.expr(task_goal_pinned_by_remote_execution())
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(task_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(tx)
+		.await?;
+		Ok(pinned)
+	}
+}
+
+/// The Home commits the execution binding under the Task lock immediately
+/// before dispatching activation. Preparation and admission alone do not write
+/// it. A missing acknowledgement cannot exclude a queued Run, even on retry.
+/// Keep this revision pinned until the grant stops being live or is revoked.
+/// This does not count the binding as activated for renewal or worker queries.
+fn task_goal_pinned_by_remote_execution() -> SimpleExpr {
+	let grant = Alias::new("goal_grant");
+	let binding = Alias::new("goal_binding");
+	let task = Alias::new("tasks");
+	Expr::exists(
+		Query::select()
+			.expr(Expr::constant_true())
+			.from_as(
+				Alias::new("authorization_remote_execution"),
+				binding.clone(),
+			)
+			.join(
+				JoinType::InnerJoin,
+				TableRef::table_alias(Alias::new("authorization_remote_grants"), grant.clone()),
+				Expr::col(("goal_grant", "id"))
+					.equals(("goal_binding", "grant_id"))
+					.and(Expr::col(("goal_grant", "tenant")).equals(("goal_binding", "tenant")))
+					.and(Expr::col(("goal_grant", "task_id")).equals(("goal_binding", "task_id"))),
+			)
+			.and_where(Expr::col(("goal_binding", "task_id")).equals(("tasks", "id")))
+			.and_where(Expr::col(("goal_binding", "tenant")).equals(("tasks", "tenant")))
+			.and_where(Expr::col(("goal_binding", "task_revision")).equals(("tasks", "revision")))
+			.and_where(holds_or_awaits_task(&grant, &binding, &task))
+			.and_where(live_condition("goal_grant"))
+			.to_owned(),
+	)
+	.into()
 }
 
 /// An activated Run whose Task is still at the revision recorded by its binding.

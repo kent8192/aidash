@@ -15,31 +15,12 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.request::<_, TransactionManifest>(document, views::protocol::submit)?;
-	contracts.response::<_, Vec<AtomicTransaction>>(
-		document,
-		views::protocol::list,
-		200,
-		"application/json",
-	)?;
-	contracts.response::<_, TransactionDetails>(
-		document,
-		views::protocol::details,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<AtomicTransaction>>(document, views::protocol::list)?;
+	contracts.json_ok::<_, TransactionDetails>(document, views::protocol::details)?;
 	contracts.path(document, views::protocol::details, &["Uuid"])?;
-	contracts.response::<_, AtomicTransaction>(
-		document,
-		views::protocol::abort,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, AtomicTransaction>(document, views::protocol::abort)?;
 	contracts.path(document, views::protocol::abort, &["Uuid"])?;
-	contracts.response::<_, Vec<TransactionParticipantStatus>>(
-		document,
-		views::protocol::participants,
-		200,
-		"application/json",
-	)?;
+	contracts
+		.json_ok::<_, Vec<TransactionParticipantStatus>>(document, views::protocol::participants)?;
 	Ok(())
 }

@@ -17,6 +17,7 @@ use crate::apps::{
 	workspaces::repositories::{kanban, lineage, topology::test_fixtures::FixtureEnv},
 };
 use crate::authorization::identity::SubjectIdentity;
+use crate::database::fixture::AccessFixture as _;
 use aidash_domain::{
 	NewTask, RunControl, TaskStatus,
 	settlement::{
@@ -29,7 +30,7 @@ use aidash_domain::{
 	threads::kanban::{Card as KanbanCard, Column as BoardColumn, Cursors},
 	topology::{
 		ALL_PARTICIPANTS, QueueItemSpec,
-		journal::{Change, Command, Outcome},
+		journal::{Change, Command, Outcome, ParticipantBinding},
 		task_plan::{ActivePlan, Execution, PlanEntry, PlannedTask},
 	},
 };
@@ -161,6 +162,20 @@ async fn update_run_state(
 			update
 				.value(Alias::new("phase"), phase)
 				.value(Alias::new("control"), control_str)
+				.value_expr(
+					Alias::new("control_source"),
+					Expr::cust_with_values(
+						"CASE WHEN control IS DISTINCT FROM ? THEN 'system' ELSE control_source END",
+						[Expr::value(control_str)],
+					),
+				)
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::cust_with_values(
+						"CASE WHEN control IS DISTINCT FROM ? THEN control_revision + 1 ELSE control_revision END",
+						[Expr::value(control_str)],
+					),
+				)
 				.value(Alias::new("pending"), pending)
 				.and_where(Expr::col("id").eq(Expr::value(run_id)));
 		},
@@ -278,6 +293,20 @@ async fn append_event(
 	}
 }
 
+/// What the Conductor binds to a seat. The host reads only bound members.
+fn research_seat() -> ParticipantBinding {
+	ParticipantBinding {
+		agent: aidash_domain::registry::EntityRef {
+			id: "research".into(),
+			version: "1.0.0".into(),
+		},
+		model: None,
+		allowance: Default::default(),
+		role_prompt: None,
+		external_agent: None,
+	}
+}
+
 /// A Card whose plan runs one team with a six-item queue: four items failed,
 /// one ended in a Fold conflict and one was cancelled before it started.
 struct QueueCard {
@@ -317,6 +346,7 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 				title: "OCR Subnode",
 				scratch_space_id,
 				created_by: "alice",
+				completion_review: None,
 			},
 		)
 		.await
@@ -348,7 +378,9 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 				conductor: root_run.id,
 				links: BTreeMap::new(),
 				limits: BTreeMap::new(),
-				bindings: BTreeMap::new(),
+				bindings: ["worker", "collector"]
+					.map(|seat| (seat.to_owned(), research_seat()))
+					.into(),
 				confirmed_inputs: vec![],
 			},
 		)),
@@ -403,6 +435,7 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 				queue: "ocr".into(),
 				item: item_id.clone(),
 				task: tid,
+				investigate: false,
 				budget_refused: false,
 				thread: None,
 			},
@@ -445,6 +478,7 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 			queue: "ocr".into(),
 			item: "item-5".into(),
 			task: fold_tid,
+			investigate: false,
 			budget_refused: false,
 			thread: None,
 		},
@@ -497,9 +531,9 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 				completion_criteria: "All pages".into(),
 				required_byproducts: vec![],
 				approvals: vec![],
-				duty_observation: None,
 				topology: None,
 				dependencies: vec![],
+				fold_verification: None,
 			},
 			execution: Execution::Stopped,
 			stop_reason: Some("Conductor stopped Task".into()),
@@ -984,6 +1018,25 @@ async fn hidden_threads_are_excluded_and_silent_nodes_are_surfaced(
 		.unwrap();
 }
 
+/// App tasks need the same column as the board, without loading display fields.
+async fn task_columns(env: &FixtureEnv, viewer: &SubjectIdentity) -> BTreeMap<Uuid, BoardColumn> {
+	let mut access = Access::begin(&env.store, viewer).await.unwrap();
+	access.lists = true;
+	let (columns, sql) =
+		statements::recorded(kanban::card_columns(&mut access, env.node.clone())).await;
+	let columns = access.finish(columns).await.unwrap();
+	assert!(!sql.is_empty(), "the recorder must observe the read");
+	for query in sql {
+		assert!(
+			!query.contains("workspace_deliverable_lineage_events")
+				&& !query.contains("execution_task_capacity_waits")
+				&& !query.contains("task.abandoned"),
+			"unexpected Card detail read: {query}"
+		);
+	}
+	columns
+}
+
 #[rstest]
 #[tokio::test]
 async fn kanban_column_precedence_matches_report_snapshot(#[future] database: DatabaseFixture) {
@@ -992,7 +1045,7 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 	let mut tx = env.begin().await;
 
 	// 1. Planning: conducted, open, no team
-	let (_planning, _planning_run) = env.seed_conducted_card(&mut tx, "Planning").await;
+	let (planning, _) = env.seed_conducted_card(&mut tx, "Planning").await;
 
 	// 2. YourTurn beats Stuck: failed root whose Run asks a question
 	let (your_turn, your_turn_run) = env.seed_conducted_card(&mut tx, "YourTurn").await;
@@ -1018,7 +1071,7 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 	set_task_status(&mut tx, doing_run.task_id, TaskStatus::Running).await;
 
 	// 4. Stuck: conducted, paused root run
-	let (_stuck, stuck_run) = env.seed_conducted_card(&mut tx, "Stuck").await;
+	let (stuck, stuck_run) = env.seed_conducted_card(&mut tx, "Stuck").await;
 	update_run_state(&mut tx, stuck_run.id, RunControl::Paused, false).await;
 
 	// 5. Ended beats YourTurn and Stuck: closed thread
@@ -1039,6 +1092,16 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 	.unwrap();
 	tx.commit().await.unwrap();
 
+	assert_eq!(
+		task_columns(&env, &env.alice).await,
+		BTreeMap::from([
+			(planning, BoardColumn::Planning),
+			(your_turn, BoardColumn::YourTurn),
+			(doing, BoardColumn::Doing),
+			(stuck, BoardColumn::Stuck),
+			(ended, BoardColumn::Ended),
+		])
+	);
 	let report = report_matching_board(&env, &env.alice).await;
 	assert_eq!(report.kanban_columns.planning, 1);
 	assert_eq!(report.kanban_columns.your_turn, 1);
@@ -1059,6 +1122,7 @@ async fn ask(
 	thread: Uuid,
 	run: Uuid,
 ) {
+	use aidash_domain::run_state::{ResumeState, RunState, WaitingState};
 	let id = Uuid::new_v4();
 	native::query(
 		&Query::insert()
@@ -1089,6 +1153,16 @@ async fn ask(
 	.execute(&mut **tx)
 	.await
 	.unwrap();
+	// The database derives the Run's human request from what it waits on.
+	let pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::Human {
+			request_id: id,
+			answer_by: None,
+			resume: ResumeState::Ready(Default::default()),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
 	crate::database::lock_order::execute_update_for_mode(
 		&mut **tx,
 		crate::database::lock_order::LockResource::TaskExecutions,
@@ -1097,7 +1171,8 @@ async fn ask(
 		true,
 		|update| {
 			update
-				.value(Alias::new("pending_human_request_id"), id)
+				.value(Alias::new("phase"), "WAITING")
+				.value(Alias::new("pending"), pending)
 				.and_where(Expr::col("id").eq(Expr::value(run)));
 		},
 	)
@@ -1196,6 +1271,62 @@ async fn card_as(env: &FixtureEnv, viewer: &SubjectIdentity, thread: Uuid) -> Ka
 	.expect("the Card itself stays readable")
 }
 
+/// A viewer may keep the Card and all its Runs while losing the only
+/// Budget that covers it. Neither tier may retain the previous projection.
+#[rstest]
+#[tokio::test]
+async fn card_spend_follows_the_viewers_budget_permission(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "card-budget").await;
+	let mut tx = env.begin().await;
+	let (card, _) = env.seed_conducted_card(&mut tx, "Budget").await;
+	crate::apps::identity::repositories::budgets::insert(
+		&mut *tx,
+		&env.tenant,
+		&aidash_domain::budgets::Definition {
+			scope: aidash_domain::budgets::Scope::Tenant,
+			period: Default::default(),
+			soft_limit_nanocredits: None,
+			hard_limit_nanocredits: Some(100_000),
+			on_hard_limit: Default::default(),
+			recipients: Vec::new(),
+		},
+		"alice",
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	for allowed in [true, false] {
+		if !allowed {
+			let bundle = serde_json::from_value(json!({
+                "tenant":env.tenant, "subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},
+                "policies":[
+                    {"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
+                    {"id":"hide-budget","effect":"deny","subjects":{"ids":["bob"]},"actions":["budget.manage"],"resources":{"kinds":["tenant"]}}
+                ]
+            })).unwrap();
+			env.authorization
+				.replace(&env.tenant, 1, bundle, "fixture")
+				.await
+				.unwrap();
+		}
+		let tile = card_as(&env, &env.bob, card).await;
+		let mut access = Access::begin(&env.store, &env.bob).await.unwrap();
+		let result = crate::apps::workspaces::repositories::outcome::detail(
+			&mut access,
+			card,
+			Some(tile.number),
+		)
+		.await;
+		let detail = access.finish(result).await.unwrap().unwrap();
+		assert_eq!(tile.flow_spend_nanocredits, allowed.then_some(0));
+		assert_eq!(tile.budget_limit_nanocredits, allowed.then_some(100_000));
+		assert_eq!(detail.flow_spend_nanocredits, allowed.then_some(0));
+		assert_eq!(detail.budget_limit_nanocredits, allowed.then_some(100_000));
+		assert_eq!(detail.budget_scope.as_deref(), allowed.then_some("tenant"));
+	}
+}
+
 /// The policy may hide the Thread of a team and still let its Tasks through. The
 /// Card then shows neither those Tasks nor what waits in them, in both views.
 #[rstest]
@@ -1221,11 +1352,20 @@ async fn work_in_a_hidden_team_thread_does_not_reach_its_card(#[future] database
 	let open = card_as(&env, &env.bob, queue.card).await;
 	assert_eq!(open.column, BoardColumn::YourTurn);
 	assert_eq!(open.open_questions, 1);
+	assert_eq!(
+		open.your_turn_reason,
+		Some(aidash_domain::threads::kanban::YourTurnReason::HumanRequest)
+	);
 
 	env.hide_from(1, "bob", "thread", queue.team).await;
 	let hidden = card_as(&env, &env.bob, queue.card).await;
 	assert_ne!(hidden.column, BoardColumn::YourTurn);
+	assert_eq!(
+		task_columns(&env, &env.bob).await[&queue.card],
+		hidden.column
+	);
 	assert_eq!(hidden.open_questions, 0);
+	assert_eq!(hidden.your_turn_reason, None);
 	assert!(
 		hidden.tasks_by_status.values().sum::<u64>() < open.tasks_by_status.values().sum::<u64>(),
 		"no Task of the hidden Thread is counted"
@@ -1369,6 +1509,7 @@ async fn a_team_without_a_plan_reports_its_items_and_wakes_with_causes(
 				title: "Team",
 				scratch_space_id,
 				created_by: "alice",
+				completion_review: None,
 			},
 		)
 		.await
@@ -1499,6 +1640,7 @@ async fn a_team_without_a_plan_reports_its_items_and_wakes_with_causes(
 				queue: "ocr".into(),
 				item: "item-1".into(),
 				task: item,
+				investigate: false,
 				budget_refused: false,
 				thread: Some(nested),
 			},
@@ -1850,8 +1992,8 @@ async fn a_taint_under_a_second_root_shows_in_both_views(#[future] database: Dat
 	let env = FixtureEnv::new(&database, "reports-second-root").await;
 	let mut tx = env.begin().await;
 	let (card, first) = env.seed_conducted_card(&mut tx, "Two Roots").await;
-	set_task_status(&mut tx, first.task_id, TaskStatus::Completed).await;
-	// Only a Thread without a Conductor takes a second Root.
+	// Only a Thread without a Conductor takes a second Root, and one with a
+	// Conductor closes with its Root Task.
 	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
 		tx.as_mut(),
 		crate::database::lock_order::LockResource::Threads,
@@ -1865,6 +2007,11 @@ async fn a_taint_under_a_second_root_shows_in_both_views(#[future] database: Dat
 	.await
 	.unwrap()
 	.unwrap();
+	set_task_status(&mut tx, first.task_id, TaskStatus::Completed).await;
+	// The board shows the newest Root, and one transaction gives all its rows the
+	// same time.
+	tx.commit().await.unwrap();
+	let mut tx = env.begin().await;
 	let second = seed_child_task(
 		&env,
 		&mut tx,
@@ -2151,5 +2298,8 @@ async fn old_cards_are_dated_in_one_statement(#[future] database: DatabaseFixtur
 			.filter(|sql| sql.contains("task.abandoned"))
 			.count();
 		assert_eq!(dating, 1, "{old} old Cards");
+		let columns = task_columns(&env, &env.alice).await;
+		assert_eq!(columns.len() as u64, old);
+		assert!(columns.values().all(|column| *column == BoardColumn::Ended));
 	}
 }

@@ -116,6 +116,19 @@ pub trait KubeTransport: Send + Sync {
 		}
 		self.exec(request).await
 	}
+	/// Stream both directions of one exec, including replies before stdin closes.
+	async fn exec_duplex(
+		&self,
+		_request: Exec,
+		_input: Box<dyn AsyncRead + Send + Unpin>,
+		_stdout: mpsc::Sender<Bytes>,
+	) -> Execution {
+		Execution {
+			stdout: Output::default(),
+			stderr: Output::default(),
+			outcome: Outcome::Unknown("duplex exec unavailable".into()),
+		}
+	}
 	/// Run an exec and pass its stdout on while it runs. Only the outcome says
 	/// whether the bytes passed on are complete, and `stdout` stays empty. The
 	/// exec ends when the receiver is gone.
@@ -392,6 +405,14 @@ impl KubeTransport for Pods {
 		input: Box<dyn AsyncRead + Send + Unpin>,
 	) -> Execution {
 		self.attach(request, input, None).await
+	}
+	async fn exec_duplex(
+		&self,
+		request: Exec,
+		input: Box<dyn AsyncRead + Send + Unpin>,
+		stdout: mpsc::Sender<Bytes>,
+	) -> Execution {
+		self.attach(request, input, Some(stdout)).await
 	}
 	async fn exec_output(&self, mut request: Exec, stdout: mpsc::Sender<Bytes>) -> Execution {
 		let input = std::io::Cursor::new(std::mem::take(&mut request.input));

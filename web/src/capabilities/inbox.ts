@@ -1,3 +1,4 @@
+import { useCompletionReviews } from "../collaboration/completion-review";
 import { useQuery } from "@tanstack/react-query";
 import { apiFetch } from "../transport";
 import type { ApprovalCard } from "../generated/models";
@@ -36,6 +37,7 @@ export function usePendingApprovalInbox(enabled: boolean) {
 }
 
 export function useApprovalInbox(enabled: boolean) {
+  const reviews = useCompletionReviews(enabled);
   const pending = usePendingApprovalInbox(enabled);
   const grants = useQuery({
     queryKey: ["core-approvals", "inbox", "grants"],
@@ -47,6 +49,7 @@ export function useApprovalInbox(enabled: boolean) {
   });
   // The server already filters; the same rule here keeps the inbox exact.
   return {
+    reviews: enabled && !reviews.isError ? reviews.data : undefined,
     pending: pending.data?.filter(
       (item) => item.state === "pending" && item.viewer_is_approver,
     ),

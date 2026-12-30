@@ -5,17 +5,17 @@
 //! leased Run with its invocation row. The fakes record every request, so each test asserts
 //! what reached the tool server, what came back to the Run and what was recorded.
 #![allow(clippy::disallowed_methods)] // Fixtures and assertions read rows outside a scope.
-#[path = "support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 #[allow(dead_code)] // Only the encrypted Store setup is used here.
 #[path = "../../identity/tests/support/personal_credentials.rs"]
 mod personal_credentials;
 
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::tenant_secrets::{Put, SecretCallGrant, SecretCalls, SecretRoute};
-use aidash_domain::agent_result::{AgentResult, AgentStatus};
+use aidash_domain::agent_result::{AgentResult, AgentStatus, outside_body};
 use aidash_server::{
 	domain::{NewTask, Run},
 	federation::Home,
@@ -72,11 +72,13 @@ impl Dispatch {
 			)
 			.await
 			.unwrap();
-		let lead = f
-			.registry
-			.get(scope.tenant_name().unwrap(), "lead", "1.0.0")
-			.await
-			.unwrap();
+		let lead = aidash_server::database::test_root(async |outside| {
+			f.registry
+				.get(outside, scope.tenant_name().unwrap(), "lead", "1.0.0")
+				.await
+		})
+		.await
+		.unwrap();
 		endpoint_fixtures::local_run(&f.store, &scope, &task, &lead).await;
 		let worker = Uuid::new_v4();
 		let run = f.store.lease_run(worker, 600).await.unwrap().unwrap();
@@ -97,24 +99,28 @@ impl Dispatch {
 
 	/// Stores the shared Tenant Secret `name` for `hosts`.
 	async fn secret(&self, name: &str, hosts: &[&str]) {
-		self.fixture
-			.runtime
-			.store
-			.tenant_secrets
-			.as_ref()
-			.unwrap()
-			.put(
-				"acme",
-				name,
-				Put {
-					expected_revision: 0,
-					value: Some(CANARY.into()),
-					hosts: Some(hosts.iter().map(|host| (*host).to_owned()).collect()),
-				},
-				"alice",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			self.fixture
+				.runtime
+				.store
+				.tenant_secrets
+				.as_ref()
+				.unwrap()
+				.put(
+					outside,
+					"acme",
+					name,
+					Put {
+						expected_revision: 0,
+						value: Some(CANARY.into()),
+						hosts: Some(hosts.iter().map(|host| (*host).to_owned()).collect()),
+					},
+					"alice",
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 
 	/// A registry tool `id` whose transport is `transport`; its origin is permitted.
@@ -257,7 +263,7 @@ async fn an_http_tool_sends_its_tenant_secret_as_a_bearer_only_to_its_endpoint(
 		.call(&moved, json!({"order":"o-2"}), "secret-call-2")
 		.await;
 	// Assert
-	assert_eq!(result, json!({"done":true}));
+	assert_eq!(result, outside_body(json!({"done":true})));
 	let call = &server.calls_to("/effect").all()[0];
 	assert_eq!(call.headers["authorization"], format!("Bearer {CANARY}"));
 	assert_eq!(call.headers["idempotency-key"], "secret-call-1");
@@ -291,10 +297,13 @@ async fn an_unavailable_tenant_secret_fails_the_call_before_any_request(
 	d.secret("deleted", &["127.0.0.1"]).await;
 	let secrets = d.fixture.runtime.store.tenant_secrets.clone().unwrap();
 	let metadata = secrets.get("acme", "deleted").await.unwrap();
-	secrets
-		.delete("acme", "deleted", metadata.revision, "alice")
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		secrets
+			.delete(outside, "acme", "deleted", metadata.revision, "alice")
+			.await
+	})
+	.await
+	.unwrap();
 	let server = MockServiceWorker::new();
 	server.handle(rest::post("/effect").respond(MockResponse::json(json!({"done":true}))));
 	server.start().await;
@@ -494,12 +503,8 @@ async fn http_outcomes_split_failed_not_delivered_and_uncertain_calls(
 	server.handle(rest::post("/unreadable").respond(MockResponse::text("not json")));
 	server.start().await;
 	let base = server.url();
-	let refused = {
-		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-		let address = listener.local_addr().unwrap();
-		drop(listener);
-		format!("http://{address}/closed")
-	};
+	// No test can be given port 1, unlike a port that was just released.
+	let refused = "http://127.0.0.1:1/closed".to_owned();
 	let dispatch = &d;
 	let call = move |path: &str, replay: &str, key: &str| {
 		let tool = dispatch.tool(&format!("t_{key}"), http(format!("{base}{path}"), replay));
@@ -699,12 +704,8 @@ async fn mcp_outcomes_split_failed_not_delivered_and_uncertain_calls(
 	let unsafe_tool = tool("mcp_unsafe", "/mcp", "unsafe");
 	let idempotent = tool("mcp_idempotent", "/mcp", "idempotent");
 	let lost = tool("mcp_lost", "/lost", "unsafe");
-	let refused = {
-		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-		let address = listener.local_addr().unwrap();
-		drop(listener);
-		format!("http://{address}/mcp")
-	};
+	// No test can be given port 1, unlike a port that was just released.
+	let refused = "http://127.0.0.1:1/mcp".to_owned();
 	let closed = d.tool(
 		"mcp_closed",
 		json!({"transport":"mcp","endpoint":refused,"tool_name":"lookup","replay":"unsafe"}),
@@ -721,9 +722,10 @@ async fn mcp_outcomes_split_failed_not_delivered_and_uncertain_calls(
 			.unwrap()
 			.contains("lookup refused this query")
 	);
+	// Code -32000 does not say the request was not run, and the tool is unsafe to replay.
 	assert_eq!(
 		told(&value),
-		(AgentStatus::Failed, "tool_protocol_error".into())
+		(AgentStatus::Uncertain, "tool_protocol_error".into())
 	);
 	let value = d
 		.call(&unsafe_tool, json!({"mode":"tool_error"}), "tool-error")

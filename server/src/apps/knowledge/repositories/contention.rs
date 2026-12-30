@@ -6,7 +6,7 @@ use crate::{
 		execution::test_database::{DatabaseFixture, database},
 		knowledge::services::{native_memory as memory, remote_memory},
 	},
-	database::native,
+	database::{fixture::PoolFixture as _, native},
 	store::Store,
 };
 use aidash_application::tenancy::TEST_FIXTURE;
@@ -15,7 +15,9 @@ use reinhardt::query::{
 	SimpleExpr,
 };
 use rstest::rstest;
+use serde_json::json;
 use std::time::Duration;
+use uuid::Uuid;
 
 pub(super) async fn pid(lease: &mut Lease<'_>) -> i32 {
 	native::query_scalar(
@@ -59,20 +61,122 @@ pub(super) async fn waiter(store: &Store, holder: i32) -> i32 {
 	.expect("no PostgreSQL waiter on the held row")
 }
 
+/// Compare a restricted lookup binding with the unrestricted Home Agent.
+async fn lookup_home(database: &DatabaseFixture) -> (Store, Uuid) {
+	let (store, registry, thread) =
+		fixture::setup_endpoint(database, "http://127.0.0.1:9/v1", "alice").await;
+	let agent = fixture::agent("researcher");
+	let mut restricted = agent.clone();
+	restricted.id = "node-only-reader".into();
+	restricted.config["bindings"] = json!([{
+		"kind":"tool",
+		"target":aidash_domain::registry::bindings::QualifiedRef::builtin(store.deployment.as_str(), "memory_read"),
+		"narrow":{"scope":{"scope":["node"]}}
+	}]);
+	for definition in [restricted, agent] {
+		fixture::register(&registry, definition).await;
+	}
+	(store, thread)
+}
+
+#[rstest]
+#[tokio::test]
+async fn home_memory_binding_requires_unrestricted_lookup_and_rechecks_the_tenant_switch(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::models::TenantExecutionSettings;
+	use reinhardt::db::orm::Model;
+
+	let database = database.await;
+	let (store, thread) = lookup_home(&database).await;
+	let actor = fixture::administrator(&store).await;
+	let bind = async |agent: &str| {
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let participant = memory::create_participant(
+				outside,
+				&store,
+				&actor,
+				thread,
+				memory::CreateParticipant {
+					agent: fixture::reference(agent),
+				},
+			)
+			.await
+			.unwrap();
+			let selection = aidash_domain::semantic::remote::NativeRequest {
+				participant: participant.id,
+				expected_revision: participant.revision,
+				provider: fixture::builtin_memory(),
+			};
+			Lease::scoped(outside, &store, &actor, thread, async |lease| {
+				remote_memory::bind(store.deployment.as_str(), lease, thread, &selection, None)
+					.await
+			})
+			.await
+		}))
+		.await
+	};
+	assert!(matches!(
+		bind("node-only-reader").await,
+		Err(Error::Conflict(_))
+	));
+	let binding = bind("researcher").await.unwrap();
+	assert_eq!(binding.participant.agent, fixture::reference("researcher"));
+	assert_eq!(binding.participant.provider, fixture::builtin_memory());
+	assert_eq!(
+		binding.write_bank().participant,
+		Some(binding.selection.participant)
+	);
+	assert!(
+		binding
+			.read_banks()
+			.iter()
+			.any(|b| b.bank.participant.is_none())
+	);
+
+	store
+		.pool
+		.atomic(&TEST_FIXTURE, async |tx| {
+			TenantExecutionSettings::objects()
+				.create_with_conn(
+					tx,
+					&TenantExecutionSettings {
+						tenant: "acme".into(),
+						lease_recovery_limit: 3,
+						archived_thread_retention_days: 365,
+						topology_max_rounds: 32,
+						disabled_preinstalled_tools: Some(json!(["aidash.memory_lookup"]).into()),
+						task_pod: None,
+						revision: 1,
+						updated_at: chrono::Utc::now(),
+						updated_by: "alice".into(),
+						journal_archive: None,
+						journal_archive_days: None,
+					},
+				)
+				.await?;
+			Ok(())
+		})
+		.await
+		.unwrap();
+	let recheck = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped(outside, &store, &actor, thread, async |lease| {
+			remote_memory::stamp(&store, lease, &binding).await
+		})
+		.await
+	}))
+	.await;
+	assert!(matches!(recheck, Err(Error::Conflict(_))));
+	assert!(matches!(bind("researcher").await, Err(Error::Conflict(_))));
+}
+
 #[rstest]
 #[tokio::test]
 async fn cached_stamp_waits_for_upgrade_without_holding_the_participant(
 	#[future] database: DatabaseFixture,
 ) {
 	let database = database.await;
-	let (store, _, thread) = fixture::setup_endpoint_flags_with_window(
-		&database,
-		fixture::bounds(),
-		"http://127.0.0.1:9/v1",
-		(false, false, false),
-		65_536,
-	)
-	.await;
+	let (store, thread) = lookup_home(&database).await;
 	let actor = fixture::administrator(&store).await;
 	let (participant, cached) =
 		crate::database::run_owner(crate::database::run_root(async |outside| {
@@ -82,7 +186,7 @@ async fn cached_stamp_waits_for_upgrade_without_holding_the_participant(
 				&actor,
 				thread,
 				memory::CreateParticipant {
-					agent: fixture::reference("a"),
+					agent: fixture::reference("researcher"),
 				},
 			)
 			.await
@@ -153,7 +257,7 @@ async fn cached_stamp_waits_for_upgrade_without_holding_the_participant(
 				&upgrade_actor,
 				upgrade_bank,
 				memory::UpgradeParticipant {
-					agent: fixture::reference("a"),
+					agent: fixture::reference("researcher"),
 					expected_revision: 1,
 				},
 			)
@@ -203,14 +307,7 @@ async fn remote_memory_bind_orders_thread_before_bank_and_participant(
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 
 	let database = database.await;
-	let (store, _, thread) = fixture::setup_endpoint_flags_with_window(
-		&database,
-		fixture::bounds(),
-		"http://127.0.0.1:9/v1",
-		(false, false, false),
-		65_536,
-	)
-	.await;
+	let (store, thread) = lookup_home(&database).await;
 	let actor = fixture::administrator(&store).await;
 	let participant = crate::database::run_owner(crate::database::run_root(async |outside| {
 		memory::create_participant(
@@ -219,7 +316,7 @@ async fn remote_memory_bind_orders_thread_before_bank_and_participant(
 			&actor,
 			thread,
 			memory::CreateParticipant {
-				agent: fixture::reference("a"),
+				agent: fixture::reference("researcher"),
 			},
 		)
 		.await

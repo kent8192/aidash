@@ -1,5 +1,5 @@
 use super::*;
-use aidash_domain::entities::{Task, TaskStatus};
+use aidash_domain::entities::Task;
 use async_trait::async_trait;
 use chrono::DateTime;
 use rstest::{fixture, rstest};
@@ -76,20 +76,11 @@ impl GenerationVisibility for Scope {
 			id,
 			thread_id: thread,
 			title: "Task".into(),
-			description: String::new(),
-			status: TaskStatus::Open,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
-			owner: None,
-			created_by: "alice".into(),
-			dependencies: vec![],
-			parent_id: None,
-			task_model: None,
-			started_by_duty: None,
 			revision: 1,
-			created_at: DateTime::from_timestamp(1000, 0).unwrap(),
+			..crate::test_support::open_task(
+				"alice".into(),
+				DateTime::from_timestamp(1000, 0).unwrap(),
+			)
 		}))
 	}
 	async fn person_visible_task(&mut self, task: &Task) -> Result<bool> {

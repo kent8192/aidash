@@ -14,11 +14,16 @@ pub trait EventOutboxBatch: Send + Sync {
 	/// The Visibility Epoch of the claim. Every task that finishes an event of
 	/// this batch is held to it (ADR 0153).
 	fn expected_epoch(&self) -> Option<ExpectedVisibilityEpoch>;
-	async fn finish(&self, event: Uuid, error: Option<String>) -> Result<bool>;
+	async fn finish(
+		&self,
+		outside: &mut crate::OutsideTx,
+		event: Uuid,
+		error: Option<String>,
+	) -> Result<bool>;
 }
 #[async_trait]
 pub trait EventOutbox: Send + Sync {
-	async fn claim(&self) -> Result<Box<dyn EventOutboxBatch>>;
+	async fn claim(&self, outside: &mut crate::OutsideTx) -> Result<Box<dyn EventOutboxBatch>>;
 }
 #[async_trait]
 pub trait EventPublisher: Send + Sync {
@@ -37,7 +42,7 @@ pub trait EventSubscription: Send {
 #[async_trait]
 pub trait EventInbox: Send + Sync {
 	/// Return only after the durable deduplication record has committed.
-	async fn receive(&self, event: Uuid) -> Result<bool>;
+	async fn receive(&self, outside: &mut crate::OutsideTx, event: Uuid) -> Result<bool>;
 }
 pub trait EventWakeup: Send + Sync {
 	fn wake(&self);

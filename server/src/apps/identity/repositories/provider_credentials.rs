@@ -9,6 +9,7 @@ use super::super::{
 	},
 	services::secret_authority::Authority,
 };
+use super::run_scoped;
 use aidash_application::{
 	Error, Result,
 	provider_credentials::{Claim, ClaimOutcome, Repository},
@@ -38,32 +39,15 @@ pub(crate) struct AuthorizedRepository {
 	pub native: NativeRepository,
 	pub authority: Authority,
 }
+struct CredentialEvent<'a> {
+	event: &'a str,
+	actor: &'a str,
+}
 fn contract(row: Record) -> Result<ProviderCredential> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
 }
 fn binding(row: BindingRecord) -> Result<Binding> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
-}
-async fn run_scoped<T: Send + 'static>(
-	pool: &crate::database::native::Pool,
-	scope: aidash_application::tenancy::TenancyScope,
-	work: impl for<'t> FnOnce(
-		&'t mut crate::database::native::Transaction,
-	) -> futures_util::future::BoxFuture<'t, crate::Result<T>>
-	+ Send
-	+ 'static,
-) -> Result<T> {
-	let pool = pool.clone();
-	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-		Box::pin(async move {
-			pool.scoped_boxed(outside, &scope, move |tx, _within| work(tx))
-				.await
-		})
-	})
-	.await
-	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
-	output.apply_refusal_note();
-	output.value.map_err(Into::into)
 }
 async fn lock_claim(
 	tx: &mut dyn TransactionExecutor,
@@ -151,8 +135,10 @@ impl NativeRepository {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();
 		let value = value.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Check authority before taking claim/row locks so lock order
 				// matches DashboardIdentities -> provider_credential_claims -> ProviderCredentials.
 				if let Some(authority) = &authority {
@@ -186,8 +172,7 @@ impl NativeRepository {
 		claim: Claim,
 		expected_revision: i64,
 		value: &ProviderCredential,
-		event: &str,
-		actor: &str,
+		lifecycle: CredentialEvent<'_>,
 		authority: Option<Authority>,
 	) -> Result<()> {
 		if value.tenant != tenant {
@@ -198,10 +183,12 @@ impl NativeRepository {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();
 		let value = value.clone();
-		let event = event.to_owned();
-		let actor = actor.to_owned();
+		let event = lifecycle.event.to_owned();
+		let actor = lifecycle.actor.to_owned();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
 				}
@@ -261,8 +248,10 @@ impl NativeRepository {
 		let tenant = tenant.to_owned();
 		let value = value.clone();
 		let actor = actor.to_owned();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
 				}
@@ -371,8 +360,7 @@ impl Repository for AuthorizedRepository {
 				claim,
 				expected_revision,
 				value,
-				event,
-				actor,
+				CredentialEvent { event, actor },
 				Some(self.authority.clone()),
 			)
 			.await
@@ -581,8 +569,15 @@ impl Repository for NativeRepository {
 		event: &str,
 		actor: &str,
 	) -> Result<()> {
-		self.save_fenced_with(tenant, claim, expected_revision, value, event, actor, None)
-			.await
+		self.save_fenced_with(
+			tenant,
+			claim,
+			expected_revision,
+			value,
+			CredentialEvent { event, actor },
+			None,
+		)
+		.await
 	}
 	async fn bind_fenced(
 		&self,
@@ -1101,12 +1096,13 @@ pub(crate) async fn pinned_credential_id(
 /// Check the account approved for this Run, including key rotations. Never
 /// use a replacement binding or send credential metadata to another Node.
 pub(crate) async fn delivery_credential(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	tenant: &str,
 	run: Uuid,
 ) -> crate::Result<Option<(Uuid, i64)>> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let mut tx = store.control_pool.begin(&scope).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
 	let provider = aidash_domain::provider_credentials::Provider::Openrouter.id();
 	let pin = match pinned_credential_id(tx.as_mut(), tenant, run, provider).await? {
 		Some(id) => {
@@ -1131,6 +1127,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		context: &aidash_application::provider_access::Context,
 		network_policy: &serde_json::Value,
 	) -> Result<String> {
+		outside.require_disposed("AdmittedAccess::provider_container")?;
 		outside.assert_current_task("AdmittedAccess::provider_container");
 		if context.observation.is_some() {
 			return Err(Error::ForbiddenBecause(
@@ -1155,6 +1152,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 	) -> Result<aidash_domain::data_protection::DataProtection> {
+		outside.require_disposed("AdmittedAccess::data_protection")?;
 		outside.assert_current_task("AdmittedAccess::data_protection");
 		super::data_protection::current(outside, &self.store, context)
 			.await
@@ -1167,6 +1165,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		endpoint: &str,
 		source: &aidash_application::provider_access::Source,
 	) -> Result<aidash_application::provider_access::Access> {
+		outside.require_disposed("AdmittedAccess::resolve")?;
 		outside.assert_current_task("AdmittedAccess::resolve");
 		if context.observation.is_some() {
 			return Err(Error::ForbiddenBecause(
@@ -1185,7 +1184,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 				endpoint: aidash_domain::provider_credentials::Provider::Chatgpt
 					.base_url()
 					.into(),
-				bearer: service.bearer_with(outside, pin).await?,
+				bearer: service.bearer(outside, pin).await?,
 				keyless: None,
 			});
 		}
@@ -1223,6 +1222,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		endpoint: &str,
 		source: &aidash_application::provider_access::Source,
 	) -> Result<()> {
+		outside.require_disposed("AdmittedAccess::check")?;
 		outside.assert_current_task("AdmittedAccess::check");
 		if context.observation.is_some() {
 			return Err(Error::ForbiddenBecause(
@@ -1235,7 +1235,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			.await?;
 		if let Source::Plan { provider } = source {
 			let (service, pin) = self.plan(outside, context, endpoint, provider).await?;
-			return service.usable_with(outside, pin).await;
+			return service.usable(outside, pin).await;
 		}
 		let Source::Tenant { provider } = source else {
 			let mut context = context.clone();
@@ -1257,6 +1257,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		context: &aidash_application::provider_access::Context,
 		disposition: aidash_domain::plan_connections::Disposition,
 	) -> Result<bool> {
+		outside.require_disposed("AdmittedAccess::plan_rejected")?;
 		outside.assert_current_task("AdmittedAccess::plan_rejected");
 		use aidash_domain::plan_connections::Disposition;
 		use aidash_domain::provider_credentials::Provider;
@@ -1269,11 +1270,10 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			)
 			.await?;
 		match disposition {
-			Disposition::RefreshThenReconnect => service.refresh_rejected_with(outside, pin).await,
-			Disposition::MarkIneligible => service
-				.mark_ineligible_with(outside, pin)
-				.await
-				.map(|()| false),
+			Disposition::RefreshThenReconnect => service.refresh_rejected(outside, pin).await,
+			Disposition::MarkIneligible => {
+				service.mark_ineligible(outside, pin).await.map(|()| false)
+			}
 			Disposition::Fail(_) | Disposition::Transient => Ok(false),
 		}
 	}

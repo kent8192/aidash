@@ -40,7 +40,7 @@ fn agent(model: &str, tools: &[&str]) -> Entry {
 	entry(
 		json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},
 		"description":{"en":"Fixture"},
-		"config":{"model":{"id":model,"version":"1.0.0"},"instructions":"Help","bindings":bindings,"remove_default":[]}}),
+		"config":{"model":{"id":model,"version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"Help","bindings":bindings,"remove_default":[]}}),
 	)
 }
 fn model() -> Entry {
@@ -66,6 +66,7 @@ fn approval(id: &str, enabled: bool) -> Approval {
 		expected_revision: 0,
 		groups: None,
 		restriction: None,
+		agents: Default::default(),
 	}
 }
 fn subject() -> String {
@@ -494,17 +495,6 @@ async fn a_restriction_may_name_the_agent_subject_this_request_creates() {
 		.unwrap();
 	// Assert
 	assert_eq!(bindings[1].restriction, restricted(&[&subject()], &[]));
-}
-
-#[rstest]
-#[tokio::test]
-async fn an_agent_without_the_default_has_no_compaction_dependency() {
-	// Arrange
-	let entry = agent("model", &[]);
-	// Act
-	let dependencies = dependencies(&entry, "aidash://node-a").unwrap();
-	// Assert
-	assert!(!dependencies.contains(&reference("aidash.compaction-decider")));
 }
 
 #[test]

@@ -7,7 +7,7 @@
 use super::{LockKey, LockMode, LockResource, late_in, queries};
 use crate::Result;
 use crate::database::Record;
-use crate::database::native::{Decode, Row};
+use crate::database::native::{Named, Row};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::SelectStatement;
 use serde::de::DeserializeOwned;
@@ -50,7 +50,7 @@ pub(crate) async fn query_all_models<T: DeserializeOwned>(
 }
 
 /// [`query_all`] for rows read as `T`.
-pub(crate) async fn query_all_as<T: Decode>(
+pub(crate) async fn query_all_as<T: Named>(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	keys: Vec<LockKey>,
@@ -71,6 +71,18 @@ pub(crate) async fn query_optional(
 ) -> Result<Option<Row>> {
 	let behavior = late_in(&mut *tx, resource, &keys).await?;
 	queries::query_optional(tx, resource, keys, mode, behavior, query, None).await
+}
+
+/// [`query_optional`] for a row read as the ORM model `T`.
+pub(crate) async fn query_optional_model<T: DeserializeOwned>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	query: SelectStatement,
+) -> Result<Option<T>> {
+	let behavior = late_in(&mut *tx, resource, &keys).await?;
+	queries::query_optional_model(tx, resource, keys, mode, behavior, query).await
 }
 
 pub(crate) async fn query_one(

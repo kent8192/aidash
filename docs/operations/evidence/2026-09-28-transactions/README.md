@@ -1,6 +1,6 @@
 # Transaction acceptance records
 
-These local runs began on 2026-09-28 UTC. The [evidence register](../../transaction-acceptance.md) states the implementation and release boundaries. This bundle does not certify full FR-TX-001 acceptance.
+These local runs began on 2026-09-28 UTC. The [evidence register](../../../history/transaction-acceptance.md) states the implementation and release boundaries. This bundle does not certify full FR-TX-001 acceptance.
 
 `summary.json` records the implementation commit, deployment/image identities, source-input fingerprints, actual outcomes and per-case convergence. The two fingerprint-named JSON files list the individual Rust/Cargo/Dockerfile input hashes. The committed runtime inputs match the final-image fingerprint; the earlier main image differs in the peer-recovery audit record in `src/transactions/api.rs`.
 
@@ -10,7 +10,7 @@ The main runs used an earlier driver. The final-image supplements verify Worker 
 
 The implemented inventory has 35 cases, each repeated three times per distribution. A successful rerun does not overwrite a failed record, and the union of passing repetitions across separately identified images does not establish release acceptance for one exact candidate. All convergence limits start after fault removal and required service restoration; they are not production RTOs.
 
-Review limitation: these historical cluster traces predate the corrected monotonic API visibility oracle and actual peer transport disablement. Their peer-recovery cases revoked admission trust only. See [the evidence register](../../transaction-acceptance.md#review-findings-affecting-historical-evidence) for the scope correction and separate review-repair evidence.
+These historical cluster traces predate the corrected monotonic API visibility oracle and actual peer transport disablement. Their peer-recovery cases revoked admission trust only. See [the evidence register](../../../history/transaction-acceptance.md#review-findings-affecting-historical-evidence) for the scope correction and separate review-repair evidence.
 
 ## Archived records
 

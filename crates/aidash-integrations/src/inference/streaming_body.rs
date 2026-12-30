@@ -159,6 +159,7 @@ pub(crate) struct PreparedMedia {
 /// disk-backed worker spool and SHA-256-verified inside `opener.open(...)`
 /// before returning, guaranteeing 0 bytes leave the node on corruption.
 pub(crate) async fn prepare_media(
+	outside: &mut aidash_application::OutsideTx,
 	wire_body: &WireBody,
 	parts: &[ContentPart],
 	opener: Option<&dyn MediaOpener>,
@@ -186,7 +187,7 @@ pub(crate) async fn prepare_media(
 				})?;
 				// Always recheck current execution authority on initial send,
 				// 401 refresh retry, history replay, and worker restart.
-				opener.recheck_authority(handle).await?;
+				opener.recheck_authority(outside, handle).await?;
 				handles.push((*index, &**handle));
 			}
 			ContentPart::Image { .. }
@@ -205,7 +206,7 @@ pub(crate) async fn prepare_media(
 		})?;
 		// One batch, so the request's spool is reserved whole (#1957 H8).
 		let batch: Vec<_> = handles.iter().map(|(_, handle)| *handle).collect();
-		let streams = opener.open_batch(&batch).await?;
+		let streams = opener.open_batch(outside, &batch).await?;
 		if streams.len() != handles.len() {
 			return Err(Error::Invalid(
 				"media opener returned a partial batch".into(),
@@ -567,13 +568,18 @@ mod tests {
 	impl MediaOpener for ChunkedOpener {
 		async fn recheck_authority(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_handle: &aidash_domain::media::MediaHandle,
 		) -> Result<()> {
 			self.rechecks.fetch_add(1, Ordering::SeqCst);
 			Ok(())
 		}
 
-		async fn open(&self, handle: &aidash_domain::media::MediaHandle) -> Result<OpenedMedia> {
+		async fn open(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			handle: &aidash_domain::media::MediaHandle,
+		) -> Result<OpenedMedia> {
 			self.opens.fetch_add(1, Ordering::SeqCst);
 			if handle.requires_pre_egress_spool() {
 				let actual_sha = format!("{:x}", Sha256::digest(&self.bytes));
@@ -652,11 +658,15 @@ mod tests {
 				WireSegment::Bytes(br#""}"#.to_vec()),
 			],
 		};
-		let err = prepare_media(
-			&wire,
-			&[ContentPart::Handle(Box::new(handle))],
-			Some(&opener),
-		)
+		let err = aidash_application::OutsideTx::test_root(async |outside| {
+			prepare_media(
+				outside,
+				&wire,
+				&[ContentPart::Handle(Box::new(handle))],
+				Some(&opener),
+			)
+			.await
+		})
 		.await
 		.err()
 		.unwrap();
@@ -674,18 +684,21 @@ mod tests {
 		impl MediaOpener for SpoolOpener {
 			async fn recheck_authority(
 				&self,
+				_outside: &mut aidash_application::OutsideTx,
 				_: &aidash_domain::media::MediaHandle,
 			) -> aidash_application::Result<()> {
 				Ok(())
 			}
 			async fn open(
 				&self,
+				_outside: &mut aidash_application::OutsideTx,
 				_: &aidash_domain::media::MediaHandle,
 			) -> aidash_application::Result<OpenedMedia> {
 				unreachable!("requests open media in one batch")
 			}
 			async fn open_batch(
 				&self,
+				_outside: &mut aidash_application::OutsideTx,
 				handles: &[&aidash_domain::media::MediaHandle],
 			) -> aidash_application::Result<Vec<OpenedMedia>> {
 				let total = handles.iter().map(|handle| handle.size_bytes).sum();
@@ -748,7 +761,9 @@ mod tests {
 		let (wire, parts) = request(3);
 		let refused = tokio::time::timeout(
 			Duration::from_secs(1),
-			prepare_media(&wire, &parts, Some(&opener)),
+			aidash_application::OutsideTx::test_root(async |outside| {
+				prepare_media(outside, &wire, &parts, Some(&opener)).await
+			}),
 		)
 		.await
 		.expect("an oversized request must not wait");
@@ -756,14 +771,20 @@ mod tests {
 		assert_eq!(spool.snapshot().used_bytes, 0);
 		// 2 × 60 fits; a second request waits for it instead of deadlocking.
 		let (wire, parts) = request(2);
-		let first = prepare_media(&wire, &parts, Some(&opener)).await.unwrap();
+		let first = aidash_application::OutsideTx::test_root(async |outside| {
+			prepare_media(outside, &wire, &parts, Some(&opener)).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(spool.snapshot().used_bytes, 120);
 		let (wire_b, parts_b) = request(1);
 		let opener_b = SpoolOpener(spool.clone());
 		let second = tokio::spawn(async move {
-			prepare_media(&wire_b, &parts_b, Some(&opener_b))
-				.await
-				.map(drop)
+			aidash_application::OutsideTx::test_root(async |outside| {
+				prepare_media(outside, &wire_b, &parts_b, Some(&opener_b)).await
+			})
+			.await
+			.map(drop)
 		});
 		tokio::task::yield_now().await;
 		assert!(!second.is_finished());
@@ -805,7 +826,11 @@ mod tests {
 			],
 		};
 		let expected_len = wire.content_length(&[]).unwrap();
-		let prepared = prepare_media(&wire, &[], None).await.unwrap();
+		let prepared = aidash_application::OutsideTx::test_root(async |outside| {
+			prepare_media(outside, &wire, &[], None).await
+		})
+		.await
+		.unwrap();
 		let (mut body, progress) = build_streaming_body(
 			wire,
 			expected_len,
@@ -872,7 +897,11 @@ mod tests {
 			opens: AtomicUsize::new(0),
 			chunk_size: STREAM_CHUNK_BYTES,
 		};
-		let prepared = prepare_media(&wire, &parts, Some(&opener)).await.unwrap();
+		let prepared = aidash_application::OutsideTx::test_root(async |outside| {
+			prepare_media(outside, &wire, &parts, Some(&opener)).await
+		})
+		.await
+		.unwrap();
 		let (body, _progress) =
 			build_streaming_body(wire, expected_len, prepared, None, Duration::from_secs(5));
 		let collected = body.collect().await.unwrap().to_bytes();

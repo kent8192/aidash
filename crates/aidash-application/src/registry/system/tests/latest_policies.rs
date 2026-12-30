@@ -24,10 +24,7 @@ const UNDECLARED_SOURCE: &str = "registered source without a declaration";
 /// Policies that still lag while an open Issue moves them, as
 /// `(subject, policy, Issues)`. An entry that no longer lags fails the test, so
 /// the change that resolves the Issue deletes its entries.
-const PHASED: &[(&str, &str, &[u32])] = &[
-	(AGENT, "exposure", &[2136, 2137]),
-	(configurator::ID, "exposure", &[2136, 2137]),
-];
+const PHASED: &[(&str, &str, &[u32])] = &[];
 
 /// The policies of `checks` that are not current.
 fn lagging<const N: usize>(checks: [(&'static str, bool); N]) -> Vec<&'static str> {
@@ -51,10 +48,12 @@ fn agent_lag(config: &Value) -> Vec<&'static str> {
 		projection_version,
 		harness_contract,
 		prompt_cache,
+		prompt_cache_ttl: _,
 		agent_plugins: _,
 		agent_plugin_settings: _,
 	} = serde_json::from_value(config.clone()).unwrap();
-	let exposure = exposure.unwrap_or_else(ExposurePolicy::from_omitted);
+	let exposure = aidash_domain::registry::execution_exposure(exposure)
+		.expect("latest or active exposure policy");
 	let projection =
 		projection_version.unwrap_or(ProjectionPin::Active(ProjectionFamily::from_omitted()));
 	let contract =
@@ -101,6 +100,7 @@ fn model_lag(config: &Value) -> Vec<&'static str> {
 		provider_route: _,
 		cost: _,
 		cache_mode,
+		model_family: _,
 	} = serde_json::from_value(config.clone()).unwrap();
 	lagging([
 		("wire_api", wire_api == Some(WireApi::Responses)),
@@ -182,7 +182,7 @@ async fn registered() -> [(&'static str, Entry); 4] {
 async fn current_system_definitions() -> BTreeMap<String, Entry> {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut seeded = Writer::default();
-	seed(&mut seeded, &validation, NODE).await.unwrap();
+	seed(&mut seeded, &validation, NODE, &[]).await.unwrap();
 	let version = |entry: &Entry| semver::Version::parse(&entry.version).unwrap();
 	let mut current: BTreeMap<String, Entry> = BTreeMap::new();
 	for entry in declarations(&validation, NODE)

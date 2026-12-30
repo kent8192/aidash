@@ -8,6 +8,7 @@ use crate::{
 use aidash_application::ports::generation::assignment::{
 	Creation, GenerationAssignmentScope, GenerationAssignments, GenerationCreationScope,
 };
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	Task,
 	approval_rules::Settings,
@@ -148,7 +149,7 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 			let query_bind_10 = &definition.id;
 			let query_bind_11 = &definition.version;
 			let query_bind_12 = json!(definition);
-			let query_bind_13 = status;
+			let query_bind_13 = status.as_str();
 			let query_bind_14 = reason;
 			let query_bind_15 = depth;
 			let query_bind_17 = creation.lifetime_seconds;
@@ -209,66 +210,24 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 					])
 					.from_subquery(
 						reinhardt::query::Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_6.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_7.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_8.to_owned()).into()],
-							))
+							.expr(Expr::value(query_bind_1.to_owned()))
+							.expr(Expr::value(query_bind_2.to_owned()))
+							.expr(Expr::value(query_bind_3.to_owned()))
+							.expr(Expr::value(query_bind_4.to_owned()))
+							.expr(Expr::value(query_bind_5.to_owned()))
+							.expr(Expr::value(query_bind_6.to_owned()))
+							.expr(Expr::value(query_bind_7.to_owned()))
+							.expr(Expr::value(query_bind_8.to_owned()))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
 								vec![crate::database::text_array(query_bind_9.to_owned())],
 							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_10.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_11.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_12.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_13.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_14.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_15.to_owned()).into()],
-							))
+							.expr(Expr::value(query_bind_10.to_owned()))
+							.expr(Expr::value(query_bind_11.to_owned()))
+							.expr(Expr::value(query_bind_12.to_owned()))
+							.expr(Expr::value(query_bind_13.to_owned()))
+							.expr(Expr::value(query_bind_14.to_owned()))
+							.expr(Expr::value(query_bind_15.to_owned()))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(CLOCK_TIMESTAMP() + MAKE_INTERVAL(secs => ?))".to_owned(),
 								vec![Expr::value(query_bind_17.to_owned()).into()],
@@ -277,10 +236,7 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 							.expr(node)
 							.expr(local_task)
 							.expr(local_thread)
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_19.to_owned()).into()],
-							))
+							.expr(Expr::value(query_bind_19.to_owned()))
 							.to_owned(),
 					)
 					.returning_all()
@@ -350,14 +306,8 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 				])
 				.from_subquery(
 					reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_1.to_owned()))
+						.expr(Expr::value(query_bind_4.to_owned()))
 						.expr(crate::database::scope::tenant_of(
 							"generation_requests",
 							"id",
@@ -375,55 +325,17 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 	async fn history(
 		&mut self,
 		id: Uuid,
-		status: &str,
+		status: GenerationStatus,
 		reason: &str,
 	) -> aidash_application::Result<()> {
-		let access = &mut *self.access;
-
-		let query_bind_1 = id;
-		let query_bind_2 = status;
-		let query_bind_3 = &access.identity.subject;
-		let query_bind_4 = reason;
-		crate::database::native::query(
-			&reinhardt::query::Query::insert()
-				.into_table(reinhardt::query::Alias::new("generation_history"))
-				.columns([
-					reinhardt::query::Alias::new("request_id"),
-					reinhardt::query::Alias::new("status"),
-					reinhardt::query::Alias::new("actor"),
-					reinhardt::query::Alias::new("reason"),
-					reinhardt::query::Alias::new("tenant"),
-				])
-				.from_subquery(
-					reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						))
-						.expr(crate::database::scope::tenant_of(
-							"generation_requests",
-							"id",
-							query_bind_1,
-						))
-						.to_owned(),
-				)
-				.to_string(reinhardt::query::PostgresQueryBuilder),
+		super::lifecycle::record_history(
+			&mut self.access.tx,
+			id,
+			status,
+			&self.access.identity.subject,
+			reason,
 		)
-		.execute(&mut **access.tx)
-		.await?;
-		Ok(())
+		.await
 	}
 
 	async fn event(
@@ -503,32 +415,10 @@ impl GenerationAssignmentScope for NativeAssignment<'_> {
 			task_id,
 		)
 		.await?;
-		let access = &mut *self.access;
-		let task: Task = {
-			use reinhardt::query::ExprTrait as _;
-			let mut query = reinhardt::query::Query::select();
-			query
-				.expr(reinhardt::query::SimpleExpr::from(
-					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-				))
-				.from(reinhardt::query::Alias::new("tasks"))
-				.and_where(Expr::col(reinhardt::query::Alias::new("id")).eq(Expr::value(task_id)));
-			let row = crate::database::lock_order::query_optional(
-				access.tx.as_mut(),
-				crate::database::lock_order::LockResource::Tasks,
-				vec![crate::database::lock_order::LockKey::Uuid(task_id)],
-				crate::database::lock_order::LockMode::Update,
-				None,
-				query,
-				None,
-			)
-			.await?
-			.ok_or(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotVisible,
-			))?;
-			crate::database::Record::decode(&row)?
-		};
-		Ok(task)
+		// A scoped task_assign holds the parent's binding, just like delegate.
+		crate::apps::workspaces::repositories::goals::locked_task(&mut **self.access.tx, task_id)
+			.await
+			.map_err(Into::into)
 	}
 
 	async fn thread(&mut self, id: Uuid) -> aidash_application::Result<Resource> {

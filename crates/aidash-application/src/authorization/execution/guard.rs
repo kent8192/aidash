@@ -49,6 +49,15 @@ impl UseRecheck {
 	}
 }
 
+/// A definition reads differently from the one the Run was admitted with, for
+/// example after an update of a system declaration (ADR 0202).
+pub fn definition_changed(definition: &EntityRef) -> Error {
+	Error::Conflict(format!(
+		"admitted definition changed: {}@{}",
+		definition.id, definition.version
+	))
+}
+
 fn embedding_unavailable() -> Error {
 	Error::Invalid("reference embedding is unavailable; register a new agent version".into())
 }
@@ -95,7 +104,7 @@ pub async fn recheck(
 		let snapshot = scope.binding_snapshot(run).await?;
 		check_binding(scope, &snapshot, entry).await
 	} else {
-		let agent = AgentConfig::from_definition(serde_json::from_value(entry.config.clone())?);
+		let agent = AgentConfig::from_stored(entry.config.clone())?;
 		Ok(UseRecheck::Usable {
 			entry: Box::new(entry),
 			agent: Box::new(agent),
@@ -145,6 +154,17 @@ async fn check_binding(
 	let delegated = snapshot.delegated_users()?;
 	for saved in &snapshot.definitions {
 		if saved.identity.registry_deployment != scope.node_id() {
+			continue;
+		}
+		// Pre-0138 deferred Runs pinned `aidash.capability_unload@1.0.0`; dispatch
+		// and exposure skip it, so Use Recheck must not block resume on a Catalog
+		// Approval row for the retired builtin (ADR 0272).
+		if saved.identity.id == "aidash.capability_unload"
+			&& saved.identity.version == "1.0.0"
+			&& aidash_domain::registry::bindings::is_retired_capability_unload_pinned(
+				&saved.definition,
+				&saved.digest,
+			) {
 			continue;
 		}
 		let is_reference_embedding = agent
@@ -202,7 +222,7 @@ async fn check_binding(
 			return Err(if is_reference_embedding {
 				embedding_unavailable()
 			} else {
-				Error::Conflict("admitted definition changed".into())
+				definition_changed(&saved.identity.local())
 			});
 		}
 	}

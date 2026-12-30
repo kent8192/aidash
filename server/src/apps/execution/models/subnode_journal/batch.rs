@@ -120,36 +120,6 @@ macro_rules! transaction_with {
 }
 pub(crate) use transaction_with;
 
-/// [`transaction_with!`] for the background owners that no task capability
-/// reaches yet: the Card Writer and the Card sweep. Sealing [`Pool::begin`]
-/// (#2202) removes it.
-///
-/// [`Pool::begin`]: crate::database::native::Pool::begin
-macro_rules! transaction {
-	($pool:expr, $tenant:expr, async |$tx:ident| $body:expr $(,)?) => {
-		$crate::apps::execution::models::subnode_journal::batch::retry!(async {
-			use $crate::apps::execution::models::subnode_journal::batch;
-			let mut owner = $pool.begin($tenant).await?;
-			batch::begin(&mut *owner).await?;
-			let $tx = &mut owner;
-			let result: $crate::Result<_> =
-				$crate::database::native::borrowed(async { $body }).await;
-			let value = match batch::finish(&mut *owner, result).await {
-				Ok(value) => value,
-				Err(cause) => {
-					if let Err(error) = owner.rollback().await {
-						tracing::warn!(%error, "rolling back a journal attempt failed");
-					}
-					return Err(cause);
-				}
-			};
-			owner.commit().await?;
-			Ok(value)
-		})
-	};
-}
-pub(crate) use transaction;
-
 pub(crate) async fn finish<T>(tx: &mut dyn TransactionExecutor, result: Result<T>) -> Result<T> {
 	let value = result?;
 	flush(tx).await?;
@@ -193,16 +163,18 @@ async fn cursor(tx: &mut dyn TransactionExecutor) -> Result<Option<usize>> {
 		})
 		.transpose()
 }
-pub(crate) async fn pending(
+/// The staged events of `streams`, up to the current savepoint cursor.
+pub(super) async fn pending(
 	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	subnodes: &BTreeSet<Uuid>,
+	streams: &[Stream],
 ) -> Result<Vec<JournalEvent>> {
 	let Some(count) = cursor(tx).await? else {
 		return Ok(Vec::new());
 	};
 	proposals(count, |row| {
-		row.tenant == tenant && subnodes.contains(&row.subnode)
+		streams
+			.iter()
+			.any(|stream| (stream.subnode, &stream.tenant) == (row.subnode, &row.tenant))
 	})
 }
 pub(super) async fn stage(tx: &mut dyn TransactionExecutor, row: &JournalEvent) -> Result<bool> {
@@ -241,21 +213,15 @@ pub(crate) async fn flush(tx: &mut dyn TransactionExecutor) -> Result<()> {
 			card: first.card,
 			subnode: id,
 		};
-		let history = stream.decode(stream.committed(tx).await?)?;
-		let before = journal::fold(&history)
-			.map_err(|why| Error::Internal(format!("Invalid Subnode Journal: {why}")))?;
-		if i64::try_from(before.sequence + 1).ok() != Some(first.sequence) {
-			return Err(conflict());
+		let before = folds::stored(tx, std::slice::from_ref(&stream))
+			.await?
+			.remove(&id)
+			.unwrap_or_default();
+		let after = before.clone().with_staged(&stream, rows.clone())?;
+		for row in &rows {
+			insert(tx, row).await?;
 		}
-		let mut after = before.clone();
-		for row in rows {
-			let event: Event = serde_json::from_value(row.event.0.clone())?;
-			after = after
-				.appended(&event)
-				.map_err(|why| Error::Internal(format!("Invalid pending event: {why}")))?;
-			insert(tx, &row).await?;
-		}
-		stream.project(tx, &before, &after).await?;
+		stream.project(tx, &before.state, &after.state).await?;
 	}
 	set_cursor(tx, 0).await
 }

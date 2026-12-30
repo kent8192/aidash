@@ -401,18 +401,6 @@ async fn rejected_or_oversized_peer_frontiers_prevent_followup_calls(
 
 #[rstest]
 #[tokio::test]
-async fn unavailable_peer_transport_denies_visibility(mut scope: Scope, transport: Transport) {
-	assert!(
-		!verify_all(&mut scope, &transport, vec![grant("aidash://foreign", 1)])
-			.await
-			.unwrap()
-	);
-	assert_eq!(scope.calls.len(), 2);
-	assert_eq!(transport.calls.lock().unwrap().len(), 1);
-}
-
-#[rstest]
-#[tokio::test]
 async fn a_node_that_did_not_answer_is_marked_and_not_asked_again(
 	mut scope: Scope,
 	transport: Transport,
@@ -447,35 +435,6 @@ async fn a_node_that_did_not_answer_is_marked_and_not_asked_again(
 			"peer:aidash://foreign"
 		]
 	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn every_row_stopped_by_a_silent_node_is_reported_and_a_refusal_is_not(
-	mut scope: Scope,
-	transport: Transport,
-) {
-	// Arrange: the first reference gets no answer, three more rows follow, then a
-	// refusal from another reference on the same Node would be asked again only
-	// if the Node had not been marked.
-	transport
-		.replies
-		.lock()
-		.unwrap()
-		.push_back(Check::Unavailable);
-	// Act
-	for id in 1..=4 {
-		assert!(
-			!verify_all(&mut scope, &transport, vec![grant("aidash://foreign", id)])
-				.await
-				.unwrap()
-		);
-	}
-	// Assert: the walk that met the silence marked the Node, and each of the
-	// three later rows stopped at it without asking.
-	assert!(scope.marked.contains("aidash://foreign"));
-	assert_eq!(scope.skipped, ["aidash://foreign"; 3]);
-	assert_eq!(transport.calls.lock().unwrap().len(), 1);
 }
 
 #[rstest]

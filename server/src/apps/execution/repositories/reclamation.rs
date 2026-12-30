@@ -94,7 +94,7 @@ fn reclaimable_working() -> Condition {
 }
 pub(crate) struct Repository<'a> {
 	store: &'a Store,
-	orphan_cursor: tokio::sync::Mutex<Option<tokio::fs::ReadDir>>,
+	orphan_cursor: tokio::sync::Mutex<Option<Uuid>>,
 	/// Unlocked keyset cursor over `(tenant, digest)` so stuck/busy blobs never starve later rows.
 	blob_cursor: tokio::sync::Mutex<Option<(String, String)>>,
 }
@@ -170,7 +170,11 @@ impl ReclamationRepository for Repository<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn retained(&self, after: Uuid) -> Result<Vec<Uuid>> {
+	async fn retained(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Uuid,
+	) -> Result<Vec<Uuid>> {
 		let result:NativeResult<Vec<Uuid>>=async {
 let ids: Vec<Uuid> = {
 			let query_bind_1 = after;
@@ -186,13 +190,17 @@ let ids: Vec<Uuid> = {
                 .add(Expr::cust("kind = 'page_images' AND state = 'ready' AND expires_at <= CURRENT_TIMESTAMP")))
             .and_where(Expr::col(Alias::new("id")).gt(Expr::value(query_bind_1.to_owned())))
             .order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-            .limit(8).to_string(PostgresQueryBuilder)).scalar_all(self.store.pool.in_scope(&MAINTENANCE)).await?
+            .limit(8).to_string(PostgresQueryBuilder)).scalar_all(self.store.pool.in_scope_with(outside, &MAINTENANCE)).await?
 		};
         Ok(ids)
     }.await;
 		result.map_err(Into::into)
 	}
-	async fn working(&self, after: Uuid) -> Result<Vec<Uuid>> {
+	async fn working(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Uuid,
+	) -> Result<Vec<Uuid>> {
 		let result: NativeResult<Vec<Uuid>> = async {
 			let ids: Vec<Uuid> = {
 				let query_bind_1 = after;
@@ -209,7 +217,7 @@ let ids: Vec<Uuid> = {
 						.limit(16)
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_all(self.store.pool.in_scope(&MAINTENANCE))
+				.scalar_all(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(ids)
@@ -217,7 +225,7 @@ let ids: Vec<Uuid> = {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn expire_previews(&self) -> Result<()> {
+	async fn expire_previews(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		let result: NativeResult<()> = async {
 			for table in ["core_preview_tickets", "core_preview_sessions"] {
 				crate::database::native::query(
@@ -226,7 +234,7 @@ let ids: Vec<Uuid> = {
 						.and_where(Expr::cust("expires_at <= CURRENT_TIMESTAMP"))
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(self.store.pool.in_scope(&MAINTENANCE))
+				.execute(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?;
 			}
 			Ok(())
@@ -242,20 +250,28 @@ let ids: Vec<Uuid> = {
 		let reconciliation = self
 			.store
 			.capabilities
-			.reconcile_orphan_batch(outside, &self.store.pool, &mut cursor)
+			.reap_transfers(
+				outside,
+				&self.store.pool,
+				*cursor,
+				std::time::Duration::from_secs(10),
+			)
 			.await;
+		if let Ok(next) = reconciliation {
+			*cursor = next;
+		}
 		drop(cursor);
 		let mut blob_cursor = self.blob_cursor.lock().await;
 		let reclamation = reclaim_unreferenced_blobs(outside, self.store, &mut blob_cursor).await;
 		drop(blob_cursor);
-		reconciliation?;
+		reconciliation.map_err(aidash_application::Error::from)?;
 		reclamation.map_err(Into::into)
 	}
 }
 
 /// Every table and column whose rows keep a Tenant blob by its digest. A blob
 /// none of them names is collected.
-pub(crate) const BLOB_OWNERS: [(&str, &str); 13] = [
+pub(crate) const BLOB_OWNERS: [(&str, &str); 14] = [
 	("execution_layer_captures", "digest"),
 	("execution_layer_checkpoints", "digest"),
 	("execution_space_base_versions", "digest"),
@@ -269,6 +285,7 @@ pub(crate) const BLOB_OWNERS: [(&str, &str); 13] = [
 	("core_tus_uploads", "digest"),
 	("core_tus_upload_parts", "digest"),
 	("run_context_journals", "archive_digest"),
+	("script_tool_dependencies", "digest"),
 ];
 
 /// Blobs nothing names any more: no object, reference or upload.
@@ -359,7 +376,7 @@ async fn reclaim_unreferenced_blobs(
 		&unreferenced_blobs_page_query(after, BLOB_RECLAIM_BATCH).to_string(PostgresQueryBuilder),
 	)
 	.columns(&["tenant", "digest"])
-	.fetch_all(store.pool.in_scope(&MAINTENANCE))
+	.fetch_all(store.pool.in_scope_with(outside, &MAINTENANCE))
 	.await?;
 	*cursor = (candidates.len() == BLOB_RECLAIM_BATCH as usize)
 		.then(|| candidates.last().cloned())
@@ -378,7 +395,7 @@ async fn reclaim_unreferenced_blobs(
 			tracing::warn!(%error, %tenant, %digest, "blob deletion pending reconciliation");
 		}
 	}
-	deletion::reconcile(&store.pool, blobs, deletion::RECONCILE_AFTER, 16).await?;
+	deletion::reconcile(outside, &store.pool, blobs, deletion::RECONCILE_AFTER, 16).await?;
 	Ok(())
 }
 
@@ -514,6 +531,7 @@ impl ReclamationScope for Scope<'_, '_> {
 		// The object row fences new FK references until the caller's erase.
 		// Do not wait behind a publisher that may itself need this record.
 		let object = || {
+			// orm-query-exception: `lock_order` adds the row lock to this query
 			Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("core_objects"))

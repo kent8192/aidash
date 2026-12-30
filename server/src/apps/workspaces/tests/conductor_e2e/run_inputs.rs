@@ -11,6 +11,7 @@ use super::work_queue_items::{
 use super::*;
 use aidash_domain::RunPhase;
 use aidash_server::database::native::query_scalar;
+use common::native_application as fixture;
 use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use std::collections::BTreeSet;
 
@@ -122,9 +123,7 @@ async fn assert_runs_finished_without_recheck_pause(s: &Scenario, runs: &[Run]) 
 #[rstest::rstest]
 #[tokio::test]
 async fn item_participant_reads_delivered_notice_and_item_post_without_missing_input_or_recheck_pause(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let mut plan = RouterPlan::new(
@@ -254,7 +253,35 @@ async fn item_participant_reads_delivered_notice_and_item_post_without_missing_i
 	assert_eq!(finished.phase(), RunPhase::Completed);
 	assert!(!runs.is_empty());
 	assert_runs_finished_without_recheck_pause(&scenario, &runs).await;
+	// The feeder submits the page and the reader asks the reviewer. Only
+	// a Task the Subnode creator handed over may cut the producer walk.
+	let mut saw_member_handoff = false;
 	for member in &runs {
+		let published = |column: &'static str| {
+			Query::select()
+				.column(column)
+				.from("authorization_publications")
+				.and_where(Expr::col("resource_kind").eq("task"))
+				.and_where(Expr::col("resource_id").eq(Expr::value(member.task_id)))
+				.to_string(PostgresQueryBuilder)
+		};
+		let producer: Uuid = query_scalar(&published("producer_run_id"))
+			.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
+		let audience: String = query_scalar(&published("audience_scope"))
+			.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
+		let creator = producer == scenario.run;
+		saw_member_handoff |= !creator;
+		// The item reaches its Participants. A Task that one of them claimed from
+		// another is its Run's own (ADR 0221).
+		assert!(
+			audience == "item" || (!creator && audience == "run"),
+			"Item Task {} handed over by {producer} reaches {audience}",
+			member.task_id
+		);
 		let walk: String = query_scalar(
 			&Query::select()
 				.column("walk")
@@ -268,10 +295,13 @@ async fn item_participant_reads_delivered_notice_and_item_post_without_missing_i
 		.await
 		.unwrap();
 		assert_eq!(
-			walk, "cut",
-			"a creator handoff must stay cut at Item admission"
+			walk,
+			if creator { "cut" } else { "producer" },
+			"Item Task {} handed over by {producer}",
+			member.task_id
 		);
 	}
+	assert!(saw_member_handoff, "the page has a Participant producer");
 
 	let guard = shared.lock().unwrap();
 	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("page-1".into()))];
@@ -299,9 +329,7 @@ async fn item_participant_reads_delivered_notice_and_item_post_without_missing_i
 #[rstest::rstest]
 #[tokio::test]
 async fn sibling_item_ordinary_update_stays_out_of_first_item_snapshot_and_causes_no_refusal(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	const SIBLING_UPDATE: &str = "Sibling page-2 ordinary update must stay isolated.";
 
@@ -327,6 +355,9 @@ async fn sibling_item_ordinary_update_stays_out_of_first_item_snapshot_and_cause
 				"prompt": "Hold Conductor until sibling isolation check finishes."
 			}),
 		),
+		// An answer while the team still works does not complete the Card (ADR 0195), so
+		// the Conductor may have to give it again.
+		say("Both items completed without cross-item snapshot leaks."),
 		say("Both items completed without cross-item snapshot leaks."),
 	]);
 	plan.members.insert(

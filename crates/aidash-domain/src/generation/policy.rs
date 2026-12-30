@@ -179,38 +179,3 @@ impl Policy {
 		Ok(Allowances { embedding_calls })
 	}
 }
-
-#[cfg(test)]
-mod removed_compaction_tests {
-	use super::*;
-
-	#[test]
-	fn compaction_is_not_an_admissible_generation_setting() {
-		let mut input = serde_json::json!({
-			"enabled":true,
-			"template":{"id":"agent","version":"1.0.0","kind":"agent","name":{},"description":{},"config":{}},
-			"permissions":{},
-			"limits":{"max_agents":1,"max_concurrent":1,"max_depth":1,"lifetime_seconds":60},
-			"approval_required":false,
-			"compaction":{"provider":{"id":"judge","version":"1.0.0"},"calls_per_agent":1,"call_budget":1}
-		});
-		assert!(serde_json::from_value::<Spec>(input.clone()).is_err());
-		input.as_object_mut().unwrap().remove("compaction");
-		assert!(serde_json::from_value::<Spec>(input).is_ok());
-	}
-
-	#[test]
-	fn separate_summary_model_is_not_an_admissible_generation_setting() {
-		let mut input = serde_json::json!({
-			"enabled":true,
-			"template":{"id":"agent","version":"1.0.0","kind":"agent","name":{},"description":{},"config":{}},
-			"permissions":{},
-			"limits":{"max_agents":1,"max_concurrent":1,"max_depth":1,"lifetime_seconds":60},
-			"approval_required":false,
-			"summary":{"provider":{"id":"model","version":"1.0.0"},"calls_per_agent":1,"call_budget":1}
-		});
-		assert!(serde_json::from_value::<Spec>(input.clone()).is_err());
-		input.as_object_mut().unwrap().remove("summary");
-		assert!(serde_json::from_value::<Spec>(input).is_ok());
-	}
-}

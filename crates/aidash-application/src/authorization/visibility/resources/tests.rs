@@ -1,47 +1,11 @@
 use super::*;
+use crate::authorization::visibility::fixtures::{message, task};
 use aidash_domain::ForbiddenReason;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-#[fixture]
-fn task() -> Task {
-	Task {
-		id: Uuid::from_u128(1),
-		thread_id: Uuid::from_u128(2),
-		title: "Task".into(),
-		description: String::new(),
-		status: aidash_domain::TaskStatus::Open,
-		goal: None,
-		outcome: None,
-		outcome_reason: None,
-		requirements: json!({}),
-		owner: None,
-		created_by: "stored-task-author".into(),
-		dependencies: vec![],
-		parent_id: None,
-		task_model: None,
-		started_by_duty: None,
-		revision: 0,
-		created_at: chrono::Utc::now(),
-	}
-}
-fn message(id: u128, sender: &str) -> Message {
-	Message {
-		causing_event: None,
-		dedup_key: None,
-		trace_id: None,
-		id: Uuid::from_u128(id),
-		thread_id: Uuid::from_u128(2),
-		sender: sender.into(),
-		content: "same content".into(),
-		completion: None,
-		idempotency_key: None,
-		created_at: chrono::Utc::now(),
-		run_id: None,
-	}
-}
 fn human(id: u128) -> HumanRequest {
 	HumanRequest {
 		id: Uuid::from_u128(id),

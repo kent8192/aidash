@@ -49,7 +49,7 @@ pub async fn sweep(
 	store: &Store,
 	audit_retention_days: u32,
 ) -> Result<()> {
-	for deletion in claim(store).await? {
+	for deletion in claim(outside, store).await? {
 		let tenant = deletion.tenant.clone();
 		let node = deletion.node.clone();
 		if let Err(error) = purge_node(outside, store, deletion).await {
@@ -57,15 +57,18 @@ pub async fn sweep(
 			outside.continue_after(error)?;
 		}
 	}
-	erase_audit(store, audit_retention_days).await
+	erase_audit(outside, store, audit_retention_days).await
 }
 
 /// Discovers candidates without writing across Tenants, then claims each one
 /// under policy -> capacity -> deletion locks. Claim sets FIRST before any I/O.
-pub async fn claim(store: &Store) -> Result<Vec<NodeDeletion>> {
+pub async fn claim(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<Vec<NodeDeletion>> {
 	let candidates = store
 		.pool
-		.atomic(&DISCOVERY, async |tx| {
+		.atomic_with(outside, &DISCOVERY, async |tx| {
 			rows::coverage(tx).await?;
 			let now = database_time(tx).await?;
 			let blocked = Query::select()
@@ -115,7 +118,7 @@ pub async fn claim(store: &Store) -> Result<Vec<NodeDeletion>> {
 		let scope = TenancyScope::tenant(&candidate.tenant)?;
 		let result = store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				AuthorizationBundle::lock_snapshot(tx, &candidate.tenant, true).await?;
 				nodes::lock_tenant(tx, &candidate.tenant).await?;
 				progress::claim_one(tx, &candidate).await
@@ -325,57 +328,54 @@ async fn lock_audit_owner(tx: &mut dyn TransactionExecutor, deletion: &NodeDelet
 	nodes::lock_tenant(tx, &deletion.tenant).await?;
 	// KeyShare protects lifecycle identity without taking the deletion-row
 	// Update lock before audit rows. Acquire NodeNames (170) before TenantDeletions (220).
-	for (resource, table, predicate) in [
-		(
-			crate::database::lock_order::LockResource::NodeNames,
-			"node_names",
-			Expr::col("tenant")
-				.eq(Expr::value(&deletion.tenant))
-				.and(Expr::col("name").eq(Expr::value(&deletion.node))),
-		),
-		(
-			crate::database::lock_order::LockResource::TenantDeletions,
-			"tenant_deletions",
-			Expr::col("tenant")
-				.eq(Expr::value(&deletion.tenant))
-				.and(Expr::col("restored_at").is_null())
-				.and(Expr::col("purged_at").is_not_null()),
-		),
-	] {
-		if crate::database::lock_order::query_optional(
-			tx,
-			resource,
-			vec![crate::database::lock_order::LockKey::Text(
-				if table == "node_names" {
-					deletion.node.clone()
-				} else {
-					deletion.tenant.clone()
-				},
-			)],
-			crate::database::lock_order::LockMode::KeyShare,
-			None,
-			Query::select()
-				.expr(Expr::value(1_i32))
-				.from(Alias::new(table))
-				.and_where(predicate)
-				.to_owned(),
-			None,
-		)
-		.await?
-		.is_none()
-		{
-			return Err(error);
-		}
+	if !crate::apps::identity::repositories::node_recovery::hold_name(
+		tx,
+		&deletion.tenant,
+		&deletion.node,
+	)
+	.await?
+	{
+		return Err(error);
+	}
+	// orm-query-exception: KeyShare lock on the purged Tenant tombstone before audit expiry.
+	if crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::TenantDeletions,
+		vec![crate::database::lock_order::LockKey::Text(
+			deletion.tenant.clone(),
+		)],
+		crate::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("tenant_deletions"))
+			.and_where(
+				Expr::col("tenant")
+					.eq(Expr::value(&deletion.tenant))
+					.and(Expr::col("restored_at").is_null())
+					.and(Expr::col("purged_at").is_not_null()),
+			)
+			.to_owned(),
+		None,
+	)
+	.await?
+	.is_none()
+	{
+		return Err(error);
 	}
 	Ok(())
 }
 
 /// At the final purge's audit deadline, erase every deletion cycle for this
 /// Node, including earlier restores. Only node_names remains permanently.
-pub async fn erase_audit(store: &Store, retention_days: u32) -> Result<()> {
+pub async fn erase_audit(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	retention_days: u32,
+) -> Result<()> {
 	let due = store
 		.pool
-		.atomic(&DISCOVERY, async |tx| {
+		.atomic_with(outside, &DISCOVERY, async |tx| {
 			let now = database_time(tx).await?;
 			Ok(NodeDeletion::objects()
 				.filter(
@@ -392,47 +392,51 @@ pub async fn erase_audit(store: &Store, retention_days: u32) -> Result<()> {
 	for deletion in due {
 		let erased = store
 			.pool
-			.atomic(&TenancyScope::tenant(&deletion.tenant)?, async |tx| {
-				// Keep management response snapshots and expiry serialized. Never
-				// remove the current deletion while its catalog could appear live.
-				lock_audit_owner(tx, &deletion).await?;
-				rows::coverage(tx).await?;
-				let now = database_time(tx).await?;
-				let (sql, values) = Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("node_deletions"))
-					.and_where(Expr::col("id").eq(Expr::value(deletion.id)))
-					.and_where(
-						Expr::col("purged_at")
-							.lte(Expr::value(now - Duration::days(i64::from(retention_days)))),
-					)
-					.build(PostgresQueryBuilder);
-				if tx
-					.fetch_optional(&sql, convert_values(values))
-					.await?
-					.is_none()
-				{
-					return Ok(());
-				}
-				// Final purge is immutable and Node names are never reused. Concurrent
-				// expiry is idempotent; delete in audit-table order instead of locking
-				// the last table first and inverting whole-Tenant purge's lock order.
-				// Task2 provides the explicit nullable administration-history.node column.
-				for (table, key) in [
-					("nodes", "name"),
-					("authorization_catalog_history", "node"),
-					("dashboard_administration_history", "node"),
-					("node_deletions", "node"),
-				] {
-					let (sql, values) = Query::delete()
-						.from_table(Alias::new(table))
-						.and_where(Expr::col("tenant").eq(Expr::value(&deletion.tenant)))
-						.and_where(Expr::col(key).eq(Expr::value(&deletion.node)))
+			.atomic_with(
+				outside,
+				&TenancyScope::tenant(&deletion.tenant)?,
+				async |tx| {
+					// Keep management response snapshots and expiry serialized. Never
+					// remove the current deletion while its catalog could appear live.
+					lock_audit_owner(tx, &deletion).await?;
+					rows::coverage(tx).await?;
+					let now = database_time(tx).await?;
+					let (sql, values) = Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("node_deletions"))
+						.and_where(Expr::col("id").eq(Expr::value(deletion.id)))
+						.and_where(
+							Expr::col("purged_at")
+								.lte(Expr::value(now - Duration::days(i64::from(retention_days)))),
+						)
 						.build(PostgresQueryBuilder);
-					tx.execute(&sql, convert_values(values)).await?;
-				}
-				Ok(())
-			})
+					if tx
+						.fetch_optional(&sql, convert_values(values))
+						.await?
+						.is_none()
+					{
+						return Ok(());
+					}
+					// Final purge is immutable and Node names are never reused. Concurrent
+					// expiry is idempotent; delete in audit-table order instead of locking
+					// the last table first and inverting whole-Tenant purge's lock order.
+					// Task2 provides the explicit nullable administration-history.node column.
+					for (table, key) in [
+						("nodes", "name"),
+						("authorization_catalog_history", "node"),
+						("dashboard_administration_history", "node"),
+						("node_deletions", "node"),
+					] {
+						let (sql, values) = Query::delete()
+							.from_table(Alias::new(table))
+							.and_where(Expr::col("tenant").eq(Expr::value(&deletion.tenant)))
+							.and_where(Expr::col(key).eq(Expr::value(&deletion.node)))
+							.build(PostgresQueryBuilder);
+						tx.execute(&sql, convert_values(values)).await?;
+					}
+					Ok(())
+				},
+			)
 			.await;
 		match erased {
 			Ok(()) => {}
@@ -451,10 +455,15 @@ pub async fn erase_audit(store: &Store, retention_days: u32) -> Result<()> {
 /// ordinary Node selector. This is not a billing or physical-space projection.
 /// Store wrapper for independent reads; lifecycle/list callers must reuse their
 /// existing transaction through [`retained_storage_bytes_in`].
-pub async fn retained_storage_bytes(store: &Store, tenant: &str, node: &str) -> Result<u64> {
+pub async fn retained_storage_bytes(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	node: &str,
+) -> Result<u64> {
 	store
 		.pool
-		.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+		.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 			retained_storage_bytes_in(tx, tenant, node).await
 		})
 		.await
@@ -468,71 +477,159 @@ pub async fn retained_storage_bytes_in(
 	tenant: &str,
 	node: &str,
 ) -> Result<u64> {
-	use reinhardt::query::{IntoIden, SimpleExpr};
+	Ok(retained_storage_bytes_by_node_in(tx, tenant, &[node])
+		.await?
+		.remove(node)
+		.unwrap_or(0))
+}
+
+/// Same-transaction management projection for a bounded page of Nodes.
+/// Computes retained Drive bytes across all requested Nodes in one grouped SQL
+/// statement so a concurrent Drive Move cannot cause a single management list
+/// response to omit or double-count bytes across destination and source rows.
+pub async fn retained_storage_bytes_by_node_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	nodes: &[&str],
+) -> Result<std::collections::BTreeMap<String, u64>> {
+	use reinhardt::query::{Condition, IntoIden, SimpleExpr};
+	if nodes.is_empty() {
+		return Ok(std::collections::BTreeMap::new());
+	}
 	let snapshot = AuthorizationBundle::lock_frozen(tx, tenant, false).await?;
-	let owners = Owners {
-		journals: Vec::new(),
-		home_journals: Vec::new(),
-		remote_usage: Vec::new(),
-		dispatches: Vec::new(),
-		retained_registrations: Vec::new(),
-		tenant,
-		node,
-		subjects: snapshot
-			.bundle
-			.subjects
-			.iter()
-			.filter(|(_, s)| {
-				s.kind != SubjectKind::User && s.node.as_ref().is_some_and(|n| n.as_str() == node)
-			})
-			.map(|(name, _)| name.clone())
-			.collect(),
-	};
-	let provisional = objects::provisional(tx, &owners).await?;
-	let mut total = 0u64;
-	for (table, field, function) in [
-		("core_objects", "size", false),
-		("channel_attachments", "size_bytes", false),
-	] {
-		let mut size = selectors::col(table, field);
-		if function {
-			size = SimpleExpr::FunctionCall("octet_length".into_iden(), vec![size]);
-		}
-		let sum = SimpleExpr::FunctionCall("sum".into_iden(), vec![size]);
-		let sum =
-			SimpleExpr::FunctionCall("coalesce".into_iden(), vec![sum, Expr::value(0i64).into()])
-				.cast_as(Alias::new("int8"));
-		let mut predicate = owners.predicate(table)?;
-		if table == "channel_attachments" {
-			// Stored originals are already counted through core_objects; only
-			// legacy inline bytes remain attributable to the attachment row.
-			predicate = predicate.and(Expr::col("object_id").is_null());
-		}
-		if table == "core_objects" {
-			predicate = predicate.or(Expr::col("tenant")
-				.eq(Expr::value(tenant))
-				.and(Expr::col("area_id").is_null())
-				.and(selectors::ids(
-					Expr::col("id").into(),
-					&provisional.iter().copied().collect::<Vec<_>>(),
-				)));
-		}
-		let (sql, values) = Query::select()
-			.expr_as(sum, Alias::new("bytes"))
-			.from(Alias::new(table))
-			.and_where(predicate)
-			.build(PostgresQueryBuilder);
-		let bytes: i64 = tx
-			.fetch_one(&sql, convert_values(values))
-			.await?
+	let mut totals: std::collections::BTreeMap<String, u64> = nodes
+		.iter()
+		.map(|node| ((*node).to_owned(), 0u64))
+		.collect();
+
+	// Each retained Drive file version has one entry, including history and
+	// trash. References add no bytes. Computing all requested Nodes in one
+	// grouped statement evaluates the current Drive owner under a single
+	// PostgreSQL statement snapshot.
+	let drive_sum = SimpleExpr::FunctionCall(
+		"sum".into_iden(),
+		vec![selectors::col("drive_entries", "size")],
+	);
+	let drive_sum = SimpleExpr::FunctionCall(
+		"coalesce".into_iden(),
+		vec![drive_sum, Expr::value(0i64).into()],
+	)
+	.cast_as(Alias::new("int8"));
+	let (drive_sql, drive_values) = Query::select()
+		.expr_as(selectors::col("drives", "node"), Alias::new("node"))
+		.expr_as(drive_sum, Alias::new("bytes"))
+		.from(Alias::new("drive_entries"))
+		.inner_join(
+			Alias::new("drives"),
+			Condition::all()
+				.add(
+					Expr::col((Alias::new("drives"), Alias::new("tenant")))
+						.equals((Alias::new("drive_entries"), Alias::new("tenant"))),
+				)
+				.add(
+					Expr::col((Alias::new("drives"), Alias::new("id")))
+						.equals((Alias::new("drive_entries"), Alias::new("drive_id"))),
+				),
+		)
+		.and_where(
+			Expr::col((Alias::new("drive_entries"), Alias::new("tenant"))).eq(Expr::value(tenant)),
+		)
+		.and_where(
+			Expr::col((Alias::new("drives"), Alias::new("node")))
+				.is_in(nodes.iter().copied().map(Expr::value)),
+		)
+		.group_by_col((Alias::new("drives"), Alias::new("node")))
+		.build(PostgresQueryBuilder);
+	for row in tx
+		.fetch_all(&drive_sql, convert_values(drive_values))
+		.await?
+	{
+		let owner: String = row
+			.get("node")
+			.map_err(reinhardt::core::exception::Error::from)?;
+		let bytes: i64 = row
 			.get("bytes")
 			.map_err(reinhardt::core::exception::Error::from)?;
-		total = total
-			.checked_add(
-				u64::try_from(bytes)
-					.map_err(|_| Error::Invalid("negative Node storage size".into()))?,
-			)
-			.ok_or_else(|| Error::Invalid("Node storage size overflow".into()))?;
+		let bytes = u64::try_from(bytes)
+			.map_err(|_| Error::Invalid("negative Node storage size".into()))?;
+		if let Some(total) = totals.get_mut(&owner) {
+			*total = total
+				.checked_add(bytes)
+				.ok_or_else(|| Error::Invalid("Node storage size overflow".into()))?;
+		}
 	}
-	Ok(total)
+
+	for &node in nodes {
+		let owners = Owners {
+			journals: Vec::new(),
+			home_journals: Vec::new(),
+			remote_usage: Vec::new(),
+			dispatches: Vec::new(),
+			retained_registrations: Vec::new(),
+			tenant,
+			node,
+			subjects: snapshot
+				.bundle
+				.subjects
+				.iter()
+				.filter(|(_, s)| {
+					s.kind != SubjectKind::User
+						&& s.node.as_ref().is_some_and(|n| n.as_str() == node)
+				})
+				.map(|(name, _)| name.clone())
+				.collect(),
+		};
+		let provisional = objects::provisional(tx, &owners).await?;
+		let mut node_extra = 0u64;
+		for (table, field) in [
+			("core_objects", "size"),
+			("channel_attachments", "size_bytes"),
+		] {
+			let size = selectors::col(table, field);
+			let sum = SimpleExpr::FunctionCall("sum".into_iden(), vec![size]);
+			let sum = SimpleExpr::FunctionCall(
+				"coalesce".into_iden(),
+				vec![sum, Expr::value(0i64).into()],
+			)
+			.cast_as(Alias::new("int8"));
+			let mut predicate = owners.predicate(table)?;
+			if table == "channel_attachments" {
+				// Stored originals are already counted through core_objects; only
+				// legacy inline bytes remain attributable to the attachment row.
+				predicate = predicate.and(Expr::col("object_id").is_null());
+			}
+			if table == "core_objects" {
+				predicate = predicate.or(Expr::col("tenant")
+					.eq(Expr::value(tenant))
+					.and(Expr::col("area_id").is_null())
+					.and(selectors::ids(
+						Expr::col("id").into(),
+						&provisional.iter().copied().collect::<Vec<_>>(),
+					)));
+			}
+			// orm-query-exception: Sum sizes under the purge ownership subqueries.
+			let (sql, values) = Query::select()
+				.expr_as(sum, Alias::new("bytes"))
+				.from(Alias::new(table))
+				.and_where(predicate)
+				.build(PostgresQueryBuilder);
+			let bytes: i64 = tx
+				.fetch_one(&sql, convert_values(values))
+				.await?
+				.get("bytes")
+				.map_err(reinhardt::core::exception::Error::from)?;
+			node_extra = node_extra
+				.checked_add(
+					u64::try_from(bytes)
+						.map_err(|_| Error::Invalid("negative Node storage size".into()))?,
+				)
+				.ok_or_else(|| Error::Invalid("Node storage size overflow".into()))?;
+		}
+		if let Some(total) = totals.get_mut(node) {
+			*total = total
+				.checked_add(node_extra)
+				.ok_or_else(|| Error::Invalid("Node storage size overflow".into()))?;
+		}
+	}
+	Ok(totals)
 }

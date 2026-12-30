@@ -155,18 +155,13 @@ impl FileScopePort for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry> {
-		let store = self.store.ok_or_else(missing)?;
-		let registry = crate::registry::Registry::new(store.pool.clone(), &store.deployment)?;
-		let tenant = aidash_domain::tenancy::TenantName::new(self.access.identity.tenant.clone())?;
-		registry
-			.get_for_run(
-				&tenant,
-				self.run.ok_or_else(missing)?,
-				&reference.id,
-				&reference.version,
-			)
-			.await
-			.map_err(Into::into)
+		aidash_application::registry::get_for_run(
+			&mut crate::apps::registry::repositories::NativeScope(&mut **self.access.tx),
+			self.run.ok_or_else(missing)?,
+			&reference.id,
+			&reference.version,
+		)
+		.await
 	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
 		self.access
@@ -324,22 +319,13 @@ impl FileScopePort for Scope<'_> {
 	}
 	async fn execute(
 		&mut self,
-		action: Action<'_>,
+		action: Action,
 		area: &mut Area,
 		input: Value,
 		_key: &str,
 	) -> Result<Attempt<Value>> {
 		let store = self.store.ok_or_else(missing)?;
 		let run = self.run.ok_or_else(missing)?;
-		if let Action::Skill(name) = action {
-			return aidash_application::capabilities::skills::invoke(
-				self,
-				&run.metadata(),
-				name,
-				input,
-			)
-			.await;
-		}
 		let mut native: NativeArea = area.clone().into();
 		let result: NativeResult<Value> = async {
 			Ok(match action {
@@ -378,7 +364,6 @@ impl FileScopePort for Scope<'_> {
 					)
 					.await?
 				}
-				Action::Skill(_) => unreachable!("answered above"),
 				Action::PodCommand {
 					kind,
 					scratch_space_id,
@@ -669,6 +654,7 @@ pub(crate) struct RequestPatchClaims<'a> {
 impl PatchClaims for RequestPatchClaims<'_> {
 	async fn record_volume(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: Uuid,
 		digest: &str,
 		claim: Uuid,
@@ -696,7 +682,7 @@ impl PatchClaims for RequestPatchClaims<'_> {
 		let held = self
 			.store
 			.control_pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let updated = crate::database::native::query(&update)
 					.execute(&mut *tx)
 					.await?
@@ -712,7 +698,6 @@ impl PatchClaims for RequestPatchClaims<'_> {
 					.filter(CoreRequest::field_digest().eq(digest))
 					.all_with_db(&mut *tx)
 					.await
-					.map_err(reinhardt::core::exception::Error::from)
 					.map_err(NativeError::from)?
 					.into_iter()
 					.next()

@@ -37,6 +37,10 @@ pub(crate) const OUTCOME: &str = "outcome";
 const PRUNE_BATCH: u64 = 64;
 /// Runs whose orphaned attempts are closed per maintenance pass.
 const ORPHAN_BATCH: u64 = 64;
+/// How long one append of progress waits for the Run row. It is well inside
+/// `APPEND_TIMEOUT`, so an append its attempt no longer wants leaves PostgreSQL
+/// before that limit, whoever holds the row.
+const PROGRESS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The database renders stored JSON with separators the compact encoder omits.
 const STORAGE_MARGIN: usize = 64;
 
@@ -96,6 +100,11 @@ struct PendingAttempt {
 	id: Uuid,
 }
 crate::native_record!(PendingAttempt { id });
+
+struct AppendCursor {
+	last_seq: i64,
+}
+crate::native_record!(AppendCursor { last_seq });
 
 struct OrphanedRun {
 	id: Uuid,
@@ -495,14 +504,23 @@ pub(crate) async fn append(
 	attempt: InferenceAttemptId,
 	batch: &[InferenceProgress],
 ) -> Result<()> {
-	let pending = lock_order::queries::query_all_as::<PendingAttempt>(
+	// The caller already fenced the Run. Its sequence cannot advance while
+	// we lock the pending attempt, whose presence guarantees a non-null MAX.
+	// orm-query-exception: Project the Run-wide maximum under the attempt row lock.
+	let last_seq = Query::select()
+		.expr(Func::max(Expr::col("last_seq").into()))
+		.from(Alias::new(InferenceAttempt::table_name()))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.to_owned();
+	let pending = lock_order::queries::query_all_as::<AppendCursor>(
 		&mut *tx,
 		LockResource::InferenceAttempts,
 		vec![LockKey::Uuid(attempt.0)],
 		LockMode::Update,
 		None,
+		// orm-query-exception: Lock the pending attempt and read the sequence in one statement.
 		Query::select()
-			.column(Alias::new("id"))
+			.expr_as(Expr::subquery(last_seq), Alias::new("last_seq"))
 			.from(Alias::new(InferenceAttempt::table_name()))
 			.and_where(Expr::col("id").eq(Expr::value(attempt.0)))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
@@ -511,14 +529,18 @@ pub(crate) async fn append(
 		None,
 	)
 	.await?;
-	if pending.is_empty() {
+	let Some(cursor) = pending.first() else {
 		return Err(Error::Conflict("inference attempt is not pending".into()));
-	}
+	};
 	let items = bounded(batch);
 	if items.is_empty() {
 		return Ok(());
 	}
-	let mut seq = next_seq(tx, run).await?;
+	let mut seq = match cursor.last_seq.checked_add(1) {
+		Some(next) => next,
+		// Preserve PostgreSQL's bigint overflow error only for a nonempty batch.
+		None => next_seq(tx, run).await?,
+	};
 	for (kind, item) in items {
 		insert_row(tx, run, seq, attempt.0, kind, item).await?;
 		seq += 1;
@@ -701,6 +723,27 @@ async fn fence(tx: &mut dyn TransactionExecutor, run: Uuid, token: Uuid) -> Resu
 	}
 }
 
+/// Patch only the admission proof and its rolling-upgrade capability. A
+/// previous worker may already have persisted the requirement during recovery.
+fn main_attempt_marker(attempt: InferenceAttemptId, included: i64) -> SimpleExpr {
+	let required = json!([aidash_domain::run_state::PersistedCapability::MainInference]);
+	SimpleExpr::CustomWithExpr(
+		concat!(
+			"jsonb_set(jsonb_set(pending, '{recovery}', ",
+			"COALESCE(NULLIF(pending->'recovery', 'null'::jsonb), '{}'::jsonb) ",
+			"|| jsonb_build_object('main_inference', ?::jsonb), true), ",
+			"'{requires}', CASE WHEN pending->'requires' @> ?::jsonb THEN pending->'requires' ",
+			"ELSE COALESCE(NULLIF(pending->'requires', 'null'::jsonb), '[]'::jsonb) || ?::jsonb END, true)"
+		)
+		.to_owned(),
+		vec![
+			Expr::value(json!([attempt.0, included])).into(),
+			Expr::value(required.clone()).into(),
+			Expr::value(required).into(),
+		],
+	)
+}
+
 impl crate::store::Store {
 	pub async fn start_inference(
 		&self,
@@ -708,6 +751,17 @@ impl crate::store::Store {
 		run: Uuid,
 		token: Uuid,
 		attempt: InferenceAttemptId,
+	) -> Result<()> {
+		self.start_inference_with_input(scope, run, token, attempt, None)
+			.await
+	}
+	pub(super) async fn start_inference_with_input(
+		&self,
+		scope: &TenancyScope,
+		run: Uuid,
+		token: Uuid,
+		attempt: InferenceAttemptId,
+		included_input_seq: Option<i64>,
 	) -> Result<()> {
 		let store = self.clone();
 		let scope = scope.clone();
@@ -717,6 +771,25 @@ impl crate::store::Store {
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
 						fence(tx.as_mut(), run, token).await?;
+						// A replacement worker can still identify the attempt after the
+						// progress sweeper closes it. Do not copy this field into the live
+						// worker's Run: its ordinary response save consumes it atomically.
+						if let Some(seq) = included_input_seq {
+							let marker = main_attempt_marker(attempt, seq);
+							lock_order::execute_update_for_mode(
+								tx.as_mut(),
+								LockResource::TaskExecutions,
+								vec![LockKey::Uuid(run)],
+								LockMode::NoKeyUpdate,
+								true,
+								|update| {
+									update
+										.value_expr(Alias::new("pending"), marker)
+										.and_where(Expr::col("id").eq(Expr::value(run)));
+								},
+							)
+							.await?;
+						}
 						start(tx.as_mut(), store.deployment.as_str(), run, token, attempt).await
 					})
 					.await
@@ -745,6 +818,14 @@ impl crate::store::Store {
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
+						// A closed attempt drops this append. PostgreSQL keeps a
+						// backend that waits for a lock until the wait ends, so
+						// the wait ends on the server too.
+						crate::database::authority_change::limit_locks(
+							tx.as_mut(),
+							PROGRESS_LOCK_WAIT,
+						)
+						.await?;
 						fence(tx.as_mut(), run, token).await?;
 						append(tx.as_mut(), run, attempt, &batch).await
 					})
@@ -827,23 +908,26 @@ impl crate::store::Store {
 	/// One bounded pass closing attempts no worker can finish. Returns the
 	/// number of attempts closed.
 	pub async fn close_orphaned_inference(&self) -> Result<usize> {
-		let store = self.clone();
-		let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
-		let closed = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-			Box::pin(async move {
-				store
-					.pool
-					.scoped_with(outside, &scope, async |tx| {
-						close_orphans(tx.as_mut(), store.deployment.as_str()).await
-					})
-					.await
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let store = self.clone();
+			let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
+			let closed = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							close_orphans(tx.as_mut(), store.deployment.as_str()).await
+						})
+						.await
+				})
 			})
-		})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?
+			.value?;
+			record_interruptions(&closed);
+			Ok(closed.len() + super::model_calls::recover_auxiliary(outside, self).await?)
+		}))
 		.await
-		.map_err(|_| Error::Conflict("node is draining".into()))?
-		.value?;
-		record_interruptions(&closed);
-		Ok(closed.len() + super::model_calls::recover_auxiliary(self).await?)
 	}
 
 	/// One bounded retention pass. Returns the number of attempts pruned.
@@ -865,23 +949,54 @@ impl crate::store::Store {
 
 	pub(crate) async fn inference_page(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: Uuid,
 		after: i64,
 		limit: u64,
 	) -> Result<Vec<ProgressRow>> {
-		page(self.pool.in_scope(scope), run, after, limit).await
+		page(self.pool.in_scope_with(outside, scope), run, after, limit).await
 	}
 
 	pub(crate) async fn inference_bounds(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: Uuid,
 	) -> Result<(Option<i64>, bool)> {
-		bounds(self.pool.in_scope(scope), run).await
+		bounds(self.pool.in_scope_with(outside, scope), run).await
 	}
 
-	pub(crate) async fn inference_run(&self, scope: &TenancyScope, run: Uuid) -> Result<RunTarget> {
-		target(self.pool.in_scope(scope), run).await
+	/// Poll only the pending attempt. The opening cursor still needs the latest first sequence.
+	pub(crate) async fn inference_pending(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		run: Uuid,
+	) -> Result<bool> {
+		// orm-query-exception: Project EXISTS on the tenancy-scoped native executor.
+		let pending = Query::select()
+			.expr(Expr::val(1))
+			.from(Alias::new(InferenceAttempt::table_name()))
+			.and_where(Expr::col("run_id").eq(Expr::cust("$1")))
+			.and_where(Expr::col("outcome").is_null())
+			.to_owned();
+		crate::database::native::query_scalar(
+			&Query::select()
+				.expr(Expr::exists(pending))
+				.to_string(PostgresQueryBuilder),
+		)
+		.bind(run)
+		.scalar_one(self.pool.in_scope_with(outside, scope))
+		.await
+	}
+
+	pub(crate) async fn inference_run(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		run: Uuid,
+	) -> Result<RunTarget> {
+		target(self.pool.in_scope_with(outside, scope), run).await
 	}
 }

@@ -3,6 +3,7 @@ use super::{
 	SandboxRepository,
 	execution::{ExecutionRepository, ExecutionScope},
 };
+use crate::ports::ScopeValue;
 use crate::{OutsideTx, Result, outside_tx::Within, ports::ModelProvider};
 use aidash_domain::{
 	model::ModelConfig,
@@ -14,7 +15,7 @@ use aidash_domain::{
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use uuid::Uuid;
 #[async_trait]
 pub trait AdmissionScope: ExecutionScope {
@@ -51,24 +52,17 @@ pub async fn with_admission<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = Arc::new(Mutex::new(None::<T>));
-	let slot_for_work = Arc::clone(&slot);
+	let result = ScopeValue::new("admission scope slot", "admission scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_admission(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("admission scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("admission scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("admission scope lost its value".into()))
+	result.take()
 }
 pub trait SandboxModels: Send + Sync {
 	fn provider(

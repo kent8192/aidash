@@ -4,21 +4,16 @@ use crate::{
 	ports::{bindings::ProviderCatalog, registry::CoreToolCatalog},
 	provider_access::KeylessAccess,
 };
-use aidash_domain::exposure::{
-	self, CapabilityIdentity, CapabilityKind, DeferredBudgets, ExposureState,
-};
-use aidash_domain::registry::rules::skill_instructions;
+use aidash_domain::exposure::{self, CapabilityIdentity, ExposureState};
 use aidash_domain::{
 	agent_plugin::McpServer,
 	configuration::validate_endpoint,
 	context::source::QueryPolicy,
+	exposure::ExposurePin,
 	keyless::Destination,
 	model::ModelConfig,
 	nodes::DeploymentId,
-	registry::{
-		AgentConfig, Entry,
-		bindings::{BindingOrigin, builtin_skills},
-	},
+	registry::{AgentConfig, Entry, execution_exposure},
 	tool::ToolConfig,
 };
 use serde_json::{Value, json};
@@ -73,6 +68,54 @@ pub(crate) fn check_registration_pins(entry: &Entry) -> Result<()> {
 						"{field} value {value} is invalid or retired. Allowed values: {}.",
 						allowed.join(", ")
 					)));
+				}
+			}
+			if let Some(value) = entry.config.get("exposure") {
+				if value.is_null() {
+					return Err(Error::ExposureRetired(
+						execution_exposure(None).unwrap_err(),
+					));
+				}
+				let pin: ExposurePin = serde_json::from_value(value.clone()).map_err(|_| {
+					Error::Invalid(format!(
+						"exposure value {value} is invalid or retired. Allowed values: deferred@1."
+					))
+				})?;
+				execution_exposure(Some(pin)).map_err(Error::ExposureRetired)?;
+			}
+			// Retired `capability_unload` and historical exposure tool declarations
+			// (1.0.0 pre-0138 and 1.1.0 ADR 0272 describe/load) are retained only for
+			// historical Run/Agent compatibility; new registrations must use current
+			// versions (ADR 0268, ADR 0272).
+			if let Some(bindings) = entry.config.get("bindings").and_then(Value::as_array) {
+				for binding in bindings {
+					let id = binding.pointer("/target/id").and_then(Value::as_str);
+					let version = binding.pointer("/target/version").and_then(Value::as_str);
+					if id == Some("aidash.capability_unload") {
+						return Err(Error::Invalid(
+							"aidash.capability_unload has been retired (ADR 0272)".into(),
+						));
+					}
+					if let Some(id) = id.filter(|id| {
+						matches!(
+							*id,
+							"aidash.capability_search"
+								| "aidash.capability_describe"
+								| "aidash.capability_load"
+								| "aidash.skill_asset_read"
+						)
+					}) {
+						let latest = match id {
+							"aidash.capability_describe" | "aidash.capability_load" => "1.2.0",
+							_ => "1.1.0",
+						};
+						if version.is_some_and(|v| v != latest) {
+							return Err(Error::Invalid(format!(
+								"{id}@{} has been retired for new Agents; use {latest} (ADR 0268, ADR 0272)",
+								version.unwrap()
+							)));
+						}
+					}
 				}
 			}
 			Ok(())
@@ -278,11 +321,6 @@ impl DefinitionValidation {
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
 		self.core_tools.pre_scratch_specifications()
 	}
-	pub fn digest_skill_node_specifications(
-		&self,
-	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
-		self.core_tools.digest_skill_specifications()
-	}
 	pub fn node_specifications(
 		&self,
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
@@ -423,6 +461,7 @@ impl DefinitionValidation {
 				m.validate_cache_mode()?;
 				m.validate_provider_route()?;
 				m.validate_wire_api()?;
+				m.validate_model_family()?;
 				m.validate_compaction_threshold()?;
 				if m.provider == "openrouter" {
 					aidash_domain::tool::provider_tools::reject_implicit_tools(&m.model_id)?;
@@ -463,8 +502,11 @@ impl DefinitionValidation {
 				)?;
 			}
 			"agent" => {
-				let input: aidash_domain::registry::bindings::AgentBindings =
-					serde_json::from_value(e.config.clone())?;
+				let input: aidash_domain::registry::bindings::AgentBindings = if stored {
+					aidash_domain::registry::bindings::AgentBindings::from_stored(e.config.clone())?
+				} else {
+					serde_json::from_value(e.config.clone())?
+				};
 				input.validate()?;
 				self.validate_plugin_servers(&input)?;
 			}
@@ -472,6 +514,12 @@ impl DefinitionValidation {
 				return Err(Error::Invalid(
 					"Tool registration requires a versioned Provider descriptor".into(),
 				));
+			}
+			"tool"
+				if stored && aidash_domain::registry::bindings::is_retired_capability_unload(e) =>
+			{
+				// Existing pre-0138 Tenant tool rows remain readable in storage (ADR 0272);
+				// new registration (`!stored`) and execution still refuse them.
 			}
 			"tool" => {
 				reject_deployment_secret(e.config.get("transport"))?;
@@ -616,6 +664,32 @@ impl DefinitionValidation {
 					));
 				}
 			}
+			ToolConfig::Script {
+				language,
+				source,
+				dependencies,
+				declared_effects,
+				data_flows,
+				replay,
+				input_schema,
+				output_schema,
+				examples,
+				bundled_app,
+				image: _,
+			} => {
+				let effects = aidash_domain::tool::script::validate_script_config(
+					*language,
+					source,
+					dependencies,
+					declared_effects,
+					*replay,
+					input_schema,
+					output_schema,
+					examples,
+					bundled_app.as_ref(),
+				)?;
+				aidash_domain::app_api::flows::validate_declared_flows(data_flows, &effects)?;
+			}
 		}
 		Ok(())
 	}
@@ -658,78 +732,25 @@ impl DefinitionValidation {
 			config.harness_contract,
 		)
 		.map_err(Error::ProjectionRetired)?;
-		if let Some(budgets) = config.exposure_policy().budgets() {
-			return self.deferred_headroom(
-				snapshot,
-				&config,
-				&model,
-				budgets,
-				private_context,
-				contract,
-				standing,
-			);
-		}
-		let mut fragments: Vec<(&str, String)> = vec![];
-		let mut specifications = vec![];
-		for binding in &snapshot.bindings {
-			if binding.excluded_reason.is_some() {
-				continue;
-			}
-			if binding.definition.kind == "skill" {
-				fragments.push((
-					"registry_skills",
-					format!(
-						"\nSkill {}@{}:\n{}",
-						binding.identity.id,
-						binding.identity.version,
-						if aidash_domain::registry::rules::is_release_skill(&binding.definition) {
-							crate::capabilities::skills::release_summary(&binding.definition)
-						} else {
-							skill_instructions(&binding.definition)?
-						}
-					),
-				));
-			} else if binding.definition.kind == "tool" {
-				let alias = binding
-					.alias
-					.as_deref()
-					.ok_or_else(|| Error::Invalid("Tool has no alias".into()))?;
-				let spec = crate::tools::plugin_specification(&binding.definition, alias);
-				specifications.push(spec);
-			}
-		}
-		let fragments = fragments
-			.iter()
-			.map(|(slot, text)| (*slot, text.as_str()))
-			.collect::<Vec<_>>();
-		let instructions = aidash_domain::harness_contract::system_text(
+		let _ = config.exposure_policy()?;
+		self.deferred_headroom(
+			snapshot,
+			&config,
+			&model,
+			private_context,
 			contract,
 			standing,
-			&config.instructions,
-			&fragments,
-			"",
-		);
-		aidash_domain::context::request_context_budget(
-			model.context_window,
-			&instructions,
-			&specifications,
-			private_context,
-			&registration_projection(),
-			aidash_domain::provider::InputFormat::for_model(&model),
 		)
-		.map_err(Into::into)
 	}
 
-	/// `deferred@1`: the request carries Mandatory exposure, eager tools and
-	/// eager Skill blocks, and may grow to the full exposure budgets. Every
-	/// single Discoverable capability must also fit its own budget.
+	/// `deferred@1`: the request carries Mandatory exposure, eager tools,
+	/// eager Skill blocks, and the initial unloaded capability index (ADR 0272).
 	#[allow(clippy::too_many_arguments)]
 	fn deferred_headroom(
 		&self,
 		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 		config: &AgentConfig,
 		model: &ModelConfig,
-		budgets: &DeferredBudgets,
 		private_context: &Value,
 		contract: aidash_domain::harness_contract::HarnessContract,
 		standing: &aidash_domain::standing_instructions::StandingInstructions,
@@ -755,31 +776,7 @@ impl DefinitionValidation {
 			.map(crate::capabilities::skills::attachment_skill)
 			.collect::<Result<Vec<_>>>()?;
 		let catalog = exposure::catalog(snapshot, &specifications, &attachments, None)?;
-		for capability in &catalog {
-			let (name, budget) = match capability.kind {
-				CapabilityKind::Tool => ("schema_bytes", budgets.schema_bytes),
-				CapabilityKind::Skill => ("skill_bytes", budgets.skill_bytes),
-			};
-			if capability.definition_bytes > budget {
-				if capability.kind == CapabilityKind::Skill
-					&& !capability.eager
-					&& let CapabilityIdentity::Registry(identity) = &capability.identity
-					&& builtin_skills::contains(&identity.id, &identity.version)
-					&& snapshot.bindings.iter().any(|binding| {
-						binding.identity == *identity && binding.origin == BindingOrigin::Default
-					}) {
-					// Release Skills remain discoverable. Loading charges the Agent's Skill budget.
-					continue;
-				}
-				return Err(Error::Invalid(format!(
-					"{} {} needs {} bytes, over the deferred@1 {name} budget of {budget} bytes",
-					capability.kind.as_str(),
-					capability.alias,
-					capability.definition_bytes,
-				)));
-			}
-		}
-		let selection = exposure::select(budgets, &catalog, &ExposureState::default())?;
+		let selection = exposure::select(&catalog, &ExposureState::default());
 		let mut fragments: Vec<(&str, String)> = vec![];
 		for alias in &selection.skills {
 			let capability = catalog
@@ -798,6 +795,9 @@ impl DefinitionValidation {
 				),
 			));
 		}
+		if !selection.index.is_empty() {
+			fragments.push(("capability_index", selection.index));
+		}
 		let fragments = fragments
 			.iter()
 			.map(|(slot, text)| (*slot, text.as_str()))
@@ -814,22 +814,15 @@ impl DefinitionValidation {
 			.filter(|(alias, _)| selection.tools.contains(alias))
 			.map(|(_, specification)| specification)
 			.collect::<Vec<_>>();
-		let reserve = budgets.metadata_bytes
-			+ budgets
-				.schema_bytes
-				.saturating_sub(selection.usage.schema_bytes)
-			+ budgets
-				.skill_bytes
-				.saturating_sub(selection.usage.skill_bytes);
-		let available = aidash_domain::context::request_context_budget(
+		aidash_domain::context::request_context_budget(
 			model.context_window,
 			&instructions,
 			&exposed,
 			private_context,
 			&registration_projection(),
 			aidash_domain::provider::InputFormat::for_model(model),
-		)?;
-		Ok(available.saturating_sub(reserve))
+		)
+		.map_err(Into::into)
 	}
 }
 

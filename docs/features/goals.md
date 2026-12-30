@@ -5,6 +5,19 @@ when requesting work in a Thread, when defining a Duty that starts Tasks, or
 when creating a child Task. An Agent can update a Goal it wrote by calling
 `task_delegate` with just the child Task's `task_id` and the new `goal`.
 
+Set the Goal before preparing a Remote Grant. Preparation and admission
+alone allow an edit, which invalidates the old grant. The Home pins the Goal
+when it commits the execution binding before sending activation. A missing
+reply can hide a queued Run. If activation fails and the binding is still
+live, revoke the grant before changing or clearing the Goal.
+`PATCH /api/tasks/{id}/goal` returns 409 for such a change, and
+`task_delegate` reports `remote_goal_pinned` to the parent Agent. Older workers receive
+a definite generic `target_refused` tool result. Upgraded workers recognize
+the specific Goal conflict from the Home's tool refusal code. Sending the
+same Goal leaves the Task revision and edit history unchanged. An eligible
+failed Task can still resume with a rewritten Goal after the usual authority
+and settlement checks.
+
 Aidash asks a separate model to judge the Goal whenever the working Agent
 stops with a final answer and its outstanding waits have settled. The judge
 sees the Goal and the transcript after compaction. A Task without a Goal

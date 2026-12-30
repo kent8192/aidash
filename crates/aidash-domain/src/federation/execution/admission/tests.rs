@@ -243,6 +243,13 @@ fn activation_carries_a_context_pause_reason_only_when_present() {
 		wait_resolver: None,
 		intervention: None,
 	};
+	assert!(activation.requires_attention());
+	activation.phase = RemoteExecutionPhase::Completed;
+	assert!(!activation.requires_attention());
+	activation.phase = RemoteExecutionPhase::Thinking;
+	activation.control = RemoteExecutionControlState::Cancelled;
+	assert!(!activation.requires_attention());
+	activation.control = RemoteExecutionControlState::Paused;
 	// Peers without the field keep their exact wire shape.
 	let legacy = serde_json::to_value(&activation).unwrap();
 	assert!(legacy.get("context_reason").is_none());
@@ -423,6 +430,33 @@ fn activation_carries_summary_exhaustion_alongside_context_reason() {
 	assert_eq!(decoded.summary_exhaustion, Some(exhaustion));
 }
 
+#[test]
+fn a_receiver_safety_stop_cannot_be_replaced_or_lifted_from_home() {
+	for action in [
+		RemoteExecutionControl::Pause,
+		RemoteExecutionControl::Resume,
+		RemoteExecutionControl::ResumeSettlement {
+			settlement_id: Uuid::nil(),
+			operation_id: Uuid::nil(),
+			acknowledged: Default::default(),
+			goal_rewritten: false,
+		},
+		RemoteExecutionControl::Recompact {
+			pause_id: Uuid::nil(),
+		},
+	] {
+		assert!(action.command().authorize(true).is_err());
+		assert!(action.command().authorize(false).is_ok());
+	}
+	assert!(HomeCommand::Decline.authorize(true).is_err());
+	assert!(
+		RemoteExecutionControl::Cancel
+			.command()
+			.authorize(true)
+			.is_ok()
+	);
+}
+
 fn legacy_activation(phase: &str, control: &str) -> Activation {
 	serde_json::from_value(json!({
 	"grant_id": Uuid::from_u128(1), "admission_id": Uuid::from_u128(2),
@@ -589,12 +623,4 @@ fn a_retained_protected_stop_never_overrides_a_stronger_resolver() {
 	});
 	run.intervention = Some(Kind::SafetyStop.summary(Uuid::from_u128(3), true));
 	assert_eq!(run.progress_owner(), ProgressOwner::HumanProtectedStop);
-}
-
-/// A failed Run goes on only through its settlement, which carries the checks
-/// (ADR 0253 Section 5.3). A completion message cannot name one.
-#[test]
-fn no_control_resumes_a_run_by_its_completion_message() {
-	let old = serde_json::json!({"resume_goal":{"message_id":Uuid::from_u128(1)}});
-	assert!(serde_json::from_value::<RemoteExecutionControl>(old).is_err());
 }

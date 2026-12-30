@@ -20,13 +20,19 @@ use uuid::Uuid;
 pub trait SiteSignins: Send + Sync {
 	/// The merged storage state of every site the person is signed in to in
 	/// this Tenant, or `None` when there is none.
-	async fn load(&self, tenant: &str, person: &str) -> Result<Option<Value>>;
+	async fn load(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		person: &str,
+	) -> Result<Option<Value>>;
 	/// Saves what the browser holds now. `loaded` is what [`SiteSignins::load`]
 	/// returned when the browser started, so cookies the site removed since
 	/// then are removed; every other cookie is merged per (name, domain, path),
 	/// the newest first (D16).
 	async fn save(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		loaded: Option<&Value>,
@@ -189,31 +195,42 @@ impl Service {
 	/// Deletes the person's sign-in to one site.
 	pub async fn delete_domain(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		domain: &str,
 	) -> Result<Deletion> {
 		check(tenant, person)?;
 		let domain = model::parse_domain(domain)?;
-		self.delete_where(tenant, person, |row| row.domain == domain)
+		self.delete_where(outside, tenant, person, |row| row.domain == domain)
 			.await
 	}
 	/// Deletes every sign-in of one person: they left the Tenant, or an
 	/// administrator deleted them.
-	pub async fn delete_person(&self, tenant: &str, person: &str) -> Result<Deletion> {
+	pub async fn delete_person(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		person: &str,
+	) -> Result<Deletion> {
 		check(tenant, person)?;
-		self.delete_where(tenant, person, |_| true).await
+		self.delete_where(outside, tenant, person, |_| true).await
 	}
 	/// Deletes everyone's sign-ins in the Tenant.
-	pub async fn delete_tenant(&self, tenant: &str) -> Result<Deletion> {
+	pub async fn delete_tenant(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+	) -> Result<Deletion> {
 		let mut deleted = 0;
 		for person in self.repository.subjects(tenant).await? {
-			deleted += self.delete_person(tenant, &person).await?.deleted;
+			deleted += self.delete_person(outside, tenant, &person).await?.deleted;
 		}
 		Ok(Deletion { deleted })
 	}
 	async fn delete_where(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		which: impl Fn(&SiteSignin) -> bool,
@@ -233,7 +250,8 @@ impl Service {
 			self.repository
 				.mark_deleted_fenced(tenant, person, claim, &ids)
 				.await?;
-			self.finish_deletions_fenced(tenant, person, claim).await?;
+			self.finish_deletions_fenced(outside, tenant, person, claim)
+				.await?;
 			Ok(Deletion {
 				deleted: rows.len(),
 			})
@@ -245,6 +263,7 @@ impl Service {
 	/// repeating the deletion or the next save finishes it.
 	async fn finish_deletions_fenced(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		claim: Claim,
@@ -256,7 +275,7 @@ impl Service {
 			.into_iter()
 			.filter(deleted)
 		{
-			self.destroy_contents(&row.tenant, &row.secret_resource)
+			self.destroy_contents(outside, &row.tenant, &row.secret_resource)
 				.await?;
 			self.repository
 				.remove_fenced(tenant, person, claim, row.id)
@@ -264,21 +283,32 @@ impl Service {
 		}
 		Ok(())
 	}
-	async fn destroy_contents(&self, tenant: &str, resource: &str) -> Result<()> {
-		for version in self.store.versions(tenant, resource).await? {
-			self.store.destroy(tenant, &version).await?;
+	async fn destroy_contents(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<()> {
+		for version in self.store.versions(outside, tenant, resource).await? {
+			self.store.destroy(outside, tenant, &version).await?;
 		}
-		self.store.delete_emptied(tenant, resource).await
+		self.store.delete_emptied(outside, tenant, resource).await
 	}
 	/// The stored slice of one site, distinguishing read errors (which may
 	/// indicate a concurrent pin rotation) from corrupt payloads.
 	async fn read_slice_status(
 		&self,
+		outside: &mut crate::OutsideTx,
 		reader: &dyn KeyMaterialReader,
 		row: &SiteSignin,
 	) -> ReadSlice {
 		let Ok(value) = reader
-			.read(&row.tenant, &row.secret_resource, &row.pinned_version)
+			.read(
+				outside,
+				&row.tenant,
+				&row.secret_resource,
+				&row.pinned_version,
+			)
 			.await
 		else {
 			return ReadSlice::ReadError;
@@ -295,6 +325,7 @@ impl Service {
 	/// remembers. A failure leaves stale versions for the next save.
 	async fn drop_unpinned_versions(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		claim: Claim,
@@ -307,19 +338,19 @@ impl Service {
 			// even if the claim expires and another save commits meanwhile.
 			let mut listed = Vec::with_capacity(moved.len());
 			for resource in moved {
-				let versions = self.store.versions(tenant, &resource).await?;
+				let versions = self.store.versions(outside, tenant, &resource).await?;
 				listed.push((resource, versions));
 			}
 			let rows = self.repository.list_fenced(tenant, person, claim).await?;
 			for (resource, versions) in &listed {
 				match rows.iter().find(|row| &row.secret_resource == resource) {
 					Some(row) if !deleted(row) => {
-						self.drop_old_versions(tenant, versions, &row.pinned_version)
+						self.drop_old_versions(outside, tenant, versions, &row.pinned_version)
 							.await;
 					}
 					// The save that made the resource was refused, or the row was
 					// deleted meanwhile.
-					Some(_) | None => self.destroy_contents(tenant, resource).await?,
+					Some(_) | None => self.destroy_contents(outside, tenant, resource).await?,
 				}
 			}
 			Result::Ok(())
@@ -332,11 +363,17 @@ impl Service {
 	/// Destroys every listed version but the pinned one. `listed` was read before
 	/// the pin (see [`Self::drop_unpinned_versions`]); a version written later is
 	/// not touched. A failure leaves a stale version for the next save.
-	async fn drop_old_versions(&self, tenant: &str, listed: &[String], keep: &str) {
+	async fn drop_old_versions(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		listed: &[String],
+		keep: &str,
+	) {
 		let result = async {
 			for version in listed {
 				if version != keep {
-					self.store.destroy(tenant, version).await?;
+					self.store.destroy(outside, tenant, version).await?;
 				}
 			}
 			Result::Ok(())
@@ -350,7 +387,12 @@ impl Service {
 
 #[async_trait]
 impl SiteSignins for Service {
-	async fn load(&self, tenant: &str, person: &str) -> Result<Option<Value>> {
+	async fn load(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		person: &str,
+	) -> Result<Option<Value>> {
 		check(tenant, person)?;
 		let Some(reader) = &self.reader else {
 			return Ok(None);
@@ -372,7 +414,7 @@ impl SiteSignins for Service {
 				if slices.contains_key(&row.id) {
 					continue;
 				}
-				match self.read_slice_status(reader.as_ref(), row).await {
+				match self.read_slice_status(outside, reader.as_ref(), row).await {
 					ReadSlice::Ok(slice) => {
 						slices.insert(row.id, slice);
 					}
@@ -416,6 +458,7 @@ impl SiteSignins for Service {
 
 	async fn save(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		loaded: Option<&Value>,
@@ -442,7 +485,7 @@ impl SiteSignins for Service {
 				// A site whose contents cannot be destroyed now is skipped below;
 				// the others are still saved.
 				if self
-					.finish_deletions_fenced(tenant, person, claim)
+					.finish_deletions_fenced(outside, tenant, person, claim)
 					.await
 					.is_err()
 				{
@@ -467,17 +510,19 @@ impl SiteSignins for Service {
 					continue;
 				}
 				let saved = match row {
-					Some(row) => match self.read_slice_status(reader.as_ref(), row).await {
-						ReadSlice::Ok(state) => state,
-						ReadSlice::ParseError => {
-							tracing::warn!("a Saved Site Sign-in cannot be parsed");
-							StorageState::default()
+					Some(row) => {
+						match self.read_slice_status(outside, reader.as_ref(), row).await {
+							ReadSlice::Ok(state) => state,
+							ReadSlice::ParseError => {
+								tracing::warn!("a Saved Site Sign-in cannot be parsed");
+								StorageState::default()
+							}
+							ReadSlice::ReadError => {
+								tracing::warn!("a Saved Site Sign-in cannot be read");
+								StorageState::default()
+							}
 						}
-						ReadSlice::ReadError => {
-							tracing::warn!("a Saved Site Sign-in cannot be read");
-							StorageState::default()
-						}
-					},
+					}
 					None => StorageState::default(),
 				};
 				let merged = model::merge(
@@ -521,12 +566,12 @@ impl SiteSignins for Service {
 					};
 					moved.push(resource.clone());
 					if row.is_none() {
-						self.store.create_site_signin(tenant, id).await?;
+						self.store.create_site_signin(outside, tenant, id).await?;
 					}
 					let size = encoded.len() as i64;
 					let pinned = self
 						.store
-						.add_version(tenant, &resource, &SecretString::from(encoded))
+						.add_version(outside, tenant, &resource, &SecretString::from(encoded))
 						.await?;
 					self.repository
 						.upsert_fenced(
@@ -550,13 +595,13 @@ impl SiteSignins for Service {
 			}
 			.await;
 			if !moved.is_empty() {
-				self.drop_unpinned_versions(tenant, person, claim, moved)
+				self.drop_unpinned_versions(outside, tenant, person, claim, moved)
 					.await;
 			}
 			// The rows decide, also when the commit was not answered.
 			if removed
 				&& self
-					.finish_deletions_fenced(tenant, person, claim)
+					.finish_deletions_fenced(outside, tenant, person, claim)
 					.await
 					.is_err()
 			{

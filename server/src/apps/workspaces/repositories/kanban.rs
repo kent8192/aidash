@@ -66,14 +66,14 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 				if !access.allowed(row.id, "thread.read").await? {
 					continue;
 				}
-				if let Some(card) = card(access, row, Some(cutoff)).await?
-					&& card.column == column
+				if let Some(placed) = card(access, row, Some(cutoff)).await?
+					&& placed.card.column == column
 				{
 					if page.cards.len() == CARD_WINDOW {
 						page.next_cursor = page.cards.last().map(|card| card.number);
 						break 'scan;
 					}
-					page.cards.push(card);
+					page.cards.push(placed.into_tile(access).await?);
 				}
 			}
 			if !more {
@@ -190,8 +190,8 @@ pub(crate) async fn card_columns(
 		if !access.allowed(row.id, "thread.read").await? {
 			continue;
 		}
-		if let Some(card) = card(access, row, None).await? {
-			out.insert(card.thread_id, card.column);
+		if let Some(root) = visible_root(access, row.id).await? {
+			out.insert(row.id, classify(access, &row, &root).await?.column);
 		}
 	}
 	Ok(out)
@@ -230,12 +230,12 @@ pub(crate) async fn space_cards(
 				continue;
 			}
 			let duty = row.duty_id;
-			if let Some(card) = card(access, row, None).await? {
+			if let Some(placed) = card(access, row, None).await? {
 				if cards.len() == CARD_WINDOW {
 					let next = cards.last().map(|(card, _): &(Card, _)| card.number);
 					return Ok((cards, next));
 				}
-				cards.push((card, duty));
+				cards.push((placed.into_tile(access).await?, duty));
 			}
 		}
 		if !more {
@@ -266,10 +266,7 @@ pub(crate) async fn space_card_total(
 		if !access.allowed(id, "thread.read").await? {
 			continue;
 		}
-		let Some(root) = super::conducted::latest_root(access, id).await? else {
-			continue;
-		};
-		if access.task_visible(&root).await? {
+		if visible_root(access, id).await?.is_some() {
 			total += 1;
 		}
 	}
@@ -281,9 +278,13 @@ async fn push_duty_card(access: &mut Access, board: &mut Board, row: Candidate) 
 		return Ok(false);
 	};
 	if access.allowed(row.id, "thread.read").await?
-		&& let Some(card) = card(access, row, Some(DateTime::<Utc>::MIN_UTC)).await?
+		&& let Some(placed) = card(access, row, Some(DateTime::<Utc>::MIN_UTC)).await?
 	{
-		board.duty_stacks.entry(duty).or_default().push(card);
+		board
+			.duty_stacks
+			.entry(duty)
+			.or_default()
+			.push(placed.into_tile(access).await?);
 		return Ok(true);
 	}
 	Ok(false)
@@ -416,6 +417,24 @@ pub(crate) fn last_write(
 	.into()
 }
 
+fn open_review(card: reinhardt::query::SimpleExpr) -> reinhardt::query::SimpleExpr {
+	Expr::exists(
+		Query::select()
+			.expr(Expr::value(1))
+			.from_as("execution_completion_reviews", Alias::new("review"))
+			.inner_join(
+				"task_executions",
+				Expr::col(("task_executions", "id")).equals(("review", "run_id")),
+			)
+			.and_where(Expr::col(("review", "thread_id")).eq(card))
+			.and_where(Expr::col(("review", "status")).is_in(super::outcome::OPEN))
+			.and_where(Expr::col(("task_executions", "phase")).eq("WAITING"))
+			.and_where(Expr::col(("task_executions", "control")).ne("CANCELLED"))
+			.to_owned(),
+	)
+	.into()
+}
+
 /// Whether an unanswered question or a pending approval anywhere in the Card
 /// of `card` still waits on a person who can act. A question whose Run no
 /// longer waits for it and that names no participant is owed by nobody, so it
@@ -425,36 +444,37 @@ pub(crate) fn waits_on_person(
 ) -> reinhardt::query::SimpleExpr {
 	let card = card.into();
 	let request = Alias::new("human_requests");
-	Expr::exists(
-		Query::select()
-			.expr(Expr::value(1))
-			.from(request.clone())
-			.and_where(Expr::col("thread_id").in_subquery(card_threads(card.clone())))
-			.and_where(Expr::col("response").is_null())
-			.and_where(
-				Expr::col((request.clone(), Alias::new("participant_recipient")))
-					.is_not_null()
-					.or(Expr::exists(
-						Query::select()
-							.expr(Expr::value(1))
-							.from(Alias::new("task_executions"))
-							.and_where(
-								Expr::col("pending_human_request_id")
-									.eq(Expr::col((request, Alias::new("id")))),
-							)
-							.to_owned(),
-					)),
-			)
-			.to_owned(),
-	)
-	.or(Expr::exists(
-		Query::select()
-			.expr(Expr::value(1))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("thread_id").in_subquery(card_threads(card)))
-			.and_where(approval_wait())
-			.to_owned(),
-	))
+	open_review(card.clone())
+		.or(Expr::exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from(request.clone())
+				.and_where(Expr::col("thread_id").in_subquery(card_threads(card.clone())))
+				.and_where(Expr::col("response").is_null())
+				.and_where(
+					Expr::col((request.clone(), Alias::new("participant_recipient")))
+						.is_not_null()
+						.or(Expr::exists(
+							Query::select()
+								.expr(Expr::value(1))
+								.from(Alias::new("task_executions"))
+								.and_where(
+									Expr::col("pending_human_request_id")
+										.eq(Expr::col((request, Alias::new("id")))),
+								)
+								.to_owned(),
+						)),
+				)
+				.to_owned(),
+		))
+		.or(Expr::exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("thread_id").in_subquery(card_threads(card)))
+				.and_where(approval_wait())
+				.to_owned(),
+		))
 }
 
 pub(super) fn approval_wait() -> reinhardt::query::SimpleExpr {
@@ -527,6 +547,7 @@ fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
 			.or(has_intervention())
 			.and(ended.not()),
 		Column::YourTurn => has_intervention()
+			.or(open_review(Expr::col(thread_id.clone()).into()))
 			.or(Expr::exists(
 				Query::select()
 					.expr(Expr::value(1))
@@ -670,23 +691,34 @@ async fn progress(
 	Ok((summaries, blocked, can_act))
 }
 
+async fn visible_root(access: &mut Access, thread: Uuid) -> Result<Option<Task>> {
+	let Some(root) = super::conducted::latest_root(access, thread).await? else {
+		return Ok(None);
+	};
+	Ok(access.task_visible(&root).await?.then_some(root))
+}
+
 async fn card(
 	access: &mut Access,
 	row: Candidate,
 	cutoff: Option<DateTime<Utc>>,
-) -> Result<Option<Card>> {
-	let Some(root) = super::conducted::latest_root(access, row.id).await? else {
+) -> Result<Option<Placed>> {
+	let Some(root) = visible_root(access, row.id).await? else {
 		return Ok(None);
 	};
-	if !access.task_visible(&root).await? {
-		return Ok(None);
-	}
 	let ended = ended_at(access, undated(&row, &root).into_iter().collect())
 		.await?
 		.remove(&root.id);
-	Ok(place(access, row, root, ended, cutoff)
-		.await?
-		.map(|placed| placed.card))
+	place(access, row, root, ended, cutoff).await
+}
+
+impl Placed {
+	/// Compute badges only after a column has admitted this row. Reports and
+	/// column-only callers never need a Budget or Drive read.
+	async fn into_tile(mut self, access: &mut Access) -> Result<Card> {
+		super::outcome::badges(access, &self.root, &self.work, &mut self.card).await?;
+		Ok(self.card)
+	}
 }
 
 /// A Card in its column, with the work the viewer can read in it.
@@ -752,40 +784,24 @@ pub(super) async fn ended_at(
 	Ok(rows.into_iter().map(|row| (row.root, row.at)).collect())
 }
 
-/// Place a Card whose Thread and Root the caller has checked. `ended` is what
-/// [`ended_at`] knows of it. `None` means the Card ended before `cutoff`, or that
-/// nothing says when it did.
-pub(super) async fn place(
-	access: &mut Access,
-	row: Candidate,
-	root: Task,
-	ended: Option<DateTime<Utc>>,
-	cutoff: Option<DateTime<Utc>>,
-) -> Result<Option<Placed>> {
-	let ending = Ending::from_root(root.status);
-	let at = if !row.conducted && ending.is_some() {
-		ended
-	} else {
-		row.closed_at
-	};
-	// The Scratch Space list (no cutoff) shows a closed Card until it is
-	// archived, however old its closing is. The Kanban keeps hiding an ended
-	// Card it cannot date from its task events.
-	let at = if cutoff.is_none() {
-		at.or(row.closed_at)
-	} else {
-		at
-	};
-	if let Some(cutoff) = cutoff
-		&& ending.is_some()
-		&& at.is_none_or(|at| at < cutoff)
-	{
-		return Ok(None);
-	}
+/// The App API needs only the column. Full Cards also show the work that
+/// determined it, and reports keep the sources for that work.
+struct Classification {
+	column: Column,
+	root_paused: bool,
+	team: Option<Saved>,
+	work: CardWork,
+	waits: Waits,
+	sources: Sources,
+	interventions: Vec<aidash_domain::intervention::Summary>,
+	playbooks: Option<aidash_domain::threads::playbooks::PlaybookView>,
+}
+
+async fn classify(access: &mut Access, row: &Candidate, root: &Task) -> Result<Classification> {
 	let playbooks = crate::apps::identity::services::execution::conductor::plan::playbooks(
 		access,
 		row.id,
-		ending.is_none(),
+		Ending::from_root(root.status).is_none(),
 	)
 	.await?;
 	let team = if row.has_team {
@@ -796,16 +812,18 @@ pub(super) async fn place(
 	let work = CardWork::read(
 		access,
 		row.id,
-		&root,
+		root,
 		team.as_ref().and_then(|team| team.subnode).map(|id| id.0),
 	)
 	.await?;
-	let waits = Waits::read(access, &root, &work).await?;
-	let ids: HashSet<Uuid> = work.tasks.keys().copied().collect();
-	let mut counts = BTreeMap::new();
-	for task in work.tasks.values() {
-		*counts.entry(task.status.as_str().to_owned()).or_default() += 1;
+	let mut waits = Waits::read(access, root, &work).await?;
+	if super::outcome::awaiting_viewer(access, root).await? {
+		waits.actionable = true;
+		waits.tasks.insert(root.id);
+		waits.sources.owned = true;
+		waits.reason = Some(YourTurnReason::CompletionReview);
 	}
+	let ids: HashSet<Uuid> = work.tasks.keys().copied().collect();
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
@@ -842,6 +860,62 @@ pub(super) async fn place(
 		has_team: row.has_team || !interventions.is_empty(),
 	}
 	.column();
+	Ok(Classification {
+		column,
+		root_paused,
+		team,
+		work,
+		waits,
+		sources,
+		interventions,
+		playbooks,
+	})
+}
+
+/// Place a Card whose Thread and Root the caller has checked. `ended` is what
+/// [`ended_at`] knows of it. `None` means the Card ended before `cutoff`, or that
+/// nothing says when it did.
+pub(super) async fn place(
+	access: &mut Access,
+	row: Candidate,
+	root: Task,
+	ended: Option<DateTime<Utc>>,
+	cutoff: Option<DateTime<Utc>>,
+) -> Result<Option<Placed>> {
+	let ending = Ending::from_root(root.status);
+	let at = if !row.conducted && ending.is_some() {
+		ended
+	} else {
+		row.closed_at
+	};
+	// The Scratch Space list (no cutoff) shows a closed Card until it is
+	// archived, however old its closing is. The Kanban keeps hiding an ended
+	// Card it cannot date from its task events.
+	let at = if cutoff.is_none() {
+		at.or(row.closed_at)
+	} else {
+		at
+	};
+	if let Some(cutoff) = cutoff
+		&& ending.is_some()
+		&& at.is_none_or(|at| at < cutoff)
+	{
+		return Ok(None);
+	}
+	let Classification {
+		column,
+		root_paused,
+		team,
+		work,
+		waits,
+		sources,
+		interventions,
+		playbooks,
+	} = classify(access, &row, &root).await?;
+	let mut counts = BTreeMap::new();
+	for task in work.tasks.values() {
+		*counts.entry(task.status.as_str().to_owned()).or_default() += 1;
+	}
 	let sql = Query::select()
 		.column(Alias::new("created_at"))
 		.from(Alias::new("events"))
@@ -857,7 +931,7 @@ pub(super) async fn place(
 		&Query::select()
 			.column(Alias::new("reason"))
 			.from(Alias::new("execution_task_capacity_waits"))
-			.and_where(Expr::col("task_id").is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("task_id").is_in(work.tasks.keys().copied().map(Expr::value)))
 			.order_by(Alias::new("since"), reinhardt::query::Order::Asc)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
@@ -889,6 +963,7 @@ pub(super) async fn place(
 		.is_empty(),
 		None => false,
 	};
+	let same_family_judge = root_same_family_judge(&mut **access.tx, &root).await?;
 	let card = Card {
 		thread_id: row.id,
 		number: row.card_number,
@@ -912,6 +987,14 @@ pub(super) async fn place(
 		capacity_wait,
 		playbooks,
 		has_tainted_deliverables,
+		changed_file_count: None,
+		fold_status: None,
+		goal_verdict: None,
+		flow_spend_nanocredits: None,
+		budget_limit_nanocredits: None,
+		your_turn_reason: (column == Column::YourTurn)
+			.then(|| waits.reason.unwrap_or(YourTurnReason::Intervention)),
+		same_family_judge,
 	};
 	Ok(Some(Placed {
 		card,
@@ -922,6 +1005,32 @@ pub(super) async fn place(
 		waits,
 		sources,
 	}))
+}
+
+/// Whether the Root Task's latest/adopted Goal verdict used a same-family
+/// judge fallback (ADR 0270). `None` when no Goal verdict exists.
+async fn root_same_family_judge(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	root: &Task,
+) -> Result<Option<bool>> {
+	if root.status.is_terminal()
+		&& let Some(settlement) =
+			crate::apps::execution::repositories::settlement::latest_for_task_in(tx, root.id)
+				.await?
+	{
+		return Ok(settlement
+			.outcome()
+			.verdict_ref()
+			.map(|verdict| verdict.same_family_judge()));
+	}
+	let Some(goal) = root.goal.as_deref() else {
+		return Ok(None);
+	};
+	let verdicts = super::goals::detail(tx, root).await?.verdicts;
+	Ok(verdicts
+		.into_iter()
+		.rfind(|verdict| verdict.goal == goal)
+		.map(|verdict| verdict.same_family_judge))
 }
 
 /// A Card's last write, whether it waits on a person, its Root's failure time

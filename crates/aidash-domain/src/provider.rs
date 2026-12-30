@@ -265,6 +265,11 @@ pub struct ModelRequest {
 	/// Mark the end of `system` and the Stable Prefix (ADR 0019).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub cache_breakpoints: bool,
+	/// Explicit prompt-cache TTL when `cache_breakpoints` is true (ADR 0267).
+	/// Omitted (`None`) or `FiveMinutes` emits `{"type":"ephemeral"}` /
+	/// `{"mode":"explicit"}`; `OneHour` emits `"ttl":"1h"`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cache_ttl: Option<cache::ResolvedCacheTtl>,
 	/// The model may not call a tool this turn, though `tools` stays as the
 	/// Request Head has it: the wire says `tool_choice: "none"`. An in-history
 	/// Run sets it for media intake instead of clearing the tools (ADR 0188).
@@ -756,7 +761,17 @@ pub fn generated_file_media_type(path: &str, prefix: &[u8]) -> Option<&'static s
 
 /// A five-minute provider cache breakpoint, the provider default (ADR 0019).
 pub fn cache_control() -> Value {
-	json!({"type":"ephemeral"})
+	cache_control_for(None)
+}
+
+/// Provider cache breakpoint with optional explicit TTL (ADR 0267).
+/// Emits `{"type":"ephemeral","ttl":"1h"}` for one-hour TTL and
+/// `{"type":"ephemeral"}` for five-minute TTL / default.
+pub fn cache_control_for(ttl: Option<cache::ResolvedCacheTtl>) -> Value {
+	match ttl {
+		Some(cache::ResolvedCacheTtl::OneHour) => json!({"type":"ephemeral","ttl":"1h"}),
+		None | Some(cache::ResolvedCacheTtl::FiveMinutes) => json!({"type":"ephemeral"}),
+	}
 }
 
 /// Whether an encoded Chat body carries a cache breakpoint. The Responses
@@ -769,6 +784,23 @@ pub fn has_breakpoints(body: &Value) -> bool {
 		.filter_map(|message| message["content"].as_array())
 		.flatten()
 		.any(|part| part.get("cache_control").is_some())
+}
+
+/// Whether any Chat `cache_control` breakpoint in `body` declares the
+/// extended one-hour TTL (`"1h"`) (ADR 0267).
+pub fn has_extended_cache_ttl(body: &Value) -> bool {
+	body["messages"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|message| message["content"].as_array())
+		.flatten()
+		.any(|part| {
+			part.get("cache_control")
+				.and_then(|marker| marker.get("ttl"))
+				.and_then(Value::as_str)
+				== Some("1h")
+		})
 }
 
 impl ModelRequest {
@@ -841,18 +873,19 @@ impl ModelRequest {
 	) -> Value {
 		let breakpoints = breakpoints && self.context.caches();
 		let system = if breakpoints {
-			json!([{"type":"text","text":self.instructions,"cache_control":cache_control()}])
+			json!([{"type":"text","text":self.instructions,"cache_control":cache_control_for(self.cache_ttl)}])
 		} else {
 			json!(self.instructions)
 		};
 		let mut messages = vec![json!({"role":"system","content":system})];
 		match &self.context {
 			ModelContext::Native(native) => {
-				messages.extend(native.chat_messages(
+				messages.extend(native.chat_messages_with_ttl(
 					parts,
 					&self.media_anchors,
 					breakpoints,
 					inline_tool_media,
+					self.cache_ttl,
 				));
 			}
 			ModelContext::Sampling(sample) => {
@@ -910,6 +943,11 @@ impl ModelRequest {
 		if self.cache_breakpoints && !self.context.caches() {
 			return Err(Error::Invalid(
 				"cache breakpoints require a Run step request".into(),
+			));
+		}
+		if self.cache_ttl.is_some() && !self.cache_breakpoints {
+			return Err(Error::Invalid(
+				"cache TTL requires cache breakpoints".into(),
 			));
 		}
 		if let ModelContext::Native(native) = &self.context {
@@ -972,6 +1010,9 @@ impl ModelRequest {
 		}
 		if let Some(scope) = &self.cache_scope {
 			obj.field_json("cache_scope", scope)?;
+		}
+		if let Some(ttl) = self.cache_ttl {
+			obj.field_json("cache_ttl", &ttl)?;
 		}
 		obj.field_with("context", |w| self.context.write_canonical_json(w))?;
 		if self.in_history_exposure {

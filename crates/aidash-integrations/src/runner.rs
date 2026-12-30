@@ -10,6 +10,7 @@ use aidash_application::{
 		runner::RunnerTransport,
 	},
 };
+use aidash_runner_protocol::app_pod;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -26,16 +27,38 @@ pub struct RunnerHttp {
 	pub tls: RunnerTls,
 }
 const MAX_RUNNER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-fn request_timeout(path: &str) -> Duration {
+fn request_timeout(path: &str, body: Option<&Value>) -> Duration {
+	use aidash_domain::capabilities::extraction::{BUDGET_MARGIN_SECONDS, DOCUMENT_START_SECONDS};
+
+	// A submission can run the entire operation before replying. Match the
+	// isolated Pod lifetime, including startup and output collection (#2198).
+	if (path == "/v2/document-jobs"
+		|| (path.starts_with("/v2/journal-eval/sessions/") && path.ends_with("/query")))
+		&& let Some(body) = body
+		&& body["chunk"].is_object()
+		&& let Some(seconds) = body["seconds"].as_u64().and_then(|s| u32::try_from(s).ok())
+	{
+		return Duration::from_secs(
+			u64::from(seconds) + DOCUMENT_START_SECONDS + 4 * BUDGET_MARGIN_SECONDS,
+		);
+	}
 	Duration::from_secs(if path.starts_with("/v2/pods/") {
 		1900
 	} else if path.starts_with("/v2/") {
 		30
 	} else if matches!(path, "/v3/task-pool/reconcile" | "/v3/task-pods/expand") {
 		60
+	} else if path == app_pod::TOOL_PATH
+		|| (path.starts_with(app_pod::APP_PODS_PATH) && path.ends_with("/package"))
+	{
+		u64::from(app_pod::TOOL_SECONDS) + 20
 	} else {
 		10
 	})
+}
+enum Body<'a> {
+	Json(&'a Value),
+	Archive(Arc<[u8]>),
 }
 impl RunnerHttp {
 	async fn raw_request(
@@ -43,11 +66,15 @@ impl RunnerHttp {
 		outside: &mut aidash_application::OutsideTx,
 		method: &str,
 		path: &str,
-		body: Option<&Value>,
+		body: Option<Body<'_>>,
 		trace: Option<&crate::telemetry::TraceParent>,
 	) -> Result<(reqwest::StatusCode, Value)> {
 		let client = self.tls.client(&self.endpoint).await?;
-		let timeout = request_timeout(path);
+		let json_body = match &body {
+			Some(Body::Json(value)) => Some(*value),
+			_ => None,
+		};
+		let timeout = request_timeout(path, json_body);
 		let method = reqwest::Method::from_bytes(method.as_bytes())
 			.map_err(|_| Error::Invalid("invalid runner method".into()))?;
 		let mut request = client
@@ -59,9 +86,11 @@ impl RunnerHttp {
 		if let Some(trace) = trace {
 			request = request.header("traceparent", &trace.header);
 		}
-		if let Some(body) = body {
-			request = request.json(body);
-		}
+		request = match body {
+			Some(Body::Json(body)) => request.json(body),
+			Some(Body::Archive(body)) => request.body(bytes::Bytes::from_owner(body)),
+			None => request,
+		};
 		outside
 			.exclusive(async || {
 				let response = request.send().await.map_err(crate::http_error)?;
@@ -140,9 +169,18 @@ impl RunnerTransport for RunnerHttp {
 		}
 		let trace = crate::telemetry::traceparent();
 		let (status, value) = self
-			.raw_request(outside, method, path, body, trace.as_ref())
+			.raw_request(outside, method, path, body.map(Body::Json), trace.as_ref())
 			.await?;
 		if status.is_success() {
+			// "absent" is a local observation derived only from a typed refusal
+			// (ADR 0237). A successful Document reply cannot prove loss.
+			if value["status"] == "absent" && path.starts_with("/v2/document-jobs") {
+				return Err(Error::upstream(
+					Service::Runner,
+					"call Runner",
+					"Document reply claims absence without operation_not_found",
+				));
+			}
 			return Ok(value);
 		}
 		let refused = refusal(path, status.as_u16(), &value, trace);
@@ -154,6 +192,7 @@ impl RunnerTransport for RunnerHttp {
 		Err(refused)
 	}
 }
+mod app_pods;
 mod execution_pod;
 pub use aidash_runner_protocol::task::{
 	ThreadWipePrecondition, ThreadWipeProbe, ThreadWipeStatus, VolumePresence,

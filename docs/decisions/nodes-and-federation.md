@@ -422,7 +422,7 @@ Retained audit creates no read authority. Issue #301's P15 decision closes ordin
 
 `tenants::create` (`server/src/apps/identity/repositories/tenants.rs:188-247`) calls a new `nodes::create_default(tx, &name, creator)` right after `insert_root` (`:196`) and before the policy is written. `create_default` draws a `NodeName` from a random UUID's bytes, inserts `node_names` and `nodes` with `label = "Default"`, `is_default = true` and the creator's kind and identity, and retries up to 8 times on a name collision like `insert_root` (`:137-183`). Personal Tenants go through the same `create` (`server/src/apps/identity/repositories/personal_tenant.rs:107`), and so do Deployment Administrator-created Tenants (`server/src/apps/identity/services/tenants.rs:166,233`).
 
-The test fixtures that insert root rows without `tenants::create` call `create_default` too. They are `tenant_root` (`server/src/apps/execution/tests/support/tenant_roots.rs:7`), `tenant_root_in` (`:16`) and `tenant_scope` (`:46`). Each returns or exposes the default Node's `NodeAddress`, and tests that today use `store.node_id` as a Run's home use that address.
+The test fixtures that insert root rows without `tenants::create` call `create_default` too. They are `tenant_root` (`crates/aidash-server-test-support/src/tenant_roots.rs`), `tenant_root_in` and `tenant_scope`. Each returns or exposes the default Node's `NodeAddress`, and tests that today use `store.node_id` as a Run's home use that address.
 
 ### 5.2 `node.create` and "Nodes per Tenant"
 

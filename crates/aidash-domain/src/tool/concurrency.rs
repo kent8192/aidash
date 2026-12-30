@@ -2,10 +2,7 @@
 //! declarations: independence is never inferred from a read-only effect, replay
 //! safety or model-supplied arguments alone.
 use super::{Continuation, ToolBehavior, ToolEffect};
-use crate::capabilities::{
-	files::{FileRead, FileSearch, Representation},
-	skills::{SkillList, SkillLoadCall},
-};
+use crate::capabilities::files::{FileRead, FileSearch, Representation};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -116,14 +113,6 @@ impl ConcurrentCall {
 /// status and revisions. File metadata can exceed it. The planner uses it only
 /// to choose concurrency; adopted results are charged at their actual size.
 pub const RESULT_ENVELOPE_BYTES: usize = 2048;
-/// Serialized Skill metadata: bounded name, description, license, origin and identity.
-pub const SKILL_METADATA_BYTES: usize = 8704;
-/// One `skill_load` inventory entry: a bounded relative path, digest and size.
-pub const SKILL_INVENTORY_ENTRY_BYTES: usize = 512;
-/// The Skill package limits enforced at import and pinning.
-pub const SKILL_INSTRUCTION_BYTES: usize = 65536;
-pub const SKILL_PACKAGE_FILES: usize = 64;
-pub const SKILL_PAGE_LIMIT: usize = 16;
 
 /// The Node's lowered content ceilings for core read results.
 #[derive(Clone, Copy, Debug)]
@@ -153,9 +142,15 @@ pub fn scratch_file_read(operation: &str, input: &Value) -> bool {
 	}
 }
 
-/// File tools that may wait on Runner I/O.
+/// File and process tools that may wait on Runner I/O. Each caller releases the
+/// Run's authority around the Runner call, so a tool missing here never reaches
+/// the Execution Pod.
 pub fn pod_file_call(operation: &str, input: &Value) -> bool {
-	scratch_file_read(operation, input) || operation == "apply_patch"
+	scratch_file_read(operation, input)
+		|| matches!(
+			operation,
+			"apply_patch" | "process_list" | "process_log" | "process_stop"
+		)
 }
 
 /// Derive claims and output bounds for core operations from validated
@@ -214,38 +209,12 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 				output: OutputKind::Json,
 			})
 		}
-		"skill_list" => {
-			let list = SkillList::deserialize(input).ok()?;
-			let entries = list.limit.unwrap_or(SKILL_PAGE_LIMIT).min(SKILL_PAGE_LIMIT);
-			Some(ConcurrentCall {
-				claims: vec![ResourceClaim::shared(Resource::PinnedSkills)],
-				output_bytes: entries * SKILL_METADATA_BYTES,
-				output: OutputKind::Text,
-			})
-		}
-		"skill_load" => {
-			SkillLoadCall::deserialize(input).ok()?;
-			// Loading rewrites the pinned record's loaded markers, and its
-			// transaction locks the Working Area row exclusively, so it also
-			// excludes file reads of the same Run.
-			Some(ConcurrentCall {
-				claims: vec![
-					ResourceClaim::exclusive(Resource::WorkingArea),
-					ResourceClaim::exclusive(Resource::PinnedSkills),
-				],
-				output_bytes: SKILL_INSTRUCTION_BYTES
-					+ SKILL_METADATA_BYTES
-					+ SKILL_PACKAGE_FILES * SKILL_INVENTORY_ENTRY_BYTES,
-				output: OutputKind::Text,
-			})
-		}
 		_ => None,
 	}
 }
 
 /// Whether a core read only shares the resources it touches, so its
-/// transaction may take shared row locks. Calls that rewrite a resource
-/// (`skill_load`) or never batch keep exclusive locks.
+/// transaction may take shared row locks.
 pub fn shares_every_resource(operation: &str, input: &Value) -> bool {
 	let ceilings = ReadCeilings {
 		read_bytes: 0,

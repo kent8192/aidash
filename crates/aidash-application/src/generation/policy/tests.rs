@@ -27,7 +27,7 @@ fn spec() -> Spec {
 	serde_json::from_value(json!({
         "enabled": true,
         "template": {"id":"template", "version":"1.0.0", "kind":"agent", "name":{"en":"Template"}, "description":{"en":""},
-            "config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"instructions":"Do useful work."}},
+            "config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"Do useful work."}},
         "permissions":{"roles":["role"], "groups":["group"], "attributes":{"team":"research"}},
         "limits":{"max_agents":5, "max_concurrent":2, "max_depth":2, "lifetime_seconds":600},
         "approval_required":true
@@ -177,7 +177,7 @@ impl GenerationPolicies for Repository {
 	fn principal(&self) -> &Principal {
 		&self.principal
 	}
-	async fn ids(&self, tenant: &str) -> Result<Vec<String>> {
+	async fn ids(&self, _outside: &mut crate::OutsideTx, tenant: &str) -> Result<Vec<String>> {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push(format!("ids:{tenant}"));
 		Ok(state.persisted.keys().cloned().collect())
@@ -392,7 +392,7 @@ async fn authorized_subject_update_commits_policy_and_history_with_trusted_actor
 	assert_eq!(state.persisted["policy"].revision, 1);
 	assert_eq!(
 		state.history,
-		vec![("policy".into(), 1, json!(spec), "alice".into())]
+		vec![("policy".into(), 1, json!(result.spec), "alice".into())]
 	);
 	assert_eq!(
 		(state.commits, state.rollbacks, state.active_scopes),
@@ -894,4 +894,55 @@ async fn a_template_naming_a_shared_plugin_server_secret_needs_secret_use(
 	let state = repo.state.lock().unwrap();
 	assert_eq!(state.persisted.contains_key("policy"), written);
 	assert_eq!(state.denial_audits, usize::from(!written));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_policy_template_omitting_exposure_receives_registration_defaults(
+	mut spec: Spec,
+	validation: DefinitionValidation,
+) {
+	spec.template
+		.config
+		.as_object_mut()
+		.unwrap()
+		.remove("exposure");
+	let repo = Repository::new();
+
+	let saved = set(&repo, "tenant", "policy", 0, &spec, &validation)
+		.await
+		.unwrap();
+
+	assert_eq!(
+		saved.spec.template.config["exposure"],
+		json!({"version": "deferred@1"})
+	);
+	assert_eq!(
+		saved.spec.template.config["projection_version"],
+		json!("native")
+	);
+	assert_eq!(
+		saved.spec.template.config["harness_contract"],
+		json!("structured@4")
+	);
+}
+
+#[rstest]
+#[case::null(Value::Null)]
+#[case::legacy(json!({"version": "legacy@1"}))]
+#[tokio::test]
+async fn a_policy_template_with_explicit_null_or_retired_exposure_is_rejected(
+	mut spec: Spec,
+	validation: DefinitionValidation,
+	#[case] exposure: Value,
+) {
+	spec.template.config["exposure"] = exposure;
+	let repo = Repository::new();
+
+	let result = set(&repo, "tenant", "policy", 0, &spec, &validation).await;
+
+	assert!(
+		matches!(result, Err(Error::ExposureRetired(_))),
+		"{result:?}"
+	);
 }

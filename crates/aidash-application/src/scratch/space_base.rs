@@ -73,15 +73,60 @@ pub struct TaskPlacement {
 	pub manifest_bytes: u64,
 }
 
+/// The Runner caches blobs across Space Base versions. Each sender has
+/// a distinct owner token, including a restarted worker on the same server.
+#[derive(Clone)]
+pub struct StagingClaim {
+	pub tenant: String,
+	pub space: uuid::Uuid,
+	pub endpoint: String,
+	pub digest: Digest,
+	pub owner: uuid::Uuid,
+}
+
+#[derive(Clone, Copy)]
+pub enum StagingAction {
+	Take,
+	Renew,
+	Release,
+}
+
 /// Resolve existing placements for monitoring and cleanup without creating a new Pod.
 #[async_trait::async_trait]
 pub trait TaskPodDirectory: Send + Sync {
+	/// A claim lasts 60 seconds. Only its current owner can renew or release it.
+	/// On `Take` or `Renew`, returns a conservative lower bound on the remaining
+	/// lease duration after row-lock and commit delays, or `None` when another
+	/// sender owns the claim or lock contention prevented acquiring it.
+	/// On `Release`, returns `Some(Duration::ZERO)` when this owner removed its
+	/// own claim, or `None` when the claim had already lapsed or moved.
+	async fn staging_claim(
+		&self,
+		claim: &StagingClaim,
+		action: StagingAction,
+	) -> Result<Option<std::time::Duration>>;
+
 	/// Check both generations and ownership of this exact Layer in its Scratch
 	/// Space before issuing a lease, including for stopped-Pod cleanup.
-	async fn expires_at(&self, placement: &TaskPlacement, cleanup: bool) -> Result<i64>;
+	/// Return the deadline and the claim UID observed for this Layer at that check.
+	async fn lease(
+		&self,
+		outside: &mut crate::OutsideTx,
+		placement: &TaskPlacement,
+		cleanup: bool,
+	) -> Result<(i64, Option<String>)>;
+
+	/// The Runner refusal that keeps the first Pod of `placement` from starting
+	/// and that only a person can end, while its volume has no claim (#2824).
+	async fn first_start_refusal(
+		&self,
+		outside: &mut crate::OutsideTx,
+		placement: &TaskPlacement,
+	) -> Result<Option<crate::ports::capabilities::execution_pod::RunnerRefusal>>;
 
 	async fn placements(
 		&self,
+		outside: &mut crate::OutsideTx,
 		space: Option<uuid::Uuid>,
 		run: Option<uuid::Uuid>,
 		operation: Option<uuid::Uuid>,
@@ -120,6 +165,7 @@ pub enum PodStart {
 pub trait SpaceBaseRepository: Send + Sync {
 	async fn publish(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		space: uuid::Uuid,
 		expected: Option<Digest>,

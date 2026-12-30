@@ -85,8 +85,18 @@ impl Samples {
 			}
 		}
 		self.rows.push((t, mem, counter));
-		self.rows.retain(|r| r.0 >= t - 600.);
-		self.rates.retain(|r| r.0 >= t - 600.);
+		// Keep the sample straddling the window boundary when a tick is late.
+		let cutoff = t - 600.;
+		let first = self
+			.rows
+			.partition_point(|r| r.0 <= cutoff)
+			.saturating_sub(1);
+		self.rows.drain(..first);
+		let first = self
+			.rates
+			.partition_point(|r| r.0 <= cutoff)
+			.saturating_sub(1);
+		self.rates.drain(..first);
 		let start = t - 60.;
 		for pair in self.rows.windows(2) {
 			let (l, r) = (pair[0], pair[1]);
@@ -109,18 +119,22 @@ impl Samples {
 		if cpu > ceiling.0 || mem > ceiling.1 || floor.0 > cpu || floor.1 > mem {
 			return None;
 		}
-		let shrink = t - self.rows.first()?.0 >= 580.
+		let shrink = t - self.rows.first()?.0 >= 600.
 			&& self.rows.windows(2).all(|p| p[1].0 - p[0].0 <= 20.)
 			&& self.last_shrink_at.is_none_or(|x| t - x >= 600.);
 		let step = 128 << 20;
 		let peak = self.rows.iter().map(|r| r.1).max()?;
 		if u128::from(used) * 5 > u128::from(mem) * 4 {
-			mem = (used.saturating_mul(3) / 2)
+			mem = used
+				.saturating_mul(3)
+				.div_ceil(2)
 				.div_ceil(step)
 				.saturating_mul(step)
 				.clamp(mem, ceiling.1)
 		} else if shrink && peak.saturating_mul(2) < mem {
-			mem = (peak.saturating_mul(5) / 4)
+			mem = peak
+				.saturating_mul(5)
+				.div_ceil(4)
 				.div_ceil(step)
 				.saturating_mul(step)
 				.clamp(floor.1, mem)
@@ -134,7 +148,11 @@ impl Samples {
 			let peak = self.rates.iter().map(|r| r.1).fold(0., f64::max);
 			if rate * 100. > cpu as f64 * 80. {
 				cpu = round(rate * 1.5).clamp(cpu, ceiling.0)
-			} else if shrink && peak * 2. < cpu as f64 {
+			} else if shrink
+				&& self.rates.first().is_some_and(|r| t - r.0 >= 600.)
+				&& self.rates.windows(2).all(|p| p[1].0 - p[0].0 <= 20.)
+				&& peak * 2. < cpu as f64
+			{
 				cpu = round(peak * 1.25).clamp(floor.0, cpu)
 			}
 		}
@@ -145,9 +163,6 @@ impl Controller {
 	pub(crate) async fn monitor_tasks(&self) {
 		if base_transfer::expire(&self.root).is_err() {
 			tracing::warn!("Base staging cleanup failed")
-		}
-		if self.sweep_readers().await.is_err() {
-			tracing::warn!("Task Layer reader inventory unavailable")
 		}
 		let Ok(pods) = self.placed_pods().await else {
 			tracing::error!("Task Pod inventory unavailable");
@@ -186,7 +201,7 @@ impl Controller {
 		if evicted || oom {
 			store(
 				&retirement,
-				&json!({"uid":uid,"generation":p["pod_generation"],"reason":if oom{"pod_oom"}else{"pod_evicted"}}),
+				&json!({"uid":uid,"generation":p["pod_generation"],"reason":if observations::out_of_memory(&live){"pod_oom"}else{"pod_evicted"}}),
 			)?
 		}
 		let terminal = load(&retirement)?;
@@ -210,6 +225,9 @@ impl Controller {
 			);
 		}
 
+		if observations::condition(&live, "PodResizePending", "True", Some("Infeasible")) {
+			tracing::warn!(%uid, pod = %n, "Task Pod resize infeasible");
+		}
 		let res = &pod["spec"]["resources"];
 		let Some(current) = resources(&res["requests"]) else {
 			return Ok(());
@@ -321,8 +339,8 @@ impl Controller {
 #[test]
 fn simultaneous_growth_and_shrink_with_counter_reset() {
 	let mut s = Samples::default();
-	for i in 0..=60 {
-		s.add(f64::from(i * 10), 500 << 20, i as u64 * 100_000)
+	for i in 0..=66 {
+		s.add(f64::from(i * 10) - 60., 500 << 20, i as u64 * 100_000)
 	}
 	let target = || s.decide((500, 512 << 20), (1000, 2 << 30), (100, 256 << 20));
 	assert_eq!(target(), Some((100, 768 << 20)));
@@ -334,4 +352,22 @@ fn simultaneous_growth_and_shrink_with_counter_reset() {
 	s.add(610., 100, 1);
 	assert_eq!(s.rows.len(), 1);
 	assert!(s.rates.is_empty());
+}
+
+#[test]
+fn shrinking_requires_a_full_window_even_with_jitter() {
+	let mut s = Samples::default();
+	let target = |s: &Samples| s.decide((500, 512 << 20), (1000, 2 << 30), (100, 256 << 20));
+	for i in 0..60 {
+		s.add(f64::from(i * 10), 100 << 20, i as u64 * 100_000);
+		assert_eq!(target(&s), None, "early shrink at {}s", i * 10);
+	}
+	s.add(600.5, 100 << 20, 6_000_000);
+	assert_eq!(target(&s), Some((500, 256 << 20)));
+	for i in 61..=66 {
+		s.add(f64::from(i * 10) + 0.5, 100 << 20, i as u64 * 100_000);
+	}
+	assert_eq!(target(&s), Some((100, 256 << 20)));
+	s.add(700., 100 << 20, 7_000_000);
+	assert_eq!(target(&s), None);
 }

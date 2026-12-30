@@ -17,7 +17,3 @@ pub trait SkillScope: FileScopePort {
 	async fn update_skills(&mut self, record: &mut Record) -> Result<()>;
 	async fn context_authority(&mut self, run: &RunMetadata) -> Result<()>;
 }
-#[async_trait]
-pub trait SkillHeadroom: Send {
-	async fn pinned_data(&mut self, run: Uuid) -> Result<Option<Value>>;
-}

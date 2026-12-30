@@ -1,0 +1,56 @@
+name: Rust partition archive
+description: Build one partition's test archive, upload it and free its disk space (ADR 0269, ADR 0280).
+inputs:
+  partition:
+    description: Partition name from scripts/rust-test-partitions.py.
+    required: true
+  selected:
+    description: Comma-wrapped list of the partitions this run needs.
+    required: true
+  coverage:
+    description: Whether the archive is instrumented and carries cargo-llvm-cov.
+    required: true
+  jobs:
+    description: Parallel compilers, which is also the number of code generation threads.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Build ${{ inputs.partition }} partition archive
+      if: contains(inputs.selected, format(',{0},', inputs.partition))
+      shell: bash
+      env:
+        PARTITION: ${{ inputs.partition }}
+        COVERAGE: ${{ inputs.coverage }}
+        SHA: ${{ github.sha }}
+        CARGO_BUILD_JOBS: ${{ inputs.jobs }}
+      run: |
+        archive="rust-tests-$PARTITION.tar.gz"
+        staging="ci-partition-$PARTITION"
+        cov_flag=(); [[ "$COVERAGE" == true ]] && cov_flag=(--coverage)
+        mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" \
+          --partition "$PARTITION" --build-archive --clean-test-binaries
+        mkdir -p "$staging"
+        mv "$archive" "$staging/"
+        printf '%s\n' "$SHA" > "$staging/BUILD_SHA"
+        checksummed=("$archive")
+        if [[ "$COVERAGE" == true ]]; then
+          cp "$(command -v cargo-llvm-cov)" "$staging/"
+          checksummed+=(cargo-llvm-cov)
+        fi
+        (cd "$staging" && sha256sum "${checksummed[@]}" > "rust-tests-$PARTITION.sha256")
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      if: contains(inputs.selected, format(',{0},', inputs.partition))
+      with:
+        name: rust-tests-${{ inputs.partition }}
+        path: ci-partition-${{ inputs.partition }}/
+        compression-level: 0
+        retention-days: 5
+        overwrite: true
+        if-no-files-found: error
+    - name: Clean ${{ inputs.partition }} staging archive
+      if: contains(inputs.selected, format(',{0},', inputs.partition))
+      shell: bash
+      env:
+        PARTITION: ${{ inputs.partition }}
+      run: rm -rf "ci-partition-$PARTITION"

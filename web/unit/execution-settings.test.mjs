@@ -4,6 +4,8 @@ import {
   DEFAULT_FLOOR_STORAGE_BYTES,
   DEFAULT_START_STORAGE_BYTES,
   MIB,
+  normalizeGoalJudgeResponse,
+  parseGoalJudgeForm,
   parseTaskPodForm,
 } from "../src/execution-settings-model.ts";
 
@@ -187,5 +189,186 @@ test("Deployment bounds disallow Tenant enable when disabled and enforce numeric
       deploymentRequired,
     ),
     { ok: false, error: "taskPodAdaptiveRequiredByDeployment" },
+  );
+});
+
+test("Judgment limits preserve distinct Task and queue scopes within the Tenant ceiling", async () => {
+  const { judgmentSettings } = await import(
+    "../src/execution-settings-model.ts"
+  );
+  const id = "12345678-1234-4321-abcd-123456789012";
+  const form = new FormData();
+  for (const [key, value] of Object.entries({
+    defaults_dispatches: 40,
+    defaults_active_seconds: 900,
+    ceilings_dispatches: 45,
+    ceilings_active_seconds: 900,
+  }))
+    form.set(key, String(value));
+  for (const queue of ["", "review"]) {
+    form.append("scope_task", id);
+    form.append("scope_queue", queue);
+    form.append("scope_dispatches", queue ? "45" : "24");
+    form.append("scope_active_seconds", "600");
+  }
+  const result = judgmentSettings(form);
+  assert.equal(result.tasks[id].dispatches, 24);
+  assert.equal(result.queues[id].review.dispatches, 45);
+  form.set("ceilings_dispatches", "44");
+  assert.equal(judgmentSettings(form), null);
+  form.set("ceilings_dispatches", "45");
+  form.set("defaults_active_seconds", "0");
+  assert.equal(judgmentSettings(form), null);
+});
+
+test("judgment details distinguish incomplete verification and display only approved fields", async () => {
+  const { bundleForTest } = await import("./bundle-for-test.mjs");
+  const { fileURLToPath } = await import("node:url");
+  const { render } = await bundleForTest(import.meta.url, {
+    jsx: "automatic",
+    stdin: {
+      loader: "tsx",
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+      contents: `
+        import { renderToStaticMarkup } from "react-dom/server";
+        import { LocaleContext } from "../src/ui";
+        import { JudgmentDetails } from "../src/judgment-activity";
+        export function render(activity) {
+          return renderToStaticMarkup(
+            <LocaleContext.Provider value="en-US">
+              <JudgmentDetails activity={activity}/>
+            </LocaleContext.Provider>
+          );
+        }
+      `,
+    },
+  });
+  const activity = {
+    dispatches: 2,
+    active_ms: 1250,
+    costs: [17, null],
+    tools: [
+      {
+        turn: 0,
+        operation: "journal_read",
+        source_run: "visible-run",
+        result: "fixture-body",
+      },
+      { turn: 1, operation: "refused", denied: true },
+    ],
+  };
+  assert.equal(render(undefined), "");
+  const held = render({ ...activity, incomplete: true });
+  assert.match(held, /Verification incomplete/);
+  assert.doesNotMatch(held, /fixture-body|not_yet/);
+  const judged = render({
+    ...activity,
+    judgment: {
+      verdict: "not_yet",
+      reason: "Repeat the referenced test suite.",
+    },
+  });
+  assert.match(judged, /17 \/ —/);
+  assert.match(judged, /journal_read visible-run/);
+  assert.match(judged, /Denied/);
+  assert.match(judged, /not_yet/);
+  assert.match(judged, /Repeat the referenced test suite/);
+  assert.doesNotMatch(judged, /fixture-body|Verification incomplete/);
+});
+
+test("normalizeGoalJudgeResponse reads both legacy single model and ordered models", () => {
+  assert.deepEqual(normalizeGoalJudgeResponse(undefined), {
+    models: [],
+    require_distinct_judge_family: false,
+  });
+
+  assert.deepEqual(
+    normalizeGoalJudgeResponse({
+      model: { id: "judge-a", version: "1.0.0" },
+    }),
+    {
+      models: [{ id: "judge-a", version: "1.0.0" }],
+      require_distinct_judge_family: false,
+    },
+  );
+
+  assert.deepEqual(
+    normalizeGoalJudgeResponse({
+      model: { id: "judge-a", version: "1.0.0" },
+      goal_judge_models: [
+        { id: "judge-a", version: "1.0.0" },
+        { id: "judge-b", version: "2.0.0" },
+      ],
+      require_distinct_judge_family: true,
+    }),
+    {
+      models: [
+        { id: "judge-a", version: "1.0.0" },
+        { id: "judge-b", version: "2.0.0" },
+      ],
+      require_distinct_judge_family: true,
+    },
+  );
+});
+
+test("parseGoalJudgeForm trims, validates up to 3 unique models, and handles clearing", () => {
+  assert.deepEqual(parseGoalJudgeForm([{ id: " ", version: "" }], true), {
+    ok: true,
+    payload: {
+      model: null,
+      goal_judge_models: [],
+      require_distinct_judge_family: true,
+    },
+  });
+
+  assert.deepEqual(
+    parseGoalJudgeForm([{ id: "judge-a", version: "" }], false),
+    { ok: false, error: "goalJudgeIncompleteEntry" },
+  );
+
+  assert.deepEqual(
+    parseGoalJudgeForm(
+      [
+        { id: "judge-a", version: "1.0.0" },
+        { id: " judge-a ", version: " 1.0.0 " },
+      ],
+      false,
+    ),
+    { ok: false, error: "goalJudgeDuplicateModel" },
+  );
+
+  assert.deepEqual(
+    parseGoalJudgeForm(
+      [
+        { id: "judge-1", version: "1" },
+        { id: "judge-2", version: "1" },
+        { id: "judge-3", version: "1" },
+        { id: "judge-4", version: "1" },
+      ],
+      true,
+    ),
+    { ok: false, error: "goalJudgeTooManyModels" },
+  );
+
+  assert.deepEqual(
+    parseGoalJudgeForm(
+      [
+        { id: " judge-1 ", version: " 1.0.0 " },
+        { id: "", version: "" },
+        { id: "judge-2", version: "2.0.0" },
+      ],
+      true,
+    ),
+    {
+      ok: true,
+      payload: {
+        model: { id: "judge-1", version: "1.0.0" },
+        goal_judge_models: [
+          { id: "judge-1", version: "1.0.0" },
+          { id: "judge-2", version: "2.0.0" },
+        ],
+        require_distinct_judge_family: true,
+      },
+    },
   );
 });

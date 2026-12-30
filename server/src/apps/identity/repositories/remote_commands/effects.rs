@@ -2,6 +2,7 @@
 use super::Scope;
 use crate::Result as NativeResult;
 use crate::apps::execution::repositories::settlement::terminal::Ending;
+use crate::apps::identity::repositories::remote_grants::run_live_or_queued;
 use aidash_application::{
 	Result,
 	ports::authorization::commands::effects::{
@@ -18,6 +19,36 @@ use reinhardt::query::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 impl Scope<'_> {
+	async fn grant_matches(&mut self, grant: Uuid, condition: SimpleExpr) -> NativeResult<bool> {
+		// orm-query-exception: the Run predicate joins the binding and Task in a subquery.
+		crate::database::native::query_scalar(
+			&Query::select()
+				.expr(condition)
+				.from(Alias::new("authorization_remote_grants"))
+				.and_where(Expr::col("id").eq(Expr::value(grant)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **self.access.tx)
+		.await
+	}
+
+	/// The command lease holds the grant, Task and binding through commit. Capture
+	/// only the activated Run's eligibility before the effect ends its own Task.
+	/// A grant relying on time alone must still meet its deadline at commit.
+	async fn grant_ending_with(&mut self, task: Uuid) -> NativeResult<Option<Uuid>> {
+		let grant = self
+			.access
+			.read_grant
+			.ok_or(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
+		let active = Expr::col("task_id")
+			.eq(Expr::value(task))
+			.and(Expr::col("revoked").not())
+			.and(run_live_or_queued());
+		Ok(self.grant_matches(grant, active).await?.then_some(grant))
+	}
+
 	async fn send_node_question(
 		&mut self,
 		task: Uuid,
@@ -42,7 +73,10 @@ impl Scope<'_> {
 		let sender =
 			crate::apps::execution::models::RunInput::read_run(&mut **self.access.tx, asking)
 				.await?;
-		let limit = self.runtime.run_message_limit(&sender).await?;
+		let limit = self
+			.runtime
+			.message_limit_in(&mut **self.access.tx, &sender)
+			.await?;
 		let key = format!(
 			"{}{grant}:{}",
 			aidash_domain::run_input::NODE_QUESTION_PREFIX,
@@ -100,6 +134,15 @@ impl Scope<'_> {
 
 #[async_trait]
 impl RemoteCommandEffects for Scope<'_> {
+	async fn judgment_target(
+		&mut self,
+		task: Uuid,
+	) -> Result<(Option<String>, aidash_domain::goal::scope::GoalRevision)> {
+		crate::apps::workspaces::repositories::goals::judgment_target(&mut **self.access.tx, task)
+			.await
+			.map_err(Into::into)
+	}
+
 	async fn connection_target(
 		&mut self,
 		call: &aidash_domain::identity::commands::connections::ConnectionCall,
@@ -244,33 +287,15 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 			admission,
 		} = context;
 		let result: NativeResult<Applied> = async {
+			let ending_grant = match &effect {
+				Effect::Complete { .. } => self.grant_ending_with(task.id).await?,
+				Effect::Transition { next, .. } if next.is_terminal() => {
+					self.grant_ending_with(task.id).await?
+				}
+				_ => None,
+			};
 			let store = &self.runtime.store;
 			let (value, output_id) = match effect {
-				Effect::Connection {
-					owner: person,
-					call,
-					list,
-				} => {
-					let grant = self
-						.access
-						.read_grant
-						.ok_or(crate::Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotGranted,
-						))?;
-					let value = super::connections::execute(
-						store,
-						self.bindings.ok_or(crate::Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotGranted,
-						))?,
-						grant,
-						admission,
-						person,
-						call,
-						list,
-					)
-					.await?;
-					(value, None)
-				}
 				Effect::HumanRequest { kind, prompt } => {
 					let grant = self
 						.access
@@ -440,7 +465,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 				Effect::ChildGoal { child, goal } => {
 					use crate::apps::workspaces::repositories::goals;
 					let task = goals::locked_task(&mut **self.access.tx, child).await?;
-					goals::change(
+					crate::apps::identity::services::goal_edits::change(
 						&mut **self.access.tx,
 						&task,
 						owner,
@@ -454,11 +479,12 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					.await?;
 					(json!({"saved":true}), None)
 				}
-				Effect::GoalVerdict { verdict } => {
-					let recorded = crate::apps::workspaces::repositories::goals::record(
+				Effect::GoalVerdict { verdict, revision } => {
+					let recorded = crate::apps::workspaces::repositories::goals::record_at(
 						&mut **self.access.tx,
 						task.id,
 						verdict,
+						revision,
 					)
 					.await?;
 					(json!(recorded), None)
@@ -475,6 +501,67 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						.ok_or(crate::Error::ForbiddenBecause(
 							aidash_domain::ForbiddenReason::NotGranted,
 						))?;
+					// Enforce Completion Review policy authoritatively at Home for
+					// remote Root Tasks so a remote Node cannot bypass `your_turn`
+					// or publish before an authenticated human approval (ADR 0271).
+					if !completion.failed()
+						&& completion.outcome != Some(aidash_domain::goal::TaskOutcome::CouldNot)
+						&& task.parent_id.is_none()
+					{
+						use reinhardt::db::orm::Model;
+						let is_queue_item =
+							crate::apps::execution::repositories::work_queue_signals::queue_item_root(
+								self.access.tx.native_mut(),
+								task.id,
+							)
+							.await? == Some(task.id);
+						if !is_queue_item {
+							let thread = crate::apps::workspaces::models::Thread::objects()
+								.filter(
+									crate::apps::workspaces::models::Thread::field_id()
+										.eq(task.thread_id),
+								)
+								.all_with_executor(self.access.tx.as_mut())
+								.await
+								.map_err(reinhardt::core::exception::Error::from)?
+								.pop();
+							if let Some(thread) = thread {
+								let space = crate::apps::workspaces::repositories::scratch::read(
+									self.access.tx.as_mut(),
+									&thread.tenant,
+									thread.scratch_space_id,
+								)
+								.await?;
+								let review_required = thread
+									.completion_review
+									.unwrap_or(space.is_some_and(|s| s.settings.completion_review));
+								if review_required {
+									let existing =
+										crate::apps::execution::models::CompletionReviewRecord::objects()
+											.filter(
+												crate::apps::execution::models::CompletionReviewRecord::field_run_id()
+													.eq(admission),
+											)
+											.filter(
+												crate::apps::execution::models::CompletionReviewRecord::field_completion_key()
+													.eq(key.to_owned()),
+											)
+											.all_with_executor(self.access.tx.as_mut())
+											.await
+											.map_err(reinhardt::core::exception::Error::from)?
+											.pop();
+									let approved =
+										existing.as_ref().is_some_and(|r| r.status == "approved");
+									if !approved {
+										return Err(crate::Error::Conflict(
+											"Completion Review required at Home before completing remote Root Task"
+												.into(),
+										));
+									}
+								}
+							}
+						}
+					}
 					self.close_run_questions(task.id, grant, admission).await?;
 					let (_, message) = store
 						.complete_remote_in(
@@ -653,6 +740,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					(json!({"recorded":true}), None)
 				}
 			};
+			self.ending_grant = ending_grant;
 			Ok(Applied { value, output_id })
 		}
 		.await;
@@ -793,6 +881,14 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 			.map_err(Into::into)
 	}
 	async fn live(&mut self, grant: Uuid) -> Result<bool> {
+		// Recheck revocation after journaling even when this command itself
+		// ended the activated Run. No subsequent command inherits that fact.
+		if self.ending_grant.take() == Some(grant) {
+			return self
+				.grant_matches(grant, Expr::col("revoked").not())
+				.await
+				.map_err(Into::into);
+		}
 		crate::authorization::remote::live(self.access, grant)
 			.await
 			.map_err(Into::into)
@@ -850,7 +946,9 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 				)
 			})?;
 		let config: aidash_domain::registry::bindings::AgentBindings =
-			serde_json::from_value(agent.definition.config.clone())?;
+			aidash_domain::registry::bindings::AgentBindings::from_stored(
+				agent.definition.config.clone(),
+			)?;
 		if config.excludes_memory_tool(&pin.agent, &binding.identity.id) {
 			return Err(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,

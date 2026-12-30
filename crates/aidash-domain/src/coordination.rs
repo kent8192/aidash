@@ -3,6 +3,25 @@
 // A new case must be given its own text, never fall into another's.
 #![deny(clippy::wildcard_enum_match_arm)]
 
+// Every row remains a separately named rstest case. Codes and messages are
+// literal expectations, independent of the Explain implementation.
+#[cfg(test)]
+macro_rules! refusal_cases {
+	($test:ident($kind:ident); $($name:ident: $input:expr => $code:literal, $message:literal;)+) => {
+		#[rstest::rstest]
+		$(#[case::$name($input, $code, $message)])+
+		fn $test(
+			#[case] refusal: $kind,
+			#[case] code: &str,
+			#[case] message: &str,
+		) {
+			let explanation = refusal.explain();
+			assert_eq!(explanation.code().as_str(), code);
+			assert_eq!(explanation.message().as_str(), message);
+		}
+	};
+}
+
 pub mod call;
 pub mod configuration;
 pub mod migration;

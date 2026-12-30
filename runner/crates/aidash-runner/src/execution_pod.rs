@@ -4,7 +4,8 @@ use crate::{
 	Controller, Failure, Reply, bad,
 	journal::{read, save},
 	kube_transport::{Exec, Outcome},
-	refusal::unwritten,
+	now,
+	refusal::{unreadable, unwritten},
 	task_pods::thread_clears,
 	unavailable,
 };
@@ -22,12 +23,10 @@ use base64::{
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-	collections::BTreeSet,
-	path::PathBuf,
-	time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use uuid::Uuid;
+
+mod script;
 
 const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
 const BASE: &str = "/opt/aidash/aidash-pod-helper";
@@ -46,6 +45,49 @@ const HELPER_OPERATIONS: [&str; 11] = [
 	"stop-command",
 	"supervise",
 ];
+
+fn command_code(req: &CommandRequest, kind: &str) -> Reply<(String, bool)> {
+	match &req.code {
+		aidash_runner_protocol::CommandCode::Script(code) => Ok((code.clone(), false)),
+		aidash_runner_protocol::CommandCode::Tests { isolated_tests }
+			if kind == "shell"
+				&& !req.background
+				&& !req.notify_on_exit
+				&& req.proxy_credential.is_none()
+				&& req.duty_thread_id.is_none()
+				&& req.expected_session_id.is_none()
+				&& req.cwd.is_none()
+				&& matches!(req.timeout_seconds, Some(1..=300)) =>
+		{
+			Ok((isolated_tests.command().to_owned(), true))
+		}
+		_ => Err(bad()),
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn investigation_rejects_proxy_sessions_and_background_execution() {
+	let mut command:CommandRequest = serde_json::from_value(json!({"code":{"isolated_tests":"cargo"},"run_id":"fixture","operation_id":"test","scratch_space_id":"s","timeout_seconds":30})).unwrap();
+	assert_eq!(
+		command_code(&command, "shell").unwrap(),
+		("cargo test --offline --locked".to_owned(), true)
+	);
+	assert!(command_code(&command, "python_cell").is_err());
+	command.background = true;
+	assert!(command_code(&command, "shell").is_err());
+	command.background = false;
+	command.proxy_credential = Some(aidash_runner_protocol::EgressCredential("synthetic".into()));
+	assert!(command_code(&command, "shell").is_err());
+}
+
+fn compatible_helper(helper: &HelperManifest) -> bool {
+	helper.protocol_version.is_supported()
+		&& HELPER_OPERATIONS
+			.iter()
+			.all(|&s| helper.capabilities.contains(s))
+}
+
 /// How long a session's interpreter may take to end before its Pod is stopped.
 const INTERPRETER_STOP: Duration = Duration::from_secs(15);
 /// Seconds after which the Runner backs up the time limit of a Background process
@@ -54,14 +96,13 @@ const BACKGROUND_GRACE: u64 = 60;
 /// How long an interpreter that does not end keeps its Pod while another cell
 /// there has no saved result.
 const CELL_RESULT_GRACE: f64 = 60.;
+/// The most output the Pod helper returns at once.
+const OUTPUT_CHUNK: usize = 262144;
+/// What an Agent reads about a command that ended with its Pod's memory.
+const OUT_OF_MEMORY: &str = "The Task Pod ran out of memory and was stopped. \
+	Files written after its last saved checkpoint are lost.";
 /// How long a request waits for Kubernetes to finish the deletion of a claim.
 pub(crate) const CLAIM_WAIT: Duration = Duration::from_secs(5);
-fn now() -> f64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default()
-		.as_secs_f64()
-}
 fn fail(code: &str) -> Failure {
 	crate::refusal(StatusCode::CONFLICT, code.into(), &code.replace('_', " "))
 }
@@ -102,6 +143,11 @@ pub(crate) fn pod_name(b: &Value) -> Reply<String> {
 pub(crate) fn active(r: &Value) -> bool {
 	matches!(r["status"].as_str(), Some("queued" | "running")) || r["stop_pending"] == true
 }
+/// Whether an operation keeps its Pod from stopping as idle. What an ended
+/// command left behind has no time limit and stops with the Pod (ADR 0181).
+fn holds_pod(r: &Value) -> bool {
+	active(r) && r["kind"] != "left"
+}
 /// Whether nothing proved yet how the process of an operation ended.
 fn unproven(r: &Value) -> bool {
 	matches!(r["status"].as_str(), Some("queued" | "running"))
@@ -120,6 +166,13 @@ fn live_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
 	Ok(())
 }
 /// Whether the journal still proves the admission of the Pod `uid`.
+#[cfg(test)]
+fn guard_matches_command(state: &Value, record: &Value) -> bool {
+	record["pod_uid"].as_str().is_some_and(|uid| {
+		!uid.is_empty() && state["pod_uid"] == uid && state["guard"]["pod_uid"] == uid
+	})
+}
+
 fn already_admitted(state: &Value, uid: &str, claim_uid: Option<&str>) -> bool {
 	state["admitted"] == true
 		&& state["admitted_pod_uid"] == uid
@@ -281,6 +334,15 @@ fn verify_guest(report: &Value, docker: bool, limit: u64) -> Reply<()> {
 fn token() -> String {
 	format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
+/// The credentials the server issues to commands and sessions in a Task Pod, all
+/// written as `KIND.space.tenant.id.random` (its `egress_credentials`).
+const POD_CREDENTIALS: [&str; 5] = [
+	"aidash-run-v1",
+	"aidash-preparation-v1",
+	"aidash-browser-v1",
+	"aidash-script-v1",
+	"aidash-inline-script-v1",
+];
 fn proxy(config: &Value, c: &str) -> Reply<String> {
 	if !(1..=512).contains(&c.len())
 		|| !c
@@ -295,9 +357,12 @@ fn proxy(config: &Value, c: &str) -> Reply<String> {
 		.filter(|m| !m.is_empty())
 	{
 		let pieces = c.split('.').collect::<Vec<_>>();
-		let ["aidash-run-v1", _, tenant, _, _] = pieces.as_slice() else {
+		let [kind, _, tenant, _, _] = pieces.as_slice() else {
 			return Err(bad());
 		};
+		if !POD_CREDENTIALS.contains(kind) {
+			return Err(bad());
+		}
 		let tenant = String::from_utf8(URL_SAFE_NO_PAD.decode(tenant).map_err(|_| bad())?)
 			.map_err(|_| bad())?;
 		endpoint = map.get(&tenant).unwrap_or(endpoint)
@@ -316,6 +381,16 @@ pub(crate) struct Start {
 	pub(crate) client_digest: Option<String>,
 	/// The interpreter session a cell runs in.
 	pub(crate) session: Option<String>,
+	/// What a script runs from.
+	pub(crate) staged: Option<Staged>,
+}
+/// The files of a script, put into its Pod before it starts.
+pub(crate) struct Staged {
+	pub(crate) folder: String,
+	/// The digest of the image the script runs in.
+	pub(crate) image: String,
+	/// Whether it neither sees nor leaves files in the Pod.
+	pub(crate) private_files: bool,
 }
 impl Controller {
 	/// The controller of one Pod incarnation: its journal and the placement
@@ -356,6 +431,14 @@ impl Controller {
 		];
 		guarded.extend(command);
 		Ok(guarded)
+	}
+	/// The output a command may keep. A script's has a frame around it.
+	fn output_limit(&self, kind: &Value) -> u64 {
+		if kind == crate::script::KIND {
+			crate::script::OUTPUT_BYTES as u64
+		} else {
+			self.config["output_bytes"].as_u64().unwrap_or(8388608)
+		}
 	}
 	/// The placement of this scope and the deadline of its lease, which must not
 	/// have ended.
@@ -404,16 +487,170 @@ impl Controller {
 			.join("execution-v2-spaces")
 			.join(format!("{pod}.json"))
 	}
+	fn guard_file(&self, uid: &str) -> PathBuf {
+		let key = hex::encode(Sha256::digest(uid.as_bytes()));
+		self.root
+			.join("execution-v2-guards")
+			.join(format!("{key}.json"))
+	}
+	fn guard_phase(guard: &Value) -> u8 {
+		match guard["container_name"].as_str() {
+			Some("execution") => 2,
+			Some("helpers") => 1,
+			_ => 0,
+		}
+	}
+	fn guard_identity_matches(a: &Value, b: &Value) -> bool {
+		a["pod_uid"].as_str().is_some_and(|u| !u.is_empty())
+			&& a["pod_uid"] == b["pod_uid"]
+			&& a["container_name"] == b["container_name"]
+			&& a["container_id"] == b["container_id"]
+	}
+	/// Immutable positive termination-proof marker keyed by exact physical
+	/// container identity `(uid, container_name, container_id)` so neither a
+	/// concurrent stale binding save nor an earlier init-phase proof can ever
+	/// downgrade or spoof the execution container's stop proof.
+	fn guard_terminated_file(&self, uid: &str, guard: &Value) -> PathBuf {
+		let container_name = guard["container_name"].as_str().unwrap_or("");
+		let container_id = guard["container_id"].as_str().unwrap_or("");
+		let mut hasher = Sha256::new();
+		hasher.update(uid.as_bytes());
+		hasher.update(b"\0");
+		hasher.update(container_name.as_bytes());
+		hasher.update(b"\0");
+		hasher.update(container_id.as_bytes());
+		let key = hex::encode(hasher.finalize());
+		self.root
+			.join("execution-v2-guards")
+			.join(format!("{key}.terminated.json"))
+	}
+	/// Record the node-guard binding (advancing monotonically across
+	/// `helpers` -> `execution`) and, when `terminated == true`, the disjoint
+	/// immutable termination-proof marker for that exact physical container
+	/// identity.
+	fn save_pod_guard(&self, uid: &str, guard: &Value, terminated: bool) -> Reply<()> {
+		if uid.is_empty() || guard["pod_uid"] != uid {
+			return Ok(());
+		}
+		let binding_path = self.guard_file(uid);
+		let should_write_binding = if binding_path.try_exists().map_err(|_| unavailable())? {
+			match read(&binding_path) {
+				Ok(existing)
+					if existing["pod_uid"] == uid && existing["guard"]["pod_uid"] == uid =>
+				{
+					Self::guard_phase(guard) > Self::guard_phase(&existing["guard"])
+				}
+				_ => true,
+			}
+		} else {
+			true
+		};
+		if should_write_binding {
+			save(
+				&binding_path,
+				&json!({
+					"pod_uid": uid,
+					"guard": guard,
+				}),
+			)
+			.map_err(unwritten)?;
+		}
+		if terminated {
+			let proof_path = self.guard_terminated_file(uid, guard);
+			if !proof_path.try_exists().map_err(|_| unavailable())? {
+				save(
+					&proof_path,
+					&json!({
+						"pod_uid": uid,
+						"container_name": guard["container_name"],
+						"container_id": guard["container_id"],
+						"terminated": true,
+					}),
+				)
+				.map_err(unwritten)?;
+			}
+		}
+		Ok(())
+	}
+	fn preserve_space_guard(&self, state: &Value) -> Reply<()> {
+		if let Some(uid) = state["pod_uid"].as_str().filter(|u| !u.is_empty())
+			&& state["guard"]["pod_uid"] == uid
+		{
+			self.save_pod_guard(uid, &state["guard"], state["guard_terminated"] == true)?;
+		}
+		Ok(())
+	}
+	/// Look up the highest-phase guard binding (`execution` over `helpers`) and
+	/// durable stop proof bound to that exact physical container identity for
+	/// Pod `uid`.
+	fn read_pod_guard(&self, pod: &str, uid: &str) -> Reply<Option<(Value, bool)>> {
+		if uid.is_empty() {
+			return Ok(None);
+		}
+		let archived = {
+			let path = self.guard_file(uid);
+			if path.try_exists().map_err(|_| unavailable())? {
+				let entry = read(&path).map_err(|_| unavailable())?;
+				if entry["pod_uid"] == uid && entry["guard"]["pod_uid"] == uid {
+					Some((entry["guard"].clone(), entry["terminated"] == true))
+				} else {
+					None
+				}
+			} else {
+				None
+			}
+		};
+		let from_space = {
+			let space_path = self.space_file(pod);
+			if space_path.try_exists().map_err(|_| unavailable())? {
+				let state = read(&space_path).map_err(|_| unavailable())?;
+				if state["pod_uid"] == uid && state["guard"]["pod_uid"] == uid {
+					Some((state["guard"].clone(), state["guard_terminated"] == true))
+				} else {
+					None
+				}
+			} else {
+				None
+			}
+		};
+		let chosen = match (&archived, &from_space) {
+			(Some((a, _)), Some((s, _))) => {
+				if Self::guard_phase(s) > Self::guard_phase(a) {
+					s.clone()
+				} else {
+					a.clone()
+				}
+			}
+			(Some((a, _)), None) => a.clone(),
+			(None, Some((s, _))) => s.clone(),
+			(None, None) => return Ok(None),
+		};
+		let proof_path = self.guard_terminated_file(uid, &chosen);
+		let marked_terminated = proof_path.try_exists().map_err(|_| unavailable())?
+			&& read(&proof_path).map_err(|_| unavailable()).is_ok_and(|p| {
+				p["terminated"] == true && Self::guard_identity_matches(&p, &chosen)
+			});
+		let inline_archived = archived
+			.as_ref()
+			.is_some_and(|(g, t)| *t && Self::guard_identity_matches(g, &chosen));
+		let inline_space = from_space
+			.as_ref()
+			.is_some_and(|(g, t)| *t && Self::guard_identity_matches(g, &chosen));
+		Ok(Some((
+			chosen,
+			marked_terminated || inline_archived || inline_space,
+		)))
+	}
 	pub(crate) fn records(&self) -> Reply<Vec<Value>> {
 		let dir = self.root.join("execution-v2");
-		if !dir.try_exists().map_err(|_| unavailable())? {
+		if !dir.try_exists().map_err(unreadable)? {
 			return Ok(vec![]);
 		}
 		let mut out = vec![];
-		for file in std::fs::read_dir(dir).map_err(|_| unavailable())? {
-			let path = file.map_err(|_| unavailable())?.path();
+		for file in std::fs::read_dir(dir).map_err(unreadable)? {
+			let path = file.map_err(unreadable)?.path();
 			if path.extension().is_some_and(|e| e == "json") {
-				out.push(read(&path).map_err(|_| unavailable())?)
+				out.push(read(&path).map_err(unreadable)?)
 			}
 		}
 		Ok(out)
@@ -488,12 +725,15 @@ impl Controller {
 			Some(session) if aborted => self.stop_interpreter(session).await.is_ok(),
 			_ => true,
 		};
-		if ended["background"] == false
-			&& ended["kind"] == "shell"
-			&& ended["status"] == "completed"
-			&& ended["exit_code"] == 0
-		{
+		// Look::Ended proves the command ended. Even a failed or interrupted
+		// shell may have written outside the Fold Scope before it exited.
+		if ended["background"] == false && ended["kind"] == "shell" {
 			self.fold_notice(&mut ended).await;
+		}
+		if ended["status"] != "completed"
+			&& let Some(folder) = ended["staged"].as_str()
+		{
+			self.unstage(field(&ended, "pod")?, folder).await;
 		}
 		let _lock = self.execution_lock.lock().await;
 		let current = self.record(id)?;
@@ -556,7 +796,20 @@ impl Controller {
 		let uid = field(&record, "pod_uid")?.to_owned();
 		let running = self.pod(&pod).await?.and_then(|p| p.metadata.uid);
 		if running.as_ref() != Some(&uid) {
-			let lost = self.amend(id, |r| self.settle_lost(r)).await?;
+			// API deletion or same-name replacement does not prove the old
+			// sandbox ended. Confirm with the recorded node guard for this exact
+			// Pod UID and persist the proof per-UID before settling.
+			if self.confirm_uid_stopped(&pod, &uid, None).await.is_err() {
+				return Ok(Look::Unconfirmed(record));
+			}
+			let lost = self
+				.amend(id, |r| {
+					if r["pod_uid"] != uid {
+						return Err(fail("termination_unconfirmed"));
+					}
+					self.settle_lost(r)
+				})
+				.await?;
 			return Ok(Look::Recorded(lost));
 		}
 		let mut asked = true;
@@ -640,6 +893,16 @@ impl Controller {
 			field(r, "pod")?.to_owned(),
 			field(r, "operation_id")?.to_owned(),
 		);
+		if r["isolated_tests"] == true {
+			// Never persist or forward streams, error text or a surviving process.
+			if !receipt["left_running"].is_null() {
+				return Err(fail("runner_protocol_mismatch"));
+			}
+			for field in ["status", "exit_code", "active_ms"] {
+				r[field] = receipt[field].clone();
+			}
+			return Ok(());
+		}
 		if let Some(left) = receipt["left_running"].as_str()
 			&& left != format!("{id}.left")
 		{
@@ -658,7 +921,7 @@ impl Controller {
 				r[k] = v.clone()
 			}
 		}
-		let mut remaining = self.config["output_bytes"].as_u64().unwrap_or(8388608) as usize;
+		let mut remaining = self.output_limit(&r["kind"]) as usize;
 		let mut truncated = receipt["output_truncated"] == true
 			|| receipt["truncated"] == true
 			|| receipt["output_incomplete"] == true;
@@ -671,7 +934,7 @@ impl Controller {
 			{
 				if expected <= remaining {
 					while bytes.len() < expected {
-						let n = (expected - bytes.len()).min(262144);
+						let n = (expected - bytes.len()).min(OUTPUT_CHUNK);
 						let Ok(chunk) = self
 							.helper(
 								&pod,
@@ -720,6 +983,60 @@ impl Controller {
 		r["truncated"] = json!(truncated);
 		Ok(())
 	}
+	/// Add what a running shell command printed so far to its record. Only its
+	/// stdout, which grows at its end alone, so that a reader can go on from
+	/// where it stopped. A record without it says nothing about the output.
+	pub(crate) async fn show_output(&self, r: &mut Value) -> Reply<()> {
+		if !unproven(r) || r["kind"] != "shell" {
+			return Ok(());
+		}
+		let (pod, id) = (field(r, "pod")?, field(r, "operation_id")?);
+		let limit = self.output_limit(&r["kind"]) as usize;
+		loop {
+			let from = self.printed()?.get(id).map_or(0, Vec::len);
+			let room = limit.saturating_sub(from).min(OUTPUT_CHUNK);
+			if room == 0 {
+				break;
+			}
+			let args = ["output", id, "stdout", &from.to_string(), &room.to_string()];
+			let Ok(chunk) = self.helper(pod, &args).await else {
+				return Ok(());
+			};
+			let Some(data) = chunk["data"].as_str().and_then(|s| STANDARD.decode(s).ok()) else {
+				return Ok(());
+			};
+			if data.len() > room || chunk["next_offset"] != from + data.len() {
+				return Ok(());
+			}
+			let mut printed = self.printed()?;
+			let seen = printed.entry(id.to_owned()).or_default();
+			// Another reader may have added the same bytes meanwhile.
+			if seen.len() == from {
+				seen.extend_from_slice(&data);
+			}
+			if chunk["eof"] != false || data.is_empty() {
+				break;
+			}
+		}
+		// The command may have ended meanwhile, and its record holds everything.
+		let ended = !unproven(&self.record(id)?);
+		let mut printed = self.printed()?;
+		let seen = if ended {
+			printed.remove(id)
+		} else {
+			printed.get(id).cloned()
+		};
+		drop(printed);
+		if let Some(seen) = seen {
+			r["stdout"] = json!(STANDARD.encode(seen));
+		}
+		Ok(())
+	}
+	fn printed(
+		&self,
+	) -> Reply<std::sync::MutexGuard<'_, std::collections::HashMap<String, Vec<u8>>>> {
+		self.printed.lock().map_err(|_| unavailable())
+	}
 	/// Track the processes an ended command left behind as an operation of its
 	/// own. It takes over a stop that must reach them, so the stop outlives the
 	/// Runner. Runs under `execution_lock`.
@@ -757,6 +1074,10 @@ impl Controller {
 		if let Some(stop) = stop {
 			stop.record(&mut adopted);
 		}
+		if r["kind"] == crate::script::KIND {
+			// Nothing of a script outlives it.
+			Stop::operation("stopped").record(&mut adopted);
+		}
 		self.persist(&adopted)?;
 		self.track_command(left.to_owned());
 		Ok(())
@@ -767,15 +1088,39 @@ impl Controller {
 	fn settle_lost(&self, r: &mut Value) -> Reply<()> {
 		// A cell whose receipt was read waits only for the end of its interpreter.
 		if unproven(r) {
-			r["status"] = json!("interrupted");
 			// Nobody saw how the command ended (ADR 0136, ADR 0181).
 			r["outcome"] = json!("unknown");
-			r["stop_reason"] = json!("pod_lost");
+			if self.ran_out_of_memory(r)? {
+				// But Kubernetes saw what ended every process of the Pod.
+				r["status"] = json!("failed");
+				r["exit_code"] = json!(137);
+				r["stop_reason"] = json!("pod_oom");
+				r["error_code"] = json!("memory_limit_exceeded");
+				r["message"] = json!(OUT_OF_MEMORY);
+			} else {
+				r["status"] = json!("interrupted");
+				r["stop_reason"] = json!("pod_lost");
+			}
+			if let Some(seen) = self.printed()?.remove(field(r, "operation_id")?) {
+				r["stdout"] = json!(STANDARD.encode(seen));
+				r["truncated"] = json!(true);
+			}
 		}
 		r["pod_stop_confirmed"] = json!(true);
 		self.finish(r)
 	}
+	/// Whether Kubernetes said, before the Pod of this record went away, that
+	/// its memory limit ended it.
+	fn ran_out_of_memory(&self, r: &Value) -> Reply<bool> {
+		let path = self.space_file(field(r, "pod")?);
+		if !path.try_exists().map_err(|_| unavailable())? {
+			return Ok(false);
+		}
+		let state = read(&path).map_err(|_| unavailable())?;
+		Ok(state["pod_uid"] == r["pod_uid"] && state["out_of_memory"] == true)
+	}
 	fn finish(&self, r: &mut Value) -> Reply<()> {
+		self.printed()?.remove(field(r, "operation_id")?);
 		r["stop_pending"] = json!(false);
 		r["terminal_at"] = json!(now());
 		self.touch(field(r, "pod")?, field(r, "pod_uid")?)?;
@@ -793,14 +1138,63 @@ impl Controller {
 	}
 	/// Accept a command for the Pod `name` and start it, or answer for the one
 	/// already accepted under its id. Runs under `execution_lock`.
-	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
-		let Start {
-			kind,
-			client_digest,
-			session,
-		} = start;
-		let id = canonical(&req.operation_id)?;
-		let path = self.command_file(id)?;
+	// An admission predating this Runner may cover fewer operations.
+	// The helper is immutable for a Pod UID. Older receipts need a
+	// manifest read, never another guest resource probe. When a real
+	// manifest proves incompatibility for this exact live UID, persist
+	// `compatible = false` atomically so observations trigger immediate
+	// replacement without marking transient RPC outages or replacements.
+	async fn require_current_helper(&self, name: &str, uid: &str, state: &mut Value) -> Reply<()> {
+		let cached = state["admitted_pod_uid"] == uid && !state["admitted_helper"].is_null();
+		let manifest = if cached {
+			state["admitted_helper"].clone()
+		} else {
+			self.helper(name, &["manifest"]).await?
+		};
+		let is_compatible = serde_json::from_value::<HelperManifest>(manifest.clone())
+			.is_ok_and(|m| compatible_helper(&m));
+		if !cached {
+			let current = self.pod(name).await?;
+			if current.as_ref().and_then(|p| p.metadata.uid.as_deref()) != Some(uid) {
+				return Err(fail("stale_generation"));
+			}
+		}
+		if is_compatible {
+			if !cached && state["pod_uid"] == uid {
+				let path = self.space_file(name);
+				let mut persisted = if path.try_exists().map_err(|_| unavailable())? {
+					read(&path).map_err(|_| unavailable())?
+				} else {
+					state.clone()
+				};
+				if persisted["pod_uid"] == uid {
+					persisted["admitted_helper"] = manifest;
+					save(&path, &persisted).map_err(unwritten)?;
+					*state = persisted;
+				}
+			}
+			return Ok(());
+		}
+		let path = self.space_file(name);
+		let mut persisted = if path.try_exists().map_err(|_| unavailable())? {
+			read(&path).map_err(|_| unavailable())?
+		} else {
+			state.clone()
+		};
+		if persisted["pod_uid"] == uid {
+			persisted["admitted_helper"] = manifest;
+			persisted["compatible"] = json!(false);
+			persisted["admitted"] = json!(false);
+			if let Some(map) = persisted.as_object_mut() {
+				map.remove("admitted_pod_uid");
+			}
+			save(&path, &persisted).map_err(unwritten)?;
+			*state = persisted;
+		}
+		Err(fail("runner_protocol_mismatch"))
+	}
+
+	pub(crate) fn expire_commands(&self) -> Reply<()> {
 		for record in self.records()? {
 			if !active(&record)
 				&& record["status"] != "interrupted"
@@ -812,17 +1206,53 @@ impl Controller {
 							87300.
 						}
 				}) {
-				std::fs::remove_file(self.command_file(field(&record, "operation_id")?)?)
-					.map_err(|_| unavailable())?;
+				// Discard the output only after reserving the identity for the
+				// lifetime of this Pod generation. A crash may leave both files.
+				let expired = self.command_file(field(&record, "operation_id")?)?;
+				save(
+					&expired.with_extension("expired"),
+					&json!({
+						"status": record["status"],
+						"kind": record["kind"],
+						"request_digest": record["request_digest"],
+						"client_digest": record["client_digest"],
+					}),
+				)
+				.map_err(unwritten)?;
+				match crate::journal::remove(&expired) {
+					Ok(()) => {}
+					Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+					Err(_) => return Err(unavailable()),
+				}
 			}
 		}
+		Ok(())
+	}
+
+	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
+		let Start {
+			kind,
+			client_digest,
+			session,
+			staged,
+		} = start;
+		let id = canonical(&req.operation_id)?;
+		let path = self.command_file(id)?;
+		self.expire_commands()?;
 		let digest = request_identity(&json!(req));
-		if path.try_exists().map_err(|_| unavailable())? {
-			let prior = read(&path).map_err(|_| unavailable())?;
+		let expired = path.with_extension("expired");
+		let retained = path.try_exists().map_err(|_| unavailable())?;
+		if retained || expired.try_exists().map_err(|_| unavailable())? {
+			let prior = read(if retained { &path } else { &expired }).map_err(|_| unavailable())?;
 			if prior["status"] == "refused" {
 				return Err(fail("command_refused"));
 			}
-			if prior["kind"] != kind
+			// Reserve `command_refused` strictly for durable pre-start refusal
+			// tombstones. An expired executed command returns `command_conflict`
+			// so the Server reconciles conservatively instead of certifying no
+			// effects (#2233 item 4, #1822).
+			if !retained
+				|| prior["kind"] != kind
 				|| if let Some(d) = &client_digest {
 					prior["client_digest"].as_str() != Some(d)
 				} else {
@@ -833,13 +1263,14 @@ impl Controller {
 			return Ok(prior);
 		}
 		self.require_admission()?;
+		let (code, isolated) = command_code(&req, kind)?;
 		let cwd = req.cwd.as_deref().unwrap_or(".");
 		let timeout = req.timeout_seconds.unwrap_or(600);
 		if req.run_id.is_empty()
 			|| req.run_id.len() > 256
 			|| req.run_id.contains('\0')
-			|| req.code.contains('\0')
-			|| req.code.len() > if kind == "shell" { 65536 } else { 131072 }
+			|| code.contains('\0')
+			|| code.len() > if kind == "shell" { 65536 } else { 131072 }
 			|| cwd.starts_with('/')
 			|| cwd.contains('\0')
 			|| cwd.split('/').any(|p| p == "..")
@@ -848,12 +1279,19 @@ impl Controller {
 		{
 			return Err(bad());
 		}
-		let state = read(&self.space_file(name)).map_err(|_| fail("admission_unverified"))?;
+		let mut state = read(&self.space_file(name)).map_err(|_| fail("admission_unverified"))?;
 		let pod = self
 			.pod(name)
 			.await?
 			.ok_or_else(|| fail("pod_unavailable"))?;
 		let uid = pod.metadata.uid.ok_or_else(unavailable)?;
+		if state["pod_uid"] == uid
+			&& state["compatible"] == false
+			&& state["unconfirmed_stop"] != true
+			&& pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
+		{
+			return Err(fail("runner_protocol_mismatch"));
+		}
 		if state["pod_uid"] != uid
 			|| state["admitted"] != true
 			|| state["unconfirmed_stop"] == true
@@ -861,6 +1299,7 @@ impl Controller {
 		{
 			return Err(fail("admission_unverified"));
 		}
+		self.require_current_helper(name, &uid, &mut state).await?;
 		let fence = self.run_fence(&req.scratch_space_id, &req.run_id);
 		if fence.try_exists().map_err(|_| unavailable())?
 			&& (matches!(kind, "python_cell" | "python_session" | "mcp_session")
@@ -875,34 +1314,58 @@ impl Controller {
 		if room["pod_uid"] != uid {
 			return Err(fail("admission_unverified"));
 		}
-		for (used, limit) in [
-			("memory_bytes", "memory_limit"),
-			("threads", "process_limit"),
+		let busy = |resource: &str, used: u64, limit: u64| {
+			crate::refusal(
+				StatusCode::CONFLICT,
+				"queue_full".into(),
+				&format!("Scratch Space busy: {resource} {used}/{limit}"),
+			)
+		};
+		// The guard's ceiling was verified by the guest probe for this Pod UID.
+		// PID 1's own rlimit does not describe commands in the guest.
+		for (resource, ceiling) in [
+			("memory_bytes", &room["memory_limit"]),
+			("threads", &state["guard"]["guest_processes"]),
 		] {
-			let used = room[used]
+			let used = room[resource]
 				.as_u64()
 				.ok_or_else(|| fail("admission_unverified"))?;
-			let limit = room[limit]
+			let limit = ceiling
 				.as_u64()
 				.filter(|&n| n > 0)
 				.ok_or_else(|| fail("admission_unverified"))?;
 			if u128::from(used) * 5 >= u128::from(limit) * 4 {
-				return Err(fail("queue_full"));
+				return Err(busy(resource, used, limit));
 			}
 		}
 		let slots = state["command_slots"].as_u64().unwrap_or(8);
-		if self
-			.records()?
-			.iter()
-			.filter(|r| r["pod_uid"] == uid && active(r) && r["background"] == false)
-			.count() as u64
-			>= slots && !req.background
-		{
-			return Err(fail("queue_full"));
+		if !req.background {
+			let running = self
+				.records()?
+				.iter()
+				.filter(|r| r["pod_uid"] == uid && active(r) && r["background"] == false)
+				.count() as u64;
+			if running >= slots {
+				return Err(busy("commands", running, slots));
+			}
 		}
 		let proof = token();
 		let docker = state["docker_enabled"] == true;
-		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":req.code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":now(),"running_at":now(),"time_limited":req.background&&kind=="shell","notify_on_exit":req.notify_on_exit,"persistent_stop":true,"command_slots":slots});
+		if isolated
+			&& (docker
+				|| !state["admitted_helper"]["capabilities"]
+					.as_array()
+					.is_some_and(|caps| caps.iter().any(|c| c == "isolated_tests_v1")))
+		{
+			return Err(fail("runner_protocol_mismatch"));
+		}
+		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":now(),"running_at":now(),"time_limited":req.background&&kind=="shell","notify_on_exit":req.notify_on_exit,"persistent_stop":true,"command_slots":slots});
+		if isolated {
+			r["isolated_tests"] = json!(true);
+		}
+		if let Some(thread) = req.duty_thread_id {
+			r["duty_thread_id"] = json!(thread);
+		}
 		if r["time_limited"] == true {
 			// A base update waits for this process until then.
 			r["deadline"] = json!(now() + f64::from(timeout));
@@ -912,6 +1375,12 @@ impl Controller {
 		}
 		if let Some(id) = session {
 			r["session_operation_id"] = json!(id)
+		}
+		let mut private_files = None;
+		if let Some(staged) = staged {
+			r["staged"] = json!(staged.folder);
+			r["image_digest"] = json!(staged.image);
+			private_files = staged.private_files.then_some(staged.folder);
 		}
 		let role = if kind == "python_session" {
 			"session"
@@ -928,7 +1397,9 @@ impl Controller {
 		let mut command = vec![
 			HELPER.into(),
 			"supervise".into(),
-			if docker {
+			if isolated {
+				"investigation".into()
+			} else if docker {
 				"docker".into()
 			} else {
 				"normal".into()
@@ -939,11 +1410,8 @@ impl Controller {
 			cwd.into(),
 			deadline,
 			uid,
-			req.code,
-			self.config["output_bytes"]
-				.as_u64()
-				.unwrap_or(8388608)
-				.to_string(),
+			code,
+			self.output_limit(&r["kind"]).to_string(),
 			"proof-stdin".into(),
 		];
 		let mut input = String::new();
@@ -957,6 +1425,9 @@ impl Controller {
 			command.push("proxy-stdin".into());
 			input.push_str(&proxy(&self.config, &c.0)?);
 			input.push('\n')
+		}
+		if let Some(folder) = private_files {
+			command.extend(["private-files".into(), folder]);
 		}
 		let command = self.fence_exec(command)?;
 		self.touch(name, field(&r, "pod_uid")?)?;
@@ -1042,12 +1513,12 @@ impl Controller {
 	pub(crate) fn recover_commands(&self) -> Reply<()> {
 		self.recover_local_commands()?;
 		let tasks = self.global_root.join("task-pods");
-		if !tasks.try_exists().map_err(|_| unavailable())? {
+		if !tasks.try_exists().map_err(unreadable)? {
 			return Ok(());
 		}
-		for folder in std::fs::read_dir(tasks).map_err(|_| unavailable())? {
-			let folder = folder.map_err(|_| unavailable())?;
-			if !folder.file_type().map_err(|_| unavailable())?.is_dir() {
+		for folder in std::fs::read_dir(tasks).map_err(unreadable)? {
+			let folder = folder.map_err(unreadable)?;
+			if !folder.file_type().map_err(unreadable)?.is_dir() {
 				continue;
 			}
 			let pod = folder
@@ -1058,9 +1529,9 @@ impl Controller {
 				continue;
 			}
 			let prefix = format!("task-{pod}-");
-			for entry in std::fs::read_dir(folder.path()).map_err(|_| unavailable())? {
-				let entry = entry.map_err(|_| unavailable())?;
-				if !entry.file_type().map_err(|_| unavailable())?.is_dir() {
+			for entry in std::fs::read_dir(folder.path()).map_err(unreadable)? {
+				let entry = entry.map_err(unreadable)?;
+				if !entry.file_type().map_err(unreadable)?.is_dir() {
 					continue;
 				}
 				if let Some(generation) = entry
@@ -1246,8 +1717,9 @@ impl Controller {
 		input["host_evidence"] = report;
 		Ok((guard, input))
 	}
-	/// Start the Pod `b` describes on the claim `volume` allows, or prove the
-	/// one that already runs.
+	/// Start the Pod `b` describes with a Pod-owned CSI Generic Ephemeral Volume
+	/// (or size-bounded disk `emptyDir` fallback when no storage class is
+	/// configured, ADR 0278), or prove the one that already runs.
 	pub(crate) async fn ensure_pod(
 		&self,
 		b: &Value,
@@ -1263,15 +1735,10 @@ impl Controller {
 			.apply_policy(&serde_json::from_value(policy(&self.config)?).map_err(|_| bad())?)
 			.await
 			.map_err(|_| fail("admission_unverified"))?;
-		let claim = field(&settings["claim"]["metadata"], "name")?;
+		let claim = field(&settings, "claim_name")?;
+		let uses_csi = settings["uses_csi"] == true;
 		let image = field(b, "image")?;
 		let base = field(&settings["pod"]["spec"]["containers"][0], "image")?;
-		let existing = self
-			.kube
-			.get_claim(claim)
-			.await
-			.map_err(|_| unavailable())?;
-		volume.admit(existing.as_ref())?;
 		// The lease can end while the request waits or reads.
 		let placement = &b["placement"];
 		let warm = placement["task_id"].is_null();
@@ -1281,24 +1748,21 @@ impl Controller {
 			}
 			self.open_lease().map(|_| ())
 		};
-		let mounted = if let Some(v) = existing {
-			v
-		} else {
-			open()?;
+		let existing_pod = self.pod(&name).await?;
+		let existing_claim = if uses_csi {
 			self.kube
-				.create_claim(
-					&serde_json::from_value(settings["claim"].clone()).map_err(|_| bad())?,
-				)
+				.get_claim(claim)
 				.await
-				.map_err(|_| fail("volume_unprovisionable"))?
+				.map_err(|_| unavailable())?
+		} else {
+			None
 		};
-		// Other controllers may add labels of their own.
-		let held = json!(mounted.metadata.labels);
-		let wanted = settings["claim"]["metadata"]["labels"].as_object();
-		if !wanted.is_some_and(|wanted| wanted.iter().all(|(key, value)| held[key] == *value)) {
-			return Err(fail("unconfirmed_layer_volume"));
+		if uses_csi {
+			volume.admit(existing_claim.as_ref())?;
+		} else {
+			volume.admit_ephemeral(existing_pod.as_ref())?;
 		}
-		let mut pod = match self.pod(&name).await? {
+		let mut pod = match existing_pod {
 			Some(p) => p,
 			None => {
 				open()?;
@@ -1312,6 +1776,37 @@ impl Controller {
 		if pod.metadata.deletion_timestamp.is_some() {
 			return Err(fail("termination_unconfirmed"));
 		}
+		let mounted = if uses_csi {
+			let claim_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+			let found = loop {
+				if let Some(v) = self
+					.kube
+					.get_claim(claim)
+					.await
+					.map_err(|_| unavailable())?
+				{
+					break v;
+				}
+				if tokio::time::Instant::now() >= claim_deadline {
+					return Err(fail("volume_unprovisionable"));
+				}
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			};
+			// Verify CSI Generic Ephemeral claim labels match our template.
+			let held = json!(found.metadata.labels);
+			let wanted = settings["claim_labels"].as_object();
+			if !wanted.is_some_and(|wanted| wanted.iter().all(|(key, value)| held[key] == *value)) {
+				return Err(fail("unconfirmed_layer_volume"));
+			}
+			Some(found)
+		} else {
+			None
+		};
+		let mounted_uid = if let Some(ref c) = mounted {
+			c.metadata.uid.clone()
+		} else {
+			Some(format!("ephemeral-{uid}"))
+		};
 		let path = self.space_file(&name);
 		let mut state = if path.try_exists().map_err(|_| unavailable())? {
 			read(&path).map_err(|_| unavailable())?
@@ -1345,7 +1840,11 @@ impl Controller {
 		}
 		let slots = b["command_slots"].as_u64().unwrap_or(32);
 		let running = pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running");
-		if !warm && running && already_admitted(&state, &uid, mounted.metadata.uid.as_deref()) {
+		if !warm && running && state["pod_uid"] == uid && state["compatible"] == false {
+			return Err(fail("runner_protocol_mismatch"));
+		}
+		if !warm && running && already_admitted(&state, &uid, mounted_uid.as_deref()) {
+			self.require_current_helper(&name, &uid, &mut state).await?;
 			// The Pod keeps its admission while its guest is busy, but a receipt
 			// promises that it can take a command now.
 			self.helper(&name, &["ready"]).await?;
@@ -1369,13 +1868,20 @@ impl Controller {
 			if state != recorded {
 				save(&path, &state).map_err(unwritten)?;
 			}
-			return pod_receipt(name, claim, &mounted, image_changed);
+			return pod_receipt(
+				name,
+				claim,
+				mounted.as_ref(),
+				&current,
+				mounted_uid,
+				image_changed,
+			);
 		}
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 		state["pod_uid"] = json!(uid);
 		state["pod"] = json!(name);
 		state["claim"] = json!(claim);
-		state["claim_uid"] = json!(mounted.metadata.uid);
+		state["claim_uid"] = json!(mounted_uid);
 		state["task_generation"] = b["placement"]["task_generation"].clone();
 		state["scratch_space_id"] = json!(allocation(b)?);
 		state["admitted"] = json!(false);
@@ -1394,6 +1900,11 @@ impl Controller {
 			}
 			if let Some(s) = pod.status.as_ref() {
 				match s.phase.as_deref() {
+					// Pool reconciliation holds the execution lock. Yield to leased Tasks
+					// while Kubernetes waits for capacity, keeping the spare for retry.
+					Some("Pending") if warm && crate::task_pods::unschedulable(&pod) => {
+						return Err(unavailable());
+					}
 					Some("Running") => break,
 					Some("Failed" | "Succeeded") => return Err(fail("startup_failed")),
 					_ => {}
@@ -1415,13 +1926,11 @@ impl Controller {
 						.await;
 					if matches!(waiting.outcome,Outcome::Remote(s) if s.status.as_deref()==Some("Success"))
 					{
-						// The Pod names its volume by name only, and the name can have
-						// passed to another volume before the Pod mounted it. `prepare`
-						// waits here before its first write, so nothing goes on until
-						// the mounted volume is confirmed.
-						self.confirm_mount(b, claim, mounted.metadata.uid.as_deref())
-							.await?;
+						if uses_csi {
+							self.confirm_mount(b, claim, mounted_uid.as_deref()).await?;
+						}
 						state["guard"] = self.guarded(&pod, b, true).await?.1;
+						self.save_pod_guard(&uid, &state["guard"], false)?;
 						save(&path, &state).map_err(unwritten)?;
 						prepared = true
 					}
@@ -1436,17 +1945,17 @@ impl Controller {
 		let (guard, proof) = self.guarded(&pod, b, false).await?;
 		state["guard"] = proof;
 		state["guard_terminated"] = json!(false);
+		self.save_pod_guard(&uid, &state["guard"], false)?;
 		save(&path, &state).map_err(unwritten)?;
-		// This Runner may not have seen the init container wait.
-		self.confirm_mount(b, claim, mounted.metadata.uid.as_deref())
-			.await?;
+		if uses_csi {
+			// This Runner may not have seen the init container wait.
+			self.confirm_mount(b, claim, mounted_uid.as_deref()).await?;
+		}
 		let helper: HelperManifest =
 			serde_json::from_value(self.helper(&name, &["manifest"]).await?)
 				.map_err(|_| fail("runner_protocol_mismatch"))?;
-		let compatible = helper.protocol_version.is_supported()
-			&& HELPER_OPERATIONS
-				.iter()
-				.all(|&s| helper.capabilities.contains(s));
+		let compatible = compatible_helper(&helper);
+		state["admitted_helper"] = json!(helper);
 		if compatible {
 			let space = field(placement, "scratch_space_id")?;
 			let mut request = json!({"uid":uid,"space":space,"version":placement["base_manifest"],"source":resolved_source,"image":image});
@@ -1515,7 +2024,7 @@ impl Controller {
 				}
 				tokio::time::sleep(Duration::from_millis(250)).await;
 			}
-			let report = self.helper(&name, &["probe", mode, root, "user"]).await?;
+			let mut report = self.helper(&name, &["probe", mode, root, "user"]).await?;
 			verify_guest(&report, docker, limit)?;
 			if !docker && limit > 64 {
 				verify_guest(
@@ -1525,6 +2034,10 @@ impl Controller {
 					false,
 					64,
 				)?;
+				// A gVisor exec may share its limit set with the container.
+				// Check what the next exec inherits before opening admission.
+				report = self.helper(&name, &["probe", mode, root, "user"]).await?;
+				verify_guest(&report, false, limit)?;
 			}
 			state["guard"]["user_evidence"] = report;
 			self.helper(&name, &["image-status", image]).await?["image_changed"]
@@ -1537,7 +2050,7 @@ impl Controller {
 			.await?;
 		let digest = actual.rsplit_once('@').map(|p| p.1);
 		let observation = json!({"pod_uid":uid,"generation":placement["pod_generation"],"base_digest":digest,"compatible":compatible,"update_detected":update});
-		let metadata = json!({"scratch_space_id":allocation(b)?,"pod":name,"claim":claim,"claim_uid":mounted.metadata.uid,"last_command_at":now(),"docker_enabled":b["docker_enabled"],"command_slots":slots,"admitted":compatible&&!warm});
+		let metadata = json!({"scratch_space_id":allocation(b)?,"pod":name,"claim":claim,"claim_uid":mounted_uid,"last_command_at":now(),"docker_enabled":b["docker_enabled"],"command_slots":slots,"admitted":compatible&&!warm});
 		if compatible && !warm {
 			state["admitted_pod_uid"] = json!(uid)
 		}
@@ -1545,10 +2058,32 @@ impl Controller {
 		map.extend(metadata.as_object().unwrap().clone());
 		map.extend(observation.as_object().unwrap().clone());
 		save(&path, &state).map_err(unwritten)?;
-		pod_receipt(name, claim, &mounted, changed)
+		pod_receipt(name, claim, mounted.as_ref(), &pod, mounted_uid, changed)
+	}
+	/// Persist a closed command-admission gate under the same `execution_lock`
+	/// used by `accept_command`, keeping new submissions refused through final
+	/// checkpoint capture (ADR 0278).
+	pub(crate) async fn close_command_admission(&self, pod: &str, uid: &str) -> Reply<()> {
+		let _lock = self.execution_lock.lock().await;
+		let path = self.space_file(pod);
+		let mut state = read(&path).map_err(|_| unavailable())?;
+		if state["pod_uid"] == uid {
+			state["admitted"] = json!(false);
+			if let Some(map) = state.as_object_mut() {
+				map.remove("admitted_pod_uid");
+			}
+			save(&path, &state).map_err(unwritten)?;
+		}
+		Ok(())
 	}
 	/// Tell the guest whether it may take commands, and how many at a time.
-	async fn allow_commands(&self, pod: &str, uid: &str, open: bool, slots: u64) -> Reply<()> {
+	pub(crate) async fn allow_commands(
+		&self,
+		pod: &str,
+		uid: &str,
+		open: bool,
+		slots: u64,
+	) -> Reply<()> {
 		let patch = json!({"metadata":{"uid":uid,"annotations":{
 			"aidash.run/command-admission": if open { "1" } else { "0" },
 			"aidash.run/command-slots": slots.to_string(),
@@ -1588,13 +2123,66 @@ impl Controller {
 		let gone = async {
 			// A failed read says nothing about the deletion, so it is repeated.
 			while self.kube.get_claim(claim).await.map_or(true, |held| {
-				held.and_then(|held| held.metadata.uid).as_deref() == Some(uid)
+				held.is_some_and(|claim| {
+					claim
+						.metadata
+						.uid
+						.as_deref()
+						.is_none_or(|seen| seen.is_empty() || seen == uid)
+				})
 			}) {
 				tokio::time::sleep(Duration::from_millis(250)).await;
 			}
 		};
 		tokio::time::timeout(wait, gone).await.is_ok()
 	}
+	async fn confirm_guard_proof(&self, uid: &str, guard_binding: &Value) -> Reply<()> {
+		let mut proof = guard_binding.clone();
+		if uid.is_empty() || proof["pod_uid"] != uid {
+			return Err(fail("termination_unconfirmed"));
+		}
+		let guard = self.guard_name(field(&proof, "cluster_node")?).await?;
+		proof["action"] = json!("terminate");
+		if self.guard_call(&guard, &proof).await?["termination_confirmed"] != true {
+			return Err(fail("termination_unconfirmed"));
+		}
+		Ok(())
+	}
+
+	/// Confirm physical termination of exact Pod `uid` with its recorded node
+	/// guard and persist the per-UID proof so restarts and same-name
+	/// replacements retain it without ever applying it to another UID.
+	async fn confirm_uid_stopped(
+		&self,
+		pod: &str,
+		uid: &str,
+		current_state: Option<&mut Value>,
+	) -> Reply<()> {
+		let Some((guard_binding, already_terminated)) = self.read_pod_guard(pod, uid)? else {
+			return Err(fail("termination_unconfirmed"));
+		};
+		if !already_terminated {
+			self.confirm_guard_proof(uid, &guard_binding).await?;
+			self.save_pod_guard(uid, &guard_binding, true)?;
+		}
+		if let Some(state) = current_state {
+			if state["pod_uid"] == uid {
+				state["guard_terminated"] = json!(true);
+			}
+		} else {
+			let _lock = self.execution_lock.lock().await;
+			let path = self.space_file(pod);
+			if path.try_exists().map_err(|_| unavailable())? {
+				let mut state = read(&path).map_err(|_| unavailable())?;
+				if state["pod_uid"] == uid && state["guard_terminated"] != true {
+					state["guard_terminated"] = json!(true);
+					save(&path, &state).map_err(unwritten)?;
+				}
+			}
+		}
+		Ok(())
+	}
+
 	/// Stop the Pod of `b` with the node guard's proof, and settle its journal.
 	/// Its volume stays.
 	pub(crate) async fn stop_pod(&self, b: &Value) -> Reply<()> {
@@ -1605,8 +2193,12 @@ impl Controller {
 		} else {
 			json!({"scratch_space_id":allocation(b)?})
 		};
+		let mut out_of_memory = false;
 		let uid = match self.pod(&name).await? {
-			Some(pod) => Some(pod.metadata.uid.ok_or_else(unavailable)?),
+			Some(pod) => {
+				out_of_memory = crate::task_pods::out_of_memory(&pod);
+				Some(pod.metadata.uid.ok_or_else(unavailable)?)
+			}
 			None => None,
 		};
 		if let Some(uid) = &uid {
@@ -1617,24 +2209,34 @@ impl Controller {
 				if b["placement"].is_null() {
 					return Err(fail("stale_generation"));
 				}
+				// Preserve the previous Pod's guard binding before switching
+				// the space record to the replacement Pod occupying `name`.
+				self.preserve_space_guard(&state)?;
 				// Kubernetes, not this journal, says which Pod a placement
-				// names (ADR 0217). No guard record proves anything about it.
+				// names (ADR 0217). No guard record of an older UID proves
+				// anything about this replacement.
 				let task = &b["placement"]["task_generation"];
 				state = json!({"scratch_space_id":allocation(b)?,"pod":name.as_str(),"pod_uid":uid,"task_generation":task});
+				if let Some((guard_binding, terminated)) = self.read_pod_guard(&name, uid)? {
+					state["guard"] = guard_binding;
+					state["guard_terminated"] = json!(terminated);
+				}
+			}
+			if out_of_memory {
+				// `closing` saves it before the Pod and its status go away.
+				state["out_of_memory"] = json!(true);
 			}
 		}
 		if !state["guard"].is_null() && state["guard_terminated"] != true {
 			self.closing(&path, &mut state, b)?;
-			let mut proof = state["guard"].clone();
-			if proof["pod_uid"] != state["pod_uid"] {
-				return Err(fail("termination_unconfirmed"));
-			}
-			let guard = self.guard_name(field(&proof, "cluster_node")?).await?;
-			proof["action"] = json!("terminate");
-			if self.guard_call(&guard, &proof).await?["termination_confirmed"] != true {
-				return Err(fail("termination_unconfirmed"));
-			}
-			state["guard_terminated"] = json!(true);
+			let state_uid = state["pod_uid"]
+				.as_str()
+				.filter(|u| !u.is_empty())
+				.ok_or_else(|| fail("termination_unconfirmed"))?
+				.to_owned();
+			self.preserve_space_guard(&state)?;
+			self.confirm_uid_stopped(&name, &state_uid, Some(&mut state))
+				.await?;
 			save(&path, &state).map_err(unwritten)?;
 		}
 		if let Some(uid) = uid {
@@ -1645,11 +2247,17 @@ impl Controller {
 				.map_err(|_| fail("termination_unconfirmed"))?;
 		}
 		// Its generation never starts again. A Pod that already took over the name
-		// keeps its own commands.
+		// keeps its own commands; any older Pod's active commands settle only once
+		// that exact older UID's physical stop is proven by its own node guard.
 		let holder = json!(self.pod(&name).await?.and_then(|p| p.metadata.uid));
 		for mut r in self.records()? {
 			if r["pod"] == name && active(&r) && (holder.is_null() || r["pod_uid"] != holder) {
-				self.settle_lost(&mut r)?
+				let Some(record_uid) = r["pod_uid"].as_str().filter(|u| !u.is_empty()) else {
+					return Err(fail("termination_unconfirmed"));
+				};
+				self.confirm_uid_stopped(&name, record_uid, Some(&mut state))
+					.await?;
+				self.settle_lost(&mut r)?;
 			}
 		}
 		state["unconfirmed_stop"] = json!(false);
@@ -1686,7 +2294,11 @@ impl Controller {
 			.await
 			.map_err(|_| unavailable())?
 		{
-			let uid = volume.metadata.uid.ok_or_else(unavailable)?;
+			let uid = volume
+				.metadata
+				.uid
+				.filter(|uid| !uid.is_empty())
+				.ok_or_else(unavailable)?;
 			if state["claim_uid"] != uid {
 				return Err(fail("unconfirmed_layer_volume"));
 			}
@@ -1698,37 +2310,118 @@ impl Controller {
 				return Err(fail("purge_unconfirmed"));
 			}
 		}
-		std::fs::remove_file(path).map_err(|_| unavailable())
+		crate::journal::remove(&path).map_err(|_| unavailable())
 	}
-	pub(crate) fn has_activity(&self, b: &Value) -> Reply<bool> {
+	/// How long the Pod incarnation `uid` has run no command, 0 while one holds
+	/// it. `None` while no command can run on it.
+	pub(crate) fn idle_seconds(&self, b: &Value, uid: &str) -> Reply<Option<u64>> {
+		let name = pod_name(b)?;
+		let state = match read(&self.space_file(&name)) {
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+			state => state.map_err(|_| unavailable())?,
+		};
+		let Some(last) = state["last_command_at"]
+			.as_f64()
+			.filter(|_| state["pod_uid"] == uid && state["admitted"] == true)
+		else {
+			return Ok(None);
+		};
+		if self.is_held(b)? {
+			return Ok(Some(0));
+		}
+		Ok(Some((now() - last).max(0.) as u64))
+	}
+	/// Whether a command, a timed process or a viewer keeps the Pod.
+	pub(crate) fn is_held(&self, b: &Value) -> Reply<bool> {
+		self.is_busy(b, holds_pod)
+	}
+	/// Whether anything still runs in the Pod, what a command left included.
+	fn has_activity(&self, b: &Value) -> Reply<bool> {
+		self.is_busy(b, active)
+	}
+	fn is_busy(&self, b: &Value, counts: fn(&Value) -> bool) -> Reply<bool> {
 		let name = pod_name(b)?;
 		Ok(self
 			.records()?
 			.iter()
-			.any(|r| r["pod"] == name && active(r))
+			.any(|r| r["pod"] == name && counts(r))
 			|| read(&self.space_file(&name))
 				.ok()
 				.and_then(|s| s["last_command_at"].as_f64())
 				.is_some_and(|t| t > now()))
 	}
+
+	/// Stop any active commands (and background children they spawned) on the
+	/// live Pod before capturing a final Task Layer checkpoint so no writer
+	/// races verification or disappears between verification and `StopPod`
+	/// (ADR 0278). Keeps the owning Pod and its ephemeral volume alive.
+	pub(crate) async fn quiesce_active_commands(
+		&self,
+		pod_name: &str,
+		pod_uid: &str,
+		placement: &Value,
+	) -> Reply<()> {
+		let active_ids: Vec<String> = self
+			.records()?
+			.into_iter()
+			.filter(|r| r["pod"] == pod_name && active(r))
+			.filter_map(|r| r["operation_id"].as_str().map(str::to_owned))
+			.collect();
+		for id in &active_ids {
+			// Use `stop` (not `stop-command`) so background processes started by
+			// the command are halted as well while retaining the Pod.
+			if let Err(err) = self.helper(pod_name, &["stop", id, pod_uid]).await {
+				tracing::warn!(
+					code = ?err.code(),
+					message = err.message(),
+					pod = pod_name,
+					operation = id,
+					"helper stop before final checkpoint failed"
+				);
+			}
+		}
+		if active_ids.is_empty() {
+			return Ok(());
+		}
+		let body = json!({"placement": placement});
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+		loop {
+			if !self.has_activity(&body)? {
+				return Ok(());
+			}
+			if tokio::time::Instant::now() >= deadline {
+				return Err(crate::refusal(
+					StatusCode::CONFLICT,
+					aidash_runner_protocol::ExecutionPodErrorCode::CommandConflict,
+					"Task Layer still has active writers; refusing racing final checkpoint",
+				));
+			}
+			tokio::time::sleep(Duration::from_millis(200)).await;
+		}
+	}
 }
-/// What `pods/ensure` answers. The UID of the claim and its Thread wipes name
-/// the volume behind the Pod, so that a patch receipt is only looked for on the
-/// volume the patch was claimed on (#2188).
+/// What `pods/ensure` answers. The UID of the Pod-owned ephemeral volume and
+/// its Thread wipes identify the volume behind the Pod (#2188, ADR 0278).
 fn pod_receipt(
-	pod: String,
+	pod_name: String,
 	claim: &str,
-	volume: &PersistentVolumeClaim,
+	volume: Option<&PersistentVolumeClaim>,
+	pod: &Pod,
+	claim_uid: Option<String>,
 	image_changed: bool,
 ) -> Reply<PodReceipt> {
+	let clears = match volume {
+		Some(volume) => thread_clears(volume)?,
+		None => crate::task_pods::pod_thread_clears(pod)?,
+	};
 	Ok(PodReceipt {
 		protocol: "aidash-runner/3".into(),
-		pod,
+		pod: pod_name,
 		claim: claim.into(),
 		reset: false,
 		image_changed,
-		claim_uid: volume.metadata.uid.clone(),
-		clears: thread_clears(volume)?,
+		claim_uid,
+		clears,
 	})
 }
 fn policy(cfg: &Value) -> Reply<Value> {
@@ -1803,7 +2496,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 		.as_u64()
 		.filter(|&n| n > 0)
 		.ok_or_else(bad)?;
-	// A claim outlives Pods, so it carries no generation (ADR 0217).
+	// Pod-owned CSI Generic Ephemeral Volume labels (ADR 0278).
 	let claim_labels = json!({
 		"aidash.run/task-layer": layer,
 		"aidash.run/scratch-space": space,
@@ -1814,7 +2507,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	if let Some(task_gen) = placement["task_generation"].as_u64().filter(|&n| n > 0) {
 		labels["aidash.run/task-generation"] = json!(task_gen.to_string());
 	}
-	let claim_name = format!("task-layer-{layer}");
+	let claim_name = format!("{name}-scratch");
 	let memory = b["memory_bytes"].as_u64().ok_or_else(bad)?;
 	let storage = b["capacity_bytes"].as_u64().ok_or_else(bad)?;
 	let cpu = b["cpu_millis"]
@@ -1836,10 +2529,32 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	{
 		return Err(bad());
 	}
-	let mut claim = json!({"metadata":{"name":claim_name,"labels":claim_labels},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":storage.to_string()}}}});
-	if let Some(class) = cfg["storage_class"].as_str() {
-		claim["spec"]["storageClassName"] = json!(class)
-	}
+	let storage_class = cfg["storage_class"]
+		.as_str()
+		.filter(|class| !class.is_empty());
+	let uses_csi = storage_class.is_some();
+	let scratch_volume = if let Some(class) = storage_class {
+		json!({
+			"name": "scratch",
+			"ephemeral": {
+				"volumeClaimTemplate": {
+					"metadata": { "labels": claim_labels },
+					"spec": {
+						"accessModes": ["ReadWriteOnce"],
+						"storageClassName": class,
+						"resources": { "requests": { "storage": storage.to_string() } }
+					}
+				}
+			}
+		})
+	} else {
+		// Clusters without CSI ephemeral volume support fall back to a
+		// size-bounded disk emptyDir (never memory-backed, ADR 0278).
+		json!({
+			"name": "scratch",
+			"emptyDir": { "sizeLimit": storage.to_string() }
+		})
+	};
 	let docker = b["docker_enabled"].as_bool().ok_or_else(bad)?;
 	let mut caps = vec![
 		"SYS_ADMIN",
@@ -1877,8 +2592,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 		json!({"name":"AIDASH_DOCKER_ENABLED","value":docker.to_string()}),
 		json!({"name":"AIDASH_IMAGE_ID","value":image}),
 	];
-	let mut volumes =
-		vec![json!({"name":"scratch","persistentVolumeClaim":{"claimName":claim_name}})];
+	let mut volumes = vec![scratch_volume];
 	let mut mounts = vec![json!({"name":"scratch","mountPath":"/scratch-system"})];
 	for (key, dir, limit) in [
 		("helpers", "/.aidash-helpers", 67108864),
@@ -1935,12 +2649,385 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	);
 	let metadata = json!({"name":name,"labels":labels,"annotations":{"aidash.run/settings":hash,"aidash.run/task-reservation":reservation.to_string(),"aidash.run/epoch":(now() as u64).to_string(),"aidash.run/task-placement":placement.to_string()}});
 	let spec = json!({"runtimeClassName":runtime,"nodeSelector":selector,"tolerations":cfg["tolerations"],"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,"hostNetwork":false,"hostPID":false,"hostIPC":false,"volumes":volumes,"containers":[execution],"initContainers":[helpers,init],"resources":{"requests":requests,"limits":capacity}});
-	Ok(json!({"claim":claim,"pod":{"metadata":metadata,"spec":spec}}))
+	Ok(
+		json!({"claim_name":claim_name,"claim_labels":claim_labels,"uses_csi":uses_csi,"pod":{"metadata":metadata,"spec":spec}}),
+	)
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn a_missing_or_replaced_pod_is_not_a_command_stop_proof() {
+		let record = json!({"pod_uid":"old"});
+		assert!(!guard_matches_command(&json!({}), &record));
+		assert!(!guard_matches_command(&json!({"pod_uid":"old"}), &record));
+		assert!(!guard_matches_command(
+			&json!({"pod_uid":"old","guard":{"pod_uid":"new"}}),
+			&record
+		));
+		assert!(!guard_matches_command(
+			&json!({"pod_uid":"new","guard":{"pod_uid":"old"}}),
+			&record
+		));
+		assert!(guard_matches_command(
+			&json!({"pod_uid":"old","guard":{"pod_uid":"old"}}),
+			&record
+		));
+	}
+
+	#[tokio::test]
+	async fn stale_old_uid_stop_pod_refuses_without_deleting_replacement_pod() {
+		use crate::kube_transport::{Exec, Execution, KubeTransport, Watch};
+		use aidash_runner_protocol::ExecutionPodErrorCode;
+		use k8s_openapi::api::core::v1::Pod;
+		use std::sync::{
+			Arc,
+			atomic::{AtomicUsize, Ordering},
+		};
+
+		#[derive(Clone)]
+		struct ReplacementKube {
+			pod: Pod,
+			deletes: Arc<AtomicUsize>,
+		}
+		#[async_trait::async_trait]
+		impl KubeTransport for ReplacementKube {
+			async fn get(&self, name: &str) -> anyhow::Result<Option<Pod>> {
+				Ok((self.pod.metadata.name.as_deref() == Some(name)).then(|| self.pod.clone()))
+			}
+			async fn list(&self, _: &str) -> anyhow::Result<Vec<Pod>> {
+				Ok(vec![self.pod.clone()])
+			}
+			async fn create(&self, _: &Pod) -> anyhow::Result<Pod> {
+				unimplemented!()
+			}
+			async fn delete(&self, _: &str, _: &str, _: Duration) -> anyhow::Result<()> {
+				self.deletes.fetch_add(1, Ordering::SeqCst);
+				Ok(())
+			}
+			async fn patch(&self, _: &str, _: Value) -> anyhow::Result<Pod> {
+				unimplemented!()
+			}
+			async fn resize(&self, _: &str, _: Value) -> anyhow::Result<Pod> {
+				unimplemented!()
+			}
+			fn watch(&self, _: &str) -> Watch {
+				unimplemented!()
+			}
+			async fn exec(&self, _: Exec) -> Execution {
+				unimplemented!()
+			}
+		}
+
+		let pod_id = "00000000-0000-0000-0000-000000000005";
+		let space_id = "00000000-0000-0000-0000-000000000001";
+		let placement = json!({
+			"pod_id": pod_id,
+			"pod_generation": 1,
+			"task_generation": 1,
+			"scratch_space_id": space_id,
+		});
+		let body = json!({
+			"placement": placement,
+			"pod_uid": "old-admitted-uid",
+			"reason": "pod_lost",
+		});
+		let pod: Pod = serde_json::from_value(json!({
+			"metadata": {
+				"name": pod_name(&body).unwrap(),
+				"uid": "new-replacement-uid",
+			}
+		}))
+		.unwrap();
+		let deletes = Arc::new(AtomicUsize::new(0));
+		let kube = ReplacementKube {
+			pod,
+			deletes: deletes.clone(),
+		};
+		let root = tempfile::tempdir().unwrap();
+		let controller = Controller::new(Arc::new(kube), root.path().to_path_buf(), json!({}));
+		let err = controller
+			.execution_scope(&body)
+			.unwrap()
+			.stop_pod(&body)
+			.await
+			.unwrap_err();
+		assert_eq!(err.code(), &ExecutionPodErrorCode::StaleGeneration);
+		assert_eq!(deletes.load(Ordering::SeqCst), 0);
+	}
+
+	#[tokio::test]
+	async fn concurrent_stale_preserve_cannot_downgrade_confirmed_pod_guard_proof() {
+		use crate::kube_transport::{Exec, Execution, KubeTransport, Outcome, Output, Watch};
+		use k8s_openapi::api::core::v1::Pod;
+		use k8s_openapi::apimachinery::pkg::apis::meta::v1::Status;
+		use std::sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		};
+		use tokio::sync::Barrier;
+
+		#[derive(Clone)]
+		struct GuardKube {
+			replacement: Pod,
+			pod_present: Arc<AtomicBool>,
+			guard_available: Arc<AtomicBool>,
+			namespace_self: bool,
+		}
+		#[async_trait::async_trait]
+		impl KubeTransport for GuardKube {
+			fn namespace(&self, _: &str) -> Option<Arc<dyn KubeTransport>> {
+				let mut cloned = self.clone();
+				cloned.namespace_self = true;
+				Some(Arc::new(cloned))
+			}
+			async fn get(&self, name: &str) -> anyhow::Result<Option<Pod>> {
+				Ok((self.pod_present.load(Ordering::SeqCst)
+					&& self.replacement.metadata.name.as_deref() == Some(name))
+				.then(|| self.replacement.clone()))
+			}
+			async fn list(&self, _: &str) -> anyhow::Result<Vec<Pod>> {
+				if self.namespace_self {
+					if !self.guard_available.load(Ordering::SeqCst) {
+						return Ok(vec![]);
+					}
+					let guard_pod: Pod = serde_json::from_value(json!({
+						"metadata": {"name": "guard-node-a"},
+						"spec": {"nodeName": "node-a"},
+						"status": {"phase": "Running"},
+					}))?;
+					return Ok(vec![guard_pod]);
+				}
+				Ok(vec![self.replacement.clone()])
+			}
+			async fn create(&self, _: &Pod) -> anyhow::Result<Pod> {
+				unimplemented!()
+			}
+			async fn delete(&self, _: &str, _: &str, _: Duration) -> anyhow::Result<()> {
+				Ok(())
+			}
+			async fn patch(&self, _: &str, _: Value) -> anyhow::Result<Pod> {
+				unimplemented!()
+			}
+			async fn resize(&self, _: &str, _: Value) -> anyhow::Result<Pod> {
+				unimplemented!()
+			}
+			fn watch(&self, _: &str) -> Watch {
+				unimplemented!()
+			}
+			async fn exec(&self, r: Exec) -> Execution {
+				assert!(
+					self.guard_available.load(Ordering::SeqCst),
+					"guard RPC must not be required after durable proof"
+				);
+				let req: Value = serde_json::from_slice(&r.input).unwrap();
+				assert_eq!(req["action"], "terminate");
+				assert_eq!(req["pod_uid"], "old-uid");
+				assert_eq!(req["container_name"], "execution");
+				assert_eq!(req["container_id"], "cid-exec");
+				Execution {
+					stdout: Output {
+						data: serde_json::to_vec(&json!({"termination_confirmed": true})).unwrap(),
+						truncated: false,
+					},
+					stderr: Output::default(),
+					outcome: Outcome::Remote(Box::new(Status {
+						status: Some("Success".into()),
+						..Default::default()
+					})),
+				}
+			}
+		}
+
+		let pod_id = "00000000-0000-0000-0000-000000000005";
+		let space_id = "00000000-0000-0000-0000-000000000001";
+		let placement = json!({
+			"pod_id": pod_id,
+			"pod_generation": 1,
+			"task_generation": 1,
+			"scratch_space_id": space_id,
+		});
+		let body = json!({"placement": placement});
+		let pname = pod_name(&body).unwrap();
+		let replacement: Pod = serde_json::from_value(json!({
+			"metadata": {
+				"name": pname,
+				"uid": "new-uid",
+			}
+		}))
+		.unwrap();
+		let pod_present = Arc::new(AtomicBool::new(true));
+		let guard_available = Arc::new(AtomicBool::new(true));
+		let kube = GuardKube {
+			replacement,
+			pod_present: pod_present.clone(),
+			guard_available: guard_available.clone(),
+			namespace_self: false,
+		};
+		let config = json!({
+			"node_guard": {
+				"namespace": "guard",
+				"selector": "app=node-guard",
+				"container": "guard",
+			}
+		});
+		let root = tempfile::tempdir().unwrap();
+		let controller = Controller::new(
+			Arc::new(kube.clone()),
+			root.path().to_path_buf(),
+			config.clone(),
+		);
+		let scope = controller.execution_scope(&body).unwrap();
+
+		// Seed an init-phase (`helpers`) binding (and even a prior init-phase
+		// termination proof) followed by the Running `execution` binding:
+		// `save_pod_guard` must advance monotonically from `helpers` -> `execution`,
+		// a stale `helpers` preserve must not revert it, and an init-phase proof
+		// must NOT satisfy termination for the `execution` container.
+		let init_guard = json!({
+			"pod_uid": "old-uid",
+			"cluster_node": "node-a",
+			"container_name": "helpers",
+			"container_id": "cid-init",
+		});
+		scope.save_pod_guard("old-uid", &init_guard, true).unwrap();
+		let old_guard = json!({
+			"pod_uid": "old-uid",
+			"cluster_node": "node-a",
+			"container_name": "execution",
+			"container_id": "cid-exec",
+		});
+		scope.save_pod_guard("old-uid", &old_guard, false).unwrap();
+		// Stale helpers preserve cannot revert execution binding or spoof proof.
+		scope.save_pod_guard("old-uid", &init_guard, false).unwrap();
+		let (active_guard, active_terminated) =
+			scope.read_pod_guard(&pname, "old-uid").unwrap().unwrap();
+		assert_eq!(active_guard["container_name"], "execution");
+		assert_eq!(active_guard["container_id"], "cid-exec");
+		assert!(
+			!active_terminated,
+			"helpers init proof must not satisfy execution container termination"
+		);
+		let space_path = scope.space_file(&pname);
+		let old_space = json!({
+			"scratch_space_id": allocation(&body).unwrap(),
+			"pod": pname,
+			"pod_uid": "old-uid",
+			"guard": old_guard,
+			"guard_terminated": false,
+		});
+		save(&space_path, &old_space).unwrap();
+		let op_old_1 = "00000000-0000-0000-0000-000000000101";
+		let op_old_2 = "00000000-0000-0000-0000-000000000102";
+		let op_new_1 = "00000000-0000-0000-0000-000000000103";
+		for (op, uid) in [
+			(op_old_1, "old-uid"),
+			(op_old_2, "old-uid"),
+			(op_new_1, "new-uid"),
+		] {
+			save(
+				&scope.command_file(op).unwrap(),
+				&json!({
+					"operation_id": op,
+					"run_id": "run-1",
+					"pod": pname,
+					"pod_uid": uid,
+					"status": "running",
+					"background": true,
+				}),
+			)
+			.unwrap();
+		}
+
+		// Barrier interleaving: Task A reads stale `guard_terminated = false` from
+		// space_file and pauses before calling `preserve_space_guard`; Task B
+		// confirms physical stop for `old-uid` and publishes `true`; Task A then
+		// releases and executes `preserve_space_guard` + overwrites space_file to `new-uid`.
+		let before_preserve = Arc::new(Barrier::new(2));
+		let after_confirm = Arc::new(Barrier::new(2));
+
+		let scope_a = scope.clone();
+		let space_path_a = space_path.clone();
+		let pname_a = pname.clone();
+		let alloc_a = allocation(&body).unwrap();
+		let b1 = before_preserve.clone();
+		let b2 = after_confirm.clone();
+		let preserve_task = tokio::spawn(async move {
+			let stale_state = read(&space_path_a).unwrap();
+			assert_eq!(stale_state["guard_terminated"], false);
+			b1.wait().await;
+			b2.wait().await;
+			scope_a.preserve_space_guard(&stale_state).unwrap();
+			save(
+				&space_path_a,
+				&json!({
+					"scratch_space_id": alloc_a,
+					"pod": pname_a,
+					"pod_uid": "new-uid",
+				}),
+			)
+			.unwrap();
+		});
+
+		let scope_b = scope.clone();
+		let pname_b = pname.clone();
+		let confirm_task = tokio::spawn(async move {
+			before_preserve.wait().await;
+			scope_b
+				.confirm_uid_stopped(&pname_b, "old-uid", None)
+				.await
+				.unwrap();
+			after_confirm.wait().await;
+		});
+
+		preserve_task.await.unwrap();
+		confirm_task.await.unwrap();
+
+		// Remove the old node guard and restart a fresh Controller over the same journal.
+		guard_available.store(false, Ordering::SeqCst);
+		let restarted = Controller::new(Arc::new(kube), root.path().to_path_buf(), config);
+		let restarted_scope = restarted.execution_scope(&body).unwrap();
+
+		let (_, archived_terminated) = restarted_scope
+			.read_pod_guard(&pname, "old-uid")
+			.unwrap()
+			.expect("old-uid guard record must remain archived");
+		assert!(
+			archived_terminated,
+			"stale preserve must not downgrade confirmed termination proof"
+		);
+
+		// Both original old-UID commands settle using the durable proof without the guard.
+		for op in [op_old_1, op_old_2] {
+			let settled = restarted_scope.look(op, false).await.unwrap();
+			match settled {
+				Look::Recorded(rec) => {
+					assert_eq!(rec["status"], "interrupted");
+					assert_eq!(rec["pod_stop_confirmed"], true);
+				}
+				other => panic!(
+					"expected settled record for {op}, got {:?}",
+					matches!(other, Look::Unconfirmed(_))
+				),
+			}
+		}
+
+		// Replacement-UID command never acquires old-UID's proof, even once
+		// the replacement Pod itself is gone from Kubernetes.
+		pod_present.store(false, Ordering::SeqCst);
+		assert!(
+			restarted_scope
+				.read_pod_guard(&pname, "new-uid")
+				.unwrap()
+				.is_none()
+		);
+		assert!(matches!(
+			restarted_scope.look(op_new_1, false).await.unwrap(),
+			Look::Unconfirmed(_)
+		));
+	}
+
 	#[test]
 	fn result_requires_authentication_and_matching_operation_and_run() {
 		let key = "secret";
@@ -1995,5 +3082,24 @@ mod tests {
 		let reply = reply("space", &record).unwrap();
 		assert_eq!(reply.scratch_space_id.as_deref(), Some("space"));
 		assert!(json!(reply).get("result_proof_key").is_none());
+	}
+	#[test]
+	fn a_tenants_own_proxy_takes_every_task_pod_credential() {
+		let config = json!({"proxy_endpoint":"http://192.0.2.1:1",
+			"tenant_proxy_endpoints":{"acme":"http://192.0.2.2:2"}});
+		let tenant = URL_SAFE_NO_PAD.encode("acme");
+		for kind in POD_CREDENTIALS {
+			let credential = format!("{kind}.space.{tenant}.id.random");
+			let Ok(url) = proxy(&config, &credential) else {
+				panic!("{kind} was refused")
+			};
+			assert_eq!(url, format!("http://aidash:{credential}@192.0.2.2:2"));
+		}
+		for credential in [
+			format!("aidash-ea-gw-v1.space.{tenant}.id.random"),
+			format!("aidash-script-v1.{tenant}.id.random"),
+		] {
+			assert!(proxy(&config, &credential).is_err());
+		}
 	}
 }

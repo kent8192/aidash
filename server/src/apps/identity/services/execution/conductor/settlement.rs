@@ -3,6 +3,7 @@
 //! when every destination is unambiguous; otherwise its work is Orphaned Work
 //! and the team fails.
 use super::*;
+use crate::database::lock_order::LockMode;
 use crate::{
 	apps::execution::{models::RunInput, services::input_ledger::closing},
 	store::Store,
@@ -18,25 +19,12 @@ use aidash_domain::{
 };
 use reinhardt::db::backends::TransactionExecutor;
 
-async fn card_of(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Uuid>> {
-	native::query_scalar::<Option<Uuid>>(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await
-	.map(Option::flatten)
-}
-
 /// The revision of the work a Participant's Run holds, while it holds any.
 pub(crate) async fn held_work_revision(
 	tx: &mut dyn TransactionExecutor,
 	run: &Run,
 ) -> Result<Option<u64>> {
-	let Some(card) = card_of(&mut *tx, run.thread_id).await? else {
+	let Some(card) = super::requests::parent_card(tx, run.thread_id).await? else {
 		return Ok(None);
 	};
 	let Some(team) = super::journal::read(tx, card).await? else {
@@ -98,39 +86,70 @@ pub(crate) struct LockedCard {
 	pub(super) team: Saved,
 }
 
-/// Team tools and stops lock the Card before member Tasks and Runs. A
-/// simultaneous cancellation must follow the same order, before any event.
-pub(crate) async fn lock_card(
+async fn lock_card_in_mode(
 	tx: &mut native::Transaction,
 	task: Uuid,
+	mode: LockMode,
 ) -> Result<Option<LockedCard>> {
-	let card: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.expr(reinhardt::query::Func::coalesce(vec![
-				Expr::col(("tasks", "node_handoff_card_id")).into(),
-				Expr::col(("threads", "card_thread_id")).into(),
-			]))
-			.from("tasks")
-			.inner_join(
-				"threads",
-				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
-			)
-			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
+	let Some((card, thread_id, queue_item_root)) =
+		native::query_as::<(Option<Uuid>, Uuid, Option<Uuid>)>(
+			&Query::select()
+				.expr_as(
+					reinhardt::query::Func::coalesce(vec![
+						Expr::col(("tasks", "node_handoff_card_id")).into(),
+						Expr::col(("threads", "card_thread_id")).into(),
+					]),
+					Alias::new("card"),
+				)
+				.column(("tasks", "thread_id"))
+				.column(("tasks", "work_queue_item_task_id"))
+				.from("tasks")
+				.inner_join(
+					"threads",
+					Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
+				)
+				.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["card", "thread_id", "work_queue_item_task_id"])
+		.fetch_optional(&mut **tx)
+		.await?
+	else {
+		return Ok(None);
+	};
+	// An Item Task running in the Card's own Thread has no `card_thread_id`,
+	// so match `work_queues::settle_in_tx_inner` and lock the Card before
+	// `finalization::task` takes `KeyShare` on that Thread row.
+	let card = card.or_else(|| (queue_item_root == Some(task)).then_some(thread_id));
 	let Some(card) = card else {
 		return Ok(None);
 	};
-	let Some(tenant) = lock_card_thread(tx, card).await? else {
+	let Some(tenant) = lock_card_thread_in_mode(tx, card, mode).await? else {
 		return Ok(None);
 	};
 	let Some(team) = super::journal::read(&mut **tx, card).await? else {
 		return Ok(None);
 	};
 	Ok(Some(LockedCard { card, tenant, team }))
+}
+
+/// Team tools and stops lock the Card before member Tasks and Runs. A
+/// simultaneous cancellation must follow the same order, before any event.
+pub(crate) async fn lock_card(
+	tx: &mut native::Transaction,
+	task: Uuid,
+) -> Result<Option<LockedCard>> {
+	lock_card_in_mode(tx, task, LockMode::Share).await
+}
+
+/// A successful Node completion routes its result under lock_open_root in
+/// this same transaction. Take that mode first, before locking the Task,
+/// because a later upgrade from SHARE is forbidden (ADR 0256).
+pub(crate) async fn lock_card_for_node_return(
+	tx: &mut native::Transaction,
+	task: Uuid,
+) -> Result<Option<LockedCard>> {
+	lock_card_in_mode(tx, task, LockMode::NoKeyUpdate).await
 }
 
 /// Waits for the right to write the Card's team state (ADR 0222), then
@@ -144,6 +163,14 @@ pub(crate) async fn lock_card(
 pub(crate) async fn lock_card_thread(
 	tx: &mut native::Transaction,
 	card: Uuid,
+) -> Result<Option<String>> {
+	lock_card_thread_in_mode(tx, card, LockMode::Share).await
+}
+
+async fn lock_card_thread_in_mode(
+	tx: &mut native::Transaction,
+	card: Uuid,
+	mode: LockMode,
 ) -> Result<Option<String>> {
 	let Some(tenant) = crate::apps::workspaces::models::Thread::tenant_in(&mut **tx, card).await?
 	else {
@@ -162,7 +189,7 @@ pub(crate) async fn lock_card_thread(
 			&mut **tx,
 			crate::database::lock_order::LockResource::Threads,
 			vec![crate::database::lock_order::LockKey::Uuid(card)],
-			crate::database::lock_order::LockMode::Share,
+			mode,
 			Query::select()
 				.column(Alias::new("tenant"))
 				.from("threads")
@@ -529,12 +556,12 @@ pub(crate) async fn failed(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::{
 		RunControl,
 		nodes::DeploymentId,
 		registry::EntityRef,
 		subnodes::{Allowance, SubnodeId},
-		tenancy::TenantName,
 		topology::{
 			self,
 			journal::{AppliedTopology, ParticipantBinding},
@@ -583,61 +610,7 @@ mod tests {
 		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap()
 	}
 
-	fn test_entry(kind: &str, id: &str, config: serde_json::Value) -> crate::registry::Entry {
-		serde_json::from_value(json!({
-			"id": id,
-			"version": "1.0.0",
-			"kind": kind,
-			"name": {"en": id, "ja": id},
-			"description": {"en": "test fixture"},
-			"capabilities": ["web.search"],
-			"languages": ["en"],
-			"config": config
-		}))
-		.unwrap()
-	}
-
-	async fn seed_agent(store: &Store) -> crate::registry::Entry {
-		let acme = TenantName::new("acme").unwrap();
-		let registry =
-			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap()
-	}
-
+	use crate::apps::identity::services::execution::conductor::registry_fixtures::seed_agent;
 	#[rstest::rstest]
 	#[tokio::test]
 	async fn orphaned_node_wakes_the_conductor_after_its_binding_is_removed(
@@ -758,7 +731,8 @@ mod tests {
 		assert!(stopped.state.node_tasks.is_empty());
 		let notices = RunInput::for_run(&mut *tx, conductor.id).await.unwrap();
 		assert!(notices.iter().any(|notice| notice.wakes_team()
-			&& notice.content.contains("peer ended while holding work")
+			&& notice.content.contains("task_orphaned")
+			&& notice.content.contains("peer")
 			&& notice.content.contains(&delegated.id.to_string())));
 		tx.commit().await.unwrap();
 	}
@@ -1547,11 +1521,20 @@ mod tests {
 		);
 		tx.commit().await.unwrap();
 		if let Some(source) = pause {
-			use super::journal::reconcile::{reconcile_subnode, tests::test_federation};
-			let fed = test_federation(store.clone());
-			reconcile_subnode(&fed, &scope, card.id).await.unwrap();
+			use super::journal::reconcile::reconcile_subnode;
+			let fed = crate::federation::Federation::fixture(store.clone());
+			crate::database::test_root(async |outside| {
+				reconcile_subnode(outside, &fed, &scope, card.id).await
+			})
+			.await
+			.unwrap();
 			assert_eq!(
-				store.run(&scope, peer_run.id).await.unwrap().control,
+				crate::database::test_root(async |outside| store
+					.run(outside, &scope, peer_run.id)
+					.await)
+				.await
+				.unwrap()
+				.control,
 				RunControl::Paused
 			);
 			if parent {
@@ -1572,11 +1555,20 @@ mod tests {
 					.await
 					.unwrap();
 			}
-			reconcile_subnode(&fed, &scope, card.id).await.unwrap();
+			crate::database::test_root(async |outside| {
+				reconcile_subnode(outside, &fed, &scope, card.id).await
+			})
+			.await
+			.unwrap();
 			let preserve =
 				parent && source == aidash_domain::ControlSource::DeploymentAdministrator;
 			assert_eq!(
-				store.run(&scope, peer_run.id).await.unwrap().control,
+				crate::database::test_root(async |outside| store
+					.run(outside, &scope, peer_run.id)
+					.await)
+				.await
+				.unwrap()
+				.control,
 				if preserve {
 					RunControl::Paused
 				} else {
@@ -1584,7 +1576,12 @@ mod tests {
 				}
 			);
 			assert_eq!(
-				store.task(&scope, peer_task.id).await.unwrap().status,
+				crate::database::test_root(async |outside| store
+					.task(outside, &scope, peer_task.id)
+					.await)
+				.await
+				.unwrap()
+				.status,
 				if preserve {
 					TaskStatus::Running
 				} else {

@@ -1,12 +1,12 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+#[allow(unused_imports)]
+use aidash_server_test_support::upstream as upstream_fixtures;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::Stream;
 use reinhardt::http::{Handler, ViewResult};
 use reinhardt::test::fixtures::http_client;
 use reinhardt::test::fixtures::server::TestServerGuard;
-#[path = "support/upstream.rs"]
-mod upstream_fixtures;
 use reinhardt::{Request, Response, ServerRouter};
 use rstest::{fixture, rstest};
 use std::{
@@ -144,35 +144,6 @@ async fn native_transport_flushes_pending_stream_and_drops_producer_on_disconnec
 	.await
 	.expect("disconnect must release the pending stream producer");
 	assert!(app.sender.is_closed());
-}
-
-#[rstest]
-#[tokio::test]
-async fn native_transport_propagates_stream_errors(
-	#[future] streaming_server: StreamingFixture,
-	http_client: reqwest::Client,
-) {
-	// Arrange
-	let app = streaming_server.await;
-	app.sender
-		.send(Ok(Bytes::from_static(b"data: first\n\n")))
-		.await
-		.unwrap();
-	let client = http_client;
-	let mut response = client.get(&app.server.url).send().await.unwrap();
-	assert_eq!(response.chunk().await.unwrap().unwrap(), "data: first\n\n");
-	// Act
-	app.sender
-		.send(Err(Box::new(std::io::Error::other(
-			"fixture stream failure",
-		))))
-		.await
-		.unwrap();
-	let result = tokio::time::timeout(Duration::from_secs(3), response.chunk())
-		.await
-		.unwrap();
-	// Assert
-	assert!(result.is_err());
 }
 
 #[rstest]

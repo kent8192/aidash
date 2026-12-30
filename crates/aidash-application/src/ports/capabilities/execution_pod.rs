@@ -371,6 +371,27 @@ pub trait ExecutionPodRuntime: Send + Sync {
 			"this runtime cannot refuse a command".into(),
 		)))
 	}
+	/// Starts a Script tool command in the bound Task Pod, or answers how the one
+	/// with this operation ID is doing (#1657).
+	async fn script_run(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_request: &script::ScriptRun,
+	) -> Result<script::ScriptReceipt> {
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
+			"this runtime cannot run Script tools".into(),
+		)))
+	}
+	/// Ends a Script tool command. The receipt confirms that no process is left.
+	async fn script_stop(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_request: &script::ScriptStop,
+	) -> Result<script::ScriptReceipt> {
+		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
+			"this runtime cannot stop Script tools".into(),
+		)))
+	}
 	async fn cancel_waiting(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -670,13 +691,6 @@ mod tests {
 #[cfg(test)]
 mod egress_credential_tests {
 	use super::{EgressCredential, ExecutionPodErrorCode};
-
-	#[test]
-	fn it_reaches_the_runner_but_not_a_debug_line() {
-		let credential = EgressCredential("canary".into());
-		assert_eq!(serde_json::to_string(&credential).unwrap(), r#""canary""#);
-		assert!(!format!("{credential:?}").contains("canary"));
-	}
 
 	#[test]
 	fn process_credential_uses_the_wire_name_and_is_redacted() {

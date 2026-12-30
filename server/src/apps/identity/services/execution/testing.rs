@@ -4,14 +4,21 @@
 //! retirement path without driving the Conductor through a model call. They
 //! are not production entry points: no route calls them.
 use super::{Access, Error, Federation, Result, conductor};
-use crate::apps::execution::repositories::external_agent_profiles as profiles;
+use crate::apps::execution::repositories::{external_agent_profiles as profiles, settle};
 use crate::apps::identity::services::{identity::SubjectIdentity, interaction};
 use crate::apps::workspaces::repositories::goals;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use aidash_domain::{
 	Run, Task, TaskModel, Thread, nodes::NodeName, registry::EntityRef, run_state::WaitingState,
 };
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use std::{
+	collections::HashMap,
+	sync::{LazyLock, Mutex, PoisonError},
+	time::Instant,
 };
 use uuid::Uuid;
 
@@ -64,10 +71,12 @@ pub async fn start_conducted_handoff(
 					playbooks: interaction::StartPlaybooks::Chosen {
 						items: std::slice::from_ref(reference),
 						use_: aidash_domain::threads::playbooks::PlaybookUse::AsWritten,
+						standing_duties: Default::default(),
 					},
 					scratch_space_id: None,
 					correction: None,
 					share_intended: false,
+					completion_review: None,
 				},
 			)
 			.await
@@ -77,19 +86,18 @@ pub async fn start_conducted_handoff(
 			let root = opened
 				.task
 				.ok_or_else(|| Error::NotFound("Conducted Root Task".into()))?;
+			let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+			let mut run = f
+				.store
+				.runs(outside, &scope)
+				.await?
+				.into_iter()
+				.find(|run| run.task_id == root.id && run.thread_id == thread.id)
+				.ok_or_else(|| Error::NotFound("Conductor Run".into()))?;
 			let (thread, task, run, agent_task) =
-				Access::scoped(outside, &f.store, identity, async |access| {
+				Access::scoped(outside, &f.store, identity, async move |access| {
 					let task = access.task_read(root.id).await?;
-					let scope =
-						aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
-					let mut run = f
-						.store
-						.runs(&scope)
-						.await?
-						.into_iter()
-						.find(|run| run.task_id == task.id && run.thread_id == thread.id)
-						.ok_or_else(|| Error::NotFound("Conductor Run".into()))?;
-					goals::change(
+					crate::apps::identity::services::goal_edits::change(
 						&mut **access.tx,
 						&task,
 						&identity.subject,
@@ -185,9 +193,7 @@ pub async fn start_conducted_handoff(
 	// The delegation ran inside the transaction just committed, so read the
 	// Agent's Run in a fresh transaction.
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
-	let agent_run = f
-		.store
-		.runs(&scope)
+	let agent_run = crate::database::test_root(async |outside| f.store.runs(outside, &scope).await)
 		.await?
 		.into_iter()
 		.find(|candidate| candidate.task_id == agent_task)
@@ -221,7 +227,50 @@ pub async fn delegate_external(
 	.await
 }
 
+impl super::Step {
+	/// Run the worker copy and pause between its transaction and the
+	/// attempt to restore the original step lease. The copy takes the lease
+	/// first, as a step that calls tools holds it.
+	pub async fn drive_copy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &crate::store::Store,
+		input: serde_json::Value,
+		before_restore: impl std::future::Future<Output = ()> + Send,
+	) -> Result<serde_json::Value> {
+		let authority = self.0.authority();
+		authority.take_back(outside).await?;
+		authority
+			.drive_tool_before_restore(
+				outside,
+				store,
+				&self.0.run,
+				("drive_copy", "test-copy"),
+				input,
+				before_restore,
+			)
+			.await
+	}
+}
+
 impl super::StepAuthority {
+	/// Run `work` as a step that calls tools does: its root starts first, and the
+	/// lease opens and ends inside that root. A root cannot start beside a lease.
+	async fn under_tool_lease<T>(
+		&self,
+		work: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> Result<T>,
+	) -> Result<T> {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.0.take_back(outside).await?;
+				let result = work(outside).await;
+				self.0.release().await?;
+				result
+			},
+		))
+		.await
+	}
+
 	/// Exercise the host's Task Plan operations under an admitted Conductor's lease.
 	/// A test can verify the runtime while the model-facing guide is being evaluated.
 	pub async fn task_plan_call(
@@ -237,21 +286,12 @@ impl super::StepAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		// The harness opens the execution lease again before dispatching a tool.
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.0
-					.conduct_from_tool(outside, f, run, operation, input, key)
-					.await
-			}),
-		)
-		.await;
-		self.0.access.write().await.release().await?;
-		result
+		self.under_tool_lease(async |outside| {
+			self.0
+				.conduct_from_tool(outside, f, run, operation, input, key)
+				.await
+		})
+		.await
 	}
 
 	/// Ask a person what became of tool call `call`, as the Conductor's
@@ -264,13 +304,12 @@ impl super::StepAuthority {
 		prompt: &str,
 		key: &str,
 	) -> Result<aidash_domain::HumanRequest> {
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
-		let result = self.0.ask_lost_call(f, run, call, prompt, key).await;
-		self.0.access.write().await.release().await?;
-		result
+		self.under_tool_lease(async |outside| {
+			self.0
+				.ask_lost_call(outside, f, run, call, prompt, key)
+				.await
+		})
+		.await
 	}
 
 	/// Run a team operation (`goal_propose`, `topology_check`,
@@ -305,20 +344,12 @@ impl super::StepAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.0
-					.conduct_from_tool(outside, f, run, operation, input, key)
-					.await
-			}),
-		)
-		.await;
-		self.0.access.write().await.release().await?;
-		result
+		self.under_tool_lease(async |outside| {
+			self.0
+				.conduct_from_tool(outside, f, run, operation, input, key)
+				.await
+		})
+		.await
 	}
 
 	/// Commit the same local handoff as the worker and lose just the volatile
@@ -332,10 +363,9 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut slot = self.0.access.write().await;
-		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+		let mut call = test_root(async |outside| self.0.call(outside).await).await?;
 		let result = batch::scope(async {
-			let lease = slot.active_mut()?;
+			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
 			let mut access = Access::under_lease(lease).await?;
 			batch::begin(&mut **access.tx).await?;
@@ -345,8 +375,7 @@ impl super::StepAuthority {
 			access.finish(result).await
 		})
 		.await;
-		slot.release().await?;
-		let mut receipt = result?;
+		let mut receipt = call.end(result).await?;
 		// conduct consumes this internal list before returning the receipt.
 		if let Some(map) = receipt.as_object_mut() {
 			map.remove("dispatch");
@@ -366,10 +395,9 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut slot = self.0.access.write().await;
-		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+		let mut call = test_root(async |outside| self.0.call(outside).await).await?;
 		let result = batch::scope(async {
-			let lease = slot.active_mut()?;
+			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
 			let mut access = Access::under_lease(lease).await?;
 			batch::begin(&mut **access.tx).await?;
@@ -405,8 +433,7 @@ impl super::StepAuthority {
 			access.finish(result).await
 		})
 		.await;
-		slot.release().await?;
-		result
+		call.end(result).await
 	}
 
 	/// Hand the root Task of `subnode` to its team as a Duty script, with the
@@ -420,10 +447,9 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut slot = self.0.access.write().await;
-		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+		let mut call = test_root(async |outside| self.0.call(outside).await).await?;
 		let result = batch::scope(async {
-			let lease = slot.active_mut()?;
+			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
 			let mut access = Access::under_lease(lease).await?;
 			batch::begin(&mut **access.tx).await?;
@@ -447,19 +473,16 @@ impl super::StepAuthority {
 			access.finish(result).await
 		})
 		.await;
-		slot.release().await?;
-		result
+		call.end(result).await
 	}
 
 	/// `task_plan_read` preparation (`plan::view`) under the Run's lease,
 	/// excluding tool dispatch and receipt persistence.
 	#[doc(hidden)]
-	pub async fn plan_view(&self, f: &Federation, run: &Run) -> Result<serde_json::Value> {
-		let mut slot = self.0.access.write().await;
-		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		let result = Box::pin(conductor::plan::view(slot.active_mut()?, run.thread_id)).await;
-		slot.release().await?;
-		Ok(serde_json::to_value(result?)?)
+	pub async fn plan_view(&self, _f: &Federation, run: &Run) -> Result<serde_json::Value> {
+		let mut call = test_root(async |outside| self.0.call(outside).await).await?;
+		let result = Box::pin(conductor::plan::view(call.access_mut()?, run.thread_id)).await;
+		Ok(serde_json::to_value(call.end(result).await?)?)
 	}
 
 	/// `team_stop` as the Conductor Run calls it.
@@ -470,27 +493,19 @@ impl super::StepAuthority {
 		reason: &str,
 		key: &str,
 	) -> Result<serde_json::Value> {
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.0
-					.conduct_from_tool(
-						outside,
-						f,
-						run,
-						"team_stop",
-						serde_json::json!({"reason":reason}),
-						key,
-					)
-					.await
-			}),
-		)
-		.await;
-		self.0.access.write().await.release().await?;
-		result
+		self.under_tool_lease(async |outside| {
+			self.0
+				.conduct_from_tool(
+					outside,
+					f,
+					run,
+					"team_stop",
+					serde_json::json!({"reason":reason}),
+					key,
+				)
+				.await
+		})
+		.await
 	}
 }
 
@@ -503,7 +518,28 @@ pub async fn work_queue_evaluation_pass(
 	f: &Federation,
 	now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-	conductor::work_queues::evaluation_pass_at(f, now).await
+	conductor::work_queues::evaluation_pass_at(f, now).await?;
+	sweep_card_writer(f).await
+}
+
+/// What the server's own [`settle::sweep`] does beside the queue evaluation: start
+/// the Card Writer again where an earlier turn gave up or was not started.
+async fn sweep_card_writer(f: &Federation) -> Result<()> {
+	static SWEPT: LazyLock<Mutex<HashMap<Uuid, Instant>>> = LazyLock::new(Default::default);
+	let waiting = test_root(async |outside| settle::waiting(outside, &f.store).await).await?;
+	for (tenant, card) in waiting {
+		{
+			let mut swept = SWEPT.lock().unwrap_or_else(PoisonError::into_inner);
+			let first_seen = *swept.entry(card).or_insert_with(Instant::now);
+			if first_seen.elapsed() < settle::SWEEP_EVERY {
+				continue;
+			}
+			swept.insert(card, Instant::now());
+		}
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+		settle::start(f.clone(), scope, card);
+	}
+	Ok(())
 }
 
 /// The coordinator of one external account (ADR 0252 §6), called as the sign-in
@@ -956,7 +992,7 @@ pub async fn recheck_admitting_run(
 	.ok_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::NotGranted,
 	))?;
-	let prepared = parent::describe(f, record).await;
+	let prepared = test_root(async |outside| parent::describe(outside, f, record).await).await;
 	after_describe().await;
 	// The scope ends with an error, so a refusal rolls back as it does in `require`.
 	let mut failure = None;
@@ -987,7 +1023,10 @@ pub async fn recheck_admitting_run(
 	.await;
 	if let Some(failure) = failure {
 		if let Some(id) = failure.retire_binding {
-			SubjectIdentity::retire_binding(&f.store.pool, id).await?;
+			test_root(async |outside| {
+				SubjectIdentity::retire_binding(outside, &f.store.pool, id).await
+			})
+			.await?;
 		}
 		return Err(failure.error);
 	}
@@ -1054,7 +1093,7 @@ pub async fn conductor_requests(
 /// sweep included, as the server's loop runs it.
 #[doc(hidden)]
 pub async fn reconcile_pass(f: &Federation) -> Result<()> {
-	conductor::journal::reconcile::reconcile(f).await
+	test_root(async |outside| conductor::journal::reconcile::reconcile(outside, f).await).await
 }
 
 /// Deliver an ordinary team notice to `run`: an input that has nothing to do
@@ -1235,4 +1274,181 @@ pub async fn run_is_writable(f: &Federation, run: Uuid) -> Result<bool> {
 		Err(error) if error.has_database_code("55P03") => Ok(false),
 		Err(error) => Err(error),
 	}
+}
+
+/// Exercise both authorization gates without dispatching to the Runner.
+pub async fn check_journal_query(store: &super::Store, run: &Run) -> Result<()> {
+	test_root(async |outside| {
+		super::journal_query_access(outside, store, run)
+			.await?
+			.finish(Ok(()))
+			.await
+	})
+	.await
+}
+
+/// Transaction-local uncommitted suffix inserted by [`probe_conducted_targets`]
+/// to verify `native::committed_row` and the `has_direct_appends` probe.
+#[doc(hidden)]
+pub struct ConductedSuffix {
+	pub tenant: String,
+	pub node: String,
+	pub card: Uuid,
+	pub sequence: i64,
+	pub dedup_key: String,
+}
+
+/// Key-share reservation target passed to `lock_order::queries::lock_event_keys`
+/// inside [`probe_conducted_targets`].
+#[doc(hidden)]
+pub struct ConductedEventKeys {
+	pub tenant: String,
+	pub node: String,
+	pub thread: Uuid,
+}
+
+/// Snapshot returned by [`probe_conducted_targets`] from the production
+/// `conductor::journal::fetch_targets` join.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConductedTargetSnapshot {
+	pub identity: crate::cache::JournalIdentity,
+	pub committed_sequence: u64,
+	pub head_dedup_key: Option<String>,
+	pub has_direct_appends: bool,
+}
+
+/// Execute the production `conductor::journal::fetch_targets` join inside the
+/// caller's transaction `tx`, optionally inserting a transaction-local
+/// (uncommitted) suffix row into `subnode_journal_events` before running
+/// `fetch_targets` a second time, and optionally reserving event keys through
+/// `lock_order::queries::lock_event_keys`. The caller owns `tx` and rolls it
+/// back so no transaction-local suffix ever commits.
+#[doc(hidden)]
+pub async fn probe_conducted_targets(
+	tx: &mut crate::database::native::Transaction,
+	deployment: &str,
+	subnode: Uuid,
+	uncommitted_suffix: Option<ConductedSuffix>,
+	reserve_keys: Option<ConductedEventKeys>,
+) -> Result<(
+	Option<ConductedTargetSnapshot>,
+	Option<ConductedTargetSnapshot>,
+)> {
+	use crate::apps::execution::models::subnode_journal::JournalEvent;
+	use reinhardt::db::orm::{Json, Model};
+
+	let map_target = |target: conductor::journal::SubnodeTarget| ConductedTargetSnapshot {
+		identity: target.identity,
+		committed_sequence: target.committed_sequence,
+		head_dedup_key: target.head_dedup_key,
+		has_direct_appends: target.has_direct_appends,
+	};
+	let before = conductor::journal::fetch_targets(&mut **tx, deployment, &[subnode])
+		.await?
+		.remove(&subnode)
+		.map(map_target);
+	let after = if let Some(suffix) = uncommitted_suffix {
+		JournalEvent::objects()
+			.insert_with_executor(
+				&mut **tx,
+				&JournalEvent {
+					subnode,
+					tenant: suffix.tenant,
+					node: suffix.node,
+					card: suffix.card,
+					sequence: suffix.sequence,
+					management_subnode: None,
+					dedup_key: suffix.dedup_key,
+					event: Json(serde_json::json!({"kind": "probe_suffix"})),
+				},
+			)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?;
+		conductor::journal::fetch_targets(&mut **tx, deployment, &[subnode])
+			.await?
+			.remove(&subnode)
+			.map(map_target)
+	} else {
+		None
+	};
+	if let Some(keys) = reserve_keys {
+		crate::database::lock_order::queries::lock_event_keys(
+			&mut **tx,
+			&keys.tenant,
+			Some(&keys.node),
+			Some(keys.thread),
+		)
+		.await?;
+	}
+	Ok((before, after))
+}
+
+/// Seed a released Task Layer backed by real catalogued blobs and a Space Base
+/// manifest so integration tests exercise genuine `judge::storage` file
+/// verification (ADR 0211). Not a production entry point.
+#[doc(hidden)]
+pub async fn seed_saved_task_layer(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	tenant: &str,
+	task_id: Uuid,
+	files: std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<Uuid> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let task = store.task(outside, &scope, task_id).await?;
+	let space = store
+		.thread(outside, &scope, task.thread_id)
+		.await?
+		.scratch_space_id;
+	crate::apps::execution::repositories::task_pods::seed_saved_layer(
+		outside, store, tenant, space, task_id, files,
+	)
+	.await
+}
+
+/// Append a real `file_read` (`own_task_layer`) Context Journal event for
+/// `run_id` and return the updated `Context` so callers can keep
+/// `task_executions.context` in sync while integration tests exercise genuine
+/// `judge::storage` ReadBack verification (ADR 0211). Not a production entry point.
+#[doc(hidden)]
+pub async fn seed_read_back_event(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	tenant: &str,
+	run_id: Uuid,
+	rel_path: &str,
+	content: &str,
+) -> Result<aidash_domain::context::Context> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let mut run = store.run(outside, &scope, run_id).await?;
+	run.context
+		.push(aidash_domain::context::ContextEvent::Tool {
+			call: aidash_domain::provider::ToolCall {
+				id: format!("readback-{}", Uuid::new_v4()),
+				name: "file_read".into(),
+				arguments: serde_json::json!({"path": rel_path}),
+			},
+			result: serde_json::json!({
+				"path": rel_path,
+				"content": content,
+				"encoding": "utf-8",
+				"size": content.len(),
+				"truncated": false,
+				"read": {"source": "own_task_layer", "task": run.task_id},
+			}),
+			media: None,
+		});
+	let run_id = run.id;
+	let updated = run.context.clone();
+	store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			crate::apps::execution::repositories::context_journal::append(
+				tx, run_id, &updated, false,
+			)
+			.await
+		})
+		.await?;
+	Ok(run.context)
 }

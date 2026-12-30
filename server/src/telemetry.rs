@@ -39,10 +39,18 @@ const EXPORTER_TARGETS: &[&str] = &["opentelemetry", "hyper", "h2", "reqwest", "
 struct Providers {
 	tracer: SdkTracerProvider,
 	meter: SdkMeterProvider,
+	exports_metrics: bool,
 	logger: Option<SdkLoggerProvider>,
 }
 
 static PROVIDERS: OnceLock<Providers> = OnceLock::new();
+static SAMPLE_METRICS: OnceLock<bool> = OnceLock::new();
+
+/// An embedding host may start services before initializing Aidash telemetry.
+/// Only skip sampling when our own recorder has no reader.
+pub(crate) fn should_sample_metrics() -> bool {
+	SAMPLE_METRICS.get().copied().unwrap_or(true)
+}
 
 fn exporting() -> bool {
 	std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_ok_and(|endpoint| !endpoint.trim().is_empty())
@@ -104,6 +112,7 @@ fn build() -> Providers {
 			sampling_ratio(),
 		))));
 	let mut meter = SdkMeterProvider::builder().with_resource(resource());
+	let mut exports_metrics = false;
 	let mut logger = None;
 	if export {
 		match opentelemetry_otlp::SpanExporter::builder()
@@ -117,7 +126,10 @@ fn build() -> Providers {
 			.with_http()
 			.build()
 		{
-			Ok(exporter) => meter = meter.with_periodic_exporter(exporter),
+			Ok(exporter) => {
+				meter = meter.with_periodic_exporter(exporter);
+				exports_metrics = true;
+			}
 			Err(error) => eprintln!("OTLP metric export disabled: {error}"),
 		}
 		match opentelemetry_otlp::LogExporter::builder()
@@ -138,6 +150,7 @@ fn build() -> Providers {
 	Providers {
 		tracer: tracer.build(),
 		meter: meter.build(),
+		exports_metrics,
 		logger,
 	}
 }
@@ -168,15 +181,14 @@ pub(crate) fn initialize() {
 		.with(traces)
 		.with(logs)
 		.try_init();
-	initialize_metrics(&providers.meter);
+	initialize_metrics(providers);
 }
 
-fn initialize_metrics(meter: &SdkMeterProvider) {
+fn initialize_metrics(providers: &Providers) {
 	use opentelemetry::metrics::MeterProvider as _;
-	static INSTALLED: OnceLock<()> = OnceLock::new();
-	INSTALLED.get_or_init(|| {
+	SAMPLE_METRICS.get_or_init(|| {
 		let recorder = metrics_opentelemetry::OpenTelemetryRecorder::new(
-			metrics_opentelemetry::OpenTelemetryMetrics::new(meter.meter("aidash")),
+			metrics_opentelemetry::OpenTelemetryMetrics::new(providers.meter.meter("aidash")),
 		);
 		recorder.set_histogram_bounds(
 			std::iter::once("aidash_command_admission_wait_seconds"),
@@ -184,7 +196,7 @@ fn initialize_metrics(meter: &SdkMeterProvider) {
 		);
 		recorder.set_histogram_bounds(EXTERNAL_AGENT_HISTOGRAMS.into_iter(), EXTERNAL_AGENT_BOUNDS);
 		// A recorder installed earlier (an embedding host's, or a test's) wins.
-		let _ = metrics::set_global_recorder(recorder);
+		metrics::set_global_recorder(recorder).is_err() || providers.exports_metrics
 	});
 }
 

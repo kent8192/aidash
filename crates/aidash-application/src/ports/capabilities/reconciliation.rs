@@ -5,7 +5,6 @@ use aidash_domain::{
 	capabilities::{
 		CoreCapabilities,
 		operations::{
-			MountedFile,
 			reconciliation::{Area, Limits, Snapshot},
 			runner::HealthProfile,
 		},
@@ -16,6 +15,10 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+/// Exclusive ownership of a job's output transfer until settlement or cancellation.
+pub type ExternalArtifactWriter = Box<dyn Send + Sync>;
+
 /// A request of an External Agent harness for permission, as its Runner reports it.
 #[derive(Debug, Clone)]
 pub struct ExternalAgentPermission {
@@ -47,6 +50,39 @@ pub struct ExternalAgentGatewayTarget {
 	pub timeout_seconds: u64,
 }
 
+/// Short-lived direct ACP control endpoint and single-Operation bearer token
+/// handed to the Runner for injection into a trusted ACP Pod (ADR 0279).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct DirectAcpControl {
+	pub url: String,
+	pub token: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub egress_ip: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub egress_port: Option<u16>,
+}
+
+impl std::fmt::Debug for DirectAcpControl {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("DirectAcpControl")
+			.field("url", &self.url)
+			.field("token", &"[redacted]")
+			.field("egress_ip", &self.egress_ip)
+			.field("egress_port", &self.egress_port)
+			.finish()
+	}
+}
+
+/// Pending permission request raised directly by an ACP Pod against Aidash's
+/// internal ACP control API (ADR 0279).
+#[derive(Debug, Clone)]
+pub struct DirectAcpPermission {
+	pub id: String,
+	pub kind: Option<String>,
+	pub title: Option<String>,
+	pub locations: Vec<String>,
+}
+
 pub struct Loaded {
 	pub run: RunMetadata,
 	pub area: Area,
@@ -64,7 +100,7 @@ pub type OperationReconciliationScopeWork<'o> = Box<
 
 #[async_trait]
 pub trait OperationReconciliationRepository: Send + Sync {
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot>;
+	async fn snapshot(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Snapshot>;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
@@ -80,6 +116,17 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		_source: &crate::external_agent::ResolvedMaterial,
 		_offset: u64,
 	) -> Result<Vec<u8>> {
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
+	}
+	/// Return `None` when another reconciler owns this job. The guard must
+	/// survive Runner I/O and settlement without borrowing a transaction.
+	async fn try_acquire_external_artifact_writer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_job: Uuid,
+	) -> Result<Option<ExternalArtifactWriter>> {
 		Err(crate::Error::Internal(
 			"this host does not implement the operation".into(),
 		))
@@ -109,6 +156,80 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		Err(crate::Error::Invalid(
 			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
 		))
+	}
+	/// Register an in-flight External Agent job for direct ACP control and mint
+	/// its single-Operation bearer token (ADR 0279). Returns `Ok(None)` when
+	/// direct control is not configured on this host.
+	#[allow(clippy::too_many_arguments)]
+	async fn prepare_external_agent_direct_control(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+		_profile_mode: aidash_domain::external_agent::AcpProfileMode,
+		_job: &Value,
+		_materials: &[crate::external_agent::ResolvedMaterial],
+		_prior_exchange: Option<Uuid>,
+	) -> Result<Option<DirectAcpControl>> {
+		Ok(None)
+	}
+	/// Mint fresh single-Operation direct-control credentials for an already
+	/// registered ACP job when Runner leadership fails over before dispatch.
+	async fn reattach_external_agent_direct_control(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<Option<DirectAcpControl>> {
+		Ok(None)
+	}
+	/// List unanswered permission requests raised directly by a live ACP Pod.
+	async fn direct_control_pending_permissions(
+		&self,
+		_outside: &mut OutsideTx,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<Vec<DirectAcpPermission>> {
+		Ok(Vec::new())
+	}
+	/// Answer a direct-control permission request. Returns `Ok(true)` when
+	/// handled directly without calling the Runner.
+	async fn direct_control_answer_permission(
+		&self,
+		_outside: &mut OutsideTx,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+		_permission_id: &str,
+		_answer: &str,
+	) -> Result<bool> {
+		Ok(false)
+	}
+	/// Read a sign-in challenge published directly by an ACP Pod, if registered.
+	async fn direct_control_sign_in_challenge(
+		&self,
+		_outside: &mut OutsideTx,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<Option<Result<Value>>> {
+		Ok(None)
+	}
+	/// Read the committed completion payload posted directly by an ACP Pod.
+	async fn direct_control_completion(
+		&self,
+		_outside: &mut OutsideTx,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<Option<Value>> {
+		Ok(None)
+	}
+	/// Clean up direct-control job state and release any held profile lease.
+	async fn direct_control_finish(
+		&self,
+		_outside: &mut OutsideTx,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<()> {
+		Ok(())
 	}
 }
 
@@ -181,7 +302,6 @@ pub enum SignInEnd {
 #[async_trait]
 pub trait OperationReconciliationScope: Send {
 	fn limits(&self) -> Limits;
-	fn timeout_ceiling(&self, kind: &str) -> Option<u64>;
 	async fn load(&mut self, id: Uuid, run: Uuid) -> Result<Loaded>;
 	async fn configuration(&mut self) -> Result<CoreCapabilities>;
 	async fn require_builtin(&mut self, kind: &str) -> Result<()>;
@@ -200,9 +320,6 @@ pub trait OperationReconciliationScope: Send {
 	}
 	async fn set_area(&mut self, state: &str) -> Result<()>;
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()>;
-	async fn dispatch_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
-	async fn upload_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
 	async fn event(&mut self, data: Value) -> Result<()>;
 	async fn record_external_agent_history(
 		&mut self,
@@ -299,5 +416,15 @@ pub trait OperationReconciliationScope: Send {
 	/// approval expiry, which the job's own deadline cuts shorter.
 	fn external_agent_permission_wait_seconds(&self) -> Option<u64> {
 		None
+	}
+	/// Durably queue direct-control ACP blob-reference cleanup inside the
+	/// operation-settlement transaction (ADR 0279) so transient post-commit
+	/// cleanup failures are retried by the profile coordinator sweep.
+	async fn schedule_direct_control_cleanup(
+		&mut self,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<()> {
+		Ok(())
 	}
 }
