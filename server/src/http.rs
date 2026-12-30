@@ -64,7 +64,6 @@ use crate::{database, identity, registry, resources, tasks};
 use aidash_application::{OutsideTx, ports::WorkspaceRepository};
 use futures_util::future::BoxFuture;
 use serde_json::json;
-pub(crate) use tenants::present;
 pub(crate) use transport::ResponseBody;
 pub use transport::serve;
 

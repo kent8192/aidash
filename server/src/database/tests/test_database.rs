@@ -199,9 +199,9 @@ pub(crate) async fn task(
 	native::query(&format!(
 		"WITH task AS (\
 		 INSERT INTO {tasks} (id, workspace_id, requester_identity_id, title, initial_participants, \
-		 max_concurrency, judge_headroom_nanocredits, max_judgment_attempts, \
+		 max_concurrency, max_judgment_attempts, \
 		 max_all_retired_review_rounds) \
-		 SELECT $1, w.id, w.created_by, 'Task', 1, $3, 0, 1, 1 FROM workspaces w WHERE w.id = $2\
+		 SELECT $1, w.id, w.created_by, 'Task', 1, $3, 1, 1 FROM workspaces w WHERE w.id = $2\
 		 ), goal AS (\
 		 INSERT INTO task_goal_revisions (task_id, goal_revision, workspace_id, goal, approved_by) \
 		 SELECT $1, 1, w.id, 'Goal', w.created_by FROM workspaces w WHERE w.id = $2) \

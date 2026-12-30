@@ -547,11 +547,6 @@ async fn an_interrupt_ends_the_turn_at_once_and_keeps_its_work() {
 	};
 	let cases = [
 		("tools", interrupt("completed"), "The Task is complete."),
-		(
-			"tools",
-			interrupt("budget_exhausted"),
-			"used up its Budget.",
-		),
 		("tools", (403, json!({"error": "STALE"})), "lost its access"),
 		("events", (200, json!({"interrupt": "stop"})), ""),
 	];

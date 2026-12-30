@@ -1,5 +1,5 @@
 //! A signed Run identity never suffices on its own. Recheck the actual
-//! lease, grant, membership and budget in the original Workspace.
+//! lease, grant and membership in the original Workspace.
 use crate::{Store, database};
 use aidash_application::{
 	Error, OutsideTx, Result,

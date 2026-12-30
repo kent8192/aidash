@@ -27,10 +27,6 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_default(Some("3".to_owned())),
 				ColumnDefinition::new("max_concurrency", FieldType::Integer).with_not_null(true),
-				ColumnDefinition::new("budget_limit_nanocredits", FieldType::BigInteger)
-					.with_not_null(false),
-				ColumnDefinition::new("judge_headroom_nanocredits", FieldType::BigInteger)
-					.with_not_null(true),
 				ColumnDefinition::new("max_judgment_attempts", FieldType::Integer)
 					.with_not_null(true),
 				ColumnDefinition::new("started_judgment_attempts", FieldType::Integer)
@@ -92,11 +88,6 @@ pub(super) fn migration() -> Migration {
 					name: "tasks_participation_check".into(),
 					expression: "initial_participants BETWEEN 1 AND 1024 \
 						AND max_concurrency BETWEEN initial_participants AND 1024"
-						.into(),
-				},
-				Constraint::Check {
-					name: "tasks_budget_check".into(),
-					expression: "budget_limit_nanocredits >= 0 AND judge_headroom_nanocredits >= 0"
 						.into(),
 				},
 				Constraint::Check {

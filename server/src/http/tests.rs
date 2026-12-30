@@ -9,13 +9,13 @@ use crate::{
 };
 use aidash_domain::{
 	RunAuthority,
-	budgets::{NewReservation, Purpose},
+	budgets::{NewReservation, Payment, Purpose},
 	ids::TaskId,
 	message::{BoardEntryKind, NewMessage},
 	provider::usage::{ProviderCost, ReportedUsage},
 };
+use chrono::Utc;
 use http_body_util::BodyExt;
-use rstest::rstest;
 use uuid::Uuid;
 
 /// One person's browser.
@@ -117,6 +117,20 @@ impl Browser {
 			Ok(reply) => panic!("{method} {path} was not refused: {:?}", reply.body),
 			Err(error) => error.http_response().status.as_u16(),
 		}
+	}
+
+	/// `body` is refused once it has `field` as well, and for nothing else.
+	async fn unknown(&self, outside: &mut OutsideTx, path: &str, body: &Value, field: &str) {
+		let mut body = body.clone();
+		body[field] = json!(1);
+		let Err(error) = self.send(outside, "POST", path, body).await else {
+			panic!("{path} takes {field}");
+		};
+		let reason = error.to_string();
+		assert!(
+			reason.contains(&format!("unknown field `{field}`")),
+			"{reason}"
+		);
 	}
 
 	pub async fn delete(&self, outside: &mut OutsideTx, path: &str) {
@@ -314,7 +328,7 @@ async fn a_file_and_the_whole_story_of_a_task_come_back_as_the_client_reads_them
 	let people = People::start().await;
 	let (owner, ws, task, message) = test_root(async |outside| {
 		let [owner] = Browser::some(&mut store, &people, outside, ["owner"]).await;
-		let (_, ws) = owner.tenant(outside).await;
+		let (tenant, ws) = owner.tenant(outside).await;
 		let at = |tail: &str| format!("{ws}/{tail}");
 		let id = workspace_of(&ws);
 		hire(&store, outside, id, "reader", "Read.").await;
@@ -386,11 +400,39 @@ async fn a_file_and_the_whole_story_of_a_task_come_back_as_the_client_reads_them
 		let goal = json!({"text": "Summarize it in Japanese", "expected_revision": 1});
 		let goal = owner.post(outside, &at_task("/goal"), goal).await;
 		assert_eq!(goal["revision"], 2);
-		let limit = json!({"budget_limit_nanocredits": 5_000_000_000_i64});
-		let task = owner.json(outside, "PATCH", &at_task(""), limit).await;
-		assert_eq!(task["budget_limit_nanocredits"], 5_000_000_000_i64);
+		let gone = owner
+			.refused(outside, "PATCH", &at_task(""), json!({}))
+			.await;
+		assert_eq!(gone, 404, "nothing of a Task can be patched");
+		// Every key that the client may read, and none besides.
+		let mut spent = json!({
+			"spent_nanocredits": 70_000, "unknown_cost_calls": 0, "included_calls": 0,
+			"input_tokens": 5, "output_tokens": 3,
+		});
 		let usage = owner.get(outside, &at("usage")).await;
-		assert_eq!(usage["attempts"][0]["actual_nanocredits"], 70_000);
+		let attempt = &usage["attempts"][0];
+		assert!(attempt["created_at"].is_string() && attempt["settled_at"].is_string());
+		let mut of_task = spent.clone();
+		of_task["task_id"] = json!(task_id);
+		of_task["title"] = json!("Summarize the book");
+		assert_eq!(
+			usage,
+			json!({
+				"month": Utc::now().format("%Y-%m").to_string(),
+				"workspace": spent,
+				"tasks": [of_task],
+				"attempts": [{
+					"attempt_id": attempt["attempt_id"], "task_id": task_id, "run_id": auth.run_id,
+					"purpose": "work", "payment": "included", "state": "completed",
+					"actual_nanocredits": 70_000, "model": "local",
+					"input_tokens": 5, "output_tokens": 3, "cache_read_tokens": null,
+					"created_at": attempt["created_at"], "settled_at": attempt["settled_at"],
+				}],
+			})
+		);
+		let of_tenant = owner.get(outside, &tenant).await;
+		spent["month"] = usage["month"].clone();
+		assert_eq!(of_tenant["usage_summary"], spent);
 		let stopped = owner.post(outside, &at_task("/stop"), json!({})).await;
 		assert_eq!(stopped["status"], "stopped");
 		let tasks = owner.get(outside, &at("tasks")).await;
@@ -489,7 +531,7 @@ async fn work(
 				authority: auth,
 				purpose: Purpose::Participant,
 				request_digest: "e".repeat(64),
-				estimate_nanocredits: 100_000,
+				payment: Payment::Included,
 			};
 			let route = aidash_application::coordination::InferenceRoute {
 				model: "local".into(),
@@ -571,9 +613,16 @@ async fn notes_records_and_duties_are_written_with_the_bodies_the_client_sends()
 			},
 			"connection_id": null, "poll_script_tool_id": null, "filter_script_tool_id": null,
 			"coalesce_by_key": false, "initial_participants": 1, "max_concurrency": 2,
-			"budget_limit_nanocredits": null,
 		});
 		let duty = owner.post(outside, &at("duties"), definition.clone()).await;
+		owner
+			.unknown(
+				outside,
+				&at("duties"),
+				&definition,
+				"budget_limit_nanocredits",
+			)
+			.await;
 		assert_eq!(duty["definition"], definition);
 		let at_duty = |tail: &str| at(&format!("duties/{}/{tail}", duty["id"].as_str().unwrap()));
 		let enabled = owner.post(outside, &at_duty("enable"), definition).await;
@@ -586,128 +635,27 @@ async fn notes_records_and_duties_are_written_with_the_bodies_the_client_sends()
 	.await;
 }
 
-/// Whichever Budget stopped a Run, more room in it is enough for the Run to go on.
-#[rstest]
-#[case::of_the_tenant(true)]
-#[case::of_the_workspace(false)]
 #[tokio::test]
-async fn a_raised_budget_wakes_the_run_that_waited_for_it(#[case] is_tenants: bool) {
+async fn a_task_takes_every_agent_there_is_unless_it_names_some() {
 	let (_db, mut store, _, _) = workspace().await;
 	let people = People::start().await;
 	test_root(async |outside| {
 		let [owner] = Browser::some(&mut store, &people, outside, ["owner"]).await;
-		let (tenant, ws) = owner.tenant(outside).await;
-		let id = workspace_of(&ws);
-		let path = if is_tenants { &tenant } else { &ws };
-		hire(&store, outside, id, "reader", "Read.").await;
-		let new = json!({"request": "Read", "initial_participants": 1, "max_concurrency": 1});
-		let task = owner.post(outside, &format!("{ws}/tasks"), new).await;
-		let task = task_of(&task);
-		let budget = |amount: i64| json!({"monthly_budget_nanocredits": amount});
-		// What is kept for the Goal judge comes out of the same Budget.
-		let little = aidash_domain::task::DEFAULT_JUDGE_HEADROOM_NANOCREDITS;
-		owner
-			.json(outside, "PATCH", path, budget(little + 500_000))
-			.await;
-		store
-			.transact(outside, id, move |state, now| {
-				let run = *state.task(task)?.runs.keys().next().unwrap();
-				let lease = chrono::Duration::minutes(5);
-				let auth = state.acquire(task, run, "worker", lease, now)?;
-				state.wait_budget(auth, 1_000_000, now)
-			})
-			.await
-			.unwrap();
-		assert_eq!(
-			store.worker_demand(outside).await.unwrap().released_waits,
-			0
-		);
-		let detail = owner.get(outside, &format!("{ws}/tasks/{task}")).await;
-		assert_eq!(detail["runs"][0]["wait_reason"], "budget");
-		let inbox = owner.get(outside, "/api/inbox").await;
-		assert_eq!(inbox["items"][0]["kind"], "budget_exhausted");
-
-		owner
-			.json(outside, "PATCH", path, budget(little + 1_000_000))
-			.await;
-		assert_eq!(
-			store.worker_demand(outside).await.unwrap().released_waits,
-			1
-		);
-		let next = store
-			.transact(outside, id, |state, now| {
-				state.acquire_next("worker", chrono::Duration::minutes(5), now)
-			})
-			.await
-			.unwrap();
-		assert_eq!(next.map(|auth| auth.task_id), Some(task));
-	})
-	.await;
-}
-
-#[tokio::test]
-async fn a_member_keeps_no_more_for_the_judge_than_usual_without_a_workspace_budget() {
-	let (_db, mut store, _, _) = workspace().await;
-	let people = People::start().await;
-	test_root(async |outside| {
-		let names = ["owner", "member"];
-		let [owner, member] = Browser::some(&mut store, &people, outside, names).await;
-		let (tenant, ws) = owner.tenant(outside).await;
-		let invite = json!({
-			"role": "member", "workspace_ids": [], "history_disclosure_accepted": true,
-		});
-		let invitation = owner
-			.post(outside, &format!("{tenant}/invitations"), invite)
-			.await;
-		let accept = format!(
-			"/api/invitations/{}/accept",
-			invitation["token"].as_str().unwrap()
-		);
-		let yes = json!({"history_disclosure_accepted": true});
-		member.post(outside, &accept, yes).await;
-		hire(&store, outside, workspace_of(&ws), "first", "Read.").await;
-
-		let usual = aidash_domain::task::DEFAULT_JUDGE_HEADROOM_NANOCREDITS;
+		let (_, ws) = owner.tenant(outside).await;
 		let tasks = format!("{ws}/tasks");
-		let new = |headroom: Option<i64>, limit: Option<i64>| {
-			let mut new =
-				json!({"request": "Read", "initial_participants": 1, "max_concurrency": 1});
-			if let Some(kept) = headroom {
-				new["judge_headroom_nanocredits"] = json!(kept);
-			}
-			if let Some(limit) = limit {
-				new["budget_limit_nanocredits"] = json!(limit);
-			}
-			new
-		};
-		let much = new(Some(usual + 1), None);
-		assert_eq!(
-			member.refused(outside, "POST", &tasks, much.clone()).await,
-			403
-		);
-		let task = member.post(outside, &tasks, new(Some(usual), None)).await;
-		assert_eq!(task["judge_headroom_nanocredits"], usual);
-		// A high limit does not raise it by itself either.
-		let task = member
-			.post(outside, &tasks, new(None, Some(usual * 100)))
-			.await;
-		assert_eq!(task["judge_headroom_nanocredits"], usual);
-		let task = owner.post(outside, &tasks, much.clone()).await;
-		assert_eq!(task["judge_headroom_nanocredits"], usual + 1);
-		let budget = json!({"monthly_budget_nanocredits": usual * 1_000});
-		owner.json(outside, "PATCH", &ws, budget).await;
-		let task = member.post(outside, &tasks, much).await;
-		assert_eq!(task["judge_headroom_nanocredits"], usual + 1);
-
-		// A Task that names no Agents takes every one there is, whoever worked on the last one.
+		let new =
+			|agents: i32| json!({"request": "Read", "initial_participants": agents, "max_concurrency": agents});
+		hire(&store, outside, workspace_of(&ws), "first", "Read.").await;
+		owner.post(outside, &tasks, new(1)).await;
+		for gone in ["budget_limit_nanocredits", "judge_headroom_nanocredits"] {
+			owner.unknown(outside, &tasks, &new(1), gone).await;
+		}
+		// Whoever worked on the last one says nothing about the next.
 		let second = hire(&store, outside, workspace_of(&ws), "second", "Read.").await;
-		let mut named = new(None, None);
+		let mut named = new(1);
 		named["agents"] = json!([second]);
 		owner.post(outside, &tasks, named).await;
-		let mut both = new(None, None);
-		both["initial_participants"] = json!(2);
-		both["max_concurrency"] = json!(2);
-		let task = owner.post(outside, &tasks, both).await;
+		let task = owner.post(outside, &tasks, new(2)).await;
 		let path = format!("{tasks}/{}", task["id"].as_str().unwrap());
 		let detail = owner.get(outside, &path).await;
 		let mut took: Vec<_> = detail["runs"]

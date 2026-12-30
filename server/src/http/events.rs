@@ -157,7 +157,6 @@ async fn news(
 					judgments,
 					shown.artifacts.len(),
 					shown.withdrawn.len(),
-					shown.task.budget_limit_nanocredits,
 				])
 				.to_string();
 				Ok((messages, rows(shown)?, Some(State { event, seen_as })))

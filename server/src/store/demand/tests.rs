@@ -110,7 +110,6 @@ async fn scheduled_duty(
 				filter_script_tool_id: None,
 				coalesce_by_key: false,
 				initial_participants: 1,
-				budget_limit_nanocredits: None,
 			};
 			let id = state.draft_duty(Principal::Person(person), definition.clone(), earlier)?;
 			state.enable_duty(person, id, &definition, earlier)?;

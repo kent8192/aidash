@@ -670,13 +670,6 @@ async fn a_revoked_run_loses_its_answer_at_once() {
 	403,
 	"gateway_forbidden"
 )]
-#[case::no_money_left(
-	"/anthropic/OPERATION/v1/messages",
-	TOKEN,
-	Some(Error::BudgetExhausted { stop: false, message: "spent".into() }),
-	403,
-	"budget_exhausted"
-)]
 #[case::no_key(
 	"/anthropic/OPERATION/v1/messages",
 	TOKEN,

@@ -102,24 +102,17 @@ that the caller may not read. Each has a function, and `scope/lookups.rs` calls 
 | `aidash_tenant_workspaces(person)`      | The Workspaces of the scope's Tenant that a person sees | server                          |
 | `aidash_invitation_tenant(token_hash)`  | The Tenant that an invitation is for                    | server                          |
 | `aidash_workspace_tenant(workspace)`    | The Tenant around a Workspace                           | server, Worker, Preview, Egress |
-| `aidash_tenant_month_spend(start, end)` | What counts against the budget of the scope's Tenant    | server, Worker                  |
+| `aidash_tenant_month_spend(start, end)` | What the model calls of the scope's Tenant cost         | server                          |
 
 They are `SECURITY DEFINER`. Each turns the `system` scope on for one query, puts the
 caller's scope back and returns only the rows of its argument. Those that depend on
 the scope's Tenant raise `WS001` without one. `PUBLIC` may call none of them.
 `deploy/postgres/gateway-grants.sql` grants each to the logins above.
 
-`aidash_tenant_month_spend` returns three sums over all Workspaces of the Tenant. Two
-are of the model calls that began in the month: what the running ones hold and what the
-others cost. The third is `judge_headroom_nanocredits` of every Task that is open now,
-whatever the month. It is kept for the Goal judges, so no Workspace can spend what a
-sibling's Task needs to be judged. A Workspace counts for no more than is left of its own
-monthly budget, because its judges can't spend more either. One without a budget has no
-such bound.
-
-It also locks the Tenant's row until the transaction ends. Whoever reserves money after
-calling it is counted by the next caller, so two Workspaces can't spend the same rest of
-a Tenant's budget.
+`aidash_tenant_month_spend` returns five sums over the model calls of the Tenant that began
+in the month: what is known to be spent, how many calls have a price that nobody told, how
+many a subscription includes, and the tokens in and out. The turns of the Configurator are
+in them. It takes no lock, because no amount stops a call.
 
 ## Row policies
 

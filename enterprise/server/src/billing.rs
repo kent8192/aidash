@@ -5,7 +5,7 @@
 //! What a Tenant pays for, and the limits that follow for all of its Workspaces together.
 //! Every charge belongs to its original attempt, even after a lease takeover.
 use aidash_application::{OutsideTx, coordination::WorkspaceState};
-use aidash_domain::{RunPhase, TenantId, budgets::Purpose, tenant::TenantRole};
+use aidash_domain::{RunPhase, TenantId, tenant::TenantRole};
 use aidash_server::{
 	Error, Result, Store,
 	database::{native::query_scalar, scope::DatabaseScope},
@@ -37,8 +37,6 @@ struct Billing {
 	status: Option<String>,
 	#[field(null = true)]
 	grace_ends_at: Option<DateTime<Utc>>,
-	#[field(null = true)]
-	monthly_cap_nanocredits: Option<i64>,
 	#[field(field_type = "text", null = true)]
 	portal_url: Option<String>,
 }
@@ -52,7 +50,6 @@ impl Billing {
 			subscription_slots: None,
 			status: None,
 			grace_ends_at: None,
-			monthly_cap_nanocredits: None,
 			portal_url: None,
 		}
 	}
@@ -92,8 +89,6 @@ impl Billing {
 pub struct Subscription {
 	pub plan: String,
 	pub slots: NonZeroU16,
-	/// What the plan lets the whole Tenant spend in a month. `None` sets no limit.
-	pub monthly_cap_nanocredits: Option<i64>,
 	/// Where an Owner manages the payment.
 	pub portal_url: Option<String>,
 	pub status: Status,
@@ -115,12 +110,6 @@ pub async fn apply_subscription(
 ) -> Result<()> {
 	if subscription.plan.trim().is_empty() {
 		return Err(Error::Invalid("Missing subscription plan".into()));
-	}
-	if subscription
-		.monthly_cap_nanocredits
-		.is_some_and(i64::is_negative)
-	{
-		return Err(Error::Invalid("Negative subscription spending cap".into()));
 	}
 	if subscription
 		.portal_url
@@ -149,7 +138,6 @@ pub async fn apply_subscription(
 				billing.subscription_slots = Some(i32::from(subscription.slots.get()));
 				billing.status = Some(status.into());
 				billing.grace_ends_at = grace;
-				billing.monthly_cap_nanocredits = subscription.monthly_cap_nanocredits;
 				billing.portal_url = subscription.portal_url;
 				billing.save(tx, exists).await
 			},
@@ -196,12 +184,6 @@ async fn statement(
 		"plan": billing.plan.as_deref().unwrap_or("none"),
 		"status": billing.status.as_deref().unwrap_or("unsubscribed"),
 		"slots": slots,
-		// The tighter of the plan's cap and the Budget that the Tenant set for itself.
-		"monthly_budget_nanocredits": billing
-			.monthly_cap_nanocredits
-			.into_iter()
-			.chain(tenant.monthly_budget_nanocredits)
-			.min(),
 		"portal_url": billing.portal_url.filter(|_| role == TenantRole::Owner),
 		"owner_name": owner.and_then(|owner| owner.display_name),
 	}))
@@ -309,71 +291,17 @@ impl aidash_server::store::WorkspaceLimits for Limits {
 				.and_then(|t| t.runs.get(&r.id))
 				.is_none_or(|old| old.execution_generation != r.execution_generation)
 		});
-		let reserved: Vec<Purpose> = after
-			.reservations
-			.iter()
-			.filter(|(id, _)| !before.reservations.contains_key(id))
-			.map(|(_, new)| new.purpose)
-			.collect();
-		if !acquired && reserved.is_empty() {
+		if !acquired {
 			return Ok(());
 		}
 		// The count takes the lock under which the ceiling is read.
-		let siblings = if acquired {
-			sibling_slots(tx, now).await?
-		} else {
-			0
-		};
-		let Some(billing) = Billing::load(tx, after.tenant.id).await? else {
-			return Ok(());
-		};
-		if acquired
-			&& let Some(cap) = billing.effective_slots(now)
+		let siblings = sibling_slots(tx, now).await?;
+		if let Some(cap) = effective_slots(tx, after.tenant.id, now).await?
 			&& siblings.saturating_add(live.count() as i64) > i64::from(cap)
 		{
 			return Err(aidash_application::Error::Conflict(
 				"No free Tenant Slot".into(),
 			));
-		}
-		// `after` counts the new reservations already, so nothing more has to fit.
-		let spending = after
-			.tenant_share(now)
-			.and(after.elsewhere)
-			.under(billing.monthly_cap_nanocredits);
-		if reserved
-			.into_iter()
-			.any(|purpose| !spending.has_room(purpose, 0))
-		{
-			return Err(aidash_application::Error::BudgetExhausted {
-				stop: false,
-				message: "The plan of the Tenant has no money left this month".into(),
-			});
-		}
-		Ok(())
-	}
-
-	async fn admit_tenant(
-		&self,
-		tx: &mut AtomicTransaction,
-		before: &aidash_application::tenants::TenantState,
-		after: &aidash_application::tenants::TenantState,
-		_now: DateTime<Utc>,
-	) -> aidash_application::Result<()> {
-		if after.spending.reserved_nanocredits <= before.spending.reserved_nanocredits {
-			return Ok(());
-		}
-		let Some(billing) = Billing::load(tx, after.tenant.id).await? else {
-			return Ok(());
-		};
-		if !after
-			.spending
-			.under(billing.monthly_cap_nanocredits)
-			.has_room(Purpose::Participant, 0)
-		{
-			return Err(aidash_application::Error::BudgetExhausted {
-				stop: true,
-				message: "The plan of the Tenant has no money left this month".into(),
-			});
 		}
 		Ok(())
 	}

@@ -7,10 +7,13 @@ pub(super) fn migration() -> Migration {
 		.add_dependency("identity", "0002_connections")
 		.database_only(true)
 		.atomic(true)
-		// One paid model dispatch, written before it is sent. The reservation counts
-		// against every budget until the attempt settles, whoever holds the Run by then. An
-		// `unknown` outcome keeps the reservation. A `rejected` one was never sent and costs
-		// nothing. A Dreaming Run spends from its Workspace and Tenant, not from its Task.
+		// One model dispatch, written before it is sent. A receipt settles it, whoever holds
+		// the Run by then. One that is `completed` without an amount has a price that nobody
+		// told, and an `unknown` one may still get its receipt. A `rejected` one was never
+		// sent and costs nothing. `payment` says what a missing amount means: a `metered` call
+		// costs something, an `included` one is part of a subscription or has no price, and the
+		// requests of a `per_request` turn are attempts of their own. What `dreaming` costs
+		// counts for the Workspace and the Tenant, not for the Task.
 		// Keys to a Tenant's own tables are checked at commit, because purging the Tenant
 		// deletes those before what its Workspaces hold.
 		.add_operation(Operation::CreateTable {
@@ -27,14 +30,11 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("run_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("execution_generation", FieldType::BigInteger)
 					.with_not_null(true),
-				ColumnDefinition::new("is_judge", FieldType::Boolean)
-					.with_not_null(true)
-					.with_default(Some("false".to_owned())),
+				ColumnDefinition::new("purpose", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("payment", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("model", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("connection_id", FieldType::Uuid).with_not_null(false),
 				ColumnDefinition::new("request_digest", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("reserved_nanocredits", FieldType::BigInteger)
-					.with_not_null(true),
 				ColumnDefinition::new("settled_nanocredits", FieldType::BigInteger)
 					.with_not_null(false),
 				ColumnDefinition::new("input_tokens", FieldType::BigInteger).with_not_null(false),
@@ -103,13 +103,21 @@ pub(super) fn migration() -> Migration {
 					name: "inference_attempts_outcome_check".into(),
 					expression: "outcome IN ('dispatched', 'unknown', 'completed', 'rejected') \
 						AND (outcome IN ('dispatched', 'unknown')) = (settled_at IS NULL) \
-						AND (settled_at IS NULL) = (settled_nanocredits IS NULL) \
-						AND (outcome <> 'rejected' OR settled_nanocredits = 0)"
+						AND (settled_at IS NOT NULL OR settled_nanocredits IS NULL) \
+						AND (outcome <> 'rejected' OR settled_nanocredits IS NOT DISTINCT FROM 0)"
 						.into(),
 				},
 				Constraint::Check {
+					name: "inference_attempts_purpose_check".into(),
+					expression: "purpose IN ('work', 'judgment', 'dreaming')".into(),
+				},
+				Constraint::Check {
+					name: "inference_attempts_payment_check".into(),
+					expression: "payment IN ('metered', 'included', 'per_request')".into(),
+				},
+				Constraint::Check {
 					name: "inference_attempts_amounts_check".into(),
-					expression: "reserved_nanocredits >= 0 AND settled_nanocredits >= 0 \
+					expression: "settled_nanocredits >= 0 \
 						AND input_tokens >= 0 AND output_tokens >= 0 \
 						AND cache_read_tokens >= 0 AND model <> '' \
 						AND execution_generation >= 1 \
@@ -124,12 +132,7 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::CreateNamedIndex {
 			table: "inference_attempts".into(),
 			name: "inference_attempts_spending".into(),
-			columns: vec![
-				"workspace_id".into(),
-				"created_at".into(),
-				"settled_nanocredits".into(),
-				"reserved_nanocredits".into(),
-			],
+			columns: vec!["workspace_id".into(), "created_at".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: None,
@@ -141,12 +144,7 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::CreateNamedIndex {
 			table: "inference_attempts".into(),
 			name: "inference_attempts_tenant_spending".into(),
-			columns: vec![
-				"tenant_id".into(),
-				"created_at".into(),
-				"settled_nanocredits".into(),
-				"reserved_nanocredits".into(),
-			],
+			columns: vec!["tenant_id".into(), "created_at".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: None,

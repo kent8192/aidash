@@ -76,7 +76,6 @@ pub struct Answer {
 #[serde(rename_all = "snake_case")]
 pub enum Interrupt {
 	Completed,
-	BudgetExhausted,
 	AccessLost,
 	/// Also what a cause this program does not know yet means.
 	#[serde(other)]
@@ -87,7 +86,6 @@ impl Interrupt {
 	fn message(self) -> &'static str {
 		match self {
 			Self::Completed => "The Task is complete. End the turn now.",
-			Self::BudgetExhausted => "The Task has used up its Budget. End the turn now.",
 			Self::AccessLost => "This Run lost its access to the Task. End the turn now.",
 			Self::Stop => "The Task was stopped. End the turn now.",
 		}

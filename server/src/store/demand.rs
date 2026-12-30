@@ -39,7 +39,7 @@ impl Store {
 			.await?;
 		let mut units = Vec::with_capacity(ids.len());
 		for ws in ids {
-			// The same transaction as the one that acquires, so that both see the same Budget.
+			// The same transaction as the one that acquires, so that both see the same rows.
 			match self
 				.transact(outside, ws, |state, now| state.actionable_units(now))
 				.await

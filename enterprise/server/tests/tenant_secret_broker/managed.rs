@@ -77,7 +77,6 @@ async fn setup(
 	let new = NewTenant {
 		label: "Shared".into(),
 		slug: None,
-		monthly_budget_nanocredits: None,
 	};
 	let (tenant, first) = create_shared(outside, store, owner, new, Utc::now())
 		.await
@@ -484,7 +483,6 @@ async fn a_run_in_a_sibling_workspace_cannot_use_a_connection_for_selected_works
 				slug: None,
 				access_mode: WorkspaceAccessMode::Open,
 				dreaming_enabled: None,
-				monthly_budget_nanocredits: None,
 				member_ids: BTreeSet::new(),
 				history_disclosure_accepted: true,
 			};

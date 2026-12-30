@@ -324,7 +324,6 @@ fn an_unknown_interrupt_still_ends_the_turn() {
 	for (cause, interrupt) in [
 		("stop", Interrupt::Stop),
 		("completed", Interrupt::Completed),
-		("budget_exhausted", Interrupt::BudgetExhausted),
 		("access_lost", Interrupt::AccessLost),
 		("suspended", Interrupt::Stop),
 	] {

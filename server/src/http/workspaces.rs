@@ -16,8 +16,6 @@ struct Patch {
 	access_mode: Option<WorkspaceAccessMode>,
 	#[serde(default, deserialize_with = "present")]
 	dreaming_enabled: Option<bool>,
-	#[serde(default, deserialize_with = "present")]
-	monthly_budget_nanocredits: Option<Option<i64>>,
 	#[serde(default)]
 	history_disclosure_accepted: bool,
 }
@@ -94,7 +92,6 @@ pub(super) async fn handle(
 				label: patch.label,
 				access_mode: patch.access_mode,
 				dreaming_enabled: patch.dreaming_enabled,
-				monthly_budget_nanocredits: patch.monthly_budget_nanocredits,
 			};
 			store
 				.transact(outside, ws, move |state, now| {
