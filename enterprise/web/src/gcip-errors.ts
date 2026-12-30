@@ -10,3 +10,5 @@ export const SECOND_FACTOR_REQUIRED = "aidash/second-factor-required";
 export const ENROLLMENT_REQUIRED = "aidash/enrollment-required";
 /** `code` of the error raised when the user holds only factors this client cannot answer. */
 export const SECOND_FACTOR_UNSUPPORTED = "aidash/second-factor-unsupported";
+/** `code` of the error a password sign-in rejects with until its address is verified. */
+export const EMAIL_UNVERIFIED = "aidash/email-unverified";

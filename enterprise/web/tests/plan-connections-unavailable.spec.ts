@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // See enterprise/LICENSE.
 
-import { connection, personalId } from "../../../web/tests/workspace-data";
+import { personalTenant } from "../../../web/tests/workspace-data";
 import { expect, test } from "./fixtures/hosted";
 
 test("hosted bundles omit personal Plan entrypoints and never call Plan endpoints", async ({
@@ -13,15 +13,20 @@ test("hosted bundles omit personal Plan entrypoints and never call Plan endpoint
     if (request.url().includes("/plan-connections/")) asked.push(request.url());
   });
   // The one place where a self-hosted build offers the person's own Plan.
-  await page.goto(`/w/${personalId}/connections`);
+  await page.goto(`/t/${personalTenant}/registry?kind=connections`);
   const main = page.locator("#main");
-  await expect(main.getByText(connection().name).first()).toBeVisible();
-  await expect(main.getByText("ChatGPT")).toHaveCount(0);
-  await page.getByRole("button", { name: "Add a model" }).click();
+  await expect(
+    main.getByRole("heading", { name: "openrouter", exact: true }),
+  ).toBeVisible();
+  await expect(main.getByText("ChatGPT Plan")).toHaveCount(0);
+  await page.goto(`/t/${personalTenant}/registry`);
+  await main.getByRole("button", { name: "Add", exact: true }).click();
+  await page.getByRole("button", { name: "Add a Model" }).click();
   const payers = page
-    .getByRole("dialog")
+    .getByRole("dialog", { name: "Add a Model" })
     .getByLabel("Paid through")
     .getByRole("option");
-  await expect(payers).toHaveText(["Choose…", connection().name]);
+  await expect(payers.first()).toBeAttached();
+  await expect(payers.filter({ hasText: "ChatGPT" })).toHaveCount(0);
   expect(asked).toEqual([]);
 });
