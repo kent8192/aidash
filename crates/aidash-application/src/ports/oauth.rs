@@ -48,7 +48,7 @@ impl AuthorizationServer {
 	}
 }
 /// A client the authorization server issued: dynamically registered, or
-/// pre-registered by the Workspace Owner.
+/// pre-registered by an administrator of the Tenant.
 pub struct ClientCredentials {
 	pub client_id: String,
 	pub client_secret: Option<SecretString>,
@@ -298,19 +298,19 @@ fn is_token_character(character: char) -> bool {
 		)
 }
 
-/// The Workspace Owner may configure a client and restrict its scopes.
+/// An administrator of the Tenant may configure a client and restrict its scopes.
 #[async_trait]
 pub trait ConnectionPolicy: Send + Sync {
 	async fn registered_client(
 		&self,
 		outside: &mut crate::OutsideTx,
-		workspace_id: aidash_domain::WorkspaceId,
+		tenant_id: aidash_domain::TenantId,
 		issuer: &str,
 	) -> Result<Option<aidash_domain::oauth_connections::OAuthClient>>;
 	async fn scope_ceiling(
 		&self,
 		outside: &mut crate::OutsideTx,
-		workspace_id: aidash_domain::WorkspaceId,
+		tenant_id: aidash_domain::TenantId,
 		resource: &str,
 	) -> Result<Option<Vec<String>>>;
 }

@@ -6,7 +6,7 @@ use crate::{
 	workspace_secrets::CallSecret,
 };
 use aidash_domain::{
-	RunAuthority, WorkspacePlugin,
+	RunAuthority, TenantId, TenantPlugin,
 	agent_plugin::{
 		self, ConnectionCause, Listing, McpServer, PluginName, PluginTools, RemoteServer,
 		ServerName,
@@ -39,10 +39,12 @@ pub fn agent_bindings(snapshot: &BindingSnapshot) -> Result<AgentBindings> {
 	Ok(AgentBindings::from_stored(agent.definition.config.clone())?)
 }
 
+/// `tenant` is the one that the Run's Workspace belongs to, and `saved` its Registry.
 fn enabled(
 	authority: RunAuthority,
 	snapshot: &BindingSnapshot,
-	saved: &[WorkspacePlugin],
+	tenant: TenantId,
+	saved: &[TenantPlugin],
 ) -> Result<AgentBindings> {
 	if snapshot.workspace_id != authority.workspace_id {
 		return Err(Error::ForbiddenBecause(
@@ -51,7 +53,7 @@ fn enabled(
 	}
 	let agent = agent_bindings(snapshot)?;
 	for package in &agent.agent_plugins {
-		agent_plugin::require_enabled(saved, authority.workspace_id, package)
+		agent_plugin::require_enabled(saved, tenant, package)
 			.map_err(aidash_domain::Error::from)?;
 	}
 	Ok(agent)
@@ -67,9 +69,10 @@ pub async fn pin_for_run(
 	sessions: &Arc<dyn PluginSessions>,
 	authority: RunAuthority,
 	snapshot: &BindingSnapshot,
-	saved: &[WorkspacePlugin],
+	tenant: TenantId,
+	saved: &[TenantPlugin],
 ) -> Result<PluginTools> {
-	let agent = enabled(authority, snapshot, saved)?;
+	let agent = enabled(authority, snapshot, tenant, saved)?;
 	let listed = list_servers(
 		outside,
 		sessions,
@@ -175,8 +178,8 @@ async fn list_one(
 		.map_err(|_| crate::ports::tools::ListFailure::ListingTimeout)?
 }
 
-/// What one remote server lists for the Workspace attaching or editing its Agent Plugin, so people can
-/// declare Read-only tools (ADR 0073, amended 2026-11-16). `auth` is the Workspace's OAuth
+/// What one remote server lists for the Tenant attaching or editing its Agent Plugin, so people can
+/// declare Read-only tools (ADR 0073, amended 2026-11-16). `auth` is the Tenant's OAuth
 /// Connection or host-bound secret. The listing ends its session before returning.
 pub async fn list_for_attach(
 	outside: &mut crate::OutsideTx,
@@ -206,7 +209,7 @@ pub struct AttachTool {
 /// The answer of an attach-time listing. When it is `unavailable`, Read-only cannot be declared
 /// for the server; `reason` names a typed cause and any limit it hit:
 /// `connection_required` or `connection_scope_insufficient` (no usable OAuth Connection),
-/// `secret_unavailable` (the Workspace's host-bound secret is unavailable), `secret_rejected` (the server refused the Workspace's
+/// `secret_unavailable` (the Tenant's host-bound secret is unavailable), `secret_rejected` (the server refused the Tenant's
 /// secret), or a transport cause such as `unreachable`, `initialize_failed`, `invalid_response`,
 /// `forbidden` or `timeout`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
@@ -281,12 +284,12 @@ pub async fn reconnect_for_run(
 	sessions: &Arc<dyn PluginSessions>,
 	authority: RunAuthority,
 	snapshot: &BindingSnapshot,
-	saved: &[WorkspacePlugin],
+	(tenant, saved): (TenantId, &[TenantPlugin]),
 	pinned: &PluginTools,
 	resource: &str,
 ) -> Result<PluginTools> {
 	use aidash_domain::agent_plugin::Component;
-	let mut agent = enabled(authority, snapshot, saved)?;
+	let mut agent = enabled(authority, snapshot, tenant, saved)?;
 	let targets: BTreeSet<_> = pinned
 		.findings
 		.iter()

@@ -1,6 +1,6 @@
 //! External services. A repository change runs inside a single short transaction.
-use crate::{OutsideTx, Result, coordination::WorkspaceState};
-use aidash_domain::WorkspaceId;
+use crate::{OutsideTx, Result, coordination::WorkspaceState, tenants::TenantState};
+use aidash_domain::{TenantId, WorkspaceId};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
@@ -10,10 +10,14 @@ pub mod oauth;
 pub mod research;
 pub mod tools;
 
-/// Lock the Workspace spending row and affected Task rows under Workspace RLS.
-/// Read the database clock after locking. Commit the changes together on success,
+/// Lock the Tenant's spending row, then the Workspace and the affected Task rows under Workspace
+/// RLS. Read the database clock after locking. Commit the changes together on success,
 /// including Egress revocation. Discard all mutations on error. The synchronous
 /// callback cannot borrow OutsideTx to issue external I/O while rows are held.
+///
+/// The Tenant, its members and its Registry are read in the same transaction and never written by
+/// it. Hand what the Tenant counts this month to [`WorkspaceState::share_tenant_spending`] before
+/// the change.
 #[async_trait]
 pub trait WorkspaceRepository: Send + Sync {
 	async fn transact<T: Send + 'static>(
@@ -21,6 +25,23 @@ pub trait WorkspaceRepository: Send + Sync {
 		outside: &mut OutsideTx,
 		workspace: WorkspaceId,
 		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T>;
+}
+
+/// Lock one Tenant in its own scope and read the database clock after that. Commit the change as a
+/// whole or not at all.
+///
+/// Rows of a Workspace stay out of reach here, with two exceptions: new entries of
+/// [`TenantState::workspaces`] and the memberships in [`TenantState::joined`] are inserted in the
+/// same database transaction, each in the scope of its Workspace. An invitation is thereby used up
+/// together with the access it gives, so nobody comes back with an old one.
+#[async_trait]
+pub trait TenantRepository: Send + Sync {
+	async fn transact_tenant<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		change: impl for<'a> FnOnce(&'a mut TenantState, DateTime<Utc>) -> Result<T> + Send,
 	) -> Result<T>;
 }
 

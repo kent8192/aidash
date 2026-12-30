@@ -1,349 +1,201 @@
-//! Workspace creation runs under the *new* Workspace id. The two directory lookups
-//! are the narrow pre-scope reads from workspaces/0003 (ADR 0281).
-use crate::{Error, OutsideTx, Result, coordination::WorkspaceState};
+//! A Workspace's own settings, who is in it, and what ends there with somebody's access (ADR 0281,
+//! ADR 0282).
+use crate::{Error, Result, coordination::WorkspaceState};
 use aidash_domain::{
-	Workspace, WorkspaceId, WorkspaceKind, WorkspaceRole,
-	ids::{IdentityId, InvitationId},
-	workspace::{HistoryDisclosure, Invitation, Membership, WorkspaceSlug},
+	TaskId, TenantKind, WorkspaceAccessMode, WorkspaceMembership,
+	ids::{ConnectionId, ConsentId, IdentityId},
+	workspace::HistoryDisclosure,
 };
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use secrecy::{ExposeSecret, SecretString};
-use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
-use uuid::Uuid;
+use std::collections::{BTreeSet, btree_map::Entry};
 
-#[async_trait]
-pub trait WorkspaceDirectory: Send + Sync {
-	async fn identity_workspaces(
-		&self,
-		outside: &mut OutsideTx,
-		person: IdentityId,
-	) -> Result<Vec<(Workspace, Membership)>>;
-	async fn invitation_workspace(
-		&self,
-		outside: &mut OutsideTx,
-		token_hash: [u8; 32],
-	) -> Result<Option<WorkspaceId>>;
-	/// Insert Workspace and Owner together. For a competing first login, return
-	/// the existing Personal Workspace under the unique personal-owner index.
-	async fn create(
-		&self,
-		outside: &mut OutsideTx,
-		workspace: Workspace,
-		owner: Membership,
-	) -> Result<Workspace>;
-	/// Under the Workspace lock compare the current Owner again, revoke live
-	/// access, cascade the owned rows and arrange idempotent removal of all
-	/// external credentials, Scratch Space, uploads and stored objects.
-	async fn delete_owned(
-		&self,
-		outside: &mut OutsideTx,
-		id: WorkspaceId,
-		owner: IdentityId,
-	) -> Result<()>;
-}
-
-/// Only the authenticated sign-in adapter supplies the Identity.
-pub async fn first_login(
-	outside: &mut OutsideTx,
-	directory: &dyn WorkspaceDirectory,
-	person: IdentityId,
-	now: DateTime<Utc>,
-) -> Result<Workspace> {
-	for (workspace, member) in directory.identity_workspaces(outside, person).await? {
-		if workspace.kind == WorkspaceKind::Personal
-			&& workspace.owner_identity_id == person
-			&& member.workspace_id == workspace.id
-			&& member.identity_id == person
-		{
-			return Ok(workspace);
-		}
-	}
-	let id = Uuid::new_v4();
-	let workspace = Workspace::new(
-		id.into(),
-		WorkspaceKind::Personal,
-		person,
-		WorkspaceSlug::parse(format!("personal-{id}"))?,
-		"Personal",
-		now,
-	)?;
-	let owner = workspace.owner_membership();
-	let created = directory.create(outside, workspace, owner).await?;
-	if created.kind != WorkspaceKind::Personal || created.owner_identity_id != person {
-		return Err(Error::Conflict("wrong Personal Workspace".into()));
-	}
-	Ok(created)
-}
-
-pub async fn create_shared(
-	outside: &mut OutsideTx,
-	directory: &dyn WorkspaceDirectory,
-	owner: IdentityId,
-	slug: WorkspaceSlug,
-	label: String,
-	now: DateTime<Utc>,
-) -> Result<Workspace> {
-	let workspace = Workspace::new(
-		Uuid::new_v4().into(),
-		WorkspaceKind::Shared,
-		owner,
-		slug,
-		label,
-		now,
-	)?;
-	let member = workspace.owner_membership();
-	directory.create(outside, workspace, member).await
-}
-
-/// The pre-scope lookup only routes the request. Re-read the invitation,
-/// membership and current Owner together under the Workspace lock.
-pub async fn join_workspace(
-	outside: &mut OutsideTx,
-	directory: &dyn WorkspaceDirectory,
-	repository: &impl crate::ports::WorkspaceRepository,
-	person: IdentityId,
-	verified_email_or_subject: &str,
-	token: &SecretString,
-	history_disclosure_accepted: bool,
-) -> Result<WorkspaceId> {
-	let workspace = directory
-		.invitation_workspace(outside, token_hash(token))
-		.await?
-		.ok_or_else(|| Error::NotFound("invitation".into()))?;
-	repository
-		.transact(outside, workspace, |state, now| {
-			state.accept_invitation(
-				person,
-				verified_email_or_subject,
-				token,
-				history_disclosure_accepted,
-				now,
-			)?;
-			Ok(state.workspace.id)
-		})
-		.await
-}
-
-pub async fn delete_workspace(
-	outside: &mut OutsideTx,
-	directory: &dyn WorkspaceDirectory,
-	person: IdentityId,
-	id: WorkspaceId,
-) -> Result<()> {
-	let (workspace, member) = directory
-		.identity_workspaces(outside, person)
-		.await?
-		.into_iter()
-		.find(|(workspace, member)| workspace.id == id && member.identity_id == person)
-		.ok_or_else(|| Error::NotFound("Workspace".into()))?;
-	aidash_domain::workspace::Access::read(&workspace, Some(&member))?.require_owner(id)?;
-	directory.delete_owned(outside, id, person).await
-}
-
-/// An invitation is bound to a principal and to a single-use secret.
-/// Only the digest is stored. The adapter delivers the secret to its addressee.
-#[derive(Clone)]
-pub struct InvitationRecord {
-	pub invitation: Invitation,
-	pub invitee_email_or_subject: String,
-	pub token_hash: [u8; 32],
-}
-pub type Invitations = BTreeMap<InvitationId, InvitationRecord>;
-
-pub fn token_hash(token: &SecretString) -> [u8; 32] {
-	Sha256::digest(token.expose_secret().as_bytes()).into()
-}
-
-#[derive(Default)]
+/// A change of a Workspace's settings. Absent means unchanged.
+#[derive(Debug, Clone, Default)]
 pub struct Settings {
 	pub label: Option<String>,
-	/// Absent means unchanged. A present null removes the limit.
-	pub monthly_budget_nanocredits: Option<Option<i64>>,
+	pub access_mode: Option<WorkspaceAccessMode>,
 	pub dreaming_enabled: Option<bool>,
+	/// A present null removes the limit.
+	pub monthly_budget_nanocredits: Option<Option<i64>>,
 }
 
 impl WorkspaceState {
+	/// An administrator may do this without being in the Workspace. To open a restricted one they
+	/// have to be in it.
 	pub fn change_settings(
 		&mut self,
 		person: IdentityId,
 		change: Settings,
 		now: DateTime<Utc>,
 	) -> Result<()> {
-		let access = self.access(person)?;
-		access.require_owner(self.workspace.id)?;
+		let by = self.tenant_access(person)?;
+		by.require_administrator(self.tenant.id)?;
 		let mut updated = self.workspace.clone();
 		if let Some(label) = change.label {
-			updated.rename(label, now)?;
+			updated.rename(by, label, now)?;
+		}
+		if let Some(mode) = change.access_mode {
+			let closes = self.workspace.access_mode == WorkspaceAccessMode::Open
+				&& mode == WorkspaceAccessMode::Restricted;
+			if closes && self.tenant.kind == TenantKind::Shared {
+				// Whoever closes the door stays inside. They could read all of it until now.
+				self.join(person, true, now)?;
+			}
+			updated.set_access_mode(by, self.members.get(&person), mode, now)?;
 		}
 		if let Some(limit) = change.monthly_budget_nanocredits {
-			updated.set_monthly_budget(access, limit, now)?;
+			updated.set_monthly_budget(by, limit, now)?;
 		}
 		if let Some(enabled) = change.dreaming_enabled {
-			updated.set_dreaming(access, enabled, now)?;
-		}
-		if self.workspace.dreaming_enabled && !updated.dreaming_enabled {
-			for state in self.tasks.values_mut().filter(|state| {
-				!state.task.status.is_open()
-					&& state.runs.values().any(|run| {
-						run.role_kind == aidash_domain::RunKind::Dreaming && !run.phase.has_ended()
-					})
-			}) {
-				state.end_all(now);
-			}
+			updated.set_dreaming(by, enabled, now)?;
 		}
 		self.workspace = updated;
+		if !self.workspace.dreaming_enabled {
+			self.stop_dreaming(now);
+		}
 		if change.monthly_budget_nanocredits.is_some() {
 			for id in self.tasks.keys().copied().collect::<Vec<_>>() {
+				self.end_finished_waits(id, now)?;
 				self.advance(id, now)?;
 			}
 		}
-		Ok(())
+		self.apply_tenant_changes(now)
 	}
 
-	pub fn invite(
+	/// Let somebody of the Tenant into the Workspace. They will read all of it, which `by` has to
+	/// accept.
+	pub fn add_member(
 		&mut self,
-		owner: IdentityId,
-		invitee_email_or_subject: String,
+		by: IdentityId,
+		person: IdentityId,
 		history_disclosure_accepted: bool,
 		now: DateTime<Utc>,
-	) -> Result<(InvitationId, SecretString)> {
-		if invitee_email_or_subject.trim().is_empty()
-			|| invitee_email_or_subject.chars().any(char::is_control)
-		{
-			return Err(Error::Invalid("an invitation needs a recipient".into()));
-		}
-		let access = self.access(owner)?;
-		let id = InvitationId::from(Uuid::new_v4());
-		let disclosure = HistoryDisclosure::accept(history_disclosure_accepted, owner, now)?;
-		let invitation = self.workspace.invite(access, id, disclosure, now)?;
-		let token = SecretString::from(Uuid::new_v4().to_string());
-		self.invitations.insert(
-			id,
-			InvitationRecord {
-				invitation,
-				invitee_email_or_subject,
-				token_hash: token_hash(&token),
-			},
-		);
-		Ok((id, token))
+	) -> Result<WorkspaceMembership> {
+		let disclosure = HistoryDisclosure::accept(history_disclosure_accepted, by, now)?;
+		let member = self
+			.tenant_members
+			.get(&person)
+			.ok_or_else(|| Error::NotFound("Tenant Member".into()))?;
+		let added = self
+			.workspace
+			.add_member(self.tenant_access(by)?, member, disclosure, now)?;
+		Ok(self.keep_member(added))
 	}
 
-	/// The subject or verified email comes from the authenticated session.
-	pub fn accept_invitation(
+	/// An administrator lets themselves in. The membership records that.
+	pub fn join(
 		&mut self,
 		person: IdentityId,
-		verified_email_or_subject: &str,
-		token: &SecretString,
 		history_disclosure_accepted: bool,
 		now: DateTime<Utc>,
-	) -> Result<()> {
-		let hash = token_hash(token);
-		let record = self
-			.invitations
-			.values_mut()
-			.find(|row| {
-				row.token_hash == hash && row.invitee_email_or_subject == verified_email_or_subject
-			})
-			.ok_or_else(|| Error::NotFound("invitation".into()))?;
+	) -> Result<WorkspaceMembership> {
 		let disclosure = HistoryDisclosure::accept(history_disclosure_accepted, person, now)?;
-		let member = record.invitation.accept(
-			&self.workspace,
-			person,
-			self.members.get(&person),
-			disclosure,
-			now,
-		)?;
-		self.members.insert(person, member);
-		Ok(())
+		let joined = self
+			.workspace
+			.join(self.tenant_access(person)?, disclosure, now)?;
+		Ok(self.keep_member(joined))
 	}
 
-	pub fn revoke_invitation(
-		&mut self,
-		owner: IdentityId,
-		id: InvitationId,
-		now: DateTime<Utc>,
-	) -> Result<()> {
-		let by = self.access(owner)?;
-		self.invitations
-			.get_mut(&id)
-			.ok_or_else(|| Error::NotFound("invitation".into()))?
-			.invitation
-			.revoke(by, now)?;
-		Ok(())
-	}
-
-	pub fn transfer_ownership(
-		&mut self,
-		owner: IdentityId,
-		successor: IdentityId,
-		now: DateTime<Utc>,
-	) -> Result<()> {
-		let access = self.access(owner)?;
-		let member = self
-			.members
-			.get(&successor)
-			.ok_or_else(|| Error::NotFound("member".into()))?;
-		let transfer = self.workspace.transfer_ownership(access, member, now)?;
-		self.members
-			.get_mut(&transfer.from)
-			.expect("current Owner")
-			.role = WorkspaceRole::Member;
-		self.members
-			.get_mut(&transfer.to)
-			.expect("current Member")
-			.role = WorkspaceRole::Owner;
-		// A later transfer back must not reactivate old invitations or grants.
-		for row in self
-			.invitations
-			.values_mut()
-			.filter(|row| row.invitation.accepted.is_none())
-		{
-			row.invitation.revoke(access, now)?;
+	/// Whoever is in already stays as they came in.
+	fn keep_member(&mut self, member: WorkspaceMembership) -> WorkspaceMembership {
+		match self.members.entry(member.identity_id) {
+			Entry::Occupied(before) => before.get().clone(),
+			Entry::Vacant(place) => place.insert(member).clone(),
 		}
-		for grant in &mut self.duties.advance_consents {
-			grant.revoke(access, now)?;
-		}
-		Ok(())
 	}
 
+	/// An administrator takes anybody out, and everybody themselves.
 	pub fn remove_member(
 		&mut self,
 		by: IdentityId,
 		person: IdentityId,
 		now: DateTime<Utc>,
 	) -> Result<()> {
-		let access = self.access(by)?;
 		let member = self
 			.members
 			.get(&person)
 			.ok_or_else(|| Error::NotFound("member".into()))?;
-		access.require_removal_of(member)?;
-		for state in self
+		self.workspace
+			.require_removal_of(self.tenant_access(by)?, member)?;
+		self.members.remove(&person);
+		self.apply_tenant_changes(now)
+	}
+
+	/// End what has lost its ground: the Tasks and Duties of everyone who can no longer read the
+	/// Workspace, consents in advance by somebody who no longer administrates it, and calls that
+	/// wait for a Connection it no longer has.
+	///
+	/// None of that could go on in any case, since each step reads the current rows. Run it after a
+	/// change of the Tenant; it may be repeated.
+	pub fn apply_tenant_changes(&mut self, now: DateTime<Utc>) -> Result<()> {
+		let present = self.tenant_members.clone();
+		self.members
+			.retain(|person, _| present.contains_key(person));
+		let gone: BTreeSet<IdentityId> = self
 			.tasks
-			.values_mut()
-			.filter(|state| state.task.requester_identity_id == person)
-		{
+			.values()
+			.map(|state| state.task.requester_identity_id)
+			.chain(
+				self.duties
+					.duties
+					.values()
+					.filter_map(|duty| duty.requester_identity_id),
+			)
+			.filter(|person| self.access(*person).is_err())
+			.collect();
+		let orphans: Vec<TaskId> = self
+			.tasks
+			.values()
+			.map(|state| &state.task)
+			.filter(|task| gone.contains(&task.requester_identity_id))
+			.map(|task| task.id)
+			.collect();
+		for id in orphans {
+			let state = self.task_mut(id)?;
 			if state.task.status.is_open() {
-				state.task.stop(access, now)?;
+				state.task.fail(now).map_err(aidash_domain::Error::from)?;
 			}
 			state.end_all(now);
+			state.dreaming_pending = false;
 		}
 		for duty in self.duties.duties.values_mut() {
-			if duty.requester_removed(member, now) {
-				for grant in self
-					.duties
-					.advance_consents
-					.iter_mut()
-					.filter(|g| g.duty_id == duty.id)
-				{
-					grant.revoked_at.get_or_insert(now);
-				}
+			if let Some(person) = duty.requester_identity_id
+				&& gone.contains(&person)
+			{
+				duty.requester_removed(self.workspace.id, person, now);
 			}
 		}
-		self.members.remove(&person);
-		Ok(())
+		let ended: BTreeSet<ConsentId> = self
+			.duties
+			.advance_consents
+			.iter()
+			.filter(|grant| {
+				let stands = self
+					.access(grant.granted_by)
+					.is_ok_and(|by| by.role().administrates());
+				let has_requester = self
+					.duties
+					.duties
+					.get(&grant.duty_id)
+					.is_some_and(|duty| duty.requester_identity_id.is_some());
+				!stands || !has_requester || self.has_lost(grant.connection_id)
+			})
+			.map(|grant| grant.id)
+			.collect();
+		for grant in &mut self.duties.advance_consents {
+			if ended.contains(&grant.id) {
+				grant.revoked_at.get_or_insert(now);
+			}
+		}
+		self.stop_lost_operations(now)
+	}
+
+	/// Whether this Workspace has lost a Connection for good. One that waits for a new key has not.
+	pub(crate) fn has_lost(&self, id: ConnectionId) -> bool {
+		!self.registry.connection(id).is_ok_and(|connection| {
+			connection.scope.revoked_at.is_none()
+				&& connection.scope.for_workspace(&self.workspace).is_ok()
+		})
 	}
 }
 

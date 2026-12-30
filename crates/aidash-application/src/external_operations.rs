@@ -3,7 +3,7 @@
 use crate::coordination::{TaskState, WorkspaceState};
 use crate::{Error, Result};
 use aidash_domain::{
-	ConnectionScope, Consent, ExactCall, ExternalOperation, RunAuthority, TaskId,
+	AdvanceConsent, Consent, ExactCall, ExternalOperation, RunAuthority, TaskId, WaitReason,
 	consent::{CallEffect, ConsentRefusal, ConsentStatus},
 	external_operations::{
 		Answer, Answered, ClaimHold, Cover, CoveredBy, DispatchChecks, DispatchPermit,
@@ -71,6 +71,14 @@ fn requires_consent(error: &aidash_domain::Error) -> bool {
 	)
 }
 
+/// What holds up whoever waits for `operation`.
+fn awaited(operation: &ExternalOperation) -> WaitReason {
+	match operation.state {
+		OperationState::ConsentPending | OperationState::PayloadConflict => WaitReason::Consent,
+		_ => WaitReason::ExternalOperation,
+	}
+}
+
 /// Work still requiring a decision from this person.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -133,20 +141,24 @@ impl TaskState {
 	}
 
 	/// If a response arrived before the wait was installed, the same transaction
-	/// releases that wait. A consent wakes only the dispatcher while peers wait
+	/// releases that wait. A consent wakes only the dispatcher while peers go on to wait
 	/// for the outcome.
 	fn wake_dependents(&mut self, index: usize, now: DateTime<Utc>) -> Result<()> {
 		let op = &self.operations[index];
-		let wake: Vec<_> = self
+		let (wake, wait): (Vec<_>, Vec<_>) = self
 			.operation_waits
 			.iter()
-			.filter(|&(run, id)| {
-				*id == op.id
-					&& (!op.holds_up_dependents()
-						|| (op.state == OperationState::Reserved && *run == op.dispatcher_run_id))
-			})
+			.filter(|&(_, id)| *id == op.id)
 			.map(|(&run, _)| run)
-			.collect();
+			.partition(|run| {
+				!op.holds_up_dependents()
+					|| (op.state == OperationState::Reserved && *run == op.dispatcher_run_id)
+			});
+		for id in wait {
+			if let Some(run) = self.runs.get_mut(&id) {
+				run.wait_reason = Some(awaited(op));
+			}
+		}
 		let input =
 			json!({"operation_id":op.id,"state":op.state,"dependent_work_stopped":op.is_stopped()});
 		for run in wake {
@@ -157,70 +169,26 @@ impl TaskState {
 }
 
 impl WorkspaceState {
-	pub fn add_connection(&mut self, owner: IdentityId, scope: ConnectionScope) -> Result<()> {
-		self.access(owner)?.require_owner(scope.workspace_id)?;
-		if scope.revoked_at.is_some()
-			|| scope.destinations.is_empty()
-			|| scope.operations.is_empty()
-			|| scope
-				.destinations
-				.iter()
-				.chain(&scope.operations)
-				.any(|name| name.trim().is_empty() || name.chars().any(char::is_control))
-		{
-			return Err(Error::Invalid(
-				"a Connection requires live destinations and operations".into(),
-			));
-		}
-		if self
-			.connections
-			.iter()
-			.any(|s| s.connection_id == scope.connection_id)
-		{
-			return Err(Error::Conflict("Connection already exists".into()));
-		}
-		self.connections.push(scope);
-		Ok(())
-	}
-
-	pub fn revoke_connection(
-		&mut self,
-		owner: IdentityId,
-		id: ConnectionId,
-		now: DateTime<Utc>,
-	) -> Result<()> {
-		self.access(owner)?.require_owner(self.workspace.id)?;
-		let connection = self
-			.connections
-			.iter_mut()
-			.find(|s| s.connection_id == id && s.workspace_id == self.workspace.id)
-			.ok_or_else(|| Error::NotFound("Connection".into()))?;
-		connection.revoked_at.get_or_insert(now);
-		for grant in &mut self.duties.advance_consents {
-			if grant.connection_id == id {
-				grant.revoked_at.get_or_insert(now);
-			}
-		}
-		for state in self.tasks.values_mut() {
-			for index in 0..state.operations.len() {
-				let op = &mut state.operations[index];
-				if op.key.connection_id == id && !op.was_sent() && !op.is_stopped() {
-					op.state = OperationState::Stopped;
-					op.updated_at = now;
-					let operation_id = op.id;
-					state.invalidate_consents(operation_id);
-					state.wake_dependents(index, now)?;
+	/// Nothing leaves any more through a Connection that this Workspace has lost.
+	pub(crate) fn stop_lost_operations(&mut self, now: DateTime<Utc>) -> Result<()> {
+		let mut lost = Vec::new();
+		for state in self.tasks.values() {
+			for (index, op) in state.operations.iter().enumerate() {
+				if !op.was_sent() && !op.is_stopped() && self.has_lost(op.key.connection_id) {
+					lost.push((state.task.id, index));
 				}
 			}
 		}
+		for (task, index) in lost {
+			let state = self.task_mut(task)?;
+			let op = &mut state.operations[index];
+			op.state = OperationState::Stopped;
+			op.updated_at = now;
+			let id = op.id;
+			state.invalidate_consents(id);
+			state.wake_dependents(index, now)?;
+		}
 		Ok(())
-	}
-
-	fn connection_scope(&self, id: ConnectionId) -> Result<&ConnectionScope> {
-		self.connections
-			.iter()
-			.find(|s| s.connection_id == id && s.workspace_id == self.workspace.id)
-			.ok_or_else(|| Error::NotFound("Connection".into()))
 	}
 
 	fn advance_cover<'a>(
@@ -234,15 +202,16 @@ impl WorkspaceState {
 		let event = self.duties.events.iter().find(|e| e.id == event_id)?;
 		let duty = self.duties.duties.get(&event.duty_id)?;
 		let requester = self.access(state.task.requester_identity_id).ok()?;
+		let granter = |grant: &AdvanceConsent| self.access(grant.granted_by).ok();
 		let consent = self.duties.advance_consents.iter().find(|grant| {
 			expected.is_none_or(|id| grant.id == id)
 				&& grant
-					.permits(&self.workspace, duty.id, &op.call(), now)
+					.permits(granter(grant), duty.id, &op.call(), now)
 					.is_ok()
 		})?;
 		Some(Cover::Advance {
 			consent,
-			workspace: &self.workspace,
+			granter: granter(consent),
 			execution: duty.execution(event, &state.task, requester),
 		})
 	}
@@ -276,12 +245,12 @@ impl WorkspaceState {
 	) -> Result<ExternalOperation> {
 		let run = self.participant(auth, now)?;
 		let state = self.task(auth.task_id)?;
-		let scope = self.connection_scope(action.connection_id)?;
+		let connection = self.connection(action.connection_id)?;
 		action.payload.arguments.sort_all_objects();
 		let key = action.key(state)?;
 		if let Some(index) = state.operations.iter().position(|op| op.key == key) {
 			let mut op = state.operations[index].clone();
-			let joined = op.join(&action.payload, scope, run, &auth, now)?;
+			let joined = op.join(&action.payload, connection, run, &auth, now)?;
 			if joined == Joined::Conflict {
 				let state = self.task_mut(auth.task_id)?;
 				state.invalidate_consents(op.id);
@@ -314,7 +283,7 @@ impl WorkspaceState {
 			claim: action.claim,
 			attempt_id: action.attempt_id,
 		};
-		let mut op = ExternalOperation::reserve(new, scope, run, &auth, now)?;
+		let mut op = ExternalOperation::reserve(new, connection, run, &auth, now)?;
 		if op.state == OperationState::ConsentPending
 			&& let Some(cover) = self.advance_cover(state, &op, None, now)
 			&& let Err(error) = op.consented(cover, now)
@@ -338,7 +307,7 @@ impl WorkspaceState {
 		for state in self.tasks.values() {
 			if state.task.workspace_id != self.workspace.id
 				|| access
-					.require_requester_or_owner(state.task.requester_identity_id)
+					.require_requester_or_administrator(state.task.requester_identity_id)
 					.is_err()
 			{
 				continue;
@@ -405,7 +374,11 @@ impl WorkspaceState {
 		now: DateTime<Utc>,
 	) -> Result<()> {
 		let by = self.access(person)?;
-		self.connection_scope(shown.connection_id)?
+		// It may wait for a new key meanwhile. The dispatch asks about that.
+		let connection = &self.registry.connection(shown.connection_id)?.scope;
+		connection
+			.for_workspace(&self.workspace)?
+			.scope()
 			.covers(shown)
 			.map_err(aidash_domain::Error::from)?;
 		let state = self.task_mut(task)?;
@@ -457,7 +430,8 @@ impl WorkspaceState {
 		if op.is_stopped() || op.claim.map(|h| h.claim_id) != hold.map(|h| h.claim_id) {
 			return Err(Error::Conflict("the dispatch right cannot move".into()));
 		}
-		self.connection_scope(op.key.connection_id)?
+		self.connection(op.key.connection_id)?
+			.scope()
 			.covers(&op.call())
 			.map_err(aidash_domain::Error::from)?;
 		state.check_hold(auth, hold, now)?;
@@ -488,8 +462,9 @@ impl WorkspaceState {
 		let state = self.task(auth.task_id)?;
 		let index = state.operation_index(id)?;
 		let mut op = state.operations[index].clone();
-		let scope = self.connection_scope(op.key.connection_id)?;
-		scope
+		let connection = self.connection(op.key.connection_id)?;
+		connection
+			.scope()
 			.covers(&op.call())
 			.map_err(aidash_domain::Error::from)?;
 		if op.dispatcher_run_id != auth.run_id || op.state != OperationState::Reserved {
@@ -513,7 +488,7 @@ impl WorkspaceState {
 				.claim
 				.map(|held| state.claim(held.claim_id))
 				.transpose()?,
-			scope,
+			connection,
 			cover,
 		};
 		if op.consent.is_some() || effect == CallEffect::KnownRead {
@@ -540,8 +515,10 @@ impl WorkspaceState {
 		now: DateTime<Utc>,
 	) -> Result<()> {
 		self.participant(auth, now)?;
-		let index = self.task(auth.task_id)?.operation_index(id)?;
-		self.leave(auth, Leave::ForOperation, now)?;
+		let state = self.task(auth.task_id)?;
+		let index = state.operation_index(id)?;
+		let reason = awaited(&state.operations[index]);
+		self.leave(auth, Leave::Wait(reason), now)?;
 		let state = self.task_mut(auth.task_id)?;
 		state.operation_waits.insert(auth.run_id, id);
 		state.wake_dependents(index, now)

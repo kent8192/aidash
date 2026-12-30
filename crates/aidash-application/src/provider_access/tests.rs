@@ -51,7 +51,7 @@ async fn host_names_are_left_to_the_public_only_resolver() {
 }
 
 #[tokio::test]
-async fn keyless_access_still_refuses_workspace_sources() {
+async fn keyless_access_still_refuses_credential_sources() {
 	assert!(matches!(
 		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 			|_| {},
@@ -61,7 +61,7 @@ async fn keyless_access_still_refuses_workspace_sources() {
 						outside,
 						&Context::default(),
 						"http://127.0.0.1:11434/v1",
-						&Source::Workspace {
+						&Source::Tenant {
 							provider: "openrouter".into(),
 						},
 					)

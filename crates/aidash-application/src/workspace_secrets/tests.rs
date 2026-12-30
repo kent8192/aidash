@@ -1,18 +1,7 @@
 use super::*;
-const ALPHA: WorkspaceId = WorkspaceId::new(Uuid::from_u128(1));
-const BETA: WorkspaceId = WorkspaceId::new(Uuid::from_u128(2));
-fn owner(workspace_id: WorkspaceId) -> Access {
-	let workspace = aidash_domain::Workspace::new(
-		workspace_id,
-		aidash_domain::WorkspaceKind::Shared,
-		Uuid::from_u128(100).into(),
-		aidash_domain::workspace::WorkspaceSlug::parse("example").unwrap(),
-		"Example",
-		Utc::now(),
-	)
-	.unwrap();
-	Access::read(&workspace, Some(&workspace.owner_membership())).unwrap()
-}
+use crate::test_support::tenant_owner as owner;
+const ALPHA: TenantId = TenantId::new(Uuid::from_u128(1));
+const BETA: TenantId = TenantId::new(Uuid::from_u128(2));
 
 use aidash_domain::ForbiddenReason;
 use std::collections::BTreeMap;
@@ -31,8 +20,8 @@ struct Data {
 struct Repo(Arc<Mutex<Data>>);
 #[async_trait]
 impl Repository for Repo {
-	async fn check_call(&self, workspace_id: WorkspaceId, subject: &SecretSubject) -> Result<()> {
-		if workspace_id == ALPHA
+	async fn check_call(&self, tenant_id: TenantId, subject: &SecretSubject) -> Result<()> {
+		if tenant_id == ALPHA
 			&& !matches!(subject, SecretSubject::Run(run) if run.execution_generation != 1)
 		{
 			Ok(())
@@ -41,37 +30,33 @@ impl Repository for Repo {
 		}
 	}
 
-	async fn named(
-		&self,
-		workspace_id: WorkspaceId,
-		name: &str,
-	) -> Result<Option<WorkspaceSecret>> {
+	async fn named(&self, tenant_id: TenantId, name: &str) -> Result<Option<WorkspaceSecret>> {
 		Ok(self
 			.0
 			.lock()
 			.await
 			.rows
 			.values()
-			.find(|r| r.workspace_id == workspace_id && r.name == name && r.state != State::Deleted)
+			.find(|r| r.tenant_id == tenant_id && r.name == name && r.state != State::Deleted)
 			.cloned())
 	}
-	async fn by_id(&self, _workspace_id: WorkspaceId, id: Uuid) -> Result<Option<WorkspaceSecret>> {
+	async fn by_id(&self, _tenant_id: TenantId, id: Uuid) -> Result<Option<WorkspaceSecret>> {
 		Ok(self.0.lock().await.rows.get(&id).cloned())
 	}
-	async fn list(&self, workspace_id: WorkspaceId) -> Result<Vec<WorkspaceSecret>> {
+	async fn list(&self, tenant_id: TenantId) -> Result<Vec<WorkspaceSecret>> {
 		Ok(self
 			.0
 			.lock()
 			.await
 			.rows
 			.values()
-			.filter(|r| r.workspace_id == workspace_id && r.state != State::Deleted)
+			.filter(|r| r.tenant_id == tenant_id && r.state != State::Deleted)
 			.cloned()
 			.collect())
 	}
 	async fn acquire_claim(
 		&self,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		_lease_seconds: i64,
 	) -> Result<ClaimOutcome> {
 		Ok(ClaimOutcome::Acquired(Claim {
@@ -79,43 +64,43 @@ impl Repository for Repo {
 			generation: 1,
 		}))
 	}
-	async fn release_claim(&self, _workspace_id: WorkspaceId, _claim: Claim) -> Result<()> {
+	async fn release_claim(&self, _tenant_id: TenantId, _claim: Claim) -> Result<()> {
 		Ok(())
 	}
 	async fn named_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		_claim: Claim,
 
 		name: &str,
 	) -> Result<Option<WorkspaceSecret>> {
-		self.named(workspace_id, name).await
+		self.named(tenant_id, name).await
 	}
 	async fn by_id_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		_claim: Claim,
 		id: Uuid,
 	) -> Result<Option<WorkspaceSecret>> {
 		if self.0.lock().await.claim_lost {
 			return Err(Error::Conflict("claim lost".into()));
 		}
-		self.by_id(workspace_id, id).await
+		self.by_id(tenant_id, id).await
 	}
 	async fn insert_fenced(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		_claim: Claim,
-		max_per_workspace: usize,
+		max_per_tenant: usize,
 		value: &WorkspaceSecret,
 	) -> Result<()> {
 		let mut data = self.0.lock().await;
 		let count = data
 			.rows
 			.values()
-			.filter(|r| r.workspace_id == workspace_id && r.state != State::Deleted)
+			.filter(|r| r.tenant_id == tenant_id && r.state != State::Deleted)
 			.count();
-		if count >= max_per_workspace {
+		if count >= max_per_tenant {
 			return Err(Error::Conflict("Workspace Secret quota reached".into()));
 		}
 		data.rows.insert(value.id, value.clone());
@@ -123,7 +108,7 @@ impl Repository for Repo {
 	}
 	async fn save_fenced(
 		&self,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		_claim: Claim,
 		expected_revision: i64,
 		value: &WorkspaceSecret,
@@ -145,18 +130,13 @@ impl Repository for Repo {
 		data.events.push((event.into(), value.revision));
 		Ok(())
 	}
-	async fn remove_fenced(
-		&self,
-		_workspace_id: WorkspaceId,
-		_claim: Claim,
-		id: Uuid,
-	) -> Result<()> {
+	async fn remove_fenced(&self, _tenant_id: TenantId, _claim: Claim, id: Uuid) -> Result<()> {
 		self.0.lock().await.rows.remove(&id);
 		Ok(())
 	}
 	async fn reconciliation_candidates(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		after: Option<Uuid>,
 		limit: usize,
 	) -> Result<Vec<WorkspaceSecret>> {
@@ -167,7 +147,7 @@ impl Repository for Repo {
 			.rows
 			.values()
 			.filter(|r| {
-				r.workspace_id == workspace_id
+				r.tenant_id == tenant_id
 					&& (r.state != State::Deleted || r.pinned_version.is_some())
 					&& after.is_none_or(|id| r.id > id)
 			})
@@ -175,14 +155,14 @@ impl Repository for Repo {
 			.cloned()
 			.collect())
 	}
-	async fn all(&self, workspace_id: WorkspaceId) -> Result<Vec<WorkspaceSecret>> {
+	async fn all(&self, tenant_id: TenantId) -> Result<Vec<WorkspaceSecret>> {
 		Ok(self
 			.0
 			.lock()
 			.await
 			.rows
 			.values()
-			.filter(|r| r.workspace_id == workspace_id)
+			.filter(|r| r.tenant_id == tenant_id)
 			.cloned()
 			.collect())
 	}
@@ -209,13 +189,13 @@ impl Store for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("fake/provider/{id}")
 	}
-	async fn create(&self, _outside: &mut crate::OutsideTx, _: WorkspaceId, _: Uuid) -> Result<()> {
+	async fn create(&self, _outside: &mut crate::OutsideTx, _: TenantId, _: Uuid) -> Result<()> {
 		unreachable!("Workspace Secrets never use the Provider Credential namespace")
 	}
 	async fn add_version(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_: WorkspaceId,
+		_: TenantId,
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String> {
@@ -228,7 +208,7 @@ impl Store for FakeStore {
 	async fn versions(
 		&self,
 		outside: &mut crate::OutsideTx,
-		_: WorkspaceId,
+		_: TenantId,
 		resource: &str,
 	) -> Result<Vec<String>> {
 		if let Some(repo) = self.overtaking.lock().await.take() {
@@ -254,7 +234,7 @@ impl Store for FakeStore {
 	async fn disable(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_: WorkspaceId,
+		_: TenantId,
 		version: &str,
 	) -> Result<()> {
 		for versions in self.state.lock().await.values_mut() {
@@ -267,7 +247,7 @@ impl Store for FakeStore {
 	async fn destroy(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_: WorkspaceId,
+		_: TenantId,
 		version: &str,
 	) -> Result<()> {
 		for versions in self.state.lock().await.values_mut() {
@@ -281,7 +261,7 @@ impl Store for FakeStore {
 	async fn delete(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_: WorkspaceId,
+		_: TenantId,
 		resource: &str,
 	) -> Result<()> {
 		self.state.lock().await.remove(resource);
@@ -290,7 +270,7 @@ impl Store for FakeStore {
 	async fn create_secret(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_: WorkspaceId,
+		_: TenantId,
 		id: Uuid,
 	) -> Result<()> {
 		if self.refuse_secrets {
@@ -310,22 +290,20 @@ impl Store for FakeStore {
 	async fn add_secret_version(
 		&self,
 		outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 		hosts: &[String],
 		value: &SecretString,
 	) -> Result<String> {
 		if !self.seals {
-			return self
-				.add_version(outside, workspace_id, resource, value)
-				.await;
+			return self.add_version(outside, tenant_id, resource, value).await;
 		}
 		let sealed =
 			aidash_capability::workspace_secret::sealed::seal(hosts, value.expose_secret())
 				.map_err(|_| Error::Invalid("invalid Workspace Secret hosts".into()))?;
 		let payload = SecretString::from(String::from_utf8_lossy(&sealed).into_owned());
 		let version = self
-			.add_version(outside, workspace_id, resource, &payload)
+			.add_version(outside, tenant_id, resource, &payload)
 			.await?;
 		self.sealed_hosts
 			.lock()
@@ -341,15 +319,15 @@ impl KeyMaterialReader for FakeStore {
 	async fn read(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString> {
-		self.read_isolated(workspace_id, resource, version).await
+		self.read_isolated(tenant_id, resource, version).await
 	}
 	async fn read_isolated(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString> {
@@ -375,7 +353,7 @@ fn service_with(store: FakeStore) -> (Service, Repo, FakeStore) {
 			reader: Some(Arc::new(store.clone())),
 			calls: None,
 			fingerprint_key: Some("test-fingerprint-root-key".into()),
-			max_per_workspace: 2,
+			max_per_tenant: 2,
 		},
 		repo,
 		store,
@@ -390,7 +368,7 @@ impl SecretCalls for FakeCalls {
 	async fn route(&self, grant: SecretCallGrant) -> Result<SecretRoute> {
 		self.0.0.lock().await.push(grant);
 		Ok(SecretRoute {
-			workspace_id: ALPHA,
+			tenant_id: ALPHA,
 			base: Url::parse("https://broker.example/v1/forward").unwrap(),
 			token: "canary-capability-token".into(),
 		})
@@ -408,7 +386,7 @@ fn service_with_calls(store: FakeStore) -> (Service, RecordedGrant, FakeStore) {
 			reader: None,
 			calls: Some(Arc::new(FakeCalls(grants.clone()))),
 			fingerprint_key: Some("test-fingerprint-root-key".into()),
-			max_per_workspace: 2,
+			max_per_tenant: 2,
 		},
 		grants,
 		store,
@@ -464,14 +442,14 @@ async fn a_stored_secret_shows_only_a_fingerprint_and_last_four_and_resolves_to_
 	assert!(!shown.contains("super-secret-value"), "{shown}");
 	let value = s.resolve_value(ALPHA, "search", ENDPOINT).await.unwrap();
 	assert_eq!(value.expose_secret(), "super-secret-value-1234");
-	// Another host, another Workspace and a missing name all fail the same way.
-	for (workspace_id, name, endpoint) in [
+	// Another host, another Tenant and a missing name all fail the same way.
+	for (tenant_id, name, endpoint) in [
 		(ALPHA, "search", "https://evil.example/tool"),
 		(BETA, "search", ENDPOINT),
 		(ALPHA, "other", ENDPOINT),
 	] {
 		assert!(matches!(
-			s.resolve_value(workspace_id, name, endpoint).await,
+			s.resolve_value(tenant_id, name, endpoint).await,
 			Err(Error::Invalid(m)) if m == UNAVAILABLE
 		));
 	}
@@ -872,7 +850,7 @@ async fn reconciliation_finishes_an_interrupted_delete_and_purge_removes_everyth
 			.contains_key(&store.secret_resource(created.id))
 	);
 	assert_eq!(
-		crate::OutsideTx::test_root(async |outside| s.purge_workspace(outside, owner(ALPHA)).await)
+		crate::OutsideTx::test_root(async |outside| s.purge_tenant(outside, owner(ALPHA)).await)
 			.await
 			.unwrap(),
 		2
@@ -1094,7 +1072,8 @@ async fn brokered_resolution_returns_a_route_and_never_reads_the_value() {
 			name: "x-api-key".into(),
 		},
 		subject: SecretSubject::Run(aidash_capability::RunSubject {
-			workspace_id: ALPHA.get(),
+			tenant_id: ALPHA,
+			workspace_id: Uuid::from_u128(5),
 			task_id: Uuid::from_u128(3),
 			run_id: Uuid::from_u128(4),
 			execution_generation: 1,
@@ -1114,7 +1093,7 @@ async fn brokered_resolution_returns_a_route_and_never_reads_the_value() {
 	{
 		let recorded = grants.0.lock().await;
 		assert_eq!(recorded.len(), 1);
-		assert_eq!(recorded[0].workspace_id, ALPHA);
+		assert_eq!(recorded[0].tenant_id, ALPHA);
 		assert_eq!(recorded[0].secret, created.id);
 		assert_eq!(recorded[0].version, "1");
 		assert_eq!(recorded[0].destination.origin, "https://api.example.com");
@@ -1138,7 +1117,8 @@ async fn brokered_resolution_returns_a_route_and_never_reads_the_value() {
 		methods: vec!["GET".into()],
 		attach: Attach::Bearer,
 		subject: SecretSubject::Run(aidash_capability::RunSubject {
-			workspace_id: ALPHA.get(),
+			tenant_id: ALPHA,
+			workspace_id: Uuid::from_u128(5),
 			task_id: Uuid::from_u128(3),
 			run_id: Uuid::from_u128(4),
 			execution_generation: 1,
@@ -1152,9 +1132,9 @@ async fn brokered_resolution_returns_a_route_and_never_reads_the_value() {
 		Err(Error::Invalid(message)) if message == UNAVAILABLE
 	));
 	foreign.destination.origin = "https://api.example.com".into();
-	for (workspace, generation) in [(BETA, 1), (ALPHA, 2)] {
+	for (tenant, generation) in [(BETA, 1), (ALPHA, 2)] {
 		if let SecretSubject::Run(run) = &mut foreign.subject {
-			run.workspace_id = workspace.get();
+			run.tenant_id = tenant;
 			run.execution_generation = generation;
 		}
 		assert!(
@@ -1191,7 +1171,8 @@ async fn corrupt_pinned_versions_are_never_sent_to_the_broker() {
 		methods: vec!["POST".into()],
 		attach: Attach::Bearer,
 		subject: SecretSubject::Run(aidash_capability::RunSubject {
-			workspace_id: ALPHA.get(),
+			tenant_id: ALPHA,
+			workspace_id: Uuid::from_u128(5),
 			task_id: Uuid::from_u128(3),
 			run_id: Uuid::from_u128(4),
 			execution_generation: 1,
@@ -1277,7 +1258,8 @@ async fn a_brokered_call_secret_records_metadata_and_refreshes_one_route() {
 				methods: vec!["POST".into()],
 				attach: Attach::Bearer,
 				subject: SecretSubject::Run(aidash_capability::RunSubject {
-					workspace_id: ALPHA.get(),
+					tenant_id: ALPHA,
+					workspace_id: Uuid::from_u128(5),
 					task_id: Uuid::from_u128(3),
 					run_id: Uuid::from_u128(4),
 					execution_generation: 1,
@@ -1369,7 +1351,7 @@ async fn a_self_hosted_call_secret_returns_the_value_and_records_metadata() {
 				methods: vec!["POST".into()],
 				attach: Attach::Bearer,
 				subject: SecretSubject::Workbench {
-					workspace_id: ALPHA.get(),
+					tenant_id: ALPHA,
 					call: Uuid::from_u128(2),
 				},
 				max_response_bytes: Some(262_144),
@@ -1413,7 +1395,7 @@ async fn a_resolution_reports_the_workspace_secret_id_and_pinned_version() {
 		attach: Attach::Bearer,
 		subject: SecretSubject::Operation {
 			operation: Uuid::from_u128(3),
-			workspace_id: ALPHA.get(),
+			tenant_id: ALPHA,
 		},
 		max_response_bytes: None,
 	};
@@ -1526,7 +1508,7 @@ async fn a_stale_operation_route_is_minted_again() {
 		attach: Attach::Bearer,
 		subject: SecretSubject::Operation {
 			operation: Uuid::from_u128(11),
-			workspace_id: ALPHA.get(),
+			tenant_id: ALPHA,
 		},
 		max_response_bytes: None,
 	};

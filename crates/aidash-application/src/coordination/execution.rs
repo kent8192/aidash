@@ -1,7 +1,8 @@
 use super::*;
+use crate::registry::is_host_agent;
 use aidash_domain::{
-	Notice, RunPhase,
-	budgets::Purpose,
+	Notice, RunPhase, WaitReason,
+	budgets::Room,
 	notice::{Interrupt, NoticeKind},
 	task::{
 		Leave, MoreRoom, Stall,
@@ -41,21 +42,19 @@ impl WorkspaceState {
 		self.check_budget(run, now)?;
 		Ok(run)
 	}
-	pub(super) fn check_budget(&self, run: &TaskRun, now: DateTime<Utc>) -> Result<()> {
+	pub(crate) fn check_budget(&self, run: &TaskRun, now: DateTime<Utc>) -> Result<()> {
 		let state = self.task(run.task_id)?;
 		let amount = state.budget_waits.get(&run.id).copied().unwrap_or(1);
-		let purpose = Purpose::from(run.role_kind);
-		let allowed = self.allowance(now).has_room(purpose, amount)
-			&& (purpose == Purpose::Dreaming
-				|| self.task_allowance(&state.task).has_room(purpose, amount));
-		if allowed {
-			Ok(())
-		} else {
-			Err(Error::BudgetExhausted {
+		self.budgets(&state.task, now)
+			.admit(run.role_kind.into(), amount)
+			.map_err(|refusal| Error::BudgetExhausted {
 				stop: false,
-				message: "No allowance remains for this Run".into(),
+				message: refusal.to_string(),
 			})
-		}
+	}
+	/// Whether the Task has anything left to spend.
+	pub(super) fn room(&self, task: TaskId, now: DateTime<Utc>) -> Result<Room> {
+		Ok(Room::left(&self.budgets(&self.task(task)?.task, now)))
 	}
 	pub fn acquire(
 		&mut self,
@@ -67,6 +66,10 @@ impl WorkspaceState {
 	) -> Result<RunAuthority> {
 		let run = self.check_access(task, id)?;
 		self.check_budget(run, now)?;
+		let state = self.task(task)?;
+		let is_over = self
+			.wait_is_over(state, run, &self.budgets(&state.task, now), now)
+			.is_some();
 		let state = self.task_mut(task)?;
 		let busy = state
 			.runs
@@ -76,14 +79,15 @@ impl WorkspaceState {
 		if busy >= usize::from(state.task.max_concurrency) {
 			return Err(Error::Conflict("No free Task Slot".into()));
 		}
-		if state.budget_waits.contains_key(&id) {
-			state.resolve_wait(id, serde_json::json!({"budget_available":true}), now)?;
+		if is_over {
+			state.go_on(id, now)?;
 		}
 		let run = state.runs.get_mut(&id).ok_or_else(|| missing("Run"))?;
 		let auth = run.acquire(worker, lease, now)?;
 		crate::egress::revoke_stale(&mut state.grants, run, now);
 		state.grants.push(EgressGrant::issue(run, &auth, now)?);
 		state.released_waits.remove(&id);
+		self.keep_engine(auth)?;
 		Ok(auth)
 	}
 	pub fn heartbeat(
@@ -146,37 +150,6 @@ impl WorkspaceState {
 		}
 		Ok(())
 	}
-	pub fn wait_operation(
-		&mut self,
-		auth: RunAuthority,
-		key: String,
-		now: DateTime<Utc>,
-	) -> Result<()> {
-		if key.trim().is_empty() {
-			return Err(Error::Invalid("Missing wait key".into()));
-		}
-		self.leave(auth, Leave::ForOperation, now)?;
-		self.task_mut(auth.task_id)?
-			.wait_keys
-			.insert(auth.run_id, key);
-		Ok(())
-	}
-	pub fn answer_run(
-		&mut self,
-		task: TaskId,
-		run: RunId,
-		person: IdentityId,
-		input: Value,
-		now: DateTime<Utc>,
-	) -> Result<()> {
-		let by = self.access(person)?;
-		let state = self.task_mut(task)?;
-		by.require_requester_or_owner(state.task.requester_identity_id)?;
-		if state.run(run)?.phase != RunPhase::WaitingForHuman {
-			return Err(Error::Conflict("No human wait".into()));
-		}
-		state.resolve_wait(run, input, now)
-	}
 	pub fn stop_task(
 		&mut self,
 		task: TaskId,
@@ -186,20 +159,15 @@ impl WorkspaceState {
 		let by = self.access(person)?;
 		let state = self.task_mut(task)?;
 		state.task.stop(by, now)?;
-		state.end_all(now);
-		Ok(())
+		self.end_task(task, now)
 	}
-	/// Persist the refused estimate so a small balance cannot spin up Workers.
-	pub fn wait_budget(
-		&mut self,
-		auth: RunAuthority,
-		amount: i64,
-		now: DateTime<Utc>,
-	) -> Result<()> {
-		self.interrupt(auth, Interrupt::BudgetExhausted, now)?;
-		self.task_mut(auth.task_id)?
-			.budget_waits
-			.insert(auth.run_id, amount.max(1));
+	/// Let go of everyone who worked on a Task that has just ended, and note that there is something
+	/// to learn from it. That outlives the delivery of its outcome.
+	pub(crate) fn end_task(&mut self, task: TaskId, now: DateTime<Utc>) -> Result<()> {
+		let learns = self.workspace.dreaming_enabled;
+		let state = self.task_mut(task)?;
+		state.end_all(now);
+		state.dreaming_pending = learns;
 		Ok(())
 	}
 	pub fn interrupt(
@@ -219,7 +187,7 @@ impl WorkspaceState {
 			.get_mut(&auth.run_id)
 			.ok_or_else(|| missing("Run"))?;
 		if cause == Interrupt::BudgetExhausted {
-			run.leave(&auth, Leave::ForOperation, now)
+			run.leave(&auth, Leave::Wait(WaitReason::Budget), now)
 				.map_err(aidash_domain::Error::from)?;
 			state.budget_waits.insert(auth.run_id, 1);
 		} else {
@@ -237,8 +205,8 @@ impl WorkspaceState {
 		let run = self.participant(auth, now)?;
 		let state = self.task(auth.task_id)?;
 		if state.agents.contains(&new.agent)
-			|| self.agents.contains_key(&new.agent)
-			|| new.agent.agent_id == "goal-judge"
+			|| self.registry.agents.contains_key(&new.agent)
+			|| is_host_agent(&new.agent.agent_id)
 			|| self
 				.tasks
 				.values()
@@ -253,36 +221,23 @@ impl WorkspaceState {
 			.insert(agent.clone(), specialist);
 		Ok(agent)
 	}
-	pub fn save_specialist(
-		&mut self,
+	/// A specialist as [`register_specialist`] takes it into the Tenant's Registry, with the Run
+	/// that made it.
+	///
+	/// [`register_specialist`]: crate::tenants::TenantState::register_specialist
+	pub fn export_specialist(
+		&self,
 		task: TaskId,
 		agent: &AgentRef,
 		person: IdentityId,
-	) -> Result<Specialist> {
+	) -> Result<(NewSpecialist, RunId)> {
 		let by = self.access(person)?;
 		let specialist = self
-			.task_mut(task)?
+			.task(task)?
 			.specialists
-			.get_mut(agent)
+			.get(agent)
 			.ok_or_else(|| missing("Specialist"))?;
-		specialist.save(by)?;
-		let saved = specialist.clone();
-		self.agents
-			.entry(agent.clone())
-			.or_insert_with(|| crate::definitions::SavedAgent {
-				id: Uuid::new_v4(),
-				workspace_id: saved.workspace_id,
-				created_by_run_id: Some(saved.created_by_run_id),
-				saved_by: saved.saved_by.unwrap_or(person),
-				created_at: saved.created_at,
-				definition: NewSpecialist {
-					agent: saved.agent.clone(),
-					name: saved.name.clone(),
-					instructions: saved.instructions.clone(),
-					uses: saved.uses.clone(),
-				},
-			});
-		Ok(saved)
+		Ok((specialist.save(by)?, specialist.created_by_run_id))
 	}
 	pub fn request_help(
 		&mut self,
@@ -390,16 +345,6 @@ impl WorkspaceState {
 	}
 }
 impl TaskState {
-	pub fn resolve_wait(&mut self, id: RunId, input: Value, now: DateTime<Utc>) -> Result<()> {
-		let run = self.runs.get_mut(&id).ok_or_else(|| missing("Run"))?;
-		run.resume(now).map_err(aidash_domain::Error::from)?;
-		self.wait_inputs.insert(id, input);
-		self.wait_keys.remove(&id);
-		self.budget_waits.remove(&id);
-		self.operation_waits.remove(&id);
-		self.released_waits.insert(id);
-		Ok(())
-	}
 	pub(super) fn notify(&mut self, id: RunId, kind: NoticeKind, now: DateTime<Utc>) -> Result<()> {
 		self.inboxes
 			.get_mut(&id)
@@ -428,10 +373,8 @@ impl TaskState {
 					attempt.give_up(now)
 				}
 			}
-			self.wait_keys.remove(&id);
-			self.budget_waits.remove(&id);
+			self.forget_wait(id);
 			self.wait_inputs.remove(&id);
-			self.operation_waits.remove(&id);
 			self.released_waits.remove(&id);
 		}
 	}

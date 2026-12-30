@@ -1,0 +1,432 @@
+//! What a Run does to its shared Task, on either engine: the tools that change its participation,
+//! what ends its turn, and how it leaves. A tool's receipt and its change commit together.
+use crate::brief;
+use aidash_application::{Error, Result, coordination::WorkspaceState, work_claims::ClaimProgress};
+use aidash_domain::{
+	AgentEngine, ArtifactVersionRef, CandidateId, RunAuthority, RunPhase, WaitReason,
+	agent_result::AgentResult,
+	candidate::{CandidateRefusal, Submission, Submitted},
+	external_operations::ClaimHold,
+	ids::{DutyId, GoalRevision, MessageId, OperationId},
+	judgment::Verdict,
+	memory::lookup::Lookup,
+	message::{Author, BoardEntryKind, NewMessage},
+	projection::native::{Envelope, Source},
+	task::{
+		AgentRef, Leave,
+		help::Admission,
+		specialist::{NewSpecialist, WorkingSet},
+	},
+	tool::{ArgumentRefusal, BuiltinTool},
+	work_claims::{Acquisition, ClaimedResource},
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+pub(crate) const NO_VERDICT: &str = "Return exactly one valid verdict for the submitted candidate.";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Candidate {
+	goal_revision: GoalRevision,
+	answer_text: String,
+	#[serde(default)]
+	artifact_versions: Vec<ArtifactVersionRef>,
+	#[serde(alias = "expected_active_candidate_id")]
+	replaces_candidate_id: Option<CandidateId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Post {
+	body: String,
+	board_kind: Option<BoardEntryKind>,
+	reply_to_id: Option<MessageId>,
+	#[serde(default)]
+	artifact_refs: Vec<ArtifactVersionRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Question {
+	question: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Help {
+	agent: AgentRef,
+	need: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Specialist {
+	agent: AgentRef,
+	name: String,
+	instructions: String,
+	/// That of the Run itself unless it names another one of the Task.
+	engine: Option<AgentEngine>,
+	uses: WorkingSet,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+	resource_kind: String,
+	resource_key: String,
+	input_version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Renewal {
+	hold: ClaimHold,
+	published: ArtifactVersionRef,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Event {
+	duty_id: DutyId,
+	external_event_key: String,
+}
+
+/// What a tool of the shared Task did.
+pub(crate) enum Effect {
+	Done(Value),
+	/// Found again for each model call, so no result is stored for replay.
+	Lookup(Lookup),
+	/// The Run has asked for something and goes on once it is there, or it is done.
+	Parting(Parting),
+}
+
+/// Why a Run gives its Slot back at the end of its turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Parting {
+	Retire,
+	Question {
+		id: MessageId,
+		body: String,
+	},
+	Operation {
+		id: OperationId,
+	},
+	Event {
+		duty_id: DutyId,
+		external_event_key: String,
+	},
+	Key {
+		key: String,
+	},
+}
+
+impl Parting {
+	/// What the tool that asked for it answers.
+	pub fn answer(&self) -> AgentResult {
+		let data = match self {
+			Self::Retire => {
+				return AgentResult::Done {
+					data: json!({"retired":true}),
+				};
+			}
+			Self::Question { id, .. } => json!({"question_id":id}),
+			Self::Operation { id } => json!({"operation_id":id}),
+			Self::Event {
+				duty_id,
+				external_event_key,
+			} => json!({"duty_id":duty_id,"external_event_key":external_event_key}),
+			Self::Key { key } => json!({"wait_key":key}),
+		};
+		AgentResult::Waiting { data }
+	}
+
+	/// The question that the next input answers.
+	pub fn question(&self) -> Option<Envelope> {
+		match self {
+			Self::Question { id, body } => Some(brief::envelope(
+				Source::HumanRequest,
+				json!({"question_id":id}),
+				json!(body),
+			)),
+			_ => None,
+		}
+	}
+
+	pub fn leave(
+		self,
+		state: &mut WorkspaceState,
+		auth: RunAuthority,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		match self {
+			Self::Retire => state.leave(auth, Leave::Retire, now),
+			Self::Question { id, .. } => {
+				state.leave(auth, Leave::Wait(WaitReason::HumanQuestion), now)?;
+				state
+					.task_mut(auth.task_id)?
+					.wait_keys
+					.insert(auth.run_id, id.to_string());
+				Ok(())
+			}
+			Self::Operation { id } => state.wait_external(auth, id, now),
+			Self::Event {
+				duty_id,
+				external_event_key,
+			} => state.wait_for_event(auth, duty_id, &external_event_key, now),
+			Self::Key { key } => state.wait_operation(auth, key, now),
+		}
+	}
+}
+
+fn decode<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T> {
+	serde_json::from_value(args.clone()).map_err(|e| {
+		Error::ToolRefused(Box::new(
+			ArgumentRefusal::NotDecoded {
+				words: e.to_string(),
+			}
+			.into(),
+		))
+	})
+}
+
+fn message(kind: BoardEntryKind, body: String) -> NewMessage {
+	NewMessage {
+		id: Uuid::new_v4().into(),
+		reply_to: None,
+		board_kind: Some(kind),
+		body,
+		artifact_refs: Vec::new(),
+	}
+}
+
+pub(crate) fn progressed(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	state
+		.task_mut(auth.task_id)?
+		.runs
+		.get_mut(&auth.run_id)
+		.ok_or_else(|| Error::NotFound("Run".into()))?
+		.progressed(&auth, now)
+		.map_err(aidash_domain::Error::from)?;
+	Ok(())
+}
+
+/// Whether the Run has left the execution of `auth`, and nobody else has taken it since.
+pub(crate) fn let_go(state: &WorkspaceState, auth: RunAuthority) -> Result<bool> {
+	let run = state.task(auth.task_id)?.run(auth.run_id)?;
+	Ok(run.execution_generation == auth.generation && run.phase != RunPhase::Running)
+}
+
+/// Carry out a tool that works on the shared Task. `None` is for the [`Runtime`](crate::Runtime).
+pub(crate) fn carry_out(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	tool: BuiltinTool,
+	args: &Value,
+	free_slots: u64,
+	now: DateTime<Utc>,
+) -> Result<Option<Effect>> {
+	// A submission can pause the Task and end the lease, so count this step while it lasts.
+	progressed(state, auth, now)?;
+	let result = match tool {
+		BuiltinTool::Retire => return Ok(Some(Effect::Parting(Parting::Retire))),
+		BuiltinTool::HumanRequest => {
+			let Question { question } = decode(args)?;
+			let posted = state.post_run(auth, message(BoardEntryKind::Question, question), now)?;
+			return Ok(Some(Effect::Parting(Parting::Question {
+				id: posted.id,
+				body: posted.body,
+			})));
+		}
+		BuiltinTool::TaskWait => {
+			let Event {
+				duty_id,
+				external_event_key,
+			} = decode(args)?;
+			return Ok(Some(Effect::Parting(Parting::Event {
+				duty_id,
+				external_event_key,
+			})));
+		}
+		BuiltinTool::MemoryLookup => {
+			let query: Lookup = decode(args)?;
+			query.validate()?;
+			return Ok(Some(Effect::Lookup(query)));
+		}
+		BuiltinTool::CandidateSubmit => {
+			let value: Candidate = decode(args)?;
+			let submitted = state.submit(
+				auth,
+				Submission {
+					id: Uuid::new_v4().into(),
+					goal_revision: value.goal_revision,
+					answer_text: value.answer_text,
+					artifact_versions: value.artifact_versions,
+					replaces: value.replaces_candidate_id,
+				},
+				now,
+			)?;
+			let (id, status) = match submitted {
+				Submitted::Pending(id) => (id, "pending_judgment"),
+				Submitted::Queued(id) => (id, "queued"),
+				Submitted::Same(id) => (id, "existing"),
+			};
+			json!({"candidate_id":id,"status":status})
+		}
+		BuiltinTool::MessagePost => {
+			let post: Post = decode(args)?;
+			let posted = state.post_run(
+				auth,
+				NewMessage {
+					id: Uuid::new_v4().into(),
+					reply_to: post.reply_to_id,
+					board_kind: post.board_kind,
+					body: post.body,
+					artifact_refs: post.artifact_refs,
+				},
+				now,
+			)?;
+			serde_json::to_value(posted)?
+		}
+		BuiltinTool::AgentDiscover => {
+			let task = state.task(auth.task_id)?;
+			json!({"agents":task.agents,"specialists":task.specialists.keys().collect::<Vec<_>>()})
+		}
+		BuiltinTool::SpecialistCreate => {
+			let Specialist {
+				agent,
+				name,
+				instructions,
+				engine,
+				uses,
+			} = decode(args)?;
+			let engine = match engine {
+				Some(engine) => engine,
+				None => state.engine(state.task(auth.task_id)?.run(auth.run_id)?)?,
+			};
+			serde_json::to_value(state.create_specialist(
+				auth,
+				NewSpecialist {
+					agent,
+					name,
+					instructions,
+					engine,
+					uses,
+				},
+				now,
+			)?)?
+		}
+		BuiltinTool::HelpRequest => {
+			let request: Help = decode(args)?;
+			match state.request_help(auth, request.agent, &request.need, free_slots, now)? {
+				Admission::Joined(run) => json!({"status":"joined","run_id":run.id}),
+				Admission::Already(id) => json!({"status":"already_joined","run_id":id}),
+				Admission::WaitsForSlot => json!({"status":"waiting_for_slot"}),
+				Admission::Dropped => json!({"status":"dropped"}),
+			}
+		}
+		BuiltinTool::WorkClaim => {
+			let claim: Claim = decode(args)?;
+			let resource = ClaimedResource {
+				task_id: auth.task_id,
+				resource_kind: claim.resource_kind,
+				resource_key: claim.resource_key,
+				input_version: claim.input_version,
+			};
+			let (id, acquired) = state.claim_work(auth, resource, now)?;
+			match acquired {
+				Acquisition::Granted(generation) | Acquisition::Held(generation) => {
+					json!({"claim_id":id,"claim_generation":generation})
+				}
+				Acquisition::Waiting => json!({"claim_id":id,"status":"waiting"}),
+			}
+		}
+		BuiltinTool::WorkClaimRelease => {
+			state.release_claim(auth, decode(args)?, now)?;
+			json!({"released":true})
+		}
+		// Test results and measured counters require a host observation.
+		// Only immutable publications can be cited directly by an Agent.
+		BuiltinTool::WorkClaimRenew if args.get("published").is_some() => {
+			let renewal: Renewal = decode(args)?;
+			serde_json::to_value(state.renew_claim(
+				auth,
+				renewal.hold,
+				ClaimProgress::Published(renewal.published),
+				now,
+			)?)?
+		}
+		_ => return Ok(None),
+	};
+	Ok(Some(Effect::Done(result)))
+}
+
+/// What the Agent reads about a change that was refused and rolled back. Other errors stay errors.
+pub(crate) fn refused(error: Error) -> Result<Value> {
+	let not_decoded = |words| AgentResult::rejected(&ArgumentRefusal::NotDecoded { words });
+	let result = match error {
+		Error::ToolRefused(reason) => AgentResult::rejected(reason.as_ref()),
+		Error::StaleCandidate {
+			current,
+			goal_revision,
+		} => {
+			let mut result = serde_json::to_value(AgentResult::rejected(&match current {
+				Some(current) => CandidateRefusal::Stale { current },
+				None => CandidateRefusal::NothingToReplace,
+			}))?;
+			result["current_candidate_id"] = json!(current);
+			result["goal_revision"] = json!(goal_revision);
+			return Ok(result);
+		}
+		Error::Domain(aidash_domain::Error::Invalid(words)) | Error::Invalid(words) => {
+			not_decoded(words)
+		}
+		Error::ForbiddenBecause(reason) => AgentResult::rejected(&reason),
+		Error::NotFound(_) => AgentResult::rejected(&aidash_domain::forbidden::not_found()),
+		Error::Conflict(_) => {
+			not_decoded("The requested version or state has changed. Read it again.".into())
+		}
+		other => return Err(other),
+	};
+	Ok(serde_json::to_value(result)?)
+}
+
+/// Commit the verdict that a judge's last words are. `false` if they are none.
+pub(crate) fn judge(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	words: &str,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	let Ok(verdict) = Verdict::parse(words) else {
+		return Ok(false);
+	};
+	state.verdict(auth, verdict, now)?;
+	Ok(true)
+}
+
+/// A participant is done. Its last words become a finding unless it has posted them itself.
+pub(crate) fn depart(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	words: &str,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let words = words.trim();
+	let is_posted = state
+		.task(auth.task_id)?
+		.messages
+		.iter()
+		.any(|posted| posted.author == Author::Run(auth.run_id) && posted.body.trim() == words);
+	if !words.is_empty() && !is_posted {
+		state.post_run(auth, message(BoardEntryKind::Finding, words.into()), now)?;
+	}
+	state.leave(auth, Leave::Retire, now)
+}

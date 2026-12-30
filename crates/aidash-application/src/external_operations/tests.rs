@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
 	OutsideTx,
-	test_support::{MemoryRepository, participants},
+	test_support::{MemoryRepository, connect, in_tenant, participants},
 };
 use aidash_domain::{
 	RunPhase,
@@ -19,19 +19,7 @@ const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
 
 fn fixture() -> (WorkspaceState, Vec<RunAuthority>, Action) {
 	let (mut state, runs) = participants(2, NOW);
-	let connection_id = Uuid::new_v4().into();
-	state
-		.add_connection(
-			state.workspace.owner_identity_id,
-			ConnectionScope {
-				connection_id,
-				workspace_id: state.workspace.id,
-				destinations: ["mail.example".into()].into(),
-				operations: ["send".into()].into(),
-				revoked_at: None,
-			},
-		)
-		.unwrap();
+	let connection_id = connect(&mut state, "mail", &["mail.example"], &["send"], NOW);
 	let action = Action {
 		connection_id,
 		request: None,
@@ -49,7 +37,7 @@ fn fixture() -> (WorkspaceState, Vec<RunAuthority>, Action) {
 }
 
 fn approve(state: &mut WorkspaceState, op: &ExternalOperation, now: DateTime<Utc>) {
-	let owner = state.workspace.owner_identity_id;
+	let owner = state.tenant.owner_identity_id;
 	let pending = state
 		.approvals(owner)
 		.unwrap()
@@ -185,14 +173,15 @@ async fn transport_outcomes_commit_before_io_and_never_resend_on_lost_or_failed_
 fn a_person_cannot_release_an_unknown_operation_or_answer_another_dispatch_with_its_receipt() {
 	let (mut state, runs, mut action) = fixture();
 	let (auth, peer) = (runs[0], runs[1]);
-	let owner = state.workspace.owner_identity_id;
+	let owner = state.tenant.owner_identity_id;
 	let attempt_id = Uuid::new_v4().into();
 	state
 		.reserve(
 			NewReservation {
 				attempt_id,
+				tenant_id: state.tenant.id,
 				authority: auth,
-				purpose: Purpose::Work,
+				purpose: Purpose::Participant,
 				request_digest: aidash_domain::registry::digest(&action.payload.arguments),
 				estimate_nanocredits: 100,
 			},
@@ -216,7 +205,7 @@ fn a_person_cannot_release_an_unknown_operation_or_answer_another_dispatch_with_
 	let same = state.reserve_external(peer, action.clone(), NOW).unwrap();
 	assert_eq!(same.id, op.id);
 	assert_eq!(same.attempt_id, Some(attempt_id));
-	assert_eq!(state.allowance(NOW).reserved_nanocredits, 100);
+	assert_eq!(state.spending(NOW).reserved_nanocredits, 100);
 	assert_eq!(same.state, OperationState::DispatchedOutcomeUnknown);
 	assert_eq!(same.reports.len(), 1);
 	let task = &state.tasks[&auth.task_id];
@@ -267,8 +256,8 @@ fn a_person_cannot_release_an_unknown_operation_or_answer_another_dispatch_with_
 		Settlement::Repeated
 	);
 	assert!(!state.settle(attempt_id, 65, NOW).unwrap());
-	assert_eq!(state.allowance(NOW).spent_nanocredits, 65);
-	assert_eq!(state.allowance(NOW).reserved_nanocredits, 0);
+	assert_eq!(state.spending(NOW).settled_nanocredits, 65);
+	assert_eq!(state.spending(NOW).reserved_nanocredits, 0);
 	state
 		.answer_operation(
 			owner,
@@ -287,7 +276,7 @@ fn a_person_cannot_release_an_unknown_operation_or_answer_another_dispatch_with_
 fn a_conflict_invalidates_the_original_consent_and_the_choice_still_requires_approval() {
 	let (mut state, runs, mut action) = fixture();
 	let auth = runs[0];
-	let owner = state.workspace.owner_identity_id;
+	let owner = state.tenant.owner_identity_id;
 	let op = state.reserve_external(auth, action.clone(), NOW).unwrap();
 	let old = state.tasks[&auth.task_id].consents[0].id;
 	action.payload.arguments = json!({"text":"changed"});
@@ -437,7 +426,7 @@ fn a_new_holder_needs_the_current_grant_and_only_a_not_sent_receipt_allows_retry
 #[test]
 fn duty_dispatch_rechecks_advance_expiry_and_connection_revocation() {
 	let (mut state, runs, action) = fixture();
-	let owner = state.workspace.owner_identity_id;
+	let owner = state.tenant.owner_identity_id;
 	let definition: Definition = serde_json::from_value(json!({
 		"title":"Notify","goal":"Send the receipt", "connection_id": action.connection_id,
 		"trigger":{"trigger_kind":"webhook","trigger_config":{}}
@@ -487,9 +476,10 @@ fn duty_dispatch_rechecks_advance_expiry_and_connection_revocation() {
 		DispatchDecision::ConsentRequired(_)
 	));
 	approve(&mut state, &op, expires_at);
-	state
-		.revoke_connection(owner, action.connection_id, expires_at)
-		.unwrap();
+	in_tenant(&mut state, expires_at, |tenant| {
+		tenant.revoke_connection(owner, action.connection_id, expires_at)
+	})
+	.unwrap();
 	assert!(
 		state
 			.dispatch_external(auth, op.id, CallEffect::Changes, expires_at)
@@ -515,7 +505,7 @@ async fn a_missing_service_record_never_proves_non_delivery() {
 	}
 	let (mut state, runs, action) = fixture();
 	let auth = runs[0];
-	let owner = state.workspace.owner_identity_id;
+	let owner = state.tenant.owner_identity_id;
 	let op = state.reserve_external(auth, action, NOW).unwrap();
 	approve(&mut state, &op, NOW);
 	dispatch(&mut state, auth, op.id, NOW);
@@ -565,7 +555,7 @@ async fn a_missing_service_record_never_proves_non_delivery() {
 fn an_intentional_repeat_needs_a_persons_new_request_and_fresh_consent() {
 	let (mut state, runs, mut action) = fixture();
 	let auth = runs[0];
-	let owner = state.workspace.owner_identity_id;
+	let owner = state.tenant.owner_identity_id;
 	let original = state.reserve_external(auth, action.clone(), NOW).unwrap();
 	approve(&mut state, &original, NOW);
 	dispatch(&mut state, auth, original.id, NOW);

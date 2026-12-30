@@ -17,11 +17,11 @@ pub enum Availability {
 	/// The Store seals hosts with the value but no Workspace Secret broker is
 	/// configured, so a Cloud or Dedicated Deployment cannot attach it.
 	BrokerNotConfigured,
-	/// The Workspace's Secrets can be read directly or through the broker.
+	/// The Tenant's Secrets can be read directly or through the broker.
 	Available,
 }
 
-/// What one bound item needs from the Workspace's Secrets.
+/// What one bound item needs from the Tenant's Secrets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "WorkspaceSecretReadinessStatus")]
@@ -38,9 +38,9 @@ pub enum Status {
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "WorkspaceSecretReadinessRepair")]
 pub enum Repair {
-	/// The caller is the Owner and can fix it in Workspace Secrets.
+	/// The caller administers the Tenant and can fix it in Workspace Secrets.
 	ManageSecret,
-	/// The caller cannot manage Secrets; someone who can must fix it.
+	/// The caller cannot manage Secrets; an administrator must fix it.
 	AskOwner,
 	/// Only a Deployment Administrator can fix it.
 	DeploymentAdministrator,
@@ -77,7 +77,7 @@ pub struct Fact {
 }
 
 /// What one item names. A named Secret must exist and record the destination
-/// host; a Marketplace slot may be filled by any of the Workspace's Secrets that
+/// host; a Marketplace slot may be filled by any of the Tenant's Secrets that
 /// records the package's destination host.
 #[derive(Debug, Clone)]
 pub struct Target {
@@ -161,7 +161,7 @@ fn judge(
 	}
 }
 
-/// The facts for `targets`, in their order. `secrets` are the Workspace's active
+/// The facts for `targets`, in their order. `secrets` are the Tenant's active
 /// Workspace Secrets only.
 pub fn facts(
 	availability: Availability,

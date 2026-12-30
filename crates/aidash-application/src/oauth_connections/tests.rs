@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::tenant_owner as access;
 use aidash_domain::ForbiddenReason;
 use std::{
 	collections::BTreeMap,
@@ -8,19 +9,7 @@ use std::{
 	},
 };
 use tokio::sync::Mutex;
-const WORKSPACE: WorkspaceId = WorkspaceId::new(Uuid::from_u128(8));
-fn access(workspace_id: WorkspaceId) -> Access {
-	let workspace = aidash_domain::Workspace::new(
-		workspace_id,
-		aidash_domain::WorkspaceKind::Shared,
-		Uuid::from_u128(100).into(),
-		aidash_domain::workspace::WorkspaceSlug::parse("example").unwrap(),
-		"Example",
-		Utc::now(),
-	)
-	.unwrap();
-	Access::read(&workspace, Some(&workspace.owner_membership())).unwrap()
-}
+const TENANT: TenantId = TenantId::new(Uuid::from_u128(8));
 
 #[derive(Clone, Default)]
 struct ClaimRow {
@@ -67,7 +56,7 @@ enum Registration {
 
 #[async_trait]
 impl Repository for Repo {
-	async fn list(&self, owner: &Access) -> Result<Vec<OAuthConnection>> {
+	async fn list(&self, owner: &TenantAccess) -> Result<Vec<OAuthConnection>> {
 		if let Some(left) = self.opens_before_failure.lock().unwrap().as_mut() {
 			*left = left.checked_sub(1).ok_or_else(unavailable)?;
 		}
@@ -77,21 +66,19 @@ impl Repository for Repo {
 			.await
 			.rows
 			.values()
-			.filter(|r| {
-				r.workspace_id == owner.workspace_id() && r.state != ConnectionState::Revoked
-			})
+			.filter(|r| r.tenant_id == owner.tenant_id() && r.state != ConnectionState::Revoked)
 			.cloned()
 			.collect())
 	}
 	async fn find_or_insert_pending(
 		&self,
-		owner: &Access,
+		owner: &TenantAccess,
 		resource: &str,
 		candidate: &OAuthConnection,
 	) -> Result<(OAuthConnection, bool)> {
 		let mut data = self.rows.lock().await;
 		if let Some(existing) = data.rows.values().find(|r| {
-			r.workspace_id == owner.workspace_id()
+			r.tenant_id == owner.tenant_id()
 				&& r.state != ConnectionState::Revoked
 				&& r.resource == resource
 		}) {
@@ -107,7 +94,7 @@ impl Repository for Repo {
 	}
 	async fn save_if_revision(
 		&self,
-		owner: &Access,
+		owner: &TenantAccess,
 		expected_revision: i64,
 		row: &OAuthConnection,
 	) -> Result<()> {
@@ -118,7 +105,7 @@ impl Repository for Repo {
 		let Some(existing) = data.rows.get(&row.id) else {
 			return Err(Error::Conflict("connection changed while updating".into()));
 		};
-		if existing.workspace_id != owner.workspace_id() || existing.revision != expected_revision {
+		if existing.tenant_id != owner.tenant_id() || existing.revision != expected_revision {
 			return Err(Error::Conflict("connection changed while updating".into()));
 		}
 		if self.refuse_commit.swap(false, Ordering::SeqCst) {
@@ -134,7 +121,7 @@ impl Repository for Repo {
 	}
 	async fn expire_access(
 		&self,
-		owner: &Access,
+		owner: &TenantAccess,
 		id: ConnectionId,
 		expected_revision: i64,
 	) -> Result<()> {
@@ -146,7 +133,7 @@ impl Repository for Repo {
 		let row = data
 			.rows
 			.get_mut(&id)
-			.filter(|r| r.workspace_id == owner.workspace_id() && r.revision == expected_revision)
+			.filter(|r| r.tenant_id == owner.tenant_id() && r.revision == expected_revision)
 			.ok_or_else(|| Error::Conflict("connection changed while updating".into()))?;
 		if !refreshing && fresh(row) {
 			row.access_expires_at = Some(Utc::now());
@@ -154,7 +141,7 @@ impl Repository for Repo {
 		}
 		Ok(())
 	}
-	async fn is_disconnecting(&self, _owner: &Access, id: ConnectionId) -> Result<bool> {
+	async fn is_disconnecting(&self, _owner: &TenantAccess, id: ConnectionId) -> Result<bool> {
 		let data = self.rows.lock().await;
 		Ok(data
 			.claims
@@ -163,7 +150,7 @@ impl Repository for Repo {
 	}
 	async fn mark_disconnected_and_cancel(
 		&self,
-		owner: &Access,
+		owner: &TenantAccess,
 		id: ConnectionId,
 	) -> Result<OAuthConnection> {
 		let mut data = self.rows.lock().await;
@@ -174,9 +161,7 @@ impl Repository for Repo {
 		let existing = data
 			.rows
 			.get_mut(&id)
-			.filter(|r| {
-				r.workspace_id == owner.workspace_id() && r.state != ConnectionState::Revoked
-			})
+			.filter(|r| r.tenant_id == owner.tenant_id() && r.state != ConnectionState::Revoked)
 			.ok_or_else(|| Error::NotFound("OAuth Connection".into()))?;
 		if disconnecting {
 			return Ok(existing.clone());
@@ -195,14 +180,15 @@ impl Repository for Repo {
 	}
 	async fn finish_revocation(
 		&self,
-		owner: &Access,
+		owner: &TenantAccess,
 		id: ConnectionId,
 		expected_revision: i64,
 	) -> Result<()> {
 		let mut data = self.rows.lock().await;
-		let matches = data.rows.get(&id).is_some_and(|r| {
-			r.workspace_id == owner.workspace_id() && r.revision == expected_revision
-		});
+		let matches = data
+			.rows
+			.get(&id)
+			.is_some_and(|r| r.tenant_id == owner.tenant_id() && r.revision == expected_revision);
 		if !matches {
 			return Err(Error::Conflict(
 				"connection changed while disconnecting".into(),
@@ -215,12 +201,12 @@ impl Repository for Repo {
 		data.claims.remove(&id);
 		Ok(())
 	}
-	async fn cancel_attempts_and_list(&self, owner: &Access) -> Result<Vec<OAuthConnection>> {
+	async fn cancel_attempts_and_list(&self, owner: &TenantAccess) -> Result<Vec<OAuthConnection>> {
 		self.list(owner).await
 	}
 	async fn acquire_refresh_claim(
 		&self,
-		owner: &Access,
+		owner: &TenantAccess,
 		connection_id: ConnectionId,
 		expected_revision: i64,
 		_lease_seconds: i64,
@@ -234,9 +220,7 @@ impl Repository for Repo {
 		let row = data
 			.rows
 			.get(&connection_id)
-			.filter(|r| {
-				r.workspace_id == owner.workspace_id() && r.state != ConnectionState::Revoked
-			})
+			.filter(|r| r.tenant_id == owner.tenant_id() && r.state != ConnectionState::Revoked)
 			.ok_or_else(|| Error::Conflict("OAuth Connection not found".into()))?;
 		if row.revision != expected_revision {
 			return Err(Error::Conflict("stale OAuth Connection revision".into()));
@@ -276,7 +260,7 @@ impl Repository for Repo {
 	}
 	async fn mark_refresh_dispatched(
 		&self,
-		_owner: &Access,
+		_owner: &TenantAccess,
 		claim: RefreshClaim,
 		intent_version: &str,
 	) -> Result<()> {
@@ -306,7 +290,7 @@ impl Repository for Repo {
 	}
 	async fn commit_refresh_fenced(
 		&self,
-		owner: &Access,
+		owner: &TenantAccess,
 		claim: RefreshClaim,
 		intent_version: &str,
 		row: &OAuthConnection,
@@ -327,7 +311,7 @@ impl Repository for Repo {
 		let existing = data
 			.rows
 			.get_mut(&row.id)
-			.filter(|existing| existing.workspace_id == owner.workspace_id())
+			.filter(|existing| existing.tenant_id == owner.tenant_id())
 			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		existing.state = row.state;
 		existing.pinned_version.clone_from(&row.pinned_version);
@@ -353,7 +337,7 @@ impl Repository for Repo {
 	}
 	async fn release_refresh_claim(
 		&self,
-		_owner: &Access,
+		_owner: &TenantAccess,
 		claim: RefreshClaim,
 		intent_version: Option<&str>,
 	) -> Result<()> {
@@ -372,7 +356,7 @@ impl Repository for Repo {
 	}
 	async fn mark_refresh_uncertain(
 		&self,
-		_owner: &Access,
+		_owner: &TenantAccess,
 		claim: RefreshClaim,
 		intent_version: &str,
 	) -> Result<()> {
@@ -390,7 +374,7 @@ impl Repository for Repo {
 	}
 	async fn resolve_uncertain_refresh(
 		&self,
-		owner: &Access,
+		owner: &TenantAccess,
 		connection_id: ConnectionId,
 		expected_generation: i64,
 		updated: Option<&OAuthConnection>,
@@ -412,7 +396,7 @@ impl Repository for Repo {
 			let existing = data
 				.rows
 				.get_mut(&row.id)
-				.filter(|existing| existing.workspace_id == owner.workspace_id())
+				.filter(|existing| existing.tenant_id == owner.tenant_id())
 				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			existing.state = row.state;
 			existing.pinned_version.clone_from(&row.pinned_version);
@@ -431,7 +415,7 @@ impl Repository for Repo {
 	}
 	async fn prune_candidates(
 		&self,
-		owner: &Access,
+		owner: &TenantAccess,
 		after: Option<Uuid>,
 		limit: usize,
 	) -> Result<Vec<OAuthConnection>> {
@@ -442,7 +426,7 @@ impl Repository for Repo {
 			.rows
 			.values()
 			.filter(|r| {
-				r.workspace_id == owner.workspace_id()
+				r.tenant_id == owner.tenant_id()
 					&& r.state == ConnectionState::Active
 					&& after.is_none_or(|id| r.id.get() > id)
 			})
@@ -452,7 +436,7 @@ impl Repository for Repo {
 	}
 	async fn dynamic_client(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		issuer: &str,
 		redirect_uri: &str,
 	) -> Result<Option<DynamicClient>> {
@@ -462,9 +446,7 @@ impl Repository for Repo {
 			.unwrap()
 			.iter()
 			.find(|c| {
-				c.workspace_id == workspace_id
-					&& c.issuer == issuer
-					&& c.redirect_uri == redirect_uri
+				c.tenant_id == tenant_id && c.issuer == issuer && c.redirect_uri == redirect_uri
 			})
 			.cloned())
 	}
@@ -485,7 +467,7 @@ impl Repository for Repo {
 		}
 		let mut clients = self.clients.lock().unwrap();
 		let stored = clients.iter().find(|row| {
-			row.workspace_id == c.workspace_id
+			row.tenant_id == c.tenant_id
 				&& row.issuer == c.issuer
 				&& row.redirect_uri == c.redirect_uri
 		});
@@ -505,24 +487,24 @@ impl Repository for Repo {
 		if let Some(ending) = self.ending_registration.lock().unwrap().take() {
 			self.clients.lock().unwrap().push(ending);
 		}
-		self.dynamic_client(c.workspace_id, &c.issuer, &c.redirect_uri)
+		self.dynamic_client(c.tenant_id, &c.issuer, &c.redirect_uri)
 			.await
 	}
-	async fn dynamic_clients(&self, workspace_id: WorkspaceId) -> Result<Vec<DynamicClient>> {
+	async fn dynamic_clients(&self, tenant_id: TenantId) -> Result<Vec<DynamicClient>> {
 		Ok(self
 			.clients
 			.lock()
 			.unwrap()
 			.iter()
-			.filter(|c| c.workspace_id == workspace_id)
+			.filter(|c| c.tenant_id == tenant_id)
 			.cloned()
 			.collect())
 	}
-	async fn delete_dynamic_client(&self, _: WorkspaceId, id: Uuid) -> Result<()> {
+	async fn delete_dynamic_client(&self, _: TenantId, id: Uuid) -> Result<()> {
 		self.clients.lock().unwrap().retain(|c| c.id != id);
 		Ok(())
 	}
-	async fn answer_requests(&self, o: &Access, r: &str) -> Result<()> {
+	async fn answer_requests(&self, o: &TenantAccess, r: &str) -> Result<()> {
 		self.answers
 			.lock()
 			.unwrap()
@@ -531,7 +513,7 @@ impl Repository for Repo {
 	}
 }
 type SecretVersions = BTreeMap<String, String>;
-type SecretResources = BTreeMap<String, (WorkspaceId, SecretVersions)>;
+type SecretResources = BTreeMap<String, (TenantId, SecretVersions)>;
 #[derive(Default)]
 struct Secrets(StdMutex<SecretResources>, AtomicUsize, AtomicBool);
 /// A pre-Connection Store retains its existing operations and inherits the
@@ -542,13 +524,13 @@ impl Store for RestrictedStore {
 	fn resource(&self, id: Uuid) -> String {
 		self.0.resource(id)
 	}
-	async fn create(&self, outside: &mut crate::OutsideTx, t: WorkspaceId, id: Uuid) -> Result<()> {
+	async fn create(&self, outside: &mut crate::OutsideTx, t: TenantId, id: Uuid) -> Result<()> {
 		self.0.create(outside, t, id).await
 	}
 	async fn add_version(
 		&self,
 		outside: &mut crate::OutsideTx,
-		t: WorkspaceId,
+		t: TenantId,
 		r: &str,
 		k: &SecretString,
 	) -> Result<String> {
@@ -557,18 +539,18 @@ impl Store for RestrictedStore {
 	async fn versions(
 		&self,
 		outside: &mut crate::OutsideTx,
-		t: WorkspaceId,
+		t: TenantId,
 		r: &str,
 	) -> Result<Vec<String>> {
 		self.0.versions(outside, t, r).await
 	}
-	async fn disable(&self, outside: &mut crate::OutsideTx, t: WorkspaceId, v: &str) -> Result<()> {
+	async fn disable(&self, outside: &mut crate::OutsideTx, t: TenantId, v: &str) -> Result<()> {
 		self.0.disable(outside, t, v).await
 	}
-	async fn destroy(&self, outside: &mut crate::OutsideTx, t: WorkspaceId, v: &str) -> Result<()> {
+	async fn destroy(&self, outside: &mut crate::OutsideTx, t: TenantId, v: &str) -> Result<()> {
 		self.0.destroy(outside, t, v).await
 	}
-	async fn delete(&self, outside: &mut crate::OutsideTx, t: WorkspaceId, r: &str) -> Result<()> {
+	async fn delete(&self, outside: &mut crate::OutsideTx, t: TenantId, r: &str) -> Result<()> {
 		self.0.delete(outside, t, r).await
 	}
 }
@@ -577,13 +559,13 @@ impl Store for Secrets {
 	fn resource(&self, id: Uuid) -> String {
 		self.connection_resource(id)
 	}
-	async fn create(&self, outside: &mut crate::OutsideTx, t: WorkspaceId, id: Uuid) -> Result<()> {
+	async fn create(&self, outside: &mut crate::OutsideTx, t: TenantId, id: Uuid) -> Result<()> {
 		self.create_connection(outside, t, id).await
 	}
 	async fn create_connection(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		t: WorkspaceId,
+		t: TenantId,
 		id: Uuid,
 	) -> Result<()> {
 		self.0
@@ -596,13 +578,13 @@ impl Store for Secrets {
 	async fn add_version(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		t: WorkspaceId,
+		t: TenantId,
 		r: &str,
 		k: &SecretString,
 	) -> Result<String> {
 		let mut data = self.0.lock().unwrap();
-		let (workspace_id, values) = data.get_mut(r).ok_or_else(unavailable)?;
-		if *workspace_id != t {
+		let (tenant_id, values) = data.get_mut(r).ok_or_else(unavailable)?;
+		if *tenant_id != t {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		let pin = format!("{r}/versions/{}", self.1.fetch_add(1, Ordering::SeqCst) + 1);
@@ -612,7 +594,7 @@ impl Store for Secrets {
 	async fn versions(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		t: WorkspaceId,
+		t: TenantId,
 		r: &str,
 	) -> Result<Vec<String>> {
 		if self.2.load(Ordering::SeqCst) {
@@ -621,35 +603,27 @@ impl Store for Secrets {
 		let data = self.0.lock().unwrap();
 		Ok(data
 			.get(r)
-			.filter(|(workspace_id, _)| *workspace_id == t)
+			.filter(|(tenant_id, _)| *tenant_id == t)
 			.map(|(_, v)| v.keys().cloned().collect())
 			.unwrap_or_default())
 	}
-	async fn disable(&self, outside: &mut crate::OutsideTx, t: WorkspaceId, v: &str) -> Result<()> {
+	async fn disable(&self, outside: &mut crate::OutsideTx, t: TenantId, v: &str) -> Result<()> {
 		self.destroy(outside, t, v).await
 	}
-	async fn destroy(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		t: WorkspaceId,
-		v: &str,
-	) -> Result<()> {
+	async fn destroy(&self, _outside: &mut crate::OutsideTx, t: TenantId, v: &str) -> Result<()> {
 		if self.2.load(Ordering::SeqCst) {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		}
-		for (_, (workspace_id, versions)) in self.0.lock().unwrap().iter_mut() {
-			if *workspace_id == t {
+		for (_, (tenant_id, versions)) in self.0.lock().unwrap().iter_mut() {
+			if *tenant_id == t {
 				versions.remove(v);
 			}
 		}
 		Ok(())
 	}
-	async fn delete(&self, _outside: &mut crate::OutsideTx, t: WorkspaceId, r: &str) -> Result<()> {
+	async fn delete(&self, _outside: &mut crate::OutsideTx, t: TenantId, r: &str) -> Result<()> {
 		let mut data = self.0.lock().unwrap();
-		if data
-			.get(r)
-			.is_some_and(|(workspace_id, _)| *workspace_id != t)
-		{
+		if data.get(r).is_some_and(|(tenant_id, _)| *tenant_id != t) {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		data.remove(r);
@@ -661,18 +635,18 @@ impl KeyMaterialReader for Secrets {
 	async fn read(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString> {
-		self.read_isolated(workspace_id, resource, version).await
+		self.read_isolated(tenant_id, resource, version).await
 	}
-	async fn read_isolated(&self, t: WorkspaceId, r: &str, v: &str) -> Result<SecretString> {
+	async fn read_isolated(&self, t: TenantId, r: &str, v: &str) -> Result<SecretString> {
 		self.0
 			.lock()
 			.unwrap()
 			.get(r)
-			.filter(|(workspace_id, _)| *workspace_id == t)
+			.filter(|(tenant_id, _)| *tenant_id == t)
 			.and_then(|(_, vrs)| vrs.get(v))
 			.cloned()
 			.map(SecretString::from)
@@ -799,7 +773,7 @@ impl ConnectionPolicy for Policy {
 	async fn registered_client(
 		&self,
 		_: &mut crate::OutsideTx,
-		_: WorkspaceId,
+		_: TenantId,
 		_: &str,
 	) -> Result<Option<domain::OAuthClient>> {
 		Ok(self.client.clone())
@@ -807,7 +781,7 @@ impl ConnectionPolicy for Policy {
 	async fn scope_ceiling(
 		&self,
 		_: &mut crate::OutsideTx,
-		_: WorkspaceId,
+		_: TenantId,
 		_: &str,
 	) -> Result<Option<Vec<String>>> {
 		Ok(Some(vec!["read".into()]))
@@ -818,7 +792,7 @@ struct Fixture {
 	repo: Arc<Repo>,
 	secrets: Arc<Secrets>,
 	oauth: Arc<OAuth>,
-	owner: Access,
+	owner: TenantAccess,
 }
 impl Fixture {
 	fn new() -> Self {
@@ -838,7 +812,7 @@ impl Fixture {
 			repo,
 			secrets,
 			oauth,
-			owner: access(WORKSPACE),
+			owner: access(TENANT),
 		}
 	}
 	/// The service, before any call holds it.
@@ -1054,7 +1028,7 @@ async fn oauth_connections_owner_refresh_and_disconnect_lifecycle() {
 	assert!(
 		crate::OutsideTx::test_root(async |outside| f
 			.secrets
-			.versions(outside, WORKSPACE, &row.secret_resource)
+			.versions(outside, TENANT, &row.secret_resource)
 			.await)
 		.await
 		.unwrap()
@@ -1118,7 +1092,7 @@ async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_c
 	assert!(
 		crate::OutsideTx::test_root(async |outside| f
 			.secrets
-			.versions(outside, WORKSPACE, &row.secret_resource)
+			.versions(outside, TENANT, &row.secret_resource)
 			.await)
 		.await
 		.unwrap()
@@ -1235,11 +1209,9 @@ async fn oauth_connections_scope_ceiling_cache_pkce_and_stale_callback() {
 		.is_err()
 	);
 	assert_eq!(f.oauth.exchanged.load(Ordering::SeqCst), 0);
-	crate::OutsideTx::test_root(async |outside| {
-		f.service.retire_workspace(outside, &f.owner).await
-	})
-	.await
-	.unwrap();
+	crate::OutsideTx::test_root(async |outside| f.service.retire_tenant(outside, &f.owner).await)
+		.await
+		.unwrap();
 	assert!(f.secrets.0.lock().unwrap().is_empty());
 }
 
@@ -1372,7 +1344,7 @@ async fn oauth_connections_revoke_only_a_grant_that_was_not_stored(
 	if !brokered {
 		let versions = crate::OutsideTx::test_root(async |outside| {
 			f.secrets
-				.versions(outside, WORKSPACE, &row.secret_resource)
+				.versions(outside, TENANT, &row.secret_resource)
 				.await
 		})
 		.await
@@ -1488,7 +1460,7 @@ async fn oauth_connections_delayed_cleanup_preserves_a_later_refresh_intent() {
 		f.secrets
 			.add_version(
 				outside,
-				WORKSPACE,
+				TENANT,
 				&row.secret_resource,
 				&seal(&Journal::Intent {
 					refresh_intent: intent,
@@ -1601,7 +1573,7 @@ async fn oauth_connections_a_new_grant_never_joins_a_connection_being_disconnect
 	assert!(
 		crate::OutsideTx::test_root(async |outside| f
 			.secrets
-			.versions(outside, WORKSPACE, &closed.secret_resource)
+			.versions(outside, TENANT, &closed.secret_resource)
 			.await)
 		.await
 		.unwrap()
@@ -1633,7 +1605,7 @@ struct Calls {
 impl ConnectionCalls for Calls {
 	async fn exchange(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: ConnectionId,
 		grant: ExchangeGrant,
 		code: &str,
@@ -1655,7 +1627,7 @@ impl ConnectionCalls for Calls {
 	}
 	async fn refresh(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: ConnectionId,
 		version: &str,
 	) -> std::result::Result<Receipt, RefreshFailure> {
@@ -1672,13 +1644,13 @@ impl ConnectionCalls for Calls {
 			}),
 		}
 	}
-	async fn revoke(&self, _: WorkspaceId, _: ConnectionId, _: &str) -> Result<()> {
+	async fn revoke(&self, _: TenantId, _: ConnectionId, _: &str) -> Result<()> {
 		self.revokes.fetch_add(1, Ordering::SeqCst);
 		Ok(())
 	}
 	async fn route(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		_: ConnectionId,
 		version: &str,
 		_: SecretCall,
@@ -1689,7 +1661,7 @@ impl ConnectionCalls for Calls {
 			self.release.notified().await;
 		}
 		Ok(SecretRoute {
-			workspace_id: WORKSPACE,
+			tenant_id: TENANT,
 			base: Url::parse("https://broker.example/v1/forward").unwrap(),
 			token: "opaque-capability".into(),
 		})
@@ -1703,7 +1675,8 @@ fn broker_call() -> SecretCall {
 		methods: vec!["POST".into()],
 		attach: Attach::Bearer,
 		subject: SecretSubject::Run(aidash_capability::RunSubject {
-			workspace_id: WORKSPACE.get(),
+			tenant_id: TENANT,
+			workspace_id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),
 			run_id: Uuid::new_v4(),
 			execution_generation: 1,
@@ -1946,7 +1919,7 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 	assert_eq!(
 		crate::OutsideTx::test_root(async |outside| f
 			.secrets
-			.versions(outside, WORKSPACE, &row.secret_resource)
+			.versions(outside, TENANT, &row.secret_resource)
 			.await)
 		.await
 		.unwrap()
@@ -1993,7 +1966,7 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 	assert_eq!(
 		crate::OutsideTx::test_root(async |outside| f
 			.secrets
-			.versions(outside, WORKSPACE, &row.secret_resource)
+			.versions(outside, TENANT, &row.secret_resource)
 			.await)
 		.await
 		.unwrap(),
@@ -2014,7 +1987,7 @@ async fn a_configured_client_refuses_another_resource_as_invalid() {
 				scopes: vec!["read".into()],
 			}),
 			id: Uuid::from_u128(1),
-			workspace_id: WORKSPACE,
+			tenant_id: TENANT,
 			issuer: "https://auth.example".into(),
 			client_id: "client".into(),
 			secret_resource: None,
@@ -2042,37 +2015,29 @@ async fn a_configured_client_refuses_another_resource_as_invalid() {
 }
 
 #[tokio::test]
-async fn a_member_can_use_the_workspace_grant_but_cannot_install_or_revoke_one() {
+async fn a_member_can_use_the_tenant_grant_but_cannot_install_or_revoke_one() {
 	let f = Fixture::new();
 	let id = f.connect().await;
 	let resource = "https://mcp.example/mcp";
-	let workspace = aidash_domain::Workspace::new(
-		WORKSPACE,
-		aidash_domain::WorkspaceKind::Shared,
-		f.owner.identity_id(),
-		aidash_domain::workspace::WorkspaceSlug::parse("example").unwrap(),
-		"Example",
-		Utc::now(),
-	)
-	.unwrap();
-	let membership = aidash_domain::workspace::Membership {
-		workspace_id: WORKSPACE,
+	let tenant = crate::test_support::shared_tenant(TENANT, f.owner.identity_id());
+	let membership = aidash_domain::TenantMembership {
+		tenant_id: TENANT,
 		identity_id: Uuid::new_v4().into(),
-		role: aidash_domain::workspace::WorkspaceRole::Member,
+		role: aidash_domain::TenantRole::Member,
 		joined_at: Utc::now(),
 	};
-	let member = Access::read(&workspace, Some(&membership)).unwrap();
+	let member = TenantAccess::read(&tenant, Some(&membership)).unwrap();
 	let pending = f.begin().await.pending;
 	crate::OutsideTx::test_root(async |outside| {
 		assert!(matches!(
 			f.service
 				.complete(outside, &member, pending, Some("code"), None)
 				.await,
-			Err(Error::ForbiddenBecause(ForbiddenReason::OwnerOnly))
+			Err(Error::ForbiddenBecause(ForbiddenReason::AdministratorOnly))
 		));
 		assert!(matches!(
 			f.service.disconnect(outside, &member, id).await,
-			Err(Error::ForbiddenBecause(ForbiddenReason::OwnerOnly))
+			Err(Error::ForbiddenBecause(ForbiddenReason::AdministratorOnly))
 		));
 		assert!(
 			f.service
@@ -2091,7 +2056,7 @@ async fn a_member_can_use_the_workspace_grant_but_cannot_install_or_revoke_one()
 }
 
 #[tokio::test]
-async fn an_oauth_callback_cannot_follow_a_transfer_or_a_workspace_change() {
+async fn an_oauth_callback_cannot_follow_another_person_or_a_tenant_change() {
 	let f = Fixture::new();
 	let mut pending = f.begin().await.pending;
 	pending.connected_by = Uuid::new_v4().into();

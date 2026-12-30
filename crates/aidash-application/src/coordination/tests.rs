@@ -2,10 +2,10 @@ use super::*;
 use crate::{
 	OutsideTx,
 	ports::WorkspaceRepository,
-	test_support::{MemoryRepository, participants},
+	test_support::{MemoryRepository, in_tenant, participants},
 };
 use aidash_domain::{
-	BoardEntryKind, CandidateStatus, RunPhase,
+	AgentEngine, BoardEntryKind, CandidateStatus, RunPhase, WaitReason,
 	artifact::NewArtifact,
 	budgets::{NewReservation, Purpose, ReservationState, Reserved},
 	candidate::{AfterAnswer, GapAnswer, Submission, Submitted},
@@ -13,11 +13,19 @@ use aidash_domain::{
 	judgment::{Applied, AttemptState, Verdict},
 	message::NewMessage,
 	notice::NoticeKind,
-	scaling::SlotFacts,
-	task::{GoalText, Leave, Stall, TaskLimits, help::Admission, specialist::NewSpecialist},
+	scaling::{SlotFacts, WorkerDemand},
+	task::{
+		GoalText, Leave, Stall, TaskLimits,
+		help::Admission,
+		specialist::{NewSpecialist, WorkingSet},
+	},
 };
 use chrono::Duration;
 use serde_json::json;
+
+mod budgets;
+mod engines;
+mod wakeups;
 
 const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
 
@@ -40,13 +48,41 @@ fn accepted() -> Verdict {
 		reason: "Checked all pages.".into(),
 	}
 }
-fn charge(authority: RunAuthority, purpose: Purpose, amount: i64) -> NewReservation {
+fn charge(
+	ws: &WorkspaceState,
+	authority: RunAuthority,
+	purpose: Purpose,
+	amount: i64,
+) -> NewReservation {
 	NewReservation {
 		attempt_id: Uuid::new_v4().into(),
+		tenant_id: ws.tenant.id,
 		authority,
 		purpose,
 		request_digest: "b".repeat(64),
 		estimate_nanocredits: amount,
+	}
+}
+/// What KEDA reads if this is the only Workspace and no Worker is up.
+fn demand(ws: &WorkspaceState, now: DateTime<Utc>) -> WorkerDemand {
+	worker_demand(
+		[ws.actionable_units(now).unwrap()],
+		SlotFacts {
+			effective_ready: 0,
+			most: 10,
+		},
+	)
+}
+/// A Task of `requester`, with everything else as people get it unasked.
+fn task_of(ws: &WorkspaceState, requester: IdentityId) -> NewTask {
+	NewTask {
+		id: Uuid::new_v4().into(),
+		workspace_id: ws.workspace.id,
+		requester,
+		title: "Review".into(),
+		goal: GoalText::parse("Read").unwrap(),
+		limits: TaskLimits::default(),
+		duty_event_id: None,
 	}
 }
 
@@ -68,7 +104,7 @@ fn a_peer_finishes_with_the_retired_authors_exact_version() {
 		files_manifest: None,
 	};
 	let first = ws.publish(author, report(1), None, NOW).unwrap();
-	let paid = charge(author, Purpose::Work, 10);
+	let paid = charge(&ws, author, Purpose::Participant, 10);
 	let route = InferenceRoute {
 		model: "primary".into(),
 		connection_id: None,
@@ -114,7 +150,7 @@ fn a_peer_finishes_with_the_retired_authors_exact_version() {
 		vec![paid.attempt_id]
 	);
 	assert!(ws.reconcile_stale_dispatches(NOW).unwrap().is_empty());
-	assert_eq!(ws.allowance(NOW).reserved_nanocredits, 10);
+	assert_eq!(ws.spending(NOW).reserved_nanocredits, 10);
 	let report = ReportedUsage {
 		input_tokens: Some(13),
 		cache_read_tokens: Some(8),
@@ -141,7 +177,7 @@ fn a_peer_finishes_with_the_retired_authors_exact_version() {
 		),
 		(Some(13), Some(8), Some(4))
 	);
-	assert_eq!(ws.allowance(NOW).spent_nanocredits, 7);
+	assert_eq!(ws.spending(NOW).settled_nanocredits, 7);
 	assert_eq!(ws.reservations[&paid.attempt_id].run_id, author.run_id);
 }
 
@@ -213,7 +249,7 @@ async fn only_one_submitter_edit_commits_and_a_goal_revision_invalidates_the_que
 	);
 	ws.revise_goal(
 		id,
-		ws.workspace.owner_identity_id,
+		ws.tenant.owner_identity_id,
 		GoalRevision::FIRST,
 		goal,
 		now,
@@ -235,16 +271,16 @@ fn human_partial_acceptance_and_a_retry_cannot_bypass_the_judge_limit() {
 	let (mut ws, runs) = participants(1, NOW);
 	let worker = runs[0];
 	let task = worker.task_id;
-	let who = ws.workspace.owner_identity_id;
+	let who = ws.tenant.owner_identity_id;
 	ws.task_mut(task).unwrap().task.max_judgment_attempts = 1;
 	let new = submit("Only the first half");
 	let id = new.id;
 	ws.submit(worker, new, NOW).unwrap();
 	let auth = judge(&mut ws, task);
-	let call = charge(auth, Purpose::Judgment, 8);
+	let call = charge(&ws, auth, Purpose::GoalJudge, 8);
 	ws.reserve(call.clone(), NOW).unwrap();
 	ws.release_unsent(call.attempt_id, NOW).unwrap();
-	let second = charge(auth, Purpose::Judgment, 8);
+	let second = charge(&ws, auth, Purpose::GoalJudge, 8);
 	ws.reserve(second.clone(), NOW).unwrap();
 	assert!(matches!(
 		ws.reserve(second.clone(), NOW).unwrap(),
@@ -295,6 +331,7 @@ fn help_coalesces_and_a_specialist_shares_access_and_judgment_headroom() {
 	let (mut ws, runs) = participants(2, NOW);
 	let (a, b) = (runs[0], runs[1]);
 	let id = a.task_id;
+	let engine = ws.engine(&ws.tasks[&id].runs[&a.run_id]).unwrap();
 	let t = ws.task_mut(id).unwrap();
 	t.task.budget_limit_nanocredits = Some(30);
 	t.task.judge_headroom_nanocredits = 10;
@@ -307,11 +344,17 @@ fn help_coalesces_and_a_specialist_shares_access_and_judgment_headroom() {
 		agent: agent.clone(),
 		name: "Reader".into(),
 		instructions: "Check the index".into(),
+		engine: engine.clone(),
 		uses: WorkingSet::default(),
 	};
 	proposed.uses.connections.insert(Uuid::new_v4().into());
 	assert!(ws.create_specialist(a, proposed.clone(), NOW).is_err());
 	proposed.uses.connections.clear();
+	proposed.engine = AgentEngine::InternalModel {
+		model_id: Uuid::new_v4(),
+	};
+	assert!(ws.create_specialist(a, proposed.clone(), NOW).is_err());
+	proposed.engine = engine;
 	ws.create_specialist(a, proposed, NOW).unwrap();
 	assert_eq!(
 		ws.request_help(a, agent.clone(), " Check index", 0, NOW)
@@ -334,15 +377,16 @@ fn help_coalesces_and_a_specialist_shares_access_and_judgment_headroom() {
 	ws.submit(a, submit("draft"), NOW).unwrap();
 	ws.leave(a, Leave::Retire, NOW).unwrap();
 	let judge = judge(&mut ws, id);
-	ws.reserve(charge(specialist, Purpose::Work, 20), NOW)
-		.unwrap();
+	let work = charge(&ws, specialist, Purpose::Participant, 20);
+	ws.reserve(work, NOW).unwrap();
+	let more = charge(&ws, b, Purpose::Participant, 1);
 	assert!(matches!(
-		ws.reserve(charge(b, Purpose::Work, 1), NOW),
+		ws.reserve(more, NOW),
 		Err(Error::BudgetExhausted { .. })
 	));
-	ws.reserve(charge(judge, Purpose::Judgment, 10), NOW)
-		.unwrap();
-	assert_eq!(ws.allowance(NOW).reserved_nanocredits, 30);
+	let judgment = charge(&ws, judge, Purpose::GoalJudge, 10);
+	ws.reserve(judgment, NOW).unwrap();
+	assert_eq!(ws.spending(NOW).reserved_nanocredits, 30);
 }
 
 #[test]
@@ -412,7 +456,7 @@ fn a_reply_is_both_a_turn_notice_and_the_same_searchable_message() {
 	let reply = ws
 		.post_run(b, post("Which page?", Some(original.id), None), NOW)
 		.unwrap();
-	let person = ws.workspace.owner_identity_id;
+	let person = ws.tenant.owner_identity_id;
 	let board = ws.board(person, a.task_id, NOW).unwrap();
 	assert_eq!(board.len(), 1);
 	assert_eq!(board[0].message, ws.thread(person, a.task_id).unwrap()[0]);
@@ -432,16 +476,7 @@ fn each_wake_reason_is_visible_at_zero_workers_without_counting_a_run_twice() {
 	};
 	let (mut ws, runs) = participants(1, NOW);
 	let auth = runs[0];
-	let owner = ws.workspace.owner_identity_id;
-	let demand = |ws: &WorkspaceState, now| {
-		worker_demand(
-			[ws.actionable_units(now).unwrap()],
-			SlotFacts {
-				effective_ready: 0,
-				most: 10,
-			},
-		)
-	};
+	let owner = ws.tenant.owner_identity_id;
 	let after = NOW + Duration::hours(1);
 	let expired = demand(&ws, after);
 	assert_eq!(
@@ -463,7 +498,8 @@ fn each_wake_reason_is_visible_at_zero_workers_without_counting_a_run_twice() {
 		.unwrap();
 	assert!(ws.admit(auth, after).is_err());
 	assert_eq!(ws.tasks[&auth.task_id].grants[0].revoked_at, Some(after));
-	ws.leave(next, Leave::ForHuman, after).unwrap();
+	ws.leave(next, Leave::Wait(WaitReason::HumanQuestion), after)
+		.unwrap();
 	assert_eq!(demand(&ws, after).demand_slots, 0);
 	ws.answer_run(auth.task_id, auth.run_id, owner, json!("edition 2"), after)
 		.unwrap();
@@ -500,17 +536,8 @@ fn each_wake_reason_is_visible_at_zero_workers_without_counting_a_run_twice() {
 	let due = demand(&ws, after);
 	assert_eq!((due.due_duties, due.demand_slots), (1, 1));
 	ws.stop_duty(owner, duty, after).unwrap();
-	let new = NewTask {
-		id: Uuid::new_v4().into(),
-		workspace_id: ws.workspace.id,
-		requester: owner,
-		title: "Review".into(),
-		goal: GoalText::parse("Read").unwrap(),
-		limits: TaskLimits::default(),
-		duty_event_id: None,
-	};
 	let agent = ws.tasks[&auth.task_id].agents.clone();
-	ws.start_task(new, &agent, after).unwrap();
+	ws.start_task(task_of(&ws, owner), &agent, after).unwrap();
 	let ready = demand(&ws, after);
 	assert_eq!((ready.ready_runs, ready.demand_slots), (3, 3));
 }
@@ -519,7 +546,7 @@ fn each_wake_reason_is_visible_at_zero_workers_without_counting_a_run_twice() {
 fn waiting_for_the_estimate_creates_demand_only_when_it_fits() {
 	let (mut ws, runs) = participants(1, NOW);
 	let a = runs[0];
-	let by = ws.workspace.owner_identity_id;
+	let by = ws.tenant.owner_identity_id;
 	let limit = |amount| crate::workspaces::Settings {
 		monthly_budget_nanocredits: Some(Some(amount)),
 		..Default::default()
@@ -544,16 +571,11 @@ fn waiting_for_the_estimate_creates_demand_only_when_it_fits() {
 #[test]
 fn a_task_cannot_pin_another_tasks_local_specialist_before_a_person_saves_it() {
 	let (mut ws, runs) = participants(1, NOW);
-	let person = ws.workspace.owner_identity_id;
-	let new = NewTask {
-		id: Uuid::new_v4().into(),
-		workspace_id: ws.workspace.id,
-		requester: person,
-		title: "New".into(),
-		goal: GoalText::parse("Read").unwrap(),
-		limits: TaskLimits::default(),
-		duty_event_id: None,
-	};
+	let person = ws.tenant.owner_identity_id;
+	let new = task_of(&ws, person);
+	let engine = ws
+		.engine(&ws.tasks[&runs[0].task_id].runs[&runs[0].run_id])
+		.unwrap();
 	let specialist = ws
 		.create_specialist(
 			runs[0],
@@ -564,6 +586,7 @@ fn a_task_cannot_pin_another_tasks_local_specialist_before_a_person_saves_it() {
 				},
 				name: "Expert".into(),
 				instructions: "Read the index".into(),
+				engine,
 				uses: WorkingSet::default(),
 			},
 			NOW,
@@ -571,8 +594,13 @@ fn a_task_cannot_pin_another_tasks_local_specialist_before_a_person_saves_it() {
 		.unwrap();
 	let pins = std::slice::from_ref(&specialist);
 	assert!(ws.start_task(new.clone(), pins, NOW).is_err());
-	ws.save_specialist(runs[0].task_id, &specialist, person)
+	let (definition, by_run) = ws
+		.export_specialist(runs[0].task_id, &specialist, person)
 		.unwrap();
+	in_tenant(&mut ws, NOW, |tenant| {
+		tenant.register_specialist(person, definition, by_run, NOW)
+	})
+	.unwrap();
 	let task = ws.start_task(new, pins, NOW).unwrap();
 	assert!(
 		ws.tasks[&task]
@@ -583,57 +611,12 @@ fn a_task_cannot_pin_another_tasks_local_specialist_before_a_person_saves_it() {
 }
 
 #[test]
-fn workspace_versions_pin_skill_content_and_plan_models_stay_personal() {
-	use aidash_domain::{
-		WorkspaceKind, model::ModelConfig, registry::Entry, workspace::WorkspaceSlug,
-	};
-	let (mut shared, _) = participants(1, NOW);
-	let who = shared.workspace.owner_identity_id;
-	let plan: ModelConfig = serde_json::from_value(json!({
-		"provider":"chatgpt","plan_connection":"chatgpt","model_id":"plan-model",
-		"endpoint":"https://api.openai.com/v1","context_window":128000,"modalities":["text"],"cost":{}
-	}))
-	.unwrap();
-	assert!(matches!(
-		shared.register_model(who, "Personal".into(), plan.clone(), None, NOW),
-		Err(Error::ForbiddenBecause(_))
-	));
-	assert!(shared.models.is_empty());
-	let personal = Workspace::new(
-		Uuid::new_v4().into(),
-		WorkspaceKind::Personal,
-		who,
-		WorkspaceSlug::parse("personal").unwrap(),
-		"Personal",
-		NOW,
-	)
-	.unwrap();
-	let mut own = WorkspaceState::new(personal);
-	own.register_model(who, "Personal".into(), plan, None, NOW)
-		.unwrap();
-	let mut skill: Entry = serde_json::from_value(json!({
-		"id":"read-index","kind":"skill","version":"1.0.0",
-		"name":{"en":"Index"},"description":{"en":"Read an index."},
-		"config":{"instructions":"Look at the last page."}
-	}))
-	.unwrap();
-	let saved = shared.save_skill(who, skill.clone(), NOW).unwrap();
-	skill.config["instructions"] = json!("Changed");
-	assert!(matches!(
-		shared.save_skill(who, skill, NOW),
-		Err(Error::Conflict(_))
-	));
-	assert_eq!(shared.skills["read-index@1.0.0"].sha256, saved.sha256);
-	assert!(own.skills.is_empty());
-}
-
-#[test]
 fn a_new_month_releases_a_deferred_review_without_double_counting() {
 	let (mut ws, runs) = participants(1, NOW);
 	let auth = runs[0];
 	let held = ws.tasks[&auth.task_id].task.judge_headroom_nanocredits;
 	ws.workspace.monthly_budget_nanocredits = Some(held + 1);
-	let debit = charge(auth, Purpose::Work, 1);
+	let debit = charge(&ws, auth, Purpose::Participant, 1);
 	ws.reserve(debit.clone(), NOW).unwrap();
 	ws.settle(debit.attempt_id, 1, NOW).unwrap();
 	ws.leave(auth, Leave::Retire, NOW).unwrap();

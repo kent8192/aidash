@@ -140,18 +140,24 @@ impl Runtime for Environment {
 		if lost {
 			return Err(Error::Unavailable("transport failed".into()));
 		}
-		Ok(ToolOutcome::Returned(AgentResult::Done {
-			data: json!({"pages":[1,2,4]}),
-		}))
+		Ok(ToolOutcome::Read {
+			result: AgentResult::Done {
+				data: json!({"pages":[1,2,4]}),
+			},
+			source_bytes: 42,
+		})
 	}
 	async fn reconcile(&self, _: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {
 		self.reconciled.lock().unwrap().push(invocation);
 		Ok(ToolOutcome::WaitingForEvent("receipt".into()))
 	}
+	async fn take_turn(&self, _: &mut OutsideTx, _: acp::Turn) -> Result<()> {
+		unreachable!("no External Agent works here")
+	}
 }
 
 #[derive(Default)]
-struct Storage {
+pub(crate) struct Storage {
 	lost: Mutex<Option<Vec<(ScratchCheckpoint, String)>>>,
 	mounted: Mutex<Vec<Option<Uuid>>>,
 	purged: Mutex<Vec<ScratchSpace>>,
@@ -400,12 +406,12 @@ async fn resume_mounts_only_its_newest_intact_copy_and_reports_a_gap_outside_the
 				state.answer_run(
 					fx.space.task_id,
 					fx.space.run_id,
-					state.workspace.owner_identity_id,
+					state.tenant.owner_identity_id,
 					json!("second edition"),
 					now,
 				)?;
 				state.create_note(
-					Principal::Person(state.workspace.owner_identity_id),
+					Principal::Person(state.tenant.owner_identity_id),
 					NoteContent {
 						title: "OCR hint".into(),
 						body: "Blueberry procedure".into(),
@@ -615,9 +621,8 @@ async fn dreaming_learns_from_a_closed_task_and_charges_only_the_workspace() {
 			.repo
 			.transact(outside, fx.space.workspace_id, |state, now| {
 				state.workspace.dreaming_enabled = true;
-				state.stop_task(id, state.workspace.owner_identity_id, now)?;
-				let agent = state.task(id)?.run(fx.space.run_id)?.agent();
-				let Dreaming::Started(run) = state.start_dreaming(id, agent, true, 10, now)? else {
+				state.stop_task(id, state.tenant.owner_identity_id, now)?;
+				let Dreaming::Started(run) = state.start_dreaming(id, now)? else {
 					panic!("learning not scheduled")
 				};
 				Ok(run)
@@ -643,8 +648,8 @@ async fn dreaming_learns_from_a_closed_task_and_charges_only_the_workspace() {
 		assert_eq!(snapshot.task_allowance(task).spent_nanocredits, 0);
 		assert_eq!(
 			snapshot
-				.allowance(snapshot.workspace.created_at)
-				.spent_nanocredits,
+				.spending(snapshot.workspace.created_at)
+				.settled_nanocredits,
 			7
 		);
 		let prompts = model.prompts.lock().unwrap();
@@ -795,7 +800,7 @@ async fn a_parked_inference_wakes_only_after_its_estimate_fits_and_reuses_its_ru
 						.judge_headroom_nanocredits
 						+ amount;
 					state.change_settings(
-						state.workspace.owner_identity_id,
+						state.tenant.owner_identity_id,
 						Change {
 							monthly_budget_nanocredits: Some(Some(limit)),
 							..Default::default()
@@ -836,6 +841,158 @@ async fn a_parked_inference_wakes_only_after_its_estimate_fits_and_reuses_its_ru
 		assert_eq!(auth.run_id, fx.space.run_id);
 		assert_eq!(phase, RunPhase::Retired);
 		assert_eq!(fx.repo.snapshot().reservations.len(), 1);
+	})
+	.await
+}
+
+/// Regression: a refused call parked its Run under a key that nothing ever resolved.
+#[tokio::test]
+async fn a_throttled_model_call_wakes_and_resumes_after_retry_deadline() {
+	use aidash_application::{
+		coordination::worker_demand, ports::WorkerScan, recovery::ProviderThrottle,
+	};
+	use aidash_domain::scaling::SlotFacts;
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(3);
+		let model = &fx.runtime.model;
+		let throttle = ProviderThrottle {
+			status: 429,
+			retry_after: Some(Duration::from_secs(20)),
+			reason: "busy".into(),
+		};
+		model
+			.replies
+			.lock()
+			.unwrap()
+			.push_back(Err(Error::Port(Box::new(throttle))));
+		let begun = fx.repo.snapshot().workspace.created_at;
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		let demand = async |outside: &mut OutsideTx, after: i64| {
+			fx.repo.set_time(begun + chrono::Duration::seconds(after));
+			let slots = SlotFacts {
+				effective_ready: 0,
+				most: 2,
+			};
+			worker_demand(fx.repo.demand(outside).await.unwrap(), slots).released_waits
+		};
+		assert_eq!(demand(outside, 19).await, 0);
+		assert_eq!(demand(outside, 20).await, 1);
+		model.reply(vec![], "Done");
+		let (_stop, rx) = watch::channel(None);
+		let (auth, phase) = fx
+			.worker
+			.execute_next(outside, fx.space.workspace_id, rx)
+			.await
+			.unwrap()
+			.expect("the Run is due");
+		assert_eq!((auth.run_id, phase), (fx.space.run_id, RunPhase::Retired));
+		let state = fx.repo.snapshot();
+		assert_eq!(state.spending(begun).settled_nanocredits, 7);
+		assert_eq!(state.spending(begun).reserved_nanocredits, 0);
+	})
+	.await
+}
+
+/// Regression: a Run without a Model asked for one again and again, or never.
+#[tokio::test]
+async fn an_unbound_model_wait_stays_idle_until_a_model_is_enabled() {
+	use aidash_application::{
+		coordination::worker_demand, ports::WorkerScan, tenants::change_tenant,
+	};
+	use aidash_domain::scaling::SlotFacts;
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(3);
+		let before = fx.repo.snapshot();
+		let (tenant, begun) = (before.tenant.id, before.workspace.created_at);
+		let enable = async |outside: &mut OutsideTx, is_enabled: bool| {
+			change_tenant(outside, &*fx.repo, tenant, move |state, _| {
+				for model in state.registry.models.values_mut() {
+					model.enabled = is_enabled;
+				}
+				Ok(())
+			})
+			.await
+			.unwrap()
+		};
+		let demand = async |outside: &mut OutsideTx| {
+			let slots = SlotFacts {
+				effective_ready: 0,
+				most: 2,
+			};
+			worker_demand(fx.repo.demand(outside).await.unwrap(), slots).released_waits
+		};
+		enable(outside, false).await;
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::WaitingForOperation)
+		);
+		fx.repo.set_time(begun + chrono::Duration::days(1));
+		assert_eq!(demand(outside).await, 0);
+		assert!(fx.run(outside, fx.space).await.is_err());
+		enable(outside, true).await;
+		assert_eq!(demand(outside).await, 1);
+		fx.runtime.model.reply(vec![], "Done");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+	})
+	.await
+}
+
+#[tokio::test]
+async fn aidashs_own_loop_records_the_same_kinds_of_steps_as_an_external_agent() {
+	use aidash_domain::run_activity::RunActivityKind as Kind;
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(5);
+		let model = &fx.runtime.model;
+		let task = fx.space.task_id;
+		fx.repo
+			.transact(outside, fx.space.workspace_id, move |state, now| {
+				let owner = state.tenant.owner_identity_id;
+				let question = aidash_domain::message::NewMessage {
+					id: Uuid::new_v4().into(),
+					reply_to: None,
+					board_kind: Some(aidash_domain::message::BoardEntryKind::Question),
+					body: "Which edition?".into(),
+					artifact_refs: Vec::new(),
+				};
+				state.post_person(owner, task, question, now)?;
+				Ok(())
+			})
+			.await
+			.unwrap();
+		model.reply(
+			vec![
+				call("file_read", json!({"file_id":"f1","version":2})),
+				call("memory_lookup", json!({"query":"OCR"})),
+				call("retire", json!({})),
+			],
+			"",
+		);
+		fx.run(outside, fx.space).await.unwrap();
+		let snapshot = fx.repo.snapshot();
+		let rows = &snapshot.tasks[&task].activities;
+		let shown: Vec<_> = rows
+			.iter()
+			.map(|row| (row.activity_kind, row.label.as_str(), row.source_bytes_read))
+			.collect();
+		assert_eq!(
+			shown,
+			[
+				(Kind::NoticeDelivered, "question", 0),
+				(Kind::DispatchStarted, "reader", 0),
+				(Kind::DispatchFinished, "reader", 0),
+				(Kind::SourceRead, "file_read", 42),
+				(Kind::ToolCall, "memory_lookup", 0),
+				(Kind::CoordinationCall, "retire", 0),
+			]
+		);
+		assert_eq!(rows[2].cost_nanocredits, Some(7));
+		assert_eq!(rows[3].payload["file_id"], "f1");
 	})
 	.await
 }

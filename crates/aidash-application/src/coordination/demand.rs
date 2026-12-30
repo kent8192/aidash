@@ -1,9 +1,11 @@
 //! The always-on server can count these rows without a Worker or a broker.
-use super::*;
+use super::{billing::still_calls, *};
+use crate::memory::Dreaming;
 use aidash_domain::{
-	budgets::Purpose,
+	budgets::{Budgets, Purpose, ReservationState, Room, TaskBudget},
+	memory::dreaming::Learning,
 	scaling::{ActionableUnits, RunDemand, SlotFacts, WorkerDemand},
-	task::help::HelpStatus,
+	task::help::{self, Admission, HelpStatus, Next},
 };
 
 /// Apply physical capacity once, after combining the disjoint Workspace counts.
@@ -32,6 +34,8 @@ enum Ready {
 	Run(RunId),
 	Help(usize),
 	Deferred,
+	/// Learn from a Task that has ended.
+	Dreaming,
 }
 
 impl WorkspaceState {
@@ -49,13 +53,15 @@ impl WorkspaceState {
 		let run = match ready {
 			Ready::Run(id) => id,
 			Ready::Help(index) => {
-				let aidash_domain::task::help::Admission::Joined(run) =
-					self.admit_help(task, index, 1, now)?
-				else {
+				let Admission::Joined(run) = self.admit_help(task, index, 1, now)? else {
 					return Ok(None);
 				};
 				run.id
 			}
+			Ready::Dreaming => match self.start_dreaming(task, now)? {
+				Dreaming::Started(run) | Dreaming::AlreadyScheduled(run) => run,
+				Dreaming::Deferred(_) | Dreaming::DisabledOrOpen => return Ok(None),
+			},
 			Ready::Deferred => {
 				self.advance(task, now)?;
 				let state = self.task(task)?;
@@ -75,11 +81,11 @@ impl WorkspaceState {
 	}
 
 	fn scan(&self, now: DateTime<Utc>) -> Result<(ActionableUnits, Option<(TaskId, Ready)>)> {
-		use aidash_domain::task::help::{self, Next};
 		let mut earliest = None;
 		let mut units = ActionableUnits::NONE;
 		units.due_duties = self.duties.due(&self.tasks, now);
-		let workspace = self.allowance(now);
+		let mut counted = BTreeSet::new();
+		let month = self.month_budgets(now);
 		for state in self.tasks.values() {
 			let task = &state.task;
 			if task.workspace_id != self.workspace.id {
@@ -92,8 +98,11 @@ impl WorkspaceState {
 			if self.access(task.requester_identity_id).is_err() {
 				continue;
 			}
-			let remaining = self.task_allowance(task);
-			let room = aidash_domain::budgets::Room::left(&workspace, &remaining);
+			let budgets = Budgets {
+				task: Some(TaskBudget(self.task_allowance(task))),
+				..month
+			};
+			let room = Room::left(&budgets);
 			let mut queue = Vec::new();
 			let mut free = usize::from(task.max_concurrency);
 			for run in state.runs.values() {
@@ -101,22 +110,19 @@ impl WorkspaceState {
 					RunKind::Dreaming => {
 						!task.status.is_open()
 							&& self.workspace.dreaming_enabled
-							&& workspace.has_room(Purpose::Dreaming, 1)
+							&& budgets.admit(Purpose::Dreaming, 1).is_ok()
 					}
 					RunKind::Participant => {
 						task.status == TaskStatus::Active && room.for_participants
 					}
 					RunKind::GoalJudge => task.status == TaskStatus::Active && room.for_judge,
 				};
-				let resolved = state.released_waits.contains(&run.id)
-					|| state.budget_waits.get(&run.id).is_some_and(|&amount| {
-						let purpose = Purpose::from(run.role_kind);
-						workspace.has_room(purpose, amount)
-							&& (purpose == Purpose::Dreaming || remaining.has_room(purpose, amount))
-					});
+				let over = self.wait_is_over(state, run, &budgets, now);
+				let resolved = over.is_some() || state.released_waits.contains(&run.id);
 				match RunDemand::of(run, resolved, now) {
 					Some(RunDemand::Active) => {
 						units.add(RunDemand::Active);
+						counted.insert(run.id);
 						free = free.saturating_sub(1);
 					}
 					Some(kind) if eligible => {
@@ -125,10 +131,20 @@ impl WorkspaceState {
 						} else {
 							kind
 						};
-						queue.push((run.last_progress_at, kind, Ready::Run(run.id)));
+						queue.push((
+							over.unwrap_or(run.last_progress_at),
+							kind,
+							Ready::Run(run.id),
+						));
 					}
 					_ => {}
 				}
+			}
+			if state.dreaming_pending
+				&& state.dreaming_run().is_none()
+				&& self.learning(state, &month) == Learning::Start
+			{
+				queue.push((task.updated_at, RunDemand::Ready, Ready::Dreaming));
 			}
 			if task.status == TaskStatus::Active && room.for_participants {
 				queue.extend(
@@ -180,10 +196,40 @@ impl WorkspaceState {
 				if earliest.is_none_or(|(time, _)| since < time) {
 					earliest = Some((since, (task.id, ready)))
 				}
+				if let Ready::Run(run) = ready {
+					counted.insert(run);
+				}
 				units.add(kind);
 				units.oldest_wait = units.oldest_wait.max(now - since);
 			}
 		}
+		self.count_leftovers(&mut units, counted, now)?;
 		Ok((units, earliest.map(|(_, entry)| entry)))
+	}
+
+	/// What a Worker's maintenance clears, whoever left it behind: the pieces of finished uploads,
+	/// abandoned ones, and model calls that nobody waits for any more. `counted` are the Runs that
+	/// bring a Worker here already.
+	fn count_leftovers(
+		&self,
+		units: &mut ActionableUnits,
+		mut counted: BTreeSet<RunId>,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		for upload in self.files.uploads.values().filter(|u| u.cleanup_due(now)) {
+			units.add(RunDemand::ExpiredLease);
+			if upload.completed.is_none() {
+				units.oldest_wait = units.oldest_wait.max(now - upload.expires_at);
+			}
+		}
+		for row in self.reservations.values() {
+			if row.state == ReservationState::Dispatched
+				&& !still_calls(self.task(row.task_id)?.run(row.run_id)?, row, now)
+				&& counted.insert(row.run_id)
+			{
+				units.add(RunDemand::ExpiredLease);
+			}
+		}
+		Ok(())
 	}
 }

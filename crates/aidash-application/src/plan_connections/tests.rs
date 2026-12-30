@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex as StdMutex;
 use tokio::sync::Mutex;
 
-const WORKSPACE: WorkspaceId = WorkspaceId::new(Uuid::from_u128(8));
+const TENANT: TenantId = TenantId::new(Uuid::from_u128(8));
+/// The Workspace of that Tenant whose Runs use the plan.
+const WORKSPACE: aidash_domain::WorkspaceId = aidash_domain::WorkspaceId::new(Uuid::from_u128(9));
 const HOST: &str = "urn:uuid:0d5c0e5e-5d5a-4c4b-9a8e-1b2c3d4e5f60";
 /// The External Identity whose session connects in these tests.
 const IDENTITY: Uuid = Uuid::from_u128(1);
@@ -31,7 +33,7 @@ impl Data {
 		self.rows
 			.values()
 			.find(|row| {
-				row.workspace_id == owner.workspace_id()
+				row.tenant_id == owner.tenant_id()
 					&& row.owner_identity_id == owner.owner_identity_id()
 					&& row.provider == provider
 			})
@@ -144,7 +146,8 @@ impl Repository for Repo {
 		authority: aidash_domain::RunAuthority,
 		pin: &Pin,
 	) -> Result<()> {
-		if authority.workspace_id == owner.workspace_id()
+		if authority.workspace_id == WORKSPACE
+			&& owner.tenant_id() == TENANT
 			&& authority.generation.get() == 1
 			&& self
 				.0
@@ -205,7 +208,7 @@ impl Repository for Repo {
 	) -> Result<bool> {
 		let mut data = self.0.lock().await;
 		let owner = owner();
-		assert_eq!(value.workspace_id, owner.workspace_id());
+		assert_eq!(value.tenant_id, owner.tenant_id());
 		assert_eq!(value.owner_identity_id, owner.owner_identity_id());
 		if data.owned(&owner, Provider::Chatgpt).is_some() {
 			return Ok(false);
@@ -890,13 +893,13 @@ impl Store for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("fake/{id}")
 	}
-	async fn create(&self, _outside: &mut crate::OutsideTx, _: WorkspaceId, _: Uuid) -> Result<()> {
+	async fn create(&self, _outside: &mut crate::OutsideTx, _: TenantId, _: Uuid) -> Result<()> {
 		unreachable!("Plan Connections never create Provider Credential resources")
 	}
 	async fn create_plan(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_: WorkspaceId,
+		_: TenantId,
 		id: Uuid,
 	) -> Result<()> {
 		self.0
@@ -908,7 +911,7 @@ impl Store for FakeStore {
 	async fn add_version(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_: WorkspaceId,
+		_: TenantId,
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String> {
@@ -933,7 +936,7 @@ impl Store for FakeStore {
 	async fn versions(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		resource: &str,
 	) -> Result<Vec<String>> {
 		let during = self.1.lock().unwrap().during_versions.take();
@@ -957,7 +960,7 @@ impl Store for FakeStore {
 	async fn disable(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		_: &str,
 	) -> Result<()> {
 		Ok(())
@@ -965,7 +968,7 @@ impl Store for FakeStore {
 	async fn destroy(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		version: &str,
 	) -> Result<()> {
 		let during = self.1.lock().unwrap().during_destroy.take();
@@ -994,7 +997,7 @@ impl Store for FakeStore {
 	async fn delete(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_workspace_id: WorkspaceId,
+		_tenant_id: TenantId,
 		resource: &str,
 	) -> Result<()> {
 		if self.1.lock().unwrap().delete {
@@ -1013,15 +1016,15 @@ impl KeyMaterialReader for FakeStore {
 	async fn read(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString> {
-		self.read_isolated(workspace_id, resource, version).await
+		self.read_isolated(tenant_id, resource, version).await
 	}
 	async fn read_isolated(
 		&self,
-		_: WorkspaceId,
+		_: TenantId,
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString> {
@@ -1239,12 +1242,12 @@ fn fixture(authorization: FakeAuthorization) -> Fixture {
 		service,
 	}
 }
-fn personal() -> aidash_domain::Workspace {
-	aidash_domain::Workspace::new(
-		WORKSPACE,
-		aidash_domain::WorkspaceKind::Personal,
+fn personal() -> aidash_domain::Tenant {
+	aidash_domain::Tenant::new(
+		TENANT,
+		aidash_domain::TenantKind::Personal,
 		IDENTITY.into(),
-		aidash_domain::workspace::WorkspaceSlug::parse("alice").unwrap(),
+		aidash_domain::tenant::TenantSlug::parse("alice").unwrap(),
 		"Alice",
 		Utc::now(),
 	)
@@ -1479,17 +1482,11 @@ async fn unverified_id_tokens_are_revoked_and_not_stored() {
 }
 
 #[test]
-fn a_shared_workspace_or_a_different_identity_has_no_plan_scope() {
-	let mut workspace = personal();
-	assert_eq!(
-		Scope::of(&workspace, Uuid::new_v4().into()),
-		Err(Failure::PersonalWorkspaceOnly)
-	);
-	workspace.kind = aidash_domain::WorkspaceKind::Shared;
-	assert_eq!(
-		Scope::of(&workspace, IDENTITY.into()),
-		Err(Failure::PersonalWorkspaceOnly)
-	);
+fn a_shared_tenant_or_a_different_identity_has_no_plan_scope() {
+	let mut tenant = personal();
+	assert!(Scope::of(&tenant, Uuid::new_v4().into()).is_err());
+	tenant.kind = aidash_domain::TenantKind::Shared;
+	assert!(Scope::of(&tenant, IDENTITY.into()).is_err());
 }
 
 #[tokio::test]
@@ -1645,7 +1642,7 @@ async fn rejected_refreshes_discard_tokens_and_ask_for_reconnection() {
 	crate::OutsideTx::test_root(async |outside| {
 		fixture
 			.store
-			.add_version(outside, WORKSPACE, &before, &connecting)
+			.add_version(outside, TENANT, &before, &connecting)
 			.await
 	})
 	.await
@@ -1800,7 +1797,7 @@ async fn unusable_connections_never_serve_calls() {
 }
 
 #[tokio::test]
-async fn another_personal_workspace_cannot_redeem_a_known_pin() {
+async fn another_personal_tenant_cannot_redeem_a_known_pin() {
 	let fixture = fixture(FakeAuthorization::default());
 	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
 	let pin = only_row(&fixture).await.pin();
@@ -2127,7 +2124,7 @@ async fn unreadable_tokens_ask_for_reconnection() {
 	// at OpenAI, and disconnecting says so.
 	let lost = row.pinned_version.clone().expect("the lost pin is kept");
 	crate::OutsideTx::test_root(async |outside| {
-		fixture.store.destroy(outside, WORKSPACE, &lost).await
+		fixture.store.destroy(outside, TENANT, &lost).await
 	})
 	.await
 	.unwrap();
@@ -2773,7 +2770,7 @@ async fn a_refresh_finished_by_another_worker_serves_this_call(#[case] replaced:
 				.store
 				.add_version(
 					outside,
-					WORKSPACE,
+					TENANT,
 					&row.secret_resource,
 					&Tokens::seal(&issued("access-2", "refresh-2", None)),
 				)
@@ -3149,10 +3146,11 @@ async fn plan_access_rechecks_workspace_generation_account_and_source_on_every_u
 		service: Arc::new(fixture.service),
 		scope: owner(),
 		pin,
-		authority,
+		authority: Some(authority),
 	};
 	let mut context = Context {
-		workspace_id: WORKSPACE,
+		tenant_id: TENANT,
+		workspace_id: Some(WORKSPACE),
 		run: Some(authority),
 		..Default::default()
 	};
@@ -3178,12 +3176,18 @@ async fn plan_access_rechecks_workspace_generation_account_and_source_on_every_u
 				.await
 				.is_err()
 		);
-		context.workspace_id = Uuid::new_v4().into();
+		context.workspace_id = Some(Uuid::new_v4().into());
 		assert!(matches!(
 			access.resolve(outside, &context, endpoint, &source).await,
-			Err(Error::Plan(Failure::PersonalWorkspaceOnly))
+			Err(Error::Plan(Failure::PersonalTenantOnly))
 		));
-		context.workspace_id = WORKSPACE;
+		context.workspace_id = Some(WORKSPACE);
+		context.tenant_id = Uuid::new_v4().into();
+		assert!(matches!(
+			access.resolve(outside, &context, endpoint, &source).await,
+			Err(Error::Plan(Failure::PersonalTenantOnly))
+		));
+		context.tenant_id = TENANT;
 		context.data_protection.forbid_plan_connections = true;
 		assert!(
 			access
@@ -3207,8 +3211,8 @@ async fn plan_access_rechecks_workspace_generation_account_and_source_on_every_u
 			.owned(&owner(), Provider::Chatgpt)
 			.unwrap()
 			.account;
-		access.authority.generation = 2.try_into().unwrap();
-		context.run = Some(access.authority);
+		access.authority.as_mut().unwrap().generation = 2.try_into().unwrap();
+		context.run = access.authority;
 		assert!(
 			access
 				.resolve(outside, &context, endpoint, &source)
@@ -3220,11 +3224,11 @@ async fn plan_access_rechecks_workspace_generation_account_and_source_on_every_u
 }
 
 #[tokio::test]
-async fn plan_callback_cannot_connect_a_different_personal_workspace() {
+async fn plan_callback_cannot_connect_a_different_personal_tenant() {
 	let fixture = fixture(FakeAuthorization::default());
-	let mut workspace = personal();
-	workspace.id = Uuid::new_v4().into();
-	let other = Scope::of(&workspace, IDENTITY.into()).unwrap();
+	let mut tenant = personal();
+	tenant.id = Uuid::new_v4().into();
+	let other = Scope::of(&tenant, IDENTITY.into()).unwrap();
 	let verifier = SecretString::from("verifier-1");
 	let pending = Pending {
 		scope: owner(),

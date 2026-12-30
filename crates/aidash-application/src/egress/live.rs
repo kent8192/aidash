@@ -114,15 +114,12 @@ impl Transfer {
 					&& op.call() == self.call
 			})
 			.ok_or_else(revoked)?;
-		let connection = state
-			.connections
-			.iter()
-			.find(|row| {
-				row.connection_id == self.call.connection_id
-					&& row.workspace_id == auth.workspace_id
-			})
-			.ok_or_else(revoked)?;
-		connection.covers(&self.call).map_err(|_| revoked())?;
+		state
+			.connection(self.call.connection_id)
+			.map_err(|_| revoked())?
+			.scope()
+			.covers(&self.call)
+			.map_err(|_| revoked())?;
 		if let Some(hold) = operation.claim {
 			let claim = task.claim(hold.claim_id).map_err(|_| revoked())?;
 			if claim.workspace_id != auth.workspace_id || claim.resource.task_id != auth.task_id {
@@ -186,8 +183,9 @@ impl Transfer {
 					.iter()
 					.find(|row| row.id == id)
 					.ok_or_else(revoked)?;
+				let granter = state.access(consent.granted_by).ok();
 				consent
-					.permits(&state.workspace, duty.id, &self.call, now)
+					.permits(granter, duty.id, &self.call, now)
 					.map_err(|_| revoked())
 			}
 		}

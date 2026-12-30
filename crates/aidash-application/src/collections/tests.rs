@@ -1,20 +1,12 @@
 use super::*;
-use aidash_domain::{
-	Workspace, WorkspaceKind,
-	workspace::{Access, WorkspaceSlug},
-};
+use crate::test_support::{open_workspace, shared_tenant};
+use aidash_domain::{TenantAccess, workspace::Access};
 
 fn setup() -> (WorkspaceCollection, Actor<'static>) {
-	let workspace = Workspace::new(
-		Uuid::new_v4().into(),
-		WorkspaceKind::Personal,
-		Uuid::new_v4().into(),
-		WorkspaceSlug::parse("one").unwrap(),
-		"One",
-		Utc::now(),
-	)
-	.unwrap();
-	let person = Access::read(&workspace, Some(&workspace.owner_membership())).unwrap();
+	let tenant = shared_tenant(Uuid::new_v4().into(), Uuid::new_v4().into());
+	let workspace = open_workspace(&tenant, "one", Utc::now());
+	let owner = TenantAccess::read(&tenant, Some(&tenant.owner_membership())).unwrap();
+	let person = Access::read(&workspace, owner, None).unwrap();
 	let collection = CollectionCreateInput {
 		name: "tickets".into(),
 		retention_days: Some(10),

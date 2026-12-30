@@ -1,5 +1,6 @@
 use super::*;
-use aidash_domain::{Workspace, WorkspaceKind, workspace::WorkspaceSlug};
+use crate::test_support::{open_workspace, shared_tenant};
+use aidash_domain::TenantAccess;
 
 struct Fixture {
 	domain: Option<String>,
@@ -80,20 +81,14 @@ impl Scope for Fixture {
 }
 
 fn fixture() -> Fixture {
-	let workspace = Workspace::new(
-		Uuid::new_v4().into(),
-		WorkspaceKind::Shared,
-		Uuid::new_v4().into(),
-		WorkspaceSlug::parse("example").unwrap(),
-		"Example",
-		Utc::now(),
-	)
-	.unwrap();
+	let tenant = shared_tenant(Uuid::new_v4().into(), Uuid::new_v4().into());
+	let workspace = open_workspace(&tenant, "example", Utc::now());
+	let owner = TenantAccess::read(&tenant, Some(&tenant.owner_membership())).unwrap();
 	Fixture {
 		domain: Some("aidashusercontent.app".into()),
 		port: None,
 		origin: "https://dashboard.example".into(),
-		access: Access::read(&workspace, Some(&workspace.owner_membership())).unwrap(),
+		access: Access::read(&workspace, owner, None).unwrap(),
 		file: None,
 		artifact: None,
 		credential: Uuid::new_v4(),
@@ -317,7 +312,7 @@ async fn withdrawing_a_version_blocks_an_existing_session_before_cached_bytes_ca
 			now,
 		)
 		.unwrap();
-	let owner = state.workspace.owner_identity_id;
+	let owner = state.tenant.owner_identity_id;
 	let mut scope = fixture();
 	scope.access = state.access(owner).unwrap();
 	scope.artifact = Some(artifact.clone());

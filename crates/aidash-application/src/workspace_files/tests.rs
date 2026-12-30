@@ -11,7 +11,7 @@ async fn replacement_writer_fences_old_chunks_and_file_withdrawal_hides_all_depe
 	OutsideTx::test_root(async |outside| {
 		let start = DateTime::UNIX_EPOCH;
 		let (mut state, _) = participants(1, start);
-		let owner = state.workspace.owner_identity_id;
+		let owner = state.tenant.owner_identity_id;
 		let upload = state
 			.create_upload(
 				owner,

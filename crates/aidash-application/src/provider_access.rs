@@ -1,9 +1,9 @@
-//! Per-call provider access. Key Material never crosses Workspace metadata.
+//! Per-call provider access. Key Material never crosses Tenant metadata.
 use crate::{Error, Result};
 use aidash_domain::keyless::{Destination, PermittedOrigins};
 use aidash_domain::plan_connections::{Disposition, Failure, Pin, Scope};
 use aidash_domain::provider_credentials::Provider;
-use aidash_domain::{ForbiddenReason, RunAuthority, WorkspaceId};
+use aidash_domain::{ForbiddenReason, RunAuthority, TenantId, WorkspaceId};
 use async_trait::async_trait;
 use secrecy::SecretString;
 use std::sync::Arc;
@@ -13,7 +13,11 @@ use uuid::Uuid;
 pub struct Context {
 	/// Current policy evaluated immediately before this call; never an admitted snapshot.
 	pub data_protection: aidash_domain::data_protection::DataProtection,
-	pub workspace_id: WorkspaceId,
+	/// The Tenant that owns the credential.
+	pub tenant_id: TenantId,
+	/// The Workspace the call works in; none for the Tenant Configurator, which
+	/// works in no Workspace.
+	pub workspace_id: Option<WorkspaceId>,
 	pub run: Option<RunAuthority>,
 	pub maintenance: Option<MaintenancePurpose>,
 	/// Admission pins an ID, not a Secret Manager version or a mutable binding.
@@ -22,15 +26,16 @@ pub struct Context {
 	pub inference: Option<Inference>,
 }
 impl Default for Context {
-	/// A keyless probe has no spending authority. A real credential needs an
-	/// admitted Run or explicit maintenance purpose in a nonempty Workspace.
+	/// A keyless probe has no spending authority. A real credential needs a Tenant
+	/// and an admitted Run, a maintenance purpose or a Configurator's turn.
 	fn default() -> Self {
 		Self {
 			data_protection: aidash_domain::data_protection::DataProtection {
 				level: aidash_domain::data_protection::Level::ZeroDataRetention,
 				..Default::default()
 			},
-			workspace_id: WorkspaceId::new(Uuid::nil()),
+			tenant_id: TenantId::new(Uuid::nil()),
+			workspace_id: None,
 			run: None,
 			maintenance: None,
 			provider_credential_id: None,
@@ -52,15 +57,15 @@ pub struct Inference {
 }
 pub use aidash_capability::{Maintenance as MaintenancePurpose, Operation};
 /// Where a model-provider call gets its bearer. There is no environment source:
-/// model-provider keys come only from Workspace Provider Credentials (ADR 0006),
-/// and plan usage only from the Personal Workspace Owner's grant (ADR 0282).
+/// model-provider keys come only from the Tenant's Provider Credentials (ADR 0006),
+/// and plan usage only from the Personal Tenant Owner's grant (ADR 0282).
 #[derive(Debug, Clone)]
 pub enum Source {
 	/// The configured endpoint is called without a key.
 	Keyless,
-	/// The Workspace's Provider Credential for this Provider Catalog entry.
-	Workspace { provider: String },
-	/// The ChatGPT Plan Connection pinned for a Personal Workspace Run.
+	/// The Tenant's Provider Credential for this Provider Catalog entry.
+	Tenant { provider: String },
+	/// The ChatGPT Plan Connection pinned for a call of a Personal Tenant.
 	Plan { provider: String },
 }
 impl Source {
@@ -73,7 +78,7 @@ impl Source {
 			(_, Some(provider)) => Self::Plan {
 				provider: provider.clone(),
 			},
-			(Some(provider), None) => Self::Workspace {
+			(Some(provider), None) => Self::Tenant {
 				provider: provider.clone(),
 			},
 			(None, None) => Self::Keyless,
@@ -248,7 +253,7 @@ impl ProviderAccess for KeylessAccess {
 		outside.assert_current_task("KeylessAccess::resolve");
 		match source {
 			Source::Keyless => {}
-			Source::Workspace { .. } => {
+			Source::Tenant { .. } => {
 				return Err(Error::Invalid("Secret Store is not configured".into()));
 			}
 			Source::Plan { .. } => {
@@ -294,7 +299,7 @@ pub trait KeyMaterialReader: Send + Sync {
 	async fn read(
 		&self,
 		outside: &mut crate::OutsideTx,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString>;
@@ -302,7 +307,7 @@ pub trait KeyMaterialReader: Send + Sync {
 	/// token: a transport refreshes its secret route in a task it owns.
 	async fn read_isolated(
 		&self,
-		workspace_id: WorkspaceId,
+		tenant_id: TenantId,
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString>;
@@ -320,14 +325,14 @@ pub trait TokenIssuer: Send + Sync {
 }
 /// Calls reload current metadata for the admitted ID before each mint or pinned read.
 /// Cloud mints through the Credential Broker; self-hosted PostgreSQL Stores read
-/// the pin locally. Without either, Workspace access fails closed.
-pub struct WorkspaceAccess {
+/// the pin locally. Without either, credential access fails closed.
+pub struct CredentialAccess {
 	pub keyless: KeylessAccess,
 	pub repository: Arc<dyn crate::provider_credentials::Repository>,
 	pub reader: Option<Arc<dyn KeyMaterialReader>>,
 	pub issuer: Option<Arc<dyn TokenIssuer>>,
 }
-impl WorkspaceAccess {
+impl CredentialAccess {
 	/// Current metadata and pinned version of the credential a call may use.
 	async fn active(
 		&self,
@@ -340,54 +345,65 @@ impl WorkspaceAccess {
 		String,
 	)> {
 		let provider = aidash_domain::provider_credentials::Provider::credential(provider)?;
-		if context.workspace_id.get().is_nil()
-			|| context.run.is_some() == context.maintenance.is_some()
+		if context.tenant_id.get().is_nil()
+			|| context.run.is_some() && context.maintenance.is_some()
 			|| endpoint != provider.base_url()
 		{
 			return Err(Error::Invalid(
-				"Provider Credential requires a Workspace and Run or maintenance purpose".into(),
+				"Provider Credential requires a Tenant and one Run, maintenance purpose or \
+				 Configurator's turn"
+					.into(),
 			));
 		}
+		// Only the Configurator names neither, and it works in no Workspace. Its
+		// session checks its administrator before each call.
+		if context.workspace_id.is_some()
+			!= (context.run.is_some() || context.maintenance.is_some())
+		{
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
 		if let Some(authority) = context.run {
-			if authority.workspace_id != context.workspace_id || authority.generation.get() == 0 {
+			if Some(authority.workspace_id) != context.workspace_id
+				|| authority.generation.get() == 0
+			{
 				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
 			outside
 				.exclusive(async || self.repository.check_run(authority).await)
 				.await?;
 		}
-		let id = if context.run.is_some() {
-			context.provider_credential_id.ok_or_else(|| {
-				Error::Invalid("Provider Credential access has no resolved ID".into())
-			})?
-		} else {
-			outside
-				.exclusive(async || self.repository.bindings(context.workspace_id).await)
+		let id = if context.maintenance.is_some() {
+			let bound = outside
+				.exclusive(async || self.repository.bindings(context.tenant_id).await)
 				.await?
 				.into_iter()
 				.find(|binding| {
-					binding.workspace_id == context.workspace_id && binding.provider == provider
+					binding.tenant_id == context.tenant_id && binding.provider == provider
 				})
 				.and_then(|binding| binding.provider_credential_id)
-				.ok_or_else(|| Error::Invalid("Provider Credential binding is missing".into()))?
-		};
-		if context.maintenance.is_some()
-			&& context
+				.ok_or_else(|| Error::Invalid("Provider Credential binding is missing".into()))?;
+			if context
 				.provider_credential_id
-				.is_some_and(|pinned| pinned != id)
-		{
-			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
-		}
+				.is_some_and(|pinned| pinned != bound)
+			{
+				return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
+			}
+			bound
+		} else {
+			context.provider_credential_id.ok_or_else(|| {
+				Error::Invalid("Provider Credential access has no resolved ID".into())
+			})?
+		};
 		let row = outside
-			.exclusive(async || self.repository.get(context.workspace_id, id).await)
+			.exclusive(async || self.repository.get(context.tenant_id, id).await)
 			.await?;
-		if row.workspace_id != context.workspace_id
+		if row.tenant_id != context.tenant_id
 			|| row.id != id
 			|| row.provider != provider
 			|| row.base_url != provider.base_url()
 		{
 			return Err(Error::Invalid(
-				"Provider Credential does not match the admitted Workspace and provider".into(),
+				"Provider Credential does not match the admitted Tenant and provider".into(),
 			));
 		}
 		// Reload the current pin on every call: rotation takes effect immediately;
@@ -397,7 +413,7 @@ impl WorkspaceAccess {
 	}
 }
 #[async_trait]
-impl ProviderAccess for WorkspaceAccess {
+impl ProviderAccess for CredentialAccess {
 	async fn resolve(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -405,7 +421,7 @@ impl ProviderAccess for WorkspaceAccess {
 		endpoint: &str,
 		source: &Source,
 	) -> Result<Access> {
-		let Source::Workspace { provider } = source else {
+		let Source::Tenant { provider } = source else {
 			return self
 				.keyless
 				.resolve(outside, context, endpoint, source)
@@ -420,12 +436,7 @@ impl ProviderAccess for WorkspaceAccess {
 			.as_ref()
 			.ok_or_else(|| Error::Invalid("credential broker not configured".into()))?;
 		let bearer = reader
-			.read(
-				outside,
-				context.workspace_id,
-				&row.secret_resource,
-				&version,
-			)
+			.read(outside, context.tenant_id, &row.secret_resource, &version)
 			.await?;
 		Ok(Access {
 			endpoint: row.provider.base_url().into(),
@@ -440,7 +451,7 @@ impl ProviderAccess for WorkspaceAccess {
 		endpoint: &str,
 		source: &Source,
 	) -> Result<()> {
-		let Source::Workspace { provider } = source else {
+		let Source::Tenant { provider } = source else {
 			return self.keyless.check(outside, context, endpoint, source).await;
 		};
 		if self.issuer.is_none() && self.reader.is_none() {
@@ -451,24 +462,26 @@ impl ProviderAccess for WorkspaceAccess {
 			.map(|_| ())
 	}
 }
-/// A single Personal Workspace Run's admitted ChatGPT connection. This access has
-/// no Workspace Credential or keyless fallback. The Pin also binds the account
-/// across a reconnect, while the repository fences takeovers on every call.
+/// The admitted ChatGPT connection of a Personal Tenant's Run, or of its
+/// Configurator. This access has no Provider Credential or keyless fallback. The
+/// Pin also binds the account across a reconnect, while the repository fences
+/// takeovers on every call.
 pub struct PlanAccess {
 	pub service: Arc<crate::plan_connections::Service>,
 	pub scope: Scope,
 	pub pin: Pin,
-	pub authority: RunAuthority,
+	/// The Run that uses the plan; none for the Tenant Configurator.
+	pub authority: Option<RunAuthority>,
 }
 
 impl PlanAccess {
 	async fn admitted(&self, outside: &mut crate::OutsideTx, context: &Context) -> Result<()> {
-		if context.workspace_id != self.scope.workspace_id()
-			|| self.authority.workspace_id != context.workspace_id
+		if context.tenant_id != self.scope.tenant_id()
+			|| self.authority.map(|authority| authority.workspace_id) != context.workspace_id
 		{
-			return Err(Error::Plan(Failure::PersonalWorkspaceOnly));
+			return Err(Error::Plan(Failure::PersonalTenantOnly));
 		}
-		if context.run != Some(self.authority)
+		if context.run != self.authority
 			|| context.maintenance.is_some()
 			|| context.provider_credential_id.is_some()
 		{
@@ -477,10 +490,15 @@ impl PlanAccess {
 		context
 			.data_protection
 			.permits(aidash_domain::data_protection::Destination::PlanConnection)?;
-		self.service
-			.repository
-			.check_run(outside, &self.scope, self.authority, &self.pin)
-			.await
+		match self.authority {
+			Some(authority) => {
+				self.service
+					.repository
+					.check_run(outside, &self.scope, authority, &self.pin)
+					.await
+			}
+			None => Ok(()),
+		}
 	}
 	fn destination(endpoint: &str, source: &Source) -> Result<()> {
 		if matches!(source,Source::Plan {provider} if provider == Provider::Chatgpt.id())

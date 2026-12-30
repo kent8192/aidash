@@ -48,12 +48,12 @@ mod tests {
 			binding: declaration.defaults(),
 		}];
 		let mut context = Context {
-			workspace_id: uuid::Uuid::new_v4().into(),
+			workspace_id: Some(uuid::Uuid::new_v4().into()),
 			run: None,
 			..Default::default()
 		};
 		context.run = Some(aidash_domain::RunAuthority {
-			workspace_id: context.workspace_id,
+			workspace_id: context.workspace_id.unwrap(),
 			task_id: uuid::Uuid::new_v4().into(),
 			run_id: uuid::Uuid::new_v4().into(),
 			generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),

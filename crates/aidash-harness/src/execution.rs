@@ -7,20 +7,50 @@ pub mod timings;
 use crate::{
 	Runtime,
 	agent::{Action, Progress},
+	coordination,
 	recovery::{self, ScratchStorage},
 };
 use aidash_application::{
-	Error, OutsideTx, Result, ports::WorkspaceRepository, task_group::spawn_isolated_root,
+	Error, OutsideTx, Result, ports::WorkspaceRepository, recovery::ProviderAdmissionWait,
+	task_group::spawn_isolated_root,
 };
 use aidash_domain::{
 	RunAuthority, RunPhase, ScratchSpace,
 	notice::Interrupt,
 	task::{Leave, Stall},
 };
+use chrono::{DateTime, Utc};
 use std::{num::NonZeroU16, sync::Arc, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
+mod external;
 mod inference;
+
+/// When a provider that did not say when is asked again.
+pub(crate) const RETRY: chrono::Duration = chrono::Duration::seconds(30);
+/// When a payer is looked at again that the Tenant has set up and the provider does not know.
+pub(crate) const UNBOUND_RETRY: chrono::Duration = chrono::Duration::seconds(60);
+
+/// When a refusal is worth another try. `None` is an error that no time cures.
+fn passes_in(error: &Error, now: DateTime<Utc>) -> Option<chrono::Duration> {
+	if let Some(throttle) = error.provider_throttle() {
+		let asked = throttle
+			.retry_after
+			.map(|delay| chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX));
+		return Some(asked.unwrap_or(RETRY));
+	}
+	if let Error::Port(source) = error
+		&& let Some(ProviderAdmissionWait(wait)) = source.downcast_ref()
+	{
+		return Some(wait.next_try - now);
+	}
+	match error {
+		Error::ProviderUnbound { .. } => Some(UNBOUND_RETRY),
+		Error::Plan(_) => Some(RETRY),
+		error if error.provider_dispatch_blocked() || error.is_external() => Some(RETRY),
+		_ => None,
+	}
+}
 
 #[derive(Clone)]
 pub struct Settings {
@@ -167,7 +197,32 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		Ok(phase)
 	}
 
+	/// An error of a Run that has been let go of meanwhile is what cut it off. An External Agent's
+	/// report ends the Run while its Worker still waits for the job.
 	async fn supervise(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		elapsed: Duration,
+		interrupt: &mut watch::Receiver<Option<Interrupt>>,
+	) -> Result<()> {
+		let Err(error) = self.hold_lease(outside, auth, elapsed, interrupt).await else {
+			return Ok(());
+		};
+		let is_let_go = self
+			.repository
+			.transact(outside, auth.workspace_id, move |state, _| {
+				coordination::let_go(state, auth)
+			})
+			.await?;
+		if !is_let_go {
+			return Err(error);
+		}
+		tracing::debug!(run_id = %auth.run_id, %error, "the Run was let go of during its step");
+		Ok(())
+	}
+
+	async fn hold_lease(
 		self: &Arc<Self>,
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
@@ -218,7 +273,53 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		}
 	}
 
+	/// Take the Run's next steps on the engine it has now.
 	async fn drive(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<()> {
+		let is_external = self
+			.repository
+			.transact(outside, auth.workspace_id, move |state, now| {
+				let run = state.admit(auth, now)?;
+				match state.engine(run) {
+					Ok(engine) => Ok(Some(engine.harness_kind().is_external())),
+					Err(_) if state.wait_model_unbound(auth, now)? => Ok(None),
+					Err(error) => Err(error),
+				}
+			})
+			.await?;
+		match is_external {
+			Some(true) => self.converse(outside, auth).await,
+			Some(false) => self.work(outside, auth).await,
+			None => Ok(()),
+		}
+	}
+
+	/// The model was not called, or it refused. Let go of the Run until that can have changed, or
+	/// give the error back if it cannot change.
+	async fn hold(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		error: Error,
+		retry: Option<chrono::Duration>,
+	) -> Result<()> {
+		tracing::warn!(run_id = %auth.run_id, %error, "no model call was made");
+		let is_held = self
+			.repository
+			.transact(outside, auth.workspace_id, |state, now| {
+				if state.wait_model_unbound(auth, now)? {
+					return Ok(true);
+				}
+				let Some(delay) = passes_in(&error, now).or(retry) else {
+					return Ok(false);
+				};
+				state.wait_model_retry(auth, delay, now)?;
+				Ok(true)
+			})
+			.await?;
+		if is_held { Ok(()) } else { Err(error) }
+	}
+
+	async fn work(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<()> {
 		let starting_step = self
 			.repository
 			.transact(outside, auth.workspace_id, move |state, now| {

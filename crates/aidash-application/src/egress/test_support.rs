@@ -463,15 +463,14 @@ mod tests {
 		use crate::{
 			egress::Transfer,
 			external_operations::{Action, DispatchDecision},
+			test_support::{connect, in_tenant, participants},
 		};
-		use aidash_domain::{
-			ConnectionScope, consent::CallEffect, external_operations::Payload, task::Leave,
-		};
+		use aidash_domain::{consent::CallEffect, external_operations::Payload, task::Leave};
 		use chrono::{Duration, Utc};
 		use serde_json::json;
 
 		let now = Utc::now();
-		let (mut state, runs) = crate::test_support::participants(1, now);
+		let (mut state, runs) = participants(1, now);
 		let auth = runs[0];
 		let scope = ScopeSettings {
 			id: ScopeId {
@@ -482,20 +481,8 @@ mod tests {
 			services: Some(["docs".to_owned()].into()),
 			..settings()
 		};
-		let owner = state.workspace.owner_identity_id;
-		let connection_id = Uuid::new_v4().into();
-		state
-			.add_connection(
-				owner,
-				ConnectionScope {
-					connection_id,
-					workspace_id: auth.workspace_id,
-					destinations: ["api.example".into()].into(),
-					operations: ["read".into()].into(),
-					revoked_at: None,
-				},
-			)
-			.unwrap();
+		let owner = state.tenant.owner_identity_id;
+		let connection_id = connect(&mut state, "docs", &["api.example"], &["read"], now);
 		let op = state
 			.reserve_external(
 				auth,
@@ -526,9 +513,10 @@ mod tests {
 		assert_eq!(permit.into_arguments(), json!({"page":1}));
 		response.check_active(&state, &scope, now).unwrap();
 		let mut revoked = state.clone();
-		revoked
-			.revoke_connection(owner, connection_id, now)
-			.unwrap();
+		in_tenant(&mut revoked, now, |tenant| {
+			tenant.revoke_connection(owner, connection_id, now)
+		})
+		.unwrap();
 		assert!(response.check_active(&revoked, &scope, now).is_err());
 		state.leave(auth, Leave::Yield, now).unwrap();
 		assert!(response.check_active(&state, &scope, now).is_err());
@@ -560,6 +548,7 @@ mod tests {
 			agent_version: "1".into(),
 			is_task_local_specialist: false,
 			phase: RunPhase::Running,
+			wait_reason: None,
 			execution_generation: old.execution_generation,
 			lease_holder_worker_id: Some("lost".into()),
 			lease_expires_at: Some(now + Duration::minutes(1)),
