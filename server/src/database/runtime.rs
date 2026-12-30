@@ -138,7 +138,7 @@ pub async fn connect_command(url: &str, max_connections: u32) -> Result<Database
 /// Open a pool for a maintenance command that the migration Job runs under the
 /// migration owner (`aidash_owner`), such as `memory-recovery`. The owner is
 /// accepted because `FORCE ROW LEVEL SECURITY` binds it like any other login: a
-/// statement that scans a Workspace-owned table fails without a scope (`WS001`),
+/// statement that scans an owned table fails without a scope (`WS001`),
 /// and every write through [`Pool`] opens one. The command's code issues no DDL.
 /// Everything that would bypass the policy is still refused: a superuser,
 /// `BYPASSRLS`, `REPLICATION`, a session that switched roles, a role that can

@@ -26,8 +26,8 @@ const FIRST_MIGRATION: (&str, &str) = ("workspaces", "0001_workspace_scope");
 /// Tables that the releases before ADR 0281 had and this one must never create.
 /// They are there to recognise an old installation by, not to list its schema: a
 /// database with tables and no [`FIRST_MIGRATION`] is refused whatever the tables
-/// are called.
-const LEGACY_TABLES: [&str; 16] = [
+/// are called. `tenants` tells nothing, because both histories have it.
+const LEGACY_TABLES: [&str; 15] = [
 	"agent_plugin_copies",
 	"app_placements",
 	"authorization_bundles",
@@ -42,7 +42,6 @@ const LEGACY_TABLES: [&str; 16] = [
 	"stints",
 	"subnode_journal_events",
 	"tenant_apps",
-	"tenants",
 	"threads",
 ];
 

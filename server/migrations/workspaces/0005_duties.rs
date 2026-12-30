@@ -8,9 +8,12 @@ pub(super) fn migration() -> Migration {
 		.add_dependency("execution", "0001_tasks")
 		.database_only(true)
 		.atomic(true)
-		// When to start work, and which Goal it has. The key to `workspace_members` means
-		// an enabled Duty always has a current member as its Requester: removing that
-		// person requires stopping the Duty first, and only a takeover names another one.
+		// When to start work, and which Goal it has. The key to `tenant_members` means an
+		// enabled Duty always has a current member as its Requester: whoever removes that
+		// person also stops the Duty, and only a takeover names another one. A person who
+		// leaves just one Restricted Workspace is still a member, so there the application
+		// has to stop the Duty. Keys to a Tenant's own tables are checked at commit, because
+		// purging the Tenant deletes those before what its Workspaces hold.
 		.add_operation(Operation::CreateTable {
 			name: "duties".into(),
 			columns: vec![
@@ -18,6 +21,9 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_primary_key(true),
 				ColumnDefinition::new("workspace_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("tenant_id", FieldType::Uuid)
+					.with_not_null(true)
+					.with_default(Some("public.aidash_scope_tenant()".to_owned())),
 				ColumnDefinition::new("requester_identity_id", FieldType::Uuid)
 					.with_not_null(false),
 				ColumnDefinition::new("title", FieldType::Text).with_not_null(true),
@@ -73,40 +79,49 @@ pub(super) fn migration() -> Migration {
 					deferrable: None,
 				},
 				Constraint::ForeignKey {
-					name: "duties_requester_fkey".into(),
-					columns: vec!["workspace_id".into(), "requester_identity_id".into()],
-					referenced_table: "workspace_members".into(),
-					referenced_columns: vec!["workspace_id".into(), "identity_id".into()],
-					on_delete: ForeignKeyAction::NoAction,
+					name: "duties_workspace_tenant_fkey".into(),
+					columns: vec!["tenant_id".into(), "workspace_id".into()],
+					referenced_table: "workspaces".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
+					on_delete: ForeignKeyAction::Cascade,
 					on_update: ForeignKeyAction::NoAction,
 					deferrable: None,
+				},
+				Constraint::ForeignKey {
+					name: "duties_requester_fkey".into(),
+					columns: vec!["tenant_id".into(), "requester_identity_id".into()],
+					referenced_table: "tenant_members".into(),
+					referenced_columns: vec!["tenant_id".into(), "identity_id".into()],
+					on_delete: ForeignKeyAction::NoAction,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: Some(DeferrableOption::Deferred),
 				},
 				Constraint::ForeignKey {
 					name: "duties_connection_fkey".into(),
-					columns: vec!["workspace_id".into(), "connection_id".into()],
-					referenced_table: "workspace_connections".into(),
-					referenced_columns: vec!["workspace_id".into(), "id".into()],
+					columns: vec!["tenant_id".into(), "connection_id".into()],
+					referenced_table: "tenant_connections".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
 					on_delete: ForeignKeyAction::NoAction,
 					on_update: ForeignKeyAction::NoAction,
-					deferrable: None,
+					deferrable: Some(DeferrableOption::Deferred),
 				},
 				Constraint::ForeignKey {
 					name: "duties_poll_script_fkey".into(),
-					columns: vec!["workspace_id".into(), "poll_script_tool_id".into()],
-					referenced_table: "script_tools".into(),
-					referenced_columns: vec!["workspace_id".into(), "id".into()],
+					columns: vec!["tenant_id".into(), "poll_script_tool_id".into()],
+					referenced_table: "tenant_script_tools".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
 					on_delete: ForeignKeyAction::NoAction,
 					on_update: ForeignKeyAction::NoAction,
-					deferrable: None,
+					deferrable: Some(DeferrableOption::Deferred),
 				},
 				Constraint::ForeignKey {
 					name: "duties_filter_script_fkey".into(),
-					columns: vec!["workspace_id".into(), "filter_script_tool_id".into()],
-					referenced_table: "script_tools".into(),
-					referenced_columns: vec!["workspace_id".into(), "id".into()],
+					columns: vec!["tenant_id".into(), "filter_script_tool_id".into()],
+					referenced_table: "tenant_script_tools".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
 					on_delete: ForeignKeyAction::NoAction,
 					on_update: ForeignKeyAction::NoAction,
-					deferrable: None,
+					deferrable: Some(DeferrableOption::Deferred),
 				},
 				Constraint::ForeignKey {
 					name: "duties_drafted_by_run_fkey".into(),
@@ -137,8 +152,8 @@ pub(super) fn migration() -> Migration {
 				Constraint::Check {
 					name: "duties_content_check".into(),
 					expression: "title <> '' AND goal <> '' AND jsonb_typeof(input) = 'object' \
-						AND initial_participants >= 1 AND (budget_limit_nanocredits IS NULL \
-						OR budget_limit_nanocredits >= 0)"
+						AND initial_participants BETWEEN 1 AND 1024 \
+						AND (budget_limit_nanocredits IS NULL OR budget_limit_nanocredits >= 0)"
 						.into(),
 				},
 			],
@@ -161,7 +176,7 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::CreateNamedIndex {
 			table: "duties".into(),
 			name: "duties_requester".into(),
-			columns: vec!["workspace_id".into(), "requester_identity_id".into()],
+			columns: vec!["tenant_id".into(), "requester_identity_id".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: None,
@@ -173,7 +188,7 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::CreateNamedIndex {
 			table: "duties".into(),
 			name: "duties_connection".into(),
-			columns: vec!["workspace_id".into(), "connection_id".into()],
+			columns: vec!["tenant_id".into(), "connection_id".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: Some("connection_id IS NOT NULL".into()),
@@ -185,7 +200,7 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::CreateNamedIndex {
 			table: "duties".into(),
 			name: "duties_poll_script".into(),
-			columns: vec!["workspace_id".into(), "poll_script_tool_id".into()],
+			columns: vec!["tenant_id".into(), "poll_script_tool_id".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: Some("poll_script_tool_id IS NOT NULL".into()),
@@ -197,7 +212,7 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::CreateNamedIndex {
 			table: "duties".into(),
 			name: "duties_filter_script".into(),
-			columns: vec!["workspace_id".into(), "filter_script_tool_id".into()],
+			columns: vec!["tenant_id".into(), "filter_script_tool_id".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: Some("filter_script_tool_id IS NOT NULL".into()),
@@ -226,6 +241,9 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_primary_key(true),
 				ColumnDefinition::new("workspace_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("tenant_id", FieldType::Uuid)
+					.with_not_null(true)
+					.with_default(Some("public.aidash_scope_tenant()".to_owned())),
 				ColumnDefinition::new("duty_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("granted_by", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("connection_id", FieldType::Uuid).with_not_null(true),
@@ -253,6 +271,15 @@ pub(super) fn migration() -> Migration {
 					deferrable: None,
 				},
 				Constraint::ForeignKey {
+					name: "duty_advance_consents_workspace_tenant_fkey".into(),
+					columns: vec!["tenant_id".into(), "workspace_id".into()],
+					referenced_table: "workspaces".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
+					on_delete: ForeignKeyAction::Cascade,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::ForeignKey {
 					name: "duty_advance_consents_duty_fkey".into(),
 					columns: vec!["workspace_id".into(), "duty_id".into()],
 					referenced_table: "duties".into(),
@@ -263,12 +290,12 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::ForeignKey {
 					name: "duty_advance_consents_connection_fkey".into(),
-					columns: vec!["workspace_id".into(), "connection_id".into()],
-					referenced_table: "workspace_connections".into(),
-					referenced_columns: vec!["workspace_id".into(), "id".into()],
+					columns: vec!["tenant_id".into(), "connection_id".into()],
+					referenced_table: "tenant_connections".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
 					on_delete: ForeignKeyAction::NoAction,
 					on_update: ForeignKeyAction::NoAction,
-					deferrable: None,
+					deferrable: Some(DeferrableOption::Deferred),
 				},
 				Constraint::ForeignKey {
 					name: "duty_advance_consents_granted_by_fkey".into(),
@@ -305,7 +332,7 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::CreateNamedIndex {
 			table: "duty_advance_consents".into(),
 			name: "duty_advance_consents_connection".into(),
-			columns: vec!["workspace_id".into(), "connection_id".into()],
+			columns: vec!["tenant_id".into(), "connection_id".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: None,

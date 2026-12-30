@@ -90,7 +90,9 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Check {
 					name: "tasks_participation_check".into(),
-					expression: "initial_participants >= 1 AND max_concurrency >= 1".into(),
+					expression: "initial_participants BETWEEN 1 AND 1024 \
+						AND max_concurrency BETWEEN initial_participants AND 1024"
+						.into(),
 				},
 				Constraint::Check {
 					name: "tasks_budget_check".into(),
@@ -399,6 +401,76 @@ pub(super) fn migration() -> Migration {
 			expressions: None,
 			mysql_options: None,
 			operator_class: None,
+		})
+		// An Agent version that a Run made for its own Task. It ends with the Task. A person who
+		// wants to keep it saves it to the Tenant Registry as a row of `tenant_agents`.
+		.add_operation(Operation::CreateTable {
+			name: "task_specialists".into(),
+			columns: vec![
+				ColumnDefinition::new("id", FieldType::Uuid)
+					.with_not_null(true)
+					.with_primary_key(true),
+				ColumnDefinition::new("workspace_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("task_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("agent_id", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("agent_version", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("definition", FieldType::Jsonb).with_not_null(true),
+				ColumnDefinition::new("created_by_run_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("created_at", FieldType::TimestampTz)
+					.with_not_null(true)
+					.with_default(Some("now()".to_owned())),
+			],
+			constraints: vec![
+				Constraint::Unique {
+					name: "task_specialists_version_key".into(),
+					columns: vec![
+						"workspace_id".into(),
+						"task_id".into(),
+						"agent_id".into(),
+						"agent_version".into(),
+					],
+				},
+				Constraint::ForeignKey {
+					name: "task_specialists_workspace_fkey".into(),
+					columns: vec!["workspace_id".into()],
+					referenced_table: "workspaces".into(),
+					referenced_columns: vec!["id".into()],
+					on_delete: ForeignKeyAction::Cascade,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::ForeignKey {
+					name: "task_specialists_task_fkey".into(),
+					columns: vec!["workspace_id".into(), "task_id".into()],
+					referenced_table: "tasks".into(),
+					referenced_columns: vec!["workspace_id".into(), "id".into()],
+					on_delete: ForeignKeyAction::Cascade,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::ForeignKey {
+					name: "task_specialists_created_by_run_fkey".into(),
+					columns: vec![
+						"workspace_id".into(),
+						"task_id".into(),
+						"created_by_run_id".into(),
+					],
+					referenced_table: "task_runs".into(),
+					referenced_columns: vec!["workspace_id".into(), "task_id".into(), "id".into()],
+					on_delete: ForeignKeyAction::NoAction,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::Check {
+					name: "task_specialists_definition_check".into(),
+					expression: "agent_id <> '' AND agent_version <> '' \
+						AND jsonb_typeof(definition) = 'object'"
+						.into(),
+				},
+			],
+			without_rowid: None,
+			interleave_in_parent: None,
+			partition: None,
 		})
 		// One need of a Task, whoever noticed it. A Run that asks for the same again joins
 		// `requested_by_run_ids` and adds no demand. `need_sha256` is over the need without

@@ -8,9 +8,11 @@ pub(super) fn migration() -> Migration {
 		.database_only(true)
 		.atomic(true)
 		// One paid model dispatch, written before it is sent. The reservation counts
-		// against both budgets until the attempt settles, whoever holds the Run by then. An
+		// against every budget until the attempt settles, whoever holds the Run by then. An
 		// `unknown` outcome keeps the reservation. A `rejected` one was never sent and costs
-		// nothing. A Dreaming Run spends from the Workspace alone, not from its Task.
+		// nothing. A Dreaming Run spends from its Workspace and Tenant, not from its Task.
+		// Keys to a Tenant's own tables are checked at commit, because purging the Tenant
+		// deletes those before what its Workspaces hold.
 		.add_operation(Operation::CreateTable {
 			name: "inference_attempts".into(),
 			columns: vec![
@@ -18,6 +20,9 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_primary_key(true),
 				ColumnDefinition::new("workspace_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("tenant_id", FieldType::Uuid)
+					.with_not_null(true)
+					.with_default(Some("public.aidash_scope_tenant()".to_owned())),
 				ColumnDefinition::new("task_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("run_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("execution_generation", FieldType::BigInteger)
@@ -59,6 +64,24 @@ pub(super) fn migration() -> Migration {
 					deferrable: None,
 				},
 				Constraint::ForeignKey {
+					name: "inference_attempts_workspace_tenant_fkey".into(),
+					columns: vec!["tenant_id".into(), "workspace_id".into()],
+					referenced_table: "workspaces".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
+					on_delete: ForeignKeyAction::Cascade,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::ForeignKey {
+					name: "inference_attempts_tenant_fkey".into(),
+					columns: vec!["tenant_id".into()],
+					referenced_table: "tenants".into(),
+					referenced_columns: vec!["id".into()],
+					on_delete: ForeignKeyAction::NoAction,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: Some(DeferrableOption::Deferred),
+				},
+				Constraint::ForeignKey {
 					name: "inference_attempts_run_fkey".into(),
 					columns: vec!["workspace_id".into(), "task_id".into(), "run_id".into()],
 					referenced_table: "task_runs".into(),
@@ -69,12 +92,12 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::ForeignKey {
 					name: "inference_attempts_connection_fkey".into(),
-					columns: vec!["workspace_id".into(), "connection_id".into()],
-					referenced_table: "workspace_connections".into(),
-					referenced_columns: vec!["workspace_id".into(), "id".into()],
+					columns: vec!["tenant_id".into(), "connection_id".into()],
+					referenced_table: "tenant_connections".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
 					on_delete: ForeignKeyAction::NoAction,
 					on_update: ForeignKeyAction::NoAction,
-					deferrable: None,
+					deferrable: Some(DeferrableOption::Deferred),
 				},
 				Constraint::Check {
 					name: "inference_attempts_outcome_check".into(),
@@ -117,6 +140,23 @@ pub(super) fn migration() -> Migration {
 		})
 		.add_operation(Operation::CreateNamedIndex {
 			table: "inference_attempts".into(),
+			name: "inference_attempts_tenant_spending".into(),
+			columns: vec![
+				"tenant_id".into(),
+				"created_at".into(),
+				"settled_nanocredits".into(),
+				"reserved_nanocredits".into(),
+			],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: None,
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "inference_attempts".into(),
 			name: "inference_attempts_run".into(),
 			columns: vec!["workspace_id".into(), "task_id".into(), "run_id".into()],
 			unique: false,
@@ -130,7 +170,7 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::CreateNamedIndex {
 			table: "inference_attempts".into(),
 			name: "inference_attempts_connection".into(),
-			columns: vec!["workspace_id".into(), "connection_id".into()],
+			columns: vec!["tenant_id".into(), "connection_id".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: Some("connection_id IS NOT NULL".into()),
@@ -163,6 +203,9 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_primary_key(true),
 				ColumnDefinition::new("workspace_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("tenant_id", FieldType::Uuid)
+					.with_not_null(true)
+					.with_default(Some("public.aidash_scope_tenant()".to_owned())),
 				ColumnDefinition::new("task_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("initiating_event_key", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("connection_id", FieldType::Uuid).with_not_null(true),
@@ -230,6 +273,15 @@ pub(super) fn migration() -> Migration {
 					deferrable: None,
 				},
 				Constraint::ForeignKey {
+					name: "external_operations_workspace_tenant_fkey".into(),
+					columns: vec!["tenant_id".into(), "workspace_id".into()],
+					referenced_table: "workspaces".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
+					on_delete: ForeignKeyAction::Cascade,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::ForeignKey {
 					name: "external_operations_dispatcher_fkey".into(),
 					columns: vec![
 						"workspace_id".into(),
@@ -244,12 +296,12 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::ForeignKey {
 					name: "external_operations_connection_fkey".into(),
-					columns: vec!["workspace_id".into(), "connection_id".into()],
-					referenced_table: "workspace_connections".into(),
-					referenced_columns: vec!["workspace_id".into(), "id".into()],
+					columns: vec!["tenant_id".into(), "connection_id".into()],
+					referenced_table: "tenant_connections".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
 					on_delete: ForeignKeyAction::NoAction,
 					on_update: ForeignKeyAction::NoAction,
-					deferrable: None,
+					deferrable: Some(DeferrableOption::Deferred),
 				},
 				Constraint::ForeignKey {
 					name: "external_operations_claim_fkey".into(),
@@ -325,7 +377,7 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::CreateNamedIndex {
 			table: "external_operations".into(),
 			name: "external_operations_connection".into(),
-			columns: vec!["workspace_id".into(), "connection_id".into()],
+			columns: vec!["tenant_id".into(), "connection_id".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: None,
@@ -391,6 +443,9 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_primary_key(true),
 				ColumnDefinition::new("workspace_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("tenant_id", FieldType::Uuid)
+					.with_not_null(true)
+					.with_default(Some("public.aidash_scope_tenant()".to_owned())),
 				ColumnDefinition::new("task_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("operation_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("run_id", FieldType::Uuid).with_not_null(true),
@@ -426,6 +481,15 @@ pub(super) fn migration() -> Migration {
 					deferrable: None,
 				},
 				Constraint::ForeignKey {
+					name: "tool_consents_workspace_tenant_fkey".into(),
+					columns: vec!["tenant_id".into(), "workspace_id".into()],
+					referenced_table: "workspaces".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
+					on_delete: ForeignKeyAction::Cascade,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::ForeignKey {
 					name: "tool_consents_operation_fkey".into(),
 					columns: vec![
 						"workspace_id".into(),
@@ -449,12 +513,12 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::ForeignKey {
 					name: "tool_consents_connection_fkey".into(),
-					columns: vec!["workspace_id".into(), "connection_id".into()],
-					referenced_table: "workspace_connections".into(),
-					referenced_columns: vec!["workspace_id".into(), "id".into()],
+					columns: vec!["tenant_id".into(), "connection_id".into()],
+					referenced_table: "tenant_connections".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
 					on_delete: ForeignKeyAction::NoAction,
 					on_update: ForeignKeyAction::NoAction,
-					deferrable: None,
+					deferrable: Some(DeferrableOption::Deferred),
 				},
 				Constraint::ForeignKey {
 					name: "tool_consents_decided_by_fkey".into(),
@@ -511,7 +575,7 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::CreateNamedIndex {
 			table: "tool_consents".into(),
 			name: "tool_consents_connection".into(),
-			columns: vec!["workspace_id".into(), "connection_id".into()],
+			columns: vec!["tenant_id".into(), "connection_id".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
 			where_clause: None,
@@ -598,6 +662,10 @@ pub(super) fn migration() -> Migration {
 			reverse_sql: Some(
 				include_str!("sql/backward/0004_effects_and_spending_guards.sql").into(),
 			),
+		})
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0004_tenant_month_spend.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0004_tenant_month_spend.sql").into()),
 		})
 		// Reinhardt has no operation for row security. The text is `policy::enable`.
 		.add_operation(Operation::RunSQL {

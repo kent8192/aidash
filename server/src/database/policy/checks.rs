@@ -3,8 +3,8 @@
 //! This file is test source, not part of the library, shared by `#[path]`
 //! like `classification/comparison.rs`: Community's unit tests run it on
 //! Community's migrations, and the Enterprise build's tests run it on theirs.
-use aidash_server::database::classification::{Classification, Table};
-use aidash_server::database::policy::{disable, enable};
+use aidash_server::database::classification::Table;
+use aidash_server::database::policy::{Policy, disable, enable};
 use regex::Regex;
 use reinhardt::db::migrations::{FilesystemSource, Migration, MigrationSource, Operation};
 use std::collections::BTreeSet;
@@ -27,16 +27,17 @@ pub fn statements(migration: &Migration) -> impl Iterator<Item = (&str, Option<&
 		})
 }
 
-/// The names of the Workspace-owned tables among `tables`.
-pub fn workspace_owned(tables: &[Table]) -> BTreeSet<&'static str> {
+/// The names of the tables among `tables` that a Tenant or a Workspace owns.
+fn owned(tables: &[Table]) -> BTreeSet<&'static str> {
 	tables
 		.iter()
-		.filter(|table| table.classification == Classification::WorkspaceOwned)
+		.filter(|table| Policy::of(table.classification).is_some())
 		.map(|table| table.name)
 		.collect()
 }
 
-/// The tables a forward policy statement enables, in statement order.
+/// The names of the tables a forward policy statement enables, in statement
+/// order.
 fn enabled(sql: &str) -> Vec<String> {
 	Regex::new(r"(?m)^ALTER TABLE public\.([a-z0-9_]+) ENABLE ROW LEVEL SECURITY;$")
 		.unwrap()
@@ -46,13 +47,13 @@ fn enabled(sql: &str) -> Vec<String> {
 }
 
 /// Every operation that touches row security is exactly the rendered template
-/// of the tables it names, forward and backward. Together the operations enable
-/// each of the `owned` tables once, in the migration that creates it, so no
-/// table is ever committed without its policy. Returns how many operations
-/// enable tables.
+/// of the tables it names, forward and backward, each with the policy of its
+/// classification in `tables`. Together the operations enable each owned table
+/// once, in the migration that creates it, so no table is ever committed without
+/// its policy. Returns how many operations enable tables.
 pub fn assert_policy_migrations_run_the_rendered_template(
 	migrations: &[Migration],
-	owned: &BTreeSet<&str>,
+	tables: &[Table],
 ) -> usize {
 	let mut covered = BTreeSet::new();
 	let mut policies = 0;
@@ -67,8 +68,8 @@ pub fn assert_policy_migrations_run_the_rendered_template(
 			})
 			.collect::<BTreeSet<_>>();
 		for (sql, reverse_sql) in statements(migration) {
-			let tables = enabled(sql);
-			if tables.is_empty() {
+			let names = enabled(sql);
+			if names.is_empty() {
 				assert!(
 					!sql.to_uppercase().contains("ROW LEVEL SECURITY")
 						&& !sql.to_uppercase().contains("CREATE POLICY"),
@@ -77,26 +78,39 @@ pub fn assert_policy_migrations_run_the_rendered_template(
 				continue;
 			}
 			policies += 1;
-			let names = tables.iter().map(String::as_str).collect::<Vec<_>>();
-			assert_eq!(sql, enable(&names), "{label} departs from the template");
+			let named = names
+				.iter()
+				.map(|name| {
+					*tables
+						.iter()
+						.find(|table| table.name == name)
+						.unwrap_or_else(|| panic!("{label} enables {name}, which is unclassified"))
+				})
+				.collect::<Vec<_>>();
+			assert_eq!(sql, enable(&named), "{label} departs from the template");
 			assert_eq!(
 				reverse_sql,
-				Some(disable(&names).as_str()),
+				Some(disable(&named).as_str()),
 				"{label} reversed departs from the template"
 			);
-			for table in &tables {
+			for table in named {
 				assert!(
-					created.contains(table.as_str()),
-					"{label} enables {table}, which another migration creates"
+					created.contains(table.name),
+					"{label} enables {}, which another migration creates",
+					table.name
 				);
-				assert!(covered.insert(table.clone()), "{table} is enabled twice");
+				assert!(
+					covered.insert(table.name),
+					"{} is enabled twice",
+					table.name
+				);
 			}
 		}
 	}
-	let expected: BTreeSet<String> = owned.iter().copied().map(str::to_owned).collect();
 	assert_eq!(
-		covered, expected,
-		"left: tables the policy migrations enable; right: Workspace-owned tables of the classification"
+		covered,
+		owned(tables),
+		"left: tables the policy migrations enable; right: owned tables of the classification"
 	);
 	policies
 }
@@ -125,17 +139,19 @@ pub fn without_function_bodies(text: &str) -> String {
 }
 
 /// A policy raises only when a statement scans a row, so a migration that
-/// writes Workspace-owned rows passes on an empty database and fails on an
-/// installation with data. Seed such rows from the server, inside a scope, or
-/// edit the table's definition.
+/// writes the rows of a Tenant or a Workspace passes on an empty database and
+/// fails on an installation with data. Seed such rows from the server, inside a
+/// scope, or edit the table's definition.
 ///
-/// Panics unless the migration directions in `migrations` that write `owned`
-/// rows are exactly `known`, written `app.name forward` or `app.name backward`.
-pub fn assert_no_migration_writes_workspace_owned_rows(
+/// Panics unless the migration directions in `migrations` that write rows of the
+/// owned tables among `tables` are exactly `known`, written `app.name forward` or
+/// `app.name backward`.
+pub fn assert_no_migration_writes_owned_rows(
 	migrations: &[Migration],
-	owned: &BTreeSet<&str>,
+	tables: &[Table],
 	known: &[&str],
 ) {
+	let owned = owned(tables);
 	let statement = Regex::new(
 		r#"(?i)\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?|MERGE\s+INTO|COPY)\s+(?:ONLY\s+)?(?:"?public"?\.)?"?([a-z_][a-z0-9_]*)"#,
 	)
@@ -163,6 +179,6 @@ pub fn assert_no_migration_writes_workspace_owned_rows(
 		.collect::<BTreeSet<_>>();
 	assert_eq!(
 		writers, known,
-		"left: migration directions that write Workspace-owned rows; right: the known writers"
+		"left: migration directions that write owned rows; right: the known writers"
 	);
 }

@@ -41,6 +41,9 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_primary_key(true),
 				ColumnDefinition::new("workspace_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("tenant_id", FieldType::Uuid)
+					.with_not_null(true)
+					.with_default(Some("public.aidash_scope_tenant()".to_owned())),
 				ColumnDefinition::new("script_tool_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("run_id", FieldType::Uuid).with_not_null(false),
 				ColumnDefinition::new("duty_id", FieldType::Uuid).with_not_null(false),
@@ -77,13 +80,22 @@ pub(super) fn migration() -> Migration {
 					deferrable: None,
 				},
 				Constraint::ForeignKey {
-					name: "script_calls_script_tool_fkey".into(),
-					columns: vec!["workspace_id".into(), "script_tool_id".into()],
-					referenced_table: "script_tools".into(),
-					referenced_columns: vec!["workspace_id".into(), "id".into()],
-					on_delete: ForeignKeyAction::NoAction,
+					name: "script_calls_workspace_tenant_fkey".into(),
+					columns: vec!["tenant_id".into(), "workspace_id".into()],
+					referenced_table: "workspaces".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
+					on_delete: ForeignKeyAction::Cascade,
 					on_update: ForeignKeyAction::NoAction,
 					deferrable: None,
+				},
+				Constraint::ForeignKey {
+					name: "script_calls_script_tool_fkey".into(),
+					columns: vec!["tenant_id".into(), "script_tool_id".into()],
+					referenced_table: "tenant_script_tools".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
+					on_delete: ForeignKeyAction::NoAction,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: Some(DeferrableOption::Deferred),
 				},
 				Constraint::ForeignKey {
 					name: "script_calls_run_fkey".into(),
@@ -156,7 +168,7 @@ pub(super) fn migration() -> Migration {
 			table: "script_calls".into(),
 			name: "script_calls_script_tool".into(),
 			columns: vec![
-				"workspace_id".into(),
+				"tenant_id".into(),
 				"script_tool_id".into(),
 				"started_at".into(),
 			],

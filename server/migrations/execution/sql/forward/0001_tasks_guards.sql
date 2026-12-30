@@ -34,6 +34,10 @@ CREATE TRIGGER task_runs_keep_their_agent BEFORE UPDATE ON public.task_runs
     )
     EXECUTE FUNCTION public.aidash_refuse_change('replacing an Agent starts a new Run');
 
+CREATE TRIGGER task_specialists_versions_are_immutable BEFORE UPDATE ON public.task_specialists
+    FOR EACH ROW WHEN (NEW.* IS DISTINCT FROM OLD.*)
+    EXECUTE FUNCTION public.aidash_refuse_change('an Agent version never changes; a change is a new version');
+
 -- Every write and Egress grant is checked against the generation, so a new holder
 -- without a new generation would leave the previous one able to act (ADR 0284).
 CREATE TRIGGER task_runs_leases_advance_the_generation BEFORE UPDATE ON public.task_runs

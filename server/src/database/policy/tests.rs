@@ -1,13 +1,13 @@
-use crate::database::classification::TABLES;
+use super::{disable, enable};
+use crate::database::classification::{Classification::GlobalIdentityOrSystem, TABLES, table};
 use reinhardt::db::migrations::Migration;
 use std::path::Path;
 
 #[path = "checks.rs"]
 mod checks;
 use checks::{
-	assert_no_migration_writes_workspace_owned_rows,
-	assert_policy_migrations_run_the_rendered_template, statements, without_function_bodies,
-	workspace_owned,
+	assert_no_migration_writes_owned_rows, assert_policy_migrations_run_the_rendered_template,
+	statements, without_function_bodies,
 };
 
 /// Every Community migration as the Reinhardt filesystem source loads it.
@@ -20,20 +20,25 @@ async fn migrations() -> Vec<Migration> {
 async fn every_policy_migration_runs_the_rendered_template() {
 	// Arrange
 	let migrations = migrations().await;
-	// Act + Assert: every owned table, and nothing else, has its policy from
-	// the migration that creates it.
-	let policies =
-		assert_policy_migrations_run_the_rendered_template(&migrations, &workspace_owned(TABLES));
+	// Act + Assert: every owned table, and nothing else, has the policy of its
+	// tier from the migration that creates it.
+	let policies = assert_policy_migrations_run_the_rendered_template(&migrations, TABLES);
 	assert!(policies > 0);
+}
+
+#[test]
+fn a_global_table_renders_no_policy() {
+	let global = [table("app", "wide", GlobalIdentityOrSystem)];
+	assert_eq!((enable(&global), disable(&global)), Default::default());
 }
 
 #[rstest::rstest]
 #[tokio::test]
-async fn no_migration_writes_workspace_owned_rows_under_their_policy() {
+async fn no_migration_writes_owned_rows_under_their_policy() {
 	// Arrange
 	let migrations = migrations().await;
 	// Act + Assert
-	assert_no_migration_writes_workspace_owned_rows(&migrations, &workspace_owned(TABLES), &[]);
+	assert_no_migration_writes_owned_rows(&migrations, TABLES, &[]);
 }
 
 #[rstest::rstest]

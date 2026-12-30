@@ -87,7 +87,7 @@ impl Pool {
 			.expect("the rival's task")
 	}
 	/// A second SQLx pool on the same database for test fixtures that seed or
-	/// inspect rows of every Workspace directly. See
+	/// inspect rows of every Tenant directly. See
 	/// [`super::scope::test_fixture_driver`].
 	#[cfg(debug_assertions)]
 	#[allow(clippy::disallowed_methods)] // The fixture pool itself is test-only.
@@ -109,11 +109,12 @@ impl Pool {
 		work: Make,
 	) -> impl Future<Output = F::Output> + use<F, Make> {
 		let fair = self.fair.clone();
-		let workspace = scope.workspace();
+		// Work on a Tenant's own rows takes a share beside its Workspaces.
+		let holder = scope.workspace().or(scope.tenant());
 		let work = Box::pin(work());
 		async move {
 			match fair {
-				Some(fair) => fair.operation(workspace, work).await,
+				Some(fair) => fair.operation(holder, work).await,
 				None => work.await,
 			}
 		}

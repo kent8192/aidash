@@ -317,10 +317,12 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 /// and a resource without a table orders nothing.
 #[test]
 fn every_classified_table_has_one_lock_resource() {
+	// Community's list does not name the tables of the Enterprise build.
+	const ENTERPRISE: [&str; 2] = ["tenant_billing", "workspace_billing"];
 	let ranked: BTreeSet<_> = LockResource::ALL
 		.iter()
 		.map(|resource| resource.name())
-		.filter(|name| !name.starts_with('@') && *name != "workspace_billing")
+		.filter(|name| !name.starts_with('@') && !ENTERPRISE.contains(name))
 		.collect();
 	let classified: BTreeSet<_> = TABLES
 		.iter()
@@ -329,7 +331,9 @@ fn every_classified_table_has_one_lock_resource() {
 		.filter(|name| *name != "reinhardt_migrations")
 		.collect();
 	assert_eq!(ranked, classified);
-	assert!(LockResource::from_table("workspace_billing").is_some());
+	for table in ENTERPRISE {
+		assert!(LockResource::from_table(table).is_some(), "{table}");
+	}
 }
 
 /// Inserting a child locks its parent, so work that takes the rows in rank order
@@ -344,7 +348,7 @@ async fn a_parent_is_ranked_before_its_children(#[future] database: DatabaseFixt
 		("external_operations", "tool_consents"),
 		("tasks", "completion_candidates"),
 		("tasks", "task_goal_revisions"),
-		("workspaces", "workspace_members"),
+		("tenants", "tenant_members"),
 	];
 	let db = database.await;
 	let references: Vec<(String, String)> = native::query_as(
@@ -372,23 +376,40 @@ async fn a_parent_is_ranked_before_its_children(#[future] database: DatabaseFixt
 fn reviewed_wait_paths_increase_strictly() {
 	use LockResource::*;
 	let paths: &[&[LockResource]] = &[
-		// Signing in, which creates a person and their Personal Workspace.
-		&[Identities, Workspaces, WorkspaceMembers],
-		// Accepting an invitation adds the member, then uses the invitation up.
+		// Signing in, which creates a person, their Personal Tenant and a Workspace.
+		&[Identities, Tenants, Workspaces, TenantMembers],
+		// Accepting an invitation adds the member, opens the Restricted Workspaces it
+		// names and uses it up.
 		&[
 			Identities,
+			Tenants,
 			Workspaces,
+			TenantMembers,
 			WorkspaceMembers,
-			WorkspaceInvitations,
+			TenantInvitations,
 		],
 		// Removing a member stops their Duties and their Tasks.
-		&[WorkspaceMembers, Duties, Tasks, TaskRuns],
+		&[TenantMembers, WorkspaceMembers, Duties, Tasks, TaskRuns],
 		// Replacing a secret, and the connection that uses it.
 		&[
 			CredentialStoreResources,
 			CredentialStoreVersions,
-			WorkspaceConnections,
+			TenantConnections,
 		],
+		// The Configurator changes the Registry and reports what it did.
+		&[
+			ConfiguratorSessions,
+			TenantConnections,
+			TenantModels,
+			TenantSkills,
+			TenantScriptTools,
+			TenantAgents,
+			TenantPlugins,
+			ConfiguratorMessages,
+		],
+		// A model call is counted against the budget of the Tenant, then the
+		// Workspace's, then the Task's.
+		&[Tenants, Workspaces, Tasks, TaskRuns, InferenceAttempts],
 		// A due Duty or a delivered event starts a Task.
 		&[Duties, DutyEvents, Tasks, TaskGoalRevisions, TaskRuns],
 		// A person changes a Task's goal while its Runs work.
@@ -430,9 +451,18 @@ fn reviewed_wait_paths_increase_strictly() {
 			ExternalOperations,
 			ToolConsents,
 		],
-		&[TaskRuns, InferenceAttempts, EgressGrants],
+		&[TaskRuns, InferenceAttempts, EgressGrants, RunActivities],
+		// A Run defines a specialist for its Task and asks for its help.
+		&[Tasks, TaskRuns, TaskSpecialists, TaskHelpRequests],
 		// A Run saves what outlives its Task.
-		&[Tasks, TaskRuns, Artifacts, Plugins, PluginData],
+		&[
+			Tasks,
+			TaskRuns,
+			Artifacts,
+			TenantAgents,
+			TenantPlugins,
+			PluginData,
+		],
 		&[Tasks, TaskRuns, Artifacts, WorkspaceFiles, MemoryNotes],
 		&[
 			Tasks,
