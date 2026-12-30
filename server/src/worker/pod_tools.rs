@@ -414,6 +414,19 @@ struct RunPluginAccess {
 	auth: RunAuthority,
 	plugin_id: PluginId,
 	runner: crate::registry::Runner,
+	ensured: tokio::sync::Mutex<Option<(Uuid, std::num::NonZeroU64)>>,
+}
+
+fn pod_ensure_target(
+	ensured: Option<(Uuid, std::num::NonZeroU64)>,
+	lease: &PodLease,
+	action: &PluginAction<'_>,
+) -> Option<(Uuid, std::num::NonZeroU64)> {
+	if matches!(action, PluginAction::Stop(_)) {
+		return None;
+	}
+	let target = (lease.pod_id, lease.pod_generation);
+	(ensured != Some(target)).then_some(target)
 }
 
 #[async_trait]
@@ -454,10 +467,12 @@ impl PluginAccess for RunPluginAccess {
 		{
 			return Err(denied());
 		}
-		if matches!(action, PluginAction::Start(_)) {
+		let mut ensured = self.ensured.lock().await;
+		if let Some(target) = pod_ensure_target(*ensured, &lease, &action) {
 			self.runner
 				.ensure_pod(&self.store, outside, &lease, 4)
 				.await?;
+			*ensured = Some(target);
 		}
 		Ok((lease, None))
 	}
@@ -545,6 +560,7 @@ async fn sessions_for(
 			auth,
 			plugin_id,
 			runner,
+			ensured: tokio::sync::Mutex::new(None),
 		}),
 	)?);
 	let created = Arc::new(StdioSessions::bind(scope, host));
@@ -662,4 +678,55 @@ pub(super) async fn call_plugin_mcp_tool(
 		}
 	}
 	Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::ids::{ExecutionGeneration, RunId, TaskId, WorkspaceId};
+	use chrono::Utc;
+	use std::num::NonZeroU64;
+
+	fn sample_lease(generation: i64) -> PodLease {
+		let auth = RunAuthority {
+			workspace_id: WorkspaceId::from(Uuid::from_u128(1)),
+			task_id: TaskId::from(Uuid::from_u128(2)),
+			run_id: RunId::from(Uuid::from_u128(3)),
+			generation: ExecutionGeneration::try_from(generation).unwrap(),
+		};
+		crate::registry::pod_lease_at(SessionScope::Run(auth), Utc::now())
+	}
+
+	#[test]
+	fn pod_ensure_runs_before_plugin_file_upload_and_re_ensures_only_on_new_generation() {
+		let gen1 = sample_lease(1);
+		let expected_gen1 = (gen1.pod_id, NonZeroU64::new(1).unwrap());
+		assert_eq!(
+			pod_ensure_target(None, &gen1, &PluginAction::Check),
+			Some(expected_gen1)
+		);
+		assert_eq!(
+			pod_ensure_target(Some(expected_gen1), &gen1, &PluginAction::Check),
+			None
+		);
+		assert_eq!(
+			pod_ensure_target(
+				Some(expected_gen1),
+				&gen1,
+				&PluginAction::Start(Uuid::from_u128(9))
+			),
+			None
+		);
+		assert_eq!(
+			pod_ensure_target(None, &gen1, &PluginAction::Stop(Uuid::from_u128(9))),
+			None
+		);
+
+		let gen2 = sample_lease(2);
+		let expected_gen2 = (gen2.pod_id, NonZeroU64::new(2).unwrap());
+		assert_eq!(
+			pod_ensure_target(Some(expected_gen1), &gen2, &PluginAction::Check),
+			Some(expected_gen2)
+		);
+	}
 }
