@@ -1533,7 +1533,8 @@ mod tests {
 				.await
 		});
 		tokio::time::timeout(Duration::from_secs(2), async {
-			while calls.load(Ordering::Acquire) < 5 {
+			// Renewals go on while the first lease still loads the journal.
+			while calls.load(Ordering::Acquire) < 5 || !controller.is_serving_active() {
 				tokio::time::sleep(Duration::from_millis(10)).await;
 			}
 		})
