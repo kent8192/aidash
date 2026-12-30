@@ -186,7 +186,7 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		),
 		spec(
 			"artifact_publish",
-			"Publish content, content_base64 or a private path as an immutable Artifact.",
+			"Publish content, content_base64 or a private path as an immutable Artifact. Optional completed_range uses {unit, from, through}; optional files_manifest items require {path, sha256, size_bytes}.",
 			"name path? content? content_base64? media_type? artifact_id? input_version? completed_range?:object files_manifest?:array claim?:object",
 		),
 		spec(
@@ -242,6 +242,9 @@ fn map_tool_error(error: Error, recovering: bool) -> Result<ToolOutcome> {
 				None => CandidateRefusal::NothingToReplace,
 			})
 		}
+		Error::Json(error) => AgentResult::rejected(&ArgumentRefusal::NotDecoded {
+			words: error.to_string(),
+		}),
 		Error::Domain(aidash_domain::Error::Invalid(words))
 		| Error::Invalid(words)
 		| Error::Unprocessable(words)
@@ -970,6 +973,19 @@ mod tests {
 		};
 		assert_eq!(missing.status(), AgentStatus::Rejected);
 		assert_eq!(missing.repeat_code().map(|c| c.as_str()), Some("not_found"));
+
+		let ToolOutcome::Returned(bad_json) = map_tool_error(
+			Error::Json(serde_json::from_str::<serde_json::Value>("{").unwrap_err()),
+			false,
+		)
+		.unwrap() else {
+			panic!("expected returned rejection for malformed json");
+		};
+		assert_eq!(bad_json.status(), AgentStatus::Rejected);
+		assert_eq!(
+			bad_json.repeat_code().map(|c| c.as_str()),
+			Some("arguments_not_decoded")
+		);
 
 		let revoked = map_tool_error(
 			Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged),
