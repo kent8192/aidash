@@ -16,8 +16,8 @@ use tokio::{
 use zeroize::Zeroizing;
 
 const LIFETIME: Duration = Duration::from_secs(300);
-const CANCELLED: &str = "Plan authorization cancelled";
-const TIMED_OUT: &str = "Plan authorization timed out. Please retry.";
+const CANCELLED: &str = "ChatGPT Plan authorization was cancelled.";
+const TIMED_OUT: &str = "ChatGPT Plan authorization timed out. Please try again.";
 
 #[derive(Serialize)]
 pub struct Listening {
@@ -41,10 +41,10 @@ impl Relay {
 	pub async fn listen(&self) -> Result<Listening, String> {
 		let listener = TcpListener::bind("127.0.0.1:0")
 			.await
-			.map_err(|_| "Cannot bind the Plan callback listener")?;
+			.map_err(|_| "Failed to start local callback listener for ChatGPT Plan.")?;
 		let port = listener
 			.local_addr()
-			.map_err(|_| "Cannot read Plan callback address")?
+			.map_err(|_| "Unable to determine local callback address for ChatGPT Plan.")?
 			.port();
 		let id = uuid::Uuid::new_v4().to_string();
 		let deadline = Instant::now() + LIFETIME;
@@ -52,7 +52,7 @@ impl Relay {
 		{
 			let mut entries = self.entries.lock().unwrap();
 			if entries.len() >= 4 {
-				return Err("Cancel an existing Plan authorization before starting another".into());
+				return Err("A ChatGPT Plan authorization is already in progress. Cancel it before starting a new one.".into());
 			}
 			entries.insert(
 				id.clone(),
@@ -93,7 +93,7 @@ impl Relay {
 		let listener = entry
 			.listener
 			.take()
-			.ok_or("Plan authorization already waiting")?;
+			.ok_or("Already waiting for a ChatGPT Plan authorization callback.")?;
 		Ok(Waiting {
 			relay: self.clone(),
 			id: id.into(),
@@ -150,7 +150,7 @@ fn client_id(value: &str) -> bool {
 
 impl Authorization {
 	fn parse(value: &str, port: u16) -> Result<Self, String> {
-		let invalid = || "Invalid OpenAI Plan authorization URL for this listener".to_string();
+		let invalid = || "OpenAI Plan authorization URL doesn't match this listener.".to_string();
 		if value.len() > 16384 || value.chars().any(char::is_control) {
 			return Err(invalid());
 		}
@@ -288,13 +288,13 @@ impl Waiting {
 async fn receive(listener: &TcpListener, authorization: &Authorization) -> Result<String, String> {
 	let address = listener
 		.local_addr()
-		.map_err(|_| "Cannot read Plan callback address")?
+		.map_err(|_| "Unable to determine local callback address for ChatGPT Plan.")?
 		.to_string();
 	loop {
 		let (mut socket, _) = listener
 			.accept()
 			.await
-			.map_err(|_| "Cannot receive Plan callback")?;
+			.map_err(|_| "Failed to receive ChatGPT Plan authorization callback.")?;
 		let exchange = async {
 			let mut data = Zeroizing::new(Vec::new());
 			let mut chunk = [0; 1024];
