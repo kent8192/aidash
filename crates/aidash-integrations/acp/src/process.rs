@@ -2,6 +2,7 @@
 //! The caller provisions the mounts, network rules, and process containment.
 
 use std::{
+	collections::HashSet,
 	ffi::OsString,
 	io,
 	net::SocketAddr,
@@ -14,45 +15,19 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, time::Instant};
 
-pub use crate::GatewayConfig;
 use crate::{
-	AuthenticationMethod, CancellationToken, ExternalAgentRecord, Outcome, PermissionBroker,
-	Request, StopReason, TurnError, TurnEvent, capture::CapturedHistory, exchange_with_permissions,
+	AuthenticationMethod, CancellationToken, ExternalAgentRecord, McpServer, Observation, Outcome,
+	PermissionBroker, Provisions, Recorder, Request, SkippedServer, StopReason, TurnError,
+	TurnEvent, UpdateSource, capture::CapturedHistory, exchange_with,
 };
+pub use crate::{GatewayConfig, harness::Harness};
+use agent_client_protocol::v1::schema::ToolCallId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Harness {
-	ClaudeCode,
-	Codex,
-	Antigravity,
-}
+/// Where the image keeps the programs an adapter and a Plugin may start.
+pub(crate) const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
-impl Harness {
-	fn as_str(self) -> &'static str {
-		match self {
-			Self::ClaudeCode => "claude_code",
-			Self::Codex => "codex",
-			Self::Antigravity => "antigravity",
-		}
-	}
-
-	fn account_method(self) -> &'static str {
-		match self {
-			Self::ClaudeCode => "claude-ai-login",
-			Self::Codex => "chat-gpt",
-			Self::Antigravity => "oauth-personal",
-		}
-	}
-
-	fn command(self) -> (&'static str, &'static [&'static str]) {
-		match self {
-			Self::ClaudeCode => ("claude-agent-acp", &[]),
-			Self::Codex => ("codex-acp", &[]),
-			Self::Antigravity => ("agy", &["acp"]),
-		}
-	}
-}
+/// The longest closing message kept for [`Report::final_text`].
+const MAX_FINAL_TEXT: usize = 128 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,7 +55,7 @@ impl Job {
 	}
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobRequest {
 	InspectAuthentication,
@@ -118,8 +93,9 @@ impl JobRequest {
 	}
 }
 
+/// What became of a job.
 #[derive(Serialize)]
-pub struct Reply {
+pub struct Report {
 	#[serde(flatten)]
 	pub outcome: JobOutcome,
 	pub session: Option<String>,
@@ -128,6 +104,15 @@ pub struct Reply {
 	pub model: Option<String>,
 	pub prompt_queued: bool,
 	pub authentication_methods: Vec<AuthenticationMethod>,
+	/// What the agent said after its last tool call, cut at 128 KiB.
+	pub final_text: Option<String>,
+}
+
+/// A report with the records of the exchange.
+#[derive(Serialize)]
+pub struct Reply {
+	#[serde(flatten)]
+	pub report: Report,
 	pub records: Vec<ExternalAgentRecord>,
 	pub history_truncated: bool,
 }
@@ -186,6 +171,8 @@ struct Progress {
 	model: Option<String>,
 	prompt_queued: bool,
 	authentication_methods: Vec<AuthenticationMethod>,
+	tool_calls: HashSet<ToolCallId>,
+	final_text: String,
 }
 
 impl Progress {
@@ -201,7 +188,42 @@ impl Progress {
 			}
 			TurnEvent::ModelReported(model) => self.model = Some(model.0.to_string()),
 			TurnEvent::PromptQueued => self.prompt_queued = true,
+			TurnEvent::Update {
+				source: UpdateSource::Live,
+				update,
+			} => self.follow(update),
 			_ => {}
+		}
+	}
+
+	/// Keep what the agent says until it starts another tool call.
+	fn follow(&mut self, update: Observation) {
+		match update {
+			Observation::Message(text) => {
+				let room = MAX_FINAL_TEXT.saturating_sub(self.final_text.len());
+				self.final_text
+					.push_str(&text[..text.floor_char_boundary(room)]);
+			}
+			Observation::Tool { id, .. } => {
+				if self.tool_calls.insert(id) {
+					self.final_text.clear();
+				}
+			}
+			_ => {}
+		}
+	}
+
+	fn report(&mut self, result: Result<Outcome, TurnError>) -> Report {
+		let progress = std::mem::take(self);
+		Report {
+			outcome: result.into(),
+			session: progress.session,
+			agent_name: progress.agent_name,
+			agent_version: progress.agent_version,
+			model: progress.model,
+			prompt_queued: progress.prompt_queued,
+			authentication_methods: progress.authentication_methods,
+			final_text: Some(progress.final_text).filter(|text| !text.is_empty()),
 		}
 	}
 }
@@ -240,6 +262,18 @@ pub enum ProcessError {
 	Launch(#[source] io::Error),
 }
 
+/// What the host adds to a job.
+#[derive(Default)]
+pub struct Host {
+	/// Answers permission requests. Without a broker every one is rejected.
+	pub permissions: Option<Arc<dyn PermissionBroker>>,
+	pub mcp_servers: Vec<McpServer>,
+	/// Servers the host left out. The turn records each one.
+	pub skipped_servers: Vec<SkippedServer>,
+	/// Numbers the records. A clone lets the host add its own.
+	pub records: Recorder,
+}
+
 /// Launch the chosen adapter with the mounted profile and no inherited
 /// credentials. The supervisor owns the complete process tree.
 pub async fn run(
@@ -260,8 +294,8 @@ pub async fn run_observed(
 	run_with_permissions(mounts, job, cancel, accepted, None).await
 }
 
-/// As [`run_observed`], asking `permissions` about each permission request of
-/// the root session. Without one, every request is rejected.
+/// As [`run_observed`], asking `permissions` about each permission request.
+/// Without one, every request is rejected.
 pub async fn run_with_permissions(
 	mounts: Mounts<'_>,
 	job: Job,
@@ -269,6 +303,36 @@ pub async fn run_with_permissions(
 	accepted: impl Fn(&ExternalAgentRecord) + Send + Sync + 'static,
 	permissions: Option<Arc<dyn PermissionBroker>>,
 ) -> Result<Reply, ProcessError> {
+	let recovering_history = matches!(job.request, JobRequest::RecoverHistory { .. });
+	let history = Arc::new(CapturedHistory::default());
+	let captured = Arc::clone(&history);
+	let host = Host {
+		permissions,
+		..Host::default()
+	};
+	let report = run_streaming(mounts, job, cancel, host, move |record| {
+		captured.capture(record, &accepted);
+	})
+	.await?;
+	let (records, too_large) = history.take();
+	let cut_short = recovering_history
+		&& matches!(report.outcome, JobOutcome::Failed { .. })
+		&& !records.is_empty();
+	Ok(Reply {
+		report,
+		records,
+		history_truncated: too_large || cut_short,
+	})
+}
+
+/// Run the job and hand on every record as it happens, keeping none.
+pub async fn run_streaming(
+	mounts: Mounts<'_>,
+	job: Job,
+	cancel: CancellationToken,
+	host: Host,
+	stream: impl Fn(ExternalAgentRecord) + Send + Sync + 'static,
+) -> Result<Report, ProcessError> {
 	if !matches!(job.timeout_seconds, 1..=3_600) {
 		return Err(ProcessError::InvalidDeadline);
 	}
@@ -290,17 +354,15 @@ pub async fn run_with_permissions(
 		std::fs::create_dir_all(session_dir.join("state")).map_err(ProcessError::Launch)?;
 		std::fs::create_dir_all(session_dir.join("cache")).map_err(ProcessError::Launch)?;
 	}
-	let history = Arc::new(CapturedHistory::default());
 	let mut progress = Progress::default();
 	if let JobRequest::RecoverHistory { session } = &job.request {
 		progress.session = Some(session.clone());
 	}
-	let recovering_history = progress.session.is_some();
 	let progress = Arc::new(Mutex::new(progress));
 	let timeout = Duration::from_secs(job.timeout_seconds);
 	let deadline = Instant::now() + timeout;
-	let gateway_rejected = job.gateway.is_some()
-		&& (job.harness != Harness::ClaudeCode || matches!(job.request, JobRequest::Authenticate));
+	// The gateway replaces the person's account, so there is nothing to sign in to.
+	let gateway_rejected = job.gateway.is_some() && matches!(job.request, JobRequest::Authenticate);
 	let requires_login = !cancel.is_cancelled()
 		&& !gateway_rejected
 		&& job.gateway.is_none()
@@ -333,12 +395,17 @@ pub async fn run_with_permissions(
 		)
 		.await?
 	} else {
-		let (program, default_args) = job.harness.command();
-		let args: &[&str] = if job.harness == Harness::ClaudeCode && job.gateway.is_some() {
-			&["--hide-claude-auth"]
-		} else {
-			default_args
-		};
+		let (program, args) = job.harness.command(job.gateway.is_some());
+		let asks = host.permissions.is_some();
+		let environment = asks
+			.then(|| job.harness.asking_environment())
+			.flatten()
+			.into_iter()
+			.chain(
+				job.gateway
+					.iter()
+					.flat_map(|gateway| job.harness.gateway_environment(gateway)),
+			);
 		let auth = match job.request {
 			JobRequest::Authenticate => mounts
 				.authentication_challenge_file
@@ -356,6 +423,7 @@ pub async fn run_with_permissions(
 			gateway_host.as_deref(),
 		)
 		.args(args)
+		.envs(environment)
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::null())
@@ -364,28 +432,26 @@ pub async fn run_with_permissions(
 		.map_err(ProcessError::Launch)?;
 		let stdin = child.stdin.take().expect("piped adapter stdin");
 		let stdout = child.stdout.take().expect("piped adapter stdout");
-		let observed_history = Arc::clone(&history);
-		let observed_progress = Arc::clone(&progress);
-		let result = exchange_with_permissions(
+		let observed = Arc::clone(&progress);
+		let provisions = Provisions {
+			cwd: work,
+			gateway: job.gateway,
+			mode: asks.then(|| job.harness.asking_mode()),
+			permissions: host.permissions,
+			mcp_servers: host.mcp_servers,
+			skipped_servers: host.skipped_servers,
+			records: host.records,
+		};
+		let result = exchange_with(
 			stdin,
 			stdout,
-			work,
 			job.request.into_request(job.harness),
-			job.gateway,
-			permissions,
+			provisions,
 			deadline.saturating_duration_since(Instant::now()),
 			cancel,
-			move |event| {
-				observed_history.observe(
-					event,
-					|event| {
-						observed_progress
-							.lock()
-							.expect("ACP job progress")
-							.observe(event);
-					},
-					&accepted,
-				);
+			move |event| match event {
+				TurnEvent::ExternalAgent(record) => stream(record),
+				event => observed.lock().expect("ACP job progress").observe(event),
 			},
 		)
 		.await;
@@ -396,20 +462,7 @@ pub async fn run_with_permissions(
 		result
 	};
 	let mut progress = progress.lock().expect("ACP job progress");
-	let (records, history_truncated) = history.take();
-	let history_truncated =
-		history_truncated || recovering_history && result.is_err() && !records.is_empty();
-	Ok(Reply {
-		outcome: result.into(),
-		session: progress.session.take(),
-		agent_name: progress.agent_name.take(),
-		agent_version: progress.agent_version.take(),
-		model: progress.model.take(),
-		prompt_queued: progress.prompt_queued,
-		authentication_methods: std::mem::take(&mut progress.authentication_methods),
-		records,
-		history_truncated,
-	})
+	Ok(progress.report(result))
 }
 
 /// The Claude adapter can accept session/new before discovering that it
@@ -427,7 +480,7 @@ async fn claude_login_required(
 		logged_in: bool,
 	}
 
-	let (program, _) = Harness::ClaudeCode.command();
+	let (program, _) = Harness::ClaudeCode.command(false);
 	let mut status = command(adapters, profile, profile, None, program, None, proxy, None);
 	status
 		.args(["--cli", "auth", "status", "--json"])
@@ -458,7 +511,7 @@ async fn claude_account_login(
 	let Some(challenge_file) = challenge_file else {
 		return Ok(Err(TurnError::InteractiveAuthenticationRequired));
 	};
-	let (program, _) = Harness::ClaudeCode.command();
+	let (program, _) = Harness::ClaudeCode.command(false);
 	let mut child = command(
 		adapters,
 		profile,
@@ -544,7 +597,8 @@ fn command(
 		}
 	}
 	path.push(adapters.as_os_str());
-	path.push(":/usr/local/bin:/usr/bin:/bin");
+	path.push(":");
+	path.push(SYSTEM_PATH);
 	command.env("PATH", path);
 	command
 }

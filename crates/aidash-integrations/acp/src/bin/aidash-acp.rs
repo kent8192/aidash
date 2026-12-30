@@ -4,7 +4,6 @@ use std::{
 	env,
 	error::Error,
 	io::{self, BufRead, Read, Write},
-	net::SocketAddr,
 	path::PathBuf,
 	sync::Arc,
 	time::Instant,
@@ -18,12 +17,20 @@ use aidash_acp::{
 
 #[path = "helpers/archive.rs"]
 mod archive;
+#[path = "helpers/bridge.rs"]
+mod bridge;
+#[path = "helpers/client.rs"]
+mod client;
 #[path = "helpers/control.rs"]
 mod control;
 #[path = "helpers/files.rs"]
 mod files;
+#[path = "helpers/pod.rs"]
+mod pod;
 #[path = "helpers/sign_in.rs"]
 mod sign_in;
+#[path = "helpers/storage.rs"]
+mod storage;
 
 const MAX_INPUT_BYTES: u64 = 1024 * 1024;
 
@@ -56,10 +63,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 				println!("{}", serde_json::to_string(&manifest)?);
 				return Ok(());
 			}
-			Some("control") if args.len() == 1 => {
-				control::run().await?;
-				return Ok(());
-			}
+			Some("control") if args.len() == 1 => return control::run().await,
+			Some("mcp-bridge") if args.len() == 1 => return bridge::run().await,
 			Some("files") => {
 				if files::run(&args[1..]).is_err() {
 					eprintln!("External Agent file transfer failed");
@@ -102,23 +107,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
 			}
 		})
 		.transpose()?;
-	let proxy = env::var_os("AIDASH_ACP_HTTPS_PROXY")
-		.map(|value| {
-			value
-				.to_str()
-				.and_then(|value| value.strip_prefix("http://"))
-				.and_then(|address| address.parse::<SocketAddr>().ok())
-				.filter(|address| address.port() != 0)
-				.ok_or("invalid ACP HTTPS proxy")
-		})
-		.transpose()?;
 	let mounts = Mounts {
 		adapters: &adapters,
 		profile: &profile,
 		work: &work,
 		session: session_dir.as_deref(),
 		authentication_challenge_file: authentication_challenge_file.as_deref(),
-		proxy,
+		proxy: pod::proxy()?,
 	};
 	// The job is the first line of stdin (or all of it, up to end of input). The
 	// Runner keeps stdin open for a prompt job and writes permission answers on
@@ -175,17 +170,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 		},
 		permissions,
 	);
-	#[cfg(unix)]
-	let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-	let stopped = async {
-		#[cfg(unix)]
-		tokio::select! {
-			_ = tokio::signal::ctrl_c() => {},
-			_ = terminate.recv() => {},
-		}
-		#[cfg(not(unix))]
-		let _ = tokio::signal::ctrl_c().await;
-	};
+	let stopped = pod::termination()?;
 	tokio::pin!(run);
 	let reply = tokio::select! {
 		result = &mut run => result?,

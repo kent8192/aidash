@@ -1,0 +1,9 @@
+[
+  "message_read",
+  "message_search",
+  "file_search",
+  "file_import",
+  "file_read",
+  "memory_lookup",
+  "plugin_check"
+]

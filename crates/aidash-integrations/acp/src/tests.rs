@@ -6,8 +6,9 @@ use tokio::io::{
 };
 
 use super::{
-	CancellationToken, Observation, Outcome, PermissionDecision, RecordSource, Request, StopReason,
-	ToolCallStatus, TurnError, TurnEvent, UpdateSource, exchange, exchange_with_permissions,
+	CancellationToken, McpServer, McpServerHttp, McpServerSse, McpServerStdio, Observation,
+	Outcome, PermissionDecision, PermissionQuery, Provisions, RecordSource, Request, SkippedServer,
+	StopReason, ToolCallStatus, TurnError, TurnEvent, UpdateSource, exchange, exchange_with,
 };
 
 fn new_prompt() -> Request {
@@ -813,15 +814,19 @@ async fn reports_real_acp_records_to_the_task_execution_endpoint() {
 	saved.unwrap();
 }
 
-struct FixedBroker(
-	PermissionDecision,
-	std::sync::Mutex<Vec<crate::PermissionQuery>>,
-);
+fn in_work() -> Provisions {
+	Provisions {
+		cwd: PathBuf::from("/work"),
+		..Provisions::default()
+	}
+}
+
+struct FixedBroker(PermissionDecision, std::sync::Mutex<Vec<PermissionQuery>>);
 
 impl crate::PermissionBroker for FixedBroker {
 	fn decide(
 		&self,
-		query: crate::PermissionQuery,
+		query: PermissionQuery,
 	) -> std::pin::Pin<Box<dyn std::future::Future<Output = PermissionDecision> + Send + '_>> {
 		self.1.lock().unwrap().push(query);
 		Box::pin(async move { self.0 })
@@ -837,13 +842,14 @@ async fn permission_outcome(
 ) -> Value {
 	let (client, agent) = tokio::io::duplex(8192);
 	let (stdout, stdin) = split(client);
-	let requester = exchange_with_permissions(
+	let requester = exchange_with(
 		stdin,
 		stdout,
-		PathBuf::from("/work"),
 		new_prompt(),
-		None,
-		broker,
+		Provisions {
+			permissions: broker,
+			..in_work()
+		},
 		Duration::from_secs(5),
 		CancellationToken::new(),
 		|_| {},
@@ -893,12 +899,322 @@ async fn an_allow_decision_selects_the_allow_once_option_and_sees_the_request() 
 	let asked = broker.1.lock().unwrap().clone();
 	assert_eq!(
 		asked,
-		vec![crate::PermissionQuery {
+		vec![PermissionQuery {
 			kind: Some("execute".into()),
 			title: Some("cargo build".into()),
+			name: None,
 			locations: vec!["/work/Cargo.toml".into()],
+			input: Some(json!({"secret": "hidden"})),
 		}]
 	);
+}
+
+#[tokio::test]
+async fn a_request_that_names_only_the_call_is_judged_by_what_the_agent_said_before() {
+	let broker = Arc::new(FixedBroker(
+		PermissionDecision::AllowOnce,
+		Default::default(),
+	));
+	let (client, agent) = tokio::io::duplex(8192);
+	let (stdout, stdin) = split(client);
+	let requester = exchange_with(
+		stdin,
+		stdout,
+		new_prompt(),
+		Provisions {
+			permissions: Some(broker.clone()),
+			..in_work()
+		},
+		Duration::from_secs(5),
+		CancellationToken::new(),
+		|_| {},
+	);
+	let agent = async {
+		let mut agent = Agent::new(agent);
+		let prompt = agent.receive_prompt().await;
+		agent
+			.update(
+				"slide-session",
+				json!({"sessionUpdate": "subagent_update", "sessionId": "helper-1"}),
+			)
+			.await;
+		for session in ["slide-session", "helper-1"] {
+			agent
+				.update(
+					session,
+					json!({"sessionUpdate": "tool_call", "toolCallId": "call-1", "kind": "edit",
+						"title": format!("Edit for {session}"),
+						"locations": [{"path": "/work/a.md"}], "rawInput": {"session": session}}),
+				)
+				.await;
+			agent
+				.update(
+					session,
+					json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-1",
+						"content": [{"type": "diff", "path": "/profile/b.md", "newText": "x"}]}),
+				)
+				.await;
+		}
+		for (id, session) in [(1, "slide-session"), (2, "helper-1"), (3, "unrelated")] {
+			agent
+				.send(json!({
+					"jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+					"params": {"sessionId": session, "toolCall": {"toolCallId": "call-1"}, "options": both_options()}
+				}))
+				.await;
+			let answer = agent.receive().await;
+			assert_eq!(answer["id"], id);
+			if session == "unrelated" {
+				assert_eq!(answer["error"]["code"], -32602);
+			} else {
+				assert_eq!(answer["result"]["outcome"]["optionId"], "yes");
+			}
+		}
+		agent
+			.reply(&prompt, json!({"stopReason": "end_turn"}))
+			.await;
+	};
+	let (result, ()) = tokio::join!(requester, agent);
+	assert_eq!(result, Ok(Outcome::Prompt(StopReason::EndTurn)));
+	let expected = ["slide-session", "helper-1"].map(|session| PermissionQuery {
+		kind: Some("edit".into()),
+		title: Some(format!("Edit for {session}")),
+		name: None,
+		locations: vec!["/work/a.md".into(), "/profile/b.md".into()],
+		input: Some(json!({"session": session})),
+	});
+	assert_eq!(*broker.1.lock().unwrap(), expected);
+}
+
+/// Opens or restores a session with every kind of MCP server and returns what
+/// the agent was given, with the records of the turn.
+async fn session_with_servers(
+	session: Option<&'static str>,
+	capabilities: Value,
+) -> (Value, Vec<super::ExternalAgentRecord>) {
+	let (client, agent) = tokio::io::duplex(8192);
+	let (stdout, stdin) = split(client);
+	let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+	let requester = exchange_with(
+		stdin,
+		stdout,
+		Request::Prompt {
+			session: session.map(Into::into),
+			text: "Draft slide three".into(),
+			model: None,
+		},
+		Provisions {
+			mcp_servers: vec![
+				McpServer::Stdio(McpServerStdio::new("local", "/bin/server")),
+				McpServer::Http(McpServerHttp::new("remote", "https://mcp.example/")),
+				McpServer::Sse(McpServerSse::new("events", "https://sse.example/")),
+			],
+			skipped_servers: vec![SkippedServer {
+				server: "absent".into(),
+				reason: "command_not_found",
+			}],
+			..in_work()
+		},
+		Duration::from_secs(5),
+		CancellationToken::new(),
+		move |event| {
+			if let TurnEvent::ExternalAgent(record) = event {
+				events.send(record).unwrap();
+			}
+		},
+	);
+	let agent = async {
+		let mut agent = Agent::new(agent);
+		let initialize = agent.receive().await;
+		agent
+			.reply(
+				&initialize,
+				json!({"protocolVersion": 1, "agentCapabilities": capabilities}),
+			)
+			.await;
+		let open = agent.receive().await;
+		agent.reply(&open, json!({"sessionId": "s"})).await;
+		let prompt = agent.receive().await;
+		assert_eq!(prompt["method"], "session/prompt");
+		agent
+			.reply(&prompt, json!({"stopReason": "end_turn"}))
+			.await;
+		open
+	};
+	let (result, open) = tokio::join!(requester, agent);
+	assert_eq!(result, Ok(Outcome::Prompt(StopReason::EndTurn)));
+	let mut records = Vec::new();
+	while let Ok(record) = observed.try_recv() {
+		records.push(record);
+	}
+	(open, records)
+}
+
+#[tokio::test]
+async fn new_and_restored_sessions_get_the_same_mcp_servers() {
+	let names = |open: &Value| -> Vec<String> {
+		open["params"]["mcpServers"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|server| server["name"].as_str().unwrap().to_owned())
+			.collect()
+	};
+	for (session, capabilities, method) in [
+		(None, json!({}), "session/new"),
+		(
+			Some("s"),
+			json!({"sessionCapabilities": {"resume": {}}}),
+			"session/resume",
+		),
+		(Some("s"), json!({"loadSession": true}), "session/load"),
+	] {
+		let (open, records) = session_with_servers(session, capabilities.clone()).await;
+		assert_eq!(open["method"], method);
+		assert_eq!(names(&open), ["local", "remote"]);
+		let skipped: Vec<_> = records
+			.iter()
+			.filter(|record| record.method == "mcp_server_skipped")
+			.map(|record| record.payload.clone())
+			.collect();
+		assert_eq!(
+			skipped,
+			[
+				json!({"server": "absent", "reason": "command_not_found"}),
+				json!({"server": "events", "reason": "sse_unsupported"}),
+			]
+		);
+
+		let mut with_sse = capabilities;
+		with_sse["mcpCapabilities"] = json!({"sse": true});
+		let (open, _) = session_with_servers(session, with_sse).await;
+		assert_eq!(names(&open), ["local", "remote", "events"]);
+	}
+}
+
+/// Runs one prompt that needs the mode `ask` against an agent whose session
+/// starts in `current`, and confirms `confirmed` when the mode is set. An agent
+/// that offers no mode has no such option.
+async fn turn_in_mode(
+	offered: &[&str],
+	current: &str,
+	confirmed: &str,
+) -> (Result<Outcome, TurnError>, Vec<&'static str>) {
+	let (client, agent) = tokio::io::duplex(8192);
+	let (stdout, stdin) = split(client);
+	let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+	let requester = exchange_with(
+		stdin,
+		stdout,
+		new_prompt(),
+		Provisions {
+			mode: Some("ask"),
+			..in_work()
+		},
+		Duration::from_secs(5),
+		CancellationToken::new(),
+		move |event| {
+			if let TurnEvent::ExternalAgent(record) = event {
+				events.send(record).unwrap();
+			}
+		},
+	);
+	let options = |current: &str| {
+		let modes: Vec<_> = offered
+			.iter()
+			.map(|mode| json!({"value": mode, "name": mode}))
+			.collect();
+		let mode = json!({"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": current, "options": modes});
+		let model = json!({"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "opus", "options": [{"value": "opus", "name": "Opus"}]});
+		if offered.is_empty() {
+			json!([model])
+		} else {
+			json!([mode, model])
+		}
+	};
+	let agent = async {
+		let mut agent = Agent::new(agent);
+		let initialize = agent.receive().await;
+		agent
+			.reply(&initialize, json!({"protocolVersion": 1}))
+			.await;
+		let open = agent.receive().await;
+		agent
+			.reply(
+				&open,
+				json!({"sessionId": "s", "configOptions": options(current)}),
+			)
+			.await;
+		while let Ok(Some(line)) = agent.requests.next_line().await {
+			let request: Value = serde_json::from_str(&line).unwrap();
+			let answer = if request["method"] == "session/set_config_option" {
+				assert_eq!(request["params"]["configId"], "mode");
+				assert_eq!(request["params"]["value"], "ask");
+				json!({"configOptions": options(confirmed)})
+			} else {
+				assert_eq!(request["method"], "session/prompt");
+				json!({"stopReason": "end_turn"})
+			};
+			agent.reply(&request, answer).await;
+		}
+	};
+	let (result, ()) = tokio::join!(requester, agent);
+	let mut methods = Vec::new();
+	while let Ok(record) = observed.try_recv() {
+		methods.push(record.method);
+	}
+	(result, methods)
+}
+
+#[tokio::test]
+async fn the_agent_runs_only_in_the_mode_that_asks_for_permission() {
+	for (offered, current) in [(&["auto", "ask"][..], "auto"), (&["ask"], "ask")] {
+		assert_eq!(
+			turn_in_mode(offered, current, "ask").await,
+			(
+				Ok(Outcome::Prompt(StopReason::EndTurn)),
+				vec!["model_reported", "session/prompt", "session/prompt"]
+			)
+		);
+	}
+	// In these another model could answer the permission requests.
+	for offered in [&["auto"][..], &["auto", "ask"], &[]] {
+		assert_eq!(
+			turn_in_mode(offered, "auto", "auto").await,
+			(Err(TurnError::PermissionModeUnavailable), vec![])
+		);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_ignores_a_cancellation_does_not_hold_the_turn() {
+	let (client, agent) = tokio::io::duplex(8192);
+	let (stdout, stdin) = split(client);
+	let cancel = CancellationToken::new();
+	let started = tokio::time::Instant::now();
+	let (result, ()) = tokio::join!(
+		exchange(
+			stdin,
+			stdout,
+			PathBuf::from("/work"),
+			new_prompt(),
+			Duration::from_secs(3600),
+			cancel.clone(),
+			|_| {},
+		),
+		async {
+			let mut agent = Agent::new(agent);
+			agent.receive_prompt().await;
+			cancel.cancel();
+			assert_eq!(agent.receive().await["method"], "session/cancel");
+			// The SDK also withdraws the prompt request itself.
+			while let Some(line) = agent.requests.next_line().await.unwrap() {
+				assert!(line.contains("$/cancel_request"), "{line}");
+			}
+		}
+	);
+	assert_eq!(result, Err(TurnError::TimedOut));
+	assert_eq!(started.elapsed(), super::CANCEL_GRACE);
 }
 
 #[tokio::test]
@@ -1065,6 +1381,7 @@ fn an_adapter_cannot_state_a_host_fact() {
 		TurnError::HistoryUnsupported,
 		TurnError::ModelUnavailable,
 		TurnError::ModelUnconfirmed,
+		TurnError::PermissionModeUnavailable,
 		TurnError::AuthenticationUnavailable,
 		TurnError::InteractiveAuthenticationRequired,
 		TurnError::CancelledBeforePrompt,

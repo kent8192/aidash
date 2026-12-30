@@ -2,15 +2,16 @@
 
 use std::{
 	io::{self, Write},
-	sync::atomic::{AtomicU64, Ordering},
+	sync::{
+		Arc, OnceLock,
+		atomic::{AtomicU64, Ordering},
+	},
 	time::{SystemTime, UNIX_EPOCH},
 };
 
 use agent_client_protocol::v1::schema::{SessionId, SessionUpdate};
 use serde::Serialize;
 use serde_json::Value;
-
-use crate::TurnEvent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,32 +42,49 @@ impl ExternalAgentRecord {
 	}
 }
 
-#[derive(Default)]
-pub(crate) struct RecordSequence(AtomicU64);
+/// Numbers the records of one exchange. Clones share the numbering, so what the
+/// host adds falls in order with what the agent reported.
+#[derive(Clone, Default)]
+pub struct Recorder {
+	sequence: Arc<AtomicU64>,
+	session: Arc<OnceLock<SessionId>>,
+}
 
-impl RecordSequence {
-	pub(crate) fn emit(
+impl Recorder {
+	/// Record something the host did for the turn. `None` before a session opens.
+	pub fn record(&self, method: &'static str, payload: Value) -> Option<ExternalAgentRecord> {
+		let session = self.session.get()?;
+		Some(self.next(session, RecordSource::Client, method, payload))
+	}
+
+	pub(crate) fn session(&self) -> Option<&SessionId> {
+		self.session.get()
+	}
+
+	pub(crate) fn open(&self, session: &SessionId) {
+		self.session.get_or_init(|| session.clone());
+	}
+
+	pub(crate) fn next(
 		&self,
-		observe: &impl Fn(TurnEvent),
 		session: &SessionId,
 		source: RecordSource,
 		method: &'static str,
 		payload: Value,
-	) {
-		let sequence = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+	) -> ExternalAgentRecord {
 		let observed_at_unix_ms = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
 			.ok()
 			.and_then(|duration| u64::try_from(duration.as_millis()).ok());
-		observe(TurnEvent::ExternalAgent(ExternalAgentRecord {
+		ExternalAgentRecord {
 			actor: "external_agent",
 			source,
-			sequence,
+			sequence: self.sequence.fetch_add(1, Ordering::Relaxed) + 1,
 			observed_at_unix_ms,
 			session_id: session.clone(),
 			method,
 			payload,
-		}));
+		}
 	}
 }
 

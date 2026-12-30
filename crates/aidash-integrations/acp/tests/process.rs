@@ -128,7 +128,8 @@ reply(receive("initialize"), {
 })
 session = receive("session/new")
 assert Path(session["params"]["cwd"]).resolve() == Path.cwd()
-reply(session, {"sessionId": "slides"})
+mode = {"id": "mode", "name": "Mode", "type": "select", "currentValue": "default", "options": []}
+reply(session, {"sessionId": "slides", "configOptions": [mode]})
 prompt = receive("session/prompt")
 assert prompt["params"]["prompt"] == [{"type": "text", "text": "Draft slides"}]
 send({"method": "session/update", "params": {
@@ -275,9 +276,10 @@ if sys.argv[1:]:
     sys.exit(0 if signed_in else 1)
 
 assert signed_in and Path.cwd().name == "work"
+mode = {"id": "mode", "name": "Mode", "type": "select", "currentValue": "default", "options": []}
 for method, result in [
     ("initialize", {"protocolVersion": 1}),
-    ("session/new", {"sessionId": "slides"}),
+    ("session/new", {"sessionId": "slides", "configOptions": [mode]}),
     ("session/prompt", {"stopReason": "end_turn"}),
 ]:
     request = json.loads(input())
@@ -389,85 +391,112 @@ for line in sys.stdin:
 }
 
 #[test]
-fn claude_gateway_mode_hides_auth_authenticates_and_redacts_headers() {
-	let root = tempfile::tempdir().unwrap();
-	for dir in ["adapters", "profile", "work"] {
-		fs::create_dir(root.path().join(dir)).unwrap();
-	}
-	fixture(
-		&root.path().join("adapters/claude-agent-acp"),
-		r#"#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
+fn every_harness_reaches_its_model_through_the_gateway() {
+	let token = "secret-gateway-token";
+	for (harness, program, provider, checks) in [
+		(
+			"claude_code",
+			"claude-agent-acp",
+			"anthropic/op-123",
+			r#"
+mode = "default"
 assert sys.argv[1:] == ["--hide-claude-auth"]
-assert Path.cwd().name == "work"
+assert os.environ["ANTHROPIC_BASE_URL"] == base
+assert os.environ["ANTHROPIC_CUSTOM_HEADERS"] == f"x-aidash-external-agent-gateway: {token}"
+"#,
+		),
+		(
+			"codex",
+			"codex-acp",
+			"openai/op-123/v1",
+			r#"
+mode = "workspace-write"
+assert sys.argv[1:] == []
+assert os.environ["OPENAI_BASE_URL"] == base
+assert os.environ["OPENAI_API_KEY"] == token
+"#,
+		),
+		(
+			"antigravity",
+			"agy",
+			"google/op-123",
+			r#"
+mode = "default"
+assert sys.argv[1:] == ["acp"]
+assert os.environ["AGY_ACP_ENABLE_GATEWAY_AUTH"] == "1"
+assert os.environ["GOOGLE_GEMINI_BASE_URL"] == base
+assert os.environ["GEMINI_API_BASE_URL"] == base
+assert "GEMINI_API_KEY" not in os.environ
+"#,
+		),
+	] {
+		let root = tempfile::tempdir().unwrap();
+		for dir in ["adapters", "profile", "work"] {
+			fs::create_dir(root.path().join(dir)).unwrap();
+		}
+		let base = format!("http://10.96.0.90:8950/v3/external-agent-gateway/{provider}");
+		fixture(
+			&root.path().join("adapters").join(program),
+			&format!(
+				r#"#!/usr/bin/env python3
+import json, os, sys
+
+base, token = "{base}", "{token}"
+{checks}
 assert os.environ["NO_PROXY"] == "localhost,127.0.0.1,::1,10.96.0.90"
 
-initialize = json.loads(input())
-assert initialize["method"] == "initialize"
-assert initialize["params"]["clientCapabilities"]["auth"]["_meta"] == {"gateway": True}
-print(json.dumps({"jsonrpc": "2.0", "id": initialize["id"], "result": {"protocolVersion": 1}}), flush=True)
+def answer(method, result):
+    request = json.loads(input())
+    assert request["method"] == method, request
+    print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "result": result}}), flush=True)
+    return request["params"]
 
-auth = json.loads(input())
-assert auth["method"] == "authenticate"
-assert auth["params"] == {
-    "methodId": "gateway",
-    "_meta": {
-        "gateway": {
-            "baseUrl": "http://10.96.0.90:8950/v3/external-agent-gateway/op-123",
-            "headers": {"x-aidash-external-agent-gateway": "secret-gateway-token"},
-        }
-    },
-}
-print(json.dumps({"jsonrpc": "2.0", "id": auth["id"], "result": {}}), flush=True)
+initialize = answer("initialize", {{"protocolVersion": 1}})
+assert initialize["clientCapabilities"]["auth"]["_meta"] == {{"gateway": True}}
+headers = {{"x-aidash-external-agent-gateway": token}}
+assert answer("authenticate", {{}}) == {{
+    "methodId": "gateway", "_meta": {{"gateway": {{"baseUrl": base, "headers": headers}}}},
+}}
+def options(current):
+    choices = [{{"value": value, "name": value}} for value in ("auto", mode)]
+    return [{{"id": "mode", "name": "Mode", "type": "select", "currentValue": current, "options": choices}}]
 
-session = json.loads(input())
-assert session["method"] == "session/new"
-print(json.dumps({"jsonrpc": "2.0", "id": session["id"], "result": {"sessionId": "gw-session"}}), flush=True)
-
-prompt = json.loads(input())
-assert prompt["method"] == "session/prompt"
-print(json.dumps({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn"}}), flush=True)
+answer("session/new", {{"sessionId": "gw-session", "configOptions": options("auto")}})
+chosen = answer("session/set_config_option", {{"configOptions": options(mode)}})
+assert (chosen["configId"], chosen["value"]) == ("mode", mode), chosen
+answer("session/prompt", {{"stopReason": "end_turn"}})
 sys.stdin.read()
-"#,
-	);
-	let gateway = json!({
-		"base_url": "http://10.96.0.90:8950/v3/external-agent-gateway/op-123",
-		"headers": {"x-aidash-external-agent-gateway": "secret-gateway-token"},
-	});
-	let result = run_job_with_gateway(
-		root.path(),
-		"claude_code",
-		json!({"operation": "prompt", "text": "Draft slides"}),
-		Some(gateway.clone()),
-	);
-	assert_eq!(result["status"], "stopped");
-	assert_eq!(result["reason"], "end_turn");
-	assert_eq!(result["session"], "gw-session");
-	assert_eq!(result["prompt_queued"], true);
-	assert_eq!(result["records"].as_array().unwrap().len(), 2);
-	let serialized = result.to_string();
-	assert!(!serialized.contains("secret-gateway-token"));
-	assert!(!serialized.contains("x-aidash-external-agent-gateway"));
+"#
+			),
+		);
+		let gateway = json!({
+			"base_url": base,
+			"headers": {"x-aidash-external-agent-gateway": token},
+		});
+		let result = run_job_with_gateway(
+			root.path(),
+			harness,
+			json!({"operation": "prompt", "text": "Draft slides"}),
+			Some(gateway.clone()),
+		);
+		assert_eq!(result["reason"], "end_turn", "{harness}");
+		assert_eq!(result["session"], "gw-session");
+		assert_eq!(result["prompt_queued"], true);
+		assert_eq!(result["records"].as_array().unwrap().len(), 2);
+		let serialized = result.to_string();
+		assert!(!serialized.contains(token));
+		assert!(!serialized.contains("x-aidash-external-agent-gateway"));
 
-	let auth_rejected = run_job_with_gateway(
-		root.path(),
-		"claude_code",
-		json!({"operation": "authenticate"}),
-		Some(gateway.clone()),
-	);
-	assert_eq!(auth_rejected["status"], "failed");
-	assert_eq!(auth_rejected["reason"], "authentication_unavailable");
-
-	let wrong_harness = run_job_with_gateway(
-		root.path(),
-		"codex",
-		json!({"operation": "prompt", "text": "Draft slides"}),
-		Some(gateway),
-	);
-	assert_eq!(wrong_harness["status"], "failed");
-	assert_eq!(wrong_harness["reason"], "authentication_unavailable");
+		// The gateway replaces the person's account, so there is no sign-in.
+		let sign_in = run_job_with_gateway(
+			root.path(),
+			harness,
+			json!({"operation": "authenticate"}),
+			Some(gateway),
+		);
+		assert_eq!(sign_in["status"], "failed", "{harness}");
+		assert_eq!(sign_in["reason"], "authentication_unavailable");
+	}
 }
 
 #[test]
@@ -508,7 +537,8 @@ assert not (Path(os.environ["HOME"]) / "state").exists()
 init = json.loads(input())
 print(json.dumps({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}}), flush=True)
 sess = json.loads(input())
-print(json.dumps({"jsonrpc": "2.0", "id": sess["id"], "result": {"sessionId": "s1"}}), flush=True)
+mode = {"id": "mode", "name": "Mode", "type": "select", "currentValue": "workspace-write", "options": []}
+print(json.dumps({"jsonrpc": "2.0", "id": sess["id"], "result": {"sessionId": "s1", "configOptions": [mode]}}), flush=True)
 prompt = json.loads(input())
 error_data = json.loads(Path(sess["params"]["cwd"], "error.json").read_text())
 print(json.dumps({"jsonrpc": "2.0", "id": prompt["id"], "error": error_data}), flush=True)
