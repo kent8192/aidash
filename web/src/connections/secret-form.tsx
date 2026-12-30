@@ -4,11 +4,12 @@ import { api } from "../api/client";
 import { refreshRegistry } from "../api/queries";
 import type { Connection } from "../api/types";
 import { FormFooter, onSubmit } from "../components/form";
+import { Sentences } from "../components/patterns";
 import { Input } from "../components/ui/input";
 import { useTenant } from "../tenants/context";
 import { Field, localized, Modal, useCopy } from "../ui";
 import { HostsField } from "./hosts-field";
-import { parseList } from "./model";
+import { parseList, providerLimitNote } from "./model";
 
 const text = localized(
   {
@@ -36,6 +37,7 @@ export function SecretForm({
   cancel?: () => void;
 }) {
   const copy = useCopy(text);
+  const limitNote = useCopy(providerLimitNote);
   const client = useQueryClient();
   const { tenant } = useTenant();
   const [validHosts, setValidHosts] = useState(true);
@@ -57,7 +59,10 @@ export function SecretForm({
       className="grid min-w-0 gap-3"
       onSubmit={onSubmit((form) => save.mutate(form))}
     >
-      <Field label={copy.credential(connection.provider)} hint={copy.help}>
+      <Field
+        label={copy.credential(connection.provider)}
+        hint={<Sentences of={[copy.help, limitNote]} />}
+      >
         <Input
           name="credential"
           type="password"

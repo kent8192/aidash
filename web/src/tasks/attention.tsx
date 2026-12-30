@@ -20,7 +20,6 @@ import { useNow } from "../use-now";
 import { useWorkspace } from "../workspaces/context";
 import { ContinueAnswer, JudgeAnswer, RunAnswer } from "./answers";
 import { cardNamed, type Card } from "./attention-model";
-import { BudgetAnswer } from "./budget-answer";
 import { useTask } from "./context";
 import { answerKey } from "./model";
 import { useAttention } from "./use-attention";
@@ -33,7 +32,6 @@ const text = localized(
       run_question: (name: string) => `Question from ${name}`,
       limit: "Task limit reached",
       paused: "Task paused for input",
-      budget: "Budget limit reached",
     },
     more: (count: number) => `+${count} more`,
     next: "Next",
@@ -50,7 +48,6 @@ const text = localized(
       run_question: (name) => `${name} からの質問`,
       limit: "実行上限に到達",
       paused: "入力待ちで一時停止中",
-      budget: "予算の上限に到達",
     },
     more: (count) => `ほか ${count} 件`,
     next: "次へ",
@@ -177,8 +174,6 @@ function Answer({
       return <RunAnswer asked={card.asked} finish={finish} />;
     case "paused":
       return <ContinueAnswer used={card.used} finish={finish} />;
-    case "budget":
-      return <BudgetAnswer finish={finish} />;
   }
 }
 
@@ -199,8 +194,6 @@ function useTitle(card: Card): string {
       return card.used.judgments || card.used.reviews
         ? copy.kinds.limit
         : copy.kinds.paused;
-    case "budget":
-      return copy.kinds.budget;
   }
 }
 

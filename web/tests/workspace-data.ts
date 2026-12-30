@@ -5,7 +5,6 @@
 import type {
   AdvanceConsent,
   Agent,
-  Allowance,
   Artifact,
   BoardEntry,
   BoardEntryKind,
@@ -29,6 +28,7 @@ import type {
   RunActivityItem,
   Script,
   Session,
+  Spending,
   Skill,
   Task,
   TaskDetail,
@@ -85,7 +85,6 @@ export const tenant = (given: Partial<TenantRow> = {}): TenantRow => ({
   label: "Kestrel Lab",
   kind: "shared",
   owner_identity_id: owner,
-  monthly_budget_nanocredits: null,
   created_at: minutes(-9000),
   updated_at: minutes(-9000),
   ...given,
@@ -97,7 +96,6 @@ export const workspace = (given: Partial<WorkspaceRow> = {}): WorkspaceRow => ({
   label: "Research",
   access_mode: "open",
   dreaming_enabled: false,
-  monthly_budget_nanocredits: null,
   created_at: minutes(-9000),
   updated_at: minutes(-9000),
   ...given,
@@ -203,8 +201,6 @@ export const task = (given: Partial<Task> = {}): Task => ({
   current_goal_revision: 1,
   initial_participants: 3,
   max_concurrency: 8,
-  budget_limit_nanocredits: null,
-  judge_headroom_nanocredits: 500_000_000,
   max_judgment_attempts: 5,
   started_judgment_attempts: 0,
   max_all_retired_review_rounds: 3,
@@ -538,7 +534,6 @@ export const duty = ({
     coalesce_by_key: false,
     initial_participants: 3,
     max_concurrency: 8,
-    budget_limit_nanocredits: null,
     ...definition,
   },
   status: "draft",
@@ -557,11 +552,12 @@ export const duty = ({
   updated_at: minutes(-3000),
   ...given,
 });
-export const allowance = (given: Partial<Allowance> = {}): Allowance => ({
-  limit_nanocredits: 10_000_000_000,
+export const spending = (given: Partial<Spending> = {}): Spending => ({
   spent_nanocredits: 2_000_000_000,
-  reserved_nanocredits: 1_000_000_000,
-  judge_headroom_nanocredits: 1_000_000_000,
+  unknown_cost_calls: 0,
+  included_calls: 0,
+  input_tokens: 120_000,
+  output_tokens: 8_000,
   ...given,
 });
 export const attempt = (given: Partial<UsageAttempt> = {}): UsageAttempt => ({
@@ -569,11 +565,15 @@ export const attempt = (given: Partial<UsageAttempt> = {}): UsageAttempt => ({
   task_id: taskId,
   run_id: firstRun,
   purpose: "work",
-  reserved_nanocredits: 40_000_000,
+  payment: "metered",
   state: "completed",
   actual_nanocredits: 12_000_000,
   created_at: minutes(-15),
   settled_at: minutes(-14),
+  model: "gpt-6.3",
+  input_tokens: 4_000,
+  output_tokens: 250,
+  cache_read_tokens: null,
   ...given,
 });
 /** A session with the Tenant Configurator before anything was said in it. */

@@ -3,7 +3,6 @@ import type { Page } from "@playwright/test";
 import { busyTask } from "../busy-task.ts";
 import {
   administrator,
-  allowance,
   call,
   candidate,
   consent,
@@ -16,10 +15,8 @@ import {
   minutes,
   operation,
   owner,
-  run,
   secondRun,
   sharedId,
-  sharedTenant,
   taskId,
   uuid,
 } from "../workspace-data.ts";
@@ -604,122 +601,6 @@ test("a Task that used up its limits goes on once more are allowed", async ({
     status: "active",
     max_judgment_attempts: 7,
     max_all_retired_review_rounds: 6,
-  });
-});
-
-test.describe("a Budget without room", () => {
-  const card_ = (page: Page) => card(page, "Budget limit reached");
-  const parked = [
-    run({ phase: "waiting_for_operation", wait_reason: "budget" }),
-    run({
-      id: secondRun,
-      phase: "waiting_for_operation",
-      wait_reason: "budget",
-    }),
-  ];
-  const used = allowance({
-    limit_nanocredits: 2_000_000_000,
-    spent_nanocredits: 2_000_000_000,
-    reserved_nanocredits: 0,
-    judge_headroom_nanocredits: 0,
-  });
-  test.beforeEach(({ world }) => {
-    const shelf = world.shelves[sharedId];
-    shelf.tasks.push(
-      detail({
-        budget_limit_nanocredits: 2_000_000_000,
-        runs: structuredClone(parked),
-      }),
-    );
-    shelf.usage.tasks.push({
-      ...used,
-      task_id: taskId,
-      title: "Compare three papers",
-    });
-  });
-  const phases = (shelf: Shelf) =>
-    shelf.tasks[0].runs.map(({ phase, wait_reason }) => [phase, wait_reason]);
-
-  test("of the Task is raised right there, and its Runs go on", async ({
-    page,
-    world,
-  }) => {
-    await page.goto(address);
-    await expect(card_(page)).toContainText(
-      "Task budget cap (2.00 credits) has been reached. Runs are paused in place",
-    );
-    const limit = card_(page).getByLabel("New Task budget cap (credits)");
-    // Room for as much again is what most Tasks need.
-    await expect(limit).toHaveValue("4");
-    await limit.fill("5");
-    await card_(page).getByRole("button", { name: "Increase cap" }).click();
-    await expect(
-      page.getByText(
-        "Budget increased. Paused Runs will resume automatically.",
-      ),
-    ).toBeVisible();
-    await expect(card_(page)).toBeHidden();
-    expect(world.requests).toEqual([
-      {
-        route: "PATCH /api/workspaces/:ws/tasks/:task",
-        body: { budget_limit_nanocredits: 5_000_000_000 },
-      },
-    ]);
-    expect(phases(world.shelves[sharedId])).toEqual([
-      ["ready", null],
-      ["ready", null],
-    ]);
-  });
-
-  test("of the Workspace or the Tenant is named, and raised by those who may", async ({
-    page,
-    world,
-  }) => {
-    const shelf = world.shelves[sharedId];
-    shelf.tasks[0].budget_limit_nanocredits = null;
-    shelf.usage.tasks[0].limit_nanocredits = null;
-    shelf.usage.workspace = { ...used };
-    Object.assign(world.workspaces.find(({ id }) => id === sharedId) ?? {}, {
-      monthly_budget_nanocredits: 2_000_000_000,
-    });
-    signInAs(world, member);
-    shelf.tasks[0].requester_identity_id = member;
-    await page.goto(address);
-    await expect(card_(page)).toContainText(
-      "Workspace monthly budget (2.00 credits) has been reached.",
-    );
-    // The Requester may raise the limit of their own Task, and no more.
-    await expect(card_(page)).toContainText(
-      "Ask a Tenant Administrator to raise this cap: Aki and Mio",
-    );
-    await expect(card_(page).getByRole("button")).toHaveCount(0);
-
-    signInAs(world, administrator);
-    await page.reload();
-    await card_(page)
-      .getByLabel("New Workspace monthly budget (credits)")
-      .fill("9");
-    await card_(page).getByRole("button", { name: "Increase cap" }).click();
-    await expect(card_(page)).toBeHidden();
-    expect(world.requests).toEqual([
-      {
-        route: "PATCH /api/workspaces/:ws",
-        body: { monthly_budget_nanocredits: 9_000_000_000 },
-      },
-    ]);
-
-    // The Tenant's own Budget can be the one in the way as well.
-    const tenant = world.tenants.find(({ id }) => id === sharedTenant);
-    Object.assign(tenant ?? {}, { monthly_budget_nanocredits: 2_000_000_000 });
-    shelf.tasks[0].runs = structuredClone(parked);
-    await page.reload();
-    await card_(page)
-      .getByLabel("New Tenant monthly budget (credits)")
-      .fill("");
-    await card_(page).getByRole("button", { name: "Increase cap" }).click();
-    await expect(card_(page)).toBeHidden();
-    expect(tenant).toMatchObject({ monthly_budget_nanocredits: null });
-    expect(phases(shelf)[0]).toEqual(["ready", null]);
   });
 });
 

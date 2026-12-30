@@ -133,7 +133,6 @@ test.describe("one person alone", () => {
     await page.getByRole("button", { name: "Collaborate with a team" }).click();
     const form = dialog(page, "Create Shared Tenant");
     await form.getByLabel("Name").fill("Reading group");
-    await form.getByLabel("Monthly Tenant Budget").fill("25");
     await form.getByRole("button", { name: "Create Tenant" }).click();
     await expect(form).toBeHidden();
     await expect(page).toHaveURL(/\/w\/[^/]+\/tasks$/);
@@ -141,10 +140,7 @@ test.describe("one person alone", () => {
     expect(world.requests).toEqual([
       {
         route: "POST /api/tenants",
-        body: {
-          label: "Reading group",
-          monthly_budget_nanocredits: 25_000_000_000,
-        },
+        body: { label: "Reading group" },
       },
     ]);
     // Nobody's subscription pays for others, so it needs a key of its own.
@@ -192,7 +188,6 @@ test("a new Workspace of a Shared Tenant can be for a few, and learns nothing by
   ).not.toBeChecked();
   await form.getByLabel("Name").fill("Payroll");
   await form.getByRole("radio", { name: /^Restricted/ }).check();
-  await form.getByLabel("Monthly Workspace Budget").fill("50");
   await form.getByRole("button", { name: "Create Workspace" }).click();
   // Whoever makes it is in it, without a page that asks to join.
   await expect(switcher(page)).toHaveAccessibleName(/Payroll$/);
@@ -204,7 +199,6 @@ test("a new Workspace of a Shared Tenant can be for a few, and learns nothing by
         label: "Payroll",
         access_mode: "restricted",
         dreaming_enabled: false,
-        monthly_budget_nanocredits: 50_000_000_000,
       },
     },
   ]);

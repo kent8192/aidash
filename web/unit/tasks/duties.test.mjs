@@ -78,7 +78,6 @@ test("a trigger takes only the fields it needs", () => {
       coalesce_by_key: false,
       initial_participants: 2,
       max_concurrency: 64,
-      budget_limit_nanocredits: 1_500_000_000,
     });
   }
   assert.deepEqual(Object.keys(triggers).filter(bringsEvents), [
@@ -88,20 +87,18 @@ test("a trigger takes only the fields it needs", () => {
   ]);
 });
 
-test("a filter, a limit and coalescing are set only when chosen", () => {
+test("a filter and coalescing are set only when chosen", () => {
   const chosen = newDuty(
     form({
       ...common,
       trigger: "webhook",
       filter_script: uuid(1101),
       coalesce_by_key: "on",
-      limit: "",
     }),
     {},
   );
   assert.equal(chosen.filter_script_tool_id, uuid(1101));
   assert.equal(chosen.coalesce_by_key, true);
-  assert.equal(chosen.budget_limit_nanocredits, null);
 });
 
 test("the Requester enables a Duty and administrators can stop it", () => {

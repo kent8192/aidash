@@ -7,8 +7,7 @@ import { CopyField } from "../components/copy-field";
 import { FormFooter, onSubmit } from "../components/form";
 import { formClass, Hint, Notice, Pre, Section } from "../components/patterns";
 import { Button } from "../components/ui/button";
-import { formatCredits } from "../format";
-import { localized, Modal, useCopy, useI18n } from "../ui";
+import { localized, Modal, useCopy } from "../ui";
 import { useWorkspace } from "../workspaces/context";
 import { dutyWords } from "./copy";
 import { DutyFacts } from "./duty-facts";
@@ -17,8 +16,6 @@ const text = localized(
   {
     title: (duty: string) => `Enable "${duty}"`,
     help: "Review this configuration carefully. Once active, every trigger launches an ordinary Task under your authority.",
-    budget: "Workspace monthly Budget",
-    noBudget: "No Workspace cap (governed by Tenant Budget)",
     changed:
       "This Duty was modified while you were reviewing it. Load the latest version before enabling.",
     readAgain: "Load latest version",
@@ -36,8 +33,6 @@ const text = localized(
   {
     title: (duty) => `「${duty}」を有効化`,
     help: "無人実行を開始する前に設定を確認してください。トリガー発生のたびに、あなたを依頼者とするタスクが起動します。",
-    budget: "ワークスペース月間予算",
-    noBudget: "個別上限なし（テナント予算のみ適用）",
     changed:
       "確認中に定期タスクの定義が更新されました。最新の内容を読み込んでから有効化してください。",
     readAgain: "最新の内容を読み込む",
@@ -70,10 +65,8 @@ export function EnableDialog({
 }) {
   const copy = useCopy(text);
   const words = useCopy(dutyWords);
-  const { locale } = useI18n();
   const client = useQueryClient();
   const { workspace } = useWorkspace();
-  const budget = workspace.monthly_budget_nanocredits;
   const duties = queries.duties(workspace.id);
   const current = useQuery(duties).data?.find(({ id }) => id === duty.id);
   const [read, setRead] = useState(duty.definition);
@@ -112,17 +105,7 @@ export function EnableDialog({
         <Section title={words.goal} level={3}>
           <Pre>{read.goal}</Pre>
         </Section>
-        <DutyFacts
-          definition={read}
-          also={[
-            [
-              copy.budget,
-              budget === null
-                ? copy.noBudget
-                : words.credits(formatCredits(budget, locale)),
-            ],
-          ]}
-        />
+        <DutyFacts definition={read} />
         {changed ? (
           <Notice role="status" tone="warning">
             <p>{copy.changed}</p>

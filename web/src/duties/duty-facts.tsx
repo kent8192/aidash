@@ -4,7 +4,7 @@ import type { DutyDefinition } from "../api/types";
 import { Loaded } from "../components/form";
 import { Facts, Section, type Fact } from "../components/patterns";
 import { workingConnections } from "../connections/model";
-import { formatCredits, formatGap, nameIn } from "../format";
+import { formatGap, nameIn } from "../format";
 import { scriptLabel } from "../scripts/model";
 import { JsonView, useCopy, useI18n } from "../ui";
 import { useWorkspace } from "../workspaces/context";
@@ -54,16 +54,8 @@ export function useTriggerText(): (duty: DutyDefinition) => string {
 }
 
 /** What a Duty may do on its own, for the person who answers for it. */
-export function DutyFacts({
-  definition,
-  also = [],
-}: {
-  definition: DutyDefinition;
-  /** What else that person has to know. */
-  also?: readonly Fact[];
-}) {
+export function DutyFacts({ definition }: { definition: DutyDefinition }) {
   const words = useCopy(dutyWords);
-  const { locale } = useI18n();
   const names = useNames();
   const { workspace } = useWorkspace();
   const connections = useQuery(queries.connections(workspace.id));
@@ -76,7 +68,6 @@ export function DutyFacts({
     coalesce_by_key,
     initial_participants,
     max_concurrency,
-    budget_limit_nanocredits: limit,
   } = definition;
   const bringsEvents = trigger.trigger_kind !== "schedule";
   const facts: Fact[] = [[words.when, triggerText(definition)]];
@@ -102,16 +93,10 @@ export function DutyFacts({
     ],
     [words.participants, initial_participants, true],
     [words.concurrency, max_concurrency, true],
-    [
-      words.limit,
-      limit === null
-        ? words.noLimit
-        : words.credits(formatCredits(limit, locale)),
-    ],
   );
   return (
     <>
-      <Facts items={[...facts, ...also]} />
+      <Facts items={facts} />
       {Object.keys(input).length > 0 && (
         <Section title={words.input} level={3}>
           <JsonView value={input} />

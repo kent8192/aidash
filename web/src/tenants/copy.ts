@@ -31,29 +31,13 @@ export const tenantCopy = localized(
     deleteType: "Enter the Tenant name to confirm deletion",
     deleteAction: "Permanently delete",
 
-    // Budget
+    // Spending
     month: "Current billing period",
     monthBody: {
       personal: "Total spend across all Runs in your Workspaces this month.",
       shared:
         "Total spend across all Workspaces in this Tenant this month, regardless of requester.",
     },
-    ownBudget: "Monthly spending limit",
-    ownBudgetBody:
-      "Once reached, new model calls pause until next month or until you raise the limit. Individual Tasks can still enforce lower caps.",
-    budget: "Monthly Tenant Budget",
-    budgetBody:
-      "Top-level spending ceiling for this Tenant. Workspaces and Tasks may define stricter sub-limits; every call must stay within all applicable caps.",
-    credits: "Monthly credits",
-    creditsHint: "Leave blank for unlimited spend.",
-    budgetSave: "Update Budget",
-    workspaceBudgets: "Workspace sub-limits",
-    workspaceBudgetsBody:
-      "Optional per-Workspace caps. Workspaces without a sub-limit draw directly from the Tenant Budget.",
-    limitOf: (workspace: string) => `Monthly limit for ${workspace}`,
-    saveLimit: (workspace: string) => `Save limit for ${workspace}`,
-    aboveTenant: "Exceeds the Tenant Budget, which will trigger first.",
-    noLimit: "No Workspace cap",
     spendingOf: "Inspect Workspace",
 
     // Members
@@ -61,7 +45,7 @@ export const tenantCopy = localized(
     membersBody:
       "All Members can access Open Workspaces and view their full Task and Artifact history, including items created before joining.",
     rolesHelp:
-      "Administrators manage the Registry, Budgets, Workspaces, and invitations. Owners also control role assignments, billing, and Tenant deletion.",
+      "Administrators manage the Registry, Workspaces, and invitations. Owners also control role assignments, billing, and Tenant deletion.",
     joined: "Joined",
     roleOf: (name: string) => `Role for ${name}`,
     lastOwner: "A Tenant must always retain at least one Owner.",
@@ -113,7 +97,7 @@ export const tenantCopy = localized(
     // Creating one
     create: "Create Shared Tenant",
     createBody:
-      "Collaborate across shared Workspaces with a unified Registry, Budgets, and team access. Starts with one Open Workspace. Keep private work in your Personal Tenant.",
+      "Collaborate across shared Workspaces with a unified Registry and team access. Starts with one Open Workspace. Keep private work in your Personal Tenant.",
     name: "Tenant name",
     createAction: "Create Tenant",
   },
@@ -149,30 +133,13 @@ export const tenantCopy = localized(
       shared:
         "依頼者にかかわらず、このテナント内の全ワークスペースで発生した今月分の利用量です。",
     },
-    ownBudget: "月間予算上限",
-    ownBudgetBody:
-      "上限に達すると、翌月になるか上限を引き上げるまで新規のモデル呼び出しが停止します。タスクごとにより低い上限を設けることもできます。",
-    budget: "テナント月間予算",
-    budgetBody:
-      "テナント全体の最上位の予算上限です。ワークスペースやタスク単位でより低い上限を設定でき、すべての制限内に収まる必要があります。",
-    credits: "月間クレジット上限",
-    creditsHint: "空欄にすると上限なしになります。",
-    budgetSave: "予算を更新",
-    workspaceBudgets: "ワークスペース別予算",
-    workspaceBudgetsBody:
-      "任意でワークスペースごとの上限を設定できます。未設定の場合はテナント予算を直接使用します。",
-    limitOf: (workspace) => `${workspace} の月間上限`,
-    saveLimit: (workspace) => `${workspace} の上限を保存`,
-    aboveTenant:
-      "テナント予算を上回っています。先にテナント予算の上限が適用されます。",
-    noLimit: "個別上限なし",
     spendingOf: "対象ワークスペース",
 
     membersTitle: "メンバー",
     membersBody:
       "全メンバーが公開ワークスペースを利用でき、参加前の履歴を含むタスクと成果物を閲覧できます。",
     rolesHelp:
-      "管理者はレジストリ・予算・ワークスペース・招待を管理します。オーナーはこれに加え、ロール変更・請求管理・テナント削除の権限を持ちます。",
+      "管理者はレジストリ・ワークスペース・招待を管理します。オーナーはこれに加え、ロール変更・請求管理・テナント削除の権限を持ちます。",
     joined: "参加日時",
     roleOf: (name) => `${name} のロール`,
     lastOwner: "テナントには最低 1 名のオーナーが必要です。",
@@ -221,7 +188,7 @@ export const tenantCopy = localized(
 
     create: "共有テナントを作成",
     createBody:
-      "レジストリ・予算・メンバーを共有するチーム用テナントを作成します。初期状態で公開ワークスペースが 1 つ作成されます。個人作業は個人テナントをご利用ください。",
+      "レジストリとメンバーを共有するチーム用テナントを作成します。初期状態で公開ワークスペースが 1 つ作成されます。個人作業は個人テナントをご利用ください。",
     name: "テナント名",
     createAction: "テナントを作成",
   },

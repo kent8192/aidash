@@ -13,7 +13,7 @@ import { billingQuery, troubleOf, type Trouble } from "../billing";
 const text = localized(
   {
     title: "Subscription plan",
-    help: "Each active Run uses one Slot across all Workspaces in this Tenant. Runs waiting on human input, external calls, or Budget do not consume a Slot.",
+    help: "Each active Run uses one Slot across all Workspaces in this Tenant. Runs waiting on human input or external calls do not consume a Slot.",
     plan: "Current plan",
     state: "Status",
     active: "Active",
@@ -27,7 +27,7 @@ const text = localized(
   },
   {
     title: "ご契約プラン",
-    help: "稼働中の Run は、このテナント内の全ワークスペースを通じて 1 件につき 1 スロットを消費します。人の判断・外部処理・予算追加を待機中の Run はスロットを消費しません。",
+    help: "稼働中の Run は、このテナント内の全ワークスペースを通じて 1 件につき 1 スロットを消費します。人の判断・外部処理を待機中の Run はスロットを消費しません。",
     plan: "プラン名",
     state: "ステータス",
     active: "有効",

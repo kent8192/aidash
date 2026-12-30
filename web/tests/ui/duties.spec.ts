@@ -44,7 +44,6 @@ test("a Duty is drafted, checked and only then enabled", async ({
   await input.fill('{ "field": "OCR" }');
   await form.getByLabel("Initial Participants").fill("2");
   await form.getByLabel("Max concurrent Participants").fill("200");
-  await form.getByLabel("Per-Task budget cap").fill("1.5");
   await form.getByRole("button", { name: "Save draft" }).click();
   await expect(form).toBeHidden();
   const definition = {
@@ -58,7 +57,6 @@ test("a Duty is drafted, checked and only then enabled", async ({
     coalesce_by_key: false,
     initial_participants: 2,
     max_concurrency: 200,
-    budget_limit_nanocredits: 1_500_000_000,
   };
   expect(world.requests).toEqual([
     { route: "POST /api/workspaces/:ws/duties", body: definition },
@@ -73,8 +71,6 @@ test("a Duty is drafted, checked and only then enabled", async ({
     "Incoming webhook",
     "count-papers v1",
     "GitHub",
-    "1.50 credits",
-    "No Workspace cap (governed by Tenant Budget)",
   ])
     await expect(enable).toContainText(fact);
   expect(world.shelves[sharedId].duties[0].status).toBe("draft");
@@ -397,7 +393,7 @@ test("the history shows what each event led to", async ({ page, world }) => {
           id: uuid(1252),
           external_event_key: "issue-9",
           outcome: "failed",
-          reason: "The Workspace Budget is used up.",
+          reason: "The filter Script timed out.",
           task_id: null,
           received_at: minutes(-10),
         },
@@ -408,9 +404,7 @@ test("the history shows what each event led to", async ({ page, world }) => {
   const row = page.getByRole("article");
   await row.getByText("Event log (3)").click();
   await expect(row).toContainText("issue-8Ignored by filter");
-  await expect(row).toContainText(
-    "issue-9FailedThe Workspace Budget is used up.",
-  );
+  await expect(row).toContainText("issue-9FailedThe filter Script timed out.");
   await expect(
     row.getByRole("link", { name: "Task launched: View Task" }),
   ).toHaveAttribute("href", `/w/${sharedId}/tasks/${taskId}`);

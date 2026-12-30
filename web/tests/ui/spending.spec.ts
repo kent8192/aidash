@@ -1,7 +1,6 @@
-/** What was spent, and the limits of the Tenant, its Workspaces and Tasks. */
+/** What the Tenant, its Workspaces and Tasks spent, down to each call. */
 import type { Page } from "@playwright/test";
 import {
-  allowance,
   attempt,
   member,
   minutes,
@@ -9,10 +8,12 @@ import {
   personalTenant,
   sharedId,
   sharedTenant,
+  spending as spent,
   taskId,
   uuid,
 } from "../workspace-data.ts";
-import { expect, sentTo, test } from "../workspace-fixture.ts";
+import { selectDashboardLanguage } from "../auth-fixture.ts";
+import { expect, test } from "../workspace-fixture.ts";
 import { restrictedId } from "../furnished-world.ts";
 import { signInAs } from "../workspace-server.ts";
 
@@ -22,28 +23,26 @@ const section = (page: Page, title: string) =>
     has: page.getByRole("heading", { name: title, exact: true }),
   });
 
-test("the month keeps apart what is settled, reserved and held for the judge", async ({
+test("the month keeps apart what has a price, a plan covers or nobody knows", async ({
   page,
   world,
 }) => {
   const { usage } = world.shelves[sharedId];
-  const workspace = world.workspaces.find(({ id }) => id === sharedId)!;
-  workspace.monthly_budget_nanocredits = 40_000_000_000;
-  usage.workspace = allowance({
+  usage.workspace = spent({
     spent_nanocredits: 11_000_000_000,
-    reserved_nanocredits: 2_000_000_000,
-    judge_headroom_nanocredits: 4_000_000_000,
+    included_calls: 4,
+    unknown_cost_calls: 1,
   });
   usage.tasks = [
     {
-      ...allowance({
-        limit_nanocredits: 5_000_000_000,
-        spent_nanocredits: 1_000_000_000,
-        reserved_nanocredits: 500_000_000,
-        judge_headroom_nanocredits: 500_000_000,
-      }),
+      ...spent({ spent_nanocredits: 1_000_000_000, unknown_cost_calls: 1 }),
       task_id: taskId,
       title: "Compare three papers",
+    },
+    {
+      ...spent({ spent_nanocredits: 0, included_calls: 4 }),
+      task_id: uuid(21),
+      title: "Check the figures",
     },
   ];
   usage.attempts = [
@@ -70,79 +69,75 @@ test("the month keeps apart what is settled, reserved and held for the judge", a
       settled_at: null,
       created_at: minutes(-90),
     }),
+    attempt({
+      attempt_id: uuid(1304),
+      payment: "included",
+      actual_nanocredits: null,
+      created_at: minutes(-20),
+    }),
+    attempt({
+      attempt_id: uuid(1305),
+      actual_nanocredits: null,
+      input_tokens: null,
+      output_tokens: null,
+      created_at: minutes(-25),
+    }),
   ];
   await page.goto(spending);
   const month = section(page, "Monthly spend: Research");
-  // 40 less the 11 that are settled, 2 on their way and 4 for the judge.
   for (const fact of [
-    /Available for work\s*23.00 credits/,
-    /Budget cap\s*40.00 credits/,
-    /Settled spend\s*11.00 credits/,
-    /In-flight reservation\s*2.00 credits/,
-    /Reserved for Goal Judge\s*4.00 credits/,
+    /Spent\s*11.00 credits/,
+    /Included in plan\s*4 calls/,
+    /Unknown\s*1 call/,
+    /Input tokens\s*120,000/,
+    /Output tokens\s*8,000/,
   ])
     await expect(month).toContainText(fact);
   const byTask = section(page, "Spend by Task");
-  await expect(byTask).toContainText("1.00 / 5.00 credits");
-  await byTask.getByText("Reservation & headroom breakdown").click();
-  await expect(byTask).toContainText(/Available for work\s*3.00 credits/);
+  await expect(byTask).toContainText("1.00 credits · Unknown: 1 call");
+  // What a subscription covers did not cost nothing.
+  await expect(byTask).toContainText(
+    "Check the figuresIncluded in plan: 4 calls",
+  );
   // The ledger is folded away. What is still open comes first in it, although
   // it is the oldest.
   const calls = page.locator("#main").getByRole("row");
   await expect(calls).toHaveCount(0);
-  await page.getByText("Model dispatch log (4)").click();
-  await expect(calls.nth(1)).toContainText(/Goal Judge.*Reserved/);
-  await expect(calls.nth(2)).toContainText(/Execution.*—.*Outcome unconfirmed/);
+  await page.getByText("Model dispatch log (6)").click();
+  await expect(calls.nth(1)).toContainText(/Goal Judge.*—In flight/);
+  await expect(calls.nth(2)).toContainText(/Execution.*—Outcome unconfirmed/);
   await expect(calls.nth(3)).toContainText(/Dreaming.*Not dispatched/);
-  await expect(calls.nth(4)).toContainText(/Execution.*Settled/);
+  await expect(calls.nth(4)).toContainText(
+    /Execution4,000 \/ 2500\.012Settled/,
+  );
+  await expect(calls.nth(5)).toContainText(/Included in planSettled/);
+  await expect(calls.nth(6)).toContainText(/— \/ —UnknownSettled/);
+  await selectDashboardLanguage(page, "ja-JP");
+  await expect(calls.nth(5)).toContainText("契約内");
+  await expect(calls.nth(6)).toContainText("不明");
 });
 
 test.describe("a Tenant with two Workspaces", () => {
   test.use({ start: "furnished" });
 
-  test("sets a limit for all of them and a lower one for each", async ({
+  test("adds up what all of them spent, without any limit to set", async ({
     page,
     world,
   }) => {
-    await page.goto(spending);
-    await page.getByLabel("Monthly credits").fill("60");
-    await page.getByRole("button", { name: "Update Budget" }).click();
-    await expect(section(page, "Current billing period")).toContainText(
-      /Budget cap\s*60.00 credits/,
-    );
-    const save = page.getByRole("button", {
-      name: "Save limit for Peer review",
+    Object.assign(world.shelves[restrictedId].usage.workspace, {
+      spent_nanocredits: 500_000_000,
+      included_calls: 2,
     });
-    const limit = page.getByLabel("Monthly limit for Peer review");
-    await expect(save).toBeDisabled();
-    await limit.fill("80");
-    await expect(page.getByRole("status")).toContainText([
-      "Exceeds the Tenant Budget, which will trigger first.",
-    ]);
-    await limit.fill("12.5");
-    await expect(page.getByText(/^Exceeds the Tenant/)).toHaveCount(0);
-    await save.click();
-    await expect(save).toBeDisabled();
-    // Taking a limit away is not the same as a limit of nothing.
-    await page.getByLabel("Monthly limit for Research").fill("");
-    await page.getByRole("button", { name: "Save limit for Research" }).click();
-    await expect(section(page, "Monthly spend: Research")).not.toContainText(
-      "10.00 credits",
-    );
-    expect(world.requests).toEqual([
-      {
-        route: "PATCH /api/tenants/:tenant",
-        body: { monthly_budget_nanocredits: 60_000_000_000 },
-      },
-      {
-        route: "PATCH /api/workspaces/:ws",
-        body: { monthly_budget_nanocredits: 12_500_000_000 },
-      },
-      {
-        route: "PATCH /api/workspaces/:ws",
-        body: { monthly_budget_nanocredits: null },
-      },
-    ]);
+    await page.goto(spending);
+    const month = section(page, "Current billing period");
+    await expect(month).toContainText(/Spent\s*2.50 credits/);
+    await expect(month).toContainText(/Included in plan\s*2 calls/);
+    await expect(month).toContainText(/Input tokens\s*240,000/);
+    const main = page.locator("#main");
+    await expect(main.getByRole("spinbutton")).toHaveCount(0);
+    await expect(
+      main.getByRole("button", { name: /^(Update|Save)/ }),
+    ).toHaveCount(0);
   });
 
   test("shows the calls of one Workspace at a time, once joined", async ({
@@ -150,7 +145,7 @@ test.describe("a Tenant with two Workspaces", () => {
     world,
   }) => {
     await page.goto(`${spending}?workspace=${restrictedId}`);
-    // Its Budget is open to an administrator, its Tasks are not.
+    // An administrator who has not joined it sees none of its calls.
     await expect(section(page, "Monthly spend: Research")).toBeVisible();
     await expect(page.getByLabel("Inspect Workspace")).toHaveCount(0);
     world.shelves[restrictedId].joined.push(owner);
@@ -161,7 +156,7 @@ test.describe("a Tenant with two Workspaces", () => {
     await expect(page).toHaveURL(new RegExp(`workspace=${sharedId}`));
   });
 
-  test("shows a Member their Workspaces and no Budget to change", async ({
+  test("shows a Member their Workspaces and not the whole Tenant", async ({
     page,
     world,
   }) => {
@@ -169,42 +164,21 @@ test.describe("a Tenant with two Workspaces", () => {
     await page.goto(spending);
     await expect(page.getByLabel("Inspect Workspace")).toBeVisible();
     await expect(section(page, "Spend by Task")).toBeVisible();
-    for (const title of [
-      "Current billing period",
-      "Monthly Tenant Budget",
-      "Workspace sub-limits",
-    ])
-      await expect(
-        page.getByRole("heading", { name: title, exact: true }),
-      ).toHaveCount(0);
-    await expect(
-      page.locator("#main").getByRole("button", { name: /^(Update|Save)/ }),
-    ).toHaveCount(0);
+    await expect(section(page, "Current billing period")).toHaveCount(0);
   });
 });
 
 test.describe("one person with one Workspace", () => {
   test.use({ start: "personal" });
 
-  test("has one Budget and no words about Tenants", async ({ page, world }) => {
+  test("has one sum and no words about Tenants", async ({ page }) => {
     await page.goto(`/t/${personalTenant}/spending`);
-    await expect(
-      page.getByRole("heading", {
-        name: "Monthly spending limit",
-        exact: true,
-      }),
-    ).toBeVisible();
-    await expect(page.locator("#main")).not.toContainText(/Tenant/);
-    await expect(
-      page.getByRole("heading", { name: "Workspace sub-limits" }),
-    ).toHaveCount(0);
-    await page.getByLabel("Monthly credits").fill("5");
-    await page.getByRole("button", { name: "Update Budget" }).click();
     await expect(section(page, "Current billing period")).toContainText(
-      /Budget cap\s*5.00 credits/,
+      /Spent\s*2.00 credits/,
     );
-    expect(sentTo(world, "PATCH /api/tenants/:tenant")).toEqual([
-      { monthly_budget_nanocredits: 5_000_000_000 },
-    ]);
+    await expect(page.locator("#main")).not.toContainText(/Tenant/);
+    await expect(page.getByRole("heading", { name: /^Monthly/ })).toHaveCount(
+      0,
+    );
   });
 });

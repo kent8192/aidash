@@ -5,7 +5,7 @@ import { queries } from "../api/queries";
 import type { HistoryDisclosure } from "../api/types";
 import { FormFooter, onSubmit } from "../components/form";
 import { Check, Facts, formClass, Notice } from "../components/patterns";
-import { formatCredits, formatDate } from "../format";
+import { formatDate } from "../format";
 import { useCopy, useI18n } from "../ui";
 import { useWorkspace } from "./context";
 import { workspaceCopy } from "./copy";
@@ -32,7 +32,6 @@ export function JoinForm() {
       );
     },
   });
-  const limit = workspace.monthly_budget_nanocredits;
   return (
     <form
       className={formClass}
@@ -44,16 +43,7 @@ export function JoinForm() {
         {copy.joinBody}
       </p>
       <Facts
-        items={[
-          [copy.joinCreated, formatDate(workspace.created_at, locale)],
-          [
-            copy.joinBudget,
-            limit === null
-              ? copy.joinNoBudget
-              : copy.credits(formatCredits(limit, locale)),
-            true,
-          ],
-        ]}
+        items={[[copy.joinCreated, formatDate(workspace.created_at, locale)]]}
       />
       <Notice tone="warning">
         <Check

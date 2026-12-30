@@ -14,14 +14,14 @@ const text = localized(
     startHint:
       "Participants start immediately and self-organize. If this exceeds distinct Agents, multiple Runs share the same Agent definition.",
     most: "Max concurrent Participants",
-    mostHint: `Up to ${MAX_PARTICIPANTS}. Help requests can scale active Runs up to this cap within Budget limits.`,
+    mostHint: `Up to ${MAX_PARTICIPANTS}. Help requests can scale active Runs up to this cap.`,
   },
   {
     start: "開始時の参加者数",
     startHint:
       "タスク開始と同時に起動し自律協調します。登録エージェント数を上回る場合、同一エージェントが複数 Run で起動されます。",
     most: "最大同時実行数",
-    mostHint: `上限 ${MAX_PARTICIPANTS}。協力要請（Help request）に応じて予算内でこの上限まで自動スケールします。`,
+    mostHint: `上限 ${MAX_PARTICIPANTS}。協力要請（Help request）に応じてこの上限まで自動スケールします。`,
   },
 );
 

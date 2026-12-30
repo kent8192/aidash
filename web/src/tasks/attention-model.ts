@@ -1,5 +1,4 @@
 import type {
-  Allowance,
   Approval,
   CompletionCandidate,
   Judgment,
@@ -7,7 +6,6 @@ import type {
   TaskDetail,
 } from "../api/types.ts";
 import { decisionOf, openApprovals } from "../approvals/model.ts";
-import { leftFor } from "../usage/model.ts";
 import { openQuestion, type JudgeQuestion } from "./candidates-model.ts";
 import { isOpen, usedLimits, type UsedLimits } from "./model.ts";
 
@@ -25,8 +23,6 @@ export type Card = {
   | { kind: "run_question"; asked: Message }
   /** The Task as a whole waits, perhaps because it used up a limit. */
   | { kind: "paused"; used: UsedLimits }
-  /** One of the Budgets has no room for the next call of these Runs. */
-  | { kind: "budget"; runs: readonly string[] }
 );
 
 /** What the cards are made from; `undefined` is what is not read yet. */
@@ -102,21 +98,6 @@ export function cardsOf(task: TaskDetail, reads: Reads): Card[] {
         asked: question,
       });
   }
-  const parked = task.runs.filter(
-    ({ wait_reason }) => wait_reason === "budget",
-  );
-  if (parked.length > 0) {
-    const runs = parked.map(({ id }) => id);
-    cards.push({
-      kind: "budget",
-      key: "budget",
-      ids: [task.id, ...runs],
-      since: parked
-        .map(({ last_progress_at }) => last_progress_at)
-        .reduce((first, time) => (time < first ? time : first)),
-      runs,
-    });
-  }
   if (task.status === "waiting_for_human") {
     const used = usedLimits(task);
     const needed = neededReads(task, reads.candidates);
@@ -143,30 +124,4 @@ export function cardNamed(
   return id === undefined
     ? undefined
     : cards.find(({ ids }) => ids.includes(id));
-}
-
-const scopes = ["task", "workspace", "tenant"] as const;
-/** One of the limits that every call of a Task has to fit under. */
-export type Cap = {
-  scope: (typeof scopes)[number];
-  limit: number;
-  left: number;
-};
-/**
- * The limit that stops the Task: the one that leaves the least, and of equal
- * ones the closest to the Task. A stopped call can be bigger than what is
- * left, so something may be left of it.
- */
-export function tightestCap(
-  allowances: Partial<Record<Cap["scope"], Allowance>>,
-): Cap | null {
-  let tightest: Cap | null = null;
-  for (const scope of scopes) {
-    const allowance = allowances[scope];
-    const limit = allowance?.limit_nanocredits ?? null;
-    const left = allowance ? leftFor(allowance, "work") : null;
-    if (limit === null || left === null) continue;
-    if (!tightest || left < tightest.left) tightest = { scope, limit, left };
-  }
-  return tightest;
 }

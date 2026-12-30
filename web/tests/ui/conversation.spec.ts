@@ -32,7 +32,7 @@ const said = (page: Page, text: string) =>
 const box = (page: Page) => page.getByRole("textbox", { name: "Message" });
 const send = (page: Page) => page.getByRole("button", { name: /^Send/ });
 const pane = (page: Page) =>
-  page.getByRole("complementary", { name: "Goal, outcomes & budget" });
+  page.getByRole("complementary", { name: "Goal, outcomes & usage" });
 const part = (page: Page, name: string) =>
   pane(page).getByRole("region", { name });
 const showBoard = (page: Page) =>
@@ -413,7 +413,6 @@ test("another Member follows and talks, but does not steer", async ({
       name: /^(Revise Goal|Stop Task|Message actions for)/,
     }),
   ).toHaveCount(0);
-  await expect(page.getByText("Adjust Task budget cap")).toHaveCount(0);
   await box(page).fill("Hello from Ren");
   await send(page).click();
   await expect(said(page, "Hello from Ren")).toHaveCount(1);
@@ -498,28 +497,26 @@ test("many Artifacts show their newest first and the rest on demand", async ({
   await expect(versions).toHaveCount(30);
 });
 
-test("the Requester changes what one Task may spend", async ({
+test("a Task shows what it used and how far it may scale", async ({
   page,
   world,
 }) => {
   const shelf = busyTask(world);
+  Object.assign(shelf.usage.tasks[0], { included_calls: 3 });
   await page.goto(address);
-  const spending = part(page, "Budget & spend");
-  await expect(spending).toContainText(/Available for work\s*2\.31 credits/);
-  await spending.getByText("Adjust Task budget cap").click();
-  await spending.getByLabel("Task cap (credits)").fill("6");
-  await spending.getByRole("button", { name: "Update cap" }).click();
-  await expect(page.getByText("Budget cap updated")).toBeVisible();
-  expect(world.requests).toEqual([
-    {
-      route: "PATCH /api/workspaces/:ws/tasks/:task",
-      body: { budget_limit_nanocredits: 6_000_000_000 },
-    },
-  ]);
-  expect(shelf.tasks[0].budget_limit_nanocredits).toBe(6_000_000_000);
-  await spending.getByText("Runs & limits").click();
-  await expect(spending).toContainText(/Max concurrency\s*8/);
-  await expect(spending).toContainText(/Judgment attempts\s*2 \/ 5/);
+  const usage = part(page, "Usage");
+  for (const fact of [
+    /Spent\s*1\.25 credits/,
+    /Included in plan\s*3 calls/,
+    /Input tokens\s*120,000/,
+    /Output tokens\s*8,000/,
+  ])
+    await expect(usage).toContainText(fact);
+  await expect(usage).not.toContainText("Unknown");
+  await expect(usage.getByRole("textbox")).toHaveCount(0);
+  await usage.getByText("Runs & limits").click();
+  await expect(usage).toContainText(/Max concurrency\s*8/);
+  await expect(usage).toContainText(/Judgment attempts\s*2 \/ 5/);
 });
 
 test("on a phone the Goal and the outcomes are one button away", async ({
@@ -531,9 +528,9 @@ test("on a phone the Goal and the outcomes are one button away", async ({
   await page.goto(address);
   await expect(log(page)).toBeVisible();
   await expect(pane(page)).toHaveCount(0);
-  await page.getByRole("button", { name: "Goal, outcomes & budget" }).click();
+  await page.getByRole("button", { name: "Goal, outcomes & usage" }).click();
   const sheet = page.getByRole("dialog", {
-    name: "Goal, outcomes & budget",
+    name: "Goal, outcomes & usage",
   });
   await expect(sheet.getByRole("region", { name: "Goal" })).toContainText(
     "Compare the three papers",

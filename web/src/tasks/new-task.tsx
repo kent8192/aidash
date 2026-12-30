@@ -5,7 +5,6 @@ import { harnessNames, type EngineSupply } from "../agents/engine";
 import { api } from "../api/client";
 import { queries, refreshRegistry } from "../api/queries";
 import type { Agent, AgentEngine, Task } from "../api/types";
-import { CreditsField } from "../components/credits-field";
 import { FormFooter, onSubmit } from "../components/form";
 import { Disclosure, formClass, Hint, pairClass } from "../components/patterns";
 import { Button } from "../components/ui/button";
@@ -41,9 +40,6 @@ const text = localized(
       "Becomes Goal rev 1 and starts immediately. Include clear acceptance criteria so the Goal Judge can verify completion.",
     files: "Attach files",
     chosenFiles: (count: number) => `Input files (${count} selected)`,
-    limit: "Task budget cap (credits)",
-    limitHint:
-      "Optional. Monthly Workspace and Tenant Budgets still apply. A portion is reserved for Goal judgment.",
     more: "Title & judgment cap",
     name: "Task title",
     nameHint:
@@ -55,7 +51,6 @@ const text = localized(
     moreAgents: (count: number) => `+${count} more`,
     scale: (start: number, most: number) =>
       `${start} initial, up to ${most} concurrent`,
-    noLimit: "No Task cap",
     change: "Customize",
     setUp: "Configure an Agent engine",
     setUpBody: (agents: boolean): string =>
@@ -75,9 +70,6 @@ const text = localized(
       "この内容がゴール v1 として登録され、直ちに作業が始まります。完了条件を明記するとゴール判定が正確になります。",
     files: "入力ファイルを添付",
     chosenFiles: (count) => `入力ファイル（${count} 件選択中）`,
-    limit: "タスク予算上限（クレジット）",
-    limitHint:
-      "任意。月間のワークスペース・テナント予算は常に適用されます。一部はゴール判定用に確保されます。",
     more: "タイトルと判定回数",
     name: "タスクタイトル",
     nameHint: "任意。空欄の場合はゴール本文から自動生成されます。",
@@ -87,7 +79,6 @@ const text = localized(
     summary: "実行設定の概要",
     moreAgents: (count) => `ほか ${count} 体`,
     scale: (start, most) => `開始 ${start} 体・最大同時 ${most} 体`,
-    noLimit: "個別上限なし",
     change: "設定を変更",
     setUp: "エージェントの実行基盤を設定",
     setUpBody: (agents) =>
@@ -243,11 +234,6 @@ export function NewTaskForm({ cancel }: { cancel?: () => void }) {
               }
             />
             <ScaleFields />
-            <CreditsField
-              name="limit"
-              label={copy.limit}
-              hint={copy.limitHint}
-            />
             <Disclosure summary={copy.more}>
               <div className={pairClass}>
                 <Field label={copy.name} hint={copy.nameHint}>
@@ -339,7 +325,6 @@ function Summary({ agents, change }: { agents: Agent[]; change: () => void }) {
       <span className="tabular">
         {copy.scale(DEFAULT_PARTICIPANTS, DEFAULT_CONCURRENCY)}
       </span>
-      <span>{copy.noLimit}</span>
       <Button type="button" variant="outline" size="sm" onClick={change}>
         {copy.change}
       </Button>

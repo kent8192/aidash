@@ -13,7 +13,6 @@ import {
   mainArgument,
   matchingCommands,
   orderSessions,
-  readableField,
   registryKindOf,
   resultLine,
   waitingSince,
@@ -77,10 +76,10 @@ test("a slash offers what can follow, until the command is written out", () => {
     "script",
     "connection",
     "workspace",
-    "budget",
   ]);
   assert.deepEqual(matchingCommands("/s"), ["skill", "script"]);
-  assert.deepEqual(matchingCommands("/BUD"), ["budget"]);
+  assert.deepEqual(matchingCommands("/WOR"), ["workspace"]);
+  assert.deepEqual(matchingCommands("/bud"), []);
   for (const prompt of ["", "s", "/x", "/agent ", "Use /agent", "/agent\n"])
     assert.deepEqual(matchingCommands(prompt), [], JSON.stringify(prompt));
 
@@ -209,7 +208,7 @@ test("the screen beside marks what the newest turn wrote, and no more", () => {
       diffs: [
         diff(),
         diff({ target_id: uuid(61), change: "removed" }),
-        diff({ target_kind: "budget", target_id: null }),
+        diff({ target_kind: "invitation", target_id: null }),
       ],
     }),
   ];
@@ -293,16 +292,6 @@ test("a change is shown with its surroundings, and the rest is counted", () => {
   assert.ok(performance.now() - started < 1000);
 });
 
-test("amounts in a change are credits, whatever unit the server counts", () => {
-  const field = "monthly_budget_nanocredits";
-  assert.deepEqual(
-    readableField({ field, before: null, after: "2500000000" }, "en-US"),
-    { field: "monthly_budget", before: null, after: "2.50" },
-  );
-  const other = { field: "name", before: "1", after: "2" };
-  assert.equal(readableField(other, "en-US"), other);
-});
-
 test("code keeps every character that it had when it is coloured", () => {
   const lines = [
     'const total = 12; // "two"',
@@ -335,6 +324,6 @@ test("code keeps every character that it had when it is coloured", () => {
 test("a changed item is found where the Registry lists its kind", () => {
   assert.equal(registryKindOf("agent"), "agents");
   assert.equal(registryKindOf("connection"), "connections");
-  for (const kind of ["workspace", "budget", "invitation"])
+  for (const kind of ["workspace", "invitation"])
     assert.equal(registryKindOf(kind), null);
 });
