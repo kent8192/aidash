@@ -1,4 +1,4 @@
--- A changed destination, target or argument needs its own consent (ADR 0286).
+-- A changed destination, target or argument needs its own consent (ADR 0289).
 CREATE TRIGGER tool_consents_keep_their_call BEFORE UPDATE ON public.tool_consents
     FOR EACH ROW WHEN (
         (to_jsonb(NEW) - ARRAY['status', 'decided_by', 'decided_at', 'updated_at'])
@@ -39,7 +39,7 @@ CREATE TRIGGER external_operations_keep_what_was_sent BEFORE UPDATE ON public.ex
     EXECUTE FUNCTION public.aidash_refuse_change('a sent operation keeps what was sent, by whom and when');
 
 -- A person's word that nothing arrived is not evidence, and nothing but evidence
--- may move an operation that may have left (ADR 0283).
+-- may move an operation that may have left (ADR 0286).
 CREATE TRIGGER external_operations_settle_on_evidence BEFORE UPDATE ON public.external_operations
     FOR EACH ROW WHEN (
         NOT (NEW.receipts_json @> OLD.receipts_json AND NEW.reports_json @> OLD.reports_json)
@@ -72,7 +72,7 @@ CREATE TRIGGER external_operations_leave_only_when_reserved BEFORE UPDATE ON pub
         'an operation is sent only after it was reserved, and never once a person stopped it');
 
 -- A receipt settles the attempt it belongs to, once. It may come late, and it
--- outranks an earlier belief that nothing was sent (ADR 0282).
+-- outranks an earlier belief that nothing was sent (ADR 0285).
 CREATE TRIGGER inference_attempts_settle_once BEFORE UPDATE ON public.inference_attempts
     FOR EACH ROW WHEN (
         (OLD.outcome = 'completed' AND NEW.* IS DISTINCT FROM OLD.*)

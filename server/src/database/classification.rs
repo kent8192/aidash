@@ -1,4 +1,4 @@
-//! Every table's place in Tenant and Workspace isolation (ADR 0281).
+//! Every table's place in Tenant and Workspace isolation (ADR 0284).
 //!
 //! A Tenant-owned table holds what all Workspaces of a Tenant share, and a
 //! Workspace-owned table holds data that exists for exactly one Workspace. The

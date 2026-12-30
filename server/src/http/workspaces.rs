@@ -1,4 +1,4 @@
-//! One Workspace: its settings and who is in it (ADR 0281, ADR 0282).
+//! One Workspace: its settings and who is in it (ADR 0284, ADR 0285).
 use super::{
 	tenants::{Accept, Member, present, profiles, view},
 	*,

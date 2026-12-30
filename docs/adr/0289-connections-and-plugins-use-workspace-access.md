@@ -13,7 +13,7 @@ A Tenant owns one `Tenant Registry` containing `Models`, `Skills`,
 `Agents`, `Plugins`, `Script tools`, `Connections` and `Tenant secrets`.
 `Tenant Owners` and `Tenant Administrators` configure allowed destinations,
 accounts and operations on each `Connection` in the Tenant Registry,
-either directly or through the [Tenant Configurator](0289-tenant-configurator-for-the-tenant-registry.md).
+either directly or through the [Tenant Configurator](0292-tenant-configurator-for-the-tenant-registry.md).
 Each `Connection` allows either all Workspaces in the Tenant (default) or
 an explicit allowlist of Workspaces in that Tenant. The Egress gateway
 attaches credentials, meters traffic and enforces revocation and Workspace
@@ -37,11 +37,11 @@ Owner` or `Tenant Administrator` with access to the Workspace. Bind it
   and current Tenant and Workspace access on resumption.
 - Deny operations outside the allowed scope. An approval cannot expand it.
 
-A [Duty](0287-duties-deliver-events-to-ordinary-tasks.md) can have limited
+A [Duty](0290-duties-deliver-events-to-ordinary-tasks.md) can have limited
 advance consent for a recurring operation. Keep the exact-call protection
 of ADR 0075. Retire general approval modes, chains of approvers and
 automated approval judges. If an outcome is uncertain, follow the
-[recovery rules](0283-work-claims-have-bounded-ownership.md) before retrying.
+[recovery rules](0286-work-claims-have-bounded-ownership.md) before retrying.
 
 ## Plugins
 

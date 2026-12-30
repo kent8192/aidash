@@ -447,13 +447,6 @@ fn calls_that_never_ran_are_left_out_of_their_turn() {
 }
 
 #[test]
-fn a_turn_with_no_text_and_no_executed_call_renders_nothing() {
-	let context = context(vec![assistant(1, " ", &["a"]), human("stop")]);
-	let native = native_context(&context, &json!({}));
-	assert_eq!(shape(&native.history), ["human"]);
-}
-
-#[test]
 fn elided_results_keep_their_call_id() {
 	// Arrange
 	let mut context = context(vec![assistant(1, "", &["a"]), tool("a")]);

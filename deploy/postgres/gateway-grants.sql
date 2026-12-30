@@ -4,8 +4,8 @@ DO $grants$
 DECLARE
   g record;
   -- Tables that the shared DML roles do not reach: the global ones, which no row policy
-  -- protects, those that decide who may read what (ADR 0282), and the Configurator's
-  -- sessions, which no Agent of a Workspace may read (ADR 0289). A runtime role other
+  -- protects, those that decide who may read what (ADR 0285), and the Configurator's
+  -- sessions, which no Agent of a Workspace may read (ADR 0292). A runtime role other
   -- than the server has only what is granted explicitly below.
   private CONSTANT text[] := ARRAY[
     'identities', 'oidc_exchanges', 'credential_store_keys',
@@ -93,8 +93,8 @@ BEGIN
                    CASE WHEN g.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, g.relation);
   END LOOP;
 
-  -- Least-privilege grants for aidash_egress and aidash_preview (ADR 0281, ADR 0283,
-  -- ADR 0286).
+  -- Least-privilege grants for aidash_egress and aidash_preview (ADR 0284, ADR 0286,
+  -- ADR 0289).
   FOR g IN SELECT * FROM (VALUES
     ('aidash_egress', 'SELECT', ARRAY[
       'reinhardt_migrations', 'egress_grants', 'tenant_connections',

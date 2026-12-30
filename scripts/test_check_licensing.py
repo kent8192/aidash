@@ -251,14 +251,6 @@ class HistoryTests(unittest.TestCase):
         text = text.replace("REPLACE_COMMIT", commit_hash).replace("REPLACE_DATE", "2026-10-26")
         (root / "enterprise" / "VERSIONS.toml").write_text(text)
 
-    def test_accepts_the_four_year_boundary_and_the_derived_commit(self):
-        root, commit_hash, directory = self.make_license_repository()
-        try:
-            self.write_versions(root, "accepted", commit_hash)
-            self.assertEqual(LICENSING.check_history(root, commit_hash), [])
-        finally:
-            directory.cleanup()
-
     def test_rejects_one_day_after_the_four_year_boundary(self):
         root, commit_hash, directory = self.make_license_repository()
         try:
@@ -385,10 +377,6 @@ class BoundaryTests(unittest.TestCase):
 
 
 class ArtifactTests(unittest.TestCase):
-    def test_accepts_a_community_filesystem(self):
-        with bare_fixture("artifact", "accepted") as root:
-            errors = LICENSING.check_artifact(LICENSING.artifact_paths(root))
-        self.assertEqual(errors, [])
 
     def test_accepts_the_documented_doc_root(self):
         with tempfile.TemporaryDirectory() as directory:

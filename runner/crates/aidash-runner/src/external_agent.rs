@@ -844,7 +844,7 @@ impl Jobs {
 		// `/profile` holds up to 128 MiB of profile files plus up to 256 MiB
 		// of restored HOME-based session trees and runtime writes. `/context`
 		// holds up to 512 MiB of imported files plus the staged Skills and
-		// Agent Plugins (ADR 0288).
+		// Agent Plugins (ADR 0291).
 		let volumes = json!([
 			{"name": "profile", "emptyDir": {"sizeLimit": "512Mi"}},
 			{"name": "session", "emptyDir": {"sizeLimit": "512Mi"}},

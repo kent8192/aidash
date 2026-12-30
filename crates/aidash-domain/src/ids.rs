@@ -68,9 +68,9 @@ macro_rules! ids {
 ids! {
 	/// A person who can sign in. The only id here that belongs to no Tenant.
 	IdentityId;
-	/// What owns a Tenant Registry, its Workspaces and the money behind both (ADR 0281).
+	/// What owns a Tenant Registry, its Workspaces and the money behind both (ADR 0284).
 	TenantId;
-	/// The boundary of Tasks, files and Memory inside a Tenant (ADR 0281).
+	/// The boundary of Tasks, files and Memory inside a Tenant (ADR 0284).
 	WorkspaceId;
 	InvitationId;
 	TaskId;
@@ -81,21 +81,21 @@ ids! {
 	FileId;
 	CandidateId;
 	JudgmentId;
-	/// The exclusive hold on one resource of a Task, whoever has it (ADR 0283).
+	/// The exclusive hold on one resource of a Task, whoever has it (ADR 0286).
 	ClaimId;
-	/// The one durable record of an intended external action (ADR 0283).
+	/// The one durable record of an intended external action (ADR 0286).
 	OperationId;
 	ConsentId;
 	ConnectionId;
 	/// One paid model dispatch: its reservation, its receipt and its settlement.
 	AttemptId;
 	NoteId;
-	/// One pinned copy of a Plugin in a Tenant Registry (ADR 0286).
+	/// One pinned copy of a Plugin in a Tenant Registry (ADR 0289).
 	PluginId;
 	DutyId;
 	DutyEventId;
 	NoticeId;
-	/// One entry in the activity of a Run (ADR 0288).
+	/// One entry in the activity of a Run (ADR 0291).
 	ActivityId;
 }
 

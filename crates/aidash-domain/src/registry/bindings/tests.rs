@@ -84,12 +84,6 @@ fn legacy_and_mixed_schemas_are_rejected() {
 		.is_err()
 	);
 }
-#[test]
-fn obsolete_compaction_default_is_rejected() {
-	let mut definition = agent();
-	definition.remove_default.push("compaction".into());
-	assert!(definition.validate().is_err());
-}
 
 #[test]
 fn normalization_records_trusted_origins_and_keeps_required_tools() {

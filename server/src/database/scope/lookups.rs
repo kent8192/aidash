@@ -77,7 +77,7 @@ pub struct TenantWorkspace {
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 	/// Whether the person may open it. An Owner or Administrator also sees the
-	/// Restricted Workspaces they have not joined (ADR 0282).
+	/// Restricted Workspaces they have not joined (ADR 0285).
 	pub is_member: bool,
 }
 crate::native_record!(TenantWorkspace {

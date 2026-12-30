@@ -82,17 +82,6 @@ like vendors without an icon, shows a one-letter mark. CC0 covers the drawings
 only; the logos remain their owners' trademarks. The notice is the package's
 `LICENSE.md` at the same version.
 
-## Anthropic skill-creator
-
-- Source [Anthropic Skills](https://github.com/anthropics/skills/tree/b9e19e6f44773509fbdd7001d77ff41a49a486c1/skills/skill-creator)
-- Revision `b9e19e6f44773509fbdd7001d77ff41a49a486c1`
-- License [Apache-2.0](crates/aidash-application/src/registry/system/skills/skill-creator/LICENSE.txt)
-
-The directory `crates/aidash-application/src/registry/system/skills/skill-creator/`
-contains the upstream files verbatim at their original relative paths (copy).
-Aidash publishes this material as a versioned Registry Skill. The separate
-`skill-creator-aidash.md` file describes how to use it within Aidash.
-
 ## Enterprise
 
 These materials are shipped under `enterprise/` but are not part of the

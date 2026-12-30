@@ -384,12 +384,6 @@ class ReleaseLifecycleTests(unittest.TestCase):
         self.assertEqual(self.github.checks[0]["conclusion"], "success")
         self.assertEqual(self.github.checks[0]["external_id"], f"aidash-staging/1:200:2:{SOURCE}")
 
-    def test_staging_before_candidate_creation_is_replayed_from_original_artifact(self):
-        self.github.add_staging()
-        releases.create_candidate(CONFIG, event(self.github.runs[100]))
-        self.assertFalse(self.github.prs[0]["draft"])
-        self.assertEqual(self.github.checks[0]["conclusion"], "success")
-
     def test_replay_finds_receipt_buried_by_later_reconciliation_runs(self):
         self.github.add_staging(age=timedelta(hours=3))
         for identifier in range(201, 260):

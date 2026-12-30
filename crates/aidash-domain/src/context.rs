@@ -180,7 +180,7 @@ pub struct Context {
 	/// Run already under way.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
-	/// What an External Agent's Run is pinned to (ADR 0288).
+	/// What an External Agent's Run is pinned to (ADR 0291).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
@@ -332,7 +332,7 @@ impl Context {
 	}
 
 	/// Install a new External Agent Run without an internal `BindingSnapshot`
-	/// or Aidash model (ADR 0288).
+	/// or Aidash model (ADR 0291).
 	pub fn admitted_external_agent(
 		agent: crate::external_agent::ExternalAgentSnapshot,
 		standing: crate::standing_instructions::StandingInstructions,
@@ -807,7 +807,7 @@ fn required_json<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContextEvent {
-	/// Delivered at a turn boundary, independently of any tool result (ADR 0287).
+	/// Delivered at a turn boundary, independently of any tool result (ADR 0290).
 	TurnNotice { notice: TurnNotice },
 	PodNotice {
 		notice: crate::agent_result::PodNotice,

@@ -1,4 +1,4 @@
-//! How many Worker Slots there should be, computed without any Worker (ADR 0284).
+//! How many Worker Slots there should be, computed without any Worker (ADR 0287).
 //!
 //! The always-on server reads what can be done now from the database and publishes this for KEDA.
 //! Every unit of work is counted under one heading, so nothing is counted twice, and whatever

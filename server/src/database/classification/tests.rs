@@ -26,7 +26,7 @@ fn tables_are_listed_once_under_an_app_that_has_migrations() {
 	}
 }
 
-/// The global tables are exactly the ones ADR 0281 names. A new table that no
+/// The global tables are exactly the ones ADR 0284 names. A new table that no
 /// Tenant owns is a decision, not a default.
 #[test]
 fn only_the_named_tables_belong_to_no_tenant() {

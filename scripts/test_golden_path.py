@@ -499,5 +499,56 @@ class KeylessFixtureProxyTests(unittest.TestCase):
             self.assertEqual(client.recv(1024), b"")
 
 
+class NodeLifecycleWorkerPollTests(unittest.TestCase):
+    def test_retries_transient_poll_timeouts_until_node_is_purged(self):
+        class RunningChild:
+            def poll(self):
+                return None
+
+        responses = iter([
+            TimeoutError("timed out"),
+            [{"name": "target", "state": "deleting", "retained_storage_bytes": 42}],
+            [{"name": "target", "state": "purged", "retained_storage_bytes": 0, "deletion": {"purged_at": "2026-12-29T23:00:00Z"}}],
+        ])
+        seen_timeouts = []
+
+        def poll_nodes(request_timeout):
+            seen_timeouts.append(request_timeout)
+            result = next(responses)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        row = golden_path.wait_for_node_purge(
+            poll_nodes, "target", RunningChild(), threading.Event(), timeout=5.0, poll_timeout=15.0
+        )
+        self.assertEqual(row["state"], "purged")
+        self.assertEqual(len(seen_timeouts), 3)
+        self.assertTrue(all(1.0 <= value <= 5.0 for value in seen_timeouts))
+
+    def test_raises_when_worker_exits_before_purge(self):
+        class ExitedChild:
+            def poll(self):
+                return 1
+
+        with self.assertRaisesRegex(RuntimeError, "exited before purge"):
+            golden_path.wait_for_node_purge(
+                lambda _: [], "target", ExitedChild(), threading.Event(), timeout=5.0
+            )
+
+    def test_raises_timeout_error_after_deadline_with_repeated_poll_timeouts(self):
+        class RunningChild:
+            def poll(self):
+                return None
+
+        def always_times_out(_):
+            raise TimeoutError("timed out")
+
+        with self.assertRaisesRegex(TimeoutError, "did not complete purge"):
+            golden_path.wait_for_node_purge(
+                always_times_out, "target", RunningChild(), threading.Event(), timeout=0.05
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -133,7 +133,7 @@ worker:
   autoscaling:
     enabled: false
     minReplicaCount: 0
-    # 16 Pods of 64 Slots are the 1,024 Slots of ADR 0284.
+    # 16 Pods of 64 Slots are the 1,024 Slots of ADR 0287.
     maxReplicaCount: 16
     pollingInterval: 15
     cooldownPeriod: 300

@@ -1,4 +1,4 @@
-//! What a Run reads between two turns about its Task (ADR 0287).
+//! What a Run reads between two turns about its Task (ADR 0290).
 
 use super::super::{AgentNotice, Notify, Quote, QuoteAuthor, named};
 use crate::message::Author;

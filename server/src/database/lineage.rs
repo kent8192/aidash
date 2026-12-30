@@ -1,6 +1,6 @@
-//! The check that a database is new or this release's own (ADR 0281).
+//! The check that a database is new or this release's own (ADR 0284).
 //!
-//! Releases before ADR 0281 kept another schema under another migration history.
+//! Releases before ADR 0284 kept another schema under another migration history.
 //! This release neither opens nor converts it. A database's name and address say
 //! nothing about what it holds: a new installation can be pointed at an old one's
 //! `aidash_a` by mistake. So whatever migrates a database, provisions its roles or
@@ -23,7 +23,7 @@ const LEDGER: &str = "reinhardt_migrations";
 /// is this release's.
 const FIRST_MIGRATION: (&str, &str) = ("workspaces", "0001_workspace_scope");
 
-/// Tables that the releases before ADR 0281 had and this one must never create.
+/// Tables that the releases before ADR 0284 had and this one must never create.
 /// They are there to recognise an old installation by, not to list its schema: a
 /// database with tables and no [`FIRST_MIGRATION`] is refused whatever the tables
 /// are called. `tenants` tells nothing, because both histories have it.
@@ -76,7 +76,7 @@ pub struct IncompatibleLegacyDatabase {
 /// How a database showed that it isn't this release's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegacyEvidence {
-	/// Tables that only releases before ADR 0281 had.
+	/// Tables that only releases before ADR 0284 had.
 	Tables(Vec<String>),
 	/// Applied migrations of another history, as `app/name`.
 	Migrations(Vec<String>),

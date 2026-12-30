@@ -1,4 +1,4 @@
-//! External Agents behind ACP (ADR 0288): the internal API that the Pod of a job talks to, the
+//! External Agents behind ACP (ADR 0291): the internal API that the Pod of a job talks to, the
 //! accounts that people sign in to, and the money side of the model gateway.
 //!
 //! A Pod holds one token for one operation. What it may do is read from the Run, or from the

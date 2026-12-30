@@ -39,7 +39,7 @@ $lookup$;
 
 -- Within one Tenant, so it needs that Tenant's scope and answers nobody who isn't a
 -- member. An Owner or Administrator also sees the Restricted Workspaces they
--- haven't joined, with `is_member` false: those they may run but not read (ADR 0282).
+-- haven't joined, with `is_member` false: those they may run but not read (ADR 0285).
 CREATE FUNCTION public.aidash_tenant_workspaces(person uuid)
 RETURNS TABLE (
     id uuid,

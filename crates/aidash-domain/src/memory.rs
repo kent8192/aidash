@@ -1,4 +1,4 @@
-//! What a Workspace remembers (ADR 0282).
+//! What a Workspace remembers (ADR 0285).
 //!
 //! Each Workspace has one Memory. A note in it is a suggestion, whoever wrote it and whatever it
 //! says about itself: nothing here ranks one note above another, marks one as true or shows one to

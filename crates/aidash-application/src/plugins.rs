@@ -1,4 +1,4 @@
-//! Pinning, exercising and saving one exact Plugin copy (ADR 0286).
+//! Pinning, exercising and saving one exact Plugin copy (ADR 0289).
 //!
 //! An administrator takes a package into the Registry of the Tenant and tests it there. A Run tests
 //! what it published itself in its Workspace. That leaves nothing in the Registry.

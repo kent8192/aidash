@@ -1,4 +1,4 @@
-//! A Duty delivers events to ordinary Tasks (ADR 0287). Only its Requester
+//! A Duty delivers events to ordinary Tasks (ADR 0290). Only its Requester
 //! may enable it. Event input is data and cannot change the reviewed Goal.
 use crate::consent::{
 	CallEffect, ConsentRefusal, Decision, ExactCall, WorkspaceConnection, decide,

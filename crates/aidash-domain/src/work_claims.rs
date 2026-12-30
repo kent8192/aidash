@@ -1,4 +1,4 @@
-//! Work Claims: who works on one identified piece of a Task, and until when (ADR 0283).
+//! Work Claims: who works on one identified piece of a Task, and until when (ADR 0286).
 //!
 //! Exploring needs no claim: several Runs may announce the same open question and all report what
 //! they find. A claim is for work with a stable identity, such as page 123 of one input version. It

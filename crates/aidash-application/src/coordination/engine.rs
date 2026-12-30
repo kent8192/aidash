@@ -1,4 +1,4 @@
-//! What a Run works by: the definition of its Agent and the engine that executes it (ADR 0288).
+//! What a Run works by: the definition of its Agent and the engine that executes it (ADR 0291).
 //!
 //! A participant's engine is part of its pinned definition. The two roles that Aidash plays itself
 //! have none, so they take one that the Task's own Agents run on.

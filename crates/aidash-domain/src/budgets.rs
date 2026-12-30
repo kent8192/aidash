@@ -1,5 +1,5 @@
 //! What a Tenant, a Workspace and a Task may spend, and the reservation behind every paid model
-//! call (ADR 0282).
+//! call (ADR 0285).
 //!
 //! A call needs room in each Budget around it: the Tenant's for the month, the Workspace's for the
 //! month where it has one, and the Task's where it has one.

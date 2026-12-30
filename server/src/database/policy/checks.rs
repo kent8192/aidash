@@ -1,4 +1,4 @@
-//! What a build's migrations must do with row-level policies (ADR 0281).
+//! What a build's migrations must do with row-level policies (ADR 0284).
 //!
 //! This file is test source, not part of the library, shared by `#[path]`
 //! like `classification/comparison.rs`: Community's unit tests run it on

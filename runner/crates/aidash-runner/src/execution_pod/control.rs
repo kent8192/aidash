@@ -83,7 +83,9 @@ impl ExecutionPodControl for Controller {
 		call: TaskRequest<OperationRequest>,
 	) -> Reply<CommandResult> {
 		let (at, request) = self.bind(task, call, Gate::Supervision).await?;
-		at.reply(&at.scope.settle(&request.operation_id, None).await?)
+		let mut record = at.scope.settle(&request.operation_id, None).await?;
+		at.scope.show_output(&mut record).await?;
+		at.reply(&record)
 	}
 	async fn stop_command(
 		&self,

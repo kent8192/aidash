@@ -1,4 +1,4 @@
-//! Exclusive work and immutable results in one Workspace transaction (ADR 0283).
+//! Exclusive work and immutable results in one Workspace transaction (ADR 0286).
 use crate::coordination::{TaskState, WorkspaceState};
 use crate::{Error, Result};
 use aidash_domain::{

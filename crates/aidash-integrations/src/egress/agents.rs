@@ -1,4 +1,4 @@
-//! Model access of External Agents (ADR 0288). A harness sends its model requests to
+//! Model access of External Agents (ADR 0291). A harness sends its model requests to
 //! `/v3/external-agent-gateway/{provider}/{operation}/…` with the token of its one
 //! operation. The gateway puts the Tenant's API key in the token's place, settles
 //! what the request used, and cuts the answer once the Run may no longer act.

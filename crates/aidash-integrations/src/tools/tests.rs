@@ -295,7 +295,9 @@ mod destinations {
 			.unwrap()
 		});
 		let base = format!("http://127.0.0.1:{port}");
-		let transport = tools(&[&base]);
+		// No test can be given port 1, unlike a port that a stopped server released.
+		let closed = "http://127.0.0.1:1";
+		let transport = tools(&[&base, closed]);
 		let rate = ToolConfig::Http {
 			endpoint: format!("{base}/rate"),
 			replay: aidash_domain::tool::Replay::ReadOnly,
@@ -332,15 +334,12 @@ mod destinations {
 			);
 		}
 		server.abort();
-		let _ = server.await;
-		// The first client may still hold a connection that the server is closing.
-		let transport = tools(&[&base]);
 		let error =
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 				|_| {},
 				async |outside| {
 					transport
-						.invoke(outside, &http(base), json!({}), "key", None)
+						.invoke(outside, &http(closed.into()), json!({}), "key", None)
 						.await
 				},
 			))

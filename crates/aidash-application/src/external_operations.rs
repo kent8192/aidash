@@ -1,5 +1,5 @@
 //! A Task reserves an action in one transaction, dispatches it once outside any
-//! transaction, and reconciles that same record even after its Run ends (ADR 0283).
+//! transaction, and reconciles that same record even after its Run ends (ADR 0286).
 use crate::coordination::{TaskState, WorkspaceState};
 use crate::{Error, Result};
 use aidash_domain::{

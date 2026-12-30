@@ -58,7 +58,7 @@ Register the participating Nodes on each other with `atomic_transactions` set. S
 
 ## Manifest mutations
 
-Put each mutation in the target participant's `mutations` array. Set `expected_revision` to the current nonnegative revision of the resource being changed. Each participant can change a given resource only once per manifest. The [manifest types](../crates/aidash-domain/src/transactions.rs) define the accepted fields.
+Put each mutation in the target participant's `mutations` array. Set `expected_revision` to the current nonnegative revision of the resource being changed. Each participant can change a given resource only once per manifest. The manifest types define the accepted fields.
 
 ### Rename a Thread
 

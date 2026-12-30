@@ -1,5 +1,5 @@
 //! What a Run did, step by step, in one form for Aidash's own loop and every External Agent
-//! (ADR 0288).
+//! (ADR 0291).
 //!
 //! `Graph View` replays it beside the Board. It tells what happened and when, how much of the
 //! Workspace reached the model and what that cost. It never names where credentials are kept.

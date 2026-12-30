@@ -58,7 +58,7 @@ pub struct Inference {
 pub use aidash_capability::{Maintenance as MaintenancePurpose, Operation};
 /// Where a model-provider call gets its bearer. There is no environment source:
 /// model-provider keys come only from the Tenant's Provider Credentials (ADR 0006),
-/// and plan usage only from the Personal Tenant Owner's grant (ADR 0282).
+/// and plan usage only from the Personal Tenant Owner's grant (ADR 0285).
 #[derive(Debug, Clone)]
 pub enum Source {
 	/// The configured endpoint is called without a key.

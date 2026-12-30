@@ -1,4 +1,5 @@
 """Verify CI Success aggregate rules and ADR 0264 workflow invariants."""
+import fnmatch
 import importlib.util
 import json
 import os
@@ -21,6 +22,24 @@ SCRIPT = textwrap.dedent(re.search(r"<<'PY'\n(.*?)\n\s*PY\n", JOB, re.DOTALL).gr
 _SCOPE_SPEC = importlib.util.spec_from_file_location("ci_scope", ROOT / "scripts" / "ci_scope.py")
 ci_scope = importlib.util.module_from_spec(_SCOPE_SPEC)
 _SCOPE_SPEC.loader.exec_module(ci_scope)
+
+# Tests of local rigs and one-off tools. No workflow runs them; add new test files to ci.yml instead.
+LOCAL_ONLY_TESTS = {
+    "test_administrator_fixture.py",
+    "test_capability_exposure.py",
+    "test_compose_workloads.py",
+    "test_context_recovery_optimizer.py",
+    "test_home_ledger_drill.py",
+    "test_migration_schema_test.py",
+    "test_provider_tools_schema.py",
+    "test_repair_build.py",
+    "test_rig_monitor.py",
+    "test_rig_preflight.py",
+    "test_rig_report.py",
+    "test_rig_routes.py",
+    "test_stripe_sandbox_spike.py",
+    "test_workload_rotation.py",
+}
 
 
 def run_aggregate(results, *, mode="full", required_jobs=None, develop_desktop_ci="true"):
@@ -112,12 +131,10 @@ class WorkflowInvariantsTests(unittest.TestCase):
 
     def test_full_scope_partitions_have_matching_builds_and_archives(self):
         scope = ci_scope.compute_scope(event_name="workflow_call", ref="refs/heads/develop/0.1.0")
-        selected = json.loads(scope["rust_partitions"])
-        job = re.search(r"^  build-rust-tests:\n((?:    .*\n|\n)+)", CI_TEXT, re.MULTILINE).group(1)
-        builds = re.findall(r"--partition (\S+) --build-archive", job)
-        archives = re.findall(r"^          name: rust-tests-(\S+)$", job, re.MULTILINE)
-        self.assertCountEqual(builds, selected)
-        self.assertCountEqual(archives, selected)
+        selected = [name for group in json.loads(scope["rust_groups"]) for name in group["partitions"]]
+        group = (WORKFLOWS / "rust-group.yml").read_text()
+        # The shared action builds, names and uploads the archive of the partition it is given.
+        self.assertCountEqual(re.findall(r"^          partition: ([a-z-]+)$", group, re.MULTILINE), selected)
 
     def test_pr_workflows_schedule_base_edits_and_isolate_metadata_edits(self):
         for name, active_prefix, noop_prefix in (
@@ -464,11 +481,15 @@ else:
             value = value.get(component, {})
         self.assertEqual(value, "feat/parent")
 
-    def test_server_build_jobs_enforce_swap_post_cache_verify_serial_codegen_and_durable_artifacts(self):
+    def test_server_build_jobs_enforce_swap_post_cache_verify_a_memory_limit_and_durable_artifacts(self):
         for name in ("ci.yml", "desktop.yml", "rust-partition.yml"):
             text = (WORKFLOWS / name).read_text()
             self.assertIn("setup-ci-swap.sh", text, name)
-            self.assertIn('CARGO_BUILD_JOBS: "1"', text, name)
+            # It limits the build's memory. How many compilers may overlap differs per job (ADR 0280).
+            self.assertIn("measure-server-rustc.py", text, name)
+        group = (WORKFLOWS / "rust-group.yml").read_text()
+        self.assertIn("setup-ci-swap.sh", group)
+        self.assertLess(group.index("Swatinem/rust-cache@"), group.index("setup-ci-swap.sh --verify"))
         self.assertNotIn("retention-days: 1", CI_TEXT)
         self.assertIn("restore-server-release.sh", CI_TEXT)
         self.assertIn("restore-rust-partition.sh", (WORKFLOWS / "rust-partition.yml").read_text())
@@ -492,7 +513,7 @@ else:
                     )
                     compile_markers = [
                         body.find(marker, cache_pos)
-                        for marker in ("cargo ", "measure-server-rustc.py", "npm run build", "npm run generate:api")
+                        for marker in ("cargo ", "measure-server-rustc.py", "npm run build", "npm run generate:api", "wasm-build-release.sh")
                         if body.find(marker, cache_pos) != -1
                     ]
                     self.assertTrue(compile_markers, f"{wf_name}:{job_id} expected compile step after cache")
@@ -502,6 +523,17 @@ else:
                         f"{wf_name}:{job_id} must verify post-cache reserve before compiling",
                     )
             self.assertGreater(checked, 0, wf_name)
+
+    def test_every_script_test_runs_in_ci(self):
+        """A test file which no step or script names never fails, so nobody notices that it stopped running."""
+        callers = [*WORKFLOWS.glob("*.yml"), *(ROOT / "scripts").glob("*.sh")]
+        named = set(re.findall(r"test_[\w*]+\.py", "".join(path.read_text() for path in callers)))
+        idle = {
+            path.name
+            for path in (ROOT / "scripts").glob("test_*.py")
+            if not any(fnmatch.fnmatchcase(path.name, pattern) for pattern in named)
+        }
+        self.assertEqual(idle, LOCAL_ONLY_TESTS)
 
     def test_all_external_action_pins_use_full_40_hex_commit_shas(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):

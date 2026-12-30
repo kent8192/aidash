@@ -46,6 +46,41 @@ const HELPER_OPERATIONS: [&str; 11] = [
 	"supervise",
 ];
 
+fn command_code(req: &CommandRequest, kind: &str) -> Reply<(String, bool)> {
+	match &req.code {
+		aidash_runner_protocol::CommandCode::Script(code) => Ok((code.clone(), false)),
+		aidash_runner_protocol::CommandCode::Tests { isolated_tests }
+			if kind == "shell"
+				&& !req.background
+				&& !req.notify_on_exit
+				&& req.proxy_credential.is_none()
+				&& req.duty_thread_id.is_none()
+				&& req.expected_session_id.is_none()
+				&& req.cwd.is_none()
+				&& matches!(req.timeout_seconds, Some(1..=300)) =>
+		{
+			Ok((isolated_tests.command().to_owned(), true))
+		}
+		_ => Err(bad()),
+	}
+}
+
+#[cfg(test)]
+#[test]
+fn investigation_rejects_proxy_sessions_and_background_execution() {
+	let mut command:CommandRequest = serde_json::from_value(json!({"code":{"isolated_tests":"cargo"},"run_id":"fixture","operation_id":"test","scratch_space_id":"s","timeout_seconds":30})).unwrap();
+	assert_eq!(
+		command_code(&command, "shell").unwrap(),
+		("cargo test --offline --locked".to_owned(), true)
+	);
+	assert!(command_code(&command, "python_cell").is_err());
+	command.background = true;
+	assert!(command_code(&command, "shell").is_err());
+	command.background = false;
+	command.proxy_credential = Some(aidash_runner_protocol::EgressCredential("synthetic".into()));
+	assert!(command_code(&command, "shell").is_err());
+}
+
 fn compatible_helper(helper: &HelperManifest) -> bool {
 	helper.protocol_version.is_supported()
 		&& HELPER_OPERATIONS
@@ -61,6 +96,11 @@ const BACKGROUND_GRACE: u64 = 60;
 /// How long an interpreter that does not end keeps its Pod while another cell
 /// there has no saved result.
 const CELL_RESULT_GRACE: f64 = 60.;
+/// The most output the Pod helper returns at once.
+const OUTPUT_CHUNK: usize = 262144;
+/// What an Agent reads about a command that ended with its Pod's memory.
+const OUT_OF_MEMORY: &str = "The Task Pod ran out of memory and was stopped. \
+	Files written after its last saved checkpoint are lost.";
 /// How long a request waits for Kubernetes to finish the deletion of a claim.
 pub(crate) const CLAIM_WAIT: Duration = Duration::from_secs(5);
 fn fail(code: &str) -> Failure {
@@ -102,6 +142,11 @@ pub(crate) fn pod_name(b: &Value) -> Reply<String> {
 }
 pub(crate) fn active(r: &Value) -> bool {
 	matches!(r["status"].as_str(), Some("queued" | "running")) || r["stop_pending"] == true
+}
+/// Whether an operation keeps its Pod from stopping as idle. What an ended
+/// command left behind has no time limit and stops with the Pod (ADR 0181).
+fn holds_pod(r: &Value) -> bool {
+	active(r) && r["kind"] != "left"
 }
 /// Whether nothing proved yet how the process of an operation ended.
 fn unproven(r: &Value) -> bool {
@@ -843,6 +888,16 @@ impl Controller {
 			field(r, "pod")?.to_owned(),
 			field(r, "operation_id")?.to_owned(),
 		);
+		if r["isolated_tests"] == true {
+			// Never persist or forward streams, error text or a surviving process.
+			if !receipt["left_running"].is_null() {
+				return Err(fail("runner_protocol_mismatch"));
+			}
+			for field in ["status", "exit_code", "active_ms"] {
+				r[field] = receipt[field].clone();
+			}
+			return Ok(());
+		}
 		if let Some(left) = receipt["left_running"].as_str()
 			&& left != format!("{id}.left")
 		{
@@ -874,7 +929,7 @@ impl Controller {
 			{
 				if expected <= remaining {
 					while bytes.len() < expected {
-						let n = (expected - bytes.len()).min(262144);
+						let n = (expected - bytes.len()).min(OUTPUT_CHUNK);
 						let Ok(chunk) = self
 							.helper(
 								&pod,
@@ -922,6 +977,60 @@ impl Controller {
 		}
 		r["truncated"] = json!(truncated);
 		Ok(())
+	}
+	/// Add what a running shell command printed so far to its record. Only its
+	/// stdout, which grows at its end alone, so that a reader can go on from
+	/// where it stopped. A record without it says nothing about the output.
+	pub(crate) async fn show_output(&self, r: &mut Value) -> Reply<()> {
+		if !unproven(r) || r["kind"] != "shell" {
+			return Ok(());
+		}
+		let (pod, id) = (field(r, "pod")?, field(r, "operation_id")?);
+		let limit = self.output_limit(&r["kind"]) as usize;
+		loop {
+			let from = self.printed()?.get(id).map_or(0, Vec::len);
+			let room = limit.saturating_sub(from).min(OUTPUT_CHUNK);
+			if room == 0 {
+				break;
+			}
+			let args = ["output", id, "stdout", &from.to_string(), &room.to_string()];
+			let Ok(chunk) = self.helper(pod, &args).await else {
+				return Ok(());
+			};
+			let Some(data) = chunk["data"].as_str().and_then(|s| STANDARD.decode(s).ok()) else {
+				return Ok(());
+			};
+			if data.len() > room || chunk["next_offset"] != from + data.len() {
+				return Ok(());
+			}
+			let mut printed = self.printed()?;
+			let seen = printed.entry(id.to_owned()).or_default();
+			// Another reader may have added the same bytes meanwhile.
+			if seen.len() == from {
+				seen.extend_from_slice(&data);
+			}
+			if chunk["eof"] != false || data.is_empty() {
+				break;
+			}
+		}
+		// The command may have ended meanwhile, and its record holds everything.
+		let ended = !unproven(&self.record(id)?);
+		let mut printed = self.printed()?;
+		let seen = if ended {
+			printed.remove(id)
+		} else {
+			printed.get(id).cloned()
+		};
+		drop(printed);
+		if let Some(seen) = seen {
+			r["stdout"] = json!(STANDARD.encode(seen));
+		}
+		Ok(())
+	}
+	fn printed(
+		&self,
+	) -> Reply<std::sync::MutexGuard<'_, std::collections::HashMap<String, Vec<u8>>>> {
+		self.printed.lock().map_err(|_| unavailable())
 	}
 	/// Track the processes an ended command left behind as an operation of its
 	/// own. It takes over a stop that must reach them, so the stop outlives the
@@ -974,15 +1083,39 @@ impl Controller {
 	fn settle_lost(&self, r: &mut Value) -> Reply<()> {
 		// A cell whose receipt was read waits only for the end of its interpreter.
 		if unproven(r) {
-			r["status"] = json!("interrupted");
 			// Nobody saw how the command ended (ADR 0136, ADR 0181).
 			r["outcome"] = json!("unknown");
-			r["stop_reason"] = json!("pod_lost");
+			if self.ran_out_of_memory(r)? {
+				// But Kubernetes saw what ended every process of the Pod.
+				r["status"] = json!("failed");
+				r["exit_code"] = json!(137);
+				r["stop_reason"] = json!("pod_oom");
+				r["error_code"] = json!("memory_limit_exceeded");
+				r["message"] = json!(OUT_OF_MEMORY);
+			} else {
+				r["status"] = json!("interrupted");
+				r["stop_reason"] = json!("pod_lost");
+			}
+			if let Some(seen) = self.printed()?.remove(field(r, "operation_id")?) {
+				r["stdout"] = json!(STANDARD.encode(seen));
+				r["truncated"] = json!(true);
+			}
 		}
 		r["pod_stop_confirmed"] = json!(true);
 		self.finish(r)
 	}
+	/// Whether Kubernetes said, before the Pod of this record went away, that
+	/// its memory limit ended it.
+	fn ran_out_of_memory(&self, r: &Value) -> Reply<bool> {
+		let path = self.space_file(field(r, "pod")?);
+		if !path.try_exists().map_err(|_| unavailable())? {
+			return Ok(false);
+		}
+		let state = read(&path).map_err(|_| unavailable())?;
+		Ok(state["pod_uid"] == r["pod_uid"] && state["out_of_memory"] == true)
+	}
 	fn finish(&self, r: &mut Value) -> Reply<()> {
+		self.printed()?.remove(field(r, "operation_id")?);
 		r["stop_pending"] = json!(false);
 		r["terminal_at"] = json!(now());
 		self.touch(field(r, "pod")?, field(r, "pod_uid")?)?;
@@ -1125,13 +1258,14 @@ impl Controller {
 			return Ok(prior);
 		}
 		self.require_admission()?;
+		let (code, isolated) = command_code(&req, kind)?;
 		let cwd = req.cwd.as_deref().unwrap_or(".");
 		let timeout = req.timeout_seconds.unwrap_or(600);
 		if req.run_id.is_empty()
 			|| req.run_id.len() > 256
 			|| req.run_id.contains('\0')
-			|| req.code.contains('\0')
-			|| req.code.len() > if kind == "shell" { 65536 } else { 131072 }
+			|| code.contains('\0')
+			|| code.len() > if kind == "shell" { 65536 } else { 131072 }
 			|| cwd.starts_with('/')
 			|| cwd.contains('\0')
 			|| cwd.split('/').any(|p| p == "..")
@@ -1212,7 +1346,18 @@ impl Controller {
 		}
 		let proof = token();
 		let docker = state["docker_enabled"] == true;
-		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":req.code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":now(),"running_at":now(),"time_limited":req.background&&kind=="shell","notify_on_exit":req.notify_on_exit,"persistent_stop":true,"command_slots":slots});
+		if isolated
+			&& (docker
+				|| !state["admitted_helper"]["capabilities"]
+					.as_array()
+					.is_some_and(|caps| caps.iter().any(|c| c == "isolated_tests_v1")))
+		{
+			return Err(fail("runner_protocol_mismatch"));
+		}
+		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":now(),"running_at":now(),"time_limited":req.background&&kind=="shell","notify_on_exit":req.notify_on_exit,"persistent_stop":true,"command_slots":slots});
+		if isolated {
+			r["isolated_tests"] = json!(true);
+		}
 		if r["time_limited"] == true {
 			// A base update waits for this process until then.
 			r["deadline"] = json!(now() + f64::from(timeout));
@@ -1244,7 +1389,9 @@ impl Controller {
 		let mut command = vec![
 			HELPER.into(),
 			"supervise".into(),
-			if docker {
+			if isolated {
+				"investigation".into()
+			} else if docker {
 				"docker".into()
 			} else {
 				"normal".into()
@@ -1255,7 +1402,7 @@ impl Controller {
 			cwd.into(),
 			deadline,
 			uid,
-			req.code,
+			code,
 			self.output_limit(&r["kind"]).to_string(),
 			"proof-stdin".into(),
 		];
@@ -2038,8 +2185,12 @@ impl Controller {
 		} else {
 			json!({"scratch_space_id":allocation(b)?})
 		};
+		let mut out_of_memory = false;
 		let uid = match self.pod(&name).await? {
-			Some(pod) => Some(pod.metadata.uid.ok_or_else(unavailable)?),
+			Some(pod) => {
+				out_of_memory = crate::task_pods::out_of_memory(&pod);
+				Some(pod.metadata.uid.ok_or_else(unavailable)?)
+			}
 			None => None,
 		};
 		if let Some(uid) = &uid {
@@ -2062,6 +2213,10 @@ impl Controller {
 					state["guard"] = guard_binding;
 					state["guard_terminated"] = json!(terminated);
 				}
+			}
+			if out_of_memory {
+				// `closing` saves it before the Pod and its status go away.
+				state["out_of_memory"] = json!(true);
 			}
 		}
 		if !state["guard"].is_null() && state["guard_terminated"] != true {
@@ -2149,12 +2304,39 @@ impl Controller {
 		}
 		crate::journal::remove(&path).map_err(|_| unavailable())
 	}
-	pub(crate) fn has_activity(&self, b: &Value) -> Reply<bool> {
+	/// How long the Pod incarnation `uid` has run no command, 0 while one holds
+	/// it. `None` while no command can run on it.
+	pub(crate) fn idle_seconds(&self, b: &Value, uid: &str) -> Reply<Option<u64>> {
+		let name = pod_name(b)?;
+		let state = match read(&self.space_file(&name)) {
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+			state => state.map_err(|_| unavailable())?,
+		};
+		let Some(last) = state["last_command_at"]
+			.as_f64()
+			.filter(|_| state["pod_uid"] == uid && state["admitted"] == true)
+		else {
+			return Ok(None);
+		};
+		if self.is_held(b)? {
+			return Ok(Some(0));
+		}
+		Ok(Some((now() - last).max(0.) as u64))
+	}
+	/// Whether a command, a timed process or a viewer keeps the Pod.
+	pub(crate) fn is_held(&self, b: &Value) -> Reply<bool> {
+		self.is_busy(b, holds_pod)
+	}
+	/// Whether anything still runs in the Pod, what a command left included.
+	fn has_activity(&self, b: &Value) -> Reply<bool> {
+		self.is_busy(b, active)
+	}
+	fn is_busy(&self, b: &Value, counts: fn(&Value) -> bool) -> Reply<bool> {
 		let name = pod_name(b)?;
 		Ok(self
 			.records()?
 			.iter()
-			.any(|r| r["pod"] == name && active(r))
+			.any(|r| r["pod"] == name && counts(r))
 			|| read(&self.space_file(&name))
 				.ok()
 				.and_then(|s| s["last_command_at"].as_f64())

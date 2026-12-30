@@ -143,6 +143,30 @@ def generate_deployment_key(binary, directory, env, hosted_model_origins=()):
     return directory
 
 
+def wait_for_node_purge(poll_nodes, target, child, lifecycle_stop, timeout=90.0, poll_timeout=15.0):
+    """Poll until the owned lifecycle worker purges `target`, tolerating slow individual polls."""
+    deadline = time.monotonic() + timeout
+    while not lifecycle_stop.is_set() and time.monotonic() < deadline:
+        if child.poll() is not None:
+            raise RuntimeError("Owned lifecycle worker exited before purge")
+        request_timeout = max(1.0, min(poll_timeout, deadline - time.monotonic()))
+        try:
+            rows = poll_nodes(request_timeout)
+        except (OSError, urllib.error.URLError):
+            if lifecycle_stop.wait(0.2):
+                break
+            continue
+        row = next(row for row in rows if row["name"] == target)
+        if row["state"] == "purged":
+            assert row["retained_storage_bytes"] == 0 and row["deletion"]["purged_at"], "Incomplete purge projection"
+            return row
+        if lifecycle_stop.wait(0.2):
+            break
+    if lifecycle_stop.is_set():
+        return None
+    raise TimeoutError("Owned lifecycle worker did not complete purge")
+
+
 def wait_for(fn, timeout=120, label="condition"):
     deadline = time.monotonic() + timeout
     last = None
@@ -894,7 +918,7 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
                     requested = json.loads(request_path.read_text())
                     assert requested["tenant"] == lifecycle_tenant and requested["node"] == target, "Wrong lifecycle target"
                     path = f"/api/tenants/{lifecycle_tenant}/nodes?include_deleted=true&offset=0&limit=25"
-                    row = next(row for row in api_request(base_a, path, token=administrator_tokens[base_a], timeout=5) if row["name"] == target)
+                    row = next(row for row in api_request(base_a, path, token=administrator_tokens[base_a], timeout=30) if row["name"] == target)
                     # A browser signal is not a receipt: reread the committed exact
                     # deletion cycle from the actual owning database before launch.
                     assert row["state"] == "deleting" and row["deletion"]["purge_step"] is not None, "Purge request not committed"
@@ -907,19 +931,16 @@ def run_acceptance(args, run_id, psql, workload_root, database_port, nats_port):
                     evidence.update({"worker_pid": child.pid, "command": [str(pathlib.Path(args.binary).resolve()), "worker"],
                                      "deletion_id": row["deletion"]["id"], "committed_step": row["deletion"]["purge_step"],
                                      "retained_storage_bytes_before": row["retained_storage_bytes"]})
-                    deadline = time.monotonic() + 90
-                    while not lifecycle_stop.is_set() and time.monotonic() < deadline:
-                        if child.poll() is not None:
-                            raise RuntimeError("Owned lifecycle worker exited before purge")
-                        row = next(row for row in api_request(base_a, path, token=administrator_tokens[base_a], timeout=5) if row["name"] == target)
-                        if row["state"] == "purged":
-                            assert row["retained_storage_bytes"] == 0 and row["deletion"]["purged_at"], "Incomplete purge projection"
-                            evidence.update({"state": "purged", "retained_storage_bytes": 0, "purged_at": row["deletion"]["purged_at"]})
-                            break
-                        if lifecycle_stop.wait(0.2):
-                            break
-                    else:
-                        raise TimeoutError("Owned lifecycle worker did not complete purge")
+                    purged = wait_for_node_purge(
+                        lambda request_timeout: api_request(
+                            base_a, path, token=administrator_tokens[base_a], timeout=request_timeout
+                        ),
+                        target,
+                        child,
+                        lifecycle_stop,
+                    )
+                    if purged is not None:
+                        evidence.update({"state": "purged", "retained_storage_bytes": 0, "purged_at": purged["deletion"]["purged_at"]})
                     assert evidence.get("state") == "purged", "Browser ended before purge"
                 except Exception as error:
                     # Do not copy request bodies, credentials or private IO errors.

@@ -63,7 +63,7 @@ background jobs, streams, searches, downloads, and deletion. Repeat after a
 commit and a rollback on the same pooled connection. Missing, stale, or
 malformed scope must expose and change no rows. A scope error can return
 SQLSTATE `WS001`. Treat any cross-Workspace access as a release failure.
-See [ADR 0281](../adr/0281-start-with-independent-workspaces-and-a-new-database.md).
+See [ADR 0284](../adr/0284-start-with-independent-workspaces-and-a-new-database.md).
 
 ## Size the connection pools
 

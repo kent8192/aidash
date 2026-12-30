@@ -33,7 +33,7 @@ one retained Deployment between Offerings is unsupported.
 
 Each identity receives a Personal Workspace at first sign-in. Shared
 Workspaces use invitations. The Offering does not change these access rules.
-See [ADR 0282](../adr/0282-sharing-and-spending-follow-the-workspace.md).
+See [ADR 0285](../adr/0285-sharing-and-spending-follow-the-workspace.md).
 
 ## Layout
 

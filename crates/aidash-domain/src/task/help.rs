@@ -1,5 +1,5 @@
 //! Who joins a Task after its first Runs: help an Agent asks for, and fresh Runs once everyone has
-//! left (ADR 0280).
+//! left (ADR 0283).
 //!
 //! Asking assigns no work. A Run that joins reads the Board and chooses for itself.
 use super::{AgentRef, RunAuthority, RunKind, Task, TaskRun, TaskStatus};

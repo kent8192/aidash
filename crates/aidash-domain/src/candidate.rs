@@ -1,4 +1,4 @@
-//! Submissions for judgment, one at a time (ADR 0285).
+//! Submissions for judgment, one at a time (ADR 0288).
 //!
 //! A Completion Candidate names one Goal revision, one answer and exact Artifact versions. Only
 //! its own submitter can put another in its place, and only by naming the one it means. Everyone

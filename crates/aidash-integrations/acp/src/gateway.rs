@@ -1,4 +1,4 @@
-//! Model access through Aidash's Egress Gateway (ADR 0288).
+//! Model access through Aidash's Egress Gateway (ADR 0291).
 
 use std::{collections::BTreeMap, fmt, net::Ipv6Addr};
 

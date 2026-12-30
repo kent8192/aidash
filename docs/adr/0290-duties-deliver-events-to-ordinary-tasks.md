@@ -16,13 +16,13 @@ purpose, frequency, permitted Tenant Registry Connections and Budgets
 before enabling it. A `Tenant Owner` or `Tenant Administrator` can stop
 it. If the Requester loses access to the Workspace, stop until another
 member explicitly takes over and resumes it. Use the applicable
-[Workspace and Tenant Budgets](0282-sharing-and-spending-follow-the-workspace.md)
+[Workspace and Tenant Budgets](0285-sharing-and-spending-follow-the-workspace.md)
 and the usual Task limits (up to 1,024 concurrent Runs).
 
 Only a `Tenant Owner` or `Tenant Administrator` can grant advance consent
 to a recurring external action for that Workspace. Specify its Connection,
 destination, operation, target and expiration. Outside that grant, apply
-[ordinary consent](0286-connections-and-plugins-use-workspace-access.md).
+[ordinary consent](0289-connections-and-plugins-use-workspace-access.md).
 Recheck the grant, Connection Workspace allowlist and current access at
 execution time.
 
@@ -40,7 +40,7 @@ value per key. Keep the event history even when updates are combined.
 
 Keep delivery separate from Agent decisions about work. The host handles
 timers, delivery retries and stall detection. It must make eligible work
-visible to [Kubernetes](0284-scale-execution-capacity-independently-of-participation.md)
+visible to [Kubernetes](0287-scale-execution-capacity-independently-of-participation.md)
 even when no Worker is running.
 
 ## Notices

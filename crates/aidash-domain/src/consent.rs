@@ -1,4 +1,4 @@
-//! Consent to one exact external action, and when it is needed (ADR 0286).
+//! Consent to one exact external action, and when it is needed (ADR 0289).
 //!
 //! An Administrator configures what a Connection may reach, and from which Workspaces. Inside that,
 //! a known read passes, and anything that changes the outside, discloses private data for the first
@@ -337,7 +337,7 @@ impl Consent {
 	}
 }
 
-/// An Administrator's consent, given in advance, to what one Duty does each time (ADR 0287).
+/// An Administrator's consent, given in advance, to what one Duty does each time (ADR 0290).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AdvanceConsent {
 	pub id: ConsentId,

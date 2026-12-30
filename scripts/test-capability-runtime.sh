@@ -48,8 +48,14 @@ if not enterprise:
             raise SystemExit(f'Task Pod admission failed ({detail})')
         command = ['cargo', 'test', '--locked', '-p', 'aidash-server', '--features', 'capability-runtime-tests',
                    '--lib', '--', '--color=never']
+        # CI splits the suite over several clusters.
+        environment = dict(os.environ)
+        if int(os.environ.get('AIDASH_RUST_TEST_SHARD_COUNT', '1')) > 1:
+            host = subprocess.check_output(['rustc', '-vV'], text=True).split('host: ')[1].split()[0]
+            runner_key = 'CARGO_TARGET_' + host.upper().replace('-', '_') + '_RUNNER'
+            environment[runner_key] = str(pathlib.Path('scripts/rust-test-shard.py').resolve())
         passed = False
-        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as tests:
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env=environment) as tests:
             for line in tests.stdout:
                 print(line, end='', flush=True)
                 if re.match(r'test result: ok\. [1-9]\d* passed;', line):

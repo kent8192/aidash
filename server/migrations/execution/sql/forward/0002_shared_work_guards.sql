@@ -1,5 +1,5 @@
 -- A renewal moves `expires_at` and nothing else. Only a new grant names another
--- holder or starts the 30 minutes again, and only after the last one ended (ADR 0283).
+-- holder or starts the 30 minutes again, and only after the last one ended (ADR 0286).
 CREATE TRIGGER work_claims_keep_their_grant BEFORE UPDATE ON public.work_claims
     FOR EACH ROW WHEN (
         (NEW.id, NEW.workspace_id, NEW.task_id, NEW.resource_kind, NEW.resource_key, NEW.input_version)

@@ -12,6 +12,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 
 import golden_path as gp
@@ -21,19 +22,76 @@ from workload_fixture import issuer_environment
 
 OVERRIDE = 32 * 1024 * 1024
 AGENTS = ("sender", "reader")
+STACK_TOLERANCE = 65536
+MERGED_SPAN_TOLERANCE = 262144
 
 
-def stack_allocations(mappings, size):
-    count = 0
+def read_thread_sps(process):
+    task_dir = process / "task"
+    if not task_dir.is_dir():
+        return []
+    sps = []
+    for _ in range(20):
+        sps = []
+        running = False
+        for entry in task_dir.iterdir():
+            try:
+                tokens = (entry / "syscall").read_text().split()
+            except OSError:
+                continue
+            if not tokens:
+                continue
+            if tokens[0] == "running":
+                running = True
+                continue
+            if len(tokens) >= 2:
+                try:
+                    sps.append(int(tokens[-2], 16))
+                except ValueError:
+                    continue
+        if not running and sps:
+            break
+        time.sleep(0.05)
+    return sps
+
+
+def stack_allocations(mappings, size, thread_sps=None):
+    regions = []
+    standalone = 0
     for line in mappings.splitlines():
         region = line.split()
-        if region[1] != "rw-p" or region[4] != "0":
+        if len(region) < 5 or region[1] != "rw-p" or region[4] != "0":
             continue
-        start, end = region[0].split("-")
+        start, end = (int(bound, 16) for bound in region[0].split("-"))
+        regions.append((start, end))
         # A mapping may include TLS or omit the guard page itself.
-        if abs(int(end, 16) - int(start, 16) - size) <= 65536:
-            count += 1
-    return count
+        if abs((end - start) - size) <= STACK_TOLERANCE:
+            standalone += 1
+    if standalone >= 2 or not thread_sps:
+        return standalone
+    # Linux 6.13+ with glibc 2.42+ installs stack guard pages with
+    # MADV_GUARD_INSTALL (VmFlags: gu) instead of PROT_NONE, so the kernel
+    # merges adjacent anonymous rw-p thread stacks into one VMA. Recover each
+    # thread's stack span from sorted stack pointers inside the enclosing VMA.
+    merged = 0
+    for start, end in regions:
+        inside = sorted(sp for sp in thread_sps if start <= sp < end)
+        if not inside:
+            continue
+        if len(inside) == 1:
+            if abs((end - start) - size) <= STACK_TOLERANCE:
+                merged += 1
+            continue
+        adjacent = 0
+        for lower, upper in zip(inside, inside[1:]):
+            if abs((upper - lower) - size) <= MERGED_SPAN_TOLERANCE:
+                adjacent += 1
+        base_span = inside[0] - start
+        base_matches = abs(base_span - size) <= MERGED_SPAN_TOLERANCE or (
+            adjacent >= 1 and base_span >= size - MERGED_SPAN_TOLERANCE
+        )
+        merged += adjacent + (1 if base_matches else 0)
+    return max(standalone, merged)
 
 
 class StackFixture(gp.Fixture):
@@ -63,7 +121,10 @@ class StackFixture(gp.Fixture):
         # Completing the workload alone would also pass if the runtime
         # silently ignored the override and kept the release default.
         expected = self.stack or 8 * 1024 * 1024
-        count = stack_allocations((process / "maps").read_text(), expected)
+        mappings = (process / "maps").read_text()
+        count = stack_allocations(mappings, expected)
+        if count < 2:
+            count = stack_allocations(mappings, expected, read_thread_sps(process))
         assert count >= 2, f"expected at least two {expected}-byte stacks, found {count}"
 
     def infer(self, body):

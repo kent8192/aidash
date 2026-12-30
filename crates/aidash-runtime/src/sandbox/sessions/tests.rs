@@ -1,4 +1,5 @@
 use super::*;
+use aidash_application::ports::tools::TrialPlace;
 use rstest::rstest;
 use std::{
 	sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -12,7 +13,7 @@ impl Drop for Guard {
 }
 fn trial(id: u128) -> SessionScope {
 	SessionScope::Trial {
-		workspace_id: uuid::Uuid::from_u128(1).into(),
+		place: TrialPlace::Workspace(uuid::Uuid::from_u128(1).into()),
 		id: uuid::Uuid::from_u128(id),
 	}
 }

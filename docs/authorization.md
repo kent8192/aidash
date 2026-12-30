@@ -319,7 +319,7 @@ the Node's administrators (`node.administer`). The rest are only counted
 that scope's Budget: `budget.manage` sees every spend, a
 Node's administrator that Node's and its Duties', a Duty's Requester that
 Duty's, and a person their own. A browser session is required, as for Budgets.
-See [the org chart](features/org-chart.md).
+See the org chart.
 
 `POST /api/tenants/{tenant}/flows/{root_task}/stop` stops a flow: the Root Task
 and everything created under it (its Task tree, the Tasks its Runs created or
@@ -614,8 +614,8 @@ The [batch executor](../crates/aidash-harness/src/agent.rs) journals the entire 
 
 Replacing the lease requires the executor to reject new calls under a retiring grant and confirm that every earlier execution under that grant has ended. The current executors provide narrower guarantees.
 
-- [Working Area and Skill calls](../crates/aidash-domain/src/tool/concurrency.rs) use [inner transactions](../server/src/apps/identity/services/execution.rs) under the worker's lease. Their resource generations and revisions describe the data. A file read can fetch bytes from storage, and loading a Skill can update its loaded markers.
-- The [Runner](../runner/execution_pod.py) can stop a command or seal a Run against late commands. The [placement fence](../crates/aidash-domain/src/scratch/execution_pod.rs) identifies a Pod and Task. A Run seal cannot retire one grant and admit another for that Run. An [operation marked withdrawn](../crates/aidash-application/src/capabilities/withdrawal.rs) can still be awaiting confirmation of termination.
+- [Working Area and Skill calls](../crates/aidash-domain/src/tool/concurrency.rs) use inner transactions under the worker's lease. Their resource generations and revisions describe the data. A file read can fetch bytes from storage, and loading a Skill can update its loaded markers.
+- The Runner can stop a command or seal a Run against late commands. The [placement fence](../crates/aidash-domain/src/scratch/execution_pod.rs) identifies a Pod and Task. A Run seal cannot retire one grant and admit another for that Run. An operation marked withdrawn can still be awaiting confirmation of termination.
 - [HTTP and MCP tools](../crates/aidash-integrations/src/tools.rs) send arguments outside the worker even for reads. A timeout or a closed client session supplies no proof that the service stopped processing them.
 
 ### What the decision history records
@@ -869,7 +869,7 @@ An authenticated source Node POSTs `{"grant_id":"<uuid>"}` to `/federation/v0.1/
 
 The receiver persists one admission per source task and source grant. Concurrent retries return the same admission ID; a different grant or identity cannot silently replace it. Fresh connections reload the same binding. POST `/scoped/execution/admissions/{id}/verify` rechecks the source and receiver authority; outages, revocation, task/definition changes and credential rebinding fail closed. No source task event is published into an unscoped receiver thread.
 
-Admission records alone do not create or enqueue a run. `POST /api/tasks/{id}/remote-grants/{grant}/activate` verifies the source grant, creates or reuses the bound receiver admission and activates its scoped run. The receiver executes the pinned Agent version and uses `/scoped/execution/commands` for authorized Home reads and mutations. Worker and Home boundaries recheck the source grant and receiver authority; changes or outages fail closed. No unscoped worker boundary exists. The [scoped remote execution suite](../server/src/apps/identity/tests/scoped_remote_execution.rs) covers two separate databases and HTTP servers, completion at Home, replay, revocation, outage and restart cases; #38 remains open until its full acceptance matrix is verified.
+Admission records alone do not create or enqueue a run. `POST /api/tasks/{id}/remote-grants/{grant}/activate` verifies the source grant, creates or reuses the bound receiver admission and activates its scoped run. The receiver executes the pinned Agent version and uses `/scoped/execution/commands` for authorized Home reads and mutations. Worker and Home boundaries recheck the source grant and receiver authority; changes or outages fail closed. No unscoped worker boundary exists. The scoped remote execution suite covers two separate databases and HTTP servers, completion at Home, replay, revocation, outage and restart cases; #38 remains open until its full acceptance matrix is verified.
 
 ### Scoped source snapshots
 

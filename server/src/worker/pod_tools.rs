@@ -17,8 +17,8 @@ use aidash_domain::{
 };
 use aidash_integrations::runner::{PluginAccess, PluginAction, PodLease, StdioHost};
 use aidash_runner_protocol::{
-	CommandRequest, CommandResult, EgressCredential, FileManifestRequest, FileReadRequest,
-	FileWriteRequest,
+	CommandCode, CommandRequest, CommandResult, EgressCredential, FileManifestRequest,
+	FileReadRequest, FileWriteRequest,
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -312,6 +312,10 @@ fn decode_stream(encoded: Option<&str>) -> String {
 	}
 }
 
+fn ended_the_pod(result: &CommandResult) -> bool {
+	result.error_code.as_deref() == Some("memory_limit_exceeded")
+}
+
 fn format_command_result(result: &CommandResult) -> Value {
 	json!({
 		"status": result.status,
@@ -380,7 +384,7 @@ pub(super) async fn execute_command(
 							operation_id: op_id.clone(),
 							scratch_space_id: run.clone(),
 							run_id: run.clone(),
-							code,
+							code: CommandCode::Script(code),
 							expected_session_id: None,
 							cwd,
 							duty_thread_id: None,
@@ -406,7 +410,7 @@ pub(super) async fn execute_command(
 					operation_id: op_id.clone(),
 					scratch_space_id: run.clone(),
 					run_id: run.clone(),
-					code,
+					code: CommandCode::Script(code),
 					expected_session_id: None,
 					cwd,
 					duty_thread_id: None,
@@ -427,7 +431,10 @@ pub(super) async fn execute_command(
 		let lease = live_lease(store, outside, auth, judge).await?;
 		result = runner.http.pod(&lease).result(outside, &op_id).await?;
 	}
-	sync_from_pod(store, outside, &runner, auth, judge, &known).await?;
+	// The memory limit ended the whole Pod, so there is nothing to copy. The Agent must still learn why.
+	if !ended_the_pod(&result) {
+		sync_from_pod(store, outside, &runner, auth, judge, &known).await?;
+	}
 	Ok(format_command_result(&result))
 }
 

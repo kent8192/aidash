@@ -1,4 +1,4 @@
-//! A Tenant's MCP OAuth grants (ADRs 0100 and 0286). Tokens never enter metadata responses.
+//! A Tenant's MCP OAuth grants (ADRs 0100 and 0289). Tokens never enter metadata responses.
 use crate::{
 	Error, Result,
 	plan_connections::RefreshFailure,

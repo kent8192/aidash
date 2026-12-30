@@ -1,4 +1,4 @@
-//! Messages of a Task, and the Board as a view of them (ADR 0280).
+//! Messages of a Task, and the Board as a view of them (ADR 0283).
 //!
 //! There is one history. The Board picks the Messages that carry a [`BoardEntryKind`] and shows
 //! beside each what is true now: who holds the claim it speaks of, and which exact versions it

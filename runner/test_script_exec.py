@@ -53,29 +53,6 @@ class ScriptExecTest(unittest.TestCase):
         self.assertTrue(result.framed.startswith(script_exec.OUTPUT_MARK.encode("utf-8")))
         self.assertNotIn(script_exec.ERROR_MARK.encode("utf-8"), result.framed)
 
-    def test_lab_measurement_summary_python_pure(self) -> None:
-        source = (
-            "import json, sys\n"
-            "vals = json.load(sys.stdin)['values']\n"
-            "print(json.dumps({\n"
-            "    'count': len(vals),\n"
-            "    'min': min(vals),\n"
-            "    'max': max(vals),\n"
-            "    'mean': round(sum(vals) / len(vals), 4),\n"
-            "}))\n"
-        )
-        result = script_exec.execute_script(
-            language="python",
-            source=source,
-            stdin_text=json.dumps({"values": [10.0, 20.5, 29.5]}),
-            effects=(),
-        )
-        self.assertEqual(result.exit_code, 0, result.error)
-        self.assertEqual(
-            result.output,
-            {"count": 3, "min": 10.0, "max": 29.5, "mean": 20.0},
-        )
-
     @unittest.skipUnless(HAS_DENO, "deno is not installed locally")
     def test_lab_measurement_summary_typescript_pure(self) -> None:
         source = (

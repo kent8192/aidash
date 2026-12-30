@@ -56,7 +56,7 @@ same `expected_version`. Replay the accepted request. Expect one new
 version and a conflict for the stale writer. Attempt the same access
 from the other Workspace and check that no data crosses the boundary.
 
-See [ADR 0283](../adr/0283-work-claims-have-bounded-ownership.md) and
-[ADR 0285](../adr/0285-publish-selected-results-and-judge-the-submitted-versions.md).
+See [ADR 0286](../adr/0286-work-claims-have-bounded-ownership.md) and
+[ADR 0288](../adr/0288-publish-selected-results-and-judge-the-submitted-versions.md).
 Read the earlier test record with
 `git show 2f19e3c4eea:docs/operations/transaction-acceptance.md`.

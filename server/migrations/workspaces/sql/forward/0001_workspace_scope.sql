@@ -1,4 +1,4 @@
--- The server checks its database before it starts this history (ADR 0281). This
+-- The server checks its database before it starts this history (ADR 0284). This
 -- is the same refusal for a migration engine that is run without the server.
 DO $empty$
 DECLARE

@@ -7,7 +7,7 @@ use aidash_domain::scaling::{ActionableUnits, SlotFacts, WorkerDemand};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-/// What the autoscaler may ask for in total (ADR 0284).
+/// What the autoscaler may ask for in total (ADR 0287).
 const MAX_SLOTS: u64 = 1024;
 
 impl Store {

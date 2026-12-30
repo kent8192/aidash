@@ -13,7 +13,7 @@ personal subscription OAuth credentials.
 
 A `Shared Tenant` has three roles: `Tenant Owner` (at least one, owning
 billing, role assignment and deletion), `Tenant Administrator` (managing
-the Tenant Registry, [Tenant Configurator](0289-tenant-configurator-for-the-tenant-registry.md),
+the Tenant Registry, [Tenant Configurator](0292-tenant-configurator-for-the-tenant-registry.md),
 invitations, Workspaces and Budgets) and `Tenant Member`. Each Workspace
 in a `Shared Tenant` is either `Open` to all Tenant Members or
 `Restricted` to explicitly added `Workspace Members`. Everyone with access
@@ -28,7 +28,7 @@ Every Run on a Task draws on the Tenant Registry's permitted Connections
 and the applicable Budgets (`Task <= Workspace <= Tenant`). This includes
 replacement Runs, work started by a Duty and Goal judgment. Personal
 subscription OAuth credentials (ChatGPT Plan Connections for internal
-Models and personal OAuth profiles for [External Agents](0288-unified-agents-and-shared-context-over-acp.md))
+Models and personal OAuth profiles for [External Agents](0291-unified-agents-and-shared-context-over-acp.md))
 can serve only Workspaces of that person's `Personal Tenant`. A `Shared
 Tenant` uses shared API-key or Gateway Connections from its Tenant
 Registry and never falls back to a member's personal account.

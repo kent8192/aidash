@@ -1,4 +1,4 @@
-//! ADR 0284: demand that anyone can read while no Worker runs.
+//! ADR 0287: demand that anyone can read while no Worker runs.
 use crate::fixtures::*;
 use aidash_domain::scaling::{
 	ActionableUnits, QUEUE_AGE_LIMIT, RunDemand, SlotFacts, WorkerDemand,

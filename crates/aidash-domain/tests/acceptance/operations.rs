@@ -1,4 +1,4 @@
-//! ADR 0283: one record for each external action, and nobody's word against a receipt.
+//! ADR 0286: one record for each external action, and nobody's word against a receipt.
 use crate::connections::{HOST, call, connection_scope, usable};
 use crate::fixtures::*;
 use aidash_domain::budgets::{NewReservation, Purpose, Reservation, Reserved};

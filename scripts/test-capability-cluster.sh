@@ -47,6 +47,9 @@ if [[ "$mode" == full ]]; then
   } > "$evidence/tests.list" 2>&1
   python3 scripts/core-capability-evidence.py inventory "$evidence"
   python3 scripts/test-capability-controller.py > "$evidence/controller-tests.log" 2>&1
+elif [[ "$mode" == --core-capabilities ]]; then
+  # Compile the capability test targets before kind and its containers take runner memory.
+  RUSTC_WRAPPER='' cargo test --locked --no-run -p aidash-server --features capability-runtime-tests --lib
 fi
 python3 - "$tools_dir" <<'PY'
 import hashlib, io, pathlib, platform, sys, tarfile, urllib.request

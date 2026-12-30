@@ -1,4 +1,4 @@
-//! ADR 0285: one submission at a time, judged by nobody who worked on it.
+//! ADR 0288: one submission at a time, judged by nobody who worked on it.
 use crate::fixtures::*;
 use aidash_domain::artifact::ArtifactRefusal;
 use aidash_domain::budgets::{
@@ -364,7 +364,7 @@ fn a_defect_reaches_the_board_in_terms_a_peer_can_act_on() {
 
 /// Reject a stale verdict without losing costs or settling twice (ADR 0274, scenario 3).
 ///
-/// Counting follows ADR 0285: the discarded attempt stays one started attempt. It is neither
+/// Counting follows ADR 0288: the discarded attempt stays one started attempt. It is neither
 /// given back nor counted again.
 #[test]
 fn scenario_03_pending_output_provisional_changed_target_invalidates_and_no_double_billing() {

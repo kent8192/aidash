@@ -1,4 +1,4 @@
-//! What a test of a Plugin in isolation has shown (ADR 0286).
+//! What a test of a Plugin in isolation has shown (ADR 0289).
 //!
 //! A package that loads may have lost a part: a Skill with a broken header is skipped, and the rest
 //! goes on. So the test is told what the workflow needs, and fails without it. The report is an

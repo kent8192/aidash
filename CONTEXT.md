@@ -183,6 +183,12 @@ submitted work in isolation against the whole Goal. It can investigate
 and report defects but cannot repair work, replace the submission or
 assign a correction.
 
+**Model Family** is the vendor or model lineage shared by models that
+inherit the same training blind spots, derived from a catalog identifier
+or declared on a Keyless endpoint definition. Goal judgment treats
+variants within one family as non-independent and treats a Keyless
+endpoint with no declared family as unverified (ADR 0270).
+
 **Judgment attempt** is one assessment counted at its start, even if
 the verdict is later discarded. A retry of the same model dispatch
 stays within the attempt, and recovery preserves the count and charges.

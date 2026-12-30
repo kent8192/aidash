@@ -344,7 +344,7 @@ def workload_role_errors(root):
 
 
 def check_workspace_rls(root):
-    """Match each Tenant- or Workspace-owned table to its forward DDL and runtime roles (ADR 0281)."""
+    """Match each Tenant- or Workspace-owned table to its forward DDL and runtime roles (ADR 0284)."""
     migrations = root / "server/migrations"
     ws_classified = workspace_owned_tables(root)
     ten_classified = tenant_owned_tables(root)
@@ -454,7 +454,7 @@ def check_retired_subsystems(root):
     errors = []
     for directory in ("apps/builtin", "apps/template", "server/src/apps/tenant_apps", "server/src/apps/federation"):
         if (root / directory).exists():
-            errors.append(f"{directory}: retired subsystem (ADR 0281)")
+            errors.append(f"{directory}: retired subsystem (ADR 0284)")
     scalers = list(worker_scalers(root / "deploy/helm/aidash"))
     for kind, hpa, target in scalers:
         if kind != "HorizontalPodAutoscaler":
@@ -463,7 +463,7 @@ def check_retired_subsystems(root):
             if other_kind == "ScaledObject" and (not target or not other_target or target == other_target):
                 errors.append(
                     f"{hpa.relative_to(root)}: Worker HorizontalPodAutoscaler competes "
-                    f"with the KEDA ScaledObject in {keda.relative_to(root)} (ADR 0284)"
+                    f"with the KEDA ScaledObject in {keda.relative_to(root)} (ADR 0287)"
                 )
     for rel, path in rust_files_under(root, "server/src"):
         if is_test_rs(rel):
@@ -474,7 +474,7 @@ def check_retired_subsystems(root):
         source, _ = _strip_test_items(*_scan_rust_lex(raw))
         for match in MEMORY_PROMOTION_ROUTE.finditer(source):
             line = source.count("\n", 0, match.start()) + 1
-            errors.append(f"{rel}:{line}: retired Memory promotion route (ADR 0282)")
+            errors.append(f"{rel}:{line}: retired Memory promotion route (ADR 0285)")
     return errors
 
 
@@ -566,7 +566,7 @@ LEGACY_DUPLICATE_ADR_FILES = frozenset({
 
 
 def check_adr_numbers(root):
-    """Forbid new duplicate 4-digit ADR numbers across docs/adr/ and docs/adr/deprecated/ (ADR 0264, ADR 0281)."""
+    """Forbid new duplicate 4-digit ADR numbers across docs/adr/ and docs/adr/deprecated/ (ADR 0264, ADR 0284)."""
     adr_dir = root / "docs" / "adr"
     if not adr_dir.is_dir():
         return []
@@ -7367,6 +7367,54 @@ def check_graphql_serial_resolvers(root):
     return errors
 
 
+def check_browser_evidence_mapping(root):
+    """Every browser journey in core-capabilities-evidence.json must match a Playwright test title."""
+    rel_path = "docs/operations/core-capabilities-evidence.json"
+    path = root / rel_path
+    if not path.exists():
+        return [f"{rel_path}: missing core capabilities evidence mapping"]
+    try:
+        mapping = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"{rel_path}: invalid JSON ({exc})"]
+    entries = mapping.get("browser_tests")
+    if not isinstance(entries, list) or not entries:
+        return [f"{rel_path}: expected non-empty browser_tests list"]
+    errors = []
+    source_cache = {}
+    for entry in entries:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        source = entry.get("source") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name or not isinstance(source, str) or not source:
+            errors.append(f"{rel_path}: malformed browser_tests entry {entry!r}")
+            continue
+        source_path = root / source
+        if source not in source_cache:
+            if not source_path.is_file():
+                source_cache[source] = None
+            else:
+                source_cache[source] = source_path.read_text()
+        content = source_cache[source]
+        if content is None:
+            errors.append(f"{rel_path}: browser_tests source {source!r} does not exist")
+            continue
+        double_lit = json.dumps(name)
+        single_lit = "'" + name.replace("\\", "\\\\").replace("'", "\\'") + "'"
+        pattern = re.compile(
+            r"\btest(?:\.[A-Za-z_]+)?\(\s*(?:"
+            + re.escape(double_lit)
+            + r"|"
+            + re.escape(single_lit)
+            + r")\s*,"
+        )
+        if not pattern.search(content):
+            errors.append(
+                f"{rel_path}: browser_tests entry {name!r} has no matching Playwright `test(...)` "
+                f"in {source}; update the mapping when renaming or removing a browser journey"
+            )
+    return errors
+
+
 CHECKS = {
     "workspace-rls": check_workspace_rls,
     "retired-subsystems": check_retired_subsystems,
@@ -7436,6 +7484,7 @@ CHECKS = {
     "markers": check_markers,
     "registry-policies": check_registry_policies,
     "script-descriptor": check_script_descriptor,
+    "browser-evidence": check_browser_evidence_mapping,
 }
 
 

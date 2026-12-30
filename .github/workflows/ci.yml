@@ -44,7 +44,7 @@ jobs:
     outputs:
       mode: ${{ steps.release_check.outputs.release_mode || steps.scope.outputs.mode }}
       required_jobs: ${{ steps.scope.outputs.required_jobs || '[]' }}
-      rust_partitions: ${{ steps.scope.outputs.rust_partitions || '["foundation"]' }}
+      rust_groups: ${{ steps.scope.outputs.rust_groups || '[{"name":"foundation","partitions":["foundation"]}]' }}
       rust_partitions_csv: ${{ steps.scope.outputs.rust_partitions_csv || '' }}
       with_coverage: ${{ steps.scope.outputs.with_coverage || 'false' }}
       run_gcp_infrastructure: ${{ steps.scope.outputs.run_gcp_infrastructure || 'false' }}
@@ -55,7 +55,6 @@ jobs:
       run_runner_rust: ${{ steps.scope.outputs.run_runner_rust || 'false' }}
       run_isolated_runner: ${{ steps.scope.outputs.run_isolated_runner || 'false' }}
       run_build_test_postgres: ${{ steps.scope.outputs.run_build_test_postgres || 'false' }}
-      run_build_rust_tests: ${{ steps.scope.outputs.run_build_rust_tests || 'false' }}
       run_rust_tests: ${{ steps.scope.outputs.run_rust_tests || 'false' }}
       run_rust_coverage: ${{ steps.scope.outputs.run_rust_coverage || 'false' }}
       run_infrastructure_tests: ${{ steps.scope.outputs.run_infrastructure_tests || 'false' }}
@@ -195,9 +194,13 @@ jobs:
         run: |
           scripts/free-ci-runner-disk.sh
           scripts/setup-ci-swap.sh
-      - name: Install the native gRPC build prerequisite
+      - name: Install the native gRPC build prerequisite and mold linker
         if: matrix.workspace == 'backend' || matrix.workspace == 'enterprise'
-        run: scripts/install-ci-protoc.sh
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
@@ -215,12 +218,20 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
       - name: Check each Cargo workspace once with warnings denied
         run: |
-          # Keep the backend and enterprise server library and test targets from compiling together (ADR 0264).
           if [[ '${{ matrix.workspace }}' == backend || '${{ matrix.workspace }}' == enterprise ]]; then
-            export CARGO_BUILD_JOBS=1
             export CARGO_HTTP_TIMEOUT=120
+            # Two compilers of the server exceed the runner's memory. The backend checks its library
+            # and then its library tests on their own, so each can use every core (ADR 0280).
+            targets=(--all-targets)
+            [[ '${{ matrix.workspace }}' == enterprise ]] || targets=("--test workspace" --lib --all-targets)
+            for target in "${targets[@]}"; do
+              [[ ${#targets[@]} == 1 || "$target" != --all-targets ]] || export CARGO_BUILD_JOBS=2
+              # shellcheck disable=SC2086 # `--test workspace` is two arguments.
+              mold -run scripts/measure-server-rustc.py cargo clippy --locked --profile test --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace $target ${{ matrix.features }} -- -D warnings
+            done
+          else
+            cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
           fi
-          scripts/measure-server-rustc.py cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
       - name: Run the ACP wire contract tests
         if: matrix.workspace == 'acp'
         run: cargo test --locked --no-fail-fast --all-features --manifest-path crates/aidash-integrations/acp/Cargo.toml
@@ -241,8 +252,12 @@ jobs:
           persist-credentials: false
       - run: scripts/free-ci-runner-disk.sh
       - run: scripts/setup-ci-swap.sh
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - name: Install the native gRPC build prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
@@ -252,7 +267,7 @@ jobs:
         run: scripts/setup-ci-swap.sh --verify
       - name: Build release aidash and manage binaries once for browser, acceptance, and Bruno jobs
         run: |
-          scripts/measure-server-rustc.py scripts/build-ci-server-release.sh
+          mold -run scripts/measure-server-rustc.py scripts/build-ci-server-release.sh
           release=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/release")')
           mkdir -p ci-server-release
           cp "$release/aidash" "$release/manage" ci-server-release/
@@ -327,6 +342,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: runner-rust
+          workspaces: "runner -> target"
       - if: matrix.arch == 'amd64'
         run: cargo test --locked --no-fail-fast --manifest-path runner/Cargo.toml
       - name: Verify Runner and Guard CLI and workload mTLS
@@ -366,21 +386,24 @@ jobs:
               | jq -e '.protocol_version and (.capabilities | length > 0)'
           done
   isolated-runner:
-    name: Isolated Runner integration tests
+    name: Isolated Runner integration tests (${{ matrix.shard }}/${{ strategy.job-total }})
     needs: scope
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_isolated_runner == 'true'
     runs-on: ubuntu-latest
-    # A serial cold build precedes the 140-minute capability run (run 49440555409).
+    # The tests take turns on one cluster, which took 107 minutes after an hour of setup and
+    # building. Each shard owns a cluster and runs half of them (ADR 0280).
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
-      # Since #1289 the server crate exhausts hosted Runner memory when its
-      # library, binaries or test targets compile in parallel: the Runner
-      # receives a shutdown signal during the server build (run 49749208949).
-      # Backend Clippy hit the same limit and serializes the same way (0ab99ca745).
-      CARGO_BUILD_JOBS: "1"
+      # Only the server library is large here, and everything else that is large waits for
+      # it, so its compiler can use every core (ADR 0280).
+      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -388,10 +411,39 @@ jobs:
           fetch-depth: 2
       - run: scripts/free-ci-runner-disk.sh
       - run: scripts/setup-ci-swap.sh
-      - run: scripts/install-ci-protoc.sh
+      - name: Install native gRPC prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: isolated-runner
+          workspaces: |
+            . -> target
+            runner -> target
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Prebuild disposable PostgreSQL test image with GHA layer cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/postgres/Dockerfile
+          target: test
+          tags: aidash-orm-test-postgres:17-pgvector-0.8.7
+          load: true
+          cache-from: type=gha,scope=aidash-test-postgres
+          cache-to: type=gha,mode=max,scope=aidash-test-postgres
       - name: Run capability tests against an admitted kind Runner
         if: ${{ !cancelled() }}
-        run: scripts/measure-server-rustc.py scripts/test-capability-cluster.sh --core-capabilities
+        env:
+          AIDASH_TEST_POSTGRES_PREBUILT: "1"
+          AIDASH_RUST_TEST_SHARD: ${{ matrix.shard }}
+          AIDASH_RUST_TEST_SHARD_COUNT: ${{ strategy.job-total }}
+        run: mold -run scripts/measure-server-rustc.py scripts/test-capability-cluster.sh --core-capabilities
       - name: Print setup and test failures
         if: failure()
         run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runner,runtime,recovery}.log || true
@@ -428,140 +480,11 @@ jobs:
           retention-days: 5
           overwrite: true
           if-no-files-found: error
-  build-rust-tests:
-    name: Build shared Rust test archives
-    needs: scope
-    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_build_rust_tests == 'true'
-    runs-on: ubuntu-latest
-    # Compiles aidash_server once and streams per-partition archives to keep
-    # peak disk bounded by a single partition's test binaries (ADR 0269, ADR 0264).
-    timeout-minutes: 300
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_BUILD_JOBS: "1"
-      AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
-      AIDASH_ARCHIVE_TARGET_DIR: ${{ github.workspace }}/target/ci-archive
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Free runner disk and add swap for shared Rust test builds
-        run: |
-          scripts/free-ci-runner-disk.sh
-          scripts/setup-ci-swap.sh
-      - name: Install native gRPC prerequisite and mold linker
-        run: |
-          scripts/install-ci-protoc.sh
-          scripts/configure-ci-apt.sh
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold
-      - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-        with:
-          shared-key: rust-tests-shared
-          key: ${{ needs.scope.outputs.with_coverage == 'true' && 'cov' || 'plain' }}
-          workspaces: |
-            . -> target/llvm-cov
-            . -> target/ci-archive
-      - name: Verify swap and disk reserve after cache restore
-        run: scripts/setup-ci-swap.sh --verify
-      - name: Install coverage tool when full coverage is enabled
-        if: needs.scope.outputs.with_coverage == 'true'
-        run: |
-          command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
-          cp "$(command -v cargo-llvm-cov)" ./cargo-llvm-cov
-      - name: Verify cross-crate coverage collection
-        if: needs.scope.outputs.with_coverage == 'true' && contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
-        run: python3 scripts/test_rust_test_partitions.py
-      # Stream each selected partition: build -> bundle -> upload -> delete archive
-      # and test executables while keeping aidash_server's compiled rlib cached.
-      - name: Build foundation partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition foundation --build-archive --clean-test-binaries
-          mkdir -p ci-partition-foundation
-          mv rust-tests-foundation.tar.gz ci-partition-foundation/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-foundation/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-foundation/
-            (cd ci-partition-foundation && sha256sum rust-tests-foundation.tar.gz cargo-llvm-cov > rust-tests-foundation.sha256)
-          else
-            (cd ci-partition-foundation && sha256sum rust-tests-foundation.tar.gz > rust-tests-foundation.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
-        with:
-          name: rust-tests-foundation
-          path: ci-partition-foundation/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean foundation staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
-        run: rm -rf ci-partition-foundation
-
-      - name: Build server-unit partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',server-unit,')
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition server-unit --build-archive --clean-test-binaries
-          mkdir -p ci-partition-server-unit
-          mv rust-tests-server-unit.tar.gz ci-partition-server-unit/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-server-unit/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-server-unit/
-            (cd ci-partition-server-unit && sha256sum rust-tests-server-unit.tar.gz cargo-llvm-cov > rust-tests-server-unit.sha256)
-          else
-            (cd ci-partition-server-unit && sha256sum rust-tests-server-unit.tar.gz > rust-tests-server-unit.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',server-unit,')
-        with:
-          name: rust-tests-server-unit
-          path: ci-partition-server-unit/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean server-unit staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',server-unit,')
-        run: rm -rf ci-partition-server-unit
-
-      - name: Build execution partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',execution,')
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition execution --build-archive --clean-test-binaries
-          mkdir -p ci-partition-execution
-          mv rust-tests-execution.tar.gz ci-partition-execution/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-execution/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-execution/
-            (cd ci-partition-execution && sha256sum rust-tests-execution.tar.gz cargo-llvm-cov > rust-tests-execution.sha256)
-          else
-            (cd ci-partition-execution && sha256sum rust-tests-execution.tar.gz > rust-tests-execution.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',execution,')
-        with:
-          name: rust-tests-execution
-          path: ci-partition-execution/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean execution staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',execution,')
-        run: rm -rf ci-partition-execution
   rust-tests:
-    needs: [scope, build-rust-tests, build-test-postgres]
-    # Only a foundation-only matrix can run without a database image.
+    needs: [scope, build-test-postgres]
+    # Only a foundation-only selection can run without a database image.
     if: >-
-      !cancelled() && needs.scope.result == 'success' && needs.build-rust-tests.result == 'success' &&
+      !cancelled() && needs.scope.result == 'success' &&
       (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') &&
       needs.scope.outputs.run_rust_tests == 'true' &&
       (needs.build-test-postgres.result == 'success' ||
@@ -569,10 +492,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: ${{ fromJSON(needs.scope.outputs.rust_partitions) }}
-    uses: ./.github/workflows/rust-partition.yml
+        # Each group builds and tests on its own, so no partition waits for another group's build (ADR 0280).
+        group: ${{ fromJSON(needs.scope.outputs.rust_groups) }}
+    uses: ./.github/workflows/rust-group.yml
     with:
-      partition: ${{ matrix.partition }}
+      group: ${{ matrix.group.name }}
+      partitions: ${{ toJSON(matrix.group.partitions) }}
       coverage: ${{ needs.scope.outputs.with_coverage == 'true' }}
   rust-coverage:
     name: Rust coverage upload
@@ -599,7 +524,7 @@ jobs:
           import runpy
           contract = runpy.run_path("scripts/rust-test-partitions.py")
           directory = Path("coverage/parts")
-          expected = {f"rust-{partition}-{shard}.lcov" for partition in contract["PARTITIONS"] for shard in contract["SHARDS"]}
+          expected = {f"rust-{partition}-{shard}.lcov" for partition in contract["PARTITIONS"] for shard in contract["shards"](partition)}
           actual = {path.name for path in directory.glob("*.lcov") if path.stat().st_size}
           assert actual == expected, (expected - actual, actual - expected)
           with open("coverage/files.txt", "w") as output:
@@ -630,15 +555,20 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_BUILD_JOBS: "1"
+      # The Community server library compiles before every Enterprise crate that is large.
+      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: scripts/free-ci-runner-disk.sh
       - run: scripts/setup-ci-swap.sh
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - name: Install the native gRPC build prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
@@ -659,9 +589,23 @@ jobs:
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
       - name: Verify swap and disk reserve after Docker cache restore
         run: scripts/setup-ci-swap.sh --verify
+      - name: Build the Enterprise server and its tests
+        run: mold -run scripts/measure-server-rustc.py cargo test --locked --no-run --manifest-path enterprise/Cargo.toml --workspace
+      # Enterprise web needs only this file, so it does not build the server again (ADR 0264).
+      - name: Export the Enterprise API contract
+        run: |
+          mkdir -p openapi
+          enterprise/target/debug/aidash openapi > openapi/aidash.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: enterprise-api-contract
+          path: openapi/aidash.json
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
       # The GCIP sign-in tests run the Community server's PostgreSQL fixtures,
       # with the environment scripts/test-rust.sh gives Community's.
-      - name: Build and test the Enterprise build
+      - name: Test the Enterprise build
         env:
           AIDASH_TEST_POSTGRES_PREBUILT: "1"
         run: |
@@ -672,25 +616,32 @@ jobs:
           export AIDASH_WORKER_SPOOL_DIR="$profile/spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
           mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           export RUST_TEST_THREADS=4 RUST_MIN_STACK=8388608
-          scripts/measure-server-rustc.py cargo test --locked --no-fail-fast --manifest-path enterprise/Cargo.toml --workspace
+          mold -run scripts/measure-server-rustc.py cargo test --locked --no-fail-fast --manifest-path enterprise/Cargo.toml --workspace
   enterprise-web:
     name: Enterprise web
-    needs: scope
-    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_enterprise_web == 'true'
+    needs: [scope, enterprise]
+    # Enterprise workspace is skipped when only the web changed, and its tests can fail after it
+    # has exported the contract. Neither stops this job.
+    if: ${{ !cancelled() && (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_enterprise_web == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_BUILD_JOBS: "1"
+      # The two server libraries compile one after the other (ADR 0280).
+      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: scripts/free-ci-runner-disk.sh
       - run: scripts/setup-ci-swap.sh
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - name: Install the native gRPC build prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
@@ -704,8 +655,17 @@ jobs:
           workspaces: "enterprise -> target"
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        if: needs.enterprise.result != 'skipped'
+        with:
+          name: enterprise-api-contract
+          path: openapi
+      - name: Generate the client from the exported Enterprise API contract
+        if: needs.enterprise.result != 'skipped'
+        run: npm run generate:api --prefix web
       - name: Export the Enterprise API contract and generate its client
-        run: scripts/measure-server-rustc.py npm run generate:api --prefix enterprise/web
+        if: needs.enterprise.result == 'skipped'
+        run: mold -run scripts/measure-server-rustc.py npm run generate:api --prefix enterprise/web
       - name: Build the Enterprise dashboard with source maps
         run: npm run build --prefix enterprise/web -- --sourcemap
       - run: scripts/install-browser.sh
@@ -744,10 +704,12 @@ jobs:
         run: scripts/setup-ci-swap.sh --verify
       - name: Install native framework build prerequisites
         run: scripts/install-ci-protoc.sh
-      - name: Install Rust Pages build tools
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo install wasm-pack --version 0.15.0 --locked
+      - name: Install Rust Pages target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        with:
+          tool: wasm-pack@0.15.0
       # Both products share the enterprise target directory and wasm-pack install.
       - name: Build Marketplace Pages
         working-directory: enterprise/marketplace
@@ -1193,7 +1155,6 @@ jobs:
         runner-rust,
         isolated-runner,
         build-test-postgres,
-        build-rust-tests,
         rust-tests,
         rust-coverage,
         infrastructure-tests,

@@ -1,4 +1,4 @@
-//! Learning from finished Tasks (ADR 0282).
+//! Learning from finished Tasks (ADR 0285).
 //!
 //! A Dreaming Run starts once a Task has ended and writes notes in the same Workspace. It takes the
 //! Task as it is: no function here can change one, so late or missing learning never reopens it.

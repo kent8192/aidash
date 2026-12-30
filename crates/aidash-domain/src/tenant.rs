@@ -1,4 +1,4 @@
-//! A Tenant: who may use its Registry and its Workspaces, and who pays (ADR 0281, ADR 0282).
+//! A Tenant: who may use its Registry and its Workspaces, and who pays (ADR 0284, ADR 0285).
 //!
 //! A Personal Tenant belongs to one person for good. A Shared Tenant has one Owner or more, and any
 //! number of Administrators and Members. The kind never changes, so a Personal Tenant can never be
@@ -118,7 +118,7 @@ impl Tenant {
 
 	/// Whether a person's own subscription may pay for Runs here: a ChatGPT plan, or their account
 	/// with an External Agent. A Shared Tenant uses the Connections of its Registry and never falls
-	/// back to somebody's account (ADR 0282, ADR 0288).
+	/// back to somebody's account (ADR 0285, ADR 0291).
 	pub fn require_personal_account(&self) -> Result<()> {
 		match self.kind {
 			TenantKind::Personal => Ok(()),
@@ -273,7 +273,7 @@ impl TenantAccess {
 		}
 	}
 
-	/// Billing, roles and the deletion of the Tenant are an Owner's (ADR 0282).
+	/// Billing, roles and the deletion of the Tenant are an Owner's (ADR 0285).
 	pub fn require_owner(self, tenant: TenantId) -> Result<()> {
 		self.within(tenant)?;
 		if self.role == TenantRole::Owner {
@@ -284,7 +284,7 @@ impl TenantAccess {
 	}
 
 	/// The Tenant Registry, the Tenant Configurator, invitations, Workspaces and Budgets are an
-	/// Administrator's or an Owner's (ADR 0282).
+	/// Administrator's or an Owner's (ADR 0285).
 	pub fn require_administrator(self, tenant: TenantId) -> Result<()> {
 		self.within(tenant)?;
 		if self.role.administrates() {

@@ -1,4 +1,4 @@
-//! ADR 0283: Work Claims.
+//! ADR 0286: Work Claims.
 use crate::fixtures::*;
 use aidash_domain::artifact::Artifact;
 use aidash_domain::ids::{ClaimGeneration, RunId};

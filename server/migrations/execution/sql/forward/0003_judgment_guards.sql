@@ -1,4 +1,4 @@
--- The judge assesses exactly what was submitted (ADR 0285).
+-- The judge assesses exactly what was submitted (ADR 0288).
 CREATE TRIGGER completion_candidates_keep_their_submission BEFORE UPDATE ON public.completion_candidates
     FOR EACH ROW WHEN (
         (to_jsonb(NEW) - ARRAY['status', 'superseded_by_id', 'updated_at'])

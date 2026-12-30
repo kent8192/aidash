@@ -1,5 +1,5 @@
 //! What a Run publishes: immutable versions that every peer can use, whoever is still there
-//! (ADR 0285).
+//! (ADR 0288).
 //!
 //! A Run's own files stay in its Scratch Space until it publishes them. Publishing neither ends the
 //! Run nor asks for a judgment.

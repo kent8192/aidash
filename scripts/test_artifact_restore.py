@@ -277,7 +277,9 @@ else:
 import json, os, sys
 from pathlib import Path
 if sys.argv[1] == "build":
-    Path("{cargo_log}").write_text(os.environ.get("CARGO_PROFILE_RELEASE_LTO", "default"))
+    Path("{cargo_log}").write_text(
+        os.environ.get("CARGO_PROFILE_RELEASE_LTO", "default") + " " + os.environ.get("RUSTC", "default")
+    )
     (Path("{target_dir}/release/aidash")).write_text("#!/bin/sh\\necho rebuilt-aidash\\n")
     (Path("{target_dir}/release/manage")).write_text("#!/bin/sh\\necho rebuilt-manage\\n")
 elif sys.argv[1] == "metadata":
@@ -294,6 +296,7 @@ else:
                     "GITHUB_ACTIONS": "false",
                     "GITHUB_RUN_ATTEMPT": attempt,
                     "GITHUB_EVENT_NAME": event,
+                    "RUSTC": "scripts/ci-rustc/rustc",
                 }
 
                 env.pop("CARGO_PROFILE_RELEASE_LTO", None)
@@ -319,7 +322,11 @@ else:
                     text=True,
                 )
                 self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
-                self.assertEqual(cargo_log.read_text(), "false" if event == "pull_request" else "default")
+                # What ships uses the release profile and the plain compiler (ADR 0280).
+                self.assertEqual(
+                    cargo_log.read_text(),
+                    "off scripts/ci-rustc/rustc" if event == "pull_request" else "default default",
+                )
                 self.assertEqual((artifact / "BUILD_SHA").read_text().strip(), sha_2)
                 self.assertTrue(os.access(artifact / "aidash", os.X_OK))
                 self.assertTrue(os.access(artifact / "manage", os.X_OK))

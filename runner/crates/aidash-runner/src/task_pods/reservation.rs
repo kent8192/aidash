@@ -201,7 +201,7 @@ impl Controller {
 		if evicted || oom {
 			store(
 				&retirement,
-				&json!({"uid":uid,"generation":p["pod_generation"],"reason":if oom{"pod_oom"}else{"pod_evicted"}}),
+				&json!({"uid":uid,"generation":p["pod_generation"],"reason":if observations::out_of_memory(&live){"pod_oom"}else{"pod_evicted"}}),
 			)?
 		}
 		let terminal = load(&retirement)?;

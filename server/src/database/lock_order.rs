@@ -1,6 +1,6 @@
 //! ADR 0256. A scope checks local order at monomorphization. Reopening a
 //! scope cannot reset the physical executor's high-water mark.
-#![allow(dead_code)] // The Workspace repositories (ADR 0281) take locks through this set.
+#![allow(dead_code)] // The Workspace repositories (ADR 0284) take locks through this set.
 
 pub(crate) mod late;
 pub(crate) mod queries;
