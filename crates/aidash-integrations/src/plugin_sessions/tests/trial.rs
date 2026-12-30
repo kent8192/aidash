@@ -2,25 +2,26 @@
 //! recording Execution Pod transport. The Pod never runs in this process.
 use super::*;
 use crate::{
-	marketplace::{ArtifactFiles, Sources},
-	plugin_trial::IsolatedPluginTrialHost,
+	marketplace::Sources,
+	plugin_trial::{IsolatedPluginTrialHost, Isolation},
 };
 use aidash_application::{
 	OutsideTx,
-	plugins::{self, Package, PluginRepository},
-	ports::tools::{StdioPluginHost, StdioStart},
+	plugins::{self, Caller, DataKey, Needs, PluginRepository, StoredData},
+	ports::tools::{StdioPluginHost, StdioStart, TrialPlace},
+	test_support,
 };
 use aidash_domain::{
-	Artifact, ArtifactVersionRef, ExecutionGeneration, PluginData, PluginSource, Workspace,
-	WorkspaceKind, WorkspacePlugin,
+	Artifact, ArtifactVersionRef, ExecutionGeneration, PluginData, PluginSource, TenantPlugin,
 	agent_plugin::{
-		self, CheckReport, Component, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile,
+		self, AgentPluginRef, CheckReport, Component, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile,
 		check::{Problem, Required, TrialCall},
 	},
 	artifact::ArtifactFile,
 	ids::PluginId,
 	task::Actor,
-	workspace::{Access, WorkspaceSlug},
+	tenant::TenantAccess,
+	workspace::Access,
 };
 use chrono::Utc;
 
@@ -84,23 +85,9 @@ impl Published {
 	}
 }
 
-#[async_trait]
-impl ArtifactFiles for Published {
-	async fn published(
-		&self,
-		_: &mut OutsideTx,
-		workspace: WorkspaceId,
-		_: Actor<'_>,
-		_: ArtifactVersionRef,
-	) -> Result<(Artifact, Vec<PluginFile>)> {
-		assert_eq!(workspace, self.artifact.workspace_id);
-		Ok((self.artifact.clone(), self.files.clone()))
-	}
-}
-
 struct Store {
 	published: Arc<Published>,
-	pin: Mutex<Option<WorkspacePlugin>>,
+	pin: Mutex<Option<TenantPlugin>>,
 }
 
 #[async_trait]
@@ -108,55 +95,64 @@ impl PluginRepository for Store {
 	async fn package(
 		&self,
 		outside: &mut OutsideTx,
-		workspace: WorkspaceId,
-		by: Actor<'_>,
+		by: TenantAccess,
 		source: &PluginSource,
-	) -> Result<Package> {
-		Sources {
-			marketplace: None,
-			artifacts: self.published.clone(),
-		}
-		.package(outside, workspace, by, source)
-		.await
+	) -> Result<Vec<PluginFile>> {
+		Sources { marketplace: None }
+			.package(outside, by, source)
+			.await
+	}
+	async fn artifact(
+		&self,
+		_: &mut OutsideTx,
+		workspace: WorkspaceId,
+		_: Actor<'_>,
+		_: ArtifactVersionRef,
+	) -> Result<(Artifact, Vec<PluginFile>)> {
+		assert_eq!(workspace, self.published.artifact.workspace_id);
+		Ok((
+			self.published.artifact.clone(),
+			self.published.files.clone(),
+		))
 	}
 	async fn insert(
 		&self,
 		_: &mut OutsideTx,
-		_: Actor<'_>,
-		plugin: &WorkspacePlugin,
+		_: TenantAccess,
+		plugin: &TenantPlugin,
 		files: &[PluginFile],
-	) -> Result<WorkspacePlugin> {
+	) -> Result<TenantPlugin> {
 		assert_eq!(files, self.published.files);
 		*self.pin.lock().unwrap() = Some(plugin.clone());
 		Ok(plugin.clone())
 	}
-	async fn get(&self, _: WorkspaceId, _: Actor<'_>, _: PluginId) -> Result<WorkspacePlugin> {
+	async fn get(&self, _: Caller<'_>, _: PluginId) -> Result<TenantPlugin> {
 		Ok(self.pin.lock().unwrap().clone().unwrap())
 	}
-	async fn list(&self, _: WorkspaceId, _: Actor<'_>) -> Result<Vec<WorkspacePlugin>> {
+	async fn list(&self, _: Caller<'_>) -> Result<Vec<TenantPlugin>> {
 		Ok(self.pin.lock().unwrap().iter().cloned().collect())
 	}
 	async fn pinned_files(
 		&self,
 		_: &mut OutsideTx,
-		_: Actor<'_>,
-		_: &WorkspacePlugin,
+		_: Caller<'_>,
+		_: &TenantPlugin,
 	) -> Result<Vec<PluginFile>> {
 		Ok(self.published.files.clone())
 	}
 	async fn record_check(
 		&self,
-		_: Actor<'_>,
-		_: &WorkspacePlugin,
+		_: TenantAccess,
+		_: &TenantPlugin,
 		report: &CheckReport,
 	) -> Result<()> {
 		self.pin.lock().unwrap().as_mut().unwrap().last_check = Some(report.clone());
 		Ok(())
 	}
-	async fn settings(&self, _: Access, _: &WorkspacePlugin) -> Result<()> {
+	async fn settings(&self, _: TenantAccess, _: &TenantPlugin) -> Result<()> {
 		panic!("a trial cannot enable the package")
 	}
-	async fn data(&self, _: Actor<'_>, _: &WorkspacePlugin, _: &str) -> Result<Option<PluginData>> {
+	async fn data(&self, _: Actor<'_>, _: DataKey<'_>) -> Result<StoredData> {
 		panic!("a trial cannot read persistent data")
 	}
 	async fn compare_and_save(&self, _: Actor<'_>, _: i64, _: &PluginData) -> Result<()> {
@@ -164,8 +160,9 @@ impl PluginRepository for Store {
 	}
 }
 
-#[derive(Default)]
 struct Environment {
+	tenant: Mutex<TenantId>,
+	places: Mutex<Vec<TrialPlace>>,
 	discarded: Mutex<Vec<Uuid>>,
 	methods: Arc<Mutex<Vec<String>>>,
 }
@@ -179,18 +176,24 @@ impl TrialEnvironment for Environment {
 	async fn isolate(
 		&self,
 		_: &mut OutsideTx,
-		_: Actor<'_>,
+		_: Caller<'_>,
 		scope: SessionScope,
-		plugin: &WorkspacePlugin,
+		package: &AgentPluginRef,
 		files: &[PluginFile],
-	) -> Result<Arc<dyn StdioPluginHost>> {
-		assert!(matches!(scope, SessionScope::Trial { .. }));
-		assert_eq!(scope.workspace_id(), plugin.workspace_id);
-		assert_eq!(agent_plugin::tree_digest(files), plugin.package.digest);
-		Ok(Arc::new(Pod {
-			scope,
-			methods: self.methods.clone(),
-		}))
+		_: &[TrialCall],
+	) -> Result<Isolation> {
+		let SessionScope::Trial { place, .. } = scope else {
+			panic!("a trial has a scope of its own")
+		};
+		self.places.lock().unwrap().push(place);
+		assert_eq!(agent_plugin::tree_digest(files), package.digest);
+		Ok(Isolation {
+			tenant_id: *self.tenant.lock().unwrap(),
+			host: Arc::new(Pod {
+				scope,
+				methods: self.methods.clone(),
+			}),
+		})
 	}
 	async fn connection(
 		&self,
@@ -281,16 +284,10 @@ impl StdioPluginHost for Pod {
 #[tokio::test]
 async fn artifact_trial_checks_required_skills_and_exact_calls_then_discards_both_sessions() {
 	let fixture = Fixture::start().await;
-	let workspace = Workspace::new(
-		Uuid::new_v4().into(),
-		WorkspaceKind::Shared,
-		Uuid::new_v4().into(),
-		WorkspaceSlug::parse("trial").unwrap(),
-		"Trial",
-		Utc::now(),
-	)
-	.unwrap();
-	let by = Actor::Person(Access::read(&workspace, Some(&workspace.owner_membership())).unwrap());
+	let (state, runs) = test_support::participants(1, Utc::now());
+	let (tenant, workspace) = (&state.tenant, &state.workspace);
+	let by = TenantAccess::read(tenant, Some(&tenant.owner_membership())).unwrap();
+	let from = Some(Access::read(workspace, by, None).unwrap());
 	let published = Arc::new(Published::new(workspace.id, &fixture.config));
 	let source = |version| PluginSource::Artifact {
 		artifact_id: published.artifact.id,
@@ -300,7 +297,12 @@ async fn artifact_trial_checks_required_skills_and_exact_calls_then_discards_bot
 		published: published.clone(),
 		pin: Mutex::default(),
 	};
-	let environment = Arc::new(Environment::default());
+	let environment = Arc::new(Environment {
+		tenant: Mutex::new(tenant.id),
+		places: Mutex::default(),
+		discarded: Mutex::default(),
+		methods: Arc::default(),
+	});
 	let host = IsolatedPluginTrialHost {
 		origins: fixture.sessions.origins.clone(),
 		clients: fixture.sessions.clients.clone(),
@@ -308,10 +310,10 @@ async fn artifact_trial_checks_required_skills_and_exact_calls_then_discards_bot
 	};
 	OutsideTx::test_root(async |outside| {
 		assert!(matches!(
-			plugins::pin(outside, &store, workspace.id, by, source(5)).await,
+			plugins::pin(outside, &store, by, source(5), from).await,
 			Err(Error::Conflict(_))
 		));
-		let pin = plugins::pin(outside, &store, workspace.id, by, source(4))
+		let pin = plugins::pin(outside, &store, by, source(4), from)
 			.await
 			.unwrap();
 		let mut required = Required::everything(
@@ -329,9 +331,16 @@ async fn artifact_trial_checks_required_skills_and_exact_calls_then_discards_bot
 				},
 			],
 		);
-		let failed = plugins::test(outside, &store, &host, workspace.id, by, pin.id, &required)
-			.await
-			.unwrap();
+		let failed = plugins::test(
+			outside,
+			&store,
+			&host,
+			by,
+			pin.id,
+			Needs::Exactly(required.clone()),
+		)
+		.await
+		.unwrap();
 		let broken = Component::Skill("broken".into());
 		assert!(
 			failed
@@ -349,25 +358,69 @@ async fn artifact_trial_checks_required_skills_and_exact_calls_then_discards_bot
 
 		required.components.remove(&broken);
 		required.calls[0].arguments = json!({"q":"intro"});
-		let passed = plugins::test(outside, &store, &host, workspace.id, by, pin.id, &required)
-			.await
-			.unwrap();
+		let passed = plugins::test(
+			outside,
+			&store,
+			&host,
+			by,
+			pin.id,
+			Needs::Exactly(required.clone()),
+		)
+		.await
+		.unwrap();
 		assert!(passed.passed(), "{passed:?}");
 		let stored = store.pin.lock().unwrap().clone().unwrap();
 		assert_eq!(stored.last_check, Some(passed));
-		assert!(!stored.enabled && stored.saved_by.is_none());
+		assert!(!stored.enabled);
+
+		// A Run tests the same Artifact in its Workspace, and the Registry learns nothing.
+		let authority = &runs[0];
+		let run = &state.tasks[&authority.task_id].runs[&authority.run_id];
+		let checked = plugins::check_artifact(
+			outside,
+			&store,
+			&host,
+			run,
+			authority,
+			published.artifact.reference(),
+			required.calls.clone(),
+		)
+		.await
+		.unwrap();
+		assert_eq!(
+			checked.problems.len(),
+			1,
+			"only the broken Skill: {checked:?}"
+		);
+		assert_eq!(*store.pin.lock().unwrap(), Some(stored));
+
+		// Another Tenant's Connections never serve this trial.
+		*environment.tenant.lock().unwrap() = Uuid::new_v4().into();
+		assert!(matches!(
+			plugins::test(outside, &store, &host, by, pin.id, Needs::Exactly(required)).await,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 	})
 	.await;
-	assert_eq!(fixture.fake.count("initialize"), 2);
-	assert_eq!(fixture.fake.count("tools/call"), 1);
+	assert_eq!(fixture.fake.count("initialize"), 3);
+	assert_eq!(fixture.fake.count("tools/call"), 2);
 	assert_eq!(
 		fixture.fake.call_params()[0]["arguments"],
 		json!({"q":"intro"})
 	);
-	assert_eq!(fixture.fake.deleted(), ["s1", "s2"]);
+	assert_eq!(fixture.fake.deleted(), ["s1", "s2", "s3"]);
 	let discarded = environment.discarded.lock().unwrap();
-	assert_eq!(discarded.len(), 2);
-	assert_ne!(discarded[0], discarded[1]);
+	assert_eq!(discarded.iter().collect::<HashSet<_>>().len(), 4);
+	let in_tenant = TrialPlace::Tenant(tenant.id);
+	assert_eq!(
+		*environment.places.lock().unwrap(),
+		[
+			in_tenant,
+			in_tenant,
+			TrialPlace::Workspace(workspace.id),
+			in_tenant
+		]
+	);
 	assert_eq!(
 		*environment.methods.lock().unwrap(),
 		[
@@ -377,6 +430,6 @@ async fn artifact_trial_checks_required_skills_and_exact_calls_then_discards_bot
 			"tools/call",
 			"stop"
 		]
-		.repeat(2)
+		.repeat(3)
 	);
 }

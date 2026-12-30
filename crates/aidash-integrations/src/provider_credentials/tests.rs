@@ -75,7 +75,7 @@ async fn validation_classifies_rejections_and_never_returns_upstream_key_materia
 #[test]
 fn v1_store_reads_independent_key_check_and_plan_ciphertexts_only_under_the_original_pin() {
 	use aidash_application::provider_credentials::KeyCheck;
-	use aidash_domain::WorkspaceId;
+	use aidash_domain::TenantId;
 	use base64::{Engine as _, engine::general_purpose::STANDARD};
 	use uuid::Uuid;
 
@@ -94,7 +94,7 @@ fn v1_store_reads_independent_key_check_and_plan_ciphertexts_only_under_the_orig
 	key.verify(&row).unwrap();
 	row.check_ciphertext[0] ^= 1;
 	assert!(key.verify(&row).is_err());
-	let workspace = WorkspaceId::new(Uuid::from_u128(1));
+	let tenant = TenantId::new(Uuid::from_u128(1));
 	let resource = "aidash-store/plan-connections/00000000-0000-0000-0000-000000000002";
 	let sealed = SealedVersion {
 		nonce: [2; 12],
@@ -102,11 +102,11 @@ fn v1_store_reads_independent_key_check_and_plan_ciphertexts_only_under_the_orig
 			.decode("oUT0pN6jYQvnIIDGnHafI68iCD5v+26wrFvpoyk=")
 			.unwrap(),
 	};
-	let token = key.open_version(workspace, resource, 42, &sealed).unwrap();
-	let mut fresh = key.seal_version(workspace, resource, 42, &token).unwrap();
+	let token = key.open_version(tenant, resource, 42, &sealed).unwrap();
+	let mut fresh = key.seal_version(tenant, resource, 42, &token).unwrap();
 	for version in [&sealed, &fresh] {
 		assert_eq!(
-			key.open_version(workspace, resource, 42, version)
+			key.open_version(tenant, resource, 42, version)
 				.unwrap()
 				.expose_secret(),
 			"fixture-token"
@@ -115,9 +115,9 @@ fn v1_store_reads_independent_key_check_and_plan_ciphertexts_only_under_the_orig
 			key.open_version(Uuid::from_u128(3).into(), resource, 42, version)
 				.is_err()
 		);
-		assert!(key.open_version(workspace, "another", 42, version).is_err());
-		assert!(key.open_version(workspace, resource, 43, version).is_err());
+		assert!(key.open_version(tenant, "another", 42, version).is_err());
+		assert!(key.open_version(tenant, resource, 43, version).is_err());
 	}
 	fresh.ciphertext[0] ^= 1;
-	assert!(key.open_version(workspace, resource, 42, &fresh).is_err());
+	assert!(key.open_version(tenant, resource, 42, &fresh).is_err());
 }

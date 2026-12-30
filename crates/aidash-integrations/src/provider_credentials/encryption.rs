@@ -16,7 +16,7 @@ use aidash_application::{
 		check_aad, register_key, version_aad,
 	},
 };
-use aidash_domain::WorkspaceId;
+use aidash_domain::TenantId;
 
 pub const ALGORITHM: &str = "aes-256-gcm";
 
@@ -132,21 +132,21 @@ impl CredentialKey {
 
 	pub fn seal_version(
 		&self,
-		workspace: WorkspaceId,
+		tenant: TenantId,
 		resource: &str,
 		version: i64,
 		value: &SecretString,
 	) -> Result<SealedVersion> {
 		self.seal(
 			value.expose_secret().as_bytes(),
-			&aad(workspace, resource, version)?,
+			&aad(tenant, resource, version)?,
 		)
 	}
 
 	/// Called by the repository only after checking the pinned row is enabled.
 	pub fn open_version(
 		&self,
-		workspace: WorkspaceId,
+		tenant: TenantId,
 		resource: &str,
 		version: i64,
 		sealed: &SealedVersion,
@@ -154,7 +154,7 @@ impl CredentialKey {
 		let plaintext = self.open(
 			&sealed.nonce,
 			&sealed.ciphertext,
-			&aad(workspace, resource, version)?,
+			&aad(tenant, resource, version)?,
 		)?;
 		let value = std::str::from_utf8(&plaintext)
 			.map_err(|_| Error::Invalid("invalid credential encoding".into()))?;
@@ -162,9 +162,9 @@ impl CredentialKey {
 	}
 }
 
-fn aad(workspace: WorkspaceId, resource: &str, version: i64) -> Result<Vec<u8>> {
-	if workspace.get().is_nil() || resource.is_empty() || version < 1 {
+fn aad(tenant: TenantId, resource: &str, version: i64) -> Result<Vec<u8>> {
+	if tenant.get().is_nil() || resource.is_empty() || version < 1 {
 		return Err(Error::Invalid("invalid credential scope".into()));
 	}
-	Ok(version_aad(workspace, resource, version))
+	Ok(version_aad(tenant, resource, version))
 }

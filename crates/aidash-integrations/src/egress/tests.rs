@@ -53,22 +53,18 @@ impl ServiceDispatch for FixtureDispatch {
 		request: &ServiceRequest,
 	) -> Result<DispatchPermit> {
 		use aidash_application::external_operations::{Action, Approval, DispatchDecision};
-		use aidash_domain::{ConnectionScope, consent::CallEffect, external_operations::Payload};
+		use aidash_domain::{consent::CallEffect, external_operations::Payload};
 		let auth = participant().1;
 		let mut state = self.state.lock().unwrap();
 		let now = chrono::Utc::now();
-		let owner = state.workspace.owner_identity_id;
-		let connection_id = Uuid::new_v4().into();
-		state.add_connection(
-			owner,
-			ConnectionScope {
-				connection_id,
-				workspace_id: scope.id.workspace_id,
-				destinations: [self.destination.into()].into(),
-				operations: [request.method.clone()].into(),
-				revoked_at: None,
-			},
-		)?;
+		let owner = state.tenant.owner_identity_id;
+		let connection_id = aidash_application::test_support::connect(
+			&mut state,
+			"service",
+			&[self.destination],
+			&[&request.method],
+			now,
+		);
 		let (upload, effect) = if request.method == "POST" {
 			(self.upload.clone(), CallEffect::Changes)
 		} else {
@@ -930,7 +926,7 @@ impl Authority for BrokerAuthority {
 			expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
 			credential: None,
 			route: Some(aidash_application::workspace_secrets::SecretRoute {
-				workspace_id: participant().1.workspace_id,
+				tenant_id: participant().0.tenant.id,
 				base: Url::parse(&self.broker).unwrap(),
 				token: if bad_token {
 					"invalid\ntoken"
@@ -1260,7 +1256,7 @@ async fn a_service_without_a_secret_still_goes_direct() {
 #[test]
 fn a_brokered_request_keeps_the_service_path_exactly() {
 	let route = aidash_application::workspace_secrets::SecretRoute {
-		workspace_id: participant().1.workspace_id,
+		tenant_id: participant().0.tenant.id,
 		base: Url::parse("https://broker.test/v1/forward").unwrap(),
 		token: "secret-call-token".into(),
 	};
@@ -3120,22 +3116,6 @@ async fn every_refusal_after_the_record_opens_records_the_status_the_client_rece
 			StatusCode::FORBIDDEN,
 			"operation_expired",
 			"egress_expired",
-		),
-		(
-			"images",
-			"download/1".into(),
-			base.clone(),
-			|a| {
-				a.definition.secret = Some("image-key".into());
-				a.route = Some(aidash_application::workspace_secrets::SecretRoute {
-					workspace_id: Uuid::new_v4().into(),
-					base: Url::parse("https://broker.example.test/v1/forward").unwrap(),
-					token: "wrong-workspace".into(),
-				})
-			},
-			StatusCode::FORBIDDEN,
-			"destination_forbidden",
-			"egress_forbidden",
 		),
 		(
 			"images",

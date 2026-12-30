@@ -1,0 +1,124 @@
+{
+  "accepted": [
+    {
+      "agent": {
+        "agent_id": "table-reader",
+        "agent_version": "1.0.0"
+      },
+      "name": "Table reader",
+      "instructions": "Read the tables.",
+      "uses": {}
+    },
+    {
+      "agent": {
+        "agent_id": "table-reader",
+        "agent_version": "1.0.0"
+      },
+      "name": "Table reader",
+      "instructions": "Read the tables.",
+      "uses": {
+        "skills": ["tables"],
+        "plugins": ["ocr"],
+        "connections": ["0199f3a0-0000-7000-8000-000000000001"]
+      }
+    },
+    {
+      "agent": {
+        "agent_id": "table-reader",
+        "agent_version": "1.0.0"
+      },
+      "name": "Table reader",
+      "instructions": "Read the tables.",
+      "engine": {
+        "kind": "internal_model",
+        "model_id": "0199f3a0-0000-7000-8000-000000000001"
+      },
+      "uses": {
+        "skills": ["tables"]
+      }
+    },
+    {
+      "agent": {
+        "agent_id": "table-reader",
+        "agent_version": "1.0.0"
+      },
+      "name": "Table reader",
+      "instructions": "Read the tables.",
+      "engine": {
+        "kind": "external_acp",
+        "harness": "claude_code"
+      },
+      "uses": {}
+    },
+    {
+      "agent": {
+        "agent_id": "table-reader",
+        "agent_version": "1.0.0"
+      },
+      "name": "Table reader",
+      "instructions": "Read the tables.",
+      "engine": {
+        "kind": "external_acp",
+        "harness": "codex",
+        "model": "gpt-6.3-astra",
+        "connection_id": "0199f3a0-0000-7000-8000-000000000001"
+      },
+      "uses": {}
+    },
+    {
+      "agent": {
+        "agent_id": "table-reader",
+        "agent_version": "1.0.0"
+      },
+      "name": "Table reader",
+      "instructions": "Read the tables.",
+      "engine": {
+        "kind": "external_acp",
+        "harness": "antigravity",
+        "model": null,
+        "connection_id": null
+      },
+      "uses": {}
+    }
+  ],
+  "refused": [
+    {
+      "agent": {
+        "agent_id": "table-reader",
+        "agent_version": "1.0.0"
+      },
+      "name": "Table reader",
+      "instructions": "Read the tables.",
+      "uses": {
+        "models": ["0199f3a0-0000-7000-8000-000000000001"]
+      }
+    },
+    {
+      "agent": {
+        "agent_id": "table-reader",
+        "agent_version": "1.0.0"
+      },
+      "name": "Table reader",
+      "instructions": "Read the tables.",
+      "engine": {
+        "kind": "internal_model",
+        "model_id": "0199f3a0-0000-7000-8000-000000000001",
+        "harness": "codex"
+      },
+      "uses": {}
+    },
+    {
+      "agent": {
+        "agent_id": "table-reader",
+        "agent_version": "1.0.0"
+      },
+      "name": "Table reader",
+      "instructions": "Read the tables.",
+      "engine": {
+        "kind": "external_acp",
+        "harness": "other"
+      },
+      "uses": {}
+    }
+  ]
+}

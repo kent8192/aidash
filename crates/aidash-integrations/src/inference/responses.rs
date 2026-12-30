@@ -48,7 +48,7 @@ impl ResponsesProvider {
 		self.config.uses_plan_connection()
 	}
 	/// Plan usage is a Plan Connection; every other Responses route is an
-	/// OpenRouter model served by the Workspace's Provider Credential.
+	/// OpenRouter model served by the Tenant's Provider Credential.
 	fn source(&self) -> Source {
 		if let Some(provider) = &self.config.plan_connection {
 			return Source::Plan {
@@ -56,7 +56,7 @@ impl ResponsesProvider {
 			};
 		}
 		match &self.config.provider_credential {
-			Some(provider) => Source::Workspace {
+			Some(provider) => Source::Tenant {
 				provider: provider.clone(),
 			},
 			None => Source::Keyless,
@@ -422,9 +422,7 @@ impl ResponsesProvider {
 		context
 			.data_protection
 			.permits(aidash_domain::data_protection::Destination::PlanConnection)?;
-		if context.run.is_none() || context.provider_credential_id.is_some() {
-			return Err(Error::Plan(Failure::PersonalWorkspaceOnly));
-		}
+		super::admit_plan(&context)?;
 		let source = self.source();
 		let in_history_exposure = request.in_history_exposure;
 		// OpenAI may reject an access token that has not expired; one
@@ -583,7 +581,7 @@ impl ResponsesProvider {
 		}
 	}
 
-	/// OpenRouter's Responses API, authenticated by the Workspace's Provider
+	/// OpenRouter's Responses API, authenticated by the Tenant's Provider
 	/// Credential. It shares the chat transport's route checks, provider
 	/// preferences, salt and rejection mapping, and reports usage and cost.
 	async fn infer_openrouter(

@@ -146,6 +146,7 @@ fn server_tools_are_counted_apart_from_tokens() {
 /// The server's side of the gateway, for one operation with [`TOKEN`].
 struct Server {
 	operation: OperationId,
+	tenant: TenantId,
 	run: Mutex<RunAuthority>,
 	attach: Attach,
 	broker: Option<SecretRoute>,
@@ -159,10 +160,11 @@ struct Server {
 
 impl Server {
 	fn new(api: ModelApi) -> (Self, mpsc::UnboundedReceiver<UsageOutcome>) {
-		let (_, runs) = aidash_application::test_support::participants(1, chrono::Utc::now());
+		let (state, runs) = aidash_application::test_support::participants(1, chrono::Utc::now());
 		let (settled, outcomes) = mpsc::unbounded_channel();
 		let server = Self {
 			operation: Uuid::new_v4().into(),
+			tenant: state.tenant.id,
 			run: Mutex::new(runs[0]),
 			attach: api.attach(),
 			broker: None,
@@ -196,6 +198,7 @@ impl ExternalAgentAuthority for Server {
 		}
 		self.admitted.lock().unwrap().push((api, call));
 		Ok(ExternalAgentGatewayAdmission {
+			tenant_id: self.tenant,
 			authority: self.run(),
 			destination: Destination::PublicOnly,
 			expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
@@ -803,7 +806,7 @@ async fn the_broker_adds_the_key_that_the_gateway_never_has() {
 	let mut broker = Provider::start(answer, false).await;
 	let (mut server, mut settled) = Server::new(api);
 	server.broker = Some(SecretRoute {
-		workspace_id: server.run().workspace_id,
+		tenant_id: server.tenant,
 		base: Url::parse(&format!("http://{}/v1/forward", broker.address)).unwrap(),
 		token: "proof-for-the-broker".into(),
 	});
@@ -823,6 +826,25 @@ async fn the_broker_adds_the_key_that_the_gateway_never_has() {
 	assert!(!seen.headers.contains_key("x-api-key"));
 	assert!(!format!("{:?}", seen.headers).contains(TOKEN));
 	assert_eq!(soon(settled.recv()).await.unwrap(), usage);
+}
+
+#[tokio::test]
+async fn a_broker_route_of_another_tenant_is_never_used() {
+	let api = ModelApi::Anthropic;
+	let answer = Answer::Whole(StatusCode::OK, "text/event-stream", stream(api).0);
+	let mut broker = Provider::start(answer, false).await;
+	let (mut server, _settled) = Server::new(api);
+	server.broker = Some(SecretRoute {
+		tenant_id: Uuid::new_v4().into(),
+		base: Url::parse(&format!("http://{}/v1/forward", broker.address)).unwrap(),
+		token: "proof-for-the-broker".into(),
+	});
+	let operation = server.operation;
+	let gateway = Gateway::before(&broker, Arc::new(server)).await;
+	let ask = gateway.post(api, operation, model_path(api));
+	let response = ask.header(GATEWAY_HEADER, TOKEN).send().await.unwrap();
+	assert!(!response.status().is_success());
+	assert!(broker.requests.try_recv().is_err());
 }
 
 #[tokio::test]

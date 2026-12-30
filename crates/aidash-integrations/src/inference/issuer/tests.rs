@@ -17,7 +17,7 @@ fn issuer(signer: Arc<dyn TokenSigner>) -> CapabilityIssuer {
 
 fn request(call: Uuid) -> (Context, ProviderCredential) {
 	let id = Uuid::new_v4();
-	let workspace_id = Uuid::new_v4().into();
+	let tenant_id = Uuid::new_v4().into();
 	let resource = format!("projects/byok/secrets/aidash-test-cred-{id}");
 	let config = serde_json::from_value(serde_json::json!({
 		"provider":"openrouter","model_id":"anthropic/model","provider_credential":"openrouter",
@@ -26,12 +26,13 @@ fn request(call: Uuid) -> (Context, ProviderCredential) {
 	}))
 	.unwrap();
 	let run = aidash_domain::RunAuthority {
-		workspace_id,
+		workspace_id: Uuid::new_v4().into(),
 		task_id: Uuid::new_v4().into(),
 		run_id: Uuid::new_v4().into(),
 		generation: aidash_domain::ExecutionGeneration::try_from(17).unwrap(),
 	};
 	let bound = run_context(
+		tenant_id,
 		run,
 		call.into(),
 		Some(id),
@@ -49,7 +50,7 @@ fn request(call: Uuid) -> (Context, ProviderCredential) {
 	let context = call_context(&bound, &config, &request).unwrap();
 	let credential = ProviderCredential {
 		id,
-		workspace_id,
+		tenant_id,
 		provider: Provider::Openrouter,
 		base_url: Provider::Openrouter.base_url().into(),
 		pinned_version: Some(format!("{resource}/versions/19")),
@@ -77,6 +78,7 @@ async fn broker_authenticates_the_same_run_attempt_for_discovery_and_chat() {
 	let (context, credential) = request(call);
 	let run = context.run.unwrap();
 	let expected = TokenSubject::Run(RunSubject {
+		tenant_id: credential.tenant_id,
 		workspace_id: run.workspace_id.get(),
 		task_id: run.task_id.get(),
 		run_id: run.run_id.get(),
@@ -101,6 +103,7 @@ async fn broker_authenticates_the_same_run_attempt_for_discovery_and_chat() {
 			)
 			.unwrap();
 		assert_eq!(claims.sub, expected);
+		assert_eq!(claims.tenant_id, credential.tenant_id);
 		assert_eq!(claims.workspace_id, run.workspace_id.get());
 		assert_eq!(claims.credential, credential.id);
 		assert_eq!(claims.version, "19");
@@ -139,11 +142,19 @@ async fn mismatched_grants_are_refused_before_signing_and_signer_failure_returns
 	assert!(discovery_context(&valid, "anthropic/other").is_err());
 	let mut wrong_pin = credential.clone();
 	wrong_pin.pinned_version = Some(format!("{}/versions/latest", credential.secret_resource));
+	let mut other_tenant = credential.clone();
+	other_tenant.tenant_id = Uuid::new_v4().into();
+	// A Configurator's turn has no Workspace that a token could name.
+	let mut no_workspace = valid.clone();
+	no_workspace.workspace_id = None;
+	no_workspace.run = None;
 	OutsideTx::test_root(async |outside| {
 		for (context, row) in [
 			(&wrong_run, &credential),
 			(&missing_call, &credential),
 			(&valid, &wrong_pin),
+			(&valid, &other_tenant),
+			(&no_workspace, &credential),
 		] {
 			assert!(matches!(
 				issuer.mint(outside, context, row).await,
