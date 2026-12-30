@@ -179,6 +179,9 @@ test.describe("the graph of an open Task", () => {
     await node(page, /^Critic/).press("Enter");
     const pane = details(page);
     await expect(pane).toContainText("Running Read papers/paper-1.pdf");
+    await expect(
+      pane.getByRole("region", { name: /^Execution history/ }),
+    ).toBeVisible();
     await expect(pane).toContainText("Agent turn");
     await expect(pane).toContainText("Tool used");
     // What it wrote stands between what it did.
@@ -187,10 +190,15 @@ test.describe("the graph of an open Task", () => {
       .getByRole("listitem")
       .filter({ hasText: "Grep “control group”" });
     await expect(search).toContainText("papers");
-    await search.getByText("Arguments & target").click();
+    // One line first; what it got and gave back is not even there until asked.
+    await expect(search).not.toContainText("Arguments & target");
+    await expect(search.locator("pre")).toHaveCount(0);
+    await search.getByText("Grep “control group”").click();
+    await expect(search).toContainText("Arguments & target");
     await expect(search).toContainText('"query": "control group"');
-    await search.getByText("Result", { exact: true }).click();
     await expect(search).toContainText('"matches": 3');
+    await search.getByText("Grep “control group”").click();
+    await expect(search.locator("pre")).toHaveCount(0);
 
     const running = pane.locator('[aria-current="step"]');
     await expect(running.last()).toContainText("Read papers/paper-1.pdf");
@@ -339,7 +347,7 @@ test.describe("on a phone", () => {
     await expect(page.getByRole("group", { name: "Show as" })).toHaveCount(0);
     // Without a pane beside the list, the thread opens above it.
     await page
-      .getByRole("button", { name: "Open action thread" })
+      .getByRole("button", { name: "Open execution history" })
       .nth(2)
       .click();
     const thread = page.getByRole("dialog");
@@ -385,7 +393,7 @@ test("the list opens the thread of a Run beside it", async ({
   await showRuns(page);
   const open = page
     .locator("#main")
-    .getByRole("button", { name: "Open action thread" });
+    .getByRole("button", { name: "Open execution history" });
   await expect(open).toHaveCount(4);
   await open.first().click();
   await expect(details(page)).toContainText("Model reasoning");

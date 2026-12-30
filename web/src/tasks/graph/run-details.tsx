@@ -15,17 +15,14 @@ import { useEngineName } from "../../agents/engine-mark";
 import { queries } from "../../api/queries";
 import { Loaded } from "../../components/form";
 import {
-  Disclosure,
   Facts,
   Hint,
   InspectorSection,
-  Pre,
   StateBadge,
 } from "../../components/patterns";
 import { Button } from "../../components/ui/button";
 import { MarkdownText } from "../../file-preview/markdown-preview";
 import { formatBytes, formatDuration } from "../../format";
-import { prettyJson } from "../../json";
 import { cn } from "../../lib/utils";
 import { useCopy, useI18n } from "../../ui";
 import { useWorkspace } from "../../workspaces/context";
@@ -40,6 +37,7 @@ import "./graph.css";
 import { lookOf, toneOf } from "./look";
 import { claimAt } from "./moment";
 import type { ClaimNode, RunNode } from "./story";
+import { StepSummary } from "./step-expansion";
 import { payloadOf, threadOf, type ThreadEntry } from "./thread";
 import { last, usedAt } from "./turns";
 import { workOf } from "./words";
@@ -405,21 +403,22 @@ function EntryBody({
     }
     case "step": {
       const { step } = entry;
-      const { target, input, output } = payloadOf(step);
+      const { target } = payloadOf(step);
       const source = story.node.get(String(step.payload.artifact_id));
       const about = [source?.kind === "artifact" && source.name, target]
         .filter(Boolean)
         .join(" · ");
       return (
         <>
-          <p className="[overflow-wrap:anywhere]">
-            {active ? copy.inFlightTool(step.label) : step.label}
-          </p>
-          {about && (
-            <p className="line-clamp-3 font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
-              {about}
-            </p>
-          )}
+          <StepSummary
+            step={step}
+            sentence={[
+              active ? copy.inFlightTool(step.label) : step.label,
+              about,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          />
           <Took
             result={active ? "" : words.result(step.status)}
             refused={false}
@@ -429,16 +428,6 @@ function EntryBody({
               step.bytes > 0 && formatBytes(step.bytes, locale),
             ]}
           </Took>
-          {input && (
-            <Disclosure summary={copy.toolInput}>
-              <Pre>{prettyJson(input)}</Pre>
-            </Disclosure>
-          )}
-          {output && !active && (
-            <Disclosure summary={copy.toolOutput}>
-              <Pre>{prettyJson(output)}</Pre>
-            </Disclosure>
-          )}
         </>
       );
     }
