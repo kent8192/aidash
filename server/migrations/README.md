@@ -113,7 +113,8 @@ the scope's Tenant raise `WS001` without one. `PUBLIC` may call none of them.
 are of the model calls that began in the month: what the running ones hold and what the
 others cost. The third is `judge_headroom_nanocredits` of every Task that is open now,
 whatever the month. It is kept for the Goal judges, so no Workspace can spend what a
-sibling's Task needs to be judged.
+sibling's Task needs to be judged. A Workspace counts for no more than its own monthly
+budget, which its judges can't exceed either. One without a budget has no such bound.
 
 It also locks the Tenant's row until the transaction ends. Whoever reserves money after
 calling it is counted by the next caller, so two Workspaces can't spend the same rest of

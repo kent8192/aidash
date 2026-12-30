@@ -27,12 +27,18 @@ BEGIN
     RETURN QUERY
         SELECT coalesce(sum(a.reserved_nanocredits) FILTER (WHERE a.settled_nanocredits IS NULL), 0)::bigint,
                coalesce(sum(a.settled_nanocredits), 0)::bigint,
-               -- A Task may keep any amount. A sum that is too large for a bigint fills
-               -- the budget. It must not stop every call of the Tenant with an error.
-               (SELECT least(coalesce(sum(t.judge_headroom_nanocredits), 0), 9223372036854775807)::bigint
-                FROM public.tasks t
-                JOIN public.workspaces w ON w.id = t.workspace_id
-                WHERE w.tenant_id = tenant AND t.status IN ('active', 'waiting_for_human'))
+               -- A Task may ask for any amount. Its Workspace counts for no more than it may
+               -- spend, which bounds its judges too, so it can't take the rest of the budget
+               -- from its siblings. A sum that is too large for a bigint fills the budget. It
+               -- must not stop every call of the Tenant with an error.
+               (SELECT least(coalesce(sum(kept.nanocredits), 0), 9223372036854775807)::bigint
+                FROM (
+                    SELECT least(sum(t.judge_headroom_nanocredits), w.monthly_budget_nanocredits) AS nanocredits
+                    FROM public.tasks t
+                    JOIN public.workspaces w ON w.id = t.workspace_id
+                    WHERE w.tenant_id = tenant AND t.status IN ('active', 'waiting_for_human')
+                    GROUP BY w.id
+                ) AS kept)
         FROM public.inference_attempts a
         WHERE a.tenant_id = tenant AND a.created_at >= p_month_start AND a.created_at < p_month_end;
     PERFORM set_config('aidash.scope_mode', caller, true);

@@ -851,8 +851,9 @@ async fn an_open_task_keeps_its_judgment_money_from_the_whole_tenant(
 	let pool = pool_of(&db, "aidash_worker", 1).await;
 	let now = Utc::now();
 
-	for (tasks, kept) in [
+	for (lab_budget, tasks, kept) in [
 		(
+			None,
 			vec![
 				(acme, "active", 1),
 				(lab, "active", 20),
@@ -863,14 +864,24 @@ async fn an_open_task_keeps_its_judgment_money_from_the_whole_tenant(
 			],
 			321,
 		),
+		// The judges of a Workspace can't spend more than it may. What its Tasks ask for
+		// beyond that stays with its siblings.
+		(Some(100_i64), vec![], 101),
 		// Too much for one sum. It fills the budget and does not stop the Tenant's calls
 		// with an error.
 		(
+			None,
 			vec![(acme, "active", i64::MAX), (lab, "active", i64::MAX)],
 			i64::MAX,
 		),
 	] {
 		let mut tx = db.begin_fixture().await;
+		query("UPDATE workspaces SET monthly_budget_nanocredits = $2 WHERE id = $1")
+			.bind(lab.workspace().unwrap())
+			.bind(lab_budget)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
 		for (scope, status, headroom) in tasks {
 			let task = seed::task(&mut tx, &scope, 1).await.unwrap();
 			// Named here for the same reason as in `seed::task`.

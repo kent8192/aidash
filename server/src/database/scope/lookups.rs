@@ -142,7 +142,8 @@ pub struct TenantSpending {
 	/// Held by calls that have not reported their cost.
 	pub reserved_nanocredits: i64,
 	pub settled_nanocredits: i64,
-	/// Kept for the Goal judges of the Tenant's open Tasks. Only a judge may spend it.
+	/// Kept for the Goal judges of the Tenant's open Tasks, for each Workspace up to its
+	/// own budget. Only a judge may spend it.
 	pub judge_headroom_nanocredits: i64,
 }
 crate::native_record!(TenantSpending {
