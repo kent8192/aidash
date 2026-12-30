@@ -540,6 +540,7 @@ async fn empty_plan_catalog_reports_field_presence_without_model_or_account_data
 		.with_max_level(tracing::Level::WARN)
 		.with_writer(log.reopen().unwrap())
 		.finish();
+	crate::test_tracing::install();
 	let _guard = tracing::subscriber::set_default(subscriber);
 	let models = authorization
 		.models(&"private-access".to_owned().into())
