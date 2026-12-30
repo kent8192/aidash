@@ -4136,7 +4136,8 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 		{
 			return None;
 		}
-		if let Some(read) = required_read(request) {
+		// A note is data: the host names its record and leaves the read to `b`.
+		if let Some(read) = referenced_read(request) {
 			return Some(read);
 		}
 		if run_message_catch_up(request) {
@@ -4202,7 +4203,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 				.await
 				.unwrap()
 				.into_iter()
-				.filter(|input| input.content == long),
+				.filter(|input| input.content.contains(BODY)),
 		);
 	}
 	assert_eq!(delivered.len(), 1, "delivered once");

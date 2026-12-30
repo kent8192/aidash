@@ -234,6 +234,23 @@ fn catch_up_reply(request: &Value, summary: &str) -> Option<Value> {
 /// reply, in any turn. Large notices arrive as references; a reply that skips
 /// them is refused and the Run thinks again forever.
 fn required_read(request: &Value) -> Option<Value> {
+	next_read(request, |entry| {
+		(entry["requires_thread_read"] == true).then_some(&entry["record"]["id"])
+	})
+}
+
+/// Reads the next message given as a reference, also one that is data: the
+/// harness wraps that one and leaves the read to the Agent.
+fn referenced_read(request: &Value) -> Option<Value> {
+	next_read(request, |entry| {
+		[entry, &entry["content"]]
+			.into_iter()
+			.find(|entry| entry["content"].is_null() && entry["record"]["id"].is_string())
+			.map(|entry| &entry["record"]["id"])
+	})
+}
+
+fn next_read(request: &Value, wanted: impl Fn(&Value) -> Option<&Value>) -> Option<Value> {
 	let offers_read = request["tools"].as_array().is_some_and(|tools| {
 		tools
 			.iter()
@@ -248,8 +265,7 @@ fn required_read(request: &Value) -> Option<Value> {
 		.as_array()
 		.into_iter()
 		.flatten()
-		.filter(|entry| entry["requires_thread_read"] == true)
-		.map(|entry| &entry["record"]["id"])
+		.filter_map(wanted)
 		.chain(
 			snapshot["deferred_run_message_reads"]
 				.as_array()

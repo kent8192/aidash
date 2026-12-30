@@ -350,7 +350,8 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.await;
 		assert!(matches!(place_while_draining, Err(Error::Conflict(_))));
 
-		// Confirmed termination completes the stop and allows generation 3 replacement.
+		// Confirmed termination completes the stop. The saved volume goes with its Pod
+		// (ADR 0278), and then generation 3 may take the Layer.
 		let stopped = pod_report(
 			&resumed,
 			2,
@@ -359,6 +360,28 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			},
 		);
 		ingest(&mut tx, &resumed, &stopped).await;
+		let released = lifecycle::load(&mut tx, resumed.layer_id)
+			.await
+			.unwrap()
+			.unwrap()
+			.layer;
+		assert_eq!(released.state, LayerState::Releasing.as_str());
+		let volume_gone = Event::Observed(Observation {
+			pod_id: None,
+			task_layer_id: Some(resumed.layer_id),
+			pod_generation: None,
+			// The end of the Pod ended its Task generation.
+			task_generation: NonZeroU64::new(released.task_generation as u64),
+			observed_at: deadline_at,
+			kind: ObservationKind::VolumeGone {
+				claim_uid: released.claim_uid,
+			},
+		});
+		let stowed = lifecycle::apply(&mut tx, resumed.layer_id, &volume_gone, deadline_at)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(stowed.step.slot.layer.state, LayerState::Stowed);
 		let replaced = lifecycle::apply(
 			&mut tx,
 			resumed.layer_id,
