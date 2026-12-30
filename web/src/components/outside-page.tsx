@@ -5,8 +5,8 @@ import { CopyField } from "./copy-field";
 import { Button } from "./ui/button";
 
 const text = localized(
-  { address: "Open this address in your browser" },
-  { address: "このアドレスをブラウザーで開いてください" },
+  { address: "Open this URL in your web browser" },
+  { address: "この URL をブラウザで開いてください" },
 );
 
 /**

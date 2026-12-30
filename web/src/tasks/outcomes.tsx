@@ -24,32 +24,32 @@ import { deliverableOf, latestWorkers } from "./model";
 
 const text = localized(
   {
-    outcomes: "Outcomes",
+    outcomes: "Deliverables & Artifacts",
     noResult:
-      "Nothing is adopted yet. Only the Goal judge, who takes no part in the work, decides that a submission meets the Goal.",
+      "No Deliverable adopted yet. Only the independent Goal Judge can verify and accept a Completion Candidate.",
     noResultEnded:
-      "This Task ended without an accepted result. Its Artifacts stay available as unfinished work.",
-    adopted: "Adopted result",
-    readAll: "Read in full",
-    why: "Why it was accepted",
+      "This Task closed without an accepted Deliverable. Published Artifacts remain accessible as work in progress.",
+    adopted: "Accepted Deliverable",
+    readAll: "Expand",
+    why: "Judgment rationale",
     candidates: "Completion Candidates",
     artifacts: "Artifacts",
     noArtifacts:
-      "Nothing published yet. Agents publish here what others should use; a published version never changes.",
+      "No Artifacts published yet. Published Artifact versions are immutable and shared across Participants.",
   },
   {
-    outcomes: "成果",
+    outcomes: "成果物と判定結果",
     noResult:
-      "まだ何も採用されていません。提出物がゴールを満たしたかどうかは、作業に参加しないゴール判定者だけが決めます。",
+      "最終成果物はまだ確定していません。独立したゴール判定が条件達成を確認した場合のみ採用されます。",
     noResultEnded:
-      "このタスクは、結果が認められないまま終了しました。アーティファクトは未完成の作業として残ります。",
-    adopted: "採用された成果物",
-    readAll: "全文を読む",
-    why: "採用された理由",
+      "このタスクは最終成果物が採用されないまま終了しました。公開済みの成果物は途中経過として閲覧できます。",
+    adopted: "採用された最終成果物",
+    readAll: "全文を表示",
+    why: "採用理由",
     candidates: "完了候補",
-    artifacts: "アーティファクト",
+    artifacts: "成果物",
     noArtifacts:
-      "まだ何も公開されていません。エージェントは、ほかの人が使うものをここに公開します。公開した版は変わりません。",
+      "公開された成果物はまだありません。公開されたバージョンは不変として参加者間で共有されます。",
   },
 );
 

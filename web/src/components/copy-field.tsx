@@ -7,13 +7,14 @@ import { Input } from "./ui/input";
 const text = localized(
   {
     copy: "Copy",
-    copied: "Copied",
-    refused: "The browser did not allow it. Select the text and copy it.",
+    copied: "Copied to clipboard",
+    refused: "Clipboard access denied. Select the text and copy manually.",
   },
   {
     copy: "コピー",
-    copied: "コピーしました",
-    refused: "ブラウザに拒否されました。文字列を選択してコピーしてください。",
+    copied: "クリップボードにコピーしました",
+    refused:
+      "クリップボードへのアクセスが拒否されました。手動で選択してコピーしてください。",
   },
 );
 

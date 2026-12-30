@@ -6,8 +6,8 @@ import { localized, useCopy } from "./ui";
 import { useWorkspace } from "./workspaces/context";
 
 const text = localized(
-  { you: "You", former: "Former Member" },
-  { you: "あなた", former: "以前のメンバー" },
+  { you: "You", former: "Removed member" },
+  { you: "自分", former: "退出済みメンバー" },
 );
 export function memberName(member: Member): string {
   return member.display_name ?? member.email ?? member.identity_id;

@@ -10,18 +10,18 @@ import {
 
 const text = localized(
   {
-    start: "Agents at the start",
+    start: "Initial Participants",
     startHint:
-      "They share the Task and decide among themselves who does what. Agents take turns when there are fewer of them than places.",
-    most: "Agents at once, at the most",
-    mostHint: `Up to ${MAX_PARTICIPANTS}. Agents that need help bring in more up to this number, as long as the Budgets allow it.`,
+      "Participants start immediately and self-organize. If this exceeds distinct Agents, multiple Runs share the same Agent definition.",
+    most: "Max concurrent Participants",
+    mostHint: `Up to ${MAX_PARTICIPANTS}. Help requests can scale active Runs up to this cap within Budget limits.`,
   },
   {
-    start: "最初に参加するエージェントの数",
+    start: "開始時の参加者数",
     startHint:
-      "タスクを共有し、誰が何をするかはエージェント同士で決めます。登録済みのエージェントより多くすると、同じエージェントが複数参加します。",
-    most: "同時に作業するエージェントの上限",
-    mostHint: `最大 ${MAX_PARTICIPANTS} です。手が足りないと、エージェントがこの数まで仲間を増やします。費用は予算の範囲に収まります。`,
+      "タスク開始と同時に起動し自律協調します。登録エージェント数を上回る場合、同一エージェントが複数 Run で起動されます。",
+    most: "最大同時実行数",
+    mostHint: `上限 ${MAX_PARTICIPANTS}。協力要請（Help request）に応じて予算内でこの上限まで自動スケールします。`,
   },
 );
 

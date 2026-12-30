@@ -51,76 +51,76 @@ const text = localized<{
   more: string;
 }>(
   {
-    month: (workspace) => `This month in ${workspace}`,
+    month: (workspace) => `Monthly spend: ${workspace}`,
     monthHelp:
-      "Every model call here counts, whoever asked for it. The Tenant Budget limits all Workspaces together and applies in any case.",
-    tasks: "By Task",
+      "Includes all model calls in this Workspace regardless of requester. The Tenant Budget still applies across all Workspaces combined.",
+    tasks: "Spend by Task",
     tasksHelp:
-      "Part of each limit is kept back for the Goal judge, so that finished work can still be judged.",
-    noTasks: "No Task has spent anything this month.",
+      "A portion of each Budget is reserved for the Goal Judge so completed work can always be verified.",
+    noTasks: "No Task usage recorded this month.",
     taskSummary: (spent, limit) =>
       limit === null
-        ? `${spent} credits, no limit`
-        : `${spent} of ${limit} credits`,
-    details: "Reservations and headroom",
-    attempts: "Model calls",
+        ? `${spent} credits (no cap)`
+        : `${spent} / ${limit} credits`,
+    details: "Reservation & headroom breakdown",
+    attempts: "Model dispatch log",
     attemptsHelp:
-      "Before a call leaves, the most it can cost is reserved; its receipt settles the real cost. Calls that are not settled yet come first.",
-    noAttempts: "No model call yet this month.",
-    when: "Time",
+      "Maximum estimated cost is reserved before dispatch and reconciled when actual usage arrives. Unsettled dispatches appear first.",
+    noAttempts: "No model dispatches recorded this month.",
+    when: "Timestamp",
     task: "Task",
-    purpose: "For",
+    purpose: "Category",
     purposes: {
-      work: "Work",
-      judgment: "Goal judgment",
+      work: "Execution",
+      judgment: "Goal Judge",
       dreaming: "Dreaming",
     },
     most: "Reserved",
-    cost: "Cost",
-    state: "State",
+    cost: "Settled",
+    state: "Status",
     states: {
       dispatched: "Reserved",
-      unknown: "Outcome unknown",
+      unknown: "Outcome unconfirmed",
       completed: "Settled",
-      rejected: "Not sent",
+      rejected: "Not dispatched",
     },
-    more: "Show more",
+    more: "Load more",
   },
   {
-    month: (workspace) => `今月の ${workspace}`,
+    month: (workspace) => `今月の利用状況: ${workspace}`,
     monthHelp:
-      "誰の依頼でも、ここでのモデル呼び出しはすべて数えます。これとは別に、全ワークスペースの合計に対するテナントの予算が必ず適用されます。",
-    tasks: "タスク別",
+      "依頼者にかかわらず、このワークスペース内の全モデル呼び出しが集計されます。全ワークスペース合算のテナント予算も別途適用されます。",
+    tasks: "タスク別内訳",
     tasksHelp:
-      "終わった作業を判定できるように、各上限の一部をゴール判定用に確保しています。",
-    noTasks: "今月はまだ、どのタスクも費用を使っていません。",
+      "完了後の検証を確実に行うため、予算の一部はゴール判定用に確保されます。",
+    noTasks: "今月、利用が発生したタスクはまだありません。",
     taskSummary: (spent, limit) =>
       limit === null
         ? `${spent} クレジット（上限なし）`
         : `${spent} / ${limit} クレジット`,
-    details: "予約と確保分",
-    attempts: "モデル呼び出し",
+    details: "予約枠と判定用確保分の詳細",
+    attempts: "モデル呼び出し履歴",
     attemptsHelp:
-      "送信前に最大費用を予約し、受領記録が届いた時点で実際の費用を確定します。まだ確定していない呼び出しを先に表示します。",
+      "実行前に最大見積額を予約し、完了後に実消費額で精算します。未精算の呼び出しが先頭に表示されます。",
     noAttempts: "今月のモデル呼び出しはまだありません。",
     when: "日時",
     task: "タスク",
-    purpose: "目的",
+    purpose: "用途",
     purposes: {
-      work: "作業",
+      work: "タスク実行",
       judgment: "ゴール判定",
       dreaming: "Dreaming",
     },
     most: "予約額",
     cost: "確定額",
-    state: "状態",
+    state: "ステータス",
     states: {
       dispatched: "予約中",
-      unknown: "結果が不明",
-      completed: "確定",
+      unknown: "結果未確認",
+      completed: "精算済み",
       rejected: "未送信",
     },
-    more: "さらに表示",
+    more: "さらに読み込む",
   },
 );
 

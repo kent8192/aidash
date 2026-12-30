@@ -13,18 +13,19 @@ import { CollectionDialog } from "./collection-dialog";
 const text = localized(
   {
     about:
-      "Structured data that people, Agents and Scripts of this Workspace share. A save names the version it changes, so nobody overwrites what they have not seen.",
-    add: "New Collection",
+      "Structured, versioned Records shared across people, Agents, and Scripts in this Workspace. Optimistic version checks prevent accidental overwrites.",
+    add: "Create Collection",
     empty: "No Collections yet",
-    emptyBody: "Create one for data that Tasks and Scripts should share.",
-    rules: (count: number) => (count === 1 ? "1 Rule" : `${count} Rules`),
+    emptyBody:
+      "Create a Collection to store structured data shared by Tasks and Scripts.",
+    rules: (count: number) => (count === 1 ? "1 rule" : `${count} rules`),
   },
   {
     about:
-      "このワークスペースの人・エージェント・スクリプトが共有する、構造化されたデータです。保存するときは変更元の版を指定するので、見ていない変更を上書きすることはありません。",
-    add: "新しいコレクション",
-    empty: "コレクションはまだありません",
-    emptyBody: "タスクやスクリプトで共有したいデータの置き場所を作れます。",
+      "このワークスペース内のメンバー・エージェント・スクリプトが共有する構造化データです。バージョン指定による楽観ロックで意図しない上書きを防ぎます。",
+    add: "コレクションを作成",
+    empty: "コレクションがありません",
+    emptyBody: "タスクやスクリプト間で共有する構造化データを管理できます。",
     rules: (count) => `ルール ${count} 件`,
   },
 );

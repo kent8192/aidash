@@ -34,9 +34,9 @@ const test = base.extend<{ shelf: Shelf }>({
   shelf: async ({ world }, provide) => provide(busyTask(world)),
 });
 const card = (page: Page, name: string) => page.getByRole("region", { name });
-const consentCard = (page: Page) => card(page, "Allow or deny a call");
+const consentCard = (page: Page) => card(page, "Approve or reject call");
 const allow = (page: Page) =>
-  consentCard(page).getByRole("button", { name: "Allow this call" });
+  consentCard(page).getByRole("button", { name: "Approve call" });
 const answers = (page: Page) =>
   page.getByRole("button", { name: /^(Allow this call|Deny)$/ });
 /** The calls of the Task that nobody has to decide about any more. */
@@ -46,8 +46,8 @@ const decided = async (page: Page, count: number) => {
     .getByRole("group", { name: "Show" })
     .getByRole("button", { name: /^Runs/ })
     .click();
-  await page.getByText(`Decided external calls (${count})`).click();
-  return page.locator("details").filter({ hasText: "Decided external calls" });
+  await page.getByText(`External call history (${count})`).click();
+  return page.locator("details").filter({ hasText: "External call history" });
 };
 
 test.describe("consent", () => {
@@ -66,16 +66,16 @@ test.describe("consent", () => {
       "example/papers",
       "Reader 1",
       '"title": "Paper 2 has the best evidence"',
-      "You allow this one call and nothing else.",
+      "Approval applies strictly to this exact call.",
     ])
       await expect(consentCard(page)).toContainText(fact);
     // Nothing here allows more than the one call.
     await expect(consentCard(page).getByRole("button")).toHaveText([
-      "Deny",
-      "Allow this call",
+      "Reject",
+      "Approve call",
     ]);
     await allow(page).click();
-    await expect(page.getByText("Allowed this one call.")).toBeVisible();
+    await expect(page.getByText("Call approved.")).toBeVisible();
     await expect(consentCard(page)).toBeHidden();
     expect(world.requests).toEqual([
       {
@@ -84,17 +84,17 @@ test.describe("consent", () => {
       },
     ]);
     await expect(await decided(page, 1)).toContainText(
-      /Allowed\s*issues\.create → example\/papers/,
+      /Approved\s*issues\.create → example\/papers/,
     );
   });
 
   test("denied makes no call", async ({ page, world, shelf }) => {
     shelf.approvals.push(consent());
     await page.goto(address);
-    await consentCard(page).getByRole("button", { name: "Deny" }).click();
-    await expect(page.getByText("Denied. The call is not made.")).toBeVisible();
+    await consentCard(page).getByRole("button", { name: "Reject" }).click();
+    await expect(page.getByText("Call rejected and blocked.")).toBeVisible();
     expect(world.requests.at(-1)?.body).toMatchObject({ decision: "deny" });
-    await expect(await decided(page, 1)).toContainText("Denied");
+    await expect(await decided(page, 1)).toContainText("Rejected");
   });
 
   test("cannot be given to a call that changed while someone read it", async ({
@@ -113,12 +113,12 @@ test.describe("consent", () => {
     Object.assign(approval, { call: changed, arguments: { title: "Changed" } });
     await catchUp(page);
     await expect(consentCard(page)).toContainText(
-      "The call changed while you were reading: target, arguments.",
+      "Call parameters changed during review (target, parameters).",
     );
     // The screen still shows what was read, and lets nobody answer it.
     await expect(consentCard(page)).toContainText("example/papers");
     await expect(allow(page)).toBeDisabled();
-    await page.getByRole("button", { name: "Read the new call" }).click();
+    await page.getByRole("button", { name: "Review updated call" }).click();
     await expect(consentCard(page)).toContainText("example/public");
     await expect(consentCard(page)).toContainText('"title": "Changed"');
     await allow(page).click();
@@ -137,7 +137,7 @@ test.describe("consent", () => {
     await allow(page).click();
     await expect(consentCard(page).getByRole("alert")).toBeVisible();
     await expect(consentCard(page)).toContainText(
-      "The call changed while you were reading: target.",
+      "Call parameters changed during review (target).",
     );
     expect(approval).toMatchObject({ status: "pending" });
   });
@@ -154,7 +154,7 @@ test.describe("consent", () => {
       "It writes to a public repository.",
     );
     await expect(consentCard(page)).toContainText(
-      "Only the Requester of the Task or an administrator of the Tenant can answer.",
+      "Only the Task Requester or a Tenant Administrator can decide on this call.",
     );
     await expect(answers(page)).toHaveCount(0);
 
@@ -183,30 +183,30 @@ test.describe("consent", () => {
     );
     await page.goto(address);
     // Whoever is at a card keeps it, so nothing else slips under the pointer.
-    await consentCard(page).getByLabel("Arguments").click();
+    await consentCard(page).getByLabel("Parameters").click();
     Object.assign(shelf.approvals[0], { status: "denied" });
     await catchUp(page);
     await expect(consentCard(page)).toContainText(
-      "This was settled while you had it open. Denied",
+      "This item was resolved while open. Rejected",
     );
     await expect(allow(page)).toBeDisabled();
     shelf.approvals.shift();
     await catchUp(page);
     await expect(consentCard(page)).toContainText(
-      "It was withdrawn, so there is nothing left to decide.",
+      "It was withdrawn; no action is needed.",
     );
-    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await page.getByRole("button", { name: "Dismiss", exact: true }).click();
     await expect(consentCard(page)).toContainText("issues.comment");
     await expect(allow(page)).toBeEnabled();
   });
 });
 
 test.describe("a call without a clear outcome", () => {
-  const unknown = (page: Page) => card(page, "Outcome unknown");
+  const unknown = (page: Page) => card(page, "Verify call outcome");
   const reference = (page: Page) =>
-    page.getByLabel("ID or address at the service");
+    page.getByLabel("External receipt ID or URL");
   const check = (page: Page) =>
-    page.getByRole("button", { name: "Check at the service" });
+    page.getByRole("button", { name: "Verify with provider" });
 
   test("takes a record at the service, not a person's word", async ({
     page,
@@ -216,22 +216,22 @@ test.describe("a call without a clear outcome", () => {
     shelf.approvals.push(operation());
     await page.goto(address);
     await expect(unknown(page)).toContainText(
-      "The service may have acted on it, so nothing sends it again.",
+      "Because the remote service may have executed it, Aidash will not auto-retry.",
     );
     await expect(unknown(page)).toContainText(
-      "Saying that nothing was sent is not enough.",
+      "manual claims of non-delivery cannot authorize a resend.",
     );
     // There is no way to claim that it was not sent, or to send it once more.
     await expect(unknown(page).getByRole("button")).toHaveText([
-      "Stop dependent work",
-      "Check at the service",
+      "Halt dependent work",
+      "Verify with provider",
     ]);
     const issue = (number: number) =>
       `https://github.com/example/papers/issues/${number}`;
     await reference(page).fill(issue(0));
     await check(page).click();
     await expect(unknown(page)).toContainText(
-      "The service did not confirm an outcome for this reference",
+      "The provider could not confirm an outcome for that reference.",
     );
     await expect(reference(page)).toHaveValue(issue(0));
     expect(shelf.approvals[0]).toMatchObject({
@@ -243,7 +243,7 @@ test.describe("a call without a clear outcome", () => {
     await reference(page).fill(issue(7));
     await check(page).click();
     await expect(
-      page.getByText("The service confirmed the outcome."),
+      page.getByText("Outcome verified and recorded."),
     ).toBeVisible();
     await expect(unknown(page)).toBeHidden();
     expect(world.requests.map(({ body }) => body)).toEqual(
@@ -255,8 +255,8 @@ test.describe("a call without a clear outcome", () => {
       })),
     );
     const history = await decided(page, 1);
-    await history.getByText("Succeeded", { exact: true }).click();
-    await expect(history).toContainText("Reference a person gave: succeeded");
+    await history.getByText("Completed", { exact: true }).click();
+    await expect(history).toContainText("User-provided receipt: succeeded");
   });
 
   test("counts as not sent only when a record says so", async ({
@@ -274,7 +274,7 @@ test.describe("a call without a clear outcome", () => {
       state: "definitely_not_sent",
       receipts: [{ source: "person_supplied", supplied_by: owner }],
     });
-    await expect(await decided(page, 1)).toContainText("Not sent");
+    await expect(await decided(page, 1)).toContainText("Not dispatched");
   });
 
   test("can end the work behind it, and still be settled later", async ({
@@ -284,32 +284,30 @@ test.describe("a call without a clear outcome", () => {
   }) => {
     shelf.approvals.push(operation());
     await page.goto(address);
-    await page.getByRole("button", { name: "Stop dependent work" }).click();
+    await page.getByRole("button", { name: "Halt dependent work" }).click();
     const confirm = page.getByRole("dialog", {
-      name: "Stop the work that depends on this call?",
+      name: "Halt work depending on this call?",
     });
     await expect(confirm).toContainText(
-      "The call itself stays recorded as unknown, nothing sends it again",
+      "The operation stays marked as outcome-unknown without retrying",
     );
-    await confirm.getByRole("button", { name: "Stop dependent work" }).click();
-    await expect(page.getByText(/^Stopped the work/)).toBeVisible();
+    await confirm.getByRole("button", { name: "Halt dependent work" }).click();
+    await expect(page.getByText(/^Dependent work halted/)).toBeVisible();
     await expect(unknown(page)).toBeHidden();
     expect(sentTo(world, respond)).toEqual([
       { kind: "operation", operation_id: uuid(711), resolution: "stop" },
     ]);
     const history = await decided(page, 1);
-    await history.getByText("Outcome unknown").click();
-    await expect(history).toContainText(
-      "Work that depended on this call was stopped.",
-    );
+    await history.getByText("Outcome unconfirmed").click();
+    await expect(history).toContainText("Dependent work has been halted.");
     // Stopping once is enough.
     await expect(
-      page.getByRole("button", { name: "Stop dependent work" }),
+      page.getByRole("button", { name: "Halt dependent work" }),
     ).toHaveCount(0);
     world.lookUp = () => "failed";
     await reference(page).fill("issue-7");
     await check(page).click();
-    await expect(history).toContainText("Failed at the service");
+    await expect(history).toContainText("Remote error");
   });
 
   test("still matters after the Task has ended", async ({ page, shelf }) => {
@@ -318,7 +316,7 @@ test.describe("a call without a clear outcome", () => {
     await page.goto(address);
     await expect(unknown(page)).toBeVisible();
     await expect(consentCard(page)).toHaveCount(0);
-    await expect(page.getByText("1 more")).toHaveCount(0);
+    await expect(page.getByText("+1 more")).toHaveCount(0);
   });
 });
 
@@ -336,19 +334,23 @@ test("of two calls for one action a person picks one, and still consents", async
     }),
   );
   await page.goto(address);
-  const pick = card(page, "Choose between two calls");
+  const pick = card(page, "Resolve conflicting calls");
   await expect(
-    pick.getByRole("region", { name: "Proposed first" }),
+    pick.getByRole("region", { name: "Option A (first proposed)" }),
   ).toContainText("Paper 2 has the best evidence");
   await expect(
-    pick.getByRole("region", { name: "Proposed later" }),
+    pick.getByRole("region", { name: "Option B (conflicting)" }),
   ).toContainText("Another title");
-  await expect(pick).toContainText("Choosing sends nothing");
+  await expect(pick).toContainText("nothing is dispatched until approved.");
   await pick
-    .getByRole("button", { name: "Proposed later: Go on with this one" })
+    .getByRole("button", {
+      name: "Option B (conflicting): Select this version",
+    })
     .click();
   await expect(
-    page.getByText("Aidash asks for consent before it sends anything."),
+    page.getByText(
+      "Version selected. Final approval is still required before dispatch.",
+    ),
   ).toBeVisible();
   expect(world.requests.at(-1)?.body).toEqual({
     kind: "operation",
@@ -371,9 +373,9 @@ test("one card at a time, the oldest first, and the one somebody came for", asyn
   shelf.approvals.push(comment, operation(), consent());
   await page.goto(address);
   await expect(consentCard(page)).toContainText("issues.create");
-  await expect(consentCard(page)).toContainText("2 more");
+  await expect(consentCard(page)).toContainText("+2 more");
   await page.getByRole("button", { name: "Next", exact: true }).click();
-  await expect(card(page, "Outcome unknown")).toBeVisible();
+  await expect(card(page, "Verify call outcome")).toBeVisible();
   await expect(consentCard(page)).toHaveCount(0);
   await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect(consentCard(page)).toContainText("issues.comment");
@@ -382,11 +384,11 @@ test("one card at a time, the oldest first, and the one somebody came for", asyn
   await expect(consentCard(page)).toContainText("issues.comment");
   await allow(page).click();
   await expect(consentCard(page)).toContainText("issues.create");
-  await expect(consentCard(page)).toContainText("1 more");
+  await expect(consentCard(page)).toContainText("+1 more");
   // What the person came for is gone, and the rest is still here.
   await page.goto(`${address}?card=${uuid(799)}`);
   await expect(
-    page.getByText("What you came for has been settled meanwhile."),
+    page.getByText("The item you navigated to has already been resolved."),
   ).toBeVisible();
   await expect(consentCard(page)).toContainText("issues.create");
 });
@@ -401,11 +403,11 @@ test("a click meant for the card before answers nothing", async ({
   await expect(allow(page)).toBeEnabled();
   shelf.approvals.push(consent({ id: uuid(702), operation_id: uuid(712) }));
   await catchUp(page);
-  await expect(consentCard(page)).toContainText("1 more");
+  await expect(consentCard(page)).toContainText("+1 more");
   // Two quick clicks at one place: the second finds another call there.
   await page.clock.pauseAt(world.now + 60_000);
   await allow(page).click();
-  await expect(consentCard(page)).not.toContainText("1 more");
+  await expect(consentCard(page)).not.toContainText("+1 more");
   await expect(allow(page)).toBeDisabled();
   await page.clock.runFor(500);
   await expect(allow(page)).toBeEnabled();
@@ -413,7 +415,7 @@ test("a click meant for the card before answers nothing", async ({
 });
 
 test.describe("a question of the Goal judge", () => {
-  const question = (page: Page) => card(page, "The Goal judge needs an answer");
+  const question = (page: Page) => card(page, "Goal Judge needs your input");
   test.beforeEach(({ world }) => {
     const shelf = world.shelves[sharedId];
     shelf.tasks.push(detail({ status: "waiting_for_human" }));
@@ -445,13 +447,13 @@ test.describe("a question of the Goal judge", () => {
     await catchUp(page);
     await expect(question(page)).toBeVisible();
 
-    const kind = question(page).getByLabel("Your answer is");
+    const kind = question(page).getByLabel("Response type");
     await expect(kind).toHaveValue("information");
     await question(page)
-      .getByLabel("Answer", { exact: true })
+      .getByLabel("Response", { exact: true })
       .fill("Yes, count them.");
-    await question(page).getByRole("button", { name: "Send answer" }).click();
-    await expect(page.getByText("Answer sent.")).toBeVisible();
+    await question(page).getByRole("button", { name: "Send response" }).click();
+    await expect(page.getByText("Response sent.")).toBeVisible();
     await expect(question(page)).toBeHidden();
     expect(sentTo(world, say).at(-1)).toEqual({
       body: "Yes, count them.",
@@ -460,7 +462,7 @@ test.describe("a question of the Goal judge", () => {
     // The judge takes the submission up again; the answer completed nothing.
     await expect(
       page.getByRole("complementary").getByRole("article"),
-    ).toContainText("Being judged");
+    ).toContainText("Under review");
   });
 
   test("can be a matter of taste, or of another Goal, but never a yes", async ({
@@ -471,19 +473,19 @@ test.describe("a question of the Goal judge", () => {
     // Nothing certifies the submission from here.
     await expect(question(page).getByRole("button")).toHaveText([
       "Revise Goal",
-      "Send answer",
+      "Send response",
     ]);
     await question(page)
-      .getByLabel("Your answer is")
-      .selectOption("A choice of mine that the Goal leaves open");
-    await question(page).getByLabel("Answer", { exact: true }).fill("Yes.");
+      .getByLabel("Response type")
+      .selectOption("Preference not specified in Goal");
+    await question(page).getByLabel("Response", { exact: true }).fill("Yes.");
     await question(page).getByRole("button", { name: "Revise Goal" }).click();
     await page
-      .getByRole("dialog", { name: "Revise the Goal" })
+      .getByRole("dialog", { name: "Revise Goal" })
       .getByRole("button", { name: "Close" })
       .click();
     // Looking at the Goal does not lose what was written.
-    await question(page).getByRole("button", { name: "Send answer" }).click();
+    await question(page).getByRole("button", { name: "Send response" }).click();
     await expect(question(page)).toBeHidden();
     expect(sentTo(world, say)).toEqual([
       {
@@ -513,11 +515,13 @@ test("a Run that asked goes on with a reply to its question alone", async ({
     wait_reason: "human_question",
   });
   await page.goto(address);
-  const question = card(page, "Reader 2 asks");
+  const question = card(page, "Question from Reader 2");
   await expect(question).toContainText("May I leave out the appendix?");
-  await expect(question).toContainText("Only this Run waits for the answer.");
-  await question.getByLabel("Answer", { exact: true }).fill("Yes, leave it.");
-  await question.getByRole("button", { name: "Send answer" }).click();
+  await expect(question).toContainText(
+    "Only this Run is paused for your reply",
+  );
+  await question.getByLabel("Response", { exact: true }).fill("Yes, leave it.");
+  await question.getByRole("button", { name: "Send response" }).click();
   await expect(question).toBeHidden();
   expect(sentTo(world, say)).toEqual([
     { body: "Yes, leave it.", reply_to_id: asked.id },
@@ -539,9 +543,9 @@ test("what was answered stays away while its Run wakes up", async ({
     set: () => {},
   });
   await page.goto(address);
-  const question = card(page, "Reader 2 asks");
-  await question.getByLabel("Answer", { exact: true }).fill("Go on.");
-  await question.getByRole("button", { name: "Send answer" }).click();
+  const question = card(page, "Question from Reader 2");
+  await question.getByLabel("Response", { exact: true }).fill("Go on.");
+  await question.getByRole("button", { name: "Send response" }).click();
   await expect(question).toBeHidden();
   await catchUp(page);
   await expect(question).toBeHidden();
@@ -562,25 +566,25 @@ test("a Task that used up its limits goes on once more are allowed", async ({
       all_retired_review_rounds: 3,
     }),
   );
-  const limit = card(page, "Limit reached");
+  const limit = card(page, "Task limit reached");
   signInAs(world, member);
   await page.goto(address);
+  await expect(limit).toContainText("All 5 judgment attempts have been used.");
+  await expect(limit).toContainText("All Participants have retired");
   await expect(limit).toContainText(
-    "This Task has used all 5 of its judgments.",
+    "Only the Task Requester or a Tenant Administrator can submit a response.",
   );
-  await expect(limit).toContainText("Every Agent left the Task");
-  await expect(limit).toContainText("Only the Requester of the Task");
   await expect(limit.getByRole("button")).toHaveCount(0);
 
   signInAs(world, owner);
   await page.reload();
-  await expect(limit.getByLabel("More look-again rounds")).toHaveValue("3");
+  await expect(limit.getByLabel("Additional review rounds")).toHaveValue("3");
   await limit
-    .getByLabel("What should happen next?")
+    .getByLabel("Instructions for resuming")
     .fill("Check the appendix as well.");
-  await limit.getByLabel("More judgments").fill("2");
-  await limit.getByRole("button", { name: "Continue Task" }).click();
-  await expect(page.getByText("The Task goes on.")).toBeVisible();
+  await limit.getByLabel("Additional judgment attempts").fill("2");
+  await limit.getByRole("button", { name: "Resume Task" }).click();
+  await expect(page.getByText("Task resumed.")).toBeVisible();
   await expect(limit).toBeHidden();
   // Every Agent hears of it, so it goes on the Board.
   expect(world.requests).toEqual([
@@ -604,7 +608,7 @@ test("a Task that used up its limits goes on once more are allowed", async ({
 });
 
 test.describe("a Budget without room", () => {
-  const card_ = (page: Page) => card(page, "Budget used up");
+  const card_ = (page: Page) => card(page, "Budget limit reached");
   const parked = [
     run({ phase: "waiting_for_operation", wait_reason: "budget" }),
     run({
@@ -642,14 +646,18 @@ test.describe("a Budget without room", () => {
   }) => {
     await page.goto(address);
     await expect(card_(page)).toContainText(
-      "The limit of this Task, 2.00 credits, is used up. Agents wait where they are",
+      "Task budget cap (2.00 credits) has been reached. Runs are paused in place",
     );
-    const limit = card_(page).getByLabel("New limit of this Task in credits");
+    const limit = card_(page).getByLabel("New Task budget cap (credits)");
     // Room for as much again is what most Tasks need.
     await expect(limit).toHaveValue("4");
     await limit.fill("5");
-    await card_(page).getByRole("button", { name: "Raise limit" }).click();
-    await expect(page.getByText("Raised. Waiting Agents go on.")).toBeVisible();
+    await card_(page).getByRole("button", { name: "Increase cap" }).click();
+    await expect(
+      page.getByText(
+        "Budget increased. Paused Runs will resume automatically.",
+      ),
+    ).toBeVisible();
     await expect(card_(page)).toBeHidden();
     expect(world.requests).toEqual([
       {
@@ -678,20 +686,20 @@ test.describe("a Budget without room", () => {
     shelf.tasks[0].requester_identity_id = member;
     await page.goto(address);
     await expect(card_(page)).toContainText(
-      "The monthly Budget of this Workspace, 2.00 credits, is used up.",
+      "Workspace monthly budget (2.00 credits) has been reached.",
     );
     // The Requester may raise the limit of their own Task, and no more.
     await expect(card_(page)).toContainText(
-      "An administrator can raise it: Aki and Mio",
+      "Ask a Tenant Administrator to raise this cap: Aki and Mio",
     );
     await expect(card_(page).getByRole("button")).toHaveCount(0);
 
     signInAs(world, administrator);
     await page.reload();
     await card_(page)
-      .getByLabel("New monthly Budget of the Workspace in credits")
+      .getByLabel("New Workspace monthly budget (credits)")
       .fill("9");
-    await card_(page).getByRole("button", { name: "Raise limit" }).click();
+    await card_(page).getByRole("button", { name: "Increase cap" }).click();
     await expect(card_(page)).toBeHidden();
     expect(world.requests).toEqual([
       {
@@ -706,9 +714,9 @@ test.describe("a Budget without room", () => {
     shelf.tasks[0].runs = structuredClone(parked);
     await page.reload();
     await card_(page)
-      .getByLabel("New monthly Budget of the Tenant in credits")
+      .getByLabel("New Tenant monthly budget (credits)")
       .fill("");
-    await card_(page).getByRole("button", { name: "Raise limit" }).click();
+    await card_(page).getByRole("button", { name: "Increase cap" }).click();
     await expect(card_(page)).toBeHidden();
     expect(tenant).toMatchObject({ monthly_budget_nanocredits: null });
     expect(phases(shelf)[0]).toEqual(["ready", null]);
@@ -726,7 +734,7 @@ test("cards that cannot be read say so, and the rest still works", async ({
   await catchUp(page);
   const alert = page
     .getByRole("alert")
-    .filter({ hasText: "What waits for you here could not be read." });
+    .filter({ hasText: "Unable to load pending action items." });
   await expect(alert).toBeVisible();
   await expect(page.getByRole("log")).toContainText("I read paper 2.");
   world.failing.clear();

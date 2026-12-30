@@ -20,23 +20,24 @@ import {
 
 const text = localized(
   {
-    add: "New Record",
-    edit: (version: number) => `Edit Record, version ${version}`,
-    data: "Data (JSON)",
-    dataHint: "Only the fields you change are sent. A field you remove goes.",
+    add: "Add Record",
+    edit: (version: number) => `Edit Record (v${version})`,
+    data: "Payload (JSON)",
+    dataHint: "Only modified fields are patched; removed keys will be deleted.",
     save: "Save",
-    refused: "A Rule of this Collection refused the Record:",
+    refused: "Record rejected by Collection validation rules:",
     gone: "This Record was deleted while you were editing.",
   },
   {
-    add: "新しいレコード",
-    edit: (version) => `レコードを編集（第 ${version} 版）`,
-    data: "データ（JSON）",
+    add: "レコードを追加",
+    edit: (version) => `レコードを編集（v${version}）`,
+    data: "レコードデータ（JSON）",
     dataHint:
-      "変更したフィールドだけを送信します。消したフィールドは削除されます。",
+      "変更されたフィールドのみ差分送信されます。削除したキーは取り除かれます。",
     save: "保存",
-    refused: "このコレクションのルールに合わないため、保存できませんでした。",
-    gone: "編集している間に、このレコードは削除されました。",
+    refused:
+      "コレクションのバリデーションルールに違反しているため保存できません:",
+    gone: "編集中にこのレコードは削除されました。",
   },
 );
 

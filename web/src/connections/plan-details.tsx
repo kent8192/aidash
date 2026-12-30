@@ -20,87 +20,89 @@ import { usePlanAuthorization } from "./use-plan-authorization";
 const text = localized(
   {
     about:
-      "Your own ChatGPT Plan pays for the internal Models of this Personal Tenant, in all its Workspaces and nowhere else. A Shared Tenant never uses it.",
-    operator: "Whoever operates this server can read the Plan's tokens.",
+      "Connect your personal ChatGPT Plan to power internal Models across your Personal Tenant. Shared Tenants never use personal plans.",
+    operator:
+      "Note: the operator of this server can access stored Plan OAuth tokens.",
     noFallback:
-      "If the Plan stops working, Runs wait. They do not switch to other credentials.",
-    failed: "Could not read the state of your Plan.",
-    disabled: "This server does not allow Plan usage.",
+      "If the Plan becomes unavailable, dependent Runs pause rather than falling back to other credentials.",
+    failed: "Unable to load ChatGPT Plan status.",
+    disabled: "ChatGPT Plan connections are disabled on this server.",
     ineligible:
-      "Your ChatGPT plan or its workspace cannot be used here. Check the plan in ChatGPT.",
+      "Your ChatGPT subscription or workspace isn't eligible for Plan connections. Check your subscription settings in ChatGPT.",
     needsReconnection:
-      "ChatGPT no longer accepts this connection. Reconnect to let Runs continue.",
-    connect: "Connect ChatGPT",
+      "ChatGPT revoked or expired this connection. Reconnect to resume paused Runs.",
+    connect: "Connect ChatGPT Plan",
     reconnect: "Reconnect",
     disconnect: "Disconnect",
-    usage: "Manage usage at ChatGPT",
+    usage: "View usage on ChatGPT",
     notices: {
-      connected: "ChatGPT Plan connected.",
-      denied: "You declined the connection.",
+      connected: "ChatGPT Plan connected successfully.",
+      denied: "Authorization was declined.",
       usage_not_granted:
-        "ChatGPT did not grant Plan usage. Reconnect and allow it.",
-      incomplete: "The connection was not completed. Try again.",
-      not_started: "Could not start the connection. Try again.",
-      ended: "That sign-in has ended. Check the connection below.",
-      expired: "The sign-in ran out of time. Connect again.",
+        "Plan usage permission wasn't granted. Reconnect and approve usage access.",
+      incomplete: "Authorization didn't finish. Please try again.",
+      not_started: "Couldn't initiate authorization. Please try again.",
+      ended: "That authorization session has ended. Review your status below.",
+      expired: "The authorization session timed out. Start again.",
     },
-    disconnected: "Disconnected.",
+    disconnected: "ChatGPT Plan disconnected.",
     notRevoked:
-      "Aidash deleted the connection, but ChatGPT did not confirm it. Remove it in ChatGPT's settings as well.",
-    waiting: "Waiting for your answer in the browser…",
-    continue: "Continue in the browser",
+      "Removed from Aidash, but revocation on ChatGPT couldn't be confirmed. Revoke access in ChatGPT settings as well.",
+    waiting: "Waiting for browser authorization…",
+    continue: "Continue in browser",
     listening:
-      "Allow the connection in the browser. This page finishes by itself.",
+      "Approve access in your browser — this screen will update automatically.",
     blocked:
-      "The browser blocked the new window. Open the link, allow the connection, then paste the address of the page you end on.",
-    manual: "It does not finish by itself",
+      "Your browser blocked the popup window. Open the link manually, approve access, and paste the final redirect URL below.",
+    manual: "Complete manually",
     pasteHelp:
-      "After you allow the connection, the browser opens a page at 127.0.0.1. Paste its address here, even if the page shows an error. It works once and is not stored.",
-    callback: "Address of that page",
-    complete: "Complete connection",
-    cancel: "Cancel connection",
+      "After approving, your browser redirects to 127.0.0.1 (an error page is expected). Paste the full URL below — it is single-use and never saved.",
+    callback: "Redirect callback URL",
+    complete: "Finish connection",
+    cancel: "Cancel",
   },
   {
     about:
-      "この個人用テナントの内部モデルの費用を、あなた自身の ChatGPT Plan でまかないます。中のどのワークスペースでも使えますが、共有テナントで使われることはありません。",
-    operator: "このサーバーの運用者は、Plan のトークンを読み取れます。",
+      "個人の ChatGPT Plan を連携すると、この個人テナント内の内部モデル利用料に充当できます。共有テナントで使用されることはありません。",
+    operator:
+      "補足: このサーバーの管理者は Plan 接続用トークンにアクセス可能です。",
     noFallback:
-      "Plan が使えなくなると、Run は待機します。別の認証情報には切り替わりません。",
-    failed: "Plan の状態を読み込めませんでした。",
-    disabled: "このサーバーでは Plan を使えません。",
+      "Plan が利用できなくなった場合、Run は一時停止し、他の認証情報へ自動フォールバックしません。",
+    failed: "ChatGPT Plan の接続状態を取得できませんでした。",
+    disabled: "このサーバーでは ChatGPT Plan 接続が無効化されています。",
     ineligible:
-      "お使いの ChatGPT のプラン、またはその Workspace は対象外です。ChatGPT でプランを確認してください。",
+      "お使いの ChatGPT プランまたはワークスペースは対象外です。ChatGPT 側のプラン設定をご確認ください。",
     needsReconnection:
-      "ChatGPT がこの接続を受け付けなくなりました。再接続すると Run が再開します。",
-    connect: "ChatGPT を接続",
+      "ChatGPT 側でこの接続が無効になりました。Run を再開するには再接続してください。",
+    connect: "ChatGPT Plan を接続",
     reconnect: "再接続",
     disconnect: "接続を解除",
-    usage: "ChatGPT で使用量を管理",
+    usage: "ChatGPT で利用状況を確認",
     notices: {
       connected: "ChatGPT Plan を接続しました。",
-      denied: "接続は許可されませんでした。",
+      denied: "認証が拒否されました。",
       usage_not_granted:
-        "Plan の使用が許可されていません。再接続して許可してください。",
-      incomplete: "接続を完了できませんでした。もう一度お試しください。",
-      not_started: "接続を開始できませんでした。もう一度お試しください。",
-      ended: "このサインインは終了しています。下の接続状態を確認してください。",
-      expired: "サインインの期限が切れました。もう一度接続してください。",
+        "Plan 利用の権限が付与されませんでした。再接続して許可してください。",
+      incomplete: "接続処理が完了しませんでした。もう一度お試しください。",
+      not_started: "接続処理を開始できませんでした。もう一度お試しください。",
+      ended: "認証セッションは終了しています。下のステータスをご確認ください。",
+      expired: "認証セッションがタイムアウトしました。再度接続してください。",
     },
-    disconnected: "接続を解除しました。",
+    disconnected: "ChatGPT Plan の接続を解除しました。",
     notRevoked:
-      "Aidash からは接続を削除しましたが、ChatGPT 側の取り消しは確認できませんでした。ChatGPT の設定でも削除してください。",
-    waiting: "ブラウザーでの操作を待っています…",
-    continue: "ブラウザーで続ける",
+      "Aidash 側からは削除しましたが、ChatGPT 側での失効確認に失敗しました。ChatGPT の設定画面からも連携を解除してください。",
+    waiting: "ブラウザでの認証を待機中…",
+    continue: "ブラウザで続行",
     listening:
-      "ブラウザーで接続を許可してください。この画面は自動で完了します。",
+      "ブラウザでアクセスを許可してください。完了すると自動でこの画面に反映されます。",
     blocked:
-      "新しいウィンドウがブロックされました。リンクを開いて許可したあと、最後に表示されたページのアドレスを貼り付けてください。",
-    manual: "自動で完了しない場合",
+      "ポップアップがブロックされました。下のリンクを手動で開いて許可し、最後に遷移したページの URL を貼り付けてください。",
+    manual: "手動で完了する",
     pasteHelp:
-      "許可すると、ブラウザーに 127.0.0.1 のページが開きます。エラーが表示されていても、そのアドレスをここに貼り付けてください。使えるのは一度だけで、保存されません。",
-    callback: "表示されたページのアドレス",
+      "許可後に 127.0.0.1 のページへリダイレクトされます（エラー表示になっても問題ありません）。その URL 全体を貼り付けてください（1 回限り使用・保存なし）。",
+    callback: "リダイレクト先 URL",
     complete: "接続を完了",
-    cancel: "接続をやめる",
+    cancel: "キャンセル",
   },
 );
 

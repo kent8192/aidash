@@ -5,16 +5,16 @@ import { isDestination, parseList } from "./model";
 
 const text = localized(
   {
-    label: "Hosts it may reach",
-    hint: "One per line, such as api.github.com.",
+    label: "Allowed destination hosts",
+    hint: "One hostname per line (e.g. api.github.com).",
     invalid: (host: string) =>
-      `“${host}” is not a host name. Leave out https:// and the path.`,
+      `"${host}" isn't a valid hostname. Omit the protocol (https://) and path.`,
   },
   {
-    label: "通信を許可するホスト",
-    hint: "1 行に 1 つ書きます。例: api.github.com",
+    label: "許可する宛先ホスト",
+    hint: "1 行に 1 つホスト名を入力してください（例: api.github.com）。",
     invalid: (host) =>
-      `「${host}」はホスト名ではありません。https:// やパスは付けないでください。`,
+      `「${host}」は有効なホスト名ではありません。https:// やパスを含めずに入力してください。`,
   },
 );
 

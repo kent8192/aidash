@@ -27,7 +27,7 @@ const press = (name: string) => (page: Page) =>
   page.getByRole("button", { name, exact: true }).first().click();
 /** Picks one of what the Registry can add. */
 const add = (name: string) => async (page: Page) => {
-  await press("Add")(page);
+  await press("Add item")(page);
   await press(name)(page);
 };
 const inDialog = (name: string | RegExp) => (page: Page) =>
@@ -35,13 +35,13 @@ const inDialog = (name: string | RegExp) => (page: Page) =>
 const inScreen = (page: Page) => page.locator("#main");
 /** The pane beside a Task. */
 const beside = (page: Page) =>
-  page.getByRole("complementary", { name: "Goal, outcomes and spending" });
+  page.getByRole("complementary", { name: "Goal, outcomes & budget" });
 const pollingDuty = async (page: Page) => {
-  await press("New Duty")(page);
+  await press("Create Duty")(page);
   await page
-    .getByLabel("What makes it act", { exact: true })
+    .getByLabel("Trigger type", { exact: true })
     .last()
-    .selectOption("When a Script finds something new");
+    .selectOption("Script polling");
 };
 
 type Place = {
@@ -59,31 +59,31 @@ const places: Record<string, Place> = {
     read: "GET /api/inbox",
     path: "/inbox",
     where: inScreen,
-    nothing: "Nothing waits for you",
+    nothing: "You're all caught up",
   },
   "the Tasks of a Workspace": {
     read: ofWorkspace("tasks"),
     path: work("tasks"),
     where: inScreen,
-    nothing: "Start with one Task",
+    nothing: "Launch your first Task",
   },
   "the Duties": {
     read: ofWorkspace("duties"),
     path: work("duties"),
     where: inScreen,
-    nothing: "No Duties yet",
+    nothing: "No Duties configured",
   },
   "the files": {
     read: ofWorkspace("files"),
     path: work("library"),
     where: inScreen,
-    nothing: "No files yet",
+    nothing: "No files uploaded yet",
   },
   "the notes": {
     read: ofWorkspace("memory/notes"),
     path: work("library?kind=memory"),
     where: inScreen,
-    nothing: "No notes yet",
+    nothing: "No Memory notes yet",
   },
   "the Collections": {
     read: ofWorkspace("collections"),
@@ -101,7 +101,7 @@ const places: Record<string, Place> = {
     read: ofWorkspace("usage"),
     path: setup("spending"),
     where: inScreen,
-    nothing: "No Task has spent anything this month.",
+    nothing: "No Task usage recorded this month.",
   },
   "the members": {
     read: ofTenant("members"),
@@ -112,29 +112,29 @@ const places: Record<string, Place> = {
   "the Skills of a new Agent": {
     read: ofTenant("skills"),
     path: setup("registry"),
-    open: add("New Agent"),
-    where: inDialog("New Agent"),
-    nothing: "This Tenant has no Skills yet.",
+    open: add("Create Agent"),
+    where: inDialog("Create Agent"),
+    nothing: "No Skills exist in this Tenant yet.",
   },
   "the Plugins of a new Agent": {
     read: ofTenant("plugins"),
     path: setup("registry"),
-    open: add("New Agent"),
-    where: inDialog("New Agent"),
-    nothing: "No Plugin is enabled in this Tenant.",
+    open: add("Create Agent"),
+    where: inDialog("Create Agent"),
+    nothing: "No Plugins are currently enabled in this Tenant.",
   },
   "the Connections of a new Model": {
     read: ofTenant("connections"),
     path: setup("registry"),
-    open: add("Add a Model"),
-    where: inDialog("Add a Model"),
+    open: add("Add Model"),
+    where: inDialog("Add Model"),
   },
   "the Connections that a Script can call": {
     read: ofTenant("connections"),
     path: setup("registry"),
-    open: add("New Script"),
-    where: inDialog("New Script"),
-    nothing: "No Connection of this Tenant works.",
+    open: add("Create Script tool"),
+    where: inDialog("Create Script tool"),
+    nothing: "No active Connections are available in this Tenant.",
   },
   "the Artifacts that can become a Plugin": {
     read: ofWorkspace("tasks/:task/artifacts"),
@@ -142,8 +142,8 @@ const places: Record<string, Place> = {
       `registry?kind=plugins&workspace=${sharedId}&task=${taskId}&artifact=${uuid(500)}&version=1`,
     ),
     prepare: ({ shelves }) => shelves[sharedId].tasks.push(detail()),
-    where: inDialog("Bring in a Plugin"),
-    nothing: "This Task has not published a folder.",
+    where: inDialog("Import Plugin"),
+    nothing: "No folder Artifacts have been published in this Task.",
   },
   "the Agents that keep data of a Plugin": {
     read: ofTenant("agents"),
@@ -154,16 +154,16 @@ const places: Record<string, Place> = {
       ),
     open: async (page) => {
       await press("book-skills")(page);
-      await press("Manage data: book-skills")(page);
+      await press("Manage storage — book-skills")(page);
     },
-    where: inDialog("Data of book-skills"),
-    nothing: "No Agent uses this Plugin yet.",
+    where: inDialog("Plugin storage: book-skills"),
+    nothing: "No Agents currently bind this Plugin.",
   },
   "what an enabled Duty could use": {
     read: ofWorkspace("connections"),
     path: work("duties"),
     prepare: ({ shelves }) => shelves[sharedId].duties.push(duty()),
-    open: press("Enable…"),
+    open: press("Review & enable…"),
     where: inDialog(/^Enable/),
     nothing: "None",
   },
@@ -171,7 +171,7 @@ const places: Record<string, Place> = {
     read: ofWorkspace("scripts"),
     path: work("duties"),
     open: pollingDuty,
-    where: inDialog("New Duty"),
+    where: inDialog("Create Duty"),
     nothing:
       "The Tenant Registry has no Scripts yet, so there is none that could look.",
   },
@@ -183,13 +183,13 @@ const places: Record<string, Place> = {
         duty({ advance_consents: [advanceConsent()] }),
       ),
     open: async (page) => {
-      await page.getByText("Consents in advance (1)").click();
+      await page.getByText("Advance consents (1)").click();
       // The Duty names the Connection it was given, whether or not it can
       // look the name up.
-      await expect(page.getByText("Not available any more")).toHaveCount(0);
-      await press("Consent in advance…")(page);
+      await expect(page.getByText("No longer available")).toHaveCount(0);
+      await press("Add advance consent…")(page);
     },
-    where: inDialog("Consent in advance"),
+    where: inDialog("Grant advance consent"),
     nothing:
       "No Connection works in this Workspace, so there is nothing to consent to.",
   },
@@ -211,7 +211,7 @@ const places: Record<string, Place> = {
     path: work(`tasks/${taskId}`),
     prepare: busyTask,
     where: beside,
-    nothing: "Nothing spent yet.",
+    nothing: "No spend recorded yet.",
   },
 };
 
@@ -235,13 +235,13 @@ for (const [
 test("a list that failed can be asked for again", async ({ page, world }) => {
   world.failing.add(ofTenant("skills"));
   await page.goto(setup("registry"));
-  await add("New Agent")(page);
-  const form = inDialog("New Agent")(page);
+  await add("Create Agent")(page);
+  const form = inDialog("Create Agent")(page);
   const retry = form.getByRole("button", { name: "Retry" });
   await expect(retry).toBeVisible();
   world.failing.clear();
   await retry.click();
-  await expect(form.getByText(/no Skills yet/)).toBeVisible();
+  await expect(form.getByText(/No Skills exist/)).toBeVisible();
 });
 
 test("one kind that fails does not hide the rest of the Registry", async ({

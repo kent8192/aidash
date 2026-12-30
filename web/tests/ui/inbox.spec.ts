@@ -20,7 +20,7 @@ import { signInAs } from "../workspace-server.ts";
 const rows = (page: Page) => page.locator("#main").getByRole("link");
 const inRail = (page: Page) =>
   page
-    .getByRole("navigation", { name: "Main navigation" })
+    .getByRole("navigation", { name: "Primary navigation" })
     .getByRole("link", { name: /^Inbox/ });
 
 test.describe("with something of every kind", () => {
@@ -31,13 +31,13 @@ test.describe("with something of every kind", () => {
   }) => {
     await page.goto("/inbox");
     await expect(inRail(page)).toHaveAccessibleName(
-      "Inbox: 4 things wait for you",
+      "Inbox: 4 items need attention",
     );
     await expect(rows(page)).toHaveText([
-      /^slackSign in again/,
-      /^Answer mentionsDuty needs youResearch/,
-      /^Compare three papersConsent to a callResearch5 minutes ago$/,
-      /^Compare three papersConsent to a callResearch4 minutes ago$/,
+      /^slackReconnection required/,
+      /^Answer mentionsDuty requires reviewResearch/,
+      /^Compare three papersExternal call approvalResearch5 minutes ago$/,
+      /^Compare three papersExternal call approvalResearch4 minutes ago$/,
     ]);
     // A list is no place to decide: it neither shows a call nor allows it.
     await expect(page.locator("#main")).not.toContainText("issues.create");
@@ -59,7 +59,7 @@ test.describe("with something of every kind", () => {
       [
         /4 minutes ago$/,
         `/w/${sharedId}/tasks/${taskId}?card=${uuid(701)}`,
-        page.getByRole("region", { name: "Outcome unknown" }),
+        page.getByRole("region", { name: "Verify call outcome" }),
       ],
     ] as const) {
       await page.goto("/inbox");
@@ -80,8 +80,8 @@ test.describe("with something of every kind", () => {
     await catchUp(page);
     await expect(rows(page)).toHaveCount(5);
     await rows(page).last().click();
-    await page.getByRole("button", { name: "Allow this call" }).click();
-    await expect(page.getByText("Allowed this one call.")).toBeVisible();
+    await page.getByRole("button", { name: "Approve call" }).click();
+    await expect(page.getByText("Call approved.")).toBeVisible();
     await inRail(page).click();
     await expect(rows(page)).toHaveCount(4);
   });
@@ -102,7 +102,7 @@ test("a Member finds only what they themselves can answer", async ({
   await page.goto("/inbox");
   await expect(rows(page)).toHaveText([/^Ren's own/]);
   await expect(inRail(page)).toHaveAccessibleName(
-    "Inbox: 1 thing waits for you",
+    "Inbox: 1 item needs attention",
   );
 });
 
@@ -114,12 +114,12 @@ test.describe("one person with one Workspace", () => {
     world,
   }) => {
     await page.goto("/inbox");
-    await expect(page.getByText("Nothing waits for you")).toBeVisible();
+    await expect(page.getByText("You're all caught up")).toBeVisible();
     await expect(inRail(page)).toHaveAccessibleName("Inbox");
     world.shelves[personalId].duties.push(duty({ workspace_id: personalId }));
     await catchUp(page);
     await expect(rows(page)).toHaveText([
-      /^Weekly reading listDuty needs you\d+ days? ago$/,
+      /^Weekly reading listDuty requires review\d+ days? ago$/,
     ]);
   });
 });

@@ -13,28 +13,28 @@ import { CheckReport } from "./report";
 
 const text = localized(
   {
-    title: (name: string) => `Save and enable ${name}`,
-    help: "Agents of this Tenant that name this Plugin can use this exact copy from now on, in every Workspace. Only you enable it: a passing test, a met Goal or a Marketplace entry never does.",
-    untested: "Nobody has tested this copy yet.",
-    failed: "The last test did not pass:",
-    anyway: "I know this and want to enable it anyway",
-    keep: "Keep its data between Runs",
+    title: (name: string) => `Save & enable ${name}`,
+    help: "Agents in this Tenant configured with this Plugin will be able to load this pinned snapshot across all Workspaces. Passing tests, Goal judgments, or Marketplace listings never enable a Plugin automatically.",
+    untested: "This snapshot has not been tested yet.",
+    failed: "The most recent isolated test failed:",
+    anyway: "I understand the risks and want to enable this Plugin anyway",
+    keep: "Persist Plugin data across Runs",
     keepHelp:
-      "Off, each Run starts empty. On, every Agent has one saved version in each Workspace. When two Runs started from the same version, the later save is refused and that Run is told; it never overwrites the first.",
-    enable: "Save and enable",
-    done: "The Plugin is enabled.",
+      "When disabled, each Run starts clean. When enabled, each Workspace + Agent pair keeps one versioned state snapshot with optimistic conflict protection.",
+    enable: "Save & enable",
+    done: "Plugin enabled.",
   },
   {
-    title: (name) => `${name} を保存して有効にする`,
-    help: "このプラグインを使うように設定されたエージェントが、テナントのどのワークスペースでもこの固定版を使えるようになります。有効にできるのは人だけです。検査の合格、ゴールの達成、マーケットプレイスへの掲載で自動的に有効になることはありません。",
-    untested: "この版はまだ検査されていません。",
-    failed: "最後の検査は不合格でした。",
-    anyway: "内容を理解したうえで、それでも有効にします",
-    keep: "Run が終わったあともデータを残す",
+    title: (name) => `${name} を保存して有効化`,
+    help: "このプラグインを紐づけたエージェントが、テナント内の全ワークスペースでこの固定版を利用できるようになります。テスト合格やゴール判定、Marketplace 掲載によって自動有効化されることはありません。",
+    untested: "このスナップショットはまだテストされていません。",
+    failed: "直近の隔離テストは不合格でした:",
+    anyway: "リスクを理解したうえで有効化する",
+    keep: "Run 間でプラグインデータを永続化する",
     keepHelp:
-      "オフのときは、Run ごとに空の状態から始まります。オンにすると、ワークスペースとエージェントの組ごとに保存版を 1 つ持ちます。2 つの Run が同じ版から始めた場合、後から保存しようとした Run には競合が伝わり、先の保存が上書きされることはありません。",
-    enable: "保存して有効にする",
-    done: "プラグインを有効にしました。",
+      "オフの場合は毎回空の状態から開始します。オンにするとワークスペースとエージェントごとにバージョン付きで状態を保持し、競合時は上書きを防ぎます。",
+    enable: "保存して有効化",
+    done: "プラグインを有効化しました。",
   },
 );
 

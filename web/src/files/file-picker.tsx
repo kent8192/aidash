@@ -17,25 +17,26 @@ const SHOWN = 200;
 const text = localized(
   {
     chosen: (count: number) =>
-      count === 1 ? "1 file chosen" : `${count} files chosen`,
-    search: "Find a file by its path",
+      count === 1 ? "1 file selected" : `${count} files selected`,
+    search: "Filter files by path",
     chooseAll: (count: number) =>
-      count === 1 ? "Choose the match" : `Choose all ${count} matches`,
-    clear: "Clear",
-    none: "No file matches.",
-    empty: "This Workspace has no files yet.",
-    more: (count: number) => `${count} more match. Search to see them.`,
-    add: "Add files from this computer",
+      count === 1 ? "Select match" : `Select all ${count} matches`,
+    clear: "Clear selection",
+    none: "No files match your filter.",
+    empty: "No files uploaded to this Workspace yet.",
+    more: (count: number) =>
+      `${count} more files available. Refine your search to view them.`,
+    add: "Upload files from device",
   },
   {
     chosen: (count) => `${count} 件を選択中`,
-    search: "パスで探す",
-    chooseAll: (count) => `一致する ${count} 件をすべて選ぶ`,
-    clear: "選択を解除",
-    none: "一致するファイルがありません。",
-    empty: "このワークスペースにはまだファイルがありません。",
-    more: (count) => `ほかに ${count} 件あります。検索すると表示できます。`,
-    add: "この端末からファイルを追加",
+    search: "ファイルパスで絞り込み",
+    chooseAll: (count) => `一致した ${count} 件をすべて選択`,
+    clear: "選択解除",
+    none: "条件に一致するファイルがありません。",
+    empty: "このワークスペースにはまだファイルがアップロードされていません。",
+    more: (count) => `ほか ${count} 件あります。検索で絞り込んでください。`,
+    add: "端末からファイルをアップロード",
   },
 );
 

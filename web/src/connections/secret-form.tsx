@@ -12,15 +12,15 @@ import { parseList } from "./model";
 
 const text = localized(
   {
-    title: (name: string) => `Credential of ${name}`,
-    help: "It goes straight from this form to the server, which stores it. No Agent, no log and no screen shows it again.",
-    credential: (provider: string) => `API key or token of ${provider}`,
-    save: "Store credential",
+    title: (name: string) => `Credential for ${name}`,
+    help: "Submitted directly to the server and stored write-only. Never visible to Agents, logs, or the UI again.",
+    credential: (provider: string) => `${provider} API key or token`,
+    save: "Save credential",
   },
   {
-    title: (name) => `${name} の認証情報`,
-    help: "このフォームからサーバーへ直接送られ、そのまま保管されます。エージェントやログに渡ることはなく、画面にも二度と表示されません。",
-    credential: (provider) => `${provider} の API キーかトークン`,
+    title: (name) => `${name} の認証情報を設定`,
+    help: "サーバーへ直接送信され、書き込み専用で暗号化保管されます。エージェント・ログ・画面に表示されることはありません。",
+    credential: (provider) => `${provider} の API キーまたはトークン`,
     save: "認証情報を保存",
   },
 );

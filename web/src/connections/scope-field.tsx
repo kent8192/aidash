@@ -9,21 +9,20 @@ import { orderWorkspaces } from "../workspaces/model";
 
 const text = localized(
   {
-    legend: "Workspaces that may use it",
+    legend: "Workspace access scope",
     all: "All Workspaces",
-    allBody: "Also those that are made later.",
-    selected: "Selected Workspaces",
-    selectedBody: "Runs of any other Workspace cannot see or use it.",
-    choose: "Choose at least one Workspace.",
+    allBody: "Includes any Workspaces created in the future.",
+    selected: "Selected Workspaces only",
+    selectedBody: "Hidden from and inaccessible to Runs in other Workspaces.",
+    choose: "Select at least one Workspace.",
   },
   {
-    legend: "使えるワークスペース",
-    all: "すべてのワークスペース",
-    allBody: "あとから作るワークスペースも含みます。",
-    selected: "選んだワークスペースのみ",
-    selectedBody:
-      "ほかのワークスペースの Run からは、見ることも使うこともできません。",
-    choose: "ワークスペースを 1 つ以上選んでください。",
+    legend: "利用を許可するワークスペース",
+    all: "全ワークスペース",
+    allBody: "今後新しく作成されるワークスペースにも適用されます。",
+    selected: "指定したワークスペースのみ",
+    selectedBody: "対象外のワークスペースの Run からは参照・利用できません。",
+    choose: "ワークスペースを 1 つ以上選択してください。",
   },
 );
 

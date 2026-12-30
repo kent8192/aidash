@@ -17,8 +17,8 @@ import { Arguments, UnknownOutcome } from "./decision";
 import { closedApprovals, isUnsettled } from "./model";
 
 const text = localized(
-  { calls: (count: number) => `Decided external calls (${count})` },
-  { calls: (count) => `判断済みの外部操作（${count}）` },
+  { calls: (count: number) => `External call history (${count})` },
+  { calls: (count) => `外部操作の履歴（${count}）` },
 );
 
 /** The calls of this Task that people have decided about, newest first. */
