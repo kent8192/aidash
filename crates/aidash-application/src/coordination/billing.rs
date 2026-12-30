@@ -1,18 +1,28 @@
-//! The adapter serializes reservations on the Tenant, not just on a Run.
+//! Every model call of a Workspace, and what they cost together. No amount stops one (ADR 0285).
 use super::*;
 use crate::registry::Payer;
 use aidash_domain::{
-	budgets::{
-		Allowance, BudgetMonth, Budgets, NewReservation, Purpose, ReservationState, Reserved,
-		TaskBudget, TenantBudget, WorkspaceBudget,
-	},
+	budgets::{BudgetMonth, Charge, NewReservation, Payment, Purpose, ReservationState, Reserved},
 	provider::usage::ReportedUsage,
 };
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InferenceRoute {
 	pub model: String,
 	pub connection_id: Option<ConnectionId>,
+}
+
+impl InferenceRoute {
+	/// How a single call by this route is paid for.
+	pub fn payment(&self) -> Payment {
+		if self.connection_id.is_some() {
+			Payment::Metered
+		} else {
+			Payment::Included
+		}
+	}
 }
 
 /// The rest of the inference_attempts row. Reports belong to the original
@@ -25,131 +35,79 @@ pub struct InferenceUsage {
 	pub cache_read_tokens: Option<u64>,
 }
 
-/// What counts against a Budget: of one month for a Workspace or a whole Tenant.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What calls cost together: those of one month for a Workspace or a whole Tenant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Spending {
-	pub settled_nanocredits: i64,
-	pub reserved_nanocredits: i64,
-	/// What the open Tasks keep for their Goal judges.
-	pub judge_headroom_nanocredits: i64,
+	/// The sum of the costs that are known.
+	pub spent_nanocredits: i64,
+	/// Calls that are over without anybody knowing what they cost.
+	pub unknown_cost_calls: i64,
+	/// Calls that nobody pays for by use.
+	pub included_calls: i64,
+	pub input_tokens: i64,
+	pub output_tokens: i64,
 }
 
 impl Spending {
-	fn of<'a>(
-		rows: impl Iterator<Item = &'a Reservation>,
-		judge_headroom_nanocredits: i64,
-	) -> Self {
-		rows.fold(
-			Self {
-				judge_headroom_nanocredits,
-				..Self::default()
+	pub fn of_call(charge: Charge, input_tokens: Option<u64>, output_tokens: Option<u64>) -> Self {
+		// Token counts are stored as `bigint`.
+		let tokens =
+			|count: Option<u64>| i64::try_from(count.unwrap_or_default()).unwrap_or(i64::MAX);
+		Self {
+			spent_nanocredits: match charge {
+				Charge::Known { nanocredits } => nanocredits,
+				_ => 0,
 			},
-			|sum, row| {
-				let (settled_nanocredits, reserved_nanocredits) = row.counts();
-				sum.and(Self {
-					settled_nanocredits,
-					reserved_nanocredits,
-					judge_headroom_nanocredits: 0,
-				})
-			},
-		)
+			unknown_cost_calls: (charge == Charge::Unknown).into(),
+			included_calls: (charge == Charge::Included).into(),
+			input_tokens: tokens(input_tokens),
+			output_tokens: tokens(output_tokens),
+		}
 	}
 
 	pub fn and(self, other: Self) -> Self {
 		self.with(other, i64::saturating_add)
 	}
 
-	fn without(self, part: Self) -> Self {
+	/// Take back `part`, which was added before.
+	pub(crate) fn without(self, part: Self) -> Self {
 		self.with(part, |all, part| all.saturating_sub(part).max(0))
 	}
 
 	fn with(self, other: Self, combine: fn(i64, i64) -> i64) -> Self {
 		Self {
-			settled_nanocredits: combine(self.settled_nanocredits, other.settled_nanocredits),
-			reserved_nanocredits: combine(self.reserved_nanocredits, other.reserved_nanocredits),
-			judge_headroom_nanocredits: combine(
-				self.judge_headroom_nanocredits,
-				other.judge_headroom_nanocredits,
-			),
-		}
-	}
-
-	pub fn under(self, limit_nanocredits: Option<i64>) -> Allowance {
-		Allowance {
-			limit_nanocredits,
-			spent_nanocredits: self.settled_nanocredits,
-			reserved_nanocredits: self.reserved_nanocredits,
-			judge_headroom_nanocredits: self.judge_headroom_nanocredits,
+			spent_nanocredits: combine(self.spent_nanocredits, other.spent_nanocredits),
+			unknown_cost_calls: combine(self.unknown_cost_calls, other.unknown_cost_calls),
+			included_calls: combine(self.included_calls, other.included_calls),
+			input_tokens: combine(self.input_tokens, other.input_tokens),
+			output_tokens: combine(self.output_tokens, other.output_tokens),
 		}
 	}
 }
 
 impl WorkspaceState {
-	/// What this Workspace counts this month.
+	/// What the calls that began this month cost.
 	pub fn spending(&self, now: DateTime<Utc>) -> Spending {
 		let month = BudgetMonth::of(now);
-		let headroom = self
-			.tasks
+		self.sum(|row| row.month == month)
+	}
+	/// What the Task has cost so far. Learning from it afterwards counts for the Workspace alone.
+	pub fn task_spending(&self, task: TaskId) -> Spending {
+		self.sum(|row| row.task_id == task && row.purpose != Purpose::Dreaming)
+	}
+	fn sum(&self, counts: impl Fn(&Reservation) -> bool) -> Spending {
+		self.reservations
 			.values()
-			.filter(|s| s.task.status.is_open())
-			.map(|s| s.task.judge_headroom_nanocredits)
-			.fold(0i64, i64::saturating_add);
-		Spending::of(
-			self.reservations.values().filter(|r| r.month == month),
-			headroom,
-		)
-	}
-	/// What of this the Tenant counts. A Task may keep any amount for its judges, but they cannot
-	/// spend more than is left of the Workspace's own Budget.
-	pub fn tenant_share(&self, now: DateTime<Utc>) -> Spending {
-		let own = self.spending(now);
-		let left = self.workspace.monthly_budget_nanocredits.map(|limit| {
-			limit
-				.saturating_sub(own.settled_nanocredits)
-				.saturating_sub(own.reserved_nanocredits)
-				.max(0)
-		});
-		Spending {
-			judge_headroom_nanocredits: left.map_or(own.judge_headroom_nanocredits, |left| {
-				own.judge_headroom_nanocredits.min(left)
-			}),
-			..own
-		}
-	}
-	/// Take in what the whole Tenant counts this month, with the part of this Workspace as it is
-	/// stored. What changes here from now on is added to the rest.
-	pub fn share_tenant_spending(&mut self, tenant: Spending, now: DateTime<Utc>) {
-		self.elsewhere = tenant.without(self.tenant_share(now));
-	}
-	pub fn task_allowance(&self, task: &Task) -> Allowance {
-		Spending::of(
-			self.reservations
-				.values()
-				.filter(|r| r.task_id == task.id && r.purpose != Purpose::Dreaming),
-			task.judge_headroom_nanocredits,
-		)
-		.under(task.budget_limit_nanocredits)
-	}
-	/// The Budgets around every call of this month, before that of a Task.
-	pub fn month_budgets(&self, now: DateTime<Utc>) -> Budgets {
-		Budgets {
-			tenant: TenantBudget(
-				self.tenant_share(now)
-					.and(self.elsewhere)
-					.under(self.tenant.monthly_budget_nanocredits),
-			),
-			workspace: Some(WorkspaceBudget(
-				self.spending(now)
-					.under(self.workspace.monthly_budget_nanocredits),
-			)),
-			task: None,
-		}
-	}
-	pub fn budgets(&self, task: &Task, now: DateTime<Utc>) -> Budgets {
-		Budgets {
-			task: Some(TaskBudget(self.task_allowance(task))),
-			..self.month_budgets(now)
-		}
+			.filter(|row| counts(row))
+			.map(|row| {
+				let usage = self.inference_usage.get(&row.attempt_id);
+				Spending::of_call(
+					row.charge(),
+					usage.and_then(|usage| usage.input_tokens),
+					usage.and_then(|usage| usage.output_tokens),
+				)
+			})
+			.fold(Spending::default(), Spending::and)
 	}
 	/// Only Fresh authorizes sending. The original Run and month retain the charge
 	/// across lease changes, Task termination and transport recovery.
@@ -173,7 +131,9 @@ impl WorkspaceState {
 					Payer::Connection { connection, .. } => Some(connection.id()),
 					Payer::Subscription(_) | Payer::Nobody => None,
 				};
-				if payer != route.connection_id {
+				if payer != route.connection_id
+					|| (new.payment != Payment::PerRequest && new.payment != route.payment())
+				{
 					return Err(denied());
 				}
 			}
@@ -203,18 +163,11 @@ impl WorkspaceState {
 		if attempt.state == ReservationState::Completed {
 			return Ok(false);
 		}
-		let free = attempt.reserved_nanocredits == 0;
 		if !self.inference_usage.contains_key(&id) {
 			return Err(missing("Inference route"));
 		}
-		let changed = match report.cost {
-			Some(cost) => self.settle(id, cost.nanocredits, now)?,
-			None if free => self.settle(id, 0, now)?,
-			None => {
-				self.mark_unknown(id)?;
-				false
-			}
-		};
+		let cost = report.cost.map(|cost| cost.nanocredits);
+		let changed = self.settle(id, cost, now)?;
 		let usage = self
 			.inference_usage
 			.get_mut(&id)
@@ -231,16 +184,7 @@ impl WorkspaceState {
 			return Err(denied());
 		}
 		let existing = self.reservations.get(&new.attempt_id);
-		let budgets = self.budgets(&self.tasks[&auth.task_id].task, now);
-		if existing.is_none()
-			&& let Err(refusal) = budgets.admit(new.purpose, new.estimate_nanocredits)
-		{
-			return Err(Error::BudgetExhausted {
-				stop: false,
-				message: refusal.to_string(),
-			});
-		}
-		let reserved = Reservation::take(existing, new, &budgets, now)?;
+		let reserved = Reservation::take(existing, new, now)?;
 		if let Reserved::Fresh(row) = &reserved {
 			if row.purpose == Purpose::GoalJudge {
 				let s = self.task_mut(auth.task_id)?;
@@ -262,7 +206,7 @@ impl WorkspaceState {
 			.ok_or_else(|| missing("Inference attempt"))
 	}
 	/// A dispatch that outlived its execution may have reached the provider.
-	/// Keep its reservation until the provider reports the actual charge.
+	/// Keep it open until the provider reports the actual charge.
 	pub fn reconcile_stale_dispatches(&mut self, now: DateTime<Utc>) -> Result<Vec<AttemptId>> {
 		let mut outstanding = Vec::new();
 		for row in self.reservations.values() {
@@ -292,7 +236,13 @@ impl WorkspaceState {
 		}
 		Ok(changed)
 	}
-	pub fn settle(&mut self, id: AttemptId, actual: i64, now: DateTime<Utc>) -> Result<bool> {
+	/// `None` says that nobody knows the price.
+	pub fn settle(
+		&mut self,
+		id: AttemptId,
+		actual: Option<i64>,
+		now: DateTime<Utc>,
+	) -> Result<bool> {
 		let changed = self.attempt_mut(id)?.settle(actual, now)?;
 		if changed {
 			self.resume_inference(id, now)?

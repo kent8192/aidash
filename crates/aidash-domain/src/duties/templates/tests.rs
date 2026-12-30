@@ -28,7 +28,6 @@ fn a_template_leaves_bindings_and_input_in_the_original_workspace() {
 	definition
 		.input
 		.insert("private".into(), json!("internal instructions"));
-	definition.budget_limit_nanocredits = Some(800);
 	let exported = Template::from_duty(&definition, original.instruction.clone()).unwrap();
 	assert_eq!(exported, original);
 	let installed = exported
@@ -37,7 +36,6 @@ fn a_template_leaves_bindings_and_input_in_the_original_workspace() {
 	assert!(installed.input.is_empty());
 	assert!(installed.connection_id.is_none());
 	assert!(installed.filter_script_tool_id.is_none());
-	assert!(installed.budget_limit_nanocredits.is_none());
 }
 
 #[rstest]

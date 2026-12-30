@@ -24,7 +24,6 @@ pub enum TargetKind {
 	Script,
 	Connection,
 	Workspace,
-	Budget,
 	Invitation,
 }
 

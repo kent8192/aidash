@@ -58,23 +58,6 @@ pub fn inference_host(provider: &str) -> Option<&'static str> {
 	}
 }
 
-/// What is kept for a call that somebody pays by use, if nobody knows its price.
-pub const UNPRICED: i64 = 1_000_000_000;
-
-/// The most one call of `model` can cost, as far as its definition tells.
-pub fn estimate(model: &ModelConfig) -> i64 {
-	model
-		.cost
-		.get("estimate_nanocredits")
-		.and_then(serde_json::Value::as_i64)
-		.filter(|amount| *amount > 0)
-		.unwrap_or(if model.provider_credential.is_some() {
-			UNPRICED
-		} else {
-			0
-		})
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "TenantConnectionState")]

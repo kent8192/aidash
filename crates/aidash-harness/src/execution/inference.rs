@@ -1,4 +1,4 @@
-//! Reserve before dispatch. Settle under the original attempt even when a
+//! Write each call down before dispatch. Settle under the original attempt even when a
 //! different generation owns the Run by the time the response arrives.
 use super::*;
 use crate::dispatch;
@@ -36,15 +36,6 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				})
 				.await;
 			let request = match request {
-				Err(Error::BudgetExhausted { .. }) => {
-					let amount = binding.estimate_nanocredits;
-					self.repository
-						.transact(outside, auth.workspace_id, move |state, now| {
-							state.wait_budget(auth, amount, now)
-						})
-						.await?;
-					return Ok(Action::Released);
-				}
 				Err(error) if dispatch::is_out_of_calls(&error) => {
 					self.repository
 						.transact(outside, auth.workspace_id, move |state, now| {

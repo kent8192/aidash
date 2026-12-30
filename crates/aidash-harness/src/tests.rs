@@ -12,6 +12,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	NoteContent, RunKind, RunPhase, ScratchCheckpoint, ScratchSpace, TaskStatus,
+	budgets::{Charge, ReservationState},
 	identity::Principal,
 	notice::Interrupt,
 	projection::native::{NativeMessage, Source},
@@ -128,7 +129,6 @@ impl Runtime for Environment {
 			instructions: "Inspect missing pages.".into(),
 			input_format: InputFormat::Chat,
 			max_output_tokens: None,
-			estimate_nanocredits: 10,
 			tools,
 			provider: self.model.clone(),
 			progress: Arc::new(NoProgress),
@@ -315,11 +315,8 @@ async fn a_judge_can_investigate_but_cannot_replace_and_delivery_retries_the_sam
 		assert_eq!(task.task.started_judgment_attempts, 1);
 		assert_eq!(task.judgments[0].dispatches, 3);
 		assert_eq!(task.candidates.len(), 1);
-		assert_eq!(final_state.task_allowance(&task.task).spent_nanocredits, 21);
-		assert_eq!(
-			final_state.task_allowance(&task.task).reserved_nanocredits,
-			0
-		);
+		let spent = final_state.task_spending(task.task.id);
+		assert_eq!((spent.spent_nanocredits, spent.unknown_cost_calls), (21, 0));
 		{
 			let calls = fx.runtime.invoked.lock().unwrap();
 			assert_eq!(calls.len(), 1);
@@ -506,19 +503,19 @@ async fn an_interrupt_cuts_an_inflight_dispatch_and_keeps_its_original_reservati
 		assert_eq!(phase.unwrap(), Some(RunPhase::Stopped));
 		let snapshot = fx.repo.snapshot();
 		let reservation = snapshot.reservations.values().next().unwrap();
-		assert_eq!(reservation.counts(), (0, 10));
+		assert_eq!(reservation.charge(), Charge::Pending);
 		assert_eq!(reservation.run_id, fx.space.run_id);
 		fx.repo
 			.transact(outside, fx.space.workspace_id, |state, now| {
-				assert!(state.settle(reservation.attempt_id, 4, now)?);
-				assert!(!state.settle(reservation.attempt_id, 4, now)?);
+				assert!(state.settle(reservation.attempt_id, Some(4), now)?);
+				assert!(!state.settle(reservation.attempt_id, Some(4), now)?);
 				Ok(())
 			})
 			.await
 			.unwrap();
 		assert_eq!(
-			fx.repo.snapshot().reservations[&reservation.attempt_id].counts(),
-			(4, 0)
+			fx.repo.snapshot().reservations[&reservation.attempt_id].charge(),
+			Charge::Known { nanocredits: 4 }
 		);
 	})
 	.await
@@ -583,11 +580,11 @@ async fn an_uncertain_dispatch_waits_for_a_receipt_before_resuming_the_same_run(
 		);
 		let pending = fx.repo.snapshot();
 		let reservation = pending.reservations.values().next().unwrap();
-		assert_eq!(reservation.counts(), (0, 10));
+		assert_eq!(reservation.state, ReservationState::Unknown);
 		assert_eq!(model.prompts.lock().unwrap().len(), 1);
 		fx.repo
 			.transact(outside, fx.space.workspace_id, |state, now| {
-				assert!(state.settle(reservation.attempt_id, 4, now)?);
+				assert!(state.settle(reservation.attempt_id, Some(4), now)?);
 				Ok(())
 			})
 			.await
@@ -599,7 +596,7 @@ async fn an_uncertain_dispatch_waits_for_a_receipt_before_resuming_the_same_run(
 		);
 		let final_state = fx.repo.snapshot();
 		let task = &final_state.tasks[&fx.space.task_id].task;
-		assert_eq!(final_state.task_allowance(task).spent_nanocredits, 11);
+		assert_eq!(final_state.task_spending(task.id).spent_nanocredits, 11);
 		assert_eq!(final_state.reservations.len(), 2);
 		assert!(
 			final_state
@@ -645,11 +642,11 @@ async fn dreaming_learns_from_a_closed_task_and_charges_only_the_workspace() {
 		let task = &snapshot.tasks[&id].task;
 		assert_eq!(task.status, TaskStatus::Stopped);
 		assert_eq!(snapshot.memory.len(), 1);
-		assert_eq!(snapshot.task_allowance(task).spent_nanocredits, 0);
+		assert_eq!(snapshot.task_spending(task.id).spent_nanocredits, 0);
 		assert_eq!(
 			snapshot
 				.spending(snapshot.workspace.created_at)
-				.settled_nanocredits,
+				.spent_nanocredits,
 			7
 		);
 		let prompts = model.prompts.lock().unwrap();
@@ -783,68 +780,6 @@ async fn a_specialist_joins_once_and_a_bad_lookup_does_not_replay_the_claim() {
 	.await
 }
 
-#[tokio::test]
-async fn a_parked_inference_wakes_only_after_its_estimate_fits_and_reuses_its_run() {
-	use aidash_application::{
-		coordination::worker_demand, ports::WorkerScan, workspaces::Settings as Change,
-	};
-	use aidash_domain::scaling::SlotFacts;
-	OutsideTx::test_root(async |outside| {
-		let fx = Fixture::new(2);
-		let workspace = fx.space.workspace_id;
-		let room = async |outside: &mut OutsideTx, amount| {
-			fx.repo
-				.transact(outside, workspace, move |state, now| {
-					let limit = state.tasks[&fx.space.task_id]
-						.task
-						.judge_headroom_nanocredits
-						+ amount;
-					state.change_settings(
-						state.tenant.owner_identity_id,
-						Change {
-							monthly_budget_nanocredits: Some(Some(limit)),
-							..Default::default()
-						},
-						now,
-					)
-				})
-				.await
-				.unwrap()
-		};
-		let slots = SlotFacts {
-			effective_ready: 0,
-			most: 2,
-		};
-		room(outside, 9).await;
-		assert_eq!(
-			fx.run(outside, fx.space).await.unwrap(),
-			Some(RunPhase::WaitingForOperation)
-		);
-		assert!(fx.runtime.model.prompts.lock().unwrap().is_empty());
-		assert_eq!(
-			worker_demand(fx.repo.demand(outside).await.unwrap(), slots).demand_slots,
-			0
-		);
-		room(outside, 10).await;
-		assert_eq!(
-			worker_demand(fx.repo.demand(outside).await.unwrap(), slots).released_waits,
-			1
-		);
-		fx.runtime.model.reply(vec![], "Done");
-		let (_stop, rx) = watch::channel(None);
-		let (auth, phase) = fx
-			.worker
-			.execute_next(outside, workspace, rx)
-			.await
-			.unwrap()
-			.unwrap();
-		assert_eq!(auth.run_id, fx.space.run_id);
-		assert_eq!(phase, RunPhase::Retired);
-		assert_eq!(fx.repo.snapshot().reservations.len(), 1);
-	})
-	.await
-}
-
 /// Regression: a refused call parked its Run under a key that nothing ever resolved.
 #[tokio::test]
 async fn a_throttled_model_call_wakes_and_resumes_after_retry_deadline() {
@@ -890,8 +825,8 @@ async fn a_throttled_model_call_wakes_and_resumes_after_retry_deadline() {
 			.expect("the Run is due");
 		assert_eq!((auth.run_id, phase), (fx.space.run_id, RunPhase::Retired));
 		let state = fx.repo.snapshot();
-		assert_eq!(state.spending(begun).settled_nanocredits, 7);
-		assert_eq!(state.spending(begun).reserved_nanocredits, 0);
+		let spent = state.spending(begun);
+		assert_eq!((spent.spent_nanocredits, spent.unknown_cost_calls), (7, 0));
 	})
 	.await
 }

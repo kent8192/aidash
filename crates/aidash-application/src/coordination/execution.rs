@@ -1,8 +1,7 @@
 use super::*;
 use crate::registry::is_host_agent;
 use aidash_domain::{
-	Notice, RunPhase, WaitReason,
-	budgets::Room,
+	Notice, RunPhase,
 	notice::{Interrupt, NoticeKind},
 	task::{
 		Leave, MoreRoom, Stall,
@@ -39,22 +38,7 @@ impl WorkspaceState {
 		let run = self.admit(auth, now)?;
 		run.admits_work_on(self.workspace.id, auth.task_id, &auth, now)
 			.map_err(aidash_domain::Error::from)?;
-		self.check_budget(run, now)?;
 		Ok(run)
-	}
-	pub(crate) fn check_budget(&self, run: &TaskRun, now: DateTime<Utc>) -> Result<()> {
-		let state = self.task(run.task_id)?;
-		let amount = state.budget_waits.get(&run.id).copied().unwrap_or(1);
-		self.budgets(&state.task, now)
-			.admit(run.role_kind.into(), amount)
-			.map_err(|refusal| Error::BudgetExhausted {
-				stop: false,
-				message: refusal.to_string(),
-			})
-	}
-	/// Whether the Task has anything left to spend.
-	pub(super) fn room(&self, task: TaskId, now: DateTime<Utc>) -> Result<Room> {
-		Ok(Room::left(&self.budgets(&self.task(task)?.task, now)))
 	}
 	pub fn acquire(
 		&mut self,
@@ -65,11 +49,7 @@ impl WorkspaceState {
 		now: DateTime<Utc>,
 	) -> Result<RunAuthority> {
 		let run = self.check_access(task, id)?;
-		self.check_budget(run, now)?;
-		let state = self.task(task)?;
-		let is_over = self
-			.wait_is_over(state, run, &self.budgets(&state.task, now), now)
-			.is_some();
+		let is_over = self.wait_is_over(self.task(task)?, run, now).is_some();
 		let state = self.task_mut(task)?;
 		let busy = state
 			.runs
@@ -80,7 +60,7 @@ impl WorkspaceState {
 			return Err(Error::Conflict("No free Task Slot".into()));
 		}
 		if is_over {
-			state.go_on(id, now)?;
+			state.wake(id, now)?;
 		}
 		let run = state.runs.get_mut(&id).ok_or_else(|| missing("Run"))?;
 		let auth = run.acquire(worker, lease, now)?;
@@ -186,13 +166,7 @@ impl WorkspaceState {
 			.runs
 			.get_mut(&auth.run_id)
 			.ok_or_else(|| missing("Run"))?;
-		if cause == Interrupt::BudgetExhausted {
-			run.leave(&auth, Leave::Wait(WaitReason::Budget), now)
-				.map_err(aidash_domain::Error::from)?;
-			state.budget_waits.insert(auth.run_id, 1);
-		} else {
-			run.stop();
-		}
+		run.stop();
 		state.cleanup(auth.run_id, now);
 		Ok(())
 	}
@@ -271,7 +245,6 @@ impl WorkspaceState {
 		now: DateTime<Utc>,
 	) -> Result<Admission> {
 		self.access(self.task(task)?.task.requester_identity_id)?;
-		let room = self.room(task, now)?;
 		let state = self.task_mut(task)?;
 		let at_work = state
 			.runs
@@ -285,7 +258,6 @@ impl WorkspaceState {
 		let admission = request.admit(
 			&state.task,
 			u16::try_from(at_work).unwrap_or(u16::MAX),
-			room,
 			free_slots,
 			Uuid::new_v4().into(),
 			now,
@@ -310,21 +282,19 @@ impl WorkspaceState {
 	}
 
 	/// Re-evaluate pending submissions and finite reviews after a departure,
-	/// verdict, approved Goal change or spending limit increase.
+	/// verdict or approved Goal change.
 	pub fn advance(&mut self, task: TaskId, now: DateTime<Utc>) -> Result<()> {
-		let room = self.room(task, now)?;
 		let state = self.task_mut(task)?;
 		if state.task.status != TaskStatus::Active {
 			return Ok(());
 		}
-		state.schedule_judge(room, now)?;
+		state.schedule_judge(now)?;
 		let runs = state.runs.values().cloned().collect::<Vec<_>>();
 		match help::next_after_leaving(
 			&state.task,
 			&runs,
 			&state.candidates,
 			state.judgments.iter().any(JudgmentAttempt::is_open),
-			room,
 		) {
 			Next::Review { runs } => {
 				let agents = state.task.first_participants(&state.agents)?;
@@ -339,7 +309,7 @@ impl WorkspaceState {
 			Next::AskRequester => {
 				state.pause("All participants have left. How should work continue?", now)?
 			}
-			Next::Nothing | Next::AwaitJudgment | Next::AwaitBudget => {}
+			Next::Nothing | Next::AwaitJudgment => {}
 		}
 		Ok(())
 	}

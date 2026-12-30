@@ -32,8 +32,7 @@ fn members() -> (Workspace, Access, Access) {
 fn definition() -> Definition {
 	serde_json::from_value(json!({
 		"title":"Delivery", "goal":"Check the invoice.",
-		"trigger":{"trigger_kind":"webhook", "trigger_config":{}},
-		"budget_limit_nanocredits": 100
+		"trigger":{"trigger_kind":"webhook", "trigger_config":{}}
 	}))
 	.unwrap()
 }
@@ -208,7 +207,6 @@ fn duty_duplicate_event_wait_resume_once_and_busy_ordered_delivery() {
 	assert_eq!(started.task.duty_event_id, Some(history[0].id));
 	assert_eq!(started.task.requester_identity_id, requester.identity_id());
 	assert_eq!(started.task.initial_participants, 3);
-	assert_eq!(started.task.budget_limit_nanocredits, Some(100));
 	assert_eq!(started.goal.text.as_str(), "Check the invoice.");
 	assert_eq!(started.input.matches("</event>").count(), 1);
 	let data: Value = serde_json::from_str(started.input.lines().nth(1).unwrap()).unwrap();
@@ -481,7 +479,7 @@ fn the_requester_reviews_the_exact_poll_and_the_owner_can_stop_it() {
 			.is_forbidden()
 	);
 	let earlier = Definition {
-		budget_limit_nanocredits: Some(10),
+		initial_participants: 1,
 		..review.clone()
 	};
 	assert_eq!(

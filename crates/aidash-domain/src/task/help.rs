@@ -3,7 +3,6 @@
 //!
 //! Asking assigns no work. A Run that joins reads the Board and chooses for itself.
 use super::{AgentRef, RunAuthority, RunKind, Task, TaskRun, TaskStatus};
-use crate::budgets::Room;
 use crate::candidate::{CandidateStatus, CompletionCandidate};
 use crate::ids::{GoalRevision, RunId, TaskId};
 use crate::text::{refusals, text_enum};
@@ -31,10 +30,6 @@ refusals! {
 		AtConcurrencyLimit { limit: u16 } => (
 			"concurrency_limit", MaySucceed,
 			"All {limit} Runs the Task may have at work at the same time are at work."
-		),
-		NoBudget => (
-			"no_budget", MaySucceed,
-			"No Budget is left for more work beside what is kept for the Goal judge."
 		),
 	}
 }
@@ -124,7 +119,6 @@ impl HelpRequest {
 		&mut self,
 		task: &Task,
 		at_work: u16,
-		room: Room,
 		free_slots: u64,
 		id: RunId,
 		now: DateTime<Utc>,
@@ -142,9 +136,6 @@ impl HelpRequest {
 				limit: task.max_concurrency,
 			}
 			.into());
-		}
-		if !room.for_participants {
-			return Err(HelpRefusal::NoBudget.into());
 		}
 		if free_slots == 0 {
 			return Ok(Admission::WaitsForSlot);
@@ -180,8 +171,6 @@ pub enum Next {
 	AwaitJudgment,
 	/// Start this many fresh Runs that review the Board and the published Artifacts.
 	Review { runs: u16 },
-	/// No Budget is left for more work. It goes on once there is.
-	AwaitBudget,
 	/// Only the Requester can say how to go on.
 	AskRequester,
 }
@@ -194,7 +183,6 @@ pub fn next_after_leaving(
 	runs: &[TaskRun],
 	candidates: &[CompletionCandidate],
 	judge_is_at_work: bool,
-	room: Room,
 ) -> Next {
 	let someone_is_left = runs.iter().any(|run| {
 		run.workspace_id == task.workspace_id
@@ -220,9 +208,6 @@ pub fn next_after_leaving(
 	let waits_for_person = is_submitted || any(CandidateStatus::NeedsHumanDecision);
 	if waits_for_person || task.all_retired_review_rounds >= task.max_all_retired_review_rounds {
 		return Next::AskRequester;
-	}
-	if !room.for_participants {
-		return Next::AwaitBudget;
 	}
 	Next::Review {
 		runs: task.initial_participants,

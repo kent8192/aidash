@@ -2,7 +2,7 @@
 use crate::fixtures::*;
 use aidash_domain::artifact::ArtifactRefusal;
 use aidash_domain::budgets::{
-	NewReservation, Purpose, Reservation, ReservationState, Reserved, Room,
+	Charge, NewReservation, Payment, Purpose, Reservation, ReservationState, Reserved,
 };
 use aidash_domain::candidate::{
 	AfterAnswer, CandidateRefusal, CandidateStatus, CompletionCandidate, GapAnswer, Submission,
@@ -227,12 +227,8 @@ fn goal_revision_invalidation_and_finite_judgment_attempt_cap() {
 	);
 	retire(&mut run, &authority, at(1));
 	retire(&mut peer, &peers, at(1));
-	let room = Room {
-		for_participants: true,
-		for_judge: true,
-	};
 	assert_eq!(
-		next_after_leaving(&task, &[run, peer], &candidates, false, room),
+		next_after_leaving(&task, &[run, peer], &candidates, false),
 		Next::AskRequester
 	);
 	task.ask_requester(at(2)).unwrap();
@@ -409,11 +405,10 @@ fn scenario_03_pending_output_provisional_changed_target_invalidates_and_no_doub
 		authority: judges,
 		purpose: Purpose::GoalJudge,
 		request_digest: "sha256:judge".into(),
-		estimate_nanocredits: 100,
+		payment: Payment::Metered,
 	};
-	let reserve = |existing: Option<&Reservation>| {
-		Reservation::take(existing, paid_call(), &UNLIMITED, at(0)).unwrap()
-	};
+	let reserve =
+		|existing: Option<&Reservation>| Reservation::take(existing, paid_call(), at(0)).unwrap();
 	let Reserved::Fresh(mut charge) = reserve(None) else {
 		panic!("the first reservation is fresh")
 	};
@@ -421,7 +416,7 @@ fn scenario_03_pending_output_provisional_changed_target_invalidates_and_no_doub
 	attempt
 		.record(&judge, &judges, &candidate, met(), at(1))
 		.unwrap();
-	assert!(charge.settle(80, at(1)).unwrap());
+	assert!(charge.settle(Some(80), at(1)).unwrap());
 
 	// 3. The transaction that applies it fails. Recovery finds the verdict and the charge, and
 	// makes no second call.
@@ -432,7 +427,7 @@ fn scenario_03_pending_output_provisional_changed_target_invalidates_and_no_doub
 		reserve(Some(&charge)),
 		Reserved::Recovered(ReservationState::Completed)
 	);
-	assert!(!charge.settle(80, at(2)).unwrap());
+	assert!(!charge.settle(Some(80), at(2)).unwrap());
 	let mut again = recovered.clone();
 	assert!(again.begin_dispatch(&judge, &judges, at(1)).is_err());
 	let (mut done, mut same_candidates) = (task.clone(), candidates.clone());
@@ -470,7 +465,7 @@ fn scenario_03_pending_output_provisional_changed_target_invalidates_and_no_doub
 		late.apply(&mut task, &mut candidates, at(1)).unwrap(),
 		Applied::Discarded
 	);
-	assert_eq!(charge.counts(), (80, 0));
+	assert_eq!(charge.charge(), Charge::Known { nanocredits: 80 });
 	assert_eq!(task.started_judgment_attempts, 1);
 	assert_eq!(task.status, TaskStatus::Active);
 	assert_eq!(active(&task, &candidates).unwrap().id, id(0xC1));

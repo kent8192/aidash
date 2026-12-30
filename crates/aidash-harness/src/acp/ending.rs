@@ -6,7 +6,7 @@ use crate::{
 };
 use aidash_domain::{
 	external_agent::DispatchProof,
-	notice::{Interrupt, NoticeKind},
+	notice::NoticeKind,
 	provider::{strip_nul_text, usage::ReportedUsage},
 };
 use chrono::Duration;
@@ -127,7 +127,7 @@ fn close(
 	};
 	let never_left = proof == DispatchProof::ProvenUnqueued;
 	if !(never_left && state.release_unsent(attempt(operation), now)?) {
-		// Nothing is reserved for the turn itself, so this settles it at nothing.
+		// What the turn cost stands in the attempts of its own requests, or a plan covers it.
 		state.record_usage(attempt(operation), ReportedUsage::default(), now)?;
 	}
 
@@ -424,11 +424,6 @@ fn refuse(
 	now: DateTime<Utc>,
 ) -> Result<bool> {
 	state.admit(auth, now)?;
-	if matches!(error, Error::BudgetExhausted { .. }) {
-		// The end of the turn is acted on once there is money again.
-		state.interrupt(auth, Interrupt::BudgetExhausted, now)?;
-		return Ok(false);
-	}
 	let refusal = coordination::refused(error)?;
 	let mut exchange = Exchange::load(state, auth)?;
 	if exchange.ended.take().is_none() {

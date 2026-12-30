@@ -49,7 +49,7 @@ work_refusals! {
 	Claim(crate::work_claims::ClaimRefusal),
 	Consent(crate::consent::ConsentRefusal),
 	Operation(crate::external_operations::OperationRefusal),
-	Budget(crate::budgets::BudgetRefusal),
+	Attempt(crate::budgets::AttemptRefusal),
 	Candidate(crate::candidate::CandidateRefusal),
 	Judgment(crate::judgment::JudgmentRefusal),
 	Note(crate::memory::NoteRefusal),

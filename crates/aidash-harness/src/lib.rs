@@ -34,7 +34,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 /// The named Agent version's currently authorized tools, instructions and
-/// Connection. The estimate bounds a *single* dispatch under this route.
+/// Connection.
 pub struct Binding {
 	pub route: aidash_application::coordination::InferenceRoute,
 	pub provider: Arc<dyn ModelProvider>,
@@ -43,7 +43,6 @@ pub struct Binding {
 	pub tools: Vec<ToolSpec>,
 	pub input_format: InputFormat,
 	pub max_output_tokens: Option<u32>,
-	pub estimate_nanocredits: i64,
 }
 
 /// Id is stable over recovery. A mutating external effect is also reserved

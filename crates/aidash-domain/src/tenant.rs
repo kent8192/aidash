@@ -26,7 +26,7 @@ text_enum! {
 	pub enum TenantRole {
 		/// Decides about billing, roles and deletion, and about all that an Administrator does.
 		Owner => "owner",
-		/// Manages the Tenant Registry, invitations, Workspaces and Budgets.
+		/// Manages the Tenant Registry, invitations and Workspaces.
 		Administrator => "admin",
 		Member => "member",
 	}
@@ -55,8 +55,6 @@ pub struct Tenant {
 	pub kind: TenantKind,
 	/// Who made it, or an Owner who took their place. Always one of its Owners.
 	pub owner_identity_id: IdentityId,
-	/// What all Runs of its Workspaces may spend in a calendar month; `None` sets no limit.
-	pub monthly_budget_nanocredits: Option<i64>,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 }
@@ -76,7 +74,6 @@ impl Tenant {
 			label: text::label("Tenant", label)?,
 			kind,
 			owner_identity_id: owner,
-			monthly_budget_nanocredits: None,
 			created_at: now,
 			updated_at: now,
 		})
@@ -100,18 +97,6 @@ impl Tenant {
 	) -> Result<()> {
 		by.require_administrator(self.id)?;
 		self.label = text::label("Tenant", label)?;
-		self.updated_at = now;
-		Ok(())
-	}
-
-	pub fn set_monthly_budget(
-		&mut self,
-		by: TenantAccess,
-		nanocredits: Option<i64>,
-		now: DateTime<Utc>,
-	) -> Result<()> {
-		by.require_administrator(self.id)?;
-		self.monthly_budget_nanocredits = crate::budgets::limit(nanocredits)?;
 		self.updated_at = now;
 		Ok(())
 	}
@@ -283,7 +268,7 @@ impl TenantAccess {
 		}
 	}
 
-	/// The Tenant Registry, the Tenant Configurator, invitations, Workspaces and Budgets are an
+	/// The Tenant Registry, the Tenant Configurator, invitations and Workspaces are an
 	/// Administrator's or an Owner's (ADR 0285).
 	pub fn require_administrator(self, tenant: TenantId) -> Result<()> {
 		self.within(tenant)?;

@@ -43,10 +43,7 @@ impl WorkspaceState {
 					&& g.revoked_at.is_none()
 			})
 			.ok_or_else(revoked)?;
-		let run = self.participant(auth, now).map_err(|e| match e {
-			Error::BudgetExhausted { .. } => Error::Refused("egress_budget_exhausted".into()),
-			_ => revoked(),
-		})?;
+		let run = self.participant(auth, now).map_err(|_| revoked())?;
 		scope.check_grant(grant, run, now)
 	}
 }

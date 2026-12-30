@@ -7,7 +7,7 @@ use crate::{
 		InferenceProgressSink,
 		tools::{PluginSessions, SessionScope},
 	},
-	registry::{ConnectionState, ModelDraft, ModelSource, UNPRICED},
+	registry::{ConnectionState, ModelDraft, ModelSource},
 	script_tools::{
 		ScriptAdmission, ScriptCall, ScriptFailure, ScriptOutcome, ScriptReceipt, ScriptRun,
 		ScriptStatus, ScriptVersion,
@@ -103,7 +103,6 @@ fn no_tool_has_a_place_for_a_secret_and_none_deletes_anything() {
 			"skill_upsert",
 			"agent_upsert",
 			"workspace_create",
-			"tenant_budget_set",
 			"tenant_invite_prepare",
 			"request_human_gate",
 			"registry_list",
@@ -194,7 +193,6 @@ async fn what_only_a_person_may_do_comes_back_as_a_card_and_is_not_done() {
 		slug: None,
 		access_mode: WorkspaceAccessMode::Open,
 		dreaming_enabled: None,
-		monthly_budget_nanocredits: None,
 		member_ids: BTreeSet::new(),
 		history_disclosure_accepted: true,
 	};
@@ -340,7 +338,7 @@ async fn a_turn_ends_with_the_role_of_its_person() {
 		);
 		assert!(answer.tool_calls.is_empty());
 		assert!(world.tenant().registry.skills.is_empty());
-		assert_eq!(world.tenant().spending.settled_nanocredits, 7);
+		assert_eq!(world.tenant().spending.spent_nanocredits, 7);
 	})
 	.await;
 }
@@ -562,8 +560,11 @@ async fn a_renewed_credential_is_worth_one_more_try() {
 			.await;
 		assert_eq!(answer.body, "Hello.");
 		let spending = world.tenant().spending;
-		assert_eq!(spending.settled_nanocredits, 5);
-		assert_eq!(spending.reserved_nanocredits, 0);
+		assert_eq!(spending.spent_nanocredits, 5);
+		assert_eq!(
+			spending.unknown_cost_calls, 0,
+			"the refused try cost nothing"
+		);
 	})
 	.await;
 }
@@ -571,54 +572,41 @@ async fn a_renewed_credential_is_worth_one_more_try() {
 // Money.
 
 #[rstest]
-#[case::with_a_receipt(says("Hello.").costing(3_000_000), 0, 3_000_000)]
-#[case::without_a_price(says("Hello."), UNPRICED, 0)]
+#[case::with_a_receipt(says("Hello.").costing(3_000_000), 3_000_000, 0)]
+#[case::without_a_price(says("Hello."), 0, 1)]
 #[case::refused(fails(Error::ProviderRejected { status: 400, reason: "no".into() }), 0, 0)]
-#[case::lost(fails(Error::InferenceStalled), UNPRICED, 0)]
+#[case::lost(fails(Error::InferenceStalled), 0, 1)]
 #[tokio::test]
-async fn a_call_is_reserved_before_it_leaves_and_settled_after(
+async fn a_call_is_written_down_before_it_leaves_and_settled_after(
 	#[case] reply: Reply,
-	#[case] reserved: i64,
-	#[case] settled: i64,
+	#[case] spent: i64,
+	#[case] unknown: i64,
 ) {
 	let world = World::of(paid(bare(TenantKind::Shared)));
 	OutsideTx::test_root(async |outside| {
-		let seen = Arc::new(Mutex::new(0));
-		let during = seen.clone();
-		let reply = reply.while_it_answers(move |state| {
-			*during.lock().unwrap() = state.spending.reserved_nanocredits;
-		});
+		let during = Arc::new(Mutex::new(Spending::default()));
+		let seen = during.clone();
+		let reply = reply.while_it_answers(move |state| *seen.lock().unwrap() = state.spending);
 		world.turn(outside, "Hello", [reply]).await;
-		assert_eq!(*seen.lock().unwrap(), UNPRICED);
+		assert_eq!(
+			during.lock().unwrap().unknown_cost_calls,
+			1,
+			"a process that dies now leaves a call that may still be billed"
+		);
 		let usage = world.tenant().usage_summary(Utc::now());
-		assert_eq!(usage.reserved_nanocredits, reserved);
-		assert_eq!(usage.settled_nanocredits, settled);
+		assert_eq!(
+			(
+				usage.spending.spent_nanocredits,
+				usage.spending.unknown_cost_calls,
+				usage.spending.included_calls,
+			),
+			(spent, unknown, 0)
+		);
 		assert!(matches!(
 			&world.engine.calls.lock().unwrap()[..],
 			[EngineCall { payer: TurnPayer::Connection { destination, .. }, .. }]
 				if destination == "openrouter.ai"
 		));
-	})
-	.await;
-}
-
-#[tokio::test]
-async fn a_tenant_without_room_sends_nothing() {
-	let mut state = paid(bare(TenantKind::Shared));
-	state.tenant.monthly_budget_nanocredits = Some(UNPRICED + 9);
-	let world = World::of(state);
-	OutsideTx::test_root(async |outside| {
-		let answer = world
-			.turn(
-				outside,
-				"Write a Skill",
-				[uses([("skill_upsert", skill())]).costing(10)],
-			)
-			.await;
-		assert_eq!(answer.tool_calls.len(), 1, "the first call had room");
-		assert!(answer.body.contains("Budget"), "{}", answer.body);
-		assert_eq!(world.engine.asked.lock().unwrap().len(), 1);
-		assert_eq!(world.tenant().spending.reserved_nanocredits, 0);
 	})
 	.await;
 }
@@ -657,7 +645,13 @@ async fn the_deployments_model_comes_first_and_costs_the_tenant_nothing() {
 			world.engine.calls.lock().unwrap()[0].payer,
 			TurnPayer::Deployment
 		);
-		assert_eq!(world.tenant().spending, Spending::default());
+		let included = Spending {
+			included_calls: 1,
+			input_tokens: 10,
+			output_tokens: 2,
+			..Spending::default()
+		};
+		assert_eq!(world.tenant().spending, included);
 	})
 	.await;
 }
@@ -868,13 +862,17 @@ async fn a_plan_that_fails_before_the_first_answer_leaves_the_turn_to_the_deploy
 		let kept = world.repository.conversation(session);
 		let turn = kept.messages.last().unwrap().turn.clone().unwrap();
 		assert_eq!(turn.engine.as_deref(), Some("Aidash"));
-		assert_eq!(world.tenant().spending, Spending::default());
+		let spending = world.tenant().spending;
+		assert_eq!(
+			(spending.spent_nanocredits, spending.unknown_cost_calls),
+			(0, 0)
+		);
 	})
 	.await;
 }
 
 #[tokio::test]
-async fn a_connection_that_is_lost_leaves_no_money_reserved() {
+async fn a_connection_that_is_lost_leaves_no_call_of_unknown_cost() {
 	let state = paid(bare(TenantKind::Shared));
 	let model_id = *state.registry.models.keys().next().unwrap();
 	let mut world = World::of(state);
@@ -888,7 +886,11 @@ async fn a_connection_that_is_lost_leaves_no_money_reserved() {
 		let engine = AgentEngine::InternalModel { model_id };
 		let answer = say_with(&world, outside, session, &engine).await.unwrap();
 		assert_eq!(answer.body, "Hello.");
-		assert_eq!(world.tenant().spending, Spending::default());
+		let included = Spending {
+			included_calls: 1,
+			..Spending::default()
+		};
+		assert_eq!(world.tenant().spending, included);
 	})
 	.await;
 }
@@ -1060,15 +1062,15 @@ async fn an_external_agent_answers_with_the_same_tools() {
 #[case("/plugin", "There are no plugins yet.")]
 #[case("/script", "There are no scripts yet.")]
 #[case("/connection", "There are no connections yet.")]
-#[case(" /Workspace ", "- **Books** · books · 2.5 credits a month")]
-#[case("/budget", "- **Example** · 0 credits used this month\n- **Books**")]
+#[case(" /Workspace ", "- **Books** · books")]
+#[case("/budget", "There is no command `/budget`. The commands are `/model`,")]
 #[case(
 	"/nothing",
 	"There is no command `/nothing`. The commands are `/model`,"
 )]
 #[tokio::test]
 async fn a_command_alone_is_answered_without_an_engine(#[case] prompt: &str, #[case] begins: &str) {
-	let books = json!({"label": "Books", "monthly_budget_nanocredits": 2_500_000_000_i64});
+	let books = json!({"label": "Books"});
 	let mut world = World::of(shared());
 	OutsideTx::test_root(async |outside| {
 		succeeded(&world.tool(outside, "workspace_create", books).await);
@@ -1242,13 +1244,12 @@ async fn a_plugin_is_tested_first_and_enabled_by_a_call_of_its_own() {
 }
 
 #[tokio::test]
-async fn workspaces_and_budgets_change_only_where_a_call_says_so() {
+async fn workspaces_change_only_where_a_call_says_so() {
 	let mut state = shared();
 	let person = add_member(&mut state, TenantRole::Member);
 	let world = World::of(state);
 	OutsideTx::test_root(async |outside| {
-		let hr =
-			json!({"label": "HR", "access_mode": "restricted", "monthly_budget_nanocredits": 5});
+		let hr = json!({"label": "HR", "access_mode": "restricted", "dreaming_enabled": true});
 		succeeded(&world.tool(outside, "workspace_create", hr).await);
 		let id = *world.tenant().workspaces.keys().next().unwrap();
 		let now = || world.repository.workspace(id).unwrap();
@@ -1264,10 +1265,10 @@ async fn workspaces_and_budgets_change_only_where_a_call_says_so() {
 			(Some("HR"), Some("People"))
 		);
 		assert_eq!(answer.diffs[0].fields.len(), 1);
-		assert_eq!(now().workspace.monthly_budget_nanocredits, Some(5));
-		let unlimited = json!({"slug": "hr", "monthly_budget_nanocredits": null});
-		succeeded(&world.tool(outside, "workspace_update", unlimited).await);
-		assert_eq!(now().workspace.monthly_budget_nanocredits, None);
+		assert!(now().workspace.dreaming_enabled);
+		let forgetful = json!({"slug": "hr", "dreaming_enabled": false});
+		succeeded(&world.tool(outside, "workspace_update", forgetful).await);
+		assert!(!now().workspace.dreaming_enabled);
 
 		// Whoever comes in reads everything. A person has to agree to that.
 		let mut added = json!({"slug": "hr", "member_ids": [person]});
@@ -1281,18 +1282,6 @@ async fn workspaces_and_budgets_change_only_where_a_call_says_so() {
 			(None, Some(person_id.as_str()))
 		);
 		assert!(now().access(person).is_ok());
-
-		for (limit, shown) in [(json!(7), Some("7")), (Value::Null, None)] {
-			let budget = json!({"monthly_budget_nanocredits": limit});
-			let answer = world.tool(outside, "tenant_budget_set", budget).await;
-			assert_eq!(
-				field(&answer.diffs[0], "monthly_budget_nanocredits").1,
-				shown
-			);
-			let stored = world.tenant().tenant.monthly_budget_nanocredits;
-			assert_eq!(stored, limit.as_i64());
-		}
-		failed(&world.tool(outside, "tenant_budget_set", json!({})).await);
 	})
 	.await;
 }

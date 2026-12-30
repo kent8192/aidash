@@ -22,7 +22,6 @@ fn workspace(label: &str, access_mode: WorkspaceAccessMode) -> NewWorkspace {
 		slug: None,
 		access_mode,
 		dreaming_enabled: None,
-		monthly_budget_nanocredits: None,
 		member_ids: BTreeSet::new(),
 		history_disclosure_accepted: true,
 	}
@@ -56,7 +55,6 @@ fn called(label: &str) -> NewTenant {
 	NewTenant {
 		label: label.into(),
 		slug: None,
-		monthly_budget_nanocredits: None,
 	}
 }
 
@@ -233,12 +231,11 @@ fn a_role_settles_what_somebody_may_do_in_the_tenant(
 		enlist(&mut state, TenantRole::Member),
 	);
 	let none = BTreeSet::new();
-	let budget = TenantSettings {
-		monthly_budget_nanocredits: Some(Some(5)),
-		..TenantSettings::default()
+	let renamed = TenantSettings {
+		label: Some("Ours".into()),
 	};
 	let everyday = [
-		state.clone().change_settings(person, budget, NOW).is_ok(),
+		state.clone().change_settings(person, renamed, NOW).is_ok(),
 		state
 			.clone()
 			.create_workspace(person, workspace("New", WorkspaceAccessMode::Open), NOW)

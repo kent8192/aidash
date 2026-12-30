@@ -452,7 +452,7 @@ impl Progress {
 			authority: auth,
 			purpose: role.into(),
 			request_digest: request.inference_digest(),
-			estimate_nanocredits: binding.estimate_nanocredits,
+			payment: binding.route.payment(),
 		};
 		dispatch::begin(state, reservation, binding.route.clone(), now)?;
 		progress.inference = Some(attempt);
