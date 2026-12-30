@@ -2,29 +2,24 @@
 //! to PostgreSQL, without a scheduler or Worker publishing a metric.
 use crate::{
 	Store,
-	database::{scope::DatabaseScope, test_root},
+	database::test_root,
 	http,
-	models::{ConfiguratorMessages, ConfiguratorSessions},
-	testing::{hire, in_tenant, rival, tenant_of, workspace},
+	testing::{hire, rival, workspace},
 };
 use aidash_application::{
 	OutsideTx,
-	coordination::InferenceRoute,
 	ports::{
 		WorkspaceRepository,
 		blob_store::{FencedBlobs, StorageGeneration},
 	},
-	tenants::NewWorkspace,
 	workspace_files::{Blob, NewUpload},
 };
 use aidash_domain::{
 	WorkspaceId,
-	budgets::{BudgetMonth, NewReservation, Purpose},
 	duties::{Definition, Schedule, Trigger},
 	identity::Principal,
 	ids::{IdentityId, TaskId},
 	task::{AgentRef, GoalText, Leave, NewTask, TaskLimits, WaitReason},
-	workspace::WorkspaceAccessMode,
 };
 use aidash_harness::execution::terminal;
 use chrono::Duration;
@@ -115,7 +110,6 @@ async fn scheduled_duty(
 				filter_script_tool_id: None,
 				coalesce_by_key: false,
 				initial_participants: 1,
-				budget_limit_nanocredits: None,
 			};
 			let id = state.draft_duty(Principal::Person(person), definition.clone(), earlier)?;
 			state.enable_duty(person, id, &definition, earlier)?;
@@ -382,136 +376,4 @@ async fn worker_demand_and_actionable_do_not_block_on_a_locked_tenant() {
 	})
 	.await;
 	rival.rollback().await.unwrap();
-}
-
-/// The scan adds up the Tenant's month itself, because the function for it locks the Tenant. With
-/// the exact sum as the Budget nothing may start, and with one nanocredit more it may.
-#[tokio::test]
-async fn what_a_sibling_workspace_spent_of_the_tenants_budget_suppresses_demand() {
-	let (_database, store, ws, person) = workspace().await;
-	test_root(async |outside| {
-		let agent = hire(&store, outside, ws, "reporter", "Summarize the report.").await;
-		begin(&store, outside, ws, person, &agent, 1).await;
-		let tenant = tenant_of(&store, outside, ws).await;
-		let sibling = in_tenant(&store, outside, ws, |state, now| {
-			let new = NewWorkspace {
-				label: "Sibling".into(),
-				slug: None,
-				access_mode: WorkspaceAccessMode::Open,
-				dreaming_enabled: None,
-				// Less than its Task asks for the judges, so it bounds what they count for.
-				monthly_budget_nanocredits: Some(1_000),
-				member_ids: Default::default(),
-				history_disclosure_accepted: true,
-			};
-			Ok(state.create_workspace(person, new, now)?.id)
-		})
-		.await;
-		let task = begin(&store, outside, sibling, person, &agent, 1).await;
-		store
-			.transact(outside, sibling, |state, now| {
-				state.task_mut(task)?.task.judge_headroom_nanocredits = 0;
-				let run = *state.task(task)?.runs.keys().next().unwrap();
-				let auth = state.acquire(task, run, "worker", Duration::minutes(2), now)?;
-				let last_month = BudgetMonth::of(now).starts_at() - Duration::days(1);
-				for (estimate, settled, at) in [
-					(100, Some(70), now),
-					(40, None, now),
-					(500, Some(500), last_month),
-				] {
-					let id = Uuid::new_v4().into();
-					let new = NewReservation {
-						tenant_id: tenant,
-						attempt_id: id,
-						authority: auth,
-						purpose: Purpose::Participant,
-						request_digest: "e".repeat(64),
-						estimate_nanocredits: estimate,
-					};
-					let route = InferenceRoute {
-						model: "local".into(),
-						connection_id: None,
-					};
-					state.reserve_inference(new, route, at)?;
-					match settled {
-						Some(actual) => state.settle(id, actual, now).map(|_| ())?,
-						None => state.mark_unknown(id)?,
-					}
-				}
-				state.task_mut(task)?.task.judge_headroom_nanocredits = 5_000;
-				state.leave(auth, Leave::Wait(WaitReason::HumanQuestion), now)
-			})
-			.await
-			.unwrap();
-		configurator_turn(&store, outside, ws, person).await;
-
-		// Of the sibling 70 and 40, and for its judges the 890 left of its 1,000. The turn of the
-		// Configurator holds 7 and cost 3. What the Task here keeps for its judges is on top.
-		let own = store
-			.read_workspace(outside, ws, |state, now| Ok(state.tenant_share(now)))
-			.await
-			.unwrap();
-		assert_eq!((own.settled_nanocredits, own.reserved_nanocredits), (0, 0));
-		let spent = own.judge_headroom_nanocredits + 1_000 + 10;
-		for (budget, slots) in [(spent, 0), (spent + 1, 1)] {
-			in_tenant(&store, outside, ws, |state, _| {
-				state.tenant.monthly_budget_nanocredits = Some(budget);
-				Ok(())
-			})
-			.await;
-			let demand = store.worker_demand(outside).await.unwrap();
-			assert_eq!((demand.ready_runs, demand.demand_slots), (slots, slots));
-			let work = store.actionable(outside).await.unwrap();
-			assert_eq!(work, vec![ws; slots as usize]);
-		}
-	})
-	.await;
-}
-
-/// One answer of the Tenant Configurator, which holds 7 nanocredits and cost 3.
-async fn configurator_turn(
-	store: &Store,
-	outside: &mut OutsideTx,
-	ws: WorkspaceId,
-	person: IdentityId,
-) {
-	let tenant = tenant_of(store, outside, ws).await.get();
-	store
-		.pool
-		.atomic_with(outside, &DatabaseScope::Tenant(tenant), async |tx| {
-			let now = crate::store::clock(tx).await?;
-			let session = ConfiguratorSessions {
-				id: Uuid::new_v4(),
-				tenant_id: tenant,
-				title: "Set up".into(),
-				created_by: person.get(),
-				selected_engine: None,
-				created_at: now,
-				updated_at: now,
-			};
-			session.add(tx).await?;
-			ConfiguratorMessages {
-				id: Uuid::new_v4(),
-				tenant_id: tenant,
-				session_id: session.id,
-				sequence: 0,
-				author_kind: "configurator".into(),
-				author_id: None,
-				body: "Done.".into(),
-				tool_calls: json!([]),
-				diffs: json!([]),
-				action_cards: json!([]),
-				ended_at: Some(now),
-				engine: None,
-				reserved_nanocredits: Some(7),
-				settled_nanocredits: Some(3),
-				input_tokens: Some(1),
-				output_tokens: Some(1),
-				created_at: now,
-			}
-			.add(tx)
-			.await
-		})
-		.await
-		.unwrap();
 }

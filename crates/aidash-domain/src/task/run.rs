@@ -53,8 +53,6 @@ text_enum! {
 		ExternalOperation => "external_operation",
 		/// Somebody's consent to an external operation.
 		Consent => "consent",
-		/// Room in a Budget.
-		Budget => "budget",
 	}
 }
 
@@ -63,7 +61,7 @@ impl WaitReason {
 	fn phase(self) -> RunPhase {
 		match self {
 			Self::HumanQuestion => RunPhase::WaitingForHuman,
-			Self::ExternalOperation | Self::Consent | Self::Budget => RunPhase::WaitingForOperation,
+			Self::ExternalOperation | Self::Consent => RunPhase::WaitingForOperation,
 		}
 	}
 }
@@ -340,8 +338,8 @@ impl TaskRun {
 		}
 	}
 
-	/// End it from outside, whoever executes it: a person stopped the Task, or access or the
-	/// Budget is gone. Its authority ends in the same write, before any Agent reads why.
+	/// End it from outside, whoever executes it: a person stopped the Task, or access is
+	/// gone. Its authority ends in the same write, before any Agent reads why.
 	pub fn stop(&mut self) {
 		if !self.phase.has_ended() {
 			self.settle_in(RunPhase::Stopped);

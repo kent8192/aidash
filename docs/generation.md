@@ -9,7 +9,7 @@ Use `POST /api/generation/{tenant}/policies/{id}` with `expected_revision` (zero
 - `enabled`, `approval_required` and `template`, an ordinary Agent Registry entry.
 - `free_form` (optional): lets an Agent write the generated agent itself through `task_assign`'s `draft`: its instructions, an optional name, a model and tools or Skills. `any_approved` allows anything already Catalog-approved for the Node; otherwise only the listed `components`. The template supplies whatever the draft leaves out, and every pick still passes the Catalog Approval checks (#1012, ADR 0143).
 - `permissions`: existing role/group IDs and generated subject attributes.
-- `limits`: optionally `max_agents`, `max_concurrent`, `max_depth` and `lifetime_seconds`. Each is absent unless a person sets it, and absent means no limit (#1012, ADR 0143): without `lifetime_seconds` a generated agent lasts as long as its Task and money Budgets govern recorded spend. Neither an Approval Mode nor an allow rule approves a generated definition: with `approval_required` a person always decides each request.
+- `limits`: optionally `max_agents`, `max_concurrent`, `max_depth` and `lifetime_seconds`. Each is absent unless a person sets it, and absent means no limit (#1012, ADR 0143): without `lifetime_seconds` a generated agent lasts as long as its Task. Neither an Approval Mode nor an allow rule approves a generated definition: with `approval_required` a person always decides each request.
 - Optional `embedding`: an approved embedding `provider` reference, `calls_per_agent` and total `call_budget`. Omitting it forbids embedding calls under that generated authority.
 
 All referenced components must already be approved in that tenant's catalog. The model must be selected explicitly; generation does not route between models. Policies and immutable revisions are stored alongside their actor and quota counters. A request pins its definition and permission specification to the policy revision; later changes affect new requests. Disabling the policy prevents further activation and generated execution at the next authority boundary. An unchanged policy can still be disabled after one of its components is revoked; re-enabling or changing its definition requires all current approvals again.
@@ -20,7 +20,7 @@ The task's durable origin chain is inherited even when its root user submits the
 
 ### Reuse within the root person's chains
 
-A generated agent works on the Task it was generated for and, while it is live, in any other chain of the same root person, including the Duties that person requests (#1012 decision 49). `task_assign` (and `POST .../tasks/{task}/assign`) reuses a matching live generated agent of the caller's root person before it would generate another, and `task_delegate` may name one; the agent's request is share-locked while the assignment commits. A Duty may be staffed with one only by the person whose chain generated it. Anyone else is refused: they need a person's Catalog Approval of an agent of their own. A request that arrived from another Node (a foreign Task) stays bound to the Task it was prepared for. Every Run that reuses the agent draws on the Budgets of the root person’s chains. Reuse occupies its existing slot.
+A generated agent works on the Task it was generated for and, while it is live, in any other chain of the same root person, including the Duties that person requests (#1012 decision 49). `task_assign` (and `POST .../tasks/{task}/assign`) reuses a matching live generated agent of the caller's root person before it would generate another, and `task_delegate` may name one; the agent's request is share-locked while the assignment commits. A Duty may be staffed with one only by the person whose chain generated it. Anyone else is refused: they need a person's Catalog Approval of an agent of their own. A request that arrived from another Node (a foreign Task) stays bound to the Task it was prepared for. Reuse occupies its existing slot.
 
 A generated agent stays live while any chain of its root person uses it: an unfinished Run of any of their Tasks, or a Duty of theirs that names it and has not stopped for good (a paused Duty counts, so resuming it works). When the Run it was generated for ends and nothing else uses it, the reconciler retires it as before: the request completes, the generated subject is disabled and its Catalog Approval is retired. A lifetime, when the policy sets one, ends it whether or not it is used. Stopping or expiring the request cancels every Run that uses it, on any Task.
 
@@ -55,9 +55,9 @@ Read policy summaries at `GET /api/generation/{tenant}/policies`, requests at `G
 
 Ordinary thread, task, Registry, model, tool and execution permissions are also required. Approval cannot supply a missing originating permission. Activation rechecks the original credential and current policy/catalog approvals. Revocation before activation records a failure; revocation during execution pauses it at the next boundary.
 
-## Budget contract
+## Usage accounting
 
-Each completed provider call records its reported tokens for the generated executor and its distinct generated ancestors. Money Budgets apply Soft and Hard Limits to recorded spend. Each Inference Attempt’s Usage Record stores provider cost, input and output tokens, and cache breakdowns. Missing provider fields remain unknown.
+Each completed provider call records its reported tokens for the generated executor and its distinct generated ancestors. No money limit applies to the recorded spend. Each Inference Attempt’s Usage Record stores provider cost, input and output tokens, and cache breakdowns. Missing provider fields remain unknown.
 
 ## Context recovery
 

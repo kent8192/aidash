@@ -95,7 +95,7 @@ impl Principal {
 				Ok(person.to_string())
 			}
 			Self::Run(auth) => {
-				// Use the same access, Task, lease and budget checks as a
+				// Use the same access, Task and lease checks as a
 				// directly executing participant. A live lease alone is insufficient.
 				let (state, _) = Box::pin(crate::store::load(tx, ws)).await?;
 				Ok(state.participant(auth, now)?.agent_id.clone())

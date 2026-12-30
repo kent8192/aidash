@@ -1,10 +1,7 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Target } from "lucide-react";
-import { toast } from "sonner";
-import { api } from "../api/client";
-import { queries, taskKey } from "../api/queries";
-import { CreditsField } from "../components/credits-field";
-import { FormFooter, Loaded, onSubmit } from "../components/form";
+import { queries } from "../api/queries";
+import { Loaded } from "../components/form";
 import {
   Disclosure,
   Facts,
@@ -12,12 +9,12 @@ import {
   InspectorSection,
 } from "../components/patterns";
 import { Button } from "../components/ui/button";
-import { formatDateTime, parseCredits } from "../format";
+import { formatDateTime } from "../format";
 import { localized, useCopy, useI18n } from "../ui";
-import { AllowanceView } from "../usage/allowance";
+import { SpendingFacts } from "../usage/spending-facts";
 import { useWorkspace } from "../workspaces/context";
 import { useTask } from "./context";
-import { currentGoal, isWorking, mayDecide, mayReviseGoal } from "./model";
+import { currentGoal, isWorking, mayReviseGoal } from "./model";
 import { OutcomesSection } from "./outcomes";
 
 const text = localized(
@@ -28,14 +25,8 @@ const text = localized(
     agreed: (name: string, time: string) => `Approved by ${name} · ${time}`,
     earlier: "Revision history",
     requesterOnly: "Only the Task Requester can revise the Goal.",
-    spending: "Budget & spend",
-    unused: "No spend recorded yet.",
-    change: "Adjust Task budget cap",
-    limit: "Task cap (credits)",
-    limitHint:
-      "Leave blank to remove the Task-level cap. Workspace and Tenant Budgets always apply. Increasing headroom resumes paused Runs.",
-    save: "Update cap",
-    saved: "Budget cap updated",
+    spending: "Usage",
+    unused: "No usage recorded yet.",
     participation: "Runs & limits",
     working: "Active Runs",
     started: "Initial Participants",
@@ -52,14 +43,8 @@ const text = localized(
     agreed: (name, time) => `承認者: ${name}（${time}）`,
     earlier: "改訂履歴",
     requesterOnly: "ゴールを改訂できるのはタスクの依頼者のみです。",
-    spending: "予算と消費",
-    unused: "まだ利用料金は発生していません。",
-    change: "タスク予算上限を変更",
-    limit: "上限（クレジット）",
-    limitHint:
-      "空欄にするとタスク個別の上限を解除します。ワークスペース・テナント予算は常に適用されます。上限を増やすと待機中の Run が再開します。",
-    save: "上限を更新",
-    saved: "上限を更新しました",
+    spending: "利用状況",
+    unused: "まだ利用は記録されていません。",
     participation: "実行数と各種上限",
     working: "稼働中の Run",
     started: "開始時の参加者数",
@@ -148,7 +133,7 @@ function GoalSection() {
 
 function SpendingSection() {
   const copy = useCopy(text);
-  const { workspace, identity } = useWorkspace();
+  const { workspace } = useWorkspace();
   const { task } = useTask();
   const usage = useQuery(queries.usage(workspace.id));
   return (
@@ -157,16 +142,12 @@ function SpendingSection() {
         {({ tasks }) => {
           const spending = tasks.find((entry) => entry.task_id === task.id);
           return spending ? (
-            <AllowanceView allowance={spending} />
+            <SpendingFacts spending={spending} />
           ) : (
             <Hint>{copy.unused}</Hint>
           );
         }}
       </Loaded>
-      {mayDecide(task, workspace, identity) && (
-        // A limit that someone else changes meanwhile shows here at once.
-        <LimitForm key={task.budget_limit_nanocredits} />
-      )}
       <Disclosure summary={copy.participation}>
         <Facts
           items={[
@@ -194,48 +175,5 @@ function SpendingSection() {
         <Hint>{copy.judgmentsHelp}</Hint>
       </Disclosure>
     </InspectorSection>
-  );
-}
-
-function LimitForm() {
-  const copy = useCopy(text);
-  const client = useQueryClient();
-  const { workspace } = useWorkspace();
-  const { task } = useTask();
-  const save = useMutation({
-    mutationFn: (limit: number | null) =>
-      api.tasks.update(workspace.id, task.id, {
-        budget_limit_nanocredits: limit,
-      }),
-    onSuccess: () => {
-      toast.success(copy.saved);
-      void client.invalidateQueries({
-        queryKey: taskKey(workspace.id, task.id),
-      });
-      void client.invalidateQueries(queries.usage(workspace.id));
-      void client.invalidateQueries(queries.inbox());
-    },
-  });
-  return (
-    <Disclosure summary={copy.change}>
-      <form
-        className="grid min-w-0 gap-3"
-        onSubmit={onSubmit((form) =>
-          save.mutate(parseCredits(String(form.get("limit")))),
-        )}
-      >
-        <CreditsField
-          name="limit"
-          label={copy.limit}
-          hint={copy.limitHint}
-          initial={task.budget_limit_nanocredits}
-        />
-        <FormFooter
-          label={copy.save}
-          pending={save.isPending}
-          error={save.error}
-        />
-      </form>
-    </Disclosure>
   );
 }

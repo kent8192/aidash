@@ -48,7 +48,7 @@ impl Rows {
 		self.workspaces
 			.values()
 			.filter(|state| state.workspace.tenant_id == tenant)
-			.map(|state| state.tenant_share(self.now))
+			.map(|state| state.spending(self.now))
 			.chain(configurator)
 			.fold(Spending::default(), Spending::and)
 	}
@@ -101,7 +101,6 @@ impl Rows {
 		state.tenant_members = Arc::new(tenant.members);
 		state.registry = Arc::new(tenant.registry);
 		state.offering = tenant.offering;
-		state.share_tenant_spending(tenant.spending, self.now);
 		Ok(state)
 	}
 }

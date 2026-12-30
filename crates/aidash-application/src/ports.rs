@@ -10,14 +10,13 @@ pub mod oauth;
 pub mod research;
 pub mod tools;
 
-/// Lock the Tenant's spending row, then the Workspace and the affected Task rows under Workspace
+/// Lock the Tenant's row, then the Workspace and the affected Task rows under Workspace
 /// RLS. Read the database clock after locking. Commit the changes together on success,
 /// including Egress revocation. Discard all mutations on error. The synchronous
 /// callback cannot borrow OutsideTx to issue external I/O while rows are held.
 ///
 /// The Tenant, its members and its Registry are read in the same transaction and never written by
-/// it. Hand what the Tenant counts this month to [`WorkspaceState::share_tenant_spending`] before
-/// the change.
+/// it.
 #[async_trait]
 pub trait WorkspaceRepository: Send + Sync {
 	async fn transact<T: Send + 'static>(

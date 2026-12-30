@@ -196,8 +196,8 @@ async fn slot(
 					{
 						break;
 					}
-					// The repository fences cancellation, membership and budget
-					// changes on every heartbeat and immediately before a commit.
+					// The repository fences cancellation and membership changes on
+					// every heartbeat and immediately before a commit.
 					let (_interrupt, rx) = watch::channel(None);
 					if worker.execute_next(outside, workspace, rx).await?.is_some() {
 						break;

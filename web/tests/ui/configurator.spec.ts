@@ -177,7 +177,6 @@ test("a slash lists the commands, and the keyboard picks one", async ({
     /^\/script/,
     /^\/connection/,
     /^\/workspace/,
-    /^\/budget/,
   ]);
   await prompt(page).press("ArrowDown");
   await expect(list.getByRole("option", { selected: true })).toContainText(
@@ -187,20 +186,20 @@ test("a slash lists the commands, and the keyboard picks one", async ({
   await prompt(page).press("Escape");
   await expect(list).toHaveCount(0);
   await expect(panel(page)).toBeVisible();
-  await prompt(page).fill("/bu");
+  await prompt(page).fill("/wo");
   await prompt(page).press("Enter");
-  await expect(prompt(page)).toHaveValue("/budget ");
-  await expect(panel(page)).toContainText("Provide a monthly credit cap");
+  await expect(prompt(page)).toHaveValue("/workspace ");
+  await expect(panel(page)).toContainText("Provide a name and an access level");
   expect(world.requests).toEqual([]);
-  await prompt(page).pressSequentially("60 credits");
+  await prompt(page).pressSequentially("Payroll");
   await prompt(page).press("Shift+Enter");
-  await prompt(page).pressSequentially("from now on");
+  await prompt(page).pressSequentially("Restricted");
   await prompt(page).press("Enter");
   await expect(panel(page).getByRole("log")).toContainText(
     "Nothing to change.",
   );
   expect(sentTo(world, say)).toEqual([
-    { prompt: "/budget 60 credits\nfrom now on" },
+    { prompt: "/workspace Payroll\nRestricted" },
   ]);
 });
 
@@ -272,7 +271,11 @@ test("a credential goes from the person to the server, never through the Configu
   await expect(card.getByLabel("Allowed destination hosts")).toHaveValue(
     "api.linear.app",
   );
-  await card.getByLabel("linear API key or token").fill("lin_secret");
+  const key = card.getByLabel("linear API key or token");
+  await expect(key).toHaveAccessibleDescription(
+    /Set any spending limit in your provider account\.$/,
+  );
+  await key.fill("lin_secret");
   await card.getByRole("button", { name: "Save credential" }).click();
   await expect(card).toContainText("Credential saved securely.");
   await card.getByRole("button", { name: "Continue" }).click();

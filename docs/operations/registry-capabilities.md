@@ -1,10 +1,10 @@
 # Agent capabilities in a Workspace
 
 An Agent version pins its model, Skills, Plugins, and dependencies.
-Admission checks the Task Budget, concurrency, capacity, and Workspace
-access. A Task-local specialist must use the same resources and checks.
-Creating one cannot increase the Budget or reserve a Slot. A person must
-save a definition explicitly for use after the Task ends.
+Admission checks Task concurrency, capacity, and Workspace access. A
+Task-local specialist must use the same resources and checks. Creating one
+cannot reserve a Slot. A person must save a definition explicitly for use
+after the Task ends.
 
 ## Isolated execution
 

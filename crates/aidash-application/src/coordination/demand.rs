@@ -2,7 +2,7 @@
 use super::{billing::still_calls, *};
 use crate::memory::Dreaming;
 use aidash_domain::{
-	budgets::{Budgets, Purpose, ReservationState, Room, TaskBudget},
+	budgets::ReservationState,
 	memory::dreaming::Learning,
 	scaling::{ActionableUnits, RunDemand, SlotFacts, WorkerDemand},
 	task::help::{self, Admission, HelpStatus, Next},
@@ -60,14 +60,16 @@ impl WorkspaceState {
 			}
 			Ready::Dreaming => match self.start_dreaming(task, now)? {
 				Dreaming::Started(run) | Dreaming::AlreadyScheduled(run) => run,
-				Dreaming::Deferred(_) | Dreaming::DisabledOrOpen => return Ok(None),
+				Dreaming::WaitsForModel | Dreaming::DisabledOrOpen => return Ok(None),
 			},
 			Ready::Deferred => {
 				self.advance(task, now)?;
 				let state = self.task(task)?;
-				let Some(run) = state.runs.values().find(|r| {
-					r.phase == aidash_domain::RunPhase::Ready && self.check_budget(r, now).is_ok()
-				}) else {
+				let Some(run) = state
+					.runs
+					.values()
+					.find(|r| r.phase == aidash_domain::RunPhase::Ready)
+				else {
 					return Ok(None);
 				};
 				run.id
@@ -85,7 +87,6 @@ impl WorkspaceState {
 		let mut units = ActionableUnits::NONE;
 		units.due_duties = self.duties.due(&self.tasks, now);
 		let mut counted = BTreeSet::new();
-		let month = self.month_budgets(now);
 		for state in self.tasks.values() {
 			let task = &state.task;
 			if task.workspace_id != self.workspace.id {
@@ -98,26 +99,14 @@ impl WorkspaceState {
 			if self.access(task.requester_identity_id).is_err() {
 				continue;
 			}
-			let budgets = Budgets {
-				task: Some(TaskBudget(self.task_allowance(task))),
-				..month
-			};
-			let room = Room::left(&budgets);
 			let mut queue = Vec::new();
 			let mut free = usize::from(task.max_concurrency);
 			for run in state.runs.values() {
 				let eligible = match run.role_kind {
-					RunKind::Dreaming => {
-						!task.status.is_open()
-							&& self.workspace.dreaming_enabled
-							&& budgets.admit(Purpose::Dreaming, 1).is_ok()
-					}
-					RunKind::Participant => {
-						task.status == TaskStatus::Active && room.for_participants
-					}
-					RunKind::GoalJudge => task.status == TaskStatus::Active && room.for_judge,
+					RunKind::Dreaming => !task.status.is_open() && self.workspace.dreaming_enabled,
+					RunKind::Participant | RunKind::GoalJudge => task.status == TaskStatus::Active,
 				};
-				let over = self.wait_is_over(state, run, &budgets, now);
+				let over = self.wait_is_over(state, run, now);
 				let resolved = over.is_some() || state.released_waits.contains(&run.id);
 				match RunDemand::of(run, resolved, now) {
 					Some(RunDemand::Active) => {
@@ -142,11 +131,11 @@ impl WorkspaceState {
 			}
 			if state.dreaming_pending
 				&& state.dreaming_run().is_none()
-				&& self.learning(state, &month) == Learning::Start
+				&& self.learning(state) == Learning::Start
 			{
 				queue.push((task.updated_at, RunDemand::Ready, Ready::Dreaming));
 			}
-			if task.status == TaskStatus::Active && room.for_participants {
+			if task.status == TaskStatus::Active {
 				queue.extend(
 					state
 						.help
@@ -168,22 +157,19 @@ impl WorkspaceState {
 						.map(|(index, h)| (h.created_at, RunDemand::Ready, Ready::Help(index))),
 				);
 			}
-			// A month change or a late receipt can release a Task that has
-			// no live judge or participant to wake. Materialize it on admission.
+			// A Requester whose access came back can have a Task without a live
+			// judge or participant to wake. Materialize one on admission.
 			if task.status == TaskStatus::Active
 				&& !state.judgments.iter().any(JudgmentAttempt::is_open)
 			{
-				if room.for_judge
-					&& aidash_domain::candidate::active(task, &state.candidates).is_some()
-				{
+				if aidash_domain::candidate::active(task, &state.candidates).is_some() {
 					queue.push((task.updated_at, RunDemand::ReleasedWait, Ready::Deferred));
-				} else if room.for_participants
-					&& !state
-						.runs
-						.values()
-						.any(|r| r.role_kind == RunKind::Participant && !r.phase.has_ended())
+				} else if !state
+					.runs
+					.values()
+					.any(|r| r.role_kind == RunKind::Participant && !r.phase.has_ended())
 					&& let Next::Review { runs } =
-						help::next_after_leaving(task, &[], &state.candidates, false, room)
+						help::next_after_leaving(task, &[], &state.candidates, false)
 				{
 					queue.extend(std::iter::repeat_n(
 						(task.updated_at, RunDemand::ReleasedWait, Ready::Deferred),

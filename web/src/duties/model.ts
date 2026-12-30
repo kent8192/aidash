@@ -8,7 +8,6 @@ import type {
   NewAdvanceConsent,
   Workspace,
 } from "../api/types.ts";
-import { parseCredits } from "../format.ts";
 import { administers } from "../tenants/model.ts";
 import type { StatusTone } from "../ui.tsx";
 import { answersFor } from "../workspaces/model.ts";
@@ -65,7 +64,6 @@ export function newDuty(form: FormData, input: JsonObject): DutyDefinition {
     coalesce_by_key: form.has("coalesce_by_key"),
     initial_participants: Number(value("participants")),
     max_concurrency: Number(value("concurrency")),
-    budget_limit_nanocredits: parseCredits(value("limit")),
   };
 }
 

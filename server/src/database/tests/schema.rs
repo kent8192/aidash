@@ -7,7 +7,7 @@ use uuid::Uuid;
 #[rstest::rstest]
 #[tokio::test]
 #[allow(clippy::disallowed_methods)] // The rules hold for any SQL.
-async fn the_schema_keeps_tenants_workspaces_and_budgets_apart(
+async fn the_schema_keeps_tenants_and_workspaces_apart_and_calls_accounted_for(
 	#[future] database: DatabaseFixture,
 ) {
 	// Arrange: a Shared Tenant whose Task may run the most Agents there can be, and a
@@ -45,6 +45,15 @@ async fn the_schema_keeps_tenants_workspaces_and_budgets_apart(
 			"INSERT INTO workspace_members \
 			 (workspace_id, tenant_id, identity_id, added_by, history_disclosure_accepted) \
 			 VALUES ('{workspace}', '{shared}', '{identity}', '{owner}', {accepted})"
+		)
+	};
+	// Its purpose, payment, outcome, `settled_at` and amount.
+	let call = |tenant: Uuid, told: &str| {
+		format!(
+			"INSERT INTO inference_attempts \
+			 (id, workspace_id, tenant_id, task_id, run_id, execution_generation, model, \
+			 request_digest, purpose, payment, outcome, settled_at, settled_nanocredits) \
+			 VALUES ('{id}', '{workspace}', '{tenant}', '{task}', '{task}', 1, 'm', '{digest}', {told})"
 		)
 	};
 	let activity = |kind: &str, sequence: i64| {
@@ -124,12 +133,33 @@ async fn the_schema_keeps_tenants_workspaces_and_budgets_apart(
 		// One Tenant can't be charged for another's work or lend it a Connection.
 		(
 			"inference_attempts_workspace_tenant_fkey",
-			format!(
-				"INSERT INTO inference_attempts \
-				 (id, workspace_id, tenant_id, task_id, run_id, execution_generation, model, \
-				 request_digest, reserved_nanocredits) \
-				 VALUES ('{id}', '{workspace}', '{personal}', '{task}', '{task}', 1, 'm', '{digest}', 1)"
-			),
+			call(personal, "'work', 'metered', 'dispatched', NULL, NULL"),
+		),
+		// What a call was for and who pays for it are always known, and so is that one which
+		// was never sent costs nothing. Only a receipt brings an amount.
+		(
+			"inference_attempts_purpose_check",
+			call(shared, "'judge', 'metered', 'dispatched', NULL, NULL"),
+		),
+		(
+			"inference_attempts_payment_check",
+			call(shared, "'work', 'free', 'dispatched', NULL, NULL"),
+		),
+		(
+			"inference_attempts_outcome_check",
+			call(shared, "'work', 'metered', 'unknown', NULL, 1"),
+		),
+		(
+			"inference_attempts_outcome_check",
+			call(shared, "'work', 'metered', 'completed', NULL, NULL"),
+		),
+		(
+			"inference_attempts_outcome_check",
+			call(shared, "'work', 'metered', 'rejected', now(), NULL"),
+		),
+		(
+			"inference_attempts_outcome_check",
+			call(shared, "'work', 'metered', 'rejected', now(), 1"),
 		),
 		(
 			"tenant_models_connection_fkey",

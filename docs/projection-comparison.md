@@ -207,7 +207,7 @@ cargo run --locked -p aidash-server --bin manage -- diagnostics evaluation \
 
 This command renders SQL and does not connect to services. Execute those queries
 in a read-only transaction under the authorized Tenant scope, using the
-[established tenancy settings](../server/migrations/README.md#tenancy-scope-settings).
+[scope settings](../server/migrations/README.md#scope-settings).
 The queries are parameterless and rely on RLS; do not run them in a Deployment
 scope or as a role that bypasses RLS. Select the campaign's complete Run/attempt
 inventory from the authorized results. Never export prompts, raw context,

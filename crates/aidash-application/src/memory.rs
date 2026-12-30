@@ -7,12 +7,11 @@ use crate::{
 };
 use aidash_domain::{
 	Note, NoteContent, RunAuthority, RunId, RunKind, TaskId,
-	budgets::Budgets,
 	identity::Principal,
 	ids::{IdentityId, NoteId},
 	memory::{
 		LiveSources, NewNote, SourceItem, SourceKind,
-		dreaming::{self, Combination, Deferral, Learning},
+		dreaming::{self, Combination, Learning},
 		extraction::Extraction,
 		lookup::{self, Found, Hit, Lookup},
 	},
@@ -28,7 +27,8 @@ pub type Memory = BTreeMap<NoteId, Note>;
 pub enum Dreaming {
 	Started(RunId),
 	AlreadyScheduled(RunId),
-	Deferred(Deferral),
+	/// No Model can be reached for it yet.
+	WaitsForModel,
 	DisabledOrOpen,
 }
 
@@ -211,16 +211,9 @@ impl WorkspaceState {
 		)?)
 	}
 
-	/// Whether to learn from an ended Task with the Models and the money there are now.
-	pub(crate) fn learning(&self, state: &TaskState, month: &Budgets) -> Learning {
-		let estimate = self.dreaming_estimate(state);
-		dreaming::after_task(
-			&self.workspace,
-			&state.task,
-			estimate.is_some(),
-			month,
-			estimate.unwrap_or_default(),
-		)
+	/// Whether to learn from an ended Task with the Models there are now.
+	pub(crate) fn learning(&self, state: &TaskState) -> Learning {
+		dreaming::after_task(&self.workspace, &state.task, self.can_learn_from(state))
 	}
 
 	/// Admission checks do not reserve a Slot. The paid step takes the normal
@@ -230,17 +223,17 @@ impl WorkspaceState {
 		let state = self.task(task_id)?;
 		self.access(state.task.requester_identity_id)?;
 		let scheduled = state.dreaming_run();
-		let learning = self.learning(state, &self.month_budgets(now));
+		let learning = self.learning(state);
 		let state = self.task_mut(task_id)?;
 		let outcome = match (scheduled, learning) {
 			(Some(run), _) => Dreaming::AlreadyScheduled(run),
 			(None, Learning::Start) => {
 				Dreaming::Started(state.add_run(RunKind::Dreaming, host_agent(DREAMING), now))
 			}
-			(None, Learning::Defer(reason)) => Dreaming::Deferred(reason),
+			(None, Learning::WaitForModel) => Dreaming::WaitsForModel,
 			(None, Learning::No) => Dreaming::DisabledOrOpen,
 		};
-		state.dreaming_pending = matches!(outcome, Dreaming::Deferred(_));
+		state.dreaming_pending = matches!(outcome, Dreaming::WaitsForModel);
 		Ok(outcome)
 	}
 

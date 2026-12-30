@@ -66,7 +66,6 @@ async fn an_administrator_outside_a_restricted_workspace_sets_it_up_and_joins_to
 				slug: None,
 				access_mode: WorkspaceAccessMode::Restricted,
 				dreaming_enabled: None,
-				monthly_budget_nanocredits: None,
 				member_ids: BTreeSet::new(),
 				history_disclosure_accepted: true,
 			};
@@ -93,11 +92,11 @@ async fn an_administrator_outside_a_restricted_workspace_sets_it_up_and_joins_to
 		}
 
 		let mut state = store.workspace(payroll).unwrap();
-		let limit = Settings {
-			monthly_budget_nanocredits: Some(Some(5)),
+		let renamed = Settings {
+			label: Some("Salaries".into()),
 			..Settings::default()
 		};
-		state.change_settings(administrator, limit, NOW).unwrap();
+		state.change_settings(administrator, renamed, NOW).unwrap();
 		for (person, reason) in [
 			(administrator, ForbiddenReason::NotGranted),
 			(member, ForbiddenReason::NotVisible),

@@ -241,6 +241,9 @@ test("a Connection names what it may reach, what it may do and where", async ({
   await form.getByRole("checkbox", { name: "Research" }).check();
   const credential = form.getByLabel("Credential");
   await expect(credential).toHaveAttribute("type", "password");
+  await expect(credential).toHaveAccessibleDescription(
+    /Set any spending limit in your provider account\.$/,
+  );
   await credential.fill("key-1");
   // Scripts call it by its name, as one part of an address.
   await add.click();

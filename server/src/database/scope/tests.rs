@@ -1,11 +1,12 @@
 use super::*;
 use crate::database::{
 	fixture::PoolFixture as _,
-	lock_order::{Update, Workspaces, lock_one_held},
+	lock_order::{SortedIds, Tenants, Update, Workspaces, lock_rows},
 	native::{Pool, Transaction, query, query_scalar},
 	policy::SCOPE_MISSING,
 	test_database::{self as seed, DatabaseFixture, database, with_login},
 };
+use aidash_application::coordination::Spending;
 use chrono::{DateTime, Duration, Utc};
 use rstest::rstest;
 use std::path::{Path, PathBuf};
@@ -213,19 +214,21 @@ async fn a_worker_locks_a_workspace_without_changing_it(
 
 	for change in [
 		"access_mode = 'restricted'",
-		"monthly_budget_nanocredits = 1",
+		"dreaming_enabled = NOT dreaming_enabled",
 		"label = 'Mine'",
 	] {
 		let mut tx = pool.begin(&acme).await.unwrap();
 		// Act
-		let locked = lock_one_held::<Workspaces, Update>(&mut tx, acme.workspace().unwrap())
+		let ids = SortedIds::new([acme.workspace().unwrap()]);
+		let locked = lock_rows::<Workspaces, Update>(&mut *tx, ids)
 			.await
-			.unwrap();
+			.unwrap()
+			.len();
 		let changed = query(&format!("UPDATE workspaces SET {change}"))
 			.execute(&mut *tx)
 			.await;
 		// Assert
-		assert!(locked.is_some());
+		assert_eq!(locked, 1);
 		if allowed {
 			assert_eq!(changed.unwrap().rows_affected(), 1, "{change}");
 		} else {
@@ -500,7 +503,7 @@ async fn a_pooled_connection_never_carries_a_previous_scope(#[future] database: 
 }
 
 /// The row policies take the two ids of a scope on trust. Reaching one Tenant's
-/// Workspace with another Tenant's Registry and budget takes a pair that never opens.
+/// Workspace with another Tenant's Registry takes a pair that never opens.
 #[rstest]
 #[tokio::test]
 async fn a_workspace_scope_names_the_tenant_around_it(#[future] database: DatabaseFixture) {
@@ -734,45 +737,40 @@ async fn an_invitation_and_a_workspace_name_their_tenant(#[future] database: Dat
 	pool.close().await;
 }
 
-/// A model call that began `at`, under a Task of its own that keeps nothing for a judge.
+/// A model call that began `at`, under a Task of its own. `cost` is NULL until its receipt.
 async fn model_call(
 	tx: &mut Transaction,
 	scope: &DatabaseScope,
-	reserved: i64,
-	settled: Option<i64>,
+	cost: Option<i64>,
 	at: DateTime<Utc>,
 ) {
 	let task = seed::task(tx, scope, 1).await.unwrap();
 	query(
 		"INSERT INTO inference_attempts \
-		 (id, workspace_id, tenant_id, task_id, run_id, execution_generation, model, \
-		 request_digest, reserved_nanocredits, settled_nanocredits, settled_at, outcome, created_at) \
-		 VALUES ($1, $2, $3, $1, $1, 1, 'model', repeat('0', 64), $4, $5::bigint, \
-		 CASE WHEN $5 IS NOT NULL THEN $6::timestamptz END, \
-		 CASE WHEN $5 IS NULL THEN 'dispatched' ELSE 'completed' END, $6)",
+		 (id, workspace_id, tenant_id, task_id, run_id, execution_generation, model, purpose, \
+		 payment, request_digest, settled_nanocredits, settled_at, outcome, created_at) \
+		 VALUES ($1, $2, $3, $1, $1, 1, 'model', 'work', 'metered', repeat('0', 64), $4::bigint, \
+		 CASE WHEN $4 IS NOT NULL THEN $5::timestamptz END, \
+		 CASE WHEN $4 IS NULL THEN 'unknown' ELSE 'completed' END, $5)",
 	)
 	.bind(task)
 	.bind(scope.workspace().unwrap())
 	.bind(scope.tenant().unwrap())
-	.bind(reserved)
-	.bind(settled)
+	.bind(cost)
 	.bind(at)
 	.execute(&mut **tx)
 	.await
 	.unwrap();
 }
 
-/// The month of a Tenant is the sum over its Workspaces. A Workspace gets that sum to
-/// check a paid call against, and still no row of its siblings.
+/// The month of a Tenant is the sum over its Workspaces. Whoever is in one of them gets that sum
+/// and still no row of the siblings.
 #[rstest]
-#[case::server("aidash_server")]
-#[case::worker("aidash_worker")]
 #[tokio::test]
 async fn a_month_of_spending_covers_the_tenant_and_shows_no_sibling(
 	#[future] database: DatabaseFixture,
-	#[case] login: &str,
 ) {
-	// Arrange: calls of two Workspaces, some still running, one of last month and one
+	// Arrange: calls of two Workspaces, some without a price, one of last month and one
 	// of another Tenant.
 	let db = database.await;
 	let acme = db.workspace("acme").await;
@@ -781,169 +779,90 @@ async fn a_month_of_spending_covers_the_tenant_and_shows_no_sibling(
 	let start = Utc::now() - Duration::hours(1);
 	let end = start + Duration::days(1);
 	let mut tx = db.begin_fixture().await;
-	for (scope, reserved, settled, at) in [
-		(acme, 1, None, start),
-		(acme, 20, Some(10), start),
-		(lab, 100, None, start),
-		(lab, 2_000, Some(1_000), start),
-		(lab, 10_000, None, start - Duration::microseconds(1)),
-		(lab, 20_000, Some(20_000), end),
-		(globex, 100_000, Some(100_000), start),
+	for (scope, cost, at) in [
+		(acme, None, start),
+		(acme, Some(10), start),
+		(lab, None, start),
+		(lab, Some(1_000), start),
+		(lab, None, start - Duration::microseconds(1)),
+		(lab, Some(20_000), end),
+		(globex, Some(100_000), start),
 	] {
-		model_call(&mut tx, &scope, reserved, settled, at).await;
+		model_call(&mut tx, &scope, cost, at).await;
 	}
 	tx.commit().await.unwrap();
-	let pool = pool_of(&db, login, 2).await;
+	let pool = pool_of(&db, "aidash_server", 2).await;
 
 	// Act + Assert
 	for scope in [acme, lab, DatabaseScope::Tenant(acme.tenant().unwrap())] {
 		let mut tx = pool.begin(&scope).await.unwrap();
-		let spent = tenant_month_spend(&mut tx, start, end).await.unwrap();
+		let spent = tenant_month_spend(&mut *tx, start, end).await.unwrap();
 		assert_eq!(
 			spent,
-			TenantSpending {
-				reserved_nanocredits: 101,
-				settled_nanocredits: 1_010,
-				judge_headroom_nanocredits: 0,
+			Spending {
+				spent_nanocredits: 1_010,
+				unknown_cost_calls: 2,
+				..Default::default()
 			},
 			"{scope:?}"
 		);
 		tx.rollback().await.unwrap();
 	}
-	// The function takes the lock itself, whoever calls it.
 	let mut tx = pool.begin(&acme).await.unwrap();
-	query("SELECT * FROM aidash_tenant_month_spend($1, $2)")
-		.bind(start)
-		.bind(end)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	tenant_month_spend(&mut *tx, start, end).await.unwrap();
 	let own: i64 = query_scalar("SELECT count(*) FROM inference_attempts")
 		.scalar_one(&mut *tx)
 		.await
 		.unwrap();
 	assert_eq!(own, 2);
-	// Until this transaction ends, no other Workspace of the Tenant reserves.
+	// It is only looked at, so nobody waits for whoever changes the Tenant.
 	let mut rival = pool.begin_elsewhere(&lab).await.unwrap();
-	query("SET LOCAL lock_timeout = '50ms'")
-		.execute(&mut *rival)
+	let ids = SortedIds::new([acme.tenant().unwrap()]);
+	lock_rows::<Tenants, Update>(&mut *rival, ids)
 		.await
 		.unwrap();
-	let waited = tenant_month_spend(&mut rival, start, end).await;
-	refused(waited, "55P03", "a second reservation in one Tenant");
+	query("SET LOCAL lock_timeout = '50ms'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tenant_month_spend(&mut *tx, start, end).await.unwrap();
 	rival.rollback().await.unwrap();
 	tx.rollback().await.unwrap();
 	let mut tx = pool.begin(&DatabaseScope::Global).await.unwrap();
-	let unscoped = tenant_month_spend(&mut tx, start, end).await;
+	let unscoped = tenant_month_spend(&mut *tx, start, end).await;
 	refused(unscoped, SCOPE_MISSING, "the spending of no Tenant");
 	tx.rollback().await.unwrap();
-	let mut tx = pool
-		.begin(&DatabaseScope::Tenant(Uuid::new_v4()))
-		.await
-		.unwrap();
-	let gone = tenant_month_spend(&mut tx, start, end).await;
-	assert!(matches!(gone, Err(crate::Error::NotFound(_))), "{gone:?}");
+	pool.close().await;
+
+	// A Worker makes the calls, and has no business with their sum.
+	let pool = pool_of(&db, "aidash_worker", 1).await;
+	let mut tx = pool.begin(&acme).await.unwrap();
+	let denied = tenant_month_spend(&mut *tx, start, end).await;
+	refused(denied, POLICY_REFUSED, "the sum for a Worker");
 	tx.rollback().await.unwrap();
 	pool.close().await;
 }
 
-/// What the open Tasks of a Tenant keep for their Goal judges is out of reach of all its
-/// Workspaces. No Workspace can spend what a sibling needs to have its result judged.
+/// One absurd receipt after another must not keep the Tenant's page from opening.
 #[rstest]
 #[tokio::test]
-async fn an_open_task_keeps_its_judgment_money_from_the_whole_tenant(
-	#[future] database: DatabaseFixture,
-) {
-	// Arrange
+async fn a_sum_too_large_for_its_column_is_the_largest_one(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let acme = db.workspace("acme").await;
-	let lab = db.workspace_in("acme", "lab").await;
-	let idle = db.workspace_in("acme", "idle").await;
-	let globex = db.workspace("globex").await;
-	let pool = pool_of(&db, "aidash_worker", 1).await;
-	// This month is over. All the Tasks are open after it, and still count.
-	let start = Utc::now() - Duration::days(60);
-	let end = start + Duration::days(30);
-
-	for (lab_budget, tasks, calls, kept) in [
-		(
-			None,
-			vec![
-				(acme, "active", 1),
-				(lab, "active", 20),
-				(lab, "waiting_for_human", 300),
-				(lab, "stopped", 4_000),
-				(lab, "failed", 50_000),
-				(globex, "active", 600_000),
-			],
-			vec![],
-			321,
-		),
-		// The judges of a Workspace can't spend more than it may. What its Tasks ask for
-		// beyond that stays with its siblings.
-		(Some(100_i64), vec![], vec![], 101),
-		// What it holds and has paid this month is gone for its judges too, which leaves 15.
-		(
-			Some(100),
-			vec![],
-			vec![
-				(acme, 1_000, None, start),
-				(lab, 60, None, start),
-				(lab, 50, Some(25), start),
-				(lab, 10_000, None, start - Duration::microseconds(1)),
-			],
-			16,
-		),
-		// A call may cost more than it held, and more than the budget.
-		(Some(100), vec![], vec![(lab, 10, Some(90), start)], 1),
-		(None, vec![], vec![], 321),
-		// Too much for one sum. It fills the budget and does not stop the Tenant's calls
-		// with an error.
-		(
-			None,
-			vec![(acme, "active", i64::MAX), (lab, "active", i64::MAX)],
-			vec![],
-			i64::MAX,
-		),
-	] {
-		let mut tx = db.begin_fixture().await;
-		// `idle` may spend a lot. It has no Task, so it keeps nothing.
-		for (scope, budget) in [(lab, lab_budget), (idle, Some(7_000_000))] {
-			query("UPDATE workspaces SET monthly_budget_nanocredits = $2 WHERE id = $1")
-				.bind(scope.workspace().unwrap())
-				.bind(budget)
-				.execute(&mut *tx)
-				.await
-				.unwrap();
-		}
-		for (scope, status, headroom) in tasks {
-			let task = seed::task(&mut tx, &scope, 1).await.unwrap();
-			// Named here for the same reason as in `seed::task`.
-			let table = "tasks";
-			query(&format!(
-				"UPDATE {table} SET status = $2, judge_headroom_nanocredits = $3, \
-				 ended_at = CASE WHEN $2 IN ('stopped', 'failed') THEN now() END WHERE id = $1"
-			))
-			.bind(task)
-			.bind(status)
-			.bind(headroom)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
-		}
-		for (scope, reserved, settled, at) in calls {
-			model_call(&mut tx, &scope, reserved, settled, at).await;
-		}
-		tx.commit().await.unwrap();
-
-		// Act
-		let mut tx = pool.begin(&acme).await.unwrap();
-		let spent = tenant_month_spend(&mut tx, start, end).await.unwrap();
-		tx.rollback().await.unwrap();
-
-		// Assert
-		assert_eq!(spent.judge_headroom_nanocredits, kept);
+	let start = Utc::now() - Duration::hours(1);
+	let end = start + Duration::days(1);
+	let mut tx = db.begin_fixture().await;
+	for _ in 0..2 {
+		model_call(&mut tx, &acme, Some(i64::MAX), start).await;
 	}
+	tx.commit().await.unwrap();
+	let pool = pool_of(&db, "aidash_server", 1).await;
+
+	let mut tx = pool.begin(&acme).await.unwrap();
+	let spent = tenant_month_spend(&mut *tx, start, end).await.unwrap();
+	tx.rollback().await.unwrap();
+
+	assert_eq!(spent.spent_nanocredits, i64::MAX);
 	pool.close().await;
 }
 
@@ -977,7 +896,7 @@ async fn a_month_of_spending_covers_the_turns_of_the_configurator(
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-		for (sequence, reserved, settled, at) in [
+		for (sequence, unknown, spent, at) in [
 			(0_i64, 7_i64, 0_i64, start),
 			(1, 0, 30, start),
 			(2, 500, 500, start - Duration::microseconds(1)),
@@ -985,34 +904,40 @@ async fn a_month_of_spending_covers_the_turns_of_the_configurator(
 		] {
 			query(
 				"INSERT INTO configurator_messages (id, tenant_id, session_id, sequence, \
-				 author_kind, body, reserved_nanocredits, settled_nanocredits, input_tokens, \
-				 output_tokens, created_at) \
-				 VALUES ($1, $2, $3, $4, 'configurator', '', $5, $6, 0, 0, $7)",
+				 author_kind, body, unknown_cost_calls, spent_nanocredits, included_calls, \
+				 input_tokens, output_tokens, created_at) \
+				 VALUES ($1, $2, $3, $4, 'configurator', '', $5, $6, 1, 2, 3, $7)",
 			)
 			.bind(Uuid::new_v4())
 			.bind(tenant)
 			.bind(session)
 			.bind(sequence)
-			.bind(reserved)
-			.bind(settled)
+			.bind(unknown)
+			.bind(spent)
 			.bind(at)
 			.execute(&mut *tx)
 			.await
 			.unwrap();
 		}
 	}
-	model_call(&mut tx, &acme, 1, Some(200), start).await;
+	model_call(&mut tx, &acme, Some(200), start).await;
 	tx.commit().await.unwrap();
 	let pool = pool_of(&db, "aidash_server", 1).await;
 
 	// Act + Assert
-	for (scope, settled) in [(DatabaseScope::Tenant(empty), 30), (acme, 230)] {
+	for (scope, spent_nanocredits) in [(DatabaseScope::Tenant(empty), 30), (acme, 230)] {
 		let mut tx = pool.begin(&scope).await.unwrap();
-		let spent = tenant_month_spend(&mut tx, start, end).await.unwrap();
+		let spent = tenant_month_spend(&mut *tx, start, end).await.unwrap();
 		tx.rollback().await.unwrap();
 		assert_eq!(
-			(spent.reserved_nanocredits, spent.settled_nanocredits),
-			(7, settled),
+			spent,
+			Spending {
+				spent_nanocredits,
+				unknown_cost_calls: 7,
+				included_calls: 2,
+				input_tokens: 4,
+				output_tokens: 6,
+			},
 			"{scope:?}"
 		);
 	}

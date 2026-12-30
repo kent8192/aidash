@@ -86,28 +86,27 @@ async fn a_patch_changes_what_it_names_and_only_an_administrator_sends_one() {
 		let names = ["owner", "reader"];
 		let [owner, reader] = Browser::some(&mut store, &people, outside, names).await;
 		let (tenant, ws) = owner.tenant(outside).await;
-		let budget = "monthly_budget_nanocredits";
+		let learns = "dreaming_enabled";
+		let before = owner.get(outside, &ws).await;
+		let settings = json!({"label": "Book club", learns: before[learns] != true});
+		let changed = owner.json(outside, "PATCH", &ws, settings).await;
+		assert_eq!(changed["label"], "Book club");
+		assert_ne!(changed[learns], before[learns]);
 		for path in [&tenant, &ws] {
-			let settings = json!({"label": "Book club", budget: 120});
-			let changed = owner.json(outside, "PATCH", path, settings).await;
-			assert_eq!(
-				(&changed["label"], &changed[budget]),
-				(&json!("Book club"), &json!(120))
-			);
-			let named = owner
-				.json(outside, "PATCH", path, json!({"label": "Reading group"}))
-				.await;
-			assert_eq!(named[budget], 120, "an absent property stays");
-			let freed = owner
-				.json(outside, "PATCH", path, json!({budget: null}))
-				.await;
-			assert_eq!(freed[budget], Value::Null);
-			assert_eq!(freed["label"], "Reading group");
-			for wrong in [json!({"label": null}), json!({"name": "x"})] {
+			let settings = json!({"label": "Reading group"});
+			let named = owner.json(outside, "PATCH", path, settings).await;
+			assert_eq!(named["label"], "Reading group");
+			for wrong in [
+				json!({"label": null}),
+				json!({"name": "x"}),
+				json!({"monthly_budget_nanocredits": 120}),
+			] {
 				let refused = owner.refused(outside, "PATCH", path, wrong).await;
 				assert_eq!(refused, 400);
 			}
 		}
+		let kept = owner.get(outside, &ws).await;
+		assert_eq!(kept[learns], changed[learns], "an absent property stays");
 		let invite = json!({
 			"role": "member", "workspace_ids": [], "history_disclosure_accepted": true,
 		});

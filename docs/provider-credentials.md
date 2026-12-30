@@ -140,8 +140,9 @@ A Deployment can lend every Tenant Configurator a model on any Offering:
 Set both in the server's Secret or neither. The server refuses to start on wrong
 values. This model comes first in the Configurator and takes over a turn whose own
 engine has lost its Plan, account or Connection before it answered. No Workspace,
-Task or Run can use it. The Deployment pays for these calls and no Tenant Budget
-counts them, so put a spending limit on the key itself.
+Task or Run can use it. The Deployment pays for these calls, and they add
+no cost to the Tenant's Configurator turn. Set a spending limit in the provider
+account.
 
 ## Provider Authorization
 

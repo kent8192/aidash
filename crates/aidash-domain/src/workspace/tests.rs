@@ -55,22 +55,10 @@ fn administrators_make_and_set_workspaces_without_being_in_them(
 	assert_eq!(because(workspace.rename(by, "Team", NOW)), refusal);
 	assert_eq!(because(workspace.set_dreaming(by, true, NOW)), refusal);
 	assert_eq!(
-		because(workspace.set_monthly_budget(by, Some(5), NOW)),
-		refusal
-	);
-	assert_eq!(
 		because(workspace.set_access_mode(by, None, WorkspaceAccessMode::Restricted, NOW)),
 		refusal
 	);
-	let done = refusal.is_none();
-	assert_eq!(
-		(
-			workspace.dreaming_enabled,
-			workspace.monthly_budget_nanocredits
-		),
-		(done, done.then_some(5))
-	);
-	assert!(workspace.set_monthly_budget(by, Some(-1), NOW).is_err());
+	assert_eq!(workspace.dreaming_enabled, refusal.is_none());
 }
 
 /// Whichever mode it has, a Workspace of a Personal Tenant is its person's alone.

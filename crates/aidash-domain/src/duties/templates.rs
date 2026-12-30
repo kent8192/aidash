@@ -120,7 +120,7 @@ fn instruction_valid(text: &str) -> bool {
 }
 
 impl Template {
-	/// No Requester, credentials, private input, spending limit or local ids travel.
+	/// No Requester, credentials, private input or local ids travel.
 	pub fn from_duty(definition: &Definition, instruction: String) -> Result<Self> {
 		let template = Self {
 			title: definition.title.clone(),
@@ -158,7 +158,6 @@ impl Template {
 			filter_script_tool_id: bindings.filter_script_tool_id,
 			coalesce_by_key: false,
 			initial_participants: super::initial_participants(),
-			budget_limit_nanocredits: None,
 		};
 		definition.validate(now)?;
 		Ok(definition)

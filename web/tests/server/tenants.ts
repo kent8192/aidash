@@ -1,7 +1,6 @@
 /** Tenants with their people, and the Workspaces inside them. */
 import type * as Api from "../../src/api/types.ts";
 import * as data from "../workspace-data.ts";
-import { wakeParked } from "./budgets.ts";
 import {
   asAdministrator,
   asOwner,
@@ -39,17 +38,19 @@ const summary = (
 ): Api.TenantSummary => ({ ...row, role: found(roleIn(world, row.id, me)) });
 
 /** What all Workspaces of a Tenant spent together. */
-function spent(world: World, { id, ...row }: TenantRow): Api.TenantUsage {
+function spent(world: World, { id }: TenantRow): Api.TenantUsage {
   const usages = world.workspaces
     .filter(({ tenant_id }) => tenant_id === id)
     .map((workspace) => world.shelves[workspace.id].usage);
-  const sum = (part: "reserved_nanocredits" | "spent_nanocredits") =>
+  const sum = (part: keyof Api.Spending) =>
     usages.reduce((total, usage) => total + usage.workspace[part], 0);
   return {
     month: "2026-12",
-    budget_nanocredits: row.monthly_budget_nanocredits,
-    reserved_nanocredits: sum("reserved_nanocredits"),
-    settled_nanocredits: sum("spent_nanocredits"),
+    spent_nanocredits: sum("spent_nanocredits"),
+    unknown_cost_calls: sum("unknown_cost_calls"),
+    included_calls: sum("included_calls"),
+    input_tokens: sum("input_tokens"),
+    output_tokens: sum("output_tokens"),
   };
 }
 function addWorkspace(
@@ -100,14 +101,13 @@ export const tenantRoutes: Routes = {
       .map((row) => summary(world, row, me)),
   "POST /api/tenants": (call) => {
     const { world, me, body } = call;
-    const { label, slug, monthly_budget_nanocredits } = body as Api.NewTenant;
+    const { label, slug } = body as Api.NewTenant;
     const at = stamp(world);
     const row = data.tenant({
       id: newId(world),
       slug: slug ?? slugOf(label),
       label,
       owner_identity_id: me,
-      monthly_budget_nanocredits: monthly_budget_nanocredits ?? null,
       created_at: at,
       updated_at: at,
     });
@@ -130,7 +130,6 @@ export const tenantRoutes: Routes = {
   [`PATCH ${tenant}`]: (call) => {
     const { tenant } = asAdministrator(call);
     Object.assign(tenant, call.body, { updated_at: stamp(call.world) });
-    wakeParked(call.world, tenant.id);
     return summary(call.world, tenant, call.me);
   },
   [`DELETE ${tenant}`]: (call) => {
@@ -244,7 +243,7 @@ export const tenantRoutes: Routes = {
   },
   [`GET ${ws}`]: (call) => shown(call.world, seen(call).workspace, call.me),
   [`PATCH ${ws}`]: (call) => {
-    const { workspace, role, tenant } = seen(call);
+    const { workspace, role } = seen(call);
     if (role === "member") refuse(403, "administrator_only");
     const { history_disclosure_accepted, ...patch } =
       call.body as Api.WorkspacePatch;
@@ -254,7 +253,6 @@ export const tenantRoutes: Routes = {
       disclosed({ history_disclosure_accepted });
     }
     Object.assign(workspace, patch, { updated_at: stamp(call.world) });
-    wakeParked(call.world, tenant.id);
     return shown(call.world, workspace, call.me);
   },
   [`DELETE ${ws}`]: (call) => {
@@ -301,16 +299,7 @@ export const tenantRoutes: Routes = {
     if (!isMember(call.world, workspace, call.me)) shelf.joined.push(call.me);
     return shown(call.world, workspace, call.me);
   },
-  [`GET ${ws}/usage`]: (call) => {
-    const { workspace, shelf } = here(call);
-    return {
-      ...shelf.usage,
-      workspace: {
-        ...shelf.usage.workspace,
-        limit_nanocredits: workspace.monthly_budget_nanocredits,
-      },
-    } satisfies Api.Usage;
-  },
+  [`GET ${ws}/usage`]: (call) => here(call).shelf.usage satisfies Api.Usage,
   [`GET ${tenant}/billing`]: (call) =>
     // The community server has no such route.
     inTenant(call).registry.billing ?? refuse(404, "NOT_FOUND"),

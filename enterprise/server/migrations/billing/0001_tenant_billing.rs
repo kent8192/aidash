@@ -10,7 +10,6 @@ pub(super) fn migration() -> Migration {
 		.add_dependency("workspaces", "0002_workspaces")
 		.database_only(true)
 		.atomic(true)
-		// `monthly_cap_nanocredits` belongs to the plan. An Owner's own Budget is on the Tenant.
 		.add_operation(Operation::CreateTable {
 			name: "tenant_billing".into(),
 			columns: vec![
@@ -22,8 +21,6 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("subscription_slots", FieldType::Integer).with_not_null(false),
 				ColumnDefinition::new("status", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("grace_ends_at", FieldType::TimestampTz).with_not_null(false),
-				ColumnDefinition::new("monthly_cap_nanocredits", FieldType::BigInteger)
-					.with_not_null(false),
 				ColumnDefinition::new("portal_url", FieldType::Text).with_not_null(false),
 			],
 			constraints: vec![
@@ -38,11 +35,11 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Check {
 					name: "tenant_billing_limits".into(),
-					expression: "slot_limit BETWEEN 1 AND 65535 AND subscription_slots BETWEEN 1 AND 65535 AND monthly_cap_nanocredits >= 0".into(),
+					expression: "slot_limit BETWEEN 1 AND 65535 AND subscription_slots BETWEEN 1 AND 65535".into(),
 				},
 				Constraint::Check {
 					name: "tenant_billing_subscription".into(),
-					expression: "(plan IS NULL) = (status IS NULL) AND (plan IS NULL) = (subscription_slots IS NULL) AND plan <> '' AND status IN ('active', 'past_due', 'suspended', 'canceled') AND (status IS NOT DISTINCT FROM 'past_due') = (grace_ends_at IS NOT NULL) AND (plan IS NOT NULL OR num_nonnulls(monthly_cap_nanocredits, portal_url) = 0)".into(),
+					expression: "(plan IS NULL) = (status IS NULL) AND (plan IS NULL) = (subscription_slots IS NULL) AND plan <> '' AND status IN ('active', 'past_due', 'suspended', 'canceled') AND (status IS NOT DISTINCT FROM 'past_due') = (grace_ends_at IS NOT NULL) AND (plan IS NOT NULL OR portal_url IS NULL)".into(),
 				},
 				Constraint::Check {
 					name: "tenant_billing_portal".into(),

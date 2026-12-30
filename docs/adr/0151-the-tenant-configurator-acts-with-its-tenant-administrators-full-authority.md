@@ -1,5 +1,7 @@
 # The Tenant Configurator acts with its Tenant Administrator's full authority
 
+Amended by [the 2026-12-30 amendment to ADR 0143](0143-the-only-brakes-on-agents-are-authority-consent-budgets-and-peoples-approvals.md#amendment-2026-12-30). Money Budgets are retired, so the Tenant Configurator no longer creates or raises them.
+
 Decided on 2026-11-26 in the Tenant Configurator grilling (Issues #1154 and #1155). A Tenant Administrator should be able to say what they want in plain words and have an Agent configure the Tenant to fit, without learning where each setting lives. ADR 0143's fourth brake keeps every Agent away from approvals, policy, groups, invitations, Approval Modes and Rules, Instructions and Budget raises, even when its root person is a Tenant Administrator, so no Agent could do this work.
 
 ## Decisions

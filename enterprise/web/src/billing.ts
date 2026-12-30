@@ -14,7 +14,6 @@ export type TenantBilling = {
   status: string;
   /** How many Runs the plan lets work at once, in all Workspaces together. */
   slots: number;
-  monthly_budget_nanocredits: number | null;
   /** Where the payment is managed; only an Owner gets it. */
   portal_url: string | null;
   /** Who can put the payment in order. */

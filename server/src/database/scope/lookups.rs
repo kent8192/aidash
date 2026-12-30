@@ -5,14 +5,11 @@
 //! `execution/0004`. It reads across Tenants for the length of one query, returns
 //! only the rows of its argument and leaves the caller's scope as it was, so no
 //! request ever holds the system scope itself.
-use super::DatabaseScope;
 use crate::{
-	Error, Result,
-	database::{
-		lock_order::{self, Tenants, Update},
-		native::{Transaction, query_as, query_scalar},
-	},
+	Result,
+	database::native::{query_as, query_scalar},
 };
+use aidash_application::coordination::Spending;
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use uuid::Uuid;
@@ -27,7 +24,6 @@ pub struct IdentityTenant {
 	/// `personal` or `shared`.
 	pub kind: String,
 	pub owner_identity_id: Uuid,
-	pub monthly_budget_nanocredits: Option<i64>,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 	/// `owner`, `admin` or `member`.
@@ -40,7 +36,6 @@ crate::native_record!(IdentityTenant {
 	label,
 	kind,
 	owner_identity_id,
-	monthly_budget_nanocredits,
 	created_at,
 	updated_at,
 	role,
@@ -54,7 +49,7 @@ pub async fn identity_tenants(
 	person: Uuid,
 ) -> Result<Vec<IdentityTenant>> {
 	query_as(
-		"SELECT id, slug, label, kind, owner_identity_id, monthly_budget_nanocredits, \
+		"SELECT id, slug, label, kind, owner_identity_id, \
 		 created_at, updated_at, role, joined_at FROM public.aidash_identity_tenants($1)",
 	)
 	.bind(person)
@@ -73,7 +68,6 @@ pub struct TenantWorkspace {
 	pub access_mode: String,
 	pub created_by: Uuid,
 	pub dreaming_enabled: bool,
-	pub monthly_budget_nanocredits: Option<i64>,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 	/// Whether the person may open it. An Owner or Administrator also sees the
@@ -88,7 +82,6 @@ crate::native_record!(TenantWorkspace {
 	access_mode,
 	created_by,
 	dreaming_enabled,
-	monthly_budget_nanocredits,
 	created_at,
 	updated_at,
 	is_member,
@@ -102,7 +95,7 @@ pub async fn tenant_workspaces(
 ) -> Result<Vec<TenantWorkspace>> {
 	query_as(
 		"SELECT id, tenant_id, slug, label, access_mode, created_by, dreaming_enabled, \
-		 monthly_budget_nanocredits, created_at, updated_at, is_member \
+		 created_at, updated_at, is_member \
 		 FROM public.aidash_tenant_workspaces($1)",
 	)
 	.bind(person)
@@ -124,7 +117,7 @@ pub async fn invitation_tenant(
 }
 
 /// The Tenant around `workspace`, for a caller that was given only the Workspace
-/// and has to build its [scope](DatabaseScope::Workspace). It works in any scope
+/// and has to build its [scope](super::DatabaseScope::Workspace). It works in any scope
 /// and says nothing about who may enter.
 pub async fn workspace_tenant(
 	tx: &mut dyn TransactionExecutor,
@@ -136,53 +129,23 @@ pub async fn workspace_tenant(
 		.await
 }
 
-/// What counts against a Tenant's budget, in nanocredits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TenantSpending {
-	/// Held by calls that have not reported their cost.
-	pub reserved_nanocredits: i64,
-	pub settled_nanocredits: i64,
-	/// Kept for the Goal judges of the Tenant's open Tasks, for each Workspace up to what
-	/// is left of its own budget. Only a judge may spend it.
-	pub judge_headroom_nanocredits: i64,
-}
-crate::native_record!(TenantSpending {
-	reserved_nanocredits,
-	settled_nanocredits,
-	judge_headroom_nanocredits,
+crate::native_record!(Spending {
+	spent_nanocredits,
+	unknown_cost_calls,
+	included_calls,
+	input_tokens,
+	output_tokens,
 });
 
-/// What all Workspaces of the scope's Tenant spend: the model calls that began from
-/// `start` until before `end`, and what the Tasks open now keep for their Goal judges.
-///
-/// The Tenant's row stays locked until the transaction ends, so a reservation that
-/// follows in the same transaction is counted by the next caller. It is the first
-/// lock of such a transaction: a Workspace and its rows come after it.
+/// What the model calls of the scope's Tenant cost together, over all of its Workspaces and its
+/// Configurator: those that began from `start` until before `end`.
 pub async fn tenant_month_spend(
-	tx: &mut Transaction,
-	start: DateTime<Utc>,
-	end: DateTime<Utc>,
-) -> Result<TenantSpending> {
-	let tenant = tx.scope().and_then(DatabaseScope::tenant);
-	if let Some(tenant) = tenant
-		&& lock_order::lock_one_held::<Tenants, Update>(tx, tenant)
-			.await?
-			.is_none()
-	{
-		return Err(Error::NotFound("Tenant".into()));
-	}
-	sum_month(&mut **tx, start, end).await
-}
-
-/// The sums of [`tenant_month_spend`], for a transaction that has just locked the
-/// Tenant's row itself.
-pub(crate) async fn sum_month(
 	tx: &mut dyn TransactionExecutor,
 	start: DateTime<Utc>,
 	end: DateTime<Utc>,
-) -> Result<TenantSpending> {
+) -> Result<Spending> {
 	query_as(
-		"SELECT reserved_nanocredits, settled_nanocredits, judge_headroom_nanocredits \
+		"SELECT spent_nanocredits, unknown_cost_calls, included_calls, input_tokens, output_tokens \
 		 FROM public.aidash_tenant_month_spend($1, $2)",
 	)
 	.bind(start)

@@ -83,7 +83,7 @@ CREATE TRIGGER inference_attempts_settle_once BEFORE UPDATE ON public.inference_
            (to_jsonb(OLD) - ARRAY['settled_nanocredits', 'input_tokens', 'output_tokens', 'cache_read_tokens',
                                   'outcome', 'settled_at'])
     )
-    EXECUTE FUNCTION public.aidash_refuse_change('a paid attempt settles once, under its own reservation');
+    EXECUTE FUNCTION public.aidash_refuse_change('a model call settles once, under the attempt that made it');
 
 -- FOR SHARE makes a takeover of the Run wait for this grant, and so revoke it.
 CREATE FUNCTION public.aidash_admit_egress_grant() RETURNS trigger

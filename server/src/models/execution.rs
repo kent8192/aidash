@@ -22,10 +22,6 @@ pub struct Tasks {
 	pub initial_participants: i32,
 	#[field]
 	pub max_concurrency: i32,
-	#[field(null = true)]
-	pub budget_limit_nanocredits: Option<i64>,
-	#[field]
-	pub judge_headroom_nanocredits: i64,
 	#[field]
 	pub max_judgment_attempts: i32,
 	#[field]
@@ -404,16 +400,16 @@ pub struct InferenceAttempts {
 	pub run_id: Uuid,
 	#[field]
 	pub execution_generation: i64,
-	#[field]
-	pub is_judge: bool,
+	#[field(field_type = "text")]
+	pub purpose: String,
+	#[field(field_type = "text")]
+	pub payment: String,
 	#[field(field_type = "text")]
 	pub model: String,
 	#[field(null = true)]
 	pub connection_id: Option<Uuid>,
 	#[field(field_type = "text")]
 	pub request_digest: String,
-	#[field]
-	pub reserved_nanocredits: i64,
 	#[field(null = true)]
 	pub settled_nanocredits: Option<i64>,
 	#[field(null = true)]

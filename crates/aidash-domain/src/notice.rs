@@ -1,6 +1,6 @@
 //! What a Run is told, and what is enforced whether or not it reads anything (ADR 0290).
 //!
-//! A stop, lost access and an exhausted Budget take effect at once, in the runtime, at the Egress
+//! A stop and lost access take effect at once, in the runtime, at the Egress
 //! gateway and at every commit. Everything else waits for the next turn and is shown there as a
 //! message of its own: what a tool returned stays what the tool returned.
 use crate::ids::{MessageId, NoticeId, RunId, TaskId, WorkspaceId};
@@ -21,7 +21,6 @@ text_enum! {
 	pub enum Interrupt {
 		Stopped => "stopped",
 		AccessLost => "access_lost",
-		BudgetExhausted => "budget_exhausted",
 	}
 }
 

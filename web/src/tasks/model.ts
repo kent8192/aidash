@@ -9,7 +9,6 @@ import type {
   TaskStatus,
   Workspace,
 } from "../api/types.ts";
-import { parseCredits } from "../format.ts";
 import type { StatusTone } from "../ui.tsx";
 import { answersFor } from "../workspaces/model.ts";
 
@@ -89,7 +88,6 @@ export function newTask(
 ): NewTask {
   const value = (name: string) => String(form.get(name) ?? "").trim();
   const title = value("title");
-  const limit = parseCredits(value("limit"));
   const { input_file_ids } = picked;
   const agents = picked.agents.map(({ id, version }) => ({
     agent_id: id,
@@ -103,7 +101,6 @@ export function newTask(
       Number(value("judgment_attempts")) || DEFAULT_JUDGMENT_ATTEMPTS,
     ...(title && { title }),
     ...(agents.length > 0 && { agents }),
-    ...(limit !== null && { budget_limit_nanocredits: limit }),
     ...(input_file_ids.length > 0 && { input_file_ids }),
   };
 }

@@ -4,7 +4,6 @@ import { api } from "../api/client";
 import { queries } from "../api/queries";
 import type { DutyDefinition } from "../api/types";
 import timeZoneList from "./setting-time-zones.txt?raw";
-import { CreditsField } from "../components/credits-field";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
 import { JsonField } from "../components/json-field";
 import {
@@ -75,8 +74,6 @@ const text = localized(
     noScripts: "No Script tools are registered in the Tenant Registry yet.",
     coalesceHint:
       "Retains only the newest pending update per key while busy. Full event history is still preserved.",
-    limitHint:
-      "Optional per-Task credit cap. Workspace and Tenant Budgets always apply.",
     save: "Save draft",
   },
   {
@@ -116,8 +113,6 @@ const text = localized(
     noScripts: "テナントレジストリにスクリプトツールが登録されていません。",
     coalesceHint:
       "混雑時にキーごとの最新イベントのみを配信対象にします。全イベント履歴は保持されます。",
-    limitHint:
-      "任意。ワークスペースおよびテナントの月間予算は常に適用されます。",
     save: "下書きを保存",
   },
 );
@@ -207,7 +202,6 @@ export function DutyDialog({ close }: { close: () => void }) {
           </Group>
         )}
         <ScaleFields />
-        <CreditsField name="limit" label={words.limit} hint={copy.limitHint} />
         <FormFooter
           label={copy.save}
           pending={create.isPending}

@@ -5,7 +5,7 @@ use crate::{
 };
 use aidash_domain::{
 	RunPhase,
-	budgets::{NewReservation, Purpose},
+	budgets::{Charge, NewReservation, Payment, Purpose},
 	consent::AdvanceGrant,
 	duties::{Definition, Delivery, EventInput},
 	external_operations::{Dispatch, Receipt, ReceiptCheck, ReceiptOutcome},
@@ -183,7 +183,7 @@ fn a_person_cannot_release_an_unknown_operation_or_answer_another_dispatch_with_
 				authority: auth,
 				purpose: Purpose::Participant,
 				request_digest: aidash_domain::registry::digest(&action.payload.arguments),
-				estimate_nanocredits: 100,
+				payment: Payment::Metered,
 			},
 			NOW,
 		)
@@ -205,7 +205,7 @@ fn a_person_cannot_release_an_unknown_operation_or_answer_another_dispatch_with_
 	let same = state.reserve_external(peer, action.clone(), NOW).unwrap();
 	assert_eq!(same.id, op.id);
 	assert_eq!(same.attempt_id, Some(attempt_id));
-	assert_eq!(state.spending(NOW).reserved_nanocredits, 100);
+	assert_eq!(state.reservations[&attempt_id].charge(), Charge::Pending);
 	assert_eq!(same.state, OperationState::DispatchedOutcomeUnknown);
 	assert_eq!(same.reports.len(), 1);
 	let task = &state.tasks[&auth.task_id];
@@ -247,7 +247,7 @@ fn a_person_cannot_release_an_unknown_operation_or_answer_another_dispatch_with_
 		state.tasks[&auth.task_id].runs[&auth.run_id].phase,
 		RunPhase::Ready
 	);
-	assert!(state.settle(attempt_id, 65, NOW).unwrap());
+	assert!(state.settle(attempt_id, Some(65), NOW).unwrap());
 	let late = service_receipt(first, ReceiptOutcome::Succeeded);
 	assert_eq!(
 		state
@@ -255,9 +255,8 @@ fn a_person_cannot_release_an_unknown_operation_or_answer_another_dispatch_with_
 			.unwrap(),
 		Settlement::Repeated
 	);
-	assert!(!state.settle(attempt_id, 65, NOW).unwrap());
-	assert_eq!(state.spending(NOW).settled_nanocredits, 65);
-	assert_eq!(state.spending(NOW).reserved_nanocredits, 0);
+	assert!(!state.settle(attempt_id, Some(65), NOW).unwrap());
+	assert_eq!(state.spending(NOW).spent_nanocredits, 65);
 	state
 		.answer_operation(
 			owner,

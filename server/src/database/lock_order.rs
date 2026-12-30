@@ -165,34 +165,7 @@ pub(crate) struct LockProof<'tx, E, M> {
 	kind: PhantomData<&'tx (E, M)>,
 }
 
-/// Owned handle for a verified row lock carried across mutable `Lease` borrows.
-/// Still bound at runtime to the owning physical transaction, entity ID,
-/// savepoint mark, and PostgreSQL lock-mode lattice.
-pub(crate) struct HeldProof<E, M> {
-	owner: u64,
-	id: Uuid,
-	mark: SavepointMark,
-	kind: PhantomData<(E, M)>,
-}
-
 impl<E: Entity, M: Mode> LockProof<'_, E, M> {
-	pub fn id(&self) -> Uuid {
-		self.id
-	}
-	pub fn into_held(self) -> HeldProof<E, M> {
-		HeldProof {
-			owner: self.owner,
-			id: self.id,
-			mark: self.mark,
-			kind: PhantomData,
-		}
-	}
-	pub fn require<N: Mode>(&self, tx: &mut Transaction, id: Uuid) -> Result<()> {
-		require_proof::<E, M, N>(tx, self.owner, self.id, &self.mark, id)
-	}
-}
-
-impl<E: Entity, M: Mode> HeldProof<E, M> {
 	pub fn id(&self) -> Uuid {
 		self.id
 	}
@@ -369,19 +342,6 @@ pub(crate) async fn lock_rows<'tx, E: Entity, M: Mode>(
 	ids: SortedIds<Uuid>,
 ) -> Result<Vec<LockProof<'tx, E, M>>> {
 	acquire(tx, ids, None).await
-}
-
-/// Lock one entity row inside a transaction and return an owned proof handle.
-pub(crate) async fn lock_one_held<E: Entity, M: Mode>(
-	tx: &mut Transaction,
-	id: Uuid,
-) -> Result<Option<HeldProof<E, M>>> {
-	let ids: SortedIds<Uuid> = [id].into_iter().collect();
-	Ok(acquire::<E, M>(tx.as_mut(), ids, None)
-		.await?
-		.into_iter()
-		.next()
-		.map(LockProof::into_held))
 }
 
 impl<'tx, R: Level> LockedTx<'tx, R> {

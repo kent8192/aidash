@@ -16,7 +16,6 @@ export function useTenantUpdate(tenant: TenantSummary) {
       client.setQueryData(queries.tenants().queryKey, (known) =>
         known?.map((entry) => (entry.id === updated.id ? updated : entry)),
       );
-      // A new Budget also changes what is left of it.
       void client.invalidateQueries(queries.tenant(tenant.id));
       toast.success(copy.saved);
     },

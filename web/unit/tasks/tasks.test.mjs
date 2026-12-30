@@ -67,7 +67,6 @@ test("a Task takes its scale, limits, files and Agents from the form", () => {
     participants: "300",
     concurrency: "1024",
     judgment_attempts: "9",
-    limit: "2.5",
   });
   const picked = {
     input_file_ids: [uuid(600)],
@@ -80,7 +79,6 @@ test("a Task takes its scale, limits, files and Agents from the form", () => {
     max_concurrency: 1024,
     max_judgment_attempts: 9,
     agents: [{ agent_id: agent().id, agent_version: "4" }],
-    budget_limit_nanocredits: 2_500_000_000,
     input_file_ids: [uuid(600)],
   });
 });

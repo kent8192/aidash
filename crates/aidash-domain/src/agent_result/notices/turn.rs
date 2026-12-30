@@ -28,9 +28,6 @@ impl Notify for NoticeKind {
 					Interrupt::AccessLost => statement!(
 						"This Run lost its access to the Workspace. It takes no further step."
 					),
-					Interrupt::BudgetExhausted => statement!(
-						"The Budget of the Task or of its Workspace is used up. Nothing that costs money starts until there is room again."
-					),
 				},
 			),
 			Self::Mention {

@@ -8,7 +8,7 @@ use aidash_application::{
 	plugins::{Caller, PluginRepository},
 	ports::{NoProgress, WorkspaceRepository},
 	provider_access::{Access, Context, CredentialAccess, KeylessAccess, ProviderAccess, Source},
-	registry::{Payer, Subscription, TenantModel, estimate},
+	registry::{Payer, Subscription, TenantModel},
 };
 use aidash_domain::{
 	AgentEngine, ForbiddenReason, RunKind, TaskRun,
@@ -372,7 +372,6 @@ impl aidash_harness::Runtime for Runtime {
 			tools,
 			input_format: InputFormat::for_model(&model.definition),
 			max_output_tokens: model.definition.provider_max_output_tokens,
-			estimate_nanocredits: estimate(&model.definition),
 		})
 	}
 	async fn invoke(&self, outside: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {

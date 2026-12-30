@@ -1,4 +1,4 @@
-//! Reserve before dispatch. Settle under the original attempt even when a
+//! Write each call down before dispatch. Settle under the original attempt even when a
 //! different generation owns the Run by the time the response arrives.
 use super::*;
 use crate::dispatch;
@@ -38,15 +38,6 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				})
 				.await;
 			let request = match request {
-				Err(Error::BudgetExhausted { .. }) => {
-					let amount = binding.estimate_nanocredits;
-					self.repository
-						.transact(outside, auth.workspace_id, move |state, now| {
-							state.wait_budget(auth, amount, now)
-						})
-						.await?;
-					return Ok(Action::Released);
-				}
 				Err(error) if dispatch::is_out_of_calls(&error) => {
 					self.repository
 						.transact(outside, auth.workspace_id, move |state, now| {
@@ -91,7 +82,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 						}
 						Err(error) => {
 							// Nothing answers a lost call later, so the Run asks again
-							// while the reservation of this one stays outstanding.
+							// while this attempt stays open for a late receipt.
 							Progress::retry(state, auth, id)?;
 							let is_paid = state.reservations.get(&id).is_some_and(|reservation| {
 								reservation.state == ReservationState::Completed

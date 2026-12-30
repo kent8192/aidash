@@ -19,12 +19,16 @@ import type {
 } from "../api/types";
 import { Choice } from "../components/choice";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
-import { Hint, Notice } from "../components/patterns";
+import { Hint, Notice, Sentences } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { AgentSignIn } from "../connections/agent-sign-in";
 import { signInCopy } from "../connections/copy";
-import { newModel, workingConnections } from "../connections/model";
+import {
+  newModel,
+  providerLimitNote,
+  workingConnections,
+} from "../connections/model";
 import { ModelFields } from "../connections/model-dialog";
 import { ProviderMark } from "../connections/provider-mark";
 import { SecretForm } from "../connections/secret-form";
@@ -233,6 +237,7 @@ function SignInStep({
 
 function KeyForm({ ready }: { ready: () => void }) {
   const copy = useCopy(text);
+  const limitNote = useCopy(providerLimitNote);
   const client = useQueryClient();
   const { tenant } = useTenant();
   const id = useId();
@@ -313,7 +318,7 @@ function KeyForm({ ready }: { ready: () => void }) {
         ) : (
           <Field
             label={copy.apiKey(provider.name)}
-            hint={copy.keyHelp(provider.host)}
+            hint={<Sentences of={[copy.keyHelp(provider.host), limitNote]} />}
           >
             <Input
               name="credential"

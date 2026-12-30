@@ -46,12 +46,6 @@ export function destinationOf({
       params: { ws },
       search: { duty: id },
     });
-  if (kind === "budget_exhausted")
-    return linkOptions({
-      to: "/t/$tenant/spending",
-      params: { tenant },
-      search: ws ? { workspace: ws } : {},
-    });
   return linkOptions({
     to: "/t/$tenant/registry",
     params: { tenant },

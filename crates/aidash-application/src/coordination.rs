@@ -46,9 +46,6 @@ pub struct WorkspaceState {
 	pub tenant_members: Arc<BTreeMap<IdentityId, TenantMembership>>,
 	pub registry: Arc<Registry>,
 	pub offering: Offering,
-	/// What the rest of the Tenant counts against its Budget this month
-	/// ([`share_tenant_spending`](Self::share_tenant_spending)).
-	pub elsewhere: Spending,
 	pub members: BTreeMap<IdentityId, WorkspaceMembership>,
 	pub tasks: BTreeMap<TaskId, TaskState>,
 	pub files: crate::workspace_files::Files,
@@ -69,7 +66,6 @@ pub struct TaskState {
 	pub runs: BTreeMap<RunId, TaskRun>,
 	pub contexts: BTreeMap<RunId, Value>,
 	pub inboxes: BTreeMap<RunId, RunInbox>,
-	pub budget_waits: BTreeMap<RunId, i64>,
 	pub wait_keys: BTreeMap<RunId, String>,
 	pub wait_inputs: BTreeMap<RunId, Value>,
 	/// When a Run asks its model again. Nothing else wakes it.
@@ -118,7 +114,6 @@ impl WorkspaceState {
 			tenant: Arc::new(tenant),
 			registry: Default::default(),
 			offering: Offering::default(),
-			elsewhere: Spending::default(),
 			members: BTreeMap::new(),
 			tasks: BTreeMap::new(),
 			duties: Default::default(),
@@ -226,7 +221,6 @@ impl WorkspaceState {
 			runs: BTreeMap::new(),
 			contexts: BTreeMap::new(),
 			inboxes: BTreeMap::new(),
-			budget_waits: BTreeMap::new(),
 			wait_keys: BTreeMap::new(),
 			wait_inputs: BTreeMap::new(),
 			retry_waits: BTreeMap::new(),

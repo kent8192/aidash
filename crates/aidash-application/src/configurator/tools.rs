@@ -9,7 +9,7 @@ use crate::{
 	ports::{TenantRepository, WorkspaceRepository},
 	registry::{AgentDraft, ConnectionDraft, ModelDraft, SkillDraft},
 	script_tools::{self, ScriptVersion},
-	tenants::{NewWorkspace, TenantSettings, TenantState},
+	tenants::{NewWorkspace, TenantState},
 	workspaces::Settings,
 };
 use aidash_domain::{
@@ -26,7 +26,7 @@ use aidash_domain::{
 };
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -82,8 +82,6 @@ tools! {
 			"Save an Agent that Tasks can start with. An Agent of the same name gets a new version. Its engine is a Model of the Registry or an External Agent (`claude_code`, `codex` or `antigravity`). An External Agent of a Shared Tenant needs a Connection. Send all fields: what you leave out is gone in the new version.",
 		"workspace_create" => WorkspaceCreate(WorkspaceDraft):
 			"Make a Workspace.",
-		"tenant_budget_set" => Budget(BudgetArguments):
-			"Set what all Workspaces of the Tenant and this assistant may spend together in a calendar month.",
 		"tenant_invite_prepare" => Invitation(InvitationArguments):
 			"Check whether an invitation can be made. This invites nobody. The link lets in whoever has it, so the person makes it themselves in the settings of the Tenant.",
 		"request_human_gate" => Gate(GateArguments):
@@ -115,7 +113,6 @@ pub(super) enum ListKind {
 	Connections,
 	Workspaces,
 	Members,
-	Budgets,
 }
 
 impl ListKind {
@@ -129,7 +126,6 @@ impl ListKind {
 			Self::Connections => "connections",
 			Self::Workspaces => "workspaces",
 			Self::Members => "members",
-			Self::Budgets => "budgets",
 		}
 	}
 }
@@ -161,9 +157,6 @@ pub(super) struct WorkspaceDraft {
 	/// Whether Aidash keeps facts from ended Tasks for later ones.
 	#[serde(default)]
 	dreaming_enabled: Option<bool>,
-	/// For each calendar month, in billionths of a credit.
-	#[serde(default)]
-	monthly_budget_nanocredits: Option<i64>,
 	/// People of the Tenant who are in it from the start, beside the person you answer.
 	#[serde(default)]
 	member_ids: BTreeSet<IdentityId>,
@@ -180,9 +173,6 @@ pub(super) struct WorkspaceChange {
 	access_mode: Option<WorkspaceAccessMode>,
 	#[serde(default)]
 	dreaming_enabled: Option<bool>,
-	/// For each calendar month, in billionths of a credit. `null` removes the limit.
-	#[serde(default, deserialize_with = "present")]
-	monthly_budget_nanocredits: Option<Option<i64>>,
 	/// People of the Tenant to let in.
 	#[serde(default)]
 	member_ids: BTreeSet<IdentityId>,
@@ -190,22 +180,6 @@ pub(super) struct WorkspaceChange {
 	/// it only if the person agreed to that in this conversation.
 	#[serde(default)]
 	history_disclosure_accepted: bool,
-}
-
-/// Tells a `null` from a field that is not there.
-fn present<'de, D: Deserializer<'de>>(
-	value: D,
-) -> std::result::Result<Option<Option<i64>>, D::Error> {
-	Option::deserialize(value).map(Some)
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(super) struct BudgetArguments {
-	/// In billionths of a credit. `null` removes the limit.
-	#[serde(deserialize_with = "Option::deserialize")]
-	#[schemars(required, extend("type" = ["integer", "null"]))]
-	monthly_budget_nanocredits: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -437,7 +411,6 @@ impl TenantCall {
 						slug: draft.slug,
 						access_mode: draft.access_mode.unwrap_or(WorkspaceAccessMode::Open),
 						dreaming_enabled: draft.dreaming_enabled,
-						monthly_budget_nanocredits: draft.monthly_budget_nanocredits,
 						member_ids: draft.member_ids.clone(),
 						// Nothing was written there yet that anybody could read.
 						history_disclosure_accepted: true,
@@ -445,22 +418,6 @@ impl TenantCall {
 					now,
 				)?;
 				workspace_changed(None, view::workspace(&row), &draft.member_ids)
-			}
-			Self::Budget(new) => {
-				let limit = new.monthly_budget_nanocredits;
-				let change = TenantSettings {
-					label: None,
-					monthly_budget_nanocredits: Some(limit),
-				};
-				state.change_settings(person, change, now)?;
-				let view = |limit: Option<i64>| json!({"monthly_budget_nanocredits": limit});
-				Effect::changed(
-					TargetKind::Budget,
-					state.tenant.id.to_string(),
-					&state.tenant.label,
-					Some(&view(before.tenant.monthly_budget_nanocredits)),
-					&view(limit),
-				)
 			}
 			Self::Invitation(new) => {
 				// What becomes of the copy is thrown away, the token with it.
@@ -615,7 +572,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 					Default::default()
 				};
 				self.repository
-					.transact_tenant(outside, tenant, move |state, now| {
+					.transact_tenant(outside, tenant, move |state, _| {
 						administrator(state, person)?;
 						let registry = &state.registry;
 						Ok(match kind {
@@ -643,7 +600,6 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 								.values()
 								.map(|row| view::member(row, people.get(&row.identity_id)))
 								.collect(),
-							ListKind::Budgets => budgets(state, now),
 							ListKind::Plugins | ListKind::Scripts => Vec::new(),
 						})
 					})
@@ -804,7 +760,6 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 			label: change.label,
 			access_mode: change.access_mode,
 			dreaming_enabled: change.dreaming_enabled,
-			monthly_budget_nanocredits: change.monthly_budget_nanocredits,
 		};
 		let (members, accepted) = (change.member_ids, change.history_disclosure_accepted);
 		self.repository
@@ -822,24 +777,6 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 			})
 			.await
 	}
-}
-
-fn budgets(state: &TenantState, now: DateTime<Utc>) -> Vec<Value> {
-	let mut rows = vec![json!({
-		"label": state.tenant.label,
-		"kind": "tenant",
-		"usage": state.usage_summary(now),
-		"monthly_budget_nanocredits": state.tenant.monthly_budget_nanocredits,
-	})];
-	rows.extend(state.workspaces.values().map(|workspace| {
-		json!({
-			"label": workspace.label,
-			"kind": "workspace",
-			"slug": workspace.slug,
-			"monthly_budget_nanocredits": workspace.monthly_budget_nanocredits,
-		})
-	}));
-	rows
 }
 
 /// The newest version of each Script.

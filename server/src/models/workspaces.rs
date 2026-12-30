@@ -18,8 +18,6 @@ pub struct Tenants {
 	pub kind: String,
 	#[field]
 	pub owner_identity_id: Uuid,
-	#[field(null = true)]
-	pub monthly_budget_nanocredits: Option<i64>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
@@ -93,8 +91,6 @@ pub struct Workspaces {
 	pub created_by: Uuid,
 	#[field]
 	pub dreaming_enabled: bool,
-	#[field(null = true)]
-	pub monthly_budget_nanocredits: Option<i64>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
@@ -225,8 +221,6 @@ pub struct Duties {
 	pub coalesce_by_key: bool,
 	#[field]
 	pub initial_participants: i32,
-	#[field(null = true)]
-	pub budget_limit_nanocredits: Option<i64>,
 	#[field(field_type = "text")]
 	pub status: String,
 	#[field(field_type = "text", null = true)]

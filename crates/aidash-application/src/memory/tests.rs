@@ -1,7 +1,7 @@
 use super::*;
 use crate::{coordination::WorkspaceState, test_support::participants, workspaces::Settings};
 use aidash_domain::{
-	budgets::{NewReservation, Purpose, Reserved},
+	budgets::{Charge, NewReservation, Payment, Purpose, Reserved},
 	memory::dreaming::ReadNote,
 	task::Leave,
 };
@@ -9,12 +9,11 @@ use chrono::Duration;
 use serde_json::json;
 use std::sync::Arc;
 
-/// The one Model of the Tenant, and what a call of it can cost.
-fn set_model(state: &mut WorkspaceState, enabled: bool, estimate: i64) {
+/// The one Model of the Tenant.
+fn set_model(state: &mut WorkspaceState, enabled: bool) {
 	let registry = Arc::make_mut(&mut state.registry);
 	let model = registry.models.values_mut().next().expect("a Model");
 	model.enabled = enabled;
-	model.definition.cost = json!({"estimate_nanocredits": estimate});
 }
 
 fn content(text: &str) -> NoteContent {
@@ -37,12 +36,11 @@ fn dreaming_defers_then_bills_only_the_workspace_and_saves_only_supplied_facts()
 		state.start_dreaming(task, now).unwrap(),
 		Dreaming::DisabledOrOpen
 	);
-	set_model(&mut state, true, 8);
+	set_model(&mut state, false);
 	state
 		.change_settings(
 			owner,
 			Settings {
-				monthly_budget_nanocredits: Some(Some(7)),
 				dreaming_enabled: Some(true),
 				..Default::default()
 			},
@@ -51,15 +49,10 @@ fn dreaming_defers_then_bills_only_the_workspace_and_saves_only_supplied_facts()
 		.unwrap();
 	assert_eq!(
 		state.start_dreaming(task, now).unwrap(),
-		Dreaming::Deferred(Deferral::Budget)
-	);
-	set_model(&mut state, false, 7);
-	assert_eq!(
-		state.start_dreaming(task, now).unwrap(),
-		Dreaming::Deferred(Deferral::Model)
+		Dreaming::WaitsForModel
 	);
 	assert!(state.reservations.is_empty() && state.tasks[&task].dreaming_pending);
-	set_model(&mut state, true, 7);
+	set_model(&mut state, true);
 	let Dreaming::Started(run) = state.start_dreaming(task, now).unwrap() else {
 		panic!("Dreaming expected")
 	};
@@ -83,21 +76,16 @@ fn dreaming_defers_then_bills_only_the_workspace_and_saves_only_supplied_facts()
 		authority: auth,
 		purpose: Purpose::Dreaming,
 		request_digest: "0".repeat(64),
-		estimate_nanocredits: 7,
+		payment: Payment::Metered,
 	};
 	assert!(matches!(
 		state.reserve(new, now).unwrap(),
 		Reserved::Fresh(_)
 	));
-	assert_eq!(state.spending(now).reserved_nanocredits, 7);
-	assert!(state.settle(attempt_id, 4, now).unwrap());
-	assert_eq!(
-		state
-			.task_allowance(&state.tasks[&task].task)
-			.spent_nanocredits,
-		0
-	);
-	assert_eq!(state.spending(now).settled_nanocredits, 4);
+	assert_eq!(state.reservations[&attempt_id].charge(), Charge::Pending);
+	assert!(state.settle(attempt_id, Some(4), now).unwrap());
+	assert_eq!(state.task_spending(task).spent_nanocredits, 0);
+	assert_eq!(state.spending(now).spent_nanocredits, 4);
 	let extracted: Extraction = serde_json::from_value(json!({"facts":[
 		{"title":"Tools","text":"Compare pages","kind":"experience","learning":"procedure","source":0},
 		{"title":"Unbound","text":"Skip","kind":"world","learning":"fact","source":99}

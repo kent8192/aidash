@@ -113,6 +113,6 @@ test("the rest of the screen works while billing cannot be read", async ({
     timeout: 10_000,
   });
   await expect(
-    page.getByRole("button", { name: "Update Budget" }),
+    page.getByRole("heading", { name: "Spend by Task", exact: true }),
   ).toBeVisible();
 });

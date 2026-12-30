@@ -35,11 +35,10 @@ treating the pool as idle.
 | `effective_ready_slots` | Usable capacity. Starting and draining Pods contribute none.                                    |
 | `demand_slots`          | Demand KEDA uses after accounting for overlap, queue age, available Slots, and resource limits. |
 
-Count each actionable unit once. Never sum the diagnostic counters to
-derive demand. A Run waiting for a person, an external service, or funds
-releases its Slot. An eligible request for help still counts at zero
-Workers. Scaling changes capacity. The Task controls participation and
-its own concurrency and spending limits.
+Count each actionable unit once. Never sum the diagnostic counters to derive
+demand. A Run waiting for a person or an external service releases its Slot.
+An eligible request for help still counts at zero Workers. Scaling changes
+capacity. The Task controls participation and its own concurrency limit.
 
 ## Drain or recover a Worker
 

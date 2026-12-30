@@ -94,12 +94,12 @@ fn an_abandoned_upload_in_an_otherwise_idle_workspace_wakes_demand() {
 	);
 }
 
-/// A model call whose Run has gone keeps its money until somebody reconciles it.
+/// A model call whose Run has gone stays open until somebody reconciles it.
 #[test]
 fn a_call_that_nobody_waits_for_wakes_demand_until_it_is_reconciled() {
 	let (mut ws, runs) = participants(1, NOW);
 	let (auth, owner) = (runs[0], ws.tenant.owner_identity_id);
-	let call = charge(&ws, auth, Purpose::Participant, 5);
+	let call = charge(&ws, auth, Purpose::Participant);
 	ws.reserve(call.clone(), NOW).unwrap();
 	assert_eq!(demand(&ws, NOW).expired_leases, 0, "it is still under way");
 	assert_eq!(
@@ -118,16 +118,13 @@ fn a_call_that_nobody_waits_for_wakes_demand_until_it_is_reconciled() {
 		[call.attempt_id]
 	);
 	assert_eq!(demand(&ws, NOW).demand_slots, 0);
-	assert_eq!(ws.spending(NOW).reserved_nanocredits, 5);
+	let lost = &ws.reservations[&call.attempt_id];
+	assert_eq!(lost.charge(), Charge::Unknown);
 }
 
 /// Regression: once its outcome was delivered, nothing looked at an ended Task again.
-#[rstest]
-#[case::budget(true)]
-#[case::model(false)]
-fn deferred_dreaming_survives_outcome_delivery_and_starts_once_budget_or_model_recovers(
-	#[case] lacks_money: bool,
-) {
+#[test]
+fn deferred_dreaming_survives_outcome_delivery_and_starts_once_its_model_recovers() {
 	let (mut ws, runs) = participants(1, NOW);
 	let (task, owner) = (runs[0].task_id, ws.tenant.owner_identity_id);
 	let (connection, _) = connect_model(&mut ws, NOW);
@@ -139,9 +136,8 @@ fn deferred_dreaming_survives_outcome_delivery_and_starts_once_budget_or_model_r
 		.unwrap()
 		.0;
 	in_tenant(&mut ws, NOW, |tenant| tenant.disable_model(owner, free)).unwrap();
-	let settings = |budget| Settings {
+	let settings = Settings {
 		dreaming_enabled: Some(true),
-		monthly_budget_nanocredits: Some(budget),
 		..Settings::default()
 	};
 	let set_connection = |ws: &mut WorkspaceState, connected: bool| {
@@ -152,9 +148,8 @@ fn deferred_dreaming_survives_outcome_delivery_and_starts_once_budget_or_model_r
 			ConnectionState::NeedsReconnection
 		};
 	};
-	ws.change_settings(owner, settings(lacks_money.then_some(1)), NOW)
-		.unwrap();
-	set_connection(&mut ws, lacks_money);
+	ws.change_settings(owner, settings, NOW).unwrap();
+	set_connection(&mut ws, false);
 	ws.stop_task(task, owner, NOW).unwrap();
 	ws.task_mut(task).unwrap().mark_delivered(NOW).unwrap();
 
@@ -165,7 +160,6 @@ fn deferred_dreaming_survives_outcome_delivery_and_starts_once_budget_or_model_r
 		assert!(ws.acquire_next("learner", LEASE, now).unwrap().is_none());
 	}
 
-	ws.change_settings(owner, settings(None), later).unwrap();
 	set_connection(&mut ws, true);
 	let woken = demand(&ws, later);
 	assert_eq!((woken.demand_slots, woken.ready_runs), (1, 1));

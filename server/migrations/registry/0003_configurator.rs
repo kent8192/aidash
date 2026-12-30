@@ -86,14 +86,15 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("action_cards", FieldType::Jsonb)
 					.with_not_null(true)
 					.with_default(Some("'[]'::jsonb".to_owned())),
-				// How an answer came about, and what its model calls count against the Tenant's
-				// Budget. The message of a person has none of it.
+				// How an answer came about, and what its model calls cost the Tenant. The message
+				// of a person has none of it.
 				ColumnDefinition::new("ended_at", FieldType::TimestampTz).with_not_null(false),
 				ColumnDefinition::new("engine", FieldType::Text).with_not_null(false),
-				ColumnDefinition::new("reserved_nanocredits", FieldType::BigInteger)
+				ColumnDefinition::new("spent_nanocredits", FieldType::BigInteger)
 					.with_not_null(false),
-				ColumnDefinition::new("settled_nanocredits", FieldType::BigInteger)
+				ColumnDefinition::new("unknown_cost_calls", FieldType::BigInteger)
 					.with_not_null(false),
+				ColumnDefinition::new("included_calls", FieldType::BigInteger).with_not_null(false),
 				ColumnDefinition::new("input_tokens", FieldType::BigInteger).with_not_null(false),
 				ColumnDefinition::new("output_tokens", FieldType::BigInteger).with_not_null(false),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz)
@@ -137,11 +138,12 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Check {
 					name: "configurator_messages_turn_check".into(),
-					expression: "num_nonnulls(reserved_nanocredits, settled_nanocredits, \
-						input_tokens, output_tokens) = CASE author_kind WHEN 'person' THEN 0 \
-						ELSE 4 END AND (author_kind <> 'person' OR (ended_at IS NULL \
-						AND engine IS NULL)) AND reserved_nanocredits >= 0 \
-						AND settled_nanocredits >= 0 AND input_tokens >= 0 AND output_tokens >= 0"
+					expression: "num_nonnulls(spent_nanocredits, unknown_cost_calls, \
+						included_calls, input_tokens, output_tokens) = \
+						CASE author_kind WHEN 'person' THEN 0 ELSE 5 END \
+						AND (author_kind <> 'person' OR (ended_at IS NULL AND engine IS NULL)) \
+						AND spent_nanocredits >= 0 AND unknown_cost_calls >= 0 \
+						AND included_calls >= 0 AND input_tokens >= 0 AND output_tokens >= 0"
 						.into(),
 				},
 			],
@@ -167,7 +169,7 @@ pub(super) fn migration() -> Migration {
 			columns: vec!["tenant_id".into(), "created_at".into()],
 			unique: false,
 			index_type: Some(IndexType::BTree),
-			where_clause: Some("reserved_nanocredits IS NOT NULL".into()),
+			where_clause: Some("spent_nanocredits IS NOT NULL".into()),
 			concurrently: false,
 			expressions: None,
 			mysql_options: None,

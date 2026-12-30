@@ -373,11 +373,6 @@ fn refused(error: crate::Error, operation: OperationId, token: &str, path: &str)
 			code: "gateway_token_invalid",
 		},
 		Error::ForbiddenBecause(_) => FORBIDDEN,
-		// Not 429: a harness would try that again until its turn ends.
-		Error::BudgetExhausted { .. } => Refusal {
-			status: StatusCode::FORBIDDEN,
-			code: "budget_exhausted",
-		},
 		Error::Invalid(message) if message == NO_SECRET.code => NO_SECRET,
 		Error::Invalid(_) | Error::Upstream(_) | Error::Internal(_) | Error::Unavailable(_) => {
 			Refusal {

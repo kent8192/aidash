@@ -12,15 +12,10 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 	let ws = state.workspace.id.get();
 	for row in InferenceAttempts::rows(tx, ws).await? {
 		let id = AttemptId::from(row.id);
-		// The Run's kind is immutable. This also distinguishes background
-		// learning from participation without making it count against a Task.
-		let purpose = Purpose::from(
-			state
-				.task(row.task_id.into())?
-				.run(row.run_id.into())?
-				.role_kind,
-		);
-		if row.is_judge != (purpose == Purpose::GoalJudge) {
+		let purpose: Purpose = row.purpose.parse()?;
+		let run = state.task(row.task_id.into())?.run(row.run_id.into())?;
+		// A Run keeps its kind, and makes calls for nothing else.
+		if purpose != Purpose::from(run.role_kind) {
 			return Err(inconsistent());
 		}
 		state.reservations.insert(
@@ -35,7 +30,7 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 				purpose,
 				month: BudgetMonth::of(row.created_at),
 				request_digest: row.request_digest,
-				reserved_nanocredits: row.reserved_nanocredits,
+				payment: row.payment.parse()?,
 				actual_nanocredits: row.settled_nanocredits,
 				state: row.outcome.parse()?,
 				created_at: row.created_at,
@@ -270,11 +265,11 @@ pub(super) async fn save(
 			task_id: reservation.task_id.get(),
 			run_id: reservation.run_id.get(),
 			execution_generation: reservation.execution_generation.get(),
-			is_judge: reservation.purpose == Purpose::GoalJudge,
+			purpose: reservation.purpose.to_string(),
+			payment: reservation.payment.to_string(),
 			model: usage.route.model.clone(),
 			connection_id: usage.route.connection_id.map(Into::into),
 			request_digest: reservation.request_digest.clone(),
-			reserved_nanocredits: reservation.reserved_nanocredits,
 			settled_nanocredits: reservation.actual_nanocredits,
 			input_tokens: usage.input_tokens.map(number).transpose()?,
 			output_tokens: usage.output_tokens.map(number).transpose()?,

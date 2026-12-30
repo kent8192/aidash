@@ -43,8 +43,8 @@ billing, role assignment and deletion. Every Tenant keeps at least one
 Tenant Owner.
 
 **Tenant Administrator** is a person authorized to manage the Tenant
-Registry, run the Tenant Configurator, invite people, create Workspaces
-and set Budgets. Reading a `Restricted` Workspace's Tasks or Memory still
+Registry, run the Tenant Configurator, invite people and create
+Workspaces. Reading a `Restricted` Workspace's Tasks or Memory still
 requires explicitly joining it as a Workspace Member with audited history
 acknowledgement.
 
@@ -91,17 +91,17 @@ and can submit a result. Participants are equal peers with no power to
 assign work to one another or declare success.
 
 **Task-local Agent** is a specialist a Participant creates using resources
-already available to the Task. It gains no extra access, Budget or Slot,
+already available to the Task. It gains no extra access or Slot,
 and reuse in another Task requires a person to save its definition.
 
 **External Agent** is an Agent backed by an Agent Client Protocol (ACP)
 adapter (`Claude Code`, `Codex` or `Antigravity`) that participates as an
 equal peer or Goal judge using Agent Plugins 1.0.0 Skills and MCP tools,
-under the same access, publication and spending rules.
+under the same access, publication and usage accounting rules.
 
 **Help request** is a request for another Participant. Aidash combines
-duplicates and checks Task concurrency, remaining Budget and available
-Slots before admitting a Run.
+duplicates and checks Task concurrency and available Slots before
+admitting a Run.
 
 **Retirement** ends one Participant's Run and releases its Work Claims.
 Its published work, costs and outstanding external actions stay with the
@@ -262,7 +262,7 @@ outcome for the exact dispatch. A retry requires a receipt establishing
 `DefinitelyNotSent` and fresh authority and consent checks.
 
 **Non-delivery report** records a person's observation about one operation.
-The outcome stays unknown, the cost reservation stays open and no resend
+The outcome stays unknown, the operation stays unsettled and no resend
 is authorized.
 
 ### Workspace Memory
@@ -295,7 +295,7 @@ so late results cannot undo edits or restore deleted notes.
 ### Skills and Plugins
 
 **Marketplace** distributes versioned packages, including Plugins.
-Acquiring a package leaves Workspace access and spending limits unchanged.
+Acquiring a package leaves Workspace access unchanged.
 
 **Skill** is a set of instructions and supporting material for a kind of
 work. A Skill can stand alone or belong to a Plugin.
@@ -397,8 +397,8 @@ and current access at execution time.
 
 **Notice** tells a Run about questions, mentions and unread Board changes
 at the next turn or on the next coordination tool response, separately
-from tool results. Stops, access loss and Budget exhaustion take effect
-immediately even during a call.
+from tool results. Stops and access loss take effect immediately even
+during a call.
 
 **Run Activity** is the Workspace-scoped time-series record of each Run's
 model dispatches or ACP turns, tool executions, plan updates, coordination
@@ -407,28 +407,22 @@ values and credential profiles.
 
 ### Spending and execution
 
-**Tenant Budget** is the monthly parent spending allowance and billing
-boundary for all Workspaces in one Tenant.
+**Inference attempt** is the record of one model call, written before
+dispatch. Aidash settles the reported cost and token usage once against
+this original attempt. A late receipt still counts after the Run retires
+or its Work Claim expires.
 
-**Workspace Budget** is an optional monthly spending sub-limit for work
-in one Workspace within its Tenant Budget. Dreaming draws on the
-applicable Workspace and Tenant Budgets and waits for funds or a
-permitted Connection without reopening the Task.
-
-**Task Budget** is an optional lower spending limit within the applicable
-Workspace and Tenant Budgets. All Participants, replacement Runs and the
-Goal judge draw on the same applicable limits.
-
-**Cost reservation** sets aside the estimated maximum before a paid
-model dispatch and preserves room for judgment. A late receipt settles
-actual usage once against the original attempt, even after retirement
-or claim expiry.
+**Spending** is what the Inference attempts of a Tenant, Workspace or Task
+used. It keeps the known cost of metered calls apart from the number of
+calls included in a subscription and the number of calls with an unknown
+price. Aidash sets no money limit and reserves no estimated cost before
+dispatch. A shared API key relies on the limit set in the provider account.
 
 **Worker** supplies execution capacity for steps from many Runs. Changing
 the number of Workers leaves Task participation and Run identities intact.
 
-**Slot** is one unit of Worker capacity. A Run waiting for a person,
-external result or more Budget does not need a Slot.
+**Slot** is one unit of Worker capacity. A Run waiting for a person or an
+external result does not need a Slot.
 
 **Execution generation** identifies a Worker's current lease to execute
 a Run. Acquiring the lease advances the generation, blocking stale writes

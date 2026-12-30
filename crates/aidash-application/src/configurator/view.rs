@@ -41,27 +41,10 @@ pub(super) fn line(item: &Value) -> String {
 			line.push_str(text.lines().next().unwrap_or_default());
 		}
 	}
-	if let Some(limit) = item["monthly_budget_nanocredits"].as_i64() {
-		line.push_str(&format!(" · {} credits a month", credits(limit)));
-	}
-	if let Some(used) = item["usage"]["settled_nanocredits"].as_i64() {
-		line.push_str(&format!(" · {} credits used this month", credits(used)));
-	}
 	if item["enabled"] == false {
 		line.push_str(" · off");
 	}
 	line
-}
-
-fn credits(nanocredits: i64) -> String {
-	const ONE: u64 = 1_000_000_000;
-	let (whole, rest) = (
-		nanocredits.unsigned_abs() / ONE,
-		nanocredits.unsigned_abs() % ONE,
-	);
-	let sign = if nanocredits < 0 { "-" } else { "" };
-	let text = format!("{sign}{whole}.{rest:09}");
-	text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 fn localized(names: &Localized) -> &str {
@@ -168,7 +151,6 @@ pub(super) fn workspace(row: &Workspace) -> Value {
 		"label": row.label,
 		"access_mode": row.access_mode,
 		"dreaming_enabled": row.dreaming_enabled,
-		"monthly_budget_nanocredits": row.monthly_budget_nanocredits,
 	})
 }
 

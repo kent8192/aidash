@@ -1,6 +1,5 @@
 //! The requests that an External Agent makes of its model with the key of a Connection.
 use super::*;
-use aidash_application::registry::UNPRICED;
 use aidash_domain::{ids::ConnectionId, provider::usage::UsageOutcome};
 
 /// The key of this Connection may go to `destination`, and nowhere else.
@@ -13,8 +12,8 @@ pub struct Grant {
 }
 
 /// Admit one request of the turn's harness. One that costs money names an `attempt`, which is
-/// reserved against the Budgets of the Task, the Workspace and the Tenant. Without one this only
-/// looks up whether the turn may still use the Connection.
+/// written down before the request leaves. Without one this only looks up whether the turn may
+/// still use the Connection.
 pub async fn admit_request(
 	outside: &mut OutsideTx,
 	repo: &impl WorkspaceRepository,
@@ -35,15 +34,9 @@ pub async fn admit_request(
 	let Err(error) = &admitted else {
 		return admitted;
 	};
-	// The Run waits for as much as was refused, or money too little for a request would wake it.
-	let is_out_of_calls = dispatch::is_out_of_calls(error);
-	if is_out_of_calls || matches!(error, Error::BudgetExhausted { .. }) {
+	if dispatch::is_out_of_calls(error) {
 		repo.transact(outside, auth.workspace_id, move |state, now| {
-			if is_out_of_calls {
-				state.leave(auth, Leave::Failed, now)
-			} else {
-				state.wait_budget(auth, UNPRICED, now)
-			}
+			state.leave(auth, Leave::Failed, now)
 		})
 		.await?;
 	}
@@ -93,8 +86,7 @@ fn reserve(
 		authority: auth,
 		purpose: open.role.into(),
 		request_digest: raw_hex_sha256(format!("{}/{attempt}", open.operation).as_bytes()),
-		// What a request costs is known only once the model has answered.
-		estimate_nanocredits: UNPRICED,
+		payment: Payment::Metered,
 	};
 	let route = InferenceRoute {
 		model: open.model_name(),
