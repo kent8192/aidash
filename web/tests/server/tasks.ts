@@ -17,7 +17,7 @@ import {
   type Call,
   type Routes,
 } from "./call.ts";
-import type { Registry, Shelf } from "./world.ts";
+import type { Shelf } from "./world.ts";
 
 const task = `${ws}/tasks/:task`;
 
@@ -93,19 +93,6 @@ function release(call: Call, reply_to_id: string | undefined): void {
   Object.assign(run, { phase: "ready", wait_reason: null });
 }
 
-/** The Agents that work on a Task for which nobody picked any. */
-function usualAgents(shelf: Shelf, registry: Registry): Api.Agent[] {
-  const newest = [...shelf.tasks]
-    .sort((a, b) => a.created_at.localeCompare(b.created_at))
-    .at(-1);
-  const used = new Set(
-    newest?.runs
-      .filter(({ role_kind }) => role_kind === "participant")
-      .map(({ agent_id }) => agent_id),
-  );
-  const again = registry.agents.filter(({ id }) => used.has(id));
-  return again.length > 0 ? again : registry.agents;
-}
 const engineOf = ({ engine }: Api.Agent): Api.EngineKind =>
   engine.kind === "internal_model" ? engine.kind : engine.harness;
 
@@ -274,7 +261,7 @@ export const taskRoutes: Routes = {
     const workers =
       agents?.map(({ agent_id }) =>
         found(registry.agents.find(({ id }) => id === agent_id)),
-      ) ?? usualAgents(shelf, registry);
+      ) ?? registry.agents;
     if (workers.length === 0)
       refuse(422, "a Task needs an Agent to work on it");
     const place = { id: newId(world), workspace_id: params.ws };

@@ -50,9 +50,9 @@ fn local(ws: &WorkspaceState) -> AgentEngine {
 	AgentEngine::InternalModel { model_id }
 }
 
-/// A Task or a Duty that names no Agents goes on with those of the last Task in the Workspace.
+/// A Task or a Duty that names no Agents takes all that are offered, whoever worked last.
 #[test]
-fn without_agents_a_task_and_a_duty_take_those_of_the_last_task() {
+fn without_agents_a_task_and_a_duty_take_every_offered_one() {
 	let (mut ws, _) = participants(1, NOW);
 	let owner = ws.tenant.owner_identity_id;
 	let engine = local(&ws);
@@ -61,22 +61,15 @@ fn without_agents_a_task_and_a_duty_take_those_of_the_last_task() {
 	assert_eq!(reader.agent_id, "reader");
 	let agents = |ws: &WorkspaceState, task: TaskId| ws.tasks[&task].agents.clone();
 
-	let mut empty = WorkspaceState {
-		tasks: BTreeMap::new(),
-		..ws.clone()
-	};
-	let first = empty.start_task(task_of(&empty, owner), &[], NOW).unwrap();
-	assert_eq!(
-		agents(&empty, first),
-		[reader, writer.clone()],
-		"a Workspace without any Task takes all of the Registry"
-	);
-
 	let chosen = std::slice::from_ref(&writer);
 	let at = |seconds| NOW + Duration::seconds(seconds);
 	ws.start_task(task_of(&ws, owner), chosen, at(1)).unwrap();
 	let next = ws.start_task(task_of(&ws, owner), &[], at(2)).unwrap();
-	assert_eq!(agents(&ws, next), chosen);
+	assert_eq!(
+		agents(&ws, next),
+		[reader.clone(), writer.clone()],
+		"the choice for the last Task does not carry over"
+	);
 
 	let newer = save_agent(&mut ws, "Writer", engine);
 	assert_eq!(newer.agent_id, writer.agent_id);
@@ -99,20 +92,21 @@ fn without_agents_a_task_and_a_duty_take_those_of_the_last_task() {
 	};
 	assert_eq!(
 		agents(&ws, started.task.id),
-		[newer],
+		[reader.clone(), newer],
 		"in the newest version"
 	);
 	ws.stop_task(started.task.id, owner, at(3)).unwrap();
 
 	in_tenant(&mut ws, at(4), |tenant| {
-		tenant.remove_agent(owner, &writer.agent_id)
+		tenant.remove_agent(owner, &writer.agent_id)?;
+		tenant.remove_agent(owner, &reader.agent_id)
 	})
 	.unwrap();
 	let refusal = ws
 		.start_task(task_of(&ws, owner), &[], at(4))
 		.unwrap_err()
 		.words();
-	assert!(refusal.contains("no longer offered"), "{refusal}");
+	assert!(refusal.contains("no Agent for this Workspace"), "{refusal}");
 	ws.record_event(duty, event("two"), None, at(4)).unwrap();
 	assert!(matches!(
 		ws.deliver_duty(duty, &[], None, at(4)).unwrap(),

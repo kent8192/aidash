@@ -297,7 +297,7 @@ fn a_duty_needs_attention_until_somebody_answers_for_it() {
 	work.state.deliver_duty(duty, &[], None, NOW).unwrap();
 	let refused = seen(&work.state, work.requester);
 	assert_eq!(refused[0].0, InboxItemKind::DutyAttention);
-	assert!(refused[0].1.contains("Agents of the last Task"));
+	assert!(refused[0].1.contains("no Agent for this Workspace"));
 	assert_eq!(seen(&work.state, owner), refused);
 
 	in_tenant(&mut work.state, NOW, |tenant| {

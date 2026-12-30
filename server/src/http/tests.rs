@@ -699,19 +699,25 @@ async fn a_member_keeps_no_more_for_the_judge_than_usual_without_a_workspace_bud
 		let task = member.post(outside, &tasks, much).await;
 		assert_eq!(task["judge_headroom_nanocredits"], usual + 1);
 
-		// A Task that names no Agents takes those of the last one, not every Agent there is.
+		// A Task that names no Agents takes every one there is, whoever worked on the last one.
 		let second = hire(&store, outside, workspace_of(&ws), "second", "Read.").await;
-		let agent = async |outside: &mut OutsideTx, task: Value| {
-			let path = format!("{tasks}/{}", task["id"].as_str().unwrap());
-			owner.get(outside, &path).await["runs"][0]["agent_id"].clone()
-		};
-		let task = owner.post(outside, &tasks, new(None, None)).await;
-		assert_eq!(agent(outside, task).await, "first");
 		let mut named = new(None, None);
 		named["agents"] = json!([second]);
 		owner.post(outside, &tasks, named).await;
-		let task = owner.post(outside, &tasks, new(None, None)).await;
-		assert_eq!(agent(outside, task).await, "second");
+		let mut both = new(None, None);
+		both["initial_participants"] = json!(2);
+		both["max_concurrency"] = json!(2);
+		let task = owner.post(outside, &tasks, both).await;
+		let path = format!("{tasks}/{}", task["id"].as_str().unwrap());
+		let detail = owner.get(outside, &path).await;
+		let mut took: Vec<_> = detail["runs"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|run| run["agent_id"].as_str().unwrap())
+			.collect();
+		took.sort_unstable();
+		assert_eq!(took, ["first", "second"]);
 	})
 	.await;
 }

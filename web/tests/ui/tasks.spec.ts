@@ -273,7 +273,7 @@ test("a Member learns whom to ask, and keeps what they wrote", async ({
   expect(world.requests).toEqual([]);
 });
 
-test("the Agents of the last Task take part again unless one cannot", async ({
+test("every Agent takes part unless it cannot start or others are picked", async ({
   page,
   world,
 }) => {
@@ -294,7 +294,17 @@ test("the Agents of the last Task take part again unless one cannot", async ({
   await request(page).fill("Collect the sources");
   await start(page).click();
   await started(page, "Collect the sources");
-  // The server knows the usual Agents, so only another choice is named.
+
+  // The last Task had only Reader, which does not keep Critic out of this one.
+  Object.assign(connections.find(({ name }) => name === "anthropic") ?? {}, {
+    state: "active",
+  });
+  await page.goto(`${tasks}?new=true`);
+  await expect(summary(page)).toContainText("Reader and Critic");
+  await request(page).fill("Write the summary");
+  await start(page).click();
+  await started(page, "Write the summary");
+  // The server takes every Agent by itself, so only another choice is named.
   expect(sentTo(world, newTask)).toEqual([
     { ...usual, request: "Check the figures" },
     {
@@ -302,7 +312,40 @@ test("the Agents of the last Task take part again unless one cannot", async ({
       request: "Collect the sources",
       agents: [{ agent_id: agentId, agent_version: "1" }],
     },
+    { ...usual, request: "Write the summary" },
   ]);
+});
+
+test("all Agents that can start are picked, and let go, at once", async ({
+  page,
+  world,
+}) => {
+  busyTask(world);
+  const { connections } = world.registries[sharedTenant];
+  const anthropic = connections.find(({ name }) => name === "anthropic");
+  await page.goto(`${tasks}?new=true`);
+  await summary(page).getByRole("button", { name: "Customize" }).click();
+  const agents = page.getByRole("group", { name: "Participating Agents" });
+  const reader = agents.getByRole("checkbox", { name: /^Reader/ });
+  const critic = agents.getByRole("checkbox", { name: /^Critic/ });
+  const all = agents.getByRole("button", { name: "Select all" });
+  const clear = agents.getByRole("button", { name: "Clear selection" });
+  await expect(clear).toBeHidden();
+  await all.click();
+  await expect(reader).toBeChecked();
+  await expect(critic).toBeChecked();
+  await clear.click();
+  await expect(reader).not.toBeChecked();
+  await expect(critic).not.toBeChecked();
+  await expect(clear).toBeHidden();
+
+  Object.assign(anthropic ?? {}, { state: "needs_reconnection" });
+  await page.goto(`${tasks}?new=true`);
+  await summary(page).getByRole("button", { name: "Customize" }).click();
+  await expect(critic).toBeDisabled();
+  await all.click();
+  await expect(reader).toBeChecked();
+  await expect(critic).not.toBeChecked();
 });
 
 test("Agents of both kinds, up to 1024 of them, with a limit and files", async ({
