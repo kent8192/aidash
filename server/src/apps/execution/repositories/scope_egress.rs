@@ -179,7 +179,7 @@ impl DurableScopes {
 		// A Connection is the Tenant's. Look it up there and nowhere else.
 		let tenant = self
 			.store
-			.transact(outside, auth.workspace_id, |state, _| Ok(state.tenant.id))
+			.read_workspace(outside, auth.workspace_id, |state, _| Ok(state.tenant.id))
 			.await?;
 		// A failed mint must not leave an unsettled transfer. Recheck the
 		// dispatch after remote I/O before recording the admission.

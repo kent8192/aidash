@@ -22,7 +22,7 @@ pub async fn deliver(
 	task: TaskId,
 ) -> Result<bool> {
 	let outcome = repo
-		.transact(outside, workspace, move |state, _| {
+		.read_workspace(outside, workspace, move |state, _| {
 			Ok(state.task(task)?.outcome())
 		})
 		.await?;

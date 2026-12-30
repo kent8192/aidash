@@ -364,6 +364,39 @@ fn an_operator_who_says_anything_but_yes_keeps_the_host_lists() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credential_is_checked_without_the_locks_of_others() {
+	let rig = Rig::start().await;
+	let ws = rig.auth.workspace_id;
+	let rival = crate::testing::rival(&rig.store, ws).await;
+	test_root(async |outside| {
+		let limit = Duration::from_secs(20);
+		let tenant = crate::testing::tenant_of(&rig.store, outside, ws).await;
+		let in_pod = issue_for_pod(&rig.store, tenant, rig.auth).unwrap();
+		for credential in [&rig.credential, &in_pod] {
+			let credential = credential.expose_secret();
+			let (auth, scope) = timeout(limit, resolve(&rig.store, outside, credential))
+				.await
+				.expect("the check of a credential waited for the lock")
+				.unwrap();
+			assert_eq!(auth, rig.auth);
+			assert!(scope.allowed_hosts.allow_all);
+		}
+		// The check still refuses a Run that has another lease by now.
+		let generation = rig.auth.generation.get() + 1;
+		let auth = RunAuthority {
+			generation: generation.try_into().unwrap(),
+			..rig.auth
+		};
+		let stale = issue(&rig.store, auth).unwrap();
+		timeout(limit, resolve(&rig.store, outside, stale.expose_secret()))
+			.await
+			.unwrap()
+			.unwrap_err();
+	})
+	.await;
+	rival.rollback().await.unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_workspace_decides_which_public_hosts_its_runs_reach() {
 	let mut rig = Rig::start().await;
 	let ws = rig.auth.workspace_id;

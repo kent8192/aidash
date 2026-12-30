@@ -154,7 +154,7 @@ pub(super) async fn save<B: Upload>(
 ) -> app::Result<()> {
 	let ws = auth.workspace_id;
 	let is_over = store
-		.transact(outside, ws, move |state, _| over(state, auth))
+		.read_workspace(outside, ws, move |state, _| over(state, auth))
 		.await?;
 	let mut input = BodyReader::new(body, kind.limit());
 	if is_over {

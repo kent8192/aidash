@@ -197,7 +197,7 @@ pub(crate) async fn take_turn(
 		.ok_or_else(|| app::Error::Unavailable("Runner disabled".into()))?;
 	let ws = turn.authority.workspace_id;
 	let tenant = store
-		.transact(outside, ws, |state, _| Ok(state.tenant.id))
+		.read_workspace(outside, ws, |state, _| Ok(state.tenant.id))
 		.await?;
 	let request = request_of(store, &runner, tenant, &turn)?;
 	let job = Remote::new(runner.clone(), turn.operation);

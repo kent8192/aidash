@@ -192,7 +192,7 @@ async fn resolve(
 	let set = std::env::var_os("AIDASH_EGRESS_ALLOW_ALL");
 	let operator_allows_all = operator_allows_all(set.as_deref());
 	store
-		.transact(outside, auth.workspace_id, move |state, now| {
+		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			let mut scope = scope(auth);
 			state.check_egress(&scope, auth.task_id, now)?;
 			scope.allowed_hosts = state.allowed_hosts(auth, now)?;
