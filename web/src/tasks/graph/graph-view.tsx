@@ -7,13 +7,13 @@ import {
   useReducer,
   useRef,
   useState,
+  type Dispatch,
   type Ref,
+  type SetStateAction,
 } from "react";
-import { createPortal } from "react-dom";
 import { Loaded } from "../../components/form";
-import { Sheet, SheetContent, SheetTitle } from "../../components/ui/sheet";
 import { cn } from "../../lib/utils";
-import { useCopy, useI18n } from "../../ui";
+import { useCopy } from "../../ui";
 import { useNow } from "../../use-now";
 import { useTask } from "../context";
 import { quietUntil, stretchesOf } from "./axis";
@@ -28,6 +28,7 @@ import { castOf } from "./cast";
 import { pill, Toolbar, Transport } from "./controls";
 import { graphCopy } from "./copy";
 import { Details } from "./details";
+import { DetailsPlace } from "./details-place";
 import "./graph.css";
 import type { Point } from "./layout";
 import { lookOf } from "./look";
@@ -53,13 +54,15 @@ import { last } from "./turns";
 import { useFeed } from "./use-feed";
 import { useWords } from "./words";
 
-/** The Task as a picture that moves: live while it goes on, or replayed. */
-export function GraphView({
-  pane,
-}: {
+type GraphProps = {
   /** Where the details of a picked node go; `null` without room for them. */
   pane: HTMLElement | null;
-}) {
+  picked: Picked | null;
+  setPicked: Dispatch<SetStateAction<Picked | null>>;
+};
+
+/** The Task as a picture that moves: live while it goes on, or replayed. */
+export function GraphView(props: GraphProps) {
   const { timeline, records, streaming } = useFeed();
   if (!records)
     return (
@@ -67,20 +70,17 @@ export function GraphView({
         <Loaded query={timeline}>{() => null}</Loaded>
       </div>
     );
-  return <Graph records={records} streaming={streaming} pane={pane} />;
+  return <Graph records={records} streaming={streaming} {...props} />;
 }
 
 function Graph({
   records,
   streaming,
   pane,
-}: {
-  records: Records;
-  streaming: boolean;
-  pane: HTMLElement | null;
-}) {
+  picked,
+  setPicked,
+}: GraphProps & { records: Records; streaming: boolean }) {
   const copy = useCopy(graphCopy);
-  const { t } = useI18n();
   const { engineOf } = useTask();
   const story = useMemo(() => tell(records), [records]);
   const cast = useMemo(() => castOf(story), [story]);
@@ -116,7 +116,6 @@ function Graph({
 
   const [shown, setShown] = useState<ReadonlySet<Layer>>(() => new Set(layers));
   const [ghosts, setGhosts] = useState(false);
-  const [picked, setPicked] = useState<Picked | null>(null);
   /** Whether details without a place of their own open above the screen. */
   const [raised, setRaised] = useState(false);
   const [pointed, setPointed] = useState<(Point & { on: Picked }) | null>(null);
@@ -230,6 +229,7 @@ function Graph({
       cast={cast}
       words={words}
       at={Math.max(story.from, calm)}
+      live={live}
       pick={pick}
       goTo={goTo}
       close={() => setPicked(null)}
@@ -306,20 +306,11 @@ function Graph({
         live={() => travel({ do: "live" })}
       />
       {pointed && <PointedCard scene={scene} at={at} pointed={pointed} />}
-      {pane
-        ? details && createPortal(details, pane)
-        : details && (
-            <Sheet open={raised} onOpenChange={setRaised}>
-              <SheetContent
-                closeLabel={t("close")}
-                aria-describedby={undefined}
-                className="gap-0 overflow-y-auto p-0"
-              >
-                <SheetTitle className="sr-only">{copy.graph}</SheetTitle>
-                {details}
-              </SheetContent>
-            </Sheet>
-          )}
+      {details && (
+        <DetailsPlace pane={pane} raised={raised} setRaised={setRaised}>
+          {details}
+        </DetailsPlace>
+      )}
     </div>
   );
 }

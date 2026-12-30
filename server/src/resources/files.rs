@@ -244,11 +244,11 @@ pub(super) async fn download(
 	id: FileId,
 	version: i32,
 ) -> Result<Reply> {
-	let find = move |state: &mut WorkspaceState, _| {
+	let find = move |state: &WorkspaceState, _| {
 		let found = state.file_version(person, id, version)?;
 		Ok((found.file.content.media_type.clone(), found.blob.clone()))
 	};
-	let (media_type, blob) = store.transact(outside, ws, find).await?;
+	let (media_type, blob) = store.read_workspace(outside, ws, find).await?;
 	let mut bytes = Vec::new();
 	let length = store
 		.blobs
@@ -261,7 +261,7 @@ pub(super) async fn download(
 		));
 	}
 	// The right to it may have ended during the read, or the file may be gone.
-	store.transact(outside, ws, find).await?;
+	store.read_workspace(outside, ws, find).await?;
 	let mut reply = Reply::empty(StatusCode::OK);
 	reply.body = bytes.into();
 	let octets = HeaderValue::from_static("application/octet-stream");
@@ -545,7 +545,7 @@ pub(super) async fn upload(
 				.parse()
 				.map_err(|_| Error::Invalid("Invalid upload id".into()))?;
 			let (length, offset, expires) = store
-				.transact(outside, ws, |state, now| {
+				.read_workspace(outside, ws, |state, now| {
 					let row = state.upload_status(person, id)?;
 					if row.completed.is_none() && row.expires_at <= now {
 						return Err(aidash_application::Error::NotFound("Expired upload".into()));

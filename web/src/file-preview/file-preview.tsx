@@ -11,6 +11,7 @@ import {
   FilePreviewLimitState,
   FilePreviewUnsupportedState,
 } from "./states.tsx";
+import { TextFilePreview } from "./text-preview.tsx";
 import type { FilePreviewVersion, SiblingFileResolver } from "./types.ts";
 
 export interface FilePreviewRendererProps extends FilePreviewVersion {
@@ -25,7 +26,7 @@ export interface FilePreviewRendererProps extends FilePreviewVersion {
 
 /**
  * The one dispatcher for file previews. Every branch either renders the file or
- * explains why it is not shown here; none falls back to showing bytes as text.
+ * explains why it is not shown here; none shows bytes that are no text as text.
  */
 export function FilePreviewRenderer({
   bytes,
@@ -82,6 +83,7 @@ export function FilePreviewRenderer({
         />
       );
     case "csv":
+    case "tsv":
     case "xlsx":
       return (
         <SpreadsheetFilePreview
@@ -92,6 +94,17 @@ export function FilePreviewRenderer({
           className={className}
           onDownload={onDownload}
         />
+      );
+    case "json":
+    case "text":
+      return (
+        <div className={cn("min-w-0", className)}>
+          {exceedsFilePreviewLimit(bytes) ? (
+            <FilePreviewLimitState version={version} onDownload={onDownload} />
+          ) : (
+            <TextFilePreview {...version} kind={kind} />
+          )}
+        </div>
       );
     case "pdf":
       return (

@@ -57,7 +57,7 @@ export function AgentPicker({
         }
       >
         <span className="inline-flex max-w-full flex-wrap items-center gap-x-1.5">
-          <EngineMark kind={kind} provider={model?.provider} />
+          <EngineMark kind={kind} />
           <span className="min-w-0 [overflow-wrap:anywhere]">{name}</span>
           <span className="text-xs text-faint">
             {obstacle

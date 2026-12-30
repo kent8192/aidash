@@ -210,7 +210,11 @@ function wordsOf(
       if (look.kind === "claim" || look.kind === "task") return "";
       if (look.kind !== "run") return stateOf(figure, look, at);
       const { moment, used } = look;
-      if (moment.state === "waiting" || moment.state === "stalled")
+      if (
+        moment.state === "acting" ||
+        moment.state === "waiting" ||
+        moment.state === "stalled"
+      )
         return momentOf(moment);
       return used.input + used.output > 0
         ? tokens(used.input + used.output)

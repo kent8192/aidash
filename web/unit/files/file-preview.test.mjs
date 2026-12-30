@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import ExcelJS from "exceljs";
+import { formatJson } from "../../src/file-preview/json-format.ts";
+import { linesOf, readText } from "../../src/file-preview/text.ts";
 import { detectCsvDelimiter, parseCsv } from "../../src/file-preview/csv.ts";
 import {
   FILE_PREVIEW_BYTE_LIMIT,
@@ -37,7 +39,7 @@ test("the dispatcher chooses a renderer from the media type and extension", () =
     ["movie.MP4", "application/octet-stream", "video"],
     ["clip", "video/webm", "video"],
     ["clip.mov", "video/quicktime", "video"],
-    ["claimed.mp4", "text/plain", "unsupported"],
+    ["claimed.mp4", "text/plain", "text"],
     ["drawing.svg", "image/svg+xml", "svg"],
     ["drawing.svg", "text/plain", "svg"],
     ["README.md", "text/plain", "markdown"],
@@ -57,7 +59,22 @@ test("the dispatcher chooses a renderer from the media type and extension", () =
     ["index.html", "application/octet-stream", "html"],
     ["file.bin", "application/octet-stream", "unsupported"],
     ["page.htm", "text/plain", "html"],
-    ["notes.txt", "text/plain", "unsupported"],
+    ["notes.txt", "text/plain", "text"],
+    ["data.tsv", "text/tab-separated-values", "tsv"],
+    ["data.tsv", "text/plain", "tsv"],
+    ["export", "text/tab-separated-values; charset=utf-8", "tsv"],
+    ["result.json", "application/json", "json"],
+    ["result.json", "application/octet-stream", "json"],
+    ["linked", "application/ld+json", "json"],
+    ["rows.jsonl", "application/x-ndjson", "text"],
+    ["main.py", "text/x-python", "text"],
+    // Browsers and servers take this extension for a video format.
+    ["main.ts", "video/mp2t", "text"],
+    ["config.yaml", "application/yaml", "text"],
+    ["Cargo.toml", "application/toml", "text"],
+    ["feed.xml", "application/xml", "text"],
+    [".env.example", "application/octet-stream", "text"],
+    ["page.html", "text/plain", "html"],
     ["archive.zip", "", "unsupported"],
     ["image-name.png", "text/html", "html"],
   ];
@@ -143,6 +160,41 @@ test("CSV limits stop the parse and ask for a download", () => {
       }),
     spreadsheetError("filePreviewSpreadsheetColumnsLimit"),
   );
+});
+
+test("a TSV splits at tabs alone, whatever its cells hold", () => {
+  const { rows } = parseCsv(bytesOf("a,b;c\td\n1,5\t2"), {
+    delimiter: "\t",
+  }).sheets[0];
+  assert.deepEqual(rows, [
+    ["a,b;c", "d"],
+    ["1,5", "2"],
+  ]);
+});
+
+test("a text is shown as written, and binary data is not", () => {
+  assert.equal(readText(bytesOf("\uFEFFdef 日本():\n")), "def 日本():\n");
+  assert.deepEqual(linesOf("a\r\nb\n"), ["a", "b"]);
+  assert.equal(readText(new Uint8Array([0x61, 0xe9, 0x0a]).buffer), null);
+  assert.equal(readText(new Uint8Array([0x61, 0x00, 0x62]).buffer), null);
+});
+
+test("formatting JSON changes nothing but the space between its parts", () => {
+  assert.equal(
+    formatJson('{"id":12345678901234567890,"a":[1.0,"x, y"],"e":{}}'),
+    `{
+  "id": 12345678901234567890,
+  "a": [
+    1.0,
+    "x, y"
+  ],
+  "e": {}
+}`,
+  );
+  assert.equal(formatJson("{not json"), null);
+  // Half a megabyte that would take a hundred times as much with its indents.
+  const deep = `${"[".repeat(190)}${"0,".repeat(250_000)}0${"]".repeat(190)}`;
+  assert.equal(formatJson(deep), null);
 });
 
 test("XLSX shows cached formula results, stored formats and merges", async () => {

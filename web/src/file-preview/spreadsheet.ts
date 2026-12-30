@@ -13,7 +13,15 @@ export async function parseSpreadsheet(
   fileName: string,
   limits?: SpreadsheetLimits,
 ): Promise<SpreadsheetWorkbook> {
-  return kind === "csv"
-    ? parseCsv(bytes, { fileName, limits })
-    : parseXlsx(bytes, { limits });
+  switch (kind) {
+    case "csv":
+      return parseCsv(bytes, { fileName, limits });
+    case "tsv":
+      return {
+        ...parseCsv(bytes, { fileName, limits, delimiter: "\t" }),
+        kind,
+      };
+    case "xlsx":
+      return parseXlsx(bytes, { limits });
+  }
 }

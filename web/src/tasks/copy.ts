@@ -37,7 +37,7 @@ export const taskWords = localized<TaskWords>(
       ready: "Queued for Worker",
       running: "Running",
       waiting_for_human: "Awaiting input",
-      waiting_for_operation: "Awaiting external call",
+      waiting_for_operation: "Awaiting external response",
       retired: "Retired",
       completed: "Finished",
       stopped: "Stopped",
@@ -45,7 +45,7 @@ export const taskWords = localized<TaskWords>(
     },
     wait: {
       human_question: "Awaiting your reply",
-      external_operation: "Awaiting external call",
+      external_operation: "Awaiting external response",
       consent: "Awaiting approval",
     },
     board: {
@@ -91,7 +91,7 @@ export const taskWords = localized<TaskWords>(
       ready: "Worker 待機中",
       running: "実行中",
       waiting_for_human: "確認待ち",
-      waiting_for_operation: "外部処理待ち",
+      waiting_for_operation: "外部応答待ち",
       retired: "離脱済み",
       completed: "完了",
       stopped: "停止",
@@ -99,7 +99,7 @@ export const taskWords = localized<TaskWords>(
     },
     wait: {
       human_question: "回答待ち",
-      external_operation: "外部処理待ち",
+      external_operation: "外部応答待ち",
       consent: "承認待ち",
     },
     board: {

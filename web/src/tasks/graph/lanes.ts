@@ -11,6 +11,7 @@ import type {
   Story,
   StoryEvent,
 } from "./story.ts";
+import { isAction } from "./turns.ts";
 
 /** One line of the lanes under the picture. */
 export type LaneRow =
@@ -21,18 +22,35 @@ export type LaneRow =
       asks: (QuestionNode | ConsentNode)[];
       events: StoryEvent[];
     }
+  /** All participants, all Runs of one Agent, or all claims: what folds. */
+  | { kind: "runs"; id: string; nodes: RunNode[]; open: boolean }
+  | {
+      kind: "agent";
+      id: string;
+      agent: string;
+      nodes: RunNode[];
+      open: boolean;
+    }
+  | { kind: "claims"; id: string; nodes: ClaimNode[]; open: boolean }
   | { kind: "run"; id: string; node: RunNode; events: StoryEvent[] }
-  /** Many Runs of one Agent, counted instead of listed. */
-  | { kind: "agent"; id: string; agent: string; nodes: RunNode[] }
   | { kind: "claim"; id: string; node: ClaimNode }
-  | { kind: "claims"; id: string; nodes: ClaimNode[] }
   | { kind: "judge"; id: string; judgments: Judgment[]; nodes: RunNode[] };
 
-/** Up to so many Runs each have a line of their own. */
-const LISTED_RUNS = 12;
-const LISTED_CLAIMS = 4;
+/** Up to so many lines a group is open until someone folds it. */
+const OPEN_RUNS = 8;
+const OPEN_CLAIMS = 4;
+/** With more Runs than this, those of one Agent fold together. */
+const BY_AGENT = 6;
+/** Opened, a group of more Runs than this lists its Agents first. */
+const LISTED_RUNS = 64;
 
-export function rowsOf({ nodes, runs, events }: Story): LaneRow[] {
+/** The groups that someone opened or folded, by the id of their line. */
+export type Folds = ReadonlyMap<string, boolean>;
+
+export function rowsOf(
+  { nodes, runs, events }: Story,
+  folds: Folds = new Map(),
+): LaneRow[] {
   const by = group(events, ({ from }) => from);
   const own = (node: RunNode): LaneRow => ({
     kind: "run",
@@ -52,6 +70,32 @@ export function rowsOf({ nodes, runs, events }: Story): LaneRow[] {
     node.kind === "candidate" ? node.judgments : [],
   );
 
+  const listed = participants.length <= LISTED_RUNS;
+  const byAgent = [...group(participants, ({ run }) => run.agent_id)].flatMap(
+    ([agent, list]): LaneRow[] => {
+      if (participants.length <= BY_AGENT || list.length === 1)
+        return list.map(own);
+      const id = `agent:${agent}`;
+      const open = folds.get(id) ?? listed;
+      return [
+        { kind: "agent", id, agent, nodes: list, open },
+        ...(open ? list.map(own) : []),
+      ];
+    },
+  );
+  /** The line of a whole group, with those of its parts while it is open. */
+  const folding = <Kind extends "runs" | "claims">(
+    kind: Kind,
+    of: Extract<LaneRow, { kind: Kind }>["nodes"],
+    most: number,
+    parts: LaneRow[],
+  ): LaneRow[] => {
+    if (of.length === 0) return [];
+    const open = folds.get(kind) ?? of.length <= most;
+    const head = { kind, id: kind, nodes: of, open } as LaneRow;
+    return [head, ...(open ? parts : [])];
+  };
+
   return [
     { kind: "presence", id: "presence" },
     {
@@ -66,15 +110,13 @@ export function rowsOf({ nodes, runs, events }: Story): LaneRow[] {
           verb === "decided",
       ),
     },
-    ...[...group(participants, ({ run }) => run.agent_id)].flatMap(
-      ([agent, list]): LaneRow[] =>
-        participants.length <= LISTED_RUNS || list.length <= 2
-          ? list.map(own)
-          : [{ kind: "agent", id: `agent:${agent}`, agent, nodes: list }],
+    ...folding("runs", participants, OPEN_RUNS, byAgent),
+    ...folding(
+      "claims",
+      claims,
+      OPEN_CLAIMS,
+      claims.map((node) => ({ kind: "claim", id: node.id, node })),
     ),
-    ...(claims.length <= LISTED_CLAIMS
-      ? claims.map((node): LaneRow => ({ kind: "claim", id: node.id, node }))
-      : [{ kind: "claims" as const, id: "claims", nodes: claims }]),
     ...(judges.length > 0
       ? [{ kind: "judge" as const, id: "judge", judgments, nodes: judges }]
       : []),
@@ -85,10 +127,16 @@ export function rowsOf({ nodes, runs, events }: Story): LaneRow[] {
 /** Something that took a while; `null` as its end means until now. */
 type Span = { from: number; until: number | null };
 
-/** When the model of a Run worked. A turn and the calls inside it are one. */
-export function workOf({ turns }: RunNode): Span[] {
+/** When a Run worked. A turn and the calls inside it are one. */
+export const workOf = ({ turns }: Pick<RunNode, "turns">): Span[] =>
+  merged(turns);
+/** When tools worked for a Run, those side by side as one. */
+export const toolSpansOf = ({ steps }: Pick<RunNode, "steps">): Span[] =>
+  merged(steps.filter(isAction).sort((left, right) => left.from - right.from));
+/** Spans, oldest first, with those that overlap put together. */
+function merged(list: readonly Span[]): Span[] {
   const spans: Span[] = [];
-  for (const { from, until } of turns) {
+  for (const { from, until } of list) {
     const last = spans.at(-1);
     if (!last || (last.until !== null && from >= last.until))
       spans.push({ from, until });
@@ -106,7 +154,7 @@ export function barsOf(
   spans: readonly Span[],
   axis: Axis,
   now: number,
-  { y, height }: { y: number; height: number },
+  { y, height, least = HAIR }: { y: number; height: number; least?: number },
 ): string {
   let path = "";
   let start = NaN;
@@ -117,7 +165,7 @@ export function barsOf(
   };
   for (const { from, until } of spans) {
     const x = axis.x(from);
-    const z = Math.max(x + HAIR, axis.x(until ?? now));
+    const z = Math.max(x + least, axis.x(until ?? now));
     if (x < end + 0.5) end = Math.max(end, z);
     else {
       close();

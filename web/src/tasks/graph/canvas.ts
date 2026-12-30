@@ -108,10 +108,18 @@ type Lit = {
 };
 type Nodes<Datum> = Selection<SVGGElement, Datum, SVGGElement, unknown>;
 
+/** The figures whose rim is about as far away in every direction. */
+const ROUND: ReadonlySet<string> = new Set([
+  "judge",
+  "candidate",
+  "question",
+  "consent",
+]);
 const GLIDE_MS = 420;
 /** How long a spark takes from one end of a link to the other. */
 const SPARK_MS = 1500;
-const SPARKS = 1;
+const SPARKS = 2;
+const SPARK = 4.4;
 /** More words than this beside the links would hide them. */
 const MOST_VERBS = 7;
 /** Where a word may stand on its way, the best place first. */
@@ -254,7 +262,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       [-width * 0.6, -height * 0.6],
       [width * 1.6, height * 1.6],
     ]);
-    drawBack(back, layout, scene.words);
+    drawBack(back, layout, scene.words, measure);
 
     const starts = new Map<Actor, Point>();
     for (const actor of actors.values()) {
@@ -301,13 +309,13 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
   const endOf = (id: string): End => {
     const actor = actors.get(id) ?? actors.get(TASK);
     const { x = 0, y = 0, box = { w: 0, h: 0 } } = actor ?? {};
-    const kind = actor?.figure.crowd ? null : actor?.figure.members[0].kind;
+    const part = actor && !actor.figure.crowd ? partOf(actor.figure) : "crowd";
     return {
       x,
       y,
       ...box,
       hub: id === TASK,
-      round: kind !== "claim" && kind !== "artifact",
+      round: ROUND.has(part),
     };
   };
   /** Draws everything where it is now. */
@@ -352,13 +360,13 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       if (look.kind === "crowd") drawShare(this, look, actor.box);
       if (look.kind === "claim") drawLease(this, look, actor.box, at);
       if (look.kind === "task") {
-        const { present, thinking } = presentAt(story, at);
+        const { present, busy } = presentAt(story, at);
         const said = [
           words.state(figure, look, at),
           words.goal(look.goal),
         ] as const;
-        const now = [...said, present, thinking].join("|");
-        if (hub !== now) drawHub(select(this), said, thinking / present || 0);
+        const now = [...said, present, busy].join("|");
+        if (hub !== now) drawHub(select(this), said, busy / present || 0);
         hub = now;
       }
       const isPicked = near.picked === figure.id;
@@ -530,7 +538,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       .text(({ text }) => text);
   };
 
-  /** Dots that run along what happens, from who did it to what it reached. */
+  /** Sparks that run along what happens, from who did it to what it reached. */
   const drawSparks = ({ moving }: Frame) => {
     const running = calm.matches
       ? []
@@ -543,7 +551,12 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
           .append("g")
           .attr("class", ({ wire }) => `layer-${wire.link.layer}`);
         for (let index = 0; index < SPARKS; index += 1)
-          sparks.append("circle").attr("class", "spark").attr("r", 2.4);
+          sparks
+            .append("rect")
+            .attr("class", "spark")
+            .attr("width", SPARK)
+            .attr("height", SPARK)
+            .attr("rx", 1);
         return sparks;
       });
     if (running.length === 0) {
@@ -565,8 +578,12 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
         const from = Math.min(way.length - 2, Math.floor(step));
         const [a, z] = [way[from], way[from + 1]];
         const rest = step - from;
-        spark.setAttribute("cx", (a.x + (z.x - a.x) * rest).toFixed(1));
-        spark.setAttribute("cy", (a.y + (z.y - a.y) * rest).toFixed(1));
+        const middle = {
+          x: a.x + (z.x - a.x) * rest,
+          y: a.y + (z.y - a.y) * rest,
+        };
+        spark.setAttribute("x", (middle.x - SPARK / 2).toFixed(1));
+        spark.setAttribute("y", (middle.y - SPARK / 2).toFixed(1));
         spark.setAttribute(
           "opacity",
           (Math.sin(part * Math.PI) * strength).toFixed(2),

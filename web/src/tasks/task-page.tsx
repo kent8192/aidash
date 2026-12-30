@@ -90,7 +90,6 @@ function useRuns(runs: TaskRun[]): {
   const words = useCopy(taskWords);
   const { workspace } = useWorkspace();
   const agents = useQuery(queries.agents(workspace.id)).data;
-  const models = useQuery(queries.models(workspace.id)).data;
   const agentOf = (id: string) => agents?.find((agent) => agent.id === id);
   // A specialist is made for this Task only, so no list has it.
   const specialists = new Set(
@@ -106,13 +105,8 @@ function useRuns(runs: TaskRun[]): {
     if (run.role_kind === "dreaming") return words.dreaming;
     return agentName(run.agent_id);
   });
-  const providerOf = (run: TaskRun) =>
-    models?.find(({ id }) => id === agentOf(run.agent_id)?.model_id)?.provider;
   const engines = new Map(
-    runs.map((run) => [
-      run.id,
-      { kind: run.engine_kind, provider: providerOf(run) },
-    ]),
+    runs.map((run) => [run.id, { kind: run.engine_kind }]),
   );
   return { names, agentName, engines };
 }
@@ -246,7 +240,7 @@ function TaskFrame() {
         {beside && (
           <aside
             aria-label={copy.overview}
-            className="min-h-0 w-[340px] shrink-0 overflow-y-auto border-l border-border bg-surface"
+            className="min-h-0 w-[380px] shrink-0 overflow-y-auto border-l border-border bg-surface xl:w-[440px]"
           >
             {/* What someone picks in the graph takes the place of the rest. */}
             <div ref={setPane} className="peer" />

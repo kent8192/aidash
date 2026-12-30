@@ -10,6 +10,8 @@ import { decodeUtf8, hasUtf16Bom } from "./text.ts";
 export interface CsvParseOptions {
   fileName?: string;
   limits?: SpreadsheetLimits;
+  /** Read from the first line when it is left out. */
+  delimiter?: string;
 }
 
 const candidates = [",", ";", "\t"] as const;
@@ -76,7 +78,7 @@ export function parseCsv(
     return { kind: "csv", sheets: [{ name: sheetName, rows: [], merges: [] }] };
   }
 
-  const delimiter = detectCsvDelimiter(text);
+  const delimiter = options.delimiter ?? detectCsvDelimiter(text);
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";

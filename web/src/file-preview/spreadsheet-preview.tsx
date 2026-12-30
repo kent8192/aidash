@@ -25,6 +25,7 @@ import type {
 } from "./spreadsheet-protocol.ts";
 import {
   type SpreadsheetErrorCode,
+  type SpreadsheetKind,
   type SpreadsheetMerge,
   type SpreadsheetSheet,
   type SpreadsheetWorkbook,
@@ -32,7 +33,7 @@ import {
 import type { FilePreviewVersion } from "./types.ts";
 
 export interface SpreadsheetFilePreviewProps extends FilePreviewVersion {
-  kind: "csv" | "xlsx";
+  kind: SpreadsheetKind;
   className?: string;
   onDownload?: (version: FilePreviewVersion) => void;
 }
@@ -47,7 +48,7 @@ let nextBufferId = 1;
 
 function requestKey(
   bytes: ArrayBuffer,
-  kind: "csv" | "xlsx",
+  kind: SpreadsheetKind,
   fileName: string,
 ): string {
   let id = bufferIds.get(bytes);
@@ -60,7 +61,7 @@ function requestKey(
 }
 
 /**
- * CSV and XLSX simplified table view. Parsing happens in a Worker so a large
+ * CSV, TSV and XLSX simplified table view. Parsing happens in a Worker so a large
  * file never blocks the thread; the result is stored values only,
  * with an explicit notice that formulas are not recalculated and that
  * charts, images, macros and active links are not shown.
