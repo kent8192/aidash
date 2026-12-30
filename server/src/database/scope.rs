@@ -135,7 +135,8 @@ pub enum SystemScan {
 	UnsettledInference,
 	/// Uploads that nobody finished.
 	AbandonedUploads,
-	/// Deleted Collections and records whose retention has passed.
+	/// Deleted Collections and records whose retention has passed, and the texts of steps of Tasks
+	/// that ended long ago.
 	DuePurges,
 }
 

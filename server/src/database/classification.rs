@@ -96,6 +96,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "egress_grants", WorkspaceOwned),
 	table("execution", "script_calls", WorkspaceOwned),
 	table("execution", "run_activities", WorkspaceOwned),
+	table("execution", "run_activity_contents", WorkspaceOwned),
+	table("execution", "run_phase_transitions", WorkspaceOwned),
 	// knowledge
 	table("knowledge", "memory_notes", WorkspaceOwned),
 	table("knowledge", "collections", WorkspaceOwned),

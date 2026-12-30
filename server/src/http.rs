@@ -228,7 +228,7 @@ pub(crate) async fn dispatch(
 				return Err(denied());
 			}
 			match tail.first().copied() {
-				Some("tasks" | "artifacts" | "approvals" | "usage") => {
+				Some("tasks" | "artifacts" | "approvals" | "usage" | "monitoring") => {
 					erased(tasks::handle(store, outside, &by, ws, tail, req)).await
 				}
 				Some("plugins" | "plugin-data" | "collections" | "scripts") => {

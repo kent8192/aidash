@@ -54,6 +54,13 @@ async fn the_schema_keeps_tenants_workspaces_and_budgets_apart(
 			 VALUES (gen_random_uuid(), '{workspace}', '{task}', '{task}', {sequence}, 'codex', '{kind}', 'x')"
 		)
 	};
+	let activity_text = |run: Uuid, output: &str| {
+		format!(
+			"INSERT INTO run_activity_contents \
+			 (activity_id, workspace_id, task_id, run_id, output_text) \
+			 VALUES ('{id}', '{workspace}', '{task}', '{run}', {output})"
+		)
+	};
 
 	for (rule, statement) in [
 		// A Personal Tenant is one person for good, and a person has one.
@@ -155,6 +162,22 @@ async fn the_schema_keeps_tenants_workspaces_and_budgets_apart(
 		(
 			"run_activities_sequence_key",
 			[activity("tool_call", 0), activity("tool_update", 0)].join(";"),
+		),
+		// The texts of a step are never longer than people can read, and go with its Run.
+		(
+			"run_activity_contents_size_check",
+			activity_text(task, "repeat('あ', 21846)"),
+		),
+		(
+			"run_activity_contents_run_fkey",
+			activity_text(id, "repeat('a', 65536)"),
+		),
+		(
+			"run_phase_transitions_run_fkey",
+			format!(
+				"INSERT INTO run_phase_transitions (id, workspace_id, task_id, run_id, phase) \
+				 VALUES ('{id}', '{workspace}', '{task}', '{id}', 'ready')"
+			),
 		),
 	] {
 		// Act: a rule that waits for the commit speaks up at once here.

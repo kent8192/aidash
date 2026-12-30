@@ -78,6 +78,8 @@ resources! {
 	ToolConsents = 620 => "tool_consents",
 	EgressGrants = 630 => "egress_grants",
 	RunActivities = 640 => "run_activities",
+	RunActivityContents = 642 => "run_activity_contents",
+	RunPhaseTransitions = 644 => "run_phase_transitions",
 	// What outlives a Task. A Run can save each of these while it holds its Task.
 	TenantAgents = 700 => "tenant_agents",
 	TenantPlugins = 710 => "tenant_plugins",

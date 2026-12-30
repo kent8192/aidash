@@ -451,7 +451,14 @@ fn reviewed_wait_paths_increase_strictly() {
 			ExternalOperations,
 			ToolConsents,
 		],
-		&[TaskRuns, InferenceAttempts, EgressGrants, RunActivities],
+		&[
+			TaskRuns,
+			InferenceAttempts,
+			EgressGrants,
+			RunActivities,
+			RunActivityContents,
+			RunPhaseTransitions,
+		],
 		// A Run defines a specialist for its Task and asks for its help.
 		&[Tasks, TaskRuns, TaskSpecialists, TaskHelpRequests],
 		// A Run saves what outlives its Task.

@@ -18,6 +18,8 @@ use http_body_util::BodyExt;
 use rstest::rstest;
 use uuid::Uuid;
 
+mod inspection;
+
 /// One person's browser.
 #[derive(Clone)]
 pub(super) struct Browser {
