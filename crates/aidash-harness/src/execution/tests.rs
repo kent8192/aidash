@@ -983,6 +983,7 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: L
 		.without_time()
 		.with_writer(move || writer.clone())
 		.finish();
+	crate::test_tracing::install();
 	let _capture = tracing::subscriber::set_default(subscriber);
 	let leases = Arc::new(leases);
 	let mut step = Scope::new(&leases);
@@ -1763,6 +1764,7 @@ mod worker_step_log_cases {
 			.with_max_level(tracing::Level::INFO)
 			.with_writer(capture.clone())
 			.finish();
+		crate::test_tracing::install();
 
 		OutsideTx::with_owner(OutsideTx::with_root(
 			|_| {},

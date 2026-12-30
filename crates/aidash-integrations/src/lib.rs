@@ -139,3 +139,31 @@ pub mod blob_store;
 
 #[cfg(feature = "cloud-adapters")]
 pub mod data_protection;
+
+#[cfg(all(test, feature = "cloud-adapters"))]
+pub(crate) mod test_tracing {
+	use std::sync::Once;
+
+	struct AlwaysEnabled;
+
+	impl tracing::Subscriber for AlwaysEnabled {
+		fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+			true
+		}
+		fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+			tracing::span::Id::from_u64(1)
+		}
+		fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+		fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+		fn event(&self, _: &tracing::Event<'_>) {}
+		fn enter(&self, _: &tracing::span::Id) {}
+		fn exit(&self, _: &tracing::span::Id) {}
+	}
+
+	pub(crate) fn install() {
+		static INSTALL: Once = Once::new();
+		INSTALL.call_once(|| {
+			let _ = tracing::subscriber::set_global_default(AlwaysEnabled);
+		});
+	}
+}
