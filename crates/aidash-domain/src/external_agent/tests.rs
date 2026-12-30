@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
 	budgets::{Allowance, Budgets, NewReservation, Purpose, Reserved, TenantBudget},
-	consent::{ConnectionScope, ConnectionWorkspaceScope},
+	consent::{ConnectionScope, ConnectionWorkspaceScope, ConsentRefusal},
 	refusal::WorkRefusal,
 	task::{AgentRef, GoalText, NewTask, RunKind, TaskLimits},
 	tenant::{
@@ -106,7 +106,7 @@ impl Turn {
 			tenant_id: tenant.id,
 			workspace_scope: ConnectionWorkspaceScope::AllWorkspaces,
 			destinations: ["api.openai.com".to_owned()].into(),
-			operations: ["prompt".to_owned()].into(),
+			operations: ["inference".to_owned()].into(),
 			revoked_at: None,
 		};
 		Self {
@@ -130,7 +130,11 @@ impl Turn {
 				tenant: &self.tenant,
 				workspace: &self.workspace,
 				offering: Offering::Cloud,
-				connection,
+				gateway: connection.map(|connection| GatewayCall {
+					connection,
+					destination: "api.openai.com",
+					operation: "inference",
+				}),
 				task: &self.task,
 				run: &self.run,
 				authority: &self.authority,
@@ -244,6 +248,17 @@ fn a_turn_uses_the_connection_that_the_agent_names_while_the_workspace_may() {
 	}
 	turn.connection.revoked_at = Some(NOW);
 	assert_eq!(turn.admit(), Err(ConsentRefusal::ConnectionRevoked.into()));
+}
+
+/// Otherwise its key would go where no Administrator allowed it to go.
+#[rstest]
+#[case::another_host(|scope: &mut ConnectionScope| scope.destinations = ["api.github.com".into()].into())]
+#[case::another_operation(|scope: &mut ConnectionScope| scope.operations = ["issues.create".into()].into())]
+fn a_turn_stays_inside_the_scope_of_the_connection(#[case] narrow: fn(&mut ConnectionScope)) {
+	let mut turn = Turn::new(TenantKind::Shared, Some(CONNECTION));
+	assert!(turn.admit().is_ok());
+	narrow(&mut turn.connection);
+	assert_eq!(turn.admit(), Err(ConsentRefusal::OutsideScope.into()));
 }
 
 #[test]

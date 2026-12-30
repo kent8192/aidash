@@ -6,7 +6,7 @@
 
 use crate::agent_engine::AgentEngine;
 use crate::budgets::{Reservation, ReservationState};
-use crate::consent::{ConsentRefusal, WorkspaceConnection};
+use crate::consent::WorkspaceConnection;
 use crate::ids::{AttemptId, ConnectionId, TenantId};
 use crate::offering::Offering;
 use crate::registry::EntityRef;
@@ -139,11 +139,22 @@ pub struct TurnChecks<'a> {
 	pub tenant: &'a Tenant,
 	pub workspace: &'a Workspace,
 	pub offering: Offering,
-	/// The Connection that the Agent names, as the Workspace may use it now.
-	pub connection: Option<WorkspaceConnection<'a>>,
+	/// The call that the gateway would pay for, if the Agent names a Connection.
+	pub gateway: Option<GatewayCall<'a>>,
 	pub task: &'a Task,
 	pub run: &'a TaskRun,
 	pub authority: &'a RunAuthority,
+}
+
+/// A harness's call of its model, to which the Egress gateway attaches the key of a Connection.
+#[derive(Debug, Clone, Copy)]
+pub struct GatewayCall<'a> {
+	/// The Connection that the Agent names, as the Workspace may use it now.
+	pub connection: WorkspaceConnection<'a>,
+	/// The host that gets the key: the vendor's own, or that of a gateway the Tenant uses.
+	pub destination: &'a str,
+	/// The name that the use of a model has among the permitted operations.
+	pub operation: &'a str,
 }
 
 impl ExternalAgentSnapshot {
@@ -165,7 +176,7 @@ impl ExternalAgentSnapshot {
 			tenant,
 			workspace,
 			offering,
-			connection,
+			gateway,
 			task,
 			run,
 			authority,
@@ -191,14 +202,15 @@ impl ExternalAgentSnapshot {
 		let mode =
 			ExternalAgentAuthMode::select(self.harness, self.connection_id, tenant, offering)?;
 		if let Some(pays) = self.connection_id {
-			let connection = connection
-				.filter(|used| {
-					used.workspace_id() == workspace.id && used.scope().connection_id == pays
+			let call = gateway
+				.filter(|call| {
+					call.connection.workspace_id() == workspace.id
+						&& call.connection.scope().connection_id == pays
 				})
 				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
-			if connection.scope().revoked_at.is_some() {
-				return Err(ConsentRefusal::ConnectionRevoked.into());
-			}
+			call.connection
+				.scope()
+				.allows(call.operation, call.destination)?;
 		}
 		Ok(mode)
 	}

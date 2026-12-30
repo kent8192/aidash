@@ -162,9 +162,15 @@ impl RunActivity {
 		{
 			return refuse("the counts and the cost of an activity are from 0 to 2^63 - 1");
 		}
+		// Checked as they are recorded: leaving out a control character can complete a path.
+		let label = one_line(&new.label);
+		let status = new
+			.status
+			.map(|status| one_line(&status))
+			.filter(|status| !status.is_empty());
 		let is_named = |text: &str| names_credentials(text, harness_kind);
-		if is_named(&new.label)
-			|| new.status.as_deref().is_some_and(is_named)
+		if is_named(&label)
+			|| status.as_deref().is_some_and(is_named)
 			|| new
 				.payload
 				.iter()
@@ -172,7 +178,6 @@ impl RunActivity {
 		{
 			return refuse("an activity cannot name a credential profile or a secret's path");
 		}
-		let label = headline(&new.label);
 		if label.is_empty() {
 			return refuse("an activity needs a label");
 		}
@@ -184,11 +189,8 @@ impl RunActivity {
 			sequence,
 			harness_kind,
 			activity_kind: new.kind,
-			label,
-			status: new
-				.status
-				.map(|status| headline(&status))
-				.filter(|status| !status.is_empty()),
+			label: shortened(label),
+			status: status.map(shortened),
 			started_at: new.started_at,
 			finished_at: new.finished_at,
 			input_tokens,
@@ -200,15 +202,15 @@ impl RunActivity {
 	}
 }
 
-/// A tool's title can be a whole script. People see its first line's worth.
-fn headline(text: &str) -> String {
-	let line: String = text
-		.split_whitespace()
+fn one_line(text: &str) -> String {
+	text.split_whitespace()
 		.collect::<Vec<_>>()
 		.join(" ")
-		.chars()
-		.filter(|c| !c.is_control())
-		.collect();
+		.replace(char::is_control, "")
+}
+
+/// A tool's title can be a whole script. People see its first line's worth.
+fn shortened(line: String) -> String {
 	match line.char_indices().nth(MAX_HEADLINE_CHARS) {
 		Some((end, _)) => format!("{}…", &line[..end]),
 		None => line,
@@ -226,33 +228,46 @@ fn any_text(value: &Value, test: &impl Fn(&str) -> bool) -> bool {
 	}
 }
 
-/// Whether a path anywhere in `text` leads to where credentials are mounted.
+/// Whether a path anywhere in `text` leads to where credentials are mounted. It reads paths that
+/// are written out; a command that puts one together is for the sandbox to refuse.
 fn names_credentials(text: &str, harness: HarnessKind) -> bool {
-	// The home directory of an External Agent is its signed-in account.
-	let text = if harness.is_external() {
-		&text
+	// Nobody sees a control character, so it does not divide a path.
+	let mut text = text.replace(|c: char| c.is_control() && !c.is_whitespace(), "");
+	if harness.is_external() {
+		// The home directory of an External Agent is its signed-in account.
+		text = text
 			.replace("${HOME}", "/profile")
-			.replace("$HOME", "/profile")
-	} else {
-		text
-	};
+			.replace("$HOME", "/profile");
+	}
 	text.split(|c: char| !(c.is_alphanumeric() || "/._-~".contains(c)))
-		.any(|word| match word.strip_prefix('~') {
-			Some(path) if path.starts_with('/') => harness.is_external(),
-			_ => word.starts_with('/') && leads_to_credentials(word),
+		.any(|word| {
+			// A flag may have its path attached, as in `-C/run/secrets`.
+			let path = if word.starts_with('-') {
+				word.trim_start_matches(|c| c != '/')
+			} else {
+				word
+			};
+			match path.strip_prefix('~') {
+				Some(rest) if rest.starts_with('/') => harness.is_external(),
+				_ => leads_to_credentials(path),
+			}
 		})
 }
 
+/// Whether `path` is in one of [`CREDENTIAL_ROOTS`]. A relative one that climbs out of where it
+/// starts is read from the root, because nothing here tells which directory that is.
 fn leads_to_credentials(path: &str) -> bool {
+	let mut from_root = path.starts_with('/');
 	let mut parts = Vec::new();
 	for part in path.split('/') {
 		match part {
 			"" | "." => {}
-			".." => {
-				parts.pop();
-			}
+			".." => from_root |= parts.pop().is_none(),
 			part => parts.push(part),
 		}
+	}
+	if !from_root {
+		return false;
 	}
 	let path = format!("/{}/", parts.join("/"));
 	CREDENTIAL_ROOTS.iter().any(|root| path.starts_with(root))

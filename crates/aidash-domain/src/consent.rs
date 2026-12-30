@@ -159,15 +159,25 @@ impl ConnectionScope {
 		})
 	}
 
-	/// Checked again when the call leaves, not only when it is asked for.
-	pub fn covers(&self, call: &ExactCall) -> std::result::Result<(), ConsentRefusal> {
+	/// Whether its credential may go to `destination` for `operation` now.
+	pub fn allows(
+		&self,
+		operation: &str,
+		destination: &str,
+	) -> std::result::Result<(), ConsentRefusal> {
 		if self.revoked_at.is_some() {
 			return Err(ConsentRefusal::ConnectionRevoked);
 		}
-		if self.connection_id != call.connection_id
-			|| !self.operations.contains(&call.operation)
-			|| !self.destinations.contains(&call.destination)
-		{
+		if !self.operations.contains(operation) || !self.destinations.contains(destination) {
+			return Err(ConsentRefusal::OutsideScope);
+		}
+		Ok(())
+	}
+
+	/// Checked again when the call leaves, not only when it is asked for.
+	pub fn covers(&self, call: &ExactCall) -> std::result::Result<(), ConsentRefusal> {
+		self.allows(&call.operation, &call.destination)?;
+		if self.connection_id != call.connection_id {
 			return Err(ConsentRefusal::OutsideScope);
 		}
 		Ok(())

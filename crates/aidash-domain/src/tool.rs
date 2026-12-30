@@ -143,11 +143,7 @@ pub fn connection_for<'a>(
 			match named {
 				// Whether it may carry the call is for consent to say, with its own reason.
 				Some(id) => scope.connection_id == id,
-				None => {
-					scope.revoked_at.is_none()
-						&& scope.destinations.contains(destination)
-						&& scope.operations.contains(operation)
-				}
+				None => scope.allows(operation, destination).is_ok(),
 			}
 		});
 	match (fitting.next(), fitting.next()) {

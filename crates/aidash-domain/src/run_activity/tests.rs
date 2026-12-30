@@ -134,6 +134,10 @@ fn a_step_ends_after_it_starts_and_counts_from_zero() {
 #[case::detour("/work/../profile/auth.json")]
 #[case::doubled("//profile//auth.json")]
 #[case::url("file:///profile/auth.json")]
+#[case::attached_to_a_flag("tar -C/run/secrets/app -c .")]
+#[case::climbing("cat ../../profile/auth.json")]
+#[case::climbing_late("cat src/../../profile/auth.json")]
+#[case::unprintable("/pro\u{7}file/auth.json")]
 fn no_step_names_where_credentials_are_kept(#[case] text: &str) {
 	let places: [fn(&mut NewActivity, &str); 5] = [
 		|new, text| new.label = text.into(),
@@ -162,6 +166,7 @@ fn no_step_names_where_credentials_are_kept(#[case] text: &str) {
 #[case("cat ~/.claude/.credentials.json")]
 #[case("cat $HOME/.codex/auth.json")]
 #[case("cat \"${HOME}/.codex/auth.json\"")]
+#[case("tar -C$HOME/.codex -c .")]
 fn the_home_directory_of_an_external_agent_is_its_account(#[case] command: &str) {
 	let ran = |harness| {
 		let label = command.into();
@@ -182,6 +187,8 @@ fn the_home_directory_of_an_external_agent_is_its_account(#[case] command: &str)
 #[case("Edit /work/profile/page.tsx")]
 #[case("Read src/profile/mod.rs and /context/files/run/secrets.md")]
 #[case("Compare /profiles/a with /running/b")]
+#[case("Compare ./profile/a with src/../profile/b")]
+#[case("cc -I/work/profile/include")]
 fn a_file_that_only_sounds_like_it_is_fine(#[case] label: &str) {
 	let label = label.to_owned();
 	let new = NewActivity {
