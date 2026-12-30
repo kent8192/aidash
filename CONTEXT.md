@@ -28,7 +28,7 @@ that Tenant.
 **Tenant Configurator** is the built-in conversational administration Agent
 for configuring a Tenant's Registry, Workspaces and settings within the
 authority of the administrator running it. Entering secret values or
-allowed hosts, viewing webhook signing secrets and purging a Tenant or
+the hosts a credential goes to, viewing webhook signing secrets and purging a Tenant or
 Workspace remain direct human actions.
 
 **Workspace** belongs to one Tenant and is the isolation boundary for

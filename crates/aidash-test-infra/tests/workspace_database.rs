@@ -236,7 +236,10 @@ async fn external_environment_clones_a_schema_that_binds_every_login() {
 		),
 	];
 	let writes = [
-		// A Worker may lock the row of a Workspace and not change it.
+		(
+			"UPDATE workspaces SET updated_at = updated_at RETURNING id".to_owned(),
+			Ok(vec![own.get()]),
+		),
 		(
 			"UPDATE workspaces SET label = label RETURNING id".to_owned(),
 			Ok(vec![own.get()]),
@@ -314,6 +317,11 @@ async fn external_environment_clones_a_schema_that_binds_every_login() {
 		}
 		if [postgres::OWNER, postgres::SERVER, "aidash_worker"].contains(&login) {
 			for (statement, expected) in &writes {
+				// A Worker may lock the row of a Workspace and not change it.
+				let expected = match login {
+					"aidash_worker" if statement.contains("SET label") => &Err("42501".to_owned()),
+					_ => expected,
+				};
 				let changed = ids(&mut connection, &acme.workspace_scope(own), statement).await;
 				assert_eq!(changed, *expected, "{login} {statement}");
 			}

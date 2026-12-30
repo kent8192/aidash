@@ -7,6 +7,7 @@ use crate::{
 use aidash_domain::{
 	HarnessKind, RunKind,
 	duties::{Definition, Delivery, EventInput},
+	egress::AllowedHosts,
 	external_agent::Harness,
 	identity::Principal,
 	run_activity::{ActivityUsage, NewActivity, RunActivityKind},
@@ -316,4 +317,33 @@ fn a_step_is_never_lost_over_its_wording(
 			98_304
 		)
 	);
+}
+
+#[test]
+fn a_subscription_reaches_its_vendor_where_the_workspace_reaches_no_host() {
+	let (mut ws, auths) = participants(1, NOW);
+	let auth = auths[0];
+	ws.workspace.network = AllowedHosts::none();
+	assert_eq!(ws.allowed_hosts(auth, NOW).unwrap(), AllowedHosts::none());
+
+	let agent = ws.participant(auth, NOW).unwrap().agent();
+	let runs_on = |ws: &mut WorkspaceState, connection_id| {
+		std::sync::Arc::make_mut(&mut ws.registry)
+			.agents
+			.get_mut(&agent)
+			.unwrap()
+			.definition
+			.engine = AgentEngine::ExternalAcp {
+			harness: Harness::ClaudeCode,
+			model: None,
+			connection_id,
+		};
+		ws.allowed_hosts(auth, NOW).unwrap()
+	};
+	// Its model requests go through the Egress gateway itself.
+	let paid = runs_on(&mut ws, Some(Uuid::from_u128(77).into()));
+	assert_eq!(paid, AllowedHosts::none());
+	let subscribed = runs_on(&mut ws, None);
+	assert!(subscribed.permits("api.anthropic.com", true));
+	assert!(!subscribed.permits("example.com", true));
 }

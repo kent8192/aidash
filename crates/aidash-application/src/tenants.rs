@@ -14,6 +14,7 @@ use aidash_domain::{
 	TenantMembership, TenantRole, TenantSlug, Workspace, WorkspaceAccessMode, WorkspaceId,
 	WorkspaceMembership, WorkspaceSlug,
 	budgets::BudgetMonth,
+	egress::AllowedHosts,
 	ids::{IdentityId, InvitationId},
 	offering::Offering,
 	tenant::InvitedRole,
@@ -131,6 +132,8 @@ pub struct NewWorkspace {
 	pub access_mode: WorkspaceAccessMode,
 	/// `None` leaves it as the kind of the Tenant sets it.
 	pub dreaming_enabled: Option<bool>,
+	/// `None` lets it connect to every public host.
+	pub network: Option<AllowedHosts>,
 	/// Who can read a Restricted Workspace beside whoever creates it.
 	pub member_ids: BTreeSet<IdentityId>,
 	/// That everyone in it will read all of it. There is nothing in it yet, so clients need not ask.
@@ -232,6 +235,9 @@ impl TenantState {
 		let mut workspace = Workspace::new(Uuid::new_v4().into(), by, slug, new.label, now)?;
 		if let Some(enabled) = new.dreaming_enabled {
 			workspace.set_dreaming(by, enabled, now)?;
+		}
+		if let Some(network) = new.network {
+			workspace.set_network(by, network, now)?;
 		}
 		let is_restricted = new.access_mode == WorkspaceAccessMode::Restricted;
 		if is_restricted || !new.member_ids.is_empty() {

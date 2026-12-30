@@ -107,13 +107,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
 			}
 		})
 		.transpose()?;
+	let proxy = pod::proxy()?;
 	let mounts = Mounts {
 		adapters: &adapters,
 		profile: &profile,
 		work: &work,
 		session: session_dir.as_deref(),
 		authentication_challenge_file: authentication_challenge_file.as_deref(),
-		proxy: pod::proxy()?,
+		proxy: proxy.as_deref(),
 	};
 	// The job is the first line of stdin (or all of it, up to end of input). The
 	// Runner keeps stdin open for a prompt job and writes permission answers on

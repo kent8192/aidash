@@ -48,6 +48,7 @@ RETURNS TABLE (
     access_mode text,
     created_by uuid,
     dreaming_enabled boolean,
+    network jsonb,
     created_at timestamptz,
     updated_at timestamptz,
     is_member boolean
@@ -68,7 +69,7 @@ BEGIN
     PERFORM set_config('aidash.scope_mode', 'system', true);
     RETURN QUERY
         SELECT w.id, w.tenant_id, w.slug, w.label, w.access_mode, w.created_by, w.dreaming_enabled,
-               w.created_at, w.updated_at, readable.is_member
+               w.network, w.created_at, w.updated_at, readable.is_member
         FROM public.tenant_members m
         JOIN public.tenants t ON t.id = m.tenant_id
         JOIN public.workspaces w ON w.tenant_id = m.tenant_id

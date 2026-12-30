@@ -54,6 +54,13 @@ fn administrators_make_and_set_workspaces_without_being_in_them(
 	);
 	assert_eq!(because(workspace.rename(by, "Team", NOW)), refusal);
 	assert_eq!(because(workspace.set_dreaming(by, true, NOW)), refusal);
+	let none = AllowedHosts::none();
+	assert_eq!(workspace.network, AllowedHosts::default());
+	assert_eq!(
+		because(workspace.set_network(by, none.clone(), NOW)),
+		refusal
+	);
+	assert_eq!(workspace.network == none, refusal.is_none());
 	assert_eq!(
 		because(workspace.set_access_mode(by, None, WorkspaceAccessMode::Restricted, NOW)),
 		refusal
@@ -233,6 +240,10 @@ fn access_to_one_workspace_says_nothing_about_another() {
 	);
 	assert_eq!(
 		because(foreign.set_dreaming(owner, true, NOW)),
+		Some(ForbiddenReason::WrongScope)
+	);
+	assert_eq!(
+		because(foreign.set_network(owner, AllowedHosts::none(), NOW)),
 		Some(ForbiddenReason::WrongScope)
 	);
 	let inside = Access::read(&workspace(10, &shared), owner, None).unwrap();

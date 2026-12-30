@@ -5,7 +5,6 @@ use std::{
 	collections::HashSet,
 	ffi::OsString,
 	io,
-	net::SocketAddr,
 	path::{Path, PathBuf},
 	process::Stdio,
 	sync::{Arc, Mutex},
@@ -246,8 +245,9 @@ pub struct Mounts<'a> {
 	/// does not advertise profile snapshots.
 	pub session: Option<&'a Path>,
 	pub authentication_challenge_file: Option<&'a Path>,
-	/// A Deployment-owned CONNECT proxy selected outside the model request.
-	pub proxy: Option<SocketAddr>,
+	/// The address of the CONNECT proxy, with any credential it takes. It comes from the
+	/// supervisor and never from the model request.
+	pub proxy: Option<&'a str>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -470,7 +470,7 @@ pub async fn run_streaming(
 async fn claude_login_required(
 	adapters: &Path,
 	profile: &Path,
-	proxy: Option<SocketAddr>,
+	proxy: Option<&str>,
 	timeout: Duration,
 	cancel: &CancellationToken,
 ) -> bool {
@@ -504,7 +504,7 @@ async fn claude_account_login(
 	profile: &Path,
 	work: &Path,
 	challenge_file: Option<&Path>,
-	proxy: Option<SocketAddr>,
+	proxy: Option<&str>,
 	timeout: Duration,
 	cancel: &CancellationToken,
 ) -> Result<Result<Outcome, TurnError>, ProcessError> {
@@ -553,7 +553,7 @@ fn command(
 	session: Option<&Path>,
 	program: &str,
 	auth: Option<(Harness, &Path)>,
-	proxy: Option<SocketAddr>,
+	proxy: Option<&str>,
 	gateway_host: Option<&str>,
 ) -> Command {
 	let mut command = Command::new(adapters.join(program));
@@ -572,10 +572,9 @@ fn command(
 		_ => "localhost,127.0.0.1,::1".to_owned(),
 	};
 	if let Some(proxy) = proxy {
-		let endpoint = format!("http://{proxy}");
 		command
-			.env("HTTPS_PROXY", &endpoint)
-			.env("HTTP_PROXY", endpoint)
+			.env("HTTPS_PROXY", proxy)
+			.env("HTTP_PROXY", proxy)
 			.env("NO_PROXY", &no_proxy)
 			.env("NODE_USE_ENV_PROXY", "1");
 	} else if gateway_host.is_some() {

@@ -334,6 +334,9 @@ execution:
     sharedNodePool: false
     # Managed deployments set replicas to zero until database migration completes.
     suspended: false
+    # False limits a Workspace that allows all public hosts to the official
+    # package sources and the hosts it lists.
+    allowAllHosts: true
     limits:
       { sent_bytes: 1073741824, received_bytes: 1073741824, requests: 1000 }
   limits:

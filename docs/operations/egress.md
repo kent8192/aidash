@@ -10,10 +10,10 @@ Runner environments, arguments, logs, and tool results.
 1. Verify the Workspace ID. The Owner configures accounts, destinations,
    and operations. A Shared Workspace cannot use a Member's personal
    ChatGPT plan. On expiry, stop and restore the intended Connection.
-2. Check the destination and operation against the Connection. Official
-   package sources are allowed by default. Use dedicated tools for public
-   searches and browsing. Other hosts require the Owner's permission.
-   Deny out-of-scope calls even if a person consents.
+2. Check the destination and operation against the Connection. Deny
+   out-of-scope calls even if a person consents. Hosts that a process
+   reaches without a Connection follow the Workspace's network policy
+   (see below).
 3. For a known read, verify the actual tool schema and check that the call
    discloses no new private data. An MCP `readOnlyHint` alone is insufficient.
    For external changes, new disclosures, or uncertain effects, require
@@ -27,6 +27,34 @@ Runner environments, arguments, logs, and tool results.
 5. Revoke the Connection during a test transfer. Confirm that open
    responses and tunnels close and that usage settles once. Repeat
    after a Worker takes over the Run. The old generation must lose access.
+
+## Choose which public hosts a Workspace reaches
+
+Commands and Python in an Execution Pod, Live previews and External Agents
+connect through the gateway with a credential of their Run. The Workspace's
+`network` says where to. A Tenant Owner or Administrator sets it in Settings,
+through the Tenant Configurator or with `PATCH /api/workspaces/{id}`:
+
+| `network`                                          | Reached           |
+| -------------------------------------------------- | ----------------- |
+| `{"allow_all": true, "hosts": []}` (default)       | Every public host |
+| `{"allow_all": false, "hosts": ["*.example.com"]}` | The listed hosts  |
+| `{"allow_all": false, "hosts": []}`                | No host           |
+
+The gateway reads the policy again every few seconds, so a change also ends
+open connections to hosts that are no longer allowed. It refuses private,
+loopback, link-local and metadata addresses under every policy. Goal judges
+and Script tools get no tunnel at all; a Script reaches its declared services.
+
+An External Agent on a personal subscription always reaches its own vendor's
+sign-in and model hosts (`Harness::vendor_hosts` in `aidash-domain`), because
+it cannot work without them. Sign-in jobs and Goal judges use the operator's
+vendor proxy, and so do all jobs of a Deployment without a gateway.
+
+To keep a Deployment from allowing every host, set
+`execution.egress.allowAllHosts` to `false` in the chart, or
+`AIDASH_EGRESS_ALLOW_ALL=false` on the gateway. A Workspace that allows all
+hosts then reaches the official package sources and the hosts it lists.
 
 ## Reconcile an unknown outcome
 

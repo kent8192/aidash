@@ -85,7 +85,8 @@ impl EgressGrant {
 	}
 }
 
-/// Hosts a Scratch Space may reach by default (#845): each ecosystem's official,
+/// The package sources a Scratch Space may reach where the operator permits no
+/// all-host access (#845): each ecosystem's official,
 /// anonymously readable package sources and the delivery hosts they send
 /// downloads to, and the hosts a tool fetches itself or its runtime from. No
 /// unofficial mirrors, no new general-purpose content hosts, and nothing whose
@@ -155,14 +156,40 @@ pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
 	"cdn.quay.io",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// How many hosts one Workspace can list.
+pub const MAX_ALLOWED_HOSTS: usize = 512;
+
+/// The public hosts that what runs in a Workspace can connect to. The Egress gateway refuses
+/// private, loopback, link-local and metadata addresses whatever this says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AllowedHosts {
+	/// Host names such as `api.example.com`, or `*.example.com` for all names below one. With
+	/// `allow_all` false, an empty list blocks every connection.
 	pub hosts: Vec<String>,
+	/// Whether every public host is allowed, listed or not.
 	pub allow_all: bool,
 }
 impl Default for AllowedHosts {
+	/// Every public host.
 	fn default() -> Self {
+		Self {
+			hosts: Vec::new(),
+			allow_all: true,
+		}
+	}
+}
+impl AllowedHosts {
+	/// No host at all.
+	pub fn none() -> Self {
+		Self {
+			hosts: Vec::new(),
+			allow_all: false,
+		}
+	}
+
+	/// The [`DEFAULT_ALLOWED_HOSTS`] and nothing else.
+	pub fn package_sources() -> Self {
 		Self {
 			hosts: DEFAULT_ALLOWED_HOSTS
 				.iter()
@@ -171,18 +198,43 @@ impl Default for AllowedHosts {
 			allow_all: false,
 		}
 	}
-}
-impl AllowedHosts {
-	/// An Administrator chooses additional hosts. All-host access also
-	/// requires deployment permission. Host access never proves a call read-only.
+
+	/// The same hosts as they are stored: trimmed, in lower case and each of them once.
+	pub fn normalized(self) -> Result<Self> {
+		let mut hosts: Vec<String> = Vec::new();
+		for entry in &self.hosts {
+			let host = entry.trim().to_ascii_lowercase();
+			if !is_host_name(host.strip_prefix("*.").unwrap_or(&host)) {
+				return Err(Error::Invalid(format!(
+					"{entry:?} is not a host name or a *.domain wildcard"
+				)));
+			}
+			if !hosts.contains(&host) {
+				hosts.push(host);
+			}
+			if hosts.len() > MAX_ALLOWED_HOSTS {
+				return Err(Error::Invalid(format!(
+					"a Workspace lists at most {MAX_ALLOWED_HOSTS} hosts"
+				)));
+			}
+		}
+		Ok(Self {
+			hosts,
+			allow_all: self.allow_all,
+		})
+	}
+
+	/// All-host access also requires the operator's permission. Without it, a Workspace that
+	/// allows all hosts reaches the package sources and the hosts it lists. Host access never
+	/// proves a call read-only.
 	pub fn permits(&self, host: &str, operator_allows_all: bool) -> bool {
 		if host.is_empty() || !host.is_ascii() {
 			return false;
 		}
-		if self.allow_all && operator_allows_all {
+		let host = host.to_ascii_lowercase();
+		if self.allow_all && (operator_allows_all || DEFAULT_ALLOWED_HOSTS.contains(&&*host)) {
 			return true;
 		}
-		let host = host.to_ascii_lowercase();
 		self.hosts.iter().any(|pattern| {
 			let pattern = pattern.to_ascii_lowercase();
 			if let Some(suffix) = pattern.strip_prefix("*.") {
@@ -195,6 +247,18 @@ impl AllowedHosts {
 			}
 		})
 	}
+}
+
+fn is_host_name(name: &str) -> bool {
+	name.len() <= 253
+		&& name.split('.').all(|label| {
+			matches!(label.len(), 1..=63)
+				&& !label.starts_with('-')
+				&& !label.ends_with('-')
+				&& label
+					.bytes()
+					.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+		})
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -2558,7 +2558,7 @@ mod tests {
 			}
 			let mut current = self.0.resolve(c).await?;
 			if self.2.load(Ordering::SeqCst) {
-				current.allowed_hosts.hosts.clear();
+				current.allowed_hosts = AllowedHosts::none();
 			}
 			Ok(current)
 		}
@@ -3169,6 +3169,57 @@ mod tests {
 			1,
 			"a third host passes the rule once"
 		);
+	}
+
+	#[tokio::test]
+	async fn no_private_address_is_reached_even_where_every_host_is_allowed() {
+		let mut settings = test_settings();
+		settings.allowed_hosts.allow_all = true;
+		settings.operator_allows_all = true;
+		let scopes = Arc::new(MemoryScopes::new("token".into(), settings));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let (stop, receiver) = tokio::sync::watch::channel(false);
+		let server = tokio::spawn(super::super::serve_with_scopes(
+			listener,
+			scopes,
+			Default::default(),
+			receiver,
+		));
+		for host in [
+			"127.0.0.1",
+			"localhost",
+			"0.0.0.0",
+			"10.0.0.1",
+			"172.16.0.1",
+			"192.168.0.1",
+			"100.64.0.1",
+			"169.254.169.254",
+			"[::1]",
+			"[fd00::1]",
+			"[fe80::1]",
+			"[::ffff:169.254.169.254]",
+		] {
+			for request in [
+				format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443"),
+				format!("GET http://{host}/ HTTP/1.1\r\nHost: {host}"),
+			] {
+				let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+				let request = format!(
+					"{request}\r\nProxy-Authorization: Bearer token\r\nConnection: close\r\n\r\n"
+				);
+				client.write_all(request.as_bytes()).await.unwrap();
+				let mut response = String::new();
+				client.read_to_string(&mut response).await.unwrap();
+				assert!(response.starts_with("HTTP/1.1 403"), "{host}: {response}");
+				assert!(
+					response.contains("egress_destination_forbidden"),
+					"{host}: {response}"
+				);
+			}
+		}
+		stop.send(true).unwrap();
+		server.await.unwrap().unwrap();
 	}
 
 	#[tokio::test]

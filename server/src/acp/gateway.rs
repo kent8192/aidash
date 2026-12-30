@@ -15,7 +15,7 @@ use aidash_integrations::{
 };
 use app::workspace_secrets::{SecretCall, endpoint_destination};
 use async_trait::async_trait;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use std::time::Instant;
 use tokio::sync::Mutex;
 
@@ -38,6 +38,27 @@ pub(super) fn address(
 	let url = ModelApi::from(turn.agent.harness).base_url(origin, operation);
 	let token = tokens::of_run(store, tokens::Purpose::Gateway, tenant, auth, operation)?;
 	Ok((url, token))
+}
+
+/// The proxy through which the harness of a Run and the commands it starts reach the hosts that
+/// their Workspace allows. `None` if this Deployment has no gateway: a Pod then only has the way to
+/// the vendors that its operator set up.
+pub(super) fn proxy(
+	store: &Store,
+	runner: &Runner,
+	tenant: TenantId,
+	auth: RunAuthority,
+) -> app::Result<Option<SecretString>> {
+	let Ok(origin) = runner.external_agents()?.gateway(tenant, auth.workspace_id) else {
+		return Ok(None);
+	};
+	let credential = crate::egress::issue_for_pod(store, tenant, auth)?;
+	let invalid = || app::Error::Internal("invalid address of the Egress gateway".into());
+	let mut url = reqwest::Url::parse(origin).map_err(|_| invalid())?;
+	url.set_username("aidash").map_err(|()| invalid())?;
+	url.set_password(Some(credential.expose_secret()))
+		.map_err(|()| invalid())?;
+	Ok(Some(url.as_str().trim_end_matches('/').into()))
 }
 
 #[derive(Debug, Serialize, Deserialize)]

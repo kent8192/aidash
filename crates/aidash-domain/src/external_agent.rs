@@ -41,6 +41,31 @@ text_enum! {
 	}
 }
 
+impl Harness {
+	/// The hosts on which the vendor signs in a subscription and answers its model requests, as
+	/// the vendor documents them for firewalls. Without them the harness can't work at all.
+	pub const fn vendor_hosts(self) -> &'static [&'static str] {
+		match self {
+			// https://code.claude.com/docs/en/network-config
+			Self::ClaudeCode => &["api.anthropic.com", "claude.ai", "platform.claude.com"],
+			// https://help.openai.com/en/articles/9247338
+			Self::Codex => &["chatgpt.com", "auth.openai.com", "api.openai.com"],
+			// https://antigravity.google/docs/business/networking
+			Self::Antigravity => &[
+				"accounts.google.com",
+				"oauth2.googleapis.com",
+				"www.googleapis.com",
+				"antigravity.google",
+				"businessaicode.googleapis.com",
+				"cloudcode-pa.googleapis.com",
+				"daily-cloudcode-pa.googleapis.com",
+				"aicode.googleapis.com",
+				"cloudresourcemanager.googleapis.com",
+			],
+		}
+	}
+}
+
 /// How an External Agent signs in to its vendor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

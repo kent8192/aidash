@@ -487,11 +487,72 @@ test("names change where they are set", async ({ page }) => {
   await page
     .getByRole("article")
     .getByRole("button", { name: "Save", exact: true })
+    .first()
     .click();
   await expect(page.getByRole("link", { name: "Open Reading" })).toBeVisible();
   await page.getByLabel("Tenant name").fill("Heron Lab");
   await page.getByRole("button", { name: "Save", exact: true }).first().click();
   await expect(page.locator("#main h2").first()).toHaveText("Heron Lab");
+});
+
+test("an administrator decides where the tools of a Workspace connect", async ({
+  page,
+  world,
+}) => {
+  await page.goto(settings(`?workspace=${sharedId}`));
+  const form = page.getByRole("group", { name: "Outbound network" });
+  const policy = form.getByLabel("Connection policy");
+  const save = form.getByRole("button", { name: "Save", exact: true });
+  const saved = () =>
+    world.workspaces.find(({ id }) => id === sharedId)?.network;
+  await expect(policy).toHaveValue("all");
+  await expect(save).toBeDisabled();
+
+  await policy.selectOption("Allow listed hosts only");
+  await save.click();
+  await expect(form.getByRole("alert")).toHaveText(
+    'Enter at least one host, or choose "Block all outbound connections".',
+  );
+  const hosts = form.getByLabel("Allowed hosts");
+  await hosts.fill("https://example.com/");
+  await save.click();
+  await expect(form.getByRole("alert")).toHaveText(
+    '"https://example.com/" is not a valid hostname or *.domain wildcard.',
+  );
+  expect(saved()).toEqual({ allow_all: true, hosts: [] });
+  await hosts.fill("*.Example.com");
+  await form
+    .getByRole("button", { name: "Add standard package registries" })
+    .click();
+  await expect(hosts).toHaveValue(/^\*\.example\.com\n[^]*pypi\.org/);
+  await save.click();
+  await expect.poll(() => saved()?.hosts[0]).toBe("*.example.com");
+  expect(saved()?.allow_all).toBe(false);
+  await page.reload();
+  await expect(hosts).toHaveValue(/pypi\.org/);
+
+  await policy.selectOption("Block all outbound connections");
+  await expect(hosts).toBeHidden();
+  await save.click();
+  await expect.poll(saved).toEqual({ allow_all: false, hosts: [] });
+  await page.reload();
+  await expect(policy).toHaveValue("none");
+});
+
+test.describe("the only Workspace of one person", () => {
+  test.use({ start: "personal" });
+
+  test("has its connection policy beside its name", async ({ page, world }) => {
+    await page.goto(`/t/${personalTenant}/settings`);
+    const form = page.getByRole("group", { name: "Outbound network" });
+    await form
+      .getByLabel("Connection policy")
+      .selectOption("Block all outbound connections");
+    await form.getByRole("button", { name: "Save", exact: true }).click();
+    await expect
+      .poll(() => world.workspaces[0].network)
+      .toEqual({ allow_all: false, hosts: [] });
+  });
 });
 
 test.describe("the end of a place", () => {
