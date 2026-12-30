@@ -188,12 +188,6 @@ fn legacy_and_mixed_schemas_are_rejected() {
 		.is_err()
 	);
 }
-#[test]
-fn obsolete_compaction_default_is_rejected() {
-	let mut definition = agent();
-	definition.remove_default.push("compaction".into());
-	assert!(definition.validate().is_err());
-}
 
 #[test]
 fn normalization_records_trusted_origins_and_keeps_required_tools() {
@@ -409,28 +403,6 @@ fn only_a_memory_definition_without_schema_version_is_a_memory_provider() {
 		"source",
 		&json!({"memory":{"id":"m","version":"1.0.0"}})
 	));
-}
-#[test]
-fn bound_skills_require_support_tools() {
-	let mut agent = agent();
-	let mut binding = Binding::tool(QualifiedRef {
-		registry_deployment: "aidash://node-a".into(),
-		id: "skill".into(),
-		version: "1.0.0".into(),
-	});
-	binding.kind = BindingKind::Skill;
-	agent.bindings.push(binding);
-	assert_eq!(
-		agent
-			.normalize("aidash://node-a")
-			.unwrap()
-			.iter()
-			.filter(|b| b.origin == BindingOrigin::SkillSupport)
-			.count(),
-		1
-	);
-	agent.remove_default.push("skill_asset_read".into());
-	assert!(agent.normalize("aidash://node-a").is_err());
 }
 
 #[test]

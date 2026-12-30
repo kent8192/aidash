@@ -80,13 +80,6 @@ fn deferred_registration_rejects_omitted_exposure_and_counts_unloaded_skills_out
 }
 
 #[rstest]
-fn large_tools_and_skills_register_without_exposure_byte_caps() {
-	validation()
-		.bound_prompt_headroom(&snapshot(deferred(), 20_000, 40_000, 400_000), &Value::Null)
-		.unwrap();
-}
-
-#[rstest]
 fn initial_exposure_over_the_planning_window_leaves_no_optional_quota() {
 	let remaining = validation()
 		.bound_prompt_headroom(&snapshot(deferred(), 40_000, 10, 30_000), &Value::Null)

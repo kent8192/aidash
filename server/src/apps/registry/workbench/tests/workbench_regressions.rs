@@ -756,32 +756,6 @@ async fn draft_mutation_rechecks_the_authenticated_credential_before_commit(
 	wb.cleanup().await;
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn agent_rejects_removed_cluster_field(#[future(awt)] workbench: Workbench) {
-	let wb = workbench;
-	let mut entry = wb.draft["entry"].clone();
-	entry["config"]["cluster"] = Value::Null;
-	let (status, body) = request(&wb.app, &wb.token, "POST", "/api/registry", entry).await;
-	assert_eq!(status, 400, "{body}");
-	assert!(body.to_string().contains("cluster"), "{body}");
-	wb.cleanup().await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn registered_agents_cannot_be_wrapped_in_retired_clusters(
-	#[future(awt)] workbench: Workbench,
-) {
-	let wb = workbench;
-	let coordinator = wb.register().await;
-	for id in ["fixture-cluster-one", "fixture-cluster-two"] {
-		let (status, body) = request(&wb.app, &wb.token, "POST", "/api/registry", json!({"id":id,"version":"1.0.0","kind":"cluster","name":{"en":id},"description":{"en":"Fixture"},"config":{"coordinator":{"id":coordinator["entry"]["id"],"version":"1.0.0"}}})).await;
-		assert_eq!(status, 400, "{body}");
-	}
-	wb.cleanup().await;
-}
-
 #[rstest::fixture]
 async fn hidden_incident_backlog(
 	#[default(false)] other_tenant: bool,

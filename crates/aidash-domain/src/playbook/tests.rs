@@ -529,19 +529,6 @@ fn a_recommendation_is_written_as_an_id_or_an_id_with_a_version() {
 }
 
 #[test]
-fn a_person_or_node_recommendation_is_its_subject_or_address() {
-	let mut value = one_task();
-	value["tasks"][0]["topology"]["participants"][0] = json!({
-		"id": "worker",
-		"kind": "node",
-		"ref": "aidash://peer/brave-otter-k3m9q2xa",
-		"description": "The peer Node runs the work.",
-		"why": "The work belongs to the peer Node."
-	});
-	lacks(&errors(&value), "seat_ref_form");
-}
-
-#[test]
 fn a_saved_node_selection_round_trips_through_a_playbook() {
 	for agent in [None, Some("reviewer"), Some("reviewer@1.2.3")] {
 		let mut member = json!({

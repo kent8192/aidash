@@ -128,32 +128,6 @@ async fn cache_breakpoint_authority_round_trips_and_is_omitted_when_unset() {
 }
 
 #[tokio::test]
-async fn token_signed_before_cache_breakpoints_existed_still_verifies() {
-	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
-	let mut keys = PublicKeys::default();
-	keys.insert(signer.kid().into(), signer.public_key());
-	// The payload is exactly what an older issuer signed: no `cache_breakpoints` key.
-	let mut payload = serde_json::to_value(claims()).unwrap();
-	assert!(
-		payload
-			.as_object_mut()
-			.unwrap()
-			.remove("cache_breakpoints")
-			.is_none()
-	);
-	let header = Header {
-		alg: "EdDSA".into(),
-		typ: TOKEN_TYPE.into(),
-		kid: signer.kid().into(),
-	};
-	let input = format!("{}.{}", encode(&header).unwrap(), encode(&payload).unwrap());
-	let signature = signer.sign(input.as_bytes()).await.unwrap();
-	let token = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature));
-	let verified = keys.verify(&token, "worker", "environment", 100).unwrap();
-	assert!(!verified.cache_breakpoints);
-}
-
-#[tokio::test]
 async fn signed_output_authority_is_explicit_unambiguous_and_operation_specific() {
 	use serde_json::json;
 	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);

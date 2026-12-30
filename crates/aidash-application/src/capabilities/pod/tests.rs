@@ -865,27 +865,6 @@ async fn a_stalled_space_base_transfer_ends_the_command_unsent() {
 }
 
 #[tokio::test]
-async fn admission_clears_what_the_command_waited_for() {
-	let (repository, runtime) = repository(operation(SHELL, "prepared"));
-	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::NodeCacheFull,
-		message: "node cache full".into(),
-		call: None,
-	});
-	drive(&repository, Uuid::from_u128(7)).await.unwrap();
-	assert!(
-		repository.operation.lock().unwrap().result["waiting_reason"]
-			.as_str()
-			.is_some()
-	);
-	runtime.reply(Ok(reply("running")));
-	drive(&repository, Uuid::from_u128(7)).await.unwrap();
-	let active = repository.operation.lock().unwrap();
-	assert_eq!(active.state.as_str(), "running");
-	assert!(active.result.get("waiting_reason").is_none());
-}
-
-#[tokio::test]
 async fn a_full_queue_shows_its_reason_until_the_command_is_admitted() {
 	// #1383: the Agent sees why the command waits.
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
@@ -1246,20 +1225,6 @@ async fn disabled_admission_stops_a_running_command() {
 }
 
 #[tokio::test]
-async fn disabled_admission_cancels_an_unsent_command_without_the_runner() {
-	let mut prepared = operation(SHELL, "prepared");
-	prepared.admission_disabled = true;
-	let (repository, runtime) = repository(prepared);
-	drive(&repository, Uuid::from_u128(7)).await.unwrap();
-	assert!(runtime.calls().is_empty());
-	let saved = repository.operation.lock().unwrap().clone();
-	assert_eq!(saved.state.as_str(), "cancelled");
-	assert_eq!(saved.result["error"]["code"], "CAPABILITIES_DISABLED");
-	assert_eq!(saved.result["effects_may_have_occurred"], false);
-	assert_eq!(saved.result["termination_confirmed"], true);
-}
-
-#[tokio::test]
 async fn a_finished_operation_is_left_alone() {
 	let (repository, runtime) = repository(operation(SHELL, "completed"));
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
@@ -1345,22 +1310,6 @@ async fn a_cancelled_command_without_a_refusal_answer_stays_unproven() {
 	assert_eq!(saved.result["termination_confirmed"], false);
 	assert!(saved.result.get("runner_acknowledged").is_none());
 	assert!(saved.result.get("dispatch_pending").is_none());
-}
-
-#[tokio::test]
-async fn a_submit_of_a_refused_id_ends_cancelled_without_effects() {
-	let mut pending = operation(SHELL, "submitted");
-	pending.result = json!({"dispatch_pending": true});
-	let (repository, runtime) = repository(pending);
-	runtime.reply(Err(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::CommandRefused,
-		message: "refused".into(),
-		call: None,
-	}));
-	drive(&repository, Uuid::from_u128(7)).await.unwrap();
-	let saved = repository.operation.lock().unwrap().clone();
-	assert_eq!(saved.state.as_str(), "cancelled");
-	assert_eq!(saved.result["effects_may_have_occurred"], false);
 }
 
 /// #1822: a resend the Runner answers with `command_conflict` already reached

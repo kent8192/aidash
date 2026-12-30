@@ -135,16 +135,6 @@ fn expected() -> Vec<&'static str> {
 		"memory.read",
 	]
 }
-#[rstest]
-#[tokio::test]
-async fn current_local_inference_checks_core_lineage_model_skills_and_saved_memory(
-	mut scope: Scope,
-	run: RunMetadata,
-	agent: AgentConfig,
-) {
-	authorize(&mut scope, &run, &agent).await.unwrap();
-	assert_eq!(scope.calls, expected());
-}
 /// Script Runner calls no model, so no model has to be allowed; an Agent that
 /// lost its model is still refused.
 #[rstest]

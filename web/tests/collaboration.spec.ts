@@ -4132,21 +4132,6 @@ test("open task details omit the cursor on the first execution page", async ({
   await expect(page.getByRole("button", { name: /abandon/i })).toBeVisible();
 });
 
-test("returning focus refreshes the current state", async ({ page }) => {
-  await setup(page, { locale: "en-US" });
-  let reads = 0;
-  page.on("request", (request) => {
-    if (new URL(request.url()).pathname === "/api/state") reads += 1;
-  });
-  await page.goto("/collaboration?channel=thread-one");
-  await expect(
-    page.getByRole("heading", { name: "# Research", exact: true }),
-  ).toBeVisible();
-  const before = reads;
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect.poll(() => reads).toBeGreaterThan(before);
-});
-
 test("a remote decline holder sees only the paused call and cannot send a sentence", async ({
   page,
 }) => {

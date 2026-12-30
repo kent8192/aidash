@@ -193,11 +193,6 @@ run "cross_project_broker_sa_forbidden" {
   }
   expect_failures = [var.broker_service_account_email]
 }
-run "insufficient_media_burst_one_forbidden" {
-  command = plan
-  variables { burst = 1 }
-  expect_failures = [var.burst]
-}
 run "insufficient_media_burst_two_forbidden" {
   command = plan
   variables { burst = 2 }

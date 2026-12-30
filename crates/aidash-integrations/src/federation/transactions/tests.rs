@@ -11,9 +11,12 @@ use axum::{
 };
 use rstest::rstest;
 use serde_json::{Value, json};
-use std::sync::{
-	Arc, Mutex,
-	atomic::{AtomicBool, Ordering},
+use std::{
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicBool, Ordering},
+	},
+	time::Duration,
 };
 
 type Calls = Arc<Mutex<Vec<(String, HeaderMap, Value)>>>;
@@ -58,16 +61,16 @@ async fn receive(
 			Ok(vec![b' '; 2_097_153]),
 		]))),
 		"late-headers" => {
-			tokio::time::sleep(Duration::from_secs(11)).await;
+			tokio::time::sleep(Duration::from_millis(250)).await;
 			"{}".into_response()
 		}
 		"late-body" => Response::new(Body::from_stream(futures_util::stream::once(async {
-			tokio::time::sleep(Duration::from_secs(11)).await;
+			tokio::time::sleep(Duration::from_millis(250)).await;
 			Ok::<_, std::io::Error>("{}")
 		}))),
 		"late-after-lookup" => {
 			Response::new(Body::from_stream(futures_util::stream::once(async {
-				tokio::time::sleep(Duration::from_secs(5)).await;
+				tokio::time::sleep(Duration::from_millis(100)).await;
 				Ok::<_, std::io::Error>("{}")
 			})))
 		}
@@ -202,23 +205,26 @@ async fn complete_body_enforces_the_existing_four_mib_json_bound(
 #[rstest]
 #[case::headers("late-headers", 0)]
 #[case::body("late-body", 0)]
-#[case::lookup_then_body("late-after-lookup", 6)]
+#[case::lookup_then_body("late-after-lookup", 90)]
 #[tokio::test]
 async fn lookup_headers_and_body_share_one_ten_second_deadline(
 	#[case] mode: &str,
-	#[case] lookup_seconds: u64,
+	#[case] lookup_ms: u64,
 ) {
 	let (_server, transport, peer, _key, calls) = fixture(mode).await;
 	let started = std::time::Instant::now();
-	let result = transport
-		.transaction::<Value>(
-			async {
-				tokio::time::sleep(Duration::from_secs(lookup_seconds)).await;
-				Ok(peer)
-			},
-			"GET",
-			"/rpc",
-			None::<&()>,
+	let result = crate::federation::LEAF_TIMEOUT_OVERRIDE
+		.scope(
+			Duration::from_millis(150),
+			transport.transaction::<Value>(
+				async {
+					tokio::time::sleep(Duration::from_millis(lookup_ms)).await;
+					Ok(peer)
+				},
+				"GET",
+				"/rpc",
+				None::<&()>,
+			),
 		)
 		.await;
 	// The inherited request timer can win the outer deadline for headers or body.
@@ -229,8 +235,8 @@ async fn lookup_headers_and_body_share_one_ten_second_deadline(
 			|| (mode == "late-body" && message.to_string() == "error decoding response body")),
 		"unexpected timeout result: {result:?}"
 	);
-	assert!(started.elapsed() >= Duration::from_secs(9));
-	assert!(started.elapsed() < Duration::from_secs(11));
+	assert!(started.elapsed() >= Duration::from_millis(120));
+	assert!(started.elapsed() < Duration::from_secs(2));
 	assert_eq!(calls.lock().unwrap().len(), 1);
 }
 

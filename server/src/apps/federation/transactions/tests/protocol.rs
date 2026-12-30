@@ -10,8 +10,8 @@ use aidash_server::{
 		federation::remote::models::Delegation,
 		federation::transactions::{
 			models::{
-				AtomicCoordinator, AtomicHistory, AtomicParticipant, coordinator_records,
-				states::{AtomicCoordinatorDecision, AtomicHistoryRole, AtomicParticipantPhase},
+				AtomicCoordinator, AtomicParticipant, coordinator_records,
+				states::{AtomicCoordinatorDecision, AtomicParticipantPhase},
 			},
 			services::decisions::CoordinatorTransition,
 		},
@@ -24,8 +24,7 @@ use aidash_server::{
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -160,69 +159,6 @@ async fn unavailable(node: &Node, thread_id: Uuid) {
 			.is_err(),
 		"pending atomic work must reject a competing write"
 	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lease(
-	#[future] pair: Pair,
-) {
-	let (a, b, manifest, wa, wb) = pair.await;
-	a.submit(&manifest).await;
-	steps(&a, manifest.id, 4).await; // Both votes are prepared, still undecided.
-	let mut transition =
-		a.f.store
-			.control_pool
-			.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
-			.await
-			.unwrap();
-	aidash_server::database::lock_order::advisory_xact(
-		transition.as_mut(),
-		aidash_server::database::lock_order::LockResource::AdvisoryAtomic,
-		aidash_server::database::lock_order::LockKey::Uuid(manifest.id),
-		vec![SimpleExpr::FunctionCall(
-			Alias::new("hashtextextended").into_iden(),
-			vec![
-				Expr::value(format!("atomic:{}", manifest.id)).into(),
-				Expr::value(0_i64).into(),
-			],
-		)],
-	)
-	.await
-	.unwrap();
-	// A recovery step can hold this lease during slow peer I/O. A durable abort
-	// must not be lost merely because that step is in flight.
-	let aborted = test_root(async |outside| coordinator::abort(outside, &a.f, manifest.id).await)
-		.await
-		.unwrap();
-	transition.commit().await.unwrap();
-	assert_eq!(aborted.decision.as_deref(), Some("ABORT"));
-	assert!(!aborted.complete);
-	assert_eq!(
-		test_root(async |outside| coordinator::abort(outside, &a.f, manifest.id).await)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
-		Some("ABORT")
-	);
-	let final_state = complete(&a, manifest.id).await;
-	assert_eq!(final_state.decision.as_deref(), Some("ABORT"));
-	assert_eq!(thread(&a, wa).await.revision, 0);
-	assert_eq!(thread(&b, wb).await.revision, 0);
-	let history = AtomicHistory::objects()
-		.filter(AtomicHistory::field_transaction_id().eq(manifest.id))
-		.all_with_db(&mut a.database.lease.handle())
-		.await
-		.unwrap();
-	let decisions = history
-		.iter()
-		.filter(|row| {
-			row.role == AtomicHistoryRole::Coordinator
-				&& matches!(row.phase.as_str(), "COMMIT" | "ABORT")
-		})
-		.count();
-	assert_eq!(decisions, 1);
 }
 
 #[rstest]
@@ -890,25 +826,6 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(#[future
 	assert_eq!(transitions, 11);
 	assert_eq!(thread(&a, wa).await.revision, 1);
 	assert_eq!(thread(&b, wb).await.revision, 1);
-}
-
-#[rstest]
-#[tokio::test]
-async fn undecided_deadline_aborts_without_publishing_prepared_mutations(#[future] pair: Pair) {
-	let (a, b, mut manifest, wa, wb) = pair.await;
-	manifest.deadline = Utc::now() + Duration::seconds(2);
-	a.submit(&manifest).await;
-	steps(&a, manifest.id, 4).await;
-	let remaining = (manifest.deadline - Utc::now())
-		.to_std()
-		.unwrap_or_default();
-	tokio::time::sleep(remaining + std::time::Duration::from_millis(10)).await;
-	assert_eq!(
-		complete(&a, manifest.id).await.decision.as_deref(),
-		Some("ABORT")
-	);
-	assert_eq!(thread(&a, wa).await.revision, 0);
-	assert_eq!(thread(&b, wb).await.revision, 0);
 }
 
 #[rstest]

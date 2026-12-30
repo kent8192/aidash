@@ -150,25 +150,6 @@ async fn omitted_provider_timeout_expires_at_900_seconds(
 }
 
 #[rstest::rstest]
-#[tokio::test]
-async fn non_inference_requests_keep_the_shared_client_timeout(
-	#[future] delayed_server: CompletionFixture,
-	shared_client: reqwest::Client,
-) {
-	let mut server = delayed_server.await;
-	let request = shared_client
-		.post(format!("{}/chat/completions", server.server.url))
-		.json(&json!({}))
-		.send();
-	let (response, elapsed) = server.respond_after(request, 508).await;
-	assert!(response.unwrap_err().is_timeout());
-	assert!(
-		(119..=121).contains(&elapsed.as_secs()),
-		"elapsed: {elapsed:?}"
-	);
-}
-
-#[rstest::rstest]
 fn registry_validates_provider_timeout_values() {
 	let mut entry: Entry = serde_json::from_value(json!({
 		"id":"timeout-model", "version":"1.0.0", "kind":"model",

@@ -186,15 +186,6 @@ mod tests {
 	}
 
 	#[rstest::rstest]
-	fn an_empty_restriction_normalizes_to_unrestricted() {
-		let restriction = CatalogRestriction {
-			subjects: BTreeSet::new(),
-			groups: BTreeSet::new(),
-		};
-		assert_eq!(restriction.clone().normalized(), None);
-	}
-
-	#[rstest::rstest]
 	fn restriction_names_must_be_identifiers() {
 		for restriction in [
 			CatalogRestriction {

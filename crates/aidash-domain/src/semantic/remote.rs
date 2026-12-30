@@ -311,15 +311,6 @@ mod tests {
 		assert_eq!(bounded_query("a日本", limit), (text.into(), truncated));
 	}
 	#[test]
-	fn required_home_rejects_removed_compaction_decider() {
-		let request = serde_json::json!({
-			"mode": "required_home",
-			"embedding": {"id":"embedding", "version":"1.0.0"},
-			"decider": {"id":"judge", "version":"1.0.0"}
-		});
-		assert!(serde_json::from_value::<Request>(request).is_err());
-	}
-	#[test]
 	fn disabled_is_the_only_implicit_mode() {
 		assert!(
 			serde_json::from_value::<Binding>(

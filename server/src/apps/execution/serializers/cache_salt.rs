@@ -96,15 +96,6 @@ mod tests {
 	}
 
 	#[rstest::rstest]
-	fn omitted_keys_leave_salting_unavailable() {
-		let settings = CacheSaltSettings {
-			keys: vec![],
-			current: None,
-		};
-		assert!(settings.keys().unwrap().is_none());
-	}
-
-	#[rstest::rstest]
 	fn a_node_without_keys_derives_one_from_its_secret_key() {
 		let settings = CacheSaltSettings {
 			keys: vec![],

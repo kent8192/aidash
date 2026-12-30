@@ -503,12 +503,8 @@ async fn http_outcomes_split_failed_not_delivered_and_uncertain_calls(
 	server.handle(rest::post("/unreadable").respond(MockResponse::text("not json")));
 	server.start().await;
 	let base = server.url();
-	let refused = {
-		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-		let address = listener.local_addr().unwrap();
-		drop(listener);
-		format!("http://{address}/closed")
-	};
+	// No test can be given port 1, unlike a port that was just released.
+	let refused = "http://127.0.0.1:1/closed".to_owned();
 	let dispatch = &d;
 	let call = move |path: &str, replay: &str, key: &str| {
 		let tool = dispatch.tool(&format!("t_{key}"), http(format!("{base}{path}"), replay));
@@ -708,12 +704,8 @@ async fn mcp_outcomes_split_failed_not_delivered_and_uncertain_calls(
 	let unsafe_tool = tool("mcp_unsafe", "/mcp", "unsafe");
 	let idempotent = tool("mcp_idempotent", "/mcp", "idempotent");
 	let lost = tool("mcp_lost", "/lost", "unsafe");
-	let refused = {
-		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-		let address = listener.local_addr().unwrap();
-		drop(listener);
-		format!("http://{address}/mcp")
-	};
+	// No test can be given port 1, unlike a port that was just released.
+	let refused = "http://127.0.0.1:1/mcp".to_owned();
 	let closed = d.tool(
 		"mcp_closed",
 		json!({"transport":"mcp","endpoint":refused,"tool_name":"lookup","replay":"unsafe"}),

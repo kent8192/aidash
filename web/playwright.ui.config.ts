@@ -46,7 +46,7 @@ export default defineConfig({
     "reports-app.spec.ts",
     "collection-view.spec.ts",
   ],
-  workers: 1,
+  workers: 4,
   retries: 0,
   timeout: 30000,
   use: {

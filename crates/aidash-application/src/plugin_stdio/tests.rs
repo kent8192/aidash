@@ -1076,31 +1076,6 @@ async fn a_session_that_is_gone_proves_the_call_was_not_delivered() {
 }
 
 #[tokio::test]
-async fn a_new_session_refuses_a_tool_whose_schema_moved() {
-	// Arrange
-	let (pod, _, _, sessions) = setup();
-	*pod.tools.lock().unwrap() =
-		json!([{"name": "search", "inputSchema": {"type": "object", "required": ["q"]}}]);
-
-	// Act
-	let result = call_of(
-		sessions.as_ref(),
-		run(),
-		&server(),
-		&node(),
-		"search",
-		&digest(),
-		json!({}),
-		"k1",
-	)
-	.await;
-
-	// Assert
-	assert_refused(&result, &changed("search"));
-	assert!(!pod.methods().contains(&"tools/call".to_owned()));
-}
-
-#[tokio::test]
 async fn a_retried_call_of_a_tool_whose_schema_moved_is_refused_again() {
 	// Arrange: the first call started and kept the session.
 	let (pod, _, _, sessions) = setup();

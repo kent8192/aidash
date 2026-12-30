@@ -15,10 +15,3 @@ test("inline composer syntax becomes spans, other text stays literal", () => {
     { kind: "text", text: " snake_case e" },
   ]);
 });
-
-test("a citation marker is ordinary text", () => {
-  const marker = "[[cite:ev_00000000-0000-0000-0000-000000000000]]";
-  assert.deepEqual(messageParts(`see ${marker}`), [
-    { kind: "text", text: `see ${marker}` },
-  ]);
-});

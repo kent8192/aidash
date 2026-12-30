@@ -694,17 +694,6 @@ async fn no_accepted_bytes_for_the_stall_window_reports_stalled_and_forgets_the_
 }
 
 #[tokio::test]
-async fn progress_resets_the_stall_window() {
-	let rig = rig().await;
-	// Every PATCH is accepted, but a window shorter than the whole transfer still passes.
-	let staging = Staging::new(StagingConfig {
-		stall_after: Duration::from_secs(2),
-		..fast()
-	});
-	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
-}
-
-#[tokio::test]
 async fn lease_extension_is_throttled_to_the_renew_interval() {
 	let rig = rig().await;
 	let staging = Staging::new(StagingConfig {

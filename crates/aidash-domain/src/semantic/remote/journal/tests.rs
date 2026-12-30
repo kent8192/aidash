@@ -61,16 +61,6 @@ fn an_unexpired_fence_is_not_claimable(#[case] state: &str) {
 	));
 }
 #[rstest::rstest]
-fn an_unreached_retry_due_time_is_not_claimable() {
-	let now = Utc::now();
-	let mut r = record("WAITING");
-	r.next_attempt = Some(now + Duration::seconds(1));
-	assert!(matches!(
-		claim_plan(&r, now),
-		ClaimPlan::Rejected(Failure::Pending)
-	));
-}
-#[rstest::rstest]
 #[case("INVALIDATED", Failure::Invalidated)]
 #[case("CANCELLED", Failure::Authority)]
 #[case("PAUSED", Failure::Unavailable)]

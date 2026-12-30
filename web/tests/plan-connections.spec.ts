@@ -279,9 +279,8 @@ test("consent in another browser context cannot give the polling tab a grant", a
   await page
     .getByRole("button", { name: "Connect ChatGPT", exact: true })
     .click();
-  const approvingBrowser = await browser.browserType().launch();
+  const other = await browser.newContext();
   try {
-    const other = await approvingBrowser.newContext();
     await provider(other, new URL(page.url()).origin);
     const approving = await other.newPage();
     await approving.goto(consent);
@@ -295,7 +294,7 @@ test("consent in another browser context cannot give the polling tab a grant", a
       page.getByText("Not connected", { exact: true }),
     ).toBeVisible();
   } finally {
-    await approvingBrowser.close();
+    await other.close();
   }
 });
 

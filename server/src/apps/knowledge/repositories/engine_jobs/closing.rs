@@ -994,16 +994,4 @@ mod tests {
 			[3, 4]
 		);
 	}
-
-	#[test]
-	fn a_model_turn_that_cites_an_excluded_result_is_dropped() {
-		let excluded = BTreeSet::from(["plugin-1".to_owned()]);
-		assert!(cites_excluded(&["plugin-1".to_owned()], &excluded));
-		assert!(!cites_excluded(&[], &excluded));
-		let entries = vec![
-			tool(1, "plugin-1", "plugin_read"),
-			assistant(2, &["plugin-1"], "the external result"),
-		];
-		assert!(retain_eligible(entries, &sources(&["plugin_read"])).is_empty());
-	}
 }

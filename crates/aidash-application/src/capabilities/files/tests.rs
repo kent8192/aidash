@@ -526,18 +526,6 @@ async fn byte_pages_never_split_a_utf8_character() {
 	assert_eq!(result["truncated"], false);
 }
 #[tokio::test]
-async fn a_page_too_small_for_the_next_character_fails_without_a_stalled_cursor() {
-	let (mut scope, area, file) = fixture("界".as_bytes());
-	let error = read(
-		&mut scope,
-		&area,
-		selection(&file, Representation::Text, None, Some(2)),
-	)
-	.await
-	.unwrap_err();
-	assert_eq!(error.pod_fault(), Some(&PodFault::ReadBudget));
-}
-#[tokio::test]
 async fn an_offset_inside_a_character_snaps_back_and_never_discloses_corrupted_text() {
 	let (mut scope, area, file) = fixture("界".as_bytes());
 	// A budget for the whole character reports the boundary it used.

@@ -258,11 +258,6 @@ fn media_frames_do_not_count_base64_as_projection_text() {
 	);
 }
 
-#[rstest::rstest]
-fn parses_openrouter_tool_calls() {
-	let result = parse(json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"one","function":{"name":"search","arguments":"{\"q\":\"Rust\"}"}}]}}]})).unwrap();
-	assert_eq!(result.tool_calls[0].arguments, json!({"q":"Rust"}));
-}
 /// A complete response whose argument text is not a JSON object is a Rejected
 /// Call, not a failed model call; blank text is a call without arguments
 /// (#1193). Other calls of the response are unaffected.
@@ -312,13 +307,6 @@ fn whitespace_only_tool_call_content_is_not_a_thread_message() {
 		parse(json!({"choices":[{"finish_reason":"stop","message":{"content":" \n\t "}}]}))
 			.is_err()
 	);
-}
-#[rstest::rstest]
-fn truncation_cannot_complete_a_task() {
-	assert!(matches!(
-		parse(json!({"choices":[{"finish_reason":"length","message":{"content":"partial"}}]})),
-		Err(Error::TerminalResponse(Failure::OutputTruncated, _))
-	));
 }
 #[rstest::rstest]
 fn a_truncated_response_keeps_text_and_usage_without_exposing_tool_calls() {

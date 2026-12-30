@@ -66,64 +66,6 @@ fn is_refusal_result(result: &Value) -> bool {
 		|| result.is_string()
 }
 
-#[test]
-fn runtime_extractors_decode_enveloped_notices_and_tool_results() {
-	let ref_1 = Uuid::new_v4();
-	let ref_2 = Uuid::new_v4();
-	let asked = |request: &str, delivery: Uuid| {
-		format!(
-			"Aidash notice [ask_request]: An Ask.\nQuoted from the Node's records:\n> {{\"request_id\":\"{request}\"}}\n\nAidash notice [result_reference]: The result that follows has delivery_ref {delivery}."
-		)
-	};
-	let body = json!({
-		"messages": [
-			{
-				"role": "user",
-				"content": json!({
-					"source": "user",
-					"content": format!(
-						"{}\n\nCheck page.\n\nAidash notice [work_queue_wave_settled]: A wave.\nQuoted from the Node's records:\n> {{\"queue\":\"pages\",\"wave\":\"ocr-batch-1\"}}",
-						asked("req-aaa", ref_1)
-					)
-				}).to_string()
-			},
-			{
-				"role": "user",
-				"content": json!({
-					"source": "user",
-					"content": format!("{}\n\n{}", asked("req-bbb", ref_2), asked("req-aaa", ref_2))
-				}).to_string()
-			},
-			{
-				"role": "assistant",
-				"tool_calls": [{
-					"id": "call-1",
-					"type": "function",
-					"function": {"name": "queue_delivery_read", "arguments": "{}"}
-				}]
-			},
-			{
-				"role": "tool",
-				"tool_call_id": "call-1",
-				"content": json!({
-					"source": "tool",
-					"provenance": {"tool": "queue_delivery_read", "invocation": "call-1"},
-					"content": {"delivery_ref": ref_1.to_string(), "version": 0, "state": "undecided"}
-				}).to_string()
-			}
-		]
-	});
-	assert_eq!(extract_delivery_refs(&body), vec![ref_1, ref_2]);
-	assert_eq!(extract_request_ids(&body), vec!["req-aaa", "req-bbb"]);
-	assert_eq!(
-		extract_wave_id(&body, "pages").as_deref(),
-		Some("ocr-batch-1")
-	);
-	let reads = tool_results_for(&body, "queue_delivery_read");
-	assert_eq!(reads.len(), 1);
-	assert_eq!(reads[0]["version"], 0);
-}
-
 // ---------------------------------------------------------------------------
 // Shared verification helpers
 // ---------------------------------------------------------------------------

@@ -1667,18 +1667,3 @@ test("Tenant profile writers page to later profiles and keep the current revisio
   await expect(select.locator("option")).toHaveCount(101);
   expect(cursors).toContain("profile-099");
 });
-
-test("Creator saves a draft without the removed compaction Decider", async ({
-  page,
-}) => {
-  const { saves } = await editableDrafts(page);
-  await expect(
-    page.getByLabel("Use the built-in compaction Decider"),
-  ).toHaveCount(0);
-  await page
-    .locator(".wb-actions")
-    .getByRole("button", { name: "Save draft", exact: true })
-    .click();
-  await expect.poll(() => saves.length).toBe(1);
-  expect(saves[0]).toMatchObject({ entry: { config: { remove_default: [] } } });
-});

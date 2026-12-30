@@ -44,7 +44,6 @@ ALL_FULL_JOBS = (
     "runner-rust",
     "isolated-runner",
     "build-test-postgres",
-    "build-rust-tests",
     "rust-tests",
     "rust-coverage",
     "infrastructure-tests",
@@ -99,12 +98,14 @@ FULL_TRIGGER_EXACT = frozenset({
     "server/Cargo.toml",
     "server/build.rs",
     ".github/workflows/ci.yml",
+    ".github/workflows/rust-group.yml",
     ".github/workflows/rust-partition.yml",
     ".github/workflows/gcp-check.yml",
     ".github/workflows/release-ci.yml",
 })
 
 FULL_TRIGGER_PREFIXES = (
+    ".github/actions/",
     "scripts/",
     "deploy/",
     "tests/",
@@ -189,7 +190,7 @@ def _add_server_app_jobs(
     *,
     root: Path | None = None,
 ) -> None:
-    jobs.update({"lint", "licensing", "rust-lint", "build-rust-tests", "rust-tests"})
+    jobs.update({"lint", "licensing", "rust-lint", "rust-tests"})
     partitions.add("server-unit")
 
     for consumer in _PARTITION_CONTRACT["transitive_server_app_consumers"](path, root=root or _PARTITION_CONTRACT["ROOT"]):
@@ -237,7 +238,7 @@ def _add_consumer_partitions(
     app = rest.split("/", 1)[0].removesuffix(".rs")
     if app not in APP_TO_PARTITION:
         return
-    jobs.update({"lint", "licensing", "rust-lint", "build-rust-tests", "rust-tests"})
+    jobs.update({"lint", "licensing", "rust-lint", "rust-tests"})
     partitions.add("server-unit")
     if consumer in target_partitions:
         partitions.add(APP_TO_PARTITION[app])
@@ -344,7 +345,7 @@ def compute_scope(
             # crates/aidash-domain/src/setting_requests/tests.rs. Keep the
             # domain's parity check reachable when the fixture alone changes.
             if path == "web/src/collaboration/setting-time-zones.txt":
-                jobs.update({"rust-lint", "build-rust-tests", "rust-tests"})
+                jobs.update({"rust-lint", "rust-tests"})
                 partitions.add("foundation")
             continue
         if path.startswith("runner/"):
@@ -404,6 +405,17 @@ def compute_scope(
     return _pack("scoped", ordered_jobs, ordered_partitions, with_coverage=with_coverage)
 
 
+def rust_groups(partitions: list[str]) -> list[dict[str, object]]:
+    """Partitions that share one build. `foundation` never compiles the server, and the library
+    tests compile only their own harness of it, so neither has anything to gain from waiting
+    for the integration binaries (ADR 0280)."""
+    grouped: dict[str, list[str]] = {}
+    for partition in partitions:
+        name = partition if partition in ("foundation", "server-unit") else "integration"
+        grouped.setdefault(name, []).append(partition)
+    return [{"name": name, "partitions": members} for name, members in grouped.items()]
+
+
 def _pack(mode: str, required_jobs: list[str], partitions: list[str], *, with_coverage: bool) -> dict[str, object]:
     job_set = set(required_jobs)
     # GitHub Actions rejects empty matrix arrays even when a job's `if:` skips it.
@@ -412,7 +424,7 @@ def _pack(mode: str, required_jobs: list[str], partitions: list[str], *, with_co
     return {
         "mode": mode,
         "required_jobs": json.dumps(required_jobs),
-        "rust_partitions": json.dumps(matrix_partitions),
+        "rust_groups": json.dumps(rust_groups(matrix_partitions)),
         "rust_partitions_csv": partition_csv,
         "with_coverage": "true" if with_coverage else "false",
         "run_gcp_infrastructure": "true" if "gcp-infrastructure" in job_set else "false",
@@ -423,7 +435,6 @@ def _pack(mode: str, required_jobs: list[str], partitions: list[str], *, with_co
         "run_runner_rust": "true" if "runner-rust" in job_set else "false",
         "run_isolated_runner": "true" if "isolated-runner" in job_set else "false",
         "run_build_test_postgres": "true" if "build-test-postgres" in job_set else "false",
-        "run_build_rust_tests": "true" if "build-rust-tests" in job_set else "false",
         "run_rust_tests": "true" if "rust-tests" in job_set else "false",
         "run_rust_coverage": "true" if "rust-coverage" in job_set else "false",
         "run_infrastructure_tests": "true" if "infrastructure-tests" in job_set else "false",

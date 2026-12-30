@@ -6,16 +6,25 @@
 Reads the high-water mark and the swapped-out memory of each compiler from /proc and prints them
 with the runner's free memory and swap as the build goes on, because a runner that runs out of
 memory is lost before the compiler can report anything itself. Free swap tells the two ways apart:
-none left means the kernel kills processes, some left means the runner is busy swapping. Cargo's
-environment stays as it is, so its fingerprints, caches and coverage wrapper do not change. The
-command keeps its exit status. Without /proc it only runs the command."""
+none left means the kernel kills processes, some left means the runner is busy swapping. The
+command keeps its exit status. Without /proc it only runs the command.
 
+On a GitHub-hosted Linux runner the command also gets a memory limit. The compiler alone takes about
+14.5 GiB of the runner's 16, which left as little as 0.25 GiB for the agent that talks to GitHub.
+Above the limit the kernel swaps out the build's own memory and leaves the agent's alone. There
+Cargo also compiles through scripts/ci-rustc/rustc, which gives the compiler four front-end threads,
+and debug builds split each crate into 64 code generation units instead of 16. LLVM holds several units
+at a time, which made the server's library tests slow and once cost their runner (ADR 0280)."""
+
+import os
 import pathlib
 import signal
 import subprocess
 import sys
 
 INTERVAL_SECONDS = 15
+RESERVED_KIB = 1536 * 1024  # For the runner agent, Docker and the kernel.
+CI_RUSTC = pathlib.Path(__file__).resolve().with_name("ci-rustc") / "rustc"
 COMPILERS = ("rustc", "clippy-driver")  # Clippy is the compiler with its lints added.
 
 
@@ -65,6 +74,24 @@ def sample(proc, peaks):
         )
 
 
+def limit_memory(proc=pathlib.Path("/proc"), group=pathlib.Path("/sys/fs/cgroup/server-build")):
+    """Move this process, and so every command it starts, into a group that leaves RESERVED_KIB free."""
+    limit = (kib(proc / "meminfo", "MemTotal") - RESERVED_KIB) * 1024
+    # `memory.high` slows the group down and swaps it out. `memory.max` would kill the compiler.
+    subprocess.run(
+        ["sudo", "-n", "sh", "-ec", 'mkdir -p "$1"; echo "$2" > "$1/memory.high"; echo "$3" > "$1/cgroup.procs"',
+         "sh", str(group), str(limit), str(os.getpid())],
+        check=True,
+    )
+    print(f"server build limited to {limit // 1024} KiB of memory", flush=True)
+
+
+def compiler_environment(command):
+    """Smaller code generation units, and what makes Cargo use CI_RUSTC. Clippy's driver never starts RUSTC, so it needs a wrapper."""
+    environment = {"RUSTC": str(CI_RUSTC), "CARGO_PROFILE_DEV_CODEGEN_UNITS": "64"}
+    return {**environment, **({"RUSTC_WRAPPER": str(CI_RUSTC)} if "clippy" in command else {})}
+
+
 def main(command, proc=pathlib.Path("/proc"), interval=INTERVAL_SECONDS):
     child = subprocess.Popen(command)
     for number in (signal.SIGINT, signal.SIGTERM):
@@ -88,4 +115,10 @@ def main(command, proc=pathlib.Path("/proc"), interval=INTERVAL_SECONDS):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit(__doc__)
+    if os.environ.get("GITHUB_ACTIONS") == "true" and sys.platform == "linux":
+        try:
+            limit_memory()
+        except (OSError, TypeError, subprocess.CalledProcessError) as error:
+            print(f"could not limit the build's memory: {error}", file=sys.stderr)
+        os.environ.update(compiler_environment(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))

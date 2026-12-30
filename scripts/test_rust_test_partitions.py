@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import subprocess
@@ -540,7 +541,8 @@ sys.exit(101)
             result = subprocess.run(
                 [sys.executable, ROOT / "scripts/rust-test-archive.py", "run-extracted"],
                 cwd=root, capture_output=True, text=True,
-                env={**os.environ, "CARGO_TARGET_DIR": str(target), "AIDASH_RUST_TEST_SHARD": "1"},
+                env={**os.environ, "CARGO_TARGET_DIR": str(target), "AIDASH_RUST_TEST_SHARD": "1",
+                     "AIDASH_RUST_TEST_SHARD_COUNT": "2"},
             )
             self.assertEqual((root / "ran").read_text().split(), ["first", "second"])
             self.assertNotEqual(result.returncode, 0)
@@ -585,6 +587,7 @@ else:
                         **os.environ,
                         "RUST_TEST_THREADS": "4",
                         "AIDASH_RUST_TEST_SHARD": shard,
+                        "AIDASH_RUST_TEST_SHARD_COUNT": "2",
                         "AIDASH_SERIAL_TEST_PREFIXES": prefixes,
                     },
                     text=True, capture_output=True, check=False,
@@ -597,6 +600,34 @@ else:
                     peers,
                     f"4 conducted_scenarios::scenarios::{ordinary}",
                 ])
+
+    def test_every_shard_the_workflow_starts_runs_its_own_part_of_the_tests(self):
+        workflow = (ROOT / ".github/workflows/rust-partition.yml").read_text()
+        named, listed, default = re.search(
+            r"shard: \$\{\{ fromJSON\(inputs\.partition == '(.+?)' && '(.+?)' \|\| '(.+?)'\) \}\}", workflow,
+        ).groups()
+        tests = {f"module::case_{number}" for number in range(40)}
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+            binary = Path(temporary) / "binary"
+            binary.write_text(
+                "#!/usr/bin/env python3\nimport sys\n"
+                f"names = {sorted(tests)!r}\n"
+                "print(*[f'{n}: test' for n in names] if '--list' in sys.argv else sys.argv[2:], sep='\\n')\n"
+            )
+            binary.chmod(0o755)
+            for partition in PARTITIONS.PARTITIONS:
+                with self.subTest(partition=partition):
+                    numbers = json.loads(listed if partition == named else default)
+                    self.assertEqual(numbers, list(PARTITIONS.shards(partition)))
+                    ran = []
+                    for shard in numbers:
+                        output = subprocess.check_output(
+                            ["python3", ROOT / "scripts/rust-test-shard.py", binary], text=True,
+                            env={**os.environ, "AIDASH_RUST_TEST_SHARD": str(shard),
+                                 "AIDASH_RUST_TEST_SHARD_COUNT": str(len(numbers))},
+                        )
+                        ran += output.splitlines()[1:]
+                    self.assertCountEqual(ran, tests)
 
     def test_server_partition_records_dependency_hits_and_shared_server_archives(self):
         # Arrange: the server exercises both branches of a production dependency.
@@ -761,10 +792,11 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
 
             reference_trace = {}
             reference_hits = {}
-            for shard in PARTITIONS.SHARDS:
+            for shard in PARTITIONS.shards("identity"):
                 trace = root / f"reference-{shard}.log"
                 report = root / f"reference-{shard}.lcov"
-                run_env = {**reference_env, "AIDASH_RUST_TEST_SHARD": str(shard), "AIDASH_SHARD_TRACE": str(trace)}
+                run_env = {**reference_env, "AIDASH_RUST_TEST_SHARD": str(shard),
+                           "AIDASH_RUST_TEST_SHARD_COUNT": "2", "AIDASH_SHARD_TRACE": str(trace)}
                 completed = subprocess.run(
                     ["cargo", "llvm-cov", "--locked", *arguments, "--lcov", "--output-path", str(report)],
                     cwd=root, env=run_env, capture_output=True, text=True, timeout=120,
@@ -838,7 +870,7 @@ os.execv(os.environ["AIDASH_REAL_CARGO"], [os.environ["AIDASH_REAL_CARGO"], *sys
                             or list((shared / "debug" / "deps").glob("libaidash_server*.rlib")))
 
             executed = []
-            for attempt, shard in [(1, number) for number in PARTITIONS.SHARDS] + [(2, 1)]:
+            for attempt, shard in [(1, number) for number in PARTITIONS.shards("identity")] + [(2, 1)]:
                 shutil.rmtree(shared)
                 trace = root / f"shared-{attempt}-{shard}.log"
                 report = root / "coverage" / f"rust-identity-{shard}.lcov"
@@ -873,7 +905,7 @@ os.execv(os.environ["AIDASH_REAL_CARGO"], [os.environ["AIDASH_REAL_CARGO"], *sys
             plain_cmd = [scripts / "test-rust.sh", "--partition", "identity"]
             subprocess.run([*plain_cmd, "--build-archive", "--clean-test-binaries"], cwd=root, env=env, check=True)
             self.assertTrue(list((plain_shared / "debug" / "deps").glob("libaidash_server*.rlib")))
-            for shard in PARTITIONS.SHARDS:
+            for shard in PARTITIONS.shards("identity"):
                 shutil.rmtree(plain_shared)
                 trace = root / f"plain-{shard}.log"
                 env["AIDASH_SHARD_TRACE"] = str(trace)

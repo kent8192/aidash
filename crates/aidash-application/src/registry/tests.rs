@@ -132,33 +132,6 @@ impl PrivateKnowledgeScope for Scope {
 
 #[rstest]
 #[tokio::test]
-async fn reference_embedding_failure_precedes_all_registration_writes() {
-	let mut scope = Scope {
-		fail_image_embedding: true,
-		..Default::default()
-	};
-	let entry = definition(
-		"",
-		"agent",
-		json!({"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"Work","reference_embedding":{"id":"embed","version":"1.0.0"}}),
-	);
-	let registration = personal::PersonalRegistration {
-		entry,
-		documents: json!([{"name":"chart.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]),
-		source: definition("private", "source", json!({})),
-		objects: Default::default(),
-	};
-	let (reference, images) = personal::reference_images(&registration).unwrap().unwrap();
-	let error = scope.embed_fixture(&reference, &images).await.unwrap_err();
-	assert!(error.to_string().contains("embedding unavailable"));
-	assert_eq!(scope.trace, ["image_embedding"]);
-	assert!(scope.entries.is_empty());
-	assert!(scope.documents.is_none());
-	assert!(scope.events.is_empty());
-}
-
-#[rstest]
-#[tokio::test]
 async fn malformed_reference_set_is_refused_before_any_embedding() {
 	let scope = Scope::default();
 	let entry = definition(

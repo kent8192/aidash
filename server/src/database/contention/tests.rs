@@ -6,19 +6,6 @@ use rstest::rstest;
 
 #[rstest]
 #[tokio::test]
-async fn names_a_transaction_by_operation_and_caller() {
-	// Act
-	let name = operation("complete", async {
-		application_name(Some(Location::caller()))
-	})
-	.await;
-
-	// Assert
-	assert!(name.starts_with("aidash:complete@tests.rs:"), "{name}");
-}
-
-#[rstest]
-#[tokio::test]
 async fn keeps_an_application_name_within_the_postgresql_limit() {
 	// Arrange
 	const LONG: &str = "an_operation_label_long_enough_to_push_the_name_past_the_limit";

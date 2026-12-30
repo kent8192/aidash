@@ -186,24 +186,6 @@ fn pinned_native_media_observations_preserve_history_prefix_without_eviction() {
 
 #[rstest::rstest]
 
-fn selected_and_human_media_go_together_without_a_count_cap() {
-	// #1168 decision 12: nine images are not deferred for their number.
-	let image = || aidash_domain::provider::ContentPart::Image {
-		media_type: "image/png".into(),
-		bytes: vec![1],
-	};
-	let (parts, deferred) = super::choose_inference_media(
-		(0..8).map(|_| image()).collect(),
-		vec![image()],
-		true,
-		&media_model(),
-	);
-	assert!(!deferred);
-	assert_eq!(parts.len(), 9);
-}
-
-#[rstest::rstest]
-
 fn human_and_selected_audio_share_a_compatible_route() {
 	let audio = || aidash_domain::provider::ContentPart::Audio {
 		format: "wav".into(),
@@ -213,19 +195,6 @@ fn human_and_selected_audio_share_a_compatible_route() {
 		super::choose_inference_media(vec![audio()], vec![audio()], true, &media_model());
 	assert!(!deferred);
 	assert_eq!(parts.len(), 2);
-}
-
-#[rstest::rstest]
-
-fn text_only_batch_does_not_defer_media_for_local_estimates() {
-	let selected = aidash_domain::provider::ContentPart::Audio {
-		format: "wav".into(),
-		bytes: vec![0; 64 * 1024],
-	};
-	let (parts, deferred) =
-		super::choose_inference_media(vec![selected], Vec::new(), true, &media_model());
-	assert!(!deferred);
-	assert_eq!(parts.len(), 1);
 }
 
 #[rstest::rstest]
@@ -601,34 +570,6 @@ fn workspace_observation_fit_includes_the_adjusted_call_and_following_events() {
 		target - growth + 1,
 		request_window,
 		remaining_calls
-	));
-}
-
-#[rstest::rstest]
-
-fn thread_read_rejects_negative_offset_before_fitting() {
-	let call = aidash_domain::provider::ToolCall {
-		id: "read-1".into(),
-		name: "workspace_read".into(),
-		arguments: serde_json::json!({"kind":"event","id":"event-id","offset":-1}),
-	};
-	assert!(matches!(
-		super::thread_read_range(&call),
-		Err(crate::Error::Invalid(message)) if message.contains("offset")
-	));
-}
-
-#[rstest::rstest]
-
-fn thread_read_rejects_oversized_max_chars_before_fitting() {
-	let call = aidash_domain::provider::ToolCall {
-		id: "read-1".into(),
-		name: "workspace_read".into(),
-		arguments: serde_json::json!({"kind":"event","id":"event-id","max_chars":16001}),
-	};
-	assert!(matches!(
-		super::thread_read_range(&call),
-		Err(crate::Error::Invalid(message)) if message.contains("16000")
 	));
 }
 

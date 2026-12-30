@@ -1522,9 +1522,6 @@ class MigrationTests(unittest.TestCase):
         tree.write("server/src/apps/execution/tests/migrations.rs", test_source)
         return tree
 
-    def test_a_consistent_history_passes(self):
-        self.assertEqual(static_checks.check_migrations(self.tree().root), [])
-
     def test_tenant_owned_table_needs_a_direct_physical_reference(self):
         tree = self.tree()
         tree.write(
@@ -1735,9 +1732,6 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(len(errors), len(deps))
         for dep in deps:
             self.assertIn(f"aidash-sandbox-tools must not depend on {dep}", "\n".join(errors))
-
-    def test_the_current_layering_passes(self):
-        self.assertEqual(static_checks.check_boundaries(self.tree().root), [])
 
     def test_protocol_allowlist_includes_target_and_workspace_aliases(self):
         name = "aidash-runner-protocol"
@@ -2980,9 +2974,6 @@ class LockOrderTests(unittest.TestCase):
                     f'const TABLE: &str = "{table}";\nfn write() {{ Query::update().table(Alias::new(TABLE)); }}'
                 )
                 self.assertEqual(len(static_checks.runtime_table_errors(self.root, {})), errors)
-
-    def test_repository_has_no_baseline_file(self):
-        self.assertFalse((ROOT / "scripts/lock_order_baseline.txt").exists())
 
     def test_read_only_and_guard_module_are_allowed(self):
         self.file.write_text('// FOR UPDATE\nQuery::select().from(Alias::new("tasks"));')

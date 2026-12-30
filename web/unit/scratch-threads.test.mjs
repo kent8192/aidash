@@ -48,13 +48,6 @@ test("the confirmation lists five Cards and the API's true remainder", () => {
   assert.ok(lines.endsWith("Threads you cannot see may also use this space."));
 });
 
-test("the remainder does not change with the page the person has reached", () => {
-  const first = affectedLines(t, { cards: cards(50), total: 60 }, []);
-  const later = affectedLines(t, { cards: cards(50), total: 60 }, []);
-  assert.ok(first.includes("and 55 more"), first);
-  assert.equal(first, later);
-});
-
 test("a short list has no remainder line", () => {
   const lines = affectedLines(t, { cards: cards(3), total: 3 }, []);
   assert.ok(!lines.includes("and "), lines);

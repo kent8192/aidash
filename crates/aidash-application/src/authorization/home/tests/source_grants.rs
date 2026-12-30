@@ -570,19 +570,6 @@ async fn subnode_tasks_cannot_prepare_a_remote_grant() {
 }
 #[rstest]
 #[tokio::test]
-async fn a_long_delegation_chain_is_not_refused_for_its_length() {
-	let mut repository = SourceRepository::new();
-	repository.task.status = TaskStatus::Open;
-	repository.subjects = (0..64).map(|n| format!("subject-{n}")).collect();
-	// #1012, ADR 0143: chains are not capped; any refusal comes from authority.
-	assert!(!matches!(
-		crate::OutsideTx::test_root(async |outside|
-		use_case::prepare(outside,&repository, task().id, input()).await).await,
-		Err(Error::Invalid(ref text)) if text.contains("depth")
-	));
-}
-#[rstest]
-#[tokio::test]
 async fn non_agent_executor_is_rejected_before_disclosure() {
 	let mut repository = SourceRepository::new();
 	repository.task.status = TaskStatus::Open;

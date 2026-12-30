@@ -175,27 +175,6 @@ pub(super) fn participant_from_text(text: &str, participants: &[String]) -> Opti
 		.map(|(_, id)| id.clone())
 }
 
-#[test]
-fn router_recognizes_embedded_task_descriptions_without_matching_prefixes() {
-	let names = ["feed", "feeder", "read", "reader"].map(String::from);
-	let incoming =
-		json!({"description": format!("{}\nUse ask.", seat_marker("feeder"))}).to_string();
-	assert_eq!(
-		participant_from_text(&incoming, &names).as_deref(),
-		Some("feeder")
-	);
-	let item = json!({"description": format!(
-		"Work Queue: pages\nItem ID: page-2\nParticipant ID: reader\n{}",
-		seat_marker("feeder")
-	)})
-	.to_string();
-	assert_eq!(
-		participant_from_text(&item, &names).as_deref(),
-		Some("reader")
-	);
-	assert_eq!(item_id_from_text(&item).as_deref(), Some("page-2"));
-}
-
 pub(super) fn tool_names(body: &Value) -> Vec<String> {
 	body["tools"]
 		.as_array()

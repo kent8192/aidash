@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one of two disjoint libtest shards through Cargo's target runner (ADR 0269)."""
+"""Run one of several disjoint libtest shards through Cargo's target runner (ADR 0269)."""
 
 import os
 from pathlib import Path
@@ -8,9 +8,10 @@ import sys
 
 
 def main():
-    shard = os.environ["AIDASH_RUST_TEST_SHARD"]
-    if shard not in ("1", "2"):
-        raise ValueError("Rust test shard must be 1 or 2")
+    shard = int(os.environ["AIDASH_RUST_TEST_SHARD"])
+    count = int(os.environ["AIDASH_RUST_TEST_SHARD_COUNT"])
+    if not 1 <= shard <= count:
+        raise ValueError(f"Rust test shard must be between 1 and {count}")
     binary, *arguments = sys.argv[1:]
     listing = subprocess.check_output(
         [binary, *arguments, "--list", "--format=terse", "--color=never"], text=True,
@@ -21,8 +22,8 @@ def main():
     )
     if len(names) != len(set(names)):
         raise ValueError("libtest listed duplicate test identities")
-    selected = names[int(shard) - 1::2]
-    print(f"Rust shard {shard}/2: {len(selected)}/{len(names)} tests in {Path(binary).name}", flush=True)
+    selected = names[shard - 1::count]
+    print(f"Rust shard {shard}/{count}: {len(selected)}/{len(names)} tests in {Path(binary).name}", flush=True)
     if not selected:
         return 0
     # Optional opt-in serialization via comma-separated test-name prefixes when

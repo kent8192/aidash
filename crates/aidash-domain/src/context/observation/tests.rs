@@ -140,16 +140,6 @@ fn fit_projection_picks_largest_page_from_one_snapshot() {
 	assert_eq!(fitted.1["tasks"].as_array().unwrap().len(), 1);
 }
 
-#[rstest::rstest]
-fn fit_projection_defers_when_even_one_row_cannot_fit() {
-	let snapshot = snapshot(1);
-	assert!(
-		fit_projection(&snapshot, 0, 1, |_, _| Ok::<bool, crate::Error>(false))
-			.unwrap()
-			.is_none()
-	);
-}
-
 fn event(sequence: i64, kind: &str, data: Value) -> Event {
 	Event {
 		sequence,

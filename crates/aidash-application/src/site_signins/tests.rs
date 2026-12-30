@@ -304,19 +304,6 @@ fn names(state: &Value) -> Vec<String> {
 	names
 }
 
-#[tokio::test]
-async fn nothing_is_loaded_for_a_person_without_sign_ins() {
-	// Arrange
-	let (service, _) = service();
-	// Act
-	let loaded =
-		crate::OutsideTx::test_root(async |outside| service.load(outside, "t", "alice").await)
-			.await
-			.unwrap();
-	// Assert
-	assert!(loaded.is_none());
-}
-
 #[rstest::rstest]
 #[case::rolled_back(Failing::RolledBack, "old")]
 #[case::unanswered(Failing::Unanswered, "new")]

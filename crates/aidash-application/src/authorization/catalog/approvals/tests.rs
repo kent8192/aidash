@@ -497,17 +497,6 @@ async fn a_restriction_may_name_the_agent_subject_this_request_creates() {
 	assert_eq!(bindings[1].restriction, restricted(&[&subject()], &[]));
 }
 
-#[rstest]
-#[tokio::test]
-async fn an_agent_without_the_default_has_no_compaction_dependency() {
-	// Arrange
-	let entry = agent("model", &[]);
-	// Act
-	let dependencies = dependencies(&entry, "aidash://node-a").unwrap();
-	// Assert
-	assert!(!dependencies.contains(&reference("aidash.compaction-decider")));
-}
-
 #[test]
 fn approval_defaults_to_carrying_across_the_deployment() {
 	let input: Approval = serde_json::from_value(

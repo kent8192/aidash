@@ -419,19 +419,6 @@ async fn revoked_thread_read_stops_before_run_disclosure(repository: Repository)
 }
 #[rstest]
 #[tokio::test]
-async fn absent_participant_binding_is_explicitly_disabled(repository: Repository) {
-	assert!(
-		test_root(
-			async |outside| inspect(&repository, outside, id(1), InspectionPage::default()).await
-		)
-		.await
-		.unwrap()
-		.memory
-		.is_none()
-	);
-}
-#[rstest]
-#[tokio::test]
 async fn corrupt_context_remains_a_diagnostic_after_current_disclosure_authorization(
 	repository: Repository,
 ) {

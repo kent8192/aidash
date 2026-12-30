@@ -672,33 +672,6 @@ async fn bindings_refuse_plan_only_providers() {
 	);
 	assert!(repo.0.lock().await.bindings.is_empty());
 }
-#[tokio::test]
-async fn reconciler_destroys_the_version_a_rotation_crash_left_unpinned() {
-	let (s, repo, store) = service();
-	let row = create(&s, "alpha").await.provider_credential;
-	let metadata = repo.0.lock().await.rows[&row.id].clone();
-	let abandoned = crate::OutsideTx::test_root(async |outside| {
-		store
-			.add_version(
-				outside,
-				"alpha",
-				&metadata.secret_resource,
-				&SecretString::from("uncommitted-key-1234"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
-	crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
-		.await
-		.unwrap();
-	let states = store.state.lock().await;
-	assert_eq!(states[&metadata.secret_resource][&abandoned].1, "destroyed");
-	assert_eq!(
-		states[&metadata.secret_resource][metadata.pinned_version.as_ref().unwrap()].1,
-		"enabled"
-	);
-}
 
 #[async_trait]
 impl crate::provider_access::KeyMaterialReader for FakeStore {

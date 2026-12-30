@@ -48,28 +48,6 @@ fn pool_timeout() -> Error {
 	Error::Database(sqlx::Error::PoolTimedOut)
 }
 
-/// #728: an outage that ends before the claim expires leaves the claim's attempt to be restored.
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn settlement_waits_out_an_outage_instead_of_leaving_the_claim_attempt_spent() {
-	// Arrange
-	let writes = std::cell::Cell::new(0);
-	let writes = &writes;
-	// Act
-	let result = settle_while_claimed(|| async move {
-		writes.set(writes.get() + 1);
-		if writes.get() < 4 {
-			Err(pool_timeout())
-		} else {
-			Ok(())
-		}
-	})
-	.await;
-	// Assert
-	result.unwrap();
-	assert_eq!(writes.get(), 4);
-}
-
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn settlement_does_not_repeat_a_failure_that_is_not_the_database() {

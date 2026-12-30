@@ -298,7 +298,11 @@ impl HomeRepository for Repository {
 				value["grant_id"] = input["grant_id"].clone();
 				value
 			} else {
-				activation()
+				let mut activated = activation();
+				if let Some(grant) = input.get("grant_id") {
+					activated["grant_id"] = grant.clone();
+				}
+				activated
 			}
 		};
 		serde_json::from_value(value).map_err(Into::into)

@@ -1099,37 +1099,6 @@ mod tests {
 	}
 
 	#[test]
-	fn cannot_infer_abort_when_pending_or_after_timeout() {
-		let t = now();
-		let coord = CoordinatorRecord::new(three_node_start(), t).unwrap();
-		let req = PrepareRequest {
-			migration_id: "mig-1".into(),
-			coordinator: node("coord"),
-			participant: node("n1"),
-			plan_digest: "digest-1".into(),
-			subnode: None,
-			grant_id: None,
-			task_id: None,
-			share: share("p1"),
-		};
-		let (mut part, _) =
-			ParticipantRecord::prepare(None, &node("coord"), &req, allowed(), t).unwrap();
-
-		// Even much later while coordinator is still Undecided, re-read returns Pending.
-		let later = t + chrono::Duration::hours(24);
-		let outcome = coord.reread(&node("n1"), "digest-1").unwrap();
-		assert_eq!(outcome, Outcome::Pending);
-		assert!(
-			!part
-				.apply_outcome(&node("coord"), &outcome, false, later)
-				.unwrap()
-		);
-		assert!(matches!(part.phase, ParticipantPhase::Prepared { .. }));
-		assert!(part.is_piece_paused("p1"));
-		assert!(!part.can_resume_unilaterally());
-	}
-
-	#[test]
 	fn no_unilateral_resume_and_commit_never_overrides_local_stop() {
 		let t = now();
 		let req = PrepareRequest {

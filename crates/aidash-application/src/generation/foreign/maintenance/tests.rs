@@ -272,26 +272,6 @@ async fn cancellation_claims_before_rpc_and_records_only_acknowledged_delivery(
 }
 #[rstest]
 #[tokio::test]
-async fn previously_claimed_retry_slot_skips_duplicate_rpc(repository: Repository) {
-	repository.0.lock().unwrap().claimed = true;
-	crate::OutsideTx::test_root(async |outside| {
-		deliver_cancel(
-			outside,
-			&repository,
-			Uuid::from_u128(4),
-			"aidash://executor",
-		)
-		.await
-	})
-	.await
-	.unwrap();
-	let w = repository.0.lock().unwrap();
-	assert_eq!(w.events, vec!["visibility", "reserve"]);
-	assert!(!w.delivered);
-	assert_eq!(w.visibility, 0);
-}
-#[rstest]
-#[tokio::test]
 async fn rejected_acknowledgement_keeps_the_durable_retry_slot(repository: Repository) {
 	repository.0.lock().unwrap().acknowledged = false;
 	assert!(

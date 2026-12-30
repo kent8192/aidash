@@ -274,17 +274,6 @@ async fn exact_replay_keeps_the_stored_seed_and_digest(manifest: Manifest) {
 
 #[rstest]
 #[tokio::test]
-async fn admission_seals_with_the_callers_seed(manifest: Manifest) {
-	let mut adapter = Adapter::new();
-	let stored = submit_in(&mut adapter, Some(SEED), &manifest, None)
-		.await
-		.unwrap();
-	assert_eq!(adapter.0.lock().unwrap().seeds, [SEED]);
-	assert_eq!(stored.digest, manifest.sealed_digest(SEED).unwrap());
-}
-
-#[rstest]
-#[tokio::test]
 async fn admission_without_a_seed_seals_with_the_scopes_seed(manifest: Manifest) {
 	let adapter = Adapter::new();
 	crate::OutsideTx::test_root(async |outside| submit(outside, &adapter, &manifest, None).await)

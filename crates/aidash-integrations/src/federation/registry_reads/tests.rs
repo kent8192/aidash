@@ -11,7 +11,10 @@ use axum::{
 };
 use rstest::rstest;
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::{
+	sync::{Arc, Mutex},
+	time::Duration,
+};
 type Calls = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
 async fn receive(
 	Path(mode): Path<String>,
@@ -36,11 +39,11 @@ async fn receive(
 			Ok(vec![b' '; 600]),
 		]))),
 		"late-headers" => {
-			tokio::time::sleep(Duration::from_secs(11)).await;
+			tokio::time::sleep(Duration::from_millis(250)).await;
 			"true".into_response()
 		}
 		"late-body" => Response::new(Body::from_stream(futures_util::stream::once(async {
-			tokio::time::sleep(Duration::from_secs(11)).await;
+			tokio::time::sleep(Duration::from_millis(250)).await;
 			Ok::<_, std::io::Error>("true")
 		}))),
 		_ => "true".into_response(),
@@ -144,8 +147,14 @@ async fn ten_second_deadline_covers_headers_and_body_and_leaves_the_read_unconfi
 ) {
 	let (_server, transport, peer, references, _keys, calls) = fixture(mode).await;
 	let started = std::time::Instant::now();
-	assert_eq!(transport.verify(&peer, &references).await, expected);
-	assert!(started.elapsed() >= Duration::from_secs(9));
-	assert!(started.elapsed() < Duration::from_secs(11));
+	let verdict = crate::federation::LEAF_TIMEOUT_OVERRIDE
+		.scope(
+			Duration::from_millis(120),
+			transport.verify(&peer, &references),
+		)
+		.await;
+	assert_eq!(verdict, expected);
+	assert!(started.elapsed() >= Duration::from_millis(100));
+	assert!(started.elapsed() < Duration::from_secs(2));
 	assert_eq!(calls.lock().unwrap().len(), 1);
 }

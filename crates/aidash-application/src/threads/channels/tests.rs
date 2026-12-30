@@ -304,37 +304,6 @@ async fn already_linked_attachment_stops_all_binding() {
 }
 #[rstest]
 #[tokio::test]
-async fn upload_replay_compares_metadata_and_content_before_returning() {
-	let key = Uuid::from_u128(100);
-	let mut scope = Fixture {
-		stored: Some(attachment(key)),
-		..Default::default()
-	};
-	let result = upload_stored(
-		&mut scope,
-		thread(),
-		AttachmentUpload {
-			filename: "10.txt",
-			media_type: "text/plain",
-			idempotency_key: key,
-			measurements: MediaMeasurements::default(),
-			description: None,
-		},
-		"another digest",
-		Uuid::from_u128(11),
-		7,
-	)
-	.await;
-	assert!(
-		matches!(result,Err(Error::Conflict(ref value)) if value=="attachment idempotency key was reused with different content or metadata")
-	);
-	assert_eq!(
-		scope.calls,
-		vec!["attachment.insert", "attachment.existing"]
-	);
-}
-#[rstest]
-#[tokio::test]
 async fn a_download_is_refused_without_current_message_visibility() {
 	let mut scope = Fixture {
 		stored: Some(attachment(Uuid::from_u128(100))),

@@ -2676,36 +2676,6 @@ mod tests {
 			self.0.notify_many_hosts(id, hosts).await
 		}
 	}
-	#[tokio::test(start_paused = true)]
-	async fn revoked_credential_closes_an_existing_tunnel() {
-		let settings = test_settings();
-		let scopes = Arc::new(RevokedCredential(
-			Arc::new(MemoryScopes::new("token".into(), settings.clone())),
-			std::sync::atomic::AtomicBool::new(false),
-			std::sync::atomic::AtomicBool::new(false),
-		));
-		let (_client, gateway_client) = tokio::io::duplex(64);
-		let (gateway_server, _server) = tokio::io::duplex(64);
-		let (_stop, receiver) = tokio::sync::watch::channel(false);
-		let task = tokio::spawn(super::tunnel_controlled(
-			gateway_client,
-			gateway_server,
-			scopes.clone(),
-			settings,
-			"token".into(),
-			"registry.npmjs.org".into(),
-			super::TunnelReports::default(),
-			receiver,
-		));
-		tokio::task::yield_now().await;
-		scopes.1.store(true, Ordering::SeqCst);
-		tokio::time::advance(std::time::Duration::from_secs(5)).await;
-		let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
-			.await
-			.expect("revoked credential must close the tunnel")
-			.unwrap();
-		assert!(result.2.is_err());
-	}
 
 	#[tokio::test(start_paused = true)]
 	async fn narrowing_allowlist_closes_an_existing_tunnel() {

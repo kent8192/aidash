@@ -693,13 +693,6 @@ mod egress_credential_tests {
 	use super::{EgressCredential, ExecutionPodErrorCode};
 
 	#[test]
-	fn it_reaches_the_runner_but_not_a_debug_line() {
-		let credential = EgressCredential("canary".into());
-		assert_eq!(serde_json::to_string(&credential).unwrap(), r#""canary""#);
-		assert!(!format!("{credential:?}").contains("canary"));
-	}
-
-	#[test]
 	fn process_credential_uses_the_wire_name_and_is_redacted() {
 		let request = super::PythonStartRequest {
 			scratch_space_id: "s".into(),

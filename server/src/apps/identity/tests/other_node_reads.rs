@@ -928,7 +928,13 @@ async fn opening_a_run_stream_while_a_node_is_silent_opens_and_a_refusal_stays(
 	assert_eq!(response.status, 200);
 	drop(response);
 	for credential in [&bob, &carol] {
-		let (status, body) = common::get(&world.app, credential, &path).await;
+		// A stream opened by mistake stays open for an hour, so a refusal that does not come fails here.
+		let (status, body) = tokio::time::timeout(
+			Duration::from_secs(60),
+			common::get(&world.app, credential, &path),
+		)
+		.await
+		.expect("the reader must be refused, but a stream opened");
 		assert_eq!(status, 403, "{body}");
 		assert_ne!(body["code"], "node_unreachable", "{body}");
 	}

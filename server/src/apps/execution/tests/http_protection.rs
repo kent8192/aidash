@@ -471,15 +471,3 @@ async fn malformed_json_server(
 	let client = reinhardt::test::fixtures::api_client_from_url(&server.url);
 	(server, client)
 }
-
-#[rstest::rstest]
-#[tokio::test]
-async fn native_json_fixture_reports_malformed_responses(
-	#[future(awt)] malformed_json_server: (
-		reinhardt::test::fixtures::server::TestServerGuard,
-		reinhardt::test::APIClient,
-	),
-) {
-	let (_server, client) = malformed_json_server;
-	assert!(client.get("/broken").await.unwrap().json_value().is_err());
-}

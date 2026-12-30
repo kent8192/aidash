@@ -1,0 +1,138 @@
+name: Rust test group
+on:
+  workflow_call:
+    inputs:
+      group:
+        description: Name of the group; keys its Cargo cache.
+        type: string
+        required: true
+      partitions:
+        description: JSON array of the partitions to build and test.
+        type: string
+        required: true
+      coverage:
+        type: boolean
+        required: true
+permissions:
+  contents: read
+env:
+  RUSTC_WRAPPER: ""
+  CARGO_TERM_COLOR: always
+  # Retry crates.io downloads and avoid HTTP/2 framing errors on runners (#878).
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+jobs:
+  build:
+    name: Build Rust test archives (${{ inputs.group }})
+    runs-on: ubuntu-latest
+    # Compiles each crate once per group and streams per-partition archives to keep
+    # peak disk bounded by a single partition's test binaries (ADR 0269, ADR 0264).
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
+      AIDASH_ARCHIVE_TARGET_DIR: ${{ github.workspace }}/target/ci-archive
+      SELECTED: ",${{ join(fromJSON(inputs.partitions), ',') }},"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free runner disk and add swap for shared Rust test builds
+        run: |
+          scripts/free-ci-runner-disk.sh
+          scripts/setup-ci-swap.sh
+      - name: Install native gRPC prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: rust-tests-${{ inputs.group }}
+          key: ${{ inputs.coverage && 'cov' || 'plain' }}
+          workspaces: |
+            . -> target/llvm-cov
+            . -> target/ci-archive
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
+      - name: Install coverage tool when full coverage is enabled
+        if: inputs.coverage
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        with:
+          tool: cargo-llvm-cov@0.8.7
+      - name: Verify cross-crate coverage collection
+        if: inputs.coverage && inputs.group == 'foundation'
+        run: python3 scripts/test_rust_test_partitions.py
+      # A server compiler needs the whole runner's memory (#1865), so only steps that run one
+      # at a time get four jobs. One job also limits rustc to one code generation thread.
+      - name: Compile the server library with every core
+        if: inputs.group == 'integration'
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          cov_flag=(); [[ '${{ inputs.coverage }}' == true ]] && cov_flag=(--coverage)
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition identity --build-library
+      # Stream each selected partition: build -> bundle -> upload -> delete archive
+      # and test executables while keeping aidash_server's compiled rlib cached.
+      - uses: ./.github/actions/rust-partition-archive
+        with:
+          partition: foundation
+          selected: ${{ env.SELECTED }}
+          coverage: ${{ inputs.coverage }}
+          jobs: "4"
+      - uses: ./.github/actions/rust-partition-archive
+        with:
+          partition: server-unit
+          selected: ${{ env.SELECTED }}
+          coverage: ${{ inputs.coverage }}
+          jobs: "4"
+      - uses: ./.github/actions/rust-partition-archive
+        with:
+          partition: identity
+          selected: ${{ env.SELECTED }}
+          coverage: ${{ inputs.coverage }}
+          jobs: "1"
+      - uses: ./.github/actions/rust-partition-archive
+        with:
+          partition: execution
+          selected: ${{ env.SELECTED }}
+          coverage: ${{ inputs.coverage }}
+          jobs: "1"
+      - uses: ./.github/actions/rust-partition-archive
+        with:
+          partition: persistence
+          selected: ${{ env.SELECTED }}
+          coverage: ${{ inputs.coverage }}
+          jobs: "1"
+      - uses: ./.github/actions/rust-partition-archive
+        with:
+          partition: collaboration
+          selected: ${{ env.SELECTED }}
+          coverage: ${{ inputs.coverage }}
+          jobs: "1"
+      - uses: ./.github/actions/rust-partition-archive
+        with:
+          partition: federation
+          selected: ${{ env.SELECTED }}
+          coverage: ${{ inputs.coverage }}
+          jobs: "1"
+      - uses: ./.github/actions/rust-partition-archive
+        with:
+          partition: knowledge-marketplace
+          selected: ${{ env.SELECTED }}
+          coverage: ${{ inputs.coverage }}
+          jobs: "1"
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: ${{ fromJSON(inputs.partitions) }}
+    uses: ./.github/workflows/rust-partition.yml
+    with:
+      partition: ${{ matrix.partition }}
+      coverage: ${{ inputs.coverage }}

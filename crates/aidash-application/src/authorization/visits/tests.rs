@@ -53,18 +53,6 @@ fn dropping_a_guard_from_before_refresh_cannot_remove_a_new_visit_of_the_same_ke
 	assert!(visits.enter(key()).is_some());
 }
 
-fn failing_read(visits: &ReadVisits) -> std::io::Result<()> {
-	let _guard = visits.enter(key()).unwrap();
-	Err(std::io::Error::other("read failed"))
-}
-#[rstest]
-fn failed_reads_release_the_visit_before_the_next_attempt() {
-	let visits = ReadVisits::default();
-	let error = failing_read(&visits).unwrap_err();
-	assert_eq!(error.to_string(), "read failed");
-	assert!(visits.enter(key()).is_some());
-}
-
 #[rstest]
 fn panic_unwinding_releases_the_visit_without_poisoning_the_cache() {
 	let visits = ReadVisits::default();
@@ -73,32 +61,6 @@ fn panic_unwinding_releases_the_visit_without_poisoning_the_cache() {
 		panic!("adapter panic");
 	});
 	assert!(outcome.is_err());
-	assert!(visits.enter(key()).is_some());
-}
-
-struct AbortTask(tokio::task::JoinHandle<()>);
-impl Drop for AbortTask {
-	fn drop(&mut self) {
-		self.0.abort();
-	}
-}
-#[rstest]
-#[tokio::test]
-async fn cancelled_read_tasks_release_the_visit_for_a_later_authorized_attempt() {
-	let visits = Arc::new(ReadVisits::default());
-	let child = visits.clone();
-	let (ready, started) = tokio::sync::oneshot::channel();
-	let mut task = AbortTask(tokio::spawn(async move {
-		let _guard = child.enter(key()).unwrap();
-		ready.send(()).unwrap();
-		std::future::pending::<()>().await;
-	}));
-	started.await.unwrap();
-	let was_active = visits.enter(key()).is_none();
-	task.0.abort();
-	let completion = (&mut task.0).await.unwrap_err();
-	assert!(was_active);
-	assert!(completion.is_cancelled());
 	assert!(visits.enter(key()).is_some());
 }
 

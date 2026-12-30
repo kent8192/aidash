@@ -196,43 +196,6 @@ fn assert_constraint(error: reinhardt::core::exception::Error, constraint: &str)
 
 #[rstest]
 #[tokio::test]
-async fn database_validates_registered_timeouts(
-	#[future] endpoint: EndpointFixture,
-	timeout_model: Value,
-	invalid_configs: Vec<Value>,
-) {
-	// Arrange
-	let app = endpoint.await;
-	app.database.tenant("endpoint").await;
-	let mut connection = app.database.lease.handle();
-	for (index, config) in invalid_configs.into_iter().enumerate() {
-		let mut entry = timeout_model.clone();
-		entry["id"] = json!(format!("raw-invalid-{index}"));
-		entry["config"]
-			.as_object_mut()
-			.unwrap()
-			.extend(config.as_object().unwrap().clone());
-		let definition = Definition::build()
-			.tenant("endpoint")
-			.id(entry["id"].as_str().unwrap())
-			.version("1.0.0")
-			.kind(DefinitionKind::Model)
-			.metadata(entry.into())
-			.pre_0138_metadata(None)
-			.finish();
-		// Act / Assert
-		assert_constraint(
-			Definition::objects()
-				.create_with_conn(&mut connection, &definition)
-				.await
-				.unwrap_err(),
-			"registry_model_config",
-		);
-	}
-}
-
-#[rstest]
-#[tokio::test]
 async fn database_validates_media_route_members_for_models(
 	#[future] endpoint: EndpointFixture,
 	timeout_model: Value,

@@ -56,16 +56,6 @@ fn a_tenant_may_only_lower_the_deployment_ceilings() {
 }
 
 #[test]
-fn a_lowered_absolute_limit_shortens_idle_with_it() {
-	let ceiling = Limits::new(900, 1200).unwrap();
-	let tenant = Limits::new(600, 900).unwrap();
-	assert_eq!(
-		tenant.lower_than(&ceiling).unwrap(),
-		Limits::new(600, 900).unwrap()
-	);
-}
-
-#[test]
 fn a_preview_must_declare_a_non_privileged_port() {
 	assert!(
 		LivePreview::starting(

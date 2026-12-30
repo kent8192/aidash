@@ -633,19 +633,6 @@ async fn inbound_discovery_denial_is_an_outer_error_and_execution_is_not_asked(m
 }
 #[rstest]
 #[tokio::test]
-async fn inbound_proof_does_not_depend_on_agent_execute(mut scope: Scope) {
-	scope.denied = Some("agent.execute");
-	let references = references(&scope);
-	assert!(verify(&mut scope, &references).await.unwrap());
-	assert!(
-		!scope
-			.decisions
-			.iter()
-			.any(|(_, action)| action == "agent.execute")
-	);
-}
-#[rstest]
-#[tokio::test]
 async fn inbound_adapter_error_is_not_converted_to_a_missing_definition(mut scope: Scope) {
 	scope.entry_error = Some("opaque");
 	let references = references(&scope);

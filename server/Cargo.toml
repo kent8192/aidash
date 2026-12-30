@@ -151,17 +151,8 @@ cfg_aliases = "0.2"
 
 [dev-dependencies]
 aidash-test-infra.workspace = true
-aidash-server-test-support.workspace = true
 # In-process recorder for unit tests that read counters (#1428).
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
-# Test OTLP receiver for process tests that check metrics (#1428).
-opentelemetry-proto = { version = "0.33", default-features = false, features = [
-  "gen-tonic-messages",
-  "metrics",
-  "trace",
-  "logs",
-] }
-prost = "0.14"
 # Keep the framework browser-fixture feature and locked test dependency versions
 # aligned with the standalone Pages projects in the Enterprise workspace.
 reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
@@ -181,6 +172,11 @@ reinhardt = { workspace = true, features = ["test", "testcontainers"] }
 rstest = "0.26.1"
 toml = "1.1"
 tokio = { version = "1", features = ["test-util"] }
+
+# These fixtures link the server library, which its own unit tests do not need. A build of
+# only those tests sets the cfg and compiles the server once instead of twice (ADR 0280).
+[target.'cfg(not(aidash_library_tests))'.dev-dependencies]
+aidash-server-test-support.workspace = true
 
 [features]
 default = []

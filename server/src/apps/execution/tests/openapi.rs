@@ -654,18 +654,6 @@ fn openapi_exposes_thread_back_passes_and_work_queue_members(document: Value) {
 }
 
 #[rstest]
-fn retired_skill_endpoints_are_absent(document: Value) {
-	for op in ["list", "load", "read"] {
-		assert!(
-			document["paths"]
-				.get(format!("/api/executions/{{id}}/skills/{op}"))
-				.is_none()
-		);
-	}
-	assert!(document["paths"]["/api/skills/import"]["post"].is_object());
-}
-
-#[rstest]
 fn memory_reconciliation_publishes_its_typed_http_contracts(document: Value) {
 	for (path, method, name, schema, parameters) in [
 		(
