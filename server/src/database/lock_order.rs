@@ -118,15 +118,17 @@ macro_rules! entities {
     )*}
 }
 // Every ranked table whose primary key is the single column `id`.
-entities!(Identities => "id", OidcExchanges => "id", Workspaces => "id",
-    WorkspaceInvitations => "id", PlanConnections => "id", WorkspaceConnections => "id",
-    WorkspaceModels => "id", WorkspaceSkills => "id", ScriptTools => "id", Duties => "id",
+entities!(Identities => "id", OidcExchanges => "id", Tenants => "id", Workspaces => "id",
+    TenantInvitations => "id", ConfiguratorSessions => "id", PlanConnections => "id",
+    ExternalAgentProfiles => "id", TenantConnections => "id", TenantModels => "id",
+    TenantSkills => "id", TenantScriptTools => "id", Duties => "id",
     DutyAdvanceConsents => "id", DutyEvents => "id", Tasks => "id", TaskRuns => "id",
-    TaskHelpRequests => "id", ScriptCalls => "id", WorkClaims => "id", Messages => "id",
-    RunNotices => "id", CompletionCandidates => "id", JudgmentAttempts => "id",
-    ToolConsents => "id", InferenceAttempts => "id", ExternalOperations => "id",
-    WorkspaceAgents => "id", Plugins => "id", Uploads => "id", MemoryNotes => "id",
-    Collections => "id", CollectionRules => "id", CollectionRecords => "id");
+    TaskSpecialists => "id", TaskHelpRequests => "id", ScriptCalls => "id", WorkClaims => "id",
+    Messages => "id", RunNotices => "id", CompletionCandidates => "id",
+    JudgmentAttempts => "id", ToolConsents => "id", InferenceAttempts => "id",
+    ExternalOperations => "id", RunActivities => "id", TenantAgents => "id",
+    TenantPlugins => "id", Uploads => "id", MemoryNotes => "id", Collections => "id",
+    CollectionRules => "id", CollectionRecords => "id", ConfiguratorMessages => "id");
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SortedIds<T>(Vec<T>);

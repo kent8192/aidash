@@ -30,7 +30,7 @@ fn names(names: &[&str]) -> Vec<String> {
 #[rstest]
 #[case::nothing(&[], &[], DatabaseLineage::Empty)]
 #[case::started(&[], &[FIRST_MIGRATION], DatabaseLineage::Workspace)]
-#[case::migrated(&["tasks", "workspaces"], &[FIRST_MIGRATION], DatabaseLineage::Workspace)]
+#[case::migrated(&["tasks", "tenants", "workspaces"], &[FIRST_MIGRATION], DatabaseLineage::Workspace)]
 // Whether a newer history fits this release is another check's question.
 #[case::newer(
 	&["later", "tasks"],
@@ -46,11 +46,15 @@ fn a_new_or_own_database_is_accepted(
 }
 
 #[rstest]
-#[case::old_tables(&["nodes", "tasks", "tenants"], &OLD_LEDGER, LegacyEvidence::Tables(names(&["nodes", "tenants"])))]
-#[case::old_tables_beside_this_history(&["tasks", "tenants"], &[FIRST_MIGRATION], LegacyEvidence::Tables(names(&["tenants"])))]
-// `tasks` and `messages` exist in both histories, so the ledger decides.
+#[case::old_tables(&["nodes", "tasks", "tenants"], &OLD_LEDGER, LegacyEvidence::Tables(names(&["nodes"])))]
+#[case::old_tables_beside_this_history(
+	&["nodes", "tasks", "tenants"],
+	&[FIRST_MIGRATION],
+	LegacyEvidence::Tables(names(&["nodes"]))
+)]
+// `tasks`, `messages` and `tenants` exist in both histories, so the ledger decides.
 #[case::old_ledger(
-	&["messages", "tasks"],
+	&["messages", "tasks", "tenants"],
 	&OLD_LEDGER,
 	LegacyEvidence::Migrations(names(&[
 		"operations/0000_environment", "execution/0001_functions", "federation/0001_functions",
@@ -71,7 +75,7 @@ fn a_new_or_own_database_is_accepted(
 	&[("blog", "0001_initial")],
 	LegacyEvidence::Migrations(names(&["blog/0001_initial"]))
 )]
-#[case::tables_without_a_ledger(&["posts"], &[], LegacyEvidence::UnknownTables(names(&["posts"])))]
+#[case::tables_without_a_ledger(&["tenants"], &[], LegacyEvidence::UnknownTables(names(&["tenants"])))]
 fn another_installation_is_refused_with_what_gave_it_away(
 	#[case] tables: &[&str],
 	#[case] applied: &[(&str, &str)],
@@ -186,6 +190,7 @@ async fn an_old_installation_is_refused_everywhere_and_left_as_it_was() {
 		.run(
 			"SET ROLE aidash_owner; \
 			 CREATE TABLE tenants (name text PRIMARY KEY); \
+			 CREATE TABLE nodes (id uuid PRIMARY KEY, tenant text REFERENCES tenants (name)); \
 			 CREATE TABLE tasks (id uuid PRIMARY KEY, tenant text REFERENCES tenants (name)); \
 			 CREATE TABLE reinhardt_migrations (id serial PRIMARY KEY, app text, name text); \
 			 INSERT INTO tenants VALUES ('acme'); \
@@ -195,7 +200,7 @@ async fn an_old_installation_is_refused_everywhere_and_left_as_it_was() {
 	let before = scratch.state().await;
 	let refused = |error: String| {
 		assert!(error.contains("belongs to another installation"), "{error}");
-		assert!(error.contains("(tenants)"), "{error}");
+		assert!(error.contains("(nodes)"), "{error}");
 	};
 
 	// Act + Assert: the check itself says why.
@@ -209,7 +214,7 @@ async fn an_old_installation_is_refused_everywhere_and_left_as_it_was() {
 		refusal,
 		IncompatibleLegacyDatabase {
 			database: scratch.name.clone(),
-			evidence: LegacyEvidence::Tables(names(&["tenants"])),
+			evidence: LegacyEvidence::Tables(names(&["nodes"])),
 		}
 	);
 	// The servers' and commands' pools make the same check.

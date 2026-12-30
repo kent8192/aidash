@@ -1,4 +1,5 @@
-//! PostgreSQL 17 fixtures for the Workspace schema and deployment mTLS roles.
+//! PostgreSQL 17 fixtures for the schema of Tenants and Workspaces and for the deployment's
+//! mTLS roles.
 pub use crate::workload_pki as pki;
 use reinhardt::test::testcontainers::{
 	ContainerAsync, GenericImage, ImageExt,

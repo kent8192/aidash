@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 CHART = Path(__file__).resolve().parent / 'aidash'
+SERVER = 'sample-aidash-server'
 WORKER = 'sample-aidash-worker'
 
 
@@ -27,7 +28,7 @@ class WorkspaceChart(unittest.TestCase):
     def test_invalid_scaling_and_preview_settings(self):
         for extra, reason in [
             ('server.replicas=0', 'always-on server'),
-            ('worker.autoscaling.minReplicaCount=9', 'maxReplicaCount'),
+            ('worker.autoscaling.minReplicaCount=17', 'maxReplicaCount'),
             ('preview.enabled=true,preview.domain=preview.example,preview.port=8080', 'preview.port'),
         ]:
             with self.subTest(extra=extra):
@@ -40,10 +41,11 @@ class WorkspaceChart(unittest.TestCase):
             with self.subTest(args=args):
                 objects = render(*args)
                 self.assertEqual(objects['Deployment', WORKER]['spec']['replicas'], 1)
+                self.assertEqual(env(objects['Deployment', SERVER])['AIDASH_WORKER_MAX_SLOTS'], '64')
                 self.assertFalse(any(kind == 'ScaledObject' for kind, _ in objects))
                 postgres = objects['StatefulSet', 'sample-postgres']
                 self.assertEqual(env(postgres)['POSTGRES_DB'], 'aidash_workspace')
-                for name, role in [('sample-aidash-server', 'server'), (WORKER, 'worker'),
+                for name, role in [(SERVER, 'server'), (WORKER, 'worker'),
                                    ('sample-migrate-1', 'owner')]:
                     workload = objects['Job' if role == 'owner' else 'Deployment', name]
                     self.assertEqual(env(workload)['AIDASH_DEPLOYMENT_ID'], env(postgres)['AIDASH_DEPLOYMENT_ID'])
@@ -74,7 +76,9 @@ class WorkspaceChart(unittest.TestCase):
             'url': 'http://sample-backend.tasks.svc:8080/api/scaling/worker-demand',
             'targetValue': '7', 'activationTargetValue': '0', 'valueLocation': 'demand_slots',
         })
-        server = objects['Deployment', 'sample-aidash-server']['spec']
+        server = objects['Deployment', SERVER]
+        self.assertEqual(env(server)['AIDASH_WORKER_MAX_SLOTS'], '35')
+        server = server['spec']
         self.assertGreater(server['replicas'], 0)
         backend = objects['Service', 'sample-backend']['spec']
         self.assertEqual(backend['selector'], server['selector']['matchLabels'])
@@ -83,6 +87,26 @@ class WorkspaceChart(unittest.TestCase):
             'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'scalers'}},
             'podSelector': {'matchLabels': {'app.kubernetes.io/name': 'keda-operator'}},
         }, next(rule['from'] for rule in ingress if rule['ports'][0]['port'] == 8080))
+
+    def test_the_pool_grows_from_zero_to_1024_slots_within_the_database(self):
+        objects = render('--set', 'worker.autoscaling.enabled=true')
+        server, worker = env(objects['Deployment', SERVER]), env(objects['Deployment', WORKER])
+        scaler = objects['ScaledObject', WORKER]['spec']
+        trigger, = scaler['triggers']
+        self.assertEqual(scaler['minReplicaCount'], 0)
+        # KEDA asks for one Pod per target of demand. The most demand that the server reports
+        # is what the most Pods can serve.
+        self.assertEqual(scaler['maxReplicaCount'] * int(trigger['metadata']['targetValue']), 1024)
+        self.assertEqual(server['AIDASH_WORKER_MAX_SLOTS'], '1024')
+        self.assertEqual(worker['AIDASH_WORKER_SLOTS'], trigger['metadata']['targetValue'])
+        # A process opens its budget of connections, not one per Slot. Each Deployment may run
+        # one Pod more during a rollout, and PostgreSQL keeps 23 connections back.
+        budget, = {int(process['AIDASH_DATABASE_CONNECTION_BUDGET']) for process in (server, worker)}
+        processes = objects['Deployment', SERVER]['spec']['replicas'] + scaler['maxReplicaCount'] + 2
+        postgres = objects['StatefulSet', 'sample-postgres']['spec']['template']['spec']['containers'][0]
+        limit, = [int(arg.split('=')[1]) for arg in postgres['args'] if arg.startswith('max_connections=')]
+        self.assertGreaterEqual(budget, 12)
+        self.assertLessEqual(budget * processes, limit - 23)
 
     def test_live_previews_and_isolated_execution_with_scaling(self):
         digest = '@sha256:' + 'b' * 64

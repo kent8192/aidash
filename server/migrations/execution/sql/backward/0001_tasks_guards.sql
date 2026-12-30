@@ -1,4 +1,5 @@
 DROP TRIGGER task_runs_leases_advance_the_generation ON public.task_runs;
+DROP TRIGGER task_specialists_versions_are_immutable ON public.task_specialists;
 DROP TRIGGER task_runs_keep_their_agent ON public.task_runs;
 DROP TRIGGER task_runs_stay_ended ON public.task_runs;
 DROP TRIGGER tasks_stay_ended ON public.tasks;

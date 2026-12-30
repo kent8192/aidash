@@ -1,6 +1,7 @@
 // reinhardt-migration-source: 1
-// The two questions a signed-in person asks before any Workspace is chosen:
-// which Workspaces are mine, and which one does this invitation open.
+// What has to be asked before its scope can be chosen: which Tenants are mine, which
+// Workspaces of this one can I open, which Tenant does this invitation or this
+// Workspace belong to.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {

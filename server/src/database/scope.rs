@@ -4,8 +4,11 @@
 //! settings that the row-level policy functions and the activity observer
 //! share:
 //!
-//! - `aidash.scope_mode` is `workspace` or `system`. A global transaction leaves
-//!   it empty, which the policy functions refuse like a missing scope.
+//! - `aidash.scope_mode` is `tenant`, `workspace` or `system`. A global
+//!   transaction leaves it empty, which the policy functions refuse like a
+//!   missing scope.
+//! - `aidash.tenant_id` holds the Tenant's id in a Tenant or Workspace scope and
+//!   is empty otherwise.
 //! - `aidash.workspace_id` holds the Workspace's id in a Workspace scope and is
 //!   empty otherwise.
 //! - `application_name` names the work after the connection's own name. A scan is
@@ -14,43 +17,57 @@
 //!   read-only is allowed after its first statement, so this costs no extra
 //!   round trip.
 //!
-//! A pooled session has no scope of its own. [`clear`] empties both settings when
-//! a connection opens and whenever it is borrowed again, and the pool resets
+//! A pooled session has no scope of its own. [`clear`] empties all three settings
+//! when a connection opens and whenever it is borrowed again, and the pool resets
 //! every setting when it comes back.
 //!
-//! Only this module writes the two settings, apart from the lookup functions of
-//! the migration `workspaces/0003_workspace_lookups`; a test keeps it so.
-//! `server/migrations/README.md` documents the contract.
-use crate::Result;
-use chrono::{DateTime, Utc};
+//! Only this module writes the three settings, apart from the functions behind
+//! the [lookups]; a test keeps it so. `server/migrations/README.md` documents the
+//! contract.
+use crate::{Error, Result};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement,
+	SimpleExpr,
 };
 use std::fmt;
 use uuid::Uuid;
 
+mod lookups;
+pub use lookups::{
+	IdentityTenant, TenantSpending, TenantWorkspace, identity_tenants, invitation_tenant,
+	tenant_month_spend, tenant_workspaces, workspace_tenant,
+};
+
 /// The setting that names the kind of scope.
 pub const MODE_SETTING: &str = "aidash.scope_mode";
+/// The setting that names the Tenant of a Tenant or Workspace scope.
+pub const TENANT_SETTING: &str = "aidash.tenant_id";
 /// The setting that names the Workspace of a Workspace scope.
 pub const WORKSPACE_SETTING: &str = "aidash.workspace_id";
 
 /// Which rows a transaction may reach. It is fixed when the transaction opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DatabaseScope {
-	/// The rows of one Workspace. Every request, Agent tool and Script, and all
-	/// background work that writes, runs in the scope of the Workspace it is for.
-	/// Creating a Workspace runs in the scope of its new id.
-	Workspace(Uuid),
-	/// One declared read across every Workspace.
+	/// The rows that one Tenant owns: its members, connections and Registry. A
+	/// statement that reaches a Workspace-owned table is refused with
+	/// [`SCOPE_MISSING`](super::policy::SCOPE_MISSING). Creating a Tenant runs in
+	/// the scope of its new id.
+	Tenant(Uuid),
+	/// The rows of one Workspace, and those of the Tenant around it. Every request,
+	/// Agent tool and Script, and all background work that writes, runs in the
+	/// scope of the Workspace it is for. Creating a Workspace runs in the scope of
+	/// its new id.
+	Workspace { tenant_id: Uuid, workspace_id: Uuid },
+	/// One declared read across every Tenant and Workspace.
 	System(SystemScan),
 	/// The global tables alone: identities, sign-in exchanges and the secret
-	/// store's key check. A statement that reaches a Workspace-owned table is
-	/// refused with [`SCOPE_MISSING`](super::policy::SCOPE_MISSING).
+	/// store's key check. A statement that reaches an owned table is refused with
+	/// [`SCOPE_MISSING`](super::policy::SCOPE_MISSING).
 	Global,
-	/// Test fixtures, which seed and inspect the rows of every Workspace. Only
-	/// debug builds have it.
+	/// Test fixtures, which seed and inspect the rows of every Tenant and
+	/// Workspace. Only debug builds have it.
 	#[cfg(debug_assertions)]
 	Fixture,
 }
@@ -60,15 +77,18 @@ pub enum DatabaseScope {
 pub const TEST_FIXTURE: DatabaseScope = DatabaseScope::Fixture;
 
 impl DatabaseScope {
-	/// The scope of one Workspace.
-	pub fn of(workspace: impl Into<Uuid>) -> Self {
-		Self::Workspace(workspace.into())
+	/// The Tenant of a Tenant or Workspace scope.
+	pub const fn tenant(&self) -> Option<Uuid> {
+		match self {
+			Self::Tenant(tenant_id) | Self::Workspace { tenant_id, .. } => Some(*tenant_id),
+			_ => None,
+		}
 	}
 
 	/// The Workspace of a Workspace scope.
 	pub const fn workspace(&self) -> Option<Uuid> {
 		match self {
-			Self::Workspace(workspace) => Some(*workspace),
+			Self::Workspace { workspace_id, .. } => Some(*workspace_id),
 			_ => None,
 		}
 	}
@@ -81,7 +101,8 @@ impl DatabaseScope {
 	/// The value of `aidash.scope_mode`.
 	const fn mode(&self) -> &'static str {
 		match self {
-			Self::Workspace(_) => "workspace",
+			Self::Tenant(_) => "tenant",
+			Self::Workspace { .. } => "workspace",
 			Self::System(_) => "system",
 			Self::Global => "",
 			#[cfg(debug_assertions)]
@@ -90,12 +111,13 @@ impl DatabaseScope {
 	}
 }
 
-/// The reads that have to look across Workspaces, because the scheduler doesn't
-/// know yet which Workspace has work. Each returns ids. The work itself then runs
-/// in the scope of the Workspace a row belongs to, so a scan never writes.
+/// The reads that have to look across Tenants and Workspaces, because the
+/// scheduler doesn't know yet which Workspace has work. Each returns ids. The work
+/// itself then runs in the scope of the Workspace a row belongs to, so a scan never
+/// writes.
 ///
 /// The list is closed on purpose: no request, Agent tool or Script takes one, and
-/// a new entry is a decision to read every Workspace's rows.
+/// a new entry is a decision to read every Tenant's rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SystemScan {
 	/// The demand that the Worker autoscaler asks for (ADR 0284).
@@ -154,6 +176,18 @@ pub(crate) fn set_config(name: &str, value: String) -> SimpleExpr {
 	configure(name, value, true)
 }
 
+/// A statement that writes all three scope settings, for the rest of the
+/// transaction if `local` and of the session otherwise.
+fn write(scope: &DatabaseScope, local: bool) -> SelectStatement {
+	let id = |id: Option<Uuid>| id.map(|id| id.to_string()).unwrap_or_default();
+	let mut select = Query::select();
+	select
+		.expr(configure(MODE_SETTING, scope.mode().to_owned(), local))
+		.expr(configure(TENANT_SETTING, id(scope.tenant()), local))
+		.expr(configure(WORKSPACE_SETTING, id(scope.workspace()), local));
+	select
+}
+
 /// The Workspace of the transaction's scope, as the value of an `INSERT`'s
 /// `workspace_id` column. The row-level policy refuses any other value.
 pub(crate) fn workspace() -> Expr {
@@ -162,18 +196,15 @@ pub(crate) fn workspace() -> Expr {
 
 /// Leave the session without a scope, whatever its login's defaults say or its
 /// last borrower did. Until a transaction [enters](enter) a scope, every
-/// statement on a Workspace-owned table is refused.
+/// statement on an owned table is refused.
 pub(super) async fn clear(connection: &mut sqlx::PgConnection) -> sqlx::Result<()> {
-	let sql = Query::select()
-		.expr(configure(MODE_SETTING, String::new(), false))
-		.expr(configure(WORKSPACE_SETTING, String::new(), false))
-		.to_string(PostgresQueryBuilder);
+	let sql = write(&DatabaseScope::Global, false).to_string(PostgresQueryBuilder);
 	sqlx::query(&sql).execute(connection).await?;
 	Ok(())
 }
 
 /// A SQLx pool whose sessions hold the test fixtures' scope, for fixtures that
-/// seed or inspect rows of every Workspace with plain SQL. A transaction opened
+/// seed or inspect rows of every Tenant with plain SQL. A transaction opened
 /// with a scope still writes its own transaction-local settings, which take
 /// precedence until it ends, so server code on this pool behaves as on any other.
 /// Only debug builds have it, and clippy keeps it out of server code.
@@ -226,10 +257,7 @@ pub fn test_fixture_driver(
 
 #[cfg(debug_assertions)]
 async fn hold_fixture_scope(connection: &mut sqlx::PgConnection) -> sqlx::Result<()> {
-	let mode = DatabaseScope::Fixture.mode().to_owned();
-	let sql = Query::select()
-		.expr(configure(MODE_SETTING, mode, false))
-		.expr(configure(WORKSPACE_SETTING, String::new(), false))
+	let sql = write(&TEST_FIXTURE, false)
 		.expr(configure(
 			"application_name",
 			"system:test-fixture".to_owned(),
@@ -241,18 +269,14 @@ async fn hold_fixture_scope(connection: &mut sqlx::PgConnection) -> sqlx::Result
 }
 
 /// Starts a SQLx transaction that holds the test fixtures' scope, for fixtures
-/// that write Workspace-owned rows through a pool with no scope of its own. Only
-/// debug builds have it, and clippy keeps it out of server code.
+/// that write owned rows through a pool with no scope of its own. Only debug
+/// builds have it, and clippy keeps it out of server code.
 #[cfg(debug_assertions)]
 pub async fn begin_fixture(
 	pool: &sqlx::PgPool,
 ) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
 	let mut transaction = pool.begin().await?;
-	let mode = DatabaseScope::Fixture.mode().to_owned();
-	let sql = Query::select()
-		.expr(set_config(MODE_SETTING, mode))
-		.expr(set_config(WORKSPACE_SETTING, String::new()))
-		.to_string(PostgresQueryBuilder);
+	let sql = write(&TEST_FIXTURE, true).to_string(PostgresQueryBuilder);
 	sqlx::query(&sql).execute(&mut *transaction).await?;
 	Ok(transaction)
 }
@@ -268,6 +292,11 @@ pub(super) fn lock_timeout() -> String {
 /// Write `scope` into the transaction's settings. Call it once, before any
 /// other statement of the transaction.
 ///
+/// The row policies take both ids of a Workspace scope on trust, one for each
+/// tier. So a Workspace of another Tenant is refused here, before any work could
+/// use one Tenant's credentials and budget on the other's rows. An id that names no
+/// Workspace passes, because that is how one is created.
+///
 /// `application_name` labels the transaction in `pg_stat_activity`, after the
 /// connection's own name and a `|`. A scan is labelled with its own name.
 pub(crate) async fn enter(
@@ -275,14 +304,17 @@ pub(crate) async fn enter(
 	scope: &DatabaseScope,
 	application_name: Option<&str>,
 ) -> Result<()> {
-	let workspace = scope
-		.workspace()
-		.map(|workspace| workspace.to_string())
-		.unwrap_or_default();
-	let mut select = Query::select();
-	select
-		.expr(set_config(MODE_SETTING, scope.mode().to_owned()))
-		.expr(set_config(WORKSPACE_SETTING, workspace));
+	const WORKSPACE_TENANT: &str = "workspace_tenant";
+	let mut select = write(scope, true);
+	if let Some(workspace) = scope.workspace() {
+		select.expr_as(
+			Expr::cust_with_values(
+				"public.aidash_workspace_tenant(?)",
+				[Expr::value(workspace)],
+			),
+			Alias::new(WORKSPACE_TENANT),
+		);
+	}
 	let name = match scope {
 		DatabaseScope::System(scan) => Some(format!("system:{scan}")),
 		_ => application_name.map(str::to_owned),
@@ -322,72 +354,15 @@ pub(crate) async fn enter(
 		select.expr(set_config("transaction_read_only", "on".into()));
 	}
 	let (sql, values) = select.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	let entered = tx.fetch_one(&sql, convert_values(values)).await?;
+	if scope.workspace().is_some() {
+		let tenant: Option<Uuid> =
+			super::native::Row::from_backend(entered).try_get(WORKSPACE_TENANT)?;
+		if tenant.is_some() && tenant != scope.tenant() {
+			return Err(Error::NotFound("Workspace".into()));
+		}
+	}
 	Ok(())
-}
-
-/// A Workspace that a person belongs to, with their membership. The columns are
-/// the rows' own values.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IdentityWorkspace {
-	pub id: Uuid,
-	pub slug: String,
-	pub label: String,
-	/// `personal` or `shared`.
-	pub kind: String,
-	pub owner_identity_id: Uuid,
-	pub dreaming_enabled: bool,
-	pub monthly_budget_nanocredits: Option<i64>,
-	pub created_at: DateTime<Utc>,
-	pub updated_at: DateTime<Utc>,
-	/// `owner` or `member`.
-	pub role: String,
-	pub joined_at: DateTime<Utc>,
-}
-crate::native_record!(IdentityWorkspace {
-	id,
-	slug,
-	label,
-	kind,
-	owner_identity_id,
-	dreaming_enabled,
-	monthly_budget_nanocredits,
-	created_at,
-	updated_at,
-	role,
-	joined_at,
-});
-
-/// Every Workspace `person` belongs to, their Personal Workspace first. Signing in
-/// and choosing a Workspace ask this before there is a Workspace scope, so it
-/// works in any scope and leaves the caller's as it was. Pass only the identity of
-/// an authenticated session.
-pub async fn identity_workspaces(
-	tx: &mut dyn TransactionExecutor,
-	person: Uuid,
-) -> Result<Vec<IdentityWorkspace>> {
-	super::native::query_as(
-		"SELECT id, slug, label, kind, owner_identity_id, dreaming_enabled, \
-		 monthly_budget_nanocredits, created_at, updated_at, role, joined_at \
-		 FROM public.aidash_identity_workspaces($1)",
-	)
-	.bind(person)
-	.fetch_all(tx)
-	.await
-}
-
-/// The Workspace of the invitation whose token has the SHA-256 digest
-/// `token_hash`. The person who opens an invitation has no Workspace scope yet.
-/// The answer says only where to look: read and check the invitation itself in
-/// that Workspace's scope.
-pub async fn invitation_workspace(
-	tx: &mut dyn TransactionExecutor,
-	token_hash: &[u8],
-) -> Result<Option<Uuid>> {
-	super::native::query_scalar("SELECT public.aidash_invitation_workspace($1) AS workspace_id")
-		.bind(token_hash)
-		.scalar_one(tx)
-		.await
 }
 
 #[cfg(test)]

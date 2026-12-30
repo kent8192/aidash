@@ -60,41 +60,49 @@ impl DatabaseFixture {
 		)
 	}
 
-	/// The scope of the Shared Workspace with this slug, which the first call
-	/// creates with an Owner of its own.
+	/// The scope of the Workspace with this slug, alone in a Shared Tenant of the
+	/// same slug.
 	pub(crate) async fn workspace(&self, slug: &str) -> DatabaseScope {
+		self.workspace_in(slug, slug).await
+	}
+
+	/// The scope of the Open Workspace `slug` of the Shared Tenant `tenant`. The
+	/// first call creates each of them, the Tenant with an Owner of its own.
+	pub(crate) async fn workspace_in(&self, tenant: &str, slug: &str) -> DatabaseScope {
 		let mut tx = self.begin_fixture().await;
+		let existing: Option<(Uuid, Uuid)> =
+			native::query_as("SELECT id, owner_identity_id FROM tenants WHERE slug = $1")
+				.columns(&["id", "owner_identity_id"])
+				.bind(tenant)
+				.fetch_optional(&mut *tx)
+				.await
+				.unwrap();
+		let (tenant_id, owner) = match existing {
+			Some(found) => found,
+			None => {
+				let owner = identity(&mut tx, tenant).await;
+				(self::tenant(&mut tx, tenant, "shared", owner).await, owner)
+			}
+		};
 		let existing: Option<Uuid> =
-			native::query_scalar("SELECT id FROM workspaces WHERE slug = $1")
+			native::query_scalar("SELECT id FROM workspaces WHERE tenant_id = $1 AND slug = $2")
+				.bind(tenant_id)
 				.bind(slug)
 				.scalar_optional(&mut *tx)
 				.await
 				.unwrap();
-		let workspace = match existing {
+		let workspace_id = match existing {
 			Some(workspace) => workspace,
-			None => {
-				let owner = identity(&mut tx, slug).await;
-				let workspace = Uuid::new_v4();
-				native::query(
-					"INSERT INTO workspaces (id, slug, label, kind, owner_identity_id, dreaming_enabled) \
-					 VALUES ($1, $2, $3, 'shared', $4, false)",
-				)
-				.bind(workspace)
-				.bind(slug)
-				.bind(LABEL)
-				.bind(owner)
-				.execute(&mut *tx)
-				.await
-				.unwrap();
-				member(&mut tx, workspace, owner, "owner").await;
-				workspace
-			}
+			None => workspace(&mut tx, tenant_id, slug, "open", owner).await,
 		};
 		tx.commit().await.unwrap();
-		DatabaseScope::Workspace(workspace)
+		DatabaseScope::Workspace {
+			tenant_id,
+			workspace_id,
+		}
 	}
 
-	/// A transaction that reaches the rows of every Workspace.
+	/// A transaction that reaches the rows of every Tenant and Workspace.
 	pub(crate) async fn begin_fixture(&self) -> Transaction {
 		self.begin_in(&TEST_FIXTURE).await
 	}
@@ -121,17 +129,91 @@ pub(crate) async fn identity(tx: &mut Transaction, subject: &str) -> Uuid {
 	id
 }
 
-/// Make `identity` an `owner` or a `member` of a Shared Workspace.
-pub(crate) async fn member(tx: &mut Transaction, workspace: Uuid, identity: Uuid, role: &str) {
+/// A `personal` or `shared` Tenant, with `owner` as its first member.
+pub(crate) async fn tenant(tx: &mut Transaction, slug: &str, kind: &str, owner: Uuid) -> Uuid {
+	let id = Uuid::new_v4();
 	native::query(
-		"INSERT INTO workspace_members (workspace_id, identity_id, role) VALUES ($1, $2, $3)",
+		"INSERT INTO tenants (id, tenant_id, slug, label, kind, owner_identity_id) \
+		 VALUES ($1, $1, $2, $3, $4, $5)",
 	)
-	.bind(workspace)
-	.bind(identity)
-	.bind(role)
+	.bind(id)
+	.bind(slug)
+	.bind(LABEL)
+	.bind(kind)
+	.bind(owner)
 	.execute(&mut **tx)
 	.await
 	.unwrap();
+	member(tx, id, owner, "owner").await;
+	id
+}
+
+/// Make `identity` an `owner`, an `admin` or a `member` of a Tenant.
+pub(crate) async fn member(tx: &mut Transaction, tenant: Uuid, identity: Uuid, role: &str) {
+	native::query("INSERT INTO tenant_members (tenant_id, identity_id, role) VALUES ($1, $2, $3)")
+		.bind(tenant)
+		.bind(identity)
+		.bind(role)
+		.execute(&mut **tx)
+		.await
+		.unwrap();
+}
+
+/// An `open` or `restricted` Workspace of a Tenant, which nobody has joined.
+pub(crate) async fn workspace(
+	tx: &mut Transaction,
+	tenant: Uuid,
+	slug: &str,
+	access_mode: &str,
+	created_by: Uuid,
+) -> Uuid {
+	let id = Uuid::new_v4();
+	native::query(
+		"INSERT INTO workspaces \
+		 (id, workspace_id, tenant_id, slug, label, access_mode, created_by, dreaming_enabled) \
+		 VALUES ($1, $1, $2, $3, $4, $5, $6, false)",
+	)
+	.bind(id)
+	.bind(tenant)
+	.bind(slug)
+	.bind(LABEL)
+	.bind(access_mode)
+	.bind(created_by)
+	.execute(&mut **tx)
+	.await
+	.unwrap();
+	id
+}
+
+/// An active Task of the scope's Workspace with its first Goal and one Run, all three
+/// under the returned id. `participants` is the most Agents it may run at once.
+pub(crate) async fn task(
+	tx: &mut Transaction,
+	scope: &DatabaseScope,
+	participants: i32,
+) -> crate::Result<Uuid> {
+	let id = Uuid::new_v4();
+	// The lock-order check takes every write to a core table it can read for a lock
+	// without a proof. Rows that are new need none, so their tables are named here.
+	let [tasks, runs] = ["tasks", "task_runs"];
+	native::query(&format!(
+		"WITH task AS (\
+		 INSERT INTO {tasks} (id, workspace_id, requester_identity_id, title, initial_participants, \
+		 max_concurrency, judge_headroom_nanocredits, max_judgment_attempts, \
+		 max_all_retired_review_rounds) \
+		 SELECT $1, w.id, w.created_by, 'Task', 1, $3, 0, 1, 1 FROM workspaces w WHERE w.id = $2\
+		 ), goal AS (\
+		 INSERT INTO task_goal_revisions (task_id, goal_revision, workspace_id, goal, approved_by) \
+		 SELECT $1, 1, w.id, 'Goal', w.created_by FROM workspaces w WHERE w.id = $2) \
+		 INSERT INTO {runs} (id, workspace_id, task_id, role_kind, agent_id, agent_version) \
+		 VALUES ($1, $2, $1, 'participant', 'agent', '1')"
+	))
+	.bind(id)
+	.bind(scope.workspace().unwrap())
+	.bind(participants)
+	.execute(&mut **tx)
+	.await?;
+	Ok(id)
 }
 
 /// A fresh database with every Community migration applied.

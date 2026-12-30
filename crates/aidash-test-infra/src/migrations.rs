@@ -270,7 +270,8 @@ async fn ensure_template_database_inner(
 
 /// Clone a fresh isolated database from an already migrated template using `STRATEGY FILE_COPY`.
 ///
-/// The clone inherits the template's grants and forced Workspace row policies.
+/// The clone inherits the template's grants and the forced row policies of Tenants and
+/// Workspaces.
 pub async fn clone_from_template(
 	admin_url: &str,
 	template: &str,

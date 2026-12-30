@@ -1,2 +1,2 @@
-DROP TRIGGER script_tools_versions_are_immutable ON public.script_tools;
-DROP TRIGGER workspace_skills_versions_are_immutable ON public.workspace_skills;
+DROP TRIGGER tenant_script_tools_versions_are_immutable ON public.tenant_script_tools;
+DROP TRIGGER tenant_skills_versions_are_immutable ON public.tenant_skills;

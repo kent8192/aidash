@@ -33,10 +33,10 @@ BEGIN
 END
 $empty$;
 
--- `server::database::scope::enter` writes both settings for one transaction. A
+-- `server::database::scope::enter` writes the three settings for one transaction. A
 -- setting that was only ever set locally reads back as '' in the next transaction
 -- of the connection, so an empty value is a missing scope too. Raising here
--- keeps a missing scope from looking like an empty Workspace.
+-- keeps a missing scope from looking like an empty Tenant or Workspace.
 CREATE FUNCTION public.aidash_system_scope() RETURNS boolean
 LANGUAGE plpgsql STABLE PARALLEL SAFE
 SET search_path = pg_catalog
@@ -44,14 +44,36 @@ AS $scope$
 BEGIN
     CASE current_setting('aidash.scope_mode', true)
         WHEN 'system' THEN RETURN true;
-        WHEN 'workspace' THEN RETURN false;
+        WHEN 'tenant', 'workspace' THEN RETURN false;
         ELSE RAISE EXCEPTION USING
             ERRCODE = 'WS001',
-            MESSAGE = 'this transaction has no Workspace scope';
+            MESSAGE = 'this transaction has no Tenant or Workspace scope';
     END CASE;
 END
 $scope$;
 
+-- A Workspace scope names the Tenant around it as well.
+CREATE FUNCTION public.aidash_scope_tenant() RETURNS uuid
+LANGUAGE plpgsql STABLE PARALLEL SAFE
+SET search_path = pg_catalog
+AS $scope$
+DECLARE
+    tenant text := current_setting('aidash.tenant_id', true);
+BEGIN
+    IF public.aidash_system_scope() THEN
+        RETURN NULL;
+    END IF;
+    IF tenant ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN
+        RETURN tenant::uuid;
+    END IF;
+    RAISE EXCEPTION USING
+        ERRCODE = 'WS001',
+        MESSAGE = 'this transaction has no Tenant scope';
+END
+$scope$;
+
+-- A Tenant scope reaches nothing that a Workspace owns, whatever the third setting
+-- holds.
 CREATE FUNCTION public.aidash_scope_workspace() RETURNS uuid
 LANGUAGE plpgsql STABLE PARALLEL SAFE
 SET search_path = pg_catalog
@@ -62,7 +84,8 @@ BEGIN
     IF public.aidash_system_scope() THEN
         RETURN NULL;
     END IF;
-    IF workspace ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN
+    IF current_setting('aidash.scope_mode', true) = 'workspace'
+       AND workspace ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN
         RETURN workspace::uuid;
     END IF;
     RAISE EXCEPTION USING

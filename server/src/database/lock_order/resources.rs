@@ -1,11 +1,11 @@
 //! ADR 0256. One linear extension of the wait graph. A foreign key locks its
 //! parent, so a parent comes before its children wherever the graph allows it.
 //! Where two tables refer to each other, the one that a unit of work locks first
-//! comes first: a Task before its Goal revisions and its candidates, a Workspace
-//! before its members, an outside operation before the consents asked for it.
+//! comes first: a Tenant before its members, a Task before its Goal revisions and
+//! its candidates, an outside operation before the consents asked for it.
 //!
-//! Every table of `database::classification` is here. Tables of the `runner`
-//! schema are locked by the Runner alone.
+//! Every table of `database::classification` is here, and so are the Enterprise
+//! build's. Tables of the `runner` schema are locked by the Runner alone.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Rank(pub u16);
 
@@ -31,22 +31,28 @@ macro_rules! resources {
 
 resources! {
 	AdvisoryMigration = 10 => "@migration 71003203",
-	// Who somebody is, before any Workspace is known.
+	// Who somebody is, before any Tenant is known.
 	Identities = 100 => "identities",
 	OidcExchanges = 110 => "oidc_exchanges",
 	CredentialStoreKeys = 120 => "credential_store_keys",
-	// A Workspace, its members and what it may reach.
-	Workspaces = 200 => "workspaces",
-	WorkspaceBilling = 205 => "workspace_billing",
-	WorkspaceMembers = 210 => "workspace_members",
-	WorkspaceInvitations = 220 => "workspace_invitations",
-	CredentialStoreResources = 230 => "credential_store_resources",
-	CredentialStoreVersions = 240 => "credential_store_versions",
-	PlanConnections = 250 => "plan_connections",
-	WorkspaceConnections = 260 => "workspace_connections",
-	WorkspaceModels = 270 => "workspace_models",
-	WorkspaceSkills = 280 => "workspace_skills",
-	ScriptTools = 290 => "script_tools",
+	// A Tenant, a Workspace of it, and who belongs to them.
+	Tenants = 200 => "tenants",
+	TenantBilling = 205 => "tenant_billing",
+	Workspaces = 210 => "workspaces",
+	WorkspaceBilling = 215 => "workspace_billing",
+	TenantMembers = 220 => "tenant_members",
+	WorkspaceMembers = 230 => "workspace_members",
+	TenantInvitations = 240 => "tenant_invitations",
+	// What the Workspaces of a Tenant share, and the talk that changes it.
+	ConfiguratorSessions = 250 => "configurator_sessions",
+	CredentialStoreResources = 255 => "credential_store_resources",
+	CredentialStoreVersions = 260 => "credential_store_versions",
+	PlanConnections = 265 => "plan_connections",
+	ExternalAgentProfiles = 270 => "external_agent_profiles",
+	TenantConnections = 275 => "tenant_connections",
+	TenantModels = 280 => "tenant_models",
+	TenantSkills = 285 => "tenant_skills",
+	TenantScriptTools = 290 => "tenant_script_tools",
 	// A Duty and its events start Tasks.
 	Duties = 300 => "duties",
 	DutyAdvanceConsents = 310 => "duty_advance_consents",
@@ -55,8 +61,9 @@ resources! {
 	Tasks = 400 => "tasks",
 	TaskGoalRevisions = 410 => "task_goal_revisions",
 	TaskRuns = 420 => "task_runs",
-	TaskHelpRequests = 430 => "task_help_requests",
-	ScriptCalls = 440 => "script_calls",
+	TaskSpecialists = 430 => "task_specialists",
+	TaskHelpRequests = 440 => "task_help_requests",
+	ScriptCalls = 450 => "script_calls",
 	// What the Runs share.
 	WorkClaims = 500 => "work_claims",
 	WorkClaimRenewals = 510 => "work_claim_renewals",
@@ -70,9 +77,10 @@ resources! {
 	ExternalOperations = 610 => "external_operations",
 	ToolConsents = 620 => "tool_consents",
 	EgressGrants = 630 => "egress_grants",
+	RunActivities = 640 => "run_activities",
 	// What outlives a Task. A Run can save each of these while it holds its Task.
-	WorkspaceAgents = 700 => "workspace_agents",
-	Plugins = 710 => "plugins",
+	TenantAgents = 700 => "tenant_agents",
+	TenantPlugins = 710 => "tenant_plugins",
 	PluginData = 720 => "plugin_data",
 	Uploads = 730 => "uploads",
 	WorkspaceFiles = 740 => "workspace_files",
@@ -82,4 +90,6 @@ resources! {
 	CollectionRecords = 780 => "collection_records",
 	CollectionRecordVersions = 790 => "collection_record_versions",
 	CollectionUniqueValues = 800 => "collection_unique_values",
+	// The Configurator reports a change after making it.
+	ConfiguratorMessages = 900 => "configurator_messages",
 }
