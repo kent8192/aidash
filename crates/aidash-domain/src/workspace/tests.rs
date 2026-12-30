@@ -1,229 +1,274 @@
 use super::*;
+use crate::tenant::Tenant;
+use crate::tenant::fixtures::{access, membership, owner_of, person, tenant, workspace};
 use rstest::rstest;
-use uuid::Uuid;
 
-const OWNER: IdentityId = IdentityId::new(Uuid::from_u128(1));
-const MEMBER: IdentityId = IdentityId::new(Uuid::from_u128(2));
-const STRANGER: IdentityId = IdentityId::new(Uuid::from_u128(3));
+const OWNER: IdentityId = person(1);
+const ADMINISTRATOR: IdentityId = person(2);
+const MEMBER: IdentityId = person(3);
+const STRANGER: IdentityId = person(4);
+const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
 
-fn now() -> DateTime<Utc> {
-	DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+fn shared() -> Tenant {
+	tenant(1, TenantKind::Shared, OWNER)
 }
 
-fn workspace(id: u128, kind: WorkspaceKind) -> Workspace {
-	Workspace::new(
-		WorkspaceId::new(Uuid::from_u128(id)),
-		kind,
-		OWNER,
-		WorkspaceSlug::parse("team").unwrap(),
-		"Team",
-		now(),
-	)
-	.unwrap()
-}
-
-fn member_of(workspace: &Workspace, identity: IdentityId) -> Membership {
-	Membership {
-		workspace_id: workspace.id,
-		identity_id: identity,
-		role: WorkspaceRole::Member,
-		joined_at: now(),
+fn restricted(tenant: &Tenant) -> Workspace {
+	Workspace {
+		access_mode: WorkspaceAccessMode::Restricted,
+		..workspace(10, tenant)
 	}
 }
 
-fn owner_of(workspace: &Workspace) -> Access {
-	Access::read(workspace, Some(&workspace.owner_membership())).unwrap()
+fn because<T>(outcome: Result<T>) -> Option<ForbiddenReason> {
+	outcome.err().and_then(|error| error.forbidden_reason())
 }
 
 fn disclosed(by: IdentityId) -> HistoryDisclosure {
-	HistoryDisclosure::accept(true, by, now()).unwrap()
-}
-
-fn invitation(workspace: &Workspace) -> Invitation {
-	workspace
-		.invite(
-			owner_of(workspace),
-			InvitationId::new(Uuid::from_u128(9)),
-			disclosed(OWNER),
-			now(),
-		)
-		.unwrap()
+	HistoryDisclosure::accept(true, by, NOW).unwrap()
 }
 
 #[rstest]
-#[case::personal(WorkspaceKind::Personal, true)]
-#[case::shared(WorkspaceKind::Shared, false)]
-fn dreaming_starts_on_only_in_a_personal_workspace(
-	#[case] kind: WorkspaceKind,
-	#[case] enabled: bool,
+#[case::personal(TenantKind::Personal, true)]
+#[case::shared(TenantKind::Shared, false)]
+fn dreaming_starts_on_only_in_a_personal_tenant(#[case] kind: TenantKind, #[case] enabled: bool) {
+	let workspace = workspace(10, &tenant(1, kind, OWNER));
+	assert_eq!(workspace.dreaming_enabled, enabled);
+}
+
+#[rstest]
+#[case(TenantRole::Owner, None)]
+#[case(TenantRole::Administrator, None)]
+#[case(TenantRole::Member, Some(ForbiddenReason::AdministratorOnly))]
+fn administrators_make_and_set_workspaces_without_being_in_them(
+	#[case] role: TenantRole,
+	#[case] refusal: Option<ForbiddenReason>,
 ) {
-	assert_eq!(workspace(1, kind).dreaming_enabled, enabled);
-}
-
-#[test]
-fn only_the_owner_turns_dreaming_on_in_a_shared_workspace() {
-	let mut shared = workspace(1, WorkspaceKind::Shared);
-	let member = Access::read(&shared, Some(&member_of(&shared, MEMBER))).unwrap();
-
+	let shared = shared();
+	let by = access(&shared, ADMINISTRATOR, role);
+	let mut workspace = restricted(&shared);
+	let slug = workspace.slug.clone();
 	assert_eq!(
-		shared.set_dreaming(member, true, now()).unwrap_err(),
-		Error::ForbiddenBecause(ForbiddenReason::OwnerOnly)
+		because(Workspace::new(workspace.id, by, slug, "Team", NOW)),
+		refusal
 	);
-	assert!(!shared.dreaming_enabled);
-
-	shared.set_dreaming(owner_of(&shared), true, now()).unwrap();
-	assert!(shared.dreaming_enabled);
+	assert_eq!(because(workspace.rename(by, "Team", NOW)), refusal);
+	assert_eq!(because(workspace.set_dreaming(by, true, NOW)), refusal);
+	assert_eq!(
+		because(workspace.set_monthly_budget(by, Some(5), NOW)),
+		refusal
+	);
+	assert_eq!(
+		because(workspace.set_access_mode(by, None, WorkspaceAccessMode::Restricted, NOW)),
+		refusal
+	);
+	let done = refusal.is_none();
+	assert_eq!(
+		(
+			workspace.dreaming_enabled,
+			workspace.monthly_budget_nanocredits
+		),
+		(done, done.then_some(5))
+	);
+	assert!(workspace.set_monthly_budget(by, Some(-1), NOW).is_err());
 }
 
-#[test]
-fn a_personal_workspace_admits_nobody_but_its_person() {
-	let personal = workspace(1, WorkspaceKind::Personal);
-
+/// Whichever mode it has, a Workspace of a Personal Tenant is its person's alone.
+#[rstest]
+fn a_workspace_of_a_personal_tenant_takes_nobody_in(
+	#[values(WorkspaceAccessMode::Open, WorkspaceAccessMode::Restricted)] mode: WorkspaceAccessMode,
+) {
+	let personal = tenant(1, TenantKind::Personal, OWNER);
+	let owner = owner_of(&personal);
+	let workspace = Workspace {
+		access_mode: mode,
+		..workspace(10, &personal)
+	};
+	assert!(Access::read(&workspace, owner, None).is_ok());
+	let someone = membership(&personal, STRANGER, TenantRole::Member);
 	assert!(matches!(
-		personal.invite(
-			owner_of(&personal),
-			InvitationId::new(Uuid::from_u128(9)),
-			disclosed(OWNER),
-			now()
-		),
+		workspace.add_member(owner, &someone, disclosed(OWNER), NOW),
 		Err(Error::Invalid(_))
 	));
-	// A stray row opens nothing either.
+}
+
+/// An Open Workspace is every Tenant Member's. In a Restricted one a role shows nothing of what is
+/// inside, and only an Administrator learns that it exists.
+#[rstest]
+#[case(TenantRole::Owner, ForbiddenReason::NotGranted)]
+#[case(TenantRole::Administrator, ForbiddenReason::NotGranted)]
+#[case(TenantRole::Member, ForbiddenReason::NotVisible)]
+fn a_restricted_workspace_shows_nobody_anything_for_their_role(
+	#[case] role: TenantRole,
+	#[case] refusal: ForbiddenReason,
+) {
+	let shared = shared();
+	let person = access(&shared, MEMBER, role);
+	assert!(Access::read(&workspace(10, &shared), person, None).is_ok());
+
+	let restricted = restricted(&shared);
 	assert_eq!(
-		Access::read(&personal, Some(&member_of(&personal, MEMBER))).unwrap_err(),
-		Error::ForbiddenBecause(ForbiddenReason::NotVisible)
+		because(Access::read(&restricted, person, None)),
+		Some(refusal)
+	);
+	let added = restricted
+		.add_member(
+			owner_of(&shared),
+			&membership(&shared, MEMBER, role),
+			disclosed(OWNER),
+			NOW,
+		)
+		.unwrap();
+	assert_eq!((added.added_by, added.admin_self_join), (OWNER, false));
+	let inside = Access::read(&restricted, person, Some(&added)).unwrap();
+	assert_eq!(
+		(inside.workspace_id(), inside.identity_id(), inside.role()),
+		(restricted.id, MEMBER, role)
 	);
 }
 
-#[test]
-fn a_workspace_one_does_not_belong_to_reads_as_absent() {
-	let (first, second) = (
-		workspace(1, WorkspaceKind::Shared),
-		workspace(2, WorkspaceKind::Shared),
-	);
-	for membership in [None, Some(member_of(&second, STRANGER))] {
+#[rstest]
+fn an_administrator_lets_themselves_in_on_the_record(
+	#[values(TenantRole::Owner, TenantRole::Administrator)] role: TenantRole,
+) {
+	let shared = shared();
+	let restricted = restricted(&shared);
+	let administrator = access(&shared, ADMINISTRATOR, role);
+	let joined = restricted
+		.join(administrator, disclosed(ADMINISTRATOR), NOW)
+		.unwrap();
+	assert!(joined.admin_self_join && joined.history_disclosure_accepted);
+	assert!(Access::read(&restricted, administrator, Some(&joined)).is_ok());
+
+	// Adding oneself is the same by another name.
+	let own_row = membership(&shared, ADMINISTRATOR, role);
+	let added = restricted.add_member(administrator, &own_row, disclosed(ADMINISTRATOR), NOW);
+	assert_eq!(added, Ok(joined.clone()));
+
+	for stray in [
+		WorkspaceMembership {
+			history_disclosure_accepted: false,
+			..joined.clone()
+		},
+		WorkspaceMembership {
+			identity_id: STRANGER,
+			..joined.clone()
+		},
+		WorkspaceMembership {
+			workspace_id: workspace(11, &shared).id,
+			..joined.clone()
+		},
+	] {
 		assert_eq!(
-			Access::read(&first, membership.as_ref()).unwrap_err(),
-			Error::ForbiddenBecause(ForbiddenReason::NotVisible)
+			because(Access::read(&restricted, administrator, Some(&stray))),
+			Some(ForbiddenReason::NotGranted)
 		);
 	}
-	// Owning one Workspace gives no authority in another.
-	assert_eq!(
-		owner_of(&first).require_owner(second.id).unwrap_err(),
-		Error::ForbiddenBecause(ForbiddenReason::WrongScope)
-	);
 }
 
 #[test]
-fn both_sides_accept_the_history_disclosure_before_anyone_joins() {
-	assert!(HistoryDisclosure::accept(false, OWNER, now()).is_err());
-	let shared = workspace(1, WorkspaceKind::Shared);
-	let invite = |by| {
-		shared.invite(
-			owner_of(&shared),
-			InvitationId::new(Uuid::from_u128(9)),
-			by,
-			now(),
-		)
-	};
-	assert!(invite(disclosed(STRANGER)).is_err());
-
-	let mut invitation = invitation(&shared);
-	assert!(
-		invitation
-			.accept(&shared, MEMBER, None, disclosed(OWNER), now())
-			.is_err(),
-		"the Owner cannot accept it for the invitee"
+fn nobody_gets_in_without_an_administrator_who_accepts_the_disclosure() {
+	let shared = shared();
+	let restricted = restricted(&shared);
+	let member = access(&shared, MEMBER, TenantRole::Member);
+	assert_eq!(
+		because(restricted.join(member, disclosed(MEMBER), NOW)),
+		Some(ForbiddenReason::AdministratorOnly)
 	);
-	let joined = invitation
-		.accept(&shared, MEMBER, None, disclosed(MEMBER), now())
+	let owner = owner_of(&shared);
+	assert!(matches!(
+		restricted.join(owner, disclosed(STRANGER), NOW),
+		Err(Error::Invalid(_))
+	));
+	let elsewhere = tenant(2, TenantKind::Shared, STRANGER);
+	let outsider = membership(&elsewhere, STRANGER, TenantRole::Member);
+	assert_eq!(
+		because(restricted.add_member(owner, &outsider, disclosed(OWNER), NOW)),
+		Some(ForbiddenReason::NotVisible)
+	);
+}
+
+/// Opening a Workspace shows all of it, so the role alone must not be enough for that either.
+#[test]
+fn only_someone_inside_opens_a_restricted_workspace() {
+	let shared = shared();
+	let mut workspace = restricted(&shared);
+	let owner = owner_of(&shared);
+	let open = WorkspaceAccessMode::Open;
+	assert_eq!(
+		because(workspace.set_access_mode(owner, None, open, NOW)),
+		Some(ForbiddenReason::NotGranted)
+	);
+	assert_eq!(workspace.access_mode, WorkspaceAccessMode::Restricted);
+	let joined = workspace.join(owner, disclosed(OWNER), NOW).unwrap();
+	workspace
+		.set_access_mode(owner, Some(&joined), open, NOW)
 		.unwrap();
-	assert_eq!(joined, member_of(&shared, MEMBER));
-	assert_eq!(invitation.accepted.unwrap().accepted_by(), MEMBER);
+	assert_eq!(workspace.access_mode, open);
 }
 
 #[test]
-fn an_invitation_serves_one_person_until_it_expires() {
-	let shared = workspace(1, WorkspaceKind::Shared);
-	let accept = |invitation: &mut Invitation, who, at| {
-		invitation.accept(&shared, who, None, disclosed(who), at)
+fn a_member_leaves_alone_and_an_administrator_removes_others() {
+	let shared = shared();
+	let workspace = restricted(&shared);
+	let owner = owner_of(&shared);
+	let add = |person| {
+		let row = membership(&shared, person, TenantRole::Member);
+		workspace
+			.add_member(owner, &row, disclosed(OWNER), NOW)
+			.unwrap()
 	};
-
-	let mut used = invitation(&shared);
-	accept(&mut used, MEMBER, now()).unwrap();
-	assert!(accept(&mut used, STRANGER, now()).is_err());
-	assert!(used.revoke(owner_of(&shared), now()).is_err());
-
-	let mut expired = invitation(&shared);
-	assert!(accept(&mut expired, MEMBER, now() + INVITATION_LIFETIME).is_err());
-
-	let mut revoked = invitation(&shared);
-	revoked.revoke(owner_of(&shared), now()).unwrap();
-	assert!(accept(&mut revoked, MEMBER, now()).is_err());
-}
-
-#[test]
-fn transferring_a_shared_workspace_moves_the_owners_authority() {
-	let mut shared = workspace(1, WorkspaceKind::Shared);
-	let mut open = invitation(&shared);
-	let former = owner_of(&shared);
-	let member = member_of(&shared, MEMBER);
-
-	let change = shared.transfer_ownership(former, &member, now()).unwrap();
-
-	assert_eq!((change.from, change.to), (OWNER, MEMBER));
-	let now_owner = Access::read(&shared, Some(&member)).unwrap();
-	assert!(now_owner.is_owner());
-	let demoted = Access::read(&shared, Some(&member_of(&shared, OWNER))).unwrap();
-	assert_eq!(demoted.role(), WorkspaceRole::Member);
-	// An invitation from the former Owner no longer admits anyone.
+	let (own, others) = (add(MEMBER), add(STRANGER));
+	let member = access(&shared, MEMBER, TenantRole::Member);
+	assert_eq!(workspace.require_removal_of(member, &own), Ok(()));
 	assert_eq!(
-		open.accept(&shared, STRANGER, None, disclosed(STRANGER), now())
-			.unwrap_err(),
-		Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged)
+		because(workspace.require_removal_of(member, &others)),
+		Some(ForbiddenReason::AdministratorOnly)
 	);
-}
-
-#[test]
-fn a_personal_workspace_cannot_change_hands() {
-	let mut personal = workspace(1, WorkspaceKind::Personal);
-	let someone = member_of(&personal, MEMBER);
-	assert!(
-		personal
-			.transfer_ownership(owner_of(&personal), &someone, now())
-			.is_err()
-	);
-	assert_eq!(personal.owner_identity_id, OWNER);
-}
-
-#[test]
-fn a_member_leaves_alone_and_only_the_owner_removes_others() {
-	let shared = workspace(1, WorkspaceKind::Shared);
-	let (member, other) = (member_of(&shared, MEMBER), member_of(&shared, STRANGER));
-	let as_member = Access::read(&shared, Some(&member)).unwrap();
-
-	assert!(as_member.require_removal_of(&member).is_ok());
-	assert!(as_member.require_removal_of(&other).is_err());
-	assert!(owner_of(&shared).require_removal_of(&other).is_ok());
-	assert!(
-		owner_of(&shared)
-			.require_removal_of(&shared.owner_membership())
-			.is_err(),
-		"the Owner transfers the Workspace first"
-	);
-}
-
-#[test]
-fn only_the_requester_or_the_owner_answers_for_a_task() {
-	let shared = workspace(1, WorkspaceKind::Shared);
-	let requester = Access::read(&shared, Some(&member_of(&shared, MEMBER))).unwrap();
-	let peer = Access::read(&shared, Some(&member_of(&shared, STRANGER))).unwrap();
-
-	assert!(requester.require_requester_or_owner(MEMBER).is_ok());
-	assert!(owner_of(&shared).require_requester_or_owner(MEMBER).is_ok());
+	assert_eq!(workspace.require_removal_of(owner, &others), Ok(()));
+	let sibling = crate::tenant::fixtures::workspace(11, &shared);
 	assert_eq!(
-		peer.require_requester_or_owner(MEMBER).unwrap_err(),
-		Error::ForbiddenBecause(ForbiddenReason::RequesterOrOwnerOnly)
+		because(sibling.require_removal_of(owner, &others)),
+		Some(ForbiddenReason::WrongScope)
+	);
+}
+
+#[test]
+fn access_to_one_workspace_says_nothing_about_another() {
+	let shared = shared();
+	let elsewhere = tenant(2, TenantKind::Shared, OWNER);
+	let mut foreign = workspace(20, &elsewhere);
+	let owner = owner_of(&shared);
+	assert_eq!(
+		because(Access::read(&foreign, owner, None)),
+		Some(ForbiddenReason::NotVisible)
+	);
+	assert_eq!(
+		because(foreign.set_dreaming(owner, true, NOW)),
+		Some(ForbiddenReason::WrongScope)
+	);
+	let inside = Access::read(&workspace(10, &shared), owner, None).unwrap();
+	for refused in [
+		inside.within(foreign.id),
+		inside.require_administrator(workspace(11, &shared).id),
+	] {
+		assert_eq!(because(refused), Some(ForbiddenReason::WrongScope));
+	}
+}
+
+#[test]
+fn only_the_requester_or_an_administrator_answers_for_a_task() {
+	let shared = shared();
+	let workspace = workspace(10, &shared);
+	let answer = |person, role| {
+		let access = Access::read(&workspace, access(&shared, person, role), None).unwrap();
+		because(access.require_requester_or_administrator(MEMBER))
+	};
+	assert_eq!(answer(MEMBER, TenantRole::Member), None);
+	assert_eq!(answer(ADMINISTRATOR, TenantRole::Administrator), None);
+	assert_eq!(
+		answer(STRANGER, TenantRole::Member),
+		Some(ForbiddenReason::RequesterOrAdministratorOnly)
 	);
 }
 

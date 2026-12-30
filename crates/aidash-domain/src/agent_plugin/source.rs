@@ -1,8 +1,9 @@
 //! Where a Plugin copy came from. Whatever the source is, it names one copy for good, and the copy
 //! is loaded, checked and pinned in the same way (ADR 0286).
-use super::PluginFile;
+use super::{AgentPluginRef, PluginFile, load};
 use crate::artifact::{Artifact, ArtifactFile, ArtifactVersionRef};
-use crate::ids::{ArtifactId, WorkspaceId};
+use crate::ids::{ArtifactId, TenantId, WorkspaceId};
+use crate::workspace::Access;
 use crate::{Error, ForbiddenReason, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,8 @@ pub enum PluginSource {
 	Github { url: String },
 	/// One version of an entry of the Marketplace.
 	Marketplace { plugin_id: Uuid, version: String },
-	/// One published version of an Artifact of the same Workspace.
+	/// One published version of an Artifact. A Run tests it in its Workspace; into the Tenant
+	/// Registry it comes as a [`PromotedArtifact`].
 	Artifact {
 		artifact_id: ArtifactId,
 		version: i32,
@@ -36,8 +38,9 @@ pub enum PluginSource {
 }
 
 impl PluginSource {
-	/// The package that `artifact` holds. `files` have to be exactly the ones it was published
-	/// with: a file that was lost or changed on the way is no part of that version.
+	/// The package that `artifact` holds, to whoever is in `workspace`. `files` have to be exactly
+	/// the ones it was published with: a file that was lost or changed on the way is no part of
+	/// that version.
 	pub fn of_artifact(
 		workspace: WorkspaceId,
 		artifact: &Artifact,
@@ -96,6 +99,43 @@ impl PluginSource {
 				Err(invalid("Artifact versions start at 1"))
 			}
 			Self::Github { .. } | Self::Marketplace { .. } | Self::Artifact { .. } => Ok(()),
+		}
+	}
+}
+
+/// An Artifact version that an Administrator takes into the Tenant Registry.
+///
+/// The Registry keeps a copy of the files under their digest. From then on every Workspace uses the
+/// copy, and nobody reads the Artifact, its Task or its Workspace again (ADR 0286).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedArtifact {
+	tenant_id: TenantId,
+	package: AgentPluginRef,
+}
+
+impl PromotedArtifact {
+	/// The Registry shows the package to the whole Tenant. So `by` administrates the Tenant and is
+	/// in the Workspace of the Artifact as well.
+	pub fn copy(by: Access, artifact: &Artifact, files: &[PluginFile]) -> Result<Self> {
+		by.require_administrator(artifact.workspace_id)?;
+		let source = PluginSource::of_artifact(artifact.workspace_id, artifact, files)?;
+		Ok(Self {
+			tenant_id: by.tenant().tenant_id(),
+			package: AgentPluginRef::of(&load(files)?, &source),
+		})
+	}
+
+	/// What the copied files are kept under.
+	pub fn digest(&self) -> &str {
+		&self.package.digest
+	}
+
+	/// The package for the Registry of `tenant`, which is the Artifact's own.
+	pub(super) fn into_package(self, tenant: TenantId) -> Result<AgentPluginRef> {
+		if self.tenant_id == tenant {
+			Ok(self.package)
+		} else {
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 		}
 	}
 }

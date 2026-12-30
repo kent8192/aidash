@@ -1,150 +1,114 @@
-//! A Workspace: the only boundary for shared data, access and spending (ADR 0281, ADR 0282).
+//! A Workspace: the boundary of Tasks, files and Memory inside a Tenant (ADR 0281, ADR 0282).
 //!
-//! A Personal Workspace belongs to one person for good. A Shared Workspace has one Owner and any
-//! number of Members, and everyone in it reads all of it. The kind never changes, so a Personal
-//! Workspace can never be opened to someone else.
-use crate::ids::{IdentityId, InvitationId, WorkspaceId};
-use crate::text::text_enum;
+//! In a Personal Tenant only its person is in any of them. In a Shared Tenant a Workspace is open
+//! to every Tenant Member, or restricted to those who are in it themselves. Whoever is in a
+//! Workspace reads all of it, from before they joined as well.
+use crate::ids::{IdentityId, TenantId, WorkspaceId};
+use crate::tenant::{TenantAccess, TenantKind, TenantMembership, TenantRole};
+use crate::text::{self, slugs, text_enum};
 use crate::{Error, ForbiddenReason, Result};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// How long an invitation can be accepted.
-pub const INVITATION_LIFETIME: Duration = Duration::days(7);
-const MAX_LABEL_CHARS: usize = 100;
-const MAX_SLUG_BYTES: usize = 63;
-
 text_enum! {
-	pub enum WorkspaceKind {
-		/// One person's own. Made on their first sign-in; takes no invitations.
-		Personal => "personal",
-		/// Made on purpose, joined by invitation.
-		Shared => "shared",
-	}
-
-	pub enum WorkspaceRole {
-		Owner => "owner",
-		Member => "member",
-	}
-
-}
-
-/// A Workspace's name in a URL: lowercase letters, digits and inner hyphens.
-#[derive(
-	Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(try_from = "String", into = "String")]
-pub struct WorkspaceSlug(String);
-
-impl WorkspaceSlug {
-	pub fn parse(slug: impl Into<String>) -> Result<Self> {
-		let slug = slug.into();
-		let inner = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-		if slug.is_empty()
-			|| slug.len() > MAX_SLUG_BYTES
-			|| !slug.bytes().all(inner)
-			|| slug.starts_with('-')
-			|| slug.ends_with('-')
-		{
-			return Err(Error::Invalid(
-				"a Workspace slug has 1 to 63 lowercase letters, digits or inner hyphens".into(),
-			));
-		}
-		Ok(Self(slug))
-	}
-
-	pub fn as_str(&self) -> &str {
-		&self.0
+	/// Who of a Shared Tenant is in a Workspace. In a Personal Tenant either means its person.
+	pub enum WorkspaceAccessMode {
+		/// Every Tenant Member.
+		Open => "open",
+		/// Workspace Members alone. An Owner or Administrator who is none sees that the Workspace
+		/// exists and how it is set, and nothing that is in it.
+		Restricted => "restricted",
 	}
 }
 
-impl TryFrom<String> for WorkspaceSlug {
-	type Error = Error;
-
-	fn try_from(slug: String) -> Result<Self> {
-		Self::parse(slug)
-	}
-}
-
-impl From<WorkspaceSlug> for String {
-	fn from(slug: WorkspaceSlug) -> Self {
-		slug.0
-	}
-}
-
-fn validate_label(label: &str) -> Result<()> {
-	if label.trim().is_empty()
-		|| label.chars().count() > MAX_LABEL_CHARS
-		|| label.chars().any(char::is_control)
-	{
-		return Err(Error::Invalid(
-			"a Workspace label has 1 to 100 printable characters".into(),
-		));
-	}
-	Ok(())
+slugs! {
+	/// A Workspace's name in a URL, unique in its Tenant.
+	WorkspaceSlug of "Workspace";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Workspace {
 	pub id: WorkspaceId,
+	pub tenant_id: TenantId,
 	pub slug: WorkspaceSlug,
 	pub label: String,
-	pub kind: WorkspaceKind,
-	pub owner_identity_id: IdentityId,
+	pub access_mode: WorkspaceAccessMode,
+	pub created_by: IdentityId,
 	/// Whether finished Tasks are turned into Memory notes (ADR 0282).
 	pub dreaming_enabled: bool,
-	/// What all Runs of the Workspace may spend in a calendar month; `None` sets no limit.
+	/// What all Runs of the Workspace may spend in a calendar month, inside the Tenant's own limit;
+	/// `None` sets no lower one.
 	pub monthly_budget_nanocredits: Option<i64>,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 }
 
 impl Workspace {
+	/// A Workspace that is open to its Tenant. Its settings are an Administrator's, whether they
+	/// are in it or not.
 	pub fn new(
 		id: WorkspaceId,
-		kind: WorkspaceKind,
-		owner: IdentityId,
+		by: TenantAccess,
 		slug: WorkspaceSlug,
 		label: impl Into<String>,
 		now: DateTime<Utc>,
 	) -> Result<Self> {
-		let label = label.into();
-		validate_label(&label)?;
+		by.require_administrator(by.tenant_id())?;
 		Ok(Self {
 			id,
+			tenant_id: by.tenant_id(),
 			slug,
-			label,
-			kind,
-			owner_identity_id: owner,
-			// Members of a Shared Workspace learn from each other only once its Owner says so.
-			dreaming_enabled: kind == WorkspaceKind::Personal,
+			label: text::label("Workspace", label)?,
+			access_mode: WorkspaceAccessMode::Open,
+			created_by: by.identity_id(),
+			// People of a Shared Tenant learn from each other only once an Administrator says so.
+			dreaming_enabled: by.kind() == TenantKind::Personal,
 			monthly_budget_nanocredits: None,
 			created_at: now,
 			updated_at: now,
 		})
 	}
 
-	/// The Owner's own membership, stored when the Workspace is made.
-	pub fn owner_membership(&self) -> Membership {
-		Membership {
-			workspace_id: self.id,
-			identity_id: self.owner_identity_id,
-			role: WorkspaceRole::Owner,
-			joined_at: self.created_at,
-		}
-	}
-
-	pub fn rename(&mut self, label: impl Into<String>, now: DateTime<Utc>) -> Result<()> {
-		let label = label.into();
-		validate_label(&label)?;
-		self.label = label;
+	pub fn rename(
+		&mut self,
+		by: TenantAccess,
+		label: impl Into<String>,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		by.require_administrator(self.tenant_id)?;
+		self.label = text::label("Workspace", label)?;
 		self.updated_at = now;
 		Ok(())
 	}
 
-	pub fn set_dreaming(&mut self, by: Access, enabled: bool, now: DateTime<Utc>) -> Result<()> {
-		by.require_owner(self.id)?;
+	/// Open the Workspace to the Tenant, or restrict it to its Workspace Members.
+	///
+	/// Opening shows all of it to everyone, so whoever does it has to be in it: otherwise an
+	/// Administrator could read it without having joined.
+	pub fn set_access_mode(
+		&mut self,
+		by: TenantAccess,
+		joined: Option<&WorkspaceMembership>,
+		mode: WorkspaceAccessMode,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		by.require_administrator(self.tenant_id)?;
+		if mode == WorkspaceAccessMode::Open {
+			Access::read(self, by, joined)?;
+		}
+		self.access_mode = mode;
+		self.updated_at = now;
+		Ok(())
+	}
+
+	pub fn set_dreaming(
+		&mut self,
+		by: TenantAccess,
+		enabled: bool,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		by.require_administrator(self.tenant_id)?;
 		self.dreaming_enabled = enabled;
 		self.updated_at = now;
 		Ok(())
@@ -152,155 +116,150 @@ impl Workspace {
 
 	pub fn set_monthly_budget(
 		&mut self,
-		by: Access,
+		by: TenantAccess,
 		nanocredits: Option<i64>,
 		now: DateTime<Utc>,
 	) -> Result<()> {
-		by.require_owner(self.id)?;
-		if nanocredits.is_some_and(|limit| limit < 0) {
-			return Err(Error::Invalid("a Budget cannot be negative".into()));
-		}
-		self.monthly_budget_nanocredits = nanocredits;
+		by.require_administrator(self.tenant_id)?;
+		self.monthly_budget_nanocredits = crate::budgets::limit(nanocredits)?;
 		self.updated_at = now;
 		Ok(())
 	}
 
-	/// Invite one person. The Owner states first that they know what joining discloses.
-	pub fn invite(
+	/// Let a Tenant Member in. Whoever adds them states first that they know what that discloses.
+	pub fn add_member(
 		&self,
-		by: Access,
-		id: InvitationId,
+		by: TenantAccess,
+		person: &TenantMembership,
 		disclosure: HistoryDisclosure,
 		now: DateTime<Utc>,
-	) -> Result<Invitation> {
-		by.require_owner(self.id)?;
-		self.require_shared("a Personal Workspace takes no invitations")?;
-		if disclosure.accepted_by != by.identity_id {
-			return Err(Error::Invalid(
-				"the Owner who invites must accept the history disclosure".into(),
-			));
+	) -> Result<WorkspaceMembership> {
+		if person.tenant_id != self.tenant_id {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
-		Ok(Invitation {
-			id,
-			workspace_id: self.id,
-			invited_by: by.identity_id,
-			owner_disclosure: disclosure,
-			created_at: now,
-			expires_at: now + INVITATION_LIFETIME,
-			accepted: None,
-			revoked_at: None,
-		})
+		self.admit(by, person.identity_id, disclosure, now)
 	}
 
-	/// Hand the Workspace to one of its Members. The former Owner stays as a Member.
-	pub fn transfer_ownership(
-		&mut self,
-		by: Access,
-		to: &Membership,
+	/// Join as an Administrator, to see what is in the Workspace. The role alone does not show it.
+	pub fn join(
+		&self,
+		by: TenantAccess,
+		disclosure: HistoryDisclosure,
 		now: DateTime<Utc>,
-	) -> Result<OwnershipTransfer> {
-		by.require_owner(self.id)?;
-		self.require_shared("a Personal Workspace stays with its person")?;
-		if to.workspace_id != self.id || to.role != WorkspaceRole::Member {
-			return Err(Error::Invalid(
-				"only a Member of this Workspace can become its Owner".into(),
-			));
-		}
-		self.owner_identity_id = to.identity_id;
-		self.updated_at = now;
-		Ok(OwnershipTransfer {
+	) -> Result<WorkspaceMembership> {
+		self.admit(by, by.identity_id(), disclosure, now)
+	}
+
+	fn admit(
+		&self,
+		by: TenantAccess,
+		person: IdentityId,
+		disclosure: HistoryDisclosure,
+		now: DateTime<Utc>,
+	) -> Result<WorkspaceMembership> {
+		by.require_administrator(self.tenant_id)?;
+		by.require_shared()?;
+		disclosure.require_from(by.identity_id())?;
+		Ok(WorkspaceMembership {
 			workspace_id: self.id,
-			from: by.identity_id,
-			to: to.identity_id,
+			identity_id: person,
+			added_by: by.identity_id(),
+			history_disclosure_accepted: true,
+			// The audit shows who let themselves in, whichever way they asked for it.
+			admin_self_join: person == by.identity_id(),
+			joined_at: now,
 		})
 	}
 
-	fn require_shared(&self, why: &str) -> Result<()> {
-		match self.kind {
-			WorkspaceKind::Shared => Ok(()),
-			WorkspaceKind::Personal => Err(Error::Invalid(why.into())),
+	/// Whether `by` may end `member`'s access: an Administrator anyone's, everyone else their own.
+	pub fn require_removal_of(&self, by: TenantAccess, member: &WorkspaceMembership) -> Result<()> {
+		by.within(self.tenant_id)?;
+		if member.workspace_id != self.id {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
+		if by.identity_id() == member.identity_id {
+			return Ok(());
+		}
+		by.require_administrator(self.tenant_id)
 	}
 }
 
-/// The two memberships an ownership transfer changes, in one transaction with the Workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OwnershipTransfer {
-	pub workspace_id: WorkspaceId,
-	/// Becomes a Member.
-	pub from: IdentityId,
-	/// Becomes the Owner.
-	pub to: IdentityId,
-}
-
+/// One person's own access to one Workspace. An Open Workspace needs none; a Restricted one lets
+/// nobody in without it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Membership {
+pub struct WorkspaceMembership {
 	pub workspace_id: WorkspaceId,
 	pub identity_id: IdentityId,
-	pub role: WorkspaceRole,
+	pub added_by: IdentityId,
+	/// Whether it was made in the knowledge that earlier Tasks and Artifacts become readable.
+	pub history_disclosure_accepted: bool,
+	/// Whether an Owner or Administrator let themselves in.
+	pub admin_self_join: bool,
 	pub joined_at: DateTime<Utc>,
 }
 
-/// One person's current standing in one Workspace.
+impl WorkspaceMembership {
+	fn admits(&self, person: IdentityId, workspace: WorkspaceId) -> bool {
+		self.history_disclosure_accepted
+			&& self.identity_id == person
+			&& self.workspace_id == workspace
+	}
+}
+
+/// One person's current access to one Workspace and everything in it.
 ///
 /// Read it again for each request and after each wait. It has no deserializer, so neither a request
 /// body nor a stored row can stand in for a current membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Access {
 	workspace_id: WorkspaceId,
-	identity_id: IdentityId,
-	role: WorkspaceRole,
+	tenant: TenantAccess,
 }
 
 impl Access {
-	/// `membership` is the caller's row in `workspace`, or `None` when they have none. A
-	/// Workspace someone does not belong to reads as one that does not exist.
-	pub fn read(workspace: &Workspace, membership: Option<&Membership>) -> Result<Self> {
-		let member = membership
-			.filter(|m| m.workspace_id == workspace.id)
-			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
-		let owns = member.identity_id == workspace.owner_identity_id;
-		// A Personal Workspace has nobody but its Owner, whatever a stray row says.
-		if !owns && workspace.kind == WorkspaceKind::Personal {
+	/// `joined` is the caller's row in `workspace`, or `None` when they have none. To somebody who
+	/// administrates nothing, a Workspace they are not in reads as one that does not exist.
+	pub fn read(
+		workspace: &Workspace,
+		tenant: TenantAccess,
+		joined: Option<&WorkspaceMembership>,
+	) -> Result<Self> {
+		if tenant.tenant_id() != workspace.tenant_id {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
-		Ok(Self {
-			workspace_id: workspace.id,
-			identity_id: member.identity_id,
-			role: if owns {
-				WorkspaceRole::Owner
-			} else {
-				WorkspaceRole::Member
-			},
-		})
+		let is_in = match (tenant.kind(), workspace.access_mode) {
+			(TenantKind::Personal, _) | (TenantKind::Shared, WorkspaceAccessMode::Open) => true,
+			(TenantKind::Shared, WorkspaceAccessMode::Restricted) => {
+				joined.is_some_and(|member| member.admits(tenant.identity_id(), workspace.id))
+			}
+		};
+		if is_in {
+			Ok(Self {
+				workspace_id: workspace.id,
+				tenant,
+			})
+		} else if tenant.role().administrates() {
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		} else {
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+		}
 	}
 
 	pub fn workspace_id(self) -> WorkspaceId {
 		self.workspace_id
 	}
 
+	/// What the person may do in the Tenant around it.
+	pub fn tenant(self) -> TenantAccess {
+		self.tenant
+	}
+
 	pub fn identity_id(self) -> IdentityId {
-		self.identity_id
+		self.tenant.identity_id()
 	}
 
-	pub fn role(self) -> WorkspaceRole {
-		self.role
-	}
-
-	pub fn is_owner(self) -> bool {
-		self.role == WorkspaceRole::Owner
-	}
-
-	/// Membership, connections, credentials, spending limits, Dreaming, advance consent, ownership
-	/// and deletion are the Owner's (ADR 0282). Everything else in a Workspace is open to everyone
-	/// who is in it.
-	pub fn require_owner(self, workspace: WorkspaceId) -> Result<()> {
-		self.within(workspace)?;
-		if self.is_owner() {
-			Ok(())
-		} else {
-			Err(Error::ForbiddenBecause(ForbiddenReason::OwnerOnly))
-		}
+	pub fn role(self) -> TenantRole {
+		self.tenant.role()
 	}
 
 	/// Access to one Workspace says nothing about another.
@@ -312,37 +271,29 @@ impl Access {
 		}
 	}
 
+	/// Advance consent and the end of someone else's Duty are an Administrator's who is in the
+	/// Workspace (ADR 0287). Everything else in it is open to everyone who is.
+	pub fn require_administrator(self, workspace: WorkspaceId) -> Result<()> {
+		self.within(workspace)?;
+		self.tenant.require_administrator(self.tenant.tenant_id())
+	}
+
 	/// Whether this person may answer for a Task that `requester` asked for (ADR 0286).
-	pub fn require_requester_or_owner(self, requester: IdentityId) -> Result<()> {
-		if self.is_owner() || self.identity_id == requester {
+	pub fn require_requester_or_administrator(self, requester: IdentityId) -> Result<()> {
+		if self.role().administrates() || self.identity_id() == requester {
 			Ok(())
 		} else {
 			Err(Error::ForbiddenBecause(
-				ForbiddenReason::RequesterOrOwnerOnly,
+				ForbiddenReason::RequesterOrAdministratorOnly,
 			))
 		}
 	}
-
-	/// Whether this person may end `member`'s membership: the Owner anyone's, a Member their own.
-	/// The Owner transfers the Workspace before leaving it.
-	pub fn require_removal_of(self, member: &Membership) -> Result<()> {
-		self.within(member.workspace_id)?;
-		if member.role == WorkspaceRole::Owner {
-			return Err(Error::Conflict(
-				"the Owner transfers the Workspace before leaving it".into(),
-			));
-		}
-		if self.identity_id == member.identity_id {
-			return Ok(());
-		}
-		self.require_owner(member.workspace_id)
-	}
 }
 
-/// One person's statement that they know what joining discloses: every Task and Artifact of the
-/// Workspace becomes readable to the invitee, including those from before they joined.
+/// One person's statement that they know what access to a Workspace discloses: every Task and
+/// Artifact in it becomes readable, including those from before.
 ///
-/// Only [`accept`](Self::accept) makes one, so no invitation can leave the notice out.
+/// Only [`accept`](Self::accept) makes one, so no access can be granted with the notice left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct HistoryDisclosure {
 	accepted_by: IdentityId,
@@ -379,67 +330,16 @@ impl HistoryDisclosure {
 	pub fn accepted_at(self) -> DateTime<Utc> {
 		self.accepted_at
 	}
-}
 
-/// One use of one person. The token that finds it is the adapter's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct Invitation {
-	pub id: InvitationId,
-	pub workspace_id: WorkspaceId,
-	pub invited_by: IdentityId,
-	pub owner_disclosure: HistoryDisclosure,
-	pub created_at: DateTime<Utc>,
-	pub expires_at: DateTime<Utc>,
-	/// Set by the one person who used it.
-	pub accepted: Option<HistoryDisclosure>,
-	pub revoked_at: Option<DateTime<Utc>>,
-}
-
-impl Invitation {
-	/// Join as a Member. `current` is the invitee's row in `workspace`, if they have one.
-	pub fn accept(
-		&mut self,
-		workspace: &Workspace,
-		invitee: IdentityId,
-		current: Option<&Membership>,
-		disclosure: HistoryDisclosure,
-		now: DateTime<Utc>,
-	) -> Result<Membership> {
-		if self.workspace_id != workspace.id {
-			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
+	/// Nobody states it for someone else.
+	pub(crate) fn require_from(self, person: IdentityId) -> Result<()> {
+		if self.accepted_by == person {
+			Ok(())
+		} else {
+			Err(Error::Invalid(
+				"whoever grants the access must accept the history disclosure".into(),
+			))
 		}
-		workspace.require_shared("a Personal Workspace takes no invitations")?;
-		if self.accepted.is_some() || self.revoked_at.is_some() || now >= self.expires_at {
-			return Err(Error::Conflict("the invitation is no longer open".into()));
-		}
-		// Whoever invited may have lost the Workspace since; their invitation goes with it.
-		if self.invited_by != workspace.owner_identity_id {
-			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
-		}
-		if disclosure.accepted_by != invitee {
-			return Err(Error::Invalid(
-				"the person who joins must accept the history disclosure".into(),
-			));
-		}
-		if current.is_some() {
-			return Err(Error::Conflict("already in this Workspace".into()));
-		}
-		self.accepted = Some(disclosure);
-		Ok(Membership {
-			workspace_id: workspace.id,
-			identity_id: invitee,
-			role: WorkspaceRole::Member,
-			joined_at: now,
-		})
-	}
-
-	pub fn revoke(&mut self, by: Access, now: DateTime<Utc>) -> Result<()> {
-		by.require_owner(self.workspace_id)?;
-		if self.accepted.is_some() {
-			return Err(Error::Conflict("the invitation was already used".into()));
-		}
-		self.revoked_at.get_or_insert(now);
-		Ok(())
 	}
 }
 

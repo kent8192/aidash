@@ -1,27 +1,27 @@
-//! Workspace Secrets (ADR 0051, ADR 0282): named, write-only values the Owner
-//! stores so that the Workspace's tools can send them, and only to the hosts
-//! recorded with each. The value lives in the Secret Store and is never
-//! returned. Deleting the Workspace purges it.
-use crate::ids::WorkspaceId;
+//! Tenant secrets (ADR 0051, ADR 0286): named, write-only values an
+//! Administrator stores in the Tenant Registry so that tools can send them, and
+//! only to the hosts recorded with each. The value lives in the Secret Store and
+//! is never returned. Deleting the Tenant purges it.
+use crate::ids::TenantId;
 use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// What a tool call fails with when the Workspace Secret it names is missing,
+/// What a tool call fails with when the Tenant secret it names is missing,
 /// deleted or no longer permitted to reach the tool's host.
 pub const UNAVAILABLE: &str = "secret_unavailable";
 /// What a call fails with when the server refused the pasted secret it carried: a `401`, or a
 /// `403` with `insufficient_scope`. The operation did not execute, and no connection a person
 /// could make would change the answer, so nothing waits for one.
 pub const REJECTED: &str = "secret_rejected";
-/// The most hosts one Workspace Secret may record.
+/// The most hosts one Tenant secret may record.
 pub const MAX_HOSTS: usize = 16;
-/// Shown beside every Workspace Secret a definition would send (#296): the
+/// Shown beside every Tenant secret a definition would send (#296): the
 /// call goes outside Aidash's own providers.
-pub const WARNING: &str = "Aidash's guarantees, such as zero data retention and Usage Records, do not apply to calls that carry a Workspace Secret.";
+pub const WARNING: &str = "Aidash's guarantees, such as zero data retention and Usage Records, do not apply to calls that carry a Tenant secret.";
 
-/// A Workspace Secret's name: what definitions write in `secret`.
+/// A Tenant secret's name: what definitions write in `secret`.
 pub fn validate_name(name: &str) -> Result<()> {
 	let mut chars = name.chars();
 	let first = chars.next();
@@ -30,13 +30,13 @@ pub fn validate_name(name: &str) -> Result<()> {
 		|| !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
 	{
 		return Err(Error::Invalid(
-			"a Workspace Secret name has 1 to 64 lowercase letters, digits, '-' or '_' and starts with a letter or digit".into(),
+			"a Tenant secret name has 1 to 64 lowercase letters, digits, '-' or '_' and starts with a letter or digit".into(),
 		));
 	}
 	Ok(())
 }
 
-/// Whether `name` may carry a Workspace Secret: a header the Credential Broker
+/// Whether `name` may carry a Tenant secret: a header the Credential Broker
 /// attaches (`aidash_capability::workspace_secret::Attach`). It mirrors the
 /// broker's rule exactly, because the domain cannot depend on the capability
 /// crate; a test in `aidash-application` pins the two together.
@@ -61,7 +61,7 @@ pub fn header_valid(name: &str) -> bool {
 /// A recorded host: a lowercase DNS name or IP literal, without scheme, port,
 /// path or credentials. Any port of a recorded host is permitted.
 pub fn normalize_host(host: &str) -> Result<String> {
-	let invalid = || Error::Invalid("a Workspace Secret host is a bare host name".into());
+	let invalid = || Error::Invalid("a Tenant secret host is a bare host name".into());
 	let host = host.trim().to_ascii_lowercase();
 	if host.is_empty() || host.len() > 253 || host.contains(['/', '@', ':', '?', '#', ' ', '*']) {
 		return Err(invalid());
@@ -74,11 +74,11 @@ pub fn normalize_host(host: &str) -> Result<String> {
 	Ok(host)
 }
 
-/// Normalizes and de-duplicates a Workspace Secret's hosts.
+/// Normalizes and de-duplicates a Tenant secret's hosts.
 pub fn normalize_hosts(hosts: &[String]) -> Result<Vec<String>> {
 	if hosts.is_empty() || hosts.len() > MAX_HOSTS {
 		return Err(Error::Invalid(format!(
-			"a Workspace Secret records 1 to {MAX_HOSTS} hosts"
+			"a Tenant secret records 1 to {MAX_HOSTS} hosts"
 		)));
 	}
 	let mut normalized = Vec::with_capacity(hosts.len());
@@ -92,8 +92,8 @@ pub fn normalize_hosts(hosts: &[String]) -> Result<Vec<String>> {
 	Ok(normalized)
 }
 
-/// The host a tool or test endpoint would send a Workspace Secret to. A Workspace
-/// Secret never travels in plaintext: the endpoint is HTTPS, or HTTP to a
+/// The host a tool or test endpoint would send a Tenant secret to. A Tenant
+/// secret never travels in plaintext: the endpoint is HTTPS, or HTTP to a
 /// literal loopback address.
 pub fn endpoint_host(endpoint: &str) -> Result<String> {
 	crate::configuration::validate_endpoint(endpoint)?;
@@ -104,7 +104,7 @@ pub fn endpoint_host(endpoint: &str) -> Result<String> {
 		&& !matches!(url.host(), Some(url::Host::Ipv6(address)) if address.is_loopback())
 	{
 		return Err(Error::Invalid(
-			"a Workspace Secret endpoint requires HTTPS or a literal loopback HTTP address".into(),
+			"a Tenant secret endpoint requires HTTPS or a literal loopback HTTP address".into(),
 		));
 	}
 	url.host_str()
@@ -112,7 +112,7 @@ pub fn endpoint_host(endpoint: &str) -> Result<String> {
 		.ok_or_else(|| Error::Invalid("invalid endpoint URL".into()))
 }
 
-/// Whether a Workspace Secret with these recorded hosts may go to `endpoint`.
+/// Whether a Tenant secret with these recorded hosts may go to `endpoint`.
 pub fn permits(hosts: &[String], endpoint: &str) -> Result<bool> {
 	let host = endpoint_host(endpoint)?;
 	Ok(hosts.contains(&host))
@@ -128,13 +128,13 @@ pub enum State {
 	Deleted,
 }
 
-/// A Workspace Secret's metadata. The value is only ever in the Secret Store.
+/// A Tenant secret's metadata. The value is only ever in the Secret Store.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceSecret {
 	pub id: Uuid,
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
 	pub name: String,
-	/// The hosts this Workspace Secret may be sent to, sorted.
+	/// The hosts this Tenant secret may be sent to, sorted.
 	pub hosts: Vec<String>,
 	/// Adapter metadata, never part of an API projection.
 	pub secret_resource: String,
@@ -150,19 +150,19 @@ pub struct WorkspaceSecret {
 impl WorkspaceSecret {
 	pub fn check_revision(&self, expected: i64) -> Result<()> {
 		if self.revision != expected {
-			return Err(Error::Conflict("stale Workspace Secret revision".into()));
+			return Err(Error::Conflict("stale Tenant secret revision".into()));
 		}
 		Ok(())
 	}
 	pub fn require_active(&self) -> Result<&str> {
 		match (self.state, self.pinned_version.as_deref()) {
 			(State::Active, Some(version)) => Ok(version),
-			_ => Err(Error::Conflict("Workspace Secret is not active".into())),
+			_ => Err(Error::Conflict("Tenant secret is not active".into())),
 		}
 	}
 }
 
-/// What a definition would send: one Workspace Secret to one host. A person sees
+/// What a definition would send: one Tenant secret to one host. A person sees
 /// these before saving the definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(rename = "WorkspaceSecretDisclosure")]
@@ -171,7 +171,7 @@ pub struct Disclosure {
 	pub host: String,
 }
 
-/// The Workspace Secrets an Agent definition's Agent Plugin servers use, each with the server URL
+/// The Tenant secrets an Agent definition's Agent Plugin servers use, each with the server URL
 /// it goes to.
 pub fn plugin_targets(entry: &crate::registry::Entry) -> Vec<(String, String)> {
 	if entry.kind != "agent" {

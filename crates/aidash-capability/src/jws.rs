@@ -1,4 +1,4 @@
-//! Compact JWS for Workspace capabilities. Each token kind has its own
+//! Compact JWS for the capabilities of the brokers. Each token kind has its own
 //! claims and `typ`. All share the same signing and verification rules.
 use crate::{PublicKeys, SignError, TokenSigner};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

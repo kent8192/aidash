@@ -1,6 +1,6 @@
 //! ADR 0282: one Memory per Workspace, whose notes are suggestions that leave with their source.
 use crate::fixtures::*;
-use aidash_domain::budgets::Allowance;
+use aidash_domain::budgets::{Allowance, Budgets, TenantBudget, WorkspaceBudget};
 use aidash_domain::ids::NoteId;
 use aidash_domain::memory::dreaming::{
 	Combination, Deferral, Learning, ReadNote, after_task, combine,
@@ -10,6 +10,7 @@ use aidash_domain::memory::{
 	LiveSources, NewNote, Note, NoteContent, NoteRefusal, NoteWriter, SourceItem, SourceKind,
 };
 use aidash_domain::task::{Actor, RunKind, Task, TaskLimits, TaskStatus};
+use aidash_domain::tenant::TenantRole;
 use aidash_domain::workspace::{Access, Workspace};
 use aidash_domain::{Error, ForbiddenReason};
 use chrono::{DateTime, Utc};
@@ -78,12 +79,15 @@ fn assert_refused<T: std::fmt::Debug>(result: aidash_domain::Result<T>, why: Not
 /// The Task ended, with a Workspace that learns.
 fn learning_workspace() -> Workspace {
 	let mut workspace = shared_workspace();
-	workspace.set_dreaming(owner(), true, at(0)).unwrap();
+	workspace
+		.set_dreaming(owner().tenant(), true, at(0))
+		.unwrap();
 	workspace
 }
 
-/// Complete a Task in each kind of Workspace. A Personal one learns at once, a Shared one once its
-/// Owner says so, and an Agent that works in both recalls nothing across them.
+/// Complete a Task in a Workspace of each kind of Tenant. That of a Personal one learns at once,
+/// that of a Shared one once an Administrator says so, and an Agent that works in both recalls
+/// nothing across them.
 #[test]
 fn memory_personal_vs_shared_defaults_and_no_cross_workspace_leak() {
 	let personal = personal_workspace(OWNER);
@@ -96,9 +100,8 @@ fn memory_personal_vs_shared_defaults_and_no_cross_workspace_leak() {
 		..task()
 	};
 	let mut team_task = task();
-	let after = |workspace: &Workspace, task: &Task| {
-		after_task(workspace, task, true, &Allowance::UNLIMITED, 1)
-	};
+	let after =
+		|workspace: &Workspace, task: &Task| after_task(workspace, task, true, &UNLIMITED, 1);
 	assert_eq!(after(&personal, &own_task), Learning::No, "it still runs");
 	own_task.status = TaskStatus::Completed;
 	team_task.status = TaskStatus::Completed;
@@ -106,12 +109,15 @@ fn memory_personal_vs_shared_defaults_and_no_cross_workspace_leak() {
 	assert_eq!(after(&shared, &team_task), Learning::No);
 	assert_eq!(after(&personal, &team_task), Learning::No);
 
-	let members_try = shared.set_dreaming(requester(), true, at(1));
+	let members_try = shared.set_dreaming(requester().tenant(), true, at(1));
 	assert_eq!(
 		members_try,
-		Err(Error::ForbiddenBecause(ForbiddenReason::OwnerOnly))
+		Err(Error::ForbiddenBecause(ForbiddenReason::AdministratorOnly))
 	);
-	shared.set_dreaming(owner(), true, at(1)).unwrap();
+	let administrator = access(id(0xA4), TenantRole::Administrator);
+	shared
+		.set_dreaming(administrator.tenant(), true, at(1))
+		.unwrap();
 	assert_eq!(after(&shared, &team_task), Learning::Start);
 
 	// The same Agent definition works in both. Its Run in one cannot save to or read the other.
@@ -152,7 +158,8 @@ fn memory_personal_vs_shared_defaults_and_no_cross_workspace_leak() {
 		at(0),
 	);
 	assert_eq!(copied.unwrap_err(), wrong_scope);
-	let own_access = Access::read(&personal, Some(&personal.owner_membership())).unwrap();
+	let person = role_in(&personal_tenant(OWNER), OWNER, TenantRole::Owner);
+	let own_access = Access::read(&personal, person, None).unwrap();
 	assert_eq!(
 		read(Actor::Person(own_access), personal.id)
 			.unwrap()
@@ -370,8 +377,8 @@ fn memory_immediate_source_withdrawal_and_late_write_fence() {
 	);
 }
 
-/// Exhaust the Workspace Budget before learning starts. Nothing is dispatched, the outcome of the
-/// Task stays, and learning can still happen next month.
+/// Exhaust the Workspace's or the Tenant's Budget before learning starts. Nothing is dispatched,
+/// the outcome of the Task stays, and learning can still happen next month.
 #[test]
 fn learning_waits_for_money_or_a_model_and_the_task_stays_as_it_is() {
 	let workspace = learning_workspace();
@@ -384,15 +391,29 @@ fn learning_waits_for_money_or_a_model_and_the_task_stays_as_it_is() {
 		reserved_nanocredits: 0,
 		judge_headroom_nanocredits: 10,
 	};
-	let learn = |model, spent_so_far| after_task(&workspace, &task, model, &spent(spent_so_far), 5);
-	assert_eq!(learn(true, 100), Learning::Defer(Deferral::Budget));
-	assert_eq!(
-		learn(true, 86),
-		Learning::Defer(Deferral::Budget),
-		"what is kept for Goal judges stays with them"
-	);
-	assert_eq!(learn(false, 0), Learning::Defer(Deferral::Model));
-	assert_eq!(learn(true, 0), Learning::Start);
+	let learn = |model, by_tenant, by_workspace| {
+		let budgets = Budgets {
+			tenant: TenantBudget(spent(by_tenant)),
+			workspace: Some(WorkspaceBudget(spent(by_workspace))),
+			task: None,
+		};
+		after_task(&workspace, &task, model, &budgets, 5)
+	};
+	for (by_tenant, by_workspace) in [
+		(0, 100),
+		(100, 0),
+		// What is kept for Goal judges stays with them.
+		(0, 86),
+		(86, 0),
+	] {
+		assert_eq!(
+			learn(true, by_tenant, by_workspace),
+			Learning::Defer(Deferral::Budget),
+			"{by_tenant} {by_workspace}"
+		);
+	}
+	assert_eq!(learn(false, 0, 0), Learning::Defer(Deferral::Model));
+	assert_eq!(learn(true, 85, 85), Learning::Start);
 	assert_eq!(task, before);
 }
 
@@ -424,7 +445,9 @@ fn a_run_writes_notes_only_in_its_own_role() {
 	);
 	// Its lease has run out: whatever it still sends is late.
 	assert!(create(&workspace, RunKind::Dreaming, at(3)).is_err());
-	workspace.set_dreaming(owner(), false, at(0)).unwrap();
+	workspace
+		.set_dreaming(owner().tenant(), false, at(0))
+		.unwrap();
 	assert_refused(
 		create(&workspace, RunKind::Dreaming, at(0)),
 		NoteRefusal::DreamingOff,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::run_subject;
+use crate::tests::{TENANT, run_subject};
 use crate::{
 	InMemorySigner,
 	workspace_secret::{Attach, mint_secret},
@@ -8,10 +8,17 @@ use secrecy::ExposeSecret;
 fn subject() -> SecretSubject {
 	SecretSubject::Operation {
 		operation: Uuid::new_v4(),
-		workspace_id: Uuid::from_u128(10),
+		tenant_id: TENANT,
 	}
 }
 fn claims(operation: ConnectionOperation) -> ConnectionClaims {
+	let workspace_id = match &operation {
+		ConnectionOperation::Forward {
+			sub: SecretSubject::Run(run),
+			..
+		} => Some(run.workspace_id),
+		_ => None,
+	};
 	ConnectionClaims {
 		iss: "server".into(),
 		aud: "workspace-secret".into(),
@@ -19,7 +26,8 @@ fn claims(operation: ConnectionOperation) -> ConnectionClaims {
 		exp: 160,
 		jti: Uuid::new_v4(),
 		kid: "key".into(),
-		workspace_id: Uuid::from_u128(10),
+		tenant_id: TENANT,
+		workspace_id,
 		connection_id: Uuid::now_v7(),
 		operation,
 	}
@@ -94,7 +102,8 @@ async fn connection_tokens_round_trip_all_operations_and_are_separate_from_other
 		exp: 160,
 		jti: Uuid::new_v4(),
 		kid: "key".into(),
-		workspace_id: Uuid::from_u128(10),
+		tenant_id: TENANT,
+		workspace_id: None,
 		secret_id: Uuid::now_v7(),
 		version: "1".into(),
 		destination,
@@ -132,14 +141,19 @@ fn exchange_cannot_hide_endpoints_or_use_a_run_subject() {
 		sub: subject(),
 	};
 	assert!(c.validate().is_err());
-	c.operation = ConnectionOperation::Refresh {
-		version: "1".into(),
-		sub: SecretSubject::Operation {
-			operation: Uuid::new_v4(),
-			workspace_id: Uuid::from_u128(11),
-		},
-	};
-	assert!(c.validate().is_err());
+	for (operation, tenant_id, expected) in [
+		(Uuid::new_v4(), Uuid::from_u128(8).into(), Failure::Tenant),
+		(Uuid::nil(), TENANT, Failure::ClaimViolation),
+	] {
+		c.operation = ConnectionOperation::Refresh {
+			version: "1".into(),
+			sub: SecretSubject::Operation {
+				operation,
+				tenant_id,
+			},
+		};
+		assert_eq!(c.validate(), Err(expected));
+	}
 }
 #[test]
 fn sealed_clients_bind_issuer_client_id_redirect_and_refuse_unknown_kinds_versions() {
@@ -171,7 +185,7 @@ fn sealed_clients_bind_issuer_client_id_redirect_and_refuse_unknown_kinds_versio
 }
 
 #[test]
-fn forwarding_requires_the_runs_workspace_and_execution_generation() {
+fn forwarding_requires_the_runs_tenant_workspace_and_execution_generation() {
 	let mut claim = claims(ConnectionOperation::Forward {
 		version: "3".into(),
 		destination: Destination {
@@ -183,9 +197,14 @@ fn forwarding_requires_the_runs_workspace_and_execution_generation() {
 		max_response_bytes: None,
 	});
 	assert!(claim.validate().is_ok());
-	claim.workspace_id = Uuid::from_u128(11);
-	assert_eq!(claim.validate(), Err(Failure::Workspace));
-	claim.workspace_id = run_subject().workspace_id;
+	for other in [None, Some(Uuid::from_u128(11))] {
+		claim.workspace_id = other;
+		assert_eq!(claim.validate(), Err(Failure::Workspace));
+	}
+	claim.workspace_id = Some(run_subject().workspace_id);
+	claim.tenant_id = Uuid::from_u128(8).into();
+	assert_eq!(claim.validate(), Err(Failure::Tenant));
+	claim.tenant_id = TENANT;
 	if let ConnectionOperation::Forward {
 		sub: SecretSubject::Run(run),
 		..

@@ -1,86 +1,47 @@
 use super::*;
 use crate::{
-	consent::{CallEffect, ConnectionScope, Consent, ExactCall},
-	external_operations::{
-		Answer, Answered, Cover, InitiatingEvent, NewOperation, OperationKey, Payload, Receipt,
-		ReceiptCheck, ReceiptOutcome, ReceiptSource, VerifiedReceipt,
+	budgets::{Allowance, Budgets, NewReservation, Purpose, Reserved, TenantBudget},
+	consent::{ConnectionScope, ConnectionWorkspaceScope, ConsentRefusal},
+	refusal::WorkRefusal,
+	task::{AgentRef, GoalText, NewTask, RunKind, TaskLimits},
+	tenant::{
+		TenantKind,
+		fixtures::{person, tenant, workspace},
 	},
-	task::{AgentRef, GoalText, NewTask, RunKind, TaskLimits, TaskRun},
-	workspace::{Access, Workspace, WorkspaceKind},
 };
 use chrono::Duration;
 use rstest::rstest;
 use serde_json::json;
 
 const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
+const CONNECTION: ConnectionId = ConnectionId::new(Uuid::from_u128(7));
 
-fn sample_profile() -> AcpProfileKey {
-	AcpProfileKey {
-		workspace_id: Uuid::from_u128(1).into(),
-		connection_id: Uuid::from_u128(2).into(),
-		harness: Harness::ClaudeCode,
-	}
-}
-
-#[rstest]
-#[case(Offering::SelfHosted, ClaudeAuthMode::SubscriptionOAuth)]
-#[case(Offering::Cloud, ClaudeAuthMode::ApiKeyGateway)]
-#[case(Offering::Dedicated, ClaudeAuthMode::ApiKeyGateway)]
-fn claude_auth_mode_follows_offering_policy(
-	#[case] offering: Offering,
-	#[case] expected: ClaudeAuthMode,
-) {
-	assert_eq!(ClaudeAuthMode::for_offering(offering), expected);
-}
-
-#[rstest]
-#[case(
-	Harness::ClaudeCode,
-	Offering::SelfHosted,
-	ExternalAgentAuthMode::SubscriptionOAuth
-)]
-#[case(
-	Harness::ClaudeCode,
-	Offering::Cloud,
-	ExternalAgentAuthMode::ApiKeyGateway
-)]
-#[case(
-	Harness::ClaudeCode,
-	Offering::Dedicated,
-	ExternalAgentAuthMode::ApiKeyGateway
-)]
-#[case(
-	Harness::Codex,
-	Offering::SelfHosted,
-	ExternalAgentAuthMode::SubscriptionOAuth
-)]
-#[case(
-	Harness::Codex,
-	Offering::Cloud,
-	ExternalAgentAuthMode::SubscriptionOAuth
-)]
-#[case(
-	Harness::Antigravity,
-	Offering::Dedicated,
-	ExternalAgentAuthMode::SubscriptionOAuth
-)]
-fn external_agent_auth_mode_follows_harness_and_offering(
-	#[case] harness: Harness,
-	#[case] offering: Offering,
-	#[case] expected: ExternalAgentAuthMode,
-) {
-	assert_eq!(
-		ExternalAgentAuthMode::for_harness_and_offering(harness, offering),
-		expected
-	);
+fn because<T>(outcome: Result<T>) -> Option<ForbiddenReason> {
+	outcome.err().and_then(|error| error.forbidden_reason())
 }
 
 #[test]
 fn claude_gateway_constants_match_contract() {
-	assert_eq!(CLAUDE_API_KEY_SECRET, "anthropic_api_key");
 	assert_eq!(CLAUDE_API_ORIGIN, "https://api.anthropic.com");
 	assert_eq!(GATEWAY_HEADER, "x-aidash-external-agent-gateway");
 	assert_eq!(GATEWAY_PATH_PREFIX, "/v3/external-agent-gateway/");
+}
+
+#[rstest]
+fn only_a_personal_tenant_has_an_account_with_a_harness(
+	#[values(Harness::ClaudeCode, Harness::Codex, Harness::Antigravity)] harness: Harness,
+) {
+	let personal = tenant(1, TenantKind::Personal, person(1));
+	let key = AcpProfileKey::of(&personal, harness).unwrap();
+	assert_eq!((key.tenant_id(), key.harness()), (personal.id, harness));
+	assert_eq!(key.scope_key(), format!("acp:{}:{harness}", personal.id));
+	assert_eq!(
+		because(AcpProfileKey::of(
+			&tenant(2, TenantKind::Shared, person(1)),
+			harness
+		)),
+		Some(ForbiddenReason::WrongScope)
+	);
 }
 
 #[rstest]
@@ -94,12 +55,217 @@ fn a_missing_observation_is_not_proof(
 	assert_eq!(DispatchProof::from_observation(observed), expected);
 }
 
+/// A Run of `editor@1.0.0` in an Open Workspace.
+struct Turn {
+	tenant: Tenant,
+	workspace: Workspace,
+	connection: ConnectionScope,
+	task: Task,
+	run: TaskRun,
+	authority: RunAuthority,
+	agent: ExternalAgentSnapshot,
+}
+
+impl Turn {
+	fn new(kind: TenantKind, connection_id: Option<ConnectionId>) -> Self {
+		let tenant = tenant(1, kind, person(1));
+		let workspace = workspace(10, &tenant);
+		let (task, _) = Task::start(
+			NewTask {
+				id: Uuid::from_u128(4).into(),
+				workspace_id: workspace.id,
+				requester: person(1),
+				title: "Review".into(),
+				goal: GoalText::parse("Review the draft.").unwrap(),
+				limits: TaskLimits::default(),
+				duty_event_id: None,
+			},
+			NOW,
+		)
+		.unwrap();
+		let agent = ExternalAgentSnapshot {
+			entry: EntityRef::parse_short("editor@1.0.0").unwrap(),
+			harness: Harness::Codex,
+			model: None,
+			connection_id,
+			guidance: None,
+		};
+		let mut run = TaskRun::ready(
+			Uuid::from_u128(5).into(),
+			&task,
+			RunKind::Participant,
+			AgentRef {
+				agent_id: agent.entry.id.clone(),
+				agent_version: agent.entry.version.clone(),
+			},
+			NOW,
+		);
+		let authority = run.acquire("worker", Duration::minutes(1), NOW).unwrap();
+		let connection = ConnectionScope {
+			connection_id: CONNECTION,
+			tenant_id: tenant.id,
+			workspace_scope: ConnectionWorkspaceScope::AllWorkspaces,
+			destinations: ["api.openai.com".to_owned()].into(),
+			operations: ["inference".to_owned()].into(),
+			revoked_at: None,
+		};
+		Self {
+			tenant,
+			workspace,
+			connection,
+			task,
+			run,
+			authority,
+			agent,
+		}
+	}
+
+	/// Ask with `connection`, as the caller looked it up.
+	fn admit_with(
+		&self,
+		connection: Option<WorkspaceConnection<'_>>,
+	) -> Result<ExternalAgentAuthMode> {
+		self.agent.admit_turn(
+			TurnChecks {
+				tenant: &self.tenant,
+				workspace: &self.workspace,
+				offering: Offering::Cloud,
+				gateway: connection.map(|connection| GatewayCall {
+					connection,
+					destination: "api.openai.com",
+					operation: "inference",
+				}),
+				task: &self.task,
+				run: &self.run,
+				authority: &self.authority,
+			},
+			NOW,
+		)
+	}
+
+	fn admit(&self) -> Result<ExternalAgentAuthMode> {
+		self.admit_with(self.connection.for_workspace(&self.workspace).ok())
+	}
+}
+
+#[rstest]
+#[case(
+	TenantKind::Personal,
+	None,
+	Ok(ExternalAgentAuthMode::SubscriptionOAuth)
+)]
+#[case(
+	TenantKind::Personal,
+	Some(CONNECTION),
+	Ok(ExternalAgentAuthMode::ApiKeyGateway)
+)]
+#[case(
+	TenantKind::Shared,
+	Some(CONNECTION),
+	Ok(ExternalAgentAuthMode::ApiKeyGateway)
+)]
+#[case(
+	TenantKind::Shared,
+	None,
+	Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+)]
+fn a_turn_is_paid_by_the_tenants_connection_or_its_persons_account(
+	#[case] kind: TenantKind,
+	#[case] connection_id: Option<ConnectionId>,
+	#[case] expected: Result<ExternalAgentAuthMode>,
+	#[values(RunKind::Participant, RunKind::GoalJudge)] role: RunKind,
+) {
+	let mut turn = Turn::new(kind, connection_id);
+	turn.run.role_kind = role;
+	assert_eq!(turn.admit(), expected);
+	turn.run.role_kind = RunKind::Dreaming;
+	assert_eq!(
+		because(turn.admit()),
+		Some(ForbiddenReason::ActorNotAllowed)
+	);
+}
+
+#[rstest]
+#[case::another_tenant(|turn: &mut Turn| turn.tenant.id = Uuid::from_u128(2).into(), ForbiddenReason::WrongScope)]
+#[case::another_workspace(|turn: &mut Turn| turn.workspace.id = Uuid::from_u128(11).into(), ForbiddenReason::WrongScope)]
+#[case::another_task(|turn: &mut Turn| turn.task.id = Uuid::from_u128(40).into(), ForbiddenReason::WrongScope)]
+#[case::another_agent(|turn: &mut Turn| turn.agent.entry.id = "writer".into(), ForbiddenReason::NotGranted)]
+#[case::another_version(|turn: &mut Turn| turn.agent.entry.version = "2.0.0".into(), ForbiddenReason::NotGranted)]
+#[case::no_fixed_version(
+	|turn: &mut Turn| {
+		turn.agent.entry.version = "latest".into();
+		turn.run.agent_version = "latest".into();
+	},
+	ForbiddenReason::NotGranted
+)]
+fn a_turn_belongs_to_the_run_that_was_admitted(
+	#[case] change: fn(&mut Turn),
+	#[case] refusal: ForbiddenReason,
+) {
+	let mut turn = Turn::new(TenantKind::Shared, Some(CONNECTION));
+	assert!(turn.admit().is_ok());
+	change(&mut turn);
+	assert_eq!(because(turn.admit()), Some(refusal));
+}
+
+#[test]
+fn a_turn_needs_an_active_task_and_the_run_as_it_executes_now() {
+	let mut turn = Turn::new(TenantKind::Personal, None);
+	let later = NOW + Duration::minutes(2);
+	turn.run
+		.acquire("replacement", Duration::minutes(1), later)
+		.unwrap();
+	assert!(matches!(
+		turn.admit().unwrap_err().work_refusal(),
+		Some(WorkRefusal::Run(_))
+	));
+	turn.authority = turn.run.authority();
+	assert!(turn.admit().is_ok());
+	turn.task.ask_requester(NOW).unwrap();
+	assert!(matches!(
+		turn.admit().unwrap_err().work_refusal(),
+		Some(WorkRefusal::Task(_))
+	));
+}
+
+#[test]
+fn a_turn_uses_the_connection_that_the_agent_names_while_the_workspace_may() {
+	let mut turn = Turn::new(TenantKind::Shared, Some(CONNECTION));
+	let sibling = workspace(11, &turn.tenant);
+	let other = ConnectionScope {
+		connection_id: Uuid::from_u128(8).into(),
+		..turn.connection.clone()
+	};
+	for connection in [
+		None,
+		Some(other.for_workspace(&turn.workspace).unwrap()),
+		Some(turn.connection.for_workspace(&sibling).unwrap()),
+	] {
+		assert_eq!(
+			because(turn.admit_with(connection)),
+			Some(ForbiddenReason::NotGranted)
+		);
+	}
+	turn.connection.revoked_at = Some(NOW);
+	assert_eq!(turn.admit(), Err(ConsentRefusal::ConnectionRevoked.into()));
+}
+
+/// Otherwise its key would go where no Administrator allowed it to go.
+#[rstest]
+#[case::another_host(|scope: &mut ConnectionScope| scope.destinations = ["api.github.com".into()].into())]
+#[case::another_operation(|scope: &mut ConnectionScope| scope.operations = ["issues.create".into()].into())]
+fn a_turn_stays_inside_the_scope_of_the_connection(#[case] narrow: fn(&mut ConnectionScope)) {
+	let mut turn = Turn::new(TenantKind::Shared, Some(CONNECTION));
+	assert!(turn.admit().is_ok());
+	narrow(&mut turn.connection);
+	assert_eq!(turn.admit(), Err(ConsentRefusal::OutsideScope.into()));
+}
+
 #[test]
 fn external_agent_signal_all_variants_round_trip() {
-	let profile = sample_profile();
-	let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-	let exchange_id = Uuid::from_u128(42);
-	let signals = [
+	let later = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+	let reason = || "said so".to_owned();
+	let failures = [
 		(
 			"sign_in_required",
 			ExternalAgentFailure::SignInRequired {
@@ -108,51 +274,42 @@ fn external_agent_signal_all_variants_round_trip() {
 		),
 		(
 			"api_key_required",
-			ExternalAgentFailure::ApiKeyRequired {
-				secret_name: CLAUDE_API_KEY_SECRET.into(),
-				reason: "missing key".into(),
-			},
+			ExternalAgentFailure::ApiKeyRequired { reason: reason() },
 		),
 		(
 			"api_key_rejected",
-			ExternalAgentFailure::ApiKeyRejected {
-				secret_name: CLAUDE_API_KEY_SECRET.into(),
-				reason: "401 unauthorized".into(),
-			},
+			ExternalAgentFailure::ApiKeyRejected { reason: reason() },
 		),
 		(
 			"allowance_exhausted",
 			ExternalAgentFailure::AllowanceExhausted {
-				resets_at: Some(now),
-				reason: "quota exhausted".into(),
+				resets_at: Some(later),
+				reason: reason(),
 			},
 		),
 		(
 			"rate_limited",
 			ExternalAgentFailure::RateLimited {
-				retry_after: Some(now),
-				reason: "429".into(),
+				retry_after: Some(later),
+				reason: reason(),
 			},
 		),
 		(
 			"sign_in_declined",
-			ExternalAgentFailure::SignInDeclined {
-				reason: "declined".into(),
-			},
+			ExternalAgentFailure::SignInDeclined { reason: reason() },
 		),
 		(
 			"unknown_disconnect",
 			ExternalAgentFailure::UnknownDisconnect {
-				exchange_id,
+				exchange_id: Uuid::from_u128(42),
 				session_id: Some("sess-1".into()),
 				detail: "eof".into(),
 			},
 		),
 	];
-	for (expected_kind, failure) in signals {
+	for (expected_kind, failure) in failures {
 		let signal = ExternalAgentSignal {
-			profile,
-			operation_id: Uuid::from_u128(6).into(),
+			attempt_id: Uuid::from_u128(6).into(),
 			dispatch: DispatchProof::Queued,
 			failure,
 		};
@@ -170,232 +327,71 @@ fn external_agent_signal_all_variants_round_trip() {
 	}
 }
 
-struct Prompt {
-	agent: ExternalAgentSnapshot,
-	task: Task,
-	run: TaskRun,
-	scope: ConnectionScope,
-	owner: Access,
-	operation: ExternalOperation,
-	consent: Consent,
-}
-
-impl Prompt {
-	fn new() -> Self {
-		let profile = sample_profile();
-		let workspace = Workspace::new(
-			profile.workspace_id,
-			WorkspaceKind::Shared,
-			Uuid::from_u128(3).into(),
-			"team".to_owned().try_into().unwrap(),
-			"Team",
-			NOW,
-		)
-		.unwrap();
-		let owner = Access::read(&workspace, Some(&workspace.owner_membership())).unwrap();
-		let (task, _) = Task::start(
-			NewTask {
-				id: Uuid::from_u128(4).into(),
-				workspace_id: workspace.id,
-				requester: owner.identity_id(),
-				title: "Review".into(),
-				goal: GoalText::parse("Review the draft.").unwrap(),
-				limits: TaskLimits::default(),
-				duty_event_id: None,
-			},
-			NOW,
-		)
-		.unwrap();
-		let agent = ExternalAgentSnapshot {
-			entry: EntityRef::parse_short("editor@1.0.0").unwrap(),
-			profile,
-			model: None,
-			guidance: None,
-		};
-		let mut run = TaskRun::ready(
-			Uuid::from_u128(5).into(),
-			&task,
-			RunKind::Participant,
-			AgentRef {
-				agent_id: agent.entry.id.clone(),
-				agent_version: agent.entry.version.clone(),
-			},
-			NOW,
-		);
-		let authority = run.acquire("worker", Duration::minutes(1), NOW).unwrap();
-		let arguments = json!({"prompt": "Review the draft."});
-		let call = ExactCall::new(
-			profile.connection_id,
-			"api.anthropic.com",
-			"prompt",
-			"editor",
-			&arguments,
-		)
-		.unwrap();
-		let scope = ConnectionScope {
-			connection_id: profile.connection_id,
-			workspace_id: workspace.id,
-			destinations: [call.destination.clone()].into(),
-			operations: [call.operation.clone()].into(),
-			revoked_at: None,
-		};
-		let mut operation = ExternalOperation::reserve(
-			NewOperation {
-				id: Uuid::from_u128(6).into(),
-				key: OperationKey::new(InitiatingEvent::of_task(&task), &call),
-				payload: Payload {
-					destination: call.destination.clone(),
-					arguments,
-				},
-				effect: CallEffect::Uncertain,
-				claim: None,
-				attempt_id: None,
-			},
-			&scope,
-			&run,
-			&authority,
-			NOW,
-		)
-		.unwrap();
-		let mut consent = Consent::ask(Uuid::from_u128(7).into(), &operation, NOW);
-		consent.decide(owner, &task, &call, true, NOW).unwrap();
-		operation
-			.consented(
-				Cover::Exact {
-					consent: &consent,
-					task: &task,
-					decider: Some(owner),
-				},
-				NOW,
-			)
-			.unwrap();
-		Self {
-			agent,
-			task,
-			run,
-			scope,
-			owner,
-			operation,
-			consent,
-		}
-	}
-
-	fn send(&mut self) -> Result<DispatchPermit> {
-		self.agent.dispatch(
-			&self.task,
-			&mut self.operation,
-			DispatchChecks {
-				dispatcher: &self.run,
-				authority: &self.run.authority(),
-				claim: None,
-				scope: &self.scope,
-				cover: Some(Cover::Exact {
-					consent: &self.consent,
-					task: &self.task,
-					decider: Some(self.owner),
-				}),
-			},
-			NOW,
-		)
-	}
-}
-
-#[test]
-fn the_pinned_participant_needs_its_current_workspace_connection_and_exact_consent() {
-	let mut prompt = Prompt::new();
-	let agent = prompt.agent.clone();
-	prompt.agent.profile.workspace_id = Uuid::from_u128(21).into();
-	assert!(prompt.send().is_err());
-	prompt.agent.profile = agent.profile;
-	prompt.agent.profile.connection_id = Uuid::from_u128(22).into();
-	assert!(prompt.send().is_err());
-	prompt.agent.profile = agent.profile;
-	prompt.agent.entry.version = "2.0.0".into();
-	assert!(prompt.send().is_err());
-	prompt.agent = agent;
-	for role in [RunKind::GoalJudge, RunKind::Dreaming] {
-		prompt.run.role_kind = role;
-		assert!(prompt.send().is_err());
-	}
-	prompt.run.role_kind = RunKind::Participant;
-	prompt.scope.revoked_at = Some(NOW);
-	assert!(prompt.send().is_err());
-	prompt.scope.revoked_at = None;
-	prompt.consent.call.target = "another editor".into();
-	assert!(prompt.send().is_err());
-	prompt.consent.call.target = "editor".into();
-	assert_eq!(prompt.send().unwrap().authority(), &prompt.run.authority());
-}
-
-#[test]
-fn only_a_verified_unsent_receipt_can_reopen_an_uncertain_acp_prompt() {
-	let mut prompt = Prompt::new();
-	let mut signal = ExternalAgentSignal {
-		profile: prompt.agent.profile,
-		operation_id: prompt.operation.id,
-		dispatch: DispatchProof::ProvenUnqueued,
-		failure: ExternalAgentFailure::SignInRequired {
-			credential_generation: 1,
-		},
+/// The money of one prompt that `turn` is about to send.
+fn reservation(turn: &Turn) -> Reservation {
+	let new = NewReservation {
+		attempt_id: Uuid::from_u128(6).into(),
+		tenant_id: turn.tenant.id,
+		authority: turn.authority,
+		purpose: Purpose::Participant,
+		request_digest: "prompt".into(),
+		estimate_nanocredits: 5,
 	};
-	assert_eq!(
-		signal.recovery(&prompt.operation).unwrap(),
-		SignalRecovery::HoldForSignIn
-	);
-	signal.operation_id = Uuid::from_u128(9).into();
-	assert!(signal.recovery(&prompt.operation).is_err());
-	signal.operation_id = prompt.operation.id;
-	let dispatch = prompt.send().unwrap().dispatch();
-	let answer = prompt
-		.operation
-		.answer(
-			prompt.owner,
-			&prompt.task,
-			Answer::SaysNotDelivered("The prompt was never sent.".into()),
-			NOW,
-		)
-		.unwrap();
-	assert_eq!(answer, Answered::StillUnknown);
-	for proof in [
-		DispatchProof::ProvenUnqueued,
-		DispatchProof::Unknown,
-		DispatchProof::Queued,
-	] {
-		signal.dispatch = proof;
-		assert_eq!(
-			signal.recovery(&prompt.operation).unwrap(),
-			SignalRecovery::Reconcile
-		);
+	let budgets = Budgets {
+		tenant: TenantBudget(Allowance::UNLIMITED),
+		workspace: None,
+		task: None,
+	};
+	match Reservation::take(None, new, &budgets, NOW).unwrap() {
+		Reserved::Fresh(reservation) => reservation,
+		Reserved::Recovered(state) => panic!("{state}"),
 	}
-	let authority = prompt.run.authority();
-	assert!(
-		prompt
-			.operation
-			.rearm(&prompt.run, &authority, NOW)
-			.is_err()
-	);
-	assert!(prompt.send().is_err());
-	assert_eq!(
-		prompt.operation.state,
-		OperationState::DispatchedOutcomeUnknown
-	);
-	let receipt = VerifiedReceipt::new(
+}
+
+#[rstest]
+#[case(ExternalAgentFailure::SignInRequired { credential_generation: 1 }, SignalRecovery::HoldForSignIn)]
+#[case(ExternalAgentFailure::ApiKeyRequired { reason: "none".into() }, SignalRecovery::HoldForApiKey)]
+#[case(ExternalAgentFailure::AllowanceExhausted { resets_at: None, reason: "used up".into() }, SignalRecovery::HoldForAllowance)]
+#[case(ExternalAgentFailure::RateLimited { retry_after: None, reason: "429".into() }, SignalRecovery::Recheck)]
+#[case(ExternalAgentFailure::ApiKeyRejected { reason: "401".into() }, SignalRecovery::Ended)]
+fn only_a_prompt_that_is_known_not_to_have_left_is_held_or_tried_again(
+	#[case] failure: ExternalAgentFailure,
+	#[case] unsent: SignalRecovery,
+) {
+	let sent_under = reservation(&Turn::new(TenantKind::Personal, None));
+	let signal = |dispatch| ExternalAgentSignal {
+		attempt_id: sent_under.attempt_id,
 		dispatch,
-		Receipt {
-			source: ReceiptSource::ServiceRecord,
-			reference: "acp-request-1".into(),
-			outcome: ReceiptOutcome::NotSent,
-			supplied_by: None,
-			recorded_at: NOW,
-		},
-		ReceiptCheck::ReadAtService,
-	)
-	.unwrap();
-	prompt.operation.settle(receipt, NOW).unwrap();
-	assert!(prompt.send().is_err());
-	prompt
-		.operation
-		.rearm(&prompt.run, &authority, NOW)
-		.unwrap();
-	assert_ne!(prompt.send().unwrap().dispatch(), dispatch);
+		failure: failure.clone(),
+	};
+	let every_proof = [
+		DispatchProof::ProvenUnqueued,
+		DispatchProof::Queued,
+		DispatchProof::Unknown,
+	];
+	assert_eq!(
+		every_proof.map(|proof| signal(proof).recovery(&sent_under).unwrap()),
+		[unsent, SignalRecovery::Reconcile, SignalRecovery::Reconcile]
+	);
+
+	// Once Aidash lost sight of the attempt, the Runner's word is no longer enough.
+	let mut lost = sent_under.clone();
+	lost.mark_unknown();
+	let mut released = sent_under.clone();
+	released.release_unsent(NOW);
+	let mut settled = lost.clone();
+	settled.settle(3, NOW).unwrap();
+	for proof in every_proof {
+		let signal = signal(proof);
+		assert_eq!(signal.recovery(&lost), Ok(SignalRecovery::Reconcile));
+		assert_eq!(signal.recovery(&released), Ok(unsent));
+		assert_eq!(signal.recovery(&settled), Ok(SignalRecovery::Ended));
+	}
+
+	let mut another = sent_under.clone();
+	another.attempt_id = Uuid::from_u128(60).into();
+	assert_eq!(
+		because(signal(DispatchProof::ProvenUnqueued).recovery(&another)),
+		Some(ForbiddenReason::WrongScope)
+	);
 }

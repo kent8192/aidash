@@ -1,5 +1,5 @@
 use super::*;
-use crate::task::{AgentRef, GoalText, Leave, NewTask, RunKind, Task};
+use crate::task::{AgentRef, GoalText, Leave, NewTask, RunKind, Task, WaitReason};
 use chrono::{Duration, Utc};
 use rstest::{fixture, rstest};
 use serde_json::json;
@@ -113,8 +113,12 @@ fn a_command_is_stopped_only_when_asked_or_when_its_run_ended(
 		"moved" => {
 			run.acquire("next", lease, now + lease).unwrap();
 		}
-		"waiting" => run.leave(&authority, Leave::ForOperation, now).unwrap(),
-		"human" => run.leave(&authority, Leave::ForHuman, now).unwrap(),
+		"waiting" => run
+			.leave(&authority, Leave::Wait(WaitReason::ExternalOperation), now)
+			.unwrap(),
+		"human" => run
+			.leave(&authority, Leave::Wait(WaitReason::HumanQuestion), now)
+			.unwrap(),
 		"retired" => run.leave(&authority, Leave::Retire, now).unwrap(),
 		"failed" => run.leave(&authority, Leave::Failed, now).unwrap(),
 		"disabled" => limits.admission = false,

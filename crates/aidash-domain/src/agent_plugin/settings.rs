@@ -48,13 +48,13 @@ pub enum SecretForm {
 	Raw,
 }
 
-/// A Workspace Secret that one remote server of an Agent Plugin authenticates with (ADR 0073).
+/// A Tenant secret that one remote server of an Agent Plugin authenticates with (ADR 0073).
 /// `Authorization` carries `Bearer <value>` unless `form` is `raw`, and any other header the raw
 /// value. It replaces a plugin header of the same name, compared without case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSecret {
-	/// The Workspace Secret name, as Registry tools write it in `secret`.
+	/// The Tenant secret name, as Registry tools write it in `secret`.
 	pub name: String,
 	#[serde(default = "secret_header")]
 	pub header: String,
@@ -87,7 +87,7 @@ impl ServerSecret {
 
 	fn check(&self) -> std::result::Result<(), &'static str> {
 		if crate::workspace_secrets::validate_name(&self.name).is_err() {
-			return Err("the secret name is not a valid Workspace Secret name");
+			return Err("the secret name is not a valid Tenant secret name");
 		}
 		if !super::secret_header_valid(&self.header) {
 			return Err("the secret header is owned by the transport or refused by the broker");
@@ -155,7 +155,7 @@ impl ServerSettings {
 }
 
 /// Each remote server secret the settings name, with the server it authenticates. Registration
-/// checks it against the hosts its Workspace Secret records, as for a Registry tool.
+/// checks it against the hosts its Tenant secret records, as for a Registry tool.
 pub fn server_secrets<'a>(
 	plugins: &'a [AgentPluginRef],
 	settings: &'a PluginSettings,

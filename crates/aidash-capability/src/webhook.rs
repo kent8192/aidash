@@ -1,5 +1,6 @@
 //! A capability to verify one Duty webhook against a pinned Secret Manager version.
 use crate::{Failure, PublicKeys, SignError, TOKEN_TTL_SECS, TokenSigner, jws};
+use aidash_domain::ids::TenantId;
 use hmac::{Hmac, Mac};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ pub struct Claims {
 	pub exp: u64,
 	pub jti: Uuid,
 	pub kid: String,
+	pub tenant_id: TenantId,
 	pub workspace_id: Uuid,
 	pub duty_id: Uuid,
 	pub version: String,
@@ -55,6 +57,9 @@ impl PublicKeys {
 		if now >= claims.exp {
 			return Err(Failure::Expired);
 		}
+		if claims.tenant_id.get().is_nil() {
+			return Err(Failure::Tenant);
+		}
 		if claims.workspace_id.is_nil() {
 			return Err(Failure::Workspace);
 		}
@@ -73,6 +78,7 @@ impl PublicKeys {
 
 #[derive(Serialize)]
 struct SecretPayload<'a> {
+	tenant_id: TenantId,
 	workspace_id: Uuid,
 	duty_id: Uuid,
 	value: &'a str,
@@ -81,17 +87,20 @@ struct SecretPayload<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredSecret {
+	tenant_id: TenantId,
 	workspace_id: Uuid,
 	duty_id: Uuid,
 	value: SecretString,
 }
 
 pub fn seal(
+	tenant_id: TenantId,
 	workspace_id: Uuid,
 	duty_id: Uuid,
 	value: &SecretString,
 ) -> Result<Zeroizing<Vec<u8>>, serde_json::Error> {
 	serde_json::to_vec(&SecretPayload {
+		tenant_id,
 		workspace_id,
 		duty_id,
 		value: value.expose_secret(),
@@ -101,7 +110,8 @@ pub fn seal(
 
 pub fn verify_sealed(claims: &Claims, bytes: &[u8], body: &[u8], signature: Option<&str>) -> bool {
 	serde_json::from_slice::<StoredSecret>(bytes).is_ok_and(|stored| {
-		stored.workspace_id == claims.workspace_id
+		stored.tenant_id == claims.tenant_id
+			&& stored.workspace_id == claims.workspace_id
 			&& stored.duty_id == claims.duty_id
 			&& signature_valid(stored.value.expose_secret(), body, signature)
 	})
@@ -137,7 +147,7 @@ mod tests {
 	use crate::InMemorySigner;
 
 	#[tokio::test]
-	async fn a_webhook_requires_the_signed_workspace_duty_and_exact_body() {
+	async fn a_webhook_requires_the_signed_tenant_workspace_duty_and_exact_body() {
 		let signer = InMemorySigner::new("key".into(), [9; 32]);
 		let mut keys = PublicKeys::default();
 		keys.insert("key".into(), signer.public_key());
@@ -149,6 +159,7 @@ mod tests {
 			exp: 160,
 			jti: Uuid::new_v4(),
 			kid: "key".into(),
+			tenant_id: Uuid::new_v4().into(),
 			workspace_id: Uuid::new_v4(),
 			duty_id: Uuid::now_v7(),
 			version: "2".into(),
@@ -161,12 +172,14 @@ mod tests {
 		let body = b"what do ya want for nothing?";
 		let signature =
 			Some("sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
-		for (workspace, duty, accepted) in [
-			(claims.workspace_id, claims.duty_id, true),
-			(Uuid::new_v4(), claims.duty_id, false),
-			(claims.workspace_id, Uuid::now_v7(), false),
+		let (tenant, workspace, duty) = (claims.tenant_id, claims.workspace_id, claims.duty_id);
+		for (tenant, workspace, duty, accepted) in [
+			(tenant, workspace, duty, true),
+			(Uuid::new_v4().into(), workspace, duty, false),
+			(tenant, Uuid::new_v4(), duty, false),
+			(tenant, workspace, Uuid::now_v7(), false),
 		] {
-			let bytes = seal(workspace, duty, &"Jefe".into()).unwrap();
+			let bytes = seal(tenant, workspace, duty, &"Jefe".into()).unwrap();
 			assert_eq!(verify_sealed(&verified, &bytes, body, signature), accepted);
 			assert!(!verify_sealed(&verified, &bytes, b"changed", signature));
 		}
@@ -178,5 +191,12 @@ mod tests {
 				Err(Failure::ClaimViolation)
 			));
 		}
+		claims.version = "2".into();
+		claims.tenant_id = Uuid::nil().into();
+		let token = mint(&claims, &signer).await.unwrap();
+		assert!(matches!(
+			keys.verify_webhook(token.expose_secret(), &issuers, &claims.aud, 100),
+			Err(Failure::Tenant)
+		));
 	}
 }

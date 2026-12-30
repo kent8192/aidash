@@ -1,8 +1,8 @@
 //! ADR 0283: one record for each external action, and nobody's word against a receipt.
-use crate::connections::{HOST, call, connection_scope};
+use crate::connections::{HOST, call, connection_scope, usable};
 use crate::fixtures::*;
-use aidash_domain::budgets::{Allowance, NewReservation, Purpose, Reservation, Reserved};
-use aidash_domain::consent::{CallEffect, ConnectionScope, Consent, ConsentRefusal};
+use aidash_domain::budgets::{NewReservation, Purpose, Reservation, Reserved};
+use aidash_domain::consent::{CallEffect, Consent, ConsentRefusal, WorkspaceConnection};
 use aidash_domain::external_operations::{
 	Answer, Answered, Cover, DispatchChecks, ExternalOperation, InitiatingEvent, Joined,
 	NewOperation, OperationKey, OperationRefusal, OperationState, Payload, Receipt, ReceiptCheck,
@@ -10,7 +10,7 @@ use aidash_domain::external_operations::{
 };
 use aidash_domain::message::{Message, NewMessage};
 use aidash_domain::task::{Actor, RunAuthority, RunKind, RunRefusal, Task, TaskRun};
-use aidash_domain::workspace::Access;
+use aidash_domain::workspace::{Access, Workspace};
 use aidash_domain::{Error, Result};
 use chrono::{DateTime, Utc};
 use rstest::rstest;
@@ -48,7 +48,7 @@ fn payload(arguments: &Value) -> Payload {
 }
 
 fn reserve(new: NewOperation, by: By<'_>, now: DateTime<Utc>) -> Result<ExternalOperation> {
-	ExternalOperation::reserve(new, &connection_scope(), by.0, by.1, now)
+	ExternalOperation::reserve(new, usable(&connection_scope()), by.0, by.1, now)
 }
 
 /// A mail the Requester has to agree to.
@@ -102,7 +102,7 @@ fn send(
 				dispatcher: by.0,
 				authority: by.1,
 				claim: None,
-				scope: &connection_scope(),
+				connection: usable(&connection_scope()),
 				cover: Some(cover(consent, &duty_task(), Some(requester()))),
 			},
 			now,
@@ -136,7 +136,7 @@ fn join(
 	by: By<'_>,
 	now: DateTime<Utc>,
 ) -> Result<Joined> {
-	operation.join(payload, &connection_scope(), by.0, by.1, now)
+	operation.join(payload, usable(&connection_scope()), by.0, by.1, now)
 }
 
 /// Two Agents answer one Duty event with the same notification: they find one record, one of them
@@ -244,13 +244,13 @@ fn external_op_lost_reply_human_nondelivery_no_resend_late_receipt_q55() {
 		None,
 		NewReservation {
 			attempt_id: id(0x90),
+			tenant_id: shared_tenant().id,
 			authority: first_authority,
-			purpose: Purpose::Work,
+			purpose: Purpose::Participant,
 			request_digest: operation.arguments_sha256.clone(),
 			estimate_nanocredits: 100,
 		},
-		&Allowance::UNLIMITED,
-		None,
+		&UNLIMITED,
 		at(0),
 	)
 	.unwrap() else {
@@ -481,10 +481,8 @@ fn an_answer_about_another_task_or_from_a_bystander_is_refused() {
 	let task = task();
 	let (run, authority) = working(&task, 1, at(0));
 	let (mut operation, _) = reserved(&task, (&run, &authority), "Report is ready");
-	let workspace = shared_workspace();
-	let bystander = Access::read(&workspace, Some(&member_of(&workspace, id(0xA3)))).unwrap();
 	let mut stop = |by, task: &Task| operation.answer(by, task, Answer::StopDependentWork, at(1));
-	assert!(stop(bystander, &task).unwrap_err().is_forbidden());
+	assert!(stop(bystander(), &task).unwrap_err().is_forbidden());
 	let mut other = task.clone();
 	other.id = id(0x21);
 	assert!(matches!(stop(owner(), &other), Err(Error::Invalid(_))));
@@ -512,7 +510,7 @@ fn another_host_for_the_same_action_is_a_conflict() {
 	wider.destinations.insert("mirror.example.com".into());
 	assert_eq!(
 		operation
-			.join(&elsewhere, &wider, &run, &authority, at(1))
+			.join(&elsewhere, usable(&wider), &run, &authority, at(1))
 			.unwrap(),
 		Joined::Conflict
 	);
@@ -554,39 +552,41 @@ fn a_conflicting_payload_is_decided_before_dispatch_and_refused_after_it() {
 	assert_eq!(operation.arguments_json, other);
 }
 
-/// The Connection is revoked, belongs elsewhere, or whoever agreed has left between the consent
-/// and the send. Nothing leaves.
+/// The Connection is revoked, was read for another Workspace, or whoever agreed has left between
+/// the consent and the send. Nothing leaves.
 #[rstest]
-#[case::revoked(|scope: &mut ConnectionScope| scope.revoked_at = Some(at(1)), Some(requester()))]
-#[case::of_another_workspace(|scope: &mut ConnectionScope| scope.workspace_id = id(0x11), Some(requester()))]
-#[case::decider_left(|_: &mut ConnectionScope| (), None)]
-#[case::answered_by_someone_else(|_: &mut ConnectionScope| (), Some(owner()))]
+#[case::revoked(Some(at(1)), shared_workspace(), Some(requester()))]
+#[case::for_a_sibling_workspace(None, sibling_workspace(), Some(requester()))]
+#[case::decider_left(None, shared_workspace(), None)]
+#[case::answered_by_someone_else(None, shared_workspace(), Some(owner()))]
 fn access_and_consent_are_read_again_when_the_call_leaves(
-	#[case] change: fn(&mut ConnectionScope),
+	#[case] revoked_at: Option<DateTime<Utc>>,
+	#[case] caller: Workspace,
 	#[case] decider: Option<Access>,
 ) {
 	let task = task();
 	let (run, authority) = working(&task, 1, at(0));
 	let (mut operation, consent) = reserved(&task, (&run, &authority), "Report is ready");
 	let mut scope = connection_scope();
-	change(&mut scope);
-	let mut dispatch = |scope: &ConnectionScope, cover| {
+	scope.revoked_at = revoked_at;
+	let connection = scope.for_workspace(&caller).unwrap();
+	let mut dispatch = |connection: WorkspaceConnection<'_>, cover| {
 		operation
 			.dispatch(
 				DispatchChecks {
 					dispatcher: &run,
 					authority: &authority,
 					claim: None,
-					scope,
+					connection,
 					cover,
 				},
 				at(1),
 			)
 			.map(drop)
 	};
-	assert!(dispatch(&scope, Some(cover(&consent, &task, decider))).is_err());
+	assert!(dispatch(connection, Some(cover(&consent, &task, decider))).is_err());
 	assert!(
-		dispatch(&connection_scope(), None).is_err(),
+		dispatch(usable(&connection_scope()), None).is_err(),
 		"an operation that needed a consent does not leave without one"
 	);
 	assert_eq!(operation.state, OperationState::Reserved);

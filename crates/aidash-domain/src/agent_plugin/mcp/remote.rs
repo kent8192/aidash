@@ -101,7 +101,7 @@ const RESERVED_HEADERS: [&str; 13] = [
 ];
 
 /// Header fields that carry credentials. Authentication comes from an MCP OAuth
-/// Connection or a Workspace Secret, never from a header written into a plugin
+/// Connection or a Tenant secret, never from a header written into a plugin
 /// (ADR 0100).
 const CREDENTIAL_HEADERS: [&str; 2] = ["authorization", "proxy-authorization"];
 

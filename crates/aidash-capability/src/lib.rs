@@ -1,10 +1,15 @@
 //! Portable Capability Token contracts. Private production keys stay in KMS.
+//!
+//! A Tenant owns every credential, and its Workspaces share them (ADR 0286). A token therefore
+//! names the Tenant whose credential it spends beside the Workspace that spends it.
+use aidash_domain::ids::TenantId;
 use ed25519_dalek::VerifyingKey;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub mod acp;
 pub mod connection;
 mod jws;
 pub mod webhook;
@@ -37,6 +42,7 @@ pub enum Maintenance {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunSubject {
+	pub tenant_id: TenantId,
 	pub workspace_id: Uuid,
 	pub task_id: Uuid,
 	pub run_id: Uuid,
@@ -45,8 +51,12 @@ pub struct RunSubject {
 }
 
 impl RunSubject {
-	fn validate(&self, workspace_id: Uuid) -> Result<(), Failure> {
-		if self.workspace_id != workspace_id {
+	/// Whether the claims around it name the same Tenant and Workspace.
+	fn validate(&self, tenant_id: TenantId, workspace_id: Option<Uuid>) -> Result<(), Failure> {
+		if self.tenant_id != tenant_id {
+			return Err(Failure::Tenant);
+		}
+		if Some(self.workspace_id) != workspace_id {
 			return Err(Failure::Workspace);
 		}
 		if self.task_id.is_nil()
@@ -129,6 +139,7 @@ pub struct Claims {
 	pub exp: u64,
 	pub jti: Uuid,
 	pub kid: String,
+	pub tenant_id: TenantId,
 	pub workspace_id: Uuid,
 	pub provider: String,
 	pub credential: Uuid,
@@ -201,6 +212,8 @@ pub enum Failure {
 	Expired,
 	#[error("audience")]
 	Audience,
+	#[error("tenant")]
+	Tenant,
 	#[error("workspace")]
 	Workspace,
 	#[error("credential")]
@@ -304,11 +317,16 @@ impl PublicKeys {
 		{
 			return Err(Failure::ClaimViolation);
 		}
+		if claims.tenant_id.get().is_nil() {
+			return Err(Failure::Tenant);
+		}
 		if claims.workspace_id.is_nil() {
 			return Err(Failure::Workspace);
 		}
 		match &claims.sub {
-			TokenSubject::Run(subject) => subject.validate(claims.workspace_id)?,
+			TokenSubject::Run(subject) => {
+				subject.validate(claims.tenant_id, Some(claims.workspace_id))?;
+			}
 			TokenSubject::Maintenance { workspace_id, .. }
 				if *workspace_id != claims.workspace_id =>
 			{
@@ -449,7 +467,7 @@ mod tests;
 pub trait KeyMaterialSource: Send + Sync {
 	async fn access(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		secret: &str,
 		version: &str,
 	) -> Result<SecretString, KeyMaterialError>;
@@ -465,28 +483,34 @@ pub enum KeyMaterialError {
 /// A redacting in-memory source for broker tests, never selected by the binary.
 #[derive(Default)]
 pub struct InMemoryKeyMaterialSource {
-	values: std::sync::Mutex<BTreeMap<(Uuid, String, String), SecretString>>,
+	values: std::sync::Mutex<BTreeMap<(TenantId, String, String), SecretString>>,
 }
 impl InMemoryKeyMaterialSource {
-	pub fn insert(&self, workspace_id: Uuid, secret: String, version: String, value: SecretString) {
+	pub fn insert(
+		&self,
+		tenant_id: TenantId,
+		secret: String,
+		version: String,
+		value: SecretString,
+	) {
 		self.values
 			.lock()
 			.expect("Key Material lock")
-			.insert((workspace_id, secret, version), value);
+			.insert((tenant_id, secret, version), value);
 	}
 }
 #[async_trait::async_trait]
 impl KeyMaterialSource for InMemoryKeyMaterialSource {
 	async fn access(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		secret: &str,
 		version: &str,
 	) -> Result<SecretString, KeyMaterialError> {
 		self.values
 			.lock()
 			.map_err(|_| KeyMaterialError::StoreUnavailable)?
-			.get(&(workspace_id, secret.to_owned(), version.to_owned()))
+			.get(&(tenant_id, secret.to_owned(), version.to_owned()))
 			.cloned()
 			.ok_or(KeyMaterialError::Unavailable)
 	}

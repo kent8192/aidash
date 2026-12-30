@@ -1,11 +1,13 @@
 //! A Duty delivers events to ordinary Tasks (ADR 0287). Only its Requester
 //! may enable it. Event input is data and cannot change the reviewed Goal.
-use crate::consent::{CallEffect, ConnectionScope, ConsentRefusal, Decision, ExactCall, decide};
+use crate::consent::{
+	CallEffect, ConsentRefusal, Decision, ExactCall, WorkspaceConnection, decide,
+};
 use crate::external_operations::{InitiatingEvent, OperationKey};
 use crate::ids::{ConnectionId, DutyId, IdentityId, RunId, WorkspaceId};
 use crate::task::{GoalText, RunAuthority, Task, TaskLimits, TaskRun};
 use crate::text::{refusals, text_enum};
-use crate::workspace::{Access, Membership};
+use crate::workspace::Access;
 use crate::{Error, ForbiddenReason, Result};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -259,7 +261,7 @@ impl Duty {
 		Ok(())
 	}
 
-	/// Re-read the current membership at the transaction that starts work.
+	/// Re-read the Requester's current access at the transaction that starts work.
 	pub fn require_enabled(&self, requester: Access) -> Result<()> {
 		self.require_requester(requester)?;
 		if self.status != DutyStatus::Enabled {
@@ -294,10 +296,10 @@ impl Duty {
 	pub fn stop(&mut self, by: Access, now: DateTime<Utc>) -> Result<()> {
 		by.within(self.workspace_id)?;
 		if let Some(requester) = self.requester_identity_id {
-			by.require_requester_or_owner(requester)?;
+			by.require_requester_or_administrator(requester)?;
 			self.halt("stopped", now);
 		} else {
-			by.require_owner(self.workspace_id)?;
+			by.require_administrator(self.workspace_id)?;
 		}
 		Ok(())
 	}
@@ -310,11 +312,15 @@ impl Duty {
 		self.updated_at = now;
 	}
 
-	/// Called in the same transaction, before the membership row is removed.
-	pub fn requester_removed(&mut self, member: &Membership, now: DateTime<Utc>) -> bool {
-		if self.workspace_id != member.workspace_id
-			|| self.requester_identity_id != Some(member.identity_id)
-		{
+	/// `person` has lost `workspace`: they left it or the Tenant, or it was restricted to others.
+	/// Called in the transaction that took their access. Returns whether the Duty was theirs.
+	pub fn requester_removed(
+		&mut self,
+		workspace: WorkspaceId,
+		person: IdentityId,
+		now: DateTime<Utc>,
+	) -> bool {
+		if self.workspace_id != workspace || self.requester_identity_id != Some(person) {
 			return false;
 		}
 		self.requester_identity_id = None;
@@ -339,7 +345,7 @@ impl Duty {
 	pub fn poll(
 		&self,
 		requester: Access,
-		scope: &ConnectionScope,
+		connection: WorkspaceConnection<'_>,
 		call: &ExactCall,
 		effect: CallEffect,
 		cursor: Value,
@@ -355,12 +361,12 @@ impl Duty {
 		if self.next_due_at.is_none_or(|due| due > now) {
 			return Err(Error::Conflict("the next poll is not due".into()));
 		}
-		if self.workspace_id != scope.workspace_id
-			|| Some(scope.connection_id) != self.definition.connection_id
+		if self.workspace_id != connection.workspace_id()
+			|| Some(connection.scope().connection_id) != self.definition.connection_id
 		{
 			return Err(ConsentRefusal::OutsideScope.into());
 		}
-		if decide(scope, call, effect)? != Decision::Allow {
+		if decide(connection, call, effect)? != Decision::Allow {
 			return Err(ConsentRefusal::Undecided.into());
 		}
 		Ok(scripts::Poll {

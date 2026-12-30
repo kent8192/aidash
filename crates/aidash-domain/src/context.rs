@@ -180,7 +180,7 @@ pub struct Context {
 	/// Run already under way.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
-	/// Pinned target for a direct External Agent Run (ADR 0252).
+	/// What an External Agent's Run is pinned to (ADR 0288).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
@@ -331,8 +331,8 @@ impl Context {
 		context
 	}
 
-	/// Install a new direct External Agent Run without an internal
-	/// `BindingSnapshot` or Aidash model (ADR 0252).
+	/// Install a new External Agent Run without an internal `BindingSnapshot`
+	/// or Aidash model (ADR 0288).
 	pub fn admitted_external_agent(
 		agent: crate::external_agent::ExternalAgentSnapshot,
 		standing: crate::standing_instructions::StandingInstructions,

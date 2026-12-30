@@ -1,10 +1,11 @@
-//! Workspace Secret Capability Tokens (ADR 0095): a kind of token of its own that
-//! names one Workspace Secret at one version and the only destination it may reach.
+//! Tenant secret Capability Tokens (ADR 0095): a kind of token of its own that
+//! names one Tenant secret at one version and the only destination it may reach.
 //! The broker never accepts one kind as the other.
 use crate::{
 	Failure, KeyMaterialError, PublicKeys, RunSubject, SignError, TOKEN_TTL_SECS, TokenSigner,
 	connection::version_valid, jws,
 };
+use aidash_domain::ids::TenantId;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,19 +14,19 @@ use zeroize::Zeroizing;
 
 pub mod sealed;
 
-/// The broker alone may read a sealed Workspace Secret version. The bytes are
+/// The broker alone may read a sealed Tenant secret version. The bytes are
 /// opened with `sealed::open`; a caller never receives the value.
 #[async_trait::async_trait]
 pub trait SealedSecretSource: Send + Sync {
 	async fn access(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		secret: &str,
 		version: &str,
 	) -> Result<Zeroizing<Vec<u8>>, KeyMaterialError>;
 }
 
-/// The JWS `typ` of a token that authorizes one call that carries a Workspace Secret.
+/// The JWS `typ` of a token that authorizes one call that carries a Tenant secret.
 pub const SECRET_TOKEN_TYPE: &str = "aidash-secret-call+jwt";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,8 +56,8 @@ impl Attach {
 	}
 }
 
-/// A call is bound to its Workspace. Requests from a private Scratch
-/// Space use its Run's execution generation like every other tool call.
+/// Who makes a call. A Run works in one Workspace, and requests from its private Scratch Space use
+/// its execution generation like every other tool call. Anything outside a Run acts for the Tenant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum SecretSubject {
@@ -64,11 +65,11 @@ pub enum SecretSubject {
 	/// An operation outside a Run, such as an OAuth exchange.
 	Operation {
 		operation: Uuid,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 	},
 	/// A Workbench test call.
 	Workbench {
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		call: Uuid,
 	},
 }
@@ -82,8 +83,12 @@ pub struct SecretClaims {
 	pub exp: u64,
 	pub jti: Uuid,
 	pub kid: String,
-	pub workspace_id: Uuid,
-	/// The Workspace Secret id.
+	/// The Tenant whose Registry holds the secret.
+	pub tenant_id: TenantId,
+	/// The Workspace that the call is for. A call for the Registry itself has none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub workspace_id: Option<Uuid>,
+	/// The Tenant secret id.
 	pub secret_id: Uuid,
 	/// The pinned Secret Store version.
 	pub version: String,
@@ -99,19 +104,22 @@ impl SecretClaims {
 	/// clock. `PublicKeys::verify_secret` adds those, and an issuer may use this
 	/// to refuse claims a broker would reject.
 	pub fn validate(&self) -> Result<(), Failure> {
-		if self.workspace_id.is_nil() {
+		if self.tenant_id.get().is_nil() {
+			return Err(Failure::Tenant);
+		}
+		if self.workspace_id.is_some_and(|id| id.is_nil()) {
 			return Err(Failure::Workspace);
 		}
 		if self.secret_id.is_nil() || !version_valid(&self.version) {
 			return Err(Failure::ClaimViolation);
 		}
 		match &self.sub {
-			SecretSubject::Run(subject) => subject.validate(self.workspace_id)?,
-			SecretSubject::Operation { workspace_id, .. }
-			| SecretSubject::Workbench { workspace_id, .. }
-				if *workspace_id != self.workspace_id =>
+			SecretSubject::Run(subject) => subject.validate(self.tenant_id, self.workspace_id)?,
+			SecretSubject::Operation { tenant_id, .. }
+			| SecretSubject::Workbench { tenant_id, .. }
+				if *tenant_id != self.tenant_id =>
 			{
-				return Err(Failure::Workspace);
+				return Err(Failure::Tenant);
 			}
 			SecretSubject::Operation { operation, .. } if operation.is_nil() => {
 				return Err(Failure::ClaimViolation);
@@ -144,7 +152,7 @@ pub async fn mint_secret(
 }
 
 impl PublicKeys {
-	/// A Workspace Secret token, with the same structural checks as `verify`.
+	/// A Tenant secret token, with the same structural checks as `verify`.
 	/// `issuers` maps each accepted `kid` to the one issuer that key may speak
 	/// for: a kid absent from the map is unknown, and a claim that names another
 	/// issuer is refused. `now` is supplied by admission; expiry is never checked

@@ -52,7 +52,7 @@ fn a_template_leaves_bindings_and_input_in_the_original_workspace() {
 #[case::slack(concat!("xox", "b-123456789012-1234567890123-abcdefghijklmnop"), true)]
 #[case::anthropic("sk-ant-api03-abcdefghijklmnopqrstuvwxyz", true)]
 #[case::private_key("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n", true)]
-#[case::prose("Create a ghp_ token and store it as a Workspace Secret.", false)]
+#[case::prose("Create a ghp_ token and store it as a Tenant secret.", false)]
 #[case::short_tail("AKIA keys are AWS access key ids", false)]
 #[case::inside_a_word("the value is notghp_0123456789abcdefABCDEF here", false)]
 #[case::environment("token = os.environ['GITHUB_TOKEN']", false)]

@@ -1,19 +1,30 @@
-//! Two people, a Shared Workspace and a Task in it, with short names for what the checks do often.
+//! Two people of a Shared Tenant, an Open Workspace and a Task in it, with short names for what the
+//! checks do often.
 use aidash_domain::Error;
 use aidash_domain::artifact::{Artifact, CompletedRange, NewArtifact};
+use aidash_domain::budgets::{Allowance, Budgets, TenantBudget};
 use aidash_domain::candidate::Submission;
 use aidash_domain::ids::*;
 use aidash_domain::refusal::WorkRefusal;
 use aidash_domain::task::{
 	AgentRef, Goal, GoalText, Leave, NewTask, RunAuthority, RunKind, Task, TaskLimits, TaskRun,
 };
-use aidash_domain::workspace::{Access, Membership, Workspace, WorkspaceKind, WorkspaceRole};
+use aidash_domain::tenant::{
+	Tenant, TenantAccess, TenantKind, TenantMembership, TenantRole, TenantSlug,
+};
+use aidash_domain::workspace::{Access, Workspace, WorkspaceSlug};
 use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 pub const OWNER: IdentityId = IdentityId::new(Uuid::from_u128(0xA1));
 pub const REQUESTER: IdentityId = IdentityId::new(Uuid::from_u128(0xA2));
 pub const LEASE: Duration = Duration::minutes(2);
+/// Budgets that stop nothing.
+pub const UNLIMITED: Budgets = Budgets {
+	tenant: TenantBudget(Allowance::UNLIMITED),
+	workspace: None,
+	task: None,
+};
 
 /// `minutes` after the start of every check.
 pub fn at(minutes: i64) -> DateTime<Utc> {
@@ -24,47 +35,83 @@ pub fn id<T: From<Uuid>>(n: u128) -> T {
 	Uuid::from_u128(n).into()
 }
 
-pub fn shared_workspace() -> Workspace {
+fn tenant(n: u128, kind: TenantKind, owner: IdentityId) -> Tenant {
+	Tenant::new(
+		id(n),
+		kind,
+		owner,
+		TenantSlug::parse("acme").unwrap(),
+		"Acme",
+		at(0),
+	)
+	.unwrap()
+}
+
+pub fn shared_tenant() -> Tenant {
+	tenant(0x18, TenantKind::Shared, OWNER)
+}
+
+pub fn personal_tenant(owner: IdentityId) -> Tenant {
+	tenant(0x19, TenantKind::Personal, owner)
+}
+
+/// What `person` may do in `tenant` with `role`.
+pub fn role_in(tenant: &Tenant, person: IdentityId, role: TenantRole) -> TenantAccess {
+	let membership = TenantMembership {
+		identity_id: person,
+		role,
+		..tenant.owner_membership()
+	};
+	TenantAccess::read(tenant, Some(&membership)).unwrap()
+}
+
+/// An Open Workspace of `tenant`.
+pub fn workspace_of(tenant: &Tenant, n: u128) -> Workspace {
 	Workspace::new(
-		id(0x10),
-		WorkspaceKind::Shared,
-		OWNER,
-		"team".to_owned().try_into().unwrap(),
+		id(n),
+		role_in(tenant, tenant.owner_identity_id, TenantRole::Owner),
+		WorkspaceSlug::parse("team").unwrap(),
 		"Team",
 		at(0),
 	)
 	.unwrap()
 }
 
+/// Where the Task is.
+pub fn shared_workspace() -> Workspace {
+	workspace_of(&shared_tenant(), 0x10)
+}
+
+/// Another Workspace of the same Tenant.
+pub fn sibling_workspace() -> Workspace {
+	workspace_of(&shared_tenant(), 0x12)
+}
+
 pub fn personal_workspace(owner: IdentityId) -> Workspace {
-	Workspace::new(
-		id(0x11),
-		WorkspaceKind::Personal,
-		owner,
-		"mine".to_owned().try_into().unwrap(),
-		"Mine",
-		at(0),
+	workspace_of(&personal_tenant(owner), 0x11)
+}
+
+/// The access of `person` to the Workspace of the Task.
+pub fn access(person: IdentityId, role: TenantRole) -> Access {
+	Access::read(
+		&shared_workspace(),
+		role_in(&shared_tenant(), person, role),
+		None,
 	)
 	.unwrap()
 }
 
-pub fn member_of(workspace: &Workspace, person: IdentityId) -> Membership {
-	Membership {
-		workspace_id: workspace.id,
-		identity_id: person,
-		role: WorkspaceRole::Member,
-		joined_at: at(0),
-	}
-}
-
 pub fn owner() -> Access {
-	let workspace = shared_workspace();
-	Access::read(&workspace, Some(&workspace.owner_membership())).unwrap()
+	access(OWNER, TenantRole::Owner)
 }
 
 pub fn requester() -> Access {
-	let workspace = shared_workspace();
-	Access::read(&workspace, Some(&member_of(&workspace, REQUESTER))).unwrap()
+	access(REQUESTER, TenantRole::Member)
+}
+
+/// A Member who has nothing to do with the Task.
+pub fn bystander() -> Access {
+	access(id(0xA3), TenantRole::Member)
 }
 
 pub fn agent(name: &str) -> AgentRef {

@@ -2,8 +2,12 @@ use super::*;
 use crate::jws::{Header, encode};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::ExposeSecret;
+
+pub(crate) const TENANT: TenantId = TenantId::new(Uuid::from_u128(9));
+
 pub(crate) fn run_subject() -> RunSubject {
 	RunSubject {
+		tenant_id: TENANT,
 		workspace_id: Uuid::from_u128(10),
 		task_id: Uuid::from_u128(11),
 		run_id: Uuid::from_u128(12),
@@ -22,6 +26,7 @@ fn claims() -> Claims {
 		exp: 160,
 		jti: Uuid::new_v4(),
 		kid: "kms/versions/1".into(),
+		tenant_id: TENANT,
 		workspace_id: Uuid::from_u128(10),
 		provider: "openrouter".into(),
 		credential: Uuid::new_v4(),
@@ -83,6 +88,8 @@ async fn verifies_and_rejects_each_claim_failure() {
 		(5, Failure::Workspace),
 		(6, Failure::Credential),
 		(7, Failure::ClaimViolation),
+		(8, Failure::Tenant),
+		(9, Failure::Tenant),
 	] {
 		let mut value = claims();
 		match change {
@@ -99,6 +106,8 @@ async fn verifies_and_rejects_each_claim_failure() {
 			}
 			6 => value.version = "latest".into(),
 			7 => value.iat = 101,
+			8 => value.tenant_id = Uuid::nil().into(),
+			9 => value.tenant_id = Uuid::from_u128(8).into(),
 			_ => unreachable!(),
 		}
 		let token = mint(&value, &signer).await.unwrap();
@@ -396,12 +405,19 @@ fn a_public_key_pem_yields_its_raw_bytes_and_nothing_else_does() {
 }
 
 #[tokio::test]
-async fn a_run_grant_requires_its_workspace_task_and_positive_generation() {
+async fn a_run_grant_requires_its_tenant_workspace_task_and_positive_generation() {
 	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
 	let mut keys = PublicKeys::default();
 	keys.insert(signer.kid().into(), signer.public_key());
 	let original = run_subject();
 	for (subject, expected) in [
+		(
+			RunSubject {
+				tenant_id: Uuid::new_v4().into(),
+				..original
+			},
+			Failure::Tenant,
+		),
 		(
 			RunSubject {
 				workspace_id: Uuid::new_v4(),
@@ -443,17 +459,16 @@ async fn a_run_grant_requires_its_workspace_task_and_positive_generation() {
 }
 
 #[tokio::test]
-async fn the_same_resource_and_version_are_private_to_the_workspace() {
+async fn the_same_resource_and_version_are_private_to_the_tenant() {
 	let source = InMemoryKeyMaterialSource::default();
-	let workspace_id = Uuid::new_v4();
-	source.insert(workspace_id, "service".into(), "2".into(), "first".into());
-	let other = Uuid::new_v4();
+	source.insert(TENANT, "service".into(), "2".into(), "first".into());
+	let other = TenantId::new(Uuid::new_v4());
 	assert!(matches!(
 		source.access(other, "service", "2").await,
 		Err(KeyMaterialError::Unavailable)
 	));
 	source.insert(other, "service".into(), "2".into(), "second".into());
-	for (id, expected) in [(workspace_id, "first"), (other, "second")] {
+	for (id, expected) in [(TENANT, "first"), (other, "second")] {
 		let secret = source.access(id, "service", "2").await.unwrap();
 		assert_eq!(secret.expose_secret(), expected);
 	}

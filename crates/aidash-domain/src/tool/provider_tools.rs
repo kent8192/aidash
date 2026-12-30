@@ -718,7 +718,7 @@ pub fn warning_acknowledgment(id: &str, version: &str) -> Option<String> {
 	if !warning_reference(id, version) {
 		return None;
 	}
-	let mut text = "OpenRouter executes this tool outside Aidash's Execution Pod, gVisor sandbox and Egress gateway. Aidash sandbox protections and the restriction on access to Workspace Secrets do not apply there. Aidash does not provision Workspace Secrets to it. Outputs are not Research evidence. The Agent Binding fixes spending caps; provider activity and billed usage are recorded.".to_owned();
+	let mut text = "OpenRouter executes this tool outside Aidash's Execution Pod, gVisor sandbox and Egress gateway. Aidash sandbox protections and the restriction on access to Tenant secrets do not apply there. Aidash does not provision Tenant secrets to it. Outputs are not Research evidence. The Agent Binding fixes spending caps; provider activity and billed usage are recorded.".to_owned();
 	if id.ends_with("advisor") || id.ends_with("subagent") {
 		text.push_str(" The child model runs at the provider. Only the pinned model and completion budget apply; subagent function inheritance and nested tools are disabled.");
 	}

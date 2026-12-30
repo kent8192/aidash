@@ -1,8 +1,9 @@
 //! The tools an Agent can call: Aidash's own by name, and those outside Aidash by how they are
 //! reached, with what each declares about repeating a call.
-use crate::consent::ConnectionScope;
-use crate::ids::{ConnectionId, WorkspaceId};
+use crate::consent::{ConnectionScope, WorkspaceConnection};
+use crate::ids::ConnectionId;
 use crate::text::text_enum;
+use crate::workspace::Workspace;
 use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,7 @@ pub use refusal::{AdmissionRefusal, ReceiptRefusal};
 
 text_enum! {
 	/// What a saved definition says about repeating a call. A person saved it, so this is the
-	/// Workspace's word about the service and never the service's own.
+	/// Tenant's word about the service and never the service's own.
 	pub enum Replay {
 		ReadOnly => "read_only",
 		Idempotent => "idempotent",
@@ -56,7 +57,7 @@ impl Replay {
 }
 
 /// How a tool that is not Aidash's own is reached. It names no account and no secret: those belong
-/// to the Workspace Connection a call goes through.
+/// to the Connection a call goes through.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "transport", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToolConfig {
@@ -124,27 +125,27 @@ impl ToolConfig {
 	}
 }
 
-/// The Connection a call goes through: the `named` one, or the only one that covers the call.
-/// Aidash never picks one account of several (ADR 0286).
+/// The Connection a call goes through: the `named` one, or the only one that covers the call. One
+/// that `workspace` may not use is not there for it. Aidash never picks one account of several
+/// (ADR 0286).
 pub fn connection_for<'a>(
-	workspace: WorkspaceId,
+	workspace: &Workspace,
 	named: Option<ConnectionId>,
 	connections: &'a [ConnectionScope],
 	destination: &str,
 	operation: &str,
-) -> std::result::Result<&'a ConnectionScope, OutsideRefusal> {
-	let mut fitting = connections.iter().filter(|connection| {
-		connection.workspace_id == workspace
-			&& match named {
+) -> std::result::Result<WorkspaceConnection<'a>, OutsideRefusal> {
+	let mut fitting = connections
+		.iter()
+		.filter_map(|connection| connection.for_workspace(workspace).ok())
+		.filter(|connection| {
+			let scope = connection.scope();
+			match named {
 				// Whether it may carry the call is for consent to say, with its own reason.
-				Some(id) => connection.connection_id == id,
-				None => {
-					connection.revoked_at.is_none()
-						&& connection.destinations.contains(destination)
-						&& connection.operations.contains(operation)
-				}
+				Some(id) => scope.connection_id == id,
+				None => scope.allows(operation, destination).is_ok(),
 			}
-	});
+		});
 	match (fitting.next(), fitting.next()) {
 		(Some(connection), None) => Ok(connection),
 		(None, _) => Err(OutsideRefusal::ConnectionRequired {

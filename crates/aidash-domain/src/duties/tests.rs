@@ -1,12 +1,13 @@
 use super::*;
-use crate::consent::{AdvanceConsent, AdvanceGrant};
+use crate::consent::{AdvanceConsent, AdvanceGrant, ConnectionScope};
 use crate::external_operations::{
 	Cover, DispatchChecks, ExternalOperation, NewOperation, OperationState, Payload,
 };
 use crate::ids::TaskId;
 use crate::refusal::WorkRefusal;
-use crate::task::{AgentRef, Leave, RunKind, RunPhase};
-use crate::workspace::{Workspace, WorkspaceKind, WorkspaceRole, WorkspaceSlug};
+use crate::task::{AgentRef, Leave, RunKind, RunPhase, WaitReason};
+use crate::tenant::{TenantKind, TenantRole, fixtures};
+use crate::workspace::Workspace;
 use chrono::Duration;
 use serde_json::json;
 
@@ -14,25 +15,18 @@ fn at(seconds: i64) -> DateTime<Utc> {
 	DateTime::UNIX_EPOCH + Duration::seconds(seconds)
 }
 
-fn members() -> (Workspace, Membership, Access, Access) {
-	let ws = Workspace::new(
-		Uuid::from_u128(1).into(),
-		WorkspaceKind::Shared,
-		Uuid::from_u128(2).into(),
-		WorkspaceSlug::parse("team").unwrap(),
-		"Team",
-		at(0),
-	)
-	.unwrap();
-	let member = Membership {
-		workspace_id: ws.id,
-		identity_id: Uuid::from_u128(3).into(),
-		role: WorkspaceRole::Member,
-		joined_at: at(0),
-	};
-	let requester = Access::read(&ws, Some(&member)).unwrap();
-	let owner = Access::read(&ws, Some(&ws.owner_membership())).unwrap();
-	(ws, member, owner, requester)
+/// An Open Workspace, with the access of its Tenant's Owner and of a Member.
+fn members() -> (Workspace, Access, Access) {
+	let tenant = fixtures::tenant(9, TenantKind::Shared, fixtures::person(2));
+	let workspace = fixtures::workspace(1, &tenant);
+	let enter = |tenant| Access::read(&workspace, tenant, None).unwrap();
+	let owner = enter(fixtures::owner_of(&tenant));
+	let requester = enter(fixtures::access(
+		&tenant,
+		fixtures::person(3),
+		TenantRole::Member,
+	));
+	(workspace, owner, requester)
 }
 
 fn definition() -> Definition {
@@ -131,7 +125,7 @@ fn participant(task: &Task) -> (TaskRun, RunAuthority) {
 
 #[test]
 fn only_a_live_participant_can_revise_a_draft_and_only_before_review() {
-	let (_, _, owner, requester) = members();
+	let (_, owner, requester) = members();
 	let duty = enabled(requester, definition());
 	let mut history = vec![];
 	record(&duty, &mut history, 1, "start", None);
@@ -179,7 +173,7 @@ fn only_a_live_participant_can_revise_a_draft_and_only_before_review() {
 
 #[test]
 fn a_retry_holds_later_events_until_the_first_is_resolved() {
-	let (_, _, _, requester) = members();
+	let (_, _, requester) = members();
 	let duty = enabled(requester, definition());
 	let mut history = vec![];
 	record(&duty, &mut history, 1, "first", None);
@@ -206,7 +200,7 @@ fn a_retry_holds_later_events_until_the_first_is_resolved() {
 
 #[test]
 fn duty_duplicate_event_wait_resume_once_and_busy_ordered_delivery() {
-	let (_, _, _, requester) = members();
+	let (_, _, requester) = members();
 	let duty = enabled(requester, definition());
 	let mut history = Vec::new();
 	record(&duty, &mut history, 1, "start", None);
@@ -221,7 +215,12 @@ fn duty_duplicate_event_wait_resume_once_and_busy_ordered_delivery() {
 	assert_eq!(data["payload"], history[0].payload);
 
 	let (mut run, authority) = participant(&started.task);
-	run.leave(&authority, Leave::ForOperation, at(12)).unwrap();
+	run.leave(
+		&authority,
+		Leave::Wait(WaitReason::ExternalOperation),
+		at(12),
+	)
+	.unwrap();
 	record(&duty, &mut history, 13, "first", Some("same"));
 	record(&duty, &mut history, 14, "second", Some("same"));
 	record(&duty, &mut history, 15, "answer", None);
@@ -291,7 +290,7 @@ fn duty_duplicate_event_wait_resume_once_and_busy_ordered_delivery() {
 
 #[test]
 fn duty_explicit_state_coalescing_preserves_history() {
-	let (_, _, _, requester) = members();
+	let (_, _, requester) = members();
 	let duty = enabled(
 		requester,
 		Definition {
@@ -330,9 +329,10 @@ fn duty_explicit_state_coalescing_preserves_history() {
 	}
 }
 
-fn connection(workspace_id: WorkspaceId) -> (ConnectionScope, ExactCall) {
+fn connection(workspace: &Workspace) -> (ConnectionScope, ExactCall) {
 	let scope = ConnectionScope {
-		workspace_id,
+		tenant_id: workspace.tenant_id,
+		workspace_scope: Default::default(),
 		connection_id: Uuid::from_u128(6).into(),
 		destinations: ["api.example.org".into()].into(),
 		operations: ["post".into(), "read".into()].into(),
@@ -351,14 +351,15 @@ fn connection(workspace_id: WorkspaceId) -> (ConnectionScope, ExactCall) {
 
 #[test]
 fn duty_requester_removal_and_advance_consent_expiry_recheck() {
-	let (workspace, member, owner, requester) = members();
+	let (workspace, owner, requester) = members();
 	let mut duty = enabled(requester, definition());
 	let mut history = vec![];
 	record(&duty, &mut history, 1, "first", None);
 	record(&duty, &mut history, 2, "second", None);
 	let task = start(&duty, &mut history, requester, 10).task;
 	let (run, authority) = participant(&task);
-	let (scope, call) = connection(workspace.id);
+	let (scope, call) = connection(&workspace);
+	let connection = scope.for_workspace(&workspace).unwrap();
 	let grant = AdvanceGrant {
 		connection_id: scope.connection_id,
 		destination: call.destination.clone(),
@@ -367,12 +368,10 @@ fn duty_requester_removal_and_advance_consent_expiry_recheck() {
 		expires_at: at(20),
 	};
 	let consent_id = Uuid::from_u128(50).into();
-	assert!(
-		AdvanceConsent::grant(consent_id, duty.id, requester, &scope, grant.clone(), at(1))
-			.unwrap_err()
-			.is_forbidden()
-	);
-	let consent = AdvanceConsent::grant(consent_id, duty.id, owner, &scope, grant, at(1)).unwrap();
+	let granted =
+		|by| AdvanceConsent::grant(consent_id, duty.id, by, connection, grant.clone(), at(1));
+	assert!(granted(requester).unwrap_err().is_forbidden());
+	let consent = granted(owner).unwrap();
 	let mut operation = ExternalOperation::reserve(
 		NewOperation {
 			id: Uuid::from_u128(55).into(),
@@ -385,7 +384,7 @@ fn duty_requester_removal_and_advance_consent_expiry_recheck() {
 			claim: None,
 			attempt_id: None,
 		},
-		&scope,
+		connection,
 		&run,
 		&authority,
 		at(12),
@@ -395,7 +394,7 @@ fn duty_requester_removal_and_advance_consent_expiry_recheck() {
 		.consented(
 			Cover::Advance {
 				consent: &consent,
-				workspace: &workspace,
+				granter: Some(owner),
 				execution: duty.execution(&history[0], &task, requester),
 			},
 			at(13),
@@ -407,10 +406,10 @@ fn duty_requester_removal_and_advance_consent_expiry_recheck() {
 				dispatcher: &run,
 				authority: &authority,
 				claim: None,
-				scope: &scope,
+				connection,
 				cover: Some(Cover::Advance {
 					consent: &consent,
-					workspace: &workspace,
+					granter: Some(owner),
 					execution: duty.execution(event, &task, by),
 				}),
 			},
@@ -430,7 +429,8 @@ fn duty_requester_removal_and_advance_consent_expiry_recheck() {
 			.work_refusal(),
 		Some(&WorkRefusal::Consent(ConsentRefusal::OtherCall))
 	);
-	assert!(duty.requester_removed(&member, at(16)));
+	assert!(!duty.requester_removed(workspace.id, owner.identity_id(), at(16)));
+	assert!(duty.requester_removed(workspace.id, requester.identity_id(), at(16)));
 	assert_eq!(duty.status, DutyStatus::Stopped);
 	assert_eq!(duty.requester_identity_id, None);
 	assert!(send(&mut operation, &duty, &history[0], requester, 17).is_err());
@@ -461,8 +461,8 @@ fn duty_requester_removal_and_advance_consent_expiry_recheck() {
 
 #[test]
 fn the_requester_reviews_the_exact_poll_and_the_owner_can_stop_it() {
-	let (ws, _, owner, requester) = members();
-	let (mut scope, mut call) = connection(ws.id);
+	let (workspace, owner, requester) = members();
+	let (mut scope, mut call) = connection(&workspace);
 	call.operation = "read".into();
 	let review = Definition {
 		trigger: Trigger::Poll(Watcher {
@@ -493,7 +493,8 @@ fn the_requester_reviews_the_exact_poll_and_the_owner_can_stop_it() {
 	assert_eq!(duty.next_due_at, None);
 	duty.enable(requester, &review, at(2)).unwrap();
 	let poll = |duty: &Duty, scope: &ConnectionScope, effect| {
-		duty.poll(requester, scope, &call, effect, json!(5), at(3))
+		let connection = scope.for_workspace(&workspace).unwrap();
+		duty.poll(requester, connection, &call, effect, json!(5), at(3))
 	};
 	let scheduled = poll(&duty, &scope, CallEffect::KnownRead).unwrap();
 	assert_eq!(scheduled.input, json!({"cursor":5}));
@@ -514,7 +515,7 @@ fn the_requester_reviews_the_exact_poll_and_the_owner_can_stop_it() {
 
 #[test]
 fn a_filter_decides_only_about_its_own_event_and_cannot_choose_work() {
-	let (_, _, _, requester) = members();
+	let (_, _, requester) = members();
 	let duty = enabled(
 		requester,
 		Definition {

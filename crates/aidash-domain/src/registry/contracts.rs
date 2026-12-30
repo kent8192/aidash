@@ -11,8 +11,8 @@ pub struct Package {
 	pub permissions: Vec<String>,
 	#[serde(default)]
 	pub dependencies: Vec<EntityRef>,
-	/// The Workspace Secrets the package's tool names, which whoever installs it
-	/// fills from their own Workspace (ADR 0051). Empty for most packages.
+	/// The Tenant secrets the package's tool names, which whoever installs it
+	/// fills from their own Tenant (ADR 0051). Empty for most packages.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub secrets: Vec<String>,
 }

@@ -1,6 +1,7 @@
 use super::script::fixtures::script;
 use super::*;
-use crate::ids::WorkspaceId;
+use crate::consent::ConnectionWorkspaceScope;
+use crate::tenant::{TenantKind, fixtures};
 use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -58,10 +59,17 @@ fn a_script_definition_keeps_its_transport_beside_its_own_fields() {
 	);
 }
 
+/// The Workspace that calls: number 1 of Tenant 7.
+fn caller() -> Workspace {
+	let tenant = fixtures::tenant(7, TenantKind::Shared, fixtures::person(1));
+	fixtures::workspace(1, &tenant)
+}
+
 fn connection(id: u128, operations: &[&str]) -> ConnectionScope {
 	ConnectionScope {
 		connection_id: ConnectionId::new(Uuid::from_u128(id)),
-		workspace_id: WorkspaceId::new(Uuid::from_u128(1)),
+		tenant_id: caller().tenant_id,
+		workspace_scope: ConnectionWorkspaceScope::AllWorkspaces,
 		destinations: ["api.example.invalid".to_owned()].into(),
 		operations: operations.iter().map(|&name| name.to_owned()).collect(),
 		revoked_at: None,
@@ -74,13 +82,13 @@ fn chosen(
 ) -> std::result::Result<Uuid, OutsideRefusal> {
 	let named = named.map(|id| ConnectionId::new(Uuid::from_u128(id)));
 	connection_for(
-		WorkspaceId::new(Uuid::from_u128(1)),
+		&caller(),
 		named,
 		connections,
 		"api.example.invalid",
 		"invoke",
 	)
-	.map(|connection| connection.connection_id.get())
+	.map(|connection| connection.scope().connection_id.get())
 }
 
 #[rstest]
@@ -110,9 +118,26 @@ fn a_call_without_a_usable_connection_says_that_one_is_needed() {
 		resource: Some("api.example.invalid".into()),
 	});
 
-	let mut foreign = connection(2, &["invoke"]);
-	foreign.workspace_id = WorkspaceId::new(Uuid::from_u128(9));
+	let foreign = ConnectionScope {
+		tenant_id: Uuid::from_u128(9).into(),
+		..connection(2, &["invoke"])
+	};
+	let of_a_sibling = ConnectionScope {
+		workspace_scope: ConnectionWorkspaceScope::SelectedWorkspaces(
+			[Uuid::from_u128(2).into()].into(),
+		),
+		..connection(3, &["invoke"])
+	};
 	assert_eq!(chosen(Some(2), &[foreign]), required);
+	assert_eq!(
+		chosen(Some(3), std::slice::from_ref(&of_a_sibling)),
+		required
+	);
+	// One that this Workspace may not use does not make the choice ambiguous either.
+	assert_eq!(
+		chosen(None, &[of_a_sibling, connection(2, &["invoke"])]),
+		Ok(Uuid::from_u128(2))
+	);
 	assert_eq!(chosen(None, &[]), required);
 	assert_eq!(chosen(None, &[revoked]), required);
 	assert_eq!(chosen(Some(9), &[connection(2, &["invoke"])]), required);

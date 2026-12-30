@@ -35,7 +35,7 @@ text_enum! {
 		Running => "running",
 		/// Holds no Slot until a person answers.
 		WaitingForHuman => "waiting_for_human",
-		/// Holds no Slot until an external operation or a timer resolves.
+		/// Holds no Slot until Aidash sees that it can go on. [`WaitReason`] says what is missing.
 		WaitingForOperation => "waiting_for_operation",
 		/// Left the Task by itself or was reclaimed. What it published stays.
 		Retired => "retired",
@@ -43,6 +43,28 @@ text_enum! {
 		Completed => "completed",
 		Stopped => "stopped",
 		Failed => "failed",
+	}
+
+	/// What a waiting Run needs before it can go on.
+	pub enum WaitReason {
+		/// An answer to the question it asked.
+		HumanQuestion => "human_question",
+		/// The outcome of an external operation, or an event it subscribed to.
+		ExternalOperation => "external_operation",
+		/// Somebody's consent to an external operation.
+		Consent => "consent",
+		/// Room in a Budget.
+		Budget => "budget",
+	}
+}
+
+impl WaitReason {
+	/// Only an answer goes to the Run itself. The rest is decided or arrives elsewhere.
+	fn phase(self) -> RunPhase {
+		match self {
+			Self::HumanQuestion => RunPhase::WaitingForHuman,
+			Self::ExternalOperation | Self::Consent | Self::Budget => RunPhase::WaitingForOperation,
+		}
 	}
 }
 
@@ -110,6 +132,8 @@ pub struct TaskRun {
 	/// Whether an Agent made this definition for this Task alone.
 	pub is_task_local_specialist: bool,
 	pub phase: RunPhase,
+	/// Set exactly while the Run waits.
+	pub wait_reason: Option<WaitReason>,
 	/// Raised by each lease. Fences every write and every use of the network.
 	pub execution_generation: ExecutionGeneration,
 	pub lease_holder_worker_id: Option<String>,
@@ -149,6 +173,7 @@ impl TaskRun {
 			agent_version: agent.agent_version,
 			is_task_local_specialist: false,
 			phase: RunPhase::Ready,
+			wait_reason: None,
 			execution_generation: ExecutionGeneration::FIRST,
 			lease_holder_worker_id: None,
 			lease_expires_at: None,
@@ -205,6 +230,7 @@ impl TaskRun {
 		}
 		self.execution_generation = self.execution_generation.next()?;
 		self.phase = RunPhase::Running;
+		self.wait_reason = None;
 		self.lease_holder_worker_id = Some(worker.to_owned());
 		self.lease_expires_at = Some(now + lease);
 		Ok(self.authority())
@@ -274,8 +300,8 @@ impl TaskRun {
 		Ok(())
 	}
 
-	/// The holder gives the Slot back and leaves the Run in `next`. Work Claims it holds are
-	/// released apart ([`crate::work_claims`]), and a pending external operation outlives it.
+	/// The holder gives the Slot back and lets go of the Run as `next` says. Work Claims it holds
+	/// are released apart ([`crate::work_claims`]), and a pending external operation outlives it.
 	pub fn leave(
 		&mut self,
 		authority: &RunAuthority,
@@ -285,14 +311,16 @@ impl TaskRun {
 		self.admits(authority, now)?;
 		self.last_progress_at = now;
 		self.stall_warned_at = None;
-		self.settle_in(match next {
-			Leave::Yield => RunPhase::Ready,
-			Leave::ForHuman => RunPhase::WaitingForHuman,
-			Leave::ForOperation => RunPhase::WaitingForOperation,
-			Leave::Retire => RunPhase::Retired,
-			Leave::Done => RunPhase::Completed,
-			Leave::Failed => RunPhase::Failed,
-		});
+		match next {
+			Leave::Yield => self.settle_in(RunPhase::Ready),
+			Leave::Wait(reason) => {
+				self.settle_in(reason.phase());
+				self.wait_reason = Some(reason);
+			}
+			Leave::Retire => self.settle_in(RunPhase::Retired),
+			Leave::Done => self.settle_in(RunPhase::Completed),
+			Leave::Failed => self.settle_in(RunPhase::Failed),
+		}
 		Ok(())
 	}
 
@@ -301,6 +329,7 @@ impl TaskRun {
 		match self.phase {
 			RunPhase::WaitingForHuman | RunPhase::WaitingForOperation => {
 				self.phase = RunPhase::Ready;
+				self.wait_reason = None;
 				self.last_progress_at = now;
 				Ok(())
 			}
@@ -352,6 +381,7 @@ impl TaskRun {
 
 	fn settle_in(&mut self, phase: RunPhase) {
 		self.phase = phase;
+		self.wait_reason = None;
 		if phase.has_ended() {
 			// The host reclaims the private volume and every archive under this Run's key.
 			self.scratch_checkpoint_id = None;
@@ -366,8 +396,8 @@ impl TaskRun {
 pub enum Leave {
 	/// More steps to take; another Run may have the Slot first.
 	Yield,
-	ForHuman,
-	ForOperation,
+	/// Nothing to do until what the reason names is there.
+	Wait(WaitReason),
 	/// The Agent has nothing more to add, or its context is full and it has handed over.
 	Retire,
 	/// A Goal judge or a Dreaming Run finished what it was started for.

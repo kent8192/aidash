@@ -2,12 +2,13 @@
 //! grant and the pure rules of OpenAI's plan-usage contract. Plan Tokens never
 //! appear here; they stay in the Secret Store.
 //!
-//! A plan serves only its person's Personal Workspace. A Shared Workspace whose
-//! own credentials fail never falls back to it (ADR 0282).
-use crate::ids::{IdentityId, WorkspaceId};
+//! A plan serves every Workspace of its person's Personal Tenant. A Shared
+//! Tenant whose own Connections fail never falls back to it (ADR 0282).
+use crate::ids::{IdentityId, TenantId};
 use crate::provider_credentials::Provider;
-use crate::workspace::{Workspace, WorkspaceKind};
-use crate::{Error, Result};
+use crate::tenant::Tenant;
+use crate::workspace::Workspace;
+use crate::{Error, ForbiddenReason, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -48,7 +49,7 @@ pub fn refresh_lifetime() -> Duration {
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "PlanConnectionState")]
 pub enum State {
-	/// Usable by Runs of the owner's Personal Workspace.
+	/// Usable by Runs of the owner's Personal Tenant.
 	Active,
 	/// A refresh was rejected, or OpenAI confirmed that the grant ended. The
 	/// owner must connect again; the Plan Tokens are already discarded.
@@ -61,7 +62,7 @@ pub enum State {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanConnection {
 	pub id: Uuid,
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
 	pub owner_identity_id: IdentityId,
 	pub provider: Provider,
 	/// OpenAI's issued client ID, bound to one ChatGPT account and thread.
@@ -84,28 +85,37 @@ pub struct PlanConnection {
 	pub revision: i64,
 }
 /// The right to use one person's ChatGPT plan. Only [`Scope::of`] makes one, and it has no
-/// deserializer, so no call can use a plan from a Shared Workspace or for somebody else.
+/// deserializer, so no call can use a plan from a Shared Tenant or for somebody else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scope {
-	workspace_id: WorkspaceId,
+	tenant_id: TenantId,
 	owner_identity_id: IdentityId,
 }
 impl Scope {
-	/// The scope of `person`'s plan in `workspace`, or why there is none.
-	pub fn of(workspace: &Workspace, person: IdentityId) -> std::result::Result<Self, Failure> {
-		if workspace.kind != WorkspaceKind::Personal || workspace.owner_identity_id != person {
-			return Err(Failure::PersonalWorkspaceOnly);
+	/// The scope of `person`'s plan: their Personal Tenant and nothing else.
+	pub fn of(tenant: &Tenant, person: IdentityId) -> Result<Self> {
+		tenant.require_personal_account()?;
+		if tenant.owner_identity_id != person {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		Ok(Self {
-			workspace_id: workspace.id,
+			tenant_id: tenant.id,
 			owner_identity_id: person,
 		})
 	}
-	pub fn workspace_id(self) -> WorkspaceId {
-		self.workspace_id
+	pub fn tenant_id(self) -> TenantId {
+		self.tenant_id
 	}
 	pub fn owner_identity_id(self) -> IdentityId {
 		self.owner_identity_id
+	}
+	/// Whether the plan may pay for a Run in `workspace`: any one of the Tenant.
+	pub fn require_workspace(self, workspace: &Workspace) -> Result<()> {
+		if workspace.tenant_id == self.tenant_id {
+			Ok(())
+		} else {
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		}
 	}
 }
 /// What a Run's admission pinned: one connection to one ChatGPT account. A pin never follows a
@@ -140,9 +150,7 @@ impl PlanConnection {
 		scope: Scope,
 		now: DateTime<Utc>,
 	) -> std::result::Result<&str, Failure> {
-		if (scope.workspace_id, scope.owner_identity_id)
-			!= (self.workspace_id, self.owner_identity_id)
-		{
+		if (scope.tenant_id, scope.owner_identity_id) != (self.tenant_id, self.owner_identity_id) {
 			return Err(Failure::NotConnected);
 		}
 		match self.state {
@@ -211,13 +219,13 @@ pub enum Failure {
 	#[error(transparent)]
 	Unavailable(#[from] Unavailable),
 	#[error(
-		"this Personal Workspace has no usable ChatGPT Plan Connection; connect your ChatGPT plan in its settings"
+		"this Personal Tenant has no usable ChatGPT Plan Connection; connect your ChatGPT plan in its settings"
 	)]
 	NotConnected,
-	#[error("a ChatGPT plan serves only its owner's Personal Workspace")]
-	PersonalWorkspaceOnly,
+	#[error("a ChatGPT plan serves only its owner's Personal Tenant")]
+	PersonalTenantOnly,
 	#[error(
-		"the ChatGPT Plan Connection needs reconnection; reconnect your ChatGPT plan in the Personal Workspace's settings"
+		"the ChatGPT Plan Connection needs reconnection; reconnect your ChatGPT plan in the Personal Tenant's settings"
 	)]
 	NeedsReconnection,
 	#[error("the ChatGPT plan or thread is not eligible for use in Aidash")]

@@ -1,4 +1,4 @@
-//! Identities and fences that every Workspace-owned record shares.
+//! Identities and fences that the records of Tenants and Workspaces share.
 //!
 //! An id names one record and is never reused. An ordinal orders the holders or
 //! editions of one thing: only the newest may act, so a write or a request that
@@ -66,9 +66,11 @@ macro_rules! ids {
 }
 
 ids! {
-	/// A person who can sign in. The only id here that belongs to no Workspace.
+	/// A person who can sign in. The only id here that belongs to no Tenant.
 	IdentityId;
-	/// The boundary of every record below (ADR 0281).
+	/// What owns a Tenant Registry, its Workspaces and the money behind both (ADR 0281).
+	TenantId;
+	/// The boundary of Tasks, files and Memory inside a Tenant (ADR 0281).
 	WorkspaceId;
 	InvitationId;
 	TaskId;
@@ -88,11 +90,13 @@ ids! {
 	/// One paid model dispatch: its reservation, its receipt and its settlement.
 	AttemptId;
 	NoteId;
-	/// One pinned copy of a Plugin in a Workspace (ADR 0286).
+	/// One pinned copy of a Plugin in a Tenant Registry (ADR 0286).
 	PluginId;
 	DutyId;
 	DutyEventId;
 	NoticeId;
+	/// One entry in the activity of a Run (ADR 0288).
+	ActivityId;
 }
 
 macro_rules! ordinals {

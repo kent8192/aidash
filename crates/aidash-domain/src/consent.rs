@@ -1,24 +1,25 @@
 //! Consent to one exact external action, and when it is needed (ADR 0286).
 //!
-//! The Owner configures what a Connection may reach. Inside that, a known read passes, and anything
-//! that changes the outside, discloses private data for the first time or might do either waits for
-//! the Requester or the Owner. Outside it, nobody's consent helps.
+//! An Administrator configures what a Connection may reach, and from which Workspaces. Inside that,
+//! a known read passes, and anything that changes the outside, discloses private data for the first
+//! time or might do either waits for the Requester, or an Owner or Administrator who is in the
+//! Workspace. Outside it, nobody's consent helps.
 use crate::external_operations::ExternalOperation;
 use crate::ids::{
-	ConnectionId, ConsentId, DutyId, IdentityId, OperationId, RunId, TaskId, WorkspaceId,
+	ConnectionId, ConsentId, DutyId, IdentityId, OperationId, RunId, TaskId, TenantId, WorkspaceId,
 };
 use crate::registry::digest;
 use crate::task::Task;
 use crate::text::{refusals, text_enum};
 use crate::workspace::{Access, Workspace};
-use crate::{Error, Result};
+use crate::{Error, ForbiddenReason, Result};
 use chrono::{DateTime, Duration, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-/// The longest an advance consent lasts before its Owner grants it again.
+/// The longest an advance consent lasts before somebody grants it again.
 pub const MAX_ADVANCE_CONSENT: Duration = Duration::days(365);
 
 refusals! {
@@ -30,7 +31,7 @@ refusals! {
 		),
 		ConnectionRevoked => (
 			"connection_revoked", FailsAgain,
-			"The Owner revoked this Connection."
+			"An Administrator revoked this Connection."
 		),
 		Undecided => ("consent_pending", MaySucceed, "Nobody has decided about this call yet."),
 		Denied => ("consent_denied", FailsAgain, "A person denied this call."),
@@ -41,7 +42,7 @@ refusals! {
 		),
 		DeciderLeft => (
 			"consent_decider_left", FailsAgain,
-			"Whoever gave the consent is no longer the Requester or the Owner here."
+			"Whoever gave the consent may no longer answer for this Task."
 		),
 		AdvanceEnded => (
 			"advance_consent_ended", FailsAgain,
@@ -92,28 +93,91 @@ impl ExactCall {
 	}
 }
 
-/// What the Owner allows one Connection to be used for.
+/// Which Workspaces of its Tenant may use a Connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "workspace_ids")]
+pub enum ConnectionWorkspaceScope {
+	/// Each of them, with those made later.
+	#[default]
+	#[serde(rename = "all")]
+	AllWorkspaces,
+	#[serde(rename = "selected")]
+	SelectedWorkspaces(BTreeSet<WorkspaceId>),
+}
+
+impl ConnectionWorkspaceScope {
+	pub fn permits(&self, workspace: WorkspaceId) -> bool {
+		match self {
+			Self::AllWorkspaces => true,
+			Self::SelectedWorkspaces(selected) => selected.contains(&workspace),
+		}
+	}
+}
+
+/// What an Administrator allows one Connection to be used for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionScope {
 	pub connection_id: ConnectionId,
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
+	#[serde(default)]
+	pub workspace_scope: ConnectionWorkspaceScope,
 	/// Host names. The Egress gateway enforces the same list on every byte.
 	pub destinations: BTreeSet<String>,
 	pub operations: BTreeSet<String>,
 	pub revoked_at: Option<DateTime<Utc>>,
 }
 
+/// A Connection as one Workspace may use it. Only [`ConnectionScope::for_workspace`] makes one, so
+/// no call can leave through a Connection that its Workspace may not use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceConnection<'a> {
+	workspace_id: WorkspaceId,
+	scope: &'a ConnectionScope,
+}
+
+impl<'a> WorkspaceConnection<'a> {
+	pub fn workspace_id(self) -> WorkspaceId {
+		self.workspace_id
+	}
+
+	pub fn scope(self) -> &'a ConnectionScope {
+		self.scope
+	}
+}
+
 impl ConnectionScope {
-	/// Checked again when the call leaves, not only when it is asked for.
-	pub fn covers(&self, call: &ExactCall) -> std::result::Result<(), ConsentRefusal> {
+	/// The Connection for `workspace`, if it is of the same Tenant and the Connection permits it.
+	/// Read it again for each call: an Administrator can take the Workspace off the list.
+	pub fn for_workspace(&self, workspace: &Workspace) -> Result<WorkspaceConnection<'_>> {
+		if self.tenant_id != workspace.tenant_id || !self.workspace_scope.permits(workspace.id) {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		Ok(WorkspaceConnection {
+			workspace_id: workspace.id,
+			scope: self,
+		})
+	}
+
+	/// Whether its credential may go to `destination` for `operation` now.
+	pub fn allows(
+		&self,
+		operation: &str,
+		destination: &str,
+	) -> std::result::Result<(), ConsentRefusal> {
 		if self.revoked_at.is_some() {
 			return Err(ConsentRefusal::ConnectionRevoked);
 		}
-		if self.connection_id != call.connection_id
-			|| !self.operations.contains(&call.operation)
-			|| !self.destinations.contains(&call.destination)
-		{
+		if !self.operations.contains(operation) || !self.destinations.contains(destination) {
+			return Err(ConsentRefusal::OutsideScope);
+		}
+		Ok(())
+	}
+
+	/// Checked again when the call leaves, not only when it is asked for.
+	pub fn covers(&self, call: &ExactCall) -> std::result::Result<(), ConsentRefusal> {
+		self.allows(&call.operation, &call.destination)?;
+		if self.connection_id != call.connection_id {
 			return Err(ConsentRefusal::OutsideScope);
 		}
 		Ok(())
@@ -135,17 +199,17 @@ pub enum CallEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
 	Allow,
-	/// Ask the Requester or the Owner about this exact call.
+	/// Ask the Requester or an Administrator about this exact call.
 	Ask,
 }
 
 /// Whether a call may leave, needs a person first, or is refused whatever anyone says.
 pub fn decide(
-	scope: &ConnectionScope,
+	connection: WorkspaceConnection<'_>,
 	call: &ExactCall,
 	effect: CallEffect,
 ) -> std::result::Result<Decision, ConsentRefusal> {
-	scope.covers(call)?;
+	connection.scope().covers(call)?;
 	Ok(match effect {
 		CallEffect::KnownRead => Decision::Allow,
 		CallEffect::Discloses | CallEffect::Changes | CallEffect::Uncertain => Decision::Ask,
@@ -207,7 +271,7 @@ impl Consent {
 		if task.id != self.task_id {
 			return Err(Error::Invalid("the consent is about another Task".into()));
 		}
-		by.require_requester_or_owner(task.requester_identity_id)?;
+		by.require_requester_or_administrator(task.requester_identity_id)?;
 		if *shown != self.call {
 			return Err(ConsentRefusal::OtherCall.into());
 		}
@@ -249,7 +313,7 @@ impl Consent {
 			Some(access.identity_id()) == self.decided_by
 				&& access.within(self.workspace_id).is_ok()
 				&& access
-					.require_requester_or_owner(task.requester_identity_id)
+					.require_requester_or_administrator(task.requester_identity_id)
 					.is_ok()
 		});
 		if still_answers {
@@ -273,7 +337,7 @@ impl Consent {
 	}
 }
 
-/// The Owner's consent, given in advance, to what one Duty does each time (ADR 0287).
+/// An Administrator's consent, given in advance, to what one Duty does each time (ADR 0287).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AdvanceConsent {
 	pub id: ConsentId,
@@ -288,7 +352,7 @@ pub struct AdvanceConsent {
 	pub revoked_at: Option<DateTime<Utc>>,
 }
 
-/// What the Owner grants.
+/// What an Administrator grants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdvanceGrant {
@@ -304,11 +368,11 @@ impl AdvanceConsent {
 		id: ConsentId,
 		duty_id: DutyId,
 		by: Access,
-		scope: &ConnectionScope,
+		connection: WorkspaceConnection<'_>,
 		grant: AdvanceGrant,
 		now: DateTime<Utc>,
 	) -> Result<Self> {
-		by.require_owner(scope.workspace_id)?;
+		by.require_administrator(connection.workspace_id())?;
 		if grant.expires_at <= now || grant.expires_at > now + MAX_ADVANCE_CONSENT {
 			return Err(Error::Invalid(
 				"an advance consent expires within a year from now".into(),
@@ -320,6 +384,7 @@ impl AdvanceConsent {
 		{
 			return Err(Error::Invalid("an advance consent names its target".into()));
 		}
+		let scope = connection.scope();
 		let is_covered = scope.revoked_at.is_none()
 			&& scope.connection_id == grant.connection_id
 			&& scope.operations.contains(&grant.operation)
@@ -329,7 +394,7 @@ impl AdvanceConsent {
 		}
 		Ok(Self {
 			id,
-			workspace_id: scope.workspace_id,
+			workspace_id: connection.workspace_id(),
 			duty_id,
 			granted_by: by.identity_id(),
 			connection_id: grant.connection_id,
@@ -342,22 +407,23 @@ impl AdvanceConsent {
 	}
 
 	/// Whether it covers a call of `duty` that leaves now. The arguments are free: they follow
-	/// from the event. A former Owner's grant ended with their ownership.
+	/// from the event. `granter` is the current access of whoever granted it: the grant ends when
+	/// they lose the role or the Workspace.
 	pub fn permits(
 		&self,
-		workspace: &Workspace,
+		granter: Option<Access>,
 		duty: DutyId,
 		call: &ExactCall,
 		now: DateTime<Utc>,
 	) -> std::result::Result<(), ConsentRefusal> {
-		if self.revoked_at.is_some()
-			|| now >= self.expires_at
-			|| self.granted_by != workspace.owner_identity_id
-		{
+		let still_stands = granter.is_some_and(|access| {
+			access.identity_id() == self.granted_by
+				&& access.require_administrator(self.workspace_id).is_ok()
+		});
+		if self.revoked_at.is_some() || now >= self.expires_at || !still_stands {
 			return Err(ConsentRefusal::AdvanceEnded);
 		}
-		let is_covered = self.workspace_id == workspace.id
-			&& self.duty_id == duty
+		let is_covered = self.duty_id == duty
 			&& self.connection_id == call.connection_id
 			&& self.operation == call.operation
 			&& self.target == call.target
@@ -370,7 +436,7 @@ impl AdvanceConsent {
 	}
 
 	pub fn revoke(&mut self, by: Access, now: DateTime<Utc>) -> Result<()> {
-		by.require_owner(self.workspace_id)?;
+		by.require_administrator(self.workspace_id)?;
 		self.revoked_at.get_or_insert(now);
 		Ok(())
 	}

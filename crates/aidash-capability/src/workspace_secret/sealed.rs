@@ -1,4 +1,4 @@
-//! Sealed Workspace Secret payloads (ADR 0096). On Cloud and Dedicated a Secret
+//! Sealed Tenant secret payloads (ADR 0096). On Cloud and Dedicated a Secret
 //! Store version holds the value together with the hosts it may be sent to, so
 //! a compromised host cannot point a stored value anywhere new.
 //!
@@ -11,9 +11,9 @@ use zeroize::Zeroizing;
 
 /// The payload version this code writes and reads.
 pub const VERSION: u32 = 1;
-/// The most hosts one Workspace Secret may record.
+/// The most hosts one Tenant secret may record.
 pub const MAX_HOSTS: usize = 16;
-/// A sealed payload larger than this is never a Workspace Secret this code wrote.
+/// A sealed payload larger than this is never a Tenant secret this code wrote.
 const MAX_SEALED_BYTES: usize = 65_536;
 
 #[derive(Serialize)]
@@ -59,7 +59,7 @@ impl Sealed {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("invalid sealed Workspace Secret payload")]
+#[error("invalid sealed Tenant secret payload")]
 pub struct SealedError;
 
 /// Seals a value with the hosts it may be sent to. Hosts are normalized,
@@ -80,7 +80,7 @@ pub fn seal(hosts: &[String], value: &str) -> Result<Zeroizing<Vec<u8>>, SealedE
 }
 
 /// Opens a payload the Secret Store returned. A payload that is not exactly a
-/// sealed Workspace Secret this code wrote is refused whole.
+/// sealed Tenant secret this code wrote is refused whole.
 pub fn open(bytes: &[u8]) -> Result<Sealed, SealedError> {
 	if bytes.is_empty() || bytes.len() > MAX_SEALED_BYTES {
 		return Err(SealedError);

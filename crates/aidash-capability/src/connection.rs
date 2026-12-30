@@ -2,6 +2,7 @@
 //! pasted-secret calls; all payloads bind credentials to their issuer/resource.
 use crate::workspace_secret::{Attach, Destination, SecretClaims, SecretSubject};
 use crate::{Failure, PublicKeys, SignError, TOKEN_TTL_SECS, TokenSigner, jws};
+use aidash_domain::ids::TenantId;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -62,13 +63,20 @@ pub struct ConnectionClaims {
 	pub exp: u64,
 	pub jti: Uuid,
 	pub kid: String,
-	pub workspace_id: Uuid,
+	/// The Tenant whose Registry holds the Connection.
+	pub tenant_id: TenantId,
+	/// The Workspace that the call is for. An operation on the Connection itself has none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub workspace_id: Option<Uuid>,
 	pub connection_id: Uuid,
 	pub operation: ConnectionOperation,
 }
 impl ConnectionClaims {
 	pub fn validate(&self) -> Result<(), Failure> {
-		if self.workspace_id.is_nil() {
+		if self.tenant_id.get().is_nil() {
+			return Err(Failure::Tenant);
+		}
+		if self.workspace_id.is_some_and(|id| id.is_nil()) {
 			return Err(Failure::Workspace);
 		}
 		if self.connection_id.is_nil() {
@@ -94,13 +102,10 @@ impl ConnectionClaims {
 				{
 					return Err(Failure::ClaimViolation);
 				}
-				if !matches!(sub, SecretSubject::Operation { .. }) {
-					return Err(Failure::ClaimViolation);
-				}
 				sub
 			}
 			ConnectionOperation::Refresh { version, sub } => {
-				if !version_valid(version) || !matches!(sub, SecretSubject::Operation { .. }) {
+				if !version_valid(version) {
 					return Err(Failure::ClaimViolation);
 				}
 				sub
@@ -129,6 +134,7 @@ impl ConnectionClaims {
 					exp: self.exp,
 					jti: self.jti,
 					kid: self.kid.clone(),
+					tenant_id: self.tenant_id,
 					workspace_id: self.workspace_id,
 					secret_id: self.connection_id,
 					version: version.clone(),
@@ -142,11 +148,11 @@ impl ConnectionClaims {
 			}
 		};
 		match subject {
-			SecretSubject::Operation {
-				workspace_id,
-				operation,
-			} if workspace_id == &self.workspace_id && !operation.is_nil() => Ok(()),
-			_ => Err(Failure::Workspace),
+			SecretSubject::Operation { tenant_id, .. } if *tenant_id != self.tenant_id => {
+				Err(Failure::Tenant)
+			}
+			SecretSubject::Operation { operation, .. } if !operation.is_nil() => Ok(()),
+			_ => Err(Failure::ClaimViolation),
 		}
 	}
 }
@@ -213,18 +219,18 @@ impl PublicKeys {
 pub trait ConnectionStore: Send + Sync {
 	async fn access(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		resource: &str,
 		version: &str,
 	) -> Result<Zeroizing<Vec<u8>>, crate::KeyMaterialError>;
 	async fn latest(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		resource: &str,
 	) -> Result<(String, Zeroizing<Vec<u8>>), crate::KeyMaterialError>;
 	async fn add_version(
 		&self,
-		workspace_id: Uuid,
+		tenant_id: TenantId,
 		resource: &str,
 		payload: &[u8],
 	) -> Result<String, crate::KeyMaterialError>;
