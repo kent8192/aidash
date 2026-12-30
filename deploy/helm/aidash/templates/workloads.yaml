@@ -230,6 +230,9 @@ spec:
             - { name: AIDASH_KEYLESS_PRIVATE_ORIGINS, value: {{ join "," . | quote }} }
             {{- end }}
             {{- if eq $role "server" }}
+            {{- /* The Slots of the whole Worker pool, where the demand for KEDA stops. The connection
+                 budget above is only what this process may open. */}}
+            - { name: AIDASH_WORKER_MAX_SLOTS, value: {{ mul $.Values.worker.slotsPerPod (include "aidash.workerMaxReplicas" $) | toString | quote }} }
             - { name: AIDASH_SSE_RECONCILE_INTERVAL_MS, value: {{ $.Values.sse.reconcileIntervalMs | int64 | toString | quote }} }
             - { name: AIDASH_SSE_BACKPRESSURE_TIMEOUT_SECONDS, value: {{ $.Values.sse.backpressureTimeoutSeconds | int64 | toString | quote }} }
             {{- with $.Values.trustedProxy.cidrs }}

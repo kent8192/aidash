@@ -159,7 +159,7 @@ worker:
   autoscaling:
     enabled: true
     minReplicaCount: 0
-    maxReplicaCount: 8
+    maxReplicaCount: 16
     pollingInterval: 15
     cooldownPeriod: 300
 ```
@@ -171,9 +171,21 @@ A positive `demand_slots` wakes the pool. KEDA uses `worker.slotsPerPod`
 as the target per Pod. The same value sets `AIDASH_WORKER_SLOTS`.
 Polling and cooldown values are in seconds.
 
+The defaults reach 16 Pods of 64 Slots, 1,024 Slots in all
+([ADR 0284](../../../docs/adr/0284-scale-execution-capacity-independently-of-participation.md)).
+The chart gives the server that product as `AIDASH_WORKER_MAX_SLOTS`, the most
+`demand_slots` it reports. With autoscaling off, `worker.replicas` takes the
+place of `maxReplicaCount`.
+
 KEDA owns the Worker replica count. Helm omits `spec.replicas` and sizes the
 database pools for `maxReplicaCount`. Disable autoscaling to use
 `worker.replicas` again. Egress gateway scaling is independent.
+
+`AIDASH_DATABASE_CONNECTION_BUDGET` is the number of connections that one server
+or Worker process may open, not a number of Slots. With the default 8Gi
+PostgreSQL it is 29 for 16 Workers and 51 for eight. Raise
+`database.postgresMemoryLimit` along with `maxReplicaCount` if steps wait for a
+connection. The chart refuses less than 12 per process.
 
 The backend NetworkPolicy allows the KEDA operator on port 8080. Set
 `worker.autoscaling.operatorNamespace` and `operatorName` to match the
