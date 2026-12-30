@@ -93,11 +93,39 @@ Match `aidash-harness` isolation rules without exception:
 
 Persist a unified Workspace-scoped `Run Activity` stream for both
 `aidash-harness` and `aidash-acp` covering model dispatches and ACP turns,
-tool calls and statuses, plan updates, coordination calls, usage/token
-settlements and source bytes delivered to the model (excluding `/profile`
-and raw Secrets). Stream live updates over the Workspace/Task SSE endpoint
-so `RunsView` and the chronological seek-bar `Graph View` render internal
-and External Agent Runs with identical fidelity.
+tool calls and statuses, plan updates, coordination calls, waits, token
+usage settlements and source bytes delivered to the model. Stream live
+updates over the Workspace/Task SSE endpoint so `RunsView` and the
+chronological seek-bar `Graph View` render internal and External Agent Runs
+with identical fidelity.
+
+Each step has a short summary and, where there is something to expand, step
+detail. Record both as the step happens, for an internal Model and for
+`Claude Code`, `Codex` and `Antigravity` alike.
+
+- **Summary.** Record structured fields for the tool, its object, the
+  outcome and the counts. The client builds one sentence from them in
+  Japanese or English, with a verb, an object and an outcome (#1198). Ask
+  the Agent for an optional one-line purpose on shell commands only. A
+  shell command with a non-zero exit code is a failed step.
+- **Step detail.** Store the command or structured arguments, the unified
+  diff and the tool output apart from the timeline, at up to 64 KiB each.
+  Keep the head and the tail of a longer text and mark it as truncated.
+  Delete step detail 30 days after the Task ends, and refuse to show it
+  from that moment even if no Worker has deleted it yet. The summary and
+  its numbers stay with the Task.
+- **Model input.** Never expose the full input prompt of a model call.
+  `memory_lookup` records how many notes matched and none of their text.
+- **Masking.** Mask a secret value or credential path where it appears, so
+  the step keeps its tool name and the rest of its text. `RunActivity`
+  still refuses to record a credential path that was left unmasked.
+- **Withdrawal.** Withdrawing an Artifact or deleting a Workspace file
+  immediately clears the step detail that refers to it.
+- **Readers.** Everyone with access to the Workspace can read the execution
+  history and step detail. Refuse the credentials of Runs and scripts.
+
+[ADR 0293](0293-run-monitoring-and-derived-run-alerts.md) builds monitoring
+and `Run Alert` on this record.
 
 ## Checks
 
@@ -111,3 +139,15 @@ and External Agent Runs with identical fidelity.
 3. Race an internal Model Agent and an External ACP Agent on the same
    external notification for one Task. Verify one `ExternalOperation`
    reservation, one consent prompt and one dispatch.
+4. Run a shell command, a failing shell command and a file edit on an
+   internal Model and on each External Agent. Verify the same summary
+   fields, the exit code, the diff and the output, with the head and tail
+   kept for an output over 64 KiB.
+5. Put a secret value and a credential path in a command. Verify that
+   neither appears in the summary or the step detail, and that the step
+   keeps its tool name and the rest of the command. Withdraw an Artifact
+   that a step refers to and verify that its detail is gone on the next
+   read.
+6. With no Worker running, read a step 30 days after its Task ended. Verify
+   that the summary remains and the detail does not. Verify that a Run
+   credential and a Script credential are refused.

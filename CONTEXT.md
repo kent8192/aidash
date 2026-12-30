@@ -402,8 +402,19 @@ immediately even during a call.
 
 **Run Activity** is the Workspace-scoped time-series record of each Run's
 model dispatches or ACP turns, tool executions, plan updates, coordination
-calls and source material bytes delivered to the model, excluding secret
-values and credential profiles.
+calls, waits and source material bytes delivered to the model. It is open
+to everyone with access to the Workspace and closed to other Runs. It
+excludes full model requests, secret values, credential profiles, Memory
+note contents and withdrawn sources.
+
+**Run Alert** (`RunAlert`) is Aidash's warning to a Task's Requester and
+administrators that a Run shows an execution anomaly, such as an overdue
+model reply, a prolonged wait for something other than a person, running
+without progress, repeated identical tool calls or consecutive tool
+failures. A Notice goes to a Run, while a Run Alert goes to people. An
+authorized person can stop that Run alone, replace a Participant with
+a fresh Run of the same Agent, ask it in the Task conversation or
+acknowledge the alert.
 
 ### Spending and execution
 
