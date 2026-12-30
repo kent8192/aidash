@@ -509,7 +509,7 @@ async fn standalone_distribution_enforces_ownership_and_persists_recall() {
 	);
 
 	// A paid browser claim cannot manufacture an Entitlement. Only the trusted
-	// Billing service can grant one, scoped to the full Deployment/Workspace pair.
+	// Billing service can grant one, scoped to the full Deployment/Tenant pair.
 	let paid:Value=post("/api/marketplace/plugins",value!({"publisher_id":publisher,"slug":format!("paid-{}",Uuid::new_v4().simple()),"name":"Paid","description":"Paid fixture","price_cents":100,"currency":"USD","declared_permissions":[],"license":"Commercial","origin":"https://example.com/paid"})).send().await.unwrap().json().await.unwrap();
 	let paid = paid["plugin"]["id"].as_str().unwrap();
 	let skill = "---\nname: compose\ndescription: Compose text\n---\nWrite a summary.\n";
@@ -538,11 +538,11 @@ async fn standalone_distribution_enforces_ownership_and_persists_recall() {
 		.status(),
 		403
 	);
-	let workspace = Uuid::new_v4();
+	let tenant = Uuid::new_v4();
 	let billing = value!({
 		"event_id": format!("event-{}", Uuid::new_v4()),
 		"plugin_id": paid,
-		"owner": {"kind":"workspace","id":{"deployment_id":"deployment-a","workspace_id":workspace}},
+		"owner": {"kind":"tenant","id":{"deployment_id":"deployment-a","tenant_id":tenant}},
 		"expires_at": null,
 		"revoked": false
 	});
@@ -632,7 +632,7 @@ async fn standalone_distribution_enforces_ownership_and_persists_recall() {
 			.status(),
 		409
 	);
-	let granted = Some(workspace);
+	let granted = Some(tenant);
 	let other = Some(Uuid::new_v4());
 	let stranger = Uuid::new_v4();
 	for (deployment, bound, requested, account_id, package, expected) in [
@@ -648,7 +648,7 @@ async fn standalone_distribution_enforces_ownership_and_persists_recall() {
 		let enrollment: Value = client
 			.post(format!("{endpoint}/internal/enrollments"))
 			.bearer_auth("test-enrollment-secret-32-characters-long")
-			.json(&value!({"deployment_id":deployment,"workspace_id":bound}))
+			.json(&value!({"deployment_id":deployment,"tenant_id":bound}))
 			.send()
 			.await
 			.unwrap()
@@ -665,7 +665,7 @@ async fn standalone_distribution_enforces_ownership_and_persists_recall() {
 		.json()
 		.await
 		.unwrap();
-		assert_eq!(connection["connection"]["workspace_id"], value!(bound));
+		assert_eq!(connection["connection"]["tenant_id"], value!(bound));
 		let mut request = value!({
 			"connection_id": connection["connection"]["id"],
 			"owner_account_id": account_id,

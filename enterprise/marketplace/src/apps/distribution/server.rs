@@ -5,6 +5,7 @@
 //! Native protocol, persistence and transport adapters.
 pub(crate) mod assets;
 pub(crate) mod auth;
+pub(crate) mod library;
 pub mod migrations;
 pub mod rpc;
 pub(crate) mod store;
