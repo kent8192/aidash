@@ -65,9 +65,15 @@ export function ArtifactViewer({
   const copy = useCopy(text);
   const { t } = useI18n();
   const { workspace, administers } = useWorkspace();
-  const { task, open } = useTask();
-  const published = useQuery(queries.artifacts(workspace.id, task.id, open));
-  const artifact = published.data?.find((entry) => isVersion(entry, ref));
+  const { task, open, artifacts } = useTask();
+  const known = artifacts.find((entry) => isVersion(entry, ref));
+  // Only a version that the page has not heard of yet is asked for.
+  const published = useQuery({
+    ...queries.artifacts(workspace.id, task.id, open),
+    enabled: !known,
+  });
+  const artifact =
+    known ?? published.data?.find((entry) => isVersion(entry, ref));
   const content = useQuery(
     queries.artifactContent(workspace.id, ref.artifact_id, ref.version),
   );
@@ -118,26 +124,24 @@ export function ArtifactViewer({
           )}
         </SheetHeader>
         <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] content-start gap-4 overflow-y-auto p-4">
-          <Loaded query={published}>
-            {() =>
-              artifact ? (
-                <>
-                  {/* A folder has nothing to show but its files. */}
-                  <Disclosure
-                    summary={copy.details}
-                    open={artifact.files_manifest !== null || undefined}
-                  >
-                    <ArtifactFacts artifact={artifact} />
-                  </Disclosure>
-                  <Loaded query={content}>
-                    {(bytes) => <Preview artifact={artifact} bytes={bytes} />}
-                  </Loaded>
-                </>
-              ) : (
-                <Hint>{copy.missing}</Hint>
-              )
-            }
-          </Loaded>
+          {artifact ? (
+            <>
+              {/* A folder has nothing to show but its files. */}
+              <Disclosure
+                summary={copy.details}
+                open={artifact.files_manifest !== null || undefined}
+              >
+                <ArtifactFacts artifact={artifact} />
+              </Disclosure>
+              <Loaded query={content}>
+                {(bytes) => <Preview artifact={artifact} bytes={bytes} />}
+              </Loaded>
+            </>
+          ) : (
+            <Loaded query={published}>
+              {() => <Hint>{copy.missing}</Hint>}
+            </Loaded>
+          )}
         </div>
       </SheetContent>
     </Sheet>

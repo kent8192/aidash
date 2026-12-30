@@ -12,6 +12,8 @@ import {
   mayDecide,
   mayReviseGoal,
   newTask,
+  runBoard,
+  runColumns,
   runNames,
   scratchState,
   taskSearch,
@@ -192,4 +194,58 @@ test("a limit is used up when nothing of it is left", () => {
     usedLimits(task({ all_retired_review_rounds: 3 })).reviews,
     true,
   );
+});
+
+test("the board puts each Run in one column, the latest progress first", () => {
+  const phases = [
+    "ready",
+    "running",
+    "waiting_for_human",
+    "waiting_for_operation",
+    "completed",
+    "retired",
+    "stopped",
+    "failed",
+  ];
+  const runs = phases.flatMap((phase, index) => [
+    run({
+      id: `${phase} old`,
+      phase,
+      last_progress_at: minutes(-60 - index),
+    }),
+    run({ id: `${phase} new`, phase, last_progress_at: minutes(index - 20) }),
+  ]);
+  const order = runs.map(({ id }) => id);
+  const board = runBoard(runs);
+  assert.deepEqual(Object.keys(board), [...runColumns]);
+  const ids = (column) => board[column].map(({ id }) => id);
+  assert.deepEqual(ids("ready"), ["ready new", "ready old"]);
+  assert.deepEqual(ids("running"), ["running new", "running old"]);
+  assert.deepEqual(ids("waiting"), [
+    "waiting_for_operation new",
+    "waiting_for_human new",
+    "waiting_for_human old",
+    "waiting_for_operation old",
+  ]);
+  assert.deepEqual(ids("ended"), [
+    "failed new",
+    "stopped new",
+    "retired new",
+    "completed new",
+    "completed old",
+    "retired old",
+    "stopped old",
+    "failed old",
+  ]);
+  // The records of the Task stay as they were.
+  assert.deepEqual(
+    runs.map(({ id }) => id),
+    order,
+  );
+  assert.deepEqual(runBoard([]), {
+    ready: [],
+    running: [],
+    waiting: [],
+    ended: [],
+  });
 });

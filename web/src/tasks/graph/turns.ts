@@ -39,6 +39,10 @@ export type Step = {
   payload: JsonObject;
 };
 
+/** Whether a Run did it itself; a notice only reaches it. */
+export const isAction = ({ kind }: Step): boolean =>
+  kind !== "notice_delivered";
+
 /** A status is free text of whoever reports it, so only its sense counts. */
 const refusal = /reject|refus|fail|error|denied|cancel|abort|throttl/i;
 const success = /^(ok|done|succe|complet|finish)/i;
@@ -142,6 +146,7 @@ export function readActivity(
         if (!step) break;
         step.status = row.status ?? step.status;
         step.bytes += row.source_bytes_read;
+        step.payload = { ...step.payload, ...row.payload };
         if (row.finished_at) step.until = Date.parse(row.finished_at);
         break;
       }

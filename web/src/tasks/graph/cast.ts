@@ -9,13 +9,15 @@ import {
 } from "./story.ts";
 
 /** With more nodes than this, those that are alike are drawn as one cluster. */
-export const CROWD = 40;
+export const CROWD = 120;
 /**
- * With more Runs than this at the latest, those of one Agent become one
- * cluster. Rows of equal circles are hard to read, and a dense pattern of them
- * is hard to bear for many people.
+ * Up to so many Runs each stand on their own, because how they work together
+ * is what people come to see. They are squares: a dense pattern of circles is
+ * hard to bear for many people.
  */
-export const RUNS_APART = 8;
+export const RUNS_APART = 64;
+/** There is less room for claims, Artifacts and all the rest. */
+const OTHERS_APART = 24;
 
 /** What a cluster is made of. */
 export type Crowd =
@@ -60,12 +62,16 @@ export type Cast = {
 
 /** Decides what is drawn on its own and what together. */
 export function castOf(story: Story): Cast {
+  const runs = story.nodes.filter(
+    (node) => node.kind === "run" && node.run.role_kind === "participant",
+  ).length;
   const crowded =
     story.nodes.length > CROWD ||
-    story.nodes.filter(
-      (node) => node.kind === "run" && node.run.role_kind === "participant",
-    ).length > RUNS_APART;
-  const figures = crowded ? gather(story) : story.nodes.map(alone);
+    runs > RUNS_APART ||
+    story.nodes.length - runs > OTHERS_APART;
+  const figures = crowded
+    ? gather(story, runs > RUNS_APART)
+    : story.nodes.map(alone);
   const figureOf = new Map(
     figures.flatMap((figure) =>
       figure.members.map(({ id }) => [id, figure] as const),
@@ -97,7 +103,7 @@ const KEPT = 4;
 /** How many clusters of claims there is room for. */
 const CLAIM_KINDS = 2;
 
-function gather({ nodes, task }: Story): Figure[] {
+function gather({ nodes, task }: Story, byAgent: boolean): Figure[] {
   const figures: Figure[] = [];
   const rest = (
     of: Exclude<Crowd["of"], "run" | "claim">,
@@ -133,10 +139,12 @@ function gather({ nodes, task }: Story): Figure[] {
   const of = (part: string) => parts.get(part) ?? [];
 
   figures.push(...of("task").map(alone), ...of("dreaming").map(alone));
-  for (const [agent, runs] of group(of("participant"), (node) =>
-    node.kind === "run" ? node.run.agent_id : "",
-  ))
-    figures.push(...together({ of: "run", agent }, `run:${agent}`, runs));
+  if (byAgent)
+    for (const [agent, runs] of group(of("participant"), (node) =>
+      node.kind === "run" ? node.run.agent_id : "",
+    ))
+      figures.push(...together({ of: "run", agent }, `run:${agent}`, runs));
+  else figures.push(...of("participant").map(alone));
   const kinds = group(of("claim"), (node) =>
     node.kind === "claim" ? node.claim.resource_kind : "",
   );

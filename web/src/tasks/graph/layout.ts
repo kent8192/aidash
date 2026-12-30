@@ -1,4 +1,4 @@
-import { bisectLeft, cumsum, max, mean, range, sum } from "d3";
+import { bisectLeft, cumsum, extent, max, mean, range, sum } from "d3";
 import type { Cast, Figure, Link } from "./cast.ts";
 import { TASK, type RunNode } from "./story.ts";
 
@@ -15,7 +15,13 @@ export type Layout = {
   height: number;
   places: ReadonlyMap<string, Place>;
   /** The Agents, where their Runs stand too close to be named one by one. */
-  sectors: { agent: string; at: Point; side: "above" | "below" }[];
+  sectors: {
+    agent: string;
+    at: Point;
+    side: "above" | "below";
+    /** How wide the Agent's name may get before it is cut. */
+    room: number;
+  }[];
 };
 
 /** Less than this is too small to read, so the picture gets scaled instead. */
@@ -23,8 +29,12 @@ const SMALLEST = { width: 700, height: 340 };
 /** Names cannot be read any more when the picture is scaled further. */
 const FARTHEST = 2.4;
 const HUB = 38;
+export const HUB_CORNER = 16;
 /** The least distance between the centres of two Runs without names. */
 const TIGHT = 38;
+/** How far apart the rows of Runs are that share one side of the Task. */
+const TIER = 42;
+const MOST_TIERS = 3;
 /** What a name with its note takes below a figure. */
 const NAME = 28;
 /** What a cluster's name takes at the least: it also counts its members. */
@@ -112,13 +122,24 @@ function arrange(
       ),
     ) ?? 0;
   const orbitOf = () => ({ x: width * 0.27, y: height / 2 - 48 });
+  const innerOf = () => ({
+    x: width * 0.2,
+    y: Math.max(66, orbitOf().y * 0.56),
+  });
   const along = () => arcOf(orbitOf(), 0.9).length;
   const named = need(true) <= along();
+  /** How many rows fit between the edge and the claims around the Task. */
+  const tiersOf = () => {
+    if (named || crew.some((side) => side.some(({ crowd }) => crowd))) return 1;
+    const room = orbitOf().y - innerOf().y - 32;
+    const fitting = Math.min(MOST_TIERS, 1 + Math.floor(room / TIER));
+    return Math.max(1, Math.min(fitting, Math.ceil(need(false) / along())));
+  };
   // Zoom out as far as the fullest side needs.
-  if (!named && need(false) > along()) {
-    const more = Math.min(FARTHEST, need(false) / along());
-    width *= more;
-    height *= more;
+  const farthest = width * FARTHEST;
+  while (!named && need(false) > along() * tiersOf() && width < farthest) {
+    width *= 1.04;
+    height *= 1.04;
   }
 
   const boxFor = boxes(height);
@@ -130,6 +151,7 @@ function arrange(
   for (const figure of parts.task) put(figure, centre, "below", 160);
 
   const orbit = orbitOf();
+  const tiers = tiersOf();
   const sectors: Layout["sectors"] = [];
   crew.forEach((side, index) => {
     const up = index === 0 ? -1 : 1;
@@ -140,9 +162,17 @@ function arrange(
         named ? Math.min(nameWidth(figure), 96) + 12 : TIGHT,
       ),
     );
-    const spots = spread(arc, widths);
+    // Neighbours stand one behind the other, so an Agent keeps its sector.
+    const spots = spread(
+      arc,
+      widths.filter((_, place) => place % tiers === 0),
+    );
     side.forEach((figure, place) => {
-      const { x, y } = on(orbit, spots[place]);
+      const inward = (place % tiers) * TIER;
+      const { x, y } = on(
+        { x: orbit.x - inward, y: orbit.y - inward },
+        spots[Math.floor(place / tiers)],
+      );
       // A cluster stays inside the picture together with its name.
       const inset = Math.max(0, boxFor(figure).h / 2 - 15);
       put(
@@ -161,19 +191,20 @@ function arrange(
       const own = side.filter(
         (figure) => !figure.crowd && agentOf(figure) === agent,
       );
-      const x = mean(own, ({ id }) => places.get(id)?.x);
+      const [left, right] = extent(own, ({ id }) => places.get(id)?.x);
       const y = up * (max(own, ({ id }) => up * (places.get(id)?.y ?? 0)) ?? 0);
-      if (x !== undefined)
+      if (left !== undefined)
         sectors.push({
           agent,
-          at: { x, y: y + up * 27 },
+          at: { x: (left + right) / 2, y: y + up * 27 },
           side: up < 0 ? "above" : "below",
+          room: right - left + TIGHT - 6,
         });
     }
   });
 
   // A claim stands on the side of whoever took it first.
-  const inner = { x: width * 0.2, y: Math.max(66, orbit.y * 0.56) };
+  const inner = innerOf();
   const holderOf = (figure: Figure): Place | undefined => {
     const [node] = figure.members;
     const holder =
@@ -185,7 +216,7 @@ function arrange(
   );
   const sides = [above, parts.claims.filter((each) => !above.includes(each))];
   // Among clusters the ring is taken, but there is room behind the Task.
-  const clustered = crew.some((side) => side.some(({ crowd }) => crowd));
+  const clustered = [...parts.runs, ...parts.claims].some(({ crowd }) => crowd);
   // Nothing may pile up on one side while the other one is free.
   const [long, short] =
     sides[0].length > sides[1].length ? sides : [...sides].reverse();
@@ -478,12 +509,22 @@ export type End = Point & Box & { round: boolean; hub: boolean };
 
 /** How far it is from the middle of a figure to its rim, in one direction. */
 function rim({ w, h, round: circle, hub }: End, dx: number, dy: number) {
-  if (hub) return w / 2 + 7;
+  if (hub) return rimOfHub(Math.abs(dx), Math.abs(dy), w / 2 + 7);
   if (circle) return Math.max(w, h) / 2;
   return Math.min(
     w / 2 / Math.max(Math.abs(dx), 1e-6),
     h / 2 / Math.max(Math.abs(dy), 1e-6),
   );
+}
+
+/** The same for the Task, whose corners are round. */
+function rimOfHub(dx: number, dy: number, half: number): number {
+  const flat = half / Math.max(dx, dy);
+  const corner = HUB_CORNER + 7;
+  const start = half - corner;
+  if (Math.min(dx, dy) * flat <= start) return flat;
+  const toward = (dx + dy) * start;
+  return toward + Math.sqrt(toward ** 2 - 2 * start ** 2 + corner ** 2);
 }
 
 /** How many points a link's way is drawn with. */

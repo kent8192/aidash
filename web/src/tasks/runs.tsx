@@ -1,34 +1,45 @@
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { Activity, ChevronRight } from "lucide-react";
+import { useId, useMemo, useState } from "react";
 import { EngineMark, useEngineName } from "../agents/engine-mark";
 import { queries } from "../api/queries";
 import type { TaskRun, WorkClaim } from "../api/types";
 import { CallHistory } from "../approvals/call-history";
-import { FoldRow } from "../components/fold-row";
 import {
   Disclosure,
   Facts,
   Notice,
-  RowList,
-  Section,
   StateBadge,
+  Dot,
   type Fact,
 } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { formatDateTime, formatRelative } from "../format";
+import { cn } from "../lib/utils";
 import { LivePreviewPanel } from "../live-preview/panel";
-import { localized, useCopy, useI18n } from "../ui";
+import { localized, useCopy, useI18n, type StatusTone } from "../ui";
 import { useNow } from "../use-now";
 import { useWorkspace } from "../workspaces/context";
 import { heldClaims } from "./claims-model";
 import { useTask } from "./context";
 import { useRunState } from "./copy";
-import { isWorking, runTone, scratchState, type ScratchState } from "./model";
+import { detailsCopy } from "./graph/details-copy";
+import {
+  isWorking,
+  runBoard,
+  runColumns,
+  runTone,
+  scratchState,
+  type RunColumn,
+  type ScratchState,
+} from "./model";
 
 const text = localized<{
-  working: string;
-  workingHelp: string;
-  ended: string;
+  boardLabel: string;
+  boardHelp: string;
+  columns: Record<RunColumn, string>;
+  emptyColumn: string;
+  cardDetails: string;
   specialist: string;
   holds: (work: string) => string;
   engine: string;
@@ -48,10 +59,17 @@ const text = localized<{
   more: (count: number) => string;
 }>(
   {
-    working: "Active Runs",
-    workingHelp:
-      "Participants collaborate as equal peers and self-select work. The Goal Judge evaluates submissions independently.",
-    ended: "Completed & retired Runs",
+    boardLabel: "Run Kanban board",
+    boardHelp:
+      "Participants collaborate as equal peers and self-select work. Select a card to inspect its execution history on the right.",
+    columns: {
+      ready: "Queued",
+      running: "Active",
+      waiting: "Waiting",
+      ended: "Finished",
+    },
+    emptyColumn: "No Runs",
+    cardDetails: "Run details",
     specialist: "Task-local Agent",
     holds: (work) => `Holding: ${work}`,
     engine: "Execution engine",
@@ -76,10 +94,17 @@ const text = localized<{
     more: (count) => `Load ${count} more`,
   },
   {
-    working: "稼働中の Run",
-    workingHelp:
-      "参加者は全員対等に自律協調します。ゴール判定は提出された完了候補の検証のみを行います。",
-    ended: "終了済みの Run",
+    boardLabel: "Run カンバンボード",
+    boardHelp:
+      "参加者は全員対等に自律協調して作業を進めます。カードを選択すると右ペインに実行履歴を表示します。",
+    columns: {
+      ready: "開始待ち",
+      running: "行動中",
+      waiting: "待機・確認待ち",
+      ended: "完了・離脱",
+    },
+    emptyColumn: "該当する Run はありません",
+    cardDetails: "実行詳細",
     stalledBadge: "進捗停滞",
     specialist: "タスク専用エージェント",
     holds: (work) => `ロック中: ${work}`,
@@ -105,8 +130,16 @@ const text = localized<{
   },
 );
 
+type Threads = {
+  /** Whether a thread has a place beside the board. */
+  beside: boolean;
+  /** The Run whose thread is shown. */
+  thread: string | null;
+  showThread: (run: string | null) => void;
+};
+
 /** Who works on the Task, who did, and how each of them is doing. */
-export function RunsView() {
+export function RunsView(threads: Threads) {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { task, open } = useTask();
@@ -124,54 +157,97 @@ export function RunsView() {
       ]);
     return byRun;
   }, [claims, now]);
-  const working = task.runs.filter(isWorking);
-  const ended = task.runs.filter((run) => !isWorking(run));
+  const board = useMemo(() => runBoard(task.runs), [task.runs]);
   return (
-    <div className="grid max-w-4xl grid-cols-[minmax(0,1fr)] gap-6">
-      {working.length > 0 && (
-        <Section title={copy.working} description={copy.workingHelp}>
-          <RunList runs={working} held={held} now={now} />
-        </Section>
-      )}
-      {ended.length > 0 && (
-        <Section title={copy.ended}>
-          <RunList runs={ended} held={held} now={now} />
-        </Section>
-      )}
-      <CallHistory />
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-6">
+      <section
+        aria-label={copy.boardLabel}
+        className="@container grid min-w-0 gap-3"
+      >
+        <p className="max-w-3xl text-xs text-muted-foreground">
+          {copy.boardHelp}
+        </p>
+        {/* Measured by the room that the pane beside it leaves: the columns
+            stand below each other on a phone, and scroll before they squash. */}
+        <div className="overflow-x-auto p-px">
+          <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-3 @xl:grid-cols-[repeat(4,minmax(240px,1fr))]">
+            {runColumns.map((column) => (
+              <Column
+                key={column}
+                column={column}
+                runs={board[column]}
+                held={held}
+                now={now}
+                {...threads}
+              />
+            ))}
+          </div>
+        </div>
+      </section>
+      <div className="max-w-4xl min-w-0">
+        <CallHistory />
+      </div>
     </div>
   );
 }
 
 const PAGE = 50;
+const columnTone: Record<RunColumn, StatusTone> = {
+  ready: "neutral",
+  running: "brand",
+  waiting: "warning",
+  ended: "neutral",
+};
 
-function RunList({
+function Column({
+  column,
   runs,
   held,
   now,
-}: {
+  ...threads
+}: Threads & {
+  column: RunColumn;
   runs: TaskRun[];
   held: ReadonlyMap<string, WorkClaim[]>;
   now: number;
 }) {
   const copy = useCopy(text);
+  const title = useId();
   const [shown, setShown] = useState(PAGE);
-  const [opened, setOpened] = useState<string>();
   const hidden = runs.length - shown;
   return (
-    <>
-      <RowList>
-        {runs.slice(0, shown).map((run) => (
-          <RunRow
-            key={run.id}
-            run={run}
-            claims={held.get(run.id) ?? []}
-            now={now}
-            open={run.id === opened}
-            toggle={() => setOpened(run.id === opened ? undefined : run.id)}
-          />
-        ))}
-      </RowList>
+    <section
+      aria-labelledby={title}
+      className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2 rounded-lg bg-raised/40 p-2"
+    >
+      <h3
+        id={title}
+        className="flex items-center gap-2 px-1 text-xs font-semibold"
+      >
+        <Dot tone={columnTone[column]} />
+        {copy.columns[column]}{" "}
+        <span className="ml-auto rounded bg-raised px-1.5 font-mono text-[11px] font-normal text-muted-foreground tabular">
+          {runs.length}
+        </span>
+      </h3>
+      {runs.length === 0 ? (
+        <p className="rounded-md border border-dashed border-border px-3 py-4 text-center text-xs text-faint">
+          {copy.emptyColumn}
+        </p>
+      ) : (
+        <ul className="grid grid-cols-[minmax(0,1fr)] gap-2">
+          {runs.slice(0, shown).map((run) => (
+            <li key={run.id}>
+              <RunCard
+                run={run}
+                claims={held.get(run.id) ?? []}
+                now={now}
+                {...threads}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
       {hidden > 0 && (
         <Button
           type="button"
@@ -183,65 +259,128 @@ function RunList({
           {copy.more(Math.min(hidden, PAGE))}
         </Button>
       )}
-    </>
+    </section>
   );
 }
 
-function RunRow({
+function RunCard({
   run,
   claims,
   now,
-  open,
-  toggle,
-}: {
-  run: TaskRun;
-  claims: WorkClaim[];
-  now: number;
-  open: boolean;
-  toggle: () => void;
-}) {
+  beside,
+  thread,
+  showThread,
+}: Threads & { run: TaskRun; claims: WorkClaim[]; now: number }) {
   const copy = useCopy(text);
+  const { openThread } = useCopy(detailsCopy);
   const { locale } = useI18n();
   const stateOf = useRunState();
-  const engineName = useEngineName();
-  const { runName, engineOf } = useTask();
+  const { runName } = useTask();
+  const details = useId();
+  const [open, setOpen] = useState(false);
   const working = isWorking(run);
+  const picked = thread === run.id;
+  const toggle = () => showThread(picked ? null : run.id);
   const work = claims
     .map((claim) => `${claim.resource_kind} ${claim.resource_key}`)
     .join(", ");
+  const note = work
+    ? copy.holds(work)
+    : run.is_task_local_specialist && copy.specialist;
   return (
-    <FoldRow
-      name={runName(run.id)}
-      mark={
-        <EngineMark
-          kind={run.engine_kind}
-          provider={engineOf(run.id)?.provider}
-          className="size-4 shrink-0"
-        />
-      }
-      aside={
-        working
-          ? formatRelative(run.last_progress_at, now, locale)
-          : formatDateTime(run.last_progress_at, locale)
-      }
-      badges={
-        <>
-          <StateBadge tone={runTone[run.phase]}>{stateOf(run)}</StateBadge>
-          {working && run.stall_warned_at && (
-            <StateBadge tone="warning">{copy.stalledBadge}</StateBadge>
-          )}
-        </>
-      }
-      note={
-        work
-          ? copy.holds(work)
-          : run.is_task_local_specialist
-            ? copy.specialist
-            : undefined
-      }
-      open={open}
-      toggle={toggle}
+    <article
+      className={cn(
+        "relative grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2 rounded-lg border border-border bg-surface p-3 text-xs transition-colors",
+        beside && "hover:border-border-strong",
+        picked && "border-brand ring-1 ring-brand/40 hover:border-brand",
+      )}
     >
+      <div className="flex min-w-0 items-center gap-2">
+        <EngineMark kind={run.engine_kind} />
+        <h4 className="min-w-0 flex-1 text-[13px] font-semibold">
+          <button
+            type="button"
+            aria-pressed={picked}
+            onClick={toggle}
+            className={cn(
+              "block max-w-full truncate text-left",
+              // With a place beside the board, the whole card is the button.
+              beside && "after:absolute after:inset-0 after:rounded-lg",
+            )}
+          >
+            {runName(run.id)}
+          </button>
+        </h4>
+        <time
+          dateTime={run.last_progress_at}
+          title={formatDateTime(run.last_progress_at, locale)}
+          className="shrink-0 text-[11px] text-faint"
+        >
+          {working
+            ? formatRelative(run.last_progress_at, now, locale)
+            : formatDateTime(run.last_progress_at, locale)}
+        </time>
+      </div>
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <StateBadge tone={runTone[run.phase]}>{stateOf(run)}</StateBadge>
+        {working && run.stall_warned_at && (
+          <StateBadge tone="warning">{copy.stalledBadge}</StateBadge>
+        )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-pressed={picked}
+          title={openThread}
+          className="relative z-10 -my-1 ml-auto aria-pressed:bg-raised aria-pressed:text-foreground"
+          onClick={toggle}
+        >
+          <Activity aria-hidden />
+          <span className={cn(beside && "sr-only")}>{openThread}</span>
+        </Button>
+      </div>
+      {note && (
+        <p className="text-muted-foreground [overflow-wrap:anywhere]">{note}</p>
+      )}
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        aria-expanded={open}
+        aria-controls={open ? details : undefined}
+        className="relative z-10 -mx-2 -mb-1 justify-self-start text-muted-foreground"
+        onClick={() => setOpen(!open)}
+      >
+        <ChevronRight
+          aria-hidden
+          className={cn(
+            "transition-transform motion-reduce:transition-none",
+            open && "rotate-90",
+          )}
+        />
+        {copy.cardDetails}
+      </Button>
+      {/* A preview asks the server, so it waits until someone looks. The facts
+          stand below their labels, because a card is as narrow as a phone. */}
+      {open && (
+        <div
+          id={details}
+          className="relative z-10 grid min-w-0 gap-3 border-t border-border pt-3 [&_dl]:grid-cols-[minmax(0,1fr)]"
+        >
+          <CardDetails run={run} now={now} />
+        </div>
+      )}
+    </article>
+  );
+}
+
+function CardDetails({ run, now }: { run: TaskRun; now: number }) {
+  const copy = useCopy(text);
+  const { locale } = useI18n();
+  const engineName = useEngineName();
+  const working = isWorking(run);
+  return (
+    <>
       {working && run.stall_warned_at && (
         <Notice tone="warning">
           {copy.stalled(formatRelative(run.stall_warned_at, now, locale))}
@@ -259,7 +398,7 @@ function RunRow({
       )}
       {working && <LivePreviewPanel run={run.id} />}
       <TechnicalDetails run={run} />
-    </FoldRow>
+    </>
   );
 }
 

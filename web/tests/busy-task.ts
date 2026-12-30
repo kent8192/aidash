@@ -32,8 +32,8 @@ type Spell = {
   /** Bytes of sources that reached the model with it. */
   bytes?: number;
   refused?: boolean;
-  /** What the Run did meanwhile, each as `minute` and `what`. */
-  steps?: [number, string][];
+  /** What the Run did meanwhile: the minute, what it was, and more about it. */
+  steps?: [number, string, Partial<Api.RunActivityItem>?][];
 };
 /** What one Run logged: a pair of rows for each spell, tools in between. */
 function logOf(
@@ -60,7 +60,11 @@ function logOf(
         finished_at: null,
         source_bytes_read: bytes,
       },
-      ...steps.map(([at, label]) => ({ label, started_at: minutes(at) })),
+      ...steps.map(([at, label, given]) => ({
+        label,
+        started_at: minutes(at),
+        ...given,
+      })),
       ...(to === undefined
         ? []
         : [
@@ -325,7 +329,18 @@ export function busyTask(world: World) {
         bytes: 620_000,
         steps: [
           [-30.4, "Read papers/paper-3.pdf"],
-          [-28.6, "Grep “control group”"],
+          [
+            -28.6,
+            "Grep “control group”",
+            {
+              finished_at: minutes(-28.4),
+              payload: {
+                toolCallId: "grep-1",
+                arguments: { query: "control group", path: "papers" },
+                result: { matches: 3 },
+              },
+            },
+          ],
           [-26.1, "aidash board_post"],
         ],
       },
@@ -336,7 +351,20 @@ export function busyTask(world: World) {
         output: 1_100,
         steps: [[-11.2, "aidash board_post"]],
       },
-      { from: -0.8, steps: [[-0.4, "Read papers/paper-1.pdf"]] },
+      {
+        from: -0.8,
+        steps: [
+          [
+            -0.4,
+            "Read papers/paper-1.pdf",
+            {
+              status: "in_progress",
+              finished_at: null,
+              payload: { toolCallId: "read-1", path: "papers/paper-1.pdf" },
+            },
+          ],
+        ],
+      },
     ]),
     ...logOf(judgeRun, "internal_model", 2400, [
       { from: -8.9, to: -8.1, input: 12_000, output: 700, bytes: 1_200 },
@@ -367,6 +395,14 @@ export function busyTask(world: World) {
     }),
   );
   return shelf;
+}
+
+/** Fills the Task up to so many Runs that take part, all by the first Agent. */
+export function addRuns(shelf: Shelf, count: number): void {
+  const { runs } = shelf.tasks[0];
+  const here = runs.filter(({ role_kind }) => role_kind === "participant");
+  for (let index = here.length; index < count; index += 1)
+    runs.push(data.run({ id: uuid(20_000 + index) }));
 }
 
 /** The same Task a minute ago, when the Goal judge accepted a submission. */

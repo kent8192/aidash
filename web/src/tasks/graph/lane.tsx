@@ -1,4 +1,11 @@
-import { Lock, Moon, Shield } from "lucide-react";
+import {
+  ChevronRight,
+  Lock,
+  Moon,
+  Shield,
+  Target,
+  UsersRound,
+} from "lucide-react";
 import { memo, type ReactNode } from "react";
 import { EngineMark } from "../../agents/engine-mark";
 import { formatBytes } from "../../format";
@@ -9,16 +16,16 @@ import { taskWords } from "../copy";
 import type { Axis } from "./axis";
 import type { Picked } from "./canvas";
 import { graphCopy } from "./copy";
-import { heights, LanePlot } from "./lane-plot";
-import { workOf, type LaneRow } from "./lanes";
-import { claimAt, presentAt, turnAt } from "./moment";
+import { heights, LanePlot, TOOL_BAR } from "./lane-plot";
+import { toolSpansOf, workOf, type LaneRow } from "./lanes";
+import { claimAt, joinedBy, presentAt, runAt, turnAt } from "./moment";
 import type { Layer, RunNode, Story, StoryNode } from "./story";
 import { addUsed, last, usedAt } from "./turns";
 import { workOf as nameOfWork } from "./words";
 
 /** Names, plots and counts stand below each other on every line. */
 export const columns =
-  "grid grid-cols-[132px_minmax(0,1fr)_60px_60px] gap-x-3 px-4 md:px-6";
+  "grid grid-cols-[var(--lane-names)_minmax(0,1fr)_60px_60px] gap-x-3 px-4 md:px-6";
 
 /** One line: its name, what went on in it, and what it used so far. */
 export function Lane({
@@ -30,6 +37,7 @@ export function Lane({
   shown,
   picked,
   pick,
+  fold,
 }: {
   row: LaneRow;
   axis: Axis;
@@ -39,14 +47,36 @@ export function Lane({
   shown: ReadonlySet<Layer>;
   picked: Picked | null;
   pick: (picked: Picked) => void;
+  fold: Fold;
 }) {
+  const copy = useCopy(graphCopy);
   const height = heights[row.kind];
   const nodes = nodesOf(row);
   const runs = nodes.filter((node): node is RunNode => node.kind === "run");
   // Only one of them works at a time where each has its own line.
-  const busy =
-    row.kind === "agent" ? undefined : runs.find((node) => turnAt(node, at));
-  const turn = busy && last(workOf(busy), ({ from }) => from <= at);
+  const own = "open" in row ? [] : runs;
+  const thinking = own.find((node) => turnAt(node, at));
+  const acting = own.find((node) => runAt(node, at).state === "acting");
+  const started = ({ from }: { from: number }) => from <= at;
+  const turn = thinking && last(workOf(thinking), started);
+  const tool = acting && last(toolSpansOf(acting), started);
+  const soFar = ({ from }: { from: number }) => ({
+    left: axis.x(from),
+    width: Math.max(2, axis.x(at) - axis.x(from)),
+  });
+  const total = (() => {
+    if (row.kind === "runs")
+      return copy.agentsGroup(
+        presentAt({ runs: row.nodes }, at).present,
+        joinedBy(row.nodes, at).length,
+      );
+    if (row.kind !== "claims") return "";
+    const taken = joinedBy(row.nodes, at);
+    return copy.claimsGroup(
+      taken.filter((node) => claimAt(node, at).state === "held").length,
+      taken.length,
+    );
+  })();
   return (
     <div className={cn(columns, "items-center")}>
       <LaneName
@@ -54,7 +84,9 @@ export function Lane({
         picked={
           !!picked && "id" in picked && nodes.some(({ id }) => id === picked.id)
         }
+        total={total}
         pick={pick}
+        fold={fold}
       />
       <div
         data-row={row.id}
@@ -73,10 +105,14 @@ export function Lane({
             aria-hidden
             // How the call ended was not known at this moment.
             className="absolute bottom-[3px] h-[7px] bg-brand-mark ring-1 ring-background"
-            style={{
-              left: axis.x(turn.from),
-              width: Math.max(2, axis.x(at) - axis.x(turn.from)),
-            }}
+            style={soFar(turn)}
+          />
+        )}
+        {tool && (
+          <span
+            aria-hidden
+            className="absolute bottom-[3px] bg-(--graph-tool) motion-safe:animate-pulse"
+            style={{ ...soFar(tool), height: TOOL_BAR }}
           />
         )}
       </div>
@@ -90,6 +126,7 @@ function nodesOf(row: LaneRow): StoryNode[] {
     case "run":
     case "claim":
       return [row.node];
+    case "runs":
     case "agent":
     case "claims":
     case "judge":
@@ -100,14 +137,26 @@ function nodesOf(row: LaneRow): StoryNode[] {
   }
 }
 
+type Fold = (id: string, open: boolean) => void;
+/** What the names of the lanes become while there is only room for icons. */
+const wordy = "group-data-narrow/tracks:sr-only";
+
+const label =
+  "flex min-w-0 items-center gap-1.5 rounded-sm text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground aria-pressed:font-medium aria-pressed:text-foreground [&_svg]:size-3 [&_svg]:shrink-0";
+
 const LaneName = memo(function LaneName({
   row,
   picked,
+  total,
   pick,
+  fold,
 }: {
   row: LaneRow;
   picked: boolean;
+  /** What a group is called, with how many of it are active. */
+  total: string;
   pick: (picked: Picked) => void;
+  fold: Fold;
 }) {
   const copy = useCopy(graphCopy);
   const task = useCopy(taskWords);
@@ -115,38 +164,66 @@ const LaneName = memo(function LaneName({
   const mark = (id: string) => {
     const engine = engineOf(id);
     return (
-      engine && (
-        <EngineMark
-          kind={engine.kind}
-          provider={engine.provider}
-          className="size-3 shrink-0"
-        />
-      )
+      engine && <EngineMark kind={engine.kind} className="size-3 shrink-0" />
     );
   };
   const button = (
     icon: ReactNode,
     name: string,
     target: string,
-    aside?: string,
+    inside = false,
   ) => (
     <button
       type="button"
       aria-pressed={picked}
+      title={name}
       onClick={() => pick({ id: target })}
-      className="flex min-w-0 items-center gap-1.5 rounded-sm text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground aria-pressed:font-medium aria-pressed:text-foreground [&_svg]:size-3 [&_svg]:shrink-0"
+      className={cn(label, inside && "pl-[18px] group-data-narrow/tracks:pl-0")}
     >
       {icon}
-      <span className="min-w-0 truncate">{name}</span>
-      {aside && <span className="shrink-0 text-faint">{aside}</span>}
+      <span className={cn("min-w-0 truncate", wordy)}>{name}</span>
+    </button>
+  );
+  /** Opens and folds the lines of a group. */
+  const header = (
+    { id, open }: Extract<LaneRow, { open: boolean }>,
+    name: string,
+    icon?: ReactNode,
+  ) => (
+    <button
+      type="button"
+      aria-expanded={open}
+      title={open ? copy.collapseGroup : copy.expandGroup}
+      onClick={() => fold(id, !open)}
+      className={cn(label, picked && !open && "font-medium text-foreground")}
+    >
+      <ChevronRight
+        aria-hidden
+        className={cn(
+          "transition-transform motion-reduce:transition-none",
+          open && "rotate-90",
+        )}
+      />
+      {icon}
+      <span className={cn("min-w-0 leading-3", wordy)}>{name}</span>
     </button>
   );
   switch (row.kind) {
     case "presence":
     case "people":
       return (
-        <span className="truncate text-[11px] text-muted-foreground">
-          {row.kind === "presence" ? copy.present : copy.people}
+        <span
+          title={row.kind === "presence" ? copy.present : copy.people}
+          className="min-w-0 truncate text-[11px] text-muted-foreground [&_svg]:hidden [&_svg]:size-3 group-data-narrow/tracks:[&_svg]:block"
+        >
+          {row.kind === "presence" ? (
+            <UsersRound aria-hidden />
+          ) : (
+            <Target aria-hidden />
+          )}
+          <span className={wordy}>
+            {row.kind === "presence" ? copy.present : copy.people}
+          </span>
         </span>
       );
     case "run":
@@ -158,22 +235,23 @@ const LaneName = memo(function LaneName({
         ),
         runName(row.id),
         row.id,
+        row.node.run.role_kind === "participant",
       );
+    case "runs":
+    case "claims":
+      return header(row, total);
     case "agent":
-      return button(
+      return header(
+        row,
+        copy.times(agentName(row.agent), row.nodes.length),
         mark(row.nodes[0].id),
-        agentName(row.agent),
-        row.nodes[0].id,
-        String(row.nodes.length),
       );
     case "claim":
-      return button(<Lock aria-hidden />, nameOfWork(row.node.claim), row.id);
-    case "claims":
       return button(
         <Lock aria-hidden />,
-        copy.claims,
-        row.nodes[0].id,
-        String(row.nodes.length),
+        nameOfWork(row.node.claim),
+        row.id,
+        true,
       );
     case "judge":
       return button(
@@ -214,7 +292,7 @@ function LaneCells({
         return state === "held" ? runName(grant.holder) : copy.free;
       }
       case "claims": {
-        const taken = row.nodes.filter(({ born }) => born <= at);
+        const taken = joinedBy(row.nodes, at);
         const held = taken.filter((node) => claimAt(node, at).state === "held");
         return copy.held(held.length, taken.length);
       }

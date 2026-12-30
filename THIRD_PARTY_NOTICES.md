@@ -74,6 +74,9 @@ Files that contain upstream material:
 
 - `web/src/vendor-logos.ts`: the SVG path data of the Anthropic, DeepSeek, Google, Meta, Mistral AI, Moonshot AI, NVIDIA, Perplexity and Qwen icons, which the model registration picker shows beside vendors (copy)
 
+The `openai` and `openrouter` marks in the same file are geometric drawings
+made for Aidash and contain no upstream material.
+
 The path strings are copied unchanged from `icons/<slug>.svg` in the npm
 package; the package itself is not a dependency, and the web app never fetches
 a logo at runtime. Only icons that the package records without a `license`

@@ -1,9 +1,12 @@
+import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import {
   memo,
+  useCallback,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type PointerEvent,
 } from "react";
 import { cn } from "../../lib/utils";
@@ -12,7 +15,7 @@ import { axisOf, type Axis, type Stretch } from "./axis";
 import type { Picked } from "./canvas";
 import { graphCopy } from "./copy";
 import { columns, Lane } from "./lane";
-import { rowsOf, ticksOf } from "./lanes";
+import { rowsOf, ticksOf, type Folds } from "./lanes";
 import type { Layer, Story } from "./story";
 import { TipCard } from "./tip";
 import { useLaneTip } from "./use-lane-tip";
@@ -69,7 +72,16 @@ export function Tracks({
     return () => observer.disconnect();
   }, []);
 
-  const rows = useMemo(() => rowsOf(story), [story]);
+  const [folds, setFolds] = useState<Folds>(new Map());
+  const fold = useCallback(
+    (id: string, open: boolean) =>
+      setFolds((known) => new Map(known).set(id, open)),
+    [],
+  );
+  const [narrow, setNarrow] = useState(false);
+  const Panel = narrow ? PanelLeftOpen : PanelLeftClose;
+  const panel = narrow ? copy.expandSidebar : copy.collapseSidebar;
+  const rows = useMemo(() => rowsOf(story, folds), [story, folds]);
   const { from } = story;
   const { left, width } = plot;
   // A Task that just started would jump about on a line of a few seconds.
@@ -100,14 +112,34 @@ export function Tracks({
   const row = hover && rows.find(({ id }) => id === hover.row);
   const tip = useLaneTip(story, words, axis);
   return (
-    <div className="max-h-[46%] shrink-0 overflow-y-auto overscroll-contain border-t border-border">
+    <div
+      data-narrow={narrow || undefined}
+      style={{ "--lane-names": narrow ? "36px" : "132px" } as CSSProperties}
+      className="group/tracks max-h-[46%] shrink-0 overflow-y-auto overscroll-contain border-t border-border"
+    >
       <div className={cn(columns, "sticky top-0 z-10 bg-background")}>
-        <p className="grid content-center">
-          <time className="font-mono text-xs tabular">{words.clock(at)}</time>
-          <span className="truncate text-[11px] text-faint">
-            {words.elapsed(at)}
-          </span>
-        </p>
+        <div className="flex min-w-0 items-center gap-1">
+          <button
+            type="button"
+            aria-expanded={!narrow}
+            aria-label={panel}
+            title={panel}
+            onClick={() => setNarrow(!narrow)}
+            className="-ml-1.5 grid size-7 shrink-0 place-items-center rounded-md text-faint transition-colors hover:bg-accent hover:text-foreground [&_svg]:size-3.5"
+          >
+            <Panel aria-hidden />
+          </button>
+          {!narrow && (
+            <p className="grid min-w-0">
+              <time className="truncate font-mono text-xs tabular">
+                {words.clock(at)}
+              </time>
+              <span className="truncate text-[11px] text-faint">
+                {words.elapsed(at)}
+              </span>
+            </p>
+          )}
+        </div>
         <div ref={cell} className="relative" style={{ height: HEAD }}>
           <SeekScale axis={axis} events={events} />
           <span
@@ -186,6 +218,7 @@ export function Tracks({
             shown={shown}
             picked={picked}
             pick={pick}
+            fold={fold}
           />
         ))}
         <span
@@ -296,6 +329,7 @@ function Legend() {
   const copy = useCopy(graphCopy);
   const samples = [
     ["active", "h-[7px] bg-brand-mark"],
+    ["tool", "h-[5px] bg-(--graph-tool)"],
     ["done", "h-[7px] bg-brand-mark/50"],
     ["refused", "h-[9px] bg-destructive"],
     ["waiting", "h-[3px] bg-warning"],

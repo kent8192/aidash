@@ -26,7 +26,9 @@ export const glyphs = {
   unlocked: "M-4 -0.5 H4 V5 H-4 Z M-2.5 -0.5 V-3.6 A2.5 2.5 0 0 1 2.2 -4.8",
   /** A call that goes out. */
   outward: "M-5.5 0 H5 M1 -4 L5 0 L1 4",
-  chip: "M-4.5 -4.5 H4.5 V4.5 H-4.5 Z M-2 -7.5 V-4.5 M2 -7.5 V-4.5 M-2 4.5 V7.5 M2 4.5 V7.5 M-7.5 -2 H-4.5 M-7.5 2 H-4.5 M4.5 -2 H7.5 M4.5 2 H7.5",
+  /** The face of an Agent that Aidash itself runs, with its antenna. */
+  robot:
+    "M0 -4 V-7.5 H-2.8 M-4.6 -4 H4.6 A1.8 1.8 0 0 1 6.4 -2.2 V4.4 A1.8 1.8 0 0 1 4.6 6.2 H-4.6 A1.8 1.8 0 0 1 -6.4 4.4 V-2.2 A1.8 1.8 0 0 1 -4.6 -4 Z M-9 1.1 H-6.4 M6.4 1.1 H9 M-2.4 0.2 V2 M2.4 0.2 V2",
 } as const;
 export const badges: Record<Badge, string> = {
   check: "M-3 0.2 L-0.9 2.4 L3.2 -2.2",
@@ -34,6 +36,8 @@ export const badges: Record<Badge, string> = {
   pause: "M-1.7 -2.6 V2.6 M1.7 -2.6 V2.6",
   alert: "M0 -3.4 V0.7 M0 3 V3.1",
   question: "M-1.9 -1.6 A2 2 0 1 1 0.6 0.4 C0 0.6 0 1 0 1.4 M0 3.4 V3.5",
+  /** A wrench. */
+  tool: "M-3.4 3.4 L0 0 M3.7 -1.5 A2.2 2.2 0 1 1 1.5 -3.7",
 };
 
 /** How each layer's lines differ besides their colour. */
@@ -64,18 +68,11 @@ export function tickAt(layer: Layer, x: number, y: number): string {
 }
 
 /** The sign of the engine that does a Run's work. */
-type EngineSign =
-  | { kind: "logo"; path: string }
-  | { kind: "letter"; letter: string }
-  | { kind: "chip" };
+type EngineSign = { kind: "logo"; path: string } | { kind: "robot" };
+/** Aidash's own Agents are robots; the others carry the logo of their vendor. */
 export function signOf(engine: RunEngine | null): EngineSign {
-  const provider =
-    engine && engine.kind !== "internal_model"
-      ? harnessProviders[engine.kind][0]
-      : engine?.provider;
-  if (!provider) return { kind: "chip" };
-  const path = SIMPLE_ICON_PATHS[provider.toLowerCase()];
-  return path
-    ? { kind: "logo", path }
-    : { kind: "letter", letter: provider.slice(0, 1).toUpperCase() };
+  if (engine === null || engine.kind === "internal_model")
+    return { kind: "robot" };
+  const [provider] = harnessProviders[engine.kind];
+  return { kind: "logo", path: SIMPLE_ICON_PATHS[provider] };
 }

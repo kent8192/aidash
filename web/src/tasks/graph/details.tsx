@@ -51,7 +51,9 @@ export function Details({
       <Head
         title={words.name(figure)}
         about={
-          state && (
+          state &&
+          // What a Run does stands with its thread.
+          !(entered && node?.kind === "run") && (
             <StateBadge tone={entered ? toneOf(look) : "neutral"}>
               {state}
             </StateBadge>

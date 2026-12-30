@@ -6,8 +6,8 @@ import type {
   TaskDetail,
 } from "../api/types";
 
-/** What a Run works with; `provider` tells one internal Model from another. */
-export type RunEngine = { kind: EngineKind; provider?: string };
+/** What a Run works with. */
+export type RunEngine = { kind: EngineKind };
 type TaskValue = {
   task: TaskDetail;
   /** Whether the Task can still change. */
