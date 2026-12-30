@@ -1,4 +1,8 @@
-//! Closed sets of names, each with its text in one place.
+//! Names: closed sets with each text in one place, and what people may call their own things.
+use crate::{Error, Result};
+
+const MAX_SLUG_BYTES: usize = 63;
+const MAX_LABEL_CHARS: usize = 100;
 
 /// Declares an enum together with the one name each variant has in the database, on the wire and
 /// in a log. Naming a variant twice, once for serde and once for the column, lets them drift.
@@ -64,6 +68,88 @@ macro_rules! text_enum {
 	)+};
 }
 pub(crate) use text_enum;
+
+/// Lowercase letters, digits and inner hyphens.
+pub(crate) fn is_slug(text: &str) -> bool {
+	!text.is_empty()
+		&& text.len() <= MAX_SLUG_BYTES
+		&& text
+			.bytes()
+			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+		&& !text.starts_with('-')
+		&& !text.ends_with('-')
+}
+
+/// Declares the name that a thing has in a URL.
+macro_rules! slugs {
+	($($(#[$meta:meta])* $name:ident of $thing:literal;)+) => {$(
+		$(#[$meta])*
+		#[derive(
+			Debug,
+			Clone,
+			PartialEq,
+			Eq,
+			PartialOrd,
+			Ord,
+			Hash,
+			serde::Serialize,
+			serde::Deserialize,
+			schemars::JsonSchema,
+		)]
+		#[serde(try_from = "String", into = "String")]
+		pub struct $name(String);
+
+		impl $name {
+			pub fn parse(slug: impl Into<String>) -> $crate::Result<Self> {
+				let slug = slug.into();
+				if $crate::text::is_slug(&slug) {
+					Ok(Self(slug))
+				} else {
+					Err($crate::Error::Invalid(
+						concat!(
+							"a ", $thing,
+							" slug has 1 to 63 lowercase letters, digits or inner hyphens",
+						)
+						.into(),
+					))
+				}
+			}
+
+			pub fn as_str(&self) -> &str {
+				&self.0
+			}
+		}
+
+		impl TryFrom<String> for $name {
+			type Error = $crate::Error;
+
+			fn try_from(slug: String) -> $crate::Result<Self> {
+				Self::parse(slug)
+			}
+		}
+
+		impl From<$name> for String {
+			fn from(slug: $name) -> Self {
+				slug.0
+			}
+		}
+	)+};
+}
+pub(crate) use slugs;
+
+/// The label that a person gives to `thing`, if it can be shown.
+pub(crate) fn label(thing: &str, label: impl Into<String>) -> Result<String> {
+	let label = label.into();
+	if label.trim().is_empty()
+		|| label.chars().count() > MAX_LABEL_CHARS
+		|| label.chars().any(char::is_control)
+	{
+		return Err(Error::Invalid(format!(
+			"a {thing} label has 1 to {MAX_LABEL_CHARS} printable characters"
+		)));
+	}
+	Ok(label)
+}
 
 /// Declares why a rule refuses, with the one code, repeat hint and sentence each reason has. People,
 /// logs and Agents read the same sentence, so none of them can be told something else.

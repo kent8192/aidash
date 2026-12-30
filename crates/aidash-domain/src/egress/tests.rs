@@ -128,7 +128,10 @@ fn official_package_hosts_are_reachable_by_default_without_opening_other_hosts()
 
 #[test]
 fn takeover_or_revocation_stops_open_streams_without_resetting_the_run_budget() {
+	use crate::consent::{ConnectionScope, ConnectionWorkspaceScope};
 	use crate::task::{AgentRef, GoalText, NewTask, RunKind, Task};
+	use crate::tenant::{TenantKind, fixtures};
+	use crate::workspace::Workspace;
 	use chrono::Duration;
 	use uuid::Uuid;
 
@@ -160,8 +163,12 @@ fn takeover_or_revocation_stops_open_streams_without_resetting_the_run_budget() 
 	let lease = Duration::minutes(1);
 	let first = run.acquire("first", lease, now).unwrap();
 	let grant = EgressGrant::issue(&run, &first, now).unwrap();
+	let tenant = fixtures::tenant(7, TenantKind::Shared, fixtures::person(3));
+	let workspace = fixtures::workspace(2, &tenant);
+	let sibling = fixtures::workspace(6, &tenant);
 	let mut connection = ConnectionScope {
-		workspace_id: task.workspace_id,
+		tenant_id: tenant.id,
+		workspace_scope: ConnectionWorkspaceScope::AllWorkspaces,
 		connection_id: Uuid::from_u128(5).into(),
 		destinations: BTreeSet::from(["api.example".into()]),
 		operations: BTreeSet::from(["read".into()]),
@@ -175,8 +182,9 @@ fn takeover_or_revocation_stops_open_streams_without_resetting_the_run_budget() 
 		&json!({}),
 	)
 	.unwrap();
+	let of_the_run = connection.for_workspace(&workspace).unwrap();
 	let scope = grant
-		.admit_transfer(&run, &first, &connection, &call, now)
+		.admit_transfer(&run, &first, of_the_run, &call, now)
 		.unwrap();
 	let now = now + lease;
 	assert!(grant.admit(&run, &first, now).is_err());
@@ -184,14 +192,18 @@ fn takeover_or_revocation_stops_open_streams_without_resetting_the_run_budget() 
 	assert!(grant.admit(&run, &next, now).is_err());
 	assert!(grant.admit(&run, &first, now).is_err());
 	let mut renewed = EgressGrant::issue(&run, &next, now).unwrap();
-	let transfer =
-		|connection: &ConnectionScope| renewed.admit_transfer(&run, &next, connection, &call, now);
-	assert_eq!(transfer(&connection).unwrap(), scope);
-	connection.workspace_id = Uuid::from_u128(6).into();
-	assert!(transfer(&connection).is_err());
-	connection.workspace_id = task.workspace_id;
+	let transfer = |connection: &ConnectionScope, workspace: &Workspace| {
+		let connection = connection.for_workspace(workspace)?;
+		renewed.admit_transfer(&run, &next, connection, &call, now)
+	};
+	assert_eq!(transfer(&connection, &workspace).unwrap(), scope);
+	// What a sibling Workspace may use says nothing about this Run.
+	assert!(transfer(&connection, &sibling).is_err());
+	connection.workspace_scope = ConnectionWorkspaceScope::SelectedWorkspaces([sibling.id].into());
+	assert!(transfer(&connection, &workspace).is_err());
+	connection.workspace_scope = ConnectionWorkspaceScope::AllWorkspaces;
 	connection.revoked_at = Some(now);
-	assert!(transfer(&connection).is_err());
+	assert!(transfer(&connection, &workspace).is_err());
 	renewed.revoked_at = Some(now);
 	assert!(renewed.admit(&run, &next, now).is_err());
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::workspace::{Workspace, WorkspaceKind, WorkspaceSlug};
+use crate::tenant::{TenantKind, fixtures};
 use chrono::TimeDelta;
 
 #[test]
@@ -48,16 +48,9 @@ fn a_secret_hashes_to_a_stable_256_bit_digest() {
 }
 
 fn viewer(workspace: u128, identity: u128) -> Access {
-	let workspace = Workspace::new(
-		Uuid::from_u128(workspace).into(),
-		WorkspaceKind::Shared,
-		Uuid::from_u128(identity).into(),
-		WorkspaceSlug::parse("example").unwrap(),
-		"Example",
-		DateTime::<Utc>::UNIX_EPOCH,
-	)
-	.unwrap();
-	Access::read(&workspace, Some(&workspace.owner_membership())).unwrap()
+	let tenant = fixtures::tenant(9, TenantKind::Shared, fixtures::person(identity));
+	let workspace = fixtures::workspace(workspace, &tenant);
+	Access::read(&workspace, fixtures::owner_of(&tenant), None).unwrap()
 }
 
 #[test]

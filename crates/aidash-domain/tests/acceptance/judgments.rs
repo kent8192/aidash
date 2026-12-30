@@ -2,7 +2,7 @@
 use crate::fixtures::*;
 use aidash_domain::artifact::ArtifactRefusal;
 use aidash_domain::budgets::{
-	Allowance, NewReservation, Purpose, Reservation, ReservationState, Reserved, Room,
+	NewReservation, Purpose, Reservation, ReservationState, Reserved, Room,
 };
 use aidash_domain::candidate::{
 	AfterAnswer, CandidateRefusal, CandidateStatus, CompletionCandidate, GapAnswer, Submission,
@@ -405,13 +405,14 @@ fn scenario_03_pending_output_provisional_changed_target_invalidates_and_no_doub
 	let (judge, judges, mut attempt) = judging(&mut task, &candidate, 0);
 	let paid_call = || NewReservation {
 		attempt_id: id(0x90),
+		tenant_id: shared_tenant().id,
 		authority: judges,
-		purpose: Purpose::Judgment,
+		purpose: Purpose::GoalJudge,
 		request_digest: "sha256:judge".into(),
 		estimate_nanocredits: 100,
 	};
 	let reserve = |existing: Option<&Reservation>| {
-		Reservation::take(existing, paid_call(), &Allowance::UNLIMITED, None, at(0)).unwrap()
+		Reservation::take(existing, paid_call(), &UNLIMITED, at(0)).unwrap()
 	};
 	let Reserved::Fresh(mut charge) = reserve(None) else {
 		panic!("the first reservation is fresh")

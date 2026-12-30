@@ -1,14 +1,14 @@
-//! ADR 0286: consent to one exact call, inside what the Owner allowed.
+//! ADR 0286: consent to one exact call, inside what an Administrator allowed.
 use crate::fixtures::*;
 use crate::operations::asked_for;
 use aidash_domain::consent::{
-	CallEffect, ConnectionScope, Consent, ConsentRefusal, ConsentStatus, Decision, ExactCall,
-	decide,
+	CallEffect, ConnectionScope, ConnectionWorkspaceScope, Consent, ConsentRefusal, ConsentStatus,
+	Decision, ExactCall, WorkspaceConnection, decide,
 };
 use aidash_domain::external_operations::ExternalOperation;
 use aidash_domain::ids::ConnectionId;
 use aidash_domain::task::Task;
-use aidash_domain::workspace::Access;
+use aidash_domain::{Error, ForbiddenReason};
 use rstest::rstest;
 use serde_json::{Value, json};
 
@@ -32,11 +32,17 @@ pub fn call(arguments: &Value) -> ExactCall {
 pub fn connection_scope() -> ConnectionScope {
 	ConnectionScope {
 		connection_id: connection(),
-		workspace_id: shared_workspace().id,
+		tenant_id: shared_tenant().id,
+		workspace_scope: ConnectionWorkspaceScope::AllWorkspaces,
 		destinations: [HOST.to_owned()].into(),
 		operations: ["mail.send".to_owned(), "mail.search".to_owned()].into(),
 		revoked_at: None,
 	}
+}
+
+/// The Connection as the Workspace of the Task may use it.
+pub fn usable(scope: &ConnectionScope) -> WorkspaceConnection<'_> {
+	scope.for_workspace(&shared_workspace()).unwrap()
 }
 
 /// An operation of the Task that waits for a consent, and the question about it.
@@ -45,6 +51,53 @@ fn asked(task: &Task) -> (ExternalOperation, Consent) {
 	let operation = asked_for(task, (&run, &authority), &json!({"text": "Hello"}));
 	let consent = Consent::ask(id(0x85), &operation, at(0));
 	(operation, consent)
+}
+
+/// An Administrator decides which Workspaces of the Tenant may use a Connection. One of another
+/// Tenant never may, not even if the list names it.
+#[rstest]
+#[case::all(json!({"kind": "all"}), true)]
+#[case::this_one(json!({"kind": "selected", "workspace_ids": [shared_workspace().id]}), true)]
+#[case::another(json!({"kind": "selected", "workspace_ids": [sibling_workspace().id]}), false)]
+#[case::none(json!({"kind": "selected", "workspace_ids": []}), false)]
+fn a_workspace_uses_only_the_connections_that_permit_it(
+	#[case] permitted: Value,
+	#[case] is_permitted: bool,
+) {
+	let refusal = Error::ForbiddenBecause(ForbiddenReason::WrongScope);
+	let mut scope = connection_scope();
+	scope.workspace_scope = serde_json::from_value(permitted.clone()).unwrap();
+	assert_eq!(
+		serde_json::to_value(&scope.workspace_scope).unwrap(),
+		permitted
+	);
+	let here = shared_workspace();
+	let used = scope.for_workspace(&here).map(|used| used.workspace_id());
+	let expected = if is_permitted {
+		Ok(here.id)
+	} else {
+		Err(refusal.clone())
+	};
+	assert_eq!(used, expected);
+
+	let foreign = personal_workspace(OWNER);
+	if let ConnectionWorkspaceScope::SelectedWorkspaces(selected) = &mut scope.workspace_scope {
+		selected.insert(foreign.id);
+	}
+	assert_eq!(scope.for_workspace(&foreign).unwrap_err(), refusal);
+}
+
+#[test]
+fn a_connection_that_names_no_workspaces_serves_them_all_and_a_missing_list_is_an_error() {
+	let mut stored = serde_json::to_value(connection_scope()).unwrap();
+	let fields = stored.as_object_mut().unwrap();
+	fields.remove("workspace_scope");
+	assert_eq!(
+		serde_json::from_value::<ConnectionScope>(stored.clone()).unwrap(),
+		connection_scope()
+	);
+	stored["workspace_scope"] = json!({"kind": "selected"});
+	assert!(serde_json::from_value::<ConnectionScope>(stored).is_err());
 }
 
 /// Change the target or the arguments while consent is pending: the decision covers neither. A
@@ -111,10 +164,8 @@ fn inside_the_scope_the_effect_decides(
 	#[case] effect: CallEffect,
 	#[case] expected: Result<Decision, ConsentRefusal>,
 ) {
-	assert_eq!(
-		decide(&connection_scope(), &call(&json!({})), effect),
-		expected
-	);
+	let scope = connection_scope();
+	assert_eq!(decide(usable(&scope), &call(&json!({})), effect), expected);
 }
 
 #[rstest]
@@ -126,9 +177,10 @@ fn outside_the_scope_nobody_is_even_asked(#[case] operation: &str, #[case] host:
 		operation: operation.into(),
 		..call(&json!({}))
 	};
+	let scope = connection_scope();
 	for effect in [CallEffect::KnownRead, CallEffect::Changes] {
 		assert_eq!(
-			decide(&connection_scope(), &outside, effect),
+			decide(usable(&scope), &outside, effect),
 			Err(ConsentRefusal::OutsideScope)
 		);
 	}
@@ -139,11 +191,9 @@ fn consent_ends_when_whoever_gave_it_leaves_and_a_bystander_gives_none() {
 	let task = task();
 	let (operation, mut consent) = asked(&task);
 	let asked_for = operation.call();
-	let workspace = shared_workspace();
-	let bystander = Access::read(&workspace, Some(&member_of(&workspace, id(0xA3)))).unwrap();
 	assert!(
 		consent
-			.decide(bystander, &task, &asked_for, true, at(1))
+			.decide(bystander(), &task, &asked_for, true, at(1))
 			.unwrap_err()
 			.is_forbidden()
 	);

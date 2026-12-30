@@ -1,24 +1,17 @@
 use super::*;
+use crate::tenant::{TenantKind, fixtures};
 use rstest::rstest;
 
 const REDIRECT: &str = "http://127.0.0.1:43123/auth/callback";
 const OWNER: IdentityId = IdentityId::new(Uuid::from_u128(0xa));
 const OTHER: IdentityId = IdentityId::new(Uuid::from_u128(0xb));
 
-fn workspace(kind: WorkspaceKind) -> Workspace {
-	Workspace::new(
-		WorkspaceId::new(Uuid::from_u128(0xc)),
-		kind,
-		OWNER,
-		crate::workspace::WorkspaceSlug::parse("home").unwrap(),
-		"Home",
-		Utc::now(),
-	)
-	.unwrap()
+fn tenant(kind: TenantKind) -> Tenant {
+	fixtures::tenant(0xc, kind, OWNER)
 }
 
 fn scope() -> Scope {
-	Scope::of(&workspace(WorkspaceKind::Personal), OWNER).unwrap()
+	Scope::of(&tenant(TenantKind::Personal), OWNER).unwrap()
 }
 
 #[test]
@@ -50,7 +43,7 @@ fn connection(state: State) -> PlanConnection {
 	let now = Utc::now();
 	PlanConnection {
 		id: Uuid::now_v7(),
-		workspace_id: scope().workspace_id(),
+		tenant_id: scope().tenant_id(),
 		owner_identity_id: OWNER,
 		provider: Provider::Chatgpt,
 		client_id: "oaiapp_fixture".into(),
@@ -346,22 +339,35 @@ fn revisions_detect_stale_writers() {
 	assert!(value.check_revision(0).is_err());
 }
 
-/// A plan never pays for a Shared Workspace, not even for its Owner's own Runs there, and never for
-/// anybody but the person who connected it (ADR 0282).
+/// A plan pays for every Workspace of its person's Personal Tenant. It never pays in a Shared
+/// Tenant, not even for its Owner's own Runs there, nor for anybody else (ADR 0282).
 #[test]
-fn a_plan_serves_only_its_owners_personal_workspace() {
+fn a_plan_serves_all_workspaces_of_its_persons_personal_tenant_and_nothing_else() {
+	for (kind, person) in [(TenantKind::Shared, OWNER), (TenantKind::Personal, OTHER)] {
+		let refused = Scope::of(&tenant(kind), person).unwrap_err();
+		assert_eq!(
+			refused.forbidden_reason(),
+			Some(ForbiddenReason::WrongScope)
+		);
+	}
+	let home = tenant(TenantKind::Personal);
+	for id in [1, 2] {
+		scope()
+			.require_workspace(&fixtures::workspace(id, &home))
+			.unwrap();
+	}
+	let other = fixtures::tenant(0xd, TenantKind::Personal, OWNER);
+	let refused = scope()
+		.require_workspace(&fixtures::workspace(1, &other))
+		.unwrap_err();
 	assert_eq!(
-		Scope::of(&workspace(WorkspaceKind::Shared), OWNER),
-		Err(Failure::PersonalWorkspaceOnly)
-	);
-	assert_eq!(
-		Scope::of(&workspace(WorkspaceKind::Personal), OTHER),
-		Err(Failure::PersonalWorkspaceOnly)
+		refused.forbidden_reason(),
+		Some(ForbiddenReason::WrongScope)
 	);
 
-	// A row of another Workspace gives nothing to this scope.
+	// A row of another Tenant gives nothing to this scope.
 	let mut elsewhere = connection(State::Active);
-	elsewhere.workspace_id = WorkspaceId::new(Uuid::from_u128(0xd));
+	elsewhere.tenant_id = other.id;
 	assert_eq!(
 		elsewhere.require_usable(scope(), Utc::now()),
 		Err(Failure::NotConnected)

@@ -3,7 +3,7 @@ use crate::fixtures::*;
 use aidash_domain::scaling::{
 	ActionableUnits, QUEUE_AGE_LIMIT, RunDemand, SlotFacts, WorkerDemand,
 };
-use aidash_domain::task::{Leave, RunKind, TaskRun};
+use aidash_domain::task::{Leave, RunKind, TaskRun, WaitReason};
 use rstest::rstest;
 use serde_json::json;
 
@@ -19,7 +19,8 @@ fn wake_from_zero_all_5_triggers_test() {
 	let ready = TaskRun::ready(id(1), &task, RunKind::Participant, agent("reader"), at(0));
 	let (lost, _) = working(&task, 2, at(0));
 	let (mut waiting, authority) = working(&task, 3, at(0));
-	waiting.leave(&authority, Leave::ForHuman, at(1)).unwrap();
+	let question = Leave::Wait(WaitReason::HumanQuestion);
+	waiting.leave(&authority, question, at(1)).unwrap();
 	let counted = |run: &TaskRun, resolved, minute| {
 		let mut units = ActionableUnits::NONE;
 		if let Some(demand) = RunDemand::of(run, resolved, at(minute)) {

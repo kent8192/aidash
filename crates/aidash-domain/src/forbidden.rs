@@ -15,14 +15,18 @@ use serde::{Deserialize, Serialize};
 pub enum ForbiddenReason {
 	/// What the caller named is absent or hidden. An Agent reads it as "does not exist".
 	NotVisible,
-	/// It belongs to another Workspace, Task or Run. An Agent reads it as "does not exist".
+	/// It belongs to another Tenant, Workspace, Task or Run, or may not be used in this one. An
+	/// Agent reads it as "does not exist".
 	WrongScope,
-	/// Only the Workspace's Owner may do this (ADR 0282).
+	/// Only an Owner of the Tenant may do this (ADR 0282).
 	OwnerOnly,
+	/// Only an Owner or an Administrator of the Tenant may do this (ADR 0282).
+	AdministratorOnly,
 	/// Only the Task's Requester agrees to a change of its Goal (ADR 0280).
 	RequesterOnly,
-	/// Only the Task's Requester or the Workspace's Owner may answer this (ADR 0286).
-	RequesterOrOwnerOnly,
+	/// Only the Task's Requester, or an Owner or Administrator of the Tenant, may answer this
+	/// (ADR 0286).
+	RequesterOrAdministratorOnly,
 	/// The kind of actor or session may not do this.
 	ActorNotAllowed,
 	AccountSuspended,
@@ -30,7 +34,7 @@ pub enum ForbiddenReason {
 	AuthorityChanged,
 	/// A read this rests on is no longer permitted.
 	ReadRecheckFailed,
-	/// A binding, declaration or consent the call needs is not there.
+	/// A binding, declaration, consent or membership the call needs is not there.
 	NotGranted,
 }
 
@@ -50,7 +54,12 @@ impl Explain for ForbiddenReason {
 			Self::NotVisible | Self::WrongScope => return not_found(),
 			Self::OwnerOnly => (
 				agent_code!("owner_only"),
-				statement!("Only the Owner of this Workspace may do this."),
+				statement!("Only an Owner of this Tenant may do this."),
+				SameCall::FailsAgain,
+			),
+			Self::AdministratorOnly => (
+				agent_code!("administrator_only"),
+				statement!("Only an Owner or Administrator of this Tenant may do this."),
 				SameCall::FailsAgain,
 			),
 			Self::RequesterOnly => (
@@ -58,10 +67,10 @@ impl Explain for ForbiddenReason {
 				statement!("Only the Requester of this Task may do this."),
 				SameCall::FailsAgain,
 			),
-			Self::RequesterOrOwnerOnly => (
-				agent_code!("requester_or_owner_only"),
+			Self::RequesterOrAdministratorOnly => (
+				agent_code!("requester_or_administrator_only"),
 				statement!(
-					"Only the Requester of this Task or the Owner of this Workspace may do this."
+					"Only the Requester of this Task, or an Owner or Administrator of this Tenant, may do this."
 				),
 				SameCall::FailsAgain,
 			),
@@ -88,7 +97,7 @@ impl Explain for ForbiddenReason {
 			Self::NotGranted => (
 				agent_code!("not_granted"),
 				statement!(
-					"A binding, declaration or consent that this call needs is not in place."
+					"A binding, declaration, consent or membership that this call needs is not in place."
 				),
 				SameCall::Unknown,
 			),
@@ -111,8 +120,12 @@ mod tests {
 
 	#[rstest]
 	#[case(ForbiddenReason::OwnerOnly, "owner_only")]
+	#[case(ForbiddenReason::AdministratorOnly, "administrator_only")]
 	#[case(ForbiddenReason::RequesterOnly, "requester_only")]
-	#[case(ForbiddenReason::RequesterOrOwnerOnly, "requester_or_owner_only")]
+	#[case(
+		ForbiddenReason::RequesterOrAdministratorOnly,
+		"requester_or_administrator_only"
+	)]
 	#[case(ForbiddenReason::ActorNotAllowed, "actor_not_allowed")]
 	#[case(ForbiddenReason::AccountSuspended, "account_suspended")]
 	#[case(ForbiddenReason::AuthorityChanged, "authority_changed")]

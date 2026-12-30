@@ -1,6 +1,6 @@
 use super::*;
 use crate::digest::raw_hex_sha256;
-use crate::task::{AgentRef, GoalText, Leave, NewTask, RunKind, Task, TaskLimits};
+use crate::task::{AgentRef, GoalText, Leave, NewTask, RunKind, Task, TaskLimits, WaitReason};
 use chrono::Duration;
 
 const START: DateTime<Utc> = DateTime::UNIX_EPOCH;
@@ -92,7 +92,8 @@ fn a_pause_keeps_the_archive_and_every_terminal_transition_reclaims_it() {
 			START,
 		)
 		.unwrap();
-	run.leave(&authority, Leave::ForHuman, START).unwrap();
+	run.leave(&authority, Leave::Wait(WaitReason::HumanQuestion), START)
+		.unwrap();
 	assert!(run.scratch_to_delete().is_none());
 	assert_eq!(run.scratch_checkpoint_id, Some(saved.id));
 	assert!(run.scratch_space(&authority, START).is_err());

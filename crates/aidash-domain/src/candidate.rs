@@ -272,7 +272,7 @@ pub enum AfterAnswer {
 	StillOpen,
 }
 
-/// The Requester or the Owner answers for a submission the judge could not decide.
+/// The Requester or an Administrator answers for a submission the judge could not decide.
 pub fn answer_gap(
 	task: &Task,
 	candidates: &mut [CompletionCandidate],
@@ -281,7 +281,7 @@ pub fn answer_gap(
 	answer: &GapAnswer,
 ) -> Result<AfterAnswer> {
 	by.within(task.workspace_id)?;
-	by.require_requester_or_owner(task.requester_identity_id)?;
+	by.require_requester_or_administrator(task.requester_identity_id)?;
 	task.require_open()?;
 	let is_taken = active(task, candidates).is_some();
 	let waiting = candidates

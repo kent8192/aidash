@@ -177,7 +177,7 @@ impl fmt::Display for ScratchSettingsRefusal {
 			match violation {
 				V::OutsideWorkspaceHosts { hosts } => write!(
 					f,
-					"The Workspace host policy excludes {}. Ask the Owner to allow those destinations.",
+					"The Workspace host policy excludes {}. Ask a Tenant Administrator to allow those destinations.",
 					hosts
 						.iter()
 						.map(String::as_str)

@@ -165,7 +165,7 @@ impl Template {
 	}
 
 	/// The Marketplace package that carries the template. It names no
-	/// permissions, dependencies or Workspace Secrets.
+	/// permissions, dependencies or Tenant secrets.
 	pub fn package(&self, listing: Listing<'_>) -> Result<Package> {
 		self.validate()?;
 		crate::marketplace::publication::validate_metadata(
@@ -217,7 +217,7 @@ impl Template {
 	}
 
 	/// The template a package carries. A package of another kind, one that
-	/// names permissions, dependencies or Workspace Secrets, and a template with
+	/// names permissions, dependencies or Tenant secrets, and a template with
 	/// a field it does not know (such as a secret) are refused.
 	pub fn from_package(package: &Package) -> Result<Self> {
 		if package.entity.kind != KIND {
@@ -228,7 +228,7 @@ impl Template {
 			|| !package.permissions.is_empty()
 		{
 			return Err(Error::Invalid(
-				"a Duty template names no Workspace Secrets, dependencies or permissions".into(),
+				"a Duty template names no Tenant secrets, dependencies or permissions".into(),
 			));
 		}
 		let template: Self = serde_json::from_value(package.entity.config.clone())

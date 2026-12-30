@@ -1,10 +1,13 @@
-//! What a Workspace and a Task may spend, and the reservation behind every paid model call
-//! (ADR 0282).
+//! What a Tenant, a Workspace and a Task may spend, and the reservation behind every paid model
+//! call (ADR 0282).
+//!
+//! A call needs room in each Budget around it: the Tenant's for the month, the Workspace's for the
+//! month where it has one, and the Task's where it has one.
 //!
 //! Money is reserved before a call leaves and settled against its receipt, under the attempt that
 //! made it. Who still runs, which claim expired and how often a receipt arrives change nothing
 //! about that. One credit is a billion nanocredits.
-use crate::ids::{AttemptId, ExecutionGeneration, RunId, TaskId, WorkspaceId};
+use crate::ids::{AttemptId, ExecutionGeneration, RunId, TaskId, TenantId, WorkspaceId};
 use crate::task::{RunAuthority, RunKind};
 use crate::text::{refusals, text_enum};
 use crate::{Error, Result};
@@ -15,6 +18,10 @@ use std::fmt;
 refusals! {
 	/// Why a paid call may not leave.
 	pub enum BudgetRefusal {
+		TenantExhausted => (
+			"tenant_budget_exhausted", MaySucceed,
+			"The Tenant's Budget for this month has no room for this call beside what is kept for Goal judgment."
+		),
 		WorkspaceExhausted => (
 			"workspace_budget_exhausted", MaySucceed,
 			"The Workspace's Budget for this month has no room for this call beside what is kept for Goal judgment."
@@ -53,7 +60,7 @@ impl BudgetMonth {
 			.expect("the first of a month at midnight UTC exists")
 	}
 
-	/// When the Workspace may spend again after it has reached its limit.
+	/// When a Tenant or Workspace may spend again after it has reached its limit.
 	pub fn ends_at(self) -> DateTime<Utc> {
 		let (year, month) = if self.month == 12 {
 			(self.year + 1, 1)
@@ -92,12 +99,21 @@ impl TryFrom<String> for BudgetMonth {
 	}
 }
 
+/// A Budget as a person sets it.
+pub(crate) fn limit(nanocredits: Option<i64>) -> Result<Option<i64>> {
+	if nanocredits.is_some_and(|limit| limit < 0) {
+		return Err(Error::Invalid("a Budget cannot be negative".into()));
+	}
+	Ok(nanocredits)
+}
+
 text_enum! {
-	/// What a paid call is for. Only a judgment may use what is kept for judgments.
+	/// What a paid call is for. Only a Goal judge may use what is kept for judgments.
 	pub enum Purpose {
-		Work => "work",
-		Judgment => "judgment",
-		/// Learning from a finished Task. It draws on the Workspace alone.
+		Participant => "work",
+		GoalJudge => "judgment",
+		/// Learning from a finished Task. It draws on the Workspace and the Tenant, and not on what
+		/// the Task may spend.
 		Dreaming => "dreaming",
 	}
 }
@@ -105,8 +121,8 @@ text_enum! {
 impl From<RunKind> for Purpose {
 	fn from(kind: RunKind) -> Self {
 		match kind {
-			RunKind::Participant => Self::Work,
-			RunKind::GoalJudge => Self::Judgment,
+			RunKind::Participant => Self::Participant,
+			RunKind::GoalJudge => Self::GoalJudge,
 			RunKind::Dreaming => Self::Dreaming,
 		}
 	}
@@ -117,12 +133,12 @@ impl From<RunKind> for Purpose {
 pub struct Allowance {
 	/// `None` sets no limit.
 	pub limit_nanocredits: Option<i64>,
-	/// Settled charges: of this month for a Workspace, of its whole life for a Task.
+	/// Settled charges: of this month for a Tenant or Workspace, of its whole life for a Task.
 	pub spent_nanocredits: i64,
 	/// Reservations whose outcome is not known yet.
 	pub reserved_nanocredits: i64,
 	/// What is kept for Goal judges: the Task's own amount, or the sum over all open Tasks of the
-	/// Workspace.
+	/// Workspace or of the Tenant.
 	pub judge_headroom_nanocredits: i64,
 }
 
@@ -141,8 +157,8 @@ impl Allowance {
 			.saturating_sub(self.spent_nanocredits)
 			.saturating_sub(self.reserved_nanocredits);
 		Some(match purpose {
-			Purpose::Judgment => left,
-			Purpose::Work | Purpose::Dreaming => {
+			Purpose::GoalJudge => left,
+			Purpose::Participant | Purpose::Dreaming => {
 				left.saturating_sub(self.judge_headroom_nanocredits)
 			}
 		})
@@ -150,6 +166,44 @@ impl Allowance {
 
 	pub fn has_room(&self, purpose: Purpose, amount: i64) -> bool {
 		self.left_for(purpose).is_none_or(|left| amount <= left)
+	}
+}
+
+/// What the Tenant may spend this month over all of its Workspaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TenantBudget(pub Allowance);
+
+/// What one Workspace may spend this month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceBudget(pub Allowance);
+
+/// What one Task may spend in its life, over all of its Runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskBudget(pub Allowance);
+
+/// The Budgets around a call, read in the transaction that reserves. One that sets no limit of its
+/// own is `None`; the call still draws on those around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budgets {
+	pub tenant: TenantBudget,
+	pub workspace: Option<WorkspaceBudget>,
+	pub task: Option<TaskBudget>,
+}
+
+impl Budgets {
+	/// The outermost Budget without room for `amount`, because raising one inside it helps nobody.
+	pub fn admit(&self, purpose: Purpose, amount: i64) -> std::result::Result<(), BudgetRefusal> {
+		let task = self.task.filter(|_| purpose != Purpose::Dreaming);
+		let has_room = |allowance: Allowance| allowance.has_room(purpose, amount);
+		if !has_room(self.tenant.0) {
+			Err(BudgetRefusal::TenantExhausted)
+		} else if !self.workspace.is_none_or(|budget| has_room(budget.0)) {
+			Err(BudgetRefusal::WorkspaceExhausted)
+		} else if !task.is_none_or(|budget| has_room(budget.0)) {
+			Err(BudgetRefusal::TaskExhausted)
+		} else {
+			Ok(())
+		}
 	}
 }
 
@@ -161,11 +215,11 @@ pub struct Room {
 }
 
 impl Room {
-	pub fn left(workspace: &Allowance, task: &Allowance) -> Self {
-		let some = |purpose| workspace.has_room(purpose, 1) && task.has_room(purpose, 1);
+	pub fn left(budgets: &Budgets) -> Self {
+		let some = |purpose| budgets.admit(purpose, 1).is_ok();
 		Self {
-			for_participants: some(Purpose::Work),
-			for_judge: some(Purpose::Judgment),
+			for_participants: some(Purpose::Participant),
+			for_judge: some(Purpose::GoalJudge),
 		}
 	}
 }
@@ -185,6 +239,8 @@ text_enum! {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reservation {
 	pub attempt_id: AttemptId,
+	/// Who pays, whichever of its Workspaces the call was made in.
+	pub tenant_id: TenantId,
 	pub workspace_id: WorkspaceId,
 	pub task_id: TaskId,
 	pub run_id: RunId,
@@ -204,6 +260,8 @@ pub struct Reservation {
 #[derive(Debug, Clone)]
 pub struct NewReservation {
 	pub attempt_id: AttemptId,
+	/// The Tenant of the Run's Workspace.
+	pub tenant_id: TenantId,
 	pub authority: RunAuthority,
 	pub purpose: Purpose,
 	pub request_digest: String,
@@ -220,13 +278,11 @@ pub enum Reserved {
 }
 
 impl Reservation {
-	/// Take the money for one attempt. `existing` is the row with the same attempt id, if any, and
-	/// `task` is `None` for a call that belongs to no Task's allowance.
+	/// Take the money for one attempt. `existing` is the row with the same attempt id, if any.
 	pub fn take(
 		existing: Option<&Self>,
 		new: NewReservation,
-		workspace: &Allowance,
-		task: Option<&Allowance>,
+		budgets: &Budgets,
 		now: DateTime<Utc>,
 	) -> Result<Reserved> {
 		if new.estimate_nanocredits < 0 {
@@ -236,6 +292,7 @@ impl Reservation {
 		}
 		if let Some(existing) = existing {
 			let is_same = existing.attempt_id == new.attempt_id
+				&& existing.tenant_id == new.tenant_id
 				&& existing.workspace_id == new.authority.workspace_id
 				&& existing.task_id == new.authority.task_id
 				&& existing.request_digest == new.request_digest
@@ -247,14 +304,10 @@ impl Reservation {
 				Err(BudgetRefusal::OtherRequest.into())
 			};
 		}
-		if !workspace.has_room(new.purpose, new.estimate_nanocredits) {
-			return Err(BudgetRefusal::WorkspaceExhausted.into());
-		}
-		if task.is_some_and(|task| !task.has_room(new.purpose, new.estimate_nanocredits)) {
-			return Err(BudgetRefusal::TaskExhausted.into());
-		}
+		budgets.admit(new.purpose, new.estimate_nanocredits)?;
 		Ok(Reserved::Fresh(Self {
 			attempt_id: new.attempt_id,
+			tenant_id: new.tenant_id,
 			workspace_id: new.authority.workspace_id,
 			task_id: new.authority.task_id,
 			run_id: new.authority.run_id,

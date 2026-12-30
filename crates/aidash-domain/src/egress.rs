@@ -1,6 +1,6 @@
 //! Network use is fenced by the current Run lease. Accounting follows the Run
 //! across changes of Worker (ADRs 0283 and 0286).
-use crate::consent::{ConnectionScope, ExactCall};
+use crate::consent::{ExactCall, WorkspaceConnection};
 use crate::ids::{ExecutionGeneration, RunId, WorkspaceId};
 use crate::task::{RunAuthority, TaskRun};
 use crate::{Error, Result, registry::Entry};
@@ -65,21 +65,22 @@ impl EgressGrant {
 		})
 	}
 
-	/// Recheck the Connection for an already authorized call. Consent to
-	/// dispatch is checked separately by [`crate::external_operations::ExternalOperation`].
+	/// Recheck the Connection for an already authorized call, on an open stream as well: it can be
+	/// revoked, or closed to this Workspace, at any time. Consent to dispatch is checked separately
+	/// by [`crate::external_operations::ExternalOperation`].
 	pub fn admit_transfer(
 		&self,
 		run: &TaskRun,
 		authority: &RunAuthority,
-		connection: &ConnectionScope,
+		connection: WorkspaceConnection<'_>,
 		call: &ExactCall,
 		now: DateTime<Utc>,
 	) -> Result<ScopeId> {
 		let scope = self.admit(run, authority, now)?;
-		if connection.workspace_id != scope.workspace_id {
+		if connection.workspace_id() != scope.workspace_id {
 			return Err(Error::ForbiddenBecause(crate::ForbiddenReason::WrongScope));
 		}
-		connection.covers(call)?;
+		connection.scope().covers(call)?;
 		Ok(scope)
 	}
 }
@@ -172,7 +173,7 @@ impl Default for AllowedHosts {
 	}
 }
 impl AllowedHosts {
-	/// The Workspace Owner chooses additional hosts. All-host access also
+	/// An Administrator chooses additional hosts. All-host access also
 	/// requires deployment permission. Host access never proves a call read-only.
 	pub fn permits(&self, host: &str, operator_allows_all: bool) -> bool {
 		if host.is_empty() || !host.is_ascii() {
@@ -413,7 +414,7 @@ impl ExternalService {
 		if let Some(resource) = &self.oauth_connection {
 			crate::oauth_connections::validate_destination(resource, &self.base_url)?;
 			if self.secret.is_some() || self.authentication != Authentication::Bearer {
-				return Err(Error::Invalid("OAuth Connections require bearer authentication and cannot also specify a Workspace Secret.".into()));
+				return Err(Error::Invalid("OAuth Connections require bearer authentication and cannot also specify a Tenant secret.".into()));
 			}
 		}
 		if let Some(secret) = &self.secret {
@@ -472,8 +473,8 @@ pub struct RequestRecord {
 	#[serde(default = "operation_via")]
 	pub via: String,
 	pub error: Option<String>,
-	/// The Workspace Secret and pinned version a call carried, and the host it
-	/// went to. Absent for a service without a Workspace Secret (ADR 0095).
+	/// The Tenant secret and pinned version a call carried, and the host it
+	/// went to. Absent for a service without a Tenant secret (ADR 0095).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub secret_id: Option<uuid::Uuid>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

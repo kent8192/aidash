@@ -1,7 +1,8 @@
-//! OAuth Connections (ADRs 0100, 0152 and 0286) bind a grant the Owner obtained to one
-//! protected resource. Every Run of the Workspace redeems the same grant, and none falls back
-//! to another account. They serve MCP servers, External services and HTTP tools.
-use crate::ids::{ConnectionId, IdentityId, WorkspaceId};
+//! OAuth Connections (ADRs 0100, 0152 and 0286) bind a grant that an Administrator obtained to
+//! one protected resource. Every Run of the Tenant that may use the Connection redeems the same
+//! grant, and none falls back to another account. They serve MCP servers, External services and
+//! HTTP tools.
+use crate::ids::{ConnectionId, IdentityId, TenantId};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -13,14 +14,14 @@ use uuid::Uuid;
 pub type Refusal = crate::Error;
 
 /// A call whose Workspace has no Connection for the server fails with this code
-/// so the Owner can connect.
+/// so an Administrator can connect.
 pub const CONNECTION_REQUIRED: &str = "connection_required";
 /// The token was accepted but the server asked for another scope.
 pub const CONNECTION_SCOPE: &str = "connection_scope_insufficient";
 /// The authorization server or a refresh is unavailable; the Connection is
 /// kept and the call may be retried.
 pub const CONNECTION_UNAVAILABLE: &str = "connection_unavailable";
-/// The human request kind that asks the Owner to connect an MCP server.
+/// The human request kind that asks an Administrator to connect an MCP server.
 pub const CONNECTION_REQUEST_KIND: &str = "MCP_CONNECTION";
 
 /// The canonical RFC 8707 resource indicator of an MCP server: an HTTPS URL,
@@ -88,18 +89,18 @@ fn is_loopback(url: &url::Url) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionState {
-	/// The Owner started the authorization; no usable token is stored yet.
+	/// An Administrator started the authorization; no usable token is stored yet.
 	Pending,
-	/// Tokens are stored and the Workspace's Runs may use them.
+	/// Tokens are stored and Runs may use them.
 	Active,
-	/// The refresh token is no longer usable; the Owner must connect again.
+	/// The refresh token is no longer usable; an Administrator must connect again.
 	NeedsReconnection,
 	/// Access has been withdrawn, including outstanding grants.
 	Revoked,
 }
 
 /// The OAuth client a Connection was issued to: dynamically registered for this
-/// Aidash, or a pre-registered `OAuthClient` the Owner supplied.
+/// Aidash, or a pre-registered `OAuthClient` an Administrator supplied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientRef {
@@ -115,13 +116,13 @@ pub enum ClientRef {
 	},
 }
 
-/// The Workspace's grant for one resource. Tokens live in the Secret Store and never
+/// The Tenant's grant for one resource. Tokens live in the Secret Store and never
 /// appear here.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OAuthConnection {
 	pub id: ConnectionId,
-	pub workspace_id: WorkspaceId,
-	/// The Owner who authorized it. Their leaving does not hand the grant to anyone else.
+	pub tenant_id: TenantId,
+	/// Who authorized it. Their leaving does not hand the grant to anyone else.
 	pub connected_by: IdentityId,
 	/// The canonical RFC 8707 resource of the MCP server.
 	pub resource: String,
@@ -140,13 +141,13 @@ pub struct OAuthConnection {
 	pub revision: i64,
 }
 
-/// A pre-registered OAuth client of the Workspace, bound to one authorization server host.
+/// A pre-registered OAuth client of the Tenant, bound to one authorization server host.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OAuthClient {
 	#[serde(default)]
 	pub provider: Option<OAuthProvider>,
 	pub id: Uuid,
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
 	pub issuer: String,
 	pub client_id: String,
 	pub secret_resource: Option<String>,
@@ -196,7 +197,7 @@ fn valid_scope_token(scope: &str) -> bool {
 
 /// The scopes a Connection may request: every requested token is valid and is
 /// within every bound that is present (the tool's declaration, the server's
-/// `scopes_supported`, and the ceiling the Owner set). The result is sorted and
+/// `scopes_supported`, and the ceiling an Administrator set). The result is sorted and
 /// deduplicated.
 pub fn admissible_scopes(
 	requested: &[String],
@@ -212,7 +213,7 @@ pub fn admissible_scopes(
 		for bound in [declared, supported, ceiling].into_iter().flatten() {
 			if !bound.iter().any(|allowed| allowed == scope) {
 				return Err(Refusal::Invalid(format!(
-					"scope {scope:?} is not permitted by the tool, the server or the Workspace"
+					"scope {scope:?} is not permitted by the tool, the server or the Tenant"
 				)));
 			}
 		}
@@ -300,7 +301,9 @@ pub fn validate_destination(resource: &str, endpoint: &str) -> crate::Result<()>
 }
 
 pub fn reconnect(resource: &str) -> String {
-	format!("Ask the Owner to reconnect the OAuth Connection for {resource}, then try again.")
+	format!(
+		"Ask a Tenant Administrator to reconnect the OAuth Connection for {resource}, then try again."
+	)
 }
 
 #[cfg(test)]

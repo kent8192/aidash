@@ -4,7 +4,7 @@
 //! Task as it is: no function here can change one, so late or missing learning never reopens it.
 use super::{LiveSources, Note, NoteContent, NoteRefusal, NoteWriter};
 use crate::Result;
-use crate::budgets::{Allowance, Purpose};
+use crate::budgets::{Budgets, Purpose};
 use crate::ids::NoteId;
 use crate::task::{Actor, RunAuthority, RunKind, Task, TaskRun};
 use crate::workspace::Workspace;
@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 /// What to do about learning from one Task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Learning {
-	/// Start a Dreaming Run. Its model calls draw on the Workspace's Budget.
+	/// Start a Dreaming Run. Its model calls draw on the Workspace's and the Tenant's Budget.
 	Start,
 	/// Look again later.
 	Defer(Deferral),
@@ -25,23 +25,28 @@ pub enum Learning {
 pub enum Deferral {
 	/// Beside what is kept for Goal judges, this month's Budget has no room for the estimate.
 	Budget,
-	/// No model of this Workspace can be reached. Nobody else's is used instead.
+	/// No internal Model of the Tenant can be reached from this Workspace. Nobody else's is used
+	/// instead.
 	Model,
 }
 
-/// Whether to learn from `task` now. `model_is_available` speaks of the Workspace's own connections.
+/// Whether to learn from `task` now. `model_is_available` speaks of the Connections that the
+/// Workspace may use.
 pub fn after_task(
 	workspace: &Workspace,
 	task: &Task,
 	model_is_available: bool,
-	allowance: &Allowance,
+	budgets: &Budgets,
 	estimate_nanocredits: i64,
 ) -> Learning {
 	if !workspace.dreaming_enabled || task.workspace_id != workspace.id || task.status.is_open() {
 		Learning::No
 	} else if !model_is_available {
 		Learning::Defer(Deferral::Model)
-	} else if !allowance.has_room(Purpose::Dreaming, estimate_nanocredits) {
+	} else if budgets
+		.admit(Purpose::Dreaming, estimate_nanocredits)
+		.is_err()
+	{
 		Learning::Defer(Deferral::Budget)
 	} else {
 		Learning::Start

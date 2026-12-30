@@ -1,5 +1,6 @@
 use super::*;
 use crate::ids::NoteId;
+use crate::tenant::{TenantKind, fixtures};
 
 fn note(id: u128) -> Note {
 	Note {
@@ -185,16 +186,9 @@ fn a_lookup_returns_whole_notes_up_to_its_limits() {
 			})
 			.collect()
 	};
-	let workspace = Workspace::new(
-		WorkspaceId::new(Uuid::from_u128(100)),
-		crate::workspace::WorkspaceKind::Personal,
-		crate::ids::IdentityId::new(Uuid::from_u128(1)),
-		"mine".to_owned().try_into().unwrap(),
-		"Mine",
-		DateTime::UNIX_EPOCH,
-	)
-	.unwrap();
-	let reader = Access::read(&workspace, Some(&workspace.owner_membership())).unwrap();
+	let tenant = fixtures::tenant(9, TenantKind::Personal, fixtures::person(1));
+	let workspace = fixtures::workspace(100, &tenant);
+	let reader = Access::read(&workspace, fixtures::owner_of(&tenant), None).unwrap();
 	let find = |sizes: &[usize], limit| {
 		let query = lookup::Lookup {
 			limit,

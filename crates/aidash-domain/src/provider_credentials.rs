@@ -1,5 +1,5 @@
-//! Provider Credentials of a Workspace and the closed Provider Catalog.
-use crate::ids::WorkspaceId;
+//! Provider Credentials of a Tenant and the closed Provider Catalog.
+use crate::ids::TenantId;
 use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,9 +9,9 @@ use uuid::Uuid;
 /// never falls back from one kind to the other (ADR 0007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grant {
-	/// The Workspace's Provider Credential, chosen by its Provider Credential Binding.
+	/// The Tenant's Provider Credential, chosen by its Provider Credential Binding.
 	ProviderCredential,
-	/// The ChatGPT plan of the person whose Personal Workspace the Run belongs to.
+	/// The ChatGPT plan of the person whose Personal Tenant the Run belongs to.
 	PlanConnection,
 }
 
@@ -130,7 +130,7 @@ impl KeyOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderCredential {
 	pub id: Uuid,
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
 	pub provider: Provider,
 	pub base_url: String,
 	/// Secret references are adapter metadata, never included in API projections.
@@ -172,7 +172,7 @@ impl ProviderCredential {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(rename = "ProviderCredentialBinding")]
 pub struct Binding {
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
 	pub provider: Provider,
 	pub provider_credential_id: Option<Uuid>,
 	pub revision: i64,

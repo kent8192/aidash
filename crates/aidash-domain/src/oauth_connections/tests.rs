@@ -117,7 +117,7 @@ fn a_client_is_bound_to_its_issuer_host() {
 	let client = OAuthClient {
 		provider: None,
 		id: Uuid::from_u128(1),
-		workspace_id: WorkspaceId::new(Uuid::from_u128(2)),
+		tenant_id: TenantId::new(Uuid::from_u128(2)),
 		issuer: "https://auth.example.com:8443/issuer".into(),
 		client_id: "client".into(),
 		secret_resource: None,

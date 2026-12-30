@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::run_subject;
+use crate::tests::{TENANT, run_subject};
 use crate::{
 	Claims, InMemorySigner, Operation, TokenSigner, TokenSubject,
 	jws::{Header, encode},
@@ -37,7 +37,8 @@ fn claims() -> SecretClaims {
 		exp: 160,
 		jti: Uuid::from_u128(1),
 		kid: KID.into(),
-		workspace_id: Uuid::from_u128(10),
+		tenant_id: TENANT,
+		workspace_id: Some(Uuid::from_u128(10)),
 		secret_id: Uuid::from_u128(2),
 		version: "3".into(),
 		destination: Destination {
@@ -61,6 +62,7 @@ fn provider_claims() -> Claims {
 		exp: 160,
 		jti: Uuid::from_u128(4),
 		kid: KID.into(),
+		tenant_id: TENANT,
 		workspace_id: Uuid::from_u128(10),
 		provider: "openrouter".into(),
 		credential: Uuid::from_u128(5),
@@ -90,10 +92,10 @@ async fn round_trips_every_attach_and_subject() {
 			SecretSubject::Run(run_subject()),
 			SecretSubject::Operation {
 				operation: Uuid::from_u128(6),
-				workspace_id: Uuid::from_u128(10),
+				tenant_id: TENANT,
 			},
 			SecretSubject::Workbench {
-				workspace_id: Uuid::from_u128(10),
+				tenant_id: TENANT,
 				call: Uuid::from_u128(7),
 			},
 		] {
@@ -120,11 +122,28 @@ async fn round_trips_every_attach_and_subject() {
 	assert_eq!(
 		serde_json::to_value(SecretSubject::Operation {
 			operation: Uuid::from_u128(6),
-			workspace_id: Uuid::from_u128(10),
+			tenant_id: TENANT,
 		})
 		.unwrap(),
-		json!({"operation": Uuid::from_u128(6), "workspace_id": Uuid::from_u128(10)})
+		json!({"operation": Uuid::from_u128(6), "tenant_id": TENANT})
 	);
+}
+
+#[tokio::test]
+async fn a_call_for_the_tenant_registry_names_no_workspace() {
+	let signer = signer();
+	let mut value = claims();
+	value.workspace_id = None;
+	value.sub = SecretSubject::Workbench {
+		tenant_id: TENANT,
+		call: Uuid::from_u128(7),
+	};
+	let token = mint_secret(&value, &signer).await.unwrap();
+	let verified = keys(&signer).verify_secret(token.expose_secret(), &issuers(), AUD, 100);
+	assert_eq!(verified, Ok(value.clone()));
+	let wire = serde_json::to_value(&value).unwrap();
+	assert!(wire.get("workspace_id").is_none());
+	assert_eq!(wire["tenant_id"], json!(TENANT));
 }
 
 #[tokio::test]
@@ -187,8 +206,8 @@ async fn accepts_canonical_https_origins_and_root_prefixes() {
 
 fn apply(value: &mut SecretClaims, case: usize) {
 	match case {
-		0 => value.workspace_id = Uuid::nil(),
-		1 => value.workspace_id = Uuid::from_u128(11),
+		0 => value.workspace_id = Some(Uuid::nil()),
+		1 => value.workspace_id = Some(Uuid::from_u128(11)),
 		2 => value.secret_id = Uuid::nil(),
 		3 => value.version = "latest".into(),
 		4 => value.version = "01".into(),
@@ -246,24 +265,24 @@ fn apply(value: &mut SecretClaims, case: usize) {
 		30 => {
 			value.sub = SecretSubject::Operation {
 				operation: Uuid::nil(),
-				workspace_id: Uuid::from_u128(10),
+				tenant_id: TENANT,
 			};
 		}
 		31 => {
 			value.sub = SecretSubject::Operation {
 				operation: Uuid::from_u128(6),
-				workspace_id: Uuid::from_u128(11),
+				tenant_id: Uuid::from_u128(8).into(),
 			};
 		}
 		32 => {
 			value.sub = SecretSubject::Workbench {
-				workspace_id: Uuid::from_u128(10),
+				tenant_id: TENANT,
 				call: Uuid::nil(),
 			};
 		}
 		33 => {
 			value.sub = SecretSubject::Workbench {
-				workspace_id: Uuid::from_u128(11),
+				tenant_id: Uuid::from_u128(8).into(),
 				call: Uuid::from_u128(7),
 			};
 		}
@@ -274,6 +293,9 @@ fn apply(value: &mut SecretClaims, case: usize) {
 		38 => value.destination.origin = "https://".into(),
 		39 => value.destination.path_prefix = "/v1/?x/".into(),
 		40 => value.version.clear(),
+		41 => value.workspace_id = None,
+		42 => value.tenant_id = Uuid::nil().into(),
+		43 => value.tenant_id = Uuid::from_u128(8).into(),
 		_ => unreachable!(),
 	}
 }
@@ -314,9 +336,9 @@ async fn rejects_each_violation_with_its_own_code() {
 		(28, Failure::ClaimViolation),
 		(29, Failure::ClaimViolation),
 		(30, Failure::ClaimViolation),
-		(31, Failure::Workspace),
+		(31, Failure::Tenant),
 		(32, Failure::ClaimViolation),
-		(33, Failure::Workspace),
+		(33, Failure::Tenant),
 		(34, Failure::ClaimViolation),
 		(35, Failure::ClaimViolation),
 		(36, Failure::ClaimViolation),
@@ -324,6 +346,9 @@ async fn rejects_each_violation_with_its_own_code() {
 		(38, Failure::Destination),
 		(39, Failure::Destination),
 		(40, Failure::ClaimViolation),
+		(41, Failure::Workspace),
+		(42, Failure::Tenant),
+		(43, Failure::Tenant),
 	] {
 		let mut value = claims();
 		apply(&mut value, case);

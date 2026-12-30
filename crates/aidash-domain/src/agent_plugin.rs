@@ -26,7 +26,7 @@ mod tools;
 
 pub use alias::model_alias;
 pub use check::CheckReport;
-pub use data::PluginData;
+pub use data::{PluginData, PluginUse};
 pub use expand::expand;
 pub use manifest::{Author, Manifest, PluginName};
 pub use mcp::{
@@ -35,14 +35,14 @@ pub use mcp::{
 };
 pub use paths::tree_digest;
 pub use reference::{AgentPluginRef, PinnedAgentPlugin};
-pub use saved::{PluginRefusal, WorkspacePlugin, require_enabled};
+pub use saved::{PluginRefusal, TenantPlugin, require_enabled};
 pub(crate) use settings::validate as validate_settings;
 pub use settings::{
 	MAX_TOOL_NAME, PluginSettings, ReadOnlyTool, SECRET_HEADER, SecretForm, ServerSecret,
 	ServerSettings, server_secrets,
 };
 pub use skills::PluginSkill;
-pub use source::{MAX_SOURCE_BYTES, PluginSource};
+pub use source::{MAX_SOURCE_BYTES, PluginSource, PromotedArtifact};
 pub use tools::{
 	ConnectionCause, ListedTool, Listing, PinnedServer, PinnedTool, PluginFinding, PluginTools,
 	STDIO_UNAVAILABLE, Skipped, pin, schema_digest,

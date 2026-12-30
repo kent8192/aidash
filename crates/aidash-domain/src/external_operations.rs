@@ -5,7 +5,7 @@
 //! call leaves. From then on the outcome is unknown until a receipt says otherwise, and nobody's
 //! word, no timeout and no second try can turn it back into "not sent".
 use crate::consent::{
-	AdvanceConsent, CallEffect, ConnectionScope, Consent, ConsentRefusal, Decision, ExactCall,
+	AdvanceConsent, CallEffect, Consent, ConsentRefusal, Decision, ExactCall, WorkspaceConnection,
 	decide,
 };
 use crate::ids::{
@@ -17,7 +17,7 @@ use crate::registry::digest;
 use crate::task::{RunAuthority, Task, TaskRun};
 use crate::text::{refusals, text_enum};
 use crate::work_claims::WorkClaim;
-use crate::workspace::{Access, Workspace};
+use crate::workspace::Access;
 use crate::{Error, Result};
 use chrono::{DateTime, Duration, Utc};
 use schemars::JsonSchema;
@@ -173,9 +173,12 @@ impl OperationKey {
 		}
 	}
 
-	/// The Connection belongs to the Workspace of the Task.
-	fn require_in(&self, scope: &ConnectionScope) -> std::result::Result<(), ConsentRefusal> {
-		if scope.workspace_id == self.workspace_id {
+	/// The Connection is the one that the Workspace of the Task may use.
+	fn require_in(
+		&self,
+		connection: WorkspaceConnection<'_>,
+	) -> std::result::Result<(), ConsentRefusal> {
+		if connection.workspace_id() == self.workspace_id {
 			Ok(())
 		} else {
 			Err(ConsentRefusal::OutsideScope)
@@ -187,15 +190,15 @@ impl OperationKey {
 	fn admit(
 		&self,
 		payload: &Payload,
-		scope: &ConnectionScope,
+		connection: WorkspaceConnection<'_>,
 		by: &TaskRun,
 		authority: &RunAuthority,
 		now: DateTime<Utc>,
 	) -> Result<ExactCall> {
 		self.admits(by, authority, now)?;
-		self.require_in(scope)?;
+		self.require_in(connection)?;
 		let call = self.call(payload);
-		scope.covers(&call)?;
+		connection.scope().covers(&call)?;
 		if payload.arguments.to_string().len() > MAX_ARGUMENTS_BYTES {
 			return Err(Error::Invalid(
 				"the arguments of an external operation are at most 1 MiB".into(),
@@ -258,7 +261,7 @@ pub struct Payload {
 pub enum CoveredBy {
 	/// A person's, to this exact call.
 	Consent(ConsentId),
-	/// The Owner's, given to a Duty in advance.
+	/// An Administrator's, given to a Duty in advance.
 	AdvanceConsent(ConsentId),
 }
 
@@ -295,13 +298,15 @@ impl ExternalOperation {
 	/// recorded: nobody could consent to it.
 	pub fn reserve(
 		new: NewOperation,
-		scope: &ConnectionScope,
+		connection: WorkspaceConnection<'_>,
 		by: &TaskRun,
 		authority: &RunAuthority,
 		now: DateTime<Utc>,
 	) -> Result<Self> {
-		let call = new.key.admit(&new.payload, scope, by, authority, now)?;
-		let decision = decide(scope, &call, new.effect)?;
+		let call = new
+			.key
+			.admit(&new.payload, connection, by, authority, now)?;
+		let decision = decide(connection, &call, new.effect)?;
 		Ok(Self {
 			id: new.id,
 			key: new.key,
@@ -357,12 +362,12 @@ impl ExternalOperation {
 	pub fn join(
 		&mut self,
 		payload: &Payload,
-		scope: &ConnectionScope,
+		connection: WorkspaceConnection<'_>,
 		by: &TaskRun,
 		authority: &RunAuthority,
 		now: DateTime<Utc>,
 	) -> Result<Joined> {
-		let call = self.key.admit(payload, scope, by, authority, now)?;
+		let call = self.key.admit(payload, connection, by, authority, now)?;
 		let operation = self.id;
 		if self.was_sent() {
 			return if call == self.call() {
@@ -446,14 +451,14 @@ impl ExternalOperation {
 			}
 			Cover::Advance {
 				consent,
-				workspace,
+				granter,
 				execution,
 			} => {
-				if workspace.id != self.key.workspace_id {
+				if consent.workspace_id != self.key.workspace_id {
 					return Err(ConsentRefusal::OtherCall);
 				}
 				execution.check(&self.key)?;
-				consent.permits(workspace, execution.duty_id(), &self.call(), now)?;
+				consent.permits(granter, execution.duty_id(), &self.call(), now)?;
 				Ok(CoveredBy::AdvanceConsent(consent.id))
 			}
 		}
@@ -526,8 +531,8 @@ impl ExternalOperation {
 				.ok_or_else(|| Error::Invalid("the operation's Work Claim is missing".into()))?;
 			claim.authorizes(self.dispatcher_run_id, hold.claim_generation, now)?;
 		}
-		self.key.require_in(checks.scope)?;
-		checks.scope.covers(&self.call())?;
+		self.key.require_in(checks.connection)?;
+		checks.connection.scope().covers(&self.call())?;
 		if self.consent.is_some() {
 			let cover = checks.cover.ok_or(ConsentRefusal::Undecided)?;
 			self.consent = Some(self.covered_by(cover, now)?);
@@ -618,7 +623,7 @@ impl ExternalOperation {
 		Ok(Settlement::First(outcome))
 	}
 
-	/// What the Requester or the Owner says about this operation, and no other (ADR 0283).
+	/// What the Requester or an Administrator says about this operation, and no other (ADR 0283).
 	pub fn answer(
 		&mut self,
 		by: Access,
@@ -690,7 +695,7 @@ impl ExternalOperation {
 			return Err(Error::Invalid("the operation is of another Task".into()));
 		}
 		by.within(self.key.workspace_id)?;
-		by.require_requester_or_owner(task.requester_identity_id)
+		by.require_requester_or_administrator(task.requester_identity_id)
 	}
 
 	fn set(&mut self, state: OperationState, now: DateTime<Utc>) {
@@ -706,8 +711,8 @@ pub struct DispatchChecks<'a> {
 	pub authority: &'a RunAuthority,
 	/// The current row of the operation's Work Claim, if it has one.
 	pub claim: Option<&'a WorkClaim>,
-	/// What the Connection allows now.
-	pub scope: &'a ConnectionScope,
+	/// What the Connection allows the Workspace now.
+	pub connection: WorkspaceConnection<'a>,
 	/// `None` for a call that needs no consent.
 	pub cover: Option<Cover<'a>>,
 }
@@ -722,10 +727,10 @@ pub enum Cover<'a> {
 		task: &'a Task,
 		decider: Option<Access>,
 	},
-	/// Current Duty, event, Task and membership for an advance grant.
+	/// Current Duty, event, Task and access of the granter for an advance grant.
 	Advance {
 		consent: &'a AdvanceConsent,
-		workspace: &'a Workspace,
+		granter: Option<Access>,
 		execution: crate::duties::DutyExecution<'a>,
 	},
 }

@@ -16,7 +16,9 @@ pub mod run;
 pub mod specialist;
 
 pub use goal::{Goal, GoalChange, GoalProposal, GoalText};
-pub use run::{AgentRef, Leave, RunAuthority, RunKind, RunPhase, RunRefusal, Stall, TaskRun};
+pub use run::{
+	AgentRef, Leave, RunAuthority, RunKind, RunPhase, RunRefusal, Stall, TaskRun, WaitReason,
+};
 
 /// How many participants start on a new Task unless its Requester says otherwise.
 pub const DEFAULT_INITIAL_PARTICIPANTS: u16 = 3;
@@ -25,7 +27,8 @@ pub const DEFAULT_MAX_JUDGMENT_ATTEMPTS: u32 = 5;
 pub const DEFAULT_MAX_REVIEW_ROUNDS: u32 = 3;
 /// What a Task without its own amount keeps for its Goal judge: half a credit.
 pub const DEFAULT_JUDGE_HEADROOM_NANOCREDITS: i64 = 500_000_000;
-const MAX_CONCURRENCY: u16 = 64;
+/// The most Runs of one Task that execute at the same time (ADR 0284).
+pub const MAX_CONCURRENCY: u16 = 1024;
 const MAX_ATTEMPTS: u32 = 100;
 const MAX_TITLE_CHARS: usize = 200;
 
@@ -74,11 +77,13 @@ refusals! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct TaskLimits {
-	/// How many participants start at once: one or more.
+	/// How many participants start at once: 1 to [`MAX_CONCURRENCY`].
 	pub initial_participants: u16,
-	/// How many of its Runs may execute at the same time.
+	/// How many of its Runs may execute at the same time, with peers that join later: from
+	/// `initial_participants` to [`MAX_CONCURRENCY`].
 	pub max_concurrency: u16,
-	/// What the Task may spend on top of the Workspace's own limit; `None` sets no lower limit.
+	/// What the Task may spend inside the limits of its Workspace and Tenant; `None` sets no lower
+	/// one.
 	pub budget_limit_nanocredits: Option<i64>,
 	/// The part of the allowance only the Goal judge may use. `None` takes a tenth of the Task's
 	/// limit, or [`DEFAULT_JUDGE_HEADROOM_NANOCREDITS`] without one.
@@ -118,7 +123,7 @@ impl TaskLimits {
 		if self.max_concurrency < self.initial_participants
 			|| self.max_concurrency > MAX_CONCURRENCY
 		{
-			return refuse("max_concurrency covers the initial participants and is at most 64");
+			return refuse("max_concurrency covers the initial participants and is at most 1024");
 		}
 		if !(1..=MAX_ATTEMPTS).contains(&self.max_judgment_attempts)
 			|| self.max_all_retired_review_rounds > MAX_ATTEMPTS
@@ -129,15 +134,18 @@ impl TaskLimits {
 		if headroom < 0 {
 			return refuse("the Goal judge's headroom cannot be negative");
 		}
-		// With no room below the headroom, only the judge could ever spend.
-		if self
-			.budget_limit_nanocredits
-			.is_some_and(|limit| limit <= headroom)
-		{
-			return refuse("the Task's Budget must exceed the headroom kept for its Goal judge");
-		}
-		Ok(())
+		require_room_for_work(self.budget_limit_nanocredits, headroom)
 	}
+}
+
+/// With no room beside the judge's headroom, only the judge could ever spend.
+fn require_room_for_work(limit: Option<i64>, headroom: i64) -> Result<()> {
+	if limit.is_some_and(|limit| limit <= headroom) {
+		return Err(Error::Invalid(
+			"the Task's Budget must exceed the headroom kept for its Goal judge".into(),
+		));
+	}
+	Ok(())
 }
 
 /// What starts a Task. A Duty event and a direct request use the same entry point (ADR 0287).
@@ -262,11 +270,11 @@ impl Task {
 		Ok(())
 	}
 
-	/// The Requester or the Owner says to go on, with more judgments or reviews if the Task ran
-	/// out of them. Counts already used stay used.
+	/// The Requester or an Administrator says to go on, with more judgments or reviews if the Task
+	/// ran out of them. Counts already used stay used.
 	pub fn go_on(&mut self, by: Access, allow: MoreRoom, now: DateTime<Utc>) -> Result<()> {
 		by.within(self.workspace_id)?;
-		by.require_requester_or_owner(self.requester_identity_id)?;
+		by.require_requester_or_administrator(self.requester_identity_id)?;
 		self.require_open()?;
 		if self.status != TaskStatus::WaitingForHuman {
 			return Err(TaskRefusal::NotWaiting.into());
@@ -288,11 +296,28 @@ impl Task {
 		Ok(())
 	}
 
-	/// Its Requester or the Owner ends it. Published Artifacts, costs and pending external
+	/// Change what the open Task may spend, so that Runs that wait for money can go on. What it
+	/// keeps for its Goal judge stays the same.
+	///
+	/// It does not ask who wants the change: the caller has checked that the person may answer for
+	/// the Task ([`Access::require_requester_or_administrator`]).
+	pub fn update_budget_limit(
+		&mut self,
+		budget_limit_nanocredits: Option<i64>,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		self.require_open()?;
+		require_room_for_work(budget_limit_nanocredits, self.judge_headroom_nanocredits)?;
+		self.budget_limit_nanocredits = budget_limit_nanocredits;
+		self.updated_at = now;
+		Ok(())
+	}
+
+	/// Its Requester or an Administrator ends it. Published Artifacts, costs and pending external
 	/// operations stay as they are.
 	pub fn stop(&mut self, by: Access, now: DateTime<Utc>) -> Result<()> {
 		by.within(self.workspace_id)?;
-		by.require_requester_or_owner(self.requester_identity_id)?;
+		by.require_requester_or_administrator(self.requester_identity_id)?;
 		self.require_open()?;
 		self.set(TaskStatus::Stopped, now);
 		Ok(())

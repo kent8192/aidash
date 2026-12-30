@@ -1,13 +1,12 @@
-//! A Plugin copy as a Workspace has it: whether a person saved and enabled it, and what the last
-//! test of it showed (ADR 0286).
+//! A Plugin copy in the Tenant Registry: whether an Administrator saved and enabled it, and what
+//! the last test of it showed (ADR 0286).
 //!
-//! Only a person enables a Plugin. A passed test, a met Goal and a Marketplace entry do not.
-use super::{AgentPluginRef, CheckReport};
-use crate::ids::{IdentityId, PluginId, WorkspaceId};
-use crate::task::Actor;
+//! An Administrator enables a Plugin. A passed test, a met Goal and a Marketplace entry do not.
+use super::{AgentPluginRef, CheckReport, PluginSource, PromotedArtifact};
+use crate::ids::{IdentityId, PluginId, TenantId};
+use crate::tenant::TenantAccess;
 use crate::text::refusals;
-use crate::workspace::Access;
-use crate::{Error, Result};
+use crate::{Error, ForbiddenReason, Result};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -17,11 +16,11 @@ refusals! {
 	pub enum PluginRefusal {
 		NotEnabled => (
 			"plugin_not_enabled", MaySucceed,
-			"Nobody has enabled this Plugin in the Workspace. A person saves and enables it."
+			"Nobody has enabled this Plugin in the Tenant Registry. An Administrator saves and enables it."
 		),
 		DataNotKept => (
 			"plugin_data_not_kept", MaySucceed,
-			"This Plugin keeps no data between Runs. A person can turn that on for it."
+			"This Plugin keeps no data between Runs. An Administrator can turn that on for it."
 		),
 		DataMoved { current: i64 } => (
 			"plugin_data_moved", FailsAgain,
@@ -31,15 +30,15 @@ refusals! {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct WorkspacePlugin {
+pub struct TenantPlugin {
 	pub id: PluginId,
-	pub workspace_id: WorkspaceId,
+	pub tenant_id: TenantId,
 	/// The pinned copy. A changed package is another copy with an id of its own.
 	pub package: AgentPluginRef,
-	/// The person who keeps it. An Agent can bring a package in for a test and no further.
+	/// Who keeps it. Until then it is there to be tested.
 	pub saved_by: Option<IdentityId>,
 	pub enabled: bool,
-	/// Whether it keeps data between Runs. Off until a person turns it on.
+	/// Whether it keeps data between Runs. Off until an Administrator turns it on.
 	pub keeps_data: bool,
 	/// For people to read. Nothing depends on it.
 	pub last_check: Option<CheckReport>,
@@ -47,20 +46,44 @@ pub struct WorkspacePlugin {
 	pub updated_at: DateTime<Utc>,
 }
 
-impl WorkspacePlugin {
-	/// Pin a copy in the Workspace, so it can be tested. No Run can use it yet.
+impl TenantPlugin {
+	/// Pin a public package in the Tenant Registry, so that it can be tested. No Run can use it
+	/// yet.
+	///
+	/// An Artifact is not public: see [`promote`](Self::promote).
 	pub fn pin(
 		id: PluginId,
-		workspace: WorkspaceId,
+		by: TenantAccess,
 		package: AgentPluginRef,
-		by: Actor<'_>,
 		now: DateTime<Utc>,
 	) -> Result<Self> {
-		by.within(workspace, now)?;
+		if matches!(package.source, PluginSource::Artifact { .. }) {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
+		}
+		Self::unsaved(id, by, package, now)
+	}
+
+	/// Pin a package that an Agent made in one of the Tenant's Workspaces.
+	pub fn promote(
+		id: PluginId,
+		by: TenantAccess,
+		artifact: PromotedArtifact,
+		now: DateTime<Utc>,
+	) -> Result<Self> {
+		Self::unsaved(id, by, artifact.into_package(by.tenant_id())?, now)
+	}
+
+	fn unsaved(
+		id: PluginId,
+		by: TenantAccess,
+		package: AgentPluginRef,
+		now: DateTime<Utc>,
+	) -> Result<Self> {
+		by.require_administrator(by.tenant_id())?;
 		package.validate()?;
 		Ok(Self {
 			id,
-			workspace_id: workspace,
+			tenant_id: by.tenant_id(),
 			package,
 			saved_by: None,
 			enabled: false,
@@ -81,9 +104,9 @@ impl WorkspacePlugin {
 		Ok(())
 	}
 
-	/// A person keeps the Plugin and lets Runs use it.
-	pub fn save_and_enable(&mut self, by: Access, now: DateTime<Utc>) -> Result<()> {
-		by.within(self.workspace_id)?;
+	/// Keep the Plugin and let Runs use it.
+	pub fn save_and_enable(&mut self, by: TenantAccess, now: DateTime<Utc>) -> Result<()> {
+		by.require_administrator(self.tenant_id)?;
 		self.saved_by.get_or_insert(by.identity_id());
 		self.enabled = true;
 		self.updated_at = now;
@@ -91,32 +114,32 @@ impl WorkspacePlugin {
 	}
 
 	/// No Run that starts from now on gets it.
-	pub fn disable(&mut self, by: Access, now: DateTime<Utc>) -> Result<()> {
-		by.within(self.workspace_id)?;
+	pub fn disable(&mut self, by: TenantAccess, now: DateTime<Utc>) -> Result<()> {
+		by.require_administrator(self.tenant_id)?;
 		self.enabled = false;
 		self.updated_at = now;
 		Ok(())
 	}
 
-	pub fn keep_data(&mut self, by: Access, keep: bool, now: DateTime<Utc>) -> Result<()> {
-		by.within(self.workspace_id)?;
+	pub fn keep_data(&mut self, by: TenantAccess, keep: bool, now: DateTime<Utc>) -> Result<()> {
+		by.require_administrator(self.tenant_id)?;
 		self.keeps_data = keep;
 		self.updated_at = now;
 		Ok(())
 	}
 }
 
-/// The enabled copy that an Agent of `workspace` names. The Agent's own pin gives it no right to
-/// the Plugin.
+/// The enabled copy that an Agent of `tenant` names. The Agent's own pin gives it no right to the
+/// Plugin.
 pub fn require_enabled<'a>(
-	saved: &'a [WorkspacePlugin],
-	workspace: WorkspaceId,
+	saved: &'a [TenantPlugin],
+	tenant: TenantId,
 	wanted: &AgentPluginRef,
-) -> std::result::Result<&'a WorkspacePlugin, PluginRefusal> {
+) -> std::result::Result<&'a TenantPlugin, PluginRefusal> {
 	saved
 		.iter()
 		.find(|plugin| {
-			plugin.workspace_id == workspace
+			plugin.tenant_id == tenant
 				&& plugin.enabled
 				&& plugin.saved_by.is_some()
 				&& plugin.package == *wanted
