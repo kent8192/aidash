@@ -192,6 +192,9 @@ test("formatting JSON changes nothing but the space between its parts", () => {
 }`,
   );
   assert.equal(formatJson("{not json"), null);
+  // Half a megabyte that would take a hundred times as much with its indents.
+  const deep = `${"[".repeat(190)}${"0,".repeat(250_000)}0${"]".repeat(190)}`;
+  assert.equal(formatJson(deep), null);
 });
 
 test("XLSX shows cached formula results, stored formats and merges", async () => {

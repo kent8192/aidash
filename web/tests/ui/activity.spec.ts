@@ -480,6 +480,7 @@ test("tables, JSON and code open here, and nothing in them runs", async ({
     ["result.json", "application/json", '{"best":2,"why":["evidence"]}'],
     ["check.py", "text/x-python", 'print("<img src=x onerror=alert(1)>")\n'],
     ["notes.txt", "text/plain", "one\ntwo\nthree\n"],
+    ["long.log", "text/plain", `${"line\n".repeat(19_999)}the last one\n`],
   ] as const;
   for (const [index, [name, media_type, content]] of files.entries()) {
     const id = uuid(520 + index);
@@ -521,4 +522,17 @@ test("tables, JSON and code open here, and nothing in them runs", async ({
   await open("notes.txt");
   await expect(dialog).toContainText("3 lines");
   await expect(dialog.getByRole("button", { name: "Copy text" })).toBeVisible();
+  await close();
+
+  await open("long.log");
+  await expect(dialog).toContainText("20000 lines");
+  // The rest of a long file comes as someone gets there.
+  await expect(dialog).not.toContainText("the last one");
+  const box = dialog.locator("div:has(> div > pre)");
+  await expect
+    .poll(async () => {
+      await box.evaluate((element) => element.scrollTo(0, 1e9));
+      return dialog.getByText("the last one").count();
+    })
+    .toBe(1);
 });

@@ -89,12 +89,28 @@ export function TextFilePreview({
 
 const BLOCK = 200;
 const LINE_HEIGHT = 18;
-/** The browser only lays out the blocks of lines that are in view. */
+/** So many blocks at first, and again whenever someone nears their end. */
+const BLOCKS = 50;
+const NEAR_END = 2_000;
+/**
+ * The browser only lays out the blocks of lines that are in view. The others
+ * come while someone scrolls, because a file can hold millions of lines.
+ */
 function Lines({ lines }: { lines: string[] }) {
   const digits = String(lines.length).length;
+  const [most, setMost] = useState(BLOCKS);
+  const blocks = Math.ceil(lines.length / BLOCK);
   return (
-    <div className="max-h-[70vh] overflow-auto rounded-md border border-border bg-raised py-2 font-mono text-xs">
-      {Array.from({ length: Math.ceil(lines.length / BLOCK) }, (_, block) => {
+    <div
+      onScroll={({
+        currentTarget: { scrollHeight, scrollTop, clientHeight },
+      }) => {
+        if (most < blocks && scrollHeight - scrollTop - clientHeight < NEAR_END)
+          setMost(most + BLOCKS);
+      }}
+      className="max-h-[70vh] overflow-auto rounded-md border border-border bg-raised py-2 font-mono text-xs"
+    >
+      {Array.from({ length: Math.min(blocks, most) }, (_, block) => {
         const start = block * BLOCK;
         const own = lines.slice(start, start + BLOCK);
         const height = own.length * LINE_HEIGHT;
