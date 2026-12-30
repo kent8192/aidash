@@ -4,6 +4,7 @@ mod configurator;
 mod demand;
 mod directory;
 pub(crate) mod registry;
+mod retention;
 pub(crate) mod tenants;
 use crate::{
 	Error, Result,
@@ -14,6 +15,7 @@ use crate::{
 	identity,
 	models::*,
 	resources, tasks_db,
+	telemetry::{self, runs::Counted},
 };
 use aidash_application::{
 	self as app, OutsideTx,
@@ -289,7 +291,7 @@ impl WorkspaceRepository for Store {
 			.tenant()
 			.map(TenantId::from)
 			.ok_or_else(|| Error::Internal("A Workspace scope without a Tenant".into()))?;
-		let (output, revoked) = self
+		let (output, revoked, counted) = self
 			.pool
 			.atomic_with(outside, &scope, async move |tx| {
 				use crate::database::lock_order::{self, SortedIds};
@@ -317,9 +319,17 @@ impl WorkspaceRepository for Store {
 				state.share_tenant_spending(spending, now);
 				let before = state.clone();
 				let output = change(&mut state, now)?;
+				state.note_phase_changes(&before, now);
 				if let Some(limits) = &self.limits {
 					limits.admit(tx, &before, &state, now).await?;
 				}
+				let counted = telemetry::should_sample_metrics()
+					.then(|| Counted::between(&before, &state, now))
+					.transpose()
+					.unwrap_or_else(|error| {
+						tracing::warn!(%workspace, %error, "a change is missing in the metrics");
+						None
+					});
 				Box::pin(save(tx, &before, &state, metadata, now)).await?;
 				let mut revoked = Vec::new();
 				for (id, task) in &before.tasks {
@@ -337,9 +347,12 @@ impl WorkspaceRepository for Store {
 						}
 					}
 				}
-				Ok((output, revoked))
+				Ok((output, revoked, counted))
 			})
 			.await?;
+		if let Some(counted) = counted {
+			counted.record();
+		}
 		// A failed commit never tears down the current generation's connections.
 		for (id, previous) in revoked {
 			self.revocations.revoke(workspace, id, previous);

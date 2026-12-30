@@ -51,6 +51,7 @@ pub mod research;
 pub mod retry;
 pub mod rotation;
 pub mod run_activity;
+pub mod run_alert;
 pub mod run_input;
 pub mod scaling;
 pub mod scratch;
@@ -125,7 +126,8 @@ pub use ids::{ArtifactId, CandidateId, ExecutionGeneration, RunId, TaskId, Tenan
 pub use judgment::JudgmentAttempt;
 pub use message::{BoardEntry, BoardEntryKind, Message};
 pub use notice::{Notice, RunInbox};
-pub use run_activity::{HarnessKind, RunActivity, RunActivityKind};
+pub use run_activity::{HarnessKind, RunActivity, RunActivityContent, RunActivityKind};
+pub use run_alert::{RunAlert, RunAlertKind, RunAlertTracker, RunCondition, RunWaitDetail};
 pub use scratch::{ScratchCheckpoint, ScratchSpace};
 pub use task::{RunAuthority, RunKind, RunPhase, Task, TaskRun, TaskStatus, WaitReason};
 pub use tenant::{

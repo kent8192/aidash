@@ -13,6 +13,7 @@ use aidash_domain::{
 	WorkspaceId,
 	capabilities::Digest,
 	ids::{FileId, IdentityId},
+	run_activity::SharedSource,
 	workspace_files::{FileContent, WorkspaceFile},
 };
 use chrono::{DateTime, Duration, Utc};
@@ -475,6 +476,9 @@ impl WorkspaceState {
 		self.file_version(person, id, 1)?;
 		for row in self.files.versions.values_mut().filter(|v| v.file.id == id) {
 			row.file.delete(by, now)?;
+		}
+		for state in self.tasks.values_mut() {
+			state.forget_texts_of(SharedSource::File(id))?;
 		}
 		Ok(())
 	}

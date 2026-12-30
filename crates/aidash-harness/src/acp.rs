@@ -120,6 +120,9 @@ struct Open {
 	model: Option<String>,
 	/// How many tokens of its context window the session fills, and of how many.
 	context: Option<(u64, u64)>,
+	/// The tools that the harness has run in this turn, the latest last.
+	#[serde(default)]
+	calls: Vec<events::OpenCall>,
 	receipts: Vec<tools::Receipt>,
 	parting: Option<Parting>,
 	/// Since when another execution of the Run waits for its report.
@@ -346,6 +349,7 @@ fn begin(
 		seen: None,
 		model: None,
 		context: None,
+		calls: Vec::new(),
 		receipts: Vec::new(),
 		parting: None,
 		orphaned_at: None,

@@ -20,6 +20,8 @@ use tracing_subscriber::{
 	EnvFilter, Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _,
 };
 
+pub(crate) mod runs;
+
 /// Histogram bounds the former Prometheus recorder set explicitly.
 const ADMISSION_WAIT_BOUNDS: &[f64] = &[0.01, 0.1, 0.5, 1.0, 3.0, 10.0, 30.0, 60.0, 300.0, 1800.0];
 /// External Agent turns and waits run from sub-second replies to an hour-long
@@ -160,6 +162,7 @@ fn initialize_metrics(providers: &Providers) {
 			ADMISSION_WAIT_BOUNDS,
 		);
 		recorder.set_histogram_bounds(EXTERNAL_AGENT_HISTOGRAMS.into_iter(), EXTERNAL_AGENT_BOUNDS);
+		recorder.set_histogram_bounds(std::iter::once(runs::REPLY_SECONDS), runs::REPLY_BOUNDS);
 		// A recorder installed earlier (an embedding host's, or a test's) wins.
 		metrics::set_global_recorder(recorder).is_err() || providers.exports_metrics
 	});

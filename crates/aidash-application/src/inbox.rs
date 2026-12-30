@@ -10,8 +10,8 @@ use crate::{
 	tenants::{TenantDirectory, TenantState},
 };
 use aidash_domain::{
-	BoardEntryKind, CandidateStatus, Duty, ExactCall, RunPhase, Task, TaskId, TaskStatus, TenantId,
-	WaitReason, WorkspaceId,
+	BoardEntryKind, CandidateStatus, Duty, ExactCall, RunAlertKind, RunId, RunPhase, Task, TaskId,
+	TaskStatus, TenantId, WaitReason, WorkspaceId,
 	budgets::Purpose,
 	duties::{DutyStatus, EventOutcome},
 	ids::IdentityId,
@@ -45,6 +45,8 @@ pub enum InboxItemKind {
 	DutyAttention,
 	/// A Connection needs its key or its sign-in again.
 	ConnectionReconnect,
+	/// A Run of an open Task is not going well.
+	RunAlert,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -58,6 +60,9 @@ pub struct InboxItem {
 	pub workspace_label: Option<String>,
 	pub task_id: Option<TaskId>,
 	pub task_title: Option<String>,
+	/// The Run that a [`RunAlert`](InboxItemKind::RunAlert) is about, and what is wrong with it.
+	pub run_id: Option<RunId>,
+	pub alert_kind: Option<RunAlertKind>,
 	pub summary: String,
 	pub created_at: DateTime<Utc>,
 }
@@ -133,6 +138,8 @@ impl TenantState {
 				workspace_label: None,
 				task_id: None,
 				task_title: None,
+				run_id: None,
+				alert_kind: None,
 				summary: connection.name.clone(),
 				created_at: connection.updated_at,
 			})
@@ -186,6 +193,17 @@ impl WorkspaceState {
 				add(InboxItemKind::BudgetExhausted, waiting);
 			}
 		}
+		for alert in self.run_alerts(person, now)? {
+			if alert.may_act && !alert.acknowledged {
+				let task = &self.task(alert.task_id)?.task;
+				let waiting = (alert.id, alert.summary, alert.detected_at);
+				items.push(InboxItem {
+					run_id: Some(alert.run_id),
+					alert_kind: Some(alert.kind),
+					..self.item(InboxItemKind::RunAlert, Some(task), waiting)
+				});
+			}
+		}
 		items.extend(
 			self.duties
 				.duties
@@ -210,6 +228,8 @@ impl WorkspaceState {
 			workspace_label: Some(self.workspace.label.clone()),
 			task_id: task.map(|task| task.id),
 			task_title: task.map(|task| task.title.clone()),
+			run_id: None,
+			alert_kind: None,
 			summary,
 			created_at,
 		}

@@ -584,6 +584,13 @@ async fn writes_separate_external_agent_records_from_the_wire() {
 		json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Slide prepared."}}),
 		json!({"sessionUpdate": "tool_call", "toolCallId": "edit", "title": "Edit slides", "name": "edit_file", "kind": "edit", "status": "in_progress", "rawInput": {"slide": 3}, "locations": [{"path": "/work/slides.md", "line": 3}]}),
 		json!({"sessionUpdate": "tool_call_update", "toolCallId": "edit", "status": "completed", "rawOutput": {"exitCode": 0, "stdout": "Saved"}, "content": [{"type": "diff", "path": "/work/slides.md", "oldText": "Before", "newText": "After"}]}),
+		json!({"sessionUpdate": "tool_call", "toolCallId": "run", "title": "make", "kind": "execute", "status": "pending", "rawInput": {},
+			"_meta": {"claudeCode": {"toolName": "Bash", "session": "private"}}}),
+		json!({"sessionUpdate": "tool_call_update", "toolCallId": "run", "rawInput": {"command": "make"}, "name": "Shell",
+			"_meta": {"claudeCode": {"toolName": "Bash"}}}),
+		json!({"sessionUpdate": "tool_call_update", "toolCallId": "run", "status": "completed",
+			"_meta": {"terminal_exit": {"terminal_id": "run", "exit_code": 2, "signal": null}}}),
+		json!({"sessionUpdate": "tool_call_update", "toolCallId": "run", "_meta": {"terminal_exit": {"exit_code": "none"}}}),
 		json!({"sessionUpdate": "plan", "entries": [{"content": "Verify slide", "priority": "high", "status": "completed"}]}),
 		json!({"sessionUpdate": "plan_update", "plan": {"type": "markdown", "planId": "plan-1", "content": "Check the slide."}}),
 		json!({"sessionUpdate": "plan_removed", "planId": "plan-1"}),
@@ -678,10 +685,28 @@ async fn writes_separate_external_agent_records_from_the_wire() {
 	for (record, expected) in saved[1..].iter().zip(reported) {
 		assert_eq!(record["method"], "session/update");
 		assert_eq!(record["source"], "live");
-		for (key, value) in expected.as_object().unwrap() {
+		let told = expected.as_object().unwrap();
+		for (key, value) in told.iter().filter(|(key, _)| *key != "_meta") {
 			assert_eq!(&record["payload"][key], value, "{key} in {expected}");
 		}
+		// An adapter's extension can hold anything, so only two facts of it are kept.
+		assert!(record["payload"].get("_meta").is_none());
 	}
+	let run: Vec<_> = saved
+		.iter()
+		.map(|record| &record["payload"])
+		.filter(|payload| payload["toolCallId"] == "run")
+		.map(|payload| (&payload["name"], &payload["exitCode"]))
+		.collect();
+	assert_eq!(
+		run,
+		[
+			(&json!("Bash"), &Value::Null),
+			(&json!("Shell"), &Value::Null),
+			(&Value::Null, &json!(2)),
+			(&Value::Null, &Value::Null),
+		]
+	);
 	let first_usage = saved
 		.iter()
 		.find(|record| record["payload"]["sessionUpdate"] == "usage_update")

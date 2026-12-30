@@ -1,6 +1,6 @@
 use super::*;
 use aidash_domain::{
-	RunActivity, RunInbox, RunPhase, TaskRun, WorkClaim,
+	RunInbox, RunPhase, TaskRun, WorkClaim,
 	egress::EgressGrant,
 	ids::{MessageId, OperationId},
 	task::{
@@ -177,6 +177,7 @@ pub(super) async fn load(
 			metadata.past_claims.insert(id, past);
 		}
 		context.restore(s, id);
+		s.run_phase_changed_at.insert(id, row.phase_changed_at);
 		s.runs.insert(id, run);
 	}
 	for row in EgressGrants::rows(tx, ws).await? {
@@ -218,7 +219,7 @@ pub(super) async fn load(
 /// What `wait_reason` holds for a Run whose wait is over and that no Worker has taken yet.
 const RELEASED: &str = "released";
 
-fn wait_reason(s: &TaskState, run: &TaskRun) -> Option<String> {
+pub(super) fn wait_reason(s: &TaskState, run: &TaskRun) -> Option<String> {
 	if run.phase == RunPhase::Ready && s.released_waits.contains(&run.id) {
 		return Some(RELEASED.into());
 	}
@@ -251,27 +252,6 @@ fn same_context(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
 				&& prev.agents == s.agents
 				&& prev.available == s.available
 				&& prev.duty_input == s.duty_input))
-}
-
-fn activity_row(step: &RunActivity) -> Result<RunActivities> {
-	Ok(RunActivities {
-		id: step.id.get(),
-		workspace_id: step.workspace_id.get(),
-		task_id: step.task_id.get(),
-		run_id: step.run_id.get(),
-		sequence: number(step.sequence)?,
-		harness_kind: step.harness_kind.to_string(),
-		activity_kind: step.activity_kind.to_string(),
-		label: step.label.clone(),
-		status: step.status.clone(),
-		started_at: crate::database::postgres_timestamp(step.started_at),
-		finished_at: step.finished_at.map(crate::database::postgres_timestamp),
-		input_tokens: step.input_tokens.map(number).transpose()?,
-		output_tokens: step.output_tokens.map(number).transpose()?,
-		cost_nanocredits: step.cost_nanocredits,
-		source_bytes_read: number(step.source_bytes_read)?,
-		payload: to_value(&step.payload)?,
-	})
 }
 
 pub(super) async fn save(
@@ -336,6 +316,7 @@ pub(super) async fn save(
 		} else {
 			row.put(tx).await?;
 		}
+		steps::note_condition(tx, old, s, run, now).await?;
 	}
 	for (agent, specialist) in &s.specialists {
 		// A definition that a Run made for this Task never changes.
@@ -360,9 +341,7 @@ pub(super) async fn save(
 		.add(tx)
 		.await?;
 	}
-	for step in &s.activities {
-		activity_row(step)?.add(tx).await?;
-	}
+	steps::save(tx, old, s).await?;
 	// A lease both acquired and returned inside one transaction was never
 	// observable by the gateway. Only an active new grant may be admitted.
 	for grant in s

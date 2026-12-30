@@ -7,6 +7,7 @@ use aidash_domain::{
 	ids::GoalRevision,
 	judgment::{Applied, AttemptState, Verdict},
 	message::NewMessage,
+	run_activity::SharedSource,
 	task::{GoalChange, GoalText, MoreRoom, help::HelpStatus},
 };
 
@@ -160,6 +161,7 @@ impl WorkspaceState {
 			return Err(missing("Artifact"));
 		}
 		state.withdrawn.insert(version);
+		state.forget_texts_of(SharedSource::Artifact(version))?;
 		for candidate in &mut state.candidates {
 			if candidate.artifact_versions.contains(&version)
 				&& matches!(

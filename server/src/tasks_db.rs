@@ -16,7 +16,9 @@ mod discussion;
 mod effects;
 mod judgment;
 mod runs;
+mod steps;
 pub(crate) use runs::past_claims;
+pub(crate) use steps::content_of;
 
 #[cfg(test)]
 mod tests;
@@ -104,6 +106,10 @@ pub(crate) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<Meta
 				delivered_at: row.outcome_delivered_at,
 				dreaming_pending: false,
 				activities: Vec::new(),
+				activity_contents: Vec::new(),
+				counted_calls: Vec::new(),
+				counted_replies: Vec::new(),
+				run_phase_changed_at: BTreeMap::new(),
 			},
 		);
 	}
@@ -228,5 +234,6 @@ pub(crate) async fn save(
 			task_row(s, &metadata)?.put(tx).await?;
 		}
 	}
+	steps::forget_deleted_files(tx, before, state).await?;
 	effects::save(tx, before, state, now).await
 }
