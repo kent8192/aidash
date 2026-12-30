@@ -1,7 +1,11 @@
 //! Each Pod and Scratch Space belongs to a single Run or disposable isolated session.
 //! The v3 Runner still expects a task envelope, with the execution generation on its fence.
 use super::{MAX_RUNNER_RESPONSE_BYTES, RunnerHttp, refusal};
-use aidash_application::{Error, OutsideTx, Result, ports::tools::SessionScope, upstream::Service};
+use aidash_application::{
+	Error, OutsideTx, Result,
+	ports::tools::{SessionScope, TrialPlace},
+	upstream::Service,
+};
 use aidash_domain::{ForbiddenReason, scratch::execution_pod::PodCapacity};
 use aidash_runner_protocol::{
 	task::{BackgroundEnded, OperationRequest, Released, Stopped, Usage},
@@ -34,12 +38,16 @@ pub struct PodLease {
 impl PodLease {
 	fn envelope(&self, path: &str, body: &Value) -> Result<(String, Value)> {
 		let id = self.scope.id();
+		let place = match self.scope.place() {
+			TrialPlace::Tenant(tenant) => tenant.get(),
+			TrialPlace::Workspace(workspace) => workspace.get(),
+		};
 		let (task_id, generation) = match self.scope {
 			SessionScope::Run(auth) => (auth.task_id.get(), auth.generation.get() as u64),
 			SessionScope::Trial { .. } => (id, 1),
 		};
 		if id.is_nil()
-			|| self.scope.workspace_id().get().is_nil()
+			|| place.is_nil()
 			|| task_id.is_nil()
 			|| self.pod_id.is_nil()
 			|| generation == 0
@@ -48,9 +56,7 @@ impl PodLease {
 			|| ["scratch_space_id", "run_id"]
 				.iter()
 				.any(|name| body.get(name).is_some_and(|value| value != &json!(id)))
-			|| body
-				.get("node")
-				.is_some_and(|value| value != &json!(self.scope.workspace_id()))
+			|| body.get("node").is_some_and(|value| value != &json!(place))
 		{
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}

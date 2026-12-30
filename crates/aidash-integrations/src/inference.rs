@@ -52,7 +52,8 @@ pub fn run_subject(context: &Context) -> Result<aidash_capability::RunSubject> {
 		.as_ref()
 		.and_then(|scope| scope.call)
 		.ok_or_else(refused)?;
-	if context.workspace_id != run.workspace_id
+	if context.workspace_id != Some(run.workspace_id)
+		|| context.tenant_id.get().is_nil()
 		|| context.maintenance.is_some()
 		|| run.workspace_id.get().is_nil()
 		|| run.task_id.get().is_nil()
@@ -63,6 +64,7 @@ pub fn run_subject(context: &Context) -> Result<aidash_capability::RunSubject> {
 		return Err(refused());
 	}
 	Ok(aidash_capability::RunSubject {
+		tenant_id: context.tenant_id,
 		workspace_id: run.workspace_id.get(),
 		task_id: run.task_id.get(),
 		run_id: run.run_id.get(),
@@ -74,6 +76,7 @@ pub fn run_subject(context: &Context) -> Result<aidash_capability::RunSubject> {
 /// Bind a Worker reservation to its lease and admitted model. No operation
 /// can be minted until the transport sets the exact request bounds.
 pub fn run_context(
+	tenant_id: aidash_domain::TenantId,
 	run: aidash_domain::RunAuthority,
 	attempt: aidash_domain::ids::AttemptId,
 	credential_id: Option<uuid::Uuid>,
@@ -81,7 +84,8 @@ pub fn run_context(
 	model: &str,
 ) -> Result<Context> {
 	let context = Context {
-		workspace_id: run.workspace_id,
+		tenant_id,
+		workspace_id: Some(run.workspace_id),
 		run: Some(run),
 		maintenance: None,
 		provider_credential_id: credential_id,
@@ -121,9 +125,23 @@ fn scoped_context(base: &Context, mut scope: Inference) -> Result<Context> {
 	Ok(context)
 }
 
+/// Plan usage is a Run's in its Workspace, or a Tenant Configurator's turn in none.
+fn admit_plan(context: &Context) -> Result<()> {
+	if context.tenant_id.get().is_nil()
+		|| context.run.map(|run| run.workspace_id) != context.workspace_id
+		|| context.maintenance.is_some()
+		|| context.provider_credential_id.is_some()
+	{
+		return Err(Error::Plan(
+			aidash_domain::plan_connections::Failure::PersonalTenantOnly,
+		));
+	}
+	Ok(())
+}
+
 fn call_context(base: &Context, config: &ModelConfig, request: &ModelRequest) -> Result<Context> {
 	if request.cache_scope.as_ref().is_some_and(|scope| {
-		!base.workspace_id.get().is_nil() && scope.workspace_id != base.workspace_id
+		!base.tenant_id.get().is_nil() && Some(scope.workspace_id) != base.workspace_id
 	}) || base.run.is_some_and(|authority| {
 		request
 			.routing_run
@@ -149,7 +167,7 @@ fn call_context(base: &Context, config: &ModelConfig, request: &ModelRequest) ->
 	)
 }
 
-/// Evaluate current catalog evidence and the Workspace requirement for either wire API.
+/// Evaluate current catalog evidence and the data protection requirement for either wire API.
 pub(crate) async fn verified_routes(
 	outside: &mut aidash_application::OutsideTx,
 	clients: &crate::keyless::Clients,
@@ -592,13 +610,14 @@ pub fn salted_provider_with_media(
 			}))
 		}
 		"chatgpt" => Err(Error::Plan(
-			aidash_domain::plan_connections::Failure::PersonalWorkspaceOnly,
+			aidash_domain::plan_connections::Failure::PersonalTenantOnly,
 		)),
 		_ => Err(Error::Invalid("unsupported model provider".into())),
 	}
 }
 
-/// Build the Responses transport for one Personal Workspace Run. The server
+/// Build the Responses transport for a Run or a Configurator's turn in a
+/// Personal Tenant. The server
 /// supplies the owner's Scope and PlanAccess (or its policy-reloading wrapper).
 /// The generic provider constructors cannot authorize a plan.
 pub fn plan_provider(
@@ -611,15 +630,10 @@ pub fn plan_provider(
 	media_opener: Option<Arc<dyn MediaOpener>>,
 ) -> Result<Arc<dyn ModelProvider>> {
 	use aidash_domain::plan_connections::Failure;
-	if context.workspace_id != scope.workspace_id()
-		|| context
-			.run
-			.is_none_or(|run| run.workspace_id != scope.workspace_id())
-		|| context.maintenance.is_some()
-		|| context.provider_credential_id.is_some()
-	{
-		return Err(Error::Plan(Failure::PersonalWorkspaceOnly));
+	if context.tenant_id != scope.tenant_id() {
+		return Err(Error::Plan(Failure::PersonalTenantOnly));
 	}
+	admit_plan(&context)?;
 	if !config.uses_plan_connection() {
 		return Err(Error::Plan(Failure::Misconfigured));
 	}

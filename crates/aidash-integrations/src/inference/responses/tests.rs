@@ -908,23 +908,15 @@ fn stream_response(events: &[Value]) -> axum::response::Response {
 	([(header::CONTENT_TYPE, "text/event-stream")], sse(events)).into_response()
 }
 
-fn personal_scope(
-	workspace_id: aidash_domain::WorkspaceId,
-) -> aidash_domain::plan_connections::Scope {
-	use aidash_domain::{
-		Workspace, WorkspaceKind, plan_connections::Scope, workspace::WorkspaceSlug,
-	};
+fn personal_scope(tenant_id: aidash_domain::TenantId) -> aidash_domain::plan_connections::Scope {
 	let owner = uuid::Uuid::new_v4().into();
-	let workspace = Workspace::new(
-		workspace_id,
-		WorkspaceKind::Personal,
+	let tenant = aidash_application::test_support::tenant(
+		tenant_id,
+		aidash_domain::TenantKind::Personal,
 		owner,
-		WorkspaceSlug::parse("personal").unwrap(),
-		"Personal",
 		chrono::Utc::now(),
-	)
-	.unwrap();
-	Scope::of(&workspace, owner).unwrap()
+	);
+	aidash_domain::plan_connections::Scope::of(&tenant, owner).unwrap()
 }
 
 #[tokio::test]
@@ -937,7 +929,7 @@ async fn a_plan_requires_the_personal_owners_scope_and_this_runs_cache_authority
 			access.clone(),
 			plan.context.clone()
 		),
-		Err(Error::Plan(Failure::PersonalWorkspaceOnly))
+		Err(Error::Plan(Failure::PersonalTenantOnly))
 	));
 	assert!(matches!(
 		crate::inference::plan_provider(
@@ -949,7 +941,21 @@ async fn a_plan_requires_the_personal_owners_scope_and_this_runs_cache_authority
 			None,
 			None
 		),
-		Err(Error::Plan(Failure::PersonalWorkspaceOnly))
+		Err(Error::Plan(Failure::PersonalTenantOnly))
+	));
+	let mut other_workspace = plan.context.clone();
+	other_workspace.workspace_id = Some(uuid::Uuid::new_v4().into());
+	assert!(matches!(
+		crate::inference::plan_provider(
+			plan.clients.clone(),
+			plan.config.clone(),
+			access.clone(),
+			personal_scope(other_workspace.tenant_id),
+			other_workspace,
+			None,
+			None
+		),
+		Err(Error::Plan(Failure::PersonalTenantOnly))
 	));
 	let recorder = Recorder::default();
 	let mut cross_run = request();
@@ -987,17 +993,19 @@ async fn a_plan_requires_the_personal_owners_scope_and_this_runs_cache_authority
 	plan.context.provider_credential_id = Some(uuid::Uuid::new_v4());
 	assert!(matches!(
 		OutsideTx::test_root(async |outside| plan.infer(outside, request(), &recorder).await).await,
-		Err(Error::Plan(Failure::PersonalWorkspaceOnly))
+		Err(Error::Plan(Failure::PersonalTenantOnly))
 	));
 	assert!(access.reports.lock().unwrap().is_empty());
 }
 
 #[rstest::rstest]
-#[case::typed(true)]
-#[case::untyped(false)]
+#[case::typed(true, false)]
+#[case::untyped(false, false)]
+#[case::configurator_in_no_workspace(true, true)]
 #[tokio::test]
 async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer(
 	#[case] with_content_type: bool,
+	#[case] configurator: bool,
 ) {
 	let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
 	let history = seen.clone();
@@ -1019,13 +1027,17 @@ async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer(
 		}),
 	);
 	let (url, _server) = serve(app).await;
-	let (plan, access) = provider(&url, true);
+	let (mut plan, access) = provider(&url, true);
+	if configurator {
+		plan.context.run = None;
+		plan.context.workspace_id = None;
+	}
 	let recorder = Recorder::default();
 	let plan = crate::inference::plan_provider(
 		plan.clients,
 		plan.config,
 		plan.access,
-		personal_scope(plan.context.workspace_id),
+		personal_scope(plan.context.tenant_id),
 		plan.context,
 		None,
 		None,
@@ -1524,7 +1536,7 @@ mod openrouter {
 			source: &Source,
 		) -> Result<Access> {
 			assert_eq!(endpoint, "https://openrouter.ai/api/v1");
-			assert!(matches!(source, Source::Workspace { provider } if provider == "openrouter"));
+			assert!(matches!(source, Source::Tenant { provider } if provider == "openrouter"));
 			let inference = context.inference.as_ref().unwrap();
 			assert_eq!(inference.model, self.model);
 			if inference.operations == [aidash_application::provider_access::Operation::Chat] {

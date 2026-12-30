@@ -1,4 +1,4 @@
-//! Workspace Credential Broker adapter. Signing key material stays with the
+//! Credential Broker adapter. Signing key material stays with the
 //! injected signer (KMS in Enterprise).
 use crate::{Error, Result};
 use aidash_application::{
@@ -76,11 +76,13 @@ impl CapabilityIssuer {
 	}
 
 	fn claims(&self, context: &Context, credential: &ProviderCredential) -> Result<Claims> {
-		let workspace_id = context.workspace_id.get();
+		// A token names one Workspace, so a Tenant Configurator's call has none.
+		let workspace_id = context.workspace_id.ok_or_else(wrong_scope)?.get();
 		let provider = credential.provider.require_credential()?;
 		let resource = format!("{}{}", self.resource_prefix, credential.id);
 		if workspace_id.is_nil()
-			|| credential.workspace_id != context.workspace_id
+			|| context.tenant_id.get().is_nil()
+			|| credential.tenant_id != context.tenant_id
 			|| credential.id.is_nil()
 			|| context
 				.provider_credential_id
@@ -145,6 +147,7 @@ impl CapabilityIssuer {
 			exp: iat + TOKEN_TTL_SECS,
 			jti: Uuid::new_v4(),
 			kid: self.signer.kid().into(),
+			tenant_id: context.tenant_id,
 			workspace_id,
 			provider: provider.id().into(),
 			credential: credential.id,

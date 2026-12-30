@@ -398,6 +398,9 @@ fn remote(origin: &str, headers: &[(&str, &str)]) -> RemoteServer {
 	}
 }
 
+const TENANT: TenantId = TenantId::new(Uuid::from_u128(9));
+const WORKSPACE: WorkspaceId = WorkspaceId::new(Uuid::from_u128(1));
+
 async fn bind() -> (tokio::net::TcpListener, String) {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -410,7 +413,7 @@ fn sessions(permitted: &[&str], idle: Duration) -> McpPluginSessions {
 		ToolClients::new().unwrap(),
 		idle,
 	)
-	.scoped(WorkspaceId::new(Uuid::from_u128(1)))
+	.scoped(TENANT, WORKSPACE)
 }
 
 /// A fake MCP server at a permitted loopback origin, and the sessions that reach it.
@@ -979,12 +982,12 @@ struct StubRoute {
 
 #[async_trait::async_trait]
 impl aidash_application::workspace_secrets::SecretRouteSource for StubRoute {
-	fn workspace_id(&self) -> WorkspaceId {
-		WorkspaceId::new(Uuid::from_u128(1))
+	fn tenant_id(&self) -> TenantId {
+		TENANT
 	}
 	async fn route(&self) -> Result<aidash_application::workspace_secrets::SecretRoute> {
 		Ok(aidash_application::workspace_secrets::SecretRoute {
-			workspace_id: self.workspace_id(),
+			tenant_id: self.tenant_id(),
 			base: self.base.clone(),
 			token: secrecy::SecretString::from(self.token.to_owned()),
 		})
@@ -1004,7 +1007,7 @@ async fn a_brokered_secret_sends_every_request_to_the_broker_with_its_token_and_
 		host: "docs.example.com".into(),
 	};
 	aidash_application::OutsideTx::test_root(async |outside| {
-		let other = sessions.scoped(WorkspaceId::new(Uuid::from_u128(2)));
+		let other = sessions.scoped(TenantId::new(Uuid::from_u128(2)), WORKSPACE);
 		let server = server("demo");
 		for token in ["capability-token", "another-call"] {
 			let secret = CallSecret::Brokered {
@@ -1352,7 +1355,7 @@ async fn memory_shortage_refuses_only_new_sessions_for_an_over_share_workspace()
 		.with_memory_shortage(pressure.clone());
 	let light = fixture
 		.sessions
-		.scoped(WorkspaceId::new(Uuid::from_u128(2)));
+		.scoped(TENANT, WorkspaceId::new(Uuid::from_u128(2)));
 	let identity = server("demo");
 	for run in [fixture.run, Uuid::new_v4(), Uuid::new_v4()] {
 		fixture.list_for(run).await.unwrap();
@@ -1683,15 +1686,21 @@ async fn a_close_from_an_old_generation_cannot_cancel_its_successor_or_another_w
 		run_id: fixture.run.into(),
 		generation: ExecutionGeneration::FIRST.next().unwrap(),
 	};
-	let previous = fixture.sessions.bind(SessionScope::Run(original));
-	let current = fixture.sessions.bind(SessionScope::Run(RunAuthority {
-		generation: original.generation.next().unwrap(),
-		..original
-	}));
-	let other = fixture.sessions.bind(SessionScope::Run(RunAuthority {
-		workspace_id: Uuid::new_v4().into(),
-		..original
-	}));
+	let previous = fixture.sessions.bind(TENANT, original);
+	let current = fixture.sessions.bind(
+		TENANT,
+		RunAuthority {
+			generation: original.generation.next().unwrap(),
+			..original
+		},
+	);
+	let other = fixture.sessions.bind(
+		TENANT,
+		RunAuthority {
+			workspace_id: Uuid::new_v4().into(),
+			..original
+		},
+	);
 	aidash_application::OutsideTx::test_root(async |outside| {
 		let identity = server("demo");
 		for view in [&previous, &current, &other] {

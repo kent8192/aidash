@@ -48,7 +48,7 @@ pub(crate) async fn zdr_catalog(
 			if !response.status().is_success() {
 				return Err(crate::response::provider_rejection(
 					response,
-					matches!(source, Source::Workspace { .. }),
+					matches!(source, Source::Tenant { .. }),
 				)
 				.await);
 			}
@@ -59,7 +59,7 @@ pub(crate) async fn zdr_catalog(
 		.await
 }
 
-type CatalogScope = (String, aidash_domain::WorkspaceId, Option<uuid::Uuid>);
+type CatalogScope = (String, aidash_domain::TenantId, Option<uuid::Uuid>);
 type Catalogs = BTreeMap<CatalogScope, (Instant, Arc<[Value]>)>;
 /// A call is checked against the current catalog, cached for at most 30 seconds.
 /// No bearer, client, request content or runtime handle enters this cache.
@@ -73,14 +73,14 @@ pub async fn zdr_routes(
 	model: &str,
 ) -> Result<Vec<String>> {
 	let requirement = context.data_protection.requirement();
-	if !requirement.checks_routes() || !matches!(source, Source::Workspace { .. }) {
+	if !requirement.checks_routes() || !matches!(source, Source::Tenant { .. }) {
 		return Ok(vec![]);
 	}
 	static CATALOGS: OnceLock<Mutex<Catalogs>> = OnceLock::new();
 	let catalogs = CATALOGS.get_or_init(Mutex::default);
 	let key = (
 		endpoint.to_owned(),
-		context.workspace_id,
+		context.tenant_id,
 		context.provider_credential_id,
 	);
 	let cached = catalogs

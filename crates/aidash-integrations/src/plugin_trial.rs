@@ -5,20 +5,20 @@ use crate::{Error, Result, plugin_sessions::McpPluginSessions, tools::ToolClient
 use aidash_application::{
 	OutsideTx,
 	plugin_stdio::StdioSessions,
-	plugins::PluginTrialHost,
+	plugins::{Caller, PluginTrialHost},
 	ports::tools::{
 		PluginServer, PluginSessions, SessionScope, StdioInvocation, StdioPluginHost,
-		StdioPluginSessions,
+		StdioPluginSessions, TrialPlace,
 	},
 	provider_access::KeylessAccess,
 	workspace_secrets::CallSecret,
 };
 use aidash_domain::{
-	ForbiddenReason, WorkspacePlugin,
+	ForbiddenReason, TenantId,
 	agent_plugin::{
 		self, AgentPluginRef, ListedTool, McpServer, PluginFile, RemoteServer, StdioServer,
+		check::TrialCall,
 	},
-	task::Actor,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -26,20 +26,29 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-/// Server-owned access to current Workspace policy and disposable Runner storage.
+/// What a registered trial works with.
+pub struct Isolation {
+	/// The Tenant the trial belongs to. It may use this one's Connections alone.
+	pub tenant_id: TenantId,
+	/// The Runner host of its stdio servers.
+	pub host: Arc<dyn StdioPluginHost>,
+}
+
+/// Server-owned access to current policy and disposable Runner storage.
 #[async_trait]
 pub trait TrialEnvironment: Send + Sync {
-	/// Register this unique trial under the actor's current authority. Bind a
-	/// Runner host to these files only, with no persistent Plugin data. Allocate
+	/// Register this unique trial under the caller's current authority. Bind a
+	/// Runner host to these files and exact calls only, with no persistent Plugin data. Allocate
 	/// a Pod lazily on stdio start and expire abandoned trials on cancellation.
 	async fn isolate(
 		&self,
 		outside: &mut OutsideTx,
-		by: Actor<'_>,
+		by: Caller<'_>,
 		scope: SessionScope,
-		plugin: &WorkspacePlugin,
+		package: &AgentPluginRef,
 		files: &[PluginFile],
-	) -> Result<Arc<dyn StdioPluginHost>>;
+		calls: &[TrialCall],
+	) -> Result<Isolation>;
 
 	/// Check the live trial and destination before opening or reusing a session.
 	/// Only return None when anonymous access is explicitly permitted.
@@ -82,33 +91,50 @@ impl PluginTrialHost for IsolatedPluginTrialHost {
 	async fn isolate(
 		&self,
 		outside: &mut OutsideTx,
-		by: Actor<'_>,
+		by: Caller<'_>,
 		scope: SessionScope,
-		plugin: &WorkspacePlugin,
+		package: &AgentPluginRef,
 		files: &[PluginFile],
+		calls: &[TrialCall],
 	) -> Result<Arc<dyn PluginSessions>> {
-		let SessionScope::Trial { workspace_id, id } = scope else {
+		let SessionScope::Trial { place, id } = scope else {
 			return Err(wrong_scope());
 		};
-		if plugin.workspace_id != workspace_id || id.is_nil() {
+		let expected = match by {
+			Caller::Tenant(access) => {
+				access.require_administrator(access.tenant_id())?;
+				TrialPlace::Tenant(access.tenant_id())
+			}
+			Caller::Workspace(workspace, actor) => {
+				actor.within(workspace, chrono::Utc::now())?;
+				TrialPlace::Workspace(workspace)
+			}
+		};
+		if place != expected || id.is_nil() {
 			return Err(wrong_scope());
 		}
-		by.within(workspace_id, chrono::Utc::now())?;
-		plugin.package.validate()?;
+		package.validate()?;
 		let loaded = agent_plugin::load(files).map_err(aidash_domain::Error::from)?;
-		if AgentPluginRef::of(&loaded, &plugin.package.source) != plugin.package {
+		if AgentPluginRef::of(&loaded, &package.source) != *package {
 			return Err(Error::Conflict("Plugin package changed".into()));
 		}
-		let host = self
+		let Isolation { tenant_id, host } = self
 			.environment
-			.isolate(outside, by, scope, plugin, files)
+			.isolate(outside, by, scope, package, files, calls)
 			.await?;
+		if matches!(place, TrialPlace::Tenant(tenant) if tenant != tenant_id) {
+			self.environment.discard(outside, scope).await?;
+			return Err(wrong_scope());
+		}
 		Ok(Arc::new(Trial {
 			scope,
-			package: Arc::new(plugin.package.clone()),
+			package: Arc::new(package.clone()),
 			environment: self.environment.clone(),
-			remote: McpPluginSessions::new(self.origins.clone(), self.clients.clone())
-				.trial(scope, self.environment.clone()),
+			remote: McpPluginSessions::new(self.origins.clone(), self.clients.clone()).trial(
+				tenant_id,
+				scope,
+				self.environment.clone(),
+			),
 			local: Arc::new(StdioSessions::bind(scope, host)),
 			state: Arc::new(RwLock::new(State::Open)),
 		}))

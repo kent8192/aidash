@@ -22,7 +22,7 @@ use sse_stream::{Sse, SseStream};
 use std::{collections::HashMap, sync::Arc};
 
 const LIMIT: usize = 256_000;
-/// The transport of one plugin session: the HTTP client, the Workspace's OAuth bearer source, the
+/// The transport of one plugin session: the HTTP client, the Tenant's OAuth bearer source, the
 /// call's progress, a broker route source (an OAuth Connection or a Workspace Secret forwarded by the
 /// Credential Broker) and a self-hosted pasted secret already rendered as its header.
 #[derive(Clone)]
@@ -86,7 +86,7 @@ impl BoundedClient {
 				.route()
 				.await
 				.map_err(|e| Failure::Client(WireError::App(self.2.source_error(e, uri))))?;
-			if route.workspace_id != source.workspace_id() {
+			if route.tenant_id != source.tenant_id() {
 				return Err(Failure::Client(WireError::App(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::WrongScope,
 				))));
