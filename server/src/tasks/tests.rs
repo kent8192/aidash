@@ -3,8 +3,15 @@ use crate::{
 	database::test_root,
 	testing::{connect, hire, workspace},
 };
-use aidash_application::external_operations::{Action, DispatchDecision};
+use aidash_application::{
+	external_operations::{Action, DispatchDecision},
+	ports::blob_store::{
+		BlobReader, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration,
+	},
+};
 use aidash_domain::{
+	Artifact,
+	capabilities::Digest,
 	consent::CallEffect,
 	external_operations::{OperationState, Payload},
 	ids::{ConnectionId, OperationId},
@@ -12,7 +19,9 @@ use aidash_domain::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Duration;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use std::{ops::Range, sync::Arc};
 
+#[derive(Clone, Copy)]
 struct Api<'a> {
 	store: &'a Store,
 	ws: WorkspaceId,
@@ -733,5 +742,395 @@ async fn uploaded_draft(
 	ArtifactVersionRef {
 		artifact_id,
 		version,
+	}
+}
+
+/// One published file of a Task at work.
+async fn published(api: &Api<'_>, outside: &mut OutsideTx) -> (Vec<RunAuthority>, Artifact) {
+	let runs = api.start(outside).await;
+	let data = json!({
+		"invocation_id":Uuid::new_v4(),"name":"SKILL.md","media_type":"text/markdown"
+	});
+	let version = publish(api.store, outside, runs[0], data, b"Read this.".to_vec())
+		.await
+		.unwrap();
+	(runs, version)
+}
+
+fn read_routes(task: TaskId, file: &Artifact) -> Vec<String> {
+	let mut routes: Vec<_> = [
+		"artifacts",
+		"messages",
+		"messages?view=board",
+		"claims",
+		"candidates",
+		"judgments",
+	]
+	.map(|tail| format!("tasks/{task}/{tail}"))
+	.into();
+	routes.push(format!(
+		"artifacts/{}/versions/{}/content",
+		file.id, file.version
+	));
+	routes
+}
+
+/// Regression: opening a small file waited for every Run that was saving its step.
+#[tokio::test]
+async fn reading_a_workspace_waits_for_nobody_who_writes_in_it() {
+	use crate::database::lock_order::{self, SortedIds};
+	let (_fixture, store, ws, person) = workspace().await;
+	let api = Api {
+		store: &store,
+		ws,
+		person,
+	};
+	let (runs, file, scope) = test_root(async |outside| {
+		let (runs, file) = Box::pin(published(&api, outside)).await;
+		(runs, file, store.scope(outside, ws).await.unwrap())
+	})
+	.await;
+	let task = runs[0].task_id;
+	let mut rival = store.pool.begin_elsewhere(&scope).await.unwrap();
+	lock_order::lock_rows::<lock_order::Tenants, lock_order::Update>(
+		&mut *rival,
+		SortedIds::new([scope.tenant().unwrap()]),
+	)
+	.await
+	.unwrap();
+	lock_order::lock_rows::<lock_order::Workspaces, lock_order::Update>(
+		&mut *rival,
+		SortedIds::new([ws.get()]),
+	)
+	.await
+	.unwrap();
+	lock_order::lock_rows::<lock_order::Tasks, lock_order::Update>(
+		&mut *rival,
+		SortedIds::new([task.get()]),
+	)
+	.await
+	.unwrap();
+	let local = tokio::task::LocalSet::new();
+	local
+		.run_until(async {
+			let writing = store.clone();
+			let writer = tokio::task::spawn_local(async move {
+				test_root(async |outside| writing.transact(outside, ws, |_, _| Ok(())).await).await
+			});
+			test_root(async |outside| {
+				let mut routes = read_routes(task, &file);
+				routes.extend(["tasks".into(), "usage".into()]);
+				for route in routes {
+					for run in [None, Some(runs[0])] {
+						let reply = tokio::time::timeout(
+							std::time::Duration::from_secs(20),
+							api.request(outside, run, &route, None),
+						)
+						.await
+						.unwrap_or_else(|_| panic!("{route} waited for the lock"))
+						.unwrap();
+						assert_eq!(reply.status, StatusCode::OK, "{route}");
+					}
+				}
+			})
+			.await;
+			assert!(!writer.is_finished(), "a change still waits for its turn");
+			rival.rollback().await.unwrap();
+			writer.await.unwrap().unwrap();
+		})
+		.await;
+}
+
+#[tokio::test]
+async fn a_read_without_a_lock_refuses_whom_a_change_refuses() {
+	let (fixture, store, ws, person) = workspace().await;
+	let elsewhere = WorkspaceId::from(fixture.workspace("elsewhere").await.workspace().unwrap());
+	let api = Api {
+		store: &store,
+		ws,
+		person,
+	};
+	test_root(async |outside| {
+		Box::pin(async {
+			let (runs, file) = published(&api, outside).await;
+			let (first, task) = (runs[0], runs[0].task_id);
+			let routes = read_routes(task, &file);
+
+			let stranger = IdentityId::from(Uuid::new_v4());
+			let refusal = store
+				.transact(outside, ws, |state, _| state.access(stranger).map(|_| ()))
+				.await
+				.unwrap_err();
+			let refused = semantic(refusal).http_response().status;
+			let strange = Api {
+				person: stranger,
+				..api
+			};
+			for route in routes.iter().map(String::as_str).chain(["tasks", "usage"]) {
+				let Err(error) = strange.request(outside, None, route, None).await else {
+					panic!("{route} let a stranger in");
+				};
+				assert_eq!(error.http_response().status, refused, "{route}");
+			}
+
+			// The rows of the other Workspace are out of reach there.
+			let owner = store
+				.transact(outside, elsewhere, |state, _| {
+					Ok(state.tenant.owner_identity_id)
+				})
+				.await
+				.unwrap();
+			let other = Api {
+				store: &store,
+				ws: elsewhere,
+				person: owner,
+			};
+			assert_eq!(other.json(outside, None, "tasks", None).await, json!([]));
+			let usage = other.json(outside, None, "usage", None).await;
+			assert_eq!(usage["tasks"], json!([]));
+			for route in &routes {
+				let Err(error) = other.request(outside, None, route, None).await else {
+					panic!("{route} showed another Workspace");
+				};
+				assert_eq!(error.http_response().status, StatusCode::NOT_FOUND);
+			}
+
+			let next = store
+				.transact(outside, ws, move |state, now| take_over(state, first, now))
+				.await
+				.unwrap();
+			for route in &routes {
+				assert!(
+					api.request(outside, Some(first), route, None)
+						.await
+						.is_err(),
+					"{route} served a Run that lost its lease"
+				);
+				api.request(outside, Some(next), route, None).await.unwrap();
+			}
+
+			let version = file.reference();
+			store
+				.transact(outside, ws, move |state, now| {
+					state.withdraw_artifact(task, person, version, now)
+				})
+				.await
+				.unwrap();
+			let listed = api.json(outside, None, &routes[0], None).await;
+			assert_eq!(listed, json!([]));
+			let content = routes.last().unwrap();
+			for run in [None, Some(next)] {
+				assert!(matches!(
+					api.request(outside, run, content, None).await,
+					Err(crate::Error::NotFound(_))
+				));
+			}
+		})
+		.await
+	})
+	.await;
+}
+
+fn take_over(
+	state: &mut WorkspaceState,
+	first: RunAuthority,
+	now: DateTime<Utc>,
+) -> Result<RunAuthority> {
+	let run = state.task_mut(first.task_id)?.runs.get_mut(&first.run_id);
+	run.unwrap().lease_expires_at = Some(now);
+	state.acquire(
+		first.task_id,
+		first.run_id,
+		"replacement",
+		Duration::minutes(3),
+		now,
+	)
+}
+
+/// Whoever loses access while the bytes are on their way does not get them.
+#[tokio::test]
+async fn a_loss_of_access_during_the_blob_read_keeps_the_bytes_back() {
+	let (_fixture, mut store, ws, person) = workspace().await;
+	let gate = Arc::new(Gate {
+		inner: store.blobs.clone(),
+		reached: Default::default(),
+		go: Default::default(),
+	});
+	let (runs, file) = {
+		let api = Api {
+			store: &store,
+			ws,
+			person,
+		};
+		test_root(async |outside| Box::pin(published(&api, outside)).await).await
+	};
+	store.blobs = gate.clone();
+	let (first, version) = (runs[0], file.reference());
+	let read = async |run, change: fn(&mut WorkspaceState, Loss, DateTime<Utc>) -> Result<()>| {
+		let reading = store.clone();
+		let reader = tokio::task::spawn_local(async move {
+			let api = Api {
+				store: &reading,
+				ws,
+				person,
+			};
+			let route = format!(
+				"artifacts/{}/versions/{}/content",
+				version.artifact_id, version.version
+			);
+			test_root(async |outside| api.request(outside, run, &route, None).await).await
+		});
+		gate.reached.notified().await;
+		let loss = Loss {
+			person,
+			run: first,
+			version,
+		};
+		test_root(async |outside| {
+			store
+				.transact(outside, ws, move |state, now| change(state, loss, now))
+				.await
+				.unwrap()
+		})
+		.await;
+		gate.go.notify_one();
+		reader.await.unwrap()
+	};
+	tokio::task::LocalSet::new()
+		.run_until(async {
+			let kept = read(Some(first), |_, _, _| Ok(())).await.unwrap();
+			assert_eq!(kept.body.as_ref(), b"Read this.");
+			let lease = read(Some(first), |state, loss, now| {
+				take_over(state, loss.run, now).map(|_| ())
+			})
+			.await;
+			assert!(lease.is_err());
+			let membership = read(None, |state, loss, _| {
+				state.workspace.access_mode = aidash_domain::WorkspaceAccessMode::Restricted;
+				state.members.remove(&loss.person);
+				Ok(())
+			})
+			.await;
+			assert!(membership.is_err());
+			test_root(async |outside| {
+				store
+					.transact(outside, ws, |state, _| {
+						state.workspace.access_mode = aidash_domain::WorkspaceAccessMode::Open;
+						Ok(())
+					})
+					.await
+					.unwrap()
+			})
+			.await;
+			let withdrawal = read(None, |state, loss, now| {
+				state.withdraw_artifact(loss.run.task_id, loss.person, loss.version, now)
+			})
+			.await;
+			assert!(matches!(withdrawal, Err(crate::Error::NotFound(_))));
+		})
+		.await;
+}
+
+#[derive(Clone, Copy)]
+struct Loss {
+	person: IdentityId,
+	run: RunAuthority,
+	version: ArtifactVersionRef,
+}
+
+/// Stops each read of a published file until the test lets it go on.
+struct Gate {
+	inner: Arc<dyn BlobStore>,
+	reached: tokio::sync::Notify,
+	go: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for Gate {
+	async fn get_at(
+		&self,
+		io: OutsideIo<'_>,
+		ws: WorkspaceId,
+		digest: Digest,
+		generation: StorageGeneration,
+		range: Option<Range<u64>>,
+	) -> Result<Option<BlobReader>> {
+		self.reached.notify_one();
+		self.go.notified().await;
+		self.inner.get_at(io, ws, digest, generation, range).await
+	}
+	async fn put_if_absent(
+		&self,
+		_: WorkspaceId,
+		_: Digest,
+		_: u64,
+		_: BlobReader,
+	) -> Result<PutResult> {
+		unreachable!("only read")
+	}
+	async fn get(
+		&self,
+		_: WorkspaceId,
+		_: Digest,
+		_: Option<Range<u64>>,
+	) -> Result<Option<BlobReader>> {
+		unreachable!("only read at a generation")
+	}
+	async fn exists(&self, _: WorkspaceId, _: Digest) -> Result<bool> {
+		unreachable!("only read")
+	}
+	async fn delete(&self, _: WorkspaceId, _: Digest) -> Result<()> {
+		unreachable!("only read")
+	}
+	async fn delete_workspace(&self, _: WorkspaceId) -> Result<()> {
+		unreachable!("only read")
+	}
+	async fn put_if_absent_at(
+		&self,
+		_: OutsideIo<'_>,
+		_: WorkspaceId,
+		_: Digest,
+		_: u64,
+		_: StorageGeneration,
+		_: BlobReader,
+	) -> Result<PutResult> {
+		unreachable!("only read")
+	}
+	async fn exists_at(
+		&self,
+		_: OutsideIo<'_>,
+		_: WorkspaceId,
+		_: Digest,
+		_: StorageGeneration,
+	) -> Result<bool> {
+		unreachable!("only read")
+	}
+	async fn delete_at(
+		&self,
+		_: OutsideIo<'_>,
+		_: WorkspaceId,
+		_: Digest,
+		_: StorageGeneration,
+	) -> Result<()> {
+		unreachable!("only read")
+	}
+	async fn stage_stream_at(
+		&self,
+		_: OutsideIo<'_>,
+		_: WorkspaceId,
+		_: BlobReader,
+	) -> Result<StagedBlob> {
+		unreachable!("only read")
+	}
+	async fn publish_staged_at(
+		&self,
+		_: OutsideIo<'_>,
+		_: StagedBlob,
+		_: StorageGeneration,
+	) -> Result<PutResult> {
+		unreachable!("only read")
+	}
+	async fn abort_staged_at(&self, _: OutsideIo<'_>, _: StagedBlob) -> Result<()> {
+		unreachable!("only read")
 	}
 }
