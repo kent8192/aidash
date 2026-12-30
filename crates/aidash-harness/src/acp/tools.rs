@@ -363,6 +363,10 @@ fn record(
 	started_at: DateTime<Utc>,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	let found = &result["data"];
+	let notes = (BuiltinTool::parse(&call.name) == Some(BuiltinTool::MemoryLookup))
+		.then(|| Some((found["notes"].as_array()?.len(), found["has_more"] == true)))
+		.flatten();
 	activity::tool_call(
 		state,
 		auth,
@@ -373,6 +377,7 @@ fn record(
 			arguments: &call.arguments,
 			result,
 			source_bytes: None,
+			notes,
 			started_at,
 		},
 		now,
