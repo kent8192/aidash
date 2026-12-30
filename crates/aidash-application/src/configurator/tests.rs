@@ -20,6 +20,7 @@ use aidash_domain::{
 	agent_plugin::{AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, check::*},
 	artifact::ArtifactVersionRef,
 	ids::PluginId,
+	plan_connections::Failure,
 	projection::native::{NativeMessage, check_model_turns},
 	provider::{
 		ModelContext, ModelRequest, ModelResponse, ToolCall, progress::InferenceProgress,
@@ -714,6 +715,251 @@ async fn a_session_stays_on_the_engine_that_was_chosen_while_it_can_answer() {
 			.map(|call| call.payer == TurnPayer::Nobody)
 			.collect();
 		assert_eq!(payers, [true, true, false]);
+	})
+	.await;
+}
+
+/// A Personal Tenant whose one Model is paid by the ChatGPT plan of its person.
+fn on_a_plan() -> (TenantState, AgentEngine) {
+	let mut state = bare(TenantKind::Personal);
+	let owner = state.tenant.owner_identity_id;
+	state
+		.registry
+		.subscriptions
+		.insert(Subscription::ChatgptPlan);
+	let draft = ModelDraft {
+		slug: "gpt-6.3-astra".into(),
+		label: "Astra".into(),
+		source: ModelSource::ChatgptPlan,
+	};
+	let model = state.save_model(owner, &draft, Utc::now()).unwrap();
+	(state, AgentEngine::InternalModel { model_id: model.id })
+}
+
+fn lent() -> SystemModel {
+	SystemModel {
+		id: Uuid::new_v4(),
+		label: "Aidash".into(),
+		definition: keyless_model(),
+	}
+}
+
+fn sign_out(state: &mut TenantState) {
+	state.registry.subscriptions.clear();
+}
+
+async fn say_with(
+	world: &World,
+	outside: &mut OutsideTx,
+	session: Uuid,
+	engine: &AgentEngine,
+) -> Result<ConfiguratorMessage> {
+	let prompt = NewPrompt {
+		prompt: "Hello".into(),
+		selected_engine: Some(engine.clone()),
+	};
+	world
+		.configurator()
+		.say(
+			outside,
+			world.tenant,
+			world.owner,
+			session,
+			prompt,
+			&world.events,
+		)
+		.await
+}
+
+fn payers(world: &World) -> Vec<TurnPayer> {
+	let calls = world.engine.calls.lock().unwrap();
+	calls.iter().map(|call| call.payer.clone()).collect()
+}
+
+/// Clients send the engine of the session again with each prompt.
+#[tokio::test]
+async fn a_session_on_a_lost_plan_is_answered_by_the_deployments_model() {
+	let (state, astra) = on_a_plan();
+	let mut world = World::of(state);
+	OutsideTx::test_root(async |outside| {
+		let session = world.open(outside).await;
+		world.engine.plan([says("One.")]);
+		say_with(&world, outside, session, &astra).await.unwrap();
+		world
+			.repository
+			.transact_tenant(outside, world.tenant, |state, _| {
+				sign_out(state);
+				Ok(())
+			})
+			.await
+			.unwrap();
+		let refused = say_with(&world, outside, session, &astra).await;
+		assert!(
+			matches!(refused, Err(Error::Conflict(_))),
+			"no other engine"
+		);
+
+		world.system = Some(lent());
+		let status = world
+			.configurator()
+			.status(outside, world.tenant, world.owner)
+			.await
+			.unwrap();
+		assert_eq!(status.available_engines.len(), 1);
+		assert_eq!(status.default_engine.unwrap().label, "Aidash");
+		world.engine.plan([says("Two."), says("Three.")]);
+		let answer = say_with(&world, outside, session, &astra).await.unwrap();
+		assert_eq!(answer.body, "Two.");
+		assert_eq!(payers(&world).last(), Some(&TurnPayer::Deployment));
+		let kept = world.repository.conversation(session);
+		assert_eq!(kept.session.selected_engine, Some(astra.clone()));
+
+		// It goes back to the plan once that is connected again.
+		world
+			.repository
+			.transact_tenant(outside, world.tenant, |state, _| {
+				state
+					.registry
+					.subscriptions
+					.insert(Subscription::ChatgptPlan);
+				Ok(())
+			})
+			.await
+			.unwrap();
+		say_with(&world, outside, session, &astra).await.unwrap();
+		assert_eq!(
+			payers(&world).last(),
+			Some(&TurnPayer::Subscription(Subscription::ChatgptPlan))
+		);
+	})
+	.await;
+}
+
+#[rstest]
+#[case::the_plan_wants_a_new_sign_in(fails(Error::Plan(Failure::NeedsReconnection)))]
+#[case::the_plan_has_no_access_to_the_model(fails(Error::Plan(Failure::Ineligible)))]
+#[case::nobody_pays(fails(Error::ProviderUnbound { provider: "chatgpt".into() }))]
+#[case::the_seat_is_lost(renewed().while_it_answers(sign_out))]
+#[tokio::test]
+async fn a_plan_that_fails_before_the_first_answer_leaves_the_turn_to_the_deployment(
+	#[case] failure: Reply,
+) {
+	let (state, astra) = on_a_plan();
+	let mut world = World::of(state);
+	world.system = Some(lent());
+	OutsideTx::test_root(async |outside| {
+		let session = world.open(outside).await;
+		world.engine.plan([
+			failure,
+			uses([("skill_upsert", skill())]),
+			says("It is there.").costing(9),
+		]);
+		let answer = say_with(&world, outside, session, &astra).await.unwrap();
+		assert_eq!(answer.body, "It is there.");
+		succeeded(&answer);
+		assert_eq!(
+			payers(&world),
+			[
+				TurnPayer::Subscription(Subscription::ChatgptPlan),
+				TurnPayer::Deployment,
+				TurnPayer::Deployment,
+			]
+		);
+		let kept = world.repository.conversation(session);
+		let turn = kept.messages.last().unwrap().turn.clone().unwrap();
+		assert_eq!(turn.engine.as_deref(), Some("Aidash"));
+		assert_eq!(world.tenant().spending, Spending::default());
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn a_connection_that_is_lost_leaves_no_money_reserved() {
+	let state = paid(bare(TenantKind::Shared));
+	let model_id = *state.registry.models.keys().next().unwrap();
+	let mut world = World::of(state);
+	world.system = Some(lent());
+	OutsideTx::test_root(async |outside| {
+		let session = world.open(outside).await;
+		let provider = "openrouter".into();
+		world
+			.engine
+			.plan([fails(Error::ProviderUnbound { provider }), says("Hello.")]);
+		let engine = AgentEngine::InternalModel { model_id };
+		let answer = say_with(&world, outside, session, &engine).await.unwrap();
+		assert_eq!(answer.body, "Hello.");
+		assert_eq!(world.tenant().spending, Spending::default());
+	})
+	.await;
+}
+
+/// What an engine has done or said stays its own, and other failures are told.
+#[rstest]
+#[case::after_a_tool([uses([("skill_upsert", skill())]), fails(Error::Plan(Failure::NeedsReconnection))])]
+#[case::after_a_word([fails(Error::Plan(Failure::NeedsReconnection)).in_chunks(["Well"])])]
+#[case::for_another_reason([fails(Error::InferenceStalled)])]
+#[tokio::test]
+async fn nobody_takes_over_a_turn_that_has_begun(#[case] replies: impl IntoIterator<Item = Reply>) {
+	let (state, astra) = on_a_plan();
+	let mut world = World::of(state);
+	world.system = Some(lent());
+	OutsideTx::test_root(async |outside| {
+		let session = world.open(outside).await;
+		world.engine.plan(replies);
+		let answer = say_with(&world, outside, session, &astra).await.unwrap();
+		assert!(answer.body.contains("stopped early"), "{}", answer.body);
+		assert!(!payers(&world).contains(&TurnPayer::Deployment));
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn an_external_agent_without_its_account_is_replaced_as_well() {
+	let mut state = bare(TenantKind::Personal);
+	let signed_in = Subscription::ExternalAgent(Harness::ClaudeCode);
+	state.registry.subscriptions.insert(signed_in);
+	let mut world = World::of(state);
+	world.runs_agents = true;
+	world.system = Some(lent());
+	let engine = AgentEngine::ExternalAcp {
+		harness: Harness::ClaudeCode,
+		model: None,
+		connection_id: None,
+	};
+	OutsideTx::test_root(async |outside| {
+		let session = world.open(outside).await;
+		let provider = "claude_code".into();
+		world
+			.engine
+			.plan([fails(Error::ProviderUnbound { provider }), says("Hello.")]);
+		let answer = say_with(&world, outside, session, &engine).await.unwrap();
+		assert_eq!(answer.body, "Hello.");
+		assert_eq!(
+			payers(&world),
+			[TurnPayer::Subscription(signed_in), TurnPayer::Deployment]
+		);
+	})
+	.await;
+}
+
+/// The Registry does not know the deployment's Model, so no Agent and no Run can be given it.
+#[tokio::test]
+async fn nothing_but_the_configurator_reaches_the_deployments_model() {
+	let mut world = World::of(shared());
+	let system = lent();
+	let model_id = system.id;
+	world.system = Some(system);
+	let state = world.tenant();
+	let engine = AgentEngine::InternalModel { model_id };
+	let admitted = state
+		.registry
+		.admit_engine(&state.tenant, state.offering, None, &engine);
+	assert!(matches!(admitted, Err(Error::NotFound(_))));
+	OutsideTx::test_root(async |outside| {
+		let agent = json!({"name": "A", "instructions": "Go", "engine": engine});
+		let answer = world.tool(outside, "agent_upsert", agent).await;
+		assert!(failed(&answer).contains("Not found"));
+		assert_eq!(payers(&world)[0], TurnPayer::Deployment);
 	})
 	.await;
 }

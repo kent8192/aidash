@@ -36,6 +36,17 @@ to non-admin Workspace members or polluting Workspace `Dreaming` Memory.
      Plan / OAuth in a `Personal Tenant`), or (c) an inline first-provider
      Connection setup card at the top of the Configurator stream when a new
      Tenant has no usable model yet.
+   - Community and Enterprise servers read the deployment system model from
+     `AIDASH_CONFIGURATOR_MODEL` and `AIDASH_CONFIGURATOR_MODEL_KEY`, and
+     refuse to start on wrong values. It serves Configurator turns alone: no
+     Workspace, Task or Run can use it.
+   - If the selected engine loses its Plan, account or Connection before the
+     turn has said or done anything, the deployment system model takes the
+     turn over. The session keeps its selection and returns to it once that
+     engine works again. This is an exception for the Configurator to the rule
+     that nothing stands in for a Plan Connection
+     ([ADR 0007](0007-plan-connections-belong-to-one-subject.md)); a Run still
+     waits for its own payer.
    - Present a single-stream conversational CLI-like interface modeled on
      Claude Code, with collapsible tool-call execution blocks, inline diffs
      of created or updated Registry definitions, slash commands (`/model`,

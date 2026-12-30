@@ -348,3 +348,106 @@ async fn neither_a_key_nor_a_decision_of_a_person_passes_through_the_model() {
 	})
 	.await;
 }
+
+/// The Registry still offers the Model, and only the credential tells that the sign-in has ended.
+#[tokio::test]
+async fn a_plan_that_needs_reconnection_leaves_the_turn_to_the_deployments_model() {
+	let world = world().await;
+	let store = &world.owner.store;
+	let person = world.owner.person;
+	let endpoint = world.engine.server.url();
+	let system = app::configurator::SystemModel {
+		id: Uuid::new_v4(),
+		label: "Aidash".into(),
+		definition: serde_json::from_value(json!({
+			"provider": "openai_compatible", "model_id": "sample", "endpoint": endpoint,
+			"context_window": 65_536, "provider_max_output_tokens": 1_024,
+			"modalities": ["text"], "cost": {}, "streaming": false,
+		}))
+		.unwrap(),
+	};
+	let parts = Parts {
+		models: Models {
+			store: store.clone(),
+			deployment: Some(Arc::new(store.keyless.clone().unwrap())),
+		},
+		trials: registry::plugin_trial_host(store).unwrap(),
+		model: Some(system.clone()),
+	};
+	test_root(async |outside| {
+		let now = chrono::Utc::now();
+		let first = app::tenants::first_login(outside, store, person, now);
+		let tenant = first.await.unwrap().0.id;
+		store
+			.in_tenant(outside, tenant, async |tx| {
+				let ended = now - chrono::Duration::hours(1);
+				crate::models::PlanConnections {
+					id: Uuid::new_v4(),
+					tenant_id: tenant.get(),
+					owner_identity_id: person.get(),
+					provider: "chatgpt".into(),
+					account_subject: Some("account".into()),
+					account_email: None,
+					state: "active".into(),
+					revision: 1,
+					claim_state: json!({
+						"client_id": "client", "secret_resource": "plan",
+						"pinned_version": "1", "refresh_expires_at": ended,
+						"connected_at": ended, "refresh_state": "idle", "refresh_generation": 1,
+					}),
+					access_expires_at: Some(ended),
+					created_at: ended,
+					updated_at: ended,
+				}
+				.add(tx)
+				.await
+			})
+			.await
+			.unwrap();
+		let astra = store
+			.transact_tenant(outside, tenant, |state, now| {
+				let draft = app::registry::ModelDraft {
+					slug: "gpt-6.3-astra".into(),
+					label: "Astra".into(),
+					source: app::registry::ModelSource::ChatgptPlan,
+				};
+				state.save_model(person, &draft, now)
+			})
+			.await
+			.unwrap();
+		let engine = |model_id| aidash_domain::AgentEngine::InternalModel { model_id };
+		let configurator = parts.configurator(store);
+		let status = configurator.status(outside, tenant, person).await.unwrap();
+		let labels: Vec<_> = status.available_engines.iter().map(|o| &o.label).collect();
+		assert_eq!(labels, ["Aidash", "Astra"]);
+
+		let new = NewSession {
+			title: None,
+			selected_engine: Some(engine(astra.id)),
+		};
+		let opened = configurator.open(outside, tenant, person, new).await;
+		let session = opened.unwrap().session.id;
+		world.engine.plan(&[], "I can still help.");
+		let prompt = NewPrompt {
+			prompt: "Hello".into(),
+			selected_engine: Some(engine(astra.id)),
+		};
+		let answer = configurator
+			.say(outside, tenant, person, session, prompt, &Unwatched)
+			.await
+			.unwrap();
+		assert_eq!(answer.body, "I can still help.");
+
+		// No Agent of a Workspace can be given that model.
+		let refused = store
+			.transact_tenant(outside, tenant, |state, _| {
+				let registry = &state.registry;
+				registry
+					.admit_engine(&state.tenant, state.offering, None, &engine(system.id))
+					.map(drop)
+			})
+			.await;
+		assert!(matches!(refused, Err(app::Error::NotFound(_))));
+	})
+	.await;
+}

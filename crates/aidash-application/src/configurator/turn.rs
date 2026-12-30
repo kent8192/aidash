@@ -90,11 +90,22 @@ enum Runner {
 	},
 }
 
+impl Runner {
+	/// How many bytes of the conversation it gets.
+	fn room(&self) -> usize {
+		match self {
+			// About half of the window, at four bytes a token.
+			Self::Model(definition) => definition.context_window * 2,
+			Self::Agent { .. } => AGENT_HISTORY_BYTES,
+		}
+	}
+}
+
 impl<R> Configurator<'_, R> {
 	/// `engine` as it is now. Ask again before each call.
 	fn seat(&self, state: &TenantState, engine: &AgentEngine) -> Result<Seat> {
-		if let AgentEngine::InternalModel { model_id } = engine
-			&& let Some(system) = self.system.as_ref().filter(|system| system.id == *model_id)
+		if let Some(system) = &self.system
+			&& system.engine() == *engine
 		{
 			return Ok(Seat {
 				harness: Runner::Model(Box::new(system.definition.clone())),
@@ -165,7 +176,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		let outcome = match work {
 			Work::Nothing => Ok(()),
 			Work::List(kind) => answer.list(outside, kind).await,
-			Work::Ask(asked) => answer.ask(outside, asked).await,
+			Work::Ask(asked) => answer.ask_or_fall_back(outside, asked).await,
 		};
 		let message = answer.end(outside, outcome.err()).await?;
 		progress.offer(ConfiguratorEvent::Message(message.clone()));
@@ -202,8 +213,13 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 					));
 				}
 				if let Some(engine) = wanted {
-					self.require_engine(state, &engine)?;
-					conversation.session.selected_engine = Some(engine);
+					let selected = &mut conversation.session.selected_engine;
+					// Clients send the engine of the session again. That is no new choice.
+					let is_kept = self.system.is_some() && selected.as_ref() == Some(&engine);
+					if !is_kept {
+						self.require_engine(state, &engine)?;
+					}
+					*selected = Some(engine);
 				}
 				if conversation.session.title.is_empty() {
 					conversation.session.title = title_of(&prompt);
@@ -240,11 +256,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 					entry.message.action_cards = vec![ActionCard::BootstrapConnection];
 					return Ok((entry.message.id, Work::Nothing));
 				};
-				let room = match self.seat(state, &chosen.engine)?.harness {
-					// About half of the window, at four bytes a token.
-					Runner::Model(definition) => definition.context_window * 2,
-					Runner::Agent { .. } => AGENT_HISTORY_BYTES,
-				};
+				let room = self.seat(state, &chosen.engine)?.harness.room();
 				let asked = Asked {
 					engine: chosen.engine.clone(),
 					hint,
@@ -256,7 +268,10 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 						},
 						"person": {"identity_id": person, "role": by.role()},
 					}),
-					said: conversation.recent(room),
+					said: recent(
+						conversation.messages.iter().map(|entry| &entry.message),
+						room,
+					),
 				};
 				let entry =
 					conversation.append(AuthorKind::Configurator, Some(person), String::new(), now);
@@ -297,31 +312,31 @@ impl Conversation {
 		self.messages.last_mut().expect("just added")
 	}
 
-	/// The newest messages that fit into `room` bytes, and at least the last one.
-	fn recent(&self, room: usize) -> Vec<ConfiguratorMessage> {
-		let mut taken = 0;
-		let mut recent: Vec<_> = self
-			.messages
-			.iter()
-			.rev()
-			.map(|entry| &entry.message)
-			.enumerate()
-			.take_while(|(index, message)| {
-				taken += serde_json::to_string(message).map_or(0, |text| text.len());
-				*index == 0 || taken <= room
-			})
-			.map(|(_, message)| message.clone())
-			.collect();
-		recent.reverse();
-		recent
-	}
-
 	fn entry(&mut self, id: Uuid) -> Result<&mut Entry> {
 		self.messages
 			.iter_mut()
 			.find(|entry| entry.message.id == id)
 			.ok_or_else(|| Error::NotFound("Configurator message".into()))
 	}
+}
+
+/// The newest messages that fit into `room` bytes, and at least the last one.
+fn recent<'a>(
+	messages: impl DoubleEndedIterator<Item = &'a ConfiguratorMessage>,
+	room: usize,
+) -> Vec<ConfiguratorMessage> {
+	let mut taken = 0;
+	let mut recent: Vec<_> = messages
+		.rev()
+		.enumerate()
+		.take_while(|(index, message)| {
+			taken += serde_json::to_string(message).map_or(0, |text| text.len());
+			*index == 0 || taken <= room
+		})
+		.map(|(_, message)| message.clone())
+		.collect();
+	recent.reverse();
+	recent
 }
 
 /// Hands the text of an answer on as it comes, with a blank line where a new part begins.
@@ -511,7 +526,58 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		self.record(outside, |entry, _| entry.add_text(&body)).await
 	}
 
-	async fn ask(&self, outside: &mut OutsideTx, asked: Asked) -> Result<()> {
+	/// Whoever pays for an engine may be gone when the turn gets to it. The deployment's model then
+	/// takes the turn over, as long as nothing has come of it.
+	async fn ask_or_fall_back(&self, outside: &mut OutsideTx, mut asked: Asked) -> Result<()> {
+		match self.ask(outside, &asked).await {
+			Err(error) if self.falls_back(outside, &mut asked, &error).await? => {
+				tracing::warn!(tenant = %self.tenant, session = %self.session, %error,
+					"The deployment's model takes a Configurator turn over");
+				self.ask(outside, &asked).await
+			}
+			outcome => outcome,
+		}
+	}
+
+	/// Give the turn to the deployment's model, if `error` says that its engine cannot be used.
+	async fn falls_back(
+		&self,
+		outside: &mut OutsideTx,
+		asked: &mut Asked,
+		error: &Error,
+	) -> Result<bool> {
+		let configurator = self.configurator;
+		let Some(system) = &configurator.system else {
+			return Ok(false);
+		};
+		let engine = asked.engine.clone();
+		if engine == system.engine() || !self.voice.spoken().text.is_empty() {
+			return Ok(false);
+		}
+		let is_unpaid = matches!(error, Error::Plan(_) | Error::ProviderUnbound { .. });
+		let room = self
+			.go_on(outside, |state, entry, _| {
+				let has_begun =
+					!entry.message.body.is_empty() || !entry.message.tool_calls.is_empty();
+				if has_begun || !is_unpaid && configurator.seat(state, &engine).is_ok() {
+					return Ok(None);
+				}
+				if let Some(turn) = &mut entry.turn {
+					turn.engine = Some(system.label.clone());
+				}
+				Ok(Some(
+					configurator.seat(state, &system.engine())?.harness.room(),
+				))
+			})
+			.await?;
+		if let Some(room) = room {
+			asked.engine = system.engine();
+			asked.said = recent(asked.said.iter(), room);
+		}
+		Ok(room.is_some())
+	}
+
+	async fn ask(&self, outside: &mut OutsideTx, asked: &Asked) -> Result<()> {
 		if matches!(asked.engine, AgentEngine::ExternalAcp { .. }) {
 			return self.delegate(outside, asked).await;
 		}
@@ -520,7 +586,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		for _ in 0..MAX_STEPS {
 			let seat = self.reserve(outside, &asked.engine).await?;
 			let Some(reply) = self
-				.infer(outside, &seat, &asked, history.clone(), &mut retry)
+				.infer(outside, &seat, asked, history.clone(), &mut retry)
 				.await?
 			else {
 				continue;
@@ -678,7 +744,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 			reply.text = reply.text.trim().to_owned();
 			self.voice.say_unless_heard(&reply.text);
 		}
-		let usage = model_calls::usage(&result);
+		let usage = usage(&result);
 		let is_renewed = retry.take().is_some() && matches!(usage, UsageOutcome::Rejected { .. });
 		let text = result.as_ref().map_or("", |reply| reply.text.as_str());
 		self.settle(outside, seat, usage, text).await?;
@@ -689,7 +755,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 	}
 
 	/// Leave the whole turn to an External Agent, which runs a loop of its own.
-	async fn delegate(&self, outside: &mut OutsideTx, asked: Asked) -> Result<()> {
+	async fn delegate(&self, outside: &mut OutsideTx, asked: &Asked) -> Result<()> {
 		let agents = self
 			.configurator
 			.agents
@@ -702,7 +768,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 			harness: *harness,
 			model: model.clone(),
 			instructions: instructions(asked.hint.as_deref()),
-			prompt: transcript(&asked),
+			prompt: transcript(asked),
 		};
 		let result = agents
 			.answer(outside, self.engine_call(&seat), prompt, self, &|text| {
@@ -715,8 +781,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		});
 		let mut text = self.voice.spoken().text.trim().to_owned();
 		strip_nul_text(&mut text);
-		self.settle(outside, &seat, model_calls::usage(&result), &text)
-			.await?;
+		self.settle(outside, &seat, usage(&result), &text).await?;
 		result.map(drop).map_err(Error::settled)
 	}
 
@@ -826,6 +891,14 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 	async fn call(&self, outside: &mut OutsideTx, name: String, arguments: Value) -> Result<Value> {
 		self.voice.begin_part();
 		self.use_tool(outside, name, Ok(arguments)).await
+	}
+}
+
+/// Without anybody who pays, a call has not left.
+fn usage(result: &Result<ModelResponse>) -> UsageOutcome {
+	match result {
+		Err(Error::ProviderUnbound { .. }) => UsageOutcome::not_dispatched(),
+		result => model_calls::usage(result),
 	}
 }
 

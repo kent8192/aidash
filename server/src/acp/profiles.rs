@@ -176,12 +176,19 @@ pub(crate) async fn handle(
 	}
 }
 
-async fn runner(store: &Store) -> app::Result<Runner> {
-	let runner = Runner::for_agents(store)
-		.await?
-		.ok_or_else(|| app::Error::Unavailable("Runner disabled".into()))?;
-	runner.external_agents()?;
-	Ok(runner)
+/// The Runner that has the sign-in. A Deployment without one says so to the person: a 503 would
+/// tell them to wait for what only its operator can change.
+async fn runner(store: &Store) -> crate::Result<Runner> {
+	let reason = match Runner::for_agents(store).await? {
+		Some(runner) => match runner.external_agents() {
+			Ok(_) => return Ok(runner),
+			Err(error) => error.to_string(),
+		},
+		None => "External Agents are not enabled here: the capability profile \
+			(AIDASH_CAPABILITY_PROFILE) is missing, has no runner, or does not set admission"
+			.into(),
+	};
+	Err(crate::Error::Unprocessable(reason))
 }
 
 /// Begin a sign-in, or go on with the one that waits for the person.
@@ -192,9 +199,6 @@ async fn sign_in(
 	tenant: TenantId,
 	harness: Harness,
 ) -> crate::Result<Reply> {
-	let runner = runner(store).await?;
-	// Refuse before anybody signs in for nothing.
-	crypto::seal(store, tenant, "probe", 1, &SecretString::from("probe"))?;
 	let open = store
 		.in_tenant(outside, tenant, async |tx| {
 			let owner = own(tx, tenant, person).await?;
@@ -204,6 +208,9 @@ async fn sign_in(
 		})
 		.await?
 		.and_then(|hold| hold.sign_in);
+	let runner = runner(store).await?;
+	// Refuse before anybody signs in for nothing.
+	crypto::seal(store, tenant, "probe", 1, &SecretString::from("probe"))?;
 	let mut dead = None;
 	if let Some(open) = open {
 		let job = jobs::Remote::new(runner.clone(), open.operation_id);

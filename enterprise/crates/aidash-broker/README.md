@@ -381,11 +381,9 @@ BYOK model IDs use catalog path segments with a maximum of 256 bytes, checked
 by the same domain rule at Registry admission and capability minting.
 
 A Capability Token names a Workspace, so the Tenant Configurator, which works in
-none, cannot use a Connection behind a broker. An operator can give it a model:
-`AIDASH_CONFIGURATOR_MODEL` is `{"label": "...", "definition": <model definition>}`
-with a `provider_credential`, and `AIDASH_CONFIGURATOR_MODEL_KEY` is the key for that
-provider. Set both in the server's Secret or neither. The Deployment pays for these
-calls and no Tenant Budget counts them, so put a spending limit on the key itself.
+none, cannot use a Connection behind a broker. An operator can give it a model of the
+Deployment, as described in
+[Provider credentials](../../../docs/provider-credentials.md#a-model-for-the-tenant-configurator).
 
 Cloud Run uses internal ingress with its invoker IAM check disabled and default
 egress. Production defaults to 1 minimum instance; other environments use 0.

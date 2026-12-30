@@ -1,20 +1,18 @@
-// SPDX-FileCopyrightText: 2026 kent8192
-// SPDX-License-Identifier: BUSL-1.1
-// See enterprise/LICENSE.
-
 //! The model that a Deployment gives to every Tenant Configurator and pays for.
 //!
-//! With a Credential Broker this server cannot read the key of a Tenant, and a Capability Token
-//! names a Workspace, which a Configurator does not have. So the operator brings a model and a key.
+//! The Configurator then answers before a Tenant has connected a provider, and when the plan or the
+//! Connection behind a Tenant's own Model is lost. Behind a Credential Broker it is the only model
+//! with a key: a Capability Token names a Workspace, which a Configurator does not have.
 //! `AIDASH_CONFIGURATOR_MODEL` is JSON: `{"label": "...", "definition": <model definition>}`.
 //! `AIDASH_CONFIGURATOR_MODEL_KEY` is the key for its provider. Neither one set means no model.
+use super::build::DeploymentModel;
+use crate::{Error, Result};
 use aidash_application::{
 	self as app, OutsideTx,
 	configurator::SystemModel,
 	provider_access::{Access, Context, ProviderAccess, Source},
 };
 use aidash_domain::{ForbiddenReason, model::ModelConfig, provider_credentials::validate_grants};
-use aidash_server::{Error, Result, bootstrap::build::DeploymentModel};
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -83,7 +81,7 @@ impl ProviderAccess for Lent {
 	}
 }
 
-pub(crate) fn from_env() -> Result<Option<DeploymentModel>> {
+pub(super) fn from_env() -> Result<Option<DeploymentModel>> {
 	parse(env::var(MODEL).ok(), env::var(KEY).ok().map(Into::into))
 }
 
