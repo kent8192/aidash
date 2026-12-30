@@ -49,7 +49,8 @@ or the `Monitoring` screen, as the Inbox already does for its other items.
 An alert therefore appears even when no Worker is running. The only thing
 stored about an alert is a person's acknowledgement of one episode.
 
-A Run has an alert while one of these five conditions holds:
+A Run that has not ended has an alert while one of these five conditions
+holds:
 
 1. **Overdue model reply.** A model call has had no reply for at least 5
    minutes. In a check of 18 Runs on 2026-12-30, this limit matched all 9
