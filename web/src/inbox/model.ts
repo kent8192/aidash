@@ -1,5 +1,6 @@
 import { linkOptions } from "@tanstack/react-router";
 import type { InboxItem } from "../api/types.ts";
+import { historyOf } from "../tasks/model.ts";
 
 /** What has waited longest comes first. */
 export function orderInbox(items: InboxItem[]): InboxItem[] {
@@ -33,7 +34,11 @@ export function destinationOf({
   tenant_id: tenant,
   workspace_id: ws,
   task_id: task,
+  run_id,
 }: InboxItem) {
+  // It is no card that an answer settles, but a Run to look at.
+  if (kind === "run_alert" && ws && task && run_id)
+    return historyOf(ws, { task_id: task, run_id });
   if (ws && task)
     return linkOptions({
       to: "/w/$ws/tasks/$task",

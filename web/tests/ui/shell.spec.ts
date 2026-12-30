@@ -34,6 +34,7 @@ test.describe("every address", () => {
     Files: `${work}/library`,
     Memory: `${work}/library?kind=memory`,
     Collections: `${work}/library?kind=collections`,
+    Monitoring: `${work}/monitoring`,
     "one Collection": `${work}/library/collections/papers`,
     "the whole Registry": `${setup}/registry`,
     Agents: `${setup}/registry?kind=agents`,
@@ -103,11 +104,11 @@ test.describe("every address", () => {
     });
 });
 
-test("seven screens in two groups, each with a key, never while someone types", async ({
+test("eight screens in two groups, each with a key, never while someone types", async ({
   page,
 }) => {
   await page.goto(home);
-  await expect(rail(page).getByRole("link")).toHaveCount(7);
+  await expect(rail(page).getByRole("link")).toHaveCount(8);
   await expect(rail(page).getByRole("paragraph")).toHaveText([
     "Research",
     "Kestrel Lab",
@@ -117,6 +118,7 @@ test("seven screens in two groups, each with a key, never while someone types", 
     ["Tasks", "Tasks · Research · Aidash"],
     ["Duties", "Duties · Research · Aidash"],
     ["Library", "Library · Research · Aidash"],
+    ["Monitoring", "Monitoring · Research · Aidash"],
     ["Registry", "Registry · Kestrel Lab · Aidash"],
     ["Spending", "Spending · Kestrel Lab · Aidash"],
     ["Settings", "Settings · Kestrel Lab · Aidash"],
@@ -223,7 +225,7 @@ test("⌘K finds Tasks, screens and Registry items everywhere", async ({
   await expect(part("Active Tasks").getByRole("link")).toHaveText([
     "Compare three papers",
   ]);
-  await expect(part("Views").getByRole("link")).toHaveCount(9);
+  await expect(part("Views").getByRole("link")).toHaveCount(10);
   await page.keyboard.press("ArrowDown");
   await expect(
     finder.getByRole("link", { name: "Compare three papers" }),
@@ -327,6 +329,7 @@ test("a phone reaches every screen and place from its menu", async ({
     "Tasks",
     "Duties",
     "Library",
+    "Monitoring",
     "Registry",
     "Spending",
     "Settings",
@@ -379,7 +382,7 @@ test("a person at work keeps the session, an open page alone does not", async ({
   await expect(heading(page)).toHaveText("Tasks");
   await catchUp(page);
   expect(world.activity).toBe(0);
-  await page.keyboard.press("5");
+  await page.keyboard.press("6");
   await expect(heading(page)).toHaveText("Registry");
   await expect.poll(() => world.activity).toBe(1);
   // One report covers the next seconds, however much somebody types.

@@ -1,5 +1,6 @@
 import { linkOptions } from "@tanstack/react-router";
 import {
+  Activity,
   Boxes,
   CalendarClock,
   Coins,
@@ -24,6 +25,12 @@ export const workScreens = (ws: string) =>
       icon: CalendarClock,
     },
     { to: "/w/$ws/library", params: { ws }, name: "library", icon: Library },
+    {
+      to: "/w/$ws/monitoring",
+      params: { ws },
+      name: "monitoring",
+      icon: Activity,
+    },
   ]);
 /** What the Workspaces of one Tenant share. */
 export const tenantScreens = (tenant: string) =>
@@ -57,6 +64,7 @@ const names = [
   "tasks",
   "duties",
   "library",
+  "monitoring",
   "registry",
   "spending",
   "settings",

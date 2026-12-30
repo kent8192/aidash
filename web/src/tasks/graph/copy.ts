@@ -55,9 +55,7 @@ export type GraphCopy = {
   task: Record<TaskMoment, string>;
   /** The same where there is only room for a few letters. */
   revision: (revision: number) => string;
-  model: string;
   agent: string;
-  acting: (tool: string) => string;
   stalled: string;
   between: string;
   claim: Record<"held" | "released" | "lapsed", string>;
@@ -219,9 +217,7 @@ export const graphCopy = localized<GraphCopy>(
       failed: "Failed",
     },
     revision: (revision) => `Rev ${revision}`,
-    model: "Model reasoning",
     agent: "Active",
-    acting: (tool) => `Running ${tool}`,
     stalled: "No recent progress",
     between: "Between turns",
     claim: { held: "Active", released: "Released", lapsed: "Expired" },
@@ -403,9 +399,7 @@ export const graphCopy = localized<GraphCopy>(
       failed: "失敗",
     },
     revision: (revision) => `v${revision}`,
-    model: "モデル推論中",
     agent: "行動中",
-    acting: (tool) => `ツール実行中: ${tool}`,
     stalled: "進捗停滞中",
     between: "ターン待機中",
     claim: { held: "ロック中", released: "解放済み", lapsed: "期限切れ" },

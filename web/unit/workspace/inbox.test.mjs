@@ -22,6 +22,8 @@ const item = (given = {}) => ({
   workspace_id: sharedId,
   task_id: taskId,
   task_title: "Compare three papers",
+  run_id: null,
+  alert_kind: null,
   summary: "issues.create",
   created_at: minutes(-5),
   ...given,
@@ -53,6 +55,17 @@ test("a row leads to the exact thing that waits", () => {
     params: task,
     search: { card: uuid(700) },
   });
+  // An alert is about a Run, whose execution history says what happened.
+  assert.deepEqual(
+    destinationOf(
+      item({ kind: "run_alert", run_id: uuid(31), alert_kind: "run_stalled" }),
+    ),
+    {
+      to: "/w/$ws/tasks/$task",
+      params: task,
+      search: { view: "activity", run: uuid(31) },
+    },
+  );
   const loose = { task_id: null, task_title: null };
   assert.deepEqual(
     destinationOf(item({ ...loose, kind: "duty_attention", id: uuid(1200) })),

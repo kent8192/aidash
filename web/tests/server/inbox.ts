@@ -1,15 +1,18 @@
 /** What waits for one person, gathered from everything they can answer. */
 import type * as Api from "../../src/api/types.ts";
 import { isMember, roleIn, type Call, type Routes } from "./call.ts";
+import { alertsOf } from "./monitoring.ts";
 import type { Shelf, WorkspaceRow } from "./world.ts";
 
-type Found = Pick<
+type Found = Omit<
   Api.InboxItem,
-  "id" | "kind" | "summary" | "created_at" | "task_id" | "task_title"
+  "tenant_id" | "workspace_id" | "workspace_label"
 >;
+/** What is about no Run in particular. */
+const noRun = { run_id: null, alert_kind: null };
 
 function waitsInTask(shelf: Shelf, task: Api.TaskDetail): Found[] {
-  const about = { task_id: task.id, task_title: task.title };
+  const about = { ...noRun, task_id: task.id, task_title: task.title };
   const waits: Found[] = shelf.approvals
     .filter(
       (approval) =>
@@ -95,7 +98,8 @@ export const inboxRoutes: Routes = {
       .filter((row) => isMember(world, row, me))
       .flatMap((row: WorkspaceRow): Api.InboxItem[] => {
         const shelf = world.shelves[row.id];
-        const leads = roleIn(world, row.tenant_id, me) !== "member";
+        const role = roleIn(world, row.tenant_id, me) ?? "member";
+        const leads = role !== "member";
         const place = {
           tenant_id: row.tenant_id,
           workspace_id: row.id,
@@ -112,6 +116,7 @@ export const inboxRoutes: Routes = {
             ({ id, definition, updated_at }): Api.InboxItem => ({
               ...place,
               id,
+              ...noRun,
               kind: "duty_attention",
               task_id: null,
               task_title: null,
@@ -124,6 +129,21 @@ export const inboxRoutes: Routes = {
             .filter((task) => leads || task.requester_identity_id === me)
             .flatMap((task) => waitsInTask(shelf, task))
             .map((item) => ({ ...item, ...place })),
+          ...alertsOf(shelf, me, { role })
+            .filter(({ may_act, acknowledged }) => may_act && !acknowledged)
+            .map(
+              ({ id, kind, detected_at, ...alert }): Api.InboxItem => ({
+                ...place,
+                id,
+                kind: "run_alert",
+                task_id: alert.task_id,
+                task_title: alert.task_title,
+                run_id: alert.run_id,
+                alert_kind: kind,
+                summary: alert.summary,
+                created_at: detected_at,
+              }),
+            ),
           ...duties,
         ];
       });
@@ -134,6 +154,7 @@ export const inboxRoutes: Routes = {
         if (connection.state === "needs_reconnection")
           items.push({
             id: connection.id,
+            ...noRun,
             kind: "connection_reconnect",
             tenant_id,
             workspace_id: null,

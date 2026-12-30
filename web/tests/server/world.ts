@@ -5,6 +5,7 @@
 import type * as Api from "../../src/api/types.ts";
 import type { PlanConnection } from "../../src/plan-connection-api.ts";
 import * as data from "../workspace-data.ts";
+import { nothingMeasured, type Measured } from "./monitoring.ts";
 
 /** A Tenant without what depends on who looks at it. */
 export type TenantRow = Omit<Api.TenantSummary, "role">;
@@ -51,6 +52,11 @@ export type Shelf = {
   judgments: Api.Judgment[];
   artifacts: Api.Artifact[];
   activities: Api.RunActivityItem[];
+  /** What went into a step and came out of it, by the id of the step. */
+  stepTexts: Record<string, Partial<Api.RunActivityDetail>>;
+  /** What looks wrong, with whom it concerns left to the server. */
+  alerts: Api.RunAlert[];
+  measured: Measured;
   approvals: Api.Approval[];
   notes: Api.MemoryNote[];
   collections: Api.Collection[];
@@ -169,6 +175,9 @@ export function newShelf(given: Partial<Shelf> = {}): Shelf {
     judgments: [],
     artifacts: [],
     activities: [],
+    stepTexts: {},
+    alerts: [],
+    measured: nothingMeasured(),
     approvals: [],
     notes: [],
     collections: [],

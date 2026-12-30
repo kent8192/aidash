@@ -251,6 +251,14 @@ const calls = [
   ],
   ["tasks.reviseGoal", ["w", "x", goal], `POST ${task}/goal`],
   ["tasks.stop", ["w", "x"], `POST ${task}/stop`],
+  ["tasks.stopRun", ["w", "x", "r"], `POST ${task}/runs/r/stop`, {}],
+  ["tasks.redoRun", ["w", "x", "r"], `POST ${task}/runs/r/redo`, {}],
+  [
+    "tasks.acknowledgeRunAlert",
+    ["w", "x", "r", { kind: "run_stalled" }],
+    `POST ${task}/runs/r/alerts/acknowledge`,
+  ],
+  ["tasks.activityDetail", ["w", "x", "a"], `GET ${task}/activities/a`],
   ["tasks.timeline", ["w", "x"], `GET ${task}/timeline`],
   [
     "tasks.events",
@@ -259,6 +267,7 @@ const calls = [
     undefined,
     { Accept: "text/event-stream", "Last-Event-ID": "4/9/ab" },
   ],
+  ["monitoring.read", ["w", 360], `GET ${w}/monitoring?window_minutes=360`],
   ["messages.list", ["w", "x"], `GET ${task}/messages`],
   ["messages.board", ["w", "x"], `GET ${task}/messages?view=board`],
   ["messages.create", ["w", "x", { body: "Hi" }], `POST ${task}/messages`],

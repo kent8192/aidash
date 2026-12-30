@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import {
   Bell,
   Cpu,
@@ -29,17 +29,19 @@ import { useWorkspace } from "../../workspaces/context";
 import { refOf } from "../artifacts-model";
 import { taskWords } from "../copy";
 import { ArtifactLinks, MessageBody } from "../message";
+import { historyOf, isWorking, mayDecide } from "../model";
+import { RunActions } from "../run-actions";
 import { TechnicalDetails } from "../runs";
 import { alone } from "./cast";
 import { detailsCopy } from "./details-copy";
 import { NodeLink, useUsedFacts, type DetailsProps } from "./details-parts";
 import "./graph.css";
 import { lookOf, toneOf } from "./look";
-import { claimAt } from "./moment";
+import { claimAt, runAt } from "./moment";
 import type { ClaimNode, RunNode } from "./story";
 import { StepSummary } from "./step-expansion";
-import { payloadOf, threadOf, type ThreadEntry } from "./thread";
-import { last, usedAt } from "./turns";
+import { threadOf, type ThreadEntry } from "./thread";
+import { usedAt } from "./turns";
 import { workOf } from "./words";
 
 type RunProps = DetailsProps & { node: RunNode };
@@ -69,7 +71,8 @@ export function RunDetails(props: RunProps) {
   const waited = waits.filter(({ from }) => from <= at);
   return (
     <>
-      <NowBar {...props} thread={thread} />
+      <NowBar {...props} />
+      <RunControls {...props} />
       <InspectorSection title={copy.did} count={thread.length}>
         {thread.length === 0 ? (
           <Hint>{copy.nothing}</Hint>
@@ -128,6 +131,35 @@ export function RunDetails(props: RunProps) {
   );
 }
 
+/** What a person may do about this one Run while it works. */
+function RunControls({ node, story, words }: RunProps) {
+  const { run } = node;
+  const navigate = useNavigate();
+  const { workspace, identity } = useWorkspace();
+  if (!mayDecide(story.task, workspace, identity) || !isWorking(run))
+    return null;
+  return (
+    <div className="border-b border-border px-4 py-2.5">
+      <RunActions
+        run={{
+          ws: workspace.id,
+          task: story.task.id,
+          id: run.id,
+          role: run.role_kind,
+          name: words.name(alone(node)),
+        }}
+        // The address waits for the new Run, which nothing here knows yet.
+        redone={(run_id) =>
+          void navigate({
+            ...historyOf(workspace.id, { task_id: story.task.id, run_id }),
+            replace: true,
+          })
+        }
+      />
+    </div>
+  );
+}
+
 const isGoingOn = ({ from, until }: ThreadEntry, at: number): boolean =>
   from <= at && (until === null || at < until);
 
@@ -142,14 +174,7 @@ function Pulse() {
 }
 
 /** What the Run does at this moment, for how long, and what it used so far. */
-function NowBar({
-  node,
-  story,
-  words,
-  at,
-  live,
-  thread,
-}: RunProps & { thread: ThreadEntry[] }) {
+function NowBar({ node, story, words, at, live }: RunProps) {
   const copy = useCopy(detailsCopy);
   const { locale } = useI18n();
   const engineName = useEngineName();
@@ -159,7 +184,8 @@ function NowBar({
   });
   const figure = alone(node);
   const look = lookOf(figure, at, story);
-  const current = last(thread, (entry) => isGoingOn(entry, at));
+  const moment = runAt(node, at);
+  const state = words.state(figure, look, at);
   const { input, output, bytes } = usedAt(node.tally, at);
   const working = node.ended === null || at < node.ended;
   return (
@@ -169,13 +195,13 @@ function NowBar({
           tone={toneOf(look)}
           className="h-auto min-w-0 whitespace-normal py-0.5 [overflow-wrap:anywhere]"
         >
-          {words.state(figure, look, at)}
+          {"since" in moment
+            ? copy.lasting(
+                state,
+                formatDuration(Math.max(0, at - moment.since), locale),
+              )
+            : state}
         </StateBadge>
-        {current && (
-          <span className="font-mono text-[11px] text-faint tabular">
-            {formatDuration(at - current.from, locale)}
-          </span>
-        )}
         {live && working && (
           <span className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-brand">
             <Pulse />
@@ -343,12 +369,12 @@ function Entry({ entry, ...props }: DetailsProps & { entry: ThreadEntry }) {
 /** A few quiet facts below what happened. */
 function Took({
   children,
-  result,
-  refused,
+  result = "",
+  refused = false,
 }: {
   children: (string | false)[];
-  result: string;
-  refused: boolean;
+  result?: string;
+  refused?: boolean;
 }) {
   return (
     <p className="flex flex-wrap gap-x-2.5 text-[11px] text-faint empty:hidden">
@@ -402,27 +428,15 @@ function EntryBody({
       );
     }
     case "step": {
-      const { step } = entry;
-      const { target } = payloadOf(step);
-      const source = story.node.get(String(step.payload.artifact_id));
-      const about = [source?.kind === "artifact" && source.name, target]
-        .filter(Boolean)
-        .join(" · ");
+      const { step, times } = entry;
       return (
         <>
           <StepSummary
             step={step}
-            sentence={[
-              active ? copy.inFlightTool(step.label) : step.label,
-              about,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
+            task={story.task.id}
+            sentence={words.step(step, { active, times })}
           />
-          <Took
-            result={active ? "" : words.result(step.status)}
-            refused={false}
-          >
+          <Took>
             {[
               (active || entry.until !== entry.from) && lasted,
               step.bytes > 0 && formatBytes(step.bytes, locale),

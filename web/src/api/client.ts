@@ -8,6 +8,7 @@ import type {
 import { apiFetch, authenticatedFetch } from "../transport";
 import type {
   AcceptedInvitation,
+  AcknowledgeRunAlert,
   AdvanceConsent,
   Agent,
   AgentHarness,
@@ -78,6 +79,9 @@ import type {
   PluginTrial,
   PreviewAvailability,
   RecordPatch,
+  RunActivityDetail,
+  RunAlertAck,
+  RunRedoResult,
   Script,
   ScriptInvocation,
   ScriptPatch,
@@ -97,6 +101,7 @@ import type {
   WorkClaim,
   Workspace,
   WorkspaceFile,
+  WorkspaceMonitoring,
   WorkspacePatch,
 } from "./types";
 
@@ -545,6 +550,42 @@ export const api = {
       ),
     stop: (ws: string, task: string) =>
       send<Task>("POST", path`/api/workspaces/${ws}/tasks/${task}/stop`),
+    /** Ends one Run; the others go on. */
+    stopRun: (ws: string, task: string, run: string) =>
+      send<TaskDetail>(
+        "POST",
+        path`/api/workspaces/${ws}/tasks/${task}/runs/${run}/stop`,
+        {},
+      ),
+    /** Ends one Run and starts the same Agent over. */
+    redoRun: (ws: string, task: string, run: string) =>
+      send<RunRedoResult>(
+        "POST",
+        path`/api/workspaces/${ws}/tasks/${task}/runs/${run}/redo`,
+        {},
+      ),
+    acknowledgeRunAlert: (
+      ws: string,
+      task: string,
+      run: string,
+      body: AcknowledgeRunAlert,
+    ) =>
+      send<RunAlertAck>(
+        "POST",
+        path`/api/workspaces/${ws}/tasks/${task}/runs/${run}/alerts/acknowledge`,
+        body,
+      ),
+    /** What went into one step and came out of it. */
+    activityDetail: (
+      ws: string,
+      task: string,
+      activity: string,
+      options?: Options,
+    ) =>
+      get<RunActivityDetail>(
+        path`/api/workspaces/${ws}/tasks/${task}/activities/${activity}`,
+        options,
+      ),
     timeline: (ws: string, task: string, options?: Options) =>
       get<TaskTimeline>(
         path`/api/workspaces/${ws}/tasks/${task}/timeline`,
@@ -564,6 +605,13 @@ export const api = {
           ...(cursor && { "Last-Event-ID": cursor }),
         },
       }),
+  },
+  monitoring: {
+    read: (ws: string, windowMinutes: number, options?: Options) =>
+      get<WorkspaceMonitoring>(
+        path`/api/workspaces/${ws}/monitoring?window_minutes=${windowMinutes}`,
+        options,
+      ),
   },
   messages: {
     list: (ws: string, task: string, options?: Options) =>

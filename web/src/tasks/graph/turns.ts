@@ -44,10 +44,12 @@ export const isAction = ({ kind }: Step): boolean =>
   kind !== "notice_delivered";
 
 /** A status is free text of whoever reports it, so only its sense counts. */
-const refusal = /reject|refus|fail|error|denied|cancel|abort|throttl/i;
+const refusal =
+  /reject|refus|fail|error|denied|cancel|abort|throttl|timed?_?out/i;
 const success = /^(ok|done|succe|complet|finish)/i;
 /** Whether an outcome is the usual one, which needs no words. */
 export const wentWell = (status: string) => success.test(status);
+export const wentBadly = (status: string) => refusal.test(status);
 
 /** The last entry that passes; the wanted one is mostly near the end. */
 export function last<T>(
@@ -194,7 +196,7 @@ function lastOf({ kind, from }: Step, turns: readonly Turn[]): number | null {
 
 function report(turn: Turn, row: RunActivityItem): void {
   turn.status = row.status ?? turn.status;
-  turn.refused = turn.status !== null && refusal.test(turn.status);
+  turn.refused = turn.status !== null && wentBadly(turn.status);
   turn.input = row.input_tokens ?? turn.input;
   turn.output = row.output_tokens ?? turn.output;
   turn.cost = row.cost_nanocredits ?? turn.cost;
