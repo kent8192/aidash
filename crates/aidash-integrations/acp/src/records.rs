@@ -106,13 +106,32 @@ pub(crate) fn update_payload(update: &SessionUpdate, replayed: bool) -> Option<V
 		| SessionUpdate::SessionMessageChunk(_) => {}
 		_ => return None,
 	}
-	let mut payload = payload_without_meta(update)?;
+	let mut payload = serde_json::to_value(update).ok()?;
+	let meta = payload.as_object_mut()?.remove("_meta");
+	if let (SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_), Some(meta)) =
+		(update, meta)
+	{
+		keep_call_facts(&mut payload, &meta);
+	}
 	if let SessionUpdate::ToolCall(call) = update {
 		// ACP omits defaults when serializing a new tool call.
 		payload["kind"] = serde_json::to_value(call.kind).ok()?;
 		payload["status"] = serde_json::to_value(call.status).ok()?;
 	}
 	Some(payload)
+}
+
+/// Two facts of a tool call that adapters tell only in their own extension: the name of the tool,
+/// and how its command ended.
+fn keep_call_facts(payload: &mut Value, meta: &Value) {
+	let name = &meta["claudeCode"]["toolName"];
+	if payload["name"].is_null() && name.is_string() {
+		payload["name"] = name.clone();
+	}
+	let code = &meta["terminal_exit"]["exit_code"];
+	if code.is_i64() || code.is_u64() {
+		payload["exitCode"] = code.clone();
+	}
 }
 
 pub(crate) fn payload_without_meta(value: &impl Serialize) -> Option<Value> {
