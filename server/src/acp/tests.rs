@@ -10,7 +10,9 @@ use aidash_application::registry::{INFERENCE, UNPRICED};
 use aidash_domain::{
 	AgentEngine, RunPhase,
 	budgets::ReservationState,
+	identity::Principal,
 	ids::{IdentityId, TaskId},
+	memory::NoteContent,
 	message::{BoardEntryKind, NewMessage},
 	provider::usage::{ProviderCost, ReportedUsage, UsageOutcome},
 	task::{AgentRef, GoalText, NewTask, TaskLimits, specialist::NewSpecialist},
@@ -23,7 +25,10 @@ use aidash_runner_protocol::job::JobRequest;
 use regex::Regex;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use rstest::rstest;
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	sync::Mutex,
+};
 use tokio::{sync::watch, task::JoinHandle};
 
 const HOST: &str = "api.anthropic.com";
@@ -516,11 +521,27 @@ async fn what_came_out_of_a_call_later_is_kept_with_the_call() {
 	// Aidash's own row tells what its tools were asked.
 	let note = json!({"body": "The index is out of date.", "board_kind": "finding"});
 	pod.tool(Uuid::new_v4(), "message_post", note).await;
+	// Of what it found in memory, only the number of notes.
+	let secret = NoteContent {
+		title: "Where the vault is".into(),
+		body: "Behind the painting.".into(),
+		tags: BTreeSet::new(),
+	};
+	state(&store, ws, move |state, now| {
+		state.create_note(Principal::Person(person), secret, None, now)
+	})
+	.await;
+	let query = json!({"query": "vault"});
+	let found = pod.tool(Uuid::new_v4(), "memory_lookup", query).await;
+	assert!(
+		found.to_string().contains("Behind the painting."),
+		"{found}"
+	);
 
 	let rows = activities(&store, ws).await;
 	let texts = texts(&store, ws).await;
 	let of = |row: &RunActivities| texts.iter().find(|text| text.activity_id == row.id);
-	let [_, call, update, own] = &rows[..] else {
+	let [_, call, update, own, lookup] = &rows[..] else {
 		panic!(
 			"{:?}",
 			rows.iter().map(|row| &row.label).collect::<Vec<_>>()
@@ -547,6 +568,13 @@ async fn what_came_out_of_a_call_later_is_kept_with_the_call() {
 	assert!(of(update).is_none(), "the output is kept once");
 	let asked = of(own).unwrap().input_text.as_deref().unwrap();
 	assert!(asked.contains("The index is out of date."), "{asked}");
+	assert_eq!(lookup.payload["tool_name"], "memory_lookup");
+	assert_eq!(lookup.payload["note_count"], 1);
+	assert!(of(lookup).is_none_or(|text| text.output_text.is_none()));
+	let kept = format!("{rows:?}{texts:?}");
+	for told in ["Where the vault is", "Behind the painting."] {
+		assert!(!kept.contains(told), "{kept}");
+	}
 
 	state(&store, ws, move |state, now| {
 		state.stop_task(task, person, now)
