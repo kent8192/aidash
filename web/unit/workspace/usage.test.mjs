@@ -28,8 +28,10 @@ test("a call shows what it cost, or why no amount is known", () => {
   }
   // Its requests have a cost each, so the turn must not repeat it.
   assert.equal(cost("per_request", "completed", null), "—");
-  // Nobody can tell yet what an open call costs.
-  assert.equal(cost("metered", "unknown", null), "—");
+  // The provider may have charged for a call whose answer was lost.
+  assert.equal(cost("metered", "unknown", null), "Unknown");
+  assert.equal(cost("metered", "unknown", null, "ja-JP"), "不明");
+  // Nobody can tell yet what a call in flight costs.
   for (const payment of ["metered", "included", "per_request"]) {
     assert.equal(cost(payment, "dispatched", null), "—");
     assert.equal(cost(payment, "rejected", 0), "0.00");

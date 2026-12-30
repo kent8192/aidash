@@ -31,11 +31,11 @@ test("the month keeps apart what has a price, a plan covers or nobody knows", as
   usage.workspace = spent({
     spent_nanocredits: 11_000_000_000,
     included_calls: 4,
-    unknown_cost_calls: 1,
+    unknown_cost_calls: 2,
   });
   usage.tasks = [
     {
-      ...spent({ spent_nanocredits: 1_000_000_000, unknown_cost_calls: 1 }),
+      ...spent({ spent_nanocredits: 1_000_000_000, unknown_cost_calls: 2 }),
       task_id: taskId,
       title: "Compare three papers",
     },
@@ -88,13 +88,13 @@ test("the month keeps apart what has a price, a plan covers or nobody knows", as
   for (const fact of [
     /Spent\s*11.00 credits/,
     /Included in plan\s*4 calls/,
-    /Unknown\s*1 call/,
+    /Unknown\s*2 calls/,
     /Input tokens\s*120,000/,
     /Output tokens\s*8,000/,
   ])
     await expect(month).toContainText(fact);
   const byTask = section(page, "Spend by Task");
-  await expect(byTask).toContainText("1.00 credits · Unknown: 1 call");
+  await expect(byTask).toContainText("1.00 credits · Unknown: 2 calls");
   // What a subscription covers did not cost nothing.
   await expect(byTask).toContainText(
     "Check the figuresIncluded in plan: 4 calls",
@@ -105,7 +105,9 @@ test("the month keeps apart what has a price, a plan covers or nobody knows", as
   await expect(calls).toHaveCount(0);
   await page.getByText("Model dispatch log (6)").click();
   await expect(calls.nth(1)).toContainText(/Goal Judge.*—In flight/);
-  await expect(calls.nth(2)).toContainText(/Execution.*—Outcome unconfirmed/);
+  await expect(calls.nth(2)).toContainText(
+    /Execution.*UnknownOutcome unconfirmed/,
+  );
   await expect(calls.nth(3)).toContainText(/Dreaming.*Not dispatched/);
   await expect(calls.nth(4)).toContainText(
     /Execution4,000 \/ 2500\.012Settled/,

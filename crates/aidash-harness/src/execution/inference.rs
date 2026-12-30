@@ -82,7 +82,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 						}
 						Err(error) => {
 							// Nothing answers a lost call later, so the Run asks again
-							// while the reservation of this one stays outstanding.
+							// while this attempt stays open for a late receipt.
 							Progress::retry(state, auth, id)?;
 							let is_paid = state.reservations.get(&id).is_some_and(|reservation| {
 								reservation.state == ReservationState::Completed

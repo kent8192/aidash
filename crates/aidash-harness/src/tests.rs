@@ -6,15 +6,16 @@ use crate::{
 };
 use aidash_application::{
 	Error,
-	coordination::Outcome,
+	coordination::{Outcome, WorkspaceState},
 	model_calls::PlanRetry,
 	ports::{NoProgress, WorkspaceRepository},
-	test_support::{MemoryRepository, participants},
+	test_support::{MemoryRepository, connect_model, in_tenant, participants},
 };
 use aidash_domain::{
 	NoteContent, RunKind, RunPhase, ScratchCheckpoint, ScratchSpace, TaskStatus,
 	budgets::{Charge, ReservationState},
 	identity::Principal,
+	ids::ConnectionId,
 	notice::Interrupt,
 	projection::native::{NativeMessage, Source},
 	provider::{
@@ -23,7 +24,7 @@ use aidash_domain::{
 	},
 	task::Leave,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::{
 	collections::VecDeque,
@@ -94,6 +95,8 @@ impl ModelProvider for Transport {
 #[derive(Default)]
 struct Environment {
 	model: Arc<Transport>,
+	/// What pays for the model calls. Without it they need no key.
+	connection: Option<ConnectionId>,
 	invoked: Mutex<Vec<Invocation>>,
 	reconciled: Mutex<Vec<Invocation>>,
 }
@@ -125,7 +128,7 @@ impl Runtime for Environment {
 		Ok(Binding {
 			route: aidash_application::coordination::InferenceRoute {
 				model: "reader".into(),
-				connection_id: None,
+				connection_id: self.connection,
 			},
 			instructions: "Inspect missing pages.".into(),
 			input_format: InputFormat::Chat,
@@ -218,8 +221,34 @@ struct Fixture {
 impl Fixture {
 	fn new(steps: u16) -> Self {
 		let now = Utc::now();
+		let (state, leased) = participants(1, now);
+		Self::of(state, leased[0], None, steps, now)
+	}
+
+	/// The same, but a Connection pays for each call of the Run's Model.
+	fn metered(steps: u16) -> Self {
+		let now = Utc::now();
 		let (mut state, leased) = participants(1, now);
-		let auth = leased[0];
+		let (connection, paid) = connect_model(&mut state, now);
+		in_tenant(&mut state, now, |tenant| {
+			let definition = tenant.registry.models[&paid].definition.clone();
+			for model in tenant.registry.models.values_mut() {
+				model.connection_id = Some(connection);
+				model.definition = definition.clone();
+			}
+			Ok(())
+		})
+		.unwrap();
+		Self::of(state, leased[0], Some(connection), steps, now)
+	}
+
+	fn of(
+		mut state: WorkspaceState,
+		auth: RunAuthority,
+		connection: Option<ConnectionId>,
+		steps: u16,
+		now: DateTime<Utc>,
+	) -> Self {
 		state.leave(auth, Leave::Yield, now).unwrap();
 		let space = ScratchSpace {
 			workspace_id: auth.workspace_id,
@@ -227,7 +256,10 @@ impl Fixture {
 			run_id: auth.run_id,
 		};
 		let repo = Arc::new(MemoryRepository::new(state));
-		let runtime = Arc::new(Environment::default());
+		let runtime = Arc::new(Environment {
+			connection,
+			..Default::default()
+		});
 		let storage = Arc::new(Storage::default());
 		let (drain, rx) = watch::channel(false);
 		let worker = Arc::new(
@@ -632,6 +664,37 @@ async fn a_paid_answer_that_cannot_be_used_is_not_bought_again() {
 		assert_eq!(state.reservations.len(), 1);
 		let paid = state.reservations.values().next().unwrap();
 		assert_eq!(paid.charge(), Charge::Known { nanocredits: 7 });
+		assert_eq!(model.prompts.lock().unwrap().len(), 1);
+	})
+	.await
+}
+
+/// A receipt without a cost still says that the provider answered, so the Run must not ask again.
+#[tokio::test]
+async fn an_answer_of_unknown_cost_that_cannot_be_used_is_not_bought_again() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::metered(4);
+		let model = &fx.runtime.model;
+		let failure = aidash_domain::context::recovery::Failure::Refused;
+		let answered = ModelResponse {
+			usage_complete: true,
+			..Default::default()
+		};
+		assert_eq!(answered.reported.cost, None);
+		model
+			.replies
+			.lock()
+			.unwrap()
+			.push_back(Err(Error::TerminalResponse(failure, Box::new(answered))));
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Failed)
+		);
+		let state = fx.repo.snapshot();
+		assert_eq!(state.reservations.len(), 1);
+		let attempt = state.reservations.values().next().unwrap();
+		assert_eq!(attempt.state, ReservationState::Completed);
+		assert_eq!(attempt.charge(), Charge::Unknown);
 		assert_eq!(model.prompts.lock().unwrap().len(), 1);
 	})
 	.await

@@ -31,7 +31,11 @@ export const costWords: Record<Locale, CostWords> = {
   },
 };
 
-/** The cost of one call; a dash stands for one that nobody can tell yet. */
+/**
+ * The cost of one call. A dash stands for a call that is still in flight, or a
+ * turn whose requests carry the cost. A lost answer may have cost something, so
+ * it is unknown, as the sums count it.
+ */
 export function attemptCost(
   { payment, state, actual_nanocredits: actual }: UsageAttempt,
   locale: Locale,
@@ -42,7 +46,7 @@ export function attemptCost(
   if (state === "dispatched") return "—";
   if (payment === "included") return words.included;
   // The requests of a `per_request` turn carry its cost, each on its own.
-  return payment === "metered" && state === "completed" ? words.unknown : "—";
+  return payment === "metered" ? words.unknown : "—";
 }
 /**
  * What calls cost together, in one line. Without any known cost it names the
