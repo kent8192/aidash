@@ -108,16 +108,26 @@ fn image_digest(raw: &str) -> Option<String> {
 	Some(digest.to_owned())
 }
 
+/// Whether the memory limit ended the sandbox that runs the commands.
+pub(crate) fn out_of_memory(pod: &Pod) -> bool {
+	pod.status
+		.iter()
+		.flat_map(|s| s.container_statuses.iter().flatten())
+		.filter(|c| c.name == "execution")
+		.filter_map(|c| c.state.as_ref()?.terminated.as_ref())
+		.any(|end| end.reason.as_deref() == Some("OOMKilled"))
+}
+
 /// Kubernetes evidence first, then the reason this Runner stopped the Pod for.
 fn end_reason(pod: Option<&Pod>, recorded: Option<&str>) -> &'static str {
+	if pod.is_some_and(out_of_memory) {
+		return "oom";
+	}
 	let v = json!(pod);
 	let mut evicted = v["status"]["reason"] == "Evicted";
 	for key in ["initContainerStatuses", "containerStatuses"] {
 		for c in v["status"][key].as_array().into_iter().flatten() {
 			let reason = c["state"]["terminated"]["reason"].as_str();
-			if reason == Some("OOMKilled") && c["name"] == "execution" {
-				return "oom";
-			}
 			evicted |= matches!(reason, Some("OOMKilled" | "Evicted"));
 		}
 	}

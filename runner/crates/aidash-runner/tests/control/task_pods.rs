@@ -2,6 +2,7 @@
 //! the placement, and the server decides which Pod starts and stops.
 use super::*;
 use aidash_runner::kube_transport::KubeTransport;
+use base64::{Engine, engine::general_purpose::STANDARD};
 
 const OBSERVATIONS: &str = "/v3/task-pods/observations";
 
@@ -1231,4 +1232,96 @@ async fn a_pod_whose_staged_files_are_gone_starts_once_they_are_back() {
 	}
 	accepted(&server, &case).await;
 	server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_running_command_shows_what_it_printed_so_far() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	accepted(&server, &request("pod_ensure")).await;
+	let submit = request("command_submit");
+	accepted(&server, &submit).await;
+	let mut result = request("command_result");
+	let operation = submit["body"]["operation_id"].as_str().unwrap().to_owned();
+	result["body"]["operation_id"] = json!(operation);
+	let show = |bytes: usize| {
+		let text: Vec<u8> = (0..bytes).map(|n| b'a' + (n % 26) as u8).collect();
+		let mut printed = cluster.printed.lock().unwrap();
+		printed.insert(operation.clone(), text.clone());
+		json!(STANDARD.encode(text))
+	};
+	let reads = || {
+		let commands = cluster.commands.lock().unwrap();
+		commands
+			.iter()
+			.filter(|c| c.get(1).is_some_and(|op| op == "output"))
+			.map(|c| c[4].clone())
+			.collect::<Vec<_>>()
+	};
+
+	// More than the helper returns at once arrives whole.
+	let first = show(300_000);
+	let seen = accepted(&server, &result).await;
+	assert_eq!(seen["status"], "running");
+	assert_eq!(seen["stdout"], first);
+	assert_eq!(reads(), ["0", "262144"]);
+	// Later reads go on from there.
+	let second = show(300_010);
+	assert_eq!(accepted(&server, &result).await["stdout"], second);
+	assert_eq!(reads(), ["0", "262144", "300000"]);
+	// A new Runner reads it from the start again.
+	server.shutdown().await;
+	let server = Server::start(&cluster, root.path()).await;
+	assert_eq!(accepted(&server, &result).await["stdout"], second);
+	// An unreadable output is unknown, not empty.
+	cluster.printed.lock().unwrap().clear();
+	let unread = accepted(&server, &result).await;
+	assert_eq!(unread["status"], "running");
+	assert_eq!(unread["stdout"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_command_that_ran_out_of_memory_fails_and_says_so() {
+	for exhausted in [true, false] {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let server = Server::start(&cluster, root.path()).await;
+		let pod = accepted(&server, &request("pod_ensure")).await;
+		let submit = request("command_submit");
+		accepted(&server, &submit).await;
+		let mut result = request("command_result");
+		result["body"]["operation_id"] = submit["body"]["operation_id"].clone();
+		let operation = submit["body"]["operation_id"].as_str().unwrap();
+		cluster
+			.printed
+			.lock()
+			.unwrap()
+			.insert(operation.into(), b"so far".to_vec());
+		accepted(&server, &result).await;
+
+		let name = pod["pod"].as_str().unwrap();
+		if exhausted {
+			cluster.exhaust_memory(name);
+		} else {
+			cluster.crash(name);
+		}
+		// The server asks for the end of a Pod it saw ending.
+		accepted(&server, &request("pod_stop")).await;
+		let ended = accepted(&server, &result).await;
+
+		assert_eq!(ended["stdout"], STANDARD.encode("so far"));
+		assert_eq!(ended["truncated"], true);
+		if exhausted {
+			assert_eq!(ended["status"], "failed");
+			assert_eq!(ended["exit_code"], 137);
+			assert_eq!(ended["stop_reason"], "pod_oom");
+			assert_eq!(ended["error_code"], "memory_limit_exceeded");
+			let message = ended["message"].as_str().unwrap();
+			assert!(message.contains("last saved checkpoint"), "{message}");
+		} else {
+			assert_eq!(ended["status"], "interrupted");
+			assert_eq!(ended["stop_reason"], "pod_lost");
+		}
+	}
 }

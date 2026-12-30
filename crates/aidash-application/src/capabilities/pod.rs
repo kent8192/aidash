@@ -298,8 +298,12 @@ pub fn observe(
 		notice.extend_from_slice(&output);
 		output = notice;
 	}
-	object.insert("preview_bytes".into(), json!(STANDARD.encode(&output)));
-	object.remove("preview");
+	// A Runner that could not read the output of a running command says nothing
+	// about it, and an Agent keeps what it could read before.
+	if terminal || python || reply.stdout.is_some() || !object.contains_key("preview_bytes") {
+		object.insert("preview_bytes".into(), json!(STANDARD.encode(&output)));
+		object.remove("preview");
+	}
 	if let Some(code) = reply.exit_code {
 		object.insert("exit_code".into(), json!(code));
 	}
