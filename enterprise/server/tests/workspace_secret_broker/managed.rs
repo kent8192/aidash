@@ -5,7 +5,7 @@
 use super::*;
 use aidash_application::{
 	ports::WorkspaceRepository as _,
-	registry::{ConnectionState, TenantConnection},
+	registry::{ConnectionDraft, ConnectionState, TenantConnection},
 	sign_in::Repository as _,
 	tenants::{NewTenant, NewWorkspace, accept_invitation, change_tenant, create_shared},
 	test_support::keyless_model,
@@ -690,6 +690,59 @@ async fn an_administrator_manages_connections_and_a_member_only_sees_them() {
 		);
 		broker.retire(outside, tenant, owner).await.unwrap();
 		assert!(manager.versions.lock().unwrap().is_empty());
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn the_credential_of_a_draft_does_not_open_it_to_more_workspaces() {
+	let fixture = support::database().await;
+	let store = &fixture.store;
+	let h = Harness::new().await;
+	test_root(async |outside| {
+		let Managed {
+			owner,
+			tenant,
+			workspace,
+			broker,
+			..
+		} = setup(store, outside, &h, &h.broker_base).await;
+		let narrow = ConnectionWorkspaceScope::SelectedWorkspaces([workspace].into());
+		let wide = ConnectionWorkspaceScope::AllWorkspaces;
+		for (name, given, expected) in [("kept", None, &narrow), ("widened", Some(&wide), &wide)] {
+			let draft = ConnectionDraft {
+				name: name.into(),
+				provider: "http".into(),
+				destinations: Some([HTTP_HOST.to_owned()].into()),
+				operations: Some(["POST".to_owned()].into()),
+				workspace_scope: Some(narrow.clone()),
+			};
+			let (id, _) = change_tenant(outside, store, tenant, |state, now| {
+				state.draft_connection(owner, draft, now)
+			})
+			.await
+			.unwrap();
+			let mut body = json!({"name":name,"provider":"http","credential":VALUE,
+				"operations":["POST"],"destinations":[HTTP_HOST]});
+			if let Some(scope) = given {
+				body["workspace_scope"] = json!(scope);
+			}
+			let created = answered(
+				broker
+					.manage(
+						outside,
+						owner,
+						tenant,
+						&["connections"],
+						&request("POST", body),
+					)
+					.await
+					.unwrap(),
+			);
+			assert_eq!(created["id"], json!(id));
+			assert_eq!(created["state"], "active");
+			assert_eq!(created["workspace_scope"], json!(expected));
+		}
 	})
 	.await;
 }

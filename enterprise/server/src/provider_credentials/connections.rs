@@ -191,8 +191,8 @@ struct New {
 	account: Option<String>,
 	destinations: Vec<String>,
 	operations: BTreeSet<String>,
-	#[serde(default)]
-	workspace_scope: ConnectionWorkspaceScope,
+	/// Absent means that of the draft it takes over, and every Workspace without one.
+	workspace_scope: Option<ConnectionWorkspaceScope>,
 	credential: Option<SecretString>,
 	secret: Option<String>,
 }
@@ -222,7 +222,7 @@ impl New {
 			account: self.account.clone(),
 			destinations: json!(destinations),
 			operations: json!(self.operations),
-			workspace_scope: json!(self.workspace_scope),
+			workspace_scope: json!(self.workspace_scope.clone().unwrap_or_default()),
 			credential_resource: None,
 			settings: json!({}),
 			state: "pending".into(),
@@ -313,14 +313,17 @@ impl Managed {
 		Ok(())
 	}
 
-	/// Store a new Connection, or take over the draft of the same name and service.
+	/// Store a new Connection, or take over the draft of the same name and service. A draft that
+	/// changed since it was read, such as to fewer Workspaces, is not overwritten.
 	async fn insert(&self, tx: &mut Tx, row: &Connection) -> Result<()> {
 		let drafted = Connection::rows(tx, row.tenant_id)
 			.await?
 			.into_iter()
 			.find(|saved| saved.id == row.id);
 		match drafted {
-			Some(saved) if is_draft(&saved) => row.put(tx).await,
+			Some(saved) if is_draft(&saved) && row.revision == saved.revision + 1 => {
+				row.put(tx).await
+			}
 			Some(_) => Err(conflict()),
 			None => row.add(tx).await,
 		}
@@ -353,6 +356,9 @@ impl Managed {
 			row.id = draft.id;
 			row.revision = draft.revision + 1;
 			row.created_at = draft.created_at;
+			if body.workspace_scope.is_none() {
+				row.workspace_scope = draft.workspace_scope;
+			}
 		}
 		self.admit(outside, person, &row).await?;
 		if let Some(name) = &body.secret {
