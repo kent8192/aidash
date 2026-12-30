@@ -793,6 +793,7 @@ async fn a_month_of_spending_covers_the_tenant_and_shows_no_sibling(
 			TenantSpending {
 				reserved_nanocredits: 101,
 				settled_nanocredits: 1_010,
+				judge_headroom_nanocredits: 0,
 			},
 			"{scope:?}"
 		);
@@ -832,5 +833,75 @@ async fn a_month_of_spending_covers_the_tenant_and_shows_no_sibling(
 	let gone = tenant_month_spend(&mut tx, start, end).await;
 	assert!(matches!(gone, Err(crate::Error::NotFound(_))), "{gone:?}");
 	tx.rollback().await.unwrap();
+	pool.close().await;
+}
+
+/// What the open Tasks of a Tenant keep for their Goal judges is out of reach of all its
+/// Workspaces. No Workspace can spend what a sibling needs to have its result judged.
+#[rstest]
+#[tokio::test]
+async fn an_open_task_keeps_its_judgment_money_from_the_whole_tenant(
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange
+	let db = database.await;
+	let acme = db.workspace("acme").await;
+	let lab = db.workspace_in("acme", "lab").await;
+	let globex = db.workspace("globex").await;
+	let pool = pool_of(&db, "aidash_worker", 1).await;
+	let now = Utc::now();
+
+	for (tasks, kept) in [
+		(
+			vec![
+				(acme, "active", 1),
+				(lab, "active", 20),
+				(lab, "waiting_for_human", 300),
+				(lab, "stopped", 4_000),
+				(lab, "failed", 50_000),
+				(globex, "active", 600_000),
+			],
+			321,
+		),
+		// Too much for one sum. It fills the budget and does not stop the Tenant's calls
+		// with an error.
+		(
+			vec![(acme, "active", i64::MAX), (lab, "active", i64::MAX)],
+			i64::MAX,
+		),
+	] {
+		let mut tx = db.begin_fixture().await;
+		for (scope, status, headroom) in tasks {
+			let task = seed::task(&mut tx, &scope, 1).await.unwrap();
+			// Named here for the same reason as in `seed::task`.
+			let table = "tasks";
+			query(&format!(
+				"UPDATE {table} SET status = $2, judge_headroom_nanocredits = $3, \
+				 ended_at = CASE WHEN $2 IN ('stopped', 'failed') THEN now() END WHERE id = $1"
+			))
+			.bind(task)
+			.bind(status)
+			.bind(headroom)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
+
+		// Act: no call falls into this month, and none of the Tasks began in it.
+		let mut tx = pool.begin(&acme).await.unwrap();
+		let spent = tenant_month_spend(&mut tx, now, now).await.unwrap();
+		tx.rollback().await.unwrap();
+
+		// Assert
+		assert_eq!(
+			spent,
+			TenantSpending {
+				reserved_nanocredits: 0,
+				settled_nanocredits: 0,
+				judge_headroom_nanocredits: kept,
+			}
+		);
+	}
 	pool.close().await;
 }

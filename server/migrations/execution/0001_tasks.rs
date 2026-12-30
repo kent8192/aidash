@@ -141,6 +141,20 @@ pub(super) fn migration() -> Migration {
 			mysql_options: None,
 			operator_class: None,
 		})
+		// The open Tasks of a Workspace. Every paid call adds up what they keep for their Goal
+		// judges, for all Workspaces of the Tenant and while it holds the Tenant's row.
+		.add_operation(Operation::CreateNamedIndex {
+			table: "tasks".into(),
+			name: "tasks_open".into(),
+			columns: vec!["workspace_id".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: Some("status IN ('active', 'waiting_for_human')".into()),
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
 		.add_operation(Operation::CreateNamedIndex {
 			table: "tasks".into(),
 			name: "tasks_duty_event_key".into(),

@@ -136,20 +136,23 @@ pub async fn workspace_tenant(
 		.await
 }
 
-/// What a Tenant's model calls cost, in nanocredits.
+/// What counts against a Tenant's budget, in nanocredits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TenantSpending {
 	/// Held by calls that have not reported their cost.
 	pub reserved_nanocredits: i64,
 	pub settled_nanocredits: i64,
+	/// Kept for the Goal judges of the Tenant's open Tasks. Only a judge may spend it.
+	pub judge_headroom_nanocredits: i64,
 }
 crate::native_record!(TenantSpending {
 	reserved_nanocredits,
 	settled_nanocredits,
+	judge_headroom_nanocredits,
 });
 
-/// What the model calls of all Workspaces of the scope's Tenant cost, counting
-/// those that began from `start` until before `end`.
+/// What all Workspaces of the scope's Tenant spend: the model calls that began from
+/// `start` until before `end`, and what the Tasks open now keep for their Goal judges.
 ///
 /// The Tenant's row stays locked until the transaction ends, so a reservation that
 /// follows in the same transaction is counted by the next caller. It is the first
@@ -168,7 +171,7 @@ pub async fn tenant_month_spend(
 		return Err(Error::NotFound("Tenant".into()));
 	}
 	query_as(
-		"SELECT reserved_nanocredits, settled_nanocredits \
+		"SELECT reserved_nanocredits, settled_nanocredits, judge_headroom_nanocredits \
 		 FROM public.aidash_tenant_month_spend($1, $2)",
 	)
 	.bind(start)

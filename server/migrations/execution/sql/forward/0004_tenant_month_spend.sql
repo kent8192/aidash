@@ -1,9 +1,14 @@
 -- A paid dispatch counts against the budget of the whole Tenant, but a Workspace may
--- not read its siblings. This returns two sums and nothing else, for the Tenant of
--- the caller's scope. It locks the Tenant first, so what is reserved after the call
--- and before the commit can't be missed by another Workspace.
+-- not read its siblings. This returns three sums and nothing else, for the Tenant of
+-- the caller's scope: what the calls of the month hold and cost, and what the Tasks
+-- open now keep for their Goal judges. It locks the Tenant first, so what is reserved
+-- after the call and before the commit can't be missed by another Workspace.
 CREATE FUNCTION public.aidash_tenant_month_spend(p_month_start timestamptz, p_month_end timestamptz)
-RETURNS TABLE (reserved_nanocredits bigint, settled_nanocredits bigint)
+RETURNS TABLE (
+    reserved_nanocredits bigint,
+    settled_nanocredits bigint,
+    judge_headroom_nanocredits bigint
+)
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $spend$
@@ -21,7 +26,13 @@ BEGIN
     PERFORM set_config('aidash.scope_mode', 'system', true);
     RETURN QUERY
         SELECT coalesce(sum(a.reserved_nanocredits) FILTER (WHERE a.settled_nanocredits IS NULL), 0)::bigint,
-               coalesce(sum(a.settled_nanocredits), 0)::bigint
+               coalesce(sum(a.settled_nanocredits), 0)::bigint,
+               -- A Task may keep any amount. A sum that is too large for a bigint fills
+               -- the budget. It must not stop every call of the Tenant with an error.
+               (SELECT least(coalesce(sum(t.judge_headroom_nanocredits), 0), 9223372036854775807)::bigint
+                FROM public.tasks t
+                JOIN public.workspaces w ON w.id = t.workspace_id
+                WHERE w.tenant_id = tenant AND t.status IN ('active', 'waiting_for_human'))
         FROM public.inference_attempts a
         WHERE a.tenant_id = tenant AND a.created_at >= p_month_start AND a.created_at < p_month_end;
     PERFORM set_config('aidash.scope_mode', caller, true);
