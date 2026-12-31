@@ -19,6 +19,7 @@ export const shapes = {
   diamond: "M0 -15 L15 0 L0 15 L-15 0 Z",
 } as const;
 export const glyphs = {
+  interruption: "M1 -5L-4 1H-1L-2 5L4 -1H0Z",
   person:
     "M0 -9.5 a4.4 4.4 0 1 1 0 8.8 a4.4 4.4 0 1 1 0 -8.8 Z M-8.5 9.5 C-8.5 3.6 -4.8 1.4 0 1.4 C4.8 1.4 8.5 3.6 8.5 9.5 Z",
   moon: "M1.5 -8 A8 8 0 1 0 8 2.7 A6.6 6.6 0 0 1 1.5 -8 Z",
@@ -64,7 +65,13 @@ const ticks: Record<Layer, readonly [x: number, y: number, way: string]> = {
   runs: [-0.8, -4, "h1.6v8h-1.6z"],
 };
 /** The mark of a layer around a point; several of them make one path. */
-export const tickAt = (layer: Layer, x: number, y: number): string => {
+export const tickAt = (
+  layer: Layer,
+  x: number,
+  y: number,
+  interrupted = false,
+): string => {
+  if (interrupted) return `M${x + 1} ${y - 5}l-5 6h3l-1 4 6-6h-4z`;
   const [dx, dy, way] = ticks[layer];
   return `M${x + dx} ${y + dy}${way}`;
 };

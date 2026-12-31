@@ -93,6 +93,9 @@ export const drawFigure = (
   if (node.kind === "run" && !figure.crowd) {
     square("halo", 42, 11);
     square("ping", 30, 6);
+    add("path", "interruption")
+      .attr("d", glyphs.interruption)
+      .attr("transform", "translate(-15,-14) scale(1.4)");
   }
   switch (part) {
     case "crowd": {

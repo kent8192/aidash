@@ -48,15 +48,26 @@ const LISTED_RUNS = 64;
 export type Folds = ReadonlyMap<string, boolean>;
 
 export const rowsOf = (
-  { nodes, runs, events }: Story,
+  { nodes, runs, events, node }: Story,
   folds: Folds = new Map(),
 ): LaneRow[] => {
-  const by = group(events, ({ from }) => from);
+  const by = new Map<string, StoryEvent[]>();
+  const mark = (id: string, event: StoryEvent) => {
+    const row = by.get(id);
+    if (row) row.push(event);
+    else by.set(id, [event]);
+  };
+  for (const event of events) {
+    if (event.layer !== "runs" || event.verb === "peer_wait")
+      mark(event.from, event);
+    if (event.layer === "board" && event.to !== event.from)
+      mark(event.to, event);
+  }
   const own = (node: RunNode): LaneRow => ({
     kind: "run",
     id: node.id,
     node,
-    events: (by.get(node.id) ?? []).filter(({ layer }) => layer !== "runs"),
+    events: by.get(node.id) ?? [],
   });
   const role = (kind: RunNode["run"]["role_kind"]) =>
     runs.filter(({ run }) => run.role_kind === kind);
@@ -103,7 +114,8 @@ export const rowsOf = (
       id: "people",
       asks,
       events: events.filter(
-        ({ verb }) =>
+        ({ verb, from }) =>
+          (verb === "posted" && node.get(from)?.kind === "person") ||
           verb === "asked_for" ||
           verb === "revised_goal" ||
           verb === "answered" ||
@@ -226,13 +238,21 @@ export const ticksOf = (
 ): Map<Layer, string> => {
   const paths = new Map<Layer, string>();
   const taken: number[] = [];
+  // The urgent interruption often coincides with the post and its Notice.
+  const interruptions = events.filter((event) => event.verb === "interrupted");
   for (const layer of markOrder)
-    for (const event of events) {
+    for (const event of layer === "board" && interruptions.length
+      ? [...interruptions, ...events]
+      : events) {
       if (event.layer !== layer) continue;
       const x = Math.round(axis.x(event.at));
       if (taken.some((other) => Math.abs(other - x) < MARK_ROOM)) continue;
       taken.push(x);
-      paths.set(layer, (paths.get(layer) ?? "") + tickAt(layer, x, y));
+      paths.set(
+        layer,
+        (paths.get(layer) ?? "") +
+          tickAt(layer, x, y, event.verb === "interrupted"),
+      );
     }
   return paths;
 };

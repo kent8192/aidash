@@ -51,7 +51,7 @@ import {
 import { TipCard } from "./tip";
 import { Tracks } from "./tracks";
 import { last } from "./turns";
-import { useFeed } from "./use-feed";
+import type { useFeed } from "./use-feed";
 import { useWords } from "./words";
 
 type GraphProps = {
@@ -62,8 +62,11 @@ type GraphProps = {
 };
 
 /** The Task as a picture that moves: live while it goes on, or replayed. */
-export const GraphView = (props: GraphProps) => {
-  const { timeline, records, streaming } = useFeed();
+export const GraphView = ({
+  feed,
+  ...props
+}: GraphProps & { feed: ReturnType<typeof useFeed> }) => {
+  const { timeline, records, streaming } = feed;
   if (!records)
     return (
       <div className="px-4 py-4 md:px-6">

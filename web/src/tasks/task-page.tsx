@@ -130,7 +130,11 @@ const TaskFrame = () => {
   const { t } = useI18n();
   const { workspace, identity } = useWorkspace();
   const { task } = useTask();
-  const { view = "conversation", card } = useSearch({
+  const {
+    view = "conversation",
+    card,
+    message,
+  } = useSearch({
     from: "/signed-in/w/$ws/tasks/$task",
   });
   const navigate = useNavigate({ from: "/w/$ws/tasks/$task" });
@@ -191,7 +195,11 @@ const TaskFrame = () => {
             forceMount
             className="flex flex-1 flex-col data-[state=inactive]:hidden"
           >
-            <ConversationView active={view === "conversation"} named={card} />
+            <ConversationView
+              active={view === "conversation"}
+              named={card}
+              messageId={message}
+            />
           </TabsContent>
           <TabsContent
             value="activity"

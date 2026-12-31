@@ -8,6 +8,7 @@ export const alertKinds = localized<Record<RunAlertKind, string>>(
   {
     model_reply_overdue: "Model reply overdue",
     waiting_overdue: "Waiting too long",
+    notice_delivery_blocked: "Notice delivery blocked",
     run_stalled: "No recent progress",
     repeated_call: "Same call repeated",
     consecutive_tool_failures: "Tool keeps failing",
@@ -15,6 +16,7 @@ export const alertKinds = localized<Record<RunAlertKind, string>>(
   {
     model_reply_overdue: "モデルの返答が遅延",
     waiting_overdue: "待機が長期化",
+    notice_delivery_blocked: "通知の提示が遅延",
     run_stalled: "進捗が停滞",
     repeated_call: "同じ呼び出しの繰り返し",
     consecutive_tool_failures: "ツールの連続失敗",
@@ -26,6 +28,8 @@ const alertSentences = localized<
   Record<RunAlertKind, (subject: string, count: number) => string>
 >(
   {
+    notice_delivery_blocked: () =>
+      "A delayed Notice is preventing this Run from making progress.",
     model_reply_overdue: () => "The model has not replied to the last request.",
     waiting_overdue: (wait) =>
       `The Run cannot go on yet${wait && ` (${wait})`}.`,
@@ -36,6 +40,8 @@ const alertSentences = localized<
       `${count} tool calls in a row failed.${tool && ` The last one was ${tool}.`}`,
   },
   {
+    notice_delivery_blocked: () =>
+      "通知の提示が遅れているため、この Run は作業を進められません。",
     model_reply_overdue: () => "最後の送信にモデルがまだ返答していません。",
     waiting_overdue: (wait) =>
       `Run はまだ再開できません${wait && `（${wait}）`}。`,
@@ -77,6 +83,12 @@ export const monitoringCopy = localized<{
   acknowledged: string;
   acknowledge: string;
   lasting: (time: string) => string;
+  delivery: string;
+  deliveryHelp: string;
+  interruptions: string;
+  downgraded: string;
+  deferred: string;
+  peers: string;
   // States
   states: string;
   statesBody: string;
@@ -120,11 +132,18 @@ export const monitoringCopy = localized<{
       "Runs that look stuck right now. Open one to see what it did, or act on it here.",
     noAlerts: "Nothing looks wrong right now",
     noAlertsBody:
-      "A Run shows up here when its model or its wait takes too long, when it stops making progress, or when it repeats the same call or failure.",
+      "A Run shows up here when its model or its wait takes too long, when a delayed Notice blocks work, when it stops making progress, or when it repeats the same call or failure.",
     alert: "Alert",
     acknowledged: "Acknowledged",
     acknowledge: "Acknowledge",
     lasting: (time) => `for ${time}`,
+    delivery: "Notice delivery",
+    deliveryHelp:
+      "Time to presentation in the selected period and the number of Runs currently waiting for peers.",
+    interruptions: "Inference interruptions",
+    downgraded: "Downgraded",
+    deferred: "Deferred",
+    peers: "Runs in Peer Wait",
     states: "Run states over time",
     statesBody: "How many Runs were in each state.",
     state: {
@@ -171,11 +190,18 @@ export const monitoringCopy = localized<{
       "止まっている可能性がある Run です。開いて何をしたか確認するか、ここで対処できます。",
     noAlerts: "いま異常はありません",
     noAlertsBody:
-      "モデルの返答や待機が長引いたとき、進捗が止まったとき、同じ呼び出しや失敗を繰り返したときに、その Run を表示します。",
+      "モデルの返答や待機が長引いたとき、通知の遅延が作業を妨げているとき、進捗が止まったとき、同じ呼び出しや失敗を繰り返したときに、その Run を表示します。",
     alert: "警告",
     acknowledged: "確認済み",
     acknowledge: "確認済みにする",
     lasting: (time) => `${time}経過`,
+    delivery: "通知の提示状況",
+    deliveryHelp:
+      "選択期間中の通知の提示までの時間と、現在他の参加者を待っている Run の数です。",
+    interruptions: "推論の中断",
+    downgraded: "優先度の引き下げ",
+    deferred: "提示の延期",
+    peers: "他の参加者を待機中の Run",
     states: "Run の状態の推移",
     statesBody: "それぞれの状態にあった Run の数です。",
     state: {
