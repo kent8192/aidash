@@ -234,11 +234,14 @@ impl PluginRepository for Plugins {
 		}
 		Ok(files())
 	}
+	async fn admit(&self, _: &mut OutsideTx, _: RunAuthority) -> Result<()> {
+		unreachable!("no Run works here")
+	}
 	async fn artifact(
 		&self,
 		_: &mut OutsideTx,
 		_: WorkspaceId,
-		_: Actor<'_>,
+		_: Principal,
 		_: ArtifactVersionRef,
 	) -> Result<(Artifact, Vec<PluginFile>)> {
 		unreachable!("nobody here can read an Artifact")
@@ -254,17 +257,17 @@ impl PluginRepository for Plugins {
 		self.kept.lock().unwrap().insert(plugin.id, files.to_vec());
 		Ok(plugin.clone())
 	}
-	async fn get(&self, _: Caller<'_>, id: PluginId) -> Result<TenantPlugin> {
+	async fn get(&self, _: Caller, id: PluginId) -> Result<TenantPlugin> {
 		let row = self.rows.lock().unwrap().get(&id).cloned();
 		row.ok_or_else(|| Error::NotFound("Plugin".into()))
 	}
-	async fn list(&self, _: Caller<'_>) -> Result<Vec<TenantPlugin>> {
+	async fn list(&self, _: Caller) -> Result<Vec<TenantPlugin>> {
 		Ok(self.rows.lock().unwrap().values().cloned().collect())
 	}
 	async fn pinned_files(
 		&self,
 		_: &mut OutsideTx,
-		_: Caller<'_>,
+		_: Caller,
 		plugin: &TenantPlugin,
 	) -> Result<Vec<PluginFile>> {
 		Ok(self.kept.lock().unwrap()[&plugin.id].clone())
@@ -282,10 +285,10 @@ impl PluginRepository for Plugins {
 		self.rows.lock().unwrap().insert(plugin.id, plugin.clone());
 		Ok(())
 	}
-	async fn data(&self, _: Actor<'_>, _: DataKey<'_>) -> Result<StoredData> {
+	async fn data(&self, _: Principal, _: DataKey<'_>) -> Result<StoredData> {
 		unreachable!("only a Run has data")
 	}
-	async fn compare_and_save(&self, _: Actor<'_>, _: i64, _: &PluginData) -> Result<()> {
+	async fn compare_and_save(&self, _: Principal, _: i64, _: &PluginData) -> Result<()> {
 		unreachable!("only a Run has data")
 	}
 }
@@ -297,7 +300,7 @@ impl PluginTrialHost for Trials {
 	async fn isolate(
 		&self,
 		_: &mut OutsideTx,
-		_: Caller<'_>,
+		_: Caller,
 		_: SessionScope,
 		_: &AgentPluginRef,
 		_: &[PluginFile],

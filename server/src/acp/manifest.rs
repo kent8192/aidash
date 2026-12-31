@@ -38,10 +38,10 @@ pub(super) async fn of(
 	auth: RunAuthority,
 	operation: OperationId,
 ) -> app::Result<Value> {
-	let (turn, run, skills, index) = store
+	let (turn, skills, index) = store
 		.transact(outside, auth.workspace_id, move |state, now| {
 			let turn = aidash_harness::acp::turn(state, auth, operation, now)?;
-			let run = state.admit(auth, now)?.clone();
+			state.admit(auth, now)?;
 			let mut skills = Vec::new();
 			if turn.role == RunKind::Participant {
 				for name in &turn.uses.skills {
@@ -59,7 +59,7 @@ pub(super) async fn of(
 					}));
 				}
 			}
-			Ok((turn, run, skills, index(state, auth, now)?))
+			Ok((turn, skills, index(state, auth, now)?))
 		})
 		.await?;
 	archives::prune(store, outside, &turn).await?;
@@ -71,7 +71,7 @@ pub(super) async fn of(
 				.parse()
 				.map_err(|_| app::Error::Internal("invalid Plugin id".into()))?;
 			let (loaded, files) =
-				match crate::worker::plugin_package(store, outside, &run, id).await {
+				match crate::worker::plugin_package(store, outside, auth, id).await {
 					Ok(package) => package,
 					// An Administrator turned it off, or removed it.
 					Err(app::Error::NotFound(_)) => continue,

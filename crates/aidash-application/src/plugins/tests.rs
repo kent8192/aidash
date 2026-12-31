@@ -1,21 +1,28 @@
 use super::*;
 use crate::{
+	coordination::WorkspaceState,
+	memory::Dreaming,
 	plugin_stdio::StdioSessions,
 	plugin_tools::test_support::{FakeSessions, Listed, listed_tool},
 	ports::tools::{StdioInvocation, StdioPluginHost, StdioStart},
-	test_support::{open_workspace, shared_tenant, tenant_owner},
+	test_support::{participants, tenant_owner},
 };
 use aidash_domain::{
-	Artifact, ExecutionGeneration, Tenant,
+	Artifact,
 	agent_plugin::{Component, MCP_SCHEMA, PLUGIN_SCHEMA, check::Problem, require_enabled},
 	artifact::ArtifactFile,
+	candidate::Submission,
 	digest::raw_hex_sha256,
+	ids::GoalRevision,
+	task::{Leave, run::RunRefusal},
+	tool::ReceiptRefusal,
 };
+use rstest::rstest;
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 struct Store {
-	workspace: Workspace,
+	state: Mutex<WorkspaceState>,
 	files: Vec<PluginFile>,
 	artifact: Artifact,
 	plugin: Mutex<Option<TenantPlugin>>,
@@ -33,14 +40,22 @@ impl PluginRepository for Store {
 	) -> Result<Vec<PluginFile>> {
 		Ok(self.files.clone())
 	}
+	async fn admit(&self, _: &mut OutsideTx, run: RunAuthority) -> Result<()> {
+		self.state().reader(run, Utc::now())?;
+		Ok(())
+	}
 	async fn artifact(
 		&self,
 		_: &mut OutsideTx,
 		workspace: WorkspaceId,
-		_: Actor<'_>,
-		_: ArtifactVersionRef,
+		by: Principal,
+		wanted: ArtifactVersionRef,
 	) -> Result<(Artifact, Vec<PluginFile>)> {
-		assert_eq!(workspace, self.workspace.id);
+		let state = self.state();
+		assert_eq!(workspace, state.workspace.id);
+		if let Principal::Run(_) = by {
+			state.readable_artifact(by, wanted, Utc::now())?;
+		}
 		Ok((self.artifact.clone(), self.files.clone()))
 	}
 	async fn insert(
@@ -53,20 +68,20 @@ impl PluginRepository for Store {
 		*self.plugin.lock().unwrap() = Some(plugin.clone());
 		Ok(plugin.clone())
 	}
-	async fn get(&self, _: Caller<'_>, _: PluginId) -> Result<TenantPlugin> {
+	async fn get(&self, _: Caller, _: PluginId) -> Result<TenantPlugin> {
 		self.plugin
 			.lock()
 			.unwrap()
 			.clone()
 			.ok_or_else(|| Error::NotFound("plugin".into()))
 	}
-	async fn list(&self, _: Caller<'_>) -> Result<Vec<TenantPlugin>> {
+	async fn list(&self, _: Caller) -> Result<Vec<TenantPlugin>> {
 		Ok(self.plugin.lock().unwrap().iter().cloned().collect())
 	}
 	async fn pinned_files(
 		&self,
 		_: &mut OutsideTx,
-		_: Caller<'_>,
+		_: Caller,
 		_: &TenantPlugin,
 	) -> Result<Vec<PluginFile>> {
 		Ok(self.files.clone())
@@ -84,16 +99,25 @@ impl PluginRepository for Store {
 		*self.plugin.lock().unwrap() = Some(plugin.clone());
 		Ok(())
 	}
-	async fn data(&self, by: Actor<'_>, _: DataKey<'_>) -> Result<StoredData> {
+	async fn data(&self, by: Principal, _: DataKey<'_>) -> Result<StoredData> {
+		let (by, workspace) = {
+			let state = self.state();
+			let by = match by {
+				Principal::Person(person) => Current::Person(state.access(person)?),
+				Principal::Run(run) => {
+					Current::Run(Box::new(state.admit(run, Utc::now())?.clone()), run)
+				}
+			};
+			(by, state.workspace.clone())
+		};
 		Ok(StoredData {
-			workspace: self.workspace.clone(),
-			plugin: self
-				.get(Caller::Workspace(self.workspace.id, by), Uuid::nil().into())
-				.await?,
+			by,
+			workspace,
+			plugin: self.plugin.lock().unwrap().clone().unwrap(),
 			data: self.saved.lock().unwrap().clone(),
 		})
 	}
-	async fn compare_and_save(&self, _: Actor<'_>, expected: i64, data: &PluginData) -> Result<()> {
+	async fn compare_and_save(&self, _: Principal, expected: i64, data: &PluginData) -> Result<()> {
 		if let Some(barrier) = &self.races {
 			barrier.wait().await;
 		}
@@ -106,20 +130,28 @@ impl PluginRepository for Store {
 	}
 }
 
-fn owner_in(tenant: &Tenant, workspace: &Workspace) -> Access {
-	let owner = TenantAccess::read(tenant, Some(&tenant.owner_membership())).unwrap();
-	Access::read(workspace, owner, None).unwrap()
+impl Store {
+	fn state(&self) -> MutexGuard<'_, WorkspaceState> {
+		self.state.lock().unwrap()
+	}
+
+	fn workspace_id(&self) -> WorkspaceId {
+		self.state().workspace.id
+	}
+
+	/// Change the lease of `run` as the store has it. No copy that anybody took knows.
+	fn lease_ends(&self, run: RunAuthority, at: DateTime<Utc>) {
+		let mut state = self.state();
+		let task = state.task_mut(run.task_id).unwrap();
+		task.runs.get_mut(&run.run_id).unwrap().lease_expires_at = Some(at);
+	}
 }
 
-/// A published package, its Workspace and the Owner of the Tenant in it.
-fn published() -> (Store, Access) {
-	let tenant = shared_tenant(Uuid::new_v4().into(), Uuid::new_v4().into());
-	let workspace = open_workspace(&tenant, "one", Utc::now());
-	let access = owner_in(&tenant, &workspace);
-	(package(workspace), access)
-}
-
-fn package(workspace: Workspace) -> Store {
+/// A published package, the Owner of its Tenant and two Runs of the Agent `reader`.
+fn published() -> (Store, Access, Vec<RunAuthority>) {
+	let (mut state, runs) = participants(2, Utc::now());
+	let access = state.access(state.tenant.owner_identity_id).unwrap();
+	let author = runs[0];
 	let files = vec![
 		PluginFile {
 			path: "plugin.json".into(),
@@ -151,16 +183,16 @@ fn package(workspace: Workspace) -> Store {
 	];
 	let artifact = Artifact {
 		id: Uuid::new_v4().into(),
-		workspace_id: workspace.id,
-		task_id: Uuid::new_v4().into(),
+		workspace_id: author.workspace_id,
+		task_id: author.task_id,
 		name: "demo".into(),
 		version: 4,
 		sha256: agent_plugin::tree_digest(&files),
 		size_bytes: files.iter().map(|f| f.bytes.len() as i64).sum(),
 		storage_key: "demo/4".into(),
 		media_type: "application/zip".into(),
-		author_run_id: Uuid::new_v4().into(),
-		author_generation: ExecutionGeneration::FIRST,
+		author_run_id: author.run_id,
+		author_generation: author.generation,
 		input_version: None,
 		completed_range: None,
 		files_manifest: Some(
@@ -175,14 +207,17 @@ fn package(workspace: Workspace) -> Store {
 		),
 		created_at: DateTime::UNIX_EPOCH,
 	};
-	Store {
-		workspace,
+	let task = state.task_mut(author.task_id).unwrap();
+	task.artifacts.push(artifact.clone());
+	let store = Store {
+		state: Mutex::new(state),
 		files,
 		artifact,
 		plugin: Mutex::default(),
 		saved: Mutex::default(),
 		races: None,
-	}
+	};
+	(store, access, runs)
 }
 
 type Exchanges = Arc<Mutex<Vec<(Uuid, String)>>>;
@@ -252,7 +287,7 @@ impl PluginTrialHost for Host {
 	async fn isolate(
 		&self,
 		_: &mut OutsideTx,
-		by: Caller<'_>,
+		by: Caller,
 		scope: SessionScope,
 		package: &AgentPluginRef,
 		files: &[PluginFile],
@@ -293,31 +328,9 @@ fn trial_calls() -> Vec<TrialCall> {
 	]
 }
 
-fn run_in(workspace_id: WorkspaceId) -> TaskRun {
-	use aidash_domain::{RunKind, RunPhase};
-	TaskRun {
-		id: Uuid::new_v4().into(),
-		workspace_id,
-		task_id: Uuid::new_v4().into(),
-		role_kind: RunKind::Participant,
-		agent_id: "alpha".into(),
-		agent_version: "1.0.0".into(),
-		is_task_local_specialist: false,
-		phase: RunPhase::Running,
-		wait_reason: None,
-		execution_generation: ExecutionGeneration::FIRST,
-		lease_holder_worker_id: Some("worker".into()),
-		lease_expires_at: Some(Utc::now() + chrono::Duration::minutes(5)),
-		last_progress_at: Utc::now(),
-		stall_warned_at: None,
-		scratch_checkpoint_id: None,
-		scratch_gap_detected: false,
-	}
-}
-
 #[tokio::test]
 async fn pinned_artifact_trial_calls_both_transports_and_never_enables_the_plugin() {
-	let (repo, person) = published();
+	let (repo, person, _) = published();
 	let by = person.tenant();
 	let tenant = by.tenant_id();
 	let host = Host::default();
@@ -400,68 +413,200 @@ async fn pinned_artifact_trial_calls_both_transports_and_never_enables_the_plugi
 
 #[tokio::test]
 async fn a_run_tests_its_own_package_and_leaves_no_row_in_the_registry() {
-	let (repo, person) = published();
-	let run = run_in(repo.workspace.id);
-	let (authority, version) = (run.authority(), repo.artifact.reference());
+	let (repo, person, runs) = published();
+	let (author, version) = (runs[0], repo.artifact.reference());
 	let host = Host::default();
-	OutsideTx::test_root(async |outside| {
-		let report = check_artifact(
-			outside,
-			&repo,
-			&host,
-			&run,
-			&authority,
-			version,
-			trial_calls(),
-		)
-		.await
-		.unwrap();
-		assert_eq!(report.digest, agent_plugin::tree_digest(&repo.files));
-		assert_eq!(report.problems.len(), 1, "{report:?}");
-		// Another version than the one that comes back, or a Run that lost its lease, tests nothing.
-		let newer = ArtifactVersionRef {
-			version: version.version + 1,
-			..version
-		};
-		assert!(
-			check_artifact(
-				outside,
-				&repo,
-				&host,
-				&run,
-				&authority,
-				newer,
-				trial_calls()
-			)
-			.await
-			.is_err()
-		);
-		let mut recovered = run.clone();
-		recovered.execution_generation = run.execution_generation.next().unwrap();
-		assert!(
-			check_artifact(
-				outside,
-				&repo,
-				&host,
-				&recovered,
-				&authority,
-				version,
-				trial_calls()
-			)
-			.await
-			.is_err()
-		);
-	})
-	.await;
+	let report = check_as(&repo, &host, author, version).await.unwrap();
+	assert_eq!(report.digest, agent_plugin::tree_digest(&repo.files));
+	assert_eq!(report.problems.len(), 1, "{report:?}");
+	// A version that nobody published, or a Run that somebody took over, tests nothing.
+	let newer = ArtifactVersionRef {
+		version: version.version + 1,
+		..version
+	};
+	assert!(check_as(&repo, &host, author, newer).await.is_err());
+	let recovered = RunAuthority {
+		generation: author.generation.next().unwrap(),
+		..author
+	};
+	assert!(is_superseded(
+		&check_as(&repo, &host, recovered, version).await
+	));
 	assert_eq!(host.sessions.lock().unwrap().len(), 1);
 	assert!(repo.plugin.lock().unwrap().is_none());
 	let listed = repo.list(Caller::Tenant(person.tenant())).await.unwrap();
 	assert!(listed.is_empty());
 }
 
+async fn check_as(
+	repo: &Store,
+	host: &dyn PluginTrialHost,
+	run: RunAuthority,
+	version: ArtifactVersionRef,
+) -> Result<CheckReport> {
+	OutsideTx::test_root(async |outside| {
+		check_artifact(outside, repo, host, run, version, trial_calls()).await
+	})
+	.await
+}
+
+fn refuses<T>(result: &Result<T>, why: RunRefusal) -> bool {
+	let why = ReceiptRefusal::Work(why.into());
+	matches!(result, Err(Error::ToolRefused(refusal)) if **refusal == why)
+}
+
+fn is_superseded<T>(result: &Result<T>) -> bool {
+	refuses(result, RunRefusal::Superseded)
+}
+
+/// What happens to the Run in the store while its trial runs.
+#[derive(Clone, Copy)]
+enum Meanwhile {
+	Renewed,
+	Lapsed,
+	TakenOver,
+	Ended,
+}
+
+struct SlowHost<'a> {
+	host: Host,
+	repo: &'a Store,
+	run: RunAuthority,
+	meanwhile: Meanwhile,
+}
+
+#[async_trait]
+impl PluginTrialHost for SlowHost<'_> {
+	async fn isolate(
+		&self,
+		outside: &mut OutsideTx,
+		by: Caller,
+		scope: SessionScope,
+		package: &AgentPluginRef,
+		files: &[PluginFile],
+		calls: &[TrialCall],
+	) -> Result<Arc<dyn PluginSessions>> {
+		let (run, now) = (self.run, Utc::now());
+		let past = now - chrono::Duration::seconds(1);
+		match self.meanwhile {
+			Meanwhile::Renewed => {
+				let lease = {
+					let mut state = self.repo.state();
+					let end = state.tasks[&run.task_id].runs[&run.run_id].lease_expires_at;
+					state.heartbeat(run, chrono::Duration::minutes(1), now)?;
+					end.unwrap()
+				};
+				// Go on until the lease that the Run had at the start is over.
+				tokio::time::sleep((lease - now).to_std().unwrap()).await;
+				assert!(Utc::now() >= lease);
+			}
+			Meanwhile::Lapsed => self.repo.lease_ends(run, past),
+			Meanwhile::TakenOver => {
+				self.repo.lease_ends(run, past);
+				let lease = chrono::Duration::minutes(1);
+				self.repo
+					.state()
+					.acquire(run.task_id, run.run_id, "other", lease, now)?;
+			}
+			Meanwhile::Ended => self.repo.state().leave(run, Leave::Retire, now)?,
+		}
+		self.host
+			.isolate(outside, by, scope, package, files, calls)
+			.await
+	}
+}
+
+/// Regression: a trial takes longer than one lease. The Worker renews it, and the check compared
+/// the clock with the end that the lease had before the trial.
+#[rstest]
+#[case::renewed(Meanwhile::Renewed, None)]
+#[case::lapsed(Meanwhile::Lapsed, Some(RunRefusal::Superseded))]
+#[case::taken_over(Meanwhile::TakenOver, Some(RunRefusal::Superseded))]
+#[case::ended(Meanwhile::Ended, Some(RunRefusal::Ended))]
+#[tokio::test]
+async fn a_trial_ends_under_the_lease_that_the_run_has_by_then(
+	#[case] meanwhile: Meanwhile,
+	#[case] refusal: Option<RunRefusal>,
+) {
+	let (repo, _, runs) = published();
+	repo.lease_ends(runs[0], Utc::now() + chrono::Duration::seconds(1));
+	let host = SlowHost {
+		host: Host::default(),
+		repo: &repo,
+		run: runs[0],
+		meanwhile,
+	};
+	let result = check_as(&repo, &host, runs[0], repo.artifact.reference()).await;
+	match refusal {
+		None => assert_eq!(result.unwrap().problems.len(), 1),
+		Some(why) => assert!(refuses(&result, why), "{result:?}"),
+	}
+	// The sandbox is closed either way.
+	let sessions = host.host.sessions.lock().unwrap();
+	assert_eq!(sessions[0].closed().len(), 1);
+}
+
+/// Submit `versions` as the candidate and start the Run that judges it.
+fn judge(repo: &Store, author: RunAuthority, versions: Vec<ArtifactVersionRef>) -> RunAuthority {
+	let (mut state, now) = (repo.state(), Utc::now());
+	let candidate = Submission {
+		id: Uuid::new_v4().into(),
+		goal_revision: GoalRevision::FIRST,
+		answer_text: "The package".into(),
+		artifact_versions: versions,
+		replaces: None,
+	};
+	state.submit(author, candidate, now).unwrap();
+	let run = state.tasks[&author.task_id].judgments[0].judge_run_id;
+	let lease = chrono::Duration::minutes(5);
+	state
+		.acquire(author.task_id, run, "judge", lease, now)
+		.unwrap()
+}
+
+#[tokio::test]
+async fn a_goal_judge_tests_what_its_candidate_names_and_nothing_else() {
+	let (repo, _, runs) = published();
+	let version = repo.artifact.reference();
+	let judge_run = judge(&repo, runs[0], vec![version]);
+	let report = check_as(&repo, &Host::default(), judge_run, version).await;
+	assert_eq!(report.unwrap().problems.len(), 1);
+	// Its own lease ends like any other.
+	repo.lease_ends(judge_run, Utc::now());
+	let late = check_as(&repo, &Host::default(), judge_run, version).await;
+	assert!(is_superseded(&late), "{late:?}");
+
+	let (repo, _, runs) = published();
+	let judge_run = judge(&repo, runs[0], vec![]);
+	let host = Host::default();
+	let unnamed = check_as(&repo, &host, judge_run, repo.artifact.reference()).await;
+	assert!(matches!(unnamed, Err(Error::NotFound(_))), "{unnamed:?}");
+	assert!(host.sessions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_dreaming_run_tests_nothing() {
+	let (repo, person, runs) = published();
+	let dreamer = {
+		let (mut state, now) = (repo.state(), Utc::now());
+		let task = runs[0].task_id;
+		state.workspace.dreaming_enabled = true;
+		state.stop_task(task, person.identity_id(), now).unwrap();
+		let Dreaming::Started(run) = state.start_dreaming(task, now).unwrap() else {
+			panic!("Dreaming expected");
+		};
+		let lease = chrono::Duration::minutes(5);
+		let dreamer = state.acquire(task, run, "dreamer", lease, now).unwrap();
+		assert!(state.admit(dreamer, now).is_ok());
+		dreamer
+	};
+	let result = check_as(&repo, &Host::default(), dreamer, repo.artifact.reference()).await;
+	assert!(refuses(&result, RunRefusal::NotAParticipant), "{result:?}");
+}
+
 #[tokio::test]
 async fn what_an_administrator_wrote_is_kept_only_after_it_passed() {
-	let (repo, person) = published();
+	let (repo, person, _) = published();
 	let by = person.tenant();
 	let host = Host::default();
 	let mut files = repo.files.clone();
@@ -497,16 +642,15 @@ fn a_local_server_says_why_a_call_failed() {
 
 #[tokio::test]
 async fn only_an_administrator_changes_the_plugins_of_the_registry() {
-	let (repo, person) = published();
+	let (repo, person, _) = published();
 	let member = aidash_domain::TenantMembership {
 		tenant_id: person.tenant().tenant_id(),
 		identity_id: Uuid::new_v4().into(),
 		role: aidash_domain::TenantRole::Member,
 		joined_at: Utc::now(),
 	};
-	let tenant = shared_tenant(member.tenant_id, person.identity_id());
-	let member = TenantAccess::read(&tenant, Some(&member)).unwrap();
-	let in_workspace = Access::read(&repo.workspace, member, None).unwrap();
+	let member = TenantAccess::read(&repo.state().tenant, Some(&member)).unwrap();
+	let in_workspace = Access::read(&repo.state().workspace, member, None).unwrap();
 	let source = PluginSource::Artifact {
 		artifact_id: repo.artifact.id,
 		version: 4,
@@ -560,12 +704,12 @@ async fn keeping_data(repo: &Store, person: Access) -> TenantPlugin {
 
 #[tokio::test]
 async fn private_plugin_data_needs_opt_in_and_a_current_version() {
-	let (repo, person) = published();
-	let by = Actor::Person(person);
+	let (repo, person, _) = published();
+	let by = Principal::Person(person.identity_id());
 	let plugin = keeping_data(&repo, person).await;
 	let key = DataKey {
-		workspace_id: repo.workspace.id,
-		agent_id: "alpha",
+		workspace_id: repo.workspace_id(),
+		agent_id: "reader",
 		plugin_id: plugin.id,
 	};
 	save_and_enable(&repo, person.tenant(), plugin.id, Some(false))
@@ -595,47 +739,67 @@ async fn private_plugin_data_needs_opt_in_and_a_current_version() {
 		.await
 		.is_err()
 	);
-	let (_, stranger) = published();
-	assert!(
-		load_data(&repo, Actor::Person(stranger), key)
-			.await
-			.is_err()
-	);
+	let stranger = Principal::Person(Uuid::new_v4().into());
+	assert!(load_data(&repo, stranger, key).await.is_err());
 	disable(&repo, person.tenant(), plugin.id).await.unwrap();
 	assert!(load_data(&repo, by, key).await.is_err());
 }
 
 #[tokio::test]
 async fn data_of_another_tenants_plugin_stays_closed() {
-	let (mut repo, person) = published();
+	let (repo, person, _) = published();
 	let plugin = keeping_data(&repo, person).await;
+	let by = Principal::Person(person.identity_id());
 	let key = DataKey {
-		workspace_id: repo.workspace.id,
-		agent_id: "alpha",
+		workspace_id: repo.workspace_id(),
+		agent_id: "reader",
 		plugin_id: plugin.id,
 	};
-	assert!(load_data(&repo, Actor::Person(person), key).await.is_ok());
-	repo.workspace.tenant_id = Uuid::new_v4().into();
+	assert!(load_data(&repo, by, key).await.is_ok());
+	repo.plugin.lock().unwrap().as_mut().unwrap().tenant_id = Uuid::new_v4().into();
 	assert!(matches!(
-		load_data(&repo, Actor::Person(person), key).await,
+		load_data(&repo, by, key).await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 }
 
 #[tokio::test]
-async fn two_runs_cannot_commit_over_the_same_snapshot() {
-	let (mut repo, person) = published();
-	repo.races = Some(tokio::sync::Barrier::new(2));
-	let workspace = repo.workspace.id;
+async fn data_opens_to_the_participants_of_its_agent_under_their_current_lease() {
+	let (repo, person, runs) = published();
 	let plugin = keeping_data(&repo, person).await;
 	let key = DataKey {
-		workspace_id: workspace,
-		agent_id: "alpha",
+		workspace_id: repo.workspace_id(),
+		agent_id: "reader",
 		plugin_id: plugin.id,
 	};
-	let mut a = run_in(workspace);
-	let b = run_in(workspace);
-	let (first, second) = (a.authority(), b.authority());
+	let by = Principal::Run(runs[0]);
+	assert_eq!(save_data(&repo, by, key, 0, &[]).await.unwrap(), 1);
+	let other = DataKey {
+		agent_id: "writer",
+		..key
+	};
+	assert!(load_data(&repo, by, other).await.is_err());
+	repo.lease_ends(runs[0], Utc::now());
+	assert!(is_superseded(&load_data(&repo, by, key).await));
+	assert!(is_superseded(&save_data(&repo, by, key, 1, &[]).await));
+
+	let judge_run = Principal::Run(judge(&repo, runs[1], vec![]));
+	let result = load_data(&repo, judge_run, key).await;
+	assert!(refuses(&result, RunRefusal::NotAParticipant), "{result:?}");
+	let result = save_data(&repo, judge_run, key, 1, &[]).await;
+	assert!(refuses(&result, RunRefusal::NotAParticipant), "{result:?}");
+}
+
+#[tokio::test]
+async fn two_runs_cannot_commit_over_the_same_snapshot() {
+	let (mut repo, person, runs) = published();
+	repo.races = Some(tokio::sync::Barrier::new(2));
+	let plugin = keeping_data(&repo, person).await;
+	let key = DataKey {
+		workspace_id: repo.workspace_id(),
+		agent_id: "reader",
+		plugin_id: plugin.id,
+	};
 	let from_a = [PluginFile {
 		path: "entry".into(),
 		bytes: b"one".to_vec(),
@@ -645,17 +809,25 @@ async fn two_runs_cannot_commit_over_the_same_snapshot() {
 		bytes: b"two".to_vec(),
 	}];
 	let (left, right) = tokio::join!(
-		save_data(&repo, Actor::Run(&a, &first), key, 0, &from_a),
-		save_data(&repo, Actor::Run(&b, &second), key, 0, &from_b),
+		save_data(&repo, Principal::Run(runs[0]), key, 0, &from_a),
+		save_data(&repo, Principal::Run(runs[1]), key, 0, &from_b),
 	);
 	let winner = match (left, right) {
 		(Ok(1), Err(Error::Conflict(_))) => from_a,
 		(Err(Error::Conflict(_)), Ok(1)) => from_b,
 		result => panic!("conflicting saves did not choose exactly one winner: {result:?}"),
 	};
-	a.execution_generation = a.execution_generation.next().unwrap();
-	assert!(load_data(&repo, Actor::Run(&a, &first), key).await.is_err());
-	let recovered = load_data(&repo, Actor::Run(&a, &a.authority()), key)
+	repo.lease_ends(runs[0], Utc::now());
+	let recovered = {
+		let lease = chrono::Duration::minutes(5);
+		let mut state = repo.state();
+		state
+			.acquire(runs[0].task_id, runs[0].run_id, "other", lease, Utc::now())
+			.unwrap()
+	};
+	let stale = load_data(&repo, Principal::Run(runs[0]), key).await;
+	assert!(is_superseded(&stale), "{stale:?}");
+	let recovered = load_data(&repo, Principal::Run(recovered), key)
 		.await
 		.unwrap();
 	assert_eq!(recovered.files, winner);

@@ -229,7 +229,7 @@ pub(super) async fn active(
 		(Some(id), None, None) => (id.into(), None),
 		(None, Some(_), None) => {
 			let run = authority(&row, ws)?;
-			Principal::Run(run).check(tx, ws, now).await?;
+			participant(tx, ws, Principal::Run(run), now).await?;
 			let task = Tasks::rows(tx, ws.get())
 				.await?
 				.into_iter()
@@ -256,7 +256,7 @@ pub(super) async fn active(
 		}
 		_ => return Err(denied()),
 	};
-	Principal::Person(person).check(tx, ws, now).await?;
+	participant(tx, ws, Principal::Person(person), now).await?;
 	Ok((person, auth, operation))
 }
 

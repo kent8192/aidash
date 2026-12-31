@@ -1109,3 +1109,123 @@ async fn aidashs_own_loop_records_the_same_kinds_of_steps_as_an_external_agent()
 	})
 	.await
 }
+
+/// Regression: peers saw only opaque ids and could not tell whom to invite.
+#[test]
+fn agent_discover_tells_peers_what_each_agent_is_and_runs_on() {
+	use aidash_application::registry::AgentDraft;
+	use aidash_domain::{
+		AgentEngine,
+		external_agent::Harness,
+		task::{AgentRef, specialist::NewSpecialist},
+		tool::BuiltinTool,
+	};
+
+	let now = Utc::now();
+	let (mut state, leased) = participants(1, now);
+	let auth = leased[0];
+	let (connection, _) = connect_model(&mut state, now);
+	let owner = state.tenant.owner_identity_id;
+	let mut expected = Vec::new();
+	let mut pins = Vec::new();
+	let mut engines = Vec::new();
+	for (model, name, description) in [
+		("gpt-6.3-astra", "Planner", "Splits a Goal into work."),
+		("gpt-6.1-terra", "Builder", "Writes the code."),
+		("gpt-6-luna", "Reader", "Reads long documents."),
+	] {
+		let (pin, engine) = in_tenant(&mut state, now, |tenant| {
+			let paid = tenant
+				.registry
+				.models
+				.values()
+				.find(|model| model.connection_id == Some(connection))
+				.unwrap();
+			let definition = paid.definition.clone();
+			let model =
+				tenant.register_model(owner, model.into(), definition, Some(connection), now)?;
+			let engine = AgentEngine::InternalModel { model_id: model.id };
+			let draft = AgentDraft {
+				name: name.into(),
+				description: description.into(),
+				instructions: "Work with your peers.".into(),
+				engine: engine.clone(),
+				skill_ids: Vec::new(),
+				plugin_ids: Vec::new(),
+				removed_default_tools: Default::default(),
+			};
+			Ok((tenant.save_agent(owner, draft, now)?, engine))
+		})
+		.unwrap();
+		expected.push(json!({
+			"agent_id": pin.agent_id,
+			"agent_version": pin.agent_version,
+			"name": name,
+			"description": description,
+			"engine": engine,
+			"model": model,
+			"uses": {"skills": [], "plugins": [], "connections": [connection]},
+		}));
+		pins.push(pin);
+		engines.push(engine);
+	}
+	// An Agent that left the Registry stays pinned to the Task.
+	pins.push(AgentRef {
+		agent_id: "gone".into(),
+		agent_version: "1".into(),
+	});
+	expected.push(json!({"agent_id": "gone", "agent_version": "1"}));
+
+	let external = AgentEngine::ExternalAcp {
+		harness: Harness::Codex,
+		model: Some("gpt-6.2-sol".into()),
+		connection_id: None,
+	};
+	let task = state.task_mut(auth.task_id).unwrap();
+	task.agents = pins;
+	task.available
+		.engines
+		.extend([engines[2].clone(), external.clone()]);
+	let mut specialists = Vec::new();
+	for (id, engine, model) in [
+		("coder", external, "gpt-6.2-sol"),
+		("page-reader", engines[2].clone(), "gpt-6-luna"),
+	] {
+		let agent = AgentRef {
+			agent_id: id.into(),
+			agent_version: "1.0.0".into(),
+		};
+		specialists.push(json!({
+			"agent_id": id,
+			"agent_version": "1.0.0",
+			"name": format!("The {id}"),
+			"engine": engine,
+			"model": model,
+			"uses": {"skills": [], "plugins": [], "connections": []},
+		}));
+		let new = NewSpecialist {
+			agent,
+			name: format!("The {id}"),
+			instructions: "Compare pages.".into(),
+			engine,
+			uses: Default::default(),
+		};
+		state.create_specialist(auth, new, now).unwrap();
+	}
+
+	let effect = coordination::carry_out(
+		&mut state,
+		auth,
+		BuiltinTool::AgentDiscover,
+		&json!({}),
+		1,
+		now,
+	);
+	let Ok(Some(coordination::Effect::Done(found))) = effect else {
+		panic!("agent_discover answers at once");
+	};
+	assert_eq!(
+		found,
+		json!({"agents": expected, "specialists": specialists})
+	);
+}

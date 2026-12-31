@@ -16,11 +16,12 @@ use crate::{
 	test_support::{MemoryRepository, keyless_model, tenant},
 };
 use aidash_domain::{
-	Artifact, PluginData, PluginSource, TenantMembership, TenantPlugin, TenantRole,
+	Artifact, PluginData, PluginSource, RunAuthority, TenantMembership, TenantPlugin, TenantRole,
 	WorkspaceAccessMode,
 	agent_plugin::{AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, check::*},
 	artifact::ArtifactVersionRef,
 	external_agent::Harness,
+	identity::Principal,
 	ids::PluginId,
 	offering::Offering,
 	plan_connections::Failure,
@@ -30,7 +31,6 @@ use aidash_domain::{
 		progress::InferenceProgress,
 		usage::{ProviderCost, ReportedUsage},
 	},
-	task::Actor,
 };
 use rstest::rstest;
 use serde_json::json;

@@ -13,13 +13,13 @@ use aidash_application::{
 };
 use aidash_capability::workspace_secret::SecretSubject;
 use aidash_domain::{
-	AgentEngine, ForbiddenReason, RunKind, TaskRun, TenantId,
+	AgentEngine, ForbiddenReason, RunAuthority, RunKind, TaskRun, TenantId,
 	agent_plugin::{self, AgentPluginRef, LoadedPlugin, PluginFile},
+	identity::Principal,
 	ids::{AttemptId, ConnectionId, PluginId},
 	keyless::PermittedOrigins,
 	provider::{InputFormat, ModelRequest, ModelResponse},
 	provider_credentials::Provider,
-	task::Actor,
 };
 use aidash_harness::{Binding, Invocation, ToolOutcome};
 use aidash_integrations::inference::CapabilityIssuer;
@@ -61,11 +61,10 @@ fn model<'a>(state: &'a WorkspaceState, run: &TaskRun) -> Result<&'a TenantModel
 pub(crate) async fn plugin_package(
 	store: &Store,
 	outside: &mut OutsideTx,
-	run: &TaskRun,
+	auth: RunAuthority,
 	id: PluginId,
 ) -> Result<(LoadedPlugin, Vec<PluginFile>)> {
-	let auth = run.authority();
-	let by = Caller::Workspace(run.workspace_id, Actor::Run(run, &auth));
+	let by = Caller::Workspace(auth.workspace_id, Principal::Run(auth));
 	// The Registry shows a caller nothing but what belongs to the Tenant of the Workspace.
 	let plugin = PluginRepository::get(store, by, id).await?;
 	if plugin.id != id || !plugin.enabled || plugin.saved_by.is_none() {
@@ -349,7 +348,8 @@ impl aidash_harness::Runtime for Runtime {
 		if run.role_kind == RunKind::Participant {
 			for id in &definition.agent.uses.plugins {
 				let plugin_id: PluginId = id.parse().map_err(|_| denied())?;
-				let (plugin, _) = match plugin_package(&self.store, outside, run, plugin_id).await {
+				let (plugin, _) = match plugin_package(&self.store, outside, auth, plugin_id).await
+				{
 					Ok(package) => package,
 					// An Administrator turned it off, or removed it.
 					Err(Error::NotFound(_)) => continue,
@@ -364,7 +364,7 @@ impl aidash_harness::Runtime for Runtime {
 					));
 				}
 				plugin_mcp_tools.extend(
-					super::pod_tools::list_plugin_mcp_tools(&self.store, outside, run, plugin_id)
+					super::pod_tools::list_plugin_mcp_tools(&self.store, outside, auth, plugin_id)
 						.await?,
 				);
 			}

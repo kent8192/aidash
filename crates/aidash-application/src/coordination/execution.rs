@@ -2,11 +2,12 @@ use super::*;
 use crate::registry::is_host_agent;
 use aidash_domain::{
 	Notice,
+	identity::Principal,
 	notice::{Interrupt, NoticeKind},
 	task::{
 		Leave, MoreRoom, Stall,
 		help::{self, Admission, Coalesced, HelpStatus, Next},
-		run::RECLAIM_AFTER_WARNING,
+		run::{RECLAIM_AFTER_WARNING, RunRefusal},
 		specialist::NewSpecialist,
 	},
 };
@@ -39,6 +40,56 @@ impl WorkspaceState {
 		run.admits_work_on(self.workspace.id, auth.task_id, &auth, now)
 			.map_err(aidash_domain::Error::from)?;
 		Ok(run)
+	}
+	/// The Run, if it may read what the Workspace offers its Task: one that takes part in the work,
+	/// or the Goal judge that examines it. A Dreaming Run calls nothing.
+	pub fn reader(&self, auth: RunAuthority, now: DateTime<Utc>) -> Result<&TaskRun> {
+		let run = self.admit(auth, now)?;
+		match run.role_kind {
+			RunKind::Participant => self.participant(auth, now),
+			RunKind::GoalJudge => Ok(run),
+			RunKind::Dreaming => {
+				Err(aidash_domain::Error::from(RunRefusal::NotAParticipant).into())
+			}
+		}
+	}
+	/// One published version, if `by` may read it now. A Goal judge reads those alone that the
+	/// candidate it is judging names.
+	pub fn readable_artifact(
+		&self,
+		by: Principal,
+		reference: ArtifactVersionRef,
+		now: DateTime<Utc>,
+	) -> Result<&Artifact> {
+		let absent = || missing("Artifact version");
+		match by {
+			Principal::Person(person) => {
+				self.access(person)?;
+			}
+			Principal::Run(auth) => {
+				if self.reader(auth, now)?.role_kind == RunKind::GoalJudge {
+					let task = self.task(auth.task_id)?;
+					let attempt = task
+						.judgments
+						.iter()
+						.find(|j| j.judge_run_id == auth.run_id && j.is_open())
+						.ok_or_else(absent)?;
+					if !task.candidates.iter().any(|c| {
+						c.id == attempt.candidate_id
+							&& c.goal_revision == attempt.goal_revision
+							&& c.artifact_versions.contains(&reference)
+					}) {
+						return Err(absent());
+					}
+				}
+			}
+		}
+		self.tasks
+			.values()
+			.filter(|t| !t.withdrawn.contains(&reference))
+			.flat_map(|t| &t.artifacts)
+			.find(|a| a.workspace_id == self.workspace.id && a.reference() == reference)
+			.ok_or_else(absent)
 	}
 	pub fn acquire(
 		&mut self,

@@ -95,7 +95,7 @@ fn views(mut rows: Vec<TenantScriptTools>) -> Result<Value> {
 
 pub(super) async fn check_caller(tx: &mut Tx, call: &ScriptCall, now: DateTime<Utc>) -> Result<()> {
 	let ws = call.workspace_id;
-	let actor = match call.caller {
+	let by = match call.caller {
 		ScriptCaller::Person(person) => Principal::Person(person),
 		ScriptCaller::Run(auth) => Principal::Run(auth),
 		ScriptCaller::Duty(id) => {
@@ -112,7 +112,7 @@ pub(super) async fn check_caller(tx: &mut Tx, call: &ScriptCall, now: DateTime<U
 			Principal::Person(duty.requester_identity_id.ok_or_else(denied)?.into())
 		}
 	};
-	actor.check(tx, ws, now).await?;
+	participant(tx, ws, by, now).await?;
 	Ok(())
 }
 
@@ -604,14 +604,13 @@ pub(super) async fn route(
 	store: &Store,
 	outside: &mut OutsideTx,
 	ws: WorkspaceId,
-	by: Actor<'_>,
+	by: Principal,
 	parent: Option<Uuid>,
 	path: &[&str],
 	req: &Request,
 ) -> Result<Value> {
-	let actor = Principal::of(by, ws)?;
 	let find = async |tx: &mut Tx, now| {
-		actor.check(tx, ws, now).await?;
+		participant(tx, ws, by, now).await?;
 		if let Some(parent) = parent {
 			super::sdk::active(tx, ws, parent, "scripts:invoke", now).await?;
 		}
@@ -653,8 +652,8 @@ pub(super) async fn route(
 				return Err(Error::Conflict("Script version changed".into()));
 			}
 			let caller = match by {
-				Actor::Person(access) => ScriptCaller::Person(access.identity_id()),
-				Actor::Run(_, authority) => ScriptCaller::Run(*authority),
+				Principal::Person(person) => ScriptCaller::Person(person),
+				Principal::Run(authority) => ScriptCaller::Run(authority),
 			};
 			let call = ScriptCall {
 				workspace_id: ws,

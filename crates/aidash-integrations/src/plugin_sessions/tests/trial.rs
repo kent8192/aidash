@@ -7,19 +7,21 @@ use crate::{
 };
 use aidash_application::{
 	OutsideTx,
+	coordination::WorkspaceState,
 	plugins::{self, Caller, DataKey, Needs, PluginRepository, StoredData},
 	ports::tools::{StdioPluginHost, StdioStart, TrialPlace},
 	test_support,
 };
 use aidash_domain::{
-	Artifact, ArtifactVersionRef, ExecutionGeneration, PluginData, PluginSource, TenantPlugin,
+	Artifact, ArtifactVersionRef, ExecutionGeneration, PluginData, PluginSource, RunAuthority,
+	TenantPlugin,
 	agent_plugin::{
 		self, AgentPluginRef, CheckReport, Component, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile,
 		check::{Problem, Required, TrialCall},
 	},
 	artifact::ArtifactFile,
+	identity::Principal,
 	ids::PluginId,
-	task::Actor,
 	tenant::TenantAccess,
 	workspace::Access,
 };
@@ -86,6 +88,7 @@ impl Published {
 }
 
 struct Store {
+	state: WorkspaceState,
 	published: Arc<Published>,
 	pin: Mutex<Option<TenantPlugin>>,
 }
@@ -102,11 +105,15 @@ impl PluginRepository for Store {
 			.package(outside, by, source)
 			.await
 	}
+	async fn admit(&self, _: &mut OutsideTx, run: RunAuthority) -> Result<()> {
+		self.state.reader(run, Utc::now())?;
+		Ok(())
+	}
 	async fn artifact(
 		&self,
 		_: &mut OutsideTx,
 		workspace: WorkspaceId,
-		_: Actor<'_>,
+		_: Principal,
 		_: ArtifactVersionRef,
 	) -> Result<(Artifact, Vec<PluginFile>)> {
 		assert_eq!(workspace, self.published.artifact.workspace_id);
@@ -126,16 +133,16 @@ impl PluginRepository for Store {
 		*self.pin.lock().unwrap() = Some(plugin.clone());
 		Ok(plugin.clone())
 	}
-	async fn get(&self, _: Caller<'_>, _: PluginId) -> Result<TenantPlugin> {
+	async fn get(&self, _: Caller, _: PluginId) -> Result<TenantPlugin> {
 		Ok(self.pin.lock().unwrap().clone().unwrap())
 	}
-	async fn list(&self, _: Caller<'_>) -> Result<Vec<TenantPlugin>> {
+	async fn list(&self, _: Caller) -> Result<Vec<TenantPlugin>> {
 		Ok(self.pin.lock().unwrap().iter().cloned().collect())
 	}
 	async fn pinned_files(
 		&self,
 		_: &mut OutsideTx,
-		_: Caller<'_>,
+		_: Caller,
 		_: &TenantPlugin,
 	) -> Result<Vec<PluginFile>> {
 		Ok(self.published.files.clone())
@@ -152,10 +159,10 @@ impl PluginRepository for Store {
 	async fn settings(&self, _: TenantAccess, _: &TenantPlugin) -> Result<()> {
 		panic!("a trial cannot enable the package")
 	}
-	async fn data(&self, _: Actor<'_>, _: DataKey<'_>) -> Result<StoredData> {
+	async fn data(&self, _: Principal, _: DataKey<'_>) -> Result<StoredData> {
 		panic!("a trial cannot read persistent data")
 	}
-	async fn compare_and_save(&self, _: Actor<'_>, _: i64, _: &PluginData) -> Result<()> {
+	async fn compare_and_save(&self, _: Principal, _: i64, _: &PluginData) -> Result<()> {
 		panic!("a trial cannot publish persistent data")
 	}
 }
@@ -176,7 +183,7 @@ impl TrialEnvironment for Environment {
 	async fn isolate(
 		&self,
 		_: &mut OutsideTx,
-		_: Caller<'_>,
+		_: Caller,
 		scope: SessionScope,
 		package: &AgentPluginRef,
 		files: &[PluginFile],
@@ -294,6 +301,7 @@ async fn artifact_trial_checks_required_skills_and_exact_calls_then_discards_bot
 		version,
 	};
 	let store = Store {
+		state: state.clone(),
 		published: published.clone(),
 		pin: Mutex::default(),
 	};
@@ -374,14 +382,11 @@ async fn artifact_trial_checks_required_skills_and_exact_calls_then_discards_bot
 		assert!(!stored.enabled);
 
 		// A Run tests the same Artifact in its Workspace, and the Registry learns nothing.
-		let authority = &runs[0];
-		let run = &state.tasks[&authority.task_id].runs[&authority.run_id];
 		let checked = plugins::check_artifact(
 			outside,
 			&store,
 			&host,
-			run,
-			authority,
+			runs[0],
 			published.artifact.reference(),
 			required.calls.clone(),
 		)
