@@ -194,9 +194,9 @@ npm run test:desktop --prefix web
 # Real Chromium submits the production consent page to the exact callback port:
 bash scripts/test-desktop-browser.sh
 RUSTC_WRAPPER= cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
-# Uses the existing disposable Testcontainers PostgreSQL/NATS fixture:
+# The server's side of the sign-in, against a disposable PostgreSQL:
 RUSTC_WRAPPER= RUST_MIN_STACK=8388608 \
-  cargo test --locked --test desktop_auth --test dashboard_oidc
+  cargo test --locked -p aidash-server --lib identity::tests
 # Real packaged Tauri + WebKitGTK + Secret Service, in a disposable Linux container:
 bash desktop/tests/linux.sh
 ```
