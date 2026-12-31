@@ -116,10 +116,12 @@ class ClusterTests(unittest.TestCase):
         cluster_acceptance.replace(cluster, person, "/task")
         self.assertEqual(cluster.pods.call_count, 3)
         cluster.rollout.assert_called_once()
-        cluster.pods.side_effect = [pods("old"), pods("old", "new")]
-        person.api.side_effect = [{}, RuntimeError("/task answered 502")]
-        with self.assertRaisesRegex(RuntimeError, "502"):
-            cluster_acceptance.replace(cluster, person, "/task")
+        for failure, reported in ((RuntimeError("/task answered 502"), RuntimeError), (ConnectionResetError("502"), AssertionError),
+                                  (TimeoutError("502"), AssertionError)):
+            cluster.pods.side_effect = [pods("old"), pods("old", "new")]
+            person.api.side_effect = [{}, failure]
+            with self.subTest(failure=failure), self.assertRaisesRegex(reported, "502"):
+                cluster_acceptance.replace(cluster, person, "/task")
 
     def test_a_pod_gets_every_script_that_its_program_imports(self):
         shipped = set(cluster_acceptance.FIXTURE_FILES)

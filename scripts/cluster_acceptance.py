@@ -245,7 +245,10 @@ def replace(cluster, person, path):
 
     def gone():
         for _ in range(20):
-            person.api(path)
+            try:
+                person.api(path)
+            except OSError as error:  # `wait_for` would try again.
+                raise AssertionError(f"The restart broke a request: {error!r}") from error
         return not before & servers()
     before = servers()
     cluster.kube("rollout", "restart", SERVER, WORKER)
