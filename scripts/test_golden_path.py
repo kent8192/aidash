@@ -97,6 +97,17 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(patched("Deployment", "ops-aidash-worker"), (["blobs"], ["aidash"]))
         self.assertEqual(patched("Deployment", "ops-frontend"), ([], ["aidash"]))
 
+    def test_a_finished_task_is_compared_only_after_its_last_run_ended(self):
+        def task(phase):
+            return {"status": "completed", "runs": [{"phase": "completed"}, {"phase": phase}]}
+        person = unittest.mock.Mock()
+        person.api.side_effect = [task("running"), task("completed")]
+        self.assertIsNone(cluster_acceptance.settled(person, "/task"))
+        after = cluster_acceptance.settled(person, "/task")
+        cluster_acceptance.unchanged(after, task("completed"), "a restart")
+        with self.assertRaisesRegex(AssertionError, "a restart changed the Task.*'phase': 'failed'"):
+            cluster_acceptance.unchanged(after, task("failed"), "a restart")
+
     def test_a_pod_gets_every_script_that_its_program_imports(self):
         shipped = set(cluster_acceptance.FIXTURE_FILES)
         for name in shipped:
