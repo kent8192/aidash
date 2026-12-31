@@ -151,7 +151,9 @@ when sizing Cluster Nodes. The default worker requests `3Gi` of ephemeral storag
 Because server and worker Deployments mount no shared ReadWriteOnce claims,
 rolling updates allow one surge Pod and keep existing ready replicas until
 replacements become available, and worker Pods scale horizontally across Cluster
-Nodes without co-location constraints.
+Nodes without co-location constraints. A stopping server, frontend, preview or
+egress Pod keeps accepting connections for five more seconds. Its Service has
+stopped choosing it by then, so an update refuses no request.
 
 Workers push their metrics over OTLP (ADR 0195) instead of serving
 `/metrics`, including `aidash_work_queue_runnable_items` and

@@ -195,6 +195,7 @@ spec:
                 command: ["python3", "-I", "-c", "import os, signal; os.kill(1, signal.SIGTERM)"]
           {{- else }}
           args: [server]
+          lifecycle: { {{ include "aidash.outlastService" $ }} }
           {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -473,6 +474,7 @@ spec:
         - name: frontend
           image: {{ printf "%s:%s" .Values.frontend.image.repository .Values.frontend.image.tag | quote }}
           imagePullPolicy: {{ .Values.frontend.image.pullPolicy }}
+          lifecycle: { {{ include "aidash.outlastService" . }} }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

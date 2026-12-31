@@ -84,6 +84,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: {{ include "aidash.enrolCommand" (dict "root" $ "role" "preview-gateway") }}
           args: [aidash, "preview-gateway"]
+          lifecycle: { {{ include "aidash.outlastService" . }} }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
