@@ -15,6 +15,7 @@ use crate::{
 use aidash_domain::{
 	PluginSource, TenantId, WorkspaceAccessMode, WorkspaceId, WorkspaceSlug,
 	agent_plugin::check::TrialCall,
+	egress::AllowedHosts,
 	ids::{DutyId, IdentityId, PluginId},
 	provider::ToolSpec,
 	registry::bindings::QualifiedRef,
@@ -157,6 +158,9 @@ pub(super) struct WorkspaceDraft {
 	/// Whether Aidash keeps facts from ended Tasks for later ones.
 	#[serde(default)]
 	dreaming_enabled: Option<bool>,
+	/// Where its sandboxed tools and External Agents can connect to. Left out, every public host.
+	#[serde(default)]
+	network: Option<AllowedHosts>,
 	/// People of the Tenant who are in it from the start, beside the person you answer.
 	#[serde(default)]
 	member_ids: BTreeSet<IdentityId>,
@@ -173,6 +177,10 @@ pub(super) struct WorkspaceChange {
 	access_mode: Option<WorkspaceAccessMode>,
 	#[serde(default)]
 	dreaming_enabled: Option<bool>,
+	/// Where its sandboxed tools and External Agents can connect to. This replaces the whole list
+	/// of hosts. `allow_all` false without hosts blocks every connection.
+	#[serde(default)]
+	network: Option<AllowedHosts>,
 	/// People of the Tenant to let in.
 	#[serde(default)]
 	member_ids: BTreeSet<IdentityId>,
@@ -411,6 +419,7 @@ impl TenantCall {
 						slug: draft.slug,
 						access_mode: draft.access_mode.unwrap_or(WorkspaceAccessMode::Open),
 						dreaming_enabled: draft.dreaming_enabled,
+						network: draft.network,
 						member_ids: draft.member_ids.clone(),
 						// Nothing was written there yet that anybody could read.
 						history_disclosure_accepted: true,
@@ -760,6 +769,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 			label: change.label,
 			access_mode: change.access_mode,
 			dreaming_enabled: change.dreaming_enabled,
+			network: change.network,
 		};
 		let (members, accepted) = (change.member_ids, change.history_disclosure_accepted);
 		self.repository

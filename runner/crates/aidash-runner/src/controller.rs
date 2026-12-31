@@ -3,8 +3,9 @@ use aidash_runner_protocol::{
 	PodReceipt,
 	task::{
 		AllocationHealth, CapacityMetrics, Deleted, EnsurePod, ExpandRequest, ExpandResponse,
-		LayerRelease, ObservationPoll, PodEnded, PodLifecycle, PoolRequest, PoolResponse, Prune,
-		PruneChunk, Quiesce, Quiescent, Released, SnapshotRequest, StorageCapacity, TaskRequest,
+		LayerRelease, ObservationPoll, PodEnded, PodLifecycle, PodsRetired, PoolRequest,
+		PoolResponse, Prune, PruneChunk, Quiesce, Quiescent, Released, RetirePods, SnapshotRequest,
+		StorageCapacity, TaskRequest,
 	},
 };
 use axum::{body::Body, http::request::Parts};
@@ -882,6 +883,10 @@ impl TaskLayerControl for Controller {
 			stopped: false,
 			deleted,
 		})
+	}
+	async fn retire(&self, task: Uuid, request: TaskRequest<RetirePods>) -> Reply<PodsRetired> {
+		let stopped = self.retire_task_pods(task, request).await?;
+		Ok(PodsRetired { stopped })
 	}
 	async fn quiesce(&self, task: Uuid, request: TaskRequest<Quiesce>) -> Reply<Quiescent> {
 		let quiescent = self.quiesce_layer(task, request).await?;

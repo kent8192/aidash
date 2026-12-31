@@ -1,6 +1,7 @@
 import type { BoardEntryKind } from "../../api/types";
 import { localized } from "../../ui";
 import type { Crowd } from "./cast";
+import type { WireFade } from "./fading";
 import type { TaskMoment } from "./moment";
 import type { Landmark, Layer } from "./story";
 
@@ -8,6 +9,8 @@ export type GraphCopy = {
   graph: string;
   layers: Record<Layer, string>;
   layersLabel: string;
+  wireFadeLabel: string;
+  wireFadeOptions: Record<WireFade, string>;
   zoomIn: string;
   zoomOut: string;
   fit: string;
@@ -44,7 +47,7 @@ export type GraphCopy = {
   waited: (time: string) => string;
   // Groups of lanes, and the column with their names
   agentsGroup: (active: number, total: number) => string;
-  claimsGroup: (held: number, total: number) => string;
+  claimsGroup: (held: number) => string;
   expandGroup: string;
   collapseGroup: string;
   expandSidebar: string;
@@ -71,7 +74,7 @@ export type GraphCopy = {
   candidate: (number: number) => string;
   crowd: (crowd: Exclude<Crowd["of"], "run" | "claim">) => string;
   busy: (busy: number, all: number) => string;
-  held: (held: number, all: number) => string;
+  held: (held: number) => string;
   later: string;
   // What happened, as a sentence
   askedFor: (person: string) => string;
@@ -142,6 +145,15 @@ export const graphCopy = localized<GraphCopy>(
       runs: "Run lifecycle",
     },
     layersLabel: "Visible graph layers",
+    wireFadeLabel: "Hide inactive lines",
+    wireFadeOptions: {
+      immediate: "Immediately",
+      s30: "After 30s",
+      m1: "After 1m",
+      m5: "After 5m",
+      m15: "After 15m",
+      keep: "Keep all",
+    },
     zoomIn: "Zoom in",
     zoomOut: "Zoom out",
     fit: "Fit to view",
@@ -196,7 +208,7 @@ export const graphCopy = localized<GraphCopy>(
     barsLabel: "Timeline legend",
     waited: (time) => `Idle for ${time}`,
     agentsGroup: (active, total) => `Agents (${active}/${total})`,
-    claimsGroup: (held, total) => `Work Claims (${held}/${total})`,
+    claimsGroup: (held) => `Work Claims (${held})`,
     expandGroup: "Expand rows",
     collapseGroup: "Collapse rows",
     expandSidebar: "Show lane list",
@@ -241,7 +253,7 @@ export const graphCopy = localized<GraphCopy>(
         consent: "Other approvals",
       })[of],
     busy: (busy, all) => `${busy}/${all} active`,
-    held: (held, all) => `${held}/${all} held`,
+    held: (held) => `${held} held`,
     later: "Upcoming",
     askedFor: (person) => `${person} created this Task`,
     revisedGoal: (person, revision) =>
@@ -325,6 +337,15 @@ export const graphCopy = localized<GraphCopy>(
       runs: "参加・離脱",
     },
     layersLabel: "表示レイヤー",
+    wireFadeLabel: "無効化した線の消去",
+    wireFadeOptions: {
+      immediate: "直ちに消す",
+      s30: "30秒後",
+      m1: "1分後",
+      m5: "5分後",
+      m15: "15分後",
+      keep: "すべて残す",
+    },
     zoomIn: "拡大",
     zoomOut: "縮小",
     fit: "全体を表示",
@@ -378,7 +399,7 @@ export const graphCopy = localized<GraphCopy>(
     barsLabel: "凡例",
     waited: (time) => `${time} 待機`,
     agentsGroup: (active, total) => `エージェント一覧（${active}/${total}）`,
-    claimsGroup: (held, total) => `作業ロック（${held}/${total}）`,
+    claimsGroup: (held) => `作業ロック（${held}）`,
     expandGroup: "一覧を展開",
     collapseGroup: "一覧を折りたたむ",
     expandSidebar: "左ペインを表示",
@@ -423,7 +444,7 @@ export const graphCopy = localized<GraphCopy>(
         consent: "その他の承認",
       })[of],
     busy: (busy, all) => `${busy}/${all} 稼働中`,
-    held: (held, all) => `${held}/${all} ロック中`,
+    held: (held) => `${held} 件ロック中`,
     later: "後続イベント",
     askedFor: (person) => `${person} がタスクを作成`,
     revisedGoal: (person, revision) =>

@@ -96,6 +96,7 @@ export const workspace = (given: Partial<WorkspaceRow> = {}): WorkspaceRow => ({
   label: "Research",
   access_mode: "open",
   dreaming_enabled: false,
+  network: { allow_all: true, hosts: [] },
   created_at: minutes(-9000),
   updated_at: minutes(-9000),
   ...given,

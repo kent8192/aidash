@@ -850,6 +850,30 @@
   },
   {
     "body": {
+      "lease_expires_at": 1800000030,
+      "placement": {
+        "base_manifest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "capacity": {
+          "cpu_millis": 1000,
+          "memory_bytes": 2147483648,
+          "storage_bytes": 10737418240
+        },
+        "layer_id": "00000000-0000-0000-0000-000000000006",
+        "manifest_bytes": 2,
+        "pod_generation": 1,
+        "pod_id": "00000000-0000-0000-0000-000000000005",
+        "scratch_space_id": "00000000-0000-0000-0000-000000000001",
+        "task_generation": 1,
+        "task_id": "00000000-0000-0000-0000-000000000004"
+      },
+      "scratch_space_id": "00000000-0000-0000-0000-000000000001",
+      "through_generation": 1
+    },
+    "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/pods/retire",
+    "scenario": "pod_retire"
+  },
+  {
+    "body": {
       "claim_uid": "00000000-0000-0000-0000-000000000015",
       "lease_expires_at": 1800000030,
       "placement": {

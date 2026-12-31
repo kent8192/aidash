@@ -5,6 +5,7 @@ import {
   candidateAt,
   claimAt,
   goalAt,
+  heldAt,
   isPending,
   presentAt,
   runAt,
@@ -435,6 +436,35 @@ test("earlier grants of a claim come back from the Board", () => {
   assert.ok(!story.events.some(({ verb }) => verb === "posted"));
 });
 
+test("only the claims held at a moment count, not those over or yet to come", () => {
+  const taken = (id, from, until, released_at = null) =>
+    claim({
+      id: uuid(id),
+      initial_granted_at: minutes(from),
+      expires_at: minutes(until),
+      released_at,
+    });
+  const story = tell(
+    records({
+      claims: [
+        taken(301, -30, -25, minutes(-28)),
+        taken(302, -20, -15),
+        taken(303, -10, -5, minutes(-8)),
+        taken(304, -9, 2),
+        taken(305, -4, 3),
+      ],
+    }),
+  );
+  const heldThen = (offset) =>
+    heldAt(story.nodes, at(offset)).map(({ id }) => id);
+  assert.deepEqual(heldThen(-31), []);
+  assert.deepEqual(heldThen(-29), [uuid(301)]);
+  assert.deepEqual(heldThen(-28), []);
+  assert.deepEqual(heldThen(-9), [uuid(303), uuid(304)]);
+  assert.deepEqual(heldThen(0), [uuid(304), uuid(305)]);
+  assert.deepEqual(heldThen(3), []);
+});
+
 test("a Run thinks, acts, waits, stalls and leaves", () => {
   const story = tell(
     records({
@@ -596,6 +626,12 @@ test("a state is never told by its colour alone", () => {
       replaced: null,
     });
   assert.equal(badgeOf(judged("adopted", { verdict: "accepted" })), "check");
+  const hub = (moment) => badgeOf({ kind: "task", moment, goal: 1 });
+  assert.deepEqual(["completed", "stopped", "working"].map(hub), [
+    "check",
+    null,
+    null,
+  ]);
   assert.equal(
     badgeOf(judged("adopted", { verdict: "defect_reported" })),
     "cross",

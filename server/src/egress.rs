@@ -7,22 +7,24 @@ use aidash_application::{
 	egress::{EgressScopes, ExternalAdmission, ScopeAuthority, ScopeSettings},
 	external_operations::DispatchDecision,
 	ports::WorkspaceRepository,
+	tenants::TenantDirectory,
 };
 use aidash_domain::{
 	ForbiddenReason, RunAuthority, TaskId, TenantId,
 	consent::CallEffect,
-	egress::ScopeId,
+	egress::{AllowedHosts, ScopeId},
 	external_operations::{DispatchPermit, OperationState},
 };
 use aidash_integrations::egress::{
 	GatewaySettings, ServiceArguments, ServiceDispatch, ServiceRequest,
 };
+use aidash_runner_protocol::EgressCredential;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
-use std::sync::Arc;
+use std::{ffi::OsStr, sync::Arc};
 use tokio::{net::TcpListener, sync::watch};
 
 #[path = "apps/execution/repositories/scope_egress.rs"]
@@ -35,27 +37,77 @@ fn denied() -> Error {
 	Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged)
 }
 
-fn mac(store: &Store, payload: &str) -> Result<Hmac<Sha256>> {
+fn mac(store: &Store, signed: &str) -> Result<Hmac<Sha256>> {
 	let mut mac = Hmac::new_from_slice(store.identity.signing_key()?)
 		.map_err(|_| Error::Internal("Run signing key".into()))?;
-	mac.update(b"run.v1.");
-	mac.update(payload.as_bytes());
+	mac.update(signed.as_bytes());
 	Ok(mac)
+}
+
+fn sign(store: &Store, signed: &str) -> Result<SecretString> {
+	let signature = URL_SAFE_NO_PAD.encode(mac(store, signed)?.finalize().into_bytes());
+	Ok(format!("{signed}.{signature}").into())
 }
 
 pub fn issue(store: &Store, auth: RunAuthority) -> Result<SecretString> {
 	let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&auth)?);
-	let signature = URL_SAFE_NO_PAD.encode(mac(store, &payload)?.finalize().into_bytes());
-	Ok(format!("run.v1.{payload}.{signature}").into())
+	sign(store, &format!("run.v1.{payload}"))
+}
+
+/// What a process in a Pod shows the Egress gateway, and nobody else: the server's own routes
+/// refuse it. The Runner reads the Tenant in it to find the gateway with the Tenant's IP address.
+pub(crate) fn issue_for_pod(
+	store: &Store,
+	tenant: TenantId,
+	auth: RunAuthority,
+) -> Result<SecretString> {
+	let tenant = URL_SAFE_NO_PAD.encode(tenant.to_string());
+	let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&auth)?);
+	sign(store, &format!("aidash-run-v1.egress.{tenant}.{payload}"))
+}
+
+/// The way out for a process that a Run starts in its Execution Pod. `None` if this Deployment has
+/// no Egress gateway: the Runner refuses a credential then, and the process has no network.
+pub(crate) async fn pod_credential(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+) -> Result<Option<EgressCredential>> {
+	let Some(path) = std::env::var_os("AIDASH_CAPABILITY_PROFILE") else {
+		return Ok(None);
+	};
+	let profile = tokio::fs::read(path)
+		.await
+		.map_err(|_| Error::Unavailable("Runner profile".into()))?;
+	if !has_gateway(&serde_json::from_slice(&profile)?) {
+		return Ok(None);
+	}
+	let tenant = store
+		.workspace_tenant(outside, auth.workspace_id)
+		.await?
+		.ok_or_else(denied)?;
+	let credential = issue_for_pod(store, tenant, auth)?;
+	Ok(Some(EgressCredential(
+		credential.expose_secret().to_owned(),
+	)))
+}
+
+fn has_gateway(profile: &serde_json::Value) -> bool {
+	profile["egress"]["endpoint"]
+		.as_str()
+		.is_some_and(|endpoint| !endpoint.is_empty())
 }
 
 fn verify(store: &Store, token: &str) -> Result<RunAuthority> {
-	let (payload, signature) = token
-		.strip_prefix("run.v1.")
-		.filter(|s| s.len() <= 512)
-		.and_then(|s| s.split_once('.'))
+	let (signed, signature) = token
+		.rsplit_once('.')
+		.filter(|_| token.len() <= 512)
 		.ok_or(Error::Unauthorized)?;
-	mac(store, payload)?
+	let payload = match signed.split('.').collect::<Vec<_>>()[..] {
+		["run", "v1", payload] | ["aidash-run-v1", "egress", _, payload] => payload,
+		_ => return Err(Error::Unauthorized),
+	};
+	mac(store, signed)?
 		.verify_slice(
 			&URL_SAFE_NO_PAD
 				.decode(signature)
@@ -70,6 +122,17 @@ fn verify(store: &Store, token: &str) -> Result<RunAuthority> {
 	.map_err(|_| Error::Unauthorized)
 }
 
+/// Whether the operator lets a Workspace connect to every public host. They do unless they say
+/// otherwise, and a value that is no clear yes says otherwise.
+fn operator_allows_all(set: Option<&OsStr>) -> bool {
+	set.is_none_or(|value| {
+		value
+			.to_str()
+			.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+	})
+}
+
+/// What a credential of the Run reaches at least: no host at all.
 pub(crate) fn scope(auth: RunAuthority) -> ScopeSettings {
 	ScopeSettings {
 		id: ScopeId {
@@ -78,12 +141,27 @@ pub(crate) fn scope(auth: RunAuthority) -> ScopeSettings {
 		},
 		execution_generation: auth.generation,
 		services: None,
-		allowed_hosts: Default::default(),
+		allowed_hosts: AllowedHosts::none(),
 		budget: Default::default(),
 		anomaly: Default::default(),
 		operator_allows_all: false,
 		tunnel_limits: Default::default(),
 	}
+}
+
+/// The hosts that `credential` reaches through the gateway.
+#[cfg(test)]
+pub(crate) async fn reached(
+	store: &Store,
+	outside: &mut OutsideTx,
+	credential: &str,
+) -> Result<AllowedHosts> {
+	let scopes = DurableScopes {
+		store: store.clone(),
+		tools: None,
+	};
+	let (_, settings) = scopes.settings(outside, credential).await?;
+	Ok(settings.allowed_hosts)
 }
 
 fn task_of(state: &WorkspaceState, id: ScopeId) -> Result<TaskId> {
@@ -100,11 +178,26 @@ pub async fn authenticate(
 	outside: &mut OutsideTx,
 	credential: &str,
 ) -> Result<RunAuthority> {
+	let (auth, _) = resolve(store, outside, credential).await?;
+	Ok(auth)
+}
+
+/// The Run that a credential belongs to, and what it reaches.
+async fn resolve(
+	store: &Store,
+	outside: &mut OutsideTx,
+	credential: &str,
+) -> Result<(RunAuthority, ScopeSettings)> {
 	let auth = verify(store, credential)?;
+	let set = std::env::var_os("AIDASH_EGRESS_ALLOW_ALL");
+	let operator_allows_all = operator_allows_all(set.as_deref());
 	store
-		.transact(outside, auth.workspace_id, move |state, now| {
-			state.check_egress(&scope(auth), auth.task_id, now)?;
-			Ok(auth)
+		.read_workspace(outside, auth.workspace_id, move |state, now| {
+			let mut scope = scope(auth);
+			state.check_egress(&scope, auth.task_id, now)?;
+			scope.allowed_hosts = state.allowed_hosts(auth, now)?;
+			scope.operator_allows_all = operator_allows_all;
+			Ok((auth, scope))
 		})
 		.await
 }

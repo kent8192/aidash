@@ -333,6 +333,17 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 	let first = runner.next(&store, &[]).await;
 	let manifest = first.manifest().await;
 	assert_eq!(manifest["harness"], "claude_code");
+	// Its commands go out through the Egress gateway, wherever the Workspace lets them.
+	let proxy = reqwest::Url::parse(manifest["proxy"].as_str().unwrap()).unwrap();
+	assert_eq!(
+		(proxy.host_str(), proxy.username()),
+		(Some("gateway.test"), "aidash")
+	);
+	let reached = test_root(async |outside| {
+		crate::egress::reached(&store, outside, proxy.password().unwrap()).await
+	})
+	.await;
+	assert_eq!(reached.unwrap(), Default::default());
 	assert_eq!(manifest["request"]["session"], Value::Null);
 	let prompt = manifest["request"]["text"].as_str().unwrap();
 	assert!(prompt.contains("List the differences"), "{prompt}");

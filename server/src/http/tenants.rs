@@ -8,7 +8,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	Tenant, TenantId, TenantRole, TenantSlug, Workspace, WorkspaceAccessMode, WorkspaceSlug,
-	tenant::InvitedRole,
+	egress::AllowedHosts, tenant::InvitedRole,
 };
 use chrono::Utc;
 use reinhardt::db::orm::{AtomicTransaction, Model};
@@ -180,6 +180,7 @@ struct Open {
 	#[serde(default = "open")]
 	access_mode: WorkspaceAccessMode,
 	dreaming_enabled: Option<bool>,
+	network: Option<AllowedHosts>,
 	/// Nothing is in a new Workspace yet, so its maker has nothing to accept.
 	#[serde(default = "yes")]
 	history_disclosure_accepted: bool,
@@ -315,6 +316,7 @@ pub(super) async fn handle(
 				slug: new.slug,
 				access_mode: new.access_mode,
 				dreaming_enabled: new.dreaming_enabled,
+				network: new.network,
 				member_ids: BTreeSet::new(),
 				history_disclosure_accepted: new.history_disclosure_accepted,
 			};

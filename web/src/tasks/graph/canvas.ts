@@ -38,6 +38,7 @@ import {
   numberOn,
   partOf,
 } from "./drawing";
+import { isFaded } from "./fading";
 import { badgeOf, lookOf, stateOf } from "./look";
 import { badges, glyphs } from "./marks";
 import { presentAt } from "./moment";
@@ -67,6 +68,8 @@ export type Frame = {
   shown: ReadonlySet<Layer>;
   /** Draws what enters later faintly. */
   ghosts: boolean;
+  /** How long a line stays once it is over; `null` keeps it. */
+  wireTtlMs: number | null;
   picked: Picked | null;
 };
 type Hands = {
@@ -343,7 +346,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
     last = next;
     if (!scene || !layout) return;
     const { story, words, cast } = scene;
-    const { at, glow, shown, ghosts, picked } = next;
+    const { at, glow, shown, ghosts, wireTtlMs, picked } = next;
     const near = nearOf(next, cast, wires);
     svg.classed("has-pick", !!picked);
 
@@ -414,18 +417,19 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
     wireNodes.each(function draw(wire) {
       const { link } = wire;
       const latest = lastOn(link, at);
+      const isNear = near.links.has(link.id);
+      const isPicked = isNear && !!picked && "event" in picked;
       const visible =
         !!latest &&
         shown.has(link.layer) &&
         !!actors.get(link.from)?.visible &&
-        !!actors.get(link.to)?.visible;
+        !!actors.get(link.to)?.visible &&
+        (isPicked || !isFaded(link, story, at, wireTtlMs));
       if (!visible) {
         hide(this, wire);
         return;
       }
       const age = at - latest.at;
-      const isNear = near.links.has(link.id);
-      const isPicked = isNear && !!picked && "event" in picked;
       const heat = isPicked ? 1 : Math.max(0, 1 - age / glow);
       if (heat > 0)
         lit.push({

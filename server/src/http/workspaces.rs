@@ -4,7 +4,7 @@ use super::{
 	*,
 };
 use aidash_application::{tenants as service, workspaces::Settings};
-use aidash_domain::{WorkspaceAccessMode, workspace::HistoryDisclosure};
+use aidash_domain::{WorkspaceAccessMode, egress::AllowedHosts, workspace::HistoryDisclosure};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -16,6 +16,8 @@ struct Patch {
 	access_mode: Option<WorkspaceAccessMode>,
 	#[serde(default, deserialize_with = "present")]
 	dreaming_enabled: Option<bool>,
+	#[serde(default, deserialize_with = "present")]
+	network: Option<AllowedHosts>,
 	#[serde(default)]
 	history_disclosure_accepted: bool,
 }
@@ -92,6 +94,7 @@ pub(super) async fn handle(
 				label: patch.label,
 				access_mode: patch.access_mode,
 				dreaming_enabled: patch.dreaming_enabled,
+				network: patch.network,
 			};
 			store
 				.transact(outside, ws, move |state, now| {

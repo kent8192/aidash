@@ -215,6 +215,7 @@ async fn a_worker_locks_a_workspace_without_changing_it(
 	for change in [
 		"access_mode = 'restricted'",
 		"dreaming_enabled = NOT dreaming_enabled",
+		"network = '{}'",
 		"label = 'Mine'",
 	] {
 		let mut tx = pool.begin(&acme).await.unwrap();

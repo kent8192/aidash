@@ -742,6 +742,24 @@ sys.stdin.read()
 }
 
 #[tokio::test]
+async fn an_agent_goes_out_through_the_proxy_of_its_run_or_else_the_operators() {
+	let own = "http://aidash:run-credential@192.0.2.9:8950";
+	let vendors = "http://192.0.2.20:3128";
+	for (proxy, expected) in [(json!(own), own), (Value::Null, vendors)] {
+		let aidash = Aidash::new(prompt(None), nothing_more);
+		aidash.set("proxy", proxy);
+		let pod = Pod::new(&format!(
+			"assert os.environ['HTTPS_PROXY'] == '{expected}'\nassert os.environ['HTTP_PROXY'] == '{expected}'\n"
+		));
+		let url = aidash.serve().await;
+		let mut command = pod.command("control", &url);
+		command.env("AIDASH_ACP_HTTPS_PROXY", vendors);
+		pod.check(&command.output().await.unwrap());
+		assert!(pod.0.path().join("agent-started").exists());
+	}
+}
+
+#[tokio::test]
 async fn a_job_that_cannot_begin_never_starts_its_agent() {
 	let gateway = json!({"base_url": "http://10.0.0.1/v3", "headers": {"x": "y"}});
 	for (field, value) in [

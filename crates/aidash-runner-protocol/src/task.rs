@@ -510,6 +510,20 @@ pub struct PodEnded {
 	pub deleted: bool,
 }
 
+/// `pods/retire`: end the Pods of every generation up to this one, which is at
+/// most the generation of the placement.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RetirePods {
+	pub scratch_space_id: Uuid,
+	pub through_generation: u64,
+}
+
+/// The generations that still had a Pod, newest first.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PodsRetired {
+	pub stopped: Vec<u64>,
+}
+
 /// `layer/release`: delete the claim the server named, for its generation.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LayerRelease {

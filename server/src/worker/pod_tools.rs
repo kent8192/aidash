@@ -4,10 +4,7 @@ use crate::Store;
 use aidash_application::{
 	Error, OutsideTx, Result,
 	plugin_stdio::StdioSessions,
-	ports::{
-		WorkspaceRepository,
-		tools::{PluginServer, SessionScope, StdioPluginHost, StdioPluginSessions},
-	},
+	ports::tools::{PluginServer, SessionScope, StdioPluginHost, StdioPluginSessions},
 };
 use aidash_domain::{
 	ForbiddenReason, RunAuthority, RunKind, TaskRun,
@@ -29,13 +26,18 @@ use std::{
 	fs,
 	path::Path,
 	sync::{Arc, Mutex, OnceLock},
-	time::Duration,
+	time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 const CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_SYNC_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// How much of a sync from the Pod stays in memory before it goes to the disk.
+const SAVE_AT_BYTES: usize = 128 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
+/// How long the file requests of one sync share a look at the Run, which reads its whole Workspace.
+/// The Runner is asked for no more than 30 seconds on one lease either.
+const LEASE_SHARED_FOR: Duration = Duration::from_secs(5);
 
 fn denied() -> Error {
 	Error::ForbiddenBecause(ForbiddenReason::WrongScope)
@@ -104,7 +106,7 @@ async fn live_lease(
 	judge: bool,
 ) -> Result<PodLease> {
 	store
-		.transact(outside, auth.workspace_id, move |state, now| {
+		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			let run = state.admit(auth, now)?;
 			if (run.role_kind == RunKind::GoalJudge) != judge {
 				return Err(denied());
@@ -121,26 +123,54 @@ async fn live_lease(
 		.await
 }
 
+/// The lease of the requests of one sync.
+struct SyncLease {
+	auth: RunAuthority,
+	judge: bool,
+	last: Option<(Instant, PodLease)>,
+}
+
+impl SyncLease {
+	fn new(auth: RunAuthority, judge: bool) -> Self {
+		Self {
+			auth,
+			judge,
+			last: None,
+		}
+	}
+
+	async fn current(&mut self, store: &Store, outside: &mut OutsideTx) -> Result<PodLease> {
+		if let Some((asked, lease)) = self.last
+			&& asked.elapsed() < LEASE_SHARED_FOR
+		{
+			return Ok(lease);
+		}
+		let asked = Instant::now();
+		let lease = live_lease(store, outside, self.auth, self.judge).await?;
+		self.last = Some((asked, lease));
+		Ok(lease)
+	}
+}
+
 /// Every file in the Pod's Scratch Space. The Runner answers in pages, and only the whole list can
 /// tell that a file is gone.
 async fn remote_files(
 	store: &Store,
 	outside: &mut OutsideTx,
 	runner: &crate::registry::Runner,
-	auth: RunAuthority,
-	judge: bool,
+	leases: &mut SyncLease,
 ) -> Result<Inventory> {
 	let mut files = Inventory::new();
 	let mut after = None;
 	loop {
-		let lease = live_lease(store, outside, auth, judge).await?;
+		let lease = leases.current(store, outside).await?;
 		let page = runner
 			.http
 			.pod(&lease)
 			.file_manifest(
 				outside,
 				&FileManifestRequest {
-					scratch_space_id: auth.run_id.to_string(),
+					scratch_space_id: leases.auth.run_id.to_string(),
 					root: ".".into(),
 					ignore_files: vec![],
 					exclude: vec![".aidash/**".into()],
@@ -201,7 +231,8 @@ async fn sync_to_pod(
 ) -> Result<Inventory> {
 	let local = local_files(store, outside, auth).await?;
 	let run = auth.run_id.to_string();
-	let mut known = remote_files(store, outside, runner, auth, judge).await?;
+	let mut leases = SyncLease::new(auth, judge);
+	let mut known = remote_files(store, outside, runner, &mut leases).await?;
 	for (path, bytes, sha256) in local {
 		let size = bytes.len() as u64;
 		if known.get(&path) == Some(&(size, sha256.clone())) {
@@ -211,7 +242,7 @@ async fn sync_to_pod(
 		loop {
 			let end = (offset + CHUNK_BYTES).min(bytes.len());
 			let final_chunk = end == bytes.len();
-			let lease = live_lease(store, outside, auth, judge).await?;
+			let lease = leases.current(store, outside).await?;
 			let written = runner
 				.http
 				.pod(&lease)
@@ -250,7 +281,8 @@ async fn sync_from_pod(
 	known: &Inventory,
 ) -> Result<()> {
 	let run = auth.run_id.to_string();
-	let remote = remote_files(store, outside, runner, auth, judge).await?;
+	let mut leases = SyncLease::new(auth, judge);
+	let remote = remote_files(store, outside, runner, &mut leases).await?;
 	// Before anything is saved, because a directory may have taken the place of a file. A file that
 	// grew too large to copy goes too: its former content must not come back into the Pod.
 	let stale = known
@@ -264,6 +296,8 @@ async fn sync_from_pod(
 		.cloned()
 		.collect();
 	scratch::remove(store, outside, auth, stale).await?;
+	let mut fetched = Vec::new();
+	let mut held = 0;
 	for (path, (size, sha256)) in remote {
 		if !is_listed(&path)
 			|| size > MAX_SYNC_FILE_BYTES
@@ -274,7 +308,7 @@ async fn sync_from_pod(
 		let mut bytes = Vec::with_capacity(size as usize);
 		let mut offset = 0u64;
 		loop {
-			let lease = live_lease(store, outside, auth, judge).await?;
+			let lease = leases.current(store, outside).await?;
 			let chunk = runner
 				.http
 				.pod(&lease)
@@ -297,9 +331,14 @@ async fn sync_from_pod(
 			}
 			offset = chunk.next_offset;
 		}
-		scratch::save(store, outside, auth, &path, bytes).await?;
+		held += bytes.len();
+		fetched.push((path, bytes));
+		if held >= SAVE_AT_BYTES {
+			scratch::save_all(store, outside, auth, std::mem::take(&mut fetched)).await?;
+			held = 0;
+		}
 	}
-	Ok(())
+	scratch::save_all(store, outside, auth, fetched).await
 }
 
 fn decode_stream(encoded: Option<&str>) -> String {
@@ -359,6 +398,25 @@ pub(super) async fn execute_command(
 	runner.ensure_pod(store, outside, &lease, 4).await?;
 	let op_id = operation_id.to_string();
 	let run = auth.run_id.get().to_string();
+	// A Goal judge checks what the others made and has no network.
+	let proxy_credential = if judge {
+		None
+	} else {
+		crate::egress::pod_credential(store, outside, auth).await?
+	};
+	let request = CommandRequest {
+		operation_id: op_id.clone(),
+		scratch_space_id: run.clone(),
+		run_id: run,
+		code: CommandCode::Script(code),
+		expected_session_id: None,
+		cwd,
+		duty_thread_id: None,
+		timeout_seconds: Some(timeout_seconds.unwrap_or(120).clamp(1, 300)),
+		background: false,
+		notify_on_exit: false,
+		proxy_credential,
+	};
 	let (known, mut result) = if recovering {
 		let lease = live_lease(store, outside, auth, judge).await?;
 		match runner.http.pod(&lease).result(outside, &op_id).await {
@@ -375,52 +433,14 @@ pub(super) async fn execute_command(
 			Err(_) => {
 				let known = sync_to_pod(store, outside, &runner, auth, judge).await?;
 				let lease = live_lease(store, outside, auth, judge).await?;
-				let started = runner
-					.http
-					.pod(&lease)
-					.execute(
-						outside,
-						&CommandRequest {
-							operation_id: op_id.clone(),
-							scratch_space_id: run.clone(),
-							run_id: run.clone(),
-							code: CommandCode::Script(code),
-							expected_session_id: None,
-							cwd,
-							duty_thread_id: None,
-							timeout_seconds: Some(timeout_seconds.unwrap_or(120).clamp(1, 300)),
-							background: false,
-							notify_on_exit: false,
-							proxy_credential: None,
-						},
-					)
-					.await?;
+				let started = runner.http.pod(&lease).execute(outside, &request).await?;
 				(known, started)
 			}
 		}
 	} else {
 		let known = sync_to_pod(store, outside, &runner, auth, judge).await?;
 		let lease = live_lease(store, outside, auth, judge).await?;
-		let started = runner
-			.http
-			.pod(&lease)
-			.execute(
-				outside,
-				&CommandRequest {
-					operation_id: op_id.clone(),
-					scratch_space_id: run.clone(),
-					run_id: run.clone(),
-					code: CommandCode::Script(code),
-					expected_session_id: None,
-					cwd,
-					duty_thread_id: None,
-					timeout_seconds: Some(timeout_seconds.unwrap_or(120).clamp(1, 300)),
-					background: false,
-					notify_on_exit: false,
-					proxy_credential: None,
-				},
-			)
-			.await?;
+		let started = runner.http.pod(&lease).execute(outside, &request).await?;
 		(known, started)
 	};
 	while matches!(
@@ -496,7 +516,7 @@ impl PluginAccess for RunPluginAccess {
 		let auth = self.auth;
 		let (run_row, lease) = self
 			.store
-			.transact(outside, auth.workspace_id, move |state, now| {
+			.read_workspace(outside, auth.workspace_id, move |state, now| {
 				let run = state.participant(auth, now)?.clone();
 				if !state.definition(&run)?.agent.uses.plugins.contains(&id_str) {
 					return Err(denied());
@@ -649,7 +669,7 @@ pub(super) async fn call_plugin_mcp_tool(
 ) -> Result<Option<Value>> {
 	let auth = run.authority();
 	let plugin_ids = store
-		.transact(outside, auth.workspace_id, move |state, now| {
+		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			let current = state.participant(auth, now)?;
 			Ok(state.definition(current)?.agent.uses.plugins)
 		})
@@ -710,6 +730,7 @@ pub(super) async fn call_plugin_mcp_tool(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_application::ports::WorkspaceRepository;
 	use aidash_domain::ids::{ExecutionGeneration, RunId, TaskId, WorkspaceId};
 	use chrono::Utc;
 	use std::num::NonZeroU64;
@@ -797,17 +818,17 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn pod_command_file_deletion_and_rename_remove_stale_local_scratch_files_across_paged_manifests()
-	 {
-		use crate::{database::test_root, testing::hire};
-		use aidash_domain::task::{GoalText, NewTask, TaskLimits};
-		use aidash_harness::recovery::ScratchStorage;
+	/// A Runner in front of `pod`, for as long as the other two are kept.
+	async fn runner_of(
+		pod: &Arc<Pod>,
+	) -> (
+		crate::registry::Runner,
+		aidash_integrations::runner::fixture::Fixture,
+		reinhardt_test::msw::MockServiceWorker,
+	) {
 		use aidash_integrations::runner::{RunnerHttp, fixture::Fixture};
 		use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 
-		let (_db, store, ws, person) = crate::testing::workspace().await;
-		let pod = Arc::new(Pod::default());
 		let upstream = MockServiceWorker::new();
 		for action in ["manifest", "read", "write"] {
 			let pod = pod.clone();
@@ -826,29 +847,54 @@ mod tests {
 			endpoint: front.endpoint.clone(),
 			tls: front.tls(),
 		});
+		(runner, front, upstream)
+	}
+
+	/// A Run at work with an empty Scratch Space.
+	async fn run_at_work(
+		store: &Store,
+		outside: &mut OutsideTx,
+		ws: WorkspaceId,
+		person: aidash_domain::ids::IdentityId,
+	) -> RunAuthority {
+		use aidash_domain::task::{GoalText, NewTask, TaskLimits};
+		use aidash_harness::recovery::ScratchStorage;
+
+		let agent = crate::testing::hire(store, outside, ws, "writer", "Tidy the files.").await;
+		let auth = store
+			.transact(outside, ws, |state, now| {
+				let new = NewTask {
+					id: Uuid::new_v4().into(),
+					workspace_id: ws,
+					requester: person,
+					title: "Tidy".into(),
+					goal: GoalText::parse("Tidy the files.")?,
+					limits: TaskLimits {
+						initial_participants: 1,
+						..Default::default()
+					},
+					duty_event_id: None,
+				};
+				let task = state.start_task(new, &[agent], now)?;
+				let run = *state.task(task)?.runs.keys().next().unwrap();
+				state.acquire(task, run, "worker", chrono::Duration::minutes(5), now)
+			})
+			.await
+			.unwrap();
+		store.mount(outside, auth, None).await.unwrap();
+		auth
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn pod_command_file_deletion_and_rename_remove_stale_local_scratch_files_across_paged_manifests()
+	 {
+		use crate::database::test_root;
+
+		let (_db, store, ws, person) = crate::testing::workspace().await;
+		let pod = Arc::new(Pod::default());
+		let (runner, _front, _upstream) = runner_of(&pod).await;
 		test_root(async |outside| {
-			let agent = hire(&store, outside, ws, "writer", "Tidy the files.").await;
-			let auth = store
-				.transact(outside, ws, |state, now| {
-					let new = NewTask {
-						id: Uuid::new_v4().into(),
-						workspace_id: ws,
-						requester: person,
-						title: "Tidy".into(),
-						goal: GoalText::parse("Tidy the files.")?,
-						limits: TaskLimits {
-							initial_participants: 1,
-							..Default::default()
-						},
-						duty_event_id: None,
-					};
-					let task = state.start_task(new, &[agent], now)?;
-					let run = *state.task(task)?.runs.keys().next().unwrap();
-					state.acquire(task, run, "worker", chrono::Duration::minutes(5), now)
-				})
-				.await
-				.unwrap();
-			store.mount(outside, auth, None).await.unwrap();
+			let auth = run_at_work(&store, outside, ws, person).await;
 			let before = [
 				("a.txt", "a"),
 				("b/old.txt", "moves"),
@@ -893,6 +939,101 @@ mod tests {
 			assert_eq!(left, expected);
 			let root = scratch::volume(&store, outside, auth).await.unwrap();
 			assert!(!root.join("b").exists(), "the emptied directory goes too");
+		})
+		.await;
+	}
+
+	fn many(content: &str) -> BTreeMap<String, Vec<u8>> {
+		(0..12)
+			.map(|at| (format!("out/{at:02}.txt"), content.as_bytes().to_vec()))
+			.collect()
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_sync_waits_for_no_lock_of_somebody_else() {
+		use crate::database::test_root;
+
+		let (_db, store, ws, person) = crate::testing::workspace().await;
+		let pod = Arc::new(Pod::default());
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let auth = test_root(async |outside| {
+			let auth = run_at_work(&store, outside, ws, person).await;
+			scratch::save(&store, outside, auth, "mine.txt", b"mine".to_vec())
+				.await
+				.unwrap();
+			auth
+		})
+		.await;
+		let rival = crate::testing::rival(&store, ws).await;
+		test_root(async |outside| {
+			let limit = Duration::from_secs(20);
+			tokio::time::timeout(limit, scratch::volume(&store, outside, auth))
+				.await
+				.expect("a look at the volume waited for the lock")
+				.unwrap();
+			let known =
+				tokio::time::timeout(limit, sync_to_pod(&store, outside, &runner, auth, false))
+					.await
+					.expect("a sync to the Pod waited for the lock")
+					.unwrap();
+			assert!(pod.0.lock().unwrap().contains_key("mine.txt"));
+			*pod.0.lock().unwrap() = many("made");
+			let back = sync_from_pod(&store, outside, &runner, auth, false, &known);
+			tokio::time::timeout(limit, back)
+				.await
+				.expect("a sync from the Pod waited for the lock")
+				.unwrap();
+			let left = local_files(&store, outside, auth).await.unwrap();
+			let left: BTreeMap<_, _> = left.into_iter().map(|file| (file.0, file.1)).collect();
+			assert_eq!(left, many("made"));
+		})
+		.await;
+		rival.rollback().await.unwrap();
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_sync_of_many_files_checks_the_volume_twice_and_stays_in_it() {
+		use crate::database::test_root;
+		use std::sync::atomic::Ordering::Relaxed;
+
+		let (_db, store, ws, person) = crate::testing::workspace().await;
+		let pod = Arc::new(Pod::default());
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		test_root(async |outside| {
+			let auth = run_at_work(&store, outside, ws, person).await;
+			let nothing = Inventory::new();
+			*pod.0.lock().unwrap() = many("made");
+			store.volume_checks.store(0, Relaxed);
+			sync_from_pod(&store, outside, &runner, auth, false, &nothing)
+				.await
+				.unwrap();
+			assert_eq!(store.volume_checks.load(Relaxed), 2);
+			let root = scratch::volume(&store, outside, auth).await.unwrap();
+			assert_eq!(fs::read_dir(root.join("out")).unwrap().count(), 12);
+
+			// A name from the Pod never leads out of the volume.
+			let elsewhere = tempfile::tempdir().unwrap();
+			#[cfg(unix)]
+			std::os::unix::fs::symlink(elsewhere.path(), root.join("link")).unwrap();
+			for path in ["link/file", "../file"] {
+				*pod.0.lock().unwrap() = [(path.to_owned(), b"escape".to_vec())].into();
+				sync_from_pod(&store, outside, &runner, auth, false, &nothing)
+					.await
+					.unwrap_err();
+			}
+			assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+			assert!(!root.parent().unwrap().join("file").exists());
+
+			// Nor does a file arrive under an authority that no longer holds.
+			let stranger = RunAuthority {
+				generation: ExecutionGeneration::try_from(auth.generation.get() + 1).unwrap(),
+				..auth
+			};
+			let late = vec![("late.txt".to_owned(), b"late".to_vec())];
+			scratch::save_all(&store, outside, stranger, late)
+				.await
+				.unwrap_err();
+			assert!(!root.join("late.txt").exists());
 		})
 		.await;
 	}

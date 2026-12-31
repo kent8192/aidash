@@ -346,6 +346,7 @@ async fn the_inbox_spans_every_tenant_and_workspace_that_is_open_to_a_person() {
 					slug: None,
 					access_mode: WorkspaceAccessMode::Restricted,
 					dreaming_enabled: None,
+					network: None,
 					member_ids: BTreeSet::new(),
 					history_disclosure_accepted: true,
 				};

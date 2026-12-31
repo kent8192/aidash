@@ -45,7 +45,7 @@ BEGIN
       JOIN (VALUES
         ('id', false), ('workspace_id', false), ('tenant_id', false),
         ('slug', false), ('label', false), ('access_mode', false),
-        ('created_by', false), ('dreaming_enabled', false),
+        ('created_by', false), ('dreaming_enabled', false), ('network', false),
         ('created_at', false), ('updated_at', true)
       ) AS workspace_columns(col, writable) ON attname = col
       WHERE attrelid = 'public.workspaces'::regclass AND NOT attisdropped

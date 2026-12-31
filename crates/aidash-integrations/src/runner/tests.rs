@@ -98,6 +98,16 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 			}),
 		)
 		.route(
+			&task_route("pods/retire"),
+			post(|Json(body): Json<Value>| async move {
+				assert_eq!(
+					asked(body),
+					json!({"scratch_space_id":SPACE,"through_generation":1})
+				);
+				Json(json!({"stopped":[1]}))
+			}),
+		)
+		.route(
 			&task_route("runs/cancel"),
 			post(|Json(body): Json<Value>| async move {
 				assert_eq!(
@@ -523,6 +533,7 @@ async fn execution_pod_requests_preserve_identity_and_remote_failure_codes() {
 				matches!(client.stop(outside, &SPACE.to_string()).await, Err(error) if RunnerRefusal::of(&error).is_some_and(|r|r.code == ExecutionPodErrorCode::TerminationUnconfirmed && r.message == "guard unavailable"))
 			);
 			client.delete(outside, &SPACE.to_string()).await.unwrap();
+			client.retire(outside, NonZeroU64::MIN).await.unwrap();
 		},
 	))
 	.await;

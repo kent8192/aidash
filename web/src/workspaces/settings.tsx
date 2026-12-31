@@ -23,6 +23,7 @@ import { useWorkspace } from "./context";
 import { workspaceCopy } from "./copy";
 import { DeleteWorkspaceDialog } from "./delete-dialog";
 import { awaitsJoin, historyDisclosure, mayDelete, picksPeople } from "./model";
+import { NetworkForm } from "./network-form";
 import { useWorkspaceExit } from "./use-exit";
 import { useWorkspaceUpdate } from "./use-update";
 
@@ -33,6 +34,7 @@ export function WorkspaceSettings() {
   return (
     <>
       {administers && <NameForm key={workspace.label} />}
+      {administers && <NetworkForm key={JSON.stringify(workspace.network)} />}
       {administers && workspace.tenant_kind === "shared" && (
         <AccessForm key={workspace.access_mode} />
       )}

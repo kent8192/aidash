@@ -25,6 +25,21 @@ pub trait WorkspaceRepository: Send + Sync {
 		workspace: WorkspaceId,
 		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
 	) -> Result<T>;
+
+	/// Look at a Workspace and change nothing. What `inspect` sees was committed, and somebody may
+	/// change it right after, as they may after [`Self::transact`] returns.
+	///
+	/// A repository with locks answers without them, so that checking the authority of a Run does
+	/// not wait for all others of its Tenant.
+	async fn read_workspace<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		self.transact(outside, workspace, |state, now| inspect(state, now))
+			.await
+	}
 }
 
 /// Lock one Tenant in its own scope and read the database clock after that. Commit the change as a

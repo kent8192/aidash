@@ -32,6 +32,23 @@ export const workspaceCopy = localized(
       "Disabled until an Administrator opts in. Once enabled, Dreaming may process any Member's Tasks in this Workspace.",
     dreamingAdminsOnly:
       "Only Tenant Owners and Administrators can modify this setting.",
+    network: "Outbound network",
+    networkPolicy: "Connection policy",
+    networkPolicyHint:
+      "Controls which external hosts sandboxed tools and agents in this Workspace can reach. Private and cluster-internal addresses are always blocked.",
+    networkModes: {
+      all: "Allow all hosts (default)",
+      allowlist: "Allow listed hosts only",
+      none: "Block all outbound connections",
+    },
+    networkHosts: "Allowed hosts",
+    networkHostsHint:
+      "Enter one hostname or wildcard per line (e.g. api.example.com or *.example.com). Do not include https:// or paths.",
+    networkPreset: "Add standard package registries",
+    networkInvalidHost: (host: string) =>
+      `"${host}" is not a valid hostname or *.domain wildcard.`,
+    networkNoHosts:
+      'Enter at least one host, or choose "Block all outbound connections".',
     people: "Members",
     peopleRestricted:
       "Only the Members listed below can view Tasks and Artifacts here. Add any Member from the Tenant.",
@@ -101,6 +118,23 @@ export const workspaceCopy = localized(
     dreamingShared:
       "管理者が有効化するまで無効です。有効にすると、このワークスペース内の全メンバーのタスクが抽出対象になります。",
     dreamingAdminsOnly: "この設定はテナントオーナーと管理者のみ変更できます。",
+    network: "外部ネットワーク接続",
+    networkPolicy: "接続ポリシー",
+    networkPolicyHint:
+      "このワークスペース内のサンドボックスやエージェントが接続できる外部ホストを制御します。プライベート IP やクラスタ内部アドレスは常に遮断されます。",
+    networkModes: {
+      all: "すべてのホストに接続（デフォルト）",
+      allowlist: "許可リストのホストのみ接続",
+      none: "外部への接続をすべて遮断",
+    },
+    networkHosts: "許可するホスト",
+    networkHostsHint:
+      "1 行に 1 つ、ホスト名またはワイルドカード（例: api.example.com、*.example.com）を入力してください。https:// やパスは含めないでください。",
+    networkPreset: "標準パッケージレジストリを追加",
+    networkInvalidHost: (host) =>
+      `「${host}」は有効なホスト名または *.domain 形式ではありません。`,
+    networkNoHosts:
+      "許可するホストを 1 件以上入力するか、「外部への接続をすべて遮断」を選択してください。",
     people: "メンバー",
     peopleRestricted:
       "ここに記載されたメンバーのみがタスクと成果物を閲覧できます。テナント内の任意のメンバーを追加できます。",

@@ -107,6 +107,24 @@ async fn a_patch_changes_what_it_names_and_only_an_administrator_sends_one() {
 		}
 		let kept = owner.get(outside, &ws).await;
 		assert_eq!(kept[learns], changed[learns], "an absent property stays");
+
+		assert_eq!(kept["network"], json!({"allow_all": true, "hosts": []}));
+		let typed = json!({"network": {
+			"allow_all": false, "hosts": [" API.example.com ", "*.example.com", "api.example.com"],
+		}});
+		let listed = json!({"allow_all": false, "hosts": ["api.example.com", "*.example.com"]});
+		let changed = owner.json(outside, "PATCH", &ws, typed).await;
+		assert_eq!(changed["network"], listed);
+		let wrong = json!({"network": {"allow_all": false, "hosts": ["https://example.com"]}});
+		assert_eq!(
+			owner.refused(outside, "PATCH", &ws, wrong.clone()).await,
+			422
+		);
+		let null = json!({"network": null});
+		assert_eq!(owner.refused(outside, "PATCH", &ws, null).await, 400);
+		assert_eq!(owner.get(outside, &ws).await["network"], listed);
+		let all = owner.get(outside, &format!("{tenant}/workspaces")).await;
+		assert_eq!(all[0]["network"], listed);
 		let invite = json!({
 			"role": "member", "workspace_ids": [], "history_disclosure_accepted": true,
 		});
@@ -122,15 +140,32 @@ async fn a_patch_changes_what_it_names_and_only_an_administrator_sends_one() {
 		for path in [&tenant, &ws] {
 			let change = json!({"label": "Mine"});
 			assert_eq!(reader.refused(outside, "PATCH", path, change).await, 403);
+		}
+		let open = json!({"network": {"allow_all": true, "hosts": []}});
+		assert_eq!(reader.refused(outside, "PATCH", &ws, open).await, 403);
+		for path in [&tenant, &ws] {
 			assert_eq!(
 				reader.refused(outside, "DELETE", path, Value::Null).await,
 				403
 			);
 		}
-		let new = json!({"label": "Aside"});
+		let mut new = wrong;
+		new["label"] = json!("Aside");
+		let refused = owner
+			.refused(
+				outside,
+				"POST",
+				&format!("{tenant}/workspaces"),
+				new.clone(),
+			)
+			.await;
+		assert_eq!(refused, 422);
+		let none = json!({"allow_all": false, "hosts": []});
+		new["network"] = none.clone();
 		let aside = owner
 			.post(outside, &format!("{tenant}/workspaces"), new)
 			.await;
+		assert_eq!(aside["network"], none);
 		let aside = format!("/api/workspaces/{}", aside["id"].as_str().unwrap());
 		owner.delete(outside, &aside).await;
 		assert_eq!(

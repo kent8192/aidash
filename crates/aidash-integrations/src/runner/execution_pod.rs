@@ -846,6 +846,21 @@ impl ExecutionPod<'_> {
 		)
 		.await
 	}
+	/// End what is left of this Run's Pods up to the generation `through`, in one request.
+	pub async fn retire(&self, outside: &mut OutsideTx, through: NonZeroU64) -> Result<()> {
+		let retired: task::PodsRetired = self
+			.pod_call(
+				outside,
+				"/v2/pods/retire",
+				&task::RetirePods {
+					scratch_space_id: self.run_id(),
+					through_generation: through.get(),
+				},
+			)
+			.await?;
+		tracing::debug!(run_id = %self.run_id(), stopped = ?retired.stopped, "retired Pods");
+		Ok(())
+	}
 	pub async fn delete(&self, outside: &mut OutsideTx, scratch_space_id: &str) -> Result<()> {
 		self.pod_effect(
 			outside,

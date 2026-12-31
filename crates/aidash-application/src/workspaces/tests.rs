@@ -66,6 +66,7 @@ async fn an_administrator_outside_a_restricted_workspace_sets_it_up_and_joins_to
 				slug: None,
 				access_mode: WorkspaceAccessMode::Restricted,
 				dreaming_enabled: None,
+				network: None,
 				member_ids: BTreeSet::new(),
 				history_disclosure_accepted: true,
 			};

@@ -66,6 +66,66 @@ async fn a_successor_waits_until_the_server_stops_the_incumbent() {
 	assert!(cluster.pod(new_name).is_some());
 }
 
+/// A Run gets a new generation for every Slot it is given, and only some of them had a Pod. The
+/// server ends all it replaced with one call, however many there were.
+#[tokio::test]
+async fn one_call_ends_every_generation_that_a_later_one_replaced() {
+	use super::task_layers::at;
+	let retire = |through: u64| {
+		let mut case = at(request("pod_retire"), 400, 400);
+		case["body"]["through_generation"] = json!(through);
+		case
+	};
+	let latest = at(successor(&Cluster::default(), ""), 400, 400);
+	for has_journal in [true, false] {
+		let root = tempfile::tempdir().unwrap();
+		let fresh = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let mut server = Server::start(&cluster, root.path()).await;
+		let first = accepted(&server, &request("pod_ensure")).await;
+		let first = first["pod"].as_str().unwrap();
+		// An ended Pod is no writer, but it is still there.
+		cluster.crash(first);
+		let second = successor(&cluster, "");
+		let second = accepted(&server, &second).await;
+		let second = second["pod"].as_str().unwrap();
+		assert!(cluster.pod(first).is_some() && cluster.pod(second).is_some());
+		refused_as_stale(&server, &latest).await;
+		if !has_journal {
+			server.shutdown().await;
+			server = Server::start(&cluster, fresh.path()).await;
+		}
+
+		for through in [0, 401] {
+			let (status, refusal) = send(&server, &retire(through)).await;
+			assert_eq!(status, 400, "{through}: {refusal}");
+		}
+		assert_eq!(accepted(&server, &retire(1)).await, json!({"stopped": [1]}));
+		assert!(cluster.pod(first).is_none() && cluster.pod(second).is_some());
+		assert_eq!(
+			accepted(&server, &retire(399)).await,
+			json!({"stopped": [2]})
+		);
+		assert!(cluster.pod(second).is_none());
+
+		// Nothing that was sent before can start a Pod any more.
+		for late in [1, 2, 7, 399] {
+			let late = at(successor(&cluster, ""), late, late);
+			refused_as_stale(&server, &late).await;
+		}
+		let pod = accepted(&server, &latest).await["pod"].clone();
+		assert_eq!(
+			accepted(&server, &retire(399)).await,
+			json!({"stopped": []})
+		);
+		assert!(cluster.pod(pod.as_str().unwrap()).is_some());
+		assert_eq!(
+			accepted(&server, &retire(400)).await,
+			json!({"stopped": [400]})
+		);
+	}
+}
+
 #[tokio::test]
 async fn a_runner_that_lost_its_journal_reads_the_fences_from_kubernetes() {
 	let cluster = Cluster::default();

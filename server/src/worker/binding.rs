@@ -251,7 +251,7 @@ impl aidash_harness::Runtime for Runtime {
 		let auth = run.authority();
 		let (tenant, model, plan, definition, mut instructions) = self
 			.store
-			.transact(outside, auth.workspace_id, move |state, now| {
+			.read_workspace(outside, auth.workspace_id, move |state, now| {
 				let run = state.admit(auth, now)?;
 				let plan = matches!(
 					state.payer(run)?,

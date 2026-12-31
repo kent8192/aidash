@@ -54,6 +54,9 @@ pub struct Store {
 	/// The Runner of the External Agents, in place of the one that the environment names.
 	#[cfg(test)]
 	pub(crate) runner: Option<crate::registry::Runner>,
+	/// How often the volume of a Run was checked, each time against its authority.
+	#[cfg(test)]
+	pub(crate) volume_checks: Arc<std::sync::atomic::AtomicUsize>,
 	pub pool: Pool,
 	pub connection_broker: Option<Arc<dyn crate::identity::ConnectionBroker>>,
 	pub webhook_secrets: Option<Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>,
@@ -83,6 +86,8 @@ impl Store {
 			keyless: None,
 			#[cfg(test)]
 			runner: None,
+			#[cfg(test)]
+			volume_checks: Default::default(),
 			webhook_secrets: None,
 			limits: None,
 			connection_broker: None,
@@ -335,5 +340,14 @@ impl WorkspaceRepository for Store {
 			self.revocations.revoke(workspace, id, previous);
 		}
 		Ok(output)
+	}
+
+	async fn read_workspace<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> app::Result<T> {
+		Store::read_workspace(self, outside, workspace, inspect).await
 	}
 }

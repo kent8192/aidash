@@ -193,6 +193,8 @@ fn runner_responses() {
 			// `pods/stop` ends it (`stopped: true`), after which `pods/delete`
 			// observes it already absent (`gone: true`).
 			"pods/stop" => assert!(value["stopped"] == true || value["gone"] == true),
+			// Nothing was left of the generation that these two had ended.
+			"pods/retire" => assert_eq!(value["stopped"], json!([])),
 			"pods/delete" => assert!(value["deleted"] == true || value["gone"] == true),
 			"/v3/legacy-spaces/purge" => assert_eq!(value["deleted"], true),
 			"python/stop" => assert_eq!(value["stopped"], json!([])),

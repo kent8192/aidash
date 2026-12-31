@@ -5,6 +5,7 @@ import { FilterTabs } from "../components/filter-tabs";
 import { Loading } from "../components/patterns";
 import { shellCopy } from "../shell/copy";
 import { localized, useCopy } from "../ui";
+import { CompletedBanner } from "./completed-banner";
 import { useTask } from "./context";
 import type { Picked } from "./graph/canvas";
 import { RunsView } from "./runs";
@@ -58,6 +59,7 @@ export function ActivityView({
         )}
         <WaitingStrip />
       </div>
+      <CompletedBanner />
       {shape === "graph" ? (
         <Suspense
           fallback={

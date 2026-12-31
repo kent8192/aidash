@@ -22,10 +22,10 @@ use aidash_runner_protocol::{
 		Active, Address, AllocationHealth, BackgroundEnded, BackgroundEndedRequest, BrowserRequest,
 		Cancelled, CapacityMetrics, ChangeLog, ChangeRequest, ClearStatus, ClearThread, Cleared,
 		Deleted, EnsurePod, ExpandRequest, ExpandResponse, LayerRelease, McpReply, ObservationPoll,
-		OperationRequest, PodEnded, PodLifecycle, PoolRequest, PoolResponse, Prune, PruneChunk,
-		Quiesce, Quiescent, RefuseCommand, Released, RunRequest, SnapshotRequest, SpaceRequest,
-		StopRun, Stopped, StorageCapacity, SystemReset, TaskRequest, ThreadWipeProbe, Usage,
-		ViewerHeartbeat,
+		OperationRequest, PodEnded, PodLifecycle, PodsRetired, PoolRequest, PoolResponse, Prune,
+		PruneChunk, Quiesce, Quiescent, RefuseCommand, Released, RetirePods, RunRequest,
+		SnapshotRequest, SpaceRequest, StopRun, Stopped, StorageCapacity, SystemReset, TaskRequest,
+		ThreadWipeProbe, Usage, ViewerHeartbeat,
 	},
 };
 use axum::{
@@ -69,6 +69,8 @@ pub trait TaskLayerControl: Send + Sync {
 	async fn ensure(&self, task: Uuid, request: TaskRequest<EnsurePod>) -> Reply<PodReceipt>;
 	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded>;
 	async fn delete(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded>;
+	/// End the Pods of all generations up to one, however many there were.
+	async fn retire(&self, task: Uuid, request: TaskRequest<RetirePods>) -> Reply<PodsRetired>;
 	async fn quiesce(&self, task: Uuid, request: TaskRequest<Quiesce>) -> Reply<Quiescent>;
 	/// The Task Layer as a tar archive, streamed while it is read.
 	async fn checkpoint(&self, task: Uuid, request: TaskRequest<SnapshotRequest>) -> Reply<Body>;
@@ -468,6 +470,10 @@ pub(crate) fn task_layers(plane: TaskLayers) -> Router<Plane> {
 		.route(
 			"/v3/tasks/{task}/pods/delete",
 			task_call!(TaskLayers, delete),
+		)
+		.route(
+			"/v3/tasks/{task}/pods/retire",
+			task_call!(TaskLayers, retire),
 		)
 		.route(
 			"/v3/tasks/{task}/layer/quiesce",

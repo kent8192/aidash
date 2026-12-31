@@ -280,9 +280,18 @@
   .gauge {
     stroke: var(--brand-mark);
   }
-  &.completed .shape,
-  &.completed .gauge-track {
-    stroke: var(--success);
+  &.completed {
+    .shape {
+      fill: color-mix(in srgb, var(--success) 18%, var(--surface));
+      stroke: var(--success);
+      stroke-width: 2.5;
+    }
+    .gauge-track {
+      stroke: var(--success);
+    }
+    .status {
+      fill: var(--success);
+    }
   }
   &.waiting .gauge-track {
     stroke: var(--warning);

@@ -272,7 +272,7 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 		// A purge during the upload has deleted what was there and moved on.
 		let expected = self
 			.repository
-			.transact(outside, space.workspace_id, move |state, _| {
+			.read_workspace(outside, space.workspace_id, move |state, _| {
 				Ok(catalogue(state, space)?.contains_key(&id))
 			})
 			.await?;
@@ -294,7 +294,7 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 	) -> Result<()> {
 		let (space, mut next, mut catalogue) = self
 			.repository
-			.transact(outside, auth.workspace_id, move |state, now| {
+			.read_workspace(outside, auth.workspace_id, move |state, now| {
 				let run = state.admit(auth, now)?;
 				let (space, committed) =
 					(run.scratch_space(&auth, now)?, run.scratch_checkpoint_id);

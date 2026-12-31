@@ -192,7 +192,7 @@ function wordsOf(
         return look.allowed ? copy.allowed : copy.refused;
       case "crowd":
         if (crowd?.of === "run") return copy.busy(look.busy, look.entered);
-        if (crowd?.of === "claim") return copy.held(look.busy, look.entered);
+        if (crowd?.of === "claim") return copy.held(look.busy);
         return "";
     }
   };

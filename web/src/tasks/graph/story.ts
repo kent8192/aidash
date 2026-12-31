@@ -18,7 +18,7 @@ import { decisionOf } from "../../approvals/model.ts";
 import { groupArtifacts } from "../artifacts-model.ts";
 import { replacementOf } from "../candidates-model.ts";
 import { LEASE_MS } from "../claims-model.ts";
-import { isOpen, isWorking } from "../model.ts";
+import { endedAt, isWorking } from "../model.ts";
 import {
   readActivity,
   tallyOf,
@@ -217,7 +217,8 @@ export function tell(records: Records): Story {
   const judgments = [...records.judgments].sort((a, b) => a.number - b.number);
   const goals = [...task.goals].sort((a, b) => a.revision - b.revision);
   const from = time(task.created_at);
-  const closed = closingOf(task, judgments);
+  const ended = endedAt(task, judgments);
+  const closed = ended === null ? null : time(ended);
   const events: StoryEvent[] = [];
   /** Messages about something that has its own place in the story. */
   const told = new Set<string>();
@@ -533,16 +534,6 @@ export function tell(records: Records): Story {
     events,
     landmarks: landmarksOf(events),
   };
-}
-
-function closingOf(task: TaskDetail, judgments: Judgment[]): number | null {
-  if (isOpen(task)) return null;
-  const accepted = judgments.find(
-    ({ candidate_id, verdict }) =>
-      candidate_id === task.deliverable_candidate_id &&
-      verdict?.verdict === "accepted",
-  );
-  return time(accepted?.settled_at ?? task.updated_at);
 }
 
 function questionsOf(

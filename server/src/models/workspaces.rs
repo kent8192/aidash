@@ -92,6 +92,8 @@ pub struct Workspaces {
 	#[field]
 	pub dreaming_enabled: bool,
 	#[field]
+	pub network: serde_json::Value,
+	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
 	pub updated_at: DateTime<Utc>,

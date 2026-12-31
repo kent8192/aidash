@@ -509,4 +509,56 @@ mod tests {
 		assert!(names.contains(&"human_request"));
 		assert!(!names.contains(&"retire") && !names.contains(&"file_save"));
 	}
+
+	/// Every Slot does this before each model call, also while others change the Tenant.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn an_attempt_is_bound_without_waiting_for_the_tenant() {
+		use aidash_harness::Runtime as _;
+		let (_db, store, ws, person) = crate::testing::workspace().await;
+		let run = test_root(async |outside| {
+			let agent = crate::testing::hire(&store, outside, ws, "peer", "Check the page.").await;
+			store
+				.transact(outside, ws, |state, now| {
+					let new = NewTask {
+						id: Uuid::new_v4().into(),
+						workspace_id: ws,
+						requester: person,
+						title: "Check".into(),
+						goal: GoalText::parse("Check the page.")?,
+						limits: TaskLimits {
+							initial_participants: 1,
+							..Default::default()
+						},
+						duty_event_id: None,
+					};
+					let task = state.start_task(new, &[agent], now)?;
+					let run = *state.task(task)?.runs.keys().next().unwrap();
+					state.acquire(task, run, "worker", chrono::Duration::minutes(5), now)?;
+					Ok(state.task(task)?.runs[&run].clone())
+				})
+				.await
+				.unwrap()
+		})
+		.await;
+		let (_stop, drain) = watch::channel(false);
+		let runtime = Runtime {
+			drain,
+			capacity: NonZeroU16::MIN,
+			store: store.clone(),
+			clients: aidash_integrations::clients().unwrap(),
+			slots: Semaphore::new(1),
+			keyless: Default::default(),
+		};
+		let rival = crate::testing::rival(&store, ws).await;
+		let binding = test_root(async |outside| {
+			let bound = runtime.bind(outside, &run, Uuid::new_v4().into());
+			tokio::time::timeout(Duration::from_secs(20), bound).await
+		})
+		.await
+		.expect("waited for the lock of the Tenant")
+		.unwrap();
+		assert_eq!(binding.route.model, "Local");
+		assert!(binding.instructions.starts_with("Check the page."));
+		rival.rollback().await.unwrap();
+	}
 }

@@ -3,8 +3,9 @@
 use super::*;
 use aidash_runner_protocol::{
 	PodReceipt,
-	task::{EnsurePod, PodLifecycle, Quiesce},
+	task::{EnsurePod, PodLifecycle, Quiesce, RetirePods},
 };
+use std::collections::BTreeSet;
 
 impl Controller {
 	/// Run the Pod of this incarnation on the volume the request allows.
@@ -103,6 +104,59 @@ impl Controller {
 		}
 		let _lock = self.execution_lock.lock().await;
 		self.end_pod(&p, reason).await
+	}
+
+	/// End the Pods of every generation up to the one named, and answer which had
+	/// one. The work follows the Pods and journals that are left, not the number
+	/// of generations.
+	pub(crate) async fn retire_task_pods(
+		&self,
+		task: Uuid,
+		request: TaskRequest<RetirePods>,
+	) -> Reply<Vec<u64>> {
+		let p = accept(task, &request)?;
+		let (placement, named) = (&request.placement, &request.request);
+		let through = named.through_generation;
+		if named.scratch_space_id != placement.scratch_space_id
+			|| !(1..=placement.fence.pod_generation).contains(&through)
+		{
+			return Err(bad());
+		}
+		let older = |generation: u64| {
+			let mut p = p.clone();
+			p["pod_generation"] = json!(generation);
+			p
+		};
+		let _lock = self.execution_lock.lock().await;
+		// The stop proof of the last one refuses a late start of any before it,
+		// also of those that left nothing here.
+		let mut generations = BTreeSet::from([through]);
+		for generation in self.journaled_generations(&p)? {
+			if !self
+				.task_journal(&older(generation))?
+				.join("stopped.json")
+				.try_exists()
+				.map_err(|_| unavailable())?
+			{
+				generations.insert(generation);
+			}
+		}
+		for pod in self.every_pod_of(id(&p["pod_id"])?).await? {
+			let generation = live::generation(&pod.metadata, live::POD_GENERATION);
+			generations.insert(generation.ok_or_else(stale)?);
+		}
+		let (mut stopped, mut failure) = (Vec::new(), None);
+		for &generation in generations.range(..=through).rev() {
+			// One that does not end must not keep the others.
+			match self.end_pod(&older(generation), "stopped").await {
+				Ok(true) => stopped.push(generation),
+				Ok(false) => {}
+				Err(error) => {
+					failure.get_or_insert(error);
+				}
+			}
+		}
+		failure.map_or(Ok(stopped), Err)
 	}
 
 	/// Runs under `execution_lock`.

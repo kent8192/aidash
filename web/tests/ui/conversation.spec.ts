@@ -324,7 +324,8 @@ test("a met Goal adopts the submission, and the Task is over", async ({
   await page.keyboard.press("Escape");
   await expect(page.getByText("Completed").first()).toBeVisible();
   // Nobody reads a message to a finished Task, and nothing restarts it.
-  await expect(page.getByText(/This Task is closed/)).toBeVisible();
+  await expect(page.getByText(/^This Task is complete\./)).toBeVisible();
+  await expect(page.getByText(/This Task is closed/)).toHaveCount(0);
   await expect(box(page)).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: /^(Send|Revise Goal|Stop Task|Reply)/ }),

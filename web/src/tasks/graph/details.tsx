@@ -64,7 +64,12 @@ export function Details({
       {!entered ? (
         <Entrance born={figure.born} words={words} />
       ) : figure.crowd ? (
-        <Members nodes={figure.members} {...props} />
+        <Members
+          nodes={figure.members}
+          // The badge above tells how many claims are held; most are over.
+          counted={figure.crowd.of !== "claim"}
+          {...props}
+        />
       ) : (
         <NodeDetails node={figure.members[0]} {...props} />
       )}
@@ -119,15 +124,19 @@ function Entrance({ born, words }: { born: number; words: Words }) {
 
 function Members({
   nodes,
+  counted,
   story,
   words,
   at,
   pick,
-}: DetailsProps & { nodes: readonly StoryNode[] }) {
+}: DetailsProps & { nodes: readonly StoryNode[]; counted: boolean }) {
   const copy = useCopy(detailsCopy);
   const entered = nodes.filter(({ born }) => born <= at);
   return (
-    <InspectorSection title={copy.members} count={entered.length}>
+    <InspectorSection
+      title={copy.members}
+      count={counted ? entered.length : undefined}
+    >
       <Some items={entered}>
         {(node) => {
           const figure = alone(node);

@@ -179,7 +179,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		};
 		let phase = self
 			.repository
-			.transact(outside, auth.workspace_id, move |state, _| {
+			.read_workspace(outside, auth.workspace_id, move |state, _| {
 				Ok(state.task(auth.task_id)?.run(auth.run_id)?.phase)
 			})
 			.await?;
@@ -211,7 +211,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		};
 		let is_let_go = self
 			.repository
-			.transact(outside, auth.workspace_id, move |state, _| {
+			.read_workspace(outside, auth.workspace_id, move |state, _| {
 				coordination::let_go(state, auth)
 			})
 			.await?;

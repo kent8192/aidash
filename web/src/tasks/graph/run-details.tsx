@@ -37,8 +37,8 @@ import { detailsCopy } from "./details-copy";
 import { NodeLink, useUsedFacts, type DetailsProps } from "./details-parts";
 import "./graph.css";
 import { lookOf, toneOf } from "./look";
-import { claimAt, runAt } from "./moment";
-import type { ClaimNode, RunNode } from "./story";
+import { claimAt, heldAt, runAt } from "./moment";
+import type { RunNode } from "./story";
 import { StepSummary } from "./step-expansion";
 import { threadOf, type ThreadEntry } from "./thread";
 import { usedAt } from "./turns";
@@ -56,12 +56,8 @@ export function RunDetails(props: RunProps) {
   const usedFacts = useUsedFacts();
   const { run, waits, tally } = node;
   const thread = threadOf(node, story, at);
-  const held = story.nodes.filter(
-    (other): other is ClaimNode =>
-      other.kind === "claim" &&
-      other.born <= at &&
-      claimAt(other, at).state === "held" &&
-      claimAt(other, at).grant.holder === run.id,
+  const held = heldAt(story.nodes, at).filter(
+    (claim) => claimAt(claim, at).grant.holder === run.id,
   );
   const published = story.events.flatMap((event) =>
     event.verb === "published" && event.from === run.id && event.at <= at

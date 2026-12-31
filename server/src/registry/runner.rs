@@ -157,7 +157,7 @@ impl Runner {
 		Self::of(serde_json::from_value(profile).unwrap()).unwrap()
 	}
 
-	/// The one that runs the jobs of External Agents for `store`.
+	/// The one that runs Pods and the jobs of External Agents for `store`.
 	pub async fn for_agents(store: &Store) -> app::Result<Option<Self>> {
 		#[cfg(test)]
 		if let Some(runner) = &store.runner {
@@ -231,23 +231,15 @@ impl Runner {
 				let SessionScope::Run(auth) = lease.scope else {
 					return Err(err);
 				};
-				let current = auth.generation.get() as u64;
-				if current <= 1
-					|| !RunnerRefusal::of(&err)
+				let Some(older) = NonZeroU64::new(lease.pod_generation.get() - 1).filter(|_| {
+					RunnerRefusal::of(&err)
 						.is_some_and(|r| r.code == ExecutionPodErrorCode::StaleGeneration)
-				{
+				}) else {
 					return Err(err);
-				}
-				let run_str = auth.run_id.to_string();
-				for prev in (1..current).rev() {
-					let Some(prev_gen) = NonZeroU64::new(prev) else {
-						continue;
-					};
-					let expires_at = active_run_lease_expiry(store, outside, auth).await?;
-					let old_lease = lease_for_generation(lease.scope, prev_gen, expires_at);
-					self.http.pod(&old_lease).stop(outside, &run_str).await?;
-					let _ = self.http.pod(&old_lease).release(outside, None).await;
-				}
+				};
+				// It ends only what this generation replaced, so it asks for no newer lease.
+				let retiring = self::lease(lease.scope);
+				self.http.pod(&retiring).retire(outside, older).await?;
 				let expires_at = active_run_lease_expiry(store, outside, auth).await?;
 				let refreshed = lease_at(lease.scope, expires_at);
 				self.http
@@ -265,7 +257,7 @@ async fn active_run_lease_expiry(
 	auth: RunAuthority,
 ) -> app::Result<DateTime<Utc>> {
 	store
-		.transact(outside, auth.workspace_id, move |state, now| {
+		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			let run = state.admit(auth, now)?;
 			Ok(run
 				.lease_expires_at
@@ -275,20 +267,6 @@ async fn active_run_lease_expiry(
 		.await
 }
 
-pub(crate) fn lease_for_generation(
-	scope: SessionScope,
-	pod_generation: NonZeroU64,
-	expires_at: DateTime<Utc>,
-) -> PodLease {
-	PodLease {
-		scope,
-		pod_id: scope.id(),
-		pod_generation,
-		capacity: configured_capacity(),
-		expires_at,
-	}
-}
-
 pub(crate) fn lease_at(scope: SessionScope, expires_at: DateTime<Utc>) -> PodLease {
 	let pod_generation = match scope {
 		SessionScope::Run(auth) => {
@@ -296,7 +274,13 @@ pub(crate) fn lease_at(scope: SessionScope, expires_at: DateTime<Utc>) -> PodLea
 		}
 		SessionScope::Trial { .. } => NonZeroU64::MIN,
 	};
-	lease_for_generation(scope, pod_generation, expires_at)
+	PodLease {
+		scope,
+		pod_id: scope.id(),
+		pod_generation,
+		capacity: configured_capacity(),
+		expires_at,
+	}
 }
 
 pub(crate) fn lease(scope: SessionScope) -> PodLease {
@@ -308,11 +292,11 @@ pub(crate) async fn retire_run_pods(
 	outside: &mut OutsideTx,
 	space: aidash_domain::ScratchSpace,
 ) {
-	let Ok(Some(runner)) = Runner::configured().await else {
+	let Ok(Some(runner)) = Runner::for_agents(store).await else {
 		return;
 	};
-	let Ok(Some(max_gen)) = store
-		.transact(outside, space.workspace_id, move |state, _| {
+	let Ok(Some(generation)) = store
+		.read_workspace(outside, space.workspace_id, move |state, _| {
 			Ok(state
 				.task(space.task_id)
 				.ok()
@@ -323,25 +307,22 @@ pub(crate) async fn retire_run_pods(
 	else {
 		return;
 	};
-	if max_gen.get() <= 0 {
+	if generation.get() <= 0 {
 		return;
 	}
-	let auth = RunAuthority {
+	let lease = lease(SessionScope::Run(RunAuthority {
 		workspace_id: space.workspace_id,
 		task_id: space.task_id,
 		run_id: space.run_id,
-		generation: max_gen,
-	};
-	let scope = SessionScope::Run(auth);
-	let run_str = space.run_id.to_string();
-	for prev in (1..=(max_gen.get() as u64)).rev() {
-		let Some(prev_gen) = NonZeroU64::new(prev) else {
-			continue;
-		};
-		let old_lease =
-			lease_for_generation(scope, prev_gen, Utc::now() + chrono::Duration::seconds(30));
-		let _ = runner.http.pod(&old_lease).stop(outside, &run_str).await;
-		let _ = runner.http.pod(&old_lease).release(outside, None).await;
+		generation,
+	}));
+	let pod = runner.http.pod(&lease);
+	if let Err(error) = pod.retire(outside, lease.pod_generation).await {
+		tracing::warn!(%error, run_id = %space.run_id, "Pods of an ended Run were not retired");
+	}
+	// Only the last generation can still own a volume: the others went with their Pods.
+	if let Err(error) = pod.release(outside, None).await {
+		tracing::warn!(%error, run_id = %space.run_id, "Pod release failed");
 	}
 }
 
@@ -513,6 +494,22 @@ impl ScriptRunner for Store {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::{
+		database::test_root,
+		testing::{hire, rival, workspace},
+	};
+	use aidash_domain::{
+		ids::IdentityId,
+		task::{GoalText, NewTask, TaskLimits},
+	};
+	use aidash_integrations::runner::fixture::Fixture;
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+	use rstest::rstest;
+	use serde_json::json;
+	use std::sync::{
+		Mutex,
+		atomic::{AtomicBool, Ordering},
+	};
 
 	#[test]
 	fn pod_capacity_honors_capability_profile_working_bytes_and_cpu() {
@@ -622,5 +619,166 @@ mod tests {
 			Utc::now(),
 		);
 		assert_eq!(trial_lease.pod_generation.get(), 1);
+	}
+
+	/// The Runner of a Run whose Pod of generation 1 still lives. It counts what it is asked.
+	struct OldPod {
+		requests: Arc<Mutex<Vec<String>>>,
+		_front: Fixture,
+		_server: MockServiceWorker,
+	}
+
+	impl OldPod {
+		async fn start(store: &mut Store) -> Self {
+			let requests = Arc::new(Mutex::new(Vec::new()));
+			let server = MockServiceWorker::new();
+			let (seen, is_live) = (requests.clone(), AtomicBool::new(true));
+			let route = regex::Regex::new("/v3/tasks/[0-9a-f-]+/[a-z]+/[a-z]+$").unwrap();
+			server.handle(rest::post(route).respond_with(move |request| {
+				let body: Value = request.body_json().unwrap();
+				let call = request.url.rsplitn(3, '/').take(2).collect::<Vec<_>>();
+				let call = format!("{}/{}", call[1], call[0]);
+				seen.lock().unwrap().push(call.clone());
+				let generation = body["placement"]["pod_generation"].as_u64().unwrap();
+				let refused = || {
+					let refusal = json!({"code": "stale_generation", "message": "stale"});
+					MockResponse::json(refusal).with_status(409)
+				};
+				match call.as_str() {
+					"pods/ensure" if is_live.load(Ordering::SeqCst) => refused(),
+					"pods/ensure" => MockResponse::json(json!({
+						"protocol": "aidash-runner/3", "pod": "new", "claim": "new-scratch",
+						"reset": false, "image_changed": false, "claim_uid": null, "clears": 0,
+					})),
+					"pods/stop" if generation == 1 => {
+						is_live.store(false, Ordering::SeqCst);
+						MockResponse::json(json!({"stopped": true}))
+					}
+					"pods/stop" => MockResponse::json(json!({"gone": true})),
+					"pods/retire" => {
+						assert!(body["through_generation"].as_u64().unwrap() <= generation);
+						let ended = is_live.swap(false, Ordering::SeqCst);
+						let stopped = if ended { json!([1]) } else { json!([]) };
+						MockResponse::json(json!({ "stopped": stopped }))
+					}
+					"layer/release" if generation < LATE => refused(),
+					"layer/release" => MockResponse::json(json!({"gone": true})),
+					other => panic!("unexpected {other}"),
+				}
+			}));
+			server.start().await;
+			let front = Fixture::new(&server.url()).await;
+			store.runner = Some(Runner::at(RunnerHttp {
+				endpoint: front.endpoint.clone(),
+				tls: front.tls(),
+			}));
+			Self {
+				requests,
+				_front: front,
+				_server: server,
+			}
+		}
+	}
+
+	const LATE: u64 = 400;
+	const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+	/// A Run that a Worker holds in its generation [`LATE`].
+	async fn late_run(store: &Store, ws: WorkspaceId, person: IdentityId) -> RunAuthority {
+		test_root(async |outside| {
+			let agent = hire(store, outside, ws, "writer", "Tidy the files.").await;
+			store
+				.transact(outside, ws, |state, now| {
+					let new = NewTask {
+						id: Uuid::new_v4().into(),
+						workspace_id: ws,
+						requester: person,
+						title: "Tidy".into(),
+						goal: GoalText::parse("Tidy the files.")?,
+						limits: TaskLimits {
+							initial_participants: 1,
+							..Default::default()
+						},
+						duty_event_id: None,
+					};
+					let task = state.start_task(new, &[agent], now)?;
+					let run = *state.task(task)?.runs.keys().next().unwrap();
+					let row = state.task_mut(task)?.runs.get_mut(&run).unwrap();
+					row.execution_generation = (LATE as i64 - 1).try_into()?;
+					state.acquire(task, run, "worker", chrono::Duration::minutes(5), now)
+				})
+				.await
+				.unwrap()
+		})
+		.await
+	}
+
+	#[rstest]
+	#[case::alone(false)]
+	#[case::beside_a_change_of_the_tenant(true)]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_late_generation_replaces_an_old_pod_in_three_requests(#[case] is_locked: bool) {
+		let (_db, mut store, ws, person) = workspace().await;
+		let pod = OldPod::start(&mut store).await;
+		let auth = late_run(&store, ws, person).await;
+		let rival = match is_locked {
+			true => Some(rival(&store, ws).await),
+			false => None,
+		};
+		let runner = store.runner.clone().unwrap();
+		let lease = lease(SessionScope::Run(auth));
+		let receipt = test_root(async |outside| {
+			let ensured = runner.ensure_pod(&store, outside, &lease, 1);
+			tokio::time::timeout(PATIENCE, ensured).await
+		})
+		.await;
+		let requests = pod.requests.lock().unwrap().clone();
+		let count = requests.len();
+		assert!(
+			count <= 3,
+			"{count} requests: {:?}",
+			requests.iter().take(5).collect::<Vec<_>>()
+		);
+		assert_eq!(requests, ["pods/ensure", "pods/retire", "pods/ensure"]);
+		let receipt = receipt.expect("waited for the lock of the Tenant").unwrap();
+		assert_eq!(receipt.pod, "new");
+		if let Some(rival) = rival {
+			rival.rollback().await.unwrap();
+		}
+	}
+
+	#[rstest]
+	#[case::alone(false)]
+	#[case::beside_a_change_of_the_tenant(true)]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_late_run_gives_its_pods_back_in_two_requests(#[case] is_locked: bool) {
+		let (_db, mut store, ws, person) = workspace().await;
+		let pod = OldPod::start(&mut store).await;
+		let auth = late_run(&store, ws, person).await;
+		let rival = match is_locked {
+			true => Some(rival(&store, ws).await),
+			false => None,
+		};
+		let space = aidash_domain::ScratchSpace {
+			workspace_id: ws,
+			task_id: auth.task_id,
+			run_id: auth.run_id,
+		};
+		let retired = test_root(async |outside| {
+			tokio::time::timeout(PATIENCE, retire_run_pods(&store, outside, space)).await
+		})
+		.await;
+		let requests = pod.requests.lock().unwrap().clone();
+		let count = requests.len();
+		assert!(
+			count <= 2,
+			"{count} requests: {:?}",
+			requests.iter().take(5).collect::<Vec<_>>()
+		);
+		retired.expect("waited for the lock of the Tenant");
+		assert_eq!(requests, ["pods/retire", "layer/release"]);
+		if let Some(rival) = rival {
+			rival.rollback().await.unwrap();
+		}
 	}
 }

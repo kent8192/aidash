@@ -7,7 +7,9 @@ use crate::{
 };
 use aidash_domain::{
 	ExactCall, ExternalOperation, ForbiddenReason, RunAuthority, TaskId,
+	agent_engine::AgentEngine,
 	duties::EventOutcome,
+	egress::AllowedHosts,
 	external_operations::{CoveredBy, Dispatch, DispatchPermit, InitiatingEvent, OperationState},
 	ids::OperationId,
 };
@@ -45,6 +47,24 @@ impl WorkspaceState {
 			.ok_or_else(revoked)?;
 		let run = self.participant(auth, now).map_err(|_| revoked())?;
 		scope.check_grant(grant, run, now)
+	}
+
+	/// The public hosts that the Run of `auth` can connect to, as its Workspace says now.
+	pub fn allowed_hosts(&self, auth: RunAuthority, now: DateTime<Utc>) -> Result<AllowedHosts> {
+		let run = self.participant(auth, now)?;
+		let mut network = self.workspace.network.clone();
+		if let Ok(definition) = self.definition(run)
+			&& let AgentEngine::ExternalAcp {
+				harness,
+				connection_id: None,
+				..
+			} = definition.agent.engine
+		{
+			// The person's subscription answers from its vendor. Without that there is no Agent.
+			let vendor = harness.vendor_hosts().iter();
+			network.hosts.extend(vendor.map(|host| (*host).to_owned()));
+		}
+		Ok(network)
 	}
 }
 

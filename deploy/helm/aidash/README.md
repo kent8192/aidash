@@ -421,7 +421,8 @@ Set `execution.egress.enabled` and reserve a Service IP in
 `execution.egress.clusterIP`. The chart runs the gateway as a Deployment with
 its own memory limit, autoscaler and database pool. Read
 [Operating the Egress gateway](../../../docs/operations/egress.md) for upgrade
-instructions and Egress IP group settings.
+instructions and Egress IP group settings. Workspaces can reach every public
+host unless `execution.egress.allowAllHosts` is `false`.
 
 ## Previews
 
@@ -730,7 +731,8 @@ Build the ACP worker from `runner/acp.Dockerfile` and set
 `execution.runner.externalAgentJobs.image` to its registry digest.
 Enable the job manager with `execution.runner.externalAgentJobs.enabled`.
 It needs the address of a dedicated CONNECT proxy for the permitted vendor
-hosts. Its Pods mount no persistent volume (ADR 0279). Enable
+hosts, which sign-in jobs and Goal judges use. With the Egress gateway enabled,
+all other jobs go through that and reach the hosts their Workspace allows. Its Pods mount no persistent volume (ADR 0279). Enable
 `preview.enabled` to let the Run's requester sign in through Browser Handover.
 The Preview gateway can reach the authentication desktop on
 `preview.handoverPort`. Each person's profile is scoped to the selected harness.

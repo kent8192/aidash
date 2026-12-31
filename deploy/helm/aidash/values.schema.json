@@ -302,6 +302,7 @@
         "egress": {
           "type": "object",
           "properties": {
+            "allowAllHosts": { "type": "boolean" },
             "ipGroups": {
               "type": "object",
               "additionalProperties": {

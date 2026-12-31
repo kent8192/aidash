@@ -90,6 +90,10 @@ struct Manifest {
 	request: JobRequest,
 	#[serde(default)]
 	gateway: Option<GatewayConfig>,
+	/// The way to the hosts that the Workspace allows, with this Run's credential in it. Without
+	/// one the Pod uses the way to the vendors that its operator set up.
+	#[serde(default)]
+	proxy: Option<String>,
 	#[serde(flatten)]
 	task: TaskContext,
 	#[serde(flatten)]
@@ -165,7 +169,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	pod::conceal_memory()?;
 	let mut stopped = pin!(pod::termination()?);
 	let directories = Directories::from_env()?;
-	let proxy = pod::proxy()?;
+	let vendors = pod::proxy()?;
 
 	let preparation = async {
 		let manifest = Manifest::fetch(&control, started + MANIFEST_FETCH_BUDGET).await?;
@@ -188,9 +192,9 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 			gateway: manifest.gateway,
 			permission_wait_seconds: None,
 		};
-		Ok::<_, Box<dyn Error>>((storage, job, participation))
+		Ok::<_, Box<dyn Error>>((storage, job, participation, manifest.proxy))
 	};
-	let (storage, job, mut participation) = tokio::select! {
+	let (storage, job, mut participation, proxy) = tokio::select! {
 		prepared = preparation => prepared?,
 		() = &mut stopped => return Err("the Pod was stopped before the turn began".into()),
 	};
@@ -208,7 +212,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		work: &directories.work,
 		session: Some(&directories.session),
 		authentication_challenge_file: challenge_file.as_deref(),
-		proxy,
+		proxy: proxy.as_deref().or(vendors.as_deref()),
 	};
 
 	let cancel = CancellationToken::new();

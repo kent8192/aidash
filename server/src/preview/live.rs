@@ -3,9 +3,8 @@
 use super::*;
 use crate::registry::Runner;
 use aidash_domain::preview::live::{Lifecycle, LivePreview, StopReason, admit_start};
-use aidash_runner_protocol::{EgressCredential, PreviewStartRequest};
+use aidash_runner_protocol::PreviewStartRequest;
 use api::live::{Start, Status};
-use secrecy::ExposeSecret;
 use std::net::SocketAddr;
 
 pub(super) fn pod_port() -> Result<u16> {
@@ -199,7 +198,7 @@ pub(crate) async fn start(
 	admit_start(&request.command, request.port)?;
 	let limits = upload::limits(request.port).await?;
 	let runner = runner().await?;
-	let credential = crate::egress::issue(store, auth)?;
+	let proxy_credential = crate::egress::pod_credential(store, outside, auth).await?;
 	// Revoke the previous origin before terminating its process. A failed stop
 	// leaves the pinned operation available to retry, never a second server.
 	let prior = store
@@ -246,7 +245,7 @@ pub(crate) async fn start(
 		code: request.command,
 		cwd: None,
 		port: request.port,
-		proxy_credential: Some(EgressCredential(credential.expose_secret().to_owned())),
+		proxy_credential,
 	};
 	let target = upload::dispatch(store, outside, auth, operation, &runner, &request).await;
 	let address = target
