@@ -62,7 +62,7 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- if not (kindIs "invalid" $d.tenant_secret_broker) -}}{{ fail "A PostgreSQL Store cannot configure a Tenant Secret Broker" }}{{- end -}}
 {{- else -}}
 {{- if or (not (kindIs "map" $store)) (ne (keys $store | sortAlpha | join ",") "byok_project_id,environment_id,kind") (ne (toJson $store.kind) "\"secret_manager\"") (not (kindIs "string" $store.byok_project_id)) (not (kindIs "string" $store.environment_id)) -}}{{ fail "providerCredentials.settings.store must be a Secret Manager Store {kind, byok_project_id, environment_id}" }}{{- end -}}
-{{- if or (not (regexMatch "^[a-z][a-z0-9-]{4,28}[a-z0-9]$" $store.byok_project_id)) (not (regexMatch "^(develop|test|pr-[1-9][0-9]*)$" $store.environment_id)) -}}{{ fail "providerCredentials.settings.store names an invalid BYOK project or Environment" }}{{- end -}}
+{{- if or (not (regexMatch "^[a-z][a-z0-9-]{4,28}[a-z0-9]$" $store.byok_project_id)) (not (regexMatch "^(develop|test|pr-[1-9][0-9]*|production)$" $store.environment_id)) -}}{{ fail "providerCredentials.settings.store names an invalid BYOK project or Environment" }}{{- end -}}
 {{- end -}}
 {{- if ne (toJson $d.fingerprint_key) (toJson (dict "env" "AIDASH_PROVIDER_FINGERPRINT_KEY")) -}}{{ fail "providerCredentials.settings.fingerprint_key must reference AIDASH_PROVIDER_FINGERPRINT_KEY when a Store is managed" }}{{- end -}}
 {{- else if not (kindIs "invalid" $d.fingerprint_key) -}}{{ fail $invalid }}

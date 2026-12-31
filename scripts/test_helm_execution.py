@@ -969,6 +969,11 @@ class ChartsTest(unittest.TestCase):
         tenant = {'endpoint': 'https://tenant-broker.run.app', 'issuer': 'aidash-server', 'audience': 'pr-1-tsec', 'kid': 's1'}
         descriptor = {'fingerprint_key': {'env': 'AIDASH_PROVIDER_FINGERPRINT_KEY'}, 'store': store,
                       'broker': broker, 'tenant_secret_broker': tenant}
+
+        def of(environment):
+            return dict(descriptor, store=dict(store, environment_id=environment), broker=dict(broker, audience=environment),
+                        tenant_secret_broker=dict(tenant, audience=environment + '-tsec'))
+
         gcip = {'project_id': 'fixture', 'web_api_key': 'public', 'public_origin': 'https://pr-1.aidash.run',
                 'tenant_bindings': {'Pool-X': 'acme'}, 'session_idle_seconds': 3600}
         values = dict(self.base, deployment={'id': 'aidash://fixture', 'endpoint': 'https://pr-1.aidash.run'},
@@ -978,6 +983,9 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(json.loads(self.mounted(objects, role, 'AIDASH_PROVIDER_CREDENTIAL_SETTINGS')),
                              {'provider_credentials': descriptor})
             self.assertEqual(json.loads(self.mounted(objects, role, 'AIDASH_GCIP_SETTINGS')), {'dashboard': {'gcip': gcip}})
+        # Every Environment that the controller accepts, and no other (below).
+        for environment in ('develop', 'test', 'production'):
+            render(self.aidash, dict(values, providerCredentials={'settings': of(environment)}))
         # A descriptor change restarts the Pods that read it at startup.
         rotated = render(self.aidash, dict(values, providerCredentials={'settings': dict(descriptor, tenant_secret_broker=dict(tenant, kid='s2'))}))
 
@@ -1005,7 +1013,7 @@ class ChartsTest(unittest.TestCase):
         invalid_descriptors = [
             dict(descriptor, extra=None),
             dict(descriptor, store=dict(store, kind='postgres')),
-            dict(descriptor, store=dict(store, environment_id='production')),
+            of('staging'), of('pr-0'), of('productions'),
             dict(descriptor, store=dict(store, byok_project_id='Bad_Project')),
             dict(descriptor, store=dict(store, master_key={'env': 'KEY'})),
             dict(descriptor, fingerprint_key={'file': '/key'}),
