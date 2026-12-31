@@ -17,6 +17,7 @@ pub(super) fn service(store: &Store) -> Result<plans::Service> {
 	let vault = Arc::new(journal::Vault(store.clone()));
 	let client = reqwest::Client::builder()
 		.redirect(reqwest::redirect::Policy::none())
+		.connect_timeout(std::time::Duration::from_secs(5))
 		.timeout(std::time::Duration::from_secs(30))
 		.build()
 		.map_err(|_| Error::Unavailable("ChatGPT client".into()))?;
