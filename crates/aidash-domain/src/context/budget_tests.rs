@@ -80,11 +80,12 @@ fn optional_context_quota_accounts_for_complete_request_framing(#[case] format: 
 		tools: &tools,
 		projection: &projection,
 	};
-	let fixed = budget
-		.request(&context, &pinned)
-		.input_body()
-		.to_string()
-		.len();
+	let request = budget.request(&context, &pinned);
+	let fixed = request.projection_bytes();
+	assert!(
+		fixed >= request.input_body().to_string().len(),
+		"the quota never undercounts what is sent"
+	);
 	let quota = |window| {
 		request_context_budget(window, "Measure", &tools, &pinned, &projection, format).unwrap()
 	};
@@ -101,12 +102,7 @@ fn optional_context_quota_accounts_for_complete_request_framing(#[case] format: 
 	let remaining = budget.remaining(&context, &pinned);
 	assert_eq!(
 		remaining,
-		32768
-			- budget
-				.request(&context, &pinned)
-				.input_body()
-				.to_string()
-				.len()
+		32768 - budget.request(&context, &pinned).projection_bytes()
 	);
 	assert!(remaining < quota(32768));
 }

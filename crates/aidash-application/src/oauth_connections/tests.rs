@@ -9,6 +9,9 @@ use std::{
 	},
 };
 use tokio::sync::Mutex;
+
+mod clients;
+
 const TENANT: TenantId = TenantId::new(Uuid::from_u128(8));
 
 #[derive(Clone, Default)]

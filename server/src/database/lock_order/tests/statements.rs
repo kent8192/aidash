@@ -241,7 +241,7 @@ async fn an_ordered_update_only_changes_and_locks_the_matching_set(
 		PEOPLE,
 		LockMode::Update,
 		|select| {
-			select.and_where(Expr::col("id").ne(middle));
+			select.and_where(Expr::col("id").ne(Expr::value(middle)));
 		},
 		|update| {
 			update.value("display_name", "selected");
@@ -404,7 +404,7 @@ async fn returning_and_affected_counts_do_not_grant_locks_for_missing_rows(
 	let changed = queries::execute_update_for(tx.as_mut(), PEOPLE, keys(), true, |update| {
 		update
 			.value("display_name", "nobody")
-			.and_where(Expr::col("id").eq(absent));
+			.and_where(Expr::col("id").eq(Expr::value(absent)));
 	})
 	.await?;
 	assert_eq!(changed, 0);
@@ -416,7 +416,7 @@ async fn returning_and_affected_counts_do_not_grant_locks_for_missing_rows(
 		|update| {
 			update
 				.value("display_name", "nobody")
-				.and_where(Expr::col("id").eq(absent))
+				.and_where(Expr::col("id").eq(Expr::value(absent)))
 				.returning(["id"]);
 		},
 	)
@@ -424,7 +424,7 @@ async fn returning_and_affected_counts_do_not_grant_locks_for_missing_rows(
 	assert!(missing.is_none());
 	assert_eq!(
 		queries::execute_delete_for(tx.as_mut(), PEOPLE, keys(), true, |delete| {
-			delete.and_where(Expr::col("id").eq(absent));
+			delete.and_where(Expr::col("id").eq(Expr::value(absent)));
 		})
 		.await?,
 		0
@@ -442,7 +442,7 @@ async fn returning_and_affected_counts_do_not_grant_locks_for_missing_rows(
 		|update| {
 			update
 				.value("display_name", "new")
-				.and_where(Expr::col("id").eq(middle))
+				.and_where(Expr::col("id").eq(Expr::value(middle)))
 				.returning(["display_name"]);
 		},
 	)
@@ -453,7 +453,7 @@ async fn returning_and_affected_counts_do_not_grant_locks_for_missing_rows(
 	let changed: Person = queries::execute_row_update(tx.as_mut(), PEOPLE, first, |update| {
 		update
 			.value("display_name", "earlier")
-			.and_where(Expr::col("id").eq(first));
+			.and_where(Expr::col("id").eq(Expr::value(first)));
 	})
 	.await?
 	.unwrap();
@@ -467,7 +467,7 @@ async fn returning_and_affected_counts_do_not_grant_locks_for_missing_rows(
 			vec![LockKey::Uuid(last)],
 			true,
 			|delete| {
-				delete.and_where(Expr::col("id").eq(last));
+				delete.and_where(Expr::col("id").eq(Expr::value(last)));
 			}
 		)
 		.await?,
