@@ -10,10 +10,10 @@ import { useHarnesses } from "./use-harnesses";
  * What Agents can run on here. There is none until everything is read, so that
  * nobody is told that something is missing while it is only on its way.
  */
-export function useEngineSupply(
+export const useEngineSupply = (
   models: Model[] | undefined,
   connections: Connection[] | undefined,
-): EngineSupply | undefined {
+): EngineSupply | undefined => {
   const { tenant } = useTenant();
   const harnesses = useHarnesses();
   const personal = usesPersonalSignIn(tenant.kind);
@@ -22,4 +22,4 @@ export function useEngineSupply(
   return models && connections && profiles
     ? { kind: tenant.kind, models, connections, profiles, harnesses }
     : undefined;
-}
+};

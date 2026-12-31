@@ -37,7 +37,7 @@ import { assignsRoles, hasOtherPlaces } from "./model";
 import { useTenantUpdate } from "./use-update";
 
 /** The settings of a Tenant and of every Workspace in it. */
-export function SettingsPage() {
+export const SettingsPage = () => {
   const copy = useCopy(tenantCopy);
   const shell = useCopy(shellCopy);
   const { tenant, tenants, workspaces, administers } = useTenant();
@@ -62,9 +62,9 @@ export function SettingsPage() {
       </MainColumn>
     </>
   );
-}
+};
 
-function TenantNameForm() {
+const TenantNameForm = () => {
   const copy = useCopy(tenantCopy);
   const { tenant } = useTenant();
   const update = useTenantUpdate(tenant);
@@ -90,14 +90,14 @@ function TenantNameForm() {
       />
     </form>
   );
-}
+};
 
-function WorkspacesSection({
+const WorkspacesSection = ({
   alone,
 }: {
   /** Whether the person has this one Workspace and nothing else. */
   alone: boolean;
-}) {
+}) => {
   const copy = useCopy(tenantCopy);
   const { workspaces, administers } = useTenant();
   const { workspace: named } = useSearch({
@@ -160,9 +160,9 @@ function WorkspacesSection({
       )}
     </Section>
   );
-}
+};
 
-function WorkspaceRow({
+const WorkspaceRow = ({
   workspace,
   open,
   toggle,
@@ -170,7 +170,7 @@ function WorkspaceRow({
   workspace: Workspace;
   open: boolean;
   toggle: () => void;
-}) {
+}) => {
   const copy = useCopy(tenantCopy);
   const shell = useCopy(shellCopy);
   const { workspaces, administers } = useTenant();
@@ -212,9 +212,9 @@ function WorkspaceRow({
       </WorkspaceProvider>
     </FoldRow>
   );
-}
+};
 
-function DeleteSection() {
+const DeleteSection = () => {
   const copy = useCopy(tenantCopy);
   const { tenant } = useTenant();
   const [confirming, setConfirming] = useState(false);
@@ -236,4 +236,4 @@ function DeleteSection() {
       )}
     </Section>
   );
-}
+};

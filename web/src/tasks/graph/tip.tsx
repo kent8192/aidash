@@ -14,7 +14,7 @@ const AWAY = 14;
 const MARGIN = 8;
 
 /** A few words beside the pointer. All of them are also said elsewhere. */
-export function TipCard({ tip }: { tip: Tip }) {
+export const TipCard = ({ tip }: { tip: Tip }) => {
   const card = useRef<HTMLDivElement>(null);
   const { x, y, time, title, lines } = tip;
   useLayoutEffect(() => {
@@ -45,4 +45,4 @@ export function TipCard({ tip }: { tip: Tip }) {
     </div>,
     document.body,
   );
-}
+};

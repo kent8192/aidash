@@ -6,10 +6,10 @@ import { useCopy } from "../ui";
 import { useWorkspace } from "../workspaces/context";
 
 /** What to call the Agent of a Run outside of its Task. */
-export function useAgentName(): (
+export const useAgentName = (): ((
   agent: string,
   role?: TaskRun["role_kind"],
-) => string {
+) => string) => {
   const words = useCopy(taskWords);
   const { workspace } = useWorkspace();
   const agents = useQuery(queries.agents(workspace.id)).data;
@@ -20,4 +20,4 @@ export function useAgentName(): (
     // Only an Agent that was made for one Task is on no list.
     return agents.find((agent) => agent.id === id)?.name ?? words.specialist;
   };
-}
+};

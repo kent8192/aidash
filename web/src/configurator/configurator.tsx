@@ -45,7 +45,7 @@ import {
  * The Tenant Configurator: one stream of what was asked, what was done and
  * what only a person can do.
  */
-export function Configurator({
+export const Configurator = ({
   input,
   wanted,
   open,
@@ -58,7 +58,7 @@ export function Configurator({
   open: (session: string) => void;
   title: ReactNode;
   actions: ReactNode;
-}) {
+}) => {
   const copy = useCopy(configuratorCopy);
   const state = useConfiguratorSession(wanted, open);
   const { status, sessions, session, detail, messages, live, ready, since } =
@@ -178,9 +178,9 @@ export function Configurator({
       </div>
     </>
   );
-}
+};
 
-function Welcome({ choose }: { choose: (prompt: string) => void }) {
+const Welcome = ({ choose }: { choose: (prompt: string) => void }) => {
   const copy = useCopy(configuratorCopy);
   const { tenant } = useTenant();
   return (
@@ -214,13 +214,13 @@ function Welcome({ choose }: { choose: (prompt: string) => void }) {
       </ul>
     </div>
   );
-}
+};
 
-function SessionMenu({
+const SessionMenu = ({
   state: { sessions, session, detail, choose },
 }: {
   state: ConfiguratorSessionState;
-}) {
+}) => {
   const copy = useCopy(configuratorCopy);
   const { locale } = useI18n();
   const { identity } = useTenant();
@@ -288,14 +288,14 @@ function SessionMenu({
       </PopoverContent>
     </Popover>
   );
-}
+};
 
 /** The model that answers, and who pays for it. Aidash chooses both. */
-function EngineLabel({
+const EngineLabel = ({
   engine: { label, payer },
 }: {
   engine: ConfiguratorEngine;
-}) {
+}) => {
   const copy = useCopy(configuratorCopy);
   const vendor = vendorOf(payer);
   return (
@@ -314,4 +314,4 @@ function EngineLabel({
       </span>
     </span>
   );
-}
+};

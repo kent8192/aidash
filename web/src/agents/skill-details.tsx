@@ -10,7 +10,7 @@ import { useCopy } from "../ui";
 import { agentCopy } from "./copy";
 import { SkillDialog } from "./skill-dialog";
 
-export function SkillDetails({ skill }: { skill: Skill }) {
+export const SkillDetails = ({ skill }: { skill: Skill }) => {
   const copy = useCopy(agentCopy);
   const { tenant, administers } = useTenant();
   const agents = useQuery(registry.agents(tenant.id)).data;
@@ -42,4 +42,4 @@ export function SkillDetails({ skill }: { skill: Skill }) {
       {editing && <SkillDialog skill={skill} close={() => setEditing(false)} />}
     </>
   );
-}
+};

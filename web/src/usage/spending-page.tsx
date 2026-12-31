@@ -25,7 +25,7 @@ import { WorkspaceUsage } from "./workspace-usage";
  * What the Tenant and its Workspaces spend. A Member of a Shared Tenant sees
  * only the Workspaces that they work in.
  */
-export function SpendingPage() {
+export const SpendingPage = () => {
   const copy = useCopy(tenantCopy);
   const shell = useCopy(shellCopy);
   const { locale } = useI18n();
@@ -63,10 +63,10 @@ export function SpendingPage() {
       </MainColumn>
     </>
   );
-}
+};
 
 /** One Workspace at a time: its Tasks and each call that they made. */
-function WorkspaceSection() {
+const WorkspaceSection = () => {
   const copy = useCopy(tenantCopy);
   const open = useTenant();
   const { workspace: named } = useSearch({
@@ -109,4 +109,4 @@ function WorkspaceSection() {
       <WorkspaceUsage />
     </WorkspaceProvider>
   );
-}
+};

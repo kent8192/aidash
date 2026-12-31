@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { axisOf, quietUntil, stretchesOf } from "../../src/tasks/graph/axis.ts";
 import {
+  artifactGroupOf,
+  ARTIFACTS_KEPT,
   castOf,
   CROWD,
   lastOn,
@@ -30,10 +32,24 @@ import {
   playbackAfter,
   speeds,
 } from "../../src/tasks/graph/playback.ts";
+import {
+  badgeOf,
+  lookOf,
+  stateOf,
+  toneOf,
+} from "../../src/tasks/graph/look.ts";
+import { badges } from "../../src/tasks/graph/marks.ts";
+import { newestArtifacts } from "../../src/tasks/graph/moment.ts";
 import { TASK, tell } from "../../src/tasks/graph/story.ts";
 import { addRuns, busyTask } from "../../tests/busy-task.ts";
 import { crowdedTask } from "../../tests/crowded-task.ts";
-import { artifact, claim, uuid } from "../../tests/workspace-data.ts";
+import {
+  artifact,
+  claim,
+  minutes,
+  run,
+  uuid,
+} from "../../tests/workspace-data.ts";
 import { newWorld } from "../../tests/workspace-server.ts";
 
 const storyOf = (shelf) => tell({ ...shelf, task: shelf.tasks[0] });
@@ -121,6 +137,135 @@ test("claims of many kinds share one cluster, so that there is room", () => {
   );
   assert.equal(claims.length, 1);
   assert.deepEqual(claims[0].crowd, { of: "claim", resource: null });
+});
+
+/** A Task of so many Runs with Artifacts of these names, the oldest first. */
+const withArtifacts = (runs, names) => {
+  const shelf = busyTask(newWorld());
+  const [task] = shelf.tasks;
+  task.runs = task.runs.slice(0, runs);
+  addRuns(shelf, runs);
+  shelf.artifacts = names.map((name, index) =>
+    artifact({
+      id: uuid(800 + index),
+      name,
+      created_at: minutes(-45 + index),
+    }),
+  );
+  shelf.candidates = [];
+  shelf.judgments = [];
+  return shelf;
+};
+const stacksOf = (story) =>
+  castOf(story).figures.flatMap(({ id, crowd, members }) =>
+    crowd?.of === "artifact" ? [[id, members.map(({ name }) => name)]] : [],
+  );
+const numbered = (count, name) =>
+  Array.from({ length: count }, (_, index) => name(index));
+
+test("the end of its name tells the kind of an Artifact", () => {
+  for (const [name, group] of [
+    ["dist/Bundle.TAR.GZ", "package"],
+    ["tool-1.0-py3-none-any.whl", "package"],
+    ["README.md", "doc"],
+    ["report.html", "doc"],
+    ["src/main.rs", "code"],
+    ["view.tsx", "code"],
+    ["ledger.jsonl", "data"],
+    ["config.yml", "data"],
+    ["cover.png", "other"],
+    ["book-skills", "other"],
+  ])
+    assert.equal(artifactGroupOf({ name }), group, name);
+});
+
+test("Artifacts beyond the first eight stand on a stack of their kind", () => {
+  const kept = numbered(ARTIFACTS_KEPT, (index) => `page-${index}.md`);
+  // The newest ones stay by themselves, so the older ones come first here.
+  const stacks = (...older) =>
+    stacksOf(storyOf(withArtifacts(3, [...older, ...kept])));
+  assert.deepEqual(stacks(), []);
+  assert.deepEqual(stacks("a.json", "b.py", "c.zip"), []);
+  assert.deepEqual(stacks("a.json", "b.json", "c.zip", "d.zip", "e.py"), [
+    ["crowd:artifact:data", ["b.json", "a.json"]],
+    ["crowd:artifact:package", ["d.zip", "c.zip"]],
+  ]);
+  // With too many kinds, those with one Artifact share the last stack.
+  const many = stacks("a.json", "b.json", "c.zip", "d.py", "e.txt");
+  assert.deepEqual(many, [
+    ["crowd:artifact:data", ["b.json", "a.json"]],
+    ["crowd:artifact:other", ["e.txt", "d.py", "c.zip"]],
+  ]);
+});
+
+test("what was delivered stays by itself, however old it is", () => {
+  const shelf = withArtifacts(
+    3,
+    numbered(20, (index) => `part-${index}.json`),
+  );
+  const { candidates } = busyTask(newWorld());
+  shelf.candidates = [
+    {
+      ...candidates[0],
+      artifact_versions: [{ artifact_id: uuid(800), version: 1 }],
+    },
+    ...candidates.slice(1).map((each) => ({ ...each, artifact_versions: [] })),
+  ];
+  const alone = () =>
+    castOf(storyOf(shelf)).figureOf.get(uuid(800)).crowd === null;
+  assert.equal(alone(), false);
+  shelf.tasks[0].deliverable_candidate_id = candidates[0].id;
+  assert.equal(alone(), true);
+});
+
+test("a stack knows what had entered, the last update first", () => {
+  const shelf = withArtifacts(
+    3,
+    numbered(12, (index) => `part-${index}.json`),
+  );
+  // The oldest one got another version after all the others of the stack.
+  shelf.artifacts.unshift({
+    ...shelf.artifacts[0],
+    version: 2,
+    created_at: minutes(-10),
+  });
+  const story = storyOf(shelf);
+  const [figure] = castOf(story).figures.filter(({ crowd }) => crowd);
+  assert.equal(figure.members.length, 4);
+  const at = (offset) => Date.parse(minutes(offset));
+  const names = (offset) =>
+    newestArtifacts(figure.members, at(offset)).map(({ name }) => name);
+  assert.deepEqual(names(-44), ["part-1.json", "part-0.json"]);
+  assert.equal(lookOf(figure, at(-44), story).entered, 2);
+  assert.deepEqual(names(0), [
+    "part-0.json",
+    "part-3.json",
+    "part-2.json",
+    "part-1.json",
+  ]);
+});
+
+test("a Run between turns looks present, and one that left looks gone", () => {
+  const shelf = busyTask(newWorld());
+  shelf.tasks[0].runs = [
+    run({ id: uuid(901) }),
+    run({ id: uuid(902), phase: "retired" }),
+  ];
+  shelf.activities = [];
+  const story = storyOf(shelf);
+  const looks = [uuid(901), uuid(902)].map((id) =>
+    lookOf({ members: [story.node.get(id)] }, story.until, story),
+  );
+  assert.deepEqual(looks.map(stateOf), ["between", "ended"]);
+  assert.deepEqual(looks.map(toneOf), ["brand", "neutral"]);
+  assert.deepEqual(looks.map(badgeOf), [null, "exit"]);
+  const badgeAfter = (phase) =>
+    badgeOf({ kind: "run", moment: { state: "ended", phase } });
+  assert.deepEqual(
+    ["retired", "stopped", "completed", "failed"].map(badgeAfter),
+    ["exit", "exit", "check", "cross"],
+  );
+  assert.equal(new Set(Object.values(badges)).size, Object.keys(badges).length);
 });
 
 test("a link knows the last thing that passed along it", () => {
@@ -221,6 +366,19 @@ test("nothing covers anything else, and nothing leaves the picture", () => {
     stories[`${count} Runs`] = withRuns(count);
     stories[`${count} Runs and more`] = withRuns(count, 8);
   }
+  // Every kind has a stack, which is the most that there can be.
+  const ends = ["json", "zip", "py", "md", "png"];
+  for (const runs of [3, 16, 48])
+    for (const count of [12, 16, 20]) {
+      const names = numbered(
+        count,
+        (index) => `artifact-${index}.${ends[index % ends.length]}`,
+      );
+      stories[`${runs} Runs, ${count} Artifacts`] = storyOf(
+        withArtifacts(runs, names),
+      );
+    }
+  assert.equal(stacksOf(stories["48 Runs, 20 Artifacts"]).length, ends.length);
   for (const [name, story] of Object.entries(stories))
     for (const size of sizes)
       for (const long of [60, 230]) {
@@ -231,6 +389,8 @@ test("nothing covers anything else, and nothing leaves the picture", () => {
         const areas = cast.figures.map((figure) => {
           const place = places.get(figure.id);
           assert.ok(place, `${told}: ${figure.id} has no place`);
+          if (figure.members[0].kind === "artifact")
+            assert.ok(place.room > 0, `${told}: ${figure.id} has no name`);
           const box = boxOf(figure, height, long);
           return { id: figure.id, ...areaOf(place, box, long) };
         });

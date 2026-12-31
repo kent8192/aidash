@@ -129,7 +129,7 @@ const MOST_VERBS = 7;
 const VERB_SPOTS = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8];
 
 /** Draws a Task into an empty `<svg>`, which belongs to it until `destroy`. */
-export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
+export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
   const measure = measurer(root);
   const svg = select<SVGSVGElement, unknown>(root);
@@ -282,7 +282,8 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       else Object.assign(actor, { x: place.x, y: place.y });
     }
     const { engineOf } = scene;
-    actorNodes.each(function dress(actor) {
+    actorNodes.each((actor, index, nodes) => {
+      const element = nodes[index];
       const { figure, box } = actor;
       const outline = JSON.stringify([
         figure.members.length,
@@ -291,7 +292,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       ]);
       if (actor.outline === outline) return;
       actor.outline = outline;
-      drawFigure(select(this), figure, box, engineOf(figure.id));
+      drawFigure(select(element), figure, box, engineOf(figure.id));
     });
     hub = "";
     glide?.stop();
@@ -312,7 +313,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
   const endOf = (id: string): End => {
     const actor = actors.get(id) ?? actors.get(TASK);
     const { x = 0, y = 0, box = { w: 0, h: 0 } } = actor ?? {};
-    const part = actor && !actor.figure.crowd ? partOf(actor.figure) : "crowd";
+    const part = actor ? partOf(actor.figure) : "crowd";
     return {
       x,
       y,
@@ -329,13 +330,14 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       ({ x, y }) => `translate(${x.toFixed(1)},${y.toFixed(1)})`,
     );
     const middle = endOf(TASK);
-    wireNodes.each(function draw(wire) {
+    wireNodes.each((wire, index, nodes) => {
+      const element = nodes[index];
       const { from, to, slot } = wire.link;
       wire.way = wayOf(slot, endOf(from), endOf(to), middle);
       const path = `M${wire.way
         .map(({ x, y }) => `${x.toFixed(1)} ${y.toFixed(1)}`)
         .join("L")}`;
-      select(this).selectAll("path").attr("d", path);
+      select(element).selectAll("path").attr("d", path);
     });
     verbs = "";
     if (last) drawVerbs(last);
@@ -350,18 +352,19 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
     const near = nearOf(next, cast, wires);
     svg.classed("has-pick", !!picked);
 
-    actorNodes.each(function draw(actor) {
+    actorNodes.each((actor, index, groups) => {
+      const element = groups[index];
       const { figure } = actor;
       const layer = layerOf(figure.members[0]);
       const entered = figure.born <= at;
       actor.visible = (entered || ghosts) && (!layer || shown.has(layer));
       if (!actor.visible) {
-        hide(this, actor);
+        hide(element, actor);
         return;
       }
       const look = lookOf(figure, Math.max(at, figure.born), story);
-      if (look.kind === "crowd") drawShare(this, look, actor.box);
-      if (look.kind === "claim") drawLease(this, look, actor.box, at);
+      if (look.kind === "crowd") drawShare(element, look, actor.box);
+      if (look.kind === "claim") drawLease(element, look, actor.box, at);
       if (look.kind === "task") {
         const { present, busy } = presentAt(story, at);
         const said = [
@@ -369,13 +372,13 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
           words.goal(look.goal),
         ] as const;
         const now = [...said, present, busy].join("|");
-        if (hub !== now) drawHub(select(this), said, busy / present || 0);
+        if (hub !== now) drawHub(select(element), said, busy / present || 0);
         hub = now;
       }
       const isPicked = near.picked === figure.id;
       const classes = [
         "figure",
-        figure.crowd ? "crowd" : partOf(figure),
+        partOf(figure),
         entered ? stateOf(look) : "ghost",
         entered && at - figure.born <= glow && figure.id !== TASK && "fresh",
         near.figures.has(figure.id) && "near",
@@ -383,6 +386,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       ]
         .filter(Boolean)
         .join(" ");
+      const name = words.name(figure, look);
       const said = entered ? words.state(figure, look, at) : words.later;
       const note = entered ? words.note(figure, look, at) : "";
       const badge = entered ? badgeOf(look) : null;
@@ -390,14 +394,14 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       const state = [classes, said, note, badge, number].join("|");
       if (actor.state === state) return;
       actor.state = state;
-      this.removeAttribute("display");
-      this.setAttribute("class", classes);
-      this.setAttribute("aria-pressed", String(isPicked));
-      this.setAttribute(
+      element.removeAttribute("display");
+      element.setAttribute("class", classes);
+      element.setAttribute("aria-pressed", String(isPicked));
+      element.setAttribute(
         "aria-label",
-        [words.name(figure), said].filter(Boolean).join(", "),
+        [name, said].filter(Boolean).join(", "),
       );
-      const group = select<SVGGElement, unknown>(this);
+      const group = select<SVGGElement, unknown>(element);
       group.select(".number").text(number);
       group
         .select(".badge")
@@ -410,11 +414,12 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
             "d",
             look.moment.state === "held" ? glyphs.locked : glyphs.unlocked,
           );
-      drawLabel(group, actor, words.name(figure), note, measure);
+      drawLabel(group, actor, name, note, measure);
     });
 
     lit = [];
-    wireNodes.each(function draw(wire) {
+    wireNodes.each((wire, index, nodes) => {
+      const element = nodes[index];
       const { link } = wire;
       const latest = lastOn(link, at);
       const isNear = near.links.has(link.id);
@@ -426,7 +431,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
         !!actors.get(link.to)?.visible &&
         (isPicked || !isFaded(link, story, at, wireTtlMs));
       if (!visible) {
-        hide(this, wire);
+        hide(element, wire);
         return;
       }
       const age = at - latest.at;
@@ -453,9 +458,9 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       const state = `${classes}|${heat.toFixed(2)}`;
       if (wire.state === state) return;
       wire.state = state;
-      this.removeAttribute("display");
-      this.setAttribute("class", classes);
-      this.style.setProperty("--heat", heat.toFixed(2));
+      element.removeAttribute("display");
+      element.setAttribute("class", classes);
+      element.style.setProperty("--heat", heat.toFixed(2));
     });
     lit.sort(
       (left, right) =>
@@ -569,31 +574,30 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
     } else if (flow === 0) flow = requestAnimationFrame(runSparks);
   };
   const runSparks = (now: number) => {
-    sparkLayer.selectAll<SVGGElement, Lit>("g").each(function run({
-      wire: { way },
-      heat,
-      dim,
-    }) {
-      if (way.length < 2) return;
-      const strength = dim ? 0.18 : 0.35 + 0.65 * heat;
-      [...this.children].forEach((spark, index) => {
-        const part = (now / SPARK_MS + index / SPARKS) % 1;
-        const step = part * (way.length - 1);
-        const from = Math.min(way.length - 2, Math.floor(step));
-        const [a, z] = [way[from], way[from + 1]];
-        const rest = step - from;
-        const middle = {
-          x: a.x + (z.x - a.x) * rest,
-          y: a.y + (z.y - a.y) * rest,
-        };
-        spark.setAttribute("x", (middle.x - SPARK / 2).toFixed(1));
-        spark.setAttribute("y", (middle.y - SPARK / 2).toFixed(1));
-        spark.setAttribute(
-          "opacity",
-          (Math.sin(part * Math.PI) * strength).toFixed(2),
-        );
+    sparkLayer
+      .selectAll<SVGGElement, Lit>("g")
+      .each(({ wire: { way }, heat, dim }, index, nodes) => {
+        const element = nodes[index];
+        if (way.length < 2) return;
+        const strength = dim ? 0.18 : 0.35 + 0.65 * heat;
+        [...element.children].forEach((spark, index) => {
+          const part = (now / SPARK_MS + index / SPARKS) % 1;
+          const step = part * (way.length - 1);
+          const from = Math.min(way.length - 2, Math.floor(step));
+          const [a, z] = [way[from], way[from + 1]];
+          const rest = step - from;
+          const middle = {
+            x: a.x + (z.x - a.x) * rest,
+            y: a.y + (z.y - a.y) * rest,
+          };
+          spark.setAttribute("x", (middle.x - SPARK / 2).toFixed(1));
+          spark.setAttribute("y", (middle.y - SPARK / 2).toFixed(1));
+          spark.setAttribute(
+            "opacity",
+            (Math.sin(part * Math.PI) * strength).toFixed(2),
+          );
+        });
       });
-    });
     flow = requestAnimationFrame(runSparks);
   };
 
@@ -628,7 +632,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       svg.selectAll("*").remove();
     },
   };
-}
+};
 
 const newActor = (figure: Figure): Actor => ({
   figure,
@@ -649,11 +653,11 @@ type Near = {
   figures: ReadonlySet<string>;
   links: ReadonlySet<string>;
 };
-function nearOf(
+const nearOf = (
   { at, shown, picked }: Frame,
   { figureOf }: Cast,
   wires: readonly Wire[],
-): Near {
+): Near => {
   const figures = new Set<string>();
   const links = new Set<string>();
   let figure: string | null = null;
@@ -677,10 +681,10 @@ function nearOf(
       }
   }
   return { picked: figure, figures, links };
-}
+};
 
 /** Whether what happened last on a link is still true. */
-function lasts(event: StoryEvent, story: Story, at: number): boolean {
+const lasts = (event: StoryEvent, story: Story, at: number): boolean => {
   if (event.verb === "claimed") return at < event.grant.until;
   if (event.verb !== "asked" && event.verb !== "needs_consent") return false;
   const node = story.node.get(event.to);
@@ -688,10 +692,10 @@ function lasts(event: StoryEvent, story: Story, at: number): boolean {
     (node?.kind === "question" || node?.kind === "consent") &&
     (node.settled === null || at < node.settled)
   );
-}
+};
 
-function hide(element: SVGGElement, drawn: { state: string }): void {
+const hide = (element: SVGGElement, drawn: { state: string }): void => {
   if (drawn.state === "hidden") return;
   drawn.state = "hidden";
   element.setAttribute("display", "none");
-}
+};

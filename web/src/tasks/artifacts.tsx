@@ -22,7 +22,7 @@ const text = localized(
 const FIRST = 8;
 
 /** Every version the Task's Runs published, the newest at the top. */
-export function ArtifactList({ artifacts }: { artifacts: Artifact[] }) {
+export const ArtifactList = ({ artifacts }: { artifacts: Artifact[] }) => {
   const copy = useCopy(text);
   const [all, setAll] = useState(false);
   const groups = groupArtifacts(artifacts);
@@ -46,9 +46,9 @@ export function ArtifactList({ artifacts }: { artifacts: Artifact[] }) {
       )}
     </>
   );
-}
+};
 
-function ArtifactRow({ group }: { group: ArtifactGroup }) {
+const ArtifactRow = ({ group }: { group: ArtifactGroup }) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { runName } = useTask();
@@ -79,4 +79,4 @@ function ArtifactRow({ group }: { group: ArtifactGroup }) {
       )}
     </li>
   );
-}
+};

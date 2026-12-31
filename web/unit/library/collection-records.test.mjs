@@ -38,7 +38,7 @@ const { api, serve } = await bundleForTest(import.meta.url, {
 
 /** Pages as `server/src/registry/collections/query.rs` cuts them. */
 const DEFAULT_PAGE_LIMIT = 100;
-function serverWith(records) {
+const serverWith = (records) => {
   const pages = [];
   serve(({ pathname, searchParams }) => {
     assert.equal(pathname, "/api/workspaces/w/collections/papers/records");
@@ -48,7 +48,7 @@ function serverWith(records) {
     return records.slice(offset, offset + limit);
   });
   return pages;
-}
+};
 const papers = (count) =>
   Array.from({ length: count }, (_, at) =>
     record({ id: uuid(2000 + at), data: { title: `Paper #${at + 1}` } }),

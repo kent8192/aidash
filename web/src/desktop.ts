@@ -11,10 +11,10 @@ export type DesktopSettings = {
 export type DesktopAccess = { access_token: string; expires_in: number };
 export type DesktopPlanListener = { id: string; port: number };
 export const desktopAvailable = () => "__TAURI_INTERNALS__" in window;
-async function command<T>(
+const command = async <T>(
   name: string,
   args?: Record<string, unknown>,
-): Promise<T> {
+): Promise<T> => {
   const { invoke } = await import("@tauri-apps/api/core");
   try {
     return await invoke<T>(name, args);
@@ -24,7 +24,7 @@ async function command<T>(
       cause: reason,
     });
   }
-}
+};
 export const desktop = {
   settings: () => command<DesktopSettings>("connection_settings"),
   save: (name: string, origin: string) =>

@@ -43,7 +43,7 @@ const PLAN = "chatgpt_plan";
  * Which model of a provider, and what people call it. `newModel` reads it.
  * They start with the best one that Aidash knows there.
  */
-export function ModelFields({ provider = "" }: { provider?: string }) {
+export const ModelFields = ({ provider = "" }: { provider?: string }) => {
   const copy = useCopy(text);
   const best = bestModelOf(provider);
   // No answer of the API tells which of the two a key belongs to (ADR 0137).
@@ -81,10 +81,10 @@ export function ModelFields({ provider = "" }: { provider?: string }) {
       </Field>
     </Fragment>
   );
-}
+};
 
 /** Makes a model of one Connection available to the Tenant's Agents. */
-export function ModelDialog({ close }: { close: () => void }) {
+export const ModelDialog = ({ close }: { close: () => void }) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -147,4 +147,4 @@ export function ModelDialog({ close }: { close: () => void }) {
       </form>
     </Modal>
   );
-}
+};

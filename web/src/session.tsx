@@ -66,15 +66,15 @@ type SessionValue = {
   logOut: (allDevices: boolean) => Promise<void>;
 };
 const SessionContext = createContext<SessionValue | null>(null);
-export function useSession(): SessionValue {
+export const useSession = (): SessionValue => {
   const value = useContext(SessionContext);
   if (!value) throw new Error("useSession needs a SessionGate");
   return value;
-}
+};
 
 /** Only a build with its own sign-in methods has to ask which one applies. */
 const asksProvider = Object.keys(signInMethods).length > 0;
-function useSignInConfiguration() {
+const useSignInConfiguration = () => {
   return useQuery({
     queryKey: ["sign-in-configuration"],
     enabled: asksProvider,
@@ -87,10 +87,10 @@ function useSignInConfiguration() {
     },
     staleTime: Infinity,
   });
-}
+};
 
 /** The card while the server has not said what to show. */
-function Asking({ query }: { query: UseQueryResult }) {
+const Asking = ({ query }: { query: UseQueryResult }) => {
   const text = useCopy(copy);
   return (
     <AuthCard title="Aidash">
@@ -104,10 +104,10 @@ function Asking({ query }: { query: UseQueryResult }) {
       <ServerNote />
     </AuthCard>
   );
-}
+};
 
 /** Shows its children to a signed-in person and the sign-in card to others. */
-export function SessionGate({ children }: { children: ReactNode }) {
+export const SessionGate = ({ children }: { children: ReactNode }) => {
   const client = useQueryClient();
   const text = useCopy(copy);
   const session = useQuery(queries.session());
@@ -168,9 +168,9 @@ export function SessionGate({ children }: { children: ReactNode }) {
       }}
     />
   );
-}
+};
 
-function SignInCard({
+const SignInCard = ({
   method,
   notice,
   signedIn,
@@ -180,7 +180,7 @@ function SignInCard({
   notice: string;
   /** The desktop app stays on this page, so it reads its new session here. */
   signedIn: () => Promise<void>;
-}) {
+}) => {
   const { locale, setLocale } = usePreferences();
   const text = useCopy(copy);
   const [busy, setBusy] = useState(false);
@@ -231,10 +231,10 @@ function SignInCard({
       <ServerNote />
     </AuthCard>
   );
-}
+};
 
 /** `/sign-in`: the page of a build whose provider signs in on this origin. */
-export function SignInPage() {
+export const SignInPage = () => {
   const { locale, setLocale } = usePreferences();
   const configuration = useSignInConfiguration();
   if (asksProvider && !configuration.isSuccess)
@@ -258,4 +258,4 @@ export function SignInPage() {
       <method.Page locale={locale} setLocale={setLocale} />
     </Suspense>
   );
-}
+};

@@ -7,7 +7,7 @@ export type StreamEvent = {
 };
 
 /** Takes the text of a stream piece by piece and returns the finished events. */
-export function eventParser(): (text: string) => StreamEvent[] {
+export const eventParser = (): ((text: string) => StreamEvent[]) => {
   let rest = "";
   let id: string | null = null;
   let event = "";
@@ -37,19 +37,19 @@ export function eventParser(): (text: string) => StreamEvent[] {
     }
     return events;
   };
-}
+};
 
-export function isEventStream(response: Response): boolean {
+export const isEventStream = (response: Response): boolean => {
   return (
     response.headers
       .get("content-type")
       ?.toLowerCase()
       .startsWith("text/event-stream") ?? false
   );
-}
+};
 
 /** The events of a response as they arrive, until the server ends it. */
-export async function* readEvents(
+export const readEvents = async function* (
   response: Response,
 ): AsyncGenerator<StreamEvent> {
   if (!response.body) return;
@@ -66,4 +66,4 @@ export async function* readEvents(
     // Leaving the loop early closes the connection.
     await reader.cancel().catch(() => {});
   }
-}
+};

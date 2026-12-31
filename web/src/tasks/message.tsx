@@ -40,7 +40,7 @@ const text = localized(
 );
 
 /** Who wrote a Message: a person, a Run, or Aidash itself. */
-export function useAuthorName(): (message: Message) => string {
+export const useAuthorName = (): ((message: Message) => string) => {
   const words = useCopy(taskWords);
   const { runName, personName } = useTask();
   return (message) => {
@@ -53,16 +53,16 @@ export function useAuthorName(): (message: Message) => string {
         return words.aidash;
     }
   };
-}
+};
 
 /** The versions something refers to, each opening in the viewer. */
-export function ArtifactLinks({
+export const ArtifactLinks = ({
   refs,
   className,
 }: {
   refs: readonly (ArtifactRef & { name?: string; note?: string })[];
   className?: string;
-}) {
+}) => {
   const { artifacts, showArtifact } = useTask();
   if (refs.length === 0) return null;
   return (
@@ -98,26 +98,26 @@ export function ArtifactLinks({
       })}
     </ul>
   );
-}
+};
 
 /** Somebody a Message is for, by name. */
-export function MentionPill({ name }: { name: string }) {
+export const MentionPill = ({ name }: { name: string }) => {
   return (
     <span className="inline-block max-w-full rounded bg-brand/15 px-1 font-medium text-brand">
       @{name}
     </span>
   );
-}
+};
 
 /** A person's words as they typed them, a Run's as the Markdown it writes. */
-export function MessageText({
+export const MessageText = ({
   message,
   nameOf,
 }: {
   message: Message;
   /** `null` for an id that stands for nobody known here. */
   nameOf: (id: string) => string | null;
-}) {
+}) => {
   const withPills = (text: string): ReactNode =>
     bodyParts(text, nameOf).map((part, index) =>
       "text" in part ? (
@@ -133,15 +133,15 @@ export function MessageText({
   ) : (
     <MarkdownText source={message.body} renderText={withPills} />
   );
-}
+};
 /** The same inside the page of its Task. */
-export function MessageBody({ message }: { message: Message }) {
+export const MessageBody = ({ message }: { message: Message }) => {
   const { mentionName } = useTask();
   return <MessageText message={message} nameOf={mentionName} />;
-}
+};
 
 /** Who said what kind of thing when, above a Message or a Board entry. */
-function MessageMeta({
+const MessageMeta = ({
   message,
   showKind = true,
   children,
@@ -149,7 +149,7 @@ function MessageMeta({
   message: Message;
   showKind?: boolean;
   children?: ReactNode;
-}) {
+}) => {
   const words = useCopy(taskWords);
   const { locale } = useI18n();
   const authorName = useAuthorName();
@@ -176,10 +176,10 @@ function MessageMeta({
       {children}
     </header>
   );
-}
+};
 
 /** What few people need for a Message, out of the way of the rest. */
-function MoreActions({ message }: { message: Message }) {
+const MoreActions = ({ message }: { message: Message }) => {
   const copy = useCopy(text);
   const { reviseGoal } = useTask();
   const authorName = useAuthorName();
@@ -212,66 +212,70 @@ function MoreActions({ message }: { message: Message }) {
       </PopoverContent>
     </Popover>
   );
-}
+};
 
 /** One Message of the conversation. */
-export const MessageItem = memo(function MessageItem({
-  message,
-  answered,
-  entry,
-  reply,
-}: {
-  message: Message;
-  /** The Message it replies to. */
-  answered?: Message;
-  /** What is true now about what it names, while the Board is in view. */
-  entry?: BoardEntry;
-  reply: (message: Message) => void;
-}) {
-  const copy = useCopy(text);
-  const { open, requester, mentionName } = useTask();
-  const authorName = useAuthorName();
-  return (
-    <article className="grid min-w-0 gap-2 border-b border-border px-4 py-3.5 last:border-b-0 md:px-6">
-      <MessageMeta message={message}>
-        {open && (
-          <span className="ml-auto flex gap-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-label={copy.replyTo(authorName(message))}
-              onClick={() => reply(message)}
-            >
-              <Reply aria-hidden />
-              <span className="max-sm:sr-only">{copy.reply}</span>
-            </Button>
-            {requester && message.author_kind !== "system" && (
-              <MoreActions message={message} />
-            )}
-          </span>
+export const MessageItem = memo(
+  ({
+    message,
+    answered,
+    entry,
+    reply,
+  }: {
+    message: Message;
+    /** The Message it replies to. */
+    answered?: Message;
+    /** What is true now about what it names, while the Board is in view. */
+    entry?: BoardEntry;
+    reply: (message: Message) => void;
+  }) => {
+    const copy = useCopy(text);
+    const { open, requester, mentionName } = useTask();
+    const authorName = useAuthorName();
+    return (
+      <article className="grid min-w-0 gap-2 border-b border-border px-4 py-3.5 last:border-b-0 md:px-6">
+        <MessageMeta message={message}>
+          {open && (
+            <span className="ml-auto flex gap-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label={copy.replyTo(authorName(message))}
+                onClick={() => reply(message)}
+              >
+                <Reply aria-hidden />
+                <span className="max-sm:sr-only">{copy.reply}</span>
+              </Button>
+              {requester && message.author_kind !== "system" && (
+                <MoreActions message={message} />
+              )}
+            </span>
+          )}
+        </MessageMeta>
+        {answered && (
+          <p className="truncate border-l-2 border-border-strong pl-2.5 text-xs text-muted-foreground">
+            {authorName(answered)}: {showMentions(answered.body, mentionName)}
+          </p>
         )}
-      </MessageMeta>
-      {answered && (
-        <p className="truncate border-l-2 border-border-strong pl-2.5 text-xs text-muted-foreground">
-          {authorName(answered)}: {showMentions(answered.body, mentionName)}
-        </p>
-      )}
-      {entry?.claim && <ClaimNow claim={entry.claim} />}
-      <MessageBody message={message} />
-      <ArtifactLinks
-        refs={
-          entry?.artifacts.map((artifact) => ({
-            ...artifact,
-            note: hasNewerVersion(artifact)
-              ? copy.newer(artifact.newest_version)
-              : undefined,
-          })) ?? message.artifact_refs
-        }
-      />
-      {entry && entry.replies > 0 && (
-        <p className="text-[11px] text-faint">{copy.replies(entry.replies)}</p>
-      )}
-    </article>
-  );
-});
+        {entry?.claim && <ClaimNow claim={entry.claim} />}
+        <MessageBody message={message} />
+        <ArtifactLinks
+          refs={
+            entry?.artifacts.map((artifact) => ({
+              ...artifact,
+              note: hasNewerVersion(artifact)
+                ? copy.newer(artifact.newest_version)
+                : undefined,
+            })) ?? message.artifact_refs
+          }
+        />
+        {entry && entry.replies > 0 && (
+          <p className="text-[11px] text-faint">
+            {copy.replies(entry.replies)}
+          </p>
+        )}
+      </article>
+    );
+  },
+);

@@ -19,9 +19,9 @@ export const providerLimitNote: Record<Locale, string> = {
  * `http://services.aidash.internal/<name>/`.
  */
 export const SERVICE_NAME = "[^\\s\\/?#]+";
-export function isServiceName(name: string): boolean {
+export const isServiceName = (name: string): boolean => {
   return new RegExp(`^${SERVICE_NAME}$`, "u").test(name);
-}
+};
 
 export const connectionTone: Record<Connection["state"], StatusTone> = {
   pending: "warning",
@@ -31,9 +31,9 @@ export const connectionTone: Record<Connection["state"], StatusTone> = {
 };
 
 /** The Connections a call can go through now. */
-export function workingConnections(all: Connection[]): Connection[] {
+export const workingConnections = (all: Connection[]): Connection[] => {
   return all.filter((connection) => connection.state === "active");
-}
+};
 
 type KnownModel = { slug: string; label: string };
 const gemini: KnownModel = { slug: "gemini-4-neon", label: "Gemini 4 Neon" };
@@ -47,12 +47,12 @@ const bestModels: Record<string, KnownModel> = {
   openrouter: { slug: "anthropic/claude-opus-5.6", label: "Claude Opus 5.6" },
 };
 /** The best model of a provider that Aidash knows, as a start for the form. */
-export function bestModelOf(provider: string): KnownModel | undefined {
+export const bestModelOf = (provider: string): KnownModel | undefined => {
   return bestModels[provider.toLowerCase()];
-}
+};
 
 /** One entry per line or comma; repeats and blanks fall away. */
-export function parseList(value: string): string[] {
+export const parseList = (value: string): string[] => {
   return [
     ...new Set(
       value
@@ -61,26 +61,26 @@ export function parseList(value: string): string[] {
         .filter(Boolean),
     ),
   ];
-}
+};
 /** A host name, optionally with a port; never a wildcard, scheme or path. */
-export function isDestination(value: string): boolean {
+export const isDestination = (value: string): boolean => {
   return /^(?=.{1,253}(:|$))[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:\d{1,5})?$/i.test(
     value,
   );
-}
+};
 
 /** Which Workspaces the form lets in, or `null` while it names none of them. */
-export function scopeOf(form: FormData): ConnectionScope | null {
+export const scopeOf = (form: FormData): ConnectionScope | null => {
   if (form.get("scope") !== "selected") return { kind: "all" };
   const workspace_ids = form.getAll("workspace").map(String);
   return workspace_ids.length > 0 ? { kind: "selected", workspace_ids } : null;
-}
+};
 type Limits = Required<ConnectionPatch>;
 /** What an administrator decides about a Connection besides its credential. */
-export function connectionLimits(
+export const connectionLimits = (
   form: FormData,
   workspace_scope: ConnectionScope,
-): Limits {
+): Limits => {
   const value = (name: string) => String(form.get(name) ?? "").trim();
   return {
     name: value("name"),
@@ -88,12 +88,12 @@ export function connectionLimits(
     operations: parseList(value("operations")),
     workspace_scope,
   };
-}
+};
 /** The form's values as a request; the credential is left out when empty. */
-export function newConnection(
+export const newConnection = (
   form: FormData,
   workspace_scope: ConnectionScope,
-): NewConnection {
+): NewConnection => {
   const value = (name: string) => String(form.get(name) ?? "").trim();
   const credential = value("credential");
   return {
@@ -101,9 +101,9 @@ export function newConnection(
     provider: value("provider"),
     ...(credential && { credential }),
   };
-}
+};
 /** The model that the form names, paid through `source`. */
-export function newModel(form: FormData, source: Model["source"]): NewModel {
+export const newModel = (form: FormData, source: Model["source"]): NewModel => {
   const value = (name: string) => String(form.get(name) ?? "").trim();
   return { label: value("label"), slug: value("slug"), source };
-}
+};

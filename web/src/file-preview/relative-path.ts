@@ -2,10 +2,10 @@
  * Resolves a Markdown image reference against the file that contains it. The
  * result is relative to the root, or null if the reference would leave it.
  */
-export function resolveRelativeFilePath(
+export const resolveRelativeFilePath = (
   fromPath: string,
   reference: string,
-): string | null {
+): string | null => {
   const trimmed = reference.trim();
   if (!trimmed) return null;
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return null;
@@ -30,12 +30,12 @@ export function resolveRelativeFilePath(
     segments.push(segment);
   }
   return segments.length > 0 ? segments.join("/") : null;
-}
+};
 
-function hasControlCharacter(value: string): boolean {
+const hasControlCharacter = (value: string): boolean => {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
     if (code < 0x20 || code === 0x7f) return true;
   }
   return false;
-}
+};

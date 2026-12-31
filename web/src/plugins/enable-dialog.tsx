@@ -39,13 +39,13 @@ const text = localized(
 );
 
 /** The one way a Plugin becomes usable: a person decides to keep this copy. */
-export function EnableDialog({
+export const EnableDialog = ({
   plugin,
   close,
 }: {
   plugin: Plugin;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -101,4 +101,4 @@ export function EnableDialog({
       </form>
     </Modal>
   );
-}
+};

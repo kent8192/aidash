@@ -147,10 +147,10 @@ export const memberOf = (
 ): Api.TenantMember => data.person({ identity_id, display_name, email, role });
 
 /** A Registry with one working Agent, or an empty one. */
-export function newRegistry(
+export const newRegistry = (
   members: Api.TenantMember[],
   given: Partial<Registry> = {},
-): Registry {
+): Registry => {
   return {
     members,
     connections: [data.connection(), data.modelConnection()],
@@ -166,11 +166,11 @@ export function newRegistry(
     billing: null,
     ...given,
   };
-}
+};
 export const emptyRegistry = (members: Api.TenantMember[]): Registry =>
   newRegistry(members, { connections: [], models: [], agents: [] });
 
-export function newShelf(given: Partial<Shelf> = {}): Shelf {
+export const newShelf = (given: Partial<Shelf> = {}): Shelf => {
   return {
     joined: [],
     pluginData: [],
@@ -198,7 +198,7 @@ export function newShelf(given: Partial<Shelf> = {}): Shelf {
     },
     ...given,
   };
-}
+};
 
 const ren = data.session({
   identity_id: data.member,
@@ -215,7 +215,7 @@ const mio = data.session({
   default_workspace_id: data.uuid(13),
 });
 /** Aki alone: a Personal Tenant with one Workspace, and nothing else. */
-export function personalWorld(): World {
+export const personalWorld = (): World => {
   const aki = data.session();
   return {
     session: aki,
@@ -264,9 +264,9 @@ export function personalWorld(): World {
     uploads: {},
     answered: new Map(),
   };
-}
+};
 /** The same person, who also owns "Kestrel Lab" and shares it with others. */
-export function newWorld(): World {
+export const newWorld = (): World => {
   const world = personalWorld();
   world.tenants.push(data.tenant());
   world.registries[data.sharedTenant] = newRegistry([
@@ -277,9 +277,9 @@ export function newWorld(): World {
   world.workspaces.push(data.workspace());
   world.shelves[data.sharedId] = newShelf();
   return world;
-}
+};
 /** Another person of the Lab opens the page, with their own Tenant beside it. */
-export function signInAs(world: World, identity: string): void {
+export const signInAs = (world: World, identity: string): void => {
   const person = world.people[identity];
   world.session = person;
   const { default_tenant_id: tenant, default_workspace_id: ws } = person;
@@ -299,4 +299,4 @@ export function signInAs(world: World, identity: string): void {
     data.workspace({ ...place, id: ws, tenant_id: tenant }),
   );
   world.shelves[ws] = newShelf();
-}
+};

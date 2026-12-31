@@ -49,7 +49,7 @@ const text = localized(
  * Says on every screen that the open Tenant's payment is in trouble, with the
  * way out: the payment page for an Owner, the name of one for others.
  */
-export function BillingNotice() {
+export const BillingNotice = () => {
   const copy = useCopy(text);
   const { tenant } = useTenant();
   const { data } = useQuery(billingQuery(tenant.id));
@@ -73,4 +73,4 @@ export function BillingNotice() {
       </div>
     </Notice>
   );
-}
+};

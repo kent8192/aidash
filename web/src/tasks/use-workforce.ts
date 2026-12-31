@@ -9,7 +9,7 @@ import { usesPersonalSignIn } from "../tenants/model";
 import { useWorkspace } from "../workspaces/context";
 
 /** Who can work here, and on what. */
-export function useWorkforce() {
+export const useWorkforce = () => {
   const client = useQueryClient();
   const { tenant } = useTenant();
   const { workspace } = useWorkspace();
@@ -46,4 +46,4 @@ export function useWorkforce() {
       };
     },
   };
-}
+};

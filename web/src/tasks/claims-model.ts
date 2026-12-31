@@ -15,7 +15,7 @@ type ClaimClock = {
   /** Progress cannot extend this lease, because it ends at the hard cap. */
   finalLease: boolean;
 };
-export function claimClock(lease: Lease, now: number): ClaimClock {
+export const claimClock = (lease: Lease, now: number): ClaimClock => {
   const cap = Date.parse(lease.hard_cap_at);
   const expiry = Math.min(Date.parse(lease.expires_at), cap);
   const held = !lease.released_at && now < expiry;
@@ -26,17 +26,17 @@ export function claimClock(lease: Lease, now: number): ClaimClock {
     capLeft: held ? Math.min(cap - now, HARD_CAP_MS) : 0,
     finalLease: expiry >= cap,
   };
-}
+};
 /**
  * Who is first in line at expiry. A waiting peer goes before the former
  * holder, who may take the work again only when nobody waits.
  */
-export function nextInLine(claim: WorkClaim): string | null {
+export const nextInLine = (claim: WorkClaim): string | null => {
   return claim.waiting_run_ids[0] ?? null;
-}
+};
 /** Claims somebody holds now, the one that lapses first at the top. */
-export function heldClaims(claims: WorkClaim[], now: number): WorkClaim[] {
+export const heldClaims = (claims: WorkClaim[], now: number): WorkClaim[] => {
   return claims
     .filter((claim) => claimClock(claim, now).held)
     .sort((left, right) => left.expires_at.localeCompare(right.expires_at));
-}
+};

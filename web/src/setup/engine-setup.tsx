@@ -98,7 +98,7 @@ type Way = AgentHarness | "renew" | "key";
  * Gets the first engine of a Tenant to work, right where one is missing. A
  * Shared Tenant takes no person's own sign-in, so only a key is left there.
  */
-export function EngineSetup({
+export const EngineSetup = ({
   repair = null,
   ready,
 }: {
@@ -106,7 +106,7 @@ export function EngineSetup({
   repair?: Repair | null;
   /** Runs once there is an engine to go on with. */
   ready: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const words = useCopy(signInCopy);
   const { tenant } = useTenant();
@@ -186,15 +186,15 @@ export function EngineSetup({
       )}
     </div>
   );
-}
+};
 
-function OwnSignIn({
+const OwnSignIn = ({
   harness,
   ready,
 }: {
   harness: AgentHarness;
   ready: () => void;
-}) {
+}) => {
   const { tenant } = useTenant();
   const profiles = useQuery(queries.profiles(tenant.id));
   return (
@@ -208,10 +208,10 @@ function OwnSignIn({
       )}
     </Loaded>
   );
-}
+};
 
 /** Goes on by itself after a new sign-in, and asks before it takes an old one. */
-function SignInStep({
+const SignInStep = ({
   harness,
   profile,
   ready,
@@ -219,7 +219,7 @@ function SignInStep({
   harness: AgentHarness;
   profile: ExternalAgentProfile | null;
   ready: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const name = harnessNames[harness];
   const active = profile?.state === "active";
@@ -242,16 +242,16 @@ function SignInStep({
       </div>
     );
   return <AgentSignIn harness={harness} profile={profile} />;
-}
+};
 
-export function KeyForm({
+export const KeyForm = ({
   ready,
   keyOnly = false,
 }: {
   ready: () => void;
   /** For the Configurator, which finds the best model of a maker by itself. */
   keyOnly?: boolean;
-}) {
+}) => {
   const copy = useCopy(text);
   const limitNote = useCopy(providerLimitNote);
   const client = useQueryClient();
@@ -376,4 +376,4 @@ export function KeyForm({
       </Hint>
     </div>
   );
-}
+};

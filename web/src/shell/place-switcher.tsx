@@ -26,17 +26,17 @@ import { shellCopy } from "./copy";
 import { usePlaces } from "./places";
 import { menuItem } from "./styles";
 
-function TenantIcon({ tenant }: { tenant: TenantSummary }) {
+const TenantIcon = ({ tenant }: { tenant: TenantSummary }) => {
   const Icon = tenant.kind === "personal" ? UserRound : Building2;
   return <Icon aria-hidden className="size-3.5 shrink-0" />;
-}
-export function WorkspaceIcon({ workspace }: { workspace: Workspace }) {
+};
+export const WorkspaceIcon = ({ workspace }: { workspace: Workspace }) => {
   const Icon = workspace.access_mode === "restricted" ? FolderLock : Folder;
   return <Icon aria-hidden className="size-3.5 shrink-0" />;
-}
+};
 
 /** Every Workspace of every Tenant, each under the name of its Tenant. */
-export function PlaceList({ onNavigate }: { onNavigate: () => void }) {
+export const PlaceList = ({ onNavigate }: { onNavigate: () => void }) => {
   const { tenants } = useTenant();
   const { places } = usePlaces();
   return (
@@ -56,9 +56,9 @@ export function PlaceList({ onNavigate }: { onNavigate: () => void }) {
       ))}
     </div>
   );
-}
+};
 
-function TenantPlaces({
+const TenantPlaces = ({
   tenant,
   named,
   workspaces,
@@ -69,7 +69,7 @@ function TenantPlaces({
   named: boolean;
   workspaces: Workspace[];
   onNavigate: () => void;
-}) {
+}) => {
   const copy = useCopy(shellCopy);
   const open = useTenant();
   const [creating, setCreating] = useState(false);
@@ -149,10 +149,10 @@ function TenantPlaces({
       )}
     </div>
   );
-}
+};
 
 /** Where the person is, and the way to every other Workspace. */
-export function PlaceSwitcher() {
+export const PlaceSwitcher = () => {
   const copy = useCopy(shellCopy);
   const { tenant, tenants, workspace } = useTenant();
   const [open, setOpen] = useState(false);
@@ -186,4 +186,4 @@ export function PlaceSwitcher() {
       </PopoverContent>
     </Popover>
   );
-}
+};

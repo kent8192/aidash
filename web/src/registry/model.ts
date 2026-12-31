@@ -45,10 +45,10 @@ export type RegistryEntry =
   | { kind: "plan"; id: typeof PLAN_ID; item: PlanConnectionStatus | null };
 
 /** What pays for Runs stands together, a person's own sign-ins included. */
-export function kindOf({ kind }: RegistryEntry): RegistryKind {
+export const kindOf = ({ kind }: RegistryEntry): RegistryKind => {
   return kind === "sign_in" || kind === "plan" ? "connections" : kind;
-}
-export function nameOf(entry: RegistryEntry): string {
+};
+export const nameOf = (entry: RegistryEntry): string => {
   switch (entry.kind) {
     case "agents":
     case "skills":
@@ -65,9 +65,9 @@ export function nameOf(entry: RegistryEntry): string {
     case "plan":
       return "ChatGPT Plan";
   }
-}
+};
 /** What else people look for it by. */
-function wordsOf(entry: RegistryEntry): (string | null)[] {
+const wordsOf = (entry: RegistryEntry): (string | null)[] => {
   switch (entry.kind) {
     case "agents": {
       const { description, engine } = entry.item;
@@ -92,16 +92,16 @@ function wordsOf(entry: RegistryEntry): (string | null)[] {
     case "plan":
       return ["OpenAI"];
   }
-}
+};
 
 /** The sign-ins that a person can use, or once stored, in their Personal Tenant. */
-export function personalEntries(
+export const personalEntries = (
   profiles: ExternalAgentProfile[],
   /** The External Agents that the deployment can run. */
   runnable: readonly AgentHarness[],
   /** `undefined` where the server offers no Plan at all. */
   plan: PlanConnectionStatus | null | undefined,
-): RegistryEntry[] {
+): RegistryEntry[] => {
   const signIns = harnesses.flatMap((harness): RegistryEntry[] => {
     const item = profiles.find((profile) => profile.harness === harness);
     return item || runnable.includes(harness)
@@ -111,17 +111,17 @@ export function personalEntries(
   return plan === undefined
     ? signIns
     : [...signIns, { kind: "plan", id: PLAN_ID, item: plan }];
-}
+};
 
 /**
  * Whether something keeps it from working until a person acts. What was never
  * set up, such as a sign-in that nobody asked for, is no such thing.
  */
-export function needsAttention(
+export const needsAttention = (
   entry: RegistryEntry,
   /** `undefined` while it is being read, when nobody can tell. */
   supply: EngineSupply | undefined,
-): boolean {
+): boolean => {
   switch (entry.kind) {
     case "agents":
       return !!supply && engineObstacle(entry.item.engine, supply) !== null;
@@ -151,7 +151,7 @@ export function needsAttention(
     case "scripts":
       return false;
   }
-}
+};
 
 const order: RegistryEntry["kind"][] = [
   "agents",
@@ -164,18 +164,18 @@ const order: RegistryEntry["kind"][] = [
   "models",
 ];
 /** Rows of the same kind together, each part by name. */
-function arrange(entries: RegistryEntry[]): RegistryEntry[] {
+const arrange = (entries: RegistryEntry[]): RegistryEntry[] => {
   return [...entries].sort(
     (left, right) =>
       order.indexOf(left.kind) - order.indexOf(right.kind) ||
       nameOf(left).localeCompare(nameOf(right)),
   );
-}
-export function findEntries(
+};
+export const findEntries = (
   entries: RegistryEntry[],
   query: string,
   kind?: RegistryKind,
-): RegistryEntry[] {
+): RegistryEntry[] => {
   const finds = matcher(query);
   return arrange(
     entries.filter(
@@ -184,7 +184,7 @@ export function findEntries(
         finds(nameOf(entry), ...wordsOf(entry)),
     ),
   );
-}
+};
 
 /** What the address of the Registry can name. */
 export type RegistrySearch = {
@@ -194,9 +194,9 @@ export type RegistrySearch = {
   /** The Tenant Configurator beside the screen: a session of it, or none. */
   configurator?: string;
 } & PluginSearch;
-export function registrySearch(
+export const registrySearch = (
   search: Record<string, unknown>,
-): RegistrySearch {
+): RegistrySearch => {
   const kind = registryKinds.find((known) => known === search.kind);
   return {
     ...(kind && { kind }),
@@ -205,4 +205,4 @@ export function registrySearch(
       search.configurator !== "" && { configurator: search.configurator }),
     ...pluginSearch(search),
   };
-}
+};

@@ -23,7 +23,7 @@ const text = localized(
 );
 
 /** For a Member: who can set up what is missing, and what to send them. */
-export function AskAdministrator() {
+export const AskAdministrator = () => {
   const copy = useCopy(text);
   const { tenant } = useTenant();
   const link = `${connectionOrigin()}/t/${tenant.id}/registry?kind=connections`;
@@ -38,4 +38,4 @@ export function AskAdministrator() {
       />
     </>
   );
-}
+};

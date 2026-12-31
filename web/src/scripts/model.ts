@@ -9,9 +9,9 @@ import { parseJson, prettyJson } from "../json.ts";
 export const SCRIPT_MAX_BYTES = 64 * 1024;
 
 /** Two versions of a Script are two programs, so its version belongs to it. */
-export function scriptLabel({ name, version }: Script): string {
+export const scriptLabel = ({ name, version }: Script): string => {
   return `${name} v${version}`;
-}
+};
 
 export const languageNames: Record<ScriptLanguage, string> = {
   python: "Python",
@@ -38,14 +38,17 @@ cat
 `,
 };
 /** Another language brings its own starter, unless the person wrote something. */
-export function sourceFor(language: ScriptLanguage, written: string): string {
+export const sourceFor = (
+  language: ScriptLanguage,
+  written: string,
+): string => {
   const untouched =
     written.trim() === "" || Object.values(starters).includes(written);
   return untouched ? starters[language] : written;
-}
-export function fitsSource(source: string): boolean {
+};
+export const fitsSource = (source: string): boolean => {
   return new TextEncoder().encode(source).length <= SCRIPT_MAX_BYTES;
-}
+};
 
 /** What the aidash module offers a Script that declares it. */
 export const scriptEffects = [
@@ -62,22 +65,22 @@ export const scriptEffects = [
 export type ScriptEffect = (typeof scriptEffects)[number];
 const CALLS = "external:";
 /** The effect that lets a Script call one Connection by its name. */
-export function callEffect(service: string): string {
+export const callEffect = (service: string): string => {
   return CALLS + service;
-}
-export function calledService(effect: string): string | null {
+};
+export const calledService = (effect: string): string | null => {
   return effect.startsWith(CALLS) ? effect.slice(CALLS.length) : null;
-}
+};
 /**
  * What a Script can say about a repeated call. One that writes is no read,
  * even when another Script does the writing.
  */
-export function replaysFor(effects: readonly string[]): ScriptReplay[] {
+export const replaysFor = (effects: readonly string[]): ScriptReplay[] => {
   const repeats: ScriptReplay[] = ["idempotent", "unsafe"];
   return effects.includes("records:write") || effects.includes("scripts:invoke")
     ? repeats
     : ["read_only", ...repeats];
-}
+};
 
 /** An example as its fields hold it. */
 export type ExampleDraft = {
@@ -88,7 +91,7 @@ export type ExampleDraft = {
   expected: string;
 };
 /** The fields of an example that a Script already has. */
-export function draftOf(example: ScriptExample): ExampleDraft {
+export const draftOf = (example: ScriptExample): ExampleDraft => {
   const { name } = example;
   const input = prettyJson(example.input);
   return "expected_error" in example
@@ -99,8 +102,8 @@ export function draftOf(example: ScriptExample): ExampleDraft {
         ends: "output",
         expected: prettyJson(example.expected_output),
       };
-}
-function exampleOf(draft: ExampleDraft): ScriptExample | undefined {
+};
+const exampleOf = (draft: ExampleDraft): ScriptExample | undefined => {
   const name = draft.name.trim();
   const input = parseJson(draft.input);
   if (!name || input === undefined) return undefined;
@@ -112,15 +115,15 @@ function exampleOf(draft: ExampleDraft): ScriptExample | undefined {
   return expected_output === undefined
     ? undefined
     : { name, input, expected_output };
-}
+};
 /** The examples to send, once there is one and every one of them is whole. */
-export function examplesOf(
+export const examplesOf = (
   drafts: ExampleDraft[],
-): ScriptExample[] | undefined {
+): ScriptExample[] | undefined => {
   const examples = drafts
     .map(exampleOf)
     .filter((example) => example !== undefined);
   return examples.length > 0 && examples.length === drafts.length
     ? examples
     : undefined;
-}
+};

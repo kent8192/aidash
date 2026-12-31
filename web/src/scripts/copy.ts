@@ -59,7 +59,7 @@ export const scriptWords = localized<Words>(
 );
 
 /** All that a Script may do; an effect without words of its own still shows. */
-export function effectsText(words: Words, effects: string[] = []): string {
+export const effectsText = (words: Words, effects: string[] = []): string => {
   const names = effects.map((effect) => {
     const connection = calledService(effect);
     return connection === null
@@ -67,4 +67,4 @@ export function effectsText(words: Words, effects: string[] = []): string {
       : words.calls(connection);
   });
   return names.join(" · ") || words.nothing;
-}
+};

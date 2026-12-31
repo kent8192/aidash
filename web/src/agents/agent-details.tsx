@@ -14,7 +14,7 @@ import { engineKindOf } from "./engine";
 import { useEngineName } from "./engine-mark";
 
 /** Everything about one Agent, the same whichever engine it runs on. */
-export function AgentDetails({ agent }: { agent: Agent }) {
+export const AgentDetails = ({ agent }: { agent: Agent }) => {
   const copy = useCopy(agentCopy);
   const engineName = useEngineName();
   const { tenant, administers } = useTenant();
@@ -84,4 +84,4 @@ export function AgentDetails({ agent }: { agent: Agent }) {
       {editing && <AgentDialog agent={agent} close={() => setEditing(false)} />}
     </>
   );
-}
+};

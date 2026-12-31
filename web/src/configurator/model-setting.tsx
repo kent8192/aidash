@@ -42,7 +42,7 @@ const text = localized(
 );
 
 /** What an administrator sets for the Configurator, where the operator does not pay. */
-export function ConfiguratorModelSection() {
+export const ConfiguratorModelSection = () => {
   const copy = useCopy(text);
   const { tenant } = useTenant();
   const status = useQuery(queries.configuratorStatus(tenant.id));
@@ -66,15 +66,15 @@ export function ConfiguratorModelSection() {
       </Loaded>
     </Section>
   );
-}
+};
 
-function ModelForm({
+const ModelForm = ({
   status: { deployment_model, tenant_model_id },
   models,
 }: {
   status: ConfiguratorStatus;
   models: Model[];
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -119,4 +119,4 @@ function ModelForm({
       />
     </form>
   );
-}
+};

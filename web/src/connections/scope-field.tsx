@@ -27,7 +27,7 @@ const text = localized(
 );
 
 /** Which Workspaces a Connection serves. `scopeOf` reads the answer. */
-export function ScopeField({ initial }: { initial?: ConnectionScope }) {
+export const ScopeField = ({ initial }: { initial?: ConnectionScope }) => {
   const copy = useCopy(text);
   const { tenant, workspaces } = useTenant();
   const [kind, setKind] = useState(initial?.kind ?? "all");
@@ -84,4 +84,4 @@ export function ScopeField({ initial }: { initial?: ConnectionScope }) {
       )}
     </Group>
   );
-}
+};

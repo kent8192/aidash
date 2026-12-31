@@ -85,7 +85,7 @@ const text = localized<{
   },
 );
 
-export function TasksPage() {
+export const TasksPage = () => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { new: creating } = useSearch({ from: "/signed-in/w/$ws/tasks" });
@@ -179,9 +179,9 @@ export function TasksPage() {
       )}
     </>
   );
-}
+};
 
-function TaskRow({ task, decisions }: { task: Task; decisions: number }) {
+const TaskRow = ({ task, decisions }: { task: Task; decisions: number }) => {
   const copy = useCopy(text);
   const words = useCopy(taskWords);
   const { locale } = useI18n();
@@ -225,4 +225,4 @@ function TaskRow({ task, decisions }: { task: Task; decisions: number }) {
       />
     </Link>
   );
-}
+};

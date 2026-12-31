@@ -8,12 +8,12 @@ import {
 import { answer, newWorld } from "../../web/tests/workspace-server.ts";
 
 /** One's own Workspace, and one in a Shared Tenant with a Task under way. */
-export function desktopWorld(sharedLabel = "Research") {
+export const desktopWorld = (sharedLabel = "Research") => {
   const world = newWorld();
   busyTask(world);
   world.workspaces.find(({ id }) => id === sharedId).label = sharedLabel;
   return world;
-}
+};
 
 const workspaceReads = [
   "members",
@@ -35,7 +35,7 @@ const taskReads = [
   "/artifacts",
 ];
 /** What the dashboard reads, by path, for a server that only replays it. */
-export function desktopScene() {
+export const desktopScene = () => {
   const world = desktopWorld();
   const paths = [
     "/api/session",
@@ -62,4 +62,4 @@ export function desktopScene() {
       return [url, JSON.parse(reply.body)];
     }),
   );
-}
+};

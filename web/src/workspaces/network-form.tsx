@@ -20,7 +20,7 @@ import {
 import { useWorkspaceUpdate } from "./use-update";
 
 /** Where sandboxed tools and agents may connect to. */
-export function NetworkForm() {
+export const NetworkForm = () => {
   const copy = useCopy(workspaceCopy);
   const { workspace } = useWorkspace();
   const update = useWorkspaceUpdate(workspace);
@@ -98,4 +98,4 @@ export function NetworkForm() {
       </Group>
     </form>
   );
-}
+};

@@ -16,7 +16,7 @@ type PaneProps = {
 };
 
 /** The live details of a Run for a view that does not follow the Task itself. */
-export function RunPane(props: PaneProps) {
+export const RunPane = (props: PaneProps) => {
   const { timeline, records } = useFeed();
   return (
     <DetailsPlace
@@ -33,13 +33,13 @@ export function RunPane(props: PaneProps) {
       )}
     </DetailsPlace>
   );
-}
+};
 
-function LiveDetails({
+const LiveDetails = ({
   records,
   picked,
   setPicked,
-}: PaneProps & { records: Records }) {
+}: PaneProps & { records: Records }) => {
   const story = useMemo(() => tell(records), [records]);
   const cast = useMemo(() => castOf(story), [story]);
   const words = useWords(story);
@@ -59,4 +59,4 @@ function LiveDetails({
       close={() => setPicked(null)}
     />
   );
-}
+};

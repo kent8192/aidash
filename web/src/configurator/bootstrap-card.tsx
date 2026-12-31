@@ -70,7 +70,7 @@ const text = localized(
 );
 
 /** Connects the first account that can pay for the Configurator, right where it is missing. */
-export function BootstrapCard() {
+export const BootstrapCard = () => {
   const copy = useCopy(text);
   const { tenant } = useTenant();
   const id = useId();
@@ -95,12 +95,12 @@ export function BootstrapCard() {
       )}
     </section>
   );
-}
+};
 
 type Way = "plan" | "key" | "openrouter";
 
 /** The ways in the order in which Aidash would ask the accounts to pay. */
-function AccountSetup() {
+const AccountSetup = () => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -176,7 +176,7 @@ function AccountSetup() {
       </Hint>
     </div>
   );
-}
+};
 
 const openRouter = providers.find(({ id }) => id === "openrouter")!;
 /** A Connection that waits for the person to agree at `url`. */
@@ -184,7 +184,7 @@ type Attempt = { id: string; url: string };
 const none: Attempt = { id: "", url: "" };
 
 /** Goes on by itself: the status of the Configurator is read again all the time. */
-function OpenRouterSignIn() {
+const OpenRouterSignIn = () => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -276,4 +276,4 @@ function OpenRouterSignIn() {
       {error && <Alert>{error.message}</Alert>}
     </div>
   );
-}
+};

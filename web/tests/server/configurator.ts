@@ -26,7 +26,7 @@ const accounts = [
   ["openrouter", "Claude Opus 5.6"],
 ] as const satisfies readonly (readonly [Api.ConfiguratorPayer, string])[];
 /** Everybody who could pay for an answer now, the first one first. */
-function engines({ registry, tenant }: InTenant): Api.ConfiguratorEngine[] {
+const engines = ({ registry, tenant }: InTenant): Api.ConfiguratorEngine[] => {
   const { lent, model_id, accepts_accounts } = registry.configurator;
   if (!accepts_accounts)
     return lent ? [{ label: lent, payer: "deployment" }] : [];
@@ -50,8 +50,8 @@ function engines({ registry, tenant }: InTenant): Api.ConfiguratorEngine[] {
         : [],
     ),
   ];
-}
-function status(open: InTenant): Api.ConfiguratorStatus {
+};
+const status = (open: InTenant): Api.ConfiguratorStatus => {
   const [engine = null] = engines(open);
   return {
     ready: engine !== null,
@@ -61,7 +61,7 @@ function status(open: InTenant): Api.ConfiguratorStatus {
     deployment_model: open.registry.configurator.lent,
     tenant_model_id: open.registry.configurator.model_id,
   };
-}
+};
 
 const openSession = (call: Call) =>
   found(
@@ -72,12 +72,12 @@ const openSession = (call: Call) =>
 type TurnEvent = { event: string; data: unknown };
 
 /** Plays one turn: what it does to the world, and what it tells meanwhile. */
-function play(
+const play = (
   world: World,
   open: Api.ConfiguratorSessionDetail,
   prompt: string,
   engine: Api.ConfiguratorEngine,
-): { events: TurnEvent[]; message: Api.ConfiguratorMessage } {
+): { events: TurnEvent[]; message: Api.ConfiguratorMessage } => {
   const events: TurnEvent[] = [];
   const message: Api.ConfiguratorMessage = {
     id: newId(world),
@@ -127,7 +127,7 @@ function play(
   }
   message.created_at = stamp(world);
   return { events: [...events, { event: "message", data: message }], message };
-}
+};
 
 export const configuratorRoutes: Routes = {
   [`GET ${configurator}/status`]: (call) => status(asAdministrator(call)),

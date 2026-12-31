@@ -20,12 +20,12 @@ type Panel = {
  * The Tenant Configurator beside the Registry, so that what it changes
  * shows there at once. Without the room for both it covers the screen.
  */
-export function ConfiguratorPanel(panel: Panel) {
+export const ConfiguratorPanel = (panel: Panel) => {
   const hasRoom = useMedia("(min-width: 1280px)");
   return hasRoom ? <Docked {...panel} /> : <Drawer {...panel} />;
-}
+};
 
-function Docked({ input, wanted, open, close }: Panel) {
+const Docked = ({ input, wanted, open, close }: Panel) => {
   const copy = useCopy(configuratorCopy);
   const { t } = useI18n();
   useEffect(() => input.current?.focus(), [input]);
@@ -66,9 +66,9 @@ function Docked({ input, wanted, open, close }: Panel) {
       />
     </aside>
   );
-}
+};
 
-function Drawer({ input, wanted, open, close }: Panel) {
+const Drawer = ({ input, wanted, open, close }: Panel) => {
   const copy = useCopy(configuratorCopy);
   const { t } = useI18n();
   const pathname = useRouterState({
@@ -114,4 +114,4 @@ function Drawer({ input, wanted, open, close }: Panel) {
       </SheetContent>
     </Sheet>
   );
-}
+};

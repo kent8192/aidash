@@ -47,7 +47,7 @@ const tones: Record<Trouble, StatusTone> = {
 };
 
 /** The plan that the open Tenant pays for. */
-export function UsagePanel() {
+export const UsagePanel = () => {
   const copy = useCopy(text);
   const { tenant } = useTenant();
   const billing = useQuery(billingQuery(tenant.id));
@@ -78,4 +78,4 @@ export function UsagePanel() {
       </Loaded>
     </Section>
   );
-}
+};

@@ -5,7 +5,7 @@ import { workspaceCopy } from "./copy";
 import { useWorkspaceUpdate } from "./use-update";
 
 /** Whether Aidash writes notes by itself. It stands beside those notes. */
-export function DreamingToggle() {
+export const DreamingToggle = () => {
   const copy = useCopy(workspaceCopy);
   const { workspace, administers } = useWorkspace();
   const update = useWorkspaceUpdate(workspace);
@@ -40,4 +40,4 @@ export function DreamingToggle() {
       )}
     </div>
   );
-}
+};

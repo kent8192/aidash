@@ -28,7 +28,7 @@ const sentBy = (request: Request): Sent => {
   };
 };
 /** Puts the page in front of `world`, in English unless a test chose. */
-export async function serveWorld(page: Page, world: World): Promise<void> {
+export const serveWorld = async (page: Page, world: World): Promise<void> => {
   await page.clock.install({ time: data.NOW });
   await page.addInitScript((csrf) => {
     document.cookie = `aidash-csrf=${csrf}`;
@@ -52,7 +52,7 @@ export async function serveWorld(page: Page, world: World): Promise<void> {
     }
     await route.fulfill(reply);
   });
-}
+};
 
 /** A streaming answer whose events reach the page when a test says so. */
 export type PacedAnswer = {
@@ -65,12 +65,12 @@ export type PacedAnswer = {
  * Answers the next streaming request to `path` over a real connection.
  * `route.fulfill` would hand over the whole answer at once.
  */
-async function paceAnswer(
+const paceAnswer = async (
   page: Page,
   world: World,
   server: Server,
   path: RegExp,
-): Promise<PacedAnswer> {
+): Promise<PacedAnswer> => {
   let frames: string[] = [];
   const connected = new Promise<ServerResponse>((resolve) =>
     server.once("request", (_request, response) => {
@@ -103,7 +103,7 @@ async function paceAnswer(
       (await connected).end(frames.splice(0).join(""));
     },
   };
-}
+};
 
 const worlds = {
   /** A Personal Tenant and a Shared one, each with a working Agent. */
@@ -175,6 +175,6 @@ export const sentTo = (world: World, route: string): unknown[] =>
     .map(({ body }) => body);
 
 /** Lets the page's own timers bring it up to date with the world. */
-export async function catchUp(page: Page): Promise<void> {
+export const catchUp = async (page: Page): Promise<void> => {
   await page.clock.runFor(11_000);
-}
+};

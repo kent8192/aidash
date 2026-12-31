@@ -12,16 +12,16 @@ import { AuthCard } from "./auth-card";
 import { shellCopy } from "./copy";
 
 /** Reading what is open to this person, before there is a frame to show it. */
-export function Opening({ query }: { query: UseQueryResult<unknown> }) {
+export const Opening = ({ query }: { query: UseQueryResult<unknown> }) => {
   return (
     <AuthCard title="Aidash">
       <Loaded query={query}>{() => <Loading />}</Loaded>
     </AuthCard>
   );
-}
+};
 
 /** Every Tenant and Workspace of this person, once both lists are here. */
-export function usePlaces() {
+export const usePlaces = () => {
   const tenants = useQuery(queries.tenants());
   const workspaces = useQuery(queries.workspaces());
   const places = useMemo(
@@ -38,10 +38,10 @@ export function usePlaces() {
     /** Right after someone joined, the lists they had are being replaced. */
     replacing: tenants.isFetching || workspaces.isFetching,
   };
-}
+};
 
 /** `/`: the Workspace of the last visit, or the person's own first one. */
-export function HomePage() {
+export const HomePage = () => {
   const copy = useCopy(shellCopy);
   const { session } = useSession();
   const { places, waiting } = usePlaces();
@@ -58,4 +58,4 @@ export function HomePage() {
       <Alert retry={() => void waiting.refetch()}>{copy.noWorkspace}</Alert>
     </AuthCard>
   );
-}
+};

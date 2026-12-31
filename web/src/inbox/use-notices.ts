@@ -9,7 +9,7 @@ import { keyOf, newItems, titleOf } from "./model";
  * Tells the person through their operating system what has begun to wait. Only
  * the desktop app can; a browser shows the count beside the Inbox.
  */
-export function useInboxNotices(inbox: InboxResponse | undefined): void {
+export const useInboxNotices = (inbox: InboxResponse | undefined): void => {
   const copy = useCopy(inboxCopy);
   const known = useRef<ReadonlySet<string> | null>(null);
   const tell = useEffectEvent(({ items, total }: InboxResponse) => {
@@ -29,4 +29,4 @@ export function useInboxNotices(inbox: InboxResponse | undefined): void {
   useEffect(() => {
     if (inbox && desktopAvailable()) tell(inbox);
   }, [inbox]);
-}
+};

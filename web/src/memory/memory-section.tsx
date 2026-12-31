@@ -84,7 +84,7 @@ const text = localized<{
 );
 
 /** The notes that Agents look up, and whether Aidash adds to them itself. */
-export function MemorySection() {
+export const MemorySection = () => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const [typed, setTyped] = useState("");
@@ -158,9 +158,9 @@ export function MemorySection() {
       )}
     </>
   );
-}
+};
 
-function NoteRow({
+const NoteRow = ({
   note,
   edit,
   remove,
@@ -168,7 +168,7 @@ function NoteRow({
   note: ShownNote;
   edit: () => void;
   remove: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { workspace } = useWorkspace();
@@ -224,9 +224,15 @@ function NoteRow({
       </div>
     </article>
   );
-}
+};
 
-function RemoveDialog({ note, close }: { note: ShownNote; close: () => void }) {
+const RemoveDialog = ({
+  note,
+  close,
+}: {
+  note: ShownNote;
+  close: () => void;
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();
@@ -251,4 +257,4 @@ function RemoveDialog({ note, close }: { note: ShownNote; close: () => void }) {
       <p>{copy.removeBody}</p>
     </ConfirmDialog>
   );
-}
+};

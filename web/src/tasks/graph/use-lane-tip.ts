@@ -20,7 +20,7 @@ import { last } from "./turns";
 import { workOf as nameOfWork, type Words } from "./words";
 
 /** What a line has to say about one of its moments. */
-export function useLaneTip(story: Story, words: Words, axis: Axis) {
+export const useLaneTip = (story: Story, words: Words, axis: Axis) => {
   const copy = useCopy(graphCopy);
   const task = useCopy(taskWords);
   const { locale } = useI18n();
@@ -114,4 +114,4 @@ export function useLaneTip(story: Story, words: Words, axis: Axis) {
       }
     }
   };
-}
+};

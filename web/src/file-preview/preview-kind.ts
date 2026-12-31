@@ -91,26 +91,26 @@ const extensionKinds: Record<string, FilePreviewKind> = {
   ...Object.fromEntries(textExtensions.map((name) => [name, "text" as const])),
 };
 
-export function normalizeMediaType(mediaType: string): string {
+export const normalizeMediaType = (mediaType: string): string => {
   return mediaType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-}
+};
 
 /** The lower-case extension without its dot, or an empty string. */
-export function fileExtension(fileName: string): string {
+export const fileExtension = (fileName: string): string => {
   const base = fileName.split(/[\\/]/).pop() ?? "";
   const dot = base.lastIndexOf(".");
   if (dot <= 0 || dot === base.length - 1) return "";
   return base.slice(dot + 1).toLowerCase();
-}
+};
 
-export function videoMediaType(fileName: string, mediaType: string): string {
+export const videoMediaType = (fileName: string, mediaType: string): string => {
   const normalized = normalizeMediaType(mediaType);
   if (normalized.startsWith("video/")) return normalized;
   if (normalized && normalized !== "application/octet-stream") return "";
   return videoExtensions[fileExtension(fileName)] ?? "";
-}
+};
 
-function kindForMediaType(mediaType: string): FilePreviewKind | null {
+const kindForMediaType = (mediaType: string): FilePreviewKind | null => {
   if (htmlMediaTypes.has(mediaType)) return "html";
   if (mediaType === "application/pdf") return "pdf";
   if (mediaType === "image/svg+xml") return "svg";
@@ -122,7 +122,7 @@ function kindForMediaType(mediaType: string): FilePreviewKind | null {
   if (jsonMediaTypes.has(mediaType)) return "json";
   if (mediaType === xlsxMediaType) return "xlsx";
   return null;
-}
+};
 
 /**
  * Chooses a renderer from the media type and, when the media type is generic
@@ -130,10 +130,10 @@ function kindForMediaType(mediaType: string): FilePreviewKind | null {
  * labelled `text/html` is never handed to the image renderer just because
  * its name ends in `.png`.
  */
-export function classifyFilePreview(
+export const classifyFilePreview = (
   fileName: string,
   mediaType: string,
-): FilePreviewKind {
+): FilePreviewKind => {
   const normalized = normalizeMediaType(mediaType);
   // Browsers take TypeScript for an MPEG transport stream, which none can play.
   if (normalized === "video/mp2t" && fileExtension(fileName) === "ts")
@@ -146,4 +146,4 @@ export function classifyFilePreview(
   if (textMediaTypes.has(normalized) || /\.env\.example$/i.test(fileName))
     return "text";
   return "unsupported";
-}
+};

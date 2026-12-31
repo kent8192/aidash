@@ -7,7 +7,7 @@ import { useCopy } from "../ui";
 import { workspaceCopy } from "./copy";
 
 /** Saves Workspace settings and shows the answer everywhere at once. */
-export function useWorkspaceUpdate(workspace: Workspace) {
+export const useWorkspaceUpdate = (workspace: Workspace) => {
   const copy = useCopy(workspaceCopy);
   const client = useQueryClient();
   return useMutation({
@@ -20,4 +20,4 @@ export function useWorkspaceUpdate(workspace: Workspace) {
       toast.success(copy.saved);
     },
   });
-}
+};

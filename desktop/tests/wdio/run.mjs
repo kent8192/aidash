@@ -36,7 +36,7 @@ let env;
 let failed = false;
 const pids = [];
 const launchIds = [];
-function run(command, args, environment) {
+const run = (command, args, environment) => {
   return new Promise((resolveRun, reject) => {
     const child = spawn(command, args, {
       cwd: desktop,
@@ -53,8 +53,8 @@ function run(command, args, environment) {
           ),
     );
   });
-}
-async function stopNative() {
+};
+const stopNative = async () => {
   let pid;
   try {
     pid = Number(await readFile(resolve(state, "pid"), "utf8"));
@@ -76,7 +76,7 @@ async function stopNative() {
   process.kill(pid, "SIGTERM");
   for (let attempt = 0; attempt < 50 && alive(); attempt++) await delay(100);
   if (alive()) process.kill(pid, "SIGKILL");
-}
+};
 try {
   await rm(artifacts, { recursive: true, force: true });
   await mkdir(artifacts, { recursive: true });

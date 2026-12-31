@@ -30,7 +30,7 @@ const text = localized<{ show: string; shapes: Record<Shape, string> }>(
 );
 
 /** What the Runs of the Task do, drawn over time or as a list. */
-export function ActivityView({
+export const ActivityView = ({
   roomy,
   pane,
 }: {
@@ -38,7 +38,7 @@ export function ActivityView({
   roomy: boolean;
   /** Where the details of a picked node go; `null` without room for them. */
   pane: HTMLElement | null;
-}) {
+}) => {
   const copy = useCopy(text);
   const [wanted, setWanted] = useState<Shape>("graph");
   const shape = roomy ? wanted : "runs";
@@ -86,13 +86,13 @@ export function ActivityView({
       )}
     </>
   );
-}
+};
 
 /**
  * What is picked, which stays so while someone goes from one view to the
  * other. The address names a picked Run, so that a link can open its history.
  */
-function usePicked() {
+const usePicked = () => {
   const { task } = useTask();
   const { run } = useSearch({ from: "/signed-in/w/$ws/tasks/$task" });
   const navigate = useNavigate({ from: "/w/$ws/tasks/$task" });
@@ -117,10 +117,10 @@ function usePicked() {
       });
   };
   return [picked, pick] as const;
-}
+};
 
 /** The way back to what a person has to answer, which is not shown here. */
-function WaitingStrip() {
+const WaitingStrip = () => {
   const { waiting } = useCopy(shellCopy);
   const navigate = useNavigate({ from: "/w/$ws/tasks/$task" });
   const { cards } = useAttention();
@@ -138,4 +138,4 @@ function WaitingStrip() {
       <ArrowRight aria-hidden className="size-3.5" />
     </button>
   );
-}
+};

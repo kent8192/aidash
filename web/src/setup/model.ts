@@ -44,10 +44,10 @@ export const providers = [
 ] as const satisfies readonly Provider[];
 export type ProviderId = (typeof providers)[number]["id"];
 /** A new Connection that pays for model calls at `provider`, everywhere. */
-export function inferenceConnection(
+export const inferenceConnection = (
   { id, name, host }: Provider,
   others: readonly { name: string }[],
-): NewConnection {
+): NewConnection => {
   return {
     name: freeName(name, others),
     provider: id,
@@ -55,15 +55,15 @@ export function inferenceConnection(
     operations: ["inference"],
     workspace_scope: { kind: "all" },
   };
-}
+};
 /**
  * A Connection like the one that `inferenceConnection` makes, which only lacks
  * a credential that works. Another beside it would leave it broken.
  */
-export function renewable(
+export const renewable = (
   { id, host }: Provider,
   connections: readonly Connection[],
-): Connection | undefined {
+): Connection | undefined => {
   return connections.find(
     ({ provider, state, destinations, operations, workspace_scope }) =>
       provider.toLowerCase() === id &&
@@ -73,38 +73,41 @@ export function renewable(
       operations.includes("inference") &&
       workspace_scope.kind === "all",
   );
-}
+};
 
 /**
  * Whether a provider can send the browser back here after a sign-in. It takes
  * no plain address but `localhost`.
  */
-export function takesReturns({
+export const takesReturns = ({
   protocol,
   hostname,
-}: Pick<Location, "protocol" | "hostname">): boolean {
+}: Pick<Location, "protocol" | "hostname">): boolean => {
   return protocol === "https:" || hostname === "localhost";
-}
+};
 
 /** `base`, or the first numbered name after it that none of the others has. */
-export function freeName(
+export const freeName = (
   base: string,
   others: readonly { name: string }[],
   join = "-",
-): string {
+): string => {
   const taken = new Set(others.map(({ name }) => name.toLowerCase()));
   let name = base;
   for (let next = 2; taken.has(name.toLowerCase()); next += 1)
     name = `${base}${join}${next}`;
   return name;
-}
+};
 
 /** What worked before and only needs its sign-in or its credential again. */
 export type Repair =
   | { kind: "sign_in"; harness: AgentHarness }
   | { kind: "credential"; connection: Connection };
 /** The shortest way to get one of these Agents to work, if there is any. */
-export function repairOf(agents: Agent[], supply: EngineSupply): Repair | null {
+export const repairOf = (
+  agents: Agent[],
+  supply: EngineSupply,
+): Repair | null => {
   const repair = (engine: AgentEngine): Repair | null => {
     switch (engineObstacle(engine, supply)) {
       case "sign_in":
@@ -125,4 +128,4 @@ export function repairOf(agents: Agent[], supply: EngineSupply): Repair | null {
     if (found) return found;
   }
   return null;
-}
+};

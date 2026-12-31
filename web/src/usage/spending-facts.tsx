@@ -10,7 +10,7 @@ const text = localized(
 );
 
 /** What calls cost together, and the calls that no amount stands for. */
-export function SpendingFacts({ spending }: { spending: Spending }) {
+export const SpendingFacts = ({ spending }: { spending: Spending }) => {
   const copy = useCopy(text);
   const words = useCopy(costWords);
   const { locale } = useI18n();
@@ -30,4 +30,4 @@ export function SpendingFacts({ spending }: { spending: Spending }) {
     [copy.output, formatCount(spending.output_tokens, locale), true],
   );
   return <Facts items={facts} />;
-}
+};

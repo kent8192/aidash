@@ -7,7 +7,7 @@ import { workspaceCopy } from "./copy";
 const modes = ["open", "restricted"] as const satisfies WorkspaceAccess[];
 
 /** Who can open a Workspace of a Shared Tenant, with what that means. */
-export function AccessField({
+export const AccessField = ({
   value,
   disabled = false,
   onChange,
@@ -15,7 +15,7 @@ export function AccessField({
   value: WorkspaceAccess;
   disabled?: boolean;
   onChange: (value: WorkspaceAccess) => void;
-}) {
+}) => {
   const copy = useCopy(workspaceCopy);
   const meaning = { open: copy.openBody, restricted: copy.restrictedBody };
   return (
@@ -36,4 +36,4 @@ export function AccessField({
       </div>
     </Group>
   );
-}
+};

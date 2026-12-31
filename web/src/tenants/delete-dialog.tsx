@@ -6,13 +6,13 @@ import { tenantCopy } from "./copy";
 import { useTenantExit } from "./use-exit";
 
 /** Deletes a Shared Tenant once its Owner typed out its name. */
-export function DeleteTenantDialog({
+export const DeleteTenantDialog = ({
   tenant,
   close,
 }: {
   tenant: { id: string; label: string };
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(tenantCopy);
   const exit = useTenantExit();
   const remove = useMutation({
@@ -32,4 +32,4 @@ export function DeleteTenantDialog({
       <p>{copy.deleteBody}</p>
     </ConfirmDialog>
   );
-}
+};

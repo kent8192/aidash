@@ -16,12 +16,12 @@ type Notice = "failed" | "refused" | "expired";
  * it. `null` when the app could not open the browser or listen, whatever the
  * reason: the person can still bring the address by hand.
  */
-async function relayed(
+const relayed = async (
   id: string,
   harness: AgentHarness,
   url: string,
   signal: AbortSignal,
-): Promise<string | null> {
+): Promise<string | null> => {
   const cancel = () =>
     void desktop.externalAgentSignInCancel(id).catch(() => {});
   signal.addEventListener("abort", cancel, { once: true });
@@ -32,19 +32,19 @@ async function relayed(
   } finally {
     signal.removeEventListener("abort", cancel);
   }
-}
+};
 
 /**
  * Signs a person in to an External Agent with their own account. The vendor
  * sends the browser to a port of this computer, where only the desktop app can
  * listen; everywhere else the person pastes the address.
  */
-export function useAgentSignIn(
+export const useAgentSignIn = (
   tenant: string,
   harness: AgentHarness,
   /** Runs when the stored sign-in may be another one than before. */
   changed: (profile: ExternalAgentProfile) => void,
-) {
+) => {
   const [flow, setFlow] = useState<Flow>({ step: "idle" });
   const [notice, setNotice] = useState<Notice | null>(null);
   const attempt = useRef<AbortController | null>(null);
@@ -135,4 +135,4 @@ export function useAgentSignIn(
       }
     },
   };
-}
+};

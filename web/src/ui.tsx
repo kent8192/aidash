@@ -20,28 +20,28 @@ export type Locale = "en-US" | "ja-JP";
 export const LocaleContext = createContext<Locale>("ja-JP");
 export type CopyKey = keyof typeof en;
 /** Shared copy by key; a screen's own words live in its `localized` copy. */
-export function useI18n() {
+export const useI18n = () => {
   const locale = useContext(LocaleContext);
   const dictionary: Record<CopyKey, string> = locale === "ja-JP" ? ja : en;
   const t = (key: CopyKey) => dictionary[key];
   return { locale, t };
-}
+};
 /** One screen's copy; a key that only one language has does not compile. */
-export function localized<T>(english: T, japanese: NoInfer<T>) {
+export const localized = <T,>(english: T, japanese: NoInfer<T>) => {
   return { "en-US": english, "ja-JP": japanese } satisfies Record<Locale, T>;
-}
-export function useCopy<T>(copy: Record<Locale, T>): T {
+};
+export const useCopy = <T,>(copy: Record<Locale, T>): T => {
   return copy[useContext(LocaleContext)];
-}
+};
 export type StatusTone = "brand" | "success" | "warning" | "danger" | "neutral";
-export function JsonView({ value }: { value: unknown }) {
+export const JsonView = ({ value }: { value: unknown }) => {
   return (
     <pre className="max-h-96 overflow-auto rounded-md border border-border bg-background p-3 font-mono text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere] whitespace-pre-wrap">
       {typeof value === "string" ? value : JSON.stringify(value, null, 2)}
     </pre>
   );
-}
-export function Field({
+};
+export const Field = ({
   label,
   hint,
   className,
@@ -52,7 +52,7 @@ export function Field({
   hint?: ReactNode;
   className?: string;
   children: ReactElement<{ id?: string; "aria-describedby"?: string }>;
-}) {
+}) => {
   const generatedId = useId();
   const id = children.props.id ?? generatedId;
   const hintId = `${id}-hint`;
@@ -75,8 +75,8 @@ export function Field({
       )}
     </div>
   );
-}
-export function Modal({
+};
+export const Modal = ({
   title,
   children,
   close,
@@ -89,7 +89,7 @@ export function Modal({
   wide?: boolean;
   /** Gets the focus instead of the first thing that can. */
   initialFocus?: RefObject<HTMLElement | null>;
-}) {
+}) => {
   const { t } = useI18n();
   return (
     <Dialog
@@ -120,4 +120,4 @@ export function Modal({
       </DialogContent>
     </Dialog>
   );
-}
+};

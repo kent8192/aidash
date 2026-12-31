@@ -84,7 +84,7 @@ type Kind = NewPluginSource["kind"];
 const kinds: readonly Kind[] = ["github", "marketplace", "artifact"];
 
 /** Pins one exact copy from any source, so that it can be tested. */
-export function AddPluginDialog({
+export const AddPluginDialog = ({
   from,
   added,
   close,
@@ -93,7 +93,7 @@ export function AddPluginDialog({
   from: PluginSearch;
   added: (plugin: Plugin) => void;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { tenant, workspace } = useTenant();
@@ -235,7 +235,7 @@ export function AddPluginDialog({
       </form>
     </Modal>
   );
-}
+};
 
 type ChosenVersion = {
   artifact: string;
@@ -243,7 +243,7 @@ type ChosenVersion = {
   chooseArtifact: (id: string, newest: number) => void;
   chooseVersion: (version: number) => void;
 };
-function ArtifactFields({
+const ArtifactFields = ({
   ws,
   task,
   chooseWorkspace,
@@ -254,7 +254,7 @@ function ArtifactFields({
   task: string;
   chooseWorkspace: (id: string) => void;
   chooseTask: (id: string) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const { workspaces } = useTenant();
   // What is not open to this person cannot be read, or copied, either.
@@ -308,15 +308,15 @@ function ArtifactFields({
       )}
     </>
   );
-}
+};
 
-function FolderFields({
+const FolderFields = ({
   artifacts,
   artifact,
   version,
   chooseArtifact,
   chooseVersion,
-}: ChosenVersion & { artifacts: Artifact[] }) {
+}: ChosenVersion & { artifacts: Artifact[] }) => {
   const copy = useCopy(text);
   const folders = groupArtifacts(
     artifacts.filter((entry) => entry.files_manifest !== null),
@@ -363,4 +363,4 @@ function FolderFields({
       </Field>
     </div>
   );
-}
+};

@@ -7,7 +7,7 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
 /** A read as its loading line, its error with a retry, or its data. */
-export function Loaded<T>({
+export const Loaded = <T,>({
   query,
   waiting = <Loading />,
   describe = (reason) => reason,
@@ -19,7 +19,7 @@ export function Loaded<T>({
   /** Puts the error into words that say which read it was. */
   describe?: (reason: string) => string;
   children: (data: T) => ReactNode;
-}) {
+}) => {
   const { data, error, errorUpdateCount } = query;
   // Open screens read again by themselves, and each new read drops the error of
   // the last one. It stays here so that the message does not come and go, until
@@ -40,10 +40,10 @@ export function Loaded<T>({
       </Alert>
     );
   return waiting;
-}
+};
 
 /** The end of a form: what went wrong, then cancel and submit. */
-export function FormFooter({
+export const FormFooter = ({
   error,
   label,
   pending = false,
@@ -60,7 +60,7 @@ export function FormFooter({
   cancel?: () => void;
   /** Another way out, beside the button that submits. */
   children?: ReactNode;
-}) {
+}) => {
   const { t } = useI18n();
   return (
     <>
@@ -82,24 +82,24 @@ export function FormFooter({
       </div>
     </>
   );
-}
+};
 
 /**
  * Submits without leaving the page. In React an event of a dialog also reaches
  * the form that opened it, and that form must not be sent along with it.
  */
-export function onSubmit(
+export const onSubmit = (
   run: (values: FormData, form: HTMLFormElement) => void,
-) {
+) => {
   return (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     event.stopPropagation();
     run(new FormData(event.currentTarget), event.currentTarget);
   };
-}
+};
 
 /** Asks before an action that cannot simply be undone. */
-export function ConfirmDialog({
+export const ConfirmDialog = ({
   title,
   children,
   label,
@@ -121,7 +121,7 @@ export function ConfirmDialog({
   error: unknown;
   confirm: () => void;
   close: () => void;
-}) {
+}) => {
   const [text, setText] = useState("");
   return (
     <Modal title={title} close={close}>
@@ -149,4 +149,4 @@ export function ConfirmDialog({
       </form>
     </Modal>
   );
-}
+};

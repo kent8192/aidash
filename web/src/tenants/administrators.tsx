@@ -14,11 +14,11 @@ const text = localized(
 );
 
 /** Names whom to ask, for those who cannot do something themselves. */
-export function Administrators({
+export const Administrators = ({
   children,
 }: {
   children: (names: string) => ReactNode;
-}) {
+}) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { tenant } = useTenant();
@@ -36,4 +36,4 @@ export function Administrators({
       }
     </Loaded>
   );
-}
+};

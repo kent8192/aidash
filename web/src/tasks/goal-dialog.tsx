@@ -34,14 +34,14 @@ const text = localized(
 );
 
 /** The Requester's explicit approval of a new Goal revision. */
-export function GoalDialog({
+export const GoalDialog = ({
   draft,
   close,
 }: {
   /** What someone proposed in the conversation. */
   draft?: string;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();
@@ -86,4 +86,4 @@ export function GoalDialog({
       </form>
     </Modal>
   );
-}
+};

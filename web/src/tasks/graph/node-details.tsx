@@ -35,10 +35,10 @@ import type {
 import { addUsed, usedAt } from "./turns";
 
 /** What there is to know about one node of the graph. */
-export function NodeDetails({
+export const NodeDetails = ({
   node,
   ...props
-}: DetailsProps & { node: StoryNode }) {
+}: DetailsProps & { node: StoryNode }) => {
   switch (node.kind) {
     case "task":
       return <TaskDetails {...props} />;
@@ -57,9 +57,9 @@ export function NodeDetails({
     case "consent":
       return <ConsentDetails node={node} {...props} />;
   }
-}
+};
 
-function TaskDetails({ story, words, at, pick }: DetailsProps) {
+const TaskDetails = ({ story, words, at, pick }: DetailsProps) => {
   const copy = useCopy(detailsCopy);
   const graph = useCopy(graphCopy);
   const usedFacts = useUsedFacts();
@@ -117,14 +117,14 @@ function TaskDetails({ story, words, at, pick }: DetailsProps) {
       </InspectorSection>
     </>
   );
-}
+};
 
-function ClaimDetails({
+const ClaimDetails = ({
   node,
   words,
   at,
   pick,
-}: DetailsProps & { node: ClaimNode }) {
+}: DetailsProps & { node: ClaimNode }) => {
   const copy = useCopy(detailsCopy);
   const graph = useCopy(graphCopy);
   const { runName } = useTask();
@@ -185,13 +185,13 @@ function ClaimDetails({
       )}
     </>
   );
-}
+};
 
-function ArtifactDetails({
+const ArtifactDetails = ({
   node,
   at,
   pick,
-}: DetailsProps & { node: ArtifactNode }) {
+}: DetailsProps & { node: ArtifactNode }) => {
   const copy = useCopy(detailsCopy);
   const { locale } = useI18n();
   const { runName } = useTask();
@@ -221,13 +221,13 @@ function ArtifactDetails({
       />
     </InspectorSection>
   );
-}
+};
 
-function CandidateDetails({
+const CandidateDetails = ({
   node,
   at,
   pick,
-}: DetailsProps & { node: CandidateNode }) {
+}: DetailsProps & { node: CandidateNode }) => {
   const copy = useCopy(detailsCopy);
   const { runName } = useTask();
   const { candidate, judgments } = node;
@@ -266,10 +266,10 @@ function CandidateDetails({
       <JudgmentRecords judgments={started} />
     </InspectorSection>
   );
-}
+};
 
 /** The way to the card where a person settles what still waits. */
-function AnswerLink({ id }: { id: string }) {
+const AnswerLink = ({ id }: { id: string }) => {
   const copy = useCopy(detailsCopy);
   const { workspace } = useWorkspace();
   const { task } = useTask();
@@ -285,9 +285,12 @@ function AnswerLink({ id }: { id: string }) {
       {copy.goAnswer}
     </Link>
   );
-}
+};
 
-function QuestionDetails({ node, at }: DetailsProps & { node: QuestionNode }) {
+const QuestionDetails = ({
+  node,
+  at,
+}: DetailsProps & { node: QuestionNode }) => {
   const copy = useCopy(detailsCopy);
   const { id, text, reason, answer } = node;
   const pending = isPending(node, at);
@@ -311,9 +314,9 @@ function QuestionDetails({ node, at }: DetailsProps & { node: QuestionNode }) {
       )}
     </>
   );
-}
+};
 
-function ConsentDetails({ node, at }: DetailsProps & { node: ConsentNode }) {
+const ConsentDetails = ({ node, at }: DetailsProps & { node: ConsentNode }) => {
   const graph = useCopy(graphCopy);
   const approval = node.approvals[node.approvals.length - 1];
   return (
@@ -323,4 +326,4 @@ function ConsentDetails({ node, at }: DetailsProps & { node: ConsentNode }) {
       {isPending(node, at) && <AnswerLink id={approval.id} />}
     </InspectorSection>
   );
-}
+};

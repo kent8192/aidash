@@ -521,6 +521,169 @@ test("a dozen Runs and more each have a square of their own", async ({
   await expect(runs).toHaveCount(15);
 });
 
+for (const [language, copy] of Object.entries({
+  en: {
+    locale: "en-US",
+    graph: "Task activity graph",
+    lanes: "Execution timeline",
+    agents: /^Agents \(/,
+    showAs: "Show as",
+    runs: "Runs",
+    between: "Participating (next turn)",
+    retired: "Retired (exited Task)",
+  },
+  ja: {
+    locale: "ja-JP",
+    graph: "タスクアクティビティグラフ",
+    lanes: "実行タイムライン",
+    agents: /^エージェント一覧/,
+    showAs: null,
+    runs: null,
+    between: "参加中・次ターン待機",
+    retired: "離脱済み（参加終了）",
+  },
+}))
+  test(`a Run between turns is told apart from one that left (${language})`, async ({
+    page,
+    world,
+  }) => {
+    world.shelves[sharedId].tasks.push(
+      detail({ runs: [run(), run({ id: secondRun, phase: "retired" })] }),
+    );
+    await page.addInitScript(
+      (locale) => localStorage.setItem("aidash-locale", locale),
+      copy.locale,
+    );
+    await page.goto(address);
+    const picture = page.getByRole("group", { name: copy.graph });
+    const here = picture.getByRole("button", {
+      name: `Reader 1, ${copy.between}`,
+      exact: true,
+    });
+    const gone = picture.getByRole("button", {
+      name: `Reader 2, ${copy.retired}`,
+      exact: true,
+    });
+    await expect(here).toHaveCSS("opacity", "1");
+    await expect(here.locator(".badge")).toBeHidden();
+    await expect(gone).toHaveCSS("opacity", "0.5");
+    await expect(gone.locator(".badge.is-exit")).toBeVisible();
+    await expect(gone.locator(".shape")).toHaveCSS(
+      "stroke-dasharray",
+      "3px, 3px",
+    );
+
+    const lanes = page.getByRole("group", { name: copy.lanes });
+    const lane = (name: string) =>
+      lanes.getByRole("button", { name, exact: true });
+    const agents = lanes.getByRole("button", { name: copy.agents });
+    if ((await agents.getAttribute("aria-expanded")) === "false")
+      await agents.click();
+    await expect(lane("Reader 1")).toHaveCSS("opacity", "1");
+    await expect(lane("Reader 1").locator(".bg-brand-mark")).toBeVisible();
+    await expect(lane("Reader 2")).toHaveCSS("opacity", "0.55");
+    await expect(lane("Reader 2").locator(".bg-brand-mark")).toHaveCount(0);
+
+    // The sign stays when the picture steps back behind something else.
+    await here.press("Enter");
+    await expect(details(page)).toContainText(copy.between);
+    await expect(gone.locator(".badge.is-exit")).toBeVisible();
+    await gone.press("Enter");
+    await expect(details(page)).toContainText(copy.retired);
+
+    if (!copy.showAs) return;
+    await showRuns(page);
+    const card = (name: string) =>
+      page.getByRole("article").filter({ hasText: name });
+    await expect(card("Reader 2")).toContainText(copy.retired);
+    await expect(card("Reader 2")).toHaveCSS("border-style", "dashed");
+    await expect(card("Reader 1")).toHaveCSS("border-style", "solid");
+  });
+
+for (const [language, copy] of Object.entries({
+  en: {
+    locale: "en-US",
+    graph: "Task activity graph",
+    slider: "Timeline position",
+    data: "Data files (4), part-3.json, part-2.json +2 more",
+    doc: "Documents (2), note-1.md, note-0.md",
+    title: "Data files (4)",
+    earlier: "Data files (3), part-2.json, part-1.json +1 more",
+  },
+  ja: {
+    locale: "ja-JP",
+    graph: "タスクアクティビティグラフ",
+    slider: "タイムライン位置",
+    data: "データ（4 件）, part-3.json, part-2.json ほか2件",
+    doc: "ドキュメント（2 件）, note-1.md, note-0.md",
+    title: "データ（4 件）",
+    earlier: "データ（3 件）, part-2.json, part-1.json ほか1件",
+  },
+}))
+  test(`Artifacts stand on a stack for each kind (${language})`, async ({
+    page,
+    world,
+  }) => {
+    const shelf = busyTask(world);
+    const names = [
+      ...[0, 1].map((index) => `notes/note-${index}.md`),
+      ...[0, 1, 2, 3].map((index) => `out/part-${index}.json`),
+      ...[0, 1, 2, 3, 4, 5].map((index) => `page-${index}.md`),
+    ];
+    shelf.artifacts.push(
+      ...names.map((name, index) =>
+        artifact({
+          id: uuid(800 + index),
+          name,
+          size_bytes: 1000 * (index + 1),
+          created_at: minutes(-40 + 2 * index),
+        }),
+      ),
+    );
+    await page.addInitScript(
+      (locale) => localStorage.setItem("aidash-locale", locale),
+      copy.locale,
+    );
+    await page.goto(address);
+    const picture = page.getByRole("group", { name: copy.graph });
+    const stack = (name: string) =>
+      picture.getByRole("button", { name, exact: true });
+    await expect(stack(copy.data)).toBeVisible();
+    await expect(stack(copy.doc)).toBeVisible();
+    await expect(stack(copy.data).locator(".number")).toHaveText("×4");
+    await expect(stack(copy.data).locator(".name")).toHaveText(copy.title);
+    await expect(stack(copy.data).locator("circle")).toHaveCount(0);
+
+    await stack(copy.data).press("Enter");
+    const pane = details(page);
+    await expect(
+      pane.getByRole("heading", { name: copy.title, exact: true }),
+    ).toBeVisible();
+    const rows = pane.getByRole("button", { name: /^out\/part-\d\.json/ });
+    await expect(rows).toHaveText([
+      /^out\/part-3\.json\s*v1, 6\s*kB$/i,
+      /^out\/part-2\.json\s*v1, 5\s*kB$/i,
+      /^out\/part-1\.json\s*v1, 4\s*kB$/i,
+      /^out\/part-0\.json\s*v1, 3\s*kB$/i,
+    ]);
+
+    // At an earlier moment the stack holds only what was there.
+    const slider = page.getByRole("slider", { name: copy.slider });
+    const [least, most] = await Promise.all(
+      ["min", "max"].map(async (end) => Number(await slider.getAttribute(end))),
+    );
+    for (let at = most; at > least; at -= (most - least) / 100) {
+      await slider.fill(String(Math.round(at)));
+      if ((await stack(copy.earlier).count()) > 0) break;
+    }
+    await expect(stack(copy.earlier).locator(".number")).toHaveText("×3");
+
+    await rows.first().click();
+    await expect(
+      pane.getByRole("heading", { name: "out/part-2.json", exact: true }),
+    ).toBeVisible();
+  });
+
 test("hundreds of Runs stand together by Agent", async ({ page, world }) => {
   crowdedTask(world);
   await page.goto(address);

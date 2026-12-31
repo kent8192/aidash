@@ -38,11 +38,11 @@ const ja =
     doing: joined(object ?? nothing, doing),
   });
 /** Japanese leaves a gap after a word in Latin letters. */
-function joined(object: string, rest: string): string {
+const joined = (object: string, rest: string): string => {
   return /[\u0021-\u024f”…−–]$/.test(object)
     ? `${object} ${rest}`
     : object + rest;
-}
+};
 
 type Entry = { weight: Weight } & Record<Locale, Phrase>;
 const main = (english: Phrase, japanese: Phrase): Entry => ({
@@ -228,6 +228,40 @@ type Parts = {
   exit: (code: number) => string;
   notices: Record<string, string>;
 };
+/** `Run tests` becomes `Ran tests`; anything less plain is quoted. */
+const purposeInEnglish = (purpose: string): Said => {
+  const [, word, rest] = /^([a-z]+)( .+?)\.?$/i.exec(purpose) ?? [];
+  const verb = word?.toLowerCase();
+  if (
+    verb &&
+    Object.hasOwn(verbs, verb) &&
+    // A second verb would keep its form.
+    !/;|, | and | then /.test(rest)
+  ) {
+    const [done, doing] = verbs[verb];
+    return { done: done + rest, doing: doing + rest };
+  }
+  return { done: `Ran “${purpose}”`, doing: `Running “${purpose}”` };
+};
+
+/** `テストを実行する` and `テストを実行` become `テストを実行した`. */
+const purposeInJapanese = (purpose: string): Said => {
+  const plain = purpose.replace(/[。.]+$/, "");
+  const stem = plain.replace(/(?:しました|します|した|する|中)$/, "");
+  const isNoun = /[\p{sc=Han}\p{sc=Katakana}ー]$/u.test(stem);
+  if (isNoun && (stem !== plain || /[をにへ]/.test(stem)))
+    return { done: `${stem}した`, doing: `${stem}中` };
+  // Another kind of verb, or language, stays as the Agent wrote it.
+  const isPhrase =
+    /\p{sc=Hiragana}$/u.test(plain) ||
+    !/[\p{sc=Han}\p{sc=Katakana}\p{sc=Hiragana}]/u.test(plain);
+  const object = isPhrase ? `「${plain}」` : plain;
+  return {
+    done: joined(object, "を実行した"),
+    doing: joined(object, "を実行中"),
+  };
+};
+
 const parts: Record<Locale, Parts> = {
   "en-US": {
     command: {
@@ -398,45 +432,13 @@ const verbs: Record<string, [done: string, doing: string]> = {
   view: ["Viewed", "Viewing"],
   write: ["Wrote", "Writing"],
 };
-/** `Run tests` becomes `Ran tests`; anything less plain is quoted. */
-function purposeInEnglish(purpose: string): Said {
-  const [, word, rest] = /^([a-z]+)( .+?)\.?$/i.exec(purpose) ?? [];
-  const verb = word?.toLowerCase();
-  if (
-    verb &&
-    Object.hasOwn(verbs, verb) &&
-    // A second verb would keep its form.
-    !/;|, | and | then /.test(rest)
-  ) {
-    const [done, doing] = verbs[verb];
-    return { done: done + rest, doing: doing + rest };
-  }
-  return { done: `Ran “${purpose}”`, doing: `Running “${purpose}”` };
-}
-/** `テストを実行する` and `テストを実行` become `テストを実行した`. */
-function purposeInJapanese(purpose: string): Said {
-  const plain = purpose.replace(/[。.]+$/, "");
-  const stem = plain.replace(/(?:しました|します|した|する|中)$/, "");
-  const isNoun = /[\p{sc=Han}\p{sc=Katakana}ー]$/u.test(stem);
-  if (isNoun && (stem !== plain || /[をにへ]/.test(stem)))
-    return { done: `${stem}した`, doing: `${stem}中` };
-  // Another kind of verb, or language, stays as the Agent wrote it.
-  const isPhrase =
-    /\p{sc=Hiragana}$/u.test(plain) ||
-    !/[\p{sc=Han}\p{sc=Katakana}\p{sc=Hiragana}]/u.test(plain);
-  const object = isPhrase ? `「${plain}」` : plain;
-  return {
-    done: joined(object, "を実行した"),
-    doing: joined(object, "を実行中"),
-  };
-}
 
 /** How a step ended, unless it simply went well. */
 type Outcome = "failed" | "rejected" | "cancelled" | "timed_out" | "unknown";
-function outcomeOf(
+const outcomeOf = (
   status: string | null,
   exitCode: number | null,
-): Outcome | null {
+): Outcome | null => {
   if (status && wentBadly(status)) {
     if (/time/i.test(status)) return "timed_out";
     if (/cancel|abort/i.test(status)) return "cancelled";
@@ -444,10 +446,10 @@ function outcomeOf(
   }
   if (exitCode) return "failed";
   return status && /unknown/i.test(status) ? "unknown" : null;
-}
+};
 
 /** One sentence that says what a step did, to what, and how it went. */
-export function sentenceOf(
+export const sentenceOf = (
   step: Step,
   {
     locale,
@@ -462,7 +464,7 @@ export function sentenceOf(
     /** How often the same was done in a row. */
     times?: number;
   },
-): Sentence {
+): Sentence => {
   const facts = factsOf(step);
   const words = parts[locale];
   const { said, weight } = saidOf(step, facts, names, locale);
@@ -490,14 +492,14 @@ export function sentenceOf(
     weight,
     failed: outcome !== null && outcome !== "unknown",
   };
-}
+};
 
-function saidOf(
+const saidOf = (
   step: Step,
   facts: StepFacts,
   names: Names,
   locale: Locale,
-): { said: Said; weight: Weight } {
+): { said: Said; weight: Weight } => {
   const words = parts[locale];
   const { action } = facts;
   switch (action) {
@@ -531,23 +533,23 @@ function saidOf(
       return { said: phrase(objectOf(step, facts, names, words)), weight };
     }
   }
-}
+};
 
-function commandOf(facts: StepFacts, words: Parts): Said {
+const commandOf = (facts: StepFacts, words: Parts): Said => {
   const { purpose, command, subject, hasContent } = facts;
   if (purpose) return words.purpose(purpose);
   const line = command ?? subject;
   if (line) return words.ran(line);
   return hasContent ? words.command.unnamed : words.command.unrecorded;
-}
+};
 
 /** What it was done to, by its name; never by an id that tells nothing. */
-function objectOf(
+const objectOf = (
   step: Step,
   facts: StepFacts,
   names: Names,
   words: Parts,
-): string | null {
+): string | null => {
   const { action, subject, version, query, name } = facts;
   const named = (id: string | null, nameOf: (id: string) => string | null) =>
     id && nameOf(id);
@@ -608,4 +610,4 @@ function objectOf(
     default:
       return null;
   }
-}
+};

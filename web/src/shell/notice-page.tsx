@@ -8,7 +8,7 @@ import { AuthCard } from "./auth-card";
 import { shellCopy } from "./copy";
 
 /** An address that opens nothing, with the way back to a Workspace. */
-export function NoticePage({
+export const NoticePage = ({
   title,
   body,
   action,
@@ -16,7 +16,7 @@ export function NoticePage({
   title: string;
   body: string;
   action: string;
-}) {
+}) => {
   return (
     <AuthCard title={title}>
       <p className="text-muted-foreground">{body}</p>
@@ -25,10 +25,10 @@ export function NoticePage({
       </Button>
     </AuthCard>
   );
-}
+};
 
 /** No screen has this address. The frame stays when there is one already. */
-export function NotFoundPage() {
+export const NotFoundPage = () => {
   const copy = useCopy(shellCopy);
   const framed = useContext(TenantContext) !== null;
   if (!framed)
@@ -50,4 +50,4 @@ export function NotFoundPage() {
       </MainColumn>
     </>
   );
-}
+};

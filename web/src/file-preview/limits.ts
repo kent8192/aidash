@@ -15,6 +15,6 @@ export const SPREADSHEET_CELL_LIMIT = 200_000;
 /** Columns shown for one spreadsheet sheet. */
 export const SPREADSHEET_COLUMN_LIMIT = 1_000;
 
-export function exceedsFilePreviewLimit(bytes: ArrayBuffer): boolean {
+export const exceedsFilePreviewLimit = (bytes: ArrayBuffer): boolean => {
   return bytes.byteLength > FILE_PREVIEW_BYTE_LIMIT;
-}
+};

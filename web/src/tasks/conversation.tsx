@@ -129,7 +129,7 @@ const text = localized(
 const PAGE = 200;
 
 /** Everything said in the Task, oldest first, and the box to add to it. */
-export function ConversationView({
+export const ConversationView = ({
   active,
   named,
 }: {
@@ -137,7 +137,7 @@ export function ConversationView({
   active: boolean;
   /** What they came to settle. */
   named?: string;
-}) {
+}) => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { task, open } = useTask();
@@ -297,10 +297,10 @@ export function ConversationView({
       </div>
     </>
   );
-}
+};
 
 /** Whether the conversation shows all Messages, or only the Board. */
-function ShownBar({
+const ShownBar = ({
   messages,
   shown,
   show,
@@ -308,7 +308,7 @@ function ShownBar({
   messages: Message[];
   shown: Shown;
   show: (shown: Shown) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const words = useCopy(taskWords);
   const { open } = useTask();
@@ -359,10 +359,10 @@ function ShownBar({
       )}
     </div>
   );
-}
+};
 
 /** What the Requester asked for, at the head of the conversation. */
-function Request({ goal }: { goal: GoalRevision }) {
+const Request = ({ goal }: { goal: GoalRevision }) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { personName } = useTask();
@@ -385,12 +385,12 @@ function Request({ goal }: { goal: GoalRevision }) {
       </p>
     </article>
   );
-}
+};
 
 /** Where `@` stands for somebody already, and what it says there. */
 type Settled = { start: number; text: string };
 
-function Composer({
+const Composer = ({
   input,
   replyTo,
   stopReplying,
@@ -400,7 +400,7 @@ function Composer({
   replyTo?: Message;
   stopReplying: () => void;
   sent: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();
@@ -620,13 +620,13 @@ function Composer({
       </p>
     </form>
   );
-}
+};
 
 const optionId = (list: string, option: MentionCandidate) =>
   `${list}-${option.kind === "run" ? option.id : option.kind}`;
 
 /** Whom the name being typed can mean. The text box handles every key. */
-function Suggestions({
+const Suggestions = ({
   id,
   matches,
   active,
@@ -638,7 +638,7 @@ function Suggestions({
   active: MentionCandidate;
   point: (index: number) => void;
   pick: (candidate: MentionCandidate) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const current = useRef<HTMLLIElement>(null);
   const activeId = optionId(id, active);
@@ -700,4 +700,4 @@ function Suggestions({
       })}
     </ul>
   );
-}
+};

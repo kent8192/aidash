@@ -23,7 +23,7 @@ type EngineDraft = {
   model: string;
   connection_id: string;
 };
-export function engineDraft(engine?: AgentEngine): EngineDraft {
+export const engineDraft = (engine?: AgentEngine): EngineDraft => {
   const empty = { model_id: "", model: "", connection_id: "" };
   if (!engine) return { kind: "internal_model", ...empty };
   if (engine.kind === "internal_model")
@@ -34,7 +34,7 @@ export function engineDraft(engine?: AgentEngine): EngineDraft {
     model: engine.model ?? "",
     connection_id: engine.connection_id ?? "",
   };
-}
+};
 
 const vendors: Record<AgentHarness, string> = {
   claude_code: "Anthropic",
@@ -43,13 +43,13 @@ const vendors: Record<AgentHarness, string> = {
 };
 
 /** Which engine an Agent runs on, and what that engine needs to work. */
-export function EngineFields({
+export const EngineFields = ({
   draft,
   setDraft,
 }: {
   draft: EngineDraft;
   setDraft: (change: (draft: EngineDraft) => EngineDraft) => void;
-}) {
+}) => {
   const copy = useCopy(agentCopy);
   const name = useEngineName();
   const runnable: readonly EngineKind[] = ["internal_model", ...useHarnesses()];
@@ -96,11 +96,11 @@ export function EngineFields({
       )}
     </Group>
   );
-}
+};
 
 type Fields = Parameters<typeof EngineFields>[0];
 
-function ToConnections() {
+const ToConnections = () => {
   const copy = useCopy(agentCopy);
   const { tenant } = useTenant();
   return (
@@ -113,9 +113,9 @@ function ToConnections() {
       {copy.toConnections}
     </Link>
   );
-}
+};
 
-function InternalFields({ draft, setDraft }: Fields) {
+const InternalFields = ({ draft, setDraft }: Fields) => {
   const copy = useCopy(agentCopy);
   const { tenant } = useTenant();
   const models = useQuery(registry.models(tenant.id));
@@ -151,13 +151,13 @@ function InternalFields({ draft, setDraft }: Fields) {
       }}
     </Loaded>
   );
-}
+};
 
-function ExternalFields({
+const ExternalFields = ({
   harness,
   draft,
   setDraft,
-}: Fields & { harness: AgentHarness }) {
+}: Fields & { harness: AgentHarness }) => {
   const copy = useCopy(agentCopy);
   const { tenant } = useTenant();
   const personal = usesPersonalSignIn(tenant.kind);
@@ -241,4 +241,4 @@ function ExternalFields({
       }}
     </Loaded>
   );
-}
+};

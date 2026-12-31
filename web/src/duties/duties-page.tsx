@@ -107,7 +107,7 @@ const text = localized(
 
 type Opened = { duty: Duty; dialog: "enable" | "takeOver" | "consent" };
 
-export function DutiesPage() {
+export const DutiesPage = () => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { duty: named } = useSearch({ from: "/signed-in/w/$ws/duties" });
@@ -166,9 +166,9 @@ export function DutiesPage() {
       )}
     </>
   );
-}
+};
 
-function DutyRow({
+const DutyRow = ({
   duty,
   named,
   open,
@@ -177,7 +177,7 @@ function DutyRow({
   /** Whether the person came for this one. */
   named: boolean;
   open: (dialog: Opened["dialog"]) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const words = useCopy(dutyWords);
   const { locale } = useI18n();
@@ -312,15 +312,15 @@ function DutyRow({
       )}
     </article>
   );
-}
+};
 
-function ConsentRow({
+const ConsentRow = ({
   consent,
   now,
 }: {
   consent: AdvanceConsent;
   now: number;
-}) {
+}) => {
   const copy = useCopy(text);
   const words = useCopy(dutyWords);
   const { locale } = useI18n();
@@ -347,9 +347,9 @@ function ConsentRow({
       </StateBadge>
     </div>
   );
-}
+};
 
-function EventRow({ event }: { event: DutyEvent }) {
+const EventRow = ({ event }: { event: DutyEvent }) => {
   const copy = useCopy(text);
   const words = useCopy(dutyWords);
   const { locale } = useI18n();
@@ -384,16 +384,16 @@ function EventRow({ event }: { event: DutyEvent }) {
       )}
     </div>
   );
-}
+};
 
 /** Makes this person the Requester of a Duty that lost its own. */
-export function TakeOverDialog({
+export const TakeOverDialog = ({
   duty,
   close,
 }: {
   duty: Duty;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();
@@ -417,4 +417,4 @@ export function TakeOverDialog({
       <p>{copy.takeOverBody}</p>
     </ConfirmDialog>
   );
-}
+};

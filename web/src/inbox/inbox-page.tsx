@@ -41,7 +41,7 @@ const icons: Record<InboxItemKind, LucideIcon> = {
 };
 
 /** Everything that waits for this person, whichever Workspace it is in. */
-export function InboxPage() {
+export const InboxPage = () => {
   const copy = useCopy(inboxCopy);
   const shell = useCopy(shellCopy);
   const inbox = useQuery(queries.inbox());
@@ -73,9 +73,9 @@ export function InboxPage() {
       </MainColumn>
     </>
   );
-}
+};
 
-function ItemRow({ item }: { item: InboxItem }) {
+const ItemRow = ({ item }: { item: InboxItem }) => {
   const copy = useCopy(inboxCopy);
   const alerts = useCopy(alertKinds);
   const { locale } = useI18n();
@@ -111,4 +111,4 @@ function ItemRow({ item }: { item: InboxItem }) {
       <ChevronRight aria-hidden className="size-3.5 shrink-0 text-faint" />
     </Link>
   );
-}
+};

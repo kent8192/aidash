@@ -38,7 +38,7 @@ test("email routing and popup exchange keep GCIP tokens out of browser storage",
 });
 
 // Same-origin helper state is GCIP state too: none may outlive an attempt.
-async function expectNoFirebaseResidue(page: Page, token: string) {
+const expectNoFirebaseResidue = async (page: Page, token: string) => {
   const residue = await page.evaluate(async () => ({
     storage: JSON.stringify(localStorage) + JSON.stringify(sessionStorage),
     databases: (await indexedDB.databases()).map((database) => database.name),
@@ -47,7 +47,7 @@ async function expectNoFirebaseResidue(page: Page, token: string) {
   expect(residue.storage).not.toContain("refreshToken");
   expect(residue.storage).not.toContain("firebase:");
   expect(residue.databases).not.toContain("firebaseLocalStorageDb");
-}
+};
 const calls = (page: Page) =>
   page.evaluate(
     () =>
@@ -649,11 +649,11 @@ test("unknown sign-in entries show one generic message", async ({ page }) => {
 // A second factor is owed after the first one succeeds; the fixture SDK mimics
 // the real adapter's rejection codes, and codes pick the TOTP outcome:
 // 000000 wrong, 111111 expired, 222222 too many attempts, 333333 unexpected.
-async function openSecondFactor(
+const openSecondFactor = async (
   page: Page,
   kind: "challenge" | "enroll",
   mfaMandatory = false,
-) {
+) => {
   const token = await mockGcip(page, "/signed-in", true, mfaMandatory);
   await page.addInitScript(
     (kind) => sessionStorage.setItem("fixture-second-factor", kind),
@@ -664,7 +664,7 @@ async function openSecondFactor(
   );
   await page.goto("/sign-in?state=browser-bound-state");
   return token;
-}
+};
 const exchangesOf = (page: Page) => {
   const states: string[] = [];
   page.on("request", (request) => {
@@ -970,13 +970,13 @@ test("second-factor copy follows the selected language", async ({ page }) => {
 
 // Drives the real SDK adapter against fixture Firebase HTTP responses, so the
 // resolver, TOTP assertions and enrollment calls are the SDK's own.
-async function realSdk(
+const realSdk = async (
   page: Page,
   {
     mfaMandatory = false,
     enrolled = false,
   }: { mfaMandatory?: boolean; enrolled?: boolean },
-) {
+) => {
   const token = await mockGcip(page, "/signed-in", true, mfaMandatory);
   await page.unroute("**/src/gcip-sdk.ts");
   const requests: { path: string; body: Record<string, unknown> }[] = [];
@@ -1074,7 +1074,7 @@ async function realSdk(
     route.fulfill({ contentType: "text/html", body: "<h1>Signed in</h1>" }),
   );
   return { requests, exchanges: exchangesOf(page) };
-}
+};
 const signInWithPassword = async (page: Page) => {
   await page.goto("/sign-in?state=browser-bound-state");
   await page

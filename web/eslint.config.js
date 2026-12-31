@@ -39,6 +39,36 @@ export default tseslint.config(
     languageOptions: { globals: globals.node },
   },
   {
+    // `scripts/arrow_functions_codemod.mjs` rewrites what this reports.
+    files: ["**/*.{ts,tsx,js,mjs}"],
+    // The root configuration lints the whole repository with this file; the
+    // rule covers the clients, not the sources of these other components.
+    ignores: [
+      "crates/**",
+      "deploy/**",
+      "enterprise/auth/**",
+      "runner/**",
+      "server/**",
+    ],
+    rules: {
+      "func-style": ["error", "expression", { allowArrowFunctions: true }],
+      "prefer-arrow-callback": "error",
+      "no-restricted-syntax": [
+        "error",
+        // A method is a FunctionExpression too, and stays one.
+        ...[
+          ':not(MethodDefinition, Property[method=true], Property[kind!="init"]) > FunctionExpression[generator=false]',
+          // `func-style` leaves a default export alone.
+          "ExportDefaultDeclaration > FunctionDeclaration",
+        ].map((selector) => ({
+          selector,
+          message:
+            "Use an arrow function expression (`const name = (...) => { ... }`) instead of `function`.",
+        })),
+      ],
+    },
+  },
+  {
     // The preview renderer supplies these two constants to its browser template.
     files: ["crates/aidash-integrations/src/preview/bridge.js"],
     languageOptions: {

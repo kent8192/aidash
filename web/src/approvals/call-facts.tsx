@@ -7,7 +7,7 @@ import { useCopy, useI18n } from "../ui";
 import { approvalWords } from "./copy";
 
 /** Everything that identifies the call, except its arguments. */
-export function CallFacts({ approval }: { approval: Approval }) {
+export const CallFacts = ({ approval }: { approval: Approval }) => {
   const words = useCopy(approvalWords);
   const { locale } = useI18n();
   const { call } = approval;
@@ -26,10 +26,10 @@ export function CallFacts({ approval }: { approval: Approval }) {
       true,
     ]);
   return <Facts items={facts} />;
-}
+};
 
 /** What is known from the service about the call, oldest first. */
-export function Receipts({ receipts }: { receipts: OperationReceipt[] }) {
+export const Receipts = ({ receipts }: { receipts: OperationReceipt[] }) => {
   const words = useCopy(approvalWords);
   const { locale } = useI18n();
   const { nameOf } = usePeople();
@@ -54,4 +54,4 @@ export function Receipts({ receipts }: { receipts: OperationReceipt[] }) {
       ))}
     </RowList>
   );
-}
+};

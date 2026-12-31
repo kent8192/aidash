@@ -29,8 +29,8 @@ type TaskValue = {
 };
 export const TaskContext = createContext<TaskValue | null>(null);
 /** The Task the address names; every view inside its page has one. */
-export function useTask(): TaskValue {
+export const useTask = (): TaskValue => {
   const value = useContext(TaskContext);
   if (!value) throw new Error("useTask needs a Task page");
   return value;
-}
+};

@@ -6,7 +6,7 @@ import { workspaceCopy } from "./copy";
 import { JoinForm } from "./join-form";
 
 /** What an administrator finds at every address of such a Workspace. */
-export function JoinPage() {
+export const JoinPage = () => {
   const copy = useCopy(workspaceCopy);
   const { workspace } = useWorkspace();
   return (
@@ -24,4 +24,4 @@ export function JoinPage() {
       </MainColumn>
     </>
   );
-}
+};
