@@ -609,13 +609,20 @@ struct Answer<'a> {
 }
 
 impl<'a> Answer<'a> {
+	/// A state that Aidash never made belongs to an authorization that nobody began.
 	fn of(req: &'a Request) -> Result<Self> {
 		let state = req.query.get("state").ok_or(Error::Unauthorized)?;
 		let mut parts = state.split('.');
 		Ok(Self {
 			state,
-			tenant: parts.next().ok_or(Error::Unauthorized)?.parse()?,
-			id: parts.next().ok_or(Error::Unauthorized)?.parse()?,
+			tenant: parts
+				.next()
+				.and_then(|tenant| tenant.parse().ok())
+				.ok_or(Error::Unauthorized)?,
+			id: parts
+				.next()
+				.and_then(|id| id.parse().ok())
+				.ok_or(Error::Unauthorized)?,
 			code: req
 				.query
 				.get("code")

@@ -89,7 +89,7 @@ export const usableModels = (kind: TenantKind, models: Model[]): Model[] => {
   return usesPersonalSignIn(kind)
     ? models
     : models.filter((model) => model.source?.kind !== "chatgpt_plan");
-}
+};
 
 /** The Personal Tenant first, then Shared ones by name. */
 export const orderTenants = (tenants: TenantSummary[]): TenantSummary[] => {
