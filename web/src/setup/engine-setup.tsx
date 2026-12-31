@@ -267,13 +267,12 @@ export const KeyForm = ({
     harness && harnesses.includes(harness) ? harness : null;
   const internal = !keyOnly && !payer(provider);
   // An internal Model takes two steps. A Connection whose Model was refused
-  // stays, so the next attempt only names another Model.
-  const [made, setMade] = useState<Connection>();
+  // stays, so the next attempt at this provider only names another Model.
+  const [made, setMade] = useState<Connection[]>([]);
   const kept = internal
-    ? (made ??
-      workingConnections(connections.data ?? []).find(
+    ? [...made, ...workingConnections(connections.data ?? [])].find(
         (connection) => connection.provider.toLowerCase() === provider.id,
-      ))
+      )
     : undefined;
   const save = useMutation({
     mutationFn: async (form: FormData) => {
@@ -290,7 +289,7 @@ export const KeyForm = ({
       };
       const connection = kept ?? (await store());
       if (!internal) return;
-      setMade(connection);
+      setMade((earlier) => [connection, ...earlier]);
       await api.models.create(
         tenant.id,
         newModel(form, { kind: "connection", connection_id: connection.id }),

@@ -195,6 +195,37 @@ test.describe("a Tenant where nothing can work yet", () => {
     ]);
   });
 
+  test("a refused Model does not lend its key to another provider", async ({
+    page,
+    world,
+  }) => {
+    const newModel = "POST /api/tenants/:tenant/models";
+    world.session!.harnesses = [];
+    world.failing.add(newModel);
+    await page.goto(home);
+    await request(page).fill("Compare three papers");
+    await start(page).click();
+    const card = setup(page);
+    await card.getByLabel("Anthropic API key").fill("sk-anthropic");
+    await card.getByRole("button", { name: "Save & continue" }).click();
+    await expect(card.getByRole("alert")).toBeVisible();
+    await expect(card.getByLabel("Anthropic API key")).toHaveCount(0);
+
+    await card.getByRole("radio", { name: /^Google/ }).check();
+    await card.getByLabel("Google API key").fill("sk-google");
+    world.failing.delete(newModel);
+    await card.getByRole("button", { name: "Save & continue" }).click();
+    await started(page, "Compare three papers");
+    const { models, connections } = world.registries[personalTenant];
+    expect(connections.map(({ provider }) => provider)).toEqual([
+      "anthropic",
+      "google",
+    ]);
+    expect(models.map(({ source }) => source)).toEqual([
+      { kind: "connection", connection_id: connections[1].id },
+    ]);
+  });
+
   test("an External Agent that the server cannot run is not offered", async ({
     page,
     world,
