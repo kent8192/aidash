@@ -8,7 +8,7 @@
 const PREFIX = "firebase:";
 const DATABASE = "firebaseLocalStorageDb";
 
-export async function clearGcipStorage() {
+export const clearGcipStorage = async () => {
   for (const storage of [localStorage, sessionStorage]) {
     const keys = Array.from({ length: storage.length }, (_, index) =>
       storage.key(index),
@@ -21,4 +21,4 @@ export async function clearGcipStorage() {
     // A blocked deletion still completes once the remaining connection closes.
     request.onsuccess = request.onerror = request.onblocked = () => resolve();
   });
-}
+};

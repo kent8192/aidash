@@ -12,19 +12,19 @@ const known: Record<string, string> = {
   "linkedin.com": "LinkedIn",
 };
 /** "saml.acme-corp" was called "acme-corp" by whoever set it up. */
-function nameOf(id: string): string {
+const nameOf = (id: string): string => {
   if (known[id]) return known[id];
   const given = id.replace(/^(oidc|saml)\./, "").replaceAll(/[-_]+/g, " ");
   return given.charAt(0).toUpperCase() + given.slice(1);
-}
+};
 
 /**
  * The ways to sign in with another service, each under a name that a person
  * knows. The protocol only stands beside names that would otherwise repeat.
  */
-export function federatedWays(
+export const federatedWays = (
   providers: string[],
-): { id: string; name: string }[] {
+): { id: string; name: string }[] => {
   const ids = providers.filter((id) => id !== "password");
   const names = ids.map(nameOf);
   return ids.map((id, index) => {
@@ -35,4 +35,4 @@ export function federatedWays(
       name: repeated ? `${name} (${id.split(".")[0].toUpperCase()})` : name,
     };
   });
-}
+};
