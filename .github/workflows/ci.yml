@@ -468,6 +468,8 @@ jobs:
           load: true
           cache-from: type=gha,scope=aidash-test-postgres
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
+      - name: Test how the PostgreSQL image starts in a Pod
+        run: python3 scripts/test_postgres_start.py
       - name: Export the disposable PostgreSQL image
         env:
           AIDASH_TEST_POSTGRES_PREBUILT: "1"
