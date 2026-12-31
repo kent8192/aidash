@@ -185,6 +185,24 @@ fn request_of(
 	})
 }
 
+pub(crate) async fn cancel_turn(
+	store: &Store,
+	outside: &mut OutsideTx,
+	auth: RunAuthority,
+	intent: acp::UrgentCancel,
+) -> app::Result<bool> {
+	if auth.generation != intent.generation {
+		return Err(app::Error::Conflict("Stale ACP cancellation".into()));
+	}
+	let runner = Runner::for_agents(store)
+		.await?
+		.ok_or_else(|| app::Error::Unavailable("Runner disabled".into()))?;
+	Remote::new(runner, intent.operation)
+		.cancel(outside)
+		.await?;
+	Ok(true)
+}
+
 /// Have the job of `turn` run, and wait until it is over. See
 /// [`aidash_harness::Runtime::take_turn`] for what the result means.
 pub(crate) async fn take_turn(
@@ -197,7 +215,9 @@ pub(crate) async fn take_turn(
 		.ok_or_else(|| app::Error::Unavailable("Runner disabled".into()))?;
 	let ws = turn.authority.workspace_id;
 	let tenant = store
-		.read_workspace(outside, ws, |state, _| Ok(state.tenant.id))
+		.read_task(outside, ws, turn.authority.task_id, |state, _| {
+			Ok(state.tenant.id)
+		})
 		.await?;
 	let request = request_of(store, &runner, tenant, &turn)?;
 	let job = Remote::new(runner.clone(), turn.operation);
@@ -286,9 +306,12 @@ pub(super) async fn complete(
 		let is_signed_out = SIGNED_OUT.contains(&reason.as_str());
 		if is_signed_out || reason == "api_key_rejected" {
 			let turn = store
-				.transact(outside, auth.workspace_id, move |state, now| {
-					Ok(acp::turn(state, auth, operation, now).ok())
-				})
+				.read_task(
+					outside,
+					auth.workspace_id,
+					auth.task_id,
+					move |state, now| Ok(acp::turn(state, auth, operation, now).ok()),
+				)
 				.await?;
 			if let Some(turn) = turn {
 				match (turn.auth_mode, turn.agent.connection_id) {

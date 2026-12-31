@@ -51,7 +51,7 @@ mod tokens;
 
 pub(crate) use archives::purge;
 pub(crate) use gateway::authority;
-pub(crate) use jobs::take_turn;
+pub(crate) use jobs::{cancel_turn, take_turn};
 
 /// A digest in what this module keeps as JSON, written as it is everywhere else.
 mod digest_text {

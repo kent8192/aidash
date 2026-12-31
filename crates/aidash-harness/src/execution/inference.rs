@@ -17,22 +17,30 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 	) -> Result<bool> {
 		let Some(urgent) = self
 			.repository
-			.read_workspace(outside, auth.workspace_id, move |state, now| {
-				state.next_urgent(auth, now)
-			})
+			.read_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| state.next_urgent(auth, now),
+			)
 			.await?
 		else {
 			return Ok(false);
 		};
 		self.repository
-			.transact(outside, auth.workspace_id, move |state, now| {
-				if !crate::activity::interrupt(state, auth, urgent, now)? {
-					return Ok(false);
-				}
-				dispatch::settle(state, id, UsageOutcome::Unknown, now)?;
-				Progress::retry(state, auth, id)?;
-				Ok(true)
-			})
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					if !crate::activity::interrupt(state, auth, urgent, now)? {
+						return Ok(false);
+					}
+					dispatch::settle(state, id, UsageOutcome::Unknown, now)?;
+					Progress::retry(state, auth, id)?;
+					Ok(true)
+				},
+			)
 			.await
 	}
 
@@ -61,16 +69,33 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			}
 			let request = self
 				.repository
-				.transact(outside, auth.workspace_id, |state, now| {
-					Progress::prepare(state, auth, &binding, id, now)
+				.transact_task(outside, auth.workspace_id, auth.task_id, |state, now| {
+					if run.role_kind == RunKind::Dreaming || Progress::has_lookups(state, auth)? {
+						return Ok(None);
+					}
+					Progress::prepare(state, auth, &binding, id, now).map(Some)
 				})
 				.await;
 			let request = match request {
+				Ok(None) => {
+					self.repository
+						.transact(outside, auth.workspace_id, |state, now| {
+							Progress::prepare(state, auth, &binding, id, now)
+						})
+						.await
+				}
+				Ok(Some(request)) => Ok(request),
+				Err(error) => Err(error),
+			};
+			let request = match request {
 				Err(error) if dispatch::is_out_of_calls(&error) => {
 					self.repository
-						.transact(outside, auth.workspace_id, move |state, now| {
-							state.leave(auth, Leave::Failed, now)
-						})
+						.transact_task(
+							outside,
+							auth.workspace_id,
+							auth.task_id,
+							move |state, now| state.leave(auth, Leave::Failed, now),
+						)
 						.await?;
 					return Ok(Action::Released);
 				}
@@ -105,7 +130,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 							let _ = cancel.send(());
 							if let (Some(late), _) = inference.join().await.value {
 								let receipt = model_calls::usage(&late);
-								self.repository.transact(outside, auth.workspace_id, move |state, now| {
+								self.repository.transact_task(outside, auth.workspace_id, auth.task_id, move |state, now| {
 									dispatch::settle(state, id, receipt, now)
 								}).await?;
 							}
@@ -122,44 +147,51 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			let usage = model_calls::usage(&response);
 
 			let refreshed = retry.take().is_some();
+			let response = &response;
 			let repeat = self
 				.repository
-				.transact(outside, auth.workspace_id, move |state, now| {
-					let rejected = matches!(usage, UsageOutcome::Rejected { .. });
-					dispatch::settle(state, id, usage, now)?;
-					// A stale response has paid its own bill. Returning the fencing
-					// error inside Ok commits that receipt without accepting work.
-					if let Err(error) = state.admit(auth, now) {
-						return Ok(Err(error));
-					}
-					match response {
-						Ok(reply) => {
-							Progress::answer(state, auth, id, reply, now)?;
-							Ok(Ok(Some(Action::Progress)))
+				.transact_task(
+					outside,
+					auth.workspace_id,
+					auth.task_id,
+					move |state, now| {
+						let rejected = matches!(usage, UsageOutcome::Rejected { .. });
+						dispatch::settle(state, id, usage, now)?;
+						// A stale response has paid its own bill. Returning the fencing
+						// error inside Ok commits that receipt without accepting work.
+						if let Err(error) = state.admit(auth, now) {
+							return Ok(Err(error));
 						}
-						Err(_) if refreshed && rejected => {
-							Progress::retry(state, auth, id)?;
-							Ok(Ok(None))
-						}
-						Err(error) => {
-							// Nothing answers a lost call later, so the Run asks again
-							// while this attempt stays open for a late receipt.
-							Progress::retry(state, auth, id)?;
-							let is_paid = state.reservations.get(&id).is_some_and(|reservation| {
-								reservation.state == ReservationState::Completed
-							});
-							if is_paid || error.input_rejection().is_some() {
-								// The same conversation would be refused again, or
-								// paid for again without an answer.
-								state.leave(auth, Leave::Failed, now)?;
-							} else if !state.wait_model_unbound(auth, now)? {
-								let delay = passes_in(&error, now).unwrap_or(RETRY);
-								state.wait_model_retry(auth, delay, now)?;
+						match response {
+							Ok(reply) => {
+								Progress::answer(state, auth, id, reply.clone(), now)?;
+								Ok(Ok(Some(Action::Progress)))
 							}
-							Ok(Ok(Some(Action::Released)))
+							Err(_) if refreshed && rejected => {
+								Progress::retry(state, auth, id)?;
+								Ok(Ok(None))
+							}
+							Err(error) => {
+								// Nothing answers a lost call later, so the Run asks again
+								// while this attempt stays open for a late receipt.
+								Progress::retry(state, auth, id)?;
+								let is_paid =
+									state.reservations.get(&id).is_some_and(|reservation| {
+										reservation.state == ReservationState::Completed
+									});
+								if is_paid || error.input_rejection().is_some() {
+									// The same conversation would be refused again, or
+									// paid for again without an answer.
+									state.leave(auth, Leave::Failed, now)?;
+								} else if !state.wait_model_unbound(auth, now)? {
+									let delay = passes_in(error, now).unwrap_or(RETRY);
+									state.wait_model_retry(auth, delay, now)?;
+								}
+								Ok(Ok(Some(Action::Released)))
+							}
 						}
-					}
-				})
+					},
+				)
 				.await??;
 			if let Some(action) = repeat {
 				return Ok(action);

@@ -586,10 +586,20 @@ async fn a_quantum_checkpoints_the_reply_and_drain_blocks_new_leases() {
 			fx.repo.snapshot().tasks[&fx.space.task_id].runs[&fx.space.run_id]
 		);
 		fx.drain.send_replace(false);
-		assert_eq!(
-			fx.run(outside, fx.space).await.unwrap(),
-			Some(RunPhase::Retired)
-		);
+		let (auth, phase) = fx
+			.worker
+			.execute_task_next_with_news(
+				outside,
+				fx.space.workspace_id,
+				fx.space.task_id,
+				watch::channel(None).1,
+				watch::channel(0).1,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(auth.run_id, fx.space.run_id);
+		assert_eq!(phase, RunPhase::Retired);
 		assert_eq!(fx.runtime.model.prompts.lock().unwrap().len(), 1);
 	})
 	.await

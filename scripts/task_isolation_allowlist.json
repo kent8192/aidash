@@ -486,9 +486,9 @@
       "path": "server/src/bootstrap.rs",
       "site": "execute",
       "kind": "raw-spawn",
-      "count": 4,
+      "count": 7,
       "stage": "permanent",
-      "reason": "Top-level process entrypoint spawns signal handler, probe listener, and supervised extension services (ADR 0234)."
+      "reason": "Top-level process supervises shutdown, probes, extensions, NATS, Egress and the isolated scaler service (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap.rs",
@@ -497,6 +497,14 @@
       "count": 1,
       "stage": "permanent",
       "reason": "Top-level UNIX SIGTERM/SIGINT signal wait holds no resources or OutsideTx (ADR 0234)."
+    },
+    {
+      "path": "server/src/bootstrap.rs",
+      "site": "drive_signals",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Wait for process shutdown or the NATS driver. Neither owns a database session (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap/migrations.rs",
@@ -819,6 +827,14 @@
       "reason": "One-shot setup-roles bootstrap command opens superuser transaction before runtime pool starts (ADR 0234)."
     },
     {
+      "path": "server/src/egress.rs",
+      "site": "enforce",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Dispatch generation-specific revocations or stop. Neither branch uses OutsideTx (ADR 0234)."
+    },
+    {
       "path": "server/src/http/configurator.rs",
       "site": "respond",
       "kind": "mux",
@@ -873,6 +889,54 @@
       "count": 2,
       "stage": "permanent",
       "reason": "Spawns bounded per-connection relay and full-queue refusal tasks into JoinSet drained on gateway shutdown (ADR 0234)."
+    },
+    {
+      "path": "server/src/scaling.rs",
+      "site": "serve",
+      "kind": "mux",
+      "count": 2,
+      "stage": "permanent",
+      "reason": "The timer owns one run_service root. Its waits and the HTTP/2 listener carry no database token (ADR 0234)."
+    },
+    {
+      "path": "server/src/scaling/grpc.rs",
+      "site": "listen",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Wait for sockets, connection completion or shutdown without database access (ADR 0234)."
+    },
+    {
+      "path": "server/src/scaling/grpc.rs",
+      "site": "listen",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Each connection serves broadcast demand samples without access to a database token (ADR 0234)."
+    },
+    {
+      "path": "server/src/worker.rs",
+      "site": "listen",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Receive NATS hints or shutdown. Routing only touches watch channels and local revocations (ADR 0234)."
+    },
+    {
+      "path": "server/src/worker.rs",
+      "site": "coordinate",
+      "kind": "mux",
+      "count": 3,
+      "stage": "permanent",
+      "reason": "Two sets join isolated child roots. Select polls joins, signals and timers before the sole parent discovery transaction (ADR 0234)."
+    },
+    {
+      "path": "server/src/worker.rs",
+      "site": "<module>",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "FuturesUnordered collects only joins from isolated execution and maintenance roots in coordinate (ADR 0234)."
     }
   ]
 }

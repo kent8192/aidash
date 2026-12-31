@@ -353,6 +353,22 @@ fn discover(state: &WorkspaceState, task: &TaskState) -> Value {
 	json!({"agents": agents, "specialists": specialists})
 }
 
+/// Calls that may need files, Memory, or Duty state outside a single Task.
+pub(crate) fn workspace_tool(name: &str) -> bool {
+	matches!(
+		name,
+		"memory_lookup"
+			| "file_search"
+			| "file_import"
+			| "file_read"
+			| "file_save"
+			| "duty_list"
+			| "duty_create"
+			| "duty_update"
+			| "task_wait"
+	)
+}
+
 /// Carry out a tool that works on the shared Task. `None` is for the [`Runtime`](crate::Runtime).
 pub(crate) fn carry_out(
 	state: &mut WorkspaceState,

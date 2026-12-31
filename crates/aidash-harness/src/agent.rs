@@ -163,6 +163,20 @@ impl Progress {
 		Ok(Some(progress.steps))
 	}
 
+	pub fn needs_workspace(state: &WorkspaceState, auth: RunAuthority) -> Result<bool> {
+		let progress = Self::load(state, auth)?;
+		Ok((progress.answer.is_some()
+			&& state.task(auth.task_id)?.run(auth.run_id)?.role_kind == RunKind::Dreaming)
+			|| progress
+				.calls
+				.front()
+				.is_some_and(|call| coordination::workspace_tool(&call.name)))
+	}
+
+	pub fn has_lookups(state: &WorkspaceState, auth: RunAuthority) -> Result<bool> {
+		Ok(!Self::load(state, auth)?.lookups.is_empty())
+	}
+
 	pub fn next(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
@@ -426,10 +440,9 @@ impl Progress {
 	pub fn reject(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
-		error: Error,
+		refusal: Value,
 		now: DateTime<Utc>,
 	) -> Result<Action> {
-		let refusal = coordination::refused(error)?;
 		state.admit(auth, now)?;
 		let mut progress = Self::load(state, auth)?;
 		if progress.invocation.is_some() {

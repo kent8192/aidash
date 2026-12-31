@@ -377,3 +377,77 @@ async fn worker_demand_and_actionable_do_not_block_on_a_locked_tenant() {
 	.await;
 	rival.rollback().await.unwrap();
 }
+
+/// Compare scheduling keys with the domain decision, including a Task whose
+/// active lease would otherwise hide released waits from discovery.
+#[tokio::test]
+async fn scoped_waits_share_one_deadline_and_are_counted_once_when_due() {
+	use super::{CandidateTarget, Cursor};
+	use aidash_domain::{PeerWait, PeerWaitCondition, PeerWaitOutcome};
+	let (_db, store, ws, person) = workspace().await;
+	test_root(async |outside| {
+		let agent = hire(&store, outside, ws, "reader", "Read reports.").await;
+		let task = begin(&store, outside, ws, person, &agent, 4).await;
+		let sibling = begin(&store, outside, ws, person, &agent, 1).await;
+		let (first, next) =
+			WorkspaceRepository::transact_task(&store, outside, ws, task, |state, now| {
+				assert!(state.task(sibling).is_err());
+				let ids: Vec<_> = state.task(task)?.runs.keys().copied().collect();
+				let lease = Duration::minutes(5);
+				let peer = state.acquire(task, ids[0], "a", lease, now)?;
+				let retry = state.acquire(task, ids[1], "b", lease, now)?;
+				let later = state.acquire(task, ids[2], "c", lease, now)?;
+				state.acquire(task, ids[3], "d", lease, now)?;
+				let wait = PeerWait {
+					any_of: vec![PeerWaitCondition::Elapsed { seconds: 2 }],
+					timeout_seconds: Some(120),
+				};
+				assert!(matches!(
+					state.peer_wait(peer, wait, now)?,
+					PeerWaitOutcome::Waiting(_)
+				));
+				state.wait_model_retry(retry, Duration::seconds(2), now)?;
+				state.wait_model_retry(later, Duration::seconds(60), now)?;
+				let first = state.earliest_deadline().unwrap();
+				assert_eq!(first, now + Duration::seconds(2));
+				Ok((first, state.earliest_deadline_after(first).unwrap()))
+			})
+			.await
+			.unwrap();
+		assert_eq!(store.earliest_deadline(outside).await.unwrap(), Some(first));
+		let demand = store.worker_demand(outside).await.unwrap();
+		assert_eq!(
+			(demand.active_runs, demand.ready_runs, demand.released_waits),
+			(1, 1, 0)
+		);
+		let wait = (first - chrono::Utc::now()).to_std().unwrap_or_default();
+		tokio::time::sleep(wait + std::time::Duration::from_millis(50)).await;
+		assert_eq!(store.earliest_deadline(outside).await.unwrap(), Some(next));
+		let demand = store.worker_demand(outside).await.unwrap();
+		assert_eq!(
+			(demand.active_runs, demand.ready_runs, demand.released_waits),
+			(1, 1, 2)
+		);
+		let page = store
+			.work_candidates(outside, Cursor::default(), Some((ws, task)))
+			.await
+			.unwrap();
+		assert_eq!(page.candidates.len(), 1);
+		let row = page.candidates[0];
+		assert_eq!(row.target, CandidateTarget::Task(task));
+		assert_eq!(row.units.released_waits, 2);
+		assert_eq!(row.oldest_wait, first);
+		let cursor = Cursor {
+			tasks: Some(task.get().min(sibling.get())),
+			..Cursor::default()
+		};
+		let rest = store.work_candidates(outside, cursor, None).await.unwrap();
+		assert_eq!(rest.candidates.len(), 1);
+		assert_eq!(
+			rest.candidates[0].target,
+			CandidateTarget::Task(task.max(sibling))
+		);
+		assert_eq!(rest.next, Cursor::default());
+	})
+	.await;
+}

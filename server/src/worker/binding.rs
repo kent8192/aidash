@@ -7,7 +7,7 @@ use aidash_application::{
 	coordination::{InferenceRoute, WorkspaceState},
 	model_calls::PlanRetry,
 	plugins::{Caller, PluginRepository},
-	ports::{InferenceProgressSink, ModelProvider, NoProgress, WorkspaceRepository},
+	ports::{InferenceProgressSink, ModelProvider, NoProgress},
 	provider_access::{Access, Context, CredentialAccess, KeylessAccess, ProviderAccess, Source},
 	registry::{Payer, Subscription, TenantModel},
 };
@@ -184,7 +184,7 @@ impl ProviderAccess for AccessPolicy {
 			return Err(denied());
 		}
 		self.store
-			.transact(outside, auth.workspace_id, |state, now| {
+			.transact_task(outside, auth.workspace_id, auth.task_id, |state, now| {
 				let run = state.admit(auth, now)?;
 				let reservation = state.reservations.get(&attempt).ok_or_else(denied)?;
 				if state.tenant.id != context.tenant_id
@@ -302,46 +302,51 @@ impl aidash_harness::Runtime for Runtime {
 		let auth = run.authority();
 		let (tenant, bound_at, model, plan, definition, mut instructions) = self
 			.store
-			.read_workspace(outside, auth.workspace_id, move |state, now| {
-				let run = state.admit(auth, now)?;
-				let plan = matches!(
-					state.payer(run)?,
-					Payer::Subscription(Subscription::ChatgptPlan)
-				);
-				let model = model(state, run)?.clone();
-				let definition = state.definition(run)?;
-				let mut instructions = definition.agent.instructions.clone();
-				if run.role_kind == RunKind::Participant {
-					let uses = &definition.agent.uses;
-					// What was turned off meanwhile is not offered any more.
-					for (name, skill) in uses
-						.skills
-						.iter()
-						.filter_map(|name| state.registry.skills.get_key_value(name))
-						.filter(|(_, skill)| skill.enabled)
-					{
-						instructions
-							.push_str(&format!("\nSkill {name}\n{}", skill.definition.config));
+			.read_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					let run = state.admit(auth, now)?;
+					let plan = matches!(
+						state.payer(run)?,
+						Payer::Subscription(Subscription::ChatgptPlan)
+					);
+					let model = model(state, run)?.clone();
+					let definition = state.definition(run)?;
+					let mut instructions = definition.agent.instructions.clone();
+					if run.role_kind == RunKind::Participant {
+						let uses = &definition.agent.uses;
+						// What was turned off meanwhile is not offered any more.
+						for (name, skill) in uses
+							.skills
+							.iter()
+							.filter_map(|name| state.registry.skills.get_key_value(name))
+							.filter(|(_, skill)| skill.enabled)
+						{
+							instructions
+								.push_str(&format!("\nSkill {name}\n{}", skill.definition.config));
+						}
+						for connection in uses
+							.connections
+							.iter()
+							.filter_map(|id| state.registry.connections.get(id))
+							.filter(|connection| {
+								connection.is_active()
+									&& connection.scope.for_workspace(&state.workspace).is_ok()
+							}) {
+							instructions.push_str(&format!(
+								"\nConnection {} ({}) hosts {:?} operations {:?}",
+								connection.id(),
+								connection.name,
+								connection.scope.destinations,
+								connection.scope.operations
+							));
+						}
 					}
-					for connection in uses
-						.connections
-						.iter()
-						.filter_map(|id| state.registry.connections.get(id))
-						.filter(|connection| {
-							connection.is_active()
-								&& connection.scope.for_workspace(&state.workspace).is_ok()
-						}) {
-						instructions.push_str(&format!(
-							"\nConnection {} ({}) hosts {:?} operations {:?}",
-							connection.id(),
-							connection.name,
-							connection.scope.destinations,
-							connection.scope.operations
-						));
-					}
-				}
-				Ok((state.tenant.id, now, model, plan, definition, instructions))
-			})
+					Ok((state.tenant.id, now, model, plan, definition, instructions))
+				},
+			)
 			.await?;
 		let mut plugins = Vec::new();
 		let mut plugin_mcp_tools = Vec::new();
@@ -446,6 +451,15 @@ impl aidash_harness::Runtime for Runtime {
 	) -> Result<ToolOutcome> {
 		tools::execute(&self.store, outside, invocation, true).await
 	}
+	async fn cancel_turn(
+		&self,
+		outside: &mut OutsideTx,
+		auth: aidash_domain::RunAuthority,
+		intent: aidash_harness::acp::UrgentCancel,
+	) -> Result<bool> {
+		crate::acp::cancel_turn(&self.store, outside, auth, intent).await
+	}
+
 	async fn take_turn(
 		&self,
 		outside: &mut OutsideTx,

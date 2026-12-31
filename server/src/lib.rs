@@ -17,6 +17,7 @@ pub mod models;
 mod preview;
 pub mod registry;
 pub mod resources;
+pub mod scaling;
 pub mod store;
 pub mod tasks;
 mod tasks_db;

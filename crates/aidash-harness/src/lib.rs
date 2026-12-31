@@ -58,6 +58,7 @@ pub struct Invocation {
 }
 
 /// A waiting tool returns a receipt. Its eventual answer arrives separately.
+#[derive(Clone)]
 pub enum ToolOutcome {
 	Returned(AgentResult),
 	/// The answer gives `source_bytes` of the Workspace's files or Artifacts to the model.

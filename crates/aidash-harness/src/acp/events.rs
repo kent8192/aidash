@@ -38,42 +38,47 @@ pub async fn observe(
 	operation: OperationId,
 	records: Vec<Record>,
 ) -> Result<Option<Cut>> {
-	repo.transact(outside, auth.workspace_id, move |state, now| {
-		let mut exchange = Exchange::load(state, auth)?;
-		let why = cut(state, auth, now)?;
-		let Some(open) = exchange.turn_mut(operation) else {
-			return Ok(Some(why.unwrap_or(Cut::Stop)));
-		};
-		let mut progressed = false;
-		for mut record in records {
-			if open.seen.is_some_and(|seen| record.sequence <= seen) {
-				continue;
-			}
-			open.seen = Some(record.sequence);
-			if record.source == "replayed" {
-				continue;
-			}
-			strip_nul(&mut record.payload);
-			match take_in(open, record, now) {
-				Some(Taken::Step(row)) => {
-					progressed = true;
-					state.record_activity(auth.task_id, auth.run_id, row)?;
+	repo.transact_task(
+		outside,
+		auth.workspace_id,
+		auth.task_id,
+		move |state, now| {
+			let mut exchange = Exchange::load(state, auth)?;
+			let why = cut(state, auth, now)?;
+			let Some(open) = exchange.turn_mut(operation) else {
+				return Ok(Some(why.unwrap_or(Cut::Stop)));
+			};
+			let mut progressed = false;
+			for mut record in records {
+				if open.seen.is_some_and(|seen| record.sequence <= seen) {
+					continue;
 				}
-				Some(Taken::Tool(step)) => {
-					// Coordination tools record their own progress. Replayed calls,
-					// session usage updates and Peer Wait itself are not new work.
-					progressed |= !open.calls.iter().any(|call| call.reports_ours(&step));
-					state.record_tool_step(auth.task_id, auth.run_id, *step)?;
+				open.seen = Some(record.sequence);
+				if record.source == "replayed" {
+					continue;
 				}
-				None => {}
+				strip_nul(&mut record.payload);
+				match take_in(open, record, now) {
+					Some(Taken::Step(row)) => {
+						progressed = true;
+						state.record_activity(auth.task_id, auth.run_id, row)?;
+					}
+					Some(Taken::Tool(step)) => {
+						// Coordination tools record their own progress. Replayed calls,
+						// session usage updates and Peer Wait itself are not new work.
+						progressed |= !open.calls.iter().any(|call| call.reports_ours(&step));
+						state.record_tool_step(auth.task_id, auth.run_id, *step)?;
+					}
+					None => {}
+				}
 			}
-		}
-		if progressed && why.is_none() && open.urgent_cancel.is_none() {
-			coordination::progressed(state, auth, now)?;
-		}
-		exchange.save(state, auth)?;
-		Ok(why)
-	})
+			if progressed && why.is_none() && open.urgent_cancel.is_none() {
+				coordination::progressed(state, auth, now)?;
+			}
+			exchange.save(state, auth)?;
+			Ok(why)
+		},
+	)
 	.await
 }
 

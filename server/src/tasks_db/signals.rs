@@ -2,9 +2,72 @@
 use super::*;
 use aidash_application::ports::CoreNatsSignal::{self, *};
 use aidash_domain::{
-	ExecutionGeneration, NoticePriority, RunKind, RunPhase, notice::NoticeKind,
+	ExecutionGeneration, NoticePriority, RunKind, RunPhase,
+	notice::{Interrupt, NoticeKind},
 	task::help::HelpStatus,
 };
+use aidash_integrations::nats;
+
+pub(crate) struct Publisher(pub nats::SignalBus);
+
+#[async_trait::async_trait]
+impl aidash_application::ports::SignalPublisher for Publisher {
+	async fn publish(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		signal: CoreNatsSignal,
+	) -> aidash_application::Result<()> {
+		match signal {
+			RunNews {
+				workspace_id,
+				task_id,
+				run_id,
+				notice_id,
+				goal_revision,
+				priority,
+			} => self.0.publish_run_news(nats::RunNewsSignal {
+				workspace_id: workspace_id.get(),
+				task_id: task_id.get(),
+				run_id: run_id.get(),
+				notice_id: notice_id.get(),
+				goal_revision,
+				priority: match priority {
+					NoticePriority::Normal => nats::NoticePriority::Normal,
+					NoticePriority::High => nats::NoticePriority::High,
+					NoticePriority::Urgent => nats::NoticePriority::Urgent,
+				},
+			}),
+			WorkReady {
+				tenant_id,
+				workspace_id,
+				task_id,
+			} => self.0.publish_work_ready(nats::WorkReadySignal {
+				tenant_id: tenant_id.get(),
+				workspace_id: workspace_id.get(),
+				task_id: task_id.get(),
+			}),
+			DemandChanged { workspace_id } => {
+				self.0.publish_demand_changed(nats::DemandChangedSignal {
+					workspace_id: workspace_id.get(),
+				})
+			}
+			Enforcement {
+				workspace_id,
+				task_id,
+				run_id,
+				execution_generation,
+				cause,
+			} => self.0.publish_enforcement(nats::EnforcementSignal {
+				workspace_id: workspace_id.get(),
+				task_id: task_id.get(),
+				run_id: run_id.get(),
+				execution_generation,
+				cause,
+			}),
+		}
+		Ok(())
+	}
+}
 
 #[derive(Default)]
 pub(crate) struct Changes {
@@ -16,31 +79,21 @@ impl Changes {
 	pub(crate) fn between(before: &WorkspaceState, after: &WorkspaceState, now: Time) -> Self {
 		let workspace_id = after.workspace.id;
 		let mut changes = Self::default();
-		let mut demand = false;
-		if before
-			.members
-			.keys()
-			.any(|id| !after.members.contains_key(id))
-			|| before.workspace.access_mode != after.workspace.access_mode
-			|| before.workspace.network != after.workspace.network
-		{
-			changes.signals.push(Enforcement {
-				workspace_id,
-				task_id: None,
-				run_id: None,
+		let mut demand = before.duties.duties != after.duties.duties
+			|| before.duties.events != after.duties.events
+			|| before.files.uploads.len() != after.files.uploads.len()
+			|| after.files.uploads.iter().any(|(id, u)| {
+				before.files.uploads.get(id).is_none_or(|old| {
+					old.expires_at != u.expires_at
+						|| old.completed.is_some() != u.completed.is_some()
+				})
 			});
-		}
 		for (id, old) in &before.tasks {
 			let current = after.tasks.get(id);
 			let stopped =
 				old.task.status.is_open() && current.is_none_or(|s| !s.task.status.is_open());
-			if stopped {
-				changes.signals.push(Enforcement {
-					workspace_id,
-					task_id: Some(*id),
-					run_id: None,
-				});
-			}
+			let lost = before.access(old.task.requester_identity_id).is_ok()
+				&& after.access(old.task.requester_identity_id).is_err();
 			let revoked_grants = old
 				.grants
 				.iter()
@@ -50,7 +103,8 @@ impl Changes {
 				.collect::<std::collections::BTreeSet<_>>();
 			for (rid, run) in &old.runs {
 				let next = current.and_then(|t| t.runs.get(rid));
-				if revoked_grants.contains(&(*rid, run.execution_generation))
+				if stopped
+					|| lost || revoked_grants.contains(&(*rid, run.execution_generation))
 					|| next.is_none_or(|next| {
 						(run.lease_holder_worker_id.is_some()
 							&& next.execution_generation != run.execution_generation)
@@ -62,19 +116,25 @@ impl Changes {
 							|| (!run.phase.has_ended() && next.phase.has_ended())
 					}) {
 					changes.revoked.push((*rid, run.execution_generation));
-					if !stopped {
-						changes.signals.push(Enforcement {
-							workspace_id,
-							task_id: Some(*id),
-							run_id: Some(*rid),
-						});
-					}
+					changes.signals.push(Enforcement {
+						workspace_id,
+						task_id: *id,
+						run_id: *rid,
+						execution_generation: run.execution_generation,
+						cause: if lost {
+							Interrupt::AccessLost
+						} else {
+							Interrupt::Stopped
+						},
+					});
 				}
 			}
 		}
 		for (&task_id, task) in &after.tasks {
 			let old = before.tasks.get(&task_id);
-			let advanced = old.is_none_or(|o| o.task != task.task);
+			let advanced = old.is_none_or(|o| o.task != task.task)
+				|| (before.access(task.task.requester_identity_id).is_err()
+					&& after.access(task.task.requester_identity_id).is_ok());
 			let mut ready = advanced
 				|| task.help.iter().enumerate().any(|(i, h)| {
 					h.status == HelpStatus::Waiting
@@ -83,11 +143,19 @@ impl Changes {
 							.is_none_or(|p| p.status != h.status)
 				});
 			let last = old.map_or(0, TaskState::last_task_seq);
-			let shared = task
+			let appended = task
 				.messages
+				.get(old.map_or(0, |o| o.messages.len())..)
+				.unwrap_or_default();
+			let shared = appended
 				.iter()
-				.skip(old.map_or(0, |o| o.messages.len()))
 				.any(|m| m.recipient_run_ids.is_empty() && m.priority >= NoticePriority::High);
+			// A reply also needs its original author to distinguish a shared delivery.
+			let source = if appended.iter().any(|m| m.reply_to_id.is_some()) {
+				&task.messages[..]
+			} else {
+				appended
+			};
 			demand |= old.is_none_or(|o| {
 				o.retry_waits != task.retry_waits
 					|| o.help != task.help
@@ -124,12 +192,14 @@ impl Changes {
 						.map(|n| n.id)
 						.collect();
 					for notice in inbox.unread.iter().filter(|n| !known.contains(&n.id)) {
-						if matches!(notice.kind, NoticeKind::Interrupt { .. }) {
+						if let NoticeKind::Interrupt { cause } = notice.kind {
 							if !changes.revoked.iter().any(|(id, _)| *id == run_id) {
 								changes.signals.push(Enforcement {
 									workspace_id,
-									task_id: Some(task_id),
-									run_id: Some(run_id),
+									task_id,
+									run_id,
+									execution_generation: run.execution_generation,
+									cause,
 								});
 							}
 						} else {
@@ -137,7 +207,9 @@ impl Changes {
 								workspace_id,
 								task_id,
 								run_id,
-								notice_id: Some(notice.id),
+								notice_id: notice.id,
+								goal_revision: task.task.current_goal_revision,
+								priority: notice.priority,
 							});
 						}
 					}
@@ -146,23 +218,24 @@ impl Changes {
 					continue;
 				}
 				// Project the same shared deliveries as the Inbox, without allocating per-Run rows.
-				for notice in inbox.pending(&task.messages).into_iter().filter(|n| {
-					n.priority >= NoticePriority::High
-						&& n.task_seq > last
-						&& !inbox.unread.iter().any(|direct| direct.id == n.id)
+				for notice in inbox.pending(source).into_iter().filter(|n| {
+					n.task_seq > last && !inbox.unread.iter().any(|direct| direct.id == n.id)
 				}) {
 					changes.signals.push(RunNews {
 						workspace_id,
 						task_id,
 						run_id,
-						notice_id: Some(notice.id),
+						notice_id: notice.id,
+						goal_revision: task.task.current_goal_revision,
+						priority: notice.priority,
 					});
 				}
 			}
 			if ready {
 				changes.signals.push(WorkReady {
 					workspace_id,
-					task_id: Some(task_id),
+					task_id,
+					tenant_id: after.tenant.id,
 				});
 				demand = true;
 			}
