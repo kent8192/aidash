@@ -18,6 +18,9 @@ import uuid
 
 ARTIFACTS = Path(__file__).resolve().parents[1] / "artifacts"
 SCENE = json.loads((ARTIFACTS / "scene.json").read_text())
+# The English words of the interface that this suite looks for.
+LABELS = json.loads(Path(__file__).with_name("labels.json").read_text())
+ACCOUNT = f'button[aria-label="{LABELS["account"]}"]'
 SERVERS = []
 
 
@@ -267,10 +270,8 @@ def click(browser, selector):
 
 def connect(browser, name):
     """Servers are chosen in the account menu, and beside the sign-in before it."""
-    server = f'button[aria-label="Connect to {name}"]'
-    ways = (
-        'button[aria-label="Account settings"], button[aria-label="Change the server"]'
-    )
+    server = f'button[aria-label="{LABELS["connectTo"]}{name}"]'
+    ways = f'{ACCOUNT}, button[aria-label="{LABELS["switchServer"]}"]'
     way = wait(
         lambda: browser.js(
             "return document.querySelector(arguments[0])?.ariaLabel ?? (document.querySelector(arguments[1]) && 'here')",
@@ -281,13 +282,13 @@ def connect(browser, name):
     )
     if way != "here":
         click(browser, ways)
-    if way == "Account settings":
-        browser.button("Add or remove servers…")
+    if way == LABELS["account"]:
+        browser.button(LABELS["manageServers"])
     click(browser, server)
 
 
 def sign_in(browser):
-    browser.button("Sign in")
+    browser.button(LABELS["signIn"])
     wait(
         lambda: browser.js(
             """return !!document.querySelector('nav a[href$="/tasks"]')"""
@@ -296,24 +297,27 @@ def sign_in(browser):
     )
 
 
-KINDS = (
-    "Exclusive work",
-    "Announcement",
-    "Finding",
-    "Progress",
-    "Handover",
-    "Question",
-    "Candidate submitted",
-    "Defect found by the Goal judge",
+KINDS = tuple(
+    LABELS[kind]
+    for kind in (
+        "claim",
+        "announcement",
+        "finding",
+        "progress",
+        "handover",
+        "question",
+        "candidate",
+        "defect",
+    )
 )
 
 
 def open_board(browser):
     """Opens the shared Task's Board and returns the kinds of its entries."""
-    browser.open('button[aria-label^="Switch Workspace"]', "")
+    browser.open(f'button[aria-label^="{LABELS["changeWorkspace"]}"]', "")
     browser.open("a", "Research")
     browser.open("a", "Compare three papers")
-    board = '[aria-label="Show"] button:last-child'
+    board = f'[aria-label="{LABELS["filterView"]}"] button:last-child'
     click(browser, board)
     wait(
         lambda: browser.js(
@@ -340,7 +344,7 @@ def run():
         browser.js(
             'localStorage.setItem("aidash-locale","en-US"); history.replaceState({},"","/"); location.reload()'
         )
-        browser.wait_for("Connect to Aidash")
+        browser.wait_for(LABELS["connectTitle"])
         # Invoke the restricted profile command; all subsequent lifecycle UI uses
         # the production adapter and native runtime, without mocked IPC.
         browser.invoke("save_connection", name="First", origin="http://127.0.0.1:19081")
@@ -355,7 +359,7 @@ def run():
         # restart: the broker only issues Bearer credentials, never cookies.
         browser.close()
         browser = Browser()
-        browser.wait_for("Sign in to Aidash")
+        browser.wait_for(LABELS["signInTitle"])
         print("Process restart required another HTTP login", flush=True)
         assert one.logins == 1 and one.renewals == one.revocations == 0, (
             one.logins,
@@ -369,7 +373,7 @@ def run():
         browser.js("location.reload()")
         connect(browser, "Second")
         print("Second profile ready", flush=True)
-        browser.wait_for("Sign in to Aidash")
+        browser.wait_for(LABELS["signInTitle"])
         left = len(one.requests)
         sign_in(browser)
         open_board(browser)
@@ -380,7 +384,7 @@ def run():
         )
         assert len(one.requests) == left, "the server left behind was still asked"
         connect(browser, "First")
-        browser.wait_for("Sign in to Aidash")
+        browser.wait_for(LABELS["signInTitle"])
         sign_in(browser)
         assert one.logins == 2, "switching HTTP connections must require login"
         for server in SERVERS:
@@ -397,17 +401,12 @@ def run():
             pass
         else:
             raise AssertionError("generic opener IPC was permitted")
-        wait(
-            lambda: browser.js(
-                """const b=document.querySelector('button[aria-label="Account settings"]'); if (b) { b.click(); return true; }"""
-            ),
-            "account settings",
-        )
-        browser.button("Log out on this device")
-        browser.wait_for("Sign in to Aidash")
+        click(browser, ACCOUNT)
+        browser.button(LABELS["signOut"])
+        browser.wait_for(LABELS["signInTitle"])
         browser.close()
         browser = Browser()
-        browser.wait_for("Sign in to Aidash")
+        browser.wait_for(LABELS["signInTitle"])
         assert one.renewals == one.revocations == 0
         assert one.refresh_requests == one.revoke_requests == 0
         report = {

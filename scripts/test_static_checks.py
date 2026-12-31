@@ -1630,6 +1630,18 @@ class ProgramCommandTests(unittest.TestCase):
             ["enterprise/infra/gcp/control/kube.py:1: ", "aidash gone"]])
 
 
+class NativeLabelTests(unittest.TestCase):
+    def test_the_interface_still_says_what_the_native_suites_look_for(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(static_checks.NATIVE_LABELS, '{"save": "Save & connect", "to": "Connect to "}')
+        tree.write("web/src/shell/servers.tsx", 'save: "Save & connect", to: (name) => `Connect to ${name}`')
+        self.assertEqual(static_checks.run_check("native-labels", tree.root), [])
+        tree.write("web/src/shell/servers.tsx", 'save: "Save", title: "Connect to a server"')
+        self.assertEqual([error.split(": ")[1] for error in static_checks.run_check("native-labels", tree.root)],
+                         ["save", "to"])
+
+
 class RetiredSubsystemTests(unittest.TestCase):
     def setUp(self):
         self.tree = Tree()

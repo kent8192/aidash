@@ -506,6 +506,21 @@ def check_program_commands(root):
     return errors
 
 
+NATIVE_LABELS = "desktop/tests/labels.json"
+
+
+def check_native_labels(root):
+    """The native suites run only on three systems in CI, so the interface may lose a word that they look for."""
+    path = root / NATIVE_LABELS
+    if not path.exists():
+        return []
+    copy = "".join(source.read_text() for source in sorted((root / "web/src").rglob("*.ts*")))
+    # A label ending in a space goes on with a name.
+    return [f"{NATIVE_LABELS}: {name}: the interface no longer says {label!r}"
+            for name, label in json.loads(path.read_text()).items()
+            if (f"`{label}${{" if label.endswith(" ") else f'"{label}"') not in copy]
+
+
 def check_migrations_test(root, graph, by_app):
     """Reject merge-colliding global literal pins in migrations.rs (ADR 0265)."""
     path = root / MIGRATIONS_TEST
@@ -7447,6 +7462,7 @@ CHECKS = {
     "workspace-rls": check_workspace_rls,
     "retired-subsystems": check_retired_subsystems,
     "program-commands": check_program_commands,
+    "native-labels": check_native_labels,
     "gateway-grants": check_gateway_grants,
     "run-lifecycle-writes": check_run_lifecycle_writes,
     "tier2-protocols": check_tier2_protocols,

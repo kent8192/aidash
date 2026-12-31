@@ -1,9 +1,14 @@
 /* global window, document, history, location, innerHeight, describe, before, it */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { browser, $ } from "@wdio/globals";
 import { Key } from "webdriverio";
 
+/** The English words of the interface that this suite looks for. */
+const labels = JSON.parse(
+  readFileSync(new URL("../labels.json", import.meta.url), "utf8"),
+);
 const origins = JSON.parse(process.env.AIDASH_E2E_ORIGINS);
 const phase = process.env.AIDASH_E2E_PHASE;
 const status = async (index) =>
@@ -22,30 +27,29 @@ async function button(text) {
   await element.waitForClickable();
   await element.click();
 }
-const signIn = "Sign in to Aidash";
-const account = 'button[aria-label="Account settings"]';
+const account = `button[aria-label="${labels.account}"]`;
+const serverForm = `form[aria-label="${labels.addServer}"]`;
 /** Servers are chosen in the account menu, and beside the sign-in before it. */
 async function openServers() {
   if (await $(account).isExisting()) {
     await $(account).click();
-    await button("Add or remove servers…");
+    await button(labels.manageServers);
   } else {
-    await $('button[aria-label="Change the server"]').click();
+    await $(`button[aria-label="${labels.switchServer}"]`).click();
   }
-  await $('[role="dialog"] form[aria-label="Add a server"]').waitForExist();
+  await $(`[role="dialog"] ${serverForm}`).waitForExist();
 }
 async function connect(name) {
   await openServers();
   const server = await $(
-    `[role="dialog"] button[aria-label="Connect to ${name}"]`,
+    `[role="dialog"] button[aria-label="${labels.connectTo}${name}"]`,
   );
   await server.waitForClickable();
   await server.click();
 }
 async function add(name, origin) {
-  const form = 'form[aria-label="Add a server"]';
-  await $(`${form} input:not([type=url])`).setValue(name);
-  const url = await $(`${form} input[type=url]`);
+  await $(`${serverForm} input:not([type=url])`).setValue(name);
+  const url = await $(`${serverForm} input[type=url]`);
   if (process.platform === "win32") {
     // WebView2's clear command can leave React's controlled value in place.
     // Keyboard editing delivers the same input events as replacing a saved URL.
@@ -57,10 +61,10 @@ async function add(name, origin) {
     await url.setValue(origin);
   }
   assert.equal(await url.getValue(), origin);
-  await button("Save and connect");
+  await button(labels.saveServer);
 }
 async function authorize() {
-  await button("Sign in");
+  await button(labels.signIn);
   await $('nav a[href$="/tasks"]').waitForExist();
 }
 async function follow(text) {
@@ -69,7 +73,7 @@ async function follow(text) {
   await link.click();
 }
 async function openSharedTask(workspace) {
-  await $('button[aria-label^="Switch Workspace"]').click();
+  await $(`button[aria-label^="${labels.changeWorkspace}"]`).click();
   await follow(workspace);
   await follow("Compare three papers");
   await $('[role="log"]').waitForExist();
@@ -88,8 +92,8 @@ async function invoke(command, args = {}) {
 }
 async function logout() {
   await $(account).click();
-  await button("Log out on this device");
-  await textContains(signIn);
+  await button(labels.signOut);
+  await textContains(labels.signInTitle);
 }
 
 describe(`Native desktop ${phase} (${process.platform})`, () => {
@@ -104,7 +108,7 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
 
   if (phase === "login") {
     it("opens bundled UI, rejects unsafe origins and signs in through the external fixture", async () => {
-      await textContains("Connect to Aidash");
+      await textContains(labels.connectTitle);
       assert.match(
         (
           await invoke("save_connection", {
@@ -116,7 +120,7 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
       );
       await add("First", origins[0]);
       await authorize();
-      await textContains("Tasks");
+      await textContains(labels.tasks);
     });
 
     it("reads and answers a shared Task inside the window with the Bearer credential alone", async () => {
@@ -124,7 +128,7 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
       const composer = await $("#main textarea");
       await composer.waitForClickable();
       await composer.setValue("Written in the desktop app");
-      await button("Send");
+      await button(labels.send);
       await browser.waitUntil(
         async () =>
           (await $('[role="log"]').getText()).includes(
@@ -133,21 +137,21 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
         { timeoutMsg: "The message did not reach the conversation" },
       );
       // The Board is the same conversation without the small talk.
-      const board = '[aria-label="Show"] button:last-child';
+      const board = `[aria-label="${labels.filterView}"] button:last-child`;
       await $(board).click();
       await $(`${board}[aria-pressed="true"]`).waitForExist();
       await browser.waitUntil(
         async () => {
           const entries = await $('[role="log"]').getText();
           return [
-            "Exclusive work",
-            "Announcement",
-            "Finding",
-            "Progress",
-            "Handover",
-            "Question",
-            "Candidate submitted",
-            "Defect found by the Goal judge",
+            labels.claim,
+            labels.announcement,
+            labels.finding,
+            labels.progress,
+            labels.handover,
+            labels.question,
+            labels.candidate,
+            labels.defect,
           ].every((kind) => entries.includes(kind));
         },
         { timeoutMsg: "The Board did not show every kind of entry" },
@@ -179,7 +183,7 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
       assert(!(await $("body").getText()).includes("First lab"));
       assert.equal((await status(0)).requests.length, left);
       await connect("First");
-      await textContains(signIn);
+      await textContains(labels.signInTitle);
       await authorize();
       for (const index of [0, 1]) {
         const fixture = await status(index);
@@ -227,7 +231,7 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
     });
   } else if (phase === "restore") {
     it("does not restore or transmit HTTP refresh credentials in a new native process", async () => {
-      await textContains(signIn);
+      await textContains(labels.signInTitle);
       const first = await status(0);
       assert.equal(first.logins, 2);
       assert.equal(first.renewals, 0);
@@ -236,7 +240,7 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
       assert.equal(first.revokeRequests, 0);
       await authorize();
       await connect("Second");
-      await textContains(signIn);
+      await textContains(labels.signInTitle);
       await authorize();
       const second = await status(1);
       assert.equal(second.logins, 2);
@@ -248,14 +252,14 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
       assert.equal((await status(1)).revocations, 0);
       assert.equal((await status(1)).revokeRequests, 0);
       await connect("First");
-      await textContains(signIn);
+      await textContains(labels.signInTitle);
     });
   } else if (phase === "logged-out") {
     it("still requires interactive HTTP login after another native process restart", async () => {
-      await textContains(signIn);
+      await textContains(labels.signInTitle);
       assert.deepEqual(await invoke("desktop_access"), { value: null });
       await connect("Second");
-      await textContains(signIn);
+      await textContains(labels.signInTitle);
       assert.deepEqual(await invoke("desktop_access"), { value: null });
       for (const index of [0, 1]) {
         const fixture = await status(index);
