@@ -1,7 +1,7 @@
 //! `acp/` is a workspace of its own and shares no type with the domain. These
 //! tests compare what both sides say.
 use aidash_domain::{
-	AgentEngine, Notice, RunKind,
+	AgentEngine, Notice, PeerWait, RunKind,
 	agent_plugin::{self, Component, Finding, Outcome, PluginFile, Reason},
 	external_agent::GATEWAY_HEADER,
 	judgment::verdict::Verdict,
@@ -70,6 +70,27 @@ fn the_bridge_offers_aidash_s_own_tools_and_a_judge_the_ones_it_may_use() {
 	assert_eq!(judge, expected);
 	// They run what a Workspace Connection or a Workspace Script defines.
 	assert_eq!(others, ["connection_call", "script_invoke"]);
+	let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+	assert!(names.contains(&"participant_list"));
+	assert!(names.contains(&"peer_wait"));
+}
+
+#[test]
+fn peer_wait_arguments_accepted_by_the_bridge_deserialize_into_domain_peer_wait() {
+	let sample = serde_json::json!({
+		"any_of": [
+			{"kind": "reply", "message_id": "0190a5c0-0000-7000-8000-0000000000b1"},
+			{"kind": "artifact", "artifact_id": "0190a5c0-0000-7000-8000-0000000000b2", "minimum_version": 2},
+			{"kind": "message_from", "run_id": "0190a5c0-0000-7000-8000-0000000000c1"},
+			{"kind": "mention"},
+			{"kind": "claim_released", "claim_id": "0190a5c0-0000-7000-8000-0000000000d1", "claim_generation": 1},
+			{"kind": "elapsed", "seconds": 30}
+		],
+		"timeout_seconds": 300
+	});
+	let parsed: PeerWait = serde_json::from_value(sample).unwrap();
+	assert_eq!(parsed.any_of.len(), 6);
+	assert_eq!(parsed.timeout_seconds, Some(300));
 }
 
 /// The bridge's schema of `specialist_create` is tested with the same arguments.

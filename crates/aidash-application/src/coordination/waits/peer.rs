@@ -380,6 +380,33 @@ impl TaskState {
 			};
 			let run = self.runs.get_mut(&id).expect("waiting Run");
 			run.peer_wait_history.record(&wait, &resolution);
+			let harness = self
+				.activities
+				.iter()
+				.rev()
+				.find(|activity| activity.run_id == id)
+				.map_or(aidash_domain::HarnessKind::InternalModel, |a| {
+					a.harness_kind
+				});
+			self.record(
+				id,
+				harness,
+				aidash_domain::run_activity::NewActivity {
+					kind: aidash_domain::RunActivityKind::CoordinationCall,
+					label: "peer_wait".into(),
+					status: Some("done".into()),
+					started_at: wait.registered_at,
+					finished_at: Some(now),
+					usage: Default::default(),
+					payload: serde_json::Map::from_iter([
+						("tool_name".to_owned(), serde_json::json!("peer_wait")),
+						("peer_wait".into(), serde_json::to_value(&wait)?),
+						("resolved_at".into(), serde_json::json!(now)),
+						("resolution".into(), serde_json::to_value(&resolution)?),
+					]),
+				},
+				None,
+			)?;
 			self.resolve_wait(
 				id,
 				serde_json::to_value(PeerWaitOutcome::Resolved(resolution))?,

@@ -221,7 +221,7 @@ impl WorkspaceState {
 }
 
 impl TaskState {
-	fn record(
+	pub(super) fn record(
 		&mut self,
 		run: RunId,
 		harness: HarnessKind,

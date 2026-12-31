@@ -435,9 +435,15 @@ pub(crate) fn notices(
 			("priority".into(), json!(notice.priority)),
 			("delivery_state".into(), json!(notice.delivery_state)),
 			("interrupted".into(), json!(notice.interrupted_at.is_some())),
+			("created_at".into(), json!(notice.created_at)),
+			("presented_at".into(), json!(notice.presented_at)),
+			("interrupted_at".into(), json!(notice.interrupted_at)),
 			("latency_ms".into(), json!(latency)),
 			("task_seq".into(), json!(notice.task_seq)),
 		]);
+		if let Some(reason) = &notice.reason {
+			payload.insert("reason".into(), json!(reason));
+		}
 		if let Some(message) = kind.get("message_id") {
 			payload.insert("message_id".into(), message.clone());
 		}
