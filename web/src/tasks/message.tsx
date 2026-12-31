@@ -16,7 +16,7 @@ import { localized, useCopy, useI18n } from "../ui";
 import { boardTone, hasNewerVersion } from "./board-model";
 import { ClaimNow } from "./claims";
 import { useTask } from "./context";
-import { showMentions } from "./conversation-model";
+import { bodyParts, showMentions } from "./conversation-model";
 import { taskWords } from "./copy";
 import { RunName } from "./run-name";
 
@@ -100,17 +100,44 @@ export function ArtifactLinks({
   );
 }
 
+/** Somebody a Message is for, by name. */
+export function MentionPill({ name }: { name: string }) {
+  return (
+    <span className="inline-block max-w-full rounded bg-brand/15 px-1 font-medium text-brand">
+      @{name}
+    </span>
+  );
+}
+
 /** A person's words as they typed them, a Run's as the Markdown it writes. */
-export function MessageBody({ message }: { message: Message }) {
-  const { mentionName } = useTask();
-  const body = showMentions(message.body, mentionName);
+export function MessageText({
+  message,
+  nameOf,
+}: {
+  message: Message;
+  /** `null` for an id that stands for nobody known here. */
+  nameOf: (id: string) => string | null;
+}) {
+  const withPills = (text: string): ReactNode =>
+    bodyParts(text, nameOf).map((part, index) =>
+      "text" in part ? (
+        part.text
+      ) : (
+        <MentionPill key={index} name={part.mention} />
+      ),
+    );
   return message.author_kind === "person" ? (
     <p className="whitespace-pre-wrap text-sm leading-relaxed [overflow-wrap:anywhere]">
-      {body}
+      {withPills(message.body)}
     </p>
   ) : (
-    <MarkdownText source={body} />
+    <MarkdownText source={message.body} renderText={withPills} />
   );
+}
+/** The same inside the page of its Task. */
+export function MessageBody({ message }: { message: Message }) {
+  const { mentionName } = useTask();
+  return <MessageText message={message} nameOf={mentionName} />;
 }
 
 /** Who said what kind of thing when, above a Message or a Board entry. */

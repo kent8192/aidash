@@ -439,7 +439,7 @@ test.describe("a question of the Goal judge", () => {
     await expect(question(page)).toContainText("The Goal does not say.");
     const box = page.getByRole("textbox", { name: "Message" });
     await box.fill("Let me think.");
-    await page.getByRole("button", { name: /^Send ⌘/ }).click();
+    await page.getByRole("button", { name: "Send", exact: true }).click();
     await expect(page.getByRole("log")).toContainText("Let me think.");
     await catchUp(page);
     await expect(question(page)).toBeVisible();

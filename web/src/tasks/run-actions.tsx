@@ -1,17 +1,38 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { MessageCircleQuestion, RotateCcw, Square } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  MessageCircleQuestion,
+  RotateCcw,
+  SendHorizontal,
+  Square,
+} from "lucide-react";
+import {
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { toast } from "sonner";
 import { api } from "../api/client";
+import { messageOf } from "../api/errors";
 import { queries, taskKey, workspaceKey } from "../api/queries";
-import type { RunRedoResult, TaskRun } from "../api/types";
-import { ConfirmDialog, FormFooter, onSubmit } from "../components/form";
-import { formClass, Hint } from "../components/patterns";
+import type { Message, NewMessage, RunRedoResult, TaskRun } from "../api/types";
+import { ConfirmDialog, Loaded, onSubmit } from "../components/form";
+import { Alert, Hint } from "../components/patterns";
 import { Button } from "../components/ui/button";
-import { Textarea } from "../components/ui/textarea";
-import { Field, localized, Modal, useCopy } from "../ui";
-import { composeMessage } from "./conversation-model";
+import { composerClass, composerInputClass } from "../components/ui/control";
+import { formatDateTime } from "../format";
+import { inComposition } from "../ime";
+import { cn } from "../lib/utils";
+import { usePeople } from "../people";
+import { localized, Modal, useCopy, useI18n } from "../ui";
+import { useWorkspace } from "../workspaces/context";
+import { composeMessage, threadWith, unsent } from "./conversation-model";
+import { taskWords } from "./copy";
+import { MentionPill, MessageText } from "./message";
 import { MESSAGE_MAX } from "./model";
+import { useRuns } from "./use-runs";
 
 const text = localized(
   {
@@ -28,11 +49,15 @@ const text = localized(
     redone: (name: string) => `A new Run of ${name} started`,
     ask: "Ask Agent",
     askTitle: (name: string) => `Ask ${name}`,
-    question: "Question",
-    askHint:
-      "It is posted to the Task conversation, and the Agent reads it on its next turn.",
-    send: "Send question",
-    asked: "Question sent to the Task conversation",
+    threadLog: (name: string) => `Messages with ${name}`,
+    emptyThread: (name: string) =>
+      `No direct messages with ${name} yet. Send a message below — it will be delivered on the next turn.`,
+    messageLabel: "Message",
+    messagePlaceholder: (name: string) => `Message @${name}…`,
+    keysHint: "Enter to send · Shift+Enter for new line",
+    askHint: "Posted to the Task conversation and delivered on the next turn.",
+    send: "Send",
+    you: "You",
   },
   {
     label: (name) => `${name} への操作`,
@@ -48,10 +73,15 @@ const text = localized(
     redone: (name) => `${name} の新しい Run を開始しました`,
     ask: "本人に聞く",
     askTitle: (name) => `${name} に聞く`,
-    question: "質問",
-    askHint: "タスクの会話に投稿され、エージェントは次のターンで読みます。",
-    send: "質問を送る",
-    asked: "タスクの会話に質問を投稿しました",
+    threadLog: (name) => `${name} とのやり取り`,
+    emptyThread: (name) =>
+      `まだ ${name} とのやり取りはありません。下の入力欄からメッセージを送ると、次のターンで本人に届きます。`,
+    messageLabel: "メッセージ",
+    messagePlaceholder: (name) => `@${name} にメッセージを送る…`,
+    keysHint: "Enter で送信 · Shift+Enter で改行",
+    askHint: "タスクの会話に投稿され、次のターンで本人に届きます。",
+    send: "送信",
+    you: "あなた",
   },
 );
 
@@ -187,41 +217,165 @@ export function useRefresh({ ws, task }: Pick<RunTarget, "ws" | "task">) {
     ]);
 }
 
-/** One question to one Run, which its Task's conversation keeps. */
+/**
+ * What was said with one Run, and a box to say more. It opens outside of the
+ * Task's page too, so it reads the Task by itself.
+ */
 function AskDialog({ run, close }: { run: RunTarget; close: () => void }) {
   const copy = useCopy(text);
-  const client = useQueryClient();
-  const [question, setQuestion] = useState("");
   const { ws, task, id, name } = run;
-  const message = composeMessage(question, { to: "run", run: id });
-  const ask = useMutation({
-    mutationFn: () => api.messages.create(ws, task, message),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: taskKey(ws, task) });
-      toast.success(copy.asked);
-      close();
+  const messages = useQuery(queries.messages(ws, task, true));
+  const input = useRef<HTMLTextAreaElement>(null);
+  return (
+    <Modal title={copy.askTitle(name)} close={close} initialFocus={input}>
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        <span aria-hidden className="size-2 shrink-0 rounded-full bg-success" />
+        <span className="min-w-0 text-[13px]">
+          <MentionPill name={name} />
+        </span>
+        <Hint>{copy.askHint}</Hint>
+      </div>
+      <Loaded query={messages}>
+        {(loaded) => <Thread run={run} messages={threadWith(id, loaded)} />}
+      </Loaded>
+      <ThreadComposer run={run} input={input} />
+    </Modal>
+  );
+}
+
+function Thread({ run, messages }: { run: RunTarget; messages: Message[] }) {
+  const copy = useCopy(text);
+  const words = useCopy(taskWords);
+  const { locale } = useI18n();
+  const { identity } = useWorkspace();
+  const people = usePeople();
+  const { data: task } = useQuery(queries.task(run.ws, run.task));
+  const { names } = useRuns(task?.runs ?? []);
+  const log = useRef<HTMLDivElement>(null);
+  const newest = messages.at(-1)?.id;
+  useLayoutEffect(() => {
+    const element = log.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }, [newest]);
+  // Whoever opened this may call the Run by another name than its Task does.
+  const runName = (id: string) =>
+    id === run.id ? run.name : (names.get(id) ?? null);
+  const personName = (id: string) =>
+    id === identity ? copy.you : people.nameOf(id);
+  const authorName = (message: Message) => {
+    switch (message.author_kind) {
+      case "run":
+        return runName(message.author_id) ?? "…";
+      case "person":
+        return personName(message.author_id);
+      case "system":
+        return words.aidash;
+    }
+  };
+  return (
+    <div
+      ref={log}
+      role="log"
+      aria-label={copy.threadLog(run.name)}
+      className="max-h-[45dvh] min-h-32 min-w-0 overflow-y-auto rounded-lg border border-border bg-surface"
+    >
+      {messages.length === 0 && (
+        <Hint className="px-3 py-2.5">{copy.emptyThread(run.name)}</Hint>
+      )}
+      {messages.map((message) => (
+        <article key={message.id} className="grid min-w-0 gap-0.5 px-3 py-2">
+          <header className="flex min-w-0 items-baseline gap-2">
+            <span className="min-w-0 truncate text-[13px] font-semibold text-foreground">
+              {authorName(message)}
+            </span>
+            <time
+              dateTime={message.created_at}
+              className="shrink-0 font-mono text-[11px] text-faint"
+            >
+              {formatDateTime(message.created_at, locale)}
+            </time>
+          </header>
+          <MessageText
+            message={message}
+            nameOf={(id) =>
+              runName(id) ?? (people.isMember(id) ? personName(id) : null)
+            }
+          />
+        </article>
+      ))}
+    </div>
+  );
+}
+
+function ThreadComposer({
+  run: { ws, task, id, name },
+  input,
+}: {
+  run: RunTarget;
+  input: RefObject<HTMLTextAreaElement | null>;
+}) {
+  const copy = useCopy(text);
+  const client = useQueryClient();
+  const keys = useId();
+  const [draft, setDraft] = useState("");
+  const message = composeMessage(draft, { to: "run", run: id });
+  const send = useMutation({
+    mutationFn: ({ message }: { message: NewMessage; sent: string }) =>
+      api.messages.create(ws, task, message),
+    onSuccess: (_, { sent }) => {
+      setDraft((current) => unsent(current, sent));
+      input.current?.focus();
+      return client.invalidateQueries({ queryKey: taskKey(ws, task) });
     },
   });
+  const ready =
+    draft.trim() !== "" &&
+    message.body.length <= MESSAGE_MAX &&
+    !send.isPending;
+  const submit = () => {
+    if (ready) send.mutate({ message, sent: draft });
+  };
   return (
-    <Modal title={copy.askTitle(name)} close={close}>
-      <form className={formClass} onSubmit={onSubmit(() => ask.mutate())}>
-        <Field label={copy.question}>
-          <Textarea
-            required
-            rows={4}
-            value={question}
-            onChange={(event) => setQuestion(event.target.value)}
+    <form className="grid min-w-0 gap-2" onSubmit={onSubmit(submit)}>
+      {send.isError && <Alert>{messageOf(send.error)}</Alert>}
+      <div className={composerClass}>
+        <div className="flex min-w-0 items-start gap-2 px-3 pt-2.5">
+          <span className="max-w-[40%] shrink-0 text-[13px] leading-relaxed">
+            <MentionPill name={name} />
+          </span>
+          <textarea
+            ref={input}
+            rows={2}
+            value={draft}
+            maxLength={MESSAGE_MAX}
+            aria-label={copy.messageLabel}
+            aria-describedby={keys}
+            placeholder={copy.messagePlaceholder(name)}
+            className={cn(composerInputClass, "max-h-[30dvh] flex-1")}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (inComposition(event) || event.key !== "Enter") return;
+              if (event.shiftKey) return;
+              event.preventDefault();
+              submit();
+            }}
           />
-        </Field>
-        <Hint>{copy.askHint}</Hint>
-        <FormFooter
-          label={copy.send}
-          pending={ask.isPending}
-          disabled={!question.trim() || message.body.length > MESSAGE_MAX}
-          error={ask.error}
-          cancel={close}
-        />
-      </form>
-    </Modal>
+        </div>
+        <div className="flex min-w-0 items-center gap-2 py-1.5 pl-3 pr-1.5">
+          <span id={keys} className="min-w-0 text-[11px] text-faint">
+            {copy.keysHint}
+          </span>
+          <Button
+            type="submit"
+            size="sm"
+            className="ml-auto shrink-0"
+            disabled={!ready}
+          >
+            <SendHorizontal aria-hidden />
+            {copy.send}
+          </Button>
+        </div>
+      </div>
+    </form>
   );
 }
