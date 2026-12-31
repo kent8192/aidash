@@ -95,16 +95,16 @@ def only(rows, label):
 
 
 class ScriptedModel:
-    """An OpenAI-compatible model on a loopback port that answers from `reply(body)`.
+    """An OpenAI-compatible model that answers from `reply(body)`, on a loopback port unless `address` names another.
 
     It is a protocol fixture, not a test of model quality. `requests` keeps every body in order.
     """
 
-    def __init__(self):
+    def __init__(self, address=("127.0.0.1", 0)):
         self.lock = threading.Lock()
         self.requests = []
         self.errors = []
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self.server = http.server.ThreadingHTTPServer(address, self._handler())
         self.server.daemon_threads = True
         self.origin = f"http://127.0.0.1:{self.server.server_port}"
 
@@ -201,6 +201,26 @@ class Person:
         self.api = session.api
         who = session.api("/api/session")
         self.tenant, self.workspace = who["default_tenant_id"], who["default_workspace_id"]
+
+
+def scripted_agent(sql, person, origin, name, instructions):
+    """An Agent of the person's Tenant that runs on the scripted model at `origin`.
+
+    People can add only Models of a provider they connected, so a Keyless one enters by `sql`.
+    """
+    identifier = str(uuid.uuid4())
+    definition = json.dumps({
+        "provider": "openai_compatible", "model_id": "scripted", "endpoint": f"{origin}/v1", "streaming": False,
+        "context_window": 128000, "provider_max_output_tokens": 16384, "modalities": ["text"], "media_routes": [],
+        "reasoning_effort": None, "cost": {"estimate_nanocredits": 20_000_000},
+    })
+    sql("INSERT INTO tenant_models (id, tenant_id, name, connection_id, definition, enabled, created_by, created_at) "
+        f"VALUES ('{identifier}', '{person.tenant}', 'Scripted {name}', NULL, '{definition}', true, NULL, now());")
+    return person.api(f"/api/tenants/{person.tenant}/agents", {
+        "name": name, "description": "Follows the script of an acceptance test.", "instructions": instructions,
+        "engine": {"kind": "internal_model", "model_id": identifier},
+        "skill_ids": [], "plugin_ids": [], "removed_default_tools": [],
+    })
 
 
 class Stack:
@@ -345,20 +365,4 @@ class Stack:
             **{**self.settings, **extra}), self.state)
 
     def agent(self, person, model, name, instructions):
-        """An Agent of the person's Tenant that runs on the scripted model.
-
-        People can add only Models of a provider they connected, so a Keyless one enters by SQL.
-        """
-        identifier = str(uuid.uuid4())
-        definition = json.dumps({
-            "provider": "openai_compatible", "model_id": "scripted", "endpoint": f"{model.origin}/v1", "streaming": False,
-            "context_window": 128000, "provider_max_output_tokens": 16384, "modalities": ["text"], "media_routes": [],
-            "reasoning_effort": None, "cost": {"estimate_nanocredits": 20_000_000},
-        })
-        self.sql("INSERT INTO tenant_models (id, tenant_id, name, connection_id, definition, enabled, created_by, created_at) "
-                 f"VALUES ('{identifier}', '{person.tenant}', 'Scripted {name}', NULL, '{definition}', true, NULL, now());")
-        return person.api(f"/api/tenants/{person.tenant}/agents", {
-            "name": name, "description": "Follows the script of an acceptance test.", "instructions": instructions,
-            "engine": {"kind": "internal_model", "model_id": identifier},
-            "skill_ids": [], "plugin_ids": [], "removed_default_tools": [],
-        })
+        return scripted_agent(self.sql, person, model.origin, name, instructions)

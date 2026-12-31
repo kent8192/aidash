@@ -4,6 +4,8 @@ import unittest
 import unittest.mock
 
 import acceptance_stack
+import cluster_acceptance
+import cluster_fixture
 import e2e_worker_stack as stack
 import golden_path
 
@@ -71,6 +73,37 @@ class ScriptTests(unittest.TestCase):
         for rows in ([], ["row", "row"]):
             with self.subTest(rows=rows), self.assertRaisesRegex(AssertionError, "expected one row"):
                 acceptance_stack.only(rows, "row")
+
+
+class ClusterTests(unittest.TestCase):
+    """The run on Kubernetes is manual, so these are its only checks in CI."""
+
+    def test_the_model_in_a_pod_reports_its_state_and_learns_that_the_worker_is_dead(self):
+        with cluster_fixture.ClusterModel(("127.0.0.1", 0)) as model:
+            self.assertEqual(cluster_acceptance.model_status(model.origin), {"holding": False, "requests": 0, "errors": []})
+            cluster_acceptance.model_status(model.origin, "/interrupted", b"")
+            self.assertTrue(model.interrupted.is_set())
+            model.errors.append(AssertionError("a refused call"))
+            with self.assertRaisesRegex(AssertionError, "a refused call"):
+                cluster_acceptance.model_status(model.origin)
+
+    def test_the_server_and_the_workers_share_blobs_and_only_the_server_gets_the_issuer(self):
+        def patched(kind, name):
+            manifest = {"kind": kind, "metadata": {"name": name}, "spec": {"template": {"spec": {
+                "volumes": [], "containers": [{"name": "aidash", "volumeMounts": []}]}}}}
+            pod = cluster_acceptance.with_fixtures(manifest, 4100)["spec"]["template"]["spec"]
+            return [volume["name"] for volume in pod["volumes"]], [container["name"] for container in pod["containers"]]
+        self.assertEqual(patched("Deployment", "ops-aidash-server"), (["blobs"], ["aidash", "oidc-relay"]))
+        self.assertEqual(patched("Deployment", "ops-aidash-worker"), (["blobs"], ["aidash"]))
+        self.assertEqual(patched("Deployment", "ops-frontend"), ([], ["aidash"]))
+
+    def test_a_pod_gets_every_script_that_its_program_imports(self):
+        shipped = set(cluster_acceptance.FIXTURE_FILES)
+        for name in shipped:
+            source = (cluster_acceptance.ROOT / "scripts" / name).read_text()
+            for local in (cluster_acceptance.ROOT / "scripts").glob("*.py"):
+                if f"\nfrom {local.stem} import " in source or f"\nimport {local.stem}\n" in source:
+                    self.assertIn(local.name, shipped, name)
 
 
 class ReleaseWorkerStackTests(unittest.TestCase):

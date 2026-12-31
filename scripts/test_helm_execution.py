@@ -1682,5 +1682,23 @@ class MetadataServerEgressTest(unittest.TestCase):
         self.assertFalse(self.selects(selector, {self.label: ''}))
 
 
+
+class ClusterAcceptanceTests(unittest.TestCase):
+    def test_the_chart_still_has_what_the_run_on_kubernetes_changes_and_waits_for(self):
+        """The run itself is manual (scripts/test-cluster.sh)."""
+        import cluster_acceptance
+        import cluster_workload_certificates
+
+        manifests = cluster_workload_certificates.render(
+            cluster_acceptance.RELEASE, 'acceptance', 'uid', 'aidash:test', 'postgres:test', cluster_acceptance.DATABASE,
+            cluster_acceptance.values('aidash-frontend:test'))
+        names = {f"{obj['kind']}/{obj['metadata']['name']}".lower() for obj in manifests}
+        self.assertLessEqual({cluster_acceptance.SERVER, cluster_acceptance.WORKER, 'job/ops-migrate-1', 'statefulset/ops-postgres',
+                              'deployment/ops-frontend', 'service/ops-aidash', 'scaledobject/ops-aidash-worker'}, names)
+        shared = [obj['metadata']['name'] for obj in manifests
+                  if 'blobs' in json.dumps(cluster_acceptance.with_fixtures(obj, 4100))]
+        self.assertEqual(sorted(shared), ['ops-aidash-server', 'ops-aidash-worker'])
+
+
 if __name__ == '__main__':
     unittest.main()
