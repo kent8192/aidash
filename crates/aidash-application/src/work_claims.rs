@@ -134,16 +134,17 @@ impl WorkspaceState {
 			resource.input_version,
 		)?;
 		let state = self.task_mut(auth.task_id)?;
+		state.resolve_peer_waits(now)?;
 		let (claim, acquired) = match state.claims.iter_mut().find(|c| c.resource == resource) {
 			Some(claim) => {
 				let acquired = claim.acquire(
 					&run,
 					&auth,
 					|id| {
-						state
-							.runs
-							.get(&id)
-							.is_some_and(|r| r.phase.is_executing() && !r.lease_has_expired(now))
+						state.runs.get(&id).is_some_and(|r| {
+							(r.phase.is_executing() && !r.lease_has_expired(now))
+								|| r.wait_reason == Some(aidash_domain::WaitReason::Peer)
+						})
 					},
 					now,
 				)?;
@@ -159,7 +160,7 @@ impl WorkspaceState {
 		let id = claim.id;
 		if matches!(acquired, Acquisition::Granted(_)) {
 			let message = Message::of_claim(Uuid::new_v4().into(), &state.task, claim);
-			state.announce(message);
+			state.announce(message)?;
 		}
 		Ok((id, acquired))
 	}
@@ -204,7 +205,8 @@ impl WorkspaceState {
 			.iter_mut()
 			.find(|c| c.id == held.claim_id)
 			.ok_or_else(missing_claim)?;
-		Ok(claim.release(&run, &auth, held.claim_generation, now)?)
+		claim.release(&run, &auth, held.claim_generation, now)?;
+		state.resolve_peer_waits(now)
 	}
 
 	/// The authoritative digest, size and storage key come from a completed blob write.
@@ -289,13 +291,20 @@ impl WorkspaceState {
 				workspace_id: auth.workspace_id,
 				task_id: auth.task_id,
 				author: Author::Run(auth.run_id),
+				recipient_run_ids: vec![],
+				priority: Default::default(),
+				reason: None,
+				task_seq: 0,
+				goal_revision: None,
 				reply_to_id: None,
 				board_kind: Some(kind),
 				body,
 				artifact_refs: vec![artifact.reference()],
 				claim_id: Some(held.claim_id),
 				created_at: now,
-			});
+			})?;
+		} else {
+			state.resolve_peer_waits(now)?;
 		}
 		Ok(artifact)
 	}

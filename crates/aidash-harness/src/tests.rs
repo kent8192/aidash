@@ -1,6 +1,8 @@
 mod long_runs;
 
 use super::*;
+
+mod notices;
 use crate::{
 	agent::Progress,
 	execution::terminal::{self, OutcomeSink},
@@ -45,6 +47,7 @@ struct Transport {
 	replies: Mutex<VecDeque<Result<ModelResponse>>>,
 	refresh: AtomicBool,
 	started: tokio::sync::Notify,
+	resume: tokio::sync::Notify,
 }
 impl Transport {
 	fn reply(&self, calls: Vec<ToolCall>, text: &str) {
@@ -76,7 +79,14 @@ impl ModelProvider for Transport {
 		let next = self.replies.lock().unwrap().pop_front();
 		match next {
 			Some(result) => result,
-			None => std::future::pending().await,
+			None => {
+				self.resume.notified().await;
+				self.replies
+					.lock()
+					.unwrap()
+					.pop_front()
+					.expect("a delayed model reply")
+			}
 		}
 	}
 	async fn infer_attempt(
@@ -114,6 +124,10 @@ impl Runtime for Environment {
 
 	async fn bind(&self, _: &mut OutsideTx, _: &TaskRun, _: AttemptId) -> Result<Binding> {
 		let tools = [
+			"message_post",
+			"message_read",
+			"participant_list",
+			"peer_wait",
 			"candidate_submit",
 			"help_request",
 			"specialist_create",
@@ -619,10 +633,20 @@ async fn a_quantum_checkpoints_the_reply_and_drain_blocks_new_leases() {
 			fx.repo.snapshot().tasks[&fx.space.task_id].runs[&fx.space.run_id]
 		);
 		fx.drain.send_replace(false);
-		assert_eq!(
-			fx.run(outside, fx.space).await.unwrap(),
-			Some(RunPhase::Retired)
-		);
+		let (auth, phase) = fx
+			.worker
+			.execute_task_next_with_news(
+				outside,
+				fx.space.workspace_id,
+				fx.space.task_id,
+				watch::channel(None).1,
+				watch::channel(0).1,
+			)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(auth.run_id, fx.space.run_id);
+		assert_eq!(phase, RunPhase::Retired);
 		assert_eq!(fx.runtime.model.prompts.lock().unwrap().len(), 1);
 	})
 	.await
@@ -1125,6 +1149,10 @@ async fn aidashs_own_loop_records_the_same_kinds_of_steps_as_an_external_agent()
 			.transact(outside, fx.space.workspace_id, move |state, now| {
 				let owner = state.tenant.owner_identity_id;
 				let question = aidash_domain::message::NewMessage {
+					recipient_run_ids: vec![fx.space.run_id],
+					priority: Default::default(),
+					reason: None,
+					task_seq: 0,
 					id: Uuid::new_v4().into(),
 					reply_to: None,
 					board_kind: Some(aidash_domain::message::BoardEntryKind::Question),
@@ -1341,6 +1369,7 @@ async fn a_run_whose_model_is_turned_off_leaves_a_copy_of_every_step() {
 #[rstest::rstest]
 #[case::for_a_person("human_request", json!({"question":"Which edition?"}), RunPhase::WaitingForHuman)]
 #[case::for_a_tool("slow_tool", json!({}), RunPhase::WaitingForOperation)]
+#[case::for_a_peer("peer_wait", json!({"any_of":[{"kind":"elapsed","seconds":60}]}), RunPhase::WaitingForOperation)]
 #[tokio::test]
 async fn a_tool_that_makes_the_run_wait_saves_the_step_it_ends(
 	#[case] tool: &str,
@@ -1571,7 +1600,7 @@ async fn a_short_database_outage_does_not_cut_a_step_whose_lease_still_runs() {
 	let outage = Duration::from_millis(12_500);
 	let (phase, failed) = renewals(outage, pool_timed_out).await;
 	assert_eq!(phase.unwrap(), Some(RunPhase::Ready));
-	assert_eq!(failed, 3, "asked again each second");
+	assert_eq!(failed, 10, "from the 3rd second on, each second");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1580,7 +1609,7 @@ async fn a_step_is_cut_before_a_lease_that_nobody_can_renew_runs_out() {
 	let outage = Duration::from_secs(60);
 	let (phase, failed) = renewals(outage, pool_timed_out).await;
 	assert!(matches!(phase, Err(Error::TemporaryDatabase(_))));
-	assert_eq!(failed, 19, "from the 10th second to the 28th");
+	assert_eq!(failed, 26, "from the 3rd second to the 28th");
 	// The outage itself is waited for as well.
 	assert_eq!(begun.elapsed(), outage);
 }

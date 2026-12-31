@@ -2,6 +2,7 @@ import type {
   GoalRevision,
   Message,
   NewMessage,
+  NoticePriority,
   TaskDetail,
 } from "../api/types.ts";
 
@@ -26,7 +27,7 @@ export const composeMessage = (
     case "question":
       return { body, board_kind: "question" };
     case "run":
-      return { body: `@${audience.run} ${body}` };
+      return { body, recipient_run_ids: [audience.run] };
     case "author":
       return { body, reply_to_id: audience.message };
   }
@@ -39,9 +40,16 @@ const mentionedId = new RegExp(`@(${ID})`, "gi");
 export type BodyPart = { text: string } | { mention: string };
 /** An id that `nameOf` does not know stays a part of the words. */
 export const bodyParts = (
-  body: string,
+  message: Message,
   nameOf: (id: string) => string | null,
+  body = message.body,
 ): BodyPart[] => {
+  if (
+    message.recipient_run_ids !== undefined ||
+    message.task_seq !== undefined ||
+    message.priority !== undefined
+  )
+    return [{ text: body }];
   const parts: BodyPart[] = [];
   let from = 0;
   for (const { 0: written, 1: id, index } of body.matchAll(mentionedId)) {
@@ -56,10 +64,10 @@ export const bodyParts = (
 };
 /** Writes `@<id>` as the name of the Run or person it stands for. */
 export const showMentions = (
-  body: string,
+  message: Message,
   nameOf: (id: string) => string | null,
 ): string => {
-  return bodyParts(body, nameOf)
+  return bodyParts(message, nameOf)
     .map((part) => ("text" in part ? part.text : `@${part.mention}`))
     .join("");
 };
@@ -97,7 +105,7 @@ export const activeMentionQuery = (
   return null;
 };
 
-export type NamedRun = { id: string; name: string };
+export type NamedRun = { id: string; name: string; waiting?: boolean };
 /** What `@` can stand for besides a Run, in each language. */
 const handles = {
   question: ["question", "質問"],
@@ -111,8 +119,7 @@ export type MentionCandidate =
 const folded = (text: string) => text.normalize("NFKC").toLowerCase();
 
 /**
- * Whom `query` can still mean: names that begin with it first, and of those
- * the Runs that work, then all Runs at once, then the Runs that ended.
+ * Show matching live Runs before the shared handles. Prefix matches come first.
  */
 export const mentionCandidates = (
   query: string,
@@ -121,19 +128,16 @@ export const mentionCandidates = (
   special: Record<Handle, string> | null,
 ): MentionCandidate[] => {
   const wanted = folded(query);
-  const run = (active: boolean) =>
-    runs
-      .filter((candidate) => candidate.active === active)
-      .map((candidate) => ({ ...candidate, kind: "run" as const }));
   const all: MentionCandidate[] = [
-    ...run(true),
+    ...runs
+      .filter((candidate) => candidate.active)
+      .map((candidate) => ({ ...candidate, kind: "run" as const })),
     ...(special
       ? (["question", "everyone"] as const).map((kind) => ({
           kind,
           name: special[kind],
         }))
       : []),
-    ...run(false),
   ];
   const place = (candidate: MentionCandidate) => {
     const names =
@@ -174,47 +178,52 @@ export const withoutHandle = (text: string, kind: Handle): string => {
   return text.replace(directives[kind], "$1");
 };
 
-/** Writes `@<name>` of a Run as `@<id>`, which is what a Run hears. */
-const encodeRuns = (text: string, runs: readonly NamedRun[]): string => {
-  if (runs.length === 0) return text;
-  const names = runs
-    .map(({ name }) => name)
-    .sort((left, right) => right.length - left.length)
-    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  // An id that is there already goes first, so that no name matches inside
-  // it. An address such as `ren@critic.example` mentions nobody.
-  const written = new RegExp(
-    `(?<![A-Za-z0-9])${SIGN}(?:(${ID})|(${names.join("|")})(?=$|[\\s\\p{P}\\p{S}]))`,
-    "giu",
-  );
-  return text.replace(written, (whole, id?: string, name?: string) => {
-    if (id || !name) return whole;
-    const run =
-      runs.find((candidate) => candidate.name === name) ??
-      runs.find((candidate) => folded(candidate.name) === folded(name));
-    return run ? `@${run.id}` : whole;
-  });
-};
-
-/** A Message as its author typed it, in the form that the server reads. */
+/** Only the picker knows the recipients. Text (including pasted IDs) is prose. */
 export const encodeConversationMessage = (
   raw: string,
-  runs: readonly NamedRun[],
-  { replyTo, asQuestion = false }: { replyTo?: Message; asQuestion?: boolean },
+  {
+    replyTo,
+    asQuestion,
+    recipientRunIds = [],
+    priority = "normal",
+    reason,
+  }: {
+    replyTo?: Message;
+    asQuestion?: boolean;
+    recipientRunIds?: readonly string[];
+    priority?: NoticePriority;
+    reason?: string;
+  } = {},
 ): NewMessage => {
-  const named = encodeRuns(raw, runs);
-  const unasked = withoutHandle(named, "question");
-  const body = withoutHandle(unasked, "everyone");
-  if (replyTo)
-    return composeMessage(body, { to: "author", message: replyTo.id });
-  if (asQuestion || unasked !== named)
-    return composeMessage(body, { to: "question" });
-  const mentionsRun = [...body.matchAll(mentionedId)].some(([, id]) =>
-    runs.some((run) => run.id === id.toLowerCase()),
-  );
-  return mentionsRun && body === unasked
-    ? { body: body.trim() }
-    : composeMessage(body, { to: "everyone" });
+  const unasked = withoutHandle(raw, "question");
+  const body = withoutHandle(unasked, "everyone").trim();
+  const directed = recipientRunIds.length > 0;
+  const message = replyTo
+    ? composeMessage(body, { to: "author", message: replyTo.id })
+    : asQuestion || unasked !== raw
+      ? composeMessage(body, { to: "question" })
+      : directed && body === unasked.trim()
+        ? { body }
+        : composeMessage(body, { to: "everyone" });
+  return {
+    ...message,
+    ...((directed || priority === "urgent") && {
+      recipient_run_ids: [...new Set(recipientRunIds)],
+    }),
+    ...(priority !== "normal" && { priority }),
+    ...(priority === "urgent" && { reason: reason?.trim() }),
+  };
+};
+
+/** The explicit recipients and the author of a reply target only count once. */
+export const addressedRuns = (
+  message: Message,
+  reply?: Message,
+): Set<string> => {
+  const recipients = new Set(message.recipient_run_ids);
+  if (reply?.author_kind === "run") recipients.add(reply.author_id);
+  if (message.author_kind === "run") recipients.delete(message.author_id);
+  return recipients;
 };
 
 /** What was said between people and one Run, in the order it was said. */
@@ -226,7 +235,7 @@ export const threadWith = (
   return messages.filter((message) => {
     const inside =
       (message.author_kind === "run" && message.author_id === run) ||
-      message.body.toLowerCase().includes(`@${run}`) ||
+      message.recipient_run_ids?.includes(run) ||
       (message.reply_to_id !== null && thread.has(message.reply_to_id));
     if (inside) thread.add(message.id);
     return inside;

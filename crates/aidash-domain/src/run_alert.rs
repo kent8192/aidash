@@ -30,6 +30,7 @@ text_enum! {
 		ModelReplyOverdue => "model_reply_overdue",
 		/// The Run has waited for [`OVERDUE_AFTER`], and for no person.
 		WaitingOverdue => "waiting_overdue",
+		NoticeDeliveryBlocked => "notice_delivery_blocked",
 		/// The Run executes and makes no progress.
 		RunStalled => "run_stalled",
 		/// The same call gave the same result [`STREAK`] times in a row.
@@ -47,6 +48,7 @@ text_enum! {
 		ModelUnbound => "model_unbound",
 		/// The Task has room for it, and no Worker has.
 		WorkerSlot => "worker_slot",
+		PeerWait => "peer_wait",
 	}
 
 	/// How a Run that goes on is doing.
@@ -116,7 +118,9 @@ impl RunTrouble {
 		let count = self.streak_count.unwrap_or_default();
 		match self.kind {
 			RunAlertKind::ModelReplyOverdue => "The model has not replied for 5 minutes.".into(),
+			RunAlertKind::NoticeDeliveryBlocked => "An overdue Notice is blocking progress.".into(),
 			RunAlertKind::WaitingOverdue => match subject {
+				Some("peer_wait") => "The Peer Wait has missed its deadline.".into(),
 				Some("worker_slot") => {
 					"The Run has waited 5 minutes for a free Worker slot.".into()
 				}

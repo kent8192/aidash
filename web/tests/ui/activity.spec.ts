@@ -50,6 +50,72 @@ const showRuns = (page: Page) =>
     .getByRole("button", { name: "Runs" })
     .click();
 
+test("Peer Wait and interrupted Notice lead back to the original Message beyond the first page", async ({
+  page,
+  world,
+}) => {
+  const shelf = busyTask(world);
+  const [task] = shelf.tasks;
+  const recipient = task.runs[1];
+  recipient.phase = "waiting_for_operation";
+  recipient.wait_reason = "peer";
+  recipient.wait_detail = "peer_wait";
+  recipient.peer_wait = {
+    registered_at: minutes(-2),
+    registered_at_task_seq: 25,
+    deadline_at: minutes(3),
+    impossible: [],
+    any_of: [{ kind: "message_from", run_id: firstRun }],
+  };
+  const original = message({
+    id: uuid(9800),
+    body: "Recheck paper 2",
+    recipient_run_ids: [secondRun],
+    priority: "urgent",
+    reason: "Duplicate work",
+    created_at: minutes(-5),
+  });
+  shelf.messages.push(
+    original,
+    ...Array.from({ length: 201 }, (_, i) =>
+      message({ id: uuid(9900 + i), created_at: minutes(-1) }),
+    ),
+  );
+  task.notices = [
+    {
+      id: uuid(9810),
+      run_id: secondRun,
+      message_id: original.id,
+      kind: "mention",
+      priority: "urgent",
+      created_at: minutes(-5),
+      delivery_state: "presented",
+      interrupted_at: minutes(-4.9),
+      presented_at: minutes(-4.8),
+    },
+  ];
+  await page.goto(`${address}&run=${secondRun}`);
+  await expect(details(page)).toContainText("Message from Reader 1");
+  await expect(details(page)).toContainText("Inference interrupted");
+  await expect(details(page)).toContainText("Reader 1 messaged Reader 2");
+  await expect(
+    details(page).getByRole("link", { name: "Open original message" }).first(),
+  ).toHaveAttribute("href", new RegExp(original.id));
+  await showRuns(page);
+  const notice = page
+    .getByRole("region", { name: "Run Kanban board" })
+    .getByRole("region", { name: "Notices" });
+  await expect(notice).toContainText("Presented");
+  await notice.getByRole("link", { name: "Open original message" }).click();
+  const target = page
+    .getByRole("article")
+    .filter({ hasText: "Recheck paper 2" });
+  await expect(target).toBeInViewport();
+  await expect(target).toBeFocused();
+  await expect(target).toContainText("Duplicate work");
+  await expect(target).toContainText("@Reader 2");
+});
+
 test.describe("the graph of an open Task", () => {
   test.beforeEach(async ({ page, world }) => {
     busyTask(world);
@@ -1238,19 +1304,19 @@ test.describe("one Run, by its own address", () => {
     await input.press("Enter");
     const last = thread.getByRole("article").last();
     await expect(last).toContainText("You");
-    await expect(last).toContainText("@Critic Which test fails?");
+    await expect(last).toContainText(/@Critic.*Which test fails\?/);
     await expect(last).toBeInViewport();
     await expect(input).toHaveValue("");
     await expect(input).toBeFocused();
     await input.fill("Take your time.");
     await dialog.getByRole("button", { name: "Send" }).click();
-    await expect(last).toContainText("@Critic Take your time.");
+    await expect(last).toContainText(/@Critic.*Take your time\./);
     await expect(input).toBeFocused();
     expect(
       sentTo(world, "POST /api/workspaces/:ws/tasks/:task/messages"),
     ).toEqual([
-      { body: `@${thirdRun} Which test fails?\nAnd why?` },
-      { body: `@${thirdRun} Take your time.` },
+      { body: "Which test fails?\nAnd why?", recipient_run_ids: [thirdRun] },
+      { body: "Take your time.", recipient_run_ids: [thirdRun] },
     ]);
     // Its answer arrives while the dialog stays open.
     shelf.messages.push(
@@ -1283,11 +1349,13 @@ test.describe("one Run, by its own address", () => {
     await expect(input).toHaveValue("どのテストが失敗しましたか？");
     await input.press("ControlOrMeta+Enter");
     await expect(thread.getByRole("article")).toContainText([
-      /^あなた.*@Critic どのテストが失敗しましたか？$/,
+      /^あなた.*@Critic.*どのテストが失敗しましたか？$/,
     ]);
     expect(
       sentTo(world, "POST /api/workspaces/:ws/tasks/:task/messages"),
-    ).toEqual([{ body: `@${thirdRun} どのテストが失敗しましたか？` }]);
+    ).toEqual([
+      { body: "どのテストが失敗しましたか？", recipient_run_ids: [thirdRun] },
+    ]);
   });
 
   test("a link to a Run that joins later opens it once it is there", async ({
@@ -1317,7 +1385,6 @@ test.describe("one Run, by its own address", () => {
     await page.goto(historyOf(judgeRun));
     await expect(actions(page, "Goal Judge").getByRole("button")).toHaveText([
       "Stop this Run",
-      "Ask Agent",
     ]);
   });
 

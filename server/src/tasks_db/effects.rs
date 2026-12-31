@@ -8,9 +8,13 @@ use aidash_domain::{
 };
 use serde_json::{from_str, from_value, to_string, to_value};
 
-pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> {
+pub(super) async fn load(
+	tx: &mut Tx,
+	state: &mut WorkspaceState,
+	only: Option<TaskId>,
+) -> Result<()> {
 	let ws = state.workspace.id.get();
-	for row in InferenceAttempts::rows(tx, ws).await? {
+	for row in task_rows!(InferenceAttempts, field_task_id, tx, ws, only) {
 		let id = AttemptId::from(row.id);
 		let purpose: Purpose = row.purpose.parse()?;
 		let run = state.task(row.task_id.into())?.run(row.run_id.into())?;
@@ -50,7 +54,7 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 			},
 		);
 	}
-	let mut operations = ExternalOperations::rows(tx, ws).await?;
+	let mut operations = task_rows!(ExternalOperations, field_task_id, tx, ws, only);
 	operations.sort_unstable_by_key(|r| (r.created_at, r.id));
 	for row in operations {
 		let task = state.task_mut(row.task_id.into())?;
@@ -106,7 +110,7 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 			updated_at: row.updated_at,
 		});
 	}
-	let mut consents = ToolConsents::rows(tx, ws).await?;
+	let mut consents = task_rows!(ToolConsents, field_task_id, tx, ws, only);
 	consents.sort_unstable_by_key(|r| (r.created_at, r.id));
 	for row in consents {
 		state.task_mut(row.task_id.into())?.consents.push(Consent {

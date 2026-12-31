@@ -48,6 +48,7 @@ services:
       REINHARDT_SECRET_KEY: ${REINHARDT_SECRET_KEY:-development-framework-key-only}
       DATABASE_URL: postgres://aidash_owner@postgres:5432/aidash_workspace?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
       NATS_URL: tls://nats:4222
+      AIDASH_CELL: default
       AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
     configs:
       - { source: workload-issuer, target: /run/aidash/issuer.json }
@@ -69,6 +70,7 @@ services:
     environment:
       AIDASH_ENROLMENT: compose
       AIDASH_ISSUER_HOST: backend
+      AIDASH_CELL: default
       AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
       AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://workspace-local}
     ports:
@@ -146,6 +148,7 @@ services:
     environment:
       DATABASE_URL: postgres://aidash_server@postgres:5432/aidash_workspace?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
       NATS_URL: tls://nats:4222
+      AIDASH_CELL: default
       AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
       AIDASH_WORKLOAD_ISSUER_FILE: /run/aidash/issuer.json
       AIDASH_SSE_RECONCILE_INTERVAL_MS: ${AIDASH_SSE_RECONCILE_INTERVAL_MS:-5000}
@@ -213,6 +216,7 @@ services:
     environment:
       DATABASE_URL: postgres://aidash_worker@postgres:5432/aidash_workspace?sslmode=verify-full&sslrootcert=/run/aidash/workload/ca.pem&sslcert=/run/aidash/workload/tls.crt&sslkey=/run/aidash/workload/tls.key
       NATS_URL: tls://nats:4222
+      AIDASH_CELL: default
       AIDASH_ACTIVATION_NAMESPACE: ${AIDASH_ACTIVATION_NAMESPACE:-default}
       AIDASH_DEPLOYMENT_ID: ${AIDASH_DEPLOYMENT_ID:-aidash://workspace-local}
       AIDASH_ENDPOINT: ${AIDASH_ENDPOINT:-http://127.0.0.1:${AIDASH_BACKEND_PORT:-18080}}

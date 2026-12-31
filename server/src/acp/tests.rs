@@ -365,7 +365,12 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 	// Somebody asks something after that, so the Run has something left to do when its turn ends.
 	state(&store, ws, move |state, now| {
 		assert_eq!(state.task(task)?.messages.len(), 1);
+		let run_id = *state.task(task)?.runs.keys().next().unwrap();
 		let new = NewMessage {
+			recipient_run_ids: vec![run_id],
+			priority: Default::default(),
+			reason: None,
+			task_seq: 0,
 			id: Uuid::new_v4().into(),
 			reply_to: None,
 			board_kind: Some(BoardEntryKind::Question),

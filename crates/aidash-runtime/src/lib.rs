@@ -193,4 +193,3 @@ pub mod child;
 pub mod maintenance;
 pub mod open_files;
 pub mod sandbox;
-pub mod slots;

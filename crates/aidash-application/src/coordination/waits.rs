@@ -3,6 +3,7 @@
 //! An answer, a consent and a receipt come from outside and resolve the wait they belong to. A
 //! provider that recovers and a Model that somebody connects report to nobody, so every look at
 //! the Workspace asks whether they are there ([`WorkspaceState::wait_is_over`]).
+mod peer;
 use super::*;
 use aidash_domain::{RunPhase, WaitReason, task::Leave};
 use chrono::Duration;
@@ -111,6 +112,9 @@ impl WorkspaceState {
 	) -> Option<DateTime<Utc>> {
 		if run.phase != RunPhase::WaitingForOperation {
 			return None;
+		}
+		if run.wait_reason == Some(WaitReason::Peer) {
+			return state.peer_ready_at(run, now);
 		}
 		if let Some(&due) = state.retry_waits.get(&run.id) {
 			return (due <= now).then_some(due);

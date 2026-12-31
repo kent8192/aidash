@@ -34,6 +34,8 @@ mod discussion;
 mod engine;
 mod execution;
 mod judgment;
+mod participants;
+pub use participants::{Participant, ParticipantExecution, PublishedArtifact};
 mod scratch;
 mod waits;
 pub use activity::{CountedCall, CountedReply, ToolStep};
@@ -304,8 +306,10 @@ impl TaskState {
 	fn insert_run(&mut self, mut run: TaskRun) {
 		run.is_task_local_specialist =
 			run.role_kind == RunKind::Participant && self.specialists.contains_key(&run.agent());
-		self.inboxes
-			.insert(run.id, RunInbox::new(run.workspace_id, run.task_id, run.id));
+		self.inboxes.insert(
+			run.id,
+			RunInbox::new(run.workspace_id, run.task_id, run.id).joined_at(self.last_task_seq()),
+		);
 		self.runs.insert(run.id, run);
 	}
 	pub fn outcome(&self) -> Option<Outcome> {

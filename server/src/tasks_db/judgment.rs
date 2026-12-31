@@ -4,9 +4,13 @@ use aidash_domain::{
 };
 use serde_json::{from_value, to_value};
 
-pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> {
+pub(super) async fn load(
+	tx: &mut Tx,
+	state: &mut WorkspaceState,
+	only: Option<TaskId>,
+) -> Result<()> {
 	let ws = state.workspace.id.get();
-	let mut candidates = CompletionCandidates::rows(tx, ws).await?;
+	let mut candidates = task_rows!(CompletionCandidates, field_task_id, tx, ws, only);
 	candidates.sort_unstable_by_key(|r| (r.created_at, r.id));
 	for row in candidates {
 		state
@@ -25,7 +29,7 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 				created_at: row.created_at,
 			});
 	}
-	let mut attempts = JudgmentAttempts::rows(tx, ws).await?;
+	let mut attempts = task_rows!(JudgmentAttempts, field_task_id, tx, ws, only);
 	attempts.sort_unstable_by_key(|r| r.attempt_number);
 	for row in attempts {
 		if row

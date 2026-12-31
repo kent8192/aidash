@@ -1,5 +1,7 @@
 //! A Run on an External Agent, with a job that follows a script instead of a harness.
 use super::*;
+
+mod notices;
 use crate::{
 	Binding, Invocation, Runtime, Settings, ToolOutcome, Worker, coordination, tests::Storage,
 };
@@ -44,6 +46,7 @@ enum Act {
 	See(Vec<Value>),
 	/// One request of the model through the gateway.
 	Ask(UsageOutcome),
+	Inference(watch::Sender<u64>),
 	End(Value),
 }
 use Act::{Again, Ask, Call as Do, End, Meanwhile, See};
@@ -83,6 +86,7 @@ struct Pod {
 	answers: Mutex<Vec<Result<Answer>>>,
 	cuts: Mutex<Vec<Option<Cut>>>,
 	grants: Mutex<Vec<Result<Grant>>>,
+	cancelled: tokio::sync::Notify,
 	invoked: Mutex<Vec<Invocation>>,
 	reconciled: Mutex<Vec<Invocation>>,
 }
@@ -119,6 +123,31 @@ impl Pod {
 						.await
 						.unwrap();
 					self.cuts.lock().unwrap().push(cut);
+				}
+				Act::Inference(news) => {
+					let attempt = Uuid::new_v4().into();
+					admit_request(outside, &*self.repo, auth, operation, Some(attempt))
+						.await
+						.unwrap();
+					self.repo
+						.transact(outside, auth.workspace_id, |state, now| {
+							state.post_person(
+								state.tenant.owner_identity_id,
+								auth.task_id,
+								notices::addressed(auth, "Change inputs"),
+								now,
+							)?;
+							Ok(())
+						})
+						.await
+						.unwrap();
+					news.send_replace(1);
+					tokio::time::timeout(
+						std::time::Duration::from_millis(250),
+						self.cancelled.notified(),
+					)
+					.await
+					.expect("cancel before polling fallback");
 				}
 				Ask(outcome) => {
 					let attempt = AttemptId::from(Uuid::new_v4());
@@ -188,6 +217,21 @@ impl Runtime for Pod {
 		Ok(ToolOutcome::Returned(AgentResult::Done {
 			data: json!({"sent":true}),
 		}))
+	}
+
+	async fn cancel_turn(
+		&self,
+		_: &mut OutsideTx,
+		auth: RunAuthority,
+		intent: UrgentCancel,
+	) -> Result<bool> {
+		let exchange = Exchange::load(&self.repo.snapshot(), auth)?;
+		let open = exchange.open.unwrap();
+		assert_eq!(Some(intent), open.urgent_cancel);
+		assert_eq!(intent.operation, open.operation);
+		assert_eq!(intent.generation, auth.generation);
+		self.cancelled.notify_one();
+		Ok(true)
 	}
 
 	async fn take_turn(&self, outside: &mut OutsideTx, turn: Turn) -> Result<()> {
@@ -262,6 +306,10 @@ fn visited(now: DateTime<Utc>) -> (WorkspaceState, ScratchSpace, ConnectionId) {
 
 impl Fixture {
 	fn new(script: Vec<Result<Vec<Act>>>) -> Self {
+		Self::with_steps(script, 8)
+	}
+
+	fn with_steps(script: Vec<Result<Vec<Act>>>, steps: u16) -> Self {
 		let now = Utc::now();
 		let (state, space, connection) = visited(now);
 		let owner = state.tenant.owner_identity_id;
@@ -273,6 +321,7 @@ impl Fixture {
 			answers: Mutex::default(),
 			cuts: Mutex::default(),
 			grants: Mutex::default(),
+			cancelled: tokio::sync::Notify::new(),
 			invoked: Mutex::default(),
 			reconciled: Mutex::default(),
 		});
@@ -283,7 +332,7 @@ impl Fixture {
 			Settings {
 				worker_id: "host".into(),
 				lease: LEASE.to_std().unwrap(),
-				steps_per_slot: 8.try_into().unwrap(),
+				steps_per_slot: steps.try_into().unwrap(),
 			},
 			watch::channel(false).1,
 		)
@@ -369,6 +418,10 @@ impl Fixture {
 
 fn question(body: &str) -> NewMessage {
 	NewMessage {
+		recipient_run_ids: vec![],
+		priority: Default::default(),
+		reason: None,
+		task_seq: 0,
 		id: Uuid::new_v4().into(),
 		reply_to: None,
 		board_kind: Some(BoardEntryKind::Question),
@@ -381,7 +434,15 @@ fn question(body: &str) -> NewMessage {
 fn somebody_asks(body: &'static str) -> Act {
 	meanwhile(move |state, auth, now| {
 		let owner = state.tenant.owner_identity_id;
-		state.post_person(owner, auth.task_id, question(body), now)?;
+		state.post_person(
+			owner,
+			auth.task_id,
+			NewMessage {
+				recipient_run_ids: vec![auth.run_id],
+				..question(body)
+			},
+			now,
+		)?;
 		Ok(())
 	})
 }
@@ -468,6 +529,15 @@ async fn unread_notices_go_to_the_same_session_and_those_beside_a_tool_result_do
 	let fx = Fixture::new(vec![
 		Ok(vec![
 			somebody_asks("Which edition?"),
+			meanwhile(|state, auth, now| {
+				state.post_person(
+					state.tenant.owner_identity_id,
+					auth.task_id,
+					question("Any volunteers?"),
+					now,
+				)?;
+				Ok(())
+			}),
 			Do("agent_discover", json!({})),
 			somebody_asks("And which page?"),
 			says("I compared them."),
@@ -674,7 +744,7 @@ async fn a_repeated_call_gets_its_first_answer_and_a_lost_one_is_reconciled_not_
 		somebody_asks("Which edition?"),
 		Do("message_post", post),
 		Again,
-		Do("message_read", json!({})),
+		Do("file_read", json!({})),
 		Again,
 		Do("connection_call", json!({"operation":"notify"})),
 		Again,
@@ -692,7 +762,7 @@ async fn a_repeated_call_gets_its_first_answer_and_a_lost_one_is_reconciled_not_
 			assert!(matches!(answers[5], Err(Error::Unavailable(_))));
 			let invoked = fx.pod.invoked.lock().unwrap();
 			let names: Vec<_> = invoked.iter().map(|i| i.call.name.as_str()).collect();
-			assert_eq!(names, ["message_read", "message_read", "connection_call"]);
+			assert_eq!(names, ["file_read", "file_read", "connection_call"]);
 			assert_eq!(invoked[0].id, invoked[1].id);
 		}
 		// One row for each call that was answered.
@@ -1504,7 +1574,8 @@ async fn a_long_turn_forgets_what_it_read_before_what_it_changed() {
 		let post = call("message_post", json!({"body":"Page 1 differs."}));
 		let first = [ask(outside, &proposal).await, ask(outside, &post).await];
 		for page in 0..tools::MOST_RECEIPTS + 8 {
-			ask(outside, &call("message_read", json!({}))).await;
+			// Its answer is kept too, but it is still only something read.
+			ask(outside, &call("message_read", json!({"limit":1}))).await;
 			if page % 16 == 0 {
 				let body = format!("Page {page} is the same.");
 				ask(outside, &call("message_post", json!({"body":body}))).await;

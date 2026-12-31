@@ -76,6 +76,9 @@ stages them under the temp directory, and the migration Job copies this template
 {{- if lt (int $scaling.maxReplicaCount) (int $scaling.minReplicaCount) -}}
 {{- fail "worker.autoscaling.maxReplicaCount must be at least minReplicaCount" -}}
 {{- end -}}
+{{- if or (has (int $scaling.grpcPort) (list 8080 8081 8443 8444)) (and .Values.preview.enabled .Values.preview.inProcess (eq (int $scaling.grpcPort) (int .Values.preview.port))) -}}
+{{- fail "worker.autoscaling.grpcPort must differ from the server API, probe, enrolment, attachment and in-process preview ports" -}}
+{{- end -}}
 {{- end -}}
 {{- range $role := list "server" "worker" }}
 {{- $settings := index $.Values $role }}
@@ -205,6 +208,7 @@ spec:
             - secretRef: { name: {{ $secret | quote }} }
           env:
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ $id | quote }} }
+            - { name: AIDASH_CELL, value: {{ $.Values.workloadCertificates.cell | quote }} }
             - { name: NATS_URL, value: {{ include "aidash.workloadNatsURL" $ | quote }} }
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" (printf "aidash_%s" $role)) | quote }} }
             {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" (printf "aidash_%s" $role)) | nindent 12 }}
@@ -230,6 +234,9 @@ spec:
             {{- /* The Slots of the whole Worker pool, where the demand for KEDA stops. The connection
                  budget above is only what this process may open. */}}
             - { name: AIDASH_WORKER_MAX_SLOTS, value: {{ mul $.Values.worker.slotsPerPod (include "aidash.workerMaxReplicas" $) | toString | quote }} }
+            {{- if $scaling.enabled }}
+            - { name: AIDASH_SCALING_GRPC_LISTEN, value: {{ printf "0.0.0.0:%d" (int $scaling.grpcPort) | quote }} }
+            {{- end }}
             - { name: AIDASH_SSE_RECONCILE_INTERVAL_MS, value: {{ $.Values.sse.reconcileIntervalMs | int64 | toString | quote }} }
             - { name: AIDASH_SSE_BACKPRESSURE_TIMEOUT_SECONDS, value: {{ $.Values.sse.backpressureTimeoutSeconds | int64 | toString | quote }} }
             {{- with $.Values.trustedProxy.cidrs }}
@@ -280,6 +287,9 @@ spec:
             - { name: probes, containerPort: 8081 }
             {{- if eq $role "server" }}
             - { name: http, containerPort: 8080 }
+            {{- if $scaling.enabled }}
+            - { name: keda-grpc, containerPort: {{ $scaling.grpcPort | int }} }
+            {{- end }}
             {{- end }}
           startupProbe:
             {{- if eq $role "server" }}
@@ -336,13 +346,11 @@ spec:
     replicas: 1
     behavior: currentReplicasIfHigher
   triggers:
-    - type: metrics-api
+    - type: external-push
       metricType: AverageValue
       metadata:
-        url: {{ printf "http://%s.%s.svc:8080/api/scaling/worker-demand" $backend .Release.Namespace | quote }}
-        valueLocation: "demand_slots"
-        targetValue: {{ .Values.worker.slotsPerPod | int | quote }}
-        activationTargetValue: "0"
+        scalerAddress: {{ printf "%s.%s.svc:%d" $backend .Release.Namespace (int $scaling.grpcPort) | quote }}
+        targetSlotsPerWorker: {{ .Values.worker.slotsPerPod | int | quote }}
 {{- end }}
 ---
 apiVersion: v1
@@ -359,6 +367,9 @@ spec:
       port: 8080
       targetPort: http
     - { name: attachment, port: 8444, targetPort: 8444 }
+    {{- if $scaling.enabled }}
+    - { name: keda-grpc, port: {{ $scaling.grpcPort | int }}, targetPort: keda-grpc }
+    {{- end }}
 {{- if include "aidash.restrictBackendIngress" . }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -372,12 +383,18 @@ spec:
       app.kubernetes.io/component: server
   policyTypes: [Ingress]
   ingress:
+    {{- if $scaling.enabled }}
     - from:
-        {{- if $scaling.enabled }}
-        - namespaceSelector:
+        - &kedaOperator
+          namespaceSelector:
             matchLabels: { kubernetes.io/metadata.name: {{ $scaling.operatorNamespace | quote }} }
           podSelector:
             matchLabels: { app.kubernetes.io/name: {{ $scaling.operatorName | quote }} }
+      ports: [{ protocol: TCP, port: {{ $scaling.grpcPort | int }} }]
+    {{- end }}
+    - from:
+        {{- if $scaling.enabled }}
+        - *kedaOperator
         {{- end }}
         {{- range .Values.backendIngress.podSelectors }}
         - podSelector: { matchLabels: {{ toJson . }} }

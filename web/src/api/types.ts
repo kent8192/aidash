@@ -482,13 +482,45 @@ export type RunPhase =
   | "stopped"
   | "failed";
 /** Why a Run waits. Without it every wait would look like a slow service. */
-export type RunWaitReason = "human_question" | "external_operation" | "consent";
+export type RunWaitReason =
+  | "human_question"
+  | "external_operation"
+  | "consent"
+  | "peer";
 /** What a Run waits for right now, more exactly than its phase says. */
 export type RunWaitDetail =
   | "model_reply"
   | "retry_backoff"
   | "model_unbound"
-  | "worker_slot";
+  | "worker_slot"
+  | "peer_wait";
+
+export type PeerWaitCondition =
+  | { kind: "reply"; message_id: string }
+  | { kind: "artifact"; artifact_id: string; minimum_version: number }
+  | { kind: "message_from"; run_id: string }
+  | { kind: "mention" }
+  | {
+      kind: "claim_released";
+      claim_id: string;
+      claim_generation?: number | null;
+    }
+  | { kind: "elapsed"; seconds: number };
+export type PeerWaitRegistration = {
+  any_of: PeerWaitCondition[];
+  registered_at: string;
+  registered_at_task_seq: number;
+  deadline_at: string;
+  impossible: {
+    condition: PeerWaitCondition;
+    reason:
+      | "missing_message"
+      | "run_unavailable"
+      | "artifact_withdrawn"
+      | "claim_unavailable"
+      | "no_other_participant";
+  }[];
+};
 export type TaskRun = {
   id: string;
   workspace_id: string;
@@ -504,6 +536,7 @@ export type TaskRun = {
   wait_reason: RunWaitReason | null;
   /** Refines why a `ready`, `running` or `waiting_for_operation` Run is waiting right now. */
   wait_detail: RunWaitDetail | null;
+  peer_wait?: PeerWaitRegistration | null;
   execution_generation: number;
   lease_holder_worker_id: string | null;
   lease_expires_at: string | null;
@@ -512,7 +545,11 @@ export type TaskRun = {
   scratch_checkpoint_id: string | null;
   scratch_gap_detected: boolean;
 };
-export type TaskDetail = Task & { goals: GoalRevision[]; runs: TaskRun[] };
+export type TaskDetail = Task & {
+  goals: GoalRevision[];
+  runs: TaskRun[];
+  notices?: TaskNoticeItem[];
+};
 /** One saved version of an Agent. */
 export type AgentRef = { agent_id: string; agent_version: string };
 export type NewTask = {
@@ -546,7 +583,26 @@ export type BoardEntryKind =
 export type Author =
   | { author_kind: "person" | "run"; author_id: string }
   | { author_kind: "system" };
+export type NoticePriority = "normal" | "high" | "urgent";
+export type NoticeDeliveryState = "pending" | "presented" | "downgraded";
+export type TaskNoticeItem = {
+  id: string;
+  run_id: string;
+  message_id: string | null;
+  kind: string;
+  priority: NoticePriority;
+  reason?: string | null;
+  delivery_state: NoticeDeliveryState;
+  created_at: string;
+  presented_at: string | null;
+  interrupted_at?: string | null;
+};
 export type Message = Author & {
+  recipient_run_ids?: string[];
+  priority?: NoticePriority;
+  reason?: string | null;
+  task_seq?: number;
+  goal_revision?: number | null;
   id: string;
   workspace_id: string;
   task_id: string;
@@ -571,6 +627,9 @@ export type TaskResponse =
       allow: { judgment_attempts?: number; review_rounds?: number };
     };
 export type NewMessage = {
+  recipient_run_ids?: string[];
+  priority?: NoticePriority;
+  reason?: string;
   body: string;
   reply_to_id?: string;
   /** Aidash itself posts claims, candidates, defects and Goal revisions. */
@@ -745,6 +804,7 @@ export type RunActivityDetail = {
 };
 /** Everything that happened in one Task, for a view of it over time. */
 export type TaskTimeline = {
+  notices?: TaskNoticeItem[];
   task: TaskDetail;
   messages: Message[];
   claims: WorkClaim[];
@@ -763,6 +823,7 @@ export type TaskStreamState = {
 // Monitoring ---------------------------------------------------------------
 
 export type RunAlertKind =
+  | "notice_delivery_blocked"
   | "model_reply_overdue"
   | "waiting_overdue"
   | "run_stalled"
@@ -849,6 +910,14 @@ export type MonitoringUsageBucket = {
   top_run: MonitoringRunLink | null;
 };
 export type WorkspaceMonitoring = {
+  notice_delivery?: {
+    p50_ms: number | null;
+    p95_ms: number | null;
+    interruptions: number;
+    downgraded: number;
+    deferred: number;
+    peer_waiting_runs: number;
+  };
   generated_at: string;
   window_minutes: number;
   bucket_minutes: number;

@@ -3,7 +3,7 @@ import { Activity, ChevronRight } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import { EngineMark, useEngineName } from "../agents/engine-mark";
 import { queries } from "../api/queries";
-import type { TaskRun, WorkClaim } from "../api/types";
+import type { TaskRun, WorkClaim, TaskTimeline } from "../api/types";
 import { CallHistory } from "../approvals/call-history";
 import {
   Disclosure,
@@ -22,6 +22,14 @@ import { useNow } from "../use-now";
 import { useWorkspace } from "../workspaces/context";
 import { heldClaims } from "./claims-model";
 import { useTask } from "./context";
+import { addressedRuns } from "./conversation-model";
+import {
+  DirectedMessages,
+  NoticeRows,
+  PeerDependencies,
+  type DirectedMessage,
+} from "./coordination";
+import { noticesOf, type NoticeRecord } from "./notices";
 import { useRunState } from "./copy";
 import { detailsCopy } from "./graph/details-copy";
 import {
@@ -139,7 +147,10 @@ type Threads = {
 };
 
 /** Who works on the Task, who did, and how each of them is doing. */
-export const RunsView = (threads: Threads) => {
+export const RunsView = ({
+  records,
+  ...threads
+}: Threads & { records?: TaskTimeline }) => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { task, open } = useTask();
@@ -157,7 +168,36 @@ export const RunsView = (threads: Threads) => {
       ]);
     return byRun;
   }, [claims, now]);
-  const board = useMemo(() => runBoard(task.runs), [task.runs]);
+  const current = records?.task ?? task;
+  const board = useMemo(() => runBoard(current.runs), [current.runs]);
+  const delivery = useMemo(() => {
+    const byRun = new Map<
+      string,
+      { notices: NoticeRecord[]; messages: DirectedMessage[] }
+    >();
+    const forRun = (id: string) => {
+      const entries = byRun.get(id) ?? { notices: [], messages: [] };
+      byRun.set(id, entries);
+      return entries;
+    };
+    const notices = noticesOf(records ?? { task, activities: [] });
+    for (const notice of notices) forRun(notice.run_id).notices.push(notice);
+    const written = new Map(
+      records?.messages.map((message) => [message.id, message]),
+    );
+    for (const message of written.values()) {
+      const reply = message.reply_to_id
+        ? written.get(message.reply_to_id)
+        : undefined;
+      for (const to of addressedRuns(message, reply)) {
+        const directed = { message, to };
+        forRun(to).messages.push(directed);
+        if (message.author_kind === "run")
+          forRun(message.author_id).messages.push(directed);
+      }
+    }
+    return byRun;
+  }, [records, task]);
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-6">
       <section
@@ -177,6 +217,7 @@ export const RunsView = (threads: Threads) => {
                 column={column}
                 runs={board[column]}
                 held={held}
+                delivery={delivery}
                 now={now}
                 {...threads}
               />
@@ -203,12 +244,17 @@ const Column = ({
   column,
   runs,
   held,
+  delivery,
   now,
   ...threads
 }: Threads & {
   column: RunColumn;
   runs: TaskRun[];
   held: ReadonlyMap<string, WorkClaim[]>;
+  delivery: ReadonlyMap<
+    string,
+    { notices: NoticeRecord[]; messages: DirectedMessage[] }
+  >;
   now: number;
 }) => {
   const copy = useCopy(text);
@@ -241,6 +287,8 @@ const Column = ({
               <RunCard
                 run={run}
                 claims={held.get(run.id) ?? []}
+                notices={delivery.get(run.id)?.notices ?? []}
+                messages={delivery.get(run.id)?.messages ?? []}
                 now={now}
                 {...threads}
               />
@@ -266,11 +314,19 @@ const Column = ({
 const RunCard = ({
   run,
   claims,
+  notices,
+  messages,
   now,
   beside,
   thread,
   showThread,
-}: Threads & { run: TaskRun; claims: WorkClaim[]; now: number }) => {
+}: Threads & {
+  run: TaskRun;
+  claims: WorkClaim[];
+  notices: NoticeRecord[];
+  messages: DirectedMessage[];
+  now: number;
+}) => {
   const copy = useCopy(text);
   const { openThread } = useCopy(detailsCopy);
   const { locale } = useI18n();
@@ -340,6 +396,8 @@ const RunCard = ({
           <span className={cn(beside && "sr-only")}>{openThread}</span>
         </Button>
       </div>
+      {working && run.peer_wait && <PeerDependencies wait={run.peer_wait} />}
+      <NoticeRows notices={notices} />
       {note && (
         <p className="text-muted-foreground [overflow-wrap:anywhere]">{note}</p>
       )}
@@ -368,6 +426,7 @@ const RunCard = ({
           id={details}
           className="relative z-10 grid min-w-0 gap-3 border-t border-border pt-3 [&_dl]:grid-cols-[minmax(0,1fr)]"
         >
+          <DirectedMessages entries={messages} />
           <CardDetails run={run} now={now} />
         </div>
       )}

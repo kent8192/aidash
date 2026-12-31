@@ -179,3 +179,94 @@ fn every_series_of_the_census_is_set_and_none_names_a_run() {
 		assert!(!names.contains(&run.task_id.to_string()));
 	}
 }
+
+#[test]
+fn interrupt_then_present_records_one_interruption_and_one_delivery_in_seconds() {
+	use aidash_domain::{NoticePriority, message::NewMessage, run_activity::NewActivity};
+	let (mut state, runs) = participants(2, now());
+	let (sender, recipient) = (runs[0], runs[1]);
+	let task = recipient.task_id;
+	let urgent = |body: &str| NewMessage {
+		id: Uuid::new_v4().into(),
+		recipient_run_ids: vec![recipient.run_id],
+		priority: NoticePriority::Urgent,
+		reason: Some("duplicate_work".into()),
+		task_seq: 0,
+		reply_to: None,
+		board_kind: None,
+		body: body.into(),
+		artifact_refs: vec![],
+	};
+	state.post_run(sender, urgent("Check this"), now()).unwrap();
+	let notice = state.next_urgent(recipient, now()).unwrap().unwrap();
+	let activity = |shown: bool, ms: i64| {
+		let at = now() + Duration::milliseconds(ms);
+		NewActivity {
+			kind: RunActivityKind::NoticeDelivered,
+			label: "mention".into(),
+			status: None,
+			started_at: at,
+			finished_at: Some(at),
+			usage: Default::default(),
+			payload: serde_json::json!({"notice_id":notice.id,"interrupted":true,
+				"presented_at":shown.then_some(at),"latency_ms":ms})
+			.as_object()
+			.unwrap()
+			.clone(),
+		}
+	};
+	let before = state.clone();
+	state
+		.note_urgent_interruption(recipient, notice.id, now())
+		.unwrap();
+	state
+		.record_activity(task, recipient.run_id, activity(false, 10))
+		.unwrap();
+	state
+		.task_mut(task)
+		.unwrap()
+		.keep(
+			recipient.run_id,
+			"acp",
+			&serde_json::json!({"open":{"deferred_urgent_count":2}}),
+		)
+		.unwrap();
+	state
+		.post_run(sender, urgent("Look elsewhere"), now())
+		.unwrap();
+	let interrupted = Counted::between(&before, &state, now()).unwrap();
+	state.task_mut(task).unwrap().activities.clear();
+	let before = state.clone();
+	state
+		.turn(recipient, now() + Duration::milliseconds(250))
+		.unwrap();
+	state
+		.record_activity(task, recipient.run_id, activity(true, 250))
+		.unwrap();
+	let shown = Counted::between(&before, &state, now()).unwrap();
+	let recorder = Seen::default();
+	metrics::with_local_recorder(&recorder, || {
+		interrupted.record();
+		shown.record();
+	});
+	let seen = recorder.all();
+	assert_eq!(seen["aidash_notice_interruptions_total{}"], 1.0);
+	assert_eq!(seen["aidash_notice_downgrades_total{}"], 1.0);
+	assert_eq!(seen["aidash_notice_deferrals_total{}"], 2.0);
+	assert_eq!(seen["aidash_notice_delivery_duration_seconds{}"], 0.25);
+}
+
+#[test]
+fn peer_wait_gauge_returns_to_zero_independently_of_other_waits() {
+	let mut census = RunCensus::default();
+	census
+		.runs
+		.insert((RunCondition::Waiting, HarnessKind::InternalModel), 2);
+	let recorder = Seen::default();
+	metrics::with_local_recorder(&recorder, || {
+		record_census(&(census.clone(), 1));
+		assert_eq!(recorder.all()["aidash_peer_waiting_runs{}"], 1.0);
+		record_census(&(census, 0));
+	});
+	assert_eq!(recorder.all()["aidash_peer_waiting_runs{}"], 0.0);
+}

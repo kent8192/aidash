@@ -21,13 +21,14 @@ access to the cluster with the KEDA token or a network policy.
 
 `AIDASH_WORKER_LEASE_SECONDS` sets how long a Run stays with a Worker that
 no longer answers. The default is 30 and the least is 15. A Worker refuses to
-start with any other value. It renews the lease three times in that period, and
-each renewal waits for the Tenant's lock. Raise the value if Runs of a Tenant
+start with any other value. It renews the lease at least every three seconds, and
+a renewal waits while somebody changes the Tenant itself. Raise the value if Runs of a Tenant
 with many busy Slots move to another Worker while theirs is still up. After a
 crash, a Run then waits longer before another Worker takes it over.
 
-The Slots of one Worker process share one look at the database, at most every
-500 milliseconds. Only as many of them wake up as there are Runs to take.
+The Slots of one Worker process share one look at the database. It comes every
+500 milliseconds, and at once after a signal. Only as many Slots go for a Run
+as there are Runs that no other Slot of the process is about to take.
 
 ## Diagnose a Task that has not started
 

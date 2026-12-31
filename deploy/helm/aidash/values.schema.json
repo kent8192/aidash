@@ -633,6 +633,7 @@
               "additionalProperties": false,
               "required": [
                 "enabled",
+                "grpcPort",
                 "minReplicaCount",
                 "maxReplicaCount",
                 "pollingInterval",
@@ -642,6 +643,11 @@
               ],
               "properties": {
                 "enabled": { "type": "boolean" },
+                "grpcPort": {
+                  "type": "integer",
+                  "minimum": 1024,
+                  "maximum": 65535
+                },
                 "minReplicaCount": { "type": "integer", "minimum": 0 },
                 "maxReplicaCount": { "type": "integer", "minimum": 1 },
                 "pollingInterval": { "type": "integer", "minimum": 1 },

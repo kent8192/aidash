@@ -56,7 +56,7 @@ pub(crate) async fn restore(
 	};
 	// The steps are counted in the conversation, which only a transaction has.
 	let (selected, is_complete) = repo
-		.transact(outside, auth.workspace_id, |state, now| {
+		.transact_task(outside, auth.workspace_id, auth.task_id, |state, now| {
 			let mut progress = Progress::load(state, auth)?;
 			let measured = copies.iter().map(|(copy, digest)| (copy, digest.as_str()));
 			let selected = state.restore_scratch(auth, progress.steps, measured, now)?;
@@ -95,7 +95,7 @@ pub(crate) async fn reclaim_run(
 	run: RunId,
 ) -> Result<()> {
 	let space = repo
-		.read_workspace(outside, workspace, move |state, _| {
+		.read_task(outside, workspace, task, move |state, _| {
 			Ok(state.task(task)?.run(run)?.scratch_to_delete())
 		})
 		.await?;
@@ -115,7 +115,7 @@ pub async fn reclaim(
 	task: TaskId,
 ) -> Result<()> {
 	let spaces = repo
-		.read_workspace(outside, workspace, move |state, _| {
+		.read_task(outside, workspace, task, move |state, _| {
 			Ok(state
 				.task(task)?
 				.runs

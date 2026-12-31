@@ -1,7 +1,6 @@
-//! Transactions serialize on the Tenant's row, then on the Workspace, before they lock Tasks.
 mod configurator;
 pub(crate) use configurator::lent_key_name;
-mod demand;
+pub(crate) mod demand;
 mod directory;
 pub(crate) mod registry;
 mod retention;
@@ -9,6 +8,7 @@ pub(crate) mod tenants;
 use crate::{
 	Error, Result,
 	database::{
+		lock_order::{self, SortedIds, lock_rows},
 		native::Pool,
 		scope::{self, DatabaseScope},
 	},
@@ -22,7 +22,10 @@ use aidash_application::{
 	coordination::WorkspaceState,
 	ports::{WorkspaceRepository, blob_store::BlobStore},
 };
-use aidash_domain::{TenantId, Workspace, WorkspaceId, offering::Offering};
+use aidash_domain::{
+	RunAuthority, RunId, RunPhase, TaskId, TenantId, Workspace, WorkspaceId, offering::Offering,
+	task::Stall,
+};
 use chrono::{DateTime, Utc};
 use reinhardt::db::{
 	backends::TransactionExecutor,
@@ -59,6 +62,7 @@ pub struct Store {
 	#[cfg(test)]
 	pub(crate) volume_checks: Arc<std::sync::atomic::AtomicUsize>,
 	pub pool: Pool,
+	pub signals: Option<Arc<dyn app::ports::SignalPublisher>>,
 	pub connection_broker: Option<Arc<dyn crate::identity::ConnectionBroker>>,
 	/// What the Tenant Configurator calls models with where a Credential Broker keeps the keys that
 	/// a provider issued. The Worker has its own.
@@ -94,6 +98,7 @@ impl Store {
 			#[cfg(test)]
 			volume_checks: Default::default(),
 			webhook_secrets: None,
+			signals: None,
 			limits: None,
 			cache_salt: None,
 			connection_broker: None,
@@ -174,17 +179,39 @@ impl Store {
 			})
 			.await
 	}
-	/// Look at a Workspace in the way of [`Self::look`]. The conversations of the Runs are not there
-	/// ([`load_to_read`]).
+	/// Look at a Workspace in the way of [`Self::look`]. The conversations of the Runs are not there.
 	pub(crate) async fn read_workspace<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,
 		workspace: WorkspaceId,
-		read: impl FnOnce(&WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+		read: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> app::Result<T> {
+		self.read_scope(outside, workspace, None, read).await
+	}
+
+	/// The same with one Task alone, and without Workspace files, Memory and Duties.
+	pub async fn read_task<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		read: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> app::Result<T> {
+		self.read_scope(outside, workspace, Some(task_id), read)
+			.await
+	}
+
+	async fn read_scope<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task: Option<TaskId>,
+		read: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
 		let (state, now) = self
 			.look(outside, workspace, async |tx, _| {
-				let (state, _) = load_to_read(tx, workspace).await?;
+				let left_out = tasks_db::Conversations::LeftOut;
+				let (state, _) = Box::pin(load_scope(tx, workspace, task, left_out)).await?;
 				// Whoever held a lease until the Workspace was read may have lost it since.
 				Ok((state, clock(tx).await?))
 			})
@@ -220,35 +247,73 @@ pub async fn lock_workspace(tx: &mut Tx, ws: WorkspaceId) -> Result<DateTime<Utc
 	}
 	clock(tx).await
 }
-pub(crate) async fn load(tx: &mut Tx, ws: WorkspaceId) -> Result<(WorkspaceState, Metadata)> {
-	load_with(tx, ws, tasks_db::Conversations::Loaded).await
+async fn access_state(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	requester: Option<uuid::Uuid>,
+) -> Result<WorkspaceState> {
+	let workspace = tenants::read_workspace(tx, ws).await?;
+	let tenant = tenants::read_tenant(tx, workspace.tenant_id).await?;
+	let mut state = WorkspaceState::new(tenant, workspace);
+	state.offering = offering();
+	let members = if let Some(person) = requester {
+		if let Some(row) = TenantMembers::objects()
+			.filter(TenantMembers::field_tenant_id().eq(state.tenant.id.get()))
+			.filter(TenantMembers::field_identity_id().eq(person))
+			.all_with_executor(tx)
+			.await?
+			.pop()
+		{
+			let member = aidash_domain::TenantMembership {
+				tenant_id: row.tenant_id.into(),
+				identity_id: row.identity_id.into(),
+				role: row.role.parse()?,
+				joined_at: row.joined_at,
+			};
+			Arc::make_mut(&mut state.tenant_members).insert(member.identity_id, member);
+		}
+		WorkspaceMembers::objects()
+			.filter(WorkspaceMembers::field_workspace_id().eq(ws.get()))
+			.filter(WorkspaceMembers::field_identity_id().eq(person))
+			.all_with_executor(tx)
+			.await?
+	} else {
+		state.tenant_members = Arc::new(tenants::read_members(tx, state.tenant.id).await?);
+		WorkspaceMembers::rows(tx, ws.get()).await?
+	};
+	for row in members {
+		let member = tenants::workspace_member(row);
+		state.members.insert(member.identity_id, member);
+	}
+	Ok(state)
 }
+
+pub(crate) async fn load(tx: &mut Tx, ws: WorkspaceId) -> Result<(WorkspaceState, Metadata)> {
+	load_scope(tx, ws, None, tasks_db::Conversations::Loaded).await
+}
+
 /// [`load`] for whoever only looks. What the Runs said to their models stays in the database: it is
 /// nearly all there is of a Workspace, and only a Worker's step needs it. Never [`save`] this.
 pub(crate) async fn load_to_read(
 	tx: &mut Tx,
 	ws: WorkspaceId,
 ) -> Result<(WorkspaceState, Metadata)> {
-	Box::pin(load_with(tx, ws, tasks_db::Conversations::LeftOut)).await
+	Box::pin(load_scope(tx, ws, None, tasks_db::Conversations::LeftOut)).await
 }
-async fn load_with(
+
+async fn load_scope(
 	tx: &mut Tx,
 	ws: WorkspaceId,
+	task: Option<TaskId>,
 	conversations: tasks_db::Conversations,
 ) -> Result<(WorkspaceState, Metadata)> {
-	let workspace = tenants::read_workspace(tx, ws).await?;
-	let tenant = tenants::read_tenant(tx, workspace.tenant_id).await?;
-	let mut state = WorkspaceState::new(tenant, workspace);
-	state.tenant_members = Arc::new(tenants::read_members(tx, state.tenant.id).await?);
+	let mut state = access_state(tx, ws, None).await?;
 	state.registry = Arc::new(registry::load(tx, &state.tenant).await?);
-	state.offering = offering();
-	for row in WorkspaceMembers::rows(tx, ws.get()).await? {
-		let member = tenants::workspace_member(row);
-		state.members.insert(member.identity_id, member);
-	}
-	let tasks = Box::pin(tasks_db::load(tx, &mut state, conversations)).await?;
+	let tasks = Box::pin(tasks_db::load(tx, &mut state, task, conversations)).await?;
 	let mut resources = resources::Metadata::default();
-	Box::pin(resources::load(tx, &mut state, &mut resources)).await?;
+	if task.is_none() {
+		Box::pin(resources::load(tx, &mut state, &mut resources)).await?;
+	}
 	Ok((state, Metadata { tasks, resources }))
 }
 /// The Tenant, its people and its Registry are read here and never written.
@@ -284,81 +349,430 @@ pub(crate) async fn save(
 				.await?;
 		}
 	}
+	tasks_db::stream::publish(tx, before, state, now).await
+}
+
+#[derive(Clone, Copy)]
+enum Write {
+	Workspace,
+	Task(TaskId),
+	Admission(TaskId),
+}
+
+impl Write {
+	fn task(self) -> Option<TaskId> {
+		match self {
+			Self::Workspace => None,
+			Self::Task(id) | Self::Admission(id) => Some(id),
+		}
+	}
+}
+
+async fn protect_tenant(tx: &mut Tx, tenant: TenantId, admission: bool) -> Result<()> {
+	if admission {
+		tenants::lock_tenant(tx, tenant).await?;
+	} else if lock_rows::<lock_order::Tenants, lock_order::KeyShare>(
+		tx,
+		SortedIds::new([tenant.get()]),
+	)
+	.await?
+	.is_empty()
+	{
+		return Err(Error::NotFound("Tenant".into()));
+	}
 	Ok(())
 }
+
+async fn protect_authority(
+	tx: &mut Tx,
+	tenant: TenantId,
+	ws: WorkspaceId,
+	admission: bool,
+) -> Result<()> {
+	protect_tenant(tx, tenant, admission).await?;
+	if lock_rows::<lock_order::Workspaces, lock_order::KeyShare>(tx, SortedIds::new([ws.get()]))
+		.await?
+		.is_empty()
+	{
+		return Err(Error::NotFound("Workspace".into()));
+	}
+	Ok(())
+}
+
+async fn protect_write(
+	tx: &mut Tx,
+	tenant: TenantId,
+	ws: WorkspaceId,
+	write: Write,
+	limits: bool,
+) -> Result<()> {
+	if let Some(id) = write.task() {
+		protect_authority(tx, tenant, ws, matches!(write, Write::Admission(_))).await?;
+		if lock_rows::<lock_order::Tasks, lock_order::Update>(tx, SortedIds::new([id.get()]))
+			.await?
+			.is_empty()
+		{
+			return Err(Error::NotFound("Task".into()));
+		}
+	} else {
+		protect_tenant(tx, tenant, limits).await?;
+		lock_workspace(tx, ws).await?;
+	}
+	Ok(())
+}
+
+fn check_scope(before: &WorkspaceState, after: &WorkspaceState, id: TaskId) -> Result<()> {
+	if before.workspace != after.workspace
+		|| before.members != after.members
+		|| after.tasks.len() != 1
+		|| after.task(id)?.task.id != id
+		|| after.task(id)?.task.workspace_id != before.workspace.id
+		|| !after.files.uploads.is_empty()
+		|| !after.files.versions.is_empty()
+		|| !after.memory.is_empty()
+		|| !after.duties.duties.is_empty()
+		|| !after.duties.events.is_empty()
+		|| !after.duties.advance_consents.is_empty()
+		|| !after.duties.cursors.is_empty()
+		|| !after.duties.webhook_versions.is_empty()
+		|| after.reservations.values().any(|r| r.task_id != id)
+	{
+		return Err(Error::Invalid("Change outside the locked Task".into()));
+	}
+	Ok(())
+}
+
+async fn admit_scoped(
+	limits: &dyn WorkspaceLimits,
+	tx: &mut Tx,
+	before: &mut WorkspaceState,
+	after: &mut WorkspaceState,
+	task: TaskId,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let ws = after.workspace.id.get();
+	let live = TaskRuns::objects()
+		.defer(&["context_state"])
+		.filter(TaskRuns::field_workspace_id().eq(ws))
+		.filter(TaskRuns::field_phase().eq("running".to_owned()))
+		.filter(TaskRuns::field_lease_expires_at().gt(Some(now)))
+		.filter(TaskRuns::field_task_id().ne(task.get()))
+		.all_with_executor(tx)
+		.await?;
+	if !live.is_empty() {
+		let ids = live.iter().map(|r| r.task_id);
+		let parents = Tasks::objects()
+			.filter(Tasks::field_workspace_id().eq(ws))
+			.filter(Tasks::field_id().is_in(ids))
+			.all_with_executor(tx)
+			.await?;
+		for row in parents {
+			tasks_db::insert_task(before, row)?;
+		}
+		for row in live {
+			let run = tasks_db::run_from_row(&row)?;
+			before.task_mut(run.task_id)?.runs.insert(run.id, run);
+		}
+		for (&id, sibling) in &before.tasks {
+			if id != task {
+				after.tasks.insert(id, sibling.clone());
+			}
+		}
+	}
+	limits.admit(tx, before, after, now).await?;
+	before.tasks.retain(|id, _| *id == task);
+	after.tasks.retain(|id, _| *id == task);
+	Ok(())
+}
+
+impl Store {
+	async fn write<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		write: Write,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> Result<Option<T>> {
+		let scope = self.scope(outside, workspace).await?;
+		let tenant = scope
+			.tenant()
+			.map(TenantId::from)
+			.ok_or_else(|| Error::Internal("A Workspace scope without a Tenant".into()))?;
+		let result = self
+			.pool
+			.atomic_with(outside, &scope, async move |tx| {
+				protect_write(tx, tenant, workspace, write, self.limits.is_some()).await?;
+				let loaded = tasks_db::Conversations::Loaded;
+				let (mut state, metadata) =
+					Box::pin(load_scope(tx, workspace, write.task(), loaded)).await?;
+				let now = clock(tx).await?;
+				let mut before = state.clone();
+				let output = change(&mut state, now)?;
+				if let Some(id) = write.task() {
+					check_scope(&before, &state, id)?;
+				}
+				state.note_phase_changes(&before, now);
+				if let Some(limits) = &self.limits {
+					if let Some(id) = write.task() {
+						let acquired = state.task(id)?.runs.values().any(|r| {
+							r.phase == RunPhase::Running
+								&& before.tasks[&id].runs.get(&r.id).is_none_or(|old| {
+									old.execution_generation != r.execution_generation
+								})
+						});
+						if acquired {
+							if matches!(write, Write::Task(_)) {
+								return Ok(None);
+							}
+							admit_scoped(&**limits, tx, &mut before, &mut state, id, now).await?;
+						}
+					} else {
+						limits.admit(tx, &before, &state, now).await?;
+					}
+				}
+				if write.task().is_some() {
+					Box::pin(tasks_db::save(tx, &before, &state, metadata.tasks, now)).await?;
+					tasks_db::stream::publish(tx, &before, &state, now).await?;
+				} else {
+					Box::pin(save(tx, &before, &state, metadata, now)).await?;
+				}
+				Ok(Some((output, Box::new((before, state)), now)))
+			})
+			.await?;
+		let Some((output, committed, now)) = result else {
+			return Ok(None);
+		};
+		let (before, state) = &*committed;
+		let counted = telemetry::should_sample_metrics()
+			.then(|| Counted::between(before, state, now))
+			.transpose()
+			.unwrap_or_else(|error| {
+				tracing::warn!(%workspace,%error,"a change is missing in the metrics");
+				None
+			});
+		let changes = tasks_db::signals::Changes::between(before, state, now);
+		drop(committed);
+		if let Some(counted) = counted {
+			counted.record();
+		}
+		for (id, previous) in changes.revoked {
+			self.revocations.revoke(workspace, id, previous);
+		}
+		if let Some(publisher) = &self.signals {
+			for signal in changes.signals {
+				if let Err(error) = publisher.publish(outside, signal).await {
+					metrics::counter!("aidash_core_nats_publish_failures_total").increment(1);
+					tracing::warn!(%error,"failed to publish a committed change");
+				}
+			}
+		}
+		Ok(Some(output))
+	}
+
+	/// Run a repeatable decision against one Task, its attempts and its current access and
+	/// Registry. The callback must not need Workspace files, Memory, Duties or other Tasks.
+	pub async fn transact_task<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> app::Result<T>
+		+ Send
+		+ Clone,
+	) -> app::Result<T> {
+		self.retry_task(outside, workspace, task_id, false, change)
+			.await
+	}
+
+	async fn retry_task<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		admission: bool,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> app::Result<T>
+		+ Send
+		+ Clone,
+	) -> app::Result<T> {
+		let mut mode = if admission {
+			Write::Admission(task_id)
+		} else {
+			Write::Task(task_id)
+		};
+		let mut waits = crate::database::retry::Waits::begin("Task publication");
+		loop {
+			match self.write(outside, workspace, mode, change.clone()).await {
+				Ok(Some(output)) => return Ok(output),
+				Ok(None) => mode = Write::Admission(task_id),
+				Err(error)
+					if ["55P03", "40001", "40P01"]
+						.iter()
+						.any(|code| error.has_database_code(code)) =>
+				{
+					waits.refused(&error).await;
+				}
+				Err(error) => return Err(error.into()),
+			}
+		}
+	}
+
+	/// Recheck eligibility and issue a generation for exactly the selected Run.
+	pub async fn acquire_task_run(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		run_id: RunId,
+		worker: &str,
+		lease: chrono::Duration,
+	) -> app::Result<RunAuthority> {
+		self.retry_task(
+			outside,
+			workspace,
+			task_id,
+			self.limits.is_some(),
+			move |state, now| state.acquire(task_id, run_id, worker, lease, now),
+		)
+		.await
+	}
+
+	/// Renew one lease. A warning or reclaim needs a Task decision, so it restarts there
+	/// with fresh access, generation and time checks instead of upgrading a late lock.
+	pub async fn heartbeat_run(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		lease: chrono::Duration,
+	) -> app::Result<Stall> {
+		let ws = auth.workspace_id;
+		let scope = self.scope(outside, ws).await?;
+		let tenant = scope
+			.tenant()
+			.ok_or_else(|| Error::NotFound("Tenant".into()))?;
+		let renewed = self
+			.pool
+			.atomic_with(outside, &scope, async |tx| {
+				protect_authority(tx, tenant.into(), ws, false).await?;
+				if lock_rows::<lock_order::Tasks, lock_order::KeyShare>(
+					tx,
+					SortedIds::new([auth.task_id.get()]),
+				)
+				.await?
+				.is_empty()
+				{
+					return Err(Error::NotFound("Task".into()));
+				}
+				if lock_rows::<lock_order::TaskRuns, lock_order::Update>(
+					tx,
+					SortedIds::new([auth.run_id.get()]),
+				)
+				.await?
+				.is_empty()
+				{
+					return Err(Error::NotFound("Run".into()));
+				}
+				let task = Tasks::objects()
+					.filter(Tasks::field_workspace_id().eq(ws.get()))
+					.filter(Tasks::field_id().eq(auth.task_id.get()))
+					.all_with_executor(tx)
+					.await?
+					.pop()
+					.ok_or_else(|| Error::NotFound("Task".into()))?;
+				let mut state = access_state(tx, ws, Some(task.requester_identity_id)).await?;
+				tasks_db::insert_task(&mut state, task)?;
+				let row = TaskRuns::objects()
+					.defer(&["context_state"])
+					.filter(TaskRuns::field_workspace_id().eq(ws.get()))
+					.filter(TaskRuns::field_task_id().eq(auth.task_id.get()))
+					.filter(TaskRuns::field_id().eq(auth.run_id.get()))
+					.all_with_executor(tx)
+					.await?
+					.pop()
+					.ok_or_else(|| Error::NotFound("Run".into()))?;
+				let run = tasks_db::run_from_row(&row)?;
+				state.task_mut(auth.task_id)?.runs.insert(run.id, run);
+				let now = clock(tx).await?;
+				if state.admit(auth, now)?.stall(now) != Stall::None {
+					return Ok(false);
+				}
+				state.heartbeat(auth, lease, now)?;
+				let end = state.task(auth.task_id)?.run(auth.run_id)?.lease_expires_at;
+				let changed = TaskRuns::objects()
+					.filter(TaskRuns::field_workspace_id().eq(ws.get()))
+					.filter(TaskRuns::field_task_id().eq(auth.task_id.get()))
+					.filter(TaskRuns::field_id().eq(auth.run_id.get()))
+					.filter(TaskRuns::field_execution_generation().eq(auth.generation.get()))
+					.update_fields_with_conn(tx, [TaskRuns::field_lease_expires_at().assign(end)])
+					.await?;
+				if changed != 1 {
+					return Err(Error::Conflict("Run lease changed".into()));
+				}
+				Ok(true)
+			})
+			.await?;
+		if renewed {
+			return Ok(Stall::None);
+		}
+		self.transact_task(outside, ws, auth.task_id, move |state, now| {
+			state.heartbeat(auth, lease, now)
+		})
+		.await
+	}
+}
+
 #[async_trait::async_trait]
 impl WorkspaceRepository for Store {
+	async fn transact_task<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> app::Result<T>
+		+ Send
+		+ Clone,
+	) -> app::Result<T> {
+		Store::transact_task(self, outside, workspace, task_id, change).await
+	}
+
+	async fn read_task<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> app::Result<T> {
+		Store::read_task(self, outside, workspace, task_id, inspect).await
+	}
+
+	async fn acquire_task_run(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		run_id: RunId,
+		worker: &str,
+		lease: chrono::Duration,
+	) -> app::Result<RunAuthority> {
+		Store::acquire_task_run(self, outside, workspace, task_id, run_id, worker, lease).await
+	}
+
+	async fn heartbeat_run(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		lease: chrono::Duration,
+	) -> app::Result<Stall> {
+		Store::heartbeat_run(self, outside, auth, lease).await
+	}
 	async fn transact<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,
 		workspace: WorkspaceId,
 		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
-		let scope = self.scope(outside, workspace).await?;
-		let tenant = scope
-			.tenant()
-			.map(TenantId::from)
-			.ok_or_else(|| Error::Internal("A Workspace scope without a Tenant".into()))?;
-		let (output, revoked, counted) = self
-			.pool
-			.atomic_with(outside, &scope, async move |tx| {
-				use crate::database::lock_order::{self, SortedIds};
-				tenants::lock_tenant(tx, tenant).await?;
-				lock_workspace(tx, workspace).await?;
-				let task_ids = Tasks::objects()
-					.filter(Tasks::field_workspace_id().eq(workspace.get()))
-					.all_with_executor(tx)
-					.await?
-					.into_iter()
-					.map(|row| row.id);
-				lock_order::lock_rows::<lock_order::Tasks, lock_order::Update>(
-					tx,
-					SortedIds::new(task_ids),
-				)
-				.await?;
-				let (mut state, metadata) = Box::pin(load(tx, workspace)).await?;
-				let now = clock(tx).await?;
-				let before = state.clone();
-				let output = change(&mut state, now)?;
-				state.note_phase_changes(&before, now);
-				if let Some(limits) = &self.limits {
-					limits.admit(tx, &before, &state, now).await?;
-				}
-				let counted = telemetry::should_sample_metrics()
-					.then(|| Counted::between(&before, &state, now))
-					.transpose()
-					.unwrap_or_else(|error| {
-						tracing::warn!(%workspace, %error, "a change is missing in the metrics");
-						None
-					});
-				Box::pin(save(tx, &before, &state, metadata, now)).await?;
-				let mut revoked = Vec::new();
-				for (id, task) in &before.tasks {
-					for (run_id, run) in &task.runs {
-						let current = state.tasks.get(id).and_then(|t| t.runs.get(run_id));
-						if current.is_none_or(|next| {
-							next.execution_generation != run.execution_generation
-								|| (run.phase.is_executing() && !next.phase.is_executing())
-								|| (run.lease_holder_worker_id.is_some()
-									&& run.lease_holder_worker_id != next.lease_holder_worker_id)
-								|| (run.lease_expires_at.is_some_and(|end| end > now)
-									&& next.lease_has_expired(now))
-						}) {
-							revoked.push((*run_id, run.execution_generation));
-						}
-					}
-				}
-				Ok((output, revoked, counted))
-			})
-			.await?;
-		if let Some(counted) = counted {
-			counted.record();
-		}
-		// A failed commit never tears down the current generation's connections.
-		for (id, previous) in revoked {
-			self.revocations.revoke(workspace, id, previous);
-		}
-		Ok(output)
+		self.write(outside, workspace, Write::Workspace, change)
+			.await?
+			.ok_or_else(|| app::Error::Invalid("Missing Workspace decision".into()))
 	}
 
 	async fn read_workspace<T: Send + 'static>(

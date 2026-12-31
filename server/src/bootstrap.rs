@@ -14,8 +14,40 @@ use crate::{
 };
 use aidash_application::ports::blob_store::BlobStore;
 use aidash_integrations::blob_store::{LocalBlobStore, ObjectBlobStore};
+use aidash_integrations::nats::{SignalBus, SignalDriver, SignalRole, SignalScope, WakeEvent};
 use std::{env, path::PathBuf, sync::Arc};
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+	net::TcpListener,
+	sync::{mpsc, watch},
+};
+
+pub(crate) async fn next_wake(rx: &mut Option<mpsc::Receiver<WakeEvent>>) -> Option<WakeEvent> {
+	match rx {
+		Some(rx) => rx.recv().await,
+		None => std::future::pending().await,
+	}
+}
+
+fn signals(role: SignalRole) -> Option<(SignalBus, mpsc::Receiver<WakeEvent>, SignalDriver)> {
+	let url = env::var("NATS_URL").ok().filter(|s| !s.is_empty())?;
+	let deployment = env::var("AIDASH_DEPLOYMENT_ID").unwrap_or_else(|_| "aidash://local".into());
+	let namespace = env::var("AIDASH_ACTIVATION_NAMESPACE").unwrap_or_else(|_| "default".into());
+	let cell = env::var("AIDASH_CELL").unwrap_or_else(|_| "default".into());
+	SignalScope::new(&deployment, &namespace, &cell)
+		.and_then(|scope| SignalBus::new(&url, scope, role))
+		.inspect_err(
+			|error| tracing::warn!(%error,"Core NATS unavailable, using PostgreSQL recovery"),
+		)
+		.ok()
+}
+
+async fn drive_signals(driver: SignalDriver, mut stop: watch::Receiver<bool>) -> Result<()> {
+	tokio::select! {
+		_ = stop.changed() => {},
+		_ = driver.run() => {},
+	}
+	Ok(())
+}
 
 fn roots() -> Vec<PathBuf> {
 	let base = env::var_os("AIDASH_BASE_DIR")
@@ -205,6 +237,44 @@ async fn execute() -> Result<()> {
 	}
 	let (sender, stop_rx) = watch::channel(false);
 	let mut background = tokio::task::JoinSet::new();
+	let role = match command.as_str() {
+		"worker" => SignalRole::Worker,
+		"egress-gateway" => SignalRole::Egress,
+		_ => SignalRole::Server,
+	};
+	let (bus, mut events) = if let Some((bus, events, driver)) = signals(role) {
+		store.signals = Some(Arc::new(crate::tasks_db::signals::Publisher(bus.clone())));
+		background.spawn(drive_signals(driver, stop_rx.clone()));
+		(Some(bus), Some(events))
+	} else {
+		(None, None)
+	};
+	if role == SignalRole::Egress
+		&& let Some(events) = events.take()
+	{
+		background.spawn(crate::egress::enforce(
+			store.revocations.clone(),
+			events,
+			stop_rx.clone(),
+		));
+	}
+	if role == SignalRole::Server {
+		let listener = match env::var("AIDASH_SCALING_GRPC_LISTEN") {
+			Ok(address) => Some(TcpListener::bind(address).await?),
+			Err(env::VarError::NotPresent) => None,
+			Err(error) => return Err(Error::Invalid(error.to_string())),
+		};
+		let service =
+			crate::scaling::serve(store.clone(), listener, events.take(), stop_rx.clone());
+		let shutdown = sender.clone();
+		background.spawn(async move {
+			let result = service.await;
+			if result.is_err() {
+				shutdown.send_replace(true);
+			}
+			result
+		});
+	}
 	for (name, service) in extension.services(&store, stop_rx.clone()) {
 		let shutdown = sender.clone();
 		background.spawn(async move {
@@ -222,7 +292,7 @@ async fn execute() -> Result<()> {
 	}
 	let result = async {
 		if command == "worker" {
-			return crate::worker::run(store, sender.clone()).await;
+			return crate::worker::run_with_signals(store, sender.clone(), bus, events).await;
 		}
 		tokio::spawn(stop(sender.clone()));
 		if gateway {

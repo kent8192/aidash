@@ -220,3 +220,56 @@ impl WorkspaceState {
 		Ok(())
 	}
 }
+
+impl TaskState {
+	pub fn earliest_deadline(&self) -> Option<DateTime<Utc>> {
+		self.deadlines().min()
+	}
+
+	pub fn earliest_deadline_after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+		self.deadlines().filter(|due| *due > now).min()
+	}
+
+	fn deadlines(&self) -> impl Iterator<Item = DateTime<Utc>> + '_ {
+		self.runs
+			.values()
+			.filter_map(|r| r.lease_expires_at)
+			.chain(self.retry_waits.values().copied())
+			.chain(
+				self.runs
+					.values()
+					.filter_map(|run| run.peer_wait.as_ref())
+					.map(|wait| self.peer_wait_deadline(wait)),
+			)
+			.chain(
+				self.claims
+					.iter()
+					.filter(|c| !c.waiting_run_ids.is_empty() && c.released_at.is_none())
+					.map(|c| c.expires_at),
+			)
+	}
+}
+
+impl WorkspaceState {
+	pub fn earliest_deadline(&self) -> Option<DateTime<Utc>> {
+		self.deadlines().min()
+	}
+
+	pub fn earliest_deadline_after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+		self.deadlines().filter(|due| *due > now).min()
+	}
+
+	fn deadlines(&self) -> impl Iterator<Item = DateTime<Utc>> + '_ {
+		self.tasks
+			.values()
+			.flat_map(TaskState::deadlines)
+			.chain(self.duties.deadlines(&self.tasks))
+			.chain(
+				self.files
+					.uploads
+					.values()
+					.filter(|u| u.completed.is_none())
+					.map(|u| u.expires_at),
+			)
+	}
+}

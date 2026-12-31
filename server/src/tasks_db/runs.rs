@@ -4,7 +4,9 @@ use aidash_application::coordination::CONVERSATION;
 use aidash_domain::{
 	RunInbox, RunPhase, TaskRun, WorkClaim,
 	egress::EgressGrant,
-	ids::{MessageId, OperationId},
+	ids::{MessageId, NoticeId, OperationId},
+	notice::{NoticeException, TurnNoticeBudget},
+	peer_wait::{PeerWaitHistory, PeerWaitRegistration},
 	task::{
 		AgentRef,
 		help::{HelpRequest, HelpStatus},
@@ -50,6 +52,11 @@ struct Context {
 	#[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
 	harness: Option<Value>,
 	board_seen: Option<(Time, MessageId)>,
+	#[serde(skip_serializing)]
+	board_cursor: u64,
+	inbox: Option<Position>,
+	peer_wait: Option<PeerWaitRegistration>,
+	peer_wait_history: PeerWaitHistory,
 	retry_wait: Option<Time>,
 	operation_wait: Option<OperationId>,
 	#[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -57,6 +64,35 @@ struct Context {
 	/// Exclusive work that this Run held before somebody else got it.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	past_claims: Vec<WorkClaim>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Position {
+	joined_at_task_seq: u64,
+	contiguous_task_seq: u64,
+	open_question_summarized_seq: u64,
+	exceptions: BTreeMap<u64, NoticeException>,
+	last_urgent_sent_at: Option<Time>,
+	turn_budget: Option<TurnNoticeBudget>,
+	last_peer_interruption_at: Option<Time>,
+	inference_completed_since_interruption: bool,
+	interruptions: BTreeMap<NoticeId, Time>,
+}
+
+impl From<&RunInbox> for Position {
+	fn from(i: &RunInbox) -> Self {
+		Self {
+			joined_at_task_seq: i.joined_at_task_seq,
+			contiguous_task_seq: i.contiguous_task_seq,
+			open_question_summarized_seq: i.open_question_summarized_seq,
+			exceptions: i.exceptions.clone(),
+			last_urgent_sent_at: i.last_urgent_sent_at,
+			turn_budget: i.turn_budget.clone(),
+			last_peer_interruption_at: i.last_peer_interruption_at,
+			inference_completed_since_interruption: i.inference_completed_since_interruption,
+			interruptions: i.interruptions.clone(),
+		}
+	}
 }
 
 /// What only the row of a Run knows: when it began and changed last, and the exclusive work that it
@@ -93,6 +129,20 @@ pub(crate) async fn past(tx: &mut Tx, ws: Uuid, task: Uuid) -> Result<Vec<Past>>
 		.collect()
 }
 
+/// When one of the Runs of a Task changed last. Every open page asks each second, and a whole row
+/// brings the conversation of its Run.
+pub(crate) async fn last_change(tx: &mut Tx, ws: Uuid, task: Uuid) -> Result<Option<Time>> {
+	// orm-query-exception: an aggregate.
+	let (sql, args) = Query::select()
+		.expr_as(Expr::cust("MAX(updated_at)"), Alias::new("changed"))
+		.from(Alias::new("task_runs"))
+		.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(ws)))
+		.and_where(Expr::col(Alias::new("task_id")).eq(Expr::value(task)))
+		.build(PostgresQueryBuilder);
+	let row = TransactionExecutor::fetch_one(tx, &sql, convert_values(args)).await?;
+	Row::from_backend(row).try_get("changed")
+}
+
 /// The value of `context_state` to load. What a Run said to its model comes only with one that can
 /// still take a step: a Workspace keeps every Run that has ended, and their conversations are most
 /// of its bytes. Everything else in the column is there, also what the server keeps beside it.
@@ -112,26 +162,34 @@ fn context_state(conversations: Conversations) -> String {
 	}
 }
 
-fn select_runs(ws: Uuid, conversations: Conversations) -> (String, Values) {
+fn select_runs(ws: Uuid, only: Option<TaskId>, conversations: Conversations) -> (String, Values) {
 	let columns = TaskRuns::field_metadata()
 		.into_iter()
 		.map(|field| field.db_column_name().to_owned())
 		.filter(|column| column != "context_state")
 		.map(Alias::new);
 	// orm-query-exception: a JSON column without one path, which can be megabytes.
-	Query::select()
-		.columns(columns)
+	let mut rows = Query::select();
+	rows.columns(columns)
 		.expr_as(
 			Expr::cust(context_state(conversations)),
 			Alias::new("context_state"),
 		)
 		.from(Alias::new("task_runs"))
-		.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(ws)))
-		.build(PostgresQueryBuilder)
+		.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(ws)));
+	if let Some(task) = only {
+		rows.and_where(Expr::col(Alias::new("task_id")).eq(Expr::value(task.get())));
+	}
+	rows.build(PostgresQueryBuilder)
 }
 
-async fn rows(tx: &mut Tx, ws: Uuid, conversations: Conversations) -> Result<Vec<TaskRuns>> {
-	let (sql, args) = select_runs(ws, conversations);
+async fn rows(
+	tx: &mut Tx,
+	ws: Uuid,
+	only: Option<TaskId>,
+	conversations: Conversations,
+) -> Result<Vec<TaskRuns>> {
+	let (sql, args) = select_runs(ws, only, conversations);
 	TransactionExecutor::fetch_all(tx, &sql, convert_values(args))
 		.await?
 		.into_iter()
@@ -149,6 +207,10 @@ impl Context {
 				dreaming_pending: s.dreaming_pending,
 			}),
 			harness: s.contexts.get(&id).cloned(),
+			board_cursor: 0,
+			inbox: s.inboxes.get(&id).map(Position::from),
+			peer_wait: s.runs[&id].peer_wait.clone(),
+			peer_wait_history: s.runs[&id].peer_wait_history.clone(),
 			board_seen: s.inboxes.get(&id).and_then(|i| i.board_seen),
 			retry_wait: s.retry_waits.get(&id).copied(),
 			operation_wait: s.operation_waits.get(&id).copied(),
@@ -178,19 +240,63 @@ impl Context {
 		}
 		let mut inbox = RunInbox::new(s.task.workspace_id, s.task.id, id);
 		inbox.board_seen = self.board_seen;
+		if let Some(i) = self.inbox {
+			inbox.joined_at_task_seq = i.joined_at_task_seq;
+			inbox.contiguous_task_seq = i.contiguous_task_seq;
+			inbox.open_question_summarized_seq = i.open_question_summarized_seq;
+			inbox.exceptions = i.exceptions;
+			inbox.last_urgent_sent_at = i.last_urgent_sent_at;
+			inbox.turn_budget = i.turn_budget;
+			inbox.last_peer_interruption_at = i.last_peer_interruption_at;
+			inbox.inference_completed_since_interruption = i.inference_completed_since_interruption;
+			inbox.interruptions = i.interruptions;
+		} else {
+			inbox.contiguous_task_seq = self.board_cursor;
+			inbox.open_question_summarized_seq = self.board_cursor;
+		}
 		s.inboxes.insert(id, inbox);
 	}
+}
+
+pub(crate) fn run_from_row(row: &TaskRuns) -> Result<TaskRun> {
+	Ok(TaskRun {
+		id: row.id.into(),
+		task_id: row.task_id.into(),
+		workspace_id: row.workspace_id.into(),
+		role_kind: row.role_kind.parse()?,
+		agent_id: row.agent_id.clone(),
+		agent_version: row.agent_version.clone(),
+		is_task_local_specialist: row.is_task_local_specialist,
+		phase: row.phase.parse()?,
+		wait_reason: row
+			.wait_reason
+			.as_deref()
+			.filter(|reason| *reason != RELEASED)
+			.map(str::parse)
+			.transpose()?,
+		execution_generation: row.execution_generation.try_into()?,
+		lease_holder_worker_id: row.lease_holder_worker_id.clone(),
+		lease_expires_at: row.lease_expires_at,
+		last_progress_at: row.last_progress_at,
+		stall_warned_at: row.stall_warned_at,
+		stall_paused_at: row.stall_paused_at,
+		peer_wait: None,
+		peer_wait_history: Default::default(),
+		scratch_checkpoint_id: row.scratch_checkpoint_id,
+		scratch_gap_detected: row.scratch_gap_detected,
+	})
 }
 
 pub(super) async fn load(
 	tx: &mut Tx,
 	state: &mut WorkspaceState,
 	metadata: &mut Metadata,
+	only: Option<TaskId>,
 	conversations: Conversations,
 ) -> Result<()> {
 	let ws = state.workspace.id.get();
 	let mut owners = BTreeMap::new();
-	for row in TaskSpecialists::rows(tx, ws).await? {
+	for row in task_rows!(TaskSpecialists, field_task_id, tx, ws, only) {
 		let mut definition = row.definition;
 		let specialist = Specialist {
 			workspace_id: row.workspace_id.into(),
@@ -211,31 +317,8 @@ pub(super) async fn load(
 			.specialists
 			.insert(specialist.agent.clone(), specialist);
 	}
-	for row in rows(tx, ws, conversations).await? {
-		let run = TaskRun {
-			id: row.id.into(),
-			task_id: row.task_id.into(),
-			workspace_id: row.workspace_id.into(),
-			role_kind: row.role_kind.parse()?,
-			agent_id: row.agent_id,
-			agent_version: row.agent_version,
-			is_task_local_specialist: row.is_task_local_specialist,
-			phase: row.phase.parse()?,
-			// A resumed Run keeps the word in its row until it goes on. It no longer waits.
-			wait_reason: row
-				.wait_reason
-				.as_deref()
-				.filter(|reason| *reason != RELEASED)
-				.map(str::parse)
-				.transpose()?,
-			execution_generation: row.execution_generation.try_into()?,
-			lease_holder_worker_id: row.lease_holder_worker_id,
-			lease_expires_at: row.lease_expires_at,
-			last_progress_at: row.last_progress_at,
-			stall_warned_at: row.stall_warned_at,
-			scratch_checkpoint_id: row.scratch_checkpoint_id,
-			scratch_gap_detected: row.scratch_gap_detected,
-		};
+	for row in rows(tx, ws, only, conversations).await? {
+		let mut run = run_from_row(&row)?;
 		let id = run.id;
 		let s = state.task_mut(run.task_id)?;
 		owners.insert(row.id, run.task_id);
@@ -249,6 +332,9 @@ pub(super) async fn load(
 			s.released_waits.insert(id);
 		}
 		let mut context: Context = from_value(row.context_state)?;
+		run.peer_wait = context.peer_wait.take();
+		run.peer_wait_history = std::mem::take(&mut context.peer_wait_history);
+		context.retry_wait = row.retry_wait_at.or(context.retry_wait);
 		let past = std::mem::take(&mut context.past_claims);
 		if !past.is_empty() {
 			metadata.past_claims.insert(id, past);
@@ -260,7 +346,17 @@ pub(super) async fn load(
 		s.run_phase_changed_at.insert(id, row.phase_changed_at);
 		s.runs.insert(id, run);
 	}
-	for row in EgressGrants::rows(tx, ws).await? {
+	for row in if only.is_none() {
+		EgressGrants::rows(tx, ws).await?
+	} else if owners.is_empty() {
+		Vec::new()
+	} else {
+		EgressGrants::objects()
+			.filter(EgressGrants::field_workspace_id().eq(ws))
+			.filter(EgressGrants::field_run_id().is_in(owners.keys().copied()))
+			.all_with_executor(tx)
+			.await?
+	} {
 		let task_id = *owners.get(&row.run_id).ok_or_else(inconsistent)?;
 		state.task_mut(task_id)?.grants.push(EgressGrant {
 			workspace_id: row.workspace_id.into(),
@@ -270,7 +366,7 @@ pub(super) async fn load(
 			revoked_at: row.revoked_at,
 		});
 	}
-	let mut requests = TaskHelpRequests::rows(tx, ws).await?;
+	let mut requests = task_rows!(TaskHelpRequests, field_task_id, tx, ws, only);
 	requests.sort_unstable_by_key(|row| (row.created_at, row.id));
 	for row in requests {
 		let id = TaskId::from(row.task_id);
@@ -316,11 +412,27 @@ fn grant_row(grant: &EgressGrant) -> EgressGrants {
 	}
 }
 
+fn peer_deadline(s: &TaskState, id: RunId) -> Option<Time> {
+	s.runs
+		.get(&id)?
+		.peer_wait
+		.as_ref()
+		.map(|wait| s.peer_wait_deadline(wait))
+}
+
 /// Whether [`Context::from_task`] gives the same for both, past claims aside.
 fn same_context(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
+	let position = |s: &TaskState| {
+		let inbox = s.inboxes.get(&id)?;
+		Some((inbox.board_seen, Position::from(inbox)))
+	};
+	let peer_waits = |s: &TaskState| {
+		let run = s.runs.get(&id)?;
+		Some((run.peer_wait.clone(), run.peer_wait_history.clone()))
+	};
 	prev.contexts.is_same(&s.contexts, id)
-		&& prev.inboxes.get(&id).and_then(|i| i.board_seen)
-			== s.inboxes.get(&id).and_then(|i| i.board_seen)
+		&& position(prev) == position(s)
+		&& peer_waits(prev) == peer_waits(s)
 		&& prev.retry_waits.get(&id) == s.retry_waits.get(&id)
 		&& prev.operation_waits.get(&id) == s.operation_waits.get(&id)
 		&& prev.wait_inputs.get(&id) == s.wait_inputs.get(&id)
@@ -335,11 +447,12 @@ fn same_context(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
 /// The same for what the other columns take from the Task beside the Run itself.
 fn same_wait(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
 	prev.wait_keys.get(&id) == s.wait_keys.get(&id)
+		&& peer_deadline(prev, id) == peer_deadline(s, id)
 		&& prev.released_waits.contains(&id) == s.released_waits.contains(&id)
 }
 
 /// Every column but `context_state` and those that find the row. A new column has to be named here.
-fn beside_context(row: &TaskRuns) -> [FieldAssignment; 18] {
+fn beside_context(row: &TaskRuns) -> [FieldAssignment; 21] {
 	let TaskRuns {
 		id: _,
 		workspace_id: _,
@@ -357,6 +470,9 @@ fn beside_context(row: &TaskRuns) -> [FieldAssignment; 18] {
 		lease_expires_at,
 		last_progress_at,
 		stall_warned_at,
+		peer_wait_deadline_at,
+		retry_wait_at,
+		stall_paused_at,
 		scratch_checkpoint_id,
 		scratch_gap_detected,
 		context_state: _,
@@ -378,6 +494,9 @@ fn beside_context(row: &TaskRuns) -> [FieldAssignment; 18] {
 		TaskRuns::field_lease_expires_at().assign(*lease_expires_at),
 		TaskRuns::field_last_progress_at().assign(*last_progress_at),
 		TaskRuns::field_stall_warned_at().assign(*stall_warned_at),
+		TaskRuns::field_peer_wait_deadline_at().assign(*peer_wait_deadline_at),
+		TaskRuns::field_retry_wait_at().assign(*retry_wait_at),
+		TaskRuns::field_stall_paused_at().assign(*stall_paused_at),
 		TaskRuns::field_scratch_checkpoint_id().assign(*scratch_checkpoint_id),
 		TaskRuns::field_scratch_gap_detected().assign(*scratch_gap_detected),
 		TaskRuns::field_created_at().assign(*created_at),
@@ -504,6 +623,9 @@ pub(super) async fn save(
 			lease_expires_at: run.lease_expires_at,
 			last_progress_at: run.last_progress_at,
 			stall_warned_at: run.stall_warned_at,
+			peer_wait_deadline_at: peer_deadline(s, id),
+			retry_wait_at: s.retry_waits.get(&id).copied(),
+			stall_paused_at: run.stall_paused_at,
 			scratch_checkpoint_id: run.scratch_checkpoint_id,
 			scratch_gap_detected: run.scratch_gap_detected,
 			// Otherwise this value is not written, or filled in below.
@@ -648,10 +770,34 @@ mod tests {
 		}));
 	}
 
+	/// The row has no column for these two, so a write beside the context would lose them.
+	#[test]
+	fn a_peer_wait_and_its_history_are_written_with_the_context() {
+		let changes: [fn(&mut TaskRun, Time); 2] = [
+			|run, at| {
+				run.peer_wait = Some(PeerWaitRegistration {
+					any_of: vec![],
+					registered_at: at,
+					registered_at_task_seq: 1,
+					deadline_at: at,
+					impossible: vec![],
+				});
+			},
+			|run, _| run.peer_wait_history.last_match_task_seq = 7,
+		];
+		for change in changes {
+			assert!(writes_context(|state, auth, now| {
+				let task = state.task_mut(auth.task_id).unwrap();
+				change(task.runs.get_mut(&auth.run_id).unwrap(), now);
+			}));
+		}
+	}
+
 	#[test]
 	fn only_a_run_that_can_take_a_step_is_loaded_with_its_conversation() {
 		let ws = Uuid::new_v4();
-		let (sql, _) = select_runs(ws, Conversations::Loaded);
+		let (sql, _) = select_runs(ws, None, Conversations::Loaded);
+		assert!(!sql.contains("\"task_id\" ="), "{sql}");
 		let without = "context_state #- '{harness,harness}'";
 		let (_, cases) = sql.split_once("CASE WHEN phase IN (").expect(&sql);
 		let (ended, rest) = cases.split_once(") THEN ").expect(&sql);
@@ -663,7 +809,9 @@ mod tests {
 			assert!(sql.contains(&column), "{column} in {sql}");
 		}
 
-		let (sql, _) = select_runs(ws, Conversations::LeftOut);
+		let one = Some(TaskId::from(Uuid::new_v4()));
+		let (sql, _) = select_runs(ws, one, Conversations::LeftOut);
+		assert!(sql.contains("\"task_id\" ="), "{sql}");
 		assert!(sql.contains(without) && !sql.contains("CASE"), "{sql}");
 	}
 
@@ -760,6 +908,9 @@ mod tests {
 			lease_expires_at: Some(now),
 			last_progress_at: now,
 			stall_warned_at: None,
+			peer_wait_deadline_at: None,
+			retry_wait_at: None,
+			stall_paused_at: None,
 			scratch_checkpoint_id: None,
 			scratch_gap_detected: false,
 			context_state: Value::Null,

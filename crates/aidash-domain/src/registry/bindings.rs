@@ -23,6 +23,8 @@ pub const MAX_TOOL_PARALLELISM: u8 = 64;
 pub const REQUIRED_TOOLS: &[&str] = &[
 	BuiltinTool::MessageRead.name(),
 	BuiltinTool::MessagePost.name(),
+	BuiltinTool::ParticipantList.name(),
+	BuiltinTool::PeerWait.name(),
 	BuiltinTool::HumanRequest.name(),
 	BuiltinTool::Retire.name(),
 	BuiltinTool::CandidateSubmit.name(),

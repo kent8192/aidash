@@ -92,6 +92,22 @@ pub enum Approval {
 }
 
 impl TaskState {
+	pub(crate) fn cancel_unsent_operations(
+		&mut self,
+		recipients: &std::collections::BTreeSet<aidash_domain::RunId>,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		for index in 0..self.operations.len() {
+			let op = &mut self.operations[index];
+			if recipients.contains(&op.dispatcher_run_id) && op.cancel_before_send(now) {
+				let id = op.id;
+				self.invalidate_consents(id);
+				self.wake_dependents(index, now)?;
+			}
+		}
+		Ok(())
+	}
+
 	fn operation_index(&self, id: OperationId) -> Result<usize> {
 		self.operations
 			.iter()

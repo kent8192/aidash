@@ -1,9 +1,12 @@
 //! How the Runs of a Workspace are doing and have been doing (ADR 0293). It reads Aidash's own
 //! records, so it needs no telemetry backend.
 use super::*;
-use crate::models::{RunActivities, RunPhaseTransitions};
+use crate::{
+	models::{RunActivities, RunPhaseTransitions},
+	telemetry::runs::{deferred, presentation_latency},
+};
 use aidash_domain::{
-	HarnessKind, RunActivityKind, RunAlert, RunCondition, RunPhase,
+	HarnessKind, RunActivityKind, RunAlert, RunCondition, RunPhase, WaitReason,
 	budgets::{Reservation, ReservationState},
 };
 use reinhardt::db::{
@@ -29,7 +32,18 @@ const DEFAULT_MINUTES: i64 = 360;
 const ROUNDING: chrono::Duration = chrono::Duration::seconds(1);
 
 #[derive(Serialize)]
+struct NoticeDelivery {
+	p50_ms: Option<i64>,
+	p95_ms: Option<i64>,
+	interruptions: u64,
+	downgraded: u64,
+	deferred: u64,
+	peer_waiting_runs: u64,
+}
+
+#[derive(Serialize)]
 struct Monitoring {
+	notice_delivery: NoticeDelivery,
 	generated_at: DateTime<Utc>,
 	window_minutes: i64,
 	bucket_minutes: i64,
@@ -43,6 +57,8 @@ struct Monitoring {
 
 /// What the state of the Workspace itself tells.
 struct Now {
+	peer_waiting_runs: u64,
+	deferred: u64,
 	at: DateTime<Utc>,
 	alerts: Vec<RunAlert>,
 	runs: BTreeMap<RunId, RunLink>,
@@ -66,9 +82,15 @@ impl Now {
 		// This also checks that the person may look at all.
 		let alerts = state.run_alerts(person, at)?;
 		let window = Window::of(minutes, at);
+		let mut peer_waiting_runs = 0;
+		let mut deferrals = 0;
 		let (mut runs, mut alive, mut stalled) = (BTreeMap::new(), Vec::new(), Vec::new());
 		for task in state.tasks.values() {
 			for run in task.runs.values() {
+				if !run.phase.has_ended() {
+					peer_waiting_runs += u64::from(run.wait_reason == Some(WaitReason::Peer));
+					deferrals += task.contexts.get(&run.id).map_or(0, deferred);
+				}
 				let link = RunLink {
 					task_id: task.task.id,
 					task_title: task.task.title.clone(),
@@ -108,6 +130,8 @@ impl Now {
 			}
 		}
 		Ok(Self {
+			peer_waiting_runs,
+			deferred: deferrals,
 			at,
 			alerts,
 			runs,
@@ -153,12 +177,14 @@ pub(super) async fn read(
 		.map_or(window.start, |first| first.min(window.start))
 		- ROUNDING;
 	let alive = &now.alive;
-	let (recorded_from, mut conditions, calls, turns) = store
+	let (recorded_from, mut conditions, calls, turns, notice_delivery) = store
 		.workspace_tx(outside, ws, async |tx| {
 			let from = recorded_from(tx, ws).await?;
 			let conditions = conditions(tx, ws, alive, window.start).await?;
 			let calls = calls(tx, ws, window.start).await?;
-			Ok((from, conditions, calls, turns(tx, ws, asked_since).await?))
+			let turns = turns(tx, ws, asked_since).await?;
+			let notices = deliveries(tx, ws, window.start, &now).await?;
+			Ok((from, conditions, calls, turns, notices))
 		})
 		.await?;
 	series::add_derived_stalls(&mut conditions, &now.stalled);
@@ -183,6 +209,7 @@ pub(super) async fn read(
 		})
 	}));
 	Reply::json(Monitoring {
+		notice_delivery,
 		generated_at: now.at,
 		window_minutes: minutes,
 		bucket_minutes: window.bucket_minutes(),
@@ -354,4 +381,67 @@ async fn turns(tx: &mut Tx, ws: WorkspaceId, start: DateTime<Utc>) -> crate::Res
 			since: row.started_at,
 		})
 		.collect())
+}
+
+async fn deliveries(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	start: DateTime<Utc>,
+	now: &Now,
+) -> crate::Result<NoticeDelivery> {
+	let rows = RunActivities::objects()
+		.filter(RunActivities::field_workspace_id().eq(ws.get()))
+		.filter(
+			RunActivities::field_activity_kind().eq(RunActivityKind::NoticeDelivered.to_string()),
+		)
+		.filter(RunActivities::field_started_at().gte(start))
+		.filter(RunActivities::field_started_at().lte(now.at))
+		.order_by(&["stream_seq"])
+		.all_with_executor(tx)
+		.await?;
+	#[derive(Default)]
+	struct Delivery {
+		latency_ms: Option<i64>,
+		interrupted: bool,
+		downgraded: bool,
+	}
+	let mut notices = BTreeMap::<_, Delivery>::new();
+	for row in rows {
+		let Some(id) = row.payload["notice_id"].as_str() else {
+			continue;
+		};
+		let delivery = notices.entry((row.run_id, id.to_owned())).or_default();
+		delivery.interrupted |= row.payload["interrupted"] == true;
+		delivery.downgraded |= row.payload["delivery_state"] == "downgraded";
+		if delivery.latency_ms.is_none() {
+			delivery.latency_ms = row.payload.as_object().and_then(presentation_latency);
+		}
+	}
+	let mut samples: Vec<_> = notices.values().filter_map(|n| n.latency_ms).collect();
+	samples.sort_unstable();
+	let percentile = |percent: usize| {
+		let rank = (samples.len() * percent).div_ceil(100);
+		samples.get(rank.checked_sub(1)?).copied()
+	};
+	let finished = RunActivities::objects()
+		.filter(RunActivities::field_workspace_id().eq(ws.get()))
+		.filter(
+			RunActivities::field_activity_kind().eq(RunActivityKind::AcpTurnFinished.to_string()),
+		)
+		.filter(RunActivities::field_finished_at().gte(Some(start)))
+		.filter(RunActivities::field_finished_at().lte(Some(now.at)))
+		.all_with_executor(tx)
+		.await?;
+	let closed = finished
+		.iter()
+		.filter_map(|r| r.payload["deferred_urgent_count"].as_u64())
+		.sum::<u64>();
+	Ok(NoticeDelivery {
+		p50_ms: percentile(50),
+		p95_ms: percentile(95),
+		interruptions: notices.values().filter(|n| n.interrupted).count() as u64,
+		downgraded: notices.values().filter(|n| n.downgraded).count() as u64,
+		deferred: now.deferred + closed,
+		peer_waiting_runs: now.peer_waiting_runs,
+	})
 }

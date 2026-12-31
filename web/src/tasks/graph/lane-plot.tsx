@@ -178,14 +178,6 @@ const RunBars = ({
         className="stroke-border-strong"
       />
       <path
-        d={bars(
-          runs.flatMap(({ waits }) => waits),
-          8,
-          3,
-        )}
-        className="fill-warning"
-      />
-      <path
         d={bars(runs.flatMap(workOf), 10, 7)}
         className="fill-brand-mark/50"
       />
@@ -201,6 +193,14 @@ const RunBars = ({
           9,
         )}
         className="fill-destructive"
+      />
+      <path
+        d={bars(
+          runs.flatMap(({ waits }) => waits).sort((a, b) => a.from - b.from),
+          8,
+          3,
+        )}
+        className="fill-warning"
       />
     </>
   );

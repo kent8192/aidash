@@ -33,7 +33,7 @@ impl WorkspaceState {
 				request.status = HelpStatus::Dropped
 			}
 			state.goals.push(goal.clone());
-			state.announce(Message::of_goal(Uuid::new_v4().into(), &state.task, goal));
+			state.announce(Message::of_goal(Uuid::new_v4().into(), &state.task, goal))?;
 			self.advance(id, now)?;
 		}
 		Ok(change)
@@ -93,7 +93,7 @@ impl WorkspaceState {
 				Uuid::new_v4().into(),
 				&state.task,
 				posted,
-			));
+			))?;
 			self.advance(auth.task_id, now)?;
 		}
 		Ok(outcome)
@@ -135,6 +135,10 @@ impl WorkspaceState {
 			person,
 			id,
 			NewMessage {
+				recipient_run_ids: vec![],
+				priority: Default::default(),
+				reason: None,
+				task_seq: 0,
 				id: Uuid::new_v4().into(),
 				reply_to: None,
 				board_kind: None,
@@ -160,6 +164,7 @@ impl WorkspaceState {
 			return Err(missing("Artifact"));
 		}
 		state.withdrawn.insert(version);
+		state.resolve_peer_waits(now)?;
 		state.forget_texts_of(SharedSource::Artifact(version))?;
 		for candidate in &mut state.candidates {
 			if candidate.artifact_versions.contains(&version)
@@ -243,14 +248,14 @@ impl WorkspaceState {
 						judge,
 						defect,
 						now,
-					));
+					))?;
 				}
 			}
 			Applied::AskHuman { question, next } => {
 				if next.is_none() {
 					state.pause(question, now)?
 				} else {
-					state.question(question, now)
+					state.question(question, now)?
 				}
 			}
 			Applied::Discarded | Applied::Repeated => {}
@@ -284,7 +289,7 @@ impl TaskState {
 		self.task
 			.ask_requester(now)
 			.map_err(aidash_domain::Error::from)?;
-		self.question(question, now);
+		self.question(question, now)?;
 		for run in self
 			.runs
 			.values_mut()

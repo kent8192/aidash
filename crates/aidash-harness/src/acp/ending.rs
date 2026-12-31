@@ -6,7 +6,6 @@ use crate::{
 };
 use aidash_domain::{
 	external_agent::DispatchProof,
-	notice::NoticeKind,
 	provider::{strip_nul_text, usage::ReportedUsage},
 };
 use chrono::Duration;
@@ -45,6 +44,7 @@ pub struct Report {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Outcome {
+	Cancelled,
 	Stopped {
 		reason: String,
 	},
@@ -60,6 +60,7 @@ pub enum Outcome {
 	Other,
 }
 
+#[derive(Clone)]
 enum End {
 	Reported(Completion),
 	/// Its job never started.
@@ -78,10 +79,15 @@ pub async fn complete(
 	completion: Completion,
 ) -> Result<()> {
 	let goes_on = repo
-		.transact(outside, auth.workspace_id, move |state, now| {
-			close(state, auth, operation, End::Reported(completion), now)?;
-			Ok(state.admit(auth, now).is_ok())
-		})
+		.transact_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| {
+				close(state, auth, operation, End::Reported(completion), now)?;
+				Ok(state.admit(auth, now).is_ok())
+			},
+		)
 		.await?;
 	if goes_on {
 		settle(outside, repo, auth).await?;
@@ -98,9 +104,12 @@ pub(crate) async fn returned(
 	was_sent: bool,
 ) -> Result<()> {
 	let end = if was_sent { End::Lost } else { End::Unsent };
-	repo.transact(outside, auth.workspace_id, move |state, now| {
-		close(state, auth, operation, end, now)
-	})
+	repo.transact_task(
+		outside,
+		auth.workspace_id,
+		auth.task_id,
+		move |state, now| close(state, auth, operation, end, now),
+	)
 	.await
 }
 
@@ -116,6 +125,21 @@ fn close(
 		return Ok(());
 	};
 	let is_unsent = matches!(end, End::Unsent);
+	let was_lost = matches!(end, End::Lost);
+	if let Some((_, size)) = open.context
+		&& size > 0
+	{
+		exchange.context_window = usize::try_from(size).ok();
+	}
+	open.record_deferral_latency(now);
+	for &id in &open.active_gateway_attempts {
+		dispatch::settle(
+			state,
+			id,
+			aidash_domain::provider::usage::UsageOutcome::Unknown,
+			now,
+		)?;
+	}
 	let completion = match end {
 		End::Reported(completion) => Some(completion),
 		End::Unsent | End::Lost => None,
@@ -145,12 +169,31 @@ fn close(
 		strip_nul_text(&mut words);
 		outcome = Some(reply.outcome);
 	}
-	if failed_for(outcome.as_ref()) == Some("restoration_unsupported") {
-		exchange.session = None;
+	let cancelled = was_lost
+		|| matches!(outcome, Some(Outcome::Cancelled))
+		|| matches!(&outcome, Some(Outcome::Stopped { reason } | Outcome::Failed { reason, .. }) if reason == "cancelled");
+	let reconsider = cancelled
+		&& open.urgent_cancel.is_some_and(|intent| {
+			intent.generation == auth.generation
+				&& open.generation == auth.generation
+				&& intent.operation == operation
+				&& state.tasks[&auth.task_id]
+					.inboxes
+					.get(&auth.run_id)
+					.is_some_and(|inbox| inbox.interruptions.contains_key(&intent.notice_id))
+		});
+	if reconsider {
+		words.clear();
+		outcome = Some(Outcome::Cancelled);
+	}
+	let restoration_failed = failed_for(outcome.as_ref()) == Some("restoration_unsupported");
+	if restoration_failed {
+		session = None;
 	}
 	// The next turn goes on from what is saved, so what is saved decides what has been told.
 	let knows_it = proof == DispatchProof::Queued && saves_session && session.is_some();
 	if let Some(id) = session.filter(|_| knows_it) {
+		exchange.restore_input = std::mem::take(&mut open.parts);
 		exchange.session = Some(Session {
 			id,
 			engine: open.agent.engine(),
@@ -158,6 +201,11 @@ fn close(
 			saved_by: operation,
 		});
 	} else {
+		if reconsider || restoration_failed {
+			exchange.session = None;
+			exchange.restore_input.append(&mut open.parts);
+			open.parts = std::mem::take(&mut exchange.restore_input);
+		}
 		open.parts.append(&mut exchange.parts);
 		exchange.parts = std::mem::take(&mut open.parts);
 	}
@@ -165,7 +213,7 @@ fn close(
 		exchange.work = Some(operation);
 	}
 	let is_whole = knows_it && saves_work;
-	if !(never_left || is_whole) {
+	if !(never_left || is_whole || reconsider) {
 		exchange.parts.push(note(json!({
 			"previous_turn_broke_off": true,
 			"session_saved": knows_it,
@@ -174,8 +222,9 @@ fn close(
 		})));
 	}
 	record(state, auth, &open, outcome.as_ref(), is_unsent, now)?;
-	if !is_unsent {
+	if !is_unsent && !matches!(open.parting, Some(Parting::PeerWait { .. })) {
 		exchange.ended = Some(Ended {
+			reconsider,
 			generation: open.generation,
 			outcome,
 			words,
@@ -212,11 +261,25 @@ fn record(
 			reason => format!("stopped: {reason}"),
 		},
 		Some(Outcome::Failed { reason, .. }) => format!("failed: {reason}"),
+		Some(Outcome::Cancelled) => "cancelled".into(),
 		Some(Outcome::Other) => "failed: no turn".into(),
 		None if is_unsent => "failed: not sent".into(),
 		None => "failed: lost".into(),
 	};
 	let mut payload = Map::from_iter([("operation_id".to_owned(), json!(open.operation))]);
+	if let Some(intent) = open.urgent_cancel {
+		payload.insert("urgent_cancel".into(), json!(intent));
+	}
+	if open.deferred_urgent_count > 0 {
+		payload.insert(
+			"deferred_urgent_count".into(),
+			json!(open.deferred_urgent_count),
+		);
+		payload.insert(
+			"deferral_latency_ms".into(),
+			json!(open.deferral_latency_ms),
+		);
+	}
 	if let Some((used, size)) = open.context {
 		payload.insert("context_used".into(), json!(used));
 		payload.insert("context_size".into(), json!(size));
@@ -243,15 +306,42 @@ pub(crate) async fn settle(
 	auth: RunAuthority,
 ) -> Result<bool> {
 	let decided = repo
-		.transact(outside, auth.workspace_id, move |state, now| {
-			decide(state, auth, now)
-		})
+		.transact_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| {
+				if matches!(
+					Exchange::load(state, auth)?
+						.ended
+						.and_then(|turn| turn.parting),
+					Some(Parting::Event { .. })
+				) {
+					return Ok(None);
+				}
+				decide(state, auth, now).map(Some)
+			},
+		)
 		.await;
+	let decided = match decided {
+		Ok(None) => {
+			repo.transact(outside, auth.workspace_id, |state, now| {
+				decide(state, auth, now)
+			})
+			.await
+		}
+		Ok(Some(value)) => Ok(value),
+		Err(error) => Err(error),
+	};
 	match decided {
 		Err(error) => {
-			repo.transact(outside, auth.workspace_id, move |state, now| {
-				refuse(state, auth, error, now)
-			})
+			let refusal = coordination::refused(error)?;
+			repo.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| refuse(state, auth, refusal, now),
+			)
 			.await
 		}
 		decided => decided,
@@ -283,6 +373,12 @@ fn decide(state: &mut WorkspaceState, auth: RunAuthority, now: DateTime<Utc>) ->
 	let Some(ended) = exchange.ended.take() else {
 		return Ok(true);
 	};
+	let is_of_this_execution = ended.generation == auth.generation;
+	if is_of_this_execution
+		&& matches!(&ended.outcome, Some(Outcome::Stopped { reason }) if reason == "end_turn")
+	{
+		state.note_inference_completed(auth, now)?;
+	}
 	if let Some(parting) = ended.parting {
 		exchange.broken = 0;
 		exchange.question = parting.question();
@@ -290,11 +386,13 @@ fn decide(state: &mut WorkspaceState, auth: RunAuthority, now: DateTime<Utc>) ->
 		parting.leave(state, auth, now)?;
 		return Ok(false);
 	}
-	let is_of_this_execution = ended.generation == auth.generation;
 	let next = match ended.outcome {
+		_ if ended.reconsider => Next::Again,
 		Some(Outcome::Stopped { reason }) if reason == "end_turn" => {
 			exchange.broken = 0;
-			if has_news(state, auth)? {
+			if state.admit(auth, now)?.role_kind == RunKind::Participant
+				&& state.has_retirement_blocking_news(auth, now)?
+			{
 				Next::Again
 			} else {
 				exchange.save(state, auth)?;
@@ -335,21 +433,6 @@ fn decide(state: &mut WorkspaceState, auth: RunAuthority, now: DateTime<Utc>) ->
 	Ok(false)
 }
 
-/// Whether something arrived that the Agent has to answer before it is done.
-fn has_news(state: &WorkspaceState, auth: RunAuthority) -> Result<bool> {
-	let inbox = state.task(auth.task_id)?.inboxes.get(&auth.run_id);
-	Ok(inbox.is_some_and(|inbox| {
-		inbox.unread.iter().any(|notice| {
-			matches!(
-				notice.kind,
-				NoticeKind::Mention { .. }
-					| NoticeKind::Question { .. }
-					| NoticeKind::GoalRevised { .. }
-			)
-		})
-	}))
-}
-
 /// The Agent ended its turn and nothing is open. `false` if a judge has not judged.
 fn finish(
 	state: &mut WorkspaceState,
@@ -386,7 +469,7 @@ impl Next {
 				resets_at_unix,
 				retry_after_secs,
 			}) => (reason, *resets_at_unix, *retry_after_secs),
-			Some(Outcome::Other) | None => return Self::Broken,
+			Some(Outcome::Other | Outcome::Cancelled) | None => return Self::Broken,
 		};
 		match reason.as_str() {
 			// Without its session it begins a new one.
@@ -420,11 +503,10 @@ impl Next {
 fn refuse(
 	state: &mut WorkspaceState,
 	auth: RunAuthority,
-	error: Error,
+	refusal: Value,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
 	state.admit(auth, now)?;
-	let refusal = coordination::refused(error)?;
 	let mut exchange = Exchange::load(state, auth)?;
 	if exchange.ended.take().is_none() {
 		return Err(Error::Conflict("no turn to act on".into()));

@@ -21,13 +21,19 @@ import { flushSync } from "react-dom";
 import { api } from "../api/client";
 import { messageOf } from "../api/errors";
 import { queries, taskKey } from "../api/queries";
-import type { GoalRevision, Message, NewMessage } from "../api/types";
+import type {
+  GoalRevision,
+  Message,
+  NewMessage,
+  NoticePriority,
+} from "../api/types";
 import { FilterTabs } from "../components/filter-tabs";
 import { Loaded, onSubmit } from "../components/form";
 import { Alert, Hint } from "../components/patterns";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { composerClass, composerInputClass } from "../components/ui/control";
+import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
 import { formatDateTime } from "../format";
 import { inComposition } from "../ime";
@@ -73,7 +79,16 @@ const text = localized(
     mentionButton: "Mention with @",
     suggestions: "Mention suggestions",
     activeRun: "Active",
-    inactiveRun: "Inactive",
+    waitingRun: "Waiting",
+    priority: "Priority",
+    reason: "Reason for urgency",
+    remove: (name: string) => `Remove recipient ${name}`,
+    left: (name: string) =>
+      `${name} has left. Remove this recipient or cancel the reply.`,
+    urgentTarget:
+      "Choose one Participant with @. For a reply, choose its author.",
+    broadcast: "Urgent message to all Participants",
+    unavailable: "This message is unavailable.",
     everyoneHandle: "everyone",
     everyoneDesc: "Share an announcement on the Board",
     questionHandle: "question",
@@ -83,7 +98,7 @@ const text = localized(
     replying: (name: string) => `Replying to ${name}`,
     stopReplying: "Cancel reply",
     send: "Send",
-    nextTurn: "Delivered to Agents on their next turn.",
+    nextTurn: "Use @ to choose a Run for direct delivery.",
     ended:
       "This Task is closed — new messages can't be posted. Start a new Task to continue.",
     completedFooter:
@@ -107,7 +122,16 @@ const text = localized(
     mentionButton: "@ でメンション",
     suggestions: "メンション候補",
     activeRun: "稼働中",
-    inactiveRun: "終了済み",
+    waitingRun: "待機中",
+    priority: "優先度",
+    reason: "緊急の理由",
+    remove: (name) => `宛先から ${name} を削除`,
+    left: (name) =>
+      `${name} は離脱しました。宛先から削除するか返信をキャンセルしてください。`,
+    urgentTarget:
+      "@ で参加者を 1 人選択してください。返信の場合は投稿者を選択してください。",
+    broadcast: "参加者全員に緊急メッセージを送信します",
+    unavailable: "このメッセージは表示できません。",
     everyoneHandle: "全員",
     everyoneDesc: "稼働中の全エージェントにボードで共有",
     questionHandle: "質問",
@@ -117,7 +141,7 @@ const text = localized(
     replying: (name) => `${name} への返信`,
     stopReplying: "返信をキャンセル",
     send: "送信",
-    nextTurn: "エージェントには次のターンで通知されます。",
+    nextTurn: "@ から通知先の Run を選択できます。",
     ended:
       "このタスクは終了しているためメッセージを送信できません。続ける場合は新規タスクを作成してください。",
     completedFooter:
@@ -132,11 +156,13 @@ const PAGE = 200;
 export const ConversationView = ({
   active,
   named,
+  messageId,
 }: {
   /** Whether the person looks at it; it reads nothing otherwise. */
   active: boolean;
   /** What they came to settle. */
   named?: string;
+  messageId?: string;
 }) => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
@@ -157,6 +183,16 @@ export const ConversationView = ({
   const scroller = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const messages = query.data;
+  const [target, setTarget] = useState<string>();
+  const jumped = useRef<string | undefined>(undefined);
+  if (messageId !== target) {
+    setTarget(messageId);
+    if (messageId) {
+      setShown("all");
+      setAtEnd(false);
+      setSpan(PAGE);
+    }
+  }
   const byId = useMemo(
     () => new Map(messages?.map((message) => [message.id, message])),
     [messages],
@@ -181,6 +217,19 @@ export const ConversationView = ({
     element.scrollTop = element.scrollHeight - fromEnd.current;
     fromEnd.current = null;
   }, [span]);
+  useLayoutEffect(() => {
+    if (!active || !messageId) {
+      jumped.current = undefined;
+      return;
+    }
+    if (!messages || jumped.current === messageId) return;
+    const target = document.getElementById(`message-${messageId}`);
+    if (target) {
+      jumped.current = messageId;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "center" });
+    }
+  }, [active, messageId, messages]);
   const reply = useCallback((message: Message) => {
     setReplyTo(message);
     composer.current?.focus();
@@ -189,6 +238,9 @@ export const ConversationView = ({
     <>
       <ShownBar messages={messages ?? []} shown={shown} show={setShown} />
       {active && <CompletedBanner />}
+      {messageId && messages && !byId.has(messageId) && !query.isFetching && (
+        <Hint>{copy.unavailable}</Hint>
+      )}
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
           ref={scroller}
@@ -205,7 +257,15 @@ export const ConversationView = ({
           <Loaded query={query}>
             {(loaded) => {
               const wanted = shownMessages(loaded, shown);
-              const hidden = Math.max(0, wanted.length - span);
+              const index =
+                messageId && shown === "all"
+                  ? wanted.findIndex((entry) => entry.id === messageId)
+                  : -1;
+              const visible = Math.max(
+                span,
+                index < 0 ? 0 : wanted.length - index,
+              );
+              const hidden = Math.max(0, wanted.length - visible);
               const request =
                 shown === "all" && hidden === 0
                   ? unpostedRequest(task, loaded)
@@ -223,7 +283,7 @@ export const ConversationView = ({
                           if (element)
                             fromEnd.current =
                               element.scrollHeight - element.scrollTop;
-                          setSpan(span + PAGE);
+                          setSpan(visible + PAGE);
                         }}
                       >
                         {copy.earlier(Math.min(hidden, PAGE))}
@@ -404,7 +464,11 @@ const Composer = ({
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();
-  const { task, runName, mentionName } = useTask();
+  const { task, runName, mentionName, requester } = useTask();
+  const words = useCopy(taskWords);
+  const [recipients, setRecipients] = useState<string[]>([]);
+  const [priority, setPriority] = useState<NoticePriority>("normal");
+  const [reason, setReason] = useState("");
   const authorName = useAuthorName();
   const id = useId();
   const [body, setBody] = useState("");
@@ -414,13 +478,37 @@ const Composer = ({
   const [at, setAt] = useState(0);
   // A name that was picked, or that Escape left alone, asks no more.
   const [settled, setSettled] = useState<Settled>();
-  const runs = task.runs.map((run) => ({
-    id: run.id,
-    name: runName(run.id),
-    active: isWorking(run),
-    participant: run.role_kind === "participant",
-  }));
-  const message = encodeConversationMessage(body, runs, {
+  const runs = task.runs
+    .filter((run) => run.role_kind === "participant")
+    .map((run) => ({
+      id: run.id,
+      name: runName(run.id),
+      active: isWorking(run),
+      waiting:
+        run.wait_reason === "peer" ||
+        run.phase === "waiting_for_human" ||
+        run.phase === "waiting_for_operation" ||
+        run.wait_detail === "peer_wait",
+    }));
+  const replyRun =
+    replyTo?.author_kind === "run" ? replyTo.author_id : undefined;
+  const available = new Set(
+    runs.filter((run) => run.active).map((run) => run.id),
+  );
+  const selected = new Set(recipients);
+  const left = [...recipients, ...(replyRun ? [replyRun] : [])].find(
+    (id) => !available.has(id),
+  );
+  const urgent = priority === "urgent";
+  const wrongTarget =
+    urgent &&
+    !requester &&
+    (selected.size !== 1 ||
+      (replyRun !== undefined && !selected.has(replyRun)));
+  const message = encodeConversationMessage(body, {
+    recipientRunIds: recipients,
+    priority,
+    reason,
     replyTo,
     asQuestion,
   });
@@ -433,7 +521,7 @@ const Composer = ({
     query && !done
       ? mentionCandidates(
           query.query,
-          runs.filter(({ participant }) => participant),
+          runs.filter(({ id }) => !selected.has(id)),
           replyTo
             ? null
             : { question: copy.questionHandle, everyone: copy.everyoneHandle },
@@ -445,6 +533,9 @@ const Composer = ({
       api.messages.create(workspace.id, task.id, message),
     onSuccess: async (_, { typed }) => {
       setBody((current) => unsent(current, typed));
+      setRecipients([]);
+      setPriority("normal");
+      setReason("");
       setAsQuestion(false);
       setSettled(undefined);
       stopReplying();
@@ -456,6 +547,9 @@ const Composer = ({
     },
   });
   const ready =
+    !left &&
+    !wrongTarget &&
+    (!urgent || reason.trim() !== "") &&
     message.body !== "" &&
     message.body.length <= MESSAGE_MAX &&
     !send.isPending;
@@ -473,9 +567,15 @@ const Composer = ({
     input.current?.focus();
     input.current?.setSelectionRange(position, position);
   };
-  const complete = ({ name }: MentionCandidate) => {
-    if (!query) return;
-    const next = completeMention(body, query, name);
+  const complete = (choice: MentionCandidate) => {
+    if (!query || send.isPending) return;
+    if (choice.kind === "run") {
+      setRecipients([...recipients, choice.id]);
+      setSettled(undefined);
+      write(body.slice(0, query.start) + body.slice(query.end), query.start);
+      return;
+    }
+    const next = completeMention(body, query, choice.name);
     setSettled({
       start: query.start,
       text: next.text.slice(query.start, next.caret),
@@ -520,7 +620,7 @@ const Composer = ({
         <p className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
           <span className="min-w-0 truncate border-l-2 border-brand-line pl-2">
             {copy.replying(authorName(replyTo))}:{" "}
-            {showMentions(replyTo.body, mentionName)}
+            {showMentions(replyTo, mentionName)}
           </span>
           <Button
             type="button"
@@ -534,6 +634,50 @@ const Composer = ({
           </Button>
         </p>
       )}
+      {recipients.length > 0 && (
+        <div className="flex max-h-24 min-w-0 flex-wrap gap-1 overflow-y-auto">
+          {recipients.map((run) => {
+            const label = `${runName(run)} · ${run.slice(-8)}`;
+            return (
+              <Button
+                key={run}
+                type="button"
+                size="sm"
+                variant="outline"
+                className="max-w-full text-brand"
+                title={run}
+                disabled={send.isPending}
+                aria-label={copy.remove(label)}
+                onClick={() =>
+                  setRecipients(recipients.filter((id) => id !== run))
+                }
+              >
+                <span className="truncate">@{label}</span>
+                <X aria-hidden />
+              </Button>
+            );
+          })}
+        </div>
+      )}
+      {urgent && (
+        <>
+          <Input
+            required
+            value={reason}
+            aria-label={copy.reason}
+            placeholder={copy.reason}
+            disabled={send.isPending}
+            onChange={({ target }) => setReason(target.value)}
+          />
+          {wrongTarget && <Hint>{copy.urgentTarget}</Hint>}
+          {requester && !recipients.length && !replyRun && (
+            <p role="status" className="text-xs font-medium text-warning">
+              {copy.broadcast}
+            </p>
+          )}
+        </>
+      )}
+      {left && <Alert>{copy.left(runName(left))}</Alert>}
       {send.isError && <Alert>{messageOf(send.error)}</Alert>}
       <div className={cn(composerClass, "relative")}>
         {active && (
@@ -573,7 +717,7 @@ const Composer = ({
           onBlur={() => setFocused(false)}
           onKeyDown={onKeyDown}
         />
-        <div className="flex min-w-0 items-center gap-1 p-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1 p-1.5">
           <Button
             type="button"
             variant="ghost"
@@ -603,6 +747,23 @@ const Composer = ({
               {copy.questionMode}
             </Button>
           )}
+          <NativeSelect
+            aria-label={copy.priority}
+            value={priority}
+            wrapperClassName="w-auto"
+            className="h-7 text-xs"
+            disabled={send.isPending}
+            onChange={({ target: { value } }) => {
+              if (value === "normal" || value === "high" || value === "urgent")
+                setPriority(value);
+            }}
+          >
+            {Object.entries(words.priority).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </NativeSelect>
           <Button
             type="submit"
             size="sm"
@@ -682,12 +843,20 @@ const Suggestions = ({
               {handle}
             </span>{" "}
             {candidate.kind === "run" ? (
-              <Badge
-                tone={candidate.active ? "success" : "neutral"}
-                className="ml-auto shrink-0"
-              >
-                {candidate.active ? copy.activeRun : copy.inactiveRun}
-              </Badge>
+              <>
+                <span
+                  className="shrink-0 font-mono text-faint"
+                  title={candidate.id}
+                >
+                  {candidate.id.slice(-8)}
+                </span>
+                <Badge
+                  tone={candidate.waiting ? "warning" : "success"}
+                  className="ml-auto shrink-0"
+                >
+                  {candidate.waiting ? copy.waitingRun : copy.activeRun}
+                </Badge>
+              </>
             ) : (
               <span className="min-w-0 text-muted-foreground">
                 {candidate.kind === "question"

@@ -24,7 +24,7 @@ pub(super) async fn act(
 	require_person(actor)?;
 	let (person, body) = (actor.person, req.json()?);
 	let mut view = store
-		.transact(outside, ws, move |state, now| match action {
+		.transact_task(outside, ws, task, move |state, now| match action {
 			["stop"] => {
 				let Nothing {} = serde_json::from_value(body)?;
 				state.stop_run(task, run, person, now)?;

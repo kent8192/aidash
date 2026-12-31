@@ -44,6 +44,8 @@ export const runAt = (node: RunNode, at: number): RunMoment => {
   const { run, ended, turns, steps, waits, now } = node;
   if (ended !== null && at >= ended)
     return { state: "ended", phase: run.phase };
+  const peer = waits.find((wait) => wait.reason === "peer" && covers(wait, at));
+  if (peer) return { state: "waiting", reason: "peer", since: peer.from };
   const tool = last(steps, (step) => isAction(step) && covers(step, at));
   const acting = tool && {
     state: "acting" as const,
@@ -214,7 +216,12 @@ export const taskAt = (story: Story, at: number): TaskMoment => {
       waiting ||= isPending(node, at);
   }
   if (presentAt(story, at).busy > 0) return "working";
-  return waiting ? "waiting" : "quiet";
+  return waiting ||
+    story.runs.some((node) =>
+      node.waits.some((wait) => wait.reason === "peer" && covers(wait, at)),
+    )
+    ? "waiting"
+    : "quiet";
 };
 
 /** The Goal in force. */

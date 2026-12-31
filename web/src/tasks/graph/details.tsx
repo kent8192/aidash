@@ -8,7 +8,14 @@ import { useCopy, useI18n } from "../../ui";
 import { refOf } from "../artifacts-model";
 import { JudgmentRecords } from "../candidates";
 import { taskWords } from "../copy";
-import { ArtifactLinks, MessageBody } from "../message";
+import { NoticeRow, PeerDependencies } from "../coordination";
+import { useTask } from "../context";
+import {
+  AddressBadges,
+  ArtifactLinks,
+  MessageBody,
+  OriginalMessage,
+} from "../message";
 import type { Picked } from "./canvas";
 import { alone, type Cast } from "./cast";
 import { graphCopy } from "./copy";
@@ -260,6 +267,7 @@ const EventBody = ({
   const copy = useCopy(detailsCopy);
   const graph = useCopy(graphCopy);
   const { locale } = useI18n();
+  const { runName } = useTask();
   switch (event.verb) {
     case "asked_for":
     case "revised_goal":
@@ -271,7 +279,9 @@ const EventBody = ({
     case "posted":
       return (
         <>
+          <AddressBadges message={event.message} runName={runName} />
           <MessageBody message={event.message} />
+          <OriginalMessage id={event.message.id} />
           <ArtifactLinks refs={event.message.artifact_refs} />
         </>
       );
@@ -346,7 +356,11 @@ const EventBody = ({
         )
       );
     }
+    case "peer_wait":
+      return <PeerDependencies wait={event.registration} />;
     case "noticed":
+    case "interrupted":
+      return <NoticeRow notice={event.notice} />;
     case "read":
       return (
         <Facts

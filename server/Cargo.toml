@@ -30,7 +30,8 @@ path = "src/bin/local-dev-db.rs"
 rcgen = { version = "0.14", features = ["x509-parser"] }
 tokio-rustls = { version = "0.26", features = ["ring"] }
 x509-parser = { version = "0.18", features = ["verify"] }
-hyper = { version = "1", features = ["server", "http1"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+prost = "0.14"
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 hkdf = "=0.12.4"

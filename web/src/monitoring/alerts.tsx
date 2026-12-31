@@ -1,6 +1,6 @@
 import { useMutation } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { Check, ShieldCheck } from "lucide-react";
+import { Bell, Check, ShieldCheck } from "lucide-react";
 import { useEngineName } from "../agents/engine-mark";
 import { api } from "../api/client";
 import { messageOf } from "../api/errors";
@@ -53,6 +53,9 @@ const AlertCard = ({ alert }: { alert: RunAlert }) => {
     <article className="grid min-w-0 gap-2 rounded-lg border border-border bg-surface p-3 text-xs">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <StateBadge tone={acknowledged ? "neutral" : "warning"}>
+          {alert.kind === "notice_delivery_blocked" && (
+            <Bell aria-hidden className="size-3" />
+          )}
           {acknowledged ? copy.acknowledged : copy.alert}
         </StateBadge>
         <h3 className="min-w-0 text-[13px] font-semibold">

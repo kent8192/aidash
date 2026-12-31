@@ -561,6 +561,10 @@ fn an_intentional_repeat_needs_a_persons_new_request_and_fresh_consent() {
 	approve(&mut state, &original, NOW);
 	dispatch(&mut state, auth, original.id, NOW);
 	let message = || aidash_domain::message::NewMessage {
+		recipient_run_ids: vec![],
+		priority: Default::default(),
+		reason: None,
+		task_seq: 0,
 		id: Uuid::new_v4().into(),
 		reply_to: None,
 		board_kind: None,
@@ -608,5 +612,98 @@ fn a_new_private_disclosure_requires_consent_even_for_a_previously_known_read() 
 		state
 			.dispatch_external(auth, op.id, CallEffect::Discloses, NOW)
 			.is_err()
+	);
+}
+
+#[test]
+fn urgent_invalidates_only_unsent_intents_and_never_retries_an_unknown_dispatch() {
+	use aidash_domain::{NoticePriority, ids::GoalRevision, message::NewMessage, task::GoalText};
+	let (mut state, runs, action) = fixture();
+	let (a, b) = (runs[0], runs[1]);
+	let owner = state.tenant.owner_identity_id;
+	let op = state.reserve_external(a, action.clone(), NOW).unwrap();
+	approve(&mut state, &op, NOW);
+	state
+		.post_run(
+			b,
+			NewMessage {
+				id: Uuid::new_v4().into(),
+				priority: NoticePriority::Urgent,
+				recipient_run_ids: vec![a.run_id],
+				reason: Some("invalid premise".into()),
+				body: "Check the destination".into(),
+				board_kind: None,
+				reply_to: None,
+				artifact_refs: vec![],
+				task_seq: 0,
+			},
+			NOW,
+		)
+		.unwrap();
+	assert_eq!(
+		state.tasks[&a.task_id].operations[0].state,
+		OperationState::DefinitelyNotSent
+	);
+	assert!(
+		state
+			.dispatch_external(a, op.id, CallEffect::Changes, NOW)
+			.is_err()
+	);
+	state.turn(a, NOW).unwrap();
+	state.take_dispatch(a, op.id, None, NOW).unwrap();
+	assert!(matches!(
+		state
+			.dispatch_external(a, op.id, CallEffect::Changes, NOW)
+			.unwrap(),
+		DispatchDecision::ConsentRequired(_)
+	));
+	approve(&mut state, &op, NOW);
+	let sent = dispatch(&mut state, a, op.id, NOW);
+	let other = state
+		.reserve_external(
+			b,
+			Action {
+				target: "other".into(),
+				..action
+			},
+			NOW,
+		)
+		.unwrap();
+	approve(&mut state, &other, NOW);
+	state
+		.revise_goal(
+			a.task_id,
+			owner,
+			GoalRevision::FIRST,
+			GoalText::parse("Check the recipient").unwrap(),
+			NOW,
+		)
+		.unwrap();
+	let ops = &state.tasks[&a.task_id].operations;
+	assert_eq!(ops[0].state, OperationState::DispatchedOutcomeUnknown);
+	assert_eq!(ops[0].last_dispatch(), Some(sent));
+	assert_eq!(ops[1].state, OperationState::DefinitelyNotSent);
+	assert_eq!(ops[1].settled_at, Some(NOW));
+	assert_eq!(
+		ops[1].receipts.last().map(|r| r.outcome),
+		Some(ReceiptOutcome::NotSent)
+	);
+	assert!(state.take_dispatch(a, op.id, None, NOW).is_err());
+	assert!(
+		state
+			.dispatch_external(a, op.id, CallEffect::Changes, NOW)
+			.is_err()
+	);
+	state
+		.settle_external(
+			a.task_id,
+			op.id,
+			service_receipt(sent, ReceiptOutcome::Succeeded),
+			NOW,
+		)
+		.unwrap();
+	assert_eq!(
+		state.tasks[&a.task_id].operations[0].state,
+		OperationState::Succeeded
 	);
 }

@@ -55,52 +55,54 @@ impl Duties {
 	/// A busy Duty cannot start the next Task yet. A matching explicit wait can
 	/// still consume an event. Count actionable Duties, not queued messages.
 	pub fn due(&self, tasks: &BTreeMap<TaskId, TaskState>, now: DateTime<Utc>) -> u64 {
-		self.duties
-			.values()
-			.filter(|duty| {
-				if duty.status != DutyStatus::Enabled || duty.requester_identity_id.is_none() {
-					return false;
+		self.deadlines(tasks).filter(|due| *due <= now).count() as u64
+	}
+
+	pub(crate) fn deadlines<'a>(
+		&'a self,
+		tasks: &'a BTreeMap<TaskId, TaskState>,
+	) -> impl Iterator<Item = DateTime<Utc>> + 'a {
+		self.duties.values().filter_map(move |duty| {
+			let earlier = |event| duty.next_due_at.into_iter().chain(event).min();
+			if duty.status != DutyStatus::Enabled || duty.requester_identity_id.is_none() {
+				return None;
+			}
+			let mut pending: Vec<_> = self
+				.events
+				.iter()
+				.filter(|e| {
+					e.duty_id == duty.id
+						&& e.workspace_id == duty.workspace_id
+						&& e.outcome == EventOutcome::Pending
+				})
+				.collect();
+			pending.sort_by_key(|e| (e.received_at, e.id));
+			for event in &pending {
+				let key = wait_key(duty.id, &event.external_event_key);
+				if tasks.values().any(|state| {
+					state.task.status.is_open()
+						&& state.runs.values().any(|r| {
+							r.phase == RunPhase::WaitingForOperation
+								&& state.wait_keys.get(&r.id) == Some(&key)
+						})
+				}) {
+					return earlier(Some(event.next_attempt_at));
 				}
-				if duty.next_due_at.is_some_and(|due| due <= now) {
-					return true;
+			}
+			if self.busy(duty.id, tasks) {
+				return duty.next_due_at;
+			}
+			let mut keys = BTreeSet::new();
+			let mut first = None;
+			for event in pending.into_iter().rev() {
+				if !duty.definition.coalesce_by_key
+					|| event.coalesce_key.as_ref().is_none_or(|k| keys.insert(k))
+				{
+					first = Some(event.next_attempt_at);
 				}
-				let mut pending: Vec<_> = self
-					.events
-					.iter()
-					.filter(|e| {
-						e.duty_id == duty.id
-							&& e.workspace_id == duty.workspace_id
-							&& e.outcome == EventOutcome::Pending
-					})
-					.collect();
-				pending.sort_by_key(|e| (e.received_at, e.id));
-				for event in &pending {
-					let key = wait_key(duty.id, &event.external_event_key);
-					if tasks.values().any(|state| {
-						state.task.status.is_open()
-							&& state.runs.values().any(|r| {
-								r.phase == RunPhase::WaitingForOperation
-									&& state.wait_keys.get(&r.id) == Some(&key)
-							})
-					}) {
-						return event.next_attempt_at <= now;
-					}
-				}
-				if self.busy(duty.id, tasks) {
-					return false;
-				}
-				let mut keys = BTreeSet::new();
-				let mut first = None;
-				for event in pending.into_iter().rev() {
-					if !duty.definition.coalesce_by_key
-						|| event.coalesce_key.as_ref().is_none_or(|k| keys.insert(k))
-					{
-						first = Some(event.next_attempt_at);
-					}
-				}
-				first.is_some_and(|due| due <= now)
-			})
-			.count() as u64
+			}
+			earlier(first)
+		})
 	}
 }
 

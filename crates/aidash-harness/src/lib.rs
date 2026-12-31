@@ -81,6 +81,7 @@ pub struct Invocation {
 }
 
 /// A waiting tool returns a receipt. Its eventual answer arrives separately.
+#[derive(Clone)]
 pub enum ToolOutcome {
 	Returned(AgentResult),
 	/// The answer gives `source_bytes` of the Workspace's files or Artifacts to the model.
@@ -134,6 +135,23 @@ pub trait Runtime: Send + Sync {
 		outside: &mut OutsideTx,
 		invocation: Invocation,
 	) -> Result<ToolOutcome>;
+
+	/// A runtime with positive knowledge of safe, cancellable inference may
+	/// attest to it here. A quiet event stream is insufficient.
+	fn safe_to_cancel_turn(&self, _auth: RunAuthority, _operation: OperationId) -> bool {
+		false
+	}
+
+	/// Request graceful cancellation of this exact job. Return true to await
+	/// its report and archives. Otherwise dropping take_turn cancels the job.
+	async fn cancel_turn(
+		&self,
+		_outside: &mut OutsideTx,
+		_auth: RunAuthority,
+		_intent: acp::UrgentCancel,
+	) -> Result<bool> {
+		Ok(false)
+	}
 
 	/// Have an External Agent take one turn, and return once its job has ended. A job that this
 	/// operation already has is found again and never started twice.

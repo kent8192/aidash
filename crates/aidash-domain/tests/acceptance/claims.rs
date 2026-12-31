@@ -316,6 +316,10 @@ fn exploring_the_same_question_needs_no_claim() {
 			(1, BoardEntryKind::Finding),
 		] {
 			let message = NewMessage {
+				recipient_run_ids: vec![],
+				priority: Default::default(),
+				reason: None,
+				task_seq: 0,
 				id: id(0x400 + 2 * n + offset),
 				reply_to: None,
 				board_kind: Some(kind),
@@ -365,6 +369,10 @@ fn the_board_shows_who_holds_a_claim_now() {
 	let (run, authority) = working(&task, HOLDER, at(0));
 	let forged = Message::post(
 		NewMessage {
+			recipient_run_ids: vec![],
+			priority: Default::default(),
+			reason: None,
+			task_seq: 0,
 			id: id(0x41),
 			reply_to: None,
 			board_kind: Some(BoardEntryKind::Claim),

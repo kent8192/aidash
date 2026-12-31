@@ -323,7 +323,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 	let mut behavior = ToolBehavior::new(tool.effect());
 	behavior.continuation = match tool {
 		HumanRequest | ConnectionRequest | BrowserHandover => Continuation::Human,
-		TaskWait => Continuation::Wait,
+		TaskWait | PeerWait => Continuation::Wait,
 		Shell | CodeInterpreter | DocumentRead | DocumentCreate => Continuation::Operation,
 		_ => Continuation::Ordinary,
 	};
