@@ -61,46 +61,56 @@ pub async fn poll_urgent_cancellation(
 	confirmed: bool,
 ) -> Result<Option<UrgentCancel>> {
 	let pending = repo
-		.read_workspace(outside, auth.workspace_id, move |state, now| {
-			if state.admit(auth, now).is_err() {
-				return Ok(false);
-			}
-			Ok(state.next_urgent(auth, now)?.is_some())
-		})
+		.read_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| {
+				if state.admit(auth, now).is_err() {
+					return Ok(false);
+				}
+				Ok(state.next_urgent(auth, now)?.is_some())
+			},
+		)
 		.await?;
 	if !pending {
 		return Ok(None);
 	}
-	repo.transact(outside, auth.workspace_id, move |state, now| {
-		let mut exchange = Exchange::load(state, auth)?;
-		let Some(open) = exchange.turn_mut(operation) else {
-			return Ok(None);
-		};
-		if open.generation != auth.generation || open.urgent_cancel.is_some() {
-			return Ok(None);
-		}
-		let Some(urgent) = state.next_urgent(auth, now)? else {
-			return Ok(None);
-		};
-		if !open.safe_to_cancel(confirmed) {
-			let before = open.deferred_urgent_count;
-			open.defer(state, auth, now)?;
-			if open.deferred_urgent_count != before {
-				exchange.save(state, auth)?;
+	repo.transact_task(
+		outside,
+		auth.workspace_id,
+		auth.task_id,
+		move |state, now| {
+			let mut exchange = Exchange::load(state, auth)?;
+			let Some(open) = exchange.turn_mut(operation) else {
+				return Ok(None);
+			};
+			if open.generation != auth.generation || open.urgent_cancel.is_some() {
+				return Ok(None);
 			}
-			return Ok(None);
-		}
-		let intent = UrgentCancel {
-			notice_id: urgent.id,
-			generation: auth.generation,
-			operation,
-		};
-		if !activity::interrupt(state, auth, urgent, now)? {
-			return Ok(None);
-		}
-		open.urgent_cancel = Some(intent);
-		exchange.save(state, auth)?;
-		Ok(Some(intent))
-	})
+			let Some(urgent) = state.next_urgent(auth, now)? else {
+				return Ok(None);
+			};
+			if !open.safe_to_cancel(confirmed) {
+				let before = open.deferred_urgent_count;
+				open.defer(state, auth, now)?;
+				if open.deferred_urgent_count != before {
+					exchange.save(state, auth)?;
+				}
+				return Ok(None);
+			}
+			let intent = UrgentCancel {
+				notice_id: urgent.id,
+				generation: auth.generation,
+				operation,
+			};
+			if !activity::interrupt(state, auth, urgent, now)? {
+				return Ok(None);
+			}
+			open.urgent_cancel = Some(intent);
+			exchange.save(state, auth)?;
+			Ok(Some(intent))
+		},
+	)
 	.await
 }

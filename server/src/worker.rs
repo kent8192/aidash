@@ -1,23 +1,31 @@
-//! Execution Slots and the durable housekeeping pass share only a Store. Neither
-//! receives an assignment from a queue. A fresh Pod can start either pass first.
-use crate::{Store, database, telemetry};
+//! A Pod discovers committed work once for all Slots. Only acquisition grants authority.
+use crate::{
+	Store, database,
+	store::demand::{Candidate, CandidateTarget, Cursor},
+	telemetry,
+};
 use aidash_application::{
-	Error, OutsideTx, Result, coordination::Outcome, ports::WorkspaceRepository,
+	Error, OutsideTx, Result,
+	coordination::Outcome,
+	ports::WorkspaceRepository,
+	task_group::{IsolatedOutput, spawn_isolated_root},
 };
-use aidash_domain::{Message, RunPhase, WorkspaceId, message::Author};
-use aidash_harness::{Settings, Worker, execution::terminal};
-use aidash_runtime::{
-	Supervisor,
-	background::Passes,
-	maintenance::{self, Maintenance},
+use aidash_domain::{
+	Message, RunAuthority, RunPhase, TaskId, TenantId, WorkspaceId, message::Author,
+	notice::Interrupt,
 };
+use aidash_harness::{Runtime as _, Settings, Worker, execution::terminal};
+use aidash_integrations::nats::{SignalBus, WakeEvent, WorkReadySignal};
+use aidash_runtime::{Supervisor, background::Passes, maintenance::Maintenance};
 use async_trait::async_trait;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
-	num::{NonZeroU16, NonZeroUsize},
+	collections::{BTreeMap, BTreeSet},
+	num::NonZeroU16,
 	sync::Arc,
 	time::Duration,
 };
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use uuid::Uuid;
 
 mod binding;
@@ -33,7 +41,7 @@ pub(crate) struct Runtime {
 	store: Store,
 	clients: aidash_integrations::keyless::Clients,
 	keyless: aidash_application::provider_access::KeylessAccess,
-	slots: Semaphore,
+	slots: Arc<Semaphore>,
 	capacity: NonZeroU16,
 	drain: watch::Receiver<bool>,
 }
@@ -51,7 +59,7 @@ pub(crate) fn host(store: &Store) -> Result<Runtime> {
 		store: store.clone(),
 		clients: aidash_integrations::clients()?,
 		keyless: origins()?,
-		slots: Semaphore::new(0),
+		slots: Arc::new(Semaphore::new(0)),
 		capacity: NonZeroU16::MIN,
 		drain,
 	})
@@ -64,6 +72,15 @@ fn permitted_slots(configured: NonZeroU16, limit: u64) -> Result<NonZeroU16> {
 }
 
 pub async fn run(store: Store, stopping: watch::Sender<bool>) -> crate::Result<()> {
+	run_with_signals(store, stopping, None, None).await
+}
+
+pub(crate) async fn run_with_signals(
+	store: Store,
+	stopping: watch::Sender<bool>,
+	bus: Option<SignalBus>,
+	events: Option<mpsc::Receiver<WakeEvent>>,
+) -> crate::Result<()> {
 	let count: NonZeroU16 = std::env::var("AIDASH_WORKER_SLOTS")
 		.unwrap_or_else(|_| "1".into())
 		.parse()
@@ -72,7 +89,7 @@ pub async fn run(store: Store, stopping: watch::Sender<bool>) -> crate::Result<(
 		Some(limits) => permitted_slots(count, limits.slots()?)?,
 		None => count,
 	};
-	let mut supervisor = workers(store, count)?;
+	let mut supervisor = workers(store, count, bus, events)?;
 	// Bootstrap signals this same channel when a required service fails.
 	// End the Worker through the normal drain path in either direction.
 	let mut services = stopping.subscribe();
@@ -117,15 +134,20 @@ pub(crate) fn single(
 	drain: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Arc<Worker<Store>>> {
 	let runtime = Runtime {
-		slots: Semaphore::new(1),
+		slots: Arc::new(Semaphore::new(1)),
 		..host(store)?
 	};
 	executor(store, Arc::new(runtime), drain)
 }
 
-fn workers(store: Store, count: NonZeroU16) -> Result<Supervisor> {
+fn workers(
+	store: Store,
+	count: NonZeroU16,
+	bus: Option<SignalBus>,
+	events: Option<mpsc::Receiver<WakeEvent>>,
+) -> Result<Supervisor> {
 	let mut supervisor = Supervisor::new(Duration::from_secs(60));
-	let slots = Semaphore::new(usize::from(count.get()));
+	let slots = Arc::new(Semaphore::new(usize::from(count.get())));
 	let drain = supervisor.stop_receiver();
 	let runtime = Arc::new(Runtime {
 		store: store.clone(),
@@ -136,79 +158,410 @@ fn workers(store: Store, count: NonZeroU16) -> Result<Supervisor> {
 		drain: drain.clone(),
 	});
 	let worker = executor(&store, runtime.clone(), drain.clone())?;
-	for _ in 0..count.get() {
-		let (worker, runtime) = (worker.clone(), runtime.clone());
+	let routes = Arc::new(Routes {
+		bus,
+		..Routes::default()
+	});
+	let (wake, inbox) = mpsc::channel(1024);
+	if let Some(events) = events {
 		supervisor.spawn_worker(
-			"execution",
-			database::run_service("execution", move |outside| {
-				Box::pin(slot(outside, worker.clone(), runtime.clone()))
-			}),
+			"signals",
+			listen(runtime.clone(), routes.clone(), events, wake, drain),
 		);
 	}
-	// Timers, stalled leases and terminal deliveries must progress even if
-	// inference occupies every Slot.
-	let jobs = Arc::new(store);
+	let inbox = Arc::new(tokio::sync::Mutex::new(inbox));
 	supervisor.spawn_worker(
-		"maintenance",
-		database::run_service("maintenance", move |outside| {
-			Box::pin(maintenance::run(
+		"execution",
+		database::run_service("execution", move |outside| {
+			Box::pin(coordinate(
 				outside,
-				Passes::new("maintenance", Duration::from_secs(1)),
-				jobs.clone(),
-				NonZeroUsize::new(usize::from(count.get())).unwrap(),
-				drain.clone(),
+				worker.clone(),
+				runtime.clone(),
+				routes.clone(),
+				inbox.clone(),
 			))
 		}),
 	);
 	Ok(supervisor)
 }
 
-async fn slot(
+const RECOVERY: Duration = Duration::from_millis(500);
+
+struct Active {
+	auth: RunAuthority,
+	news: watch::Sender<u64>,
+	interrupt: watch::Sender<Option<Interrupt>>,
+}
+
+#[derive(Default)]
+struct Routes {
+	bus: Option<SignalBus>,
+	runs: std::sync::Mutex<BTreeMap<Uuid, Active>>,
+}
+
+impl Routes {
+	fn change(&self, change: impl FnOnce(&mut BTreeMap<Uuid, Active>)) {
+		let mut runs = self.runs.lock().unwrap();
+		change(&mut runs);
+		if let Some(bus) = &self.bus {
+			bus.set_active_runs(runs.keys().copied());
+		}
+	}
+
+	fn route(&self, store: &Store, event: WakeEvent) {
+		let runs = self.runs.lock().unwrap();
+		let notify = |run: &Active| {
+			run.news
+				.send_modify(|version| *version = version.wrapping_add(1))
+		};
+		match event {
+			WakeEvent::RunNews(hint) => {
+				if let Some(run) = runs.get(&hint.run_id)
+					&& run.auth.workspace_id.get() == hint.workspace_id
+					&& run.auth.task_id.get() == hint.task_id
+				{
+					notify(run);
+				}
+			}
+			WakeEvent::Enforcement(hint) => {
+				store.revocations.revoke(
+					hint.workspace_id.into(),
+					hint.run_id.into(),
+					hint.execution_generation,
+				);
+				if let Some(run) = runs.get(&hint.run_id)
+					&& run.auth.workspace_id.get() == hint.workspace_id
+					&& run.auth.task_id.get() == hint.task_id
+					&& run.auth.generation == hint.execution_generation
+				{
+					run.interrupt.send_replace(Some(hint.cause));
+				}
+			}
+			WakeEvent::RecheckPostgres => runs.values().for_each(notify),
+			_ => {}
+		}
+	}
+
+	fn capacity(&self, free: usize, relay: Option<WorkReadySignal>) {
+		if let Some(bus) = &self.bus {
+			bus.set_free_slots(free);
+			if let Some(signal) = relay {
+				bus.relay_remaining_work(signal);
+			}
+		}
+	}
+}
+
+async fn listen(
+	runtime: Arc<Runtime>,
+	routes: Arc<Routes>,
+	mut events: mpsc::Receiver<WakeEvent>,
+	wake: mpsc::Sender<Option<WorkReadySignal>>,
+	mut drain: watch::Receiver<bool>,
+) -> Result<()> {
+	while !*drain.borrow() {
+		let event = tokio::select! {
+			_ = drain.changed() => break,
+			event = events.recv() => event,
+		};
+		let Some(event) = event else {
+			// The PostgreSQL timer remains authoritative if the driver closes.
+			let _ = drain.wait_for(|stop| *stop).await;
+			break;
+		};
+		match event {
+			WakeEvent::WorkReady(hint) => {
+				let free = runtime.free_slots() as usize;
+				if free == 0 || wake.try_send(Some(hint)).is_err() {
+					routes.capacity(free, Some(hint));
+				}
+			}
+			WakeEvent::RecheckPostgres => {
+				routes.route(&runtime.store, event);
+				let _ = wake.try_send(None);
+			}
+			_ => routes.route(&runtime.store, event),
+		}
+	}
+	Ok(())
+}
+
+/// Pick the least recently served Tenant, then its Workspace and Task. Break ties by age.
+/// Each grant updates all three clocks, including when a single Tenant uses spare capacity.
+#[derive(Default)]
+struct FairShare {
+	sequence: u64,
+	tenants: BTreeMap<TenantId, u64>,
+	workspaces: BTreeMap<WorkspaceId, u64>,
+	tasks: BTreeMap<TaskId, u64>,
+}
+
+struct Assignment {
+	jobs: Vec<WorkReadySignal>,
+	relay: Option<WorkReadySignal>,
+}
+
+impl FairShare {
+	fn assign(&mut self, candidates: &[Candidate], free: usize) -> Assignment {
+		let mut queue: Vec<_> = candidates
+			.iter()
+			.filter_map(|row| {
+				let CandidateTarget::Task(task) = row.target else {
+					return None;
+				};
+				let units = row.units;
+				let count = units.ready_runs + units.released_waits + units.expired_leases;
+				(count > 0).then_some((row, task, count))
+			})
+			.collect();
+		let mut selected = Vec::new();
+		while selected.len() < free && !queue.is_empty() {
+			let index = (0..queue.len())
+				.min_by_key(|&i| {
+					let (row, task, _) = queue[i];
+					(
+						self.tenants.get(&row.tenant),
+						self.workspaces.get(&row.workspace),
+						self.tasks.get(&task),
+						row.oldest_wait,
+					)
+				})
+				.unwrap();
+			let (row, task, count) = &mut queue[index];
+			self.sequence += 1;
+			self.tenants.insert(row.tenant, self.sequence);
+			self.workspaces.insert(row.workspace, self.sequence);
+			self.tasks.insert(*task, self.sequence);
+			selected.push(WorkReadySignal {
+				tenant_id: row.tenant.get(),
+				workspace_id: row.workspace.get(),
+				task_id: task.get(),
+			});
+			*count -= 1;
+			if *count == 0 {
+				queue.swap_remove(index);
+			}
+		}
+		// Prefer a Task that still has eligible Runs. When the last Slot has
+		// just filled, relay even if concurrent commits escaped this snapshot.
+		let relay = if selected.len() == free && free != 0 {
+			queue
+				.first()
+				.map(|(row, task, _)| WorkReadySignal {
+					tenant_id: row.tenant.get(),
+					workspace_id: row.workspace.get(),
+					task_id: task.get(),
+				})
+				.or_else(|| selected.last().copied())
+		} else {
+			None
+		};
+		Assignment {
+			jobs: selected,
+			relay,
+		}
+	}
+}
+
+async fn execute_slot(
+	outside: &mut OutsideTx,
+	worker: Arc<Worker<Store>>,
+	routes: Arc<Routes>,
+	selected: WorkReadySignal,
+) -> Result<bool> {
+	let Some((auth, start)) = worker
+		.acquire_task_next(
+			outside,
+			selected.workspace_id.into(),
+			selected.task_id.into(),
+		)
+		.await?
+	else {
+		return Ok(false);
+	};
+	let (news, rx) = watch::channel(0);
+	let (interrupt, stop) = watch::channel(None);
+	routes.change(|runs| {
+		runs.insert(
+			auth.run_id.get(),
+			Active {
+				auth,
+				news,
+				interrupt,
+			},
+		);
+	});
+	let outcome = worker
+		.execute_acquired(outside, auth, start, stop, rx)
+		.await;
+	routes.change(|runs| {
+		if runs
+			.get(&auth.run_id.get())
+			.is_some_and(|run| run.auth.generation == auth.generation)
+		{
+			runs.remove(&auth.run_id.get());
+		}
+	});
+	outcome.map(|_| true)
+}
+
+async fn coordinate(
 	outside: &mut OutsideTx,
 	worker: Arc<Worker<Store>>,
 	runtime: Arc<Runtime>,
+	routes: Arc<Routes>,
+	inbox: Arc<tokio::sync::Mutex<mpsc::Receiver<Option<WorkReadySignal>>>>,
 ) -> Result<()> {
-	let store = &runtime.store;
 	let mut drain = runtime.drain.clone();
-	let mut passes = Passes::new("execution", Duration::from_millis(500));
-	let mut offset = 0;
+	let mut inbox = inbox.lock().await;
+	let mut slots = FuturesUnordered::new();
+	let mut maintenance = FuturesUnordered::new();
+	let mut fair = FairShare::default();
+	let mut cursor = Cursor::default();
+	let mut tick = tokio::time::interval(RECOVERY);
+	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+	let mut refresh = tokio::time::Instant::now();
+	let mut passes = Passes::new("execution", RECOVERY);
+	let mut listening = true;
 	while !*drain.borrow() {
-		outside.settle().await?;
+		routes.capacity(runtime.free_slots() as usize, None);
+		let hint = tokio::select! {
+			_ = drain.changed() => break,
+			_ = tick.tick() => None,
+			event = inbox.recv(), if listening => match event {
+				Some(hint) => hint,
+				None => { listening = false; continue; }
+			},
+			Some(done) = maintenance.next(), if !maintenance.is_empty() => {
+				let done: IsolatedOutput<Result<()>> = done;
+				if let Err(error) = done.value { tracing::warn!(%error,"Worker maintenance failed"); }
+				continue;
+			},
+			Some(done) = slots.next(), if !slots.is_empty() => {
+				let done: IsolatedOutput<Result<bool>> = done;
+				match done.value {
+					Ok(true) => None,
+					Ok(false) => continue,
+					Err(error) => { tracing::warn!(%error,"Worker Slot failed"); continue; }
+				}
+			}
+		};
+		let free = runtime.free_slots() as usize;
+		if free == 0 && hint.is_some() {
+			routes.capacity(0, hint);
+			continue;
+		}
 		passes
 			.run(async {
-				let mut ids = store.actionable(outside).await?;
-				let n = ids.len();
-				if n != 0 {
-					ids.rotate_left(offset % n);
-					offset = (offset + 1) % n;
+				let focus = hint.map(|h| (h.workspace_id.into(), h.task_id.into()));
+				let page = runtime
+					.store
+					.work_candidates(
+						outside,
+						if focus.is_some() {
+							Cursor::default()
+						} else {
+							cursor
+						},
+						focus,
+					)
+					.await?;
+				if focus.is_none() {
+					cursor = page.next;
 				}
-				for workspace in ids {
-					if *drain.borrow() {
-						break;
-					}
-					let _busy = runtime
+				let free = runtime.free_slots() as usize;
+				let Assignment { jobs, relay } = fair.assign(&page.candidates, free);
+				routes.capacity(free - jobs.len(), relay);
+				for job in jobs {
+					let permit = runtime
 						.slots
-						.acquire()
-						.await
+						.clone()
+						.try_acquire_owned()
 						.map_err(|_| Error::Unavailable("Worker draining".into()))?;
-					if let Some(limits) = &store.limits
-						&& runtime.occupied() > limits.slots()?
-					{
-						break;
+					let (worker, routes) = (worker.clone(), routes.clone());
+					let slot = spawn_isolated_root(outside, move |child| {
+						Box::pin(async move {
+							let _busy = permit;
+							execute_slot(child, worker, routes, job).await
+						})
+					});
+					slots.push(slot.join());
+				}
+				if focus.is_none() && maintenance.is_empty() {
+					let sample = refresh <= tokio::time::Instant::now();
+					if sample {
+						refresh = tokio::time::Instant::now() + Duration::from_secs(30);
 					}
-					// The repository fences cancellation and membership changes on
-					// every heartbeat and immediately before a commit.
-					let (_interrupt, rx) = watch::channel(None);
-					if worker.execute_next(outside, workspace, rx).await?.is_some() {
-						break;
-					}
+					let store = runtime.store.clone();
+					maintenance.push(
+						spawn_isolated_root(outside, move |child| {
+							Box::pin(
+								async move { upkeep(&store, child, page.candidates, sample).await },
+							)
+						})
+						.join(),
+					);
 				}
 				Ok(())
 			})
 			.await;
 		outside.settle().await?;
-		outside.require_disposed("the next pass")?;
-		passes.pause(&mut drain).await;
+		outside.require_disposed("Worker discovery")?;
+	}
+	routes.capacity(0, None);
+	slots.collect::<Vec<_>>().await;
+	maintenance.collect::<Vec<_>>().await;
+	Ok(())
+}
+
+async fn upkeep(
+	store: &Store,
+	outside: &mut OutsideTx,
+	candidates: Vec<Candidate>,
+	sample: bool,
+) -> Result<()> {
+	let mut resources = BTreeSet::new();
+	for row in candidates {
+		let ws = row.workspace;
+		match row.target {
+			CandidateTarget::Task(task) => {
+				if row.units.undelivered_outcomes > 0 {
+					terminal::deliver(outside, store, store, store, ws, task).await?;
+				}
+				if row.units.expired_leases > 0 || row.units.active_runs > 0 {
+					store
+						.transact_task(outside, ws, task, |state, now| {
+							state.reconcile_stale_dispatches(now)?;
+							let runs: Vec<_> = state
+								.task(task)?
+								.runs
+								.values()
+								.filter(|run| run.phase == RunPhase::Running)
+								.map(|run| run.id)
+								.collect();
+							for run in runs {
+								state.detect_stall(task, run, now)?;
+							}
+							Ok(())
+						})
+						.await?;
+				}
+			}
+			_ => {
+				resources.insert(ws);
+			}
+		}
+	}
+	for ws in resources {
+		crate::resources::advance(store, outside, ws).await?;
+	}
+	if sample {
+		for ws in store.with_expired_texts(outside).await? {
+			store.forget_expired_texts(outside, ws).await?;
+		}
+		if telemetry::should_sample_metrics() {
+			telemetry::runs::record_census(&store.census(outside).await?);
+		}
 	}
 	Ok(())
 }
@@ -216,13 +569,7 @@ async fn slot(
 #[async_trait]
 impl Maintenance for Store {
 	async fn due(&self, outside: &mut OutsideTx) -> Result<Vec<WorkspaceId>> {
-		let mut due = if telemetry::should_sample_metrics() {
-			let (due, census) = self.survey(outside).await?;
-			telemetry::runs::record_census(&census);
-			due
-		} else {
-			self.actionable(outside).await?
-		};
+		let mut due = self.actionable(outside).await?;
 		due.extend(self.with_expired_texts(outside).await?);
 		Ok(due)
 	}
@@ -261,7 +608,7 @@ impl Maintenance for Store {
 impl terminal::OutcomeSink for Store {
 	async fn deliver(&self, outside: &mut OutsideTx, outcome: Outcome) -> Result<()> {
 		let id = outcome.task.id;
-		self.transact(outside, outcome.task.workspace_id, move |state, now| {
+		self.transact_task(outside, outcome.task.workspace_id, id, move |state, now| {
 			if state.task(id)?.outcome().is_none() {
 				return Ok(());
 			}
@@ -317,6 +664,99 @@ mod tests {
 	};
 
 	#[test]
+	fn a_busy_tenant_rotates_workspaces_and_tasks_and_yields_to_others() {
+		use aidash_domain::scaling::ActionableUnits;
+		let now = chrono::Utc::now();
+		let row = |tenant, workspace, task, age, ready_runs| Candidate {
+			tenant: Uuid::from_u128(tenant).into(),
+			workspace: Uuid::from_u128(workspace).into(),
+			target: CandidateTarget::Task(Uuid::from_u128(task).into()),
+			oldest_wait: now - chrono::Duration::seconds(age),
+			units: ActionableUnits {
+				ready_runs,
+				..ActionableUnits::NONE
+			},
+		};
+		let rows = [
+			row(1, 10, 100, 20, 2),
+			row(1, 10, 101, 90, 2),
+			row(1, 11, 102, 60, 2),
+			row(2, 20, 103, 1, 2),
+		];
+		let mut fair = FairShare::default();
+		let full = fair.assign(&rows, 4);
+		let order =
+			|jobs: &[WorkReadySignal]| jobs.iter().map(|j| j.task_id.as_u128()).collect::<Vec<_>>();
+		assert_eq!(order(&full.jobs), [101, 103, 102, 103]);
+		let next = full.relay.unwrap();
+		assert_eq!(next.tenant_id.as_u128(), 1);
+		let spare = fair.assign(&rows[..3], 7);
+		assert_eq!(order(&spare.jobs), [100, 102, 101, 102, 100, 101]);
+		assert_eq!(spare.relay, None);
+		let last = fair.assign(&rows[3..], 2);
+		assert_eq!(last.relay.as_ref(), last.jobs.last());
+	}
+
+	#[tokio::test]
+	async fn only_the_target_generation_is_interrupted_and_reconnect_rechecks_news() {
+		use aidash_domain::{ExecutionGeneration, ids::GoalRevision};
+		use aidash_integrations::nats::{EnforcementSignal, NoticePriority, RunNewsSignal};
+		let (_db, store, ws, _) = crate::testing::workspace().await;
+		let auth = RunAuthority {
+			workspace_id: ws,
+			task_id: Uuid::new_v4().into(),
+			run_id: Uuid::new_v4().into(),
+			generation: ExecutionGeneration::FIRST.next().unwrap(),
+		};
+		let routes = Routes::default();
+		let (news, rx) = watch::channel(0);
+		let (interrupt, stop) = watch::channel(None);
+		routes.change(|runs| {
+			runs.insert(
+				auth.run_id.get(),
+				Active {
+					auth,
+					news,
+					interrupt,
+				},
+			);
+		});
+		let hint = RunNewsSignal {
+			workspace_id: ws.get(),
+			task_id: auth.task_id.get(),
+			run_id: auth.run_id.get(),
+			goal_revision: GoalRevision::FIRST,
+			priority: NoticePriority::Urgent,
+			notice_id: Uuid::new_v4(),
+		};
+		routes.route(
+			&store,
+			WakeEvent::RunNews(RunNewsSignal {
+				task_id: Uuid::new_v4(),
+				..hint
+			}),
+		);
+		assert_eq!(*rx.borrow(), 0);
+		routes.route(&store, WakeEvent::RunNews(hint));
+		assert_eq!(*rx.borrow(), 1);
+		routes.route(&store, WakeEvent::RecheckPostgres);
+		assert_eq!(*rx.borrow(), 2);
+		let event = |execution_generation| {
+			WakeEvent::Enforcement(EnforcementSignal {
+				workspace_id: ws.get(),
+				task_id: auth.task_id.get(),
+				run_id: auth.run_id.get(),
+				execution_generation,
+				cause: Interrupt::AccessLost,
+			})
+		};
+		routes.route(&store, event(ExecutionGeneration::FIRST));
+		assert_eq!(*stop.borrow(), None);
+		routes.route(&store, event(auth.generation));
+		assert_eq!(*stop.borrow(), Some(Interrupt::AccessLost));
+	}
+
+	#[test]
 	fn configured_slots_respect_the_process_limit() {
 		let requested = NonZeroU16::new(8).unwrap();
 		assert!(permitted_slots(requested, 0).is_err());
@@ -325,9 +765,9 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_cold_worker_delivers_a_terminal_task_once_and_drains() {
+	async fn a_worker_recovers_a_missed_signal_delivers_once_and_drains() {
 		let (_database, store, ws, person) = crate::testing::workspace().await;
-		let id = test_root(async |outside| {
+		let auth = test_root(async |outside| {
 			let agent =
 				crate::testing::hire(&store, outside, ws, "delivery", "Deliver the answer.").await;
 			let id = store
@@ -351,22 +791,50 @@ mod tests {
 				})
 				.await
 				.unwrap();
-			store
-				.transact(outside, ws, |state, now| state.stop_task(id, person, now))
+			let run = WorkspaceRepository::read_task(&store, outside, ws, id, |state, _| {
+				assert_eq!(state.tasks.len(), 1);
+				Ok(*state.task(id)?.runs.keys().next().unwrap())
+			})
+			.await
+			.unwrap();
+			let auth = WorkspaceRepository::acquire_task_run(
+				&store,
+				outside,
+				ws,
+				id,
+				run,
+				"first",
+				chrono::Duration::seconds(30),
+			)
+			.await
+			.unwrap();
+			let first = store.earliest_deadline(outside).await.unwrap().unwrap();
+			WorkspaceRepository::heartbeat_run(&store, outside, auth, chrono::Duration::minutes(1))
 				.await
 				.unwrap();
+			assert!(store.earliest_deadline(outside).await.unwrap().unwrap() > first);
 			let demand = store.worker_demand(outside).await.unwrap();
-			assert_eq!((demand.ready_runs, demand.active_runs), (0, 0));
-			assert_eq!((demand.undelivered_outcomes, demand.demand_slots), (1, 1));
-			id
+			assert_eq!((demand.ready_runs, demand.active_runs), (0, 1));
+			auth
 		})
 		.await;
-		let worker = workers(store.clone(), NonZeroU16::MIN).unwrap();
+		let id = auth.task_id;
+		let worker = workers(store.clone(), NonZeroU16::MIN, None, None).unwrap();
 		let drained = worker.run(async {
+			tokio::time::sleep(Duration::from_millis(200)).await;
+			test_root(async |outside| {
+				WorkspaceRepository::transact_task(&store, outside, ws, id, |state, now| {
+					state.stop_task(id, person, now)
+				})
+				.await
+				.unwrap();
+			})
+			.await;
+			let started = tokio::time::Instant::now();
 			loop {
 				let delivered = test_root(async |outside| {
 					store
-						.transact(outside, ws, |state, _| {
+						.read_task(outside, ws, id, |state, _| {
 							Ok(state.task(id)?.delivered_at.is_some())
 						})
 						.await
@@ -374,6 +842,9 @@ mod tests {
 				})
 				.await;
 				if delivered {
+					let elapsed = started.elapsed();
+					eprintln!("missed_signal_to_delivery_ms={}", elapsed.as_millis());
+					assert!(elapsed <= Duration::from_secs(5));
 					break;
 				}
 				tokio::time::sleep(Duration::from_millis(100)).await;
@@ -421,7 +892,7 @@ mod tests {
 			capacity: NonZeroU16::MIN,
 			store: store.clone(),
 			clients: aidash_integrations::clients().unwrap(),
-			slots: Semaphore::new(1),
+			slots: Arc::new(Semaphore::new(1)),
 			keyless,
 		});
 		let worker = executor(store, runtime, drain).unwrap();
@@ -466,7 +937,12 @@ mod tests {
 				.await
 				.unwrap();
 			let (_interrupt, rx) = watch::channel(None);
-			let (auth, phase) = worker.execute_next(outside, ws, rx).await.unwrap().unwrap();
+			let (_news, updates) = watch::channel(0);
+			let (auth, phase) = worker
+				.execute_task_next_with_news(outside, ws, task, rx, updates)
+				.await
+				.unwrap()
+				.unwrap();
 			assert_eq!(phase, RunPhase::WaitingForHuman);
 			store
 				.transact(outside, ws, |state, _| {
@@ -567,6 +1043,7 @@ mod tests {
 			.map(|item| item["function"]["name"].as_str().unwrap())
 			.collect::<Vec<_>>();
 		assert!(names.contains(&"human_request"));
+		assert!(names.contains(&"peer_wait") && names.contains(&"participant_list"));
 		assert!(!names.contains(&"retire") && !names.contains(&"file_save"));
 	}
 
@@ -606,7 +1083,7 @@ mod tests {
 			capacity: NonZeroU16::MIN,
 			store: store.clone(),
 			clients: aidash_integrations::clients().unwrap(),
-			slots: Semaphore::new(1),
+			slots: Arc::new(Semaphore::new(1)),
 			keyless: Default::default(),
 		};
 		let rival = crate::testing::rival(&store, ws).await;

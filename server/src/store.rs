@@ -1,7 +1,7 @@
 //! Task writers share the authority locks. Workspace changes and admission limits take stronger locks.
 mod configurator;
 pub(crate) use configurator::lent_key_name;
-mod demand;
+pub(crate) mod demand;
 mod directory;
 pub(crate) mod registry;
 mod retention;
@@ -204,12 +204,33 @@ impl Store {
 		&self,
 		outside: &mut OutsideTx,
 		workspace: WorkspaceId,
-		read: impl FnOnce(&WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+		read: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> app::Result<T> {
+		self.read_scope(outside, workspace, None, read).await
+	}
+
+	pub async fn read_task<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		read: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> app::Result<T> {
+		self.read_scope(outside, workspace, Some(task_id), read)
+			.await
+	}
+
+	async fn read_scope<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task: Option<TaskId>,
+		read: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
 		for _ in 0..UNLOCKED_READS {
 			let seen = self
 				.workspace_tx(outside, workspace, async |tx| {
-					let (state, _) = Box::pin(load(tx, workspace)).await?;
+					let (state, _) = Box::pin(load_scope(tx, workspace, task)).await?;
 					Ok((state, clock(tx).await?))
 				})
 				.await
@@ -221,6 +242,13 @@ impl Store {
 				}
 				Err(error) => return Err(error),
 			}
+		}
+		if let Some(id) = task {
+			// The decision may retry. Run the one-shot inspector only on the final snapshot.
+			let (state, now) = self
+				.transact_task(outside, workspace, id, |s, now| Ok((s.clone(), now)))
+				.await?;
+			return read(&state, now);
 		}
 		self.transact(outside, workspace, |state, now| read(state, now))
 			.await
@@ -518,7 +546,7 @@ impl Store {
 		outside: &mut OutsideTx,
 		workspace: WorkspaceId,
 		write: Write,
-		change: impl FnOnce(&mut WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> Result<Option<T>> {
 		let scope = self.scope(outside, workspace).await?;
 		let tenant = scope
@@ -604,7 +632,9 @@ impl Store {
 		outside: &mut OutsideTx,
 		workspace: WorkspaceId,
 		task_id: TaskId,
-		change: impl FnOnce(&mut WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send + Clone,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> app::Result<T>
+		+ Send
+		+ Clone,
 	) -> app::Result<T> {
 		self.retry_task(outside, workspace, task_id, false, change)
 			.await
@@ -616,7 +646,9 @@ impl Store {
 		workspace: WorkspaceId,
 		task_id: TaskId,
 		admission: bool,
-		change: impl FnOnce(&mut WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send + Clone,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> app::Result<T>
+		+ Send
+		+ Clone,
 	) -> app::Result<T> {
 		let mut mode = if admission {
 			Write::Admission(task_id)
@@ -746,6 +778,50 @@ impl Store {
 
 #[async_trait::async_trait]
 impl WorkspaceRepository for Store {
+	/// Only this Task, its attempts, current access and Registry are available.
+	/// A storage conflict may repeat the decision against a newer snapshot.
+	async fn transact_task<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		change: impl for<'a> FnOnce(&'a mut WorkspaceState, DateTime<Utc>) -> app::Result<T>
+		+ Send
+		+ Clone,
+	) -> app::Result<T> {
+		Store::transact_task(self, outside, workspace, task_id, change).await
+	}
+
+	async fn read_task<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> app::Result<T> {
+		Store::read_task(self, outside, workspace, task_id, inspect).await
+	}
+
+	async fn acquire_task_run(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		task_id: TaskId,
+		run_id: RunId,
+		worker: &str,
+		lease: chrono::Duration,
+	) -> app::Result<RunAuthority> {
+		Store::acquire_task_run(self, outside, workspace, task_id, run_id, worker, lease).await
+	}
+
+	async fn heartbeat_run(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		lease: chrono::Duration,
+	) -> app::Result<Stall> {
+		Store::heartbeat_run(self, outside, auth, lease).await
+	}
 	async fn transact<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,

@@ -60,6 +60,7 @@ pub enum Outcome {
 	Other,
 }
 
+#[derive(Clone)]
 enum End {
 	Reported(Completion),
 	/// Its job never started.
@@ -78,10 +79,15 @@ pub async fn complete(
 	completion: Completion,
 ) -> Result<()> {
 	let goes_on = repo
-		.transact(outside, auth.workspace_id, move |state, now| {
-			close(state, auth, operation, End::Reported(completion), now)?;
-			Ok(state.admit(auth, now).is_ok())
-		})
+		.transact_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| {
+				close(state, auth, operation, End::Reported(completion), now)?;
+				Ok(state.admit(auth, now).is_ok())
+			},
+		)
 		.await?;
 	if goes_on {
 		settle(outside, repo, auth).await?;
@@ -98,9 +104,12 @@ pub(crate) async fn returned(
 	was_sent: bool,
 ) -> Result<()> {
 	let end = if was_sent { End::Lost } else { End::Unsent };
-	repo.transact(outside, auth.workspace_id, move |state, now| {
-		close(state, auth, operation, end, now)
-	})
+	repo.transact_task(
+		outside,
+		auth.workspace_id,
+		auth.task_id,
+		move |state, now| close(state, auth, operation, end, now),
+	)
 	.await
 }
 
@@ -299,15 +308,42 @@ pub(crate) async fn settle(
 	auth: RunAuthority,
 ) -> Result<bool> {
 	let decided = repo
-		.transact(outside, auth.workspace_id, move |state, now| {
-			decide(state, auth, now)
-		})
+		.transact_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| {
+				if matches!(
+					Exchange::load(state, auth)?
+						.ended
+						.and_then(|turn| turn.parting),
+					Some(Parting::Event { .. })
+				) {
+					return Ok(None);
+				}
+				decide(state, auth, now).map(Some)
+			},
+		)
 		.await;
+	let decided = match decided {
+		Ok(None) => {
+			repo.transact(outside, auth.workspace_id, |state, now| {
+				decide(state, auth, now)
+			})
+			.await
+		}
+		Ok(Some(value)) => Ok(value),
+		Err(error) => Err(error),
+	};
 	match decided {
 		Err(error) => {
-			repo.transact(outside, auth.workspace_id, move |state, now| {
-				refuse(state, auth, error, now)
-			})
+			let refusal = coordination::refused(error)?;
+			repo.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| refuse(state, auth, refusal, now),
+			)
 			.await
 		}
 		decided => decided,
@@ -469,11 +505,10 @@ impl Next {
 fn refuse(
 	state: &mut WorkspaceState,
 	auth: RunAuthority,
-	error: Error,
+	refusal: Value,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
 	state.admit(auth, now)?;
-	let refusal = coordination::refused(error)?;
 	let mut exchange = Exchange::load(state, auth)?;
 	if exchange.ended.take().is_none() {
 		return Err(Error::Conflict("no turn to act on".into()));

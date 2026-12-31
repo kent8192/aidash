@@ -52,13 +52,18 @@ pub(crate) async fn restore(
 		return Ok(());
 	};
 	let (mut run, last_step, now) = repo
-		.read_workspace(outside, auth.workspace_id, move |state, now| {
-			Ok((
-				state.admit(auth, now)?.clone(),
-				Progress::load(state, auth)?.steps,
-				now,
-			))
-		})
+		.read_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| {
+				Ok((
+					state.admit(auth, now)?.clone(),
+					Progress::load(state, auth)?.steps,
+					now,
+				))
+			},
+		)
 		.await?;
 	let selected = run.restore_scratch(
 		&auth,
@@ -77,22 +82,27 @@ pub(crate) async fn restore(
 		return Err(Error::Conflict("duplicate checkpoint identifier".into()));
 	}
 	let restored = copy.map_or(0, |copy| copy.through_step);
-	repo.transact(outside, auth.workspace_id, move |state, now| {
-		state.admit(auth, now)?;
-		let mut progress = Progress::load(state, auth)?;
-		let stored = state
-			.task_mut(auth.task_id)?
-			.runs
-			.get_mut(&auth.run_id)
-			.ok_or_else(|| Error::NotFound("Run".into()))?;
-		stored.scratch_checkpoint_id = selected;
-		stored.scratch_gap_detected = run.scratch_gap_detected;
-		if run.scratch_gap_detected {
-			progress.scratch_gap(restored);
-			progress.save(state, auth)?;
-		}
-		Ok(())
-	})
+	repo.transact_task(
+		outside,
+		auth.workspace_id,
+		auth.task_id,
+		move |state, now| {
+			state.admit(auth, now)?;
+			let mut progress = Progress::load(state, auth)?;
+			let stored = state
+				.task_mut(auth.task_id)?
+				.runs
+				.get_mut(&auth.run_id)
+				.ok_or_else(|| Error::NotFound("Run".into()))?;
+			stored.scratch_checkpoint_id = selected;
+			stored.scratch_gap_detected = run.scratch_gap_detected;
+			if run.scratch_gap_detected {
+				progress.scratch_gap(restored);
+				progress.save(state, auth)?;
+			}
+			Ok(())
+		},
+	)
 	.await?;
 	storage.mount(outside, auth, copy).await
 }
@@ -107,7 +117,7 @@ pub async fn reclaim(
 	task: TaskId,
 ) -> Result<()> {
 	let spaces = repo
-		.read_workspace(outside, workspace, move |state, _| {
+		.read_task(outside, workspace, task, move |state, _| {
 			Ok(state
 				.task(task)?
 				.runs

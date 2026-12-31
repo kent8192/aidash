@@ -66,12 +66,22 @@ pub(super) fn catalog(role: RunKind) -> Vec<ToolSpec> {
 		spec(
 			"message_post",
 			"Share progress or a question with equal peers.",
-			"body board_kind? reply_to_id? artifact_refs?:array",
+			"body board_kind? reply_to_id? artifact_refs?:array recipient_run_ids?:strings priority? reason?",
 		),
 		spec(
 			"message_read",
 			"Read Task messages, or view=board to see current Claims.",
-			"view?",
+			"view? message_ids?:strings notice_ids?:strings unread_notices?:boolean after_task_seq?:integer limit?:integer",
+		),
+		spec(
+			"participant_list",
+			"List current Participants, their Run IDs, work and waits.",
+			"",
+		),
+		spec(
+			"peer_wait",
+			"Release this Slot until a peer condition matches or the timeout expires.",
+			"any_of:array timeout_seconds?:integer",
 		),
 		spec(
 			"message_search",
@@ -343,7 +353,7 @@ async fn shared_bytes(
 		investigate(investigating, &reference)?;
 		let bytes = crate::tasks::read(store, outside, auth, reference).await?;
 		let name = store
-			.read_workspace(outside, ws, move |state, _| {
+			.read_task(outside, ws, auth.task_id, move |state, _| {
 				let artifacts = &state.task(auth.task_id)?.artifacts;
 				let found = artifacts.iter().find(|a| a.reference() == reference);
 				Ok(found.map(|a| a.name.clone()).unwrap_or_default())
@@ -443,7 +453,7 @@ async fn call(
 	let mut args = invocation.call.arguments;
 	let tool = invocation.call.name.as_str();
 	let is_offered = store
-		.read_workspace(outside, ws, move |state, now| {
+		.read_task(outside, ws, auth.task_id, move |state, now| {
 			let run = state.admit(auth, now)?;
 			let allowed_for_role = match (run.role_kind, judge) {
 				(RunKind::GoalJudge, true) => BuiltinTool::parse(tool)
@@ -464,7 +474,7 @@ async fn call(
 	let data = match tool {
 		"message_read" => {
 			store
-				.read_workspace(outside, ws, |state, now| {
+				.read_task(outside, ws, auth.task_id, |state, now| {
 					if !judge {
 						state.participant(auth, now)?;
 					}
@@ -494,7 +504,7 @@ async fn call(
 				.unwrap_or(50)
 				.clamp(1, 200) as usize;
 			store
-				.read_workspace(outside, ws, move |state, now| {
+				.read_task(outside, ws, auth.task_id, move |state, now| {
 					if !judge {
 						state.participant(auth, now)?;
 					}
@@ -520,7 +530,7 @@ async fn call(
 			let reason: String = field(&args, "reason")?;
 			let body = format!("Goal revision proposal:\n{proposed_text}\n\nReason: {reason}");
 			store
-				.transact(outside, ws, move |state, now| {
+				.transact_task(outside, ws, auth.task_id, move |state, now| {
 					let posted = state.post_run(
 						auth,
 						NewMessage {
@@ -549,7 +559,7 @@ async fn call(
 				"Connection request `{name}` for destinations {destinations:?} operations {operations:?}: {reason}"
 			);
 			store
-				.transact(outside, ws, move |state, now| {
+				.transact_task(outside, ws, auth.task_id, move |state, now| {
 					let posted = state.post_run(
 						auth,
 						NewMessage {
@@ -782,7 +792,7 @@ async fn call(
 			let path: String = field(&args, "path")?;
 			let directory: String = field(&args, "directory")?;
 			store
-				.read_workspace(outside, ws, |state, now| {
+				.read_task(outside, ws, auth.task_id, |state, now| {
 					let run = state.reader(auth, now)?;
 					let uses = state.definition(run)?.agent.uses;
 					if !uses.plugins.contains(&id.to_string()) {
@@ -888,6 +898,7 @@ async fn external(
 		claim: field(&args, "claim")?,
 		attempt_id: None,
 	};
+	// A Duty event may carry advance consent for this operation.
 	let (tenant, op) = store
 		.transact(outside, auth.workspace_id, move |state, now| {
 			let run = state.participant(auth, now)?;

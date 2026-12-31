@@ -242,9 +242,12 @@ pub(crate) async fn open(
 	auth: RunAuthority,
 ) -> Result<Option<Turn>> {
 	let opened = repo
-		.transact(outside, auth.workspace_id, move |state, now| {
-			begin(state, auth, now)
-		})
+		.transact_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| begin(state, auth, now),
+		)
 		.await;
 	let error = match opened {
 		Err(error) => error,
@@ -253,9 +256,12 @@ pub(crate) async fn open(
 	if !dispatch::is_out_of_calls(&error) {
 		return Err(error);
 	}
-	repo.transact(outside, auth.workspace_id, move |state, now| {
-		state.leave(auth, Leave::Failed, now)
-	})
+	repo.transact_task(
+		outside,
+		auth.workspace_id,
+		auth.task_id,
+		move |state, now| state.leave(auth, Leave::Failed, now),
+	)
 	.await?;
 	Ok(None)
 }

@@ -22,21 +22,29 @@ pub async fn admit_request(
 	attempt: Option<AttemptId>,
 ) -> Result<Grant> {
 	let admitted = repo
-		.transact(outside, auth.workspace_id, move |state, now| {
-			let grant = grant(state, auth, operation, now)?;
-			if let Some(attempt) = attempt {
-				reserve(state, auth, attempt, now)?;
-			}
-			Ok(grant)
-		})
+		.transact_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| {
+				let grant = grant(state, auth, operation, now)?;
+				if let Some(attempt) = attempt {
+					reserve(state, auth, attempt, now)?;
+				}
+				Ok(grant)
+			},
+		)
 		.await;
 	let Err(error) = &admitted else {
 		return admitted;
 	};
 	if dispatch::is_out_of_calls(error) {
-		repo.transact(outside, auth.workspace_id, move |state, now| {
-			state.leave(auth, Leave::Failed, now)
-		})
+		repo.transact_task(
+			outside,
+			auth.workspace_id,
+			auth.task_id,
+			move |state, now| state.leave(auth, Leave::Failed, now),
+		)
 		.await?;
 	}
 	admitted
@@ -106,28 +114,33 @@ pub async fn settle_request(
 	attempt: AttemptId,
 	outcome: UsageOutcome,
 ) -> Result<()> {
-	repo.transact(outside, auth.workspace_id, move |state, now| {
-		let is_own = state
-			.reservations
-			.get(&attempt)
-			.is_some_and(|row| row.task_id == auth.task_id && row.run_id == auth.run_id);
-		if !is_own {
-			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
-		}
-		let completed = matches!(outcome, UsageOutcome::Completed(_));
-		dispatch::settle(state, attempt, outcome, now)?;
-		let mut exchange = Exchange::load(state, auth)?;
-		if let Some(open) = &mut exchange.open
-			&& open.generation == auth.generation
-			&& open.active_gateway_attempts.remove(&attempt)
-		{
-			// A late receipt pays its own bill. It cannot complete a subsequent turn.
-			if completed && open.urgent_cancel.is_none() && state.admit(auth, now).is_ok() {
-				state.note_inference_completed(auth, now)?;
+	repo.transact_task(
+		outside,
+		auth.workspace_id,
+		auth.task_id,
+		move |state, now| {
+			let is_own = state
+				.reservations
+				.get(&attempt)
+				.is_some_and(|row| row.task_id == auth.task_id && row.run_id == auth.run_id);
+			if !is_own {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
-			exchange.save(state, auth)?;
-		}
-		Ok(())
-	})
+			let completed = matches!(outcome, UsageOutcome::Completed(_));
+			dispatch::settle(state, attempt, outcome, now)?;
+			let mut exchange = Exchange::load(state, auth)?;
+			if let Some(open) = &mut exchange.open
+				&& open.generation == auth.generation
+				&& open.active_gateway_attempts.remove(&attempt)
+			{
+				// A late receipt pays its own bill. It cannot complete a subsequent turn.
+				if completed && open.urgent_cancel.is_none() && state.admit(auth, now).is_ok() {
+					state.note_inference_completed(auth, now)?;
+				}
+				exchange.save(state, auth)?;
+			}
+			Ok(())
+		},
+	)
 	.await
 }

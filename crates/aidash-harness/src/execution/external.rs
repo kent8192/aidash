@@ -20,9 +20,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			}
 		}
 		self.repository
-			.transact(outside, auth.workspace_id, move |state, now| {
-				state.leave(auth, Leave::Yield, now)
-			})
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| state.leave(auth, Leave::Yield, now),
+			)
 			.await
 	}
 

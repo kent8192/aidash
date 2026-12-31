@@ -94,6 +94,21 @@ enum Begun {
 	},
 }
 
+async fn transact_call<T: Send + 'static>(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+	call: &Call,
+	change: impl FnOnce(&mut WorkspaceState, DateTime<Utc>) -> Result<T> + Send + Clone,
+) -> Result<T> {
+	if coordination::workspace_tool(&call.name) {
+		repo.transact(outside, auth.workspace_id, change).await
+	} else {
+		repo.transact_task(outside, auth.workspace_id, auth.task_id, change)
+			.await
+	}
+}
+
 /// Carry out one call of the turn's Agent and tell it what happened meanwhile.
 ///
 /// A repeated `call_id` gets the first answer again. While that one is still being worked out, the
@@ -107,11 +122,10 @@ pub async fn call_tool(
 	call: Call,
 ) -> Result<Answer> {
 	let free_slots = runtime.free_slots();
-	let begun = repo
-		.transact(outside, auth.workspace_id, |state, now| {
-			begin(state, auth, operation, &call, free_slots, now)
-		})
-		.await;
+	let begun = transact_call(outside, repo, auth, &call, |state, now| {
+		begin(state, auth, operation, &call, free_slots, now)
+	})
+	.await;
 	let (invocation, is_repeated) = match begun {
 		Ok(Begun::Answered(answer)) => return Ok(answer),
 		Ok(Begun::Invoke {
@@ -134,7 +148,7 @@ pub async fn call_tool(
 		outcome => outcome?.into_parts(),
 	};
 	let result = serde_json::to_value(result)?;
-	repo.transact(outside, auth.workspace_id, |state, now| {
+	transact_call(outside, repo, auth, &call, |state, now| {
 		answer(state, auth, operation, &call, result, parting, now)
 	})
 	.await
@@ -431,8 +445,8 @@ async fn refuse(
 	call: &Call,
 	error: Error,
 ) -> Result<Answer> {
-	repo.transact(outside, auth.workspace_id, |state, now| {
-		let result = coordination::refused(error)?;
+	let result = coordination::refused(error)?;
+	transact_call(outside, repo, auth, call, |state, now| {
 		answer(state, auth, operation, call, result, None, now)
 	})
 	.await

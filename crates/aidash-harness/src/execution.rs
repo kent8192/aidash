@@ -127,22 +127,15 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		let start = Instant::now();
 		let auth = self
 			.repository
-			.transact(outside, space.workspace_id, |state, now| {
-				if *self.drain.borrow() {
-					return Ok(None);
-				}
-				state
-					.acquire(
-						space.task_id,
-						space.run_id,
-						&self.settings.worker_id,
-						self.lease,
-						now,
-					)
-					.map(Some)
-			})
+			.acquire_task_run(
+				outside,
+				space.workspace_id,
+				space.task_id,
+				space.run_id,
+				&self.settings.worker_id,
+				self.lease,
+			)
 			.await?;
-		let Some(auth) = auth else { return Ok(None) };
 		self.execute_held(outside, auth, start, &mut interrupt, news)
 			.await
 			.map(Some)
@@ -190,6 +183,69 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		Ok(Some((auth, phase)))
 	}
 
+	/// Accept only work from the selected Task. The repository rechecks admission on retries.
+	pub async fn execute_task_next_with_news(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		task_id: aidash_domain::TaskId,
+		interrupt: watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
+	) -> Result<Option<(RunAuthority, RunPhase)>> {
+		let Some((auth, start)) = self.acquire_task_next(outside, workspace, task_id).await? else {
+			return Ok(None);
+		};
+		let phase = self
+			.execute_acquired(outside, auth, start, interrupt, news)
+			.await?;
+		Ok(Some((auth, phase)))
+	}
+
+	/// Split acquisition from execution so the Pod can route signals to the actual generation
+	/// before inference begins, even when admission just materialized a new Participant.
+	pub async fn acquire_task_next(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: aidash_domain::WorkspaceId,
+		task_id: aidash_domain::TaskId,
+	) -> Result<Option<(RunAuthority, Instant)>> {
+		let start = Instant::now();
+		let acquired = self
+			.repository
+			.transact_task(outside, workspace, task_id, |state, now| {
+				if *self.drain.borrow() {
+					return Ok(None);
+				}
+				state.task(task_id)?;
+				// In-memory repositories may supply a complete Workspace.
+				if state.tasks.len() == 1 {
+					return state.acquire_next(&self.settings.worker_id, self.lease, now);
+				}
+				let mut selected = state.clone();
+				selected.tasks.retain(|id, _| *id == task_id);
+				selected
+					.reservations
+					.retain(|_, row| row.task_id == task_id);
+				let acquired = selected.acquire_next(&self.settings.worker_id, self.lease, now)?;
+				state.tasks.append(&mut selected.tasks);
+				Ok(acquired)
+			})
+			.await?;
+		Ok(acquired.map(|auth| (auth, start)))
+	}
+
+	pub async fn execute_acquired(
+		self: &Arc<Self>,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		start: Instant,
+		mut interrupt: watch::Receiver<Option<Interrupt>>,
+		news: watch::Receiver<u64>,
+	) -> Result<RunPhase> {
+		self.execute_held(outside, auth, start, &mut interrupt, news)
+			.await
+	}
+
 	async fn execute_held(
 		self: &Arc<Self>,
 		outside: &mut OutsideTx,
@@ -201,9 +257,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		let cause = *interrupt.borrow_and_update();
 		let result = if let Some(reason) = cause {
 			self.repository
-				.transact(outside, auth.workspace_id, move |state, now| {
-					state.interrupt(auth, reason, now)
-				})
+				.transact_task(
+					outside,
+					auth.workspace_id,
+					auth.task_id,
+					move |state, now| state.interrupt(auth, reason, now),
+				)
 				.await
 		} else {
 			self.supervise(outside, auth, start.elapsed(), interrupt, news)
@@ -211,7 +270,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		};
 		let phase = self
 			.repository
-			.read_workspace(outside, auth.workspace_id, move |state, _| {
+			.read_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
 				Ok(state.task(auth.task_id)?.run(auth.run_id)?.phase)
 			})
 			.await?;
@@ -247,7 +306,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		};
 		let is_let_go = self
 			.repository
-			.read_workspace(outside, auth.workspace_id, move |state, _| {
+			.read_task(outside, auth.workspace_id, auth.task_id, move |state, _| {
 				coordination::let_go(state, auth)
 			})
 			.await?;
@@ -273,10 +332,10 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			)
 		});
 		let mut listening = true;
-		let mut tick = tokio::time::interval_at(
-			Instant::now() + self.settings.lease / 3,
-			self.settings.lease / 3,
-		);
+		// A missed enforcement signal must also stop a long-running tool or
+		// an ACP job that cannot be interrupted for ordinary Run news.
+		let period = (self.settings.lease / 3).min(Duration::from_secs(3));
+		let mut tick = tokio::time::interval_at(Instant::now() + period, period);
 		tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 		loop {
 			tokio::select! {
@@ -286,16 +345,14 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					let cause = *interrupt.borrow_and_update();
 					if let Some(reason)=cause {
 						step.abort_and_join().await;
-						break self.repository.transact(outside,auth.workspace_id,move |state,now|{
+						break self.repository.transact_task(outside,auth.workspace_id,auth.task_id,move |state,now|{
 							state.interrupt(auth,reason,now)
 						}).await;
 					}
 				}
 				done = step.wait() => break done.value,
 				_ = tick.tick() => {
-					let heartbeat = self.repository.transact(outside,auth.workspace_id,|state,now| {
-						state.heartbeat(auth,self.lease,now)
-					}).await;
+					let heartbeat = self.repository.heartbeat_run(outside,auth,self.lease).await;
 					match heartbeat {
 						Ok(Stall::None|Stall::Warn) => {}
 						Ok(Stall::Reclaim) => {
@@ -321,14 +378,19 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 	) -> Result<()> {
 		let is_external = self
 			.repository
-			.transact(outside, auth.workspace_id, move |state, now| {
-				let run = state.admit(auth, now)?;
-				match state.engine(run) {
-					Ok(engine) => Ok(Some(engine.harness_kind().is_external())),
-					Err(_) if state.wait_model_unbound(auth, now)? => Ok(None),
-					Err(error) => Err(error),
-				}
-			})
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					let run = state.admit(auth, now)?;
+					match state.engine(run) {
+						Ok(engine) => Ok(Some(engine.harness_kind().is_external())),
+						Err(_) if state.wait_model_unbound(auth, now)? => Ok(None),
+						Err(error) => Err(error),
+					}
+				},
+			)
 			.await?;
 		match is_external {
 			Some(true) => self.converse(outside, auth, &mut news).await,
@@ -349,7 +411,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		tracing::warn!(run_id = %auth.run_id, %error, "no model call was made");
 		let is_held = self
 			.repository
-			.transact(outside, auth.workspace_id, |state, now| {
+			.transact_task(outside, auth.workspace_id, auth.task_id, |state, now| {
 				if state.wait_model_unbound(auth, now)? {
 					return Ok(true);
 				}
@@ -371,10 +433,15 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 	) -> Result<()> {
 		let starting_step = self
 			.repository
-			.transact(outside, auth.workspace_id, move |state, now| {
-				state.admit(auth, now)?;
-				Progress::recover(state, auth, now)
-			})
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					state.admit(auth, now)?;
+					Progress::recover(state, auth, now)
+				},
+			)
 			.await?;
 		let Some(starting_step) = starting_step else {
 			return Ok(());
@@ -409,10 +476,29 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			let _context = timings::context();
 			let free_slots = self.runtime.free_slots();
 			self.repository
-				.transact(outside, auth.workspace_id, move |state, now| {
-					Progress::next(state, auth, free_slots, now)
-				})
+				.transact_task(
+					outside,
+					auth.workspace_id,
+					auth.task_id,
+					move |state, now| {
+						if Progress::needs_workspace(state, auth)? {
+							return Ok(None);
+						}
+						Progress::next(state, auth, free_slots, now).map(Some)
+					},
+				)
 				.await
+		};
+		let action = match action {
+			Ok(None) => {
+				self.repository
+					.transact(outside, auth.workspace_id, |state, now| {
+						Progress::next(state, auth, self.runtime.free_slots(), now)
+					})
+					.await
+			}
+			Ok(Some(action)) => Ok(action),
+			Err(error) => Err(error),
 		};
 		match action {
 			Ok(Action::Infer(run)) => timings::model(self.infer(outside, auth, *run, news)).await,
@@ -436,16 +522,23 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					other => other?,
 				};
 				self.repository
-					.transact(outside, auth.workspace_id, move |state, now| {
-						Progress::tool(state, auth, id, outcome, now)
-					})
+					.transact_task(
+						outside,
+						auth.workspace_id,
+						auth.task_id,
+						move |state, now| Progress::tool(state, auth, id, outcome, now),
+					)
 					.await
 			}
 			Err(error) => {
+				let refusal = coordination::refused(error)?;
 				self.repository
-					.transact(outside, auth.workspace_id, move |state, now| {
-						Progress::reject(state, auth, error, now)
-					})
+					.transact_task(
+						outside,
+						auth.workspace_id,
+						auth.task_id,
+						move |state, now| Progress::reject(state, auth, refusal, now),
+					)
 					.await
 			}
 			Ok(Action::Released) => {
@@ -459,23 +552,33 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 	async fn checkpoint(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<()> {
 		let steps = self
 			.repository
-			.transact(outside, auth.workspace_id, move |state, now| {
-				state.admit(auth, now)?;
-				Ok(Progress::load(state, auth)?.steps)
-			})
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					state.admit(auth, now)?;
+					Ok(Progress::load(state, auth)?.steps)
+				},
+			)
 			.await?;
 		let copy = self.scratch.checkpoint(outside, auth, steps).await?;
 		self.repository
-			.transact(outside, auth.workspace_id, move |state, now| {
-				state.admit(auth, now)?;
-				let run = state
-					.task_mut(auth.task_id)?
-					.runs
-					.get_mut(&auth.run_id)
-					.ok_or_else(|| Error::NotFound("Run".into()))?;
-				run.checkpoint_scratch(&auth, copy.id, steps, &copy.sha256, now)?;
-				state.leave(auth, Leave::Yield, now)
-			})
+			.transact_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					state.admit(auth, now)?;
+					let run = state
+						.task_mut(auth.task_id)?
+						.runs
+						.get_mut(&auth.run_id)
+						.ok_or_else(|| Error::NotFound("Run".into()))?;
+					run.checkpoint_scratch(&auth, copy.id, steps, &copy.sha256, now)?;
+					state.leave(auth, Leave::Yield, now)
+				},
+			)
 			.await
 	}
 }
