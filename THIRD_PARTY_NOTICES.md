@@ -20,9 +20,7 @@ file is an upstream file itself, unchanged apart from compression.
 
 `runner/office/anthropic-skills.tar.gz` contains upstream `skills/docx`,
 `skills/pptx`, and `skills/xlsx` verbatim, with their individual license files
-and the upstream notices (copy). The Markdown bodies embedded by the Registry
-are the same upstream `SKILL.md` files (copy). Aidash adds a Scratch Space
-execution preface when it constructs the Registry definitions.
+and the upstream notices (copy).
 
 ## Hindsight
 
@@ -37,13 +35,7 @@ Files that contain adapted material:
 
 - `crates/aidash-domain/src/memory.rs`: memory unit, evidence and link contracts (lineage)
 - `crates/aidash-domain/src/memory/extraction.rs`: batch-local link resolution (lineage)
-- `crates/aidash-domain/src/memory/consolidation.rs`: observation groups (lineage)
 - `crates/aidash-application/src/memory.rs`: retain, recall, consolidate, maintain and reflect (lineage)
-- `server/src/apps/knowledge/repositories/engine_jobs.rs`: durable consolidation jobs (lineage)
-- `server/src/apps/knowledge/repositories/learning.rs`: Run learning candidates (lineage)
-- `server/src/apps/knowledge/services/memory_models.rs`: engine model calls (lineage)
-- `server/src/apps/knowledge/repositories/native_memory.rs`: canonical unit storage (lineage)
-- `server/src/apps/knowledge/repositories/postgres_vector.rs`: vector and keyword search storage (lineage)
 
 ### How the files were traced
 
@@ -55,8 +47,9 @@ deleted `crates/aidash-domain/src/memory/recall.rs` (four-arm fusion, graph and
 temporal recall), `crates/aidash-domain/src/memory/graph.rs` (causal and
 semantic link creation), and
 `server/src/apps/knowledge/repositories/engine_jobs/consolidation.rs`
-(observation regeneration). The remaining tracked files retain their MIT
-attribution above. The notice at the pinned revision matches
+(observation regeneration). Workspace Memory ([ADR 0285](docs/adr/0285-sharing-and-spending-follow-the-workspace.md))
+then deleted the other adapted files; Git finds no copy of their lines elsewhere
+in the tree. The remaining tracked files retain their MIT attribution above. The notice at the pinned revision matches
 `third_party/hindsight/LICENSE` byte for byte.
 
 The content search looked for "Hindsight" across the tree and found no further
