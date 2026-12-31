@@ -103,12 +103,6 @@ const invitationRoute = createRoute({
 const signedInRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: "signed-in",
-  /** The Tenant Configurator beside the screen: a session of it, or none. */
-  validateSearch: (search: Search): { configurator?: string } => {
-    const configurator = text(search.configurator);
-    return configurator ? { configurator } : {};
-  },
-  search: { middlewares: [retainSearchParams(["configurator"])] },
   component: SignedIn,
 });
 const inboxRoute = createRoute({
@@ -136,6 +130,8 @@ const registryRoute = createRoute({
   getParentRoute: () => tenantRoute,
   path: "/registry",
   validateSearch: registrySearch,
+  // Moving within the Registry leaves the Tenant Configurator open.
+  search: { middlewares: [retainSearchParams(["configurator"])] },
   component: lazyRouteComponent(
     () => import("./registry/registry-page"),
     "RegistryPage",

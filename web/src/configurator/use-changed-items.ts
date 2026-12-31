@@ -12,7 +12,9 @@ import { liveTurn } from "./use-session";
  */
 export function useChangedItems(): ReadonlySet<string> {
   const { tenant } = useTenant();
-  const { configurator: session = "" } = useSearch({ from: "/signed-in" });
+  const { configurator: session = "" } = useSearch({
+    from: "/signed-in/t/$tenant/registry",
+  });
   // The panel reads the session; this only looks at what it has.
   const messages = useQuery({
     ...queries.configuratorSession(tenant.id, session),
