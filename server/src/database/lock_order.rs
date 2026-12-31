@@ -122,7 +122,7 @@ entities!(Identities => "id", OidcExchanges => "id", Tenants => "id", Workspaces
     TenantInvitations => "id", ConfiguratorSessions => "id", PlanConnections => "id",
     ExternalAgentProfiles => "id", TenantConnections => "id", TenantModels => "id",
     TenantSkills => "id", TenantScriptTools => "id", Duties => "id",
-    DutyAdvanceConsents => "id", DutyEvents => "id", Tasks => "id", TaskRuns => "id",
+    DutyAdvanceConsents => "id", DutyEvents => "id", Tasks => "id", TaskRuns => "id", TaskStateEvents => "id",
     TaskSpecialists => "id", TaskHelpRequests => "id", ScriptCalls => "id", WorkClaims => "id",
     Messages => "id", RunNotices => "id", CompletionCandidates => "id",
     JudgmentAttempts => "id", ToolConsents => "id", InferenceAttempts => "id",

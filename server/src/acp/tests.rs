@@ -366,6 +366,10 @@ async fn a_run_goes_on_in_another_pod_from_the_archives_of_its_last_turn() {
 	state(&store, ws, move |state, now| {
 		assert_eq!(state.task(task)?.messages.len(), 1);
 		let new = NewMessage {
+			recipient_run_ids: vec![],
+			priority: Default::default(),
+			reason: None,
+			task_seq: 0,
 			id: Uuid::new_v4().into(),
 			reply_to: None,
 			board_kind: Some(BoardEntryKind::Question),

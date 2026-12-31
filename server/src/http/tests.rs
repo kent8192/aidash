@@ -568,6 +568,10 @@ async fn work(
 	store
 		.transact(outside, ws, move |state, now| {
 			let new = NewMessage {
+				recipient_run_ids: vec![],
+				priority: Default::default(),
+				reason: None,
+				task_seq: 0,
 				id: Uuid::new_v4().into(),
 				reply_to: None,
 				board_kind: Some(BoardEntryKind::Finding),

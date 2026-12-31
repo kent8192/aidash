@@ -524,6 +524,10 @@ async fn call(
 					let posted = state.post_run(
 						auth,
 						NewMessage {
+							recipient_run_ids: vec![],
+							priority: Default::default(),
+							reason: None,
+							task_seq: 0,
 							id: uuid::Uuid::new_v4().into(),
 							reply_to: None,
 							board_kind: Some(BoardEntryKind::Question),
@@ -549,6 +553,10 @@ async fn call(
 					let posted = state.post_run(
 						auth,
 						NewMessage {
+							recipient_run_ids: vec![],
+							priority: Default::default(),
+							reason: None,
+							task_seq: 0,
 							id: uuid::Uuid::new_v4().into(),
 							reply_to: None,
 							board_kind: Some(BoardEntryKind::Question),
