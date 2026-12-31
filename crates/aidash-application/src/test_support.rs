@@ -210,6 +210,22 @@ impl WorkspaceRepository for MemoryRepository {
 			})
 			.await
 	}
+
+	async fn read_workspace<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		inspect: impl for<'a> FnOnce(&'a WorkspaceState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		outside
+			.exclusive(async move || {
+				let rows = self.rows();
+				let mut state = rows.workspace(workspace)?;
+				state.leave_out_conversations();
+				inspect(&state, rows.now)
+			})
+			.await
+	}
 }
 
 #[async_trait::async_trait]

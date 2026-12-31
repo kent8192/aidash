@@ -28,6 +28,7 @@ use uuid::Uuid;
 mod activity;
 mod alerts;
 mod billing;
+mod contexts;
 mod demand;
 mod discussion;
 mod engine;
@@ -37,6 +38,7 @@ mod waits;
 pub use activity::{CountedCall, CountedReply, ToolStep};
 pub use alerts::RunCensus;
 pub use billing::{InferenceRoute, InferenceUsage, Spending};
+pub use contexts::{CONVERSATION, Contexts};
 pub use demand::worker_demand;
 pub use engine::RunDefinition;
 
@@ -88,7 +90,7 @@ pub struct TaskState {
 	/// When each Run came into the phase that it is in
 	/// ([`note_phase_changes`](WorkspaceState::note_phase_changes)).
 	pub run_phase_changed_at: BTreeMap<RunId, DateTime<Utc>>,
-	pub contexts: BTreeMap<RunId, Value>,
+	pub contexts: Contexts,
 	pub inboxes: BTreeMap<RunId, RunInbox>,
 	pub wait_keys: BTreeMap<RunId, String>,
 	pub wait_inputs: BTreeMap<RunId, Value>,
@@ -249,7 +251,7 @@ impl WorkspaceState {
 			specialists: BTreeMap::new(),
 			runs: BTreeMap::new(),
 			run_phase_changed_at: BTreeMap::new(),
-			contexts: BTreeMap::new(),
+			contexts: Contexts::default(),
 			inboxes: BTreeMap::new(),
 			wait_keys: BTreeMap::new(),
 			wait_inputs: BTreeMap::new(),

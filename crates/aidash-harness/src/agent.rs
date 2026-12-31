@@ -27,7 +27,7 @@ use std::collections::{BTreeSet, VecDeque};
 use uuid::Uuid;
 
 /// Where a Run's context keeps the conversation of Aidash's own loop.
-const CONTEXT: &str = "harness";
+const CONTEXT: &str = aidash_application::coordination::CONVERSATION;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

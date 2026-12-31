@@ -1,4 +1,6 @@
 use super::*;
+use crate::database::native::Row;
+use aidash_application::coordination::CONVERSATION;
 use aidash_domain::{
 	RunInbox, RunPhase, TaskRun, WorkClaim,
 	egress::EgressGrant,
@@ -8,6 +10,13 @@ use aidash_domain::{
 		help::{HelpRequest, HelpStatus},
 		specialist::{Specialist, TaskResources},
 	},
+};
+use reinhardt::{
+	db::{
+		backends::TransactionExecutor,
+		orm::{Model, execution::convert_values},
+	},
+	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_value, json, to_value};
@@ -50,12 +59,63 @@ struct Context {
 	past_claims: Vec<WorkClaim>,
 }
 
-/// What the row of a Run remembers of the exclusive work that it held.
-pub(crate) fn past_claims(row: &TaskRuns) -> Result<Vec<WorkClaim>> {
-	match row.context_state.get("past_claims") {
-		Some(claims) => Ok(from_value(claims.clone())?),
-		None => Ok(Vec::new()),
-	}
+/// What only the row of a Run knows: when it began and changed last, and the exclusive work that it
+/// held before.
+pub(crate) struct Past {
+	pub(crate) run: Uuid,
+	pub(crate) times: (Time, Time),
+	pub(crate) claims: Vec<WorkClaim>,
+}
+
+pub(crate) async fn past(tx: &mut Tx, ws: Uuid, task: Uuid) -> Result<Vec<Past>> {
+	// orm-query-exception: one key of a JSON column, whose rest can be megabytes.
+	let (sql, args) = Query::select()
+		.columns(["id", "created_at", "phase_changed_at"].map(Alias::new))
+		.expr_as(
+			Expr::cust("COALESCE(context_state->'past_claims', '[]'::jsonb)"),
+			Alias::new("past_claims"),
+		)
+		.from(Alias::new("task_runs"))
+		.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(ws)))
+		.and_where(Expr::col(Alias::new("task_id")).eq(Expr::value(task)))
+		.build(PostgresQueryBuilder);
+	TransactionExecutor::fetch_all(tx, &sql, convert_values(args))
+		.await?
+		.into_iter()
+		.map(|row| {
+			let row = Row::from_backend(row);
+			Ok(Past {
+				run: row.try_get("id")?,
+				times: (row.try_get("created_at")?, row.try_get("phase_changed_at")?),
+				claims: row.try_get("past_claims")?,
+			})
+		})
+		.collect()
+}
+
+/// [`TaskRuns::rows`] without what the Runs said to their models. Everything else in
+/// `context_state` is there, also what the server keeps for them beside it.
+async fn rows_without_conversations(tx: &mut Tx, ws: Uuid) -> Result<Vec<TaskRuns>> {
+	let columns = TaskRuns::field_metadata()
+		.into_iter()
+		.map(|field| field.db_column_name().to_owned())
+		.filter(|column| column != "context_state")
+		.map(Alias::new);
+	// orm-query-exception: a JSON column without one path, which can be megabytes.
+	let (sql, args) = Query::select()
+		.columns(columns)
+		.expr_as(
+			Expr::cust(format!("context_state #- '{{harness,{CONVERSATION}}}'")),
+			Alias::new("context_state"),
+		)
+		.from(Alias::new("task_runs"))
+		.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(ws)))
+		.build(PostgresQueryBuilder);
+	TransactionExecutor::fetch_all(tx, &sql, convert_values(args))
+		.await?
+		.into_iter()
+		.map(|row| Row::from_backend(row).into_model())
+		.collect()
 }
 
 impl Context {
@@ -105,6 +165,7 @@ pub(super) async fn load(
 	tx: &mut Tx,
 	state: &mut WorkspaceState,
 	metadata: &mut Metadata,
+	conversations: Conversations,
 ) -> Result<()> {
 	let ws = state.workspace.id.get();
 	let mut owners = BTreeMap::new();
@@ -129,7 +190,11 @@ pub(super) async fn load(
 			.specialists
 			.insert(specialist.agent.clone(), specialist);
 	}
-	for row in TaskRuns::rows(tx, ws).await? {
+	let rows = match conversations {
+		Conversations::Loaded => TaskRuns::rows(tx, ws).await?,
+		Conversations::LeftOut => rows_without_conversations(tx, ws).await?,
+	};
+	for row in rows {
 		let run = TaskRun {
 			id: row.id.into(),
 			task_id: row.task_id.into(),
@@ -232,7 +297,7 @@ fn grant_row(grant: &EgressGrant) -> EgressGrants {
 }
 
 fn same_context(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
-	prev.contexts.get(&id) == s.contexts.get(&id)
+	prev.contexts.is_same(&s.contexts, id)
 		&& prev.inboxes.get(&id).and_then(|i| i.board_seen)
 			== s.inboxes.get(&id).and_then(|i| i.board_seen)
 		&& prev.retry_waits.get(&id) == s.retry_waits.get(&id)

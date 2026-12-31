@@ -1,13 +1,22 @@
 //! What the Runs of a Task did, step by step (ADR 0291). The Graph View draws it, live from the
 //! event stream and later from the whole timeline.
 use super::*;
-use crate::models::{RunActivities, TaskRuns, Tasks};
+use crate::{
+	database::native::Row,
+	models::{RunActivities, Tasks},
+};
 use aidash_domain::{
 	RunActivityContent,
 	ids::ActivityId,
 	run_activity::{RunActivityDetail, SharedSource},
 };
-use reinhardt::db::orm::Model;
+use reinhardt::{
+	db::{
+		backends::TransactionExecutor,
+		orm::{Model, execution::convert_values},
+	},
+	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
+};
 use std::collections::BTreeMap;
 
 /// How far the clocks of two Workers may be apart. A step carries the time of whoever saw it.
@@ -63,15 +72,16 @@ pub(crate) async fn steps(
 				query = query.filter(RunActivities::field_id().gte(shortly_before(id)));
 			}
 			let rows = query.order_by(&["id"]).all_with_executor(tx).await?;
-			let changed = TaskRuns::objects()
-				.filter(TaskRuns::field_workspace_id().eq(ws.get()))
-				.filter(TaskRuns::field_task_id().eq(task.get()))
-				.order_by(&["-updated_at"])
-				.limit(1)
-				.all_with_executor(tx)
-				.await?
-				.pop()
-				.map(|row| row.updated_at);
+			// orm-query-exception: an aggregate. Every open page asks each second, and a whole row
+			// brings the conversation of its Run.
+			let (sql, args) = Query::select()
+				.expr_as(Expr::cust("MAX(updated_at)"), Alias::new("changed"))
+				.from(Alias::new("task_runs"))
+				.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(ws.get())))
+				.and_where(Expr::col(Alias::new("task_id")).eq(Expr::value(task.get())))
+				.build(PostgresQueryBuilder);
+			let row = TransactionExecutor::fetch_one(tx, &sql, convert_values(args)).await?;
+			let changed = Row::from_backend(row).try_get("changed")?;
 			Ok((
 				rows.iter().map(|row| (row.id, step(row))).collect(),
 				changed,
@@ -121,11 +131,7 @@ impl Past {
 	) -> crate::Result<Self> {
 		let rows = store
 			.workspace_tx(outside, ws, async |tx| {
-				Ok(TaskRuns::objects()
-					.filter(TaskRuns::field_workspace_id().eq(ws.get()))
-					.filter(TaskRuns::field_task_id().eq(task.get()))
-					.all_with_executor(tx)
-					.await?)
+				crate::tasks_db::past(tx, ws.get(), task.get()).await
 			})
 			.await?;
 		let mut past = Self {
@@ -133,9 +139,8 @@ impl Past {
 			claims: Vec::new(),
 		};
 		for row in rows {
-			past.times
-				.insert(row.id, (row.created_at, row.phase_changed_at));
-			past.claims.extend(crate::tasks_db::past_claims(&row)?);
+			past.times.insert(row.run, row.times);
+			past.claims.extend(row.claims);
 		}
 		past.claims
 			.sort_unstable_by_key(|claim| (claim.initial_granted_at, claim.id));

@@ -189,7 +189,7 @@ impl Store {
 		.await
 	}
 	/// Look at a Workspace without a lock and without writing anything, so nobody who reads waits
-	/// for the Runs at work.
+	/// for the Runs at work. The conversations of the Runs are not there ([`load_to_read`]).
 	///
 	/// The tables are read one after the other. A commit in between can leave a row without the
 	/// one it belongs to, which `load` refuses. Then this looks again, and in the end under the
@@ -203,7 +203,7 @@ impl Store {
 		for _ in 0..UNLOCKED_READS {
 			let seen = self
 				.workspace_tx(outside, workspace, async |tx| {
-					let (state, _) = Box::pin(load(tx, workspace)).await?;
+					let (state, _) = load_to_read(tx, workspace).await?;
 					Ok((state, clock(tx).await?))
 				})
 				.await
@@ -259,6 +259,21 @@ pub async fn lock_workspace(tx: &mut Tx, ws: WorkspaceId) -> Result<DateTime<Utc
 	clock(tx).await
 }
 pub(crate) async fn load(tx: &mut Tx, ws: WorkspaceId) -> Result<(WorkspaceState, Metadata)> {
+	load_with(tx, ws, tasks_db::Conversations::Loaded).await
+}
+/// [`load`] for whoever only looks. What the Runs said to their models stays in the database: it is
+/// nearly all there is of a Workspace, and only a Worker's step needs it. Never [`save`] this.
+pub(crate) async fn load_to_read(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+) -> Result<(WorkspaceState, Metadata)> {
+	Box::pin(load_with(tx, ws, tasks_db::Conversations::LeftOut)).await
+}
+async fn load_with(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	conversations: tasks_db::Conversations,
+) -> Result<(WorkspaceState, Metadata)> {
 	let workspace = tenants::read_workspace(tx, ws).await?;
 	let tenant = tenants::read_tenant(tx, workspace.tenant_id).await?;
 	let mut state = WorkspaceState::new(tenant, workspace);
@@ -269,18 +284,18 @@ pub(crate) async fn load(tx: &mut Tx, ws: WorkspaceId) -> Result<(WorkspaceState
 		let member = tenants::workspace_member(row);
 		state.members.insert(member.identity_id, member);
 	}
-	let tasks = Box::pin(tasks_db::load(tx, &mut state)).await?;
+	let tasks = Box::pin(tasks_db::load(tx, &mut state, conversations)).await?;
 	let mut resources = resources::Metadata::default();
 	Box::pin(resources::load(tx, &mut state, &mut resources)).await?;
 	Ok((state, Metadata { tasks, resources }))
 }
-/// [`load`] for [`Store::look`]. A row that is missing there is one that a commit took between two
+/// [`load_to_read`] for [`Store::look`]. A row that is missing there is one that a commit took between two
 /// of the reads.
 pub(crate) async fn load_unlocked(
 	tx: &mut Tx,
 	ws: WorkspaceId,
 ) -> Result<(WorkspaceState, Metadata)> {
-	Box::pin(load(tx, ws)).await.map_err(|error| match error {
+	load_to_read(tx, ws).await.map_err(|error| match error {
 		Error::NotFound(what) => Error::Internal(format!("{what} is missing")),
 		other => other,
 	})

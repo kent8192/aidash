@@ -22,6 +22,15 @@ fn in_order(mut work: Vec<(WorkspaceId, ActionableUnits)>) -> Vec<WorkspaceId> {
 		.collect()
 }
 
+/// The Workspaces with Runs that a Slot could take, in the same order, and how many each has.
+fn to_take(mut work: Vec<(WorkspaceId, ActionableUnits)>) -> Vec<(WorkspaceId, u64)> {
+	work.sort_by_key(|(_, row)| std::cmp::Reverse(row.oldest_wait));
+	work.into_iter()
+		.map(|(ws, row)| (ws, row.acquirable_runs()))
+		.filter(|(_, count)| *count > 0)
+		.collect()
+}
+
 /// What `look` sees in `ws`, or `None` if it was deleted after the scan found it.
 async fn look_at<T>(
 	tx: &mut Tx,
@@ -30,7 +39,7 @@ async fn look_at<T>(
 ) -> app::Result<Option<T>> {
 	let mut looks = 1;
 	let state = loop {
-		match Box::pin(load(tx, ws)).await.map_err(app::Error::from) {
+		match load_to_read(tx, ws).await.map_err(app::Error::from) {
 			Ok((state, _)) => break state,
 			Err(app::Error::NotFound(what)) if ["Workspace", "Tenant"].contains(&&*what) => {
 				return Ok(None);
@@ -84,6 +93,18 @@ impl Store {
 			.await?;
 		Ok(found)
 	}
+	/// Where a Slot finds a Run to take. A Workspace whose Runs are all at work, or where only
+	/// maintenance has something to do, is not among them: going there locks its Tenant for nothing.
+	pub async fn acquirable(
+		&self,
+		outside: &mut OutsideTx,
+	) -> app::Result<Vec<(WorkspaceId, u64)>> {
+		let units = |state: &WorkspaceState, now| state.actionable_units(now);
+		Ok(to_take(
+			self.scan(outside, SystemScan::ReadyRuns, units).await?,
+		))
+	}
+	/// Where maintenance has something to look after, Runs at work included.
 	pub async fn actionable(&self, outside: &mut OutsideTx) -> app::Result<Vec<WorkspaceId>> {
 		let units = |state: &WorkspaceState, now| state.actionable_units(now);
 		Ok(in_order(

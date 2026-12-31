@@ -50,6 +50,8 @@ pub struct ActionableUnits {
 	pub due_duties: u64,
 	pub released_waits: u64,
 	pub expired_leases: u64,
+	/// How many of `expired_leases` are no Runs but things left behind, which maintenance clears.
+	pub leftovers: u64,
 	/// Outcomes of ended Tasks that nobody has been sent yet.
 	pub undelivered_outcomes: u64,
 	/// How long the oldest of them has waited.
@@ -63,6 +65,7 @@ impl ActionableUnits {
 		due_duties: 0,
 		released_waits: 0,
 		expired_leases: 0,
+		leftovers: 0,
 		undelivered_outcomes: 0,
 		oldest_wait: Duration::zero(),
 	};
@@ -75,6 +78,19 @@ impl ActionableUnits {
 			RunDemand::ExpiredLease => &mut self.expired_leases,
 		};
 		*count += 1;
+	}
+
+	/// How many Slots could take a Run now. Whatever is at work already, and what only maintenance
+	/// clears, is nothing for a Slot, though it needs a Worker.
+	pub fn acquirable_runs(&self) -> u64 {
+		self.ready_runs
+			.saturating_add(self.released_waits)
+			.saturating_add(self.expired_leases.saturating_sub(self.leftovers))
+	}
+
+	pub fn add_leftover(&mut self) {
+		self.add(RunDemand::ExpiredLease);
+		self.leftovers += 1;
 	}
 
 	fn waiting(&self) -> u64 {

@@ -208,6 +208,13 @@ impl WorkspaceState {
 	/// A dispatch that outlived its execution may have reached the provider.
 	/// Keep it open until the provider reports the actual charge.
 	pub fn reconcile_stale_dispatches(&mut self, now: DateTime<Utc>) -> Result<Vec<AttemptId>> {
+		let outstanding = self.stale_dispatches(now)?;
+		for id in &outstanding {
+			self.mark_unknown(*id)?;
+		}
+		Ok(outstanding)
+	}
+	pub(super) fn stale_dispatches(&self, now: DateTime<Utc>) -> Result<Vec<AttemptId>> {
 		let mut outstanding = Vec::new();
 		for row in self.reservations.values() {
 			if row.workspace_id != self.workspace.id {
@@ -219,9 +226,6 @@ impl WorkspaceState {
 			if !still_calls(self.task(row.task_id)?.run(row.run_id)?, row, now) {
 				outstanding.push(row.attempt_id);
 			}
-		}
-		for id in &outstanding {
-			self.mark_unknown(*id)?;
 		}
 		Ok(outstanding)
 	}

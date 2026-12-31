@@ -4,12 +4,16 @@ use crate::{Store, database, telemetry};
 use aidash_application::{
 	Error, OutsideTx, Result, coordination::Outcome, ports::WorkspaceRepository,
 };
-use aidash_domain::{Message, RunPhase, WorkspaceId, message::Author};
-use aidash_harness::{Settings, Worker, execution::terminal};
+use aidash_domain::{Message, WorkspaceId, message::Author};
+use aidash_harness::{
+	Settings, Worker,
+	execution::{terminal, upkeep},
+};
 use aidash_runtime::{
 	Supervisor,
 	background::Passes,
 	maintenance::{self, Maintenance},
+	slots::{self, Feed, Slots, Turn},
 };
 use async_trait::async_trait;
 use std::{
@@ -88,6 +92,37 @@ pub async fn run(store: Store, stopping: watch::Sender<bool>) -> crate::Result<(
 	Ok(())
 }
 
+/// How long a Worker that is gone keeps its Runs, unless `AIDASH_WORKER_LEASE_SECONDS` says
+/// otherwise. A Worker renews three times in that.
+const LEASE: Duration = Duration::from_secs(30);
+/// A shorter one would run out while a renewal waits for the Tenant.
+const SHORTEST_LEASE: Duration = Duration::from_secs(15);
+
+fn lease(configured: Option<&str>) -> Result<Duration> {
+	let Some(seconds) = configured else {
+		return Ok(LEASE);
+	};
+	seconds
+		.parse()
+		.ok()
+		.map(Duration::from_secs)
+		.filter(|lease| *lease >= SHORTEST_LEASE)
+		.ok_or_else(|| {
+			Error::Invalid(format!(
+				"AIDASH_WORKER_LEASE_SECONDS must be an integer of at least {}",
+				SHORTEST_LEASE.as_secs()
+			))
+		})
+}
+
+fn configured_lease() -> Result<Duration> {
+	match std::env::var("AIDASH_WORKER_LEASE_SECONDS") {
+		Ok(seconds) => lease(Some(&seconds)),
+		Err(std::env::VarError::NotPresent) => lease(None),
+		Err(error) => Err(Error::Invalid(error.to_string())),
+	}
+}
+
 fn executor(
 	store: &Store,
 	runtime: Arc<Runtime>,
@@ -103,7 +138,7 @@ fn executor(
 		Arc::new(store.clone()),
 		Settings {
 			worker_id: Uuid::new_v4().to_string(),
-			lease: Duration::from_secs(30),
+			lease: configured_lease()?,
 			steps_per_slot,
 		},
 		drain,
@@ -136,12 +171,19 @@ fn workers(store: Store, count: NonZeroU16) -> Result<Supervisor> {
 		drain: drain.clone(),
 	});
 	let worker = executor(&store, runtime.clone(), drain.clone())?;
+	let pool = Arc::new(Pool { worker, runtime });
+	let feed = Feed::new(Duration::from_millis(500), count.get().into());
 	for _ in 0..count.get() {
-		let (worker, runtime) = (worker.clone(), runtime.clone());
+		let (feed, pool, drain) = (feed.clone(), pool.clone(), drain.clone());
 		supervisor.spawn_worker(
 			"execution",
 			database::run_service("execution", move |outside| {
-				Box::pin(slot(outside, worker.clone(), runtime.clone()))
+				Box::pin(slots::run(
+					outside,
+					feed.clone(),
+					pool.clone(),
+					drain.clone(),
+				))
 			}),
 		);
 	}
@@ -163,54 +205,42 @@ fn workers(store: Store, count: NonZeroU16) -> Result<Supervisor> {
 	Ok(supervisor)
 }
 
-async fn slot(
-	outside: &mut OutsideTx,
+/// All Slots of this process.
+struct Pool {
 	worker: Arc<Worker<Store>>,
 	runtime: Arc<Runtime>,
-) -> Result<()> {
-	let store = &runtime.store;
-	let mut drain = runtime.drain.clone();
-	let mut passes = Passes::new("execution", Duration::from_millis(500));
-	let mut offset = 0;
-	while !*drain.borrow() {
-		outside.settle().await?;
-		passes
-			.run(async {
-				let mut ids = store.actionable(outside).await?;
-				let n = ids.len();
-				if n != 0 {
-					ids.rotate_left(offset % n);
-					offset = (offset + 1) % n;
-				}
-				for workspace in ids {
-					if *drain.borrow() {
-						break;
-					}
-					let _busy = runtime
-						.slots
-						.acquire()
-						.await
-						.map_err(|_| Error::Unavailable("Worker draining".into()))?;
-					if let Some(limits) = &store.limits
-						&& runtime.occupied() > limits.slots()?
-					{
-						break;
-					}
-					// The repository fences cancellation and membership changes on
-					// every heartbeat and immediately before a commit.
-					let (_interrupt, rx) = watch::channel(None);
-					if worker.execute_next(outside, workspace, rx).await?.is_some() {
-						break;
-					}
-				}
-				Ok(())
-			})
-			.await;
-		outside.settle().await?;
-		outside.require_disposed("the next pass")?;
-		passes.pause(&mut drain).await;
+}
+
+#[async_trait]
+impl Slots for Pool {
+	async fn acquirable(&self, outside: &mut OutsideTx) -> Result<Vec<(WorkspaceId, u64)>> {
+		self.runtime.store.acquirable(outside).await
 	}
-	Ok(())
+
+	async fn serve(&self, outside: &mut OutsideTx, turn: Turn) -> Result<()> {
+		let _busy = self
+			.runtime
+			.slots
+			.acquire()
+			.await
+			.map_err(|_| Error::Unavailable("Worker draining".into()))?;
+		if let Some(limits) = &self.runtime.store.limits
+			&& self.runtime.occupied() > limits.slots()?
+		{
+			return Ok(());
+		}
+		let taken = self.worker.take_next(outside, turn.workspace()).await;
+		// From here on the scans see the Run at work.
+		drop(turn);
+		let Some(taken) = taken? else {
+			return Ok(());
+		};
+		// The repository fences cancellation and membership changes on
+		// every heartbeat and immediately before a commit.
+		let (_interrupt, rx) = watch::channel(None);
+		self.worker.execute_taken(outside, taken, rx).await?;
+		Ok(())
+	}
 }
 
 #[async_trait]
@@ -228,27 +258,7 @@ impl Maintenance for Store {
 	}
 
 	async fn maintain(&self, outside: &mut OutsideTx, ws: WorkspaceId) -> Result<()> {
-		let pending = self
-			.transact(outside, ws, |state, now| {
-				state.reconcile_stale_dispatches(now)?;
-				let running = state
-					.tasks
-					.values()
-					.flat_map(|task| task.runs.values())
-					.filter(|run| run.phase == RunPhase::Running)
-					.map(|run| (run.task_id, run.id))
-					.collect::<Vec<_>>();
-				for (task, run) in running {
-					state.detect_stall(task, run, now)?;
-				}
-				Ok(state
-					.tasks
-					.values()
-					.filter(|task| task.outcome().is_some())
-					.map(|task| task.task.id)
-					.collect::<Vec<_>>())
-			})
-			.await?;
+		let pending = upkeep::keep_up(outside, self, ws).await?;
 		for id in pending {
 			terminal::deliver(outside, self, self, self, ws, id).await?;
 		}
@@ -306,6 +316,7 @@ mod tests {
 	use crate::database::test_root;
 	use aidash_application::provider_access::KeylessAccess;
 	use aidash_domain::{
+		RunPhase,
 		ids::{ConnectionId, IdentityId, WorkspaceId},
 		task::{GoalText, NewTask, TaskLimits},
 	};
@@ -316,6 +327,16 @@ mod tests {
 		assert!(permitted_slots(requested, 0).is_err());
 		assert_eq!(permitted_slots(requested, 3).unwrap().get(), 3);
 		assert_eq!(permitted_slots(requested, u64::MAX).unwrap(), requested);
+	}
+
+	#[test]
+	fn a_lease_lasts_30_seconds_unless_a_valid_one_is_configured() {
+		assert_eq!(lease(None).unwrap(), Duration::from_secs(30));
+		assert_eq!(lease(Some("15")).unwrap(), Duration::from_secs(15));
+		assert_eq!(lease(Some("120")).unwrap(), Duration::from_secs(120));
+		for refused in ["14", "0", "", "-30", "30s"] {
+			assert!(lease(Some(refused)).is_err(), "{refused:?}");
+		}
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
