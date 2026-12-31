@@ -238,6 +238,21 @@ def unchanged(before, now, cause):
     assert not changed, f"{cause} changed the Task: {changed}"
 
 
+def replace(cluster, person, path):
+    """Restart both roles while `person` keeps reading the Task. An update may not refuse one request."""
+    def servers():
+        return {pod["metadata"]["name"] for pod in cluster.pods("server")}
+
+    def gone():
+        for _ in range(20):
+            person.api(path)
+        return not before & servers()
+    before = servers()
+    cluster.kube("rollout", "restart", SERVER, WORKER)
+    wait_for(gone, timeout=300, label="the end of the old servers")
+    cluster.rollout(SERVER, WORKER)
+
+
 def journey(cluster, arguments):
     base_port, issuer_port = free_port(), free_port()
     base = f"http://127.0.0.1:{base_port}"
@@ -272,9 +287,7 @@ def journey(cluster, arguments):
     cluster.rollout(SERVER)
     after = wait_for(lambda: settled(ann, path), label="the end of every Run")
 
-    cluster.kube("rollout", "restart", SERVER, WORKER)
-    cluster.rollout(SERVER, WORKER)
-    wait_for(lambda: answers(base + "/health"), label="the replaced servers")
+    replace(cluster, ann, path)
     unchanged(after, ann.api(path), "replacing the servers and the Workers")
     assert only(ann.api(f"{path}/artifacts"), "Artifact version") == report
     assert only(delivered(ann, path), "delivered answer") == answer

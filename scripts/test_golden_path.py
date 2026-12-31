@@ -108,6 +108,19 @@ class ClusterTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "a restart changed the Task.*'phase': 'failed'"):
             cluster_acceptance.unchanged(after, task("failed"), "a restart")
 
+    def test_a_restart_fails_on_the_first_refused_request(self):
+        def pods(*names):
+            return [{"metadata": {"name": name}} for name in names]
+        cluster, person = unittest.mock.Mock(), unittest.mock.Mock()
+        cluster.pods.side_effect = [pods("old"), pods("old", "new"), pods("new")]
+        cluster_acceptance.replace(cluster, person, "/task")
+        self.assertEqual(cluster.pods.call_count, 3)
+        cluster.rollout.assert_called_once()
+        cluster.pods.side_effect = [pods("old"), pods("old", "new")]
+        person.api.side_effect = [{}, RuntimeError("/task answered 502")]
+        with self.assertRaisesRegex(RuntimeError, "502"):
+            cluster_acceptance.replace(cluster, person, "/task")
+
     def test_a_pod_gets_every_script_that_its_program_imports(self):
         shipped = set(cluster_acceptance.FIXTURE_FILES)
         for name in shipped:
