@@ -125,6 +125,10 @@ def check_worker(worker, stack):
     setting = [entry for entry in (process / "environ").read_bytes().split(b"\0")
                if entry.startswith(b"RUST_MIN_STACK=")]
     assert setting == ([] if stack is None else [f"RUST_MIN_STACK={stack}".encode()])
+    # The Worker may open as many files as its container allows (#780).
+    soft, hard = only([line for line in (process / "limits").read_text().splitlines()
+                       if line.startswith("Max open files")], "limit on open files").split()[3:5]
+    assert soft == hard, f"{soft} of {hard} open files"
     # On Linux check for the two large anonymous stack allocations.
     # Completing the workload alone would also pass if the runtime
     # silently ignored the override and kept the release default.
