@@ -7,14 +7,19 @@
       "display_name": { "anyOf": [{ "type": "string" }, { "const": null }] },
       "email": { "anyOf": [{ "type": "string" }, { "const": null }] },
       "default_tenant_id": { "type": "string" },
-      "default_workspace_id": { "type": "string" }
+      "default_workspace_id": { "type": "string" },
+      "harnesses": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/AgentHarness" }
+      }
     },
     "required": [
       "identity_id",
       "display_name",
       "email",
       "default_tenant_id",
-      "default_workspace_id"
+      "default_workspace_id",
+      "harnesses"
     ]
   },
   "TenantKind": { "anyOf": [{ "const": "personal" }, { "const": "shared" }] },
@@ -636,7 +641,7 @@
       "instructions": { "type": "string" }
     }
   },
-  "PluginSource": {
+  "NewPluginSource": {
     "anyOf": [
       {
         "type": "object",
@@ -663,6 +668,19 @@
           "version": { "type": "number" }
         },
         "required": ["kind", "artifact_id", "version"]
+      }
+    ]
+  },
+  "PluginSource": {
+    "anyOf": [
+      { "$ref": "#/components/schemas/NewPluginSource" },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "authored" },
+          "digest": { "type": "string" }
+        },
+        "required": ["kind", "digest"]
       }
     ]
   },
@@ -854,7 +872,7 @@
   "NewPlugin": {
     "type": "object",
     "properties": {
-      "source": { "$ref": "#/components/schemas/PluginSource" },
+      "source": { "$ref": "#/components/schemas/NewPluginSource" },
       "workspace_id": { "type": "string" }
     },
     "required": ["source"]
@@ -2833,38 +2851,65 @@
     },
     "required": ["month", "workspace", "tasks", "attempts"]
   },
-  "ConfiguratorEngineOption": {
+  "ConfiguratorPayer": {
+    "anyOf": [
+      { "const": "deployment" },
+      { "const": "tenant" },
+      { "const": "chatgpt_plan" },
+      { "const": "anthropic" },
+      { "const": "google" },
+      { "const": "openai" },
+      { "const": "openrouter" }
+    ]
+  },
+  "ConfiguratorEngine": {
     "type": "object",
     "properties": {
-      "engine": { "$ref": "#/components/schemas/AgentEngine" },
-      "label": { "type": "string" }
+      "label": { "type": "string" },
+      "payer": { "$ref": "#/components/schemas/ConfiguratorPayer" }
     },
-    "required": ["engine", "label"]
+    "required": ["label", "payer"]
+  },
+  "ConfiguratorPayerLoss": {
+    "anyOf": [
+      { "const": "usage_limit" },
+      { "const": "disconnected" },
+      { "const": "refused" },
+      { "const": "unavailable" }
+    ]
   },
   "ConfiguratorStatus": {
     "type": "object",
     "properties": {
       "ready": { "type": "boolean" },
-      "bootstrap_required": { "type": "boolean" },
+      "accepts_accounts": { "type": "boolean" },
       "tenant_kind": { "$ref": "#/components/schemas/TenantKind" },
-      "available_engines": {
-        "type": "array",
-        "items": { "$ref": "#/components/schemas/ConfiguratorEngineOption" }
-      },
-      "default_engine": {
+      "engine": {
         "anyOf": [
-          { "$ref": "#/components/schemas/ConfiguratorEngineOption" },
+          { "$ref": "#/components/schemas/ConfiguratorEngine" },
           { "const": null }
         ]
-      }
+      },
+      "deployment_model": {
+        "anyOf": [{ "type": "string" }, { "const": null }]
+      },
+      "tenant_model_id": { "anyOf": [{ "type": "string" }, { "const": null }] }
     },
     "required": [
       "ready",
-      "bootstrap_required",
+      "accepts_accounts",
       "tenant_kind",
-      "available_engines",
-      "default_engine"
+      "engine",
+      "deployment_model",
+      "tenant_model_id"
     ]
+  },
+  "ConfiguratorModelChoice": {
+    "type": "object",
+    "properties": {
+      "model_id": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": ["model_id"]
   },
   "ConfiguratorSession": {
     "type": "object",
@@ -2873,11 +2918,9 @@
       "tenant_id": { "type": "string" },
       "title": { "type": "string" },
       "created_by": { "type": "string" },
-      "selected_engine": {
-        "anyOf": [
-          { "$ref": "#/components/schemas/AgentEngine" },
-          { "const": null }
-        ]
+      "approved_payers": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/ConfiguratorPayer" }
       },
       "created_at": { "type": "string" },
       "updated_at": { "type": "string" }
@@ -2887,7 +2930,7 @@
       "tenant_id",
       "title",
       "created_by",
-      "selected_engine",
+      "approved_payers",
       "created_at",
       "updated_at"
     ]
@@ -3003,6 +3046,16 @@
       },
       {
         "type": "object",
+        "properties": {
+          "kind": { "const": "approve_payer" },
+          "from": { "$ref": "#/components/schemas/ConfiguratorPayer" },
+          "to": { "$ref": "#/components/schemas/ConfiguratorEngine" },
+          "reason": { "$ref": "#/components/schemas/ConfiguratorPayerLoss" }
+        },
+        "required": ["kind", "from", "to", "reason"]
+      },
+      {
+        "type": "object",
         "properties": { "kind": { "const": "bootstrap_connection" } },
         "required": ["kind"]
       }
@@ -3022,6 +3075,12 @@
         ]
       },
       "author_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "engine": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/ConfiguratorEngine" },
+          { "const": null }
+        ]
+      },
       "body": { "type": "string" },
       "tool_calls": {
         "type": "array",
@@ -3043,6 +3102,7 @@
       "sequence",
       "author_kind",
       "author_id",
+      "engine",
       "body",
       "tool_calls",
       "diffs",
@@ -3063,18 +3123,23 @@
   },
   "NewConfiguratorSession": {
     "type": "object",
-    "properties": {
-      "title": { "type": "string" },
-      "selected_engine": { "$ref": "#/components/schemas/AgentEngine" }
-    }
+    "properties": { "title": { "type": "string" } }
   },
   "NewConfiguratorMessage": {
-    "type": "object",
-    "properties": {
-      "prompt": { "type": "string" },
-      "selected_engine": { "$ref": "#/components/schemas/AgentEngine" }
-    },
-    "required": ["prompt"]
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": { "prompt": { "type": "string" } },
+        "required": ["prompt"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "approve": { "$ref": "#/components/schemas/ConfiguratorPayer" }
+        },
+        "required": ["approve"]
+      }
+    ]
   },
   "LivePreview": {
     "type": "object",

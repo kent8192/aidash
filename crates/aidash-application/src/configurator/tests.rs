@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+	Error,
 	model_calls::PlanRetry,
 	plugin_tools::test_support::{FakeSessions, Listed, listed_tool},
 	plugins::{Caller, DataKey, StoredData},
@@ -7,7 +8,7 @@ use crate::{
 		InferenceProgressSink,
 		tools::{PluginSessions, SessionScope},
 	},
-	registry::{ConnectionState, ModelDraft, ModelSource},
+	registry::{ConnectionState, LentModel, ModelDraft, ModelSource},
 	script_tools::{
 		ScriptAdmission, ScriptCall, ScriptFailure, ScriptOutcome, ScriptReceipt, ScriptRun,
 		ScriptStatus, ScriptVersion,
@@ -19,12 +20,14 @@ use aidash_domain::{
 	WorkspaceAccessMode,
 	agent_plugin::{AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, check::*},
 	artifact::ArtifactVersionRef,
+	external_agent::Harness,
 	ids::PluginId,
 	plan_connections::Failure,
 	projection::native::{NativeMessage, check_model_turns},
 	provider::{
-		ModelContext, ModelRequest, ModelResponse, ToolCall, progress::InferenceProgress,
-		usage::ProviderCost,
+		ModelContext, ModelRequest, ModelResponse, ToolCall,
+		progress::InferenceProgress,
+		usage::{ProviderCost, ReportedUsage},
 	},
 	task::Actor,
 };
@@ -110,6 +113,7 @@ fn no_tool_has_a_place_for_a_secret_and_none_deletes_anything() {
 			"request_human_gate",
 			"registry_list",
 			"script_upsert",
+			"plugin_files_write",
 			"plugin_register_and_test",
 			"plugin_set_enabled",
 			"workspace_update",
@@ -277,9 +281,8 @@ async fn only_administrators_reach_the_configurator(
 			world.engine.plan([says("Hello.")]);
 		}
 		let (it, tenant) = (world.configurator(), world.tenant);
-		let prompt = NewPrompt {
+		let prompt = NewPrompt::Prompt {
 			prompt: "Hello".into(),
-			selected_engine: None,
 		};
 		let ends = [
 			it.status(outside, tenant, person).await.map(drop),
@@ -319,9 +322,8 @@ async fn a_turn_ends_with_the_role_of_its_person() {
 					.unwrap();
 			});
 		world.engine.plan([demoted]);
-		let prompt = NewPrompt {
+		let prompt = NewPrompt::Prompt {
 			prompt: "Write a Skill".into(),
-			selected_engine: None,
 		};
 		let answer = world
 			.configurator()
@@ -578,7 +580,7 @@ async fn a_renewed_credential_is_worth_one_more_try() {
 #[rstest]
 #[case::with_a_receipt(says("Hello.").costing(3_000_000), 3_000_000, 0)]
 #[case::without_a_price(says("Hello."), 0, 1)]
-#[case::refused(fails(Error::ProviderRejected { status: 400, reason: "no".into() }), 0, 0)]
+#[case::refused(fails(Error::ProviderRejected { status: 402, reason: "no".into() }), 0, 0)]
 #[case::lost(fails(Error::InferenceStalled), 0, 1)]
 #[tokio::test]
 async fn a_call_is_written_down_before_it_leaves_and_settled_after(
@@ -617,37 +619,213 @@ async fn a_call_is_written_down_before_it_leaves_and_settled_after(
 
 // Engines.
 
-#[tokio::test]
-async fn the_deployments_model_comes_first_and_costs_the_tenant_nothing() {
-	let mut world = World::of(paid(bare(TenantKind::Shared)));
-	world.system = Some(SystemModel {
-		id: Uuid::new_v4(),
-		label: "Aidash".into(),
-		definition: keyless_model(),
-	});
-	OutsideTx::test_root(async |outside| {
-		let status = world
-			.configurator()
-			.status(outside, world.tenant, world.owner)
-			.await
-			.unwrap();
-		let labels: Vec<_> = status
-			.available_engines
-			.iter()
-			.map(|option| option.label.as_str())
-			.collect();
-		assert_eq!(labels, ["Aidash", "Paid"]);
-		assert_eq!(
-			status.default_engine.as_ref(),
-			status.available_engines.first()
-		);
+/// A key for model calls at `provider`, as a person connects it.
+fn connect(state: &mut TenantState, provider: &str, name: &str) -> ConnectionId {
+	let owner = state.tenant.owner_identity_id;
+	let draft = json!({"name": name, "provider": provider});
+	let draft = serde_json::from_value(draft).unwrap();
+	let (id, _) = state.draft_connection(owner, draft, Utc::now()).unwrap();
+	state.connect(owner, id, None, Utc::now()).unwrap();
+	id
+}
 
-		world
+fn lend(state: &mut TenantState) {
+	let lent = LentModel::new("House model", "anthropic", "claude-opus-5-6").unwrap();
+	state.registry.operator.deployment = Some(lent);
+}
+
+fn sign_in(state: &mut TenantState) {
+	state
+		.registry
+		.subscriptions
+		.insert(Subscription::ChatgptPlan);
+}
+
+fn sign_out(state: &mut TenantState) {
+	state.registry.subscriptions.clear();
+}
+
+/// A Personal Tenant whose person is signed in to ChatGPT.
+fn on_a_plan() -> TenantState {
+	let mut state = bare(TenantKind::Personal);
+	sign_in(&mut state);
+	state
+}
+
+fn payers(world: &World) -> Vec<TurnPayer> {
+	let calls = world.engine.calls.lock().unwrap();
+	calls.iter().map(|call| call.payer.clone()).collect()
+}
+
+fn models(world: &World) -> Vec<String> {
+	world.engine.models.lock().unwrap().clone()
+}
+
+async fn approve(
+	world: &World,
+	outside: &mut OutsideTx,
+	session: Uuid,
+	payer: EnginePayer,
+) -> Result<ConfiguratorMessage> {
+	let approval = NewPrompt::Approval { approve: payer };
+	world.send(outside, session, approval).await
+}
+
+async fn change(
+	world: &World,
+	outside: &mut OutsideTx,
+	change: impl FnOnce(&mut TenantState) + Send,
+) {
+	world
+		.repository
+		.transact_tenant(outside, world.tenant, |state, _| {
+			change(state);
+			Ok(())
+		})
+		.await
+		.unwrap();
+}
+
+fn engine(label: &str, payer: EnginePayer) -> Engine {
+	Engine {
+		label: label.into(),
+		payer,
+	}
+}
+
+/// Whoever comes first in the order answers. Taking them away one by one shows who is next.
+#[test]
+fn the_operator_pays_first_and_then_the_accounts_in_their_order() {
+	let mut state = on_a_plan();
+	let owner = state.tenant.owner_identity_id;
+	for provider in ["openrouter", "openai", "google", "anthropic"] {
+		connect(&mut state, provider, provider);
+	}
+	let own = state
+		.register_model(owner, "Local".into(), keyless_model(), None, Utc::now())
+		.unwrap();
+	state.set_configurator_model(owner, Some(own.id)).unwrap();
+	lend(&mut state);
+	let order: Vec<_> = engines::candidates(&state)
+		.iter()
+		.map(|one| {
+			(
+				one.payer,
+				one.models.iter().map(|m| m.label.clone()).collect(),
+			)
+		})
+		.collect::<Vec<(_, Vec<_>)>>();
+	let names = |labels: &[&str]| labels.iter().map(|label| (*label).to_owned()).collect();
+	use EnginePayer::*;
+	assert_eq!(
+		order,
+		[
+			(Deployment, names(&["House model"])),
+			(Tenant, names(&["Local"])),
+			(ChatgptPlan, names(&["GPT-6.3 Astra", "GPT-6.2 Sol"])),
+			(Anthropic, names(&["Claude Opus 5.6", "Claude Opus 5.5"])),
+			(Google, names(&["Gemini 4 Neon"])),
+			(Openai, names(&["GPT-6.3 Astra", "GPT-6.2 Sol"])),
+			(
+				Openrouter,
+				names(&["Claude Opus 5.6", "Gemini 4 Neon", "GPT-6.3 Astra"])
+			),
+		]
+	);
+	assert!(order.is_sorted_by_key(|(payer, _)| *payer));
+	// Each definition is one that its adapter takes.
+	for candidate in engines::candidates(&state) {
+		for model in candidate.models {
+			let definition = model.definition;
+			definition.validate_provider_grant().unwrap();
+			definition.validate_direct_usage().unwrap();
+			definition.validate_plan_usage().unwrap();
+			definition.validate_cache_mode().unwrap();
+			for word in ["fable", "carbon"] {
+				assert!(!definition.model_id.contains(word));
+			}
+		}
+	}
+	assert_eq!(
+		status_of(&state).engine,
+		Some(engine("House model", Deployment))
+	);
+	state.registry.operator.deployment = None;
+	assert_eq!(status_of(&state).engine, Some(engine("Local", Tenant)));
+	state.disable_model(owner, own.id).unwrap();
+	assert_eq!(status_of(&state).tenant_model_id, None);
+	assert_eq!(
+		status_of(&state).engine,
+		Some(engine("GPT-6.3 Astra", ChatgptPlan))
+	);
+}
+
+/// Aidash uses a key by itself only where nobody limited it to something else.
+#[rstest]
+#[case::nobody_gave_it(|state: &mut TenantState, id| {
+	state.registry.connections.get_mut(&id).unwrap().state = ConnectionState::Pending;
+}, false)]
+#[case::the_service_refused_it(|state: &mut TenantState, id| state.connection_refused(id, Utc::now()).unwrap(), false)]
+#[case::it_is_for_other_calls(|state: &mut TenantState, id| {
+	state.registry.connections.get_mut(&id).unwrap().scope.operations = ["files.read".into()].into();
+}, false)]
+#[case::it_is_for_some_workspaces(|state: &mut TenantState, id| {
+	state.registry.connections.get_mut(&id).unwrap().scope.workspace_scope =
+		aidash_domain::ConnectionWorkspaceScope::SelectedWorkspaces([Uuid::new_v4().into()].into());
+}, false)]
+#[case::it_is_free(|_: &mut TenantState, _| {}, true)]
+fn a_limited_key_pays_for_nothing_here(
+	#[case] limit: fn(&mut TenantState, ConnectionId),
+	#[case] pays: bool,
+) {
+	let mut state = bare(TenantKind::Shared);
+	let id = connect(&mut state, "anthropic", "Claude");
+	limit(&mut state, id);
+	assert_eq!(status_of(&state).ready, pays);
+	// Behind a Credential Broker no call with a Tenant's key can leave from here.
+	state.offering = aidash_domain::offering::Offering::Cloud;
+	let status = status_of(&state);
+	assert!(!status.ready && !status.accepts_accounts);
+	lend(&mut state);
+	assert!(status_of(&state).ready);
+}
+
+#[tokio::test]
+async fn behind_a_broker_only_the_operator_can_get_it_to_work() {
+	let mut state = paid(bare(TenantKind::Shared));
+	state.offering = aidash_domain::offering::Offering::Cloud;
+	let model = *state.registry.models.keys().next().unwrap();
+	let world = World::of(state);
+	OutsideTx::test_root(async |outside| {
+		let answer = world.turn(outside, "Make me an Agent", []).await;
+		assert_eq!(answer.author_kind, AuthorKind::System);
+		assert!(answer.body.contains("operator"), "{}", answer.body);
+		assert_eq!(answer.action_cards, []);
+		let choice = ModelChoice {
+			model_id: Some(model),
+		};
+		let set = world
+			.configurator()
+			.choose_model(outside, world.tenant, world.owner, choice)
+			.await;
+		assert!(matches!(set, Err(Error::Invalid(_))));
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn the_deployments_model_costs_the_tenant_nothing() {
+	let mut state = paid(bare(TenantKind::Shared));
+	lend(&mut state);
+	let world = World::of(state);
+	OutsideTx::test_root(async |outside| {
+		let answer = world
 			.turn(outside, "Hello", [says("Hello.").costing(9)])
 			.await;
+		assert_eq!(payers(&world), [TurnPayer::Deployment]);
 		assert_eq!(
-			world.engine.calls.lock().unwrap()[0].payer,
-			TurnPayer::Deployment
+			answer.engine,
+			Some(engine("House model", EnginePayer::Deployment))
 		);
 		let included = Spending {
 			included_calls: 1,
@@ -661,318 +839,265 @@ async fn the_deployments_model_comes_first_and_costs_the_tenant_nothing() {
 }
 
 #[tokio::test]
-async fn a_session_stays_on_the_engine_that_was_chosen_while_it_can_answer() {
-	let mut state = paid(bare(TenantKind::Shared));
+async fn an_administrator_sets_the_model_of_the_tenant() {
+	let mut state = on_a_plan();
+	let person = add_member(&mut state, TenantRole::Member);
 	let owner = state.tenant.owner_identity_id;
-	let local = state
+	let own = state
 		.register_model(owner, "Local".into(), keyless_model(), None, Utc::now())
 		.unwrap();
 	let world = World::of(state);
 	OutsideTx::test_root(async |outside| {
-		let session = world.open(outside).await;
-		let choose = async |outside: &mut OutsideTx, model_id| {
-			let prompt = NewPrompt {
-				prompt: "Hello".into(),
-				selected_engine: Some(AgentEngine::InternalModel { model_id }),
-			};
-			world
-				.configurator()
-				.say(
-					outside,
-					world.tenant,
-					world.owner,
-					session,
-					prompt,
-					&world.events,
-				)
+		let (it, tenant) = (world.configurator(), world.tenant);
+		let choice = |model_id| ModelChoice { model_id };
+		assert!(
+			it.choose_model(outside, tenant, person, choice(Some(own.id)))
 				.await
-		};
-		assert!(choose(outside, Uuid::new_v4()).await.is_err());
-		let conversation = world.repository.conversation(session);
-		assert!(conversation.messages.is_empty(), "the prompt was not taken");
-
-		world
-			.engine
-			.plan([says("One."), says("Two."), says("Three.")]);
-		choose(outside, local.id).await.unwrap();
-		world.say(outside, session, "Again").await.unwrap();
-		world
-			.repository
-			.transact_tenant(outside, world.tenant, |state, _| {
-				state.disable_model(owner, local.id)
-			})
+				.unwrap_err()
+				.is_forbidden()
+		);
+		assert!(
+			it.choose_model(outside, tenant, owner, choice(Some(Uuid::new_v4())))
+				.await
+				.is_err()
+		);
+		let set = it
+			.choose_model(outside, tenant, owner, choice(Some(own.id)))
 			.await
 			.unwrap();
-		world.say(outside, session, "And again").await.unwrap();
-		let payers: Vec<_> = world
-			.engine
-			.calls
-			.lock()
-			.unwrap()
-			.iter()
-			.map(|call| call.payer == TurnPayer::Nobody)
-			.collect();
-		assert_eq!(payers, [true, true, false]);
+		assert_eq!(set.engine, Some(engine("Local", EnginePayer::Tenant)));
+		assert_eq!(set.tenant_model_id, Some(own.id));
+		let left = it
+			.choose_model(outside, tenant, owner, choice(None))
+			.await
+			.unwrap();
+		assert_eq!(left.engine.unwrap().payer, EnginePayer::ChatgptPlan);
 	})
 	.await;
 }
 
-/// A Personal Tenant whose one Model is paid by the ChatGPT plan of its person.
-fn on_a_plan() -> (TenantState, AgentEngine) {
-	let mut state = bare(TenantKind::Personal);
-	let owner = state.tenant.owner_identity_id;
-	state
-		.registry
-		.subscriptions
-		.insert(Subscription::ChatgptPlan);
-	let draft = ModelDraft {
-		slug: "gpt-6.3-astra".into(),
-		label: "Astra".into(),
-		source: ModelSource::ChatgptPlan,
-	};
-	let model = state.save_model(owner, &draft, Utc::now()).unwrap();
-	(state, AgentEngine::InternalModel { model_id: model.id })
-}
-
-fn lent() -> SystemModel {
-	SystemModel {
-		id: Uuid::new_v4(),
-		label: "Aidash".into(),
-		definition: keyless_model(),
-	}
-}
-
-fn sign_out(state: &mut TenantState) {
-	state.registry.subscriptions.clear();
-}
-
-async fn say_with(
-	world: &World,
-	outside: &mut OutsideTx,
-	session: Uuid,
-	engine: &AgentEngine,
-) -> Result<ConfiguratorMessage> {
-	let prompt = NewPrompt {
-		prompt: "Hello".into(),
-		selected_engine: Some(engine.clone()),
-	};
-	world
-		.configurator()
-		.say(
-			outside,
-			world.tenant,
-			world.owner,
-			session,
-			prompt,
-			&world.events,
-		)
-		.await
-}
-
-fn payers(world: &World) -> Vec<TurnPayer> {
-	let calls = world.engine.calls.lock().unwrap();
-	calls.iter().map(|call| call.payer.clone()).collect()
-}
-
-/// Clients send the engine of the session again with each prompt.
+/// An account without the best model gets the next one. The same account pays, so nobody is asked.
 #[tokio::test]
-async fn a_session_on_a_lost_plan_is_answered_by_the_deployments_model() {
-	let (state, astra) = on_a_plan();
-	let mut world = World::of(state);
+async fn a_refused_model_gives_way_to_the_next_one_of_its_payer() {
+	let mut state = bare(TenantKind::Shared);
+	connect(&mut state, "anthropic", "Claude");
+	let world = World::of(state);
 	OutsideTx::test_root(async |outside| {
 		let session = world.open(outside).await;
-		world.engine.plan([says("One.")]);
-		say_with(&world, outside, session, &astra).await.unwrap();
+		let refused = Error::ProviderRejected {
+			status: 404,
+			reason: "no such model".into(),
+		};
 		world
-			.repository
-			.transact_tenant(outside, world.tenant, |state, _| {
-				sign_out(state);
-				Ok(())
-			})
-			.await
-			.unwrap();
-		let refused = say_with(&world, outside, session, &astra).await;
-		assert!(
-			matches!(refused, Err(Error::Conflict(_))),
-			"no other engine"
-		);
-
-		world.system = Some(lent());
-		let status = world
-			.configurator()
-			.status(outside, world.tenant, world.owner)
-			.await
-			.unwrap();
-		assert_eq!(status.available_engines.len(), 1);
-		assert_eq!(status.default_engine.unwrap().label, "Aidash");
-		world.engine.plan([says("Two."), says("Three.")]);
-		let answer = say_with(&world, outside, session, &astra).await.unwrap();
-		assert_eq!(answer.body, "Two.");
-		assert_eq!(payers(&world).last(), Some(&TurnPayer::Deployment));
-		let kept = world.repository.conversation(session);
-		assert_eq!(kept.session.selected_engine, Some(astra.clone()));
-
-		// It goes back to the plan once that is connected again.
-		world
-			.repository
-			.transact_tenant(outside, world.tenant, |state, _| {
-				state
-					.registry
-					.subscriptions
-					.insert(Subscription::ChatgptPlan);
-				Ok(())
-			})
-			.await
-			.unwrap();
-		say_with(&world, outside, session, &astra).await.unwrap();
+			.engine
+			.plan([fails(refused), says("Hello."), says("Again.")]);
+		let answer = world.say(outside, session, "Hello").await.unwrap();
+		assert_eq!(answer.body, "Hello.");
 		assert_eq!(
-			payers(&world).last(),
-			Some(&TurnPayer::Subscription(Subscription::ChatgptPlan))
+			answer.engine,
+			Some(engine("Claude Opus 5.5", EnginePayer::Anthropic))
+		);
+		assert!(answer.action_cards.is_empty());
+		// The session does not ask for the refused model again.
+		world.say(outside, session, "Again").await.unwrap();
+		assert_eq!(
+			models(&world),
+			["claude-opus-5-6", "claude-opus-5-5", "claude-opus-5-5"]
 		);
 	})
 	.await;
 }
 
 #[rstest]
-#[case::the_plan_wants_a_new_sign_in(fails(Error::Plan(Failure::NeedsReconnection)))]
-#[case::the_plan_has_no_access_to_the_model(fails(Error::Plan(Failure::Ineligible)))]
-#[case::nobody_pays(fails(Error::ProviderUnbound { provider: "chatgpt".into() }))]
-#[case::the_seat_is_lost(renewed().while_it_answers(sign_out))]
+#[case::the_limit_is_reached(fails(Error::Plan(Failure::UsageLimit)), PayerLoss::UsageLimit)]
+#[case::the_sign_in_is_gone(
+	fails(Error::Plan(Failure::NeedsReconnection)),
+	PayerLoss::Disconnected
+)]
+#[case::the_seat_is_lost(renewed().while_it_answers(sign_out), PayerLoss::Disconnected)]
+#[case::it_does_not_answer(fails(Error::InferenceStalled), PayerLoss::Unavailable)]
 #[tokio::test]
-async fn a_plan_that_fails_before_the_first_answer_leaves_the_turn_to_the_deployment(
+async fn nobody_else_pays_before_a_person_agreed(
 	#[case] failure: Reply,
+	#[case] reason: PayerLoss,
 ) {
-	let (state, astra) = on_a_plan();
-	let mut world = World::of(state);
-	world.system = Some(lent());
+	let mut state = on_a_plan();
+	connect(&mut state, "google", "Gemini");
+	let world = World::of(state);
 	OutsideTx::test_root(async |outside| {
 		let session = world.open(outside).await;
-		world.engine.plan([
-			failure,
-			uses([("skill_upsert", skill())]),
-			says("It is there.").costing(9),
-		]);
-		let answer = say_with(&world, outside, session, &astra).await.unwrap();
+		world
+			.engine
+			.plan([uses([("skill_upsert", skill())]), failure]);
+		let answer = world.say(outside, session, "Write a Skill").await.unwrap();
+		let gemini = engine("Gemini 4 Neon", EnginePayer::Google);
+		assert_eq!(
+			answer.action_cards,
+			[ActionCard::ApprovePayer {
+				from: EnginePayer::ChatgptPlan,
+				to: gemini.clone(),
+				reason,
+			}]
+		);
+		assert!(
+			answer.body.contains("stopped early") && answer.body.contains("once you agree"),
+			"{}",
+			answer.body
+		);
+		assert!(
+			payers(&world)
+				.iter()
+				.all(|payer| matches!(payer, TurnPayer::Subscription(_)))
+		);
+
+		// Only what was asked for can be approved.
+		let other = approve(&world, outside, session, EnginePayer::Anthropic).await;
+		assert!(matches!(other, Err(Error::Conflict(_))));
+		world.engine.plan([says("It is there.").costing(9)]);
+		let answer = approve(&world, outside, session, EnginePayer::Google)
+			.await
+			.unwrap();
 		assert_eq!(answer.body, "It is there.");
-		succeeded(&answer);
-		assert_eq!(
-			payers(&world),
-			[
-				TurnPayer::Subscription(Subscription::ChatgptPlan),
-				TurnPayer::Deployment,
-				TurnPayer::Deployment,
-			]
-		);
+		assert_eq!(answer.engine, Some(gemini));
+		let [.., last] = &payers(&world)[..] else {
+			panic!("a call")
+		};
+		assert!(matches!(last, TurnPayer::Connection { destination, .. }
+				if destination == "generativelanguage.googleapis.com"));
+		// What was done before the change of engines is known to the new one.
+		let asked = world.engine.asked.lock().unwrap();
+		let ModelContext::Native(context) = &asked.last().unwrap().context else {
+			panic!("a native request")
+		};
+		check_model_turns(&context.history).unwrap();
+		assert!(matches!(
+			context.history.last(),
+			Some(NativeMessage::Data { .. })
+		));
+		assert!(json!(context.history).to_string().contains("Created: Tone"));
+		drop(asked);
+
+		let again = approve(&world, outside, session, EnginePayer::Google).await;
+		assert!(matches!(again, Err(Error::Conflict(_))));
 		let kept = world.repository.conversation(session);
-		let turn = kept.messages.last().unwrap().turn.clone().unwrap();
-		assert_eq!(turn.engine.as_deref(), Some("Aidash"));
-		let spending = world.tenant().spending;
-		assert_eq!(
-			(spending.spent_nanocredits, spending.unknown_cost_calls),
-			(0, 0)
-		);
+		assert_eq!(kept.session.approved_payers, [EnginePayer::Google].into());
+	})
+	.await;
+}
+
+/// The approval holds for its session. Whoever comes first is still asked first.
+#[tokio::test]
+async fn an_approved_payer_takes_over_at_once_and_only_when_it_has_to() {
+	let mut state = on_a_plan();
+	connect(&mut state, "openrouter", "Router");
+	let world = World::of(state);
+	let limit = || fails(Error::Plan(Failure::UsageLimit));
+	OutsideTx::test_root(async |outside| {
+		let session = world.open(outside).await;
+		world.engine.plan([limit()]);
+		world.say(outside, session, "Hello").await.unwrap();
+		world.engine.plan([says("One.")]);
+		approve(&world, outside, session, EnginePayer::Openrouter)
+			.await
+			.unwrap();
+
+		world.engine.plan([limit(), says("Two.")]);
+		let answer = world.say(outside, session, "Hello?").await.unwrap();
+		assert_eq!(answer.body, "Two.");
+		assert_eq!(answer.engine.unwrap().payer, EnginePayer::Openrouter);
+		assert!(answer.action_cards.is_empty());
+
+		world.engine.plan([says("Three.")]);
+		let answer = world.say(outside, session, "Hello?").await.unwrap();
+		assert_eq!(answer.engine.unwrap().payer, EnginePayer::ChatgptPlan);
+
+		// Another session knows nothing of it.
+		let answer = world.turn(outside, "Hello", [limit()]).await;
+		assert_eq!(answer.action_cards.len(), 1);
+	})
+	.await;
+}
+
+/// Between two prompts the operator may stop paying, or a person may sign out.
+#[tokio::test]
+async fn a_session_whose_payer_is_gone_asks_before_the_next_one_pays() {
+	let mut state = on_a_plan();
+	lend(&mut state);
+	let world = World::of(state);
+	OutsideTx::test_root(async |outside| {
+		let session = world.open(outside).await;
+		world.engine.plan([says("One.")]);
+		world.say(outside, session, "Hello").await.unwrap();
+		change(&world, outside, |state| {
+			state.registry.operator.deployment = None;
+		})
+		.await;
+		let answer = world.say(outside, session, "And now?").await.unwrap();
+		assert_eq!(answer.author_kind, AuthorKind::System);
+		assert!(matches!(
+			&answer.action_cards[..],
+			[ActionCard::ApprovePayer { from: EnginePayer::Deployment, to, .. }]
+				if to.payer == EnginePayer::ChatgptPlan
+		));
+		world.engine.plan([says("Two."), says("Three.")]);
+		let answer = approve(&world, outside, session, EnginePayer::ChatgptPlan)
+			.await
+			.unwrap();
+		assert_eq!(answer.body, "Two.");
+		// The other way needs no question: the operator chose to pay.
+		change(&world, outside, lend).await;
+		world.say(outside, session, "Back?").await.unwrap();
+		assert_eq!(payers(&world).last(), Some(&TurnPayer::Deployment));
 	})
 	.await;
 }
 
 #[tokio::test]
 async fn a_connection_that_is_lost_leaves_no_call_of_unknown_cost() {
-	let state = paid(bare(TenantKind::Shared));
-	let model_id = *state.registry.models.keys().next().unwrap();
-	let mut world = World::of(state);
-	world.system = Some(lent());
+	let world = World::of(paid(bare(TenantKind::Shared)));
 	OutsideTx::test_root(async |outside| {
-		let session = world.open(outside).await;
 		let provider = "openrouter".into();
-		world
-			.engine
-			.plan([fails(Error::ProviderUnbound { provider }), says("Hello.")]);
-		let engine = AgentEngine::InternalModel { model_id };
-		let answer = say_with(&world, outside, session, &engine).await.unwrap();
-		assert_eq!(answer.body, "Hello.");
-		let included = Spending {
-			included_calls: 1,
-			..Spending::default()
-		};
-		assert_eq!(world.tenant().spending, included);
-	})
-	.await;
-}
-
-/// What an engine has done or said stays its own, and other failures are told.
-#[rstest]
-#[case::after_a_tool([uses([("skill_upsert", skill())]), fails(Error::Plan(Failure::NeedsReconnection))])]
-#[case::after_a_word([fails(Error::Plan(Failure::NeedsReconnection)).in_chunks(["Well"])])]
-#[case::for_another_reason([fails(Error::InferenceStalled)])]
-#[tokio::test]
-async fn nobody_takes_over_a_turn_that_has_begun(#[case] replies: impl IntoIterator<Item = Reply>) {
-	let (state, astra) = on_a_plan();
-	let mut world = World::of(state);
-	world.system = Some(lent());
-	OutsideTx::test_root(async |outside| {
-		let session = world.open(outside).await;
-		world.engine.plan(replies);
-		let answer = say_with(&world, outside, session, &astra).await.unwrap();
+		let answer = world
+			.turn(
+				outside,
+				"Hello",
+				[fails(Error::ProviderUnbound { provider })],
+			)
+			.await;
 		assert!(answer.body.contains("stopped early"), "{}", answer.body);
-		assert!(!payers(&world).contains(&TurnPayer::Deployment));
+		assert!(answer.action_cards.is_empty(), "there is nobody else");
+		assert_eq!(world.tenant().spending, Spending::default());
 	})
 	.await;
 }
 
-#[tokio::test]
-async fn an_external_agent_without_its_account_is_replaced_as_well() {
-	let mut state = bare(TenantKind::Personal);
-	let signed_in = Subscription::ExternalAgent(Harness::ClaudeCode);
-	state.registry.subscriptions.insert(signed_in);
-	let mut world = World::of(state);
-	world.runs_agents = true;
-	world.system = Some(lent());
-	let engine = AgentEngine::ExternalAcp {
-		harness: Harness::ClaudeCode,
-		model: None,
-		connection_id: None,
-	};
-	OutsideTx::test_root(async |outside| {
-		let session = world.open(outside).await;
-		let provider = "claude_code".into();
-		world
-			.engine
-			.plan([fails(Error::ProviderUnbound { provider }), says("Hello.")]);
-		let answer = say_with(&world, outside, session, &engine).await.unwrap();
-		assert_eq!(answer.body, "Hello.");
-		assert_eq!(
-			payers(&world),
-			[TurnPayer::Subscription(signed_in), TurnPayer::Deployment]
-		);
-	})
-	.await;
-}
-
-/// The Registry does not know the deployment's Model, so no Agent and no Run can be given it.
+/// The Registry does not know the deployment's model, so no Agent and no Run can be given it.
 #[tokio::test]
 async fn nothing_but_the_configurator_reaches_the_deployments_model() {
-	let mut world = World::of(shared());
-	let system = lent();
-	let model_id = system.id;
-	world.system = Some(system);
-	let state = world.tenant();
-	let engine = AgentEngine::InternalModel { model_id };
-	let admitted = state
-		.registry
-		.admit_engine(&state.tenant, state.offering, None, &engine);
-	assert!(matches!(admitted, Err(Error::NotFound(_))));
+	let mut state = bare(TenantKind::Shared);
+	lend(&mut state);
+	let world = World::of(state);
 	OutsideTx::test_root(async |outside| {
-		let agent = json!({"name": "A", "instructions": "Go", "engine": engine});
-		let answer = world.tool(outside, "agent_upsert", agent).await;
-		assert!(failed(&answer).contains("Not found"));
-		assert_eq!(payers(&world)[0], TurnPayer::Deployment);
+		assert!(world.tenant().registry.models.is_empty());
+		let listed = world
+			.tool(outside, "registry_list", json!({"kind": "models"}))
+			.await;
+		assert!(!succeeded(&listed).to_string().contains("House model"));
 	})
 	.await;
 }
 
+/// An External Agent answers Tasks. It is never an engine of the Configurator.
 #[tokio::test]
 async fn without_an_engine_a_person_is_asked_to_connect_one() {
-	let world = World::of(bare(TenantKind::Personal));
+	let mut state = bare(TenantKind::Personal);
+	for harness in [Harness::ClaudeCode, Harness::Codex, Harness::Antigravity] {
+		state
+			.registry
+			.subscriptions
+			.insert(Subscription::ExternalAgent(harness));
+	}
+	let world = World::of(state);
 	OutsideTx::test_root(async |outside| {
 		let status = async |outside: &mut OutsideTx| {
 			world
@@ -981,15 +1106,15 @@ async fn without_an_engine_a_person_is_asked_to_connect_one() {
 				.await
 				.unwrap()
 		};
-		let empty = status(outside).await;
 		assert_eq!(
-			empty,
+			status(outside).await,
 			Status {
 				ready: false,
-				bootstrap_required: true,
+				accepts_accounts: true,
 				tenant_kind: TenantKind::Personal,
-				available_engines: Vec::new(),
-				default_engine: None,
+				engine: None,
+				deployment_model: None,
+				tenant_model_id: None,
 			}
 		);
 		let answer = world.turn(outside, "Make me an Agent", []).await;
@@ -999,60 +1124,8 @@ async fn without_an_engine_a_person_is_asked_to_connect_one() {
 		let answer = world.turn(outside, "/model", []).await;
 		assert_eq!(answer.body, "There are no models yet.");
 
-		let owner = world.owner;
-		world
-			.repository
-			.transact_tenant(outside, world.tenant, |state, now| {
-				state.register_model(owner, "Local".into(), keyless_model(), None, now)
-			})
-			.await
-			.unwrap();
+		change(&world, outside, sign_in).await;
 		assert!(status(outside).await.ready);
-	})
-	.await;
-}
-
-/// An External Agent runs its own loop. Its tools, its record and its events are the same.
-#[tokio::test]
-async fn an_external_agent_answers_with_the_same_tools() {
-	let mut state = bare(TenantKind::Personal);
-	let signed_in = Subscription::ExternalAgent(Harness::ClaudeCode);
-	state.registry.subscriptions.insert(signed_in);
-	let mut world = World::of(state);
-	OutsideTx::test_root(async |outside| {
-		let status = world
-			.configurator()
-			.status(outside, world.tenant, world.owner)
-			.await
-			.unwrap();
-		assert!(
-			status.bootstrap_required,
-			"nothing here runs External Agents"
-		);
-
-		world.runs_agents = true;
-		let answer = world
-			.turn(
-				outside,
-				"Write a Skill",
-				[
-					uses([("skill_upsert", skill())]).in_chunks(["On ", "it."]),
-					says("Done.").in_chunks(["Done."]),
-				],
-			)
-			.await;
-		assert_eq!(answer.body, "On it.\n\nDone.");
-		succeeded(&answer);
-		assert_eq!(answer.diffs.len(), 1);
-		assert_eq!(
-			world.engine.calls.lock().unwrap()[0].payer,
-			TurnPayer::Subscription(signed_in)
-		);
-		let told = world.engine.asked.lock().unwrap()[0].instructions.clone();
-		assert!(
-			told.ends_with("The person says now:\nWrite a Skill"),
-			"{told}"
-		);
 	})
 	.await;
 }
@@ -1093,6 +1166,10 @@ async fn a_command_alone_is_answered_without_an_engine(#[case] prompt: &str, #[c
 #[case(
 	"/WORKSPACE\nfor the finance team",
 	Some("`workspace_create` or `workspace_update`")
+)]
+#[case(
+	"/plugin that converts units",
+	Some("`plugin_register_and_test`, after `plugin_files_write` for a new one")
 )]
 #[case("/etc/hosts is wrong", None)]
 #[case("add a model", None)]
@@ -1248,6 +1325,146 @@ async fn a_plugin_is_tested_first_and_enabled_by_a_call_of_its_own() {
 }
 
 #[tokio::test]
+async fn a_plugin_is_written_in_the_conversation_and_kept_once_it_passes() {
+	let world = World::of(shared());
+	let rows = || {
+		let rows = world.plugins.rows.lock().unwrap();
+		rows.values().cloned().collect::<Vec<_>>()
+	};
+	OutsideTx::test_root(async |outside| {
+		let session = world.open(outside).await;
+		let call = async |outside: &mut OutsideTx, tool: &'static str, arguments: Value| {
+			world
+				.engine
+				.plan([uses([(tool, arguments)]), says("Done.")]);
+			world.say(outside, session, "Go on").await.unwrap()
+		};
+		let write = async |outside: &mut OutsideTx, arguments: Value| {
+			call(outside, "plugin_files_write", arguments).await
+		};
+		let skill = |words: &str| {
+			json!({"path": "skills/docs/SKILL.md", "text": format!(
+				"---\nname: docs\ndescription: Search docs.\n---\n\n{words}\n"
+			)})
+		};
+		let manifest = |name: &str| {
+			json!({
+				"path": "plugin.json",
+				"text": json!({"$schema": PLUGIN_SCHEMA, "name": name}).to_string(),
+			})
+		};
+		let servers = json!({"path": "mcp.json", "text": json!({
+			"$schema": MCP_SCHEMA,
+			"mcpServers": {"docs": {
+				"type": "streamable-http", "url": "https://docs.example.com/mcp",
+			}},
+		}).to_string()});
+
+		// A part of a package is no reason to refuse it, and nothing to test yet.
+		let first = write(
+			outside,
+			json!({"plugin": "helper", "files": [skill("Call search."), servers]}),
+		)
+		.await;
+		assert_eq!(succeeded(&first)["problem"], "plugin.json is missing");
+		assert!(succeeded(&first)["source"].is_null());
+		let other = json!({"plugin": "helper", "files": [manifest("other")]});
+		let other = write(outside, other).await;
+		assert!(succeeded(&other)["source"].is_null());
+		let whole = json!({"plugin": "helper", "files": [manifest("helper")]});
+		let whole = write(outside, whole).await;
+		let source = succeeded(&whole)["source"].clone();
+		assert_eq!(source["kind"], "authored");
+		assert_eq!(succeeded(&whole)["skills"], json!(["docs"]));
+		assert_eq!(succeeded(&whole)["servers"], json!(["docs"]));
+
+		// What a person sees of a change is that file, before and after.
+		let change = json!({"plugin": "helper", "files": [skill("Call search twice.")]});
+		let changed = write(outside, change).await;
+		let newer = succeeded(&changed)["source"].clone();
+		assert_ne!(newer, source);
+		let fields: Vec<_> = changed.diffs[0].fields.iter().map(|it| &it.field).collect();
+		assert_eq!(fields, ["files.skills/docs/SKILL.md"]);
+
+		// Without a call nothing shows that the server works.
+		let trial = json!([{"server": "docs", "tool": "search", "arguments": {"q": "intro"}}]);
+		let test = |source: &Value, trial: &Value| json!({"source": source, "trial": trial});
+		let tool = "plugin_register_and_test";
+		let untried = call(outside, tool, test(&newer, &json!([]))).await;
+		assert_eq!(succeeded(&untried)["passed"], false);
+		assert!(rows().is_empty());
+		let passed = call(outside, tool, test(&newer, &trial)).await;
+		assert_eq!(succeeded(&passed)["passed"], true, "{passed:?}");
+		let kept = rows();
+		assert_eq!(kept.len(), 1);
+		assert_eq!(json!(kept[0].package.source), newer);
+		assert!(!kept[0].enabled && kept[0].last_check.is_some());
+		// The same files are the same copy. An earlier source is still what it was.
+		call(outside, tool, test(&newer, &trial)).await;
+		assert_eq!(rows().len(), 1);
+		let earlier = call(outside, tool, test(&source, &trial)).await;
+		assert_eq!(succeeded(&earlier)["passed"], true);
+		assert_eq!(rows().len(), 2);
+
+		// Another conversation has no part in the draft, but can begin with the copy.
+		let stranger = world
+			.tool(
+				outside,
+				tool,
+				test(
+					&json!({
+						"kind": "authored", "digest": format!("sha256:{}", "a".repeat(64)),
+					}),
+					&trial,
+				),
+			)
+			.await;
+		assert!(failed(&stranger).contains("No draft"));
+		let found = json!({"kind": "plugins", "name": "helper"});
+		let found = world.tool(outside, "registry_list", found).await;
+		let paths: Vec<_> = succeeded(&found)["item"]["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|file| file["path"].clone())
+			.collect();
+		assert_eq!(paths, ["mcp.json", "plugin.json", "skills/docs/SKILL.md"]);
+		let id = succeeded(&passed)["id"].clone();
+		let again = json!({
+			"plugin": "helper", "start_from": id, "remove": ["mcp.json"],
+		});
+		let again = world.tool(outside, "plugin_files_write", again).await;
+		assert_eq!(succeeded(&again)["servers"], json!([]));
+		assert_eq!(succeeded(&again)["skills"], json!(["docs"]));
+	})
+	.await;
+}
+
+#[rstest]
+#[case::outside_the_package(json!({"path": "../plugin.json", "text": "{}"}))]
+#[case::too_long(json!({"path": "a.txt", "text": "a".repeat(64 * 1024 + 1)}))]
+#[tokio::test]
+async fn a_file_that_no_plugin_can_have_does_not_spoil_the_draft(#[case] file: Value) {
+	let world = World::of(shared());
+	OutsideTx::test_root(async |outside| {
+		let session = world.open(outside).await;
+		let write = async |outside: &mut OutsideTx, file: Value| {
+			let arguments = json!({"plugin": "helper", "files": [file]});
+			let replies = [uses([("plugin_files_write", arguments)]), says("Done.")];
+			world.engine.plan(replies);
+			world.say(outside, session, "Go on").await.unwrap()
+		};
+		assert!(!failed(&write(outside, file).await).is_empty());
+		let answer = write(outside, json!({"path": "README.md", "text": "Hello"})).await;
+		assert_eq!(
+			succeeded(&answer)["files"],
+			json!([{"path": "README.md", "size_bytes": 5}])
+		);
+	})
+	.await;
+}
+
+#[tokio::test]
 async fn workspaces_change_only_where_a_call_says_so() {
 	let mut state = shared();
 	let person = add_member(&mut state, TenantRole::Member);
@@ -1339,9 +1556,8 @@ async fn an_invitation_is_prepared_and_not_made() {
 			uses([("tenant_invite_prepare", admin)]),
 			says("Ask the Owner."),
 		]);
-		let prompt = NewPrompt {
+		let prompt = NewPrompt::Prompt {
 			prompt: "Invite an administrator".into(),
-			selected_engine: None,
 		};
 		let answer = world
 			.configurator()

@@ -600,6 +600,72 @@ fn the_provider_names_its_grant(
 	}
 }
 
+fn direct_model(provider: &str, extra: serde_json::Value) -> ModelConfig {
+	let entry = Provider::parse(provider).unwrap();
+	let mut value = json!({
+		"provider": provider,
+		"model_id": "fixture",
+		"endpoint": entry.base_url(),
+		"provider_credential": provider,
+		"context_window": 32768,
+		"provider_max_output_tokens": 1024,
+		"modalities": ["text"],
+		"cost": {},
+	});
+	for (key, field) in extra.as_object().unwrap() {
+		value[key] = field.clone();
+	}
+	serde_json::from_value(value).unwrap()
+}
+
+#[rstest::rstest]
+#[case("anthropic", CacheResolution::Off, false)]
+#[case("google", CacheResolution::ProviderAutomatic, false)]
+#[case("openai", CacheResolution::ProviderAutomatic, true)]
+fn a_direct_model_is_called_as_its_maker_wants(
+	#[case] provider: &str,
+	#[case] unmarked: CacheResolution,
+	#[case] responses: bool,
+) {
+	let model = direct_model(provider, json!({}));
+	model.validate_provider_grant().unwrap();
+	model.validate_direct_usage().unwrap();
+	assert_eq!(model.direct_provider().unwrap().id(), provider);
+	assert_eq!(model.metric_family(), provider);
+	assert_eq!(model.model_family().unwrap().0, provider);
+	assert_eq!(
+		crate::provider::InputFormat::for_model(&model) == crate::provider::InputFormat::Responses,
+		responses
+	);
+	// Anthropic caches what Aidash marks; the others cache by themselves.
+	assert_eq!(model.accepts_cache_breakpoints(), provider == "anthropic");
+	assert_eq!(model.supports_extended_cache_ttl(), provider == "anthropic");
+	let plain = direct_model(provider, json!({"cache_mode": "none"}));
+	assert!(!plain.accepts_cache_breakpoints());
+	assert_eq!(plain.resolve_prompt_cache(None), unmarked);
+
+	let mut keyless = model.clone();
+	keyless.provider_credential = None;
+	assert!(keyless.direct_provider().is_none());
+	assert!(
+		keyless
+			.validate_provider_grant()
+			.unwrap_err()
+			.to_string()
+			.contains("requires provider_credential")
+	);
+	for refused in [
+		json!({"streaming": false}),
+		json!({"modalities": ["text", "image"]}),
+	] {
+		assert!(
+			direct_model(provider, refused)
+				.validate_direct_usage()
+				.is_err()
+		);
+	}
+}
+
 #[test]
 fn keyless_routes_never_take_cache_breakpoints() {
 	assert!(grant_model("openrouter", true, Some("explicit")).accepts_cache_breakpoints());

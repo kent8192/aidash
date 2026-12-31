@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { selfHostedPlanConnections } from "@slots/plan-connections";
+import { useHarnesses } from "../agents/use-harnesses";
 import { keepOnly, queries } from "../api/queries";
 import type { Task, TenantSummary, Workspace } from "../api/types";
 import { Alert, Dot, Loading } from "../components/patterns";
@@ -117,6 +118,7 @@ function Results({ text, close }: { text: string; close: () => void }) {
   const { tenant, tenants, workspace, administers } = useTenant();
   const { places } = usePlaces();
   const { screens, several } = useScreens();
+  const harnesses = useHarnesses();
   const typed = text.trim() !== "";
   const finds = matcher(text);
 
@@ -158,7 +160,11 @@ function Results({ text, close }: { text: string; close: () => void }) {
       .flatMap(({ data }) => data ?? []);
     if (usesPersonalSignIn(place.kind))
       entries.push(
-        ...personalEntries([], selfHostedPlanConnections ? null : undefined),
+        ...personalEntries(
+          [],
+          harnesses,
+          selfHostedPlanConnections ? null : undefined,
+        ),
       );
     return typed
       ? findEntries(entries, text).map((entry) => ({ entry, place }))

@@ -191,8 +191,10 @@ pub fn begin(
 	let state = SecretString::from(random_secret());
 	let nonce = SecretString::from(random_secret());
 	let verifier = SecretString::from(random_secret());
-	let mut url = url::Url::parse(Provider::Chatgpt.authorization_url())
-		.map_err(|_| Error::Invalid("invalid Sign in with ChatGPT URL".into()))?;
+	let mut url = Provider::Chatgpt
+		.authorization_url()
+		.and_then(|url| url::Url::parse(url).ok())
+		.ok_or_else(|| Error::Invalid("invalid Sign in with ChatGPT URL".into()))?;
 	{
 		let mut query = url.query_pairs_mut();
 		query

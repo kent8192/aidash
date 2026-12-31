@@ -1,147 +1,108 @@
 use super::*;
-use crate::bootstrap::Build;
-use aidash_domain::{RunAuthority, WorkspaceId, ids::ExecutionGeneration};
+use crate::{database::test_root, testing::workspace};
+use aidash_application::ports::TenantRepository;
 use rstest::rstest;
-use serde_json::{Value, json};
+use secrecy::ExposeSecret;
 
-const OPENROUTER: &str = "https://openrouter.ai/api/v1";
+const KEY: &str = "operator-key-4f9a";
 
-fn settings() -> Value {
-	json!({
-		"label": "Aidash",
-		"definition": {
-			"provider": "openrouter",
-			"provider_credential": "openrouter",
-			"model_id": "vendor/model",
-			"endpoint": OPENROUTER,
-			"modalities": ["text"],
-			"context_window": 128_000,
-			"provider_max_output_tokens": 16_384,
-			"cost": {},
-		},
-	})
-}
-
-fn read(settings: &Value, key: Option<&str>) -> Result<Option<DeploymentModel>> {
-	parse(Some(settings.to_string()), key.map(Into::into))
-}
-
-fn source(provider: &str) -> Source {
-	Source::Tenant {
-		provider: provider.into(),
-	}
-}
-
-#[test]
-fn without_settings_the_deployment_gives_no_model() {
-	assert!(parse(None, None).unwrap().is_none());
+fn command(line: &str) -> Result<Command> {
+	let args: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+	Command::parse(&args)
 }
 
 #[tokio::test]
-async fn the_key_goes_to_the_provider_of_the_model_and_nowhere_else() {
-	let DeploymentModel { model, access } =
-		read(&settings(), Some("operator-key\n")).unwrap().unwrap();
-	assert_eq!(model.label, "Aidash");
-	assert_eq!(model.definition.model_id, "vendor/model");
-	let turn = Context::default();
-	let in_a_workspace = Context {
-		workspace_id: Some(WorkspaceId::new(Uuid::new_v4())),
-		..Context::default()
-	};
-	let of_a_run = Context {
-		run: Some(RunAuthority {
-			workspace_id: WorkspaceId::new(Uuid::new_v4()),
-			task_id: Uuid::new_v4().into(),
-			run_id: Uuid::new_v4().into(),
-			generation: ExecutionGeneration::try_from(1_i64).unwrap(),
-		}),
-		..Context::default()
-	};
-	let with_a_connection = Context {
-		provider_credential_id: Some(Uuid::new_v4()),
-		..Context::default()
-	};
-	OutsideTx::test_root(async |outside| {
-		let own = source("openrouter");
-		access
-			.check(outside, &turn, OPENROUTER, &own)
-			.await
-			.unwrap();
-		let lent = access
-			.resolve(outside, &turn, OPENROUTER, &own)
-			.await
-			.unwrap();
-		assert_eq!(lent.endpoint, OPENROUTER);
-		assert_eq!(lent.bearer.expose_secret(), "operator-key");
-		for (context, endpoint, source) in [
-			(&turn, "https://example.com/api/v1", &own),
-			(&turn, OPENROUTER, &source("chatgpt")),
-			(&turn, OPENROUTER, &Source::Keyless),
-			(&in_a_workspace, OPENROUTER, &own),
-			(&of_a_run, OPENROUTER, &own),
-			(&with_a_connection, OPENROUTER, &own),
-		] {
-			assert!(
-				access
-					.check(outside, context, endpoint, source)
-					.await
-					.is_err()
-			);
-			assert!(
-				access
-					.resolve(outside, context, endpoint, source)
-					.await
-					.is_err()
-			);
-		}
+async fn a_lent_model_is_set_replaced_and_taken_back_while_the_server_runs() {
+	// Arrange
+	let (_db, mut store, ws, _) = workspace().await;
+	test_root(async |outside| crate::identity::configure_test(&mut store, outside).await)
+		.await
+		.unwrap();
+	let tenant: TenantId = test_root(async |outside| {
+		let scope = store.scope(outside, ws).await.unwrap();
+		scope.tenant().unwrap().into()
 	})
 	.await;
+	let run = async |line: String, key: &str| {
+		let command = command(&line)?;
+		test_root(async |outside| command.run(&store, outside, key.as_bytes()).await).await
+	};
+	let set = |provider: &str, model: &str| {
+		format!("set --tenant {tenant} --label Aidash --provider {provider} --model {model}")
+	};
+	let key_for = async |endpoint: &str| {
+		test_root(async |outside| store.lent_key(outside, tenant, endpoint).await).await
+	};
+	let (anthropic, openai) = ("https://api.anthropic.com/v1", "https://api.openai.com/v1");
+
+	// Act + Assert
+	let told = run(set("anthropic", "claude-opus-5-6"), &format!("{KEY}\n"))
+		.await
+		.unwrap();
+	assert!(
+		told.contains("claude-opus-5-6") && !told.contains(KEY),
+		"{told}"
+	);
+	assert_eq!(key_for(anthropic).await.unwrap().expose_secret(), KEY);
+	assert!(key_for(openai).await.is_err());
+
+	// A key goes to the provider that it was given for, also right after a change.
+	run(set("openai", "gpt-6.3-astra"), "another-key")
+		.await
+		.unwrap();
+	assert!(key_for(anthropic).await.is_err());
+	assert_eq!(
+		key_for(openai).await.unwrap().expose_secret(),
+		"another-key"
+	);
+	let seen = test_root(async |outside| {
+		store
+			.transact_tenant(outside, tenant, |state, _| {
+				Ok(state.registry.operator.clone())
+			})
+			.await
+			.unwrap()
+	})
+	.await;
+	assert_eq!(seen.deployment.unwrap().slug, "gpt-6.3-astra");
+
+	let told = run(format!("clear --tenant {tenant}"), "").await.unwrap();
+	assert!(told.contains("lends no model"), "{told}");
+	assert!(key_for(openai).await.is_err());
 }
 
 #[rstest]
-#[case::no_key("/label", json!("Aidash"), None, "go together")]
-#[case::empty_key("/label", json!("Aidash"), Some(" "), "go together")]
-#[case::label("/label", json!(" "), Some("key"), "needs a label")]
-#[case::keyless(
-	"/definition/provider_credential",
-	Value::Null,
-	Some("key"),
-	"provider_credential"
-)]
-#[case::other_host("/definition/endpoint", json!("https://example.com/v1"), Some("key"), "")]
-fn wrong_settings_refuse_to_start(
-	#[case] pointer: &str,
-	#[case] value: Value,
-	#[case] key: Option<&str>,
-	#[case] refusal: &str,
+#[case::no_key("anthropic", "claude-opus-5-6", "")]
+#[case::two_lines("anthropic", "claude-opus-5-6", "one\ntwo")]
+#[case::unknown_provider("mistral", "large", KEY)]
+#[case::a_plan_has_no_key("chatgpt", "gpt-6.3-astra", KEY)]
+#[tokio::test]
+async fn a_wrong_setting_changes_nothing(
+	#[case] provider: &str,
+	#[case] model: &str,
+	#[case] key: &str,
 ) {
-	let mut settings = settings();
-	*settings.pointer_mut(pointer).unwrap() = value;
-	let error = read(&settings, key).err().unwrap().to_string();
-	assert!(error.contains(refusal), "{error}");
-	assert!(!error.contains("operator-key"));
+	let (_db, store, ws, _) = workspace().await;
+	let tenant: TenantId = test_root(async |outside| {
+		let scope = store.scope(outside, ws).await.unwrap();
+		scope.tenant().unwrap().into()
+	})
+	.await;
+	let line =
+		format!("set --tenant {tenant} --label Aidash --provider {provider} --model {model}");
+	let command = command(&line).unwrap();
+	let error = test_root(async |outside| command.run(&store, outside, key.as_bytes()).await)
+		.await
+		.unwrap_err()
+		.to_string();
+	assert!(!error.contains(KEY), "{error}");
+	let lent = test_root(async |outside| store.lent_model(outside, tenant).await).await;
+	assert_eq!(lent.unwrap(), None);
 }
 
-/// The settings are those of a process, so this test runs itself again in one of its own.
 #[test]
-fn the_community_build_reads_the_model_of_the_deployment() {
-	const CHILD: &str = "AIDASH_TEST_CONFIGURATOR_MODEL_CHILD";
-	if env::var_os(CHILD).is_some() {
-		let lent = Build::COMMUNITY.extension.configurator_model().unwrap();
-		assert_eq!(lent.unwrap().model.label, "Aidash");
-		return;
-	}
-	let name = "bootstrap::configurator_model::tests::the_community_build_reads_the_model_of_the_deployment";
-	let child = std::process::Command::new(env::current_exe().unwrap())
-		.args(["--exact", name])
-		.env(CHILD, "1")
-		.env(MODEL, settings().to_string())
-		.env(KEY, "operator-key")
-		.output()
-		.unwrap();
-	let told = String::from_utf8_lossy(&child.stdout);
-	assert!(
-		child.status.success() && told.contains("1 passed"),
-		"{told}"
-	);
+fn a_key_is_no_argument() {
+	let tenant = uuid::Uuid::nil();
+	let line = format!("set --tenant {tenant} --label A --provider openai --model m --key {KEY}");
+	assert!(command(&line).is_err());
 }

@@ -14,6 +14,7 @@ import {
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import type { Workspace } from "../api/types";
+import { ConfiguratorModelSection } from "../configurator/model-setting";
 import { shellCopy } from "../shell/copy";
 import { WorkspaceIcon } from "../shell/place-switcher";
 import { Field, useCopy } from "../ui";
@@ -56,6 +57,7 @@ export function SettingsPage() {
         {several && administers && <TenantNameForm key={tenant.label} />}
         {tenant.kind === "shared" && <MembersSection />}
         <WorkspacesSection alone={!several} />
+        {administers && <ConfiguratorModelSection />}
         {assignsRoles(tenant) && <DeleteSection />}
       </MainColumn>
     </>

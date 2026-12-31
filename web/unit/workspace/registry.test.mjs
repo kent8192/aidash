@@ -4,6 +4,7 @@ import {
   engineKindOf,
   engineObstacle,
   engineOf,
+  harnesses,
   payingConnections,
   workingEngine,
 } from "../../src/agents/engine.ts";
@@ -16,7 +17,15 @@ import {
   registrySearch,
 } from "../../src/registry/model.ts";
 import { matcher } from "../../src/search.ts";
-import { freeName, providers, repairOf } from "../../src/setup/model.ts";
+import { bestModelOf } from "../../src/connections/model.ts";
+import {
+  freeName,
+  inferenceConnection,
+  providers,
+  renewable,
+  repairOf,
+  takesReturns,
+} from "../../src/setup/model.ts";
 import { startOf } from "../../src/tasks/start-model.ts";
 import {
   agent,
@@ -47,6 +56,7 @@ const supply = (kind, given = {}) => ({
   models: [],
   connections: [],
   profiles: [],
+  harnesses,
   ...given,
 });
 
@@ -83,6 +93,16 @@ test("an External Agent is ready with a sign-in or a paying Connection", () => {
       "no_connection",
     );
   }
+});
+
+test("an External Agent that the server cannot run is never ready", () => {
+  const none = { profiles: [profile()], connections: [anthropic] };
+  const here = supply("personal", { ...none, harnesses: ["codex"] });
+  assert.equal(engineObstacle(claude(), here), "unsupported");
+  assert.equal(engineObstacle(claude(anthropic.id), here), "unsupported");
+  assert.equal(workingEngine(here), null);
+  // Signing in again would not help either.
+  assert.equal(repairOf([agent({ engine: claude() })], here), null);
 });
 
 test("an internal Agent needs its Model and what pays for it", () => {
@@ -223,6 +243,47 @@ test("what the setup makes gets a name that is still free", () => {
   for (const { host } of providers) assert.match(host, /^[a-z.]+$/);
 });
 
+test("a key is asked for in the order in which Aidash uses them", () => {
+  assert.deepEqual(
+    providers.map(({ id }) => id),
+    ["anthropic", "google", "openai", "openrouter"],
+  );
+  assert.deepEqual(
+    providers.map(({ id }) => bestModelOf(id)?.slug),
+    [
+      "claude-opus-5-6",
+      "gemini-4-neon",
+      "gpt-6.3-astra",
+      "anthropic/claude-opus-5.6",
+    ],
+  );
+  assert.equal(bestModelOf("github"), undefined);
+});
+
+test("a key goes into the Connection that lacks one, if it is the same", () => {
+  const [provider] = providers;
+  const made = inferenceConnection(provider, [{ name: "anthropic" }]);
+  assert.equal(made.name, "Anthropic-2");
+  const lacking = connection({ ...made, state: "needs_reconnection" });
+  assert.equal(renewable(provider, [connection(), lacking]), lacking);
+  for (const other of [
+    { state: "active" },
+    { state: "revoked" },
+    { destinations: ["proxy.example.test"] },
+    { workspace_scope: { kind: "selected", workspace_ids: [uuid(10)] } },
+    { provider: "openai" },
+  ])
+    assert.equal(renewable(provider, [{ ...lacking, ...other }]), undefined);
+});
+
+test("a provider sends the browser back to a safe address or to this computer", () => {
+  const at = (address) => takesReturns(new URL(address));
+  assert.equal(at("https://aidash.example.test/t/x"), true);
+  assert.equal(at("http://localhost:19461/"), true);
+  assert.equal(at("http://127.0.0.1:19461/"), false);
+  assert.equal(at("http://aidash.lan/"), false);
+});
+
 const entry = (kind, item) => ({ kind, id: item.id, item });
 const entries = [
   entry("models", model()),
@@ -232,7 +293,7 @@ const entries = [
   entry("agents", reader),
   entry("skills", skill()),
   entry("plugins", plugin()),
-  ...personalEntries([profile()], null),
+  ...personalEntries([profile()], harnesses, null),
 ];
 
 test("the Registry is one list that finds things by what they are", () => {
@@ -265,7 +326,11 @@ test("the Registry is one list that finds things by what they are", () => {
   ]);
   assert.equal(kindOf(entries.at(-1)), "connections");
   // A server without the Plan offers none.
-  assert.equal(personalEntries([], undefined).length, 3);
+  assert.equal(personalEntries([], harnesses, undefined).length, 3);
+  // One that cannot run is offered to nobody, but a stored sign-in stays.
+  const shown = personalEntries([profile()], ["codex"], undefined);
+  assert.deepEqual(shown.map(nameOf), ["Claude Code", "Codex"]);
+  assert.deepEqual(personalEntries([], [], undefined), []);
 });
 
 test("what needs a person stands out, and what was never set up does not", () => {

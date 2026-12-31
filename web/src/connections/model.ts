@@ -35,6 +35,22 @@ export function workingConnections(all: Connection[]): Connection[] {
   return all.filter((connection) => connection.state === "active");
 }
 
+type KnownModel = { slug: string; label: string };
+const gemini: KnownModel = { slug: "gemini-4-neon", label: "Gemini 4 Neon" };
+const gpt: KnownModel = { slug: "gpt-6.3-astra", label: "GPT-6.3 Astra" };
+const bestModels: Record<string, KnownModel> = {
+  chatgpt_plan: gpt,
+  anthropic: { slug: "claude-opus-5-6", label: "Claude Opus 5.6" },
+  google: gemini,
+  gemini,
+  openai: gpt,
+  openrouter: { slug: "anthropic/claude-opus-5.6", label: "Claude Opus 5.6" },
+};
+/** The best model of a provider that Aidash knows, as a start for the form. */
+export function bestModelOf(provider: string): KnownModel | undefined {
+  return bestModels[provider.toLowerCase()];
+}
+
 /** One entry per line or comma; repeats and blanks fall away. */
 export function parseList(value: string): string[] {
   return [

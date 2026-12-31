@@ -329,7 +329,12 @@ test("an administrator adds a Model that a Connection pays for", async ({
   await page.goto(at("models"));
   await page.getByRole("button", { name: "Add Model" }).click();
   const form = dialog(page, "Add Model");
+  // The form starts with the best model that Aidash knows at a provider.
+  const slug = form.getByLabel("Model ID");
+  await form.getByLabel("Billing Connection").selectOption("openrouter");
+  await expect(slug).toHaveValue("anthropic/claude-opus-5.6");
   await form.getByLabel("Billing Connection").selectOption("GitHub");
+  await expect(slug).toHaveValue("");
   await form.getByLabel("Model ID").fill("openai/gpt-7");
   await form.getByLabel("Display name", { exact: true }).fill("GPT-7");
   await form.getByRole("button", { name: "Add Model" }).click();

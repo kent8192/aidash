@@ -204,7 +204,7 @@ impl New {
 			return Err(Error::Invalid("Invalid Connection".into()));
 		}
 		let destinations = normalize(&self.destinations)?;
-		if let Ok(provider) = Provider::parse(&self.provider) {
+		if let Some(provider) = Provider::authorized(&self.provider) {
 			let endpoint = domain::endpoint_host(provider.require_credential()?.base_url())?;
 			if self.credential.is_some()
 				|| self.secret.is_some()
@@ -477,7 +477,7 @@ impl Managed {
 	) -> Result<Reply> {
 		let given: GivenSecret = serde_json::from_slice(&req.body)?;
 		let mut row = self.current(outside, person, tenant, id).await?;
-		if Provider::parse(&row.provider).is_ok() {
+		if Provider::authorized(&row.provider).is_some() {
 			return Err(provider_needs_authorization());
 		}
 		let inline = self.manager.secret_resource(row.id);

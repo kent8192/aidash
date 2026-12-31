@@ -403,6 +403,7 @@ fn reviewed_wait_paths_increase_strictly() {
 			TenantModels,
 			TenantSkills,
 			TenantScriptTools,
+			ConfiguratorModels,
 			TenantAgents,
 			TenantPlugins,
 			ConfiguratorMessages,

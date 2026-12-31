@@ -10,13 +10,14 @@ use app::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-fn token() -> Result<SecretString> {
+pub(super) fn token() -> Result<SecretString> {
 	let mut bytes = [0u8; 32];
 	getrandom::fill(&mut bytes).map_err(|_| Error::Internal("Cannot create OAuth state".into()))?;
 	Ok(URL_SAFE_NO_PAD.encode(bytes).into())
 }
 
-fn redirect(store: &Store) -> Result<Url> {
+/// Where the page of a provider sends the browser back to.
+pub(super) fn redirect(store: &Store) -> Result<Url> {
 	let mut url = store
 		.identity
 		.login
@@ -28,13 +29,50 @@ fn redirect(store: &Store) -> Result<Url> {
 	Ok(url)
 }
 
+/// A sign-in that waits for its browser to come back. It has the PKCE verifier, so it is kept only
+/// inside a sealed version.
 #[derive(serde::Serialize, Deserialize)]
-struct Attempt {
+pub(super) struct Attempt {
 	state: [u8; 32],
 	browser: [u8; 32],
 	verifier: String,
 	redirect: String,
 	expires: DateTime<Utc>,
+}
+
+impl Attempt {
+	pub(super) fn new(
+		state: &SecretString,
+		browser: &SecretString,
+		verifier: &SecretString,
+		redirect: &Url,
+		minutes: i64,
+	) -> Self {
+		Self {
+			state: token_hash(state),
+			browser: token_hash(browser),
+			verifier: verifier.expose_secret().into(),
+			redirect: redirect.as_str().into(),
+			expires: Utc::now() + Duration::minutes(minutes),
+		}
+	}
+
+	/// The verifier, for the browser that began and only in time.
+	pub(super) fn verifier(
+		self,
+		state: &str,
+		browser: &SecretString,
+		redirect: &Url,
+	) -> Result<SecretString> {
+		if self.browser != token_hash(browser)
+			|| self.state != token_hash(&state.to_owned().into())
+			|| self.redirect != redirect.as_str()
+			|| self.expires <= Utc::now()
+		{
+			return Err(Error::Unauthorized);
+		}
+		Ok(self.verifier.into())
+	}
 }
 
 // This projection is stored only in an encrypted version. In particular,
@@ -272,13 +310,13 @@ pub(super) async fn begin(
 		scopes: vec![],
 		access: None,
 		refresh: None,
-		attempt: Some(Attempt {
-			state: token_hash(&state),
-			browser: token_hash(&browser),
-			verifier: verifier.expose_secret().into(),
-			redirect: redirect.into(),
-			expires: Utc::now() + Duration::minutes(app::oauth_connections::LIFETIME_MINUTES),
-		}),
+		attempt: Some(Attempt::new(
+			&state,
+			&browser,
+			&verifier,
+			&redirect,
+			app::oauth_connections::LIFETIME_MINUTES,
+		)),
 	};
 	let id = connection.id();
 	let mut created = store
@@ -299,7 +337,7 @@ pub(super) async fn begin(
 	Reply::json(created)
 }
 
-pub(in crate::identity) async fn callback(
+pub(super) async fn callback(
 	store: &Store,
 	outside: &mut OutsideTx,
 	person: IdentityId,
@@ -307,15 +345,12 @@ pub(in crate::identity) async fn callback(
 	provider: &dyn OAuthTokens,
 ) -> Result<()> {
 	let browser = login::cookie(req, "aidash-session")?;
-	let state = req.query.get("state").ok_or(Error::Unauthorized)?;
-	let mut parts = state.split('.');
-	let tenant: TenantId = parts.next().ok_or(Error::Unauthorized)?.parse()?;
-	let id: ConnectionId = parts.next().ok_or(Error::Unauthorized)?.parse()?;
-	let code = req
-		.query
-		.get("code")
-		.filter(|v| !v.is_empty())
-		.ok_or(Error::Unauthorized)?;
+	let Answer {
+		state,
+		tenant,
+		id,
+		code,
+	} = Answer::of(req)?;
 	let redirect = redirect(store)?;
 	let (grant, verifier, revision) = store
 		.in_tenant(outside, tenant, async |tx| {
@@ -326,12 +361,8 @@ pub(in crate::identity) async fn callback(
 			}
 			let mut grant = Grant::read(store, tx, &row).await?;
 			let proof = grant.attempt.take().ok_or(Error::Unauthorized)?;
-			if proof.browser != token_hash(&browser)
-				|| proof.state != token_hash(&state.clone().into())
-				|| proof.redirect != redirect.as_str()
-				|| proof.expires <= Utc::now()
-				|| req.query.get("iss").is_some_and(|iss| iss != &grant.issuer)
-			{
+			let verifier = proof.verifier(state, &browser, &redirect)?;
+			if req.query.get("iss").is_some_and(|iss| iss != &grant.issuer) {
 				return Err(Error::Unauthorized);
 			}
 			// Spend before dispatch. A lost response cannot replay the code.
@@ -339,7 +370,7 @@ pub(in crate::identity) async fn callback(
 			row.revision += 1;
 			row.updated_at = Utc::now();
 			row.put(tx).await?;
-			Ok((grant, SecretString::from(proof.verifier), row.revision))
+			Ok((grant, verifier, row.revision))
 		})
 		.await?;
 	let server = grant.server()?;

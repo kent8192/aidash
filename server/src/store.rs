@@ -1,5 +1,6 @@
 //! Transactions serialize on the Tenant's row, then on the Workspace, before they lock Tasks.
 mod configurator;
+pub(crate) use configurator::lent_key_name;
 mod demand;
 mod directory;
 pub(crate) mod registry;

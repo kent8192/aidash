@@ -88,10 +88,7 @@ const edit = {
   idempotency_key: "k",
 };
 const invocation = { version: "1", input: null, idempotency_key: "k" };
-const prompt = {
-  prompt: "/agent a critic",
-  selected_engine: { kind: "internal_model", model_id: "m" },
-};
+const prompt = { prompt: "/agent a critic" };
 const callback = { callback_url: "http://localhost:1455/callback?code=x" };
 const t = "/api/tenants/t";
 const w = "/api/workspaces/w";
@@ -193,6 +190,11 @@ const calls = [
   ["scripts.remove", ["t", "s"], `DELETE ${t}/scripts/s`],
   ["scripts.invoke", ["w", "s", invocation], `POST ${w}/scripts/s/invoke`],
   ["configurator.status", ["t"], `GET ${t}/configurator/status`],
+  [
+    "configurator.chooseModel",
+    ["t", { model_id: "m" }],
+    `PUT ${t}/configurator/model`,
+  ],
   ["configurator.sessions", ["t"], `GET ${sessions}`],
   ["configurator.start", ["t", { title: "Lab" }], `POST ${sessions}`],
   ["configurator.session", ["t", "s"], `GET ${sessions}/s`],

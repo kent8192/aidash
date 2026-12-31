@@ -62,8 +62,11 @@ export type EngineSupply = {
   models: Model[];
   connections: Connection[];
   profiles: ExternalAgentProfile[];
+  /** The External Agents that this deployment can run at all. */
+  harnesses: readonly AgentHarness[];
 };
 export type EngineObstacle =
+  | "unsupported"
   | "no_model"
   | "no_connection"
   | "connection_inactive"
@@ -82,6 +85,11 @@ export function engineObstacle(
   engine: AgentEngine,
   supply: EngineSupply,
 ): EngineObstacle | null {
+  if (
+    engine.kind === "external_acp" &&
+    !supply.harnesses.includes(engine.harness)
+  )
+    return "unsupported";
   if (
     engine.kind === "internal_model" &&
     !usableModels(supply.kind, supply.models).some(

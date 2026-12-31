@@ -15,7 +15,7 @@ import { useTenantPeople } from "../people";
 import { useTenant } from "../tenants/context";
 import { JsonView, useCopy, useI18n } from "../ui";
 import { useNow } from "../use-now";
-import { ActionCard } from "./cards";
+import { ActionCard, type Approval } from "./cards";
 import { ChangeView } from "./change-view";
 import { configuratorCopy } from "./copy";
 import { changesByCall, mainArgument, resultLine } from "./model";
@@ -24,25 +24,32 @@ import type { ConfiguratorSessionState } from "./use-session";
 
 /** Everything said and done in a session, oldest first, as one stream. */
 export function Transcript({
-  state: { messages, live, unsent, since, failure, send },
+  state: { messages, live, unsent, since, failure, send, approve, approved },
 }: {
   state: ConfiguratorSessionState;
 }) {
   const copy = useCopy(configuratorCopy);
+  const idle = since === null;
+  // Only the newest message can still ask for a payer.
+  const open = idle && !live ? messages.at(-1)?.id : undefined;
   return (
     <>
       {messages.map((message) => (
         <MessageView
           key={message.id}
           message={message}
-          reply={since === null ? send : undefined}
+          reply={idle ? send : undefined}
+          approved={approved}
+          approve={message.id === open ? approve : undefined}
         />
       ))}
       {unsent !== null && <PromptView body={unsent} />}
       {live && (
         <MessageView
           message={live.message}
-          reply={since === null ? send : undefined}
+          reply={idle ? send : undefined}
+          approved={approved}
+          approve={idle && live.complete ? approve : undefined}
           growing={!live.complete && since !== null}
         />
       )}
@@ -106,13 +113,14 @@ const MessageView = memo(function MessageView({
   message,
   reply,
   growing = false,
+  ...approval
 }: {
   message: ShownMessage;
   /** Sends a prompt; missing while a turn runs. */
   reply?: (prompt: string) => void;
   /** Whether more of it is on its way. */
   growing?: boolean;
-}) {
+} & Approval) {
   const copy = useCopy(configuratorCopy);
   const { identity } = useTenant();
   const people = useTenantPeople();
@@ -170,7 +178,7 @@ const MessageView = memo(function MessageView({
       )}
       {message.action_cards.map((card, index) => (
         <Row key={index} glyph={null}>
-          <ActionCard card={card} reply={reply} />
+          <ActionCard card={card} reply={reply} {...approval} />
         </Row>
       ))}
     </article>

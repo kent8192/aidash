@@ -17,6 +17,7 @@ function configured(world: World): Api.ConfiguratorSessionDetail {
   const session = data.configuratorSession({ updated_at: minutes(-100) });
   const said = {
     session_id: session.id,
+    engine: null,
     tool_calls: [],
     diffs: [],
     action_cards: [],
@@ -40,7 +41,8 @@ function configured(world: World): Api.ConfiguratorSessionDetail {
         id: uuid(1411),
         sequence: 2,
         author_kind: "configurator",
-        author_id: null,
+        author_id: data.owner,
+        engine: { label: "Claude Opus 5.6", payer: "openrouter" },
         body: "I added the Skill **cite-sources** and gave it to Reader.",
         tool_calls: [
           {

@@ -41,6 +41,7 @@ export const agentCopy = localized<{
   engineBody: string;
   internalBody: string;
   externalBody: (vendor: string) => string;
+  unsupported: (name: string) => string;
   choose: string;
   noModel: string;
   toConnections: string;
@@ -97,6 +98,7 @@ export const agentCopy = localized<{
     without: "Excluded tools",
     unknown: "Unavailable",
     obstacles: {
+      unsupported: "Not available on this server",
       no_model: "Model removed",
       no_connection: "Connection required",
       connection_inactive: "Connection inactive",
@@ -121,6 +123,8 @@ export const agentCopy = localized<{
       "Select the runtime that drives reasoning. Capabilities, permissions, and coordination behave identically across engines.",
     internalBody: "Run an internal Tenant Model managed by Aidash",
     externalBody: (vendor) => `Connect ${vendor}'s External Agent via ACP`,
+    unsupported: (name) =>
+      `This server can't run ${name}. Pick another engine to make this Agent work.`,
     choose: "Select…",
     noModel: "Register at least one internal Model before creating this Agent.",
     toConnections: "Go to Connections & Models",
@@ -185,6 +189,7 @@ export const agentCopy = localized<{
     without: "無効化したツール",
     unknown: "利用不可",
     obstacles: {
+      unsupported: "このサーバーでは使用不可",
       no_model: "モデルが削除済み",
       no_connection: "接続が未設定",
       connection_inactive: "接続が無効",
@@ -209,6 +214,8 @@ export const agentCopy = localized<{
       "推論を行う実行基盤を選びます。ツール権限や協調ルールはどのエンジンでも共通です。",
     internalBody: "このテナントの内部モデルを Aidash 上で実行",
     externalBody: (vendor) => `${vendor} の外部エージェントを ACP 経由で実行`,
+    unsupported: (name) =>
+      `このサーバーでは ${name} を実行できません。別のエンジンを選んでください。`,
     choose: "選択してください…",
     noModel:
       "内部モデル型エージェントを作成するには、先にモデルを登録してください。",

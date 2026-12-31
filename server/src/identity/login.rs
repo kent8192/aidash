@@ -1,7 +1,8 @@
 use super::*;
 mod desktop;
 use crate::models::{Identities, OidcExchanges};
-use aidash_domain::identity::Principal;
+use crate::registry::Runner;
+use aidash_domain::{external_agent::Harness, identity::Principal};
 use aidash_integrations::oidc;
 use app::{
 	sign_in::{Callback, Service},
@@ -274,6 +275,14 @@ async fn begin_login(
 	Ok(response)
 }
 
+/// The External Agents that this Deployment can run, so that no screen offers another one.
+async fn runnable_harnesses(store: &Store) -> &'static [Harness] {
+	match Runner::for_agents(store).await {
+		Ok(Some(runner)) if runner.external_agents().is_ok() => Harness::ALL,
+		_ => &[],
+	}
+}
+
 fn redirect(destination: &str) -> Result<Reply> {
 	let mut response = Reply::empty(StatusCode::SEE_OTHER);
 	response.headers.insert(
@@ -360,14 +369,7 @@ pub(crate) async fn auth(store: &Store, outside: &mut OutsideTx, req: &Request) 
 			if let Some(broker) = &store.connection_broker {
 				broker.callback(outside, person, req).await?
 			} else {
-				connections::mcp::callback(
-					store,
-					outside,
-					person,
-					req,
-					&aidash_integrations::oauth::McpOAuth::new()?,
-				)
-				.await?;
+				connections::callback(store, outside, person, req).await?;
 				redirect("/")?
 			}
 		}
@@ -439,6 +441,7 @@ pub(crate) async fn auth(store: &Store, outside: &mut OutsideTx, req: &Request) 
 				"email": who.verified_email,
 				"default_tenant_id": tenant.id,
 				"default_workspace_id": workspace.id,
+				"harnesses": runnable_harnesses(store).await,
 			}))?
 		}
 		("POST", "/auth/logout" | "/auth/logout-all") => {

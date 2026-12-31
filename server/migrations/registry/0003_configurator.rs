@@ -17,7 +17,10 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("tenant_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("title", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("created_by", FieldType::Uuid).with_not_null(true),
-				ColumnDefinition::new("selected_engine", FieldType::Jsonb).with_not_null(false),
+				// Who may pay in this conversation when whoever comes before them cannot.
+				ColumnDefinition::new("approved_payers", FieldType::Jsonb)
+					.with_not_null(true)
+					.with_default(Some("'[]'::jsonb".to_owned())),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz)
 					.with_not_null(true)
 					.with_default(Some("now()".to_owned())),
@@ -47,6 +50,10 @@ pub(super) fn migration() -> Migration {
 					on_delete: ForeignKeyAction::NoAction,
 					on_update: ForeignKeyAction::NoAction,
 					deferrable: None,
+				},
+				Constraint::Check {
+					name: "configurator_sessions_approved_payers_check".into(),
+					expression: "jsonb_typeof(approved_payers) = 'array'".into(),
 				},
 			],
 			without_rowid: None,
@@ -89,7 +96,9 @@ pub(super) fn migration() -> Migration {
 				// How an answer came about, and what its model calls cost the Tenant. The message
 				// of a person has none of it.
 				ColumnDefinition::new("ended_at", FieldType::TimestampTz).with_not_null(false),
+				// The model that answered last, as people call it, and who paid for it.
 				ColumnDefinition::new("engine", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("payer", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("spent_nanocredits", FieldType::BigInteger)
 					.with_not_null(false),
 				ColumnDefinition::new("unknown_cost_calls", FieldType::BigInteger)
@@ -142,6 +151,7 @@ pub(super) fn migration() -> Migration {
 						included_calls, input_tokens, output_tokens) = \
 						CASE author_kind WHEN 'person' THEN 0 ELSE 5 END \
 						AND (author_kind <> 'person' OR (ended_at IS NULL AND engine IS NULL)) \
+						AND (engine IS NULL) = (payer IS NULL) \
 						AND spent_nanocredits >= 0 AND unknown_cost_calls >= 0 \
 						AND included_calls >= 0 AND input_tokens >= 0 AND output_tokens >= 0"
 						.into(),
@@ -174,6 +184,53 @@ pub(super) fn migration() -> Migration {
 			expressions: None,
 			mysql_options: None,
 			operator_class: None,
+		})
+		// The models that operators set for the Configurator of a Tenant. The deployment's operator
+		// writes theirs with Host Access, and its key is sealed in the credential store. The other is
+		// a Model of the Tenant, which an administrator chooses.
+		.add_operation(Operation::CreateTable {
+			name: "configurator_models".into(),
+			columns: vec![
+				ColumnDefinition::new("tenant_id", FieldType::Uuid)
+					.with_not_null(true)
+					.with_primary_key(true),
+				ColumnDefinition::new("tenant_model_id", FieldType::Uuid).with_not_null(false),
+				ColumnDefinition::new("deployment_label", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("deployment_provider", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("deployment_model", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("updated_at", FieldType::TimestampTz)
+					.with_not_null(true)
+					.with_default(Some("now()".to_owned())),
+			],
+			constraints: vec![
+				Constraint::ForeignKey {
+					name: "configurator_models_tenant_fkey".into(),
+					columns: vec!["tenant_id".into()],
+					referenced_table: "tenants".into(),
+					referenced_columns: vec!["id".into()],
+					on_delete: ForeignKeyAction::Cascade,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::ForeignKey {
+					name: "configurator_models_model_fkey".into(),
+					columns: vec!["tenant_id".into(), "tenant_model_id".into()],
+					referenced_table: "tenant_models".into(),
+					referenced_columns: vec!["tenant_id".into(), "id".into()],
+					on_delete: ForeignKeyAction::NoAction,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::Check {
+					name: "configurator_models_deployment_check".into(),
+					expression: "num_nonnulls(deployment_label, deployment_provider, \
+						deployment_model) IN (0, 3)"
+						.into(),
+				},
+			],
+			without_rowid: None,
+			interleave_in_parent: None,
+			partition: None,
 		})
 		// Reinhardt has no operation for row security. The text is `policy::enable`.
 		.add_operation(Operation::RunSQL {

@@ -21,6 +21,7 @@ import type {
   Collection,
   CollectionRecord,
   CompletionCandidate,
+  ConfiguratorModelChoice,
   ConfiguratorSession,
   ConfiguratorSessionDetail,
   ConfiguratorStatus,
@@ -412,6 +413,12 @@ export const api = {
       get<ConfiguratorStatus>(
         path`/api/tenants/${tenant}/configurator/status`,
         options,
+      ),
+    chooseModel: (tenant: string, body: ConfiguratorModelChoice) =>
+      send<ConfiguratorStatus>(
+        "PUT",
+        path`/api/tenants/${tenant}/configurator/model`,
+        body,
       ),
     sessions: (tenant: string, options?: Options) =>
       get<ConfiguratorSession[]>(

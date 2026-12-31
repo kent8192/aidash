@@ -75,7 +75,7 @@ fn sse(events: &[Value]) -> String {
 }
 fn assemble(stream: &str) -> (Result<ModelResponse>, Vec<InferenceProgress>) {
 	let recorder = Recorder::default();
-	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES);
+	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES, ResponsesRoute::Plan);
 	// Deliver in small chunks to exercise line framing across chunk edges.
 	for chunk in stream.as_bytes().chunks(7) {
 		if assembler.done() {
@@ -583,7 +583,7 @@ fn openrouter_typed_responses_failures_need_no_provider_prose(
 	let failed = json!({"status":"failed","error":{"code":"server_error","message":"Provider returned error"},"error_type":kind});
 	let stream = sse(&[json!({"type":"response.failed","response":failed})]);
 	let recorder = Recorder::default();
-	let mut assembler = Assembler::openrouter(&recorder, MAX_RESPONSE_BYTES);
+	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES, ResponsesRoute::OpenRouter);
 	let streamed = assembler
 		.push(stream.as_bytes())
 		.and_then(|_| assembler.finish());
@@ -726,7 +726,7 @@ fn streams_without_a_terminal_event_are_incomplete() {
 #[test]
 fn oversized_streams_are_refused() {
 	let recorder = Recorder::default();
-	let mut assembler = Assembler::new(&recorder, 64);
+	let mut assembler = Assembler::new(&recorder, 64, ResponsesRoute::Plan);
 	let event = json!({"type":"response.output_text.delta","delta":"x".repeat(80)});
 	assert!(
 		assembler
@@ -740,7 +740,7 @@ fn oversized_streams_are_refused() {
 #[test]
 fn anonymous_function_calls_count_against_the_output_limit() {
 	let recorder = Recorder::default();
-	let mut assembler = Assembler::new(&recorder, 1024);
+	let mut assembler = Assembler::new(&recorder, 1024, ResponsesRoute::Plan);
 	let refused = (0..64).any(|index| {
 		let event = json!({"type":"response.output_item.added","output_index":index,
 			"item":{"type":"function_call"}});
@@ -756,12 +756,12 @@ fn anonymous_function_calls_count_against_the_output_limit() {
 #[test]
 fn partial_data_lines_are_liveness() {
 	let recorder = Recorder::default();
-	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES);
+	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES, ResponsesRoute::Plan);
 	assert!(assembler.push(b": keep-alive\n").unwrap());
 	assert!(!assembler.push(b"event: response.completed\n").unwrap());
 	assert!(assembler.push(b"data: {\"type\":\"response.").unwrap());
 	assert!(assembler.push(b"completed\"").unwrap());
-	let mut empty = Assembler::new(&recorder, MAX_RESPONSE_BYTES);
+	let mut empty = Assembler::new(&recorder, MAX_RESPONSE_BYTES, ResponsesRoute::Plan);
 	assert!(!empty.push(b"data:\n").unwrap());
 }
 

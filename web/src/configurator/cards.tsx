@@ -1,11 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { KeyRound, Trash2, Webhook, type LucideIcon } from "lucide-react";
+import {
+  CreditCard,
+  KeyRound,
+  Trash2,
+  Webhook,
+  type LucideIcon,
+} from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 import { api } from "../api/client";
 import { queries, registry } from "../api/queries";
 import type {
   ConfiguratorActionCard,
+  ConfiguratorPayer,
+  ConfiguratorPayerLoss,
   Connection,
   Duty,
   TenantSummary,
@@ -26,6 +34,7 @@ import { useWorkspace, WorkspaceProvider } from "../workspaces/context";
 import { DeleteWorkspaceDialog } from "../workspaces/delete-dialog";
 import { awaitsJoin, mayDelete } from "../workspaces/model";
 import { BootstrapCard } from "./bootstrap-card";
+import { configuratorCopy } from "./copy";
 
 type CardOf<Kind extends ConfiguratorActionCard["kind"]> = Extract<
   ConfiguratorActionCard,
@@ -33,6 +42,12 @@ type CardOf<Kind extends ConfiguratorActionCard["kind"]> = Extract<
 >;
 /** Tells the Configurator to go on; missing while a turn runs. */
 type Reply = ((prompt: string) => void) | undefined;
+export type Approval = {
+  /** Who may already pay in this session besides the first one. */
+  approved: readonly ConfiguratorPayer[];
+  /** Lets somebody else pay; only the newest message can still ask for it. */
+  approve?: (payer: ConfiguratorPayer) => void;
+};
 
 const text = localized(
   {
@@ -70,6 +85,20 @@ const text = localized(
     stop: "Stop Duty",
     webhookReply: (duty: string) =>
       `"${duty}" is now enabled and its signing secret has been issued. Please continue.`,
+
+    lost: {
+      usage_limit: (payer: string) => `Usage limit reached: ${payer}`,
+      disconnected: (payer: string) => `No longer connected: ${payer}`,
+      refused: (payer: string) => `Request refused: ${payer}`,
+      unavailable: (payer: string) => `Not responding: ${payer}`,
+    } satisfies Record<ConfiguratorPayerLoss, (payer: string) => string>,
+    approveBody: (payer: string, model: string) =>
+      `To go on, ${model} can answer instead, paid through: ${payer}.`,
+    approveHint:
+      "Nothing switches without your approval. It counts for this session only.",
+    approve: (payer: string) => `Approve & continue with ${payer}`,
+    approved: "Approved for this session.",
+    approvalOver: "This request is over. Send a new message to continue.",
 
     purge: {
       tenant: (name: string) => `Delete Tenant "${name}"`,
@@ -123,6 +152,21 @@ const text = localized(
     webhookReply: (duty) =>
       `「${duty}」を有効化し、署名シークレットを発行しました。設定を続けてください。`,
 
+    lost: {
+      usage_limit: (payer) => `「${payer}」の利用上限に達しました`,
+      disconnected: (payer) => `「${payer}」の接続が切れています`,
+      refused: (payer) => `「${payer}」でリクエストが拒否されました`,
+      unavailable: (payer) => `「${payer}」が応答していません`,
+    },
+    approveBody: (payer, model) =>
+      `支払い元を「${payer}」に替え、${model} で続行できます。`,
+    approveHint:
+      "承認なしに自動で切り替わることはありません。承認はこのセッション内でのみ有効です。",
+    approve: (payer) => `承認して「${payer}」で続行`,
+    approved: "このセッションでの使用を承認済みです。",
+    approvalOver:
+      "この確認は終了しています。続けるには新しいメッセージを送信してください。",
+
     purge: {
       tenant: (name) => `テナント「${name}」を削除`,
       workspace: (name) => `ワークスペース「${name}」を削除`,
@@ -147,10 +191,11 @@ const text = localized(
 export function ActionCard({
   card,
   reply,
+  ...approval
 }: {
   card: ConfiguratorActionCard;
   reply: Reply;
-}) {
+} & Approval) {
   switch (card.kind) {
     case "secret_input":
       return <SecretCard card={card} reply={reply} />;
@@ -158,9 +203,46 @@ export function ActionCard({
       return <WebhookCard card={card} reply={reply} />;
     case "confirm_purge":
       return <PurgeCard card={card} />;
+    case "approve_payer":
+      return <ApproveCard card={card} {...approval} />;
     case "bootstrap_connection":
       return <BootstrapCard />;
   }
+}
+
+function ApproveCard({
+  card: { from, to, reason },
+  approved,
+  approve,
+}: { card: CardOf<"approve_payer"> } & Approval) {
+  const copy = useCopy(text);
+  const { payers } = useCopy(configuratorCopy);
+  const payer = payers[to.payer];
+  return (
+    <CardFrame
+      icon={CreditCard}
+      title={copy.lost[reason](payers[from])}
+      body={copy.approveBody(payer, to.label)}
+    >
+      {approve ? (
+        <>
+          <Button
+            type="button"
+            size="sm"
+            className="w-fit"
+            onClick={() => approve(to.payer)}
+          >
+            {copy.approve(payer)}
+          </Button>
+          <Hint>{copy.approveHint}</Hint>
+        </>
+      ) : (
+        <Hint role="status">
+          {approved.includes(to.payer) ? copy.approved : copy.approvalOver}
+        </Hint>
+      )}
+    </CardFrame>
+  );
 }
 
 function CardFrame({

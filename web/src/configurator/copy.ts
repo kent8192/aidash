@@ -1,4 +1,8 @@
-import type { ConfiguratorDiff, TenantKind } from "../api/types";
+import type {
+  ConfiguratorDiff,
+  ConfiguratorPayer,
+  TenantKind,
+} from "../api/types";
 import { localized } from "../ui";
 import type { Command } from "./model";
 
@@ -11,8 +15,7 @@ export const configuratorCopy = localized<{
   newSession: string;
   startedBy: (name: string) => string;
   engine: string;
-  internalModels: string;
-  externalAgents: string;
+  payers: Record<ConfiguratorPayer, string>;
 
   stream: string;
   latest: string;
@@ -32,7 +35,8 @@ export const configuratorCopy = localized<{
   send: string;
   keys: string;
   notReady: string;
-  toConnections: string;
+  /** Where no account of the Tenant can pay. */
+  operatorFirst: string;
   commands: string;
   commandHelp: Record<Command, string>;
   commandGuide: Record<Exclude<Command, "workspace">, string>;
@@ -59,9 +63,16 @@ export const configuratorCopy = localized<{
     sessions: "Sessions",
     newSession: "New session",
     startedBy: (name) => `Started by ${name}`,
-    engine: "Configurator engine",
-    internalModels: "Internal Models",
-    externalAgents: "External Agents",
+    engine: "Model and payment",
+    payers: {
+      deployment: "Server operator",
+      tenant: "Tenant Model",
+      chatgpt_plan: "ChatGPT Plan",
+      anthropic: "Anthropic API key",
+      google: "Google API key",
+      openai: "OpenAI API key",
+      openrouter: "OpenRouter",
+    },
 
     stream: "Tenant Configurator conversation",
     latest: "Scroll to latest",
@@ -76,13 +87,13 @@ export const configuratorCopy = localized<{
       "Sensitive actions always stay with you: entering credentials, viewing webhook signing secrets, and permanent deletions. Never paste API keys into chat — the Configurator will open a secure form instead.",
     examples: {
       personal: [
-        "Set up a Claude Code Agent specialized in pull request reviews",
-        "Add a GitHub Connection restricted to a single Workspace",
+        "Set up an Agent specialized in pull request reviews",
+        "Write a Plugin with an MCP server that converts currencies",
         "Create a Workspace for tax prep",
       ],
       shared: [
-        "Set up a Claude Code Agent specialized in pull request reviews",
-        "Add a GitHub Connection restricted to a single Workspace",
+        "Set up an Agent specialized in pull request reviews",
+        "Write a Plugin with an MCP server that converts currencies",
         "Create a Restricted Workspace for payroll",
       ],
     },
@@ -97,14 +108,15 @@ export const configuratorCopy = localized<{
     placeholder: "Describe a configuration change, or type / for commands",
     send: "Send",
     keys: "Enter to send · Shift+Enter for newline · / for commands",
-    notReady: "No eligible engine is configured to run the Configurator yet.",
-    toConnections: "Configure Connections",
+    notReady: "Connect an account above to use the Configurator.",
+    operatorFirst:
+      "The server operator hasn't provided a model for the Configurator yet.",
     commands: "Slash commands",
     commandHelp: {
       model: "Register or update an internal Model",
       skill: "Create or update a reusable Skill",
       agent: "Configure an Agent on any engine",
-      plugin: "Import, test, and enable a Plugin",
+      plugin: "Write or import a Plugin or MCP server, test and enable it",
       script: "Author and test a Script tool",
       connection: "Draft a new external Connection",
       workspace: "Create or update a Workspace",
@@ -114,7 +126,7 @@ export const configuratorCopy = localized<{
       skill: "Describe when to load it and the step-by-step workflow.",
       agent: "Describe its specialty, execution engine, and bound Skills.",
       plugin:
-        "Provide a GitHub repository + commit/version, or a Workspace Artifact.",
+        "Describe what it should do, or provide a GitHub repository + commit/version or a Workspace Artifact.",
       script: "Define expected inputs, outputs, and one sample payload.",
       connection:
         "Specify the target service, allowed operations, and Workspace scope.",
@@ -131,6 +143,7 @@ export const configuratorCopy = localized<{
       skill_upsert: "Save Skill",
       agent_upsert: "Save Agent",
       script_upsert: "Test & save Script tool",
+      plugin_files_write: "Write Plugin files",
       plugin_register_and_test: "Import & test Plugin",
       plugin_set_enabled: "Toggle Plugin status",
       workspace_create: "Create Workspace",
@@ -177,9 +190,16 @@ export const configuratorCopy = localized<{
     sessions: "セッション一覧",
     newSession: "新規セッション",
     startedBy: (name) => `作成者: ${name}`,
-    engine: "Configurator 実行エンジン",
-    internalModels: "内部モデル",
-    externalAgents: "外部エージェント",
+    engine: "使用モデルと支払い元",
+    payers: {
+      deployment: "サーバー運営者",
+      tenant: "テナント指定のモデル",
+      chatgpt_plan: "ChatGPT Plan",
+      anthropic: "Anthropic API キー",
+      google: "Google API キー",
+      openai: "OpenAI API キー",
+      openrouter: "OpenRouter",
+    },
 
     stream: "Tenant Configurator の対話履歴",
     latest: "最新メッセージへ移動",
@@ -194,13 +214,13 @@ export const configuratorCopy = localized<{
       "認証情報の入力、Webhook 署名シークレットの発行、データの完全削除は必ず手動操作が必要です。API キーをチャット欄に貼り付けないでください（必要時は専用フォームが開きます）。",
     examples: {
       personal: [
-        "Claude Code でプルリクエストをレビューするエージェントを作成して",
-        "特定のワークスペース専用の GitHub 接続を追加して",
+        "プルリクエストをレビューするエージェントを作成して",
+        "通貨を換算する MCP サーバーをプラグインとして作成して",
         "確定申告用のワークスペースを作成して",
       ],
       shared: [
-        "Claude Code でプルリクエストをレビューするエージェントを作成して",
-        "特定のワークスペース専用の GitHub 接続を追加して",
+        "プルリクエストをレビューするエージェントを作成して",
+        "通貨を換算する MCP サーバーをプラグインとして作成して",
         "給与管理用の限定公開ワークスペースを作成して",
       ],
     },
@@ -215,14 +235,16 @@ export const configuratorCopy = localized<{
     placeholder: "設定変更を指示するか、/ でコマンド一覧を表示",
     send: "送信",
     keys: "Enter で送信 · Shift+Enter で改行 · / でコマンド一覧",
-    notReady: "Configurator を実行できるエンジンが未設定です。",
-    toConnections: "接続設定を開く",
+    notReady:
+      "Configurator を使うには、上のカードからアカウントを接続してください。",
+    operatorFirst:
+      "サーバー運営者が Configurator 用のモデルをまだ提供していません。",
     commands: "コマンド一覧",
     commandHelp: {
       model: "内部モデルを登録・更新",
       skill: "再利用可能なスキルを作成・更新",
       agent: "任意のエンジンでエージェントを作成・更新",
-      plugin: "プラグインを取り込み・テスト・有効化",
+      plugin: "プラグインや MCP サーバーを作成・取り込み・テスト・有効化",
       script: "スクリプトツールを作成してテスト",
       connection: "外部サービス接続の下書きを作成",
       workspace: "ワークスペースを作成・更新",
@@ -232,7 +254,7 @@ export const configuratorCopy = localized<{
       skill: "適用条件と具体的な手順を記述してください。",
       agent: "得意領域・使用エンジン・紐づけるスキルを指定してください。",
       plugin:
-        "GitHub リポジトリとコミット/バージョン、または成果物を指定してください。",
+        "作りたい機能を書くか、GitHub リポジトリとコミット/バージョン、または成果物を指定してください。",
       script: "入出力の仕様とサンプルデータを 1 件指定してください。",
       connection:
         "対象サービス・許可する操作・利用範囲のワークスペースを指定してください。",
@@ -249,6 +271,7 @@ export const configuratorCopy = localized<{
       skill_upsert: "スキルを保存",
       agent_upsert: "エージェントを保存",
       script_upsert: "スクリプトツールをテスト・保存",
+      plugin_files_write: "プラグインのファイルを作成",
       plugin_register_and_test: "プラグインを登録・テスト",
       plugin_set_enabled: "プラグインの有効状態を切替",
       workspace_create: "ワークスペースを作成",

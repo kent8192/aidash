@@ -77,6 +77,7 @@ pub const TABLES: &[Table] = &[
 	table("registry", "plugin_data", WorkspaceOwned),
 	table("registry", "configurator_sessions", TenantOwned),
 	table("registry", "configurator_messages", TenantOwned),
+	table("registry", "configurator_models", TenantOwned),
 	// execution
 	table("execution", "tasks", WorkspaceOwned),
 	table("execution", "task_goal_revisions", WorkspaceOwned),

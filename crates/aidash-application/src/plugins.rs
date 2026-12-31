@@ -24,8 +24,12 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
+
+/// The most characters of a server's own words about a failed call.
+const MAX_CAUSE: usize = 500;
 
 /// Under whose authority somebody reads a package or tries it out.
 #[derive(Clone, Copy)]
@@ -154,13 +158,48 @@ pub async fn pin(
 		let (_, package) = read(&source, &files)?;
 		(TenantPlugin::pin(id, by, package, now)?, files)
 	};
-	let stored = repo.insert(outside, by, &plugin, &files).await?;
+	insert(outside, repo, by, &plugin, &files).await
+}
+
+async fn insert(
+	outside: &mut OutsideTx,
+	repo: &dyn PluginRepository,
+	by: TenantAccess,
+	plugin: &TenantPlugin,
+	files: &[PluginFile],
+) -> Result<TenantPlugin> {
+	let stored = repo.insert(outside, by, plugin, files).await?;
 	if stored.tenant_id != by.tenant_id() || stored.package != plugin.package {
 		return Err(Error::Conflict(
 			"pinned Plugin differs from its requested source".into(),
 		));
 	}
 	Ok(stored)
+}
+
+/// Test a package that an administrator wrote, and take it into the Registry if it passes. One that
+/// does not pass leaves nothing there: what is written next is another package.
+pub async fn author(
+	outside: &mut OutsideTx,
+	repo: &dyn PluginRepository,
+	host: &dyn PluginTrialHost,
+	by: TenantAccess,
+	files: &[PluginFile],
+	calls: Vec<TrialCall>,
+) -> Result<(Option<TenantPlugin>, CheckReport)> {
+	by.require_administrator(by.tenant_id())?;
+	let (_, package) = read(&PluginSource::authored(files), files)?;
+	let caller = Caller::Tenant(by);
+	let needs = Needs::Everything(calls);
+	let report = try_out(outside, host, caller, &package, files, needs).await?;
+	if !report.passed() {
+		return Ok((None, report));
+	}
+	let plugin = TenantPlugin::pin(Uuid::now_v7().into(), by, package, Utc::now())?;
+	let mut stored = insert(outside, repo, by, &plugin, files).await?;
+	stored.checked(report.clone())?;
+	repo.record_check(by, &stored, &report).await?;
+	Ok((Some(stored), report))
 }
 
 async fn registered(
@@ -389,16 +428,33 @@ async fn exercise(
 			}
 			None => continue,
 		};
+		// A local server has no Secret that its words could tell. A remote one may.
+		let words = match (&result, package.servers.get(&call.server)) {
+			(Ok(answer), Some(McpServer::Stdio(_))) => words_of(answer),
+			_ => String::new(),
+		};
 		let passed = result
 			.is_ok_and(|v| matches!(AgentResult::from_transport(v), AgentResult::Done { data } if data["content"].is_array()));
 		trial.called.push((
 			call.clone(),
-			passed
-				.then_some(())
-				.ok_or_else(|| "trial call failed".to_owned()),
+			passed.then_some(()).ok_or_else(|| match words.as_str() {
+				"" => "trial call failed".to_owned(),
+				words => format!("trial call failed: {words}"),
+			}),
 		));
 	}
 	trial
+}
+
+/// What a server says about a call that failed, so that whoever wrote the server can repair it.
+fn words_of(answer: &Value) -> String {
+	let texts = answer["content"].as_array().into_iter().flatten();
+	texts
+		.filter_map(|part| part["text"].as_str())
+		.chain(answer["error"]["message"].as_str())
+		.flat_map(str::chars)
+		.take(MAX_CAUSE)
+		.collect()
 }
 
 /// The version that the caller must use for a later conditional save.

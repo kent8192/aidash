@@ -22,6 +22,7 @@ use std::sync::Arc;
 mod cache;
 pub mod cache_salt;
 pub use cache_salt::{CacheSaltKey, CacheSaltKeys};
+mod direct;
 mod issuer;
 pub use issuer::CapabilityIssuer;
 pub(crate) mod provider_activity;
@@ -567,6 +568,19 @@ pub fn salted_provider_with_media(
 		config.provider_credential.as_deref(),
 		config.plan_connection.as_deref(),
 	)?;
+	if let Some(provider) = config.direct_provider() {
+		config.validate_direct_usage()?;
+		config.request_timeout()?;
+		config.stream_stall_timeout()?;
+		return Ok(Arc::new(direct::DirectProvider {
+			clients,
+			config,
+			provider,
+			access,
+			context,
+			cache_salt,
+		}));
+	}
 	match config.provider.as_str() {
 		// A Keyless endpoint speaks Chat Completions on the same adapter;
 		// `request_body` leaves out what only OpenRouter understands (#1169).
@@ -1284,7 +1298,10 @@ fn context_overflow(body: &Value) -> bool {
 	if openrouter_error_type(body) == Some("context_length_exceeded") {
 		return true;
 	}
-	const PATTERNS: [&str; 5] = [
+	const PATTERNS: [&str; 7] = [
+		// Anthropic and Google, when their own APIs are called.
+		"exceed context limit",
+		"exceeds the maximum number of tokens allowed",
 		"maximum context length",
 		"context_length_exceeded",
 		"context length exceeded",

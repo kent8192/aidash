@@ -6,6 +6,7 @@ import type {
   ConfiguratorToolCall,
 } from "../api/types.ts";
 import { isJsonObject, parseJson } from "../json.ts";
+import { isAsked } from "./model.ts";
 
 /** A tool that has not answered yet. */
 type RunningCall = Pick<
@@ -55,14 +56,15 @@ export function turnEvent({ event, data }: StreamEvent): TurnEvent | null {
 
 /** What a running turn has told so far. */
 export type LiveTurn = {
-  prompt: string;
+  /** `null` for a turn that goes on after an approval. */
+  prompt: string | null;
   /** The newest message there was when the prompt went out. */
   after: number;
   message: ShownMessage;
   /** Whether the answer is whole, rather than cut off. */
   complete: boolean;
 };
-export function beginTurn(prompt: string, after: number): LiveTurn {
+export function beginTurn(prompt: string | null, after: number): LiveTurn {
   return {
     prompt,
     after,
@@ -115,8 +117,7 @@ export function hasAnswerAfter(
   sequence: number,
 ): boolean {
   return messages.some(
-    (message) =>
-      message.author_kind !== "person" && message.sequence > sequence,
+    (message) => !isAsked(message) && message.sequence > sequence,
   );
 }
 /** The items that the newest turn wrote, for the screen beside the session. */
@@ -124,6 +125,7 @@ export function changedItems(
   messages: readonly ConfiguratorMessage[],
   live: LiveTurn | null,
 ): ReadonlySet<string> {
+  // An approval goes on with the same request.
   const asked = messages.reduce(
     (last, { author_kind }, at) => (author_kind === "person" ? at : last),
     -1,

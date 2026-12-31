@@ -1,4 +1,5 @@
-pub(super) mod mcp;
+mod consent;
+mod mcp;
 use super::*;
 use crate::{
 	models::{
@@ -596,6 +597,52 @@ async fn give_key(
 	Reply::json(connected)
 }
 
+/// What the page of a provider sent the browser back with.
+struct Answer<'a> {
+	state: &'a str,
+	tenant: TenantId,
+	id: ConnectionId,
+	code: &'a str,
+}
+
+impl<'a> Answer<'a> {
+	fn of(req: &'a Request) -> Result<Self> {
+		let state = req.query.get("state").ok_or(Error::Unauthorized)?;
+		let mut parts = state.split('.');
+		Ok(Self {
+			state,
+			tenant: parts.next().ok_or(Error::Unauthorized)?.parse()?,
+			id: parts.next().ok_or(Error::Unauthorized)?.parse()?,
+			code: req
+				.query
+				.get("code")
+				.filter(|code| !code.is_empty())
+				.ok_or(Error::Unauthorized)?,
+		})
+	}
+}
+
+/// End the sign-in that a browser comes back from: at a model provider, or at an MCP server.
+pub(super) async fn callback(
+	store: &Store,
+	outside: &mut OutsideTx,
+	person: IdentityId,
+	req: &Request,
+) -> Result<()> {
+	let Answer { tenant, id, .. } = Answer::of(req)?;
+	let consents = store
+		.in_tenant(outside, tenant, async |tx| {
+			access(tx, tenant, person, true).await?;
+			Ok(consent::waits(&find_connection(tx, tenant, id).await?))
+		})
+		.await?;
+	if consents {
+		let exchange = consent::exchange()?;
+		return consent::finish(store, outside, person, req, &exchange).await;
+	}
+	mcp::callback(store, outside, person, req, &McpOAuth::new()?).await
+}
+
 fn metadata(row: Resource) -> Result<Metadata> {
 	Ok(Metadata {
 		id: row.secret_id.ok_or_else(missing)?,
@@ -721,17 +768,7 @@ async fn route(
 			if body.credential.is_some() || body.secret.is_some() {
 				create(store, outside, tenant, person, body).await
 			} else if app::registry::inference_host(body.provider.trim()).is_some() {
-				// A model provider takes a key, which a person gives separately.
-				let created = store
-					.in_tenant(outside, tenant, async |tx| {
-						let (state, row) = changed(tx, tenant, |state, now| {
-							Ok(prepare(state, person, &body, ConnectionState::Pending, now)?.id())
-						})
-						.await?;
-						Ok(summary(state.registry.connection(row.id.into())?))
-					})
-					.await?;
-				Reply::json(created)
+				consent::begin(store, outside, tenant, person, &body, req).await
 			} else {
 				mcp::begin(
 					store,

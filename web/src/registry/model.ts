@@ -94,19 +94,20 @@ function wordsOf(entry: RegistryEntry): (string | null)[] {
   }
 }
 
-/** The sign-ins that a person can use in their Personal Tenant. */
+/** The sign-ins that a person can use, or once stored, in their Personal Tenant. */
 export function personalEntries(
   profiles: ExternalAgentProfile[],
+  /** The External Agents that the deployment can run. */
+  runnable: readonly AgentHarness[],
   /** `undefined` where the server offers no Plan at all. */
   plan: PlanConnectionStatus | null | undefined,
 ): RegistryEntry[] {
-  const signIns = harnesses.map(
-    (harness): RegistryEntry => ({
-      kind: "sign_in",
-      id: harness,
-      item: profiles.find((profile) => profile.harness === harness) ?? null,
-    }),
-  );
+  const signIns = harnesses.flatMap((harness): RegistryEntry[] => {
+    const item = profiles.find((profile) => profile.harness === harness);
+    return item || runnable.includes(harness)
+      ? [{ kind: "sign_in", id: harness, item: item ?? null }]
+      : [];
+  });
   return plan === undefined
     ? signIns
     : [...signIns, { kind: "plan", id: PLAN_ID, item: plan }];

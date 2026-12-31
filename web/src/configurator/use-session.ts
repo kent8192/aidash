@@ -8,15 +8,16 @@ import {
   type Mutation,
   type QueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent } from "react";
 import { api } from "../api/client";
 import { isEventStream, readEvents } from "../api/event-stream";
 import { queries, refreshRegistry, tenantKey } from "../api/queries";
 import type {
-  AgentEngine,
   ConfiguratorDiff,
   ConfiguratorMessage,
+  ConfiguratorPayer,
   ConfiguratorSessionDetail,
+  NewConfiguratorMessage,
 } from "../api/types";
 import { useTenant } from "../tenants/context";
 import { useKept } from "../use-kept";
@@ -44,16 +45,16 @@ export const NEW = "new";
 const TURN_POLL_MS = 1_000;
 const SETUP_POLL_MS = 3_000;
 const nothing: ConfiguratorMessage[] = [];
+const nobody: ConfiguratorPayer[] = [];
 
 type Turn = {
   session: string;
-  prompt: string;
-  engine: AgentEngine | undefined;
-  /** The newest message there was when the prompt went out. */
+  said: NewConfiguratorMessage;
+  /** The newest message there was when it went out. */
   after: number;
 };
-const engineChoice = (engine: AgentEngine | undefined) =>
-  engine ? { selected_engine: engine } : {};
+const promptOf = (said: NewConfiguratorMessage) =>
+  "prompt" in said ? said.prompt : null;
 
 /** What the stream of a session's newest turn has told; nobody reads it again. */
 export const liveTurn = (tenant: string, session: string) =>
@@ -99,7 +100,6 @@ export function useConfiguratorSession(
   );
   /** Hands a prompt back that went nowhere, unless there is a newer one. */
   const restore = (prompt: string) => draft.write(draft.read() || prompt);
-  const [picked, setPicked] = useState<AgentEngine>();
 
   const known = sessions.data;
   // A session of another Tenant, or one that is gone, gives way to the latest.
@@ -143,18 +143,14 @@ export function useConfiguratorSession(
     mutationKey: turnKey,
     mutationFn: async ({
       session,
-      prompt,
-      engine,
+      said,
       after,
     }: Turn): Promise<ConfiguratorSessionDetail | null> => {
-      const response = await api.configurator.say(tenant.id, session, {
-        prompt,
-        ...engineChoice(engine),
-      });
+      const response = await api.configurator.say(tenant.id, session, said);
       if (!isEventStream(response))
         return (await response.json()) as ConfiguratorSessionDetail;
       const { queryKey } = liveTurn(tenant.id, session);
-      let turn = beginTurn(prompt, after);
+      let turn = beginTurn(promptOf(said), after);
       client.setQueryData(queryKey, turn);
       for await (const event of readEvents(response)) {
         const next = turnEvent(event);
@@ -181,7 +177,8 @@ export function useConfiguratorSession(
       await client.cancelQueries({ queryKey });
       client.setQueryData(queryKey, answer);
     },
-    onError: async (_error, { session, prompt, after }) => {
+    onError: async (_error, { session, said, after }) => {
+      const prompt = promptOf(said);
       // A server that began to answer has the prompt.
       if (
         client.getQueryData(liveTurn(tenant.id, session).queryKey)?.after ===
@@ -195,15 +192,19 @@ export function useConfiguratorSession(
           staleTime: 0,
         })
         .catch(() => null);
-      if (!stored || !hasPromptAfter(stored.messages, after)) restore(prompt);
+      if (
+        prompt !== null &&
+        !(stored && hasPromptAfter(stored.messages, after))
+      )
+        restore(prompt);
     },
     // A turn can change whatever the page around it shows.
     onSettled: () => void client.invalidateQueries(),
   });
-  const start = useMutation({
-    mutationFn: ({ engine }: Pick<Turn, "prompt" | "engine">) =>
-      api.configurator.start(tenant.id, engineChoice(engine)),
-    onSuccess: (created, { prompt, engine }) => {
+  /** Takes the prompt that the new session begins with. */
+  const start = useMutation<ConfiguratorSessionDetail, Error, string>({
+    mutationFn: () => api.configurator.start(tenant.id, {}),
+    onSuccess: (created, prompt) => {
       const { session, messages } = created;
       client.setQueryData(
         queries.configuratorSession(tenant.id, session.id).queryKey,
@@ -215,12 +216,11 @@ export function useConfiguratorSession(
       );
       say.mutate({
         session: session.id,
-        prompt,
-        engine,
+        said: { prompt },
         after: lastSequence(messages),
       });
     },
-    onError: (_error, { prompt }) => restore(prompt),
+    onError: (_error, prompt) => restore(prompt),
   });
 
   const waiting = waitingSince(messages, now);
@@ -229,7 +229,12 @@ export function useConfiguratorSession(
     : sending
       ? turn.submittedAt
       : waiting;
-  const sent = sending ? turn.variables : live;
+  const sent = !sending
+    ? live
+    : turn.variables && {
+        prompt: promptOf(turn.variables.said),
+        after: turn.variables.after,
+      };
   const arrived =
     turn?.variables !== undefined &&
     (streams || hasPromptAfter(messages, turn.variables.after));
@@ -245,16 +250,12 @@ export function useConfiguratorSession(
     session,
     choose: (next: string) => {
       open(next);
-      setPicked(undefined);
       start.reset();
     },
-    engine: status.data
-      ? currentEngine(
-          status.data,
-          picked ?? detail.data?.session.selected_engine,
-        )
-      : null,
-    pickEngine: setPicked,
+    /** What answers here, and who pays for it. Nobody chooses it. */
+    engine: status.data ? currentEngine(status.data, detail.data) : null,
+    /** Who may pay here when whoever comes before them cannot. */
+    approved: detail.data?.session.approved_payers ?? nobody,
     draft: draft.value,
     setDraft: draft.write,
     ready,
@@ -262,7 +263,7 @@ export function useConfiguratorSession(
     since,
     /** A prompt on its way that the session does not show yet. */
     unsent: start.isPending
-      ? start.variables.prompt
+      ? start.variables
       : sent && !hasPromptAfter(messages, sent.after)
         ? sent.prompt
         : null,
@@ -281,17 +282,22 @@ export function useConfiguratorSession(
       if (!text || !ready || session === undefined || since !== null) return;
       draft.write("");
       if (stored === undefined)
-        start.mutate(
-          { prompt: text, engine: picked },
-          { onSuccess: ({ session }) => open(session.id) },
-        );
+        start.mutate(text, { onSuccess: ({ session }) => open(session.id) });
       else
         say.mutate({
           session: stored,
-          prompt: text,
-          engine: picked,
+          said: { prompt: text },
           after: lastSequence(messages),
         });
+    },
+    /** Lets `payer` pay from here, and goes on with the last request. */
+    approve: (payer: ConfiguratorPayer) => {
+      if (stored === undefined || since !== null) return;
+      say.mutate({
+        session: stored,
+        said: { approve: payer },
+        after: lastSequence(messages),
+      });
     },
   };
 }

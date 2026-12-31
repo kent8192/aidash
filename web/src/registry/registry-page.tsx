@@ -3,6 +3,7 @@ import { Boxes, MessageSquareCode, Plus } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { AgentDialog } from "../agents/agent-dialog";
 import { harnessNames } from "../agents/engine";
+import { useHarnesses } from "../agents/use-harnesses";
 import { SkillDialog } from "../agents/skill-dialog";
 import type { RegistryKind } from "../api/queries";
 import type { Plugin } from "../api/types";
@@ -58,6 +59,7 @@ export function RegistryPage() {
   const { entries, supply, lists } = useRegistry();
   const [query, setQuery] = useState("");
   const [adding, setAdding] = useState<RegistryKind>();
+  const harnesses = useHarnesses();
   const show = (next: Partial<RegistrySearch>) =>
     void navigate({
       search: (known) => ({ ...known, ...next }),
@@ -110,7 +112,9 @@ export function RegistryPage() {
               <p className="font-medium text-foreground">{copy.shared}</p>
               <p>
                 {copy.sharedBody(
-                  Object.values(harnessNames).join(copy.separator),
+                  harnesses
+                    .map((harness) => harnessNames[harness])
+                    .join(copy.separator),
                 )}
               </p>
             </Notice>

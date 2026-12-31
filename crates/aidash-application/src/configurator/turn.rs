@@ -4,11 +4,13 @@
 //! begins. A turn whose process dies leaves a session that tells how far it came, with a call whose
 //! cost is unknown where somebody may still have to pay for one.
 use super::{
-	ActionCard, AgentPrompt, AuthorKind, Configurator, ConfiguratorDiff, ConfiguratorEvent,
-	ConfiguratorMessage, ConfiguratorProgressSink, ConfiguratorRepository, ConfiguratorToolCall,
-	ConfiguratorTools, Conversation, EngineCall, Entry, MAX_PROMPT_CHARS, NewPrompt, TURN_LIMIT,
-	ToolStatus, Turn, TurnPayer, administrator,
+	ActionCard, AuthorKind, Configurator, ConfiguratorDiff, ConfiguratorEvent, ConfiguratorMessage,
+	ConfiguratorProgressSink, ConfiguratorRepository, ConfiguratorToolCall, Conversation,
+	EngineCall, EnginePayer, Entry, MAX_PROMPT_CHARS, NewPrompt, PayerLoss, TURN_LIMIT, ToolStatus,
+	Turn, TurnPayer, administrator,
 	commands::{self, Command},
+	drafts,
+	engines::{self, Candidate, EngineModel},
 	title_of,
 	tools::{Call, Effect, ListArguments, ListKind, OutsideCall, TenantCall, catalog},
 };
@@ -17,31 +19,29 @@ use crate::{
 	coordination::Spending,
 	model_calls::{self, PlanRetry},
 	ports::{InferenceProgressSink, TenantRepository, WorkspaceRepository},
-	registry::Payer,
+	registry::configurator_takes_keys,
 	tenants::{TenantState, settle_workspaces},
 };
 use aidash_domain::{
-	AgentEngine, TenantId,
+	TenantAccess, TenantId,
 	budgets::Charge,
-	external_agent::Harness,
 	ids::IdentityId,
-	model::ModelConfig,
 	projection::native::{Envelope, NativeContext, NativeMessage, Source, Trust},
 	provider::{
 		InputFormat, ModelContext, ModelRequest, ModelResponse, ToolCall,
 		progress::InferenceProgress, strip_nul_text, usage::UsageOutcome,
 	},
 };
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+	collections::BTreeSet,
+	sync::{Mutex, MutexGuard, PoisonError},
+};
 use uuid::Uuid;
 
 /// Enough to set up a whole Tenant. A model that goes round in circles ends here.
 const MAX_STEPS: usize = 40;
-/// How much of the conversation an External Agent gets.
-const AGENT_HISTORY_BYTES: usize = 200_000;
 const NOT_OVER: &str = "The turn ended before this call was over. It may still have had an effect.";
 
 const INSTRUCTIONS: &str = "\
@@ -67,22 +67,45 @@ enum Work {
 }
 
 struct Asked {
-	engine: AgentEngine,
+	engine: Choice,
+	/// Those who may take the turn over without another question.
+	approved: BTreeSet<EnginePayer>,
 	/// What a command says about the prompt.
 	hint: Option<String>,
 	/// The Tenant and the person, for the engine to know.
 	about: Value,
-	/// What was said, as much as the engine can take. The new prompt is the last of it.
+	/// What was said, as much as the engine can take. A person's words are the last of it.
 	said: Vec<ConfiguratorMessage>,
+}
+
+/// One of the models that a payer can use. [`engines::candidates`] says anew what stands behind it.
+#[derive(Debug, Clone, Copy)]
+struct Choice {
+	payer: EnginePayer,
+	model: usize,
 }
 
 /// An engine for one call.
 struct Seat {
-	harness: Runner,
+	model: EngineModel,
 	payer: TurnPayer,
 }
 
 impl Seat {
+	/// Whoever `choice` names, as they are now. Ask again before each call.
+	fn of(state: &TenantState, choice: Choice) -> Result<Self> {
+		let candidate = engines::candidates(state)
+			.into_iter()
+			.find(|candidate| candidate.payer == choice.payer)
+			.ok_or_else(|| Error::ProviderUnbound {
+				provider: choice.payer.to_string(),
+			})?;
+		Ok(Self {
+			model: candidate.model(choice.model).clone(),
+			payer: candidate.pays,
+		})
+	}
+
 	/// What is known of the cost of a call that nobody told a price for.
 	fn unpriced(&self) -> Charge {
 		match self.payer {
@@ -94,67 +117,6 @@ impl Seat {
 	/// What a call counts for from before it leaves until [`Answer::settle`].
 	fn begun(&self) -> Spending {
 		Spending::of_call(self.unpriced(), None, None)
-	}
-}
-
-enum Runner {
-	Model(Box<ModelConfig>),
-	Agent {
-		harness: Harness,
-		model: Option<String>,
-	},
-}
-
-impl Runner {
-	/// How many bytes of the conversation it gets.
-	fn room(&self) -> usize {
-		match self {
-			// About half of the window, at four bytes a token.
-			Self::Model(definition) => definition.context_window * 2,
-			Self::Agent { .. } => AGENT_HISTORY_BYTES,
-		}
-	}
-}
-
-impl<R> Configurator<'_, R> {
-	/// `engine` as it is now. Ask again before each call.
-	fn seat(&self, state: &TenantState, engine: &AgentEngine) -> Result<Seat> {
-		if let Some(system) = &self.system
-			&& system.engine() == *engine
-		{
-			return Ok(Seat {
-				harness: Runner::Model(Box::new(system.definition.clone())),
-				payer: TurnPayer::Deployment,
-			});
-		}
-		let registry = &state.registry;
-		let payer = match registry.admit_engine(&state.tenant, state.offering, None, engine)? {
-			Payer::Connection {
-				connection,
-				destination,
-			} => TurnPayer::Connection {
-				id: connection.id(),
-				destination,
-			},
-			Payer::Subscription(subscription) => TurnPayer::Subscription(subscription),
-			Payer::Nobody => TurnPayer::Nobody,
-		};
-		Ok(match engine {
-			AgentEngine::InternalModel { model_id } => {
-				let definition = registry.model(*model_id)?.definition.clone();
-				Seat {
-					harness: Runner::Model(Box::new(definition)),
-					payer,
-				}
-			}
-			AgentEngine::ExternalAcp { harness, model, .. } => Seat {
-				harness: Runner::Agent {
-					harness: *harness,
-					model: model.clone(),
-				},
-				payer,
-			},
-		})
 	}
 }
 
@@ -185,7 +147,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		let outcome = match work {
 			Work::Nothing => Ok(()),
 			Work::List(kind) => answer.list(outside, kind).await,
-			Work::Ask(asked) => answer.ask_or_fall_back(outside, asked).await,
+			Work::Ask(asked) => answer.ask(outside, asked).await,
 		};
 		let message = answer.end(outside, outcome.err()).await?;
 		progress.offer(ConfiguratorEvent::Message(message.clone()));
@@ -202,14 +164,19 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		session: Uuid,
 		new: NewPrompt,
 	) -> Result<(Uuid, Work)> {
-		let mut prompt = new.prompt.trim().to_owned();
-		strip_nul_text(&mut prompt);
-		if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT_CHARS {
-			return Err(Error::Invalid(format!(
-				"A prompt has between 1 and {MAX_PROMPT_CHARS} characters"
-			)));
-		}
-		let wanted = new.selected_engine;
+		let new = match new {
+			NewPrompt::Approval { approve } => Said::Approval(approve),
+			NewPrompt::Prompt { mut prompt } => {
+				prompt = prompt.trim().to_owned();
+				strip_nul_text(&mut prompt);
+				if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT_CHARS {
+					return Err(Error::Invalid(format!(
+						"A prompt has between 1 and {MAX_PROMPT_CHARS} characters"
+					)));
+				}
+				Said::Prompt(prompt)
+			}
+		};
 		self.repository
 			.transact_session(outside, tenant, session, |state, conversation, now| {
 				let by = administrator(state, person)?;
@@ -221,80 +188,173 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 						"The Configurator is still at the last prompt".into(),
 					));
 				}
-				if let Some(engine) = wanted {
-					let selected = &mut conversation.session.selected_engine;
-					// Clients send the engine of the session again. That is no new choice.
-					let is_kept = self.system.is_some() && selected.as_ref() == Some(&engine);
-					if !is_kept {
-						self.require_engine(state, &engine)?;
-					}
-					*selected = Some(engine);
-				}
-				if conversation.session.title.is_empty() {
-					conversation.session.title = title_of(&prompt);
-				}
 				conversation.session.updated_at = now;
-				let command = commands::read(&prompt);
-				conversation.append(AuthorKind::Person, Some(person), prompt, now);
-
-				let (hint, answer) = match command {
-					Command::Ask { hint } => (hint, None),
-					Command::List(kind) => (None, Some((String::new(), Work::List(kind)))),
-					Command::Unknown(words) => (None, Some((words, Work::Nothing))),
-				};
-				if let Some((words, work)) = answer {
-					let entry = conversation.append(AuthorKind::System, None, words, now);
-					entry.turn = Some(Turn::default());
-					return Ok((entry.message.id, work));
+				match new {
+					Said::Prompt(prompt) => Ok(conversation.take_prompt(state, by, prompt, now)),
+					Said::Approval(payer) => conversation.take_approval(state, by, payer, now),
 				}
-				let engines = self.engines(state);
-				let chosen = engines
-					.iter()
-					.find(|option| {
-						Some(&option.engine) == conversation.session.selected_engine.as_ref()
-					})
-					.or(engines.first());
-				let Some(chosen) = chosen else {
-					let entry = conversation.append(
-						AuthorKind::System,
-						None,
-						"Nothing here can answer yet. Connect a provider first.".into(),
-						now,
-					);
-					entry.turn = Some(Turn::default());
-					entry.message.action_cards = vec![ActionCard::BootstrapConnection];
-					return Ok((entry.message.id, Work::Nothing));
-				};
-				let room = self.seat(state, &chosen.engine)?.harness.room();
-				let asked = Asked {
-					engine: chosen.engine.clone(),
-					hint,
-					about: json!({
-						"tenant": {
-							"id": state.tenant.id,
-							"label": state.tenant.label,
-							"kind": state.tenant.kind,
-						},
-						"person": {"identity_id": person, "role": by.role()},
-					}),
-					said: recent(
-						conversation.messages.iter().map(|entry| &entry.message),
-						room,
-					),
-				};
-				let entry =
-					conversation.append(AuthorKind::Configurator, Some(person), String::new(), now);
-				entry.turn = Some(Turn {
-					engine: Some(chosen.label.clone()),
-					..Turn::default()
-				});
-				Ok((entry.message.id, Work::Ask(asked)))
 			})
 			.await
 	}
 }
 
+enum Said {
+	Prompt(String),
+	Approval(EnginePayer),
+}
+
 impl Conversation {
+	fn take_prompt(
+		&mut self,
+		state: &TenantState,
+		by: TenantAccess,
+		prompt: String,
+		now: DateTime<Utc>,
+	) -> (Uuid, Work) {
+		if self.session.title.is_empty() {
+			self.session.title = title_of(&prompt);
+		}
+		let command = commands::read(&prompt);
+		self.append(AuthorKind::Person, Some(by.identity_id()), prompt, now);
+		let hint = match command {
+			Command::Ask { hint } => hint,
+			Command::List(kind) => return (self.reply(String::new(), None, now), Work::List(kind)),
+			Command::Unknown(words) => return (self.reply(words, None, now), Work::Nothing),
+		};
+		let candidates = engines::candidates(state);
+		let Some(first) = candidates.first() else {
+			let (words, card) = if configurator_takes_keys(state.offering) {
+				(
+					"Nothing here can answer yet. Connect an account first.",
+					Some(ActionCard::BootstrapConnection),
+				)
+			} else {
+				(
+					"The operator of this server has not set a model for the Configurator yet.",
+					None,
+				)
+			};
+			return (self.reply(words.into(), card, now), Work::Nothing);
+		};
+		// Somebody who comes later in the order begins to pay only after a person agreed.
+		let last = self.last_payer();
+		if let Some(from) = last.filter(|from| *from < first.payer)
+			&& !self.session.approved_payers.contains(&first.payer)
+		{
+			let card = ActionCard::ApprovePayer {
+				from,
+				to: first.engine(0),
+				reason: PayerLoss::Disconnected,
+			};
+			let words = format!("{from} does not pay any more. {}", asks_for(first.payer));
+			return (self.reply(words, Some(card), now), Work::Nothing);
+		}
+		self.open_answer(state, by, first, hint, now)
+	}
+
+	/// Go on with the last prompt. Only the payer that the last message asked for can be approved.
+	fn take_approval(
+		&mut self,
+		state: &TenantState,
+		by: TenantAccess,
+		payer: EnginePayer,
+		now: DateTime<Utc>,
+	) -> Result<(Uuid, Work)> {
+		let is_asked = self.messages.last().is_some_and(|entry| {
+			entry.message.action_cards.iter().any(
+				|card| matches!(card, ActionCard::ApprovePayer { to, .. } if to.payer == payer),
+			)
+		});
+		let candidates = engines::candidates(state);
+		let candidate = candidates
+			.iter()
+			.find(|candidate| candidate.payer == payer)
+			.filter(|_| is_asked)
+			.ok_or_else(|| {
+				Error::Conflict("There is nothing to approve any more. Ask again.".into())
+			})?;
+		self.session.approved_payers.insert(payer);
+		self.append(
+			AuthorKind::System,
+			Some(by.identity_id()),
+			format!(
+				"Approved: {payer} pays for the answers from here. Go on with the last request."
+			),
+			now,
+		);
+		Ok(self.open_answer(state, by, candidate, None, now))
+	}
+
+	fn open_answer(
+		&mut self,
+		state: &TenantState,
+		by: TenantAccess,
+		candidate: &Candidate,
+		hint: Option<String>,
+		now: DateTime<Utc>,
+	) -> (Uuid, Work) {
+		let person = by.identity_id();
+		let model = self.last_model(candidate);
+		let asked = Asked {
+			engine: Choice {
+				payer: candidate.payer,
+				model,
+			},
+			approved: self.session.approved_payers.clone(),
+			hint,
+			about: json!({
+				"tenant": {
+					"id": state.tenant.id,
+					"label": state.tenant.label,
+					"kind": state.tenant.kind,
+				},
+				"person": {"identity_id": person, "role": by.role()},
+			}),
+			said: recent(
+				self.messages.iter().map(|entry| &entry.message),
+				// About half of the window, at four bytes a token.
+				candidate.model(model).definition.context_window * 2,
+			),
+		};
+		let entry = self.append(AuthorKind::Configurator, Some(person), String::new(), now);
+		entry.turn = Some(Turn::default());
+		entry.message.engine = Some(candidate.engine(model));
+		(entry.message.id, Work::Ask(asked))
+	}
+
+	/// An answer that no engine has a part in.
+	fn reply(&mut self, words: String, card: Option<ActionCard>, now: DateTime<Utc>) -> Uuid {
+		let entry = self.append(AuthorKind::System, None, words, now);
+		entry.turn = Some(Turn::default());
+		entry.message.action_cards.extend(card);
+		entry.message.id
+	}
+
+	fn last_payer(&self) -> Option<EnginePayer> {
+		self.messages
+			.iter()
+			.rev()
+			.find_map(|entry| entry.message.engine.as_ref())
+			.map(|engine| engine.payer)
+	}
+
+	/// The model of `candidate` that this session ended up with, since the ones before it were
+	/// refused.
+	fn last_model(&self, candidate: &Candidate) -> usize {
+		self.messages
+			.iter()
+			.rev()
+			.filter_map(|entry| entry.message.engine.as_ref())
+			.find(|engine| engine.payer == candidate.payer)
+			.and_then(|engine| {
+				candidate
+					.models
+					.iter()
+					.position(|model| model.label == engine.label)
+			})
+			.unwrap_or(0)
+	}
+
 	fn append(
 		&mut self,
 		author_kind: AuthorKind,
@@ -310,6 +370,7 @@ impl Conversation {
 				sequence: last.map_or(0, |last| last + 1),
 				author_kind,
 				author_id,
+				engine: None,
 				body,
 				tool_calls: Vec::new(),
 				diffs: Vec::new(),
@@ -514,7 +575,12 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		self.record(outside, |entry, now| {
 			if entry.is_running() {
 				if let Some(error) = &failure {
-					entry.add_text(&format!("This turn stopped early. {}", words(error)));
+					let next = match entry.message.action_cards.last() {
+						Some(ActionCard::ApprovePayer { to, .. }) => asks_for(to.payer),
+						_ => String::new(),
+					};
+					let words = format!("This turn stopped early. {} {next}", words(error));
+					entry.add_text(words.trim_end());
 				}
 				if let Some(turn) = &mut entry.turn {
 					turn.ended_at = Some(now);
@@ -529,76 +595,25 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		let call = OutsideCall::List(ListArguments::all(kind));
 		let found = self
 			.configurator
-			.reach_out(outside, self.tenant, self.person, call)
+			.reach_out(outside, self.tenant, self.person, self.session, call)
 			.await?;
 		let body = commands::listing(kind, &found.result);
 		self.record(outside, |entry, _| entry.add_text(&body)).await
 	}
 
-	/// Whoever pays for an engine may be gone when the turn gets to it. The deployment's model then
-	/// takes the turn over, as long as nothing has come of it.
-	async fn ask_or_fall_back(&self, outside: &mut OutsideTx, mut asked: Asked) -> Result<()> {
-		match self.ask(outside, &asked).await {
-			Err(error) if self.falls_back(outside, &mut asked, &error).await? => {
-				tracing::warn!(tenant = %self.tenant, session = %self.session, %error,
-					"The deployment's model takes a Configurator turn over");
-				self.ask(outside, &asked).await
-			}
-			outcome => outcome,
-		}
-	}
-
-	/// Give the turn to the deployment's model, if `error` says that its engine cannot be used.
-	async fn falls_back(
-		&self,
-		outside: &mut OutsideTx,
-		asked: &mut Asked,
-		error: &Error,
-	) -> Result<bool> {
-		let configurator = self.configurator;
-		let Some(system) = &configurator.system else {
-			return Ok(false);
-		};
-		let engine = asked.engine.clone();
-		if engine == system.engine() || !self.voice.spoken().text.is_empty() {
-			return Ok(false);
-		}
-		let is_unpaid = matches!(error, Error::Plan(_) | Error::ProviderUnbound { .. });
-		let room = self
-			.go_on(outside, |state, entry, _| {
-				let has_begun =
-					!entry.message.body.is_empty() || !entry.message.tool_calls.is_empty();
-				if has_begun || !is_unpaid && configurator.seat(state, &engine).is_ok() {
-					return Ok(None);
-				}
-				if let Some(turn) = &mut entry.turn {
-					turn.engine = Some(system.label.clone());
-				}
-				Ok(Some(
-					configurator.seat(state, &system.engine())?.harness.room(),
-				))
-			})
-			.await?;
-		if let Some(room) = room {
-			asked.engine = system.engine();
-			asked.said = recent(asked.said.iter(), room);
-		}
-		Ok(room.is_some())
-	}
-
-	async fn ask(&self, outside: &mut OutsideTx, asked: &Asked) -> Result<()> {
-		if matches!(asked.engine, AgentEngine::ExternalAcp { .. }) {
-			return self.delegate(outside, asked).await;
-		}
+	async fn ask(&self, outside: &mut OutsideTx, mut asked: Asked) -> Result<()> {
 		let mut history = spoken(&asked.said);
 		let mut retry = PlanRetry::default();
 		for _ in 0..MAX_STEPS {
-			let seat = self.begin(outside, &asked.engine).await?;
-			let Some(reply) = self
-				.infer(outside, &seat, asked, history.clone(), &mut retry)
-				.await?
-			else {
-				continue;
+			let reply = match self.step(outside, &asked, &history, &mut retry).await {
+				Ok(Some(reply)) => reply,
+				Ok(None) => continue,
+				Err(error) => {
+					asked.engine = self.replace(outside, &asked, error).await?;
+					forget_reasoning(&mut history);
+					retry = PlanRetry::default();
+					continue;
+				}
 			};
 			if reply.tool_calls.is_empty() {
 				return Ok(());
@@ -627,10 +642,80 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		))
 	}
 
-	/// Write down that a call begins, by whoever answers next as the Registry says now.
-	async fn begin(&self, outside: &mut OutsideTx, engine: &AgentEngine) -> Result<Seat> {
+	async fn step(
+		&self,
+		outside: &mut OutsideTx,
+		asked: &Asked,
+		history: &[NativeMessage],
+		retry: &mut PlanRetry,
+	) -> Result<Option<ModelResponse>> {
+		let seat = self.begin(outside, asked.engine).await?;
+		self.infer(outside, &seat, asked, history.to_vec(), retry)
+			.await
+	}
+
+	/// Find another engine after `error`, or give the error back.
+	///
+	/// The next model of the same payer needs no question. The next payer does: without the
+	/// approval of a person the turn ends here, with a card that asks for it.
+	async fn replace(
+		&self,
+		outside: &mut OutsideTx,
+		asked: &Asked,
+		error: Error,
+	) -> Result<Choice> {
+		if !engines::is_of_the_engine(&error) {
+			return Err(error);
+		}
+		let former = asked.engine;
+		let (is_refused, reason) = (engines::refuses_the_model(&error), PayerLoss::of(&error));
+		let approved = asked.approved.clone();
+		let (choice, card) = self
+			.go_on(outside, |state, entry, _| {
+				let candidates = engines::candidates(state);
+				let further = candidates
+					.iter()
+					.find(|candidate| candidate.payer == former.payer)
+					.filter(|candidate| is_refused && former.model + 1 < candidate.models.len())
+					.map(|candidate| (candidate, former.model + 1));
+				let next = candidates
+					.iter()
+					.find(|candidate| candidate.payer > former.payer)
+					.map(|candidate| (candidate, 0));
+				let Some((candidate, model)) = further.or(next) else {
+					return Ok((None, None));
+				};
+				if candidate.payer != former.payer && !approved.contains(&candidate.payer) {
+					let card = ActionCard::ApprovePayer {
+						from: former.payer,
+						to: candidate.engine(model),
+						reason,
+					};
+					entry.message.action_cards.push(card.clone());
+					return Ok((None, Some(card)));
+				}
+				entry.message.engine = Some(candidate.engine(model));
+				let payer = candidate.payer;
+				Ok((Some(Choice { payer, model }), None))
+			})
+			.await?;
+		if let Some(card) = card {
+			self.voice
+				.progress
+				.offer(ConfiguratorEvent::ActionCard(card));
+		}
+		let Some(choice) = choice else {
+			return Err(error);
+		};
+		tracing::warn!(tenant = %self.tenant, session = %self.session, %error,
+			payer = choice.payer.as_str(), "Another engine takes a Configurator turn over");
+		Ok(choice)
+	}
+
+	/// Write down that a call begins, by whoever `choice` names as the Tenant is now.
+	async fn begin(&self, outside: &mut OutsideTx, choice: Choice) -> Result<Seat> {
 		self.go_on(outside, |state, entry, _| {
-			let seat = self.configurator.seat(state, engine)?;
+			let seat = Seat::of(state, choice)?;
 			let turn = entry.turn.get_or_insert_default();
 			turn.spending = turn.spending.and(seat.begun());
 			Ok(seat)
@@ -688,9 +773,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 		history: Vec<NativeMessage>,
 		retry: &mut PlanRetry,
 	) -> Result<Option<ModelResponse>> {
-		let Runner::Model(definition) = &seat.harness else {
-			return Err(Error::Internal("the engine changed within a turn".into()));
-		};
+		let definition = &seat.model.definition;
 		let request = ModelRequest {
 			instructions: instructions(asked.hint.as_deref()),
 			context: ModelContext::Native(NativeContext {
@@ -709,6 +792,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 			tools: catalog(),
 			input_format: InputFormat::for_model(definition),
 			max_output_tokens: definition.provider_max_output_tokens,
+			cache_breakpoints: definition.accepts_cache_breakpoints(),
 			..ModelRequest::default()
 		};
 		let bound = async {
@@ -746,37 +830,6 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 			Err(_) if is_renewed => Ok(None),
 			result => result.map(Some).map_err(Error::settled),
 		}
-	}
-
-	/// Leave the whole turn to an External Agent, which runs a loop of its own.
-	async fn delegate(&self, outside: &mut OutsideTx, asked: &Asked) -> Result<()> {
-		let agents = self
-			.configurator
-			.agents
-			.ok_or_else(|| Error::Unavailable("No External Agent can run here.".into()))?;
-		let seat = self.begin(outside, &asked.engine).await?;
-		let Runner::Agent { harness, model } = &seat.harness else {
-			return Err(Error::Internal("the engine changed within a turn".into()));
-		};
-		let prompt = AgentPrompt {
-			harness: *harness,
-			model: model.clone(),
-			instructions: instructions(asked.hint.as_deref()),
-			prompt: transcript(asked),
-		};
-		let result = agents
-			.answer(outside, self.engine_call(&seat), prompt, self, &|text| {
-				self.voice.say(&text);
-			})
-			.await;
-		let result = result.map(|reported| ModelResponse {
-			reported,
-			..ModelResponse::default()
-		});
-		let mut text = self.voice.spoken().text.trim().to_owned();
-		strip_nul_text(&mut text);
-		self.settle(outside, &seat, usage(&result), &text).await?;
-		result.map(drop).map_err(Error::settled)
 	}
 
 	/// Do what the engine asks for, and tell it what came of that. An error here ends the turn.
@@ -818,7 +871,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 				.await?;
 				let effect = self
 					.configurator
-					.reach_out(outside, self.tenant, self.person, call)
+					.reach_out(outside, self.tenant, self.person, self.session, call)
 					.await;
 				self.keep(outside, Done::of(open, effect)).await?
 			}
@@ -878,16 +931,6 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 	}
 }
 
-#[async_trait]
-impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> ConfiguratorTools
-	for Answer<'_, R>
-{
-	async fn call(&self, outside: &mut OutsideTx, name: String, arguments: Value) -> Result<Value> {
-		self.voice.begin_part();
-		self.use_tool(outside, name, Ok(arguments)).await
-	}
-}
-
 /// Without anybody who pays, a call has not left.
 fn usage(result: &Result<ModelResponse>) -> UsageOutcome {
 	match result {
@@ -897,10 +940,12 @@ fn usage(result: &Result<ModelResponse>) -> UsageOutcome {
 }
 
 fn instructions(hint: Option<&str>) -> String {
-	match hint {
-		Some(hint) => format!("{INSTRUCTIONS}\n\n{hint}"),
-		None => INSTRUCTIONS.into(),
+	let mut words = format!("{INSTRUCTIONS}\n\n{}", drafts::guide());
+	if let Some(hint) = hint {
+		words.push_str("\n\n");
+		words.push_str(hint);
 	}
+	words
 }
 
 /// What an error means to an administrator and to the engine that answers them. Both know what the
@@ -909,7 +954,7 @@ fn words(error: &Error) -> String {
 	match error {
 		Error::NotFound(what) => format!("Not found: {what}."),
 		Error::ProviderUnbound { provider } => {
-			format!("Nobody is signed in to {provider} now. Connect it or choose another engine.")
+			format!("Nothing is connected for {provider} now. Connect it again.")
 		}
 		error => error.words(),
 	}
@@ -982,23 +1027,16 @@ fn spoken(said: &[ConfiguratorMessage]) -> Vec<NativeMessage> {
 	history
 }
 
-/// The same as one text, for an engine that takes only that.
-fn transcript(asked: &Asked) -> String {
-	let (prompt, earlier) = asked.said.split_last().expect("begins with a prompt");
-	let mut text = format!("Where you are: {}\n\n", asked.about);
-	if !earlier.is_empty() {
-		text.push_str("What was said before, one message a line:\n");
-		for message in earlier {
-			let line = json!({
-				"author": message.author_kind,
-				"text": message.body,
-				"tool_calls": message.tool_calls,
-			});
-			text.push_str(&format!("{line}\n"));
+/// Another engine cannot read what the former one thought.
+fn forget_reasoning(history: &mut Vec<NativeMessage>) {
+	history.retain(|message| !matches!(message, NativeMessage::ProviderActivity { .. }));
+	for message in history {
+		if let NativeMessage::Assistant { reasoning, .. } = message {
+			*reasoning = None;
 		}
-		text.push('\n');
 	}
-	text.push_str("The person says now:\n");
-	text.push_str(&prompt.body);
-	text
+}
+
+fn asks_for(payer: EnginePayer) -> String {
+	format!("It can go on with {payer} once you agree.")
 }

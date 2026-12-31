@@ -28,6 +28,13 @@ export type Registry = {
   plan: PlanConnection | null;
   /** Every session with the Tenant Configurator. */
   sessions: Api.ConfiguratorSessionDetail[];
+  /** What the operator lends to the Configurator, and what the Tenant set. */
+  configurator: {
+    lent: string | null;
+    model_id: string | null;
+    /** Not where only the operator can pay for it. */
+    accepts_accounts: boolean;
+  };
   /** What the hosted edition says about the subscription. */
   billing: Billing | null;
 };
@@ -155,6 +162,7 @@ export function newRegistry(
     profiles: [],
     plan: null,
     sessions: [],
+    configurator: { lent: null, model_id: null, accepts_accounts: true },
     billing: null,
     ...given,
   };

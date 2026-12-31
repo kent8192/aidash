@@ -50,6 +50,7 @@ pub(crate) struct Config {
 	login: Option<Arc<login::Oidc>>,
 	keys: Arc<Vec<crypto::Key>>,
 	managed_signing: Option<Arc<zeroize::Zeroizing<[u8; 32]>>>,
+	managed_operator: Option<Arc<aidash_integrations::provider_credentials::CredentialKey>>,
 	fingerprint_key: Option<SecretString>,
 }
 
@@ -133,11 +134,9 @@ fn configure_store(
 			"Credential fingerprint key needs at least 32 bytes".into(),
 		));
 	}
-	store.identity.managed_signing = if managed {
-		fingerprint_key.as_ref().map(crypto::managed_signing_key)
-	} else {
-		None
-	};
+	let root = fingerprint_key.as_ref().filter(|_| managed);
+	store.identity.managed_signing = root.map(crypto::managed_signing_key);
+	store.identity.managed_operator = root.map(crypto::managed_operator_key);
 	store.identity.fingerprint_key = fingerprint_key;
 	store.identity.keys = Arc::new(keys);
 	Ok(())

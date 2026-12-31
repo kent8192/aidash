@@ -2,7 +2,6 @@
 //! answer. A turn has a task of its own, so it goes on when the reader leaves.
 use super::*;
 use crate::{
-	bootstrap::build::DeploymentModel,
 	database::provider_io::try_isolated_root,
 	worker::{BROKER, origins},
 };
@@ -10,7 +9,7 @@ use aidash_application::{
 	self as app,
 	configurator::{
 		Configurator, ConfiguratorEvent, ConfiguratorMessage, ConfiguratorModels,
-		ConfiguratorProgressSink, EngineCall, NewPrompt, NewSession, TurnPayer,
+		ConfiguratorProgressSink, EngineCall, ModelChoice, NewPrompt, NewSession, TurnPayer,
 	},
 	ports::{ModelProvider, TenantRepository},
 	provider_access::{Access, Context, Inference, KeylessAccess, ProviderAccess, Source},
@@ -34,7 +33,6 @@ const KEEP_ALIVE: Duration = Duration::from_secs(15);
 struct TurnAccess {
 	store: Store,
 	call: EngineCall,
-	deployment: Option<Arc<dyn ProviderAccess>>,
 }
 
 fn refused() -> app::Error {
@@ -87,11 +85,10 @@ impl TurnAccess {
 	/// Whoever answers for the credential, where this process may not read it.
 	fn other(&self) -> Option<&dyn ProviderAccess> {
 		match self.call.payer {
-			TurnPayer::Deployment => self.deployment.as_deref(),
 			TurnPayer::Connection { .. } => {
 				BROKER.get().map(|broker| broker as &dyn ProviderAccess)
 			}
-			TurnPayer::Subscription(_) | TurnPayer::Nobody => None,
+			TurnPayer::Deployment | TurnPayer::Subscription(_) | TurnPayer::Nobody => None,
 		}
 	}
 
@@ -130,6 +127,13 @@ impl ProviderAccess for TurnAccess {
 				.check(outside, context, endpoint, source)
 				.await;
 		}
+		if matches!(self.call.payer, TurnPayer::Deployment) {
+			return self
+				.store
+				.lent_key(outside, context.tenant_id, endpoint)
+				.await
+				.map(|_| ());
+		}
 		self.connection(source).map(|_| ())
 	}
 
@@ -149,6 +153,17 @@ impl ProviderAccess for TurnAccess {
 				.keyless()?
 				.resolve(outside, context, endpoint, source)
 				.await;
+		}
+		if matches!(self.call.payer, TurnPayer::Deployment) {
+			let bearer = self
+				.store
+				.lent_key(outside, context.tenant_id, endpoint)
+				.await?;
+			return Ok(Access {
+				endpoint: endpoint.to_owned(),
+				bearer,
+				keyless: None,
+			});
 		}
 		let id = self.connection(source)?;
 		let url = reqwest::Url::parse(endpoint).map_err(|_| refused())?;
@@ -171,7 +186,6 @@ impl ProviderAccess for TurnAccess {
 
 struct Models {
 	store: Store,
-	deployment: Option<Arc<dyn ProviderAccess>>,
 }
 
 #[async_trait]
@@ -225,7 +239,6 @@ impl ConfiguratorModels for Models {
 		let access = TurnAccess {
 			store: self.store.clone(),
 			call,
-			deployment: self.deployment.clone(),
 		};
 		aidash_integrations::inference::provider(clients, definition, Arc::new(access), context)
 	}
@@ -251,23 +264,15 @@ impl ConfiguratorProgressSink for Unwatched {
 struct Parts {
 	models: Models,
 	trials: IsolatedPluginTrialHost,
-	model: Option<app::configurator::SystemModel>,
 }
 
 impl Parts {
 	fn new(store: &Store) -> Result<Self> {
-		let (model, deployment) = crate::bootstrap::build::current()
-			.extension
-			.configurator_model()?
-			.map(|DeploymentModel { model, access }| (model, access))
-			.unzip();
 		Ok(Self {
 			models: Models {
 				store: store.clone(),
-				deployment,
 			},
 			trials: registry::plugin_trial_host(store)?,
-			model,
 		})
 	}
 
@@ -275,10 +280,6 @@ impl Parts {
 		Configurator {
 			repository: store,
 			models: &self.models,
-			// The Pod of an External Agent offers the tools of a Run alone, and no token names a
-			// turn that has no Run.
-			agents: None,
-			system: self.model.clone(),
 			plugins: store,
 			trials: &self.trials,
 			scripts: store,
@@ -323,6 +324,13 @@ pub(super) async fn handle(
 	let configurator = parts.configurator(store);
 	match (req.method.as_str(), tail) {
 		("GET", ["status"]) => Reply::json(configurator.status(outside, tenant, person).await?),
+		("PUT", ["model"]) => {
+			let choice: ModelChoice = serde_json::from_value(req.json()?)?;
+			let status = configurator
+				.choose_model(outside, tenant, person, choice)
+				.await?;
+			Reply::json(status)
+		}
 		("GET", ["sessions"]) => Reply::json(configurator.sessions(outside, tenant, person).await?),
 		("POST", ["sessions"]) => {
 			let new: NewSession = serde_json::from_value(req.json()?)?;

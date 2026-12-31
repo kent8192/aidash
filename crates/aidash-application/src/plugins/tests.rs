@@ -460,6 +460,42 @@ async fn a_run_tests_its_own_package_and_leaves_no_row_in_the_registry() {
 }
 
 #[tokio::test]
+async fn what_an_administrator_wrote_is_kept_only_after_it_passed() {
+	let (repo, person) = published();
+	let by = person.tenant();
+	let host = Host::default();
+	let mut files = repo.files.clone();
+	OutsideTx::test_root(async |outside| {
+		let (kept, report) = author(outside, &repo, &host, by, &files, trial_calls())
+			.await
+			.unwrap();
+		assert!(kept.is_none() && !report.passed());
+		assert!(repo.plugin.lock().unwrap().is_none());
+
+		files.retain(|file| !file.path.starts_with("skills/broken/"));
+		let (kept, report) = author(outside, &repo, &host, by, &files, trial_calls())
+			.await
+			.unwrap();
+		let kept = kept.unwrap();
+		assert_eq!(kept.package.source, PluginSource::authored(&files));
+		assert_eq!(kept.last_check, Some(report));
+		assert!(!kept.enabled && kept.saved_by.is_none());
+	})
+	.await;
+}
+
+#[test]
+fn a_local_server_says_why_a_call_failed() {
+	let content = json!([{"type": "image"}, {"type": "text", "text": "no such city"}]);
+	assert_eq!(
+		words_of(&json!({"is_error": true, "content": content})),
+		"no such city"
+	);
+	let refused = json!({"error": {"kind": "mcp_error", "message": "x".repeat(MAX_CAUSE + 1)}});
+	assert_eq!(words_of(&refused).len(), MAX_CAUSE);
+}
+
+#[tokio::test]
 async fn only_an_administrator_changes_the_plugins_of_the_registry() {
 	let (repo, person) = published();
 	let member = aidash_domain::TenantMembership {
@@ -485,6 +521,9 @@ async fn only_an_administrator_changes_the_plugins_of_the_registry() {
 		assert!(repo.plugin.lock().unwrap().is_none());
 		let by = person.tenant();
 		let plugin = pin(outside, &repo, by, source, Some(person)).await.unwrap();
+		let host = Host::default();
+		let written = author(outside, &repo, &host, member, &repo.files, trial_calls());
+		assert!(written.await.is_err());
 		for other in [member, elsewhere] {
 			assert!(
 				save_and_enable(&repo, other, plugin.id, None)

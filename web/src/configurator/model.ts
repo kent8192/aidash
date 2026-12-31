@@ -1,10 +1,11 @@
 import type { RegistryKind } from "../api/queries.ts";
 import type {
-  AgentEngine,
   ConfiguratorDiff,
-  ConfiguratorEngineOption,
+  ConfiguratorEngine,
   ConfiguratorMessage,
+  ConfiguratorPayer,
   ConfiguratorSession,
+  ConfiguratorSessionDetail,
   ConfiguratorStatus,
   Json,
 } from "../api/types.ts";
@@ -37,24 +38,47 @@ export function commandOf(prompt: string): Command | undefined {
   return commands.find((command) => command === typed);
 }
 
-/** Tells engines apart in a list of options: equal engines, equal keys. */
-export function engineKey(engine: AgentEngine): string {
-  return JSON.stringify(
-    engine.kind === "internal_model"
-      ? [engine.model_id]
-      : [engine.harness, engine.model, engine.connection_id],
-  );
+/** Each is asked to pay before those after it. */
+const payers = [
+  "deployment",
+  "tenant",
+  "chatgpt_plan",
+  "anthropic",
+  "google",
+  "openai",
+  "openrouter",
+] as const satisfies readonly ConfiguratorPayer[];
+/** Whose logo stands for a payer, unless it is somebody's own choice of model. */
+export function vendorOf(payer: ConfiguratorPayer): string | null {
+  switch (payer) {
+    case "deployment":
+    case "tenant":
+      return null;
+    case "chatgpt_plan":
+      return "openai";
+    default:
+      return payer;
+  }
 }
-/** The engine a session goes on with; one that is gone gives way. */
+/**
+ * What answers in a session. Each prompt asks the first payer again, but where
+ * a later one was approved and answered last, the first most likely still
+ * cannot pay.
+ */
 export function currentEngine(
-  status: ConfiguratorStatus,
-  wanted: AgentEngine | null | undefined,
-): ConfiguratorEngineOption | null {
-  const key = wanted && engineKey(wanted);
-  return (
-    status.available_engines.find(({ engine }) => engineKey(engine) === key) ??
-    status.default_engine
-  );
+  { engine: first }: Pick<ConfiguratorStatus, "engine">,
+  detail: ConfiguratorSessionDetail | undefined,
+): ConfiguratorEngine | null {
+  const last = detail?.messages
+    .map(({ engine }) => engine)
+    .filter((engine) => engine !== null)
+    .at(-1);
+  return first &&
+    last &&
+    detail?.session.approved_payers.includes(last.payer) &&
+    payers.indexOf(last.payer) > payers.indexOf(first.payer)
+    ? last
+    : first;
 }
 
 export function orderSessions(
@@ -66,14 +90,25 @@ export function orderSessions(
 export function lastSequence(messages: readonly ConfiguratorMessage[]): number {
   return Math.max(-1, ...messages.map(({ sequence }) => sequence));
 }
-/** Whether the server has the prompt that was sent after `sequence`. */
+/**
+ * Whether a person said it, so that an answer follows: a prompt, or the
+ * approval of a payer, which the system writes down in their name.
+ */
+export function isAsked({
+  author_kind,
+  author_id,
+}: Pick<ConfiguratorMessage, "author_kind" | "author_id">): boolean {
+  return (
+    author_kind === "person" || (author_kind === "system" && author_id !== null)
+  );
+}
+/** Whether the server has what was sent after `sequence`. */
 export function hasPromptAfter(
   messages: readonly ConfiguratorMessage[],
   sequence: number,
 ): boolean {
   return messages.some(
-    (message) =>
-      message.author_kind === "person" && message.sequence > sequence,
+    (message) => isAsked(message) && message.sequence > sequence,
   );
 }
 /** A turn that runs longer than this was lost, not slow. */
@@ -87,7 +122,7 @@ export function waitingSince(
   now: number,
 ): number | null {
   const last = messages.at(-1);
-  if (last?.author_kind !== "person") return null;
+  if (!last || !isAsked(last)) return null;
   const asked = Date.parse(last.created_at);
   return now - asked < TURN_MS ? asked : null;
 }
@@ -111,7 +146,16 @@ export function changesByCall({
   };
 }
 
-const telling = ["name", "label", "slug", "title", "kind", "role", "plugin_id"];
+const telling = [
+  "name",
+  "label",
+  "slug",
+  "title",
+  "plugin",
+  "kind",
+  "role",
+  "plugin_id",
+];
 /** The argument that tells one call of a tool from the next. */
 export function mainArgument(call: ShownCall): string | null {
   for (const name of telling) {

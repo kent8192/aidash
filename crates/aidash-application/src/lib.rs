@@ -157,7 +157,7 @@ pub enum Error {
 	},
 	#[error("Kubernetes observations unavailable; check service account and API connectivity")]
 	OrchestrationUnavailable,
-	#[error("OpenRouter returned {status}: {reason}")]
+	#[error("the model provider returned {status}: {reason}")]
 	ProviderRejected { status: u16, reason: String },
 	/// A streamed response produced no data within the stall timeout.
 	#[error("model provider stream stalled")]

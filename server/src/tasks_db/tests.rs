@@ -337,7 +337,6 @@ async fn every_kind_of_call_reads_back_and_counts_the_same_for_its_tenant() {
 			output_tokens: 5,
 		};
 		let turn = Turn {
-			engine: Some("Paid".into()),
 			spending: asked,
 			..Default::default()
 		};
@@ -348,7 +347,7 @@ async fn every_kind_of_call_reads_back_and_counts_the_same_for_its_tenant() {
 					tenant_id,
 					title: String::new(),
 					created_by: owner,
-					selected_engine: None,
+					approved_payers: Default::default(),
 					created_at: now,
 					updated_at: now,
 				})
@@ -365,6 +364,7 @@ async fn every_kind_of_call_reads_back_and_counts_the_same_for_its_tenant() {
 					sequence: 0,
 					author_kind: AuthorKind::Configurator,
 					author_id: Some(owner),
+					engine: None,
 					body: String::new(),
 					tool_calls: Vec::new(),
 					diffs: Vec::new(),

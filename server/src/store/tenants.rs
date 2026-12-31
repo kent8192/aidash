@@ -257,6 +257,8 @@ pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, Date
 	let month = BudgetMonth::of(now);
 	let tenant = read_tenant(tx, id).await?;
 	let owner = tenant.owner_identity_id;
+	let mut registry = registry::load(tx, &tenant).await?;
+	registry.operator = super::configurator::operator(tx, id).await?;
 	let state = TenantState {
 		members: read_members(tx, id).await?,
 		invitations: read_invitations(tx, id).await?,
@@ -267,7 +269,7 @@ pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, Date
 			.map(|(workspace, _)| (workspace.id, workspace))
 			.collect(),
 		joined: Vec::new(),
-		registry: registry::load(tx, &tenant).await?,
+		registry,
 		offering: offering(),
 		spending: scope::tenant_month_spend(tx, month.starts_at(), month.ends_at()).await?,
 		tenant,
@@ -330,6 +332,8 @@ pub(crate) async fn save(
 		}
 	}
 	registry::save(tx, tenant, &before.registry, &state.registry).await?;
+	let (old, new) = (&before.registry.operator, &state.registry.operator);
+	super::configurator::save_operator(tx, tenant, old, new, now).await?;
 	for (id, workspace) in &state.workspaces {
 		if before.workspaces.contains_key(id) {
 			continue;

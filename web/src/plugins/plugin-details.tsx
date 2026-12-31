@@ -35,6 +35,8 @@ function SourceName({ source }: { source: PluginSource }) {
       return copy.marketplace(source.plugin_id, source.version);
     case "artifact":
       return copy.artifact(source.artifact_id, source.version);
+    case "authored":
+      return copy.authored(source.digest.replace("sha256:", "").slice(0, 12));
   }
 }
 

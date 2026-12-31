@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { useState } from "react";
 import { queries, registry } from "../api/queries";
 import type { AgentEngine, AgentHarness, EngineKind } from "../api/types";
 import { Choice } from "../components/choice";
@@ -13,6 +14,7 @@ import { Field, useCopy } from "../ui";
 import { agentCopy } from "./copy";
 import { engineKinds, harnessNames, payingConnections } from "./engine";
 import { EngineMark, useEngineName } from "./engine-mark";
+import { useHarnesses } from "./use-harnesses";
 
 /** What the fields hold, whichever engine it belongs to. */
 type EngineDraft = {
@@ -50,11 +52,17 @@ export function EngineFields({
 }) {
   const copy = useCopy(agentCopy);
   const name = useEngineName();
+  const runnable: readonly EngineKind[] = ["internal_model", ...useHarnesses()];
+  // What the Agent already runs on stays in sight, even where it cannot run.
+  const [first] = useState(draft.kind);
+  const kinds = engineKinds.filter(
+    (kind) => kind === first || runnable.includes(kind),
+  );
   return (
     <Group legend={copy.engine}>
       <Hint>{copy.engineBody}</Hint>
       <div className="grid gap-2 sm:grid-cols-2">
-        {engineKinds.map((kind) => (
+        {kinds.map((kind) => (
           <Choice
             key={kind}
             name="engine"
@@ -75,6 +83,10 @@ export function EngineFields({
       </div>
       {draft.kind === "internal_model" ? (
         <InternalFields draft={draft} setDraft={setDraft} />
+      ) : !runnable.includes(draft.kind) ? (
+        <Notice tone="warning">
+          {copy.unsupported(harnessNames[draft.kind])}
+        </Notice>
       ) : (
         <ExternalFields
           harness={draft.kind}

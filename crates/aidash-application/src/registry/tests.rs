@@ -130,6 +130,69 @@ fn a_connection_pays_only_for_what_it_is_for(
 	);
 }
 
+/// The key that a person pasted calls the API of the service that issued it, and that only where
+/// Aidash itself holds the key.
+#[rstest]
+#[case("openrouter", "https://openrouter.ai/api/v1", false)]
+#[case("anthropic", "https://api.anthropic.com/v1", true)]
+#[case("google", "https://generativelanguage.googleapis.com/v1beta", true)]
+#[case("gemini", "https://generativelanguage.googleapis.com/v1beta", true)]
+#[case("openai", "https://api.openai.com/v1", true)]
+fn a_model_is_called_at_the_service_of_its_connection(
+	#[case] provider: &str,
+	#[case] endpoint: &str,
+	#[case] direct: bool,
+) {
+	let (mut state, owner) = of_kind(TenantKind::Shared);
+	let draft = ConnectionDraft {
+		name: "Models".into(),
+		provider: provider.into(),
+		destinations: None,
+		operations: None,
+		workspace_scope: None,
+	};
+	let (id, _) = state.draft_connection(owner, draft, NOW).unwrap();
+	let model = ModelDraft {
+		slug: " some-model ".into(),
+		label: "Fast".into(),
+		source: ModelSource::Connection { connection_id: id },
+	};
+	let saved = state.save_model(owner, &model, NOW).unwrap();
+	assert_eq!(saved.definition.endpoint, endpoint);
+	assert_eq!(saved.definition.model_id, "some-model");
+	assert_eq!(saved.definition.direct_provider().is_some(), direct);
+	assert_eq!(saved.connection_id, Some(id));
+	for managed in [Offering::Cloud, Offering::Dedicated] {
+		state.offering = managed;
+		assert_eq!(state.save_model(owner, &model, NOW).is_err(), direct);
+	}
+}
+
+#[test]
+fn a_service_without_models_pays_for_none() {
+	let (mut state, owner) = of_kind(TenantKind::Shared);
+	let draft = ConnectionDraft {
+		name: "Code".into(),
+		provider: "github".into(),
+		destinations: Some(hosts(&["api.github.com"])),
+		operations: Some(hosts(&[INFERENCE])),
+		workspace_scope: None,
+	};
+	let (id, _) = state.draft_connection(owner, draft, NOW).unwrap();
+	let model = ModelDraft {
+		slug: "some-model".into(),
+		label: "Fast".into(),
+		source: ModelSource::Connection { connection_id: id },
+	};
+	assert!(
+		state
+			.save_model(owner, &model, NOW)
+			.unwrap_err()
+			.words()
+			.contains("github")
+	);
+}
+
 #[test]
 fn a_model_call_asks_its_connection_again_each_time() {
 	let (mut state, owner) = of_kind(TenantKind::Shared);

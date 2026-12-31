@@ -67,6 +67,7 @@ test.describe("a Tenant where nothing can work yet", () => {
     await start(page).click();
     const card = setup(page);
     await expect(card.getByRole("heading")).toBeFocused();
+    await expect(card.getByRole("radio", { name: /^API key/ })).toBeVisible();
     await expect(card.getByRole("radio")).toHaveCount(4);
     await expect(request(page)).toHaveValue("Compare three papers");
     expect(world.requests).toEqual([]);
@@ -192,6 +193,40 @@ test.describe("a Tenant where nothing can work yet", () => {
     expect(agents.map(({ name, model_id }) => [name, model_id])).toEqual([
       ["GPT-6.3", models[0].id],
     ]);
+  });
+
+  test("an External Agent that the server cannot run is not offered", async ({
+    page,
+    world,
+  }) => {
+    world.session!.harnesses = [];
+    await page.goto(home);
+    await request(page).fill("Compare three papers");
+    await start(page).click();
+    const card = setup(page);
+    await expect(
+      card.getByRole("radio", { name: "Anthropic Powers internal Models" }),
+    ).toBeChecked();
+    for (const name of ["Claude Code", "Codex", "Antigravity"])
+      await expect(card).not.toContainText(name);
+    // The key pays for a Model then, and the best one is written in already.
+    await card.getByLabel("Anthropic API key").fill("sk-fixture");
+    await expect(card.getByLabel("Model ID")).toHaveValue("claude-opus-5-6");
+    await card.getByRole("button", { name: "Save & continue" }).click();
+    await started(page, "Compare three papers");
+    const { agents, models } = world.registries[personalTenant];
+    expect(models.map(({ slug }) => slug)).toEqual(["claude-opus-5-6"]);
+    expect(agents.map(({ name, model_id }) => [name, model_id])).toEqual([
+      ["Claude Opus 5.6", models[0].id],
+    ]);
+
+    await page.goto(`/t/${personalTenant}/registry?kind=agents`);
+    await page.getByRole("button", { name: "Create Agent" }).first().click();
+    const form = page.getByRole("dialog", { name: "Create Agent" });
+    await expect(
+      form.getByRole("radio", { name: /^Internal Model/ }),
+    ).toBeVisible();
+    await expect(form.getByRole("radio", { name: /^Codex/ })).toHaveCount(0);
   });
 
   test("a sign-in that is there already is offered, and nothing is forced", async ({
