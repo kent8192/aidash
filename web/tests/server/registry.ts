@@ -47,7 +47,7 @@ function usable(registry: Registry, workspace: string): Registry {
     id === null || connections.some((connection) => connection.id === id);
   const models = registry.models.filter(
     ({ source }) =>
-      source.kind === "chatgpt_plan" || reaches(source.connection_id),
+      source?.kind !== "connection" || reaches(source.connection_id),
   );
   return {
     ...registry,
@@ -115,7 +115,7 @@ function checkEngine(
     const model = found(
       registry.models.find(({ id }) => id === engine.model_id),
     );
-    if (tenant.kind === "shared" && model.source.kind === "chatgpt_plan")
+    if (tenant.kind === "shared" && model.source?.kind === "chatgpt_plan")
       refuse(422, "personal_tenant_only");
     return;
   }

@@ -11,6 +11,6 @@ export const planConnectionApi: PlanConnectionApi = {
   disconnect: api.plan.disconnect,
   models: async (tenant, options) =>
     (await api.models.list(tenant, options)).filter(
-      (model) => model.source.kind === "chatgpt_plan",
+      (model) => model.source?.kind === "chatgpt_plan",
     ),
 };

@@ -2,7 +2,7 @@ import type {
   Connection,
   ConnectionPatch,
   ConnectionScope,
-  Model,
+  ModelSource,
   NewConnection,
   NewModel,
 } from "../api/types.ts";
@@ -87,7 +87,7 @@ export function newConnection(
   };
 }
 /** The model that the form names, paid through `source`. */
-export function newModel(form: FormData, source: Model["source"]): NewModel {
+export function newModel(form: FormData, source: ModelSource): NewModel {
   const value = (name: string) => String(form.get(name) ?? "").trim();
   return { label: value("label"), slug: value("slug"), source };
 }

@@ -151,6 +151,18 @@ fn operation(path: &str, method: &str) -> Value {
 	if method == "get" && path.ends_with("/monitoring") {
 		parameters.push(json!({"in":"query","name":"window_minutes","schema":{"type":"integer","minimum":15,"maximum":10080}}));
 	}
+	let consent = path == "/auth/desktop/authorize";
+	let in_query: &[&str] = match path {
+		"/auth/desktop/authorize" => &["request"],
+		"/auth/oidc/callback" | "/auth/connections/callback" => &["state", "code"],
+		_ => &[],
+	};
+	if method == "get" {
+		for name in in_query {
+			parameters
+				.push(json!({"in":"query","name":name,"required":true,"schema":{"type":"string"}}));
+		}
+	}
 	let tus = path.contains("/uploads");
 	if tus && method != "options" {
 		parameters.push(
@@ -161,9 +173,19 @@ fn operation(path: &str, method: &str) -> Value {
 		}
 	}
 	let mut spec = json!({"operationId":format!("{method}_{name}"),"parameters":parameters,
-        "responses":{"400":{"description":"Invalid request"},"401":{"description":"Sign in required"},"403":{"description":"Insufficient access"},"404":{"description":"Resource not found"},"409":{"description":"Concurrent change or stale generation","content":{"application/json":{"schema":{"type":"object","properties":{"current_version":{"type":"integer"},"error":{"type":"string"}}}}}},"422":{"description":"Invalid state or reference"}}});
+        "responses":{"400":{"description":"Invalid request"},"401":{"description":"Sign in required"},"403":{"description":"Insufficient access"},"404":{"description":"Resource not found"},"409":{"description":"Concurrent change or stale generation","content":{"application/json":{"schema":{"type":"object","properties":{"current_version":{"type":"integer"},"error":{"type":"string"}}}}}},"422":{"description":"Invalid state or reference"},"503":{"description":"Temporarily unavailable"}}});
+	if tus {
+		spec["responses"]["412"] =
+			json!({"description":"Another version of the resumable upload protocol"});
+		if method == "patch" {
+			spec["responses"]["413"] = json!({"description":"Part too large"});
+			spec["responses"]["415"] = json!({"description":"Not application/offset+octet-stream"});
+		}
+	}
 	let media = if path.ends_with("/stream") {
 		"text/event-stream"
+	} else if consent {
+		"text/html"
 	} else if path.ends_with("/content") {
 		"application/octet-stream"
 	} else {
@@ -171,6 +193,7 @@ fn operation(path: &str, method: &str) -> Value {
 	};
 	let result = match (path, method) {
 		("/api/scaling/worker-demand", _) => json!({"$ref":"#/components/schemas/WorkerDemand"}),
+		_ if consent => json!({"type":"string"}),
 		_ if media != "application/json" => json!({"type":"string","format":"binary"}),
 		_ => response_schema(path, method),
 	};
@@ -182,8 +205,11 @@ fn operation(path: &str, method: &str) -> Value {
 			"/auth/activity" | "/api/executions/{run}/live-preview/stop" | "/auth/desktop/revoke"
 		) || path.contains("/auth/logout")
 		|| tus;
-	if path == "/auth/oidc/callback" {
-		spec["responses"]["303"] = json!({"description":"Return to the original page","headers":{"Location":{"schema":{"type":"string"}}}});
+	if path == "/auth/oidc/callback" || consent {
+		spec["responses"]["303"] = json!({"description":"Go on at the page that Location names","headers":{"Location":{"schema":{"type":"string"}}}});
+	}
+	if path == "/auth/oidc/callback" || consent && method == "post" {
+		// Such a request ends in the redirect alone.
 	} else if empty {
 		let status = if method == "head" {
 			"200"
@@ -209,6 +235,19 @@ fn operation(path: &str, method: &str) -> Value {
 	{
 		let mut schema = input_schema(path);
 		let mut media = "application/json";
+		let fields: &[&str] = match path {
+			"/auth/desktop/authorize" => &["request", "csrf"],
+			"/auth/backchannel-logout" => &["logout_token"],
+			_ => &[],
+		};
+		if !fields.is_empty() {
+			media = "application/x-www-form-urlencoded";
+			let properties: serde_json::Map<_, _> = fields
+				.iter()
+				.map(|&name| (name.to_owned(), json!({"type":"string"})))
+				.collect();
+			schema = json!({"type":"object","required":fields,"properties":properties});
+		}
 		if tus && method == "patch" {
 			media = "application/offset+octet-stream";
 			schema = json!({"type":"string","format":"binary"});
@@ -237,7 +276,9 @@ fn operation(path: &str, method: &str) -> Value {
 pub fn document() -> Value {
 	let mut schemas: Value =
 		serde_json::from_str(include_str!("api_schema/models.json")).expect("Workspace DTOs");
-	schemas["WorkerDemand"] = json!(schemars::schema_for!(aidash_domain::scaling::WorkerDemand));
+	schemas["WorkerDemand"] = described::<aidash_domain::scaling::WorkerDemand>();
+	schemas["DutyEventInput"] = described::<aidash_domain::duties::events::EventInput>();
+	schemas["TenantSecret"] = described::<aidash_application::workspace_secrets::Metadata>();
 	let mut doc = json!({"openapi":"3.1.0","info":{"title":"Aidash Workspace API","version":env!("CARGO_PKG_VERSION")},"paths":{},
         "components":{"securitySchemes":{"session":{"type":"apiKey","in":"cookie","name":"aidash-session"},"bearer":{"type":"http","scheme":"bearer"}},
             "schemas":schemas},
@@ -251,6 +292,13 @@ pub fn document() -> Value {
 		}
 	}
 	doc
+}
+/// A type that no client type describes. References into the schema itself would mean another place
+/// in the document, so nothing is referred to.
+fn described<T: schemars::JsonSchema>() -> Value {
+	let settings =
+		schemars::generate::SchemaSettings::draft2020_12().with(|to| to.inline_subschemas = true);
+	json!(settings.into_generator().into_root_schema_for::<T>())
 }
 fn reference(name: &str) -> Value {
 	if let Some(item) = name.strip_suffix("[]") {
@@ -296,6 +344,8 @@ fn response_schema(path: &str, method: &str) -> Value {
 		"/plan-connections/chatgpt" => {
 			return json!({"anyOf":[reference("PlanAuthorizationStarted"),reference("PlanAuthorizationCompleted"),reference("PlanAuthorizationReceived")]});
 		}
+		"/secrets" => "TenantSecret[]",
+		"/secrets/{name}" => "TenantSecret",
 		"/models" if get => {
 			return json!({"type":"object","required":["models"],"properties":{"models":reference("Model[]")}});
 		}
@@ -378,6 +428,9 @@ fn input_schema(path: &str) -> Value {
 		"/connections" => "NewConnection",
 		"/connections/{id}" => "ConnectionPatch",
 		"/connections/{id}/secret" => "ConnectionSecret",
+		"/secrets/{name}" => {
+			return json!({"type":"object","required":["expected_revision"],"properties":{"expected_revision":{"type":"integer","minimum":0},"value":{"type":"string"},"hosts":{"type":"array","items":{"type":"string"}}}});
+		}
 		"/external-agent-profiles/{harness}/callback" => "ExternalAgentCallback",
 		"/models" => "NewModel",
 		"/agents" => "NewAgent",
@@ -408,6 +461,7 @@ fn input_schema(path: &str) -> Value {
 		"/scripts/{id}/invoke" => "ScriptInvocation",
 		"/duties" | "/duties/{id}/enable" => "DutyDefinition",
 		"/duties/{id}/advance-consents" => "NewAdvanceConsent",
+		"/duties/{id}/webhook" => "DutyEventInput",
 		"/configurator/sessions" => "NewConfiguratorSession",
 		"/configurator/sessions/{session_id}/messages" => "NewConfiguratorMessage",
 		_ => return json!({"type":"object"}),

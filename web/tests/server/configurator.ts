@@ -27,9 +27,9 @@ const vendors: Record<string, { harness: Api.AgentHarness; label: string }> = {
 function engines({ registry }: InTenant): Api.ConfiguratorEngineOption[] {
   const active = registry.connections.filter(({ state }) => state === "active");
   const models = registry.models.filter(({ source }) =>
-    source.kind === "chatgpt_plan"
-      ? registry.plan?.state === "active"
-      : active.some(({ id }) => id === source.connection_id),
+    source?.kind === "connection"
+      ? active.some(({ id }) => id === source.connection_id)
+      : !source || registry.plan?.state === "active",
   );
   return [
     ...models.map(

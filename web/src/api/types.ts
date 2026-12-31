@@ -208,12 +208,14 @@ export type Model = {
   slug: string;
   label: string;
   provider: string;
-  /** The Connection that pays, or the ChatGPT Plan of a Personal Tenant. */
-  source:
-    | { kind: "connection"; connection_id: string }
-    | { kind: "chatgpt_plan" };
+  /** `null` for a model whose endpoint asks for no key. */
+  source: ModelSource | null;
 };
-export type NewModel = Pick<Model, "slug" | "label" | "source">;
+/** The Connection that pays, or the ChatGPT Plan of a Personal Tenant. */
+export type ModelSource =
+  | { kind: "connection"; connection_id: string }
+  | { kind: "chatgpt_plan" };
+export type NewModel = Pick<Model, "slug" | "label"> & { source: ModelSource };
 
 // Agents, Skills and Plugins -----------------------------------------------
 
