@@ -32,6 +32,8 @@ mod binding;
 pub use binding::{brokered, install_credential_broker};
 pub(crate) use binding::{is_issued, origins, plugin_package};
 mod pod_tools;
+#[cfg(test)]
+mod required_checks_tests;
 mod scratch;
 pub(crate) use scratch::{read as read_private, volume};
 mod tools;
