@@ -82,6 +82,8 @@ Workspace members or polluting Workspace `Dreaming` Memory.
      that its person still administers the Tenant and that the Connection may
      still pay. Both brokers ask it the same again before they read the key,
      before they call the provider and every second while the answer arrives.
+     The Tenant Secret broker sends nothing to these makers for any call that
+     is neither a Run's nor an answer's, whoever signed it.
 
 3. **It writes Plugins and their MCP servers (2026-12-31).**
    - `plugin_files_write` drafts the files of an Agent Plugin: `plugin.json`,
@@ -141,5 +143,6 @@ Workspace members or polluting Workspace `Dreaming` Memory.
 7. Behind the brokers, let a key of each kind pay for an answer. Verify that
    the server never reads the key, that the end of the answer or a revoked
    Connection stops the call before the key is read and while the answer
-   arrives, and that the Key Material broker refuses the server's signing key
-   for a Run.
+   arrives, that the Key Material broker refuses the server's signing key for
+   a Run, and that the Tenant Secret broker refuses a call to a maker that
+   names neither a Run nor an answer.

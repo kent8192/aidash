@@ -4,6 +4,7 @@
 
 use super::*;
 use aidash_application::{
+	configurator::ConfiguratorRepository as _,
 	ports::{NoProgress, WorkspaceRepository as _},
 	provider_access::{Access, Context, Inference, ProviderAccess, Source},
 	registry::{ConnectionDraft, ConnectionState, INFERENCE, TenantConnection},
@@ -889,6 +890,7 @@ async fn a_pasted_key_pays_its_maker_through_the_broker(
 			}),
 			..Default::default()
 		};
+		let ended = store.clone();
 		let access = Arc::new(Answering { store, connection });
 		let clients = aidash_integrations::clients().unwrap();
 		let model = model_provider(clients, config, access, context).unwrap();
@@ -905,6 +907,24 @@ async fn a_pasted_key_pays_its_maker_through_the_broker(
 		assert_eq!(answer.text, "Hello.");
 		assert_eq!((answer.input_tokens, answer.output_tokens), (20, 3));
 		assert_eq!(manager.reads(), 1);
+		// Nor does the server ask for one, whatever the broker still believes.
+		ended
+			.transact_session(
+				outside,
+				tenant,
+				turn.session,
+				move |_, conversation, now| {
+					let entry = conversation.messages.last_mut().unwrap();
+					entry.turn.as_mut().unwrap().ended_at = Some(now);
+					Ok(())
+				},
+			)
+			.await
+			.unwrap();
+		model
+			.infer(outside, question(), &NoProgress)
+			.await
+			.unwrap_err();
 	})
 	.await;
 	let seen = h.upstream.seen.lock().unwrap();

@@ -40,7 +40,9 @@ Connection to the same endpoint, at the same moments. The audit entry has a null
 The Tenant Secret role takes the same subject for the keys of Anthropic, Google
 and OpenAI, which are secrets of the Tenant. It asks about the secret instead of
 the Connection, and needs no variable of its own, since it already accepts the
-server's key.
+server's key. The broker can ask about no other subject, so a call for one to
+`api.anthropic.com`, `generativelanguage.googleapis.com` or `api.openai.com` is
+`403 secret_destination_refused`.
 
 Deploy the Broker before Workers start signing the new output policy
 ([ADR 0005](../../../docs/adr/0005-capability-tokens-are-the-only-broker-authentication.md)).

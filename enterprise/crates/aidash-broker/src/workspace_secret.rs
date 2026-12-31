@@ -6,6 +6,7 @@
 //! It never accepts a secret, destination or Workspace from the request, and it
 //! uses a different identity from the Key Material role.
 use crate::{Bucket, CredentialVersion, Lease, RunAuthority, upstream::Upstream};
+use aidash_application::registry::is_makers_host;
 use aidash_capability::{
 	KeyMaterialError, PublicKeys,
 	workspace_secret::{Attach, SealedSecretSource, SecretClaims, SecretSubject, sealed},
@@ -430,14 +431,20 @@ async fn forward(State(broker): State<Arc<WorkspaceSecretBroker>>, request: Requ
 		}
 		SecretSubject::Operation { .. } | SecretSubject::Workbench { .. } => None,
 	};
+	let Some(host) = origin_host(&claims.destination.origin) else {
+		return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
+	};
+	// The key of a model maker is there for Runs and for answers of the Configurator. No signer
+	// may spend it for a call that nobody can be asked about.
+	let unasked = asked.is_none() && is_makers_host(&host);
+	guard.entry.host = host;
+	if unasked {
+		return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
+	}
 	let lease = asked.map(|asked| Lease::new(&broker.authority, asked));
 	if !Lease::current(&lease).await {
 		return guard.error(StatusCode::FORBIDDEN, BROKER_REJECTED, jti);
 	}
-	let Some(host) = origin_host(&claims.destination.origin) else {
-		return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);
-	};
-	guard.entry.host = host;
 	let secret = if connection {
 		let Some(connections) = &broker.connections else {
 			return guard.error(StatusCode::SERVICE_UNAVAILABLE, BROKER_UNAVAILABLE, jti);

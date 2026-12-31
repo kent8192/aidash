@@ -64,6 +64,13 @@ pub fn inference_host(provider: &str) -> Option<&'static str> {
 	}
 }
 
+/// Whether the maker of a model takes calls at `host`, which a key that a person pasted pays for.
+pub fn is_makers_host(host: &str) -> bool {
+	Provider::DIRECT
+		.iter()
+		.any(|maker| inference_host(maker.id()) == Some(host))
+}
+
 /// How Aidash calls the model that `provider` names `slug`. Endpoints and grants are its own to
 /// choose, never a client's.
 pub fn definition(provider: Provider, slug: &str) -> Result<ModelConfig> {

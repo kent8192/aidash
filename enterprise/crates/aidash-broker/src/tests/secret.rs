@@ -1131,6 +1131,62 @@ async fn an_answer_spends_a_makers_key_only_while_it_goes_on() {
 	assert_eq!(audit(&f, 0)["subject"], "configurator");
 }
 
+/// Nobody can be asked about such a call, so both signers could spend a maker's key at any time.
+#[tokio::test]
+async fn a_call_outside_a_run_and_an_answer_never_reaches_a_model_maker() {
+	let f = SecretFixture::new().await;
+	let id = uuid::Uuid::new_v4();
+	let of_the_tenant = |sub, host: &str| SecretClaims {
+		workspace_id: None,
+		sub,
+		destination: Destination {
+			origin: format!("https://{host}"),
+			path_prefix: "/api/".into(),
+		},
+		..f.claims()
+	};
+	for sub in [
+		SecretSubject::Workbench {
+			tenant_id: TENANT,
+			call: id,
+		},
+		SecretSubject::Operation {
+			tenant_id: TENANT,
+			operation: id,
+		},
+	] {
+		for host in [
+			"api.anthropic.com",
+			"generativelanguage.googleapis.com",
+			"api.openai.com",
+		] {
+			let claims = of_the_tenant(sub.clone(), host);
+			assert_error(
+				f.request(&claims, "GET", "/v1/forward/echo", Body::empty())
+					.await,
+				403,
+				"secret_destination_refused",
+				Some(claims.jti),
+			)
+			.await;
+		}
+	}
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+	let trial = SecretSubject::Workbench {
+		tenant_id: TENANT,
+		call: id,
+	};
+	let other = f
+		.request(
+			&of_the_tenant(trial, HOST),
+			"GET",
+			"/v1/forward/echo",
+			Body::empty(),
+		)
+		.await;
+	assert_eq!(other.status(), 200);
+}
+
 #[tokio::test]
 async fn a_sibling_workspace_outside_the_connection_scope_cannot_use_the_tenants_cached_secret() {
 	let f = SecretFixture::new().await;
