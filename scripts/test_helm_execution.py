@@ -8,7 +8,6 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from urllib.parse import urlsplit
 
 import yaml
 
@@ -403,18 +402,19 @@ class ChartsTest(unittest.TestCase):
             env = self.container_env(objects, '-aidash-' + role)
             self.assertEqual(int(env['AIDASH_DATABASE_CONNECTION_REPLICAS']), replicas)
 
-        triggers = [trigger['metadata'] for trigger in scale['triggers'] if trigger['type'] == 'metrics-api']
+        triggers = [trigger for trigger in scale['triggers'] if trigger['type'] == 'external-push']
         self.assertEqual(len(triggers), 1)
-        trigger = triggers[0]
-        self.assertEqual(trigger['valueLocation'], 'demand_slots')
-        self.assertEqual(trigger['activationTargetValue'], '0')
-        url = urlsplit(trigger['url'])
-        self.assertEqual(url.path, '/api/scaling/worker-demand')
-        self.assertIn(url.scheme, ('http', 'https'))
+        self.assertEqual(triggers[0]['metricType'], 'AverageValue')
+        trigger = triggers[0]['metadata']
+        worker_env = self.container_env(objects, '-aidash-worker')
+        server_env = self.container_env(objects, '-aidash-server')
+        self.assertEqual(trigger['targetSlotsPerWorker'], worker_env['AIDASH_WORKER_SLOTS'])
+        host, port = trigger['scalerAddress'].rsplit(':', 1)
+        self.assertEqual(server_env['AIDASH_SCALING_GRPC_LISTEN'], f'0.0.0.0:{port}')
         services = {obj['metadata']['name']: obj['spec'] for obj in objects if obj['kind'] == 'Service'}
-        service = services[url.hostname.split('.')[0]]
+        service = services[host.split('.')[0]]
         self.assertEqual(service['selector']['app.kubernetes.io/component'], 'server')
-        self.assertIn(url.port or (443 if url.scheme == 'https' else 80), [p['port'] for p in service['ports']])
+        self.assertIn(int(port), [p['port'] for p in service['ports']])
 
     def test_read_only_roles_have_a_writable_temp_directory(self):
         # Several migration roots are staged under the temp directory, and the
