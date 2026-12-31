@@ -101,10 +101,7 @@ impl TaskState {
 	) -> Result<()> {
 		for index in 0..self.operations.len() {
 			let op = &mut self.operations[index];
-			if op.state == OperationState::Reserved && recipients.contains(&op.dispatcher_run_id) {
-				op.state = OperationState::DefinitelyNotSent;
-				op.updated_at = now;
-				op.consent = None;
+			if recipients.contains(&op.dispatcher_run_id) && op.cancel_before_send(now) {
 				let id = op.id;
 				self.invalidate_consents(id);
 				self.wake_dependents(index, now)?;

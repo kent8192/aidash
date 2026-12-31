@@ -78,9 +78,9 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			tokio::select! {
 				biased;
 				done = job.wait() => return done.value.map(|()| false),
-				_ = wait_for_news(news), if participant => {
+				signalled = wait_for_news(news), if participant => {
 					let confirmed = self.runtime.safe_to_cancel_turn(auth, operation);
-					let intent = acp::poll_urgent_cancellation(outside, &*self.repository, auth, operation, confirmed).await;
+					let intent = acp::urgent_cancellation(outside, &*self.repository, auth, operation, confirmed, signalled).await;
 					let intent = match intent {
 						Ok(Some(intent)) => intent,
 						Ok(None) => continue,

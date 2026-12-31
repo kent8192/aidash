@@ -60,27 +60,43 @@ pub async fn poll_urgent_cancellation(
 	operation: OperationId,
 	confirmed: bool,
 ) -> Result<Option<UrgentCancel>> {
-	let pending = repo
-		.read_task(
-			outside,
-			auth.workspace_id,
-			auth.task_id,
-			move |state, now| {
-				if state.admit(auth, now).is_err() {
-					return Ok(false);
-				}
-				Ok(state.next_urgent(auth, now)?.is_some())
-			},
-		)
-		.await?;
-	if !pending {
-		return Ok(None);
+	urgent_cancellation(outside, repo, auth, operation, confirmed, false).await
+}
+
+pub(crate) async fn urgent_cancellation(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	auth: RunAuthority,
+	operation: OperationId,
+	confirmed: bool,
+	signalled: bool,
+) -> Result<Option<UrgentCancel>> {
+	if !signalled {
+		let pending = repo
+			.read_task(
+				outside,
+				auth.workspace_id,
+				auth.task_id,
+				move |state, now| {
+					if state.admit(auth, now).is_err() {
+						return Ok(false);
+					}
+					Ok(state.next_urgent(auth, now)?.is_some())
+				},
+			)
+			.await?;
+		if !pending {
+			return Ok(None);
+		}
 	}
 	repo.transact_task(
 		outside,
 		auth.workspace_id,
 		auth.task_id,
 		move |state, now| {
+			if state.admit(auth, now).is_err() {
+				return Ok(None);
+			}
 			let mut exchange = Exchange::load(state, auth)?;
 			let Some(open) = exchange.turn_mut(operation) else {
 				return Ok(None);

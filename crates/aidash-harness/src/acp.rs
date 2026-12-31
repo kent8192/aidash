@@ -15,6 +15,7 @@ mod prompt;
 mod tools;
 mod urgent;
 
+pub(crate) use urgent::urgent_cancellation;
 pub use urgent::{UrgentCancel, poll_urgent_cancellation};
 
 pub use ending::{Completion, Outcome, Report, complete};

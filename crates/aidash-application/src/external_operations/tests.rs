@@ -681,6 +681,11 @@ fn urgent_invalidates_only_unsent_intents_and_never_retries_an_unknown_dispatch(
 	assert_eq!(ops[0].state, OperationState::DispatchedOutcomeUnknown);
 	assert_eq!(ops[0].last_dispatch(), Some(sent));
 	assert_eq!(ops[1].state, OperationState::DefinitelyNotSent);
+	assert_eq!(ops[1].settled_at, Some(NOW));
+	assert_eq!(
+		ops[1].receipts.last().map(|r| r.outcome),
+		Some(ReceiptOutcome::NotSent)
+	);
 	assert!(state.take_dispatch(a, op.id, None, NOW).is_err());
 	assert!(
 		state

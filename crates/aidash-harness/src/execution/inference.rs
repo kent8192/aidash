@@ -14,25 +14,39 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
 		id: AttemptId,
+		signalled: bool,
 	) -> Result<bool> {
-		let Some(urgent) = self
-			.repository
-			.read_task(
-				outside,
-				auth.workspace_id,
-				auth.task_id,
-				move |state, now| state.next_urgent(auth, now),
-			)
-			.await?
-		else {
-			return Ok(false);
-		};
+		if !signalled {
+			let pending = self
+				.repository
+				.read_task(
+					outside,
+					auth.workspace_id,
+					auth.task_id,
+					move |state, now| {
+						if state.admit(auth, now).is_err() {
+							return Ok(false);
+						}
+						Ok(state.next_urgent(auth, now)?.is_some())
+					},
+				)
+				.await?;
+			if !pending {
+				return Ok(false);
+			}
+		}
 		self.repository
 			.transact_task(
 				outside,
 				auth.workspace_id,
 				auth.task_id,
 				move |state, now| {
+					if state.admit(auth, now).is_err() {
+						return Ok(false);
+					}
+					let Some(urgent) = state.next_urgent(auth, now)? else {
+						return Ok(false);
+					};
 					if !crate::activity::interrupt(state, auth, urgent, now)? {
 						return Ok(false);
 					}
@@ -125,8 +139,8 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				tokio::select! {
 					biased;
 					finished = inference.wait() => break Some(finished.value),
-					_ = wait_for_news(news), if run.role_kind == RunKind::Participant => {
-						if self.interrupt_inference(outside, auth, id).await? {
+					signalled = wait_for_news(news), if run.role_kind == RunKind::Participant => {
+						if self.interrupt_inference(outside, auth, id, signalled).await? {
 							let _ = cancel.send(());
 							if let (Some(late), _) = inference.join().await.value {
 								let receipt = model_calls::usage(&late);
