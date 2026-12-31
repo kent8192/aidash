@@ -58,7 +58,7 @@ impl<R: WorkspaceRepository> DutyWorker<'_, R> {
 		};
 		let call = self
 			.repository
-			.transact(outside, workspace, |state, _| {
+			.read_workspace(outside, workspace, |state, _| {
 				state.filter_call(id, &filter)
 			})
 			.await?;

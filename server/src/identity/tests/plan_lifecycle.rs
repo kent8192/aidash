@@ -164,3 +164,79 @@ async fn personal_plan_refresh_rotates_its_pin_and_disconnect_erases_the_grant()
 	})
 	.await
 }
+
+/// Both run before every model call that a plan pays for, also while others change the Tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_plan_is_checked_without_waiting_for_the_tenant() {
+	use crate::testing::{PATIENCE, rival, running};
+	use app::ports::WorkspaceRepository;
+	let (_db, store, _, person) = crate::testing::workspace().await;
+	let (ws, auth, scope, pin) = test_root(async |outside| {
+		let (tenant, workspace) = app::tenants::first_login(outside, &store, person, Utc::now())
+			.await
+			.unwrap();
+		let scope = Scope::of(&tenant, person).unwrap();
+		let mut service = plan::service(&store).unwrap();
+		service.authorization = Arc::new(ProviderGrant::default());
+		let verifier = SecretString::from("verifier");
+		let redirect = domain::redirect_uri(domain::PASTE_PORT).unwrap();
+		let pending = plans::Pending {
+			scope,
+			state: "state",
+			verifier: &verifier,
+			nonce: "nonce",
+			redirect_uri: &redirect,
+			saved_client: None,
+		};
+		let callback = domain::parse_callback(
+			&format!("{redirect}?state=state&code=code&client_id=client"),
+			&redirect,
+		)
+		.unwrap();
+		Box::pin(service.complete(outside, &scope, pending, &callback, "owner"))
+			.await
+			.unwrap();
+		let auth = running(&store, outside, workspace.id, person).await;
+		// The first turn pins the plan.
+		let first = Box::pin(plan::plan_access(&store, outside, auth))
+			.await
+			.unwrap();
+		(workspace.id, auth, scope, first.pin)
+	})
+	.await;
+
+	let rival = rival(&store, ws).await;
+	let (again, checked) = test_root(async |outside| {
+		let again = Box::pin(plan::plan_access(&store, outside, auth));
+		let again = tokio::time::timeout(PATIENCE, again).await;
+		let checked = store.check_run(outside, &scope, auth, &pin);
+		(again, tokio::time::timeout(PATIENCE, checked).await)
+	})
+	.await;
+	rival.rollback().await.unwrap();
+	let again = again.expect("waited for the lock of the Tenant").unwrap();
+	assert_eq!(again.pin, pin);
+	checked.expect("waited for the lock of the Tenant").unwrap();
+
+	test_root(async |outside| {
+		let pinned = store
+			.transact(outside, ws, |state, _| {
+				let contexts = &mut state.task_mut(auth.task_id)?.contexts;
+				let context = contexts.get_mut(&auth.run_id).unwrap();
+				Ok(std::mem::replace(
+					&mut context["personal_plan"],
+					json!(Uuid::new_v4()),
+				))
+			})
+			.await
+			.unwrap();
+		assert_eq!(pinned, json!(pin.connection));
+		// A Run never goes on with another account than the one it began with.
+		assert!(
+			Box::pin(plan::plan_access(&store, outside, auth))
+				.await
+				.is_err()
+		);
+	})
+	.await;
+}

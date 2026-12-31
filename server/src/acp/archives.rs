@@ -78,7 +78,7 @@ pub(super) async fn restore(
 	kind: Kind,
 ) -> app::Result<Option<ResponseBody>> {
 	let saved = store
-		.transact(outside, auth.workspace_id, move |state, now| {
+		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			let turn = aidash_harness::acp::turn(state, auth, operation, now)?;
 			let from = match kind {
 				Kind::Session => turn.session.map(|(_, saved_by)| saved_by),
@@ -222,16 +222,27 @@ pub(super) async fn prune(
 	let auth = turn.authority;
 	let session = turn.session.as_ref().map(|(_, saved_by)| *saved_by);
 	let (operation, work) = (turn.operation, turn.work);
+	let split = move |state: &WorkspaceState| -> app::Result<(Index, Index)> {
+		let is_used = |saved: &Saved| {
+			saved.operation == operation
+				|| match saved.kind {
+					Kind::Session => Some(saved.operation) == session,
+					Kind::Work => Some(saved.operation) == work,
+				}
+		};
+		Ok(index(state, auth)?.into_iter().partition(is_used))
+	};
+	let is_clean = store
+		.read_workspace(outside, auth.workspace_id, move |state, _| {
+			Ok(split(state)?.1.is_empty())
+		})
+		.await?;
+	if is_clean {
+		return Ok(());
+	}
 	let unused = store
 		.transact(outside, auth.workspace_id, move |state, _| {
-			let is_used = |saved: &Saved| {
-				saved.operation == operation
-					|| match saved.kind {
-						Kind::Session => Some(saved.operation) == session,
-						Kind::Work => Some(saved.operation) == work,
-					}
-			};
-			let (used, unused): (Index, Index) = index(state, auth)?.into_iter().partition(is_used);
+			let (used, unused) = split(state)?;
 			if !unused.is_empty() {
 				state
 					.task_mut(auth.task_id)?

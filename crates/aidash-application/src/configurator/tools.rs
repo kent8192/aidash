@@ -760,7 +760,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		let from = match new.workspace_id {
 			Some(id) => Some(
 				self.repository
-					.transact(outside, id, |state, _| state.access(person))
+					.read_workspace(outside, id, |state, _| state.access(person))
 					.await?,
 			),
 			None => None,

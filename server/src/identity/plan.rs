@@ -48,7 +48,9 @@ pub(crate) async fn plan_access(
 	outside: &mut OutsideTx,
 	authority: aidash_domain::RunAuthority,
 ) -> app::Result<app::provider_access::PlanAccess> {
-	use app::{ports::WorkspaceRepository, provider_access::PlanAccess};
+	use app::{
+		coordination::WorkspaceState, ports::WorkspaceRepository, provider_access::PlanAccess,
+	};
 	let ws = authority.workspace_id;
 	let tenant = store
 		.workspace_tx(outside, ws, async |tx| {
@@ -66,31 +68,55 @@ pub(crate) async fn plan_access(
 	let pin = row.pin();
 	row.require_usable(scope, Utc::now())
 		.map_err(app::Error::Plan)?;
-	store
-		.transact(outside, ws, |state, now| {
-			state.admit(authority, now)?;
-			let requester = state.task(authority.task_id)?.task.requester_identity_id;
-			if Scope::of(&state.tenant, requester)? != scope {
-				return Err(absent());
-			}
-			let context = state
-				.task_mut(authority.task_id)?
+	let id = json!(pin.connection);
+	let admit = |state: &WorkspaceState, now| {
+		state.admit(authority, now)?;
+		let requester = state.task(authority.task_id)?.task.requester_identity_id;
+		if Scope::of(&state.tenant, requester)? != scope {
+			return Err(absent());
+		}
+		Ok(())
+	};
+	// Only the first turn writes the pin. Every later one finds it, and does not stop the Tenant.
+	let is_pinned = store
+		.read_workspace(outside, ws, |state, now| {
+			admit(state, now)?;
+			let Some(context) = state
+				.task(authority.task_id)?
 				.contexts
-				.entry(authority.run_id)
-				.or_insert_with(|| json!({}));
-			let id = json!(pin.connection);
-			if context
-				.as_object_mut()
-				.ok_or_else(absent)?
-				.entry("personal_plan")
-				.or_insert_with(|| id.clone())
-				!= &id
-			{
-				return Err(absent());
+				.get(&authority.run_id)
+			else {
+				return Ok(false);
+			};
+			match context.as_object().ok_or_else(absent)?.get("personal_plan") {
+				None => Ok(false),
+				Some(pinned) if *pinned == id => Ok(true),
+				Some(_) => Err(absent()),
 			}
-			Ok(())
 		})
 		.await?;
+	if !is_pinned {
+		store
+			.transact(outside, ws, |state, now| {
+				admit(state, now)?;
+				let context = state
+					.task_mut(authority.task_id)?
+					.contexts
+					.entry(authority.run_id)
+					.or_insert_with(|| json!({}));
+				if context
+					.as_object_mut()
+					.ok_or_else(absent)?
+					.entry("personal_plan")
+					.or_insert_with(|| id.clone())
+					!= &id
+				{
+					return Err(absent());
+				}
+				Ok(())
+			})
+			.await?;
+	}
 	Ok(PlanAccess {
 		service: Arc::new(service(store)?),
 		scope,
@@ -107,7 +133,7 @@ pub(crate) async fn configurator_plan(
 	person: IdentityId,
 ) -> app::Result<app::provider_access::PlanAccess> {
 	let tenant = store
-		.in_tenant(outside, tenant, async |tx| {
+		.tenant_tx(outside, tenant, async |tx| {
 			connections::access(tx, tenant, person, true).await
 		})
 		.await?;

@@ -200,7 +200,7 @@ async fn sign_in(
 	harness: Harness,
 ) -> crate::Result<Reply> {
 	let open = store
-		.in_tenant(outside, tenant, async |tx| {
+		.tenant_tx(outside, tenant, async |tx| {
 			let owner = own(tx, tenant, person).await?;
 			ExternalAgentAuthMode::select(harness, None, &owner, crate::store::offering())?;
 			let row = find(tx, tenant, harness).await?;
@@ -320,7 +320,7 @@ async fn job_of(
 	attempt: &SignIn,
 ) -> crate::Result<JobRequest> {
 	let (key, profile_id) = store
-		.in_tenant(outside, tenant, async |tx| {
+		.tenant_tx(outside, tenant, async |tx| {
 			let key = AcpProfileKey::of(&tenants::read_tenant(tx, tenant).await?, harness)?;
 			let row = find(tx, tenant, harness).await?.ok_or_else(absent)?;
 			Ok((key, row.id))
@@ -370,7 +370,7 @@ async fn attempt_of(
 	harness: Harness,
 ) -> crate::Result<Option<SignIn>> {
 	Ok(store
-		.in_tenant(outside, tenant, async |tx| {
+		.tenant_tx(outside, tenant, async |tx| {
 			let row = find(tx, tenant, harness).await?.ok_or_else(absent)?;
 			Ok(hold(&row)?.sign_in)
 		})
@@ -467,7 +467,7 @@ async fn callback(
 	let until = tokio::time::Instant::now() + CONFIRM_TIME;
 	loop {
 		let row = store
-			.in_tenant(outside, tenant, async |tx| {
+			.tenant_tx(outside, tenant, async |tx| {
 				find(tx, tenant, harness).await?.ok_or_else(absent)
 			})
 			.await?;
@@ -704,7 +704,7 @@ async fn lent(
 	auth: RunAuthority,
 ) -> app::Result<Option<Lent>> {
 	store
-		.transact(outside, auth.workspace_id, move |state, _| {
+		.read_workspace(outside, auth.workspace_id, move |state, _| {
 			state.task(auth.task_id)?.kept(auth.run_id, LENT)
 		})
 		.await
@@ -719,7 +719,7 @@ pub(super) async fn lend(
 	operation: OperationId,
 ) -> app::Result<Option<Vec<u8>>> {
 	let turn = store
-		.transact(outside, auth.workspace_id, move |state, now| {
+		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			aidash_harness::acp::turn(state, auth, operation, now)
 		})
 		.await?;
@@ -728,7 +728,7 @@ pub(super) async fn lend(
 	}
 	let harness = turn.agent.harness;
 	let row = store
-		.in_tenant(outside, tenant, async |tx| find(tx, tenant, harness).await)
+		.tenant_tx(outside, tenant, async |tx| find(tx, tenant, harness).await)
 		.await?;
 	let Some(row) = row.filter(|row| row.state == "active") else {
 		return Ok(None);
@@ -763,7 +763,7 @@ pub(super) async fn take_back(
 	bytes: Zeroizing<Vec<u8>>,
 ) -> app::Result<()> {
 	let (lent, harness) = store
-		.transact(outside, auth.workspace_id, move |state, _| {
+		.read_workspace(outside, auth.workspace_id, move |state, _| {
 			let task = state.task(auth.task_id)?;
 			let lent: Option<Lent> = task.kept(auth.run_id, LENT)?;
 			let engine = state.engine(task.run(auth.run_id)?)?;

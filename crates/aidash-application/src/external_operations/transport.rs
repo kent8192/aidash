@@ -181,7 +181,7 @@ pub async fn attach_receipt(
 		return Err(Error::Invalid("missing receipt reference".into()));
 	}
 	let operation = repository
-		.transact(outside, workspace_id, move |state, _| {
+		.read_workspace(outside, workspace_id, move |state, _| {
 			let by = state.access(person)?;
 			let task = state.task(task_id)?;
 			by.require_requester_or_administrator(task.task.requester_identity_id)?;

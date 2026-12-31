@@ -641,7 +641,7 @@ pub(super) async fn callback(
 ) -> Result<()> {
 	let Answer { tenant, id, .. } = Answer::of(req)?;
 	let consents = store
-		.in_tenant(outside, tenant, async |tx| {
+		.tenant_tx(outside, tenant, async |tx| {
 			access(tx, tenant, person, true).await?;
 			Ok(consent::waits(&find_connection(tx, tenant, id).await?))
 		})

@@ -317,12 +317,11 @@ impl Repository for Store {
 		pin: &Pin,
 	) -> PortResult<()> {
 		let (tenant, ws) = (owner.tenant_id(), authority.workspace_id);
-		// In the scope of the Run's Workspace, which shows the rows of its Tenant as well.
+		// In the scope of the Run's Workspace, which shows the rows of its Tenant as well. This
+		// runs before every model call, so it does not wait for the others of the Tenant.
 		Ok(self
-			.workspace_tx(outside, ws, async |tx| {
-				crate::lock_tenant(tx, tenant).await?;
-				let now = crate::lock_workspace(tx, ws).await?;
-				let (state, _) = Box::pin(crate::store::load(tx, ws)).await?;
+			.look(outside, ws, async |tx, now| {
+				let (state, _) = Box::pin(crate::store::load_unlocked(tx, ws)).await?;
 				let person = owner.owner_identity_id();
 				let owned = tenants::read_tenant(tx, tenant).await?;
 				Scope::of(&owned, person)

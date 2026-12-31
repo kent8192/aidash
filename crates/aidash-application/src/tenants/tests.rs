@@ -104,6 +104,7 @@ async fn an_owner_deletes_a_shared_tenant_and_nobody_a_personal_one() {
 					.is_err()
 			);
 		}
+		assert_eq!(store.exclusive_transactions(), 0);
 		delete_tenant(outside, &store, &store, owner, acme)
 			.await
 			.unwrap();
@@ -139,6 +140,7 @@ async fn a_personal_tenant_has_several_workspaces_and_keeps_the_last_one() {
 				.await
 				.is_err()
 		);
+		assert_eq!(store.exclusive_transactions(), 0);
 		delete_workspace(outside, &store, &store, owner, open)
 			.await
 			.unwrap();

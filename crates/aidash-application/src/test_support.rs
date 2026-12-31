@@ -22,7 +22,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use std::{
 	collections::{BTreeMap, BTreeSet},
-	sync::{Arc, Mutex, MutexGuard},
+	sync::{
+		Arc, Mutex, MutexGuard,
+		atomic::{AtomicUsize, Ordering},
+	},
 };
 use uuid::Uuid;
 
@@ -30,6 +33,7 @@ use uuid::Uuid;
 /// writes only what it may write in its scope.
 pub struct MemoryRepository {
 	inner: Mutex<Rows>,
+	exclusive: AtomicUsize,
 }
 
 struct Rows {
@@ -133,6 +137,7 @@ impl MemoryRepository {
 				first: None,
 				now,
 			}),
+			exclusive: AtomicUsize::new(0),
 		}
 	}
 
@@ -145,6 +150,12 @@ impl MemoryRepository {
 
 	fn rows(&self) -> MutexGuard<'_, Rows> {
 		self.inner.lock().expect("repository")
+	}
+
+	/// How many transactions would have locked a Tenant in the database. A look at a Workspace or a
+	/// Tenant is none.
+	pub fn exclusive_transactions(&self) -> usize {
+		self.exclusive.load(Ordering::SeqCst)
 	}
 
 	/// The Workspace that the repository was made with.
@@ -186,6 +197,7 @@ impl WorkspaceRepository for MemoryRepository {
 	) -> Result<T> {
 		outside
 			.exclusive(async move || {
+				self.exclusive.fetch_add(1, Ordering::SeqCst);
 				let mut rows = self.rows();
 				let mut next = rows.workspace(workspace)?;
 				let given = (
@@ -238,11 +250,26 @@ impl TenantRepository for MemoryRepository {
 	) -> Result<T> {
 		outside
 			.exclusive(async move || {
+				self.exclusive.fetch_add(1, Ordering::SeqCst);
 				let mut rows = self.rows();
 				let mut next = rows.tenant(tenant)?;
 				let result = change(&mut next, rows.now)?;
 				rows.commit_tenant(next);
 				Ok(result)
+			})
+			.await
+	}
+
+	async fn read_tenant<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		inspect: impl for<'a> FnOnce(&'a TenantState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		outside
+			.exclusive(async move || {
+				let rows = self.rows();
+				inspect(&rows.tenant(tenant)?, rows.now)
 			})
 			.await
 	}
