@@ -461,14 +461,18 @@ impl PluginRepository for Store {
 		let ws = key.workspace_id;
 		let actor = Principal::of(by, ws)?;
 		let (agent_id, plugin_id) = (key.agent_id.to_owned(), key.plugin_id);
-		independent(self, ws, move |tx, now| {
+		alone(self, move |store, outside| {
 			Box::pin(async move {
 				let key = DataKey {
 					workspace_id: ws,
 					plugin_id,
 					agent_id: &agent_id,
 				};
-				stored(tx, actor, key, now).await
+				Ok(store
+					.look(outside, ws, async |tx, now| {
+						stored(tx, actor, key, now).await
+					})
+					.await?)
 			})
 		})
 		.await

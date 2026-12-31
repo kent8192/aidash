@@ -156,6 +156,36 @@ fn visible(state: &WorkspaceState, note: &Note) -> bool {
 	}
 }
 
+pub(super) fn show(
+	state: &WorkspaceState,
+	actor: &Actor,
+	by: Principal,
+	path: &[&str],
+	req: &Request,
+	now: Time,
+) -> Result<Value> {
+	match path {
+		["memory", "search"] => {
+			let lookup = Lookup {
+				query: req.query.get("q").filter(|s| !s.is_empty()).cloned(),
+				..Default::default()
+			};
+			Ok(json!(state.memory_lookup(by, &lookup, now)?))
+		}
+		["memory", "notes"] => {
+			person(actor)?;
+			let mut notes: Vec<_> = state
+				.memory
+				.values()
+				.filter(|note| visible(state, note))
+				.collect();
+			notes.sort_by_key(|note| (std::cmp::Reverse(note.updated_at), note.id));
+			Ok(json!(notes))
+		}
+		_ => Err(Error::NotFound("Memory endpoint".into())),
+	}
+}
+
 pub(super) fn handle(
 	state: &mut WorkspaceState,
 	actor: &Actor,
@@ -165,33 +195,16 @@ pub(super) fn handle(
 	now: Time,
 ) -> Result<Value> {
 	match (req.method.as_str(), path) {
-		("GET" | "POST", ["memory", "search"]) => {
-			let lookup = if req.method == "GET" {
-				Lookup {
-					query: req.query.get("q").filter(|s| !s.is_empty()).cloned(),
-					..Default::default()
-				}
-			} else {
-				let mut body = req.json()?;
-				if let Some(fields) = body.as_object_mut()
-					&& let Some(q) = fields.remove("q")
-					&& fields.insert("query".into(), q).is_some()
-				{
-					return Err(Error::Invalid("Supply q or query once".into()));
-				}
-				serde_json::from_value(body)?
-			};
+		("POST", ["memory", "search"]) => {
+			let mut body = req.json()?;
+			if let Some(fields) = body.as_object_mut()
+				&& let Some(q) = fields.remove("q")
+				&& fields.insert("query".into(), q).is_some()
+			{
+				return Err(Error::Invalid("Supply q or query once".into()));
+			}
+			let lookup: Lookup = serde_json::from_value(body)?;
 			Ok(json!(state.memory_lookup(by, &lookup, now)?))
-		}
-		("GET", ["memory", "notes"]) => {
-			person(actor)?;
-			let mut notes: Vec<_> = state
-				.memory
-				.values()
-				.filter(|note| visible(state, note))
-				.collect();
-			notes.sort_by_key(|note| (std::cmp::Reverse(note.updated_at), note.id));
-			Ok(json!(notes))
 		}
 		("POST", ["memory", "notes"]) => {
 			let new: New = serde_json::from_value(req.json()?)?;

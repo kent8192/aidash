@@ -344,20 +344,20 @@ impl Repository for Store {
 			.await?)
 	}
 	async fn read_snapshot(&self, outside: &mut OutsideTx, owner: &Scope) -> PortResult<Snapshot> {
-		locked(
-			self,
-			outside,
-			owner.tenant_id(),
-			owner.owner_identity_id(),
-			false,
-			|row, db_now| {
-				Ok(Snapshot {
-					row: row.as_ref().map(Row::metadata).transpose()?,
-					claim: row.as_ref().map(Row::phase).transpose()?,
-					db_now,
-				})
-			},
-		)
+		let tenant = owner.tenant_id();
+		// One row holds all of it. Whoever acts on a snapshot takes the lock and compares the
+		// revision and the claim again.
+		self.tenant_tx(outside, tenant, async |tx| {
+			let db_now = crate::store::clock(tx).await?;
+			let owned = tenants::read_tenant(tx, tenant).await?;
+			Scope::of(&owned, owner.owner_identity_id()).map_err(|_| connections::denied())?;
+			let row = Row::of(tx, tenant).await?;
+			Ok(Snapshot {
+				row: row.as_ref().map(Row::metadata).transpose()?,
+				claim: row.as_ref().map(Row::phase).transpose()?,
+				db_now,
+			})
+		})
 		.await
 	}
 	async fn settled_row(

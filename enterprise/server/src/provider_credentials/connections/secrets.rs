@@ -139,7 +139,7 @@ impl Managed {
 		self.store
 			.pool
 			.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), async |tx| {
-				administrator(tx, tenant, person).await?;
+				administers(tx, tenant, person).await?;
 				Reply::json(
 					Resource::rows(tx, tenant.get())
 						.await?

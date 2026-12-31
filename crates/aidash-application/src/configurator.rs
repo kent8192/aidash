@@ -329,6 +329,21 @@ pub trait ConfiguratorRepository: Send + Sync {
 		) -> Result<T>
 		+ Send,
 	) -> Result<T>;
+	/// Look at one session and its Tenant and change nothing, as
+	/// [`TenantRepository::read_tenant`] does.
+	async fn read_session<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		session: Uuid,
+		inspect: impl for<'a> FnOnce(&'a TenantState, &'a Conversation, DateTime<Utc>) -> Result<T>
+		+ Send,
+	) -> Result<T> {
+		self.transact_session(outside, tenant, session, |state, conversation, now| {
+			inspect(state, conversation, now)
+		})
+		.await
+	}
 	/// What the sign-ins of the Tenant's people told about them.
 	async fn people(
 		&self,
@@ -450,7 +465,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		person: IdentityId,
 	) -> Result<TenantAccess> {
 		self.repository
-			.transact_tenant(outside, tenant, |state, _| administrator(state, person))
+			.read_tenant(outside, tenant, |state, _| administrator(state, person))
 			.await
 	}
 
@@ -462,7 +477,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 	) -> Result<Status> {
 		let (tenant_kind, available_engines) = self
 			.repository
-			.transact_tenant(outside, tenant, |state, _| {
+			.read_tenant(outside, tenant, |state, _| {
 				administrator(state, person)?;
 				Ok((state.tenant.kind, self.engines(state)))
 			})
@@ -527,7 +542,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		session: Uuid,
 	) -> Result<SessionDetail> {
 		self.repository
-			.transact_session(outside, tenant, session, |state, conversation, now| {
+			.read_session(outside, tenant, session, |state, conversation, now| {
 				administrator(state, person)?;
 				Ok(conversation.clone().detail(now))
 			})

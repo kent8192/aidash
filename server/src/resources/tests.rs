@@ -146,7 +146,7 @@ async fn deleting_a_widely_read_source_hides_every_derived_episode_before_rebuil
 				assert!(!found.has_more);
 				assert_eq!(found.notes.len(), 1);
 				assert_eq!(found.notes[0].id, kept);
-				let editor = memory::handle(
+				let editor = memory::show(
 					state,
 					&member(owner),
 					by,

@@ -7,7 +7,8 @@ use crate::{
 	store::tenants,
 };
 use aidash_application::{
-	self as app, OutsideTx, plugins::Caller as By, ports::WorkspaceRepository,
+	self as app, OutsideTx, coordination::WorkspaceState, plugins::Caller as By,
+	ports::WorkspaceRepository,
 };
 use aidash_domain::{
 	ForbiddenReason, RunAuthority, TenantAccess, TenantId, WorkspaceId, ids::IdentityId,
@@ -88,6 +89,7 @@ impl Principal {
 		})
 	}
 
+	/// Without the Workspace's lock it has to run in [`Store::look`].
 	async fn check(self, tx: &mut Tx, ws: WorkspaceId, now: DateTime<Utc>) -> Result<String> {
 		match self {
 			Self::Person(person) => {
@@ -97,7 +99,7 @@ impl Principal {
 			Self::Run(auth) => {
 				// Use the same access, Task and lease checks as a
 				// directly executing participant. A live lease alone is insufficient.
-				let (state, _) = Box::pin(crate::store::load(tx, ws)).await?;
+				let (state, _) = crate::store::load_unlocked(tx, ws).await?;
 				Ok(state.participant(auth, now)?.agent_id.clone())
 			}
 		}
@@ -119,26 +121,26 @@ impl Reader {
 		})
 	}
 
-	/// Run `work` in the scope that this reader has, with the Tenant whose Registry it is.
+	/// Run `work`, which writes nothing, in the scope that this reader has, with the Tenant whose
+	/// Registry it is. It takes no lock, and may run more than once.
 	async fn read<T>(
 		self,
 		store: &Store,
 		outside: &mut OutsideTx,
-		work: impl for<'t> AsyncFnOnce(&'t mut Tx, TenantId) -> Result<T>,
+		work: impl for<'t> AsyncFnOnce(&'t mut Tx, TenantId) -> Result<T> + Clone,
 	) -> app::Result<T> {
 		match self {
 			Self::Tenant(access) => {
 				let tenant = access.tenant_id();
 				store
-					.in_tenant(outside, tenant, async |tx| {
+					.tenant_tx(outside, tenant, async move |tx| {
 						tenants::tenant_access(tx, tenant, access.identity_id()).await?;
 						work(tx, tenant).await
 					})
 					.await
 			}
 			Self::Workspace(ws, principal) => Ok(store
-				.workspace_tx(outside, ws, async |tx| {
-					let now = crate::lock_workspace(tx, ws).await?;
+				.look(outside, ws, async move |tx, now| {
 					principal.check(tx, ws, now).await?;
 					let tenant = tenants::workspace_tenant(tx, ws).await?;
 					work(tx, tenant).await
@@ -185,14 +187,14 @@ pub(crate) async fn tenant(
 	path: &[&str],
 	req: &Request,
 ) -> Result<Reply> {
-	let by = store
-		.in_tenant(outside, tenant, async |tx| {
-			tenants::tenant_access(tx, tenant, person).await
-		})
-		.await?;
-	if req.method != "GET" {
+	let access = async |tx: &mut Tx| tenants::tenant_access(tx, tenant, person).await;
+	let by = if req.method == "GET" {
+		store.tenant_tx(outside, tenant, access).await?
+	} else {
+		let by = store.in_tenant(outside, tenant, access).await?;
 		by.require_administrator(tenant)?;
-	}
+		by
+	};
 	match path.first().copied() {
 		Some("scripts") => scripts::registry(store, outside, by, path, req).await,
 		Some("plugins") => plugins::registry(store, outside, by, path, req).await,
@@ -209,21 +211,26 @@ pub(crate) async fn handle(
 	path: &[&str],
 	req: &Request,
 ) -> Result<Reply> {
-	let (person, run) = store
-		.transact(outside, ws, |state, now| {
-			let access = state.access(caller.person)?;
-			let run = if let Some(authority) = caller.run {
-				let task = state.task(authority.task_id)?;
-				let run = task.run(authority.run_id)?;
-				run.admits_work_on(ws, authority.task_id, &authority, now)
-					.map_err(aidash_domain::Error::from)?;
-				Some(run.clone())
-			} else {
-				None
-			};
-			Ok((access, run))
-		})
-		.await?;
+	let admit = |state: &WorkspaceState, now| {
+		let access = state.access(caller.person)?;
+		let run = if let Some(authority) = caller.run {
+			let task = state.task(authority.task_id)?;
+			let run = task.run(authority.run_id)?;
+			run.admits_work_on(ws, authority.task_id, &authority, now)
+				.map_err(aidash_domain::Error::from)?;
+			Some(run.clone())
+		} else {
+			None
+		};
+		Ok::<_, app::Error>((access, run))
+	};
+	let (person, run) = if req.method == "GET" {
+		store.read_workspace(outside, ws, admit).await?
+	} else {
+		store
+			.transact(outside, ws, |state, now| admit(state, now))
+			.await?
+	};
 	let by = match (&run, &caller.run) {
 		(Some(run), Some(auth)) => Actor::Run(run, auth),
 		_ => Actor::Person(person),

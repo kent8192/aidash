@@ -147,6 +147,42 @@ impl Store {
 		let scope = self.scope(outside, workspace).await?;
 		self.pool.atomic_with(outside, &scope, work).await
 	}
+	/// Run `read`, which writes nothing, in the scope of one Workspace without a lock. It is for
+	/// what a [`WorkspaceState`] does not have, and gets a time before everything that it reads.
+	///
+	/// A part that a commit tore has to fail with [`Error::Internal`], as [`load_unlocked`] does.
+	/// Then `read` runs again, and in the end under the locks of the Tenant and the Workspace.
+	/// Whatever else it refuses is its answer.
+	pub(crate) async fn look<T>(
+		&self,
+		outside: &mut OutsideTx,
+		workspace: WorkspaceId,
+		read: impl for<'t> AsyncFnOnce(&'t mut Tx, DateTime<Utc>) -> Result<T> + Clone,
+	) -> Result<T> {
+		for _ in 0..UNLOCKED_READS {
+			// The compiler cannot show that a call through `AsyncFn` is `Send`.
+			let read = read.clone();
+			let seen = self
+				.workspace_tx(outside, workspace, async move |tx| {
+					let now = clock(tx).await?;
+					read(tx, now).await
+				})
+				.await;
+			match seen {
+				Err(Error::Internal(error)) => {
+					tracing::debug!(%workspace, %error, "a commit came between the parts of a read");
+				}
+				seen => return seen,
+			}
+		}
+		self.workspace_tx(outside, workspace, async move |tx| {
+			let tenant = tenants::workspace_tenant(tx, workspace).await?;
+			tenants::lock_tenant(tx, tenant).await?;
+			let now = lock_workspace(tx, workspace).await?;
+			read(tx, now).await
+		})
+		.await
+	}
 	/// Look at a Workspace without a lock and without writing anything, so nobody who reads waits
 	/// for the Runs at work.
 	///
@@ -193,7 +229,8 @@ pub(crate) struct Metadata {
 	tasks: tasks_db::Metadata,
 	pub(crate) resources: resources::Metadata,
 }
-pub(crate) async fn clock(tx: &mut Tx) -> Result<DateTime<Utc>> {
+/// The time of the database.
+pub async fn clock(tx: &mut Tx) -> Result<DateTime<Utc>> {
 	let (sql, args) = Query::select()
 		.expr_as(Expr::cust("clock_timestamp()"), Alias::new("at"))
 		.build(PostgresQueryBuilder);
@@ -231,6 +268,17 @@ pub(crate) async fn load(tx: &mut Tx, ws: WorkspaceId) -> Result<(WorkspaceState
 	let mut resources = resources::Metadata::default();
 	Box::pin(resources::load(tx, &mut state, &mut resources)).await?;
 	Ok((state, Metadata { tasks, resources }))
+}
+/// [`load`] for [`Store::look`]. A row that is missing there is one that a commit took between two
+/// of the reads.
+pub(crate) async fn load_unlocked(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+) -> Result<(WorkspaceState, Metadata)> {
+	Box::pin(load(tx, ws)).await.map_err(|error| match error {
+		Error::NotFound(what) => Error::Internal(format!("{what} is missing")),
+		other => other,
+	})
 }
 /// The Tenant, its people and its Registry are read here and never written.
 pub(crate) async fn save(

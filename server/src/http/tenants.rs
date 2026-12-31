@@ -242,7 +242,7 @@ pub(super) async fn handle(
 		("GET", []) => {
 			let summary = own(store, outside, person, id).await?;
 			let usage = store
-				.transact_tenant(outside, id, move |state, now| {
+				.read_tenant(outside, id, move |state, now| {
 					state.access(person)?;
 					Ok(state.usage_summary(now))
 				})
@@ -360,7 +360,7 @@ async fn members(
 	id: TenantId,
 ) -> Result<Vec<Member>> {
 	Ok(store
-		.in_tenant(outside, id, async |tx| {
+		.tenant_tx(outside, id, async |tx| {
 			crate::store::tenants::tenant_access(tx, id, person).await?;
 			let members = crate::store::tenants::read_members(tx, id).await?;
 			let mut profiles = profiles(tx, members.keys().copied()).await?;
@@ -396,7 +396,7 @@ pub(super) async fn invitation(
 			let preview = service::preview_invitation(outside, store, store, &token).await?;
 			let inviter = preview.invited_by;
 			let name = store
-				.in_tenant(outside, preview.tenant_id, async |tx| {
+				.tenant_tx(outside, preview.tenant_id, async |tx| {
 					Ok(profiles(tx, [inviter])
 						.await?
 						.remove(&inviter)

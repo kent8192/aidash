@@ -270,10 +270,14 @@ pub(crate) async fn sdk_identity(
 ) -> Result<(IdentityId, Option<RunAuthority>, Uuid)> {
 	let operation = verify(store, ws, credential)?;
 	let effect = effect(method, tail)?;
+	let identify = async |tx: &mut Tx, now| active(tx, ws, operation, effect, now).await;
+	if method == "GET" {
+		return store.look(outside, ws, identify).await;
+	}
 	store
 		.workspace_tx(outside, ws, async |tx| {
 			let now = crate::lock_workspace(tx, ws).await?;
-			active(tx, ws, operation, effect, now).await
+			identify(tx, now).await
 		})
 		.await
 }
