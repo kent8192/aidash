@@ -360,7 +360,7 @@ export const graphCopy = localized<GraphCopy>(
     previous: "前のイベント",
     next: "次のイベント",
     speed: "再生速度",
-    ghosts: "以降のノードを予告表示",
+    ghosts: "あとで登場する項目も薄く表示",
     time: "タイムライン位置",
     elapsed: (time) => `経過 ${time}`,
     landmarks: "マイルストーンへ移動",
@@ -445,7 +445,7 @@ export const graphCopy = localized<GraphCopy>(
       })[of],
     busy: (busy, all) => `${busy}/${all} 稼働中`,
     held: (held) => `${held} 件ロック中`,
-    later: "後続イベント",
+    later: "登場前",
     askedFor: (person) => `${person} がタスクを作成`,
     revisedGoal: (person, revision) =>
       `${person} がゴールを改訂（v${revision}）`,
