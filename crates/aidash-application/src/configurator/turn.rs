@@ -379,7 +379,14 @@ impl Conversation {
 		self.messages.last_mut().expect("just added")
 	}
 
-	pub(super) fn entry(&mut self, id: Uuid) -> Result<&mut Entry> {
+	pub(super) fn entry(&self, id: Uuid) -> Result<&Entry> {
+		self.messages
+			.iter()
+			.find(|entry| entry.message.id == id)
+			.ok_or_else(|| Error::NotFound("Configurator message".into()))
+	}
+
+	pub(super) fn entry_mut(&mut self, id: Uuid) -> Result<&mut Entry> {
 		self.messages
 			.iter_mut()
 			.find(|entry| entry.message.id == id)
@@ -536,7 +543,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 				self.session,
 				|state, conversation, now| {
 					administrator(state, person)?;
-					let entry = conversation.entry(id)?;
+					let entry = conversation.entry_mut(id)?;
 					entry.require_going_on(now)?;
 					change(state, entry, now)
 				},
@@ -557,7 +564,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Answer<
 				outside,
 				self.tenant,
 				self.session,
-				|_, conversation, now| Ok(change(conversation.entry(id)?, now)),
+				|_, conversation, now| Ok(change(conversation.entry_mut(id)?, now)),
 			)
 			.await
 	}

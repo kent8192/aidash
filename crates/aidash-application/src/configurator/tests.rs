@@ -906,7 +906,7 @@ async fn running(
 			world.tenant,
 			turn.session,
 			move |_, conversation, _| {
-				let entry = conversation.entry(turn.message)?;
+				let entry = conversation.entry_mut(turn.message)?;
 				entry.message.author_id = Some(person);
 				entry.turn = Some(Turn::default());
 				Ok(entry.message.created_at)

@@ -68,6 +68,12 @@ fn conflict() -> Error {
 
 /// An Owner or Administrator manages what the Tenant shares (ADR 0289).
 async fn administrator(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Result<()> {
+	lock_tenant(tx, tenant).await?;
+	administers(tx, tenant, person).await
+}
+
+/// [`administrator`] without the Tenant's lock, for whoever only looks.
+async fn administers(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Result<()> {
 	member(tx, tenant, person)
 		.await?
 		.administrates()
@@ -76,7 +82,6 @@ async fn administrator(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Res
 }
 
 async fn member(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Result<TenantRole> {
-	lock_tenant(tx, tenant).await?;
 	let member = TenantMembers::rows(tx, tenant.get())
 		.await?
 		.into_iter()
@@ -87,6 +92,7 @@ async fn member(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Result<Ten
 
 /// Only an Owner deletes a Tenant.
 async fn owner(tx: &mut Tx, tenant: TenantId, person: IdentityId) -> Result<()> {
+	lock_tenant(tx, tenant).await?;
 	match member(tx, tenant, person).await? {
 		TenantRole::Owner => Ok(()),
 		TenantRole::Administrator | TenantRole::Member => Err(denied()),

@@ -606,7 +606,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 					Default::default()
 				};
 				self.repository
-					.transact_tenant(outside, tenant, move |state, _| {
+					.read_tenant(outside, tenant, move |state, _| {
 						administrator(state, person)?;
 						let registry = &state.registry;
 						Ok(match kind {
@@ -797,7 +797,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		let slug = change.slug;
 		let id = self
 			.repository
-			.transact_tenant(outside, tenant, |state, _| {
+			.read_tenant(outside, tenant, |state, _| {
 				administrator(state, person)?;
 				state
 					.workspaces

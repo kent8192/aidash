@@ -30,7 +30,7 @@ pub(super) fn denied() -> Error {
 	app::Error::ForbiddenBecause(ForbiddenReason::WrongScope).into()
 }
 
-/// The Tenant whose row this transaction has locked, if `person` is in it and, for a change, also
+/// The Tenant of the scope, if `person` is in it and, for a change, also
 /// administrates it.
 pub(super) async fn access(
 	tx: &mut AtomicTransaction,
@@ -750,11 +750,12 @@ async fn route(
 		&& matches!(path, ["connections" | "secrets", ..])
 		&& !reads
 	{
-		store
-			.in_tenant(outside, tenant, async |tx| {
-				access(tx, tenant, person, true).await
-			})
-			.await?;
+		let administers = async |tx: &mut AtomicTransaction| access(tx, tenant, person, true).await;
+		if method == "GET" {
+			store.tenant_tx(outside, tenant, administers).await?;
+		} else {
+			store.in_tenant(outside, tenant, administers).await?;
+		}
 		let reply = broker.manage(outside, person, tenant, path, req).await?;
 		if method != "GET" {
 			store.settle_tenant(outside, tenant).await?;
@@ -792,29 +793,39 @@ async fn route(
 				.await
 			}
 		}
+		("GET", ["connections"]) => Ok(store
+			.tenant_tx(outside, tenant, async |tx| {
+				access(tx, tenant, person, false).await?;
+				Reply::json(
+					Connection::rows(tx, tenant.get())
+						.await?
+						.into_iter()
+						.filter(|row| row.revoked_at.is_none())
+						.map(|row| Ok(summary(&crate::store::registry::connection(row)?)))
+						.collect::<Result<Vec<_>>>()?,
+				)
+			})
+			.await?),
+		("GET", ["secrets"]) => Ok(store
+			.tenant_tx(outside, tenant, async |tx| {
+				access(tx, tenant, person, true).await?;
+				Reply::json(
+					Resource::rows(tx, tenant.get())
+						.await?
+						.into_iter()
+						.filter(|r| r.secret_id.is_some() && r.retired_at.is_none())
+						.map(metadata)
+						.collect::<Result<Vec<_>>>()?,
+				)
+			})
+			.await?),
 		(_, ["plan-connections", "chatgpt"]) => {
 			plan::handle(store, outside, tenant, person, req).await
 		}
 		_ => Ok(store
 			.in_tenant(outside, tenant, async |tx| {
-				access(tx, tenant, person, !reads).await?;
+				access(tx, tenant, person, true).await?;
 				match (method, path) {
-					("GET", ["connections"]) => Reply::json(
-						Connection::rows(tx, tenant.get())
-							.await?
-							.into_iter()
-							.filter(|row| row.revoked_at.is_none())
-							.map(|row| Ok(summary(&crate::store::registry::connection(row)?)))
-							.collect::<Result<Vec<_>>>()?,
-					),
-					("GET", ["secrets"]) => Reply::json(
-						Resource::rows(tx, tenant.get())
-							.await?
-							.into_iter()
-							.filter(|r| r.secret_id.is_some() && r.retired_at.is_none())
-							.map(metadata)
-							.collect::<Result<Vec<_>>>()?,
-					),
 					("PUT" | "DELETE", ["secrets", name]) => {
 						manage_secret(store, tx, tenant, name, req).await
 					}

@@ -12,7 +12,7 @@ use aidash_application::{
 		ConfiguratorProgressSink, EngineCall, ModelChoice, NewPrompt, NewSession, TurnPayer,
 		admit_call,
 	},
-	ports::{ModelProvider, TenantRepository},
+	ports::ModelProvider,
 	provider_access::{
 		Access, Context, CredentialAccess, Inference, KeylessAccess, ProviderAccess, Source,
 	},
@@ -67,7 +67,7 @@ impl TurnAccess {
 			_ => None,
 		};
 		self.store
-			.transact_tenant(outside, tenant_id, move |state, _| {
+			.read_tenant(outside, tenant_id, move |state, _| {
 				admit_call(state, person, connection.map(|id| (id, host.as_str())))
 			})
 			.await

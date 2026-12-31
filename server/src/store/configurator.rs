@@ -340,6 +340,25 @@ impl ConfiguratorRepository for Store {
 		.await
 	}
 
+	/// The messages of a session only grow, so an older session beside a newer Tenant is still one
+	/// that was there. What the Tenant permits is looked at last.
+	async fn read_session<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		id: Uuid,
+		inspect: impl for<'a> FnOnce(&'a TenantState, &'a Conversation, DateTime<Utc>) -> app::Result<T>
+		+ Send,
+	) -> app::Result<T> {
+		let conversation = self
+			.tenant_tx(outside, tenant, async |tx| load(tx, tenant, id).await)
+			.await?;
+		self.read_tenant(outside, tenant, |state, now| {
+			inspect(state, &conversation, now)
+		})
+		.await
+	}
+
 	async fn people(
 		&self,
 		outside: &mut OutsideTx,
