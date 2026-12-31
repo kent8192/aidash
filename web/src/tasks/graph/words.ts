@@ -37,6 +37,7 @@ export type Words = {
   times: (what: string, count: number) => string;
   /** What is not there yet. */
   later: string;
+  interrupted: string;
   tokens: (count: number) => string;
   /** The time of day, to the second. */
   clock: (at: number) => string;
@@ -225,6 +226,7 @@ const wordsOf = (
 
   return {
     later: copy.later,
+    interrupted: task.interrupted,
     step,
     times: copy.times,
     tokens,
@@ -291,11 +293,17 @@ const wordsOf = (
         case "left":
           return copy.left[endOf(event.phase)](from);
         case "posted":
+          if (event.message.recipient_run_ids?.includes(event.to))
+            return copy.directed(from, to);
           return event.message.reply_to_id && event.to !== TASK
             ? copy.repliedTo(from, to)
             : copy.posted[event.message.board_kind ?? "plain"](from);
+        case "peer_wait":
+          return copy.peerWait(from, event.to === TASK ? "" : to);
         case "noticed":
-          return copy.noticed(to);
+          return `${to} · ${task.notices} · ${task.delivery[event.outcome]}`;
+        case "interrupted":
+          return `${to} · ${task.interrupted}`;
         case "read":
           return copy.readSource(to, from);
         case "claimed":
@@ -344,6 +352,12 @@ const wordsOf = (
     },
     verb: (event) => {
       switch (event.verb) {
+        case "peer_wait":
+          return task.wait.peer;
+        case "noticed":
+          return task.delivery[event.outcome];
+        case "interrupted":
+          return task.interrupted;
         case "posted":
           return event.message.reply_to_id
             ? copy.verbs.replied

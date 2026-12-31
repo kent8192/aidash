@@ -31,6 +31,8 @@ const tools = {
   goal_propose: "goal",
   message_post: "post",
   task_wait: "wait",
+  peer_wait: "peer_wait",
+  participant_list: "participants",
   retire: "leave",
   connection_request: "connect",
   connection_call: "call",
@@ -268,6 +270,8 @@ const told = new Set([
   "resource_kind",
   "has_content",
   "notice_id",
+  "peer_wait",
+  "resolved_at",
   "message_id",
 ]);
 const results = new Set(["result", "output", "response", "error"]);
@@ -300,6 +304,7 @@ export const payloadOf = ({
 export const opensUp = (step: Step): boolean => {
   const { action, hasContent } = factsOf(step);
   if (action === "memory") return false;
+  if (action === "notice") return hasContent;
   const { input, output } = payloadOf(step);
   return hasContent || input !== null || output !== null;
 };

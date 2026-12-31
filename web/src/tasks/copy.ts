@@ -2,6 +2,8 @@ import type {
   BoardEntryKind,
   CandidateStatus,
   Judgment,
+  NoticePriority,
+  NoticeDeliveryState,
   RunPhase,
   RunWaitDetail,
   RunWaitReason,
@@ -13,6 +15,12 @@ import { waitOf } from "./model";
 
 export type TaskWords = {
   status: Record<TaskStatus, string>;
+  priority: Record<NoticePriority, string>;
+  delivery: Record<NoticeDeliveryState, string>;
+  interrupted: string;
+  original: string;
+  allParticipants: string;
+  notices: string;
   phase: Record<RunPhase, string>;
   /** Says more than the phase about a Run that waits. */
   wait: Record<RunWaitReason | RunWaitDetail, string>;
@@ -28,6 +36,16 @@ export type TaskWords = {
 /** Words the Task's views share for its states and the people and Runs in it. */
 export const taskWords = localized<TaskWords>(
   {
+    priority: { normal: "Normal", high: "High", urgent: "Urgent" },
+    delivery: {
+      pending: "Pending",
+      presented: "Presented",
+      downgraded: "Downgraded",
+    },
+    interrupted: "Inference interrupted",
+    original: "Open original message",
+    allParticipants: "All Participants",
+    notices: "Notices",
     status: {
       active: "In progress",
       waiting_for_human: "Needs input",
@@ -46,6 +64,8 @@ export const taskWords = localized<TaskWords>(
       failed: "Failed",
     },
     wait: {
+      peer: "Peer Wait",
+      peer_wait: "Peer Wait",
       human_question: "Awaiting your reply",
       external_operation: "Awaiting external response",
       consent: "Awaiting approval",
@@ -86,6 +106,16 @@ export const taskWords = localized<TaskWords>(
     aidash: "Aidash",
   },
   {
+    priority: { normal: "通常", high: "高", urgent: "緊急" },
+    delivery: {
+      pending: "提示待ち",
+      presented: "提示済み",
+      downgraded: "優先度を引き下げ",
+    },
+    interrupted: "推論を中断",
+    original: "元のメッセージを開く",
+    allParticipants: "参加者全員",
+    notices: "通知",
     status: {
       active: "進行中",
       waiting_for_human: "対応待ち",
@@ -104,6 +134,8 @@ export const taskWords = localized<TaskWords>(
       failed: "失敗",
     },
     wait: {
+      peer: "他の参加者を待機中",
+      peer_wait: "他の参加者を待機中",
       human_question: "回答待ち",
       external_operation: "外部応答待ち",
       consent: "承認待ち",

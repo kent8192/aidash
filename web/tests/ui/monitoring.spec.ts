@@ -214,7 +214,7 @@ test.describe("with Runs that look stuck", () => {
     await page.goto(address);
     await expect(
       alert(page, "No recent progress: Goal Judge").getByRole("button"),
-    ).toHaveText(["Stop this Run", "Ask Agent", "Acknowledge"]);
+    ).toHaveText(["Stop this Run", "Acknowledge"]);
   });
 
   test("a person asks the Agent, and marks an alert as seen", async ({
@@ -233,14 +233,14 @@ test.describe("with Runs that look stuck", () => {
     await input.fill("What do you need?");
     await input.press("Enter");
     await expect(thread.getByRole("article").last()).toContainText(
-      "@Critic What do you need?",
+      /@Critic.*What do you need\?/,
     );
     await expect(input).toHaveValue("");
     await dialog.getByRole("button", { name: "Close" }).click();
     await expect(dialog).toHaveCount(0);
     expect(
       sentTo(world, "POST /api/workspaces/:ws/tasks/:task/messages"),
-    ).toEqual([{ body: `@${thirdRun} What do you need?` }]);
+    ).toEqual([{ body: "What do you need?", recipient_run_ids: [thirdRun] }]);
 
     const inbox = page
       .getByRole("navigation", { name: "Primary navigation" })

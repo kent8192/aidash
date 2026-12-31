@@ -6,7 +6,7 @@ import { castOf } from "./cast";
 import { Details } from "./details";
 import { DetailsPlace } from "./details-place";
 import { tell, type Records } from "./story";
-import { useFeed } from "./use-feed";
+import type { useFeed } from "./use-feed";
 import { useWords } from "./words";
 
 type PaneProps = {
@@ -16,8 +16,11 @@ type PaneProps = {
 };
 
 /** The live details of a Run for a view that does not follow the Task itself. */
-export const RunPane = (props: PaneProps) => {
-  const { timeline, records } = useFeed();
+export const RunPane = ({
+  feed,
+  ...props
+}: PaneProps & { feed: ReturnType<typeof useFeed> }) => {
+  const { timeline, records } = feed;
   return (
     <DetailsPlace
       pane={props.pane}

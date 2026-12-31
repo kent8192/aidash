@@ -30,7 +30,7 @@ import { localized, Modal, useCopy, useI18n } from "../ui";
 import { useWorkspace } from "../workspaces/context";
 import { composeMessage, threadWith, unsent } from "./conversation-model";
 import { taskWords } from "./copy";
-import { MentionPill, MessageText } from "./message";
+import { AddressBadges, MentionPill, MessageText } from "./message";
 import { MESSAGE_MAX } from "./model";
 import { useRuns } from "./use-runs";
 
@@ -55,7 +55,7 @@ const text = localized(
     messageLabel: "Message",
     messagePlaceholder: (name: string) => `Message @${name}…`,
     keysHint: "Enter to send · Shift+Enter for new line",
-    askHint: "Posted to the Task conversation and delivered on the next turn.",
+    askHint: "Posted to the Task conversation and addressed to this Run.",
     send: "Send",
     you: "You",
   },
@@ -79,7 +79,7 @@ const text = localized(
     messageLabel: "メッセージ",
     messagePlaceholder: (name) => `@${name} にメッセージを送る…`,
     keysHint: "Enter で送信 · Shift+Enter で改行",
-    askHint: "タスクの会話に投稿され、次のターンで本人に届きます。",
+    askHint: "タスクの会話に投稿し、この Run に通知します。",
     send: "送信",
     you: "あなた",
   },
@@ -158,15 +158,17 @@ export const RunActions = ({
           {copy.redo}
         </Button>
       )}
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        onClick={() => setDoing("ask")}
-      >
-        <MessageCircleQuestion aria-hidden />
-        {copy.ask}
-      </Button>
+      {run.role === "participant" && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setDoing("ask")}
+        >
+          <MessageCircleQuestion aria-hidden />
+          {copy.ask}
+        </Button>
+      )}
       {children}
       {doing === "stop" && (
         <ConfirmDialog
@@ -295,6 +297,7 @@ const Thread = ({ run, messages }: { run: RunTarget; messages: Message[] }) => {
               {formatDateTime(message.created_at, locale)}
             </time>
           </header>
+          <AddressBadges message={message} runName={runName} />
           <MessageText
             message={message}
             nameOf={(id) =>

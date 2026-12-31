@@ -105,6 +105,9 @@ const Panels = ({ monitoring }: { monitoring: WorkspaceMonitoring }) => {
       <Section title={copy.alerts} description={copy.alertsBody}>
         <Alerts alerts={monitoring.alerts} />
       </Section>
+      {monitoring.notice_delivery && (
+        <Delivery metrics={monitoring.notice_delivery} />
+      )}
       <Section title={copy.states} description={copy.statesBody}>
         <States monitoring={monitoring} />
       </Section>
@@ -118,6 +121,38 @@ const Panels = ({ monitoring }: { monitoring: WorkspaceMonitoring }) => {
         <Usage buckets={monitoring.usage_series} />
       </Section>
     </>
+  );
+};
+
+const Delivery = ({
+  metrics,
+}: {
+  metrics: NonNullable<WorkspaceMonitoring["notice_delivery"]>;
+}) => {
+  const copy = useCopy(monitoringCopy);
+  const { locale } = useI18n();
+  const count = new Intl.NumberFormat(locale);
+  const latency = (value: number | null) =>
+    value === null ? "—" : `${count.format(value)} ms`;
+  const items = [
+    ["p50", latency(metrics.p50_ms)],
+    ["p95", latency(metrics.p95_ms)],
+    [copy.interruptions, count.format(metrics.interruptions)],
+    [copy.downgraded, count.format(metrics.downgraded)],
+    [copy.deferred, count.format(metrics.deferred)],
+    [copy.peers, count.format(metrics.peer_waiting_runs)],
+  ];
+  return (
+    <Section title={copy.delivery} description={copy.deliveryHelp}>
+      <dl className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-surface p-3 sm:grid-cols-3 xl:grid-cols-6">
+        {items.map(([label, value]) => (
+          <div key={label} className="grid content-between gap-1">
+            <dt className="text-xs text-muted-foreground">{label}</dt>
+            <dd className="font-mono text-sm font-semibold tabular">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </Section>
   );
 };
 

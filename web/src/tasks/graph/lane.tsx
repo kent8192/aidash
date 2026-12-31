@@ -55,7 +55,9 @@ export const Lane = ({
   const runs = nodes.filter((node): node is RunNode => node.kind === "run");
   // Only one of them works at a time where each has its own line.
   const own = "open" in row ? [] : runs;
-  const thinking = own.find((node) => turnAt(node, at));
+  const thinking = own.find(
+    (node) => turnAt(node, at) && runAt(node, at).state !== "waiting",
+  );
   const acting = own.find((node) => runAt(node, at).state === "acting");
   const started = ({ from }: { from: number }) => from <= at;
   const turn = thinking && last(workOf(thinking), started);

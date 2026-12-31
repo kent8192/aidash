@@ -7,6 +7,7 @@ import { shellCopy } from "../shell/copy";
 import { localized, useCopy } from "../ui";
 import { CompletedBanner } from "./completed-banner";
 import { useTask } from "./context";
+import { useFeed } from "./graph/use-feed";
 import type { Picked } from "./graph/canvas";
 import { RunsView } from "./runs";
 import { useAttention } from "./use-attention";
@@ -40,6 +41,7 @@ export const ActivityView = ({
   pane: HTMLElement | null;
 }) => {
   const copy = useCopy(text);
+  const feed = useFeed();
   const [wanted, setWanted] = useState<Shape>("graph");
   const shape = roomy ? wanted : "runs";
   const [picked, setPicked] = usePicked();
@@ -68,18 +70,29 @@ export const ActivityView = ({
             </div>
           }
         >
-          <GraphView pane={pane} picked={picked} setPicked={setPicked} />
+          <GraphView
+            feed={feed}
+            pane={pane}
+            picked={picked}
+            setPicked={setPicked}
+          />
         </Suspense>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6">
           <RunsView
+            records={feed.records}
             beside={pane !== null}
             thread={picked && "id" in picked ? picked.id : null}
             showThread={(run) => setPicked(run === null ? null : { id: run })}
           />
           {picked && (
             <Suspense fallback={null}>
-              <RunPane pane={pane} picked={picked} setPicked={setPicked} />
+              <RunPane
+                feed={feed}
+                pane={pane}
+                picked={picked}
+                setPicked={setPicked}
+              />
             </Suspense>
           )}
         </div>

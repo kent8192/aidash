@@ -1,3 +1,4 @@
+import { Link } from "@tanstack/react-router";
 import { Ellipsis, FileText, Reply, Target } from "lucide-react";
 import { memo, useState, type ReactNode } from "react";
 import type { ArtifactRef, BoardEntry, Message } from "../api/types";
@@ -18,6 +19,7 @@ import { ClaimNow } from "./claims";
 import { useTask } from "./context";
 import { bodyParts, showMentions } from "./conversation-model";
 import { taskWords } from "./copy";
+import { isWorking } from "./model";
 import { RunName } from "./run-name";
 
 const text = localized(
@@ -119,7 +121,7 @@ export const MessageText = ({
   nameOf: (id: string) => string | null;
 }) => {
   const withPills = (text: string): ReactNode =>
-    bodyParts(text, nameOf).map((part, index) =>
+    bodyParts(message, nameOf, text).map((part, index) =>
       "text" in part ? (
         part.text
       ) : (
@@ -138,6 +140,56 @@ export const MessageText = ({
 export const MessageBody = ({ message }: { message: Message }) => {
   const { mentionName } = useTask();
   return <MessageText message={message} nameOf={mentionName} />;
+};
+
+export const OriginalMessage = ({ id }: { id: string }) => {
+  const { task } = useTask();
+  const words = useCopy(taskWords);
+  return (
+    <Link
+      to="/w/$ws/tasks/$task"
+      params={{ ws: task.workspace_id, task: task.id }}
+      search={{ message: id }}
+      className="relative z-10 text-xs text-brand underline underline-offset-4"
+    >
+      {words.original}
+    </Link>
+  );
+};
+
+export const AddressBadges = ({
+  message,
+  runName,
+}: {
+  message: Message;
+  runName: (id: string) => string | null;
+}) => {
+  const words = useCopy(taskWords);
+  const { recipient_run_ids: ids, priority, reason } = message;
+  if (!ids?.length && (!priority || priority === "normal")) return null;
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
+      {ids?.map((id) => (
+        <Badge key={id} tone="brand" title={id} className="max-w-full">
+          <span className="truncate">@{runName(id) ?? id}</span> ·{" "}
+          {id.slice(-8)}
+        </Badge>
+      ))}
+      {priority === "urgent" && !ids?.length && !message.reply_to_id && (
+        <Badge tone="brand">{words.allParticipants}</Badge>
+      )}
+      {priority && priority !== "normal" && (
+        <Badge tone={priority === "urgent" ? "danger" : "warning"}>
+          {words.priority[priority]}
+        </Badge>
+      )}
+      {reason && (
+        <span className="text-muted-foreground [overflow-wrap:anywhere]">
+          {reason}
+        </span>
+      )}
+    </div>
+  );
 };
 
 /** Who said what kind of thing when, above a Message or a Board entry. */
@@ -230,32 +282,47 @@ export const MessageItem = memo(
     reply: (message: Message) => void;
   }) => {
     const copy = useCopy(text);
-    const { open, requester, mentionName } = useTask();
+    const { open, requester, mentionName, runName, task } = useTask();
+    const canReply =
+      message.author_kind !== "run" ||
+      task.runs.some(
+        (run) =>
+          run.id === message.author_id &&
+          run.role_kind === "participant" &&
+          isWorking(run),
+      );
     const authorName = useAuthorName();
     return (
-      <article className="grid min-w-0 gap-2 border-b border-border px-4 py-3.5 last:border-b-0 md:px-6">
+      <article
+        id={`message-${message.id}`}
+        tabIndex={-1}
+        className="grid min-w-0 gap-2 border-b border-border px-4 py-3.5 last:border-b-0 focus:bg-brand-soft md:px-6"
+      >
         <MessageMeta message={message}>
           {open && (
             <span className="ml-auto flex gap-1">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-label={copy.replyTo(authorName(message))}
-                onClick={() => reply(message)}
-              >
-                <Reply aria-hidden />
-                <span className="max-sm:sr-only">{copy.reply}</span>
-              </Button>
+              {canReply && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label={copy.replyTo(authorName(message))}
+                  onClick={() => reply(message)}
+                >
+                  <Reply aria-hidden />
+                  <span className="max-sm:sr-only">{copy.reply}</span>
+                </Button>
+              )}
               {requester && message.author_kind !== "system" && (
                 <MoreActions message={message} />
               )}
             </span>
           )}
         </MessageMeta>
+        <AddressBadges message={message} runName={runName} />
         {answered && (
           <p className="truncate border-l-2 border-border-strong pl-2.5 text-xs text-muted-foreground">
-            {authorName(answered)}: {showMentions(answered.body, mentionName)}
+            {authorName(answered)}: {showMentions(answered, mentionName)}
           </p>
         )}
         {entry?.claim && <ClaimNow claim={entry.claim} />}

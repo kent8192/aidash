@@ -18,6 +18,8 @@ export type WireFade = keyof typeof wireFades;
  */
 const endOf = (event: StoryEvent, { node, closed }: Story): number => {
   switch (event.verb) {
+    case "peer_wait":
+      return event.until ?? Infinity;
     case "claimed":
       return event.grant.until;
     case "asked":

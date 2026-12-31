@@ -6,6 +6,8 @@ import type {
   GoalRevision,
   Judgment,
   Message,
+  PeerWaitRegistration,
+  NoticeDeliveryState,
   RunActivityItem,
   RunPhase,
   RunWaitReason,
@@ -18,6 +20,9 @@ import { decisionOf } from "../../approvals/model.ts";
 import { groupArtifacts } from "../artifacts-model.ts";
 import { replacementOf } from "../candidates-model.ts";
 import { LEASE_MS } from "../claims-model.ts";
+import { addressedRuns } from "../conversation-model.ts";
+import { noticeAt, noticesOf, type NoticeRecord } from "../notices.ts";
+import { isPeerWait } from "../peer-wait.ts";
 import { endedAt, isWorking } from "../model.ts";
 import {
   readActivity,
@@ -60,6 +65,8 @@ export type RunNode = Base & {
   turns: Turn[];
   steps: Step[];
   waits: Wait[];
+  notices: NoticeRecord[];
+  interruptions: number[];
   tally: Tally;
   /**
    * From when on what the server says about it holds: the last thing that is
@@ -71,6 +78,7 @@ type Wait = {
   from: number;
   until: number | null;
   reason: RunWaitReason;
+  peer?: PeerWaitRegistration;
 };
 export type ClaimNode = Base & {
   kind: "claim";
@@ -140,9 +148,11 @@ const verbs = [
   "asked_for",
   "revised_goal",
   "joined",
-  "noticed",
   "read",
   "posted",
+  "peer_wait",
+  "noticed",
+  "interrupted",
   "claimed",
   "published",
   "released",
@@ -169,7 +179,14 @@ export type StoryEvent = {
   | { verb: "joined" }
   | { verb: "left"; phase: RunPhase }
   | { verb: "posted"; message: Message }
-  | { verb: "noticed" | "read"; step: Step }
+  | {
+      verb: "peer_wait";
+      registration: PeerWaitRegistration;
+      until: number | null;
+    }
+  | { verb: "noticed"; notice: NoticeRecord; outcome: NoticeDeliveryState }
+  | { verb: "interrupted"; notice: NoticeRecord }
+  | { verb: "read"; step: Step }
   | { verb: "claimed" | "released" | "lapsed"; grant: Grant }
   | { verb: "published"; artifact: Artifact }
   | { verb: "submitted" | "bundled" }
@@ -212,7 +229,11 @@ const inOrder = <T>(list: readonly T[], at: (entry: T) => string): T[] =>
  */
 export const tell = (records: Records): Story => {
   const { task, artifacts } = records;
-  const messages = inOrder(records.messages, (entry) => entry.created_at);
+  const messages = [...records.messages].sort(
+    (a, b) =>
+      time(a.created_at) - time(b.created_at) ||
+      (a.task_seq ?? 0) - (b.task_seq ?? 0),
+  );
   const candidates = inOrder(records.candidates, (entry) => entry.created_at);
   const judgments = [...records.judgments].sort((a, b) => a.number - b.number);
   const goals = [...task.goals].sort((a, b) => a.revision - b.revision);
@@ -248,7 +269,16 @@ export const tell = (records: Records): Story => {
     )
       told.add(id);
 
-  const runs = runNodes(records, messages, claims, questions, from, closed);
+  const notices = noticesOf(records);
+  const runs = runNodes(
+    records,
+    messages,
+    claims,
+    questions,
+    notices,
+    from,
+    closed,
+  );
   const runOf = new Map(runs.map((node) => [node.id, node]));
   const consents = consentsOf(records.approvals, task, runOf, closed);
   for (const { id, asker, born, settled } of consents) {
@@ -331,22 +361,57 @@ export const tell = (records: Records): Story => {
   }
   const written = new Map(messages.map((message) => [message.id, message]));
   for (const message of messages) {
-    if (told.has(message.id)) continue;
     const at = time(message.created_at);
+    const reply = message.reply_to_id
+      ? written.get(message.reply_to_id)
+      : undefined;
+    const recipients = addressedRuns(message, reply);
+    for (const id of recipients) if (!runOf.has(id)) recipients.delete(id);
+    if (told.has(message.id) && !recipients.size) continue;
     const author = authorOf(message, at);
-    const answered = message.reply_to_id
-      ? authorOf(written.get(message.reply_to_id), at)
-      : TASK;
-    events.push({
-      id: `posted:${message.id}`,
-      at,
-      layer: "board",
-      verb: "posted",
-      from: author,
-      // What answers no one in particular is for everybody in the Task.
-      to: answered === author ? TASK : answered,
-      message,
-    });
+    if (reply?.author_kind === "person")
+      recipients.add(person(reply.author_id, at));
+    recipients.delete(author);
+    if (!recipients.size) recipients.add(TASK);
+    for (const to of recipients)
+      events.push({
+        id: to === TASK ? `posted:${message.id}` : `posted:${message.id}:${to}`,
+        at,
+        layer: "board",
+        verb: "posted",
+        from: author,
+        to,
+        message,
+      });
+  }
+  for (const notice of notices) {
+    if (!runOf.has(notice.run_id)) continue;
+    const base = { from: TASK, to: notice.run_id, layer: "board" as const };
+    const record = (outcome: NoticeDeliveryState, at: number) =>
+      events.push({
+        ...base,
+        verb: "noticed",
+        id: `notice:${notice.id}:${outcome}`,
+        at,
+        outcome,
+        notice: noticeAt(notice, at),
+      });
+    const created = time(notice.created_at);
+    const presented = notice.presented_at ? time(notice.presented_at) : null;
+    if (notice.delivery_state === "downgraded") record("downgraded", created);
+    else if (presented !== created)
+      record(presented === null ? notice.delivery_state : "pending", created);
+    if (notice.interrupted_at) {
+      const at = time(notice.interrupted_at);
+      events.push({
+        ...base,
+        verb: "interrupted",
+        id: `interrupted:${notice.id}`,
+        at,
+        notice: noticeAt(notice, at),
+      });
+    }
+    if (presented !== null) record("presented", presented);
   }
   for (const { id, asker, born, answer, settled } of questions) {
     events.push({
@@ -425,7 +490,37 @@ export const tell = (records: Records): Story => {
         });
     }
   }
-  for (const { id, born, ended, run, steps } of runs) {
+  for (const { id, born, ended, run, steps, waits } of runs) {
+    for (const { from, until, peer } of waits) {
+      if (!peer) continue;
+      const targets = new Set<string>();
+      for (const condition of peer.any_of) {
+        if (condition.kind === "message_from" && runOf.has(condition.run_id))
+          targets.add(condition.run_id);
+        if (
+          condition.kind === "artifact" &&
+          published.has(condition.artifact_id)
+        )
+          targets.add(condition.artifact_id);
+        if (
+          condition.kind === "claim_released" &&
+          claimed.has(condition.claim_id)
+        )
+          targets.add(condition.claim_id);
+      }
+      if (!targets.size) targets.add(TASK);
+      for (const to of targets)
+        events.push({
+          id: `peer_wait:${id}:${from}:${to}`,
+          at: from,
+          from: id,
+          to,
+          layer: "runs",
+          verb: "peer_wait",
+          registration: peer,
+          until,
+        });
+    }
     events.push({
       id: `joined:${id}`,
       at: born,
@@ -445,16 +540,6 @@ export const tell = (records: Records): Story => {
         phase: run.phase,
       });
     for (const step of steps) {
-      if (step.kind === "notice_delivered")
-        events.push({
-          id: `noticed:${step.id}`,
-          at: step.from,
-          layer: "board",
-          verb: "noticed",
-          from: TASK,
-          to: id,
-          step,
-        });
       const source = step.payload.artifact_id;
       if (
         step.kind === "source_read" &&
@@ -488,8 +573,8 @@ export const tell = (records: Records): Story => {
 
   const known = [
     ...events.map(({ at }) => at),
-    ...runs.flatMap(({ turns, steps }) =>
-      [...turns, ...steps].map((span) => span.until ?? span.from),
+    ...runs.flatMap(({ turns, steps, waits }) =>
+      [...turns, ...steps, ...waits].map((span) => span.until ?? span.from),
     ),
   ];
   const until = Math.max(from, closed ?? from, max(known) ?? from);
@@ -548,9 +633,17 @@ const questionsOf = (
       .filter(({ wait_reason }) => wait_reason === "human_question")
       .map(({ id }) => id),
   );
+  const runPosts = new Set(
+    messages.filter((m) => m.author_kind === "run").map((m) => m.id),
+  );
   const questions: QuestionNode[] = [];
   for (const message of [...messages].reverse()) {
-    if (message.board_kind !== "question" || message.author_kind !== "run")
+    if (
+      message.board_kind !== "question" ||
+      message.author_kind !== "run" ||
+      message.recipient_run_ids?.length ||
+      (message.reply_to_id && runPosts.has(message.reply_to_id))
+    )
       continue;
     // A Run waits for one answer at a time: the one to its last question.
     const open = waiting.delete(message.author_id);
@@ -661,6 +754,7 @@ const runNodes = (
   messages: Message[],
   claims: ClaimNode[],
   questions: QuestionNode[],
+  notices: NoticeRecord[],
   from: number,
   closed: number | null,
 ): RunNode[] => {
@@ -671,9 +765,21 @@ const runNodes = (
     if (known) known.push(at);
     else traces.set(run, [at]);
   };
-  for (const message of messages)
+  for (const message of messages) {
     if (message.author_kind === "run")
       trace(message.author_id, time(message.created_at));
+    for (const id of message.recipient_run_ids ?? [])
+      trace(id, time(message.created_at));
+  }
+  const byRun = group(notices, (n) => n.run_id);
+  for (const notice of notices) {
+    trace(notice.run_id, time(notice.created_at));
+    if (notice.presented_at) trace(notice.run_id, time(notice.presented_at));
+    if (notice.interrupted_at)
+      trace(notice.run_id, time(notice.interrupted_at));
+  }
+  for (const run of task.runs)
+    if (run.peer_wait) trace(run.id, time(run.peer_wait.registered_at));
   for (const { grants } of claims)
     for (const { holder, from: start } of grants) trace(holder, start);
   for (const { author_run_id, created_at } of artifacts)
@@ -712,6 +818,10 @@ const runNodes = (
       ended,
       turns,
       steps,
+      notices: byRun.get(run.id) ?? [],
+      interruptions: (byRun.get(run.id) ?? [])
+        .flatMap((n) => (n.interrupted_at ? [time(n.interrupted_at)] : []))
+        .sort((a, b) => a - b),
       waits: questions
         .filter(
           ({ asker }) => asker === run.id && run.role_kind !== "goal_judge",
@@ -728,8 +838,29 @@ const runNodes = (
 };
 
 /** Adds what the Run waits for now, where nothing else in the story tells. */
-const currentWait = ({ run, turns, waits, born }: RunNode): void => {
-  const reason = run.wait_reason;
+const currentWait = ({ run, turns, steps, waits, born }: RunNode): void => {
+  const peerWaits = new Map<number, Wait>();
+  for (const step of steps) {
+    if (step.kind !== "coordination_call") continue;
+    const { peer_wait, resolved_at } = step.payload;
+    if (!isPeerWait(peer_wait) || typeof resolved_at !== "string") continue;
+    const from = time(peer_wait.registered_at);
+    const until = time(resolved_at);
+    if (until >= from)
+      peerWaits.set(from, { from, until, reason: "peer", peer: peer_wait });
+  }
+  if (run.peer_wait && isWorking(run)) {
+    const from = time(run.peer_wait.registered_at);
+    peerWaits.set(from, {
+      from,
+      until: null,
+      reason: "peer",
+      peer: run.peer_wait,
+    });
+  }
+  waits.push(...peerWaits.values());
+  const reason =
+    run.wait_reason ?? (run.wait_detail === "peer_wait" ? "peer" : null);
   if (reason && !waits.some((wait) => wait.until === null))
     waits.push({
       from: Math.max(born, turns.at(-1)?.until ?? time(run.last_progress_at)),
@@ -832,7 +963,7 @@ const landmarksOf = (events: StoryEvent[]): Landmark[] => {
 
 /** Whether stepping through the story halts here; the rest only goes with it. */
 export const isStop = ({ verb }: StoryEvent): boolean => {
-  return verb !== "bundled" && verb !== "noticed" && verb !== "read";
+  return verb !== "bundled" && verb !== "read";
 };
 /** The layer without which a node has no place in the picture. */
 export const layerOf = (node: StoryNode): Layer | null => {

@@ -66,20 +66,23 @@ test("people and Agents share one conversation", async ({ page, world }) => {
   // `@` lists who can be meant, and each letter narrows it.
   await box(page).pressSequentially("@");
   await expect(suggestions(page).getByRole("option")).toHaveText([
-    /^@Reader 1\s*Active$/,
-    /^@Reader 2\s*Active$/,
-    /^@Critic\s*Active$/,
+    /^@Reader 1\s*00000031\s*Active$/,
+    /^@Reader 2\s*00000032\s*Active$/,
+    /^@Critic\s*00000033\s*Active$/,
     /^@question\s*Ask all active Agents a question$/,
     /^@everyone\s*Share an announcement on the Board$/,
   ]);
   await box(page).pressSequentially("cri");
   await expect(suggestions(page).getByRole("option")).toHaveCount(1);
   await box(page).press("Enter");
-  await expect(box(page)).toHaveValue("@Critic ");
+  await expect(box(page)).toHaveValue("");
+  await expect(
+    page.getByRole("button", { name: /Remove recipient Critic/ }),
+  ).toBeVisible();
   await expect(suggestions(page)).toHaveCount(0);
   await box(page).pressSequentially("Check table 2.");
   await box(page).press("Enter");
-  await expect(log(page)).toContainText("@Critic Check table 2.");
+  await expect(said(page, "Check table 2.")).toContainText("@Critic");
   await expect(box(page)).toHaveValue("");
   await box(page).pressSequentially("@que");
   await box(page).press("Tab");
@@ -108,7 +111,7 @@ test("people and Agents share one conversation", async ({ page, world }) => {
       body: "Please look at the sample sizes too.",
       board_kind: "announcement",
     },
-    { body: `@${thirdRun} Check table 2.` },
+    { body: "Check table 2.", recipient_run_ids: [thirdRun] },
     { body: "Which paper is the newest?", board_kind: "question" },
     { body: "Good catch.", reply_to_id: uuid(102) },
   ]);
@@ -135,26 +138,24 @@ test("the keyboard and the mouse both pick whom a message is for", async ({
   await page.getByRole("button", { name: "Mention with @" }).click();
   await expect(box(page)).toHaveValue("Hello @");
   await expect(box(page)).toBeFocused();
-  // The arrows go round; the Run that ended comes last.
+  // Arrow keys wrap without offering retired Runs.
+  await expect(option(/^@Reader 2/)).toHaveCount(0);
   await expect(option(/^@Reader 1/)).toHaveAttribute("aria-selected", "true");
   await box(page).press("ArrowUp");
-  await expect(option(/^@Reader 2\s*Inactive/)).toHaveAttribute(
-    "aria-selected",
-    "true",
-  );
+  await expect(option(/^@everyone/)).toHaveAttribute("aria-selected", "true");
   await box(page).press("ArrowDown");
   await box(page).press("ArrowDown");
   await box(page).press("Enter");
-  await expect(box(page)).toHaveValue("Hello @Critic ");
+  await expect(box(page)).toHaveValue("Hello ");
   // Names with spaces narrow on, and Escape leaves the text as it is.
   await box(page).pressSequentially("and @Reader ");
-  await expect(suggestions(page).getByRole("option")).toHaveCount(2);
+  await expect(suggestions(page).getByRole("option")).toHaveCount(1);
   await box(page).press("Escape");
   await expect(suggestions(page)).toHaveCount(0);
-  await expect(box(page)).toHaveValue("Hello @Critic and @Reader ");
+  await expect(box(page)).toHaveValue("Hello and @Reader ");
   await box(page).press("Backspace");
   await option(/^@Reader 1/).click();
-  await expect(box(page)).toHaveValue("Hello @Critic and @Reader 1 ");
+  await expect(box(page)).toHaveValue("Hello and ");
   await expect(box(page)).toBeFocused();
   // Shift+Enter starts a line, and only Enter alone sends.
   await box(page).press("Shift+Enter");
@@ -171,7 +172,10 @@ test("the keyboard and the mouse both pick whom a message is for", async ({
   await expect(said(page, "Anything open?")).toContainText("Question");
   await expect(question).toHaveAttribute("aria-pressed", "false");
   expect(sentTo(world, say)).toEqual([
-    { body: `Hello @${thirdRun} and @${firstRun} \nCompare notes.` },
+    {
+      body: "Hello and \nCompare notes.",
+      recipient_run_ids: [thirdRun, firstRun],
+    },
     { body: "Anything open?", board_kind: "question" },
   ]);
   // Every name in the conversation stands out as one.
@@ -213,17 +217,17 @@ test("in Japanese, @ finds Agents and both handles", async ({
   await input.press("Enter");
   await expect(input).toHaveValue("");
   await input.fill("@Cri");
-  await expect(options).toHaveText([/^@Critic\s*稼働中$/]);
+  await expect(options).toHaveText([/^@Critic\s*00000033\s*稼働中$/]);
   await input.press("Enter");
   await input.pressSequentially("表 2 を確認して");
   await input.press("Enter");
   await expect(page.getByRole("log", { name: "タスク会話" })).toContainText(
-    "@Critic 表 2 を確認して",
+    /@Critic.*表 2 を確認して/,
   );
   expect(sentTo(world, say)).toEqual([
     { body: "最新の論文は？", board_kind: "question" },
     { body: "休憩します", board_kind: "announcement" },
-    { body: `@${thirdRun} 表 2 を確認して` },
+    { body: "表 2 を確認して", recipient_run_ids: [thirdRun] },
   ]);
 });
 
