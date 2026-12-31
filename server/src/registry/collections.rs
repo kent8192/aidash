@@ -194,13 +194,13 @@ fn view(row: &Collection, rules: &[CollectionRule]) -> Value {
 
 async fn create(
 	tx: &mut Tx,
-	by: Actor<'_>,
+	by: Principal,
 	item: &WorkspaceCollection,
 	definitions: Vec<Definition>,
 ) -> Result<Value> {
 	let ws = item.workspace_id;
 	let now = crate::lock_workspace(tx, ws).await?;
-	let person = Principal::of(by, ws)?.check(tx, ws, now).await?;
+	let person = author(&participant(tx, ws, by, now).await?);
 	if item.label.trim().is_empty() || item.retention_days.is_some_and(|n| n < 1) {
 		return Err(invalid(
 			"Collection needs a label and a positive retention period",
@@ -318,11 +318,11 @@ async fn validate_existing(
 async fn edit_rule(
 	tx: &mut Tx,
 	ws: WorkspaceId,
-	by: Actor<'_>,
+	by: Principal,
 	request: &CollectionRuleSetInput,
 ) -> Result<Vec<RuleViolation>> {
 	let now = crate::lock_workspace(tx, ws).await?;
-	let person = Principal::of(by, ws)?.check(tx, ws, now).await?;
+	let person = author(&participant(tx, ws, by, now).await?);
 	let reference_target = if matches!(request.action, RuleSetAction::Add)
 		&& matches!(request.rule_kind, Some(RuleKindInput::Reference))
 	{
@@ -638,13 +638,13 @@ async fn index_dependencies(
 async fn write(
 	tx: &mut Tx,
 	ws: WorkspaceId,
-	by: Actor<'_>,
+	by: Principal,
 	script: Option<Uuid>,
 	key: &str,
 	input: &RecordWriteInput,
 ) -> Result<Vec<RecordChange>> {
 	let now = crate::lock_workspace(tx, ws).await?;
-	Principal::of(by, ws)?.check(tx, ws, now).await?;
+	let by = participant(tx, ws, by, now).await?;
 	if let Some(parent) = script {
 		super::sdk::active(tx, ws, parent, "records:write", now).await?;
 	}
@@ -716,7 +716,7 @@ async fn write(
 			current: state.current.clone(),
 			..Default::default()
 		}
-		.apply(&item, by, script, key, input.clone(), now)?;
+		.apply(&item, by.actor(), script, key, input.clone(), now)?;
 		let mut violations: Vec<_> = preview
 			.iter()
 			.filter(|change| change.record.deleted_at.is_none())
@@ -756,7 +756,7 @@ async fn write(
 			return Err(Error::RecordViolations(violations));
 		}
 	}
-	let changes = state.apply(&item, by, script, key, input.clone(), now)?;
+	let changes = state.apply(&item, by.actor(), script, key, input.clone(), now)?;
 	if !replay {
 		for change in &changes {
 			persist(tx, change, &rules).await?;
@@ -770,7 +770,7 @@ impl CollectionRepository for Store {
 	async fn create(
 		&self,
 		outside: &mut OutsideTx,
-		by: Actor<'_>,
+		by: Principal,
 		item: &WorkspaceCollection,
 	) -> app::Result<()> {
 		self.workspace_tx(outside, item.workspace_id, async |tx| {
@@ -784,11 +784,11 @@ impl CollectionRepository for Store {
 		&self,
 		outside: &mut OutsideTx,
 		ws: WorkspaceId,
-		by: Actor<'_>,
+		by: Principal,
 	) -> app::Result<Vec<WorkspaceCollection>> {
 		self.workspace_tx(outside, ws, async |tx| {
 			let now = crate::lock_workspace(tx, ws).await?;
-			Principal::of(by, ws)?.check(tx, ws, now).await?;
+			reader(tx, ws, by, now).await?;
 			Collection::rows(tx, ws.get())
 				.await?
 				.iter()
@@ -803,7 +803,7 @@ impl CollectionRepository for Store {
 		&self,
 		outside: &mut OutsideTx,
 		ws: WorkspaceId,
-		by: Actor<'_>,
+		by: Principal,
 		request: &CollectionRuleSetInput,
 	) -> app::Result<Vec<RuleViolation>> {
 		self.workspace_tx(outside, ws, async |tx| edit_rule(tx, ws, by, request).await)
@@ -814,12 +814,12 @@ impl CollectionRepository for Store {
 		&self,
 		outside: &mut OutsideTx,
 		ws: WorkspaceId,
-		by: Actor<'_>,
+		by: Principal,
 		request: &RecordQueryInput,
 	) -> app::Result<Value> {
 		self.workspace_tx(outside, ws, async |tx| {
 			let now = crate::lock_workspace(tx, ws).await?;
-			Principal::of(by, ws)?.check(tx, ws, now).await?;
+			reader(tx, ws, by, now).await?;
 			query::records(tx, ws, request).await
 		})
 		.await
@@ -829,7 +829,7 @@ impl CollectionRepository for Store {
 		&self,
 		outside: &mut OutsideTx,
 		ws: WorkspaceId,
-		by: Actor<'_>,
+		by: Principal,
 		key: &str,
 		input: &RecordWriteInput,
 	) -> app::Result<Vec<RecordChange>> {
@@ -904,17 +904,16 @@ pub(super) async fn route(
 	store: &Store,
 	outside: &mut OutsideTx,
 	ws: WorkspaceId,
-	by: Actor<'_>,
+	by: Principal,
 	script: Option<Uuid>,
 	path: &[&str],
 	req: &Request,
 ) -> Result<Value> {
 	let method = req.method.as_str();
 	if method == "GET" {
-		let principal = Principal::of(by, ws)?;
 		return store
 			.look(outside, ws, async |tx, now| {
-				principal.check(tx, ws, now).await?;
+				reader(tx, ws, by, now).await?;
 				if let Some(parent) = script {
 					super::sdk::active(tx, ws, parent, "records:read", now).await?;
 				}

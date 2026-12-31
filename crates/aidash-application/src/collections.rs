@@ -4,7 +4,9 @@ use aidash_domain::collections::{
 	self, AggregateSpec, ChangeKind, CollectionName, CollectionRule, CollectionRuleKind,
 	EvidenceRef, FieldValueType, FilterExpr, GroupBySpec, Record, SortSpec,
 };
-use aidash_domain::{RunId, WorkspaceId, registry::rules::digest, task::Actor};
+use aidash_domain::{
+	RunId, WorkspaceId, identity::Principal, registry::rules::digest, task::Actor,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use schemars::JsonSchema;
@@ -229,34 +231,34 @@ pub trait CollectionRepository: Send + Sync {
 	async fn create(
 		&self,
 		outside: &mut OutsideTx,
-		by: Actor<'_>,
+		by: Principal,
 		collection: &WorkspaceCollection,
 	) -> Result<()>;
 	async fn list(
 		&self,
 		outside: &mut OutsideTx,
 		workspace_id: WorkspaceId,
-		by: Actor<'_>,
+		by: Principal,
 	) -> Result<Vec<WorkspaceCollection>>;
 	async fn rules(
 		&self,
 		outside: &mut OutsideTx,
 		workspace_id: WorkspaceId,
-		by: Actor<'_>,
+		by: Principal,
 		request: &CollectionRuleSetInput,
 	) -> Result<Vec<collections::RuleViolation>>;
 	async fn query(
 		&self,
 		outside: &mut OutsideTx,
 		workspace_id: WorkspaceId,
-		by: Actor<'_>,
+		by: Principal,
 		request: &RecordQueryInput,
 	) -> Result<Value>;
 	async fn write(
 		&self,
 		outside: &mut OutsideTx,
 		workspace_id: WorkspaceId,
-		by: Actor<'_>,
+		by: Principal,
 		key: &str,
 		request: &RecordWriteInput,
 	) -> Result<Vec<RecordChange>>;

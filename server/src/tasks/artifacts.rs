@@ -3,9 +3,10 @@
 use super::*;
 use aidash_application::ports::blob_store::{FencedBlobs, PutResult, StorageGeneration};
 use aidash_domain::{
-	Artifact, RunKind,
+	Artifact,
 	artifact::{ArtifactFile, CompletedRange, NewArtifact},
 	capabilities::Digest,
+	identity::Principal,
 	ids::ArtifactId,
 };
 use http::HeaderValue;
@@ -224,52 +225,7 @@ pub(crate) async fn publish(
 	result
 }
 
-fn visible(
-	state: &WorkspaceState,
-	authority: Option<RunAuthority>,
-	reference: ArtifactVersionRef,
-	now: DateTime<Utc>,
-) -> Result<Artifact> {
-	let missing = || Error::NotFound("Artifact version".into());
-	if let Some(auth) = authority {
-		let task = state.task(auth.task_id)?;
-		let run = state.admit(auth, now)?;
-		match run.role_kind {
-			RunKind::Participant => {
-				state.participant(auth, now)?;
-			}
-			RunKind::GoalJudge => {
-				let attempt = task
-					.judgments
-					.iter()
-					.find(|j| j.judge_run_id == auth.run_id && j.is_open())
-					.ok_or_else(missing)?;
-				if !task.candidates.iter().any(|c| {
-					c.id == attempt.candidate_id
-						&& c.goal_revision == attempt.goal_revision
-						&& c.artifact_versions.contains(&reference)
-				}) {
-					return Err(missing());
-				}
-			}
-			RunKind::Dreaming => return Err(missing()),
-		}
-	}
-	state
-		.tasks
-		.values()
-		.filter(|t| !t.withdrawn.contains(&reference))
-		.flat_map(|t| &t.artifacts)
-		.find(|a| a.workspace_id == state.workspace.id && a.reference() == reference)
-		.cloned()
-		.ok_or_else(missing)
-}
-
-pub(crate) async fn content(
-	store: &Store,
-	outside: &mut OutsideTx,
-	artifact: &Artifact,
-) -> Result<Vec<u8>> {
+async fn content(store: &Store, outside: &mut OutsideTx, artifact: &Artifact) -> Result<Vec<u8>> {
 	let damaged =
 		|| Error::Conflict("Artifact content does not match its published version".into());
 	let mut parts = artifact.storage_key.split('/');
@@ -307,35 +263,31 @@ pub(crate) async fn content(
 	Ok(bytes)
 }
 
-#[derive(Clone, Copy)]
-enum Reader<'a> {
-	Http(&'a Actor),
-	Run(RunAuthority),
-}
-
+/// One published version and its bytes, for whoever may read it before and after the bytes are read:
+/// a withdrawal, membership loss or lease takeover meanwhile must keep them from the caller.
 async fn fetch(
 	store: &Store,
 	outside: &mut OutsideTx,
 	ws: WorkspaceId,
-	reader: Reader<'_>,
+	authorize: impl Fn(&WorkspaceState, DateTime<Utc>) -> Result<Artifact> + Send + Sync,
+) -> Result<(Artifact, Vec<u8>)> {
+	let artifact = store.read_workspace(outside, ws, &authorize).await?;
+	let bytes = content(store, outside, &artifact).await?;
+	store.read_workspace(outside, ws, &authorize).await?;
+	Ok((artifact, bytes))
+}
+
+pub(crate) async fn read_version(
+	store: &Store,
+	outside: &mut OutsideTx,
+	ws: WorkspaceId,
+	by: Principal,
 	reference: ArtifactVersionRef,
 ) -> Result<(Artifact, Vec<u8>)> {
-	let authorize = |state: &WorkspaceState, now| {
-		let run = match reader {
-			Reader::Http(actor) => {
-				state.access(actor.person)?;
-				actor.run
-			}
-			Reader::Run(auth) => Some(auth),
-		};
-		visible(state, run, reference, now)
-	};
-	let artifact = store.read_workspace(outside, ws, authorize).await?;
-	let bytes = content(store, outside, &artifact).await?;
-	// A withdrawal, membership loss or lease takeover during object I/O
-	// must prevent these bytes from reaching the caller.
-	store.read_workspace(outside, ws, authorize).await?;
-	Ok((artifact, bytes))
+	fetch(store, outside, ws, move |state, now| {
+		state.readable_artifact(by, reference, now).cloned()
+	})
+	.await
 }
 
 pub(crate) async fn read(
@@ -344,15 +296,9 @@ pub(crate) async fn read(
 	auth: RunAuthority,
 	reference: ArtifactVersionRef,
 ) -> Result<Vec<u8>> {
-	Ok(fetch(
-		store,
-		outside,
-		auth.workspace_id,
-		Reader::Run(auth),
-		reference,
-	)
-	.await?
-	.1)
+	let by = Principal::Run(auth);
+	let (_, bytes) = read_version(store, outside, auth.workspace_id, by, reference).await?;
+	Ok(bytes)
 }
 
 pub(super) async fn download(
@@ -362,7 +308,17 @@ pub(super) async fn download(
 	ws: WorkspaceId,
 	reference: ArtifactVersionRef,
 ) -> crate::Result<Reply> {
-	let (artifact, bytes) = fetch(store, outside, ws, Reader::Http(actor), reference).await?;
+	let (person, by) = (
+		actor.person,
+		actor
+			.run
+			.map_or(Principal::Person(actor.person), Principal::Run),
+	);
+	let (artifact, bytes) = fetch(store, outside, ws, move |state, now| {
+		state.access(person)?;
+		state.readable_artifact(by, reference, now).cloned()
+	})
+	.await?;
 	let mut reply = Reply::empty(StatusCode::OK);
 	reply.body = bytes.into();
 	reply.headers.insert(

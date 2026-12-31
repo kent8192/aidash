@@ -4,12 +4,13 @@
 //! what it published itself in its Workspace. That leaves nothing in the Registry.
 use crate::{
 	Error, OutsideTx, Result,
+	coordination::Current,
 	plugin_tools::list_servers,
 	ports::tools::{PluginServer, PluginSessions, SessionScope, TrialPlace},
 };
 use aidash_domain::{
-	Artifact, ForbiddenReason, PluginData, PluginSource, RunAuthority, TaskRun, TenantAccess,
-	TenantPlugin, Workspace, WorkspaceId,
+	Artifact, ForbiddenReason, PluginData, PluginSource, RunAuthority, TenantAccess, TenantPlugin,
+	Workspace, WorkspaceId,
 	agent_plugin::{
 		self, AgentPluginRef, CheckReport, LoadedPlugin, McpServer, PluginFile, PluginRefusal,
 		PluginSettings, PluginUse, PromotedArtifact,
@@ -18,6 +19,7 @@ use aidash_domain::{
 	agent_result::AgentResult,
 	artifact::ArtifactVersionRef,
 	capabilities::skills,
+	identity::Principal,
 	ids::PluginId,
 	task::Actor,
 	workspace::Access,
@@ -29,15 +31,18 @@ use uuid::Uuid;
 
 /// Under whose authority somebody reads a package or tries it out.
 #[derive(Clone, Copy)]
-pub enum Caller<'a> {
+pub enum Caller {
 	/// In the Registry of the Tenant.
 	Tenant(TenantAccess),
 	/// In one Workspace of it.
-	Workspace(WorkspaceId, Actor<'a>),
+	Workspace(WorkspaceId, Principal),
 }
 
 /// Fetching a package does not confer authority. All other methods require *current* membership or
 /// a live Run generation. The pinned bytes are retained under their tree digest.
+///
+/// A Run comes as its authority alone. Its Worker renews the lease while a call here or a trial
+/// takes its time, so each method reads the stored Run again.
 #[async_trait]
 pub trait PluginRepository: Send + Sync {
 	/// Fetch the files of a public package.
@@ -47,12 +52,14 @@ pub trait PluginRepository: Send + Sync {
 		by: TenantAccess,
 		source: &PluginSource,
 	) -> Result<Vec<PluginFile>>;
+	/// Refuse unless this Run may still read in its Workspace.
+	async fn admit(&self, outside: &mut OutsideTx, run: RunAuthority) -> Result<()>;
 	/// One published version of an Artifact and its unpacked files.
 	async fn artifact(
 		&self,
 		outside: &mut OutsideTx,
 		workspace: WorkspaceId,
-		by: Actor<'_>,
+		by: Principal,
 		version: ArtifactVersionRef,
 	) -> Result<(Artifact, Vec<PluginFile>)>;
 	/// Returns the copy that is there already, if the Registry has this package.
@@ -63,12 +70,12 @@ pub trait PluginRepository: Send + Sync {
 		plugin: &TenantPlugin,
 		files: &[PluginFile],
 	) -> Result<TenantPlugin>;
-	async fn get(&self, by: Caller<'_>, id: PluginId) -> Result<TenantPlugin>;
-	async fn list(&self, by: Caller<'_>) -> Result<Vec<TenantPlugin>>;
+	async fn get(&self, by: Caller, id: PluginId) -> Result<TenantPlugin>;
+	async fn list(&self, by: Caller) -> Result<Vec<TenantPlugin>>;
 	async fn pinned_files(
 		&self,
 		outside: &mut OutsideTx,
-		by: Caller<'_>,
+		by: Caller,
 		plugin: &TenantPlugin,
 	) -> Result<Vec<PluginFile>>;
 	/// Store the report alone.
@@ -81,13 +88,13 @@ pub trait PluginRepository: Send + Sync {
 	/// Store the settings alone.
 	async fn settings(&self, by: TenantAccess, plugin: &TenantPlugin) -> Result<()>;
 	/// Read all of it in one transaction.
-	async fn data(&self, by: Actor<'_>, key: DataKey<'_>) -> Result<StoredData>;
+	async fn data(&self, by: Principal, key: DataKey<'_>) -> Result<StoredData>;
 	/// In one transaction recheck enablement, opt-in, current actor and the
 	/// version of (workspace_id, agent_id, plugin_id). Zero means insert-only.
 	/// A racing writer must see a conflict with the winner's version.
 	async fn compare_and_save(
 		&self,
-		by: Actor<'_>,
+		by: Principal,
 		expected_version: i64,
 		data: &PluginData,
 	) -> Result<()>;
@@ -102,7 +109,7 @@ pub trait PluginTrialHost: Send + Sync {
 	async fn isolate(
 		&self,
 		outside: &mut OutsideTx,
-		by: Caller<'_>,
+		by: Caller,
 		scope: SessionScope,
 		package: &AgentPluginRef,
 		files: &[PluginFile],
@@ -142,7 +149,12 @@ pub async fn pin(
 			version,
 		};
 		let (artifact, files) = repo
-			.artifact(outside, from.workspace_id(), Actor::Person(from), wanted)
+			.artifact(
+				outside,
+				from.workspace_id(),
+				Principal::Person(from.identity_id()),
+				wanted,
+			)
 			.await?;
 		if artifact.reference() != wanted {
 			return Err(Error::Conflict("wrong Artifact version".into()));
@@ -235,13 +247,11 @@ pub async fn check_artifact(
 	outside: &mut OutsideTx,
 	repo: &dyn PluginRepository,
 	host: &dyn PluginTrialHost,
-	run: &TaskRun,
-	authority: &RunAuthority,
+	authority: RunAuthority,
 	version: ArtifactVersionRef,
 	calls: Vec<TrialCall>,
 ) -> Result<CheckReport> {
-	let (workspace, by) = (authority.workspace_id, Actor::Run(run, authority));
-	by.within(workspace, Utc::now())?;
+	let (workspace, by) = (authority.workspace_id, Principal::Run(authority));
 	let (artifact, files) = repo.artifact(outside, workspace, by, version).await?;
 	if artifact.reference() != version {
 		return Err(Error::Conflict("wrong Artifact version".into()));
@@ -257,7 +267,8 @@ pub async fn check_artifact(
 		Needs::Everything(calls),
 	)
 	.await?;
-	by.within(workspace, Utc::now())?;
+	// It may have ended, or lost its lease, while the trial ran.
+	repo.admit(outside, authority).await?;
 	Ok(report)
 }
 
@@ -267,7 +278,7 @@ pub async fn check_artifact(
 async fn try_out(
 	outside: &mut OutsideTx,
 	host: &dyn PluginTrialHost,
-	by: Caller<'_>,
+	by: Caller,
 	package: &AgentPluginRef,
 	files: &[PluginFile],
 	needs: Needs,
@@ -417,24 +428,37 @@ pub struct DataKey<'a> {
 
 /// The Plugin is the Tenant's. Its data belongs to one Agent in one Workspace.
 pub struct StoredData {
+	/// Who asked for it.
+	pub by: Current,
 	pub workspace: Workspace,
 	pub plugin: TenantPlugin,
 	pub data: Option<PluginData>,
 }
 
 impl DataKey<'_> {
-	fn admit(self, stored: &StoredData, by: Actor<'_>, now: DateTime<Utc>) -> Result<()> {
-		by.within(self.workspace_id, now)?;
+	fn admit(self, stored: &StoredData, now: DateTime<Utc>) -> Result<()> {
 		let StoredData {
+			by,
 			workspace,
 			plugin,
 			data,
 		} = stored;
+		let is_other_agent = match by.actor() {
+			Actor::Person(access) => {
+				access.within(self.workspace_id)?;
+				false
+			}
+			Actor::Run(run, authority) => {
+				run.admits_work_on(self.workspace_id, run.task_id, authority, now)
+					.map_err(aidash_domain::Error::from)?;
+				run.agent_id != self.agent_id
+			}
+		};
 		if workspace.id != self.workspace_id
 			|| plugin.id != self.plugin_id
 			|| plugin.tenant_id != workspace.tenant_id
 			|| self.agent_id.is_empty()
-			|| matches!(by, Actor::Run(run, _) if run.agent_id != self.agent_id)
+			|| is_other_agent
 			|| data.as_ref().is_some_and(|data| {
 				data.workspace_id != self.workspace_id
 					|| data.agent_id != self.agent_id
@@ -451,17 +475,16 @@ impl DataKey<'_> {
 		Ok(())
 	}
 
-	async fn read(self, repo: &dyn PluginRepository, by: Actor<'_>) -> Result<StoredData> {
-		by.within(self.workspace_id, Utc::now())?;
+	async fn read(self, repo: &dyn PluginRepository, by: Principal) -> Result<StoredData> {
 		let stored = repo.data(by, self).await?;
-		self.admit(&stored, by, Utc::now())?;
+		self.admit(&stored, Utc::now())?;
 		Ok(stored)
 	}
 }
 
 pub async fn load_data(
 	repo: &dyn PluginRepository,
-	by: Actor<'_>,
+	by: Principal,
 	key: DataKey<'_>,
 ) -> Result<DataSnapshot> {
 	let Some(data) = key.read(repo, by).await?.data else {
@@ -478,12 +501,13 @@ pub async fn load_data(
 
 pub async fn save_data(
 	repo: &dyn PluginRepository,
-	by: Actor<'_>,
+	by: Principal,
 	key: DataKey<'_>,
 	expected_version: i64,
 	files: &[PluginFile],
 ) -> Result<i64> {
 	let StoredData {
+		by: current,
 		workspace,
 		plugin,
 		data,
@@ -491,7 +515,7 @@ pub async fn save_data(
 	let next = PluginData::save(
 		data.as_ref(),
 		PluginUse::of(&plugin, &workspace, key.agent_id)?,
-		by,
+		current.actor(),
 		expected_version,
 		files,
 		Utc::now(),

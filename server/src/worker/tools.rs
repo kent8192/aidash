@@ -442,7 +442,7 @@ async fn call(
 	let judge = invocation.investigating.is_some();
 	let mut args = invocation.call.arguments;
 	let tool = invocation.call.name.as_str();
-	let (current, is_offered) = store
+	let is_offered = store
 		.read_workspace(outside, ws, move |state, now| {
 			let run = state.admit(auth, now)?;
 			let allowed_for_role = match (run.role_kind, judge) {
@@ -453,7 +453,7 @@ async fn call(
 			};
 			let is_offered =
 				allowed_for_role && !state.definition(run)?.removed_default_tools.contains(tool);
-			Ok((run.clone(), is_offered))
+			Ok(is_offered)
 		})
 		.await?;
 	if !is_offered {
@@ -614,8 +614,7 @@ async fn call(
 				_ => Vec::new(),
 			};
 			let host = crate::registry::plugin_trial_host(store)?;
-			let report =
-				check_artifact(outside, store, &host, &current, &auth, reference, calls).await?;
+			let report = check_artifact(outside, store, &host, auth, reference, calls).await?;
 			json!({
 				"digest": report.digest,
 				"findings": report.findings,
@@ -789,7 +788,7 @@ async fn call(
 			let directory: String = field(&args, "directory")?;
 			store
 				.read_workspace(outside, ws, |state, now| {
-					let run = state.participant(auth, now)?;
+					let run = state.reader(auth, now)?;
 					let uses = state.definition(run)?.agent.uses;
 					if !uses.plugins.contains(&id.to_string()) {
 						return Err(denied());
@@ -797,7 +796,7 @@ async fn call(
 					Ok(())
 				})
 				.await?;
-			let (plugin, _) = plugin_package(store, outside, &current, id).await?;
+			let (plugin, _) = plugin_package(store, outside, auth, id).await?;
 			let skill = plugin
 				.skills
 				.into_iter()
@@ -834,15 +833,8 @@ async fn call(
 		}
 		"connection_call" => return external(store, outside, auth, args, recovering).await,
 		_ if !judge && tool.starts_with("mcp__") => {
-			match pod_tools::call_plugin_mcp_tool(
-				store,
-				outside,
-				&current,
-				invocation.id,
-				tool,
-				args,
-			)
-			.await?
+			match pod_tools::call_plugin_mcp_tool(store, outside, auth, invocation.id, tool, args)
+				.await?
 			{
 				Some(answer) => answer,
 				None => {
@@ -1160,5 +1152,220 @@ mod tests {
 		})
 		.await;
 		rival.rollback().await.unwrap();
+	}
+
+	/// Regression: a Goal judge has these tools, and each of them refused it as no participant.
+	#[tokio::test]
+	async fn a_goal_judge_checks_the_plugin_it_judges_and_changes_nothing() {
+		use crate::{
+			database::test_root,
+			http::{Actor, Request},
+			registry::tests::{participant, publish, publish_as, skill_package},
+			testing::{in_tenant, rival, workspace},
+		};
+		use aidash_application::{
+			collections::{CollectionCreateInput, CollectionRepository, RecordQueryInput},
+			plugins::{DataKey, PluginRepository, pin, save_and_enable},
+			script_tools::ScriptRepository,
+		};
+		use aidash_domain::{
+			PluginSource,
+			candidate::Submission,
+			ids::GoalRevision,
+			provider::ToolCall,
+			task::{run::RunRefusal, specialist::WorkingSet},
+			tool::ReceiptRefusal,
+		};
+		use uuid::Uuid;
+
+		fn is_no_participant<T>(result: &Result<T>) -> bool {
+			let why = ReceiptRefusal::Work(RunRefusal::NotAParticipant.into());
+			matches!(result, Err(Error::ToolRefused(refusal)) if **refusal == why)
+		}
+
+		let (_database, store, ws, person) = workspace().await;
+		let (author, judge, candidate, submitted, unnamed, plugin) = test_root(async |outside| {
+			let unnamed = publish(&store, outside, ws, person, &skill_package()).await;
+			let access = store
+				.transact(outside, ws, |state, _| state.access(person))
+				.await
+				.unwrap();
+			let registrar = in_tenant(&store, outside, ws, |state, _| state.access(person)).await;
+			let source = PluginSource::Artifact {
+				artifact_id: unnamed.id,
+				version: unnamed.version,
+			};
+			let plugin = pin(outside, &store, registrar, source, Some(access))
+				.await
+				.unwrap();
+			save_and_enable(&store, registrar, plugin.id, Some(true))
+				.await
+				.unwrap();
+			let uses = WorkingSet {
+				plugins: [plugin.id.to_string()].into(),
+				..Default::default()
+			};
+			let author = participant(&store, outside, ws, person, "beta", uses).await;
+			let submitted = publish_as(&store, outside, author, &skill_package()).await;
+			let version = submitted.reference();
+			let (judge, candidate) = store
+				.transact(outside, ws, move |state, now| {
+					let new = Submission {
+						id: Uuid::new_v4().into(),
+						goal_revision: GoalRevision::FIRST,
+						answer_text: "The package".into(),
+						artifact_versions: vec![version],
+						replaces: None,
+					};
+					state.submit(author, new, now)?;
+					let task = state.task(author.task_id)?;
+					let candidate = task.candidates[0].clone();
+					let run = task.judgments[0].judge_run_id;
+					let lease = chrono::Duration::minutes(5);
+					Ok((
+						state.acquire(author.task_id, run, "judge", lease, now)?,
+						candidate,
+					))
+				})
+				.await
+				.unwrap();
+			(author, judge, candidate, submitted, unnamed, plugin)
+		})
+		.await;
+
+		// They only read, so they wait for nobody who writes.
+		let rival = rival(&store, ws).await;
+		test_root(async |outside| {
+			let check = |artifact: &aidash_domain::Artifact| {
+				(
+					"plugin_check",
+					json!({"artifact_id": artifact.id, "version": artifact.version}),
+				)
+			};
+			let skill = json!({
+				"plugin_id": plugin.id, "directory": "probe", "path": "SKILL.md",
+			});
+			for (authority, investigating, (name, arguments), status) in [
+				(author, None, check(&submitted), AgentStatus::Done),
+				(
+					author,
+					None,
+					("skill_asset_read", skill.clone()),
+					AgentStatus::Done,
+				),
+				(
+					judge,
+					Some(candidate.clone()),
+					check(&submitted),
+					AgentStatus::Done,
+				),
+				(
+					judge,
+					Some(candidate.clone()),
+					check(&unnamed),
+					AgentStatus::Rejected,
+				),
+				(
+					judge,
+					Some(candidate.clone()),
+					("skill_asset_read", skill),
+					AgentStatus::Done,
+				),
+			] {
+				let invocation = Invocation {
+					id: Uuid::new_v4(),
+					authority,
+					call: ToolCall {
+						id: "call".into(),
+						name: name.into(),
+						arguments,
+					},
+					investigating,
+				};
+				let limit = std::time::Duration::from_secs(20);
+				let outcome =
+					tokio::time::timeout(limit, execute(&store, outside, invocation, false))
+						.await
+						.unwrap_or_else(|_| panic!("{name} waited for the lock"))
+						.unwrap();
+				let ToolOutcome::Returned(result) = outcome else {
+					panic!("{name} does not wait");
+				};
+				assert_eq!(result.status(), status, "{name}: {result:?}");
+			}
+		})
+		.await;
+		rival.rollback().await.unwrap();
+
+		test_root(async |outside| {
+			let (by, of_author) = (Principal::Run(judge), Principal::Run(author));
+			let missing = store
+				.artifact(outside, ws, by, unnamed.reference())
+				.await
+				.map(drop);
+			assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
+
+			let collection = |name: &str| {
+				CollectionCreateInput {
+					name: name.into(),
+					retention_days: None,
+				}
+				.prepare(ws)
+				.unwrap()
+			};
+			store
+				.create(outside, of_author, &collection("samples"))
+				.await
+				.unwrap();
+			let query: RecordQueryInput =
+				serde_json::from_value(json!({"collection": "samples"})).unwrap();
+			assert_eq!(
+				store.query(outside, ws, by, &query).await.unwrap(),
+				json!([])
+			);
+			let refused = store.create(outside, by, &collection("verdicts")).await;
+			assert!(is_no_participant(&refused), "{refused:?}");
+			let key = DataKey {
+				workspace_id: ws,
+				agent_id: "beta",
+				plugin_id: plugin.id,
+			};
+			assert!(PluginRepository::data(&store, of_author, key).await.is_ok());
+			let refused = PluginRepository::data(&store, by, key).await.map(drop);
+			assert!(is_no_participant(&refused), "{refused:?}");
+			let script = ScriptCall {
+				workspace_id: ws,
+				caller: ScriptCaller::Run(judge),
+				script_tool_id: Uuid::new_v4(),
+				idempotency_key: "judge".into(),
+				input: json!({}),
+			};
+			let refused = store.version(&script).await.map(drop);
+			assert!(is_no_participant(&refused), "{refused:?}");
+
+			let caller = Actor {
+				person,
+				subject: String::new(),
+				email: None,
+				run: Some(judge),
+				script: None,
+			};
+			for (method, is_open) in [("GET", true), ("POST", false)] {
+				let request = Request {
+					method: method.into(),
+					path: String::new(),
+					body: json!({"slug": "verdicts", "label": "Verdicts"})
+						.to_string()
+						.into(),
+					headers: Default::default(),
+					query: Default::default(),
+				};
+				let path = ["collections"];
+				let reply =
+					crate::registry::handle(&store, outside, &caller, ws, &path, &request).await;
+				assert_eq!(reply.is_ok(), is_open, "{method}");
+			}
+		})
+		.await;
 	}
 }

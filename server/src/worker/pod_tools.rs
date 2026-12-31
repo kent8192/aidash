@@ -7,7 +7,7 @@ use aidash_application::{
 	ports::tools::{PluginServer, SessionScope, StdioPluginHost, StdioPluginSessions},
 };
 use aidash_domain::{
-	ForbiddenReason, RunAuthority, RunKind, TaskRun,
+	ForbiddenReason, RunAuthority, RunKind,
 	agent_plugin::{McpServer, PluginFile, schema_digest},
 	ids::PluginId,
 	provider::ToolSpec,
@@ -514,21 +514,21 @@ impl PluginAccess for RunPluginAccess {
 		}
 		let id_str = self.plugin_id.to_string();
 		let auth = self.auth;
-		let (run_row, lease) = self
+		let lease = self
 			.store
 			.read_workspace(outside, auth.workspace_id, move |state, now| {
-				let run = state.participant(auth, now)?.clone();
-				if !state.definition(&run)?.agent.uses.plugins.contains(&id_str) {
+				let run = state.participant(auth, now)?;
+				if !state.definition(run)?.agent.uses.plugins.contains(&id_str) {
 					return Err(denied());
 				}
 				let expires_at = run
 					.lease_expires_at
 					.filter(|end| *end > now)
 					.unwrap_or_else(|| now + chrono::Duration::minutes(1));
-				Ok((run, crate::registry::pod_lease_at(scope, expires_at)))
+				Ok(crate::registry::pod_lease_at(scope, expires_at))
 			})
 			.await?;
-		let (loaded, _) = plugin_package(&self.store, outside, &run_row, self.plugin_id).await?;
+		let (loaded, _) = plugin_package(&self.store, outside, auth, self.plugin_id).await?;
 		if loaded.manifest.name != server.plugin
 			|| loaded.digest != server.digest
 			|| !loaded.servers.contains_key(&server.server)
@@ -613,10 +613,10 @@ async fn sessions_for(
 pub(super) async fn list_plugin_mcp_tools(
 	store: &Store,
 	outside: &mut OutsideTx,
-	run: &TaskRun,
+	auth: RunAuthority,
 	plugin_id: PluginId,
 ) -> Result<Vec<ToolSpec>> {
-	let (loaded, files) = plugin_package(store, outside, run, plugin_id).await?;
+	let (loaded, files) = plugin_package(store, outside, auth, plugin_id).await?;
 	let has_stdio = loaded
 		.servers
 		.values()
@@ -624,7 +624,6 @@ pub(super) async fn list_plugin_mcp_tools(
 	if !has_stdio {
 		return Ok(Vec::new());
 	}
-	let auth = run.authority();
 	let Some(sessions) = sessions_for(store, auth, plugin_id, files).await? else {
 		return Ok(Vec::new());
 	};
@@ -662,12 +661,11 @@ pub(super) async fn list_plugin_mcp_tools(
 pub(super) async fn call_plugin_mcp_tool(
 	store: &Store,
 	outside: &mut OutsideTx,
-	run: &TaskRun,
+	auth: RunAuthority,
 	invocation_id: Uuid,
 	bound_name: &str,
 	arguments: Value,
 ) -> Result<Option<Value>> {
-	let auth = run.authority();
 	let plugin_ids = store
 		.read_workspace(outside, auth.workspace_id, move |state, now| {
 			let current = state.participant(auth, now)?;
@@ -676,7 +674,7 @@ pub(super) async fn call_plugin_mcp_tool(
 		.await?;
 	for raw_id in plugin_ids {
 		let plugin_id: PluginId = raw_id.parse().map_err(|_| denied())?;
-		let (loaded, files) = match plugin_package(store, outside, run, plugin_id).await {
+		let (loaded, files) = match plugin_package(store, outside, auth, plugin_id).await {
 			Ok(package) => package,
 			// An Administrator turned it off, or removed it.
 			Err(Error::NotFound(_)) => continue,

@@ -7,12 +7,14 @@ use crate::{
 	store::tenants,
 };
 use aidash_application::{
-	self as app, OutsideTx, coordination::WorkspaceState, plugins::Caller as By,
+	self as app, OutsideTx,
+	coordination::{Current, WorkspaceState},
+	plugins::Caller as By,
 	ports::WorkspaceRepository,
 };
 use aidash_domain::{
-	ForbiddenReason, RunAuthority, TenantAccess, TenantId, WorkspaceId, ids::IdentityId,
-	task::Actor,
+	ForbiddenReason, RunAuthority, TaskRun, TenantAccess, TenantId, WorkspaceId,
+	identity::Principal, ids::IdentityId, task::Actor,
 };
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
@@ -33,7 +35,7 @@ pub(crate) use sdk::{script_scope, sdk_identity};
 pub(crate) use trial::host as plugin_trial_host;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 fn denied() -> Error {
 	aidash_domain::Error::ForbiddenBecause(ForbiddenReason::WrongScope).into()
@@ -74,35 +76,52 @@ async fn independent<T: Send + 'static>(
 	.map_err(Into::into)
 }
 
-#[derive(Clone, Copy)]
-enum Principal {
-	Person(IdentityId),
-	Run(RunAuthority),
+/// Who `by` is now, if they may take part in the work of `ws`: a person with access, or a Run that
+/// is a participant. Whatever changes something, or is kept for participants, asks this.
+///
+/// Without the Workspace's lock it has to run in [`Store::look`].
+async fn participant(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	by: Principal,
+	now: DateTime<Utc>,
+) -> Result<Current> {
+	current(tx, ws, by, now, WorkspaceState::participant).await
 }
 
-impl Principal {
-	fn of(by: Actor<'_>, ws: WorkspaceId) -> app::Result<Self> {
-		by.within(ws, Utc::now())?;
-		Ok(match by {
-			Actor::Person(access) => Self::Person(access.identity_id()),
-			Actor::Run(_, authority) => Self::Run(*authority),
-		})
-	}
+/// The same for whoever only reads. A Goal judge may do that as well.
+async fn reader(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	by: Principal,
+	now: DateTime<Utc>,
+) -> Result<Current> {
+	current(tx, ws, by, now, WorkspaceState::reader).await
+}
 
-	/// Without the Workspace's lock it has to run in [`Store::look`].
-	async fn check(self, tx: &mut Tx, ws: WorkspaceId, now: DateTime<Utc>) -> Result<String> {
-		match self {
-			Self::Person(person) => {
-				tenants::access(tx, ws, person).await?;
-				Ok(person.to_string())
-			}
-			Self::Run(auth) => {
-				// Use the same access, Task and lease checks as a
-				// directly executing participant. A live lease alone is insufficient.
-				let (state, _) = crate::store::load_unlocked(tx, ws).await?;
-				Ok(state.participant(auth, now)?.agent_id.clone())
-			}
+async fn current(
+	tx: &mut Tx,
+	ws: WorkspaceId,
+	by: Principal,
+	now: DateTime<Utc>,
+	admit: for<'s> fn(&'s WorkspaceState, RunAuthority, DateTime<Utc>) -> app::Result<&'s TaskRun>,
+) -> Result<Current> {
+	Ok(match by {
+		Principal::Person(person) => Current::Person(tenants::access(tx, ws, person).await?),
+		// Use the same access, Task and lease checks as a directly executing Run. A live lease
+		// alone is insufficient.
+		Principal::Run(authority) => {
+			let (state, _) = crate::store::load_unlocked(tx, ws).await?;
+			Current::Run(Box::new(admit(&state, authority, now)?.clone()), authority)
 		}
+	})
+}
+
+/// The name under which a change by `who` is kept.
+fn author(who: &Current) -> String {
+	match who.actor() {
+		Actor::Person(access) => access.identity_id().to_string(),
+		Actor::Run(run, _) => run.agent_id.clone(),
 	}
 }
 
@@ -113,14 +132,16 @@ enum Reader {
 	Workspace(WorkspaceId, Principal),
 }
 
-impl Reader {
-	fn of(by: By<'_>) -> app::Result<Self> {
-		Ok(match by {
+impl From<By> for Reader {
+	fn from(by: By) -> Self {
+		match by {
 			By::Tenant(access) => Self::Tenant(access),
-			By::Workspace(ws, actor) => Self::Workspace(ws, Principal::of(actor, ws)?),
-		})
+			By::Workspace(ws, by) => Self::Workspace(ws, by),
+		}
 	}
+}
 
+impl Reader {
 	/// Run `work`, which writes nothing, in the scope that this reader has, with the Tenant whose
 	/// Registry it is. It takes no lock, and may run more than once.
 	async fn read<T>(
@@ -139,9 +160,9 @@ impl Reader {
 					})
 					.await
 			}
-			Self::Workspace(ws, principal) => Ok(store
+			Self::Workspace(ws, by) => Ok(store
 				.look(outside, ws, async move |tx, now| {
-					principal.check(tx, ws, now).await?;
+					reader(tx, ws, by, now).await?;
 					let tenant = tenants::workspace_tenant(tx, ws).await?;
 					work(tx, tenant).await
 				})
@@ -211,30 +232,26 @@ pub(crate) async fn handle(
 	path: &[&str],
 	req: &Request,
 ) -> Result<Reply> {
+	let is_read = req.method == "GET";
 	let admit = |state: &WorkspaceState, now| {
-		let access = state.access(caller.person)?;
-		let run = if let Some(authority) = caller.run {
-			let task = state.task(authority.task_id)?;
-			let run = task.run(authority.run_id)?;
-			run.admits_work_on(ws, authority.task_id, &authority, now)
-				.map_err(aidash_domain::Error::from)?;
-			Some(run.clone())
-		} else {
-			None
-		};
-		Ok::<_, app::Error>((access, run))
+		state.access(caller.person)?;
+		match caller.run {
+			Some(run) if is_read => state.reader(run, now).map(drop),
+			Some(run) => state.participant(run, now).map(drop),
+			None => Ok(()),
+		}
 	};
-	let (person, run) = if req.method == "GET" {
-		store.read_workspace(outside, ws, admit).await?
+	if is_read {
+		store.read_workspace(outside, ws, admit).await?;
 	} else {
 		store
 			.transact(outside, ws, |state, now| admit(state, now))
-			.await?
-	};
-	let by = match (&run, &caller.run) {
-		(Some(run), Some(auth)) => Actor::Run(run, auth),
-		_ => Actor::Person(person),
-	};
+			.await?;
+	}
+	// Each route reads again what they may do, in the transaction that does it.
+	let by = caller
+		.run
+		.map_or(Principal::Person(caller.person), Principal::Run);
 	let value = match path.first().copied() {
 		Some("collections") => {
 			collections::route(store, outside, ws, by, caller.script, path, req).await

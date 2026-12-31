@@ -19,6 +19,7 @@ use aidash_domain::{
 		self, AgentPluginRef, ListedTool, McpServer, PluginFile, RemoteServer, StdioServer,
 		check::TrialCall,
 	},
+	identity::Principal,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -43,7 +44,7 @@ pub trait TrialEnvironment: Send + Sync {
 	async fn isolate(
 		&self,
 		outside: &mut OutsideTx,
-		by: Caller<'_>,
+		by: Caller,
 		scope: SessionScope,
 		package: &AgentPluginRef,
 		files: &[PluginFile],
@@ -91,7 +92,7 @@ impl PluginTrialHost for IsolatedPluginTrialHost {
 	async fn isolate(
 		&self,
 		outside: &mut OutsideTx,
-		by: Caller<'_>,
+		by: Caller,
 		scope: SessionScope,
 		package: &AgentPluginRef,
 		files: &[PluginFile],
@@ -105,8 +106,11 @@ impl PluginTrialHost for IsolatedPluginTrialHost {
 				access.require_administrator(access.tenant_id())?;
 				TrialPlace::Tenant(access.tenant_id())
 			}
-			Caller::Workspace(workspace, actor) => {
-				actor.within(workspace, chrono::Utc::now())?;
+			// The environment reads whether they may do it now.
+			Caller::Workspace(workspace, by) => {
+				if matches!(by, Principal::Run(run) if run.workspace_id != workspace) {
+					return Err(wrong_scope());
+				}
 				TrialPlace::Workspace(workspace)
 			}
 		};
