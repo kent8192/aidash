@@ -76,7 +76,7 @@ pub fn run_subject(context: &Context) -> Result<aidash_capability::RunSubject> {
 
 /// The broker authenticates this exact answer of the Tenant Configurator and asks whether it is
 /// still under way.
-fn turn_subject(context: &Context) -> Result<aidash_capability::TurnSubject> {
+pub fn turn_subject(context: &Context) -> Result<aidash_capability::TurnSubject> {
 	let refused = || Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope);
 	let turn = context.turn.ok_or_else(refused)?;
 	let call = context

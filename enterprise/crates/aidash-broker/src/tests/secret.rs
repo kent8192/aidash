@@ -11,6 +11,7 @@ use aidash_capability::{
 		Attach, Destination, SealedSecretSource, SecretClaims, SecretSubject, mint_secret, sealed,
 	},
 };
+use aidash_gcp::capability::run_use::LentCredential;
 use async_trait::async_trait;
 use axum::{
 	Json, Router,
@@ -1077,6 +1078,57 @@ async fn cached_secrets_are_bound_to_the_tenant_and_current_generation() {
 	.await;
 	assert_eq!(f.source.reads.load(Ordering::SeqCst), 2);
 	assert_eq!(f.upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+/// The key of a model maker is a secret of the Tenant, and an answer of the Configurator spends it.
+#[tokio::test]
+async fn an_answer_spends_a_makers_key_only_while_it_goes_on() {
+	let f = SecretFixture::new().await;
+	let turn = aidash_capability::TurnSubject {
+		tenant_id: TENANT,
+		session: uuid::Uuid::new_v4(),
+		turn: uuid::Uuid::new_v4(),
+		call: uuid::Uuid::new_v4(),
+	};
+	let claims = SecretClaims {
+		workspace_id: None,
+		sub: SecretSubject::Configurator(turn),
+		..f.claims()
+	};
+	let go_on = |secret| {
+		*f.authority.2.lock().unwrap() = Some((turn.turn, LentCredential::Secret(secret)));
+	};
+	let refused = async || {
+		assert_error(
+			f.request(&claims, "GET", "/v1/forward/sse", Body::empty())
+				.await,
+			403,
+			"broker_rejected",
+			Some(claims.jti),
+		)
+		.await;
+	};
+	refused().await;
+	go_on(uuid::Uuid::new_v4());
+	refused().await;
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+
+	go_on(claims.secret_id);
+	let response = f
+		.request(&claims, "GET", "/v1/forward/sse", Body::empty())
+		.await;
+	assert_eq!(response.status(), 200);
+	let mut stream = response.into_body().into_data_stream();
+	assert!(stream.next().await.unwrap().is_ok());
+	*f.authority.2.lock().unwrap() = None;
+	let cut = tokio::time::timeout(Duration::from_secs(3), stream.next())
+		.await
+		.unwrap();
+	assert!(cut.is_none_or(|chunk| chunk.is_err()));
+	assert!(!f.upstream.completed.load(Ordering::SeqCst));
+	refused().await;
+	assert_eq!(f.upstream.calls.load(Ordering::SeqCst), 1);
+	assert_eq!(audit(&f, 0)["subject"], "configurator");
 }
 
 #[tokio::test]

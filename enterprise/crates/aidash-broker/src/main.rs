@@ -235,7 +235,7 @@ async fn serve(router: axum::Router) -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
 	use super::*;
 	use aidash_capability::{RunSubject, TurnSubject};
-	use aidash_gcp::capability::run_use::{RunCredential, RunUse, TurnUse};
+	use aidash_gcp::capability::run_use::{LentCredential, RunUse, TurnUse};
 	use tokio::io::{AsyncBufReadExt, BufReader};
 
 	#[tokio::test]
@@ -256,7 +256,7 @@ mod tests {
 		};
 		let asked = RunUse {
 			run,
-			credential: RunCredential::Connection(Uuid::new_v4()),
+			credential: LentCredential::Connection(Uuid::new_v4()),
 		};
 		let answer = TurnUse {
 			turn: TurnSubject {
@@ -265,7 +265,7 @@ mod tests {
 				turn: Uuid::new_v4(),
 				call: Uuid::new_v4(),
 			},
-			connection: Uuid::new_v4(),
+			credential: LentCredential::Secret(Uuid::new_v4()),
 		};
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let endpoint = format!(
@@ -301,7 +301,7 @@ mod tests {
 		let asked = CredentialUse::Run(asked);
 		assert!(authority.current(asked).await);
 		assert!(authority.current(CredentialUse::Turn(answer)).await);
-		let credential = RunCredential::Connection(Uuid::new_v4());
+		let credential = LentCredential::Connection(Uuid::new_v4());
 		for changed in [
 			CredentialUse::Run(RunUse {
 				run: RunSubject {
@@ -312,7 +312,7 @@ mod tests {
 			}),
 			CredentialUse::Run(RunUse { run, credential }),
 			CredentialUse::Turn(TurnUse {
-				connection: Uuid::new_v4(),
+				credential,
 				..answer
 			}),
 			CredentialUse::Turn(TurnUse {

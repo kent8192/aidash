@@ -43,7 +43,9 @@ impl SecretIssuerConfiguration {
 pub(super) fn calling_workspace(subject: &SecretSubject) -> Option<Uuid> {
 	match subject {
 		SecretSubject::Run(run) => Some(run.workspace_id),
-		SecretSubject::Operation { .. } | SecretSubject::Workbench { .. } => None,
+		SecretSubject::Configurator(_)
+		| SecretSubject::Operation { .. }
+		| SecretSubject::Workbench { .. } => None,
 	}
 }
 

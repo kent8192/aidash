@@ -3,7 +3,7 @@
 //! The broker never accepts one kind as the other.
 use crate::{
 	Failure, KeyMaterialError, PublicKeys, RunSubject, SignError, TOKEN_TTL_SECS, TokenSigner,
-	connection::version_valid, jws,
+	TurnSubject, connection::version_valid, jws,
 };
 use aidash_domain::ids::TenantId;
 use secrecy::SecretString;
@@ -62,6 +62,8 @@ impl Attach {
 #[serde(untagged, deny_unknown_fields)]
 pub enum SecretSubject {
 	Run(RunSubject),
+	/// An answer of the Tenant Configurator that spends the key of a model maker.
+	Configurator(TurnSubject),
 	/// An operation outside a Run, such as an OAuth exchange.
 	Operation {
 		operation: Uuid,
@@ -115,6 +117,9 @@ impl SecretClaims {
 		}
 		match &self.sub {
 			SecretSubject::Run(subject) => subject.validate(self.tenant_id, self.workspace_id)?,
+			SecretSubject::Configurator(subject) => {
+				subject.validate(self.tenant_id, self.workspace_id)?;
+			}
 			SecretSubject::Operation { tenant_id, .. }
 			| SecretSubject::Workbench { tenant_id, .. }
 				if *tenant_id != self.tenant_id =>

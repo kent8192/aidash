@@ -14,7 +14,7 @@ use aidash_domain::{
 	TenantId,
 	keyless::{Destination, PermittedOrigins},
 };
-use aidash_gcp::capability::run_use::{CredentialUse, RunCredential, RunUse};
+use aidash_gcp::capability::run_use::{CredentialUse, LentCredential, RunUse, TurnUse};
 use axum::{
 	Router,
 	body::{Body, Bytes},
@@ -418,20 +418,19 @@ async fn forward(State(broker): State<Arc<WorkspaceSecretBroker>>, request: Requ
 	if !broker.rate_limit(&claims) {
 		return guard.error(StatusCode::TOO_MANY_REQUESTS, RATE_LIMITED, jti);
 	}
-	let lease = match claims.sub {
-		SecretSubject::Run(run) => Some(Lease::new(
-			&broker.authority,
-			CredentialUse::Run(RunUse {
-				run,
-				credential: if connection {
-					RunCredential::Connection(claims.secret_id)
-				} else {
-					RunCredential::Secret(claims.secret_id)
-				},
-			}),
-		)),
+	let credential = if connection {
+		LentCredential::Connection(claims.secret_id)
+	} else {
+		LentCredential::Secret(claims.secret_id)
+	};
+	let asked = match claims.sub {
+		SecretSubject::Run(run) => Some(CredentialUse::Run(RunUse { run, credential })),
+		SecretSubject::Configurator(turn) => {
+			Some(CredentialUse::Turn(TurnUse { turn, credential }))
+		}
 		SecretSubject::Operation { .. } | SecretSubject::Workbench { .. } => None,
 	};
+	let lease = asked.map(|asked| Lease::new(&broker.authority, asked));
 	if !Lease::current(&lease).await {
 		return guard.error(StatusCode::FORBIDDEN, BROKER_REJECTED, jti);
 	}
@@ -727,6 +726,7 @@ fn origin_host(origin: &str) -> Option<String> {
 pub(crate) fn subject_kind(subject: &SecretSubject) -> &'static str {
 	match subject {
 		SecretSubject::Run(_) => "run",
+		SecretSubject::Configurator(_) => "configurator",
 		SecretSubject::Operation { .. } => "operation",
 		SecretSubject::Workbench { .. } => "workbench",
 	}

@@ -29,22 +29,21 @@ impl From<TurnUse> for CredentialUse {
 #[serde(deny_unknown_fields)]
 pub struct RunUse {
 	pub run: RunSubject,
-	pub credential: RunCredential,
+	pub credential: LentCredential,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnUse {
 	pub turn: TurnSubject,
-	/// The Tenant Connection whose provider key the answer spends.
-	pub connection: Uuid,
+	pub credential: LentCredential,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
-pub enum RunCredential {
+pub enum LentCredential {
 	/// A Tenant Connection, whose ID is also that of its provider key.
 	Connection(Uuid),
-	/// A Tenant secret, which a Run reaches only through a Connection.
+	/// A Tenant secret, which is reached only through a Connection.
 	Secret(Uuid),
 }

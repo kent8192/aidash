@@ -84,17 +84,17 @@ pub struct TurnSubject {
 }
 
 impl TurnSubject {
-	fn validate(&self, claims: &Claims) -> Result<(), Failure> {
-		if self.tenant_id != claims.tenant_id {
+	fn validate(&self, tenant_id: TenantId, workspace_id: Option<Uuid>) -> Result<(), Failure> {
+		if self.tenant_id != tenant_id {
 			return Err(Failure::Tenant);
 		}
-		if claims.workspace_id.is_some() {
+		if workspace_id.is_some() {
 			return Err(Failure::Workspace);
 		}
 		if self.session.is_nil() || self.turn.is_nil() || self.call.is_nil() {
 			return Err(Failure::ClaimViolation);
 		}
-		claims.bounded_question()
+		Ok(())
 	}
 }
 
@@ -412,7 +412,10 @@ impl PublicKeys {
 			TokenSubject::Run(subject) => {
 				subject.validate(claims.tenant_id, claims.workspace_id)?;
 			}
-			TokenSubject::Configurator(subject) => subject.validate(&claims)?,
+			TokenSubject::Configurator(subject) => {
+				subject.validate(claims.tenant_id, claims.workspace_id)?;
+				claims.bounded_question()?;
+			}
 			TokenSubject::Maintenance { workspace_id, .. }
 				if Some(*workspace_id) != claims.workspace_id =>
 			{

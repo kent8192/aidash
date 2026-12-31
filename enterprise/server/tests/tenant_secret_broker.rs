@@ -43,7 +43,7 @@ use aidash_domain::{
 	workspace_secrets::WorkspaceSecret,
 };
 use aidash_gcp::capability::{
-	run_use::{CredentialUse, RunCredential},
+	run_use::{CredentialUse, LentCredential, TurnUse},
 	secret_calls::SecretCallsAdapter,
 	secret_issuer::SecretIssuerConfiguration,
 };
@@ -96,6 +96,8 @@ struct Lease {
 	run: RunAuthority,
 	/// The Workspaces that the Connections of the secrets are for.
 	workspaces: Mutex<ConnectionWorkspaceScope>,
+	/// The message that the Configurator is writing, and the credential that pays for it.
+	answer: Mutex<Option<(Uuid, LentCredential)>>,
 }
 
 impl Lease {
@@ -134,10 +136,13 @@ impl Lease {
 #[async_trait]
 impl aidash_broker::RunAuthority for Lease {
 	async fn current(&self, asked: CredentialUse) -> bool {
-		let CredentialUse::Run(asked) = asked else {
-			return false;
+		let asked = match asked {
+			CredentialUse::Run(asked) => asked,
+			CredentialUse::Turn(TurnUse { turn, credential }) => {
+				return *self.answer.lock().unwrap() == Some((turn.turn, credential));
+			}
 		};
-		matches!(asked.credential, RunCredential::Secret(_))
+		matches!(asked.credential, LentCredential::Secret(_))
 			&& self
 				.workspaces
 				.lock()
@@ -705,6 +710,7 @@ impl Harness {
 			state: Mutex::new(state),
 			run: participants[0],
 			workspaces: Mutex::new(ConnectionWorkspaceScope::AllWorkspaces),
+			answer: Mutex::new(None),
 		});
 		let store = FakeStore {
 			tenant_id: Arc::new(Mutex::new(lease.tenant())),

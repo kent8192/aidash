@@ -151,11 +151,7 @@ impl ProviderAccess for TurnAccess {
 			return Ok(Access::direct(endpoint.to_owned(), bearer));
 		}
 		let (id, provider) = self.connection(source)?;
-		// The call is nobody's Run, so it is one of the Tenant itself. Its turn was asked for above.
-		let subject = SecretSubject::Workbench {
-			tenant_id: context.tenant_id,
-			call: self.call.attempt.get(),
-		};
+		let turn = aidash_integrations::inference::turn_subject(context)?;
 		identity::model_access(
 			&self.store,
 			outside,
@@ -163,7 +159,7 @@ impl ProviderAccess for TurnAccess {
 			id,
 			provider,
 			endpoint,
-			subject,
+			SecretSubject::Configurator(turn),
 		)
 		.await
 	}

@@ -28,11 +28,11 @@ pub(super) fn test_run() -> aidash_capability::RunSubject {
 }
 
 /// The generation that holds the lease, the Workspaces of the Connection's scope, and the answer
-/// that the Tenant Configurator is at, with the Connection that pays for it.
+/// that the Tenant Configurator is at, with the credential that pays for it.
 pub(super) struct Authority(
 	AtomicUsize,
 	Mutex<Vec<uuid::Uuid>>,
-	Mutex<Option<(uuid::Uuid, uuid::Uuid)>>,
+	Mutex<Option<(uuid::Uuid, LentCredential)>>,
 );
 impl Default for Authority {
 	fn default() -> Self {
@@ -48,9 +48,9 @@ impl RunAuthority for Authority {
 	async fn current(&self, asked: CredentialUse) -> bool {
 		let run = match asked {
 			CredentialUse::Run(asked) => asked.run,
-			CredentialUse::Turn(TurnUse { turn, connection }) => {
+			CredentialUse::Turn(TurnUse { turn, credential }) => {
 				return turn.tenant_id == TENANT
-					&& *self.2.lock().unwrap() == Some((turn.turn, connection));
+					&& *self.2.lock().unwrap() == Some((turn.turn, credential));
 			}
 		};
 		run.tenant_id == TENANT

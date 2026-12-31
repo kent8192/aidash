@@ -37,6 +37,11 @@ Connection to the same endpoint, at the same moments. The audit entry has a null
 `workspace_id`. Without the two variables every such token is
 `401 capability_unknown_kid`.
 
+The Tenant Secret role takes the same subject for the keys of Anthropic, Google
+and OpenAI, which are secrets of the Tenant. It asks about the secret instead of
+the Connection, and needs no variable of its own, since it already accepts the
+server's key.
+
 Deploy the Broker before Workers start signing the new output policy
 ([ADR 0005](../../../docs/adr/0005-capability-tokens-are-the-only-broker-authentication.md)).
 Legacy numeric grants remain finite. A `ModelDefault` grant has no finite

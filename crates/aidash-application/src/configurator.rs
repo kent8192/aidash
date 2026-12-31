@@ -441,14 +441,15 @@ pub fn admit_call(
 	Ok(())
 }
 
-/// Whether `turn` is still under way and may spend the key of `connection` at its provider. No
-/// signature tells a broker either of them, so it asks before it lends the key.
+/// Whether `turn` is still under way and may spend the key that all of `connections` hand out, at
+/// the provider of one of them. No signature tells a broker either of them, so it asks before it
+/// lends the key.
 pub async fn admit_turn(
 	repository: &impl ConfiguratorRepository,
 	outside: &mut OutsideTx,
 	tenant: TenantId,
 	turn: ConfiguratorTurn,
-	connection: ConnectionId,
+	connections: Vec<ConnectionId>,
 ) -> Result<()> {
 	repository
 		.transact_session(
@@ -460,9 +461,15 @@ pub async fn admit_turn(
 				entry.require_going_on(now)?;
 				let refused = || Error::ForbiddenBecause(ForbiddenReason::WrongScope);
 				let person = entry.message.author_id.ok_or_else(refused)?;
-				let provider = &state.registry.connection(connection)?.provider;
-				let host = inference_host(provider).ok_or_else(refused)?;
-				admit_call(state, person, Some((connection, host)))
+				let may_pay = |id: ConnectionId| {
+					let provider = &state.registry.connection(id)?.provider;
+					let host = inference_host(provider).ok_or_else(refused)?;
+					admit_call(state, person, Some((id, host)))
+				};
+				if connections.into_iter().any(|id| may_pay(id).is_ok()) {
+					return Ok(());
+				}
+				Err(refused())
 			},
 		)
 		.await

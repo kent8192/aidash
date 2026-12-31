@@ -521,7 +521,7 @@ async fn a_key_that_a_broker_keeps_pays_for_answers() {
 		tenant,
 		connection,
 		1,
-		|subject| matches!(subject, SecretSubject::Workbench { tenant_id, .. } if *tenant_id == tenant),
+		|subject| matches!(subject, SecretSubject::Configurator(turn) if turn.tenant_id == tenant),
 	);
 	let sent = anthropic.server.all_calls()[0]
 		.body_json::<Value>()

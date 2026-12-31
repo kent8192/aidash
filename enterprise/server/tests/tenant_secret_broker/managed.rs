@@ -5,11 +5,11 @@
 use super::*;
 use aidash_application::{
 	ports::{NoProgress, WorkspaceRepository as _},
-	provider_access::{Access, Context, ProviderAccess, Source},
+	provider_access::{Access, Context, Inference, ProviderAccess, Source},
 	registry::{ConnectionDraft, ConnectionState, INFERENCE, TenantConnection},
 	sign_in::Repository as _,
 	tenants::{NewTenant, NewWorkspace, accept_invitation, change_tenant, create_shared},
-	test_support::keyless_model,
+	test_support::{keyless_model, unfinished_answer},
 };
 use aidash_capability::connection::ConnectionOperation;
 use aidash_domain::{
@@ -23,6 +23,7 @@ use aidash_domain::{
 };
 use aidash_enterprise_server::provider_credentials::{TenantBroker, TenantCalls};
 use aidash_gcp::capability::connections::ConnectionCallsAdapter;
+use aidash_integrations::inference::{provider as model_provider, turn_subject};
 use aidash_server::{
 	database::scope::DatabaseScope,
 	http::Request as ServerRequest,
@@ -797,10 +798,7 @@ impl ProviderAccess for Answering {
 		let Source::Tenant { provider } = source else {
 			panic!("a key of the Tenant pays")
 		};
-		let subject = SecretSubject::Workbench {
-			tenant_id: context.tenant_id,
-			call: Uuid::new_v4(),
-		};
+		let turn = turn_subject(context)?;
 		model_access(
 			&self.store,
 			outside,
@@ -808,7 +806,7 @@ impl ProviderAccess for Answering {
 			self.connection,
 			provider,
 			endpoint,
-			subject,
+			SecretSubject::Configurator(turn),
 		)
 		.await
 	}
@@ -857,7 +855,8 @@ async fn a_pasted_key_pays_its_maker_through_the_broker(
 			.manage(outside, owner, tenant, &["connections"], &create)
 			.await
 			.unwrap();
-		let connection = serde_json::from_value(answered(created)["id"].clone()).unwrap();
+		let connection: ConnectionId =
+			serde_json::from_value(answered(created)["id"].clone()).unwrap();
 		// This process holds no key that it could spend itself.
 		assert!(
 			broker
@@ -866,7 +865,10 @@ async fn a_pasted_key_pays_its_maker_through_the_broker(
 				.is_err()
 		);
 		store.connection_broker = Some(Arc::new(broker));
-		let model = serde_json::from_value(json!({
+		let turn = unfinished_answer(&store, outside, tenant, owner)
+			.await
+			.unwrap();
+		let config = serde_json::from_value(json!({
 			"provider":provider.id(),"model_id":model,"endpoint":provider.base_url(),
 			"provider_credential":provider.id(),"context_window":200_000,
 			"provider_max_output_tokens":4096,"modalities":["text"],"cost":{},
@@ -875,15 +877,31 @@ async fn a_pasted_key_pays_its_maker_through_the_broker(
 		let context = Context {
 			data_protection: Default::default(),
 			tenant_id: tenant,
+			turn: Some(turn),
+			inference: Some(Inference {
+				provider_tools: Vec::new(),
+				model: model.into(),
+				operations: Vec::new(),
+				max_output_tokens: None,
+				cache_breakpoints: false,
+				extended_cache_ttl: false,
+				call: Some(Uuid::new_v4()),
+			}),
 			..Default::default()
 		};
 		let access = Arc::new(Answering { store, connection });
 		let clients = aidash_integrations::clients().unwrap();
-		let answer = aidash_integrations::inference::provider(clients, model, access, context)
-			.unwrap()
-			.infer(outside, ModelRequest::default(), &NoProgress)
+		let model = model_provider(clients, config, access, context).unwrap();
+		let question = ModelRequest::default;
+		// The broker lends no key to an answer that has ended, whatever its token says.
+		model
+			.infer(outside, question(), &NoProgress)
 			.await
-			.unwrap();
+			.unwrap_err();
+		assert_eq!(manager.reads(), 0);
+		*h.lease.answer.lock().unwrap() =
+			Some((turn.message, LentCredential::Secret(connection.get())));
+		let answer = model.infer(outside, question(), &NoProgress).await.unwrap();
 		assert_eq!(answer.text, "Hello.");
 		assert_eq!((answer.input_tokens, answer.output_tokens), (20, 3));
 		assert_eq!(manager.reads(), 1);

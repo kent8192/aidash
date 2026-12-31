@@ -15,7 +15,7 @@ use aidash_application::{
 	provider_access::ConfiguratorTurn,
 };
 use aidash_domain::{ForbiddenReason, RunAuthority, TenantId, ids::ConnectionId};
-use aidash_gcp::capability::run_use::{CredentialUse, RunCredential, RunUse, TurnUse};
+use aidash_gcp::capability::run_use::{CredentialUse, LentCredential, RunUse, TurnUse};
 use aidash_server::{
 	Error, Result, Store,
 	database::scope::DatabaseScope,
@@ -88,27 +88,43 @@ async fn check(
 	}
 	let asked = serde_json::from_slice(&req.body)
 		.map_err(|_| Error::Invalid("invalid broker subject".into()))?;
+	active(store, outside, asked).await?;
+	Ok(Reply::empty(StatusCode::NO_CONTENT))
+}
+
+/// Whether whoever asks for a credential is still at work, and may still use it.
+pub(super) async fn active(
+	store: &(impl WorkspaceRepository + ConfiguratorRepository + SecretConnections),
+	outside: &mut OutsideTx,
+	asked: CredentialUse,
+) -> Result<()> {
 	match asked {
-		CredentialUse::Run(asked) => active(store, outside, asked).await?,
-		CredentialUse::Turn(TurnUse { turn, connection }) => {
+		CredentialUse::Run(asked) => active_run(store, outside, asked).await,
+		CredentialUse::Turn(TurnUse { turn, credential }) => {
+			let connections = lenders(store, outside, turn.tenant_id, credential).await?;
 			let its_message = ConfiguratorTurn {
 				session: turn.session,
 				message: turn.turn,
 			};
-			admit_turn(
-				store,
-				outside,
-				turn.tenant_id,
-				its_message,
-				connection.into(),
-			)
-			.await?;
+			admit_turn(store, outside, turn.tenant_id, its_message, connections).await?;
+			Ok(())
 		}
 	}
-	Ok(Reply::empty(StatusCode::NO_CONTENT))
 }
 
-pub(super) async fn active(
+async fn lenders(
+	store: &impl SecretConnections,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	credential: LentCredential,
+) -> Result<Vec<ConnectionId>> {
+	match credential {
+		LentCredential::Connection(id) => Ok(vec![id.into()]),
+		LentCredential::Secret(id) => store.using(outside, tenant, id).await,
+	}
+}
+
+async fn active_run(
 	store: &(impl WorkspaceRepository + SecretConnections),
 	outside: &mut OutsideTx,
 	asked: RunUse,
@@ -133,10 +149,7 @@ pub(super) async fn active(
 			.try_into()
 			.map_err(|_| invalid())?,
 	};
-	let connections = match asked.credential {
-		RunCredential::Connection(id) => vec![id.into()],
-		RunCredential::Secret(id) => store.using(outside, subject.tenant_id, id).await?,
-	};
+	let connections = lenders(store, outside, subject.tenant_id, asked.credential).await?;
 	store
 		.transact(outside, auth.workspace_id, move |state, now| {
 			if state.tenant.id != subject.tenant_id || state.workspace.tenant_id != state.tenant.id
@@ -230,7 +243,7 @@ mod tests {
 		};
 		let asked = |run| RunUse {
 			run,
-			credential: RunCredential::Connection(connection.get()),
+			credential: LentCredential::Connection(connection.get()),
 		};
 		let subject = asked(run);
 		let repo = MemoryRepository::new(state.clone());
@@ -240,7 +253,7 @@ mod tests {
 			assert_eq!(answer.status, StatusCode::NO_CONTENT);
 			assert!(answer.body.is_empty());
 			let by_secret = RunUse {
-				credential: RunCredential::Secret(connection.get()),
+				credential: LentCredential::Secret(connection.get()),
 				..subject
 			};
 			check(&repo, outside, &request(by_secret), "fixture")
@@ -272,12 +285,12 @@ mod tests {
 					..run
 				}),
 				RunUse {
-					credential: RunCredential::Connection(Uuid::new_v4()),
+					credential: LentCredential::Connection(Uuid::new_v4()),
 					..subject
 				},
 				// No Connection of the Tenant uses this secret.
 				RunUse {
-					credential: RunCredential::Secret(Uuid::new_v4()),
+					credential: LentCredential::Secret(Uuid::new_v4()),
 					..subject
 				},
 			] {
@@ -354,8 +367,8 @@ mod tests {
 				connection.scope.revoked_at = revoked;
 				let repo = MemoryRepository::new(state);
 				for credential in [
-					RunCredential::Connection(id.get()),
-					RunCredential::Secret(id.get()),
+					LentCredential::Connection(id.get()),
+					LentCredential::Secret(id.get()),
 				] {
 					let answer = active_use(&repo, outside, run, credential).await;
 					assert_eq!(answer.is_ok(), permitted, "{credential:?}");
@@ -369,19 +382,16 @@ mod tests {
 		repo: &MemoryRepository,
 		outside: &mut OutsideTx,
 		run: RunSubject,
-		credential: RunCredential,
+		credential: LentCredential,
 	) -> Result<()> {
-		super::active(repo, outside, RunUse { run, credential }).await
+		super::active(repo, outside, RunUse { run, credential }.into()).await
 	}
 
 	/// A broker asks about an answer with the same secret and at the same place as about a Run.
 	#[tokio::test]
 	async fn a_key_goes_to_an_answer_of_the_configurator_only_while_it_is_made() {
 		use aidash_application::{
-			configurator::{
-				AuthorKind, ConfiguratorMessage, ConfiguratorSession, Entry, TURN_LIMIT, Turn,
-			},
-			ports::TenantRepository,
+			configurator::TURN_LIMIT, ports::TenantRepository, test_support::unfinished_answer,
 		};
 		use aidash_capability::TurnSubject;
 
@@ -391,44 +401,10 @@ mod tests {
 		let (tenant, person) = (state.tenant.id, state.tenant.owner_identity_id);
 		let repo = MemoryRepository::new(state);
 		test_root(async |outside| {
-			let session = repo
-				.open_session(outside, tenant, |_, now| {
-					Ok(ConfiguratorSession {
-						id: Uuid::new_v4(),
-						tenant_id: tenant,
-						title: String::new(),
-						created_by: person,
-						approved_payers: BTreeSet::new(),
-						created_at: now,
-						updated_at: now,
-					})
-				})
-				.await
-				.unwrap()
-				.id;
-			let message = Uuid::new_v4();
-			repo.transact_session(outside, tenant, session, move |_, conversation, now| {
-				conversation.messages.push(Entry {
-					message: ConfiguratorMessage {
-						id: message,
-						session_id: session,
-						sequence: 0,
-						author_kind: AuthorKind::Configurator,
-						author_id: Some(person),
-						engine: None,
-						body: String::new(),
-						tool_calls: Vec::new(),
-						diffs: Vec::new(),
-						action_cards: Vec::new(),
-						created_at: now,
-					},
-					turn: Some(Turn::default()),
-				});
-				Ok(())
-			})
-			.await
-			.unwrap();
-
+			let ConfiguratorTurn { session, message } =
+				unfinished_answer(&repo, outside, tenant, person)
+					.await
+					.unwrap();
 			let turn = TurnSubject {
 				tenant_id: tenant,
 				session,
@@ -437,13 +413,21 @@ mod tests {
 			};
 			let asked = TurnUse {
 				turn,
-				connection: connection.get(),
+				credential: LentCredential::Connection(connection.get()),
 			};
 			let ask = async |outside: &mut OutsideTx, asked: TurnUse| {
 				check(&repo, outside, &request(asked), "fixture").await
 			};
 			let answer = ask(outside, asked).await.unwrap();
 			assert_eq!(answer.status, StatusCode::NO_CONTENT);
+			// The key of a model maker is a secret of the Tenant.
+			for (secret, lent) in [(connection.get(), true), (Uuid::new_v4(), false)] {
+				let by_secret = TurnUse {
+					credential: LentCredential::Secret(secret),
+					..asked
+				};
+				assert_eq!(ask(outside, by_secret).await.is_ok(), lent);
+			}
 			assert!(matches!(
 				check(&repo, outside, &request(asked), "other").await,
 				Err(Error::Unauthorized)
@@ -469,7 +453,7 @@ mod tests {
 				assert!(ask(outside, other).await.is_err());
 			}
 			let other = TurnUse {
-				connection: Uuid::new_v4(),
+				credential: LentCredential::Connection(Uuid::new_v4()),
 				..asked
 			};
 			assert!(ask(outside, other).await.is_err());
@@ -505,14 +489,14 @@ mod tests {
 		let credential = serde_json::json!({"kind": "connection", "id": id});
 		test_root(async |outside| {
 			for body in [
-				serde_json::json!({"turn": turn, "run": run, "connection": id, "credential": credential}),
-				serde_json::json!({"turn": turn, "credential": credential}),
-				serde_json::json!({"run": run, "connection": id}),
-				serde_json::json!({"turn": run, "connection": id}),
+				serde_json::json!({"turn": turn, "run": run, "credential": credential}),
+				serde_json::json!({"turn": turn}),
+				serde_json::json!({"run": turn, "credential": credential}),
+				serde_json::json!({"turn": run, "credential": credential}),
 			] {
 				let mut req = request(TurnUse {
 					turn: serde_json::from_value(turn.clone()).unwrap(),
-					connection: id,
+					credential: LentCredential::Connection(id),
 				});
 				req.body = body.to_string().into();
 				assert!(matches!(

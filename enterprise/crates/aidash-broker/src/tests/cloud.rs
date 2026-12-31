@@ -1258,7 +1258,8 @@ async fn the_tenants_openrouter_account_pays_for_an_answer_of_the_configurator()
 		..c.context.clone()
 	};
 	let account = context.provider_credential_id.unwrap();
-	*c.fixture.authority.2.lock().unwrap() = Some((turn.message, account));
+	*c.fixture.authority.2.lock().unwrap() =
+		Some((turn.message, LentCredential::Connection(account)));
 	let clients = clients(reqwest::Client::new());
 	let provider =
 		aidash_integrations::inference::provider(clients, c.config(), access, context).unwrap();

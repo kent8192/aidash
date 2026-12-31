@@ -8,7 +8,7 @@ use aidash_capability::{
 	PublicKeys, TokenSubject,
 };
 use aidash_domain::{TenantId, data_protection::Requirement};
-use aidash_gcp::capability::run_use::{CredentialUse, RunCredential, RunUse, TurnUse};
+use aidash_gcp::capability::run_use::{CredentialUse, LentCredential, RunUse, TurnUse};
 use axum::{
 	Router,
 	body::{Body, Bytes, to_bytes},
@@ -752,15 +752,10 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 	if let Err(e) = body_policy(&body, &claims, op, &path) {
 		return guard.failure(e);
 	}
+	let credential = LentCredential::Connection(claims.credential);
 	let asked = match claims.sub {
-		TokenSubject::Run(run) => Some(CredentialUse::Run(RunUse {
-			run,
-			credential: RunCredential::Connection(claims.credential),
-		})),
-		TokenSubject::Configurator(turn) => Some(CredentialUse::Turn(TurnUse {
-			turn,
-			connection: claims.credential,
-		})),
+		TokenSubject::Run(run) => Some(CredentialUse::Run(RunUse { run, credential })),
+		TokenSubject::Configurator(turn) => Some(CredentialUse::Turn(TurnUse { turn, credential })),
 		TokenSubject::Maintenance { .. } => None,
 	};
 	let lease = asked.map(|asked| Lease::new(&broker.authority, asked));

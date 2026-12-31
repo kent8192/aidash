@@ -858,9 +858,15 @@ async fn a_key_is_lent_only_to_the_answer_that_is_under_way() {
 		};
 		assert_eq!(world.engine.calls.lock().unwrap()[0].turn, turn);
 		let ask = async |outside: &mut OutsideTx, turn, connection| {
-			admit_turn(&*world.repository, outside, world.tenant, turn, connection)
-				.await
-				.is_ok()
+			admit_turn(
+				&*world.repository,
+				outside,
+				world.tenant,
+				turn,
+				vec![connection],
+			)
+			.await
+			.is_ok()
 		};
 		assert!(!ask(outside, turn, router).await, "it is over");
 		let began = running(&world, outside, turn, world.owner).await;
@@ -943,7 +949,14 @@ async fn a_key_is_lent_no_more_when(
 		};
 		running(&world, outside, turn, person).await;
 		let ask = async |outside: &mut OutsideTx| {
-			admit_turn(&*world.repository, outside, world.tenant, turn, router).await
+			admit_turn(
+				&*world.repository,
+				outside,
+				world.tenant,
+				turn,
+				vec![router],
+			)
+			.await
 		};
 		ask(outside).await.unwrap();
 		change(&world, outside, move |state| {

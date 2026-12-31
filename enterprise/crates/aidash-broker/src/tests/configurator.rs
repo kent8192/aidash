@@ -26,7 +26,7 @@ impl Fixture {
 	/// The Configurator is at an answer that `CONNECTION` pays for.
 	async fn answering() -> Self {
 		let f = Self::new().await;
-		*f.authority.2.lock().unwrap() = Some((ANSWER, CONNECTION));
+		*f.authority.2.lock().unwrap() = Some((ANSWER, LentCredential::Connection(CONNECTION)));
 		f
 	}
 
@@ -107,7 +107,8 @@ async fn an_answer_spends_the_key_of_the_tenant() {
 #[tokio::test]
 async fn an_answer_that_is_over_gets_no_key(#[case] going_on: Option<(Uuid, Uuid)>) {
 	let f = Fixture::new().await;
-	*f.authority.2.lock().unwrap() = going_on;
+	*f.authority.2.lock().unwrap() =
+		going_on.map(|(answer, id)| (answer, LentCredential::Connection(id)));
 	for (op, method, uri, body) in [
 		(Operation::Discovery, "GET", DISCOVERY, Value::Null),
 		(Operation::Chat, "POST", CHAT, chat()),
