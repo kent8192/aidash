@@ -392,7 +392,7 @@ async fn hints_follow_commit_and_publication_failure_does_not_repeat_a_change() 
 		.await
 		.unwrap();
 		assert!(observer.take().is_empty());
-		let second_rev = GoalRevision::new(2).unwrap();
+		let second_rev = GoalRevision::try_from(2).unwrap();
 		let goal = db
 			.transact_task(outside, ws, task, |s, now| {
 				s.revise_goal(

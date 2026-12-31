@@ -46,6 +46,8 @@ mod jobs;
 mod manifest;
 pub(crate) mod profiles;
 #[cfg(test)]
+mod required_checks_tests;
+#[cfg(test)]
 mod tests;
 mod tokens;
 
