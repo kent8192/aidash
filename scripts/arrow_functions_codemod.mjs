@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Rewrites every `function` of the TypeScript and JavaScript clients as an
-// arrow function, and formats what it changed. A second run changes nothing.
+// Rewrites every `function` of the repository's own TypeScript and JavaScript as
+// an arrow function, and formats what it changed. A second run changes nothing.
 //
 //   node scripts/arrow_functions_codemod.mjs [--check] [path ...]
 //
-// Without a path it takes web, enterprise/web and desktop. `--check` writes
-// nothing and exits with 1 when a file would change.
+// Without a path it takes the whole repository. `--check` writes nothing and
+// exits with 1 when a file would change. Generated and vendored files stay as
+// they are.
 //
 // A `function` is hoisted and a `const` is not. So, while they are still
 // declarations and may stand anywhere, functions that can run before the line
@@ -22,7 +23,8 @@ const ts = fromWeb("typescript");
 const prettier = fromWeb("prettier");
 
 const SOURCE = /\.[cm]?[jt]sx?$/;
-const LEFT_ALONE = /(^|\/)(generated|node_modules|dist|src-tauri)\/|\.d\.ts$/;
+const LEFT_ALONE =
+  /(^|\/)(generated|node_modules|dist|vendor|test-results|playwright-report)\/|\.d\.ts$/;
 
 const parse = (file, text) => {
   const options = {
@@ -457,9 +459,7 @@ const files = execFileSync(
     "--exclude-standard",
     "--deduplicate",
     "--",
-    ...(paths.length > 0
-      ? paths.map((path) => resolve(path))
-      : ["web", "enterprise/web", "desktop"]),
+    ...paths.map((path) => resolve(path)),
   ],
   { cwd: root, encoding: "utf8" },
 )

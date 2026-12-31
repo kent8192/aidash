@@ -100,15 +100,15 @@ assert.deepEqual(fetched.stdout, sample);
 fs.rmSync("/work/smoke", { recursive: true, force: true });
 const helper = "account-sign-in";
 
-function runHelper(arg, input) {
+const runHelper = (arg, input) => {
   return spawnSync(acp, [helper, arg], {
     input: input === undefined ? undefined : JSON.stringify(input),
     encoding: "utf8",
     timeout: 5000,
   });
-}
+};
 
-async function waitForChallenge(worker) {
+const waitForChallenge = async (worker) => {
   for (let i = 0; i < 120; i += 1) {
     if (worker.exitCode !== null) {
       throw Error("Sign-in worker exited before publishing an OAuth challenge");
@@ -120,9 +120,9 @@ async function waitForChallenge(worker) {
     await pause(100);
   }
   throw Error("OAuth challenge was not published in time");
-}
+};
 
-async function exercise(harness) {
+const exercise = async (harness) => {
   const worker = spawn(acp, [helper], {
     env: {
       ...process.env,
@@ -203,7 +203,7 @@ async function exercise(harness) {
   } finally {
     if (worker.exitCode === null) worker.kill();
   }
-}
+};
 
 (async () => {
   for (const harness of ["codex", "antigravity", "claude_code"]) {

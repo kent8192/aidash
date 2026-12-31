@@ -29,7 +29,7 @@ import {
 } from "./gcip-second-factor.js";
 // Redirect sign-in resumes in a new page, so the app name must be stable.
 const APP_NAME = "aidash-gcip";
-function federatedProvider(id, loginHint) {
+const federatedProvider = (id, loginHint) => {
   const hint = loginHint ? { login_hint: loginHint } : {};
   if (id === "google.com") {
     const provider = new GoogleAuthProvider();
@@ -43,16 +43,16 @@ function federatedProvider(id, loginHint) {
   if (loginHint && typeof provider.setCustomParameters === "function")
     provider.setCustomParameters(hint);
   return provider;
-}
-function coded(code) {
+};
+const coded = (code) => {
   return Object.assign(new Error(code), { code });
-}
-function codeOf(error) {
+};
+const codeOf = (error) => {
   return typeof error === "object" && error !== null && "code" in error
     ? error.code
     : undefined;
-}
-export function createClient(config, options = {}) {
+};
+export const createClient = (config, options = {}) => {
   const app = initializeApp(
     {
       projectId: config.project_id,
@@ -193,4 +193,4 @@ export function createClient(config, options = {}) {
       }
     },
   };
-}
+};

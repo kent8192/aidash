@@ -6,11 +6,13 @@ import globals from "globals";
 export default tseslint.config(
   {
     ignores: [
-      "dist/**",
+      "**/dist/**",
       "**/generated/**",
-      "node_modules/**",
-      "test-results/**",
-      "playwright-report/**",
+      "**/node_modules/**",
+      "**/test-results/**",
+      "**/playwright-report/**",
+      // Pinned third-party bundles.
+      "**/vendor/**",
     ],
   },
   {
@@ -39,17 +41,13 @@ export default tseslint.config(
     languageOptions: { globals: globals.node },
   },
   {
+    files: ["**/*.cjs"],
+    extends: [js.configs.recommended],
+    languageOptions: { sourceType: "commonjs", globals: globals.node },
+  },
+  {
     // `scripts/arrow_functions_codemod.mjs` rewrites what this reports.
-    files: ["**/*.{ts,tsx,js,mjs}"],
-    // The root configuration lints the whole repository with this file; the
-    // rule covers the clients, not the sources of these other components.
-    ignores: [
-      "crates/**",
-      "deploy/**",
-      "enterprise/auth/**",
-      "runner/**",
-      "server/**",
-    ],
+    files: ["**/*.{ts,tsx,js,mjs,cjs}"],
     rules: {
       "func-style": ["error", "expression", { allowArrowFunctions: true }],
       "prefer-arrow-callback": "error",
