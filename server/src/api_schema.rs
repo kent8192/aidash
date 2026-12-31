@@ -164,6 +164,12 @@ fn operation(path: &str, method: &str) -> Value {
 				.push(json!({"in":"query","name":name,"required":true,"schema":{"type":"string"}}));
 		}
 	}
+	if path.ends_with("/events") || path.ends_with("/events/stream") {
+		parameters.push(json!({
+			"in": "header", "name":"Last-Event-ID", "schema":{"type":"string"},
+			"description":"Resume after a committed event (s.<stream_seq>). Legacy Message UUID and Message UUID.Activity UUID cursors are also accepted. Mutable Task snapshots do not advance the cursor."
+		}));
+	}
 	let tus = path.contains("/uploads");
 	if tus && method != "options" {
 		parameters.push(

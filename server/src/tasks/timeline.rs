@@ -2,18 +2,17 @@
 //! event stream and later from the whole timeline.
 use super::*;
 use crate::models::{RunActivities, TaskRuns, Tasks};
+use aidash_application::coordination::TaskState;
 use aidash_domain::{
-	RunActivityContent,
-	ids::ActivityId,
+	Notice, NoticeDeliveryState, RunActivityContent, RunInbox, RunKind,
+	ids::{ActivityId, NoticeId},
+	notice::{NoticeException, NoticeKind},
 	run_activity::{RunActivityDetail, SharedSource},
 };
 use reinhardt::db::orm::Model;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// How far the clocks of two Workers may be apart. A step carries the time of whoever saw it.
-const CLOCK_SKEW: std::time::Duration = std::time::Duration::from_secs(10);
-
-fn step(row: &RunActivities) -> Value {
+pub(crate) fn step(row: &RunActivities) -> Value {
 	json!({
 		"id": row.id,
 		"run_id": row.run_id,
@@ -32,52 +31,101 @@ fn step(row: &RunActivities) -> Value {
 	})
 }
 
-/// The smallest id that a step recorded a little before `id` can have. Ids are ordered by time.
-fn shortly_before(id: Uuid) -> Uuid {
-	let Some((seconds, nanos)) = id.get_timestamp().map(|at| at.to_unix()) else {
-		return Uuid::nil();
-	};
-	let at = std::time::Duration::new(seconds, nanos).saturating_sub(CLOCK_SKEW);
-	uuid::Builder::from_unix_timestamp_millis(
-		u64::try_from(at.as_millis()).unwrap_or_default(),
-		&[0; 10],
-	)
-	.into_uuid()
+#[derive(Serialize)]
+pub(crate) struct TaskNoticeItem {
+	pub(crate) id: NoticeId,
+	pub(crate) run_id: RunId,
+	message_id: Option<MessageId>,
+	kind: &'static str,
+	priority: NoticePriority,
+	reason: Option<String>,
+	delivery_state: NoticeDeliveryState,
+	created_at: DateTime<Utc>,
+	presented_at: Option<DateTime<Utc>>,
+	interrupted_at: Option<DateTime<Utc>>,
 }
 
-/// Steps of a Task in the order they were recorded, and when one of its Runs changed last. With
-/// `after`, only those since shortly before that step. The caller has checked who is asking.
-pub(crate) async fn steps(
-	store: &Store,
-	outside: &mut OutsideTx,
-	ws: WorkspaceId,
-	task: TaskId,
-	after: Option<Uuid>,
-) -> crate::Result<(Vec<(Uuid, Value)>, Option<DateTime<Utc>>)> {
-	store
-		.workspace_tx(outside, ws, async |tx| {
-			let mut query = RunActivities::objects()
-				.filter(RunActivities::field_workspace_id().eq(ws.get()))
-				.filter(RunActivities::field_task_id().eq(task.get()));
-			if let Some(id) = after {
-				query = query.filter(RunActivities::field_id().gte(shortly_before(id)));
+impl TaskNoticeItem {
+	fn of(inbox: &RunInbox, notice: &Notice) -> Self {
+		let kind = match notice.kind {
+			NoticeKind::Interrupt { .. } => "interrupt",
+			NoticeKind::Mention { .. } => "mention",
+			NoticeKind::Question { .. } => "question",
+			NoticeKind::Broadcast { .. } => "broadcast",
+			NoticeKind::StallWarning { .. } => "stall_warning",
+			NoticeKind::GoalRevised { .. } => "goal_revised",
+		};
+		Self {
+			id: notice.id,
+			run_id: inbox.run_id,
+			message_id: notice.kind.message_id(),
+			kind,
+			priority: notice.priority,
+			reason: notice.reason.clone(),
+			delivery_state: notice.delivery_state,
+			created_at: notice.created_at,
+			presented_at: notice.presented_at,
+			interrupted_at: notice
+				.interrupted_at
+				.or_else(|| inbox.interruptions.get(&notice.id).copied()),
+		}
+	}
+}
+
+pub(crate) fn notices(task: &TaskState) -> Vec<TaskNoticeItem> {
+	let mut items = Vec::new();
+	for inbox in task.inboxes.values() {
+		let individual = inbox.unread.iter().chain(&inbox.presented);
+		items.extend(individual.clone().map(|n| TaskNoticeItem::of(inbox, n)));
+		let Some(run) = task
+			.runs
+			.get(&inbox.run_id)
+			.filter(|r| r.role_kind == RunKind::Participant)
+		else {
+			continue;
+		};
+		// Replay shared delivery from the join position, including entries the live cursor passed.
+		let joined = RunInbox::new(inbox.workspace_id, inbox.task_id, run.id)
+			.joined_at(inbox.joined_at_task_seq);
+		let addressed: BTreeSet<_> = individual.filter_map(|n| n.kind.message_id()).collect();
+		for notice in joined.pending(&task.messages) {
+			if run.phase.has_ended()
+				&& task
+					.run_phase_changed_at
+					.get(&run.id)
+					.is_some_and(|left| notice.created_at > *left)
+			{
+				continue;
 			}
-			let rows = query.order_by(&["id"]).all_with_executor(tx).await?;
-			let changed = TaskRuns::objects()
-				.filter(TaskRuns::field_workspace_id().eq(ws.get()))
-				.filter(TaskRuns::field_task_id().eq(task.get()))
-				.order_by(&["-updated_at"])
-				.limit(1)
-				.all_with_executor(tx)
-				.await?
-				.pop()
-				.map(|row| row.updated_at);
-			Ok((
-				rows.iter().map(|row| (row.id, step(row))).collect(),
-				changed,
-			))
-		})
-		.await
+			// A pre-migration Inbox may already hold this Message as an individual delivery.
+			if notice
+				.kind
+				.message_id()
+				.is_some_and(|id| addressed.contains(&id))
+			{
+				continue;
+			}
+			let mut item = TaskNoticeItem::of(inbox, &notice);
+			match inbox.exceptions.get(&notice.task_seq) {
+				Some(NoticeException::EarlyPresented { presented_at }) => {
+					item.presented_at = Some(*presented_at);
+					item.delivery_state = NoticeDeliveryState::Presented;
+				}
+				Some(NoticeException::Downgraded { presented_at }) => {
+					item.priority = NoticePriority::High;
+					item.presented_at = *presented_at;
+					item.delivery_state = NoticeDeliveryState::Downgraded;
+				}
+				None if notice.task_seq <= inbox.contiguous_task_seq => {
+					item.delivery_state = NoticeDeliveryState::Presented;
+				}
+				None => {}
+			}
+			items.push(item);
+		}
+	}
+	items.sort_unstable_by_key(|n| (n.created_at, n.id, n.run_id));
+	items
 }
 
 /// A Task with its Goals and its Runs, each with the engine that executes it and with what it waits
@@ -91,6 +139,10 @@ pub(super) fn detail(state: &WorkspaceState, id: TaskId, now: DateTime<Utc>) -> 
 		.values()
 		.map(|run| {
 			let mut row = serde_json::to_value(run)?;
+			if let Value::Object(fields) = &mut row {
+				fields.remove("peer_wait_history");
+				fields.remove("stall_paused_at");
+			}
 			// Nothing tells any more what executed a Run whose Agent left the Registry before it
 			// ever started.
 			row["engine_kind"] = json!(
@@ -103,6 +155,7 @@ pub(super) fn detail(state: &WorkspaceState, id: TaskId, now: DateTime<Utc>) -> 
 		})
 		.collect::<Result<Value>>()?;
 	view["goals"] = json!(task.goals);
+	view["notices"] = json!(notices(task));
 	Ok(view)
 }
 
@@ -218,11 +271,18 @@ pub(super) async fn timeline(
 			}))
 		})
 		.await?;
-	let (steps, _) = steps(store, outside, ws, id, None).await?;
-	let mut steps: Vec<_> = steps.into_iter().map(|(_, step)| step).collect();
-	// They are shown by when they happened, which is not when they were recorded.
-	steps.sort_by(|a, b| a["started_at"].as_str().cmp(&b["started_at"].as_str()));
-	view["activities"] = json!(steps);
+	view["notices"] = view["task"]["notices"].clone();
+	let steps = store
+		.workspace_tx(outside, ws, async |tx| {
+			Ok(RunActivities::objects()
+				.filter(RunActivities::field_workspace_id().eq(ws.get()))
+				.filter(RunActivities::field_task_id().eq(id.get()))
+				.order_by(&["started_at", "id"])
+				.all_with_executor(tx)
+				.await?)
+		})
+		.await?;
+	view["activities"] = steps.iter().map(step).collect();
 	let past = Past::read(store, outside, ws, id).await?;
 	past.date(&mut view["task"])?;
 	// One entry for each grant that somebody else has had since. `claims` has the latest of each.
@@ -297,17 +357,4 @@ pub(super) async fn activity(
 		.await
 		.map_err(semantic)?;
 	Reply::json(detail)
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn a_step_of_a_worker_whose_clock_is_behind_is_still_found() {
-		let at = |ms: u64| uuid::Builder::from_unix_timestamp_millis(ms, &[9; 10]).into_uuid();
-		let seen = at(1_800_000_000_000);
-		assert!(shortly_before(seen) <= at(1_799_999_995_000));
-		assert!(shortly_before(seen) > at(1_799_999_980_000));
-	}
 }

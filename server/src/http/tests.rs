@@ -724,3 +724,304 @@ async fn a_task_takes_every_agent_there_is_unless_it_names_some() {
 	})
 	.await;
 }
+
+async fn stream_task(
+	db: &mut Store,
+	people: &People,
+	outside: &mut OutsideTx,
+	count: u32,
+) -> (Browser, String, TaskId) {
+	let [owner] = Browser::some(db, people, outside, ["owner"]).await;
+	let (_, ws) = owner.tenant(outside).await;
+	hire(db, outside, workspace_of(&ws), "reader", "Read.").await;
+	let task = owner
+		.post(
+			outside,
+			&format!("{ws}/tasks"),
+			json!({"request":"Read","initial_participants":count,"max_concurrency":count}),
+		)
+		.await;
+	(owner, ws, task_of(&task))
+}
+
+async fn next_frame(stream: &mut ResponseBody) -> String {
+	let frame = stream
+		.body_mut()
+		.frame()
+		.await
+		.unwrap()
+		.unwrap()
+		.into_data()
+		.unwrap();
+	String::from_utf8(frame.to_vec()).unwrap()
+}
+
+async fn first_frame(browser: &Browser, path: &str, after: Option<&str>) -> String {
+	let mut req = browser.request("GET", path, Value::Null);
+	if let Some(cursor) = after {
+		req.headers.insert("last-event-id", cursor.parse().unwrap());
+	}
+	let mut stream = events::respond(browser.store.clone(), req).await.unwrap();
+	next_frame(&mut stream).await
+}
+
+#[tokio::test]
+async fn a_late_commit_with_an_older_activity_resumes_both_streams() {
+	use crate::{store, tasks_db};
+	use aidash_domain::run_activity::{NewActivity, RunActivityKind};
+	let (_fixture, mut db, _, _) = workspace().await;
+	let people = People::start().await;
+	let (browser, ws, task, runs, message) = test_root(async |outside| {
+		let (browser, ws, task) = stream_task(&mut db, &people, outside, 2).await;
+		let detail = browser.get(outside, &format!("{ws}/tasks/{task}")).await;
+		let runs = detail["runs"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|r| serde_json::from_value::<aidash_domain::RunId>(r["id"].clone()).unwrap())
+			.collect::<Vec<_>>();
+		let message = browser
+			.post(
+				outside,
+				&format!("{ws}/tasks/{task}/messages"),
+				json!({"body":"First"}),
+			)
+			.await;
+		(
+			browser,
+			ws,
+			task,
+			runs,
+			message["id"].as_str().unwrap().to_owned(),
+		)
+	})
+	.await;
+	let id = workspace_of(&ws);
+	let (early, late) = (runs[0], runs[1]);
+	let record = move |s: &mut WorkspaceState, run, now, label: &str| {
+		s.record_activity(
+			task,
+			run,
+			NewActivity {
+				kind: RunActivityKind::CoordinationCall,
+				label: label.into(),
+				status: None,
+				started_at: now,
+				finished_at: Some(now),
+				usage: Default::default(),
+				payload: Default::default(),
+			},
+		)?;
+		Ok::<_, aidash_application::Error>(s.task(task)?.activities.last().unwrap().id)
+	};
+	let (staged, ready) = tokio::sync::oneshot::channel();
+	let (release, continue_commit) = tokio::sync::oneshot::channel();
+	let writer = db.clone();
+	let person = browser.person;
+	let second = database::provider_io::isolated_task(async move {
+		test_root(async |outside| {
+			writer
+				.workspace_tx(outside, id, async move |tx| {
+					let (mut before, _) = store::load(tx, id).await?;
+					before.tasks.clear();
+					let metadata = tasks_db::load(tx, &mut before, Some(task)).await?;
+					let mut after = before.clone();
+					let now = store::clock(tx).await?;
+					after.post_person(
+						person,
+						task,
+						NewMessage {
+							id: Uuid::now_v7().into(),
+							body: "Late message".into(),
+							recipient_run_ids: vec![],
+							priority: Default::default(),
+							reason: None,
+							task_seq: 0,
+							reply_to: None,
+							board_kind: None,
+							artifact_refs: vec![],
+						},
+						now,
+					)?;
+					let older = record(&mut after, late, now, "Late publication")?;
+					// The Message FK would hold a key-share lock on the Task and block A's
+					// scoped write. Stage B's IDs and timestamps before taking that lock.
+					staged.send(older).unwrap();
+					continue_commit.await.unwrap();
+					tasks_db::save(tx, &before, &after, metadata, now).await?;
+					tasks_db::stream::publish(tx, &before, &after, now).await
+				})
+				.await
+				.unwrap();
+		})
+		.await;
+	});
+	let paths = [
+		format!("{ws}/events/stream"),
+		format!("{ws}/tasks/{task}/events/stream"),
+	];
+	let first = async {
+		let older = ready.await.unwrap();
+		let newer = test_root(async |outside| {
+			db.transact_task(outside, id, task, |s, now| {
+				record(s, early, now, "Early publication")
+			})
+			.await
+			.unwrap()
+		})
+		.await;
+		assert!(older < newer);
+		let mut cursors = Vec::new();
+		for path in &paths {
+			let first = first_frame(&browser, path, None).await;
+			assert!(first.contains("Early publication"));
+			assert!(!first.contains("Late publication"));
+			let ids: Vec<_> = first
+				.lines()
+				.filter_map(|l| l.strip_prefix("id: s."))
+				.map(|seq| seq.parse::<i64>().unwrap())
+				.collect();
+			assert_eq!(ids.len(), 3, "{first}");
+			assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+			cursors.push(format!("s.{}", ids[2]));
+		}
+		release.send(()).unwrap();
+		(cursors, newer)
+	};
+	let ((cursors, newer), ()) = tokio::time::timeout(
+		std::time::Duration::from_secs(20),
+		futures_util::future::join(first, second),
+	)
+	.await
+	.unwrap();
+	for (path, cursor) in paths.iter().zip(cursors) {
+		for resume in [
+			cursor.clone(),
+			format!("{message}.{newer}"),
+			format!("-.{newer}"),
+		] {
+			let next = first_frame(&browser, path, Some(&resume)).await;
+			assert_eq!(next.matches("event: activity").count(), 1, "{next}");
+			assert!(next.contains("Late publication") && !next.contains("Early publication"));
+			assert_eq!(next.matches("event: message").count(), 1);
+			assert!(next.contains("Late message") && !next.contains("First"));
+			let seq = next
+				.lines()
+				.next()
+				.unwrap()
+				.strip_prefix("id: s.")
+				.unwrap()
+				.parse::<i64>()
+				.unwrap();
+			assert!(seq > cursor[2..].parse::<i64>().unwrap());
+		}
+		let next = first_frame(&browser, path, Some(&message)).await;
+		assert_eq!(next.matches("event: message").count(), 1);
+		assert!(next.contains("Late message") && !next.contains("First"));
+		assert_eq!(next.matches("event: activity").count(), 2);
+		let missing = first_frame(&browser, path, Some(&Uuid::new_v4().to_string())).await;
+		assert_eq!(missing.matches("event: message").count(), 2);
+		let request = || {
+			let mut req =
+				browser.request("GET", path.strip_suffix("/stream").unwrap(), Value::Null);
+			req.headers.insert("last-event-id", cursor.parse().unwrap());
+			req
+		};
+		let reply = events::respond(browser.store.clone(), request())
+			.await
+			.unwrap();
+		let body = reply.into_body().collect().await.unwrap().to_bytes();
+		let messages: Vec<Value> = serde_json::from_slice(&body).unwrap();
+		assert_eq!(messages.len(), 1);
+		assert_eq!(messages[0]["body"], "Late message");
+		let mut request = request();
+		request
+			.headers
+			.insert("accept", "text/event-stream".parse().unwrap());
+		let mut stream = events::respond(browser.store.clone(), request)
+			.await
+			.unwrap();
+		let resumed = next_frame(&mut stream).await;
+		assert!(resumed.contains("Late message") && !resumed.contains("Early publication"));
+		assert_eq!(resumed.matches("event: activity").count(), 1);
+	}
+}
+
+#[tokio::test]
+async fn task_stream_reports_interruptions_presentations_and_peer_waits_without_a_new_cursor() {
+	use aidash_domain::{PeerWait, PeerWaitCondition};
+	let (_fixture, mut db, _, _) = workspace().await;
+	let people = People::start().await;
+	let (owner, path, run) = test_root(async |outside| {
+		let (owner, ws, task) = stream_task(&mut db, &people, outside, 1).await;
+		let id = workspace_of(&ws);
+		let run = db
+			.transact_task(outside, id, task, |s, now| {
+				let run = *s.task(task)?.runs.keys().next().unwrap();
+				s.acquire(task, run, "worker", chrono::Duration::minutes(3), now)
+			})
+			.await
+			.unwrap();
+		let path = format!("{ws}/tasks/{task}");
+		owner
+			.post(
+				outside,
+				&format!("{path}/goal"),
+				json!({"text":"Summarize","expected_revision":1}),
+			)
+			.await;
+		(owner, path, run)
+	})
+	.await;
+	let request = owner.request("GET", &format!("{path}/events/stream"), Value::Null);
+	let mut stream = events::respond(db.clone(), request).await.unwrap();
+	let first = next_frame(&mut stream).await;
+	assert!(first.contains("event: notice") && first.contains(r#""kind":"goal_revised""#));
+	assert!(first.contains(r#""delivery_state":"pending""#));
+	let change = async |apply: fn(
+		&mut WorkspaceState,
+		RunAuthority,
+		chrono::DateTime<Utc>,
+	) -> aidash_application::Result<()>| {
+		test_root(async |outside| {
+			db.transact_task(outside, run.workspace_id, run.task_id, |s, now| {
+				apply(s, run, now)
+			})
+			.await
+			.unwrap();
+		})
+		.await;
+	};
+	let refresh = async |stream: &mut ResponseBody| {
+		let update = next_frame(stream).await;
+		assert!(!update.contains("id: s."), "{update}");
+		assert!(update.contains("event: state"), "{update}");
+		update
+	};
+	change(|s, run, now| {
+		let notice = s.next_urgent(run, now)?.unwrap();
+		assert!(s.note_urgent_interruption(run, notice.id, now)?);
+		Ok(())
+	})
+	.await;
+	assert!(refresh(&mut stream).await.contains(r#""interrupted_at":""#));
+	change(|s, run, now| s.turn(run, now).map(|_| ())).await;
+	assert!(
+		refresh(&mut stream)
+			.await
+			.contains(r#""delivery_state":"presented""#)
+	);
+	change(|s, run, now| {
+		s.peer_wait(
+			run,
+			PeerWait {
+				any_of: vec![PeerWaitCondition::Elapsed { seconds: 120 }],
+				timeout_seconds: Some(300),
+			},
+			now,
+		)?;
+		Ok(())
+	})
+	.await;
+	assert!(!refresh(&mut stream).await.contains("event: notice"));
+}

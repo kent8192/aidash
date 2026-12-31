@@ -1110,7 +1110,8 @@
     "anyOf": [
       { "const": "human_question" },
       { "const": "external_operation" },
-      { "const": "consent" }
+      { "const": "consent" },
+      { "const": "peer" }
     ]
   },
   "RunWaitDetail": {
@@ -1118,7 +1119,99 @@
       { "const": "model_reply" },
       { "const": "retry_backoff" },
       { "const": "model_unbound" },
-      { "const": "worker_slot" }
+      { "const": "worker_slot" },
+      { "const": "peer_wait" }
+    ]
+  },
+  "PeerWaitCondition": {
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "reply" },
+          "message_id": { "type": "string" }
+        },
+        "required": ["kind", "message_id"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "artifact" },
+          "artifact_id": { "type": "string" },
+          "minimum_version": { "type": "number" }
+        },
+        "required": ["kind", "artifact_id", "minimum_version"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "message_from" },
+          "run_id": { "type": "string" }
+        },
+        "required": ["kind", "run_id"]
+      },
+      {
+        "type": "object",
+        "properties": { "kind": { "const": "mention" } },
+        "required": ["kind"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "claim_released" },
+          "claim_id": { "type": "string" },
+          "claim_generation": {
+            "anyOf": [{ "type": "number" }, { "const": null }]
+          }
+        },
+        "required": ["kind", "claim_id"]
+      },
+      {
+        "type": "object",
+        "properties": {
+          "kind": { "const": "elapsed" },
+          "seconds": { "type": "number" }
+        },
+        "required": ["kind", "seconds"]
+      }
+    ]
+  },
+  "PeerWaitRegistration": {
+    "type": "object",
+    "properties": {
+      "any_of": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/PeerWaitCondition" }
+      },
+      "registered_at": { "type": "string" },
+      "registered_at_task_seq": { "type": "number" },
+      "deadline_at": { "type": "string" },
+      "impossible": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "condition": { "$ref": "#/components/schemas/PeerWaitCondition" },
+            "reason": {
+              "anyOf": [
+                { "const": "missing_message" },
+                { "const": "run_unavailable" },
+                { "const": "artifact_withdrawn" },
+                { "const": "claim_unavailable" },
+                { "const": "no_other_participant" }
+              ]
+            }
+          },
+          "required": ["condition", "reason"]
+        }
+      }
+    },
+    "required": [
+      "any_of",
+      "registered_at",
+      "registered_at_task_seq",
+      "deadline_at",
+      "impossible"
     ]
   },
   "TaskRun": {
@@ -1148,6 +1241,12 @@
       "wait_detail": {
         "anyOf": [
           { "$ref": "#/components/schemas/RunWaitDetail" },
+          { "const": null }
+        ]
+      },
+      "peer_wait": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/PeerWaitRegistration" },
           { "const": null }
         ]
       },
@@ -1199,6 +1298,10 @@
           "runs": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/TaskRun" }
+          },
+          "notices": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/TaskNoticeItem" }
           }
         },
         "required": ["goals", "runs"]
@@ -1269,12 +1372,57 @@
       }
     ]
   },
+  "NoticePriority": {
+    "anyOf": [{ "const": "normal" }, { "const": "high" }, { "const": "urgent" }]
+  },
+  "NoticeDeliveryState": {
+    "anyOf": [
+      { "const": "pending" },
+      { "const": "presented" },
+      { "const": "downgraded" }
+    ]
+  },
+  "TaskNoticeItem": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "run_id": { "type": "string" },
+      "message_id": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "kind": { "type": "string" },
+      "priority": { "$ref": "#/components/schemas/NoticePriority" },
+      "reason": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "delivery_state": { "$ref": "#/components/schemas/NoticeDeliveryState" },
+      "created_at": { "type": "string" },
+      "presented_at": { "anyOf": [{ "type": "string" }, { "const": null }] },
+      "interrupted_at": { "anyOf": [{ "type": "string" }, { "const": null }] }
+    },
+    "required": [
+      "id",
+      "run_id",
+      "message_id",
+      "kind",
+      "priority",
+      "delivery_state",
+      "created_at",
+      "presented_at"
+    ]
+  },
   "Message": {
     "allOf": [
       { "$ref": "#/components/schemas/Author" },
       {
         "type": "object",
         "properties": {
+          "recipient_run_ids": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "priority": { "$ref": "#/components/schemas/NoticePriority" },
+          "reason": { "anyOf": [{ "type": "string" }, { "const": null }] },
+          "task_seq": { "type": "number" },
+          "goal_revision": {
+            "anyOf": [{ "type": "number" }, { "const": null }]
+          },
           "id": { "type": "string" },
           "workspace_id": { "type": "string" },
           "task_id": { "type": "string" },
@@ -1338,6 +1486,9 @@
   "NewMessage": {
     "type": "object",
     "properties": {
+      "recipient_run_ids": { "type": "array", "items": { "type": "string" } },
+      "priority": { "$ref": "#/components/schemas/NoticePriority" },
+      "reason": { "type": "string" },
       "body": { "type": "string" },
       "reply_to_id": { "type": "string" },
       "board_kind": {
@@ -1688,6 +1839,10 @@
   "TaskTimeline": {
     "type": "object",
     "properties": {
+      "notices": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/TaskNoticeItem" }
+      },
       "task": { "$ref": "#/components/schemas/TaskDetail" },
       "messages": {
         "type": "array",
@@ -1735,6 +1890,7 @@
   },
   "RunAlertKind": {
     "anyOf": [
+      { "const": "notice_delivery_blocked" },
       { "const": "model_reply_overdue" },
       { "const": "waiting_overdue" },
       { "const": "run_stalled" },
@@ -1923,6 +2079,25 @@
   "WorkspaceMonitoring": {
     "type": "object",
     "properties": {
+      "notice_delivery": {
+        "type": "object",
+        "properties": {
+          "p50_ms": { "anyOf": [{ "type": "number" }, { "const": null }] },
+          "p95_ms": { "anyOf": [{ "type": "number" }, { "const": null }] },
+          "interruptions": { "type": "number" },
+          "downgraded": { "type": "number" },
+          "deferred": { "type": "number" },
+          "peer_waiting_runs": { "type": "number" }
+        },
+        "required": [
+          "p50_ms",
+          "p95_ms",
+          "interruptions",
+          "downgraded",
+          "deferred",
+          "peer_waiting_runs"
+        ]
+      },
       "generated_at": { "type": "string" },
       "window_minutes": { "type": "number" },
       "bucket_minutes": { "type": "number" },
