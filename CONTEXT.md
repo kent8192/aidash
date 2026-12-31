@@ -93,6 +93,10 @@ own conversation and Scratch Space. A Run has one role, chosen from
 and can submit a result. Participants are equal peers with no power to
 assign work to one another or declare success.
 
+**Participant list** shows who is working on the Task, their specialties,
+current states, announced work, Work Claims, published Artifacts and
+reasons for waiting. Each entry identifies one Run of an Agent.
+
 **Task-local Agent** is a specialist a Participant creates using resources
 already available to the Task. It gains no extra access or Slot,
 and reuse in another Task requires a person to save its definition.
@@ -121,13 +125,22 @@ to proceed.
 a Run or Aidash. It can reply to another Message and refer to specific
 Artifact versions or a Work Claim.
 
+**Run recipient** is a specific Participant Run addressed by a Message.
+Addressing a Run determines who gets a direct Notice while the Message
+stays visible in the Task conversation.
+
+**Open question** is a question addressed to the Task's Participants
+as a group. An open question alone does not keep a Participant from
+retiring.
+
 **Board** is a projection of selected Messages showing current Work Claim
 status and referenced Artifact versions. Conversation and Board share
 the same replies, search results and unread history.
 
-**Graph View** is a live and chronological replay projection of a Task's
-Participants, Goal judgments, Dreaming, Work Claims, Artifacts, Messages
-and execution activity within one Workspace.
+**Graph View** shows a Task's Participants, Goal judgments, Dreaming,
+Work Claims, Artifacts, Messages and execution activity live or in
+chronological replay. It shows who contacted whom, which Runs are
+waiting for peers and when a Notice interrupted work.
 
 **Announcement** is a Board Message describing intended work. Several
 Participants can explore the same question without reserving anything.
@@ -158,7 +171,8 @@ current holder can commit a result, before expiry and with matching
 claim and execution generations.
 
 **Claim expiry** makes the resource immediately available without waiting
-for cleanup. A waiting peer has priority over the previous holder.
+for cleanup. Peers waiting for the claim have priority in arrival order
+ahead of the previous holder, even while they have no Slot.
 
 **Handover** shares enough published work for a peer to continue without
 access to the previous Run's Scratch Space. For long work, the holder
@@ -398,24 +412,46 @@ time-limited permission for a recurring Duty action on a specific
 Connection, destination, operation and target. Aidash rechecks the grant
 and current access at execution time.
 
-**Notice** tells a Run about questions, mentions and unread Board changes
-at the next turn or on the next coordination tool response, separately
-from tool results. Stops and access loss take effect immediately even
-during a call.
+**Notice** tells a Run about a question, mention, reply, Goal revision or
+unread Board changes. Only Aidash enforces stops and access loss, which
+take effect immediately even during a call, regardless of Notice delivery.
 
-**Run Activity** is the Workspace-scoped time-series record of each Run's
-model dispatches or ACP turns, tool executions, plan updates, coordination
-calls, waits and source material bytes delivered to the model. It is open
-to everyone with access to the Workspace and closed to other Runs. It
-excludes full model requests, secret values, credential profiles, Memory
-note contents and withdrawn sources.
+**Run Inbox** holds a Run's unread Notices and tracks which Board updates
+the Agent has been shown.
 
-**Run Alert** (`RunAlert`) is Aidash's warning to a Task's Requester and
-administrators that a Run shows an execution anomaly, such as an overdue
-model reply, a prolonged wait for something other than a person, running
-without progress, repeated identical tool calls or consecutive tool
-failures. A Notice goes to a Run, while a Run Alert goes to people. An
-authorized person can stop that Run alone, replace a Participant with
+**Notice budget** is the share of a whole turn's context available for
+Notice excerpts and summaries, including those shown alongside tool
+responses. A Run can still learn that an Urgent Notice or Goal revision
+has arrived when this budget is exhausted.
+
+**Notice presentation** is the inclusion of a Notice's content in the
+Run's saved context for the Agent. An identifier alone leaves it unread,
+and presentation does not prove the Agent acted on it.
+
+**Notice priority** determines when a Participant hears about a change.
+Normal Notices appear in the next turn's summary, high priority Notices
+at the next safe opportunity and urgent Notices can interrupt inference.
+
+**Urgent Notice** asks a Run to reconsider its work and can interrupt
+inference when safe. Aidash sends one to every Participant when the
+Requester approves a Goal revision.
+
+**Peer Wait** is a Participant's pause without a Slot or any Work Claims
+while it waits for a reply, an Artifact or another chosen condition.
+It ends on a match, an Urgent Notice, its deadline or the loss of all
+remaining options.
+
+**Run Activity** records a Run's model dispatches or ACP turns, tool
+executions, plan updates, coordination calls, Notice delivery, waits and
+source material bytes delivered to the model over time. People with
+Workspace access can read it, but other Runs cannot. It excludes full
+model requests, secret values, credential profiles, Memory note contents
+and withdrawn sources.
+
+**Run Alert** (`RunAlert`) warns a Task's Requester and administrators
+about an overdue model reply or wait, lack of progress, blocked Notice
+delivery, repeated identical tool calls or consecutive tool failures.
+An authorized person can stop that Run alone, replace a Participant with
 a fresh Run of the same Agent, ask it in the Task conversation or
 acknowledge the alert.
 
@@ -435,8 +471,8 @@ dispatch. A shared API key relies on the limit set in the provider account.
 **Worker** supplies execution capacity for steps from many Runs. Changing
 the number of Workers leaves Task participation and Run identities intact.
 
-**Slot** is one unit of Worker capacity. A Run waiting for a person or an
-external result does not need a Slot.
+**Slot** is one unit of Worker capacity. A Run waiting for a peer, a
+person or an external result does not need a Slot.
 
 **Execution generation** identifies a Worker's current lease to execute
 a Run. Acquiring the lease advances the generation, blocking stale writes
