@@ -600,6 +600,12 @@ fn is_pod_gone(error: &Error) -> bool {
 	)
 }
 
+/// Whether the Pod of a former generation will never say what became of a command. For the
+/// generation of this Worker, the same refusal can mean that the Worker itself was replaced.
+fn is_lost(error: &Error) -> bool {
+	is_untraceable(error) || is_pod_gone(error)
+}
+
 /// Whether the Runner cannot reach the Pod, which may be gone.
 fn is_pod_out_of_reach(error: &Error) -> bool {
 	use ExecutionPodErrorCode as Code;
@@ -736,7 +742,8 @@ pub(super) async fn execute_command(
 /// Each generation of the Run has a Pod of its own, and the Runner keeps a journal for each. So a
 /// Worker that takes the Run over asks the journal of the Pod that the command was sent to. If that
 /// has nothing, the command may still be on its way there. Only after that Pod is ended does the
-/// answer hold.
+/// answer hold. A Runner of the former version answers nothing about an ended Pod, and the outcome is
+/// unknown then.
 ///
 /// An earlier version kept no note of the Pod. Its command is looked for in the Pod before this one,
 /// and never runs again: any Pod since the call was opened may have run it.
@@ -760,8 +767,7 @@ async fn run_command(
 			Ok(result) => {
 				return settle_earlier(host, outside, runner, generation, result).await;
 			}
-			Err(error)
-				if never_started(&error) || is_untraceable(&error) || is_pod_gone(&error) => {}
+			Err(error) if never_started(&error) || is_lost(&error) => {}
 			Err(error) => return Err(error),
 		}
 	}
@@ -772,11 +778,16 @@ async fn run_command(
 				return settle_earlier(host, outside, runner, generation, result).await;
 			}
 			Ok(result) => {
-				let result = until_ended(host, outside, runner, generation, result).await?;
-				return Ok(without_files(&result));
+				return match until_ended(host, outside, runner, generation, result).await {
+					Ok(result) => Ok(without_files(&result)),
+					Err(error) if is_lost(&error) => {
+						Ok(AgentResult::uncertain(&Unsettled::OutcomeUnknown))
+					}
+					Err(error) => Err(error),
+				};
 			}
 			Err(error) if never_started(&error) => {}
-			Err(error) if is_untraceable(&error) => {
+			Err(error) if is_untraceable(&error) || (generation < own && is_pod_gone(&error)) => {
 				return Ok(AgentResult::uncertain(&Unsettled::OutcomeUnknown));
 			}
 			Err(error) => return Err(error),
@@ -916,7 +927,16 @@ async fn settle_earlier(
 	generation: ExecutionGeneration,
 	result: CommandResult,
 ) -> Result<AgentResult> {
-	let result = until_ended(host, outside, runner, generation, result).await?;
+	let own = host.authority().generation;
+	let result = match until_ended(host, outside, runner, generation, result).await {
+		Ok(result) => result,
+		Err(error) if generation < own && is_lost(&error) => {
+			// The command may still be at work until the Pod before this one is ended.
+			host.ensure(outside, runner).await?;
+			return Ok(AgentResult::uncertain(&Unsettled::OutcomeUnknown));
+		}
+		Err(error) => return Err(error),
+	};
 	if ended_the_pod(&result) {
 		return Ok(with_files(&result));
 	}
@@ -941,7 +961,7 @@ async fn settle_earlier(
 		}
 	}
 	// This fails while the Runner reaches no Pod at all, and then the next attempt asks again.
-	if generation != host.authority().generation {
+	if generation != own {
 		host.ensure(outside, runner).await?;
 	}
 	Ok(without_files(&result))
@@ -1219,7 +1239,7 @@ mod tests {
 	use super::*;
 	use aidash_domain::ids::{ExecutionGeneration, RunId, TaskId, WorkspaceId};
 	use chrono::Utc;
-	use std::num::NonZeroU64;
+	use std::{collections::VecDeque, num::NonZeroU64};
 
 	fn sample_lease(generation: i64) -> PodLease {
 		let auth = RunAuthority {
@@ -1292,6 +1312,9 @@ mod tests {
 		}
 	}
 
+	/// The status of a command, or why there is none.
+	type Answer = std::result::Result<&'static str, &'static str>;
+
 	/// The Runner, and the Scratch Space of the one Pod that lives. It lists two files at a time.
 	#[derive(Default)]
 	struct Pod {
@@ -1304,6 +1327,10 @@ mod tests {
 		live: Mutex<i64>,
 		/// What each generation knows of its commands. None once it is lost.
 		journal: Mutex<Option<BTreeMap<(i64, String), Value>>>,
+		/// Whether the Runner is of the former version, which tells nothing of an ended generation.
+		is_former: Mutex<bool>,
+		/// What the next questions for a result get, whatever the journal has: a status or a refusal.
+		next_answers: Mutex<VecDeque<Answer>>,
 		/// What happened, in order.
 		log: Mutex<Vec<String>>,
 	}
@@ -1348,6 +1375,12 @@ mod tests {
 			let mut journal = self.journal.lock().unwrap();
 			if action == "commands/result" {
 				self.note(format!("ask {at}"));
+				if let Some(answer) = self.next_answers.lock().unwrap().pop_front() {
+					return answer.map(|status| json!({"operation_id": id, "status": status}));
+				}
+				if *self.is_former.lock().unwrap() && at != *live {
+					return Err("stale_generation");
+				}
 				let journal = journal.as_ref().ok_or("command_conflict")?;
 				return journal.get(&(at, id)).cloned().ok_or("command_not_found");
 			}
@@ -1795,6 +1828,95 @@ mod tests {
 		assert_eq!(uncertain(&result).0, "command_outcome_unknown");
 		assert_eq!(pod.log(), ["ask 2", "ensure 3", "ask 2"]);
 		assert_eq!(third.texts(), owned(&BEFORE));
+	}
+
+	/// Regression: the server is updated before its Runner, and a former Runner refuses every question
+	/// about an ended generation. The refusal ended the call as an error, so every next Worker asked
+	/// the same in vain.
+	#[rstest::rstest]
+	#[case::of_a_former_worker(None)]
+	#[case::noted_by_its_worker(Some(1))]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_command_that_a_former_runner_tells_nothing_of_does_not_run_again(
+		#[case] noted: Option<i64>,
+	) {
+		let pod = Pod::recording();
+		*pod.is_former.lock().unwrap() = true;
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let noted = noted.map(|at| ExecutionGeneration::try_from(at).unwrap());
+		let mut first = Worker::first(&pod);
+		first.started_in = noted;
+		*first.sent.lock().unwrap() = noted.map(|at| (OPERATION, at));
+		crate::database::test_root(async |outside| {
+			first.ensure(outside, &runner).await.unwrap();
+		})
+		.await;
+		pod.log();
+
+		let second = first.next();
+		let result = command(&second, &runner, true).await.unwrap();
+		assert_eq!(uncertain(&result).0, "command_outcome_unknown");
+		assert_eq!(pod.log(), ["ask 1", "ensure 2", "ask 1"]);
+		assert_eq!(second.texts(), owned(&BEFORE));
+	}
+
+	/// Regression: this ended the call as an error too. The Pod of this Worker is there before the
+	/// Agent reads that nobody knows the outcome, so the command runs in no other Pod any more.
+	#[rstest::rstest]
+	#[case::before_the_next_pod(
+		&[Ok("running"), Err("stale_generation")],
+		&["ask 1", "ask 1", "ensure 2"],
+	)]
+	#[case::untraceable_before_the_next_pod(
+		&[Ok("running"), Err("command_conflict")],
+		&["ask 1", "ask 1", "ensure 2"],
+	)]
+	#[case::after_the_next_pod(
+		&[Err("command_not_found"), Ok("running"), Err("stale_generation")],
+		&["ask 1", "ensure 2", "ask 1", "ask 1"],
+	)]
+	#[case::untraceable_after_the_next_pod(
+		&[Err("command_not_found"), Ok("running"), Err("command_conflict")],
+		&["ask 1", "ensure 2", "ask 1", "ask 1"],
+	)]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_command_that_is_lost_while_a_later_worker_waits_for_it_does_not_run_again(
+		#[case] answers: &[Answer],
+		#[case] order: &[&str],
+	) {
+		let pod = Pod::recording();
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let second = Worker::first(&pod).next();
+		*second.sent.lock().unwrap() =
+			Some((OPERATION, before(second.authority().generation).unwrap()));
+		pod.next_answers.lock().unwrap().extend(answers);
+		let result = command(&second, &runner, true).await.unwrap();
+		assert_eq!(uncertain(&result).0, "command_outcome_unknown");
+		assert_eq!(pod.log(), order);
+		assert_eq!(second.texts(), owned(&BEFORE));
+	}
+
+	/// The Worker after it settles the command then, and this one has nothing to say about it.
+	#[rstest::rstest]
+	#[case::after_its_pod_is_there(
+		&[Err("command_not_found"), Err("stale_generation")],
+		&["ask 2", "ensure 2", "ask 2"],
+	)]
+	#[case::while_it_waits(&[Ok("running"), Err("stale_generation")], &["ask 2", "ask 2"])]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_worker_that_is_itself_replaced_does_not_call_the_outcome_unknown(
+		#[case] answers: &[Answer],
+		#[case] order: &[&str],
+	) {
+		let pod = Pod::recording();
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let second = Worker::first(&pod).next();
+		*second.sent.lock().unwrap() = Some((OPERATION, second.authority().generation));
+		pod.next_answers.lock().unwrap().extend(answers);
+		let error = command(&second, &runner, true).await.unwrap_err();
+		let refusal = refused_with(&error);
+		assert_eq!(refusal, Some(&ExecutionPodErrorCode::StaleGeneration));
+		assert_eq!(pod.log(), order);
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
