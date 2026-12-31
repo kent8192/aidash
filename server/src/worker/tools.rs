@@ -729,6 +729,7 @@ async fn call(
 					cwd,
 					timeout_seconds,
 					recovering,
+					started_in: invocation.started_in,
 				},
 			)
 			.await?;
@@ -752,6 +753,7 @@ async fn call(
 					cwd,
 					timeout_seconds,
 					recovering,
+					started_in: invocation.started_in,
 				},
 			)
 			.await?;
@@ -1154,6 +1156,7 @@ mod tests {
 						arguments: arguments.clone(),
 					},
 					investigating: None,
+					started_in: Some(auth.generation),
 				};
 				let limit = std::time::Duration::from_secs(20);
 				let outcome =
@@ -1227,6 +1230,7 @@ mod tests {
 					arguments,
 				},
 				investigating: None,
+				started_in: Some(auth.generation),
 			};
 			let outcome = execute(&store, outside, invocation, true).await.unwrap();
 			let ToolOutcome::Returned(AgentResult::Done { data }) = outcome else {
@@ -1364,6 +1368,7 @@ mod tests {
 						arguments,
 					},
 					investigating,
+					started_in: Some(authority.generation),
 				};
 				let limit = std::time::Duration::from_secs(20);
 				let outcome =

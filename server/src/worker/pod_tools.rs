@@ -123,7 +123,8 @@ fn collect_local_files(root: &Path) -> std::result::Result<LocalFiles, SyncError
 }
 
 /// Which Pod a command was sent to. It is saved before the command goes out, so without it the
-/// command never did. A Run makes one call at a time.
+/// command never did, unless [`PodExecution::started_in`] is missing too. A Run makes one call at a
+/// time.
 #[derive(Serialize, Deserialize)]
 struct PodCommand {
 	id: Uuid,
@@ -710,6 +711,8 @@ pub(super) struct PodExecution {
 	pub cwd: Option<String>,
 	pub timeout_seconds: Option<u32>,
 	pub recovering: bool,
+	/// See [`aidash_harness::Invocation::started_in`].
+	pub started_in: Option<ExecutionGeneration>,
 }
 
 pub(super) async fn execute_command(
@@ -734,6 +737,9 @@ pub(super) async fn execute_command(
 /// Worker that takes the Run over asks the journal of the Pod that the command was sent to. If that
 /// has nothing, the command may still be on its way there. Only after that Pod is ended does the
 /// answer hold.
+///
+/// An earlier version kept no note of the Pod. Its command is looked for in the Pod before this one,
+/// and never runs again: any Pod since the call was opened may have run it.
 async fn run_command(
 	host: &dyn PodHost,
 	outside: &mut OutsideTx,
@@ -742,11 +748,13 @@ async fn run_command(
 ) -> Result<AgentResult> {
 	let own = host.authority().generation;
 	let operation = call.operation_id;
+	let is_untracked = call.recovering && call.started_in.is_none();
 	let sent_to = if call.recovering {
 		host.sent_to(outside, operation).await?
 	} else {
 		None
 	};
+	let sent_to = sent_to.or_else(|| before(own).filter(|_| is_untracked));
 	if let Some(generation) = sent_to {
 		match result_of(host, outside, runner, generation, operation).await {
 			Ok(result) => {
@@ -773,6 +781,9 @@ async fn run_command(
 			}
 			Err(error) => return Err(error),
 		}
+	}
+	if is_untracked {
+		return Ok(AgentResult::uncertain(&Unsettled::OutcomeUnknown));
 	}
 	let run = host.authority().run_id.to_string();
 	let request = CommandRequest {
@@ -818,6 +829,13 @@ async fn run_command(
 		Ok(()) => Ok(with_files(&result)),
 		Err(error) => not_saved(error, &result),
 	}
+}
+
+/// The generation before `own`, if a Worker held that one.
+fn before(own: ExecutionGeneration) -> Option<ExecutionGeneration> {
+	ExecutionGeneration::try_from(own.get() - 1)
+		.ok()
+		.filter(|earlier| *earlier > ExecutionGeneration::FIRST)
 }
 
 async fn result_of(
@@ -1461,6 +1479,7 @@ mod tests {
 		pod: Arc<Pod>,
 		files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
 		sent: Arc<Mutex<Option<(Uuid, ExecutionGeneration)>>>,
+		started_in: Option<ExecutionGeneration>,
 	}
 
 	impl Worker {
@@ -1472,6 +1491,7 @@ mod tests {
 				pod: pod.clone(),
 				files: Arc::new(Mutex::new(files.into())),
 				sent: Arc::default(),
+				started_in: Some(ExecutionGeneration::try_from(1).unwrap()),
 			}
 		}
 
@@ -1482,6 +1502,7 @@ mod tests {
 				pod: self.pod.clone(),
 				files: self.files.clone(),
 				sent: self.sent.clone(),
+				started_in: self.started_in,
 			}
 		}
 
@@ -1595,6 +1616,7 @@ mod tests {
 				cwd: cwd.map(str::to_owned),
 				timeout_seconds: None,
 				recovering,
+				started_in: worker.started_in,
 			};
 			run_command(worker, outside, runner, call).await
 		})
@@ -1674,17 +1696,105 @@ mod tests {
 		assert_eq!(pod.log(), ["ask 2"]);
 	}
 
+	#[rstest::rstest]
+	#[case::the_first_of_its_run(None)]
+	#[case::after_another_one(Some((Uuid::from_u128(8), ExecutionGeneration::FIRST)))]
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_command_that_was_never_sent_runs_without_asking_for_it() {
+	async fn a_command_that_was_never_sent_runs_without_asking_for_it(
+		#[case] kept: Option<(Uuid, ExecutionGeneration)>,
+	) {
 		let pod = Pod::recording();
 		let (runner, _front, _upstream) = runner_of(&pod).await;
 		let worker = Worker::first(&pod).next();
-		// What is kept is about another command.
-		let other = (Uuid::from_u128(8), ExecutionGeneration::FIRST);
-		*worker.sent.lock().unwrap() = Some(other);
+		*worker.sent.lock().unwrap() = kept;
 		let result = command(&worker, &runner, true).await.unwrap();
 		assert_eq!(stdout(&result), "ran on 2");
 		assert_eq!(pod.log(), ["ensure 2", "sending 2", "run 2"]);
+	}
+
+	/// A Worker of a former version. It ran the command and ended before it brought the files here.
+	/// It kept no note of where the command went.
+	async fn former_version(pod: &Arc<Pod>, runner: &crate::registry::Runner) -> Worker {
+		let mut worker = Worker::first(pod);
+		worker.started_in = None;
+		let files = worker.files.lock().unwrap().clone();
+		command(&worker, runner, false).await.unwrap();
+		*worker.files.lock().unwrap() = files;
+		*worker.sent.lock().unwrap() = None;
+		pod.log();
+		worker
+	}
+
+	/// Regression: without a note, the next Worker took it that the command had never been sent, and
+	/// ran it a second time.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_command_of_a_former_version_gives_its_result_and_files() {
+		let pod = Pod::recording();
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let second = former_version(&pod, &runner).await.next();
+		let result = command(&second, &runner, true).await.unwrap();
+		assert_eq!(stdout(&result), "ran on 1");
+		assert_eq!(pod.log(), ["ask 1"]);
+		let after = [("kept.txt", "kept"), ("made.txt", "made on 1")];
+		assert_eq!(second.texts(), owned(&after));
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_command_of_a_former_version_whose_pod_is_gone_gives_its_result() {
+		let pod = Pod::recording();
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let second = former_version(&pod, &runner).await.next();
+		crate::database::test_root(async |outside| {
+			second.ensure(outside, &runner).await.unwrap();
+		})
+		.await;
+		pod.log();
+		let result = command(&second, &runner, true).await.unwrap();
+		let (code, quoted) = uncertain(&result);
+		assert_eq!(code, "command_files_lost");
+		assert!(quoted.contains("ran on 1"), "{quoted}");
+		assert_eq!(pod.log(), ["ask 1", "ensure 2"]);
+	}
+
+	/// Nobody can tell then whether it ran, also if the Runner has no record of it: a Pod before the
+	/// last one may have run it.
+	#[rstest::rstest]
+	#[case::no_record(2, Some(BTreeMap::new()), None, &["ask 1", "ensure 2", "ask 1"])]
+	#[case::no_journal(2, None, None, &["ask 1", "ensure 2", "ask 1"])]
+	#[case::noted_by_a_later_worker(3, Some(BTreeMap::new()), Some(2), &["ask 2", "ensure 3", "ask 2"])]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_command_of_a_former_version_without_a_result_does_not_run_again(
+		#[case] generation: i64,
+		#[case] journal: Option<BTreeMap<(i64, String), Value>>,
+		#[case] noted: Option<i64>,
+		#[case] order: &[&str],
+	) {
+		let pod = Pod::recording();
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let mut worker = former_version(&pod, &runner).await;
+		*pod.journal.lock().unwrap() = journal;
+		*worker.sent.lock().unwrap() =
+			noted.map(|at| (OPERATION, ExecutionGeneration::try_from(at).unwrap()));
+		while worker.generation < generation {
+			worker = worker.next();
+		}
+		let result = command(&worker, &runner, true).await.unwrap();
+		assert_eq!(uncertain(&result).0, "command_outcome_unknown");
+		assert_eq!(pod.log(), order);
+		assert_eq!(worker.texts(), owned(&BEFORE));
+	}
+
+	/// The result on the first Pod is out of sight two takeovers later, and the command still does not
+	/// run again.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_command_of_a_former_version_does_not_run_again_after_two_takeovers() {
+		let pod = Pod::recording();
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let third = former_version(&pod, &runner).await.next().next();
+		let result = command(&third, &runner, true).await.unwrap();
+		assert_eq!(uncertain(&result).0, "command_outcome_unknown");
+		assert_eq!(pod.log(), ["ask 2", "ensure 3", "ask 2"]);
+		assert_eq!(third.texts(), owned(&BEFORE));
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2012,6 +2122,7 @@ mod tests {
 				cwd: None,
 				timeout_seconds: None,
 				recovering: false,
+				started_in: Some(auth.generation),
 			};
 			let result = run_command(&host, outside, &runner, call).await;
 			assert_eq!(fs::metadata(&grown).unwrap().len(), size);

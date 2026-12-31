@@ -29,6 +29,7 @@ impl Desk<'_> {
 				arguments,
 			},
 			investigating: None,
+			started_in: Some(self.auth.generation),
 		};
 		execute(self.store, outside, invocation, false)
 			.await

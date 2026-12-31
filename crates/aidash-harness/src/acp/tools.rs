@@ -229,6 +229,10 @@ fn begin(
 	if let Some(refusal) = refusal(state, auth, role, call)? {
 		return answer(state, auth, operation, call, refusal, None, now).map(Begun::Answered);
 	}
+	if is_repeated && let Some(unknown) = coordination::left_open(&call.name) {
+		let unknown = serde_json::to_value(unknown)?;
+		return answer(state, auth, operation, call, unknown, None, now).map(Begun::Answered);
+	}
 	let effect = match BuiltinTool::parse(&call.name) {
 		Some(tool) => coordination::carry_out(state, auth, tool, &call.arguments, free_slots, now)?,
 		None => None,
@@ -251,6 +255,8 @@ fn begin(
 						arguments: call.arguments.clone(),
 					},
 					investigating,
+					// A turn never outlives its generation, and no command for a Pod is offered to it.
+					started_in: Some(auth.generation),
 				}),
 				is_repeated,
 			});

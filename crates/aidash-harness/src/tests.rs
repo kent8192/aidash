@@ -607,6 +607,110 @@ async fn loss_between_invoke_and_receipt_reconciles_the_original_call_without_se
 	.await
 }
 
+/// Leave the open call as a Worker of a former version did, which wrote no generation with it.
+async fn as_opened_by_a_former_version(
+	fx: &Fixture,
+	outside: &mut OutsideTx,
+	change: impl FnOnce(&mut Value) + Send,
+) {
+	let ScratchSpace {
+		workspace_id,
+		task_id,
+		run_id,
+	} = fx.space;
+	let generation = fx.runtime.invoked.lock().unwrap()[0].authority.generation;
+	fx.repo
+		.transact(outside, workspace_id, |state, _| {
+			let kept = aidash_application::coordination::CONVERSATION;
+			let task = state.task_mut(task_id)?;
+			let mut progress: Value = task.kept(run_id, kept)?.unwrap();
+			let open = progress["invocation"].as_array_mut().unwrap();
+			assert_eq!(open.pop(), Some(json!(generation)));
+			assert_eq!(open.len(), 2);
+			change(&mut progress);
+			task.keep(run_id, kept, &progress)
+		})
+		.await
+		.unwrap();
+}
+
+/// Regression: a call that a former version had opened looked like one of this version. So a missing
+/// note of its command read as if the command had never been sent, and it ran a second time.
+#[rstest::rstest]
+#[case::by_this_version(false)]
+#[case::by_a_former_version(true)]
+#[tokio::test]
+async fn a_recovered_call_tells_which_version_opened_it(#[case] is_former: bool) {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(5);
+		fx.runtime
+			.model
+			.reply(vec![call("notify", json!({"item":"receipt"}))], "");
+		assert!(fx.run(outside, fx.space).await.is_err());
+		if is_former {
+			as_opened_by_a_former_version(&fx, outside, |_| ()).await;
+		}
+		fx.repo.set_time(Utc::now() + chrono::Duration::minutes(1));
+		fx.run(outside, fx.space).await.unwrap();
+
+		let first = &fx.runtime.invoked.lock().unwrap()[0];
+		let recovered = fx.runtime.reconciled.lock().unwrap();
+		assert_eq!(recovered.len(), 1);
+		assert_eq!(recovered[0].id, first.id);
+		assert_eq!(first.started_in, Some(first.authority.generation));
+		let expected = (!is_former).then_some(first.authority.generation);
+		assert_eq!(recovered[0].started_in, expected);
+	})
+	.await
+}
+
+/// Regression: a former version changed the shared state in a transaction of its own. If its Worker
+/// ended before the receipt, the next one made the same change again.
+#[rstest::rstest]
+#[case("goal_propose", json!({"proposed_text":"Read both editions","reason":"They differ"}))]
+#[case("connection_request", json!({
+	"name":"mail", "destinations":["example.org"], "operations":["read"], "reason":"Replies"
+}))]
+#[case("duty_create", json!({"definition":duty("Inbox")}))]
+#[case("duty_update", json!({"duty_id":Uuid::nil(), "definition":duty("Inbox")}))]
+#[tokio::test]
+async fn a_change_that_a_former_version_left_open_is_not_made_again(
+	#[case] tool: &str,
+	#[case] arguments: Value,
+) {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(5);
+		let model = &fx.runtime.model;
+		model.reply(vec![call("notify", json!({}))], "");
+		assert!(fx.run(outside, fx.space).await.is_err());
+		as_opened_by_a_former_version(&fx, outside, |progress| {
+			progress["calls"][0]["name"] = json!(tool);
+			progress["calls"][0]["arguments"] = arguments;
+		})
+		.await;
+		fx.repo.set_time(Utc::now() + chrono::Duration::minutes(1));
+		model.reply(vec![call("retire", json!({}))], "");
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+
+		assert!(fx.runtime.reconciled.lock().unwrap().is_empty());
+		let state = fx.repo.snapshot();
+		let task = &state.tasks[&fx.space.task_id];
+		assert!(state.duties.duties.is_empty());
+		assert!(task.messages.is_empty());
+		let told: Vec<_> = task
+			.activities
+			.iter()
+			.filter(|row| row.label == tool)
+			.map(|row| row.status.as_deref())
+			.collect();
+		assert_eq!(told, [Some("uncertain")]);
+	})
+	.await
+}
+
 #[tokio::test]
 async fn an_interrupt_cuts_an_inflight_dispatch_and_keeps_its_original_reservation() {
 	OutsideTx::test_root(async |outside| {

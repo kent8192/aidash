@@ -767,6 +767,7 @@ async fn ninety_second_inference_survives_alternating_peers_but_not_an_approved_
 		id: Uuid::new_v4(),
 		authority: b,
 		investigating: None,
+		started_in: Some(b.generation),
 		call: ToolCall {
 			id: "proposal".into(),
 			name: "goal_propose".into(),

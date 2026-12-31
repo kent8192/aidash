@@ -810,6 +810,53 @@ async fn a_repeated_call_gets_its_first_answer_and_a_lost_one_is_reconciled_not_
 	.await;
 }
 
+/// Regression: a former version posted the proposal in a transaction of its own. If the answer was
+/// lost, the repeated call posted it again.
+#[tokio::test]
+async fn a_proposal_that_a_former_version_left_open_is_not_posted_again() {
+	let fx = Fixture::new(vec![]);
+	OutsideTx::test_root(async |outside| {
+		let auth = fx
+			.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				state.acquire(fx.space.task_id, fx.space.run_id, "host", LEASE, now)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
+		let call = Call {
+			call_id: Uuid::new_v4(),
+			name: "goal_propose".into(),
+			arguments: json!({"proposed_text":"Read both editions","reason":"They differ"}),
+		};
+		let receipt = json!({"call_id":call.call_id, "asked_at":fx.now, "answer":null});
+		fx.change(outside, |state, _| {
+			let mut exchange = Exchange::load(state, auth)?;
+			let open = exchange.turn_mut(turn.operation).unwrap();
+			open.receipts.push(serde_json::from_value(receipt)?);
+			exchange.save(state, auth)
+		})
+		.await;
+		fx.repo.set_time(fx.now + Duration::seconds(60));
+		for _ in 0..2 {
+			let answer = call_tool(
+				outside,
+				&*fx.repo,
+				&*fx.pod,
+				auth,
+				turn.operation,
+				call.clone(),
+			)
+			.await
+			.unwrap();
+			assert_eq!(answer.result["status"], "uncertain");
+		}
+		assert!(fx.task().messages.is_empty());
+		assert!(fx.pod.reconciled.lock().unwrap().is_empty());
+	})
+	.await;
+}
+
 #[rstest]
 #[case::of_its_own_pod("shell", "tool_not_bound")]
 #[case::that_would_block_the_turn("task_wait", "tool_not_bound")]

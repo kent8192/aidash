@@ -25,7 +25,7 @@ use aidash_application::{
 use aidash_domain::{
 	CompletionCandidate, RunAuthority, TaskRun,
 	agent_result::AgentResult,
-	ids::{AttemptId, OperationId},
+	ids::{AttemptId, ExecutionGeneration, OperationId},
 	provider::{InputFormat, ToolCall, ToolSpec},
 };
 use async_trait::async_trait;
@@ -78,6 +78,9 @@ pub struct Invocation {
 	/// Present only for a judge. Its sandbox may inspect these exact versions,
 	/// with no ability to publish or change the submitted work.
 	pub investigating: Option<CompletionCandidate>,
+	/// The generation whose Worker opened this call. `None` if that Worker had an earlier version,
+	/// which kept no note of a command that it sent to a Pod. The command may have run then.
+	pub started_in: Option<ExecutionGeneration>,
 }
 
 /// A waiting tool returns a receipt. Its eventual answer arrives separately.

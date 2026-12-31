@@ -13,7 +13,7 @@ use aidash_domain::{
 	agent_result::AgentResult,
 	budgets::NewReservation,
 	identity::Principal,
-	ids::AttemptId,
+	ids::{AttemptId, ExecutionGeneration},
 	memory::{SourceItem, extraction::Extraction, lookup::Lookup},
 	projection::{
 		CacheScope,
@@ -36,6 +36,38 @@ pub(crate) use compaction::RETRIES;
 /// Where a Run's context keeps the conversation of Aidash's own loop.
 const CONTEXT: &str = aidash_application::coordination::CONVERSATION;
 
+/// The call that went to the Runtime, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum OpenInvocation {
+	/// Opened in this generation, by a Worker that notes a command before it sends it to a Pod.
+	Tracked(Uuid, DateTime<Utc>, ExecutionGeneration),
+	/// Opened by a Worker of an earlier version, which made no such note. It stays like this when
+	/// another Worker takes the call over, because the command may have been sent all the same.
+	Legacy(Uuid, DateTime<Utc>),
+}
+
+impl OpenInvocation {
+	fn id(self) -> Uuid {
+		match self {
+			Self::Tracked(id, ..) | Self::Legacy(id, _) => id,
+		}
+	}
+
+	fn opened_at(self) -> DateTime<Utc> {
+		match self {
+			Self::Tracked(_, at, _) | Self::Legacy(_, at) => at,
+		}
+	}
+
+	fn started_in(self) -> Option<ExecutionGeneration> {
+		match self {
+			Self::Tracked(.., generation) => Some(generation),
+			Self::Legacy(..) => None,
+		}
+	}
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Progress {
@@ -43,8 +75,7 @@ pub(crate) struct Progress {
 	history: Vec<NativeMessage>,
 	bound: BTreeSet<String>,
 	calls: VecDeque<ToolCall>,
-	/// The call that went to the Runtime, and when.
-	invocation: Option<(Uuid, DateTime<Utc>)>,
+	invocation: Option<OpenInvocation>,
 	inference: Option<AttemptId>,
 	answer: Option<String>,
 	supplied: Vec<SourceItem>,
@@ -306,6 +337,10 @@ impl Progress {
 			AgentResult::rejected(&ArgumentRefusal::NotDecoded {
 				words: "Arguments must be a JSON object without NUL.".into(),
 			})
+		} else if progress.invocation.is_some()
+			&& let Some(unknown) = coordination::left_open(&call.name)
+		{
+			unknown
 		} else {
 			let effect = match BuiltinTool::parse(&call.name) {
 				Some(tool) if matches!(saving, Saving::Unasked) && can_let_go(tool) => {
@@ -360,7 +395,9 @@ impl Progress {
 	) -> Result<Action> {
 		let auth = run.authority();
 		let recovering = self.invocation.is_some();
-		let (id, _) = *self.invocation.get_or_insert_with(|| (Uuid::new_v4(), now));
+		let open = *self
+			.invocation
+			.get_or_insert_with(|| OpenInvocation::Tracked(Uuid::new_v4(), now, auth.generation));
 		self.save(state, auth)?;
 		let step = self.next_step()?;
 		let investigating = (run.role_kind == RunKind::GoalJudge)
@@ -368,10 +405,11 @@ impl Progress {
 			.transpose()?;
 		Ok(Action::Invoke {
 			invocation: Box::new(Invocation {
-				id,
+				id: open.id(),
 				authority: auth,
 				call,
 				investigating,
+				started_in: open.started_in(),
 			}),
 			recovering,
 			step,
@@ -439,7 +477,10 @@ impl Progress {
 			.calls
 			.pop_front()
 			.ok_or_else(|| Error::Conflict("no pending tool call".into()))?;
-		let started_at = self.invocation.take().map_or(now, |(_, at)| at);
+		let started_at = self
+			.invocation
+			.take()
+			.map_or(now, OpenInvocation::opened_at);
 		let kind = if source_bytes.is_some() {
 			RunActivityKind::SourceRead
 		} else if activity::concerns_the_others(&call.name) {
@@ -479,7 +520,7 @@ impl Progress {
 	) -> Result<Action> {
 		state.admit(auth, now)?;
 		let mut progress = Self::load(state, auth)?;
-		if progress.invocation.is_none_or(|(open, _)| open != id) {
+		if progress.invocation.is_none_or(|open| open.id() != id) {
 			return Err(Error::Conflict("tool result is stale".into()));
 		}
 		let (result, source_bytes, parting) = outcome.into_parts();

@@ -9,7 +9,8 @@ use aidash_application::{
 use aidash_domain::{
 	AgentEngine, ArtifactVersionRef, CandidateId, NoticeDeliveryState, NoticePriority,
 	PeerWaitOutcome, PeerWaitRegistration, RunAuthority, RunId, RunKind, RunPhase, WaitReason,
-	agent_result::AgentResult,
+	agent_code,
+	agent_result::{AgentResult, Explain, Explanation, SameCall},
 	candidate::{CandidateRefusal, Submission, Submitted},
 	duties::Definition as DutyDefinition,
 	external_operations::ClaimHold,
@@ -19,6 +20,7 @@ use aidash_domain::{
 	memory::lookup::Lookup,
 	message::{Author, BoardEntryKind, NewMessage},
 	projection::native::{Envelope, Source},
+	statement,
 	task::{
 		AgentRef, Leave,
 		help::Admission,
@@ -383,6 +385,37 @@ pub(crate) fn workspace_tool(name: &str) -> bool {
 			| "duty_update"
 			| "task_wait"
 	)
+}
+
+/// A change of the shared state that a Worker of an earlier version began and gave no answer to.
+struct LeftOpen;
+
+impl Explain for LeftOpen {
+	fn explain(&self) -> Explanation {
+		Explanation::new(
+			agent_code!("change_outcome_unknown"),
+			statement!(
+				"The Worker that made this change was replaced before it answered. The change may have been made. It was not made again. Check the Task's Messages or the Duties, and call this again only if it is missing there."
+			),
+			SameCall::Unknown,
+		)
+	}
+}
+
+/// What to answer to a call of `tool` that is open already.
+///
+/// An earlier version sent these to the [`Runtime`](crate::Runtime), which changed the shared state
+/// in a transaction of its own. Now [`carry_out`] commits the change with its receipt, so only that
+/// version can have left such a call open, and making the change now could make it twice.
+pub(crate) fn left_open(tool: &str) -> Option<AgentResult> {
+	matches!(
+		BuiltinTool::parse(tool)?,
+		BuiltinTool::GoalPropose
+			| BuiltinTool::ConnectionRequest
+			| BuiltinTool::DutyCreate
+			| BuiltinTool::DutyUpdate
+	)
+	.then(|| AgentResult::uncertain(&LeftOpen))
 }
 
 /// Carry out a tool that works on the shared Task. `None` is for the [`Runtime`](crate::Runtime).
