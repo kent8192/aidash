@@ -15,7 +15,7 @@ import { taskWords, type TaskWords } from "../copy";
 import type { Figure } from "./cast";
 import { graphCopy, type GraphCopy } from "./copy";
 import type { Look } from "./look";
-import type { RunMoment } from "./moment";
+import { newestArtifacts, type RunMoment } from "./moment";
 import { sentenceOf, type Names, type Sentence } from "./sentences";
 import { factsOf } from "./step-facts";
 import { TASK, type Story, type StoryEvent } from "./story";
@@ -23,8 +23,8 @@ import { wentWell, type Step, type Turn } from "./turns";
 
 /** What the picture says, in the person's language. */
 export type Words = {
-  /** What a figure is called. */
-  name: (figure: Figure) => string;
+  /** What a figure is called; a stack also says how many `look` sees in it. */
+  name: (figure: Figure, look?: Look) => string;
   /** What it does at a moment. */
   state: (figure: Figure, look: Look, at: number) => string;
   /** What stands below its name: what holds it up, or what it used so far. */
@@ -82,7 +82,7 @@ export function useWords(story: Story): Words {
   );
 }
 
-function wordsOf(
+const wordsOf = (
   story: Story,
   {
     copy,
@@ -100,7 +100,7 @@ function wordsOf(
     >;
     fileName: Names["file"];
   },
-): Words {
+): Words => {
   // Counts such as 12.4K, which fit beside a node.
   const compact = new Intl.NumberFormat(locale, {
     notation: "compact",
@@ -193,6 +193,15 @@ function wordsOf(
       case "crowd":
         if (crowd?.of === "run") return copy.busy(look.busy, look.entered);
         if (crowd?.of === "claim") return copy.held(look.busy);
+        if (crowd?.of === "artifact") {
+          const names = newestArtifacts(members, at)
+            .slice(0, PREVIEWED)
+            .map(({ name }) => fileOf(name));
+          return copy.artifactPreview(
+            names.join(", "),
+            look.entered - names.length,
+          );
+        }
         return "";
     }
   };
@@ -241,11 +250,17 @@ function wordsOf(
         : (copy.results[status.toLowerCase()] ?? status),
     goal: (revision) => (revision > 1 ? copy.revision(revision) : ""),
     agentOf: agentName,
-    name: ({ crowd, members: [node] }) => {
+    name: ({ crowd, members }, look) => {
+      const [node] = members;
       if (!crowd)
         return node.kind === "task" ? story.task.title : nameOf(node.id);
       if (crowd.of === "run") return agentName(crowd.agent);
       if (crowd.of === "claim") return crowd.resource ?? copy.layers.claims;
+      if (crowd.of === "artifact")
+        return copy.artifactCrowd(
+          crowd.group,
+          look?.kind === "crowd" ? look.entered : members.length,
+        );
       return copy.crowd(crowd.of);
     },
     state: stateOf,
@@ -353,7 +368,13 @@ function wordsOf(
       }
     },
   };
-}
+};
+
+/** How many names a stack of Artifacts shows. */
+const PREVIEWED = 2;
+/** The name of a file without the folders around it. */
+const fileOf = (path: string): string =>
+  path.split("/").filter(Boolean).at(-1) ?? path;
 
 export function workOf(claim: {
   resource_kind: string;

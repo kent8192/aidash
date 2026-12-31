@@ -452,6 +452,39 @@ test("another place drops what was read in the last one, and only that", async (
   client.clear();
 });
 
+test("moving within a Tenant keeps what its Workspaces read", () => {
+  const client = new QueryClient();
+  const keep = [
+    queries.tenant("t"),
+    queries.tasks("w"),
+    queries.tasks("beside"),
+    queries.tenants(),
+  ];
+  const drop = [
+    queries.tenant("left"),
+    registry.agents("left"),
+    queries.tasks("elsewhere"),
+  ];
+  for (const { queryKey } of [...keep, ...drop])
+    client.setQueryData(queryKey, ["read"]);
+  const kept = (all) =>
+    all.map(({ queryKey }) => client.getQueryData(queryKey) !== undefined);
+  const tenantWorkspaces = new Set(["w", "beside"]);
+  // The inbox and the Registry have no Workspace of their own.
+  for (const workspace of ["w", null, "beside"]) {
+    keepOnly(client, { tenant: "t", workspace, tenantWorkspaces });
+    assert.deepEqual(kept(keep), [true, true, true, true], String(workspace));
+    assert.deepEqual(kept(drop), [false, false, false], String(workspace));
+  }
+  keepOnly(client, {
+    tenant: "other",
+    workspace: "x",
+    tenantWorkspaces: new Set(["x"]),
+  });
+  assert.deepEqual(kept(keep), [false, false, false, true]);
+  client.clear();
+});
+
 test("what a part of the screen still shows stays until it goes", () => {
   const client = new QueryClient();
   const usage = queries.usage("other");

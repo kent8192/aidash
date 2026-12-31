@@ -146,17 +146,24 @@ export function stateOf(look: Look): string {
   }
 }
 
-export type Badge = "check" | "cross" | "pause" | "alert" | "question" | "tool";
+export type Badge =
+  | "check"
+  | "cross"
+  | "pause"
+  | "alert"
+  | "question"
+  | "tool"
+  | "exit";
 /** The sign on the rim, so that no state is told by its colour alone. */
-export function badgeOf(look: Look): Badge | null {
+export const badgeOf = (look: Look): Badge | null => {
   switch (look.kind) {
     case "run":
       if (look.moment.state === "acting") return "tool";
       if (look.moment.state === "waiting") return "pause";
       if (look.moment.state === "stalled") return "alert";
-      return look.moment.state === "ended" && look.moment.phase === "failed"
-        ? "cross"
-        : null;
+      if (look.moment.state !== "ended") return null;
+      if (look.moment.phase === "failed") return "cross";
+      return look.moment.phase === "completed" ? "check" : "exit";
     case "candidate":
       if (look.status === "accepted") return "check";
       if (look.status === "defect_reported") return "cross";
@@ -175,10 +182,10 @@ export function badgeOf(look: Look): Badge | null {
     case "crowd":
       return null;
   }
-}
+};
 
 /** The colour in which its state is written where there are words for it. */
-export function toneOf(look: Look): StatusTone {
+export const toneOf = (look: Look): StatusTone => {
   switch (look.kind) {
     case "task":
       switch (look.moment) {
@@ -200,14 +207,13 @@ export function toneOf(look: Look): StatusTone {
       switch (look.moment.state) {
         case "thinking":
         case "acting":
+        case "between": // It still takes part; its next turn has not begun.
           return "brand";
         case "waiting":
         case "stalled":
           return "warning";
         case "ended":
           return look.moment.phase === "failed" ? "danger" : "neutral";
-        case "between":
-          return "neutral";
       }
       break;
     case "claim":
@@ -227,4 +233,4 @@ export function toneOf(look: Look): StatusTone {
       return "neutral";
   }
   return "neutral";
-}
+};

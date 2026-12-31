@@ -42,26 +42,31 @@ import { useScreens } from "./use-screens";
 const SHOWN = 10;
 
 /** Finds Tasks, screens and Registry items in every place of this person. */
-export function Finder({
+export const Finder = ({
   open,
   onOpenChange,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-}) {
+}) => {
   const client = useQueryClient();
-  const { tenant, workspace } = useTenant();
+  const { tenant, workspace, workspaces } = useTenant();
   const place = workspace?.id ?? null;
-  // What the search read elsewhere goes away with it.
+  // What the search read in other Tenants goes away with it.
   useEffect(() => {
-    if (!open) keepOnly(client, { tenant: tenant.id, workspace: place });
-  }, [client, open, tenant.id, place]);
+    if (!open)
+      keepOnly(client, {
+        tenant: tenant.id,
+        workspace: place,
+        tenantWorkspaces: new Set(workspaces.map(({ id }) => id)),
+      });
+  }, [client, open, tenant.id, place, workspaces]);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <Search close={() => onOpenChange(false)} />
     </Dialog>
   );
-}
+};
 
 /** Up and Down move between the search box and the results under it. */
 function moveFocus(event: KeyboardEvent<HTMLElement>) {

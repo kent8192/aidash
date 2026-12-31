@@ -263,14 +263,14 @@ function Column({
   );
 }
 
-function RunCard({
+const RunCard = ({
   run,
   claims,
   now,
   beside,
   thread,
   showThread,
-}: Threads & { run: TaskRun; claims: WorkClaim[]; now: number }) {
+}: Threads & { run: TaskRun; claims: WorkClaim[]; now: number }) => {
   const copy = useCopy(text);
   const { openThread } = useCopy(detailsCopy);
   const { locale } = useI18n();
@@ -290,7 +290,8 @@ function RunCard({
   return (
     <article
       className={cn(
-        "relative grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2 rounded-lg border border-border bg-surface p-3 text-xs transition-colors",
+        "relative grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2 rounded-lg border border-border p-3 text-xs transition-colors",
+        working ? "bg-surface" : "border-dashed bg-background/60",
         beside && "hover:border-border-strong",
         picked && "border-brand ring-1 ring-brand/40 hover:border-brand",
       )}
@@ -372,7 +373,7 @@ function RunCard({
       )}
     </article>
   );
-}
+};
 
 function CardDetails({ run, now }: { run: TaskRun; now: number }) {
   const copy = useCopy(text);

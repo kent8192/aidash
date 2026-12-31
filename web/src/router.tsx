@@ -248,6 +248,11 @@ export const router = createRouter({
   defaultErrorComponent: ScreenError,
   defaultNotFoundComponent: NotFoundPage,
   defaultPendingComponent: ScreenPending,
+  // The code of a screen loads once someone points at its link.
+  defaultPreload: "intent",
+  defaultPreloadStaleTime: 0,
+  defaultPendingMs: 150,
+  defaultPendingMinMs: 200,
   scrollRestoration: true,
   // The page itself never scrolls; its main landmark does.
   scrollToTopSelectors: ["#main"],

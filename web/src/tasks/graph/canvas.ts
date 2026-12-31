@@ -129,7 +129,7 @@ const MOST_VERBS = 7;
 const VERB_SPOTS = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8];
 
 /** Draws a Task into an empty `<svg>`, which belongs to it until `destroy`. */
-export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
+export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
   const measure = measurer(root);
   const svg = select<SVGSVGElement, unknown>(root);
@@ -312,7 +312,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
   const endOf = (id: string): End => {
     const actor = actors.get(id) ?? actors.get(TASK);
     const { x = 0, y = 0, box = { w: 0, h: 0 } } = actor ?? {};
-    const part = actor && !actor.figure.crowd ? partOf(actor.figure) : "crowd";
+    const part = actor ? partOf(actor.figure) : "crowd";
     return {
       x,
       y,
@@ -350,18 +350,19 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
     const near = nearOf(next, cast, wires);
     svg.classed("has-pick", !!picked);
 
-    actorNodes.each(function draw(actor) {
+    actorNodes.each((actor, index, groups) => {
+      const element = groups[index];
       const { figure } = actor;
       const layer = layerOf(figure.members[0]);
       const entered = figure.born <= at;
       actor.visible = (entered || ghosts) && (!layer || shown.has(layer));
       if (!actor.visible) {
-        hide(this, actor);
+        hide(element, actor);
         return;
       }
       const look = lookOf(figure, Math.max(at, figure.born), story);
-      if (look.kind === "crowd") drawShare(this, look, actor.box);
-      if (look.kind === "claim") drawLease(this, look, actor.box, at);
+      if (look.kind === "crowd") drawShare(element, look, actor.box);
+      if (look.kind === "claim") drawLease(element, look, actor.box, at);
       if (look.kind === "task") {
         const { present, busy } = presentAt(story, at);
         const said = [
@@ -369,13 +370,13 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
           words.goal(look.goal),
         ] as const;
         const now = [...said, present, busy].join("|");
-        if (hub !== now) drawHub(select(this), said, busy / present || 0);
+        if (hub !== now) drawHub(select(element), said, busy / present || 0);
         hub = now;
       }
       const isPicked = near.picked === figure.id;
       const classes = [
         "figure",
-        figure.crowd ? "crowd" : partOf(figure),
+        partOf(figure),
         entered ? stateOf(look) : "ghost",
         entered && at - figure.born <= glow && figure.id !== TASK && "fresh",
         near.figures.has(figure.id) && "near",
@@ -383,6 +384,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       ]
         .filter(Boolean)
         .join(" ");
+      const name = words.name(figure, look);
       const said = entered ? words.state(figure, look, at) : words.later;
       const note = entered ? words.note(figure, look, at) : "";
       const badge = entered ? badgeOf(look) : null;
@@ -390,14 +392,14 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       const state = [classes, said, note, badge, number].join("|");
       if (actor.state === state) return;
       actor.state = state;
-      this.removeAttribute("display");
-      this.setAttribute("class", classes);
-      this.setAttribute("aria-pressed", String(isPicked));
-      this.setAttribute(
+      element.removeAttribute("display");
+      element.setAttribute("class", classes);
+      element.setAttribute("aria-pressed", String(isPicked));
+      element.setAttribute(
         "aria-label",
-        [words.name(figure), said].filter(Boolean).join(", "),
+        [name, said].filter(Boolean).join(", "),
       );
-      const group = select<SVGGElement, unknown>(this);
+      const group = select<SVGGElement, unknown>(element);
       group.select(".number").text(number);
       group
         .select(".badge")
@@ -410,7 +412,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
             "d",
             look.moment.state === "held" ? glyphs.locked : glyphs.unlocked,
           );
-      drawLabel(group, actor, words.name(figure), note, measure);
+      drawLabel(group, actor, name, note, measure);
     });
 
     lit = [];
@@ -628,7 +630,7 @@ export function createCanvas(root: SVGSVGElement, hands: Hands): Canvas {
       svg.selectAll("*").remove();
     },
   };
-}
+};
 
 const newActor = (figure: Figure): Actor => ({
   figure,

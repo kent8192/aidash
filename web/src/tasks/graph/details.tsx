@@ -15,17 +15,18 @@ import { graphCopy } from "./copy";
 import { detailsCopy } from "./details-copy";
 import { Some, type DetailsProps } from "./details-parts";
 import { lookOf, toneOf } from "./look";
+import { joinedBy, newestArtifacts } from "./moment";
 import { NodeDetails } from "./node-details";
 import { TASK, type Story, type StoryEvent, type StoryNode } from "./story";
 import type { Words } from "./words";
 
 /** Everything about what was picked in the graph, as it was at that moment. */
-export function Details({
+export const Details = ({
   picked,
   cast,
   close,
   ...props
-}: DetailsProps & { picked: Picked; cast: Cast; close: () => void }) {
+}: DetailsProps & { picked: Picked; cast: Cast; close: () => void }) => {
   const { story, words, at } = props;
   if ("event" in picked)
     return (
@@ -49,11 +50,15 @@ export function Details({
   return (
     <>
       <Head
-        title={words.name(figure)}
+        title={words.name(figure, entered ? look : undefined)}
         about={
           state &&
-          // What a Run does stands with its thread.
-          !(entered && node?.kind === "run") && (
+          // What a Run does stands with its thread, and what a stack holds in
+          // the list below.
+          !(
+            entered &&
+            (node?.kind === "run" || figure.crowd?.of === "artifact")
+          ) && (
             <StateBadge tone={entered ? toneOf(look) : "neutral"}>
               {state}
             </StateBadge>
@@ -78,7 +83,7 @@ export function Details({
       )}
     </>
   );
-}
+};
 
 function Head({
   title,
@@ -122,16 +127,19 @@ function Entrance({ born, words }: { born: number; words: Words }) {
   );
 }
 
-function Members({
+const Members = ({
   nodes,
   counted,
   story,
   words,
   at,
   pick,
-}: DetailsProps & { nodes: readonly StoryNode[]; counted: boolean }) {
+}: DetailsProps & { nodes: readonly StoryNode[]; counted: boolean }) => {
   const copy = useCopy(detailsCopy);
-  const entered = nodes.filter(({ born }) => born <= at);
+  const entered =
+    nodes[0]?.kind === "artifact"
+      ? newestArtifacts(nodes, at)
+      : joinedBy(nodes, at);
   return (
     <InspectorSection
       title={copy.members}
@@ -160,7 +168,7 @@ function Members({
       </Some>
     </InspectorSection>
   );
-}
+};
 
 /** The events that a node was part of, the last one first. */
 function History({

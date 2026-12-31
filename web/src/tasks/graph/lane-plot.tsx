@@ -185,12 +185,12 @@ export const TOOL_BAR = 5;
  * One line for a Run: when it took part, worked, used a tool, waited or was
  * refused.
  */
-function RunBars({
+const RunBars = ({
   runs,
   axis,
   until,
   height,
-}: PlotProps & { runs: RunNode[] }) {
+}: PlotProps & { runs: RunNode[] }) => {
   const bars = (
     spans: { from: number; until: number | null }[],
     y: number,
@@ -206,6 +206,16 @@ function RunBars({
           1,
         )}
         className="fill-border-strong"
+      />
+      {/* Where a Run left; the line of one that is still there goes on. */}
+      <path
+        d={runs
+          .map(({ ended }) =>
+            ended === null ? "" : `M${axis.x(ended)} ${height - 11}v8`,
+          )
+          .join("")}
+        strokeWidth={1.5}
+        className="stroke-border-strong"
       />
       <path
         d={bars(
@@ -234,7 +244,7 @@ function RunBars({
       />
     </>
   );
-}
+};
 
 function Ticks({
   events,
