@@ -552,7 +552,9 @@ else:
             binary.write_text(
                 "#!/usr/bin/env python3\nimport sys\n"
                 f"names = {sorted(tests)!r}\n"
-                "print(*[f'{n}: test' for n in names] if '--list' in sys.argv else sys.argv[2:], sep='\\n')\n"
+                # Like libtest, refuse an option that is given more than once.
+                "assert sum(a.startswith('--color') for a in sys.argv) == 1, sys.argv\n"
+                "print(*[f'{n}: test' for n in names] if '--list' in sys.argv else sys.argv[3:], sep='\\n')\n"
             )
             binary.chmod(0o755)
             for partition in PARTITIONS.PARTITIONS:
@@ -561,7 +563,7 @@ else:
                     ran = []
                     for shard in numbers:
                         output = subprocess.check_output(
-                            ["python3", ROOT / "scripts/rust-test-shard.py", binary], text=True,
+                            ["python3", ROOT / "scripts/rust-test-shard.py", binary, "--color=never"], text=True,
                             env={**os.environ, "AIDASH_RUST_TEST_SHARD": str(shard),
                                  "AIDASH_RUST_TEST_SHARD_COUNT": str(len(numbers))},
                         )
