@@ -1,13 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, CheckCircle2, SendHorizontal, X } from "lucide-react";
+import {
+  ArrowDown,
+  AtSign,
+  CheckCircle2,
+  MessageCircleQuestion,
+  SendHorizontal,
+  X,
+} from "lucide-react";
 import {
   useCallback,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent,
   type RefObject,
 } from "react";
+import { flushSync } from "react-dom";
 import { api } from "../api/client";
 import { messageOf } from "../api/errors";
 import { queries, taskKey } from "../api/queries";
@@ -17,10 +27,10 @@ import { Loaded, onSubmit } from "../components/form";
 import { Alert, Hint } from "../components/patterns";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
-import { Kbd } from "../components/ui/kbd";
+import { composerClass, composerInputClass } from "../components/ui/control";
 import { NativeSelect } from "../components/ui/native-select";
-import { Textarea } from "../components/ui/textarea";
 import { formatDateTime } from "../format";
+import { inComposition } from "../ime";
 import { cn } from "../lib/utils";
 import { localized, useCopy, useI18n } from "../ui";
 import { useWorkspace } from "../workspaces/context";
@@ -30,9 +40,15 @@ import { HeldClaims } from "./claims";
 import { CompletedBanner } from "./completed-banner";
 import { useTask } from "./context";
 import {
-  composeMessage,
+  activeMentionQuery,
+  completeMention,
+  encodeConversationMessage,
+  mentionCandidates,
+  showMentions,
   unpostedRequest,
-  type Audience,
+  unsent,
+  withoutHandle,
+  type MentionCandidate,
 } from "./conversation-model";
 import { taskWords } from "./copy";
 import { isWorking, MESSAGE_MAX } from "./model";
@@ -53,12 +69,17 @@ const text = localized(
     request: "Initial request (Goal rev 1)",
     latest: "Scroll to latest",
     message: "Message",
-    placeholder: "Share context, reply to a question, or steer the work",
-    to: "Audience",
-    everyone: "Everyone (Board announcement)",
-    question: "Everyone (question)",
-    mention: (name: string) => `@${name} (mention)`,
-    left: (name: string) => `${name} (inactive)`,
+    placeholder: "Message the Task, or type @ to mention an Agent…",
+    mentionButton: "Mention with @",
+    suggestions: "Mention suggestions",
+    activeRun: "Active",
+    inactiveRun: "Inactive",
+    everyoneHandle: "everyone",
+    everyoneDesc: "Share an announcement on the Board",
+    questionHandle: "question",
+    questionDesc: "Ask all active Agents a question",
+    questionMode: "Ask as question",
+    keysHint: "Enter to send · Shift+Enter for new line · @ to mention",
     replying: (name: string) => `Replying to ${name}`,
     stopReplying: "Cancel reply",
     send: "Send",
@@ -82,12 +103,17 @@ const text = localized(
     request: "初期リクエスト（ゴール v1）",
     latest: "最新へスクロール",
     message: "メッセージ",
-    placeholder: "補足情報の共有、質問への回答、方針の調整を入力",
-    to: "送信先",
-    everyone: "全員（ボード宣言）",
-    question: "全員（質問）",
-    mention: (name) => `@${name}（メンション）`,
-    left: (name) => `${name}（終了済み）`,
+    placeholder: "メッセージを入力（@ でエージェントにメンション）…",
+    mentionButton: "@ でメンション",
+    suggestions: "メンション候補",
+    activeRun: "稼働中",
+    inactiveRun: "終了済み",
+    everyoneHandle: "全員",
+    everyoneDesc: "稼働中の全エージェントにボードで共有",
+    questionHandle: "質問",
+    questionDesc: "稼働中の全エージェントに質問",
+    questionMode: "質問として送信",
+    keysHint: "Enter で送信 · Shift+Enter で改行 · @ でメンション",
     replying: (name) => `${name} への返信`,
     stopReplying: "返信をキャンセル",
     send: "送信",
@@ -361,8 +387,8 @@ function Request({ goal }: { goal: GoalRevision }) {
   );
 }
 
-/** `@` and the id of the one Run a Message is for, with a space after it. */
-const MENTION_LENGTH = 38;
+/** Where `@` stands for somebody already, and what it says there. */
+type Settled = { start: number; text: string };
 
 function Composer({
   input,
@@ -378,42 +404,123 @@ function Composer({
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();
-  const { task, runName } = useTask();
+  const { task, runName, mentionName } = useTask();
   const authorName = useAuthorName();
+  const id = useId();
   const [body, setBody] = useState("");
-  const [to, setTo] = useState("everyone");
+  const [asQuestion, setAsQuestion] = useState(false);
+  const [caret, setCaret] = useState(0);
+  const [focused, setFocused] = useState(false);
+  const [at, setAt] = useState(0);
+  // A name that was picked, or that Escape left alone, asks no more.
+  const [settled, setSettled] = useState<Settled>();
+  const runs = task.runs.map((run) => ({
+    id: run.id,
+    name: runName(run.id),
+    active: isWorking(run),
+    participant: run.role_kind === "participant",
+  }));
+  const message = encodeConversationMessage(body, runs, {
+    replyTo,
+    asQuestion,
+  });
+  const query = focused ? activeMentionQuery(body, caret) : null;
+  const done =
+    settled !== undefined &&
+    query?.start === settled.start &&
+    body.startsWith(settled.text, settled.start);
+  const matches =
+    query && !done
+      ? mentionCandidates(
+          query.query,
+          runs.filter(({ participant }) => participant),
+          replyTo
+            ? null
+            : { question: copy.questionHandle, everyone: copy.everyoneHandle },
+        )
+      : [];
+  const active = matches.at(Math.min(at, matches.length - 1));
   const send = useMutation({
-    mutationFn: (message: NewMessage) =>
+    mutationFn: ({ message }: { message: NewMessage; typed: string }) =>
       api.messages.create(workspace.id, task.id, message),
-    onSuccess: async () => {
-      setBody("");
+    onSuccess: async (_, { typed }) => {
+      setBody((current) => unsent(current, typed));
+      setAsQuestion(false);
+      setSettled(undefined);
       stopReplying();
       sent();
+      input.current?.focus();
       await client.invalidateQueries({
         queryKey: taskKey(workspace.id, task.id),
       });
     },
   });
-  const peers = task.runs.filter(
-    (run) =>
-      run.role_kind === "participant" && (isWorking(run) || run.id === to),
-  );
-  const audience = (): Audience => {
-    if (replyTo) return { to: "author", message: replyTo.id };
-    return to === "everyone" || to === "question"
-      ? { to }
-      : { to: "run", run: to };
-  };
+  const ready =
+    message.body !== "" &&
+    message.body.length <= MESSAGE_MAX &&
+    !send.isPending;
   const submit = () => {
-    if (body.trim() && !send.isPending)
-      send.mutate(composeMessage(body, audience()));
+    if (ready) send.mutate({ message, typed: body });
   };
+  /** Changes the text for the person, who goes on typing at `next`. */
+  const write = (next: string, position: number) => {
+    // The caret can only go where the text already is.
+    flushSync(() => {
+      setBody(next);
+      setCaret(position);
+      setAt(0);
+    });
+    input.current?.focus();
+    input.current?.setSelectionRange(position, position);
+  };
+  const complete = ({ name }: MentionCandidate) => {
+    if (!query) return;
+    const next = completeMention(body, query, name);
+    setSettled({
+      start: query.start,
+      text: next.text.slice(query.start, next.caret),
+    });
+    write(next.text, next.caret);
+  };
+  const startMention = () => {
+    const element = input.current;
+    if (!element) return;
+    const before = body.slice(0, element.selectionStart);
+    const head = `${before}${/\S$/.test(before) ? " " : ""}@`;
+    setSettled(undefined);
+    write(head + body.slice(element.selectionEnd), head.length);
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (inComposition(event)) return;
+    const { key, shiftKey } = event;
+    const send = key === "Enter" && !shiftKey;
+    if (active && query) {
+      const step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
+      if (step !== 0)
+        setAt(
+          (matches.indexOf(active) + step + matches.length) % matches.length,
+        );
+      else if (send || (key === "Tab" && !shiftKey)) complete(active);
+      else if (key === "Escape")
+        setSettled({
+          start: query.start,
+          text: body.slice(query.start, query.end),
+        });
+      else return;
+      event.preventDefault();
+    } else if (send) {
+      event.preventDefault();
+      submit();
+    }
+  };
+  const question = message.board_kind === "question";
   return (
     <form className="grid gap-2" onSubmit={onSubmit(submit)}>
       {replyTo && (
         <p className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
           <span className="min-w-0 truncate border-l-2 border-brand-line pl-2">
-            {copy.replying(authorName(replyTo))}: {replyTo.body}
+            {copy.replying(authorName(replyTo))}:{" "}
+            {showMentions(replyTo.body, mentionName)}
           </span>
           <Button
             type="button"
@@ -427,58 +534,170 @@ function Composer({
           </Button>
         </p>
       )}
-      <Textarea
-        ref={input}
-        value={body}
-        rows={3}
-        maxLength={MESSAGE_MAX - MENTION_LENGTH}
-        aria-label={copy.message}
-        aria-keyshortcuts="Meta+Enter Control+Enter"
-        placeholder={copy.placeholder}
-        className="max-h-[40vh] [field-sizing:content]"
-        onChange={(event) => setBody(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey))
-            return;
-          event.preventDefault();
-          submit();
-        }}
-      />
       {send.isError && <Alert>{messageOf(send.error)}</Alert>}
-      <div className="flex flex-wrap items-center gap-2">
-        {!replyTo && (
-          <NativeSelect
-            aria-label={copy.to}
-            value={to}
-            wrapperClassName="w-auto max-w-full"
-            className="h-7 text-xs"
-            onChange={(event) => setTo(event.target.value)}
-          >
-            <option value="everyone">{copy.everyone}</option>
-            <option value="question">{copy.question}</option>
-            {peers.map((run) => (
-              <option key={run.id} value={run.id}>
-                {isWorking(run)
-                  ? copy.mention(runName(run.id))
-                  : copy.left(runName(run.id))}
-              </option>
-            ))}
-          </NativeSelect>
+      <div className={cn(composerClass, "relative")}>
+        {active && (
+          <Suggestions
+            id={id}
+            matches={matches}
+            active={active}
+            point={setAt}
+            pick={complete}
+          />
         )}
-        <span className="text-xs text-faint max-sm:hidden">
-          {copy.nextTurn}
-        </span>
-        <Button
-          type="submit"
-          size="sm"
-          className="ml-auto"
-          disabled={!body.trim() || send.isPending}
-        >
-          <SendHorizontal aria-hidden />
-          {copy.send}
-          <Kbd className="max-md:hidden">⌘↵</Kbd>
-        </Button>
+        <textarea
+          ref={input}
+          value={body}
+          rows={2}
+          maxLength={MESSAGE_MAX}
+          aria-label={copy.message}
+          aria-describedby={`${id}-keys`}
+          aria-autocomplete="list"
+          aria-controls={active && `${id}-list`}
+          aria-activedescendant={active && optionId(id, active)}
+          placeholder={copy.placeholder}
+          className={cn(composerInputClass, "max-h-[40vh] px-3 pt-2.5")}
+          onChange={({ target }) => {
+            setBody(target.value);
+            setCaret(target.selectionEnd);
+            setAt(0);
+            // Once its text is changed, the same place can ask again.
+            if (
+              settled &&
+              !target.value.startsWith(settled.text, settled.start)
+            )
+              setSettled(undefined);
+          }}
+          onSelect={({ currentTarget }) => setCaret(currentTarget.selectionEnd)}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          onKeyDown={onKeyDown}
+        />
+        <div className="flex min-w-0 items-center gap-1 p-1.5">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-7 shrink-0"
+            aria-label={copy.mentionButton}
+            title={copy.mentionButton}
+            // The text box keeps the focus, and with it the caret.
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={startMention}
+          >
+            <AtSign aria-hidden />
+          </Button>
+          {!replyTo && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-pressed={question}
+              className="aria-pressed:bg-brand-soft aria-pressed:text-brand"
+              onClick={() => {
+                setAsQuestion(!question);
+                if (question) setBody(withoutHandle(body, "question"));
+              }}
+            >
+              <MessageCircleQuestion aria-hidden />
+              {copy.questionMode}
+            </Button>
+          )}
+          <Button
+            type="submit"
+            size="sm"
+            className="ml-auto shrink-0"
+            disabled={!ready}
+          >
+            <SendHorizontal aria-hidden />
+            {copy.send}
+          </Button>
+        </div>
       </div>
+      <p className="flex flex-wrap justify-between gap-x-3 text-[11px] text-faint max-sm:hidden">
+        <span>{copy.nextTurn}</span>
+        <span id={`${id}-keys`}>{copy.keysHint}</span>
+      </p>
     </form>
+  );
+}
+
+const optionId = (list: string, option: MentionCandidate) =>
+  `${list}-${option.kind === "run" ? option.id : option.kind}`;
+
+/** Whom the name being typed can mean. The text box handles every key. */
+function Suggestions({
+  id,
+  matches,
+  active,
+  point,
+  pick,
+}: {
+  id: string;
+  matches: MentionCandidate[];
+  active: MentionCandidate;
+  point: (index: number) => void;
+  pick: (candidate: MentionCandidate) => void;
+}) {
+  const copy = useCopy(text);
+  const current = useRef<HTMLLIElement>(null);
+  const activeId = optionId(id, active);
+  // Some browsers return a promise here, which is no way to clean up.
+  useLayoutEffect(() => {
+    current.current?.scrollIntoView({ block: "nearest" });
+  }, [activeId]);
+  return (
+    <ul
+      id={`${id}-list`}
+      role="listbox"
+      aria-label={copy.suggestions}
+      className="absolute inset-x-0 bottom-full z-10 mb-1.5 max-h-72 overflow-y-auto rounded-lg border border-border-strong bg-popover p-1 shadow-overlay"
+    >
+      {matches.map((candidate, index) => {
+        const selected = candidate === active;
+        const handle = `@${candidate.name}`;
+        return (
+          // The textarea keeps the focus and handles every key.
+          // eslint-disable-next-line jsx-a11y/click-events-have-key-events
+          <li
+            key={optionId(id, candidate)}
+            ref={selected ? current : undefined}
+            id={optionId(id, candidate)}
+            role="option"
+            aria-selected={selected}
+            className={cn(
+              "flex min-w-0 cursor-pointer items-center gap-3 rounded-md px-2.5 py-1.5 text-xs",
+              selected && "bg-accent",
+            )}
+            onMouseMove={() => point(index)}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => pick(candidate)}
+          >
+            <span
+              className={cn(
+                "min-w-0 truncate text-[13px] font-medium",
+                selected ? "text-brand" : "text-foreground",
+              )}
+            >
+              {handle}
+            </span>{" "}
+            {candidate.kind === "run" ? (
+              <Badge
+                tone={candidate.active ? "success" : "neutral"}
+                className="ml-auto shrink-0"
+              >
+                {candidate.active ? copy.activeRun : copy.inactiveRun}
+              </Badge>
+            ) : (
+              <span className="min-w-0 text-muted-foreground">
+                {candidate.kind === "question"
+                  ? copy.questionDesc
+                  : copy.everyoneDesc}
+              </span>
+            )}
+          </li>
+        );
+      })}
+    </ul>
   );
 }

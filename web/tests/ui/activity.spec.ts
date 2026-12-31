@@ -1054,18 +1054,77 @@ test.describe("one Run, by its own address", () => {
     page,
     world,
   }) => {
-    watchedTask(world);
+    const shelf = watchedTask(world);
     await page.goto(historyOf(thirdRun));
     await actions(page, "Critic")
       .getByRole("button", { name: "Ask Agent" })
       .click();
     const dialog = page.getByRole("dialog", { name: "Ask Critic" });
-    await dialog.getByLabel("Question").fill("Which test fails?");
-    await dialog.getByRole("button", { name: "Send question" }).click();
-    await expect(dialog).toHaveCount(0);
+    const thread = dialog.getByRole("log", { name: "Messages with Critic" });
+    const input = dialog.getByRole("textbox", { name: "Message" });
+    // What it said and what answers it, and nothing between others.
+    await expect(thread.getByRole("article")).toHaveCount(4);
+    await expect(thread).toContainText("@Reader 1 did you check the appendix?");
+    await expect(thread).toContainText("Yes, it repeats table 2.");
+    await expect(thread).not.toContainText("I read paper 2.");
+    await expect(input).toBeFocused();
+    await expect(input).toHaveAttribute("placeholder", "Message @Critic…");
+    await input.pressSequentially("Which test fails?");
+    await input.press("Shift+Enter");
+    await input.pressSequentially("And why?");
+    await input.press("Enter");
+    const last = thread.getByRole("article").last();
+    await expect(last).toContainText("You");
+    await expect(last).toContainText("@Critic Which test fails?");
+    await expect(last).toBeInViewport();
+    await expect(input).toHaveValue("");
+    await expect(input).toBeFocused();
+    await input.fill("Take your time.");
+    await dialog.getByRole("button", { name: "Send" }).click();
+    await expect(last).toContainText("@Critic Take your time.");
+    await expect(input).toBeFocused();
     expect(
       sentTo(world, "POST /api/workspaces/:ws/tasks/:task/messages"),
-    ).toEqual([{ body: `@${thirdRun} Which test fails?` }]);
+    ).toEqual([
+      { body: `@${thirdRun} Which test fails?\nAnd why?` },
+      { body: `@${thirdRun} Take your time.` },
+    ]);
+    // Its answer arrives while the dialog stays open.
+    shelf.messages.push(
+      message({ id: uuid(160), from: thirdRun, body: "keeps_order fails." }),
+    );
+    await catchUp(page);
+    await expect(last).toContainText("keeps_order fails.");
+    await expect(last).toBeInViewport();
+    await input.press("Escape");
+    await expect(dialog).toHaveCount(0);
+  });
+
+  test("in Japanese, the dialog is a conversation as well", async ({
+    page,
+    world,
+  }) => {
+    const shelf = watchedTask(world);
+    shelf.messages = [];
+    await inJapanese(page);
+    await page.goto(historyOf(thirdRun));
+    await page.getByRole("button", { name: "本人に聞く" }).click();
+    const dialog = page.getByRole("dialog", { name: "Critic に聞く" });
+    const thread = dialog.getByRole("log", { name: "Critic とのやり取り" });
+    await expect(thread).toContainText(
+      "まだ Critic とのやり取りはありません。",
+    );
+    const input = dialog.getByRole("textbox", { name: "メッセージ" });
+    await input.fill("どのテストが失敗しましたか？");
+    await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+    await expect(input).toHaveValue("どのテストが失敗しましたか？");
+    await input.press("ControlOrMeta+Enter");
+    await expect(thread.getByRole("article")).toContainText([
+      /^あなた.*@Critic どのテストが失敗しましたか？$/,
+    ]);
+    expect(
+      sentTo(world, "POST /api/workspaces/:ws/tasks/:task/messages"),
+    ).toEqual([{ body: `@${thirdRun} どのテストが失敗しましたか？` }]);
   });
 
   test("a link to a Run that joins later opens it once it is there", async ({

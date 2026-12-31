@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Notice } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { cn } from "../lib/utils";
@@ -72,14 +72,20 @@ export function MarkdownFilePreview({
   );
 }
 
+type RenderText = (text: string) => ReactNode;
+const asWritten: RenderText = (text) => text;
+
 /** Markdown a Run wrote, such as a message, an answer or a note. */
 export function MarkdownText({
   source,
   resolveRelativePath,
+  renderText = asWritten,
   className,
 }: {
   source: string;
   resolveRelativePath?: SiblingFileResolver;
+  /** Draws a piece of the text, such as one that names somebody. */
+  renderText?: RenderText;
   className?: string;
 }) {
   const blocks = useMemo(() => parseMarkdown(source), [source]);
@@ -95,6 +101,7 @@ export function MarkdownText({
           key={index}
           block={block}
           resolveRelativePath={resolveRelativePath}
+          renderText={renderText}
         />
       ))}
     </div>
@@ -104,9 +111,11 @@ export function MarkdownText({
 function MarkdownBlockView({
   block,
   resolveRelativePath,
+  renderText,
 }: {
   block: MarkdownBlock;
   resolveRelativePath?: SiblingFileResolver;
+  renderText: RenderText;
 }) {
   switch (block.kind) {
     case "heading": {
@@ -118,6 +127,7 @@ function MarkdownBlockView({
           <InlineNodes
             nodes={block.children}
             resolveRelativePath={resolveRelativePath}
+            renderText={renderText}
           />
         </Tag>
       );
@@ -128,19 +138,24 @@ function MarkdownBlockView({
           <InlineNodes
             nodes={block.children}
             resolveRelativePath={resolveRelativePath}
+            renderText={renderText}
           />
         </p>
       );
     case "code":
       return (
         <pre className="max-h-[60vh] overflow-auto rounded-md border border-border bg-raised p-3 font-mono text-xs leading-relaxed text-foreground">
-          <code>{block.text}</code>
+          <code>{renderText(block.text)}</code>
         </pre>
       );
     case "list": {
       const items = block.items.map((item, index) => (
         <li key={index}>
-          <InlineNodes nodes={item} resolveRelativePath={resolveRelativePath} />
+          <InlineNodes
+            nodes={item}
+            resolveRelativePath={resolveRelativePath}
+            renderText={renderText}
+          />
         </li>
       ));
       return block.ordered ? (
@@ -158,6 +173,7 @@ function MarkdownBlockView({
                 key={index}
                 block={child}
                 resolveRelativePath={resolveRelativePath}
+                renderText={renderText}
               />
             ))}
           </div>
@@ -171,27 +187,29 @@ function MarkdownBlockView({
 function InlineNodes({
   nodes,
   resolveRelativePath,
+  renderText,
 }: {
   nodes: MarkdownInline[];
   resolveRelativePath?: SiblingFileResolver;
+  renderText: RenderText;
 }) {
   return (
     <>
       {nodes.map((node, index) => {
         switch (node.kind) {
           case "text":
-            return <span key={index}>{node.text}</span>;
+            return <span key={index}>{renderText(node.text)}</span>;
           case "strong":
-            return <strong key={index}>{node.text}</strong>;
+            return <strong key={index}>{renderText(node.text)}</strong>;
           case "em":
-            return <em key={index}>{node.text}</em>;
+            return <em key={index}>{renderText(node.text)}</em>;
           case "code":
             return (
               <code
                 key={index}
                 className="rounded bg-raised px-1 py-0.5 font-mono text-[0.9em]"
               >
-                {node.text}
+                {renderText(node.text)}
               </code>
             );
           case "link":
@@ -203,10 +221,10 @@ function InlineNodes({
                 rel="noopener noreferrer"
                 className="text-brand underline underline-offset-2"
               >
-                {node.text}
+                {renderText(node.text)}
               </a>
             ) : (
-              <span key={index}>{node.text}</span>
+              <span key={index}>{renderText(node.text)}</span>
             );
           case "image":
             return (

@@ -8,14 +8,12 @@ import {
 } from "react";
 import { onSubmit } from "../components/form";
 import { Button } from "../components/ui/button";
+import { inComposition } from "../ime";
 import { cn } from "../lib/utils";
 import { useTenant } from "../tenants/context";
 import { useCopy } from "../ui";
 import { configuratorCopy } from "./copy";
 import { commandOf, matchingCommands, PROMPT_MAX, type Command } from "./model";
-
-/** Safari ends a composition before the key that ended it arrives. */
-const IME_KEY = 229;
 
 /**
  * The prompt line. Enter sends and Shift+Enter starts a new line, as in a
@@ -59,8 +57,7 @@ export function Composer({
     input.current?.focus();
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    // While a word is being converted, every key belongs to the IME.
-    if (event.nativeEvent.isComposing || event.keyCode === IME_KEY) return;
+    if (inComposition(event)) return;
     const { key, shiftKey } = event;
     if (active) {
       const step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;

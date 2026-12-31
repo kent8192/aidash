@@ -4,7 +4,7 @@ import { PanelRight, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { queries, taskKey } from "../api/queries";
-import type { ArtifactRef, TaskDetail, TaskRun } from "../api/types";
+import type { ArtifactRef, TaskDetail } from "../api/types";
 import { ConfirmDialog, Loaded } from "../components/form";
 import { ScreenHeader, StateBadge } from "../components/patterns";
 import { Button } from "../components/ui/button";
@@ -20,7 +20,6 @@ import {
   TabsList,
   TabsTrigger,
 } from "../components/ui/tabs";
-import { shortId } from "../format";
 import { usePeople } from "../people";
 import { useScreenTitle } from "../shell/title";
 import { localized, useCopy, useI18n } from "../ui";
@@ -29,19 +28,13 @@ import { useWide } from "../use-wide";
 import { useWorkspace } from "../workspaces/context";
 import { ActivityView } from "./activity";
 import { ArtifactViewer } from "./artifact-viewer";
-import { TaskContext, useTask, type RunEngine } from "./context";
+import { TaskContext, useTask } from "./context";
 import { ConversationView } from "./conversation";
 import { taskWords } from "./copy";
 import { GoalDialog } from "./goal-dialog";
 import { TaskInspector } from "./inspector";
-import {
-  isOpen,
-  mayDecide,
-  runNames,
-  taskTone,
-  taskViews,
-  type TaskView,
-} from "./model";
+import { isOpen, mayDecide, taskTone, taskViews, type TaskView } from "./model";
+import { useRuns } from "./use-runs";
 
 const text = localized<{
   views: Record<TaskView, string>;
@@ -79,36 +72,6 @@ export function TaskPage() {
     );
   // Drafts and open dialogs belong to the Task they were made in.
   return <TaskScreen key={task} task={query.data} />;
-}
-
-/** What to call the Runs of a Task, and what each of them works with. */
-function useRuns(runs: TaskRun[]): {
-  names: ReadonlyMap<string, string>;
-  agentName: (id: string) => string;
-  engines: ReadonlyMap<string, RunEngine>;
-} {
-  const words = useCopy(taskWords);
-  const { workspace } = useWorkspace();
-  const agents = useQuery(queries.agents(workspace.id)).data;
-  const agentOf = (id: string) => agents?.find((agent) => agent.id === id);
-  // A specialist is made for this Task only, so no list has it.
-  const specialists = new Set(
-    runs
-      .filter((run) => run.is_task_local_specialist)
-      .map((run) => run.agent_id),
-  );
-  const agentName = (id: string) =>
-    agentOf(id)?.name ?? (specialists.has(id) ? words.specialist : shortId(id));
-  // Its Agent's name, or its part in the Task when it has no Agent.
-  const names = runNames(runs, (run) => {
-    if (run.role_kind === "goal_judge") return words.judge;
-    if (run.role_kind === "dreaming") return words.dreaming;
-    return agentName(run.agent_id);
-  });
-  const engines = new Map(
-    runs.map((run) => [run.id, { kind: run.engine_kind }]),
-  );
-  return { names, agentName, engines };
 }
 
 function TaskScreen({ task }: { task: TaskDetail }) {
