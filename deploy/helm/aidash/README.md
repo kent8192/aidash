@@ -1,6 +1,6 @@
 # Aidash chart
 
-The default chart starts the application, PostgreSQL, JetStream and a migration Job.
+The default chart starts the application, PostgreSQL, NATS with JetStream and a migration Job.
 Provision the application Secret (`existingSecret`, default `aidash-workspace`).
 Set `deployment.id` to a stable `aidash://<name>` or keep the ID derived from the
 release namespace and name. All workloads in the release use the same ID.
@@ -27,6 +27,13 @@ Configure client certificate login and renewal on those services. PostgreSQL use
 `hostssl ... cert clientname=DN` and the exact DN map from `deploy/postgres/start.py`.
 NATS uses `verify_and_map` and the allowlist from `deploy/nats/start.py` for the
 Deployment ID, activation namespace and Cell. Both trust the Deployment's public root.
+Allow the server, Workers and Egress Gateways to reach NATS on TCP 4222.
+Core NATS carries transient identifiers for Run news, work, demand and
+enforcement. Keep the server, Workers, Gateways and broker on the same
+`activation.namespace` and `workloadCertificates.cell`. Workers join the
+`workers` queue group while they have free Slots. Existing JetStream
+permissions remain available during the transition.
+
 Only deployment-wide server and migration can hold additional `core.databases.cell_<name>`
 bindings. Each Cell-bound process receives its own database as `core.databases.default`.
 
@@ -158,20 +165,26 @@ worker:
   slotsPerPod: 64
   autoscaling:
     enabled: true
+    grpcPort: 8082
     minReplicaCount: 0
     maxReplicaCount: 16
     pollingInterval: 15
     cooldownPeriod: 300
 ```
 
-The [KEDA metrics API scaler](https://keda.sh/docs/2.18/scalers/metrics-api/)
-polls `http://<release>-backend.<namespace>.svc:8080/api/scaling/worker-demand`.
-The server reads durable demand from PostgreSQL even when no Workers run.
-A positive `demand_slots` wakes the pool. KEDA uses `worker.slotsPerPod`
-as the target per Pod. The same value sets `AIDASH_WORKER_SLOTS`.
-Polling and cooldown values are in seconds.
-If KEDA cannot read the demand, `fallback` keeps the Workers that run. A pool at
-zero stays there until a read succeeds.
+The [KEDA External Push Scaler](https://keda.sh/docs/2.21/concepts/external-scalers/)
+uses an `external-push` trigger with `scalerAddress` set to
+`<release>-backend.<namespace>.svc:8082`. The chart sets
+`AIDASH_SCALING_GRPC_LISTEN=0.0.0.0:8082` on the server when scaling is enabled.
+Change `worker.autoscaling.grpcPort` to move the listener and Service together.
+`worker.slotsPerPod` sets both `targetSlotsPerWorker` and `AIDASH_WORKER_SLOTS`.
+
+The always-on server checks PostgreSQL for demand and upcoming deadlines even
+at zero Workers. Core NATS signals prompt a recheck. Periodic checks cover lost
+signals and KEDA continues polling if the push stream disconnects. Polling and
+cooldown values are in seconds. After three failed metric reads,
+`currentReplicasIfHigher` protects running capacity with a fallback of one
+replica. Alert operators when demand cannot be read.
 
 The defaults reach 16 Pods of 64 Slots, 1,024 Slots in all
 ([ADR 0287](../../../docs/adr/0287-scale-execution-capacity-independently-of-participation.md)).
@@ -189,7 +202,8 @@ PostgreSQL it is 29 for 16 Workers and 51 for eight. Raise
 `database.postgresMemoryLimit` along with `maxReplicaCount` if steps wait for a
 connection. The chart refuses less than 12 per process.
 
-The backend NetworkPolicy allows the KEDA operator on port 8080. Set
+The backend NetworkPolicy restricts the gRPC port to the KEDA operator.
+It also keeps `GET /api/scaling/worker-demand` available on port 8080. Set
 `worker.autoscaling.operatorNamespace` and `operatorName` to match the
 operator's namespace and `app.kubernetes.io/name` label. They default to
 `keda` and `keda-operator`. Keep the demand endpoint internal. The bundled
