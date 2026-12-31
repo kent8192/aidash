@@ -61,13 +61,13 @@ const text = localized(
 );
 
 /** What was submitted as a result, and what the Goal judge made of it. */
-export function CandidateList({
+export const CandidateList = ({
   candidates,
   judgments,
 }: {
   candidates: CompletionCandidate[];
   judgments: Judgment[];
-}) {
+}) => {
   const copy = useCopy(text);
   const { task, runName } = useTask();
   const lanes = candidateLanes(candidates, task.current_goal_revision);
@@ -117,9 +117,9 @@ export function CandidateList({
       )}
     </>
   );
-}
+};
 
-function CandidateCard({
+const CandidateCard = ({
   candidate,
   replacement,
   judgments,
@@ -127,7 +127,7 @@ function CandidateCard({
   candidate: CompletionCandidate;
   replacement: CompletionCandidate | null;
   judgments: Judgment[];
-}) {
+}) => {
   const copy = useCopy(text);
   const words = useCopy(taskWords);
   const { locale } = useI18n();
@@ -164,10 +164,10 @@ function CandidateCard({
       <JudgmentRecords judgments={judgments} />
     </article>
   );
-}
+};
 
 /** Every judgment of one submission, newest first. */
-export function JudgmentRecords({ judgments }: { judgments: Judgment[] }) {
+export const JudgmentRecords = ({ judgments }: { judgments: Judgment[] }) => {
   if (judgments.length === 0) return null;
   return (
     <div className="grid min-w-0 gap-3 border-t border-border pt-2.5">
@@ -176,9 +176,9 @@ export function JudgmentRecords({ judgments }: { judgments: Judgment[] }) {
       ))}
     </div>
   );
-}
+};
 
-function JudgmentRecord({ judgment }: { judgment: Judgment }) {
+const JudgmentRecord = ({ judgment }: { judgment: Judgment }) => {
   const copy = useCopy(text);
   const words = useCopy(taskWords);
   const { locale } = useI18n();
@@ -222,10 +222,10 @@ function JudgmentRecord({ judgment }: { judgment: Judgment }) {
       )}
     </div>
   );
-}
+};
 
 /** What keeps a submission from meeting the Goal, one condition after another. */
-function DefectList({ defects }: { defects: Defect[] }) {
+const DefectList = ({ defects }: { defects: Defect[] }) => {
   return (
     <ol className="grid min-w-0 gap-3">
       {defects.map((entry, index) => (
@@ -233,10 +233,10 @@ function DefectList({ defects }: { defects: Defect[] }) {
       ))}
     </ol>
   );
-}
+};
 
 /** One unmet condition with what anyone needs to see it and to repair it. */
-function DefectReport({ defect }: { defect: Defect }) {
+const DefectReport = ({ defect }: { defect: Defect }) => {
   const copy = useCopy(text);
   const { affected } = defect;
   return (
@@ -270,4 +270,4 @@ function DefectReport({ defect }: { defect: Defect }) {
       </div>
     </li>
   );
-}
+};

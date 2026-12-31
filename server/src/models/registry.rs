@@ -179,8 +179,8 @@ pub struct ConfiguratorSessions {
 	pub title: String,
 	#[field]
 	pub created_by: Uuid,
-	#[field(null = true)]
-	pub selected_engine: Option<serde_json::Value>,
+	#[field]
+	pub approved_payers: serde_json::Value,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
@@ -216,6 +216,8 @@ pub struct ConfiguratorMessages {
 	pub ended_at: Option<DateTime<Utc>>,
 	#[field(field_type = "text", null = true)]
 	pub engine: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub payer: Option<String>,
 	#[field(null = true)]
 	pub spent_nanocredits: Option<i64>,
 	#[field(null = true)]
@@ -231,3 +233,22 @@ pub struct ConfiguratorMessages {
 }
 write_row!(ConfiguratorMessages, id: field_id);
 tenant_rows!(ConfiguratorMessages, field_tenant_id);
+
+#[model(app_label = "registry", table_name = "configurator_models")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConfiguratorModels {
+	#[field(primary_key = true)]
+	pub tenant_id: Uuid,
+	#[field(null = true)]
+	pub tenant_model_id: Option<Uuid>,
+	#[field(field_type = "text", null = true)]
+	pub deployment_label: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub deployment_provider: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub deployment_model: Option<String>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}
+write_row!(ConfiguratorModels, tenant_id: field_tenant_id);
+tenant_rows!(ConfiguratorModels, field_tenant_id);

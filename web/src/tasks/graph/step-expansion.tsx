@@ -17,10 +17,10 @@ import type { Step } from "./turns";
 type StepProps = { step: Step; task: string };
 
 /** What a step did in one line; what it got and gave back only on a click. */
-export function StepSummary({
+export const StepSummary = ({
   sentence: { text, weight, failed },
   ...props
-}: StepProps & { sentence: Sentence }) {
+}: StepProps & { sentence: Sentence }) => {
   const [open, setOpen] = useState(false);
   // What went wrong has to stand out, and mere looking has to step back.
   const ink = failed
@@ -42,13 +42,13 @@ export function StepSummary({
       {open && <StepExpansion {...props} />}
     </Disclosure>
   );
-}
+};
 
 /**
  * Mounted only while a person has the step open, so this is the place to ask
  * the server for contents that the timeline does not carry.
  */
-function StepExpansion({ step, task }: StepProps) {
+const StepExpansion = ({ step, task }: StepProps) => {
   const copy = useCopy(detailsCopy);
   if (factsOf(step).hasContent)
     return <StoredContent activity={step.id} task={task} />;
@@ -59,17 +59,23 @@ function StepExpansion({ step, task }: StepProps) {
       {output && <Part title={copy.toolOutput}>{written(output)}</Part>}
     </>
   );
-}
+};
 
-function StoredContent({ activity, task }: { activity: string; task: string }) {
+const StoredContent = ({
+  activity,
+  task,
+}: {
+  activity: string;
+  task: string;
+}) => {
   const { workspace } = useWorkspace();
   const detail = useQuery(queries.activityDetail(workspace.id, task, activity));
   return (
     <Loaded query={detail}>{(found) => <Content detail={found} />}</Loaded>
   );
-}
+};
 
-function Content({ detail }: { detail: RunActivityDetail }) {
+const Content = ({ detail }: { detail: RunActivityDetail }) => {
   const copy = useCopy(detailsCopy);
   switch (detail.state) {
     case "available":
@@ -99,9 +105,9 @@ function Content({ detail }: { detail: RunActivityDetail }) {
     case "withdrawn":
       return <Notice tone="warning">{copy.contentWithdrawn}</Notice>;
   }
-}
+};
 
-function Part({
+const Part = ({
   title,
   cut = false,
   children,
@@ -110,7 +116,7 @@ function Part({
   /** Whether the middle was left out. */
   cut?: boolean;
   children: ReactNode;
-}) {
+}) => {
   const copy = useCopy(detailsCopy);
   return (
     <div className="grid min-w-0 gap-1">
@@ -121,7 +127,7 @@ function Part({
       <Pre>{children}</Pre>
     </div>
   );
-}
+};
 
 const lineLook: Record<PatchLine["kind"], string> = {
   added: "bg-success-soft text-foreground",
@@ -130,7 +136,7 @@ const lineLook: Record<PatchLine["kind"], string> = {
   same: "",
 };
 /** A diff whose signs stay, so that no line is told by its colour alone. */
-function Patch({ text }: { text: string }) {
+const Patch = ({ text }: { text: string }) => {
   const lines = useMemo(() => patchLines(text), [text]);
   return lines.map(({ kind, text }, index) => (
     <span
@@ -141,12 +147,12 @@ function Patch({ text }: { text: string }) {
       {text || " "}
     </span>
   ));
-}
+};
 
 /** A lone command or its output reads best as it was written. */
-function written(value: JsonObject): string {
+const written = (value: JsonObject): string => {
   const [only, ...others] = Object.values(value);
   return typeof only === "string" && others.length === 0
     ? only
     : prettyJson(value);
-}
+};

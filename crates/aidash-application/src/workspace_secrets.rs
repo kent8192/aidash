@@ -489,6 +489,7 @@ impl SecretCall {
 					&& !run.run_id.is_nil()
 					&& !run.call.is_nil()
 			}
+			SecretSubject::Configurator(turn) => turn.tenant_id == tenant_id,
 			SecretSubject::Operation {
 				tenant_id: scope,
 				operation,

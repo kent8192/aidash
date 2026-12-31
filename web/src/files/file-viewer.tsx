@@ -20,7 +20,7 @@ import { useWorkspace } from "../workspaces/context";
 const text = localized({ download: "Download" }, { download: "ダウンロード" });
 
 /** The newest version of one file of the Workspace, to read or download. */
-export function FileViewer({
+export const FileViewer = ({
   file,
   files,
   close,
@@ -29,7 +29,7 @@ export function FileViewer({
   /** Where the images that a Markdown file names are looked for. */
   files: WorkspaceFile[];
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const { t } = useI18n();
   const client = useQueryClient();
@@ -92,4 +92,4 @@ export function FileViewer({
       </SheetContent>
     </Sheet>
   );
-}
+};

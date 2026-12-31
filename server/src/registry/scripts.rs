@@ -95,7 +95,7 @@ fn views(mut rows: Vec<TenantScriptTools>) -> Result<Value> {
 
 pub(super) async fn check_caller(tx: &mut Tx, call: &ScriptCall, now: DateTime<Utc>) -> Result<()> {
 	let ws = call.workspace_id;
-	let actor = match call.caller {
+	let by = match call.caller {
 		ScriptCaller::Person(person) => Principal::Person(person),
 		ScriptCaller::Run(auth) => Principal::Run(auth),
 		ScriptCaller::Duty(id) => {
@@ -112,7 +112,7 @@ pub(super) async fn check_caller(tx: &mut Tx, call: &ScriptCall, now: DateTime<U
 			Principal::Person(duty.requester_identity_id.ok_or_else(denied)?.into())
 		}
 	};
-	actor.check(tx, ws, now).await?;
+	participant(tx, ws, by, now).await?;
 	Ok(())
 }
 
@@ -604,29 +604,35 @@ pub(super) async fn route(
 	store: &Store,
 	outside: &mut OutsideTx,
 	ws: WorkspaceId,
-	by: Actor<'_>,
+	by: Principal,
 	parent: Option<Uuid>,
 	path: &[&str],
 	req: &Request,
 ) -> Result<Value> {
-	let actor = Principal::of(by, ws)?;
-	let (rows, pinned) = store
-		.workspace_tx(outside, ws, async |tx| {
-			let now = crate::lock_workspace(tx, ws).await?;
-			actor.check(tx, ws, now).await?;
-			if let Some(parent) = parent {
-				super::sdk::active(tx, ws, parent, "scripts:invoke", now).await?;
-			}
-			let tenant = tenants::workspace_tenant(tx, ws).await?;
-			let pinned = Duties::rows(tx, ws.get())
-				.await?
-				.into_iter()
-				.flat_map(|duty| [duty.filter_script_tool_id, duty.poll_script_tool_id])
-				.flatten()
-				.collect::<std::collections::BTreeSet<_>>();
-			Ok((TenantScriptTools::rows(tx, tenant.get()).await?, pinned))
-		})
-		.await?;
+	let find = async |tx: &mut Tx, now| {
+		participant(tx, ws, by, now).await?;
+		if let Some(parent) = parent {
+			super::sdk::active(tx, ws, parent, "scripts:invoke", now).await?;
+		}
+		let tenant = tenants::workspace_tenant(tx, ws).await?;
+		let pinned = Duties::rows(tx, ws.get())
+			.await?
+			.into_iter()
+			.flat_map(|duty| [duty.filter_script_tool_id, duty.poll_script_tool_id])
+			.flatten()
+			.collect::<std::collections::BTreeSet<_>>();
+		Ok::<_, Error>((TenantScriptTools::rows(tx, tenant.get()).await?, pinned))
+	};
+	let (rows, pinned) = if req.method == "GET" {
+		store.look(outside, ws, find).await?
+	} else {
+		store
+			.workspace_tx(outside, ws, async |tx| {
+				let now = crate::lock_workspace(tx, ws).await?;
+				find(tx, now).await
+			})
+			.await?
+	};
 	match (req.method.as_str(), path) {
 		("GET", ["scripts"]) => {
 			// A Duty here may still name a version that the Registry no longer offers.
@@ -646,8 +652,8 @@ pub(super) async fn route(
 				return Err(Error::Conflict("Script version changed".into()));
 			}
 			let caller = match by {
-				Actor::Person(access) => ScriptCaller::Person(access.identity_id()),
-				Actor::Run(_, authority) => ScriptCaller::Run(*authority),
+				Principal::Person(person) => ScriptCaller::Person(person),
+				Principal::Run(authority) => ScriptCaller::Run(authority),
 			};
 			let call = ScriptCall {
 				workspace_id: ws,

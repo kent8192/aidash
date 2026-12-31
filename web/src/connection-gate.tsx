@@ -14,15 +14,15 @@ import { useCopy } from "./ui";
  * The desktop app works with one of several servers; its screens open once one
  * is chosen. A browser has only the server that it was loaded from.
  */
-export function ConnectionGate({ children }: { children: ReactNode }) {
+export const ConnectionGate = ({ children }: { children: ReactNode }) => {
   return desktopAvailable() ? (
     <DesktopGate>{children}</DesktopGate>
   ) : (
     <>{children}</>
   );
-}
+};
 
-function DesktopGate({ children }: { children: ReactNode }) {
+const DesktopGate = ({ children }: { children: ReactNode }) => {
   const copy = useCopy(serverCopy);
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -122,4 +122,4 @@ function DesktopGate({ children }: { children: ReactNode }) {
       )}
     </ServersContext>
   );
-}
+};

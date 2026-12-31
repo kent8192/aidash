@@ -27,7 +27,7 @@ const text = localized(
 );
 
 /** Hands a secret from the person to the server, past every Agent. */
-export function SecretForm({
+export const SecretForm = ({
   connection,
   saved,
   cancel,
@@ -35,7 +35,7 @@ export function SecretForm({
   connection: { id: string; provider: string; hosts: string[] };
   saved: (connection: Connection) => void;
   cancel?: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const limitNote = useCopy(providerLimitNote);
   const client = useQueryClient();
@@ -81,16 +81,16 @@ export function SecretForm({
       />
     </form>
   );
-}
+};
 
 /** Stores the first credential of a Connection, or another one. */
-export function SecretDialog({
+export const SecretDialog = ({
   connection,
   close,
 }: {
   connection: Connection;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const { id, provider, destinations, name } = connection;
   return (
@@ -102,4 +102,4 @@ export function SecretDialog({
       />
     </Modal>
   );
-}
+};

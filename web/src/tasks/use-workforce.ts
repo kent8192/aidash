@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { EngineSupply } from "../agents/engine";
 import { useEngineSupply } from "../agents/use-engine-supply";
+import { useHarnesses } from "../agents/use-harnesses";
 import { queries } from "../api/queries";
 import type { Agent } from "../api/types";
 import { useTenant } from "../tenants/context";
@@ -8,10 +9,11 @@ import { usesPersonalSignIn } from "../tenants/model";
 import { useWorkspace } from "../workspaces/context";
 
 /** Who can work here, and on what. */
-export function useWorkforce() {
+export const useWorkforce = () => {
   const client = useQueryClient();
   const { tenant } = useTenant();
   const { workspace } = useWorkspace();
+  const harnesses = useHarnesses();
   const agents = useQuery(queries.agents(workspace.id));
   const models = useQuery(queries.models(workspace.id)).data;
   const connections = useQuery(queries.connections(workspace.id)).data;
@@ -34,8 +36,14 @@ export function useWorkforce() {
       ]);
       return {
         agents,
-        supply: { kind: tenant.kind, models, connections, profiles },
+        supply: {
+          kind: tenant.kind,
+          models,
+          connections,
+          profiles,
+          harnesses,
+        },
       };
     },
   };
-}
+};

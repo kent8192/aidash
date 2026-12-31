@@ -5,10 +5,10 @@
 //! Stateless Credential Broker: capability admission, fixed Provider Catalog and bounded relay.
 use aidash_capability::{
 	Claims, DataProtectionRequirement, Failure, KeyMaterialError, KeyMaterialSource, Operation,
-	PublicKeys,
+	PublicKeys, TokenSubject,
 };
 use aidash_domain::{TenantId, data_protection::Requirement};
-use aidash_gcp::capability::run_use::{RunCredential, RunUse};
+use aidash_gcp::capability::run_use::{CredentialUse, LentCredential, RunUse, TurnUse};
 use axum::{
 	Router,
 	body::{Body, Bytes, to_bytes},
@@ -97,7 +97,8 @@ pub struct Audit {
 	pub jti: uuid::Uuid,
 	pub subject: aidash_capability::TokenSubject,
 	pub tenant_id: TenantId,
-	pub workspace_id: uuid::Uuid,
+	/// None for a call of the Tenant Configurator, which is in no Workspace.
+	pub workspace_id: Option<uuid::Uuid>,
 	pub credential: uuid::Uuid,
 	pub version: String,
 	pub provider: String,
@@ -126,7 +127,7 @@ impl AuditSink for CloudLogging {
 			.and_then(|usage| usage.get("cost"))
 			.and_then(Value::as_f64);
 		// Responses reports `input_tokens`, `output_tokens` and `cost` instead.
-		tracing::info!(jti = %a.jti, subject = ?a.subject, tenant_id = %a.tenant_id, workspace_id = %a.workspace_id, credential = %a.credential, version = %a.version, provider = %a.provider, model = %a.model, operation = ?a.operation, status = a.status, latency_ms = a.latency_ms as u64, prompt_tokens = count("prompt_tokens"), completion_tokens = count("completion_tokens"), total_tokens = count("total_tokens"), input_tokens = count("input_tokens"), output_tokens = count("output_tokens"), cost, "provider_call");
+		tracing::info!(jti = %a.jti, subject = ?a.subject, tenant_id = %a.tenant_id, workspace_id = a.workspace_id.map(tracing::field::display), credential = %a.credential, version = %a.version, provider = %a.provider, model = %a.model, operation = ?a.operation, status = a.status, latency_ms = a.latency_ms as u64, prompt_tokens = count("prompt_tokens"), completion_tokens = count("completion_tokens"), total_tokens = count("total_tokens"), input_tokens = count("input_tokens"), output_tokens = count("output_tokens"), cost, "provider_call");
 	}
 }
 impl crate::workspace_secret::SecretCallSink for CloudLogging {
@@ -138,9 +139,16 @@ impl crate::workspace_secret::SecretCallSink for CloudLogging {
 }
 /// OpenRouter's ZDR catalog per (API root, Tenant), with when it was read.
 type ZdrCatalogs = HashMap<(String, TenantId), (Instant, Arc<Vec<Value>>)>;
+/// The server's keys, which speak for the Tenant Configurator and for no Run.
+pub struct ConfiguratorSigner {
+	pub issuer: String,
+	pub keys: PublicKeys,
+}
 pub struct Broker {
 	config: Config,
+	/// The Worker's.
 	keys: PublicKeys,
+	configurator: Option<ConfiguratorSigner>,
 	source: Arc<dyn KeyMaterialSource>,
 	audit: Arc<dyn AuditSink>,
 	authority: Arc<dyn RunAuthority>,
@@ -190,6 +198,7 @@ impl Broker {
 		Ok(Self {
 			config,
 			keys,
+			configurator: None,
 			source,
 			audit,
 			authority,
@@ -204,6 +213,32 @@ impl Broker {
 					.into(),
 			)]),
 		})
+	}
+	/// Also take calls of the Tenant Configurator, which `signer` signs. A key of the Worker's is
+	/// refused, because it could then speak for both.
+	pub fn with_configurator(mut self, signer: ConfiguratorSigner) -> Result<Self, &'static str> {
+		if signer.issuer.trim().is_empty() || !self.keys.is_disjoint(&signer.keys) {
+			return Err("invalid Configurator signer configuration");
+		}
+		self.configurator = Some(signer);
+		Ok(self)
+	}
+	/// The name of a key decides whose it is, and with that what it may ask for.
+	fn verify(&self, token: &str, now: u64) -> Result<Claims, Failure> {
+		let Config {
+			issuer, audience, ..
+		} = &self.config;
+		match (
+			self.keys.verify(token, issuer, audience, now),
+			&self.configurator,
+		) {
+			(Err(Failure::UnknownKid), Some(server)) => {
+				server
+					.keys
+					.verify_configurator(token, &server.issuer, audience, now)
+			}
+			(verified, _) => verified,
+		}
 	}
 	pub fn router(self: Arc<Self>) -> Router {
 		Router::new().fallback(relay).with_state(self)
@@ -448,9 +483,7 @@ fn body_policy(body: &[u8], claims: &Claims, op: Operation, path: &str) -> Resul
 			} {
 			return Err(Failure::ClaimViolation);
 		}
-		if !claims.provider_tools.is_empty()
-			&& !matches!(claims.sub, aidash_capability::TokenSubject::Run(_))
-		{
+		if !claims.provider_tools.is_empty() && !matches!(claims.sub, TokenSubject::Run(_)) {
 			return Err(Failure::ClaimViolation);
 		}
 		if !responses
@@ -671,14 +704,10 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 	else {
 		return failure(Failure::InvalidSignature);
 	};
-	let claims =
-		match broker
-			.keys
-			.verify(token, &broker.config.issuer, &broker.config.audience, now)
-		{
-			Ok(c) => c,
-			Err(e) => return failure(e),
-		};
+	let claims = match broker.verify(token, now) {
+		Ok(c) => c,
+		Err(e) => return failure(e),
+	};
 	let (op, path, limit) = match route(&request, &claims) {
 		Ok(r) => r,
 		Err(e) => return failure(e),
@@ -723,16 +752,13 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 	if let Err(e) = body_policy(&body, &claims, op, &path) {
 		return guard.failure(e);
 	}
-	let lease = match claims.sub {
-		aidash_capability::TokenSubject::Run(run) => Some(Lease::new(
-			&broker.authority,
-			RunUse {
-				run,
-				credential: RunCredential::Connection(claims.credential),
-			},
-		)),
-		aidash_capability::TokenSubject::Maintenance { .. } => None,
+	let credential = LentCredential::Connection(claims.credential);
+	let asked = match claims.sub {
+		TokenSubject::Run(run) => Some(CredentialUse::Run(RunUse { run, credential })),
+		TokenSubject::Configurator(turn) => Some(CredentialUse::Turn(TurnUse { turn, credential })),
+		TokenSubject::Maintenance { .. } => None,
 	};
+	let lease = asked.map(|asked| Lease::new(&broker.authority, asked));
 	if !Lease::current(&lease).await {
 		return guard.failure(Failure::ClaimViolation);
 	}

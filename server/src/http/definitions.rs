@@ -6,7 +6,9 @@ use super::*;
 use aidash_application::{
 	Error as AppError, Result as AppResult,
 	ports::TenantRepository,
-	registry::{AgentDraft, ModelDraft, SkillDraft, TenantAgent, TenantModel, TenantSkill},
+	registry::{
+		AgentDraft, ModelDraft, Registry, SkillDraft, TenantAgent, TenantModel, TenantSkill,
+	},
 	tenants::TenantState,
 };
 use aidash_domain::{
@@ -251,10 +253,30 @@ fn change_agent(
 	Ok(pin)
 }
 
+/// What the Tenant has of one kind.
+fn list(registry: &Registry, what: &str) -> Value {
+	match what {
+		"models" => {
+			let models = registry.models.values().filter(|m| m.enabled);
+			json!({"models": models.map(model).collect::<Vec<_>>()})
+		}
+		"skills" => {
+			let skills = registry.current_skills();
+			json!(skills.into_iter().map(skill).collect::<Vec<_>>())
+		}
+		_ => {
+			let agents = registry.current_agents();
+			json!(
+				agents
+					.into_iter()
+					.map(|a| agent(a, &registry.skills))
+					.collect::<Vec<_>>()
+			)
+		}
+	}
+}
+
 enum Change {
-	Models,
-	Skills,
-	Agents,
 	NewModel(ModelDraft),
 	NewSkill(SkillDraft),
 	NewAgent(AgentDraft),
@@ -279,10 +301,16 @@ pub(super) async fn handle(
 		serde_json::from_value(body).map_err(|error| Error::Unprocessable(error.to_string()))
 	}
 	let id = |text: &str| Uuid::parse_str(text).map_err(|_| Error::Invalid("invalid id".into()));
+	if let ("GET", [what @ ("models" | "skills" | "agents")]) = (req.method.as_str(), path) {
+		let listed = store
+			.read_tenant(outside, tenant, |state, _| {
+				state.access(person)?;
+				Ok(list(&state.registry, what))
+			})
+			.await?;
+		return Reply::json(listed);
+	}
 	let change = match (req.method.as_str(), path) {
-		("GET", ["models"]) => Change::Models,
-		("GET", ["skills"]) => Change::Skills,
-		("GET", ["agents"]) => Change::Agents,
 		("POST", ["models"]) => Change::NewModel(typed(body()?)?),
 		("POST", ["skills"]) => Change::NewSkill(typed(body()?)?),
 		("POST", ["agents"]) => Change::NewAgent(typed(body()?)?),
@@ -295,31 +323,11 @@ pub(super) async fn handle(
 	};
 	let value = store
 		.transact_tenant(outside, tenant, move |state, now| {
-			let by = state.access(person)?;
-			if !matches!(change, Change::Models | Change::Skills | Change::Agents) {
-				by.require_administrator(tenant)?;
-			}
+			state.access(person)?.require_administrator(tenant)?;
 			let saved = |state: &TenantState, pin: &AgentRef| {
 				agent(&state.registry.agents[pin], &state.registry.skills)
 			};
 			Ok(match change {
-				Change::Models => {
-					let models = state.registry.models.values().filter(|m| m.enabled);
-					json!({"models": models.map(model).collect::<Vec<_>>()})
-				}
-				Change::Skills => {
-					let skills = state.registry.current_skills();
-					json!(skills.into_iter().map(skill).collect::<Vec<_>>())
-				}
-				Change::Agents => {
-					let agents = state.registry.current_agents();
-					json!(
-						agents
-							.into_iter()
-							.map(|a| agent(a, &state.registry.skills))
-							.collect::<Vec<_>>()
-					)
-				}
 				Change::NewModel(draft) => model(
 					&state
 						.save_model(person, &draft, now)

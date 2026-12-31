@@ -1231,7 +1231,7 @@ async fn a_revoked_connection_parks_the_run_until_it_is_connected_again() {
 			outside,
 			&*fx.repo,
 			tenant,
-			move |state, now| state.connection_refused(connection, now),
+			move |state, now| state.connection_refused(connection, now, now),
 		)
 		.await
 		.unwrap();

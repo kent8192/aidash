@@ -83,7 +83,7 @@ const text = localized(
 type Finish = (done?: string) => void;
 
 /** Sends words that settle what the Task waits for. */
-function useSettle() {
+const useSettle = () => {
   const client = useQueryClient();
   const { workspace } = useWorkspace();
   const { task } = useTask();
@@ -99,21 +99,21 @@ function useSettle() {
       void client.invalidateQueries(queries.inbox());
     },
   });
-}
-function useDecides(): boolean {
+};
+const useDecides = (): boolean => {
   const { workspace, identity } = useWorkspace();
   const { task } = useTask();
   return mayDecide(task, workspace, identity);
-}
+};
 
 /** The answer to a question of the Goal judge about one submission. */
-export function JudgeAnswer({
+export const JudgeAnswer = ({
   asked,
   finish,
 }: {
   asked: JudgeQuestion;
   finish: Finish;
-}) {
+}) => {
   const copy = useCopy(text);
   const { requester, reviseGoal } = useTask();
   const settle = useSettle();
@@ -175,16 +175,16 @@ export function JudgeAnswer({
       )}
     </>
   );
-}
+};
 
 /** The answer to what one Run asked. Only a reply to it wakes that Run. */
-export function RunAnswer({
+export const RunAnswer = ({
   asked,
   finish,
 }: {
   asked: Message;
   finish: Finish;
-}) {
+}) => {
   const copy = useCopy(text);
   const settle = useSettle();
   const decides = useDecides();
@@ -216,16 +216,16 @@ export function RunAnswer({
       )}
     </>
   );
-}
+};
 
 /** Lets a waiting Task go on, with more room in the limits it used up. */
-export function ContinueAnswer({
+export const ContinueAnswer = ({
   used,
   finish,
 }: {
   used: UsedLimits;
   finish: Finish;
-}) {
+}) => {
   const copy = useCopy(text);
   const { task } = useTask();
   const settle = useSettle();
@@ -314,4 +314,4 @@ export function ContinueAnswer({
       )}
     </>
   );
-}
+};

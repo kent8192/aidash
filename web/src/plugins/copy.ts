@@ -9,6 +9,7 @@ export const pluginCopy = localized<{
   source: string;
   marketplace: (id: string, version: string) => string;
   artifact: (id: string, version: number) => string;
+  authored: (digest: string) => string;
   skills: string;
   servers: string;
   license: string;
@@ -36,6 +37,7 @@ export const pluginCopy = localized<{
     source: "Package source",
     marketplace: (id, version) => `Marketplace: ${id} (v${version})`,
     artifact: (id, version) => `Artifact: ${id} (v${version})`,
+    authored: (digest) => `Written in the Configurator (${digest})`,
     skills: "Skills",
     servers: "MCP servers",
     license: "License",
@@ -64,6 +66,7 @@ export const pluginCopy = localized<{
     source: "取得元",
     marketplace: (id, version) => `Marketplace: ${id}（v${version}）`,
     artifact: (id, version) => `成果物: ${id}（v${version}）`,
+    authored: (digest) => `Configurator で作成（${digest}）`,
     skills: "スキル",
     servers: "MCP サーバー",
     license: "ライセンス",

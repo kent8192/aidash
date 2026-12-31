@@ -6,6 +6,7 @@ export const registryCopy = localized<{
   signIns: string;
   about: Record<RegistryKind, string>;
   shared: string;
+  /** Of no External Agent, where the server can run none. */
   sharedBody: (externalAgents: string) => string;
   /** Between names of a list. */
   separator: string;
@@ -56,7 +57,7 @@ export const registryCopy = localized<{
     },
     shared: "All usage in this Shared Tenant bills to Tenant Connections",
     sharedBody: (externalAgents) =>
-      `API keys and gateways registered here power both internal Models and External Agents (${externalAgents}). Personal ChatGPT Plan connections and individual OAuth profiles are never used as fallbacks in a Shared Tenant.`,
+      `API keys and gateways registered here power ${externalAgents ? `both internal Models and External Agents (${externalAgents})` : "internal Models"}. Personal ChatGPT Plan connections and individual OAuth profiles are never used as fallbacks in a Shared Tenant.`,
     separator: ", ",
     membersOnly:
       "Only Tenant Owners and Administrators can modify the Registry. Members can use all enabled items and run Script tools.",
@@ -115,7 +116,7 @@ export const registryCopy = localized<{
     },
     shared: "この共有テナントの実行はすべてテナント接続で課金されます",
     sharedBody: (externalAgents) =>
-      `内部モデルおよび外部エージェント（${externalAgents}）は、ここに登録された API キーやゲートウェイを使用します。共有テナントでは、利用可能な接続がない場合でも個人の ChatGPT Plan や個人サインインへフォールバックすることはありません。`,
+      `内部モデル${externalAgents && `および外部エージェント（${externalAgents}）`}は、ここに登録された API キーやゲートウェイを使用します。共有テナントでは、利用可能な接続がない場合でも個人の ChatGPT Plan や個人サインインへフォールバックすることはありません。`,
     separator: "・",
     membersOnly:
       "レジストリの編集はテナントオーナーと管理者のみ可能です。メンバーは有効化された項目の利用とスクリプトツールの実行を行えます。",

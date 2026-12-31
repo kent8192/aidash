@@ -86,13 +86,13 @@ const text = localized<{
 const DEFAULT_LENGTH_MS = 30 * 86_400_000;
 
 /** Allows one recurring external action of a Duty until a date. */
-export function ConsentDialog({
+export const ConsentDialog = ({
   duty,
   close,
 }: {
   duty: Duty;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const connections = useQuery(queries.connections(workspace.id));
@@ -110,9 +110,9 @@ export function ConsentDialog({
       </Loaded>
     </Modal>
   );
-}
+};
 
-function ConsentForm({
+const ConsentForm = ({
   duty,
   connections,
   close,
@@ -120,7 +120,7 @@ function ConsentForm({
   duty: Duty;
   connections: Connection[];
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();
@@ -229,4 +229,4 @@ function ConsentForm({
       />
     </form>
   );
-}
+};

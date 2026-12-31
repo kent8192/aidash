@@ -1,6 +1,12 @@
 import { Sentences } from "../components/patterns";
-import { Link } from "@tanstack/react-router";
-import { ArrowDown, Check, ChevronDown, History, Plus } from "lucide-react";
+import {
+  ArrowDown,
+  Bot,
+  Check,
+  ChevronDown,
+  History,
+  Plus,
+} from "lucide-react";
 import {
   useEffect,
   useLayoutEffect,
@@ -9,16 +15,15 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { engineKindOf } from "../agents/engine";
-import { EngineMark } from "../agents/engine-mark";
+import type { ConfiguratorEngine } from "../api/types";
 import { Loaded } from "../components/form";
 import { Button } from "../components/ui/button";
-import { NativeSelect } from "../components/ui/native-select";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "../components/ui/popover";
+import { ProviderMark } from "../connections/provider-mark";
 import { formatRelative } from "../format";
 import { useTenantPeople } from "../people";
 import { menuItem } from "../shell/styles";
@@ -28,7 +33,7 @@ import { useNow } from "../use-now";
 import { BootstrapCard } from "./bootstrap-card";
 import { Composer } from "./composer";
 import { configuratorCopy } from "./copy";
-import { engineKey, orderSessions } from "./model";
+import { orderSessions, vendorOf } from "./model";
 import { Transcript } from "./transcript";
 import {
   NEW,
@@ -40,7 +45,7 @@ import {
  * The Tenant Configurator: one stream of what was asked, what was done and
  * what only a person can do.
  */
-export function Configurator({
+export const Configurator = ({
   input,
   wanted,
   open,
@@ -53,9 +58,8 @@ export function Configurator({
   open: (session: string) => void;
   title: ReactNode;
   actions: ReactNode;
-}) {
+}) => {
   const copy = useCopy(configuratorCopy);
-  const { tenant } = useTenant();
   const state = useConfiguratorSession(wanted, open);
   const { status, sessions, session, detail, messages, live, ready, since } =
     state;
@@ -76,7 +80,7 @@ export function Configurator({
     wasReady.current = ready;
   }, [ready, status.data, input]);
 
-  const setUp = status.data?.bootstrap_required === true;
+  const setUp = status.data !== undefined && !ready;
   const cardInStream = messages.some(({ action_cards }) =>
     action_cards.some(({ kind }) => kind === "bootstrap_connection"),
   );
@@ -95,7 +99,7 @@ export function Configurator({
         </div>
         <div className="-ml-2 flex min-w-0 flex-wrap items-center justify-between gap-2">
           <SessionMenu state={state} />
-          <EnginePicker state={state} />
+          {state.engine && <EngineLabel engine={state.engine} />}
         </div>
       </header>
       <div className="relative flex min-h-0 flex-1 flex-col">
@@ -163,30 +167,14 @@ export function Configurator({
           change={state.setDraft}
           send={() => send(state.draft)}
           disabled={!ready || since !== null}
-          notice={
-            status.data && !ready ? (
-              <>
-                {copy.notReady}{" "}
-                {!setUp && (
-                  <Link
-                    to="/t/$tenant/registry"
-                    params={{ tenant: tenant.id }}
-                    search={{ kind: "connections" }}
-                    className="text-brand underline underline-offset-2"
-                  >
-                    {copy.toConnections}
-                  </Link>
-                )}
-              </>
-            ) : undefined
-          }
+          notice={setUp ? copy.notReady : undefined}
         />
       </div>
     </>
   );
-}
+};
 
-function Welcome({ choose }: { choose: (prompt: string) => void }) {
+const Welcome = ({ choose }: { choose: (prompt: string) => void }) => {
   const copy = useCopy(configuratorCopy);
   const { tenant } = useTenant();
   return (
@@ -220,13 +208,13 @@ function Welcome({ choose }: { choose: (prompt: string) => void }) {
       </ul>
     </div>
   );
-}
+};
 
-function SessionMenu({
+const SessionMenu = ({
   state: { sessions, session, detail, choose },
 }: {
   state: ConfiguratorSessionState;
-}) {
+}) => {
   const copy = useCopy(configuratorCopy);
   const { locale } = useI18n();
   const { identity } = useTenant();
@@ -294,55 +282,30 @@ function SessionMenu({
       </PopoverContent>
     </Popover>
   );
-}
+};
 
-/** What the Configurator itself runs on, from the next prompt on. */
-function EnginePicker({
-  state: { status, engine, pickEngine },
+/** The model that answers, and who pays for it. Aidash chooses both. */
+const EngineLabel = ({
+  engine: { label, payer },
 }: {
-  state: ConfiguratorSessionState;
-}) {
+  engine: ConfiguratorEngine;
+}) => {
   const copy = useCopy(configuratorCopy);
-  const options = status.data?.available_engines ?? [];
-  if (!engine) return null;
-  const group = (label: string, internal: boolean) => {
-    const entries = options.filter(
-      (option) => (option.engine.kind === "internal_model") === internal,
-    );
-    return (
-      entries.length > 0 && (
-        <optgroup label={label}>
-          {entries.map((option) => (
-            <option
-              key={engineKey(option.engine)}
-              value={engineKey(option.engine)}
-            >
-              {option.label}
-            </option>
-          ))}
-        </optgroup>
-      )
-    );
-  };
+  const vendor = vendorOf(payer);
   return (
-    <span className="flex min-w-0 items-center gap-2">
-      <EngineMark kind={engineKindOf(engine.engine)} className="size-3.5" />
-      <NativeSelect
-        aria-label={copy.engine}
-        value={engineKey(engine.engine)}
-        wrapperClassName="w-auto max-w-44"
-        className="h-7 truncate text-xs"
-        onChange={(event) =>
-          pickEngine(
-            options.find(
-              (option) => engineKey(option.engine) === event.target.value,
-            )?.engine,
-          )
-        }
-      >
-        {group(copy.internalModels, true)}
-        {group(copy.externalAgents, false)}
-      </NativeSelect>
+    <span
+      role="group"
+      aria-label={copy.engine}
+      className="flex min-w-0 items-center gap-1.5 px-2 text-xs text-muted-foreground"
+    >
+      {vendor ? (
+        <ProviderMark provider={vendor} className="size-3.5" />
+      ) : (
+        <Bot aria-hidden className="size-3.5 shrink-0" />
+      )}
+      <span className="min-w-0 truncate">
+        {label} <span className="text-faint">· {copy.payers[payer]}</span>
+      </span>
     </span>
   );
-}
+};

@@ -330,6 +330,15 @@ pub(super) async fn respond(
 	let by = actor
 		.run
 		.map_or(Principal::Person(actor.person), Principal::Run);
+	if req.method == "GET" {
+		return store
+			.look(outside, ws, async |tx, now| {
+				let (state, meta) = crate::store::load_unlocked(tx, ws).await?;
+				admit(&state, actor, path, req, now)?;
+				show(&state, &meta.resources, path)
+			})
+			.await;
+	}
 	store
 		.workspace_tx(outside, ws, async |tx| {
 			let now = crate::lock_workspace(tx, ws).await?;
@@ -337,12 +346,22 @@ pub(super) async fn respond(
 			let before = state.clone();
 			admit(&state, actor, path, req, now)?;
 			let value = handle(&mut state, &mut meta.resources, actor, by, path, req, now)?;
-			if req.method != "GET" {
-				Box::pin(crate::store::save(tx, &before, &state, meta, now)).await?;
-			}
+			Box::pin(crate::store::save(tx, &before, &state, meta, now)).await?;
 			Ok(value)
 		})
 		.await
+}
+
+fn show(state: &WorkspaceState, meta: &Metadata, path: &[&str]) -> Result<Value> {
+	let ["duties"] = path else {
+		return Err(Error::NotFound("Duty endpoint".into()));
+	};
+	let duties = state.duties.duties.keys();
+	Ok(Value::Array(
+		duties
+			.map(|id| view(state, meta, *id))
+			.collect::<Result<_>>()?,
+	))
 }
 
 fn handle(
@@ -355,14 +374,6 @@ fn handle(
 	now: Time,
 ) -> Result<Value> {
 	match (req.method.as_str(), path) {
-		("GET", ["duties"]) => Ok(Value::Array(
-			state
-				.duties
-				.duties
-				.keys()
-				.map(|id| view(state, meta, *id))
-				.collect::<Result<_>>()?,
-		)),
 		("POST", ["duties"]) => {
 			let new = Reviewed::read(req.json()?)?;
 			let id = state.draft_duty(by, new.definition, now)?;

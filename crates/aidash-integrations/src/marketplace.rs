@@ -261,6 +261,11 @@ impl Sources {
 			PluginSource::Artifact { .. } => {
 				return Err(Error::Invalid("an Artifact is not a public package".into()));
 			}
+			PluginSource::Authored { .. } => {
+				return Err(Error::Invalid(
+					"only the Tenant Configurator writes a Plugin".into(),
+				));
+			}
 		};
 		agent_plugin::load(&files).map_err(aidash_domain::Error::from)?;
 		Ok(files)

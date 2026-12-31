@@ -4,11 +4,11 @@ import { cn } from "../lib/utils";
 import { Input } from "./ui/input";
 
 /** A search box named by its placeholder. */
-export function SearchInput({
+export const SearchInput = ({
   label,
   className,
   ...props
-}: Omit<ComponentProps<typeof Input>, "type"> & { label: string }) {
+}: Omit<ComponentProps<typeof Input>, "type"> & { label: string }) => {
   return (
     <span className={cn("relative block min-w-0", className)}>
       <Search
@@ -24,4 +24,4 @@ export function SearchInput({
       />
     </span>
   );
-}
+};

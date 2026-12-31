@@ -6,13 +6,13 @@ import { workspaceCopy } from "./copy";
 import { useWorkspaceExit } from "./use-exit";
 
 /** Deletes a Workspace once an administrator typed out its name. */
-export function DeleteWorkspaceDialog({
+export const DeleteWorkspaceDialog = ({
   workspace,
   close,
 }: {
   workspace: { id: string; label: string };
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(workspaceCopy);
   const exit = useWorkspaceExit();
   const remove = useMutation({
@@ -35,4 +35,4 @@ export function DeleteWorkspaceDialog({
       <p>{copy.deleteBody}</p>
     </ConfirmDialog>
   );
-}
+};

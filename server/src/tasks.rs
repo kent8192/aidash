@@ -34,7 +34,7 @@ mod monitoring;
 mod runs;
 mod timeline;
 pub(crate) use approvals::ReceiptKeys;
-pub(crate) use artifacts::{content, listed, public, publish, read};
+pub(crate) use artifacts::{listed, public, publish, read, read_version};
 pub(crate) use timeline::steps;
 
 #[cfg(test)]

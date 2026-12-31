@@ -97,8 +97,11 @@ impl ChatgptAuthorization {
 			.await
 			.cloned()
 	}
-	async fn token_request(&self, form: &[(&str, &str)]) -> Result<TokenReply> {
-		let discovery = self.discovery().await?;
+	async fn token_request(
+		&self,
+		form: &[(&str, &str)],
+	) -> std::result::Result<TokenReply, NoReply> {
+		let discovery = self.discovery().await.map_err(NoReply::NotSent)?;
 		let response = self
 			.client
 			.post(&discovery.token_endpoint)
@@ -106,14 +109,24 @@ impl ChatgptAuthorization {
 			.form(form)
 			.send()
 			.await
-			.map_err(|_| unavailable())?;
+			.map_err(|error| {
+				// DNS, TCP or TLS failed: no byte of the form left this host.
+				if error.is_connect() {
+					NoReply::NotSent(unavailable())
+				} else {
+					NoReply::Lost(unavailable())
+				}
+			})?;
 		let status = response.status().as_u16();
 		let body = crate::response::bytes(response, MAX_TOKEN_RESPONSE_BYTES)
 			.await
-			.map_err(|_| unavailable())?;
+			.map_err(|_| NoReply::Lost(unavailable()))?;
 		if (200..300).contains(&status) {
-			let tokens: Tokens = serde_json::from_slice(&body).map_err(|_| unavailable())?;
-			return Ok(TokenReply::Issued(tokens.into_issued()?));
+			let tokens: Tokens =
+				serde_json::from_slice(&body).map_err(|_| NoReply::Lost(unavailable()))?;
+			return Ok(TokenReply::Issued(
+				tokens.into_issued().map_err(NoReply::Lost)?,
+			));
 		}
 		let code = serde_json::from_slice::<OAuthError>(&body)
 			.ok()
@@ -122,6 +135,28 @@ impl ChatgptAuthorization {
 	}
 }
 
+/// Why the token endpoint gave no usable reply.
+enum NoReply {
+	/// The request never left this host, so its grant is unspent.
+	NotSent(Error),
+	/// The provider may have acted on the request.
+	Lost(Error),
+}
+impl From<NoReply> for Error {
+	fn from(reply: NoReply) -> Self {
+		match reply {
+			NoReply::NotSent(error) | NoReply::Lost(error) => error,
+		}
+	}
+}
+impl From<NoReply> for RefreshFailure {
+	fn from(reply: NoReply) -> Self {
+		match reply {
+			NoReply::NotSent(error) => Self::Unavailable(error),
+			NoReply::Lost(error) => Self::Ambiguous(error),
+		}
+	}
+}
 enum TokenReply {
 	Issued(Issued),
 	Rejected { status: u16, code: Option<String> },
@@ -276,11 +311,6 @@ impl Authorization for ChatgptAuthorization {
 		client_id: &str,
 		refresh_token: &SecretString,
 	) -> std::result::Result<Issued, RefreshFailure> {
-		// Discovery fails before the refresh request is dispatched. Once the
-		// request starts, a lost or malformed reply may hide a rotated grant.
-		self.discovery()
-			.await
-			.map_err(RefreshFailure::Unavailable)?;
 		// Omitting `scope` keeps the grant.
 		let reply = self
 			.token_request(&[
@@ -289,8 +319,7 @@ impl Authorization for ChatgptAuthorization {
 				("refresh_token", refresh_token.expose_secret()),
 				("resource", domain::RESOURCE),
 			])
-			.await
-			.map_err(RefreshFailure::Ambiguous)?;
+			.await?;
 		match reply {
 			TokenReply::Issued(issued) => Ok(issued),
 			TokenReply::Rejected {
@@ -317,6 +346,10 @@ impl Authorization for ChatgptAuthorization {
 					)
 				) =>
 			{
+				Err(RefreshFailure::Unavailable(unavailable()))
+			}
+			// A rate limit refuses the request before it consumes the grant.
+			TokenReply::Rejected { status: 429, .. } => {
 				Err(RefreshFailure::Unavailable(unavailable()))
 			}
 			// Unknown/empty error codes and proxy/server failures cannot establish

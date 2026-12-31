@@ -34,13 +34,13 @@ const ALLOWED = {
   ],
 };
 
-function hasControl(value) {
+const hasControl = (value) => {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
     if (code <= 0x1f || code === 0x7f) return true;
   }
   return false;
-}
+};
 
 const challengeFile = process.env.AIDASH_ACP_AUTH_CHALLENGE_FILE;
 const harness = process.env.AIDASH_ACP_AUTH_HARNESS;

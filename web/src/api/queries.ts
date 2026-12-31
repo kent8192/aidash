@@ -17,26 +17,34 @@ export const tenantKey = (tenant: string) => ["tenant", tenant] as const;
 /** Everything read inside one Workspace sits under this key. */
 export const workspaceKey = (ws: string) => ["workspace", ws] as const;
 /**
- * Drops what was read in every other Tenant and Workspace: nothing of one
- * place lingers once another one is open. A read that a part of the screen
- * still shows, such as one Workspace's spending, stays until that part goes.
+ * Drops what was read in every other Tenant and in every Workspace outside
+ * `tenantWorkspaces`, so nothing of one Tenant lingers once another one is
+ * open, while moving within a Tenant shows at once what was read before. A read
+ * that a part of the screen still shows stays until that part goes.
  */
-export function keepOnly(
+export const keepOnly = (
   client: QueryClient,
-  open: { tenant: string; workspace: string | null },
-): void {
+  open: {
+    tenant: string;
+    workspace: string | null;
+    /** The Workspaces of the Tenant that this person can see. */
+    tenantWorkspaces?: ReadonlySet<string>;
+  },
+): void => {
   client.removeQueries({
     type: "inactive",
     predicate: ({ queryKey: [scope, id] }) =>
       (scope === "tenant" && id !== open.tenant) ||
-      (scope === "workspace" && id !== open.workspace),
+      (scope === "workspace" &&
+        id !== open.workspace &&
+        !open.tenantWorkspaces?.has(String(id))),
   });
-}
+};
 /** Asking again cannot turn a refusal into an answer. */
-export function retryRead(failures: number, error: Error): boolean {
+export const retryRead = (failures: number, error: Error): boolean => {
   const status = statusOf(error);
   return failures < 1 && (status === null || status >= 500);
-}
+};
 
 export type RegistryKind =
   | "connections"
@@ -49,17 +57,17 @@ export type RegistryKind =
  * Reads the changed parts of a Registry again, also where a Workspace shows
  * what it can use of them.
  */
-export function refreshRegistry(
+export const refreshRegistry = (
   client: QueryClient,
   tenant: string,
   ...kinds: RegistryKind[]
-): Promise<void> {
+): Promise<void> => {
   return client.invalidateQueries({
     predicate: ({ queryKey: [scope, id, kind] }) =>
       kinds.some((changed) => changed === kind) &&
       (scope === "workspace" || (scope === "tenant" && id === tenant)),
   });
-}
+};
 
 /** The Task itself and everything read about it. */
 export const taskKey = (ws: string, task: string) =>

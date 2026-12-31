@@ -21,13 +21,13 @@ export const inlineFormClass =
   "flex min-w-0 flex-wrap items-end gap-2 max-sm:[&>*]:w-full";
 
 /** Sentences in a row, which only some languages put a space between. */
-export function Sentences({ of }: { of: string[] }) {
+export const Sentences = ({ of }: { of: string[] }) => {
   const { locale } = useI18n();
   return of.join(locale === "ja-JP" ? "" : " ");
-}
+};
 
 /** Secondary explanatory copy under a field, section or list. Pass `role="status"` when it reflects live state. */
-export function Hint({ className, ...props }: ComponentProps<"p">) {
+export const Hint = ({ className, ...props }: ComponentProps<"p">) => {
   return (
     <p
       className={cn(
@@ -37,7 +37,7 @@ export function Hint({ className, ...props }: ComponentProps<"p">) {
       {...props}
     />
   );
-}
+};
 
 const noticeTone = {
   info: "border-border bg-raised text-muted-foreground",
@@ -45,12 +45,12 @@ const noticeTone = {
 } as const;
 
 /** Inline informational or cautionary message. */
-export function Notice({
+export const Notice = ({
   tone = "info",
   className,
   children,
   ...props
-}: ComponentProps<"div"> & { tone?: keyof typeof noticeTone }) {
+}: ComponentProps<"div"> & { tone?: keyof typeof noticeTone }) => {
   const Icon = tone === "warning" ? TriangleAlert : Info;
   return (
     <div
@@ -65,10 +65,10 @@ export function Notice({
       <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">{children}</div>
     </div>
   );
-}
+};
 
 /** Inline error box; the message is the `role="alert"` region and the optional retry action sits beside it. */
-export function Alert({
+export const Alert = ({
   retry,
   retryLabel,
   retryDisabled,
@@ -80,7 +80,7 @@ export function Alert({
   /** Defaults to the shared "retry" copy. */
   retryLabel?: string;
   retryDisabled?: boolean;
-}) {
+}) => {
   const { t } = useI18n();
   return (
     <div
@@ -110,32 +110,32 @@ export function Alert({
       )}
     </div>
   );
-}
+};
 
 /** Live loading line (`role="status"`); defaults to the shared loading copy. */
-export function Loading({
+export const Loading = ({
   children,
   className,
 }: {
   children?: ReactNode;
   className?: string;
-}) {
+}) => {
   const { t } = useI18n();
   return (
     <p role="status" className={cn("py-2 text-xs text-faint", className)}>
       {children ?? t("loading")}
     </p>
   );
-}
+};
 
 /** Checkbox with its label text; the label wraps the control so the accessible name is the text. */
-export function Check({
+export const Check = ({
   children,
   className,
   ...input
 }: Omit<ComponentProps<"input">, "type" | "children"> & {
   children: ReactNode;
-}) {
+}) => {
   return (
     <label
       className={cn(
@@ -151,10 +151,10 @@ export function Check({
       <span className="min-w-0 [overflow-wrap:anywhere]">{children}</span>
     </label>
   );
-}
+};
 
 /** Fieldset grouped by a hairline (section) or a left rule (nested item). */
-export function Group({
+export const Group = ({
   legend,
   nested = false,
   className,
@@ -164,7 +164,7 @@ export function Group({
   legend: ReactNode;
   nested?: boolean;
   children: ReactNode;
-}) {
+}) => {
   return (
     <fieldset
       className={cn(
@@ -189,10 +189,10 @@ export function Group({
       {children}
     </fieldset>
   );
-}
+};
 
 /** Collapsible block on native details/summary: quiet summary row, content tied to it by a hairline. */
-export function Disclosure({
+export const Disclosure = ({
   summary,
   className,
   children,
@@ -200,7 +200,7 @@ export function Disclosure({
 }: Omit<ComponentProps<"details">, "children"> & {
   summary: ReactNode;
   children: ReactNode;
-}) {
+}) => {
   return (
     <details className={cn("group/disclosure min-w-0", className)} {...props}>
       <summary className="flex min-h-7 w-fit max-w-full cursor-pointer list-none items-center gap-1.5 py-1 text-xs font-medium text-muted-foreground transition-colors duration-150 select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
@@ -215,10 +215,10 @@ export function Disclosure({
       </div>
     </details>
   );
-}
+};
 
 /** Monospace preformatted text block. */
-export function Pre({ className, ...props }: ComponentProps<"pre">) {
+export const Pre = ({ className, ...props }: ComponentProps<"pre">) => {
   return (
     <pre
       className={cn(
@@ -228,7 +228,7 @@ export function Pre({ className, ...props }: ComponentProps<"pre">) {
       {...props}
     />
   );
-}
+};
 
 export type Fact = readonly [
   label: ReactNode,
@@ -237,13 +237,13 @@ export type Fact = readonly [
 ];
 
 /** Label/value pairs: two aligned columns, stacked on phones. */
-export function Facts({
+export const Facts = ({
   items,
   className,
 }: {
   items: readonly Fact[];
   className?: string;
-}) {
+}) => {
   return (
     <dl
       className={cn(
@@ -266,7 +266,7 @@ export function Facts({
       ))}
     </dl>
   );
-}
+};
 
 /** Status dot fill per semantic tone. */
 export const dotTone: Record<StatusTone, string> = {
@@ -277,23 +277,23 @@ export const dotTone: Record<StatusTone, string> = {
   neutral: "bg-faint",
 };
 
-export function Dot({
+export const Dot = ({
   tone,
   className,
 }: {
   tone: StatusTone;
   className?: string;
-}) {
+}) => {
   return (
     <span
       aria-hidden
       className={cn("size-1.5 shrink-0 rounded-full", dotTone[tone], className)}
     />
   );
-}
+};
 
 /** Tone badge with a status dot, for labels that are already localised. */
-export function StateBadge({
+export const StateBadge = ({
   tone,
   className,
   children,
@@ -301,17 +301,17 @@ export function StateBadge({
   tone: StatusTone;
   className?: string;
   children: ReactNode;
-}) {
+}) => {
   return (
     <ToneBadge tone={tone} className={className}>
       <span aria-hidden className="size-1.5 rounded-full bg-current" />
       {children}
     </ToneBadge>
   );
-}
+};
 
 /** Empty / unavailable state with a heading. */
-export function EmptyState({
+export const EmptyState = ({
   icon,
   title,
   children,
@@ -323,7 +323,7 @@ export function EmptyState({
   children?: ReactNode;
   action?: ReactNode;
   className?: string;
-}) {
+}) => {
   return (
     <div
       className={cn(
@@ -339,16 +339,16 @@ export function EmptyState({
       {action && <div className="mt-2">{action}</div>}
     </div>
   );
-}
+};
 
 /** Dense hairline list container. */
-export function RowList({
+export const RowList = ({
   children,
   className,
 }: {
   children: ReactNode;
   className?: string;
-}) {
+}) => {
   return (
     <div
       className={cn(
@@ -359,10 +359,10 @@ export function RowList({
       {children}
     </div>
   );
-}
+};
 
 /** Expandable audit/history row: summary line with a mono timestamp, record below. */
-export function HistoryRow({
+export const HistoryRow = ({
   summary,
   time,
   children,
@@ -370,7 +370,7 @@ export function HistoryRow({
   summary: ReactNode;
   time: string;
   children: ReactNode;
-}) {
+}) => {
   return (
     <details className="group/row min-w-0">
       <summary className="grid cursor-pointer list-none grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 gap-y-0.5 px-1 py-2 text-xs transition-colors duration-150 hover:bg-accent sm:grid-cols-[auto_minmax(0,1fr)_auto] [&::-webkit-details-marker]:hidden">
@@ -386,13 +386,13 @@ export function HistoryRow({
       <div className="min-w-0 pb-3 pl-6">{children}</div>
     </details>
   );
-}
+};
 
 /**
  * Management screen header row: title (optionally `/ section`), mono meta,
  * status, quiet description and actions.
  */
-export function ScreenHeader({
+export const ScreenHeader = ({
   title,
   section,
   meta,
@@ -408,7 +408,7 @@ export function ScreenHeader({
   /** Prose help shown on wide screens only. */
   description?: ReactNode;
   actions?: ReactNode;
-}) {
+}) => {
   return (
     <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b border-border px-4 py-2 md:px-6">
       <div className="flex min-w-0 flex-1 basis-64 flex-col gap-0.5 sm:flex-row sm:items-baseline sm:gap-3">
@@ -442,14 +442,14 @@ export function ScreenHeader({
       )}
     </header>
   );
-}
+};
 
 /**
  * Hairline-separated section of a form or main column; the parent grid's gap
  * sets the spacing. Not a named region: section titles often repeat a field
  * label and must not compete with it.
  */
-export function Section({
+export const Section = ({
   title,
   description,
   action,
@@ -464,7 +464,7 @@ export function Section({
   level?: 2 | 3 | 4;
   className?: string;
   children: ReactNode;
-}) {
+}) => {
   const Heading = `h${level}` as const;
   return (
     <section
@@ -489,16 +489,16 @@ export function Section({
       {children}
     </section>
   );
-}
+};
 
 /** Scrolling main column with a readable max width; children are spaced by hairline sections. */
-export function MainColumn({
+export const MainColumn = ({
   children,
   wide = false,
 }: {
   children: ReactNode;
   wide?: boolean;
-}) {
+}) => {
   return (
     <div className="min-w-0 px-4 py-5 md:px-6 lg:min-h-0 lg:overflow-y-auto">
       <div
@@ -511,10 +511,10 @@ export function MainColumn({
       </div>
     </div>
   );
-}
+};
 
 /** Named section of an inspector rail. */
-export function InspectorSection({
+export const InspectorSection = ({
   title,
   count,
   action,
@@ -529,7 +529,7 @@ export function InspectorSection({
   level?: 2 | 3;
   className?: string;
   children: ReactNode;
-}) {
+}) => {
   const id = useId();
   const Heading = level === 3 ? "h3" : "h2";
   return (
@@ -557,4 +557,4 @@ export function InspectorSection({
       {children}
     </section>
   );
-}
+};

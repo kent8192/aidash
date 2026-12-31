@@ -9,7 +9,7 @@ const { minutes, uuid } = data;
 const CALLS = 6;
 
 /** Fills the Workspace of the Shared Tenant and returns its shelf for a test to change. */
-export function crowdedTask(world: World, count = 240) {
+export const crowdedTask = (world: World, count = 240) => {
   const shelf = busyTask(world);
   const [task] = shelf.tasks;
   const { agents } = world.registries[data.sharedTenant];
@@ -98,4 +98,4 @@ export function crowdedTask(world: World, count = 240) {
     }
   }
   return shelf;
-}
+};

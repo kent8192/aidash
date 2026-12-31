@@ -3,7 +3,7 @@ import aidashIcon from "../assets/brand/aidash-app-icon.svg?no-inline";
 import { cn } from "../lib/utils";
 
 /** Centered card for sign-in, invitations and desktop connection screens. */
-export function AuthCard({
+export const AuthCard = ({
   title,
   titleId,
   action,
@@ -15,7 +15,7 @@ export function AuthCard({
   action?: ReactNode;
   className?: string;
   children: ReactNode;
-}) {
+}) => {
   return (
     <main
       aria-labelledby={titleId}
@@ -49,4 +49,4 @@ export function AuthCard({
       </div>
     </main>
   );
-}
+};

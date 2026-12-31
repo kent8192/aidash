@@ -1,6 +1,6 @@
 import type { BoardEntryKind } from "../../api/types";
 import { localized } from "../../ui";
-import type { Crowd } from "./cast";
+import type { ArtifactGroup, Crowd } from "./cast";
 import type { WireFade } from "./fading";
 import type { TaskMoment } from "./moment";
 import type { Landmark, Layer } from "./story";
@@ -72,7 +72,11 @@ export type GraphCopy = {
   allowed: string;
   refused: string;
   candidate: (number: number) => string;
-  crowd: (crowd: Exclude<Crowd["of"], "run" | "claim">) => string;
+  crowd: (crowd: Exclude<Crowd["of"], "run" | "claim" | "artifact">) => string;
+  /** A stack of Artifacts of one kind, with how many it holds. */
+  artifactCrowd: (group: ArtifactGroup, count: number) => string;
+  /** Some of their names, and how many more there are. */
+  artifactPreview: (names: string, rest: number) => string;
   busy: (busy: number, all: number) => string;
   held: (held: number) => string;
   later: string;
@@ -231,7 +235,7 @@ export const graphCopy = localized<GraphCopy>(
     revision: (revision) => `Rev ${revision}`,
     agent: "Active",
     stalled: "No recent progress",
-    between: "Between turns",
+    between: "Participating (next turn)",
     claim: { held: "Active", released: "Released", lapsed: "Expired" },
     claimLeft: (time) => `Active (${time} left)`,
     question: "Question",
@@ -247,11 +251,20 @@ export const graphCopy = localized<GraphCopy>(
       ({
         person: "Other people",
         judge: "Prior judgments",
-        artifact: "Other Artifacts",
         candidate: "Prior candidates",
         question: "Other questions",
         consent: "Other approvals",
       })[of],
+    artifactCrowd: (group, count) =>
+      ({
+        package: `Packages (${count})`,
+        doc: `Documents (${count})`,
+        code: `Code files (${count})`,
+        data: `Data files (${count})`,
+        other: `Other Artifacts (${count})`,
+      })[group],
+    artifactPreview: (names, rest) =>
+      rest > 0 ? `${names} +${rest} more` : names,
     busy: (busy, all) => `${busy}/${all} active`,
     held: (held) => `${held} held`,
     later: "Upcoming",
@@ -337,7 +350,7 @@ export const graphCopy = localized<GraphCopy>(
       runs: "参加・離脱",
     },
     layersLabel: "表示レイヤー",
-    wireFadeLabel: "無効化した線の消去",
+    wireFadeLabel: "無効になった線が消去されるまでの時間",
     wireFadeOptions: {
       immediate: "直ちに消す",
       s30: "30秒後",
@@ -360,7 +373,7 @@ export const graphCopy = localized<GraphCopy>(
     previous: "前のイベント",
     next: "次のイベント",
     speed: "再生速度",
-    ghosts: "以降のノードを予告表示",
+    ghosts: "あとで登場する項目も薄く表示",
     time: "タイムライン位置",
     elapsed: (time) => `経過 ${time}`,
     landmarks: "マイルストーンへ移動",
@@ -422,7 +435,7 @@ export const graphCopy = localized<GraphCopy>(
     revision: (revision) => `v${revision}`,
     agent: "行動中",
     stalled: "進捗停滞中",
-    between: "ターン待機中",
+    between: "参加中・次ターン待機",
     claim: { held: "ロック中", released: "解放済み", lapsed: "期限切れ" },
     claimLeft: (time) => `ロック中（残り ${time}）`,
     question: "質問",
@@ -438,14 +451,23 @@ export const graphCopy = localized<GraphCopy>(
       ({
         person: "その他のメンバー",
         judge: "過去の判定",
-        artifact: "その他の成果物",
         candidate: "過去の完了候補",
         question: "その他の質問",
         consent: "その他の承認",
       })[of],
+    artifactCrowd: (group, count) =>
+      ({
+        package: `パッケージ（${count} 件）`,
+        doc: `ドキュメント（${count} 件）`,
+        code: `コード（${count} 件）`,
+        data: `データ（${count} 件）`,
+        other: `その他の成果物（${count} 件）`,
+      })[group],
+    artifactPreview: (names, rest) =>
+      rest > 0 ? `${names} ほか${rest}件` : names,
     busy: (busy, all) => `${busy}/${all} 稼働中`,
     held: (held) => `${held} 件ロック中`,
-    later: "後続イベント",
+    later: "登場前",
     askedFor: (person) => `${person} がタスクを作成`,
     revisedGoal: (person, revision) =>
       `${person} がゴールを改訂（v${revision}）`,

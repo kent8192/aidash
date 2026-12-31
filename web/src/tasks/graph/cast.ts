@@ -3,6 +3,7 @@ import { isPending } from "./moment.ts";
 import {
   TASK,
   type Layer,
+  type ArtifactNode,
   type Story,
   type StoryEvent,
   type StoryNode,
@@ -19,20 +20,52 @@ export const RUNS_APART = 64;
 /** There is less room for claims, Artifacts and all the rest. */
 const OTHERS_APART = 24;
 
+/** So many Artifacts each stand on their own beside the stacks of the others. */
+export const ARTIFACTS_KEPT = 8;
+/** With no more than this, an Artifact alone in its kind needs no stack. */
+const ARTIFACT_FIGURES = ARTIFACTS_KEPT + 3;
+
+/** The kinds of Artifacts, in the order in which their stacks stand. */
+const artifactGroups = ["package", "doc", "code", "data", "other"] as const;
+export type ArtifactGroup = (typeof artifactGroups)[number];
+/** What the end of a name tells about its kind. */
+const endings: Record<Exclude<ArtifactGroup, "other">, readonly string[]> = {
+  package: [".tar.gz", ".tgz", ".zip", ".tar", ".whl"],
+  doc: [".md", ".txt", ".pdf", ".rst", ".adoc", ".html"],
+  code: [
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".rs",
+    ".go",
+    ".sh",
+    ".sql",
+    ".css",
+  ],
+  data: [".json", ".jsonl", ".csv", ".tsv", ".yaml", ".yml", ".toml", ".xml"],
+};
+export const artifactGroupOf = ({
+  name,
+}: Pick<ArtifactNode, "name">): ArtifactGroup => {
+  const file = name.toLowerCase();
+  return (
+    artifactGroups.find(
+      (group) =>
+        group !== "other" && endings[group].some((end) => file.endsWith(end)),
+    ) ?? "other"
+  );
+};
+
 /** What a cluster is made of. */
 export type Crowd =
   | { of: "run"; agent: string }
   /** Without a `resource` there are too many kinds to tell them apart. */
   | { of: "claim"; resource: string | null }
-  | {
-      of:
-        | "person"
-        | "judge"
-        | "artifact"
-        | "candidate"
-        | "question"
-        | "consent";
-    };
+  | { of: "artifact"; group: ArtifactGroup }
+  | { of: "person" | "judge" | "candidate" | "question" | "consent" };
 /** One thing in the picture: a single node, or a cluster of many. */
 export type Figure = {
   id: string;
@@ -61,7 +94,7 @@ export type Cast = {
 };
 
 /** Decides what is drawn on its own and what together. */
-export function castOf(story: Story): Cast {
+export const castOf = (story: Story): Cast => {
   const runs = story.nodes.filter(
     (node) => node.kind === "run" && node.run.role_kind === "participant",
   ).length;
@@ -69,22 +102,29 @@ export function castOf(story: Story): Cast {
     story.nodes.length > CROWD ||
     runs > RUNS_APART ||
     story.nodes.length - runs > OTHERS_APART;
-  const figures = crowded
-    ? gather(story, runs > RUNS_APART)
-    : story.nodes.map(alone);
+  const artifacts = story.nodes.filter((node) => node.kind === "artifact");
+  const others = story.nodes.filter((node) => node.kind !== "artifact");
+  const stacked = artifacts.length > ARTIFACTS_KEPT;
+  const figures =
+    crowded || stacked
+      ? [
+          ...(crowded ? gather(story, runs > RUNS_APART) : others.map(alone)),
+          ...stack(story, artifacts),
+        ].sort((left, right) => left.born - right.born)
+      : story.nodes.map(alone);
   const figureOf = new Map(
     figures.flatMap((figure) =>
       figure.members.map(({ id }) => [id, figure] as const),
     ),
   );
   return { figures, figureOf, links: linksOf(story.events, figureOf) };
-}
+};
 
 /** A node that is drawn by itself. */
-export function alone(node: StoryNode): Figure {
+export const alone = (node: StoryNode): Figure => {
   return { id: node.id, born: node.born, members: [node], crowd: null };
-}
-function together(crowd: Crowd, id: string, nodes: StoryNode[]): Figure[] {
+};
+const together = (crowd: Crowd, id: string, nodes: StoryNode[]): Figure[] => {
   const [first, ...rest] = nodes;
   if (!first) return [];
   if (rest.length === 0) return [alone(first)];
@@ -96,17 +136,17 @@ function together(crowd: Crowd, id: string, nodes: StoryNode[]): Figure[] {
       crowd,
     },
   ];
-}
+};
 
 /** How many of each kind stay on their own beside the cluster of the others. */
 const KEPT = 4;
 /** How many clusters of claims there is room for. */
 const CLAIM_KINDS = 2;
 
-function gather({ nodes, task }: Story, byAgent: boolean): Figure[] {
+const gather = ({ nodes, task }: Story, byAgent: boolean): Figure[] => {
   const figures: Figure[] = [];
   const rest = (
-    of: Exclude<Crowd["of"], "run" | "claim">,
+    of: Exclude<Crowd["of"], "run" | "claim" | "artifact">,
     list: StoryNode[],
     /** Whether a node matters by itself. The newest ones do in any case. */
     matters: (node: StoryNode) => boolean = () => false,
@@ -159,32 +199,63 @@ function gather({ nodes, task }: Story, byAgent: boolean): Figure[] {
       );
   rest("person", of("person"), ({ id }) => id === task.requester_identity_id);
   rest("judge", of("goal_judge"));
-  // What belongs to the newest submissions is what people look for.
-  const submitted = new Set(
-    of("candidate")
-      .slice(-2)
-      .flatMap((node) =>
-        node.kind === "candidate"
-          ? node.candidate.artifact_versions.map(
-              ({ artifact_id }) => artifact_id,
-            )
-          : [],
-      ),
-  );
-  rest("artifact", of("artifact"), ({ id }) => submitted.has(id));
   rest("candidate", of("candidate"));
   const waits = (node: StoryNode) =>
     (node.kind === "question" || node.kind === "consent") &&
     isPending(node, Infinity);
   rest("question", of("question"), waits);
   rest("consent", of("consent"), waits);
-  return figures.sort((left, right) => left.born - right.born);
-}
+  return figures;
+};
 
-function linksOf(
+/**
+ * Keeps the Artifacts that people look for on their own, and puts the others
+ * on one stack for each kind.
+ */
+const stack = (
+  { nodes, task }: Story,
+  artifacts: readonly ArtifactNode[],
+): Figure[] => {
+  const candidates = nodes.filter((node) => node.kind === "candidate");
+  const partsOf = (submissions: typeof candidates) =>
+    new Set(
+      submissions.flatMap(({ candidate }) =>
+        candidate.artifact_versions.map(({ artifact_id }) => artifact_id),
+      ),
+    );
+  const delivered = partsOf(
+    candidates.filter(({ id }) => id === task.deliverable_candidate_id),
+  );
+  const submitted = partsOf(candidates.slice(-2));
+  const weight = ({ id }: ArtifactNode) =>
+    delivered.has(id) ? 2 : Number(submitted.has(id));
+  const ranked = [...artifacts].sort(
+    (left, right) => weight(right) - weight(left) || right.born - left.born,
+  );
+  const kept = ranked.slice(0, ARTIFACTS_KEPT);
+  const kinds = group(ranked.slice(ARTIFACTS_KEPT), artifactGroupOf);
+  if (kept.length + kinds.size > ARTIFACT_FIGURES)
+    for (const [kind, nodes] of [...kinds])
+      if (kind !== "other" && nodes.length === 1) {
+        kinds.set("other", [...(kinds.get("other") ?? []), ...nodes]);
+        kinds.delete(kind);
+      }
+  return [
+    ...kept.map(alone),
+    ...artifactGroups.flatMap((kind) =>
+      together(
+        { of: "artifact", group: kind },
+        `artifact:${kind}`,
+        kinds.get(kind) ?? [],
+      ),
+    ),
+  ];
+};
+
+const linksOf = (
   events: StoryEvent[],
   figureOf: ReadonlyMap<string, Figure>,
-): Link[] {
+): Link[] => {
   const links = new Map<string, Link>();
   const between = new Map<string, number>();
   for (const event of events) {
@@ -213,9 +284,9 @@ function linksOf(
     link.times.push(event.at);
   }
   return [...links.values()];
-}
+};
 
 /** The last thing that passed along a link by then. */
-export function lastOn(link: Link, at: number): StoryEvent | undefined {
+export const lastOn = (link: Link, at: number): StoryEvent | undefined => {
   return link.events[bisectRight(link.times, at) - 1];
-}
+};

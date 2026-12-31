@@ -5,7 +5,7 @@ import { useTenant } from "../tenants/context";
 import { startingWorkspace } from "./model";
 
 /** Goes on to another Workspace from one this person cannot open any more. */
-export function useWorkspaceExit(): (workspace: string) => Promise<void> {
+export const useWorkspaceExit = (): ((workspace: string) => Promise<void>) => {
   const { tenant, workspaces } = useTenant();
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -26,4 +26,4 @@ export function useWorkspaceExit(): (workspace: string) => Promise<void> {
       known?.filter(({ id }) => id !== workspace),
     );
   };
-}
+};

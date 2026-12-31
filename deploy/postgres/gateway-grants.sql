@@ -5,12 +5,12 @@ DECLARE
   g record;
   -- Tables that the shared DML roles do not reach: the global ones, which no row policy
   -- protects, those that decide who may read what (ADR 0285), and the Configurator's
-  -- sessions, which no Agent of a Workspace may read (ADR 0292). A runtime role other
+  -- sessions and models, which no Agent of a Workspace may read (ADR 0292). A runtime role other
   -- than the server has only what is granted explicitly below.
   private CONSTANT text[] := ARRAY[
     'identities', 'oidc_exchanges', 'credential_store_keys',
     'tenants', 'tenant_members', 'tenant_invitations', 'workspaces', 'workspace_members',
-    'configurator_sessions', 'configurator_messages'
+    'configurator_sessions', 'configurator_messages', 'configurator_models'
   ];
 BEGIN
   FOR g IN SELECT rel FROM unnest(private) AS t(rel)

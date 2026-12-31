@@ -22,6 +22,7 @@ use std::sync::Arc;
 mod cache;
 pub mod cache_salt;
 pub use cache_salt::{CacheSaltKey, CacheSaltKeys};
+mod direct;
 mod issuer;
 pub use issuer::CapabilityIssuer;
 pub(crate) mod provider_activity;
@@ -73,6 +74,34 @@ pub fn run_subject(context: &Context) -> Result<aidash_capability::RunSubject> {
 	})
 }
 
+/// The broker authenticates this exact answer of the Tenant Configurator and asks whether it is
+/// still under way.
+pub fn turn_subject(context: &Context) -> Result<aidash_capability::TurnSubject> {
+	let refused = || Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope);
+	let turn = context.turn.ok_or_else(refused)?;
+	let call = context
+		.inference
+		.as_ref()
+		.and_then(|scope| scope.call)
+		.ok_or_else(refused)?;
+	if context.workspace_id.is_some()
+		|| context.run.is_some()
+		|| context.maintenance.is_some()
+		|| context.tenant_id.get().is_nil()
+		|| turn.session.is_nil()
+		|| turn.message.is_nil()
+		|| call.is_nil()
+	{
+		return Err(refused());
+	}
+	Ok(aidash_capability::TurnSubject {
+		tenant_id: context.tenant_id,
+		session: turn.session,
+		turn: turn.message,
+		call,
+	})
+}
+
 /// Bind a Worker reservation to its lease and admitted model. No operation
 /// can be minted until the transport sets the exact request bounds.
 pub fn run_context(
@@ -88,6 +117,7 @@ pub fn run_context(
 		workspace_id: Some(run.workspace_id),
 		run: Some(run),
 		maintenance: None,
+		turn: None,
 		provider_credential_id: credential_id,
 		data_protection,
 		inference: Some(Inference {
@@ -108,8 +138,14 @@ pub fn run_context(
 /// reservation with a newly generated ID.
 fn scoped_context(base: &Context, mut scope: Inference) -> Result<Context> {
 	let mut context = base.clone();
-	if base.run.is_some() {
-		let subject = run_subject(base)?;
+	let call = if base.run.is_some() {
+		Some(run_subject(base)?.call)
+	} else if base.turn.is_some() {
+		Some(turn_subject(base)?.call)
+	} else {
+		None
+	};
+	if call.is_some() {
 		if base
 			.inference
 			.as_ref()
@@ -119,7 +155,7 @@ fn scoped_context(base: &Context, mut scope: Inference) -> Result<Context> {
 				aidash_domain::ForbiddenReason::WrongScope,
 			));
 		}
-		scope.call = Some(subject.call);
+		scope.call = call;
 	}
 	context.inference = Some(scope);
 	Ok(context)
@@ -567,6 +603,19 @@ pub fn salted_provider_with_media(
 		config.provider_credential.as_deref(),
 		config.plan_connection.as_deref(),
 	)?;
+	if let Some(provider) = config.direct_provider() {
+		config.validate_direct_usage()?;
+		config.request_timeout()?;
+		config.stream_stall_timeout()?;
+		return Ok(Arc::new(direct::DirectProvider {
+			clients,
+			config,
+			provider,
+			access,
+			context,
+			cache_salt,
+		}));
+	}
 	match config.provider.as_str() {
 		// A Keyless endpoint speaks Chat Completions on the same adapter;
 		// `request_body` leaves out what only OpenRouter understands (#1169).
@@ -1284,7 +1333,10 @@ fn context_overflow(body: &Value) -> bool {
 	if openrouter_error_type(body) == Some("context_length_exceeded") {
 		return true;
 	}
-	const PATTERNS: [&str; 5] = [
+	const PATTERNS: [&str; 7] = [
+		// Anthropic and Google, when their own APIs are called.
+		"exceed context limit",
+		"exceeds the maximum number of tokens allowed",
 		"maximum context length",
 		"context_length_exceeded",
 		"context length exceeded",

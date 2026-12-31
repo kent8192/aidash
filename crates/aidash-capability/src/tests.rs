@@ -27,7 +27,7 @@ fn claims() -> Claims {
 		jti: Uuid::new_v4(),
 		kid: "kms/versions/1".into(),
 		tenant_id: TENANT,
-		workspace_id: Uuid::from_u128(10),
+		workspace_id: Some(Uuid::from_u128(10)),
 		provider: "openrouter".into(),
 		credential: Uuid::new_v4(),
 		version: "1".into(),
@@ -93,7 +93,7 @@ async fn verifies_and_rejects_each_claim_failure() {
 	] {
 		let mut value = claims();
 		match change {
-			0 => value.workspace_id = Uuid::nil(),
+			0 => value.workspace_id = Some(Uuid::nil()),
 			1 => value.credential = Uuid::nil(),
 			2 => value.ops.clear(),
 			3 => value.model = "author/../model".into(),
@@ -291,7 +291,7 @@ async fn script_tool_subject_round_trips_only_single_question_or_discovery_scope
 		let mut value = claims();
 		value.sub = subject.clone();
 		match change {
-			0 => value.workspace_id = Uuid::from_u128(11),
+			0 => value.workspace_id = Some(Uuid::from_u128(11)),
 			1 => value.provider_tools.push(ProviderTool {
 				tool_type: "openrouter:web_search".into(),
 				parameters_digest: format!("sha256:{}", "0".repeat(64)),
@@ -330,7 +330,7 @@ async fn maintenance_subject_records_purpose_separately_from_operation() {
 		let mut value = claims();
 		value.sub = TokenSubject::Maintenance {
 			maintenance: purpose,
-			workspace_id: value.workspace_id,
+			workspace_id: Uuid::from_u128(10),
 		};
 		value.ops = vec![Operation::Embeddings];
 		let token = mint(&value, &signer).await.unwrap();
@@ -532,11 +532,202 @@ async fn provider_tools_authority_is_bound_to_one_run_inference_operation() {
 	value.ops = vec![Operation::Chat];
 	value.sub = TokenSubject::Maintenance {
 		maintenance: Maintenance::ScriptTool,
-		workspace_id: value.workspace_id,
+		workspace_id: Uuid::from_u128(10),
 	};
 	let token = mint(&value, &signer).await.unwrap();
 	assert!(
 		keys.verify(token.expose_secret(), "worker", "environment", 100)
 			.is_err()
 	);
+}
+
+fn turn_subject() -> TurnSubject {
+	TurnSubject {
+		tenant_id: TENANT,
+		session: Uuid::from_u128(20),
+		turn: Uuid::from_u128(21),
+		call: Uuid::from_u128(22),
+	}
+}
+
+/// What the server signs for an answer of the Tenant Configurator.
+fn turn_claims() -> Claims {
+	Claims {
+		iss: "server".into(),
+		workspace_id: None,
+		sub: TokenSubject::Configurator(turn_subject()),
+		cache_breakpoints: true,
+		..claims()
+	}
+}
+
+#[tokio::test]
+async fn the_configurator_asks_in_no_workspace_and_one_bounded_question_at_a_time() {
+	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
+	let mut keys = PublicKeys::default();
+	keys.insert(signer.kid().into(), signer.public_key());
+	let mut discovery = turn_claims();
+	discovery.ops = vec![Operation::Discovery];
+	discovery.max_output_tokens = Some(1);
+	for value in [turn_claims(), discovery] {
+		assert!(
+			serde_json::to_value(&value)
+				.unwrap()
+				.get("workspace_id")
+				.is_none()
+		);
+		let token = mint(&value, &signer).await.unwrap();
+		let verified = keys
+			.verify_configurator(token.expose_secret(), "server", "environment", 100)
+			.unwrap();
+		assert_eq!(verified.sub, value.sub);
+		assert_eq!(verified.workspace_id, None);
+	}
+	type Change = fn(&mut Claims);
+	let of = |subject| TokenSubject::Configurator(subject);
+	let subjects = [
+		(
+			TurnSubject {
+				tenant_id: Uuid::new_v4().into(),
+				..turn_subject()
+			},
+			Failure::Tenant,
+		),
+		(
+			TurnSubject {
+				session: Uuid::nil(),
+				..turn_subject()
+			},
+			Failure::ClaimViolation,
+		),
+		(
+			TurnSubject {
+				turn: Uuid::nil(),
+				..turn_subject()
+			},
+			Failure::ClaimViolation,
+		),
+		(
+			TurnSubject {
+				call: Uuid::nil(),
+				..turn_subject()
+			},
+			Failure::ClaimViolation,
+		),
+	]
+	.map(|(subject, expected)| {
+		(
+			Claims {
+				sub: of(subject),
+				..turn_claims()
+			},
+			expected,
+		)
+	});
+	let changes: [(Change, Failure); 6] = [
+		(
+			|value| value.workspace_id = Some(Uuid::from_u128(10)),
+			Failure::Workspace,
+		),
+		(
+			|value| value.ops = vec![Operation::Embeddings],
+			Failure::Operation,
+		),
+		(
+			|value| value.ops = vec![Operation::Chat, Operation::Discovery],
+			Failure::Operation,
+		),
+		(
+			|value| {
+				value.max_output_tokens = None;
+				value.output_limit = Some(OutputLimit::ModelDefault);
+			},
+			Failure::ClaimViolation,
+		),
+		(
+			|value| value.ops = vec![Operation::Discovery],
+			Failure::ClaimViolation,
+		),
+		(
+			|value| {
+				value.provider_tools = vec![ProviderTool {
+					tool_type: "openrouter:web_search".into(),
+					parameters_digest: format!("sha256:{}", "a".repeat(64)),
+					max_tool_calls: 1,
+				}];
+			},
+			Failure::ClaimViolation,
+		),
+	];
+	let changed = changes.map(|(change, expected)| {
+		let mut value = turn_claims();
+		change(&mut value);
+		(value, expected)
+	});
+	for (value, expected) in subjects.into_iter().chain(changed) {
+		let token = mint(&value, &signer).await.unwrap();
+		assert_eq!(
+			keys.verify_configurator(token.expose_secret(), "server", "environment", 100)
+				.unwrap_err(),
+			expected
+		);
+	}
+}
+
+#[tokio::test]
+async fn neither_process_can_sign_what_only_the_other_may() {
+	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
+	let mut keys = PublicKeys::default();
+	keys.insert(signer.kid().into(), signer.public_key());
+	let maintenance = Claims {
+		sub: TokenSubject::Maintenance {
+			maintenance: Maintenance::MemoryIndexing,
+			workspace_id: Uuid::from_u128(10),
+		},
+		ops: vec![Operation::Embeddings],
+		..claims()
+	};
+	for of_the_worker in [claims(), maintenance] {
+		let token = mint(&of_the_worker, &signer).await.unwrap();
+		let token = token.expose_secret();
+		assert!(keys.verify(token, "worker", "environment", 100).is_ok());
+		assert_eq!(
+			keys.verify_configurator(token, "worker", "environment", 100)
+				.unwrap_err(),
+			Failure::ClaimViolation
+		);
+	}
+	let token = mint(&turn_claims(), &signer).await.unwrap();
+	assert_eq!(
+		keys.verify(token.expose_secret(), "server", "environment", 100)
+			.unwrap_err(),
+		Failure::ClaimViolation
+	);
+	// Without a Workspace, a Run is no better.
+	let nowhere = Claims {
+		workspace_id: None,
+		..claims()
+	};
+	let token = mint(&nowhere, &signer).await.unwrap();
+	assert_eq!(
+		keys.verify(token.expose_secret(), "worker", "environment", 100)
+			.unwrap_err(),
+		Failure::Workspace
+	);
+}
+
+#[test]
+fn one_key_never_speaks_for_two_processes() {
+	let key = |seed| InMemorySigner::new("unused".into(), [seed; 32]).public_key();
+	let keys = |named: &[(&str, u8)]| {
+		let mut keys = PublicKeys::default();
+		for (kid, seed) in named {
+			keys.insert((*kid).into(), key(*seed));
+		}
+		keys
+	};
+	let worker = keys(&[("worker/1", 1), ("worker/2", 2)]);
+	assert!(worker.is_disjoint(&keys(&[("server/1", 3)])));
+	assert!(!worker.is_disjoint(&keys(&[("worker/2", 3)])));
+	assert!(!worker.is_disjoint(&keys(&[("server/1", 3), ("server/2", 2)])));
 }

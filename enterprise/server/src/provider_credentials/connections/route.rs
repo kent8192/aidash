@@ -4,7 +4,7 @@
 
 use super::*;
 use aidash_capability::workspace_secret::{Attach, SecretSubject};
-use aidash_gcp::capability::run_use::{RunCredential, RunUse};
+use aidash_gcp::capability::run_use::{CredentialUse, LentCredential, RunUse, TurnUse};
 use app::plan_connections::RefreshFailure;
 use chrono::Duration;
 
@@ -154,18 +154,24 @@ impl Managed {
 		id: ConnectionId,
 		call: SecretCall,
 	) -> app::Result<SecretRoute> {
-		match &call.subject {
-			// This also asks whether the Connection permits the Workspace of the Run.
+		let credential = LentCredential::Connection(id.get());
+		let asked = match call.subject {
 			SecretSubject::Run(run) if run.tenant_id == tenant => {
-				let asked = RunUse {
-					run: *run,
-					credential: RunCredential::Connection(id.get()),
-				};
-				super::super::authority::active(&self.store, outside, asked).await?;
+				Some(CredentialUse::Run(RunUse { run, credential }))
+			}
+			SecretSubject::Configurator(turn) if turn.tenant_id == tenant => {
+				Some(CredentialUse::Turn(TurnUse { turn, credential }))
 			}
 			SecretSubject::Workbench { tenant_id, call }
-				if *tenant_id == tenant && !call.is_nil() => {}
+				if tenant_id == tenant && !call.is_nil() =>
+			{
+				None
+			}
 			_ => return Err(denied().into()),
+		};
+		if let Some(asked) = asked {
+			// This also asks whether the Connection permits the Workspace of the Run.
+			super::super::authority::active(&self.store, outside, asked).await?;
 		}
 		let calls = self.calls()?;
 		let pin = self

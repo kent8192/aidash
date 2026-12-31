@@ -8,7 +8,7 @@ export type Stretch = { from: number; until: number };
 const BREATH = 1000;
 
 /** When anything went on in the Task: events, calls and tools. */
-export function stretchesOf({ runs, events }: Story): Stretch[] {
+export const stretchesOf = ({ runs, events }: Story): Stretch[] => {
   const all = [
     ...events.map(({ at }) => ({ from: at, until: at })),
     ...runs.flatMap(({ turns, steps }) =>
@@ -25,20 +25,20 @@ export function stretchesOf({ runs, events }: Story): Stretch[] {
     else stretches.push({ ...next });
   }
   return stretches;
-}
+};
 
 const byStart = bisector(({ from }: Stretch) => from);
 /** When the next thing happens; `null` while something goes on. */
-export function quietUntil(
+export const quietUntil = (
   stretches: readonly Stretch[],
   at: number,
   end: number,
-): number | null {
+): number | null => {
   const next = byStart.right(stretches, at);
   const current = stretches[next - 1];
   if (current && at < current.until) return null;
   return stretches[next]?.from ?? end;
-}
+};
 
 /** Where each moment of the Task stands on a line. */
 export type Axis = {
@@ -70,12 +70,12 @@ const EDGE = MARK_GAP / 2;
  * and nobody could see the minutes of work around it if every hour took the
  * same room.
  */
-export function axisOf(
+export const axisOf = (
   stretches: readonly Stretch[],
   from: number,
   until: number,
   width: number,
-): Axis {
+): Axis => {
   const known = stretches.filter((stretch) => stretch.from < until);
   const pauses = pairs([
     { from, until: from },
@@ -148,4 +148,4 @@ export function axisOf(
     folds,
     marks,
   };
-}
+};

@@ -70,7 +70,7 @@ const names = [
   "settings",
 ] as const satisfies Screen["name"][];
 /** The screen an address opens: `/inbox`, `/w/<id>/tasks` and the like. */
-export function screenOf(pathname: string): Screen["name"] | undefined {
+export const screenOf = (pathname: string): Screen["name"] | undefined => {
   const [, scope, , section] = pathname.split("/");
   return names.find((name) => name === (section ?? scope));
-}
+};

@@ -57,8 +57,8 @@ export class SpreadsheetPreviewError extends Error {
   }
 }
 
-export function spreadsheetErrorCode(error: unknown): SpreadsheetErrorCode {
+export const spreadsheetErrorCode = (error: unknown): SpreadsheetErrorCode => {
   return error instanceof SpreadsheetPreviewError
     ? error.code
     : "filePreviewSpreadsheetParseError";
-}
+};

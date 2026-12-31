@@ -21,8 +21,8 @@ use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 mod binding;
-pub use binding::install_credential_broker;
-pub(crate) use binding::{BROKER, origins, plugin_package};
+pub use binding::{brokered, install_credential_broker};
+pub(crate) use binding::{is_issued, origins, plugin_package};
 mod pod_tools;
 mod scratch;
 pub(crate) use scratch::{read as read_private, volume};
@@ -304,7 +304,11 @@ impl terminal::OutcomeSink for Store {
 mod tests {
 	use super::*;
 	use crate::database::test_root;
-	use aidash_domain::task::{GoalText, NewTask, TaskLimits};
+	use aidash_application::provider_access::KeylessAccess;
+	use aidash_domain::{
+		ids::{ConnectionId, IdentityId, WorkspaceId},
+		task::{GoalText, NewTask, TaskLimits},
+	};
 
 	#[test]
 	fn configured_slots_respect_the_process_limit() {
@@ -396,48 +400,29 @@ mod tests {
 		.await;
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn a_real_keyless_attempt_uses_the_admitted_run_and_yields_on_a_question() {
-		use aidash_application::{provider_access::KeylessAccess, registry::AgentDraft};
-		use aidash_domain::{AgentEngine, keyless::PermittedOrigins};
-		use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
-		use serde_json::json;
-		let (_db, store, ws, person) = crate::testing::workspace().await;
-		let upstream = MockServiceWorker::new();
-		let args = json!({"question":"Which page?"}).to_string();
-		upstream.handle(
-			rest::post("/chat/completions").respond(MockResponse::json(json!({
-				"id":"answer","model":"sample","object":"chat.completion","created":1,
-				"choices":[{"index":0,"finish_reason":"tool_calls","message":{
-					"role":"assistant","content":null,"tool_calls":[{
-						"id":"ask","type":"function","function":{"name":"human_request","arguments":args}
-					}]
-				}}],
-				"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30,"cost":0}
-			}))),
-		);
-		upstream.start().await;
-		let endpoint = upstream.url();
-		let origins = PermittedOrigins::parse([&endpoint]).unwrap();
-		let slots = Semaphore::new(1);
+	/// One attempt of an Agent on `model`, whose answer asks a person which page is meant.
+	async fn ask_which_page(
+		store: &Store,
+		(ws, person): (WorkspaceId, IdentityId),
+		(model, connection): (serde_json::Value, Option<ConnectionId>),
+		keyless: KeylessAccess,
+	) {
+		use aidash_application::registry::AgentDraft;
+		use aidash_domain::AgentEngine;
 		let (_stop, drain) = watch::channel(false);
 		let runtime = Arc::new(Runtime {
 			drain: drain.clone(),
 			capacity: NonZeroU16::MIN,
 			store: store.clone(),
 			clients: aidash_integrations::clients().unwrap(),
-			slots,
-			keyless: KeylessAccess::permitting(origins),
+			slots: Semaphore::new(1),
+			keyless,
 		});
-		let worker = executor(&store, runtime, drain).unwrap();
+		let worker = executor(store, runtime, drain).unwrap();
 		test_root(async |outside| {
-			let agent = crate::testing::in_tenant(&store, outside, ws, |state, now| {
-				let model = serde_json::from_value(json!({
-					"provider":"openai_compatible", "model_id":"sample",
-					"endpoint":endpoint, "context_window":65536, "provider_max_output_tokens":1024,
-					"modalities":["text"], "cost":{}, "streaming":false
-				}))?;
-				let model = state.register_model(person, "test".into(), model, None, now)?;
+			let agent = crate::testing::in_tenant(store, outside, ws, |state, now| {
+				let model = serde_json::from_value(model)?;
+				let model = state.register_model(person, "test".into(), model, connection, now)?;
 				state.save_agent(
 					person,
 					AgentDraft {
@@ -497,6 +482,75 @@ mod tests {
 				.unwrap();
 		})
 		.await;
+	}
+
+	/// So it is on Cloud and Dedicated, where the Worker may read no key of a Tenant.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_run_spends_a_key_that_a_broker_keeps() {
+		use crate::testing::{connect, tenant_of};
+		use aidash_application::registry::INFERENCE;
+		use aidash_capability::workspace_secret::SecretSubject;
+		use serde_json::json;
+		let (_db, mut store, ws, person) = crate::testing::workspace().await;
+		let connection = ConnectionId::from(Uuid::new_v4());
+		let tenant = test_root(async |outside| {
+			let host = "api.anthropic.com";
+			connect(&store, outside, ws, connection, host, INFERENCE).await;
+			tenant_of(&store, outside, ws).await
+		})
+		.await;
+		let question = json!({
+			"type": "tool_use", "id": "ask", "name": "human_request",
+			"input": {"question": "Which page?"},
+		});
+		let answers = vec![(question, "tool_use")];
+		let anthropic =
+			crate::identity::BrokeredAnthropic::install(&mut store, tenant, answers).await;
+		let model = json!({
+			"provider": "anthropic", "model_id": "claude-opus-5-6",
+			"endpoint": "https://api.anthropic.com/v1", "provider_credential": "anthropic",
+			"context_window": 200_000, "provider_max_output_tokens": 4_096,
+			"modalities": ["text"], "cost": {},
+		});
+		let paid = (model, Some(connection));
+		ask_which_page(&store, (ws, person), paid, KeylessAccess::default()).await;
+		anthropic.assert_forwarded(
+			tenant,
+			connection,
+			1,
+			|subject| matches!(subject, SecretSubject::Run(run) if run.workspace_id == ws.get()),
+		);
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_real_keyless_attempt_uses_the_admitted_run_and_yields_on_a_question() {
+		use aidash_domain::keyless::PermittedOrigins;
+		use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+		use serde_json::json;
+		let (_db, store, ws, person) = crate::testing::workspace().await;
+		let upstream = MockServiceWorker::new();
+		let args = json!({"question":"Which page?"}).to_string();
+		upstream.handle(
+			rest::post("/chat/completions").respond(MockResponse::json(json!({
+				"id":"answer","model":"sample","object":"chat.completion","created":1,
+				"choices":[{"index":0,"finish_reason":"tool_calls","message":{
+					"role":"assistant","content":null,"tool_calls":[{
+						"id":"ask","type":"function","function":{"name":"human_request","arguments":args}
+					}]
+				}}],
+				"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30,"cost":0}
+			}))),
+		);
+		upstream.start().await;
+		let endpoint = upstream.url();
+		let origins = PermittedOrigins::parse([&endpoint]).unwrap();
+		let model = json!({
+			"provider":"openai_compatible", "model_id":"sample",
+			"endpoint":endpoint, "context_window":65536, "provider_max_output_tokens":1024,
+			"modalities":["text"], "cost":{}, "streaming":false
+		});
+		let keyless = KeylessAccess::permitting(origins);
+		ask_which_page(&store, (ws, person), (model, None), keyless).await;
 		let calls = upstream.all_calls();
 		assert_eq!(calls.len(), 1);
 		let body = calls[0].body_json::<serde_json::Value>().unwrap();

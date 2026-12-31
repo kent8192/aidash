@@ -16,9 +16,9 @@ type Drawn = { figure: Figure; place: Place; box: Box };
 
 // What is drawn once -------------------------------------------------------
 
-export function drawDefinitions(
+export const drawDefinitions = (
   defs: Selection<SVGDefsElement, unknown, null, undefined>,
-): void {
+): void => {
   for (const layer of layers)
     defs
       .append("marker")
@@ -31,15 +31,15 @@ export function drawDefinitions(
       .append("path")
       .attr("class", `arrow layer-${layer}${arrows[layer].open ? " open" : ""}`)
       .attr("d", arrows[layer].path);
-}
+};
 
 /** The Agents whose Runs have no room for names. */
-export function drawBack(
+export const drawBack = (
   back: One,
   { sectors }: Layout,
   words: Words,
   measure: Measure,
-): void {
+): void => {
   back
     .selectAll("text")
     .data(sectors)
@@ -50,10 +50,11 @@ export function drawBack(
     .text(({ agent, room }) =>
       cut(words.agentOf(agent), room, 11, 400, measure),
     );
-}
+};
 
-/** What a single figure is, in the words of the stylesheet. */
-export function partOf({ members: [node] }: Figure): string {
+/** What a figure is, in the words of the stylesheet. */
+export const partOf = ({ crowd, members: [node] }: Figure): string => {
+  if (crowd) return crowd.of === "artifact" ? "artifact-stack" : "crowd";
   if (node.kind !== "run") return node.kind;
   switch (node.run.role_kind) {
     case "participant":
@@ -63,14 +64,18 @@ export function partOf({ members: [node] }: Figure): string {
     case "dreaming":
       return "dreaming";
   }
-}
+};
 
-export function drawFigure(
+/** Where the pages of a stack lie: two behind, and the one in front. */
+const SHEETS = ["translate(-2,-2)", "translate(1.5,-0.5)"];
+const FRONT = "translate(5,1)";
+
+export const drawFigure = (
   group: One,
   figure: Figure,
   box: Box,
   engine: RunEngine | null,
-): void {
+): void => {
   group.selectAll("*").remove();
   const add = (name: string, className: string) =>
     group.append(name).attr("class", className);
@@ -82,7 +87,7 @@ export function drawFigure(
       .attr("width", size)
       .attr("height", size)
       .attr("rx", corner);
-  const part = figure.crowd ? "crowd" : partOf(figure);
+  const part = partOf(figure);
   const [node] = figure.members;
 
   if (node.kind === "run" && !figure.crowd) {
@@ -153,6 +158,17 @@ export function drawFigure(
       add("path", "glyph").attr("d", shapes.fold);
       add("text", "number").attr("y", 7);
       break;
+    case "artifact-stack": {
+      for (const sheet of SHEETS)
+        add("path", "shape sheet")
+          .attr("d", shapes.page)
+          .attr("transform", sheet);
+      add("path", "shape").attr("d", shapes.page).attr("transform", FRONT);
+      add("path", "glyph").attr("d", shapes.fold).attr("transform", FRONT);
+      // In the middle of the page in front.
+      add("text", "number").attr("x", 5).attr("y", 8);
+      break;
+    }
     case "candidate":
       add("path", "shape").attr("d", shapes.hexagon);
       add("text", "number").attr("y", 4.5);
@@ -190,25 +206,29 @@ export function drawFigure(
   badge.append("path");
   add("text", "name");
   add("text", "note");
-}
+};
 
 // What changes from moment to moment ---------------------------------------
 
 /** The number inside a figure. */
-export function numberOn({ members: [node] }: Figure, look: Look): string {
-  if (look.kind === "crowd") return String(look.entered);
+export const numberOn = (
+  { crowd, members: [node] }: Figure,
+  look: Look,
+): string => {
+  if (look.kind === "crowd")
+    return crowd?.of === "artifact" ? `×${look.entered}` : String(look.entered);
   if (look.kind === "artifact") return String(look.version);
   if (node.kind === "candidate") return String(node.number);
   return node.kind === "question" ? "?" : "";
-}
+};
 
-export function drawLabel(
+export const drawLabel = (
   group: One,
   { figure, box, place }: Drawn,
   name: string,
   note: string,
   measure: Measure,
-): void {
+): void => {
   if (figure.id === TASK) return;
   if (figure.members[0].kind === "claim" && !figure.crowd) {
     group
@@ -241,32 +261,32 @@ export function drawLabel(
     y + LINE,
     cut(note, Math.max(place.room, 84), 10, 400, measure),
   );
-}
+};
 
 const CROWD_CORNER = 9;
 /** A bar at the bottom of a cluster, as long as `part` of its width. */
-function share({ w, h }: Box, part: number): string {
+const share = ({ w, h }: Box, part: number): string => {
   const room = w - 18;
   return `M${-room / 2} ${h / 2 - 9}h${(room * part).toFixed(1)}`;
-}
+};
 /** How much of a cluster is busy. */
-export function drawShare(
+export const drawShare = (
   element: SVGGElement,
   { entered, busy }: Extract<Look, { kind: "crowd" }>,
   box: Box,
-): void {
+): void => {
   element
     .querySelector(".share")
     ?.setAttribute("d", busy > 0 ? share(box, busy / entered) : "");
-}
+};
 
 /** How much of the lease is left unless progress renews it. */
-export function drawLease(
+export const drawLease = (
   element: SVGGElement,
   { moment }: Extract<Look, { kind: "claim" }>,
   box: Box,
   at: number,
-): void {
+): void => {
   const left =
     moment.state === "held"
       ? Math.min(1, (moment.grant.until - at) / LEASE_MS)
@@ -278,7 +298,7 @@ export function drawLease(
       "d",
       left > 0 ? `M${x} ${box.h / 2}h${((box.w - 20) * left).toFixed(1)}` : "",
     );
-}
+};
 
 /** The way around the Task, clockwise from the middle of its upper side. */
 const frame = (() => {
@@ -290,11 +310,11 @@ const frame = (() => {
   return `M0 ${-half}h${side}${turn(1, 1)}v${2 * side}${turn(-1, 1)}h${-2 * side}${turn(-1, -1)}v${-2 * side}${turn(1, -1)}Z`;
 })();
 /** The Task itself: its state, and which share of its Runs is at work. */
-export function drawHub(
+export const drawHub = (
   group: One,
   [status, goal]: readonly [status: string, goal: string],
   busy: number,
-): void {
+): void => {
   group
     .select(".status")
     .attr("y", goal ? 0 : 4.5)
@@ -304,12 +324,12 @@ export function drawHub(
     .select(".gauge")
     .attr("stroke-dasharray", `${busy} 1`)
     .attr("display", busy > 0 ? null : "none");
-}
+};
 
 // Room for words -----------------------------------------------------------
 
 type Measure = (text: string, size: number, weight: number) => number;
-export function measurer(root: SVGSVGElement): Measure {
+export const measurer = (root: SVGSVGElement): Measure => {
   const pen = document.createElement("canvas").getContext("2d");
   const family = getComputedStyle(root).fontFamily;
   const known = new Map<string, number>();
@@ -323,14 +343,14 @@ export function measurer(root: SVGSVGElement): Measure {
     }
     return width;
   };
-}
-function cut(
+};
+const cut = (
   text: string,
   room: number,
   size: number,
   weight: number,
   measure: Measure,
-): string {
+): string => {
   if (measure(text, size, weight) <= room) return text;
   const letters = [...text];
   while (letters.length > 1) {
@@ -339,4 +359,4 @@ function cut(
     if (measure(shorter, size, weight) <= room) return shorter;
   }
   return "…";
-}
+};

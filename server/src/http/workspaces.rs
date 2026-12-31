@@ -37,9 +37,8 @@ async fn members(
 	ws: WorkspaceId,
 ) -> Result<Vec<Member>> {
 	store
-		.workspace_tx(outside, ws, async |tx| {
-			let now = crate::lock_workspace(tx, ws).await?;
-			let (state, _) = Box::pin(crate::store::load(tx, ws)).await?;
+		.look(outside, ws, async |tx, now| {
+			let (state, _) = crate::store::load_unlocked(tx, ws).await?;
 			state.access(by.person)?;
 			if let Some(run) = by.run {
 				state.participant(run, now)?;

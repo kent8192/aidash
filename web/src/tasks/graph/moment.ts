@@ -7,6 +7,7 @@ import type {
 } from "../../api/types.ts";
 import { finerWait } from "../model.ts";
 import type {
+  ArtifactNode,
   CandidateNode,
   ClaimNode,
   ConsentNode,
@@ -39,7 +40,7 @@ const covers = (
   at: number,
 ): boolean => span.from <= at && (span.until === null || at < span.until);
 
-export function runAt(node: RunNode, at: number): RunMoment {
+export const runAt = (node: RunNode, at: number): RunMoment => {
   const { run, ended, turns, steps, waits, now } = node;
   if (ended !== null && at >= ended)
     return { state: "ended", phase: run.phase };
@@ -85,31 +86,31 @@ export function runAt(node: RunNode, at: number): RunMoment {
   )
     return { state: "stalled", since: warned };
   return { state: "between" };
-}
+};
 /** Whether its model or a tool works for it right now. */
-export function isBusyAt(node: RunNode, at: number): boolean {
+export const isBusyAt = (node: RunNode, at: number): boolean => {
   const { state } = runAt(node, at);
   return state === "thinking" || state === "acting";
-}
+};
 /** The call or turn in which the model works; the innermost one of several. */
-export function turnAt({ turns }: RunNode, at: number): Turn | undefined {
+export const turnAt = ({ turns }: RunNode, at: number): Turn | undefined => {
   return last(turns, (turn) => covers(turn, at));
-}
+};
 
 export type ClaimMoment = {
   state: "held" | "released" | "lapsed";
   grant: Grant;
 };
-export function claimAt({ grants }: ClaimNode, at: number): ClaimMoment {
+export const claimAt = ({ grants }: ClaimNode, at: number): ClaimMoment => {
   const grant = last(grants, ({ from }) => from <= at) ?? grants[0];
   if (at < grant.until) return { state: "held", grant };
   return { state: grant.released ? "released" : "lapsed", grant };
-}
+};
 
-export function candidateAt(
+export const candidateAt = (
   { judgments, replaced }: CandidateNode,
   at: number,
-): CandidateStatus {
+): CandidateStatus => {
   if (replaced !== null && at >= replaced) return "superseded";
   const judgment = last(
     judgments,
@@ -121,31 +122,51 @@ export function candidateAt(
   // The Goal or the submission had moved on when the verdict came.
   if (state === "discarded") return "superseded";
   return verdict?.verdict ?? "queued";
-}
+};
 
 /** Whether a question or a consent still waits for somebody. */
-export function isPending(
+export const isPending = (
   { settled }: QuestionNode | ConsentNode,
   at: number,
-): boolean {
+): boolean => {
   return settled === null || at < settled;
-}
+};
+
+/** The Artifacts that were there by then, the one updated last first. */
+export const newestArtifacts = (
+  nodes: readonly StoryNode[],
+  at: number,
+): ArtifactNode[] => {
+  const updated = ({ versions }: ArtifactNode) =>
+    Math.max(
+      ...versions
+        .map(({ created_at }) => Date.parse(created_at))
+        .filter((time) => time <= at),
+    );
+  return joinedBy(
+    nodes.filter((node) => node.kind === "artifact"),
+    at,
+  ).sort((left, right) => updated(right) - updated(left));
+};
 
 /** Those of some nodes that had entered the story by then. */
-export function joinedBy<Node extends { born: number }>(
+export const joinedBy = <Node extends { born: number }>(
   nodes: readonly Node[],
   at: number,
-): Node[] {
+): Node[] => {
   return nodes.filter(({ born }) => born <= at);
-}
+};
 
 /** The claims that somebody holds at that moment; none that comes later. */
-export function heldAt(nodes: readonly StoryNode[], at: number): ClaimNode[] {
+export const heldAt = (
+  nodes: readonly StoryNode[],
+  at: number,
+): ClaimNode[] => {
   return joinedBy(nodes, at).filter(
     (node): node is ClaimNode =>
       node.kind === "claim" && claimAt(node, at).state === "held",
   );
-}
+};
 
 /** What the Task as a whole is doing, in one word. */
 export type TaskMoment =
@@ -161,7 +182,10 @@ type Totals = {
   present: number;
   busy: number;
 };
-export function presentAt({ runs }: Pick<Story, "runs">, at: number): Totals {
+export const presentAt = (
+  { runs }: Pick<Story, "runs">,
+  at: number,
+): Totals => {
   let present = 0;
   let busy = 0;
   for (const node of runs) {
@@ -170,8 +194,8 @@ export function presentAt({ runs }: Pick<Story, "runs">, at: number): Totals {
     if (isBusyAt(node, at)) busy += 1;
   }
   return { present, busy };
-}
-export function taskAt(story: Story, at: number): TaskMoment {
+};
+export const taskAt = (story: Story, at: number): TaskMoment => {
   const { task, closed, nodes } = story;
   if (closed !== null && at >= closed)
     return task.status === "completed" || task.status === "stopped"
@@ -191,14 +215,14 @@ export function taskAt(story: Story, at: number): TaskMoment {
   }
   if (presentAt(story, at).busy > 0) return "working";
   return waiting ? "waiting" : "quiet";
-}
+};
 
 /** The Goal in force. */
-export function goalAt({ task }: Story, at: number): GoalRevision | null {
+export const goalAt = ({ task }: Story, at: number): GoalRevision | null => {
   const goals = [...task.goals].sort((a, b) => a.revision - b.revision);
   return (
     last(goals, ({ created_at }) => Date.parse(created_at) <= at) ??
     goals[0] ??
     null
   );
-}
+};

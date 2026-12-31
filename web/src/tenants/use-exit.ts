@@ -3,7 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { queries } from "../api/queries";
 
 /** Goes home from a Tenant that this person cannot open any more. */
-export function useTenantExit(): (tenant: string) => Promise<void> {
+export const useTenantExit = (): ((tenant: string) => Promise<void>) => {
   const client = useQueryClient();
   const navigate = useNavigate();
   return async (tenant) => {
@@ -16,4 +16,4 @@ export function useTenantExit(): (tenant: string) => Promise<void> {
       known?.filter(({ id }) => id !== tenant),
     );
   };
-}
+};

@@ -11,37 +11,37 @@ import type {
  * Owners and Administrators keep the Registry, the people and the Workspaces
  * of a Tenant. Every Member works with what they set up.
  */
-export function administers(role: TenantRole): boolean {
+export const administers = (role: TenantRole): boolean => {
   return role !== "member";
-}
+};
 /** Nobody else can ever join a Personal Tenant. */
-export function managesPeople(tenant: TenantSummary): boolean {
+export const managesPeople = (tenant: TenantSummary): boolean => {
   return tenant.kind === "shared" && administers(tenant.role);
-}
+};
 /** Giving someone a role, and ending the Tenant, stays with its Owners. */
-export function assignsRoles(tenant: TenantSummary): boolean {
+export const assignsRoles = (tenant: TenantSummary): boolean => {
   return tenant.kind === "shared" && tenant.role === "owner";
-}
+};
 /** Every Tenant keeps an Owner, so the last one cannot step down or leave. */
-export function isLastOwner(
+export const isLastOwner = (
   member: TenantMember,
   members: TenantMember[],
-): boolean {
+): boolean => {
   return (
     member.role === "owner" &&
     members.filter(({ role }) => role === "owner").length === 1
   );
-}
+};
 /**
  * Whether this person may end the membership: anyone their own, an
  * Administrator that of a Member, and an Owner that of everybody.
  */
-export function mayRemove(
+export const mayRemove = (
   tenant: TenantSummary,
   member: TenantMember,
   members: TenantMember[],
   identity: string,
-): boolean {
+): boolean => {
   return (
     tenant.kind === "shared" &&
     (member.identity_id === identity ||
@@ -49,47 +49,50 @@ export function mayRemove(
       (tenant.role === "admin" && member.role === "member")) &&
     !isLastOwner(member, members)
   );
-}
+};
 
 /**
  * Whether Runs may be paid with a person's own subscription: their ChatGPT
  * Plan, or their sign-in to an External Agent. A Shared Tenant pays only
  * through Connections of its Registry, also when none of them works.
  */
-export function usesPersonalSignIn(kind: TenantKind): boolean {
+export const usesPersonalSignIn = (kind: TenantKind): boolean => {
   return kind === "personal";
-}
+};
 /**
  * Whether the Tenant is a single place: one person with one Workspace. What
  * tells Workspaces apart, such as what each one spent, would only repeat
  * there what is said of the Tenant.
  */
-export function isOnePlace(kind: TenantKind, workspaces: Workspace[]): boolean {
+export const isOnePlace = (
+  kind: TenantKind,
+  workspaces: Workspace[],
+): boolean => {
   return kind === "personal" && workspaces.length < 2;
-}
+};
 /**
  * Whether there is anywhere else to go. Someone with a single Workspace of
  * their own never has to learn what a Tenant is.
  */
-export function hasOtherPlaces(
+export const hasOtherPlaces = (
   tenants: TenantSummary[],
   workspaces: Workspace[],
-): boolean {
+): boolean => {
   return (
     tenants.length > 1 ||
     tenants.some(({ kind }) => kind === "shared") ||
     workspaces.length > 1
   );
-}
+};
 /** Models a Run can use; a Shared Tenant never reaches for a Plan. */
-export function usableModels(kind: TenantKind, models: Model[]): Model[] {
+export const usableModels = (kind: TenantKind, models: Model[]): Model[] => {
   return usesPersonalSignIn(kind)
     ? models
     : models.filter((model) => model.source?.kind !== "chatgpt_plan");
-}
+};
 
 /** The Personal Tenant first, then Shared ones by name. */
-export function orderTenants(tenants: TenantSummary[]): TenantSummary[] {
+export const orderTenants = (tenants: TenantSummary[]): TenantSummary[] => {
   return [...tenants].sort((left, right) =>
     left.kind === right.kind
       ? left.label.localeCompare(right.label)
@@ -97,4 +100,4 @@ export function orderTenants(tenants: TenantSummary[]): TenantSummary[] {
         ? -1
         : 1,
   );
-}
+};

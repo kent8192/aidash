@@ -9,12 +9,12 @@ export interface FilePreviewStateProps {
 }
 
 /** Why this file is not shown here, with its download instead. */
-function NoPreview({
+const NoPreview = ({
   reason,
   tone,
   version,
   onDownload,
-}: FilePreviewStateProps & { reason: CopyKey; tone?: "warning" }) {
+}: FilePreviewStateProps & { reason: CopyKey; tone?: "warning" }) => {
   const { t } = useI18n();
   return (
     <div className="grid min-w-0 gap-2">
@@ -32,15 +32,15 @@ function NoPreview({
       )}
     </div>
   );
-}
-export function FilePreviewLimitState(props: FilePreviewStateProps) {
+};
+export const FilePreviewLimitState = (props: FilePreviewStateProps) => {
   return (
     <NoPreview tone="warning" reason="filePreviewTooLargeBody" {...props} />
   );
-}
-export function FilePreviewUnsupportedState(props: FilePreviewStateProps) {
+};
+export const FilePreviewUnsupportedState = (props: FilePreviewStateProps) => {
   return <NoPreview reason="filePreviewUnsupportedBody" {...props} />;
-}
-export function FilePreviewHtmlState(props: FilePreviewStateProps) {
+};
+export const FilePreviewHtmlState = (props: FilePreviewStateProps) => {
   return <NoPreview reason="filePreviewHtmlBody" {...props} />;
-}
+};

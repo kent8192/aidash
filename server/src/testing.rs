@@ -161,7 +161,13 @@ pub(crate) async fn connect(
 					revoked_at: None,
 				},
 				name: format!("service {}", state.registry.connections.len() + 1),
-				provider: "service".into(),
+				// Aidash calls the models of services that it knows, and only of those.
+				provider: match host {
+					"openrouter.ai" => "openrouter",
+					"api.anthropic.com" => "anthropic",
+					_ => "service",
+				}
+				.into(),
 				account: None,
 				state: ConnectionState::Active,
 				created_by: Some(owner),

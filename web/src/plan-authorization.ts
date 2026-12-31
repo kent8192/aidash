@@ -7,7 +7,7 @@ import type {
 const POLL_MS = 2_000;
 const LIFETIME_MS = 15 * 60_000;
 
-export function watchAuthorization(
+export const watchAuthorization = (
   api: Pick<PlanConnectionApi, "complete" | "received">,
   tenant: string,
   started: PlanAuthorizationStarted,
@@ -20,7 +20,7 @@ export function watchAuthorization(
     conflict(): void;
     expired(): void;
   },
-) {
+) => {
   const attempt_id = started.attempt_id;
   const deadline = Math.min(
     Date.now() + LIFETIME_MS,
@@ -48,7 +48,7 @@ export function watchAuthorization(
 
   // A paste during a read waits for it. An ambiguous write must first
   // establish that this exact attempt still exists with a receipt-free poll.
-  async function run() {
+  const run = async () => {
     if (!active() || running) return;
     clearTimeout(timer);
     if (Date.now() >= deadline) return expire();
@@ -105,7 +105,7 @@ export function watchAuthorization(
           timer = setTimeout(run, POLL_MS);
       }
     }
-  }
+  };
   if (started.listening) timer = setTimeout(run, POLL_MS);
   return {
     paste(url: string) {
@@ -118,4 +118,4 @@ export function watchAuthorization(
       if (active()) receipt = value;
     },
   };
-}
+};

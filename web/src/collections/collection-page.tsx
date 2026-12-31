@@ -76,7 +76,7 @@ const text = localized(
   },
 );
 
-export function CollectionPage() {
+export const CollectionPage = () => {
   const copy = useCopy(text);
   const { ws, slug } = useParams({
     from: "/signed-in/w/$ws/library/collections/$slug",
@@ -99,9 +99,9 @@ export function CollectionPage() {
       }}
     </Loaded>
   );
-}
+};
 
-function Records({ collection }: { collection: Collection }) {
+const Records = ({ collection }: { collection: Collection }) => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const records = useQuery(queries.records(workspace.id, collection.slug));
@@ -201,9 +201,9 @@ function Records({ collection }: { collection: Collection }) {
       )}
     </>
   );
-}
+};
 
-function Rules({ collection }: { collection: Collection }) {
+const Rules = ({ collection }: { collection: Collection }) => {
   const words = useCopy(ruleWords);
   const { workspace } = useWorkspace();
   const collections = useQuery(queries.collections(workspace.id)).data;
@@ -226,9 +226,9 @@ function Rules({ collection }: { collection: Collection }) {
       )}
     />
   );
-}
+};
 
-function RecordTable({
+const RecordTable = ({
   label,
   fields,
   records,
@@ -238,7 +238,7 @@ function RecordTable({
   fields: string[];
   records: CollectionRecord[];
   open: (record: CollectionRecord) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { isMember, nameOf } = usePeople();
@@ -294,4 +294,4 @@ function RecordTable({
       </TableBody>
     </Table>
   );
-}
+};

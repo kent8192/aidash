@@ -229,7 +229,7 @@ pub(super) async fn active(
 		(Some(id), None, None) => (id.into(), None),
 		(None, Some(_), None) => {
 			let run = authority(&row, ws)?;
-			Principal::Run(run).check(tx, ws, now).await?;
+			participant(tx, ws, Principal::Run(run), now).await?;
 			let task = Tasks::rows(tx, ws.get())
 				.await?
 				.into_iter()
@@ -256,7 +256,7 @@ pub(super) async fn active(
 		}
 		_ => return Err(denied()),
 	};
-	Principal::Person(person).check(tx, ws, now).await?;
+	participant(tx, ws, Principal::Person(person), now).await?;
 	Ok((person, auth, operation))
 }
 
@@ -270,10 +270,14 @@ pub(crate) async fn sdk_identity(
 ) -> Result<(IdentityId, Option<RunAuthority>, Uuid)> {
 	let operation = verify(store, ws, credential)?;
 	let effect = effect(method, tail)?;
+	let identify = async |tx: &mut Tx, now| active(tx, ws, operation, effect, now).await;
+	if method == "GET" {
+		return store.look(outside, ws, identify).await;
+	}
 	store
 		.workspace_tx(outside, ws, async |tx| {
 			let now = crate::lock_workspace(tx, ws).await?;
-			active(tx, ws, operation, effect, now).await
+			identify(tx, now).await
 		})
 		.await
 }

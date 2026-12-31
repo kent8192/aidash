@@ -1,7 +1,8 @@
 //! Portable Capability Token contracts. Private production keys stay in KMS.
 //!
 //! A Tenant owns every credential, and its Workspaces share them (ADR 0289). A token therefore
-//! names the Tenant whose credential it spends beside the Workspace that spends it.
+//! names the Tenant whose credential it spends beside the Workspace that spends it. Only the
+//! Tenant Configurator spends one in no Workspace (ADR 0292).
 use aidash_domain::ids::TenantId;
 use ed25519_dalek::VerifyingKey;
 use secrecy::SecretString;
@@ -70,10 +71,39 @@ impl RunSubject {
 	}
 }
 
+/// One answer of the Tenant Configurator, which works in no Workspace. The broker must check at
+/// dispatch that the Configurator is still at it, for a person who still administers the Tenant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnSubject {
+	pub tenant_id: TenantId,
+	pub session: Uuid,
+	/// The message that the answer becomes.
+	pub turn: Uuid,
+	pub call: Uuid,
+}
+
+impl TurnSubject {
+	fn validate(&self, tenant_id: TenantId, workspace_id: Option<Uuid>) -> Result<(), Failure> {
+		if self.tenant_id != tenant_id {
+			return Err(Failure::Tenant);
+		}
+		if workspace_id.is_some() {
+			return Err(Failure::Workspace);
+		}
+		if self.session.is_nil() || self.turn.is_nil() || self.call.is_nil() {
+			return Err(Failure::ClaimViolation);
+		}
+		Ok(())
+	}
+}
+
+/// The Worker's key speaks for Runs and for maintenance, the server's for the Configurator alone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum TokenSubject {
 	Run(RunSubject),
+	Configurator(TurnSubject),
 	Maintenance {
 		maintenance: Maintenance,
 		workspace_id: Uuid,
@@ -140,7 +170,13 @@ pub struct Claims {
 	pub jti: Uuid,
 	pub kid: String,
 	pub tenant_id: TenantId,
-	pub workspace_id: Uuid,
+	/// Absent for a [`TokenSubject::Configurator`], and for nobody else.
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		deserialize_with = "present"
+	)]
+	pub workspace_id: Option<Uuid>,
 	pub provider: String,
 	pub credential: Uuid,
 	pub version: String,
@@ -198,6 +234,17 @@ impl Claims {
 			return self.generative_limit().is_some();
 		}
 		self.output_limit.is_none() && self.max_output_tokens.is_some_and(|n| n > 0)
+	}
+
+	/// One question with a bounded answer. The model lookups before it are Discovery tokens of
+	/// their own, never further operations on a Chat token.
+	fn bounded_question(&self) -> Result<(), Failure> {
+		let is_bounded = match self.ops.as_slice() {
+			[Operation::Chat] => matches!(self.generative_limit(), Some(OutputLimit::Capped(_))),
+			[Operation::Discovery] => self.max_output_tokens == Some(1),
+			_ => return Err(Failure::Operation),
+		};
+		is_bounded.then_some(()).ok_or(Failure::ClaimViolation)
 	}
 }
 
@@ -291,8 +338,46 @@ impl PublicKeys {
 		}
 		Ok(result)
 	}
-	/// `now` is supplied by admission; expiry is never checked during a stream.
+	/// Whether no key speaks for both, under one name or under two.
+	pub fn is_disjoint(&self, other: &Self) -> bool {
+		self.0.iter().all(|(kid, key)| {
+			!other.0.contains_key(kid) && other.0.values().all(|another| another != key)
+		})
+	}
+
+	/// A token that the Worker signed. `now` is supplied by admission; expiry is never checked
+	/// during a stream.
 	pub fn verify(
+		&self,
+		token: &str,
+		issuer: &str,
+		audience: &str,
+		now: u64,
+	) -> Result<Claims, Failure> {
+		let claims = self.verify_any(token, issuer, audience, now)?;
+		if matches!(claims.sub, TokenSubject::Configurator(_)) {
+			return Err(Failure::ClaimViolation);
+		}
+		Ok(claims)
+	}
+
+	/// A token that the server signed. Its key cannot speak for a Run, not even with claims that
+	/// would be good ones from the Worker.
+	pub fn verify_configurator(
+		&self,
+		token: &str,
+		issuer: &str,
+		audience: &str,
+		now: u64,
+	) -> Result<Claims, Failure> {
+		let claims = self.verify_any(token, issuer, audience, now)?;
+		if !matches!(claims.sub, TokenSubject::Configurator(_)) {
+			return Err(Failure::ClaimViolation);
+		}
+		Ok(claims)
+	}
+
+	fn verify_any(
 		&self,
 		token: &str,
 		issuer: &str,
@@ -320,15 +405,19 @@ impl PublicKeys {
 		if claims.tenant_id.get().is_nil() {
 			return Err(Failure::Tenant);
 		}
-		if claims.workspace_id.is_nil() {
+		if claims.workspace_id.is_some_and(|id| id.is_nil()) {
 			return Err(Failure::Workspace);
 		}
 		match &claims.sub {
 			TokenSubject::Run(subject) => {
-				subject.validate(claims.tenant_id, Some(claims.workspace_id))?;
+				subject.validate(claims.tenant_id, claims.workspace_id)?;
+			}
+			TokenSubject::Configurator(subject) => {
+				subject.validate(claims.tenant_id, claims.workspace_id)?;
+				claims.bounded_question()?;
 			}
 			TokenSubject::Maintenance { workspace_id, .. }
-				if *workspace_id != claims.workspace_id =>
+				if Some(*workspace_id) != claims.workspace_id =>
 			{
 				return Err(Failure::Workspace);
 			}
@@ -366,22 +455,8 @@ impl PublicKeys {
 				..
 			}
 		) {
-			// The Script SDK asks a bounded question. Its model lookups are
-			// separate Discovery tokens, never extra operations on a Chat token.
-			if !matches!(
-				claims.ops.as_slice(),
-				[Operation::Chat] | [Operation::Discovery]
-			) {
-				return Err(Failure::Operation);
-			}
-			let valid_scope = match claims.ops.as_slice() {
-				[Operation::Chat] => {
-					matches!(claims.generative_limit(), Some(OutputLimit::Capped(_)))
-				}
-				[Operation::Discovery] => claims.max_output_tokens == Some(1),
-				_ => false,
-			};
-			if !valid_scope || claims.cache_breakpoints {
+			claims.bounded_question()?;
+			if claims.cache_breakpoints {
 				return Err(Failure::ClaimViolation);
 			}
 		}

@@ -49,10 +49,14 @@ const text = localized(
 
 type Kind = "required" | "unique" | "reference" | ValueType;
 type Draft = { field: string; kind: Kind; target: string };
-function ruleOf({ field, kind, target }: Draft): {
+const ruleOf = ({
+  field,
+  kind,
+  target,
+}: Draft): {
   field_path: string;
   kind: RuleKind;
-} {
+} => {
   const field_path = field.trim();
   switch (kind) {
     case "required":
@@ -66,9 +70,9 @@ function ruleOf({ field, kind, target }: Draft): {
     default:
       return { field_path, kind: { type: kind } };
   }
-}
+};
 
-export function CollectionDialog({ close }: { close: () => void }) {
+export const CollectionDialog = ({ close }: { close: () => void }) => {
   const copy = useCopy(text);
   const words = useCopy(ruleWords);
   const client = useQueryClient();
@@ -188,4 +192,4 @@ export function CollectionDialog({ close }: { close: () => void }) {
       </form>
     </Modal>
   );
-}
+};

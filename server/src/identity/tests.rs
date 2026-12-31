@@ -6,6 +6,7 @@ use crate::{
 };
 use aidash_application::tenants::TenantDirectory;
 use base64::Engine as _;
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 mod desktop;
 mod events;
 mod oidc_provider;
@@ -809,6 +810,85 @@ impl TestBroker {
 		});
 		store.connection_broker = Some(broker.clone());
 		broker
+	}
+}
+
+/// Anthropic behind a broker that adds the key. It answers one call after the other as it was told.
+pub(crate) struct BrokeredAnthropic {
+	pub(crate) broker: Arc<TestBroker>,
+	pub(crate) server: MockServiceWorker,
+}
+
+impl BrokeredAnthropic {
+	/// Each answer is one content block, and says why the model stopped.
+	pub(crate) async fn install(
+		store: &mut Store,
+		tenant: TenantId,
+		answers: Vec<(Value, &'static str)>,
+	) -> Self {
+		let server = MockServiceWorker::new();
+		let answers = std::sync::Mutex::new(answers.into_iter());
+		let messages = regex::Regex::new("/v1/forward/messages$").unwrap();
+		server.handle(rest::post(messages).respond_with(move |_| {
+			let (mut block, stop) = answers.lock().unwrap().next().expect("a planned answer");
+			let input = block.get_mut("input").map(Value::take);
+			let mut events = vec![
+				json!({"type": "message_start", "message": {"id": "msg", "model": "claude-opus-5-6",
+					"usage": {"input_tokens": 20, "output_tokens": 1}}}),
+				json!({"type": "content_block_start", "index": 0, "content_block": block}),
+			];
+			// The input of a tool follows its block, as text.
+			events.extend(input.map(|input| {
+				json!({"type": "content_block_delta", "index": 0,
+					"delta": {"type": "input_json_delta", "partial_json": input.to_string()}})
+			}));
+			events.extend([
+				json!({"type": "content_block_stop", "index": 0}),
+				json!({"type": "message_delta", "delta": {"stop_reason": stop},
+					"usage": {"output_tokens": 10}}),
+				json!({"type": "message_stop"}),
+			]);
+			let body: String = events
+				.iter()
+				.map(|event| format!("data: {event}\n\n"))
+				.collect();
+			MockResponse::text(body).with_header("content-type", "text/event-stream")
+		}));
+		server.start().await;
+		let broker = TestBroker::install(store, tenant, &format!("{}/v1/forward", server.url()));
+		Self { broker, server }
+	}
+
+	/// The broker was asked once per call, for `connection` and in the name of `subject`, and every
+	/// call told it so and carried no key.
+	pub(crate) fn assert_forwarded(
+		&self,
+		tenant: TenantId,
+		connection: ConnectionId,
+		count: usize,
+		subject: impl Fn(&SecretSubject) -> bool,
+	) {
+		let asked = self.broker.calls.lock().unwrap();
+		assert_eq!(asked.len(), count);
+		for (of, paid_by, call) in asked.iter() {
+			assert_eq!((*of, *paid_by), (tenant, connection));
+			assert_eq!(call.destination.origin, "https://api.anthropic.com");
+			assert_eq!(call.destination.path_prefix, "/v1/");
+			assert_eq!(call.methods, ["POST"]);
+			assert_eq!(call.attach.header(), "x-api-key");
+			assert!(subject(&call.subject));
+		}
+		let sent = self.server.all_calls();
+		assert_eq!(sent.len(), count);
+		for call in sent {
+			assert_eq!(
+				call.headers["x-aidash-secret-call"],
+				"managed-call-capability"
+			);
+			for name in ["x-api-key", "authorization"] {
+				assert!(!call.headers.contains_key(name), "{name}");
+			}
+		}
 	}
 }
 

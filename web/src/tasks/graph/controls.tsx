@@ -25,7 +25,7 @@ export const pill =
   "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-transparent px-2 text-xs font-medium text-faint transition-colors duration-150 hover:bg-accent hover:text-foreground aria-pressed:bg-raised aria-pressed:text-foreground";
 
 /** What the picture shows, and how large. It also explains the colours. */
-export function Toolbar({
+export const Toolbar = ({
   story,
   at,
   shown,
@@ -42,7 +42,7 @@ export function Toolbar({
   wireFade: WireFade;
   setWireFade: (wireFade: WireFade) => void;
   view: Pick<Canvas, "zoomBy" | "fit">;
-}) {
+}) => {
   const copy = useCopy(graphCopy);
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 px-4 pt-2 md:px-6">
@@ -75,9 +75,9 @@ export function Toolbar({
           </button>
         ))}
       </div>
-      <div className="ml-auto flex items-center gap-1">
-        <label className="mr-2 flex items-center gap-1.5 whitespace-nowrap text-xs text-faint">
-          {copy.wireFadeLabel}
+      <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
+        <label className="mr-2 flex min-w-0 items-center gap-1.5 whitespace-nowrap text-xs text-faint">
+          <span className="truncate">{copy.wireFadeLabel}</span>
           <NativeSelect
             aria-label={copy.wireFadeLabel}
             value={wireFade}
@@ -104,10 +104,10 @@ export function Toolbar({
       </div>
     </div>
   );
-}
+};
 
 /** Moves through the Task: step by step, from landmark to landmark, or live. */
-export function Transport({
+export const Transport = ({
   story,
   playback,
   open,
@@ -127,7 +127,7 @@ export function Transport({
   previous: StoryEvent | undefined;
   next: StoryEvent | undefined;
   goTo: (event: StoryEvent) => void;
-}) {
+}) => {
   const copy = useCopy(graphCopy);
   const live = playback.mode === "live";
   const moving = live || playback.playing;
@@ -223,9 +223,9 @@ export function Transport({
       )}
     </div>
   );
-}
+};
 
-function IconButton({
+const IconButton = ({
   label,
   disabled,
   onClick,
@@ -235,7 +235,7 @@ function IconButton({
   disabled?: boolean;
   onClick: () => void;
   children: ReactNode;
-}) {
+}) => {
   return (
     <Button
       type="button"
@@ -249,4 +249,4 @@ function IconButton({
       {children}
     </Button>
   );
-}
+};

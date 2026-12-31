@@ -88,10 +88,7 @@ const edit = {
   idempotency_key: "k",
 };
 const invocation = { version: "1", input: null, idempotency_key: "k" };
-const prompt = {
-  prompt: "/agent a critic",
-  selected_engine: { kind: "internal_model", model_id: "m" },
-};
+const prompt = { prompt: "/agent a critic" };
 const callback = { callback_url: "http://localhost:1455/callback?code=x" };
 const t = "/api/tenants/t";
 const w = "/api/workspaces/w";
@@ -193,6 +190,11 @@ const calls = [
   ["scripts.remove", ["t", "s"], `DELETE ${t}/scripts/s`],
   ["scripts.invoke", ["w", "s", invocation], `POST ${w}/scripts/s/invoke`],
   ["configurator.status", ["t"], `GET ${t}/configurator/status`],
+  [
+    "configurator.chooseModel",
+    ["t", { model_id: "m" }],
+    `PUT ${t}/configurator/model`,
+  ],
   ["configurator.sessions", ["t"], `GET ${sessions}`],
   ["configurator.start", ["t", { title: "Lab" }], `POST ${sessions}`],
   ["configurator.session", ["t", "s"], `GET ${sessions}/s`],
@@ -449,6 +451,39 @@ test("another place drops what was read in the last one, and only that", async (
       ["private"],
       String(queryKey),
     );
+  client.clear();
+});
+
+test("moving within a Tenant keeps what its Workspaces read", () => {
+  const client = new QueryClient();
+  const keep = [
+    queries.tenant("t"),
+    queries.tasks("w"),
+    queries.tasks("beside"),
+    queries.tenants(),
+  ];
+  const drop = [
+    queries.tenant("left"),
+    registry.agents("left"),
+    queries.tasks("elsewhere"),
+  ];
+  for (const { queryKey } of [...keep, ...drop])
+    client.setQueryData(queryKey, ["read"]);
+  const kept = (all) =>
+    all.map(({ queryKey }) => client.getQueryData(queryKey) !== undefined);
+  const tenantWorkspaces = new Set(["w", "beside"]);
+  // The inbox and the Registry have no Workspace of their own.
+  for (const workspace of ["w", null, "beside"]) {
+    keepOnly(client, { tenant: "t", workspace, tenantWorkspaces });
+    assert.deepEqual(kept(keep), [true, true, true, true], String(workspace));
+    assert.deepEqual(kept(drop), [false, false, false], String(workspace));
+  }
+  keepOnly(client, {
+    tenant: "other",
+    workspace: "x",
+    tenantWorkspaces: new Set(["x"]),
+  });
+  assert.deepEqual(kept(keep), [false, false, false, true]);
   client.clear();
 });
 

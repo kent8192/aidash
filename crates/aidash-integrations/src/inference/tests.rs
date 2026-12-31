@@ -2034,11 +2034,10 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 				.lock()
 				.unwrap()
 				.push(context.inference.clone().unwrap());
-			Ok(Access {
-				endpoint: self.endpoint.clone(),
-				bearer: "test".to_owned().into(),
-				keyless: None,
-			})
+			Ok(Access::direct(
+				self.endpoint.clone(),
+				"test".to_owned().into(),
+			))
 		}
 		async fn check(
 			&self,

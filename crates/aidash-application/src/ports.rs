@@ -57,6 +57,19 @@ pub trait TenantRepository: Send + Sync {
 		tenant: TenantId,
 		change: impl for<'a> FnOnce(&'a mut TenantState, DateTime<Utc>) -> Result<T> + Send,
 	) -> Result<T>;
+
+	/// Look at a Tenant and change nothing, as [`WorkspaceRepository::read_workspace`] does with a
+	/// Workspace. A repository with locks answers without them, so that a person who only looks
+	/// does not wait for the Runs at work.
+	async fn read_tenant<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		inspect: impl for<'a> FnOnce(&'a TenantState, DateTime<Utc>) -> Result<T> + Send,
+	) -> Result<T> {
+		self.transact_tenant(outside, tenant, |state, now| inspect(state, now))
+			.await
+	}
 }
 
 /// A read-only aggregate under the server's WorkerDemand system scan. It

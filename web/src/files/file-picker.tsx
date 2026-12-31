@@ -41,14 +41,14 @@ const text = localized(
 );
 
 /** Chooses files of the Workspace by id, or uploads new ones and chooses them. */
-export function FilePicker({
+export const FilePicker = ({
   chosen,
   choose,
 }: {
   chosen: string[];
   /** Takes a function, as a finished upload adds to the newest choice. */
   choose: (change: (chosen: string[]) => string[]) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { workspace } = useWorkspace();
@@ -127,4 +127,4 @@ export function FilePicker({
       </Disclosure>
     </div>
   );
-}
+};

@@ -38,7 +38,7 @@ const summary = (
 ): Api.TenantSummary => ({ ...row, role: found(roleIn(world, row.id, me)) });
 
 /** What all Workspaces of a Tenant spent together. */
-function spent(world: World, { id }: TenantRow): Api.TenantUsage {
+const spent = (world: World, { id }: TenantRow): Api.TenantUsage => {
   const usages = world.workspaces
     .filter(({ tenant_id }) => tenant_id === id)
     .map((workspace) => world.shelves[workspace.id].usage);
@@ -52,12 +52,12 @@ function spent(world: World, { id }: TenantRow): Api.TenantUsage {
     input_tokens: sum("input_tokens"),
     output_tokens: sum("output_tokens"),
   };
-}
-function addWorkspace(
+};
+const addWorkspace = (
   { world, me }: Call,
   tenant: string,
   { label, slug, ...given }: Api.NewWorkspace,
-): Api.Workspace {
+): Api.Workspace => {
   const at = stamp(world);
   const row = data.workspace({
     ...given,
@@ -72,25 +72,25 @@ function addWorkspace(
   // Whoever makes a Restricted Workspace is in it from the start.
   world.shelves[row.id] = newShelf({ joined: [me] });
   return found(shown(world, row, me) ?? undefined);
-}
-function shared(call: Call) {
+};
+const shared = (call: Call) => {
   const open = inTenant(call);
   if (open.tenant.kind !== "shared") refuse(422, "shared_tenant_only");
   return open;
-}
+};
 /** Takes someone out of a Workspace, and what waited for them with it. */
-function leave({ world }: Call, workspace: string, identity: string): void {
+const leave = ({ world }: Call, workspace: string, identity: string): void => {
   const shelf = world.shelves[workspace];
   shelf.joined = shelf.joined.filter((id) => id !== identity);
   stopDutiesOf(world, shelf, identity);
-}
+};
 /** An invitation that can still be accepted. */
-function invitation({ world, params }: Call): OpenInvitation {
+const invitation = ({ world, params }: Call): OpenInvitation => {
   const open = found(world.invitations[params.token]);
   if (open.used || Date.parse(open.expires_at) <= world.now)
     refuse(409, "invitation_closed");
   return open;
-}
+};
 
 export const tenantRoutes: Routes = {
   "GET /api/session": ({ world }) => world.session,

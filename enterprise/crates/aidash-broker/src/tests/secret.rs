@@ -11,6 +11,7 @@ use aidash_capability::{
 		Attach, Destination, SealedSecretSource, SecretClaims, SecretSubject, mint_secret, sealed,
 	},
 };
+use aidash_gcp::capability::run_use::LentCredential;
 use async_trait::async_trait;
 use axum::{
 	Json, Router,
@@ -251,7 +252,7 @@ impl SecretFixture {
 				(SERVER_KID.into(), "aidash-server".into()),
 				(WORKER_KID.into(), "aidash-worker".into()),
 			]),
-			webhook_issuers: BTreeMap::from([(SERVER_KID.into(), "aidash-server".into())]),
+			server_issuers: BTreeMap::from([(SERVER_KID.into(), "aidash-server".into())]),
 			requests_per_second: 100.0,
 			burst: 100,
 			timeout: Duration::from_secs(5),
@@ -1079,6 +1080,129 @@ async fn cached_secrets_are_bound_to_the_tenant_and_current_generation() {
 	assert_eq!(f.upstream.calls.load(Ordering::SeqCst), 1);
 }
 
+/// The key of a model maker is a secret of the Tenant, and an answer of the Configurator spends it.
+#[tokio::test]
+async fn an_answer_spends_a_makers_key_only_while_it_goes_on() {
+	let f = SecretFixture::new().await;
+	let turn = aidash_capability::TurnSubject {
+		tenant_id: TENANT,
+		session: uuid::Uuid::new_v4(),
+		turn: uuid::Uuid::new_v4(),
+		call: uuid::Uuid::new_v4(),
+	};
+	let claims = SecretClaims {
+		workspace_id: None,
+		sub: SecretSubject::Configurator(turn),
+		..f.claims()
+	};
+	let go_on = |secret| {
+		*f.authority.2.lock().unwrap() = Some((turn.turn, LentCredential::Secret(secret)));
+	};
+	let refused = async || {
+		assert_error(
+			f.request(&claims, "GET", "/v1/forward/sse", Body::empty())
+				.await,
+			403,
+			"broker_rejected",
+			Some(claims.jti),
+		)
+		.await;
+	};
+	refused().await;
+	go_on(uuid::Uuid::new_v4());
+	refused().await;
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+
+	go_on(claims.secret_id);
+	// A Worker makes no answers, so its key cannot speak for one that goes on.
+	let of_a_worker = SecretClaims {
+		iss: "aidash-worker".into(),
+		kid: WORKER_KID.into(),
+		..claims.clone()
+	};
+	let worker = InMemorySigner::new(WORKER_KID.into(), [9; 32]);
+	assert_error(
+		f.request_signed(&of_a_worker, &worker, "GET", "/v1/forward/sse")
+			.await,
+		401,
+		"broker_rejected",
+		Some(claims.jti),
+	)
+	.await;
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+	let response = f
+		.request(&claims, "GET", "/v1/forward/sse", Body::empty())
+		.await;
+	assert_eq!(response.status(), 200);
+	let mut stream = response.into_body().into_data_stream();
+	assert!(stream.next().await.unwrap().is_ok());
+	*f.authority.2.lock().unwrap() = None;
+	let cut = tokio::time::timeout(Duration::from_secs(3), stream.next())
+		.await
+		.unwrap();
+	assert!(cut.is_none_or(|chunk| chunk.is_err()));
+	assert!(!f.upstream.completed.load(Ordering::SeqCst));
+	refused().await;
+	assert_eq!(f.upstream.calls.load(Ordering::SeqCst), 1);
+	assert_eq!(audit(&f, 0)["subject"], "configurator");
+}
+
+/// Nobody can be asked about such a call, so both signers could spend a maker's key at any time.
+#[tokio::test]
+async fn a_call_outside_a_run_and_an_answer_never_reaches_a_model_maker() {
+	let f = SecretFixture::new().await;
+	let id = uuid::Uuid::new_v4();
+	let of_the_tenant = |sub, host: &str| SecretClaims {
+		workspace_id: None,
+		sub,
+		destination: Destination {
+			origin: format!("https://{host}"),
+			path_prefix: "/api/".into(),
+		},
+		..f.claims()
+	};
+	for sub in [
+		SecretSubject::Workbench {
+			tenant_id: TENANT,
+			call: id,
+		},
+		SecretSubject::Operation {
+			tenant_id: TENANT,
+			operation: id,
+		},
+	] {
+		for host in [
+			"api.anthropic.com",
+			"generativelanguage.googleapis.com",
+			"api.openai.com",
+		] {
+			let claims = of_the_tenant(sub.clone(), host);
+			assert_error(
+				f.request(&claims, "GET", "/v1/forward/echo", Body::empty())
+					.await,
+				403,
+				"secret_destination_refused",
+				Some(claims.jti),
+			)
+			.await;
+		}
+	}
+	assert_eq!(f.source.reads.load(Ordering::SeqCst), 0);
+	let trial = SecretSubject::Workbench {
+		tenant_id: TENANT,
+		call: id,
+	};
+	let other = f
+		.request(
+			&of_the_tenant(trial, HOST),
+			"GET",
+			"/v1/forward/echo",
+			Body::empty(),
+		)
+		.await;
+	assert_eq!(other.status(), 200);
+}
+
 #[tokio::test]
 async fn a_sibling_workspace_outside_the_connection_scope_cannot_use_the_tenants_cached_secret() {
 	let f = SecretFixture::new().await;
@@ -1152,7 +1276,7 @@ async fn provider_tokens_and_server_key_worker_issuers_are_refused() {
 		jti: uuid::Uuid::new_v4(),
 		kid: SERVER_KID.into(),
 		tenant_id: TENANT,
-		workspace_id: WORKSPACE,
+		workspace_id: Some(WORKSPACE),
 		provider: "openrouter".into(),
 		credential: uuid::Uuid::from_u128(1),
 		version: "1".into(),

@@ -563,7 +563,7 @@ pub async fn preview_invitation(
 		.await?
 		.ok_or_else(no_invitation)?;
 	repository
-		.transact_tenant(outside, tenant, |state, now| {
+		.read_tenant(outside, tenant, |state, now| {
 			state.preview_invitation(token, now)
 		})
 		.await

@@ -56,7 +56,7 @@ const text = localized(
 );
 
 /** The work that one Agent alone does now, for as long as its lease lasts. */
-export function HeldClaims() {
+export const HeldClaims = () => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { task, open } = useTask();
@@ -81,9 +81,9 @@ export function HeldClaims() {
       }}
     </Loaded>
   );
-}
+};
 
-function ClaimCard({ claim, now }: { claim: WorkClaim; now: number }) {
+const ClaimCard = ({ claim, now }: { claim: WorkClaim; now: number }) => {
   const copy = useCopy(text);
   const { runName } = useTask();
   const clock = claimClock(claim, now);
@@ -147,14 +147,14 @@ function ClaimCard({ claim, now }: { claim: WorkClaim; now: number }) {
       )}
     </li>
   );
-}
+};
 
 /** Who holds the announced work now, whoever announced it then. */
-export function ClaimNow({
+export const ClaimNow = ({
   claim,
 }: {
   claim: NonNullable<BoardEntry["claim"]>;
-}) {
+}) => {
   const copy = useCopy(text);
   const { open, runName } = useTask();
   const now = useNow(1000);
@@ -173,4 +173,4 @@ export function ClaimNow({
         : copy.free}
     </StateBadge>
   );
-}
+};

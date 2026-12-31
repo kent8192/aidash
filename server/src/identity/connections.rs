@@ -1,4 +1,5 @@
-pub(super) mod mcp;
+mod consent;
+mod mcp;
 use super::*;
 use crate::{
 	models::{
@@ -29,7 +30,7 @@ pub(super) fn denied() -> Error {
 	app::Error::ForbiddenBecause(ForbiddenReason::WrongScope).into()
 }
 
-/// The Tenant whose row this transaction has locked, if `person` is in it and, for a change, also
+/// The Tenant of the scope, if `person` is in it and, for a change, also
 /// administrates it.
 pub(super) async fn access(
 	tx: &mut AtomicTransaction,
@@ -599,6 +600,59 @@ async fn give_key(
 	Reply::json(connected)
 }
 
+/// What the page of a provider sent the browser back with.
+struct Answer<'a> {
+	state: &'a str,
+	tenant: TenantId,
+	id: ConnectionId,
+	code: &'a str,
+}
+
+impl<'a> Answer<'a> {
+	/// A state that Aidash never made belongs to an authorization that nobody began.
+	fn of(req: &'a Request) -> Result<Self> {
+		let state = req.query.get("state").ok_or(Error::Unauthorized)?;
+		let mut parts = state.split('.');
+		Ok(Self {
+			state,
+			tenant: parts
+				.next()
+				.and_then(|tenant| tenant.parse().ok())
+				.ok_or(Error::Unauthorized)?,
+			id: parts
+				.next()
+				.and_then(|id| id.parse().ok())
+				.ok_or(Error::Unauthorized)?,
+			code: req
+				.query
+				.get("code")
+				.filter(|code| !code.is_empty())
+				.ok_or(Error::Unauthorized)?,
+		})
+	}
+}
+
+/// End the sign-in that a browser comes back from: at a model provider, or at an MCP server.
+pub(super) async fn callback(
+	store: &Store,
+	outside: &mut OutsideTx,
+	person: IdentityId,
+	req: &Request,
+) -> Result<()> {
+	let Answer { tenant, id, .. } = Answer::of(req)?;
+	let consents = store
+		.in_tenant(outside, tenant, async |tx| {
+			access(tx, tenant, person, true).await?;
+			Ok(consent::waits(&find_connection(tx, tenant, id).await?))
+		})
+		.await?;
+	if consents {
+		let exchange = consent::exchange()?;
+		return consent::finish(store, outside, person, req, &exchange).await;
+	}
+	mcp::callback(store, outside, person, req, &McpOAuth::new()?).await
+}
+
 fn metadata(row: Resource) -> Result<Metadata> {
 	Ok(Metadata {
 		id: row.secret_id.ok_or_else(missing)?,
@@ -696,11 +750,12 @@ async fn route(
 		&& matches!(path, ["connections" | "secrets", ..])
 		&& !reads
 	{
-		store
-			.in_tenant(outside, tenant, async |tx| {
-				access(tx, tenant, person, true).await
-			})
-			.await?;
+		let administers = async |tx: &mut AtomicTransaction| access(tx, tenant, person, true).await;
+		if method == "GET" {
+			store.tenant_tx(outside, tenant, administers).await?;
+		} else {
+			store.in_tenant(outside, tenant, administers).await?;
+		}
 		let reply = broker.manage(outside, person, tenant, path, req).await?;
 		if method != "GET" {
 			store.settle_tenant(outside, tenant).await?;
@@ -724,17 +779,7 @@ async fn route(
 			if body.credential.is_some() || body.secret.is_some() {
 				create(store, outside, tenant, person, body).await
 			} else if app::registry::inference_host(body.provider.trim()).is_some() {
-				// A model provider takes a key, which a person gives separately.
-				let created = store
-					.in_tenant(outside, tenant, async |tx| {
-						let (state, row) = changed(tx, tenant, person, |state, now| {
-							Ok(prepare(state, person, &body, ConnectionState::Pending, now)?.id())
-						})
-						.await?;
-						Ok(summary(state.registry.connection(row.id.into())?))
-					})
-					.await?;
-				Reply::json(created)
+				consent::begin(store, outside, tenant, person, &body, req).await
 			} else {
 				mcp::begin(
 					store,
@@ -748,29 +793,39 @@ async fn route(
 				.await
 			}
 		}
+		("GET", ["connections"]) => Ok(store
+			.tenant_tx(outside, tenant, async |tx| {
+				access(tx, tenant, person, false).await?;
+				Reply::json(
+					Connection::rows(tx, tenant.get())
+						.await?
+						.into_iter()
+						.filter(|row| row.revoked_at.is_none())
+						.map(|row| Ok(summary(&crate::store::registry::connection(row)?)))
+						.collect::<Result<Vec<_>>>()?,
+				)
+			})
+			.await?),
+		("GET", ["secrets"]) => Ok(store
+			.tenant_tx(outside, tenant, async |tx| {
+				access(tx, tenant, person, true).await?;
+				Reply::json(
+					Resource::rows(tx, tenant.get())
+						.await?
+						.into_iter()
+						.filter(|r| r.secret_id.is_some() && r.retired_at.is_none())
+						.map(metadata)
+						.collect::<Result<Vec<_>>>()?,
+				)
+			})
+			.await?),
 		(_, ["plan-connections", "chatgpt"]) => {
 			plan::handle(store, outside, tenant, person, req).await
 		}
 		_ => Ok(store
 			.in_tenant(outside, tenant, async |tx| {
-				access(tx, tenant, person, !reads).await?;
+				access(tx, tenant, person, true).await?;
 				match (method, path) {
-					("GET", ["connections"]) => Reply::json(
-						Connection::rows(tx, tenant.get())
-							.await?
-							.into_iter()
-							.filter(|row| row.revoked_at.is_none())
-							.map(|row| Ok(summary(&crate::store::registry::connection(row)?)))
-							.collect::<Result<Vec<_>>>()?,
-					),
-					("GET", ["secrets"]) => Reply::json(
-						Resource::rows(tx, tenant.get())
-							.await?
-							.into_iter()
-							.filter(|r| r.secret_id.is_some() && r.retired_at.is_none())
-							.map(metadata)
-							.collect::<Result<Vec<_>>>()?,
-					),
 					("PUT" | "DELETE", ["secrets", name]) => {
 						manage_secret(store, tx, tenant, name, req).await
 					}

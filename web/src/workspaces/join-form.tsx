@@ -15,7 +15,7 @@ import { historyDisclosure } from "./model";
  * An administrator lets themselves into a Restricted Workspace. Until then it
  * shows only what the list of Workspaces says, and asks for nothing inside.
  */
-export function JoinForm() {
+export const JoinForm = () => {
   const copy = useCopy(workspaceCopy);
   const { locale } = useI18n();
   const client = useQueryClient();
@@ -62,4 +62,4 @@ export function JoinForm() {
       />
     </form>
   );
-}
+};

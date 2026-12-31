@@ -5,6 +5,7 @@ use crate::{
 	api_schema::conformance::{answers, conforms},
 	database::test_root,
 	identity::People,
+	registry::Runner,
 	testing::{hire, rival, workspace},
 };
 use aidash_domain::{
@@ -14,11 +15,13 @@ use aidash_domain::{
 	message::{BoardEntryKind, NewMessage},
 	provider::usage::{ProviderCost, ReportedUsage},
 };
+use aidash_integrations::runner::RunnerHttp;
 use chrono::Utc;
 use http_body_util::BodyExt;
 use uuid::Uuid;
 
 mod inspection;
+mod lock_free;
 
 /// One person's browser.
 #[derive(Clone)]
@@ -161,6 +164,27 @@ fn task_of(task: &Value) -> TaskId {
 	serde_json::from_value(task["id"].clone()).unwrap()
 }
 
+/// The web app offers only what the Runner of the deployment can start.
+#[tokio::test]
+async fn a_session_names_the_external_agents_that_the_deployment_can_run() {
+	let (_db, mut store, _, _) = workspace().await;
+	let people = People::start().await;
+	test_root(async |outside| {
+		let [mut owner] = Browser::some(&mut store, &people, outside, ["owner"]).await;
+		owner.store.runner = Some(Runner::at(RunnerHttp {
+			endpoint: "https://runner.test".into(),
+			tls: Default::default(),
+		}));
+		let session = owner.get(outside, "/api/session").await;
+		let all = json!(["claude_code", "codex", "antigravity"]);
+		assert_eq!(session["harnesses"], all);
+		owner.store.runner = Some(Runner::without_external_agents());
+		let session = owner.get(outside, "/api/session").await;
+		assert_eq!(session["harnesses"], json!([]));
+	})
+	.await;
+}
+
 #[tokio::test]
 async fn what_a_tenant_owns_is_listed_where_its_workspaces_may_use_it() {
 	let (_db, mut store, _, _) = workspace().await;
@@ -170,6 +194,7 @@ async fn what_a_tenant_owns_is_listed_where_its_workspaces_may_use_it() {
 		let session = owner.get(outside, "/api/session").await;
 		let personal = session["default_tenant_id"].as_str().unwrap();
 		assert_eq!(owner.get(outside, "/api/tenants").await[0]["id"], personal);
+		assert_eq!(session["harnesses"], json!([]), "no Runner has them here");
 		let (tenant, ws) = owner.tenant(outside).await;
 		let at = |tail: &str| format!("{tenant}/{tail}");
 

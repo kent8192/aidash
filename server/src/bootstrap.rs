@@ -141,12 +141,17 @@ async fn execute() -> Result<()> {
 			let _issuer = workload::prepare_migration(&settings).await?;
 			return migrate(url, &args).await;
 		}
-		"server" | "serve" | "worker" | "preview-gateway" | "egress-gateway" | "issuer-only" => {}
+		"server" | "serve" | "worker" | "preview-gateway" | "egress-gateway" | "issuer-only"
+		| configurator_model::NAME => {}
 		_ => return Err(Error::Invalid(
-			"expected server, worker, preview-gateway, egress-gateway, issuer-only, migrate, setup-roles or openapi"
+			"expected server, worker, preview-gateway, egress-gateway, issuer-only, migrate, setup-roles, configurator-model or openapi"
 				.into(),
 		)),
 	}
+	// Wrong arguments are told before anything connects.
+	let lending = (command == configurator_model::NAME)
+		.then(|| configurator_model::Command::parse(&args))
+		.transpose()?;
 	let issuer = if matches!(command.as_str(), "server" | "serve" | "issuer-only") {
 		workload::start(&settings).await?
 	} else {
@@ -173,13 +178,22 @@ async fn execute() -> Result<()> {
 	store.receipt_keys = crate::tasks::ReceiptKeys::from_env()?;
 	let extension = build::current().extension;
 	store.sign_in = extension.sign_in()?;
-	// Wrong settings stop the start, not the first prompt.
-	extension.configurator_model()?;
 	extension.install(&mut store)?;
-	database::run_owner(database::run_root(async |outside| {
-		crate::identity::configure(&mut store, outside).await
+	let lent = database::run_owner(database::run_root(async |outside| {
+		crate::identity::configure(&mut store, outside).await?;
+		match lending {
+			Some(lending) => lending
+				.run(&store, outside, std::io::stdin())
+				.await
+				.map(Some),
+			None => Ok(None),
+		}
 	}))
 	.await?;
+	if let Some(told) = lent {
+		println!("{told}");
+		return Ok(());
+	}
 	let (sender, stop_rx) = watch::channel(false);
 	let mut background = tokio::task::JoinSet::new();
 	for (name, service) in extension.services(&store, stop_rx.clone()) {

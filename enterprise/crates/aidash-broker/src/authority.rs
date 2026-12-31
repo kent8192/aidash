@@ -3,25 +3,27 @@
 // See enterprise/LICENSE.
 
 //! A signature binds the Run, but only the server can say that its lease is still current
-//! and that its Workspace may still use the credential.
-use aidash_gcp::capability::run_use::RunUse;
+//! and that its Workspace may still use the credential. The same holds for an answer of the
+//! Tenant Configurator, which has no lease but an end.
+use aidash_gcp::capability::run_use::CredentialUse;
 use std::{sync::Arc, time::Duration};
 
 #[async_trait::async_trait]
 pub trait RunAuthority: Send + Sync {
 	/// A missing, stale or unreachable lease grants no access, nor does a Connection whose
-	/// `ConnectionWorkspaceScope` leaves the Run's Workspace out.
-	async fn current(&self, asked: RunUse) -> bool;
+	/// `ConnectionWorkspaceScope` leaves the Run's Workspace out. An answer that has ended, or
+	/// whose person administers the Tenant no more, gets none either.
+	async fn current(&self, asked: CredentialUse) -> bool;
 }
 
 #[derive(Clone)]
 pub(crate) struct Lease {
 	authority: Arc<dyn RunAuthority>,
-	asked: RunUse,
+	asked: CredentialUse,
 }
 
 impl Lease {
-	pub(crate) fn new(authority: &Arc<dyn RunAuthority>, asked: RunUse) -> Self {
+	pub(crate) fn new(authority: &Arc<dyn RunAuthority>, asked: CredentialUse) -> Self {
 		Self {
 			authority: authority.clone(),
 			asked,

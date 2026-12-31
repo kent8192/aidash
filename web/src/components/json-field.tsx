@@ -15,7 +15,7 @@ const text = localized(
 );
 
 /** A box for JSON that says when what was typed is none. */
-export function JsonField({
+export const JsonField = ({
   label,
   hint,
   object = false,
@@ -32,7 +32,7 @@ export function JsonField({
   value: string;
   readOnly?: boolean;
   onChange: (value: string) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const wrong =
     value.trim() !== "" &&
@@ -62,4 +62,4 @@ export function JsonField({
       />
     </Field>
   );
-}
+};

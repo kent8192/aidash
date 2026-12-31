@@ -19,6 +19,7 @@ locals {
   broker_image = local.broker_image_digest == null ? null : "us-central1-docker.pkg.dev/${var.project_id}/aidash/broker@${local.broker_image_digest}"
   // The server signs Tenant Secret Capability Tokens with a key of its own, and
   // the broker accepts both issuers' public keys (ADR 0005 amendment, ADR 0095).
+  // The same key asks the Credential Broker for the Tenant Configurator (ADR 0292).
   // The worker's existing issuer must stay identical for provider and Tenant
   // Secret tokens, so it is named once here and passed to both brokers.
   tenant_secret_issuer = "aidash-server"
@@ -81,6 +82,10 @@ module "credential_broker" {
   signing_version              = each.value.signing_version
   verification_versions        = each.value.verification_versions
   issuer                       = local.worker_issuer
+  // The server asks for the Tenant Configurator, and only for it.
+  secondary_signing_key_id        = each.value.tenant_secret_signing_key_id
+  secondary_verification_versions = each.value.tenant_secret_verification_versions
+  secondary_issuer                = local.tenant_secret_issuer
 }
 // This same service serves /v1/connections/{exchange,refresh,revoke} and
 // /v1/forward connection claims. It derives -oauth- from its -tsec- prefix.

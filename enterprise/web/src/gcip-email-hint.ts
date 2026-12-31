@@ -8,7 +8,7 @@ export const EMAIL_KEY = "aidash.gcip.email";
 // cannot leave the address in sessionStorage. The module
 // keeps the taken value so a development StrictMode re-render still sees it.
 let takenEmailHint: string | undefined;
-export function takeEmailHint() {
+export const takeEmailHint = () => {
   if (takenEmailHint !== undefined) return takenEmailHint;
   try {
     takenEmailHint = sessionStorage.getItem(EMAIL_KEY) ?? "";
@@ -17,11 +17,11 @@ export function takeEmailHint() {
     takenEmailHint = "";
   }
   return takenEmailHint;
-}
-export function clearEmailHint() {
+};
+export const clearEmailHint = () => {
   try {
     sessionStorage.removeItem(EMAIL_KEY);
   } catch {
     // Storage unavailable; nothing to clear.
   }
-}
+};

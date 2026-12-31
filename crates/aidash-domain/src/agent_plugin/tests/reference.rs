@@ -86,6 +86,8 @@ fn a_github_source_names_one_commit(#[case] url: &str, #[case] accepted: bool) {
 #[case::marketplace_range(json!({"kind": "marketplace", "plugin_id": uuid::Uuid::nil(), "version": "^1"}), false)]
 #[case::artifact(json!({"kind": "artifact", "artifact_id": uuid::Uuid::nil(), "version": 4}), true)]
 #[case::artifact_without_a_version(json!({"kind": "artifact", "artifact_id": uuid::Uuid::nil(), "version": 0}), false)]
+#[case::authored(json!({"kind": "authored", "digest": plugin("acme-tools", &["lint"]).digest}), true)]
+#[case::authored_as_another_package(json!({"kind": "authored", "digest": plugin("acme-tools", &["deploy"]).digest}), false)]
 fn every_source_names_one_version(#[case] source: Value, #[case] accepted: bool) {
 	let mut reference = reference("acme-tools", &["lint"]);
 	reference.source = serde_json::from_value(source.clone()).unwrap();
@@ -158,10 +160,14 @@ fn the_longest_accepted_source_still_yields_a_valid_skill_origin() {
 		name: "a".repeat(64),
 		..loaded.skills[0].clone()
 	};
-	let source = PluginSource::Github { url: longest() };
-	source.validate().unwrap();
+	let authored = PluginSource::Authored {
+		digest: loaded.digest.clone(),
+	};
+	for source in [PluginSource::Github { url: longest() }, authored] {
+		source.validate().unwrap();
 
-	let attachment = skill.attachment(&loaded.digest, &source);
+		let attachment = skill.attachment(&loaded.digest, &source);
 
-	assert!(skills::validate(&attachment).is_ok());
+		assert!(skills::validate(&attachment).is_ok());
+	}
 }

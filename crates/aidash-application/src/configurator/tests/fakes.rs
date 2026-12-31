@@ -23,6 +23,21 @@ pub(super) fn fails(error: Error) -> Reply {
 	}
 }
 
+pub(super) fn refuses_the_key() -> Reply {
+	fails(Error::ProviderRejected {
+		status: 401,
+		reason: "upstream rejected the request".into(),
+	})
+}
+
+pub(super) fn throttled(status: u16) -> Reply {
+	fails(Error::Port(Box::new(crate::recovery::ProviderThrottle {
+		status,
+		retry_after: None,
+		reason: "Not now".into(),
+	})))
+}
+
 pub(super) fn renewed() -> Reply {
 	Reply {
 		is_renewed: true,
@@ -89,15 +104,17 @@ impl Reply {
 }
 
 /// Gives the planned replies in their order and remembers what it was asked.
-pub(super) struct Engine {
+pub(super) struct ScriptedEngine {
 	repository: Arc<MemoryRepository>,
 	tenant: TenantId,
 	replies: Mutex<VecDeque<Reply>>,
 	pub(super) asked: Mutex<Vec<ModelRequest>>,
 	pub(super) calls: Mutex<Vec<EngineCall>>,
+	/// The provider's name of the model in each call.
+	pub(super) models: Mutex<Vec<String>>,
 }
 
-impl Engine {
+impl ScriptedEngine {
 	pub(super) fn plan(&self, replies: impl IntoIterator<Item = Reply>) {
 		self.replies.lock().unwrap().extend(replies);
 	}
@@ -126,20 +143,22 @@ impl Engine {
 }
 
 #[async_trait]
-impl ConfiguratorModels for Arc<Engine> {
+impl ConfiguratorModels for Arc<ScriptedEngine> {
 	async fn bind(
 		&self,
 		_: &mut OutsideTx,
 		call: EngineCall,
-		_: &ModelConfig,
+		definition: &ModelConfig,
 	) -> Result<Arc<dyn ModelProvider>> {
 		self.calls.lock().unwrap().push(call);
+		let model = definition.model_id.clone();
+		self.models.lock().unwrap().push(model);
 		Ok(self.clone())
 	}
 }
 
 #[async_trait]
-impl ModelProvider for Engine {
+impl ModelProvider for ScriptedEngine {
 	async fn infer(
 		&self,
 		_: &mut OutsideTx,
@@ -169,41 +188,11 @@ impl ModelProvider for Engine {
 	}
 }
 
-/// Runs the same replies as an External Agent would: in a loop of its own.
-#[async_trait]
-impl ConfiguratorAgents for Arc<Engine> {
-	async fn answer(
-		&self,
-		outside: &mut OutsideTx,
-		call: EngineCall,
-		prompt: AgentPrompt,
-		tools: &dyn ConfiguratorTools,
-		say: &(dyn Fn(String) + Send + Sync),
-	) -> Result<ReportedUsage> {
-		self.calls.lock().unwrap().push(call);
-		self.asked.lock().unwrap().push(ModelRequest {
-			instructions: format!("{}\n{}", prompt.instructions, prompt.prompt),
-			..ModelRequest::default()
-		});
-		loop {
-			let reply = self
-				.reply(outside, |text| say(text.to_owned()))
-				.await
-				.result?;
-			if reply.tool_calls.is_empty() {
-				return Ok(reply.reported);
-			}
-			for call in reply.tool_calls {
-				tools.call(outside, call.name, call.arguments).await?;
-			}
-		}
-	}
-}
-
-/// A Registry of Plugins that all have the same files: a Skill and the server `docs`.
+/// A Registry of Plugins. Whatever is fetched has the same files: a Skill and the server `docs`.
 #[derive(Default)]
 pub(super) struct Plugins {
 	pub(super) rows: Mutex<BTreeMap<PluginId, TenantPlugin>>,
+	kept: Mutex<BTreeMap<PluginId, Vec<PluginFile>>>,
 	/// Never answers when somebody fetches a package.
 	pub(super) hangs: bool,
 }
@@ -245,11 +234,14 @@ impl PluginRepository for Plugins {
 		}
 		Ok(files())
 	}
+	async fn admit(&self, _: &mut OutsideTx, _: RunAuthority) -> Result<()> {
+		unreachable!("no Run works here")
+	}
 	async fn artifact(
 		&self,
 		_: &mut OutsideTx,
 		_: WorkspaceId,
-		_: Actor<'_>,
+		_: Principal,
 		_: ArtifactVersionRef,
 	) -> Result<(Artifact, Vec<PluginFile>)> {
 		unreachable!("nobody here can read an Artifact")
@@ -259,25 +251,26 @@ impl PluginRepository for Plugins {
 		_: &mut OutsideTx,
 		_: TenantAccess,
 		plugin: &TenantPlugin,
-		_: &[PluginFile],
+		files: &[PluginFile],
 	) -> Result<TenantPlugin> {
 		self.rows.lock().unwrap().insert(plugin.id, plugin.clone());
+		self.kept.lock().unwrap().insert(plugin.id, files.to_vec());
 		Ok(plugin.clone())
 	}
-	async fn get(&self, _: Caller<'_>, id: PluginId) -> Result<TenantPlugin> {
+	async fn get(&self, _: Caller, id: PluginId) -> Result<TenantPlugin> {
 		let row = self.rows.lock().unwrap().get(&id).cloned();
 		row.ok_or_else(|| Error::NotFound("Plugin".into()))
 	}
-	async fn list(&self, _: Caller<'_>) -> Result<Vec<TenantPlugin>> {
+	async fn list(&self, _: Caller) -> Result<Vec<TenantPlugin>> {
 		Ok(self.rows.lock().unwrap().values().cloned().collect())
 	}
 	async fn pinned_files(
 		&self,
 		_: &mut OutsideTx,
-		_: Caller<'_>,
-		_: &TenantPlugin,
+		_: Caller,
+		plugin: &TenantPlugin,
 	) -> Result<Vec<PluginFile>> {
-		Ok(files())
+		Ok(self.kept.lock().unwrap()[&plugin.id].clone())
 	}
 	async fn record_check(
 		&self,
@@ -292,10 +285,10 @@ impl PluginRepository for Plugins {
 		self.rows.lock().unwrap().insert(plugin.id, plugin.clone());
 		Ok(())
 	}
-	async fn data(&self, _: Actor<'_>, _: DataKey<'_>) -> Result<StoredData> {
+	async fn data(&self, _: Principal, _: DataKey<'_>) -> Result<StoredData> {
 		unreachable!("only a Run has data")
 	}
-	async fn compare_and_save(&self, _: Actor<'_>, _: i64, _: &PluginData) -> Result<()> {
+	async fn compare_and_save(&self, _: Principal, _: i64, _: &PluginData) -> Result<()> {
 		unreachable!("only a Run has data")
 	}
 }
@@ -307,7 +300,7 @@ impl PluginTrialHost for Trials {
 	async fn isolate(
 		&self,
 		_: &mut OutsideTx,
-		_: Caller<'_>,
+		_: Caller,
 		_: SessionScope,
 		_: &AgentPluginRef,
 		_: &[PluginFile],
@@ -394,9 +387,7 @@ pub(super) struct World {
 	pub(super) repository: Arc<MemoryRepository>,
 	pub(super) tenant: TenantId,
 	pub(super) owner: IdentityId,
-	pub(super) engine: Arc<Engine>,
-	pub(super) runs_agents: bool,
-	pub(super) system: Option<SystemModel>,
+	pub(super) engine: Arc<ScriptedEngine>,
 	pub(super) plugins: Plugins,
 	pub(super) scripts: Scripts,
 	pub(super) events: Events,
@@ -408,13 +399,14 @@ pub(super) fn bare(kind: TenantKind) -> TenantState {
 	TenantState::new(tenant(Uuid::new_v4().into(), kind, owner, Utc::now()))
 }
 
-/// A Shared Tenant whose one Model asks for no key.
+/// A Shared Tenant whose one Model asks for no key and answers in the Configurator.
 pub(super) fn shared() -> TenantState {
 	let mut state = bare(TenantKind::Shared);
 	let (owner, now) = (state.tenant.owner_identity_id, Utc::now());
-	state
+	let model = state
 		.register_model(owner, "Local".into(), keyless_model(), None, now)
 		.unwrap();
+	state.set_configurator_model(owner, Some(model.id)).unwrap();
 	state
 }
 
@@ -457,18 +449,17 @@ impl World {
 		let repository = Arc::new(MemoryRepository::of_tenant(state));
 		repository.set_time(Utc::now());
 		Self {
-			engine: Arc::new(Engine {
+			engine: Arc::new(ScriptedEngine {
 				repository: repository.clone(),
 				tenant,
 				replies: Mutex::default(),
 				asked: Mutex::default(),
 				calls: Mutex::default(),
+				models: Mutex::default(),
 			}),
 			repository,
 			tenant,
 			owner,
-			runs_agents: false,
-			system: None,
 			plugins: Plugins::default(),
 			scripts: Scripts::default(),
 			events: Events::default(),
@@ -479,10 +470,6 @@ impl World {
 		Configurator {
 			repository: &self.repository,
 			models: &self.engine,
-			agents: self
-				.runs_agents
-				.then_some(&self.engine as &dyn ConfiguratorAgents),
-			system: self.system.clone(),
 			plugins: &self.plugins,
 			trials: &Trials,
 			scripts: &self.scripts,
@@ -509,19 +496,19 @@ impl World {
 		session: Uuid,
 		prompt: &str,
 	) -> Result<ConfiguratorMessage> {
-		let prompt = NewPrompt {
-			prompt: prompt.into(),
-			selected_engine: None,
-		};
+		let prompt = prompt.into();
+		self.send(outside, session, NewPrompt::Prompt { prompt })
+			.await
+	}
+
+	pub(super) async fn send(
+		&self,
+		outside: &mut OutsideTx,
+		session: Uuid,
+		new: NewPrompt,
+	) -> Result<ConfiguratorMessage> {
 		self.configurator()
-			.say(
-				outside,
-				self.tenant,
-				self.owner,
-				session,
-				prompt,
-				&self.events,
-			)
+			.say(outside, self.tenant, self.owner, session, new, &self.events)
 			.await
 	}
 

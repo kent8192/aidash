@@ -151,19 +151,19 @@ type CodeError =
   | "codeFailed";
 // Where a sign-in stands when GCIP still wants a second factor.
 type Step = "challenge" | "enroll";
-function codeOf(error: unknown) {
+const codeOf = (error: unknown) => {
   return typeof error === "object" && error !== null && "code" in error
     ? error.code
     : undefined;
-}
-function stepOf(error: unknown): Step | undefined {
+};
+const stepOf = (error: unknown): Step | undefined => {
   const code = codeOf(error);
   if (code === SECOND_FACTOR_REQUIRED) return "challenge";
   return code === ENROLLMENT_REQUIRED ? "enroll" : undefined;
-}
+};
 // A restart is the only way forward when the pending sign-in itself is gone.
 const RESTART: CodeError[] = ["expired", "unsupportedFactor", "notEnabled"];
-function codeErrorOf(error: unknown): CodeError {
+const codeErrorOf = (error: unknown): CodeError => {
   switch (codeOf(error)) {
     case "auth/invalid-verification-code":
       return "wrongCode";
@@ -183,9 +183,9 @@ function codeErrorOf(error: unknown): CodeError {
     default:
       return "codeFailed";
   }
-}
+};
 // Exchange a fresh GCIP ID token for the opaque Aidash session.
-async function exchange(state: string, token: string) {
+const exchange = async (state: string, token: string) => {
   const response = await fetch("/auth/gcip/exchange", {
     method: "POST",
     credentials: "same-origin",
@@ -205,19 +205,19 @@ async function exchange(state: string, token: string) {
   )
     throw new Error();
   return result.return_to;
-}
-async function release(client: GcipClient | undefined) {
+};
+const release = async (client: GcipClient | undefined) => {
   try {
     await client?.close();
   } finally {
     await clearGcipStorage();
   }
-}
-async function federated(
+};
+const federated = async (
   client: GcipClient,
   provider: string,
   loginHint?: string,
-) {
+) => {
   try {
     return await client.popup(provider, loginHint);
   } catch (error) {
@@ -230,14 +230,14 @@ async function federated(
     // The URL keeps the transaction state across the provider round trip.
     return client.redirect(provider, loginHint);
   }
-}
+};
 /** Marks a transaction whose only provider was opened without asking. */
 const OPENED_KEY = "aidash.gcip.opened";
 /**
  * Whether to go straight to the only provider. It happens once for each
  * transaction: someone who comes back without signing in gets the button.
  */
-function mayOpenDirectly(state: string): boolean {
+const mayOpenDirectly = (state: string): boolean => {
   try {
     if (sessionStorage.getItem(OPENED_KEY) === state) return false;
     sessionStorage.setItem(OPENED_KEY, state);
@@ -245,14 +245,14 @@ function mayOpenDirectly(state: string): boolean {
   } catch {
     return false;
   }
-}
-export default function GcipSignIn({
+};
+const GcipSignIn = ({
   locale,
   setLocale,
 }: {
   locale: Locale;
   setLocale: (locale: Locale) => void;
-}) {
+}) => {
   const text = copy[locale];
   const params = new URLSearchParams(window.location.search);
   const state = params.get("state");
@@ -713,4 +713,5 @@ export default function GcipSignIn({
       {message && <Notice role="status">{text[message]}</Notice>}
     </AuthCard>
   );
-}
+};
+export default GcipSignIn;

@@ -11,33 +11,33 @@ export type Window = (typeof windows)[number];
 export const DEFAULT_WINDOW: Window = "360";
 
 /** What somebody has seen already comes last; the server orders the rest. */
-export function orderAlerts(alerts: readonly RunAlert[]): RunAlert[] {
+export const orderAlerts = (alerts: readonly RunAlert[]): RunAlert[] => {
   return [...alerts].sort(
     (left, right) => Number(left.acknowledged) - Number(right.acknowledged),
   );
-}
+};
 
 /**
  * Whether the window starts before changes of state were recorded: `never`
  * when none was so far, or since when.
  */
-export function missingBefore({
+export const missingBefore = ({
   generated_at,
   window_minutes,
   transitions_recorded_from: since,
 }: Pick<
   WorkspaceMonitoring,
   "generated_at" | "window_minutes" | "transitions_recorded_from"
->): "never" | { since: string } | null {
+>): "never" | { since: string } | null => {
   if (since === null) return "never";
   const start = Date.parse(generated_at) - window_minutes * 60_000;
   return Date.parse(since) > start ? { since } : null;
-}
+};
 
 /** The tools that fail most come first; between equals, the busier one. */
-export function orderFailures(
+export const orderFailures = (
   tools: readonly MonitoringToolFailure[],
-): MonitoringToolFailure[] {
+): MonitoringToolFailure[] => {
   return [...tools].sort(
     (left, right) =>
       right.failure_rate - left.failure_rate ||
@@ -45,13 +45,13 @@ export function orderFailures(
       right.total_calls - left.total_calls ||
       left.tool_name.localeCompare(right.tool_name),
   );
-}
+};
 
 /** A round end for an axis that starts at zero, and its lines on the way. */
-export function axisFor(
+export const axisFor = (
   highest: number,
   whole: boolean,
-): { top: number; ticks: number[] } {
+): { top: number; ticks: number[] } => {
   const scale = scaleLinear()
     .domain([0, highest > 0 ? highest : 1])
     .nice(4);
@@ -59,7 +59,7 @@ export function axisFor(
     .ticks(4)
     .filter((tick) => !whole || Number.isInteger(tick));
   return { top: scale.domain()[1], ticks };
-}
+};
 
 /** How far apart the names of columns are, in minutes. */
 const strides = [10, 20, 30, 60, 120, 180, 240, 360, 720, 1440, 2880];
@@ -67,11 +67,11 @@ const strides = [10, 20, 30, 60, 120, 180, 240, 360, 720, 1440, 2880];
  * Which columns are named: those that begin at a round time, as many as have
  * room beside each other.
  */
-export function namedColumns(
+export const namedColumns = (
   buckets: readonly { bucket_start: string; bucket_end: string }[],
   columnWidth: number,
   nameWidth: number,
-): number[] {
+): number[] => {
   if (buckets.length === 0 || columnWidth <= 0) return [];
   const starts = buckets.map(({ bucket_start }) => new Date(bucket_start));
   const minutes =
@@ -85,10 +85,10 @@ export function namedColumns(
     const hasRoom = middle + nameWidth / 2 <= buckets.length * columnWidth;
     return minute % stride === 0 && hasRoom ? [at] : [];
   });
-}
+};
 
 /** Values that have nothing on either side, where a line has no length. */
-export function lonely(values: readonly (number | null)[]): number[] {
+export const lonely = (values: readonly (number | null)[]): number[] => {
   return values.flatMap((value, at) =>
     value !== null &&
     (values[at - 1] ?? null) === null &&
@@ -96,4 +96,4 @@ export function lonely(values: readonly (number | null)[]): number[] {
       ? [at]
       : [],
   );
-}
+};

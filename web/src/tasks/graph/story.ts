@@ -210,7 +210,7 @@ const inOrder = <T>(list: readonly T[], at: (entry: T) => string): T[] =>
  * Turns the records of a Task into who takes part in it and what happens
  * between them. It reads no clock: a story of the same records is the same.
  */
-export function tell(records: Records): Story {
+export const tell = (records: Records): Story => {
   const { task, artifacts } = records;
   const messages = inOrder(records.messages, (entry) => entry.created_at);
   const candidates = inOrder(records.candidates, (entry) => entry.created_at);
@@ -534,15 +534,15 @@ export function tell(records: Records): Story {
     events,
     landmarks: landmarksOf(events),
   };
-}
+};
 
-function questionsOf(
+const questionsOf = (
   task: TaskDetail,
   messages: Message[],
   candidates: CompletionCandidate[],
   judgments: Judgment[],
   closed: number | null,
-): QuestionNode[] {
+): QuestionNode[] => {
   const waiting = new Set(
     task.runs
       .filter(({ wait_reason }) => wait_reason === "human_question")
@@ -612,14 +612,14 @@ function questionsOf(
     });
   }
   return questions;
-}
+};
 
-function claimNode(
+const claimNode = (
   claim: WorkClaim,
   /** The Board's entries about it, one for each grant. */
   announced: Message[],
   closed: number | null,
-): ClaimNode {
+): ClaimNode => {
   const from = time(claim.initial_granted_at);
   // The row tells about its newest grant only.
   const earlier = announced.filter(
@@ -654,16 +654,16 @@ function claimNode(
     estimated: false,
   });
   return { kind: "claim", id: claim.id, born: grants[0].from, claim, grants };
-}
+};
 
-function runNodes(
+const runNodes = (
   { task, artifacts, candidates, judgments, activities }: Records,
   messages: Message[],
   claims: ClaimNode[],
   questions: QuestionNode[],
   from: number,
   closed: number | null,
-): RunNode[] {
+): RunNode[] => {
   // No row says when a Run started, but everything that it did does.
   const traces = new Map<string, number[]>();
   const trace = (run: string, at: number) => {
@@ -725,10 +725,10 @@ function runNodes(
       now: null,
     };
   });
-}
+};
 
 /** Adds what the Run waits for now, where nothing else in the story tells. */
-function currentWait({ run, turns, waits, born }: RunNode): void {
+const currentWait = ({ run, turns, waits, born }: RunNode): void => {
   const reason = run.wait_reason;
   if (reason && !waits.some((wait) => wait.until === null))
     waits.push({
@@ -737,14 +737,14 @@ function currentWait({ run, turns, waits, born }: RunNode): void {
       reason,
     });
   waits.sort((left, right) => left.from - right.from);
-}
+};
 
-function consentsOf(
+const consentsOf = (
   approvals: Approval[],
   task: TaskDetail,
   runs: ReadonlyMap<string, RunNode>,
   closed: number | null,
-): ConsentNode[] {
+): ConsentNode[] => {
   const calls = new Map<string, Approval[]>();
   for (const approval of inOrder(approvals, (entry) => entry.created_at))
     if (approval.task_id === task.id && runs.has(approval.run_id))
@@ -772,15 +772,15 @@ function consentsOf(
       ),
     };
   });
-}
+};
 /**
  * No row says when a person decided. The call left right after a consent, and
  * after a refusal the Run went on without it.
  */
-function decidedAt(
+const decidedAt = (
   approvals: Approval[],
   run: RunNode | undefined,
-): number | null {
+): number | null => {
   const sent = approvals.flatMap((approval) =>
     approval.kind === "operation"
       ? [approval.dependent_work_stopped_at ?? approval.dispatched_at]
@@ -792,9 +792,9 @@ function decidedAt(
   return (
     run?.turns.find(({ from }) => from > asked)?.from ?? run?.ended ?? null
   );
-}
+};
 
-function landmarksOf(events: StoryEvent[]): Landmark[] {
+const landmarksOf = (events: StoryEvent[]): Landmark[] => {
   const landmarks: Landmark[] = [];
   const first = (kind: Landmark["kind"], event: StoryEvent) => {
     if (!landmarks.some((landmark) => landmark.kind === kind))
@@ -828,14 +828,14 @@ function landmarksOf(events: StoryEvent[]): Landmark[] {
     }
   }
   return landmarks;
-}
+};
 
 /** Whether stepping through the story halts here; the rest only goes with it. */
-export function isStop({ verb }: StoryEvent): boolean {
+export const isStop = ({ verb }: StoryEvent): boolean => {
   return verb !== "bundled" && verb !== "noticed" && verb !== "read";
-}
+};
 /** The layer without which a node has no place in the picture. */
-export function layerOf(node: StoryNode): Layer | null {
+export const layerOf = (node: StoryNode): Layer | null => {
   switch (node.kind) {
     case "claim":
       return "claims";
@@ -852,4 +852,4 @@ export function layerOf(node: StoryNode): Layer | null {
     case "person":
       return null;
   }
-}
+};

@@ -23,7 +23,7 @@ for (const name of files) {
       definitions.set(decl.name.text, decl.type);
   }
 }
-function properties(type) {
+const properties = (type) => {
   const props = {},
     required = [];
   for (const symbol of checker.getPropertiesOfType(type)) {
@@ -38,8 +38,8 @@ function properties(type) {
     properties: props,
     ...(required.length ? { required } : {}),
   };
-}
-function schema(node) {
+};
+const schema = (node) => {
   const K = ts.SyntaxKind;
   switch (node.kind) {
     case K.BooleanKeyword:
@@ -82,7 +82,7 @@ function schema(node) {
     }
   }
   throw Error("Unhandled type " + node.getText());
-}
+};
 const rows = [];
 for (const [name, node] of definitions) {
   if (name === "Json") continue;

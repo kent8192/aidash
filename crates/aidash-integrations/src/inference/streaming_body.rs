@@ -1066,11 +1066,10 @@ file_id: uuid::Uuid::from_u128(7), version: 1,
 				_endpoint: &str,
 				_source: &aidash_application::provider_access::Source,
 			) -> Result<aidash_application::provider_access::Access> {
-				Ok(aidash_application::provider_access::Access {
-					endpoint: self.endpoint.clone(),
-					bearer: secrecy::SecretString::from("tok"),
-					keyless: None,
-				})
+				Ok(aidash_application::provider_access::Access::direct(
+					self.endpoint.clone(),
+					secrecy::SecretString::from("tok"),
+				))
 			}
 			async fn check(
 				&self,

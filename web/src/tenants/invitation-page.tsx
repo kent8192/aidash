@@ -27,7 +27,7 @@ import { tenantCopy } from "./copy";
 const isGone = (error: unknown) => [404, 409].includes(statusOf(error) ?? 0);
 
 /** An invited person sees who asks them where before they join anything. */
-export function InvitationPage() {
+export const InvitationPage = () => {
   const copy = useCopy(tenantCopy);
   const shell = useCopy(shellCopy);
   const { token } = useParams({ from: "/arriving/invitations/$token" });
@@ -55,15 +55,15 @@ export function InvitationPage() {
       </Loaded>
     </AuthCard>
   );
-}
+};
 
-function AcceptForm({
+const AcceptForm = ({
   token,
   invitation: { inviter_name, role, workspace_labels, expires_at },
 }: {
   token: string;
   invitation: InvitationPreview;
-}) {
+}) => {
   const copy = useCopy(tenantCopy);
   const { locale } = useI18n();
   const client = useQueryClient();
@@ -134,4 +134,4 @@ function AcceptForm({
       </div>
     </form>
   );
-}
+};

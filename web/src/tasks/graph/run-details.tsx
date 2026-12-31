@@ -47,7 +47,7 @@ import { workOf } from "./words";
 type RunProps = DetailsProps & { node: RunNode };
 
 /** What a Run does right now, all that it did before, and what it holds. */
-export function RunDetails(props: RunProps) {
+export const RunDetails = (props: RunProps) => {
   const { node, story, words, at, pick } = props;
   const copy = useCopy(detailsCopy);
   const task = useCopy(taskWords);
@@ -125,10 +125,10 @@ export function RunDetails(props: RunProps) {
       </div>
     </>
   );
-}
+};
 
 /** What a person may do about this one Run while it works. */
-function RunControls({ node, story, words }: RunProps) {
+const RunControls = ({ node, story, words }: RunProps) => {
   const { run } = node;
   const navigate = useNavigate();
   const { workspace, identity } = useWorkspace();
@@ -154,23 +154,23 @@ function RunControls({ node, story, words }: RunProps) {
       />
     </div>
   );
-}
+};
 
 const isGoingOn = ({ from, until }: ThreadEntry, at: number): boolean =>
   from <= at && (until === null || at < until);
 
 /** A square that beats while something goes on. */
-function Pulse() {
+const Pulse = () => {
   return (
     <span
       aria-hidden
       className="size-2 shrink-0 rounded-[2px] bg-current motion-safe:animate-pulse"
     />
   );
-}
+};
 
 /** What the Run does at this moment, for how long, and what it used so far. */
-function NowBar({ node, story, words, at, live }: RunProps) {
+const NowBar = ({ node, story, words, at, live }: RunProps) => {
   const copy = useCopy(detailsCopy);
   const { locale } = useI18n();
   const engineName = useEngineName();
@@ -216,17 +216,17 @@ function NowBar({ node, story, words, at, live }: RunProps) {
       </p>
     </div>
   );
-}
+};
 
 const PAGE = 100;
 /** Nearer to the end than this, someone reads along. */
 const NEAR_END = 32;
 
 /** Grows at its end, and stays there for whoever reads along. */
-function Thread({
+const Thread = ({
   entries,
   ...props
-}: DetailsProps & { entries: ThreadEntry[] }) {
+}: DetailsProps & { entries: ThreadEntry[] }) => {
   const copy = useCopy(detailsCopy);
   const [most, setMost] = useState(PAGE);
   const box = useRef<HTMLDivElement>(null);
@@ -264,7 +264,7 @@ function Thread({
       </ol>
     </div>
   );
-}
+};
 
 type Kind = {
   icon: LucideIcon;
@@ -310,7 +310,7 @@ const kinds: Record<
   },
   notice_delivered: { icon: Bell, tint: "text-warning", name: "kindNotice" },
 };
-function kindOf(entry: ThreadEntry): Kind {
+const kindOf = (entry: ThreadEntry): Kind => {
   switch (entry.of) {
     case "turn":
       return kinds[entry.turn.kind];
@@ -321,9 +321,9 @@ function kindOf(entry: ThreadEntry): Kind {
     case "event":
       return coordination;
   }
-}
+};
 
-function Entry({ entry, ...props }: DetailsProps & { entry: ThreadEntry }) {
+const Entry = ({ entry, ...props }: DetailsProps & { entry: ThreadEntry }) => {
   const { words, at } = props;
   const copy = useCopy(detailsCopy);
   const { icon: Icon, tint, name } = kindOf(entry);
@@ -360,10 +360,10 @@ function Entry({ entry, ...props }: DetailsProps & { entry: ThreadEntry }) {
       </div>
     </li>
   );
-}
+};
 
 /** A few quiet facts below what happened. */
-function Took({
+const Took = ({
   children,
   result = "",
   refused = false,
@@ -371,7 +371,7 @@ function Took({
   children: (string | false)[];
   result?: string;
   refused?: boolean;
-}) {
+}) => {
   return (
     <p className="flex flex-wrap gap-x-2.5 text-[11px] text-faint empty:hidden">
       {children.filter(Boolean).map((part) => (
@@ -382,15 +382,15 @@ function Took({
       )}
     </p>
   );
-}
+};
 
-function EntryBody({
+const EntryBody = ({
   entry,
   active,
   story,
   words,
   at,
-}: DetailsProps & { entry: ThreadEntry; active: boolean }): ReactNode {
+}: DetailsProps & { entry: ThreadEntry; active: boolean }): ReactNode => {
   const copy = useCopy(detailsCopy);
   const { locale } = useI18n();
   const lasted = formatDuration(
@@ -460,10 +460,10 @@ function EntryBody({
         <p className="[overflow-wrap:anywhere]">{words.title(entry.event)}</p>
       );
   }
-}
+};
 
 /** What Dreaming kept of this Task for the Workspace. */
-function DreamingNotes({ story }: { story: DetailsProps["story"] }) {
+const DreamingNotes = ({ story }: { story: DetailsProps["story"] }) => {
   const copy = useCopy(detailsCopy);
   const { workspace } = useWorkspace();
   const notes = useQuery(queries.notes(workspace.id, ""));
@@ -504,4 +504,4 @@ function DreamingNotes({ story }: { story: DetailsProps["story"] }) {
       </Loaded>
     </InspectorSection>
   );
-}
+};

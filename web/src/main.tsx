@@ -10,7 +10,7 @@ import { router } from "./router";
 import { applyStoredTheme } from "./theme";
 
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: retryRead, staleTime: 1_000 } },
+  defaultOptions: { queries: { retry: retryRead, staleTime: 5_000 } },
 });
 
 // Before the first render, so the stored preference never flashes.

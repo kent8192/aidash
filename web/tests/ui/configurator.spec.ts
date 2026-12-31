@@ -29,10 +29,10 @@ const row = (page: Page, name: string) =>
   page
     .getByRole("article")
     .filter({ has: page.getByRole("heading", { name, exact: true }) });
-async function ask(page: Page, text: string) {
+const ask = async (page: Page, text: string) => {
   await prompt(page).fill(text);
   await prompt(page).press("Enter");
-}
+};
 
 /** A turn that adds a Skill and says so. */
 const addsSkill = (world: World) => () => [
@@ -204,35 +204,142 @@ test("a slash lists the commands, and the keyboard picks one", async ({
   ]);
 });
 
-test("the person picks what the Configurator runs on", async ({
+const engineOf = (page: Page) =>
+  panel(page).getByRole("group", { name: "Model and payment" });
+
+test("the panel says which model answers and who pays, and offers no choice", async ({
   page,
   world,
 }) => {
   await page.goto(opened);
-  const engine = panel(page).getByLabel("Configurator engine");
-  world.registries[sharedTenant].connections.push(
-    connection({ id: uuid(70_001), name: "claude-key", provider: "anthropic" }),
+  await expect(engineOf(page)).toHaveText("Claude Opus 5.6 · OpenRouter");
+  await expect(panel(page).getByRole("combobox")).toHaveCount(0);
+  // A key of a maker comes before the gateway, and the operator before both.
+  const own = world.registries[sharedTenant];
+  own.connections.push(
+    connection({
+      id: uuid(70_001),
+      name: "google",
+      provider: "google",
+      operations: ["inference"],
+    }),
   );
   await page.reload();
-  await engine.selectOption("Claude Code");
+  await expect(engineOf(page)).toHaveText("Gemini 4 Neon · Google API key");
+  own.configurator.lent = "House model";
+  await page.reload();
+  await expect(engineOf(page)).toHaveText("House model · Server operator");
   await ask(page, "What is here?");
   await expect(panel(page).getByRole("log")).toContainText(
     "Nothing to change.",
   );
-  await expect(engine.getByRole("option", { selected: true })).toHaveText(
-    "Claude Code",
+  expect(sentTo(world, say)).toEqual([{ prompt: "What is here?" }]);
+});
+
+test("another account pays only after the person agreed", async ({
+  page,
+  world,
+}) => {
+  world.registries[sharedTenant].connections.push(
+    connection({
+      id: uuid(70_001),
+      name: "anthropic",
+      provider: "anthropic",
+      operations: ["inference"],
+    }),
   );
-  expect(
-    sentTo(world, "POST /api/tenants/:tenant/configurator/sessions"),
-  ).toEqual([
-    {
-      selected_engine: {
-        kind: "external_acp",
-        harness: "claude_code",
-        model: null,
-        connection_id: uuid(70_001),
-      },
-    },
+  let turns = 0;
+  world.configure = () =>
+    (turns += 1) === 1
+      ? [
+          {
+            card: {
+              kind: "approve_payer",
+              from: "anthropic",
+              to: { label: "Claude Opus 5.6", payer: "openrouter" },
+              reason: "usage_limit",
+            },
+          },
+        ]
+      : [{ say: "Here is the rest." }];
+  await page.goto(opened);
+  await expect(engineOf(page)).toContainText("Anthropic API key");
+  await ask(page, "Add a Skill");
+  const card = panel(page).getByRole("region", {
+    name: "Usage limit reached: Anthropic API key",
+  });
+  await expect(card).toContainText("Nothing switches without your approval.");
+  await card
+    .getByRole("button", { name: "Approve & continue with OpenRouter" })
+    .click();
+  const log = panel(page).getByRole("log");
+  await expect(log).toContainText("Here is the rest.");
+  await expect(card).toContainText("Approved for this session.");
+  await expect(card.getByRole("button")).toHaveCount(0);
+  await expect(engineOf(page)).toHaveText("Claude Opus 5.6 · OpenRouter");
+  expect(sentTo(world, say)).toEqual([
+    { prompt: "Add a Skill" },
+    { approve: "openrouter" },
+  ]);
+  await expect(prompt(page)).toHaveValue("");
+});
+
+test("an account that nobody agreed to is not asked for later", async ({
+  page,
+  world,
+}) => {
+  let turns = 0;
+  world.configure = () =>
+    (turns += 1) === 1
+      ? [
+          {
+            card: {
+              kind: "approve_payer",
+              from: "chatgpt_plan",
+              to: { label: "Claude Opus 5.6", payer: "openrouter" },
+              reason: "disconnected",
+            },
+          },
+        ]
+      : [{ say: "Never mind." }];
+  await page.goto(opened);
+  await ask(page, "Add a Skill");
+  const card = panel(page).getByRole("region", {
+    name: "No longer connected: ChatGPT Plan",
+  });
+  await expect(card.getByRole("button")).toHaveCount(1);
+  await ask(page, "Leave it");
+  await expect(panel(page).getByRole("log")).toContainText("Never mind.");
+  await expect(card).toContainText("This request is over.");
+  await expect(card.getByRole("button")).toHaveCount(0);
+});
+
+test("an administrator sets one Model for the Configurator, or none", async ({
+  page,
+  world,
+}) => {
+  const own = world.registries[sharedTenant];
+  own.configurator.lent = "House model";
+  await page.goto(`/t/${sharedTenant}/settings`);
+  const choice = page.getByLabel("Model", { exact: true });
+  await expect(choice).toHaveValue("");
+  await expect(page.locator("#main")).toContainText(
+    "The server operator provides House model",
+  );
+  const save = page
+    .locator("form", { has: choice })
+    .getByRole("button", { name: "Save" });
+  await expect(save).toBeDisabled();
+  await choice.selectOption("GPT-6.3");
+  await save.click();
+  await expect(save).toBeDisabled();
+  expect(own.configurator.model_id).toBe(own.models[0].id);
+  await choice.selectOption("Automatic (best model of a connected account)");
+  await save.click();
+  await expect(save).toBeDisabled();
+  expect(sentTo(world, "PUT /api/tenants/:tenant/configurator/model")).toEqual([
+    { model_id: own.models[0].id },
+    { model_id: null },
   ]);
 });
 
@@ -387,32 +494,105 @@ test.describe("deleting for good", () => {
 test.describe("a Tenant where nothing can think yet", () => {
   test.use({ start: "personal" });
 
-  test("sets up its first engine in the panel", async ({ page, world }) => {
-    const own = world.registries[personalTenant];
-    Object.assign(own, {
+  const home = `/t/${personalTenant}/registry?configurator=new`;
+  const setup = (page: Page) =>
+    panel(page).getByRole("region", {
+      name: "Connect an account to use the Configurator",
+    });
+  test.beforeEach(({ world }) => {
+    Object.assign(world.registries[personalTenant], {
       connections: [],
       models: [],
       agents: [],
       profiles: [],
     });
-    await page.goto(`/t/${personalTenant}/registry?configurator=new`);
-    const card = panel(page).getByRole("region", {
-      name: "Configure an execution engine first",
-    });
+  });
+
+  test("connects its first account in the panel with nothing but a key", async ({
+    page,
+    world,
+  }) => {
+    await page.goto(home);
+    const card = setup(page);
     await expect(panel(page)).toContainText(
-      "No eligible engine is configured to run the Configurator yet.",
+      "Connect an account above to use the Configurator.",
     );
-    // What was written before stays while the engine is set up.
+    // External Agents never run the Configurator, so none is offered.
+    await expect(card.getByRole("radio")).toHaveCount(2);
+    await expect(
+      card.getByRole("radio", { name: /^ChatGPT Plan/ }),
+    ).toBeChecked();
+    // What was written before stays while the account is connected.
     await prompt(page).fill("Make me an Agent");
     await card.getByRole("radio", { name: /^API key/ }).check();
-    await card.getByLabel(/API key$/).fill("sk-first");
+    await expect(
+      card.getByRole("group", { name: "Provider" }).getByRole("radio"),
+    ).toHaveCount(3);
+    await expect(card.getByLabel("Model ID")).toHaveCount(0);
+    await card.getByLabel("Anthropic API key").fill("sk-first");
     await card.getByRole("button", { name: "Save & continue" }).click();
     await expect(card).toHaveCount(0);
+    await expect(engineOf(page)).toHaveText(
+      "Claude Opus 5.6 · Anthropic API key",
+    );
     await expect(prompt(page)).toHaveValue("Make me an Agent");
     await prompt(page).press("Enter");
     await expect(panel(page).getByRole("log")).toContainText(
       "Nothing to change.",
     );
+    expect(world.registries[personalTenant].models).toEqual([]);
+  });
+
+  test("a ChatGPT Plan that is connected elsewhere opens the prompt by itself", async ({
+    page,
+    world,
+  }) => {
+    await page.goto(home);
+    await expect(
+      setup(page).getByRole("button", { name: "Connect ChatGPT Plan" }),
+    ).toBeVisible();
+    world.registries[personalTenant].plan = { state: "active", revision: 1 };
+    await catchUp(page);
+    await expect(setup(page)).toHaveCount(0);
+    await expect(engineOf(page)).toHaveText("GPT-6.3 Astra · ChatGPT Plan");
+  });
+
+  test.describe("with OpenRouter", () => {
+    // The tests run at 127.0.0.1, where OpenRouter sends no browser back to.
+    test.use({ leavesFor: "localhost" });
+
+    test("signs in only where the browser can come back", async ({
+      page,
+      world,
+      baseURL,
+    }) => {
+      await page.goto(home);
+      await expect(
+        setup(page).getByRole("radio", { name: /^OpenRouter/ }),
+      ).toHaveCount(0);
+
+      const { port } = new URL(baseURL!);
+      await page.goto(`http://localhost:${port}${home}`);
+      const card = setup(page);
+      await card.getByRole("radio", { name: /^OpenRouter/ }).check();
+      await card.getByRole("button", { name: "Connect OpenRouter" }).click();
+      await expect(
+        card.getByRole("link", { name: "Approve on OpenRouter" }),
+      ).toHaveAttribute("href", "https://service.example.test/authorize");
+      const own = world.registries[personalTenant];
+      expect(own.connections).toHaveLength(1);
+      // Starting over leaves nothing behind.
+      await card.getByRole("button", { name: "Start over" }).click();
+      await expect.poll(() => own.connections.length).toBe(1);
+      await card.getByRole("button", { name: "Cancel" }).click();
+      await expect.poll(() => own.connections.length).toBe(0);
+      await card.getByRole("button", { name: "Connect OpenRouter" }).click();
+      await expect.poll(() => own.connections.length).toBe(1);
+      own.connections[0].state = "active";
+      await catchUp(page);
+      await expect(card).toHaveCount(0);
+      await expect(engineOf(page)).toHaveText("Claude Opus 5.6 · OpenRouter");
+    });
   });
 });
 
@@ -483,7 +663,12 @@ for (const [name, address] of Object.entries({
     await page.keyboard.press("ControlOrMeta+k");
     await expect(page.getByRole("dialog")).toBeVisible();
     await expect(panel(page)).toHaveCount(0);
-    expect(asked(world)).toEqual([]);
+    // The Settings hold the Model of the Configurator, and no session of it.
+    expect(asked(world)).toEqual(
+      name === "Settings"
+        ? ["GET /api/tenants/:tenant/configurator/status"]
+        : [],
+    );
   });
 
 test("⌘K on a Task opens the Configurator on the Registry", async ({

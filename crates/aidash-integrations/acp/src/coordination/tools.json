@@ -453,7 +453,7 @@
   },
   {
     "name": "agent_discover",
-    "description": "List the Agents and specialists you can invite, with their versions.",
+    "description": "List the Agents and specialists you can invite, with their versions, names, models, engines and uses.",
     "inputSchema": {
       "type": "object",
       "properties": {},

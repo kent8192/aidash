@@ -11,7 +11,7 @@ type Found = Omit<
 /** What is about no Run in particular. */
 const noRun = { run_id: null, alert_kind: null };
 
-function waitsInTask(shelf: Shelf, task: Api.TaskDetail): Found[] {
+const waitsInTask = (shelf: Shelf, task: Api.TaskDetail): Found[] => {
   const about = { ...noRun, task_id: task.id, task_title: task.title };
   const waits: Found[] = shelf.approvals
     .filter(
@@ -79,7 +79,7 @@ function waitsInTask(shelf: Shelf, task: Api.TaskDetail): Found[] {
       created_at: task.updated_at,
     });
   return waits;
-}
+};
 
 export const inboxRoutes: Routes = {
   "GET /api/inbox": ({ world, me }: Call) => {

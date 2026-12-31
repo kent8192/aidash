@@ -5,7 +5,7 @@ import { useCopy, useI18n } from "../../ui";
 import { detailsCopy } from "./details-copy";
 
 /** Puts details beside the work, or above it where there is no room. */
-export function DetailsPlace({
+export const DetailsPlace = ({
   pane,
   raised,
   setRaised,
@@ -16,7 +16,7 @@ export function DetailsPlace({
   raised: boolean;
   setRaised: (raised: boolean) => void;
   children: ReactNode;
-}) {
+}) => {
   const copy = useCopy(detailsCopy);
   const { t } = useI18n();
   if (pane) return createPortal(children, pane);
@@ -32,4 +32,4 @@ export function DetailsPlace({
       </SheetContent>
     </Sheet>
   );
-}
+};

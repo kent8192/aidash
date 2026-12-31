@@ -1,11 +1,12 @@
 use super::*;
 use crate::tests::{TENANT, run_subject};
 use crate::{
-	Claims, InMemorySigner, Operation, TokenSigner, TokenSubject,
+	Claims, InMemorySigner, Operation, TokenSigner, TokenSubject, TurnSubject,
 	jws::{Header, encode},
 	mint,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rstest::rstest;
 use secrecy::ExposeSecret;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -63,7 +64,7 @@ fn provider_claims() -> Claims {
 		jti: Uuid::from_u128(4),
 		kid: KID.into(),
 		tenant_id: TENANT,
-		workspace_id: Uuid::from_u128(10),
+		workspace_id: Some(Uuid::from_u128(10)),
 		provider: "openrouter".into(),
 		credential: Uuid::from_u128(5),
 		version: "1".into(),
@@ -134,16 +135,49 @@ async fn a_call_for_the_tenant_registry_names_no_workspace() {
 	let signer = signer();
 	let mut value = claims();
 	value.workspace_id = None;
-	value.sub = SecretSubject::Workbench {
+	for sub in [
+		SecretSubject::Workbench {
+			tenant_id: TENANT,
+			call: Uuid::from_u128(7),
+		},
+		SecretSubject::Configurator(turn_subject()),
+	] {
+		value.sub = sub;
+		let token = mint_secret(&value, &signer).await.unwrap();
+		let verified = keys(&signer).verify_secret(token.expose_secret(), &issuers(), AUD, 100);
+		assert_eq!(verified, Ok(value.clone()));
+		let wire = serde_json::to_value(&value).unwrap();
+		assert!(wire.get("workspace_id").is_none());
+		assert_eq!(wire["tenant_id"], json!(TENANT));
+	}
+}
+
+fn turn_subject() -> TurnSubject {
+	TurnSubject {
 		tenant_id: TENANT,
-		call: Uuid::from_u128(7),
+		session: Uuid::from_u128(9),
+		turn: Uuid::from_u128(10),
+		call: Uuid::from_u128(11),
+	}
+}
+
+#[rstest]
+#[case::of_another_tenant(TurnSubject { tenant_id: Uuid::from_u128(8).into(), ..turn_subject() }, None, Failure::Tenant)]
+#[case::in_a_workspace(turn_subject(), Some(Uuid::from_u128(2)), Failure::Workspace)]
+#[case::of_no_session(TurnSubject { session: Uuid::nil(), ..turn_subject() }, None, Failure::ClaimViolation)]
+#[case::for_no_message(TurnSubject { turn: Uuid::nil(), ..turn_subject() }, None, Failure::ClaimViolation)]
+#[case::without_a_call(TurnSubject { call: Uuid::nil(), ..turn_subject() }, None, Failure::ClaimViolation)]
+fn a_call_for_an_answer_names_that_answer(
+	#[case] subject: TurnSubject,
+	#[case] workspace_id: Option<Uuid>,
+	#[case] refused: Failure,
+) {
+	let value = SecretClaims {
+		workspace_id,
+		sub: SecretSubject::Configurator(subject),
+		..claims()
 	};
-	let token = mint_secret(&value, &signer).await.unwrap();
-	let verified = keys(&signer).verify_secret(token.expose_secret(), &issuers(), AUD, 100);
-	assert_eq!(verified, Ok(value.clone()));
-	let wire = serde_json::to_value(&value).unwrap();
-	assert!(wire.get("workspace_id").is_none());
-	assert_eq!(wire["tenant_id"], json!(TENANT));
+	assert_eq!(value.validate(), Err(refused));
 }
 
 #[tokio::test]

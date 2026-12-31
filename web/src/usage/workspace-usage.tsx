@@ -115,7 +115,7 @@ const text = localized<{
 );
 
 /** What one Workspace spent this month: by Task, then call by call. */
-export function WorkspaceUsage() {
+export const WorkspaceUsage = () => {
   const copy = useCopy(text);
   const { tenant, workspaces } = useTenant();
   const { workspace } = useWorkspace();
@@ -140,9 +140,9 @@ export function WorkspaceUsage() {
       )}
     </Loaded>
   );
-}
+};
 
-function TaskSection({ tasks }: { tasks: TaskUsage[] }) {
+const TaskSection = ({ tasks }: { tasks: TaskUsage[] }) => {
   const copy = useCopy(text);
   return (
     <Section title={copy.tasks} description={copy.tasksHelp}>
@@ -157,9 +157,9 @@ function TaskSection({ tasks }: { tasks: TaskUsage[] }) {
       )}
     </Section>
   );
-}
+};
 
-function TaskRow({ task }: { task: TaskUsage }) {
+const TaskRow = ({ task }: { task: TaskUsage }) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { workspace } = useWorkspace();
@@ -185,12 +185,12 @@ function TaskRow({ task }: { task: TaskUsage }) {
       </p>
     </div>
   );
-}
+};
 
 const PAGE = 50;
 
 /** Closed at first: few people check single calls. */
-function AttemptLedger({ usage }: { usage: Usage }) {
+const AttemptLedger = ({ usage }: { usage: Usage }) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { workspace } = useWorkspace();
@@ -269,4 +269,4 @@ function AttemptLedger({ usage }: { usage: Usage }) {
       )}
     </Disclosure>
   );
-}
+};

@@ -9,13 +9,13 @@ import { Input } from "../components/ui/input";
 import { Field, Modal, useCopy } from "../ui";
 import { tenantCopy } from "./copy";
 
-export function CreateTenantDialog({
+export const CreateTenantDialog = ({
   close,
   onCreated,
 }: {
   close: () => void;
   onCreated: () => void;
-}) {
+}) => {
   const copy = useCopy(tenantCopy);
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -58,4 +58,4 @@ export function CreateTenantDialog({
       </form>
     </Modal>
   );
-}
+};

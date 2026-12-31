@@ -9,13 +9,13 @@ import { Field, Modal, useCopy } from "../ui";
 import { shellCopy } from "./copy";
 
 /** Opens an invitation by its link, where nothing else opens links. */
-export function InvitationDialog({
+export const InvitationDialog = ({
   close,
   opened,
 }: {
   close: () => void;
   opened: () => void;
-}) {
+}) => {
   const copy = useCopy(shellCopy);
   const navigate = useNavigate();
   const [text, setText] = useState("");
@@ -58,4 +58,4 @@ export function InvitationDialog({
       </form>
     </Modal>
   );
-}
+};

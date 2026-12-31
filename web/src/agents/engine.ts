@@ -35,18 +35,18 @@ export const harnessProviders: Record<
   antigravity: ["google", "gemini"],
 };
 
-export function engineKindOf(engine: AgentEngine): EngineKind {
+export const engineKindOf = (engine: AgentEngine): EngineKind => {
   return engine.kind === "internal_model" ? "internal_model" : engine.harness;
-}
+};
 
 /**
  * The Connections that can pay for a harness. A gateway can stand in for a
  * vendor, so the others stay a choice behind those of the vendor itself.
  */
-export function payingConnections(
+export const payingConnections = (
   harness: AgentHarness,
   connections: Connection[],
-): { fitting: Connection[]; others: Connection[] } {
+): { fitting: Connection[]; others: Connection[] } => {
   const active = connections.filter(({ state }) => state === "active");
   const fits = ({ provider }: Connection) =>
     harnessProviders[harness].includes(provider.toLowerCase());
@@ -54,7 +54,7 @@ export function payingConnections(
     fitting: active.filter(fits),
     others: active.filter((connection) => !fits(connection)),
   };
-}
+};
 
 /** What engines of either kind run on in one Tenant. */
 export type EngineSupply = {
@@ -62,26 +62,34 @@ export type EngineSupply = {
   models: Model[];
   connections: Connection[];
   profiles: ExternalAgentProfile[];
+  /** The External Agents that this deployment can run at all. */
+  harnesses: readonly AgentHarness[];
 };
 export type EngineObstacle =
+  | "unsupported"
   | "no_model"
   | "no_connection"
   | "connection_inactive"
   | "sign_in";
 /** The Connection that pays for an engine, by id; `null` when none does. */
-export function payerOf(
+export const payerOf = (
   engine: AgentEngine,
   { models }: Pick<EngineSupply, "models">,
-): string | null {
+): string | null => {
   if (engine.kind === "external_acp") return engine.connection_id;
   const source = models.find(({ id }) => id === engine.model_id)?.source;
   return source?.kind === "connection" ? source.connection_id : null;
-}
+};
 /** Why an Agent could not start now, or `null` when nothing is in its way. */
-export function engineObstacle(
+export const engineObstacle = (
   engine: AgentEngine,
   supply: EngineSupply,
-): EngineObstacle | null {
+): EngineObstacle | null => {
+  if (
+    engine.kind === "external_acp" &&
+    !supply.harnesses.includes(engine.harness)
+  )
+    return "unsupported";
   if (
     engine.kind === "internal_model" &&
     !usableModels(supply.kind, supply.models).some(
@@ -102,14 +110,14 @@ export function engineObstacle(
   )
     ? null
     : "sign_in";
-}
+};
 
 /**
  * Something that a new Agent could run on right away, or `null`. The person's
  * own sign-ins come first, as they are paid for already; then a harness with a
  * Connection of its vendor, and then a Model.
  */
-export function workingEngine(supply: EngineSupply): AgentEngine | null {
+export const workingEngine = (supply: EngineSupply): AgentEngine | null => {
   const external = (
     harness: AgentHarness,
     connection_id: string | null,
@@ -133,13 +141,13 @@ export function workingEngine(supply: EngineSupply): AgentEngine | null {
   return (
     engines.find((engine) => engineObstacle(engine, supply) === null) ?? null
   );
-}
+};
 
 /** The engine that the Agent form describes, or `null` while it is not whole. */
-export function engineOf(
+export const engineOf = (
   kind: EngineKind,
   chosen: { model_id: string; model: string; connection_id: string },
-): AgentEngine | null {
+): AgentEngine | null => {
   if (kind === "internal_model")
     return chosen.model_id
       ? { kind: "internal_model", model_id: chosen.model_id }
@@ -150,4 +158,4 @@ export function engineOf(
     model: chosen.model.trim() || null,
     connection_id: chosen.connection_id || null,
   };
-}
+};

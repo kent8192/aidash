@@ -168,18 +168,33 @@ pub(crate) async fn handle(
 			let by = actor
 				.run
 				.map_or(Principal::Person(actor.person), Principal::Run);
-			let result = store
-				.transact(outside, ws, |state, now| {
-					admit(state, actor, path, req, now)?;
-					match path {
-						["files", ..] => files::handle(state, actor, path, req, now),
-						["memory", ..] => memory::handle(state, actor, by, path, req, now),
-						_ => Err(Error::NotFound("Workspace resource".into())),
-					}
-					.map_err(Into::into)
-				})
-				.await
-				.map_err(|error| semantic(error.into()))?;
+			let absent = || Error::NotFound("Workspace resource".into());
+			let result = if req.method == "GET" {
+				store
+					.read_workspace(outside, ws, |state, now| {
+						admit(state, actor, path, req, now)?;
+						match path {
+							["files", ..] => files::show(state, path),
+							["memory", ..] => memory::show(state, actor, by, path, req, now),
+							_ => Err(absent()),
+						}
+						.map_err(Into::into)
+					})
+					.await
+			} else {
+				store
+					.transact(outside, ws, |state, now| {
+						admit(state, actor, path, req, now)?;
+						match path {
+							["files", ..] => files::handle(state, actor, path, req, now),
+							["memory", ..] => memory::handle(state, actor, by, path, req, now),
+							_ => Err(absent()),
+						}
+						.map_err(Into::into)
+					})
+					.await
+			};
+			let result = result.map_err(|error| semantic(error.into()))?;
 			if result.is_null() {
 				return Ok(Reply::empty(http::StatusCode::NO_CONTENT));
 			}

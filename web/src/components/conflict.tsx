@@ -22,7 +22,7 @@ const text = localized(
  * A conditional save that lost to an earlier one. Nothing is overwritten until
  * the person has seen the stored value and decided what happens to their own.
  */
-export function Conflict({
+export const Conflict = ({
   children,
   keep,
   take,
@@ -31,7 +31,7 @@ export function Conflict({
   children: ReactNode;
   keep: () => void;
   take: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   return (
     <Notice tone="warning" role="alert">
@@ -49,4 +49,4 @@ export function Conflict({
       </div>
     </Notice>
   );
-}
+};

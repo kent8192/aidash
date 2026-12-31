@@ -13,7 +13,7 @@ import { orderFailures } from "./model";
 const FIRST = 8;
 
 /** How often each tool failed, and the last Run in which it did. */
-export function ToolFailures({ tools }: { tools: MonitoringToolFailure[] }) {
+export const ToolFailures = ({ tools }: { tools: MonitoringToolFailure[] }) => {
   const copy = useCopy(monitoringCopy);
   const [all, setAll] = useState(false);
   if (tools.length === 0) return <Hint>{copy.noFailures}</Hint>;
@@ -40,12 +40,12 @@ export function ToolFailures({ tools }: { tools: MonitoringToolFailure[] }) {
       )}
     </div>
   );
-}
+};
 
 const row =
   "grid min-h-10 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-1.5 py-2 text-xs sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_3.5rem_11rem]";
 
-function ToolRow({
+const ToolRow = ({
   tool: {
     tool_name,
     total_calls,
@@ -55,7 +55,7 @@ function ToolRow({
   },
 }: {
   tool: MonitoringToolFailure;
-}) {
+}) => {
   const copy = useCopy(monitoringCopy);
   const { locale } = useI18n();
   const { workspace } = useWorkspace();
@@ -92,4 +92,4 @@ function ToolRow({
   ) : (
     <div className={row}>{cells}</div>
   );
-}
+};

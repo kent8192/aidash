@@ -21,7 +21,7 @@ export type Upload = {
  * does not hold up the others; choosing it again resumes where it stopped.
  * A path that is taken gets a new version of its file.
  */
-export function useUpload(onStored?: (files: WorkspaceFile[]) => void) {
+export const useUpload = (onStored?: (files: WorkspaceFile[]) => void) => {
   const client = useQueryClient();
   const { workspace, identity } = useWorkspace();
   const [uploads, setUploads] = useState<Upload[]>([]);
@@ -85,4 +85,4 @@ export function useUpload(onStored?: (files: WorkspaceFile[]) => void) {
     },
   });
   return { uploads, sending: send.isPending, send: send.mutate };
-}
+};

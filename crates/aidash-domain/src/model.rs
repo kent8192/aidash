@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	projection::{PromptCache, PromptCacheTtl},
 	provider::cache::{CacheResolution, ResolvedCacheTtl},
+	provider_credentials::Provider,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -18,8 +19,8 @@ pub const AUTOMATIC_COMPACTION_THRESHOLD: usize = 400_000;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
-	/// `openrouter` for a Provider Credential, `chatgpt` for a Plan Connection,
-	/// or `openai_compatible` for a Keyless endpoint, which receives only Chat
+	/// `openrouter`, `anthropic`, `google` or `openai` for a Provider Credential,
+	/// `chatgpt` for a Plan Connection, or `openai_compatible` for a Keyless endpoint, which receives only Chat
 	/// Completions fields and nothing that only OpenRouter understands (#1169).
 	pub provider: String,
 	pub model_id: String,
@@ -541,6 +542,36 @@ impl ModelConfig {
 		self.provider == "openrouter"
 	}
 
+	/// The maker of the model, when calls go to its own API with the Tenant's
+	/// key rather than through OpenRouter.
+	pub fn direct_provider(&self) -> Option<Provider> {
+		let provider = Provider::parse(self.provider_credential.as_deref()?).ok()?;
+		(provider.is_direct() && provider.id() == self.provider).then_some(provider)
+	}
+
+	/// What the adapters of the direct providers can send: text, on a stream.
+	pub fn validate_direct_usage(&self) -> Result<()> {
+		if self.direct_provider().is_none() {
+			return Ok(());
+		}
+		let invalid = |reason: &str| {
+			Err(Error::Invalid(format!(
+				"model {} is called at its own maker, so {reason}",
+				self.model_id
+			)))
+		};
+		if self.streaming == Some(false) {
+			return invalid("it must stream");
+		}
+		if self.modalities.iter().any(|modality| modality != "text") {
+			return invalid("it accepts text only");
+		}
+		if !self.media_routes.is_empty() || self.provider_route.is_some() {
+			return invalid("it has no OpenRouter routes");
+		}
+		Ok(())
+	}
+
 	/// The provider names its grant: `chatgpt` for a Plan Connection,
 	/// `openrouter` for a Provider Credential and `openai_compatible` for a
 	/// Keyless endpoint, which names neither (#1169). Registration checks this;
@@ -699,6 +730,10 @@ impl ModelConfig {
 	/// Responses API. Only an OpenRouter route does; a Keyless endpoint never
 	/// receives them (#1169).
 	pub fn accepts_cache_breakpoints(&self) -> bool {
+		// Anthropic's own API takes the markers on every model.
+		if self.direct_provider() == Some(Provider::Anthropic) {
+			return self.cache_mode != Some(CacheMode::None);
+		}
 		self.is_openrouter()
 			&& self.cache_mode == Some(CacheMode::Explicit)
 			&& EXPLICIT_CACHE_PREFIXES
@@ -710,9 +745,10 @@ impl ModelConfig {
 	/// (ADR 0267). Only OpenRouter `anthropic/` explicit-cache routes do.
 	pub fn supports_extended_cache_ttl(&self) -> bool {
 		self.accepts_cache_breakpoints()
-			&& EXTENDED_CACHE_TTL_PREFIXES
-				.iter()
-				.any(|prefix| self.model_id.starts_with(prefix))
+			&& (self.direct_provider().is_some()
+				|| EXTENDED_CACHE_TTL_PREFIXES
+					.iter()
+					.any(|prefix| self.model_id.starts_with(prefix)))
 	}
 
 	/// Whether this route needs `prompt_cache_options: {mode: "explicit"}`. Its
@@ -756,6 +792,9 @@ impl ModelConfig {
 	/// A bounded `family` label for the token counters. A model ID is Workspace
 	/// input, so it never becomes a metric label itself.
 	pub fn metric_family(&self) -> &'static str {
+		if let Some(provider) = self.direct_provider() {
+			return provider.id();
+		}
 		match self.model_id.split('/').next() {
 			Some("anthropic") => "anthropic",
 			Some("openai") => "openai",
@@ -787,6 +826,9 @@ impl ModelConfig {
 	pub fn model_family(&self) -> Option<ModelFamily> {
 		if self.uses_plan_connection() || self.provider == "chatgpt" {
 			return Some(ModelFamily("openai".into()));
+		}
+		if let Some(provider) = self.direct_provider() {
+			return ModelFamily::parse(provider.id()).ok();
 		}
 		if self.is_openrouter() {
 			let prefix = self.model_id.split_once('/')?.0.trim().to_ascii_lowercase();
@@ -825,8 +867,16 @@ impl ModelConfig {
 		if self.accepts_cache_breakpoints() {
 			return CacheResolution::Markers;
 		}
-		if self.uses_plan_connection() || self.cache_mode == Some(CacheMode::Automatic) {
+		if self.uses_plan_connection()
+			|| self.cache_mode == Some(CacheMode::Automatic)
+			|| matches!(
+				self.direct_provider(),
+				Some(Provider::Google | Provider::Openai)
+			) {
 			return CacheResolution::ProviderAutomatic;
+		}
+		if self.direct_provider().is_some() {
+			return CacheResolution::Off;
 		}
 		let on = |prefixes: &[&str]| {
 			self.is_openrouter()
@@ -1154,9 +1204,11 @@ pub fn validate_provider_grant(
 				"a Keyless {kind} (provider openai_compatible) names neither provider_credential nor plan_connection"
 			)))
 		}
-		"openrouter" if !provider_credential => Err(Error::Invalid(format!(
-			"an openrouter {kind} requires provider_credential; a Keyless endpoint names provider openai_compatible"
-		))),
+		"openrouter" | "anthropic" | "google" | "openai" if !provider_credential => {
+			Err(Error::Invalid(format!(
+				"a {provider} {kind} requires provider_credential; a Keyless endpoint names provider openai_compatible"
+			)))
+		}
 		_ => Ok(()),
 	}
 }

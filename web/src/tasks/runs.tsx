@@ -139,7 +139,7 @@ type Threads = {
 };
 
 /** Who works on the Task, who did, and how each of them is doing. */
-export function RunsView(threads: Threads) {
+export const RunsView = (threads: Threads) => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { task, open } = useTask();
@@ -189,7 +189,7 @@ export function RunsView(threads: Threads) {
       </div>
     </div>
   );
-}
+};
 
 const PAGE = 50;
 const columnTone: Record<RunColumn, StatusTone> = {
@@ -199,7 +199,7 @@ const columnTone: Record<RunColumn, StatusTone> = {
   ended: "neutral",
 };
 
-function Column({
+const Column = ({
   column,
   runs,
   held,
@@ -210,7 +210,7 @@ function Column({
   runs: TaskRun[];
   held: ReadonlyMap<string, WorkClaim[]>;
   now: number;
-}) {
+}) => {
   const copy = useCopy(text);
   const title = useId();
   const [shown, setShown] = useState(PAGE);
@@ -261,16 +261,16 @@ function Column({
       )}
     </section>
   );
-}
+};
 
-function RunCard({
+const RunCard = ({
   run,
   claims,
   now,
   beside,
   thread,
   showThread,
-}: Threads & { run: TaskRun; claims: WorkClaim[]; now: number }) {
+}: Threads & { run: TaskRun; claims: WorkClaim[]; now: number }) => {
   const copy = useCopy(text);
   const { openThread } = useCopy(detailsCopy);
   const { locale } = useI18n();
@@ -290,7 +290,8 @@ function RunCard({
   return (
     <article
       className={cn(
-        "relative grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2 rounded-lg border border-border bg-surface p-3 text-xs transition-colors",
+        "relative grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2 rounded-lg border border-border p-3 text-xs transition-colors",
+        working ? "bg-surface" : "border-dashed bg-background/60",
         beside && "hover:border-border-strong",
         picked && "border-brand ring-1 ring-brand/40 hover:border-brand",
       )}
@@ -372,9 +373,9 @@ function RunCard({
       )}
     </article>
   );
-}
+};
 
-function CardDetails({ run, now }: { run: TaskRun; now: number }) {
+const CardDetails = ({ run, now }: { run: TaskRun; now: number }) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const engineName = useEngineName();
@@ -400,10 +401,10 @@ function CardDetails({ run, now }: { run: TaskRun; now: number }) {
       <TechnicalDetails run={run} />
     </>
   );
-}
+};
 
 /** Where and how the Run is executed, which matters only for a diagnosis. */
-export function TechnicalDetails({ run }: { run: TaskRun }) {
+export const TechnicalDetails = ({ run }: { run: TaskRun }) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const facts: Fact[] = [[copy.run, run.id, true]];
@@ -427,4 +428,4 @@ export function TechnicalDetails({ run }: { run: TaskRun }) {
       <Facts items={facts} />
     </Disclosure>
   );
-}
+};

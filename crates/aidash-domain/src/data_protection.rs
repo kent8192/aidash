@@ -109,6 +109,8 @@ pub enum Destination {
 	OpenRouter,
 	WorkspaceKeyless,
 	PlanConnection,
+	/// The API of a model's maker, called with the Tenant's own key.
+	DirectProvider,
 	ProviderTool,
 	DeploymentHosted,
 	/// Workspace HTTP/MCP tools, remote MCP servers and Page reading are outside this policy.
@@ -122,6 +124,10 @@ pub enum Refusal {
 	PlanConnectionsForbidden,
 	#[error("this Workspace forbids Keyless endpoints")]
 	KeylessEndpointsForbidden,
+	#[error(
+		"a call with the key of the model's own maker cannot ask it to delete the content, but this call is held to {0:?}"
+	)]
+	DirectProviderKeepsContent(Level),
 	#[error(
 		"Provider tools need Data Protection Level No Restriction, but this call is held to {0:?}"
 	)]
@@ -145,6 +151,10 @@ impl DataProtection {
 			}
 			Destination::WorkspaceKeyless if self.forbid_keyless_endpoints => {
 				Some(Refusal::KeylessEndpointsForbidden)
+			}
+			// Retention there is a term of the key's account, not of the request.
+			Destination::DirectProvider if self.level > Level::NoTraining => {
+				Some(Refusal::DirectProviderKeepsContent(self.level))
 			}
 			Destination::ProviderTool if self.level != Level::NoRestriction => {
 				Some(Refusal::ProviderToolsNeedNoRestriction(self.level))

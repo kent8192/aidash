@@ -13,17 +13,16 @@ use crate::{
 	coordination::Spending,
 	plugins::{PluginRepository, PluginTrialHost},
 	ports::{ModelProvider, TenantRepository, WorkspaceRepository},
-	registry::Subscription,
+	provider_access::ConfiguratorTurn,
+	registry::{INFERENCE, Subscription, inference_host},
 	script_tools::{ScriptRepository, ScriptRunner},
 	tenants::TenantState,
 };
 use aidash_domain::{
-	AgentEngine, TenantAccess, TenantId, TenantKind, WorkspaceId,
+	ForbiddenReason, TenantAccess, TenantId, TenantKind, WorkspaceId,
 	budgets::BudgetMonth,
-	external_agent::Harness,
 	ids::{AttemptId, ConnectionId, DutyId, IdentityId},
 	model::ModelConfig,
-	provider::usage::ReportedUsage,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -38,10 +37,13 @@ use uuid::Uuid;
 
 mod commands;
 mod diff;
+mod drafts;
+mod engines;
 mod tools;
 mod turn;
 mod view;
 pub use diff::{Change, ConfiguratorDiff, DiffField, TargetKind};
+pub use engines::{Engine, EnginePayer, PayerLoss};
 pub use tools::catalog;
 
 /// After this a turn was lost, not slow. Clients wait for as long.
@@ -57,8 +59,8 @@ pub struct ConfiguratorSession {
 	/// Empty until the first prompt gives it one.
 	pub title: String,
 	pub created_by: IdentityId,
-	/// `None` leaves the choice to Aidash.
-	pub selected_engine: Option<AgentEngine>,
+	/// Those who may pay for the answers of this session when whoever comes before them cannot.
+	pub approved_payers: BTreeSet<EnginePayer>,
 	pub created_at: DateTime<Utc>,
 	pub updated_at: DateTime<Utc>,
 }
@@ -81,6 +83,8 @@ pub struct ConfiguratorMessage {
 	pub author_kind: AuthorKind,
 	/// Who wrote it, or for whom the Configurator acted.
 	pub author_id: Option<IdentityId>,
+	/// What answered last in it. A person's message has none.
+	pub engine: Option<Engine>,
 	pub body: String,
 	pub tool_calls: Vec<ConfiguratorToolCall>,
 	pub diffs: Vec<ConfiguratorDiff>,
@@ -132,6 +136,12 @@ pub enum ActionCard {
 		target_id: Uuid,
 		label: String,
 	},
+	/// Agree that `to` pays for the answers of this session when `from` cannot.
+	ApprovePayer {
+		from: EnginePayer,
+		to: Engine,
+		reason: PayerLoss,
+	},
 	/// Set up the first engine.
 	BootstrapConnection,
 }
@@ -145,22 +155,16 @@ pub enum PurgeTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[schemars(rename = "ConfiguratorEngineOption")]
-pub struct EngineOption {
-	pub engine: AgentEngine,
-	/// What people call it.
-	pub label: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "ConfiguratorStatus")]
 pub struct Status {
 	pub ready: bool,
-	/// No engine can answer yet, so a person has to connect the first provider.
-	pub bootstrap_required: bool,
 	pub tenant_kind: TenantKind,
-	pub available_engines: Vec<EngineOption>,
-	pub default_engine: Option<EngineOption>,
+	/// What answers the next prompt. Aidash chooses it, nobody else.
+	pub engine: Option<Engine>,
+	/// What the operator of the deployment calls the model that they pay for here.
+	pub deployment_model: Option<String>,
+	/// The Model that an administrator set for the Configurator.
+	pub tenant_model_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -176,18 +180,29 @@ pub struct SessionDetail {
 pub struct NewSession {
 	#[serde(default)]
 	pub title: Option<String>,
-	#[serde(default)]
-	pub selected_engine: Option<AgentEngine>,
 }
 
+/// What a person says next: a prompt, or their answer to an [`ActionCard::ApprovePayer`].
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(untagged, deny_unknown_fields)]
 #[schemars(rename = "NewConfiguratorMessage")]
-pub struct NewPrompt {
-	pub prompt: String,
-	/// The session stays on it from now on.
-	#[serde(default)]
-	pub selected_engine: Option<AgentEngine>,
+pub enum NewPrompt {
+	Prompt {
+		prompt: String,
+	},
+	/// Go on with the last prompt, now that this one pays.
+	Approval {
+		approve: EnginePayer,
+	},
+}
+
+/// Which Model of the Tenant answers in the Configurator. `None` leaves it to the accounts that are
+/// connected.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "ConfiguratorModelChoice")]
+pub struct ModelChoice {
+	pub model_id: Option<Uuid>,
 }
 
 /// What a running turn tells, in the order in which it happens.
@@ -240,8 +255,6 @@ pub struct Entry {
 pub struct Turn {
 	/// `None` while it goes on.
 	pub ended_at: Option<DateTime<Utc>>,
-	/// What people call the engine, if one had a part in it.
-	pub engine: Option<String>,
 	pub spending: Spending,
 }
 
@@ -258,6 +271,13 @@ impl Entry {
 			body.push_str("\n\n");
 		}
 		body.push_str(text);
+	}
+
+	fn require_going_on(&self, now: DateTime<Utc>) -> Result<()> {
+		if !self.is_running() || now - self.message.created_at >= TURN_LIMIT {
+			return Err(Error::Conflict("This turn took too long.".into()));
+		}
+		Ok(())
 	}
 
 	/// End a turn whose process is gone.
@@ -329,6 +349,21 @@ pub trait ConfiguratorRepository: Send + Sync {
 		) -> Result<T>
 		+ Send,
 	) -> Result<T>;
+	/// Look at one session and its Tenant and change nothing, as
+	/// [`TenantRepository::read_tenant`] does.
+	async fn read_session<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		session: Uuid,
+		inspect: impl for<'a> FnOnce(&'a TenantState, &'a Conversation, DateTime<Utc>) -> Result<T>
+		+ Send,
+	) -> Result<T> {
+		self.transact_session(outside, tenant, session, |state, conversation, now| {
+			inspect(state, conversation, now)
+		})
+		.await
+	}
 	/// What the sign-ins of the Tenant's people told about them.
 	async fn people(
 		&self,
@@ -341,20 +376,6 @@ pub trait ConfiguratorRepository: Send + Sync {
 pub struct Person {
 	pub display_name: Option<String>,
 	pub email: Option<String>,
-}
-
-/// A model that the deployment gives to every Configurator and pays for.
-#[derive(Debug, Clone)]
-pub struct SystemModel {
-	pub id: Uuid,
-	pub label: String,
-	pub definition: ModelConfig,
-}
-
-impl SystemModel {
-	fn engine(&self) -> AgentEngine {
-		AgentEngine::InternalModel { model_id: self.id }
-	}
 }
 
 /// Who pays for the model calls of a turn.
@@ -378,6 +399,7 @@ pub struct EngineCall {
 	pub tenant_id: TenantId,
 	/// Whose turn it is.
 	pub person: IdentityId,
+	pub turn: ConfiguratorTurn,
 	pub attempt: AttemptId,
 	pub payer: TurnPayer,
 }
@@ -394,41 +416,9 @@ pub trait ConfiguratorModels: Send + Sync {
 	) -> Result<Arc<dyn ModelProvider>>;
 }
 
-/// The tools of one turn, for an engine that runs its own loop.
-#[async_trait]
-pub trait ConfiguratorTools: Send + Sync {
-	/// The whole answer is for the engine: a refusal is a result as well. An error ends the turn.
-	async fn call(&self, outside: &mut OutsideTx, name: String, arguments: Value) -> Result<Value>;
-}
-
-pub struct AgentPrompt {
-	pub harness: Harness,
-	pub model: Option<String>,
-	pub instructions: String,
-	/// What was said before, and the new prompt as the last part.
-	pub prompt: String,
-}
-
-/// External Agents in no Workspace. They get no files and no tools but those of [`catalog`].
-#[async_trait]
-pub trait ConfiguratorAgents: Send + Sync {
-	/// Run one whole turn. `say` takes the answer as it grows.
-	async fn answer(
-		&self,
-		outside: &mut OutsideTx,
-		call: EngineCall,
-		prompt: AgentPrompt,
-		tools: &dyn ConfiguratorTools,
-		say: &(dyn Fn(String) + Send + Sync),
-	) -> Result<ReportedUsage>;
-}
-
 pub struct Configurator<'a, R> {
 	pub repository: &'a R,
 	pub models: &'a dyn ConfiguratorModels,
-	/// `None` where the deployment runs no External Agent outside a Workspace.
-	pub agents: Option<&'a dyn ConfiguratorAgents>,
-	pub system: Option<SystemModel>,
 	pub plugins: &'a dyn PluginRepository,
 	pub trials: &'a dyn PluginTrialHost,
 	pub scripts: &'a dyn ScriptRepository,
@@ -442,6 +432,65 @@ fn administrator(state: &TenantState, person: IdentityId) -> Result<TenantAccess
 	Ok(access)
 }
 
+/// Whether a call for `person` may still leave, at `host` with the key of the Connection if one
+/// pays for it. Ask before each call.
+pub fn admit_call(
+	state: &TenantState,
+	person: IdentityId,
+	key: Option<(ConnectionId, &str)>,
+) -> Result<()> {
+	administrator(state, person)?;
+	let Some((id, host)) = key else {
+		return Ok(());
+	};
+	let connection = state.registry.connection(id)?;
+	connection
+		.scope
+		.allows(INFERENCE, host)
+		.map_err(aidash_domain::Error::from)?;
+	if !connection.is_active() {
+		return Err(Error::ProviderUnbound {
+			provider: connection.provider.clone(),
+		});
+	}
+	Ok(())
+}
+
+/// Whether `turn` is still under way and may spend the key that all of `connections` hand out, at
+/// the provider of one of them. No signature tells a broker either of them, so it asks before it
+/// lends the key.
+pub async fn admit_turn(
+	repository: &impl ConfiguratorRepository,
+	outside: &mut OutsideTx,
+	tenant: TenantId,
+	turn: ConfiguratorTurn,
+	connections: Vec<ConnectionId>,
+) -> Result<()> {
+	// It asks every second, so this must not wait for the Runs at work.
+	repository
+		.read_session(
+			outside,
+			tenant,
+			turn.session,
+			move |state, conversation, now| {
+				let entry = conversation.entry(turn.message)?;
+				entry.require_going_on(now)?;
+				let refused = || Error::ForbiddenBecause(ForbiddenReason::WrongScope);
+				let person = entry.message.author_id.ok_or_else(refused)?;
+				let may_pay = |id: ConnectionId| {
+					let provider = &state.registry.connection(id)?.provider;
+					let host = inference_host(provider).ok_or_else(refused)?;
+					admit_call(state, person, Some((id, host)))
+				};
+				if connections.into_iter().any(|id| may_pay(id).is_ok()) {
+					return Ok(());
+				}
+				Err(refused())
+			},
+		)
+		.await
+}
+
 impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configurator<'_, R> {
 	async fn access(
 		&self,
@@ -450,7 +499,7 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		person: IdentityId,
 	) -> Result<TenantAccess> {
 		self.repository
-			.transact_tenant(outside, tenant, |state, _| administrator(state, person))
+			.read_tenant(outside, tenant, |state, _| administrator(state, person))
 			.await
 	}
 
@@ -460,20 +509,27 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		tenant: TenantId,
 		person: IdentityId,
 	) -> Result<Status> {
-		let (tenant_kind, available_engines) = self
-			.repository
-			.transact_tenant(outside, tenant, |state, _| {
+		self.repository
+			.read_tenant(outside, tenant, |state, _| {
 				administrator(state, person)?;
-				Ok((state.tenant.kind, self.engines(state)))
+				Ok(status_of(state))
 			})
-			.await?;
-		Ok(Status {
-			ready: !available_engines.is_empty(),
-			bootstrap_required: available_engines.is_empty(),
-			tenant_kind,
-			default_engine: available_engines.first().cloned(),
-			available_engines,
-		})
+			.await
+	}
+
+	pub async fn choose_model(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		person: IdentityId,
+		choice: ModelChoice,
+	) -> Result<Status> {
+		self.repository
+			.transact_tenant(outside, tenant, |state, _| {
+				state.set_configurator_model(person, choice.model_id)?;
+				Ok(status_of(state))
+			})
+			.await
 	}
 
 	/// All administrators see all sessions, since what was done in them is the Tenant's.
@@ -499,15 +555,12 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 			.repository
 			.open_session(outside, tenant, |state, now| {
 				administrator(state, person)?;
-				if let Some(engine) = &new.selected_engine {
-					self.require_engine(state, engine)?;
-				}
 				Ok(ConfiguratorSession {
 					id: Uuid::now_v7(),
 					tenant_id: tenant,
 					title,
 					created_by: person,
-					selected_engine: new.selected_engine,
+					approved_payers: BTreeSet::new(),
 					created_at: now,
 					updated_at: now,
 				})
@@ -527,80 +580,23 @@ impl<R: TenantRepository + WorkspaceRepository + ConfiguratorRepository> Configu
 		session: Uuid,
 	) -> Result<SessionDetail> {
 		self.repository
-			.transact_session(outside, tenant, session, |state, conversation, now| {
+			.read_session(outside, tenant, session, |state, conversation, now| {
 				administrator(state, person)?;
 				Ok(conversation.clone().detail(now))
 			})
 			.await
 	}
+}
 
-	/// The engines that could answer now. Without a choice the first one does: what the deployment
-	/// gives comes before what the Tenant set up, and that in the order in which it did.
-	fn engines(&self, state: &TenantState) -> Vec<EngineOption> {
-		let registry = &state.registry;
-		let system = self.system.iter().map(|model| EngineOption {
-			engine: model.engine(),
-			label: model.label.clone(),
-		});
-		let mut models: Vec<_> = registry.models.values().collect();
-		models.sort_by_key(|model| (model.created_at, model.id));
-		let mut own: Vec<_> = models
-			.into_iter()
-			.map(|model| EngineOption {
-				engine: AgentEngine::InternalModel { model_id: model.id },
-				label: model.name.clone(),
-			})
-			.collect();
-		if self.agents.is_some() {
-			own.extend(registry.subscriptions.iter().filter_map(|signed_in| {
-				let Subscription::ExternalAgent(harness) = signed_in else {
-					return None;
-				};
-				Some(EngineOption {
-					engine: AgentEngine::ExternalAcp {
-						harness: *harness,
-						model: None,
-						connection_id: None,
-					},
-					label: harness.as_str().into(),
-				})
-			}));
-			own.extend(
-				registry
-					.current_agents()
-					.into_iter()
-					.map(|agent| &agent.definition)
-					.filter(|agent| matches!(agent.engine, AgentEngine::ExternalAcp { .. }))
-					.map(|agent| EngineOption {
-						engine: agent.engine.clone(),
-						label: agent.name.clone(),
-					}),
-			);
-		}
-		let mut known = BTreeSet::new();
-		own.retain(|option| {
-			registry
-				.admit_engine(&state.tenant, state.offering, None, &option.engine)
-				.is_ok() && known.insert(option.engine.clone())
-		});
-		system.chain(own).collect()
-	}
-
-	fn require_engine(&self, state: &TenantState, engine: &AgentEngine) -> Result<()> {
-		// The deployment's model answers until whoever pays for `engine` is connected.
-		let is_covered = || {
-			let registry = &state.registry;
-			self.system.is_some()
-				&& registry
-					.check_engine(&state.tenant, state.offering, engine)
-					.is_ok()
-		};
-		if self.engines(state).iter().any(|o| o.engine == *engine) || is_covered() {
-			return Ok(());
-		}
-		Err(Error::Conflict(
-			"The chosen engine cannot answer now. Choose another one.".into(),
-		))
+fn status_of(state: &TenantState) -> Status {
+	let engine = engines::candidates(state).first().map(|one| one.engine(0));
+	let operator = &state.registry.operator;
+	Status {
+		ready: engine.is_some(),
+		tenant_kind: state.tenant.kind,
+		engine,
+		deployment_model: operator.deployment.as_ref().map(|lent| lent.label.clone()),
+		tenant_model_id: operator.tenant,
 	}
 }
 

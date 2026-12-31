@@ -125,7 +125,7 @@ const units = [
 ] as const;
 
 /** Drafts a Duty; the person who saves it is its Requester. */
-export function DutyDialog({ close }: { close: () => void }) {
+export const DutyDialog = ({ close }: { close: () => void }) => {
   const copy = useCopy(text);
   const words = useCopy(dutyWords);
   const client = useQueryClient();
@@ -212,9 +212,9 @@ export function DutyDialog({ close }: { close: () => void }) {
       </form>
     </Modal>
   );
-}
+};
 
-function TriggerFields({ choice }: { choice: TriggerChoice }) {
+const TriggerFields = ({ choice }: { choice: TriggerChoice }) => {
   const copy = useCopy(text);
   switch (choice) {
     case "cron":
@@ -265,9 +265,9 @@ function TriggerFields({ choice }: { choice: TriggerChoice }) {
         </>
       );
   }
-}
+};
 
-function PollConnection() {
+const PollConnection = () => {
   const copy = useCopy(text);
   const words = useCopy(dutyWords);
   const { workspace } = useWorkspace();
@@ -294,9 +294,9 @@ function PollConnection() {
       }}
     </Loaded>
   );
-}
+};
 
-function TimeZoneField() {
+const TimeZoneField = () => {
   const copy = useCopy(text);
   const own = Intl.DateTimeFormat().resolvedOptions().timeZone;
   return (
@@ -311,9 +311,9 @@ function TimeZoneField() {
       </NativeSelect>
     </Field>
   );
-}
+};
 
-function GapFields() {
+const GapFields = () => {
   const copy = useCopy(text);
   const [unit, setUnit] = useState<number>(3_600);
   return (
@@ -343,9 +343,9 @@ function GapFields() {
       </Field>
     </div>
   );
-}
+};
 
-function ScriptField({
+const ScriptField = ({
   name,
   label,
   hint,
@@ -358,7 +358,7 @@ function ScriptField({
   /** Words for choosing no Script. */
   none: string;
   required?: boolean;
-}) {
+}) => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const scripts = useQuery(queries.scripts(workspace.id));
@@ -381,4 +381,4 @@ function ScriptField({
       )}
     </Loaded>
   );
-}
+};
