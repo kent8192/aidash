@@ -1,4 +1,4 @@
-# E2E-only Rust coverage gate (Issue #1127).
+# Rust coverage gates (Issue #1127).
 #
 # "E2E" means the server's tests, which run against disposable PostgreSQL and
 # fake services through testcontainers. Since ADR 0284 most of them live in the
@@ -14,6 +14,8 @@
 threshold = 46.0
 # Agreed goal for the program in Issue #1127.
 target = 90.0
+# The union must strictly exceed this percentage, before rounding.
+combined_above = 90
 
 # Partitions from scripts/rust-test-partitions.py whose hits do not count.
 unit_partitions = ["foundation"]

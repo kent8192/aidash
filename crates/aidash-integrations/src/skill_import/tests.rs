@@ -600,3 +600,91 @@ fn missing_cli_reports_the_refusal_not_a_rate_limit() {
 			.contains("GITHUB_TOKEN")
 	);
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn registry_pages_import_through_the_download_api_and_invalid_selections_never_fetch() {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+	let server = MockServiceWorker::new();
+	server.handle(
+		rest::get("/api/download/example/tools/notes").respond(MockResponse::json(
+			serde_json::json!({
+				"files":[
+					{"path":"references/a.md","contents":"attachment"},
+					{"path":"SKILL.md","contents":"Read references/a.md"}
+				]
+			}),
+		)),
+	);
+	server.handle(
+		rest::get("/api/download/example/tools/broken").respond(MockResponse::text("not JSON")),
+	);
+	server.start().await;
+	struct Restore;
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			test_support::route_public_sources(None);
+		}
+	}
+	let _restore = Restore;
+	test_support::route_public_sources(Some(Url::parse(&server.url()).unwrap()));
+
+	let import = async |url: &str, path: Option<&str>| {
+		let request = ImportRequest {
+			url: url.into(),
+			skill_path: path.map(str::to_owned),
+		};
+		OutsideTx::test_root(async |outside| PublicSkillSource.import(outside, request).await).await
+	};
+	let page = "https://skills.sh/example/tools/notes";
+	let selection = import(page, Some("SKILL.md"))
+		.await
+		.unwrap()
+		.selected
+		.unwrap();
+	assert_eq!(selection.source, page);
+	assert_eq!(selection.instructions, "Read references/a.md");
+	assert_eq!(selection.files[0].content, "attachment");
+	for (url, path) in [
+		(page, Some("other/SKILL.md")),
+		("https://skills.sh/example/tools/notes?file=other", None),
+		("https://skills.sh/example/tools/notes/extra", None),
+		("https://skills.sh/p/pack", None),
+		("https://skills.sh/example/tools/no%74es", None),
+		("https://other.example/example/tools/notes", None),
+	] {
+		assert!(
+			matches!(import(url, path).await, Err(Error::Invalid(_))),
+			"{url}"
+		);
+	}
+	server
+		.calls_to("/api/download/example/tools/notes")
+		.assert_count(1);
+	let error = import("https://www.skills.sh/example/tools/broken", None)
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::Invalid(message) if message.contains("invalid Skill snapshot")));
+}
+
+#[rstest::rstest]
+#[case::repeated("references/a.md", "copy")]
+#[case::invalid_path("../parent", "file")]
+#[case::invalid_text("another.md", "before\0after")]
+fn registry_rejects_ambiguous_or_unrepresentable_files(#[case] path: &str, #[case] contents: &str) {
+	let snapshot = SkillsShSnapshot {
+		files: [
+			("SKILL.md", "body"),
+			("references/a.md", "original"),
+			(path, contents),
+		]
+		.into_iter()
+		.map(|(path, contents)| SkillsShFile {
+			path: path.into(),
+			contents: contents.into(),
+		})
+		.collect(),
+	};
+	let error = imported_snapshot("https://skills.sh/example/tools/notes", snapshot).unwrap_err();
+	assert!(matches!(error, Error::Invalid(message) if message.contains("invalid file path")));
+}

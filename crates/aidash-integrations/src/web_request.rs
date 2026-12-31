@@ -189,4 +189,85 @@ mod tests {
 		upstream.calls_to("/change").assert_count(1);
 		upstream.calls_to("/another").assert_not_called();
 	}
+
+	#[rstest::rstest]
+	#[case(301)]
+	#[case(302)]
+	#[case(303)]
+	#[tokio::test]
+	async fn retrieval_after_a_post_drops_the_body_and_charges_the_original_bytes_once(
+		#[case] status: u16,
+	) {
+		let server = MockServiceWorker::new();
+		server.handle(
+			rest::post("/start").respond(
+				MockResponse::empty()
+					.with_status(status)
+					.with_header("location", "/done#top"),
+			),
+		);
+		server.handle(
+			rest::get("/done").respond(MockResponse::text("reply").with_header("x-test", "final")),
+		);
+		server.start().await;
+		let _permit = crate::research::test_support::permit_origin_of(&server.url());
+		let url = format!("{}/start", server.url());
+		let mut charges = vec![];
+		OutsideTx::test_root(async |outside| {
+			let mut response = send(
+				outside,
+				"POST",
+				&url,
+				Some("色".to_owned()),
+				|start, end| {
+					charges.push((start, end));
+					std::future::ready(Ok(()))
+				},
+			)
+			.await
+			.unwrap();
+			assert_eq!(response.status(), StatusCode::OK);
+			assert_eq!(response.headers()["x-test"], "final");
+			assert_eq!(response.url().path(), "/done");
+			assert!(response.url().fragment().is_none());
+			let mut body = Vec::new();
+			while let Some(chunk) = response.chunk().await.unwrap() {
+				body.extend_from_slice(&chunk);
+			}
+			assert_eq!(body, b"reply");
+		})
+		.await;
+		assert_eq!(charges, [(0, 3)]);
+		server.calls_to("/start").assert_count(1);
+		let done = server.calls_to("/done").last().unwrap();
+		assert_eq!(done.method, "GET");
+		assert!(done.body.as_deref().unwrap_or_default().is_empty());
+	}
+
+	#[tokio::test]
+	async fn fragment_redirect_loop_stops_before_a_second_request() {
+		let server = MockServiceWorker::new();
+		server.handle(
+			rest::get("/page").respond(
+				MockResponse::empty()
+					.with_status(302)
+					.with_header("location", "#next"),
+			),
+		);
+		server.start().await;
+		let _permit = crate::research::test_support::permit_origin_of(&server.url());
+		let url = format!("{}/page#first", server.url());
+		let error = OutsideTx::test_root(async |outside| {
+			send(outside, "GET", &url, None, |_, _| async {
+				panic!("GET has no body")
+			})
+			.await
+			.err()
+			.unwrap()
+		})
+		.await;
+		assert!(matches!(error, Error::ToolRefused(reason)
+            if matches!(*reason, aidash_domain::tool::ReceiptRefusal::Outside(OutsideRefusal::WebRedirectLoop))));
+		server.calls_to("/page").assert_count(1);
+	}
 }

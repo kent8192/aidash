@@ -496,18 +496,113 @@ mod tests {
 		assert_eq!(KnowledgeRefusal::NotFound.explain(), not_found());
 	}
 
+	#[test]
+	fn stored_refusals_preserve_retry_advice_for_the_same_call() {
+		use KnowledgeRefusal::*;
+		// A retry without correcting the input cannot fix these calls.
+		for refusal in [
+			JournalQueryEmpty,
+			JournalQueryTooLong,
+			JournalCursorInvalid,
+			JournalRangeMissing,
+			JournalRangeInvalid,
+			JournalRunIdInvalid,
+			JournalOffsetInvalid,
+			JournalMaxCharsInvalid,
+			JournalExpired,
+			JournalQueryUnavailable,
+			JournalOutputLimit,
+			JournalInputChanged,
+			RunNotActive,
+			MemoryCursorInvalid,
+			CapabilitySearchCursorInvalid,
+		] {
+			let error = &read(refusal.receipt(Settlement::Rejected))["error"];
+			assert_eq!(error["same_call"], "fails_again", "{error}");
+			assert_eq!(error["may_have_run"], false);
+		}
+
+		// The server can settle or reset a busy session. A missing outcome
+		// after dispatch must not promise that repeating the call is safe.
+		for (refusal, code) in [
+			(JournalSessionBusy, "journal_session_busy"),
+			(JournalReceiptPending, "journal_receipt_pending"),
+			(JournalOperationChanged, "journal_operation_changed"),
+			(JournalGenerationChanged, "journal_generation_changed"),
+			(JournalKernelStopping, "journal_termination_unconfirmed"),
+			(JournalKernelNotStopped, "journal_termination_unconfirmed"),
+			(JournalUploadIncomplete, "journal_upload_incomplete"),
+			(JournalSessionReset, "session_reset"),
+		] {
+			let result = read(refusal.receipt(Settlement::Failed));
+			assert_eq!(result["error"]["same_call"], "may_succeed", "{result}");
+			assert_eq!(result["error"]["code"], code);
+			assert!(!failed_cell_printed(&result));
+		}
+		for refusal in [
+			JournalCellNotSettled,
+			JournalOutputInvalid,
+			JournalCellPending,
+		] {
+			let result = read(refusal.receipt(Settlement::Uncertain));
+			assert_eq!(result["error"]["same_call"], "unknown", "{result}");
+			assert_eq!(result["error"]["may_have_run"], true);
+			assert!(!is_failed_cell(&result));
+		}
+	}
+
+	#[test]
+	fn transport_details_stay_quoted_when_a_refusal_is_replayed() {
+		let detail = "untrusted text";
+		for (refusal, code) in [
+			(
+				KnowledgeRefusal::InputUnreadable {
+					detail: detail.into(),
+				},
+				"input_unreadable",
+			),
+			(
+				KnowledgeRefusal::Refused {
+					detail: detail.into(),
+				},
+				"refused",
+			),
+			(
+				KnowledgeRefusal::Conflicting {
+					detail: detail.into(),
+				},
+				"conflict",
+			),
+		] {
+			let result = read(refusal.receipt(Settlement::Rejected));
+			let error = &result["error"];
+			assert_eq!(error["code"], code);
+			assert_eq!(error["quotes"][0]["text"], detail);
+			assert!(!error["message"].as_str().unwrap().contains(detail));
+		}
+	}
+
 	#[rstest]
-	fn a_failed_cell_keeps_its_error_and_output_apart_from_the_message() {
+	#[case("partial", true)]
+	#[case("", false)]
+	fn a_failed_cell_keeps_its_error_and_output_apart_from_the_message(
+		#[case] stdout: &str,
+		#[case] printed: bool,
+	) {
 		let result = read(
 			KnowledgeRefusal::JournalCellFailed {
 				error: "ZeroDivisionError".into(),
-				stdout: "partial".into(),
+				stdout: stdout.into(),
 			}
 			.receipt(Settlement::Failed),
 		);
 
 		assert_eq!(result["error"]["quotes"][0]["text"], "ZeroDivisionError");
-		assert_eq!(result["error"]["quotes"][1]["text"], "partial");
+		assert!(is_failed_cell(&result));
+		assert_eq!(failed_cell_printed(&result), printed);
+		if printed {
+			assert_eq!(result["error"]["quotes"][1]["text"], stdout);
+		}
 	}
 
 	#[rstest]

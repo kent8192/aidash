@@ -894,3 +894,5 @@ async fn a_plugin_check_outlives_the_lease_that_it_started_with() {
 	})
 	.await;
 }
+
+mod records;

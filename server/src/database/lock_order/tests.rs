@@ -495,3 +495,5 @@ fn reviewed_wait_paths_increase_strictly() {
 fn an_ordering_bug_is_not_an_outage() {
 	assert!(!Error::LockOrderViolation.is_transient_database());
 }
+
+mod statements;
