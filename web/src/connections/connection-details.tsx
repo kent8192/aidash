@@ -14,7 +14,11 @@ import { connectionCopy } from "./copy";
 import { SecretDialog } from "./secret-form";
 
 /** What one Connection may do, and the hand-over of its credential. */
-export function ConnectionDetails({ connection }: { connection: Connection }) {
+export const ConnectionDetails = ({
+  connection,
+}: {
+  connection: Connection;
+}) => {
   const copy = useCopy(connectionCopy);
   const { locale } = useI18n();
   const { tenant, administers, workspaces } = useTenant();
@@ -83,4 +87,4 @@ export function ConnectionDetails({ connection }: { connection: Connection }) {
       )}
     </>
   );
-}
+};

@@ -14,13 +14,13 @@ const text = localized(
  * desktop app opens no page but its own, so there the person takes the address
  * to their browser.
  */
-export function OutsidePage({
+export const OutsidePage = ({
   url,
   children,
 }: {
   url: string;
   children: string;
-}) {
+}) => {
   const copy = useCopy(text);
   if (desktopAvailable()) return <CopyField label={copy.address} value={url} />;
   return (
@@ -31,4 +31,4 @@ export function OutsidePage({
       </a>
     </Button>
   );
-}
+};

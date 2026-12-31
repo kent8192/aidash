@@ -69,7 +69,7 @@ export const Finder = ({
 };
 
 /** Up and Down move between the search box and the results under it. */
-function moveFocus(event: KeyboardEvent<HTMLElement>) {
+const moveFocus = (event: KeyboardEvent<HTMLElement>) => {
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
   const stops = [
     ...event.currentTarget.querySelectorAll<HTMLElement>("input, a"),
@@ -79,9 +79,9 @@ function moveFocus(event: KeyboardEvent<HTMLElement>) {
   if (!next) return;
   event.preventDefault();
   next.focus();
-}
+};
 
-function Search({ close }: { close: () => void }) {
+const Search = ({ close }: { close: () => void }) => {
   const copy = useCopy(shellCopy);
   const { t } = useI18n();
   const [text, setText] = useState("");
@@ -113,9 +113,9 @@ function Search({ close }: { close: () => void }) {
       </div>
     </DialogContent>
   );
-}
+};
 
-function Results({ text, close }: { text: string; close: () => void }) {
+const Results = ({ text, close }: { text: string; close: () => void }) => {
   const copy = useCopy(shellCopy);
   const registryWords = useCopy(registryCopy);
   const libraryWords = useCopy(libraryCopy);
@@ -348,27 +348,27 @@ function Results({ text, close }: { text: string; close: () => void }) {
       )}
     </>
   );
-}
+};
 
-function Aside({ children }: { children: ReactNode }) {
+const Aside = ({ children }: { children: ReactNode }) => {
   return (
     <span className="max-w-[45%] shrink-0 truncate text-[11px] text-faint">
       {children}
     </span>
   );
-}
+};
 /** A part of a screen, with the screen it is on. */
-function Where({ of, children }: { of: string; children: ReactNode }) {
+const Where = ({ of, children }: { of: string; children: ReactNode }) => {
   return (
     <>
       <span className="min-w-0 flex-1 truncate">{children}</span>
       <Aside>{of}</Aside>
     </>
   );
-}
+};
 
 /** One kind of result, as far as there is room for it. */
-function Found<T>({
+const Found = <T,>({
   name,
   items,
   children,
@@ -376,7 +376,7 @@ function Found<T>({
   name: string;
   items: T[];
   children: (item: T) => ReactNode;
-}) {
+}) => {
   const copy = useCopy(shellCopy);
   const id = useId();
   if (items.length === 0) return null;
@@ -392,4 +392,4 @@ function Found<T>({
       )}
     </div>
   );
-}
+};

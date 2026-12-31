@@ -97,7 +97,7 @@ export type RunTarget = {
  * What a person may do about one Run that still works. Whoever shows it has
  * checked that this person may decide about its Task.
  */
-export function RunActions({
+export const RunActions = ({
   run,
   redone,
   children,
@@ -107,7 +107,7 @@ export function RunActions({
   redone?: (run: string) => void;
   /** More that can be done about it, in the same row. */
   children?: ReactNode;
-}) {
+}) => {
   const copy = useCopy(text);
   const [doing, setDoing] = useState<"stop" | "redo" | "ask" | null>(null);
   const close = () => setDoing(null);
@@ -201,10 +201,10 @@ export function RunActions({
       {doing === "ask" && <AskDialog run={run} close={close} />}
     </div>
   );
-}
+};
 
 /** Reads again whatever told about the Run. */
-export function useRefresh({ ws, task }: Pick<RunTarget, "ws" | "task">) {
+export const useRefresh = ({ ws, task }: Pick<RunTarget, "ws" | "task">) => {
   const client = useQueryClient();
   return () =>
     Promise.all([
@@ -215,13 +215,13 @@ export function useRefresh({ ws, task }: Pick<RunTarget, "ws" | "task">) {
       }),
       client.invalidateQueries(queries.inbox()),
     ]);
-}
+};
 
 /**
  * What was said with one Run, and a box to say more. It opens outside of the
  * Task's page too, so it reads the Task by itself.
  */
-function AskDialog({ run, close }: { run: RunTarget; close: () => void }) {
+const AskDialog = ({ run, close }: { run: RunTarget; close: () => void }) => {
   const copy = useCopy(text);
   const { ws, task, id, name } = run;
   const messages = useQuery(queries.messages(ws, task, true));
@@ -241,9 +241,9 @@ function AskDialog({ run, close }: { run: RunTarget; close: () => void }) {
       <ThreadComposer run={run} input={input} />
     </Modal>
   );
-}
+};
 
-function Thread({ run, messages }: { run: RunTarget; messages: Message[] }) {
+const Thread = ({ run, messages }: { run: RunTarget; messages: Message[] }) => {
   const copy = useCopy(text);
   const words = useCopy(taskWords);
   const { locale } = useI18n();
@@ -305,15 +305,15 @@ function Thread({ run, messages }: { run: RunTarget; messages: Message[] }) {
       ))}
     </div>
   );
-}
+};
 
-function ThreadComposer({
+const ThreadComposer = ({
   run: { ws, task, id, name },
   input,
 }: {
   run: RunTarget;
   input: RefObject<HTMLTextAreaElement | null>;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const keys = useId();
@@ -378,4 +378,4 @@ function ThreadComposer({
       </div>
     </form>
   );
-}
+};

@@ -10,10 +10,10 @@ import { useSyncExternalStore } from "react";
  * What somebody is writing. It outlives the form it is written in, and goes
  * away with everything else that was read under the same key.
  */
-export function useKept<T extends string | object>(
+export const useKept = <T extends string | object>(
   queryKey: QueryKey,
   initial: T,
-) {
+) => {
   const client = useQueryClient();
   // Without this the cache drops the value a few minutes after the form.
   useQuery({ queryKey, queryFn: skipToken, gcTime: Infinity });
@@ -28,4 +28,4 @@ export function useKept<T extends string | object>(
     read,
     write: (next: T) => void client.setQueryData<T>(queryKey, () => next),
   };
-}
+};

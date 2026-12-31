@@ -9,7 +9,7 @@ import { encode } from "uqr";
 const QUIET = 4;
 
 /** An address as a QR code. It is drawn here, so nobody else learns it. */
-export function QrCode({ value, label }: { value: string; label: string }) {
+export const QrCode = ({ value, label }: { value: string; label: string }) => {
   const { size, path } = useMemo(() => {
     const { data, size } = encode(value, { border: QUIET });
     const path = data
@@ -31,4 +31,4 @@ export function QrCode({ value, label }: { value: string; label: string }) {
       <path d={path} fill="#000" />
     </svg>
   );
-}
+};

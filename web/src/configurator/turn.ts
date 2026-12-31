@@ -45,13 +45,13 @@ const events = [
 ] as const satisfies readonly TurnEvent["event"][];
 
 /** One event of the stream; `null` for one that this version does not know. */
-export function turnEvent({ event, data }: StreamEvent): TurnEvent | null {
+export const turnEvent = ({ event, data }: StreamEvent): TurnEvent | null => {
   const value = parseJson(data);
   return events.some((known) => known === event) && isJsonObject(value)
     ? // The fields are the server's word, as in every other answer of its API.
       ({ event, data: value } as unknown as TurnEvent)
     : null;
-}
+};
 
 /** What a running turn has told so far. */
 export type LiveTurn = {
@@ -62,7 +62,7 @@ export type LiveTurn = {
   /** Whether the answer is whole, rather than cut off. */
   complete: boolean;
 };
-export function beginTurn(prompt: string, after: number): LiveTurn {
+export const beginTurn = (prompt: string, after: number): LiveTurn => {
   return {
     prompt,
     after,
@@ -77,11 +77,11 @@ export function beginTurn(prompt: string, after: number): LiveTurn {
     },
     complete: false,
   };
-}
-export function continueTurn(
+};
+export const continueTurn = (
   turn: LiveTurn,
   { event, data }: TurnEvent,
-): LiveTurn {
+): LiveTurn => {
   const { message } = turn;
   const grown = (parts: Partial<ShownMessage>): LiveTurn => ({
     ...turn,
@@ -107,23 +107,23 @@ export function continueTurn(
     case "message":
       return { ...turn, message: data, complete: true };
   }
-}
+};
 
 /** Whether the session keeps the answer to a prompt sent after `sequence`. */
-export function hasAnswerAfter(
+export const hasAnswerAfter = (
   messages: readonly ConfiguratorMessage[],
   sequence: number,
-): boolean {
+): boolean => {
   return messages.some(
     (message) =>
       message.author_kind !== "person" && message.sequence > sequence,
   );
-}
+};
 /** The items that the newest turn wrote, for the screen beside the session. */
-export function changedItems(
+export const changedItems = (
   messages: readonly ConfiguratorMessage[],
   live: LiveTurn | null,
-): ReadonlySet<string> {
+): ReadonlySet<string> => {
   const asked = messages.reduce(
     (last, { author_kind }, at) => (author_kind === "person" ? at : last),
     -1,
@@ -139,4 +139,4 @@ export function changedItems(
         change !== "removed" && target_id !== null ? [target_id] : [],
       ),
   );
-}
+};

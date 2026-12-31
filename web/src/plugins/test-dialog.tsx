@@ -74,13 +74,13 @@ const sameComponent = (left: PluginComponent, right: PluginComponent) =>
   JSON.stringify(left) === JSON.stringify(right);
 
 /** Tries the pinned copy in isolation against what its workflow needs. */
-export function TestDialog({
+export const TestDialog = ({
   plugin,
   close,
 }: {
   plugin: Plugin;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const nameOf = useComponentName();
   const client = useQueryClient();
@@ -217,4 +217,4 @@ export function TestDialog({
       </form>
     </Modal>
   );
-}
+};

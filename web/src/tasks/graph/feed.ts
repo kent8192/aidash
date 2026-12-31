@@ -24,16 +24,16 @@ const events = [
 ] as const satisfies readonly News["event"][];
 
 /** One event of the stream; `null` for one that this version does not know. */
-export function newsOf({ event, data }: StreamEvent): News | null {
+export const newsOf = ({ event, data }: StreamEvent): News | null => {
   const value = parseJson(data);
   return events.some((known) => known === event) && isJsonObject(value)
     ? // The fields are the server's word, as in every other answer of its API.
       ({ event, data: value } as unknown as News)
     : null;
-}
+};
 
 /** Whether something changed that the stream itself does not carry. */
-export function asksToRead({ event, data }: News): boolean {
+export const asksToRead = ({ event, data }: News): boolean => {
   switch (event) {
     case "state":
       return true;
@@ -47,18 +47,18 @@ export function asksToRead({ event, data }: News): boolean {
         data.board_kind === "goal_revised"
       );
   }
-}
+};
 
 /** What the stream told since the timeline was read. */
 type Fresh = { messages: Message[]; activities: RunActivityItem[] };
 export const nothingFresh: Fresh = { messages: [], activities: [] };
 
 /** Keeps the news, and forgets those that the timeline has by now. */
-export function keepNews(
+export const keepNews = (
   fresh: Fresh,
   news: readonly News[],
   timeline: TaskTimeline | undefined,
-): Fresh {
+): Fresh => {
   const messages = [...fresh.messages];
   const activities = [...fresh.activities];
   for (const { event, data } of news) {
@@ -75,13 +75,16 @@ export function keepNews(
       return !read || isNewer(row, read);
     }),
   };
-}
+};
 /** A row changes once: when what it tells about is over. */
 const isNewer = (row: RunActivityItem, other: RunActivityItem): boolean =>
   other.finished_at === null && row.finished_at !== null;
 
 /** The timeline together with what happened since it was read. */
-export function withNews(timeline: TaskTimeline, fresh: Fresh): TaskTimeline {
+export const withNews = (
+  timeline: TaskTimeline,
+  fresh: Fresh,
+): TaskTimeline => {
   if (fresh.messages.length + fresh.activities.length === 0) return timeline;
   const messages = new Map(timeline.messages.map((entry) => [entry.id, entry]));
   for (const message of fresh.messages) messages.set(message.id, message);
@@ -95,7 +98,7 @@ export function withNews(timeline: TaskTimeline, fresh: Fresh): TaskTimeline {
     messages: [...messages.values()],
     activities: [...activities.values()],
   };
-}
+};
 
 const FIRST_PAUSE_MS = 1_000;
 const LONGEST_PAUSE_MS = 15_000;
@@ -106,7 +109,7 @@ const HELD_MS = 10_000;
  * Listens for as long as `signal` allows. A stream that ends is opened again
  * where it ended; one that keeps ending is asked for less and less often.
  */
-export async function follow({
+export const follow = async ({
   connect,
   hear,
   connected,
@@ -117,7 +120,7 @@ export async function follow({
   /** Whether the stream can be relied on. */
   connected: (yes: boolean) => void;
   signal: AbortSignal;
-}): Promise<void> {
+}): Promise<void> => {
   let cursor: string | null = null;
   let pause = FIRST_PAUSE_MS;
   while (!signal.aborted) {
@@ -142,8 +145,8 @@ export async function follow({
     await sleep(pause, signal);
     pause = Math.min(LONGEST_PAUSE_MS, pause * 2);
   }
-}
-function sleep(milliseconds: number, signal: AbortSignal): Promise<void> {
+};
+const sleep = (milliseconds: number, signal: AbortSignal): Promise<void> => {
   return new Promise((wake) => {
     const done = () => {
       clearTimeout(timer);
@@ -153,4 +156,4 @@ function sleep(milliseconds: number, signal: AbortSignal): Promise<void> {
     const timer = setTimeout(done, milliseconds);
     signal.addEventListener("abort", done);
   });
-}
+};

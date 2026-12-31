@@ -1,7 +1,7 @@
 import { cn } from "../lib/utils";
 
 /** One choice out of a few that narrow a list down, as a row of buttons. */
-export function FilterTabs<T extends string>({
+export const FilterTabs = <T extends string>({
   label,
   options,
   value,
@@ -11,7 +11,7 @@ export function FilterTabs<T extends string>({
   options: readonly { value: T; label: string; count?: number }[];
   value: T;
   onChange: (value: T) => void;
-}) {
+}) => {
   return (
     <div role="group" aria-label={label} className="flex flex-wrap gap-1">
       {options.map((option) => (
@@ -35,4 +35,4 @@ export function FilterTabs<T extends string>({
       ))}
     </div>
   );
-}
+};

@@ -144,13 +144,13 @@ const text = localized(
 );
 
 /** Something the Configurator asks a person to do, with the means to do it. */
-export function ActionCard({
+export const ActionCard = ({
   card,
   reply,
 }: {
   card: ConfiguratorActionCard;
   reply: Reply;
-}) {
+}) => {
   switch (card.kind) {
     case "secret_input":
       return <SecretCard card={card} reply={reply} />;
@@ -161,9 +161,9 @@ export function ActionCard({
     case "bootstrap_connection":
       return <BootstrapCard />;
   }
-}
+};
 
-function CardFrame({
+const CardFrame = ({
   icon: Icon,
   title,
   body,
@@ -173,7 +173,7 @@ function CardFrame({
   title: string;
   body?: string;
   children: ReactNode;
-}) {
+}) => {
   const copy = useCopy(text);
   const id = useId();
   return (
@@ -195,9 +195,9 @@ function CardFrame({
       {children}
     </section>
   );
-}
+};
 
-function GoOn({ prompt, reply }: { prompt: string; reply: Reply }) {
+const GoOn = ({ prompt, reply }: { prompt: string; reply: Reply }) => {
   const copy = useCopy(text);
   return (
     <Button
@@ -209,15 +209,15 @@ function GoOn({ prompt, reply }: { prompt: string; reply: Reply }) {
       {copy.goOn}
     </Button>
   );
-}
+};
 
-function SecretCard({
+const SecretCard = ({
   card,
   reply,
 }: {
   card: CardOf<"secret_input">;
   reply: Reply;
-}) {
+}) => {
   const copy = useCopy(text);
   const { tenant } = useTenant();
   const connections = useQuery(registry.connections(tenant.id));
@@ -273,15 +273,15 @@ function SecretCard({
       </Loaded>
     </CardFrame>
   );
-}
+};
 
-function WebhookCard({
+const WebhookCard = ({
   card,
   reply,
 }: {
   card: CardOf<"issue_webhook_secret">;
   reply: Reply;
-}) {
+}) => {
   const copy = useCopy(text);
   const { workspaces } = useTenant();
   const workspace = workspaces.find(({ id }) => id === card.workspace_id);
@@ -305,9 +305,9 @@ function WebhookCard({
       )}
     </CardFrame>
   );
-}
+};
 
-function DutySecret({ id, reply }: { id: string; reply: Reply }) {
+const DutySecret = ({ id, reply }: { id: string; reply: Reply }) => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const duties = useQuery(queries.duties(workspace.id));
@@ -329,9 +329,9 @@ function DutySecret({ id, reply }: { id: string; reply: Reply }) {
       </Loaded>
     </CardFrame>
   );
-}
+};
 
-function DutySteps({ duty, reply }: { duty: Duty; reply: Reply }) {
+const DutySteps = ({ duty, reply }: { duty: Duty; reply: Reply }) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const people = usePeople();
@@ -402,9 +402,9 @@ function DutySteps({ duty, reply }: { duty: Duty; reply: Reply }) {
       {dialog === "take_over" && <TakeOverDialog duty={duty} close={close} />}
     </>
   );
-}
+};
 
-function PurgeCard({ card }: { card: CardOf<"confirm_purge"> }) {
+const PurgeCard = ({ card }: { card: CardOf<"confirm_purge"> }) => {
   const { tenants, workspaces } = useTenant();
   const isTarget = ({ id }: { id: string }) => id === card.target_id;
   return card.target_kind === "tenant" ? (
@@ -412,9 +412,9 @@ function PurgeCard({ card }: { card: CardOf<"confirm_purge"> }) {
   ) : (
     <PurgeWorkspace card={card} workspace={workspaces.find(isTarget)} />
   );
-}
+};
 
-function PurgeFrame({
+const PurgeFrame = ({
   kind,
   // The name comes from the server's list where there is one: the card's own
   // label was written by the Configurator.
@@ -427,7 +427,7 @@ function PurgeFrame({
   /** Why it cannot be deleted. */
   blocked: string | null;
   dialog: (close: () => void) => ReactNode;
-}) {
+}) => {
   const copy = useCopy(text);
   const [confirming, setConfirming] = useState(false);
   return (
@@ -452,15 +452,15 @@ function PurgeFrame({
       {confirming && dialog(() => setConfirming(false))}
     </CardFrame>
   );
-}
+};
 
-function PurgeTenant({
+const PurgeTenant = ({
   card,
   tenant,
 }: {
   card: CardOf<"confirm_purge">;
   tenant: TenantSummary | undefined;
-}) {
+}) => {
   const copy = useCopy(text);
   return (
     <PurgeFrame
@@ -478,15 +478,15 @@ function PurgeTenant({
       }
     />
   );
-}
+};
 
-function PurgeWorkspace({
+const PurgeWorkspace = ({
   card,
   workspace,
 }: {
   card: CardOf<"confirm_purge">;
   workspace: Workspace | undefined;
-}) {
+}) => {
   const copy = useCopy(text);
   const { workspaces } = useTenant();
   return (
@@ -507,4 +507,4 @@ function PurgeWorkspace({
       }
     />
   );
-}
+};

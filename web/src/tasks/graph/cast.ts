@@ -121,10 +121,10 @@ export const castOf = (story: Story): Cast => {
 };
 
 /** A node that is drawn by itself. */
-export function alone(node: StoryNode): Figure {
+export const alone = (node: StoryNode): Figure => {
   return { id: node.id, born: node.born, members: [node], crowd: null };
-}
-function together(crowd: Crowd, id: string, nodes: StoryNode[]): Figure[] {
+};
+const together = (crowd: Crowd, id: string, nodes: StoryNode[]): Figure[] => {
   const [first, ...rest] = nodes;
   if (!first) return [];
   if (rest.length === 0) return [alone(first)];
@@ -136,7 +136,7 @@ function together(crowd: Crowd, id: string, nodes: StoryNode[]): Figure[] {
       crowd,
     },
   ];
-}
+};
 
 /** How many of each kind stay on their own beside the cluster of the others. */
 const KEPT = 4;
@@ -252,10 +252,10 @@ const stack = (
   ];
 };
 
-function linksOf(
+const linksOf = (
   events: StoryEvent[],
   figureOf: ReadonlyMap<string, Figure>,
-): Link[] {
+): Link[] => {
   const links = new Map<string, Link>();
   const between = new Map<string, number>();
   for (const event of events) {
@@ -284,9 +284,9 @@ function linksOf(
     link.times.push(event.at);
   }
   return [...links.values()];
-}
+};
 
 /** The last thing that passed along a link by then. */
-export function lastOn(link: Link, at: number): StoryEvent | undefined {
+export const lastOn = (link: Link, at: number): StoryEvent | undefined => {
   return link.events[bisectRight(link.times, at) - 1];
-}
+};

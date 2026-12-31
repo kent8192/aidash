@@ -64,17 +64,17 @@ const ticks: Record<Layer, readonly [x: number, y: number, way: string]> = {
   runs: [-0.8, -4, "h1.6v8h-1.6z"],
 };
 /** The mark of a layer around a point; several of them make one path. */
-export function tickAt(layer: Layer, x: number, y: number): string {
+export const tickAt = (layer: Layer, x: number, y: number): string => {
   const [dx, dy, way] = ticks[layer];
   return `M${x + dx} ${y + dy}${way}`;
-}
+};
 
 /** The sign of the engine that does a Run's work. */
 type EngineSign = { kind: "logo"; path: string } | { kind: "robot" };
 /** Aidash's own Agents are robots; the others carry the logo of their vendor. */
-export function signOf(engine: RunEngine | null): EngineSign {
+export const signOf = (engine: RunEngine | null): EngineSign => {
   if (engine === null || engine.kind === "internal_model")
     return { kind: "robot" };
   const [provider] = harnessProviders[engine.kind];
   return { kind: "logo", path: SIMPLE_ICON_PATHS[provider] };
-}
+};

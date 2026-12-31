@@ -9,7 +9,7 @@ import { useCopy } from "../ui";
 import { registryCopy } from "./copy";
 
 /** Takes something out of the Registry, once the person read what follows. */
-export function RemoveButton({
+export const RemoveButton = ({
   name,
   label,
   kinds,
@@ -23,7 +23,7 @@ export function RemoveButton({
   kinds: RegistryKind[];
   remove: () => Promise<void>;
   children: ReactNode;
-}) {
+}) => {
   const copy = useCopy(registryCopy);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -64,10 +64,16 @@ export function RemoveButton({
       )}
     </>
   );
-}
+};
 
 /** Opens the form of something in the Registry. */
-export function EditButton({ name, edit }: { name: string; edit: () => void }) {
+export const EditButton = ({
+  name,
+  edit,
+}: {
+  name: string;
+  edit: () => void;
+}) => {
   const copy = useCopy(registryCopy);
   return (
     <Button
@@ -80,9 +86,9 @@ export function EditButton({ name, edit }: { name: string; edit: () => void }) {
       {copy.edit}
     </Button>
   );
-}
+};
 
 /** What an administrator can do with the row that is open. */
-export function Actions({ children }: { children: ReactNode }) {
+export const Actions = ({ children }: { children: ReactNode }) => {
   return <div className="flex flex-wrap items-center gap-2">{children}</div>;
-}
+};

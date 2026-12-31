@@ -61,7 +61,7 @@ const text = localized<{
   },
 );
 
-export function TaskPage() {
+export const TaskPage = () => {
   const { ws, task } = useParams({ from: "/signed-in/w/$ws/tasks/$task" });
   const query = useQuery(queries.task(ws, task));
   if (query.data === undefined)
@@ -72,9 +72,9 @@ export function TaskPage() {
     );
   // Drafts and open dialogs belong to the Task they were made in.
   return <TaskScreen key={task} task={query.data} />;
-}
+};
 
-function TaskScreen({ task }: { task: TaskDetail }) {
+const TaskScreen = ({ task }: { task: TaskDetail }) => {
   const client = useQueryClient();
   const { workspace, identity } = useWorkspace();
   const people = usePeople();
@@ -119,12 +119,12 @@ function TaskScreen({ task }: { task: TaskDetail }) {
       )}
     </TaskContext>
   );
-}
+};
 
 /** From this width on, the Goal and the outcomes stand beside the work. */
 const PANE_FROM = 900;
 
-function TaskFrame() {
+const TaskFrame = () => {
   const copy = useCopy(text);
   const words = useCopy(taskWords);
   const { t } = useI18n();
@@ -227,9 +227,9 @@ function TaskFrame() {
       </Sheet>
     </div>
   );
-}
+};
 
-function StopButton() {
+const StopButton = () => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();
@@ -273,4 +273,4 @@ function StopButton() {
       )}
     </>
   );
-}
+};

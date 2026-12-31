@@ -41,11 +41,11 @@ const text = localized(
 );
 
 /** Adds files to the Workspace, by choosing or by dropping them. */
-export function UploadBox({
+export const UploadBox = ({
   onStored,
 }: {
   onStored?: (files: WorkspaceFile[]) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const input = useId();
   const { uploads, sending, send } = useUpload(onStored);
@@ -126,9 +126,9 @@ export function UploadBox({
       )}
     </div>
   );
-}
+};
 
-function UploadRow({ upload }: { upload: Upload }) {
+const UploadRow = ({ upload }: { upload: Upload }) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { name, size, sent, stored, error } = upload;
@@ -164,4 +164,4 @@ function UploadRow({ upload }: { upload: Upload }) {
       )}
     </li>
   );
-}
+};

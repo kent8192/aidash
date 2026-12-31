@@ -85,7 +85,7 @@ export const Details = ({
   );
 };
 
-function Head({
+const Head = ({
   title,
   about,
   close,
@@ -93,7 +93,7 @@ function Head({
   title: string;
   about: ReactNode;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(detailsCopy);
   return (
     <header className="sticky top-0 z-10 flex items-start gap-2 border-b border-border bg-surface px-4 py-3">
@@ -116,16 +116,16 @@ function Head({
       </Button>
     </header>
   );
-}
+};
 
-function Entrance({ born, words }: { born: number; words: Words }) {
+const Entrance = ({ born, words }: { born: number; words: Words }) => {
   const copy = useCopy(detailsCopy);
   return (
     <div className="px-4 py-4">
       <Facts items={[[copy.entered, words.clock(born), true]]} />
     </div>
   );
-}
+};
 
 const Members = ({
   nodes,
@@ -171,13 +171,13 @@ const Members = ({
 };
 
 /** The events that a node was part of, the last one first. */
-function History({
+const History = ({
   ids,
   story,
   words,
   at,
   goTo,
-}: DetailsProps & { ids: ReadonlySet<string> }) {
+}: DetailsProps & { ids: ReadonlySet<string> }) => {
   const copy = useCopy(detailsCopy);
   const events = story.events
     .filter(
@@ -211,14 +211,14 @@ function History({
       </Some>
     </InspectorSection>
   );
-}
+};
 
-function EventDetails({
+const EventDetails = ({
   event,
   story,
   words,
   pick,
-}: DetailsProps & { event: StoryEvent }) {
+}: DetailsProps & { event: StoryEvent }) => {
   const copy = useCopy(detailsCopy);
   const task = useCopy(taskWords);
   const end = (id: string) => {
@@ -246,9 +246,9 @@ function EventDetails({
       <EventBody event={event} story={story} words={words} />
     </div>
   );
-}
+};
 
-function EventBody({
+const EventBody = ({
   event,
   story,
   words,
@@ -256,7 +256,7 @@ function EventBody({
   event: StoryEvent;
   story: Story;
   words: Words;
-}) {
+}) => {
   const copy = useCopy(detailsCopy);
   const graph = useCopy(graphCopy);
   const { locale } = useI18n();
@@ -368,4 +368,4 @@ function EventBody({
     case "left":
       return null;
   }
-}
+};

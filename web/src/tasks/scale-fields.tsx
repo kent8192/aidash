@@ -26,7 +26,7 @@ const text = localized(
 );
 
 /** How many Agents start on a Task, and how far they may scale out. */
-export function ScaleFields() {
+export const ScaleFields = () => {
   const copy = useCopy(text);
   const [start, setStart] = useState(String(DEFAULT_PARTICIPANTS));
   const [most, setMost] = useState(String(DEFAULT_CONCURRENCY));
@@ -60,4 +60,4 @@ export function ScaleFields() {
       </Field>
     </div>
   );
-}
+};

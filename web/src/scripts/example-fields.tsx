@@ -37,11 +37,11 @@ const text = localized(
 );
 
 /** The runs that show a Script does what it says; there is always one. */
-export function ExampleFields({
+export const ExampleFields = ({
   examples: { rows, add, change, remove },
 }: {
   examples: ReturnType<typeof useRows<ExampleDraft>>;
-}) {
+}) => {
   const copy = useCopy(text);
   const expected = (row: ExampleDraft, index: number): ReactNode =>
     row.ends === "output" ? (
@@ -112,4 +112,4 @@ export function ExampleFields({
       />
     </Group>
   );
-}
+};

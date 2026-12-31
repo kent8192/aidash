@@ -36,7 +36,7 @@ const alert = (given: Partial<Api.RunAlert>): Api.RunAlert => ({
 });
 
 /** What the Critic did after its last reading, one call of every kind. */
-function lastSteps(): Api.RunActivityItem[] {
+const lastSteps = (): Api.RunActivityItem[] => {
   const step = (
     id: string,
     from: number,
@@ -107,10 +107,10 @@ function lastSteps(): Api.RunActivityItem[] {
       },
     }),
   ];
-}
+};
 
 /** Six hours in which the Critic gets slower, then stalls. */
-export function measure(shelf: Shelf): void {
+export const measure = (shelf: Shelf): void => {
   const { measured } = shelf;
   measured.recordedFrom = minutes(-14 * 24 * 60);
   measured.spells = [
@@ -161,10 +161,10 @@ export function measure(shelf: Shelf): void {
   }
   // One reply alone, with nothing measured around it.
   measured.replies.push({ run: firstRun, at: minutes(-218), ms: 31_000 });
-}
+};
 
 /** Fills the Workspace of the Shared Tenant and returns its shelf. */
-export function watchedTask(world: World): Shelf {
+export const watchedTask = (world: World): Shelf => {
   const shelf = busyTask(world);
   const { runs } = shelf.tasks[0];
   Object.assign(runs[0], { wait_detail: "model_reply" });
@@ -226,4 +226,4 @@ export function watchedTask(world: World): Shelf {
   ];
   measure(shelf);
   return shelf;
-}
+};

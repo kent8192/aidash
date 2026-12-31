@@ -23,7 +23,7 @@ import {
 
 const STREAM = { headers: { "content-type": "text/event-stream" } };
 /** A stream that arrives in these pieces; it stays open without `ends`. */
-function streamOf(pieces, { ends = true, onClose = () => {} } = {}) {
+const streamOf = (pieces, { ends = true, onClose = () => {} } = {}) => {
   const bytes = new TextEncoder();
   let next = 0;
   return new Response(
@@ -38,7 +38,7 @@ function streamOf(pieces, { ends = true, onClose = () => {} } = {}) {
     }),
     STREAM,
   );
-}
+};
 const collect = async (response) => {
   const events = [];
   for await (const event of readEvents(response)) events.push(event);

@@ -119,15 +119,15 @@ export type StepFacts = {
 };
 
 const known = new WeakMap<Step, StepFacts>();
-export function factsOf(step: Step): StepFacts {
+export const factsOf = (step: Step): StepFacts => {
   const before = known.get(step);
   if (before) return before;
   const facts = read(step);
   known.set(step, facts);
   return facts;
-}
+};
 
-function read(step: Step): StepFacts {
+const read = (step: Step): StepFacts => {
   const { payload } = step;
   const given = { ...objectOf(payload.arguments), ...payload };
   const text = (...keys: string[]): string | null => {
@@ -177,17 +177,17 @@ function read(step: Step): StepFacts {
     removed: count("removed_lines"),
     hasContent: payload.has_content === true,
   };
-}
+};
 
 /**
  * A tool's own name says it best, then its kind. The first word of a title
  * comes last, because the title of a command can begin with `grep`.
  */
-function actionOf(
+const actionOf = (
   { kind, payload }: Step,
   tool: string,
   isNamed: boolean,
-): Action {
+): Action => {
   if (kind === "plan_update") return "plan";
   if (kind === "notice_delivered") return "notice";
   const name = tool.toLowerCase();
@@ -196,12 +196,12 @@ function actionOf(
   if (Object.hasOwn(actionOfKind, said)) return actionOfKind[said];
   if (isTool(name)) return tools[name];
   return kind === "source_read" ? "read" : "other";
-}
+};
 /** Whether a title begins with a tool that it is not about. */
-function isMisread(label: string, action: Action): boolean {
+const isMisread = (label: string, action: Action): boolean => {
   const word = label.trim().split(/\s/, 1)[0].toLowerCase();
   return action !== "other" && isTool(word) && tools[word] !== action;
-}
+};
 const isTool = (name: string): name is keyof typeof tools =>
   Object.hasOwn(tools, name);
 
@@ -211,10 +211,10 @@ const own =
   /^(?:Run )?(?:mcp[_.:/]*)?(?:aidash_coordination[\s_.:/]+|aidash(?:__|[\s.:/]+))/i;
 
 /** Older rows have a title such as `Read a.md` in place of the tool's name. */
-function callOf(
+const callOf = (
   label: string,
   named: string | null,
-): Pick<StepFacts, "tool" | "server" | "subject"> {
+): Pick<StepFacts, "tool" | "server" | "subject"> => {
   const title = label.trim();
   const bare = title.replace(own, "");
   const [word] = bare.split(/\s/, 1);
@@ -225,24 +225,24 @@ function callOf(
   const [, server = null, name = tool] = ofServer.exec(tool) ?? [];
   const rest = leads ? bare.slice(word.length) : title;
   return { tool: name, server, subject: unquoted(rest) || null };
-}
-function unquoted(text: string): string {
+};
+const unquoted = (text: string): string => {
   return text
     .trim()
     .replace(/^(["'`“「])(.*)["'`”」]$/s, "$2")
     .trim();
-}
+};
 
 /**
  * What tells one look from another; `null` for a step that is more than a
  * look, or that did not get what it wanted.
  */
-export function lookKey(step: Step): string | null {
+export const lookKey = (step: Step): string | null => {
   const facts = factsOf(step);
   if (!looks.has(facts.action) || (step.status && wentBadly(step.status)))
     return null;
   return JSON.stringify([step.kind, { ...facts, hasContent: false }]);
-}
+};
 
 /** Ids of the protocol, which tell people nothing, and what the line says. */
 const told = new Set([
@@ -273,10 +273,12 @@ const told = new Set([
 const results = new Set(["result", "output", "response", "error"]);
 
 /** What a tool got and gave back, as far as its row holds more than its line. */
-export function payloadOf({ payload }: Pick<Step, "payload">): {
+export const payloadOf = ({
+  payload,
+}: Pick<Step, "payload">): {
   input: JsonObject | null;
   output: JsonObject | null;
-} {
+} => {
   const pick = (test: (key: string, value: Json) => boolean) => {
     const found = Object.entries(payload).filter(
       ([key, value]) => !told.has(key) && test(key, value),
@@ -292,15 +294,15 @@ export function payloadOf({ payload }: Pick<Step, "payload">): {
     ),
     output: pick((key) => results.has(key)),
   };
-}
+};
 
 /** Whether a step has more to show than its line. What was remembered stays out. */
-export function opensUp(step: Step): boolean {
+export const opensUp = (step: Step): boolean => {
   const { action, hasContent } = factsOf(step);
   if (action === "memory") return false;
   const { input, output } = payloadOf(step);
   return hasContent || input !== null || output !== null;
-}
+};
 
 /** What a step was about, the most telling first. */
 const targets = [
@@ -317,21 +319,21 @@ const targets = [
   "entries",
 ];
 /** The same in a few words that its title does not have yet. */
-export function targetOf({
+export const targetOf = ({
   label,
   payload,
-}: Pick<Step, "label" | "payload">): string {
+}: Pick<Step, "label" | "payload">): string => {
   const asked = Object.entries(payload).filter(([key]) => !results.has(key));
   return [...new Set(wordsOf(Object.fromEntries(asked)))]
     .filter((word) => !label.includes(word))
     .join(" · ");
-}
+};
 
-function objectOf(value: Json | undefined): JsonObject {
+const objectOf = (value: Json | undefined): JsonObject => {
   const inside = typeof value === "string" ? parseJson(value) : value;
   return isJsonObject(inside) ? inside : {};
-}
-function wordsOf(value: Json | undefined): string[] {
+};
+const wordsOf = (value: Json | undefined): string[] => {
   if (typeof value === "string") {
     const inside = parseJson(value);
     if (isJsonObject(inside)) return wordsOf(inside);
@@ -352,4 +354,4 @@ function wordsOf(value: Json | undefined): string[] {
     ];
   if (typeof value.content === "string") return wordsOf(value.content);
   return targets.flatMap((key) => wordsOf(value[key]));
-}
+};

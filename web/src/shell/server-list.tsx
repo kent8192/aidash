@@ -55,7 +55,7 @@ export const serverCopy = localized(
 );
 
 /** Every saved server, and a form for another one. */
-export function ServerList() {
+export const ServerList = () => {
   const copy = useCopy(serverCopy);
   const servers = useServers();
   const [name, setName] = useState("");
@@ -135,22 +135,22 @@ export function ServerList() {
       </form>
     </>
   );
-}
+};
 
-export function ServersDialog({ close }: { close: () => void }) {
+export const ServersDialog = ({ close }: { close: () => void }) => {
   const copy = useCopy(serverCopy);
   return (
     <Modal title={copy.title} close={close}>
       <ServerList />
     </Modal>
   );
-}
+};
 
 /**
  * Says which server a card before sign-in speaks of, with a way to another
  * one. A browser shows it in its address bar.
  */
-export function ServerNote() {
+export const ServerNote = () => {
   const copy = useCopy(serverCopy);
   const servers = useServers();
   const [changing, setChanging] = useState(false);
@@ -180,4 +180,4 @@ export function ServerNote() {
       {changing && <ServersDialog close={() => setChanging(false)} />}
     </div>
   );
-}
+};

@@ -20,7 +20,7 @@ const text = localized(
 );
 
 /** Sets up the first engine of a Tenant, right where it is missing. */
-export function BootstrapCard() {
+export const BootstrapCard = () => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -47,4 +47,4 @@ export function BootstrapCard() {
       )}
     </section>
   );
-}
+};

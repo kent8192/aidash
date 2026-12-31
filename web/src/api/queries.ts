@@ -41,10 +41,10 @@ export const keepOnly = (
   });
 };
 /** Asking again cannot turn a refusal into an answer. */
-export function retryRead(failures: number, error: Error): boolean {
+export const retryRead = (failures: number, error: Error): boolean => {
   const status = statusOf(error);
   return failures < 1 && (status === null || status >= 500);
-}
+};
 
 export type RegistryKind =
   | "connections"
@@ -57,17 +57,17 @@ export type RegistryKind =
  * Reads the changed parts of a Registry again, also where a Workspace shows
  * what it can use of them.
  */
-export function refreshRegistry(
+export const refreshRegistry = (
   client: QueryClient,
   tenant: string,
   ...kinds: RegistryKind[]
-): Promise<void> {
+): Promise<void> => {
   return client.invalidateQueries({
     predicate: ({ queryKey: [scope, id, kind] }) =>
       kinds.some((changed) => changed === kind) &&
       (scope === "workspace" || (scope === "tenant" && id === tenant)),
   });
-}
+};
 
 /** The Task itself and everything read about it. */
 export const taskKey = (ws: string, task: string) =>

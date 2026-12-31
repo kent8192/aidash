@@ -119,7 +119,7 @@ export const Lane = ({
   );
 };
 
-function nodesOf(row: LaneRow): StoryNode[] {
+const nodesOf = (row: LaneRow): StoryNode[] => {
   switch (row.kind) {
     case "run":
     case "claim":
@@ -133,7 +133,7 @@ function nodesOf(row: LaneRow): StoryNode[] {
     case "people":
       return [];
   }
-}
+};
 
 /** Whether a Run takes part at a moment; `null` before it joined. */
 const presenceOf = (
@@ -285,7 +285,7 @@ const LaneName = memo(
   },
 );
 
-function LaneCells({
+const LaneCells = ({
   row,
   runs,
   story,
@@ -295,7 +295,7 @@ function LaneCells({
   runs: RunNode[];
   story: Story;
   at: number;
-}) {
+}) => {
   const copy = useCopy(graphCopy);
   const { runName } = useTask();
   if (runs.length > 0) {
@@ -325,14 +325,8 @@ function LaneCells({
       {says}
     </span>
   );
-}
-const Counts = memo(function Counts({
-  tokens,
-  bytes,
-}: {
-  tokens: number;
-  bytes: number;
-}) {
+};
+const Counts = memo(({ tokens, bytes }: { tokens: number; bytes: number }) => {
   const { locale } = useI18n();
   const compact = new Intl.NumberFormat(locale, {
     notation: "compact",

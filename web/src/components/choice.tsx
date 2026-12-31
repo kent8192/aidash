@@ -5,7 +5,7 @@ import { cn } from "../lib/utils";
  * One of a few options that need more than a word. The group around it is a
  * `fieldset` whose legend asks the question.
  */
-export function Choice<T extends string>({
+export const Choice = <T extends string>({
   name,
   value,
   chosen,
@@ -22,7 +22,7 @@ export function Choice<T extends string>({
   title: ReactNode;
   /** What choosing it means. */
   children?: ReactNode;
-}) {
+}) => {
   return (
     <label
       className={cn(
@@ -52,4 +52,4 @@ export function Choice<T extends string>({
       </span>
     </label>
   );
-}
+};

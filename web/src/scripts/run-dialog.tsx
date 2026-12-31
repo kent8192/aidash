@@ -44,13 +44,13 @@ const text = localized(
 );
 
 /** Runs one version of a Script and shows what it wrote. */
-export function RunDialog({
+export const RunDialog = ({
   script,
   close,
 }: {
   script: Script;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const words = useCopy(scriptWords);
   const { workspace, workspaces } = useTenant();
@@ -123,4 +123,4 @@ export function RunDialog({
       )}
     </Modal>
   );
-}
+};

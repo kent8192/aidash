@@ -71,9 +71,9 @@ export const boxOf = (figure: Figure, height: number, name: number): Box => {
   }
 };
 /** A cluster grows a little with what it holds; its number tells the rest. */
-function crowdRadius(count: number, height: number): number {
+const crowdRadius = (count: number, height: number): number => {
   return Math.min(Math.max(CROWD_SPREAD * height, 24), 20 + Math.sqrt(count));
-}
+};
 
 /**
  * Reads from the left to the right: the people and what they are asked, the
@@ -81,12 +81,12 @@ function crowdRadius(count: number, height: number): number {
  * out of it. New figures join where their kind stands, so nobody has to look
  * for the ones that were there before.
  */
-export function layoutOf(
+export const layoutOf = (
   cast: Cast,
   size: { width: number; height: number },
   /** How wide a figure's name is when it is written out. */
   nameWidth: (figure: Figure) => number,
-): Layout {
+): Layout => {
   let scale = Math.max(
     1,
     SMALLEST.width / size.width,
@@ -98,7 +98,7 @@ export function layoutOf(
     if (settled || scale > FARTHEST) return layout;
     scale *= 1.08;
   }
-}
+};
 
 const arrange = (
   cast: Cast,
@@ -348,12 +348,12 @@ export type Area = { x0: number; x1: number; y0: number; y1: number };
 export const meet = (a: Area, b: Area) =>
   a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0;
 /** What a figure covers together with its name. */
-export function areaOf(
+export const areaOf = (
   { x, y, side, room }: Place,
   box: Box,
   /** How wide the name is when it is written out. */
   name: number,
-): Area {
+): Area => {
   const w = box.w / 2;
   const h = box.h / 2;
   // The line below the name may be longer than the name.
@@ -366,7 +366,7 @@ export function areaOf(
     y0: y - h - (side === "above" ? label : 0),
     y1: y + h + (side === "below" ? label : 0),
   };
-}
+};
 
 type Standing = { figure: Figure; box: Box; name: number };
 /**
@@ -374,11 +374,11 @@ type Standing = { figure: Figure; box: Box; name: number };
  * for it. Most pictures have nothing to move; this is for long names and for
  * clusters, which can be of any size.
  */
-function loosen(
+const loosen = (
   figures: Standing[],
   places: Map<string, Place>,
   size: { width: number; height: number },
-): boolean {
+): boolean => {
   const placeOf = ({ figure }: Standing) => places.get(figure.id);
   const shift = (standing: Standing, dx: number, dy: number) => {
     const place = placeOf(standing);
@@ -417,7 +417,7 @@ function loosen(
     if (!moved) return true;
   }
   return false;
-}
+};
 
 /** The pages behind the one in front take room on the left of a stack. */
 const indentOf = ({ crowd }: Figure): number =>
@@ -449,7 +449,7 @@ const straighten = (
   if (covered) for (const { place, x } of before) place.x = x;
 };
 
-function partsOf(figures: Figure[]) {
+const partsOf = (figures: Figure[]) => {
   const pick = (test: (figure: Figure) => boolean) => figures.filter(test);
   const kind = ({ members: [node] }: Figure) => node.kind;
   const role = ({ members: [node] }: Figure) =>
@@ -465,7 +465,7 @@ function partsOf(figures: Figure[]) {
     artifacts: pick((figure) => kind(figure) === "artifact"),
     candidates: pick((figure) => kind(figure) === "candidate"),
   };
-}
+};
 
 const agentOf = ({ members: [node] }: Figure): string =>
   (node as RunNode).run.agent_id;
@@ -474,7 +474,7 @@ const agentOf = ({ members: [node] }: Figure): string =>
  * Puts the Runs above and below the Task. Those of one Agent stay together,
  * and one with most of the Runs takes both sides.
  */
-function seat(runs: Figure[]): [Figure[], Figure[]] {
+const seat = (runs: Figure[]): [Figure[], Figure[]] => {
   const sides: [Figure[], Figure[]] = [[], []];
   const half = Math.ceil(runs.length / 2);
   const byAgent = new Map<string, Figure[]>();
@@ -492,16 +492,16 @@ function seat(runs: Figure[]): [Figure[], Figure[]] {
       (above.length <= below.length ? above : below).push(...part);
   }
   return sides;
-}
+};
 
 /** How flat the ways around the Task are; 2 would be an ellipse. */
 const FLATNESS = 2.5;
-function on(orbit: Point, u: number): Point {
+const on = (orbit: Point, u: number): Point => {
   const rise = (1 - Math.min(1, Math.abs(u)) ** FLATNESS) ** (1 / FLATNESS);
   return { x: u * orbit.x, y: orbit.y * rise };
-}
+};
 type Arc = { us: number[]; lengths: number[]; length: number };
-function arcOf(orbit: Point, reach: number): Arc {
+const arcOf = (orbit: Point, reach: number): Arc => {
   const us = range(201).map((index) => -reach + (2 * reach * index) / 200);
   const steps = us.map((u, index) => {
     if (index === 0) return 0;
@@ -511,9 +511,9 @@ function arcOf(orbit: Point, reach: number): Arc {
   });
   const lengths = [...cumsum(steps)];
   return { us, lengths, length: lengths[200] };
-}
+};
 /** Things of different widths along an arc, with the same gap between them. */
-function spread({ us, lengths, length }: Arc, widths: number[]): number[] {
+const spread = ({ us, lengths, length }: Arc, widths: number[]): number[] => {
   const taken = sum(widths);
   const gap = Math.min(
     (length - taken) / Math.max(1, widths.length - 1),
@@ -529,41 +529,41 @@ function spread({ us, lengths, length }: Arc, widths: number[]): number[] {
     const part = high > low ? (want - low) / (high - low) : 0;
     return us[index - 1] + part * (us[index] - us[index - 1]);
   });
-}
+};
 
-function besideOf(
+const besideOf = (
   figure: Figure,
   links: Link[],
   places: ReadonlyMap<string, Place>,
-): number | undefined {
+): number | undefined => {
   return mean(
     links.filter(({ to, layer }) => to === figure.id && layer === "judgment"),
     ({ from }) => places.get(from)?.y,
   );
-}
+};
 
 /** What a link has to know about the figures at its ends. */
 export type End = Point & Box & { round: boolean; hub: boolean };
 
 /** How far it is from the middle of a figure to its rim, in one direction. */
-function rim({ w, h, round: circle, hub }: End, dx: number, dy: number) {
+const rim = ({ w, h, round: circle, hub }: End, dx: number, dy: number) => {
   if (hub) return rimOfHub(Math.abs(dx), Math.abs(dy), w / 2 + 7);
   if (circle) return Math.max(w, h) / 2;
   return Math.min(
     w / 2 / Math.max(Math.abs(dx), 1e-6),
     h / 2 / Math.max(Math.abs(dy), 1e-6),
   );
-}
+};
 
 /** The same for the Task, whose corners are round. */
-function rimOfHub(dx: number, dy: number, half: number): number {
+const rimOfHub = (dx: number, dy: number, half: number): number => {
   const flat = half / Math.max(dx, dy);
   const corner = HUB_CORNER + 7;
   const start = half - corner;
   if (Math.min(dx, dy) * flat <= start) return flat;
   const toward = (dx + dy) * start;
   return toward + Math.sqrt(toward ** 2 - 2 * start ** 2 + corner ** 2);
-}
+};
 
 /** How many points a link's way is drawn with. */
 export const WAY = 28;
@@ -571,7 +571,7 @@ export const WAY = 28;
  * The way of a link. Links between the same two figures bend apart, and one
  * that would cross the Task goes around it.
  */
-export function wayOf(slot: number, a: End, z: End, hub: End): Point[] {
+export const wayOf = (slot: number, a: End, z: End, hub: End): Point[] => {
   const dx = z.x - a.x;
   const dy = z.y - a.y;
   const length = Math.hypot(dx, dy) || 1;
@@ -609,4 +609,4 @@ export function wayOf(slot: number, a: End, z: End, hub: End): Point[] {
   for (let step = 1; step <= 40 && !clears(); step += 1)
     way = bent(turn * (base + step * 6));
   return way;
-}
+};

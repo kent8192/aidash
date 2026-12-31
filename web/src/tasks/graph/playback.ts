@@ -28,22 +28,22 @@ export type PlaybackAction =
   | { do: "tick"; elapsed: number };
 
 /** An open Task is followed; one that ended is shown as it ended. */
-export function opening(reel: Reel): Playback {
+export const opening = (reel: Reel): Playback => {
   const speed = fittingSpeed(reel.until - reel.from);
   return reel.open
     ? { mode: "live", speed }
     : { mode: "replay", at: reel.until, playing: false, speed };
-}
+};
 /** The slowest speed at which the whole Task passes in two minutes. */
-export function fittingSpeed(length: number): Speed {
+export const fittingSpeed = (length: number): Speed => {
   return speeds.find((speed) => length / speed <= 120_000) ?? 60;
-}
+};
 /** The moment that is shown. */
-export function momentOf(playback: Playback, { from, until }: Reel): number {
+export const momentOf = (playback: Playback, { from, until }: Reel): number => {
   return playback.mode === "live"
     ? until
     : Math.min(until, Math.max(from, playback.at));
-}
+};
 
 /** A tab that was hidden does not make up for the time it stood still. */
 const LONGEST_FRAME = 100;
@@ -52,11 +52,11 @@ const PATIENCE = 3000;
 /** How long before the next event a skipped stretch ends. */
 const RUN_UP = 800;
 
-export function playbackAfter(
+export const playbackAfter = (
   state: Playback,
   action: PlaybackAction,
   reel: Reel,
-): Playback {
+): Playback => {
   const { speed } = state;
   const at = momentOf(state, reel);
   switch (action.do) {
@@ -106,4 +106,4 @@ export function playbackAfter(
         : { mode: "replay", speed, at: reel.until, playing: false };
     }
   }
-}
+};

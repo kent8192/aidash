@@ -13,14 +13,14 @@ import { workspaceCopy } from "./copy";
 import { historyDisclosure } from "./model";
 
 /** Lets someone of the Tenant into a Restricted Workspace. */
-export function AddMemberDialog({
+export const AddMemberDialog = ({
   members,
   close,
 }: {
   /** Who is in it already. */
   members: Member[];
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(workspaceCopy);
   const client = useQueryClient();
   const { workspace, identity } = useWorkspace();
@@ -88,4 +88,4 @@ export function AddMemberDialog({
       </Loaded>
     </Modal>
   );
-}
+};

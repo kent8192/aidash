@@ -18,7 +18,7 @@ const elsewhere = [
   /^CARGO_/,
 ];
 /** Every sentence in the shipped part of a source file, and every code. */
-function sentences(source) {
+const sentences = (source) => {
   const shipped = source
     .split(/^#\[cfg\(test\)\]$/m)[0]
     .replaceAll(/^\s*\/\/.*$/gm, "");
@@ -27,7 +27,7 @@ function sentences(source) {
     .filter((text) => /^[A-Z][A-Z_]+_[A-Z]+$/.test(text) || text.includes(" "))
     .filter((text) => !elsewhere.some((pattern) => pattern.test(text)))
     .map((text) => text.replaceAll(/\{[^}]*\}/g, "{}"));
-}
+};
 
 // The app's own texts change with the language; an error that nobody
 // translated would be the one English sentence on a Japanese screen.

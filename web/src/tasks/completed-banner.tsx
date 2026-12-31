@@ -35,12 +35,12 @@ const text = localized(
 );
 
 /** That the Goal is met, and what came out of it; nothing for other Tasks. */
-export function CompletedBanner() {
+export const CompletedBanner = () => {
   const { task } = useTask();
   return task.status === "completed" ? <Summary /> : null;
-}
+};
 
-function Summary() {
+const Summary = () => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const { workspace } = useWorkspace();
@@ -122,4 +122,4 @@ function Summary() {
       </div>
     </section>
   );
-}
+};

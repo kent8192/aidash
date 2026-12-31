@@ -10,7 +10,7 @@ import { useCopy } from "../ui";
 import { connectionCopy } from "./copy";
 
 /** What pays for a Model: a Connection by its name, or the person's Plan. */
-export function usePayer(): (model: Model) => string {
+export const usePayer = (): ((model: Model) => string) => {
   const copy = useCopy(connectionCopy);
   const { tenant } = useTenant();
   const connections = useQuery(registry.connections(tenant.id)).data;
@@ -23,9 +23,9 @@ export function usePayer(): (model: Model) => string {
           ({ name }) => name,
           copy.gone,
         );
-}
+};
 
-export function ModelDetails({ model }: { model: Model }) {
+export const ModelDetails = ({ model }: { model: Model }) => {
   const copy = useCopy(connectionCopy);
   const { tenant, administers } = useTenant();
   const payer = usePayer();
@@ -52,4 +52,4 @@ export function ModelDetails({ model }: { model: Model }) {
       )}
     </>
   );
-}
+};

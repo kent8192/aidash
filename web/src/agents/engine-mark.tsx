@@ -11,18 +11,18 @@ const text = localized(
 );
 
 /** What people call an engine. */
-export function useEngineName(): (kind: EngineKind) => string {
+export const useEngineName = (): ((kind: EngineKind) => string) => {
   const copy = useCopy(text);
   return (kind) =>
     kind === "internal_model" ? copy.internal : harnessNames[kind];
-}
+};
 
 /**
  * The mark of the engine behind an Agent or a Run: a robot for Aidash's own
  * Agents whatever Model they use, and otherwise the logo of the vendor. It is
  * decoration, so the name has to stand beside it or in the label around it.
  */
-export function EngineMark({
+export const EngineMark = ({
   kind,
   className,
 }: {
@@ -30,10 +30,10 @@ export function EngineMark({
   /** Lists pass it for every Agent; a robot looks the same for all of them. */
   provider?: string;
   className?: string;
-}) {
+}) => {
   if (kind === "internal_model")
     return <Bot aria-hidden className={cn("size-4 shrink-0", className)} />;
   return (
     <ProviderMark provider={harnessProviders[kind][0]} className={className} />
   );
-}
+};

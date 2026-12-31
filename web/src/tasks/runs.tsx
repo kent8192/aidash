@@ -139,7 +139,7 @@ type Threads = {
 };
 
 /** Who works on the Task, who did, and how each of them is doing. */
-export function RunsView(threads: Threads) {
+export const RunsView = (threads: Threads) => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { task, open } = useTask();
@@ -189,7 +189,7 @@ export function RunsView(threads: Threads) {
       </div>
     </div>
   );
-}
+};
 
 const PAGE = 50;
 const columnTone: Record<RunColumn, StatusTone> = {
@@ -199,7 +199,7 @@ const columnTone: Record<RunColumn, StatusTone> = {
   ended: "neutral",
 };
 
-function Column({
+const Column = ({
   column,
   runs,
   held,
@@ -210,7 +210,7 @@ function Column({
   runs: TaskRun[];
   held: ReadonlyMap<string, WorkClaim[]>;
   now: number;
-}) {
+}) => {
   const copy = useCopy(text);
   const title = useId();
   const [shown, setShown] = useState(PAGE);
@@ -261,7 +261,7 @@ function Column({
       )}
     </section>
   );
-}
+};
 
 const RunCard = ({
   run,
@@ -375,7 +375,7 @@ const RunCard = ({
   );
 };
 
-function CardDetails({ run, now }: { run: TaskRun; now: number }) {
+const CardDetails = ({ run, now }: { run: TaskRun; now: number }) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const engineName = useEngineName();
@@ -401,10 +401,10 @@ function CardDetails({ run, now }: { run: TaskRun; now: number }) {
       <TechnicalDetails run={run} />
     </>
   );
-}
+};
 
 /** Where and how the Run is executed, which matters only for a diagnosis. */
-export function TechnicalDetails({ run }: { run: TaskRun }) {
+export const TechnicalDetails = ({ run }: { run: TaskRun }) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const facts: Fact[] = [[copy.run, run.id, true]];
@@ -428,4 +428,4 @@ export function TechnicalDetails({ run }: { run: TaskRun }) {
       <Facts items={facts} />
     </Disclosure>
   );
-}
+};

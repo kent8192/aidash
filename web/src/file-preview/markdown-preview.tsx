@@ -26,14 +26,14 @@ export interface MarkdownFilePreviewProps extends FilePreviewVersion {
  * plain text unless they are http/https, and images are sibling files of the
  * same Artifact version, found through the caller's resolver.
  */
-export function MarkdownFilePreview({
+export const MarkdownFilePreview = ({
   bytes,
   mediaType,
   fileName,
   resolveRelativePath,
   className,
   onDownload,
-}: MarkdownFilePreviewProps) {
+}: MarkdownFilePreviewProps) => {
   const { t } = useI18n();
   const decoded = useMemo(() => decodeUtf8(bytes), [bytes]);
 
@@ -70,13 +70,13 @@ export function MarkdownFilePreview({
       className={className}
     />
   );
-}
+};
 
 type RenderText = (text: string) => ReactNode;
 const asWritten: RenderText = (text) => text;
 
 /** Markdown a Run wrote, such as a message, an answer or a note. */
-export function MarkdownText({
+export const MarkdownText = ({
   source,
   resolveRelativePath,
   renderText = asWritten,
@@ -87,7 +87,7 @@ export function MarkdownText({
   /** Draws a piece of the text, such as one that names somebody. */
   renderText?: RenderText;
   className?: string;
-}) {
+}) => {
   const blocks = useMemo(() => parseMarkdown(source), [source]);
   return (
     <div
@@ -106,9 +106,9 @@ export function MarkdownText({
       ))}
     </div>
   );
-}
+};
 
-function MarkdownBlockView({
+const MarkdownBlockView = ({
   block,
   resolveRelativePath,
   renderText,
@@ -116,7 +116,7 @@ function MarkdownBlockView({
   block: MarkdownBlock;
   resolveRelativePath?: SiblingFileResolver;
   renderText: RenderText;
-}) {
+}) => {
   switch (block.kind) {
     case "heading": {
       const Tag = (["h1", "h2", "h3", "h4", "h5", "h6"] as const)[
@@ -182,9 +182,9 @@ function MarkdownBlockView({
     case "rule":
       return <hr className="border-border" />;
   }
-}
+};
 
-function InlineNodes({
+const InlineNodes = ({
   nodes,
   resolveRelativePath,
   renderText,
@@ -192,7 +192,7 @@ function InlineNodes({
   nodes: MarkdownInline[];
   resolveRelativePath?: SiblingFileResolver;
   renderText: RenderText;
-}) {
+}) => {
   return (
     <>
       {nodes.map((node, index) => {
@@ -247,9 +247,9 @@ function InlineNodes({
       })}
     </>
   );
-}
+};
 
-function MarkdownImage({
+const MarkdownImage = ({
   path,
   alt,
   resolveRelativePath,
@@ -257,7 +257,7 @@ function MarkdownImage({
   path: string;
   alt: string;
   resolveRelativePath?: SiblingFileResolver;
-}) {
+}) => {
   const [state, setState] = useState<
     | { status: "pending" }
     | { status: "ready"; url: string }
@@ -326,13 +326,13 @@ function MarkdownImage({
       className="my-1 max-h-[60vh] w-auto max-w-full rounded-md border border-border bg-background object-contain"
     />
   );
-}
+};
 
-function ImageRefusal({ alt, note }: { alt: string; note: CopyKey }) {
+const ImageRefusal = ({ alt, note }: { alt: string; note: CopyKey }) => {
   const { t } = useI18n();
   return (
     <span className="text-muted-foreground">
       {alt} <span className="text-faint">({t(note)})</span>
     </span>
   );
-}
+};

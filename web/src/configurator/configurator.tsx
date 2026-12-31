@@ -40,7 +40,7 @@ import {
  * The Tenant Configurator: one stream of what was asked, what was done and
  * what only a person can do.
  */
-export function Configurator({
+export const Configurator = ({
   input,
   wanted,
   open,
@@ -53,7 +53,7 @@ export function Configurator({
   open: (session: string) => void;
   title: ReactNode;
   actions: ReactNode;
-}) {
+}) => {
   const copy = useCopy(configuratorCopy);
   const { tenant } = useTenant();
   const state = useConfiguratorSession(wanted, open);
@@ -184,9 +184,9 @@ export function Configurator({
       </div>
     </>
   );
-}
+};
 
-function Welcome({ choose }: { choose: (prompt: string) => void }) {
+const Welcome = ({ choose }: { choose: (prompt: string) => void }) => {
   const copy = useCopy(configuratorCopy);
   const { tenant } = useTenant();
   return (
@@ -220,13 +220,13 @@ function Welcome({ choose }: { choose: (prompt: string) => void }) {
       </ul>
     </div>
   );
-}
+};
 
-function SessionMenu({
+const SessionMenu = ({
   state: { sessions, session, detail, choose },
 }: {
   state: ConfiguratorSessionState;
-}) {
+}) => {
   const copy = useCopy(configuratorCopy);
   const { locale } = useI18n();
   const { identity } = useTenant();
@@ -294,14 +294,14 @@ function SessionMenu({
       </PopoverContent>
     </Popover>
   );
-}
+};
 
 /** What the Configurator itself runs on, from the next prompt on. */
-function EnginePicker({
+const EnginePicker = ({
   state: { status, engine, pickEngine },
 }: {
   state: ConfiguratorSessionState;
-}) {
+}) => {
   const copy = useCopy(configuratorCopy);
   const options = status.data?.available_engines ?? [];
   if (!engine) return null;
@@ -345,4 +345,4 @@ function EnginePicker({
       </NativeSelect>
     </span>
   );
-}
+};

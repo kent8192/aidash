@@ -24,11 +24,11 @@ const openDuty = (call: Call) => {
   );
   return { ...open, duty };
 };
-function halt(
+const halt = (
   world: World,
   duty: Api.Duty,
   stop_reason: Api.StopReason,
-): Api.Duty {
+): Api.Duty => {
   const at = stamp(world);
   return Object.assign(duty, {
     status: "stopped",
@@ -36,19 +36,19 @@ function halt(
     stopped_at: at,
     updated_at: at,
   });
-}
+};
 /** Even a draft of someone who left waits for a person to take it over. */
-export function stopDutiesOf(
+export const stopDutiesOf = (
   world: World,
   shelf: Shelf,
   identity: string,
-): void {
+): void => {
   for (const duty of shelf.duties)
     if (duty.requester_identity_id === identity) {
       duty.requester_identity_id = null;
       halt(world, duty, "requester_left");
     }
-}
+};
 
 export const dutyRoutes: Routes = {
   [`GET ${ws}/duties`]: (call) => here(call).shelf.duties,

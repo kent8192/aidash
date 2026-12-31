@@ -10,24 +10,24 @@ const storageKey = (
     .filter((part) => part !== undefined)
     .join(":");
 
-export function rememberedTenant(identity: string): string | null {
+export const rememberedTenant = (identity: string): string | null => {
   return localStorage.getItem(storageKey("tenant", identity));
-}
+};
 /** The last open Workspace, of one Tenant when it is named. */
-export function rememberedWorkspace(
+export const rememberedWorkspace = (
   identity: string,
   tenant?: string,
-): string | null {
+): string | null => {
   return localStorage.getItem(storageKey("workspace", identity, tenant));
-}
-export function rememberPlace(
+};
+export const rememberPlace = (
   identity: string,
   tenant: string,
   /** `null` in a Tenant where the person has joined no Workspace. */
   workspace: string | null,
-): void {
+): void => {
   localStorage.setItem(storageKey("tenant", identity), tenant);
   if (workspace === null) return;
   localStorage.setItem(storageKey("workspace", identity), workspace);
   localStorage.setItem(storageKey("workspace", identity, tenant), workspace);
-}
+};

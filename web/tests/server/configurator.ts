@@ -24,7 +24,7 @@ const vendors: Record<string, { harness: Api.AgentHarness; label: string }> = {
   google: { harness: "antigravity", label: "Antigravity" },
 };
 /** Everything that works now and could run the Configurator. */
-function engines({ registry }: InTenant): Api.ConfiguratorEngineOption[] {
+const engines = ({ registry }: InTenant): Api.ConfiguratorEngineOption[] => {
   const active = registry.connections.filter(({ state }) => state === "active");
   const models = registry.models.filter(({ source }) =>
     source.kind === "chatgpt_plan"
@@ -70,7 +70,7 @@ function engines({ registry }: InTenant): Api.ConfiguratorEngineOption[] {
         : [];
     }),
   ];
-}
+};
 
 const openSession = (call: Call) =>
   found(
@@ -81,11 +81,11 @@ const openSession = (call: Call) =>
 type TurnEvent = { event: string; data: unknown };
 
 /** Plays one turn: what it does to the world, and what it tells meanwhile. */
-function play(
+const play = (
   world: World,
   open: Api.ConfiguratorSessionDetail,
   prompt: string,
-): { events: TurnEvent[]; message: Api.ConfiguratorMessage } {
+): { events: TurnEvent[]; message: Api.ConfiguratorMessage } => {
   const events: TurnEvent[] = [];
   const message: Api.ConfiguratorMessage = {
     id: newId(world),
@@ -134,7 +134,7 @@ function play(
   }
   message.created_at = stamp(world);
   return { events: [...events, { event: "message", data: message }], message };
-}
+};
 
 export const configuratorRoutes: Routes = {
   [`GET ${configurator}/status`]: (call) => {

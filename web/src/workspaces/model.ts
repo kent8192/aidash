@@ -9,34 +9,34 @@ import { administers } from "../tenants/model.ts";
  * Whether the person sees that the Workspace exists but may not read it. Only
  * an administrator can be in this place, and only joining ends it.
  */
-export function awaitsJoin(workspace: Workspace): boolean {
+export const awaitsJoin = (workspace: Workspace): boolean => {
   return !workspace.is_member;
-}
+};
 /** Its people are picked one by one; an Open one takes the whole Tenant. */
-export function picksPeople(workspace: Workspace): boolean {
+export const picksPeople = (workspace: Workspace): boolean => {
   return (
     workspace.tenant_kind === "shared" && workspace.access_mode === "restricted"
   );
-}
+};
 /**
  * Whether this person decides about work here: whoever asked for it, or an
  * Owner or Administrator who can open the Workspace.
  */
-export function answersFor(
+export const answersFor = (
   requester: string | null | undefined,
   workspace: Workspace,
   identity: string,
-): boolean {
+): boolean => {
   return (
     workspace.is_member &&
     (requester === identity || administers(workspace.my_tenant_role))
   );
-}
+};
 /** A Tenant always keeps a Workspace, so its last one stays. */
-export function mayDelete(
+export const mayDelete = (
   workspace: Workspace,
   workspaces: Workspace[],
-): boolean {
+): boolean => {
   return (
     administers(workspace.my_tenant_role) &&
     workspaces.some(
@@ -44,10 +44,10 @@ export function mayDelete(
         tenant_id === workspace.tenant_id && id !== workspace.id,
     )
   );
-}
+};
 
 /** Those open to this person first, each part by name. */
-export function orderWorkspaces(workspaces: Workspace[]): Workspace[] {
+export const orderWorkspaces = (workspaces: Workspace[]): Workspace[] => {
   return [...workspaces].sort((left, right) =>
     left.is_member === right.is_member
       ? left.label.localeCompare(right.label)
@@ -55,22 +55,22 @@ export function orderWorkspaces(workspaces: Workspace[]): Workspace[] {
         ? -1
         : 1,
   );
-}
+};
 /**
  * Where a visit starts: the first of `preferred` that is open to this person,
  * else any that is.
  */
-export function startingWorkspace(
+export const startingWorkspace = (
   workspaces: Workspace[],
   ...preferred: (string | null)[]
-): Workspace | null {
+): Workspace | null => {
   const open = orderWorkspaces(workspaces.filter(({ is_member }) => is_member));
   for (const id of preferred) {
     const found = open.find((workspace) => workspace.id === id);
     if (found) return found;
   }
   return open[0] ?? null;
-}
+};
 
 /** Everything open to one person. */
 export type Places = { tenants: TenantSummary[]; workspaces: Workspace[] };
@@ -85,14 +85,14 @@ type Place = {
  * all, so there the place of the last visit stays. `null` says that what the
  * address names is not open to this person.
  */
-export function placeOf(
+export const placeOf = (
   { tenants, workspaces }: Places,
   address: { ws?: string; tenant?: string },
   remembered: {
     tenant: string | null;
     workspace: (tenant: string) => string | null;
   },
-): Place | null {
+): Place | null => {
   if (address.ws !== undefined) {
     const workspace = workspaces.find(({ id }) => id === address.ws);
     const tenant = tenants.find(({ id }) => id === workspace?.tenant_id);
@@ -112,13 +112,15 @@ export function placeOf(
       remembered.workspace(tenant.id),
     ),
   };
-}
+};
 
 /**
  * What both the person who gives access and the one who takes it send. There
  * is nothing to send until they confirm that every earlier Task and Artifact
  * opens up.
  */
-export function historyDisclosure(accepted: boolean): HistoryDisclosure | null {
+export const historyDisclosure = (
+  accepted: boolean,
+): HistoryDisclosure | null => {
   return accepted ? { history_disclosure_accepted: true } : null;
-}
+};

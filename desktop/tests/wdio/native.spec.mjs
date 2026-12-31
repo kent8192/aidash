@@ -9,23 +9,23 @@ const phase = process.env.AIDASH_E2E_PHASE;
 const status = async (index) =>
   (await fetch(`${origins[index]}/_test/status`)).json();
 
-async function textContains(value) {
+const textContains = async (value) => {
   await browser.waitUntil(
     async () => (await $("body").getText()).includes(value),
     {
       timeoutMsg: `Expected screen: ${value}`,
     },
   );
-}
-async function button(text) {
+};
+const button = async (text) => {
   const element = await $(`button=${text}`);
   await element.waitForClickable();
   await element.click();
-}
+};
 const signIn = "Sign in to Aidash";
 const account = 'button[aria-label="Account settings"]';
 /** Servers are chosen in the account menu, and beside the sign-in before it. */
-async function openServers() {
+const openServers = async () => {
   if (await $(account).isExisting()) {
     await $(account).click();
     await button("Add or remove servers…");
@@ -33,16 +33,16 @@ async function openServers() {
     await $('button[aria-label="Change the server"]').click();
   }
   await $('[role="dialog"] form[aria-label="Add a server"]').waitForExist();
-}
-async function connect(name) {
+};
+const connect = async (name) => {
   await openServers();
   const server = await $(
     `[role="dialog"] button[aria-label="Connect to ${name}"]`,
   );
   await server.waitForClickable();
   await server.click();
-}
-async function add(name, origin) {
+};
+const add = async (name, origin) => {
   const form = 'form[aria-label="Add a server"]';
   await $(`${form} input:not([type=url])`).setValue(name);
   const url = await $(`${form} input[type=url]`);
@@ -58,23 +58,23 @@ async function add(name, origin) {
   }
   assert.equal(await url.getValue(), origin);
   await button("Save and connect");
-}
-async function authorize() {
+};
+const authorize = async () => {
   await button("Sign in");
   await $('nav a[href$="/tasks"]').waitForExist();
-}
-async function follow(text) {
+};
+const follow = async (text) => {
   const link = await $(`a*=${text}`);
   await link.waitForClickable();
   await link.click();
-}
-async function openSharedTask(workspace) {
+};
+const openSharedTask = async (workspace) => {
   await $('button[aria-label^="Switch Workspace"]').click();
   await follow(workspace);
   await follow("Compare three papers");
   await $('[role="log"]').waitForExist();
-}
-async function invoke(command, args = {}) {
+};
+const invoke = async (command, args = {}) => {
   return browser.executeAsync(
     (commandName, commandArgs, done) => {
       window.__TAURI_INTERNALS__.invoke(commandName, commandArgs).then(
@@ -85,12 +85,12 @@ async function invoke(command, args = {}) {
     command,
     args,
   );
-}
-async function logout() {
+};
+const logout = async () => {
   await $(account).click();
   await button("Log out on this device");
   await textContains(signIn);
-}
+};
 
 describe(`Native desktop ${phase} (${process.platform})`, () => {
   before(async () => {

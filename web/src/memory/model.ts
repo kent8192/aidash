@@ -12,12 +12,12 @@ export type ShownNote = FoundNote &
  * Newest first. Who wrote a note does not move it: learned, edited and
  * handwritten notes are suggestions of equal standing.
  */
-export function orderNotes(notes: MemoryNote[]): MemoryNote[] {
+export const orderNotes = (notes: MemoryNote[]): MemoryNote[] => {
   return [...notes].sort((left, right) =>
     right.updated_at.localeCompare(left.updated_at),
   );
-}
-export function parseTags(value: string): string[] {
+};
+export const parseTags = (value: string): string[] => {
   return [
     ...new Set(
       value
@@ -26,11 +26,11 @@ export function parseTags(value: string): string[] {
         .filter(Boolean),
     ),
   ];
-}
-export function noteDraft(note: FoundNote | null): NewMemoryNote {
+};
+export const noteDraft = (note: FoundNote | null): NewMemoryNote => {
   return {
     title: note?.title ?? "",
     body: note?.body ?? "",
     tags: note?.tags ?? [],
   };
-}
+};

@@ -31,7 +31,7 @@ const text = localized(
 );
 
 /** The structured data that the Workspace's people and Agents share. */
-export function CollectionsSection() {
+export const CollectionsSection = () => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const collections = useQuery(queries.collections(workspace.id));
@@ -85,4 +85,4 @@ export function CollectionsSection() {
       {creating && <CollectionDialog close={() => setCreating(false)} />}
     </>
   );
-}
+};

@@ -24,11 +24,11 @@ export type TriggerChoice =
   | "interval"
   | Exclude<DutyTrigger["trigger_kind"], "schedule">;
 /** Whether a trigger brings events, which a filter can tell apart. */
-export function bringsEvents(choice: TriggerChoice): boolean {
+export const bringsEvents = (choice: TriggerChoice): boolean => {
   return choice !== "cron" && choice !== "interval";
-}
+};
 /** The Duty a form describes; a trigger reads only the fields it needs. */
-export function newDuty(form: FormData, input: JsonObject): DutyDefinition {
+export const newDuty = (form: FormData, input: JsonObject): DutyDefinition => {
   const value = (name: string) => String(form.get(name) ?? "").trim();
   const choice = value("trigger") as TriggerChoice;
   const every_seconds = Number(value("every")) * Number(value("unit"));
@@ -65,7 +65,7 @@ export function newDuty(form: FormData, input: JsonObject): DutyDefinition {
     initial_participants: Number(value("participants")),
     max_concurrency: Number(value("concurrency")),
   };
-}
+};
 
 export const dutyTone: Record<Duty["status"], StatusTone> = {
   draft: "warning",
@@ -83,11 +83,11 @@ type DutyActions = {
  * it, and once its Requester left somebody has to take it over before anyone
  * can enable it again. Only administrators consent to an action in advance.
  */
-export function dutyActions(
+export const dutyActions = (
   duty: Duty,
   workspace: Workspace,
   identity: string,
-): DutyActions {
+): DutyActions => {
   const requester = duty.requester_identity_id;
   const enabled = duty.status === "enabled";
   return {
@@ -96,25 +96,25 @@ export function dutyActions(
     takeOver: requester === null,
     consentInAdvance: administers(workspace.my_tenant_role),
   };
-}
+};
 
 /** Whether a consent no longer covers anything: its end came, or was brought. */
-export function isLapsed(consent: AdvanceConsent, now: number): boolean {
+export const isLapsed = (consent: AdvanceConsent, now: number): boolean => {
   return consent.revoked_at !== null || Date.parse(consent.expires_at) <= now;
-}
+};
 export const ADVANCE_CONSENT_MAX_MS = 365 * 86_400_000;
 export type AdvanceConsentField = keyof NewAdvanceConsent;
 /**
  * Fields that would leave an advance consent unbounded. It names one thing
  * the Connection already allows and one target, and ends within a year.
  */
-export function unboundedFields(
+export const unboundedFields = (
   consent: NewAdvanceConsent,
   connection:
     | Pick<Connection, "id" | "destinations" | "operations">
     | undefined,
   now: number,
-): AdvanceConsentField[] {
+): AdvanceConsentField[] => {
   const target = consent.target.trim();
   const expiry = Date.parse(consent.expires_at);
   const bounds: Record<AdvanceConsentField, boolean> = {
@@ -127,9 +127,9 @@ export function unboundedFields(
   return (Object.keys(bounds) as AdvanceConsentField[]).filter(
     (field) => !bounds[field],
   );
-}
+};
 /** A time as `datetime-local` inputs write it, in the person's own zone. */
-export function localInput(time: number): string {
+export const localInput = (time: number): string => {
   const offset = new Date(time).getTimezoneOffset() * 60_000;
   return new Date(time - offset).toISOString().slice(0, 16);
-}
+};

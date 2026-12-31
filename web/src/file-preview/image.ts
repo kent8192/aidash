@@ -23,7 +23,7 @@ const previewImageTypes = new Set([
  * `application/octet-stream` falls back to the file name, and SVG is always
  * labelled as SVG so it is decoded as an image, never as markup.
  */
-export function imageMediaType(mediaType: string, fileName: string): string {
+export const imageMediaType = (mediaType: string, fileName: string): string => {
   const extensionType = extensionMediaTypes[fileExtension(fileName)];
   const normalized = normalizeMediaType(mediaType);
   if (previewImageTypes.has(normalized)) {
@@ -31,11 +31,11 @@ export function imageMediaType(mediaType: string, fileName: string): string {
     return normalized;
   }
   return extensionType ?? "application/octet-stream";
-}
+};
 
-export function isPreviewImageType(
+export const isPreviewImageType = (
   mediaType: string,
   fileName: string,
-): boolean {
+): boolean => {
   return previewImageTypes.has(imageMediaType(mediaType, fileName));
-}
+};

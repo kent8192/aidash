@@ -7,7 +7,7 @@ import { expect, type Page } from "@playwright/test";
 const { privateKey, publicKey } = generateKeyPairSync("rsa", {
   modulusLength: 2048,
 });
-export function signedToken(emailVerified = true, provider = "google.com") {
+export const signedToken = (emailVerified = true, provider = "google.com") => {
   const now = Math.floor(Date.now() / 1000);
   const header = Buffer.from(
     JSON.stringify({ alg: "RS256", kid: "fixture" }),
@@ -27,13 +27,13 @@ export function signedToken(emailVerified = true, provider = "google.com") {
   ).toString("base64url");
   const content = `${header}.${payload}`;
   return `${content}.${createSign("RSA-SHA256").update(content).sign(privateKey).toString("base64url")}`;
-}
-export async function mockGcip(
+};
+export const mockGcip = async (
   page: Page,
   destination = "/signed-in",
   signUp = true,
   mfaMandatory = false,
-) {
+) => {
   const token = signedToken();
   await page.addInitScript(() =>
     localStorage.setItem("aidash-locale", "en-US"),
@@ -62,7 +62,7 @@ const verdict = (code) => {
   const failure = { "000000": "auth/invalid-verification-code", "111111": "auth/code-expired", "222222": "auth/too-many-requests", "333333": "auth/internal-error" }[code];
   if (failure) throw Object.assign(new Error(failure), { code: failure });
 };
-export function createClient(config, options = {}) {
+export const createClient = (config, options = {}) => {
   record({ kind: "create" });
   if (options.enroll) record({ kind: "intent", id: "enroll" });
   return {
@@ -108,7 +108,7 @@ export function createClient(config, options = {}) {
       if (sessionStorage.getItem("fixture-close-error")) throw new Error("storage denied");
     },
   };
-}`,
+};`,
     }),
   );
   await page.route("**/auth/gcip/transaction?**", (route) =>
@@ -163,4 +163,4 @@ export function createClient(config, options = {}) {
     });
   });
   return token;
-}
+};

@@ -62,7 +62,7 @@ type GraphProps = {
 };
 
 /** The Task as a picture that moves: live while it goes on, or replayed. */
-export function GraphView(props: GraphProps) {
+export const GraphView = (props: GraphProps) => {
   const { timeline, records, streaming } = useFeed();
   if (!records)
     return (
@@ -71,15 +71,15 @@ export function GraphView(props: GraphProps) {
       </div>
     );
   return <Graph records={records} streaming={streaming} {...props} />;
-}
+};
 
-function Graph({
+const Graph = ({
   records,
   streaming,
   pane,
   picked,
   setPicked,
-}: GraphProps & { records: Records; streaming: boolean }) {
+}: GraphProps & { records: Records; streaming: boolean }) => {
   const copy = useCopy(graphCopy);
   const { engineOf } = useTask();
   const story = useMemo(() => tell(records), [records]);
@@ -174,11 +174,12 @@ function Graph({
   useEffect(() => {
     if (!playing) return;
     let before = performance.now();
-    let frame = requestAnimationFrame(function step(time) {
+    const step = (time: number) => {
       tick(time - before);
       before = time;
       frame = requestAnimationFrame(step);
-    });
+    };
+    let frame = requestAnimationFrame(step);
     return () => cancelAnimationFrame(frame);
   }, [playing]);
 
@@ -324,7 +325,7 @@ function Graph({
       )}
     </div>
   );
-}
+};
 
 const same = (known: Picked, wanted: Picked | null): boolean =>
   !!wanted &&
@@ -336,19 +337,19 @@ const same = (known: Picked, wanted: Picked | null): boolean =>
 const TYPING =
   "input:not(.task-seek), textarea, select, [contenteditable=true], [role=dialog], [role=menu], [role=listbox], [role=tablist], [role=radiogroup]";
 const PRESSED = "button, a, summary, [role=button]";
-function isForGraph(event: KeyboardEvent): boolean {
+const isForGraph = (event: KeyboardEvent): boolean => {
   const { target, key } = event;
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey)
     return false;
   if (!(target instanceof Element)) return true;
   return !target.closest(TYPING) && !(key === " " && target.closest(PRESSED));
-}
+};
 
 /** How near the picture is looked at. */
 type View = Pick<Canvas, "zoomBy" | "fit">;
 
 /** The place where the canvas draws; React keeps out of what is inside. */
-function Picture({
+const Picture = ({
   ref,
   scene,
   frame,
@@ -360,7 +361,7 @@ function Picture({
   frame: Frame;
   pick: (picked: Picked | null) => void;
   point: (at: (Point & { on: Picked }) | null) => void;
-}) {
+}) => {
   const copy = useCopy(graphCopy);
   const root = useRef<SVGSVGElement>(null);
   const drawn = useRef<Canvas>(null);
@@ -402,7 +403,7 @@ function Picture({
       />
     </div>
   );
-}
+};
 
 /** What the pointer rests on in the picture. */
 const PointedCard = ({

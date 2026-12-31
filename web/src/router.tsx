@@ -22,7 +22,7 @@ import { HomePage } from "./shell/places";
 import { taskSearch } from "./tasks/model";
 import { InvitationPage } from "./tenants/invitation-page";
 
-function Root() {
+const Root = () => {
   const { theme } = usePreferences();
   return (
     <div className="flex h-dvh min-h-0 flex-col bg-background text-foreground">
@@ -30,8 +30,8 @@ function Root() {
       <Toaster theme={theme} />
     </div>
   );
-}
-function Arriving() {
+};
+const Arriving = () => {
   return (
     <ConnectionGate>
       <SessionGate>
@@ -39,8 +39,8 @@ function Arriving() {
       </SessionGate>
     </ConnectionGate>
   );
-}
-function SignedIn() {
+};
+const SignedIn = () => {
   return (
     <ConnectionGate>
       <SessionGate>
@@ -48,22 +48,22 @@ function SignedIn() {
       </SessionGate>
     </ConnectionGate>
   );
-}
+};
 /** One screen's crash leaves the frame around it working. */
-function ScreenError({ error, reset }: ErrorComponentProps) {
+const ScreenError = ({ error, reset }: ErrorComponentProps) => {
   return (
     <div className="p-4 md:p-6">
       <Alert retry={reset}>{messageOf(error)}</Alert>
     </div>
   );
-}
-function ScreenPending() {
+};
+const ScreenPending = () => {
   return (
     <div className="px-4 py-3 md:px-6">
       <Loading />
     </div>
   );
-}
+};
 
 type Search = Record<string, unknown>;
 /** The value of a search parameter that is a text, and nothing else. */
@@ -251,7 +251,6 @@ export const router = createRouter({
   // The code of a screen loads once someone points at its link.
   defaultPreload: "intent",
   defaultPreloadStaleTime: 0,
-  defaultPendingMs: 150,
   defaultPendingMinMs: 200,
   scrollRestoration: true,
   // The page itself never scrolls; its main landmark does.

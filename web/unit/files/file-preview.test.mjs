@@ -24,10 +24,10 @@ const toArrayBuffer = (value) =>
     ? value
     : value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
 
-function spreadsheetError(code) {
+const spreadsheetError = (code) => {
   return (error) =>
     error instanceof SpreadsheetPreviewError && error.code === code;
-}
+};
 
 test("the dispatcher chooses a renderer from the media type and extension", () => {
   const cases = [

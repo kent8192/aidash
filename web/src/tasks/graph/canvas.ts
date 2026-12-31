@@ -282,7 +282,8 @@ export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
       else Object.assign(actor, { x: place.x, y: place.y });
     }
     const { engineOf } = scene;
-    actorNodes.each(function dress(actor) {
+    actorNodes.each((actor, index, nodes) => {
+      const element = nodes[index];
       const { figure, box } = actor;
       const outline = JSON.stringify([
         figure.members.length,
@@ -291,7 +292,7 @@ export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
       ]);
       if (actor.outline === outline) return;
       actor.outline = outline;
-      drawFigure(select(this), figure, box, engineOf(figure.id));
+      drawFigure(select(element), figure, box, engineOf(figure.id));
     });
     hub = "";
     glide?.stop();
@@ -329,13 +330,14 @@ export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
       ({ x, y }) => `translate(${x.toFixed(1)},${y.toFixed(1)})`,
     );
     const middle = endOf(TASK);
-    wireNodes.each(function draw(wire) {
+    wireNodes.each((wire, index, nodes) => {
+      const element = nodes[index];
       const { from, to, slot } = wire.link;
       wire.way = wayOf(slot, endOf(from), endOf(to), middle);
       const path = `M${wire.way
         .map(({ x, y }) => `${x.toFixed(1)} ${y.toFixed(1)}`)
         .join("L")}`;
-      select(this).selectAll("path").attr("d", path);
+      select(element).selectAll("path").attr("d", path);
     });
     verbs = "";
     if (last) drawVerbs(last);
@@ -416,7 +418,8 @@ export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
     });
 
     lit = [];
-    wireNodes.each(function draw(wire) {
+    wireNodes.each((wire, index, nodes) => {
+      const element = nodes[index];
       const { link } = wire;
       const latest = lastOn(link, at);
       const isNear = near.links.has(link.id);
@@ -428,7 +431,7 @@ export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
         !!actors.get(link.to)?.visible &&
         (isPicked || !isFaded(link, story, at, wireTtlMs));
       if (!visible) {
-        hide(this, wire);
+        hide(element, wire);
         return;
       }
       const age = at - latest.at;
@@ -455,9 +458,9 @@ export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
       const state = `${classes}|${heat.toFixed(2)}`;
       if (wire.state === state) return;
       wire.state = state;
-      this.removeAttribute("display");
-      this.setAttribute("class", classes);
-      this.style.setProperty("--heat", heat.toFixed(2));
+      element.removeAttribute("display");
+      element.setAttribute("class", classes);
+      element.style.setProperty("--heat", heat.toFixed(2));
     });
     lit.sort(
       (left, right) =>
@@ -571,31 +574,30 @@ export const createCanvas = (root: SVGSVGElement, hands: Hands): Canvas => {
     } else if (flow === 0) flow = requestAnimationFrame(runSparks);
   };
   const runSparks = (now: number) => {
-    sparkLayer.selectAll<SVGGElement, Lit>("g").each(function run({
-      wire: { way },
-      heat,
-      dim,
-    }) {
-      if (way.length < 2) return;
-      const strength = dim ? 0.18 : 0.35 + 0.65 * heat;
-      [...this.children].forEach((spark, index) => {
-        const part = (now / SPARK_MS + index / SPARKS) % 1;
-        const step = part * (way.length - 1);
-        const from = Math.min(way.length - 2, Math.floor(step));
-        const [a, z] = [way[from], way[from + 1]];
-        const rest = step - from;
-        const middle = {
-          x: a.x + (z.x - a.x) * rest,
-          y: a.y + (z.y - a.y) * rest,
-        };
-        spark.setAttribute("x", (middle.x - SPARK / 2).toFixed(1));
-        spark.setAttribute("y", (middle.y - SPARK / 2).toFixed(1));
-        spark.setAttribute(
-          "opacity",
-          (Math.sin(part * Math.PI) * strength).toFixed(2),
-        );
+    sparkLayer
+      .selectAll<SVGGElement, Lit>("g")
+      .each(({ wire: { way }, heat, dim }, index, nodes) => {
+        const element = nodes[index];
+        if (way.length < 2) return;
+        const strength = dim ? 0.18 : 0.35 + 0.65 * heat;
+        [...element.children].forEach((spark, index) => {
+          const part = (now / SPARK_MS + index / SPARKS) % 1;
+          const step = part * (way.length - 1);
+          const from = Math.min(way.length - 2, Math.floor(step));
+          const [a, z] = [way[from], way[from + 1]];
+          const rest = step - from;
+          const middle = {
+            x: a.x + (z.x - a.x) * rest,
+            y: a.y + (z.y - a.y) * rest,
+          };
+          spark.setAttribute("x", (middle.x - SPARK / 2).toFixed(1));
+          spark.setAttribute("y", (middle.y - SPARK / 2).toFixed(1));
+          spark.setAttribute(
+            "opacity",
+            (Math.sin(part * Math.PI) * strength).toFixed(2),
+          );
+        });
       });
-    });
     flow = requestAnimationFrame(runSparks);
   };
 
@@ -651,11 +653,11 @@ type Near = {
   figures: ReadonlySet<string>;
   links: ReadonlySet<string>;
 };
-function nearOf(
+const nearOf = (
   { at, shown, picked }: Frame,
   { figureOf }: Cast,
   wires: readonly Wire[],
-): Near {
+): Near => {
   const figures = new Set<string>();
   const links = new Set<string>();
   let figure: string | null = null;
@@ -679,10 +681,10 @@ function nearOf(
       }
   }
   return { picked: figure, figures, links };
-}
+};
 
 /** Whether what happened last on a link is still true. */
-function lasts(event: StoryEvent, story: Story, at: number): boolean {
+const lasts = (event: StoryEvent, story: Story, at: number): boolean => {
   if (event.verb === "claimed") return at < event.grant.until;
   if (event.verb !== "asked" && event.verb !== "needs_consent") return false;
   const node = story.node.get(event.to);
@@ -690,10 +692,10 @@ function lasts(event: StoryEvent, story: Story, at: number): boolean {
     (node?.kind === "question" || node?.kind === "consent") &&
     (node.settled === null || at < node.settled)
   );
-}
+};
 
-function hide(element: SVGGElement, drawn: { state: string }): void {
+const hide = (element: SVGGElement, drawn: { state: string }): void => {
   if (drawn.state === "hidden") return;
   drawn.state = "hidden";
   element.setAttribute("display", "none");
-}
+};

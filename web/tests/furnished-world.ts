@@ -13,7 +13,7 @@ export const restrictedId = uuid(14);
 export const invitationToken = "fixture-invitation";
 
 /** A turn of the Tenant Configurator with a call, a change and a card. */
-function configured(world: World): Api.ConfiguratorSessionDetail {
+const configured = (world: World): Api.ConfiguratorSessionDetail => {
   const session = data.configuratorSession({ updated_at: minutes(-100) });
   const said = {
     session_id: session.id,
@@ -82,9 +82,9 @@ function configured(world: World): Api.ConfiguratorSessionDetail {
       },
     ],
   };
-}
+};
 
-export function furnishedWorld(): World {
+export const furnishedWorld = (): World => {
   const world = newWorld();
   const shelf = busyTask(world);
   measure(shelf);
@@ -177,4 +177,4 @@ export function furnishedWorld(): World {
     used: false,
   };
   return world;
-}
+};

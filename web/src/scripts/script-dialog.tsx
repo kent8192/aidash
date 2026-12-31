@@ -111,14 +111,14 @@ const text = localized(
 );
 
 /** A program that people, Agents and Duties run without a model. */
-export function ScriptDialog({
+export const ScriptDialog = ({
   script,
   close,
 }: {
   /** The Script to change; without one the dialog makes a new one. */
   script?: Script;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const words = useCopy(scriptWords);
   const client = useQueryClient();
@@ -348,4 +348,4 @@ export function ScriptDialog({
       </form>
     </Modal>
   );
-}
+};

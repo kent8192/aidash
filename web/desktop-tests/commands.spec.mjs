@@ -3,11 +3,11 @@ import { test, expect } from "@playwright/test";
 
 const read = (path) => readFile(new URL(path, import.meta.url), "utf8");
 /** The names in the one list that `list` finds in a source file. */
-async function names(path, list, name) {
+const names = async (path, list, name) => {
   const found = list.exec(await read(path))?.[1];
   if (found === undefined) throw new Error(`No list of commands in ${path}`);
   return [...found.matchAll(name)].map(([, value]) => value).sort();
-}
+};
 
 // Tauri refuses a command that one of these lists leaves out, and only in the
 // built app: the web client cannot see it, and the Rust code compiles.

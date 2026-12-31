@@ -24,7 +24,7 @@ import {
 import { LivePreviewPane } from "./pane";
 
 /** One Run's Live preview; shows nothing while the Run has none. */
-export function LivePreviewPanel({ run }: { run: string }) {
+export const LivePreviewPanel = ({ run }: { run: string }) => {
   const { t } = useI18n();
   const { workspace } = useWorkspace();
   const client = useQueryClient();
@@ -101,9 +101,9 @@ export function LivePreviewPanel({ run }: { run: string }) {
       )}
     </section>
   );
-}
+};
 
-function Limits({ preview }: { preview: LivePreview }) {
+const Limits = ({ preview }: { preview: LivePreview }) => {
   const { t } = useI18n();
   const now = useNow(1_000);
   return (
@@ -122,4 +122,4 @@ function Limits({ preview }: { preview: LivePreview }) {
       ]}
     />
   );
-}
+};

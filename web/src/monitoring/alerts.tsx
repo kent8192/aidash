@@ -18,7 +18,7 @@ import { orderAlerts } from "./model";
 import { useAgentName } from "./use-agent-name";
 
 /** The Runs that look stuck, each with what a person can do about it. */
-export function Alerts({ alerts }: { alerts: readonly RunAlert[] }) {
+export const Alerts = ({ alerts }: { alerts: readonly RunAlert[] }) => {
   const copy = useCopy(monitoringCopy);
   if (alerts.length === 0)
     return (
@@ -35,9 +35,9 @@ export function Alerts({ alerts }: { alerts: readonly RunAlert[] }) {
       ))}
     </ul>
   );
-}
+};
 
-function AlertCard({ alert }: { alert: RunAlert }) {
+const AlertCard = ({ alert }: { alert: RunAlert }) => {
   const copy = useCopy(monitoringCopy);
   const kinds = useCopy(alertKinds);
   const { locale } = useI18n();
@@ -106,9 +106,9 @@ function AlertCard({ alert }: { alert: RunAlert }) {
       {acknowledge.error && <Alert>{messageOf(acknowledge.error)}</Alert>}
     </article>
   );
-}
+};
 
-function useAcknowledge({ kind, task_id: task, run_id }: RunAlert) {
+const useAcknowledge = ({ kind, task_id: task, run_id }: RunAlert) => {
   const { workspace } = useWorkspace();
   const refresh = useRefresh({ ws: workspace.id, task });
   return useMutation({
@@ -117,14 +117,14 @@ function useAcknowledge({ kind, task_id: task, run_id }: RunAlert) {
     // The button stays closed until the alert itself says so.
     onSuccess: () => refresh(),
   });
-}
+};
 
 /** Alone here, so that each second draws nothing but this. */
-function Elapsed({ since }: { since: string }) {
+const Elapsed = ({ since }: { since: string }) => {
   const copy = useCopy(monitoringCopy);
   const { locale } = useI18n();
   const now = useNow(1_000);
   return copy.lasting(
     formatDuration(Math.max(0, now - Date.parse(since)), locale),
   );
-}
+};

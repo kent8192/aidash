@@ -16,7 +16,7 @@ const sections = {
 } satisfies Record<LibraryKind, () => React.ReactNode>;
 
 /** What the Workspace keeps for its Tasks: files, notes and Collections. */
-export function LibraryPage() {
+export const LibraryPage = () => {
   const copy = useCopy(libraryCopy);
   const shell = useCopy(shellCopy);
   const { kind = "files" } = useSearch({ from: "/signed-in/w/$ws/library" });
@@ -48,4 +48,4 @@ export function LibraryPage() {
       </MainColumn>
     </>
   );
-}
+};

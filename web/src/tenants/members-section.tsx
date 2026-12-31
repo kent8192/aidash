@@ -18,7 +18,7 @@ import { assignsRoles, isLastOwner, managesPeople, mayRemove } from "./model";
 import { useTenantExit } from "./use-exit";
 
 /** Who works in a Shared Tenant. A Personal one has nobody to list. */
-export function MembersSection() {
+export const MembersSection = () => {
   const copy = useCopy(tenantCopy);
   const { tenant } = useTenant();
   const members = useQuery(queries.tenantMembers(tenant.id));
@@ -63,12 +63,12 @@ export function MembersSection() {
       )}
     </Section>
   );
-}
+};
 
 const roles = ["owner", "admin", "member"] as const satisfies TenantRole[];
 const roleTone = { owner: "brand", admin: "brand", member: "neutral" } as const;
 
-function MemberRow({
+const MemberRow = ({
   member,
   people,
   remove,
@@ -76,7 +76,7 @@ function MemberRow({
   member: TenantMember;
   people: TenantMember[];
   remove: () => void;
-}) {
+}) => {
   const copy = useCopy(tenantCopy);
   const { locale } = useI18n();
   const { tenant, identity } = useTenant();
@@ -156,15 +156,15 @@ function MemberRow({
       )}
     </div>
   );
-}
+};
 
-function RemoveDialog({
+const RemoveDialog = ({
   member,
   close,
 }: {
   member: TenantMember;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(tenantCopy);
   const client = useQueryClient();
   const { tenant, identity } = useTenant();
@@ -196,4 +196,4 @@ function RemoveDialog({
       <p>{you ? copy.leaveBody : copy.removeBody}</p>
     </ConfirmDialog>
   );
-}
+};

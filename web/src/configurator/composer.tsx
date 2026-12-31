@@ -19,7 +19,7 @@ import { commandOf, matchingCommands, PROMPT_MAX, type Command } from "./model";
  * The prompt line. Enter sends and Shift+Enter starts a new line, as in a
  * terminal; a `/` at its start lists the commands.
  */
-export function Composer({
+export const Composer = ({
   input,
   value,
   change,
@@ -35,7 +35,7 @@ export function Composer({
   disabled: boolean;
   /** Why nothing can be sent, in place of the help on keys. */
   notice?: ReactNode;
-}) {
+}) => {
   const copy = useCopy(configuratorCopy);
   const { tenant } = useTenant();
   const id = useId();
@@ -160,4 +160,4 @@ export function Composer({
       </p>
     </form>
   );
-}
+};

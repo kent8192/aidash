@@ -87,7 +87,7 @@ export interface GcipClient {
 }
 // Redirect sign-in resumes in a new page, so the app name must be stable.
 const APP_NAME = "aidash-gcip";
-function federatedProvider(id: string, loginHint?: string): AuthProvider {
+const federatedProvider = (id: string, loginHint?: string): AuthProvider => {
   const hint: Record<string, string> = loginHint
     ? { login_hint: loginHint }
     : {};
@@ -107,19 +107,19 @@ function federatedProvider(id: string, loginHint?: string): AuthProvider {
   )
     provider.setCustomParameters(hint);
   return provider;
-}
-function coded(code: string) {
+};
+const coded = (code: string) => {
   return Object.assign(new Error(code), { code });
-}
-function codeOf(error: unknown) {
+};
+const codeOf = (error: unknown) => {
   return typeof error === "object" && error !== null && "code" in error
     ? error.code
     : undefined;
-}
-export function createClient(
+};
+export const createClient = (
   config: GcipClientConfig,
   options: GcipClientOptions = {},
-): GcipClient {
+): GcipClient => {
   const app = initializeApp(
     {
       projectId: config.project_id,
@@ -266,4 +266,4 @@ export function createClient(
       }
     },
   };
-}
+};

@@ -11,7 +11,7 @@ import { useWorkspace } from "../workspaces/context";
 import { dutyWords } from "./copy";
 
 /** Looks up the names a Duty refers to by id. */
-function useNames() {
+const useNames = () => {
   const words = useCopy(dutyWords);
   const { workspace } = useWorkspace();
   const scripts = useQuery(queries.scripts(workspace.id)).data;
@@ -22,10 +22,10 @@ function useNames() {
     connection: (id: string) =>
       nameIn(connections, id, ({ name }) => name, words.unknown),
   };
-}
+};
 
 /** What makes a Duty act, in one phrase. */
-export function useTriggerText(): (duty: DutyDefinition) => string {
+export const useTriggerText = (): ((duty: DutyDefinition) => string) => {
   const words = useCopy(dutyWords);
   const { locale } = useI18n();
   const names = useNames();
@@ -51,10 +51,10 @@ export function useTriggerText(): (duty: DutyDefinition) => string {
       }
     }
   };
-}
+};
 
 /** What a Duty may do on its own, for the person who answers for it. */
-export function DutyFacts({ definition }: { definition: DutyDefinition }) {
+export const DutyFacts = ({ definition }: { definition: DutyDefinition }) => {
   const words = useCopy(dutyWords);
   const names = useNames();
   const { workspace } = useWorkspace();
@@ -104,4 +104,4 @@ export function DutyFacts({ definition }: { definition: DutyDefinition }) {
       )}
     </>
   );
-}
+};

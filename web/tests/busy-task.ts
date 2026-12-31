@@ -36,12 +36,12 @@ type Spell = {
   steps?: [number, string, Partial<Api.RunActivityItem>?][];
 };
 /** What one Run logged: a pair of rows for each spell, tools in between. */
-function logOf(
+const logOf = (
   run_id: string,
   harness_kind: Api.EngineKind,
   firstId: number,
   spells: Spell[],
-): Api.RunActivityItem[] {
+): Api.RunActivityItem[] => {
   const external = harness_kind !== "internal_model";
   const [started, finished] = external
     ? (["acp_turn_started", "acp_turn_finished"] as const)
@@ -92,10 +92,10 @@ function logOf(
       sequence: index + 1,
     }),
   );
-}
+};
 
 /** Fills the Workspace of the Shared Tenant and returns its shelf for a test to change. */
-export function busyTask(world: World) {
+export const busyTask = (world: World) => {
   const shelf = world.shelves[data.sharedId];
   const registry = world.registries[data.sharedTenant];
   const critic = data.agent({
@@ -390,18 +390,18 @@ export function busyTask(world: World) {
     }),
   );
   return shelf;
-}
+};
 
 /** Fills the Task up to so many Runs that take part, all by the first Agent. */
-export function addRuns(shelf: Shelf, count: number): void {
+export const addRuns = (shelf: Shelf, count: number): void => {
   const { runs } = shelf.tasks[0];
   const here = runs.filter(({ role_kind }) => role_kind === "participant");
   for (let index = here.length; index < count; index += 1)
     runs.push(data.run({ id: uuid(20_000 + index) }));
-}
+};
 
 /** The same Task a minute ago, when the Goal judge accepted a submission. */
-export function endTask(shelf: Shelf): void {
+export const endTask = (shelf: Shelf): void => {
   const [task] = shelf.tasks;
   const accepted = uuid(302);
   shelf.judgments[1] = data.judgment({
@@ -424,4 +424,4 @@ export function endTask(shelf: Shelf): void {
   shelf.activities = shelf.activities.filter(
     ({ started_at }) => started_at <= minutes(-1),
   );
-}
+};
