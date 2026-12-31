@@ -28,6 +28,7 @@ from oidc_fixture import BrowserSession, Issuer, generate_key, oidc_environment,
 RELEASE = "ops"
 DEPLOYMENT = f"aidash://{RELEASE}"
 DATABASE = "aidash_workspace"
+ENDED = {"completed", "failed", "retired", "stopped"}
 SERVER, WORKER = f"deployment/{RELEASE}-aidash-server", f"deployment/{RELEASE}-aidash-worker"
 MODEL_ORIGIN = f"http://model:{MODEL_PORT}"
 PYTHON = "python:3.13-slim"
@@ -226,6 +227,35 @@ def model_status(url, path="/status", body=None):
     return status
 
 
+def settled(person, path):
+    """The Task once all its Runs have ended, else None. The judge's Run ends only after the Goal is met."""
+    task = person.api(path)
+    return task if all(run["phase"] in ENDED for run in task["runs"]) else None
+
+
+def unchanged(before, now, cause):
+    changed = {key: (before.get(key), now.get(key)) for key in sorted(before.keys() | now.keys()) if before.get(key) != now.get(key)}
+    assert not changed, f"{cause} changed the Task: {changed}"
+
+
+def replace(cluster, person, path):
+    """Restart both roles while `person` keeps reading the Task. An update may not refuse one request."""
+    def servers():
+        return {pod["metadata"]["name"] for pod in cluster.pods("server")}
+
+    def gone():
+        for _ in range(20):
+            try:
+                person.api(path)
+            except OSError as error:  # `wait_for` would try again.
+                raise AssertionError(f"The restart broke a request: {error!r}") from error
+        return not before & servers()
+    before = servers()
+    cluster.kube("rollout", "restart", SERVER, WORKER)
+    wait_for(gone, timeout=300, label="the end of the old servers")
+    cluster.rollout(SERVER, WORKER)
+
+
 def journey(cluster, arguments):
     base_port, issuer_port = free_port(), free_port()
     base = f"http://127.0.0.1:{base_port}"
@@ -258,11 +288,10 @@ def journey(cluster, arguments):
     assert successors, "no new Worker Pod continued the Run"
     answer = only(wait_for(lambda: delivered(ann, path), label="the delivered answer"), "delivered answer")
     cluster.rollout(SERVER)
+    after = wait_for(lambda: settled(ann, path), label="the end of every Run")
 
-    cluster.kube("rollout", "restart", SERVER, WORKER)
-    cluster.rollout(SERVER, WORKER)
-    wait_for(lambda: answers(base + "/health"), label="the replaced servers")
-    assert ann.api(path) == after, "the replaced servers answer another Task"
+    replace(cluster, ann, path)
+    unchanged(after, ann.api(path), "replacing the servers and the Workers")
     assert only(ann.api(f"{path}/artifacts"), "Artifact version") == report
     assert only(delivered(ann, path), "delivered answer") == answer
     cluster.idle()
@@ -271,7 +300,7 @@ def journey(cluster, arguments):
     migration["metadata"]["name"] += "-again"
     cluster.apply(migration)
     cluster.finish(migration)
-    assert ann.api(path) == after, "a repeated migration changed the Task"
+    unchanged(after, ann.api(path), "a repeated migration")
     subprocess.run(["node", "web/scripts/inspect-deployment.mjs"], cwd=ROOT, env={**os.environ, "AIDASH_E2E_URL": base}, check=True, timeout=180)
     return {"task": task["id"], "run": author["id"], "killed_pods": killed, "successor_pods": successors,
             "generations": [author["execution_generation"], recovered["execution_generation"]], "base": base}

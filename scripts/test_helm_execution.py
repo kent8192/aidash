@@ -260,6 +260,33 @@ class ChartsTest(unittest.TestCase):
             with self.subTest(retired=retired), self.assertRaises(subprocess.CalledProcessError):
                 render(self.aidash, dict(self.base, **retired))
 
+    def test_a_pod_keeps_answering_until_its_service_stops_choosing_it(self):
+        # Closing the listener at once answers 502 to whoever is still sent to the stopping Pod.
+        values = dict(self.with_runner_storage, image={'repository': 'aidash', 'digest': 'sha256:' + 'a' * 64},
+                      execution={'sandboxImage': 'sandbox' + DIGEST,
+                                 'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST},
+                                 'guard': {'enabled': True, 'image': 'control' + DIGEST},
+                                 'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950}},
+                      preview={'enabled': True, 'domain': 'preview.fixture.example', 'inProcess': False},
+                      otelCollector={'enabled': True})
+        objects = render(self.aidash, values)
+        selectors = [value['spec']['selector'] for value in objects if value['kind'] == 'Service']
+        waiting, closing = set(), set()
+        for deployment in (value for value in objects if value['kind'] == 'Deployment'):
+            template = deployment['spec']['template']
+            labels = template['metadata']['labels']
+            if 'aidash.run/runner-role' in labels:
+                labels = {**labels, 'aidash.run/runner-role': 'leader'}  # The Runner sets it when it takes the lease.
+            if not any(selector.items() <= labels.items() for selector in selectors):
+                continue
+            sleeps = [container.get('lifecycle', {}).get('preStop', {}).get('sleep') for container in template['spec']['containers']]
+            name = deployment['metadata']['name'].removeprefix('fixture-').removeprefix('aidash-')
+            (waiting if {'seconds': 5} in sleeps else closing).add(name)
+        self.assertEqual(waiting, {'server', 'frontend', 'preview', 'egress'})
+        # Clients of NATS and the Collector connect again by themselves. The next Runner answers only
+        # once the lease of the last one has ended (ADR 0278), so waiting here would gain nothing.
+        self.assertEqual(closing, {'nats', 'otel-collector', 'execution-runner'})
+
     @staticmethod
     def container_env(objects, suffix):
         container = select(objects, 'Deployment', suffix)['spec']['template']['spec']['containers'][0]

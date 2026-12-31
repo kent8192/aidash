@@ -81,6 +81,7 @@ spec:
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           command: {{ include "aidash.enrolCommand" (dict "root" $ "role" "egress-gateway") }}
           args: [aidash, "egress-gateway"]
+          lifecycle: { {{ include "aidash.outlastService" $ }} }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

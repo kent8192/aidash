@@ -97,6 +97,32 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(patched("Deployment", "ops-aidash-worker"), (["blobs"], ["aidash"]))
         self.assertEqual(patched("Deployment", "ops-frontend"), ([], ["aidash"]))
 
+    def test_a_finished_task_is_compared_only_after_its_last_run_ended(self):
+        def task(phase):
+            return {"status": "completed", "runs": [{"phase": "completed"}, {"phase": phase}]}
+        person = unittest.mock.Mock()
+        person.api.side_effect = [task("running"), task("completed")]
+        self.assertIsNone(cluster_acceptance.settled(person, "/task"))
+        after = cluster_acceptance.settled(person, "/task")
+        cluster_acceptance.unchanged(after, task("completed"), "a restart")
+        with self.assertRaisesRegex(AssertionError, "a restart changed the Task.*'phase': 'failed'"):
+            cluster_acceptance.unchanged(after, task("failed"), "a restart")
+
+    def test_a_restart_fails_on_the_first_refused_request(self):
+        def pods(*names):
+            return [{"metadata": {"name": name}} for name in names]
+        cluster, person = unittest.mock.Mock(), unittest.mock.Mock()
+        cluster.pods.side_effect = [pods("old"), pods("old", "new"), pods("new")]
+        cluster_acceptance.replace(cluster, person, "/task")
+        self.assertEqual(cluster.pods.call_count, 3)
+        cluster.rollout.assert_called_once()
+        for failure, reported in ((RuntimeError("/task answered 502"), RuntimeError), (ConnectionResetError("502"), AssertionError),
+                                  (TimeoutError("502"), AssertionError)):
+            cluster.pods.side_effect = [pods("old"), pods("old", "new")]
+            person.api.side_effect = [{}, failure]
+            with self.subTest(failure=failure), self.assertRaisesRegex(reported, "502"):
+                cluster_acceptance.replace(cluster, person, "/task")
+
     def test_a_pod_gets_every_script_that_its_program_imports(self):
         shipped = set(cluster_acceptance.FIXTURE_FILES)
         for name in shipped:

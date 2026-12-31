@@ -101,6 +101,11 @@ spooling is off. Takes the role name and its values. */ -}}
 {{- $budget -}}
 {{- end -}}
 
+{{/* A stopping Pod still gets new connections until its Service has dropped it, so its process stops only after that. */}}
+{{- define "aidash.outlastService" -}}
+preStop: { sleep: { seconds: 5 } }
+{{- end -}}
+
 {{- define "aidash.enrolmentVolume" -}}
 name: workload-enrolment
 projected:
