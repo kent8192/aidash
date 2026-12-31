@@ -543,7 +543,8 @@ enum Unsettled {
 
 impl Explain for Unsettled {
 	fn explain(&self) -> Explanation {
-		let records = |words: String| Quote::new(QuoteAuthor::Records, words);
+		// The output of the command and the names of its files can hold anybody's words.
+		let unrecorded = |words: String| Quote::new(QuoteAuthor::Unrecorded, words);
 		match self {
 			Self::OutcomeUnknown => Explanation::new(
 				agent_code!("command_outcome_unknown"),
@@ -559,7 +560,7 @@ impl Explain for Unsettled {
 				),
 				SameCall::Unknown,
 			)
-			.quoting(records(result.to_string())),
+			.quoting(unrecorded(result.to_string())),
 			Self::FileTooLarge { words, result } => Explanation::new(
 				agent_code!("scratch_file_too_large"),
 				statement!(
@@ -567,8 +568,8 @@ impl Explain for Unsettled {
 				),
 				SameCall::Unknown,
 			)
-			.quoting(records(words.clone()))
-			.quoting(records(result.to_string())),
+			.quoting(unrecorded(words.clone()))
+			.quoting(unrecorded(result.to_string())),
 			Self::FilesRefused { words, result } => Explanation::new(
 				agent_code!("command_files_refused"),
 				statement!(
@@ -576,8 +577,8 @@ impl Explain for Unsettled {
 				),
 				SameCall::Unknown,
 			)
-			.quoting(records(words.clone()))
-			.quoting(records(result.to_string())),
+			.quoting(unrecorded(words.clone()))
+			.quoting(unrecorded(result.to_string())),
 		}
 	}
 }
@@ -1452,6 +1453,8 @@ mod tests {
 		let AgentResult::Uncertain { error, .. } = result else {
 			panic!("{result:?}")
 		};
+		let mut authors = error.quotes().iter().map(Quote::author);
+		assert!(authors.all(|by| *by == QuoteAuthor::Unrecorded));
 		let quotes: Vec<_> = error.quotes().iter().map(Quote::text).collect();
 		(error.code().as_str(), quotes.join(" "))
 	}
@@ -1594,6 +1597,8 @@ mod tests {
 		};
 		assert_eq!(error.code().as_str(), "scratch_file_too_large");
 		assert_eq!(error.may_have_run(), Some(true));
+		let mut authors = error.quotes().iter().map(Quote::author);
+		assert!(authors.all(|by| *by == QuoteAuthor::Unrecorded));
 		let quoted: Vec<_> = error.quotes().iter().map(Quote::text).collect();
 		let words = format!(
 			"made.txt has {size} bytes. A file in the Scratch Space can have up to 67108864 bytes (64 MiB)."
@@ -1632,6 +1637,8 @@ mod tests {
 		};
 		assert_eq!(error.code().as_str(), "command_files_refused");
 		assert_eq!(error.may_have_run(), Some(true));
+		let mut authors = error.quotes().iter().map(Quote::author);
+		assert!(authors.all(|by| *by == QuoteAuthor::Unrecorded));
 		let quoted: Vec<_> = error.quotes().iter().map(Quote::text).collect();
 		assert!(quoted[0].contains("Invalid private path"), "{quoted:?}");
 		assert!(quoted[1].contains("\"exit_code\":3"), "{quoted:?}");
