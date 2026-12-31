@@ -967,8 +967,8 @@ async fn nobody_else_pays_before_a_person_agreed(
 		assert!(matches!(last, TurnPayer::Connection { destination, .. }
 				if destination == "generativelanguage.googleapis.com"));
 		// What was done before the change of engines is known to the new one.
-		let asked = world.engine.asked.lock().unwrap();
-		let ModelContext::Native(context) = &asked.last().unwrap().context else {
+		let asked = world.engine.asked.lock().unwrap().last().cloned();
+		let ModelContext::Native(context) = asked.unwrap().context else {
 			panic!("a native request")
 		};
 		check_model_turns(&context.history).unwrap();
@@ -977,7 +977,6 @@ async fn nobody_else_pays_before_a_person_agreed(
 			Some(NativeMessage::Data { .. })
 		));
 		assert!(json!(context.history).to_string().contains("Created: Tone"));
-		drop(asked);
 
 		let again = approve(&world, outside, session, EnginePayer::Google).await;
 		assert!(matches!(again, Err(Error::Conflict(_))));

@@ -7,7 +7,11 @@ use crate::{
 	identity::People,
 	testing::{in_tenant, workspace},
 };
-use aidash_domain::keyless::PermittedOrigins;
+use aidash_application::{configurator::EnginePayer, ports::InferenceProgressSink};
+use aidash_domain::{
+	keyless::PermittedOrigins,
+	provider::{ModelRequest, ModelResponse},
+};
 use http_body_util::BodyExt;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use std::{collections::VecDeque, sync::Mutex};
@@ -67,6 +71,36 @@ impl Engine {
 			answers.push_back(json!({"role": "assistant", "content": null, "tool_calls": calls}));
 		}
 		answers.push_back(json!({"role": "assistant", "content": words}));
+	}
+}
+
+/// Stands in for the makers' own APIs, which no test calls.
+struct Greets;
+
+#[async_trait]
+impl ConfiguratorModels for Greets {
+	async fn bind(
+		&self,
+		_: &mut OutsideTx,
+		_: EngineCall,
+		_: &ModelConfig,
+	) -> app::Result<Arc<dyn ModelProvider>> {
+		Ok(Arc::new(Self))
+	}
+}
+
+#[async_trait]
+impl ModelProvider for Greets {
+	async fn infer(
+		&self,
+		_: &mut OutsideTx,
+		_: ModelRequest,
+		_: &dyn InferenceProgressSink,
+	) -> app::Result<ModelResponse> {
+		Ok(ModelResponse {
+			text: "Hello.".into(),
+			..Default::default()
+		})
 	}
 }
 
@@ -421,6 +455,33 @@ async fn no_other_account_pays_before_a_person_agreed() {
 		// Only what was asked for can be approved.
 		let other = json!({"approve": "openrouter"});
 		assert_eq!(owner.refused(outside, "POST", &messages, other).await, 409);
+
+		let parts = Parts::new(store).unwrap();
+		let configurator = Configurator {
+			models: &Greets,
+			..parts.configurator(store)
+		};
+		let id = session["session"]["id"].as_str().unwrap().parse().unwrap();
+		let approve = EnginePayer::Anthropic;
+		let approval = NewPrompt::Approval { approve };
+		let answer = configurator
+			.say(outside, tenant, person, id, approval, &Unwatched)
+			.await
+			.unwrap();
+		assert_eq!(answer.body, "Hello.");
+		let path = messages.strip_suffix("/messages").unwrap();
+		let detail = owner.get(outside, path).await;
+		assert_eq!(detail["session"]["approved_payers"], json!(["anthropic"]));
+		let authors: Vec<_> = detail["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|message| message["author_kind"].as_str().unwrap())
+			.collect();
+		assert_eq!(
+			authors,
+			["person", "configurator", "system", "configurator"]
+		);
 	})
 	.await;
 }

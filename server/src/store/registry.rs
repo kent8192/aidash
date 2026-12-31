@@ -8,6 +8,7 @@ use aidash_application::registry::{
 };
 use aidash_domain::{
 	ConnectionScope, Tenant, TenantId, TenantKind,
+	ids::ConnectionId,
 	task::{AgentRef, specialist::NewSpecialist},
 };
 use serde_json::{Value, from_value, json, to_value};
@@ -163,16 +164,47 @@ fn new_connection(new: &TenantConnection) -> Result<TenantConnections> {
 	})
 }
 
-/// The credential and the state of its refresh belong to `identity`. They stay in the row, except
-/// that a revoked Connection keeps neither.
-async fn save_connection(tx: &mut Tx, new: &TenantConnection) -> Result<()> {
-	let stored = TenantConnections::objects()
-		.filter(TenantConnections::field_tenant_id().eq(new.scope.tenant_id.get()))
-		.filter(TenantConnections::field_id().eq(new.id().get()))
+async fn stored_connection(
+	tx: &mut Tx,
+	tenant: TenantId,
+	id: ConnectionId,
+) -> Result<TenantConnections> {
+	TenantConnections::objects()
+		.filter(TenantConnections::field_tenant_id().eq(tenant.get()))
+		.filter(TenantConnections::field_id().eq(id.get()))
 		.all_with_executor(tx)
 		.await?
 		.pop()
-		.ok_or_else(|| Error::NotFound("Connection".into()))?;
+		.ok_or_else(|| Error::NotFound("Connection".into()))
+}
+
+impl Store {
+	/// The service refused the key of a call that began at `asked`. A Worker says so too, and it
+	/// may not read the rest of a Tenant.
+	pub(crate) async fn connection_refused(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		id: ConnectionId,
+		asked: DateTime<Utc>,
+	) -> app::Result<()> {
+		self.in_tenant(outside, tenant, async |tx| {
+			let known = connection(stored_connection(tx, tenant, id).await?)?;
+			let mut connection = known.clone();
+			connection.refused(asked, clock(tx).await?);
+			if connection == known {
+				return Ok(());
+			}
+			save_connection(tx, &connection).await
+		})
+		.await
+	}
+}
+
+/// The credential and the state of its refresh belong to `identity`. They stay in the row, except
+/// that a revoked Connection keeps neither.
+async fn save_connection(tx: &mut Tx, new: &TenantConnection) -> Result<()> {
+	let stored = stored_connection(tx, new.scope.tenant_id, new.id()).await?;
 	let mut row = TenantConnections {
 		credential_resource: stored.credential_resource,
 		settings: stored.settings,

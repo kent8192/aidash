@@ -7,9 +7,7 @@ use aidash_application::{
 	coordination::{InferenceRoute, WorkspaceState},
 	model_calls::PlanRetry,
 	plugins::{Caller, PluginRepository},
-	ports::{
-		InferenceProgressSink, ModelProvider, NoProgress, TenantRepository, WorkspaceRepository,
-	},
+	ports::{InferenceProgressSink, ModelProvider, NoProgress, WorkspaceRepository},
 	provider_access::{Access, Context, CredentialAccess, KeylessAccess, ProviderAccess, Source},
 	registry::{Payer, Subscription, TenantModel},
 };
@@ -116,16 +114,13 @@ impl ModelProvider for KeyWatch {
 			.infer_attempt(outside, request, progress, retry)
 			.await;
 		if answer.as_ref().is_err_and(Error::refuses_the_key) {
-			let (connection, bound_at) = (self.connection, self.bound_at);
 			let told = self
 				.store
-				.transact_tenant(outside, self.tenant, |state, now| {
-					state.connection_refused(connection, bound_at, now)
-				})
+				.connection_refused(outside, self.tenant, self.connection, self.bound_at)
 				.await;
 			// The Run has to settle its call all the same.
 			if let Err(error) = told {
-				tracing::warn!(tenant = %self.tenant, %connection, %error,
+				tracing::warn!(tenant = %self.tenant, connection = %self.connection, %error,
 					"A refused key could not be marked");
 			}
 		}

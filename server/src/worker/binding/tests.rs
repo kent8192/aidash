@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-	database::test_root,
+	database::{test_database::pool_of, test_root},
 	testing::{connect, in_tenant, tenant_of, workspace},
 };
 use aidash_application::registry::{ConnectionState, INFERENCE};
@@ -36,7 +36,9 @@ async fn a_key_that_a_provider_refuses_is_not_sent_again(
 	#[case] seconds_before_the_key: i64,
 	#[case] state: ConnectionState,
 ) {
-	let (_database, store, ws, _) = workspace().await;
+	let (database, store, ws, _) = workspace().await;
+	let mut worker = store.clone();
+	worker.pool = pool_of(&database, "aidash_worker", 2).await;
 	test_root(async |outside| {
 		let connection = ConnectionId::from(Uuid::new_v4());
 		connect(
@@ -54,7 +56,7 @@ async fn a_key_that_a_provider_refuses_is_not_sent_again(
 		.await;
 		let watch = KeyWatch {
 			tenant: tenant_of(&store, outside, ws).await,
-			store: store.clone(),
+			store: worker.clone(),
 			connection,
 			bound_at: key_given_at - TimeDelta::seconds(seconds_before_the_key),
 			provider: Arc::new(Refuses(status)),
@@ -77,4 +79,5 @@ async fn a_key_that_a_provider_refuses_is_not_sent_again(
 		assert_eq!(now, state);
 	})
 	.await;
+	worker.pool.close().await;
 }

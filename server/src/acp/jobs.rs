@@ -297,11 +297,8 @@ pub(super) async fn complete(
 							.await?;
 					}
 					(ExternalAgentAuthMode::ApiKeyGateway, Some(connection)) => {
-						use app::ports::TenantRepository;
 						store
-							.transact_tenant(outside, tenant, |state, now| {
-								state.connection_refused(connection, turn.started_at, now)
-							})
+							.connection_refused(outside, tenant, connection, turn.started_at)
 							.await?;
 					}
 					_ => {}

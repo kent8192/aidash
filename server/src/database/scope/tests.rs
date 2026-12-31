@@ -4,7 +4,7 @@ use crate::database::{
 	lock_order::{SortedIds, Tenants, Update, Workspaces, lock_rows},
 	native::{Pool, Transaction, query, query_scalar},
 	policy::SCOPE_MISSING,
-	test_database::{self as seed, DatabaseFixture, database, with_login},
+	test_database::{self as seed, DatabaseFixture, database, pool_of},
 };
 use aidash_application::coordination::Spending;
 use chrono::{DateTime, Duration, Utc};
@@ -124,16 +124,6 @@ async fn names(pool: &Pool, scope: &DatabaseScope, rows: &str) -> crate::Result<
 }
 
 /// A pool for one of the runtime logins, set up as its process does.
-async fn pool_of(db: &DatabaseFixture, login: &str, connections: u32) -> Pool {
-	Pool::from(
-		crate::database::runtime::connect(&with_login(&db.url, login), connections)
-			.await
-			.unwrap()
-			.into_postgres()
-			.unwrap(),
-	)
-}
-
 #[track_caller]
 fn refused<T>(result: crate::Result<T>, code: &str, what: &str) {
 	let error = result.err().unwrap_or_else(|| panic!("{what} was allowed"));

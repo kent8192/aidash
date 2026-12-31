@@ -125,6 +125,17 @@ impl TenantConnection {
 		self.state == ConnectionState::Active && self.scope.revoked_at.is_none()
 	}
 
+	/// The service refused the key. Nothing is sent with it any more, and the Runs that need it
+	/// wait until an Administrator [connects](TenantState::connect) it again.
+	///
+	/// `asked` is when the call began. What a person gave after that is not what was refused.
+	pub fn refused(&mut self, asked: DateTime<Utc>, now: DateTime<Utc>) {
+		if self.is_active() && self.updated_at <= asked {
+			self.state = ConnectionState::NeedsReconnection;
+			self.updated_at = now;
+		}
+	}
+
 	/// The host that gets the key for a call of a model.
 	pub fn inference_host(&self) -> Result<String> {
 		if let Some(host) = inference_host(&self.provider) {
@@ -677,10 +688,7 @@ impl TenantState {
 		Ok(())
 	}
 
-	/// The service refused the key. Nothing is sent with it any more, and the Runs that need it
-	/// wait until an Administrator [connects](Self::connect) it again.
-	///
-	/// `asked` is when the call began. What a person gave after that is not what was refused.
+	/// See [`TenantConnection::refused`].
 	pub fn connection_refused(
 		&mut self,
 		id: ConnectionId,
@@ -693,10 +701,7 @@ impl TenantState {
 			.connections
 			.get_mut(&id)
 			.expect("just read the Connection");
-		if connection.is_active() && connection.updated_at <= asked {
-			connection.state = ConnectionState::NeedsReconnection;
-			connection.updated_at = now;
-		}
+		connection.refused(asked, now);
 		Ok(())
 	}
 

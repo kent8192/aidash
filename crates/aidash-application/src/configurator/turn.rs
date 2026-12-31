@@ -277,7 +277,7 @@ impl Conversation {
 				Error::Conflict("There is nothing to approve any more. Ask again.".into())
 			})?;
 		self.session.approved_payers.insert(payer);
-		self.append(
+		let approval = self.append(
 			AuthorKind::System,
 			Some(by.identity_id()),
 			format!(
@@ -285,6 +285,10 @@ impl Conversation {
 			),
 			now,
 		);
+		approval.turn = Some(Turn {
+			ended_at: Some(now),
+			..Default::default()
+		});
 		Ok(self.open_answer(state, by, candidate, None, now))
 	}
 
@@ -320,7 +324,6 @@ impl Conversation {
 			),
 		};
 		let entry = self.append(AuthorKind::Configurator, Some(person), String::new(), now);
-		entry.turn = Some(Turn::default());
 		entry.message.engine = Some(candidate.engine(model));
 		(entry.message.id, Work::Ask(asked))
 	}
@@ -328,7 +331,6 @@ impl Conversation {
 	/// An answer that no engine has a part in.
 	fn reply(&mut self, words: String, card: Option<ActionCard>, now: DateTime<Utc>) -> Uuid {
 		let entry = self.append(AuthorKind::System, None, words, now);
-		entry.turn = Some(Turn::default());
 		entry.message.action_cards.extend(card);
 		entry.message.id
 	}
@@ -358,6 +360,7 @@ impl Conversation {
 			.unwrap_or(0)
 	}
 
+	/// The table takes a turn with every message but a person's.
 	fn append(
 		&mut self,
 		author_kind: AuthorKind,
@@ -380,7 +383,7 @@ impl Conversation {
 				action_cards: Vec::new(),
 				created_at: now,
 			},
-			turn: None,
+			turn: (author_kind != AuthorKind::Person).then(Turn::default),
 		});
 		self.messages.last_mut().expect("just added")
 	}
