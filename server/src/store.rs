@@ -65,6 +65,9 @@ pub struct Store {
 	pub configurator_broker: Option<Arc<app::provider_access::CredentialAccess>>,
 	pub webhook_secrets: Option<Arc<dyn aidash_application::duties::ManagedWebhookSecrets>>,
 	pub limits: Option<Arc<dyn WorkspaceLimits>>,
+	/// Keeps the prompt caches of Workspaces apart, and the calls of a Run together. Only a process
+	/// that calls models has them.
+	pub(crate) cache_salt: Option<aidash_integrations::inference::CacheSaltKeys>,
 	pub sign_in: Option<Arc<dyn aidash_application::sign_in::Verifier>>,
 	pub(crate) revocations: aidash_integrations::egress::Revocations,
 	pub blobs: Arc<dyn BlobStore>,
@@ -94,6 +97,7 @@ impl Store {
 			volume_checks: Default::default(),
 			webhook_secrets: None,
 			limits: None,
+			cache_salt: None,
 			connection_broker: None,
 			configurator_broker: None,
 			sign_in: None,

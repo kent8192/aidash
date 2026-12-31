@@ -30,7 +30,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use coordination::Parting;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
 /// The named Agent version's currently authorized tools, instructions and
@@ -43,6 +43,29 @@ pub struct Binding {
 	pub tools: Vec<ToolSpec>,
 	pub input_format: InputFormat,
 	pub max_output_tokens: Option<u32>,
+	/// The tokens that the Model takes at once.
+	pub context_window: usize,
+	/// Without any, no request names a Cache Scope and the provider reuses little of a prompt.
+	pub cache_keys: Option<CacheKeys>,
+	/// Whether the Model takes marks at the end of what its provider shall cache.
+	pub cache_breakpoints: bool,
+}
+
+/// The versions of the Cache Salt Keys that this deployment has (ADR 0016).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheKeys {
+	pub current: u32,
+	pub configured: BTreeSet<u32>,
+}
+
+impl CacheKeys {
+	/// The version for a Run that `pinned` one on its first call. A Run keeps it when the current one
+	/// changes, because another salt would lose all that the provider has cached for it.
+	fn version(&self, pinned: Option<u32>) -> u32 {
+		pinned
+			.filter(|version| self.configured.contains(version))
+			.unwrap_or(self.current)
+	}
 }
 
 /// Id is stable over recovery. A mutating external effect is also reserved

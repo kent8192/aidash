@@ -14,7 +14,10 @@ use aidash_domain::{
 	identity::Principal,
 	ids::AttemptId,
 	memory::{SourceItem, extraction::Extraction, lookup::Lookup},
-	projection::native::{Envelope, NativeContext, NativeMessage, Source},
+	projection::{
+		CacheScope,
+		native::{Envelope, NativeContext, NativeMessage, Source},
+	},
 	provider::{ModelContext, ModelRequest, ModelResponse, NUL_ARGUMENTS_MARKER, ToolCall},
 	run_activity::RunActivityKind,
 	task::Leave,
@@ -25,6 +28,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use uuid::Uuid;
+
+mod compaction;
+pub(crate) use compaction::RETRIES;
 
 /// Where a Run's context keeps the conversation of Aidash's own loop.
 const CONTEXT: &str = aidash_application::coordination::CONVERSATION;
@@ -47,6 +53,15 @@ pub(crate) struct Progress {
 	// Only a new explicit call can populate this. The lookup itself happens
 	// with the next reservation so no result or index is stored for replay.
 	lookups: Vec<(usize, Lookup)>,
+	/// The version of the Cache Salt Key that the first call of the Run had.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	cache_key: Option<u32>,
+	/// What the provider counted in the last prompt. `None` after older turns were folded.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	prompt_tokens: Option<u64>,
+	/// Stands for the turns that are no longer in the history.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	summary: Option<compaction::Summary>,
 }
 
 /// What a call gave back.
@@ -453,6 +468,7 @@ impl Progress {
 			activity::notices(state, auth, &news.notices, now)?;
 			progress.notice(Source::TurnNotice, serde_json::to_value(news)?);
 		}
+		progress.compact(binding.context_window);
 		let input = if role == RunKind::Dreaming {
 			let inputs = state.dreaming_inputs(auth, now)?;
 			progress.supplied = inputs.iter().map(|(source, _)| *source).collect();
@@ -478,6 +494,16 @@ impl Progress {
 			.cloned()
 			.collect();
 		progress.bound = tools.iter().map(|t| t.name.clone()).collect();
+		let cache_scope = binding.cache_keys.as_ref().map(|keys| {
+			let key_version = keys.version(progress.cache_key);
+			progress.cache_key = Some(key_version);
+			CacheScope {
+				workspace_id: auth.workspace_id,
+				key_version,
+			}
+		});
+		let task = brief::envelope(Source::Task, json!({"task_id":auth.task_id}), input);
+		let summary = progress.summary.as_ref().map(compaction::Summary::envelope);
 		let request = ModelRequest {
 			instructions: format!(
 				"{}\n{}\n{}",
@@ -489,11 +515,7 @@ impl Progress {
 				revision: Default::default(),
 				run_message_summary: None,
 				standalone: false,
-				attachments: vec![brief::envelope(
-					Source::Task,
-					json!({"task_id":auth.task_id}),
-					input,
-				)],
+				attachments: std::iter::once(task).chain(summary).collect(),
 				history,
 				volatile: "{}".into(),
 				harness: None,
@@ -503,6 +525,8 @@ impl Progress {
 			max_output_tokens: binding.max_output_tokens,
 			response_format: (role == RunKind::Dreaming).then(Extraction::response_format),
 			routing_run: Some(auth.run_id.get()),
+			cache_scope,
+			cache_breakpoints: binding.cache_breakpoints,
 			..Default::default()
 		};
 		let reservation = NewReservation {
@@ -527,6 +551,26 @@ impl Progress {
 		progress.save(state, auth)
 	}
 
+	/// The provider refused the prompt as too large. `false` if it cannot get any smaller, which
+	/// leaves the call as it is.
+	pub fn retry_smaller(
+		state: &mut WorkspaceState,
+		auth: RunAuthority,
+		attempt: AttemptId,
+		tried: usize,
+	) -> Result<bool> {
+		let mut progress = Self::load(state, auth)?;
+		if progress.inference != Some(attempt) {
+			return Err(Error::Conflict("retry for another dispatch".into()));
+		}
+		if !progress.shrink(tried) {
+			return Ok(false);
+		}
+		progress.inference = None;
+		progress.save(state, auth)?;
+		Ok(true)
+	}
+
 	/// Returns the step that the reply completes.
 	pub fn answer(
 		state: &mut WorkspaceState,
@@ -543,6 +587,7 @@ impl Progress {
 		response.sanitize_for_storage();
 		progress.lookups.clear();
 		progress.inference = None;
+		progress.prompt_tokens = response.reported.input_tokens;
 		if response.tool_calls.is_empty() || kind == RunKind::Dreaming {
 			progress.answer = Some(response.text);
 		} else {

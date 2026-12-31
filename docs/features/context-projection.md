@@ -50,12 +50,32 @@ or executed calls contributes no Model Turn. When the citation check
 withholds text, the turn keeps only its calls. Validation rejects an
 incomplete Model Turn before sending the request.
 
-Context recovery works by Model Turn. Jev protects the first and the latest
-`preserve_recent` Model Turns. A result Jev drops is replaced by
-`{"elided": true, "invocation": "<call id>"}` under the same call, and a turn
-without text whose every call is dropped is removed whole. The Summary Stage
-absorbs whole turns that reached an accepted inference and lie outside the
-protected turns.
+### Compaction
+
+The history of a Run only grows at its end. It is compacted all at once, by
+whole Model Turns, in two cases:
+
+- **It is large.** The provider counted 80,000 input tokens in the last
+  request, or the history has 320,000 bytes. For a model whose
+  `context_window` is below 128,000 tokens, the limits are 5/8 of the window
+  and four bytes for each of those tokens. The newest eight turns stay, or as
+  many of them as fit in 24 KiB, but at least two. Nothing happens while this
+  would remove less than 1/8 of the byte limit.
+- **The provider refused the request as too large.** The first retry keeps the
+  same turns, cuts each result in the newest turn to 32 KiB and all others to
+  4 KiB. The second one keeps only the newest turn and cuts its results to
+  4 KiB. The Run fails when the request is refused a third time or cannot get
+  any smaller.
+
+Older turns are replaced by one `execution_summary` attachment behind the Task.
+Code writes it, so no model is called. It lists the changes the Run made and,
+separately, its other calls and notices, each with short arguments and
+results. Either list has at most 7 KiB and drops its oldest entries. Files,
+Artifacts and Messages stay as they are. Answers of a person stay in the
+history word for word.
+
+A cut result keeps its call id and `status`. Its `data` has the beginning and
+the end of the original and `cut_from_bytes`.
 
 When a request carries cache breakpoints, the history breakpoint sits on the
 last history message, or on the last attachment when there is no history.
@@ -113,7 +133,8 @@ secret = "${AIDASH_CACHE_SALT_KEY_V1}"
 Use a random secret distinct from the provider API key. If no keys are
 configured, the deployment derives version 1 from `core.secret_key`.
 To rotate the salt independently, add a key version and change `current`.
-Later requests use the new prefix and miss existing cache entries.
+New Runs use the new prefix. A Run keeps the version of its first request
+while that version is configured. A Worker does not start without a key.
 The OpenRouter adapter adds the salt just before sending. Request
 metadata, compaction input, logs, and diagnostics show only the key version.
 
@@ -125,8 +146,7 @@ messages.
 
 The following changes end the shared prefix.
 
-- History compaction, including a Summary Stage merge, or removal of an old
-  media observation.
+- [Compaction](#compaction).
 - A change to the task, the instructions, or a loaded Skill body.
 - Run-message catch-up and media-intake turns, which narrow or clear the tools.
 - Fixed content that changes how much of the

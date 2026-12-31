@@ -50,7 +50,8 @@ network. A build without the context is unchanged. The image's toolchain and the
 dashboard's npm packages still come from the network.
 
 Provision a namespace and an application Secret for the release. The Secret carries
-`REINHARDT_SECRET_KEY` and the provider keys the installation uses. PostgreSQL and NATS
+`REINHARDT_SECRET_KEY` and the provider keys the installation uses. A worker does not start
+without that key or `[cache_salt]`, because prompts would not be cached. PostgreSQL and NATS
 authenticate server, worker and migration with their individual Workload Certificates.
 Provision the root and public trust as described in the [chart README](../deploy/helm/aidash/README.md).
 Mount the separate Deployment Key at `deployment.key.file` when configured.

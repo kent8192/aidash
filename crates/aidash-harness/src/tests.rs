@@ -1,3 +1,5 @@
+mod long_runs;
+
 use super::*;
 use crate::{
 	agent::Progress,
@@ -97,6 +99,9 @@ struct Environment {
 	model: Arc<Transport>,
 	/// What pays for the model calls. Without it they need no key.
 	connection: Option<ConnectionId>,
+	cache_keys: Mutex<Option<CacheKeys>>,
+	/// What every tool returns, in place of a few pages.
+	read: Mutex<Option<Value>>,
 	invoked: Mutex<Vec<Invocation>>,
 	reconciled: Mutex<Vec<Invocation>>,
 }
@@ -134,6 +139,9 @@ impl Runtime for Environment {
 			instructions: "Inspect missing pages.".into(),
 			input_format: InputFormat::Chat,
 			max_output_tokens: None,
+			context_window: 1_000_000,
+			cache_keys: self.cache_keys.lock().unwrap().clone(),
+			cache_breakpoints: false,
 			tools,
 			provider: self.model.clone(),
 			progress: Arc::new(NoProgress),
@@ -151,7 +159,12 @@ impl Runtime for Environment {
 		}
 		Ok(ToolOutcome::Read {
 			result: AgentResult::Done {
-				data: json!({"pages":[1,2,4]}),
+				data: self
+					.read
+					.lock()
+					.unwrap()
+					.clone()
+					.unwrap_or_else(|| json!({"pages":[1,2,4]})),
 			},
 			source_bytes: 42,
 		})
@@ -638,7 +651,7 @@ async fn a_dropped_model_stream_is_asked_again_and_its_reservation_settles_late(
 			.replies
 			.lock()
 			.unwrap()
-			.push_back(Err(Error::Unavailable("connection dropped".into())));
+			.push_back(Err(Error::InferenceStalled));
 		let begun = fx.repo.snapshot().workspace.created_at;
 		assert_eq!(
 			fx.run(outside, fx.space).await.unwrap(),
@@ -1267,7 +1280,7 @@ async fn a_run_that_waits_for_its_model_leaves_a_copy_of_every_step() {
 		let fx = Fixture::new(10);
 		let model = &fx.runtime.model;
 		model.reply(vec![call("file_read", json!({"path":"source"}))], "");
-		let dropped = Err(Error::Unavailable("connection dropped".into()));
+		let dropped = Err(Error::InferenceStalled);
 		model.replies.lock().unwrap().push_back(dropped);
 		assert_eq!(
 			fx.run(outside, fx.space).await.unwrap(),

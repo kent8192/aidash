@@ -21,7 +21,7 @@ use aidash_domain::{
 	provider::{InputFormat, ModelRequest, ModelResponse},
 	provider_credentials::Provider,
 };
-use aidash_harness::{Binding, Invocation, ToolOutcome};
+use aidash_harness::{Binding, CacheKeys, Invocation, ToolOutcome};
 use aidash_integrations::inference::CapabilityIssuer;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -391,6 +391,7 @@ impl aidash_harness::Runtime for Runtime {
 			Default::default(),
 			&model.definition.model_id,
 		)?;
+		let cache_salt = &self.store.cache_salt;
 		let provider = if plan {
 			let access = crate::identity::plan_access(&self.store, outside, auth).await?;
 			let scope = access.scope;
@@ -400,7 +401,7 @@ impl aidash_harness::Runtime for Runtime {
 				Arc::new(access),
 				scope,
 				context,
-				None,
+				cache_salt.clone(),
 				None,
 			)?
 		} else {
@@ -409,11 +410,12 @@ impl aidash_harness::Runtime for Runtime {
 				route: route.clone(),
 				keyless: self.keyless.clone(),
 			};
-			let provider = aidash_integrations::inference::provider(
+			let provider = aidash_integrations::inference::salted_provider(
 				self.clients.clone(),
 				model.definition.clone(),
 				Arc::new(policy),
 				context,
+				cache_salt.clone(),
 			)?;
 			match route.connection_id {
 				Some(connection) => Arc::new(KeyWatch {
@@ -434,6 +436,12 @@ impl aidash_harness::Runtime for Runtime {
 			tools,
 			input_format: InputFormat::for_model(&model.definition),
 			max_output_tokens: model.definition.provider_max_output_tokens,
+			context_window: model.definition.context_window,
+			cache_keys: cache_salt.as_ref().map(|keys| CacheKeys {
+				current: keys.current(),
+				configured: keys.versions(),
+			}),
+			cache_breakpoints: model.definition.accepts_cache_breakpoints(),
 		})
 	}
 	async fn invoke(&self, outside: &mut OutsideTx, invocation: Invocation) -> Result<ToolOutcome> {

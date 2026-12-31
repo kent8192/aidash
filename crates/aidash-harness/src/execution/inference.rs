@@ -4,7 +4,7 @@
 //! A model call changes no file, and [`Worker::work`] has saved the Scratch Space through the last step
 //! before it. So the Run can be let go of here to wait without another copy.
 use super::*;
-use crate::dispatch;
+use crate::{agent::RETRIES, dispatch};
 use aidash_application::model_calls::{self, PlanRetry};
 use aidash_domain::{
 	RunKind, TaskRun, budgets::ReservationState, ids::AttemptId, provider::usage::UsageOutcome,
@@ -19,6 +19,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		run: TaskRun,
 	) -> Result<Action> {
 		let mut retry = PlanRetry::default();
+		let mut refusals = 0;
 		loop {
 			let id: AttemptId = Uuid::new_v4().into();
 			let binding = match self.runtime.bind(outside, &run, id).await {
@@ -64,6 +65,9 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			let usage = model_calls::usage(&response);
 
 			let refreshed = retry.take().is_some();
+			let is_too_large = response
+				.as_ref()
+				.is_err_and(|error| error.input_rejection().is_some());
 			let repeat = self
 				.repository
 				.transact(outside, auth.workspace_id, move |state, now| {
@@ -84,13 +88,19 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 							Ok(Ok(None))
 						}
 						Err(error) => {
-							// Nothing answers a lost call later, so the Run asks again
-							// while this attempt stays open for a late receipt.
-							Progress::retry(state, auth, id)?;
 							let is_paid = state.reservations.get(&id).is_some_and(|reservation| {
 								reservation.state == ReservationState::Completed
 							});
-							if is_paid || error.input_rejection().is_some() {
+							if !is_paid
+								&& is_too_large && refusals < RETRIES
+								&& Progress::retry_smaller(state, auth, id, refusals)?
+							{
+								return Ok(Ok(None));
+							}
+							// Nothing answers a lost call later, so the Run asks again
+							// while this attempt stays open for a late receipt.
+							Progress::retry(state, auth, id)?;
+							if is_paid || is_too_large {
 								// The same conversation would be refused again, or
 								// paid for again without an answer.
 								state.leave(auth, Leave::Failed, now)?;
@@ -106,6 +116,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			if let Some(action) = repeat {
 				return Ok(action);
 			}
+			refusals += usize::from(is_too_large);
 		}
 	}
 }

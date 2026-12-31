@@ -176,6 +176,15 @@ async fn execute() -> Result<()> {
 	};
 	let mut store = Store::new(pool, blobs()?);
 	store.receipt_keys = crate::tasks::ReceiptKeys::from_env()?;
+	if matches!(command.as_str(), "server" | "serve" | "worker") {
+		store.cache_salt = settings::cache_salt()?;
+	}
+	if command == "worker" && store.cache_salt.is_none() {
+		// Every call would pay for its whole prompt again, and nobody would be told.
+		return Err(Error::Invalid(
+			"A worker needs REINHARDT_SECRET_KEY or [cache_salt] to cache prompts".into(),
+		));
+	}
 	let extension = build::current().extension;
 	store.sign_in = extension.sign_in()?;
 	extension.install(&mut store)?;

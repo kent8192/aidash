@@ -1138,6 +1138,106 @@ async fn plan_steps_of_a_run_name_it_in_the_session_id_header(#[case] run: Optio
 	);
 }
 
+/// Each call of a Run, or of a session of the Tenant Configurator, goes to the machine that has its
+/// cache, and starts with everything that the call before it sent.
+#[rstest::rstest]
+#[case::a_run(false)]
+#[case::a_configurator_session(true)]
+#[tokio::test]
+async fn every_plan_call_names_its_session_and_starts_with_the_last_one(#[case] in_session: bool) {
+	let seen = Arc::new(Mutex::new(Vec::<(Option<String>, Value)>::new()));
+	let history = seen.clone();
+	let app = Router::new().route(
+		"/responses",
+		post(move |headers: HeaderMap, Json(body): Json<Value>| {
+			let history = history.clone();
+			async move {
+				let session = headers
+					.get("session-id")
+					.map(|value| value.to_str().unwrap().to_owned());
+				history.lock().unwrap().push((session, body));
+				stream_response(&[completed_event(json!([
+					{"type":"message","content":[{"type":"output_text","text":"done"}]}
+				]))])
+			}
+		}),
+	);
+	let (url, _server) = serve(app).await;
+	let (mut plan, _access) = provider(&url, true);
+	// As a deployment has them that sets nothing but its secret key.
+	let keys = crate::inference::CacheSaltSettings::default()
+		.keys("fixture-deployment-secret")
+		.unwrap()
+		.unwrap();
+	plan.cache_salt = Some(keys.clone());
+	let session = uuid::Uuid::from_u128(7);
+	let home = if in_session {
+		plan.context.run = None;
+		plan.context.workspace_id = None;
+		plan.context.turn = Some(aidash_application::provider_access::ConfiguratorTurn {
+			session,
+			message: uuid::Uuid::from_u128(8),
+		});
+		plan.context.tenant_id.get().into()
+	} else {
+		plan.context.run.as_mut().unwrap().run_id = session.into();
+		plan.context.workspace_id.unwrap()
+	};
+	let scope = keys.scope(home, None).unwrap();
+
+	for turns in 0..3 {
+		let mut request = request();
+		request.cache_scope = Some(scope.clone());
+		request.routing_run = Some(session);
+		request.context = ModelContext::Native(NativeContext {
+			revision: Default::default(),
+			run_message_summary: None,
+			standalone: false,
+			attachments: vec![Envelope {
+				source: NativeSource::Task,
+				provenance: json!("aidash"),
+				revision: None,
+				trust: Trust::Data,
+				content: json!({"goal":"summarize"}),
+			}],
+			history: (0..turns)
+				.map(|turn| NativeMessage::Assistant {
+					text: Some(format!("step {turn}")),
+					tool_calls: vec![],
+					reasoning: None,
+				})
+				.collect(),
+			volatile: "{}".into(),
+			harness: None,
+		});
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| plan.infer(outside, request, &Recorder::default()).await,
+		))
+		.await
+		.unwrap();
+	}
+
+	let seen = seen.lock().unwrap();
+	let id = keys.session_id(&scope, session).unwrap();
+	let salt = keys.line(&scope).unwrap();
+	for (header, body) in seen.iter() {
+		assert_eq!(header.as_deref(), Some(id.as_str()));
+		assert_eq!(body["prompt_cache_key"], id);
+		let start = body["input"][0]["content"][0]["text"].as_str().unwrap();
+		assert!(start.starts_with(&salt));
+	}
+	let inputs: Vec<_> = seen
+		.iter()
+		.map(|(_, body)| body["input"].as_array().unwrap())
+		.collect();
+	assert_eq!(inputs.len(), 3);
+	for pair in inputs.windows(2) {
+		assert!(pair[1].len() > pair[0].len());
+		assert_eq!(pair[1][..pair[0].len()], pair[0][..]);
+	}
+}
+
 /// The provider's streamed calls survive a complete tool step and a persisted
 /// request reload, including an assistant turn containing calls without text.
 /// Reasoning items are captured from the completed response and replayed

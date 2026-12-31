@@ -305,7 +305,8 @@ class Stack:
         """A process of this Deployment gets these settings and nothing of the caller's own Aidash."""
         inherited = {key: os.environ[key] for key in ("PATH", "HOME", "RUST_BACKTRACE") if key in os.environ}
         return {**inherited, "RUST_LOG": os.environ.get("RUST_LOG", "info"), "DATABASE_URL": self._url(role),
-                "REINHARDT_WORKLOAD__DATABASE_AUTH_MODE": "local", **extra}
+                "REINHARDT_WORKLOAD__DATABASE_AUTH_MODE": "local",
+                "REINHARDT_SECRET_KEY": "acceptance-framework-key-only", **extra}
 
     def run(self, command, arguments, role):
         with open(EVIDENCE / f"{self.name}-{command}.log", "w") as log:
