@@ -817,8 +817,7 @@ impl CollectionRepository for Store {
 		by: Principal,
 		request: &RecordQueryInput,
 	) -> app::Result<Value> {
-		self.workspace_tx(outside, ws, async |tx| {
-			let now = crate::lock_workspace(tx, ws).await?;
+		self.look(outside, ws, async |tx, now| {
 			reader(tx, ws, by, now).await?;
 			query::records(tx, ws, request).await
 		})

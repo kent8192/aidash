@@ -251,8 +251,8 @@ pub async fn lock_tenant(tx: &mut Tx, id: TenantId) -> Result<DateTime<Utc>> {
 	clock(tx).await
 }
 
-/// The state of a Tenant, and a time before everything in it. Only under the Tenant's lock are its
-/// parts sure to fit together.
+/// The state of a Tenant, and a time before everything in it. Its parts are sure to fit together only
+/// under the Tenant's lock or in one snapshot.
 pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, DateTime<Utc>)> {
 	let now = clock(tx).await?;
 	let month = BudgetMonth::of(now);
@@ -382,6 +382,20 @@ impl Store {
 			.await?)
 	}
 
+	/// Run `read` in the scope of one Tenant, in the way of [`Store::look`].
+	pub(crate) async fn look_at_tenant<T>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		read: impl for<'t> AsyncFnOnce(&'t mut Tx) -> Result<T>,
+	) -> app::Result<T> {
+		let scope = DatabaseScope::Tenant(tenant.get());
+		Ok(self
+			.pool
+			.atomic_read_only_with(outside, &scope, read)
+			.await?)
+	}
+
 	/// Look at a Tenant without a lock and without writing anything, in the way of
 	/// [`Store::read_workspace`].
 	pub(crate) async fn read_tenant<T: Send + 'static>(
@@ -390,20 +404,10 @@ impl Store {
 		tenant: TenantId,
 		read: impl FnOnce(&TenantState, DateTime<Utc>) -> app::Result<T> + Send,
 	) -> app::Result<T> {
-		for _ in 0..UNLOCKED_READS {
-			let seen = self
-				.tenant_tx(outside, tenant, async |tx| Box::pin(load(tx, tenant)).await)
-				.await;
-			match seen {
-				Ok((state, now)) => return read(&state, now),
-				Err(error) if is_torn(&error) => {
-					tracing::debug!(%tenant, %error, "a commit came between the parts of a read");
-				}
-				Err(error) => return Err(error),
-			}
-		}
-		self.transact_tenant(outside, tenant, |state, now| read(state, now))
-			.await
+		let (state, now) = self
+			.look_at_tenant(outside, tenant, async |tx| Box::pin(load(tx, tenant)).await)
+			.await?;
+		read(&state, now)
 	}
 
 	/// Run `work` under the lock of one Tenant and in its scope.

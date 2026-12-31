@@ -38,7 +38,7 @@ async fn members(
 ) -> Result<Vec<Member>> {
 	store
 		.look(outside, ws, async |tx, now| {
-			let (state, _) = crate::store::load_unlocked(tx, ws).await?;
+			let (state, _) = crate::store::load_to_read(tx, ws).await?;
 			state.access(by.person)?;
 			if let Some(run) = by.run {
 				state.participant(run, now)?;

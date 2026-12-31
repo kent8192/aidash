@@ -20,6 +20,21 @@ pub struct PoolUsage {
 	pub max: u32,
 }
 
+/// The scope of an ORM transaction, and whether it may write.
+#[derive(Clone, Copy)]
+pub struct Access<'a> {
+	scope: &'a DatabaseScope,
+	is_read_only: bool,
+}
+impl<'a> From<&'a DatabaseScope> for Access<'a> {
+	fn from(scope: &'a DatabaseScope) -> Self {
+		Self {
+			scope,
+			is_read_only: false,
+		}
+	}
+}
+
 /// A Reinhardt connection owns persistence; the SQLx driver is confined to pool
 /// configuration and infrastructure fixtures, never repository execution.
 #[derive(Clone)]
@@ -298,15 +313,17 @@ impl Pool {
 			.await
 		}
 	}
-	/// Run `work` in a Reinhardt ORM transaction opened in `scope`.
-	pub async fn atomic_with<T>(
+	/// Run `work` in a Reinhardt ORM transaction opened in `scope`. It may write unless
+	/// [`Self::atomic_read_only_with`] asks for it.
+	pub async fn atomic_with<'s, T>(
 		&self,
 		outside: &mut OutsideTx,
-		scope: &DatabaseScope,
+		scope: impl Into<Access<'s>>,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
+		let access = scope.into();
 		with_disposal_fence(outside, "Pool::atomic_with", async |_opening| {
-			let result = self.run_atomic(scope, work).await;
+			let result = self.run_atomic(access, work).await;
 			let disposed = result
 				.as_ref()
 				.err()
@@ -314,6 +331,21 @@ impl Pool {
 			(result, disposed)
 		})
 		.await
+	}
+	/// [`Self::atomic_with`] for reads that belong together: all of them see one snapshot of the
+	/// database, whatever others commit meanwhile. It waits for no row lock, and PostgreSQL refuses
+	/// to write or to lock rows in it (ADR 0257).
+	pub async fn atomic_read_only_with<T>(
+		&self,
+		outside: &mut OutsideTx,
+		scope: &DatabaseScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
+	) -> Result<T> {
+		let access = Access {
+			scope,
+			is_read_only: true,
+		};
+		self.atomic_with(outside, access, work).await
 	}
 	/// Like [`Self::atomic_with`], acquiring write intent before the first read.
 	pub async fn atomic_write_with<T>(
@@ -394,12 +426,16 @@ impl Pool {
 		})
 	}
 	/// [`Self::atomic_with`] without the token.
-	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
-	pub(super) async fn run_atomic<T>(
+	#[allow(clippy::disallowed_methods)] // The scope is written before any work.
+	pub(super) async fn run_atomic<'s, T>(
 		&self,
-		scope: &DatabaseScope,
+		scope: impl Into<Access<'s>>,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
+		let Access {
+			scope,
+			is_read_only,
+		} = scope.into();
 		let ended = self
 			.operation(scope, || async {
 				let lease = DatabaseConnectionLease::register(self.connection())?;
@@ -407,6 +443,10 @@ impl Pool {
 					.handle()
 					.atomic(async |tx| {
 						borrowed(async {
+							if is_read_only {
+								let snapshot = super::limits::READ_ONLY_SNAPSHOT;
+								TransactionExecutor::execute(tx, snapshot, vec![]).await?;
+							}
 							let name = super::contention::application_name(None);
 							super::scope::enter(tx, scope, Some(&name)).await?;
 							work(tx).await

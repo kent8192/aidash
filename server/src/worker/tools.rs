@@ -700,7 +700,7 @@ async fn call(
 				.get("timeout_seconds")
 				.and_then(Value::as_u64)
 				.and_then(|v| u32::try_from(v).ok());
-			pod_tools::execute_command(
+			let ended = pod_tools::execute_command(
 				store,
 				outside,
 				pod_tools::PodExecution {
@@ -713,7 +713,8 @@ async fn call(
 					recovering,
 				},
 			)
-			.await?
+			.await?;
+			return Ok(ToolOutcome::Returned(ended));
 		}
 		"code_interpreter" => {
 			let code: String = field(&args, "code")?;
@@ -722,7 +723,7 @@ async fn call(
 				.get("timeout_seconds")
 				.and_then(Value::as_u64)
 				.and_then(|v| u32::try_from(v).ok());
-			pod_tools::execute_python(
+			let ended = pod_tools::execute_python(
 				store,
 				outside,
 				pod_tools::PodExecution {
@@ -735,7 +736,8 @@ async fn call(
 					recovering,
 				},
 			)
-			.await?
+			.await?;
+			return Ok(ToolOutcome::Returned(ended));
 		}
 		"file_save" | "artifact_publish" => {
 			let object = args

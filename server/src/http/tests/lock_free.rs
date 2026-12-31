@@ -1,5 +1,6 @@
 //! What a screen asks for while a Run of the same Tenant holds its locks.
 use super::*;
+use crate::testing::PATIENCE;
 use aidash_domain::task::{GoalText, NewTask, TaskLimits};
 use reinhardt::db::orm::AtomicTransaction as Tx;
 use secrecy::ExposeSecret;
@@ -155,30 +156,33 @@ async fn reading_waits_for_no_change_of_the_tenant_or_the_workspace() {
 	stays_readable(&owner, shared.0, "", &shared.1).await;
 }
 
-/// A read that a commit tore runs again, and in the end with the locks, where nothing can tear it.
-/// What it refuses for another reason is its answer at once.
+/// A read asks once, waits for nobody and cannot write. What it refuses is its answer.
 #[tokio::test]
-async fn a_torn_look_ends_under_the_locks() {
+async fn a_look_takes_no_lock_and_changes_nothing() {
 	let (_db, store, ws, _) = workspace().await;
-	let looks = AtomicUsize::new(0);
-	let torn = async |_: &mut Tx, _| {
-		looks.fetch_add(1, Ordering::Relaxed);
-		Err::<(), _>(Error::Internal("torn".into()))
-	};
-	let absent = async |_: &mut Tx, _| {
-		looks.fetch_add(1, Ordering::Relaxed);
-		Err::<(), _>(Error::NotFound("Record".into()))
-	};
 	let rival = rival(&store, ws).await;
-	let look = test_root(async |outside| store.look(outside, ws, &torn).await);
-	let waits = tokio::time::timeout(Duration::from_secs(2), look).await;
-	assert!(waits.is_err(), "the last look takes the locks");
-	assert_eq!(looks.swap(0, Ordering::Relaxed), 3);
-	let refused = test_root(async |outside| store.look(outside, ws, &absent).await).await;
-	assert!(matches!(refused, Err(Error::NotFound(_))));
-	assert_eq!(looks.swap(0, Ordering::Relaxed), 1);
-	rival.rollback().await.unwrap();
-	let refused = test_root(async |outside| store.look(outside, ws, &torn).await).await;
+	let looks = AtomicUsize::new(0);
+	let refused = test_root(async |outside| {
+		let look = store.look(outside, ws, async |_: &mut Tx, _| {
+			looks.fetch_add(1, Ordering::Relaxed);
+			Err::<(), _>(Error::Internal("inconsistent".into()))
+		});
+		tokio::time::timeout(PATIENCE, look).await
+	})
+	.await;
+	let refused = refused.expect("waited for a lock");
 	assert!(matches!(refused, Err(Error::Internal(_))));
-	assert_eq!(looks.load(Ordering::Relaxed), 4);
+	assert_eq!(looks.load(Ordering::Relaxed), 1);
+	rival.rollback().await.unwrap();
+
+	let locked = test_root(async |outside| {
+		store
+			.look(outside, ws, async |tx: &mut Tx, _| {
+				crate::lock_workspace(tx, ws).await
+			})
+			.await
+	})
+	.await;
+	let error = format!("{:?}", locked.unwrap_err());
+	assert!(error.contains("read-only transaction"), "{error}");
 }

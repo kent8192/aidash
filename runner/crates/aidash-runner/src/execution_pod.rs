@@ -1757,6 +1757,11 @@ impl Controller {
 		} else {
 			volume.admit_ephemeral(existing_pod.as_ref())?;
 		}
+		// A Pod that does not run yet took no command, so its journal can still begin.
+		let unused = existing_pod.as_ref().is_none_or(|pod| {
+			let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+			matches!(phase, None | Some("Pending"))
+		});
 		let mut pod = match existing_pod {
 			Some(p) => p,
 			None => {
@@ -1873,6 +1878,9 @@ impl Controller {
 			);
 		}
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+		if state["pod_uid"].is_null() {
+			state["journal_complete"] = json!(unused);
+		}
 		state["pod_uid"] = json!(uid);
 		state["pod"] = json!(name);
 		state["claim"] = json!(claim);
