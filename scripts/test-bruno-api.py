@@ -51,7 +51,7 @@ def finished_task(stack, owner, model):
 
 
 def first_event(stack, token, path, after=None):
-    """The first event that a client gets from the stream at `path`, as (id, message)."""
+    """The first Message event that a client gets from the stream at `path`, as (id, message)."""
     headers = {"Authorization": "Bearer " + token, "Accept": "text/event-stream"}
     if after:
         headers["Last-Event-ID"] = after
@@ -59,11 +59,17 @@ def first_event(stack, token, path, after=None):
         assert stream.headers.get_content_type() == "text/event-stream", stream.headers.get_content_type()
         fields = {}
         for line in stream:
-            name, _, value = line.decode().rstrip("\n").partition(": ")
+            raw = line.decode().rstrip("\r\n")
+            if not raw:
+                if fields.get("event") == "message" and "data" in fields:
+                    return fields["id"], json.loads(fields["data"])
+                fields = {}
+                continue
+            if raw.startswith(":"):
+                continue
+            name, _, value = raw.partition(": ")
             fields[name] = value
-            if not name and "data" in fields:
-                return fields["id"], json.loads(fields["data"])
-    raise AssertionError(f"{path} ended without an event")
+    raise AssertionError(f"{path} ended without a message event")
 
 
 def streams(stack, token, variables):
