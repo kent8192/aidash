@@ -378,6 +378,68 @@ async fn a_damaged_upload_falls_back_to_the_checkpoint_before_it_and_a_purge_del
 	.await;
 }
 
+/// Regression: a Run that saves with each step filled its Worker's disk, the blob store and its own
+/// row with one copy per step.
+#[tokio::test]
+async fn a_run_that_saves_each_step_keeps_only_the_checkpoints_it_can_still_use() {
+	let (emptydir_a, emptydir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+	let (state, leases) = participants(1, Utc::now());
+	let repository = Arc::new(MemoryRepository::new(state));
+	let blobs = Arc::new(MemoryBlobStore::default());
+	let pod_a = pod(&repository, &blobs, &emptydir_a);
+	let pod_b = pod(&repository, &blobs, &emptydir_b);
+	OutsideTx::test_root(async |outside| {
+		let first = leases[0];
+		let space = pod_a.access(outside, first).await.unwrap().space;
+		let stored = || blobs::catalogue(&repository.snapshot(), space).unwrap();
+		pod_a.mount(outside, first, None).await.unwrap();
+		let live = pod_a.volume(outside, first).await.unwrap();
+		let (mut newest, mut objects) = (None, HashMap::new());
+		for step in 1..=30 {
+			// Two of three steps change no file.
+			fs::write(live.join("work"), format!("version {}", step / 3)).unwrap();
+			newest = Some(commit(outside, &pod_a, first, step).await);
+			for (id, stored) in stored() {
+				objects.insert(id, stored.keys().unwrap());
+			}
+		}
+		let newest = newest.unwrap();
+		let left = stored();
+		assert!(left.len() <= 3, "{} checkpoints", left.len());
+		let root = pod_a.directory(space);
+		for directory in ["archives", "manifests"] {
+			assert!(fs::read_dir(root.join(directory)).unwrap().count() <= 3);
+		}
+		let used: HashMap<_, _> = left
+			.values()
+			.flat_map(|stored| stored.keys().unwrap())
+			.collect();
+		for (digest, generation) in objects.into_values().flatten() {
+			let expected = used.get(&digest).filter(|kept| **kept == generation);
+			assert_eq!(
+				blobs
+					.generations(space.workspace_id, digest)
+					.contains(&generation),
+				expected.is_some()
+			);
+		}
+
+		// Another Pod still gets the last step, and one before it if that is damaged.
+		let [_, (digest, generation)] = left[&newest.id].keys().unwrap();
+		let second = next_lease(outside, &repository, first).await;
+		assert_eq!(lost(outside, &pod_b, second).await[0].0, newest);
+		emptydir_b.close().unwrap();
+		blobs.corrupt_for_test(space.workspace_id, digest, generation, b"torn".to_vec());
+		let emptydir_c = tempfile::tempdir().unwrap();
+		let pod_c = pod(&repository, &blobs, &emptydir_c);
+		let copies = lost(outside, &pod_c, second).await;
+		let (older, measured) = &copies[0];
+		assert_eq!((older.through_step, &older.sha256), (29, measured));
+		assert_ne!(older.sha256, newest.sha256);
+	})
+	.await;
+}
+
 #[test]
 fn an_archive_cannot_write_outside_its_directory() {
 	let root = tempfile::tempdir().unwrap();

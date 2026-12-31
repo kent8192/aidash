@@ -9,11 +9,11 @@ use crate::{
 	Runtime,
 	agent::{Action, Progress},
 	coordination,
-	recovery::{self, ScratchStorage},
+	recovery::{self, Archive, ScratchStorage},
 };
 use aidash_application::{
-	Error, OutsideTx, Result, ports::WorkspaceRepository, recovery::ProviderAdmissionWait,
-	task_group::spawn_isolated_root,
+	Error, OutsideTx, Result, coordination::WorkspaceState, ports::WorkspaceRepository,
+	recovery::ProviderAdmissionWait, task_group::spawn_isolated_root,
 };
 use aidash_domain::{
 	RunAuthority, RunPhase, ScratchSpace,
@@ -31,6 +31,42 @@ mod inference;
 pub(crate) const RETRY: chrono::Duration = chrono::Duration::seconds(30);
 /// When a payer is looked at again that the Tenant has set up and the provider does not know.
 pub(crate) const UNBOUND_RETRY: chrono::Duration = chrono::Duration::seconds(60);
+
+/// When a renewal of the lease that failed is tried again.
+const HEARTBEAT_RETRY: Duration = Duration::from_secs(1);
+/// How long before its lease runs out a step is cut that nobody could renew the lease for.
+const LEASE_MARGIN: Duration = Duration::from_secs(2);
+
+/// Whether a failed renewal says nothing about the authority of the Run, so that the next one may
+/// succeed. What the Workspace itself refused stays refused.
+fn may_pass(error: &Error) -> bool {
+	matches!(error, Error::TemporaryDatabase(_) | Error::Port(_)) || error.is_external()
+}
+
+/// Commit a copy of the Scratch Space together with the step it was saved for.
+fn commit(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	copy: &Archive,
+	step: u64,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	state.admit(auth, now)?;
+	state
+		.task_mut(auth.task_id)?
+		.runs
+		.get_mut(&auth.run_id)
+		.ok_or_else(|| Error::NotFound("Run".into()))?
+		.checkpoint_scratch(&auth, copy.id, step, &copy.sha256, now)?;
+	Ok(())
+}
+
+/// A completed step, after which the Run still has its lease.
+struct Completed {
+	step: u64,
+	/// Whether the committed copy of the Scratch Space goes through it.
+	is_saved: bool,
+}
 
 /// When a refusal is worth another try. `None` is an error that no time cures.
 fn passes_in(error: &Error, now: DateTime<Utc>) -> Option<chrono::Duration> {
@@ -215,12 +251,13 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			})
 			.await?;
 		if phase.has_ended() {
-			recovery::reclaim(
+			recovery::reclaim_run(
 				outside,
 				&*self.repository,
 				&*self.scratch,
 				auth.workspace_id,
 				auth.task_id,
+				auth.run_id,
 			)
 			.await?;
 		}
@@ -261,6 +298,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		interrupt: &mut watch::Receiver<Option<Interrupt>>,
 	) -> Result<()> {
 		let worker = self.clone();
+		let mut held_until = Instant::now() + self.settings.lease.saturating_sub(elapsed);
 		let mut step = spawn_isolated_root(outside, move |child| {
 			Box::pin(async move { timings::with_lease(elapsed, worker.drive(child, auth)).await })
 		});
@@ -285,14 +323,19 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				}
 				done = step.wait() => break done.value,
 				_ = tick.tick() => {
+					let asked = Instant::now();
 					let heartbeat = self.repository.transact(outside,auth.workspace_id,|state,now| {
 						state.heartbeat(auth,self.lease,now)
 					}).await;
 					match heartbeat {
-						Ok(Stall::None|Stall::Warn) => {}
+						Ok(Stall::None|Stall::Warn) => held_until = asked + self.settings.lease,
 						Ok(Stall::Reclaim) => {
 							step.abort_and_join().await;
 							break Ok(())
+						}
+						Err(error) if may_pass(&error) && Instant::now() + LEASE_MARGIN < held_until => {
+							tracing::warn!(run_id = %auth.run_id, %error, "the lease was not renewed, trying again");
+							tick.reset_after(HEARTBEAT_RETRY);
 						}
 						Err(error) => {
 							step.abort_and_join().await;
@@ -361,41 +404,54 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		let Some(starting_step) = starting_step else {
 			return Ok(());
 		};
-		recovery::restore(outside, &*self.repository, &*self.scratch, auth).await?;
-		for offset in 0..self.settings.steps_per_slot.get() {
+		let is_complete =
+			recovery::restore(outside, &*self.repository, &*self.scratch, auth).await?;
+		let mut last = Completed {
+			step: starting_step,
+			is_saved: is_complete || starting_step == 0,
+		};
+		for _ in 0..self.settings.steps_per_slot.get() {
 			if *self.drain.borrow() {
 				break;
 			}
-			let step = starting_step.saturating_add(u64::from(offset));
-			let result =
-				timings::record(RunPhase::Running, step, self.advance(outside, auth)).await;
-			match result {
-				Ok(Action::Progress) => {}
-				Ok(Action::Released) => return Ok(()),
-				Ok(Action::Infer(_) | Action::Invoke { .. }) => {
-					return Err(Error::Internal("unfinished step".into()));
-				}
-				Err(error) => return Err(error),
+			// The next step can end the lease, or this process with it.
+			if !last.is_saved {
+				last.is_saved = self.save(outside, auth, last.step).await?;
+			}
+			let next = self.advance(outside, auth);
+			match timings::record(RunPhase::Running, last.step, next).await? {
+				Some(completed) => last = completed,
+				None => return Ok(()),
 			}
 		}
-		self.checkpoint(outside, auth).await
+		self.yield_slot(outside, auth, last).await
 	}
 
-	async fn advance(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<Action> {
-		let action = {
-			let _context = timings::context();
-			let free_slots = self.runtime.free_slots();
-			self.repository
-				.transact(outside, auth.workspace_id, move |state, now| {
-					Progress::next(state, auth, free_slots, now)
-				})
+	/// Take one step. `None` once the Run is let go of.
+	async fn advance(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+	) -> Result<Option<Completed>> {
+		let mut copy = None;
+		let mut action = self.next(outside, auth, false, None).await;
+		if let Ok(Action::Save(step)) = action {
+			copy = self
+				.copy(outside, auth, step)
 				.await
-		};
-		match action {
-			Ok(Action::Infer(run)) => timings::model(self.infer(outside, auth, *run)).await,
+				.map(|copy| (copy, step));
+			action = self.next(outside, auth, true, copy.clone()).await;
+		}
+		let mut is_saved = copy.is_some();
+		let done = match action {
+			Ok(Action::Infer(run)) => {
+				is_saved = false;
+				timings::model(self.infer(outside, auth, *run)).await?
+			}
 			Ok(Action::Invoke {
 				invocation,
 				recovering,
+				step,
 			}) => {
 				let id = invocation.id;
 				let outcome = timings::tool(async {
@@ -412,45 +468,112 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					),
 					other => other?,
 				};
+				// The answer can let go of the Run, so what the tool left commits with it.
+				let copy = self.copy(outside, auth, step).await;
+				is_saved = copy.is_some();
 				self.repository
 					.transact(outside, auth.workspace_id, move |state, now| {
+						if let Some(copy) = &copy {
+							commit(state, auth, copy, step, now)?;
+						}
 						Progress::tool(state, auth, id, outcome, now)
 					})
-					.await
+					.await?
 			}
 			Err(error) => {
 				self.repository
 					.transact(outside, auth.workspace_id, move |state, now| {
+						if let Some((copy, step)) = &copy {
+							commit(state, auth, copy, *step, now)?;
+						}
 						Progress::reject(state, auth, error, now)
 					})
-					.await
+					.await?
 			}
 			Ok(Action::Released) => {
 				timings::outcome("released");
-				Ok(Action::Released)
+				Action::Released
 			}
-			other => other,
+			Ok(other) => other,
+		};
+		match done {
+			Action::Progress(step) => Ok(Some(Completed { step, is_saved })),
+			Action::Released => Ok(None),
+			Action::Infer(_) | Action::Invoke { .. } | Action::Save(_) => {
+				Err(Error::Internal("unfinished step".into()))
+			}
 		}
 	}
 
-	async fn checkpoint(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<()> {
-		let steps = self
-			.repository
-			.transact(outside, auth.workspace_id, move |state, now| {
-				state.admit(auth, now)?;
-				Ok(Progress::load(state, auth)?.steps)
-			})
-			.await?;
-		let copy = self.scratch.checkpoint(outside, auth, steps).await?;
+	/// Decide on the next action, and carry out a call that only the shared Task needs. `copy` was
+	/// saved for the step that this completes.
+	async fn next(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		asked_to_save: bool,
+		copy: Option<(Archive, u64)>,
+	) -> Result<Action> {
+		let _context = timings::context();
+		let free_slots = self.runtime.free_slots();
 		self.repository
 			.transact(outside, auth.workspace_id, move |state, now| {
-				state.admit(auth, now)?;
-				let run = state
-					.task_mut(auth.task_id)?
-					.runs
-					.get_mut(&auth.run_id)
-					.ok_or_else(|| Error::NotFound("Run".into()))?;
-				run.checkpoint_scratch(&auth, copy.id, steps, &copy.sha256, now)?;
+				if let Some((copy, step)) = &copy {
+					commit(state, auth, copy, *step, now)?;
+				}
+				Progress::next(state, auth, free_slots, asked_to_save, now)
+			})
+			.await
+	}
+
+	/// Copy the Scratch Space for a transaction to commit. Work that is done counts even without its
+	/// files, so a copy that fails holds nothing up: it is tried again before the next step, and a
+	/// Worker Pod that lacks the files tells the Agent of the gap.
+	async fn copy(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		step: u64,
+	) -> Option<Archive> {
+		match self.scratch.checkpoint(outside, auth, step).await {
+			Ok(copy) => Some(copy),
+			Err(error) => {
+				tracing::warn!(run_id = %auth.run_id, step, %error, "the Scratch Space was not saved");
+				None
+			}
+		}
+	}
+
+	/// Save the Scratch Space through the last step while the Run goes on. `false` if that failed.
+	async fn save(&self, outside: &mut OutsideTx, auth: RunAuthority, step: u64) -> Result<bool> {
+		let Some(copy) = self.copy(outside, auth, step).await else {
+			return Ok(false);
+		};
+		self.repository
+			.transact(outside, auth.workspace_id, move |state, now| {
+				commit(state, auth, &copy, step, now)
+			})
+			.await?;
+		Ok(true)
+	}
+
+	/// Give the Slot back between two steps. The Run keeps it when its files cannot be saved.
+	async fn yield_slot(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		last: Completed,
+	) -> Result<()> {
+		let copy = if last.is_saved {
+			None
+		} else {
+			Some(self.scratch.checkpoint(outside, auth, last.step).await?)
+		};
+		self.repository
+			.transact(outside, auth.workspace_id, move |state, now| {
+				if let Some(copy) = &copy {
+					commit(state, auth, copy, last.step, now)?;
+				}
 				state.leave(auth, Leave::Yield, now)
 			})
 			.await

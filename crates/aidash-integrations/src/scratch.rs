@@ -284,12 +284,36 @@ fn inspect_space(
 	Ok(Volume::Lost(copies))
 }
 
+/// The checkpoints that recovery can still use: the new one, which may never be committed, the
+/// committed one and what that falls back to. A Run saves with each step, so what came before has to
+/// go. `None` if the committed manifest is not here to tell.
+type Kept = Option<Vec<Uuid>>;
+
+/// Remove the local archives and manifests of all other checkpoints.
+fn forget_older(root: &Path, kept: &[Uuid]) -> io::Result<()> {
+	for directory in ["archives", "manifests"] {
+		for entry in fs::read_dir(root.join(directory))? {
+			let entry = entry?;
+			let name = entry.file_name();
+			if kept.iter().any(|id| *name == *id.to_string()) {
+				continue;
+			}
+			if entry.file_type()?.is_dir() {
+				fs::remove_dir_all(entry.path())?;
+			} else {
+				fs::remove_file(entry.path())?;
+			}
+		}
+	}
+	Ok(())
+}
+
 fn checkpoint_space(
 	root: &Path,
 	auth: RunAuthority,
 	access: Access,
 	through_step: u64,
-) -> io::Result<Manifest> {
+) -> io::Result<(Manifest, Kept)> {
 	if current(root, auth)? != Some(auth.generation) {
 		return Err(io::Error::other("Scratch volume unavailable"));
 	}
@@ -299,6 +323,24 @@ fn checkpoint_space(
 	fs::create_dir_all(root.join("archives"))?;
 	fs::create_dir(&destination)?;
 	let sha256 = tree::measure(&volume, Some(&destination))?;
+	let committed = match access.committed.map(|id| manifest(root, id)).transpose() {
+		Ok(committed) => committed,
+		Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+		Err(error) => return Err(error),
+	};
+	let before = committed.as_ref().and_then(|record| record.previous);
+	// Most steps change no file. A copy of the same files is no way back from a damaged one, so
+	// fall back to the last one that differs.
+	let is_unchanged = committed
+		.as_ref()
+		.is_some_and(|record| record.checkpoint.sha256 == sha256);
+	let previous = before.filter(|_| is_unchanged).or(access.committed);
+	let kept: Kept = (committed.is_some() || access.committed.is_none()).then(|| {
+		[Some(id), access.committed, before]
+			.into_iter()
+			.flatten()
+			.collect()
+	});
 	let manifest = Manifest {
 		checkpoint: ScratchCheckpoint {
 			id,
@@ -308,11 +350,14 @@ fn checkpoint_space(
 			sha256,
 			saved_at: access.now,
 		},
-		previous: access.committed,
+		previous,
 	};
 	fs::create_dir_all(root.join("manifests"))?;
 	fs::write(manifest_path(root, id), serde_json::to_vec(&manifest)?)?;
-	Ok(manifest)
+	if let Some(kept) = &kept {
+		forget_older(root, kept)?;
+	}
+	Ok((manifest, kept))
 }
 
 fn purge_space(root: &Path, lock: File) -> io::Result<()> {
@@ -393,8 +438,10 @@ impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 		let upload = self.blobs.is_some();
 		let (saved, package) = self
 			.fenced(outside, auth, move |root, access| {
-				let manifest = checkpoint_space(root, auth, access, through_step)?;
-				let package = upload.then(|| Package::of(root, &manifest)).transpose()?;
+				let (manifest, kept) = checkpoint_space(root, auth, access, through_step)?;
+				let package = upload
+					.then(|| Package::of(root, &manifest, kept))
+					.transpose()?;
 				let ScratchCheckpoint { id, sha256, .. } = manifest.checkpoint;
 				Ok((Archive { id, sha256 }, package))
 			})

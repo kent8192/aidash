@@ -2,7 +2,7 @@
 //! Workspace transaction. Only the current lease can commit a mounted copy.
 use crate::agent::Progress;
 use aidash_application::{Error, OutsideTx, Result, ports::WorkspaceRepository};
-use aidash_domain::{RunAuthority, ScratchCheckpoint, ScratchSpace, TaskId, WorkspaceId};
+use aidash_domain::{RunAuthority, RunId, ScratchCheckpoint, ScratchSpace, TaskId, WorkspaceId};
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -13,6 +13,7 @@ pub enum Volume {
 	Lost(Vec<(ScratchCheckpoint, String)>),
 }
 
+#[derive(Clone)]
 pub struct Archive {
 	pub id: Uuid,
 	pub sha256: String,
@@ -42,14 +43,15 @@ pub trait ScratchStorage: Send + Sync {
 	async fn purge(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<()>;
 }
 
+/// Returns whether the committed copy is known to go through the last step.
 pub(crate) async fn restore(
 	outside: &mut OutsideTx,
 	repo: &impl WorkspaceRepository,
 	storage: &dyn ScratchStorage,
 	auth: RunAuthority,
-) -> Result<()> {
+) -> Result<bool> {
 	let Volume::Lost(copies) = storage.inspect(outside, auth).await? else {
-		return Ok(());
+		return Ok(false);
 	};
 	// The steps are counted in the conversation, which only a transaction has.
 	let (mut run, last_step, now) = repo
@@ -78,6 +80,7 @@ pub(crate) async fn restore(
 		return Err(Error::Conflict("duplicate checkpoint identifier".into()));
 	}
 	let restored = copy.map_or(0, |copy| copy.through_step);
+	let is_complete = !run.scratch_gap_detected;
 	repo.transact(outside, auth.workspace_id, move |state, now| {
 		state.admit(auth, now)?;
 		let mut progress = Progress::load(state, auth)?;
@@ -95,7 +98,29 @@ pub(crate) async fn restore(
 		Ok(())
 	})
 	.await?;
-	storage.mount(outside, auth, copy).await
+	storage.mount(outside, auth, copy).await?;
+	Ok(is_complete)
+}
+
+/// Purge what one ended Run leaves. A Task can have hundreds of ended Runs, so a Run that ends must
+/// not go through all of them again: [`reclaim`] does once, when the Task has ended.
+pub(crate) async fn reclaim_run(
+	outside: &mut OutsideTx,
+	repo: &impl WorkspaceRepository,
+	storage: &dyn ScratchStorage,
+	workspace: WorkspaceId,
+	task: TaskId,
+	run: RunId,
+) -> Result<()> {
+	let space = repo
+		.read_workspace(outside, workspace, move |state, _| {
+			Ok(state.task(task)?.run(run)?.scratch_to_delete())
+		})
+		.await?;
+	match space {
+		Some(space) => storage.purge(outside, space).await,
+		None => Ok(()),
+	}
 }
 
 /// A terminal Run can no longer mount anything. Retry this after an interrupted

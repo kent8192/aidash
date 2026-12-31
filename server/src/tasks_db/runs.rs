@@ -14,7 +14,7 @@ use aidash_domain::{
 use reinhardt::{
 	db::{
 		backends::TransactionExecutor,
-		orm::{Model, execution::convert_values},
+		orm::{FieldAssignment, Model, QuerySet, execution::convert_values},
 	},
 	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
@@ -296,6 +296,7 @@ fn grant_row(grant: &EgressGrant) -> EgressGrants {
 	}
 }
 
+/// Whether [`Context::from_task`] gives the same for both, past claims aside.
 fn same_context(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
 	prev.contexts.is_same(&s.contexts, id)
 		&& prev.inboxes.get(&id).and_then(|i| i.board_seen)
@@ -303,14 +304,83 @@ fn same_context(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
 		&& prev.retry_waits.get(&id) == s.retry_waits.get(&id)
 		&& prev.operation_waits.get(&id) == s.operation_waits.get(&id)
 		&& prev.wait_inputs.get(&id) == s.wait_inputs.get(&id)
-		&& prev.wait_keys.get(&id) == s.wait_keys.get(&id)
-		&& prev.released_waits.contains(&id) == s.released_waits.contains(&id)
 		&& ((prev.runs.keys().next() != Some(&id) && s.runs.keys().next() != Some(&id))
 			|| (prev.runs.keys().next() == s.runs.keys().next()
 				&& prev.dreaming_pending == s.dreaming_pending
 				&& prev.agents == s.agents
 				&& prev.available == s.available
 				&& prev.duty_input == s.duty_input))
+}
+
+/// The same for what the other columns take from the Task beside the Run itself.
+fn same_wait(prev: &TaskState, s: &TaskState, id: RunId) -> bool {
+	prev.wait_keys.get(&id) == s.wait_keys.get(&id)
+		&& prev.released_waits.contains(&id) == s.released_waits.contains(&id)
+}
+
+/// Every column but `context_state` and those that find the row. A new column has to be named here.
+fn beside_context(row: &TaskRuns) -> [FieldAssignment; 18] {
+	let TaskRuns {
+		id: _,
+		workspace_id: _,
+		task_id,
+		role_kind,
+		agent_id,
+		agent_version,
+		is_task_local_specialist,
+		phase,
+		phase_changed_at,
+		wait_reason,
+		wait_key,
+		execution_generation,
+		lease_holder_worker_id,
+		lease_expires_at,
+		last_progress_at,
+		stall_warned_at,
+		scratch_checkpoint_id,
+		scratch_gap_detected,
+		context_state: _,
+		created_at,
+		updated_at,
+	} = row;
+	[
+		TaskRuns::field_task_id().assign(*task_id),
+		TaskRuns::field_role_kind().assign(role_kind.clone()),
+		TaskRuns::field_agent_id().assign(agent_id.clone()),
+		TaskRuns::field_agent_version().assign(agent_version.clone()),
+		TaskRuns::field_is_task_local_specialist().assign(*is_task_local_specialist),
+		TaskRuns::field_phase().assign(phase.clone()),
+		TaskRuns::field_phase_changed_at().assign(*phase_changed_at),
+		TaskRuns::field_wait_reason().assign(wait_reason.clone()),
+		TaskRuns::field_wait_key().assign(wait_key.clone()),
+		TaskRuns::field_execution_generation().assign(*execution_generation),
+		TaskRuns::field_lease_holder_worker_id().assign(lease_holder_worker_id.clone()),
+		TaskRuns::field_lease_expires_at().assign(*lease_expires_at),
+		TaskRuns::field_last_progress_at().assign(*last_progress_at),
+		TaskRuns::field_stall_warned_at().assign(*stall_warned_at),
+		TaskRuns::field_scratch_checkpoint_id().assign(*scratch_checkpoint_id),
+		TaskRuns::field_scratch_gap_detected().assign(*scratch_gap_detected),
+		TaskRuns::field_created_at().assign(*created_at),
+		TaskRuns::field_updated_at().assign(*updated_at),
+	]
+}
+
+fn row_of(row: &TaskRuns) -> QuerySet<TaskRuns> {
+	TaskRuns::objects()
+		.filter(TaskRuns::field_workspace_id().eq(row.workspace_id))
+		.filter(TaskRuns::field_id().eq(row.id))
+}
+
+/// Save a Run whose `context_state` did not change. That can be megabytes, and a heartbeat comes
+/// every few seconds.
+async fn put_beside_context(tx: &mut Tx, row: &TaskRuns) -> Result<()> {
+	let changed = row_of(row)
+		.update_fields_with_conn(tx, beside_context(row))
+		.await?;
+	if changed != 1 {
+		return Err(inconsistent());
+	}
+	Ok(())
 }
 
 pub(super) async fn save(
@@ -331,11 +401,10 @@ pub(super) async fn save(
 	}
 	for (&id, run) in &s.runs {
 		let prior = old.and_then(|p| p.runs.get(&id));
-		if let Some(prev) = old
-			&& prior == Some(run)
-			&& same_context(prev, s, id)
-			&& superseded.iter().all(|claim| claim.holder_run_id != id)
-		{
+		let keeps_context = prior.is_some()
+			&& old.is_some_and(|prev| same_context(prev, s, id))
+			&& superseded.iter().all(|claim| claim.holder_run_id != id);
+		if keeps_context && prior == Some(run) && old.is_some_and(|prev| same_wait(prev, s, id)) {
 			continue;
 		}
 		let (created_at, phase_at) = metadata.run_times.get(&id).copied().unwrap_or((now, now));
@@ -362,16 +431,23 @@ pub(super) async fn save(
 			stall_warned_at: run.stall_warned_at,
 			scratch_checkpoint_id: run.scratch_checkpoint_id,
 			scratch_gap_detected: run.scratch_gap_detected,
-			context_state: to_value(Context::from_task(
-				s,
-				id,
-				metadata.past_claims.get(&id).cloned().unwrap_or_default(),
-			))?,
+			// Left as it is in the database then, and not written from here.
+			context_state: if keeps_context {
+				Value::Null
+			} else {
+				to_value(Context::from_task(
+					s,
+					id,
+					metadata.past_claims.get(&id).cloned().unwrap_or_default(),
+				))?
+			},
 			created_at,
 			updated_at: now,
 		};
 		if prior.is_none() {
 			row.add(tx).await?;
+		} else if keeps_context {
+			put_beside_context(tx, &row).await?;
 		} else {
 			row.put(tx).await?;
 		}
@@ -456,4 +532,81 @@ pub(super) async fn save(
 		}
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_application::test_support::participants;
+	use aidash_domain::RunAuthority;
+
+	/// Whether a change to a Run writes its `context_state` again.
+	fn writes_context(change: impl FnOnce(&mut WorkspaceState, RunAuthority, Time)) -> bool {
+		let now = Utc::now();
+		let (mut state, leased) = participants(2, now);
+		let auth = leased[0];
+		let context = json!({CONVERSATION: {"steps": 1}});
+		let task = state.task_mut(auth.task_id).unwrap();
+		task.contexts.insert(auth.run_id, context);
+		let before = state.tasks[&auth.task_id].clone();
+		change(&mut state, auth, now);
+		!same_context(&before, &state.tasks[&auth.task_id], auth.run_id)
+	}
+
+	#[test]
+	fn a_heartbeat_leaves_the_conversation_alone_and_a_new_step_does_not() {
+		assert!(!writes_context(|state, auth, now| {
+			let lease = chrono::Duration::minutes(5);
+			state.heartbeat(auth, lease, now).unwrap();
+			let run = &state.tasks[&auth.task_id].runs[&auth.run_id];
+			assert_eq!(run.lease_expires_at, Some(now + lease));
+		}));
+		assert!(writes_context(|state, auth, _| {
+			let task = state.task_mut(auth.task_id).unwrap();
+			task.contexts.get_mut(&auth.run_id).unwrap()[CONVERSATION]["steps"] = json!(2);
+		}));
+		assert!(writes_context(|state, auth, now| {
+			let delay = chrono::Duration::seconds(30);
+			state.wait_model_retry(auth, delay, now).unwrap();
+		}));
+	}
+
+	#[test]
+	fn the_narrow_update_names_every_column_but_the_context_and_the_keys() {
+		let now = Utc::now();
+		let row = TaskRuns {
+			id: Uuid::new_v4(),
+			workspace_id: Uuid::new_v4(),
+			task_id: Uuid::new_v4(),
+			role_kind: "participant".into(),
+			agent_id: "reader".into(),
+			agent_version: "1".into(),
+			is_task_local_specialist: false,
+			phase: "running".into(),
+			phase_changed_at: now,
+			wait_reason: None,
+			wait_key: None,
+			execution_generation: 2,
+			lease_holder_worker_id: Some("worker".into()),
+			lease_expires_at: Some(now),
+			last_progress_at: now,
+			stall_warned_at: None,
+			scratch_checkpoint_id: None,
+			scratch_gap_detected: false,
+			context_state: Value::Null,
+			created_at: now,
+			updated_at: now,
+		};
+		let (sql, _) = row_of(&row)
+			.update_fields_sql(beside_context(&row))
+			.unwrap();
+		let (set, found_by) = sql.split_once(" WHERE ").expect("an update of one row");
+		for field in TaskRuns::field_metadata() {
+			let column = format!("\"{}\"", field.db_column_name());
+			let is_key = ["\"id\"", "\"workspace_id\""].contains(&column.as_str());
+			let is_left = is_key || column == "\"context_state\"";
+			assert_eq!(set.contains(&column), !is_left, "{column} in {sql}");
+			assert_eq!(found_by.contains(&column), is_key, "{column} in {sql}");
+		}
+	}
 }

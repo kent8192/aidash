@@ -2,7 +2,7 @@
 //! Worker Pod that never held its files. The Run's private state names every
 //! object before its upload starts: from there a fresh Pod finds the committed
 //! checkpoint, and a purge finds all of them, even one whose upload died.
-use super::{Manifest, RunScratch, archive, denied, disk, manifest_path, tree};
+use super::{Kept, Manifest, RunScratch, archive, denied, disk, manifest_path, tree};
 use aidash_application::{
 	Error, OutsideTx, Result,
 	coordination::WorkspaceState,
@@ -106,10 +106,11 @@ pub(super) struct Package {
 	stored: Stored,
 	manifest: Vec<u8>,
 	archive: File,
+	kept: Kept,
 }
 
 impl Package {
-	pub(super) fn of(root: &Path, manifest: &Manifest) -> io::Result<Self> {
+	pub(super) fn of(root: &Path, manifest: &Manifest, kept: Kept) -> io::Result<Self> {
 		let checkpoint = manifest.checkpoint.clone();
 		let generation = ((Uuid::new_v4().as_u128() >> 65) as i64).max(2);
 		let mut packed = BufWriter::new(spool(root)?);
@@ -128,6 +129,7 @@ impl Package {
 			stored,
 			manifest: bytes,
 			archive: packed,
+			kept,
 		})
 	}
 }
@@ -243,7 +245,15 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 			stored,
 			manifest,
 			archive,
+			kept,
 		} = package;
+		let gone = match kept {
+			Some(kept) => {
+				self.delete_older(outside, auth, space, blobs, &kept)
+					.await?
+			}
+			None => Vec::new(),
+		};
 		let mut entry = stored.clone();
 		let unchanged = self
 			.repository
@@ -257,6 +267,9 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 				let unchanged = last.is_some();
 				if let Some(last) = last {
 					entry.archive = last.archive.clone();
+				}
+				for id in &gone {
+					catalogue.remove(id);
 				}
 				catalogue.insert(id, entry);
 				save(state, space, &catalogue)?;
@@ -281,6 +294,58 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 			return Err(denied());
 		}
 		Ok(())
+	}
+
+	/// Delete the objects of the checkpoints that recovery cannot use any more, and return which. The
+	/// catalogue names them until the caller has saved it without them, so none is lost track of. A
+	/// failure to delete does not stop the new checkpoint.
+	async fn delete_older(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		space: ScratchSpace,
+		blobs: &dyn BlobStore,
+		kept: &[Uuid],
+	) -> Result<Vec<Uuid>> {
+		// Read under this lease: a later one can only add checkpoints after that.
+		let catalogue = self
+			.repository
+			.read_workspace(outside, space.workspace_id, move |state, now| {
+				state.admit(auth, now)?;
+				catalogue(state, space)
+			})
+			.await?;
+		let (kept, older): (Vec<_>, Vec<_>) =
+			catalogue.into_iter().partition(|(id, _)| kept.contains(id));
+		let mut gone = Vec::with_capacity(older.len());
+		for (id, stored) in older {
+			// Checkpoints of the same files share one archive.
+			let is_shared = kept
+				.iter()
+				.any(|(_, other)| other.archive == stored.archive);
+			let objects = [
+				Some(&stored.manifest),
+				(!is_shared).then_some(&stored.archive),
+			];
+			let mut deleted = Ok(());
+			for object in objects.into_iter().flatten() {
+				let (digest, generation) = object.key()?;
+				deleted = blobs
+					.delete_generation(outside, space.workspace_id, digest, generation)
+					.await;
+				if deleted.is_err() {
+					break;
+				}
+			}
+			match deleted {
+				Ok(()) => gone.push(id),
+				// It stays in the catalogue, so the next checkpoint or the purge tries again.
+				Err(error) => {
+					tracing::warn!(checkpoint = %id, %error, "an old Scratch checkpoint is still stored");
+				}
+			}
+		}
+		Ok(gone)
 	}
 
 	/// Copy the committed checkpoint to the local disk, or the newest one
