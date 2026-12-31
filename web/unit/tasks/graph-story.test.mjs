@@ -121,6 +121,69 @@ test("a call whose end got lost is over when the next one starts", () => {
   ]);
 });
 
+test("calls that overlap each keep their own end and use", () => {
+  const call = (attempt_id) => ({ payload: { attempt_id } });
+  const rows = [
+    row("dispatch_started", -30, call("a")),
+    row("dispatch_started", -29, call("b")),
+    done("dispatch_finished", -28, { ...call("a"), input_tokens: 100 }),
+    // Its start got lost.
+    done("dispatch_finished", -27, { ...call("c"), input_tokens: 300 }),
+    done("dispatch_finished", -26, { ...call("b"), input_tokens: 200 }),
+  ];
+  const seen = (log) =>
+    readActivity(log, null).turns.map(({ from, until, input }) => [
+      from,
+      until,
+      input,
+    ]);
+  assert.deepEqual(seen(rows), [
+    [at(-30), at(-28), 100],
+    [at(-29), at(-26), 200],
+    [at(-27), at(-27), 300],
+  ]);
+  assert.deepEqual(seen(rows.slice(0, 3)), [
+    [at(-30), at(-28), 100],
+    [at(-29), null, null],
+  ]);
+});
+
+test("a bill that comes late belongs to the call that it names", () => {
+  const call = (attempt_id) => ({ payload: { attempt_id } });
+  const { turns, steps } = readActivity(
+    [
+      row("dispatch_started", -30, call("a")),
+      done("dispatch_finished", -28, { ...call("a"), status: "unknown" }),
+      row("dispatch_started", -27, call("b")),
+      done("dispatch_finished", -25, {
+        ...call("a"),
+        started_at: minutes(-30),
+        status: "completed",
+        input_tokens: 100,
+        cost_nanocredits: 5,
+      }),
+      done("dispatch_finished", -24, { ...call("b"), input_tokens: 200 }),
+    ],
+    null,
+  );
+  assert.deepEqual(
+    turns.map(({ from, until, status, input, cost }) => [
+      from,
+      until,
+      status,
+      input,
+      cost,
+    ]),
+    [
+      // The call itself was over when nobody waited for it any more.
+      [at(-30), at(-28), "completed", 100, 5],
+      [at(-27), at(-24), "succeeded", 200, null],
+    ],
+  );
+  const { calls, input, cost } = usedAt(tallyOf(turns, steps), at(0));
+  assert.deepEqual([calls, input, cost], [2, 300, 5]);
+});
+
 test("a status is free text, and only its sense counts", () => {
   const refused = (status) =>
     readActivity([done("dispatch_finished", -1, { status })], null).turns[0]

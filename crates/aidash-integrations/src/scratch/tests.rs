@@ -1,6 +1,6 @@
 use super::*;
 use aidash_application::{
-	ports::blob_store::memory::MemoryBlobStore,
+	ports::blob_store::{FencedBlobs, memory::MemoryBlobStore},
 	test_support::{MemoryRepository, participants},
 };
 use aidash_domain::task::Leave;
@@ -106,7 +106,7 @@ async fn recovery_follows_only_verified_commits_of_the_same_run_and_rechecks_on_
 }
 
 #[tokio::test]
-async fn takeover_preserves_live_work_but_fences_the_old_mount_and_worker() {
+async fn takeover_discards_uncommitted_work_and_fences_the_old_mount_and_worker() {
 	let root = tempfile::tempdir().unwrap();
 	let now = Utc::now();
 	let (state, leases) = participants(1, now);
@@ -117,7 +117,7 @@ async fn takeover_preserves_live_work_but_fences_the_old_mount_and_worker() {
 		async |outside| {
 			store.mount(outside, first, None).await.unwrap();
 			let live = store.volume(outside, first).await.unwrap();
-			fs::write(live.join("work"), "survived").unwrap();
+			fs::write(live.join("work"), "never saved").unwrap();
 			store.repository.set_time(now + chrono::Duration::hours(2));
 			let next = store
 				.repository
@@ -134,6 +134,8 @@ async fn takeover_preserves_live_work_but_fences_the_old_mount_and_worker() {
 				.unwrap();
 			assert!(store.checkpoint(outside, first, 1).await.is_err());
 			assert!(store.volume(outside, first).await.is_err());
+			assert!(lost(outside, &store, next).await.is_empty());
+			store.mount(outside, next, None).await.unwrap();
 			assert!(matches!(
 				store.inspect(outside, next).await.unwrap(),
 				Volume::Present
@@ -141,10 +143,7 @@ async fn takeover_preserves_live_work_but_fences_the_old_mount_and_worker() {
 			let recovered = store.volume(outside, next).await.unwrap();
 			assert_ne!(live, recovered);
 			assert!(!live.exists());
-			assert_eq!(
-				fs::read_to_string(recovered.join("work")).unwrap(),
-				"survived"
-			);
+			assert!(!recovered.join("work").exists());
 		},
 	))
 	.await;
@@ -279,20 +278,15 @@ async fn an_older_volume_on_a_returning_pod_does_not_hide_work_done_on_another()
 		pod_a.mount(outside, first, None).await.unwrap();
 		let live = pod_a.volume(outside, first).await.unwrap();
 		fs::write(live.join("work"), "saved on A").unwrap();
-		commit(outside, &pod_a, first, 1).await;
-		fs::write(live.join("work"), "not saved on A").unwrap();
+		let on_a = commit(outside, &pod_a, first, 1).await;
 
-		// The same Pod takes the very next lease: its volume is the latest.
+		// The same Pod takes the very next lease.
 		let second = next_lease(outside, &repository, first).await;
-		assert!(matches!(
-			pod_a.inspect(outside, second).await.unwrap(),
-			Volume::Present
-		));
+		assert_eq!(lost(outside, &pod_a, second).await[0].0, on_a);
+		pod_a.mount(outside, second, Some(&on_a)).await.unwrap();
 		let live = pod_a.volume(outside, second).await.unwrap();
-		assert_eq!(
-			fs::read_to_string(live.join("work")).unwrap(),
-			"not saved on A"
-		);
+		assert_eq!(fs::read_to_string(live.join("work")).unwrap(), "saved on A");
+		fs::write(live.join("work"), "saved on A again").unwrap();
 		commit(outside, &pod_a, second, 2).await;
 
 		let third = next_lease(outside, &repository, second).await;
@@ -453,4 +447,138 @@ fn an_archive_cannot_write_outside_its_directory() {
 	}
 	assert_eq!(fs::read_dir(&inside).unwrap().count(), 0);
 	assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+/// What the harness does with the copies that a new lease finds.
+async fn recover(
+	outside: &mut OutsideTx,
+	storage: &RunScratch<MemoryRepository>,
+	auth: RunAuthority,
+	last_step: u64,
+) -> Option<ScratchCheckpoint> {
+	let copies = lost(outside, storage, auth).await;
+	let found = copies.clone();
+	let selected = storage
+		.repository
+		.transact(outside, auth.workspace_id, move |state, now| {
+			let run = state
+				.task_mut(auth.task_id)?
+				.runs
+				.get_mut(&auth.run_id)
+				.unwrap();
+			let copies = copies.iter().map(|(copy, digest)| (copy, digest.as_str()));
+			Ok(run.restore_scratch(&auth, last_step, copies, now)?)
+		})
+		.await
+		.unwrap();
+	let copy = found
+		.into_iter()
+		.map(|(copy, _)| copy)
+		.find(|copy| Some(copy.id) == selected);
+	storage.mount(outside, auth, copy.as_ref()).await.unwrap();
+	copy
+}
+
+/// Regression: a Worker died after a patch reached the disk and before its receipt was saved. The
+/// next lease on the same disk patched the patched file again.
+#[tokio::test]
+async fn a_tool_write_without_its_checkpoint_is_rolled_back_on_the_same_disk() {
+	for is_shared in [false, true] {
+		let disk = tempfile::tempdir().unwrap();
+		let (state, leases) = participants(1, Utc::now());
+		let repository = Arc::new(MemoryRepository::new(state));
+		let blobs = Arc::new(MemoryBlobStore::default());
+		let store = if is_shared {
+			pod(&repository, &blobs, &disk)
+		} else {
+			RunScratch::new(repository.clone(), disk.path())
+		};
+		OutsideTx::test_root(async |outside| {
+			let patch = |live: &Path| {
+				let text = fs::read_to_string(live.join("work")).unwrap();
+				fs::write(live.join("work"), text.replace("foo", "foo-bar")).unwrap();
+			};
+			let first = leases[0];
+			store.mount(outside, first, None).await.unwrap();
+			let live = store.volume(outside, first).await.unwrap();
+			fs::write(live.join("work"), "foo").unwrap();
+			let committed = commit(outside, &store, first, 1).await;
+			patch(&live);
+
+			let second = next_lease(outside, &repository, first).await;
+			assert_eq!(recover(outside, &store, second, 1).await, Some(committed));
+			let live = store.volume(outside, second).await.unwrap();
+			patch(&live);
+			assert_eq!(fs::read_to_string(live.join("work")).unwrap(), "foo-bar");
+		})
+		.await;
+	}
+}
+
+/// Regression: without the manifest of the newest checkpoint nothing led to the one before it, and
+/// the next checkpoint then deleted that.
+#[tokio::test]
+async fn a_checkpoint_without_its_manifest_falls_back_to_the_intact_one_before_it() {
+	for (is_shared, is_missing) in [(false, false), (false, true), (true, false), (true, true)] {
+		let (disk, fresh) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+		let (state, leases) = participants(1, Utc::now());
+		let repository = Arc::new(MemoryRepository::new(state));
+		let blobs = Arc::new(MemoryBlobStore::default());
+		let local = RunScratch::new(repository.clone(), disk.path());
+		let pod_a = pod(&repository, &blobs, &disk);
+		let pod_b = pod(&repository, &blobs, &fresh);
+		let (before, after) = if is_shared {
+			(&pod_a, &pod_b)
+		} else {
+			(&local, &local)
+		};
+		OutsideTx::test_root(async |outside| {
+			let first = leases[0];
+			let space = before.access(outside, first).await.unwrap().space;
+			before.mount(outside, first, None).await.unwrap();
+			let live = before.volume(outside, first).await.unwrap();
+			fs::write(live.join("work"), "older").unwrap();
+			let older = commit(outside, before, first, 1).await;
+			fs::write(live.join("work"), "newer").unwrap();
+			let newer = commit(outside, before, first, 2).await;
+			// The Worker died before it could commit this one.
+			fs::write(live.join("work"), "torn").unwrap();
+			before.checkpoint(outside, first, 3).await.unwrap();
+
+			let path = manifest_path(&before.directory(space), newer.id);
+			if is_shared {
+				let stored = blobs::catalogue(&repository.snapshot(), space).unwrap();
+				let [(digest, generation), _] = stored[&newer.id].keys().unwrap();
+				let place = space.workspace_id;
+				if is_missing {
+					blobs
+						.delete_generation(outside, place, digest, generation)
+						.await
+						.unwrap();
+				} else {
+					blobs.corrupt_for_test(place, digest, generation, b"{".to_vec());
+				}
+			} else if is_missing {
+				fs::remove_file(path).unwrap();
+			} else {
+				fs::write(path, "{").unwrap();
+			}
+
+			let second = next_lease(outside, &repository, first).await;
+			let restored = recover(outside, after, second, 2).await;
+			assert_eq!(restored, Some(older.clone()), "{is_shared} {is_missing}");
+			let live = after.volume(outside, second).await.unwrap();
+			assert_eq!(fs::read_to_string(live.join("work")).unwrap(), "older");
+
+			// The next checkpoint keeps what it falls back to.
+			fs::write(live.join("work"), "newest").unwrap();
+			let newest = commit(outside, after, second, 3).await;
+			let work = archive(&after.directory(space), newest.id).join("work");
+			fs::write(work, "corrupt").unwrap();
+			let third = next_lease(outside, &repository, second).await;
+			let copies = lost(outside, after, third).await;
+			assert!(copies.contains(&(older.clone(), older.sha256.clone())));
+		})
+		.await;
+	}
 }

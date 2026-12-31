@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 pub enum Volume {
-	/// The same Run's private volume survived, including any unarchived work.
+	/// The volume of this very lease is mounted. One of an earlier lease is not: its unsaved work
+	/// belongs to a step that is taken again.
 	Present,
 	/// Committed manifests and the digests measured again from archive bytes.
 	Lost(Vec<(ScratchCheckpoint, String)>),

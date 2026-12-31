@@ -25,6 +25,7 @@ use aidash_domain::{
 		usage::{ProviderCost, ReportedUsage},
 	},
 	task::Leave,
+	tool::{ArgumentRefusal, BuiltinTool},
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -123,6 +124,10 @@ impl Runtime for Environment {
 			"memory_lookup",
 			"notify",
 			"slow_tool",
+			"goal_propose",
+			"connection_request",
+			"duty_create",
+			"duty_update",
 		]
 		.into_iter()
 		.map(|name| ToolSpec {
@@ -1576,4 +1581,125 @@ async fn a_refused_renewal_cuts_the_step_at_once() {
 	let (phase, failed) = renewals(Duration::from_secs(60), lost).await;
 	assert!(matches!(phase, Err(Error::Conflict(_))));
 	assert_eq!(failed, 1);
+}
+
+fn duty(title: &str) -> Value {
+	json!({
+		"title": title, "goal": "Review new messages",
+		"trigger": {"trigger_kind": "webhook", "trigger_config": {}}
+	})
+}
+
+/// Regression: these ran in a transaction of their own, so a Worker that died before the receipt was
+/// saved posted the same Message again or created a second Duty.
+#[tokio::test]
+async fn what_changes_the_shared_state_commits_with_its_receipt() {
+	OutsideTx::test_root(async |outside| {
+		let fx = Fixture::new(10);
+		fx.runtime.model.reply(
+			vec![
+				call(
+					"goal_propose",
+					json!({"proposed_text":"Read both editions","reason":"They differ"}),
+				),
+				call(
+					"connection_request",
+					json!({
+						"name":"mail", "destinations":["example.org"], "operations":["read"],
+						"reason":"To look for replies"
+					}),
+				),
+				call("duty_create", json!({"definition":duty("Inbox")})),
+				call("duty_update", json!({"duty_id":"unknown"})),
+				call("retire", json!({})),
+			],
+			"",
+		);
+		assert_eq!(
+			fx.run(outside, fx.space).await.unwrap(),
+			Some(RunPhase::Retired)
+		);
+		assert!(fx.runtime.invoked.lock().unwrap().is_empty());
+		let state = fx.repo.snapshot();
+		assert_eq!(state.duties.duties.len(), 1);
+		let task = &state.tasks[&fx.space.task_id];
+		let posted: Vec<_> = task.messages.iter().map(|m| m.body.as_str()).collect();
+		assert_eq!(
+			posted,
+			[
+				"Goal revision proposal:\nRead both editions\n\nReason: They differ",
+				"Connection request `mail` for destinations [\"example.org\"] operations [\"read\"]: To look for replies",
+			]
+		);
+		let statuses: Vec<_> = task
+			.activities
+			.iter()
+			.filter(|row| {
+				row.label.starts_with("duty_") || row.label.ends_with("propose") || row.label.ends_with("_request")
+			})
+			.map(|row| (row.label.as_str(), row.status.as_deref()))
+			.collect();
+		assert_eq!(statuses.len(), 4);
+		assert_eq!(statuses[3], ("duty_update", Some("rejected")));
+	})
+	.await
+}
+
+#[test]
+fn a_tool_of_the_shared_state_answers_with_what_it_made_or_the_words_of_its_refusal() {
+	let now = Utc::now();
+	let (mut state, leases) = participants(1, now);
+	let auth = leases[0];
+	let ask = |state: &mut WorkspaceState, tool, arguments: Value| match coordination::carry_out(
+		state, auth, tool, &arguments, 1, now,
+	) {
+		Ok(Some(coordination::Effect::Done(data))) => data,
+		Ok(_) => panic!("{tool:?} was left to the Runtime"),
+		Err(error) => coordination::refused(error).unwrap(),
+	};
+	let proposal = json!({"proposed_text":"Read both editions","reason":"They differ"});
+	let posted = ask(&mut state, BuiltinTool::GoalPropose, proposal);
+	assert_eq!(posted, json!(state.tasks[&auth.task_id].messages[0]));
+	assert_eq!(posted["board_kind"], "question");
+
+	let made = ask(
+		&mut state,
+		BuiltinTool::DutyCreate,
+		json!({"definition":duty("Inbox")}),
+	);
+	let id = *state.duties.duties.keys().next().unwrap();
+	assert_eq!(made, json!(state.duties.duties[&id]));
+	let change = json!({"duty_id":id,"definition":duty("Replies")});
+	let revised = ask(&mut state, BuiltinTool::DutyUpdate, change.clone());
+	assert_eq!(revised, json!(state.duties.duties[&id]));
+	assert_eq!(revised["definition"]["title"], "Replies");
+
+	let owner = state.tenant.owner_identity_id;
+	let reviewed = state.duties.duties[&id].definition.clone();
+	state.enable_duty(owner, id, &reviewed, now).unwrap();
+	for (tool, arguments, words) in [
+		(
+			BuiltinTool::DutyUpdate,
+			change,
+			"only a draft Duty can be edited by an Agent",
+		),
+		(BuiltinTool::DutyUpdate, json!({}), "Invalid duty_id"),
+		(BuiltinTool::DutyCreate, json!({}), "Invalid definition"),
+		(
+			BuiltinTool::GoalPropose,
+			json!({"proposed_text":7}),
+			"Invalid proposed_text",
+		),
+		(
+			BuiltinTool::ConnectionRequest,
+			json!({"name":"mail","destinations":"all"}),
+			"Invalid destinations",
+		),
+	] {
+		let expected = AgentResult::rejected(&ArgumentRefusal::NotDecoded {
+			words: words.into(),
+		});
+		assert_eq!(ask(&mut state, tool, arguments), json!(expected));
+	}
+	assert_eq!(state.tasks[&auth.task_id].messages.len(), 1);
 }

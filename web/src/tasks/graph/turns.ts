@@ -67,6 +67,15 @@ const callOf = ({ payload }: RunActivityItem): string | null => {
   return typeof id === "string" ? id : null;
 };
 
+/** Which call of a model a row is about. Those of one Run can overlap. */
+const attemptOf = (
+  kind: Turn["kind"],
+  { payload }: RunActivityItem,
+): string | null => {
+  const id = payload?.attempt_id;
+  return kind === "call" && typeof id === "string" && id.length > 0 ? id : null;
+};
+
 /**
  * Puts together what is logged as separate rows: the start and the end of a
  * call or a turn, and a tool with the news about it.
@@ -80,15 +89,20 @@ export const readActivity = (
 ): { turns: Turn[]; steps: Step[] } => {
   const turns: Turn[] = [];
   const steps: Step[] = [];
+  /** What goes on without an id of its own, so there is only one of a kind. */
   const going = new Map<Turn["kind"], Turn>();
+  const calls = new Map<string, Turn>();
   const tools = new Map<string, Step>();
 
   const begin = (kind: Turn["kind"], row: RunActivityItem) => {
     const from = Date.parse(row.started_at);
     const until = row.finished_at === null ? null : Date.parse(row.finished_at);
-    // The next one can only start when the last one is over.
-    const last = going.get(kind);
-    if (last) last.until = from;
+    const attempt = attemptOf(kind, row);
+    if (attempt === null) {
+      // The next one can only start when the last one is over.
+      const last = going.get(kind);
+      if (last) last.until = from;
+    }
     const turn: Turn = {
       id: row.id,
       kind,
@@ -104,12 +118,25 @@ export const readActivity = (
     };
     report(turn, row);
     turns.push(turn);
-    if (until === null) going.set(kind, turn);
+    if (attempt !== null) calls.set(attempt, turn);
+    else if (until === null) going.set(kind, turn);
     else going.delete(kind);
   };
   const finish = (kind: Turn["kind"], row: RunActivityItem) => {
     const from = Date.parse(row.started_at);
     const until = Date.parse(row.finished_at ?? row.started_at);
+    const attempt = attemptOf(kind, row);
+    if (attempt !== null) {
+      const call = calls.get(attempt);
+      if (!call) {
+        begin(kind, { ...row, finished_at: new Date(until).toISOString() });
+        return;
+      }
+      // A bill can come long after the call was over.
+      call.until ??= Math.max(until, call.from);
+      report(call, row);
+      return;
+    }
     let turn = going.get(kind);
     if (!turn) {
       // Its start may name the end already, or may not be known at all.

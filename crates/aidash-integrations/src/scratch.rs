@@ -131,10 +131,9 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
 	) -> Result<(Volume, Option<Uuid>)> {
-		let shared = self.blobs.is_some();
 		self.fenced(outside, auth, move |root, access| {
 			let committed = access.committed;
-			Ok((inspect_space(root, auth, access, shared)?, committed))
+			Ok((inspect_space(root, auth, access)?, committed))
 		})
 		.await
 	}
@@ -205,6 +204,65 @@ fn manifest(root: &Path, id: Uuid) -> io::Result<Manifest> {
 	serde_json::from_slice(&bytes).map_err(Into::into)
 }
 
+/// `None` if it is missing or damaged. Another failure of the disk says nothing about the file.
+fn readable<T>(found: io::Result<T>) -> io::Result<Option<T>> {
+	match found {
+		Ok(found) => Ok(Some(found)),
+		Err(e)
+			if matches!(
+				e.kind(),
+				io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+			) =>
+		{
+			Ok(None)
+		}
+		Err(e) => Err(e),
+	}
+}
+
+/// The readable checkpoints of `space` on this disk that are not in `seen`, the newest first. One
+/// that was never committed can be among them: it goes through a step that the Run has not finished,
+/// so recovery passes over it.
+fn unlinked(
+	root: &Path,
+	space: ScratchSpace,
+	seen: &HashSet<Uuid>,
+) -> io::Result<Vec<ScratchCheckpoint>> {
+	let entries = match fs::read_dir(root.join("manifests")) {
+		Ok(entries) => entries,
+		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+		Err(e) => return Err(e),
+	};
+	let mut found = Vec::new();
+	for entry in entries {
+		let name = entry?.file_name();
+		let Some(id) = name.to_str().and_then(|name| name.parse().ok()) else {
+			continue;
+		};
+		if seen.contains(&id) {
+			continue;
+		}
+		found.extend(
+			readable(manifest(root, id))?
+				.map(|record| record.checkpoint)
+				.filter(|copy| copy.space == space && copy.id == id),
+		);
+	}
+	found.sort_by_key(|copy| {
+		std::cmp::Reverse((copy.through_step, copy.execution_generation, copy.saved_at))
+	});
+	Ok(found)
+}
+
+/// The checkpoint with the digest that its archive has now. `None` if that cannot be read.
+fn measured(
+	root: &Path,
+	copy: ScratchCheckpoint,
+) -> io::Result<Option<(ScratchCheckpoint, String)>> {
+	let digest = readable(tree::measure(&archive(root, copy.id), None))?;
+	Ok(digest.map(|digest| (copy, digest)))
+}
+
 fn archive(root: &Path, id: Uuid) -> PathBuf {
 	root.join("archives").join(id.to_string())
 }
@@ -221,26 +279,16 @@ fn open_lock(path: &Path) -> io::Result<File> {
 	Ok(lock)
 }
 
-fn inspect_space(
-	root: &Path,
-	auth: RunAuthority,
-	access: Access,
-	shared: bool,
-) -> io::Result<Volume> {
+fn inspect_space(root: &Path, auth: RunAuthority, access: Access) -> io::Result<Volume> {
 	if let Some(generation) = current(root, auth)? {
 		if generation == auth.generation {
 			return Ok(Volume::Present);
 		}
-		let volume = live(root, generation);
-		// Of several Pods, only the one with the previous lease has the latest
-		// files. An older volume would hide the work done elsewhere since.
-		if !shared || generation.get() + 1 == auth.generation.get() {
-			install(root, auth, Some(&volume), None)?;
-			fs::remove_dir_all(volume)?;
-			return Ok(Volume::Present);
-		}
+		// An earlier lease saved its files with each step. What else is here can come from a step
+		// without a receipt, which is taken again and must not find its own traces. A step whose
+		// files could not be saved shows as a gap.
 		fs::remove_file(root.join("current"))?;
-		fs::remove_dir_all(volume)?;
+		fs::remove_dir_all(live(root, generation))?;
 	}
 	let mut copies = Vec::new();
 	let mut next = access.committed;
@@ -249,37 +297,17 @@ fn inspect_space(
 		if !seen.insert(id) {
 			break;
 		}
-		let record = match manifest(root, id) {
-			Ok(record) => record,
-			Err(e)
-				if matches!(
-					e.kind(),
-					io::ErrorKind::NotFound
-						| io::ErrorKind::InvalidData
-						| io::ErrorKind::UnexpectedEof
-				) =>
-			{
-				break;
+		let record = readable(manifest(root, id))?
+			.filter(|record| record.checkpoint.space == access.space && record.checkpoint.id == id);
+		let Some(record) = record else {
+			// Nothing here tells any more what came before it.
+			for copy in unlinked(root, access.space, &seen)? {
+				copies.extend(measured(root, copy)?);
 			}
-			Err(e) => return Err(e),
-		};
-		let copy = record.checkpoint;
-		if copy.space != access.space || copy.id != id {
 			break;
-		}
+		};
 		next = record.previous;
-		match tree::measure(&archive(root, id), None) {
-			Ok(digest) => copies.push((copy, digest)),
-			Err(e)
-				if matches!(
-					e.kind(),
-					io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-				) =>
-			{
-				continue;
-			}
-			Err(e) => return Err(e),
-		}
+		copies.extend(measured(root, record.checkpoint)?);
 	}
 	Ok(Volume::Lost(copies))
 }
@@ -323,10 +351,9 @@ fn checkpoint_space(
 	fs::create_dir_all(root.join("archives"))?;
 	fs::create_dir(&destination)?;
 	let sha256 = tree::measure(&volume, Some(&destination))?;
-	let committed = match access.committed.map(|id| manifest(root, id)).transpose() {
-		Ok(committed) => committed,
-		Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-		Err(error) => return Err(error),
+	let committed = match access.committed {
+		Some(id) => readable(manifest(root, id))?,
+		None => None,
 	};
 	let before = committed.as_ref().and_then(|record| record.previous);
 	// Most steps change no file. A copy of the same files is no way back from a damaged one, so

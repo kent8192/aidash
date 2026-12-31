@@ -1407,3 +1407,26 @@ async fn the_gateway_serves_only_the_open_turn_of_a_connection_that_still_permit
 	})
 	.await;
 }
+
+/// Regression: a proposal was posted in a transaction before the one that kept its receipt.
+#[tokio::test]
+async fn a_goal_proposal_is_posted_together_with_its_receipt() {
+	let fx = Fixture::new(vec![Ok(vec![
+		Do(
+			"goal_propose",
+			json!({"proposed_text":"Read both editions","reason":"They differ"}),
+		),
+		Again,
+		Do("retire", json!({})),
+		says(""),
+	])]);
+	OutsideTx::test_root(async |outside| {
+		assert_eq!(fx.work(outside).await, RunPhase::Retired);
+		assert!(fx.pod.invoked.lock().unwrap().is_empty());
+		let messages = fx.task().messages;
+		assert_eq!(messages.len(), 1);
+		assert_eq!(fx.answer(0).result["data"], json!(messages[0]));
+		assert_eq!(fx.answer(0), fx.answer(1));
+	})
+	.await;
+}

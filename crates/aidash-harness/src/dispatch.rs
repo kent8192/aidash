@@ -76,6 +76,12 @@ pub(crate) fn settle(
 	let mut payload = payload(attempt);
 	let mut usage = ActivityUsage::default();
 	let status = outcome.as_str();
+	// A bill can come after the lease has run out, and its use counts all the same.
+	let is_news = match before.state {
+		ReservationState::Dispatched => true,
+		ReservationState::Unknown => matches!(outcome, UsageOutcome::Completed(_)),
+		_ => false,
+	};
 	match outcome {
 		UsageOutcome::Rejected { .. } => {
 			state.release_unsent(attempt, now)?;
@@ -101,7 +107,7 @@ pub(crate) fn settle(
 			usage.cost_nanocredits = state.reservations[&attempt].actual_nanocredits;
 		}
 	}
-	if before.state != ReservationState::Dispatched {
+	if !is_news {
 		return Ok(());
 	}
 	state.record_activity(
@@ -136,7 +142,7 @@ mod tests {
 	use aidash_application::test_support::participants;
 	use aidash_domain::{
 		budgets::{Payment, Purpose},
-		provider::usage::{ProviderIdentity, ReportedUsage},
+		provider::usage::{ProviderCost, ProviderIdentity, ReportedUsage},
 	};
 
 	/// Regression: one model was counted as "GPT-6.1 Terra" when a call began and as
@@ -185,5 +191,68 @@ mod tests {
 		assert_eq!(rows[1].payload["attempt_id"], json!(attempt));
 		assert_eq!(rows[1].payload["reported_model"], "gpt-6.1-terra");
 		assert_eq!(rows[1].input_tokens, Some(900));
+	}
+
+	/// Regression: a bill that came after the lease had run out was paid, but Graph View never
+	/// showed it.
+	#[test]
+	fn a_late_bill_of_an_unknown_call_is_recorded_once() {
+		for is_told_unknown in [false, true] {
+			let now = Utc::now();
+			let (mut state, runs) = participants(1, now);
+			let auth = runs[0];
+			let attempt = AttemptId::from(uuid::Uuid::new_v4());
+			let reservation = NewReservation {
+				attempt_id: attempt,
+				tenant_id: state.tenant.id,
+				authority: auth,
+				purpose: Purpose::Participant,
+				request_digest: "b".repeat(64),
+				payment: Payment::Included,
+			};
+			let route = InferenceRoute {
+				model: "reader".into(),
+				connection_id: None,
+			};
+			begin(&mut state, reservation, route, now).unwrap();
+			if is_told_unknown {
+				settle(&mut state, attempt, UsageOutcome::Unknown, now).unwrap();
+			} else {
+				state.mark_unknown(attempt).unwrap();
+			}
+			settle(&mut state, attempt, UsageOutcome::Unknown, now).unwrap();
+			let report = ReportedUsage {
+				input_tokens: Some(900),
+				output_tokens: Some(5),
+				cost: Some(ProviderCost {
+					nanocredits: 40,
+					upstream_nanocredits: None,
+				}),
+				..Default::default()
+			};
+			for _ in 0..2 {
+				let outcome = UsageOutcome::Completed(report.clone());
+				settle(&mut state, attempt, outcome, now).unwrap();
+			}
+
+			let finished: Vec<_> = state.tasks[&auth.task_id]
+				.activities
+				.iter()
+				.filter(|row| row.activity_kind == RunActivityKind::DispatchFinished)
+				.collect();
+			let statuses: Vec<_> = finished.iter().map(|row| row.status.as_deref()).collect();
+			let expected = [Some("unknown"), Some("completed")];
+			assert_eq!(statuses, expected[usize::from(!is_told_unknown)..]);
+			let bill = finished.last().unwrap();
+			assert_eq!(bill.payload["attempt_id"], json!(attempt));
+			assert_eq!(
+				(bill.input_tokens, bill.output_tokens, bill.cost_nanocredits),
+				(
+					Some(900),
+					Some(5),
+					state.reservations[&attempt].actual_nanocredits
+				)
+			);
+		}
 	}
 }

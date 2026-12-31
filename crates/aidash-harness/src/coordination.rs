@@ -10,7 +10,9 @@ use aidash_domain::{
 	AgentEngine, ArtifactVersionRef, CandidateId, RunAuthority, RunPhase, WaitReason,
 	agent_result::AgentResult,
 	candidate::{CandidateRefusal, Submission, Submitted},
+	duties::Definition as DutyDefinition,
 	external_operations::ClaimHold,
+	identity::Principal,
 	ids::{DutyId, GoalRevision, MessageId, OperationId},
 	judgment::Verdict,
 	memory::lookup::Lookup,
@@ -197,6 +199,23 @@ fn decode<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T> {
 	})
 }
 
+/// One argument of a tool that ignores the ones it does not know.
+fn field<T: serde::de::DeserializeOwned>(args: &Value, name: &str) -> Result<T> {
+	serde_json::from_value(args[name].clone())
+		.map_err(|_| Error::Invalid(format!("Invalid {name}")))
+}
+
+/// Post what a person has to decide on.
+fn ask(
+	state: &mut WorkspaceState,
+	auth: RunAuthority,
+	body: String,
+	now: DateTime<Utc>,
+) -> Result<Value> {
+	let posted = state.post_run(auth, message(BoardEntryKind::Question, body), now)?;
+	Ok(serde_json::to_value(posted)?)
+}
+
 fn message(kind: BoardEntryKind, body: String) -> NewMessage {
 	NewMessage {
 		id: Uuid::new_v4().into(),
@@ -346,6 +365,37 @@ pub(crate) fn carry_out(
 				now,
 			)?;
 			serde_json::to_value(posted)?
+		}
+		BuiltinTool::GoalPropose => {
+			let proposed_text: String = field(args, "proposed_text")?;
+			let reason: String = field(args, "reason")?;
+			let body = format!("Goal revision proposal:\n{proposed_text}\n\nReason: {reason}");
+			ask(state, auth, body, now)?
+		}
+		BuiltinTool::ConnectionRequest => {
+			let name: String = field(args, "name")?;
+			let destinations: Vec<String> = field(args, "destinations")?;
+			let operations: Vec<String> = field(args, "operations")?;
+			let reason: String = field(args, "reason")?;
+			let body = format!(
+				"Connection request `{name}` for destinations {destinations:?} operations {operations:?}: {reason}"
+			);
+			ask(state, auth, body, now)?
+		}
+		BuiltinTool::DutyCreate => {
+			let definition: DutyDefinition = field(args, "definition")?;
+			let id = state.draft_duty(Principal::Run(auth), definition, now)?;
+			json!(state.duties.duties.get(&id))
+		}
+		BuiltinTool::DutyUpdate => {
+			let id: DutyId = field(args, "duty_id")?;
+			let definition: DutyDefinition = field(args, "definition")?;
+			let revised = state.revise_duty(auth, id, definition, now);
+			json!(revised.map_err(|error| match error {
+				// The Agent reads why: a Duty that is no draft any more stays as it is.
+				Error::Domain(aidash_domain::Error::Conflict(words)) => Error::Invalid(words),
+				other => other,
+			})?)
 		}
 		BuiltinTool::AgentDiscover => discover(state, state.task(auth.task_id)?),
 		BuiltinTool::SpecialistCreate => {

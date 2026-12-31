@@ -65,6 +65,9 @@ pub(super) struct Stored {
 	tree: String,
 	manifest: Object,
 	archive: Object,
+	/// What the manifest names too, for when that is missing or damaged.
+	#[serde(default)]
+	previous: Option<Uuid>,
 }
 
 impl Stored {
@@ -122,6 +125,7 @@ impl Package {
 			tree: checkpoint.sha256.clone(),
 			manifest: Object::of(&bytes[..], generation)?,
 			archive: Object::of(&mut packed, generation)?,
+			previous: manifest.previous,
 		};
 		packed.rewind()?;
 		Ok(Self {
@@ -370,14 +374,18 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 			&& next != intact
 			&& let Some(stored) = catalogue.remove(&id)
 		{
+			next = stored.previous;
 			let mut manifest = Vec::new();
 			download(outside, blobs, space, &stored.manifest, &mut manifest).await?;
 			let whole = stored.manifest.describes(&manifest[..]);
 			if !whole.map_err(|error| Error::Port(Box::new(error)))? {
-				break;
+				continue;
 			}
-			let record: Manifest = serde_json::from_slice(&manifest)?;
-			next = record.previous;
+			let Ok(record) = serde_json::from_slice::<Manifest>(&manifest) else {
+				continue;
+			};
+			// The catalogue of an older build does not name it.
+			next = next.or(record.previous);
 			let root = self.directory(space);
 			let packed = disk(outside, move || spool(&root)).await?;
 			let mut packed = tokio::fs::File::from_std(packed);
