@@ -17,8 +17,8 @@ use chrono::Duration;
 
 /// A call without an answer is taken to be running for this long. After that it is reconciled.
 const RUNNING: Duration = Duration::seconds(60);
-/// So many calls of a turn can be repeated for the same answer.
-const MOST_RECEIPTS: usize = 32;
+/// So many calls of a turn can be repeated for the same answer. They go with the turn.
+pub(super) const MOST_RECEIPTS: usize = 512;
 
 /// The builtins that reach an External Agent. The others work inside a Pod, and it has its own.
 const OFFERED: [BuiltinTool; 19] = [
@@ -75,6 +75,24 @@ struct Kept {
 	result: Option<Value>,
 	notices: Vec<Value>,
 	interrupt: Option<Cut>,
+}
+
+/// Add a receipt. Above the limit, what was only read goes first, because asking again reads it
+/// again. Without its receipt, a repeated call that changed something would change it twice.
+fn keep(receipts: &mut Vec<Receipt>, receipt: Receipt) {
+	receipts.push(receipt);
+	while receipts.len() > MOST_RECEIPTS {
+		let oldest = |is_read: bool| {
+			receipts.iter().position(|receipt| {
+				let answer = receipt.answer.as_ref();
+				answer.is_some_and(|kept| kept.result.is_none() == is_read)
+			})
+		};
+		let Some(index) = oldest(true).or_else(|| oldest(false)) else {
+			return;
+		};
+		receipts.remove(index);
+	}
 }
 
 /// What became of a call inside the first transaction.
@@ -166,16 +184,12 @@ fn begin(
 		}
 		Some(_) => is_repeated = true,
 		None => {
-			open.receipts.push(Receipt {
+			let receipt = Receipt {
 				call_id: call.call_id,
 				asked_at: now,
 				answer: None,
-			});
-			if open.receipts.len() > MOST_RECEIPTS
-				&& let Some(oldest) = open.receipts.iter().position(|r| r.answer.is_some())
-			{
-				open.receipts.remove(oldest);
-			}
+			};
+			keep(&mut open.receipts, receipt);
 		}
 	}
 	exchange.save(state, auth)?;
@@ -316,11 +330,14 @@ fn answer(
 	match index {
 		Some(index) => open.receipts[index].answer = Some(kept.clone()),
 		// A refusal has undone the receipt with the call.
-		None => open.receipts.push(Receipt {
-			call_id: call.call_id,
-			asked_at,
-			answer: Some(kept.clone()),
-		}),
+		None => {
+			let receipt = Receipt {
+				call_id: call.call_id,
+				asked_at,
+				answer: Some(kept.clone()),
+			};
+			keep(&mut open.receipts, receipt);
+		}
 	}
 	exchange.save(state, auth)?;
 	if is_first {

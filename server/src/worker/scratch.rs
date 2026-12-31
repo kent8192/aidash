@@ -17,6 +17,16 @@ use std::{
 };
 use uuid::Uuid;
 
+/// A file for what does not stay in memory. It has no name, and is gone when it is closed. It lies
+/// on the disk of the Scratch Spaces, because a Worker may write nowhere else.
+pub(super) fn spool() -> io::Result<std::fs::File> {
+	let dir = ["AIDASH_SCRATCH_DIR", "AIDASH_WORKER_SPOOL_DIR"]
+		.into_iter()
+		.find_map(std::env::var_os)
+		.map_or_else(std::env::temp_dir, PathBuf::from);
+	tempfile::tempfile_in(dir)
+}
+
 fn storage(store: &Store) -> RunScratch<Store> {
 	#[cfg(test)]
 	if let Some(root) = &store.test_root {

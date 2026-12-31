@@ -92,26 +92,63 @@ pub fn require_parsed_arguments(response: ModelResponse) -> Result<ModelResponse
 /// Whether the call ended before the provider could do any work for it. Beside
 /// the marked errors, these are the kinds that no adapter returns for a
 /// provider's reply: they come from this process, its stores or the broker.
+/// Every kind is named, so that a new one has to be put on a side.
 fn is_undispatched(error: &Error) -> bool {
 	use aidash_domain::plan_connections::Failure as Plan;
-	error.provider_dispatch_blocked()
-		|| matches!(
-			error,
-			Error::Plan(Plan::Unavailable(_) | Plan::NotConnected | Plan::PersonalTenantOnly)
-				| Error::Domain(_)
-				| Error::Invalid(_)
-				| Error::Conflict(_)
-				| Error::NotFound(_)
-				| Error::Unavailable(_)
-				| Error::Internal(_)
-				| Error::TemporaryDatabase(_)
-				| Error::ProviderUnbound { .. }
-				| Error::ProviderRouteUnavailable { .. }
-				| Error::DataProtectionRoute { .. }
-				| Error::MediaRouteUnavailable { .. }
-				| Error::BrokerUnavailable { .. }
-				| Error::BrokerRejected { .. }
-		)
+	match error {
+		Error::Port(_) => error.provider_dispatch_blocked(),
+		Error::Plan(failure) => matches!(
+			failure,
+			Plan::Unavailable(_) | Plan::NotConnected | Plan::PersonalTenantOnly
+		),
+		Error::Domain(_)
+		| Error::Invalid(_)
+		| Error::Unprocessable(_)
+		| Error::Conflict(_)
+		| Error::StaleCandidate { .. }
+		| Error::NotFound(_)
+		| Error::Unavailable(_)
+		| Error::Internal(_)
+		| Error::TemporaryDatabase(_)
+		| Error::ConnectionStoreUnavailable
+		| Error::OAuthClientSecretsUnavailable
+		| Error::OrchestrationUnavailable
+		| Error::ProviderUnbound { .. }
+		| Error::ProviderRouteUnavailable { .. }
+		| Error::DataProtectionRoute { .. }
+		| Error::MediaRouteUnavailable { .. }
+		| Error::BrokerUnavailable { .. }
+		| Error::BrokerRejected { .. }
+		// A refusal of the provider itself is `ProviderRejected`.
+		| Error::ForbiddenBecause(_)
+		| Error::Unauthorized
+		| Error::Refused(_)
+		| Error::ToolRefused(_)
+		| Error::ScratchAccessDenied(_)
+		| Error::IdentityStatusUnavailable
+		| Error::IdentityDisabled
+		| Error::AccountSuspended { .. }
+		| Error::SummaryExhausted(_)
+		| Error::ProjectionRetired(_)
+		| Error::ExposureRetired(_) => true,
+		// The provider answered, or may be at work.
+		Error::Upstream(_)
+		| Error::InferenceStalled
+		| Error::ProviderRejected { .. }
+		| Error::ProviderInputTooLarge { .. }
+		| Error::BrokerRequestBodyTooLarge
+		| Error::ContextOverflow
+		| Error::Context(_)
+		| Error::TerminalResponse(..)
+		// Reading an answer can fail with it too.
+		| Error::Json(_)
+		// These tell of a request to another service.
+		| Error::SemanticUnavailable
+		| Error::Connection(_)
+		| Error::ToolNotDelivered { .. }
+		| Error::ToolServiceStatus { .. }
+		| Error::ToolRetry { .. } => false,
+	}
 }
 
 pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
@@ -121,11 +158,7 @@ pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
 			Outcome::Refused
 		}
 		Err(
-			Error::ForbiddenBecause(_)
-			| Error::Unauthorized
-			| Error::Refused(_)
-			| Error::ToolRefused(_)
-			| Error::ProviderRejected { .. }
+			Error::ProviderRejected { .. }
 			| Error::ProviderInputTooLarge { .. }
 			| Error::BrokerRequestBodyTooLarge
 			// Raised before the call, or OpenAI's own refusal of it.
@@ -184,6 +217,29 @@ mod tests {
 		assert_eq!(usage(&sent), UsageOutcome::Unknown);
 		assert_eq!(usage(&held), UsageOutcome::not_dispatched());
 		assert_eq!(outcome(&held), Outcome::Refused);
+	}
+
+	/// Regression: a key that could not be opened left an unknown bill.
+	#[test]
+	fn a_call_that_this_deployment_stopped_was_not_dispatched() {
+		use aidash_domain::ForbiddenReason;
+
+		for stopped in [
+			Error::ConnectionStoreUnavailable,
+			Error::OAuthClientSecretsUnavailable,
+			Error::ForbiddenBecause(ForbiddenReason::NotGranted),
+			Error::Unauthorized,
+			Error::Refused("egress_budget_exhausted".into()),
+			Error::IdentityStatusUnavailable,
+			Error::IdentityDisabled,
+			Error::AccountSuspended { epoch: 1 },
+			Error::ProjectionRetired("v1".into()),
+			Error::ExposureRetired("v1".into()),
+		] {
+			let result = Err(stopped);
+			assert_eq!(usage(&result), UsageOutcome::not_dispatched(), "{result:?}");
+			assert_eq!(outcome(&result), Outcome::Refused, "{result:?}");
+		}
 	}
 
 	/// A call refused before it was sent has no bill, and neither has one that

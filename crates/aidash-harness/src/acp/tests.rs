@@ -1465,3 +1465,60 @@ async fn a_goal_proposal_is_posted_together_with_its_receipt() {
 	})
 	.await;
 }
+
+/// Regression: only the last 32 calls of a turn kept their receipts, whatever they had done. A
+/// proposal that was sent again after them was posted twice.
+#[tokio::test]
+async fn a_long_turn_forgets_what_it_read_before_what_it_changed() {
+	let fx = Fixture::new(vec![]);
+	OutsideTx::test_root(async |outside| {
+		let auth = fx
+			.repo
+			.transact(outside, fx.space.workspace_id, |state, now| {
+				state.acquire(fx.space.task_id, fx.space.run_id, "host", LEASE, now)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
+		let ask = async |outside: &mut OutsideTx, call: &Call| {
+			call_tool(
+				outside,
+				&*fx.repo,
+				&*fx.pod,
+				auth,
+				turn.operation,
+				call.clone(),
+			)
+			.await
+			.unwrap()
+		};
+		let call = |name: &str, arguments: Value| Call {
+			call_id: Uuid::new_v4(),
+			name: name.into(),
+			arguments,
+		};
+		let proposal = call(
+			"goal_propose",
+			json!({"proposed_text":"Read both editions","reason":"They differ"}),
+		);
+		let post = call("message_post", json!({"body":"Page 1 differs."}));
+		let first = [ask(outside, &proposal).await, ask(outside, &post).await];
+		for page in 0..tools::MOST_RECEIPTS + 8 {
+			ask(outside, &call("message_read", json!({}))).await;
+			if page % 16 == 0 {
+				let body = format!("Page {page} is the same.");
+				ask(outside, &call("message_post", json!({"body":body}))).await;
+			}
+		}
+		let posted = fx.task().messages.len();
+		assert_eq!(ask(outside, &proposal).await, first[0]);
+		assert_eq!(ask(outside, &post).await, first[1]);
+		assert_eq!(fx.task().messages.len(), posted);
+
+		let state = fx.repo.snapshot();
+		let mut exchange = Exchange::load(&state, auth).unwrap();
+		let kept = exchange.turn_mut(turn.operation).unwrap().receipts.len();
+		assert_eq!(kept, tools::MOST_RECEIPTS);
+	})
+	.await;
+}

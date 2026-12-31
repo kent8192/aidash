@@ -30,6 +30,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
 	collections::{BTreeMap, HashMap},
 	fs,
+	io::{self, Read as _, Seek as _, Write as _},
 	path::Path,
 	sync::{Arc, Mutex, OnceLock},
 	time::{Duration, Instant},
@@ -39,7 +40,7 @@ use uuid::Uuid;
 const CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_SYNC_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// How much of a sync from the Pod stays in memory before it goes to the disk.
-const SAVE_AT_BYTES: usize = 128 * 1024 * 1024;
+const SAVE_AT_BYTES: usize = if cfg!(test) { 1024 } else { 128 * 1024 * 1024 };
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 /// How long the file requests of one sync share a look at the Run, which reads its whole Workspace.
 /// The Runner is asked for no more than 30 seconds on one lease either.
@@ -423,7 +424,53 @@ enum SyncError {
 	Other(#[from] Error),
 }
 
-/// Bring the files of the Pod of `generation` here. If one is too large, nothing changes here.
+/// Files from the Pod that wait on the disk until all of them are here.
+struct Spooled {
+	file: fs::File,
+	/// The path and size of each, in order.
+	files: Vec<(String, usize)>,
+}
+
+impl Spooled {
+	fn write(files: Vec<(String, Vec<u8>)>) -> io::Result<Self> {
+		let mut file = scratch::spool()?;
+		let mut sizes = Vec::with_capacity(files.len());
+		for (path, bytes) in files {
+			file.write_all(&bytes)?;
+			sizes.push((path, bytes.len()));
+		}
+		Ok(Self { file, files: sizes })
+	}
+
+	fn read(mut self) -> io::Result<Vec<(String, Vec<u8>)>> {
+		self.file.rewind()?;
+		self.files
+			.into_iter()
+			.map(|(path, size)| {
+				let mut bytes = vec![0; size];
+				self.file.read_exact(&mut bytes)?;
+				Ok((path, bytes))
+			})
+			.collect()
+	}
+}
+
+async fn on_disk<T: Send + 'static>(
+	outside: &mut OutsideTx,
+	work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T> {
+	outside
+		.exclusive(async || {
+			tokio::task::spawn_blocking(work)
+				.await
+				.map_err(|err| Error::Port(Box::new(err)))?
+				.map_err(|err| Error::Port(Box::new(err)))
+		})
+		.await
+}
+
+/// Bring the files of the Pod of `generation` here. Nothing changes here before all of them have
+/// come, because the Pod can be lost at any time. If one is too large, nothing changes at all.
 async fn sync_from_pod(
 	host: &dyn PodHost,
 	outside: &mut OutsideTx,
@@ -444,13 +491,12 @@ async fn sync_from_pod(
 			size: *size,
 		});
 	}
-	// Before anything is saved, because a directory may have taken the place of a file.
 	let stale = known
 		.keys()
 		.filter(|path| is_listed(path) && !remote.contains_key(*path))
 		.cloned()
 		.collect();
-	host.remove(outside, stale).await?;
+	let mut spooled = Vec::new();
 	let mut fetched = Vec::new();
 	let mut held = 0;
 	for (path, (size, sha256)) in remote {
@@ -486,11 +532,19 @@ async fn sync_from_pod(
 		held += bytes.len();
 		fetched.push((path, bytes));
 		if held >= SAVE_AT_BYTES {
-			host.save(outside, std::mem::take(&mut fetched)).await?;
+			let files = std::mem::take(&mut fetched);
+			spooled.push(on_disk(outside, move || Spooled::write(files)).await?);
 			held = 0;
 		}
 	}
-	Ok(host.save(outside, fetched).await?)
+	// Before anything is saved, because a directory may have taken the place of a file.
+	host.remove(outside, stale).await?;
+	host.save(outside, fetched).await?;
+	for files in spooled {
+		let files = on_disk(outside, move || files.read()).await?;
+		host.save(outside, files).await?;
+	}
+	Ok(())
 }
 
 fn decode_stream(encoded: Option<&str>) -> String {
@@ -515,6 +569,14 @@ fn refused_with(error: &Error) -> Option<&ExecutionPodErrorCode> {
 /// more either, it can be sent again.
 fn never_started(error: &Error) -> bool {
 	refused_with(error) == Some(&ExecutionPodErrorCode::CommandNotFound)
+}
+
+/// The refusal of a command that the Runner will not take as the Agent wrote it. It has no record of
+/// it then, and no Pod would take it either.
+fn refused_as_invalid(error: &Error) -> Option<&RunnerRefusal> {
+	use ExecutionPodErrorCode as Code;
+	RunnerRefusal::of(error)
+		.filter(|refusal| matches!(refusal.code, Code::InvalidRequest | Code::RequestTooLarge))
 }
 
 /// Whether the Runner has lost track of the command, which may have run.
@@ -552,6 +614,10 @@ enum Unsettled {
 	TooLargeToSend {
 		words: String,
 	},
+	/// The Runner did not take the command, which did not run.
+	Invalid {
+		words: String,
+	},
 	OutcomeUnknown,
 	FilesLost {
 		result: Value,
@@ -575,6 +641,14 @@ impl Explain for Unsettled {
 				agent_code!("scratch_file_too_large"),
 				statement!(
 					"The command did not run, because a file in the Scratch Space is too large to be there for it. No file was changed. Make the file smaller or delete it with the file tools, and then call this again."
+				),
+				SameCall::FailsAgain,
+			)
+			.quoting(unrecorded(words.clone())),
+			Self::Invalid { words } => Explanation::new(
+				agent_code!("command_invalid"),
+				statement!(
+					"The command did not run, because the Runner refused the call as invalid. Its words are quoted here. Give cwd as a path relative to the Scratch Space, without a leading slash and without a .. part. Keep the command short, without NUL characters: put long code in a file and run that."
 				),
 				SameCall::FailsAgain,
 			)
@@ -724,7 +798,17 @@ async fn run_command(
 	};
 	host.sending(outside, operation).await?;
 	let lease = host.lease(outside, own).await?;
-	let started = runner.http.pod(&lease).execute(outside, &request).await?;
+	let started = match runner.http.pod(&lease).execute(outside, &request).await {
+		Ok(started) => started,
+		Err(error) => {
+			// As an error of the call, every next Worker would send it again.
+			let Some(refusal) = refused_as_invalid(&error) else {
+				return Err(error);
+			};
+			let words = refusal.message.clone();
+			return Ok(AgentResult::rejected(&Unsettled::Invalid { words }));
+		}
+	};
 	let result = until_ended(host, outside, runner, own, started).await?;
 	// The memory limit ended the whole Pod, so there is nothing to copy. The Agent must still learn why.
 	if ended_the_pod(&result) {
@@ -1196,6 +1280,8 @@ mod tests {
 		files: Mutex<BTreeMap<String, Vec<u8>>>,
 		/// Files with a size that no test wants to hold.
 		huge: Mutex<BTreeMap<String, u64>>,
+		/// The file whose reading ends the Pod.
+		lost_at: Mutex<Option<String>>,
 		/// Its generation, once a test asks for one. Those before it are ended.
 		live: Mutex<i64>,
 		/// What each generation knows of its commands. None once it is lost.
@@ -1246,6 +1332,13 @@ mod tests {
 				self.note(format!("ask {at}"));
 				let journal = journal.as_ref().ok_or("command_conflict")?;
 				return journal.get(&(at, id)).cloned().ok_or("command_not_found");
+			}
+			if ask["cwd"]
+				.as_str()
+				.is_some_and(|path| path.starts_with('/'))
+			{
+				self.note(format!("refuse {at}"));
+				return Err("invalid_request");
 			}
 			self.note(format!("run {at}"));
 			if at != *live {
@@ -1303,7 +1396,13 @@ mod tests {
 					json!({"size": size})
 				}
 				"read" => {
-					let bytes = &files[ask["path"].as_str().unwrap()];
+					let path = ask["path"].as_str().unwrap();
+					if self.lost_at.lock().unwrap().as_deref() == Some(path) {
+						files.clear();
+						*self.live.lock().unwrap() = at + 1;
+						return Err("stale_generation");
+					}
+					let bytes = &files[path];
 					let size = bytes.len();
 					json!({"data": STANDARD.encode(bytes), "size": size, "next_offset": size, "eof": true})
 				}
@@ -1340,7 +1439,9 @@ mod tests {
 				match pod.answer(action, at, &ask) {
 					Ok(answer) => MockResponse::json(answer),
 					Err(code) => {
-						MockResponse::json(json!({"code": code, "message": code})).with_status(409)
+						let status = if code == "invalid_request" { 400 } else { 409 };
+						MockResponse::json(json!({"code": code, "message": code}))
+							.with_status(status)
 					}
 				}
 			}));
@@ -1476,13 +1577,22 @@ mod tests {
 		runner: &crate::registry::Runner,
 		recovering: bool,
 	) -> Result<AgentResult> {
+		command_in(worker, runner, None, recovering).await
+	}
+
+	async fn command_in(
+		worker: &Worker,
+		runner: &crate::registry::Runner,
+		cwd: Option<&str>,
+		recovering: bool,
+	) -> Result<AgentResult> {
 		crate::database::test_root(async |outside| {
 			let call = PodExecution {
 				auth: worker.authority(),
 				judge: false,
 				operation_id: OPERATION,
 				code: "make".into(),
-				cwd: None,
+				cwd: cwd.map(str::to_owned),
 				timeout_seconds: None,
 				recovering,
 			};
@@ -1616,6 +1726,91 @@ mod tests {
 		assert!(quoted.contains("ran on 1"), "{quoted}");
 		assert_eq!(pod.log(), ["ask 1", "ensure 2"]);
 		assert_eq!(second.texts(), owned(&BEFORE));
+	}
+
+	/// Regression: the old name of a renamed file was deleted here, and a first batch saved, before
+	/// the file had come under its new name.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_pod_that_is_lost_while_its_files_are_read_changes_nothing_here() {
+		let pod = Pod::recording();
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let first = Worker::first(&pod);
+		let files = first.files.lock().unwrap().clone();
+		command(&first, &runner, false).await.unwrap();
+		*first.files.lock().unwrap() = files;
+		{
+			// It ran `mv old.txt renamed.txt`, and made more than stays in memory.
+			let mut there = pod.files.lock().unwrap();
+			assert!(!there.contains_key("old.txt"));
+			there.insert("made.txt".into(), vec![b'x'; SAVE_AT_BYTES]);
+			there.insert("renamed.txt".into(), b"old".to_vec());
+		}
+		*pod.lost_at.lock().unwrap() = Some("renamed.txt".into());
+		pod.log();
+
+		let second = first.next();
+		let result = command(&second, &runner, true).await.unwrap();
+		let (code, quoted) = uncertain(&result);
+		assert_eq!(code, "command_files_lost");
+		assert!(quoted.contains("ran on 1"), "{quoted}");
+		assert_eq!(pod.log(), ["ask 1", "ensure 2"]);
+		assert_eq!(second.texts(), owned(&BEFORE));
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn files_that_do_not_stay_in_memory_arrive_whole() {
+		let pod = Arc::new(Pod::default());
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let worker = Worker::first(&pod);
+		let there: BTreeMap<String, Vec<u8>> = [
+			("a", SAVE_AT_BYTES / 2),
+			("b", 0),
+			("c", SAVE_AT_BYTES),
+			("d", 3 * SAVE_AT_BYTES),
+			("e", 7),
+		]
+		.map(|(path, size)| (path.to_owned(), path.repeat(size).into_bytes()))
+		.into();
+		pod.files.lock().unwrap().clone_from(&there);
+		crate::database::test_root(async |outside| {
+			let known = inventory(&worker, outside).await.unwrap();
+			let generation = worker.authority().generation;
+			sync_from_pod(&worker, outside, &runner, generation, &known)
+				.await
+				.unwrap();
+		})
+		.await;
+		assert_eq!(*worker.files.lock().unwrap(), there);
+	}
+
+	/// Regression: the refusal ended the call as an error. So every next Worker sent the same
+	/// command again, and the Agent never read why.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_command_that_the_runner_refuses_as_invalid_is_answered_to_the_agent() {
+		let pod = Pod::recording();
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		let first = Worker::first(&pod);
+		let result = command_in(&first, &runner, Some("/etc"), false).await;
+		assert_eq!(pod.log(), ["ensure 1", "sending 1", "refuse 1"]);
+		let refused = |result: Result<AgentResult>| {
+			let AgentResult::Rejected { error, .. } = result.unwrap() else {
+				panic!("the command was not rejected")
+			};
+			assert_eq!(error.code().as_str(), "command_invalid");
+			assert_eq!(error.may_have_run(), Some(false));
+			let quotes = error.quotes();
+			assert_eq!(quotes.len(), 1);
+			assert_eq!(*quotes[0].author(), QuoteAuthor::Unrecorded);
+			assert_eq!(quotes[0].text(), "invalid_request");
+		};
+		refused(result);
+		assert_eq!(first.texts(), owned(&BEFORE));
+
+		// The Worker ended before it kept that answer.
+		let result = command_in(&first.next(), &runner, Some("/etc"), true).await;
+		let order = ["ask 1", "ensure 2", "ask 1", "sending 2", "refuse 2"];
+		assert_eq!(pod.log(), order);
+		refused(result);
 	}
 
 	/// Regression: such a file was left out, and the former one deleted, without a word.
