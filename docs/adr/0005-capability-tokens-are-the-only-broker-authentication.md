@@ -36,3 +36,13 @@ Implemented in #151: bootstrap tags broker service accounts and an IAM deny poli
 
 - **Residual risk & rollout**: Because Broker tokens are stateless and replayable until expiry and Money Budgets are post-hoc ledgers (ADR 0143), `ModelDefault` explicitly removes Broker's per-call finite output ceiling during token misuse; residual risk is bounded by short expiry, Credential rate limits, model/ZDR pinning and audit logs. Deploy Broker support before Workers mint `ModelDefault`.
 - **Rejection normalization**: Broker classifies recognized rejection causes (`provider_context_overflow`, `provider_payload_too_large`, `broker_request_body_too_large`, `capability_violation`, uncertain failure) without leaking raw upstream error bodies.
+
+## Amendment (2026-12-31)
+
+The Tenant Configurator spends the OpenRouter key of a Tenant on Cloud and Dedicated too ([ADR 0292](0292-tenant-configurator-for-the-tenant-registry.md)). It runs in the server and in no Run, so the Key Material broker now takes tokens from a second signer:
+
+- The server signs with the KMS key that it already has for Tenant Secret Capability Tokens. The broker gets the public half in variables of its own, apart from the Worker's keys, and refuses to start if one key is in both sets.
+- The key that verified a token decides what it may ask for. The Worker's speaks for Runs and maintenance, the server's only for one answer of the Configurator: the Tenant, the session, the message that is being written, and no Workspace. Such a token allows one chat request with a finite output bound to one model, or one model lookup.
+- The broker asks the server before it reads the key, before it forwards the call and every second while the answer arrives. The server agrees only while that message is being written, its person administers the Tenant and the Connection may pay for it.
+- **Residual risk**: whoever controls the server can already act for every administrator who uses it. With this key they can also spend a Tenant's OpenRouter credits, and at any time, because the server itself answers the broker's question. They still cannot read a key. A Worker gains nothing.
+- **Rollout**: deploy the broker with the server's key before a server that signs for it. An older broker answers `capability_unknown_kid`, and the Configurator then offers the next account.

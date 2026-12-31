@@ -138,6 +138,10 @@ Its one destination is `api.anthropic.com`,
 that name such a Connection run in Tasks like any other Model, and the Tenant
 Configurator uses the key by itself.
 
+This works on every Offering. On Cloud and Dedicated the key is a secret of the
+Tenant that is sealed to the maker's host. The server and the Workers cannot read
+it back, and the Tenant Secret broker adds it to each call.
+
 These calls are held to the Data Protection Level No Training at most
 ([ADR 0137](adr/0137-the-data-protection-level-is-what-aidash-asks-of-openrouter.md)).
 Use a key of a Google project with billing enabled: on the free tier, Google
@@ -167,7 +171,7 @@ Workspace, Task or Run can use it. The Deployment pays for these calls, and they
 add no cost to the Tenant's Configurator turn. Set a spending limit in the
 provider account.
 
-On Cloud and Dedicated the Configurator answers only with this model.
+Without it, the accounts of the Tenant pay, on Cloud and Dedicated as well.
 
 ## Provider Authorization
 
@@ -356,9 +360,10 @@ settings; reconnecting alone cannot confirm revocation of a lost grant.
 GCP deployment passes this non-secret Store descriptor to the app chart's
 `providerCredentials.settings`, which renders it as a ConfigMap read as a
 read-only Reinhardt settings source for migrations and the server. The descriptor
-carries `fingerprint_key`, `store`, `broker` (the worker's Key Material broker)
-and `tenant_secret_broker` (the server's Tenant Secret broker; null when not
-configured). The Tenant Secret broker's `audience` is `<environment>-tsec` so it
+carries `fingerprint_key`, `store`, `broker` (the Key Material broker, with the
+worker's signing key) and `tenant_secret_broker` (the Tenant Secret broker, with
+the server's signing key; null when not configured). The server uses its key at
+the Key Material broker too, for the Tenant Configurator alone. The Tenant Secret broker's `audience` is `<environment>-tsec` so it
 can never match a provider token audience. BYOK-enabled runtime secrets must contain
 the stable `AIDASH_PROVIDER_FINGERPRINT_KEY` value; a missing or short value
 blocks startup. The key is never generated or changed during deployment. When

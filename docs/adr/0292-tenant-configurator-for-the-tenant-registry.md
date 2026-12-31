@@ -69,10 +69,18 @@ Workspace members or polluting Workspace `Dreaming` Memory.
      is offered only there.
    - A key that is limited to selected Workspaces does not pay here, since
      the Configurator is in no Workspace.
-   - On Cloud and Dedicated only the operator's model can answer. There the
-     Credential Broker releases a key of the Tenant for a signed Run alone,
-     and a turn of the Configurator is not a Run. The app says so and asks
-     nobody to connect an account for it.
+   - All of this holds on every Offering. On Cloud and Dedicated a broker
+     keeps the keys of a Tenant, so the server sends the call through it and
+     never reads the key:
+
+     | Key                                | Broker        | What allows the call                                                                                                             |
+     | ---------------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+     | Anthropic, Google, OpenAI (pasted) | Tenant Secret | the token that the server already signs for a Tenant Secret, bound to the maker's host                                           |
+     | OpenRouter (issued on sign-in)     | Key Material  | a Capability Token for one answer of the Configurator ([ADR 0005](0005-capability-tokens-are-the-only-broker-authentication.md)) |
+
+     The server checks before every call that the answer is still under way,
+     that its person still administers the Tenant and that the Connection may
+     still pay.
 
 3. **It writes Plugins and their MCP servers (2026-12-31).**
    - `plugin_files_write` drafts the files of an Agent Plugin: `plugin.json`,
@@ -129,3 +137,7 @@ Workspace members or polluting Workspace `Dreaming` Memory.
 6. Have the Configurator write a Plugin with an MCP server, repair it after
    a failed test and register it. Verify that a failed draft leaves nothing
    in the Registry.
+7. Behind the brokers, let a key of each kind pay for an answer. Verify that
+   the server never reads the key, that the end of the answer or a revoked
+   Connection stops an OpenRouter call before the key is read and while the
+   answer arrives, and that the server's signing key is refused for a Run.
