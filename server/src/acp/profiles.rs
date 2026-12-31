@@ -149,7 +149,7 @@ pub(crate) async fn handle(
 	match (req.method.as_str(), tail) {
 		("GET", []) => {
 			let rows = store
-				.in_tenant(outside, tenant, async |tx| {
+				.tenant_tx(outside, tenant, async |tx| {
 					own(tx, tenant, person).await?;
 					ExternalAgentProfiles::rows(tx, tenant.get()).await
 				})

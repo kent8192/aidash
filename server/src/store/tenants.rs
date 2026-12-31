@@ -251,7 +251,8 @@ pub async fn lock_tenant(tx: &mut Tx, id: TenantId) -> Result<DateTime<Utc>> {
 	clock(tx).await
 }
 
-/// The state of a Tenant whose row this transaction has locked, and the time after that.
+/// The state of a Tenant, and a time before everything in it. Only under the Tenant's lock are its
+/// parts sure to fit together.
 pub(crate) async fn load(tx: &mut Tx, id: TenantId) -> Result<(TenantState, DateTime<Utc>)> {
 	let now = clock(tx).await?;
 	let month = BudgetMonth::of(now);
@@ -364,8 +365,8 @@ pub(super) async fn enter_workspace(
 }
 
 impl Store {
-	/// Run `work` under the lock of one Tenant and in its scope.
-	pub(crate) async fn in_tenant<T>(
+	/// Run `work` in the scope of one Tenant. It takes no lock by itself.
+	pub(crate) async fn tenant_tx<T>(
 		&self,
 		outside: &mut OutsideTx,
 		tenant: TenantId,
@@ -373,11 +374,46 @@ impl Store {
 	) -> app::Result<T> {
 		Ok(self
 			.pool
-			.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), async |tx| {
-				lock_tenant(tx, tenant).await?;
-				work(tx).await
-			})
+			.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), work)
 			.await?)
+	}
+
+	/// Look at a Tenant without a lock and without writing anything, in the way of
+	/// [`Store::read_workspace`].
+	pub(crate) async fn read_tenant<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		read: impl FnOnce(&TenantState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> app::Result<T> {
+		for _ in 0..UNLOCKED_READS {
+			let seen = self
+				.tenant_tx(outside, tenant, async |tx| Box::pin(load(tx, tenant)).await)
+				.await;
+			match seen {
+				Ok((state, now)) => return read(&state, now),
+				Err(error) if is_torn(&error) => {
+					tracing::debug!(%tenant, %error, "a commit came between the parts of a read");
+				}
+				Err(error) => return Err(error),
+			}
+		}
+		self.transact_tenant(outside, tenant, |state, now| read(state, now))
+			.await
+	}
+
+	/// Run `work` under the lock of one Tenant and in its scope.
+	pub(crate) async fn in_tenant<T>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		work: impl for<'t> AsyncFnOnce(&'t mut Tx) -> Result<T>,
+	) -> app::Result<T> {
+		self.tenant_tx(outside, tenant, async |tx| {
+			lock_tenant(tx, tenant).await?;
+			work(tx).await
+		})
+		.await
 	}
 
 	/// Bring every Workspace of a Tenant in line with it, after a change of the Tenant took
@@ -426,5 +462,14 @@ impl TenantRepository for Store {
 			Ok(output)
 		})
 		.await
+	}
+
+	async fn read_tenant<T: Send + 'static>(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: TenantId,
+		inspect: impl for<'a> FnOnce(&'a TenantState, DateTime<Utc>) -> app::Result<T> + Send,
+	) -> app::Result<T> {
+		Store::read_tenant(self, outside, tenant, inspect).await
 	}
 }

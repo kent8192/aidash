@@ -183,6 +183,23 @@ struct Publish {
 	expected_version: Option<i32>,
 }
 
+pub(super) fn show(state: &WorkspaceState, path: &[&str]) -> Result<Value> {
+	let ["files"] = path else {
+		return Err(Error::NotFound("Workspace file endpoint".into()));
+	};
+	let mut latest = BTreeMap::new();
+	// Ordered by file id and increasing version.
+	for version in state
+		.files
+		.versions
+		.values()
+		.filter(|v| v.file.deleted_at.is_none())
+	{
+		latest.insert(&version.file.path, &version.file);
+	}
+	Ok(json!(latest.values().collect::<Vec<_>>()))
+}
+
 pub(super) fn handle(
 	state: &mut WorkspaceState,
 	actor: &Actor,
@@ -191,19 +208,6 @@ pub(super) fn handle(
 	now: Time,
 ) -> Result<Value> {
 	match (req.method.as_str(), path) {
-		("GET", ["files"]) => {
-			let mut latest = BTreeMap::new();
-			// Ordered by file id and increasing version.
-			for version in state
-				.files
-				.versions
-				.values()
-				.filter(|v| v.file.deleted_at.is_none())
-			{
-				latest.insert(&version.file.path, &version.file);
-			}
-			Ok(json!(latest.values().collect::<Vec<_>>()))
-		}
 		("POST", ["files"]) => {
 			let publish: Publish = serde_json::from_value(req.json()?)?;
 			let file = state

@@ -309,11 +309,13 @@ pub(super) async fn handle(
 	person: IdentityId,
 	req: &Request,
 ) -> Result<Reply> {
-	let owned = store
-		.in_tenant(outside, tenant, async |tx| {
-			connections::access(tx, tenant, person, true).await
-		})
-		.await?;
+	let access =
+		async |tx: &mut AtomicTransaction| connections::access(tx, tenant, person, true).await;
+	let owned = if req.method == "GET" {
+		store.tenant_tx(outside, tenant, access).await?
+	} else {
+		store.in_tenant(outside, tenant, access).await?
+	};
 	let scope = Scope::of(&owned, person).map_err(|_| connections::denied())?;
 	let enabled = !store.identity.keys.is_empty();
 	let mut reply = match req.method.as_str() {

@@ -610,23 +610,30 @@ pub(super) async fn route(
 	req: &Request,
 ) -> Result<Value> {
 	let actor = Principal::of(by, ws)?;
-	let (rows, pinned) = store
-		.workspace_tx(outside, ws, async |tx| {
-			let now = crate::lock_workspace(tx, ws).await?;
-			actor.check(tx, ws, now).await?;
-			if let Some(parent) = parent {
-				super::sdk::active(tx, ws, parent, "scripts:invoke", now).await?;
-			}
-			let tenant = tenants::workspace_tenant(tx, ws).await?;
-			let pinned = Duties::rows(tx, ws.get())
-				.await?
-				.into_iter()
-				.flat_map(|duty| [duty.filter_script_tool_id, duty.poll_script_tool_id])
-				.flatten()
-				.collect::<std::collections::BTreeSet<_>>();
-			Ok((TenantScriptTools::rows(tx, tenant.get()).await?, pinned))
-		})
-		.await?;
+	let find = async |tx: &mut Tx, now| {
+		actor.check(tx, ws, now).await?;
+		if let Some(parent) = parent {
+			super::sdk::active(tx, ws, parent, "scripts:invoke", now).await?;
+		}
+		let tenant = tenants::workspace_tenant(tx, ws).await?;
+		let pinned = Duties::rows(tx, ws.get())
+			.await?
+			.into_iter()
+			.flat_map(|duty| [duty.filter_script_tool_id, duty.poll_script_tool_id])
+			.flatten()
+			.collect::<std::collections::BTreeSet<_>>();
+		Ok::<_, Error>((TenantScriptTools::rows(tx, tenant.get()).await?, pinned))
+	};
+	let (rows, pinned) = if req.method == "GET" {
+		store.look(outside, ws, find).await?
+	} else {
+		store
+			.workspace_tx(outside, ws, async |tx| {
+				let now = crate::lock_workspace(tx, ws).await?;
+				find(tx, now).await
+			})
+			.await?
+	};
 	match (req.method.as_str(), path) {
 		("GET", ["scripts"]) => {
 			// A Duty here may still name a version that the Registry no longer offers.

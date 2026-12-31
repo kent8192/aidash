@@ -868,6 +868,38 @@ struct Patch {
 	idempotency_key: String,
 }
 
+async fn show(tx: &mut Tx, ws: WorkspaceId, path: &[&str], req: &Request) -> Result<Value> {
+	match path {
+		["collections"] => {
+			let mut items = vec![];
+			for row in Collection::rows(tx, ws.get())
+				.await?
+				.iter()
+				.filter(|r| r.deleted_at.is_none())
+			{
+				items.push(view(row, &rules(tx, ws, row.id).await?));
+			}
+			Ok(Value::Array(items))
+		}
+		["collections", slug, "records"] => {
+			let number = |key: &str| {
+				req.query
+					.get(key)
+					.map(|v| {
+						v.parse::<usize>()
+							.map_err(|_| invalid("invalid pagination"))
+					})
+					.transpose()
+			};
+			let request = serde_json::from_value(
+				json!({"collection":slug,"limit":number("limit")?,"offset":number("offset")?}),
+			)?;
+			query::records(tx, ws, &request).await
+		}
+		_ => Err(absent("route")),
+	}
+}
+
 pub(super) async fn route(
 	store: &Store,
 	outside: &mut OutsideTx,
@@ -878,27 +910,21 @@ pub(super) async fn route(
 	req: &Request,
 ) -> Result<Value> {
 	let method = req.method.as_str();
-	store
-		.workspace_tx(outside, ws, async |tx| {
-			if method == "GET" {
-				let now = crate::lock_workspace(tx, ws).await?;
-				Principal::of(by, ws)?.check(tx, ws, now).await?;
+	if method == "GET" {
+		let principal = Principal::of(by, ws)?;
+		return store
+			.look(outside, ws, async |tx, now| {
+				principal.check(tx, ws, now).await?;
 				if let Some(parent) = script {
 					super::sdk::active(tx, ws, parent, "records:read", now).await?;
 				}
-			}
+				show(tx, ws, path, req).await
+			})
+			.await;
+	}
+	store
+		.workspace_tx(outside, ws, async |tx| {
 			let (input, key) = match (method, path) {
-				("GET", ["collections"]) => {
-					let mut items = vec![];
-					for row in Collection::rows(tx, ws.get())
-						.await?
-						.iter()
-						.filter(|r| r.deleted_at.is_none())
-					{
-						items.push(view(row, &rules(tx, ws, row.id).await?));
-					}
-					return Ok(Value::Array(items));
-				}
 				("POST", ["collections"]) if script.is_none() => {
 					let input: NewCollection = serde_json::from_value(req.json()?)?;
 					let mut item = CollectionCreateInput {
@@ -908,21 +934,6 @@ pub(super) async fn route(
 					.prepare(ws)?;
 					item.label = input.label;
 					return create(tx, by, &item, input.rules).await;
-				}
-				("GET", ["collections", slug, "records"]) => {
-					let number = |key: &str| {
-						req.query
-							.get(key)
-							.map(|v| {
-								v.parse::<usize>()
-									.map_err(|_| invalid("invalid pagination"))
-							})
-							.transpose()
-					};
-					let request = serde_json::from_value(
-						json!({"collection":slug,"limit":number("limit")?,"offset":number("offset")?}),
-					)?;
-					return query::records(tx, ws, &request).await;
 				}
 				("POST", ["collections", slug, "records"]) => {
 					let input: NewRecord = serde_json::from_value(req.json()?)?;

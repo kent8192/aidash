@@ -19,6 +19,7 @@ use http_body_util::BodyExt;
 use uuid::Uuid;
 
 mod inspection;
+mod lock_free;
 
 /// One person's browser.
 #[derive(Clone)]
