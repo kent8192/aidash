@@ -145,8 +145,7 @@ to another Account is not supported. Source-session revocation does not itself
 cancel admitted work.
 
 Verified upstream email and display name travel with that original source's
-proof and sessions so existing Cloud display and Demo Reservation behavior can
-continue. They are ephemeral issuer metadata, expire with their proof/session,
+proof and sessions so existing Cloud display behavior can continue. They are ephemeral issuer metadata, expire with their proof/session,
 and are never combined into an Account profile or used to link Accounts. The
 service's migration set includes `0002_ephemeral_source_profiles`; migrate before
 rolling the serving image. Product-local display erasure remains authoritative.

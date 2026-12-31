@@ -103,10 +103,9 @@ exposed through either Service.
 ## State and dependencies
 
 Aidash Pods run with a read-only root filesystem and zero PersistentVolumeClaims.
-In Kubernetes, Built-in Memory stores its independently initialized Home recovery
-ledger in Object Storage through `memoryRecovery.backend` (`gcs` or `s3`) and
-`memoryRecovery.bucket`, never inside PostgreSQL backups. Local development uses
-`FileRecovery` on a local directory instead. PostgreSQL
+`memoryRecovery.backend` (`gcs` or `s3`) and `memoryRecovery.bucket` name the place of
+the Workspace Memory ledger, which no process reads or writes yet
+([#2848](https://github.com/kent8192/aidash/issues/2848)). PostgreSQL
 retains threads, task and run IDs, journals, artifacts, leases, transaction
 decisions, policy and semantic source state. Use persistent volumes or a managed
 database with durable storage, tested backups, and a retention policy independent

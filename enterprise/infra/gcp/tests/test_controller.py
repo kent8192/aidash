@@ -197,14 +197,8 @@ class CloudFixture:
                         "egress": f"{key}-egress@{PROJECT}.iam",
                         "runner": f"{key}-runner@{PROJECT}.iam",
                         "preview": f"{key}-preview@{PROJECT}.iam",
-                        "memoryRecovery": f"{key}-backup@{PROJECT}.iam",
-                        "memoryRecoveryPrune": f"{key}-prune@{PROJECT}.iam",
                     },
                 },
-                memory_recovery={"required": key == "production" or self.managed[key].get("recovery_protected", False), "history_bucket": key + "-history",
-                                 "archive_bucket": key + "-archives",
-                                 "backup_service_account": f"{key}-backup@{PROJECT}.iam.gserviceaccount.com",
-                                 "prune_service_account": f"{key}-prune@{PROJECT}.iam.gserviceaccount.com"},
                 gcip=deepcopy(self.gcip),
             )
             for key in self.managed
@@ -352,36 +346,6 @@ class ReconcileFixture:
 
 
 class ReconcileTests(ReconcileFixture, unittest.TestCase):
-    def test_nonproduction_protection_survives_deployment_stop_and_resume(self):
-        self.config["develop_branch"] = "develop/0.1.0"
-        for identity in ("test", "develop", "pr-1"):
-            with self.subTest(identity=identity):
-                self.config["recovery_protected"] = {identity: True}
-                source_ref = "develop/0.1.0" if identity == "develop" else "main"
-                if identity.startswith("pr-"):
-                    source_ref = "pr/1"
-                self.request(identity, source_ref=source_ref)
-                self.reconcile()
-                namespace = "aidash-" + identity
-                self.assertTrue(self.cloud.managed[identity].get("recovery_protected"))
-                self.assertTrue(self.kube.releases[(namespace, "app")]["memoryRecovery"]["protection"]["required"])
-                # Omitting or disabling the opt-in cannot downgrade an already
-                # provisioned Home when the controller rebuilds desired state.
-                self.config.pop("recovery_protected")
-                self.request(identity, action="resume", source_ref=source_ref, sha="b" * 40)
-                self.reconcile()
-                self.assertTrue(self.cloud.managed[identity]["recovery_protected"])
-                self.request(identity, action="stop", source_ref=source_ref)
-                self.reconcile()
-                self.assertTrue(self.cloud.managed[identity]["recovery_protected"])
-                self.config["recovery_protected"] = {identity: False}
-                self.request(identity, action="resume", source_ref=source_ref, sha="b" * 40)
-                self.reconcile()
-                self.assertTrue(self.cloud.managed[identity]["recovery_protected"])
-                self.assertTrue(self.kube.releases[(namespace, "app")]["memoryRecovery"]["protection"]["required"])
-                self.request(identity, action="stop", source_ref=source_ref)
-                self.reconcile()
-
     def test_partial_start_recovers_through_shared_refresh_then_current_start(self):
         partial = self.partial_start()
         requested = deepcopy(self.store.state["environments"]["develop"])
@@ -1548,34 +1512,6 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.assertNotIn(("scale", "test", "edge", 1), self.calls)
         self.assertFalse(self.cloud.managed["test"]["published"])
         self.assertFalse(self.deployed("test") or self.stopped("test"))
-
-    def test_deploy_passes_the_validated_demo_people_without_logging_them(self):
-        self.request()
-        people = {"people": [{"email": "alex@example.test", "subject": "alex"}]}
-        output = io.StringIO()
-        with patch.dict(os.environ, {"AIDASH_DEMO_DATA": json.dumps(people, indent=2)}), \
-                patch.object(controller.kube, "deploy", wraps=controller.kube.deploy) as deploy, \
-                redirect_stdout(output):
-            self.reconcile()
-        (call,) = deploy.call_args_list
-        self.assertEqual(json.loads(call.kwargs["demo_people"]), people)
-        self.assertFalse(call.kwargs["fork"])
-        self.assertNotIn("alex@example.test", output.getvalue())
-
-    def test_deploy_without_demo_people_passes_none(self):
-        self.request()
-        with patch.dict(os.environ, {"AIDASH_DEMO_DATA": ""}), \
-                patch.object(controller.kube, "deploy", wraps=controller.kube.deploy) as deploy:
-            self.reconcile()
-        (call,) = deploy.call_args_list
-        self.assertIsNone(call.kwargs["demo_people"])
-
-    def test_demo_people_must_be_a_json_object_and_are_never_echoed(self):
-        for raw in ('["alex@example.test"]', "not json alex@example.test", '"alex@example.test"'):
-            with self.subTest(raw=raw), patch.dict(os.environ, {"AIDASH_DEMO_DATA": raw}):
-                with self.assertRaises(controller.Refused) as raised:
-                    controller.demo_people()
-                self.assertNotIn("alex", str(raised.exception))
 
     def test_failed_deployment_waits_for_explicit_retry_and_keeps_data(self):
         self.request()

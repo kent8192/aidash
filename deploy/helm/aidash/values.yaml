@@ -25,18 +25,6 @@ memoryRecovery:
   # Object Storage backend: "" (disabled), "gcs", or "s3".
   backend: ""
   bucket: ""
-  protection:
-    required: false
-    historyBucket: ""
-    archiveBucket: ""
-    backupSchedule: "0 */6 * * *"
-    pruneSchedule: "*/15 * * * *"
-    spoolMaxFiles: 128
-    spoolMaxBytes: 536870912
-    backupServiceAccount:
-      annotations: {}
-    pruneServiceAccount:
-      annotations: {}
 capabilities:
   storage:
     # Object Storage backend for Workspace-owned blobs and upload staging (ADR 0276):
@@ -195,8 +183,6 @@ database:
     egress: ""
     preview: ""
     runner: ""
-    memoryRecovery: ""
-    memoryRecoveryPrune: ""
 
 # Per-Environment scheduling (e.g. cloud.google.com/gke-nodepool: develop).
 environment:

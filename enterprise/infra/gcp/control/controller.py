@@ -378,24 +378,6 @@ def current_entry(store, identity, generation):
     return entry
 
 
-def demo_people():
-    """The Demo data people file from the nonproduction Environment secret, or None.
-
-    Its value holds real people's addresses, so neither it nor any part of
-    it appears in a message.
-    """
-    raw = os.environ.get("AIDASH_DEMO_DATA")
-    if not raw or not raw.strip():
-        return None
-    try:
-        value = json.loads(raw)
-    except ValueError:
-        value = None
-    if not isinstance(value, dict):
-        raise Refused("AIDASH_DEMO_DATA must be a JSON object")
-    return json.dumps(value, sort_keys=True)
-
-
 def provision_secret(config, output, kind):
     secret = output["runtime_secret"]
     all_versions = json.loads(run("gcloud", "secrets", "versions", "list", secret,
@@ -1345,12 +1327,6 @@ def reconcile_locked(config, store, terraform, managed):
                 published=False,
                 address=None,
                 spot=entry["spot"],
-                # Retain provisioned protection even if the opt-in is later
-                # omitted: a protected Home must never silently downgrade.
-                recovery_protected=bool(
-                    (previous or {}).get("recovery_protected")
-                    or config.get("recovery_protected", {}).get(identity, False)
-                ),
                 release_sha=entry["sha"],
                 # Switch the SAML ACS, runtime setting and edge helper proxy
                 # with the release deployment itself.
@@ -1381,10 +1357,7 @@ def reconcile_locked(config, store, terraform, managed):
             # GCIP digest fences: enforce it before the edge reopens admission.
             reconcile_gcip_mfa(store, identity, generation, output)
             current_entry(store, identity, generation)
-            kube.deploy(
-                cluster, identity, output, entry["release"], entry["sha"], settings,
-                demo_people=demo_people(), fork=bool(entry.get("fork")),
-            )
+            kube.deploy(cluster, identity, output, entry["release"], entry["sha"], settings)
             if entry.get("pre_update_backup"):
                 # Write ahead: a crash inside start_writers must read as started.
                 update_entry(store, identity, generation, writers_started=True)

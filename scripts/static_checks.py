@@ -479,11 +479,6 @@ def check_retired_subsystems(root):
 
 
 BOOTSTRAP = "server/src/bootstrap.rs"
-# Calls that the Workspace cutover (ADR 0284) left without a command, and that a decision has to settle: bring the
-# command back, or remove the call with what it serves. Demo data is ADR 0080; the schedules copy the retired Home
-# ledger to buckets that still hold it. Delete the entry with the call.
-MISSING_COMMANDS = {("enterprise/infra/gcp/control/kube.py", "demo-data"),
-                    ("deploy/helm/aidash/templates/memory-recovery.yaml", "memory-recovery")}
 
 
 def check_program_commands(root):
@@ -500,7 +495,7 @@ def check_program_commands(root):
         text = re.sub(r"#.*", "", path.read_text())
         # In a shell line, or as two items of a YAML list.
         for call in re.finditer(r"(?<![\w/.-])(?:aidash|manage)(?: |\n\s*- )([a-z]+(?:-[a-z]+)*)\b", text):
-            if call[1] not in commands and (rel, call[1]) not in MISSING_COMMANDS:
+            if call[1] not in commands:
                 line = text.count("\n", 0, call.start()) + 1
                 errors.append(f"{rel}:{line}: `aidash {call[1]}` is no command of {BOOTSTRAP}")
     return errors

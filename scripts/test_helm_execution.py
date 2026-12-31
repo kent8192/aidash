@@ -160,8 +160,6 @@ class ChartsTest(unittest.TestCase):
                 'egress': 'egress@proj.iam',
                 'preview': 'preview@proj.iam',
                 'runner': 'runner@proj.iam',
-                'memoryRecovery': 'memory@proj.iam',
-                'memoryRecoveryPrune': 'memory-prune@proj.iam',
             },
         })
         iam_objects = render(self.aidash, cloud_sql)
@@ -173,59 +171,6 @@ class ChartsTest(unittest.TestCase):
         # Missing host or IAM user fails closed at template time.
         with self.assertRaises(subprocess.CalledProcessError):
             render(self.aidash, dict(self.base, database={'authMode': 'cloud_sql_iam'}))
-
-    def test_protected_memory_schedules_stateless_object_storage_backup_and_prune(self):
-        gcip = {'dashboard': {'gcip': {'project_id': 'fixture', 'web_api_key': 'public',
-                                      'public_origin': 'https://fixture.aidash.run', 'tenant_bindings': {}}}}
-        values = {**self.base, 'deployment': {'id': 'aidash://fixture', 'endpoint': 'https://fixture.aidash.run'},
-                  'gcip': {'settings': gcip}, 'image': {'repository': 'aidash', 'digest': 'sha256:' + 'a' * 64},
-                  'memoryRecovery': {'backend': 'gcs', 'bucket': 'fixture-ledger',
-                                     'protection': {
-                                         'required': True, 'historyBucket': 'fixture-history',
-                                         'archiveBucket': 'fixture-archives',
-                                         'backupServiceAccount': {'annotations': {'iam.gke.io/gcp-service-account': 'backup@fixture.iam.gserviceaccount.com'}},
-                                         'pruneServiceAccount': {'annotations': {'iam.gke.io/gcp-service-account': 'prune@fixture.iam.gserviceaccount.com'}}}}}
-        objects = render(self.aidash, values)
-        jobs = {value['metadata']['name']: value for value in objects if value['kind'] == 'CronJob'}
-        self.assertEqual(sorted(jobs), ['fixture-aidash-memory-backup', 'fixture-aidash-memory-prune'])
-        for name, action, schedule in [('backup', 'backup-all', '0 */6 * * *'), ('prune', 'prune-remote', '*/15 * * * *')]:
-            job = jobs['fixture-aidash-memory-' + name]
-            self.assertEqual(job['spec']['schedule'], schedule)
-            self.assertTrue(job['spec']['suspend'], 'initialization must finish before maintenance is scheduled')
-            self.assertEqual(job['spec']['concurrencyPolicy'], 'Forbid')
-            pod = job['spec']['jobTemplate']['spec']['template']['spec']
-            container = pod['containers'][0]
-            self.assertIn(action, container['args'])
-            self.assertNotIn('--directory', container['args'])
-            self.assertEqual(container['image'], 'aidash@sha256:' + 'a' * 64)
-            self.assertNotIn('envFrom', container)
-            self.assertIn('aidash_memory_recovery@', next(e['value'] for e in container['env'] if e['name'] == 'DATABASE_URL'))
-            env = {item['name']: item.get('value') for item in container['env']}
-            self.assertEqual(env['AIDASH_DEPLOYMENT_ID'], 'aidash://fixture')
-            self.assertEqual(env['AIDASH_ENDPOINT'], 'https://fixture.aidash.run')
-            self.assertEqual(env['AIDASH_GCIP_SETTINGS'], '/etc/aidash/gcip/settings.json')
-            self.assertEqual(env['AIDASH_MEMORY_RECOVERY_BUCKET'], 'fixture-ledger')
-            self.assertNotIn('AIDASH_MEMORY_RECOVERY_DIR', env)
-            mount = next(item for item in container['volumeMounts'] if item['name'] == 'gcip')
-            self.assertTrue(mount['readOnly'])
-            self.assertEqual(next(item for item in pod['volumes'] if item['name'] == 'gcip')['configMap']['name'], 'fixture-aidash-gcip')
-            self.assertEqual(pod['securityContext']['runAsUser'], 10001)
-            self.assertTrue(container['securityContext']['readOnlyRootFilesystem'])
-            self.assertEqual([volume for volume in pod['volumes'] if 'persistentVolumeClaim' in volume], [])
-            self.assertNotIn('affinity', pod)
-        for role in ('server', 'worker'):
-            container = select(objects, 'Deployment', '-aidash-' + role)['spec']['template']['spec']['containers'][0]
-            env = {item['name']: item.get('value') for item in container['env']}
-            self.assertEqual(env['AIDASH_MEMORY_RECOVERY_REQUIRED'], 'true')
-            self.assertEqual(env['AIDASH_MEMORY_RECOVERY_BUCKET'], 'fixture-ledger')
-            self.assertEqual(env['AIDASH_MEMORY_RECOVERY_HISTORY_BUCKET'], 'fixture-history')
-            self.assertNotIn('AIDASH_MEMORY_RECOVERY_DIR', env)
-
-    def test_protected_memory_rejects_incomplete_storage_configuration(self):
-        command = ['helm', 'template', 'fixture', str(ROOT / self.aidash), '-f', '-']
-        values = {**self.base, 'memoryRecovery': {'protection': {'required': True}}}
-        result = subprocess.run(command, input=json.dumps(values), text=True, capture_output=True)
-        self.assertNotEqual(result.returncode, 0, 'a required protected Home cannot silently render a local-only profile')
 
     def test_common_auth_mounts_the_managed_profile_and_tls_on_both_product_workers(self):
         objects = render(self.aidash, dict(self.base, commonAuth={'existingSecret': 'cloud-auth'}))
@@ -308,6 +253,7 @@ class ChartsTest(unittest.TestCase):
         for retired in (
             {'capabilities': {'storage': {'existingClaim': 'objects'}}},
             {'memoryRecovery': {'existingClaim': 'ledger'}},
+            {'memoryRecovery': {'protection': {'required': True}}},
             {'workloadKind': 'StatefulSet'},
             {'highAvailability': {'enabled': True}},
         ):
@@ -1101,7 +1047,7 @@ class ChartsTest(unittest.TestCase):
         values = dict(self.with_runner_storage, execution=execution,
                       memoryRecovery={'backend': 'gcs', 'bucket': 'fixture-ledger'},
                       database={'authMode': 'cloud_sql_iam', 'host': '10.40.0.10',
-                                'iamUsers': {k: f'{k}@proj.iam' for k in ('owner', 'server', 'worker', 'egress', 'preview', 'runner', 'memoryRecovery', 'memoryRecoveryPrune')}},
+                                'iamUsers': {k: f'{k}@proj.iam' for k in ('owner', 'server', 'worker', 'egress', 'preview', 'runner')}},
                       workloadCertificates={'natsReplicas': 3}, activation={'replicas': 3},
                       environment={'nodeSelector': {'pool': 'execution'}})
         objects = render(self.aidash, values)

@@ -65,7 +65,6 @@ output "environments" {
     secret_prefix             = m.secret_prefix
     provider_credentials      = m.provider_credentials
     gcip                      = m.gcip
-    memory_recovery           = m.memory_recovery
     storage                   = m.storage
     cloudsql                  = m.cloudsql
     egress_shared             = try(var.egress_ip_groups["shared"].environments[id], null)

@@ -1,4 +1,11 @@
+---
+status: deprecated
+---
+
 # A Demo Reservation is the only path from an email address to a Mapping
+
+> Retired on 2026-12-31 (#2847): the program has no `demo-data` command and no Reservation. A person's first sign-in creates
+> their Personal Tenant ([ADR 0284](../0284-start-with-independent-workspaces-and-a-new-database.md)).
 
 Decided on 2026-10-20 for #432. Demo data names real people who should open an Environment and find themselves already inside its Demo Tenants. A Mapping links an External Identity, never an email address, and an Environment's GCIP pools are created fresh for each incarnation. So nobody can know a person's External Identity before that person first signs in.
 
