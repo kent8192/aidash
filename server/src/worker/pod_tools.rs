@@ -59,11 +59,16 @@ fn denied() -> Error {
 type Inventory = BTreeMap<String, (u64, String)>;
 type LocalFiles = Vec<(String, Vec<u8>, String)>;
 
-fn walk_local_dir(root: &Path, current: &Path, out: &mut LocalFiles) -> Result<()> {
+/// Fails with the first file over the limit: to leave it out would say that it is not here.
+fn walk_local_dir(
+	root: &Path,
+	current: &Path,
+	out: &mut LocalFiles,
+) -> std::result::Result<(), SyncError> {
 	let entries = match fs::read_dir(current) {
 		Ok(entries) => entries,
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-		Err(err) => return Err(Error::Port(Box::new(err))),
+		Err(err) => return Err(Error::Port(Box::new(err)).into()),
 	};
 	for entry in entries {
 		let entry = entry.map_err(|err| Error::Port(Box::new(err)))?;
@@ -94,17 +99,22 @@ fn walk_local_dir(root: &Path, current: &Path, out: &mut LocalFiles) -> Result<(
 			if rel.is_empty() {
 				continue;
 			}
-			let bytes = fs::read(&path).map_err(|err| Error::Port(Box::new(err)))?;
-			if (bytes.len() as u64) <= MAX_SYNC_FILE_BYTES {
-				let digest = format!("{:x}", Sha256::digest(&bytes));
-				out.push((rel, bytes, digest));
+			let size = entry
+				.metadata()
+				.map_err(|err| Error::Port(Box::new(err)))?
+				.len();
+			if size > MAX_SYNC_FILE_BYTES {
+				return Err(SyncError::TooLarge { path: rel, size });
 			}
+			let bytes = fs::read(&path).map_err(|err| Error::Port(Box::new(err)))?;
+			let digest = format!("{:x}", Sha256::digest(&bytes));
+			out.push((rel, bytes, digest));
 		}
 	}
 	Ok(())
 }
 
-fn collect_local_files(root: &Path) -> Result<LocalFiles> {
+fn collect_local_files(root: &Path) -> std::result::Result<LocalFiles, SyncError> {
 	let mut out = Vec::new();
 	walk_local_dir(root, root, &mut out)?;
 	out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -141,7 +151,7 @@ trait PodHost: Send + Sync {
 	) -> Result<Option<ExecutionGeneration>>;
 	/// Remember that `operation` goes to the Pod of this generation.
 	async fn sending(&self, outside: &mut OutsideTx, operation: Uuid) -> Result<()>;
-	async fn files(&self, outside: &mut OutsideTx) -> Result<LocalFiles>;
+	async fn files(&self, outside: &mut OutsideTx) -> std::result::Result<LocalFiles, SyncError>;
 	async fn remove(&self, outside: &mut OutsideTx, paths: Vec<String>) -> Result<()>;
 	async fn save(&self, outside: &mut OutsideTx, files: Vec<(String, Vec<u8>)>) -> Result<()>;
 }
@@ -234,7 +244,7 @@ impl PodHost for RunHost<'_> {
 			.await
 	}
 
-	async fn files(&self, outside: &mut OutsideTx) -> Result<LocalFiles> {
+	async fn files(&self, outside: &mut OutsideTx) -> std::result::Result<LocalFiles, SyncError> {
 		let root = scratch::volume(self.store, outside, self.auth).await?;
 		outside
 			.exclusive(async || {
@@ -337,7 +347,10 @@ fn is_listed(path: &str) -> bool {
 }
 
 /// What the Scratch Space here has.
-async fn inventory(host: &dyn PodHost, outside: &mut OutsideTx) -> Result<Inventory> {
+async fn inventory(
+	host: &dyn PodHost,
+	outside: &mut OutsideTx,
+) -> std::result::Result<Inventory, SyncError> {
 	let files = host.files(outside).await?;
 	Ok(files
 		.into_iter()
@@ -351,7 +364,7 @@ async fn sync_to_pod(
 	host: &dyn PodHost,
 	outside: &mut OutsideTx,
 	runner: &crate::registry::Runner,
-) -> Result<Inventory> {
+) -> std::result::Result<Inventory, SyncError> {
 	let auth = host.authority();
 	let local = host.files(outside).await?;
 	let run = auth.run_id.to_string();
@@ -386,7 +399,7 @@ async fn sync_to_pod(
 				)
 				.await?;
 			if written.size != end as u64 {
-				return Err(Error::Conflict("Incomplete Scratch sync to Pod".into()));
+				return Err(Error::Conflict("Incomplete Scratch sync to Pod".into()).into());
 			}
 			if final_chunk {
 				break;
@@ -398,7 +411,7 @@ async fn sync_to_pod(
 	Ok(known)
 }
 
-/// Why the files of a Pod did not come here.
+/// Why the files did not come from here to a Pod, or from there.
 #[derive(Debug, thiserror::Error)]
 enum SyncError {
 	#[error(
@@ -535,10 +548,22 @@ fn is_pod_out_of_reach(error: &Error) -> bool {
 
 /// What an Agent is told about a command that did not end with its result and its files here.
 enum Unsettled {
+	/// A file that is here already. The command did not run.
+	TooLargeToSend {
+		words: String,
+	},
 	OutcomeUnknown,
-	FilesLost { result: Value },
-	FileTooLarge { words: String, result: Value },
-	FilesRefused { words: String, result: Value },
+	FilesLost {
+		result: Value,
+	},
+	FileTooLarge {
+		words: String,
+		result: Value,
+	},
+	FilesRefused {
+		words: String,
+		result: Value,
+	},
 }
 
 impl Explain for Unsettled {
@@ -546,6 +571,14 @@ impl Explain for Unsettled {
 		// The output of the command and the names of its files can hold anybody's words.
 		let unrecorded = |words: String| Quote::new(QuoteAuthor::Unrecorded, words);
 		match self {
+			Self::TooLargeToSend { words } => Explanation::new(
+				agent_code!("scratch_file_too_large"),
+				statement!(
+					"The command did not run, because a file in the Scratch Space is too large to be there for it. No file was changed. Make the file smaller or delete it with the file tools, and then call this again."
+				),
+				SameCall::FailsAgain,
+			)
+			.quoting(unrecorded(words.clone())),
 			Self::OutcomeUnknown => Explanation::new(
 				agent_code!("command_outcome_unknown"),
 				statement!(
@@ -681,7 +714,14 @@ async fn run_command(
 		notify_on_exit: false,
 		proxy_credential: host.egress(outside).await?,
 	};
-	let known = sync_to_pod(host, outside, runner).await?;
+	let known = match sync_to_pod(host, outside, runner).await {
+		Ok(known) => known,
+		Err(error @ SyncError::TooLarge { .. }) => {
+			let words = error.to_string();
+			return Ok(AgentResult::rejected(&Unsettled::TooLargeToSend { words }));
+		}
+		Err(SyncError::Other(error)) => return Err(error),
+	};
 	host.sending(outside, operation).await?;
 	let lease = host.lease(outside, own).await?;
 	let started = runner.http.pod(&lease).execute(outside, &request).await?;
@@ -780,7 +820,10 @@ async fn settle_earlier(
 	}
 	// The command got every file from here before it started, so one that the Pod has no more was
 	// deleted by it.
-	let known = inventory(host, outside).await?;
+	let known = match inventory(host, outside).await {
+		Ok(known) => known,
+		Err(error) => return not_saved(error, &result),
+	};
 	let since = Instant::now();
 	loop {
 		match sync_from_pod(host, outside, runner, generation, &known).await {
@@ -1403,7 +1446,7 @@ mod tests {
 			Ok(())
 		}
 
-		async fn files(&self, _: &mut OutsideTx) -> Result<LocalFiles> {
+		async fn files(&self, _: &mut OutsideTx) -> std::result::Result<LocalFiles, SyncError> {
 			let files = self.files.lock().unwrap();
 			Ok(files
 				.iter()
@@ -1735,6 +1778,65 @@ mod tests {
 			assert_eq!(left, expected);
 			let root = scratch::volume(&store, outside, auth).await.unwrap();
 			assert!(!root.join("b").exists(), "the emptied directory goes too");
+		})
+		.await;
+	}
+
+	/// Regression: a file that had grown past the limit here was left out of the sync, so the small
+	/// one that the Pod still had came back over it.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_file_that_grew_over_the_limit_here_stops_the_command_and_stays() {
+		let (_db, store, ws, person) = crate::testing::workspace().await;
+		let pod = Pod::recording();
+		let (runner, _front, _upstream) = runner_of(&pod).await;
+		crate::database::test_root(async |outside| {
+			let auth = run_at_work(&store, outside, ws, person).await;
+			let host = host_of(&store, auth);
+			let before = [("sub/x.bin", "small"), ("kept.txt", "kept")];
+			for (path, text) in before {
+				scratch::save(&store, outside, auth, path, text.into())
+					.await
+					.unwrap();
+			}
+			*pod.live.lock().unwrap() = auth.generation.get();
+			sync_to_pod(&host, outside, &runner).await.unwrap();
+			let there = pod.files.lock().unwrap().clone();
+
+			let size = MAX_SYNC_FILE_BYTES + 1;
+			let root = scratch::volume(&store, outside, auth).await.unwrap();
+			let grown = root.join("sub/x.bin");
+			fs::write(&grown, "grown").unwrap();
+			let file = fs::File::options().write(true).open(&grown).unwrap();
+			file.set_len(size).unwrap();
+			fs::write(root.join("kept.txt"), "changed here").unwrap();
+			let call = PodExecution {
+				auth,
+				judge: false,
+				operation_id: OPERATION,
+				code: "make".into(),
+				cwd: None,
+				timeout_seconds: None,
+				recovering: false,
+			};
+			let result = run_command(&host, outside, &runner, call).await;
+			assert_eq!(fs::metadata(&grown).unwrap().len(), size);
+			assert!(!pod.log().iter().any(|what| what.starts_with("run")));
+			assert_eq!(*pod.files.lock().unwrap(), there, "nothing went to the Pod");
+			assert_eq!(host.sent_to(outside, OPERATION).await.unwrap(), None);
+
+			let result = result.unwrap();
+			let AgentResult::Rejected { error, .. } = &result else {
+				panic!("{result:?}")
+			};
+			assert_eq!(error.code().as_str(), "scratch_file_too_large");
+			assert_eq!(error.may_have_run(), Some(false));
+			let quotes = error.quotes();
+			assert_eq!(quotes.len(), 1);
+			assert_eq!(*quotes[0].author(), QuoteAuthor::Unrecorded);
+			let words = format!(
+				"sub/x.bin has {size} bytes. A file in the Scratch Space can have up to 67108864 bytes (64 MiB)."
+			);
+			assert_eq!(quotes[0].text(), words);
 		})
 		.await;
 	}

@@ -97,8 +97,8 @@ async fn recorded(
 }
 
 /// A Task with its Goals and its Runs, each with the engine that executes it and with what it waits
-/// for if its phase does not tell. [`date`] adds what only the rows know.
-pub(super) fn detail(state: &WorkspaceState, id: TaskId, now: DateTime<Utc>) -> Result<Value> {
+/// for if its phase does not tell. [`Past::date`] adds what only the rows know.
+fn detail(state: &WorkspaceState, id: TaskId, now: DateTime<Utc>) -> Result<Value> {
 	let task = state.task(id)?;
 	let waits = state.wait_details(id, now)?;
 	let mut view = serde_json::to_value(&task.task)?;
@@ -157,20 +157,6 @@ impl Past {
 	}
 }
 
-/// Tell in a [`detail`] when each Run began and changed last.
-pub(super) async fn date(
-	store: &Store,
-	outside: &mut OutsideTx,
-	ws: WorkspaceId,
-	id: TaskId,
-	task: &mut Value,
-) -> crate::Result<()> {
-	let past = store
-		.look(outside, ws, async |tx, _| Past::read(tx, ws, id).await)
-		.await?;
-	past.date(task)
-}
-
 /// One Task as it is now.
 pub(super) async fn read(
 	store: &Store,
@@ -179,8 +165,19 @@ pub(super) async fn read(
 	ws: WorkspaceId,
 	id: TaskId,
 ) -> crate::Result<Reply> {
+	Reply::json(now(store, outside, actor, ws, id).await?)
+}
+
+/// What [`read`] shows, all of one snapshot.
+pub(super) async fn now(
+	store: &Store,
+	outside: &mut OutsideTx,
+	actor: &Actor,
+	ws: WorkspaceId,
+	id: TaskId,
+) -> crate::Result<Value> {
 	let (person, run) = (actor.person, actor.run);
-	let view = store
+	store
 		.look(outside, ws, async |tx, _| {
 			let (state, _) = crate::store::load_to_read(tx, ws).await?;
 			let now = crate::store::clock(tx).await?;
@@ -192,8 +189,7 @@ pub(super) async fn read(
 			Past::read(tx, ws, id).await?.date(&mut view)?;
 			Ok(view)
 		})
-		.await?;
-	Reply::json(view)
+		.await
 }
 
 /// Everything that happened in a Task, for a person. What the other Runs did in detail is not for

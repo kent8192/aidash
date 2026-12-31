@@ -159,7 +159,7 @@ fn a_model_is_overdue_until_it_answers() {
 #[case::reply(
 	|ws: &mut WorkspaceState, auth: RunAuthority| {
 		let attempt = calls_model(ws, auth, NOW);
-		ws.mark_unknown(attempt)?;
+		ws.mark_unknown(attempt, NOW)?;
 		ws.wait_operation(auth, format!("inference:{attempt}"), NOW)
 	},
 	Some((RunAlertKind::ModelReplyOverdue, None)),

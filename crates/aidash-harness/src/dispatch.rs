@@ -53,13 +53,17 @@ pub(crate) fn begin(
 	)
 }
 
-/// A repeated settlement changes nothing.
+/// A repeated settlement changes nothing. Whatever gives up a call records its end, so
+/// [`WorkspaceState::mark_unknown`] does.
 pub(crate) fn settle(
 	state: &mut WorkspaceState,
 	attempt: AttemptId,
 	outcome: UsageOutcome,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	if outcome == UsageOutcome::Unknown {
+		return state.mark_unknown(attempt, now);
+	}
 	let missing = || Error::NotFound("Inference attempt".into());
 	let before = state
 		.reservations
@@ -86,7 +90,7 @@ pub(crate) fn settle(
 		UsageOutcome::Rejected { .. } => {
 			state.release_unsent(attempt, now)?;
 		}
-		UsageOutcome::Unknown => state.mark_unknown(attempt)?,
+		UsageOutcome::Unknown => {}
 		UsageOutcome::Completed(report) => {
 			usage.input_tokens = report.input_tokens;
 			usage.output_tokens = report.output_tokens;
@@ -194,12 +198,19 @@ mod tests {
 	}
 
 	/// Regression: a bill that came after the lease had run out was paid, but Graph View never
-	/// showed it.
+	/// showed it. It never showed the end of a call either that upkeep or a takeover gave up.
 	#[test]
-	fn a_late_bill_of_an_unknown_call_is_recorded_once() {
-		for is_told_unknown in [false, true] {
-			let now = Utc::now();
-			let (mut state, runs) = participants(1, now);
+	fn a_call_that_is_given_up_ends_once_and_a_late_bill_is_recorded_once() {
+		type GiveUp = fn(&mut WorkspaceState, AttemptId, DateTime<Utc>);
+		let ways: [GiveUp; 2] = [
+			|state, attempt, now| settle(state, attempt, UsageOutcome::Unknown, now).unwrap(),
+			|state, attempt, now| {
+				assert_eq!(state.reconcile_stale_dispatches(now).unwrap(), [attempt]);
+			},
+		];
+		for give_up in ways {
+			let begun = Utc::now();
+			let (mut state, runs) = participants(1, begun);
 			let auth = runs[0];
 			let attempt = AttemptId::from(uuid::Uuid::new_v4());
 			let reservation = NewReservation {
@@ -214,13 +225,12 @@ mod tests {
 				model: "reader".into(),
 				connection_id: None,
 			};
-			begin(&mut state, reservation, route, now).unwrap();
-			if is_told_unknown {
-				settle(&mut state, attempt, UsageOutcome::Unknown, now).unwrap();
-			} else {
-				state.mark_unknown(attempt).unwrap();
-			}
-			settle(&mut state, attempt, UsageOutcome::Unknown, now).unwrap();
+			begin(&mut state, reservation, route, begun).unwrap();
+			let now = begun + chrono::Duration::days(1);
+			give_up(&mut state, attempt, now);
+			let later = now + chrono::Duration::minutes(1);
+			settle(&mut state, attempt, UsageOutcome::Unknown, later).unwrap();
+			assert!(state.reconcile_stale_dispatches(later).unwrap().is_empty());
 			let report = ReportedUsage {
 				input_tokens: Some(900),
 				output_tokens: Some(5),
@@ -232,7 +242,7 @@ mod tests {
 			};
 			for _ in 0..2 {
 				let outcome = UsageOutcome::Completed(report.clone());
-				settle(&mut state, attempt, outcome, now).unwrap();
+				settle(&mut state, attempt, outcome, later).unwrap();
 			}
 
 			let finished: Vec<_> = state.tasks[&auth.task_id]
@@ -241,10 +251,19 @@ mod tests {
 				.filter(|row| row.activity_kind == RunActivityKind::DispatchFinished)
 				.collect();
 			let statuses: Vec<_> = finished.iter().map(|row| row.status.as_deref()).collect();
-			let expected = [Some("unknown"), Some("completed")];
-			assert_eq!(statuses, expected[usize::from(!is_told_unknown)..]);
-			let bill = finished.last().unwrap();
-			assert_eq!(bill.payload["attempt_id"], json!(attempt));
+			assert_eq!(statuses, [Some("unknown"), Some("completed")]);
+			for row in &finished {
+				assert_eq!(
+					(row.label.as_str(), &row.payload["attempt_id"]),
+					("reader", &json!(attempt))
+				);
+				assert_eq!(row.started_at, begun);
+			}
+			let [end, bill] = finished[..] else {
+				unreachable!()
+			};
+			assert_eq!(end.finished_at, Some(now));
+			assert_eq!((end.input_tokens, end.cost_nanocredits), (None, None));
 			assert_eq!(
 				(bill.input_tokens, bill.output_tokens, bill.cost_nanocredits),
 				(

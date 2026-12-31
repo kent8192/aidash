@@ -55,50 +55,31 @@ pub(crate) async fn restore(
 		return Ok(false);
 	};
 	// The steps are counted in the conversation, which only a transaction has.
-	let (mut run, last_step, now) = repo
-		.transact(outside, auth.workspace_id, move |state, now| {
-			Ok((
-				state.admit(auth, now)?.clone(),
-				Progress::load(state, auth)?.steps,
-				now,
-			))
+	let (selected, is_complete) = repo
+		.transact(outside, auth.workspace_id, |state, now| {
+			let mut progress = Progress::load(state, auth)?;
+			let measured = copies.iter().map(|(copy, digest)| (copy, digest.as_str()));
+			let selected = state.restore_scratch(auth, progress.steps, measured, now)?;
+			let mut matches = copies.iter().filter(|(copy, _)| Some(copy.id) == selected);
+			let restored = matches.next().map_or(0, |(copy, _)| copy.through_step);
+			if matches.next().is_some() {
+				return Err(Error::Conflict("duplicate checkpoint identifier".into()));
+			}
+			let has_gap = state
+				.task(auth.task_id)?
+				.run(auth.run_id)?
+				.scratch_gap_detected;
+			if has_gap {
+				progress.scratch_gap(restored);
+				progress.save(state, auth)?;
+			}
+			Ok((selected, !has_gap))
 		})
 		.await?;
-	let selected = run.restore_scratch(
-		&auth,
-		last_step,
-		copies
-			.iter()
-			.map(|(copy, measured)| (copy, measured.as_str())),
-		now,
-	)?;
-	let space = run.scratch_space(&auth, now)?;
-	let mut matches = copies
+	let copy = copies
 		.iter()
-		.filter(|(c, _)| Some(c.id) == selected && c.space == space);
-	let copy = matches.next().map(|(copy, _)| copy);
-	if matches.next().is_some() {
-		return Err(Error::Conflict("duplicate checkpoint identifier".into()));
-	}
-	let restored = copy.map_or(0, |copy| copy.through_step);
-	let is_complete = !run.scratch_gap_detected;
-	repo.transact(outside, auth.workspace_id, move |state, now| {
-		state.admit(auth, now)?;
-		let mut progress = Progress::load(state, auth)?;
-		let stored = state
-			.task_mut(auth.task_id)?
-			.runs
-			.get_mut(&auth.run_id)
-			.ok_or_else(|| Error::NotFound("Run".into()))?;
-		stored.scratch_checkpoint_id = selected;
-		stored.scratch_gap_detected = run.scratch_gap_detected;
-		if run.scratch_gap_detected {
-			progress.scratch_gap(restored);
-			progress.save(state, auth)?;
-		}
-		Ok(())
-	})
-	.await?;
+		.map(|(copy, _)| copy)
+		.find(|copy| Some(copy.id) == selected);
 	storage.mount(outside, auth, copy).await?;
 	Ok(is_complete)
 }

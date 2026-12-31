@@ -789,6 +789,17 @@ async fn a_takeover_asks_again_after_a_model_call_that_died_with_its_worker() {
 				.values()
 				.any(|r| r.execution_generation > dead.generation)
 		);
+		let ends: Vec<_> = state.tasks[&fx.space.task_id]
+			.activities
+			.iter()
+			.filter(|row| {
+				row.activity_kind == aidash_domain::run_activity::RunActivityKind::DispatchFinished
+			})
+			.map(|row| (row.payload["attempt_id"].clone(), row.status.as_deref()))
+			.collect();
+		assert_eq!(ends.len(), 2, "each call ends once");
+		assert_eq!(ends[0], (json!(lost), Some("unknown")));
+		assert_eq!(ends[1].1, Some("completed"));
 		{
 			let prompts = model.prompts.lock().unwrap();
 			assert_eq!(prompts.len(), 1);

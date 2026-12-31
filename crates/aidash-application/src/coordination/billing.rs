@@ -3,7 +3,8 @@ use super::*;
 use crate::registry::Payer;
 use aidash_domain::{
 	budgets::{BudgetMonth, Charge, NewReservation, Payment, Purpose, ReservationState, Reserved},
-	provider::usage::ReportedUsage,
+	provider::usage::{ReportedUsage, UsageOutcome},
+	run_activity::{ActivityUsage, NewActivity, RunActivityKind},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -210,7 +211,7 @@ impl WorkspaceState {
 	pub fn reconcile_stale_dispatches(&mut self, now: DateTime<Utc>) -> Result<Vec<AttemptId>> {
 		let outstanding = self.stale_dispatches(now)?;
 		for id in &outstanding {
-			self.mark_unknown(*id)?;
+			self.mark_unknown(*id, now)?;
 		}
 		Ok(outstanding)
 	}
@@ -229,9 +230,40 @@ impl WorkspaceState {
 		}
 		Ok(outstanding)
 	}
-	pub fn mark_unknown(&mut self, id: AttemptId) -> Result<()> {
-		self.attempt_mut(id)?.mark_unknown();
-		Ok(())
+	/// Give up waiting for the answer of a call, which ends it for whoever watches the Run. Only the
+	/// first time changes anything.
+	pub fn mark_unknown(&mut self, id: AttemptId, now: DateTime<Utc>) -> Result<()> {
+		let row = self.attempt_mut(id)?;
+		if row.state != ReservationState::Dispatched {
+			return Ok(());
+		}
+		row.mark_unknown();
+		let (task, run, started_at) = (row.task_id, row.run_id, row.created_at);
+		// This one stands for a whole turn of an External Agent, which ends with its own step.
+		if self.task(task)?.alert_tracker(run)?.open_turn() == Some(id.get()) {
+			return Ok(());
+		}
+		let label = self
+			.inference_usage
+			.get(&id)
+			.map(|usage| usage.route.model.clone())
+			.unwrap_or_default();
+		self.record_activity(
+			task,
+			run,
+			NewActivity {
+				kind: RunActivityKind::DispatchFinished,
+				label,
+				status: Some(UsageOutcome::Unknown.as_str().into()),
+				started_at,
+				finished_at: Some(now),
+				usage: ActivityUsage::default(),
+				payload: serde_json::Map::from_iter([(
+					"attempt_id".to_owned(),
+					serde_json::json!(id),
+				)]),
+			},
+		)
 	}
 	pub fn release_unsent(&mut self, id: AttemptId, now: DateTime<Utc>) -> Result<bool> {
 		let changed = self.attempt_mut(id)?.release_unsent(now);

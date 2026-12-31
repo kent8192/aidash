@@ -25,6 +25,7 @@ use serde_json::json;
 
 mod engines;
 mod monitoring;
+mod scratch;
 mod spending;
 mod wakeups;
 

@@ -125,7 +125,7 @@ fn a_change_counts_what_it_brought_to_an_end_and_nothing_twice() {
 	};
 	let later = now() + Duration::seconds(4);
 	state.record_usage(answered, report, later).unwrap();
-	state.mark_unknown(lost).unwrap();
+	state.mark_unknown(lost, later).unwrap();
 	let recorder = Seen::default();
 	metrics::with_local_recorder(&recorder, || counted(&asked, &state).record());
 	let reply =

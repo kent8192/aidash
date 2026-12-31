@@ -1366,6 +1366,41 @@ async fn each_model_request_is_written_down_and_settled_once() {
 	.await;
 }
 
+/// The reservation of a turn stands for no call of a model, so its end is not that of one.
+#[tokio::test]
+async fn only_the_requests_of_a_turn_that_died_with_its_worker_end_as_calls() {
+	let fx = Fixture::new(vec![]);
+	OutsideTx::test_root(async |outside| {
+		let space = fx.space;
+		let auth = fx
+			.repo
+			.transact(outside, space.workspace_id, move |state, now| {
+				state.acquire(space.task_id, space.run_id, "host", LEASE, now)
+			})
+			.await
+			.unwrap();
+		let turn = open(outside, &*fx.repo, auth).await.unwrap().unwrap();
+		let request = AttemptId::from(Uuid::new_v4());
+		admit_request(outside, &*fx.repo, auth, turn.operation, Some(request))
+			.await
+			.unwrap();
+		let lost = fx
+			.repo
+			.transact(outside, space.workspace_id, move |state, now| {
+				state.reconcile_stale_dispatches(now + LEASE)
+			})
+			.await
+			.unwrap();
+		assert_eq!(lost.len(), 2);
+		assert!(lost.contains(&attempt(turn.operation)));
+		let ends = fx.rows(RunActivityKind::DispatchFinished);
+		assert_eq!(ends.len(), 1);
+		assert_eq!(ends[0].payload["attempt_id"], json!(request));
+		assert_eq!(ends[0].status.as_deref(), Some("unknown"));
+	})
+	.await;
+}
+
 #[tokio::test]
 async fn the_gateway_serves_only_the_open_turn_of_a_connection_that_still_permits_it() {
 	let fx = Fixture::new(vec![]);

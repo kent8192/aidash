@@ -162,7 +162,7 @@ impl Progress {
 	pub fn recover(
 		state: &mut WorkspaceState,
 		auth: RunAuthority,
-		_: DateTime<Utc>,
+		now: DateTime<Utc>,
 	) -> Result<Option<u64>> {
 		let mut progress = Self::load(state, auth)?;
 		progress.lookups.clear();
@@ -177,7 +177,7 @@ impl Progress {
 				})
 				.ok_or_else(|| Error::Conflict("missing inference reservation".into()))?;
 			// This leaves one that is settled already as it is.
-			state.mark_unknown(attempt)?;
+			state.mark_unknown(attempt, now)?;
 			progress.inference = None;
 			progress.notice(
 				Source::Step,

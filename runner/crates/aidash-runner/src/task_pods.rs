@@ -136,10 +136,12 @@ fn validate(p: &V, task: &str) -> Reply<()> {
 	}
 	Ok(())
 }
-/// A lease the server granted for this call: at most 30 seconds ahead.
-fn granted(p: &V, expires: u64) -> Reply<()> {
-	let t = now();
-	if expires <= t || expires > t + 31 {
+/// How far ahead a lease can end: the 30 seconds that the server grants by its own clock, and 10 for
+/// how far that clock can be ahead of the one here.
+const MAX_LEASE_SECONDS_WITH_SKEW: u64 = 30 + 10;
+/// A lease the server granted for this call, which arrives at `t`.
+fn granted(p: &V, expires: u64, t: u64) -> Reply<()> {
+	if expires <= t || expires > t + MAX_LEASE_SECONDS_WITH_SKEW {
 		return Err(stale_placement(p, "invalid_lease"));
 	}
 	Ok(())
@@ -158,6 +160,7 @@ fn accept<T>(task: Uuid, request: &TaskRequest<T>) -> Reply<V> {
 	granted(
 		&p,
 		u64::try_from(request.lease_expires_at).map_err(|_| bad())?,
+		now(),
 	)?;
 	Ok(p)
 }
@@ -165,7 +168,7 @@ fn accept<T>(task: Uuid, request: &TaskRequest<T>) -> Reply<V> {
 fn renew(folder: &Path, gen_id: u64, expires: u64) -> Reply<()> {
 	let f = folder.join(format!("lease-{gen_id}.json"));
 	let old = load(&f)?.as_u64().unwrap_or(0);
-	if old < expires || old > now() + 31 {
+	if old < expires || old > now() + MAX_LEASE_SECONDS_WITH_SKEW {
 		store(&f, &expires.into())?
 	}
 	Ok(())
@@ -321,5 +324,49 @@ impl Controller {
 			}
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::sync::Arc;
+
+	/// Regression: a server whose clock was two seconds ahead had every full lease refused.
+	#[test]
+	fn a_lease_by_a_clock_somewhat_ahead_is_taken_and_one_far_ahead_is_not() {
+		let folder = tempfile::tempdir().unwrap();
+		let log = folder.path().join("log");
+		let _subscriber = tracing::subscriber::set_default(
+			tracing_subscriber::fmt()
+				.with_ansi(false)
+				.with_writer(Arc::new(fs::File::create(&log).unwrap()))
+				.finish(),
+		);
+		let placement = json!({"pod_id": Uuid::new_v4(), "pod_generation": 1});
+		let t = 1_800_000_000;
+		for ahead in [1, 30, 32, 35, 40] {
+			assert!(granted(&placement, t + ahead, t).is_ok(), "{ahead}");
+		}
+		assert_eq!(fs::read_to_string(&log).unwrap(), "");
+		for (refusals, expires) in (1..).zip([t + 41, t + 3600, t, t - 1]) {
+			let refused = granted(&placement, expires, t).unwrap_err();
+			assert_eq!(refused.code(), &Code::StaleGeneration);
+			let log = fs::read_to_string(&log).unwrap();
+			assert_eq!(log.matches("invalid_lease").count(), refusals, "{log}");
+		}
+	}
+
+	/// Regression: such a lease was taken for a broken one, so an older call could shorten it.
+	#[test]
+	fn an_older_call_shortens_only_a_lease_that_is_too_far_ahead() {
+		let folder = tempfile::tempdir().unwrap();
+		let file = folder.path().join("lease-1.json");
+		let t = now();
+		for (stored, kept) in [(t + 35, t + 35), (t + 3600, t + 20)] {
+			store(&file, &stored.into()).unwrap();
+			renew(folder.path(), 1, t + 20).unwrap();
+			assert_eq!(load(&file).unwrap(), json!(kept));
+		}
 	}
 }

@@ -497,7 +497,7 @@ async fn two_workspaces_share_the_slots_of_their_tenant_and_a_late_receipt_still
 				reserve(state, first, unsent, now)?;
 				assert!(state.release_unsent(unsent, now)?);
 				reserve(state, first, attempt, now)?;
-				state.mark_unknown(attempt)
+				state.mark_unknown(attempt, now)
 			})
 			.await
 			.unwrap();

@@ -16,12 +16,7 @@ async fn commit(
 	storage
 		.repository
 		.transact(outside, auth.workspace_id, move |state, now| {
-			let run = state
-				.task_mut(auth.task_id)?
-				.runs
-				.get_mut(&auth.run_id)
-				.unwrap();
-			Ok(run.checkpoint_scratch(&auth, archive.id, steps, &archive.sha256, now)?)
+			state.commit_scratch(auth, archive.id, steps, &archive.sha256, now)
 		})
 		.await
 		.unwrap()
@@ -62,17 +57,8 @@ async fn recovery_follows_only_verified_commits_of_the_same_run_and_rechecks_on_
 			let selected = store
 				.repository
 				.transact(outside, auth.workspace_id, move |state, now| {
-					let run = state
-						.task_mut(auth.task_id)?
-						.runs
-						.get_mut(&auth.run_id)
-						.unwrap();
-					Ok(run.restore_scratch(
-						&auth,
-						3,
-						copies.iter().map(|(c, d)| (c, d.as_str())),
-						now,
-					)?)
+					let copies = copies.iter().map(|(c, d)| (c, d.as_str()));
+					state.restore_scratch(auth, 3, copies, now)
 				})
 				.await
 				.unwrap();
@@ -461,13 +447,8 @@ async fn recover(
 	let selected = storage
 		.repository
 		.transact(outside, auth.workspace_id, move |state, now| {
-			let run = state
-				.task_mut(auth.task_id)?
-				.runs
-				.get_mut(&auth.run_id)
-				.unwrap();
 			let copies = copies.iter().map(|(copy, digest)| (copy, digest.as_str()));
-			Ok(run.restore_scratch(&auth, last_step, copies, now)?)
+			state.restore_scratch(auth, last_step, copies, now)
 		})
 		.await
 		.unwrap();
@@ -581,4 +562,67 @@ async fn a_checkpoint_without_its_manifest_falls_back_to_the_intact_one_before_i
 		})
 		.await;
 	}
+}
+
+/// Regression: a Worker died before it could commit its copy of a step that another Worker then took
+/// in another way. Once the committed copy was damaged, the first disk gave its own copy for it.
+#[tokio::test]
+async fn a_copy_that_was_never_committed_is_not_restored_in_place_of_a_damaged_one() {
+	let (disk_a, disk_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+	let (state, leases) = participants(1, Utc::now());
+	let repository = Arc::new(MemoryRepository::new(state));
+	let blobs = Arc::new(MemoryBlobStore::default());
+	let on_a = pod(&repository, &blobs, &disk_a);
+	let on_b = pod(&repository, &blobs, &disk_b);
+	OutsideTx::test_root(async |outside| {
+		let first = leases[0];
+		let space = on_a.access(outside, first).await.unwrap().space;
+		on_a.mount(outside, first, None).await.unwrap();
+		let live = on_a.volume(outside, first).await.unwrap();
+		fs::write(live.join("work"), "step 1").unwrap();
+		let before = commit(outside, &on_a, first, 1).await;
+		fs::write(live.join("work"), "step 2, never committed").unwrap();
+		let uncommitted = on_a.checkpoint(outside, first, 2).await.unwrap();
+
+		let second = next_lease(outside, &repository, first).await;
+		let restored = recover(outside, &on_b, second, 1).await;
+		assert_eq!(restored.as_ref(), Some(&before));
+		let live = on_b.volume(outside, second).await.unwrap();
+		fs::write(live.join("work"), "step 2").unwrap();
+		let committed = commit(outside, &on_b, second, 2).await;
+
+		let stored = blobs::catalogue(&repository.snapshot(), space).unwrap();
+		let [(digest, generation), _] = stored[&committed.id].keys().unwrap();
+		blobs.corrupt_for_test(space.workspace_id, digest, generation, b"{".to_vec());
+		let root = on_a.directory(space);
+		fs::write(manifest_path(&root, committed.id), "{").unwrap();
+		assert!(manifest(&root, uncommitted.id).is_ok(), "it is still there");
+
+		let third = next_lease(outside, &repository, second).await;
+		assert_eq!(recover(outside, &on_a, third, 2).await, Some(before));
+		let live = on_a.volume(outside, third).await.unwrap();
+		assert_eq!(fs::read_to_string(live.join("work")).unwrap(), "step 1");
+		let run = &repository.snapshot().tasks[&space.task_id].runs[&space.run_id];
+		assert!(run.scratch_gap_detected);
+
+		// The way back from here is a committed one again.
+		fs::write(live.join("work"), "step 2 again").unwrap();
+		let again = commit(outside, &on_a, third, 2).await;
+		let kept = lost_ids(outside, &on_b, &repository, third).await;
+		assert_eq!(kept.first(), Some(&again.id));
+		assert!(!kept.contains(&uncommitted.id) && !kept.contains(&committed.id));
+	})
+	.await;
+}
+
+/// What the next lease finds on the disk of `storage`.
+async fn lost_ids(
+	outside: &mut OutsideTx,
+	storage: &RunScratch<MemoryRepository>,
+	repository: &MemoryRepository,
+	auth: RunAuthority,
+) -> Vec<Uuid> {
+	let next = next_lease(outside, repository, auth).await;
+	let copies = lost(outside, storage, next).await;
+	copies.into_iter().map(|(copy, _)| copy.id).collect()
 }

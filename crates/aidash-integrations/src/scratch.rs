@@ -10,6 +10,7 @@ mod tree;
 
 use aidash_application::{
 	Error, OutsideTx, Result,
+	coordination::{CommittedCopy, scratch_fallback},
 	ports::{WorkspaceRepository, blob_store::BlobStore},
 };
 use aidash_domain::{ExecutionGeneration, RunAuthority, ScratchCheckpoint, ScratchSpace};
@@ -19,7 +20,7 @@ use blobs::Package;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
-	collections::HashSet,
+	collections::{HashSet, VecDeque},
 	fs::{self, File},
 	io,
 	path::{Path, PathBuf},
@@ -42,8 +43,15 @@ struct Manifest {
 
 struct Access {
 	space: ScratchSpace,
-	committed: Option<Uuid>,
+	/// The copies that a fenced Workspace transaction committed, the newest first.
+	committed: Vec<CommittedCopy>,
 	now: DateTime<Utc>,
+}
+
+impl Access {
+	fn newest(&self) -> Option<Uuid> {
+		self.committed.first().map(|copy| copy.id)
+	}
 }
 
 fn denied() -> Error {
@@ -89,10 +97,9 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 	async fn access(&self, outside: &mut OutsideTx, auth: RunAuthority) -> Result<Access> {
 		self.repository
 			.read_workspace(outside, auth.workspace_id, move |state, now| {
-				let run = state.admit(auth, now)?;
 				Ok(Access {
-					space: run.scratch_space(&auth, now)?,
-					committed: run.scratch_checkpoint_id,
+					space: state.admit(auth, now)?.scratch_space(&auth, now)?,
+					committed: state.task(auth.task_id)?.committed_scratch(auth.run_id)?,
 					now,
 				})
 			})
@@ -132,7 +139,7 @@ impl<R: WorkspaceRepository> RunScratch<R> {
 		auth: RunAuthority,
 	) -> Result<(Volume, Option<Uuid>)> {
 		self.fenced(outside, auth, move |root, access| {
-			let committed = access.committed;
+			let committed = access.newest();
 			Ok((inspect_space(root, auth, access)?, committed))
 		})
 		.await
@@ -220,40 +227,6 @@ fn readable<T>(found: io::Result<T>) -> io::Result<Option<T>> {
 	}
 }
 
-/// The readable checkpoints of `space` on this disk that are not in `seen`, the newest first. One
-/// that was never committed can be among them: it goes through a step that the Run has not finished,
-/// so recovery passes over it.
-fn unlinked(
-	root: &Path,
-	space: ScratchSpace,
-	seen: &HashSet<Uuid>,
-) -> io::Result<Vec<ScratchCheckpoint>> {
-	let entries = match fs::read_dir(root.join("manifests")) {
-		Ok(entries) => entries,
-		Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-		Err(e) => return Err(e),
-	};
-	let mut found = Vec::new();
-	for entry in entries {
-		let name = entry?.file_name();
-		let Some(id) = name.to_str().and_then(|name| name.parse().ok()) else {
-			continue;
-		};
-		if seen.contains(&id) {
-			continue;
-		}
-		found.extend(
-			readable(manifest(root, id))?
-				.map(|record| record.checkpoint)
-				.filter(|copy| copy.space == space && copy.id == id),
-		);
-	}
-	found.sort_by_key(|copy| {
-		std::cmp::Reverse((copy.through_step, copy.execution_generation, copy.saved_at))
-	});
-	Ok(found)
-}
-
 /// The checkpoint with the digest that its archive has now. `None` if that cannot be read.
 fn measured(
 	root: &Path,
@@ -290,32 +263,24 @@ fn inspect_space(root: &Path, auth: RunAuthority, access: Access) -> io::Result<
 		fs::remove_file(root.join("current"))?;
 		fs::remove_dir_all(live(root, generation))?;
 	}
+	// A manifest that no transaction committed can be here too, for the same step as a committed one,
+	// and does not tell. So nothing is looked up but what the Run names and what that leads to.
 	let mut copies = Vec::new();
-	let mut next = access.committed;
+	let mut pending: VecDeque<_> = access.committed.iter().map(|copy| copy.id).collect();
 	let mut seen = HashSet::new();
-	while let Some(id) = next {
+	while let Some(id) = pending.pop_front() {
 		if !seen.insert(id) {
-			break;
+			continue;
 		}
 		let record = readable(manifest(root, id))?
 			.filter(|record| record.checkpoint.space == access.space && record.checkpoint.id == id);
-		let Some(record) = record else {
-			// Nothing here tells any more what came before it.
-			for copy in unlinked(root, access.space, &seen)? {
-				copies.extend(measured(root, copy)?);
-			}
-			break;
-		};
-		next = record.previous;
-		copies.extend(measured(root, record.checkpoint)?);
+		if let Some(record) = record {
+			pending.extend(record.previous);
+			copies.extend(measured(root, record.checkpoint)?);
+		}
 	}
 	Ok(Volume::Lost(copies))
 }
-
-/// The checkpoints that recovery can still use: the new one, which may never be committed, the
-/// committed one and what that falls back to. A Run saves with each step, so what came before has to
-/// go. `None` if the committed manifest is not here to tell.
-type Kept = Option<Vec<Uuid>>;
 
 /// Remove the local archives and manifests of all other checkpoints.
 fn forget_older(root: &Path, kept: &[Uuid]) -> io::Result<()> {
@@ -341,7 +306,7 @@ fn checkpoint_space(
 	auth: RunAuthority,
 	access: Access,
 	through_step: u64,
-) -> io::Result<(Manifest, Kept)> {
+) -> io::Result<(Manifest, Vec<Uuid>)> {
 	if current(root, auth)? != Some(auth.generation) {
 		return Err(io::Error::other("Scratch volume unavailable"));
 	}
@@ -351,23 +316,18 @@ fn checkpoint_space(
 	fs::create_dir_all(root.join("archives"))?;
 	fs::create_dir(&destination)?;
 	let sha256 = tree::measure(&volume, Some(&destination))?;
-	let committed = match access.committed {
-		Some(id) => readable(manifest(root, id))?,
+	let previous = scratch_fallback(&access.committed, &sha256).map(|copy| copy.id);
+	// After a way back, only the manifest of the committed one names what comes before it.
+	let before = match access.newest() {
+		Some(id) => readable(manifest(root, id))?.and_then(|record| record.previous),
 		None => None,
 	};
-	let before = committed.as_ref().and_then(|record| record.previous);
-	// Most steps change no file. A copy of the same files is no way back from a damaged one, so
-	// fall back to the last one that differs.
-	let is_unchanged = committed
-		.as_ref()
-		.is_some_and(|record| record.checkpoint.sha256 == sha256);
-	let previous = before.filter(|_| is_unchanged).or(access.committed);
-	let kept: Kept = (committed.is_some() || access.committed.is_none()).then(|| {
-		[Some(id), access.committed, before]
-			.into_iter()
-			.flatten()
-			.collect()
-	});
+	// The checkpoints that recovery can still use: the new one, which may never be committed, the
+	// committed ones and what those fall back to. A Run saves with each step, so the rest has to go.
+	let kept: Vec<_> = std::iter::once(id)
+		.chain(access.committed.iter().map(|copy| copy.id))
+		.chain(before)
+		.collect();
 	let manifest = Manifest {
 		checkpoint: ScratchCheckpoint {
 			id,
@@ -381,9 +341,7 @@ fn checkpoint_space(
 	};
 	fs::create_dir_all(root.join("manifests"))?;
 	fs::write(manifest_path(root, id), serde_json::to_vec(&manifest)?)?;
-	if let Some(kept) = &kept {
-		forget_older(root, kept)?;
-	}
+	forget_older(root, &kept)?;
 	Ok((manifest, kept))
 }
 
@@ -431,7 +389,7 @@ impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 		}
 		let copy = copy.cloned();
 		self.fenced(outside, auth, move |root, access| {
-			if copy.as_ref().map(|c| c.id) != access.committed || current(root, auth)?.is_some() {
+			if copy.as_ref().map(|c| c.id) != access.newest() || current(root, auth)?.is_some() {
 				return Err(io::Error::other("Scratch volume or selection changed"));
 			}
 			match copy {
@@ -481,20 +439,29 @@ impl<R: WorkspaceRepository> ScratchStorage for RunScratch<R> {
 
 	async fn purge(&self, outside: &mut OutsideTx, space: ScratchSpace) -> Result<()> {
 		let lock = self.lock(outside, space).await?;
-		let stored = self
+		let (stored, is_named) = self
 			.repository
 			.read_workspace(outside, space.workspace_id, move |state, _| {
-				let run = state.task(space.task_id)?.run(space.run_id)?;
-				if run.scratch_to_delete() != Some(space) {
+				let task = state.task(space.task_id)?;
+				if task.run(space.run_id)?.scratch_to_delete() != Some(space) {
 					return Err(denied());
 				}
-				blobs::catalogue(state, space)
+				let is_named = task.keeps_scratch(space.run_id);
+				Ok((blobs::catalogue(state, space)?, is_named))
 			})
 			.await?;
 		let root = self.directory(space);
 		disk(outside, move || purge_space(&root, lock)).await?;
 		if let Some(blobs) = &self.blobs {
 			self.forget(outside, space, &**blobs, stored).await?;
+		}
+		if is_named {
+			self.repository
+				.transact(outside, space.workspace_id, move |state, _| {
+					state.task_mut(space.task_id)?.forget_scratch(space.run_id);
+					Ok(())
+				})
+				.await?;
 		}
 		Ok(())
 	}

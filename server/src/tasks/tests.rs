@@ -19,6 +19,7 @@ use aidash_domain::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Duration;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use sqlx::Connection as _;
 use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -1133,4 +1134,68 @@ impl BlobStore for Gate {
 	async fn abort_staged_at(&self, _: OutsideIo<'_>, _: StagedBlob) -> Result<()> {
 		unreachable!("only read")
 	}
+}
+
+/// Regression: the phase came from the transaction that made the change and its time from a later
+/// one, so a Run that a Worker took in between was "ready" since the moment it began to run.
+#[tokio::test]
+async fn a_run_taken_right_after_a_stop_or_a_redo_is_shown_as_of_one_moment() {
+	let (db, store, ws, person) = workspace().await;
+	let api = Api {
+		store: &store,
+		ws,
+		person,
+	};
+	let runs = test_root(async |outside| {
+		let runs = api.start(outside).await;
+		let waiting = runs[2];
+		store
+			.transact(outside, ws, move |state, now| {
+				state.leave(waiting, aidash_domain::task::Leave::Yield, now)
+			})
+			.await
+			.unwrap();
+		runs
+	})
+	.await;
+	// From now on a Worker takes every Run that is ready before anybody can read what a change left.
+	// The trigger runs in the transaction of that change, under the Workspace lock that it holds.
+	let mut owner = sqlx::PgConnection::connect(&db.owner_url).await.unwrap();
+	sqlx::raw_sql(
+		"CREATE FUNCTION public.test_take_runs() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			UPDATE public.task_runs SET phase = 'running',
+				execution_generation = execution_generation + 1,
+				lease_holder_worker_id = 'rival', lease_expires_at = now() + interval '1 hour',
+				phase_changed_at = clock_timestamp()
+			WHERE workspace_id = NEW.workspace_id AND phase = 'ready';
+			RETURN NULL;
+		END $$;
+		CREATE CONSTRAINT TRIGGER test_take_runs AFTER INSERT OR UPDATE ON public.task_runs
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.phase IN ('ready', 'stopped'))
+			EXECUTE FUNCTION public.test_take_runs();",
+	)
+	.execute(&mut owner)
+	.await
+	.unwrap();
+	let task = runs[0].task_id;
+	test_root(async |outside| {
+		for (run, action) in [(runs[1], "stop"), (runs[0], "redo")] {
+			let route = format!("tasks/{task}/runs/{}/{action}", run.run_id);
+			let reply = api.json(outside, None, &route, Some(json!({}))).await;
+			let shown = if action == "redo" {
+				&reply["task"]
+			} else {
+				&reply
+			};
+			let now = api
+				.json(outside, None, &format!("tasks/{task}"), None)
+				.await;
+			assert_eq!(shown, &now, "{action}");
+			let phases = shown["runs"].as_array().unwrap().iter();
+			let taken = phases.filter(|run| run["phase"] == "running").count();
+			assert_eq!(taken, 2, "{action}");
+		}
+	})
+	.await;
 }

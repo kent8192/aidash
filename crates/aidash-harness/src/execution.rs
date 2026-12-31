@@ -51,13 +51,7 @@ fn commit(
 	step: u64,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	state.admit(auth, now)?;
-	state
-		.task_mut(auth.task_id)?
-		.runs
-		.get_mut(&auth.run_id)
-		.ok_or_else(|| Error::NotFound("Run".into()))?
-		.checkpoint_scratch(&auth, copy.id, step, &copy.sha256, now)?;
+	state.commit_scratch(auth, copy.id, step, &copy.sha256, now)?;
 	Ok(())
 }
 

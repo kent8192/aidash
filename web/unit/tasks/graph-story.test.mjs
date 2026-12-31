@@ -184,6 +184,61 @@ test("a bill that comes late belongs to the call that it names", () => {
   assert.deepEqual([calls, input, cost], [2, 300, 5]);
 });
 
+test("a call that was given up ends there, and a late bill opens no second one", () => {
+  const call = (attempt_id) => ({ payload: { attempt_id } });
+  const asked = [
+    row("dispatch_started", -30, call("a")),
+    row("dispatch_started", -20, call("b")),
+  ];
+  const given_up = done("dispatch_finished", -21, {
+    ...call("a"),
+    started_at: minutes(-30),
+    status: "unknown",
+  });
+  const answered = done("dispatch_finished", -19, {
+    ...call("b"),
+    status: "completed",
+  });
+  const bill = done("dispatch_finished", -5, {
+    ...call("a"),
+    started_at: minutes(-30),
+    status: "completed",
+    input_tokens: 100,
+    output_tokens: 10,
+    cost_nanocredits: 5,
+  });
+  const waiting = run({
+    phase: "waiting_for_human",
+    wait_reason: "human_question",
+  });
+  const nodeOf = (activities) =>
+    tell(records({ task: { runs: [waiting] }, activities })).runs[0];
+
+  assert.equal(
+    runAt(nodeOf([...asked, answered]), at(0)).state,
+    "thinking",
+    "without its end, the call goes on",
+  );
+  const rows = [...asked, given_up, answered];
+  for (const log of [rows, [...rows, bill]]) {
+    const node = nodeOf(log);
+    assert.equal(node.turns.length, 2);
+    assert.equal(node.turns[0].until, at(-21));
+    assert.notEqual(runAt(node, at(0)).state, "thinking");
+    assert.equal(presentAt({ runs: [node] }, at(0)).busy, 0);
+  }
+  const [lost] = nodeOf(rows).turns;
+  assert.deepEqual([lost.status, lost.input], ["unknown", null]);
+  const [{ status, refused, input, output, cost }] = nodeOf([
+    ...rows,
+    bill,
+  ]).turns;
+  assert.deepEqual(
+    { status, refused, input, output, cost },
+    { status: "completed", refused: false, input: 100, output: 10, cost: 5 },
+  );
+});
+
 test("a status is free text, and only its sense counts", () => {
   const refused = (status) =>
     readActivity([done("dispatch_finished", -1, { status })], null).turns[0]

@@ -34,6 +34,7 @@ mod discussion;
 mod engine;
 mod execution;
 mod judgment;
+mod scratch;
 mod waits;
 pub use activity::{CountedCall, CountedReply, ToolStep};
 pub use alerts::RunCensus;
@@ -41,6 +42,7 @@ pub use billing::{InferenceRoute, InferenceUsage, Spending};
 pub use contexts::{CONVERSATION, Contexts};
 pub use demand::worker_demand;
 pub use engine::RunDefinition;
+pub use scratch::{CommittedCopy, scratch_fallback};
 
 #[derive(Clone)]
 pub struct WorkspaceState {
