@@ -10,8 +10,9 @@
 
 # CI fails below this. Raise it with each change that adds E2E coverage; never
 # lower it to land a change.
-# Measured once more for ADR 0284: 46.21% in CI run 52892379134.
-threshold = 46.0
+# Measured at 53.13% after the server failure-path tests: CI run 52975435046, with
+# execution shard 1 from CI run 52960942911.
+threshold = 53.0
 # Agreed goal for the program in Issue #1127.
 target = 90.0
 # The union must strictly exceed this percentage, before rounding.
