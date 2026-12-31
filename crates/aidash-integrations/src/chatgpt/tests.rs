@@ -469,6 +469,95 @@ async fn refresh_reply_loss_is_distinct_from_a_confirmed_rejection(
 	);
 }
 
+/// An authorization whose discovery works and names `token_endpoint`.
+async fn with_token_endpoint(token_endpoint: String) -> (ChatgptAuthorization, Server) {
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let discovery = json!({
+		"issuer": ISSUER,
+		"token_endpoint": token_endpoint,
+		"jwks_uri": format!("{url}/jwks"),
+		"revocation_endpoint": format!("{url}/oauth/revoke"),
+	});
+	let app = Router::new().route("/discovery", get(move || async move { Json(discovery) }));
+	let server = Server(tokio::spawn(async move {
+		axum::serve(listener, app).await.unwrap();
+	}));
+	(
+		ChatgptAuthorization::at(
+			reqwest::Client::builder().no_proxy().build().unwrap(),
+			format!("{url}/discovery"),
+			format!("{url}/v1"),
+		),
+		server,
+	)
+}
+
+/// No byte of the refresh token left this host, so it is still unspent.
+#[tokio::test]
+async fn a_refused_connection_leaves_the_refresh_token_unspent() {
+	let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let endpoint = format!("http://{}/oauth/token", closed.local_addr().unwrap());
+	drop(closed);
+	let (authorization, _server) = with_token_endpoint(endpoint).await;
+	let result = authorization
+		.refresh("oaiapp_1", &"refresh-0".to_owned().into())
+		.await;
+	assert!(
+		matches!(result, Err(RefreshFailure::Unavailable(_))),
+		"an unsent refresh token must stay usable"
+	);
+}
+
+/// A rate limit answers before the grant is looked at.
+#[tokio::test]
+async fn a_rate_limited_refresh_leaves_the_refresh_token_unspent() {
+	let (authorization, seen, _server) = fake(
+		(
+			StatusCode::TOO_MANY_REQUESTS,
+			json!({"error":"rate_limit_exceeded"}),
+		),
+		StatusCode::OK,
+		ok_models(),
+	)
+	.await;
+	let result = authorization
+		.refresh("oaiapp_1", &"refresh-0".to_owned().into())
+		.await;
+	assert_eq!(seen.lock().unwrap().token_forms.len(), 1);
+	assert!(
+		matches!(result, Err(RefreshFailure::Unavailable(_))),
+		"a rate-limited refresh token must stay usable"
+	);
+}
+
+/// The provider had the request, so the grant may have rotated.
+#[rstest::rstest]
+#[case::before_the_status(b"")]
+#[case::inside_the_body(b"HTTP/1.1 200 OK\r\ncontent-length: 512\r\n\r\n{\"access_token\":")]
+#[tokio::test]
+async fn a_connection_lost_after_the_request_stays_ambiguous(#[case] partial: &'static [u8]) {
+	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let endpoint = format!("http://{}/oauth/token", listener.local_addr().unwrap());
+	let _token = Server(tokio::spawn(async move {
+		loop {
+			let (mut stream, _) = listener.accept().await.unwrap();
+			let mut request = Vec::new();
+			while !String::from_utf8_lossy(&request).contains("refresh-0") {
+				assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+			}
+			stream.write_all(partial).await.unwrap();
+			stream.shutdown().await.unwrap();
+		}
+	}));
+	let (authorization, _server) = with_token_endpoint(endpoint).await;
+	let result = authorization
+		.refresh("oaiapp_1", &"refresh-0".to_owned().into())
+		.await;
+	assert!(matches!(result, Err(RefreshFailure::Ambiguous(_))));
+}
+
 #[tokio::test]
 async fn refresh_discovery_failure_is_safe_to_retry_before_dispatch() {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

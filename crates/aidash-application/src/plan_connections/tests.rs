@@ -9,6 +9,8 @@ const WORKSPACE: aidash_domain::WorkspaceId = aidash_domain::WorkspaceId::new(Uu
 const HOST: &str = "urn:uuid:0d5c0e5e-5d5a-4c4b-9a8e-1b2c3d4e5f60";
 /// The External Identity whose session connects in these tests.
 const IDENTITY: Uuid = Uuid::from_u128(1);
+/// How often a refresh tries to commit its rotated metadata.
+const COMMIT_ATTEMPTS: usize = 3;
 #[derive(Clone, Default)]
 struct Data {
 	rows: BTreeMap<Uuid, PlanConnection>,
@@ -23,6 +25,8 @@ struct Data {
 	/// Commits that apply and then fail, as a connection lost before the
 	/// answer would.
 	unanswered_commits: usize,
+	/// Refresh dispatch records that fail before applying anything.
+	failing_dispatches: usize,
 	/// The read that settles a failed commit is not answered either.
 	unsettled: bool,
 	/// What another worker commits right after the next snapshot is read.
@@ -439,6 +443,10 @@ impl Repository for Repo {
 		if claim != expected {
 			return Ok(false);
 		}
+		if data.failing_dispatches > 0 {
+			data.failing_dispatches -= 1;
+			return Err(Error::Internal("database unavailable".into()));
+		}
 		if lease_until <= now {
 			data.claims.insert(
 				row.id,
@@ -514,6 +522,7 @@ impl Repository for Repo {
 			},
 		);
 		data.events.push(event.into());
+		data.answer_commit()?;
 		Ok(CommitRefreshOutcome::Committed)
 	}
 	async fn commit_recovered(
@@ -862,8 +871,14 @@ struct FakeStore(
 struct Failing {
 	add_version: bool,
 	passing_versions: usize,
+	/// Writes that fail after `passing_versions`, before later ones succeed.
+	failing_versions: usize,
+	/// The failing writes land all the same: only their answer is lost.
+	unanswered_versions: bool,
 	destroy: bool,
 	passing_destroys: usize,
+	/// Destroys that fail before later ones succeed.
+	failing_destroys: usize,
 	delete: bool,
 	/// Fail a version read, optionally removing it after it was listed.
 	read: Option<(String, bool)>,
@@ -915,22 +930,35 @@ impl Store for FakeStore {
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String> {
+		let lost = || {
+			Error::upstream(
+				crate::upstream::Service::SecretStore,
+				"write secret",
+				"store unavailable",
+			)
+		};
+		let mut unanswered = false;
 		{
 			let mut faults = self.1.lock().unwrap();
 			if faults.passing_versions > 0 {
 				faults.passing_versions -= 1;
 			} else if faults.add_version {
-				return Err(Error::upstream(
-					crate::upstream::Service::SecretStore,
-					"write secret",
-					"store unavailable",
-				));
+				return Err(lost());
+			} else if faults.failing_versions > 0 {
+				faults.failing_versions -= 1;
+				unanswered = faults.unanswered_versions;
+				if !unanswered {
+					return Err(lost());
+				}
 			}
 		}
 		let mut state = self.0.lock().unwrap();
 		let versions = state.get_mut(resource).unwrap();
 		let n = versions.keys().max().copied().unwrap_or(0) + 1;
 		versions.insert(n, key.expose_secret().to_owned());
+		if unanswered {
+			return Err(lost());
+		}
 		Ok(format!("{resource}/versions/{n}"))
 	}
 	async fn versions(
@@ -980,7 +1008,8 @@ impl Store for FakeStore {
 			let mut faults = self.1.lock().unwrap();
 			if faults.passing_destroys > 0 {
 				faults.passing_destroys -= 1;
-			} else if faults.destroy {
+			} else if faults.destroy || faults.failing_destroys > 0 {
+				faults.failing_destroys = faults.failing_destroys.saturating_sub(1);
 				return Err(Error::upstream(
 					crate::upstream::Service::SecretStore,
 					"write secret",
@@ -1062,6 +1091,11 @@ struct Calls {
 	refreshes: usize,
 	revoked: Vec<String>,
 }
+#[derive(Default)]
+struct Gate {
+	arrived: tokio::sync::Notify,
+	answer: tokio::sync::Notify,
+}
 struct FakeAuthorization {
 	scope: Option<String>,
 	id_token_valid: bool,
@@ -1076,6 +1110,8 @@ struct FakeAuthorization {
 	/// Runs to its end while the next revocation is in flight.
 	during_revoke: StdMutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
 	refresh: RefreshMode,
+	/// Each refresh reports its arrival here and waits to be answered.
+	gate: Option<Arc<Gate>>,
 	revoke_fails: bool,
 	calls: StdMutex<Calls>,
 }
@@ -1090,6 +1126,7 @@ impl Default for FakeAuthorization {
 			reconnect_during_revoke: StdMutex::new(None),
 			during_revoke: StdMutex::new(None),
 			refresh: RefreshMode::Ok,
+			gate: None,
 			revoke_fails: false,
 			calls: StdMutex::new(Calls {
 				exchanges: 0,
@@ -1146,6 +1183,10 @@ impl Authorization for FakeAuthorization {
 			calls.refreshes
 		};
 		assert!(refresh_token.expose_secret().starts_with("refresh-"));
+		if let Some(gate) = &self.gate {
+			gate.arrived.notify_one();
+			gate.answer.notified().await;
+		}
 		match self.refresh {
 			RefreshMode::Ok => Ok(issued(
 				&format!("access-r{n}"),
@@ -2265,12 +2306,184 @@ async fn an_unconfirmed_commit_does_not_revoke_the_grant() {
 	.unwrap();
 }
 
+/// A connection whose access token must be refreshed, and its pin.
+async fn expiring(authorization: FakeAuthorization) -> (Fixture, Pin) {
+	let fixture = fixture(authorization);
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	set_row(&fixture, |row| row.access_expires_at = Utc::now()).await;
+	let pin = only_row(&fixture).await.pin();
+	(fixture, pin)
+}
+async fn bearer(fixture: &Fixture, pin: &Pin) -> Result<String> {
+	crate::OutsideTx::test_root(async |outside| {
+		fixture.service.bearer(outside, &owner(), pin).await
+	})
+	.await
+	.map(|token| token.expose_secret().to_owned())
+}
+
+/// The provider spends the old refresh token when it answers, so a caller that
+/// is gone by then must not take the only copy of the new one with it.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_caller_does_not_lose_the_rotated_tokens() {
+	let gate = Arc::new(Gate::default());
+	let (fixture, pin) = expiring(FakeAuthorization {
+		gate: Some(gate.clone()),
+		..FakeAuthorization::default()
+	})
+	.await;
+	{
+		let mut call = Box::pin(bearer(&fixture, &pin));
+		tokio::select! {
+			_ = &mut call => panic!("the refresh is still unanswered"),
+			() = gate.arrived.notified() => {}
+		}
+	}
+	gate.answer.notify_one();
+	tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		while only_row(&fixture).await.refreshed_at.is_none() {
+			tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+		}
+	})
+	.await
+	.expect("the refresh goes on without its caller");
+	assert!(
+		fixture
+			.repo
+			.0
+			.lock()
+			.await
+			.events
+			.contains(&"plan_connection.refreshed".to_owned())
+	);
+	assert_eq!(bearer(&fixture, &pin).await.unwrap(), "access-r1");
+	assert_eq!(only_row(&fixture).await.state, State::Active);
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 1);
+}
+
+/// A Run that loses its lease is drained before its successor starts: the
+/// drain waits for the refresh and does not abort it.
+#[tokio::test(start_paused = true)]
+async fn draining_a_run_waits_for_its_refresh() {
+	use crate::task_group::{CleanupOwner, DrainSupervisor, try_spawn_independent_root};
+	let gate = Arc::new(Gate::default());
+	let (fixture, pin) = expiring(FakeAuthorization {
+		gate: Some(gate.clone()),
+		..FakeAuthorization::default()
+	})
+	.await;
+	let fixture = Arc::new(fixture);
+	let run = DrainSupervisor::new(1);
+	let called = fixture.clone();
+	let call = try_spawn_independent_root(
+		|_| {},
+		CleanupOwner::AbortUnder(run.clone()),
+		None,
+		move |outside| {
+			Box::pin(async move { called.service.bearer(outside, &owner(), &pin).await })
+		},
+	)
+	.unwrap();
+	gate.arrived.notified().await;
+	let mut drained = Box::pin(run.abort_and_drain());
+	assert!(
+		tokio::time::timeout(std::time::Duration::from_secs(1), &mut drained)
+			.await
+			.is_err(),
+		"the drain waits for the refresh"
+	);
+	gate.answer.notify_one();
+	drained.await;
+	assert!(call.try_join().await.is_err(), "the Run itself was aborted");
+	let row = only_row(&fixture).await;
+	assert_eq!(row.state, State::Active);
+	assert!(row.refreshed_at.is_some());
+}
+
+/// The rotated pair exists only in memory until the Store has it, so a
+/// failing write is tried again before the grant is given up.
+#[rstest::rstest]
+#[case::refused(false, 0)]
+#[case::unanswered(true, 0)]
+// One stored copy only: recovery refuses to choose between two.
+#[case::unanswered_then_recovered(true, COMMIT_ATTEMPTS)]
+#[tokio::test(start_paused = true)]
+async fn a_failing_store_write_is_retried_before_the_grant_is_revoked(
+	#[case] unanswered: bool,
+	#[case] failing_commits: usize,
+) {
+	let (fixture, pin) = expiring(FakeAuthorization::default()).await;
+	{
+		let mut faults = fixture.store.1.lock().unwrap();
+		faults.passing_versions = 1; // the intent
+		faults.failing_versions = 2;
+		faults.unanswered_versions = unanswered;
+	}
+	fixture.repo.0.lock().await.failing_commits = failing_commits;
+	let first = bearer(&fixture, &pin).await;
+	if failing_commits == 0 {
+		assert_eq!(first.unwrap(), "access-r1");
+	} else {
+		assert!(first.is_err());
+		fixture.repo.0.lock().await.expire_claims();
+	}
+	assert_eq!(bearer(&fixture, &pin).await.unwrap(), "access-r1");
+	assert_eq!(only_row(&fixture).await.state, State::Active);
+	let calls = fixture.authorization.calls.lock().unwrap();
+	assert!(calls.revoked.is_empty());
+	assert_eq!(calls.refreshes, 1);
+}
+
+/// A commit that failed, or whose answer was lost, still serves this call.
+#[rstest::rstest]
+#[case::refused(COMMIT_ATTEMPTS - 1, 0)]
+#[case::unanswered(0, 1)]
+#[tokio::test(start_paused = true)]
+async fn a_failing_metadata_commit_is_retried(#[case] failing: usize, #[case] unanswered: usize) {
+	let (fixture, pin) = expiring(FakeAuthorization::default()).await;
+	{
+		let mut data = fixture.repo.0.lock().await;
+		data.failing_commits = failing;
+		data.unanswered_commits = unanswered;
+	}
+	assert_eq!(bearer(&fixture, &pin).await.unwrap(), "access-r1");
+	assert_eq!(fixture.store.plaintexts().len(), 1);
+}
+
+/// The old refresh token is unspent, so a database that fails while the
+/// refresh is taken back must not cost the connection.
+#[rstest::rstest]
+#[case::dispatch_record(RefreshMode::Ok, 1, 0)]
+#[case::intent_cleanup(RefreshMode::Unavailable, 0, 2)]
+#[tokio::test(start_paused = true)]
+async fn an_unspent_token_survives_a_failing_database(
+	#[case] refresh: RefreshMode,
+	#[case] failing_dispatches: usize,
+	#[case] failing_destroys: usize,
+) {
+	let (fixture, pin) = expiring(FakeAuthorization {
+		refresh,
+		..FakeAuthorization::default()
+	})
+	.await;
+	fixture.repo.0.lock().await.failing_dispatches = failing_dispatches;
+	fixture.store.1.lock().unwrap().failing_destroys = failing_destroys;
+	assert!(bearer(&fixture, &pin).await.is_err());
+	fixture.repo.0.lock().await.expire_claims();
+	let next = bearer(&fixture, &pin).await;
+	assert!(
+		!matches!(next, Err(Error::Plan(Failure::NeedsReconnection))),
+		"{next:?}"
+	);
+	assert_eq!(only_row(&fixture).await.state, State::Active);
+}
+
 /// A failed replacement Store write is gracefully revoked and discarded.
 /// A metadata commit failure leaves the durable replacement recoverable.
 #[rstest::rstest]
 #[case::store_write(true, 0, false)]
 #[case::unconfirmed_revoke(true, 0, true)]
-#[case::metadata_commit(false, 1, false)]
+#[case::metadata_commit(false, COMMIT_ATTEMPTS, false)]
 #[tokio::test]
 async fn rotated_tokens_are_abandoned_only_before_local_durability(
 	#[case] store_fails: bool,
@@ -2494,7 +2707,7 @@ async fn recovery_after_partial_disconnect_keeps_revocation_unconfirmed(
 	fixture.service.authorization = fixture.authorization.clone();
 	set_row(&fixture, |row| row.access_expires_at = Utc::now()).await;
 	let before = only_row(&fixture).await;
-	fixture.repo.0.lock().await.failing_commits = 1;
+	fixture.repo.0.lock().await.failing_commits = COMMIT_ATTEMPTS;
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| fixture
 			.service
@@ -3080,7 +3293,7 @@ async fn a_stale_rotation_receipt_never_replaces_a_reconnected_grant() {
 	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
 	set_row(&fixture, |row| row.access_expires_at = Utc::now()).await;
 	let pin = only_row(&fixture).await.pin();
-	fixture.repo.0.lock().await.failing_commits = 1;
+	fixture.repo.0.lock().await.failing_commits = COMMIT_ATTEMPTS;
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| fixture
 			.service
