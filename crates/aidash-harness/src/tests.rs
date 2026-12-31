@@ -1,4 +1,6 @@
 use super::*;
+
+mod notices;
 use crate::{
 	agent::Progress,
 	execution::terminal::{self, OutcomeSink},
@@ -42,6 +44,7 @@ struct Transport {
 	replies: Mutex<VecDeque<Result<ModelResponse>>>,
 	refresh: AtomicBool,
 	started: tokio::sync::Notify,
+	resume: tokio::sync::Notify,
 }
 impl Transport {
 	fn reply(&self, calls: Vec<ToolCall>, text: &str) {
@@ -73,7 +76,14 @@ impl ModelProvider for Transport {
 		let next = self.replies.lock().unwrap().pop_front();
 		match next {
 			Some(result) => result,
-			None => std::future::pending().await,
+			None => {
+				self.resume.notified().await;
+				self.replies
+					.lock()
+					.unwrap()
+					.pop_front()
+					.expect("a delayed model reply")
+			}
 		}
 	}
 	async fn infer_attempt(
@@ -108,6 +118,10 @@ impl Runtime for Environment {
 
 	async fn bind(&self, _: &mut OutsideTx, _: &TaskRun, _: AttemptId) -> Result<Binding> {
 		let tools = [
+			"message_post",
+			"message_read",
+			"participant_list",
+			"peer_wait",
 			"candidate_submit",
 			"help_request",
 			"specialist_create",
@@ -1067,6 +1081,10 @@ async fn aidashs_own_loop_records_the_same_kinds_of_steps_as_an_external_agent()
 			.transact(outside, fx.space.workspace_id, move |state, now| {
 				let owner = state.tenant.owner_identity_id;
 				let question = aidash_domain::message::NewMessage {
+					recipient_run_ids: vec![fx.space.run_id],
+					priority: Default::default(),
+					reason: None,
+					task_seq: 0,
 					id: Uuid::new_v4().into(),
 					reply_to: None,
 					board_kind: Some(aidash_domain::message::BoardEntryKind::Question),

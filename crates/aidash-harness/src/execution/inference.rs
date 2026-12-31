@@ -9,11 +9,39 @@ use aidash_domain::{
 use uuid::Uuid;
 
 impl<R: WorkspaceRepository + 'static> Worker<R> {
+	async fn interrupt_inference(
+		&self,
+		outside: &mut OutsideTx,
+		auth: RunAuthority,
+		id: AttemptId,
+	) -> Result<bool> {
+		let Some(urgent) = self
+			.repository
+			.read_workspace(outside, auth.workspace_id, move |state, now| {
+				state.next_urgent(auth, now)
+			})
+			.await?
+		else {
+			return Ok(false);
+		};
+		self.repository
+			.transact(outside, auth.workspace_id, move |state, now| {
+				if !crate::activity::interrupt(state, auth, urgent, now)? {
+					return Ok(false);
+				}
+				dispatch::settle(state, id, UsageOutcome::Unknown, now)?;
+				Progress::retry(state, auth, id)?;
+				Ok(true)
+			})
+			.await
+	}
+
 	pub(super) async fn infer(
 		&self,
 		outside: &mut OutsideTx,
 		auth: RunAuthority,
 		run: TaskRun,
+		news: &mut watch::Receiver<u64>,
 	) -> Result<Action> {
 		let mut retry = PlanRetry::default();
 		loop {
@@ -54,10 +82,43 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				Ok(request) => request,
 			};
 
-			let response = binding
-				.provider
-				.infer_attempt(outside, request, binding.progress.as_ref(), &mut retry)
-				.await;
+			// Provider IO and the authoritative recheck each need their own OutsideTx.
+			// Join the provider on cancellation too, so a receipt that raced the
+			// cancellation is accounted for even though its output is discarded.
+			let (cancel, cancelled) = tokio::sync::oneshot::channel();
+			let mut inference = spawn_isolated_root(outside, move |child| {
+				Box::pin(async move {
+					let response = tokio::select! {
+						biased;
+						response = binding.provider.infer_attempt(child, request, binding.progress.as_ref(), &mut retry) => Some(response),
+						_ = cancelled => None,
+					};
+					(response, retry)
+				})
+			});
+			let result = loop {
+				tokio::select! {
+					biased;
+					finished = inference.wait() => break Some(finished.value),
+					_ = wait_for_news(news), if run.role_kind == RunKind::Participant => {
+						if self.interrupt_inference(outside, auth, id).await? {
+							let _ = cancel.send(());
+							if let (Some(late), _) = inference.join().await.value {
+								let receipt = model_calls::usage(&late);
+								self.repository.transact(outside, auth.workspace_id, move |state, now| {
+									dispatch::settle(state, id, receipt, now)
+								}).await?;
+							}
+							break None;
+						}
+					}
+				}
+			};
+			let Some((Some(response), plan)) = result else {
+				retry = PlanRetry::default();
+				continue;
+			};
+			retry = plan;
 			let usage = model_calls::usage(&response);
 
 			let refreshed = retry.take().is_some();

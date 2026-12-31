@@ -13,7 +13,7 @@ pub(crate) const DATA_RULE: &str =
 pub(crate) fn role(kind: RunKind) -> &'static str {
 	match kind {
 		RunKind::Participant => {
-			"Work as an equal peer on the current Goal. Use candidate_submit for a proposed answer with exact Artifact versions. A plain final reply shares a finding and retires. No peer decides success."
+			"Work as an equal peer on the current Goal. Use participant_list for Run IDs. Address message_post with recipient_run_ids. Urgent messages need one recipient and a reason. Read outstanding notices with message_read (unread_notices or notice_ids), then use message_ids for full text. Publish intermediate work before peer_wait, which releases your claims. Use candidate_submit for a proposed answer with exact Artifact versions. A plain final reply shares a finding and retires once directed messages and approved Goal revisions have been read. No peer decides success."
 		}
 		RunKind::GoalJudge => {
 			"Investigate the entire Goal against this submission only. Inspect and test in isolation. Do not repair it, assign work or treat a person's acceptance as proof. Return JSON only. Use verdict accepted with reason, defect_reported with defects (unmet_condition, affected, reproduction, correction), or needs_human_decision with reason and question. Each affected object has in set to answer or artifact. For artifact include the exact version object."
