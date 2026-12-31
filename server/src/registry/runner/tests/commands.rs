@@ -1,6 +1,9 @@
 //! Which requests the Runner gets for one Script call, and under whose authority.
 use super::*;
-use crate::{registry::tests::participant, testing::tenant_of};
+use crate::{
+	registry::tests::{participant, without_a_runner},
+	testing::tenant_of,
+};
 use aidash_domain::{
 	ids::{ExecutionGeneration, RunId, TaskId},
 	registry::bindings::QualifiedRef,
@@ -197,6 +200,9 @@ async fn a_call_starts_once_in_a_pod_that_only_a_run_keeps(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_starts_only_what_was_reserved_and_can_be_stopped_until_it_ended() {
+	if !without_a_runner().await {
+		return;
+	}
 	let (_db, store, ws, person) = workspace().await;
 	let front = Front::start(None).await;
 	test_root(async |outside| {

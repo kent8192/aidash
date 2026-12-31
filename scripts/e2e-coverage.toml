@@ -10,8 +10,7 @@
 
 # CI fails below this. Raise it with each change that adds E2E coverage; never
 # lower it to land a change.
-# Measured at 53.13% after the server failure-path tests: CI run 52975435046, with
-# execution shard 1 from CI run 52960942911.
+# Measured at 53.21%, with a union of 92.68%, in CI run 52979512544.
 threshold = 53.0
 # Agreed goal for the program in Issue #1127.
 target = 90.0

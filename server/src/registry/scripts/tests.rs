@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
 	database::test_root,
-	registry::tests::participant,
+	registry::tests::{participant, without_a_runner},
 	testing::{in_tenant, tenant_of, workspace},
 };
 use http::StatusCode;
@@ -388,6 +388,9 @@ async fn the_registry_offers_the_latest_version_until_the_name_is_retired() {
 
 #[tokio::test]
 async fn a_script_that_was_not_tried_out_leaves_the_registry_as_it_was() {
+	if !without_a_runner().await {
+		return;
+	}
 	let (_fixture, store, ws, person) = workspace().await;
 	let desk = Desk {
 		store: &store,
