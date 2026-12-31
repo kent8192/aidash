@@ -100,7 +100,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   const { groups, screens, several } = useScreens();
   const name = usePersonName();
   const navigate = useNavigate();
-  const { configurator } = useSearch({ from: "/signed-in" });
+  const registry = useSearch({
+    from: "/signed-in/t/$tenant/registry",
+    shouldThrow: false,
+  });
   const pathname = useRouterState({
     select: ({ location }) => location.pathname,
   });
@@ -120,6 +123,10 @@ export function AppShell({ children }: { children: ReactNode }) {
     (inbox.isError && (statusOf(inbox.error) ?? 500) >= 500);
 
   const screen = screenOf(pathname);
+  // The address changes before the next screen has loaded, so both must agree.
+  const configurable =
+    administers && screen === "registry" && registry !== undefined;
+  const configurator = configurable ? registry.configurator : undefined;
   const [title, setTitle] = useState<string | null>(null);
   const place = title ?? (screen && copy[screen]);
   const owner = several
@@ -133,6 +140,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const configure = (session: string | undefined) =>
     navigate({
+      from: "/t/$tenant/registry",
       to: ".",
       search: (known) => ({ ...known, configurator: session }),
       replace: true,
@@ -150,7 +158,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       document.querySelector("[role=dialog]")
     )
       return;
-    if (event.key === "c" && administers) {
+    if (event.key === "c" && configurable) {
       event.preventDefault();
       if (configurator === undefined) void configure("latest");
       else prompt.current?.focus();
@@ -334,7 +342,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 </span>
               )}
             </span>
-            {administers && (
+            {configurable && (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -374,7 +382,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               {children}
             </main>
           </TitleContext>
-          {configurator !== undefined && administers && (
+          {configurator !== undefined && (
             <Suspense>
               <ConfiguratorPanel
                 key={tenant.id}
