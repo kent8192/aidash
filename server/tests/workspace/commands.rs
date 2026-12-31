@@ -56,9 +56,36 @@ async fn first_answer(process: &mut Child, client: &Client, url: &str) -> Respon
 	.expect("the process serves")
 }
 
+/// The worker answers its probe a moment before it handles SIGTERM. A signal in between ends it
+/// like any other program, so wait until Linux lists the handler. Other systems do not show it.
+async fn handles_sigterm(pid: &str) {
+	const SIGTERM: u64 = 1 << (15 - 1);
+	if !cfg!(target_os = "linux") {
+		return tokio::time::sleep(Duration::from_secs(1)).await;
+	}
+	timeout(Duration::from_secs(60), async {
+		loop {
+			let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+			let caught = status
+				.lines()
+				.find_map(|line| line.strip_prefix("SigCgt:"))
+				.expect("the signals that the process handles");
+			if u64::from_str_radix(caught.trim(), 16).unwrap() & SIGTERM != 0 {
+				break;
+			}
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("the process handles SIGTERM");
+}
+
 /// The process ends by itself, and without an error, once it gets the signal.
 async fn ends_at(mut process: Child, signal: &str) {
 	let pid = process.id().unwrap().to_string();
+	if signal == "-TERM" {
+		handles_sigterm(&pid).await;
+	}
 	let sent = Command::new("kill").args([signal, &pid]).status().await;
 	assert!(sent.unwrap().success());
 	let status = timeout(Duration::from_secs(90), process.wait())

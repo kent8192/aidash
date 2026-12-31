@@ -3,7 +3,7 @@ use super::*;
 use crate::{
 	database::test_root,
 	identity::TestBroker,
-	registry::tests::{participant, publish, skill_package},
+	registry::tests::{participant, publish, skill_package, without_a_runner},
 	testing::{connect, in_tenant, tenant_of, workspace},
 	worker::scratch::volume,
 };
@@ -779,6 +779,9 @@ async fn a_skill_shows_the_files_of_its_own_folder_and_nothing_else() {
 
 #[tokio::test]
 async fn a_call_that_names_nothing_usable_is_refused_with_its_reason() {
+	if !without_a_runner().await {
+		return;
+	}
 	let (_database, store, ws, person) = workspace().await;
 	test_root(async |outside| {
 		let damaged = upload(&store, outside, ws, person, "damaged.md", 4).await;

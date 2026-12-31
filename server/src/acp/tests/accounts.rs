@@ -1,7 +1,10 @@
 //! The account that a person has with a harness: what their Runs do with it, and what is left of a
 //! sign-in that brings none.
 use super::{turns::Scripted, *};
-use crate::http::{Reply, Request};
+use crate::{
+	http::{Reply, Request},
+	registry::tests::without_a_runner,
+};
 
 const HARNESS: &str = "claude_code";
 const PROFILE: &str = "archives/profile";
@@ -444,6 +447,9 @@ async fn a_sign_in_that_the_runner_does_not_take_is_over_at_once() {
 /// The profile that the test runs with names no Runner, as in a Deployment without one.
 #[tokio::test]
 async fn a_deployment_without_a_runner_names_the_setting_that_is_missing() {
+	if !without_a_runner().await {
+		return;
+	}
 	let (_db, store, _, person) = workspace().await;
 	let owner = Owner::of(&store, person).await;
 	let (status, answer) = told(owner.begin()).await;
