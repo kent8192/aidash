@@ -3,6 +3,7 @@ mod grpc;
 
 use crate::{Result, Store, database};
 use aidash_application::OutsideTx;
+use aidash_domain::scaling::WorkerDemand;
 use aidash_integrations::nats::WakeEvent;
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -16,7 +17,7 @@ const SAFETY: Duration = Duration::from_millis(400);
 #[derive(Clone)]
 struct Demand {
 	request: Arc<Notify>,
-	samples: broadcast::Sender<Option<u64>>,
+	samples: broadcast::Sender<Option<WorkerDemand>>,
 }
 
 impl Demand {
@@ -39,12 +40,8 @@ impl Demand {
 				return safety;
 			}
 		};
-		let slots = store
-			.worker_demand(outside)
-			.await
-			.ok()
-			.map(|d| d.demand_slots);
-		let _ = self.samples.send(slots);
+		let sample = store.worker_demand(outside).await.ok();
+		let _ = self.samples.send(sample);
 		due.map_or(safety, |at| {
 			let remaining = (at - chrono::Utc::now()).to_std().unwrap_or_default();
 			safety.min(Instant::now() + remaining.min(SAFETY))

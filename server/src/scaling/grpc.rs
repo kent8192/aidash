@@ -160,11 +160,13 @@ async fn respond(
 				let mut samples = demand.samples.subscribe();
 				demand.request.notify_one();
 				let mut previous = None;
+				let mut expired_leases = 0;
 				loop {
-					let Ok(Some(slots)) = samples.recv().await else {
+					let Ok(Some(sample)) = samples.recv().await else {
 						yield Ok(status(UNAVAILABLE));
 						return;
 					};
+					let slots = sample.demand_slots;
 					if matches!(method, Method::Metrics) {
 						yield Ok(frame(GetMetricsResponse { metric_values: vec![MetricValue {
 							metric_name: METRIC.into(), metric_value: slots as i64, metric_value_float: slots as f64,
@@ -172,10 +174,13 @@ async fn respond(
 						break;
 					}
 					let active = slots > 0;
-					if previous != Some(active) {
+					// A live lease already counts as active. Wake KEDA again when
+					// the Run becomes eligible for takeover at the same Slot count.
+					if previous != Some(active) || sample.expired_leases > expired_leases {
 						yield Ok(frame(IsActiveResponse { result: active }));
 						previous = Some(active);
 					}
+					expired_leases = sample.expired_leases;
 					if !matches!(method, Method::Stream) { break; }
 				}
 			}
