@@ -10,6 +10,7 @@ use serde_json::to_value;
 
 fn activity_row(step: &RunActivity) -> Result<RunActivities> {
 	Ok(RunActivities {
+		stream_seq: 0,
 		id: step.id.get(),
 		workspace_id: step.workspace_id.get(),
 		task_id: step.task_id.get(),

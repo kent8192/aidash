@@ -2,15 +2,20 @@ use super::*;
 use aidash_domain::{
 	Artifact, Message, Notice, RunInbox, WorkClaim,
 	message::Author,
+	notice::NoticeKind,
 	work_claims::{ClaimedResource, WorkClaimRenewal},
 };
-use reinhardt::db::orm::Model;
+
 use serde_json::{from_value, to_value};
 
-pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> {
+pub(super) async fn load(
+	tx: &mut Tx,
+	state: &mut WorkspaceState,
+	only: Option<TaskId>,
+) -> Result<()> {
 	let ws = state.workspace.id.get();
 	let mut tasks = BTreeMap::new();
-	for row in WorkClaims::rows(tx, ws).await? {
+	for row in task_rows!(WorkClaims, field_task_id, tx, ws, only) {
 		let task = TaskId::from(row.task_id);
 		tasks.insert(row.id, task);
 		state.task_mut(task)?.claims.push(WorkClaim {
@@ -31,7 +36,17 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 			waiting_run_ids: row.waiting_run_ids.into_iter().map(Into::into).collect(),
 		});
 	}
-	let mut renewals = WorkClaimRenewals::rows(tx, ws).await?;
+	let mut renewals = if only.is_none() {
+		WorkClaimRenewals::rows(tx, ws).await?
+	} else if tasks.is_empty() {
+		Vec::new()
+	} else {
+		WorkClaimRenewals::objects()
+			.filter(WorkClaimRenewals::field_workspace_id().eq(ws))
+			.filter(WorkClaimRenewals::field_claim_id().is_in(tasks.keys().copied()))
+			.all_with_executor(tx)
+			.await?
+	};
 	renewals.sort_unstable_by_key(|r| r.renewed_at);
 	for row in renewals {
 		let task = *tasks.get(&row.claim_id).ok_or_else(inconsistent)?;
@@ -45,8 +60,8 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 			expires_at: row.expires_at,
 		});
 	}
-	let mut messages = Messages::rows(tx, ws).await?;
-	messages.sort_unstable_by_key(|r| (r.created_at, r.id));
+	let mut messages = task_rows!(Messages, field_task_id, tx, ws, only);
+	messages.sort_unstable_by_key(|r| (r.task_seq, r.created_at, r.id));
 	for row in messages {
 		let author = match (row.author_kind.as_str(), row.author_id) {
 			("person", Some(id)) => Author::Person(id.into()),
@@ -59,6 +74,11 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 			workspace_id: row.workspace_id.into(),
 			task_id: row.task_id.into(),
 			author,
+			recipient_run_ids: row.recipient_run_ids.into_iter().map(Into::into).collect(),
+			priority: row.priority.parse()?,
+			reason: row.reason,
+			task_seq: number(row.task_seq)?,
+			goal_revision: row.goal_revision.map(TryInto::try_into).transpose()?,
 			reply_to_id: row.reply_to_id.map(Into::into),
 			board_kind: row.board_kind.map(TryInto::try_into).transpose()?,
 			body: row.body,
@@ -67,25 +87,65 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 			created_at: row.created_at,
 		});
 	}
-	let notices = RunNotices::objects()
-		.filter(RunNotices::field_workspace_id().eq(ws))
-		.filter(RunNotices::field_presented_at().is_null())
-		.order_by(&["created_at", "id"])
-		.all_with_executor(tx)
-		.await?;
+	let mut notices = task_rows!(RunNotices, field_task_id, tx, ws, only);
+	notices.sort_unstable_by_key(|r| (r.task_seq, r.created_at, r.id));
 	for row in notices {
-		let inbox = state
-			.task_mut(row.task_id.into())?
-			.inboxes
-			.get_mut(&row.run_id.into())
-			.ok_or_else(inconsistent)?;
-		inbox.unread.push(Notice {
+		// A system warning without an original Message has only its audit row after expiry.
+		let expired = row.payload.as_object().is_some_and(|p| p.is_empty());
+		if expired && row.message_id.is_none() {
+			continue;
+		}
+		let task = state.task_mut(row.task_id.into())?;
+		let run = row.run_id.into();
+		let task_seq = number(row.task_seq)?;
+		let kind = if let Some(id) = row.message_id
+			&& row.payload.get("excerpt").is_none()
+		{
+			let message = task
+				.messages
+				.binary_search_by_key(&task_seq, |m| m.task_seq)
+				.ok()
+				.and_then(|index| task.messages.get(index))
+				.filter(|m| m.id.get() == id)
+				.ok_or_else(inconsistent)?;
+			if expired {
+				// Keep the original link and outcome in Task views without repopulating
+				// diagnostic text. A legacy mention need not have an explicit recipient.
+				from_value(serde_json::json!({
+					"kind": row.kind,
+					"message_id": message.id,
+					"author": message.author,
+					"goal_revision": message.goal_revision,
+					"excerpt": "",
+				}))?
+			} else {
+				NoticeKind::of_message(message, run, message.reply_to_id.as_slice())
+					.ok_or_else(inconsistent)?
+			}
+		} else {
+			// Includes the original format, whose mentions did not carry explicit recipients.
+			from_value(row.payload)?
+		};
+		let notice = Notice {
 			id: row.id.into(),
-			kind: from_value(row.payload)?,
+			kind,
+			task_seq,
+			priority: row.priority.parse()?,
+			reason: row.reason,
+			delivery_state: row.delivery_state.parse()?,
+			presented_at: row.presented_at,
+			interrupted_at: row.interrupted_at,
+			grouped_with: row.grouped_with.map(Into::into),
 			created_at: row.created_at,
-		});
+		};
+		let inbox = task.inboxes.get_mut(&run).ok_or_else(inconsistent)?;
+		if notice.presented_at.is_some() {
+			inbox.presented.push(notice);
+		} else {
+			inbox.unread.push(notice);
+		}
 	}
-	let mut artifacts = Artifacts::rows(tx, ws).await?;
+	let mut artifacts = task_rows!(Artifacts, field_task_id, tx, ws, only);
 	artifacts.sort_unstable_by_key(|r| (r.created_at, r.id, r.version));
 	for row in artifacts {
 		let s = state.task_mut(row.task_id.into())?;
@@ -114,8 +174,17 @@ pub(super) async fn load(tx: &mut Tx, state: &mut WorkspaceState) -> Result<()> 
 	Ok(())
 }
 
-fn notice_row(inbox: &RunInbox, notice: &Notice, presented_at: Option<Time>) -> Result<RunNotices> {
-	let payload = to_value(&notice.kind)?;
+fn notice_row(inbox: &RunInbox, notice: &Notice) -> Result<RunNotices> {
+	let mut payload = to_value(&notice.kind)?;
+	// Reconstruct excerpts from the authorized Message. Old addressed-only-by-text
+	// deliveries must remain readable even after their first post-upgrade update.
+	let message_id = notice.kind.message_id().map(Into::into);
+	if message_id.is_some() && notice.task_seq > 0 {
+		payload
+			.as_object_mut()
+			.ok_or_else(inconsistent)?
+			.remove("excerpt");
+	}
 	Ok(RunNotices {
 		id: notice.id.get(),
 		workspace_id: inbox.workspace_id.get(),
@@ -125,38 +194,54 @@ fn notice_row(inbox: &RunInbox, notice: &Notice, presented_at: Option<Time>) -> 
 			.as_str()
 			.ok_or_else(inconsistent)?
 			.to_owned(),
-		message_id: payload
-			.get("message_id")
-			.cloned()
-			.map(from_value)
-			.transpose()?,
+		message_id,
 		payload,
+		task_seq: number(notice.task_seq)?,
+		priority: notice.priority.to_string(),
+		reason: notice.reason.clone(),
+		delivery_state: notice.delivery_state.to_string(),
+		interrupted_at: notice.interrupted_at,
+		grouped_with: notice.grouped_with.map(|id| id.get()),
 		created_at: notice.created_at,
-		presented_at,
+		presented_at: notice.presented_at,
 	})
 }
 
-async fn save_notices(
-	tx: &mut Tx,
-	old: Option<&TaskState>,
-	s: &TaskState,
-	now: Time,
-) -> Result<()> {
+async fn save_notices(tx: &mut Tx, old: Option<&TaskState>, s: &TaskState) -> Result<()> {
 	for (id, inbox) in &s.inboxes {
-		let prior = old
-			.and_then(|p| p.inboxes.get(id))
-			.map_or(&[][..], |i| i.unread.as_slice());
-		if prior == inbox.unread {
+		let prior = old.and_then(|p| p.inboxes.get(id));
+		if prior.is_some_and(|i| i.unread == inbox.unread && i.presented == inbox.presented) {
 			continue;
 		}
-		let mut presented: BTreeMap<_, _> = prior.iter().map(|n| (n.id, n)).collect();
-		for notice in &inbox.unread {
-			if presented.remove(&notice.id).is_none() {
-				notice_row(inbox, notice, None)?.add(tx).await?;
+		let known: BTreeMap<_, _> = prior
+			.into_iter()
+			.flat_map(|i| i.unread.iter().chain(&i.presented))
+			.map(|n| (n.id, n))
+			.collect();
+		for notice in inbox.unread.iter().chain(&inbox.presented) {
+			match known.get(&notice.id) {
+				None => notice_row(inbox, notice)?.add(tx).await?,
+				Some(original) if **original != *notice => {
+					// Only delivery metadata changes. Preserve legacy diagnostic payloads.
+					RunNotices::objects()
+						.filter(RunNotices::field_workspace_id().eq(inbox.workspace_id.get()))
+						.filter(RunNotices::field_id().eq(notice.id.get()))
+						.update_fields_with_conn(
+							tx,
+							[
+								RunNotices::field_priority().assign(notice.priority.to_string()),
+								RunNotices::field_delivery_state()
+									.assign(notice.delivery_state.to_string()),
+								RunNotices::field_presented_at().assign(notice.presented_at),
+								RunNotices::field_interrupted_at().assign(notice.interrupted_at),
+								RunNotices::field_grouped_with()
+									.assign(notice.grouped_with.map(|id| id.get())),
+							],
+						)
+						.await?;
+				}
+				Some(_) => {}
 			}
-		}
-		for notice in presented.into_values() {
-			notice_row(inbox, notice, Some(now))?.put(tx).await?;
 		}
 	}
 	Ok(())
@@ -223,6 +308,16 @@ pub(super) async fn save(
 			task_id: message.task_id.get(),
 			author_kind: kind.into(),
 			author_id,
+			recipient_run_ids: message
+				.recipient_run_ids
+				.iter()
+				.map(|id| id.get())
+				.collect(),
+			priority: message.priority.to_string(),
+			reason: message.reason.clone(),
+			goal_revision: message.goal_revision.map(|r| r.get()),
+			task_seq: number(message.task_seq)?,
+			stream_seq: 0,
 			reply_to_id: message.reply_to_id.map(Into::into),
 			board_kind: message.board_kind.map(|k| k.to_string()),
 			body: message.body.clone(),
@@ -268,5 +363,5 @@ pub(super) async fn save(
 			row.put(tx).await?;
 		}
 	}
-	save_notices(tx, old, s, now).await
+	save_notices(tx, old, s).await
 }

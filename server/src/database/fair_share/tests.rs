@@ -8,10 +8,17 @@ const SECOND: Uuid = Uuid::from_u128(2);
 const THIRD: Uuid = Uuid::from_u128(3);
 const OTHER: Uuid = Uuid::from_u128(4);
 
+fn owner(tenant: Uuid) -> Owner {
+	Owner {
+		tenant,
+		workspace: Some(tenant),
+	}
+}
+
 async fn occupy(pool: &Arc<FairShare>, workspace: Uuid, count: usize) -> Vec<Permit> {
 	let mut permits = Vec::new();
 	for _ in 0..count {
-		permits.push(pool.acquire(Some(workspace), None).await.unwrap());
+		permits.push(pool.acquire(Some(owner(workspace)), None).await.unwrap());
 	}
 	permits
 }
@@ -20,8 +27,8 @@ async fn occupy(pool: &Arc<FairShare>, workspace: Uuid, count: usize) -> Vec<Per
 async fn a_new_workspace_gets_the_next_work_slot_when_the_previous_one_filled_the_pool() {
 	let pool = Arc::new(FairShare::new(10));
 	let mut held = occupy(&pool, FIRST, 10).await;
-	let mut first = Box::pin(pool.acquire(Some(FIRST), None));
-	let mut second = Box::pin(pool.acquire(Some(SECOND), None));
+	let mut first = Box::pin(pool.acquire(Some(owner(FIRST)), None));
+	let mut second = Box::pin(pool.acquire(Some(owner(SECOND)), None));
 	assert!(poll!(&mut first).is_pending());
 	assert!(poll!(&mut second).is_pending());
 
@@ -38,7 +45,7 @@ async fn a_new_workspace_gets_the_next_work_slot_when_the_previous_one_filled_th
 #[tokio::test]
 async fn cancelling_a_batch_releases_its_last_borrow_and_skips_a_cancelled_waiter() {
 	let pool = Arc::new(FairShare::new(2));
-	let mut batch = Box::pin(pool.operation(Some(FIRST), async {
+	let mut batch = Box::pin(pool.operation(Some(owner(FIRST)), async {
 		let owner = pool.borrow().await.unwrap();
 		let _sibling = pool.borrow().await.unwrap();
 		drop(owner);
@@ -52,8 +59,8 @@ async fn cancelling_a_batch_releases_its_last_borrow_and_skips_a_cancelled_waite
 		assert_eq!(state.holders.get(&FIRST), Some(&1));
 	}
 	let _other = occupy(&pool, OTHER, 1).await;
-	let mut cancelled = Box::pin(pool.acquire(Some(SECOND), None));
-	let mut waiting = Box::pin(pool.acquire(Some(THIRD), None));
+	let mut cancelled = Box::pin(pool.acquire(Some(owner(SECOND)), None));
+	let mut waiting = Box::pin(pool.acquire(Some(owner(THIRD)), None));
 	assert!(poll!(&mut cancelled).is_pending());
 	assert!(poll!(&mut waiting).is_pending());
 	drop(cancelled);
@@ -70,7 +77,7 @@ async fn cancelling_a_batch_releases_its_last_borrow_and_skips_a_cancelled_waite
 #[tokio::test]
 async fn an_operation_between_transactions_must_rejoin_admission() {
 	let pool = Arc::new(FairShare::new(2));
-	pool.operation(Some(FIRST), async {
+	pool.operation(Some(owner(FIRST)), async {
 		drop(pool.borrow().await.unwrap());
 		let mut other = occupy(&pool, OTHER, 2).await;
 		let mut next = Box::pin(pool.borrow());
@@ -97,7 +104,7 @@ async fn fair_share_wait_returns_503_with_the_current_share() {
 	let start = tokio::time::Instant::now();
 
 	let error = pool
-		.acquire(Some(FIRST), None)
+		.acquire(Some(owner(FIRST)), None)
 		.await
 		.err()
 		.expect("over-share wait expires");
@@ -109,7 +116,7 @@ async fn fair_share_wait_returns_503_with_the_current_share() {
 	assert_eq!(body["code"], FAIR_SHARE_CODE);
 	let message = body["error"].as_str().unwrap();
 	assert!(message.contains("Work pool has 10 connections"));
-	assert!(message.contains("this Workspace's share is 5"));
+	assert!(message.contains("this Tenant's share is 5"));
 	drop(first);
 }
 
@@ -119,11 +126,11 @@ async fn pressure_stays_active_until_usage_falls_below_seventy_percent() {
 	let mut first = occupy(&pool, FIRST, 7).await;
 	let _second = occupy(&pool, SECOND, 1).await;
 	// At 80%, the over-share Workspace can still take the next free slot.
-	let ninth = pool.acquire(Some(FIRST), None).await.unwrap();
+	let ninth = pool.acquire(Some(owner(FIRST)), None).await.unwrap();
 	first.push(ninth);
 	drop(first.pop());
 
-	let mut pending = Box::pin(pool.acquire(Some(FIRST), None));
+	let mut pending = Box::pin(pool.acquire(Some(owner(FIRST)), None));
 	assert!(poll!(&mut pending).is_pending());
 	drop(first.pop());
 	assert!(poll!(&mut pending).is_pending());
@@ -139,11 +146,11 @@ async fn a_two_borrow_operation_does_not_wait_at_a_share_of_one() {
 		occupy(&pool, SECOND, 1).await,
 		occupy(&pool, THIRD, 1).await,
 	];
-	pool.operation(Some(OTHER), async {
+	pool.operation(Some(owner(OTHER)), async {
 		let authority = pool.borrow().await.unwrap();
 		// Five of six connections are now held by four Workspaces. An independent
 		// operation for this one must wait even though one connection is free.
-		let independent = pool.acquire(Some(OTHER), None);
+		let independent = pool.acquire(Some(owner(OTHER)), None);
 		tokio::pin!(independent);
 		assert!(poll!(&mut independent).is_pending());
 
@@ -167,7 +174,7 @@ async fn a_two_borrow_operation_does_not_wait_at_a_share_of_one() {
 async fn a_full_pool_refuses_continuations_without_waiting_or_overbooking() {
 	let pool = Arc::new(FairShare::new(2));
 	let _other = occupy(&pool, OTHER, 1).await;
-	pool.operation(Some(FIRST), async {
+	pool.operation(Some(owner(FIRST)), async {
 		let authority = pool.borrow().await.unwrap();
 		let mut continuation = Box::pin(pool.borrow());
 		let std::task::Poll::Ready(Err(error)) = poll!(&mut continuation) else {
@@ -180,4 +187,60 @@ async fn a_full_pool_refuses_continuations_without_waiting_or_overbooking() {
 	})
 	.await;
 	assert_eq!(pool.state.lock().unwrap().used, 1);
+}
+
+#[tokio::test]
+async fn eight_workspaces_share_one_tenant_turn_and_rotate_within_it() {
+	use std::task::Poll;
+	let pool = Arc::new(FairShare::new(8));
+	let held = occupy(&pool, OTHER, 8).await;
+	let mut requests = Vec::new();
+	for round in 0..2 {
+		for i in 0..8 {
+			let a = Owner {
+				tenant: FIRST,
+				workspace: Some(Uuid::from_u128(10 + i)),
+			};
+			requests.push((a, Box::pin(pool.acquire(Some(a), None))));
+		}
+		for _ in 0..8 {
+			requests.push((
+				owner(SECOND),
+				Box::pin(pool.acquire(Some(owner(SECOND)), None)),
+			));
+		}
+		for (_, f) in &mut requests[round * 16..] {
+			assert!(poll!(f).is_pending());
+		}
+	}
+	drop(held);
+	let mut order = Vec::new();
+	let mut batch = Vec::new();
+	while !requests.is_empty() {
+		let mut granted = None;
+		for (i, (_, f)) in requests.iter_mut().enumerate() {
+			if let Poll::Ready(Ok(p)) = poll!(f) {
+				granted = Some((i, p));
+				break;
+			}
+		}
+		let (index, permit) = granted.expect("one Tenant can use the free slot");
+		order.push(requests.remove(index).0);
+		batch.push(permit);
+		if batch.len() == 8 {
+			let state = pool.state.lock().unwrap();
+			assert!(state.pressured);
+			assert_eq!(state.holders[&FIRST], 4);
+			assert_eq!(state.holders[&SECOND], 4);
+			drop(state);
+			batch.clear();
+		}
+	}
+	for (i, pair) in order.chunks_exact(2).enumerate() {
+		assert_eq!((pair[0].tenant, pair[1].tenant), (FIRST, SECOND));
+		assert_eq!(
+			pair[0].workspace,
+			Some(Uuid::from_u128(10 + (i % 8) as u128))
+		);
+	}
 }
