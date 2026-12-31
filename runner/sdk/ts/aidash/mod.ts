@@ -8,16 +8,16 @@ export {
 
 type Handler<T> = (input: unknown) => T | Promise<T>;
 
-export async function runScript(handler: Handler<unknown>) {
+export const runScript = async (handler: Handler<unknown>) => {
   const input: unknown = await new Response(Deno.stdin.readable).json();
   const result = JSON.stringify(await handler(input));
   if (result === undefined) throw new TypeError("expected JSON output");
   console.log(result);
-}
+};
 
 export type DutyEvent = { external_event_key: string; payload: unknown };
 
-function event(value: unknown): DutyEvent {
+const event = (value: unknown): DutyEvent => {
   if (
     !value ||
     typeof value !== "object" ||
@@ -32,10 +32,10 @@ function event(value: unknown): DutyEvent {
     external_event_key: value.external_event_key,
     payload: value.payload,
   };
-}
+};
 
 /** Only the event payload informs eligibility. The host owns delivery. */
-export function dutyFilter(predicate: Handler<boolean>) {
+export const dutyFilter = (predicate: Handler<boolean>) => {
   return runScript(async (input) => {
     const result = await predicate(event(input).payload);
     if (typeof result !== "boolean") {
@@ -43,12 +43,12 @@ export function dutyFilter(predicate: Handler<boolean>) {
     }
     return result;
   });
-}
+};
 
 /** Poll once from the supplied cursor. Preserve ordering and replay keys. */
-export function dutyPoll(
+export const dutyPoll = (
   watcher: Handler<{ events: DutyEvent[]; cursor: unknown }>,
-) {
+) => {
   return runScript(async (request) => {
     if (!request || typeof request !== "object" || !("cursor" in request)) {
       throw new TypeError("expected a cursor");
@@ -59,4 +59,4 @@ export function dutyPoll(
     }
     return { events: result.events.map(event), cursor: result.cursor };
   });
-}
+};

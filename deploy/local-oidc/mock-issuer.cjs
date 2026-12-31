@@ -25,7 +25,7 @@ const base64url = (value) => Buffer.from(value).toString("base64url");
 const escape = (value) =>
   String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
-function idToken(code) {
+const idToken = (code) => {
   const now = Math.floor(Date.now() / 1000);
   const header = base64url(JSON.stringify({ alg: "RS256", kid: jwk.kid }));
   const claims = base64url(
@@ -47,9 +47,9 @@ function idToken(code) {
     privateKey,
   );
   return `${header}.${claims}.${base64url(signature)}`;
-}
+};
 
-function respond(response, status, body, headers = {}) {
+const respond = (response, status, body, headers = {}) => {
   const text = typeof body === "string" ? body : JSON.stringify(body);
   response.writeHead(status, {
     "content-type":
@@ -60,24 +60,24 @@ function respond(response, status, body, headers = {}) {
     ...headers,
   });
   response.end(text);
-}
+};
 
-function read(request) {
+const read = (request) => {
   return new Promise((resolve) => {
     let body = "";
     request.on("data", (chunk) => (body += chunk));
     request.on("end", () => resolve(new URLSearchParams(body)));
   });
-}
+};
 
-function client(request, form) {
+const client = (request, form) => {
   const basic = request.headers.authorization?.match(/^Basic (.+)$/);
   if (basic) {
     const [id, secret] = Buffer.from(basic[1], "base64").toString().split(":");
     return [decodeURIComponent(id), decodeURIComponent(secret ?? "")];
   }
   return [form.get("client_id"), form.get("client_secret")];
-}
+};
 
 const server = http.createServer(async (request, response) => {
   const url = new URL(request.url, issuer);

@@ -17,11 +17,11 @@ if (!["import", "export"].includes(action) || !/^\d{2,5}$/.test(port || "")) {
   process.exit(2);
 }
 
-async function readStdin() {
+const readStdin = async () => {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   return Buffer.concat(chunks).toString("utf8");
-}
+};
 
 const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
 try {

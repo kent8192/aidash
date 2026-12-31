@@ -4,7 +4,7 @@ import { AidashError, WorkspaceClient } from "./aidash/mod.ts";
 const ws = "00000000-0000-0000-0000-000000000001";
 const base = "/api/workspaces/" + ws;
 
-function client(origin: string, workspace = ws) {
+const client = (origin: string, workspace = ws) => {
   const values = { AIDASH_WORKSPACE_ID: workspace, AIDASH_API_URL: origin };
   const before = Object.keys(values).map(
     (name) => [name, Deno.env.get(name)] as const,
@@ -18,7 +18,7 @@ function client(origin: string, workspace = ws) {
       else Deno.env.set(key, value);
     }
   }
-}
+};
 
 Deno.test(
   "Workspace reads, conditional edits, conflict and exact replay over HTTP",
