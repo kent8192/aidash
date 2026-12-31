@@ -29,10 +29,10 @@ const row = (page: Page, name: string) =>
   page
     .getByRole("article")
     .filter({ has: page.getByRole("heading", { name, exact: true }) });
-async function ask(page: Page, text: string) {
+const ask = async (page: Page, text: string) => {
   await prompt(page).fill(text);
   await prompt(page).press("Enter");
-}
+};
 
 /** A turn that adds a Skill and says so. */
 const addsSkill = (world: World) => () => [

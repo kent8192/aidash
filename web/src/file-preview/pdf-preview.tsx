@@ -5,7 +5,7 @@ import { useI18n } from "../ui";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 /** One page of a PDF at a time, drawn with scripts and annotations off. */
-export function PdfFilePreview({ bytes }: { bytes: ArrayBuffer }) {
+export const PdfFilePreview = ({ bytes }: { bytes: ArrayBuffer }) => {
   const { t } = useI18n();
   const canvas = useRef<HTMLCanvasElement>(null);
   const [page, setPage] = useState(1);
@@ -84,4 +84,4 @@ export function PdfFilePreview({ bytes }: { bytes: ArrayBuffer }) {
       )}
     </div>
   );
-}
+};

@@ -45,13 +45,13 @@ const text = localized(
 );
 
 /** Writes a new note, or changes the one that is given. */
-export function NoteDialog({
+export const NoteDialog = ({
   note,
   close,
 }: {
   note: FoundNote | null;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { workspace } = useWorkspace();
@@ -157,4 +157,4 @@ export function NoteDialog({
       </form>
     </Modal>
   );
-}
+};

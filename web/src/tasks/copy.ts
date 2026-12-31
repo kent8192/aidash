@@ -146,12 +146,12 @@ export const taskWords = localized<TaskWords>(
 );
 
 /** What a Run does now, or what exactly it waits for. */
-export function useRunState(): (
+export const useRunState = (): ((
   run: Pick<TaskRun, "phase" | "wait_reason" | "wait_detail">,
-) => string {
+) => string) => {
   const words = useCopy(taskWords);
   return (run) => {
     const wait = waitOf(run);
     return wait ? words.wait[wait] : words.phase[run.phase];
   };
-}
+};

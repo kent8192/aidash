@@ -24,13 +24,13 @@ export type DetailsProps = {
 
 const FIRST = 10;
 /** A list that starts short, because a Task can hold thousands of things. */
-export function Some<T>({
+export const Some = <T,>({
   items,
   children,
 }: {
   items: readonly T[];
   children: (item: T) => ReactNode;
-}) {
+}) => {
   const copy = useCopy(detailsCopy);
   const [shown, setShown] = useState(FIRST);
   const hidden = items.length - shown;
@@ -52,10 +52,10 @@ export function Some<T>({
       )}
     </>
   );
-}
+};
 
 /** A node by its name, which leads to its own details. */
-export function NodeLink({
+export const NodeLink = ({
   id,
   pick,
   children,
@@ -63,7 +63,7 @@ export function NodeLink({
   id: string;
   pick: DetailsProps["pick"];
   children: ReactNode;
-}) {
+}) => {
   return (
     <button
       type="button"
@@ -73,10 +73,10 @@ export function NodeLink({
       {children}
     </button>
   );
-}
+};
 
 /** What was used, as far as anyone counted it. */
-export function useUsedFacts(): (used: Used) => Fact[] {
+export const useUsedFacts = (): ((used: Used) => Fact[]) => {
   const copy = useCopy(detailsCopy);
   const { locale } = useI18n();
   const count = new Intl.NumberFormat(locale);
@@ -91,4 +91,4 @@ export function useUsedFacts(): (used: Used) => Fact[] {
       ? [[copy.cost, formatCredits(cost, locale), true] as const]
       : []),
   ];
-}
+};

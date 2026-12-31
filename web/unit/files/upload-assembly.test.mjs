@@ -46,11 +46,11 @@ test("a slow assembly keeps its upload and permanent conflicts are not retried",
         export class ApiError extends Error {}
         export const apiFetch=null, authenticatedFetch=null;
         export const requests=[];
-        export async function sessionFetch(path,options){
+        export const sessionFetch=async (path,options)=>{
           requests.push({path,options});
           if(requests.length>7) return new Response("STORAGE_QUOTA",{status:409});
           return requests.length<=6 ? new Response(requests.length===2?"UPLOAD_RESERVATION_CHANGED":"UPLOAD_ASSEMBLING",{status:409}) : new Response(null,{status:204});
-        }`
+        };`
                     : `
         export const attempts=[];
         export class Upload {

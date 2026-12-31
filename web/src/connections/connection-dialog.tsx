@@ -86,14 +86,14 @@ const text = localized(
  * An administrator's choice of where a credential may go, what it does and
  * which Workspaces it serves.
  */
-export function ConnectionDialog({
+export const ConnectionDialog = ({
   connection,
   close,
 }: {
   /** The Connection to change; without one the dialog adds a new one. */
   connection?: Connection;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const limitNote = useCopy(providerLimitNote);
   const client = useQueryClient();
@@ -218,4 +218,4 @@ export function ConnectionDialog({
       </form>
     </Modal>
   );
-}
+};

@@ -54,7 +54,7 @@ const text = localized(
 );
 
 /** What the Task has to show: its result, what was submitted and published. */
-export function OutcomesSection() {
+export const OutcomesSection = () => {
   const copy = useCopy(text);
   const { workspace } = useWorkspace();
   const { task, open } = useTask();
@@ -110,9 +110,9 @@ export function OutcomesSection() {
       ))}
     </InspectorSection>
   );
-}
+};
 
-function Part({
+const Part = ({
   title,
   count,
   children,
@@ -120,7 +120,7 @@ function Part({
   title: string;
   count: number;
   children: ReactNode;
-}) {
+}) => {
   return (
     <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2 pt-1.5">
       <h3 className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
@@ -132,15 +132,15 @@ function Part({
       {children}
     </div>
   );
-}
+};
 
-function Deliverable({
+const Deliverable = ({
   candidate,
   judgments,
 }: {
   candidate: CompletionCandidate | null;
   judgments: Judgment[];
-}) {
+}) => {
   const copy = useCopy(text);
   const [reading, setReading] = useState(false);
   // The submission was adopted after the list was last read.
@@ -174,4 +174,4 @@ function Deliverable({
       )}
     </article>
   );
-}
+};

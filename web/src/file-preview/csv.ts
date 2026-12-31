@@ -20,7 +20,7 @@ const candidates = [",", ";", "\t"] as const;
  * Picks the delimiter from the first line, ignoring quoted runs. Comma wins
  * ties, so a plain CSV keeps its usual meaning.
  */
-export function detectCsvDelimiter(text: string): string {
+export const detectCsvDelimiter = (text: string): string => {
   const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
   const counts = new Map<string, number>(candidates.map((value) => [value, 0]));
   let quoted = false;
@@ -49,7 +49,7 @@ export function detectCsvDelimiter(text: string): string {
     }
   }
   return delimiter;
-}
+};
 
 /**
  * Parses CSV into plain rows of stored text. Quoted fields
@@ -57,10 +57,10 @@ export function detectCsvDelimiter(text: string): string {
  * with a typed error as soon as a limit is exceeded; it never renders a
  * silently truncated sheet as if it were complete.
  */
-export function parseCsv(
+export const parseCsv = (
   bytes: ArrayBuffer,
   options: CsvParseOptions = {},
-): SpreadsheetWorkbook {
+): SpreadsheetWorkbook => {
   if (bytes.byteLength > FILE_PREVIEW_BYTE_LIMIT) {
     throw new SpreadsheetPreviewError("filePreviewSpreadsheetTooLarge");
   }
@@ -142,9 +142,9 @@ export function parseCsv(
   if (field.length > 0 || row.length > 0 || !endedWithRowBreak) endRow();
 
   return { kind: "csv", sheets: [{ name: sheetName, rows, merges: [] }] };
-}
+};
 
-function containsNul(bytes: ArrayBuffer): boolean {
+const containsNul = (bytes: ArrayBuffer): boolean => {
   const sample = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 4096));
   return sample.includes(0);
-}
+};

@@ -14,7 +14,7 @@ import { registryCopy } from "./copy";
 import { personalEntries, registryKinds, type RegistryEntry } from "./model";
 
 /** One list of a Registry as rows. */
-export function entriesOf(kind: RegistryKind, tenant: string) {
+export const entriesOf = (kind: RegistryKind, tenant: string) => {
   switch (kind) {
     case "agents":
       return queryOptions({
@@ -53,10 +53,10 @@ export function entriesOf(kind: RegistryKind, tenant: string) {
           all.map((item): RegistryEntry => ({ kind, id: item.id, item })),
       });
   }
-}
+};
 
 /** Everything in the Registry of the open Tenant. */
-export function useRegistry() {
+export const useRegistry = () => {
   const copy = useCopy(registryCopy);
   const { tenant } = useTenant();
   const personal = usesPersonalSignIn(tenant.kind);
@@ -99,4 +99,4 @@ export function useRegistry() {
         : []),
     ],
   };
-}
+};

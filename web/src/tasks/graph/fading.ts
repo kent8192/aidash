@@ -16,7 +16,7 @@ export type WireFade = keyof typeof wireFades;
  * When what an event began is over: `Infinity` while nobody knows of an end,
  * and the time of the event itself where it began nothing that goes on.
  */
-function endOf(event: StoryEvent, { node, closed }: Story): number {
+const endOf = (event: StoryEvent, { node, closed }: Story): number => {
   switch (event.verb) {
     case "claimed":
       return event.grant.until;
@@ -38,13 +38,17 @@ function endOf(event: StoryEvent, { node, closed }: Story): number {
     default:
       return event.at;
   }
-}
+};
 
 /**
  * Since when nothing on a link goes on any more, as seen at a moment; `null`
  * while something still does, or before anything happened on it.
  */
-export function overSince(link: Link, story: Story, at: number): number | null {
+export const overSince = (
+  link: Link,
+  story: Story,
+  at: number,
+): number | null => {
   let since: number | null = null;
   for (const event of link.events) {
     if (event.at > at) break;
@@ -53,16 +57,16 @@ export function overSince(link: Link, story: Story, at: number): number | null {
     since = Math.max(since ?? end, end);
   }
   return since;
-}
+};
 
 /** Whether a line has been over for so long that it is no longer drawn. */
-export function isFaded(
+export const isFaded = (
   link: Link,
   story: Story,
   at: number,
   wireTtlMs: number | null,
-): boolean {
+): boolean => {
   if (wireTtlMs === null) return false;
   const since = overSince(link, story, at);
   return since !== null && at - since >= wireTtlMs;
-}
+};

@@ -25,24 +25,24 @@ const task = `${ws}/tasks/:task`;
 const titleOf = (request: string) =>
   [...request.trim().split(/\s+/).join(" ")].slice(0, 200).join("");
 
-function openTask(call: Call) {
+const openTask = (call: Call) => {
   const open = here(call);
   const task = found(
     open.shelf.tasks.find(({ id }) => id === call.params.task),
   );
   return { ...open, task };
-}
-function summary(detail: Api.TaskDetail): Api.Task {
+};
+const summary = (detail: Api.TaskDetail): Api.Task => {
   const task: Partial<Api.TaskDetail> = { ...detail };
   delete task.goals;
   delete task.runs;
   return task as Api.Task;
-}
-function post(
+};
+const post = (
   { world, params }: Call,
   shelf: Shelf,
   given: Parameters<typeof data.message>[0],
-): Api.Message {
+): Api.Message => {
   const message = data.message({
     id: newId(world),
     workspace_id: params.ws,
@@ -52,13 +52,13 @@ function post(
   });
   shelf.messages.push(message);
   return message;
-}
+};
 /** A Message that settles what its Task waits for. */
-function settle(
+const settle = (
   call: Call,
   response: Api.TaskResponse,
   said: Omit<Api.NewMessage, "response">,
-): void {
+): void => {
   const { task, shelf, ...open } = openTask(call);
   mayDecide(call, task.requester_identity_id, open);
   if (response.kind === "continue") {
@@ -76,9 +76,9 @@ function settle(
     asked.status = "pending_judgment";
   }
   task.status = "active";
-}
+};
 /** An answer to its question lets a Run go on. */
-function release(call: Call, reply_to_id: string | undefined): void {
+const release = (call: Call, reply_to_id: string | undefined): void => {
   const { task, shelf, ...open } = openTask(call);
   const question = shelf.messages.find(({ id }) => id === reply_to_id);
   const run = task.runs.find(
@@ -91,19 +91,22 @@ function release(call: Call, reply_to_id: string | undefined): void {
   if (!run) return;
   mayDecide(call, task.requester_identity_id, open);
   Object.assign(run, { phase: "ready", wait_reason: null });
-}
+};
 
 /** One Run of an open Task that the person may decide about. */
-function decided(call: Call) {
+const decided = (call: Call) => {
   const { task, shelf, ...open } = openTask(call);
   mayDecide(call, task.requester_identity_id, open);
   if (!["active", "waiting_for_human"].includes(task.status))
     refuse(409, "TASK_ENDED");
   const run = found(task.runs.find(({ id }) => id === call.params.run));
   return { task, shelf, run };
-}
+};
 /** Ends one Run; what it published stays, what it reserved is free. */
-function endRun(call: Call, { task, shelf, run }: ReturnType<typeof decided>) {
+const endRun = (
+  call: Call,
+  { task, shelf, run }: ReturnType<typeof decided>,
+) => {
   if (hasEnded(run)) refuse(409, "The Run has already ended");
   const at = stamp(call.world);
   Object.assign(run, {
@@ -115,7 +118,7 @@ function endRun(call: Call, { task, shelf, run }: ReturnType<typeof decided>) {
     if (claim.holder_run_id === run.id) claim.released_at ??= at;
   task.updated_at = at;
   return at;
-}
+};
 
 const engineOf = ({ engine }: Api.Agent): Api.EngineKind =>
   engine.kind === "internal_model" ? engine.kind : engine.harness;
@@ -135,7 +138,7 @@ const activitiesOf = (call: Call): Api.RunActivityItem[] => {
     task.runs.some(({ id }) => id === run_id),
   );
 };
-function boardEntry(call: Call, message: Api.Message): Api.BoardEntry {
+const boardEntry = (call: Call, message: Api.Message): Api.BoardEntry => {
   const { shelf } = here(call);
   const claim = shelf.claims.find(({ id }) => id === message.claim_id);
   const held =
@@ -168,9 +171,9 @@ function boardEntry(call: Call, message: Api.Message): Api.BoardEntry {
       ({ reply_to_id }) => reply_to_id === message.id,
     ).length,
   };
-}
+};
 /** What happened since the cursor: how much of each list was told already. */
-function news(call: Call): Reply {
+const news = (call: Call): Reply => {
   const { task } = openTask(call);
   const messages = ofTask("messages")(call);
   const activities = activitiesOf(call);
@@ -213,9 +216,9 @@ function news(call: Call): Reply {
           },
         ]),
   ]);
-}
+};
 
-function respond(call: Call, approval: Api.Approval): Api.Approval {
+const respond = (call: Call, approval: Api.Approval): Api.Approval => {
   const { world, me } = call;
   const answer = call.body as Api.ApprovalResponse;
   if (approval.kind === "consent") {
@@ -269,7 +272,7 @@ function respond(call: Call, approval: Api.Approval): Api.Approval {
       // Such as a person's word that nothing was sent.
       return refuse(422, "UNKNOWN_RESOLUTION");
   }
-}
+};
 
 export const taskRoutes: Routes = {
   [`GET ${ws}/tasks`]: (call) => here(call).shelf.tasks.map(summary),

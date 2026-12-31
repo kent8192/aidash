@@ -13,13 +13,13 @@ import { AccessField } from "./access-field";
 import { workspaceCopy } from "./copy";
 
 /** Makes another Workspace inside the Tenant at hand. */
-export function CreateWorkspaceDialog({
+export const CreateWorkspaceDialog = ({
   close,
   onCreated,
 }: {
   close: () => void;
   onCreated: () => void;
-}) {
+}) => {
   const copy = useCopy(workspaceCopy);
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -71,4 +71,4 @@ export function CreateWorkspaceDialog({
       </form>
     </Modal>
   );
-}
+};

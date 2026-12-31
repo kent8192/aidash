@@ -107,7 +107,7 @@ const text = localized(
 );
 
 /** Why the Plan cannot pay right now, if something is in the way. */
-function useObstacle(status: PlanConnectionStatus): string | null {
+const useObstacle = (status: PlanConnectionStatus): string | null => {
   const copy = useCopy(text);
   const { t } = useI18n();
   if (status.unavailable === "needs_postgres_secret_store")
@@ -123,10 +123,10 @@ function useObstacle(status: PlanConnectionStatus): string | null {
     default:
       return null;
   }
-}
+};
 
 /** Everything about the person's own ChatGPT Plan. */
-export function PlanDetails() {
+export const PlanDetails = () => {
   const copy = useCopy(text);
   const { tenant } = useTenant();
   const status = useQuery(queries.plan(tenant.id));
@@ -145,15 +145,15 @@ export function PlanDetails() {
       </Hint>
     </>
   );
-}
+};
 
-function PlanConnectionState({
+const PlanConnectionState = ({
   tenant,
   status,
 }: {
   tenant: string;
   status: PlanConnectionStatus;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const obstacle = useObstacle(status);
@@ -295,4 +295,4 @@ function PlanConnectionState({
       )}
     </div>
   );
-}
+};

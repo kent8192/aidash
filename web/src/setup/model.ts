@@ -45,24 +45,27 @@ export const providers = [
 export type ProviderId = (typeof providers)[number]["id"];
 
 /** `base`, or the first numbered name after it that none of the others has. */
-export function freeName(
+export const freeName = (
   base: string,
   others: readonly { name: string }[],
   join = "-",
-): string {
+): string => {
   const taken = new Set(others.map(({ name }) => name.toLowerCase()));
   let name = base;
   for (let next = 2; taken.has(name.toLowerCase()); next += 1)
     name = `${base}${join}${next}`;
   return name;
-}
+};
 
 /** What worked before and only needs its sign-in or its credential again. */
 export type Repair =
   | { kind: "sign_in"; harness: AgentHarness }
   | { kind: "credential"; connection: Connection };
 /** The shortest way to get one of these Agents to work, if there is any. */
-export function repairOf(agents: Agent[], supply: EngineSupply): Repair | null {
+export const repairOf = (
+  agents: Agent[],
+  supply: EngineSupply,
+): Repair | null => {
   const repair = (engine: AgentEngine): Repair | null => {
     switch (engineObstacle(engine, supply)) {
       case "sign_in":
@@ -83,4 +86,4 @@ export function repairOf(agents: Agent[], supply: EngineSupply): Repair | null {
     if (found) return found;
   }
   return null;
-}
+};

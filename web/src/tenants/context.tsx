@@ -19,8 +19,8 @@ type TenantValue = {
 };
 export const TenantContext = createContext<TenantValue | null>(null);
 /** The Tenant of the open place; every screen inside the frame has one. */
-export function useTenant(): TenantValue {
+export const useTenant = (): TenantValue => {
   const value = useContext(TenantContext);
   if (!value) throw new Error("useTenant needs the frame around it");
   return value;
-}
+};

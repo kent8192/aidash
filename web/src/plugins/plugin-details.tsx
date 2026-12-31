@@ -17,7 +17,7 @@ import { verdictOf } from "./model";
 import { CheckReport } from "./report";
 import { TestDialog } from "./test-dialog";
 
-function SourceName({ source }: { source: PluginSource }) {
+const SourceName = ({ source }: { source: PluginSource }) => {
   const copy = useCopy(pluginCopy);
   switch (source.kind) {
     case "github":
@@ -36,12 +36,12 @@ function SourceName({ source }: { source: PluginSource }) {
     case "artifact":
       return copy.artifact(source.artifact_id, source.version);
   }
-}
+};
 
 type Step = "test" | "enable" | "data" | "disable";
 
 /** Where a Plugin comes from, what its last test showed, and the way to use it. */
-export function PluginDetails({ plugin }: { plugin: Plugin }) {
+export const PluginDetails = ({ plugin }: { plugin: Plugin }) => {
   const copy = useCopy(pluginCopy);
   const { tenant, administers } = useTenant();
   const { nameOf } = useTenantPeople();
@@ -97,15 +97,15 @@ export function PluginDetails({ plugin }: { plugin: Plugin }) {
       {open === "disable" && <DisableDialog plugin={plugin} close={close} />}
     </>
   );
-}
+};
 
-function DisableDialog({
+const DisableDialog = ({
   plugin,
   close,
 }: {
   plugin: Plugin;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(pluginCopy);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -129,4 +129,4 @@ function DisableDialog({
       <p>{copy.disableBody}</p>
     </ConfirmDialog>
   );
-}
+};

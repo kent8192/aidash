@@ -92,13 +92,13 @@ const text = localized<{
 );
 
 /** Everything about a person's own sign-in to one harness. */
-export function AgentSignInDetails({
+export const AgentSignInDetails = ({
   harness,
   profile,
 }: {
   harness: AgentHarness;
   profile: ExternalAgentProfile | null;
-}) {
+}) => {
   const copy = useCopy(text);
   const words = useCopy(signInCopy);
   const { locale } = useI18n();
@@ -118,20 +118,20 @@ export function AgentSignInDetails({
       <AgentSignIn harness={harness} profile={profile} />
     </>
   );
-}
+};
 
-function isKnown({ state }: ExternalAgentProfile): boolean {
+const isKnown = ({ state }: ExternalAgentProfile): boolean => {
   return state === "active" || state === "needs_reconnection";
-}
+};
 
 /** The buttons that start and end a sign-in, and the steps in between. */
-export function AgentSignIn({
+export const AgentSignIn = ({
   harness,
   profile,
 }: {
   harness: AgentHarness;
   profile: ExternalAgentProfile | null;
-}) {
+}) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -241,9 +241,9 @@ export function AgentSignIn({
       )}
     </div>
   );
-}
+};
 
-function TimeLeft({ until }: { until: string }) {
+const TimeLeft = ({ until }: { until: string }) => {
   const copy = useCopy(text);
   const now = useNow(1_000);
   return (
@@ -251,4 +251,4 @@ function TimeLeft({ until }: { until: string }) {
       {copy.left(formatCountdown(Math.max(0, Date.parse(until) - now)))}
     </span>
   );
-}
+};

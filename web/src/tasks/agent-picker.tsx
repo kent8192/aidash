@@ -24,13 +24,13 @@ const text = localized(
 );
 
 /** Internal and External Agents side by side: a Task treats them alike. */
-export function AgentPicker({
+export const AgentPicker = ({
   chosen,
   choose,
 }: {
   chosen: string[];
   choose: (change: (chosen: string[]) => string[]) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const words = useCopy(agentCopy);
   const engineName = useEngineName();
@@ -103,4 +103,4 @@ export function AgentPicker({
       }
     </Loaded>
   );
-}
+};

@@ -30,7 +30,7 @@ export type Look =
   /** Of a cluster: how many entered by then, and how many are busy. */
   | { kind: "crowd"; entered: number; busy: number };
 
-export function lookOf(figure: Figure, at: number, story: Story): Look {
+export const lookOf = (figure: Figure, at: number, story: Story): Look => {
   const [node, ...others] = figure.members;
   if (others.length === 0) return nodeLook(node, at, story);
   const entered = figure.members.filter(({ born }) => born <= at);
@@ -39,9 +39,9 @@ export function lookOf(figure: Figure, at: number, story: Story): Look {
     entered: entered.length,
     busy: entered.filter((member) => isBusy(member, at)).length,
   };
-}
+};
 
-function nodeLook(node: StoryNode, at: number, story: Story): Look {
+const nodeLook = (node: StoryNode, at: number, story: Story): Look => {
   switch (node.kind) {
     case "task":
       return {
@@ -88,9 +88,9 @@ function nodeLook(node: StoryNode, at: number, story: Story): Look {
         allowed: node.allowed,
       };
   }
-}
+};
 
-function isDelivered({ task, node }: Story, artifact: string): boolean {
+const isDelivered = ({ task, node }: Story, artifact: string): boolean => {
   const result =
     task.deliverable_candidate_id && node.get(task.deliverable_candidate_id);
   return (
@@ -100,10 +100,10 @@ function isDelivered({ task, node }: Story, artifact: string): boolean {
       ({ artifact_id }) => artifact_id === artifact,
     )
   );
-}
+};
 
 /** Whether a member of a cluster stands out from the others right now. */
-export function isBusy(node: StoryNode, at: number): boolean {
+export const isBusy = (node: StoryNode, at: number): boolean => {
   switch (node.kind) {
     case "run":
       return isBusyAt(node, at);
@@ -119,10 +119,10 @@ export function isBusy(node: StoryNode, at: number): boolean {
     case "artifact":
       return false;
   }
-}
+};
 
 /** The one word by which the stylesheet knows how a figure looks. */
-export function stateOf(look: Look): string {
+export const stateOf = (look: Look): string => {
   switch (look.kind) {
     case "task":
       return look.moment;
@@ -144,11 +144,11 @@ export function stateOf(look: Look): string {
     case "person":
       return "present";
   }
-}
+};
 
 export type Badge = "check" | "cross" | "pause" | "alert" | "question" | "tool";
 /** The sign on the rim, so that no state is told by its colour alone. */
-export function badgeOf(look: Look): Badge | null {
+export const badgeOf = (look: Look): Badge | null => {
   switch (look.kind) {
     case "run":
       if (look.moment.state === "acting") return "tool";
@@ -175,10 +175,10 @@ export function badgeOf(look: Look): Badge | null {
     case "crowd":
       return null;
   }
-}
+};
 
 /** The colour in which its state is written where there are words for it. */
-export function toneOf(look: Look): StatusTone {
+export const toneOf = (look: Look): StatusTone => {
   switch (look.kind) {
     case "task":
       switch (look.moment) {
@@ -227,4 +227,4 @@ export function toneOf(look: Look): StatusTone {
       return "neutral";
   }
   return "neutral";
-}
+};

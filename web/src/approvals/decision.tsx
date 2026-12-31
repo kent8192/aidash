@@ -150,7 +150,7 @@ const text = localized<{
 );
 
 /** Sends the answer and shows what it changed everywhere. */
-function useRespond({ id, task_id }: Approval) {
+const useRespond = ({ id, task_id }: Approval) => {
   const client = useQueryClient();
   const { workspace } = useWorkspace();
   return useMutation({
@@ -167,7 +167,7 @@ function useRespond({ id, task_id }: Approval) {
       void client.invalidateQueries(queries.inbox());
     },
   });
-}
+};
 type AnswerProps<T extends Approval> = {
   approval: T;
   respond: ReturnType<typeof useRespond>;
@@ -175,7 +175,7 @@ type AnswerProps<T extends Approval> = {
 };
 
 /** The arguments of a call as they would leave; long ones scroll in place. */
-export function Arguments({ value }: { value: Json }) {
+export const Arguments = ({ value }: { value: Json }) => {
   const words = useCopy(approvalWords);
   return (
     <div className="grid min-w-0 gap-1">
@@ -189,20 +189,20 @@ export function Arguments({ value }: { value: Json }) {
       </Pre>
     </div>
   );
-}
+};
 
 /**
  * One call with everything about it, and the answer it waits for. A call that
  * changes while the person reads cannot be answered until they have read the
  * new one.
  */
-export function Decision({
+export const Decision = ({
   approval: current,
   finish,
 }: {
   approval: Approval;
   finish: (done: string) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const { workspace, identity } = useWorkspace();
   const { task } = useTask();
@@ -275,14 +275,14 @@ export function Decision({
       )}
     </>
   );
-}
+};
 
-function ConsentAnswer({
+const ConsentAnswer = ({
   approval,
   disabled,
   respond,
   finish,
-}: AnswerProps<ConsentApproval> & { disabled: boolean }) {
+}: AnswerProps<ConsentApproval> & { disabled: boolean }) => {
   const copy = useCopy(text);
   const answer = (decision: "approve" | "deny", done: string) =>
     respond.mutate(consentResponse(approval, decision), {
@@ -311,10 +311,10 @@ function ConsentAnswer({
       </div>
     </>
   );
-}
+};
 
 /** Two calls for one action, side by side. */
-function Versions({
+const Versions = ({
   approval,
   conflicting,
   disabled,
@@ -323,7 +323,7 @@ function Versions({
 }: AnswerProps<OperationApproval> & {
   conflicting: NonNullable<OperationApproval["conflicting"]>;
   disabled: boolean;
-}) {
+}) => {
   const copy = useCopy(text);
   const versions = [
     { title: copy.first, call: approval.call, arguments: approval.arguments },
@@ -366,10 +366,14 @@ function Versions({
       {respond.isError && <Alert>{messageOf(respond.error)}</Alert>}
     </>
   );
-}
+};
 
 /** A call whose outcome is unknown, and what a person can do about it. */
-export function UnknownOutcome({ approval }: { approval: OperationApproval }) {
+export const UnknownOutcome = ({
+  approval,
+}: {
+  approval: OperationApproval;
+}) => {
   const copy = useCopy(text);
   const { workspace, identity } = useWorkspace();
   const { task } = useTask();
@@ -386,15 +390,15 @@ export function UnknownOutcome({ approval }: { approval: OperationApproval }) {
       )}
     </>
   );
-}
+};
 
-function OutcomeAnswer({
+const OutcomeAnswer = ({
   approval,
   respond,
   finish,
 }: Omit<AnswerProps<OperationApproval>, "finish"> & {
   finish?: (done: string) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const [reference, setReference] = useState("");
   const [stopping, setStopping] = useState(false);
@@ -481,4 +485,4 @@ function OutcomeAnswer({
       )}
     </form>
   );
-}
+};

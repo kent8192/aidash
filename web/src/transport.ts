@@ -12,23 +12,23 @@ let readRetryAt = 0;
  * Ends every request in flight, including response bodies still being read.
  * Whatever they return belongs to the identity or server that was left.
  */
-export function endRequests(): void {
+export const endRequests = (): void => {
   generation += 1;
   readRetryAt = 0;
   lifetime.abort();
   lifetime = new AbortController();
-}
-export function selectConnection(profile: ConnectionProfile | null): void {
+};
+export const selectConnection = (profile: ConnectionProfile | null): void => {
   activeConnection = profile;
   endRequests();
-}
+};
 /** Names the server this window works with, for what it stores per server. */
-export function connectionOrigin(): string {
+export const connectionOrigin = (): string => {
   return desktopAvailable()
     ? (activeConnection?.origin ?? "")
     : window.location.origin;
-}
-function csrfToken(): string | null {
+};
+const csrfToken = (): string | null => {
   return (
     document.cookie
       .split(";")
@@ -36,7 +36,7 @@ function csrfToken(): string | null {
       .find((part) => part.startsWith("aidash-csrf="))
       ?.slice("aidash-csrf=".length) ?? null
   );
-}
+};
 export class ApiError extends Error {
   readonly status: number;
   /** False when no response arrived, so the server's outcome is unknown. */
@@ -61,15 +61,15 @@ export class ApiError extends Error {
     this.detail = options.detail ?? {};
   }
 }
-function current(expected: number): void {
+const current = (expected: number): void => {
   if (expected !== generation)
     throw new ApiError("Connection or identity changed", 409);
-}
+};
 /** Raw HTTP for callers that handle every status themselves. */
-export async function sessionFetch(
+export const sessionFetch = async (
   path: string,
   options: RequestInit = {},
-): Promise<Response> {
+): Promise<Response> => {
   const expected = generation;
   if (!path.startsWith("/") || path.startsWith("//") || /[\\\r\n]/.test(path))
     throw new ApiError("Invalid API path", 400);
@@ -174,8 +174,8 @@ export async function sessionFetch(
     cleanup();
     throw error;
   }
-}
-function rateLimitDelay(response: Response): number {
+};
+const rateLimitDelay = (response: Response): number => {
   const header = response.headers.get("retry-after");
   if (header === null) return 1000;
   if (/^\d+$/.test(header)) {
@@ -184,13 +184,13 @@ function rateLimitDelay(response: Response): number {
   }
   const date = Date.parse(header);
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 1000;
-}
+};
 
 /** Every polled read shares the cooldown a 429 asks for. */
-async function pacedRead(
+const pacedRead = async (
   path: string,
   options: RequestInit,
-): Promise<Response> {
+): Promise<Response> => {
   const connection = lifetime.signal;
   const request = options.signal;
   const assertActive = () => {
@@ -237,20 +237,20 @@ async function pacedRead(
     if (attempt > 0) return response;
     await response.body?.cancel();
   }
-}
+};
 
-function errorMessage(data: unknown, fallback: string): string {
+const errorMessage = (data: unknown, fallback: string): string => {
   const error = (data as { error?: unknown } | null)?.error;
   if (typeof error === "string") return error;
   const message = (error as { message?: unknown } | undefined)?.message;
   return typeof message === "string" ? message : fallback;
-}
+};
 
 /** Resolves with a successful response and throws `ApiError` for any other. */
-export async function authenticatedFetch(
+export const authenticatedFetch = async (
   url: string,
   options: RequestInit = {},
-): Promise<Response> {
+): Promise<Response> => {
   const response =
     url.startsWith("/api/") && (options.method ?? "GET").toUpperCase() === "GET"
       ? await pacedRead(url, options)
@@ -277,11 +277,11 @@ export async function authenticatedFetch(
         ? (data as Record<string, unknown>)
         : undefined,
   });
-}
-export async function apiFetch<T>(
+};
+export const apiFetch = async <T>(
   url: string,
   options: RequestInit = {},
-): Promise<T> {
+): Promise<T> => {
   const expected = generation;
   const response = await authenticatedFetch(url, options);
   // A bodyless success, such as the 204 of a delete, has nothing to parse, but
@@ -293,9 +293,9 @@ export async function apiFetch<T>(
   const result = (await response.json()) as T;
   current(expected);
   return result;
-}
+};
 /** Starts sign-in; the browser leaves the page and returns to `returnTo`. */
-export async function signIn(returnTo: string): Promise<void> {
+export const signIn = async (returnTo: string): Promise<void> => {
   if (desktopAvailable()) {
     await desktop.login();
     return;
@@ -310,8 +310,8 @@ export async function signIn(returnTo: string): Promise<void> {
     authorization_url: string;
   };
   window.location.assign(authorization_url);
-}
-export async function signOut(allDevices: boolean): Promise<void> {
+};
+export const signOut = async (allDevices: boolean): Promise<void> => {
   if (allDevices || !desktopAvailable()) {
     const response = await sessionFetch(
       allDevices ? "/auth/logout-all" : "/auth/logout",
@@ -321,4 +321,4 @@ export async function signOut(allDevices: boolean): Promise<void> {
   }
   // The desktop app also keeps a credential of its own.
   if (desktopAvailable()) await desktop.logout();
-}
+};

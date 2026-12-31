@@ -21,7 +21,7 @@ const BATCH_MS = 250;
 const REREAD_MS = 1_500;
 
 /** The records of the open Task, kept fresh for as long as it goes on. */
-export function useFeed() {
+export const useFeed = () => {
   const client = useQueryClient();
   const { workspace } = useWorkspace();
   const { task, open } = useTask();
@@ -92,4 +92,4 @@ export function useFeed() {
     [data, fresh, approvals],
   );
   return { timeline, records, streaming };
-}
+};

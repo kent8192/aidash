@@ -29,7 +29,7 @@ import { TimeChart } from "./time-chart";
 import { ToolFailures } from "./tool-failures";
 
 /** How the Runs of the Workspace are doing, what looks wrong first. */
-export function MonitoringPage() {
+export const MonitoringPage = () => {
   const copy = useCopy(monitoringCopy);
   const shell = useCopy(shellCopy);
   const { workspace } = useWorkspace();
@@ -75,9 +75,9 @@ export function MonitoringPage() {
       </MainColumn>
     </>
   );
-}
+};
 
-function Refresh({ failed }: { failed: boolean }) {
+const Refresh = ({ failed }: { failed: boolean }) => {
   const copy = useCopy(monitoringCopy);
   return (
     <span
@@ -96,9 +96,9 @@ function Refresh({ failed }: { failed: boolean }) {
       {failed ? copy.refreshFailed : copy.live}
     </span>
   );
-}
+};
 
-function Panels({ monitoring }: { monitoring: WorkspaceMonitoring }) {
+const Panels = ({ monitoring }: { monitoring: WorkspaceMonitoring }) => {
   const copy = useCopy(monitoringCopy);
   return (
     <>
@@ -119,9 +119,9 @@ function Panels({ monitoring }: { monitoring: WorkspaceMonitoring }) {
       </Section>
     </>
   );
-}
+};
 
-function States({ monitoring }: { monitoring: WorkspaceMonitoring }) {
+const States = ({ monitoring }: { monitoring: WorkspaceMonitoring }) => {
   const copy = useCopy(monitoringCopy);
   const { locale } = useI18n();
   const count = new Intl.NumberFormat(locale);
@@ -176,13 +176,13 @@ function States({ monitoring }: { monitoring: WorkspaceMonitoring }) {
       )}
     </div>
   );
-}
+};
 
-function Latency({
+const Latency = ({
   buckets,
 }: {
   buckets: WorkspaceMonitoring["reply_latency_series"];
-}) {
+}) => {
   const copy = useCopy(monitoringCopy);
   const { locale } = useI18n();
   if (!buckets.some(({ sample_count }) => sample_count > 0))
@@ -212,12 +212,16 @@ function Latency({
       ]}
     />
   );
-}
+};
 
 const NANOCREDITS = 1_000_000_000;
 
 /** Tokens and credits differ too much in size to share one scale. */
-function Usage({ buckets }: { buckets: WorkspaceMonitoring["usage_series"] }) {
+const Usage = ({
+  buckets,
+}: {
+  buckets: WorkspaceMonitoring["usage_series"];
+}) => {
   const copy = useCopy(monitoringCopy);
   const words = useCopy(costWords);
   const { locale } = useI18n();
@@ -301,4 +305,4 @@ function Usage({ buckets }: { buckets: WorkspaceMonitoring["usage_series"] }) {
       </Section>
     </div>
   );
-}
+};

@@ -50,7 +50,7 @@ const at = (offset) => Date.parse(minutes(offset));
 
 /** One row of a Run's log; each gets the next place in it. */
 let written = 0;
-function row(activity_kind, from, given = {}) {
+const row = (activity_kind, from, given = {}) => {
   written += 1;
   return activity({
     id: uuid(3000 + written),
@@ -61,7 +61,7 @@ function row(activity_kind, from, given = {}) {
     finished_at: null,
     ...given,
   });
-}
+};
 const done = (kind, from, given = {}) =>
   row(kind, from, {
     status: "succeeded",

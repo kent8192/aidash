@@ -29,11 +29,11 @@ const doneBy: Partial<Record<StoryEvent["verb"], RegExp>> = {
 const SOON = 1_000;
 
 /** Everything that a Run did by some moment, oldest first. */
-export function threadOf(
+export const threadOf = (
   { id, turns, steps }: RunNode,
   { events }: Pick<Story, "events">,
   at: number,
-): ThreadEntry[] {
+): ThreadEntry[] => {
   const isTold = (event: StoryEvent, tool: RegExp) =>
     steps.some(
       ({ kind, label, from, until }) =>
@@ -80,14 +80,14 @@ export function threadOf(
     .filter(({ from }) => from <= at)
     .sort((left, right) => left.from - right.from);
   return withoutRepeats(entries, at);
-}
+};
 
 /**
  * Looking at the same thing again tells nothing new, so it is counted in the
  * line of the first look. A model call between two looks does not part them;
  * anything that the Run did or said does.
  */
-function withoutRepeats(entries: ThreadEntry[], at: number): ThreadEntry[] {
+const withoutRepeats = (entries: ThreadEntry[], at: number): ThreadEntry[] => {
   const shown: ThreadEntry[] = [];
   let first: Extract<ThreadEntry, { of: "step" }> | null = null;
   let seen: string | null = null;
@@ -110,4 +110,4 @@ function withoutRepeats(entries: ThreadEntry[], at: number): ThreadEntry[] {
     shown.push(first);
   }
   return shown;
-}
+};

@@ -12,18 +12,18 @@ type WorkspaceValue = {
 };
 const WorkspaceContext = createContext<WorkspaceValue | null>(null);
 /** The Workspace that this part of the screen is about. */
-export function useWorkspace(): WorkspaceValue {
+export const useWorkspace = (): WorkspaceValue => {
   const value = useContext(WorkspaceContext);
   if (!value) throw new Error("useWorkspace needs a WorkspaceProvider");
   return value;
-}
-export function WorkspaceProvider({
+};
+export const WorkspaceProvider = ({
   workspace,
   children,
 }: {
   workspace: Workspace;
   children: ReactNode;
-}) {
+}) => {
   const { identity } = useTenant();
   const value = useMemo(
     () => ({
@@ -34,4 +34,4 @@ export function WorkspaceProvider({
     [workspace, identity],
   );
   return <WorkspaceContext value={value}>{children}</WorkspaceContext>;
-}
+};

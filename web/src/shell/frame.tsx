@@ -24,7 +24,7 @@ import { Opening, usePlaces } from "./places";
  * The one frame around every screen. It stays while screens change, and with
  * it whatever is open beside them.
  */
-export function Frame() {
+export const Frame = () => {
   const copy = useCopy(shellCopy);
   const client = useQueryClient();
   const { session } = useSession();
@@ -86,10 +86,10 @@ export function Frame() {
       action={copy.openAnother}
     />
   );
-}
+};
 
 /** The screens of one Workspace, once the person is in it. */
-export function WorkspaceArea() {
+export const WorkspaceArea = () => {
   const { ws } = useParams({ from: "/signed-in/w/$ws" });
   const { places } = usePlaces();
   const workspace = places?.workspaces.find(({ id }) => id === ws);
@@ -101,10 +101,10 @@ export function WorkspaceArea() {
       {awaitsJoin(workspace) ? <JoinPage /> : <Outlet />}
     </WorkspaceProvider>
   );
-}
+};
 
 /** The screens of one Tenant; what they hold is about that Tenant alone. */
-export function TenantArea() {
+export const TenantArea = () => {
   const { tenant } = useParams({ from: "/signed-in/t/$tenant" });
   return <Outlet key={tenant} />;
-}
+};

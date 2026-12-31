@@ -29,7 +29,7 @@ const text = localized(
 );
 
 /** One Script with all that it may do. */
-export function ScriptDetails({ script }: { script: Script }) {
+export const ScriptDetails = ({ script }: { script: Script }) => {
   const copy = useCopy(text);
   const words = useCopy(scriptWords);
   const { tenant, administers } = useTenant();
@@ -69,4 +69,4 @@ export function ScriptDetails({ script }: { script: Script }) {
       )}
     </>
   );
-}
+};

@@ -53,7 +53,7 @@ export type Words = {
   agentOf: (agent: string) => string;
 };
 
-export function useWords(story: Story): Words {
+export const useWords = (story: Story): Words => {
   const copy = useCopy(graphCopy);
   const task = useCopy(taskWords);
   const { locale } = useI18n();
@@ -80,9 +80,9 @@ export function useWords(story: Story): Words {
       }),
     [story, copy, task, locale, runName, personName, agentName, files],
   );
-}
+};
 
-function wordsOf(
+const wordsOf = (
   story: Story,
   {
     copy,
@@ -100,7 +100,7 @@ function wordsOf(
     >;
     fileName: Names["file"];
   },
-): Words {
+): Words => {
   // Counts such as 12.4K, which fit beside a node.
   const compact = new Intl.NumberFormat(locale, {
     notation: "compact",
@@ -353,30 +353,30 @@ function wordsOf(
       }
     },
   };
-}
+};
 
-export function workOf(claim: {
+export const workOf = (claim: {
   resource_kind: string;
   resource_key: string;
-}): string {
+}): string => {
   return `${claim.resource_kind} ${claim.resource_key}`;
-}
-function endOf(
+};
+const endOf = (
   phase: RunPhase,
-): "retired" | "completed" | "stopped" | "failed" {
+): "retired" | "completed" | "stopped" | "failed" => {
   return phase === "completed" || phase === "stopped" || phase === "failed"
     ? phase
     : "retired";
-}
-function numberOf({ node }: Story, id: string): number {
+};
+const numberOf = ({ node }: Story, id: string): number => {
   const candidate = node.get(id);
   return candidate?.kind === "candidate" ? candidate.number : 0;
-}
-function operationOf({ node }: Story, id: string): string {
+};
+const operationOf = ({ node }: Story, id: string): string => {
   const consent = node.get(id);
   return consent?.kind === "consent" ? consent.approvals[0].call.operation : "";
-}
-function isAllowed({ node }: Story, id: string): boolean {
+};
+const isAllowed = ({ node }: Story, id: string): boolean => {
   const consent = node.get(id);
   return consent?.kind === "consent" && consent.allowed;
-}
+};

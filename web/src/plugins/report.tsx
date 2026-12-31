@@ -58,7 +58,7 @@ const text = localized<{
   },
 );
 
-export function useComponentName() {
+export const useComponentName = () => {
   const copy = useCopy(text);
   return (component: PluginComponent): string => {
     if (component === "manifest") return copy.manifest;
@@ -67,9 +67,9 @@ export function useComponentName() {
       ? copy.skill(component.skill)
       : copy.server(component.server);
   };
-}
+};
 
-function useProblem() {
+const useProblem = () => {
   const copy = useCopy(text);
   const nameOf = useComponentName();
   return (problem: PluginProblem) => {
@@ -87,10 +87,10 @@ function useProblem() {
           : null;
     return { what, happened: copy.problems[problem.problem], cause };
   };
-}
+};
 
 /** What one test showed about one copy: an observation, not a badge. */
-export function CheckReport({ check }: { check: PluginCheck }) {
+export const CheckReport = ({ check }: { check: PluginCheck }) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const nameOf = useComponentName();
@@ -141,4 +141,4 @@ export function CheckReport({ check }: { check: PluginCheck }) {
       </p>
     </div>
   );
-}
+};

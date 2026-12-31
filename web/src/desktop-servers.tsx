@@ -17,13 +17,13 @@ export type Servers = {
 };
 export const ServersContext = createContext<Servers | null>(null);
 /** `null` in a browser, which works with the server that it was loaded from. */
-export function useServers(): Servers | null {
+export const useServers = (): Servers | null => {
   return useContext(ServersContext);
-}
+};
 /**
  * Without HTTPS the app keeps no credential on disk, so a sign-in ends with
  * the app.
  */
-export function forgetsSignIn({ origin }: ConnectionProfile): boolean {
+export const forgetsSignIn = ({ origin }: ConnectionProfile): boolean => {
   return origin.startsWith("http:");
-}
+};

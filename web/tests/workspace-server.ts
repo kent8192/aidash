@@ -56,10 +56,10 @@ const patterns = Object.keys(routes).map((route) => ({
 }));
 
 /** What the server answers, and the route it answered on. */
-export function answer(
+export const answer = (
   world: World,
   sent: Sent,
-): { route: string; reply: Reply } {
+): { route: string; reply: Reply } => {
   const { pathname, searchParams } = new URL(sent.url, "http://server.test");
   const asked = `${sent.method} ${pathname}`;
   const json = (status: number, value: unknown) =>
@@ -113,4 +113,4 @@ export function answer(
       reply: json(error.status, { error: error.message, ...error.detail }),
     };
   }
-}
+};

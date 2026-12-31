@@ -102,7 +102,7 @@ type Started =
  * The request that becomes the Goal. Everything else has a default, and what
  * is missing to start at all is set up right here.
  */
-export function NewTaskForm({ cancel }: { cancel?: () => void }) {
+export const NewTaskForm = ({ cancel }: { cancel?: () => void }) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -301,10 +301,16 @@ export function NewTaskForm({ cancel }: { cancel?: () => void }) {
       )}
     </div>
   );
-}
+};
 
 /** Everything that has a default, in one line. */
-function Summary({ agents, change }: { agents: Agent[]; change: () => void }) {
+const Summary = ({
+  agents,
+  change,
+}: {
+  agents: Agent[];
+  change: () => void;
+}) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   return (
@@ -330,10 +336,10 @@ function Summary({ agents, change }: { agents: Agent[]; change: () => void }) {
       </Button>
     </div>
   );
-}
+};
 
 /** What stands between the request and its start. */
-function SetupCard({
+const SetupCard = ({
   title,
   body,
   children,
@@ -341,7 +347,7 @@ function SetupCard({
   title: string;
   body: string;
   children: ReactNode;
-}) {
+}) => {
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   // It takes the place of the button that was just pressed.
@@ -365,13 +371,13 @@ function SetupCard({
       {children}
     </section>
   );
-}
+};
 
-export function NewTaskDialog({ close }: { close: () => void }) {
+export const NewTaskDialog = ({ close }: { close: () => void }) => {
   const copy = useCopy(text);
   return (
     <Modal title={copy.title} close={close} wide>
       <NewTaskForm cancel={close} />
     </Modal>
   );
-}
+};

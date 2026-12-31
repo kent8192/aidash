@@ -4,7 +4,7 @@ export type PatchLine = {
 };
 
 /** Tells the lines of a unified diff, or of a bare patch, apart. */
-export function patchLines(patch: string): PatchLine[] {
+export const patchLines = (patch: string): PatchLine[] => {
   const texts = patch.replace(/\n$/, "").split("\n");
   const lines: PatchLine[] = [];
   let inHunk = false;
@@ -28,4 +28,4 @@ export function patchLines(patch: string): PatchLine[] {
     else lines.push({ kind: "same", text });
   }
   return lines;
-}
+};

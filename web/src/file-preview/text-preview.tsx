@@ -32,11 +32,11 @@ const text = localized(
 const shapes = ["formatted", "raw"] as const;
 
 /** A text file as it was written, line by line. Nothing in it is run. */
-export function TextFilePreview({
+export const TextFilePreview = ({
   bytes,
   fileName,
   kind,
-}: FilePreviewVersion & { kind: "json" | "text" }) {
+}: FilePreviewVersion & { kind: "json" | "text" }) => {
   const copy = useCopy(text);
   const raw = useMemo(() => readText(bytes), [bytes]);
   const formatted = useMemo(
@@ -85,7 +85,7 @@ export function TextFilePreview({
       <Lines lines={lines} />
     </div>
   );
-}
+};
 
 const BLOCK = 200;
 const LINE_HEIGHT = 18;
@@ -96,7 +96,7 @@ const NEAR_END = 2_000;
  * The browser only lays out the blocks of lines that are in view. The others
  * come while someone scrolls, because a file can hold millions of lines.
  */
-function Lines({ lines }: { lines: string[] }) {
+const Lines = ({ lines }: { lines: string[] }) => {
   const digits = String(lines.length).length;
   const [most, setMost] = useState(BLOCKS);
   const blocks = Math.ceil(lines.length / BLOCK);
@@ -141,4 +141,4 @@ function Lines({ lines }: { lines: string[] }) {
       })}
     </div>
   );
-}
+};

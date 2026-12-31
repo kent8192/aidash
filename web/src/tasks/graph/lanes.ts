@@ -47,10 +47,10 @@ const LISTED_RUNS = 64;
 /** The groups that someone opened or folded, by the id of their line. */
 export type Folds = ReadonlyMap<string, boolean>;
 
-export function rowsOf(
+export const rowsOf = (
   { nodes, runs, events }: Story,
   folds: Folds = new Map(),
-): LaneRow[] {
+): LaneRow[] => {
   const by = group(events, ({ from }) => from);
   const own = (node: RunNode): LaneRow => ({
     kind: "run",
@@ -122,7 +122,7 @@ export function rowsOf(
       : []),
     ...role("dreaming").map(own),
   ];
-}
+};
 
 /** Something that took a while; `null` as its end means until now. */
 type Span = { from: number; until: number | null };
@@ -134,7 +134,7 @@ export const workOf = ({ turns }: Pick<RunNode, "turns">): Span[] =>
 export const toolSpansOf = ({ steps }: Pick<RunNode, "steps">): Span[] =>
   merged(steps.filter(isAction).sort((left, right) => left.from - right.from));
 /** Spans, oldest first, with those that overlap put together. */
-function merged(list: readonly Span[]): Span[] {
+const merged = (list: readonly Span[]): Span[] => {
   const spans: Span[] = [];
   for (const { from, until } of list) {
     const last = spans.at(-1);
@@ -144,18 +144,18 @@ function merged(list: readonly Span[]): Span[] {
       last.until = until === null ? null : Math.max(last.until, until);
   }
   return spans;
-}
+};
 const round = (value: number) => Math.round(value * 10) / 10;
 
 /** The least width at which a bar is still seen. */
 const HAIR = 1.5;
 /** Draws spans, oldest first, as one path. Those that touch become one bar. */
-export function barsOf(
+export const barsOf = (
   spans: readonly Span[],
   axis: Axis,
   now: number,
   { y, height, least = HAIR }: { y: number; height: number; least?: number },
-): string {
+): string => {
   let path = "";
   let start = NaN;
   let end = -Infinity;
@@ -175,14 +175,14 @@ export function barsOf(
   }
   close();
   return path;
-}
+};
 
 /** How many spans went on at each pixel, on average. */
-export function densityOf(
+export const densityOf = (
   spans: Iterable<Span>,
   axis: Axis,
   now: number,
-): number[] {
+): number[] => {
   const size = Math.max(1, Math.ceil(axis.width));
   /** What covers a part of a pixel, and where full cover begins and ends. */
   const parts = new Array<number>(size + 1).fill(0);
@@ -205,7 +205,7 @@ export function densityOf(
     full += steps[index];
     return full + part;
   });
-}
+};
 
 /** The least distance between two marks, so that they never form a pattern. */
 const MARK_ROOM = 28;
@@ -219,11 +219,11 @@ const markOrder: readonly Layer[] = [
   "runs",
 ];
 /** The events of each layer as one path, as far as there is room for marks. */
-export function ticksOf(
+export const ticksOf = (
   events: readonly StoryEvent[],
   axis: Axis,
   y: number,
-): Map<Layer, string> {
+): Map<Layer, string> => {
   const paths = new Map<Layer, string>();
   const taken: number[] = [];
   for (const layer of markOrder)
@@ -235,4 +235,4 @@ export function ticksOf(
       paths.set(layer, (paths.get(layer) ?? "") + tickAt(layer, x, y));
     }
   return paths;
-}
+};

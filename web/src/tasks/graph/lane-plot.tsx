@@ -26,41 +26,13 @@ export const heights: Record<LaneRow["kind"], number> = {
   judge: 22,
 };
 
-/** Everything on a line that does not depend on the moment that is shown. */
-export const LanePlot = memo(function LanePlot({
-  row,
-  axis,
-  story,
-  until,
-  shown,
-}: {
-  row: LaneRow;
-  axis: Axis;
-  story: Story;
-  until: number;
-  shown: ReadonlySet<Layer>;
-}) {
-  const height = heights[row.kind];
-  if (axis.width === 0) return null;
-  return (
-    <svg
-      aria-hidden
-      width={axis.width}
-      height={height}
-      className="absolute inset-0 overflow-visible"
-    >
-      {plotOf(row, axis, story, until, shown)}
-    </svg>
-  );
-});
-
-function plotOf(
+const plotOf = (
   row: LaneRow,
   axis: Axis,
   story: Story,
   until: number,
   shown: ReadonlySet<Layer>,
-): ReactNode {
+): ReactNode => {
   const height = heights[row.kind];
   switch (row.kind) {
     case "presence":
@@ -132,24 +104,15 @@ function plotOf(
         </>
       );
   }
-}
-
-type PlotProps = { axis: Axis; until: number; height: number };
-
-const outline = (levels: number[], most: number, height: number) =>
-  area<number>()
-    .x((_, index) => index)
-    .y0(height - 1)
-    .y1((level) => height - 1 - (level / most) * (height - 5))
-    .curve(curveStepAfter)(levels) ?? undefined;
+};
 
 /** How many Runs took part, how many of them worked, and with tools. */
-function RunCounts({
+const RunCounts = ({
   runs,
   axis,
   until,
   height,
-}: PlotProps & { runs: RunNode[] }) {
+}: PlotProps & { runs: RunNode[] }) => {
   const present = densityOf(
     runs.map(({ born, ended }) => ({ from: born, until: ended })),
     axis,
@@ -176,21 +139,18 @@ function RunCounts({
       />
     </>
   );
-}
-
-/** How a tool shows on the line of its Run: lower than the turn around it. */
-export const TOOL_BAR = 5;
+};
 
 /**
  * One line for a Run: when it took part, worked, used a tool, waited or was
  * refused.
  */
-function RunBars({
+const RunBars = ({
   runs,
   axis,
   until,
   height,
-}: PlotProps & { runs: RunNode[] }) {
+}: PlotProps & { runs: RunNode[] }) => {
   const bars = (
     spans: { from: number; until: number | null }[],
     y: number,
@@ -234,9 +194,9 @@ function RunBars({
       />
     </>
   );
-}
+};
 
-function Ticks({
+const Ticks = ({
   events,
   axis,
   shown,
@@ -244,7 +204,7 @@ function Ticks({
   events: Story["events"];
   axis: Axis;
   shown: ReadonlySet<Layer>;
-}) {
+}) => {
   return [
     ...ticksOf(
       events.filter(({ layer }) => shown.has(layer)),
@@ -254,36 +214,15 @@ function Ticks({
   ].map(([layer, path]) => (
     <path key={layer} d={path} className={`layer-${layer} fill-(--layer)`} />
   ));
-}
-
-const verdictLooks: Record<
-  "accepted" | "defect_reported" | "needs_human_decision" | "none",
-  { badge: Badge | null; bar: string; sign: string }
-> = {
-  accepted: {
-    badge: "check",
-    bar: "fill-success/45",
-    sign: "fill-success",
-  },
-  defect_reported: {
-    badge: "cross",
-    bar: "fill-destructive/45",
-    sign: "fill-destructive",
-  },
-  needs_human_decision: {
-    badge: "question",
-    bar: "fill-warning/45",
-    sign: "fill-warning",
-  },
-  none: { badge: null, bar: "fill-graph-judgment/45", sign: "" },
 };
+
 /** When each judgment went on, and how it ended. */
-function Judgments({
+const Judgments = ({
   judgments,
   axis,
   until,
   height,
-}: PlotProps & { judgments: Judgment[] }) {
+}: PlotProps & { judgments: Judgment[] }) => {
   let last = -Infinity;
   return [...judgments]
     .sort((left, right) => left.number - right.number)
@@ -327,4 +266,68 @@ function Judgments({
         </g>
       );
     });
-}
+};
+
+/** Everything on a line that does not depend on the moment that is shown. */
+export const LanePlot = memo(
+  ({
+    row,
+    axis,
+    story,
+    until,
+    shown,
+  }: {
+    row: LaneRow;
+    axis: Axis;
+    story: Story;
+    until: number;
+    shown: ReadonlySet<Layer>;
+  }) => {
+    const height = heights[row.kind];
+    if (axis.width === 0) return null;
+    return (
+      <svg
+        aria-hidden
+        width={axis.width}
+        height={height}
+        className="absolute inset-0 overflow-visible"
+      >
+        {plotOf(row, axis, story, until, shown)}
+      </svg>
+    );
+  },
+);
+
+type PlotProps = { axis: Axis; until: number; height: number };
+
+const outline = (levels: number[], most: number, height: number) =>
+  area<number>()
+    .x((_, index) => index)
+    .y0(height - 1)
+    .y1((level) => height - 1 - (level / most) * (height - 5))
+    .curve(curveStepAfter)(levels) ?? undefined;
+
+/** How a tool shows on the line of its Run: lower than the turn around it. */
+export const TOOL_BAR = 5;
+
+const verdictLooks: Record<
+  "accepted" | "defect_reported" | "needs_human_decision" | "none",
+  { badge: Badge | null; bar: string; sign: string }
+> = {
+  accepted: {
+    badge: "check",
+    bar: "fill-success/45",
+    sign: "fill-success",
+  },
+  defect_reported: {
+    badge: "cross",
+    bar: "fill-destructive/45",
+    sign: "fill-destructive",
+  },
+  needs_human_decision: {
+    badge: "question",
+    bar: "fill-warning/45",
+    sign: "fill-warning",
+  },
+  none: { badge: null, bar: "fill-graph-judgment/45", sign: "" },
+};

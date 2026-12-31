@@ -7,7 +7,7 @@ const REPORT_EVERY_MS = 15_000;
  * Keeps the session of a person at work from idling out. The screens also ask
  * for news while nobody is there, so the server counts only these reports.
  */
-export function useActivityReports(signedIn: boolean): void {
+export const useActivityReports = (signedIn: boolean): void => {
   useEffect(() => {
     if (!signedIn) return;
     let reported = 0;
@@ -24,4 +24,4 @@ export function useActivityReports(signedIn: boolean): void {
       window.removeEventListener("keydown", report);
     };
   }, [signedIn]);
-}
+};

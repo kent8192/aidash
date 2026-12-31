@@ -27,7 +27,7 @@ const TRACK = 34;
 const THUMB = 7;
 
 /** What went on when, line by line, with the bar that moves through it. */
-export function Tracks({
+export const Tracks = ({
   story,
   stretches,
   words,
@@ -52,7 +52,7 @@ export function Tracks({
   pick: (picked: Picked) => void;
   seek: (at: number) => void;
   live: () => void;
-}) {
+}) => {
   const copy = useCopy(graphCopy);
   const [plot, setPlot] = useState({ left: 0, width: 0 });
   const cell = useRef<HTMLDivElement>(null);
@@ -251,81 +251,77 @@ export function Tracks({
       )}
     </div>
   );
-}
+};
 
 /** The times of day, the pauses and the events along the seek bar. */
-const SeekScale = memo(function SeekScale({
-  axis,
-  events,
-}: {
-  axis: Axis;
-  events: Story["events"];
-}) {
-  const { locale } = useI18n();
-  const { width, marks, folds } = axis;
-  const seconds = marks.some(
-    ({ at }, index) => index > 0 && at - marks[index - 1].at < 60_000,
-  );
-  const time = new Intl.DateTimeFormat(locale, {
-    hour: "numeric",
-    minute: "2-digit",
-    second: seconds ? "2-digit" : undefined,
-  });
-  return (
-    <svg
-      aria-hidden
-      width={width}
-      height={HEAD}
-      className="absolute inset-0 overflow-visible"
-    >
-      {marks.map(({ at, x, anchor }) => (
-        <g key={at}>
-          <path d={`M${x} 18v5`} className="stroke-border-strong" />
-          <text
-            x={x}
-            y={12}
-            textAnchor={anchor}
-            className="fill-faint font-mono text-[10px]"
-          >
-            {time.format(at)}
-          </text>
-        </g>
-      ))}
-      <path
-        d={`M0 ${TRACK}H${width}`}
-        strokeWidth={2}
-        className="stroke-border-strong"
-      />
-      {folds.map((fold) => {
-        const x = (axis.x(fold.from) + axis.x(fold.until)) / 2;
-        return (
-          <g key={fold.from}>
-            <path
-              d={`M${x} ${TRACK - 4}v8`}
-              strokeWidth={6}
-              className="stroke-background"
-            />
-            <path
-              d={`M${x - 5} ${TRACK + 4}l4 -8M${x + 1} ${TRACK + 4}l4 -8`}
-              className="stroke-faint"
-            />
+const SeekScale = memo(
+  ({ axis, events }: { axis: Axis; events: Story["events"] }) => {
+    const { locale } = useI18n();
+    const { width, marks, folds } = axis;
+    const seconds = marks.some(
+      ({ at }, index) => index > 0 && at - marks[index - 1].at < 60_000,
+    );
+    const time = new Intl.DateTimeFormat(locale, {
+      hour: "numeric",
+      minute: "2-digit",
+      second: seconds ? "2-digit" : undefined,
+    });
+    return (
+      <svg
+        aria-hidden
+        width={width}
+        height={HEAD}
+        className="absolute inset-0 overflow-visible"
+      >
+        {marks.map(({ at, x, anchor }) => (
+          <g key={at}>
+            <path d={`M${x} 18v5`} className="stroke-border-strong" />
+            <text
+              x={x}
+              y={12}
+              textAnchor={anchor}
+              className="fill-faint font-mono text-[10px]"
+            >
+              {time.format(at)}
+            </text>
           </g>
-        );
-      })}
-      {[...ticksOf(events, axis, TRACK)].map(([layer, path]) => (
+        ))}
         <path
-          key={layer}
-          d={path}
-          strokeWidth={1.5}
-          className={`layer-${layer} fill-(--layer) stroke-background`}
-          paintOrder="stroke"
+          d={`M0 ${TRACK}H${width}`}
+          strokeWidth={2}
+          className="stroke-border-strong"
         />
-      ))}
-    </svg>
-  );
-});
+        {folds.map((fold) => {
+          const x = (axis.x(fold.from) + axis.x(fold.until)) / 2;
+          return (
+            <g key={fold.from}>
+              <path
+                d={`M${x} ${TRACK - 4}v8`}
+                strokeWidth={6}
+                className="stroke-background"
+              />
+              <path
+                d={`M${x - 5} ${TRACK + 4}l4 -8M${x + 1} ${TRACK + 4}l4 -8`}
+                className="stroke-faint"
+              />
+            </g>
+          );
+        })}
+        {[...ticksOf(events, axis, TRACK)].map(([layer, path]) => (
+          <path
+            key={layer}
+            d={path}
+            strokeWidth={1.5}
+            className={`layer-${layer} fill-(--layer) stroke-background`}
+            paintOrder="stroke"
+          />
+        ))}
+      </svg>
+    );
+  },
+);
 
-function Legend() {
+const Legend = () => {
   const copy = useCopy(graphCopy);
   const samples = [
     ["active", "h-[7px] bg-brand-mark"],
@@ -347,4 +343,4 @@ function Legend() {
       ))}
     </ul>
   );
-}
+};

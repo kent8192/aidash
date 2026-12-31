@@ -20,7 +20,7 @@ import { livePreviewTicketErrorKey } from "./model";
  * as text. The frame needs no sandbox: the gateway serves it from another
  * origin and lets only this dashboard embed it.
  */
-export function LivePreviewPane({
+export const LivePreviewPane = ({
   run,
   livePreview,
   onClose,
@@ -28,7 +28,7 @@ export function LivePreviewPane({
   run: string;
   livePreview: string;
   onClose: () => void;
-}) {
+}) => {
   const { t } = useI18n();
   const availability = useQuery(queries.previewAvailability());
   return (
@@ -67,9 +67,9 @@ export function LivePreviewPane({
       </SheetContent>
     </Sheet>
   );
-}
+};
 
-function FramedPreview({ livePreview }: { livePreview: string }) {
+const FramedPreview = ({ livePreview }: { livePreview: string }) => {
   const { t } = useI18n();
   const [ticket, setTicket] = useState<{ url: string } | { error: CopyKey }>();
   const [attempt, setAttempt] = useState(0);
@@ -140,9 +140,9 @@ function FramedPreview({ livePreview }: { livePreview: string }) {
       )}
     </>
   );
-}
+};
 
-function DesktopPreview({ livePreview }: { livePreview: string }) {
+const DesktopPreview = ({ livePreview }: { livePreview: string }) => {
   const { t } = useI18n();
   const open = useMutation({
     mutationFn: async () => {
@@ -168,4 +168,4 @@ function DesktopPreview({ livePreview }: { livePreview: string }) {
       )}
     </>
   );
-}
+};

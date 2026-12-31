@@ -19,14 +19,14 @@ const text = localized(
 );
 
 /** The hosts a credential may go to, read from the form as `destinations`. */
-export function HostsField({
+export const HostsField = ({
   initial = [],
   onValid,
 }: {
   initial?: string[];
   /** Whether every line names a host. */
   onValid: (valid: boolean) => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const [value, setValue] = useState(initial.join("\n"));
   const wrongIn = (hosts: string) =>
@@ -58,4 +58,4 @@ export function HostsField({
       />
     </Field>
   );
-}
+};

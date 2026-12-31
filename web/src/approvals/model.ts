@@ -14,43 +14,43 @@ import { answersFor } from "../workspaces/model.ts";
  * for one action goes on, or what became of a call that was sent.
  */
 export type Decision = "consent" | "pick" | "outcome";
-export function decisionOf(approval: Approval): Decision | null {
+export const decisionOf = (approval: Approval): Decision | null => {
   if (approval.kind === "consent")
     return approval.status === "pending" ? "consent" : null;
   if (approval.state === "payload_conflict") return "pick";
   return isUnsettled(approval) && !approval.dependent_work_stopped_at
     ? "outcome"
     : null;
-}
+};
 /** Oldest first: the Run behind it has waited longest. */
-export function openApprovals(approvals: Approval[]): Approval[] {
+export const openApprovals = (approvals: Approval[]): Approval[] => {
   return approvals
     .filter((approval) => decisionOf(approval) !== null)
     .sort((left, right) => left.created_at.localeCompare(right.created_at));
-}
+};
 /** How many decisions each Task waits for, by its id. */
-export function decisionsByTask(
+export const decisionsByTask = (
   approvals: Approval[],
-): ReadonlyMap<string, number> {
+): ReadonlyMap<string, number> => {
   const count = new Map<string, number>();
   for (const { task_id } of openApprovals(approvals))
     count.set(task_id, (count.get(task_id) ?? 0) + 1);
   return count;
-}
-export function closedApprovals(approvals: Approval[]): Approval[] {
+};
+export const closedApprovals = (approvals: Approval[]): Approval[] => {
   return approvals
     .filter((approval) => decisionOf(approval) === null)
     .sort((left, right) => right.created_at.localeCompare(left.created_at));
-}
+};
 
 /** The Requester of the Task answers, or an administrator of the Tenant. */
-export function mayRespond(
+export const mayRespond = (
   task: Pick<Task, "requester_identity_id"> | undefined,
   workspace: Workspace,
   identity: string,
-): boolean {
+): boolean => {
   return answersFor(task?.requester_identity_id, workspace, identity);
-}
+};
 
 const callFields = [
   "connection_id",
@@ -60,40 +60,40 @@ const callFields = [
   "arguments_sha256",
 ] as const satisfies readonly (keyof ExactCall)[];
 /** The calls an approval puts in front of a person: one, or two to pick from. */
-export function proposedCalls(approval: Approval): ExactCall[] {
+export const proposedCalls = (approval: Approval): ExactCall[] => {
   return approval.kind === "operation" && approval.conflicting
     ? [approval.call, approval.conflicting.call]
     : [approval.call];
-}
+};
 /**
  * What changed since the person read the approval. An answer covers one exact
  * call, so any change voids what they were about to answer.
  */
-export function changesSince(
+export const changesSince = (
   read: Approval,
   current: Approval,
-): (keyof ExactCall)[] {
+): (keyof ExactCall)[] => {
   const values = (approval: Approval, field: keyof ExactCall) =>
     JSON.stringify(proposedCalls(approval).map((call) => call[field]));
   return callFields.filter(
     (field) => values(read, field) !== values(current, field),
   );
-}
+};
 /** Sends back the call the person read, so the server refuses any other. */
-export function consentResponse(
+export const consentResponse = (
   read: ConsentApproval,
   decision: "approve" | "deny",
-): ApprovalResponse {
+): ApprovalResponse => {
   return { kind: "consent", decision, call: read.call };
-}
+};
 
 /** Whether nobody knows yet if the call took effect. */
-export function isUnsettled(approval: Approval): boolean {
+export const isUnsettled = (approval: Approval): boolean => {
   return (
     approval.kind === "operation" &&
     approval.state === "dispatched_outcome_unknown"
   );
-}
+};
 /**
  * The only answers about an external operation: evidence the server can check
  * at the service, the call to go on with, or an end to the work that depends
@@ -104,9 +104,9 @@ type OperationAnswer =
   | { resolution: "attach_receipt"; reference: string }
   | { resolution: "pick_call"; call: ExactCall }
   | { resolution: "stop" };
-export function operationResponse(
+export const operationResponse = (
   approval: OperationApproval,
   answer: OperationAnswer,
-): ApprovalResponse {
+): ApprovalResponse => {
   return { kind: "operation", operation_id: approval.operation_id, ...answer };
-}
+};

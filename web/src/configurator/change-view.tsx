@@ -25,7 +25,7 @@ const markColor = {
 } as const;
 
 /** What one tool call changed about one item, field by field. */
-export function ChangeView({ change }: { change: ConfiguratorDiff }) {
+export const ChangeView = ({ change }: { change: ConfiguratorDiff }) => {
   const copy = useCopy(configuratorCopy);
   const title = copy.changes[change.change](copy.kinds[change.target_kind]);
   return (
@@ -59,16 +59,16 @@ export function ChangeView({ change }: { change: ConfiguratorDiff }) {
       )}
     </section>
   );
-}
+};
 
 const linkClass =
   "-my-1 inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground";
 /** The screen where people find what was changed. */
-function ItemLink({
+const ItemLink = ({
   change: { target_kind, target_id, label },
 }: {
   change: ConfiguratorDiff;
-}) {
+}) => {
   const copy = useCopy(configuratorCopy);
   const { tenant } = useTenant();
   const shared = {
@@ -90,15 +90,15 @@ function ItemLink({
       {...shared}
     />
   );
-}
+};
 
-function FieldView({
+const FieldView = ({
   change: { field, before, after },
   code,
 }: {
   change: ConfiguratorDiffField;
   code: boolean;
-}) {
+}) => {
   const copy = useCopy(configuratorCopy);
   const [all, setAll] = useState(false);
   const lines = useMemo(() => diffLines(before, after), [before, after]);
@@ -131,7 +131,7 @@ function FieldView({
       </dd>
     </div>
   );
-}
+};
 
 const lineLook = {
   same: { Tag: "span", sign: " ", row: "", ink: "text-faint" },
@@ -149,13 +149,13 @@ const lineLook = {
   },
 } as const;
 
-function LineView({
+const LineView = ({
   line: { kind, text },
   code,
 }: {
   line: Exclude<DiffLine, { kind: "skipped" }>;
   code: boolean;
-}) {
+}) => {
   const { Tag, sign, row, ink } = lineLook[kind];
   return (
     <Tag className={cn("flex gap-2 px-2 no-underline", row)}>
@@ -172,7 +172,7 @@ function LineView({
       </span>
     </Tag>
   );
-}
+};
 
 const tokenInk: Record<CodeToken["kind"], string | undefined> = {
   plain: undefined,
@@ -181,10 +181,10 @@ const tokenInk: Record<CodeToken["kind"], string | undefined> = {
   keyword: "text-brand",
   number: "text-warning",
 };
-function Code({ line }: { line: string }) {
+const Code = ({ line }: { line: string }) => {
   return codeTokens(line).map(({ kind, text }, index) => (
     <span key={index} className={tokenInk[kind]}>
       {text}
     </span>
   ));
-}
+};

@@ -45,11 +45,11 @@ const outcomes: Record<PlanAuthorizationCompleted["outcome"], PlanNotice> = {
 };
 
 /** Whether `event` is the receipt that the page of `started` posts back. */
-function receiptOf(
+const receiptOf = (
   event: MessageEvent,
   popup: Window | null,
   started: PlanAuthorizationStarted,
-): string | null {
+): string | null => {
   const { data } = event;
   return popup &&
     event.source === popup &&
@@ -60,13 +60,13 @@ function receiptOf(
     /^[a-f0-9]{64}$/.test(data.receipt)
     ? data.receipt
     : null;
-}
+};
 
 /**
  * Signs a person in to their ChatGPT Plan. `changed` runs whenever the stored
  * connection may be another one than before.
  */
-export function usePlanAuthorization(tenant: string, changed: () => void) {
+export const usePlanAuthorization = (tenant: string, changed: () => void) => {
   const [flow, setFlow] = useState<PlanFlow>({ step: "idle" });
   const [notice, setNotice] = useState<PlanNotice | null>(null);
   const attempt = useRef<Attempt | null>(null);
@@ -181,4 +181,4 @@ export function usePlanAuthorization(tenant: string, changed: () => void) {
       attempt.current?.watch?.paste(url);
     },
   };
-}
+};

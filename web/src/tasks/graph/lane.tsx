@@ -28,7 +28,7 @@ export const columns =
   "grid grid-cols-[var(--lane-names)_minmax(0,1fr)_60px_60px] gap-x-3 px-4 md:px-6";
 
 /** One line: its name, what went on in it, and what it used so far. */
-export function Lane({
+export const Lane = ({
   row,
   axis,
   story,
@@ -48,7 +48,7 @@ export function Lane({
   picked: Picked | null;
   pick: (picked: Picked) => void;
   fold: Fold;
-}) {
+}) => {
   const copy = useCopy(graphCopy);
   const height = heights[row.kind];
   const nodes = nodesOf(row);
@@ -116,9 +116,9 @@ export function Lane({
       <LaneCells row={row} runs={runs} story={story} at={at} />
     </div>
   );
-}
+};
 
-function nodesOf(row: LaneRow): StoryNode[] {
+const nodesOf = (row: LaneRow): StoryNode[] => {
   switch (row.kind) {
     case "run":
     case "claim":
@@ -132,7 +132,7 @@ function nodesOf(row: LaneRow): StoryNode[] {
     case "people":
       return [];
   }
-}
+};
 
 type Fold = (id: string, open: boolean) => void;
 /** What the names of the lanes become while there is only room for icons. */
@@ -141,125 +141,130 @@ const wordy = "group-data-narrow/tracks:sr-only";
 const label =
   "flex min-w-0 items-center gap-1.5 rounded-sm text-left text-[11px] text-muted-foreground transition-colors hover:text-foreground aria-pressed:font-medium aria-pressed:text-foreground [&_svg]:size-3 [&_svg]:shrink-0";
 
-const LaneName = memo(function LaneName({
-  row,
-  picked,
-  total,
-  pick,
-  fold,
-}: {
-  row: LaneRow;
-  picked: boolean;
-  /** What a group is called, with how many of it are active. */
-  total: string;
-  pick: (picked: Picked) => void;
-  fold: Fold;
-}) {
-  const copy = useCopy(graphCopy);
-  const task = useCopy(taskWords);
-  const { runName, agentName, engineOf } = useTask();
-  const mark = (id: string) => {
-    const engine = engineOf(id);
-    return (
-      engine && <EngineMark kind={engine.kind} className="size-3 shrink-0" />
-    );
-  };
-  const button = (
-    icon: ReactNode,
-    name: string,
-    target: string,
-    inside = false,
-  ) => (
-    <button
-      type="button"
-      aria-pressed={picked}
-      title={name}
-      onClick={() => pick({ id: target })}
-      className={cn(label, inside && "pl-[18px] group-data-narrow/tracks:pl-0")}
-    >
-      {icon}
-      <span className={cn("min-w-0 truncate", wordy)}>{name}</span>
-    </button>
-  );
-  /** Opens and folds the lines of a group. */
-  const header = (
-    { id, open }: Extract<LaneRow, { open: boolean }>,
-    name: string,
-    icon?: ReactNode,
-  ) => (
-    <button
-      type="button"
-      aria-expanded={open}
-      title={open ? copy.collapseGroup : copy.expandGroup}
-      onClick={() => fold(id, !open)}
-      className={cn(label, picked && !open && "font-medium text-foreground")}
-    >
-      <ChevronRight
-        aria-hidden
-        className={cn(
-          "transition-transform motion-reduce:transition-none",
-          open && "rotate-90",
-        )}
-      />
-      {icon}
-      <span className={cn("min-w-0 leading-3", wordy)}>{name}</span>
-    </button>
-  );
-  switch (row.kind) {
-    case "presence":
-    case "people":
+const LaneName = memo(
+  ({
+    row,
+    picked,
+    total,
+    pick,
+    fold,
+  }: {
+    row: LaneRow;
+    picked: boolean;
+    /** What a group is called, with how many of it are active. */
+    total: string;
+    pick: (picked: Picked) => void;
+    fold: Fold;
+  }) => {
+    const copy = useCopy(graphCopy);
+    const task = useCopy(taskWords);
+    const { runName, agentName, engineOf } = useTask();
+    const mark = (id: string) => {
+      const engine = engineOf(id);
       return (
-        <span
-          title={row.kind === "presence" ? copy.present : copy.people}
-          className="min-w-0 truncate text-[11px] text-muted-foreground [&_svg]:hidden [&_svg]:size-3 group-data-narrow/tracks:[&_svg]:block"
-        >
-          {row.kind === "presence" ? (
-            <UsersRound aria-hidden />
-          ) : (
-            <Target aria-hidden />
+        engine && <EngineMark kind={engine.kind} className="size-3 shrink-0" />
+      );
+    };
+    const button = (
+      icon: ReactNode,
+      name: string,
+      target: string,
+      inside = false,
+    ) => (
+      <button
+        type="button"
+        aria-pressed={picked}
+        title={name}
+        onClick={() => pick({ id: target })}
+        className={cn(
+          label,
+          inside && "pl-[18px] group-data-narrow/tracks:pl-0",
+        )}
+      >
+        {icon}
+        <span className={cn("min-w-0 truncate", wordy)}>{name}</span>
+      </button>
+    );
+    /** Opens and folds the lines of a group. */
+    const header = (
+      { id, open }: Extract<LaneRow, { open: boolean }>,
+      name: string,
+      icon?: ReactNode,
+    ) => (
+      <button
+        type="button"
+        aria-expanded={open}
+        title={open ? copy.collapseGroup : copy.expandGroup}
+        onClick={() => fold(id, !open)}
+        className={cn(label, picked && !open && "font-medium text-foreground")}
+      >
+        <ChevronRight
+          aria-hidden
+          className={cn(
+            "transition-transform motion-reduce:transition-none",
+            open && "rotate-90",
           )}
-          <span className={wordy}>
-            {row.kind === "presence" ? copy.present : copy.people}
+        />
+        {icon}
+        <span className={cn("min-w-0 leading-3", wordy)}>{name}</span>
+      </button>
+    );
+    switch (row.kind) {
+      case "presence":
+      case "people":
+        return (
+          <span
+            title={row.kind === "presence" ? copy.present : copy.people}
+            className="min-w-0 truncate text-[11px] text-muted-foreground [&_svg]:hidden [&_svg]:size-3 group-data-narrow/tracks:[&_svg]:block"
+          >
+            {row.kind === "presence" ? (
+              <UsersRound aria-hidden />
+            ) : (
+              <Target aria-hidden />
+            )}
+            <span className={wordy}>
+              {row.kind === "presence" ? copy.present : copy.people}
+            </span>
           </span>
-        </span>
-      );
-    case "run":
-      return button(
-        row.node.run.role_kind === "dreaming" ? (
-          <Moon aria-hidden />
-        ) : (
-          mark(row.id)
-        ),
-        runName(row.id),
-        row.id,
-        row.node.run.role_kind === "participant",
-      );
-    case "runs":
-    case "claims":
-      return header(row, total);
-    case "agent":
-      return header(
-        row,
-        copy.times(agentName(row.agent), row.nodes.length),
-        mark(row.nodes[0].id),
-      );
-    case "claim":
-      return button(
-        <Lock aria-hidden />,
-        nameOfWork(row.node.claim),
-        row.id,
-        true,
-      );
-    case "judge":
-      return button(
-        <Shield aria-hidden />,
-        task.judge,
-        row.nodes[row.nodes.length - 1].id,
-      );
-  }
-});
+        );
+      case "run":
+        return button(
+          row.node.run.role_kind === "dreaming" ? (
+            <Moon aria-hidden />
+          ) : (
+            mark(row.id)
+          ),
+          runName(row.id),
+          row.id,
+          row.node.run.role_kind === "participant",
+        );
+      case "runs":
+      case "claims":
+        return header(row, total);
+      case "agent":
+        return header(
+          row,
+          copy.times(agentName(row.agent), row.nodes.length),
+          mark(row.nodes[0].id),
+        );
+      case "claim":
+        return button(
+          <Lock aria-hidden />,
+          nameOfWork(row.node.claim),
+          row.id,
+          true,
+        );
+      case "judge":
+        return button(
+          <Shield aria-hidden />,
+          task.judge,
+          row.nodes[row.nodes.length - 1].id,
+        );
+    }
+  },
+);
 
-function LaneCells({
+const LaneCells = ({
   row,
   runs,
   story,
@@ -269,7 +274,7 @@ function LaneCells({
   runs: RunNode[];
   story: Story;
   at: number;
-}) {
+}) => {
   const copy = useCopy(graphCopy);
   const { runName } = useTask();
   if (runs.length > 0) {
@@ -299,14 +304,8 @@ function LaneCells({
       {says}
     </span>
   );
-}
-const Counts = memo(function Counts({
-  tokens,
-  bytes,
-}: {
-  tokens: number;
-  bytes: number;
-}) {
+};
+const Counts = memo(({ tokens, bytes }: { tokens: number; bytes: number }) => {
   const { locale } = useI18n();
   const compact = new Intl.NumberFormat(locale, {
     notation: "compact",

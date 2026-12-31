@@ -46,7 +46,7 @@ const alertSentences = localized<
       `ツールの呼び出しが ${count} 回続けて失敗しました。${tool && `最後は ${tool} です。`}`,
   },
 );
-export function useAlertSentence(): (alert: RunAlert) => string {
+export const useAlertSentence = (): ((alert: RunAlert) => string) => {
   const sentences = useCopy(alertSentences);
   const waits: Partial<Record<string, string>> = useCopy(taskWords).wait;
   return ({ kind, subject, streak_count }) =>
@@ -56,7 +56,7 @@ export function useAlertSentence(): (alert: RunAlert) => string {
         : (subject ?? ""),
       streak_count ?? 0,
     );
-}
+};
 
 export const monitoringCopy = localized<{
   window: string;

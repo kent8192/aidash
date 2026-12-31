@@ -52,20 +52,20 @@ export const wentWell = (status: string) => success.test(status);
 export const wentBadly = (status: string) => refusal.test(status);
 
 /** The last entry that passes; the wanted one is mostly near the end. */
-export function last<T>(
+export const last = <T>(
   list: readonly T[],
   test: (entry: T) => boolean,
-): T | undefined {
+): T | undefined => {
   for (let index = list.length - 1; index >= 0; index -= 1)
     if (test(list[index])) return list[index];
   return undefined;
-}
+};
 
 /** Which call of a tool some news is about, in the words of its protocol. */
-function callOf({ payload }: RunActivityItem): string | null {
+const callOf = ({ payload }: RunActivityItem): string | null => {
   const id = payload.tool_call_id ?? payload.toolCallId;
   return typeof id === "string" ? id : null;
-}
+};
 
 /**
  * Puts together what is logged as separate rows: the start and the end of a
@@ -74,10 +74,10 @@ function callOf({ payload }: RunActivityItem): string | null {
  * `rows` are those of one Run. `ended` is when it left the Task; nothing goes
  * on after that.
  */
-export function readActivity(
+export const readActivity = (
   rows: readonly RunActivityItem[],
   ended: number | null,
-): { turns: Turn[]; steps: Step[] } {
+): { turns: Turn[]; steps: Step[] } => {
   const turns: Turn[] = [];
   const steps: Step[] = [];
   const going = new Map<Turn["kind"], Turn>();
@@ -198,9 +198,12 @@ export function readActivity(
       if (span.until === null || span.until > ended)
         span.until = Math.max(span.from, ended);
   return { turns, steps };
-}
+};
 /** When a step was over at the latest that nobody reported as finished. */
-function lastOf({ kind, from }: Step, turns: readonly Turn[]): number | null {
+const lastOf = (
+  { kind, from }: Step,
+  turns: readonly Turn[],
+): number | null => {
   if (kind !== "tool_call") return from;
   // An Agent's tools end with its turn, and a model is only asked again once it
   // can read what they returned.
@@ -208,9 +211,9 @@ function lastOf({ kind, from }: Step, turns: readonly Turn[]): number | null {
     .map((turn) => (turn.from > from ? turn.from : turn.until))
     .filter((end): end is number => end !== null && end > from);
   return min(ends) ?? null;
-}
+};
 
-function report(turn: Turn, row: RunActivityItem): void {
+const report = (turn: Turn, row: RunActivityItem): void => {
   turn.status = row.status ?? turn.status;
   turn.refused = turn.status !== null && wentBadly(turn.status);
   turn.input = row.input_tokens ?? turn.input;
@@ -218,7 +221,7 @@ function report(turn: Turn, row: RunActivityItem): void {
   turn.cost = row.cost_nanocredits ?? turn.cost;
   // Both rows can name the same bytes.
   turn.bytes = Math.max(turn.bytes, row.source_bytes_read);
-}
+};
 
 /** What was used until some moment. */
 export type Used = {
@@ -232,7 +235,10 @@ export type Used = {
 export type Tally = { times: number[]; totals: Used[] };
 const nothing: Used = { calls: 0, input: 0, output: 0, cost: 0, bytes: 0 };
 
-export function tallyOf(turns: readonly Turn[], steps: readonly Step[]): Tally {
+export const tallyOf = (
+  turns: readonly Turn[],
+  steps: readonly Step[],
+): Tally => {
   // A gateway counts each call. What an Agent says of its turn is the same
   // use once more.
   const calls = turns.filter(({ kind }) => kind === "call");
@@ -265,11 +271,11 @@ export function tallyOf(turns: readonly Turn[], steps: readonly Step[]): Tally {
     totals.push(sum);
   }
   return { times: entries.map(({ at }) => at), totals };
-}
-export function usedAt({ times, totals }: Tally, at: number): Used {
+};
+export const usedAt = ({ times, totals }: Tally, at: number): Used => {
   return totals[bisectRight(times, at) - 1] ?? nothing;
-}
-export function addUsed(all: readonly Used[]): Used {
+};
+export const addUsed = (all: readonly Used[]): Used => {
   return all.reduce(
     (sum, used) => ({
       calls: sum.calls + used.calls,
@@ -280,4 +286,4 @@ export function addUsed(all: readonly Used[]): Used {
     }),
     nothing,
   );
-}
+};

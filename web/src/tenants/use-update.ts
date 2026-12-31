@@ -7,7 +7,7 @@ import { useCopy } from "../ui";
 import { tenantCopy } from "./copy";
 
 /** Saves Tenant settings and shows the answer everywhere at once. */
-export function useTenantUpdate(tenant: TenantSummary) {
+export const useTenantUpdate = (tenant: TenantSummary) => {
   const copy = useCopy(tenantCopy);
   const client = useQueryClient();
   return useMutation({
@@ -20,4 +20,4 @@ export function useTenantUpdate(tenant: TenantSummary) {
       toast.success(copy.saved);
     },
   });
-}
+};

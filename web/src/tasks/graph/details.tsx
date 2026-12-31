@@ -20,12 +20,12 @@ import { TASK, type Story, type StoryEvent, type StoryNode } from "./story";
 import type { Words } from "./words";
 
 /** Everything about what was picked in the graph, as it was at that moment. */
-export function Details({
+export const Details = ({
   picked,
   cast,
   close,
   ...props
-}: DetailsProps & { picked: Picked; cast: Cast; close: () => void }) {
+}: DetailsProps & { picked: Picked; cast: Cast; close: () => void }) => {
   const { story, words, at } = props;
   if ("event" in picked)
     return (
@@ -78,9 +78,9 @@ export function Details({
       )}
     </>
   );
-}
+};
 
-function Head({
+const Head = ({
   title,
   about,
   close,
@@ -88,7 +88,7 @@ function Head({
   title: string;
   about: ReactNode;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(detailsCopy);
   return (
     <header className="sticky top-0 z-10 flex items-start gap-2 border-b border-border bg-surface px-4 py-3">
@@ -111,25 +111,25 @@ function Head({
       </Button>
     </header>
   );
-}
+};
 
-function Entrance({ born, words }: { born: number; words: Words }) {
+const Entrance = ({ born, words }: { born: number; words: Words }) => {
   const copy = useCopy(detailsCopy);
   return (
     <div className="px-4 py-4">
       <Facts items={[[copy.entered, words.clock(born), true]]} />
     </div>
   );
-}
+};
 
-function Members({
+const Members = ({
   nodes,
   counted,
   story,
   words,
   at,
   pick,
-}: DetailsProps & { nodes: readonly StoryNode[]; counted: boolean }) {
+}: DetailsProps & { nodes: readonly StoryNode[]; counted: boolean }) => {
   const copy = useCopy(detailsCopy);
   const entered = nodes.filter(({ born }) => born <= at);
   return (
@@ -160,16 +160,16 @@ function Members({
       </Some>
     </InspectorSection>
   );
-}
+};
 
 /** The events that a node was part of, the last one first. */
-function History({
+const History = ({
   ids,
   story,
   words,
   at,
   goTo,
-}: DetailsProps & { ids: ReadonlySet<string> }) {
+}: DetailsProps & { ids: ReadonlySet<string> }) => {
   const copy = useCopy(detailsCopy);
   const events = story.events
     .filter(
@@ -203,14 +203,14 @@ function History({
       </Some>
     </InspectorSection>
   );
-}
+};
 
-function EventDetails({
+const EventDetails = ({
   event,
   story,
   words,
   pick,
-}: DetailsProps & { event: StoryEvent }) {
+}: DetailsProps & { event: StoryEvent }) => {
   const copy = useCopy(detailsCopy);
   const task = useCopy(taskWords);
   const end = (id: string) => {
@@ -238,9 +238,9 @@ function EventDetails({
       <EventBody event={event} story={story} words={words} />
     </div>
   );
-}
+};
 
-function EventBody({
+const EventBody = ({
   event,
   story,
   words,
@@ -248,7 +248,7 @@ function EventBody({
   event: StoryEvent;
   story: Story;
   words: Words;
-}) {
+}) => {
   const copy = useCopy(detailsCopy);
   const graph = useCopy(graphCopy);
   const { locale } = useI18n();
@@ -360,4 +360,4 @@ function EventBody({
     case "left":
       return null;
   }
-}
+};

@@ -10,7 +10,7 @@ import { liveTurn } from "./use-session";
  * What the open session of the Tenant Configurator has just written, so that
  * the screen beside it can point there. Nothing while the panel is closed.
  */
-export function useChangedItems(): ReadonlySet<string> {
+export const useChangedItems = (): ReadonlySet<string> => {
   const { tenant } = useTenant();
   const { configurator: session = "" } = useSearch({
     from: "/signed-in/t/$tenant/registry",
@@ -25,4 +25,4 @@ export function useChangedItems(): ReadonlySet<string> {
     () => changedItems(messages ?? [], live ?? null),
     [messages, live],
   );
-}
+};

@@ -33,12 +33,12 @@ const openCollection = (call: Call) => {
   return { shelf, collection };
 };
 /** Refuses a Record that breaks a Rule of its Collection. */
-function keepRules(
+const keepRules = (
   shelf: Shelf,
   collection: Api.Collection,
   id: string | null,
   value: Api.JsonObject,
-): void {
+): void => {
   const others = shelf.records.filter(
     (record) => record.collection_id === collection.id && record.id !== id,
   );
@@ -56,9 +56,12 @@ function keepRules(
       : [];
   });
   if (violations.length > 0) refuse(422, "RULE_VIOLATED", { violations });
-}
+};
 /** RFC 7396, written apart from the code under test. */
-function merge(target: Api.JsonObject, patch: Api.JsonObject): Api.JsonObject {
+const merge = (
+  target: Api.JsonObject,
+  patch: Api.JsonObject,
+): Api.JsonObject => {
   const merged = Object.fromEntries(
     Object.entries(patch).map(([key, value]) => {
       const known = target[key];
@@ -79,7 +82,7 @@ function merge(target: Api.JsonObject, patch: Api.JsonObject): Api.JsonObject {
       ([key]) => patch[key] !== null,
     ),
   );
-}
+};
 
 export const libraryRoutes: Routes = {
   [`POST ${ws}/uploads`]: (call) => {

@@ -7,7 +7,7 @@ import { useReveal } from "../use-reveal";
  * One thing of a list. Its row says what it is; opened, it shows everything
  * about it. A button at the end of the row works without opening it.
  */
-export function FoldRow({
+export const FoldRow = ({
   name,
   mark,
   aside,
@@ -34,7 +34,7 @@ export function FoldRow({
   /** Left out when there is nothing more to see. */
   toggle?: () => void;
   children?: ReactNode;
-}) {
+}) => {
   const details = useId();
   const row = useReveal<HTMLElement>(open);
   return (
@@ -106,4 +106,4 @@ export function FoldRow({
       )}
     </article>
   );
-}
+};

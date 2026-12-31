@@ -12,7 +12,7 @@ type TaskDraft = {
 const emptyDraft: TaskDraft = { request: "", files: [], agents: [] };
 
 /** The Task that is being written in this Workspace. */
-export function useTaskDraft() {
+export const useTaskDraft = () => {
   const { workspace } = useWorkspace();
   const draft = useKept<TaskDraft>(
     [...workspaceKey(workspace.id), "task-draft"],
@@ -24,4 +24,4 @@ export function useTaskDraft() {
       draft.write(change(draft.read())),
     clear: () => draft.write(emptyDraft),
   };
-}
+};

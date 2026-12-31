@@ -9,11 +9,13 @@ import { taskWords } from "./copy";
 import { runNames } from "./model";
 
 /** What to call the Runs of a Task, and what each of them works with. */
-export function useRuns(runs: TaskRun[]): {
+export const useRuns = (
+  runs: TaskRun[],
+): {
   names: ReadonlyMap<string, string>;
   agentName: (id: string) => string;
   engines: ReadonlyMap<string, RunEngine>;
-} {
+} => {
   const words = useCopy(taskWords);
   const { workspace } = useWorkspace();
   const agents = useQuery(queries.agents(workspace.id)).data;
@@ -36,4 +38,4 @@ export function useRuns(runs: TaskRun[]): {
     runs.map((run) => [run.id, { kind: run.engine_kind }]),
   );
   return { names, agentName, engines };
-}
+};

@@ -68,7 +68,7 @@ const SETTLE_MS = 500;
  * What the Task waits for, one thing at a time, right above the message box.
  * `named` is what the person came for, by the id that the Inbox gave it.
  */
-export function AttentionCards({ named }: { named?: string }) {
+export const AttentionCards = ({ named }: { named?: string }) => {
   const copy = useCopy(text);
   const { task } = useTask();
   const now = useNow(5_000);
@@ -156,15 +156,15 @@ export function AttentionCards({ named }: { named?: string }) {
       )}
     </div>
   );
-}
+};
 
-function Answer({
+const Answer = ({
   card,
   finish,
 }: {
   card: Card;
   finish: (done?: string) => void;
-}): ReactElement {
+}): ReactElement => {
   switch (card.kind) {
     case "decision":
       return <Decision approval={card.approval} finish={finish} />;
@@ -175,9 +175,9 @@ function Answer({
     case "paused":
       return <ContinueAnswer used={card.used} finish={finish} />;
   }
-}
+};
 
-function useTitle(card: Card): string {
+const useTitle = (card: Card): string => {
   const copy = useCopy(text);
   const words = useCopy(approvalWords);
   const { runName } = useTask();
@@ -195,9 +195,9 @@ function useTitle(card: Card): string {
         ? copy.kinds.limit
         : copy.kinds.paused;
   }
-}
+};
 
-function CardFrame({
+const CardFrame = ({
   card,
   others,
   gone,
@@ -212,7 +212,7 @@ function CardFrame({
   touch: () => void;
   close: () => void;
   children: ReactNode;
-}) {
+}) => {
   const copy = useCopy(text);
   const { locale } = useI18n();
   const now = useNow(30_000);
@@ -267,10 +267,10 @@ function CardFrame({
       </fieldset>
     </section>
   );
-}
+};
 
 /** What someone else decided about a call. */
-function Became({ approval }: { approval: Approval }) {
+const Became = ({ approval }: { approval: Approval }) => {
   const copy = useCopy(text);
   const words = useCopy(approvalWords);
   const { workspace } = useWorkspace();
@@ -287,4 +287,4 @@ function Became({ approval }: { approval: Approval }) {
           : words.operation[now.state]}
     </>
   );
-}
+};

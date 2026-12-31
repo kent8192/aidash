@@ -56,13 +56,13 @@ const EVENT_BODY = '{"external_event_key": "event-1", "payload": {}}';
  * The Requester reads what a Duty does before it runs unattended. They enable
  * what they read: a draft that moved on meanwhile has to be read again.
  */
-export function EnableDialog({
+export const EnableDialog = ({
   duty,
   close,
 }: {
   duty: Duty;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(text);
   const words = useCopy(dutyWords);
   const client = useQueryClient();
@@ -133,4 +133,4 @@ export function EnableDialog({
       </form>
     </Modal>
   );
-}
+};

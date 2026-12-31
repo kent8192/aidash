@@ -63,27 +63,27 @@ export const liveTurn = (tenant: string, session: string) =>
   });
 
 /** Lets the screen beside the panel show a change while the turn goes on. */
-function showChange(
+const showChange = (
   client: QueryClient,
   tenant: string,
   { target_kind }: ConfiguratorDiff,
-): void {
+): void => {
   const kind = registryKindOf(target_kind);
   if (kind) void refreshRegistry(client, tenant, kind);
   else if (target_kind === "workspace")
     void client.invalidateQueries(queries.workspaces());
-}
+};
 
 /**
  * One session with the Tenant Configurator. A turn tells what it does while it
  * runs; where the server cannot stream, the session is read instead. A turn
  * goes on when the panel closes, and the next panel finds it again.
  */
-export function useConfiguratorSession(
+export const useConfiguratorSession = (
   /** The session in the address, or one of the words for another one. */
   wanted: string,
   open: (session: string) => void,
-) {
+) => {
   const client = useQueryClient();
   const { tenant } = useTenant();
   const now = useNow(30_000);
@@ -294,7 +294,7 @@ export function useConfiguratorSession(
         });
     },
   };
-}
+};
 export type ConfiguratorSessionState = ReturnType<
   typeof useConfiguratorSession
 >;

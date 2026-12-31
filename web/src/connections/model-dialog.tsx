@@ -36,7 +36,7 @@ const text = localized(
 const PLAN = "chatgpt_plan";
 
 /** Which model of a provider, and what people call it. `newModel` reads it. */
-export function ModelFields() {
+export const ModelFields = () => {
   const copy = useCopy(text);
   return (
     <>
@@ -54,10 +54,10 @@ export function ModelFields() {
       </Field>
     </>
   );
-}
+};
 
 /** Makes a model of one Connection available to the Tenant's Agents. */
-export function ModelDialog({ close }: { close: () => void }) {
+export const ModelDialog = ({ close }: { close: () => void }) => {
   const copy = useCopy(text);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -113,4 +113,4 @@ export function ModelDialog({ close }: { close: () => void }) {
       </form>
     </Modal>
   );
-}
+};

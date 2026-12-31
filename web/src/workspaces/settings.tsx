@@ -28,7 +28,7 @@ import { useWorkspaceExit } from "./use-exit";
 import { useWorkspaceUpdate } from "./use-update";
 
 /** Everything that can be set for one Workspace, as far as this person may. */
-export function WorkspaceSettings() {
+export const WorkspaceSettings = () => {
   const { workspaces } = useTenant();
   const { workspace, administers } = useWorkspace();
   return (
@@ -42,9 +42,9 @@ export function WorkspaceSettings() {
       {mayDelete(workspace, workspaces) && <DeleteSection />}
     </>
   );
-}
+};
 
-export function NameForm() {
+export const NameForm = () => {
   const copy = useCopy(workspaceCopy);
   const { workspace } = useWorkspace();
   const update = useWorkspaceUpdate(workspace);
@@ -70,10 +70,10 @@ export function NameForm() {
       />
     </form>
   );
-}
+};
 
 /** Says what a change of access does before it is saved. */
-function AccessForm() {
+const AccessForm = () => {
   const copy = useCopy(workspaceCopy);
   const { workspace } = useWorkspace();
   const update = useWorkspaceUpdate(workspace);
@@ -117,9 +117,9 @@ function AccessForm() {
       )}
     </form>
   );
-}
+};
 
-function PeopleSection() {
+const PeopleSection = () => {
   const copy = useCopy(workspaceCopy);
   const { locale } = useI18n();
   const { workspace, identity, administers } = useWorkspace();
@@ -231,9 +231,9 @@ function PeopleSection() {
       )}
     </Section>
   );
-}
+};
 
-function DeleteSection() {
+const DeleteSection = () => {
   const copy = useCopy(workspaceCopy);
   const { workspace } = useWorkspace();
   const [confirming, setConfirming] = useState(false);
@@ -256,4 +256,4 @@ function DeleteSection() {
       )}
     </Section>
   );
-}
+};

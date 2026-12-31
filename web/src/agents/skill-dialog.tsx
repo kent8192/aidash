@@ -11,14 +11,14 @@ import { Field, Modal, useCopy } from "../ui";
 import { agentCopy } from "./copy";
 
 /** Instructions that an Agent reads when its work calls for them. */
-export function SkillDialog({
+export const SkillDialog = ({
   skill,
   close,
 }: {
   /** The Skill to change; without one the dialog makes a new one. */
   skill?: Skill;
   close: () => void;
-}) {
+}) => {
   const copy = useCopy(agentCopy);
   const client = useQueryClient();
   const { tenant } = useTenant();
@@ -89,4 +89,4 @@ export function SkillDialog({
       </form>
     </Modal>
   );
-}
+};

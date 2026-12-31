@@ -20,7 +20,7 @@ const PART_BYTES = 8 * 1024 * 1024;
 const HASH_BYTES = 4 * 1024 * 1024;
 
 /** The SHA-256 the server checks the assembled upload against. */
-async function hashUpload(file: Blob): Promise<string> {
+const hashUpload = async (file: Blob): Promise<string> => {
   const state = sha256.create();
   for (let offset = 0; offset < file.size; offset += HASH_BYTES) {
     const chunk = await file.slice(offset, offset + HASH_BYTES).arrayBuffer();
@@ -29,17 +29,17 @@ async function hashUpload(file: Blob): Promise<string> {
   return Array.from(state.digest(), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
-}
+};
 
 /** The upload id is the last segment of the upload's URL. */
-function uploadId(url: string | null): string {
+const uploadId = (url: string | null): string => {
   const id = url ? new URL(url, window.location.origin).pathname : "";
   const match = /^\/api\/workspaces\/[^/]+\/uploads\/([0-9a-f-]{36})$/i.exec(
     id,
   );
   if (!match) throw new Error("Upload did not return its location");
   return match[1];
-}
+};
 
 class SessionResponse implements HttpResponse {
   constructor(
@@ -144,7 +144,7 @@ const PASSING_CONFLICT =
  * assembled. That has no overall limit, as the assembly itself always ends;
  * any other refusal, such as `STORAGE_QUOTA`, is reported at once.
  */
-async function whenAssembled(workspace: string, id: string, length: number) {
+const whenAssembled = async (workspace: string, id: string, length: number) => {
   const url = path`/api/workspaces/${workspace}/uploads/${id}`;
   let failures = 0;
   for (;;) {
@@ -180,7 +180,7 @@ async function whenAssembled(workspace: string, id: string, length: number) {
       { responseReceived: true },
     );
   }
-}
+};
 
 /** Whose upload it is. A transfer resumes only for the same person there. */
 export type UploadOwner = { workspace: string; identity: string };
@@ -190,11 +190,11 @@ export type UploadOwner = { workspace: string; identity: string };
  * the server assembled it and checked its SHA-256. An interrupted upload of
  * the same file in this browser resumes where it stopped.
  */
-export async function uploadFile(
+export const uploadFile = async (
   owner: UploadOwner,
   file: File,
   onProgress?: UploadProgress,
-): Promise<string> {
+): Promise<string> => {
   const upload = await sendFile(owner, file, onProgress);
   const id = uploadId(upload.url);
   await whenAssembled(owner.workspace, id, file.size);
@@ -205,14 +205,14 @@ export async function uploadFile(
       await upload.options.urlStorage?.removeUpload(previous.urlStorageKey);
   }
   return id;
-}
+};
 
 /** Sends every byte of `file` (tus 1.0) and returns the transfer for assembly. */
-async function sendFile(
+const sendFile = async (
   { workspace, identity }: UploadOwner,
   file: File,
   onProgress?: UploadProgress,
-): Promise<Upload> {
+): Promise<Upload> => {
   const digest = await hashUpload(file);
   return new Promise<Upload>((resolve, reject) => {
     const upload = new Upload(file, {
@@ -257,16 +257,16 @@ async function sendFile(
       upload.start();
     }, reject);
   });
-}
+};
 
 /**
  * Sends `request` again while the server refuses the request rate (429),
  * waiting as long as it asks. Adding a folder sends several per file.
  */
-export async function whenRateAllows<T>(
+export const whenRateAllows = async <T>(
   request: () => Promise<T>,
   attempts = 30,
-): Promise<T> {
+): Promise<T> => {
   for (let attempt = 1; ; attempt++) {
     try {
       return await request();
@@ -282,4 +282,4 @@ export async function whenRateAllows<T>(
       );
     }
   }
-}
+};
