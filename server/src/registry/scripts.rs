@@ -676,3 +676,6 @@ pub(super) async fn route(
 		_ => Err(absent("route")),
 	}
 }
+
+#[cfg(test)]
+mod tests;

@@ -94,3 +94,6 @@ async fn migrate_keeps_an_already_current_workspace_ledger() {
 
 #[path = "workspace/lifecycle.rs"]
 mod lifecycle;
+
+#[path = "workspace/commands.rs"]
+mod commands;

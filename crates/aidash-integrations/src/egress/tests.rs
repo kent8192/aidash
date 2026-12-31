@@ -15,6 +15,8 @@ use std::sync::{
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+mod refusals;
+
 /// The proxy credential the Sandbox in these tests holds.
 const CREDENTIAL: &str = "operation-token";
 
@@ -117,7 +119,21 @@ trait Authority: Send + Sync {
 	fn settings(&self) -> GatewaySettings {
 		gateway_settings("127.0.0.1", Vec::new())
 	}
+	async fn resolve(&self) -> Result<ScopeSettings> {
+		Ok(scope_settings())
+	}
 	async fn admit(&self, token: &str, service: &str, permit: DispatchPermit) -> Result<Admission>;
+	/// What the scopes answer, for an [`Authority`] that admits nothing.
+	async fn answer(
+		&self,
+		token: &str,
+		service: &str,
+		permit: DispatchPermit,
+	) -> Result<ExternalAdmission> {
+		self.admit(token, service, permit)
+			.await
+			.map(|a| ExternalAdmission::Admitted(Box::new(a)))
+	}
 }
 
 /// Serves an [`Authority`] as the gateway's scopes.
@@ -125,7 +141,7 @@ struct AuthorityScopes(Arc<dyn Authority>);
 #[async_trait]
 impl EgressScopes for AuthorityScopes {
 	async fn resolve(&self, _: &str) -> Result<aidash_application::egress::ScopeSettings> {
-		Ok(scope_settings())
+		self.0.resolve().await
 	}
 	async fn admit_external(
 		&self,
@@ -133,10 +149,7 @@ impl EgressScopes for AuthorityScopes {
 		service: &str,
 		permit: DispatchPermit,
 	) -> Result<ExternalAdmission> {
-		self.0
-			.admit(credential, service, permit)
-			.await
-			.map(|a| ExternalAdmission::Admitted(Box::new(a)))
+		self.0.answer(credential, service, permit).await
 	}
 	async fn admit_connection(&self, _: &aidash_application::egress::ScopeSettings) -> Result<()> {
 		unreachable!("a service request is not a Host connection")

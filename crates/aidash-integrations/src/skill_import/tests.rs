@@ -9,6 +9,8 @@ use std::sync::{
 	atomic::{AtomicBool, Ordering},
 };
 
+mod refusals;
+
 const FIXTURE_COMMIT_SHA: &str = "0123456789012345678901234567890123456789";
 
 #[derive(Clone)]
@@ -550,7 +552,6 @@ printf '{"sentinel":"%s","master":"%s","fingerprint":"%s","host":"%s","token":"%
 }
 
 #[rstest::rstest]
-#[tokio::test]
 #[case::primary_limit(403, &[("x-ratelimit-remaining", "0")], "", Some(Refusal::RateLimited))]
 #[case::secondary_limit(403, &[("retry-after", "60")], "", Some(Refusal::RateLimited))]
 #[case::too_many(429, &[], "", Some(Refusal::RateLimited))]
@@ -574,6 +575,7 @@ printf '{"sentinel":"%s","master":"%s","fingerprint":"%s","host":"%s","token":"%
 )]
 #[case::unauthorized(401, &[], "", Some(Refusal::Unauthorized))]
 #[case::server_error(500, &[], "", None)]
+#[tokio::test]
 async fn github_refusals_name_their_cause(
 	#[case] status: u16,
 	#[case] headers: &[(&str, &str)],

@@ -444,3 +444,6 @@ pub(super) async fn mirror(
 		.await?;
 	Reply::json(value)
 }
+
+#[cfg(test)]
+mod tests;

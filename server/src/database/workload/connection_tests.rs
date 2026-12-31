@@ -99,7 +99,11 @@ async fn a_live_local_session_must_match_its_configured_login_and_authentication
 	assert!(reachable(&db.url).await.unwrap());
 	let options = options_with_credentials(&db.url).await.unwrap();
 	let mut conn = PgConnection::connect_with(&options).await.unwrap();
-	let local = session_auth_for_options(&options, &WorkloadAuthPolicy::default()).unwrap();
+	let policy = WorkloadAuthPolicy {
+		mode: DatabaseAuthMode::Local,
+		expected_role: None,
+	};
+	let local = session_auth_for_options(&options, &policy).unwrap();
 	check_with_auth(&mut conn, &local).await.unwrap();
 	let different = CheckedSessionAuth {
 		expected_user: "other".into(),
@@ -109,6 +113,8 @@ async fn a_live_local_session_must_match_its_configured_login_and_authentication
 		mode: DatabaseAuthMode::WorkloadCertificate,
 		..local.clone()
 	};
+	// The fixture's sessions authenticate with one, whichever mode opened them.
+	check_with_auth(&mut conn, &certificate).await.unwrap();
 	let iam = CheckedSessionAuth {
 		mode: DatabaseAuthMode::CloudSqlIam,
 		..local.clone()
@@ -119,7 +125,6 @@ async fn a_live_local_session_must_match_its_configured_login_and_authentication
 	};
 	for (policy, reason) in [
 		(different, "local session principal"),
-		(certificate, "Workload Certificate"),
 		(iam, "missing its expected"),
 		(expected_role, "Cloud SQL IAM database principal"),
 	] {

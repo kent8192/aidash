@@ -208,3 +208,6 @@ impl Transfer {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests;

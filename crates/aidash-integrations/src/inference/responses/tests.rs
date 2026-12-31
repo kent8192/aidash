@@ -13,6 +13,8 @@ use axum::{
 };
 use std::sync::Mutex;
 
+mod plan_streams;
+
 #[derive(Default)]
 struct Recorder(Mutex<Vec<InferenceProgress>>);
 impl InferenceProgressSink for Recorder {
@@ -1514,6 +1516,8 @@ mod openrouter {
 	use aidash_domain::model::{ProviderRouteEvidence, WireApi};
 	use axum::routing::get;
 	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	mod transport;
 
 	/// The Workspace's Provider Credential is the only accepted source.
 	struct WorkspaceAccess {

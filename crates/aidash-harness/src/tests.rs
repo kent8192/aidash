@@ -36,6 +36,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod worker;
+
 #[derive(Default)]
 struct Transport {
 	prompts: Mutex<Vec<ModelRequest>>,

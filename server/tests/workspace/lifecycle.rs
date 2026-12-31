@@ -65,15 +65,9 @@ async fn only_a_real_migration_can_establish_the_workspace_baseline() {
 		"unknown role key",
 	)
 	.await;
-	run(&mut setup()).await;
+	// The shared image has no pgvector: setup must say what is missing.
+	refused(&mut setup(), "could not create extension vector").await;
 	let connection = sqlx::PgPool::connect(&db.owner_url).await.unwrap();
-	let extensions: i64 = sqlx::query_scalar(
-		"SELECT count(*) FROM pg_extension WHERE extname IN ('pg_trgm', 'vector')",
-	)
-	.fetch_one(&connection)
-	.await
-	.unwrap();
-	assert_eq!(extensions, 2);
 	refused(
 		&mut binary(&db.server_url, &["server"]),
 		"migrations are not applied",
@@ -170,12 +164,18 @@ async fn server_serves_health_and_isolates_probes_until_graceful_shutdown() {
 		.await
 		.unwrap();
 	assert_eq!(private.status(), 404);
-	let unauthenticated = client
+	// Without a configured identity provider nobody can sign in, so the API
+	// answers that it is unavailable and serves nothing.
+	let no_login = client
 		.get(format!("http://{address}/api/workspaces"))
 		.send()
 		.await
 		.unwrap();
-	assert_eq!(unauthenticated.status(), 401);
+	assert_eq!(no_login.status(), 503);
+	assert_eq!(
+		no_login.json::<Value>().await.unwrap(),
+		json!({"error":"temporarily unavailable"})
+	);
 	drop(client);
 	let pid = process.id().expect("running test server");
 	assert!(

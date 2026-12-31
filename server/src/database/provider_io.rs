@@ -1341,3 +1341,6 @@ mod tests {
 		assert_eq!(owner_fut.await, 5);
 	}
 }
+
+#[cfg(test)]
+mod drain_tests;

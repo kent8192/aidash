@@ -449,3 +449,102 @@ fn a_thread_wipe_names_the_volume_it_was_probed_on() {
 		assert_eq!(round_trip::<ThreadWipeProbe>(&probe), probe);
 	}
 }
+
+/// The server decides what a refusal means by its code alone, and both sides also log and store
+/// the code by name, so a known code must keep its name in every direction.
+#[test]
+fn every_known_refusal_code_keeps_its_wire_name() {
+	for wire in [
+		"termination_unconfirmed",
+		"pod_unavailable",
+		"stale_generation",
+		"layer_gone",
+		"layer_present",
+		"unconfirmed_layer_volume",
+		"node_cache_full",
+		"space_base_staging",
+		"space_base_staging_stalled",
+		"command_conflict",
+		"invalid_request",
+		"timeout",
+		"interrupted",
+		"queue_full",
+		"admission_failed",
+		"admission_unverified",
+		"capacity_mismatch",
+		"volume_unprovisionable",
+		"change_log_unavailable",
+		"command_not_found",
+		"not_background",
+		"pod_identity_missing",
+		"pod_interrupted",
+		"purge_unconfirmed",
+		"purge_unsupported",
+		"settings_mismatch",
+		"startup_failed",
+		"volume_attach_failed",
+		"volume_mount_failed",
+		"image_missing",
+		"image_unauthorized",
+		"image_pull",
+		"crash_loop",
+		"unschedulable",
+		"node_lost",
+		"startup_timeout",
+		"stop_failed",
+		"command_interrupted",
+		"request_rejected",
+		"runner_unavailable",
+		"python_unavailable",
+		"session_reset",
+		"invalid_path",
+		"preview_start_failed",
+		"pod_process_limit",
+		"runner_disk_full",
+		"wheel_disk_full",
+		"watcher_start_failed",
+		"command_refused",
+		"file_not_found",
+		"invalid_file_request",
+		"scratch_disk_full",
+		"file_time_limit",
+		"file_io_unavailable",
+		"runner_protocol_mismatch",
+		"file_protocol_mismatch",
+		"file_helper_failed",
+		"patch_receipt_unavailable",
+		"patch_receipt_incomplete",
+		"pod_updating",
+		"browser_busy",
+		"browser_call_failed",
+		"browser_not_started",
+		"browser_start_failed",
+		"browser_starting",
+		"browser_state_failed",
+		"browser_unavailable",
+		"image_status_unavailable",
+		"log_unavailable",
+		"mcp_busy",
+		"mcp_call_failed",
+		"mcp_start_failed",
+		"mcp_unavailable",
+		"purge_in_progress",
+		"session_interrupted",
+		"python_result_invalid",
+		"runner_internal_error",
+		"operation_not_found",
+		"operation_conflict",
+		"input_changed",
+		"request_too_large",
+		"route_not_found",
+	] {
+		let body = json!({"code":wire,"message":"example"});
+		let refusal: Refusal = serde_json::from_value(body.clone()).unwrap();
+		assert!(
+			!matches!(refusal.code, ExecutionPodErrorCode::Unknown(_)),
+			"{wire}"
+		);
+		assert_eq!(refusal.code.to_string(), wire);
+		assert_eq!(serde_json::to_value(refusal).unwrap(), body);
+	}
+}

@@ -370,6 +370,9 @@ async fn wait_for_ledger<F: Future<Output = Result<super::migrations::LedgerStat
 }
 
 #[cfg(test)]
+mod start_tests;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, IsCa};

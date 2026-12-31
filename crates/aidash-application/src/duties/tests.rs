@@ -3,6 +3,8 @@ use crate::test_support::{add_person, connect, in_tenant, participants};
 use aidash_domain::{TenantRole, duties::scripts::Watcher};
 use chrono::Duration;
 
+mod delivery;
+
 fn definition() -> Definition {
 	serde_json::from_value(json!({
 		"title":"Inbox","goal":"Review new messages",

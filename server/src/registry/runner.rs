@@ -493,6 +493,8 @@ impl ScriptRunner for Store {
 
 #[cfg(test)]
 mod tests {
+	mod commands;
+
 	use super::*;
 	use crate::{
 		database::test_root,

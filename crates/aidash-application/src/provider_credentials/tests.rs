@@ -1,6 +1,9 @@
 use super::testing::{KeyMaterialWritePort as _, NoExchange};
 use super::*;
 use crate::test_support::tenant_owner as owner;
+
+mod refusals;
+
 const ALPHA: TenantId = TenantId::new(Uuid::from_u128(1));
 const BETA: TenantId = TenantId::new(Uuid::from_u128(2));
 /// A Run of the Tenant's Workspace. Both share one number, so that a test names one id.

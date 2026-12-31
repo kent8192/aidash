@@ -1332,3 +1332,134 @@ async fn stdio_trial_uploads_the_pinned_package_calls_once_and_fences_late_start
 	.await;
 	assert_eq!(calls.load(Ordering::SeqCst), 10);
 }
+
+/// A trial of a Registry package has no Workspace, Task or generation. Its own ID stands for
+/// each of them, so the Runner cannot take it for the Pod of a Run.
+#[tokio::test]
+async fn a_tenant_trial_ensures_and_releases_a_pod_under_its_own_identity() {
+	use aidash_application::ports::tools::TrialPlace;
+	let app = Router::new().route(
+		&format!("/v3/tasks/{SPACE}/{{*call}}"),
+		post(
+			|Path(call): Path<String>, Json(body): Json<Value>| async move {
+				let placement = &body["placement"];
+				assert_eq!(placement["task_id"], json!(SPACE));
+				assert_eq!(placement["scratch_space_id"], json!(SPACE));
+				assert_eq!(placement["task_generation"], 1);
+				assert_eq!(body["task_generation"], 1);
+				Json(match call.as_str() {
+					"pods/ensure" => {
+						assert_eq!(body["image"], "image");
+						assert_eq!(body["fresh"], true);
+						json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim","claim_uid":"uid"})
+					}
+					"layer/release" => {
+						assert_eq!(body["claim_uid"], "uid");
+						json!({"released":true})
+					}
+					other => panic!("unexpected call {other}"),
+				})
+			},
+		),
+	);
+	let (_server, client, _keys) = serve(app).await;
+	let lease = PodLease {
+		scope: SessionScope::Trial {
+			place: TrialPlace::Tenant(Uuid::from_u128(9).into()),
+			id: SPACE,
+		},
+		..lease()
+	};
+	let client = client.pod(&lease);
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let receipt = client.ensure(outside, "image", 1, None).await.unwrap();
+			assert_eq!(receipt.claim_uid.as_deref(), Some("uid"));
+			client.release(outside, receipt.claim_uid).await.unwrap();
+		},
+	))
+	.await;
+}
+
+/// A success status alone proves nothing: the reply has to say what was done.
+#[tokio::test]
+async fn a_reply_that_does_not_confirm_the_request_is_an_error() {
+	let app = Router::new().route(
+		&task_route("{*call}"),
+		post(|Path(call): Path<String>| async move {
+			Json(match call.as_str() {
+				"pods/ensure" => {
+					json!({"protocol":"aidash-runner/2","pod":"pod","claim":"claim"})
+				}
+				"pods/stop" => json!({"stopped":false}),
+				other => panic!("unexpected call {other}"),
+			})
+		}),
+	);
+	let (_server, client, _keys) = serve(app).await;
+	let lease = lease();
+	let client = client.pod(&lease);
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let ensured = client.ensure(outside, "image", 1, None).await;
+			assert!(
+				matches!(&ensured, Err(Error::Upstream(failure)) if failure.to_string() == "unexpected Pod or protocol"),
+				"{ensured:?}"
+			);
+			let stopped = client.stop(outside, &SPACE.to_string()).await;
+			assert!(
+				matches!(&stopped, Err(Error::Upstream(failure)) if failure.to_string() == "Runner did not confirm stopped"),
+				"{stopped:?}"
+			);
+		},
+	))
+	.await;
+}
+
+/// The caller drops a preview's hold after this, so neither another command's end nor a process
+/// that may still run counts as the end of this one.
+#[tokio::test]
+async fn a_preview_stop_fails_unless_its_own_process_is_shown_to_have_ended() {
+	let app = Router::new()
+		.route(
+			&task_route("previews/stop"),
+			post(|Json(body): Json<Value>| async move {
+				Json(match body["operation_id"].as_str().unwrap() {
+					"mixed" => json!({"operation_id":"other","status":"stopped"}),
+					id => json!({"operation_id":id,"status":"stopping"}),
+				})
+			}),
+		)
+		.route(
+			&task_route("commands/result"),
+			post(|Json(body): Json<Value>| async move {
+				assert_eq!(asked(body), json!({"operation_id":"stuck"}));
+				// The wait for this process passes while the Runner answers.
+				tokio::time::pause();
+				tokio::time::advance(Duration::from_secs(16)).await;
+				tokio::time::resume();
+				Json(json!({"operation_id":"stuck","status":"failed","stop_pending":true}))
+			}),
+		);
+	let (_server, client, _keys) = serve(app).await;
+	let lease = lease();
+	let client = client.pod(&lease);
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mixed = client.preview_stop(outside, "mixed").await;
+			assert!(
+				matches!(&mixed, Err(Error::Conflict(message)) if message == "Runner answered a different command"),
+				"{mixed:?}"
+			);
+			let stuck = client.preview_stop(outside, "stuck").await;
+			assert!(
+				matches!(&stuck, Err(Error::Upstream(failure)) if failure.to_string() == "termination unconfirmed"),
+				"{stuck:?}"
+			);
+		},
+	))
+	.await;
+}

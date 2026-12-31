@@ -733,6 +733,8 @@ mod tests {
 	use chrono::Utc;
 	use std::num::NonZeroU64;
 
+	mod command_tests;
+
 	fn sample_lease(generation: i64) -> PodLease {
 		let auth = RunAuthority {
 			workspace_id: WorkspaceId::from(Uuid::from_u128(1)),

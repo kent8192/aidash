@@ -382,3 +382,6 @@ fn copy_directory(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -322,6 +322,57 @@ fn a_census_tells_how_the_runs_are_doing_and_not_which() {
 	assert_eq!(late.runs[&(RunCondition::Ready, internal)], 2);
 }
 
+/// People see no step of its own, and are warned all the same.
+#[test]
+fn a_call_that_nobody_sees_counts_for_the_alerts() {
+	let (mut ws, runs) = participants(1, NOW);
+	let at = |seconds| NOW + Duration::seconds(seconds);
+	for second in 1..=3 {
+		let hidden = ToolStep {
+			is_shown: false,
+			..call("shell", "cat a", "gone", "failed")
+		};
+		does(&mut ws, runs[0], hidden, at(second));
+	}
+	assert!(ws.tasks[&runs[0].task_id].activities.is_empty());
+	let shell = Some("shell".to_owned());
+	let told: BTreeSet<_> = told(&ws, at(3)).into_iter().collect();
+	assert_eq!(
+		told,
+		BTreeSet::from([
+			(RunAlertKind::RepeatedCall, shell.clone()),
+			(RunAlertKind::ConsecutiveToolFailures, shell)
+		])
+	);
+	let mut census = ws.run_census(at(3)).unwrap();
+	census.add(&census.clone());
+	assert_eq!(census.alerts[&RunAlertKind::RepeatedCall], 2);
+}
+
+/// Somebody is asked already what became of the call, so its Run is not told of
+/// a second time.
+#[test]
+fn a_run_behind_a_call_with_an_unknown_end_is_not_overdue() {
+	let (mut ws, runs) = participants(1, NOW);
+	let (auth, person) = (runs[0], ws.tenant.owner_identity_id);
+	let operation = asks_to_send(&mut ws, auth);
+	let state = &ws.tasks[&auth.task_id];
+	let (consent, asked) = (state.consents[0].id, state.operations[0].call());
+	ws.decide_consent(person, auth.task_id, consent, &asked, true, NOW)
+		.unwrap();
+	assert!(matches!(
+		ws.dispatch_external(auth, operation, CallEffect::Changes, NOW)
+			.unwrap(),
+		crate::external_operations::DispatchDecision::Send(_)
+	));
+	ws.wait_external(auth, operation, NOW).unwrap();
+	assert!(told(&ws, NOW + OVERDUE).is_empty());
+	assert!(matches!(
+		ws.approvals(person).unwrap()[..],
+		[crate::external_operations::Approval::Reconcile(_)]
+	));
+}
+
 fn is_external(ws: &mut WorkspaceState, auth: RunAuthority) {
 	let engine = aidash_domain::AgentEngine::ExternalAcp {
 		harness: aidash_domain::external_agent::Harness::ClaudeCode,

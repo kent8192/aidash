@@ -2,7 +2,7 @@ use super::*;
 use crate::tools::ToolClients;
 use aidash_application::{
 	Result,
-	egress::{ScopeSettings, Transfer},
+	egress::{ScopeSettings, ServiceRefusal, Transfer},
 	external_operations::{Action, Approval, OperationReply, send_external},
 	provider_access::KeylessAccess,
 	test_support::{MemoryRepository, connect, participants},
@@ -11,7 +11,7 @@ use aidash_application::{
 use aidash_domain::{
 	agent_plugin::schema_digest,
 	consent::CallEffect,
-	egress::{ExternalService, ScopeId},
+	egress::{ExternalService, SERVICE_NOT_AVAILABLE, ScopeId},
 	external_operations::{
 		OperationState::{self, *},
 		Payload,
@@ -28,6 +28,8 @@ use axum::{
 use std::sync::Mutex;
 
 struct Authority {
+	/// What the gateway decides, and how the admitted service authenticates.
+	case: &'static str,
 	repo: Arc<MemoryRepository>,
 	scope: ScopeSettings,
 	endpoint: String,
@@ -50,6 +52,41 @@ impl ScopeAuthority for Authority {
 		service: &str,
 		permit: DispatchPermit,
 	) -> Result<ExternalAdmission> {
+		let elsewhere = "https://elsewhere.example/send";
+		let header = |name: &str| Authentication::Header { name: name.into() };
+		let (secret, oauth_connection, authentication) = match self.case {
+			"reconnect" => {
+				return Ok(ExternalAdmission::Reconnect {
+					resource: elsewhere.into(),
+				});
+			}
+			"unavailable" => {
+				return Ok(ExternalAdmission::Refused(ServiceRefusal {
+					code: SERVICE_NOT_AVAILABLE,
+					available: vec!["calendar".into()],
+				}));
+			}
+			"denied" => {
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
+			}
+			"header" => (true, None, header("x-api-key")),
+			"reserved_header" => (true, None, header("host")),
+			"oauth" => (false, Some(&*self.endpoint), Authentication::Bearer),
+			"oauth_elsewhere" => (false, Some(elsewhere), Authentication::Bearer),
+			"oauth_header" => (false, Some(&*self.endpoint), header("x-api-key")),
+			"two_grants" => (true, Some(&*self.endpoint), Authentication::Bearer),
+			"anonymous" => (false, None, Authentication::Bearer),
+			_ => (true, None, Authentication::Bearer),
+		};
+		let attached = secret || oauth_connection.is_some();
+		let held = attached && self.route.is_none() && self.case != "no_credential";
+		let lifetime = if self.case == "expires" {
+			chrono::Duration::seconds(2)
+		} else {
+			chrono::Duration::minutes(1)
+		};
 		let transfer = Transfer::admit(&self.repo.snapshot(), scope, service, &permit, Utc::now())?;
 		Ok(ExternalAdmission::Admitted(Box::new(Admission {
 			permit,
@@ -58,14 +95,14 @@ impl ScopeAuthority for Authority {
 			destination: Destination::Permitted,
 			definition: ExternalService {
 				base_url: self.endpoint.clone(),
-				secret: Some("api-key".into()),
-				oauth_connection: None,
-				authentication: Authentication::Bearer,
-				methods: vec!["POST".into()],
+				secret: secret.then(|| "api-key".into()),
+				oauth_connection: oauth_connection.map(Into::into),
+				authentication,
+				methods: vec![if self.case == "method" { "GET" } else { "POST" }.into()],
 				limits: None,
 			},
-			expires_at: Utc::now() + chrono::Duration::minutes(1),
-			credential: self.route.is_none().then(|| "upstream".into()),
+			expires_at: Utc::now() + lifetime,
+			credential: held.then(|| "upstream".into()),
 			route: self.route.clone(),
 			meter: Arc::new(Active {
 				repo: self.repo.clone(),
@@ -97,12 +134,33 @@ impl Meter for Active {
 }
 
 fn reply(case: &str, body: &Value, headers: &HeaderMap, calls: &Mutex<Vec<Value>>) -> Response {
-	if case == "broker" {
+	if case.starts_with("broker") {
 		assert!(!headers.contains_key("authorization"));
 		assert_eq!(headers[broker::SECRET_CALL], "broker-only");
 	} else {
-		assert_eq!(headers["authorization"], "Bearer upstream");
 		assert!(!headers.contains_key(broker::SECRET_CALL));
+		match case {
+			"anonymous" => assert!(!headers.contains_key("authorization")),
+			"header" => {
+				assert!(!headers.contains_key("authorization"));
+				assert_eq!(headers["x-api-key"], "upstream");
+			}
+			_ => assert_eq!(headers["authorization"], "Bearer upstream"),
+		}
+	}
+	// The broker answers for itself; the service was not called.
+	if let Some(code) = match case {
+		"broker_refused" => Some("secret_unavailable"),
+		"broker_unavailable" => Some("broker_unavailable"),
+		"broker_unreachable" => Some("upstream_unreachable"),
+		_ => None,
+	} {
+		return (
+			StatusCode::BAD_GATEWAY,
+			[("x-aidash-broker-error", code)],
+			"canary",
+		)
+			.into_response();
 	}
 	let id = &body["id"];
 	let success =
@@ -112,8 +170,18 @@ fn reply(case: &str, body: &Value, headers: &HeaderMap, calls: &Mutex<Vec<Value>
 			if case == "setup" {
 				return StatusCode::SERVICE_UNAVAILABLE.into_response();
 			}
+			let version = if case == "version" {
+				json!("2024-11-05")
+			} else {
+				body["params"]["protocolVersion"].clone()
+			};
+			let capabilities = if case == "toolless" {
+				json!({})
+			} else {
+				json!({"tools":{}})
+			};
 			let mut response = success(json!({
-				"protocolVersion":body["params"]["protocolVersion"],"capabilities":{"tools":{}},
+				"protocolVersion":version,"capabilities":capabilities,
 				"serverInfo":{"name":"fixture","version":"1.0.0"}
 			}));
 			response
@@ -124,7 +192,13 @@ fn reply(case: &str, body: &Value, headers: &HeaderMap, calls: &Mutex<Vec<Value>
 		Some(method) => {
 			assert_eq!(headers["mcp-session-id"], "session");
 			match method {
+				"notifications/initialized" if case == "notify" => {
+					return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+				}
 				"notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+				"tools/list" if case == "unlisted" => {
+					return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+				}
 				"tools/list" => {
 					return success(json!({"tools":[{"name":"send",
                     "inputSchema":{"type":if case=="changed" {"string"} else {"object"}}}]}));
@@ -143,23 +217,31 @@ fn reply(case: &str, body: &Value, headers: &HeaderMap, calls: &Mutex<Vec<Value>
 	}
 	match case {
 		"broker" if body.get("id").is_some() => success(json!({"content":[]})),
-		"broker" | "idle" | "ok" => {
+		"broker" | "idle" | "ok" | "expires" | "header" | "oauth" | "anonymous" => {
 			Json(json!({"error":{"kind":"not_delivered"},"outcome":"failed"})).into_response()
 		}
 		"error" | "result" => success(json!({"content":[],"isError":case=="error"})),
 		"bad" => success(json!({"isError":false})),
+		"hologram" => success(json!({"content":[{"type":"hologram"}]})),
+		"plain" => "done".into_response(),
+		"huge" => Json("x".repeat(256_001)).into_response(),
 		"wrong" => {
 			Json(json!({"jsonrpc":"2.0","id":"other","result":{"content":[]}})).into_response()
 		}
 		"rpc" | "params" => Json(json!({"jsonrpc":"2.0","id":id,
             "error":{"code":if case=="params"{-32602}else{-32603},"message":"call rejected"}}))
 		.into_response(),
-		"sse" | "truncated" => {
+		"sse" | "truncated" | "progress" => {
 			let data = json!({"jsonrpc":"2.0","id":id,"result":{"content":[]}});
 			let tail = if case == "truncated" { "" } else { "\n\n" };
+			let head = if case == "progress" {
+				"event: ping\ndata: {}\n\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n"
+			} else {
+				""
+			};
 			(
 				[("content-type", "text/event-stream")],
-				format!("data: {data}{tail}"),
+				format!("{head}data: {data}{tail}"),
 			)
 				.into_response()
 		}
@@ -184,7 +266,8 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 	let owner = state.tenant.owner_identity_id;
 	let tenant_id = state.tenant.id;
 	let connection_id = connect(&mut state, "mail", &["127.0.0.1"], &["send"], now);
-	let arguments = json!({"text":"hello","key":"approved"});
+	let key = if case == "blank" { " " } else { "approved" };
+	let arguments = json!({"text":"hello","key":key});
 	let op = state
 		.reserve_external(
 			auth,
@@ -212,7 +295,7 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 		.unwrap();
 	let repo = Arc::new(MemoryRepository::new(state));
 	let upstream_repo = repo.clone();
-	let route = matches!(case, "broker" | "wrong_route").then(|| SecretRoute {
+	let route = (case.starts_with("broker") || case == "wrong_route").then(|| SecretRoute {
 		tenant_id: if case == "wrong_route" {
 			Uuid::new_v4().into()
 		} else {
@@ -245,11 +328,19 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 					.unwrap();
 					return std::future::pending().await;
 				}
+				if case == "expires" {
+					return std::future::pending().await;
+				}
 				response
 			},
 		),
 	);
-	let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	let mut server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	if case == "unreachable" {
+		// Nothing listens at the endpoint any more.
+		server.abort();
+		assert!((&mut server).await.unwrap_err().is_cancelled());
+	}
 	let scope = ScopeSettings {
 		id: ScopeId {
 			workspace_id: auth.workspace_id,
@@ -294,6 +385,7 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 		expected: op.call(),
 		configuration,
 		authority: Arc::new(Authority {
+			case,
 			repo: repo.clone(),
 			scope,
 			endpoint,
@@ -337,8 +429,21 @@ async fn check(mcp: bool, case: &'static str, expected: OperationState, sent: bo
 		retry_after,
 		(case == "429").then_some(Duration::from_secs(60))
 	);
-	if case == "422" {
-		assert_eq!(output["error"]["body"], "fixture failure");
+	match case {
+		"422" => assert_eq!(output["error"]["body"], "fixture failure"),
+		"reconnect" => {
+			assert_eq!(output["error"], "connection_required");
+			assert_eq!(output["resource"], "https://elsewhere.example/send");
+		}
+		"unavailable" => assert_eq!(
+			output,
+			json!({"error":SERVICE_NOT_AVAILABLE,"available":["calendar"]})
+		),
+		"huge" => assert_eq!(
+			output["message"],
+			"The call succeeded but its result could not be read."
+		),
+		_ => assert!(!output.to_string().contains("canary"), "{case} {output}"),
 	}
 	let observed = calls.lock().unwrap();
 	assert_eq!(observed.len(), usize::from(sent), "{case}");
@@ -359,11 +464,52 @@ async fn http_outcomes_split_failed_not_delivered_and_uncertain_calls() {
 		("broker", Succeeded),
 		("500", DispatchedOutcomeUnknown),
 		("503", DispatchedOutcomeUnknown),
+		("huge", Succeeded),
+		("expires", DispatchedOutcomeUnknown),
 	] {
 		check(false, case, expected, true).await;
 	}
-	for case in ["target", "stale", "wrong_route"] {
+	for case in ["target", "stale", "wrong_route", "unreachable"] {
 		check(false, case, DefinitelyNotSent, false).await;
+	}
+}
+
+/// The credential travels only as the admitted service says, and to nothing but that service.
+#[tokio::test]
+async fn an_admitted_service_decides_how_the_call_authenticates() {
+	for case in ["header", "oauth", "anonymous"] {
+		check(false, case, Succeeded, true).await;
+	}
+	for case in [
+		"reserved_header",
+		"oauth_elsewhere",
+		"oauth_header",
+		"two_grants",
+		"no_credential",
+		"method",
+	] {
+		check(false, case, DefinitelyNotSent, false).await;
+	}
+}
+
+/// A refusal before the send leaves the operation free to be tried again and tells the caller what
+/// a person can repair.
+#[tokio::test]
+async fn refused_admissions_send_nothing() {
+	for case in ["reconnect", "unavailable", "denied"] {
+		check(false, case, DefinitelyNotSent, false).await;
+	}
+}
+
+/// Only a broker that says it did not forward the call proves that nothing was sent.
+#[tokio::test]
+async fn broker_failures_split_refused_and_uncertain_calls() {
+	for (case, expected) in [
+		("broker_refused", DefinitelyNotSent),
+		("broker_unavailable", DispatchedOutcomeUnknown),
+		("broker_unreachable", DispatchedOutcomeUnknown),
+	] {
+		check(false, case, expected, false).await;
 	}
 }
 
@@ -384,10 +530,23 @@ async fn mcp_outcomes_split_failed_not_delivered_and_uncertain_calls() {
 		("wrong", DispatchedOutcomeUnknown),
 		("bad", DispatchedOutcomeUnknown),
 		("truncated", DispatchedOutcomeUnknown),
+		("progress", Succeeded),
+		("hologram", DispatchedOutcomeUnknown),
+		("plain", DispatchedOutcomeUnknown),
 	] {
 		check(true, case, expected, true).await;
 	}
-	for case in ["setup", "changed", "stale", "wrong_route"] {
+	for case in [
+		"setup",
+		"changed",
+		"stale",
+		"wrong_route",
+		"version",
+		"toolless",
+		"notify",
+		"unlisted",
+		"blank",
+	] {
 		check(true, case, DefinitelyNotSent, false).await;
 	}
 }

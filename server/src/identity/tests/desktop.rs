@@ -170,3 +170,203 @@ async fn desktop_handoffs_bind_browser_and_pkce_then_recover_only_the_prepared_s
 	})
 	.await
 }
+
+fn start(state: &str, challenge: &str, uri: &str) -> Request {
+	request(
+		"POST",
+		"/auth/desktop/start",
+		json!({"state": state, "code_challenge": challenge, "redirect_uri": uri}),
+		"",
+	)
+}
+
+#[tokio::test]
+async fn a_desktop_handoff_starts_only_for_an_app_on_this_computer() {
+	let (_db, mut store, _, _) = crate::testing::workspace().await;
+	let people = People::start().await;
+	test_root(async |outside| {
+		people.sign_in(&mut store, outside, "desktop").await;
+		let state = "s".repeat(64);
+		let challenge = oidc_provider::challenge(&"v".repeat(64));
+		let own = "http://127.0.0.1:41234/callback";
+		for (state, challenge, uri) in [
+			("short", challenge.as_str(), own),
+			(&state, "too-short", own),
+			(&state, &"!".repeat(43), own),
+			(&state, &challenge, "http://127.0.0.1:41234/other"),
+			(&state, &challenge, "http://127.0.0.1/callback"),
+			(&state, &challenge, "http://localhost:41234/callback"),
+		] {
+			assert!(
+				matches!(
+					auth(&store, outside, &start(state, challenge, uri)).await,
+					Err(Error::Invalid(_))
+				),
+				"{state} {challenge} {uri}"
+			);
+		}
+		let unknown = request("POST", "/auth/desktop/other", json!({}), "");
+		assert!(matches!(
+			auth(&store, outside, &unknown).await,
+			Err(Error::NotFound(_))
+		));
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn only_the_browser_that_saw_the_consent_page_can_agree_and_only_once() {
+	let (_db, mut store, _, _) = crate::testing::workspace().await;
+	let people = People::start().await;
+	test_root(async |outside| {
+		let (_, own) = people.sign_in(&mut store, outside, "desktop").await;
+		let (_, other) = people.sign_in(&mut store, outside, "desktop").await;
+		let text = |headers: &http::HeaderMap, name: &str| -> String {
+			headers[name].to_str().unwrap().to_owned()
+		};
+		let (browser, csrf) = (text(&own, "cookie"), text(&own, "x-aidash-csrf"));
+		let (stranger, foreign) = (text(&other, "cookie"), text(&other, "x-aidash-csrf"));
+
+		let challenge = oidc_provider::challenge(&"v".repeat(64));
+		let asked = start(
+			&"s".repeat(64),
+			&challenge,
+			"http://127.0.0.1:41234/callback",
+		);
+		let started = body(&auth(&store, outside, &asked).await.unwrap());
+		let url = started["authorization_url"].as_str().unwrap();
+		let id = oidc_provider::authorization(url)["request"].clone();
+		let page = |cookie: &str| {
+			let mut get = request("GET", "/auth/desktop/authorize", json!({}), cookie);
+			get.query.insert("request".into(), id.clone());
+			get
+		};
+		let agree = |cookie: &str, csrf: &str| {
+			let mut post = request("POST", "/auth/desktop/authorize", json!({}), cookie);
+			post.body = format!("request={id}&csrf={csrf}").into();
+			post
+		};
+
+		// Whoever is not signed in yet does that first and comes back to this page.
+		for cookie in ["", "aidash-session=ended"] {
+			let sent = auth(&store, outside, &page(cookie)).await.unwrap();
+			assert_eq!(sent.status, StatusCode::SEE_OTHER);
+			let location = sent.headers["location"].to_str().unwrap();
+			assert!(location.starts_with(&format!("{}/authorize?", people.0.issuer())));
+			let params = oidc_provider::authorization(location);
+			let answer = Answer::Token(json!({"sub": "desktop"}));
+			people.0.answer(answer, &params["nonce"]);
+			let returned = request(
+				"POST",
+				"/auth/oidc/callback",
+				json!({"state": params["state"], "code": "fixture-code"}),
+				&super::cookie(&sent, "aidash-login="),
+			);
+			let back = auth(&store, outside, &returned).await.unwrap();
+			assert_eq!(
+				back.headers["location"].to_str().unwrap(),
+				format!("/auth/desktop/authorize?request={id}")
+			);
+		}
+		for refused in [
+			agree("", &csrf),
+			agree("aidash-session=ended", &csrf),
+			agree(&browser, &csrf), // It never showed the page.
+		] {
+			assert!(matches!(
+				auth(&store, outside, &refused).await,
+				Err(Error::Unauthorized)
+			));
+		}
+		let session = browser.split(';').next().unwrap();
+		let forged = format!("{session}; aidash-csrf=another-proof");
+		assert!(matches!(
+			auth(&store, outside, &page(&forged)).await,
+			Err(Error::ForbiddenBecause(_))
+		));
+
+		let shown = auth(&store, outside, &page(&browser)).await.unwrap();
+		assert_eq!(shown.status, StatusCode::OK);
+		for refused in [
+			page(""),
+			page("aidash-session=ended"),
+			page(&stranger),
+			agree(&stranger, &foreign),
+		] {
+			assert!(matches!(
+				auth(&store, outside, &refused).await,
+				Err(Error::Unauthorized)
+			));
+		}
+		assert!(matches!(
+			auth(&store, outside, &agree(&browser, "another-proof")).await,
+			Err(Error::ForbiddenBecause(_))
+		));
+		let agreed = auth(&store, outside, &agree(&browser, &csrf)).await;
+		assert_eq!(agreed.unwrap().status, StatusCode::SEE_OTHER);
+		assert!(matches!(
+			auth(&store, outside, &agree(&browser, &csrf)).await,
+			Err(Error::Unauthorized)
+		));
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn a_refresh_token_is_not_renewed_by_itself_and_a_desktop_does_not_end_the_browser() {
+	let (_db, mut store, _, _) = crate::testing::workspace().await;
+	let people = People::start().await;
+	test_root(async |outside| {
+		let (_, headers) = people.sign_in(&mut store, outside, "desktop").await;
+		let browser = headers["cookie"].to_str().unwrap();
+		let csrf = headers["x-aidash-csrf"].to_str().unwrap();
+		let tokens = Box::pin(grant(&store, outside, browser, csrf)).await;
+		let own = &tokens["refresh_token"];
+		let next = format!("aidash_refresh_{}", "a".repeat(64));
+		let unknown = format!("aidash_refresh_{}", "b".repeat(64));
+		for (path, input) in [
+			("refresh", json!({"refresh_token": own, "next_token": own})),
+			("refresh", json!({"refresh_token": own})),
+			(
+				"refresh",
+				json!({"refresh_token": own, "next_token": "a".repeat(64)}),
+			),
+			(
+				"refresh",
+				json!({"refresh_token": unknown, "next_token": next}),
+			),
+			("revoke", json!({"refresh_token": own, "next_token": next})),
+			(
+				"exchange",
+				json!({
+					"code": "short",
+					"state": "s".repeat(64),
+					"verifier": "v".repeat(64),
+					"redirect_uri": "http://127.0.0.1:41234/callback",
+				}),
+			),
+			("exchange", json!({"code": "without the rest"})),
+		] {
+			let asked = request("POST", &format!("/auth/desktop/{path}"), input, "");
+			assert!(
+				matches!(
+					auth(&store, outside, &asked).await,
+					Err(Error::Unauthorized)
+				),
+				"{path}"
+			);
+		}
+		assert!(matches!(
+			auth(&store, outside, &bearer(&tokens, "POST", "/auth/logout")).await,
+			Err(Error::Unauthorized)
+		));
+		// None of this ended the grant or the browser that gave it.
+		for asked in [
+			bearer(&tokens, "GET", "/api/session"),
+			request("GET", "/api/session", json!({}), browser),
+		] {
+			assert!(auth(&store, outside, &asked).await.is_ok());
+		}
+	})
+	.await;
+}

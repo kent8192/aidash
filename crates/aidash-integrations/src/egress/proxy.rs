@@ -2027,6 +2027,8 @@ mod tests {
 	use std::sync::{Arc, atomic::Ordering};
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+	mod edges;
+
 	fn test_settings() -> ScopeSettings {
 		ScopeSettings {
 			execution_generation: aidash_domain::ExecutionGeneration::FIRST.next().unwrap(),

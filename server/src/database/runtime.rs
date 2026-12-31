@@ -590,3 +590,6 @@ async fn refuse_bypass(connection: &DatabaseConnection, login: Login) -> Result<
 		}
 	)))
 }
+
+#[cfg(test)]
+mod tests;

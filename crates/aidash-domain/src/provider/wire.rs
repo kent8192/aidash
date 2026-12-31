@@ -1148,6 +1148,8 @@ pub fn build_responses_wire_body(
 }
 
 #[cfg(test)]
+mod run_requests;
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::{

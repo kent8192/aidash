@@ -1,5 +1,7 @@
 use super::*;
 
+mod failures;
+
 #[test]
 fn the_session_cookie_is_host_only_and_framed_cross_site() {
 	let cookie = session_cookie("secret", 3600);
@@ -499,14 +501,22 @@ async fn websocket_traffic_refreshes_activity_but_an_idle_connection_does_not() 
 
 /// Starts a gateway with the given slots over the `Fake` file view authority.
 async fn gateway_with(slots: Slots) -> (std::net::SocketAddr, watch::Sender<bool>) {
-	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let address = listener.local_addr().unwrap();
-	let (stop, stopping) = watch::channel(false);
 	let authority = Arc::new(Fake {
 		page: Some(page("text/html", None)),
 		revoked: false,
 		served: Mutex::new(Vec::new()),
 	});
+	gateway_over(slots, authority).await
+}
+
+/// Starts a gateway with the given slots over any authority.
+async fn gateway_over(
+	slots: Slots,
+	authority: Arc<dyn Authority>,
+) -> (std::net::SocketAddr, watch::Sender<bool>) {
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let address = listener.local_addr().unwrap();
+	let (stop, stopping) = watch::channel(false);
 	tokio::spawn(serve_with_slots(
 		listener,
 		authority,
@@ -527,6 +537,11 @@ async fn get(stream: &mut TcpStream, host: &str) -> (String, String) {
 		)
 		.await
 		.unwrap();
+	read_response(stream).await
+}
+
+/// Reads one response with a `Content-Length` body. Its head is lowercased.
+async fn read_response(stream: &mut TcpStream) -> (String, String) {
 	let head = tokio::time::timeout(Duration::from_secs(5), read_head(stream))
 		.await
 		.unwrap()

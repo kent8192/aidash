@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex as StdMutex;
 use tokio::sync::Mutex;
 
+mod recovery;
+
 const TENANT: TenantId = TenantId::new(Uuid::from_u128(8));
 /// The Workspace of that Tenant whose Runs use the plan.
 const WORKSPACE: aidash_domain::WorkspaceId = aidash_domain::WorkspaceId::new(Uuid::from_u128(9));
@@ -31,15 +33,20 @@ struct Data {
 	unsettled: bool,
 	/// What another worker commits right after the next snapshot is read.
 	after_snapshot: Option<fn(&mut PlanConnection)>,
+	/// Claim releases that fail before applying anything.
+	failing_releases: usize,
+	/// An adapter that answers with whatever row it holds, whoever owns it.
+	unfiltered: bool,
 }
 impl Data {
 	fn owned(&self, owner: &Scope, provider: Provider) -> Option<PlanConnection> {
 		self.rows
 			.values()
 			.find(|row| {
-				row.tenant_id == owner.tenant_id()
-					&& row.owner_identity_id == owner.owner_identity_id()
-					&& row.provider == provider
+				self.unfiltered
+					|| row.tenant_id == owner.tenant_id()
+						&& row.owner_identity_id == owner.owner_identity_id()
+						&& row.provider == provider
 			})
 			.cloned()
 	}
@@ -119,6 +126,13 @@ impl Data {
 		}
 		self.unanswered_commits -= 1;
 		Err(Error::Internal("connection lost".into()))
+	}
+	fn check_release(&mut self) -> Result<()> {
+		if self.failing_releases == 0 {
+			return Ok(());
+		}
+		self.failing_releases -= 1;
+		Err(Error::Internal("database unavailable".into()))
 	}
 	fn expire_claims(&mut self) {
 		let past = Utc::now() - Duration::seconds(1);
@@ -656,6 +670,7 @@ impl Repository for Repo {
 		intent_version: Option<String>,
 	) -> Result<bool> {
 		let mut data = self.0.lock().await;
+		data.check_release()?;
 		let now = Utc::now();
 		let Some(current) = data.owned(owner, Provider::Chatgpt) else {
 			return Ok(false);
@@ -816,6 +831,7 @@ impl Repository for Repo {
 		expected: RefreshClaim,
 	) -> Result<()> {
 		let mut data = self.0.lock().await;
+		data.check_release()?;
 		if data.ending_matches(expected) {
 			let intent_version = data.retained_intent(expected.connection);
 			data.claims.insert(
@@ -885,6 +901,13 @@ struct Failing {
 	/// Runs to its end before the next listing or the next deletion.
 	during_versions: Option<futures_util::future::BoxFuture<'static, ()>>,
 	during_destroy: Option<futures_util::future::BoxFuture<'static, ()>>,
+	/// Runs to its end before the next resource or the next version is written.
+	during_create: Option<futures_util::future::BoxFuture<'static, ()>>,
+	during_add_version: Option<futures_util::future::BoxFuture<'static, ()>>,
+	/// No version can be read for now.
+	unreachable: bool,
+	/// A resource that is gone is reported as missing, not as empty.
+	reports_missing: bool,
 }
 impl FakeStore {
 	fn plaintexts(&self) -> Vec<String> {
@@ -917,6 +940,11 @@ impl Store for FakeStore {
 		_: TenantId,
 		id: Uuid,
 	) -> Result<()> {
+		let during = self.1.lock().unwrap().during_create.take();
+		if let Some(during) = during {
+			// Another caller runs on a task of its own, with its own root.
+			tokio::spawn(during).await.unwrap();
+		}
 		self.0
 			.lock()
 			.unwrap()
@@ -930,6 +958,11 @@ impl Store for FakeStore {
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String> {
+		let during = self.1.lock().unwrap().during_add_version.take();
+		if let Some(during) = during {
+			// Another caller runs on a task of its own, with its own root.
+			tokio::spawn(during).await.unwrap();
+		}
 		let lost = || {
 			Error::upstream(
 				crate::upstream::Service::SecretStore,
@@ -971,6 +1004,10 @@ impl Store for FakeStore {
 		if let Some(during) = during {
 			// Another caller runs on a task of its own, with its own root.
 			tokio::spawn(during).await.unwrap();
+		}
+		if self.1.lock().unwrap().reports_missing && !self.0.lock().unwrap().contains_key(resource)
+		{
+			return Err(Error::NotFound("no such resource".into()));
 		}
 		Ok(self
 			.0
@@ -1059,6 +1096,13 @@ impl KeyMaterialReader for FakeStore {
 	) -> Result<SecretString> {
 		let (pinned, n) = split(version);
 		assert_eq!(pinned, resource);
+		if self.1.lock().unwrap().unreachable {
+			return Err(Error::upstream(
+				crate::upstream::Service::SecretStore,
+				"read secret",
+				"store unavailable",
+			));
+		}
 		let failure = self.1.lock().unwrap().read.clone();
 		if let Some((failed, deleted)) = failure
 			&& failed == version
@@ -1110,6 +1154,9 @@ struct FakeAuthorization {
 	/// Runs to its end while the next revocation is in flight.
 	during_revoke: StdMutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
 	refresh: RefreshMode,
+	/// Changes what the exchange, or the refresh, issues.
+	exchanged: Option<fn(&mut Issued)>,
+	refreshed: Option<fn(&mut Issued)>,
 	/// Each refresh reports its arrival here and waits to be answered.
 	gate: Option<Arc<Gate>>,
 	revoke_fails: bool,
@@ -1126,6 +1173,8 @@ impl Default for FakeAuthorization {
 			reconnect_during_revoke: StdMutex::new(None),
 			during_revoke: StdMutex::new(None),
 			refresh: RefreshMode::Ok,
+			exchanged: None,
+			refreshed: None,
 			gate: None,
 			revoke_fails: false,
 			calls: StdMutex::new(Calls {
@@ -1156,7 +1205,11 @@ impl Authorization for FakeAuthorization {
 			aidash_domain::plan_connections::DYNAMIC_CLIENT
 		);
 		self.calls.lock().unwrap().exchanges += 1;
-		Ok(issued("access-1", "refresh-1", self.scope.as_deref()))
+		let mut issued = issued("access-1", "refresh-1", self.scope.as_deref());
+		if let Some(change) = self.exchanged {
+			change(&mut issued);
+		}
+		Ok(issued)
 	}
 	async fn verify_id_token(
 		&self,
@@ -1188,11 +1241,13 @@ impl Authorization for FakeAuthorization {
 			gate.answer.notified().await;
 		}
 		match self.refresh {
-			RefreshMode::Ok => Ok(issued(
-				&format!("access-r{n}"),
-				&format!("refresh-r{n}"),
-				None,
-			)),
+			RefreshMode::Ok => {
+				let mut issued = issued(&format!("access-r{n}"), &format!("refresh-r{n}"), None);
+				if let Some(change) = self.refreshed {
+					change(&mut issued);
+				}
+				Ok(issued)
+			}
 			RefreshMode::WithoutPlanScope => Ok(issued(
 				"access-x",
 				"refresh-x",

@@ -252,3 +252,6 @@ pub async fn run(distribution: &'static Build) -> Result<()> {
 	crate::telemetry::shutdown();
 	result
 }
+
+#[cfg(test)]
+mod blob_tests;

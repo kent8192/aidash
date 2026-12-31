@@ -368,3 +368,5 @@ fn unconfirmed_rollback_preserves_outage_and_transient_classification() {
 	assert!(!terminal.is_transient_database());
 	assert!(!terminal.is_database_unreachable());
 }
+
+mod outcomes;

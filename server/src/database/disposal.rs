@@ -1544,6 +1544,8 @@ impl Drop for PendingDisposal {
 use aidash_test_infra::workload_pki as test_pki;
 
 #[cfg(test)]
+mod observer_tests;
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::database::fixture::PoolFixture as _;
