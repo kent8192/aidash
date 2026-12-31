@@ -174,8 +174,6 @@ async fn respond(
 						break;
 					}
 					let active = slots > 0;
-					// A live lease already counts as active. Wake KEDA again when
-					// the Run becomes eligible for takeover at the same Slot count.
 					if previous != Some(active) || sample.expired_leases > expired_leases {
 						yield Ok(frame(IsActiveResponse { result: active }));
 						previous = Some(active);

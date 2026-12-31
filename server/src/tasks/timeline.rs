@@ -84,7 +84,6 @@ pub(crate) fn notices(task: &TaskState) -> Vec<TaskNoticeItem> {
 		else {
 			continue;
 		};
-		// Replay shared delivery from the join position, including entries the live cursor passed.
 		let joined = RunInbox::new(inbox.workspace_id, inbox.task_id, run.id)
 			.joined_at(inbox.joined_at_task_seq);
 		let addressed: BTreeSet<_> = individual.filter_map(|n| n.kind.message_id()).collect();
@@ -97,7 +96,6 @@ pub(crate) fn notices(task: &TaskState) -> Vec<TaskNoticeItem> {
 			{
 				continue;
 			}
-			// A pre-migration Inbox may already hold this Message as an individual delivery.
 			if notice
 				.kind
 				.message_id()

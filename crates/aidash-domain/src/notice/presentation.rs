@@ -86,8 +86,6 @@ impl RunInbox {
 			let mut content = notice.clone();
 			content.mark_presented(now);
 			content.reason = content.reason.as_deref().map(excerpt);
-			// ACP also serializes the Notice. Charge the larger representation,
-			// including JSON escaping, without making inference depend on sizing.
 			let overhead = if turn.notices.is_empty() {
 				br#"{"notices":[]}"#.len()
 			} else {
@@ -262,7 +260,6 @@ impl Notice {
 	}
 }
 
-/// Compare originals. A common excerpt can hide a different instruction after character 500.
 fn same_cause(a: &Notice, b: &Notice, messages: &[Message]) -> bool {
 	let (Some(x), Some(y)) = (a.kind.message_id(), b.kind.message_id()) else {
 		return a.kind == b.kind;

@@ -5,7 +5,6 @@ import unittest
 from deploy.nats.start import configuration
 
 
-# Shared UTF-8 scope vector with the Rust publisher (namespace byte length = 6).
 DIGEST = '6bf46a5858d1fcfef483be4eda15a4ef9baed0e8e4a1c1833f5e7423cd40b111'
 WAKE = f'aidash.wake.v1.{DIGEST}.west'
 

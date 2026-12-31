@@ -238,7 +238,6 @@ export const ticksOf = (
 ): Map<Layer, string> => {
   const paths = new Map<Layer, string>();
   const taken: number[] = [];
-  // The urgent interruption often coincides with the post and its Notice.
   const interruptions = events.filter((event) => event.verb === "interrupted");
   for (const layer of markOrder)
     for (const event of layer === "board" && interruptions.length

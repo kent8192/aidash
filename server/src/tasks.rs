@@ -163,7 +163,6 @@ pub(crate) async fn handle(
 					None => write_person(state, actor.person, id, tail, body, now),
 				}
 			};
-			// Publishing an upload also needs the Workspace's completed upload record.
 			let value = if matches!(tail, ["artifacts"]) {
 				store.transact(outside, ws, change).await
 			} else {

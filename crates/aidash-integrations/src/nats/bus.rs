@@ -210,8 +210,6 @@ impl SignalDriver {
 				client.flush().await?;
 			}
 			loop {
-				// A slow consumer may delay reads, but must not prevent queue
-				// departure, relays or outgoing enforcement.
 				let Publication { event, leave_queue } = tokio::select! {
 					change = self.worker.changed(), if self.role == SignalRole::Worker => {
 						change?;
@@ -238,7 +236,6 @@ impl SignalDriver {
 							permit?.send(event);
 							continue;
 						}
-						// A delivery crossed the last Slot acquisition. Pass it on.
 						Publication { event, leave_queue: true }
 					}
 				};

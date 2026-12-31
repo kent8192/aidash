@@ -107,7 +107,6 @@ async fn an_intentional_cancel_resumes_without_retry_or_partial_output(
 		}),
 		says("revised answer"),
 	]));
-	// A cancelled inference must not spend the Slot's last step.
 	let fx = Fixture::with_steps(script, if fails_restore { 2 } else { 1 });
 	OutsideTx::test_root(async |outside| {
 		let phase = fx
@@ -263,7 +262,6 @@ async fn a_long_turn_defers_during_a_write_and_reports_ids_until_full_messages_a
 			"sessionUpdate":"tool_call_update","toolCallId":"local","status":"completed"
 		}))]).await.unwrap();
 		settle_request(outside, &*fx.repo, auth, attempt, UsageOutcome::Unknown).await.unwrap();
-		// Quiet after a write, without an admitted inference, is still not proof.
 		assert!(poll_urgent_cancellation(outside, &*fx.repo, auth, op, false).await.unwrap().is_none());
 		let pending = fx.task().pending_notices(auth.run_id).unwrap();
 		let urgent_rows: Vec<_> = pending.iter().filter(|n| n.priority == NoticePriority::Urgent).collect();

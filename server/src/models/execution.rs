@@ -106,7 +106,6 @@ pub struct TaskRuns {
 	pub scratch_checkpoint_id: Option<Uuid>,
 	#[field]
 	pub scratch_gap_detected: bool,
-	// Lease-only projections defer this column. Only fully loaded rows may replace it.
 	#[field]
 	#[serde(default)]
 	pub context_state: serde_json::Value,

@@ -314,8 +314,6 @@ impl TaskState {
 					.map(|r| r.id),
 			);
 		}
-		// A Participant can address only one Run urgently. Group pending retries
-		// before consuming either peer's allowance.
 		let duplicate = if urgent && matches!(message.author, Author::Run(_)) {
 			addressed
 				.first()

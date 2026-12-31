@@ -1,4 +1,3 @@
-//! Only identifiers cross the post-commit boundary. A hint never consumes a delivery.
 use super::*;
 use aidash_application::ports::CoreNatsSignal::{self, *};
 use aidash_domain::{
@@ -150,7 +149,6 @@ impl Changes {
 			let shared = appended
 				.iter()
 				.any(|m| m.recipient_run_ids.is_empty() && m.priority >= NoticePriority::High);
-			// A reply also needs its original author to distinguish a shared delivery.
 			let source = if appended.iter().any(|m| m.reply_to_id.is_some()) {
 				&task.messages[..]
 			} else {
@@ -217,7 +215,6 @@ impl Changes {
 				if run.role_kind != RunKind::Participant || run.phase.has_ended() || !shared {
 					continue;
 				}
-				// Project the same shared deliveries as the Inbox, without allocating per-Run rows.
 				for notice in inbox.pending(source).into_iter().filter(|n| {
 					n.task_seq > last && !inbox.unread.iter().any(|direct| direct.id == n.id)
 				}) {

@@ -2,7 +2,6 @@ use super::*;
 use std::collections::{HashMap, VecDeque};
 use tokio::time::{Instant, sleep_until};
 
-/// Bound memory even if the broker stops reading or a Task produces a burst.
 const CAPACITY: usize = 4096;
 type Task = (Uuid, Uuid);
 
@@ -19,7 +18,6 @@ pub(super) struct Publisher {
 
 pub(super) struct Publication {
 	pub event: WakeEvent,
-	// A Slot can return between scheduling a relay and writing it to the socket.
 	pub leave_queue: bool,
 }
 
@@ -65,8 +63,6 @@ impl Outbound {
 		)
 	}
 
-	// A fixed deadline per Task, never extended by another arrival. Only replace
-	// the hint for the same destination. Every unread event remains in PostgreSQL.
 	fn batch(&mut self, news: RunNewsSignal) {
 		let key = (news.workspace_id, news.task_id);
 		let runs = self.tasks.entry(key).or_insert_with(|| {

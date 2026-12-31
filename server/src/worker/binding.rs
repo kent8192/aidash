@@ -317,7 +317,6 @@ impl aidash_harness::Runtime for Runtime {
 					let mut instructions = definition.agent.instructions.clone();
 					if run.role_kind == RunKind::Participant {
 						let uses = &definition.agent.uses;
-						// What was turned off meanwhile is not offered any more.
 						for (name, skill) in uses
 							.skills
 							.iter()

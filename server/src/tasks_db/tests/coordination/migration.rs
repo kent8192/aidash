@@ -29,7 +29,6 @@ async fn maintenance_upgrades_a_populated_workspace_and_a_rolling_restart_keeps_
 			s.reserve_inference(new, route("primary"), now)?;
 			assert!(s.record_usage(attempt, report(321, 45), now)?);
 			let mut ids = Vec::new();
-			// Equal timestamps force tie breaking by id, independent of insertion order.
 			for i in [2, 1] {
 				let mut msg = directed(auth.run_id, "pre-upgrade question", NoticePriority::High);
 				msg.id = Uuid::from_u128(i).into();
@@ -48,7 +47,6 @@ async fn maintenance_upgrades_a_populated_workspace_and_a_rolling_restart_keeps_
 		.await
 	})
 	.await;
-	// Restore the legacy payload format in the isolated clone before reverting just 0009.
 	test_root(async |outside| {
 		db.workspace_tx(outside, ws, async |tx| {
 			for mut row in RunNotices::rows(tx, ws.get()).await? {
@@ -84,7 +82,6 @@ async fn maintenance_upgrades_a_populated_workspace_and_a_rolling_restart_keeps_
 	assert_eq!(reverted.applied.len(), 1);
 	let applied = executor.apply_migrations(&graph.migrations).await.unwrap();
 	assert_eq!(applied.applied.len(), 1);
-	// Subsequent process startup must neither renumber nor reinitialize the Inbox.
 	let mut positions = None;
 	for _ in 0..2 {
 		let store = Store::new(fixture.pool().await, db.blobs.clone());
@@ -159,7 +156,6 @@ async fn schema_exposes_the_streams_and_partial_deadline_indexes_without_a_scope
 	let (_fixture, db, ws, _) = workspace().await;
 	test_root(async |outside| {
 		db.workspace_tx(outside, ws, async |tx| {
-			// PostgreSQL's index definitions and function registry have no application models.
 			let (sql, args) = Query::select()
 				.column(Alias::new("indexdef"))
 				.from(Alias::new("pg_indexes"))

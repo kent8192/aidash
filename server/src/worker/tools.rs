@@ -898,7 +898,6 @@ async fn external(
 		claim: field(&args, "claim")?,
 		attempt_id: None,
 	};
-	// A Duty event may carry advance consent for this operation.
 	let (tenant, op) = store
 		.transact(outside, auth.workspace_id, move |state, now| {
 			let run = state.participant(auth, now)?;

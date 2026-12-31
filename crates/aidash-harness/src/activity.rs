@@ -464,7 +464,6 @@ pub(crate) fn notices(
 	Ok(())
 }
 
-/// Record cancellation separately from presentation. The content remains unread.
 pub(crate) fn interrupt(
 	state: &mut WorkspaceState,
 	auth: RunAuthority,

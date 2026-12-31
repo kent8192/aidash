@@ -165,7 +165,6 @@ test("the list narrows with each letter, the likeliest name first", () => {
   for (const query of ["ev", "全"])
     assert.deepEqual(offered(query, japanese), ["全員"]);
   assert.deepEqual(offered("q", null), []);
-  // An ended Run is unavailable even with an exact prefix match.
   assert.deepEqual(
     offered("re", null, [
       { id: firstRun, name: "Corpus Reader", active: true },

@@ -221,12 +221,10 @@ impl WorkspaceState {
 }
 
 impl TaskState {
-	/// The server can index the returned timestamp independently of a live Worker lease.
 	pub fn earliest_deadline(&self) -> Option<DateTime<Utc>> {
 		self.deadlines().min()
 	}
 
-	/// Once overdue demand has been counted, arm the next timer independently.
 	pub fn earliest_deadline_after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
 		self.deadlines().filter(|due| *due > now).min()
 	}
@@ -256,7 +254,6 @@ impl WorkspaceState {
 		self.deadlines().min()
 	}
 
-	/// Once overdue demand has been counted, arm the next timer independently.
 	pub fn earliest_deadline_after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
 		self.deadlines().filter(|due| *due > now).min()
 	}

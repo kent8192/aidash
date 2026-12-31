@@ -1,4 +1,3 @@
-//! Project scheduler fields only. No Messages, model history or file contents enter the queue.
 use super::*;
 use crate::database::native::Row;
 use aidash_domain::{
@@ -52,8 +51,6 @@ fn page(query: &mut SelectStatement, key: &str, after: Option<Uuid>, bounded: bo
 }
 
 fn scheduled_runs(scan: Scan) -> Expr {
-	// Periodic Worker discovery skips healthy leases. The scaler counts every
-	// active lease, including those on Tasks with no other actionable work.
 	let running = if scan.bounded {
 		format!(
 			"item.phase = 'running' AND (
@@ -66,8 +63,6 @@ fn scheduled_runs(scan: Scan) -> Expr {
 	} else {
 		"item.phase = 'running'".into()
 	};
-	// Separate branches expose the ready, lease, retry and peer partial indexes.
-	// A targeted wake already has the Task key, so use its Run index directly.
 	let branches = [
 		"item.phase = 'ready'",
 		&running,
@@ -299,8 +294,6 @@ pub(super) async fn read(tx: &mut Tx, scan: Scan) -> Result<Page> {
 		}
 		let task = TaskId::from(id);
 		let mut units = ActionableUnits::NONE;
-		// Complex decisions depend on the Registry, judgment state or original billing receipt.
-		// Only those Tasks need the domain's full decision, never their siblings.
 		if row.try_get::<bool>("exceptional")? {
 			units = scoped(tx, ws, task).await?.actionable_units(now)?;
 		} else {
@@ -377,7 +370,6 @@ async fn housekeeping(tx: &mut Tx, scan: Scan, found: &mut Page, now: Time) -> R
 		);
 	}
 
-	// Pending events can wake a matching Task even when its Duty is busy.
 	let busy = Query::select()
 		.expr(Expr::cust("1"))
 		.from_as(Alias::new("duty_events"), Alias::new("e"))
@@ -492,7 +484,6 @@ async fn housekeeping(tx: &mut Tx, scan: Scan, found: &mut Page, now: Time) -> R
 }
 
 pub(super) async fn deadline(tx: &mut Tx) -> Result<Option<Time>> {
-	// Each scalar subquery takes one entry from its partial index. All share the same clock.
 	let sources = [
 		(
 			"task_runs",

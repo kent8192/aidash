@@ -51,7 +51,6 @@ const copy = localized(
   },
 );
 
-// Compare full IDs and versions, even if two labels abbreviate to the same text.
 const conditionKey = (condition: PeerWaitCondition) =>
   JSON.stringify(condition, Object.keys(condition).sort());
 

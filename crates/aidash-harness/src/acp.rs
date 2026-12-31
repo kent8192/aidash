@@ -82,9 +82,7 @@ pub enum Cut {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Exchange {
-	/// Last known context window of this Agent. A usage update never refills an open turn.
 	context_window: Option<usize>,
-	/// Keep the previous input until a restored session has actually accepted a prompt.
 	restore_input: Vec<NativeMessage>,
 	session: Option<Session>,
 	work: Option<OperationId>,

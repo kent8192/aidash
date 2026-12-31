@@ -109,7 +109,6 @@ impl Pool {
 		work: Make,
 	) -> impl Future<Output = F::Output> + use<F, Make> {
 		let fair = self.fair.clone();
-		// Work on Tenant rows and all of its Workspaces draws on one entitlement.
 		let holder = scope.tenant().map(|tenant| super::fair_share::Owner {
 			tenant,
 			workspace: scope.workspace(),

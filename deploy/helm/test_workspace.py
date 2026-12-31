@@ -76,7 +76,6 @@ class WorkspaceChart(unittest.TestCase):
         spec = scaler['spec']
         self.assertEqual((spec['minReplicaCount'], spec['maxReplicaCount']), (0, 5))
         self.assertEqual((spec['pollingInterval'], spec['cooldownPeriod']), (9, 45))
-        # Missing demand must not cause a running pool to scale in.
         self.assertEqual(spec['fallback'], {
             'failureThreshold': 3, 'replicas': 1, 'behavior': 'currentReplicasIfHigher',
         })

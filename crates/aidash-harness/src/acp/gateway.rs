@@ -133,7 +133,6 @@ pub async fn settle_request(
 				&& open.generation == auth.generation
 				&& open.active_gateway_attempts.remove(&attempt)
 			{
-				// A late receipt pays its own bill. It cannot complete a subsequent turn.
 				if completed && open.urgent_cancel.is_none() && state.admit(auth, now).is_ok() {
 					state.note_inference_completed(auth, now)?;
 				}

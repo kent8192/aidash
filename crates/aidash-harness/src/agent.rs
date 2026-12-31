@@ -223,7 +223,6 @@ impl Progress {
 		let Some(call) = progress.calls.front().cloned() else {
 			return Ok(Action::Infer(Box::new(run)));
 		};
-		// An invocation without a receipt must first reconcile under its original ID.
 		if run.role_kind == RunKind::Participant && progress.invocation.is_none() {
 			if let Some(urgent) = state.next_urgent(auth, now)?
 				&& activity::interrupt(state, auth, urgent, now)?
@@ -240,7 +239,6 @@ impl Progress {
 				&& let Some(news) = state.turn(auth, now)?
 			{
 				activity::notices(state, auth, &news.notices, now)?;
-				// Insert after all receipts at prepare, never inside a native tool turn.
 				progress
 					.responses
 					.push(brief::data(Source::TurnNotice, serde_json::to_value(news)?));
@@ -274,7 +272,6 @@ impl Progress {
 		Ok(Action::Progress)
 	}
 
-	/// Keep the Assistant and the matching prefix of confirmed tool results together.
 	fn discard_unstarted(&mut self) -> Result<()> {
 		let index = self
 			.history
@@ -609,7 +606,6 @@ impl Progress {
 				reasoning: response.reasoning,
 			});
 		}
-		// Asking only to wait is not intervening work between consecutive timeouts.
 		if !progress.calls.is_empty()
 			&& progress
 				.calls

@@ -74,7 +74,6 @@ struct Read {
 }
 
 impl Read {
-	/// Both engines save this full result in the transaction that acknowledges it.
 	fn execute(
 		self,
 		state: &mut WorkspaceState,
@@ -238,7 +237,6 @@ impl Parting {
 		now: DateTime<Utc>,
 	) -> Result<()> {
 		match self {
-			// Registration has already released the Slot and paused the stall clock.
 			Self::PeerWait { .. } => Ok(()),
 			Self::Retire => state.leave(auth, Leave::Retire, now),
 			Self::Question { id, .. } => {
@@ -353,7 +351,6 @@ fn discover(state: &WorkspaceState, task: &TaskState) -> Value {
 	json!({"agents": agents, "specialists": specialists})
 }
 
-/// Calls that may need files, Memory, or Duty state outside a single Task.
 pub(crate) fn workspace_tool(name: &str) -> bool {
 	matches!(
 		name,

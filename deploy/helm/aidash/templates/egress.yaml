@@ -13,8 +13,6 @@
 {{- $groups := merge (dict "shared" (dict "clusterIP" $e.clusterIP)) $e.ipGroups -}}
 {{- if and .Values.workloadCertificates.environmentRelease (not .Values.workloadCertificates.natsService) }}
 ---
-# The Environment's dependency policy admits server, worker and migration.
-# Gateways also need Core NATS enforcement on the same Cell broker.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: {{ .Release.Name }}-egress-nats }

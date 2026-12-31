@@ -322,8 +322,6 @@ fn answer(
 			let mut notices = Vec::new();
 			let keep = !is_read_again(&call.name);
 			if keep && result["status"] != "rejected" {
-				// A fresh session needs confirmed effects and the exact pages that
-				// advanced the Inbox. Volatile reads (including Memory) stay out.
 				open.parts.push(NativeMessage::Data {
 					envelope: brief::envelope(
 						Source::Tool,

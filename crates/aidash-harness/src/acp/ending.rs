@@ -222,8 +222,6 @@ fn close(
 		})));
 	}
 	record(state, auth, &open, outcome.as_ref(), is_unsent, now)?;
-	// A peer wait already relinquished this lease in the tool transaction.
-	// Its next lease must consume wait_inputs, not leave a second time.
 	if !is_unsent && !matches!(open.parting, Some(Parting::PeerWait { .. })) {
 		exchange.ended = Some(Ended {
 			reconsider,

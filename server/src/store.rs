@@ -1,4 +1,3 @@
-//! Task writers share the authority locks. Workspace changes and admission limits take stronger locks.
 mod configurator;
 pub(crate) use configurator::lent_key_name;
 pub(crate) mod demand;
@@ -244,7 +243,6 @@ impl Store {
 			}
 		}
 		if let Some(id) = task {
-			// The decision may retry. Run the one-shot inspector only on the final snapshot.
 			let (state, now) = self
 				.transact_task(outside, workspace, id, |s, now| Ok((s.clone(), now)))
 				.await?;
@@ -302,8 +300,6 @@ async fn access_state(
 	let mut state = WorkspaceState::new(tenant, workspace);
 	state.offering = offering();
 	let members = if let Some(person) = requester {
-		// A heartbeat authorizes only the Task requester. Other Task operations can also be
-		// initiated by a Workspace member and need the full membership view.
 		if let Some(row) = TenantMembers::objects()
 			.filter(TenantMembers::field_tenant_id().eq(state.tenant.id.get()))
 			.filter(TenantMembers::field_identity_id().eq(person))
@@ -463,16 +459,12 @@ async fn protect_write(
 			return Err(Error::NotFound("Task".into()));
 		}
 	} else {
-		// A Workspace writer can admit Runs under shared Tenant limits, but
-		// ordinary Workspace writes need only exclude changes of authority.
 		protect_tenant(tx, tenant, limits).await?;
 		lock_workspace(tx, ws).await?;
 	}
 	Ok(())
 }
 
-// A scoped callback cannot create another Task or change the Workspace's shared resources.
-// Those operations need WorkspaceRepository::transact, with the full state under its writer lock.
 fn check_scope(before: &WorkspaceState, after: &WorkspaceState, id: TaskId) -> Result<()> {
 	if before.workspace != after.workspace
 		|| before.members != after.members
@@ -494,9 +486,6 @@ fn check_scope(before: &WorkspaceState, after: &WorkspaceState, id: TaskId) -> R
 	Ok(())
 }
 
-// The distribution counts active leases in this Workspace plus a protected count in the
-// Tenant's other Workspaces. Include only live siblings during that decision. They never reach
-// the Task callback, the change detector, or the writer.
 async fn admit_scoped(
 	limits: &dyn WorkspaceLimits,
 	tx: &mut Tx,
@@ -576,7 +565,6 @@ impl Store {
 						});
 						if acquired {
 							if matches!(write, Write::Task(_)) {
-								// No writes yet. Restart under the Tenant lock before counting Slots.
 								return Ok(None);
 							}
 							admit_scoped(&**limits, tx, &mut before, &mut state, id, now).await?;
@@ -597,7 +585,6 @@ impl Store {
 		let Some((output, committed, now)) = result else {
 			return Ok(None);
 		};
-		// Derive hints only from the committed attempt and release both snapshots before I/O.
 		let (before, state) = &*committed;
 		let counted = telemetry::should_sample_metrics()
 			.then(|| Counted::between(before, state, now))
@@ -778,8 +765,6 @@ impl Store {
 
 #[async_trait::async_trait]
 impl WorkspaceRepository for Store {
-	/// Only this Task, its attempts, current access and Registry are available.
-	/// A storage conflict may repeat the decision against a newer snapshot.
 	async fn transact_task<T: Send + 'static>(
 		&self,
 		outside: &mut OutsideTx,

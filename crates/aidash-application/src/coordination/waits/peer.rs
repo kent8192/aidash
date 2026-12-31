@@ -1,4 +1,3 @@
-//! Check and register while holding the same Task lock as Message and claim commits.
 use super::*;
 use aidash_domain::{
 	NoticePriority, PeerWait, PeerWaitCondition as Condition, PeerWaitOutcome, PeerWaitRefusal,
@@ -16,8 +15,6 @@ impl WorkspaceState {
 	) -> Result<PeerWaitOutcome> {
 		let run = self.participant(auth, now)?;
 		let state = self.task(auth.task_id)?;
-		// Bind an omitted generation before normalization. A successor must report the
-		// grant that ended even if the resource has been regranted by the time it reads.
 		for condition in &mut request.any_of {
 			if let Condition::ClaimReleased {
 				claim_id,
@@ -80,8 +77,6 @@ impl TaskState {
 				.is_ok_and(|r| r.role_kind == RunKind::Participant && !r.phase.has_ended())
 	}
 
-	/// Walk possible producers, rather than rejecting every graph containing a back edge.
-	/// Timeouts are not exits. An explicit clock condition or a claim expiry is.
 	fn can_escape(&self, caller: RunId, proposed: &PeerWaitRegistration) -> bool {
 		let mut work = vec![caller];
 		let mut visited = BTreeSet::new();

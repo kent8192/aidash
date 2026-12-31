@@ -3,6 +3,12 @@
 use super::*;
 use crate::acp;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobOutcome {
+	Completed,
+	CancelledForNotice,
+}
+
 impl<R: WorkspaceRepository + 'static> Worker<R> {
 	pub(super) async fn converse(
 		&self,
@@ -37,7 +43,6 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		news: &mut watch::Receiver<u64>,
 	) -> Result<bool> {
 		loop {
-			// A previous Worker may have left a turn whose end nobody acted on.
 			if !acp::settle(outside, &*self.repository, auth).await? {
 				return Ok(false);
 			}
@@ -48,10 +53,10 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			let sent = timings::model(self.run_job(outside, turn, news)).await;
 			acp::returned(outside, &*self.repository, auth, operation, sent.is_ok()).await?;
 			match sent {
-				// A cancelled inference has not spent a step. Recheck the lease
-				// and Task before reopening even when the quantum was one step.
-				Ok(true) if !*self.drain.borrow() => continue,
-				Ok(_) => return acp::settle(outside, &*self.repository, auth).await,
+				Ok(JobOutcome::CancelledForNotice) if !*self.drain.borrow() => continue,
+				Ok(JobOutcome::Completed | JobOutcome::CancelledForNotice) => {
+					return acp::settle(outside, &*self.repository, auth).await;
+				}
 				Err(error) => {
 					self.hold(outside, auth, error, None).await?;
 					return Ok(false);
@@ -60,13 +65,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		}
 	}
 
-	/// True if we asked this job to relinquish safe inference for a Notice.
 	async fn run_job(
 		&self,
 		outside: &mut OutsideTx,
 		turn: acp::Turn,
 		news: &mut watch::Receiver<u64>,
-	) -> Result<bool> {
+	) -> Result<JobOutcome> {
 		let auth = turn.authority;
 		let operation = turn.operation;
 		let participant = turn.role == aidash_domain::RunKind::Participant;
@@ -77,7 +81,7 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 		loop {
 			tokio::select! {
 				biased;
-				done = job.wait() => return done.value.map(|()| false),
+				done = job.wait() => return done.value.map(|()| JobOutcome::Completed),
 				signalled = wait_for_news(news), if participant => {
 					let confirmed = self.runtime.safe_to_cancel_turn(auth, operation);
 					let intent = acp::urgent_cancellation(outside, &*self.repository, auth, operation, confirmed, signalled).await;
@@ -85,18 +89,17 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 						Ok(Some(intent)) => intent,
 						Ok(None) => continue,
 						Err(error) => {
-							// A failed recheck cannot justify dropping a potentially writing job.
 							tracing::warn!(%error, %operation, "could not check ACP Run news");
 							continue;
 						}
 					};
 					match self.runtime.cancel_turn(outside, auth, intent).await {
-						Ok(true) => return job.join().await.value.map(|()| true),
+						Ok(true) => return job.join().await.value.map(|()| JobOutcome::CancelledForNotice),
 						Ok(false) => {}
 						Err(error) => tracing::warn!(%error, %operation, "could not request graceful cancellation"),
 					}
 					job.abort_and_join().await;
-					return Ok(true);
+					return Ok(JobOutcome::CancelledForNotice);
 				}
 			}
 		}

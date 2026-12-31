@@ -92,8 +92,6 @@ pub enum Approval {
 }
 
 impl TaskState {
-	/// Called under the same Task lock as delivery. Even an equal database timestamp
-	/// cannot hide the fact that an existing reservation preceded this Notice.
 	pub(crate) fn cancel_unsent_operations(
 		&mut self,
 		recipients: &std::collections::BTreeSet<aidash_domain::RunId>,

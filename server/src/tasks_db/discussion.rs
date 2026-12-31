@@ -90,7 +90,6 @@ pub(super) async fn load(
 	let mut notices = task_rows!(RunNotices, field_task_id, tx, ws, only);
 	notices.sort_unstable_by_key(|r| (r.task_seq, r.created_at, r.id));
 	for row in notices {
-		// A system warning without an original Message has only its audit row after expiry.
 		let expired = row.payload.as_object().is_some_and(|p| p.is_empty());
 		if expired && row.message_id.is_none() {
 			continue;
@@ -109,8 +108,6 @@ pub(super) async fn load(
 				.filter(|m| m.id.get() == id)
 				.ok_or_else(inconsistent)?;
 			if expired {
-				// Keep the original link and outcome in Task views without repopulating
-				// diagnostic text. A legacy mention need not have an explicit recipient.
 				from_value(serde_json::json!({
 					"kind": row.kind,
 					"message_id": message.id,
@@ -123,7 +120,6 @@ pub(super) async fn load(
 					.ok_or_else(inconsistent)?
 			}
 		} else {
-			// Includes the original format, whose mentions did not carry explicit recipients.
 			from_value(row.payload)?
 		};
 		let notice = Notice {
@@ -176,8 +172,6 @@ pub(super) async fn load(
 
 fn notice_row(inbox: &RunInbox, notice: &Notice) -> Result<RunNotices> {
 	let mut payload = to_value(&notice.kind)?;
-	// Reconstruct excerpts from the authorized Message. Old addressed-only-by-text
-	// deliveries must remain readable even after their first post-upgrade update.
 	let message_id = notice.kind.message_id().map(Into::into);
 	if message_id.is_some() && notice.task_seq > 0 {
 		payload
@@ -222,7 +216,6 @@ async fn save_notices(tx: &mut Tx, old: Option<&TaskState>, s: &TaskState) -> Re
 			match known.get(&notice.id) {
 				None => notice_row(inbox, notice)?.add(tx).await?,
 				Some(original) if **original != *notice => {
-					// Only delivery metadata changes. Preserve legacy diagnostic payloads.
 					RunNotices::objects()
 						.filter(RunNotices::field_workspace_id().eq(inbox.workspace_id.get()))
 						.filter(RunNotices::field_id().eq(notice.id.get()))

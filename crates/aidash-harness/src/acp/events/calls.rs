@@ -207,8 +207,6 @@ pub(super) fn take_in(
 	let has_texts = content.input.is_some() || content.diff.is_some() || content.output.is_some();
 	// Most updates only bring more output. It goes to the call.
 	let is_shown = is_named || has_facts || (has_texts && index.is_none());
-	// Even an unnamed or invisible call can be writing. Without a usable ID
-	// no later update can establish that it is safe to cancel this turn.
 	if index.is_none() && (!id.is_empty() || !is_over) {
 		remember(calls, unknown);
 	}
@@ -224,7 +222,6 @@ pub(super) fn take_in(
 }
 
 fn remember(calls: &mut Vec<OpenCall>, call: OpenCall) {
-	// Bound completed history only. Never forget proof of a running tool.
 	if calls.len() >= MOST_CALLS
 		&& let Some(oldest) = calls.iter().position(OpenCall::is_over)
 	{

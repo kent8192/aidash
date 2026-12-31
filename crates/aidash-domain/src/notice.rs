@@ -1,4 +1,3 @@
-//! Durable Run delivery. Shared events live on the Task and are projected at read time (ADR 0294).
 use crate::ids::{GoalRevision, MessageId, NoticeId, RunId, TaskId, WorkspaceId};
 use crate::message::{Author, BoardEntryKind, Message};
 use crate::text::text_enum;
@@ -117,7 +116,6 @@ pub struct RunInbox {
 	pub unread: Vec<Notice>,
 	#[serde(default)]
 	pub presented: Vec<Notice>,
-	/// Kept for historical Board positions.
 	pub board_seen: Option<(DateTime<Utc>, MessageId)>,
 	#[serde(default)]
 	pub joined_at_task_seq: u64,
@@ -136,7 +134,6 @@ pub struct RunInbox {
 	pub last_peer_interruption_at: Option<DateTime<Utc>>,
 	#[serde(default)]
 	pub inference_completed_since_interruption: bool,
-	/// Shared events have no individual row on which to record cancellation.
 	#[serde(default)]
 	pub interruptions: BTreeMap<NoticeId, DateTime<Utc>>,
 }

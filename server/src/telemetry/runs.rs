@@ -67,8 +67,6 @@ impl Counted {
 		let mut counted = Self::default();
 		for task in state.tasks.values() {
 			let prior = before.tasks.get(&task.task.id);
-			// The cancellation and the later presentation both mention the interruption.
-			// Only the first commit changes the durable Inbox.
 			for (run, inbox) in &task.inboxes {
 				let was = prior.and_then(|t| t.inboxes.get(run));
 				counted.interruptions += inbox
@@ -196,7 +194,6 @@ impl Counted {
 	}
 }
 
-/// Older surveys combine every wait into one phase. They cannot report a Peer Wait count.
 pub(crate) trait Census {
 	fn counts(&self) -> (&RunCensus, Option<u64>);
 }

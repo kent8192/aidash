@@ -1,5 +1,3 @@
-//! Observe SUB / UNSUB / PUB on a real async-nats socket. The test controls
-//! deliveries and disconnects, without a routing implementation in the fixture.
 use std::{fs, sync::Arc};
 use tokio::{
 	io::{AsyncBufReadExt, AsyncWriteExt, BufReader},

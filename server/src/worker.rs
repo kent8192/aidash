@@ -1,4 +1,3 @@
-//! A Pod discovers committed work once for all Slots. Only acquisition grants authority.
 use crate::{
 	Store, database,
 	store::demand::{Candidate, CandidateTarget, Cursor},
@@ -267,7 +266,6 @@ async fn listen(
 			event = events.recv() => event,
 		};
 		let Some(event) = event else {
-			// The PostgreSQL timer remains authoritative if the driver closes.
 			let _ = drain.wait_for(|stop| *stop).await;
 			break;
 		};
@@ -288,8 +286,6 @@ async fn listen(
 	Ok(())
 }
 
-/// Pick the least recently served Tenant, then its Workspace and Task. Break ties by age.
-/// Each grant updates all three clocks, including when a single Tenant uses spare capacity.
 #[derive(Default)]
 struct FairShare {
 	sequence: u64,
@@ -344,8 +340,6 @@ impl FairShare {
 				queue.swap_remove(index);
 			}
 		}
-		// Prefer a Task that still has eligible Runs. When the last Slot has
-		// just filled, relay even if concurrent commits escaped this snapshot.
 		let relay = if selected.len() == free && free != 0 {
 			queue
 				.first()

@@ -121,9 +121,6 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 				Ok(request) => request,
 			};
 
-			// Provider IO and the authoritative recheck each need their own OutsideTx.
-			// Join the provider on cancellation too, so a receipt that raced the
-			// cancellation is accounted for even though its output is discarded.
 			let (cancel, cancelled) = tokio::sync::oneshot::channel();
 			let mut inference = spawn_isolated_root(outside, move |child| {
 				Box::pin(async move {
@@ -171,8 +168,6 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					move |state, now| {
 						let rejected = matches!(usage, UsageOutcome::Rejected { .. });
 						dispatch::settle(state, id, usage, now)?;
-						// A stale response has paid its own bill. Returning the fencing
-						// error inside Ok commits that receipt without accepting work.
 						if let Err(error) = state.admit(auth, now) {
 							return Ok(Err(error));
 						}
@@ -186,16 +181,12 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 								Ok(Ok(None))
 							}
 							Err(error) => {
-								// Nothing answers a lost call later, so the Run asks again
-								// while this attempt stays open for a late receipt.
 								Progress::retry(state, auth, id)?;
 								let is_paid =
 									state.reservations.get(&id).is_some_and(|reservation| {
 										reservation.state == ReservationState::Completed
 									});
 								if is_paid || error.input_rejection().is_some() {
-									// The same conversation would be refused again, or
-									// paid for again without an answer.
 									state.leave(auth, Leave::Failed, now)?;
 								} else if !state.wait_model_unbound(auth, now)? {
 									let delay = passes_in(error, now).unwrap_or(RETRY);

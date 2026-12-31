@@ -64,8 +64,6 @@ pub async fn observe(
 						state.record_activity(auth.task_id, auth.run_id, row)?;
 					}
 					Some(Taken::Tool(step)) => {
-						// Coordination tools record their own progress. Replayed calls,
-						// session usage updates and Peer Wait itself are not new work.
 						progressed |= !open.calls.iter().any(|call| call.reports_ours(&step));
 						state.record_tool_step(auth.task_id, auth.run_id, *step)?;
 					}

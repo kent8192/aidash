@@ -43,7 +43,6 @@ struct Context {
 	#[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
 	harness: Option<Value>,
 	board_seen: Option<(Time, MessageId)>,
-	/// Initial position backfilled from a pre-0294 Board bookmark.
 	#[serde(skip_serializing)]
 	board_cursor: u64,
 	inbox: Option<Position>,
@@ -58,7 +57,6 @@ struct Context {
 	past_claims: Vec<WorkClaim>,
 }
 
-/// Individual deliveries are normalized in run_notices. Never duplicate their content here.
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Position {
 	joined_at_task_seq: u64,
@@ -157,7 +155,6 @@ impl Context {
 	}
 }
 
-/// The execution and authority fields, without deserializing the private harness state.
 pub(crate) fn run_from_row(row: &TaskRuns) -> Result<TaskRun> {
 	Ok(TaskRun {
 		id: row.id.into(),
@@ -168,7 +165,6 @@ pub(crate) fn run_from_row(row: &TaskRuns) -> Result<TaskRun> {
 		agent_version: row.agent_version.clone(),
 		is_task_local_specialist: row.is_task_local_specialist,
 		phase: row.phase.parse()?,
-		// A resumed Run keeps the word in its row until it goes on. It no longer waits.
 		wait_reason: row
 			.wait_reason
 			.as_deref()

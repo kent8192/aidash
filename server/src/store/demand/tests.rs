@@ -378,8 +378,6 @@ async fn worker_demand_and_actionable_do_not_block_on_a_locked_tenant() {
 	rival.rollback().await.unwrap();
 }
 
-/// Compare scheduling keys with the domain decision, including a Task whose
-/// active lease would otherwise hide released waits from discovery.
 #[tokio::test]
 async fn scoped_waits_share_one_deadline_and_are_counted_once_when_due() {
 	use super::{CandidateTarget, Cursor};

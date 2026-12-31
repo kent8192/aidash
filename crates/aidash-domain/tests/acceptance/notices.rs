@@ -1,4 +1,3 @@
-//! Enforcement and delivery at safe boundaries (ADRs 0290 and 0294).
 use crate::fixtures::*;
 use aidash_domain::ids::GoalRevision;
 use aidash_domain::message::{BoardEntryKind, Message, NewMessage};
@@ -6,8 +5,6 @@ use aidash_domain::notice::{Delivery, Interrupt, Notice, NoticeKind, RunInbox};
 use aidash_domain::task::Actor;
 use serde_json::json;
 
-/// Deliver a mention and a stop during one tool call. The recorded result stays as it was, the
-/// mention comes at the next safe boundary, and the stop applies without one.
 #[test]
 fn notice_immediate_stop_vs_turn_boundary_mention_tool_result_separation() {
 	let task = task();

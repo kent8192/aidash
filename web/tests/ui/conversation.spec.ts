@@ -138,7 +138,6 @@ test("the keyboard and the mouse both pick whom a message is for", async ({
   await page.getByRole("button", { name: "Mention with @" }).click();
   await expect(box(page)).toHaveValue("Hello @");
   await expect(box(page)).toBeFocused();
-  // Arrow keys wrap without offering retired Runs.
   await expect(option(/^@Reader 2/)).toHaveCount(0);
   await expect(option(/^@Reader 1/)).toHaveAttribute("aria-selected", "true");
   await box(page).press("ArrowUp");

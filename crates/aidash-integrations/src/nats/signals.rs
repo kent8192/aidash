@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-/// Leave room above the largest identifier-only JSON while bounding decode work.
 pub const MAX_SIGNAL_BYTES: usize = 512;
 pub const WORK_QUEUE_GROUP: &str = "workers";
 

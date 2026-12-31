@@ -1,7 +1,3 @@
-//! What waits for a Worker, over all Workspaces.
-//!
-//! Discovery reads without writer locks. Acquisition rechecks eligibility
-//! under the Task lock. Only scheduling facts leave the System scope.
 use super::*;
 use crate::database::scope::SystemScan;
 use aidash_application::{coordination::RunCensus, ports::WorkerScan};
@@ -131,7 +127,6 @@ impl Store {
 			.collect())
 	}
 
-	/// Count only Tasks with live Runs. Alert evaluation needs their current tracker and attempts.
 	pub(crate) async fn census(&self, outside: &mut OutsideTx) -> app::Result<(RunCensus, u64)> {
 		let scope = DatabaseScope::System(SystemScan::ReadyRuns);
 		let tasks = self

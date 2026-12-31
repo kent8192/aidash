@@ -1,4 +1,3 @@
-//! Stage rows under their business locks. Only number those rows at publication (ADR 0220).
 use super::*;
 use crate::database::lock_order::{LockKey, LockResource, try_advisory_xact};
 use reinhardt::{
@@ -7,7 +6,6 @@ use reinhardt::{
 	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
 
-// This key is shared by every version and every Workspace in the database.
 const KEY: i64 = 71_003_204;
 
 pub(super) async fn try_lock(tx: &mut Tx) -> Result<()> {

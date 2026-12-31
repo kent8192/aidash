@@ -1,5 +1,3 @@
-//! Relational projection of all Tasks or a single locked Task. Only changed
-//! rows are written. The app's order on reload must not depend on heap order.
 use crate::{Error, Result, models::*};
 use aidash_application::coordination::{TaskState, WorkspaceState};
 use aidash_domain::{
@@ -11,7 +9,6 @@ use reinhardt::db::orm::{AtomicTransaction, Model};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-// Push the Task predicate into every relation, including the read of the parent itself.
 macro_rules! task_rows {
 	($model:ident, $field:ident, $tx:expr, $ws:expr, $only:expr) => {{
 		let mut rows = $model::objects().filter($model::field_workspace_id().eq($ws));

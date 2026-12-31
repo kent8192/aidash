@@ -423,7 +423,6 @@ async fn deliveries(
 		let rank = (samples.len() * percent).div_ceil(100);
 		samples.get(rank.checked_sub(1)?).copied()
 	};
-	// On turn completion ACP moves this count from the open turn to its activity.
 	let finished = RunActivities::objects()
 		.filter(RunActivities::field_workspace_id().eq(ws.get()))
 		.filter(

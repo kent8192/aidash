@@ -1,5 +1,3 @@
-//! Simulate the provider and exercise admission, delivery, tool batches and
-//! settlement through Worker, including a reply concurrent with retirement.
 use super::*;
 use aidash_application::task_group::spawn_isolated_root;
 use aidash_domain::{
@@ -108,7 +106,6 @@ async fn peer_shield_allows_a_ninety_second_call_but_never_delays_an_approved_go
 		);
 		let began = tokio::time::Instant::now();
 		for tick in 1..=9 {
-			// Keep both the repository clock and the Worker heartbeat moving.
 			fx.repo.set_time(start + Span::seconds(1 + tick * 10));
 			tokio::time::sleep(Duration::from_secs(10)).await;
 			if tick % 3 != 0 {

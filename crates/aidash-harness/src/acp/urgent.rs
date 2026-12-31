@@ -1,5 +1,3 @@
-//! A committed cancellation intent fences new calls. A wakeup alone proves neither
-//! that the Run still has authority nor that interrupting this turn is safe.
 use super::*;
 use aidash_domain::NoticePriority;
 
@@ -18,7 +16,6 @@ impl Open {
 			&& self.parting.is_none()
 	}
 
-	/// Count each Notice once regardless of repeated wakeups or fallback reads.
 	fn defer(
 		&mut self,
 		state: &mut WorkspaceState,
@@ -39,8 +36,6 @@ impl Open {
 		Ok(())
 	}
 
-	/// Delay until the next safe boundary. The presentation activity independently
-	/// measures time until the content itself is saved (possibly on a later turn).
 	pub(super) fn record_deferral_latency(&mut self, now: DateTime<Utc>) {
 		if let Some(since) = self.deferred_since.take() {
 			let delay = (now - since).num_milliseconds().max(0);

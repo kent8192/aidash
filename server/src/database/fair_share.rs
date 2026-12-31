@@ -59,7 +59,6 @@ struct Operation {
 	pool: Arc<FairShare>,
 	owner: Option<Owner>,
 	admitted: OnceCell<()>,
-	// Updated under the pool state lock so Tenant counts and usage move together.
 	borrows: AtomicUsize,
 }
 
@@ -278,7 +277,6 @@ impl FairShare {
 	}
 
 	/// A child of a live owner cannot wait for its parent's connection.
-	/// It consumes a real slot even when it shares the parent's Tenant share.
 	pub(super) fn continuation(self: &Arc<Self>) -> Result<Permit, Error> {
 		let operation = self.current_operation(None);
 		let owner = operation.as_ref().and_then(|op| op.owner);

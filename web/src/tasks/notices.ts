@@ -26,7 +26,6 @@ export const isNotice = (value: unknown): value is TaskNoticeItem =>
   (value.presented_at === null || timestamp(value.presented_at)) &&
   (value.interrupted_at == null || timestamp(value.interrupted_at));
 
-/** Older activity rows only identify the Notice and Message. */
 export type NoticeRecord = Omit<TaskNoticeItem, "priority"> & {
   priority: NoticePriority | null;
 };
@@ -101,7 +100,6 @@ const delivered = (row: RunActivityItem, old?: NoticeRecord): NoticeRecord => {
   };
 };
 
-/** Both views use the same history even while activity arrives ahead of a refresh. */
 export const noticesOf = ({
   task,
   notices,

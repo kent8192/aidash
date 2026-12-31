@@ -183,7 +183,6 @@ export const ConversationView = ({
   const scroller = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const messages = query.data;
-  // A direct link may name a Message on an older page or outside the Board.
   const [target, setTarget] = useState<string>();
   const jumped = useRef<string | undefined>(undefined);
   if (messageId !== target) {

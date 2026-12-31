@@ -44,7 +44,6 @@ export const bodyParts = (
   nameOf: (id: string) => string | null,
   body = message.body,
 ): BodyPart[] => {
-  // Only legacy posts used IDs in their text to display names.
   if (
     message.recipient_run_ids !== undefined ||
     message.task_seq !== undefined ||

@@ -1,4 +1,3 @@
-//! Public Task facts only. Do not serialize an Agent definition, Run context or storage key.
 use super::*;
 use aidash_domain::{
 	RunPhase, RunWaitDetail, WaitReason,

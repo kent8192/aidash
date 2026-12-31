@@ -1,5 +1,3 @@
-//! The texts of a step are kept for some time after its Task has ended (ADR 0291). The step itself
-//! stays with the Task, as does each delivery outcome after its diagnostics expire (ADR 0294).
 use super::*;
 use crate::database::scope::SystemScan;
 use aidash_domain::run_activity::RunActivityDetail;

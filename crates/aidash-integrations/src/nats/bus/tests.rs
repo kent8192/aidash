@@ -223,7 +223,6 @@ async fn full_worker_leaves_before_relay_keeps_active_listeners_and_rechecks_on_
 		bus.set_free_slots(1);
 		let work_sid = peer.subscription(&queue).await;
 		assert_eq!(events.recv().await, Some(WakeEvent::RecheckPostgres));
-		// The Slot returns before the driver can poll the relay request.
 		bus.set_free_slots(0);
 		bus.relay_remaining_work(work());
 		bus.set_free_slots(1);
@@ -362,7 +361,6 @@ async fn rotation_opens_a_verified_connection_and_refreshes_demand_without_an_ou
 	.await
 	.unwrap();
 
-	// Jump to the maximum lifetime while the original TLS peer is still alive.
 	tokio::time::pause();
 	advance(Duration::from_secs(55 * 60)).await;
 	tokio::time::resume();

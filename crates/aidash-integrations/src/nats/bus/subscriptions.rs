@@ -3,7 +3,6 @@ use async_nats::{Client, Message, Subscriber};
 use futures_util::stream::{AbortHandle, Abortable, SelectAll, StreamExt};
 use std::collections::HashMap;
 
-/// Run and enforcement listeners have a different lifetime from queue membership.
 #[derive(Default)]
 pub(super) struct Subscriptions {
 	listeners: SelectAll<Abortable<Subscriber>>,

@@ -46,7 +46,6 @@ enum Act {
 	See(Vec<Value>),
 	/// One request of the model through the gateway.
 	Ask(UsageOutcome),
-	/// Keep the model request open while the Worker processes a Run-news wakeup.
 	Inference(watch::Sender<u64>),
 	End(Value),
 }

@@ -1,4 +1,3 @@
-//! Exercise committed wakeups, missed signals and zero-Worker activation at the wire boundaries.
 use super::{CandidateTarget, Cursor};
 use crate::{
 	Store,
@@ -149,8 +148,6 @@ async fn visitor(
 	.await
 }
 
-// A real Worker owns the cancellation decision. These two adapters hold inference
-// open until cancellation or until the test supplies the final answer.
 struct Inference {
 	prompt: String,
 	finish: oneshot::Sender<()>,
@@ -308,7 +305,6 @@ fn check_attempts(
 	)));
 	let count = |payment| rows.values().filter(|r| r.payment == payment).count();
 	if external {
-		// The turn is a separate reservation. Only its gateway request costs seven nanocredits.
 		assert_eq!(count(Payment::PerRequest), started);
 		assert_eq!(count(Payment::Metered), started);
 		assert_eq!(rows.len(), 2 * started);
@@ -382,7 +378,6 @@ async fn interrupt(external: bool) {
 		if delivery == Delivery::Outage {
 			broker.container.stop().await.unwrap();
 		}
-		// Omitting the post-commit publisher loses just this hint on an otherwise healthy bus.
 		store.signals = if delivery == Delivery::Missed {
 			None
 		} else {
@@ -520,7 +515,6 @@ async fn active_acp_gateway_resumes_once_and_charges_each_receipt_once() {
 	interrupt(true).await;
 }
 
-// Answer only when every acquired Run is in inference, as in the large burst.
 struct Questions(tokio::sync::Barrier);
 
 #[async_trait]

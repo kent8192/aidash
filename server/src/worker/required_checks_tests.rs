@@ -1,4 +1,3 @@
-//! ADR 0294, required checks 2 through 7. Each scenario owns a migrated PostgreSQL clone.
 use super::*;
 use crate::{
 	database::test_root,
@@ -104,7 +103,6 @@ fn wait(
 	Ok(w.deadline_at)
 }
 
-// Decode the KEDA schema independently of the server's private protobuf types.
 #[derive(Clone, Proto)]
 struct ActiveResponse {
 	#[prost(bool, tag = "1")]
@@ -297,7 +295,6 @@ async fn zero_workers_receive_each_deadline_including_a_lost_move() {
 		.await;
 		let mut scaler = Scaler::start(&db, None).await;
 		let mut stream = scaler.rpc("StreamIsActive").await;
-		// A valid lease already counts toward capacity. Recovery must push again at expiry.
 		assert_eq!(
 			read::<ActiveResponse>(&mut stream).await.result,
 			matches!(kind, Deadline::Lease)
@@ -368,7 +365,6 @@ async fn bus(
 	(bus, rx)
 }
 
-// Hold real Worker calls at an upstream socket. The test decides when to drop each connection.
 async fn provider(db: &Store, ws: WorkspaceId) -> (TcpListener, AgentRef, KeylessAccess) {
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -527,7 +523,6 @@ async fn one_commit_relays_the_last_slot_to_five_free_slots() {
 	assert_eq!(hint.task_id, id.get());
 	assert_eq!((first.free_slots(), second.free_slots()), (1, 5));
 	assert_eq!(occupied.num_permits(), 4);
-	// Gate each coordinator on its real queue delivery, excluding startup and timer scans.
 	let run = |runtime, routes, hint| {
 		let (tx, rx) = mpsc::channel(1);
 		tx.try_send(Some(hint)).unwrap();
@@ -736,7 +731,6 @@ async fn both_event_streams_resume_an_older_commit_after_disconnect() {
 					let msg = question(late, "late message", NoticePriority::High);
 					staged.send((msg.id, at)).unwrap();
 					commit.await.unwrap();
-					// Assign task_seq against the now committed A, retaining B's earlier event time.
 					let (mut before, _) = crate::store::load(tx, ws).await?;
 					before.tasks.clear();
 					let metadata = tasks_db::load(tx, &mut before, Some(task)).await?;
@@ -1583,7 +1577,6 @@ impl crate::store::WorkspaceLimits for SlotSource {
 	}
 }
 
-// Sever only this clone's client sockets. PostgreSQL and other tests keep their own connections.
 async fn interruptible_pool(
 	url: &str,
 	tasks: &mut JoinSet<()>,
@@ -1936,8 +1929,6 @@ async fn maintenance_from_0008_and_rolling_workers_preserve_inbox_and_bill() {
 			.len(),
 		1
 	);
-	// While the database actually has the 0008 schema, write the old bookmark and
-	// individual payloads. No new Inbox, retry column or explicit recipient exists.
 	let bill = test_root(async |outside| {
 		db.workspace_tx(outside, ws, async |tx| {
 			for row in contexts {
@@ -2153,8 +2144,6 @@ async fn revocation_fences_an_open_gateway_and_racing_writers_but_keeps_receipts
 	let (publisher, _changes) = bus(&broker, &mut services, SignalRole::Server, 0).await;
 	let (_gateway, events) = bus(&broker, &mut services, SignalRole::Egress, 0).await;
 	db.signals = Some(Arc::new(tasks_db::signals::Publisher(publisher)));
-	// Keep this remote gateway's periodic authority unchanged. Only the real NATS
-	// enforcement route can close the tunnel, not local Store revocation or a poll.
 	let scopes = Arc::new(MemoryScopes::new(
 		token.expose_secret().to_owned(),
 		settings,

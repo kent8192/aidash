@@ -1,5 +1,3 @@
-//! ADR 0294 checks 8–14. Each Task lives in its own migrated PostgreSQL database.
-//! Only the model and the Runner's job supervisor are scripted.
 use super::*;
 use crate::{
 	api_schema::conformance::{answers, conforms},
@@ -74,7 +72,6 @@ struct Team {
 }
 
 impl Team {
-	/// Internal Participants first, then one per harness in the supplied order.
 	async fn start(internal: u16, external: &[Harness]) -> Self {
 		let (db, mut store, _, _) = workspace().await;
 		let people = People::start().await;
@@ -411,8 +408,6 @@ async fn all_1024_participants_can_ask_without_blocking_retirement() {
 	assert!(team.rows().await.is_empty());
 }
 
-/// Hold the actual inference future until the test supplies a response. Cancellation
-/// closes the reply channel, independently of what the next prompt says.
 struct Inference {
 	context: String,
 	reply: oneshot::Sender<ModelResponse>,
@@ -646,8 +641,6 @@ async fn event_eleven_before_ten_survives_worker_handover() {
 	let original = first.next().await;
 	let (ten, eleven, b) = team
 		.change(|s, now| {
-			// Nine earlier excerpts fit alongside the urgent one. The tenth cannot
-			// fit until the next turn, even though it precedes the interruption.
 			for n in 1..10 {
 				s.post_run(
 					sender,
@@ -698,7 +691,6 @@ async fn event_eleven_before_ten_survives_worker_handover() {
 	let mut slot = Slot::take(&team, run);
 	let resumed = slot.next().await;
 	assert!(resumed.context.contains("未読"));
-	// The original history is replayed once, without a second delivery.
 	assert_eq!(resumed.context.matches("Index replaced").count(), 1);
 	team.change(|s, now| {
 		let auth = s.task(task)?.run(run)?.authority();
@@ -757,7 +749,6 @@ async fn ninety_second_inference_survives_alternating_peers_but_not_an_approved_
 				WorkRefusal::Message(MessageRefusal::UrgentRequiresReason)
 			);
 			s.post_run(a, urgent("Wrong source", run), now)?;
-			// This other recipient has no shield, so only the sender's window applies.
 			s.post_run(a, urgent("Second request", b.run_id), now)?;
 			let excess = &s.task(task)?.inboxes[&b.run_id].unread[0];
 			assert_eq!(
@@ -869,8 +860,6 @@ async fn ninety_second_inference_survives_alternating_peers_but_not_an_approved_
 	.await;
 }
 
-/// The Runner acknowledges cancellation before reporting completion. The Worker
-/// must wait for the supervisor's report and archive, even after that acknowledgement.
 struct FakeRunner {
 	jobs: mpsc::UnboundedReceiver<JobRequest>,
 	cancels: mpsc::UnboundedReceiver<Uuid>,
@@ -1078,8 +1067,6 @@ async fn local_write_defers_urgent_ids_until_explicit_read_on_a_spent_turn() {
 		.await
 	};
 	assert_eq!(remaining().await, 8192);
-	// Board summaries contain IDs, so their size is stable across timestamps.
-	// Eight 883-byte summaries and three 376-byte summaries spend exactly 8 KiB.
 	for (kind, batches, entries) in [
 		(BoardEntryKind::Question, 8, 8),
 		(BoardEntryKind::Finding, 3, 3),
@@ -1399,8 +1386,6 @@ async fn peer_wait_releases_all_claims_in_arrival_order_and_suppresses_overdue()
 		suspend(s, holder, wait(vec![from(working)], 900), since)
 	})
 	.await;
-	// The adapter timestamps phase transitions at commit. Age that clock as well
-	// so a five-minute alert would really fire if the exemption were removed.
 	test_root(async |outside| {
 		team.store
 			.workspace_tx(outside, team.ws, async |tx| {

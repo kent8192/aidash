@@ -1,4 +1,3 @@
-//! KEDA External Push Scaler. One deadline timer and one PostgreSQL sample serve all streams.
 mod grpc;
 
 use crate::{Result, Store, database};
@@ -30,7 +29,6 @@ impl Demand {
 
 	async fn sample(&self, store: &Store, outside: &mut OutsideTx) -> Instant {
 		let safety = Instant::now() + SAFETY;
-		// Read the deadline first. If it passes between reads, demand already includes it.
 		let next = store.earliest_deadline(outside).await;
 		let due = match next {
 			Ok(due) => due,

@@ -1,4 +1,3 @@
-//! An HTTP/2 client exercises the wire format and the timer with no Worker or broker.
 use super::*;
 use crate::{database::test_root, testing::workspace};
 use aidash_application::{ports::WorkspaceRepository, workspace_files::NewUpload};

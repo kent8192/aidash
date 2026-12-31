@@ -26,7 +26,6 @@ use tokio::{sync::watch, time::Instant};
 mod external;
 mod inference;
 
-/// A wakeup carries no content or authority. A closed receiver falls back to polling.
 async fn wait_for_news(news: &mut watch::Receiver<u64>) -> bool {
 	match tokio::time::timeout(Duration::from_secs(1), news.changed()).await {
 		Ok(Ok(())) => true,
@@ -222,7 +221,6 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 					return Ok(None);
 				}
 				state.task(task_id)?;
-				// In-memory repositories may supply a complete Workspace.
 				if state.tasks.len() == 1 {
 					return state.acquire_next(&self.settings.worker_id, self.lease, now);
 				}
@@ -337,8 +335,6 @@ impl<R: WorkspaceRepository + 'static> Worker<R> {
 			)
 		});
 		let mut listening = true;
-		// A missed enforcement signal must also stop a long-running tool or
-		// an ACP job that cannot be interrupted for ordinary Run news.
 		let period = (self.settings.lease / 3).min(Duration::from_secs(3));
 		let mut tick = tokio::time::interval_at(Instant::now() + period, period);
 		tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

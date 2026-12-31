@@ -1,5 +1,3 @@
-//! Resume committed Workspace and Task events in publication order (ADR 0220, ADR 0294).
-//! Mutable Task rows carry no new cursor. Recheck the session and access on every poll.
 use super::*;
 use crate::{
 	models::{Messages, RunActivities, TaskRuns, TaskStateEvents},
@@ -328,8 +326,6 @@ impl Reader {
 			transition |= name == "state";
 			let _ = writeln!(text, "id: s.{seq}\nevent: {name}\ndata: {data}\n");
 		}
-		// Full pages of committed events have no snapshot. Keep the last rows until
-		// the next snapshot can distinguish a withdrawal from a delayed refresh.
 		if news.state.is_none() && news.rows.is_empty() {
 			return text;
 		}
