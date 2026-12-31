@@ -81,3 +81,60 @@ async fn a_key_that_a_provider_refuses_is_not_sent_again(
 	.await;
 	worker.pool.close().await;
 }
+
+/// Every model call asks this right before it leaves, also while others change the Tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_call_is_checked_without_waiting_for_the_tenant() {
+	use aidash_application::ports::WorkspaceRepository;
+	use aidash_domain::budgets::{NewReservation, Purpose};
+	let (_database, store, ws, person) = workspace().await;
+	let attempt = AttemptId::from(Uuid::new_v4());
+	let route = InferenceRoute {
+		model: "Local".into(),
+		connection_id: None,
+	};
+	let (context, endpoint) = test_root(async |outside| {
+		let auth = crate::testing::running(&store, outside, ws, person).await;
+		let (tenant, model) = store
+			.transact(outside, ws, |state, now| {
+				let new = NewReservation {
+					attempt_id: attempt,
+					tenant_id: state.tenant.id,
+					authority: auth,
+					purpose: Purpose::Participant,
+					request_digest: aidash_domain::registry::digest(&serde_json::json!({})),
+					payment: route.payment(),
+				};
+				state.reserve_inference(new, route.clone(), now)?;
+				let run = state.admit(auth, now)?;
+				Ok((state.tenant.id, model(state, run)?.definition.clone()))
+			})
+			.await
+			.unwrap();
+		let context = aidash_integrations::inference::run_context(
+			tenant,
+			auth,
+			attempt,
+			None,
+			Default::default(),
+			&model.model_id,
+		)
+		.unwrap();
+		(context, model.endpoint)
+	})
+	.await;
+	let policy = AccessPolicy {
+		store: store.clone(),
+		route,
+		keyless: KeylessAccess::permitting(PermittedOrigins::parse([&endpoint]).unwrap()),
+	};
+	let rival = crate::testing::rival(&store, ws).await;
+	test_root(async |outside| {
+		let checked = policy.check(outside, &context, &endpoint, &Source::Keyless);
+		tokio::time::timeout(crate::testing::PATIENCE, checked).await
+	})
+	.await
+	.expect("waited for the lock of the Tenant")
+	.unwrap();
+	rival.rollback().await.unwrap();
+}

@@ -19,8 +19,8 @@ use aidash_domain::{
 use aidash_server::{
 	Store,
 	database::{self, scope::DatabaseScope},
-	lock_tenant,
 	models::{CredentialStoreResources, TenantConnections},
+	store::clock,
 };
 use async_trait::async_trait;
 use reinhardt::db::orm::Model;
@@ -90,12 +90,13 @@ impl Repository for Connections {
 		let store = self.0.clone();
 		query(async move {
 			database::run_root(async |outside| {
-				store
-					.transact(outside, auth.workspace_id, |state, now| {
-						state.admit(auth, now)?;
-						Ok(())
-					})
-					.await
+				WorkspaceRepository::read_workspace(
+					&store,
+					outside,
+					auth.workspace_id,
+					|state, now| state.admit(auth, now).map(drop),
+				)
+				.await
 			})
 			.await
 		})
@@ -108,7 +109,9 @@ impl Repository for Connections {
 				let (row, stored) = store
 					.pool
 					.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), async |tx| {
-						let now = lock_tenant(tx, tenant).await?;
+						// A key that is replaced between the two rows gives its new version with the
+						// old fingerprint, which only labels it. A revoked one has no version left.
+						let now = clock(tx).await?;
 						let row = TenantConnections::objects()
 							.filter(TenantConnections::field_tenant_id().eq(tenant.get()))
 							.filter(TenantConnections::field_id().eq(id))

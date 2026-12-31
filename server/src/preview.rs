@@ -166,7 +166,7 @@ pub(crate) async fn handle(
 			let mut found = None;
 			for workspace in store.open_workspaces(outside, by.person).await? {
 				if store
-					.transact(outside, workspace, |state, now| {
+					.read_workspace(outside, workspace, |state, now| {
 						state.access(by.person)?;
 						Ok(live::by_id(state, id, now)?.is_some())
 					})

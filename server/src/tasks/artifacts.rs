@@ -161,7 +161,7 @@ pub(crate) async fn publish(
 		Ok(saved.cloned())
 	};
 	if let Some(artifact) = store
-		.transact(outside, ws, |state, now| previous(state, now))
+		.read_workspace(outside, ws, |state, now| previous(state, now))
 		.await?
 	{
 		return Ok(artifact);

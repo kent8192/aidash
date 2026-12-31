@@ -286,7 +286,7 @@ pub(super) async fn complete(
 		let is_signed_out = SIGNED_OUT.contains(&reason.as_str());
 		if is_signed_out || reason == "api_key_rejected" {
 			let turn = store
-				.transact(outside, auth.workspace_id, move |state, now| {
+				.read_workspace(outside, auth.workspace_id, move |state, now| {
 					Ok(acp::turn(state, auth, operation, now).ok())
 				})
 				.await?;

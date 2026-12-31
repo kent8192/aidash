@@ -244,9 +244,15 @@ pub(super) async fn begin(
 	let browser = login::cookie(request, "aidash-session")?;
 	// Ask every rule before the first request leaves.
 	let connection = store
-		.in_tenant(outside, tenant, async |tx| {
-			let (mut state, now) = tenants::load(tx, tenant).await?;
-			prepare(&mut state, person, body, ConnectionState::Pending, now)
+		.read_tenant(outside, tenant, |state, now| {
+			let mut trial = state.clone();
+			Ok(prepare(
+				&mut trial,
+				person,
+				body,
+				ConnectionState::Pending,
+				now,
+			)?)
 		})
 		.await?;
 	let destinations: Vec<_> = connection.scope.destinations.iter().cloned().collect();

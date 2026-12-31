@@ -7,7 +7,7 @@ use aidash_application::{
 	coordination::{InferenceRoute, WorkspaceState},
 	model_calls::PlanRetry,
 	plugins::{Caller, PluginRepository},
-	ports::{InferenceProgressSink, ModelProvider, NoProgress, WorkspaceRepository},
+	ports::{InferenceProgressSink, ModelProvider, NoProgress},
 	provider_access::{Access, Context, CredentialAccess, KeylessAccess, ProviderAccess, Source},
 	registry::{Payer, Subscription, TenantModel},
 };
@@ -184,7 +184,7 @@ impl ProviderAccess for AccessPolicy {
 			return Err(denied());
 		}
 		self.store
-			.transact(outside, auth.workspace_id, |state, now| {
+			.read_workspace(outside, auth.workspace_id, |state, now| {
 				let run = state.admit(auth, now)?;
 				let reservation = state.reservations.get(&attempt).ok_or_else(denied)?;
 				if state.tenant.id != context.tenant_id

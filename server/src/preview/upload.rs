@@ -84,7 +84,7 @@ async fn admitted(
 	operation: Uuid,
 ) -> app::Result<PodLease> {
 	store
-		.transact(outside, auth.workspace_id, |state, now| {
+		.read_workspace(outside, auth.workspace_id, |state, now| {
 			let run = state.participant(auth, now)?;
 			if !live::by_id(state, operation, now)?.is_some_and(|(owner, p)| {
 				owner == auth && p.state() == aidash_domain::preview::live::State::Starting

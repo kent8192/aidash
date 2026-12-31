@@ -295,7 +295,7 @@ impl EgressScopes for CallerTask {
 		database::run_root(async |outside| {
 			self.0
 				.store
-				.transact(outside, settings.id.workspace_id, |state, now| {
+				.read_workspace(outside, settings.id.workspace_id, |state, now| {
 					let task = task_of(state, settings.id)?;
 					state.check_egress(settings, task, now)?;
 					if let Some(saved) = state
@@ -507,7 +507,7 @@ impl Meter for ScopedMeter {
 			database::run_root(async move |outside| {
 				meter
 					.store
-					.transact(outside, meter.settings.id.workspace_id, |state, now| {
+					.read_workspace(outside, meter.settings.id.workspace_id, |state, now| {
 						meter.transfer.check_active(state, &meter.settings, now)
 					})
 					.await

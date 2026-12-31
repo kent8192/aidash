@@ -309,13 +309,17 @@ impl Managed {
 		row: &Connection,
 	) -> Result<()> {
 		let candidate = domain_connection(row)?;
-		self.store
-			.transact_tenant(outside, row.tenant_id.into(), move |state, _| {
+		TenantRepository::read_tenant(
+			&self.store,
+			outside,
+			row.tenant_id.into(),
+			move |state, _| {
 				let mut trial = state.clone();
 				trial.registry.connections.remove(&candidate.id());
 				trial.add_connection(person, candidate)
-			})
-			.await?;
+			},
+		)
+		.await?;
 		Ok(())
 	}
 
@@ -349,7 +353,7 @@ impl Managed {
 			.store
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
-				administrator(tx, tenant, person).await?;
+				administers(tx, tenant, person).await?;
 				Ok(Connection::rows(tx, tenant.get())
 					.await?
 					.into_iter()
@@ -409,7 +413,7 @@ impl Managed {
 		self.store
 			.pool
 			.atomic_with(outside, &DatabaseScope::Tenant(tenant.get()), async |tx| {
-				administrator(tx, tenant, person).await?;
+				administers(tx, tenant, person).await?;
 				let row = connection(tx, tenant, id).await?;
 				if row.revoked_at.is_some() {
 					return Err(Error::Conflict("the Connection was revoked".into()));

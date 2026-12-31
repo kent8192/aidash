@@ -158,7 +158,7 @@ async fn answer(
 			let api = ModelApi::parse(&api).ok_or_else(forbidden)?;
 			let auth = claims.authority();
 			let is_own = store
-				.transact(outside, auth.workspace_id, move |state, now| {
+				.read_workspace(outside, auth.workspace_id, move |state, now| {
 					let turn = acp::turn(state, auth, operation, now)?;
 					Ok(ModelApi::from(turn.agent.harness) == api)
 				})
@@ -177,7 +177,7 @@ async fn answer(
 		}
 		Ask::Active { authority } => {
 			store
-				.transact(outside, authority.workspace_id, move |state, now| {
+				.read_workspace(outside, authority.workspace_id, move |state, now| {
 					acp::turn(state, authority, operation, now)
 				})
 				.await?;

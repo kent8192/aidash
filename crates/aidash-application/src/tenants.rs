@@ -640,7 +640,7 @@ pub async fn delete_workspace(
 		.await?
 		.ok_or_else(|| Error::NotFound("Workspace".into()))?;
 	repository
-		.transact_tenant(outside, tenant, |state, _| {
+		.read_tenant(outside, tenant, |state, _| {
 			state.require_workspace_deletion(person, id)
 		})
 		.await?;
@@ -657,7 +657,7 @@ pub async fn delete_tenant(
 	id: TenantId,
 ) -> Result<()> {
 	repository
-		.transact_tenant(outside, id, |state, _| state.require_deletion(person))
+		.read_tenant(outside, id, |state, _| state.require_deletion(person))
 		.await?;
 	directory.delete_tenant(outside, id, person).await
 }

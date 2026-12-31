@@ -61,7 +61,7 @@ mod tenants;
 mod transport;
 mod workspaces;
 use crate::{database, identity, registry, resources, tasks};
-use aidash_application::{OutsideTx, coordination::WorkspaceState, ports::WorkspaceRepository};
+use aidash_application::{OutsideTx, ports::WorkspaceRepository};
 use futures_util::future::BoxFuture;
 use serde_json::json;
 pub(crate) use transport::ResponseBody;
@@ -109,19 +109,13 @@ async fn actor(
 			if auth.workspace_id != ws {
 				return Err(denied());
 			}
-			let requester = |state: &WorkspaceState, now| {
-				state.participant(auth, now)?;
-				Ok::<_, aidash_application::Error>(
-					state.task(auth.task_id)?.task.requester_identity_id,
-				)
-			};
-			let person = if req.method == "GET" {
-				store.read_workspace(outside, ws, requester).await?
-			} else {
-				store
-					.transact(outside, ws, |state, now| requester(state, now))
-					.await?
-			};
+			// A route that changes something checks the Run again, in the transaction that does it.
+			let person = store
+				.read_workspace(outside, ws, |state, now| {
+					state.participant(auth, now)?;
+					Ok(state.task(auth.task_id)?.task.requester_identity_id)
+				})
+				.await?;
 			(person, Some(auth), None)
 		}
 		_ => return identity::authenticate(store, outside, req).await,

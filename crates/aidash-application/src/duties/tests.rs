@@ -1,5 +1,12 @@
 use super::*;
-use crate::test_support::{add_person, connect, in_tenant, participants};
+use crate::{
+	OutsideTx,
+	script_tools::{
+		ScriptAdmission, ScriptCall, ScriptFailure, ScriptOutcome, ScriptReceipt, ScriptRepository,
+		ScriptRun, ScriptRunner, ScriptVersion,
+	},
+	test_support::{MemoryRepository, add_person, connect, in_tenant, participants},
+};
 use aidash_domain::{TenantRole, duties::scripts::Watcher};
 use chrono::Duration;
 
@@ -240,4 +247,160 @@ fn malformed_watcher_output_settles_once_and_the_next_poll_can_start_work() {
 		state.deliver_duty(id, &agents, None, later).unwrap(),
 		Delivery::Started(_)
 	));
+}
+
+/// A Secret Store that finds every signature right or every signature wrong.
+struct Signatures(bool);
+
+#[async_trait::async_trait]
+impl ManagedWebhookSecrets for Signatures {
+	fn resource(&self, webhook: DutyWebhook) -> String {
+		webhook.duty_id.to_string()
+	}
+	async fn add_version(
+		&self,
+		_: &mut OutsideTx,
+		_: DutyWebhook,
+		_: &secrecy::SecretString,
+	) -> Result<String> {
+		Ok("2".into())
+	}
+	async fn disable(&self, _: &mut OutsideTx, _: DutyWebhook, _: &str) -> Result<()> {
+		Ok(())
+	}
+	async fn destroy(&self, _: &mut OutsideTx, _: DutyWebhook, _: &str) -> Result<()> {
+		Ok(())
+	}
+	async fn retire_older(
+		&self,
+		_: &mut OutsideTx,
+		_: DutyWebhook,
+		_: &str,
+		_: Option<&str>,
+	) -> Result<()> {
+		Ok(())
+	}
+	async fn verify(&self, _: DutyWebhook, _: &str, _: &[u8], _: Option<&str>) -> Result<bool> {
+		Ok(self.0)
+	}
+	async fn delete(&self, _: &mut OutsideTx, _: DutyWebhook) -> Result<()> {
+		Ok(())
+	}
+}
+
+/// Anybody can call a webhook, so a wrong signature must not stop the Runs of the Tenant.
+#[tokio::test]
+async fn a_webhook_locks_the_tenant_only_for_what_it_changes() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, _) = participants(1, now);
+	let owner = state.tenant.owner_identity_id;
+	let workspace = state.workspace.id;
+	let id = state
+		.draft_duty(Principal::Person(owner), definition(), now)
+		.unwrap();
+	state.enable_duty(owner, id, &definition(), now).unwrap();
+	state.duties.webhook_versions.insert(id, "1".into());
+	let repository = MemoryRepository::new(state);
+	let webhooks = |secrets| Webhooks {
+		repository: &repository,
+		secrets,
+	};
+	let body = serde_json::to_vec(&event("build-1")).unwrap();
+	OutsideTx::test_root(async |outside| {
+		let refused = webhooks(&Signatures(false))
+			.accept(outside, workspace, id, &body, "wrong")
+			.await;
+		assert!(matches!(refused, Err(Error::Unauthorized)));
+		assert_eq!(repository.exclusive_transactions(), 0);
+
+		webhooks(&Signatures(true))
+			.accept(outside, workspace, id, &body, "right")
+			.await
+			.unwrap();
+		assert_eq!(repository.exclusive_transactions(), 1);
+		assert_eq!(repository.snapshot().duties.events.len(), 1);
+
+		webhooks(&Signatures(true))
+			.rotate(outside, workspace, id, owner, &"next".into())
+			.await
+			.unwrap();
+		assert_eq!(repository.exclusive_transactions(), 2);
+		assert_eq!(repository.snapshot().duties.webhook_versions[&id], "2");
+	})
+	.await;
+}
+
+/// A Registry from which the filter is gone.
+struct NoScripts;
+
+#[async_trait::async_trait]
+impl ScriptRepository for NoScripts {
+	async fn save(&self, _: aidash_domain::TenantAccess, _: &ScriptVersion) -> Result<()> {
+		unreachable!("a Duty saves no Script")
+	}
+	async fn list(&self, _: aidash_domain::TenantAccess) -> Result<Vec<ScriptVersion>> {
+		unreachable!("a Duty knows its Script")
+	}
+	async fn version(&self, _: &ScriptCall) -> Result<(aidash_domain::TenantId, ScriptVersion)> {
+		Err(Error::NotFound("Script".into()))
+	}
+	async fn reserve(&self, _: &ScriptCall, _: &str) -> Result<ScriptAdmission> {
+		unreachable!("there is no Script")
+	}
+	async fn settle(&self, _: &ScriptCall, _: Uuid, _: ScriptOutcome) -> Result<ScriptOutcome> {
+		unreachable!("there is no Script")
+	}
+}
+
+#[async_trait::async_trait]
+impl ScriptRunner for NoScripts {
+	async fn example(
+		&self,
+		_: &mut OutsideTx,
+		_: Uuid,
+		_: &ScriptVersion,
+		_: &Value,
+	) -> Result<ScriptReceipt> {
+		unreachable!("there is no Script")
+	}
+	async fn start_or_poll(
+		&self,
+		_: &mut OutsideTx,
+		_: &ScriptRun<'_>,
+	) -> std::result::Result<ScriptReceipt, ScriptFailure> {
+		unreachable!("there is no Script")
+	}
+	async fn stop(&self, _: &mut OutsideTx, _: &ScriptRun<'_>) -> Result<ScriptReceipt> {
+		unreachable!("there is no Script")
+	}
+}
+
+#[tokio::test]
+async fn the_call_of_a_filter_is_read_without_a_lock() {
+	let now = DateTime::UNIX_EPOCH;
+	let (mut state, leases) = participants(1, now);
+	let owner = state.tenant.owner_identity_id;
+	let workspace = state.workspace.id;
+	let agents = state.tasks[&leases[0].task_id].agents.clone();
+	let filtered = Definition {
+		filter_script_tool_id: Some(Uuid::new_v4()),
+		..definition()
+	};
+	let id = state
+		.draft_duty(Principal::Person(owner), filtered.clone(), now)
+		.unwrap();
+	state.enable_duty(owner, id, &filtered, now).unwrap();
+	state.record_event(id, event("build-1"), None, now).unwrap();
+	let repository = MemoryRepository::new(state);
+	OutsideTx::test_root(async |outside| {
+		let worker = DutyWorker {
+			repository: &repository,
+			scripts: &NoScripts,
+			runner: &NoScripts,
+		};
+		let delivery = worker.deliver(outside, workspace, id, &agents).await;
+		assert!(matches!(delivery, Err(Error::NotFound(_))));
+		assert_eq!(repository.exclusive_transactions(), 1);
+	})
+	.await;
 }

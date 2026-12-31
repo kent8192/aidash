@@ -525,6 +525,7 @@ async fn a_missing_service_record_never_proves_non_delivery() {
 		)
 		.await;
 		assert!(unverified.is_err());
+		assert_eq!(repo.exclusive_transactions(), 0);
 		assert_eq!(
 			repo.snapshot().tasks[&auth.task_id].operations[0].state,
 			OperationState::DispatchedOutcomeUnknown
@@ -542,6 +543,7 @@ async fn a_missing_service_record_never_proves_non_delivery() {
 			accepted,
 			Answered::Settled(Settlement::First(ReceiptOutcome::NotSent))
 		);
+		assert_eq!(repo.exclusive_transactions(), 1);
 		assert_eq!(
 			repo.snapshot().tasks[&auth.task_id].operations[0].state,
 			OperationState::DefinitelyNotSent

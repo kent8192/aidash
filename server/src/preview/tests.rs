@@ -306,3 +306,88 @@ async fn a_live_origin_is_fenced_by_the_run_generation_and_never_exposes_the_pod
 	})
 	.await;
 }
+
+/// The dashboard polls these for as long as a preview is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_preview_is_found_without_waiting_for_the_tenant() {
+	use crate::testing::{PATIENCE, rival, running};
+	use aidash_domain::preview::live::{Limits, LivePreview};
+	let (_db, store, ws, person) = workspace().await;
+	let id = Uuid::new_v4();
+	let port = live::pod_port().unwrap();
+	let auth = test_root(async |outside| {
+		let auth = running(&store, outside, ws, person).await;
+		store
+			.transact(outside, ws, |state, now| {
+				let mut preview =
+					LivePreview::starting(id, ws, auth.run_id, port, Limits::default(), now)?;
+				preview.serving("10.0.0.9", now);
+				live::save(state, auth, &preview)
+			})
+			.await
+			.unwrap();
+		auth
+	})
+	.await;
+	let by = Actor {
+		person,
+		subject: String::new(),
+		email: None,
+		run: None,
+		script: None,
+	};
+	let run = auth.run_id.to_string();
+	let request = |method: &str, body: Value| Request {
+		method: method.into(),
+		path: String::new(),
+		headers: Default::default(),
+		body: serde_json::to_vec(&body).unwrap().into(),
+		query: Default::default(),
+	};
+
+	let rival = rival(&store, ws).await;
+	let (shown, ticket, unknown) = test_root(async |outside| {
+		let path = ["api", "executions", &run, "live-preview"];
+		let get = request("GET", json!({}));
+		let shown = handle(&store, outside, &by, &path, &get);
+		let shown = tokio::time::timeout(PATIENCE, shown).await;
+		let path = ["api", "previews", "live-tickets"];
+		let post = request("POST", json!({"live_preview_id": id}));
+		let ticket = handle(&store, outside, &by, &path, &post);
+		let ticket = tokio::time::timeout(PATIENCE, ticket).await;
+		let post = request("POST", json!({"live_preview_id": Uuid::new_v4()}));
+		let unknown = handle(&store, outside, &by, &path, &post);
+		let unknown = tokio::time::timeout(PATIENCE, unknown).await;
+		(shown, ticket, unknown)
+	})
+	.await;
+	rival.rollback().await.unwrap();
+	let shown = shown.expect("waited for the lock of the Tenant").unwrap();
+	let shown: Value = serde_json::from_slice(&shown.body).unwrap();
+	assert_eq!(shown["live_preview"]["id"], json!(id));
+	assert_eq!(shown["live_preview"]["state"], "running");
+	// The preview was found. Only then does the request need the session that the ticket is for.
+	assert!(matches!(
+		ticket.expect("waited for the lock of the Tenant"),
+		Err(Error::Unauthorized)
+	));
+	assert!(matches!(
+		unknown.expect("waited for the lock of the Tenant"),
+		Err(Error::ForbiddenBecause(_))
+	));
+
+	test_root(async |outside| {
+		let path = ["api", "executions", &run, "live-preview", "stop"];
+		// Ending the process needs a Runner, which this has none of. The preview is closed first.
+		let _ = handle(&store, outside, &by, &path, &request("POST", json!({}))).await;
+		let is_open = store
+			.read_workspace(outside, ws, |state, now| {
+				let (_, preview) = live::by_id(state, id, now)?.unwrap();
+				Ok(preview.running())
+			})
+			.await
+			.unwrap();
+		assert!(!is_open);
+	})
+	.await;
+}

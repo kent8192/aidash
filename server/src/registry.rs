@@ -3,14 +3,12 @@ use crate::{
 	Error, Result, Store,
 	database::provider_io::try_isolated_root,
 	http::{Actor as Caller, Reply, Request},
-	models::TaskRuns,
 	store::tenants,
 };
 use aidash_application::{
 	self as app, OutsideTx,
 	coordination::{Current, WorkspaceState},
 	plugins::Caller as By,
-	ports::WorkspaceRepository,
 };
 use aidash_domain::{
 	ForbiddenReason, RunAuthority, TaskRun, TenantAccess, TenantId, WorkspaceId,
@@ -233,22 +231,17 @@ pub(crate) async fn handle(
 	req: &Request,
 ) -> Result<Reply> {
 	let is_read = req.method == "GET";
-	let admit = |state: &WorkspaceState, now| {
-		state.access(caller.person)?;
-		match caller.run {
-			Some(run) if is_read => state.reader(run, now).map(drop),
-			Some(run) => state.participant(run, now).map(drop),
-			None => Ok(()),
-		}
-	};
-	if is_read {
-		store.read_workspace(outside, ws, admit).await?;
-	} else {
-		store
-			.transact(outside, ws, |state, now| admit(state, now))
-			.await?;
-	}
 	// Each route reads again what they may do, in the transaction that does it.
+	store
+		.read_workspace(outside, ws, |state, now| {
+			state.access(caller.person)?;
+			match caller.run {
+				Some(run) if is_read => state.reader(run, now).map(drop),
+				Some(run) => state.participant(run, now).map(drop),
+				None => Ok(()),
+			}
+		})
+		.await?;
 	let by = caller
 		.run
 		.map_or(Principal::Person(caller.person), Principal::Run);
