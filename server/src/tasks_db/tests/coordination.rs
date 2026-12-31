@@ -307,6 +307,7 @@ impl SignalPublisher for Observer {
 			task_id,
 			run_id,
 			notice_id,
+			..
 		} = signal
 		{
 			let pending = self
@@ -317,7 +318,7 @@ impl SignalPublisher for Observer {
 				.await
 				.unwrap();
 			assert!(
-				pending.iter().any(|n| Some(n.id) == notice_id),
+				pending.iter().any(|n| n.id == notice_id),
 				"signal must name a committed, unread Notice"
 			);
 		}
@@ -336,11 +337,16 @@ async fn hints_follow_commit_and_publication_failure_does_not_repeat_a_change() 
 	});
 	db.signals = Some(observer.clone());
 	test_root(async |outside| {
+		let tenant_id = db
+			.read_workspace(outside, ws, |s, _| Ok(s.tenant.id))
+			.await
+			.unwrap();
 		let auth = start(&db, outside, ws).await;
 		let (task, run) = (auth.task_id, auth.run_id);
 		let work = WorkReady {
+			tenant_id,
 			workspace_id: ws,
-			task_id: Some(task),
+			task_id: task,
 		};
 		let demand = DemandChanged { workspace_id: ws };
 		assert_eq!(observer.take(), [work, demand]);
@@ -369,13 +375,15 @@ async fn hints_follow_commit_and_publication_failure_does_not_repeat_a_change() 
 			})
 			.await
 			.unwrap();
-		let news = |id| RunNews {
+		let news = |id, goal_revision| RunNews {
 			workspace_id: ws,
 			task_id: task,
 			run_id: run,
-			notice_id: Some(id),
+			notice_id: id,
+			goal_revision,
+			priority: NoticePriority::Urgent,
 		};
-		assert_eq!(observer.take(), [news(n)]);
+		assert_eq!(observer.take(), [news(n, GoalRevision::FIRST)]);
 		db.transact_task(outside, ws, task, |s, now| {
 			assert_eq!(s.task(task)?.messages.len(), 1);
 			assert_eq!(s.turn(auth, now)?.unwrap().notices[0].id, n);
@@ -384,6 +392,7 @@ async fn hints_follow_commit_and_publication_failure_does_not_repeat_a_change() 
 		.await
 		.unwrap();
 		assert!(observer.take().is_empty());
+		let second_rev = GoalRevision::new(2).unwrap();
 		let goal = db
 			.transact_task(outside, ws, task, |s, now| {
 				s.revise_goal(
@@ -397,14 +406,16 @@ async fn hints_follow_commit_and_publication_failure_does_not_repeat_a_change() 
 			})
 			.await
 			.unwrap();
-		assert_eq!(observer.take(), [news(goal), work, demand]);
+		assert_eq!(observer.take(), [news(goal, second_rev), work, demand]);
 		db.transact_task(outside, ws, task, |s, now| s.stop_task(task, person, now))
 			.await
 			.unwrap();
 		assert!(observer.take().contains(&Enforcement {
 			workspace_id: ws,
-			task_id: Some(task),
-			run_id: None
+			task_id: task,
+			run_id: run,
+			execution_generation: auth.generation,
+			cause: aidash_domain::notice::Interrupt::Stopped,
 		}));
 		assert!(db.heartbeat_run(outside, auth, LEASE).await.is_err());
 	})

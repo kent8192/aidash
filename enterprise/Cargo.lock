@@ -482,6 +482,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "percent-encoding",
+ "prost",
  "rcgen",
  "regex",
  "reinhardt-web",

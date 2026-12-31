@@ -132,7 +132,7 @@ impl Store {
 	}
 
 	/// Count only Tasks with live Runs. Alert evaluation needs their current tracker and attempts.
-	pub(crate) async fn census(&self, outside: &mut OutsideTx) -> app::Result<RunCensus> {
+	pub(crate) async fn census(&self, outside: &mut OutsideTx) -> app::Result<(RunCensus, u64)> {
 		let scope = DatabaseScope::System(SystemScan::ReadyRuns);
 		let tasks = self
 			.pool
@@ -157,13 +157,26 @@ impl Store {
 			})
 			.await?;
 		let mut census = RunCensus::default();
+		let mut peer_waiting = 0;
 		for (ws, task) in tasks {
-			let counts = self
-				.read_task(outside, ws, task, |state, now| state.run_census(now))
+			let (counts, peers) = self
+				.read_task(outside, ws, task, move |state, now| {
+					let peers = state
+						.task(task)?
+						.runs
+						.values()
+						.filter(|r| {
+							!r.phase.has_ended()
+								&& r.wait_reason == Some(aidash_domain::WaitReason::Peer)
+						})
+						.count() as u64;
+					Ok((state.run_census(now)?, peers))
+				})
 				.await?;
 			census.add(&counts);
+			peer_waiting += peers;
 		}
-		Ok(census)
+		Ok((census, peer_waiting))
 	}
 
 	pub async fn worker_demand(&self, outside: &mut OutsideTx) -> Result<WorkerDemand> {
