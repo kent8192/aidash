@@ -27,8 +27,11 @@ that Tenant.
 
 **Tenant Configurator** is the built-in conversational administration Agent
 for configuring a Tenant's Registry, Workspaces and settings within the
-authority of the administrator running it. Entering secret values or
-the hosts a credential goes to, viewing webhook signing secrets and purging a Tenant or
+authority of the administrator running it. Aidash picks the model that
+answers. An operator's model comes first and the Tenant's own accounts follow
+in a fixed order. When the one that pays fails, the next one answers only
+after the person has approved it. Entering secret values or the hosts a
+credential goes to, viewing webhook signing secrets and purging a Tenant or
 Workspace remain direct human actions.
 
 **Workspace** belongs to one Tenant and is the isolation boundary for
@@ -307,9 +310,9 @@ Shared Task coordination tools and bound capabilities in the same Agent
 Plugins 1.0.0 format.
 
 **Plugin source** identifies a Marketplace release, a directory at a
-GitHub commit or an immutable Artifact version copied into the Tenant
-Registry as a self-contained package snapshot. All three undergo the same
-package checks.
+GitHub commit, an immutable Artifact version copied into the Tenant
+Registry as a self-contained package snapshot, or the files that the Tenant
+Configurator wrote. All four undergo the same package checks.
 
 **Isolated Plugin test** loads the pinned package without publishing it
 externally, checks required Skills, connects to local or remote MCP servers

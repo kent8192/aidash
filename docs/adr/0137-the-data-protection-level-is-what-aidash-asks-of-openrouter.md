@@ -48,3 +48,11 @@ OpenRouter screens all traffic, zero data retention included, for child sexual a
 - An embedding call refused by the level never waits. A Workspace retrieval source that may degrade continues at once with a `data_protection` marker; any other stops the Run with that reason.
 - Raising the level lists what stops working and asks the person to confirm first.
 - Existing Tenants keep their level, with Standard renamed No Restriction. `model_call_zdr` is dropped, so a former Standard Tenant no longer sends `zdr: true`.
+
+## Amendment (2026-12-31)
+
+Models can also run with the Tenant's own key at the API of their maker: Anthropic, Google or OpenAI ([ADR 0006](0006-provider-credentials-obtained-only-through-oauth.md)). Such a request has no field that asks for retention or training terms; they belong to the account of the key.
+
+- **No Restriction and No Training** admit these calls. The makers publish that by default they do not train on what paid API accounts send.
+- **Safety Retention and Zero Data Retention** refuse them before anything is sent. Aidash cannot see the terms of an account, and a claim that it cannot check would not be a level.
+- Google's free tier is an exception that Aidash cannot detect: Google uses that content to improve its products, and no answer of the API tells the tier of a key. The form for a Google Model says so. The Tenant Configurator is not affected, since `gemini-4-neon` has no free tier (checked on 2026-12-31).

@@ -3,7 +3,7 @@ import { Fragment, useState } from "react";
 import { api } from "../api/client";
 import { refreshRegistry, registry } from "../api/queries";
 import { FormFooter, Loaded, onSubmit } from "../components/form";
-import { formClass } from "../components/patterns";
+import { formClass, Sentences } from "../components/patterns";
 import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
 import { useTenant } from "../tenants/context";
@@ -17,6 +17,8 @@ const text = localized(
     label: "Display name",
     slug: "Model ID",
     slugHint: "Exact model identifier used by the provider.",
+    freeTier:
+      "Use a key of a project with billing enabled: on the free tier, Google uses the content to improve its products.",
     source: "Billing Connection",
     choose: "Select…",
     plan: "Personal ChatGPT Plan",
@@ -27,6 +29,8 @@ const text = localized(
     label: "表示名",
     slug: "モデル ID",
     slugHint: "プロバイダが指定するモデル ID をそのまま入力してください。",
+    freeTier:
+      "課金を有効にしたプロジェクトのキーを使ってください。無料枠では、送信した内容が Google の製品改善に使われます。",
     source: "課金元の接続",
     choose: "選択してください…",
     plan: "個人の ChatGPT Plan",
@@ -42,10 +46,21 @@ const PLAN = "chatgpt_plan";
 export function ModelFields({ provider = "" }: { provider?: string }) {
   const copy = useCopy(text);
   const best = bestModelOf(provider);
+  // No answer of the API tells which of the two a key belongs to (ADR 0137).
+  const free = ["google", "gemini"].includes(provider.toLowerCase());
   return (
     // Another provider calls its models by other names.
     <Fragment key={provider}>
-      <Field label={copy.slug} hint={copy.slugHint}>
+      <Field
+        label={copy.slug}
+        hint={
+          free ? (
+            <Sentences of={[copy.slugHint, copy.freeTier]} />
+          ) : (
+            copy.slugHint
+          )
+        }
+      >
         <Input
           name="slug"
           required

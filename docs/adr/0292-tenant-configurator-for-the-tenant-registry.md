@@ -29,31 +29,68 @@ Workspace members or polluting Workspace `Dreaming` Memory.
      Tenant change records both the `Tenant Configurator` and the acting
      person.
 
-2. **Bootstrap model selection and Claude Code-style streaming interface.**
-   - Select the backing model in priority order: (a) a configured
-     deployment system model if available, (b) the administrator's selected
-     Model or External Agent in the Tenant Registry (including Personal
-     Plan / OAuth in a `Personal Tenant`), or (c) an inline first-provider
-     Connection setup card at the top of the Configurator stream when a new
-     Tenant has no usable model yet.
-   - Community and Enterprise servers read the deployment system model from
-     `AIDASH_CONFIGURATOR_MODEL` and `AIDASH_CONFIGURATOR_MODEL_KEY`, and
-     refuse to start on wrong values. It serves Configurator turns alone: no
-     Workspace, Task or Run can use it.
-   - If the selected engine loses its Plan, account or Connection before the
-     turn has said or done anything, the deployment system model takes the
-     turn over. The session keeps its selection and returns to it once that
-     engine works again. This is an exception for the Configurator to the rule
-     that nothing stands in for a Plan Connection
-     ([ADR 0007](0007-plan-connections-belong-to-one-subject.md)); a Run still
-     waits for its own payer.
-   - Present a single-stream conversational CLI-like interface modeled on
-     Claude Code, with collapsible tool-call execution blocks, inline diffs
-     of created or updated Registry definitions, slash commands (`/model`,
-     `/skill`, `/agent`, `/plugin`, `/script`, `/connection`,
-     `/workspace`) and inline action cards for human-only gates.
+2. **Aidash picks the engine and never the payer (2026-12-31).**
+   - Nobody selects an engine. The first of these that works answers, with
+     the best model that the account can use:
 
-3. **Three preserved safety brakes (ADR 0151).**
+     | Order | Who pays                                          | Models, the best first                                                      |
+     | ----- | ------------------------------------------------- | --------------------------------------------------------------------------- |
+     | 1     | The operator of the Deployment                    | the one model that they set for this Tenant                                 |
+     | 2     | Whoever pays for the Tenant's own choice          | the one Model of the Registry that an administrator set                     |
+     | 3     | The ChatGPT plan of the owner (`Personal Tenant`) | `gpt-6.3-astra`, `gpt-6.2-sol`                                              |
+     | 4     | An Anthropic API key of the Tenant                | `claude-opus-5-6`, `claude-opus-5-5`                                        |
+     | 5     | A Google API key of the Tenant                    | `gemini-4-neon`                                                             |
+     | 6     | An OpenAI API key of the Tenant                   | `gpt-6.3-astra`, `gpt-6.2-sol`                                              |
+     | 7     | The OpenRouter account of the Tenant              | `anthropic/claude-opus-5.6`, `google/gemini-4-neon`, `openai/gpt-6.3-astra` |
+
+   - An operator comes first because the person then pays nothing. Both
+     settings are rows of the database, one per Tenant, and hold from the next
+     prompt on. An operator sets theirs through Host Access with
+     `manage configurator-model`, which reads the key from standard input
+     ([Provider credentials](../provider-credentials.md)). An administrator
+     sets theirs in the Tenant settings.
+   - If an account refuses a model, the next model of the same account
+     answers. If the account itself fails (its limit is reached, its sign-in
+     is gone, its provider refuses or does not answer), nothing takes over by
+     itself. A card names the account that failed and the next one, and the
+     turn goes on only after the person approves that payer for the session.
+     Each new prompt starts again with the first payer.
+   - External Agents (Claude Code, Codex, Antigravity) never run the
+     Configurator and are not shown as an engine of it. In Tasks and Agent
+     creation an External Agent is offered only where the Deployment can run
+     it.
+   - Where nothing can pay, a card above the prompt leads to an account: the
+     ChatGPT plan, then an API key, then the sign-in of OpenRouter. OpenRouter
+     sends a browser back only to `https` addresses and to `localhost`, so it
+     is offered only there.
+   - A key that is limited to selected Workspaces does not pay here, since
+     the Configurator is in no Workspace.
+   - On Cloud and Dedicated only the operator's model can answer. There the
+     Credential Broker releases a key of the Tenant for a signed Run alone,
+     and a turn of the Configurator is not a Run. The app says so and asks
+     nobody to connect an account for it.
+
+3. **It writes Plugins and their MCP servers (2026-12-31).**
+   - `plugin_files_write` drafts the files of an Agent Plugin: `plugin.json`,
+     Skills, `mcp.json` and the MCP servers. An MCP server exists only as a
+     part of a Plugin. A draft is what the calls of its session add up to; it
+     has no row of its own, and a digest of its content names it.
+   - A draft takes the path of every Plugin
+     ([ADR 0289](0289-connections-and-plugins-use-workspace-access.md)):
+     package checks, the isolated test, then the Registry. Only a draft that
+     passed is saved.
+   - A local server runs with `python3` or `node` and their standard
+     libraries. No file may hold a Secret; a server that needs one runs
+     elsewhere, and the person connects it.
+
+4. **A single stream modeled on Claude Code.**
+   - Present a conversational CLI-like interface with collapsible tool-call
+     execution blocks, inline diffs of created or updated Registry
+     definitions, slash commands (`/model`, `/skill`, `/agent`, `/plugin`,
+     `/script`, `/connection`, `/workspace`) and inline action cards for
+     human-only gates.
+
+5. **Three preserved safety brakes (ADR 0151).**
    - **Secret material and hosts.** The Configurator can draft a Connection
      or Secret slot metadata, but never receives or writes raw Secret
      values or allowed secret hosts; it emits a Secret input card that the
@@ -78,3 +115,12 @@ Workspace members or polluting Workspace `Dreaming` Memory.
    host, read a webhook signing secret or purge a Workspace; verify the
    in-process tool surface structurally lacks those operations and emits
    only human-gated request cards.
+4. Set and clear the operator's model while the server runs, and verify
+   that the next prompt follows without a restart and that no command,
+   response or log shows the key.
+5. Let the first payer reach its limit. Verify that no other account is
+   called before the person approves it, and that the approval names the
+   payer that was shown.
+6. Have the Configurator write a Plugin with an MCP server, repair it after
+   a failed test and register it. Verify that a failed draft leaves nothing
+   in the Registry.

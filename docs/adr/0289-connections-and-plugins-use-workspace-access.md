@@ -56,8 +56,11 @@ and the Marketplace. When a `Tenant Owner` or `Tenant Administrator` saves
 an Artifact-sourced Plugin into the Tenant Registry, copy and seal the
 validated immutable package bytes into the Tenant Registry so sibling
 Workspaces use the pinned Plugin without gaining read access to the
-originating Workspace's Task or Artifact history. Apply the same validation
-and pinning to all three sources. Test the submitted version in isolation
+originating Workspace's Task or Artifact history. A Plugin that the
+[Tenant Configurator](0292-tenant-configurator-for-the-tenant-registry.md)
+wrote has the source `authored`, which names nothing but the digest of its
+own files; the Registry keeps the files. Apply the same validation and
+pinning to all four sources. Test the submitted version in isolation
 without external publication. Show skipped components and verify required
 Skills and tools actually work. Retire human and external certification
 badges for Plugins, tools and metrics. Retain only observed validation and
