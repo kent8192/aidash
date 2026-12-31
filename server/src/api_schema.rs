@@ -294,10 +294,13 @@ pub fn document() -> Value {
 	doc
 }
 /// A type that no client type describes. References into the schema itself would mean another place
-/// in the document, so nothing is referred to.
+/// in the document, so nothing is referred to. The client generator reads no `true` as a schema.
 fn described<T: schemars::JsonSchema>() -> Value {
-	let settings =
-		schemars::generate::SchemaSettings::draft2020_12().with(|to| to.inline_subschemas = true);
+	let mut objects = schemars::transform::ReplaceBoolSchemas::default();
+	objects.skip_additional_properties = true;
+	let settings = schemars::generate::SchemaSettings::draft2020_12()
+		.with(|to| to.inline_subschemas = true)
+		.with_transform(objects);
 	json!(settings.into_generator().into_root_schema_for::<T>())
 }
 fn reference(name: &str) -> Value {
